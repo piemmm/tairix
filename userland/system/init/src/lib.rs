@@ -107,5 +107,5 @@ pub use manager::{
 pub use scope::AuthorityScope;
 pub use service::{
     service_attach, ClientId, LoopReaper, Pid, ReapedChild, Reaper, ServiceSender, ServiceSpec,
-    Spawner, Stopper, DEFAULT_STOP_GRACE,
+    Spawner, Stopper, DEFAULT_READY_WINDOW, DEFAULT_STOP_GRACE,
 };

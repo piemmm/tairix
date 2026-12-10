@@ -82,6 +82,17 @@ de la commande `mount` — et un volume dont le format ne prévoit aucune capaci
 fixe le dit plutôt que d'afficher une barre. `df` rapporte les mêmes chiffres
 dans un shell.
 
+**Sharing** répertorie les partages réseau connectés que vous pouvez voir,
+dans l'ordre où vous les chercheriez — le nom de chacun, l'ordinateur sur
+lequel il se trouve, l'endroit où il est montré, s'il est en lecture seule ou
+*shared by an administrator*, et si son serveur est
+*connected*, *reconnecting*, *unreachable* ou *degraded* — et fixe la version
+de SMB la plus ancienne avec laquelle un partage peut être atteint ; la
+modification attend *Apply*, qui demande un compte autorisé à la faire. Toute
+connexion est chiffrée, quelle que soit la version choisie. Connectez un
+partage avec `mount` et déconnectez-le avec `unmount` ; cet ordinateur n'offre encore rien aux
+autres machines.
+
 **Files** définit la manière dont fonctionne le gestionnaire de fichiers :
 où s'ouvre une nouvelle fenêtre et comment elle affiche et trie ce qu'elle
 répertorie, si elle montre la colonne des lieux et la barre d'outils, si les

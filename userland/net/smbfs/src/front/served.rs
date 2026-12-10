@@ -22,7 +22,7 @@ use tairix_abi::fsserve::{
     decode_request, encode_reply, request_op, Answer, DirEnd, DirReply, Op, Request, ServerState,
     Span, SERVED_IDLE_NS,
 };
-use tairix_abi::netattach::OfferId;
+use tairix_abi::netattach::{OfferId, Standing};
 use tairix_abi::netshare_ipc::MountState;
 use tairix_abi::time::{Time64, NANOS_PER_SEC_U64};
 use tairix_abi::DriverError;
@@ -2274,6 +2274,7 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
     /// connection held open on the server — listings, directory leases —
     /// went with it.
     pub(super) fn suspend_volume(&mut self, offer: OfferId) {
+        self.host.report(offer, Standing::Reconnecting);
         let mut at = self
             .volumes
             .get(&offer.get())
@@ -2341,6 +2342,7 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
     /// `offer`'s connection is made again: its held files are taken back
     /// before their work goes on, and what waited is asked.
     pub(super) fn resume_volume(&mut self, now: u64, offer: OfferId) {
+        self.host.report(offer, Standing::Reconnected);
         while let Some(ticket) = self.volumes.get(&offer.get()).and_then(|volume| {
             volume
                 .calls
@@ -2376,6 +2378,7 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
     /// what its files hold written is lost, and every call it holds is
     /// answered offline, as each one after it is until the connection is.
     pub(super) fn lose_volume(&mut self, offer: OfferId) {
+        self.host.report(offer, Standing::Unreachable);
         self.lose_held(offer);
         let Some(volume) = self.volumes.get_mut(&offer.get()) else {
             return;

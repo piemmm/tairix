@@ -62,12 +62,14 @@
 //! family byte (0 for none) and sixteen bytes. A field an operation does not
 //! use is zero, and a frame ends exactly where its last field does.
 
-use core::net::IpAddr;
+use core::fmt;
+use core::net::{IpAddr, Ipv6Addr};
 
 use crate::account::MAX_PASSWORD_LEN;
 use crate::le::{decode_bool, Reader, Writer};
 use crate::net_ipc::{
-    address_parts, ip_from_parts, is_unicast, validate_if_name, NetAddrFamily, IF_NAME_LEN,
+    address_parts, if_name_field, if_name_str, ip_from_parts, is_unicast, validate_if_name,
+    NetAddrFamily, IF_NAME_LEN,
 };
 use crate::netattach::OfferId;
 use crate::secret::Secret;
@@ -92,6 +94,140 @@ pub const NETSHARE_VERSION: u16 = 1;
 
 /// The port SMB is served on.
 pub const SMB_PORT: u16 = 445;
+
+/// What a share's source opens with, `//host/share`: as the mount table shows
+/// a mounted share, and as a command line names one.
+pub const SHARE_SOURCE_PREFIX: &str = "//";
+
+/// A host a share is reached at, as a command line names it and the mount
+/// table spells it back: a name, an IPv4 address, or an IPv6 address — written
+/// bracketed with the link a link-local one is on, `[fe80::1%eth0]`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ShareHost<'a> {
+    /// Its name, or its address as written.
+    pub name: &'a str,
+    /// Its address, when `name` is one.
+    pub address: Option<IpAddr>,
+    /// The link it is on: a link-local address's, or the one a name was found
+    /// on.
+    pub interface: Option<[u8; IF_NAME_LEN]>,
+}
+
+impl<'a> ShareHost<'a> {
+    /// The host `text` names, or `None` for one a request cannot carry, a
+    /// name holding a colon or a bracket, an address that is not unicast, or
+    /// a link-local one without its link.
+    #[must_use]
+    pub fn parse(text: &'a str) -> Option<Self> {
+        let (name, address, interface) = match text.strip_prefix('[') {
+            Some(quoted) => {
+                let inner = quoted.strip_suffix(']')?;
+                let (name, interface) = match inner.split_once('%') {
+                    Some((name, link)) => (name, Some(if_name_field(link).ok()?)),
+                    None => (inner, None),
+                };
+                (
+                    name,
+                    Some(IpAddr::V6(name.parse::<Ipv6Addr>().ok()?)),
+                    interface,
+                )
+            }
+            None => (text, text.parse::<IpAddr>().ok(), None),
+        };
+        // Neither a DNS nor a NetBIOS name holds a colon: only an IPv6 address
+        // does, and brackets only quote one.
+        if !is_host_name(name) || (address.is_none() && name.contains([':', '[', ']'])) {
+            return None;
+        }
+        let link_local = matches!(address, Some(IpAddr::V6(v6)) if v6.is_unicast_link_local());
+        if address.is_some_and(|address| !is_unicast(address)) || link_local != interface.is_some()
+        {
+            return None;
+        }
+        Some(Self {
+            name,
+            address,
+            interface,
+        })
+    }
+
+    /// The endpoint it is reached at on `port`.
+    #[must_use]
+    pub const fn endpoint(&self, port: u16) -> Endpoint<'a> {
+        Endpoint {
+            host: self.name,
+            address: self.address,
+            interface: self.interface,
+            port,
+        }
+    }
+}
+
+/// A name as written; an address in its canonical form, an IPv6 one
+/// bracketed, with its link when it is link-local: only there is the link
+/// part of the address, so only there does reading the spelling back need it.
+impl fmt::Display for ShareHost<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.name.parse::<IpAddr>() {
+            Ok(IpAddr::V6(v6)) => {
+                write!(f, "[{v6}")?;
+                if let (true, Some(link)) = (v6.is_unicast_link_local(), &self.interface) {
+                    write!(f, "%{}", if_name_str(link))?;
+                }
+                f.write_str("]")
+            }
+            Ok(v4) => write!(f, "{v4}"),
+            Err(_) => f.write_str(self.name),
+        }
+    }
+}
+
+/// A share's source, `//host/share`: as a command line names a share and the
+/// mount table shows one mounted.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ShareSource<'a> {
+    /// The host.
+    pub host: ShareHost<'a>,
+    /// The share.
+    pub share: &'a str,
+}
+
+impl<'a> ShareSource<'a> {
+    /// The share `source` names — one trailing `/` allowed — or `None` for
+    /// one naming no share: no `//`, no share, a path past it, or a host or
+    /// share name a request cannot carry.
+    #[must_use]
+    pub fn parse(source: &'a str) -> Option<Self> {
+        let rest = source.strip_prefix(SHARE_SOURCE_PREFIX)?;
+        let host_end = if rest.starts_with('[') {
+            rest.find(']')? + 1
+        } else {
+            rest.find('/').unwrap_or(rest.len())
+        };
+        let (host, after) = rest.split_at(host_end);
+        let path = after.strip_prefix('/')?;
+        let share = path.strip_suffix('/').unwrap_or(path);
+        if !is_share_name(share) {
+            return None;
+        }
+        Some(Self {
+            host: ShareHost::parse(host)?,
+            share,
+        })
+    }
+}
+
+impl fmt::Display for ShareSource<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{SHARE_SOURCE_PREFIX}{}/{}", self.host, self.share)
+    }
+}
+
+/// The longest source [`ShareSource`] spells: the prefix, the longest host,
+/// the separator and the longest share.
+pub const SHARE_SOURCE_MAX: usize = SHARE_SOURCE_PREFIX.len() + HOST_MAX + 1 + SHARE_NAME_BYTES;
+
+const _: () = assert!(SHARE_SOURCE_MAX <= crate::netattach::OFFER_SOURCE_MAX);
 
 /// The longest host name, in bytes.
 pub const HOST_MAX: usize = 255;
@@ -193,7 +329,10 @@ pub fn is_host_name(host: &str) -> bool {
             .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\\' | '/'))
 }
 
-fn is_account_name(name: &str) -> bool {
+/// Whether `name` may be an account's user or domain: no longer than
+/// [`ACCOUNT_NAME_MAX`], and holding no control character.
+#[must_use]
+pub fn is_account_name(name: &str) -> bool {
     name.len() <= ACCOUNT_NAME_MAX && !name.chars().any(char::is_control)
 }
 
@@ -240,10 +379,11 @@ impl Op {
     }
 }
 
-/// The oldest SMB dialect a connection may settle on: 3.0 unless a caller
-/// raises it. Nothing lowers it.
+/// The oldest SMB dialect a connection may settle on: 3.0 unless a caller or
+/// the machine's `smb.dialect.floor` raises it. Nothing lowers it. Ordered
+/// oldest first, so the higher of two floors is the one that binds.
 #[repr(u8)]
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum DialectFloor {
     /// SMB 3.0.
     #[default]
@@ -255,6 +395,30 @@ pub enum DialectFloor {
 }
 
 impl DialectFloor {
+    /// Every floor, oldest first.
+    pub const ALL: [Self; 3] = [Self::Smb300, Self::Smb302, Self::Smb311];
+
+    /// The newest floor: what a connection is held to while the machine's
+    /// cannot be known, a policy unread never being taken for a weaker one.
+    pub const STRICTEST: Self = Self::ALL[Self::ALL.len() - 1];
+
+    /// The dialect as a store and a command line write it: `3.0`, `3.0.2`
+    /// or `3.1.1`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Smb300 => "3.0",
+            Self::Smb302 => "3.0.2",
+            Self::Smb311 => "3.1.1",
+        }
+    }
+
+    /// The floor [`Self::as_str`] spells as `text`, or `None`.
+    #[must_use]
+    pub fn from_name(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|floor| floor.as_str() == text)
+    }
+
     const fn from_u8(byte: u8) -> Result<Self, Errno> {
         match byte {
             0 => Ok(Self::Smb300),

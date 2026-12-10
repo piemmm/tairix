@@ -12,10 +12,11 @@
 //! file holds nothing it can attach.
 
 use crate::fs::is_component;
-use crate::le::exact_len;
 use crate::netattach::{
-    check_attach_fields, AttachFrame, AttachReply, Presentation, ATTACH_FLAG_READ_ONLY, ATTACH_MAX,
-    ATTACH_REPLY_LEN,
+    check_attach_fields, AttachFrame, AttachReply, Carried, OutcomeFrame, Presentation,
+    ATTACH_FLAG_READ_ONLY, ATTACH_MAX, ATTACH_OUTCOME_ATTACHED, ATTACH_OUTCOME_LEN,
+    ATTACH_OUTCOME_NAME_REFUSED, ATTACH_OUTCOME_TARGET_REFUSED,
+    IMAGE_ATTACH_OUTCOME_ALREADY_ATTACHED, IMAGE_ATTACH_OUTCOME_REFUSED,
 };
 use crate::volume::VolumeFsTypes;
 use crate::Errno;
@@ -298,26 +299,6 @@ impl ImageRefusal {
     }
 }
 
-/// Wire length of an [`ImageAttachReply`]: the outcome (1), the refusal (1), a
-/// pad (2), the errno a target or name was refused with (4), and the
-/// [`AttachReply`], all zero for a refusal.
-pub const IMAGE_ATTACH_REPLY_LEN: usize = 8 + ATTACH_REPLY_LEN;
-
-/// Where the errno of [`ImageAttachReply::TargetRefused`] and
-/// [`ImageAttachReply::NameRefused`] is on the wire.
-const REFUSED_ERRNO: core::ops::Range<usize> = 4..8;
-
-/// The wire outcome of [`ImageAttachReply::Attached`].
-pub const IMAGE_ATTACH_OUTCOME_ATTACHED: u8 = 1;
-/// The wire outcome of [`ImageAttachReply::AlreadyAttached`].
-pub const IMAGE_ATTACH_OUTCOME_ALREADY_ATTACHED: u8 = 2;
-/// The wire outcome of [`ImageAttachReply::Refused`].
-pub const IMAGE_ATTACH_OUTCOME_REFUSED: u8 = 3;
-/// The wire outcome of [`ImageAttachReply::TargetRefused`].
-pub const IMAGE_ATTACH_OUTCOME_TARGET_REFUSED: u8 = 4;
-/// The wire outcome of [`ImageAttachReply::NameRefused`].
-pub const IMAGE_ATTACH_OUTCOME_NAME_REFUSED: u8 = 5;
-
 /// What the kernel answers an image attach.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ImageAttachReply {
@@ -343,34 +324,20 @@ pub enum ImageAttachReply {
 impl ImageAttachReply {
     /// Encode the reply.
     #[must_use]
-    pub fn encode(&self) -> [u8; IMAGE_ATTACH_REPLY_LEN] {
-        let mut out = [0; IMAGE_ATTACH_REPLY_LEN];
-        let (outcome, reply) = match self {
-            Self::Attached(reply) => (IMAGE_ATTACH_OUTCOME_ATTACHED, reply),
-            Self::AlreadyAttached(reply) => (IMAGE_ATTACH_OUTCOME_ALREADY_ATTACHED, reply),
+    pub fn encode(&self) -> [u8; ATTACH_OUTCOME_LEN] {
+        match *self {
+            Self::Attached(reply) => Carried::Volume(reply).encode(ATTACH_OUTCOME_ATTACHED),
+            Self::AlreadyAttached(reply) => {
+                Carried::Volume(reply).encode(IMAGE_ATTACH_OUTCOME_ALREADY_ATTACHED)
+            }
             Self::Refused(why) => {
-                out[0] = IMAGE_ATTACH_OUTCOME_REFUSED;
-                out[1] = why.as_u8();
-                return out;
+                Carried::Refusal(why.as_u8()).encode(IMAGE_ATTACH_OUTCOME_REFUSED)
             }
             Self::TargetRefused(errno) => {
-                return Self::refused(IMAGE_ATTACH_OUTCOME_TARGET_REFUSED, *errno);
+                Carried::Errno(errno).encode(ATTACH_OUTCOME_TARGET_REFUSED)
             }
-            Self::NameRefused(errno) => {
-                return Self::refused(IMAGE_ATTACH_OUTCOME_NAME_REFUSED, *errno);
-            }
-        };
-        out[0] = outcome;
-        out[8..].copy_from_slice(&reply.encode());
-        out
-    }
-
-    /// A reply refusing for the errno named, under `outcome`.
-    fn refused(outcome: u8, errno: Errno) -> [u8; IMAGE_ATTACH_REPLY_LEN] {
-        let mut out = [0; IMAGE_ATTACH_REPLY_LEN];
-        out[0] = outcome;
-        out[REFUSED_ERRNO].copy_from_slice(&errno.as_i32().to_le_bytes());
-        out
+            Self::NameRefused(errno) => Carried::Errno(errno).encode(ATTACH_OUTCOME_NAME_REFUSED),
+        }
     }
 
     /// Decode a reply.
@@ -378,47 +345,19 @@ impl ImageAttachReply {
     /// # Errors
     ///
     /// [`Errno::LengthOutOfRange`] for any length but
-    /// [`IMAGE_ATTACH_REPLY_LEN`]; [`Errno::OutOfRange`] for an unknown outcome,
+    /// [`ATTACH_OUTCOME_LEN`]; [`Errno::OutOfRange`] for an unknown outcome,
     /// refusal or errno, a nonzero pad, a refusal carrying a volume or a volume
     /// carrying a refusal, and the [`AttachReply`]'s own refusals.
     pub fn decode(bytes: &[u8]) -> Result<Self, Errno> {
-        exact_len(bytes, IMAGE_ATTACH_REPLY_LEN).map_err(|_| Errno::LengthOutOfRange)?;
-        if bytes[2..REFUSED_ERRNO.start].iter().any(|&b| b != 0) {
-            return Err(Errno::OutOfRange);
-        }
-        let mut errno = [0; 4];
-        errno.copy_from_slice(&bytes[REFUSED_ERRNO]);
-        let errno = i32::from_le_bytes(errno);
-        let refused: Option<fn(Errno) -> Self> = match bytes[0] {
-            IMAGE_ATTACH_OUTCOME_TARGET_REFUSED => Some(Self::TargetRefused),
-            IMAGE_ATTACH_OUTCOME_NAME_REFUSED => Some(Self::NameRefused),
-            _ => None,
-        };
-        if let Some(refused) = refused {
-            return match Errno::from_i32(errno) {
-                Some(errno) if bytes[1] == 0 && bytes[8..].iter().all(|&b| b == 0) => {
-                    Ok(refused(errno))
-                }
-                _ => Err(Errno::OutOfRange),
-            };
-        }
-        if errno != 0 {
-            return Err(Errno::OutOfRange);
-        }
-        match bytes[0] {
-            IMAGE_ATTACH_OUTCOME_ATTACHED | IMAGE_ATTACH_OUTCOME_ALREADY_ATTACHED
-                if bytes[1] == 0 =>
-            {
-                let reply = AttachReply::decode(&bytes[8..])?;
-                Ok(if bytes[0] == IMAGE_ATTACH_OUTCOME_ATTACHED {
-                    Self::Attached(reply)
-                } else {
-                    Self::AlreadyAttached(reply)
-                })
+        let frame = OutcomeFrame::read(bytes)?;
+        match frame.code() {
+            ATTACH_OUTCOME_ATTACHED => frame.volume().map(Self::Attached),
+            IMAGE_ATTACH_OUTCOME_ALREADY_ATTACHED => frame.volume().map(Self::AlreadyAttached),
+            IMAGE_ATTACH_OUTCOME_REFUSED => {
+                Ok(Self::Refused(ImageRefusal::from_u8(frame.refusal()?)?))
             }
-            IMAGE_ATTACH_OUTCOME_REFUSED if bytes[8..].iter().all(|&b| b == 0) => {
-                Ok(Self::Refused(ImageRefusal::from_u8(bytes[1])?))
-            }
+            ATTACH_OUTCOME_TARGET_REFUSED => frame.errno().map(Self::TargetRefused),
+            ATTACH_OUTCOME_NAME_REFUSED => frame.errno().map(Self::NameRefused),
             _ => Err(Errno::OutOfRange),
         }
     }

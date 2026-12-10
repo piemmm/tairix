@@ -28,16 +28,13 @@
 // --- Pure-Rust program --------------------------------------------------
 #[cfg(all(freestanding, feature = "program"))]
 mod program {
-    extern crate alloc;
-
-    use alloc::vec::Vec;
-
-    use tairix_abi::{Errno, InputMode, OpenFlags};
+    use tairix_abi::{Errno, OpenFlags};
     use tairix_help::BundleHelp;
     use tairix_passwd::{parse, run, SaltSource, Terminal};
-    use tairix_rt::io::{write_stderr_line, Read, Stdin, Stdout, Write};
+    use tairix_rt::io::{write_stderr_line, Stdout};
     use tairix_useradmin::AdminChannel;
     use tairix_users::{Salt, SALT_LEN};
+    use tairix_util::secret::{SecretRefusal, WipedBuf};
 
     /// The production [`AdminChannel`]: the `users_admin` syscall.
     struct RtChannel;
@@ -48,36 +45,13 @@ mod program {
         }
     }
 
-    /// The production [`Terminal`]: prompts on fd 1, the secret read from
-    /// fd 0 with echo off and the cooked default restored either way.
+    /// The production [`Terminal`]: the runtime's one secret read, prompting
+    /// on fd 2 and reading fd 0.
     struct RtTerminal;
 
     impl Terminal for RtTerminal {
-        fn read_secret(&self, prompt: &str) -> Option<Vec<u8>> {
-            let _ = Stdout.write_all(prompt.as_bytes());
-            let _ = tairix_rt::set_input_mode(InputMode::Secret);
-            let mut raw = Vec::new();
-            let ok = loop {
-                let mut byte = [0u8; 1];
-                match Stdin.read(&mut byte).unwrap_or(0) {
-                    0 => break !raw.is_empty(),
-                    _ => match byte[0] {
-                        b'\n' => break true,
-                        b'\r' => {}
-                        other => raw.push(other),
-                    },
-                }
-            };
-            let _ = tairix_rt::set_input_mode(InputMode::Cooked);
-            // The operator cannot see the newline they typed, so it is
-            // supplied explicitly.
-            let _ = Stdout.write_all(b"\n");
-            if ok {
-                Some(raw)
-            } else {
-                raw.fill(0);
-                None
-            }
+        fn read_secret(&self, prompt: &str) -> Result<WipedBuf, SecretRefusal> {
+            tairix_rt::io::ask_secret(prompt)
         }
     }
 

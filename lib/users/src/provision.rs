@@ -43,6 +43,7 @@
 
 use alloc::vec::Vec;
 
+use tairix_abi::system_account as account;
 use tairix_abi::CapabilityId;
 
 use crate::grants::{
@@ -61,7 +62,7 @@ pub const SYSTEM_USERNAME: &str = "system";
 
 /// The [`Uid`] the `system` record names: the kernel's bootstrap
 /// identity, uid 0.
-pub const SYSTEM_UID: Uid = Uid(0);
+pub const SYSTEM_UID: Uid = Uid(account::SYSTEM_UID);
 
 /// Name of the system account's primary group.
 pub const SYSTEM_GROUP: &str = "system";
@@ -81,76 +82,72 @@ pub const SERVICES_GID: Gid = Gid(101);
 /// Name of the device-manager service account.
 pub const DEVMGR_USERNAME: &str = "devmgr";
 
-/// The [`Uid`] of [`DEVMGR_USERNAME`], defined by the cue protocol because
-/// the cue authority admits a device's sounds by it.
-pub const DEVMGR_UID: Uid = Uid(tairix_abi::sound_cue::DEVMGR_UID);
+/// The [`Uid`] of [`DEVMGR_USERNAME`].
+pub const DEVMGR_UID: Uid = Uid(account::DEVMGR_UID);
 
 /// Name of the System Information broker service account.
 pub const SYSINFOD_USERNAME: &str = "sysinfod";
 
 /// The [`Uid`] of [`SYSINFOD_USERNAME`].
-pub const SYSINFOD_UID: Uid = Uid(11);
+pub const SYSINFOD_UID: Uid = Uid(account::SYSINFOD_UID);
 
 /// Name of the seat-manager service account.
 pub const SEATMGR_USERNAME: &str = "seatmgr";
 
 /// The [`Uid`] of [`SEATMGR_USERNAME`].
-pub const SEATMGR_UID: Uid = Uid(12);
+pub const SEATMGR_UID: Uid = Uid(account::SEATMGR_UID);
 
 /// Name of the login service account.
 pub const LOGIN_USERNAME: &str = "login";
 
-/// The [`Uid`] of [`LOGIN_USERNAME`], defined by the cue protocol because the
-/// cue authority admits a session's sounds by it.
-pub const LOGIN_UID: Uid = Uid(tairix_abi::sound_cue::LOGIN_UID);
+/// The [`Uid`] of [`LOGIN_USERNAME`].
+pub const LOGIN_UID: Uid = Uid(account::LOGIN_UID);
 
 /// Name of the network-stack service account.
 pub const NETSTACK_USERNAME: &str = "netstack";
 
-/// The [`Uid`] of [`NETSTACK_USERNAME`], defined by the socket ABI because
-/// every socket client authenticates the stack's deliveries by it.
-pub const NETSTACK_UID: Uid = Uid(tairix_abi::net::NETSTACK_UID);
+/// The [`Uid`] of [`NETSTACK_USERNAME`].
+pub const NETSTACK_UID: Uid = Uid(account::NETSTACK_UID);
 
 /// Name of the sandboxed font-service account.
 pub const FONTD_USERNAME: &str = "fontd";
 
 /// The [`Uid`] of [`FONTD_USERNAME`].
-pub const FONTD_UID: Uid = Uid(15);
+pub const FONTD_UID: Uid = Uid(account::FONTD_UID);
 
 /// Name of the graphical login-screen service account.
 pub const GREETER_USERNAME: &str = "greeter";
 
 /// The [`Uid`] of [`GREETER_USERNAME`].
-pub const GREETER_UID: Uid = Uid(16);
+pub const GREETER_UID: Uid = Uid(account::GREETER_UID);
 
 /// Name of the app-data service account — the only holder of
 /// `CAP_APPDATA_ADMIN`, and the owner of every user's gated per-app store.
 pub const CONFD_USERNAME: &str = "confd";
 
 /// The [`Uid`] of [`CONFD_USERNAME`].
-pub const CONFD_UID: Uid = Uid(17);
+pub const CONFD_UID: Uid = Uid(account::CONFD_UID);
 
 /// Name of the time-synchronisation service account — the only holder of
 /// `CAP_TIME_SET`.
 pub const TIMED_USERNAME: &str = "timed";
 
 /// The [`Uid`] of [`TIMED_USERNAME`].
-pub const TIMED_UID: Uid = Uid(18);
+pub const TIMED_UID: Uid = Uid(account::TIMED_UID);
 
 /// Name of the audio service account — the only holder of
 /// `CAP_AUDIO_DEVICE`, and the one process that speaks `audiochan-v1`.
 pub const AUDIOD_USERNAME: &str = "audiod";
 
 /// The [`Uid`] of [`AUDIOD_USERNAME`].
-pub const AUDIOD_UID: Uid = Uid(19);
+pub const AUDIOD_UID: Uid = Uid(account::AUDIOD_UID);
 
 /// Name of the link-local discovery service account — the one principal the
 /// network stack lets speak multicast DNS.
 pub const DISCOVERYD_USERNAME: &str = "discoveryd";
 
-/// The [`Uid`] of [`DISCOVERYD_USERNAME`], which the stack and every client
-/// authenticate the service by.
-pub const DISCOVERYD_UID: Uid = Uid(tairix_abi::discovery_ipc::DISCOVERYD_UID);
+/// The [`Uid`] of [`DISCOVERYD_USERNAME`].
+pub const DISCOVERYD_UID: Uid = Uid(account::DISCOVERYD_UID);
 
 /// Name of the cue authority's service account — the one principal the audio
 /// service plays a notification for the machine or another session for.
@@ -158,26 +155,26 @@ pub const SOUNDD_USERNAME: &str = "soundd";
 
 /// The [`Uid`] of [`SOUNDD_USERNAME`], which the audio service admits those
 /// tenancies by.
-pub const SOUNDD_UID: Uid = Uid(tairix_abi::sound_cue::SOUNDD_UID);
+pub const SOUNDD_UID: Uid = Uid(account::SOUNDD_UID);
 
 /// Name of the machine-settings service account — the one writer of the
 /// administrator's machine and network configuration.
 pub const SETTINGSD_USERNAME: &str = "settingsd";
 
 /// The [`Uid`] of [`SETTINGSD_USERNAME`].
-pub const SETTINGSD_UID: Uid = Uid(22);
+pub const SETTINGSD_UID: Uid = Uid(account::SETTINGSD_UID);
 
 /// Name of the cooling service account — the only holder of `CAP_GPIO`.
 pub const THERMALD_USERNAME: &str = "thermald";
 
 /// The [`Uid`] of [`THERMALD_USERNAME`].
-pub const THERMALD_UID: Uid = Uid(23);
+pub const THERMALD_UID: Uid = Uid(account::THERMALD_UID);
 
 /// Name of the network-share service account.
 pub const SMBFS_USERNAME: &str = "smbfs";
 
 /// The [`Uid`] of [`SMBFS_USERNAME`].
-pub const SMBFS_UID: Uid = Uid(24);
+pub const SMBFS_UID: Uid = Uid(account::SMBFS_UID);
 
 /// One compiled-in account's specification: the single row both
 /// [`system_accounts`] and [`system_account_uid`] read, so the record

@@ -460,6 +460,50 @@ where
         }
     }
 
+    /// Hold `key` at `generation`, building it only where the cache would
+    /// keep it, and answer whether it is held.
+    ///
+    /// For a value worth nothing unless retained — a consumer that reads only
+    /// what the cache holds — whose `payload_bytes` are known before it is
+    /// built: a miss the band would refuse is counted as refused without
+    /// calling `build`, rather than built and dropped.
+    pub fn hold_or_build<F>(
+        &mut self,
+        generation: &E,
+        key: K,
+        payload_bytes: usize,
+        build: F,
+    ) -> bool
+    where
+        F: FnOnce() -> Option<V>,
+    {
+        let policy = match self.prepare(generation, &key) {
+            Prepared::Uncached => return false,
+            Prepared::Hit => return self.serve_hit(&key).is_some(),
+            Prepared::Miss(policy) => policy,
+        };
+        let cost = payload_bytes.saturating_add(self.entry_metadata_bytes);
+        if !self
+            .pressure
+            .growth_allowance()
+            .permits(policy.class(), self.budget, cost)
+        {
+            self.accounting.record_refusal(policy.class());
+            return false;
+        }
+        let Some(value) = build() else {
+            return false;
+        };
+        match self.admit(policy, key, value) {
+            Some(Served::Cached(_)) => true,
+            Some(Served::Uncached(value)) => {
+                self.discard(value);
+                false
+            }
+            None => false,
+        }
+    }
+
     /// Ready a serving lookup of `key` at `generation`: enter the generation,
     /// enforce the band, and count the hit or the miss.
     fn prepare<Q>(&mut self, generation: &E, key: &Q) -> Prepared
@@ -1801,5 +1845,105 @@ mod tests {
         let rendered = std::format!("{cache:?}");
         assert!(rendered.contains("ReclaimCache"));
         assert!(rendered.contains("entries: 1"));
+    }
+
+    #[test]
+    fn hold_or_build_builds_a_miss_once_and_holds_it() {
+        let (mut cache, _, _) = cache(PressureBand::Normal, Sensitivity::Public);
+        let builds = Cell::new(0);
+        let block = || {
+            builds.set(builds.get() + 1);
+            Some(Block::of(64, 1))
+        };
+        assert!(cache.hold_or_build(&1, 7, 64, block));
+        assert!(cache.hold_or_build(&1, 7, 64, block));
+        assert_eq!(builds.get(), 1);
+        assert_eq!(
+            (cache.accounting().misses(), cache.accounting().hits()),
+            (1, 1)
+        );
+        assert_eq!(cache.charged_bytes(), 64 + METADATA);
+    }
+
+    #[test]
+    fn hold_or_build_never_builds_a_miss_the_band_refuses() {
+        let (mut cache, _, _) = cache(PressureBand::Mild, Sensitivity::Public);
+        let built = Cell::new(0);
+        assert!(!cache.hold_or_build(&1, 7, 64, || {
+            built.set(1);
+            Some(Block::of(64, 1))
+        }));
+        assert_eq!(built.get(), 0);
+        assert_eq!(
+            (cache.accounting().misses(), cache.accounting().refusals()),
+            (1, 1),
+            "counted as get_or_build's refusal is"
+        );
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn hold_or_build_never_builds_a_value_beyond_the_budget() {
+        let (mut cache, _, _) = cache(PressureBand::Normal, Sensitivity::Public);
+        let built = Cell::new(0);
+        assert!(!cache.hold_or_build(&1, 7, 8 * 1024, || {
+            built.set(1);
+            Some(Block::of(8 * 1024, 1))
+        }));
+        assert_eq!(built.get(), 0);
+        assert_eq!(cache.accounting().refusals(), 1);
+    }
+
+    /// A key held when the band moved is shrunk away by the lookup, not served
+    /// and then rebuilt.
+    #[test]
+    fn hold_or_build_answers_a_held_key_under_the_band_now_in_force() {
+        let (mut cache, gauge, _) = cache(PressureBand::Normal, Sensitivity::Public);
+        assert!(cache.hold_or_build(&1, 7, 64, || Some(Block::of(64, 1))));
+        gauge.report(PressureBand::Mild);
+        let built = Cell::new(0);
+        assert!(!cache.hold_or_build(&1, 7, 64, || {
+            built.set(1);
+            Some(Block::of(64, 1))
+        }));
+        assert_eq!(built.get(), 0);
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn hold_or_build_holds_nothing_for_a_failed_build() {
+        let (mut cache, _, _) = cache(PressureBand::Normal, Sensitivity::Public);
+        assert!(!cache.hold_or_build(&1, 7, 64, || None));
+        assert!(cache.is_empty());
+        assert_eq!(cache.accounting().refusals(), 0);
+    }
+
+    /// A value larger than its declared size passes the pre-check and is then
+    /// refused by admission; it is wiped as any value the cache lets go of.
+    #[test]
+    fn hold_or_build_wipes_a_built_value_admission_refuses() {
+        let (mut cache, _, _) =
+            cache_of::<Witness>(PressureBand::Normal, candidate(Sensitivity::UserData));
+        let wipes = Rc::new(Cell::new(0));
+        assert!(!cache.hold_or_build(&1, 7, 64, || {
+            Some(Witness {
+                len: 8 * 1024,
+                wipes: Rc::clone(&wipes),
+            })
+        }));
+        assert_eq!(wipes.get(), 1);
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn hold_or_build_on_a_poisoned_cache_builds_nothing() {
+        let (mut cache, _, _) = cache(PressureBand::Normal, Sensitivity::Public);
+        cache.poison(PoisonCause::LedgerUnderflow);
+        let built = Cell::new(0);
+        assert!(!cache.hold_or_build(&1, 7, 64, || {
+            built.set(1);
+            Some(Block::of(64, 1))
+        }));
+        assert_eq!(built.get(), 0);
     }
 }

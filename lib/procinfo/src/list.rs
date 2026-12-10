@@ -49,6 +49,17 @@ pub enum ListError {
     Sink(Errno),
 }
 
+impl ListError {
+    /// The errno the failure is, the service's own or the sink's.
+    #[must_use]
+    pub const fn errno(self) -> Errno {
+        match self {
+            Self::Call(call) => call.errno(),
+            Self::Sink(errno) => errno,
+        }
+    }
+}
+
 /// Whether a paged walk should carry on past the record just delivered.
 ///
 /// A sink that has taken all the records its caller can hold — a periodic
@@ -205,6 +216,19 @@ mod tests {
     use core::cell::RefCell;
     use tairix_abi::sysinfo::{PageRequest, SysinfoQueryId, SysinfoRequestHeader};
     use tairix_abi::Errno;
+
+    #[test]
+    fn a_walk_failure_is_the_errno_it_was() {
+        assert_eq!(
+            ListError::Call(CallError::PermissionDenied).errno(),
+            Errno::PermissionDenied
+        );
+        assert_eq!(
+            ListError::Call(CallError::Service(Errno::BadMagic)).errno(),
+            Errno::BadMagic
+        );
+        assert_eq!(ListError::Sink(Errno::NoSpace).errno(), Errno::NoSpace);
+    }
 
     #[test]
     fn a_field_shows_what_would_hide_or_command_the_terminal() {

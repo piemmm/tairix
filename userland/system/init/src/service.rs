@@ -27,6 +27,11 @@ use tairix_abi::{
 
 use tairix_enrolment::{validate_service_name, EnrolError};
 
+/// How long a `notify` service may take to announce readiness unless it
+/// declares otherwise (`ready_within=`): room for a device manager settling a
+/// large machine's hardware, never the whole boot held by one wedged start.
+pub const DEFAULT_READY_WINDOW: Duration64 = Duration64::from_secs(90);
+
 /// Default graceful-stop grace period a service is given to exit on its own
 /// before the manager force-terminates it, when its manifest declares none.
 ///
@@ -70,6 +75,7 @@ pub struct ServiceSpec {
     binary_path: String,
     account: u32,
     dependencies: Vec<String>,
+    after: Vec<String>,
     readiness: ReadinessKind,
     requires: Vec<ReadyCondition>,
     provides: Vec<ReadyCondition>,
@@ -79,6 +85,7 @@ pub struct ServiceSpec {
     connect_capability: Option<CapabilityId>,
     limits: Vec<ServiceLimit>,
     watchdog: Duration64,
+    ready_within: Duration64,
 }
 
 impl ServiceSpec {
@@ -110,6 +117,7 @@ impl ServiceSpec {
             binary_path: binary_path.into(),
             account,
             dependencies: dependencies.into(),
+            after: Vec::new(),
             readiness: ReadinessKind::Immediate,
             requires: Vec::new(),
             provides: Vec::new(),
@@ -119,6 +127,7 @@ impl ServiceSpec {
             connect_capability: None,
             limits: Vec::new(),
             watchdog: Duration64::ZERO,
+            ready_within: DEFAULT_READY_WINDOW,
         }
     }
 
@@ -250,11 +259,30 @@ impl ServiceSpec {
         self
     }
 
+    /// Order this service at boot after the services `after` names,
+    /// consuming and returning `self`: it is started only once each has
+    /// settled — announced readiness, ended, or failed with no relaunch to
+    /// come. An order, never a requirement: one that fails releases it rather
+    /// than holding it down, and one not registered orders nothing.
+    #[must_use]
+    pub fn ordered_after(mut self, after: impl Into<Vec<String>>) -> Self {
+        self.after = after.into();
+        self
+    }
+
     /// Set how this service reaches readiness (spawn-implies-ready versus
     /// notify), consuming and returning `self` for chaining.
     #[must_use]
     pub fn with_readiness(mut self, readiness: ReadinessKind) -> Self {
         self.readiness = readiness;
+        self
+    }
+
+    /// Set how long a `notify` start may take to announce readiness before
+    /// it is forced down as having failed, consuming and returning `self`.
+    #[must_use]
+    pub fn with_ready_within(mut self, window: Duration64) -> Self {
+        self.ready_within = window;
         self
     }
 
@@ -306,10 +334,23 @@ impl ServiceSpec {
         &self.dependencies
     }
 
+    /// Names of the services this one is started after at boot
+    /// ([`ordered_after`](Self::ordered_after)).
+    #[must_use]
+    pub fn after(&self) -> &[String] {
+        &self.after
+    }
+
     /// How this service reaches readiness.
     #[must_use]
     pub fn readiness(&self) -> ReadinessKind {
         self.readiness
+    }
+
+    /// How long a `notify` start may take to announce readiness.
+    #[must_use]
+    pub fn ready_within(&self) -> Duration64 {
+        self.ready_within
     }
 
     /// The named readiness conditions that gate this service's start.

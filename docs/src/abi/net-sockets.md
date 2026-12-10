@@ -290,12 +290,17 @@ plays two routers in front of itself, over the shared IPv6 link-local wire.
 
 ## Delivery (`SocketDatagram` / `SocketLinkEvent` / `SocketEcho`)
 
-A `SocketDatagram` is the 52-byte-header-plus-payload frame the stack
+A `SocketDatagram` is the 60-byte-header-plus-payload frame the stack
 `ipc_send`s to a datagram socket's delivery port: the receiving `SocketId`,
 the logical interface it arrived on (a bond, not the member that carried
 it), the peer `SocketAddr` it came from, whether that peer is on the
 arrival interface's own link, whether it was addressed to a group the
-socket joined rather than to this host alone, and the payload. The on-link
+socket joined rather than to this host alone, the monotonic instant the
+stack took it from its interface (`received_at`, read once the stack holds
+it, so never before it arrived), and the payload. The
+instant is what a reader timing an exchange measures from — the clock
+service's round trip among them — so however long the reader took to get to
+the datagram, that time is never counted as time on the wire. The on-link
 verdict is the stack's: the peer is link-local, or reached through one of
 that interface's routes with no gateway. A link-scoped protocol such as
 multicast DNS takes it from here rather than keeping its own copy of the

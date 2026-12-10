@@ -21,10 +21,12 @@
 //!   [`crate::agree`], where a non-contributory result has to be caught
 //!   after the fact.
 //! - **Signing nonces are deterministic (RFC 6979).** The per-signature
-//!   nonce is derived from the private key and the message, so this module
-//!   sources no randomness — and an ECDSA signature cannot leak the private
-//!   key through a repeated or biased nonce, which is how ECDSA is usually
-//!   broken in practice.
+//!   nonce is derived from the private key and the curve's own digest of the
+//!   message, so this module sources no randomness. No caller's prehash is
+//!   ever signed, and no digest is longer than its curve's order, so the
+//!   nonce and the signed scalar are always derived from the same value —
+//!   the agreement whose loss let a long P-521 prehash repeat a nonce
+//!   (RUSTSEC-2026-0662).
 //! - **Signature scalars are fixed-width.** `r` and `s` are field-element
 //!   byte strings, big-endian and zero-padded, which is what SSH's `mpint`
 //!   encoder consumes; no DER is produced or parsed.

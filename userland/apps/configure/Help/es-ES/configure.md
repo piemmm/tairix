@@ -92,6 +92,12 @@ afectado — nunca cambia un resultado.
   unos kilobytes en reposo y megabytes cuando están llenos: el
   presupuesto lleva muchas conexiones tranquilas o menos conexiones
   activas, según sea la carga en realidad.
+- `smb.dialect.floor` — `3.0`, `3.0.2` o `3.1.1`: la versión más antigua
+  de SMB con la que se llega a un recurso compartido de red. `3.0` (el valor
+  predeterminado) llega a todos los servidores que este sistema puede
+  alcanzar; un mínimo más alto rechaza un servidor que no lo hable, también
+  cuando se rehace una conexión caída. Toda conexión va cifrada, se elija
+  la que se elija.
 - `time.servers` — `none` o una lista de servidores de hora de red
   separada por comas, cada uno un nombre de host o una dirección. `none`
   (el valor por omisión) no nombra ningún servidor propio: el reloj se

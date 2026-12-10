@@ -73,6 +73,17 @@ controllo — montare e smontare spettano al gestore di file e al comando
 `mount` — e un volume il cui formato non ha una capacità fissa lo dice
 anziché mostrare una barra. `df` riporta le stesse cifre in una shell.
 
+**Sharing** elenca le condivisioni di rete collegate che puoi vedere,
+nell'ordine in cui le cercheresti — il nome di ciascuna, il computer su cui si
+trova, dove viene mostrata, se è di sola lettura o
+*shared by an administrator*, e se il suo server è *connected*, *reconnecting*,
+*unreachable* o *degraded* — e imposta la versione più vecchia di SMB con cui
+si può raggiungere una condivisione; la modifica attende *Apply*, che chiede
+un account autorizzato a farla. Ogni connessione è cifrata, qualunque versione
+sia scelta. Collega una condivisione con `mount` e
+scollegala con `unmount`; questo computer non offre ancora nulla ad altre
+macchine.
+
 **Files** imposta il modo in cui funziona il gestore di file: dove si apre una
 nuova finestra e come mostra e ordina ciò che elenca, se mostra la colonna dei
 luoghi e la barra degli strumenti, se le cartelle restano in cima, quali

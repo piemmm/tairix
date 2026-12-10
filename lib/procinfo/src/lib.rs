@@ -164,7 +164,7 @@ pub use audio::{
     StreamScope, AUDIO_DEVICE_HEADER, AUDIO_PAGE, AUDIO_STREAM_HEADER,
 };
 #[cfg(all(freestanding, feature = "program"))]
-pub use client::{IpcTransport, NamedSource, OpenError};
+pub use client::{BoundedTransport, IpcTransport, NamedSource, OpenError};
 pub use composition::{memory_composition, MemoryPart};
 pub use cputime::{for_each_cpu_time, CpuTotals, CPU_TIME_PAGE};
 pub use dma::{for_each_dma_group, for_each_dma_node, for_each_dma_unit, DMA_PAGE};
@@ -175,11 +175,13 @@ pub use human::{
 };
 pub use hwtree::{bus_order, class_label, depth_of, fetch_tree, keep_with_ancestors, HW_TREE_PAGE};
 pub use kstats::{
-    for_each_cache_ledger, for_each_cpu_load, for_each_desktop_frame_report, for_each_irq,
-    for_each_net_bond_member, for_each_net_interface, for_each_reclaim_class, memory_pressure,
-    memory_pressure_band, memory_total_bytes, memory_total_for_budget, net_stack_defence,
-    platform_compatible, ramzip_stats, system_config, CACHE_LEDGER_PAGE, CPU_LOAD_PAGE,
-    DESKTOP_FRAME_PAGE, IRQ_PAGE, NET_INTERFACE_PAGE, RECLAIM_PAGE,
+    config_reading, config_reading_of, for_each_cache_ledger, for_each_cpu_load,
+    for_each_desktop_frame_report, for_each_irq, for_each_net_bond_member, for_each_net_interface,
+    for_each_reclaim_class, memory_pressure, memory_pressure_band, memory_total_bytes,
+    memory_total_for_budget, net_stack_defence, platform_compatible, ramzip_stats, refusal_began,
+    system_config, unanswered_again, ConfigFollower, ConfigReading, ANSWER_WITHIN_NS,
+    CACHE_LEDGER_PAGE, CPU_LOAD_PAGE, DESKTOP_FRAME_PAGE, IRQ_PAGE, NET_INTERFACE_PAGE,
+    RECLAIM_PAGE, UNANSWERED_RETRY_BASE_NS,
 };
 pub use list::{field_lossy, walk_pages, walk_pages_with, walk_records, ListError, WalkStep};
 pub use mount::{
@@ -215,8 +217,8 @@ pub use resolve::{
 };
 pub use transport::{Output, Transport};
 pub use users::{
-    for_each_group, for_each_user, group_names, self_account, user_name, user_names,
-    GROUP_DIRECTORY_PAGE, USER_DIRECTORY_PAGE,
+    first_group, first_user, for_each_group, for_each_user, group_named, group_names, self_account,
+    user_name, user_named, user_names, GROUP_DIRECTORY_PAGE, USER_DIRECTORY_PAGE,
 };
 pub use valueread::{read_value, MAX_VALUE_LEN};
 
@@ -269,6 +271,6 @@ const _: () = {
     assert!(fits(GROUP_DIRECTORY_PAGE, GroupDirectoryRecord::WIRE_LEN));
 };
 pub use volume::{
-    availability_marker, availability_name, medium_name, mount_name_bytes, source_text,
+    availability_marker, availability_name, medium_name, mount_name, source_text, standing_name,
     volume_health_name, write_medium_facts, VolumeBytes,
 };

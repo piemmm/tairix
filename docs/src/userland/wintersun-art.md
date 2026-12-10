@@ -135,7 +135,9 @@ no tile at all draws its flat mid tone at its standing height.
 The splat therefore always draws, and a frame is never dropped over a
 texture. Tiles live in a `lib/reclaim` cache budgeted from the memory the
 machine reported, generationed on the quality they were synthesised at — shed
-an octave and every held tile is stale by definition.
+an octave and every held tile is stale by definition. A tile the pressure band
+would refuse is never synthesised, because the frame reads only tiles the
+cache holds.
 
 Allocation is fallible throughout: a machine too short for a tile gets a
 typed error, never an abort.

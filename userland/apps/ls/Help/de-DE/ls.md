@@ -46,6 +46,9 @@ sortiert) wird, und `--time-style` — oder `--full-time` — legt sein
 Format fest. Die Spalte der Link-Anzahl gibt an, wie viele
 Verzeichniseinträge die Datei benennen, so wie das Dateisystem selbst es
 festhält; ein Format, das keine Anzahl führt, antwortet `1`.
+Ein `+` nach den Berechtigungsbits kennzeichnet eine Datei, über deren
+Zugriff zusätzlich eine Zugriffssteuerungsliste entscheidet: Die Bits
+allein sagen dann nicht, wer sie erreichen darf.
 
 Eine symbolische Verknüpfung erscheint mit dem Typbuchstaben `l` und im
 Langformat als `name -> target` — das Ziel genau so, wie es gespeichert

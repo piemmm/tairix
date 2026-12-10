@@ -23,6 +23,11 @@ resolves one. Another user's private volume lists neither its file name
 nor the directories it is bound at, so it is named by where it is
 mounted in `/Storage`.
 
+A network share is also named by the `//host/share` it was mounted from
+(`//office/photos`), however its host is written — a name in any case, an
+address in any spelling — and its share in any case, as SMB compares
+names.
+
 A volume whose device was removed while it still held uncommitted
 writes stays visible as `unavailable-dirty` in the mount listing, and a
 plain `unmount` refuses: its retained data is held for a verified
@@ -61,6 +66,8 @@ volumes and the system's view bindings are not detachable.
   `Workbench.adf`.
 - `unmount --force usb1` — retract an unavailable volume, discarding
   its retained uncommitted data.
+- `unmount //office/photos` — detach the network share mounted from
+  `//office/photos`.
 
 ## EXIT STATUS
 

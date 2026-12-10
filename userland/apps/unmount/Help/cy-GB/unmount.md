@@ -24,6 +24,11 @@ mae `mount` yn datrys un. Nid yw cyfrol breifat defnyddiwr arall yn
 dangos enw ei ffeil na'r cyfeiriaduron y'i rhwymwyd iddynt, felly fe'i
 henwir wrth y man lle mae wedi'i gosod yn `/Storage`.
 
+Enwir rhanniad rhwydwaith hefyd gan y `//gwesteiwr/rhanniad` y'i gosodwyd
+ohono (`//office/photos`), sut bynnag yr ysgrifennir ei westeiwr — enw
+mewn unrhyw achos, cyfeiriad mewn unrhyw ffurf — a'i rannu mewn unrhyw
+achos, fel y mae SMB yn cymharu enwau.
+
 Mae cyfrol y tynnwyd ei dyfais tra oedd ysgrifeniadau heb eu cadarnhau
 yn aros yn weladwy fel `unavailable-dirty` yn y rhestr osodiadau, ac
 mae `unmount` plaen yn gwrthod: cedwir ei data wedi'i gadw ar gyfer
@@ -67,6 +72,8 @@ system yn ddatgysylltadwy.
   `Workbench.adf`.
 - `unmount --force usb1` — tynnu cyfrol nad yw ar gael gan daflu ei
   data a gadwyd heb ei gadarnhau.
+- `unmount //office/photos` — datgysylltu'r rhanniad rhwydwaith a osodwyd
+  o `//office/photos`.
 
 ## EXIT STATUS
 

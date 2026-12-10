@@ -299,10 +299,14 @@ hidden character it needs is `lib/visible`'s (`docs/src/lib/visible.md`).
   permission bits, or clauses of `r`, `w` and `x`.
 * `retry` — the two retry schedules. `RetryLadder` is for waiting on
   something that has not appeared yet and has no readiness event: a
-  bounded, doubling one-shot ladder, so a boot on which the thing never
-  appears ends after the ladder's finite length rather than a poll loop.
-  The clock service's server selection and RTC read climb it; what waits on
-  a volume being mounted waits on the mount table's notice instead.
+  doubling one-shot ladder, never a poll loop. `advance` ends it after the
+  ladder's finite length, so a boot on which the thing never appears stops
+  asking; `advance_held` keeps asking at the last wait, for a reading a
+  service cannot do without. The clock service's RTC read climbs the first,
+  and a reading the information service did not answer the second
+  (`tairix_procinfo::unanswered_again`); what waits on a volume being
+  mounted, a configuration moving or a lease naming a server waits on a
+  notice instead.
   `RestartPacer` is for restarting
   something that keeps dying: a capped, doubling, saturating delay,
   forgotten once a restart stays up for a stable window. What fails may be
@@ -430,8 +434,10 @@ hidden character it needs is `lib/visible`'s (`docs/src/lib/visible.md`).
   decodes (process names, volume labels, mount targets) and the names the file
   manager, the document host, View and Music show pass through it, and every refusal that
   quotes such a name is headlined by `refusal_headline` — “name” could not
-  be opened, saved, mounted — so what hides in it is shown there too. `fold`
-  and `folded` are
+  be opened, saved, mounted — so what hides in it is shown there too.
+  `whole_characters` drops the character a cut fell inside, so a field a
+  table kept only the start of (`procinfo::source_text`) never shows U+FFFD
+  for what is missing. `fold` and `folded` are
   the letters a reader looks a name up by — a Latin-1 letter folded to the
   letter it is written on, every letter in lower case — and `reader_order`
   the order a list of names is read in: the folded letters, then the bytes,

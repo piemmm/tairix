@@ -444,10 +444,13 @@ impl Port {
         }
 
         // A port that restricts who may send is privileged, and so is a
-        // reserved well-known rendezvous id (a squatter must not claim a
-        // service's traffic); binding either requires IPC_BIND_PRIVILEGED.
-        if (!required_send_caps.is_empty() || tairix_abi::ipc::is_reserved_endpoint(id.0))
-            && !creator.has(tairix_abi::CapabilityId::IPC_BIND_PRIVILEGED)
+        // reserved well-known rendezvous id, which only its owner binds: a
+        // squatter must not claim a service's traffic. No port is a seat's.
+        let owner = tairix_abi::ipc::reserved_owner(id.0);
+        let not_owner = owner.is_some_and(|owner| !owner.admits(creator.owner().0, false));
+        if not_owner
+            || ((!required_send_caps.is_empty() || owner.is_some())
+                && !creator.has(tairix_abi::CapabilityId::IPC_BIND_PRIVILEGED))
         {
             record(audit, AuditEvent::PortCreateDenied, &[id_field]);
             return Err(Errno::PermissionDenied);

@@ -45,6 +45,9 @@ laquelle des quatre marques est affichée (et sert au tri), et
 nombre de liens indique combien d'entrées de répertoire nomment le
 fichier, telle que le système de fichiers lui-même l'enregistre ; un
 format qui n'en tient pas le compte répond `1`.
+Un `+` après les bits de permission signale un fichier dont l'accès est
+aussi décidé par une liste de contrôle d'accès : les bits seuls ne disent
+pas qui peut l'atteindre.
 
 Un lien symbolique s'affiche avec la lettre de type `l` et, au format
 long, sous la forme `name -> target` — la cible exactement telle qu'elle

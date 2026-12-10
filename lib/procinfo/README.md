@@ -103,6 +103,18 @@ The crate provides:
 - `read_value` / `MAX_VALUE_LEN` — that resolver's value rendered as the bytes
   a reader consumes, bounded so a caller can size a pipe write against it.
 
+- `config_reading` / `config_reading_of` / `ConfigReading` — the machine
+  configuration as a service acting on it reads it, through the
+  `SYSTEM_CONFIG` relay or from a read of its own: the document, a store not
+  served yet, a document refused, or a service out of reach. One mapping
+  serves both sources.
+- `ConfigFollower` — what of the configuration is in force across readings:
+  the documented defaults while the store is not served and nothing has been
+  read, nothing while the first readings fail, the last word through a store
+  that goes away or a reading that fails, an unanswered reading asked again
+  (`unanswered_again`) until it is answered, and the start of a run of refused
+  readings (`refusal_began`), which a service states once.
+
 Each consuming tool keeps its own argument grammar, usage banner, and error
 enum; this crate owns only the parts they share.
 
@@ -115,7 +127,9 @@ binary lands):
 - `IpcTransport` — a `Transport` that carries a framed `sysinfo-v1` request to
   `/System/Services/sysinfod.app/Run` over the well-known `SYSINFO_ENDPOINT` IPC call
   (`tairix_rt::ipc_call`) and unwraps the reply frame (`decode_reply`),
-  surfacing a per-query refusal as the exact `Errno`.
+  surfacing a per-query refusal as the exact `Errno`. `BoundedTransport` is
+  the same call held to a deadline (`ANSWER_WITHIN_NS`, or the caller's own),
+  for a service whose loop must not wait on a stalled information service.
 - `NamedSource` / `OpenError` — the one open-by-name path for a readable
   source a tool was given: a path or stream reference through the kernel, an
   `info:`/`state:`/`stats:` value through the broker (which no kernel backing

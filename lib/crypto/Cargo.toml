@@ -117,12 +117,12 @@ x25519-dalek = { version = "=3.0.0", default-features = false, features = ["stat
 # SSH's `ecdh-sha2-nistp*` and `ecdsa-sha2-nistp*`. One vetted implementation
 # per curve over one shared `elliptic-curve` core, so three curve families
 # cost one audit surface. `default-features = false` drops `std` and the
-# PKCS#8 encoders; signing uses RFC 6979 deterministic nonces, so no
-# randomness is drawn here and a repeated nonce — the usual way ECDSA is
-# broken — cannot happen.
+# PKCS#8 encoders. Signing takes the curve's own digest of the message and an
+# RFC 6979 nonce, so no randomness is drawn here and no caller's prehash is
+# ever signed. `p521` 0.14.1 is the RUSTSEC-2026-0662 fix.
 p256 = { version = "=0.14.0", default-features = false, features = ["arithmetic", "ecdh", "ecdsa"] }
 p384 = { version = "=0.14.0", default-features = false, features = ["arithmetic", "ecdh", "ecdsa"] }
-p521 = { version = "=0.14.0", default-features = false, features = ["arithmetic", "ecdh", "ecdsa"] }
+p521 = { version = "=0.14.1", default-features = false, features = ["arithmetic", "ecdh", "ecdsa"] }
 # The constant-time big-integer arithmetic the curve stack above already
 # pulls in, named directly for the RFC 3526 finite-field groups. No vetted
 # pure-Rust FFDH crate exists; the group operation is one Montgomery modular

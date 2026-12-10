@@ -2253,6 +2253,7 @@ fn sysinfo_emit_record_sizes(out: &mut String) {
             "TAIRIX_MOUNT_REPLAY_UNCONFIRMED",
             MountAvailability::ReplayUnconfirmed,
         ),
+        ("TAIRIX_MOUNT_UNREACHABLE", MountAvailability::Unreachable),
     ];
     for (name, state) in mount_availabilities {
         let _ = writeln!(out, "#define {name} ((uint8_t){}u)", state.as_u8());
@@ -3636,6 +3637,7 @@ const fn notice_topic_macro_suffix(topic: NoticeTopic) -> &'static str {
         NoticeTopic::Network => "NETWORK",
         NoticeTopic::DisplayOutput => "DISPLAY_OUTPUT",
         NoticeTopic::CueAuthority => "CUE_AUTHORITY",
+        NoticeTopic::Configuration => "CONFIGURATION",
     }
 }
 
@@ -4365,7 +4367,7 @@ fn emit_attach_contract(out: &mut String) {
          * name_len bytes of the catalog name, then target_len bytes of the directory\n\
          * the volume is also bound at, and nothing after. An image attach's version\n\
          * is TAIRIX_IMAGE_ATTACH_VERSION and a network attach's TAIRIX_FSSERVE_VERSION;\n\
-         * an image attach with no name is named by the kernel. `presentation` is a\n\
+         * an attach with no name is named by the kernel. `presentation` is a\n\
          * TAIRIX_PRESENTATION_*, and uid, gid, dir_mode and file_mode are zero but\n\
          * for EXPLICIT. A network attach may set TAIRIX_ATTACH_FLAG_READ_ONLY and\n\
          * has `own` zero. An image attach may set READ_ONLY or\n\
@@ -4526,28 +4528,29 @@ fn emit_replay_contract(out: &mut String) {
 /// Emit the replies `fsserve_attach()` and `image_attach()` write.
 fn emit_attach_replies(out: &mut String) {
     use std::fmt::Write as _;
-    use tairix_abi::imageattach::{
-        ImageRefusal, IMAGE_ATTACH_OUTCOME_ALREADY_ATTACHED, IMAGE_ATTACH_OUTCOME_ATTACHED,
-        IMAGE_ATTACH_OUTCOME_NAME_REFUSED, IMAGE_ATTACH_OUTCOME_REFUSED,
-        IMAGE_ATTACH_OUTCOME_TARGET_REFUSED, IMAGE_ATTACH_REPLY_LEN,
+    use tairix_abi::imageattach::ImageRefusal;
+    use tairix_abi::netattach::{
+        ATTACH_OUTCOME_ATTACHED, ATTACH_OUTCOME_LEN, ATTACH_OUTCOME_NAME_REFUSED,
+        ATTACH_OUTCOME_TARGET_REFUSED, ATTACH_REPLY_FLAG_READ_ONLY, ATTACH_REPLY_LEN,
+        IMAGE_ATTACH_OUTCOME_ALREADY_ATTACHED, IMAGE_ATTACH_OUTCOME_REFUSED,
     };
-    use tairix_abi::netattach::{ATTACH_REPLY_FLAG_READ_ONLY, ATTACH_REPLY_LEN};
     use tairix_abi::volume::{VOLUME_ID_LEN, VOLUME_NAME_MAX};
     out.push_str(
         "/* What an attach answers: the volume's identity, which a detach names, and\n\
          * the name it took in /Storage, valid for name_len bytes; `flags` holds\n\
          * TAIRIX_ATTACH_REPLY_FLAG_READ_ONLY for a volume that takes no writes.\n\
-         * fsserve_attach() writes one alone, image_attach() one within a\n\
-         * tairix_image_attach_reply_t whose `outcome` is a\n\
-         * TAIRIX_IMAGE_ATTACH_OUTCOME_*: a REFUSED one names a TAIRIX_IMAGE_REFUSAL_*,\n\
-         * a TARGET_REFUSED one in `refused_errno` the TAIRIX_E_* the directory the\n\
-         * volume was also to be shown at refused it with, and a NAME_REFUSED one\n\
-         * there the TAIRIX_E_* the name asked for it was refused with, each\n\
-         * leaving `volume` zero and nothing attached, though a volume a\n\
-         * TARGET_REFUSED attach mounted first stays until the system takes it\n\
-         * out where the caller was being killed or the volume was in use, a retry\n\
-         * being refused TAIRIX_E_BUSY until then; every field an outcome does not\n\
-         * name is zero. */\n",
+         * fsserve_attach() and image_attach() each write one within a\n\
+         * tairix_attach_outcome_t whose `outcome` is a TAIRIX_ATTACH_OUTCOME_*, or\n\
+         * from image_attach() alone a TAIRIX_IMAGE_ATTACH_OUTCOME_*: a REFUSED one\n\
+         * names a TAIRIX_IMAGE_REFUSAL_*, a TARGET_REFUSED one in `refused_errno` the\n\
+         * TAIRIX_E_* the directory the volume was also to be shown at refused it\n\
+         * with, and a NAME_REFUSED one there the TAIRIX_E_* the name asked for it\n\
+         * was refused with, each leaving `volume` zero and nothing attached, though\n\
+         * a volume a TARGET_REFUSED image attach mounted first stays until the\n\
+         * system takes it out where the caller was being killed or the volume was\n\
+         * in use, a retry being refused TAIRIX_E_BUSY until then, and a refused\n\
+         * network attach leaves its offer to be attached again; every field an\n\
+         * outcome does not name is zero. */\n",
     );
     let _ = writeln!(out, "#define TAIRIX_ATTACH_REPLY_LEN {ATTACH_REPLY_LEN}u");
     let _ = writeln!(
@@ -4556,19 +4559,28 @@ fn emit_attach_replies(out: &mut String) {
     );
     let _ = writeln!(
         out,
-        "#define TAIRIX_IMAGE_ATTACH_REPLY_LEN {IMAGE_ATTACH_REPLY_LEN}u"
+        "#define TAIRIX_ATTACH_OUTCOME_LEN {ATTACH_OUTCOME_LEN}u"
     );
     for (name, value) in [
-        ("ATTACHED", IMAGE_ATTACH_OUTCOME_ATTACHED),
-        ("ALREADY_ATTACHED", IMAGE_ATTACH_OUTCOME_ALREADY_ATTACHED),
-        ("REFUSED", IMAGE_ATTACH_OUTCOME_REFUSED),
-        ("TARGET_REFUSED", IMAGE_ATTACH_OUTCOME_TARGET_REFUSED),
-        ("NAME_REFUSED", IMAGE_ATTACH_OUTCOME_NAME_REFUSED),
+        ("TAIRIX_ATTACH_OUTCOME_ATTACHED", ATTACH_OUTCOME_ATTACHED),
+        (
+            "TAIRIX_IMAGE_ATTACH_OUTCOME_ALREADY_ATTACHED",
+            IMAGE_ATTACH_OUTCOME_ALREADY_ATTACHED,
+        ),
+        (
+            "TAIRIX_IMAGE_ATTACH_OUTCOME_REFUSED",
+            IMAGE_ATTACH_OUTCOME_REFUSED,
+        ),
+        (
+            "TAIRIX_ATTACH_OUTCOME_TARGET_REFUSED",
+            ATTACH_OUTCOME_TARGET_REFUSED,
+        ),
+        (
+            "TAIRIX_ATTACH_OUTCOME_NAME_REFUSED",
+            ATTACH_OUTCOME_NAME_REFUSED,
+        ),
     ] {
-        let _ = writeln!(
-            out,
-            "#define TAIRIX_IMAGE_ATTACH_OUTCOME_{name} ((uint8_t){value}u)"
-        );
+        let _ = writeln!(out, "#define {name} ((uint8_t){value}u)");
     }
     for raw in 0..=u8::MAX {
         if let Ok(refusal) = ImageRefusal::from_u8(raw) {
@@ -4588,13 +4600,13 @@ fn emit_attach_replies(out: &mut String) {
          \x20   uint8_t reserved0[6];\n\
          \x20   uint8_t name[{VOLUME_NAME_MAX}];\n\
          }} tairix_attach_reply_t;\n\
-         typedef struct tairix_image_attach_reply {{\n\
+         typedef struct tairix_attach_outcome {{\n\
          \x20   uint8_t outcome;\n\
          \x20   uint8_t refusal;\n\
          \x20   uint8_t reserved0[2];\n\
          \x20   int32_t refused_errno;\n\
          \x20   tairix_attach_reply_t volume;\n\
-         }} tairix_image_attach_reply_t;\n\n"
+         }} tairix_attach_outcome_t;\n\n"
     );
 }
 
@@ -7329,7 +7341,7 @@ mod tests {
             (Presentation::Shared, "PRESENTATION_SHARED"),
         ] {
             let attach = NetworkAttach {
-                name: "share",
+                name: Some("share"),
                 presentation,
                 read_only: true,
                 target: None,
@@ -7411,8 +7423,10 @@ mod tests {
     /// named by its code, so a C caller reads the reply in place.
     #[test]
     fn syscall_header_lays_the_attach_replies_out_as_lib_abi_encodes_them() {
-        use tairix_abi::imageattach::{ImageAttachReply, ImageRefusal, IMAGE_ATTACH_REPLY_LEN};
-        use tairix_abi::netattach::{AttachReply, ATTACH_REPLY_LEN};
+        use tairix_abi::imageattach::{ImageAttachReply, ImageRefusal};
+        use tairix_abi::netattach::{
+            AttachReply, NetworkAttachReply, ATTACH_OUTCOME_LEN, ATTACH_REPLY_LEN,
+        };
         use tairix_abi::volume::{VOLUME_ID_LEN, VOLUME_NAME_MAX};
         let h = body("tairix_syscall.h");
         let mut volume_id = [0; VOLUME_ID_LEN];
@@ -7445,7 +7459,7 @@ mod tests {
         assert_eq!(
             c_field_offsets_with(
                 &h,
-                "tairix_image_attach_reply",
+                "tairix_attach_outcome",
                 &[("tairix_attach_reply_t", ATTACH_REPLY_LEN, 1)]
             ),
             vec![
@@ -7455,22 +7469,25 @@ mod tests {
                 ("volume".to_owned(), 8),
             ]
         );
-        assert_eq!(8 + ATTACH_REPLY_LEN, IMAGE_ATTACH_REPLY_LEN);
+        assert_eq!(8 + ATTACH_REPLY_LEN, ATTACH_OUTCOME_LEN);
         assert_line(
             &h,
-            &format!("#define TAIRIX_IMAGE_ATTACH_REPLY_LEN {IMAGE_ATTACH_REPLY_LEN}u"),
+            &format!("#define TAIRIX_ATTACH_OUTCOME_LEN {ATTACH_OUTCOME_LEN}u"),
         );
-        for (outcome, name) in [
+        for (wire, name) in [
             (
-                ImageAttachReply::Attached(reply),
-                "IMAGE_ATTACH_OUTCOME_ATTACHED",
+                ImageAttachReply::Attached(reply).encode(),
+                "ATTACH_OUTCOME_ATTACHED",
             ),
             (
-                ImageAttachReply::AlreadyAttached(reply),
+                NetworkAttachReply::Attached(reply).encode(),
+                "ATTACH_OUTCOME_ATTACHED",
+            ),
+            (
+                ImageAttachReply::AlreadyAttached(reply).encode(),
                 "IMAGE_ATTACH_OUTCOME_ALREADY_ATTACHED",
             ),
         ] {
-            let wire = outcome.encode();
             assert_byte(&h, name, wire[0]);
             assert_eq!(wire[1], 0, "an attached volume carries no refusal");
             assert_eq!(wire[8..], reply.encode());
@@ -7498,23 +7515,31 @@ mod tests {
     }
 
     /// A refused target and a refused name are each named by the outcome
-    /// `lib/abi` encodes, the errno where the encoder writes it, and nothing
-    /// else.
+    /// `lib/abi` encodes for an image attach and a network attach alike, the
+    /// errno where the encoder writes it, and nothing else.
     #[test]
     fn syscall_header_names_the_refused_target_and_name_outcomes() {
         use tairix_abi::imageattach::ImageAttachReply;
+        use tairix_abi::netattach::NetworkAttachReply;
         let h = body("tairix_syscall.h");
-        for (reply, outcome) in [
+        for (wire, outcome) in [
             (
-                ImageAttachReply::TargetRefused(Errno::NotEmpty),
-                "IMAGE_ATTACH_OUTCOME_TARGET_REFUSED",
+                ImageAttachReply::TargetRefused(Errno::NotEmpty).encode(),
+                "ATTACH_OUTCOME_TARGET_REFUSED",
             ),
             (
-                ImageAttachReply::NameRefused(Errno::NotEmpty),
-                "IMAGE_ATTACH_OUTCOME_NAME_REFUSED",
+                NetworkAttachReply::TargetRefused(Errno::NotEmpty).encode(),
+                "ATTACH_OUTCOME_TARGET_REFUSED",
+            ),
+            (
+                ImageAttachReply::NameRefused(Errno::NotEmpty).encode(),
+                "ATTACH_OUTCOME_NAME_REFUSED",
+            ),
+            (
+                NetworkAttachReply::NameRefused(Errno::NotEmpty).encode(),
+                "ATTACH_OUTCOME_NAME_REFUSED",
             ),
         ] {
-            let wire = reply.encode();
             assert_byte(&h, outcome, wire[0]);
             assert_eq!(wire[4..8], Errno::NotEmpty.as_i32().to_le_bytes());
             assert!(

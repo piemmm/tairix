@@ -345,6 +345,30 @@ fn a_record_read_late_brings_a_believed_clocks_first_query_forward() {
     assert_eq!(client.reconsider(chip, seen_at(later), now, 0), None);
 }
 
+/// A replacement held past the poll floor stays held when the record arrives
+/// with a reason to doubt the clock: the reason makes the query urgent, not
+/// sooner than the last request allows.
+#[test]
+fn a_record_read_late_never_brings_a_query_inside_the_floor() {
+    let chip = reading(plausible(), WallTimeState::Firmware);
+    let floor = Duration64::from_secs(64);
+    let mut client = TimeSync::new(
+        1,
+        DEFAULT_REFRESH,
+        chip,
+        SyncRecord::EMPTY,
+        Duration64::ZERO,
+        0,
+    )
+    .not_before(floor);
+    let later = Time64::from_secs(plausible().secs() + 86_400);
+    assert_eq!(
+        client.reconsider(chip, seen_at(later), Duration64::from_secs(10), 0),
+        Some(SyncReason::WentBackwards)
+    );
+    assert_eq!(client.next_deadline(), Some(floor));
+}
+
 #[test]
 fn a_record_that_gives_no_reason_or_arrives_after_a_request_changes_nothing() {
     let chip = reading(plausible(), WallTimeState::Firmware);

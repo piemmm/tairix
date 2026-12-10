@@ -70,6 +70,7 @@ dropped is a category the surface then has to lie about.
 | **DS32** | A desktop row posts only what its choice changed, follows `settings_generation`, and adopts only its newest answer: today an immediate pane posts its whole key group from the reading it opened on, so a later choice there puts back a key another writer moved since (the backdrop menu's `icons`/`sort` under Wallpaper), and its desk adopts every answer as Files no longer does | DS3, DS31 | DS32 | planned |
 | **DS33** | The session re-reads a settings store it could not read on a backoff of its own, rather than only when the next change is asked, and answers an ask a later one displaced with the outcome of the job that carried its values, never `Busy` for a change that was published | DS3 | DS33 | planned |
 | **DS34** | Settings hygiene: a reading never rebuilds the form while a choice list is open on another row; one `pick`/`set` pair (`machine.rs` repeats `form.rs`'s); one reading-desk client half for the mount, machine, network, account and files readers; refusals stated in words, not `Errno` debug names | DS3 | DS34 | planned |
+| **DS35** | Sharing — the network shares the reader can see connected, one row each with its server's standing as the mount table states it, in the words Storage uses (followed through the `Mounts` notice while the pane is on show, a standing restating its own row); the machine's SMB floor (`smb.dialect.floor`) staged through the one `configure` run and re-read on the `Configuration` notice; and the stated absence of any server of this computer's own | DS5, DS6, `plans/SMB.md` SMB13 | §2, §3 | done |
 
 **DS9a, the plumbing the pane composes.** DS9's read half needs three
 answers of different authority, and its write half needs tools an
@@ -132,10 +133,12 @@ re-derived:
   an apply spends it and the caller draws another, and an apply with none
   held is refused rather than salted predictably.
 
-**The honest shape of the deliverable.** Six of the categories the desktop
-should offer have no subsystem beneath them today: there is no Bluetooth stack,
-no print/scan stack, no touchpad or touch input driver, no 802.11 driver, and
-no file/screen sharing server anywhere in the tree. Theme is a seventh: the
+**The honest shape of the deliverable.** Some of what the desktop should
+offer has no subsystem beneath it: there is no Bluetooth stack, no print/scan
+stack and no 802.11 driver, a touchscreen has nothing to set while there is
+one screen, and no server shares this computer's folders or screen (Sharing
+states that on its THIS COMPUTER plate, beside the network shares it reaches
+as a client). Theme is another: the
 appearance and the picture it would gather are each set on their own panes,
 but nothing names them together and there is no accent palette to choose. Settings cannot
 invent any of them,
@@ -444,7 +447,7 @@ owner the change goes to; the last column is what a refusal looks like.
 | Printers & Scanners | — | — | pane states absence (§3) |
 | Accessibility | the session's published settings document (contrast, density, motion, scale, the pointer's set, size and aids) | session apply (merged) | apply refused, stated on `stderr`, row reverts |
 | Language & Region | the session's published settings document (`region`, `time.zone`); the regions and places from the zone store, read through the read-only delegation the session mints any attested application (`TakeZoneStore`) | session apply, which refuses a region or zone the store does not hold | apply refused, stated; with no store delegated the rows offer the default and the held value alone |
-| Sharing | — | — | pane states absence (§3) |
+| Sharing | ungated `MOUNT_LIST` (the reader's network shares and each one's standing); ungated `SYSTEM_CONFIG` (`smb.dialect.floor`), parsed by `lib/sysconfig` | elevated `configure`, which asks the settings service; `smbfs` follows the store | working copy stands, refusal stated; a mount table not yet read is stated; this computer's own servers: plate states absence (§3) |
 | Users & Groups | ungated `USER_DIRECTORY` / `GROUP_DIRECTORY` roster + own record; other accounts' fields, lock state and grants only after admin authentication (DS9) | elevated user-admin tool (DS9) | Authority Mark, account unchanged |
 | Storage | ungated `MOUNT_LIST` alone — its `VolumeStats` and its availability overlay; `VOLUME_IO_HEALTH` needs `CAP_SYSINFO_KERNEL` and stays the Switchboard's | — (read-only; mounting is the file manager's) | reading renders unmeasured |
 
@@ -468,7 +471,7 @@ would change nothing.
 | Bluetooth | no HCI transport, no host stack, no pairing store | a new `plans/BLUETOOTH.md` |
 | Printers & Scanners | no print spooler, no scan API, no driver class | a new `plans/PRINTING.md` |
 | Touchscreen | nothing to set: a touchscreen covers the one screen edge to edge, and what a touch means is the recogniser's (`plans/POINTING.md`) | a second screen, to choose which one a touchscreen covers |
-| Sharing | no SMB, VNC/RDP, or HTTP server in the tree (`userland/net/` is `netstack` alone) | a new `plans/SHARING.md` |
+| Sharing → this computer's own servers | no SMB, VNC/RDP or HTTP server in the tree: `smbfs` is a client, and nothing serves this machine's folders, screen or pages to others | a new `plans/SHARING.md` |
 | Networking → Wi-Fi | no 802.11 driver, no supplicant, no scan/associate vocabulary | a new `plans/WIRELESS.md` |
 | Displays → the output's own mode, rotation, arrangement | `display_ipc` (`Query`, `Configure`, `Present`, `QueryStats`, `SetPower`) lists no output modes and sets none, and there is one output per seat | a mode-enumeration and mode-set request in `display_ipc` with driver support, and a second output to arrange |
 | Power → sleep, battery | no power-supply or battery interface, and no driver to serve one; the processor's temperature and fan are the Raspberry Pi category's, the one board with both | a power-supply interface and its driver + an ACPI/PSCI sleep path |
@@ -935,7 +938,7 @@ is gone: it held the same two facts.
 The per-medium used-space overview, in `userland/apps/settings/src/volumes.rs`:
 one **card** per mount walked from `MOUNT_LIST` through
 `lib/procinfo::for_each_mount`. A card is a `FieldGroup` captioned with the
-volume's name (`mount_name_bytes` — its source, else its mount point), with
+volume's name (`mount_name` — its source, else its mount point), with
 the banded `VolumeHealth` as a `StatusPill` toned through
 `SignalRole::for_volume_health` as the group's **badge**
 (`FieldGroup::with_badge`, added with this stage — the group places it,
@@ -1018,8 +1021,8 @@ section already has one, and the two answer different questions — *how full is
 each medium* here, *is each volume healthy and how hard is it working* there.
 They share facts, and DS5a is where those facts are derived; neither surface
 keeps a copy. Two further shared pieces landed with this stage for the same
-reason: `lib/procinfo::mount_name_bytes` (the source-else-mount-point naming
-rule both surfaces use) and `lib/util::size::{binary_scale, format_at_scale,
+reason: `lib/procinfo::mount_name` (the source-else-mount-point naming
+rule both surfaces use, shown as any name from elsewhere is) and `lib/util::size::{binary_scale, format_at_scale,
 format_binary}` (the desktop's prose byte ladder, hoisted out of the
 Switchboard's private `format` module so a capacity reads the same on both).
 That ladder reaches `EiB`: a byte count is a `u64` throughout the ABI, and a
@@ -1048,7 +1051,10 @@ serving it adds no authority to anything and no manifest widens. It answers
 the **text** as it stands — the administrator's layer, else the image's —
 read fresh (a boot snapshot would report the old value after a change), and
 `lib/procinfo::system_config` parses it with `lib/sysconfig` — the engine the
-settings service writes through. Ungated on the same
+settings service writes through. It is read again on the settings service's
+`Configuration` notice, so a pane follows a change made elsewhere; a staged
+change is carried onto the new reading unless the store's own value for that
+setting moved under it. Ungated on the same
 ground as `MOUNT_LIST`: a world-readable public document carrying no
 credential, with no write path anywhere near it. The `network.conf` read is
 not the same shape: that document is not world-readable, which is why the

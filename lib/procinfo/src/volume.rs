@@ -19,7 +19,8 @@ use tairix_abi::blkio::{
     BlkTransport,
 };
 use tairix_abi::driver::filesystem::VolumeStats;
-use tairix_abi::sysinfo::{MountAvailability, MountRecord, VolumeHealth};
+use tairix_abi::sysinfo::{MountAvailability, MountRecord, VolumeClass, VolumeHealth};
+use tairix_util::utf8::whole_characters;
 
 /// What a mounted volume holds, in bytes.
 ///
@@ -133,6 +134,7 @@ pub const fn availability_marker(availability: MountAvailability) -> Option<&'st
         MountAvailability::Degraded => Some("degraded"),
         MountAvailability::Recovering => Some("recovering"),
         MountAvailability::ReplayUnconfirmed => Some("replay-unconfirmed"),
+        MountAvailability::Unreachable => Some("unreachable"),
     }
 }
 
@@ -147,23 +149,38 @@ pub const fn availability_name(availability: MountAvailability) -> &'static str 
         MountAvailability::Degraded => "degraded",
         MountAvailability::Recovering => "recovering",
         MountAvailability::ReplayUnconfirmed => "replay unconfirmed",
+        MountAvailability::Unreachable => "unreachable",
+    }
+}
+
+/// How a desktop surface states a volume of `class` standing at
+/// `availability`: a network volume's in the words of its connection, any
+/// other's as [`availability_name`] has it.
+#[must_use]
+pub const fn standing_name(availability: MountAvailability, class: VolumeClass) -> &'static str {
+    match (class, availability) {
+        (VolumeClass::Network, MountAvailability::Available) => "connected",
+        (VolumeClass::Network, MountAvailability::Recovering) => "reconnecting",
+        _ => availability_name(availability),
     }
 }
 
 /// `record`'s source as a listing shows it, ending `…` where the record keeps
 /// only the start of a longer name ([`MountRecord::source_cut`]), so a cut is
-/// never read as the whole.
+/// never read as the whole, and a character the cut fell inside left out.
 #[must_use]
 pub fn source_text(record: &MountRecord) -> alloc::string::String {
-    let mut text = crate::field_lossy(record.source_bytes());
-    if record.source_cut() {
-        text.push('…');
+    if !record.source_cut() {
+        return crate::field_lossy(record.source_bytes());
     }
+    let mut text = crate::field_lossy(whole_characters(record.source_bytes()));
+    text.push('…');
     text
 }
 
-/// The bytes a mount is named by: its backing source, or its mount point
-/// where the table reports no source, so no volume is ever nameless.
+/// The name a surface shows a mount by: its source as [`source_text`] shows
+/// it, or its mount point where the table reports no source, so no volume is
+/// ever nameless.
 ///
 /// One rule, because a volume named one way in the Switchboard's device rail
 /// and another in the Settings storage pane is the same volume the reader
@@ -171,10 +188,11 @@ pub fn source_text(record: &MountRecord) -> alloc::string::String {
 /// neither — and an empty answer is the honest one: the caller states the
 /// absence rather than inventing an identity.
 #[must_use]
-pub fn mount_name_bytes(record: &MountRecord) -> &[u8] {
-    match record.source_bytes() {
-        [] => record.target_bytes(),
-        source => source,
+pub fn mount_name(record: &MountRecord) -> alloc::string::String {
+    if record.source_bytes().is_empty() {
+        crate::field_lossy(record.target_bytes())
+    } else {
+        source_text(record)
     }
 }
 
@@ -268,15 +286,17 @@ const fn removability_evidence(evidence: BlkRemovabilityEvidence) -> &'static st
 #[cfg(test)]
 mod tests {
     use super::{
-        availability_marker, availability_name, medium_name, mount_name_bytes, volume_health_name,
-        write_medium_facts, VolumeBytes,
+        availability_marker, availability_name, medium_name, mount_name, standing_name,
+        volume_health_name, write_medium_facts, VolumeBytes,
     };
     use tairix_abi::blkio::{
         BlkMedium, BlkRemovability, BlkRemovabilityEvidence, BlkRotation, BlkRotationEvidence,
         BlkTransport,
     };
     use tairix_abi::driver::filesystem::{MountFlags, VolumeStats};
-    use tairix_abi::sysinfo::{MountAvailability, MountRecord, MountVolumeState, VolumeHealth};
+    use tairix_abi::sysinfo::{
+        MountAvailability, MountRecord, MountVolumeState, VolumeHealth, MOUNT_SOURCE_MAX,
+    };
 
     fn stats(block_size: u32, total: u64, free: u64, avail: u64) -> VolumeStats {
         VolumeStats {
@@ -384,7 +404,7 @@ mod tests {
 
     #[test]
     fn every_availability_has_both_spellings_and_only_available_has_no_marker() {
-        const ALL: [MountAvailability; 7] = [
+        const ALL: [MountAvailability; 8] = [
             MountAvailability::Available,
             MountAvailability::UnavailableDirty,
             MountAvailability::UnavailableLost,
@@ -392,6 +412,7 @@ mod tests {
             MountAvailability::Degraded,
             MountAvailability::Recovering,
             MountAvailability::ReplayUnconfirmed,
+            MountAvailability::Unreachable,
         ];
         for state in ALL {
             let marker = availability_marker(state);
@@ -416,6 +437,30 @@ mod tests {
             availability_name(MountAvailability::UnavailableDirty),
             "unavailable (dirty)"
         );
+    }
+
+    #[test]
+    fn a_network_volume_is_stated_in_the_words_of_its_connection() {
+        use tairix_abi::sysinfo::VolumeClass;
+        for (availability, word) in [
+            (MountAvailability::Available, "connected"),
+            (MountAvailability::Recovering, "reconnecting"),
+            (MountAvailability::Unreachable, "unreachable"),
+            (MountAvailability::Degraded, "degraded"),
+        ] {
+            assert_eq!(standing_name(availability, VolumeClass::Network), word);
+        }
+        for class in [
+            VolumeClass::Local,
+            VolumeClass::Removable,
+            VolumeClass::Image,
+        ] {
+            assert_eq!(
+                standing_name(MountAvailability::Recovering, class),
+                availability_name(MountAvailability::Recovering),
+                "{class:?} keeps the mount table's word"
+            );
+        }
     }
 
     #[test]
@@ -500,9 +545,40 @@ mod tests {
 
     #[test]
     fn a_mount_with_no_source_is_named_by_where_it_is_mounted() {
-        assert_eq!(mount_name_bytes(&record(b"arx0p2", b"/System")), b"arx0p2");
-        assert_eq!(mount_name_bytes(&record(b"", b"/System")), b"/System");
+        assert_eq!(mount_name(&record(b"arx0p2", b"/System")), "arx0p2");
+        assert_eq!(mount_name(&record(b"", b"/System")), "/System");
         // Neither field is a name, so neither is invented: the caller says so.
-        assert_eq!(mount_name_bytes(&record(b"", b"")), b"");
+        assert_eq!(mount_name(&record(b"", b"")), "");
+        assert_eq!(
+            mount_name(&record("ba\u{200B}d".as_bytes(), b"/Storage/x")),
+            "ba\u{FFFD}d",
+            "named as every name from elsewhere is shown"
+        );
+    }
+
+    /// A source the table cut is marked so, the character the cut fell
+    /// inside left out rather than read as a replacement for it.
+    #[test]
+    fn a_cut_source_is_marked_and_keeps_only_whole_characters() {
+        let long = "€".repeat(MOUNT_SOURCE_MAX);
+        let cut = MountRecord::new(
+            long.as_bytes(),
+            b"/Storage/long",
+            b"fat32",
+            MountFlags::NOEXEC,
+            MountVolumeState {
+                usage: VolumeStats::default(),
+                availability: MountAvailability::Available,
+                medium: None,
+            },
+            [0; 16],
+        )
+        .expect("a record keeping the start");
+        assert!(cut.source_cut());
+        let named = mount_name(&cut);
+        assert!(
+            named.ends_with("€…") && !named.contains('\u{FFFD}'),
+            "{named}"
+        );
     }
 }

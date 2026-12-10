@@ -297,9 +297,9 @@ existing; it widens no authority, because the request already named an
 arbitrary absolute program. The elevated child's set is
 `its manifest ∩ the target account's ceiling`; the requesting shell's set
 is untouched, refusal causes are audited but indistinguishable to the
-requester, and binding the reserved rendezvous requires
-`CAP_IPC_BIND_PRIVILEGED` so a squatter can never receive an elevation
-request.
+requester, and the reserved rendezvous is bound only by the login service's
+own account, holding `CAP_IPC_BIND_PRIVILEGED`, so a squatter can never
+receive an elevation request ([reserved rendezvous](../architecture/ipc.md#reserved-rendezvous)).
 
 The same rendezvous also answers a narrower, verify-only request
 (`ElevateRequest::Verify`) that re-authenticates the **caller's own**

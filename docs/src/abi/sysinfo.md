@@ -744,6 +744,21 @@ reply frame with [`decode_reply`]. It is what the `sysinfo` and `ps` `Run`
 binaries link (registered at `/System/Commands/sysinfo.app/Run` and
 `/System/Commands/ps.app/Run`), so a spawned tool queries the live service;
 the request/render libraries stay testable against in-memory fixtures.
+`BoundedTransport` is the same call held to a deadline, for a service whose
+own loop must not wait on a stalled information service past it
+(`ANSWER_WITHIN_NS`, or the caller's own call deadline).
+
+A service acting on the machine configuration reads it as a
+`ConfigReading` — the document, a store not served yet, a document refused, or
+a service out of reach — through `config_reading` over the
+`SYSTEM_CONFIG` relay, or `config_reading_of` over a read it made itself, the
+one mapping both share. `ConfigFollower` holds what is in force across
+readings: the documented defaults while the store is not served and nothing
+has been read, nothing while the first readings fail, and the last word
+through a store that goes away or a reading that fails. It asks an unanswered reading
+again (`unanswered_again`), the wait widening to about a minute, until one is
+answered, and says when a run of refused readings begins
+(`refusal_began`), which a service states once.
 
 ## Typed payloads
 
@@ -858,9 +873,11 @@ the request/render libraries stay testable against in-memory fixtures.
   `usable` and the `used_permille` share), the two availability spellings
   (`availability_marker`, the bracketed `mount(8)` word; `availability_name`,
   the prose a fact list reads), `medium_name`, `volume_health_name`, and
-  `mount_name_bytes` — what the volume is *called*: its backing source, or
-  its mount point where the table reports no source, so a volume named one
-  way in the Switchboard's device rail is named the same way in Settings. A
+  `mount_name` — what the volume is *called*, shown as any name from
+  elsewhere is: its backing source as `source_text` shows it (a cut marked
+  `…`, the character the cut fell inside left out), or its mount point where
+  the table reports no source, so a volume named one way in the
+  Switchboard's device rail is named the same way in Settings. A
   volume cannot therefore read half-full on one surface and nearly-full on
   another. The two *shares* it offers are deliberately distinct and both
   named: `used_permille` is of the whole medium, which is what a desktop

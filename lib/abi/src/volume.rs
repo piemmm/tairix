@@ -340,6 +340,41 @@ impl FormatName {
         Self::ALL.into_iter().find(|format| format.as_str() == name)
     }
 
+    /// The other names a user may know the format by, which a `-t` list
+    /// names it with as well: a share's protocol, and the type Linux mounts
+    /// one under.
+    #[must_use]
+    pub const fn aliases(self) -> &'static [&'static str] {
+        match self {
+            Self::Smb3 => &["smb", "cifs"],
+            _ => &[],
+        }
+    }
+
+    /// Whether `name` names the format the mount table lists as `fstype`:
+    /// that type, or one of its [`aliases`](Self::aliases), compared as
+    /// spelled where `exact` and without regard to ASCII case otherwise.
+    #[must_use]
+    pub fn names(name: &str, fstype: &[u8], exact: bool) -> bool {
+        let same = |a: &[u8], b: &[u8]| {
+            if exact {
+                a == b
+            } else {
+                a.eq_ignore_ascii_case(b)
+            }
+        };
+        same(name.as_bytes(), fstype)
+            || core::str::from_utf8(fstype)
+                .ok()
+                .and_then(Self::from_name)
+                .is_some_and(|format| {
+                    format
+                        .aliases()
+                        .iter()
+                        .any(|alias| same(name.as_bytes(), alias.as_bytes()))
+                })
+    }
+
     /// The name as a user and `mount` know it.
     #[must_use]
     pub const fn as_str(self) -> &'static str {

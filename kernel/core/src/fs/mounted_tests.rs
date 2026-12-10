@@ -6487,6 +6487,43 @@ fn a_twins_identity_is_listed_beside_its_key_and_kept_by_its_stand_in() {
     );
 }
 
+/// What a server reported of its volume before the volume was listed shows
+/// from the attach on: the attach of its state is news when it moves the
+/// listing, and only then.
+#[test]
+fn a_served_state_attached_after_the_registration_relists_the_volume() {
+    use tairix_abi::netattach::Standing;
+    let cell: &'static LateFilesystem<RwMockFs> = crate::forever(Box::new(LateFilesystem::new()));
+    let handle = DriverHandle::from_raw(0x4E39).expect("a handle");
+    cell.register_network(
+        handle,
+        [RwMockFs::new()],
+        "//nas/far",
+        "smb3",
+        [0x5B; 16],
+        None,
+    )
+    .expect("registers");
+    let quiet = Arc::new(crate::fs::served::ServedState::default());
+    assert_eq!(
+        cell.relisted(handle, |entry| entry.served = Some(Arc::clone(&quiet))),
+        Ok(false),
+        "a reached server lists as the registration did"
+    );
+    let unreachable = Arc::new(crate::fs::served::ServedState::default());
+    unreachable.set_standing(Standing::Unreachable);
+    assert_eq!(
+        cell.relisted(handle, |entry| entry.served =
+            Some(Arc::clone(&unreachable))),
+        Ok(true),
+        "an unreachable server moves the listing"
+    );
+    assert_eq!(
+        cell.relisted(DriverHandle::from_raw(0x4E3A).expect("a handle"), |_| {}),
+        Err(Errno::NotImplemented)
+    );
+}
+
 #[test]
 fn a_network_volume_registers_its_lanes_and_its_owner() {
     let cell: &'static LateFilesystem<RwMockFs> = crate::forever(Box::new(LateFilesystem::new()));

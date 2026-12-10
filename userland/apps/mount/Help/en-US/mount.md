@@ -1,12 +1,14 @@
 ## NAME
 
-mount — list the mounted filesystems, or mount a disk image or archive
+mount — list the mounted filesystems, or mount a disk image, an archive or a network share
 
 ## SYNOPSIS
 
 `mount`
 
 `mount [option...] image [target]`
+
+`mount [option...] //host/share [target]`
 
 `mount --list-held`
 
@@ -77,6 +79,26 @@ stands. Either way the volume is mounted again, read-write where it can
 be. Answering needs the mount authority (`CAP_FS_MOUNT`); the desktop
 also asks the user at the computer about a removable disk.
 
+A `//host/share` operand mounts a network share, with `-t smb` or without.
+The network-share service signs in to the host over SMB 3, encrypted, and
+the share is shown at `/Storage/name`, named from the share's own name
+unless `-o name=` or a `/Storage/name` target names it, and at a `target`
+directory too, as an image is. The host is a name, an address, or a
+bracketed IPv6 address with its link, `[fe80::1%eth0]`.
+
+The account is the one `-o user=` names, else the one an `-o credentials=`
+file names, else your own, and the password is asked for at the
+terminal, with nothing shown as it is typed, unless the credentials file
+holds the password for that account: a password is never given on the
+command line, nor read from anything but a terminal. A share is mounted for you alone,
+whatever owners the server records: its folders are `rwx------` and its
+files `rw-------`, so no one else reaches it through your sign-in. With
+the mount authority (`CAP_FS_MOUNT`), `-o shared` shows it to the storage
+group instead, and `uid=`, `gid=`, `file_mode=` and `dir_mode=` as they
+say; without it, `mount` refuses them before asking for any password. A share never runs programs, and stays mounted until you detach it
+with `unmount` or your login session ends, its connection made again when
+the network comes back.
+
 ## OPTIONS
 
 - `-r, --read-only` — mount the volume read-only (as `-o ro`).
@@ -95,10 +117,21 @@ also asks the user at the computer about a removable disk.
   ISO 9660 keeps Rock Ridge or RISC OS records. An image holding none
   of them, or a list naming no type a disk image holds, is not
   mounted.
+  A network share's type is `smb`, or `smb3` as the listing names it, or
+  `cifs` as `mount.cifs` names it.
 - `-o, --options <list>` — a comma-separated list of `ro`, `rw`
   (read-write where it can be, the default), `noexec`, `loop`, and
   `name=name`, the name the volume is to take. `noexec` and `loop` are
-  what an image is mounted as anyway.
+  what an image is mounted as anyway; a share takes no `loop`.
+  For a share also `user=user` (or `domain\user` or `domain/user`), `domain=domain`,
+  `credentials=file` — lines of `username=`, `domain=` and `password=`, in
+  a file of your own no one else may read or write (mode `0600`) —
+  `port=port` (445 when not given), and `vers=3.0`, `3.0.2` or `3.1.1`
+  (`3`, `3.02` and `3.11` too), the oldest SMB version accepted, which can
+  only raise the oldest this computer accepts; with the mount authority also `shared`, `uid=` and `gid=` (a
+  name or a number), and `file_mode=` and `dir_mode=` (octal), any part
+  not given being the private presentation's.
+  `mount.cifs`'s `username=`, `dom=`, `workgroup=` and `cred=` name the same as `user=`, `domain=` and `credentials=`, and its `seal` and `vers=default` state what every share mount is anyway.
 - `-v, --verbose` — say where the volume was mounted.
 - `-l, --show-labels` — accepted for the listing, which carries no
   labels to add.
@@ -128,17 +161,21 @@ also asks the user at the computer about a removable disk.
   answer.
 - `mount --replay-held backup` — write the changes `/Storage/backup`
   holds to its disk.
+- `mount //office/photos` — mount the share `photos` of `office` at
+  `/Storage/photos`, signing in as you.
+- `mount -o user=ada,domain=OFFICE //office/photos /Storage/work` — mount
+  it as `ada` of the `OFFICE` domain, named `work`.
 
 ## EXIT STATUS
 
 - `0` — the listing was written, the volume was mounted, or its held
   changes were written or given up (or the short help was written).
-- `1` — the command line was not understood, or you may not answer for
-  the volume's changes.
-- `2` — the mount listing could not be read, or the terminal could not
-  be written.
-- `32` — the image was not mounted, or the volume's changes were not
-  written or given up.
+- `1` — the command line was not understood, a credentials file was
+  refused, or you may not do what was asked.
+- `2` — the mount listing or your own account could not be read, or the
+  terminal could not be written.
+- `32` — the image or share was not mounted, or the volume's changes were
+  not written or given up.
 
 ## ENVIRONMENT
 
@@ -148,5 +185,6 @@ also asks the user at the computer about a removable disk.
 ## SEE ALSO
 
 - `unmount`
+- `smbtree`
 - `df`
 - `man`

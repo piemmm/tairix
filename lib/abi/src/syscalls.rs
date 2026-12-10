@@ -3883,7 +3883,7 @@ pub const SYSCALLS: &[SyscallSpec] = &[
         arg_count: 5,
         args: [
             // The offer, non-null `UserPtr` to the `NetworkAttach` and its
-            // length, non-null `UserPtr` for the `AttachReply` and its
+            // length, non-null `UserPtr` for the `NetworkAttachReply` and its
             // capacity.
             AbiType::U64,
             AbiType::UserPtr,
@@ -3893,9 +3893,9 @@ pub const SYSCALLS: &[SyscallSpec] = &[
             AbiType::Unit,
         ],
         ret: AbiType::U64,
-        // The offer names the one principal who may attach it, and a wider
-        // presentation needs the mount authority, both judged by the
-        // handler against the caller; every attach is audited.
+        // The offer names the one principal and program that may attach it,
+        // and a wider presentation needs the mount authority, both judged by
+        // the handler against the caller; every attach is audited.
         required_capability: None,
         audit: true,
     },
@@ -3913,8 +3913,9 @@ pub const SYSCALLS: &[SyscallSpec] = &[
             AbiType::Unit,
         ],
         ret: AbiType::Errno,
-        // Only the server that made an offer speaks for it. A withdrawal
-        // is audited by the handler; a sign of life, sent often, is not.
+        // Only the server that made an offer speaks for it. A withdrawal or
+        // an abandon is audited by the handler; a sign of life, sent often,
+        // is not.
         required_capability: Some(CapabilityId::FS_SERVE),
         audit: false,
     },

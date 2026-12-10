@@ -843,6 +843,7 @@ fn delivery<'a>(rng: &mut Prng, last: u8, payload: &'a [u8]) -> SocketDatagram<'
         },
         source_on_link: true,
         to_group: rng.next_u8() & 1 == 0,
+        received_at: tairix_abi::time::Duration64::ZERO,
         payload,
     }
 }

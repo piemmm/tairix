@@ -324,6 +324,7 @@ impl tree::Node for Node {
         };
         Ok(FileStat {
             kind,
+            acl: false,
             nlink: u32::from(!data.detached),
             size,
             allocated: size,

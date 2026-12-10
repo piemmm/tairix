@@ -567,3 +567,54 @@ fn the_line_row_shows_the_line_it_stages() {
         vec![(Key::CoolingFanLine.name().to_string(), "27".to_string())]
     );
 }
+
+/// A reading landing while a choice list is open is held until it closes,
+/// then adopted whole — the store's move included, so the pane never goes on
+/// measuring the reader's changes against a store it no longer holds.
+#[test]
+fn a_reading_held_through_a_gesture_is_adopted_when_it_ends() {
+    let theme = theme();
+    let mut shell = pi_pane(SystemConfig::default());
+    let mode = shell
+        .row_control_rect_for_test((FAN, MODE), WIDE, Scale::ONE, &theme)
+        .expect("the mode row shows");
+    click(&mut shell, mode.center(), WIDE, &theme);
+    assert!(
+        shell.form_for_test().expect("a form").mid_gesture(),
+        "the list is open"
+    );
+    let mut moved = SystemConfig::default();
+    moved
+        .set(Key::CoolingFanStart, "70")
+        .expect("a value the key takes");
+    let fresh = pi_pane(moved.clone());
+    assert!(
+        !shell.adopt_config(Some(moved)),
+        "held while the list is open"
+    );
+    shell.adopt_cooling(reading(61, None), (WIDE, Scale::ONE, &theme), &mut damage());
+    assert_eq!(
+        value_of(&rows(&shell)[0]),
+        "52.0 °C",
+        "and the reading with it"
+    );
+    let _ = shell.on_key(
+        keystroke(tairix_input::Key::Named(NamedKey::Escape)),
+        WIDE,
+        Scale::ONE,
+        &theme,
+        &mut damage(),
+    );
+    assert!(!shell.form_for_test().expect("a form").mid_gesture());
+    assert_eq!(
+        value_of(&rows(&shell)[0]),
+        "61.0 °C",
+        "the reading is adopted"
+    );
+    let start = |shell: &Shell| {
+        shell.form_for_test().expect("a form").groups()[FAN].rows()[START]
+            .control()
+            .clone()
+    };
+    assert_eq!(start(&shell), start(&fresh), "so is the store's move");
+}

@@ -144,13 +144,17 @@ pub const SERVICE_ENROLMENT_REVOKED: EventId = EventId(9_028);
 /// providing it stopped being ready, so what requires it is stopped until it
 /// holds again.
 pub const CONDITION_WITHDRAWN: EventId = EventId(9_029);
+/// A `notify` service had not announced readiness when its window closed, so
+/// it was forced down as having failed to start; its restart policy decides
+/// whether it comes back, and nothing waits on it meanwhile.
+pub const SERVICE_READY_TIMEOUT: EventId = EventId(9_030);
 
 /// Every event id this crate emits, in numeric order.
 ///
 /// One list, so the uniqueness/range checks and the message table's coverage
 /// check cannot disagree about which ids exist — an id missing from here would
 /// otherwise render as the generic fallback with nothing to catch it.
-pub const ALL: [EventId; 28] = [
+pub const ALL: [EventId; 29] = [
     SERVICE_STARTED,
     SERVICE_START_FAILED,
     SERVICE_SKIPPED,
@@ -179,6 +183,7 @@ pub const ALL: [EventId; 28] = [
     SERVICE_ENROLMENT_DENIED,
     SERVICE_ENROLMENT_REVOKED,
     CONDITION_WITHDRAWN,
+    SERVICE_READY_TIMEOUT,
 ];
 
 #[cfg(test)]

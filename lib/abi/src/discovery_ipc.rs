@@ -57,25 +57,19 @@ use crate::le::{decode_bool, put_u16, put_u32, put_u64, read_u16, read_u32, read
 use crate::net_ipc::{address_parts, ip_from_parts, validate_if_name, NetAddrFamily, IF_NAME_LEN};
 use crate::origin::{Origin, TrustDomain};
 use crate::reply::{decode_status_reply, encode_status_reply, STATUS_REPLY_LEN};
+use crate::system_account::DISCOVERYD_UID;
 use crate::Errno;
 
 /// Reserved well-known call-endpoint id of the discovery service (`"DSC1"`
 /// little-endian).
 ///
-/// Reserved ([`crate::ipc::is_reserved_endpoint`]), so binding it requires
-/// `CAP_IPC_BIND_PRIVILEGED`: a squatter claiming it first would answer every
-/// program's browse with services of its own choosing.
+/// Reserved to the discovery service's account
+/// ([`crate::ipc::reserved_owner`]): a squatter claiming it first would answer
+/// every program's browse with services of its own choosing.
 pub const DISCOVERY_ENDPOINT: u64 = u64::from_le_bytes(*b"DSC1\0\0\0\0");
 
-/// The uid of the service account the discovery service runs as.
-///
-/// A system account compiled into the kernel's identity table and attested on
-/// every IPC origin, so a client authenticates a doorbell by it
-/// ([`from_discovery_service`]), and the network stack reserves the multicast
-/// DNS port to it.
-pub const DISCOVERYD_UID: u32 = 20;
-
-/// Whether a message's kernel-attested `origin` is the discovery service.
+/// Whether a message's kernel-attested `origin` is the discovery service,
+/// the account the network stack also reserves the multicast DNS port to.
 ///
 /// A delivery port is an inbox any process holding its id may post to, so a
 /// doorbell from anyone else is forged.

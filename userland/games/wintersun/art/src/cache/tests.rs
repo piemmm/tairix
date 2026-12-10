@@ -1,7 +1,7 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use tairix_log::{Event, Sink};
-use tairix_reclaim::{PressureBand, ReportedPressure};
+use tairix_reclaim::{CacheBudget, PressureBand, PressureGauge, ReportedPressure, Unpressured};
 use tairix_wintersun_world::ground::Ground;
 
 use super::{MaterialCache, TileKey};
@@ -18,11 +18,20 @@ impl Sink for CountingSink {
 }
 
 static SINK: CountingSink = CountingSink(AtomicUsize::new(0));
-static PRESSURE: ReportedPressure = ReportedPressure::unknown();
+
+/// Tests run on parallel threads, so the only gauge they share is one
+/// nothing writes; a test that moves the band owns its gauge.
+static UNPRESSURED: Unpressured = Unpressured;
 
 fn cache(backing_bytes: usize) -> MaterialCache {
-    PRESSURE.report(PressureBand::Normal);
-    MaterialCache::new("wintersun-art-test", backing_bytes, &PRESSURE, &SINK)
+    cache_under(backing_bytes, &UNPRESSURED)
+}
+
+fn cache_under(
+    backing_bytes: usize,
+    pressure: &'static (dyn PressureGauge + 'static),
+) -> MaterialCache {
+    MaterialCache::new("wintersun-art-test", backing_bytes, pressure, &SINK)
 }
 
 fn key(ground: Ground, level: u32) -> TileKey {
@@ -121,7 +130,9 @@ fn a_budget_too_small_for_a_tile_refuses_rather_than_fails() {
 
 #[test]
 fn pressure_gives_the_tiles_back() {
-    let mut cache = cache(256 * 1024 * 1024);
+    static PRESSURE: ReportedPressure = ReportedPressure::unknown();
+    PRESSURE.report(PressureBand::Normal);
+    let mut cache = cache_under(256 * 1024 * 1024, &PRESSURE);
     for level in 0..4 {
         assert!(cache.ensure(Quality::FULL, key(Ground::Gravel, level)));
     }
@@ -129,8 +140,79 @@ fn pressure_gives_the_tiles_back() {
 
     PRESSURE.report(PressureBand::Critical);
     let released = cache.enforce_pressure();
-    PRESSURE.report(PressureBand::Normal);
 
     assert!(released > 0, "critical pressure released nothing");
     assert!(cache.charged_bytes() < 256 * 1024 * 1024);
+}
+
+#[test]
+fn a_tile_the_band_refuses_is_counted_refused_and_not_held() {
+    static PRESSURE: ReportedPressure = ReportedPressure::unknown();
+    PRESSURE.report(PressureBand::Moderate);
+    let mut cache = cache_under(256 * 1024 * 1024, &PRESSURE);
+
+    assert!(!cache.ensure(Quality::FULL, key(Ground::Granite, 0)));
+    let accounting = cache.cache.accounting();
+    assert_eq!((accounting.misses(), accounting.refusals()), (1, 1));
+    assert!(cache.is_empty());
+}
+
+#[test]
+fn a_tile_the_band_admits_is_still_synthesised_and_held() {
+    static PRESSURE: ReportedPressure = ReportedPressure::unknown();
+    PRESSURE.report(PressureBand::Mild);
+    let mut cache = cache_under(256 * 1024 * 1024, &PRESSURE);
+    let tile = key(Ground::Granite, 0);
+
+    assert!(cache.ensure(Quality::FULL, tile));
+    assert!(cache.peek(Quality::FULL, &tile).is_some());
+    assert_eq!(
+        cache.charged_bytes(),
+        tile.mip.tile_bytes() + super::ENTRY_METADATA_BYTES
+    );
+}
+
+#[test]
+fn a_held_tile_is_served_beside_a_larger_one_the_budget_refuses() {
+    let coarse = key(Ground::Peat, 4);
+    let base = key(Ground::Peat, 0);
+    let cost = |tile: TileKey| tile.mip.tile_bytes() + super::ENTRY_METADATA_BYTES;
+    let backing = (0..usize::BITS)
+        .map(|shift| cost(coarse) << shift)
+        .find(|&backing| CacheBudget::from_backing(backing).hard() >= cost(coarse))
+        .expect("some backing holds the coarse tile");
+    assert!(CacheBudget::from_backing(backing).hard() < cost(base));
+    let mut cache = cache(backing);
+
+    assert!(cache.ensure(Quality::FULL, coarse));
+    assert!(!cache.ensure(Quality::FULL, base));
+    assert!(
+        cache.ensure(Quality::FULL, coarse),
+        "the held tile is served"
+    );
+    let accounting = cache.cache.accounting();
+    assert_eq!(
+        (
+            accounting.hits(),
+            accounting.misses(),
+            accounting.refusals()
+        ),
+        (1, 2, 1)
+    );
+}
+
+#[test]
+fn a_tile_charges_what_its_level_holds() {
+    let mut cache = cache(256 * 1024 * 1024);
+    for level in 0..crate::material::MIP_LEVELS {
+        let tile = key(Ground::Chalk, level);
+        assert!(cache.ensure(Quality::FULL, tile));
+        let held = cache.peek(Quality::FULL, &tile).expect("held");
+        assert_eq!(held.payload_bytes(), tile.mip.tile_bytes());
+        assert_eq!(
+            core::mem::size_of_val(held.texels()),
+            tile.mip.tile_bytes(),
+            "level {level}"
+        );
+    }
 }

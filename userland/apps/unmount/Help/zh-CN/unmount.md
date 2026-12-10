@@ -19,6 +19,10 @@ unmount — 分离已挂载的卷
 用户的私有卷既不列出其文件名，也不列出它所绑定的目录，因此须以它在
 `/Storage` 中的挂载位置来指定。
 
+网络共享也可以用挂载它时所用的 `//主机/共享` 来指明（`//office/photos`）
+；与 SMB 比较名称的方式一样，主机可写作不区分大小写的名称或任意写法的地址，
+共享也不区分大小写。
+
 设备在尚有未提交写入时被拔出的卷，会以 `unavailable-dirty` 的状态留在
 挂载列表中，普通的 `unmount` 会拒绝：其保留的数据将为经过验证的重新插入
 而保存。重新插回后无法证明未被更改的卷（`recovery-conflict`）同样会被
@@ -48,6 +52,7 @@ unmount — 分离已挂载的卷
 - `unmount /Storage/usb1` — 同样的操作，以挂载点命名。
 - `unmount Workbench.adf` — 分离从 `Workbench.adf` 挂载的磁盘映像。
 - `unmount --force usb1` — 撤除不可用的卷并丢弃其保留数据。
+- `unmount //office/photos` — 分离从 `//office/photos` 挂载的网络共享。
 
 ## EXIT STATUS
 

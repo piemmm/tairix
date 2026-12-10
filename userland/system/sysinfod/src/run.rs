@@ -16,7 +16,8 @@
 //! well-known [`tairix_abi::sysinfo::SYSINFO_ENDPOINT`] (an unrestricted-sender
 //! call endpoint — any process may query, but the id is a reserved rendezvous,
 //! so binding it needs the manifest's `CAP_IPC_BIND_PRIVILEGED`: a squatter
-//! could otherwise serve forged system state) and then blocks in a serve loop:
+//! could otherwise serve forged system state), announces its readiness, which
+//! releases every service ordered after it, and then blocks in a serve loop:
 //! receive a request, read the caller's kernel-attested `Origin`
 //! (`call_peer_origin`, never a caller claim), run the capability-checked
 //! [`tairix_sysinfod::serve`] dispatcher against the production source that
@@ -842,8 +843,9 @@ mod program {
             CALLER_DEPTH,
         );
         if bound != 0 {
-            // Could not publish the endpoint (already bound, or no registry):
-            // fail closed; PID 1 supervises and relaunches.
+            tairix_rt::io::write_stderr_line(format_args!(
+                "sysinfod: the system-information endpoint could not be bound"
+            ));
             return 1;
         }
 
@@ -855,7 +857,12 @@ mod program {
             .and_then(|bytes| MemoryTotal::from_bytes(&bytes))
         {
             Ok(total) => total.total_bytes,
-            Err(_) => return 1,
+            Err(err) => {
+                tairix_rt::io::write_stderr_line(format_args!(
+                    "sysinfod: the machine's memory size could not be read ({err:?})"
+                ));
+                return 1;
+            }
         };
         let mut reports = SelfReports::new(total_ram_bytes);
         let mut walks = Walks::new(total_ram_bytes);
@@ -864,6 +871,11 @@ mod program {
             most_bytes: list_budget(total_ram_bytes),
             platform: core::cell::OnceCell::new(),
         };
+        if tairix_rt::servicenotice::announce_ready().is_err() {
+            tairix_rt::io::write_stderr_line(format_args!(
+                "sysinfod: the service manager did not record this readiness"
+            ));
+        }
         let mut request = [0u8; SYSINFO_MAX_REQUEST];
         let mut reply = [0u8; SYSINFO_MAX_REPLY];
         loop {

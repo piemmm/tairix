@@ -74,6 +74,12 @@
 //!   always has room for sixteen. There is deliberately no `unlimited`:
 //!   the budget bounds the stack's own heap, and a bound that can be
 //!   switched off is not one.
+//! * `smb.dialect.floor` — `3.0` (default), `3.0.2` or `3.1.1`: the oldest
+//!   SMB dialect the network-share service settles on for any connection,
+//!   above whatever floor a request names (`plans/SMB.md`). A server that
+//!   speaks nothing as new is not reached; a connection made again after a
+//!   drop is held to the floor in force then. Every connection is encrypted
+//!   whatever is chosen, and there is no value below `3.0`.
 //! * `time.servers` — `none` (default) or a comma-separated list of at most
 //!   [`MAX_TIME_SERVERS`] network time servers, each a host name or an
 //!   address literal (`plans/TIMESYNC.md` §3). This key is the *operator's*
@@ -155,6 +161,7 @@ use tairix_abi::driver_store::SystemConfigFile;
 use tairix_abi::net_ipc::{
     socket_budget_for_ram, NetworkSettings, SOCKET_BUDGET_MAX_SETTABLE, SOCKET_BUDGET_MIN_SETTABLE,
 };
+use tairix_abi::netshare_ipc::DialectFloor;
 use tairix_abi::thermal_ipc::{FanMode, FanPolicy, FAN_HYSTERESIS_CELSIUS, FAN_START_CELSIUS};
 use tairix_abi::time::Duration64;
 use tairix_abi::zone::ZoneName;
@@ -626,6 +633,9 @@ pub enum Key {
     NetTcpEcn,
     /// `net.sockets.mem` — the socket-memory budget.
     NetSocketsMem,
+    /// `smb.dialect.floor` — the oldest SMB dialect any connection settles
+    /// on.
+    SmbDialectFloor,
     /// `time.servers` — the network time servers the operator named, which
     /// outrank every other source the clock service would otherwise use.
     TimeServers,
@@ -673,6 +683,7 @@ impl Key {
         Self::NetTcpKeepalive,
         Self::NetTcpEcn,
         Self::NetSocketsMem,
+        Self::SmbDialectFloor,
         Self::TimeServers,
         Self::TimeRefresh,
         Self::TimeNetwork,
@@ -710,6 +721,7 @@ impl Key {
             | Self::CacheBlock
             | Self::CacheTransform
             | Self::CacheSemantic
+            | Self::SmbDialectFloor
             | Self::TimeServers
             | Self::TimeRefresh
             | Self::TimeNetwork
@@ -753,6 +765,7 @@ impl Key {
             Self::NetTcpKeepalive => "net.tcp.keepalive",
             Self::NetTcpEcn => "net.tcp.ecn",
             Self::NetSocketsMem => "net.sockets.mem",
+            Self::SmbDialectFloor => "smb.dialect.floor",
             Self::InputMouseDebounce => "input.mouse.debounce",
             Self::TimeServers => "time.servers",
             Self::TimeRefresh => "time.refresh",
@@ -791,6 +804,7 @@ impl Key {
             }
             Self::NetTcpSynCookies => &["auto", "always"],
             Self::NetTcpKeepalive | Self::NetTcpEcn => &["true", "false"],
+            Self::SmbDialectFloor => &SMB_DIALECT_FLOORS,
             Self::TimeRefresh => &["6h", "12h", "1d", "2d", "7d"],
             Self::NetSocketsMem => return ValueShape::Free("`auto`, or a byte size such as `64M`"),
             Self::TimeServers => {
@@ -841,6 +855,17 @@ pub const DEFAULT_ZONE: &str = "default";
 
 /// The spelling of "no preference" for an `audio.*` device key.
 const AUTO: &str = "auto";
+
+/// `smb.dialect.floor`'s value set, oldest first.
+const SMB_DIALECT_FLOORS: [&str; DialectFloor::ALL.len()] = {
+    let mut names = [""; DialectFloor::ALL.len()];
+    let mut at = 0;
+    while at < names.len() {
+        names[at] = DialectFloor::ALL[at].as_str();
+        at += 1;
+    }
+    names
+};
 
 /// Parse `audio.output` or `audio.input`: `auto`, or a location in its one
 /// canonical spelling.
@@ -1008,6 +1033,9 @@ pub struct SystemConfig {
     /// The socket-memory budget (`net.sockets.mem`). Derived from the
     /// machine's RAM by default.
     pub net_sockets_mem: SocketBudget,
+    /// The oldest SMB dialect any connection settles on
+    /// (`smb.dialect.floor`); SMB 3.0 by default.
+    pub smb_dialect_floor: DialectFloor,
     /// The network time servers the operator named (`time.servers`), in
     /// configured order. Empty by default, meaning no operator preference —
     /// the clock service then prefers what DHCP offered and falls back to its
@@ -1064,6 +1092,7 @@ impl Default for SystemConfig {
             net_tcp_keepalive: NetToggle::Disabled,
             net_tcp_ecn: NetToggle::Disabled,
             net_sockets_mem: SocketBudget::default(),
+            smb_dialect_floor: DialectFloor::default(),
             time_servers: Vec::new(),
             time_refresh: RefreshCadence::default(),
             time_network: Switch::default(),
@@ -1228,6 +1257,7 @@ impl SystemConfig {
             Key::NetTcpSynCookies => self.net_tcp_syncookies.as_str(),
             Key::NetTcpKeepalive => self.net_tcp_keepalive.as_str(),
             Key::NetTcpEcn => self.net_tcp_ecn.as_str(),
+            Key::SmbDialectFloor => self.smb_dialect_floor.as_str(),
             // Rendered by `render_value`: a location has no fixed spelling,
             // and `auto` is the absent preference's.
             Key::AudioOutput | Key::AudioInput => AUTO,
@@ -1307,6 +1337,10 @@ impl SystemConfig {
             }
             Key::NetTcpEcn => {
                 self.net_tcp_ecn = NetToggle::from_value(value).ok_or(ConfigError::InvalidValue)?;
+            }
+            Key::SmbDialectFloor => {
+                self.smb_dialect_floor =
+                    DialectFloor::from_name(value).ok_or(ConfigError::InvalidValue)?;
             }
             Key::TimeServers => {
                 self.time_servers = parse_time_servers(value)?;
@@ -1465,6 +1499,7 @@ mod tests {
     use std::vec::Vec;
     use tairix_abi::audio::{AudioBaseline, AudioGain, AudioLocation};
     use tairix_abi::driver::gpio::Polarity;
+    use tairix_abi::netshare_ipc::DialectFloor;
     use tairix_abi::thermal_ipc::{FanMode, FanPolicy};
 
     /// The kind of `text`'s refusal, for the tests that assert what was
@@ -1775,6 +1810,7 @@ mod tests {
                                     net_tcp_keepalive: keepalive,
                                     net_tcp_ecn: NetToggle::Enabled,
                                     net_sockets_mem,
+                                    smb_dialect_floor: DialectFloor::Smb302,
                                     time_servers: vec![
                                         String::from("0.example.test"),
                                         String::from("2001:db8::1"),
@@ -1841,6 +1877,33 @@ mod tests {
         assert_eq!(config.net_tcp_syncookies, SynCookies::Always);
         assert_eq!(config.net_tcp_keepalive, NetToggle::Enabled);
         assert_eq!(config.net_tcp_ecn, NetToggle::Enabled);
+    }
+
+    #[test]
+    fn the_smb_floor_is_3_0_unless_raised_and_takes_only_its_spellings() {
+        assert_eq!(
+            SystemConfig::default().smb_dialect_floor,
+            DialectFloor::Smb300
+        );
+        for floor in DialectFloor::ALL {
+            let text = format!("smb.dialect.floor {}\n", floor.as_str());
+            assert_eq!(
+                parse_kind(&text).map(|config| config.smb_dialect_floor),
+                Ok(floor)
+            );
+        }
+        for refused in ["2.1", "3.02", "3.11", "3", "smb3", "3.0.0"] {
+            let text = format!("smb.dialect.floor {refused}\n");
+            assert_eq!(
+                parse_kind(&text),
+                Err(ConfigError::InvalidValue),
+                "{refused:?}: nothing below 3.0, and one spelling each"
+            );
+        }
+        assert!(
+            !Key::SmbDialectFloor.is_network(),
+            "the share service's policy, never the stack's"
+        );
     }
 
     #[test]

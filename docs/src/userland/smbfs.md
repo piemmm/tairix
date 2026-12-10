@@ -17,7 +17,7 @@ nothing.
 | | Front | Worker |
 |---|---|---|
 | Is | the service as started | the same binary, respawned in the kernel's sandbox spawn mode, one per connection |
-| Holds | the `netshare-v1` endpoint, the sockets, the offered volumes, `CAP_NET`, `CAP_FS_SERVE`, `CAP_IPC_BIND_PRIVILEGED`, `CAP_SANDBOX_SPAWN`, `CAP_LOG_EMIT` | two pipe ends; an empty capability record and the sandbox syscall allow-list |
+| Holds | the `netshare-v1` endpoint, the sockets, the offered volumes, `CAP_NET`, `CAP_FS_SERVE`, `CAP_IPC_BIND_PRIVILEGED`, `CAP_SANDBOX_SPAWN`, `CAP_LOG_EMIT`; no filesystem access | two pipe ends; an empty capability record and the sandbox syscall allow-list |
 | Parses | nothing a server sent; only its workers' fixed frames, each bounds-checked | every byte its connection's server sends: SMB, NTLM, SPNEGO, DCE/RPC and each decryption |
 | Holds a secret | the key each connection's password derives (NTOWFv2), never the password | that key, and the session's keys |
 | Has a clock and randomness | yes | neither: the front sends what each sign-in needs |
@@ -51,6 +51,27 @@ thread. Listing shares and then mounting two is therefore one connection and
 one session, and a connection nothing needs is kept 30 seconds for the call
 that follows.
 
+Every connection is held to the machine's SMB floor, `smb.dialect.floor` in
+`system.conf` (3.0, 3.0.2 or 3.1.1; 3.0 by default), above whatever floor
+its calls asked: a server speaking nothing as new is refused
+`Unsupported(Dialect)`. The floor is read through the ungated `SYSTEM_CONFIG`
+query off the loop, within two seconds, at start and again whenever the
+settings service's `Configuration` notice says the configuration moved
+(`tairix_procinfo::ConfigFollower`), so a change binds every connection made
+after it — one made again after a drop included — while one already made keeps
+the dialect it settled on until it drops. A connection made while a read is in
+flight waits for its answer, and a call chooses a connection to share as if
+the floor were the strictest until then: one made under a raised floor never
+rides a connection made under a lower one. Until a served store has stated a
+floor — before the root is unlocked, or while the configuration cannot be read
+or understood — every connection is held to the strictest, 3.1.1; a store that
+goes away later leaves the floor it stated in force. A read that could not
+reach the information service is asked again on a widening schedule until it
+is answered, and with
+no notice to watch, the floor is read for every connection. One answer
+releases the connections waiting on it eight at a time, so the loop is never
+held from its calls.
+
 A remembered credential is offered only with the pin it was remembered under:
 the GUID the server negotiated with and the address it was reached at. The pin
 is checked once negotiation reports it and before any credential leaves; a
@@ -80,6 +101,12 @@ costs no wakeups; its drop is found by the next call made on it.
   default of 60 seconds where it keeps none. Meanwhile they are listed
   `Reconnecting`, a call waits (to its own deadline), and the volume tells the
   kernel it is working.
+- **The mount table is told.** Each change of standing is reported to the
+  kernel (`fsserve_ctl`: `Reconnecting`, `Unreachable`, `Reconnected`), so
+  every listing — `df`, `mount`, the file manager, Settings — shows the share
+  recovering through the window, unreachable past it, and available once it
+  serves again: a drop is noticed when a call meets it, or by the echo an idle
+  connection is probed with.
 - **Attempts.** The first is made at once, the host resolved afresh unless the
   calls named an address; one that fails is tried again after 1 second,
   doubling to at most 30 seconds between attempts. A connection that drops
@@ -116,14 +143,29 @@ A listing answers the server's disk shares, the special ones only when asked:
 the first 256, with counts of the special shares left out, of the shares no
 tree connect could name, and of those past the 256.
 
-A mount connects the share's tree, offers its volume to the caller
-(`fsserve_offer`, [network attachments](../filesystem/served.md)) and answers
-the offer, which the caller attaches itself. A mount needs a login session to
-end with: when the process anchoring the session ends, every mount of it is
-withdrawn. A share's volume key is derived from the server's GUID and the
-share's name, ASCII case folded, so a share keeps one volume identity across
-mounts; a principal holding a share mounted is answered `AlreadyMounted` for it
-again. Only a mount's owner can unmount it.
+A mount connects the share's tree, offers its volume to the calling process
+alone (`fsserve_offer`, [network attachments](../filesystem/served.md)), as
+the kernel attested the request — no other program, of its principal or any
+other, may attach it — labelled with the share's name for the kernel to name
+it by, and shown in the mount table as its caller named it, cut only past
+`MOUNT_SOURCE_MAX` (`ShareSource`: `//host/share`, the host as the caller wrote it, an address
+canonical, a link-local IPv6 one bracketed with its link,
+`//[fe80::1%eth0]/share`; a connection shared by another spelling of the same
+name does not change it), and answers the offer, which the caller attaches
+itself. A mount needs a login session to end with: when the process anchoring
+the session ends, every mount of it is withdrawn. The process that asked for
+the mount is watched too, until its end: if it ends with the offer
+unattached, the front abandons the offer (`fsserve_ctl(Abandon)`), so a
+program killed between the answer and its attach leaves no connection
+behind; an offer attached by then, or held by its owner's detach, is kept,
+and so is one whose abandon is refused otherwise, to end with its session.
+Each process is watched once, however many mounts it anchors or asked for.
+Its end withdraws every mount of its session, then abandons every offer it
+asked for and never attached, each taken in bounded batches over the mounts.
+A share's volume key is derived from the server's GUID and the share's name,
+ASCII case folded, so a share keeps one volume identity across mounts; a
+principal holding a share mounted is answered `AlreadyMounted` for it again.
+Only a mount's owner can unmount it.
 
 ## The served volume
 
@@ -278,6 +320,8 @@ Each bound fails closed with a typed refusal.
 | 35013 | a connection mounted shares need dropped, and its grace window |
 | 35014 | a dropped connection was made again |
 | 35015 | a dropped connection was not made again within its grace window |
+| 35016 | the configuration's notice cannot be watched, so the SMB floor is read for every connection |
+| 35017 | the machine configuration could not be read or understood, so the connection being made is held to the strictest floor |
 
 A record names what it concerns — the principal, the host, the address it was
 reached at, the share, the offer — and never a credential or an account name.

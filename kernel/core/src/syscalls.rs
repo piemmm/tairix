@@ -11118,7 +11118,9 @@ where
         reply: u64,
         reply_cap: usize,
     ) -> SyscallResult {
-        use tairix_abi::netattach::{NetworkAttach, OfferId, ATTACH_REPLY_LEN, NETWORK_ATTACH_MAX};
+        use tairix_abi::netattach::{
+            NetworkAttach, NetworkAttachReply, OfferId, ATTACH_OUTCOME_LEN, NETWORK_ATTACH_MAX,
+        };
         if frame_len > NETWORK_ATTACH_MAX {
             return Err(Errno::LengthOutOfRange);
         }
@@ -11126,24 +11128,28 @@ where
         let bytes = &mut bytes[..frame_len];
         self.copy_in_user(caller, frame, bytes)?;
         let attach = NetworkAttach::decode(bytes)?;
-        if reply_cap < ATTACH_REPLY_LEN {
+        if reply_cap < ATTACH_OUTCOME_LEN {
             return Err(Errno::BufferTooSmall);
         }
         // Proven writable first, so a reply that cannot land is refused before
         // anything is attached.
-        self.copy_out_user(caller, reply, &[0u8; ATTACH_REPLY_LEN])?;
+        self.copy_out_user(caller, reply, &[0u8; ATTACH_OUTCOME_LEN])?;
         let offer = OfferId::new(offer).ok_or(Errno::NotFound)?;
         let who = principal(caller);
-        let attached = self.volume_service.attach_offered(&who, offer, &attach)?;
-        if let Err(err) = self.copy_out_user(caller, reply, &attached.encode()) {
-            let undo = tairix_abi::volume::VolumeDetachRequest {
-                volume_id: attached.volume_id,
-                mode: tairix_abi::volume::DetachMode::Force,
-            };
-            let _ = self.volume_service.detach(&undo, &who);
+        let answer =
+            self.volume_service
+                .attach_offered(&who, caller.caps.proc_id(), offer, &attach)?;
+        if let Err(err) = self.copy_out_user(caller, reply, &answer.encode()) {
+            if let NetworkAttachReply::Attached(attached) = answer {
+                let undo = tairix_abi::volume::VolumeDetachRequest {
+                    volume_id: attached.volume_id,
+                    mode: tairix_abi::volume::DetachMode::Force,
+                };
+                let _ = self.volume_service.detach(&undo, &who);
+            }
             return Err(err);
         }
-        Ok(ATTACH_REPLY_LEN as u64)
+        Ok(ATTACH_OUTCOME_LEN as u64)
     }
 
     fn fsserve_ctl(
@@ -11209,9 +11215,8 @@ where
         reply_cap: usize,
         dir: u32,
     ) -> SyscallResult {
-        use tairix_abi::imageattach::{
-            ImageAttach, IMAGE_ATTACH_MAX, IMAGE_ATTACH_REPLY_LEN, IMAGE_NO_DIRECTORY,
-        };
+        use tairix_abi::imageattach::{ImageAttach, IMAGE_ATTACH_MAX, IMAGE_NO_DIRECTORY};
+        use tairix_abi::netattach::ATTACH_OUTCOME_LEN;
         if frame_len > IMAGE_ATTACH_MAX {
             return Err(Errno::LengthOutOfRange);
         }
@@ -11224,11 +11229,11 @@ where
         if (dir == IMAGE_NO_DIRECTORY) != attach.file_name.is_none() {
             return Err(Errno::OutOfRange);
         }
-        if reply_cap < IMAGE_ATTACH_REPLY_LEN {
+        if reply_cap < ATTACH_OUTCOME_LEN {
             return Err(Errno::BufferTooSmall);
         }
         // Proven writable first, so a reply that cannot land attaches nothing.
-        self.copy_out_user(caller, reply, &[0u8; IMAGE_ATTACH_REPLY_LEN])?;
+        self.copy_out_user(caller, reply, &[0u8; ATTACH_OUTCOME_LEN])?;
         let entry = self
             .aspaces
             .read()
@@ -11277,7 +11282,7 @@ where
             .attach_image(&who, source, &attach, &mut |answer| {
                 self.copy_out_user(caller, reply, &answer.encode())
             })?;
-        Ok(IMAGE_ATTACH_REPLY_LEN as u64)
+        Ok(ATTACH_OUTCOME_LEN as u64)
     }
 
     fn file_unmap(&self, caller: &CallerContext<'_>, base: u64, len: u64) -> SyscallResult {
@@ -12136,18 +12141,10 @@ where
         if len != topic.payload_len() {
             return Err(Errno::LengthOutOfRange);
         }
-        // Authority is the topic's own, checked before the payload is read.
-        // The desktop is what the seat's live display lease *is*: the one
-        // principal the kernel already attests owns what is on screen, and
-        // the same fact `WaitSourceKind::SeatInput` and the seat-scoped
-        // reserved-endpoint bind are gated on. A background session that has
-        // released or lost its lease is refused and re-publishes when it
-        // re-acquires on foreground wake. What the machine is recording, and
-        // that its sound devices moved, are the audio service's to state, by
-        // its reserved rendezvous, that the interfaces moved is the network
-        // stack's, by its own, and that the display's output moved is the
-        // display service's, by its. Every kernel-owned topic refuses
-        // outright inside `notice::publish`.
+        // Authority is the topic's own, checked before the payload is read:
+        // the desktop is the live display lease holder's, each service's news
+        // is the process the kernel attests bound its reserved rendezvous, and
+        // a kernel-owned topic refuses inside `notice::publish`.
         let refused = match topic {
             NoticeTopic::Desktop => !self.seat_registry.holds_live_lease(seat_owner(caller)),
             NoticeTopic::AudioCapture | NoticeTopic::AudioDevices => {
@@ -12162,6 +12159,10 @@ where
             ),
             NoticeTopic::CueAuthority => !crate::notice::binds(
                 tairix_abi::sound_cue::SOUND_CUE_ENDPOINT,
+                caller.process().0,
+            ),
+            NoticeTopic::Configuration => !crate::notice::binds(
+                tairix_abi::settings_ipc::SETTINGS_ENDPOINT,
                 caller.process().0,
             ),
             NoticeTopic::Mounts | NoticeTopic::MemoryPressure | NoticeTopic::DisplayLease => false,
@@ -12568,29 +12569,15 @@ where
         // creator must hold every `recv` capability it requires, and must
         // hold `CAP_IPC_BIND_PRIVILEGED` to bind a restricted-sender endpoint.
         //
-        // The window, notification, and Switchboard tray-summary rendezvous
-        // are the seat-scoped reserved ids: the desktop session that holds
-        // a seat's live lease serves them, and a session is an ordinary
-        // user process whose account ceiling never carries the
-        // service-class privileged-bind capability. Binding any of them is
-        // therefore alternatively authorised by the kernel-attested
-        // seat-lease fact — resolved here from the seat registry against
-        // the kernel-trusted caller id, never a claim — and refused as
-        // usual for everyone else (fail closed): a squatter without the
-        // lease cannot claim app windows, feed the desktop spoofed
-        // notifications, or feed it a fabricated tray summary, and losing
-        // the seat ends the session, whose exit reclaims the endpoints. The
-        // seat-scoped set has one shared definition in `tairix_abi::ipc`,
-        // so this check cannot drift from it.
+        // The seat's own channels are bound under its live lease alone,
+        // resolved from the seat registry against the kernel-trusted caller,
+        // never a claim.
         let limits = CallEndpointLimits {
             max_request,
             max_reply,
             per_sender,
         };
         let seat_attested = tairix_abi::ipc::is_seat_scoped_endpoint(endpoint_id)
-            && !caller
-                .caps
-                .has(tairix_abi::CapabilityId::IPC_BIND_PRIVILEGED)
             && self.seat_registry.holds_live_lease(seat_owner(caller));
         let queue_limit = self.soft_limit(caller, LimitKind::IpcQueueBytes);
         let endpoint = if seat_attested {
@@ -50658,7 +50645,12 @@ mod tests {
             .expect("registration succeeds");
         let irq = IrqTable::new(31);
         let ctl = UnsupportedController;
-        let caps = make_caps_record(driver, &[CapabilityId::IPC_BIND_PRIVILEGED], sink);
+        let caps = make_owned_caps_record(
+            driver,
+            tairix_abi::system_account::SYSTEM_UID,
+            &[CapabilityId::IPC_BIND_PRIVILEGED],
+            sink,
+        );
         let ctx = CallerContext {
             task_id: SecTaskId(driver),
             caps: &caps,
@@ -50742,8 +50734,14 @@ mod tests {
                 .admit_driver(ProcessId(task), node, crate::iommu::DmaPath::Untranslated)
                 .expect("the node has no live driver");
         }
-        let records = [hdmi0, hdmi1, bystander]
-            .map(|task| make_caps_record(task, &[CapabilityId::IPC_BIND_PRIVILEGED], sink));
+        let records = [hdmi0, hdmi1, bystander].map(|task| {
+            make_owned_caps_record(
+                task,
+                tairix_abi::system_account::SYSTEM_UID,
+                &[CapabilityId::IPC_BIND_PRIVILEGED],
+                sink,
+            )
+        });
         let ctx = |at: usize, task: u64| CallerContext {
             task_id: SecTaskId(task),
             caps: &records[at],
@@ -50814,7 +50812,12 @@ mod tests {
                     .admit_driver(ProcessId(task), node, dma)
                     .expect("the node has no live driver");
                 drop(registry);
-                let caps = make_caps_record(task, &[CapabilityId::IPC_BIND_PRIVILEGED], sink);
+                let caps = make_owned_caps_record(
+                    task,
+                    tairix_abi::system_account::SYSTEM_UID,
+                    &[CapabilityId::IPC_BIND_PRIVILEGED],
+                    sink,
+                );
                 drivers.push((task, caps));
             }
             Self {
@@ -50995,7 +50998,12 @@ mod tests {
         id: u64,
         sink: &(dyn Sink + Sync),
     ) -> Arc<CallEndpoint> {
-        let creator = make_caps_record(owner, &[CapabilityId::IPC_BIND_PRIVILEGED], sink);
+        let creator = make_owned_caps_record(
+            owner,
+            tairix_abi::system_account::SYSTEM_UID,
+            &[CapabilityId::IPC_BIND_PRIVILEGED],
+            sink,
+        );
         let mut send = CapabilitySet::empty();
         send.insert(CapabilityId::IPC_ENDPOINT);
         let ep = Arc::new(
@@ -54478,7 +54486,12 @@ mod tests {
         let ctl = UnsupportedController;
         let server = crate::test_boot::claim_peer_task();
         let client = crate::test_boot::claim_task();
-        let server_caps = make_caps_record(server, &[CapabilityId::IPC_BIND_PRIVILEGED], sink);
+        let server_caps = make_owned_caps_record(
+            server,
+            tairix_abi::system_account::SYSTEM_UID,
+            &[CapabilityId::IPC_BIND_PRIVILEGED],
+            sink,
+        );
         let (id, ticket, duty) = dma_holds_scene(&table, &aspaces, &server_caps, client, sink);
         let h = KernelSyscallHandlers::new(
             &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng,
@@ -54543,7 +54556,12 @@ mod tests {
         let server = crate::test_boot::claim_peer_task();
         let foreign = crate::test_boot::claim_peer_task();
         let client = crate::test_boot::claim_task();
-        let server_caps = make_caps_record(server, &[CapabilityId::IPC_BIND_PRIVILEGED], sink);
+        let server_caps = make_owned_caps_record(
+            server,
+            tairix_abi::system_account::SYSTEM_UID,
+            &[CapabilityId::IPC_BIND_PRIVILEGED],
+            sink,
+        );
         let (id, ticket, duty) = dma_holds_scene(&table, &aspaces, &server_caps, client, sink);
         let h = KernelSyscallHandlers::new(
             &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng,
@@ -55644,7 +55662,12 @@ mod tests {
             .expect("registration succeeds");
         let irq = IrqTable::new(31);
         let ctl = UnsupportedController;
-        let caps = make_caps_record(driver, &[CapabilityId::IPC_BIND_PRIVILEGED], sink);
+        let caps = make_owned_caps_record(
+            driver,
+            tairix_abi::system_account::SYSTEM_UID,
+            &[CapabilityId::IPC_BIND_PRIVILEGED],
+            sink,
+        );
         let ctx = CallerContext {
             task_id: SecTaskId(driver),
             caps: &caps,
@@ -56394,7 +56417,8 @@ mod tests {
     }
 
     impl LeaseTopicWorld {
-        fn new() -> Self {
+        /// A world whose service runs as the account `service` serves under.
+        fn serving(service: u32) -> Self {
             install_trace_filter();
             let sink = make_sink();
             let arch = Arc::new(TestArch::with_cpus(1));
@@ -56425,7 +56449,12 @@ mod tests {
                 rng: unseeded_rng(),
                 seats: crate::forever(Box::new(SeatRegistry::new(queue))),
                 caps: [
-                    make_caps_record(tasks[0], &[CapabilityId::IPC_BIND_PRIVILEGED], sink),
+                    make_owned_caps_record(
+                        tasks[0],
+                        service,
+                        &[CapabilityId::IPC_BIND_PRIVILEGED],
+                        sink,
+                    ),
                     make_caps_record(tasks[1], &[CapabilityId::DISPLAY], sink),
                     make_caps_record(tasks[2], &[], sink),
                 ],
@@ -56469,7 +56498,7 @@ mod tests {
     #[test]
     fn the_display_lease_topic_is_read_only_by_the_display_service() {
         let _calls = crate::callreg::registry_guard();
-        let world = LeaseTopicWorld::new();
+        let world = LeaseTopicWorld::serving(tairix_abi::system_account::SYSTEM_UID);
         let h = world.handlers();
         let (service, bystander) = (world.ctx(LEASE_SERVICE), world.ctx(LEASE_BYSTANDER));
         let topic = tairix_abi::NoticeTopic::DisplayLease;
@@ -56518,7 +56547,7 @@ mod tests {
     fn the_audio_service_follows_the_lease_and_alone_states_the_capture_count() {
         let _calls = crate::callreg::registry_guard();
         let _registry = crate::notice::registry_guard();
-        let world = LeaseTopicWorld::new();
+        let world = LeaseTopicWorld::serving(tairix_abi::system_account::AUDIOD_UID);
         let h = world.handlers();
         let (service, bystander) = (world.ctx(LEASE_SERVICE), world.ctx(LEASE_BYSTANDER));
         let lease = tairix_abi::NoticeTopic::DisplayLease;
@@ -56583,8 +56612,13 @@ mod tests {
         let rng = unseeded_rng();
         let irq = IrqTable::new(31);
         let ctl = UnsupportedController;
-        let caps = make_caps_record(task, &[CapabilityId::IPC_BIND_PRIVILEGED], sink)
-            .with_proc_id(instance);
+        let caps = make_owned_caps_record(
+            task,
+            tairix_abi::system_account::SOUNDD_UID,
+            &[CapabilityId::IPC_BIND_PRIVILEGED],
+            sink,
+        )
+        .with_proc_id(instance);
         let ctx = CallerContext {
             task_id: SecTaskId(task),
             caps: &caps,
@@ -56636,7 +56670,7 @@ mod tests {
     fn the_network_stack_alone_states_that_the_interfaces_moved() {
         let _calls = crate::callreg::registry_guard();
         let _registry = crate::notice::registry_guard();
-        let world = LeaseTopicWorld::new();
+        let world = LeaseTopicWorld::serving(tairix_abi::system_account::NETSTACK_UID);
         let h = world.handlers();
         let (stack, bystander) = (world.ctx(LEASE_SERVICE), world.ctx(LEASE_BYSTANDER));
         let network = tairix_abi::NoticeTopic::Network;
@@ -56672,7 +56706,7 @@ mod tests {
     fn the_display_service_alone_states_that_the_output_moved() {
         let _calls = crate::callreg::registry_guard();
         let _registry = crate::notice::registry_guard();
-        let world = LeaseTopicWorld::new();
+        let world = LeaseTopicWorld::serving(tairix_abi::system_account::SYSTEM_UID);
         let h = world.handlers();
         let (service, bystander) = (world.ctx(LEASE_SERVICE), world.ctx(LEASE_BYSTANDER));
         let output = tairix_abi::NoticeTopic::DisplayOutput;
@@ -56702,12 +56736,49 @@ mod tests {
         crate::callreg::unregister(EndpointId(endpoint));
     }
 
+    /// Only the settings service, by its reserved rendezvous, may state that
+    /// the configuration stores moved; anybody may read that they did, so a
+    /// service with no filesystem authority can follow them.
+    #[test]
+    fn the_settings_service_alone_states_that_the_configuration_moved() {
+        let _calls = crate::callreg::registry_guard();
+        let _registry = crate::notice::registry_guard();
+        let world = LeaseTopicWorld::serving(tairix_abi::system_account::SETTINGSD_UID);
+        let h = world.handlers();
+        let (service, bystander) = (world.ctx(LEASE_SERVICE), world.ctx(LEASE_BYSTANDER));
+        let configuration = tairix_abi::NoticeTopic::Configuration;
+        let len = configuration.payload_len();
+        assert_eq!(
+            h.notice_publish(&service, configuration.as_u32(), 0x2000, len),
+            Err(Errno::PermissionDenied),
+            "not before it binds the rendezvous"
+        );
+        let endpoint = tairix_abi::settings_ipc::SETTINGS_ENDPOINT;
+        assert_eq!(
+            h.call_create(&service, endpoint, 0x1000, 0x2000, 64, 64, 4),
+            Ok(0)
+        );
+        assert_eq!(
+            h.notice_publish(&service, configuration.as_u32(), 0x2000, len),
+            Ok(0)
+        );
+        assert_eq!(
+            h.notice_publish(&bystander, configuration.as_u32(), 0x2000, len),
+            Err(Errno::PermissionDenied)
+        );
+        assert_eq!(
+            h.notice_read(&bystander, configuration.as_u32(), 0x2000, len),
+            Ok(len as u64)
+        );
+        crate::callreg::unregister(EndpointId(endpoint));
+    }
+
     /// The display service is woken once by each lease edge, and a member
     /// whose owner has given the rendezvous up is told nothing more.
     #[test]
     fn the_display_service_follows_each_lease_edge_until_it_gives_up() {
         let _calls = crate::callreg::registry_guard();
-        let world = LeaseTopicWorld::new();
+        let world = LeaseTopicWorld::serving(tairix_abi::system_account::SYSTEM_UID);
         let h = world.handlers();
         let (service, session) = (world.ctx(LEASE_SERVICE), world.ctx(LEASE_SESSION));
         let display = tairix_abi::display_ipc::DISPLAY_ENDPOINT;
@@ -58179,7 +58250,12 @@ mod tests {
         );
         assert!(ipc.read().lookup(EndpointId(reserved)).is_none());
 
-        let privileged_caps = make_caps_record(0x5706, &[CapabilityId::IPC_BIND_PRIVILEGED], sink);
+        let privileged_caps = make_owned_caps_record(
+            0x5706,
+            tairix_abi::system_account::SYSINFOD_UID,
+            &[CapabilityId::IPC_BIND_PRIVILEGED],
+            sink,
+        );
         let privileged = CallerContext {
             task_id: SecTaskId(0x5706),
             caps: &privileged_caps,
@@ -62292,6 +62368,7 @@ mod tests {
                 entries: Vec::new(),
                 stat: FileStat {
                     kind: FileKind::Regular,
+                    acl: false,
                     nlink: 1,
                     size: 0,
                     allocated: 0,
@@ -63635,6 +63712,7 @@ mod tests {
         let mut mock = RecordingFs::new();
         mock.stat = FileStat {
             kind: FileKind::Regular,
+            acl: false,
             nlink: 1,
             size: 0x1234,
             allocated: 0x2000,
@@ -64586,6 +64664,7 @@ mod tests {
         let mut mock = RecordingFs::new();
         mock.stat = FileStat {
             kind: FileKind::Regular,
+            acl: false,
             nlink: 1,
             size: 0,
             allocated: 0,
@@ -68237,8 +68316,10 @@ mod tests {
     struct Asked {
         /// A detach's caller: its uid, group and mount authority.
         detach: Option<(u32, u32, bool, tairix_abi::volume::DetachMode)>,
-        /// An attach's caller and the offer it named.
-        attach: Option<(u32, u32, bool, u64)>,
+        /// An attach's caller, the process it runs as, and the offer it named.
+        attach: Option<(u32, u32, bool, tairix_abi::ProcId, u64)>,
+        /// The name refusal the next attach is answered with.
+        attach_refusal: Option<Errno>,
         /// A server's word on an offer: its process, the offer and the op.
         ctl: Option<(u64, u64, tairix_abi::netattach::FsserveCtl)>,
         /// An offer's server process and application.
@@ -68364,11 +68445,23 @@ mod tests {
         fn attach_offered(
             &self,
             caller: &crate::fs::Principal<'_>,
+            process: tairix_abi::ProcId,
             offer: tairix_abi::netattach::OfferId,
             _attach: &tairix_abi::netattach::NetworkAttach<'_>,
-        ) -> Result<tairix_abi::netattach::AttachReply, Errno> {
-            self.0.lock().attach = Some((caller.uid, caller.gid, caller.may_mount(), offer.get()));
+        ) -> Result<tairix_abi::netattach::NetworkAttachReply, Errno> {
+            let mut asked = self.0.lock();
+            asked.attach = Some((
+                caller.uid,
+                caller.gid,
+                caller.may_mount(),
+                process,
+                offer.get(),
+            ));
+            if let Some(why) = asked.attach_refusal {
+                return Ok(tairix_abi::netattach::NetworkAttachReply::NameRefused(why));
+            }
             tairix_abi::netattach::AttachReply::new([0x42; 16], "share", false)
+                .map(tairix_abi::netattach::NetworkAttachReply::Attached)
         }
 
         fn offer_ctl(
@@ -68550,7 +68643,7 @@ mod tests {
         }
     }
 
-    /// An offer of a share for uid 1000 a server could make.
+    /// An offer a server could make of a share for a program of uid 1000's.
     fn network_offer() -> Vec<u8> {
         let offer = tairix_abi::netattach::NetworkOffer {
             serve: tairix_abi::fsserve::ServeOffer {
@@ -68564,9 +68657,11 @@ mod tests {
                 title_apart: false,
             },
             for_uid: 1000,
+            for_process: tairix_abi::ProcId::from_raw([0x11; 16]),
             key: *b"0123456789abcdef",
             lanes: tairix_abi::fsserve::Lanes::ONE,
             source: "//nas/share",
+            label: "share",
         };
         let mut frame = alloc::vec![0u8; tairix_abi::netattach::NETWORK_OFFER_MAX];
         let len = offer.encode(&mut frame).expect("encodes");
@@ -68607,11 +68702,24 @@ mod tests {
         assert_eq!(recorder.0.lock().offer, None);
     }
 
+    /// An attach naming its volume `share`, shown privately.
+    fn network_attach() -> Vec<u8> {
+        use tairix_abi::netattach::{NetworkAttach, Presentation, NETWORK_ATTACH_MAX};
+        let attach = NetworkAttach {
+            name: Some("share"),
+            presentation: Presentation::Private,
+            read_only: false,
+            target: None,
+        };
+        let mut frame = alloc::vec![0u8; NETWORK_ATTACH_MAX];
+        let len = attach.encode(&mut frame).expect("encodes");
+        frame.truncate(len);
+        frame
+    }
+
     #[test]
     fn an_attach_hands_the_service_its_callers_attested_authority() {
-        use tairix_abi::netattach::{
-            AttachReply, NetworkAttach, Presentation, ATTACH_REPLY_LEN, NETWORK_ATTACH_MAX,
-        };
+        use tairix_abi::netattach::{NetworkAttachReply, ATTACH_OUTCOME_LEN};
         install_trace_filter();
         let sink = make_sink();
         let arch = Arc::new(TestArch::with_cpus(1));
@@ -68620,27 +68728,20 @@ mod tests {
         let caller = VolumeCaller::new(&[CapabilityId::FS_MOUNT], None, sink);
         let h = caller.handlers(&sched, &arch, sink, recorder);
         let ctx = caller.context();
-        let attach = NetworkAttach {
-            name: "share",
-            presentation: Presentation::Private,
-            read_only: false,
-            target: None,
-        };
-        let mut frame = [0u8; NETWORK_ATTACH_MAX];
-        let len = attach.encode(&mut frame).expect("encodes");
-        h.copy_out_user(&ctx, 0x1000, &frame[..len])
-            .expect("staged");
+        let frame = network_attach();
+        let len = frame.len();
+        h.copy_out_user(&ctx, 0x1000, &frame).expect("staged");
         assert_eq!(
-            h.fsserve_attach(&ctx, 0, 0x1000, len, 0x1800, ATTACH_REPLY_LEN),
+            h.fsserve_attach(&ctx, 0, 0x1000, len, 0x1800, ATTACH_OUTCOME_LEN),
             Err(Errno::NotFound),
             "no offer is numbered zero"
         );
         assert_eq!(
-            h.fsserve_attach(&ctx, 5, 0x1000, len, 0x1800, ATTACH_REPLY_LEN - 1),
+            h.fsserve_attach(&ctx, 5, 0x1000, len, 0x1800, ATTACH_OUTCOME_LEN - 1),
             Err(Errno::BufferTooSmall)
         );
         assert_eq!(
-            h.fsserve_attach(&ctx, 5, 0x1000, len, 0x9000, ATTACH_REPLY_LEN),
+            h.fsserve_attach(&ctx, 5, 0x1000, len, 0x9000, ATTACH_OUTCOME_LEN),
             Err(Errno::BadAddress)
         );
         assert_eq!(
@@ -68649,17 +68750,55 @@ mod tests {
             "a reply that cannot land attaches nothing"
         );
         assert_eq!(
-            h.fsserve_attach(&ctx, 5, 0x1000, len, 0x1800, ATTACH_REPLY_LEN),
-            Ok(ATTACH_REPLY_LEN as u64)
+            h.fsserve_attach(&ctx, 5, 0x1000, len, 0x1800, ATTACH_OUTCOME_LEN),
+            Ok(ATTACH_OUTCOME_LEN as u64)
         );
-        assert_eq!(recorder.0.lock().attach, Some((1000, 0, true, 5)));
-        let mut reply = [0u8; ATTACH_REPLY_LEN];
+        assert_eq!(
+            recorder.0.lock().attach,
+            Some((1000, 0, true, ctx.caps.proc_id(), 5)),
+            "an offer is claimed for the attested process that asks, never a named one"
+        );
+        let mut reply = [0u8; ATTACH_OUTCOME_LEN];
+        h.copy_in_user(&ctx, 0x1800, &mut reply)
+            .expect("reads back");
+        assert!(
+            matches!(
+                NetworkAttachReply::decode(&reply),
+                Ok(NetworkAttachReply::Attached(attached)) if attached.volume_id == [0x42; 16]
+            ),
+            "{:?}",
+            NetworkAttachReply::decode(&reply)
+        );
+    }
+
+    /// A refused name is an answer the caller reads, not a failed call, and
+    /// it leaves nothing to undo.
+    #[test]
+    fn a_refused_attach_is_answered_and_detaches_nothing() {
+        use tairix_abi::netattach::{NetworkAttachReply, ATTACH_OUTCOME_LEN};
+        install_trace_filter();
+        let sink = make_sink();
+        let arch = Arc::new(TestArch::with_cpus(1));
+        let sched = make_sched(arch.clone());
+        let recorder: &'static Recording = crate::forever(Box::new(Recording::default()));
+        recorder.0.lock().attach_refusal = Some(Errno::AlreadyExists);
+        let caller = VolumeCaller::new(&[CapabilityId::FS_MOUNT], None, sink);
+        let h = caller.handlers(&sched, &arch, sink, recorder);
+        let ctx = caller.context();
+        let frame = network_attach();
+        h.copy_out_user(&ctx, 0x1000, &frame).expect("staged");
+        assert_eq!(
+            h.fsserve_attach(&ctx, 5, 0x1000, frame.len(), 0x1800, ATTACH_OUTCOME_LEN),
+            Ok(ATTACH_OUTCOME_LEN as u64)
+        );
+        let mut reply = [0u8; ATTACH_OUTCOME_LEN];
         h.copy_in_user(&ctx, 0x1800, &mut reply)
             .expect("reads back");
         assert_eq!(
-            AttachReply::decode(&reply).map(|reply| reply.volume_id),
-            Ok([0x42; 16])
+            NetworkAttachReply::decode(&reply),
+            Ok(NetworkAttachReply::NameRefused(Errno::AlreadyExists))
         );
+        assert_eq!(recorder.0.lock().detach, None);
     }
 
     /// A retitle reaches the volume service with the caller's own identity,
@@ -68907,7 +69046,8 @@ mod tests {
 
     #[test]
     fn an_image_attach_is_refused_a_descriptor_it_may_not_hold() {
-        use tairix_abi::imageattach::{IMAGE_ATTACH_MAX, IMAGE_ATTACH_REPLY_LEN};
+        use tairix_abi::imageattach::IMAGE_ATTACH_MAX;
+        use tairix_abi::netattach::ATTACH_OUTCOME_LEN;
         let (aspaces, h, ctx, recorder, len) = image_attach_fixture();
         let rw = image_fd(&h, &ctx, OpenFlags::READ.union(OpenFlags::WRITE));
         let wo = image_fd(&h, &ctx, OpenFlags::WRITE);
@@ -68941,32 +69081,32 @@ mod tests {
             )
         };
         assert_eq!(
-            call(rw, IMAGE_ATTACH_MAX + 1, 0x1800, IMAGE_ATTACH_REPLY_LEN),
+            call(rw, IMAGE_ATTACH_MAX + 1, 0x1800, ATTACH_OUTCOME_LEN),
             Err(Errno::LengthOutOfRange)
         );
         assert_eq!(
-            call(rw, len, 0x1800, IMAGE_ATTACH_REPLY_LEN - 1),
+            call(rw, len, 0x1800, ATTACH_OUTCOME_LEN - 1),
             Err(Errno::BufferTooSmall)
         );
         assert_eq!(
-            call(rw, len, 0x9000, IMAGE_ATTACH_REPLY_LEN),
+            call(rw, len, 0x9000, ATTACH_OUTCOME_LEN),
             Err(Errno::BadAddress)
         );
         assert_eq!(
-            call(99, len, 0x1800, IMAGE_ATTACH_REPLY_LEN),
+            call(99, len, 0x1800, ATTACH_OUTCOME_LEN),
             Err(Errno::NotFound)
         );
         assert_eq!(
-            call(wo, len, 0x1800, IMAGE_ATTACH_REPLY_LEN),
+            call(wo, len, 0x1800, ATTACH_OUTCOME_LEN),
             Err(Errno::PermissionDenied),
             "an image is read through its descriptor"
         );
         assert_eq!(
-            call(dir, len, 0x1800, IMAGE_ATTACH_REPLY_LEN),
+            call(dir, len, 0x1800, ATTACH_OUTCOME_LEN),
             Err(Errno::IsADirectory)
         );
         assert_eq!(
-            call(conferred, len, 0x1800, IMAGE_ATTACH_REPLY_LEN),
+            call(conferred, len, 0x1800, ATTACH_OUTCOME_LEN),
             Err(Errno::PermissionDenied),
             "a descriptor another identity handed on never becomes an attachment"
         );
@@ -68979,7 +69119,8 @@ mod tests {
 
     #[test]
     fn an_image_attach_hands_the_service_the_callers_own_file_frozen() {
-        use tairix_abi::imageattach::{ImageAttachReply, IMAGE_ATTACH_REPLY_LEN};
+        use tairix_abi::imageattach::ImageAttachReply;
+        use tairix_abi::netattach::ATTACH_OUTCOME_LEN;
         let (_aspaces, h, ctx, recorder, len) = image_attach_fixture();
         let rw = image_fd(&h, &ctx, OpenFlags::READ.union(OpenFlags::WRITE));
         let call = |fd| {
@@ -68989,13 +69130,13 @@ mod tests {
                 0x1100,
                 len,
                 0x1800,
-                IMAGE_ATTACH_REPLY_LEN,
+                ATTACH_OUTCOME_LEN,
                 tairix_abi::imageattach::IMAGE_NO_DIRECTORY,
             )
         };
-        assert_eq!(call(rw), Ok(IMAGE_ATTACH_REPLY_LEN as u64));
+        assert_eq!(call(rw), Ok(ATTACH_OUTCOME_LEN as u64));
         assert_eq!(
-            h.image_attach(&ctx, rw, 0x1100, len, 0x1800, IMAGE_ATTACH_REPLY_LEN, rw),
+            h.image_attach(&ctx, rw, 0x1100, len, 0x1800, ATTACH_OUTCOME_LEN, rw),
             Err(Errno::OutOfRange),
             "a directory comes with the file's name in it"
         );
@@ -69009,7 +69150,7 @@ mod tests {
                 task: 2,
             })
         );
-        let mut reply = [0u8; IMAGE_ATTACH_REPLY_LEN];
+        let mut reply = [0u8; ATTACH_OUTCOME_LEN];
         h.copy_in_user(&ctx, 0x1800, &mut reply)
             .expect("reads back");
         assert!(matches!(
@@ -69027,7 +69168,7 @@ mod tests {
         for flags in [OpenFlags::READ, appending] {
             assert_eq!(
                 call(image_fd(&h, &ctx, flags)),
-                Ok(IMAGE_ATTACH_REPLY_LEN as u64)
+                Ok(ATTACH_OUTCOME_LEN as u64)
             );
             assert_eq!(
                 recorder.0.lock().image.take().map(|image| image.writable),

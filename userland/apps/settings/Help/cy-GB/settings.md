@@ -71,6 +71,17 @@ rheolydd — gwaith y rheolwr ffeiliau a'r gorchymyn `mount` yw gosod a dad-osod
 ac mae cyfrol nad yw ei fformat yn cadw capasiti sefydlog yn dweud hynny yn
 hytrach na dangos bar. Mae `df` yn adrodd yr un ffigurau mewn cragen.
 
+Mae **Sharing** yn rhestru'r cyfrannau rhwydwaith cysylltiedig y gallwch eu
+gweld, yn y drefn y byddech yn chwilio amdanynt — enw pob un, y cyfrifiadur y
+mae arno, ble y'i dangosir, ai darllen yn unig yw hi neu'n
+*shared by an administrator*, ac a yw ei gweinydd yn *connected*,
+*reconnecting*, *unreachable* neu *degraded* — ac yn gosod y fersiwn hynaf o
+SMB y gellir cyrraedd cyfran â hi; mae newid yn aros am *Apply*, sy'n gofyn am
+gyfrif a gaiff ei newid. Mae pob cysylltiad wedi'i amgryptio, pa fersiwn
+bynnag a ddewisir. Cysylltwch gyfran ag `mount`, a'i
+datgysylltu ag `unmount`; nid yw'r cyfrifiadur hwn ei hun yn cynnig
+dim i beiriannau eraill eto.
+
 Mae **Files** yn gosod sut mae'r rheolwr ffeiliau'n gweithio: ble mae
 ffenestr newydd yn agor a sut mae'n dangos ac yn trefnu'r hyn y mae'n ei
 restru, a yw'n dangos colofn y lleoedd a'r bar offer, a yw ffolderi'n aros ar y

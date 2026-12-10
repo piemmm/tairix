@@ -48,7 +48,7 @@ taken out before the reply, or by the system soon after where the caller is
 being killed or the volume is in use, a retry being refused `Busy` until then.
 A C
 program fills a `tairix_attach_head_t` and reads a
-`tairix_image_attach_reply_t` ([C development header](../abi/c-abi.md)).
+`tairix_attach_outcome_t` ([C development header](../abi/c-abi.md)).
 
 - **The descriptor is the authority.** The caller opens the image itself; a
   descriptor conferred or granted by another process is refused. It must be

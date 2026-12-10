@@ -5,7 +5,7 @@
 //! on the board's header line by the machine's `cooling.fan.*` policy, and
 //! answers the ungated `thermal-v1` status. This crate is that service over
 //! an injected [`Machine`], so all of it is host-tested; `src/run.rs` wires
-//! the endpoints, the settings directory's watch and the hardware tree.
+//! the endpoints, the configuration's notice and the hardware tree.
 //!
 //! # Nothing here polls
 //!

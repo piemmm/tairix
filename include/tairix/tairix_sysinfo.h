@@ -131,6 +131,7 @@
 #define TAIRIX_MOUNT_DEGRADED ((uint8_t)4u)
 #define TAIRIX_MOUNT_RECOVERING ((uint8_t)5u)
 #define TAIRIX_MOUNT_REPLAY_UNCONFIRMED ((uint8_t)6u)
+#define TAIRIX_MOUNT_UNREACHABLE ((uint8_t)7u)
 /* A mount record's owner, or a view binding's binder, when there is none. */
 #define TAIRIX_MOUNT_NO_OWNER 0xffffffffu
 /* The kind of volume a mount record describes (uint8_t). */

@@ -19,6 +19,7 @@
 //! instant to wake at is read in constant time and only what is due is
 //! visited.
 
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -29,12 +30,12 @@ use tairix_abi::driver::filesystem::{NameMatching, NodeId, NodeIdentity, WriteRe
 use tairix_abi::fsserve::{Lanes, ServeOffer, FSSERVE_WINDOW_LEN};
 use tairix_abi::net::{SocketAddr, SocketId, SocketStreamEvent};
 use tairix_abi::net_ipc::{address_parts, is_unicast, IF_NAME_LEN};
-use tairix_abi::netattach::{NetworkOffer, OfferId};
+use tairix_abi::netattach::{NetworkOffer, OfferId, OFFER_LABEL_MAX};
 use tairix_abi::netshare_ipc::{
     Connect, DialectFloor, Endpoint, MountState, NetshareError, NetshareReply, NetshareRequest, Op,
-    Pin, Records, ShareEntry, Shares, HOST_MAX, MOUNTS_MAX, SHARES_MAX, SHARE_NAME_BYTES,
+    Pin, Records, ShareEntry, ShareHost, ShareSource, Shares, HOST_MAX, MOUNTS_MAX, SHARES_MAX,
+    SHARE_NAME_BYTES, SHARE_SOURCE_MAX,
 };
-use tairix_abi::sysinfo::MOUNT_SOURCE_MAX;
 use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::volume::FormatName;
 use tairix_abi::{Errno, FieldValue, ProcId};
@@ -42,6 +43,7 @@ use tairix_collections::{HashMap, IndexedHeap, SlotMap, TryReserveError};
 use tairix_hash::{BuildFastHash, BuildSipHash13};
 use tairix_inline::ArrayString;
 use tairix_log::{Event, EventId, Field, Level, Sink};
+use tairix_procinfo::{ConfigFollower, ConfigReading};
 use tairix_reclaim::{CacheBudget, PinnedAccounting, PinnedShare, PressureGauge};
 use tairix_sandbox::session::SessionTransport;
 use tairix_smb::crypt::NONCE_SEED_LEN;
@@ -50,6 +52,7 @@ use tairix_smb::ntlm::NtlmCredential;
 use tairix_smb::rpc::Share;
 use tairix_smb::status::NtStatus;
 use tairix_smb::tree::ShareType;
+use tairix_util::fallible::concatenated;
 use tairix_util::secret::wipe;
 use tairix_writeback::WritebackBound;
 
@@ -57,7 +60,7 @@ use crate::events::{
     AUTHENTICATION_REJECTED, CONNECTION_ENDED, CONNECTION_LOST, MOUNTED, MOUNTS_LOST, PIN_MISMATCH,
     RECONNECTED, REQUEST_REFUSED, REQUEST_UNREADABLE, UNMOUNTED,
 };
-use crate::host::{Arming, ConnId, Host, Resolution, Unresolved};
+use crate::host::{Abandon, Arming, ConnId, FloorAsk, Host, Resolution, Unresolved};
 use crate::judge;
 use crate::link::{Link, LinkError};
 use crate::mounts::{volume_key, Mount, Mounts};
@@ -138,6 +141,10 @@ pub const CONNECTIONS_MAX: usize = 16;
 /// The most calls one principal has waiting on the service at once.
 pub const CALLS_MAX: usize = 16;
 
+/// The most connections one floor answer sets negotiating before the loop
+/// turns to its calls; the rest follow at the next turn.
+pub const FLOORING_PER_WAKE: usize = 8;
+
 /// How a mounted share's calls are spread: four lanes of a quarter of the
 /// window each, so four calls are worked on at once.
 pub const LANES: Lanes = match Lanes::new(4, FSSERVE_WINDOW_LEN / 4) {
@@ -155,19 +162,31 @@ pub struct Caller {
     pub uid: u32,
     /// The login session it lies within.
     pub session: Option<ProcId>,
+    /// Its process.
+    pub process: ProcId,
+}
+
+/// The processes a mount is tied to: the login session it ends with, and the
+/// process that asked for it, whose end abandons an offer it never attached.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct Ties {
+    session: ProcId,
+    asker: ProcId,
+}
+
+/// A share a call asks to have mounted.
+struct MountAsk {
+    /// The host as the caller named it.
+    host: String,
+    share: String,
+    read_only: bool,
+    ties: Ties,
 }
 
 /// What a call asks of a connection.
 enum Work {
-    Shares {
-        special: bool,
-        shares: Vec<Share>,
-    },
-    Mount {
-        share: String,
-        read_only: bool,
-        session: ProcId,
-    },
+    Shares { special: bool, shares: Vec<Share> },
+    Mount(MountAsk),
 }
 
 impl Work {
@@ -206,6 +225,9 @@ enum Phase {
     Waiting,
     Resolving,
     Connecting,
+    /// Connected, waiting for the machine's floor to be read before it
+    /// negotiates.
+    Flooring,
     Negotiating,
     SigningIn,
     /// Made again, its mounted shares' trees being connected again.
@@ -243,7 +265,13 @@ struct Connection<T: SessionTransport, S: Sink> {
     asked: Option<IpAddr>,
     interface: Option<[u8; IF_NAME_LEN]>,
     port: u16,
-    floor: Dialect,
+    /// The floor its calls asked, beneath the machine's, which each connect
+    /// applies as it then stands.
+    asked_floor: Dialect,
+    /// The floor its open in progress or made asked, until it drops.
+    opened_floor: Option<Dialect>,
+    /// The dialect the server settled on, until it drops.
+    dialect: Option<Dialect>,
     credential: NtlmCredential,
     /// The GUID this client is known by, kept for the connection replacing
     /// this one after a drop.
@@ -284,14 +312,28 @@ struct Connection<T: SessionTransport, S: Sink> {
 }
 
 impl<T: SessionTransport, S: Sink> Connection<T, S> {
-    /// Whether a call naming `endpoint`, `floor` and `credential` may share
-    /// this connection.
-    fn serves(&self, endpoint: &Endpoint<'_>, floor: Dialect, credential: &NtlmCredential) -> bool {
+    /// Whether a call naming `endpoint` and `credential`, asking `asked` and
+    /// held to `floor` with the machine's, may share this connection: one
+    /// settled on a dialect no older, or opened asking no less; or, before it
+    /// opens, one whose calls asked no less, the machine's floor applying to
+    /// both alike when it does.
+    fn serves(
+        &self,
+        endpoint: &Endpoint<'_>,
+        asked: Dialect,
+        floor: Dialect,
+        credential: &NtlmCredential,
+    ) -> bool {
+        let settles = match (self.dialect, self.opened_floor) {
+            (Some(dialect), _) => dialect >= floor,
+            (None, Some(opened)) => opened >= floor,
+            (None, None) => self.asked_floor >= asked,
+        };
         self.host.eq_ignore_ascii_case(endpoint.host)
             && self.port == endpoint.port
             && self.interface == endpoint.interface
             && self.asked == endpoint.address
-            && self.floor >= floor
+            && settles
             && self.credential.matches(credential)
     }
 
@@ -373,6 +415,10 @@ pub struct Front<H: Host, S: Sink + Clone> {
     /// The volume each file operation in flight is for, by its request.
     routes: HashMap<u32, u64, BuildFastHash>,
     hasher: BuildSipHash13,
+    machine: MachineFloor,
+    /// The connections waiting on the machine's floor, in the order they
+    /// came up.
+    flooring: VecDeque<ConnId>,
     next_request: u32,
     /// The last name given an open the front keeps.
     next_open: u32,
@@ -387,6 +433,46 @@ pub struct Front<H: Host, S: Sink + Clone> {
     report: Vec<u8>,
     served_request: Vec<u8>,
     served_reply: Vec<u8>,
+}
+
+/// What the front knows of the machine's SMB floor (`smb.dialect.floor`).
+///
+/// It is read off the loop, once at start and again whenever the
+/// configuration moves. A connection about to negotiate waits while a read is
+/// in flight, and every connection is held to the strictest floor until a
+/// served store has stated one: a policy unread is never taken for a weaker
+/// one.
+#[derive(Debug)]
+struct MachineFloor {
+    follower: ConfigFollower<DialectFloor>,
+    /// Whether a read is in flight.
+    reading: bool,
+    /// Whether the configuration moved while it was, so its answer may be
+    /// stale and it is asked again.
+    moved: bool,
+    /// Whether no word of a move would come, so every connection reads it.
+    unfollowed: bool,
+}
+
+impl MachineFloor {
+    const fn new() -> Self {
+        Self {
+            follower: ConfigFollower::new(|config| config.smb_dialect_floor),
+            reading: false,
+            moved: false,
+            unfollowed: false,
+        }
+    }
+
+    /// The floor in force: the one a served store last stated, or the
+    /// strictest while none has, or while a read asked for since may raise
+    /// it.
+    fn in_force(&self) -> DialectFloor {
+        match self.follower.stated() {
+            Some(&floor) if !self.reading => floor,
+            _ => DialectFloor::STRICTEST,
+        }
+    }
 }
 
 /// The dialect a request's floor names.
@@ -496,15 +582,12 @@ const fn serve_offer(read_only: bool) -> ServeOffer {
     }
 }
 
-/// `//host/share`, cut to what the mount table shows.
-fn mount_source(host: &str, share: &str) -> Result<String, NetshareError> {
-    let mut source = String::new();
-    source
-        .try_reserve_exact(2 + host.len() + 1 + share.len())
-        .map_err(|_| NetshareError::Failed)?;
-    let _ = write!(source, "//{host}/{share}");
-    tairix_util::utf8::cut(&mut source, MOUNT_SOURCE_MAX);
-    Ok(source)
+/// `source` spelled for the mount table, whole: the kernel cuts what the
+/// table cannot show, and says so.
+fn mount_source(source: &ShareSource<'_>) -> Result<ArrayString<SHARE_SOURCE_MAX>, NetshareError> {
+    let mut spelled = ArrayString::new();
+    write!(spelled, "{source}").map_err(|_| NetshareError::Failed)?;
+    Ok(spelled)
 }
 
 impl<H: Host, S: Sink + Clone> Front<H, S> {
@@ -552,6 +635,8 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
             attrs,
             snapshots,
             hasher,
+            machine: MachineFloor::new(),
+            flooring: VecDeque::new(),
             next_request: 0,
             next_open: 0,
             caching,
@@ -566,6 +651,95 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
     fn next_request_id(&mut self) -> u32 {
         self.next_request = self.next_request.wrapping_add(1);
         self.next_request
+    }
+
+    /// The machine's configuration moved, or the service started: its SMB
+    /// floor is read again, and every connection negotiating from now on —
+    /// a dropped one made again included — is held to what it says. One
+    /// already made keeps the dialect it settled on until it drops.
+    pub fn configuration_moved(&mut self, now: u64) {
+        if self.machine.reading {
+            self.machine.moved = true;
+        } else {
+            self.ask_floor(now);
+        }
+    }
+
+    /// No word of the configuration moving will come: every connection reads
+    /// the machine's floor as it then stands.
+    pub fn configuration_unfollowed(&mut self) {
+        self.machine.unfollowed = true;
+    }
+
+    /// The machine's configuration, as read off the loop.
+    pub fn floor_read(&mut self, now: u64, reading: ConfigReading) {
+        self.machine.reading = false;
+        if core::mem::take(&mut self.machine.moved) {
+            self.ask_floor(now);
+            return;
+        }
+        let _ = self.machine.follower.take(now, reading);
+        self.release_flooring(now);
+    }
+
+    /// Negotiate the connections waiting on the floor, at most
+    /// [`FLOORING_PER_WAKE`] of them, the rest due at once
+    /// ([`next_deadline`](Self::next_deadline)), so one answer cannot keep
+    /// the loop from its calls while hundreds of workers start.
+    fn release_flooring(&mut self, now: u64) {
+        if self.machine.reading {
+            return;
+        }
+        let floor = self.machine.in_force();
+        for _ in 0..FLOORING_PER_WAKE {
+            let Some(id) = self.flooring.pop_front() else {
+                return;
+            };
+            // One closed or failed meanwhile has left the queue's reach.
+            if !self
+                .conns
+                .get(id)
+                .is_some_and(|conn| conn.phase == Phase::Flooring)
+            {
+                continue;
+            }
+            match self.negotiate(id, floor) {
+                Ok(()) => self.settled(now, id),
+                Err(error) => self.fail(now, id, error),
+            }
+        }
+    }
+
+    /// Ask for the machine's floor, adopting it at once where it is read at
+    /// once.
+    fn ask_floor(&mut self, now: u64) {
+        self.machine.reading = true;
+        match self.host.read_floor() {
+            FloorAsk::Asked => {}
+            FloorAsk::Read(floor) => self.floor_read(now, floor),
+        }
+    }
+
+    /// The floor a connection negotiating at `now` is held to, or `None`
+    /// while a read it waits for is in flight. The floor is read again where
+    /// no move would be told, where a read that found the service out of
+    /// reach is due again, and where none has been read and none is due.
+    fn negotiating_floor(&mut self, now: u64) -> Option<DialectFloor> {
+        if self.machine.reading {
+            return None;
+        }
+        let follower = &self.machine.follower;
+        let due = self.machine.unfollowed
+            || follower
+                .retry_at()
+                .map_or(follower.stated().is_none(), |at| now >= at);
+        if due {
+            self.ask_floor(now);
+            if self.machine.reading {
+                return None;
+            }
+        }
+        Some(self.machine.in_force())
     }
 
     /// The machine's memory pressure moved: the caches shrink to what the
@@ -590,7 +764,9 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
     /// The earliest instant the front must act by, if any.
     #[must_use]
     pub fn next_deadline(&self) -> Option<u64> {
-        self.deadlines.peek().map(|(_, (at, _))| at)
+        let floored = (!self.flooring.is_empty() && !self.machine.reading).then_some(0);
+        let conns = self.deadlines.peek().map(|(_, (at, _))| at);
+        floored.into_iter().chain(conns).min()
     }
 
     /// Serve the call `ticket` names from `caller`, its request in
@@ -742,22 +918,26 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
                     self.refuse(ticket, caller.uid, host, Op::Mount, NetshareError::Limit);
                     return;
                 }
-                let mut held = String::new();
-                if held.try_reserve_exact(share.len()).is_err() {
+                let (Some(asked_host), Some(asked_share)) =
+                    (concatenated(&[host]), concatenated(&[share]))
+                else {
                     self.refuse(ticket, caller.uid, host, Op::Mount, NetshareError::Failed);
                     return;
-                }
-                held.push_str(share);
+                };
                 self.connect(
                     now,
                     ticket,
                     caller.uid,
                     &connect,
-                    Work::Mount {
-                        share: held,
+                    Work::Mount(MountAsk {
+                        host: asked_host,
+                        share: asked_share,
                         read_only,
-                        session,
-                    },
+                        ties: Ties {
+                            session,
+                            asker: caller.process,
+                        },
+                    }),
                 );
             }
         }
@@ -791,17 +971,18 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
             credentials.password.expose(),
         )
         .map_err(|_| NetshareError::Failed)?;
-        let floor = floor_dialect(connect.floor);
+        let asked = floor_dialect(connect.floor);
+        let floor = floor_dialect(connect.floor.max(self.machine.in_force()));
         let held = self.principals.get(&uid).ok_or(NetshareError::Failed)?;
         let shared = held.conns.iter().copied().find(|&id| {
             self.conns
                 .get(id)
-                .is_some_and(|conn| conn.serves(&connect.endpoint, floor, &credential))
+                .is_some_and(|conn| conn.serves(&connect.endpoint, asked, floor, &credential))
         });
         let id = match shared {
             Some(id) => id,
             None if held.conns.len() >= CONNECTIONS_MAX => return Err(NetshareError::Limit),
-            None => self.open(now, uid, connect, floor, credential)?,
+            None => self.open(now, uid, connect, asked, credential)?,
         };
         let conn = self.conns.get_mut(id).ok_or(NetshareError::Failed)?;
         conn.calls
@@ -825,14 +1006,14 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
         Ok(())
     }
 
-    /// Open a connection for `uid` to `connect`'s endpoint, signed in as
-    /// `credential`.
+    /// Open a connection for `uid` to `connect`'s endpoint, its calls asking
+    /// `asked_floor`, signed in as `credential`.
     fn open(
         &mut self,
         now: u64,
         uid: u32,
         connect: &Connect<'_>,
-        floor: Dialect,
+        asked_floor: Dialect,
         credential: NtlmCredential,
     ) -> Result<ConnId, NetshareError> {
         let endpoint = &connect.endpoint;
@@ -851,7 +1032,9 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
             asked: endpoint.address,
             interface: endpoint.interface,
             port: endpoint.port,
-            floor,
+            asked_floor,
+            opened_floor: None,
+            dialect: None,
             credential,
             client_guid,
             phase: Phase::Resolving,
@@ -944,16 +1127,25 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
             return;
         };
         let outcome = match *event {
-            SocketStreamEvent::Connected { socket: from } if from == socket => self.connected(id),
+            SocketStreamEvent::Connected { socket: from } if from == socket => {
+                self.connected(now, id)
+            }
             SocketStreamEvent::Data {
                 socket: from,
                 payload,
             } if from == socket && !payload.is_empty() => {
-                if let Some(conn) = self.conns.get_mut(id) {
+                let linked = self.conns.get_mut(id).is_some_and(|conn| {
                     conn.heard_at = now;
                     conn.echo_at = None;
+                    conn.link.is_some()
+                });
+                // The client speaks first: a server talking before it was
+                // negotiated with breaks the protocol.
+                if linked {
+                    self.order(id, &Order::Received(payload))
+                } else {
+                    Err(NetshareError::Protocol)
                 }
-                self.order(id, &Order::Received(payload))
             }
             SocketStreamEvent::Room { socket: from } if from == socket => {
                 let Self { conns, host, .. } = self;
@@ -976,8 +1168,9 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
         }
     }
 
-    /// `id`'s socket connected: start its worker and open the connection.
-    fn connected(&mut self, id: ConnId) -> Result<(), NetshareError> {
+    /// `id`'s socket connected: open the connection once the machine's floor
+    /// is known.
+    fn connected(&mut self, now: u64, id: ConnId) -> Result<(), NetshareError> {
         if !self
             .conns
             .get(id)
@@ -985,6 +1178,21 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
         {
             return Err(NetshareError::Protocol);
         }
+        if let Some(machine) = self.negotiating_floor(now) {
+            return self.negotiate(id, machine);
+        }
+        self.flooring
+            .try_reserve(1)
+            .map_err(|_| NetshareError::Failed)?;
+        let conn = self.conns.get_mut(id).ok_or(NetshareError::Failed)?;
+        conn.phase = Phase::Flooring;
+        self.flooring.push_back(id);
+        Ok(())
+    }
+
+    /// Start `id`'s worker and open its connection, held to `machine` above
+    /// what its calls asked.
+    fn negotiate(&mut self, id: ConnId, machine: DialectFloor) -> Result<(), NetshareError> {
         let worker = self.host.launch().map_err(|_| NetshareError::Failed)?;
         let mut link = Link::new(worker, self.sink.clone()).map_err(|_| NetshareError::Failed)?;
         let mut salt = [0; SALT_LEN];
@@ -992,14 +1200,16 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
             .fill_random(&mut salt)
             .map_err(|_| NetshareError::Failed)?;
         let conn = self.conns.get_mut(id).ok_or(NetshareError::Failed)?;
+        let floor = conn.asked_floor.max(floor_dialect(machine));
         link.order(&Order::Open {
-            floor: conn.floor,
+            floor,
             client_guid: conn.client_guid,
             salt,
             server: &conn.host,
         })
         .map_err(|_| NetshareError::Failed)?;
         conn.link = Some(link);
+        conn.opened_floor = Some(floor);
         conn.phase = Phase::Negotiating;
         Ok(())
     }
@@ -1113,9 +1323,9 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
             }
             Report::Negotiated {
                 server_guid,
+                dialect,
                 leasing,
-                ..
-            } => self.negotiated(now, id, server_guid, leasing),
+            } => self.negotiated(now, id, server_guid, dialect, leasing),
             Report::Established { session } => {
                 let conn = self.conns.get_mut(id).ok_or(NetshareError::Failed)?;
                 if conn.phase != Phase::SigningIn {
@@ -1172,7 +1382,7 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
                 tree,
                 kind,
             } => match self.take_call(id, request) {
-                Some(call) => self.mount(now, id, &call, tree, kind),
+                Some(call) => self.mount(now, id, call, tree, kind),
                 // A mount whose call ran out of time leaves no tree behind.
                 None => self.order(id, &Order::Disconnect { tree }),
             },
@@ -1407,6 +1617,7 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
         now: u64,
         id: ConnId,
         server_guid: [u8; 16],
+        dialect: Dialect,
         leasing: Leasing,
     ) -> Result<(), NetshareError> {
         let conn = self.conns.get_mut(id).ok_or(NetshareError::Failed)?;
@@ -1414,6 +1625,11 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
         if conn.phase != Phase::Negotiating {
             return Err(NetshareError::Protocol);
         }
+        // A worker settling below what it was asked is lying.
+        if conn.opened_floor.is_none_or(|floor| dialect < floor) {
+            return Err(NetshareError::Protocol);
+        }
+        conn.dialect = Some(dialect);
         let address = conn.address.ok_or(NetshareError::Failed)?;
         let pin = Pin {
             server_guid,
@@ -1511,9 +1727,9 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
                     request,
                     special: *special,
                 },
-                Work::Mount { share, .. } => Order::Connect {
+                Work::Mount(asked) => Order::Connect {
                     request,
-                    share: share.as_str(),
+                    share: asked.share.as_str(),
                 },
             };
             let ordered = conn
@@ -1538,32 +1754,21 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
         &mut self,
         now: u64,
         id: ConnId,
-        call: &Call,
+        call: Call,
         tree: u32,
         kind: ShareType,
     ) -> Result<(), NetshareError> {
         let (uid, host, pin) = facts(&self.conns, id);
         let address = self.conns.get(id).and_then(|conn| conn.address);
-        let (
-            Some(pin),
-            Work::Mount {
-                share,
-                read_only,
-                session,
-            },
-        ) = (pin, &call.work)
-        else {
-            self.refuse(
-                call.ticket,
-                uid,
-                &host,
-                call.work.op(),
-                NetshareError::Protocol,
-            );
-            return Err(NetshareError::Protocol);
+        let (pin, asked) = match (pin, call.work) {
+            (Some(pin), Work::Mount(asked)) => (pin, asked),
+            (_, work) => {
+                self.refuse(call.ticket, uid, &host, work.op(), NetshareError::Protocol);
+                return Err(NetshareError::Protocol);
+            }
         };
         let mounted = if kind == ShareType::Disk {
-            self.offer(now, id, &pin, share, *read_only, *session, tree)
+            self.offer(now, id, &pin, &asked, tree)
         } else {
             Err(NetshareError::NoSuchShare)
         };
@@ -1581,11 +1786,11 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
                         },
                         Field {
                             key: "host",
-                            value: FieldValue::Str(&host),
+                            value: FieldValue::Str(&asked.host),
                         },
                         Field {
                             key: "share",
-                            value: FieldValue::Str(share),
+                            value: FieldValue::Str(&asked.share),
                         },
                         Field {
                             key: "address",
@@ -1606,27 +1811,25 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
                 Ok(())
             }
             Err(error) => {
-                self.refuse(call.ticket, uid, &host, Op::Mount, error);
+                self.refuse(call.ticket, uid, &asked.host, Op::Mount, error);
                 self.order(id, &Order::Disconnect { tree })
             }
         }
     }
 
-    /// Offer `share`'s volume, connected as `tree` on `id`, and record its
-    /// mount.
-    #[allow(clippy::too_many_arguments)] // One mount's parts, each its own.
+    /// Offer the volume of the share `asked` names, connected as `tree` on
+    /// `id`, for the process that asked, and record its mount.
     fn offer(
         &mut self,
         now: u64,
         id: ConnId,
         pin: &Pin,
-        share: &str,
-        read_only: bool,
-        session: ProcId,
+        asked: &MountAsk,
         tree: u32,
     ) -> Result<OfferId, NetshareError> {
+        let (share, read_only, ties) = (asked.share.as_str(), asked.read_only, asked.ties);
         let conn = self.conns.get(id).ok_or(NetshareError::Failed)?;
-        let uid = conn.uid;
+        let (uid, address, interface) = (conn.uid, conn.asked, conn.interface);
         let key = volume_key(&pin.server_guid, share);
         if self.mounts.holds(uid, &key) {
             return Err(NetshareError::AlreadyMounted);
@@ -1638,19 +1841,29 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
         {
             return Err(NetshareError::Limit);
         }
-        let mut host = String::new();
-        host.try_reserve_exact(conn.host.len())
-            .map_err(|_| NetshareError::Failed)?;
-        host.push_str(&conn.host);
-        let source = mount_source(&host, share)?;
+        // The connection reaches the host at the address and on the link the
+        // call named, so only the name's spelling is the call's own.
+        let source = mount_source(&ShareSource {
+            host: ShareHost {
+                name: &asked.host,
+                address,
+                interface,
+            },
+            share,
+        })?;
+        let host = concatenated(&[&asked.host]).ok_or(NetshareError::Failed)?;
+        let mut label = ArrayString::<OFFER_LABEL_MAX>::new();
+        label.push_str_truncating(share);
         let offer = self
             .host
             .offer(&NetworkOffer {
                 serve: serve_offer(read_only),
                 for_uid: uid,
+                for_process: ties.asker,
                 key,
                 lanes: LANES,
                 source: &source,
+                label: &label,
             })
             .map_err(|errno| match errno {
                 Errno::AlreadyExists => NetshareError::AlreadyMounted,
@@ -1660,17 +1873,18 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
             self.host.withdraw(offer);
             return Err(NetshareError::Failed);
         };
-        let first = self.mounts.add(Mount {
+        let fresh = self.mounts.add(Mount {
             offer,
             uid,
-            session,
+            session: ties.session,
+            asker: Some(ties.asker),
             conn: id,
             key,
             host,
             share,
             read_only,
         });
-        let Ok(first) = first else {
+        let Ok(fresh) = fresh else {
             self.host.withdraw(offer);
             return Err(NetshareError::Failed);
         };
@@ -1691,7 +1905,7 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
             .get_mut(id)
             .is_some_and(|conn| conn.offers.try_reserve(1).is_ok());
         if !held || self.volumes.try_insert(offer.get(), volume).is_err() {
-            // A session's first mount is watched only once it is made.
+            // An anchor is watched only once a mount needing it is made.
             let _ = self.mounts.remove(offer);
             self.host.withdraw(offer);
             return Err(NetshareError::Failed);
@@ -1703,24 +1917,45 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
         if let Some(held) = self.principals.get_mut(&uid) {
             held.mounts += 1;
         }
-        if first && self.host.watch(session).is_err() {
-            // The session ended before its mount was made.
-            self.withdraw(now, offer, "session ended");
-            return Err(NetshareError::NoSession);
+        for anchor in fresh {
+            if self.host.watch(anchor).is_ok() {
+                continue;
+            }
+            // It ended before the mount was made: a session with its mount, an
+            // asker before it could attach the offer.
+            let (cause, refusal) = if anchor == ties.session {
+                ("session ended", NetshareError::NoSession)
+            } else {
+                ("asker ended", NetshareError::Failed)
+            };
+            self.withdraw(now, offer, cause);
+            return Err(refusal);
         }
         Ok(offer)
     }
 
     /// Withdraw the mount `offer` names, for `cause`.
     fn withdraw(&mut self, now: u64, offer: OfferId, cause: &'static str) {
-        let Some((mount, last)) = self.mounts.remove(offer) else {
+        self.forget(now, offer, cause, |host| host.withdraw(offer));
+    }
+
+    /// Take the mount `offer` names out for `cause`, `release` handing its
+    /// offer back to the kernel once its calls are answered.
+    fn forget(
+        &mut self,
+        now: u64,
+        offer: OfferId,
+        cause: &'static str,
+        release: impl FnOnce(&mut H),
+    ) {
+        let Some((mount, unneeded)) = self.mounts.remove(offer) else {
             return;
         };
         let tree = self.volumes.get(&offer.get()).map(|volume| volume.tree);
         self.abandon_volume(offer);
-        self.host.withdraw(offer);
-        if last {
-            self.host.unwatch(mount.session);
+        release(&mut self.host);
+        for anchor in unneeded {
+            self.host.unwatch(anchor);
         }
         if let Some(held) = self.principals.get_mut(&mount.uid) {
             held.mounts = held.mounts.saturating_sub(1);
@@ -1765,21 +2000,40 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
         self.settle(mount.uid);
     }
 
-    /// The process anchoring a login session ended: every mount of the
-    /// session ends with it.
+    /// The process `anchor` ended: every mount of the login session it
+    /// anchored ends with it, and every offer it asked for and never attached
+    /// is abandoned.
     pub fn peer_exited(&mut self, now: u64, anchor: ProcId) {
         loop {
             let volumes = &self.volumes;
-            let next = self.mounts.first(|mount| {
+            let ended = self.mounts.picked(|mount| {
                 mount.session == anchor
                     && volumes
                         .get(&mount.offer.get())
                         .is_none_or(|volume| volume.retiring.is_none())
             });
-            let Some(offer) = next else {
-                return;
-            };
-            self.retire(now, offer, "session ended", None);
+            for &offer in &ended {
+                self.retire(now, offer, "session ended", None);
+            }
+            if !ended.is_full() {
+                break;
+            }
+        }
+        loop {
+            let unasked = self.mounts.picked(|mount| mount.asker == Some(anchor));
+            for &offer in &unasked {
+                match self.host.abandon(offer) {
+                    Abandon::Gone => self.forget(now, offer, "abandoned", |_| {}),
+                    Abandon::Kept => {
+                        if let Some(unneeded) = self.mounts.asked(offer) {
+                            self.host.unwatch(unneeded);
+                        }
+                    }
+                }
+            }
+            if !unasked.is_full() {
+                break;
+            }
         }
     }
 
@@ -1854,6 +2108,7 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
 
     /// Act on everything due by `now`.
     pub fn expire(&mut self, now: u64) {
+        self.release_flooring(now);
         while let Some((slot, (at, id))) = self.deadlines.peek() {
             if at > now {
                 break;
@@ -2068,6 +2323,8 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
         };
         conn.phase = Phase::Waiting;
         conn.link = None;
+        conn.opened_floor = None;
+        conn.dialect = None;
         conn.echo_at = None;
         conn.rejoins.clear();
         // What a call asked of the connection itself is asked again.
@@ -2348,10 +2605,8 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
             held.calls = held.calls.saturating_sub(conn.calls.len());
             held.conns.retain(|&held| held != id);
         }
-        if conn.mounts > 0 {
-            while let Some(offer) = self.mounts.first(|mount| mount.conn == id) {
-                self.withdraw(now, offer, "connection lost");
-            }
+        for &offer in &conn.offers {
+            self.withdraw(now, offer, "connection lost");
         }
         self.settle(conn.uid);
     }

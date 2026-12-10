@@ -660,10 +660,17 @@ fn exercise_netshare(bytes: &[u8]) {
 fn exercise_netattach(bytes: &[u8]) {
     use tairix_abi::fsserve::Lanes;
     use tairix_abi::netattach::{
-        AttachReply, FsserveCtl, NetworkAttach, NetworkOffer, OfferGrant, NETWORK_ATTACH_MAX,
-        NETWORK_OFFER_MAX,
+        AttachReply, FsserveCtl, NetworkAttach, NetworkAttachReply, NetworkOffer, OfferGrant,
+        NETWORK_ATTACH_MAX, NETWORK_OFFER_MAX,
     };
     use tairix_abi::volume::{ViewBindRequest, VIEW_BIND_MAX};
+    if let Ok(reply) = NetworkAttachReply::decode(bytes) {
+        assert_eq!(
+            &reply.encode()[..],
+            bytes,
+            "an accepted outcome is canonical"
+        );
+    }
     if let Ok(offer) = NetworkOffer::decode(bytes) {
         let mut out = vec![0u8; NETWORK_OFFER_MAX];
         let len = offer
@@ -705,8 +712,8 @@ fn netattach_frames() -> std::vec::Vec<std::vec::Vec<u8>> {
     use tairix_abi::driver::filesystem::{NameMatching, NodeId, NodeIdentity};
     use tairix_abi::fsserve::{Lanes, ServeGrant, ServeOffer};
     use tairix_abi::netattach::{
-        AttachReply, NetworkAttach, NetworkOffer, OfferGrant, OfferId, Presentation,
-        NETWORK_ATTACH_MAX, NETWORK_OFFER_MAX,
+        AttachReply, NetworkAttach, NetworkAttachReply, NetworkOffer, OfferGrant, OfferId,
+        Presentation, NETWORK_ATTACH_MAX, NETWORK_OFFER_MAX,
     };
     use tairix_abi::volume::{FormatName, ViewBindRequest, VIEW_BIND_MAX};
     let lanes = Lanes::new(4, 64 * 1024).expect("lanes");
@@ -722,9 +729,11 @@ fn netattach_frames() -> std::vec::Vec<std::vec::Vec<u8>> {
             format: FormatName::Smb3,
         },
         for_uid: 1000,
+        for_process: tairix_abi::origin::ProcId::from_raw([7; 16]),
         key: *b"0123456789abcdef",
         lanes,
         source: "//nas/share",
+        label: "Share",
     };
     let mut frames = std::vec::Vec::new();
     let mut out = vec![0u8; NETWORK_OFFER_MAX];
@@ -750,7 +759,7 @@ fn netattach_frames() -> std::vec::Vec<std::vec::Vec<u8>> {
         },
     ] {
         let attach = NetworkAttach {
-            name: "share",
+            name: Some("share"),
             presentation,
             read_only: true,
             target: Some("/Users/ann/Home/nas"),
@@ -759,9 +768,11 @@ fn netattach_frames() -> std::vec::Vec<std::vec::Vec<u8>> {
         let len = attach.encode(&mut out).expect("encodes");
         frames.push(out[..len].to_vec());
     }
+    let volume = AttachReply::new([9; 16], "share-2", true).expect("a reply");
+    frames.push(volume.encode().to_vec());
+    frames.push(NetworkAttachReply::Attached(volume).encode().to_vec());
     frames.push(
-        AttachReply::new([9; 16], "share-2", true)
-            .expect("a reply")
+        NetworkAttachReply::TargetRefused(tairix_abi::Errno::NotEmpty)
             .encode()
             .to_vec(),
     );
@@ -3234,6 +3245,7 @@ fn structured_fs_inputs_with_corrupted_fields_never_panic() {
     let mut stat = [0u8; FileStat::WIRE_LEN];
     FileStat {
         kind: FileKind::Regular,
+        acl: false,
         nlink: 2,
         size: 0xDEAD_BEEF,
         allocated: 0xF00D_0000,

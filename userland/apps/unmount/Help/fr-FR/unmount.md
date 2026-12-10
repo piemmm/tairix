@@ -26,6 +26,12 @@ utilisateur ne montre ni son nom de fichier ni les répertoires auxquels
 il est lié : il se nomme donc par l'endroit où il est monté sous
 `/Storage`.
 
+Un partage réseau se nomme aussi par le `//hôte/partage` depuis lequel il
+a été monté (`//office/photos`), quelle que soit l'écriture de son hôte —
+un nom en majuscules ou minuscules, une adresse sous n'importe quelle forme
+— et de son partage, en majuscules ou minuscules, comme SMB compare les
+noms.
+
 Un volume dont le périphérique a été retiré alors qu'il portait
 encore des écritures non validées reste visible comme
 `unavailable-dirty` dans la liste des montages, et un `unmount` simple
@@ -70,6 +76,8 @@ se détachent pas.
   `Workbench.adf`.
 - `unmount --force usb1` — retirer un volume indisponible en
   abandonnant ses données retenues non validées.
+- `unmount //office/photos` — détacher le partage réseau monté depuis
+  `//office/photos`.
 
 ## EXIT STATUS
 

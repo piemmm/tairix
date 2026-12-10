@@ -893,10 +893,11 @@ impl CallEndpoint {
     /// [`tairix_abi::CapabilityId::IPC_BIND_PRIVILEGED`] when
     /// `required_send_caps` is non-empty (a restricted-sender endpoint is by
     /// definition privileged) **or** when `id` is a reserved well-known
-    /// service rendezvous ([`tairix_abi::ipc::is_reserved_endpoint`]): even
-    /// an open bind on a reserved id would let an unprivileged squatter
-    /// claim the rendezvous and receive traffic meant for the service (an
-    /// elevation request carries an offered password), so it fails closed.
+    /// service rendezvous, which only its owner may bind
+    /// ([`tairix_abi::ipc::reserved_owner`]): even an open bind on a reserved
+    /// id would let a squatter claim the rendezvous and receive traffic meant
+    /// for the service (an elevation request carries an offered password), so
+    /// it fails closed.
     ///
     /// # Errors
     ///
@@ -939,8 +940,8 @@ impl CallEndpoint {
     /// a fact the *syscall handler* kernel-attested instead of
     /// `CAP_IPC_BIND_PRIVILEGED` — today exactly one such fact exists: the
     /// creator holds a live seat lease, which entitles it to the
-    /// seat-scoped desktop rendezvous — the window, notification, and
-    /// Switchboard tray-summary channels
+    /// seat-scoped desktop rendezvous — the window, notification, tray
+    /// summary and pinboard channels
     /// (`tairix_abi::ipc::is_seat_scoped_endpoint`, `plans/APPWIN.md` AW3).
     /// The attestation must come from kernel state the handler resolved
     /// itself (the seat registry), never from anything the caller supplied.
@@ -1037,7 +1038,7 @@ impl CallEndpoint {
     /// what entitles the creator to bind `id`.
     #[allow(
         clippy::too_many_arguments,
-        reason = "the two public constructors' inputs plus the one that tells them apart"
+        reason = "the public constructors' inputs plus the one that tells them apart"
     )]
     fn create_gated<S: Sink + ?Sized>(
         id: EndpointId,
@@ -1094,15 +1095,19 @@ impl CallEndpoint {
             return Err(Errno::PermissionDenied);
         }
 
-        // A restricted-sender endpoint is privileged unless the kernel made
-        // it for a serve it accepted; a reserved id is privileged unless the
-        // handler kernel-attested the live seat lease.
+        // A reserved id is bound only for its owner. A restricted-sender
+        // endpoint is privileged unless the kernel made it for a serve it
+        // accepted, and so is a reserved id unless the handler
+        // kernel-attested the live seat lease that owns it.
+        let seat_attested = matches!(authority, BindAuthority::SeatLease);
+        let owner = tairix_abi::ipc::reserved_owner(id.0);
+        let not_owner = owner.is_some_and(|owner| !owner.admits(creator.owner().0, seat_attested));
         let sender_unauthorized =
             !required_send_caps.is_empty() && !matches!(authority, BindAuthority::ServedVolume);
-        let reserved_unauthorized = tairix_abi::ipc::is_reserved_endpoint(id.0)
-            && !matches!(authority, BindAuthority::SeatLease);
-        if (sender_unauthorized || reserved_unauthorized)
-            && !creator.has(tairix_abi::CapabilityId::IPC_BIND_PRIVILEGED)
+        let reserved_unauthorized = owner.is_some() && !seat_attested;
+        if not_owner
+            || ((sender_unauthorized || reserved_unauthorized)
+                && !creator.has(tairix_abi::CapabilityId::IPC_BIND_PRIVILEGED))
         {
             record(audit, AuditEvent::CallEndpointCreateDenied, &[id_field]);
             return Err(Errno::PermissionDenied);
@@ -2649,9 +2654,33 @@ mod tests {
     }
 
     fn task_with(task_id: u64, caps: &[CapabilityId]) -> TaskCapabilities {
+        task_as(task_id, 1, caps)
+    }
+
+    fn task_as(task_id: u64, uid: u32, caps: &[CapabilityId]) -> TaskCapabilities {
         let sink = RecordingSink::new();
         let set = caps_of(caps);
-        TaskCapabilities::derive(ProcessId(task_id), UserId(1), set, set, &sink).expect("derived")
+        TaskCapabilities::derive(ProcessId(task_id), UserId(uid), set, set, &sink).expect("derived")
+    }
+
+    fn bind(
+        id: u64,
+        creator: &TaskCapabilities,
+        sink: &RecordingSink,
+    ) -> Result<CallEndpoint, Errno> {
+        CallEndpoint::create(
+            EndpointId(id),
+            creator,
+            CapabilitySet::empty(),
+            CapabilitySet::empty(),
+            CallEndpointLimits {
+                max_request: 64,
+                max_reply: 64,
+                per_sender: 8,
+            },
+            tairix_abi::RLIMIT_INFINITY,
+            sink,
+        )
     }
 
     /// An unrestricted endpoint any task may call, with generous bounds.
@@ -2934,27 +2963,80 @@ mod tests {
     #[test]
     fn create_allows_reserved_id_with_bind_privilege() {
         let sink = RecordingSink::new();
-        let service = task_with(1, &[CapabilityId::IPC_BIND_PRIVILEGED]);
-        let ep = CallEndpoint::create(
-            EndpointId(tairix_abi::sysinfo::SYSINFO_ENDPOINT),
-            &service,
-            CapabilitySet::empty(),
-            CapabilitySet::empty(),
-            CallEndpointLimits {
-                max_request: 64,
-                max_reply: 64,
-                per_sender: 8,
-            },
-            tairix_abi::RLIMIT_INFINITY,
-            &sink,
-        )
-        .expect("privileged service binds its reserved rendezvous");
+        let service = task_as(
+            1,
+            tairix_abi::system_account::SYSINFOD_UID,
+            &[CapabilityId::IPC_BIND_PRIVILEGED],
+        );
+        let ep = bind(tairix_abi::sysinfo::SYSINFO_ENDPOINT, &service, &sink)
+            .expect("privileged service binds its reserved rendezvous");
         assert_eq!(ep.id(), EndpointId(tairix_abi::sysinfo::SYSINFO_ENDPOINT));
         assert_eq!(
             sink.unsigned(AuditEvent::CallEndpointCreated.id().0, "process"),
             Some(service.process().0),
             "the record names the process that serves it"
         );
+    }
+
+    /// The privilege binds a service's own rendezvous, never another's: a
+    /// service holding it cannot take the sysinfo or settings rendezvous
+    /// while their services are away.
+    #[test]
+    fn a_reserved_id_is_bound_only_for_its_owner() {
+        use tairix_abi::system_account::{SETTINGSD_UID, SYSTEM_UID, THERMALD_UID};
+        let sink = RecordingSink::new();
+        let privileged = [CapabilityId::IPC_BIND_PRIVILEGED];
+        let thermald = task_as(1, THERMALD_UID, &privileged);
+        for id in [
+            tairix_abi::sysinfo::SYSINFO_ENDPOINT,
+            tairix_abi::settings_ipc::SETTINGS_ENDPOINT,
+            tairix_abi::rtc_ipc::RTC_ENDPOINT,
+            tairix_abi::service_control::SERVICE_CONTROL_ENDPOINT,
+        ] {
+            assert_eq!(
+                bind(id, &thermald, &sink).err(),
+                Some(Errno::PermissionDenied)
+            );
+        }
+        let system = task_as(2, SYSTEM_UID, &privileged);
+        assert_eq!(
+            bind(tairix_abi::settings_ipc::SETTINGS_ENDPOINT, &system, &sink).err(),
+            Some(Errno::PermissionDenied),
+            "the system account is no service's"
+        );
+        assert!(bind(tairix_abi::rtc_ipc::RTC_ENDPOINT, &system, &sink).is_ok());
+        let settingsd = task_as(3, SETTINGSD_UID, &[]);
+        assert_eq!(
+            bind(
+                tairix_abi::settings_ipc::SETTINGS_ENDPOINT,
+                &settingsd,
+                &sink
+            )
+            .err(),
+            Some(Errno::PermissionDenied),
+            "its owner still needs the privilege"
+        );
+    }
+
+    /// A rendezvous whose service has no account is bound by nobody, and a
+    /// seat's channel by nobody but the lease holder.
+    #[test]
+    fn an_unowned_or_seat_rendezvous_refuses_the_privilege_alone() {
+        let sink = RecordingSink::new();
+        let system = task_as(
+            1,
+            tairix_abi::system_account::SYSTEM_UID,
+            &[CapabilityId::IPC_BIND_PRIVILEGED],
+        );
+        for id in [
+            tairix_abi::log_ingress::LOG_INGRESS_ENDPOINT,
+            tairix_abi::window_ipc::WINDOW_ENDPOINT,
+        ] {
+            assert_eq!(
+                bind(id, &system, &sink).err(),
+                Some(Errno::PermissionDenied)
+            );
+        }
     }
 
     #[test]

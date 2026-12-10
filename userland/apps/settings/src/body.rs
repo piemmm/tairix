@@ -28,6 +28,7 @@ use crate::network::{IfaceSetting, NetworkFacts};
 use crate::pi::Cooling;
 use crate::registry::{PaneContent, PaneRow};
 use crate::saver::SaverEntry;
+use crate::sharing::SharesKnown;
 use crate::sound::SoundReading;
 use crate::statement;
 use crate::volumes::{Readings, VolumeReading};
@@ -61,6 +62,8 @@ pub(crate) struct Answered<'a> {
     pub(crate) machine_zone: Option<ZoneName>,
     /// The mounted volumes the mount-table walk answered with.
     pub(crate) volumes: &'a [VolumeReading],
+    /// What is known of the network shares among them.
+    pub(crate) shares: &'a SharesKnown,
     /// The machine's boot-time configuration, or `None` while the read has
     /// not landed. Absent is not the same fact as a store of defaults, so
     /// a machine row with no reading says so rather than showing one.
@@ -111,6 +114,8 @@ impl Answered<'_> {
             resolvers: self.network.resolvers_slice(),
             sound: self.sound,
             cooling: self.cooling,
+            shares: self.shares,
+            discarded: &[],
             effects: self.effects,
             accounts: self.accounts,
             staged_accounts: self.staged_accounts,

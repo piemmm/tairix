@@ -2,8 +2,9 @@
 
 use super::{
     backoff, client_request, evaluate, jitter, Header, KissCode, LeapIndicator, Mode, NtpClient,
-    NtpTimestamp, Outcome, RejectReason, Reply, Transaction, BACKOFF_BASE, BACKOFF_CAP,
-    MAX_ROOT_DISTANCE, MAX_ROUND_TRIP, MAX_SERVERS, MIN_POLL, PACKET_LEN, RESPONSE_TIMEOUT,
+    NtpTimestamp, Outcome, RejectReason, Reply, ServerStanding, Transaction, BACKOFF_BASE,
+    BACKOFF_CAP, MAX_ROOT_DISTANCE, MAX_ROUND_TRIP, MAX_SERVERS, MIN_POLL, PACKET_LEN,
+    RESPONSE_TIMEOUT,
 };
 use tairix_abi::time::{Duration64, Time64, NANOS_PER_SEC_U64};
 use tairix_abi::{is_plausible_wall_time, RELEASE_EPOCH_SECS};
@@ -519,6 +520,116 @@ fn the_first_poll_sends_one_request_carrying_the_supplied_nonce() {
     assert_eq!(client.next_deadline(), Some(RESPONSE_TIMEOUT));
 }
 
+/// A request that left later than it was claimed — its server's name was
+/// resolved first — is measured, and waited for, from when it left: the
+/// resolution is no part of the round trip, so it cannot set the clock late.
+#[test]
+fn a_request_is_measured_from_when_it_left() {
+    let mut client = NtpClient::new(1, MIN_POLL, Duration64::ZERO);
+    let _ = first_query(&mut client);
+    let left = Duration64::from_nanos(300_000_000);
+    client.sent(left);
+    assert_eq!(client.outstanding().map(|txn| txn.sent_at), Some(left));
+    assert_eq!(
+        client.next_deadline(),
+        Some(Duration64::from_nanos(
+            left.saturating_total_nanos() + RESPONSE_TIMEOUT.saturating_total_nanos()
+        ))
+    );
+    client.sent(Duration64::from_nanos(100_000_000));
+    assert_eq!(
+        client.outstanding().map(|txn| txn.sent_at),
+        Some(left),
+        "never moved back before it left"
+    );
+    let reply = ReplyBuilder::good(NtpTimestamp::from_raw(NONCE)).encode();
+    let Outcome::Sample(sample) = client.on_datagram(Duration64::from_nanos(320_000_000), &reply)
+    else {
+        panic!("expected a sample");
+    };
+    assert_eq!(sample.round_trip, Duration64::from_nanos(20_000_000));
+    client.sent(Duration64::from_secs(9));
+    assert_eq!(client.outstanding(), None, "nothing outstanding to restamp");
+}
+
+/// A server retired under an earlier client is never asked by this one, and
+/// a client whose every server is retired is exhausted rather than looping.
+#[test]
+fn a_server_retired_before_it_is_asked_is_never_asked() {
+    let retired = ServerStanding {
+        retired: true,
+        ..ServerStanding::CLEAR
+    };
+    let mut client = NtpClient::new(2, MIN_POLL, Duration64::ZERO);
+    client.adopt(0, retired);
+    assert_eq!(first_query(&mut client).server, 1);
+    let mut both = NtpClient::new(2, MIN_POLL, Duration64::ZERO);
+    both.adopt(0, retired);
+    both.adopt(1, retired);
+    assert!(both.is_exhausted());
+    assert_eq!(both.poll(Duration64::ZERO, NONCE), None);
+    let mut outside = NtpClient::new(1, MIN_POLL, Duration64::ZERO);
+    outside.adopt(5, retired);
+    assert!(
+        !outside.is_exhausted(),
+        "an index it does not hold changes nothing"
+    );
+    assert_eq!(outside.standing(5), None);
+}
+
+/// A server's rate limit is its own, so a client that replaces another waits
+/// it out and widens it further on a repeat, rather than starting afresh.
+#[test]
+fn a_rate_limit_an_earlier_client_learned_is_waited_out() {
+    let mut earlier = NtpClient::new(1, MIN_POLL, Duration64::ZERO);
+    let _ = first_query(&mut earlier);
+    let kissed_at = Duration64::from_nanos(1_000_000);
+    assert_eq!(
+        earlier.on_datagram(kissed_at, &kiss_reply(NONCE, *b"RATE")),
+        Outcome::RateLimited { server: 0 }
+    );
+    let standing = earlier.standing(0).expect("the client holds its server");
+    assert!(!standing.is_clear() && !standing.retired);
+
+    let mut later = NtpClient::new(1, MIN_POLL, Duration64::ZERO);
+    later.adopt(0, standing);
+    let hold = later.next_deadline().expect("scheduled");
+    assert_eq!(hold, earlier.next_deadline().expect("scheduled"));
+    assert!(later.poll(Duration64::ZERO, NONCE + 1).is_none());
+    assert!(
+        later.expedite_first(Duration64::ZERO),
+        "the first query is still waiting"
+    );
+    assert_eq!(later.next_deadline(), Some(hold), "nor brought inside it");
+
+    let _ = later.poll(hold, NONCE + 1).expect("due once the hold ends");
+    let again = Duration64::from_nanos(hold.saturating_total_nanos() + 1_000_000);
+    assert_eq!(
+        later.on_datagram(again, &kiss_reply(NONCE + 1, *b"RATE")),
+        Outcome::RateLimited { server: 0 }
+    );
+    let widened = later.next_deadline().expect("scheduled");
+    assert_eq!(
+        widened.saturating_total_nanos() - again.saturating_total_nanos(),
+        2 * MIN_POLL.saturating_total_nanos(),
+        "a repeat widens the limit it adopted"
+    );
+}
+
+#[test]
+fn adopting_never_loosens_a_standing() {
+    let retired = ServerStanding {
+        retired: true,
+        not_before: 9,
+        rate_limit: 7,
+    };
+    let mut client = NtpClient::new(1, MIN_POLL, Duration64::ZERO);
+    client.adopt(0, retired);
+    client.adopt(0, ServerStanding::CLEAR);
+    assert_eq!(client.standing(0), Some(retired));
+    assert!(client.is_exhausted());
+}
+
 #[test]
 fn a_good_reply_schedules_the_next_query_a_poll_interval_later() {
     let mut client = NtpClient::new(1, MIN_POLL, Duration64::ZERO);
@@ -793,6 +904,12 @@ fn a_held_query_waits_and_a_hold_never_brings_one_forward() {
     client.hold_until(Duration64::from_secs(70));
     assert_eq!(client.next_deadline(), Some(Duration64::from_secs(70)));
     client.hold_until(Duration64::from_secs(20));
+    assert_eq!(client.next_deadline(), Some(Duration64::from_secs(70)));
+    // Nor does bringing the first query forward, or a shorter cadence, undo
+    // the hold.
+    assert!(client.expedite_first(Duration64::from_secs(5)));
+    assert_eq!(client.next_deadline(), Some(Duration64::from_secs(70)));
+    client.set_poll_interval(MIN_POLL, Duration64::ZERO);
     assert_eq!(client.next_deadline(), Some(Duration64::from_secs(70)));
     assert!(client.poll(Duration64::from_secs(69), NONCE).is_none());
     assert!(client.poll(Duration64::from_secs(70), NONCE).is_some());

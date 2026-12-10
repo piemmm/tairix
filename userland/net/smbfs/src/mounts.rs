@@ -1,21 +1,23 @@
 //! The shares the service has mounted: whose each is, which login session it
-//! ends with, and which connection serves it.
+//! ends with, which process asked for it, and which connection serves it.
 //!
 //! A mount is found by its offer, the name the kernel gave it and the caller
-//! names it by. A login session's anchor is counted so it is watched once
-//! however many mounts end with it, and every mount of it is withdrawn when it
-//! ends.
+//! names it by. Every process a mount is tied to — the anchor of the login
+//! session it ends with, and the process that asked for it until nothing more
+//! is owed it — is counted, so it is watched once however many mounts need it:
+//! every mount of a session is withdrawn when it ends, and every offer an
+//! asker never attached abandoned when the asker does.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use tairix_abi::netattach::{OfferId, OFFER_KEY_LEN};
-use tairix_abi::netshare_ipc::{MountEntry, MountState, SHARE_NAME_BYTES};
+use tairix_abi::netshare_ipc::{MountEntry, MountState, MOUNTS_MAX, SHARE_NAME_BYTES};
 use tairix_abi::ProcId;
 use tairix_collections::HashMap;
 use tairix_crypto::Sha256Stream;
 use tairix_hash::BuildFastHash;
-use tairix_inline::ArrayString;
+use tairix_inline::{ArrayString, ArrayVec};
 
 use crate::host::ConnId;
 
@@ -52,6 +54,9 @@ pub struct Mount {
     pub uid: u32,
     /// The login session it ends with.
     pub session: ProcId,
+    /// The process that asked for it, until its end shows whether it attached
+    /// the offer.
+    pub asker: Option<ProcId>,
     /// The connection that serves it.
     pub conn: ConnId,
     /// The volume key it was offered under.
@@ -79,9 +84,15 @@ impl Mount {
     }
 }
 
-/// Every mount, and the login sessions they end with.
+/// Processes a mount is tied to: at most its session's anchor and its asker,
+/// so a push into one never overflows.
+pub type Anchors = ArrayVec<ProcId, 2>;
+
+/// Every mount, and the processes they are tied to.
 pub struct Mounts {
     by_offer: HashMap<u64, Mount, BuildFastHash>,
+    /// Each mount's offer under its principal and key, which name one mount.
+    by_key: HashMap<(u32, [u8; OFFER_KEY_LEN]), u64, BuildFastHash>,
     anchors: HashMap<ProcId, u32, BuildFastHash>,
 }
 
@@ -97,6 +108,7 @@ impl Mounts {
     pub const fn new() -> Self {
         Self {
             by_offer: HashMap::with_hasher(BuildFastHash::new()),
+            by_key: HashMap::with_hasher(BuildFastHash::new()),
             anchors: HashMap::with_hasher(BuildFastHash::new()),
         }
     }
@@ -104,37 +116,58 @@ impl Mounts {
     /// Whether `uid` holds a mount offered under `key`.
     #[must_use]
     pub fn holds(&self, uid: u32, key: &[u8; OFFER_KEY_LEN]) -> bool {
-        self.by_offer
-            .values()
-            .any(|mount| mount.uid == uid && mount.key == *key)
+        self.by_key.contains_key(&(uid, *key))
     }
 
-    /// Record `mount`, answering whether it is the first of its session — the
-    /// one whose anchor must be watched.
+    /// Record `mount`, answering the processes it is the first to be tied
+    /// to: those that must now be watched.
     ///
     /// # Errors
     ///
     /// [`NoRoom`] when no room can be had for it, and for an offer already
     /// recorded, which the kernel never names twice.
-    pub fn add(&mut self, mount: Mount) -> Result<bool, NoRoom> {
+    pub fn add(&mut self, mount: Mount) -> Result<Anchors, NoRoom> {
         let offer = mount.offer.get();
+        let key = (mount.uid, mount.key);
         if self.by_offer.contains_key(&offer)
             || self.by_offer.try_reserve(1).is_err()
-            || self.anchors.try_reserve(1).is_err()
+            || self.by_key.try_reserve(1).is_err()
+            || self.anchors.try_reserve(2).is_err()
         {
             return Err(NoRoom);
         }
-        let session = mount.session;
-        self.by_offer.try_insert(offer, mount).map_err(|_| NoRoom)?;
-        if let Some(count) = self.anchors.get_mut(&session) {
-            *count += 1;
-            return Ok(false);
+        let ties = tied(&mount);
+        if self.by_offer.try_insert(offer, mount).is_err() {
+            return Err(NoRoom);
         }
-        if self.anchors.try_insert(session, 1).is_err() {
+        if self.by_key.try_insert(key, offer).is_err() {
             self.by_offer.remove(&offer);
             return Err(NoRoom);
         }
-        Ok(true)
+        let mut fresh = Anchors::new();
+        for (done, &anchor) in ties.iter().enumerate() {
+            let held = if let Some(count) = self.anchors.get_mut(&anchor) {
+                *count += 1;
+                true
+            } else {
+                let inserted = self.anchors.try_insert(anchor, 1).is_ok();
+                if inserted {
+                    let _ = fresh.try_push(anchor);
+                }
+                inserted
+            };
+            if !held {
+                // Room was reserved above, so this is only ever a refusal kept
+                // whole: what this call tied is let go again.
+                for &anchor in &ties[..done] {
+                    self.release(anchor);
+                }
+                self.by_offer.remove(&offer);
+                self.by_key.remove(&key);
+                return Err(NoRoom);
+            }
+        }
+        Ok(fresh)
     }
 
     /// The mount `offer` names, when `uid` made it.
@@ -145,30 +178,60 @@ impl Mounts {
             .filter(|mount| mount.uid == uid)
     }
 
-    /// Take the mount `offer` names out, with whether it was the last of its
-    /// session — whose anchor need no longer be watched.
-    pub fn remove(&mut self, offer: OfferId) -> Option<(Mount, bool)> {
+    /// Take the mount `offer` names out, with the processes it was the last
+    /// to be tied to: those no longer to be watched.
+    pub fn remove(&mut self, offer: OfferId) -> Option<(Mount, Anchors)> {
         let mount = self.by_offer.remove(&offer.get())?;
-        let last = match self.anchors.get_mut(&mount.session) {
+        self.by_key.remove(&(mount.uid, mount.key));
+        let unneeded = self.untie(&mount);
+        Some((mount, unneeded))
+    }
+
+    /// Stop tying the mount `offer` names to the process that asked for it,
+    /// once its offer is proven attached: the process, if this was the last
+    /// thing it was watched for.
+    pub fn asked(&mut self, offer: OfferId) -> Option<ProcId> {
+        let asker = self.by_offer.get_mut(&offer.get())?.asker.take()?;
+        self.release(asker).then_some(asker)
+    }
+
+    /// Let go every tie `mount` holds, answering the processes no longer
+    /// needed.
+    fn untie(&mut self, mount: &Mount) -> Anchors {
+        let mut unneeded = Anchors::new();
+        for anchor in tied(mount) {
+            if self.release(anchor) {
+                let _ = unneeded.try_push(anchor);
+            }
+        }
+        unneeded
+    }
+
+    /// Let go one tie to `anchor`, answering whether it was the last.
+    fn release(&mut self, anchor: ProcId) -> bool {
+        match self.anchors.get_mut(&anchor) {
             Some(count) if *count > 1 => {
                 *count -= 1;
                 false
             }
             Some(_) => {
-                self.anchors.remove(&mount.session);
+                self.anchors.remove(&anchor);
                 true
             }
             None => false,
-        };
-        Some((mount, last))
+        }
     }
 
-    /// The offer of a mount `pick` chooses, if one does.
-    pub fn first(&self, pick: impl Fn(&Mount) -> bool) -> Option<OfferId> {
-        self.by_offer
-            .values()
-            .find(|mount| pick(mount))
-            .map(|mount| mount.offer)
+    /// The offers of the mounts `pick` chooses, found in one pass: a
+    /// principal's most at a time, so a full answer may leave more.
+    pub fn picked(&self, pick: impl Fn(&Mount) -> bool) -> ArrayVec<OfferId, MOUNTS_MAX> {
+        let mut picked = ArrayVec::new();
+        for mount in self.by_offer.values().filter(|mount| pick(mount)) {
+            if picked.try_push(mount.offer).is_err() {
+                break;
+            }
+        }
+        picked
     }
 
     /// The entries of `uid`'s mounts, in offer order, each connection
@@ -197,11 +260,22 @@ impl Mounts {
         self.by_offer.get(&offer.get())
     }
 
-    /// Whether any mount ends with the session `anchor` names.
+    /// Whether any mount is tied to the process `anchor`.
+    #[cfg(test)]
     #[must_use]
     pub fn watches(&self, anchor: ProcId) -> bool {
         self.anchors.contains_key(&anchor)
     }
+}
+
+/// The processes `mount` is tied to: its session's anchor, and while it has
+/// one, its asker.
+fn tied(mount: &Mount) -> Anchors {
+    let mut ties = Anchors::new();
+    for anchor in core::iter::once(mount.session).chain(mount.asker) {
+        let _ = ties.try_push(anchor);
+    }
+    ties
 }
 
 #[cfg(test)]
@@ -210,11 +284,23 @@ mod tests {
 
     use tairix_collections::SlotMap;
 
+    fn process(byte: u8) -> ProcId {
+        ProcId::from_raw([byte; 16])
+    }
+
+    fn asked(offer: u64, uid: u32, session: u8, asker: u8, share: &str) -> Mount {
+        Mount {
+            asker: Some(process(asker)),
+            ..mount(offer, uid, session, share)
+        }
+    }
+
     fn mount(offer: u64, uid: u32, session: u8, share: &str) -> Mount {
         Mount {
             offer: OfferId::new(offer).expect("not zero"),
             uid,
-            session: ProcId::from_raw([session; 16]),
+            session: process(session),
+            asker: None,
             conn: SlotMap::<ConnId, ()>::new()
                 .try_insert(())
                 .expect("an empty table takes one"),
@@ -233,28 +319,93 @@ mod tests {
         assert_ne!(key, volume_key(b"another server!!", "Media"));
     }
 
+    fn anchors(bytes: &[u8]) -> Anchors {
+        let mut anchors = Anchors::new();
+        for &byte in bytes {
+            anchors.try_push(process(byte)).expect("two at most");
+        }
+        anchors
+    }
+
     #[test]
     fn a_session_is_watched_from_its_first_mount_to_its_last() {
         let mut mounts = Mounts::new();
-        assert_eq!(mounts.add(mount(1, 1000, 1, "a")), Ok(true));
-        assert_eq!(mounts.add(mount(2, 1000, 1, "b")), Ok(false));
-        assert_eq!(mounts.add(mount(3, 1001, 2, "a")), Ok(true));
+        assert_eq!(mounts.add(mount(1, 1000, 1, "a")), Ok(anchors(&[1])));
+        assert_eq!(mounts.add(mount(2, 1000, 1, "b")), Ok(anchors(&[])));
+        assert_eq!(mounts.add(mount(3, 1001, 2, "a")), Ok(anchors(&[2])));
         assert_eq!(
             mounts.add(mount(3, 1001, 2, "c")),
             Err(NoRoom),
             "an offer twice"
         );
-        let anchor = ProcId::from_raw([1; 16]);
-        assert!(mounts.watches(anchor));
+        assert!(mounts.watches(process(1)));
         let first = OfferId::new(1).expect("not zero");
         assert!(mounts.owned(1001, first).is_none(), "another's mount");
         assert!(mounts.owned(1000, first).is_some());
-        assert_eq!(mounts.remove(first).map(|(_, last)| last), Some(false));
-        assert!(mounts.watches(anchor));
+        assert_eq!(
+            mounts.remove(first).map(|(_, last)| last),
+            Some(anchors(&[]))
+        );
+        assert!(mounts.watches(process(1)));
         let second = OfferId::new(2).expect("not zero");
-        assert_eq!(mounts.remove(second).map(|(_, last)| last), Some(true));
-        assert!(!mounts.watches(anchor));
+        assert_eq!(
+            mounts.remove(second).map(|(_, last)| last),
+            Some(anchors(&[1]))
+        );
+        assert!(!mounts.watches(process(1)));
         assert!(mounts.remove(second).is_none());
+    }
+
+    #[test]
+    fn an_asker_is_watched_until_each_offer_it_asked_for_is_settled() {
+        let mut mounts = Mounts::new();
+        assert_eq!(mounts.add(asked(1, 1000, 1, 9, "a")), Ok(anchors(&[1, 9])));
+        assert_eq!(mounts.add(asked(2, 1000, 1, 9, "b")), Ok(anchors(&[])));
+        let (first, second) = (
+            OfferId::new(1).expect("not zero"),
+            OfferId::new(2).expect("not zero"),
+        );
+        assert_eq!(mounts.asked(first), None, "still asked for the second");
+        assert_eq!(mounts.asked(first), None, "settled once");
+        assert!(mounts.watches(process(9)));
+        assert_eq!(mounts.asked(second), Some(process(9)));
+        assert!(!mounts.watches(process(9)));
+        assert!(mounts.watches(process(1)), "the session still holds them");
+        assert_eq!(
+            mounts.remove(second).map(|(_, last)| last),
+            Some(anchors(&[]))
+        );
+        assert_eq!(
+            mounts.remove(first).map(|(_, last)| last),
+            Some(anchors(&[1]))
+        );
+        assert_eq!(mounts.asked(first), None, "a mount gone asks nothing");
+    }
+
+    #[test]
+    fn an_asker_that_is_its_own_session_is_tied_twice_and_watched_once() {
+        let mut mounts = Mounts::new();
+        assert_eq!(mounts.add(asked(1, 1000, 5, 5, "a")), Ok(anchors(&[5])));
+        let first = OfferId::new(1).expect("not zero");
+        assert_eq!(mounts.asked(first), None, "the session holds it on");
+        assert!(mounts.watches(process(5)));
+        assert_eq!(
+            mounts.remove(first).map(|(_, last)| last),
+            Some(anchors(&[5]))
+        );
+        assert!(!mounts.watches(process(5)));
+    }
+
+    #[test]
+    fn a_mount_unwatched_on_its_removal_lets_go_its_asker_too() {
+        let mut mounts = Mounts::new();
+        assert_eq!(mounts.add(asked(1, 1000, 1, 9, "a")), Ok(anchors(&[1, 9])));
+        let first = OfferId::new(1).expect("not zero");
+        assert_eq!(
+            mounts.remove(first).map(|(_, last)| last),
+            Some(anchors(&[1, 9]))
+        );
+        assert!(!mounts.watches(process(1)) && !mounts.watches(process(9)));
     }
 
     #[test]
@@ -283,8 +434,8 @@ mod tests {
         );
         assert!(mounts.holds(1000, &volume_key(b"tairix test peer", "X")));
         assert!(!mounts.holds(1001, &volume_key(b"tairix test peer", "x")));
-        let theirs = mounts.first(|mount| mount.uid == 1001);
-        assert_eq!(theirs, OfferId::new(4));
-        assert_eq!(mounts.first(|mount| mount.uid == 1002), None);
+        let theirs = mounts.picked(|mount| mount.uid == 1001);
+        assert_eq!(&*theirs, &[OfferId::new(4).expect("not zero")]);
+        assert!(mounts.picked(|mount| mount.uid == 1002).is_empty());
     }
 }

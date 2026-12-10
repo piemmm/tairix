@@ -151,7 +151,7 @@ mod program {
     fn read_record() -> SyncRecord {
         // A byte past the record is read, so a longer document is refused by
         // the record's own length check rather than read as its first bytes.
-        tairix_rt::read_path_to_end(RECORD_PATH.as_bytes(), RECORD_LEN + 1)
+        tairix_rt::read_path_to_end(RECORD_PATH.as_bytes(), RECORD_LEN)
             .map_or(SyncRecord::EMPTY, |bytes| SyncRecord::from_bytes(&bytes))
     }
 

@@ -247,6 +247,7 @@ fn fixture_stat() -> FileStat {
     let len = FILE_LEN;
     FileStat {
         kind: FileKind::Regular,
+        acl: false,
         nlink: 1,
         size: len,
         allocated: len,

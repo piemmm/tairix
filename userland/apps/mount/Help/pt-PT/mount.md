@@ -1,12 +1,14 @@
 ## NAME
 
-mount — listar os sistemas de ficheiros montados ou montar uma imagem de disco ou um arquivo
+mount — listar os sistemas de ficheiros montados ou montar uma imagem de disco, um arquivo ou uma partilha de rede
 
 ## SYNOPSIS
 
 `mount`
 
 `mount [option...] image [target]`
+
+`mount [option...] //host/share [target]`
 
 `mount --list-held`
 
@@ -79,6 +81,28 @@ autoridade de montagem (`CAP_FS_MOUNT`); para um disco amovível, o
 ambiente de trabalho também pergunta ao utilizador que está ao
 computador.
 
+Um operando `//host/share` monta uma partilha de rede, com ou sem `-t
+smb`. O serviço de partilhas de rede inicia sessão no anfitrião por SMB 3,
+cifrado, e a partilha aparece em `/Storage/name`, com o nome da própria
+partilha a menos que `-o name=` ou um destino `/Storage/name` a nomeie, e
+também num diretório `target`, como uma imagem. O anfitrião é um nome, um
+endereço ou um endereço IPv6 entre parênteses retos com a sua ligação,
+`[fe80::1%eth0]`.
+
+A conta é a que `-o user=` indica, senão a de um ficheiro `-o
+credentials=`, senão a sua, e a palavra-passe é pedida no terminal, sem
+mostrar nada ao ser escrita, a menos que o ficheiro de credenciais
+contenha a palavra-passe dessa conta: uma palavra-passe nunca é dada na
+linha de comandos, nem lida de outra coisa que não um terminal. Uma partilha é montada só
+para si, sejam quais forem os proprietários que o servidor registe: as
+suas pastas são `rwx------` e os seus ficheiros `rw-------`, e mais
+ninguém lhe chega através da sua sessão. Com a autoridade de montagem
+(`CAP_FS_MOUNT`), `-o shared` mostra-a antes ao grupo de armazenamento, e
+`uid=`, `gid=`, `file_mode=` e `dir_mode=` como indicarem; sem ela, o `mount` recusa-os
+antes de pedir qualquer palavra-passe. Uma partilha
+nunca executa programas e fica montada até a desligar com `unmount` ou a
+sua sessão terminar; a ligação é refeita quando a rede volta.
+
 ## OPTIONS
 
 - `-r, --read-only` — montar o volume só de leitura (como `-o ro`).
@@ -99,11 +123,25 @@ computador.
   menos que o seu ISO 9660 guarde registos Rock Ridge ou RISC OS. Uma
   imagem que não contenha nenhum deles, ou uma lista que não nomeie
   nenhum tipo que uma imagem de disco contenha, não é montada.
+  O tipo de uma partilha de rede é `smb`, ou `smb3`, como a lista o
+  nomeia, ou `cifs`, como o `mount.cifs` o nomeia.
 - `-o, --options <list>` — uma lista separada por vírgulas de `ro`,
   `rw` (leitura e escrita quando for possível, a predefinição),
   `noexec`, `loop` e `name=name`, o nome que o volume deve receber.
   `noexec` e `loop` são, de qualquer modo, a forma como uma imagem é
-  montada.
+  montada; uma partilha não aceita `loop`.
+  Para uma partilha, também `user=utilizador` (ou `domínio\utilizador` ou
+  `domínio/utilizador`),
+  `domain=domínio`, `credentials=ficheiro` — linhas `username=`, `domain=`
+  e `password=`, num ficheiro seu que mais ninguém pode ler nem escrever
+  (modo `0600`) —, `port=porta` (445 se não for indicada) e
+  `vers=3.0`, `3.0.2` ou `3.1.1` (também `3`, `3.02` e `3.11`), a versão
+  de SMB mais antiga aceite, que só pode subir a mais antiga que este
+  computador aceita; com a autoridade de montagem, também
+  `shared`, `uid=` e `gid=` (um nome ou um número), e `file_mode=` e
+  `dir_mode=` (em octal), sendo cada parte não indicada a da apresentação
+  privada.
+  As grafias de `mount.cifs` — `username=`, `dom=`, `workgroup=` e `cred=` — valem `user=`, `domain=` e `credentials=`, e `seal` e `vers=default` dizem o que toda a montagem de uma partilha já é.
 - `-v, --verbose` — indicar onde o volume foi montado.
 - `-l, --show-labels` — aceite para a listagem, que não tem etiquetas
   a acrescentar.
@@ -134,18 +172,22 @@ computador.
   resposta.
 - `mount --replay-held backup` — escrever no seu disco as alterações
   que `/Storage/backup` retém.
+- `mount //office/photos` — montar a partilha `photos` de `office` em
+  `/Storage/photos`, iniciando sessão com a sua conta.
+- `mount -o user=ada,domain=OFFICE //office/photos /Storage/work` —
+  montá-la como `ada` do domínio `OFFICE`, com o nome `work`.
 
 ## EXIT STATUS
 
 - `0` — a listagem foi escrita, o volume foi montado ou as suas
   alterações retidas foram escritas ou abandonadas (ou a ajuda curta
   foi escrita).
-- `1` — a linha de comandos não foi compreendida, ou não pode responder
-  pelas alterações do volume.
-- `2` — falhou a leitura da listagem de montagens ou a escrita no
-  terminal.
-- `32` — a imagem não foi montada, ou as alterações do volume não foram
-  escritas nem abandonadas.
+- `1` — a linha de comandos não foi compreendida, um ficheiro de
+  credenciais foi recusado, ou não pode fazer o que foi pedido.
+- `2` — falhou a leitura da listagem de montagens ou da sua própria
+  conta, ou a escrita no terminal.
+- `32` — a imagem ou a partilha não foi montada, ou as alterações do
+  volume não foram escritas nem abandonadas.
 
 ## ENVIRONMENT
 
@@ -155,5 +197,6 @@ computador.
 ## SEE ALSO
 
 - `unmount`
+- `smbtree`
 - `df`
 - `man`

@@ -49,8 +49,14 @@ kernel-attested identity. Stability tier: **experimental**.
   listed, at most four from one source on one link, the rest counted against
   their source in `Listing::omitted` rather than dropped silently, and at most
   32 hosts named. It is a query, never a path, and raises no credential
-  prompt: a choice carries its `Endpoint` to the mount. `files.app`'s Network
-  view lists it (Z9), through `lib/browse`'s network location.
+  prompt: a choice carries its `Endpoint` to the mount. An endpoint says how
+  it is shown — `shown_name` (its name's shown text, and whether it
+  `mixes_scripts` as an impersonation would, from one decoding), `reached_at`
+  (its first address with its link where it needs one, else its advertised
+  host) and `shown_membership` — so every surface shows it alike; a `Source`
+  of an omission says `shown` too. A
+  browse paces its requests by `PACE_NS`. `files.app`'s Network view lists it
+  (Z9), through `lib/browse`'s network location, and so does `smbtree`.
 
 ## Guarantees
 

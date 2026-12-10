@@ -446,3 +446,164 @@ fn the_document_ceilings_are_the_engines_own() {
         tairix_netconfig::MAX_CONFIG_LEN
     );
 }
+
+/// A document the volume holding it does not yet serve is awaited on the
+/// mount table; once every one is readable, none is.
+#[test]
+fn a_document_on_a_volume_not_yet_served_is_awaited() {
+    let layers = RefCell::new(Layers {
+        image: [Some(String::from("cache.all on\n")), None],
+        ..Layers::default()
+    });
+    let log = Recorded::default();
+    let mut service = SettingsService::new(&layers, &log);
+    assert!(service.awaits_a_volume(), "nothing has been read yet");
+    layers.borrow_mut().read_refusal = Some(Errno::NotImplemented);
+    let _ = service.moved();
+    assert!(service.awaits_a_volume());
+    layers.borrow_mut().read_refusal = None;
+    let _ = service.moved();
+    assert!(!service.awaits_a_volume());
+}
+
+#[test]
+fn the_documents_moving_is_told_once_however_they_moved() {
+    let layers = RefCell::new(Layers {
+        image: [Some(String::from("cache.all on\n")), None],
+        ..Layers::default()
+    });
+    let log = Recorded::default();
+    let mut service = SettingsService::new(&layers, &log);
+    assert!(
+        service.moved(),
+        "nothing a follower read before is vouched for"
+    );
+    assert!(!service.moved(), "and nothing has moved since");
+
+    let mut reply = vec![0u8; SETTINGS_REPLY_MAX];
+    let _ = service.serve(
+        &caller(true),
+        &change(SystemConfigFile::System, &[("smb.dialect.floor", "3.1.1")]),
+        &mut reply,
+    );
+    assert!(service.written(), "a change is written");
+    assert!(service.moved(), "a change written is a move");
+    assert!(!service.written(), "and the reading answered it");
+    let _ = service.serve(&caller(true), &read(SystemConfigFile::System), &mut reply);
+    assert!(!service.written(), "a read writes nothing");
+    assert!(!service.moved(), "a read is not");
+
+    // The volume holding the administrator's layer arriving: what the
+    // documents hold changes under the service without its writing anything.
+    layers.borrow_mut().administrator[slot(SystemConfigFile::Network)] =
+        Some(String::from(SHIPPED_NETWORK));
+    assert!(service.moved());
+    layers.borrow_mut().read_refusal = Some(Errno::MediumError);
+    assert!(
+        service.moved(),
+        "a document that cannot be read has moved too"
+    );
+    assert!(!service.moved());
+}
+
+/// A rendezvous holding `waiting` calls of one request from callers the
+/// kernel attests as `attested`, recording every answer.
+struct Queue {
+    waiting: std::collections::VecDeque<(u64, Vec<u8>)>,
+    attested: Result<Origin, Errno>,
+    stopped: bool,
+    answered: Vec<(u64, Vec<u8>)>,
+}
+
+impl Queue {
+    fn of(calls: usize, request: &[u8], attested: Result<Origin, Errno>) -> Self {
+        Self {
+            waiting: (0..calls)
+                .map(|ticket| (ticket as u64, request.to_vec()))
+                .collect(),
+            attested,
+            stopped: false,
+            answered: Vec::new(),
+        }
+    }
+}
+
+impl super::Rendezvous for Queue {
+    fn next(&mut self, request: &mut [u8]) -> Result<Option<super::Waiting>, Errno> {
+        if self.stopped {
+            return Err(Errno::NotFound);
+        }
+        Ok(self.waiting.pop_front().map(|(ticket, bytes)| {
+            request[..bytes.len()].copy_from_slice(&bytes);
+            super::Waiting {
+                ticket,
+                len: bytes.len(),
+            }
+        }))
+    }
+
+    fn origin(&self, _: u64) -> Result<Origin, Errno> {
+        self.attested
+    }
+
+    fn answer(&mut self, ticket: u64, reply: &[u8]) {
+        self.answered.push((ticket, reply.to_vec()));
+    }
+}
+
+/// One wake answers at most [`CALLS_PER_WAKE`](super::CALLS_PER_WAKE) calls,
+/// the rest left waiting for the next, each answered as `serve` answers it.
+#[test]
+fn a_wake_answers_a_bounded_batch_and_leaves_the_rest_waiting() {
+    let layers = RefCell::new(Layers::default());
+    let log = Recorded::default();
+    let mut service = SettingsService::new(&layers, &log);
+    let request = read(SystemConfigFile::System);
+    let mut queue = Queue::of(super::CALLS_PER_WAKE + 3, &request, Ok(caller(true)));
+    let (mut into, mut reply) = (vec![0; SETTINGS_REQUEST_MAX], vec![0; SETTINGS_REPLY_MAX]);
+    assert!(service.answer_calls(&mut queue, &mut into, &mut reply));
+    assert_eq!(queue.answered.len(), super::CALLS_PER_WAKE);
+    assert_eq!(queue.waiting.len(), 3, "the rest keep the rendezvous ready");
+    let expected = serve(&layers, &log, &caller(true), &request);
+    assert!(queue.answered.iter().all(|(_, answer)| *answer == expected));
+    assert!(service.answer_calls(&mut queue, &mut into, &mut reply));
+    assert_eq!(queue.answered.len(), super::CALLS_PER_WAKE + 3);
+    assert!(
+        service.answer_calls(&mut queue, &mut into, &mut reply),
+        "none waiting"
+    );
+}
+
+/// A caller the kernel will not attest is refused and recorded, and the
+/// calls behind it still answered; a rendezvous that stops receiving ends
+/// the service's serving, recorded.
+#[test]
+fn an_unattested_call_is_refused_and_a_dead_rendezvous_is_reported() {
+    let layers = RefCell::new(Layers::default());
+    let log = Recorded::default();
+    let mut service = SettingsService::new(&layers, &log);
+    let mut queue = Queue::of(2, &read(SystemConfigFile::System), Err(Errno::Stale));
+    let (mut into, mut reply) = (vec![0; SETTINGS_REQUEST_MAX], vec![0; SETTINGS_REPLY_MAX]);
+    assert!(service.answer_calls(&mut queue, &mut into, &mut reply));
+    let refused = tairix_abi::reply::encode_status_reply(Err(Errno::PermissionDenied));
+    assert_eq!(
+        queue.answered,
+        [(0, refused.to_vec()), (1, refused.to_vec())],
+        "each refused, none skipped"
+    );
+    assert_eq!(
+        log.0
+            .borrow()
+            .iter()
+            .filter(|(id, ..)| *id == events::ORIGIN_UNREADABLE)
+            .count(),
+        2
+    );
+    queue.stopped = true;
+    assert!(!service.answer_calls(&mut queue, &mut into, &mut reply));
+    assert!(log
+        .0
+        .borrow()
+        .iter()
+        .any(|(id, ..)| *id == events::SERVICE_UNAVAILABLE));
+}

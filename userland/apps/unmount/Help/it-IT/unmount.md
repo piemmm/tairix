@@ -26,6 +26,11 @@ utente non mostra né il nome del file né le directory a cui è
 collegato, quindi lo si indica con il punto in cui è montato in
 `/Storage`.
 
+Una condivisione di rete si nomina anche con il `//host/condivisione` da
+cui è stata montata (`//office/photos`), comunque sia scritto il suo host
+— un nome in maiuscole o minuscole, un indirizzo in qualsiasi forma — e la
+sua condivisione in maiuscole o minuscole, come SMB confronta i nomi.
+
 Un volume il cui dispositivo è stato rimosso con scritture non ancora
 confermate resta visibile come `unavailable-dirty` nell'elenco dei
 montaggi, e un `unmount` semplice rifiuta: i dati trattenuti sono
@@ -71,6 +76,8 @@ sistema non sono scollegabili.
   `Workbench.adf`.
 - `unmount --force usb1` — rimuovere un volume non disponibile
   scartando i suoi dati trattenuti.
+- `unmount //office/photos` — staccare la condivisione di rete montata da
+  `//office/photos`.
 
 ## EXIT STATUS
 

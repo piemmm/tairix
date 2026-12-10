@@ -196,8 +196,8 @@ sha256 = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 
 [[source-pin]]
 name = "ecdsa"
-version = "0.17.0"
-sha256 = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+version = "0.17.1"
+sha256 = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 
 [[source-pin]]
 name = "ed25519"
@@ -211,8 +211,8 @@ sha256 = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 
 [[source-pin]]
 name = "elliptic-curve"
-version = "0.14.1"
-sha256 = "9d65aa39b3a5c1c9c1b745c9a019234bb7a21b77abcb4f4d266d706e2d577d65"
+version = "0.14.3"
+sha256 = "900f37e7e18d74a2347389af6cd69e3a30d5cc9e697f40004865679aa75e9c7c"
 
 [[source-pin]]
 name = "ff"
@@ -361,8 +361,8 @@ sha256 = "d17b851e6b3e378ab4ecb07fa2ed23f4d15f075735f8fec9fa1e7bdce5f8301f"
 
 [[source-pin]]
 name = "p521"
-version = "0.14.0"
-sha256 = "4ad64cc32c2dc466317c12ee5853e61f159f9eab1fe7efade0395dc2e7b43449"
+version = "0.14.1"
+sha256 = "8e6634cd83c1e13e476d1ffefb06c9c070ec60c3f556cd6f5191fe495759dc08"
 
 [[source-pin]]
 name = "pbkdf2"

@@ -14,6 +14,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use tairix_abi::driver::gpio::Polarity;
+use tairix_abi::netshare_ipc::DialectFloor;
 use tairix_abi::thermal_ipc::{FanMode, FanPolicy, FAN_HYSTERESIS_CELSIUS, FAN_START_CELSIUS};
 use tairix_controls::{ComboBox, FieldControl, FieldRow, Slider};
 use tairix_sysconfig::{CacheMode, Key, LoginType, NetToggle, Switch, SynCookies, SystemConfig};
@@ -60,6 +61,8 @@ pub enum MachineSetting {
     FanStart,
     /// How far a running automatic fan cools the processor before it stops.
     FanHysteresis,
+    /// The oldest SMB version a network share is reached with.
+    SmbFloor,
 }
 
 impl MachineSetting {
@@ -84,6 +87,7 @@ impl MachineSetting {
             Self::FanSignal => Key::CoolingFanSignal,
             Self::FanStart => Key::CoolingFanStart,
             Self::FanHysteresis => Key::CoolingFanHysteresis,
+            Self::SmbFloor => Key::SmbDialectFloor,
         }
     }
 
@@ -108,6 +112,7 @@ impl MachineSetting {
             Self::FanSignal => "Control signal",
             Self::FanStart => "Turns on at",
             Self::FanHysteresis => "Turns off after cooling by",
+            Self::SmbFloor => "Oldest SMB version",
         }
     }
 
@@ -169,6 +174,11 @@ impl MachineSetting {
                 "How far the processor cools before a running automatic fan stops, so a fan near \
                  its threshold does not turn on and off."
             }
+            Self::SmbFloor => {
+                "The oldest version of the file-sharing protocol this computer reaches a network \
+                 share with. A server that supports only older versions can't be reached. A \
+                 share already connected keeps its version until it reconnects."
+            }
         }
     }
 
@@ -222,9 +232,12 @@ impl MachineSetting {
     /// reasonably believe it was running.
     fn overridden(self, config: &SystemConfig) -> Option<&'static str> {
         let (taken, sentence) = match self {
-            Self::LoginType | Self::CacheAll | Self::NetIpv4Enabled | Self::NetIpv6Enabled => {
-                return None
-            }
+            Self::LoginType
+            | Self::CacheAll
+            | Self::NetIpv4Enabled
+            | Self::NetIpv6Enabled
+            | Self::FanMode
+            | Self::SmbFloor => return None,
             Self::CacheFilesystem
             | Self::CacheBlock
             | Self::CacheTransform
@@ -238,7 +251,6 @@ impl MachineSetting {
                     && config.net_ipv6_enabled == NetToggle::Disabled,
                 Self::NO_FAMILY,
             ),
-            Self::FanMode => return None,
             Self::FanLine | Self::FanSignal => {
                 (config.cooling_fan.mode() == FanMode::Off, Self::FAN_OFF)
             }
@@ -289,6 +301,7 @@ impl MachineSetting {
                 config.cooling_fan.polarity(),
                 polarity_label,
             ),
+            Self::SmbFloor => pick(&DialectFloor::ALL, config.smb_dialect_floor, floor_label),
             Self::FanLine | Self::FanStart | Self::FanHysteresis => (Vec::new(), 0),
         }
     }
@@ -316,7 +329,8 @@ impl MachineSetting {
             | Self::FanLine
             | Self::FanSignal
             | Self::FanStart
-            | Self::FanHysteresis => NetToggle::Disabled,
+            | Self::FanHysteresis
+            | Self::SmbFloor => NetToggle::Disabled,
         }
     }
 
@@ -343,7 +357,8 @@ impl MachineSetting {
             | Self::FanLine
             | Self::FanSignal
             | Self::FanStart
-            | Self::FanHysteresis => CacheMode::Auto,
+            | Self::FanHysteresis
+            | Self::SmbFloor => CacheMode::Auto,
         }
     }
 
@@ -438,6 +453,7 @@ impl MachineSetting {
                 index,
                 &mut config.net_tcp_syncookies,
             ),
+            Self::SmbFloor => set(&DialectFloor::ALL, index, &mut config.smb_dialect_floor),
             Self::FanMode
             | Self::FanLine
             | Self::FanSignal
@@ -649,6 +665,15 @@ const fn syncookies_label(mode: SynCookies) -> &'static str {
     match mode {
         SynCookies::Auto => "Automatic",
         SynCookies::Always => "Always, keeping no queue",
+    }
+}
+
+/// The display label of an SMB floor.
+const fn floor_label(floor: DialectFloor) -> &'static str {
+    match floor {
+        DialectFloor::Smb300 => "SMB 3.0 — most compatible",
+        DialectFloor::Smb302 => "SMB 3.0.2",
+        DialectFloor::Smb311 => "SMB 3.1.1 — most secure",
     }
 }
 

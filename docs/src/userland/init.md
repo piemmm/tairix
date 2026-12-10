@@ -162,12 +162,34 @@ and releases a dependent only once every dependency it names is
   activates it (`AGENTS.md` §17.3).
 
 Bring-up runs this as an admission fixpoint: it repeatedly admits every
-service whose dependencies are ready and whose required conditions are
-satisfied, and skips every service a failed dependency blocks, until
-nothing changes. A chain of `immediate` services comes up in one pass; a
-`notify` service pauses the chain until it announces readiness, and a
-dependency that never reports ready simply leaves its dependents
-`inactive` — fail closed, never a guess (`AGENTS.md` §5.4).
+service whose dependencies are ready, whose required conditions are
+satisfied, and whose orders have settled, and skips every service a failed
+dependency blocks, until nothing changes. A chain of `immediate` services
+comes up in one pass; a `notify` service pauses the chain until it announces
+readiness, or until its readiness window closes — 90 seconds unless it
+declares another (`ready_within=<n>s`) — when it is forced down as having
+failed to start (`SERVICE_READY_TIMEOUT`, 9030) and its restart policy
+applies. A start that never came up spends its crash-loop budget however
+long it hung, so a hang cannot relaunch for ever. Every service the manager
+reaps runs the fixpoint again, so one that fails for good skips what requires
+it.
+
+An **order** (`ServiceSpec::ordered_after`, the floor's `after=`) is weaker
+than a dependency: the service waits until each service it names has settled
+(`Service::settled`) — announced readiness, ended or failed with no relaunch
+to come, had its readiness window close, or starts only on demand — so a
+follower waits for a start, never for a crash loop, and one that fails
+releases it rather than holding it down. An order after an `immediate`
+service is an order after its spawn. A start asked for by hand or by an
+enrolment waits for its orders as a boot start does. A name no registered
+service carries orders nothing, so an order may name an enrolled service an
+administrator disabled. Orders are edges of the start order like
+dependencies, so a cycle of them refuses the whole graph
+(`DependencyCycle`). `sysinfod` is `ready=notify`, announcing once its
+endpoint is bound, and every service that asks it something as it starts —
+`soundd`, `devmgr`, `timed`, `thermald`, `smbfs` — is ordered after it, so
+none asks an endpoint that is not there yet, and each goes on once the
+information service has settled, however that start ended.
 
 ## Discovery and the enrolment registry (`NEW-SERVICEMANAGER.md` SVC-3)
 
@@ -566,6 +588,7 @@ plumbing and exhaustively testable.
 | 9010 | `NOTIFY_REJECTED`      | Warn  | a readiness notice matched no starting service, or named a non-starting one |
 | 9011 | `SERVICE_NOT_ENROLLED` | Info  | a discovered bundle was skipped because it is not enrolled |
 | 9029 | `CONDITION_WITHDRAWN`  | Info  | the last ready provider of a condition stopped being ready, so what requires it is held |
+| 9030 | `SERVICE_READY_TIMEOUT` | Warn | a `notify` start did not announce readiness within its window and was forced down |
 
 (On-demand-activation and stop/linger events `9012`–`9017`, the restart and
 scope events `9018`–`9020`, the control-surface events `9021`
@@ -649,11 +672,16 @@ account its program runs as, resolved to a uid at parse time:
 A `service`, `enrolled`, or `ondemand` directive may follow its account with
 `key=value` options, the floor's unit metadata: `watchdog=<n>s`,
 `restart=never|on-failure|always`, `requires=<condition>[,…]`,
-`provides=<condition>[,…]`, and `ready=immediate|notify`. A provider and an
-`ondemand` service are `notify`-ready without saying so, since what a
-provider provides cannot hold before it announces it and an on-demand client
-waits for the endpoint; declaring either `immediate` refuses the config
-(`ConflictingOptions`). A `session` takes none.
+`provides=<condition>[,…]`, `ready=immediate|notify`, and
+`after=<service>[,…]`. A provider and an `ondemand` service are
+`notify`-ready without saying so, since what a provider provides cannot hold
+before it announces it and an on-demand client waits for the endpoint;
+declaring either `immediate` refuses the config (`ConflictingOptions`). An
+`after=` names only services an earlier `service` or `enrolled` directive
+declares, by their bundle names, which keeps every order acyclic; a later or
+unknown name is `UndeclaredOrder`, and ordering an `ondemand` service, which
+a client's connect starts rather than the boot, is `ConflictingOptions`. A
+`session` takes none.
 
 Because the config is the first thing a freshly spawned program reads, the
 parser treats it as untrusted input (`AGENTS.md` §19.5): it is

@@ -35,40 +35,29 @@
 mod program {
     extern crate alloc;
 
+    use alloc::format;
     use alloc::string::String;
     use alloc::vec::Vec;
 
-    use tairix_abi::{Errno, InputMode, OpenFlags};
-    use tairix_rt::io::{Read, Stderr, Stdin, Stdout, Write};
+    use tairix_abi::{Errno, OpenFlags};
+    use tairix_rt::io::{ask_secret, read_edited_line, LineEnd, Stderr, Stdin, Stdout, Write};
     use tairix_users::{Salt, SALT_LEN};
     use tairix_users_cli::{
         parse, print_listing, run_session, AdminChannel, Command, SaltSource, SessionConfig,
         ToolIo, USAGE,
     };
+    use tairix_util::secret::{SecretRefusal, WipedBuf};
 
-    /// The inherited-standard-stream terminal: prompts on fd 1, lines
-    /// from fd 0, errors on fd 2; echo switched off around secrets.
-    struct RtIo;
-
-    impl RtIo {
-        /// Read one newline-terminated line from fd 0 into `out`,
-        /// returning `false` on end-of-input. Carriage returns are
-        /// stripped; the newline is not stored.
-        fn read_raw_line(out: &mut Vec<u8>) -> bool {
-            loop {
-                let mut byte = [0u8; 1];
-                let read = Stdin.read(&mut byte).unwrap_or(0);
-                if read == 0 {
-                    return !out.is_empty();
-                }
-                match byte[0] {
-                    b'\n' => return true,
-                    b'\r' => {}
-                    other => out.push(other),
-                }
-            }
-        }
+    /// The inherited-standard-stream terminal: output on fd 1, prompts and
+    /// errors on fd 2, lines read from fd 0 by the runtime's one edited-line
+    /// read, echo switched off around secrets.
+    struct RtIo {
+        /// The buffer every line is read into, had at the first.
+        line: Vec<u8>,
     }
+
+    /// The longest line a session's command or answer may be.
+    const LINE_MAX: usize = 4096;
 
     impl ToolIo for RtIo {
         fn write_line(&mut self, line: &str) {
@@ -84,31 +73,40 @@ mod program {
         }
 
         fn read_line(&mut self, prompt: &str) -> Option<String> {
-            let _ = Stdout.write_all(prompt.as_bytes());
-            let mut raw = Vec::new();
-            if !Self::read_raw_line(&mut raw) {
-                return None;
+            if self.line.is_empty() {
+                let Some(line) = tairix_util::fallible::filled(LINE_MAX, 0u8) else {
+                    self.error_line("users: no memory could be had for a line");
+                    return None;
+                };
+                self.line = line;
             }
-            String::from_utf8(raw).ok()
+            loop {
+                let _ = Stderr.write_all(prompt.as_bytes());
+                let refused = match read_edited_line(&mut Stdin, &mut self.line) {
+                    Ok((0, LineEnd::EndOfInput)) => return None,
+                    Ok((len, _)) => match core::str::from_utf8(&self.line[..len]) {
+                        Ok(line) => {
+                            let taken = tairix_util::fallible::concatenated(&[line]);
+                            if taken.is_none() {
+                                self.error_line("users: no memory could be had for a line");
+                            }
+                            return taken;
+                        }
+                        Err(_) => String::from("it is not text"),
+                    },
+                    // The terminal itself failed: nothing more can be read.
+                    Err(errno) if errno != Errno::LengthOutOfRange => {
+                        self.error_line(&format!("users: the line could not be read: {errno}"));
+                        return None;
+                    }
+                    Err(_) => format!("it is longer than {LINE_MAX} bytes"),
+                };
+                self.error_line(&format!("users: the line was not taken: {refused}"));
+            }
         }
 
-        fn read_secret(&mut self, prompt: &str) -> Option<Vec<u8>> {
-            let _ = Stdout.write_all(prompt.as_bytes());
-            // The secret discipline for the credential (echo off, the
-            // activity indicator shown instead); the cooked default is
-            // restored regardless of outcome, and the terminal newline the
-            // operator cannot see is supplied explicitly.
-            let _ = tairix_rt::set_input_mode(InputMode::Secret);
-            let mut raw = Vec::new();
-            let ok = Self::read_raw_line(&mut raw);
-            let _ = tairix_rt::set_input_mode(InputMode::Cooked);
-            let _ = Stdout.write_all(b"\n");
-            if ok {
-                Some(raw)
-            } else {
-                raw.fill(0);
-                None
-            }
+        fn read_secret(&mut self, prompt: &str) -> Result<WipedBuf, SecretRefusal> {
+            ask_secret(prompt)
         }
     }
 
@@ -152,18 +150,19 @@ mod program {
         let Some(arguments) = tairix_help::arguments("users") else {
             return tairix_help::MISUSE;
         };
+        let mut io = RtIo { line: Vec::new() };
         match parse(&arguments) {
             Ok(Command::Session) => {}
             Ok(Command::Help) => return tairix_help::print_own_short_help("users", Some(USAGE)),
             // The non-interactive read: no session, no prompts, just the
             // relayable listing on standard output.
-            Ok(Command::List) => return print_listing(&mut RtIo, &RtChannel),
+            Ok(Command::List) => return print_listing(&mut io, &RtChannel),
             Err(err) => {
                 tairix_help::report_misuse("users", &err);
                 return tairix_help::MISUSE;
             }
         }
-        run_session(&mut RtIo, &RtChannel, &mut RtSalt, SessionConfig::default())
+        run_session(&mut io, &RtChannel, &mut RtSalt, SessionConfig::default())
     }
 
     tairix_rt::entry!(main);

@@ -41,7 +41,9 @@ use tairix_abi::driver::filesystem::{
     Unpinned, VolumeHost, VolumeStats, VolumeTitle,
 };
 use tairix_abi::driver::DriverHandle;
-use tairix_abi::netattach::Presentation;
+use tairix_abi::netattach::{
+    Presentation, PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, SHARED_DIR_MODE, SHARED_FILE_MODE,
+};
 use tairix_abi::sysinfo::MountOwner;
 use tairix_abi::SeekRegion;
 use tairix_abi::{DriverError, Errno};
@@ -82,14 +84,14 @@ impl Presented {
     /// `rwx------`, files `rw-------`.
     #[must_use]
     pub const fn private(uid: u32, gid: GroupId) -> Self {
-        Self::explicit(uid, gid, 0o700, 0o600)
+        Self::explicit(uid, gid, PRIVATE_DIR_MODE, PRIVATE_FILE_MODE)
     }
 
     /// A volume shared with the storage group `gid`: directories
     /// `rwxrwx---`, files `rw-rw----`.
     #[must_use]
     pub const fn shared(gid: GroupId) -> Self {
-        Self::explicit(0, gid, 0o770, 0o660)
+        Self::explicit(0, gid, SHARED_DIR_MODE, SHARED_FILE_MODE)
     }
 
     /// `uid` and `gid`, with `dir_mode` and `file_mode`, which a caller holds
@@ -132,11 +134,11 @@ impl Presented {
     /// without the mount authority, and [`Errno::NotFound`] for a shared one
     /// on a system with no storage group to share it with.
     pub fn asked_by(caller: &Principal<'_>, asked: Presentation) -> Result<Self, Errno> {
+        if asked.needs_mount_authority() && !caller.may_mount() {
+            return Err(Errno::PermissionDenied);
+        }
         match asked {
             Presentation::Private => Ok(Self::private(caller.uid, GroupId(caller.gid))),
-            Presentation::Shared | Presentation::Explicit { .. } if !caller.may_mount() => {
-                Err(Errno::PermissionDenied)
-            }
             Presentation::Shared => LATE_STORAGE_GID
                 .get()
                 .map(Self::shared)

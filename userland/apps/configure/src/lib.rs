@@ -1127,6 +1127,7 @@ mod tests {
              net.tcp.keepalive false\n\
              net.tcp.ecn false\n\
              net.sockets.mem auto\n\
+             smb.dialect.floor 3.0\n\
              time.servers none\n\
              time.refresh 1d\n\
              time.network on\n\

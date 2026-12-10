@@ -4,9 +4,10 @@ Stability tier: **experimental**.
 
 The `unmount` command app (`plans/DEVICES.md` D4b): `unmount NAME`
 resolves the volume mounted under `NAME` (its catalog name, a directory it is
-mounted on, or the file a disk image was mounted from, refused where two
-volumes could be meant or the listing keeps only its start; or its durable
-root, `id::<volume-id>`, which names that volume and no other) through the
+mounted on, the file a disk image was mounted from, or the `//host/share` a
+network share was mounted from, in any spelling of the same share, refused
+where two volumes could be meant or the listing keeps only its start; or its
+durable root, `id::<volume-id>`, which names that volume and no other) through the
 ungated `sysinfo-v1` `MOUNT_LIST` and `VIEW_LIST` queries — whose records
 carry each mount's stable volume identity and
 availability — and asks the kernel's `volume_detach` path to take it

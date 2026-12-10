@@ -698,6 +698,7 @@ mod tests {
     fn stat(mode: u32, changed: i64) -> FileStat {
         FileStat {
             kind: FileKind::Regular,
+            acl: false,
             nlink: 1,
             size: 0,
             allocated: 0,

@@ -413,4 +413,7 @@ the session's witness that the window is on screen at that state's extent, and
 is compared pixel for pixel with the scene drawn on the host at the extent the
 window manager gives it, the cursor and the window's rounded corners aside.
 The witness also names how the frame reached the display, which on this
-software-composited board must be `composited`.
+software-composited board must be `composited`. The guest has 512 MiB, so the
+scene's fullscreen and restored frames peak well short of the moderate
+pressure band its cache refuses tiles in, and any program exiting nonzero once
+the game has loaded fails the run at once.

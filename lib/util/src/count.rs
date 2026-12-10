@@ -1,5 +1,5 @@
 //! GNU coreutils count-with-multiplier-suffix parsing, saturating at
-//! [`u64::MAX`].
+//! [`u64::MAX`], and the plain decimal a count or a port is written in.
 //!
 //! The `head` and `tail` command apps (`plans/APPS.md` §12.1 Stage C) — and
 //! the future `split` — accept the same `-c`/`-n` count grammar: decimal
@@ -15,6 +15,15 @@
 //! [`u64::MAX`], so every multiply saturates rather than wrapping or
 //! failing — a genuinely out-of-range spelling is still rejected as
 //! [`None`].
+
+/// Parse a port number: one to 65535, in plain decimal digits, as a URL, a
+/// command line and a mount option all write one.
+#[must_use]
+pub fn parse_port(digits: &str) -> Option<u16> {
+    parse_decimal(digits)
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|&port| port != 0)
+}
 
 /// Parse a non-empty all-ASCII-digit spelling into a count, saturating at
 /// [`u64::MAX`]. Returns [`None`] for an empty or non-digit spelling.
@@ -91,7 +100,27 @@ fn saturating_pow(base: u64, power: u32) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_decimal, parse_suffixed};
+    use super::{parse_decimal, parse_port, parse_suffixed};
+
+    #[test]
+    fn a_port_is_one_to_65535_in_plain_decimal() {
+        assert_eq!(parse_port("445"), Some(445));
+        assert_eq!(parse_port("1"), Some(1));
+        assert_eq!(parse_port("65535"), Some(65535));
+        assert_eq!(parse_port("00445"), Some(445));
+        for refused in [
+            "",
+            "0",
+            "65536",
+            "99999999999999999999999",
+            "+445",
+            " 445",
+            "-1",
+            "4a5",
+        ] {
+            assert_eq!(parse_port(refused), None, "{refused:?}");
+        }
+    }
 
     #[test]
     fn decimal_parses_and_saturates() {

@@ -30,6 +30,17 @@ pub enum CallError {
     Service(Errno),
 }
 
+impl CallError {
+    /// The errno the failure is: [`Errno::PermissionDenied`] for a denial.
+    #[must_use]
+    pub const fn errno(self) -> Errno {
+        match self {
+            Self::PermissionDenied => Errno::PermissionDenied,
+            Self::Service(errno) => errno,
+        }
+    }
+}
+
 /// Issue `query` with `payload` through `transport`, mapping the transport
 /// [`Errno`] onto the [`CallError`] vocabulary so a capability denial renders
 /// precisely.
@@ -84,6 +95,12 @@ mod tests {
             reply: Ok(Vec::new()),
             seen: core::cell::RefCell::new(Vec::new()),
         }
+    }
+
+    #[test]
+    fn a_failure_is_the_errno_it_was() {
+        assert_eq!(CallError::PermissionDenied.errno(), Errno::PermissionDenied);
+        assert_eq!(CallError::Service(Errno::TimedOut).errno(), Errno::TimedOut);
     }
 
     #[test]

@@ -17,6 +17,7 @@ use tairix_users::{
     default_home, PasswordRecord, Salt, DEFAULT_ITERATIONS, DEFAULT_SHELL, MAX_DB_LEN,
     SESSION_BASELINE,
 };
+use tairix_util::secret::{SecretRefusal, WipedBuf};
 
 /// The terminal the session runs over — the inherited standard streams,
 /// never a device.
@@ -28,10 +29,13 @@ pub trait ToolIo {
     /// Print `prompt` (no newline) and read one echoed line; `None` on
     /// end-of-input.
     fn read_line(&mut self, prompt: &str) -> Option<String>;
-    /// Print `prompt` (no newline) and read one line with terminal echo
-    /// off; `None` on end-of-input. Returned as raw bytes so the caller
-    /// can zeroise the secret after use.
-    fn read_secret(&mut self, prompt: &str) -> Option<Vec<u8>>;
+    /// Print `prompt` (no newline) and read one line with terminal echo off,
+    /// into a buffer erased when it is dropped.
+    ///
+    /// # Errors
+    ///
+    /// Why no line was read.
+    fn read_secret(&mut self, prompt: &str) -> Result<WipedBuf, SecretRefusal>;
 }
 
 /// The salt source for client-side password hashing (the kernel CSPRNG
@@ -253,24 +257,25 @@ fn list_groups(io: &mut dyn ToolIo, channel: &dyn AdminChannel) {
 }
 
 /// Prompt twice for a new password (echo off) and build its salted
-/// PBKDF2 record; `None` when the prompts disagree, input ends, no salt
-/// is available, or the password violates the record bounds. Both
-/// plaintext buffers are zeroised before returning.
+/// PBKDF2 record; `None`, the reason reported, when a prompt goes
+/// unanswered, the prompts disagree, no salt is available, or the password
+/// violates the record bounds. Both plaintext buffers are erased as they
+/// drop.
 fn build_password_record(
     io: &mut dyn ToolIo,
     salt: &mut dyn SaltSource,
     config: SessionConfig,
 ) -> Option<String> {
-    let mut first = io.read_secret("New password: ")?;
-    let Some(mut second) = io.read_secret("Repeat password: ") else {
-        first.fill(0);
-        return None;
+    let read = |io: &mut dyn ToolIo, prompt| match io.read_secret(prompt) {
+        Ok(secret) => Some(secret),
+        Err(why) => {
+            io.error_line(&format!("users: no password was read: {why}"));
+            None
+        }
     };
-    let record = encode_password_record(io, salt, config, &first, &second);
-    // Zeroise both plaintext buffers before they are released.
-    first.fill(0);
-    second.fill(0);
-    record
+    let first = read(io, "New password: ")?;
+    let second = read(io, "Repeat password: ")?;
+    encode_password_record(io, salt, config, &first, &second)
 }
 
 /// Hash a confirmed password into its salted PBKDF2 record; every refusal

@@ -73,7 +73,7 @@ use tairix_abi::driver::filesystem::{
 use tairix_abi::{DriverHandle, Errno};
 use tairix_drv_fs_arxfs::{IntegrityLog, Keying, ARXFS};
 use tairix_kernel_core::fs::blkmeter::VolumeIoSource;
-use tairix_kernel_core::fswatch::{ClaimRef, WatchRegistry};
+use tairix_kernel_core::fswatch::{ClaimRef, ClaimRefused, WatchRegistry};
 use tairix_kernel_core::{
     Attachment, CachedFs, DriverLock, LateFilesystem, MountedFilesystemService, Path, Vfs,
     VfsError, VolumeForest,
@@ -138,8 +138,14 @@ where
         + Send
         + 'static,
 {
+    // A volume another device already feeds is mounted unwatched; one whose
+    // watch the heap cannot hold is refused rather than left unwatchable.
     let claim =
-        watches.and_then(|watches| watches.claim(identity, driver.name_matching(), pressure));
+        match watches.map(|watches| watches.claim(identity, driver.name_matching(), pressure)) {
+            None | Some(Err(ClaimRefused::Fed)) => None,
+            Some(Err(ClaimRefused::OutOfMemory)) => return Err(Errno::OutOfMemory),
+            Some(Ok(claim)) => Some(claim),
+        };
     let cache = CachedFs::new(
         driver,
         // Budget from discovered physical RAM (the growable kernel heap's

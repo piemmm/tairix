@@ -25,6 +25,11 @@ o `mount` resolve um. O volume privado de outro utilizador não mostra
 nem o seu nome de ficheiro nem os diretórios a que está ligado, pelo que
 se indica pelo local onde está montado em `/Storage`.
 
+Uma partilha de rede também se nomeia pelo `//anfitrião/partilha` de onde
+foi montada (`//office/photos`), seja como for escrito o seu anfitrião —
+um nome em maiúsculas ou minúsculas, um endereço em qualquer forma — e a
+sua partilha em maiúsculas ou minúsculas, como o SMB compara nomes.
+
 Um volume cujo dispositivo foi removido ainda com escritas por confirmar
 permanece visível como `unavailable-dirty` na lista de montagens, e um
 `unmount` simples recusa: os dados retidos são guardados para uma
@@ -68,6 +73,8 @@ não são desanexáveis.
   partir de `Workbench.adf`.
 - `unmount --force usb1` — retirar um volume indisponível descartando
   os seus dados retidos.
+- `unmount //office/photos` — desligar a partilha de rede montada a partir
+  de `//office/photos`.
 
 ## EXIT STATUS
 

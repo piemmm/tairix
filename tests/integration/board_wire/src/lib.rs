@@ -1,6 +1,7 @@
-//! The CPUs and RAM the SMP and physical-map verticals' runs give a kernel:
-//! a guest's build describes them in its tree or sizes its run by them, and
-//! the runner starts the machine with them, so the two cannot drift.
+//! The CPUs and RAM the SMP, physical-map and `WinterSun` client verticals'
+//! runs give a kernel: a guest's build describes them in its tree or sizes its
+//! run by them, and the runner starts the machine with them, so the two cannot
+//! drift.
 //!
 //! Test scaffolding: nothing in TAIRiX itself links it.
 
@@ -20,3 +21,13 @@ pub const STRESS_CPUS: u32 = 4;
 /// The RAM a physical-map run gives, in mebibytes: enough that RAM spans
 /// gigapages above the one holding the kernel image.
 pub const PHYSMAP_RAM_MIB: u32 = 3072;
+
+/// The RAM the `WinterSun` client run gives, in mebibytes.
+///
+/// The reference scene draws exactly or exits, and its material cache admits
+/// nothing from moderate pressure (a tenth of RAM free) on. On the board's
+/// default 256 MiB the desktop and the scene's fullscreen and restored frames
+/// leave about 26 MiB free at their peak, 3 MiB above that band, so whether a
+/// run kept its scene turned on how those frames' allocations overlapped. At
+/// 512 MiB the same frames peak over 150 MiB clear of it.
+pub const WINTERSUN_CLIENT_RAM_MIB: u32 = 512;

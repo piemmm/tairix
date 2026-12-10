@@ -18,6 +18,7 @@
 //! that cannot answer cannot hold up its own retirement.
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -25,29 +26,31 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use tairix_abi::driver::filesystem::MountFlags;
 use tairix_abi::fsserve::{Lanes, ServeOffer};
 use tairix_abi::netattach::{
-    AttachReply, FsserveCtl, NetworkAttach, NetworkOffer, OfferId, OFFER_KEY_LEN,
+    AttachReply, FsserveCtl, NetworkAttach, NetworkAttachReply, NetworkOffer, OfferId,
+    OFFERS_PER_PROCESS, OFFER_KEY_LEN, OFFER_LABEL_MAX,
 };
-use tairix_abi::sysinfo::{MountAvailability, MOUNT_SOURCE_MAX};
+use tairix_abi::origin::ProcId;
+use tairix_abi::sysinfo::{MountAvailability, MountOwner};
 use tairix_abi::volume::{FormatName, ViewBindRequest, VolumeDetachRequest, VOLUME_NAME_MAX};
 use tairix_abi::{AppIdentity, DriverHandle, Errno};
 use tairix_crypto::Sha256Stream;
-use tairix_fsprobe::name::{candidates, NameBase};
+use tairix_fsprobe::name::{chosen, NameBase};
 use tairix_inline::ArrayString;
 use tairix_kernel_core::fs::served::{ServedFs, ServedState, ServerActivity};
-use tairix_kernel_core::fs::{OfferingServer, Principal, ServeChannel};
+use tairix_kernel_core::fs::{OfferingServer, Principal, RegisterError, ServeChannel};
 use tairix_kernel_core::sharedreg::KernelHold;
-use tairix_kernel_core::{
-    Attachment, BindsWithin, FilesystemService, VfsError, VolumePublishError,
-};
+use tairix_kernel_core::{Attachment, BindsWithin, FilesystemService, VfsError};
 use tairix_kernel_ipc::{CallEndpoint, EndpointId};
 use tairix_log::{log, Event, EventId, Field, FieldValue, Level, Sink};
 use tairix_sync::SpinLock;
+use tairix_util::fallible::concatenated;
 
 use super::{
-    mount_flags, record, record_retired, refusal_level, storage_path, take_down, Wiring, Writes,
+    mount_flags, publish_and_register, record, record_retired, refusal_level, show_named,
+    storage_path, take_down, Naming, Wiring, Writes, NAME_IN_USE,
 };
 use crate::kernel_fs::KernelFs;
-use crate::system_mount::{publish_volume_identity, FS_SERVICE, LATE_FILESYSTEM, VOLUME_FOREST};
+use crate::system_mount::{FS_SERVICE, LATE_FILESYSTEM, VOLUME_FOREST};
 use crate::volume_policy::{presentation_word, Presented, PresentedFs};
 
 /// Audit event: a server offered a network volume to a principal.
@@ -87,17 +90,26 @@ struct NetworkVolume {
     endpoint: u64,
     /// The principal it was offered to.
     for_uid: u32,
+    /// The one process of it that may attach it.
+    for_process: ProcId,
     volume_id: [u8; 16],
-    source: ArrayString<MOUNT_SOURCE_MAX>,
+    /// What the mount table shows it came from, whole: the table cuts it.
+    source: Arc<String>,
     serve: ServeOffer,
     lanes: Lanes,
     activity: Arc<ServerActivity>,
+    /// What its server reports of it, from the offer on, so a standing
+    /// reported before the attach is listed from the attach.
+    served: Arc<ServedState>,
     stage: Stage,
     /// An attach or detach holds it: nothing else acts on it until that ends.
     claimed: bool,
     /// Its server withdrew it or was lost while it was claimed; the claim's
     /// holder retires it as it lets go, still holding it.
     retiring: bool,
+    /// Its server abandoned it while an attach held it: retired as that
+    /// attach lets go, unless the attach took it.
+    abandoning: bool,
 }
 
 /// Where a network volume stands.
@@ -106,6 +118,9 @@ enum Stage {
     Offered {
         endpoint: Arc<CallEndpoint>,
         window: Arc<KernelHold>,
+        /// What the volume calls itself, which an attach naming no name
+        /// names it from.
+        label: ArrayString<OFFER_LABEL_MAX>,
     },
     /// Attached.
     Attached(Attached),
@@ -127,10 +142,20 @@ struct Claimed {
     endpoint: Arc<CallEndpoint>,
     window: Arc<KernelHold>,
     volume_id: [u8; 16],
-    source: ArrayString<MOUNT_SOURCE_MAX>,
+    source: Arc<String>,
+    label: ArrayString<OFFER_LABEL_MAX>,
     serve: ServeOffer,
     lanes: Lanes,
     activity: Arc<ServerActivity>,
+    served: Arc<ServedState>,
+}
+
+/// Who attaches an offer: the principal, and the one process of it the offer
+/// names.
+#[derive(Clone, Copy)]
+pub(super) struct Attacher<'a> {
+    pub(super) caller: &'a Principal<'a>,
+    pub(super) process: ProcId,
 }
 
 /// An operation's hold on one network volume, let go on drop: one its server
@@ -144,18 +169,24 @@ struct Claim<'a> {
 
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
-        {
+        let cause = {
             let mut volumes = self.volumes.volumes.lock();
             let Some(at) = position(&volumes, self.offer) else {
                 return;
             };
-            if !core::mem::take(&mut volumes[at].retiring) {
-                volumes[at].claimed = false;
+            let volume = &mut volumes[at];
+            let abandoned = core::mem::take(&mut volume.abandoning) && volume.offered();
+            if core::mem::take(&mut volume.retiring) {
+                "retired_while_held"
+            } else if abandoned {
+                "abandoned"
+            } else {
+                volume.claimed = false;
                 return;
             }
-        }
+        };
         self.volumes
-            .retire_claimed(self.offer, self.audit, "retired_while_held", self.departed);
+            .retire_claimed(self.offer, self.audit, cause, self.departed);
     }
 }
 
@@ -173,7 +204,9 @@ impl NetworkVolumes {
     /// # Errors
     ///
     /// [`Errno::AlreadyExists`] for a volume of the same identity offered,
-    /// attached or published already; [`Errno::OutOfMemory`].
+    /// attached or published already; [`Errno::LimitExceeded`] for a process
+    /// with [`OFFERS_PER_PROCESS`] offers it has not attached;
+    /// [`Errno::OutOfMemory`].
     pub(super) fn offer(
         &self,
         wiring: &Wiring,
@@ -185,27 +218,40 @@ impl NetworkVolumes {
         let volume_id = identity(server.app, offer.for_uid, &offer.key);
         let window = Arc::try_new(channel.window).map_err(|_| Errno::OutOfMemory)?;
         let activity = Arc::try_new(ServerActivity::default()).map_err(|_| Errno::OutOfMemory)?;
+        let state = Arc::try_new(ServedState::default()).map_err(|_| Errno::OutOfMemory)?;
+        let source = concatenated(&[offer.source]).ok_or(Errno::OutOfMemory)?;
         let volume = NetworkVolume {
             offer: id,
             server: server.process,
             endpoint: channel.endpoint.id().0,
             for_uid: offer.for_uid,
+            for_process: offer.for_process,
             volume_id,
-            source: ArrayString::try_from(offer.source).map_err(|_| Errno::OutOfRange)?,
+            source: Arc::try_new(source).map_err(|_| Errno::OutOfMemory)?,
             serve: offer.serve,
             lanes: offer.lanes,
             activity,
+            served: state,
             stage: Stage::Offered {
                 endpoint: channel.endpoint,
                 window,
+                label: ArrayString::try_from(offer.label).map_err(|_| Errno::OutOfRange)?,
             },
             claimed: false,
             retiring: false,
+            abandoning: false,
         };
         {
             let mut volumes = self.volumes.lock();
             if volumes.iter().any(|v| v.volume_id == volume_id) {
                 return Err(Errno::AlreadyExists);
+            }
+            let pending = volumes
+                .iter()
+                .filter(|v| v.for_process == offer.for_process && v.offered())
+                .count();
+            if pending >= OFFERS_PER_PROCESS {
+                return Err(Errno::LimitExceeded);
             }
             volumes.try_reserve(1).map_err(|_| Errno::OutOfMemory)?;
             let at = volumes.partition_point(|v| v.offer < id);
@@ -237,7 +283,9 @@ impl NetworkVolumes {
     ///
     /// # Errors
     ///
-    /// [`Errno::NotFound`] for no such offer of `server`'s.
+    /// [`Errno::NotFound`] for no such offer of `server`'s; [`Errno::Busy`]
+    /// for an abandon of one attached or lost, or held by an attach — which
+    /// retires it as it lets go, unless it took it.
     pub(super) fn ctl(
         &self,
         wiring: &Wiring,
@@ -246,25 +294,39 @@ impl NetworkVolumes {
         op: FsserveCtl,
         departed: Departed<'_>,
     ) -> Result<(), Errno> {
-        {
+        let cause = {
             let mut volumes = self.volumes.lock();
             let at = position(&volumes, offer)
                 .filter(|&at| volumes[at].server == server)
                 .ok_or(Errno::NotFound)?;
             let volume = &mut volumes[at];
-            match op {
+            let cause = match op {
                 FsserveCtl::Alive => {
                     volume.activity.touch();
+                    return Ok(());
+                }
+                FsserveCtl::Standing(standing) => {
+                    volume.served.set_standing(standing);
                     return Ok(());
                 }
                 FsserveCtl::Withdraw if volume.claimed => {
                     volume.retiring = true;
                     return Ok(());
                 }
-                FsserveCtl::Withdraw => volume.claimed = true,
-            }
-        }
-        self.retire_claimed(offer, wiring.audit, "withdrawn", departed);
+                FsserveCtl::Withdraw => "withdrawn",
+                FsserveCtl::Abandon if !volume.offered() => {
+                    return Err(Errno::Busy);
+                }
+                FsserveCtl::Abandon if volume.claimed => {
+                    volume.abandoning = true;
+                    return Err(Errno::Busy);
+                }
+                FsserveCtl::Abandon => "abandoned",
+            };
+            volume.claimed = true;
+            cause
+        };
+        self.retire_claimed(offer, wiring.audit, cause, departed);
         Ok(())
     }
 
@@ -285,16 +347,20 @@ impl NetworkVolumes {
         audit: &'static (dyn Sink + Sync),
         departed: Departed<'_>,
     ) {
+        // In offer order, each search resuming past the last one handled.
+        let mut after = None;
         loop {
             let offer = {
                 let mut volumes = self.volumes.lock();
+                let from = after.map_or(0, |last| volumes.partition_point(|v| v.offer <= last));
                 // A lost one has been retired already: its owner's detach is
                 // what remains of it.
-                let Some(volume) = volumes.iter_mut().find(|v| {
+                let Some(volume) = volumes[from..].iter_mut().find(|v| {
                     v.endpoint == endpoint && !v.retiring && !matches!(v.stage, Stage::Lost(_))
                 }) else {
                     return;
                 };
+                after = Some(volume.offer);
                 if volume.claimed {
                     volume.retiring = true;
                     continue;
@@ -306,9 +372,9 @@ impl NetworkVolumes {
         }
     }
 
-    /// Attach the volume offered as `offer` for `caller`, as `attach` asks.
-    /// One whose target is refused leaves again, `held` settling what was
-    /// held on it meanwhile.
+    /// Attach the volume offered as `offer` for `by`, as `attach` asks.
+    /// One whose name or target is refused leaves again, `held` settling what
+    /// was held on it meanwhile, and its offer stays.
     ///
     /// # Errors
     ///
@@ -316,70 +382,59 @@ impl NetworkVolumes {
     pub(super) fn attach(
         &self,
         wiring: &Wiring,
-        caller: &Principal<'_>,
+        by: Attacher<'_>,
         offer: OfferId,
         attach: &NetworkAttach<'_>,
         name_reserved: &dyn Fn(&str) -> bool,
         held: HeldOn<'_>,
-    ) -> Result<AttachReply, Errno> {
+    ) -> Result<NetworkAttachReply, Errno> {
         let audit = wiring.audit;
+        let caller = by.caller;
+        let (claim, offered) = self.claim_offer(offer, by, audit, held.departed)?;
+        let subject = attach.name.unwrap_or(offered.source.as_str());
         let refused = |cause: &'static str, errno: Errno| {
             record(
                 audit,
                 Level::Warn,
                 NETWORK_ATTACH_REFUSED,
                 ATTACH_REFUSED,
-                attach.name,
+                subject,
                 cause,
             );
             errno
         };
-        let (claim, offered) = self.claim_offer(offer, caller.uid, audit, held.departed)?;
         let presented = Presented::asked_by(caller, attach.presentation)
             .map_err(|errno| refused("presentation_refused", errno))?;
+        if attach.name.is_some_and(|name| !chosen(name.as_bytes())) {
+            return Ok(NetworkAttachReply::NameRefused(refused(
+                "name_reserved",
+                Errno::OutOfRange,
+            )));
+        }
         let read_only = attach.read_only || offered.serve.write_refusal.is_some();
         let handle = self.mint_handle()?;
         let lanes = Self::lanes(&offered, presented, audit)
             .map_err(|errno| refused("lanes_unbuilt", errno))?;
-        let state = lanes.state;
-        let name = Self::mount(
-            handle,
-            read_only,
-            presented,
-            attach.name,
-            offered.volume_id,
-            name_reserved,
-        )
-        .map_err(|errno| refused("name_unavailable", errno))?;
-        let unmount = || {
-            if let Ok(vfs) = LATE_FILESYSTEM.vfs() {
-                let _ = vfs.mounts_write().detach(handle, BindsWithin::Withdraw);
-            }
+        let naming = Naming {
+            asked: attach.name,
+            base: NameBase::served(offered.label.as_bytes(), offered.source.as_bytes()),
+            identity: offered.volume_id,
         };
-        let reply = AttachReply::new(offered.volume_id, &name, read_only).map_err(|errno| {
-            unmount();
-            refused("name_unrepliable", errno)
-        })?;
-        if let Err(err) =
-            publish_volume_identity(offered.volume_id, &["Storage", &name], &name, audit)
-        {
-            unmount();
-            return Err(refused("identity_unpublishable", unpublished(err)));
-        }
-        let registered = LATE_FILESYSTEM.register_network(
+        let name = match Self::mount(handle, read_only, presented, naming, name_reserved) {
+            Ok(name) => name,
+            Err((cause, errno)) if attach.name.is_some() && (cause, errno) == NAME_IN_USE => {
+                return Ok(NetworkAttachReply::NameRefused(refused(cause, errno)));
+            }
+            Err((cause, errno)) => return Err(refused(cause, errno)),
+        };
+        let shown = Shown {
             handle,
-            lanes.drivers,
-            &offered.source,
-            offered.serve.format.as_str(),
-            offered.volume_id,
-            Some(presented.owner(caller.uid)),
-        );
-        if registered.is_err() {
-            unmount();
-            let _ = VOLUME_FOREST.unpublish(&offered.volume_id);
-            return Err(refused("handle_in_use", Errno::Busy));
-        }
-        let _ = LATE_FILESYSTEM.set_served_state(handle, Some(state));
+            name: &name,
+            read_only,
+            owner: presented.owner(caller.uid),
+        };
+        let reply = Self::register(&shown, lanes, &offered, audit)
+            .map_err(|(cause, errno)| refused(cause, errno))?;
         let attached = Attached {
             handle,
             name,
@@ -400,7 +455,10 @@ impl NetworkVolumes {
                 if take_down(attached.handle, offered.volume_id, true, Writes::Served).is_ok() {
                     (held.departed)(attached.handle);
                 }
-                return Err(refused("target_refused", errno));
+                return Ok(NetworkAttachReply::TargetRefused(refused(
+                    "target_refused",
+                    errno,
+                )));
             }
         }
         record(
@@ -418,7 +476,7 @@ impl NetworkVolumes {
             }
         }
         drop(claim);
-        Ok(reply)
+        Ok(NetworkAttachReply::Attached(reply))
     }
 
     /// Detach the network volume `request` names, for `caller`, once `held`
@@ -541,7 +599,7 @@ impl NetworkVolumes {
                 Stage::Attached(attached) => Retiring {
                     attached,
                     volume_id: volume.volume_id,
-                    source: volume.source,
+                    source: Arc::clone(&volume.source),
                     format: volume.serve.format,
                     endpoint: volume.endpoint,
                 },
@@ -607,26 +665,34 @@ impl NetworkVolumes {
         departed(handle);
     }
 
-    /// Claim the offer `offer` made to `uid`.
+    /// Claim the offer `offer` made to `by`.
     ///
     /// # Errors
     ///
-    /// [`Errno::NotFound`] for no offer made to `uid` under that id, and
+    /// [`Errno::NotFound`] for no offer made to that program under that id, and
     /// [`Errno::AlreadyExists`] for one attached already; [`Errno::Busy`] for
     /// one another operation holds.
     fn claim_offer<'a>(
         &'a self,
         offer: OfferId,
-        uid: u32,
+        by: Attacher<'_>,
         audit: &'static (dyn Sink + Sync),
         departed: Departed<'a>,
     ) -> Result<(Claim<'a>, Claimed), Errno> {
         let mut volumes = self.volumes.lock();
+        let ours = |volume: &NetworkVolume| {
+            volume.for_uid == by.caller.uid && volume.for_process == by.process
+        };
         let at = position(&volumes, offer)
-            .filter(|&at| volumes[at].for_uid == uid)
+            .filter(|&at| ours(&volumes[at]))
             .ok_or(Errno::NotFound)?;
         let volume = &mut volumes[at];
-        let Stage::Offered { endpoint, window } = &volume.stage else {
+        let Stage::Offered {
+            endpoint,
+            window,
+            label,
+        } = &volume.stage
+        else {
             return Err(Errno::AlreadyExists);
         };
         if volume.claimed {
@@ -636,10 +702,12 @@ impl NetworkVolumes {
             endpoint: Arc::clone(endpoint),
             window: Arc::clone(window),
             volume_id: volume.volume_id,
-            source: volume.source,
+            source: Arc::clone(&volume.source),
+            label: *label,
             serve: volume.serve,
             lanes: volume.lanes,
             activity: Arc::clone(&volume.activity),
+            served: Arc::clone(&volume.served),
         };
         volume.claimed = true;
         Ok((
@@ -671,12 +739,9 @@ impl NetworkVolumes {
             offered.lanes,
             offered.serve,
             &offered.activity,
+            &offered.served,
             audit,
         )?;
-        let state = built
-            .first()
-            .map(ServedFs::state)
-            .ok_or(Errno::OutOfRange)?;
         let mut drivers: Vec<Box<dyn KernelFs>> = Vec::new();
         drivers
             .try_reserve_exact(built.len())
@@ -686,81 +751,118 @@ impl NetworkVolumes {
                 Box::try_new(PresentedFs::whole(fs, presented)).map_err(|_| Errno::OutOfMemory)?;
             drivers.push(lane);
         }
-        Ok(Built { drivers, state })
+        Ok(Built { drivers })
     }
 
-    /// Show the volume `handle` serves in the catalog under the first name
-    /// the naming policy gives for `asked` that is free.
+    /// Make the volume `shown` mounted reachable: its reply, its identity
+    /// published and its lanes registered for its owner, the mount taken back
+    /// out if any of it is refused.
     ///
     /// # Errors
     ///
-    /// [`Errno::AlreadyExists`] once every name is taken; the mount table's
-    /// other refusals.
+    /// The cause and errno of the step refused.
+    fn register(
+        shown: &Shown<'_>,
+        lanes: Built,
+        offered: &Claimed,
+        audit: &'static (dyn Sink + Sync),
+    ) -> Result<AttachReply, (&'static str, Errno)> {
+        let unmount = || {
+            if let Ok(vfs) = LATE_FILESYSTEM.vfs() {
+                let _ = vfs
+                    .mounts_write()
+                    .detach(shown.handle, BindsWithin::Withdraw);
+            }
+        };
+        let reply =
+            AttachReply::new(offered.volume_id, shown.name, shown.read_only).map_err(|errno| {
+                unmount();
+                ("name_unrepliable", errno)
+            })?;
+        publish_and_register(offered.volume_id, shown.name, audit, unmount, || {
+            LATE_FILESYSTEM
+                .register_network(
+                    shown.handle,
+                    lanes.drivers,
+                    &offered.source,
+                    offered.serve.format.as_str(),
+                    offered.volume_id,
+                    Some(shown.owner),
+                )
+                .map(drop)
+                .map_err(RegisterError::refusal)
+        })?;
+        let _ = LATE_FILESYSTEM.set_served_state(shown.handle, Some(Arc::clone(&offered.served)));
+        Ok(reply)
+    }
+
+    /// Show the volume `handle` serves in the catalog under the name
+    /// `naming` gives it.
+    ///
+    /// # Errors
+    ///
+    /// [`NAME_IN_USE`] for the name asked for, or every name the policy gives,
+    /// taken; the mount table's refusals.
     fn mount(
         handle: DriverHandle,
         read_only: bool,
         presented: Presented,
-        asked: &str,
-        volume_id: [u8; 16],
+        naming: Naming<'_>,
         name_reserved: &dyn Fn(&str) -> bool,
-    ) -> Result<ArrayString<VOLUME_NAME_MAX>, Errno> {
-        let vfs = LATE_FILESYSTEM.vfs()?;
-        for candidate in candidates(NameBase::of(asked.as_bytes(), None), volume_id) {
-            let name = core::str::from_utf8(candidate.as_bytes()).map_err(|_| Errno::OutOfRange)?;
+    ) -> Result<ArrayString<VOLUME_NAME_MAX>, (&'static str, Errno)> {
+        let vfs = LATE_FILESYSTEM
+            .vfs()
+            .map_err(|errno| ("name_unavailable", errno))?;
+        show_named(naming, |name| {
             if name_reserved(name) {
-                continue;
+                return Ok(false);
             }
-            let held = ArrayString::try_from(name).map_err(|_| Errno::OutOfRange)?;
-            let path = storage_path(name).map_err(|(_, errno)| errno)?;
             let attachment = Attachment::new(handle, None, mount_flags(read_only));
-            match vfs
-                .mounts_write()
-                .attach_at(attachment, path, presented.template())
-            {
-                Ok(()) => return Ok(held),
-                Err(VfsError::AlreadyExists) => {}
-                Err(err) => return Err(err.to_errno()),
+            match vfs.mounts_write().attach_at(
+                attachment,
+                storage_path(name)?,
+                presented.template(),
+            ) {
+                Ok(()) => Ok(true),
+                Err(VfsError::AlreadyExists) => Ok(false),
+                Err(err) => Err(("name_unavailable", err.to_errno())),
             }
-        }
-        Err(Errno::AlreadyExists)
+        })
     }
 }
 
-/// What a network attach answers for the identity it could not publish.
-const fn unpublished(err: VolumePublishError) -> Errno {
-    match err {
-        VolumePublishError::NilIdentity => Errno::OutOfRange,
-        VolumePublishError::AlreadyPublished => Errno::AlreadyExists,
-        VolumePublishError::OutOfMemory => Errno::OutOfMemory,
-    }
+/// A network volume mounted in the catalog, not yet registered.
+struct Shown<'a> {
+    handle: DriverHandle,
+    name: &'a str,
+    read_only: bool,
+    owner: MountOwner,
 }
 
 #[cfg(test)]
 impl NetworkVolumes {
-    /// Run `during` while network volume `id` is held as an attach or detach
-    /// holds it, then let it go, telling `departed` if it was retired
-    /// meanwhile.
+    /// Run `during` while the network volume offered as `offer` is held as an
+    /// attach or detach holds it, then let it go, telling `departed` if it was
+    /// retired meanwhile.
     pub(super) fn while_held<T>(
         &self,
-        id: &[u8; 16],
+        offer: OfferId,
         audit: &'static (dyn Sink + Sync),
         departed: Departed<'_>,
         during: impl FnOnce() -> T,
     ) -> T {
         let held = {
             let mut volumes = self.volumes.lock();
-            volumes
-                .iter_mut()
-                .find(|v| v.volume_id == *id && !v.claimed)
-                .map(|volume| {
-                    volume.claimed = true;
-                    Claim {
-                        volumes: self,
-                        offer: volume.offer,
-                        audit,
-                        departed,
-                    }
-                })
+            let free = position(&volumes, offer).filter(|&at| !volumes[at].claimed);
+            free.map(|at| {
+                volumes[at].claimed = true;
+                Claim {
+                    volumes: self,
+                    offer,
+                    audit,
+                    departed,
+                }
+            })
         };
         assert!(held.is_some(), "a network volume nothing holds");
         let outcome = during();
@@ -784,11 +886,16 @@ pub(super) struct HeldOn<'a> {
 /// whichever path it left by. Called with no registry lock held.
 pub(super) type Departed<'a> = &'a dyn Fn(DriverHandle);
 
-/// What a network attach mounts: its lanes, and the state their server
-/// reports.
+/// What a network attach mounts: its lanes.
 struct Built {
     drivers: Vec<Box<dyn KernelFs>>,
-    state: Arc<ServedState>,
+}
+
+impl NetworkVolume {
+    /// Offered and not yet attached.
+    const fn offered(&self) -> bool {
+        matches!(self.stage, Stage::Offered { .. })
+    }
 }
 
 /// Where offer `offer` sits in `volumes`.
@@ -822,7 +929,7 @@ fn identity(app: &AppIdentity, uid: u32, key: &[u8; OFFER_KEY_LEN]) -> [u8; 16] 
 struct Retiring {
     attached: Attached,
     volume_id: [u8; 16],
-    source: ArrayString<MOUNT_SOURCE_MAX>,
+    source: Arc<String>,
     format: FormatName,
     endpoint: u64,
 }

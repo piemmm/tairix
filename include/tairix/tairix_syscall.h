@@ -504,7 +504,7 @@ typedef struct tairix_spawn_attach {
 * name_len bytes of the catalog name, then target_len bytes of the directory
 * the volume is also bound at, and nothing after. An image attach's version
 * is TAIRIX_IMAGE_ATTACH_VERSION and a network attach's TAIRIX_FSSERVE_VERSION;
-* an image attach with no name is named by the kernel. `presentation` is a
+* an attach with no name is named by the kernel. `presentation` is a
 * TAIRIX_PRESENTATION_*, and uid, gid, dir_mode and file_mode are zero but
 * for EXPLICIT. A network attach may set TAIRIX_ATTACH_FLAG_READ_ONLY and
 * has `own` zero. An image attach may set READ_ONLY or
@@ -563,25 +563,26 @@ typedef struct tairix_attach_head {
 /* What an attach answers: the volume's identity, which a detach names, and
 * the name it took in /Storage, valid for name_len bytes; `flags` holds
 * TAIRIX_ATTACH_REPLY_FLAG_READ_ONLY for a volume that takes no writes.
-* fsserve_attach() writes one alone, image_attach() one within a
-* tairix_image_attach_reply_t whose `outcome` is a
-* TAIRIX_IMAGE_ATTACH_OUTCOME_*: a REFUSED one names a TAIRIX_IMAGE_REFUSAL_*,
-* a TARGET_REFUSED one in `refused_errno` the TAIRIX_E_* the directory the
-* volume was also to be shown at refused it with, and a NAME_REFUSED one
-* there the TAIRIX_E_* the name asked for it was refused with, each
-* leaving `volume` zero and nothing attached, though a volume a
-* TARGET_REFUSED attach mounted first stays until the system takes it
-* out where the caller was being killed or the volume was in use, a retry
-* being refused TAIRIX_E_BUSY until then; every field an outcome does not
-* name is zero. */
+* fsserve_attach() and image_attach() each write one within a
+* tairix_attach_outcome_t whose `outcome` is a TAIRIX_ATTACH_OUTCOME_*, or
+* from image_attach() alone a TAIRIX_IMAGE_ATTACH_OUTCOME_*: a REFUSED one
+* names a TAIRIX_IMAGE_REFUSAL_*, a TARGET_REFUSED one in `refused_errno` the
+* TAIRIX_E_* the directory the volume was also to be shown at refused it
+* with, and a NAME_REFUSED one there the TAIRIX_E_* the name asked for it
+* was refused with, each leaving `volume` zero and nothing attached, though
+* a volume a TARGET_REFUSED image attach mounted first stays until the
+* system takes it out where the caller was being killed or the volume was
+* in use, a retry being refused TAIRIX_E_BUSY until then, and a refused
+* network attach leaves its offer to be attached again; every field an
+* outcome does not name is zero. */
 #define TAIRIX_ATTACH_REPLY_LEN 56u
 #define TAIRIX_ATTACH_REPLY_FLAG_READ_ONLY ((uint8_t)0x1u)
-#define TAIRIX_IMAGE_ATTACH_REPLY_LEN 64u
-#define TAIRIX_IMAGE_ATTACH_OUTCOME_ATTACHED ((uint8_t)1u)
+#define TAIRIX_ATTACH_OUTCOME_LEN 64u
+#define TAIRIX_ATTACH_OUTCOME_ATTACHED ((uint8_t)1u)
 #define TAIRIX_IMAGE_ATTACH_OUTCOME_ALREADY_ATTACHED ((uint8_t)2u)
 #define TAIRIX_IMAGE_ATTACH_OUTCOME_REFUSED ((uint8_t)3u)
-#define TAIRIX_IMAGE_ATTACH_OUTCOME_TARGET_REFUSED ((uint8_t)4u)
-#define TAIRIX_IMAGE_ATTACH_OUTCOME_NAME_REFUSED ((uint8_t)5u)
+#define TAIRIX_ATTACH_OUTCOME_TARGET_REFUSED ((uint8_t)4u)
+#define TAIRIX_ATTACH_OUTCOME_NAME_REFUSED ((uint8_t)5u)
 #define TAIRIX_IMAGE_REFUSAL_UNRECOGNISED ((uint8_t)1u)
 #define TAIRIX_IMAGE_REFUSAL_NOT_EXPECTED ((uint8_t)2u)
 #define TAIRIX_IMAGE_REFUSAL_RAID_MEMBER ((uint8_t)3u)
@@ -597,13 +598,13 @@ typedef struct tairix_attach_reply {
     uint8_t reserved0[6];
     uint8_t name[32];
 } tairix_attach_reply_t;
-typedef struct tairix_image_attach_reply {
+typedef struct tairix_attach_outcome {
     uint8_t outcome;
     uint8_t refusal;
     uint8_t reserved0[2];
     int32_t refused_errno;
     tairix_attach_reply_t volume;
-} tairix_image_attach_reply_t;
+} tairix_attach_outcome_t;
 
 /* The frame volume_detach() takes: the 16-byte identity an attach
  * reply names, then one TAIRIX_VOLUME_DETACH_* mode byte. LOST forces a
@@ -808,6 +809,8 @@ typedef struct tairix_lock_conflict {
 #define TAIRIX_NOTICE_PAYLOAD_LEN_DISPLAY_OUTPUT 8u
 #define TAIRIX_NOTICE_TOPIC_CUE_AUTHORITY 8u
 #define TAIRIX_NOTICE_PAYLOAD_LEN_CUE_AUTHORITY 16u
+#define TAIRIX_NOTICE_TOPIC_CONFIGURATION 9u
+#define TAIRIX_NOTICE_PAYLOAD_LEN_CONFIGURATION 8u
 
 /* latency_watch() — declare the calling thread's interactive frame budget in
 * nanoseconds. Returns the budget actually armed: the value clamped up to

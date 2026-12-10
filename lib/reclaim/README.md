@@ -53,7 +53,9 @@ that enforces all of it.
   consumer whose candidates outrun its budget weighs the whole set it is
   choosing against the live ceiling and keeps the prefix that fits, rather
   than admitting each in turn and paying a build and an eviction for all of
-  them every pass.
+  them every pass. A consumer that reads only what the cache holds asks
+  `hold_or_build` with the value's size: a miss the band would refuse is
+  counted as refused and never built.
 - `ledger` — `CacheLedger`: one cache described for a diagnostics
   registry (its label, owner, and class plus a shared handle to the
   counters above) and the one conversion of that description into the

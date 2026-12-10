@@ -512,20 +512,23 @@ fn payload_buffer(payload: &[u8]) -> Result<alloc::vec::Vec<u8>, Errno> {
     tairix_util::fallible::filled(REQUEST_HEADER_MAX + payload.len(), 0u8).ok_or(Errno::OutOfMemory)
 }
 
+/// How many posts the network stack did not send one receive discards before
+/// answering [`Errno::WouldBlock`], so a sender refilling the mailbox as fast
+/// as it drains costs a receive a bounded number of passes.
+const FORGED_PER_RECEIVE: usize = 64;
+
 /// Dequeue messages from `port` into `buf` until one the network stack
-/// sent, returning its length.
-///
-/// Bounded by the port's own mailbox: each pass dequeues a message, so a
-/// flood of forged posts costs one pass each and ends at the empty mailbox's
-/// [`Errno::WouldBlock`].
+/// sent, returning its length: [`Errno::WouldBlock`] at an empty mailbox, or
+/// after [`FORGED_PER_RECEIVE`] forged posts.
 fn recv_from_stack(port: u64, buf: &mut [u8]) -> Result<usize, Errno> {
-    loop {
+    for _ in 0..FORGED_PER_RECEIVE {
         let mut sender = [0u8; tairix_abi::ORIGIN_WIRE_LEN];
         let len = ipc_recv(port, buf, &mut sender).map_err(Errno::from_syscall)?;
         if from_network_stack(&Origin::from_bytes(&sender)?) {
             return Ok(len);
         }
     }
+    Err(Errno::WouldBlock)
 }
 
 /// Encode `request` into `buf`, call the socket endpoint, and return the
@@ -556,6 +559,17 @@ mod tests {
             deliver: PrivatePort(4),
             buf: alloc::vec::Vec::new(),
         }
+    }
+
+    /// Posts the network stack did not send, arriving as fast as they are
+    /// taken, end a receive after a bounded number of passes rather than
+    /// holding its caller's loop for as long as the flood lasts.
+    #[test]
+    fn a_flood_of_forged_posts_ends_a_receive() {
+        let mut buf = [0u8; 8];
+        let mut answered = Ok(0);
+        let _ = capture(0, || answered = recv_from_stack(4, &mut buf));
+        assert_eq!(answered, Err(Errno::WouldBlock));
     }
 
     #[test]

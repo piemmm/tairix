@@ -55,9 +55,10 @@ filesystem's locks.
 | `DisplayLease` | the boot seat's lease word and its holder's login session (24 B) | the kernel, from its seat registry and capability table | the display service (`lib/display::service`), to release a configuration whose lease ended and light the display it left dark; the audio service, to mix only the holder's session into the seat's speakers; the cue authority, to apply only the holder's sound choices (`plans/SOUND.md` SND23) |
 | `AudioCapture` | the capture streams moving frames (4 B) | the audio service, by its reserved rendezvous | the session's recording indicator, the Settings Sound pane |
 | `AudioDevices` | how many times a device or its controls changed (8 B) | the audio service, by its reserved rendezvous | the session, which remembers its user's controls; the Settings Sound pane |
-| `Network` | how many times an interface's presence, link, addresses or address states changed (8 B) | the network stack, by its reserved rendezvous | the Switchboard, which re-reads the interfaces it reports to the bar's network signal |
+| `Network` | how many times an interface's presence, link, addresses, address states or the servers its leases name changed (8 B) | the network stack, by its reserved rendezvous | the Switchboard, which re-reads the interfaces it reports to the bar's network signal; the clock service, which reads the time servers the network offers again; `ping`, `traceroute` and `telnet`, which wait on it for a route rather than a timer |
 | `DisplayOutput` | how many times the display's output arrived, left or ran another mode (8 B) | the display service, by its reserved rendezvous | the desktop session and the login screen, which re-read the output and follow it (`plans/DISPLAY.md` D12) |
 | `CueAuthority` | the cue authority's process instance (16 B) | the cue authority, by its reserved rendezvous, naming only itself | the desktop session, which delegates its user's chosen sound files to that instance and hands its choices over again when a new one starts (`plans/SOUND.md` SND23) |
+| `Configuration` | how many times what the machine's settings documents hold moved (8 B) | the settings service, by its reserved rendezvous | the clock service, which reads the documents again itself; the cooling and network-share services, which read the store again through the ungated `SYSTEM_CONFIG` query; and the Settings application |
 
 Authority carries **no new capability**:
 
@@ -81,8 +82,14 @@ Authority carries **no new capability**:
   a payload naming the instance the kernel attests it is, so no program can
   redirect a session's files; the kernel's sentinel instance is refused on
   decode.
+- `Configuration` admits only the process bound to `SETTINGS_ENDPOINT`, the
+  settings documents' one writer, so no program can fake or hide a change to
+  them; what they hold stays behind the store's own read.
 - `Mounts`, `MemoryPressure` and `DisplayLease` are kernel-owned: a userland
   publish to any of them is refused outright.
+- Each rendezvous a topic is gated on is bound only by its own service's
+  account (`tairix_abi::ipc::reserved_owner`), so no other service takes one
+  while its service restarts.
 - *Reading* is ungated for every topic but `DisplayLease`. The others are
   machine-wide facts no principal owns, each already readable or, for the
   capture count, as public as a device in use is on every system — so gating
@@ -140,6 +147,12 @@ copy:
   nothing visible wakes nobody.
 - `CueAuthority` — bumped when the published instance differs; an instance is
   never reused, so every start of the authority is one edge.
+- `Configuration` — bumped whenever the settings service's change count
+  moves. It counts a move when what either document reads as — the layer in
+  effect, or that it cannot be read — differs from its last reading: after
+  serving calls, and on each `Mounts` edge until both documents are readable,
+  so the root holding the administrator's layer arriving is announced as the
+  move it is.
 
 A counted topic's publisher resumes its count one past the value on the board
 (`tairix_rt::changenotice::ChangeNotice`), so a restarted audio service or

@@ -42,6 +42,8 @@ sorted by), and `--time-style` — or `--full-time` — sets its format.
 The link-count column reports how many directory entries name the file,
 as the filesystem itself records it; a format that keeps no count
 answers `1`.
+A `+` after the permission bits marks a file an access-control list
+also decides access to: the bits alone do not say who may reach it.
 
 A symbolic link renders with the type letter `l` and, in the long format,
 as `name -> target` — the target exactly as it is stored, unresolved, which

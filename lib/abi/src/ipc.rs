@@ -220,95 +220,126 @@ impl MemoryPause {
     }
 }
 
-/// Whether `id` is a **reserved well-known** call-endpoint id: the fixed
-/// rendezvous each system service publishes, named in the body below, the
-/// per-console elevation supervisors
-/// ([`crate::elevate::ELEVATE_ENDPOINT_BASE`] through
+/// Who alone may bind a reserved rendezvous id.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum EndpointOwner {
+    /// The service running as this account
+    /// ([`crate::system_account`]).
+    Account(u32),
+    /// A process running as the system account: init, a driver, or the
+    /// kernel's own threads.
+    System,
+    /// The holder of a live seat lease: the desktop session, serving the
+    /// seat it owns.
+    Seat,
+    /// No process: the service it is for has no account yet.
+    Nobody,
+}
+
+impl EndpointOwner {
+    /// Whether a process running as `uid`, which `seat_attested` says holds a
+    /// live seat lease, may bind an id this owner holds.
+    #[must_use]
+    pub const fn admits(self, uid: u32, seat_attested: bool) -> bool {
+        match self {
+            Self::Account(owner) => uid == owner,
+            Self::System => uid == crate::system_account::SYSTEM_UID,
+            Self::Seat => seat_attested,
+            Self::Nobody => false,
+        }
+    }
+}
+
+/// The owner of `id` if it is a **reserved well-known** call-endpoint id:
+/// the fixed rendezvous each system service publishes, the per-console
+/// elevation supervisors ([`crate::elevate::ELEVATE_ENDPOINT_BASE`] through
 /// `ELEVATE_ENDPOINT_BASE + CONSOLE_INDEX_MAX`), and every per-node block
 /// ([`crate::hwtree::NodeEndpointBlock::ALL`]: the link suppliers' roles and
-/// the NIC, audio, sensor and GPIO-header device channels).
+/// the device channels). `None` for an id any process may bind.
 ///
-/// Binding a reserved id requires
-/// [`crate::CapabilityId::IPC_BIND_PRIVILEGED`] even when the endpoint
-/// would otherwise be an open (unrestricted-sender) bind: without the gate
-/// an unprivileged squatter could claim the rendezvous first and receive
-/// traffic meant for the service — an elevation request carries an offered
-/// password, a spoofed sysinfo server could feed forged system state to
-/// privileged tools. The kernel enforces this at `call_create`; the
-/// predicate here is the single shared definition of the reserved set.
+/// The kernel binds a reserved id only for its owner, and — but for the
+/// seat's own channels — only with
+/// [`crate::CapabilityId::IPC_BIND_PRIVILEGED`] as well: a squatter that
+/// claimed one first would receive traffic meant for the service, an offered
+/// password or forged system state among it, and a service holding the
+/// capability for its own rendezvous must not reach another's. This is the
+/// single shared definition of the reserved set and its owners.
 #[must_use]
-pub const fn is_reserved_endpoint(id: u64) -> bool {
-    if id == crate::appdata_ipc::APPDATA_ENDPOINT
-        || id == crate::audio::AUDIO_ENDPOINT
-        || id == crate::driver_store::DRIVER_STORE_ENDPOINT
-        || id == crate::log_ingress::LOG_INGRESS_ENDPOINT
-        || id == crate::mailbox_ipc::MAILBOX_ENDPOINT
-        || id == crate::sysinfo::SYSINFO_ENDPOINT
-        || id == crate::seat::SEATMGR_ENDPOINT
-        || id == crate::display_ipc::DISPLAY_ENDPOINT
-        || id == crate::window_ipc::WINDOW_ENDPOINT
-        || id == crate::notify_ipc::NOTIFY_ENDPOINT
-        || id == crate::switchboard_ipc::SWITCHBOARD_ENDPOINT
-        || id == crate::pinboard_ipc::PINBOARD_ENDPOINT
-        || id == crate::net_ipc::NETSTACK_ENDPOINT
-        || id == crate::net::NETSTACK_SOCKET_ENDPOINT
-        || id == crate::discovery_ipc::DISCOVERY_ENDPOINT
-        || id == crate::netshare_ipc::NETSHARE_ENDPOINT
-        || id == crate::font_ipc::FONT_ENDPOINT
-        || id == crate::service_control::SERVICE_CONTROL_ENDPOINT
-        || id == crate::service_control::SERVICE_ENROL_ENDPOINT
-        || id == crate::service_control::SERVICE_ACTIVATION_ENDPOINT
-        || id == crate::service_control::SERVICE_NOTICE_ENDPOINT
-        || id == crate::session_ipc::SESSION_ENDPOINT
-        || id == crate::settings_ipc::SETTINGS_ENDPOINT
-        || id == crate::sound_cue::SOUND_CUE_ENDPOINT
-        || id == crate::thermal_ipc::THERMAL_ENDPOINT
-        || id == crate::raid_ipc::RAID_REGISTRY_ENDPOINT
-        || id == crate::raid_admin::RAID_CONTROL_ENDPOINT
-    {
-        return true;
-    }
+pub const fn reserved_owner(id: u64) -> Option<EndpointOwner> {
+    use crate::system_account as account;
+    use EndpointOwner::{Account, Nobody, Seat, System};
+    let owner = match id {
+        crate::appdata_ipc::APPDATA_ENDPOINT => Account(account::CONFD_UID),
+        crate::audio::AUDIO_ENDPOINT => Account(account::AUDIOD_UID),
+        crate::sysinfo::SYSINFO_ENDPOINT => Account(account::SYSINFOD_UID),
+        crate::seat::SEATMGR_ENDPOINT => Account(account::SEATMGR_UID),
+        crate::net_ipc::NETSTACK_ENDPOINT | crate::net::NETSTACK_SOCKET_ENDPOINT => {
+            Account(account::NETSTACK_UID)
+        }
+        crate::discovery_ipc::DISCOVERY_ENDPOINT => Account(account::DISCOVERYD_UID),
+        crate::netshare_ipc::NETSHARE_ENDPOINT => Account(account::SMBFS_UID),
+        crate::font_ipc::FONT_ENDPOINT => Account(account::FONTD_UID),
+        crate::session_ipc::SESSION_ENDPOINT => Account(account::LOGIN_UID),
+        crate::settings_ipc::SETTINGS_ENDPOINT => Account(account::SETTINGSD_UID),
+        crate::sound_cue::SOUND_CUE_ENDPOINT => Account(account::SOUNDD_UID),
+        crate::thermal_ipc::THERMAL_ENDPOINT => Account(account::THERMALD_UID),
+        crate::window_ipc::WINDOW_ENDPOINT
+        | crate::notify_ipc::NOTIFY_ENDPOINT
+        | crate::switchboard_ipc::SWITCHBOARD_ENDPOINT
+        | crate::pinboard_ipc::PINBOARD_ENDPOINT => Seat,
+        crate::driver_store::DRIVER_STORE_ENDPOINT
+        | crate::mailbox_ipc::MAILBOX_ENDPOINT
+        | crate::display_ipc::DISPLAY_ENDPOINT
+        | crate::rtc_ipc::RTC_ENDPOINT
+        | crate::service_control::SERVICE_CONTROL_ENDPOINT
+        | crate::service_control::SERVICE_ENROL_ENDPOINT
+        | crate::service_control::SERVICE_ACTIVATION_ENDPOINT
+        | crate::service_control::SERVICE_NOTICE_ENDPOINT
+        | crate::raid_ipc::RAID_REGISTRY_ENDPOINT
+        | crate::raid_admin::RAID_CONTROL_ENDPOINT => System,
+        // Its journal service has no account: nothing serves it yet.
+        crate::log_ingress::LOG_INGRESS_ENDPOINT => Nobody,
+        _ => return blocked_owner(id),
+    };
+    Some(owner)
+}
+
+/// The owner of `id` within a per-node block or the elevation range.
+const fn blocked_owner(id: u64) -> Option<EndpointOwner> {
     let blocks = crate::hwtree::NodeEndpointBlock::ALL;
     let mut i = 0;
     while i < blocks.len() {
         if blocks[i].contains(id) {
-            return true;
+            return Some(EndpointOwner::System);
         }
         i += 1;
     }
     let elevate_base = crate::elevate::ELEVATE_ENDPOINT_BASE;
-    id >= elevate_base && id <= elevate_base + crate::process::CONSOLE_INDEX_MAX as u64
+    if id >= elevate_base && id <= elevate_base + crate::process::CONSOLE_INDEX_MAX as u64 {
+        return Some(EndpointOwner::Account(crate::system_account::LOGIN_UID));
+    }
+    None
 }
 
-/// Whether `id` is a **seat-scoped** reserved endpoint — one whose bind the
-/// kernel authorises by the caller's kernel-attested **live seat lease** as
-/// an alternative to `CAP_IPC_BIND_PRIVILEGED`.
-///
-/// These are the rendezvous the desktop session serves on behalf of the
-/// seat it owns: the window channel ([`crate::window_ipc::WINDOW_ENDPOINT`]),
-/// the notification channel ([`crate::notify_ipc::NOTIFY_ENDPOINT`]), the
-/// Switchboard tray-summary channel
-/// ([`crate::switchboard_ipc::SWITCHBOARD_ENDPOINT`]), and the pinboard-apply
-/// channel ([`crate::pinboard_ipc::PINBOARD_ENDPOINT`]). A session is an
-/// ordinary user process whose account ceiling never carries the
-/// service-class privileged-bind capability, so without this alternative it
-/// could not serve the seat's windows, notifications, tray summary, or
-/// pinboard at all; scoping the exception to the lease keeps the session
-/// minimally privileged and fails closed for everyone else (a squatter
-/// without the lease is refused, and losing the seat ends the session, whose
-/// exit reclaims the endpoints).
-///
-/// Every seat-scoped endpoint is by definition also
-/// [reserved](is_reserved_endpoint): the seat lease substitutes only for the
-/// reserved-id half of the bind gate, never for the restricted-sender gate.
-/// This is the single shared definition of the seat-scoped set, so the
-/// kernel's `call_create` authority check cannot drift from it.
+/// Whether `id` is a reserved well-known call-endpoint id
+/// ([`reserved_owner`]).
+#[must_use]
+pub const fn is_reserved_endpoint(id: u64) -> bool {
+    reserved_owner(id).is_some()
+}
+
+/// Whether `id` is a **seat-scoped** reserved endpoint: one bound only under
+/// the caller's kernel-attested live seat lease, the channels the desktop
+/// session serves for the seat it owns — its windows
+/// ([`crate::window_ipc::WINDOW_ENDPOINT`]), notifications
+/// ([`crate::notify_ipc::NOTIFY_ENDPOINT`]), tray summary
+/// ([`crate::switchboard_ipc::SWITCHBOARD_ENDPOINT`]) and pinboard
+/// ([`crate::pinboard_ipc::PINBOARD_ENDPOINT`]). A session is an ordinary user
+/// process whose account ceiling never carries the privileged-bind
+/// capability, and losing the seat ends it, whose exit reclaims them.
 #[must_use]
 pub const fn is_seat_scoped_endpoint(id: u64) -> bool {
-    id == crate::window_ipc::WINDOW_ENDPOINT
-        || id == crate::notify_ipc::NOTIFY_ENDPOINT
-        || id == crate::switchboard_ipc::SWITCHBOARD_ENDPOINT
-        || id == crate::pinboard_ipc::PINBOARD_ENDPOINT
+    matches!(reserved_owner(id), Some(EndpointOwner::Seat))
 }
 
 /// Flags accepted by the server-side `call_recv` syscall.
@@ -826,13 +857,64 @@ mod tests {
             assert!(is_seat_scoped_endpoint(id));
             assert!(is_reserved_endpoint(id));
         }
-        // A reserved id that is *not* seat-scoped still requires the
-        // privileged-bind capability; the lease never opens it.
+        // The lease never opens a reserved id that is not the seat's.
         assert!(is_reserved_endpoint(crate::sysinfo::SYSINFO_ENDPOINT));
         assert!(!is_seat_scoped_endpoint(crate::sysinfo::SYSINFO_ENDPOINT));
         // Ordinary ids are neither.
         assert!(!is_seat_scoped_endpoint(0));
         assert!(!is_seat_scoped_endpoint(u64::MAX));
+    }
+
+    /// Each service's rendezvous is its own account's, the drivers' and
+    /// init's the system account's, the clock chip's among them, and the
+    /// journal's nobody's until its service has an account.
+    #[test]
+    fn each_reserved_rendezvous_names_the_one_owner_that_binds_it() {
+        use super::{reserved_owner, EndpointOwner};
+        use crate::system_account as account;
+        for (id, owner) in [
+            (
+                crate::sysinfo::SYSINFO_ENDPOINT,
+                EndpointOwner::Account(account::SYSINFOD_UID),
+            ),
+            (
+                crate::settings_ipc::SETTINGS_ENDPOINT,
+                EndpointOwner::Account(account::SETTINGSD_UID),
+            ),
+            (
+                crate::netshare_ipc::NETSHARE_ENDPOINT,
+                EndpointOwner::Account(account::SMBFS_UID),
+            ),
+            (
+                crate::elevate::ELEVATE_ENDPOINT_BASE,
+                EndpointOwner::Account(account::LOGIN_UID),
+            ),
+            (crate::rtc_ipc::RTC_ENDPOINT, EndpointOwner::System),
+            (
+                crate::service_control::SERVICE_CONTROL_ENDPOINT,
+                EndpointOwner::System,
+            ),
+            (
+                crate::hwtree::NodeEndpointBlock::ALL[0].endpoint(0),
+                EndpointOwner::System,
+            ),
+            (crate::window_ipc::WINDOW_ENDPOINT, EndpointOwner::Seat),
+            (
+                crate::log_ingress::LOG_INGRESS_ENDPOINT,
+                EndpointOwner::Nobody,
+            ),
+        ] {
+            assert_eq!(reserved_owner(id), Some(owner), "{id:#x}");
+        }
+        assert_eq!(reserved_owner(0), None);
+        let settings = EndpointOwner::Account(account::SETTINGSD_UID);
+        assert!(settings.admits(account::SETTINGSD_UID, false));
+        assert!(!settings.admits(account::SYSTEM_UID, true));
+        assert!(EndpointOwner::System.admits(account::SYSTEM_UID, false));
+        assert!(!EndpointOwner::System.admits(account::THERMALD_UID, false));
+        assert!(EndpointOwner::Seat.admits(1000, true));
+        assert!(!EndpointOwner::Seat.admits(account::SYSTEM_UID, false));
+        assert!(!EndpointOwner::Nobody.admits(account::SYSTEM_UID, true));
     }
 
     fn sample() -> IpcMessageHeader {

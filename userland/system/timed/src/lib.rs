@@ -13,8 +13,9 @@
 //! `time.network = off` drops the half that asks the network ([`NetworkTime`])
 //! and keeps the chip, so a machine with network time off still boots with
 //! the time its chip vouches for. The reactor follows the machine
-//! configuration while it runs and hands [`retune`]'s answer to
-//! [`Timed::replace_network`] or [`Timed::set_refresh`].
+//! configuration and the servers the network offers while it runs, and hands
+//! what its [`Reactor`] decides to [`Timed::replace_network`] or
+//! [`Timed::set_refresh`].
 //!
 //! # The authority split
 //!
@@ -48,15 +49,18 @@ use tairix_abi::rtc_ipc::RtcReading;
 use tairix_abi::time::{Duration64, Time64, NANOS_PER_SEC_U64};
 use tairix_abi::{Errno, FieldValue, WallClockReading, WallTimeState};
 use tairix_log::{Event, Field, Level, Sink};
-use tairix_net::addr::IpAddr;
-use tairix_net::ntp::{Query, MIN_POLL};
+use tairix_net::ntp::{Query, ServerStanding, MIN_POLL};
 use tairix_sandbox::host::{Launcher, ParserSandbox};
 use tairix_sandbox::timesync::evaluate_datagram;
 use tairix_timesync::{
-    events, select_servers, ClockUpdate, Event as SyncEvent, ServerSelection, ServerSource,
-    SyncReason, SyncRecord, TimeServer, TimeSync,
+    events, ClockUpdate, Event as SyncEvent, ServerSelection, ServerSource, SyncReason, SyncRecord,
+    TimeServer, TimeSync,
 };
 use tairix_util::retry::RetryLadder;
+
+mod reactor;
+
+pub use reactor::{Reactor, Reading, Watching, Woken};
 
 /// The wall and monotonic clocks the service reads and sets.
 ///
@@ -90,9 +94,11 @@ pub trait RecordStore {
     ///
     /// # Errors
     ///
-    /// The backing's typed refusal. An unreadable record resolves to
-    /// [`SyncRecord::EMPTY`], so the stale-boot and went-backwards rules
-    /// simply do not fire rather than firing on a fiction.
+    /// The backing's typed refusal: [`Errno::NotImplemented`] while the
+    /// volume holding it is not served yet. An unreadable record resolves to
+    /// [`SyncRecord::EMPTY`] ([`Reactor::take_record`]), so the stale-boot and
+    /// went-backwards rules simply do not fire rather than firing on a
+    /// fiction.
     fn read(&self) -> Result<Option<Vec<u8>>, Errno>;
 
     /// Replace the whole document with `bytes`.
@@ -134,15 +140,28 @@ pub trait RtcSource {
 ///
 /// `index` addresses the selected server list positionally, exactly as the
 /// engine's rotation cursor does, so the engine never holds an address and
-/// name resolution stays out of the pure path.
+/// name resolution stays out of the pure path. A send is two steps so the
+/// request can be stamped between them: resolving and opening are no part of
+/// the round trip, and a stamp taken after the stack has the packet could
+/// fall after it left.
 pub trait Transport {
-    /// Send `packet` to the server at `index`.
+    /// Everything one send needs, once resolved.
+    type Route;
+
+    /// Resolve the server at `index` and open what a send to it needs.
     ///
     /// # Errors
     ///
-    /// The typed reason no packet left the machine — no address for that
-    /// server, or a refused socket send.
-    fn send(&mut self, index: u8, packet: &[u8]) -> Result<(), Errno>;
+    /// The typed reason nothing can be sent there — no address for that
+    /// server, or no socket.
+    fn route(&mut self, index: u8) -> Result<Self::Route, Errno>;
+
+    /// Hand `packet` to the stack along `route`.
+    ///
+    /// # Errors
+    ///
+    /// The stack's typed refusal; no packet left the machine.
+    fn send(&mut self, route: &Self::Route, packet: &[u8]) -> Result<(), Errno>;
 }
 
 /// What one engine step concluded, for the reactor and the tests.
@@ -166,6 +185,70 @@ pub enum Step {
     Idle,
 }
 
+/// The service built and its clock chip read, nothing else decided until
+/// [`Self::start`].
+pub struct Unstarted<C: Clock, R: RecordStore, T: Transport, L: Launcher, S: Sink, K: RtcSource>(
+    Timed<C, R, T, L, S, K>,
+);
+
+impl<C: Clock, R: RecordStore, T: Transport, L: Launcher, S: Sink + Clone, K: RtcSource>
+    Unstarted<C, R, T, L, S, K>
+{
+    /// Build the service and read the clock chip, before anything else the
+    /// start-up asks of other services can delay it.
+    #[must_use]
+    pub fn new(config: TimedConfig<C, R, L, S, K>) -> Self {
+        let TimedConfig {
+            clock,
+            store,
+            sandbox,
+            sink,
+            mut rtc,
+        } = config;
+        // The RTC first, so a board that has one enters the decision matrix
+        // with a `Firmware` clock rather than an unset one — which is the
+        // whole reason a machine carries a clock chip.
+        let rtc_retry = RetryLadder::arm(
+            clock.monotonic().saturating_total_nanos(),
+            RTC_RETRY_BASE_NANOS,
+            RTC_RETRY_ATTEMPTS,
+            seed_clock_from_rtc(&mut rtc, &clock, &sink),
+        );
+        Self(Timed {
+            clock,
+            store,
+            sandbox,
+            sink,
+            rtc,
+            rtc_retry,
+            record: SyncRecord::EMPTY,
+            last_query: None,
+            standings: Vec::new(),
+            network: None,
+        })
+    }
+
+    /// Decide from the clock's reading and `record` — [`SyncRecord::EMPTY`]
+    /// where its volume is not served yet or it could not be read — when the
+    /// first query of this boot is due, asking `network`, or nothing while
+    /// network time is off.
+    ///
+    /// A clock that cannot be read is treated as unset: correcting a clock we
+    /// could not see beats believing a reading we never got.
+    #[must_use]
+    pub fn start(
+        self,
+        record: SyncRecord,
+        network: Option<NetworkTime<T>>,
+    ) -> Timed<C, R, T, L, S, K> {
+        let mut timed = self.0;
+        timed.record = record;
+        timed.network = network.map(|network| timed.build(network, false, None));
+        timed.audit_network(events::SERVICE_READY, "timed: running");
+        timed
+    }
+}
+
 /// The time-synchronisation service: the clock chip, and — while network time
 /// is switched on — the clock policy, the NTP engine, and the sandboxed
 /// evaluation, over injected seams.
@@ -183,6 +266,10 @@ pub struct Timed<C: Clock, R: RecordStore, T: Transport, L: Launcher, S: Sink, K
     /// When the last request left, so a replacement network half asks no
     /// sooner after it than the poll floor allows.
     last_query: Option<Duration64>,
+    /// What each server's Kiss-o'-Death codes asked this boot, oldest first,
+    /// so no network half built later asks a retired server, or one inside
+    /// its rate limit. Bounded, since a network may name ever more of them.
+    standings: Vec<(TimeServer, ServerStanding)>,
     /// The network half, or `None` while network time is switched off.
     network: Option<Network<T>>,
 }
@@ -234,12 +321,13 @@ pub struct NetworkTime<T: Transport> {
     pub entropy: u64,
 }
 
-/// Everything [`Timed::new`] needs, so the constructor does not grow a
-/// six-argument signature.
-pub struct TimedConfig<C: Clock, R: RecordStore, T: Transport, L: Launcher, S: Sink, K: RtcSource> {
+/// Everything [`Unstarted::new`] needs, so the constructor does not grow a
+/// five-argument signature.
+pub struct TimedConfig<C: Clock, R: RecordStore, L: Launcher, S: Sink, K: RtcSource> {
     /// The wall and monotonic clocks.
     pub clock: C,
-    /// The persisted last-seen record's backing document.
+    /// The persisted last-seen record's backing document, written after
+    /// every sync.
     pub store: R,
     /// The sandbox the response evaluation runs in.
     pub sandbox: ParserSandbox<L, S>,
@@ -247,66 +335,34 @@ pub struct TimedConfig<C: Clock, R: RecordStore, T: Transport, L: Launcher, S: S
     pub sink: S,
     /// The board's real-time clock.
     pub rtc: K,
-    /// The network half to start with, or `None` where network time is
-    /// switched off.
-    pub network: Option<NetworkTime<T>>,
 }
 
 impl<C: Clock, R: RecordStore, T: Transport, L: Launcher, S: Sink + Clone, K: RtcSource>
     Timed<C, R, T, L, S, K>
 {
-    /// Build the service: read the clock chip, and decide from the clock's
-    /// reading and the persisted record when the first query of this boot is
-    /// due.
-    ///
-    /// A clock that cannot be read is treated as unset: correcting a clock we
-    /// could not see beats believing a reading we never got.
-    #[must_use]
-    pub fn new(config: TimedConfig<C, R, T, L, S, K>) -> Self {
-        let TimedConfig {
-            clock,
-            store,
-            sandbox,
-            sink,
-            mut rtc,
-            network,
-        } = config;
-        let record = read_record(&store);
-        // The RTC first, so a board that has one enters the decision matrix
-        // with a `Firmware` clock rather than an unset one — which is the
-        // whole reason a machine carries a clock chip.
-        let rtc_retry = RetryLadder::arm(
-            clock.monotonic().saturating_total_nanos(),
-            RTC_RETRY_BASE_NANOS,
-            RTC_RETRY_ATTEMPTS,
-            seed_clock_from_rtc(&mut rtc, &clock, &sink),
-        );
-        let mut service = Self {
-            clock,
-            store,
-            sandbox,
-            sink,
-            rtc,
-            rtc_retry,
-            record,
-            last_query: None,
-            network: None,
-        };
-        service.network = network.map(|network| service.build(network, false));
-        service.audit_network(events::SERVICE_READY, "timed: running");
-        service
-    }
-
     /// Replace the network half with `network`, or switch network time off
     /// with `None`, keeping the clock chip and the record as they are.
     ///
     /// A half switched on queries as promptly as an unset clock would; one
     /// replacing another decides from the clock and the record as a start
-    /// does. Either way its first request waits out the poll floor after the
-    /// last one sent.
+    /// does, but asks no later than the half it replaces would have, so a
+    /// replacement never postpones a query. Either way its first request
+    /// waits out the poll floor after the last one that left, and what any
+    /// server's Kiss-o'-Death codes asked this boot still holds.
     pub fn replace_network(&mut self, network: Option<NetworkTime<T>>) {
+        self.keep_standings();
         let was_on = self.network.is_some();
-        let built = network.map(|network| self.build(network, !was_on));
+        let now = self.clock.monotonic();
+        // A query in flight to a server being replaced is abandoned, so its
+        // successor asks as soon as the floor allows.
+        let bound = self.network.as_ref().and_then(|old| {
+            if old.sync.outstanding().is_some() {
+                Some(now)
+            } else {
+                old.sync.next_deadline()
+            }
+        });
+        let built = network.map(|network| self.build(network, !was_on, bound));
         if built.is_none() {
             // Nothing is left to evaluate, so no worker is kept waiting.
             self.sandbox.release();
@@ -333,14 +389,13 @@ impl<C: Clock, R: RecordStore, T: Transport, L: Launcher, S: Sink + Clone, K: Rt
         }
     }
 
-    /// The settings store has become reachable: read the record it holds,
+    /// The volume holding the record has been served, holding `stored`:
     /// keep what this boot learned beside it, and decide again from it.
     ///
     /// The service starts before the root holding the record is mounted, so
     /// without this its went-backwards and stale-boot rules would
     /// never see a record at all. `entropy` must be a fresh CSPRNG word.
-    pub fn store_reachable(&mut self, entropy: u64) {
-        let stored = read_record(&self.store);
+    pub fn store_reachable(&mut self, stored: SyncRecord, entropy: u64) {
         let merged = match self.record.last_sync {
             Some(sync) => stored.synced_at(sync),
             None => stored,
@@ -350,7 +405,7 @@ impl<C: Clock, R: RecordStore, T: Transport, L: Launcher, S: Sink + Clone, K: Rt
             self.write_record();
         }
         let now = self.clock.monotonic();
-        let reading = self.reading();
+        let reading = self.reading_at(now);
         let Some(network) = self.network.as_mut() else {
             return;
         };
@@ -359,7 +414,7 @@ impl<C: Clock, R: RecordStore, T: Transport, L: Launcher, S: Sink + Clone, K: Rt
                 &self.sink,
                 events::CLOCK_DOUBTED,
                 Level::Info,
-                "timed: the last-seen record gives a reason to distrust the clock; it is queried now",
+                "timed: the last-seen record gives a reason to distrust the clock; it is queried as soon as the poll floor allows",
                 &[Field {
                     key: "urgency",
                     value: FieldValue::Str(reason_name(reason)),
@@ -370,8 +425,8 @@ impl<C: Clock, R: RecordStore, T: Transport, L: Launcher, S: Sink + Clone, K: Rt
 
     /// Where the servers in use came from, or `None` while network time is
     /// switched off.
-    #[must_use]
-    pub fn source(&self) -> Option<ServerSource> {
+    #[cfg(test)]
+    fn source(&self) -> Option<ServerSource> {
         self.network.as_ref().map(|network| network.source)
     }
 
@@ -442,9 +497,16 @@ impl<C: Clock, R: RecordStore, T: Transport, L: Launcher, S: Sink + Clone, K: Rt
         // A query is due, so the engine is not exhausted: a later exhaustion
         // is a fresh transition and is reported again.
         network.exhaustion_reported = false;
-        self.last_query = Some(now);
-        match network.transport.send(server, &packet) {
-            Ok(()) => Step::Queried(server),
+        let sent = network.transport.route(server).and_then(|route| {
+            let left = self.clock.monotonic().max(now);
+            network.transport.send(&route, &packet).map(|()| left)
+        });
+        match sent {
+            Ok(left) => {
+                network.sync.sent(left);
+                self.last_query = Some(left);
+                Step::Queried(server)
+            }
             Err(err) => {
                 // No packet left the machine. The engine's response timeout
                 // ends the transaction and its backoff schedules the retry, so
@@ -475,11 +537,11 @@ impl<C: Clock, R: RecordStore, T: Transport, L: Launcher, S: Sink + Clone, K: Rt
     /// every bit of state alone, so an injected flood cannot cancel the real
     /// answer.
     pub fn on_datagram(&mut self, now: Duration64, bytes: &[u8]) -> Step {
-        let reading = self.reading();
-        let Some(network) = self.network.as_mut() else {
-            return Step::Idle;
-        };
-        let Some(txn) = network.sync.outstanding() else {
+        let Some(txn) = self
+            .network
+            .as_ref()
+            .and_then(|network| network.sync.outstanding())
+        else {
             return Step::Idle;
         };
         let verdict = match evaluate_datagram(&mut self.sandbox, &txn, now, bytes) {
@@ -498,8 +560,13 @@ impl<C: Clock, R: RecordStore, T: Transport, L: Launcher, S: Sink + Clone, K: Rt
                 return Step::NoSample;
             }
         };
+        // As of receipt, since that is the instant the sample's time is for.
+        let reading = self.reading_at(now);
+        let Some(network) = self.network.as_mut() else {
+            return Step::Idle;
+        };
         match network.sync.on_reply(now, reading, verdict) {
-            SyncEvent::Apply(update) => self.apply(update),
+            SyncEvent::Apply(update) => self.apply(update, now),
             SyncEvent::Refused(reason) => {
                 emit(
                     &self.sink,
@@ -543,9 +610,16 @@ impl<C: Clock, R: RecordStore, T: Transport, L: Launcher, S: Sink + Clone, K: Rt
         }
     }
 
-    /// Build the network half from `network`, its first query held past the
-    /// poll floor after the last request; `switched_on` makes it prompt.
-    fn build(&self, network: NetworkTime<T>, switched_on: bool) -> Network<T> {
+    /// Build the network half from `network`, holding to what its servers
+    /// asked this boot, its first query held past the poll floor after the
+    /// last request and brought to `bound` at the latest; `switched_on` makes
+    /// it prompt.
+    fn build(
+        &self,
+        network: NetworkTime<T>,
+        switched_on: bool,
+        bound: Option<Duration64>,
+    ) -> Network<T> {
         let NetworkTime {
             transport,
             selection: ServerSelection { source, servers },
@@ -554,38 +628,94 @@ impl<C: Clock, R: RecordStore, T: Transport, L: Launcher, S: Sink + Clone, K: Rt
         } = network;
         let count = u8::try_from(servers.len()).unwrap_or(u8::MAX);
         let now = self.clock.monotonic();
-        let sync = if switched_on {
+        let mut sync = if switched_on {
             TimeSync::switched_on(count, refresh, now, entropy)
         } else {
-            TimeSync::new(count, refresh, self.reading(), self.record, now, entropy)
-        };
-        let floor = self.last_query.map(|sent| {
-            Duration64::from_nanos(
-                sent.saturating_total_nanos()
-                    .saturating_add(MIN_POLL.saturating_total_nanos()),
+            TimeSync::new(
+                count,
+                refresh,
+                self.reading_at(now),
+                self.record,
+                now,
+                entropy,
             )
-        });
+        };
+        for (index, server) in (0..count).zip(&servers) {
+            let kept = self
+                .standings
+                .iter()
+                .find(|(kept, _)| kept.is_same_server(server));
+            if let Some((_, standing)) = kept {
+                sync.adopt(index, *standing);
+            }
+        }
+        if let Some(sent) = self.last_query {
+            sync = sync.not_before(sent.saturating_add(MIN_POLL));
+        }
+        if let Some(bound) = bound {
+            sync = sync.no_later_than(bound);
+        }
         Network {
             transport,
-            sync: match floor {
-                Some(floor) => sync.not_before(floor),
-                None => sync,
-            },
+            sync,
             servers,
             source,
             exhaustion_reported: false,
         }
     }
 
-    /// The wall clock's reading, or an unset one where it cannot be read.
-    fn reading(&self) -> WallClockReading {
-        self.clock
-            .wall()
-            .unwrap_or_else(|_| WallClockReading::new(Time64::from_secs(0), WallTimeState::Unset))
+    /// Remember what the half in use learned of its servers, for the halves
+    /// built after it.
+    fn keep_standings(&mut self) {
+        let Some(network) = self.network.as_ref() else {
+            return;
+        };
+        for (index, server) in (0..=u8::MAX).zip(&network.servers) {
+            let Some(standing) = network.sync.standing(index).filter(|s| !s.is_clear()) else {
+                continue;
+            };
+            let known = self
+                .standings
+                .iter_mut()
+                .find(|(kept, _)| kept.is_same_server(server));
+            if let Some((_, kept)) = known {
+                *kept = standing;
+            } else {
+                if self.standings.len() == STANDINGS_KEPT {
+                    self.standings.remove(0);
+                }
+                self.standings.push((server.clone(), standing));
+            }
+        }
     }
 
-    /// Apply a validated clock update and persist the record.
-    fn apply(&mut self, update: ClockUpdate) -> Step {
+    /// The wall clock's reading as of monotonic `at`, or an unset one where
+    /// it cannot be read.
+    fn reading_at(&self, at: Duration64) -> WallClockReading {
+        let Ok(reading) = self.clock.wall() else {
+            return WallClockReading::new(Time64::from_secs(0), WallTimeState::Unset);
+        };
+        let since = self
+            .clock
+            .monotonic()
+            .saturating_total_nanos()
+            .saturating_sub(at.saturating_total_nanos());
+        WallClockReading::new(
+            reading.time().saturating_sub(Duration64::from_nanos(since)),
+            reading.state(),
+        )
+    }
+
+    /// Apply a validated clock update, measured at monotonic `received`, and
+    /// persist the record. The update is the true time at receipt, so the
+    /// time since — the evaluation, and any worker started for it — is added.
+    fn apply(&mut self, mut update: ClockUpdate, received: Duration64) -> Step {
+        let elapsed = self
+            .clock
+            .monotonic()
+            .saturating_total_nanos()
+            .saturating_sub(received.saturating_total_nanos());
+        update.wall = update.wall.saturating_add(Duration64::from_nanos(elapsed));
         if let Err(err) = self.clock.set_wall(update.wall, update.state) {
             self.record_event(
                 events::CLOCK_SET_REFUSED,
@@ -780,7 +910,7 @@ impl<C: Clock, R: RecordStore, T: Transport, L: Launcher, S: Sink + Clone, K: Rt
 
 /// The network-time half of the machine configuration.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct NetworkSettings {
+pub(crate) struct NetworkSettings {
     /// Whether the clock is kept from the network at all.
     pub on: bool,
     /// The servers the operator named, in their order.
@@ -789,65 +919,23 @@ pub struct NetworkSettings {
     pub refresh: Duration64,
 }
 
-/// What a fresh reading of the configuration asks of the network half.
+/// What a wake of the [`Reactor`] asks of the network half.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Retune {
     /// Nothing it depends on changed.
     Keep,
     /// Network time was switched off.
     Off,
-    /// Ask these servers: network time was switched on, the operator's
-    /// servers changed, or a better tier appeared.
-    Select(ServerSelection),
+    /// Ask these servers at this cadence: network time was switched on, the
+    /// operator's servers changed, or the network offers others.
+    Select {
+        /// The servers, and the tier they came from.
+        selection: ServerSelection,
+        /// The steady-state refresh cadence.
+        refresh: Duration64,
+    },
     /// Only the refresh cadence changed.
     Refresh(Duration64),
-}
-
-/// What `next` asks of a service that last applied `held` and is asking
-/// servers from `source` (`None` while network time is off).
-///
-/// `learned` reads the servers the network offers; it is asked only when no
-/// operator's server would outrank them. A strictly better tier replaces the
-/// servers in use, and an equal one does not: a renewed lease naming a
-/// different server would otherwise reset the rotation and the backoff, and
-/// forget which servers had refused. An operator's own change always applies.
-pub fn retune(
-    held: &NetworkSettings,
-    source: Option<ServerSource>,
-    next: &NetworkSettings,
-    learned: impl FnOnce() -> Vec<IpAddr>,
-) -> Retune {
-    if !next.on {
-        return if source.is_some() {
-            Retune::Off
-        } else {
-            Retune::Keep
-        };
-    }
-    let selection = selection_for(next, learned);
-    let replace =
-        source.is_none_or(|source| next.configured != held.configured || selection.source > source);
-    if replace {
-        Retune::Select(selection)
-    } else if next.refresh != held.refresh {
-        Retune::Refresh(next.refresh)
-    } else {
-        Retune::Keep
-    }
-}
-
-/// The servers `settings` asks, with `learned` read only when no operator's
-/// server outranks what the network offers.
-pub fn selection_for(
-    settings: &NetworkSettings,
-    learned: impl FnOnce() -> Vec<IpAddr>,
-) -> ServerSelection {
-    let learned = if settings.configured.is_empty() {
-        learned()
-    } else {
-        Vec::new()
-    };
-    select_servers(&settings.configured, &learned)
 }
 
 /// Emit one audit record through `sink`.
@@ -931,15 +1019,6 @@ fn seed_clock_from_rtc<C: Clock, S: Sink, K: RtcSource>(rtc: &mut K, clock: &C, 
     true
 }
 
-/// Read the persisted record, resolving every failure to
-/// [`SyncRecord::EMPTY`].
-fn read_record<R: RecordStore>(store: &R) -> SyncRecord {
-    match store.read() {
-        Ok(Some(bytes)) => SyncRecord::from_bytes(&bytes),
-        _ => SyncRecord::EMPTY,
-    }
-}
-
 /// The stable audit spelling of a start-up urgency.
 const fn reason_name(reason: SyncReason) -> &'static str {
     match reason {
@@ -990,43 +1069,27 @@ const fn failure_name(failure: tairix_sandbox::timesync::TimeSyncFailure) -> &'s
     }
 }
 
-/// First delay before re-reading the configuration for a better time server,
-/// in nanoseconds.
-///
-/// `timed` starts before a DHCP lease can have named a server, so the
-/// configuration and the servers learned since are looked at again on this
-/// bounded, doubling schedule folded into the reactor's own deadline — the
-/// tickless fallback, never a spin, and never a wait on the start-up path,
-/// which would hold the boot up behind a service nothing else is waiting for.
-/// The root holding the store is not waited for this way: the mount table's
-/// notice announces it being served.
-pub const CONFIG_RETRY_BASE_NANOS: u64 = 4_000_000_000;
-
-/// How many rungs the configuration ladder climbs before giving up.
-///
-/// Eight doublings from four seconds span about seventeen minutes, and finite,
-/// so a machine whose network never offers a server stops asking rather than
-/// asking for the rest of the boot. A change to the configuration itself
-/// arrives through its watch, not the ladder.
-pub const CONFIG_RETRY_ATTEMPTS: u32 = 8;
+/// How many servers' standings are remembered, the oldest forgotten first: a
+/// containment bound on what a network naming ever more servers can make the
+/// service hold.
+const STANDINGS_KEPT: usize = 4 * tairix_abi::MAX_TIME_SERVERS;
 
 /// First delay before re-reading the board's real-time clock, in nanoseconds.
 ///
 /// The RTC is served by an autoloaded user-space driver, so the endpoint is
-/// usually not bound yet when this service starts. There is no
-/// userland event for "that driver bound", so the read climbs the same
-/// bounded ladder the configuration read does — a one-shot timer folded into
-/// the reactor's own deadline, never a spin.
-pub const RTC_RETRY_BASE_NANOS: u64 = NANOS_PER_SEC_U64;
+/// usually not bound yet when this service starts. There is no userland event
+/// for "that driver bound", so the read climbs a bounded doubling ladder — a
+/// one-shot timer folded into the reactor's own deadline, never a spin.
+const RTC_RETRY_BASE_NANOS: u64 = NANOS_PER_SEC_U64;
 
 /// How many rungs the RTC ladder climbs before giving up.
 ///
 /// Six doublings from one second span about a minute. Driver autoload runs as
 /// soon as the hardware tree is published, far earlier than the encrypted
 /// root is mounted, so this is generous; the point of the bound is that a
-/// board with no clock chip at all stops asking
-/// instead of waking for the rest of the boot.
-pub const RTC_RETRY_ATTEMPTS: u32 = 6;
+/// board with no clock chip at all stops asking instead of waking for the rest
+/// of the boot.
+const RTC_RETRY_ATTEMPTS: u32 = 6;
 
 #[cfg(test)]
 #[path = "tests.rs"]

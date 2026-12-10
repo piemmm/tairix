@@ -65,13 +65,10 @@ impl LabelError {
 }
 
 impl From<CallError> for LabelError {
+    // The listing is ungated, so a denial is the service misbehaving, not an
+    // authority the user could be granted.
     fn from(err: CallError) -> Self {
-        match err {
-            // The listings are ungated, so a denial is a service anomaly,
-            // not a capability the user could be granted.
-            CallError::PermissionDenied => Self::Service(Errno::PermissionDenied),
-            CallError::Service(errno) => Self::Service(errno),
-        }
+        Self::Service(err.errno())
     }
 }
 

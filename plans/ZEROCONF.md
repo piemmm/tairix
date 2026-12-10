@@ -26,7 +26,7 @@ and keeps LLMNR and NetBIOS permanently out (§1 below).
 | Z8 | The catalogue query surface: storage-class filter over `_smb._tcp` instances, WS-Discovery computers (Z10) and hosts the user names, per-source fairness, the endpoint a choice carries | done |
 | Z9 | The `files.app` Network view over the existing renderer, opened by a *Network* menu row above *Trash*; its names drawn through the §6.6 display-safety policy | done |
 | Z10 | WS-Discovery: the `lib/net::wsd` engine (SOAP-over-UDP Probe/ProbeMatches/Hello/Bye/Resolve, the WS-Transfer `pub:Computer` reading), the 3702 sockets and metadata fetch in the `discoveryd` front, the decode in its sandboxed worker, the discovery-v1 computers query | done |
-| Z11 | The discovered-share mount into `Storage:` with §6.3's forced flags, and the QEMU vertical that mounts a discovered share | blocked: awaits `smbfs` (`plans/SMB.md` SMB9a–SMB9e) |
+| Z11 | The discovered-share mount into `Storage:` with §6.3's forced flags, and the QEMU vertical that mounts a discovered share | blocked: its vertical awaits the host SMB server of `plans/SMB.md` SMB12 |
 
 ## 0. Scope and decisions (binding)
 
@@ -338,7 +338,8 @@ WS-Discovery friendly names — is shown through the one display-safety policy,
 `tairix_util::utf8::shown` (`plans/SMB.md` SMB1, done): hidden characters as
 U+FFFD and combining sequences held to UTS #39's mark limits; the network
 view marks a name whose scripts could impersonate another
-(`NetworkEndpoint::mixes_scripts`, over `tairix_unicode::restriction_level`).
+(`tairix_discovery::catalogue::Endpoint::shown_name`, over
+`tairix_unicode::restriction_level`).
 Discovery adds no filter of its own, and Z9 marks a mixed-script name in the
 Network view.
 
@@ -836,8 +837,11 @@ connection reports (§6.4, `plans/SMB.md` SMB9b).
 
 The mount through `smbfs` (`plans/SMB.md`) with §6.3's forced flags and no
 relaxation, from the `Endpoint` the choice carried: re-resolution that
-disagrees with it fails closed and re-presents. A live QEMU vertical mounts a
-discovered share and proves `/` never touched an interface to find it.
+disagrees with it fails closed and re-presents. It is `mount`'s path
+(`plans/SMB.md` SMB10): the offer attached with no name, so the kernel names
+the volume from the share, a refused attach withdrawing the offer. A live QEMU
+vertical mounts a discovered share and proves `/` never touched an interface
+to find it.
 
 ### Z9 — the `files.app` Network view
 

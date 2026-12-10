@@ -510,13 +510,16 @@ doubled past telling apart) escaped as `\DDD`, so no label can pass for another
 by a difference a reader cannot see. `mdns::TxtStrings::over`
 walks the length-prefixed strings of any `TXT` rdata.
 
-`Stack::dhcp_dns_servers()` is the pure source that feeds a real resolver
-its servers (`plans/DNS.md` DNS2): it surfaces the recursive DNS servers an
+`Stack::leased_servers()` is the pure source that feeds a real resolver its
+servers (`plans/DNS.md` DNS2): its `dns()` are the recursive DNS servers an
 interface's DHCP clients learned from their current leases — the IPv4
 lease's option-6 servers first, then the IPv6 lease's option-23 servers —
 derived from each client's *live* lease, so the set tracks acquisition and
 withdrawal exactly (empty before a lease, empty once one is lost, never a
 stale copy) and is bounded by the leases' fixed-capacity option lists. The
+value holds those lists as they are, so two compare with nothing allocated:
+the `netstack` service announces its `Network` notice when they differ from
+what it last published, a renewal naming other servers among the moves. The
 `netstack` service aggregates it across every managed interface (with any
 statically configured servers) into the host's active resolver set,
 deduplicated and bounded by `tairix_abi::net_ipc::MAX_RESOLVER_SERVERS`, and
@@ -525,9 +528,9 @@ surfaces that same set as the ungated `NET_RESOLVER_SERVERS` query — the
 resolv.conf-analogue `state:net/resolver/servers` reading — so a resolver
 client and an operator see one source of truth (`plans/DNS.md` DNS2).
 
-`Stack::dhcp_ntp_servers()` is its twin for the network *time* servers
-(DHCPv4 option 42, DHCPv6 option 56), over the same one walk of the two
-live leases, and reaches the clock service by the same route: the
+Its `ntp()` are the network *time* servers (DHCPv4 option 42, DHCPv6 option
+56) of the same two live leases, and reach the clock service by the same
+route: the
 `TimeServers` broker read, the ungated `NET_TIME_SERVERS` query, and the
 `state:net/time/servers` reading. The clock service prefers that set over
 its built-in fallback and below an explicitly configured server, so this

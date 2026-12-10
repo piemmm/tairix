@@ -3,7 +3,7 @@
 Stage 6 ships a set of small command-line utilities, each its own crate.
 This page documents the ones that have landed (`sysinfo`, `ps`, `man`,
 `cat`, `clear`, `reset`, `ls`, `rm`, `cp`, `mv`, `chmod`, `chown`,
-`getcap`, `setcap`, `mount`, `unmount`, `label`, `true`, `false`, `yes`,
+`getcap`, `setcap`, `mount`, `unmount`, `smbtree`, `label`, `true`, `false`, `yes`,
 `basename`, and `dirname`) and is extended as the others arrive.
 
 Every tool's `Output` below is the one shared byte stream,
@@ -373,13 +373,14 @@ the denied-global capability mapping, the self-scope advisory record
 write-failure paths. The shared page walk and rendering carry their own
 unit tests in `lib/procinfo` (`cargo test -p tairix-procinfo`).
 
-## `mount` — list filesystems and mount disk images (`userland/apps/mount`)
+## `mount` — list filesystems, and mount disk images and network shares (`userland/apps/mount`)
 
 With no operands `mount` lists the mount table, a read of live system state
 through the ungated `sysinfo-v1` `MOUNT_LIST` and `VIEW_LIST` queries — there
 is no `/proc` and no mount-table file. With an `IMAGE` operand it mounts the
 volume that disk-image file holds, privately, for the user who runs it
-([disk images](../filesystem/images.md)). With `--replay-held` or
+([disk images](../filesystem/images.md)); with a `//HOST/SHARE` operand, a
+network share ([`smbfs`](./smbfs.md)). With `--replay-held` or
 `--discard-held` it answers for the writes a re-inserted volume holds while
 nothing proves its medium the one they were made on
 ([Storage namespaces](../filesystem/drives.md) §8). The kernel recognises the
@@ -391,7 +392,8 @@ nothing yet lets a user name an unattached storage object
 
 The library is `no_std` with `alloc`, holds no `unsafe`, and reaches the
 outside world only through injected seams: `lib/procinfo`'s `Transport` for
-the listing, a `Mounter` for the mount and the answers, `lib/help`'s
+the listing and the account directory, a `Mounter` for the mounts, the
+answers, a share's credentials file and its password prompt, `lib/help`'s
 `HelpSource` for the
 short help.
 
@@ -399,6 +401,7 @@ short help.
 
 ```
 mount [-lrvw] [-t LIST] [-o OPTIONS] [--] [IMAGE [TARGET]]
+mount [-rvw] [-t smb] [-o OPTIONS] [--] //HOST/SHARE [TARGET]
 mount [-v] --list-held | --replay-held NAME | --discard-held NAME
 
   (no operands)            list the mounted filesystems, of the types -t names
@@ -467,6 +470,58 @@ is silent on success. `-v` writes
 to be is warned of on standard error as util-linux warns of a write-protected
 source, as the attach's reply says (`AttachReply::read_only`).
 
+### Shares
+
+A `//HOST/SHARE` operand, or a `-t` list naming `smb`, `smb3` (the type the
+listing shows a share as) or `mount.cifs`'s `cifs` (`FormatName::aliases`),
+mounts a network share; the source is parsed once,
+by `netshare_ipc::ShareSource` — a name, an address, or a bracketed IPv6 one,
+with its link when it is link-local (`[fe80::1%eth0]`), then one share name.
+A `-t` list naming types admits a share only when it names a share type, and
+one excluding types (`-t noudf`) only while it excludes neither; a list that
+does not admit one makes a `//` source an unknown type. Beside `ro`, `rw`, `noexec` and `name=`,
+`-o` takes `user=` (`DOMAIN\USER` or `DOMAIN/USER` too), `domain=`,
+`credentials=FILE`, `port=` (445 unless given), `vers=3.0|3.0.2|3.1.1` (or
+`mount.cifs`'s `3`, `3.02`, `3.11`; raising the floor only), and for the mount
+authority `shared`, `uid=`, `gid=` (a name read against the account or group
+directory, else a number), `file_mode=` and `dir_mode=` (octal, within the
+permission bits); `shared` beside an explicit part, an image's `loop` beside a
+share, or a share's option beside an image is a bad option, named by its key
+and never its value (`invalid mount option 'KEY'`), as a `-t` list naming an
+empty type is an `invalid filesystem type list`. `password=`, a `user=` holding a `%`, and any element whose key holds one
+(an `ACCOUNT%PASSWORD` typed bare) are refused outright and never echoed: a
+password is never on a command line. The sign-in is the one every share
+command makes, `tairix_netshare::credentials::sign_in` over `RtSignIn`: the
+account is `-o user=`, else the credentials file's, else the caller's own
+name from the directory, its domain `domain=`, else a `DOMAIN\` prefix, else
+the file's; the password is the file's when the file names no account or
+this one (its user, in the domain the sign-in states), else one read with
+echo off after `Password for USER on //HOST/SHARE: ` on standard error
+(`Signer::credentials`). A presentation to others — `shared` or an explicit
+one, `Presentation::needs_mount_authority`, the one test the kernel's attach
+applies too — is refused before any password is asked when the caller's
+attested capabilities lack `CAP_FS_MOUNT`: `mount: //HOST/SHARE: only the
+mount authority may present a share to anyone but you.` The kernel still
+decides. A
+credentials file is opened, judged on the descriptor it was opened as (a
+regular file of the caller's own with no group or other bits,
+`credentials::admissible`) and read into an erased buffer. A password that
+cannot be read is reported with why, in the words every share command
+shares (`SignInError`'s `Display`): `mount: no password was read: standard
+input is not a terminal.` (or `the input ended first`, `it is
+longer than is accepted`, `it is not text`, `the terminal belongs to another
+program`, `echo could not be turned off (ERRNO)`, `the terminal could not be
+read (ERRNO)`). The share is asked of `smbfs` (`Client::mount`), every copy
+of the password erased once the request has gone; its offer is for this
+`mount` process alone, and attached with `fsserve_attach`: the
+presentation the options ask, an explicit one's missing parts the private
+presentation's (`PRIVATE_DIR_MODE`, `PRIVATE_FILE_MODE`, the caller's own uid
+and primary group), the chosen name exactly or none for the kernel's, and the
+resolved target. A name or a target the kernel refuses is reported as for an
+image, and every refused attach withdraws the offer again (`Client::unmount`);
+an offer whose program ended before attaching it is abandoned by `smbfs`
+itself. `-v` writes `mount: //HOST/SHARE mounted on TARGET.`
+
 ### Listing
 
 The listing reads the attached volumes and the view bindings onto them
@@ -475,7 +530,9 @@ prints one `source on target type fstype (options)` line per binding: a
 carved-out subtree as `source[/subtree]`, the `/Storage` catalog as
 `none on /Storage type none`, and a surprise-removed, conflicted or unwell
 volume with a trailing marker (` [unavailable-dirty]`, ` [recovery-conflict]`,
-` [degraded]`, …), so it never looks healthy.
+` [degraded]`, …) — a network share while its server is being reached again
+` [recovering]`, and past its grace window ` [unreachable]` — so it never
+looks healthy.
 
 ### Held writes
 
@@ -504,8 +561,15 @@ As util-linux's: `0` on success, `1` for a command line not understood (an
 option `getopt` refuses, more than two operands, options with nothing to
 mount, two different names, an unknown `-o` element or an empty listing `-t`
 type, a name no volume may take — the kernel's naming policy's among them)
-or an answer for held writes the caller may not give, `2` when the listing
-or the terminal failed, and `32` when the image was not mounted — an unknown
+or an answer for held writes the caller may not give — and for a share a
+source naming none, a password on the command line, a `uid=` or `gid=` naming
+no one, a credentials file refused, a caller that may not reach the network,
+or a presentation it may not ask, and for either a mount the kernel refuses
+the caller permission for, as util-linux's "incorrect invocation or
+permissions" — `2` when the listing, the account directory or the terminal
+failed, or the kernel would not attest the caller, and `32` when the image or
+share was not mounted — a
+share's refusal by `smbfs` in its own words, no password readable, an unknown
 filesystem type, a directory that would not take it, a write-protected image
 `-w` asked to write, its refusal stated in the user's words
 (`ImageRefusal::reason`), the kernel's `Errno`, or `already mounted on` where
@@ -517,9 +581,11 @@ stop, as util-linux words it — `IMAGE is write-protected but explicit
 read-write mode requested.` among them — and is printed alone; a command
 line not understood is not, and is followed by the hint to `--help`.
 
-Manifest: `CAP_CONSOLE_WRITE` + `CAP_FS_ACCESS` + `CAP_FS_MOUNT`, the authority
-the kernel's `volume_replay` path asks of an answer from anywhere but the
-seat, which no mount uses. `cargo test -p tairix-mount` drives the grammar,
+Manifest: `CAP_CONSOLE_WRITE` + `CAP_FS_ACCESS` + `CAP_NET`, what the
+network-share service's endpoint admits a caller by, + `CAP_CONSOLE_READ`, which
+a password read with the console's echo off needs, + `CAP_FS_MOUNT`, the
+authority the kernel's `volume_replay` path asks of an answer from anywhere but
+the seat and a share's attach of a shared or explicit presentation. `cargo test -p tairix-mount` drives the grammar,
 the listing and its query routing, the held listing, the answers and each of
 their refusals, the private attach and every field it carries, targets, the
 verbose line and the read-only warning,
@@ -532,7 +598,12 @@ the bundled `Help/` documents.
 `unmount NAME` takes the volume mounted under `NAME` out of service.
 `NAME` is the volume's catalog name (`usb1`), a directory it is mounted on
 (`/Storage/usb1`, or the one `mount IMAGE DIR` bound it at), the source it
-was mounted from — a disk image's file name — or its durable root
+was mounted from — a disk image's file name, or a network share's
+`//host/share`, read by `netshare_ipc::ShareSource` and matched in the one
+spelling the mount table shows, its host and share ASCII case aside as SMB
+matches them, so `//2001:db8::1/s/` names the share listed as
+`//[2001:db8::1]/s` and `//nas/Media` the one listed as `//NAS/media` — or
+its durable root
 (`id::<volume-id>`), resolved through the same
 ungated `sysinfo-v1` `MOUNT_LIST` and `VIEW_LIST` queries the other tools use
 (`tairix_procinfo::Namespace`, read by `tairix_procinfo::named_volume`, the
@@ -640,6 +711,65 @@ unknown name, non-detachable mounts), the
 force flag reaching the kernel, the refusal paths with and without the
 fd-3 suggestion, the service-failure path, and the thirteen-locale
 `OPTIONS` pinning of the bundled `Help/` documents.
+
+## `smbtree` — the hosts that offer shares, and a host's shares (`userland/apps/smbtree`)
+
+With no operands `smbtree` browses the catalogue of storage
+(`tairix_discovery::catalogue`, [`tairix-discovery`](../lib/discovery.md)) for five
+seconds or `-t SECONDS` (1–60) — DNS-SD's `_smb._tcp` instances and the
+computers WS-Discovery names — and writes a tree: each workgroup or domain a
+host said it belongs to at the margin, its hosts one tab in as `\\NAME` and
+where each is reached (`Endpoint::reached_at`), a host that said none before
+them, one whose name mixes scripts as an impersonation would marked
+`[Name mixes scripts]` (the catalogue's own `MIXED_SCRIPTS`, the file manager's
+type-column words). `-S` asks for that tree explicitly; `-D` writes only the
+workgroups and domains, each once. The names are the catalogue's own shown
+forms (`Endpoint::shown_name`, `shown_membership`), the ones the file
+manager's Network view draws. With `HOST` operands — `HOST` or `//HOST`,
+parsed by `netshare_ipc::ShareHost` — it signs in exactly as `mount` does
+(`tairix_netshare::credentials::sign_in`, from `-U`, `-W`, `-A FILE`): the
+account settled and the file read once, then each host's password asked for
+in turn at a prompt naming it (`Signer::credentials`, `Password for ada on
+nas: `) unless the file holds the account's, so no host is sent a response
+to a password typed for another; it lists each host's disk shares as
+`\\HOST\SHARE` — the host spelled as the mount table spells it, an address
+canonical and a link-local one bracketed with its link — and the server's
+remark one level in; `-a` lists the special shares too, and `-p` names the
+port. A password that cannot be read is reported with why, as `mount`
+reports it. Looking for hosts never asks for a credential; naming one does.
+
+```
+smbtree [-S | -D] [-t SECONDS]
+smbtree [-a] [-U USER] [-W DOMAIN] [-A FILE] [-p PORT] [--] HOST...
+```
+
+Every peer-written name and remark is shown through the display-safety policy
+(`tairix_util::utf8::shown`). What a listing leaves out is an `omission` record
+on fd 3 — `net.smb.hosts_omitted` (a source past its quota), `hosts_truncated`
+(the catalogue's bound), `special_shares_omitted` (with an `smbtree -a`
+suggestion carrying the listing's own `-p`, `-U`, `-W` and `-A`, and `--`
+before a host that reads as an option), `unnamed_shares_omitted`,
+`shares_unlisted` — and a session with
+no discovery running fails at once, `smbtree: link-local discovery is not
+running` on stderr and status 1, beside a `context` record
+(`net.discovery_unavailable`) suggesting a host be named. The browse parks on the session
+between answers, waking at the catalogue's pace (`PACE_NS`) while a request is
+stalled or a lost one waits out its backoff; a call still failing when the look
+ends fails the listing, and asks the service's bounds left unmade mark it short
+(`hosts_truncated`). A host whose shares could not be listed is
+said on standard error and the rest still listed; the status is `0` for a
+listing written, `1` for a command line not understood, a network that could
+not be browsed or any host that failed, and `2` for a terminal that failed.
+
+The library is `no_std` with `alloc` and no `unsafe`, over injected seams: a
+`Browser` (a discovery session's requests, its doorbell and the clock), a
+`Lister` (the network-share service's listing) and the shared sign-in's
+`SignInSeam` (the account directory, the credentials file and the password
+prompt). Manifest: `CAP_CONSOLE_WRITE`, `CAP_FS_ACCESS`,
+`CAP_NET` and `CAP_CONSOLE_READ` for the password prompt, browsing `_smb._tcp`
+alone. `cargo test -p tairix-smbtree`
+drives the grammar, the browse and its tree, each omission record, the share
+listing and each refusal, and the thirteen-locale `OPTIONS` pinning.
 
 ## `label` — show or change a volume's title (`userland/apps/label`)
 
@@ -2152,8 +2282,12 @@ and execute bit decide its colour), exactly as the GNU tool does.
 The **link-count column** sits between the mode string and the owner, as
 in the GNU tool, and reports the count the filesystem records — never one
 derived here. A row whose stat was refused renders it `?` like every
-other stat-derived cell. `-i` prefixes each entry (short and long) with
-its node number, right-aligned: the number its format gives the node, which
+other stat-derived cell. A `+` right after the mode string marks an entry
+an access-control list decides beside its mode (`FileStat::acl`); as in the
+GNU tool the column appears only in a listing where some entry has one,
+and every other entry there pads it with a space. `-i` prefixes each entry
+(short and long) with its node number, right-aligned: the number its format
+gives the node, which
 a rename keeps wherever the format numbers its nodes (a FAT file's is where
 its entry lies, which a rename moves).
 
@@ -3624,7 +3758,8 @@ the `CAP_USER_ADMIN`-gated `users_admin` syscall
 (`plans/CAPABILITY_USE.md` CU4): an interactive session that lists,
 creates, modifies, locks/unlocks, and deletes accounts, edits their
 capability ceilings, replaces passwords, and manages groups. It is
-interactive (a `users>` prompt over the inherited standard streams);
+interactive (a `users>` prompt, and each question, on standard error, so
+standard output carries only what is listed);
 the one-shot `useradd`/`groupadd` command apps above are thin frontends
 over the same syscall — the operation authority lives in exactly one
 place, the kernel engine.
@@ -3633,8 +3768,13 @@ Every rule is enforced kernel-side under the caller's attested identity:
 the dispatch gate, never-widen grant editing, the last-administrator
 guard, the `users-v1` format validation, crash-safe persistence, and the
 next-spawn/next-login binding (`docs/src/security/capabilities.md`).
-Passwords are read echo-off and hashed client-side into salted PBKDF2
-records (salt from `sys:random`); the listing responses are secret-free.
+Passwords are read echo-off (`tairix_rt::io::ask_secret`) and hashed
+client-side into salted PBKDF2 records (salt from `sys:random`); the listing
+responses are secret-free. A password that cannot be read is said with why
+(`users: no password was read: standard input is not a terminal`, as
+`SecretRefusal` words each), and a line too long or not text is refused and
+asked again; a line is at most 4096 bytes, and the rest of one past it is
+read through and dropped, never left for whatever reads next.
 
 The tool's manifest requests the console pair, `CAP_USER_ADMIN` —
 deliberately above the session baseline, so the `manifest ∩ ceiling`

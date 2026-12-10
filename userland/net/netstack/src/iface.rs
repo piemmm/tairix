@@ -32,8 +32,8 @@ use tairix_net::internet_checksum;
 use tairix_net::neigh::NeighborState;
 use tairix_net::rate::{RateCounters, RateMeter, RateSelector};
 use tairix_net::stack::{
-    EchoProbe, RouteKind, RxMeta, SendError, Stack, StackConfig, StackEvent, StackOutput, TxFrame,
-    TxOffload, MULTICAST_GROUPS_AVAILABLE,
+    EchoProbe, LeasedServers, RouteKind, RxMeta, SendError, Stack, StackConfig, StackEvent,
+    StackOutput, TxFrame, TxOffload, MULTICAST_GROUPS_AVAILABLE,
 };
 use tairix_net::tcp::TcpSegmentMeta;
 
@@ -199,6 +199,15 @@ pub struct PublishedLink {
 
 /// The families every logical interface's link is published for.
 const FAMILIES: [NetAddrFamily; 2] = [NetAddrFamily::V4, NetAddrFamily::V6];
+
+/// One interface as [`Netstack::publish_state`] last saw it: its link and
+/// addresses, and the servers its leases name, which a renewal can change on
+/// their own.
+#[derive(Copy, Clone, Debug, PartialEq)]
+struct PublishedState {
+    record: NetInterfaceStateRecord,
+    leased: LeasedServers,
+}
 
 /// What one [`Netstack::service_interface`] pump produced.
 ///
@@ -447,12 +456,11 @@ pub struct Netstack {
     /// carries the epoch of its last change and a reader holding an older one
     /// knows it missed at least one edge, however many.
     link_epoch: u64,
-    /// Every interface's link and addresses as last published, the scratch
-    /// the next candidate is built into, and how many times it has changed:
-    /// what the network notice announces. Compared rather than tracked, like
-    /// the links.
-    published_state: Vec<NetInterfaceStateRecord>,
-    state_scratch: Vec<NetInterfaceStateRecord>,
+    /// Every interface's state as last published, the scratch the next
+    /// candidate is built into, and how many times it has changed: what the
+    /// network notice announces. Compared rather than tracked, like the links.
+    published_state: Vec<PublishedState>,
+    state_scratch: Vec<PublishedState>,
     state_changes: u64,
     /// Every multicast group a socket holds, with how many socket
     /// memberships hold it. The one count: every interface's engine holds
@@ -1464,11 +1472,11 @@ impl Netstack {
             .collect()
     }
 
-    /// Publish every interface's link and addresses, answering whether they
-    /// moved since the last publication; [`Self::state_changes`] counts each
-    /// move. An unchanged table costs one pass and no allocation, and a
-    /// publication that cannot allocate leaves the last one standing, so the
-    /// next call makes it again.
+    /// Publish every interface's link and addresses and the servers its
+    /// leases name, answering whether any moved since the last publication;
+    /// [`Self::state_changes`] counts each move. An unchanged table costs one
+    /// pass and no allocation, and a publication that cannot allocate leaves
+    /// the last one standing, so the next call makes it again.
     pub fn publish_state(&mut self) -> bool {
         self.state_scratch.clear();
         if self
@@ -1479,7 +1487,10 @@ impl Netstack {
             return false;
         }
         self.state_scratch
-            .extend(self.interfaces.iter().map(Interface::state_record));
+            .extend(self.interfaces.iter().map(|iface| PublishedState {
+                record: iface.state_record(),
+                leased: iface.stack.leased_servers(),
+            }));
         if self.state_scratch == self.published_state {
             return false;
         }
@@ -1512,7 +1523,7 @@ impl Netstack {
     /// serves — to the system-information `net_resolver_servers` query and
     /// to a userland resolver client alike, so the two can never disagree.
     /// The DHCP part is derived on demand from each interface's *current*
-    /// lease(s) (`Stack::dhcp_dns_servers`), so it tracks acquisition and
+    /// lease(s) (`Stack::leased_servers`), so it tracks acquisition and
     /// withdrawal exactly and needs no stored copy to drift; the static
     /// part is the last `network.conf` DNS list the device manager
     /// delivered. Static servers rank first as the admin's explicit choice.
@@ -1530,7 +1541,7 @@ impl Netstack {
             for record in &iface.static_dns {
                 push(*record);
             }
-            for server in iface.stack.dhcp_dns_servers() {
+            for server in iface.stack.leased_servers().dns() {
                 push(server_addr_of(server));
             }
         }
@@ -1554,7 +1565,7 @@ impl Netstack {
     pub fn time_servers(&self) -> Vec<NetServerAddr> {
         let mut out: Vec<NetServerAddr> = Vec::new();
         for iface in &self.interfaces {
-            for server in iface.stack.dhcp_ntp_servers() {
+            for server in iface.stack.leased_servers().ntp() {
                 let record = server_addr_of(server);
                 if out.len() < MAX_TIME_SERVERS && !out.contains(&record) {
                     out.push(record);

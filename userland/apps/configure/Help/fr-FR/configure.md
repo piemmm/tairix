@@ -93,6 +93,12 @@ travail concerné — cela ne change jamais un résultat.
   représente quelques kilo-octets au repos et des mégaoctets une fois
   les tampons pleins : le budget porte beaucoup de connexions calmes ou
   moins de connexions actives, selon la charge réelle.
+- `smb.dialect.floor` — `3.0`, `3.0.2` ou `3.1.1` : la version de SMB la
+  plus ancienne avec laquelle un partage réseau est atteint. `3.0` (par
+  défaut) atteint tout serveur que ce système peut atteindre ; un plancher
+  plus élevé refuse un serveur qui ne le parle pas, y compris quand une
+  connexion perdue est rétablie. Toute connexion est chiffrée, quel que
+  soit le choix.
 - `time.servers` — `none` ou une liste de serveurs de temps réseau
   séparés par des virgules, chacun un nom d'hôte ou une adresse. `none`
   (par défaut) ne nomme aucun serveur à vous : l'horloge est alors réglée

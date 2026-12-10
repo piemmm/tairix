@@ -34,6 +34,14 @@ decided by the kernel against the real caller.
 - **Address** — the unicast address shown when the host was chosen, or none
   for the service to resolve the name. An IPv6 link-local address carries the
   interface it was found on; a port is never zero.
+- **Source** — a share as a command line names it and the mount table shows
+  it, `ShareSource` over a `ShareHost`: `//host/share`, one trailing `/`
+  allowed. `parse` reads it — a name, which holds no colon or bracket; an
+  IPv4 address; or an IPv6 one bracketed, with its link when it is
+  link-local (`//[fe80::1%eth0]/share`), and only then — and `Display`
+  spells it back in the one form every spelling of it reads as: a name as
+  written, an address canonical. So the table shows what `mount` and
+  `unmount` take back. `SHARE_SOURCE_MAX` bounds the spelling.
 - **Pin** — the server GUID a `NEGOTIATE` answered with and the address it was
   reached at. A remembered credential is offered only with the pin it was
   remembered under; the service checks what the connection reports against it
@@ -41,8 +49,10 @@ decided by the kernel against the real caller.
   carrying what it reported instead. The pin catches a different host
   answering, not an impostor, which can repeat both an unauthenticated GUID
   and an address; only Kerberos proves the server (`plans/SMB.md`).
-- **Floor** — the oldest dialect accepted: 3.0, 3.0.2 or 3.1.1. Nothing lowers
-  it below 3.0.
+- **Floor** — the oldest dialect accepted: 3.0, 3.0.2 or 3.1.1
+  (`DialectFloor`, spelled as `system.conf` and `mount`'s `vers=` write it).
+  The service holds every connection to the machine's `smb.dialect.floor` as
+  well, whichever is higher. Nothing lowers it below 3.0.
 - **Credentials** — an NTLMv2 user (never empty), domain (empty for the
   server's own accounts), and password, each at most 256 bytes. The password
   is a `Secret`, which no `Debug` shows. Kerberos credentials join the request

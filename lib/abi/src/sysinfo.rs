@@ -598,6 +598,11 @@ impl SysinfoQueryId {
     /// it is *not* is writable from here — changing it is a re-authenticated
     /// run of the tool that owns the store, and this query adds no path to
     /// one.
+    ///
+    /// Refused [`Errno::NotImplemented`] while the volume holding the
+    /// administrator's layer is not served yet, as before the root is
+    /// unlocked: a store that may exist cannot be answered as one that does
+    /// not.
     pub const SYSTEM_CONFIG: Self = Self(41);
 
     /// List the group directory: every group's gid and name, one
@@ -3076,7 +3081,10 @@ pub enum MountAvailability {
     /// transient, live-device state — distinct from the `Unavailable*`
     /// vanish states — that resolves to [`Available`](Self::Available) on
     /// recovery or, if the device never comes back, to a vanish state via
-    /// the surprise-removal path.
+    /// the surprise-removal path. A network volume whose connection dropped
+    /// reads so while its server makes the connection again within its grace
+    /// window, its calls waiting for it; past the window it is
+    /// [`Unreachable`](Self::Unreachable).
     Recovering = 5,
     /// The volume was re-inserted and its content proved unmutated, but its
     /// device could not prove the medium the one its held writes were made
@@ -3085,6 +3093,11 @@ pub enum MountAvailability {
     /// whether to write them to it or discard them
     /// (`docs/src/filesystem/drives.md` §8). They are never written unasked.
     ReplayUnconfirmed = 6,
+    /// A network volume's server cannot be reached and its grace window has
+    /// passed: every operation fails at once while the server is still
+    /// sought, and the volume serves again once it is reached. It stays
+    /// attached, its owner's to detach.
+    Unreachable = 7,
 }
 
 /// What a volume's uncommitted writes have to do with a plain detach it was
@@ -3116,7 +3129,7 @@ impl MountAvailability {
             Self::RecoveryConflict | Self::ReplayUnconfirmed => {
                 Some((Errno::NotEmpty, Retention::Held))
             }
-            Self::Available | Self::Degraded | Self::Recovering => None,
+            Self::Available | Self::Degraded | Self::Recovering | Self::Unreachable => None,
         }
     }
 
@@ -3135,6 +3148,7 @@ impl MountAvailability {
             4 => Ok(Self::Degraded),
             5 => Ok(Self::Recovering),
             6 => Ok(Self::ReplayUnconfirmed),
+            7 => Ok(Self::Unreachable),
             _ => Err(Errno::OutOfRange),
         }
     }
@@ -3187,11 +3201,12 @@ impl MountAvailability {
     /// ordered by: the higher the rank, the less the volume can be relied on.
     /// The order is available → serving-but-unwell → riding-out-a-blip →
     /// serving-read-only-awaiting-an-answer → serving-read-only-in-conflict →
-    /// vanished-with-writes-held → vanished:
+    /// unreachable-but-sought → vanished-with-writes-held → vanished:
     /// [`Available`](Self::Available) < [`Degraded`](Self::Degraded) <
     /// [`Recovering`](Self::Recovering) <
     /// [`ReplayUnconfirmed`](Self::ReplayUnconfirmed) <
     /// [`RecoveryConflict`](Self::RecoveryConflict) <
+    /// [`Unreachable`](Self::Unreachable) <
     /// [`UnavailableDirty`](Self::UnavailableDirty) <
     /// [`UnavailableLost`](Self::UnavailableLost).
     ///
@@ -3200,8 +3215,9 @@ impl MountAvailability {
     /// serves reads outranks one that fails every operation closed, so the two
     /// read-only mounts whose retained write set is still held sit below the
     /// vanish states — the one an answer resolves below the one only a force
-    /// does — and `UnavailableLost`, the one state that admits data is gone,
-    /// is last.
+    /// does — an unreachable volume, which fails every operation but comes
+    /// back by itself once its server answers, below the vanish states, and
+    /// `UnavailableLost`, the one state that admits data is gone, last.
     ///
     /// This is the single, explicit definition of "which availability wins"
     /// when a stack of storage layers each report their own
@@ -3218,8 +3234,9 @@ impl MountAvailability {
             Self::Recovering => 2,
             Self::ReplayUnconfirmed => 3,
             Self::RecoveryConflict => 4,
-            Self::UnavailableDirty => 5,
-            Self::UnavailableLost => 6,
+            Self::Unreachable => 5,
+            Self::UnavailableDirty => 6,
+            Self::UnavailableLost => 7,
         }
     }
 
@@ -3262,7 +3279,9 @@ impl MountAvailability {
     /// are owned by the D4 surprise-removal path (`plans/DEVICES.md`), which
     /// logs its own events, and letting them produce a health event here
     /// would double-count a removal or fabricate a "recovery" for a
-    /// re-inserted disk that the re-insert path already reports.
+    /// re-inserted disk that the re-insert path already reports. So does one
+    /// into or out of [`Unreachable`](Self::Unreachable): a network volume's
+    /// connection is its server's to audit.
     #[must_use]
     pub const fn health_transition(prev: Self, next: Self) -> Option<BlkHealthTransition> {
         match (prev, next) {
@@ -3282,7 +3301,7 @@ impl MountAvailability {
     /// The three-band [`VolumeHealth`] this state falls in: the summary a
     /// surface badges a volume with.
     ///
-    /// [`severity`](Self::severity) ranks all seven states so a stack can
+    /// [`severity`](Self::severity) ranks all eight states so a stack can
     /// fold them; this bands the ranking into the three answers a reader acts
     /// on — nothing to do, watch it, it is not serving. One definition, so a
     /// volume cannot read healthy on one surface and at-risk on another.
@@ -3291,9 +3310,10 @@ impl MountAvailability {
         match self {
             Self::Available => VolumeHealth::Healthy,
             Self::Degraded | Self::Recovering | Self::ReplayUnconfirmed => VolumeHealth::Degraded,
-            Self::UnavailableDirty | Self::UnavailableLost | Self::RecoveryConflict => {
-                VolumeHealth::Failing
-            }
+            Self::UnavailableDirty
+            | Self::UnavailableLost
+            | Self::RecoveryConflict
+            | Self::Unreachable => VolumeHealth::Failing,
         }
     }
 }
@@ -3306,7 +3326,7 @@ impl MountAvailability {
 /// process, and borrowing a type whose other states can never arise here
 /// would leave unreachable cases for a reader to puzzle over.
 ///
-/// Derived, never transmitted: the wire carries the seven-state
+/// Derived, never transmitted: the wire carries the eight-state
 /// [`MountAvailability`], and every surface bands it the same way through
 /// [`MountAvailability::health`].
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
@@ -3317,7 +3337,8 @@ pub enum VolumeHealth {
     /// The volume is serving, but degraded, recovering, or read-only until
     /// the user answers for the writes it holds.
     Degraded,
-    /// The volume is unavailable: dirty, lost, or in recovery conflict.
+    /// The volume is unavailable: dirty, lost, in recovery conflict, or its
+    /// server out of reach.
     Failing,
 }
 
@@ -7782,10 +7803,11 @@ mod tests {
     fn a_plain_detach_is_refused_only_for_held_or_lost_writes() {
         use MountAvailability::{
             Available, Degraded, Recovering, RecoveryConflict, ReplayUnconfirmed, UnavailableDirty,
-            UnavailableLost,
+            UnavailableLost, Unreachable,
         };
         for (state, refusal) in [
             (Available, None),
+            (Unreachable, None),
             (ReplayUnconfirmed, Some((Errno::NotEmpty, Retention::Held))),
             (
                 UnavailableDirty,
@@ -9748,20 +9770,24 @@ mod tests {
         );
     }
 
+    /// Every availability, from available to gone.
+    const AVAILABILITY_RANKED: [MountAvailability; 8] = [
+        MountAvailability::Available,
+        MountAvailability::Degraded,
+        MountAvailability::Recovering,
+        MountAvailability::ReplayUnconfirmed,
+        MountAvailability::RecoveryConflict,
+        MountAvailability::Unreachable,
+        MountAvailability::UnavailableDirty,
+        MountAvailability::UnavailableLost,
+    ];
+
     #[test]
     fn mount_availability_round_trips_and_rejects_unknown() {
-        for state in [
-            MountAvailability::Available,
-            MountAvailability::UnavailableDirty,
-            MountAvailability::UnavailableLost,
-            MountAvailability::RecoveryConflict,
-            MountAvailability::Degraded,
-            MountAvailability::Recovering,
-            MountAvailability::ReplayUnconfirmed,
-        ] {
+        for state in AVAILABILITY_RANKED {
             assert_eq!(MountAvailability::from_u8(state.as_u8()), Ok(state));
         }
-        assert_eq!(MountAvailability::from_u8(7), Err(Errno::OutOfRange));
+        assert_eq!(MountAvailability::from_u8(8), Err(Errno::OutOfRange));
     }
 
     #[test]
@@ -9803,18 +9829,9 @@ mod tests {
 
     #[test]
     fn availability_ranks_from_available_to_gone_and_folds_to_the_worst() {
-        const ORDER: [MountAvailability; 7] = [
-            MountAvailability::Available,
-            MountAvailability::Degraded,
-            MountAvailability::Recovering,
-            MountAvailability::ReplayUnconfirmed,
-            MountAvailability::RecoveryConflict,
-            MountAvailability::UnavailableDirty,
-            MountAvailability::UnavailableLost,
-        ];
         // The rank is total and strictly increasing along the documented
         // order, and deliberately not the wire byte.
-        for (rank, state) in ORDER.iter().enumerate() {
+        for (rank, state) in AVAILABILITY_RANKED.iter().enumerate() {
             assert_eq!(usize::from(state.severity()), rank);
         }
         assert_ne!(
@@ -9825,9 +9842,9 @@ mod tests {
         // A fold over a stack of layers takes the worst answer anywhere in it,
         // and is commutative and idempotent, so the stack may be walked in any
         // order.
-        for a in ORDER {
+        for a in AVAILABILITY_RANKED {
             assert_eq!(a.worse_of(a), a);
-            for b in ORDER {
+            for b in AVAILABILITY_RANKED {
                 assert_eq!(a.worse_of(b), b.worse_of(a));
                 let worse = a.worse_of(b);
                 assert!(worse == a || worse == b);
@@ -9847,15 +9864,6 @@ mod tests {
 
     #[test]
     fn health_bands_the_availability_ranking_monotonically() {
-        const ORDER: [MountAvailability; 7] = [
-            MountAvailability::Available,
-            MountAvailability::Degraded,
-            MountAvailability::Recovering,
-            MountAvailability::ReplayUnconfirmed,
-            MountAvailability::RecoveryConflict,
-            MountAvailability::UnavailableDirty,
-            MountAvailability::UnavailableLost,
-        ];
         assert_eq!(MountAvailability::Available.health(), VolumeHealth::Healthy);
         for state in [
             MountAvailability::Degraded,
@@ -9866,6 +9874,7 @@ mod tests {
         }
         for state in [
             MountAvailability::RecoveryConflict,
+            MountAvailability::Unreachable,
             MountAvailability::UnavailableDirty,
             MountAvailability::UnavailableLost,
         ] {
@@ -9874,8 +9883,8 @@ mod tests {
         // Banding never reorders the ranking, so folding availabilities with
         // `worse_of` and banding the result agrees with banding each and
         // taking the worst band.
-        for a in ORDER {
-            for b in ORDER {
+        for a in AVAILABILITY_RANKED {
+            for b in AVAILABILITY_RANKED {
                 assert!(a.severity() > b.severity() || a.health() <= b.health());
                 assert_eq!(a.worse_of(b).health(), a.health().max(b.health()));
             }
@@ -9922,16 +9931,19 @@ mod tests {
     fn health_transition_ignores_the_surprise_removal_vanish_states() {
         use MountAvailability::{
             Available, Degraded, Recovering, RecoveryConflict, ReplayUnconfirmed, UnavailableDirty,
-            UnavailableLost,
+            UnavailableLost, Unreachable,
         };
         // Every transition touching a vanish state carries no health edge:
         // the D4 surprise-removal path owns those, so a removal is never
-        // double-counted and a re-insert never fabricates a recovery here.
+        // double-counted and a re-insert never fabricates a recovery here;
+        // nor does an unreachable network volume, whose server audits its
+        // own connection.
         let vanish = [
             UnavailableDirty,
             UnavailableLost,
             RecoveryConflict,
             ReplayUnconfirmed,
+            Unreachable,
         ];
         let live = [Available, Degraded, Recovering];
         for &v in &vanish {
@@ -10277,7 +10289,7 @@ mod tests {
         assert_eq!(MountRecord::from_bytes(&bytes), Err(Errno::OutOfRange));
         // An availability byte naming no known state, past the last.
         let mut bytes = rec.to_le_bytes();
-        bytes[7] = MountAvailability::ReplayUnconfirmed.as_u8() + 1;
+        bytes[7] = MountAvailability::Unreachable.as_u8() + 1;
         assert_eq!(MountRecord::from_bytes(&bytes), Err(Errno::OutOfRange));
         // A length byte beyond its buffer.
         let mut bytes = rec.to_le_bytes();

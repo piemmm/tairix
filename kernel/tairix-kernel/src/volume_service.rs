@@ -141,21 +141,22 @@ use tairix_abi::fs::{Access as Wanted, STORAGE_CATALOG};
 use tairix_abi::fsserve::{is_served_endpoint, ServeOffer};
 use tairix_abi::hwtree::HwDeviceClass;
 use tairix_abi::imageattach::ImageAttach;
-use tairix_abi::netattach::{AttachReply, FsserveCtl, NetworkAttach, NetworkOffer, OfferId};
+use tairix_abi::netattach::{FsserveCtl, NetworkAttach, NetworkAttachReply, NetworkOffer, OfferId};
 use tairix_abi::sysinfo::{
     MountAvailability, RemovedWrites, VolumeClass, VolumeRemovalRecord, VOLUME_REMOVALS_KEPT,
 };
 use tairix_abi::volume::{
     DetachMode, FormatName, ReplayAnswer, VolumeAttachRequest, VolumeCtl, VolumeDetachRequest,
-    VolumeFsType, VolumeInfo, VolumeReplayRequest, VOLUME_TWINS_MAX,
+    VolumeFsType, VolumeInfo, VolumeReplayRequest, VOLUME_NAME_MAX, VOLUME_TWINS_MAX,
 };
 use tairix_abi::{
-    CapabilityId, DriverError, DriverHandle, Errno, HwMatchKey, HwNode, HwResource, SeekRegion,
+    CapabilityId, DriverError, DriverHandle, Errno, HwMatchKey, HwNode, HwResource, ProcId,
+    SeekRegion,
 };
 use tairix_bytedev::ByteDevice;
-use tairix_fsprobe::name::VolumeName;
+use tairix_fsprobe::name::{candidates, NameBase, VolumeName};
 use tairix_fsprobe::{twin_identity, Evidence, ProbedVolume, Recognised};
-use tairix_inline::RingBuf;
+use tairix_inline::{ArrayString, RingBuf};
 use tairix_kernel_core::callreg::EndpointVanishObserver;
 use tairix_kernel_core::devres::installed_shared_mem_facility;
 use tairix_kernel_core::fs::blkclient::BlkClient;
@@ -163,13 +164,14 @@ use tairix_kernel_core::fs::blkmeter::VolumeIoSource;
 use tairix_kernel_core::fs::served::ServedFs;
 use tairix_kernel_core::fs::{
     AnswerSink, At, ChunkSink, ChunkSource, FinalLink, ImageSource, JournaledBlock, OfferingServer,
-    Principal, RetainedWrites, ServeChannel, Start, Titling, VolumeNames, VolumeNodes,
+    Principal, RegisterError, RetainedWrites, ServeChannel, Start, Titling, VolumeNames,
+    VolumeNodes,
 };
 use tairix_kernel_core::fswatch::{ClaimRef, WatchRegistry};
 use tairix_kernel_core::sharedreg::kernel_hold;
 use tairix_kernel_core::{
     Attachment, BindsWithin, DriverLock, FilesystemService, Metadata, Mode, Path, SleepLock, Vfs,
-    VfsError, VolumePublishError, VolumeService,
+    VfsError, VolumeService,
 };
 use tairix_kernel_ipc::EndpointId;
 use tairix_kernel_sec::{GroupId, UserId};
@@ -1673,10 +1675,8 @@ impl RuntimeVolumeService {
         let attachment = Attachment::new(target.handle, device.medium, mount_flags(read_only));
         let template = mount_template(target.fstype);
         let path = held_path(&target.path)?;
-        let register = |driver, watch| {
-            register_with_health(target, offer.format, device, driver, watch)
-                .map_err(|()| ("handle_in_use", Errno::Busy))
-        };
+        let register =
+            |driver, watch| register_with_health(target, offer.format, device, driver, watch);
         if target.mounted_as.is_some() {
             // The posture goes first, under the stand-in's lock while it still
             // answers the mount: no operation reaches the live driver under the
@@ -1697,29 +1697,8 @@ impl RuntimeVolumeService {
                     .mounts_write()
                     .detach(target.handle, BindsWithin::Withdraw);
             };
-            // Published before the driver is reachable, so a refusal has no
-            // operation to turn away: one would wait on a driver that is
-            // inside this very call.
-            publish_volume_identity(
-                target.id,
-                &["Storage", &target.name],
-                &target.name,
-                wiring.audit,
-            )
-            .map_err(|err| {
-                unmount();
-                (
-                    "identity_unpublishable",
-                    match err {
-                        VolumePublishError::NilIdentity => Errno::OutOfRange,
-                        VolumePublishError::AlreadyPublished => Errno::Busy,
-                        VolumePublishError::OutOfMemory => Errno::OutOfMemory,
-                    },
-                )
-            })?;
-            register(driver, watch).inspect_err(|_| {
-                unmount();
-                let _ = VOLUME_FOREST.unpublish(&target.id);
+            publish_and_register(target.id, &target.name, wiring.audit, unmount, || {
+                register(driver, watch)
             })?;
         }
         let _ = LATE_FILESYSTEM.set_served_state(target.handle, Some(state));
@@ -2034,6 +2013,75 @@ fn storage_text(name: &str) -> Result<String, (&'static str, Errno)> {
     concatenated(&["/", STORAGE_CATALOG, "/", name]).ok_or(("path_unallocated", Errno::OutOfMemory))
 }
 
+/// The name a volume is shown at in the catalog: the one `asked` for,
+/// exactly, or else the first the naming policy gives `base` and `identity`
+/// that is free.
+#[derive(Clone, Copy)]
+pub(super) struct Naming<'a> {
+    pub(super) asked: Option<&'a str>,
+    pub(super) base: NameBase,
+    pub(super) identity: [u8; 16],
+}
+
+/// Show a volume in the catalog under the name `naming` gives it, `show`
+/// answering whether it took a name, or why it could not try. Each name is
+/// held before it is shown, so a name shown is always one answered.
+///
+/// # Errors
+///
+/// [`NAME_IN_USE`] when the name asked for, or every name the policy gives,
+/// is taken; `show`'s refusals.
+fn show_named(
+    naming: Naming<'_>,
+    mut show: impl FnMut(&str) -> Result<bool, (&'static str, Errno)>,
+) -> Result<ArrayString<VOLUME_NAME_MAX>, (&'static str, Errno)> {
+    let held =
+        |name: &str| ArrayString::try_from(name).map_err(|_| ("name_invalid", Errno::OutOfRange));
+    if let Some(name) = naming.asked {
+        let kept = held(name)?;
+        return if show(name)? {
+            Ok(kept)
+        } else {
+            Err(NAME_IN_USE)
+        };
+    }
+    for candidate in candidates(naming.base, naming.identity) {
+        let name = core::str::from_utf8(candidate.as_bytes())
+            .map_err(|_| ("name_invalid", Errno::OutOfRange))?;
+        let kept = held(name)?;
+        if show(name)? {
+            return Ok(kept);
+        }
+    }
+    Err(NAME_IN_USE)
+}
+
+/// Publish `id` as the volume the catalog shows as `name`, then `register`
+/// its driver. Published before the driver is reachable, so a refusal has no
+/// operation to turn away; either refusal takes the catalog entry down with
+/// `unmount`, and a refused registration the publication with it.
+///
+/// # Errors
+///
+/// `identity_unpublishable` with the publication's errno; `register`'s
+/// refusal.
+fn publish_and_register(
+    id: [u8; 16],
+    name: &str,
+    audit: &'static (dyn Sink + Sync),
+    unmount: impl Fn(),
+    register: impl FnOnce() -> Result<(), (&'static str, Errno)>,
+) -> Result<(), (&'static str, Errno)> {
+    publish_volume_identity(id, &["Storage", name], name, audit).map_err(|err| {
+        unmount();
+        ("identity_unpublishable", err.errno())
+    })?;
+    register().inspect_err(|_| {
+        unmount();
+        let _ = VOLUME_FOREST.unpublish(&id);
+    })
+}
+
 /// Where the catalog shows a volume named `name`.
 fn storage_path(name: &str) -> Result<Path, (&'static str, Errno)> {
     Path::parse(&storage_text(name)?).map_err(|err| match err {
@@ -2113,16 +2161,16 @@ fn reattach(
 /// volume, and attach the live block-health overlay of its `device` the mount
 /// snapshot reads (`plans/FIX-IO.md` IO2/IO3): the one place a served volume
 /// is registered, so the wiring cannot diverge between a first serve and a
-/// later one. Returns `Err(())` when the handle is already registered (fail
-/// closed — the caller unwinds); the `set_io_source` cannot miss, the handle
-/// having just been registered by the one operation that holds it.
+/// later one. A refused registration answers its cause and errno (fail closed
+/// — the caller unwinds); the `set_io_source` cannot miss, the handle having
+/// just been registered by the one operation that holds it.
 fn register_with_health(
     target: &ServeTarget,
     format: FormatName,
     device: &SharedDevice,
     driver: Box<dyn KernelFs>,
     watch: Option<ClaimRef>,
-) -> Result<(), ()> {
+) -> Result<(), (&'static str, Errno)> {
     let names = VolumeNames {
         source: &target.name,
         fstype: format.as_str(),
@@ -2131,7 +2179,7 @@ fn register_with_health(
     };
     LATE_FILESYSTEM
         .register_served(target.handle, driver, names, watch, None, target.class)
-        .map_err(|_| ())?;
+        .map_err(RegisterError::refusal)?;
     let _ = LATE_FILESYSTEM.set_io_source(target.handle, device.health.clone());
     Ok(())
 }
@@ -2811,14 +2859,15 @@ impl VolumeService for RuntimeVolumeService {
     fn attach_offered(
         &self,
         caller: &Principal<'_>,
+        process: ProcId,
         offer: OfferId,
         attach: &NetworkAttach<'_>,
-    ) -> Result<AttachReply, Errno> {
+    ) -> Result<NetworkAttachReply, Errno> {
         let wiring = self.wiring()?;
         self.with_held_on(wiring, |held| {
             self.network.attach(
                 wiring,
-                caller,
+                network::Attacher { caller, process },
                 offer,
                 attach,
                 &|name| self.name_reserved(name),

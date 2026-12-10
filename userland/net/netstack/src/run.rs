@@ -425,7 +425,7 @@ mod program {
         // where a member's link-down/up is discovered live. Handle the
         // change after the pump releases its borrow of `channel`, so the
         // failover announcement can go out the *other* member's channel.
-        let link_change = pump_channel(stack, sockets, channel, secret, now(), hint);
+        let link_change = pump_channel(stack, sockets, channel, secret, hint);
         if let Some((iface, link)) = link_change {
             handle_link_change(stack, sockets, channels, secret, iface, link, now());
         }
@@ -1179,14 +1179,7 @@ mod program {
             // borrowed here); `facts.link` is untouched until handled, so it
             // is re-observed then, never lost. The queued frames themselves
             // are what make this pump doorbell, so it needs no hint.
-            let _ = pump_channel(
-                stack,
-                sockets,
-                channel,
-                secret,
-                now(),
-                ServiceHint::default(),
-            );
+            let _ = pump_channel(stack, sockets, channel, secret, ServiceHint::default());
         }
     }
 
@@ -1218,7 +1211,6 @@ mod program {
         sockets: &mut SocketService,
         channel: &mut Channel,
         secret: &CryptoCookieSecret,
-        now: Duration64,
         hint: ServiceHint,
     ) -> Option<([u8; IF_NAME_LEN], LinkState)> {
         let mut link_change = None;
@@ -1226,12 +1218,15 @@ mod program {
         // only: a later round has already released any masked source and
         // observed the link the first doorbell reported.
         let mut hint = hint;
+        let mut at = now();
         for _ in 0..PUMP_ROUNDS {
-            let Ok(outcome) =
-                stack.service_interface(channel.iface, &mut channel.client, now, hint)
+            let Ok(outcome) = stack.service_interface(channel.iface, &mut channel.client, at, hint)
             else {
                 return link_change;
             };
+            // Read once the round holds its frames, so no frame is stamped
+            // before it arrived.
+            at = now();
             hint = ServiceHint::default();
             if let Some(link) = outcome.link_change {
                 link_change = Some((channel.iface, link));
@@ -1276,7 +1271,7 @@ mod program {
                     StackEvent::UdpDatagram { .. }
                     | StackEvent::EchoReply { .. }
                     | StackEvent::EchoError { .. } => {
-                        let deliveries = sockets.deliver(event, outcome.interface);
+                        let deliveries = sockets.deliver(event, outcome.interface, at);
                         emit_deliveries(sockets, &deliveries);
                     }
                     StackEvent::TcpSegment {
@@ -1292,7 +1287,7 @@ mod program {
                             *destination,
                             *ecn,
                             segment,
-                            now,
+                            at,
                             secret,
                         );
                         if io.cookies_engaged {
@@ -1353,7 +1348,7 @@ mod program {
             // A timer- or admin-driven pump was not woken by a notify, so
             // it knows nothing the driver has not already reported.
             if let Some(change) =
-                pump_channel(stack, sockets, channel, secret, now, ServiceHint::default())
+                pump_channel(stack, sockets, channel, secret, ServiceHint::default())
             {
                 link_changes.push(change);
             }

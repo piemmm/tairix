@@ -89,15 +89,42 @@ pub fn user_name(
     transport: &dyn Transport,
     uid: u32,
 ) -> Result<Option<alloc::string::String>, ListError> {
-    let mut name = None;
-    for_each_user(transport, |record| {
-        if record.uid != uid {
-            return Ok(WalkStep::Continue);
-        }
-        name = Some(crate::list::field_lossy(record.name_bytes()));
-        Ok(WalkStep::Stop)
-    })?;
-    Ok(name)
+    first_user(transport, |record| {
+        (record.uid == uid).then(|| crate::list::field_lossy(record.name_bytes()))
+    })
+}
+
+/// The record the account directory lists under `name`, or `None` when it
+/// lists none.
+///
+/// The one definition of "which account does this name mean?" a tool naming
+/// an owner resolves it by. The walk ends at the first record of the name, so
+/// a name listed twice keeps its first entry, whatever order the service
+/// answers in; a failure is reported, never taken for an absent name.
+///
+/// # Errors
+///
+/// [`ListError`] when the transport failed or a reply did not decode.
+pub fn user_named(
+    transport: &dyn Transport,
+    name: &str,
+) -> Result<Option<UserDirectoryRecord>, ListError> {
+    first_user(transport, |record| {
+        (record.name_bytes() == name.as_bytes()).then_some(*record)
+    })
+}
+
+/// What `pick` takes from the first account record it takes anything from,
+/// the walk ending there.
+///
+/// # Errors
+///
+/// [`ListError`] when the transport failed or a reply did not decode.
+pub fn first_user<T>(
+    transport: &dyn Transport,
+    pick: impl FnMut(&UserDirectoryRecord) -> Option<T>,
+) -> Result<Option<T>, ListError> {
+    first_picked(|sink| for_each_user(transport, sink), pick)
 }
 
 /// Collect the whole account directory into an owned `(uid, name)` list,
@@ -156,6 +183,52 @@ pub fn for_each_group(
     )
 }
 
+/// The record the group directory lists under `name`, or `None` when it lists
+/// none: the group form of [`user_named`], on the same terms.
+///
+/// # Errors
+///
+/// [`ListError`] when the transport failed or a reply did not decode.
+pub fn group_named(
+    transport: &dyn Transport,
+    name: &str,
+) -> Result<Option<GroupDirectoryRecord>, ListError> {
+    first_group(transport, |record| {
+        (record.name_bytes() == name.as_bytes()).then_some(*record)
+    })
+}
+
+/// What `pick` takes from the first group record it takes anything from: the
+/// group form of [`first_user`].
+///
+/// # Errors
+///
+/// [`ListError`] when the transport failed or a reply did not decode.
+pub fn first_group<T>(
+    transport: &dyn Transport,
+    pick: impl FnMut(&GroupDirectoryRecord) -> Option<T>,
+) -> Result<Option<T>, ListError> {
+    first_picked(|sink| for_each_group(transport, sink), pick)
+}
+
+/// What `pick` takes from the first record `walk` delivers that it takes
+/// anything from, the walk stopped there.
+fn first_picked<R, T>(
+    walk: impl FnOnce(&mut dyn FnMut(&R) -> Result<WalkStep, Errno>) -> Result<(), ListError>,
+    mut pick: impl FnMut(&R) -> Option<T>,
+) -> Result<Option<T>, ListError> {
+    let mut found = None;
+    walk(&mut |record| {
+        found = pick(record);
+        Ok(if found.is_some() {
+            WalkStep::Stop
+        } else {
+            WalkStep::Continue
+        })
+    })?;
+    Ok(found)
+}
+
 /// Collect the whole group directory into an owned `(gid, name)` list,
 /// decoding each name lossily for display.
 ///
@@ -206,8 +279,9 @@ pub fn self_account(transport: &dyn Transport) -> Result<Option<SelfAccountRecor
 #[cfg(test)]
 mod tests {
     use super::{
-        for_each_group, for_each_user, group_names, self_account, user_name, user_names, WalkStep,
-        GROUP_DIRECTORY_PAGE, USER_DIRECTORY_PAGE,
+        first_group, first_user, for_each_group, for_each_user, group_named, group_names,
+        self_account, user_name, user_named, user_names, WalkStep, GROUP_DIRECTORY_PAGE,
+        USER_DIRECTORY_PAGE,
     };
     use crate::list::ListError;
     use crate::request::CallError;
@@ -388,6 +462,60 @@ mod tests {
             self_account(&Truncating),
             Err(CallError::Service(Errno::BadMagic))
         );
+    }
+
+    #[test]
+    fn a_name_means_the_first_record_listed_under_it() {
+        let fixture = users(&[record(7, b"ada"), record(8, b"ada"), record(9, b"bob")]);
+        assert_eq!(
+            user_named(&fixture, "ada").expect("ok").map(|r| r.uid),
+            Some(7)
+        );
+        assert_eq!(
+            user_named(&fixture, "bob").expect("ok").map(|r| r.uid),
+            Some(9)
+        );
+        assert_eq!(
+            user_named(&fixture, "ad").expect("ok"),
+            None,
+            "never a prefix"
+        );
+        assert_eq!(
+            user_named(&Failing, "ada"),
+            Err(ListError::Call(CallError::Service(Errno::NotFound))),
+            "a failure is never an absent name"
+        );
+        let fixture = groups(&[group(100, b"storage"), group(101, b"storage")]);
+        assert_eq!(
+            group_named(&fixture, "storage").expect("ok").map(|r| r.gid),
+            Some(100)
+        );
+        assert_eq!(group_named(&fixture, "audio").expect("ok"), None);
+        assert!(group_named(&Failing, "storage").is_err());
+    }
+
+    #[test]
+    fn a_pick_ends_the_walk_at_the_first_record_it_takes() {
+        let mut records = Vec::new();
+        for uid in 0..=u32::from(USER_DIRECTORY_PAGE) {
+            records.push(record(uid, b"u"));
+        }
+        let fixture = users(&records);
+        assert_eq!(
+            first_user(&fixture, |record| (record.uid == 3).then_some(record.uid)),
+            Ok(Some(3))
+        );
+        assert_eq!(
+            fixture.seen.borrow().len(),
+            1,
+            "the walk stops in the first page"
+        );
+        let fixture = groups(&[group(0, b"system"), group(100, b"storage")]);
+        assert_eq!(
+            first_group(&fixture, |record| (record.gid > 0).then_some(record.gid)),
+            Ok(Some(100))
+        );
+        assert_eq!(first_group(&fixture, |_| None::<u32>), Ok(None));
     }
 
     #[test]

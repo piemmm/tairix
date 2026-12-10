@@ -45,6 +45,9 @@ l'ordinamento), e `--time-style` — o `--full-time` — ne fissa il
 formato. La colonna del numero di collegamenti riporta quante voci di
 directory nominano il file, così come lo registra il file system stesso;
 un formato che non tiene il conteggio risponde `1`.
+Un `+` dopo i bit dei permessi indica un file il cui accesso è deciso
+anche da una lista di controllo degli accessi: i bit da soli non dicono
+chi può raggiungerlo.
 
 Un collegamento simbolico appare con la lettera di tipo `l` e, nel formato
 lungo, come `name -> target` — la destinazione esattamente come è

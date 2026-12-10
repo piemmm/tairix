@@ -38,11 +38,10 @@ use crate::Errno;
 /// [`crate::window_ipc::WINDOW_ENDPOINT`]'s convention). Like the window
 /// and Switchboard tray-summary rendezvous it is **seat-scoped**
 /// ([`crate::ipc::is_reserved_endpoint`],
-/// [`crate::ipc::is_seat_scoped_endpoint`]): the kernel authorises its
-/// bind either by `CAP_IPC_BIND_PRIVILEGED` or by
-/// the caller's kernel-attested **live seat lease** — the desktop session
-/// that owns the seat serves the notifications shown on it, and nothing
-/// else may. A squatter claiming the rendezvous first could suppress a
+/// [`crate::ipc::is_seat_scoped_endpoint`]): the kernel binds it only
+/// under the caller's kernel-attested **live seat lease** — the desktop
+/// session that owns the seat serves the notifications shown on it, and
+/// nothing else may. A squatter claiming the rendezvous first could suppress a
 /// service's notifications or feed the desktop fabricated ones, so an
 /// unentitled bind fails closed.
 pub const NOTIFY_ENDPOINT: u64 = 0x4E4F_1001;

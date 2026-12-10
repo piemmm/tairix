@@ -6337,8 +6337,8 @@ static TESTS: &[QemuTest] = &[
     // script asks for `time.network off` with `elevate`, the one way an
     // administrator's shell holds `CAP_SETTINGS_WRITE`, and, on `timed`'s record
     // of network time switched off, for `time.network on`. The settings
-    // service writes each change and the service follows its configuration's
-    // directory, so neither waits for a boot. The guest exits on a clock set
+    // service writes each change and announces it, and the service reads the
+    // configuration again, so neither waits for a boot. The guest exits on a clock set
     // from the peer only once network time was switched off, so a service that
     // ignored either change never earns it. A 420-second budget covers the
     // TS-2 run and the two elevated changes on QEMU TCG.
@@ -8236,7 +8236,8 @@ static TESTS: &[QemuTest] = &[
     // the game's bundle, the desktop's record of its window shown, and then the load of the
     // command the typed line runs only once the game has left cleanly — which
     // it does only once the script presses its title bar's close control,
-    // after the last dump.
+    // after the last dump. Any program exiting nonzero once the game has
+    // loaded fails it there and then.
     //
     // Single CPU and the same 300-second *inactivity* budget its siblings
     // carry: the longest the guest may fall silent, never a runtime deadline.
@@ -8246,7 +8247,7 @@ static TESTS: &[QemuTest] = &[
         target: "aarch64-unknown-none",
         cpus: 1,
         timeout: Duration::from_secs(300),
-        ram_mib: None,
+        ram_mib: Some(tairix_test_board_wire::WINTERSUN_CLIENT_RAM_MIB),
         disk_sectors: None,
         netstack_peer: NetPeerMode::None,
         display: Display::Ramfb,

@@ -66,7 +66,7 @@ use tairix_abi::Errno;
 use tairix_net::addr::IpAddr;
 use tairix_net::dns::{self, DnsError, DnsTransport, LookupType, Name, Resolution, ResolveStatus};
 use tairix_net::mdns::{is_link_local_address, is_link_local_name};
-use tairix_procinfo::{for_each_resolver_server, CallError, ListError, Transport, WalkStep};
+use tairix_procinfo::{for_each_resolver_server, ListError, Transport, WalkStep};
 
 #[cfg(all(feature = "program", target_os = "none"))]
 mod rt;
@@ -188,7 +188,7 @@ pub fn configured_servers(sysinfo: &dyn Transport) -> Result<Vec<IpAddr>, Errno>
         }
         Ok(WalkStep::Continue)
     })
-    .map_err(list_error_to_errno)?;
+    .map_err(ListError::errno)?;
     Ok(servers)
 }
 
@@ -383,16 +383,6 @@ pub fn resolve_host(
 pub fn pointer_name(resolution: &Resolution) -> Option<alloc::string::String> {
     use alloc::string::ToString;
     resolution.pointer().map(ToString::to_string)
-}
-
-/// Collapse the paged-walk [`ListError`] onto the wire-level [`Errno`] the
-/// caller renders — a capability denial keeps its distinguished
-/// [`Errno::PermissionDenied`] spelling rather than being folded away.
-fn list_error_to_errno(error: ListError) -> Errno {
-    match error {
-        ListError::Call(CallError::PermissionDenied) => Errno::PermissionDenied,
-        ListError::Call(CallError::Service(errno)) | ListError::Sink(errno) => errno,
-    }
 }
 
 #[cfg(test)]

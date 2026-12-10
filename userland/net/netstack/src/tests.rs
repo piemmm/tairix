@@ -461,6 +461,217 @@ fn an_interface_renamed_moves_the_count() {
     assert_eq!(stack.state_records(0, 1)[0].name, name("uplink"));
 }
 
+/// A [`Net`] fake that is a DHCPv4 server on [`V4_B`]: it offers [`V4_A`] to
+/// every DISCOVER and acknowledges every REQUEST for it, naming `ntp` as the
+/// time servers, so a test can change what a renewal names. Its answers are
+/// broadcast, and it answers nothing else, ARP included.
+struct DhcpServerNet {
+    ntp: Vec<Ipv4Addr>,
+    scratch: Vec<u8>,
+    /// How many REQUESTs it has acknowledged.
+    acked: core::cell::Cell<usize>,
+}
+
+impl DhcpServerNet {
+    fn naming(ntp: Ipv4Addr) -> Self {
+        Self {
+            ntp: vec![ntp],
+            scratch: vec![0u8; 2048],
+            acked: core::cell::Cell::new(0),
+        }
+    }
+
+    /// The server's answer to `frame`, when it is a client's DISCOVER or
+    /// REQUEST.
+    fn answer(&self, frame: &[u8]) -> Option<Vec<u8>> {
+        use tairix_net::dhcp::{self, opt, MessageType};
+        let eth = tairix_net::eth::EthernetFrame::parse(frame)?;
+        let (header, _, packet) = tairix_net::ipv4::Ipv4Header::parse(eth.payload)?;
+        let pseudo = tairix_net::udp::Pseudo::V4 {
+            source: header.source,
+            destination: header.destination,
+        };
+        let datagram = tairix_net::udp::UdpDatagram::parse(pseudo, packet)?;
+        if (datagram.source_port, datagram.destination_port)
+            != (dhcp::CLIENT_PORT, dhcp::SERVER_PORT)
+        {
+            return None;
+        }
+        let message = datagram.payload;
+        let asked = *dhcp_option(message, opt::MESSAGE_TYPE)?.first()?;
+        let reply = if asked == MessageType::Discover.code() {
+            MessageType::Offer
+        } else if asked == MessageType::Request.code() {
+            self.acked.set(self.acked.get() + 1);
+            MessageType::Ack
+        } else {
+            return None;
+        };
+        let mut reply_message = vec![0u8; dhcp::OPTIONS_OFFSET];
+        reply_message[0] = dhcp::OP_BOOTREPLY;
+        reply_message[1] = dhcp::HTYPE_ETHERNET;
+        reply_message[2] = dhcp::HLEN_ETHERNET;
+        reply_message[dhcp::XID_OFFSET..dhcp::XID_OFFSET + 4]
+            .copy_from_slice(message.get(dhcp::XID_OFFSET..dhcp::XID_OFFSET + 4)?);
+        reply_message[dhcp::YIADDR_OFFSET..dhcp::YIADDR_OFFSET + 4].copy_from_slice(&V4_A.octets());
+        reply_message[dhcp::CHADDR_OFFSET..dhcp::CHADDR_OFFSET + 6].copy_from_slice(&MAC_A.0);
+        reply_message[dhcp::BOOTP_HEADER_LEN..dhcp::OPTIONS_OFFSET]
+            .copy_from_slice(&dhcp::MAGIC_COOKIE);
+        let servers: Vec<u8> = self.ntp.iter().flat_map(Ipv4Addr::octets).collect();
+        for (code, data) in [
+            (opt::MESSAGE_TYPE, &[reply.code()][..]),
+            (opt::SERVER_ID, &V4_B.octets()[..]),
+            (opt::SUBNET_MASK, &[255, 255, 255, 0][..]),
+            (opt::LEASE_TIME, &3600u32.to_be_bytes()[..]),
+            (opt::NTP_SERVER, &servers[..]),
+        ] {
+            reply_message.push(code);
+            reply_message.push(u8::try_from(data.len()).ok()?);
+            reply_message.extend_from_slice(data);
+        }
+        reply_message.push(opt::END);
+        broadcast_from_server(&reply_message)
+    }
+}
+
+/// The value of option `code` in a DHCP message's options, past the cookie.
+fn dhcp_option(message: &[u8], code: u8) -> Option<&[u8]> {
+    use tairix_net::dhcp::{opt, OPTIONS_OFFSET};
+    let mut at = OPTIONS_OFFSET;
+    loop {
+        match *message.get(at)? {
+            opt::END => return None,
+            opt::PAD => at += 1,
+            found => {
+                let len = usize::from(*message.get(at + 1)?);
+                let value = message.get(at + 2..at + 2 + len)?;
+                if found == code {
+                    return Some(value);
+                }
+                at += 2 + len;
+            }
+        }
+    }
+}
+
+/// `dhcp` from the server's port on [`V4_B`] to every client's port.
+fn broadcast_from_server(dhcp: &[u8]) -> Option<Vec<u8>> {
+    use tairix_net::dhcp::{CLIENT_PORT, SERVER_PORT};
+    use tairix_net::eth::{write_header, BROADCAST, ETHERNET_HEADER_LEN, ETHERTYPE_IPV4};
+    use tairix_net::ipv4::{Ipv4Header, IPV4_HEADER_LEN};
+    use tairix_net::udp::{Pseudo, PROTOCOL_UDP, UDP_HEADER_LEN};
+    let destination = Ipv4Addr::BROADCAST;
+    let mut datagram = vec![0u8; UDP_HEADER_LEN + dhcp.len()];
+    let pseudo = Pseudo::V4 {
+        source: V4_B,
+        destination,
+    };
+    tairix_net::udp::write(pseudo, SERVER_PORT, CLIENT_PORT, dhcp, &mut datagram).ok()?;
+    let mut frame = vec![0u8; ETHERNET_HEADER_LEN + IPV4_HEADER_LEN + datagram.len()];
+    write_header(&mut frame, BROADCAST, MAC_B, ETHERTYPE_IPV4)?;
+    let packet = frame.get_mut(ETHERNET_HEADER_LEN..)?;
+    Ipv4Header::new(V4_B, destination, PROTOCOL_UDP).write(packet, datagram.len())?;
+    packet
+        .get_mut(IPV4_HEADER_LEN..)?
+        .copy_from_slice(&datagram);
+    Some(frame)
+}
+
+impl Net for DhcpServerNet {
+    fn device_facts(&self) -> Result<DeviceFacts, DriverError> {
+        Ok(facts(MAC_B))
+    }
+
+    fn service(&mut self, rings: &mut FrameRings<'_>) -> Result<ServiceReport, DriverError> {
+        let mut report = ServiceReport::default();
+        loop {
+            match rings.tx.pop(&mut self.scratch) {
+                Ok(Some(len)) => {
+                    report.transmitted += 1;
+                    if let Some(answer) = self.answer(&self.scratch[..len]) {
+                        if rings.rx_ring(0).expect("rx0").push(&answer).is_ok() {
+                            report.record_delivered();
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => return Err(DriverError::BadMagic),
+            }
+        }
+        Ok(report)
+    }
+}
+
+/// A renewal that names other time servers moves the network notice though
+/// every address stays: a reader following what the leases name, as the
+/// clock service does, would otherwise never hear of it.
+#[test]
+fn a_renewal_naming_other_time_servers_moves_the_count() {
+    let mut stack = managed_stack();
+    let dhcp = NetInterfaceConfigMsg {
+        alias: name("wan"),
+        match_mac: None,
+        match_node: None,
+        ipv4: NetIpv4Config::Dhcp,
+        ipv6: NetIpv6Config::Disabled,
+        mtu: 0,
+        dns: NetDnsServers::EMPTY,
+    };
+    stack.apply_interface_config(&dhcp, t(0)).expect("applied");
+    let first = Ipv4Addr::new(192, 168, 66, 1);
+    let mut region = rings_region();
+    let mut fs = local_service_generic(DhcpServerNet::naming(first), &mut region);
+    let named = |stack: &Netstack| -> Vec<IpAddr> {
+        stack
+            .interface(name("wan"))
+            .expect("wan")
+            .stack()
+            .leased_servers()
+            .ntp()
+            .collect()
+    };
+    for at in 0..3 {
+        let _ = stack
+            .service_interface(name("wan"), &mut fs, t(at), ServiceHint::default())
+            .expect("pump");
+    }
+    assert_eq!(named(&stack), vec![IpAddr::V4(first)], "the lease is held");
+    assert!(stack.publish_state());
+    let before = stack.state_changes();
+    let records = stack.state_records(0, 1);
+
+    // The renewal at T1 is unicast to a server that answers no ARP; the
+    // rebinding at T2 is broadcast, and acknowledged naming another server.
+    let second = Ipv4Addr::new(192, 168, 66, 2);
+    fs.net_mut().ntp = vec![second];
+    for at in [1800, 3150, 3151] {
+        let _ = stack
+            .service_interface(name("wan"), &mut fs, t(at), ServiceHint::default())
+            .expect("pump");
+    }
+    assert_eq!(
+        named(&stack),
+        vec![IpAddr::V4(second)],
+        "renewed, naming it"
+    );
+    assert_eq!(stack.state_records(0, 1), records, "every address stays");
+    assert!(stack.publish_state(), "what the lease names moved");
+    assert_eq!(stack.state_changes(), before + 1);
+    assert!(!stack.publish_state(), "and only once");
+
+    // The next rebinding names the same server: renewed, nothing moved.
+    let acked = fs.net_mut().acked.get();
+    for at in [6300, 6301] {
+        let _ = stack
+            .service_interface(name("wan"), &mut fs, t(at), ServiceHint::default())
+            .expect("pump");
+    }
+    assert!(fs.net_mut().acked.get() > acked, "the lease was renewed");
+    assert_eq!(named(&stack), vec![IpAddr::V4(second)]);
+    assert!(!stack.publish_state(), "an equal renewal is no news");
+    assert_eq!(stack.state_changes(), before + 1);
+}
+
 /// A plain interface's live link change (a device config-change the driver
 /// reports on its service reply) is surfaced by the pump only when it
 /// differs from the last-seen state, and applying it records the link on
@@ -2012,11 +2223,16 @@ fn inbound_datagram_is_delivered_to_the_bound_socket() {
         source_on_link: true,
         payload: b"payload".to_vec(),
     };
-    let deliveries = svc.deliver(&event, name("eth0"));
+    let deliveries = svc.deliver(&event, name("eth0"), t(5));
     assert_eq!(deliveries.len(), 1);
     assert_eq!(deliveries[0].deliver_port, 0x5000);
     let parsed = tairix_abi::net::SocketDatagram::parse(&deliveries[0].datagram).expect("datagram");
     assert_eq!(parsed.socket, id);
+    assert_eq!(
+        parsed.received_at,
+        t(5),
+        "stamped when the stack took it from its interface"
+    );
     assert_eq!(parsed.source.port, 40000);
     assert_eq!(parsed.payload, b"payload");
     // The arrival interface and the stack's on-link verdict reach the
@@ -2031,7 +2247,7 @@ fn inbound_datagram_is_delivered_to_the_bound_socket() {
         source_on_link: false,
         payload: b"payload".to_vec(),
     };
-    let deliveries = svc.deliver(&off_link, name("bond0"));
+    let deliveries = svc.deliver(&off_link, name("bond0"), t(0));
     let parsed = tairix_abi::net::SocketDatagram::parse(&deliveries[0].datagram).expect("datagram");
     assert_eq!(parsed.interface, name("bond0"));
     assert!(!parsed.source_on_link);
@@ -2045,7 +2261,7 @@ fn inbound_datagram_is_delivered_to_the_bound_socket() {
         source_on_link: true,
         payload: b"x".to_vec(),
     };
-    assert!(svc.deliver(&other, name("eth0")).is_empty());
+    assert!(svc.deliver(&other, name("eth0"), t(0)).is_empty());
 }
 
 /// A caller holding `CAP_NET` **and** `CAP_NET_RAW` (plus the privileged
@@ -2195,7 +2411,7 @@ fn echo_request_is_originated_and_the_reply_is_delivered() {
         hop_limit: 57,
         payload: b"ping".to_vec(),
     };
-    let deliveries = svc.deliver(&event, name("eth0"));
+    let deliveries = svc.deliver(&event, name("eth0"), t(0));
     assert_eq!(deliveries.len(), 1);
     assert_eq!(deliveries[0].deliver_port, 0x6000);
     let echo = tairix_abi::net::SocketEcho::parse(&deliveries[0].datagram).expect("echo");
@@ -2214,7 +2430,7 @@ fn echo_request_is_originated_and_the_reply_is_delivered() {
         hop_limit: 64,
         payload: b"ping".to_vec(),
     };
-    assert!(svc.deliver(&stray, name("eth0")).is_empty());
+    assert!(svc.deliver(&stray, name("eth0"), t(0)).is_empty());
 
     // A reply from a different source than the connected peer is filtered.
     let wrong_peer = StackEvent::EchoReply {
@@ -2224,7 +2440,7 @@ fn echo_request_is_originated_and_the_reply_is_delivered() {
         hop_limit: 64,
         payload: b"ping".to_vec(),
     };
-    assert!(svc.deliver(&wrong_peer, name("eth0")).is_empty());
+    assert!(svc.deliver(&wrong_peer, name("eth0"), t(0)).is_empty());
 }
 
 #[test]
@@ -2250,6 +2466,7 @@ fn an_echo_error_reaches_only_the_socket_whose_request_it_quotes() {
             IcmpErrorKind::TimeExceeded { code: 0 },
         ),
         name("eth0"),
+        t(0),
     );
     assert_eq!(deliveries.len(), 1);
     let echo = tairix_abi::net::SocketEcho::parse(&deliveries[0].datagram).expect("echo");
@@ -2265,6 +2482,7 @@ fn an_echo_error_reaches_only_the_socket_whose_request_it_quotes() {
             IcmpErrorKind::DestinationUnreachable { code: 3 },
         ),
         name("eth0"),
+        t(0),
     );
     let echo = tairix_abi::net::SocketEcho::parse(&unreachable[0].datagram).expect("echo");
     assert_eq!(echo.outcome, EchoOutcome::Unreachable { code: 3 });
@@ -2288,7 +2506,7 @@ fn an_echo_error_reaches_only_the_socket_whose_request_it_quotes() {
             IcmpErrorKind::TimeExceeded { code: 1 },
         ),
     ] {
-        assert!(svc.deliver(&stray, name("eth0")).is_empty());
+        assert!(svc.deliver(&stray, name("eth0"), t(0)).is_empty());
     }
 }
 
@@ -2400,7 +2618,7 @@ fn a_connected_socket_only_receives_from_its_peer() {
         source_on_link: true,
         payload: b"ok".to_vec(),
     };
-    assert_eq!(svc.deliver(&from_peer, name("eth0")).len(), 1);
+    assert_eq!(svc.deliver(&from_peer, name("eth0"), t(0)).len(), 1);
     // From a stranger: dropped.
     let from_other = StackEvent::UdpDatagram {
         source: IpAddr::V4(Ipv4Addr::new(10, 0, 2, 9)),
@@ -2410,7 +2628,7 @@ fn a_connected_socket_only_receives_from_its_peer() {
         source_on_link: true,
         payload: b"no".to_vec(),
     };
-    assert!(svc.deliver(&from_other, name("eth0")).is_empty());
+    assert!(svc.deliver(&from_other, name("eth0"), t(0)).is_empty());
 }
 
 #[test]
@@ -2462,7 +2680,7 @@ fn multicast_join_gates_group_delivery() {
         payload: b"m".to_vec(),
     };
     // Not joined: no delivery even though the port matches.
-    assert!(svc.deliver(&event, name("eth0")).is_empty());
+    assert!(svc.deliver(&event, name("eth0"), t(0)).is_empty());
     // Join, then it is delivered; the join emitted an IGMP report.
     let request = encode_request(&SocketRequest::JoinMulticast {
         socket: id,
@@ -2480,7 +2698,7 @@ fn multicast_join_gates_group_delivery() {
         )
         .expect("join");
     assert!(!out.tx.is_empty(), "IGMP report emitted on join");
-    assert_eq!(svc.deliver(&event, name("eth0")).len(), 1);
+    assert_eq!(svc.deliver(&event, name("eth0"), t(0)).len(), 1);
 }
 
 fn local_group(addr: Ipv4Addr) -> SocketAddr {
@@ -2981,8 +3199,8 @@ const NOTIFY_ENDPOINT: u64 = 0x4E45_5453_5430_3030;
 /// The stack's attested origin, as the driver's serve loop reads it.
 const STACK_ORIGIN: Origin = Origin::new(
     TrustDomain::User,
-    tairix_abi::net::NETSTACK_UID,
-    tairix_abi::net::NETSTACK_UID,
+    tairix_abi::system_account::NETSTACK_UID,
+    tairix_abi::system_account::NETSTACK_UID,
     1,
     ProcId::from_raw([0x14; 16]),
     CapabilitySummary::EMPTY,
@@ -3493,7 +3711,7 @@ fn pump_client_into(
         for event in &outcome.events {
             match event {
                 StackEvent::UdpDatagram { .. } => {
-                    deliveries.extend(svc.deliver(event, outcome.interface));
+                    deliveries.extend(svc.deliver(event, outcome.interface, now));
                 }
                 StackEvent::TcpSegment {
                     source,
@@ -6449,7 +6667,7 @@ fn the_multicast_dns_port_and_groups_are_reserved_to_the_discovery_service() {
         Err(Errno::PermissionDenied)
     );
 
-    let discovery = net_caller_as(tairix_abi::discovery_ipc::DISCOVERYD_UID, 2);
+    let discovery = net_caller_as(tairix_abi::system_account::DISCOVERYD_UID, 2);
     let id = open_socket(&mut svc, &mut stack, &discovery, SocketType::Datagram).expect("open");
     assert_eq!(
         serve_req(&mut svc, &mut stack, &discovery, &bind(id)),
@@ -6521,7 +6739,7 @@ fn the_ws_discovery_port_and_groups_are_reserved_to_the_discovery_service() {
         Err(Errno::PermissionDenied),
         "the group on another protocol's port is not reserved"
     );
-    let discovery = net_caller_as(tairix_abi::discovery_ipc::DISCOVERYD_UID, 2);
+    let discovery = net_caller_as(tairix_abi::system_account::DISCOVERYD_UID, 2);
     let id = open_socket(&mut svc, &mut stack, &discovery, SocketType::Datagram).expect("open");
     assert_eq!(
         serve_req(
@@ -7241,7 +7459,7 @@ fn a_link_that_stops_being_logical_is_told_as_down() {
 fn each_family_has_its_own_port_space() {
     let mut svc = socket_service();
     let mut stack = routed_stack();
-    let discovery = net_caller_as(tairix_abi::discovery_ipc::DISCOVERYD_UID, 3);
+    let discovery = net_caller_as(tairix_abi::system_account::DISCOVERYD_UID, 3);
     let bind = |socket, family| SocketRequest::Bind {
         socket,
         local: SocketAddr {

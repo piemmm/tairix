@@ -87,6 +87,7 @@ pub mod switchboard_ipc;
 pub mod syscall;
 pub mod syscalls;
 pub mod sysinfo;
+pub mod system_account;
 pub mod terminal;
 pub mod thermal_ipc;
 pub mod time;

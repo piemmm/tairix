@@ -8,17 +8,21 @@
 //! util-linux's `umount` reads a mount point) and canonicalised only when that
 //! names none, so a volume that no longer answers is still named by where it
 //! is mounted. A bare word names the catalog entry it spells or, failing
-//! that, the file a volume was attached from. A binding is unique but a file
-//! name is not: two users' images may share one, so a volume the caller
+//! that, the file a volume was attached from; a `//host/share` names no
+//! binding but the network share mounted from it, as `umount` takes a source,
+//! however its host is written.
+//! A binding is unique but a source is not: two users' images may share a
+//! file name, and their mounts of a share its source, so a volume the caller
 //! attached is taken over another's, and a name two of either could mean, or
 //! one longer than the listing keeps, names nothing. Another user's private
 //! volume shows neither its source nor its bindings but its catalog entry, so
 //! a miss with one listed may be that volume.
 
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use core::fmt;
 
+use tairix_abi::netshare_ipc::{ShareSource, SHARE_SOURCE_PREFIX};
 use tairix_abi::sysinfo::{MountRecord, ViewBindingRecord, VOLUME_ID_LEN};
 use tairix_abi::{Errno, STORAGE_CATALOG};
 use tairix_path::{Root, Step};
@@ -52,10 +56,10 @@ pub enum Unnamed {
     NotShown,
     /// The path it spells could not be resolved, for this reason.
     Path(Errno),
-    /// More than one volume was attached from a file of that name.
+    /// More than one volume was attached from a file or share of that name.
     Ambiguous,
-    /// The listing keeps only the start of a file name that long, so no
-    /// volume is known to be the one it names.
+    /// The listing keeps only the start of a source that long, so no volume
+    /// is known to be the one it names.
     NameCut,
     /// It names a binding that shows no volume: the catalog itself.
     NoVolume,
@@ -72,11 +76,11 @@ impl fmt::Display for Unnamed {
             ),
             Self::Path(errno) => write!(f, "{errno}"),
             Self::Ambiguous => f.write_str(
-                "more than one volume was mounted from a file of that name; name it by where it \
-                 is mounted",
+                "more than one volume was mounted from that source; name it by where it is \
+                 mounted",
             ),
             Self::NameCut => f.write_str(
-                "the mount listing keeps only the start of that file name; name the volume by \
+                "the mount listing keeps only the start of that source; name the volume by \
                  where it is mounted",
             ),
             Self::NoVolume => f.write_str("no volume is mounted there"),
@@ -114,6 +118,16 @@ pub fn named_volume<'n, C: Caller + ?Sized>(
             .iter()
             .find(|view| view.target_bytes() == at.as_bytes())
     };
+    let from_source = |source: &str, spelling| {
+        by_source(source, spelling, caller.user(), namespace.volumes()).map_err(|why| match why {
+            Unnamed::NotFound => unseen(),
+            why => why,
+        })
+    };
+    if name.starts_with(SHARE_SOURCE_PREFIX) {
+        let canonical = ShareSource::parse(name).map(|source| source.to_string());
+        return from_source(canonical.as_deref().unwrap_or(name), Spelling::Caseless);
+    }
     let path = name.contains('/') || matches!(name, "." | "..");
     let view = if path {
         match spelled(name, caller).as_deref().and_then(bound_at) {
@@ -135,10 +149,31 @@ pub fn named_volume<'n, C: Caller + ?Sized>(
     if path {
         return Err(unseen());
     }
-    by_file_name(name, caller.user(), namespace.volumes()).map_err(|why| match why {
-        Unnamed::NotFound => unseen(),
-        why => why,
-    })
+    from_source(name, Spelling::Exact)
+}
+
+/// How a name is compared with the sources a listing shows: a file's name
+/// exactly, a share's as SMB compares names, without regard to ASCII case.
+#[derive(Copy, Clone)]
+enum Spelling {
+    Exact,
+    Caseless,
+}
+
+impl Spelling {
+    /// Whether `name` spells `source`.
+    fn same(self, name: &[u8], source: &[u8]) -> bool {
+        match self {
+            Self::Exact => name == source,
+            Self::Caseless => name.eq_ignore_ascii_case(source),
+        }
+    }
+
+    /// Whether `name` begins with `start`.
+    fn begins(self, name: &[u8], start: &[u8]) -> bool {
+        name.get(..start.len())
+            .is_some_and(|head| self.same(head, start))
+    }
 }
 
 /// The identity `name` spells as a volume's durable root, `id::<volume-id>`
@@ -172,9 +207,11 @@ fn spelled<C: Caller + ?Sized>(name: &str, caller: &C) -> Option<String> {
     Some(at)
 }
 
-/// The volume attached from the file `name`, in one pass over `volumes`.
-fn by_file_name<'v>(
+/// The volume attached from the file or share `name`, spelled as `spelling`
+/// compares, in one pass over `volumes`.
+fn by_source<'v>(
     name: &str,
+    spelling: Spelling,
     user: Option<u32>,
     volumes: &'v [MountRecord],
 ) -> Result<&'v MountRecord, Unnamed> {
@@ -184,10 +221,10 @@ fn by_file_name<'v>(
     for volume in volumes {
         let source = volume.source_bytes();
         if volume.source_cut() {
-            cut |= name.as_bytes().starts_with(source);
+            cut |= spelling.begins(name.as_bytes(), source);
             continue;
         }
-        if source != name.as_bytes() {
+        if !spelling.same(name.as_bytes(), source) {
             continue;
         }
         if volume.owner().is_some_and(|owner| Some(owner) != user) {
@@ -349,9 +386,65 @@ mod tests {
         assert_eq!(named(&ns, "twin.adf"), Err(Unnamed::Ambiguous));
         assert_eq!(named(&ns, &long), Err(Unnamed::NameCut));
         assert_eq!(named(&ns, "gone.adf"), Err(Unnamed::NotFound));
+        assert_eq!(
+            named(&ns, "WB.adf"),
+            Err(Unnamed::NotFound),
+            "a file's name is compared exactly"
+        );
         let other = image(b"x.adf", b"/Storage/x", VIEWER + 1, 8).withheld();
         let withheld = namespace(alloc::vec![other]);
         assert_eq!(named(&withheld, "gone.adf"), Err(Unnamed::NotShown));
+    }
+
+    /// A `//host/share` names the share mounted from it, however its host is
+    /// written, and never a path: the caller's own mount over another's, and
+    /// one its owner mounted twice names neither.
+    #[test]
+    fn a_share_source_names_the_share_mounted_from_it() {
+        let long = alloc::format!("//office/{}", "s".repeat(MOUNT_SOURCE_MAX));
+        let ns = namespace(alloc::vec![
+            image(b"//office/photos", b"/Storage/photos", VIEWER, 1),
+            image(b"//office/photos", b"/Storage/photos-2", VIEWER + 1, 2),
+            image(b"//[2001:db8::1]/s", b"/Storage/s", VIEWER, 3),
+            image(b"//[fe80::1%eth0]/s", b"/Storage/s-2", VIEWER, 4),
+            image(b"//nas/twice", b"/Storage/twice", VIEWER, 5),
+            image(b"//nas/twice", b"/Storage/twice-2", VIEWER, 6),
+            image(long.as_bytes(), b"/Storage/long", VIEWER, 7),
+            image(b"//host/share", b"/host/share", VIEWER + 1, 8),
+        ]);
+        assert_eq!(
+            named(&ns, "//office/photos"),
+            Ok([1; 16]),
+            "the caller's own"
+        );
+        assert_eq!(named(&ns, "//office/photos/"), Ok([1; 16]));
+        assert_eq!(
+            named(&ns, "//OFFICE/Photos"),
+            Ok([1; 16]),
+            "as SMB compares names"
+        );
+        assert_eq!(named(&ns, "//2001:db8::1/s"), Ok([3; 16]));
+        assert_eq!(named(&ns, "//[2001:db8::1]/s"), Ok([3; 16]));
+        assert_eq!(
+            named(&ns, "//2001:DB8:0::1/s"),
+            Ok([3; 16]),
+            "any spelling of its address"
+        );
+        assert_eq!(named(&ns, "//[fe80::1%eth0]/s"), Ok([4; 16]));
+        assert_eq!(named(&ns, "//nas/twice"), Err(Unnamed::Ambiguous));
+        assert_eq!(named(&ns, &long), Err(Unnamed::NameCut));
+        assert_eq!(
+            named(&ns, &long.to_uppercase()),
+            Err(Unnamed::NameCut),
+            "a cut source compared as its whole would be"
+        );
+        assert_eq!(named(&ns, "//office/music"), Err(Unnamed::NotFound));
+        assert_eq!(
+            named(&ns, "//host/share"),
+            Ok([8; 16]),
+            "the share, not what is shown at /host/share"
+        );
+        assert_eq!(named(&ns, "//office"), Err(Unnamed::NotFound));
     }
 
     /// Every reason reads as the clause a diagnostic puts after the name.

@@ -49,9 +49,10 @@ blocking I/O an interactive surface may not perform.
 | `DisplayLease` | the boot seat's lease word and its holder's login session (`DisplayLease`, 24 bytes) | the kernel, from its seat registry | the display and audio services and the cue authority alone |
 | `AudioCapture` | the capture streams moving frames (`u32`, 4 bytes) | the audio service | the session's recording indicator |
 | `AudioDevices` | how many times a device or its controls changed (`u64`, 8 bytes) | the audio service | the session, which remembers its user's controls |
-| `Network` | how many times an interface's presence, link, addresses or address states changed (`u64`, 8 bytes) | the network stack | the Switchboard, which re-reads the interfaces for the bar's network signal |
+| `Network` | how many times an interface's presence, link, addresses, address states or the servers its leases name changed (`u64`, 8 bytes) | the network stack | the Switchboard, which re-reads the interfaces for the bar's network signal; the clock service, which reads the time servers the network offers again; `ping`, `traceroute` and `telnet`, which wait on it for a route rather than a timer |
 | `DisplayOutput` | how many times the display's output arrived, left or ran another mode (`u64`, 8 bytes) | the display service | the desktop session and the login screen, which re-read the output and follow it, and login's text prompt, which gives way to a graphical login once one can start |
 | `CueAuthority` | the cue authority's process instance (`ProcId`, 16 bytes) | the cue authority, naming itself | the desktop session, which hands its user's chosen sound files to that instance |
+| `Configuration` | how many times what the machine's settings documents hold moved (`u64`, 8 bytes) | the settings service | the clock service, which reads the documents again itself; the cooling and network-share services and the Settings application, which read the store again through the ungated `SYSTEM_CONFIG` query |
 
 The set is closed and deliberately small. A topic exists only where a *state*
 must be agreed; an occurrence a subscriber must witness individually — a
@@ -104,12 +105,19 @@ Publishing is authorised per topic, and no topic needed a new capability:
   announces once it has bound, so a new value is also the news that a
   restarted authority holds no session's choices. The kernel's own sentinel
   instance is refused on decode, since no publish can name it.
+- **`Configuration`** admits only the process bound to `SETTINGS_ENDPOINT` —
+  the settings service, the documents' one writer, so no program can fake or
+  hide a change to them.
 - **`Mounts`**, **`MemoryPressure`** and **`DisplayLease`** are kernel-owned: a
   userland publish to any of them is refused with `PermissionDenied`.
 
+Each rendezvous a topic is gated on is bound only by its own service's account
+([reserved rendezvous](../architecture/ipc.md#reserved-rendezvous)), so no
+other service can take one while its service restarts and publish in its name.
+
 *Reading* is ungated for every topic but one. `Desktop`, `Mounts`,
-`MemoryPressure`, `AudioCapture`, `AudioDevices`, `Network`, `DisplayOutput`
-and `CueAuthority` are machine-wide facts no principal owns — whether a sound
+`MemoryPressure`, `AudioCapture`, `AudioDevices`, `Network`, `DisplayOutput`,
+`CueAuthority` and `Configuration` are machine-wide facts no principal owns — whether a sound
 device is in use is public on every system, the network and output edges say
 only that something moved, never what, and a service's instance is a name to
 hand things to, which grants nothing — so gating them would only force
@@ -163,11 +171,16 @@ Each generation comes from its topic's own source of truth:
   differ from the ones it last published.
 - `CueAuthority`'s is bumped when the published instance differs, and an
   instance is never reused, so every start of the authority is one edge.
+- `Configuration`'s is bumped whenever the settings service's change count
+  moves. The service counts a move when what either document reads as
+  differs from its last reading — after it serves calls, and on each `Mounts`
+  edge until both documents are readable, so the root holding the
+  administrator's layer arriving is a move.
 
 A counted topic outlives its publisher, and publishing the value in force wakes
 nobody, so a restarted service counting from zero could repeat the count its
-last instance left and strand every subscriber on that instance's state. Both
-publishers take their counts up through `tairix_rt::changenotice::ChangeNotice`,
+last instance left and strand every subscriber on that instance's state. Every
+counting publisher takes its count up through `tairix_rt::changenotice::ChangeNotice`,
 which resumes one past the count on the board and announces each count once;
 the restarted service's first announcement is therefore always an edge.
 

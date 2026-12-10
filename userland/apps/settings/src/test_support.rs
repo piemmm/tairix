@@ -224,3 +224,17 @@ pub(crate) fn row_for(pane: Pane) -> &'static PaneRow {
         .find(|row| row.pane == pane)
         .expect("every pane has a row")
 }
+
+/// Adopt `volumes`, a walk of the whole mount table, as the run loop does at
+/// the seat these tests lay out at.
+pub(crate) fn walked(
+    shell: &mut crate::shell::Shell,
+    volumes: alloc::vec::Vec<crate::volumes::VolumeReading>,
+) -> bool {
+    shell.adopt_volumes(
+        volumes,
+        true,
+        (WIDE, tairix_geometry::Scale::ONE, &theme()),
+        &mut damage(),
+    )
+}

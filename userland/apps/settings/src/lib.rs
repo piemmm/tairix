@@ -40,6 +40,7 @@ mod registry;
 mod renders;
 mod round;
 mod saver;
+mod sharing;
 mod shell;
 mod sound;
 mod statement;
@@ -79,6 +80,8 @@ mod general_tests;
 mod networking_tests;
 #[cfg(test)]
 mod registry_tests;
+#[cfg(test)]
+mod sharing_tests;
 #[cfg(test)]
 mod shell_tests;
 #[cfg(test)]

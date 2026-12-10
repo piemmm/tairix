@@ -183,6 +183,7 @@ fn fixture_stat(kind: FileKind, size: u64) -> FileStat {
     };
     FileStat {
         kind,
+        acl: false,
         nlink,
         size,
         allocated: size,

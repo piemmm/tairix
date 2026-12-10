@@ -5,14 +5,11 @@ use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use tairix_abi::net_ipc::IF_NAME_LEN;
 use tairix_abi::netshare_ipc::SMB_PORT;
-use tairix_discovery::catalogue::{Endpoint, Found, Listing, Source};
+use tairix_discovery::catalogue::{Endpoint, Found, Listing, Source, MIXED_SCRIPTS};
 use tairix_discovery::OwnedMembership;
 use tairix_icon::IconKind;
 
-use super::{
-    carried, items, mixes_scripts, order, NetworkItem, MIXED_SCRIPTS_LABEL, NOT_LISTED_LABEL,
-    TRUNCATED_LABEL,
-};
+use super::{carried, items, order, NetworkItem, NOT_LISTED_LABEL, TRUNCATED_LABEL};
 use crate::sort::{Folders, SortDirection, SortKey, SortMode};
 
 fn interface(name: &str) -> [u8; IF_NAME_LEN] {
@@ -122,7 +119,7 @@ fn a_name_mixing_scripts_wears_the_caution_instead_of_its_kind() {
     let mixed = items[0].endpoint().expect("an endpoint");
     assert!(mixed.mixes_scripts());
     assert_eq!(mixed.icon(), IconKind::AlertWarning);
-    assert_eq!(mixed.kind_label(), MIXED_SCRIPTS_LABEL);
+    assert_eq!(mixed.kind_label(), MIXED_SCRIPTS);
     let plain = items[1].endpoint().expect("an endpoint");
     assert!(!plain.mixes_scripts());
     assert_eq!(plain.icon(), IconKind::Server);
@@ -821,23 +818,5 @@ mod location {
                 "the first row did not change, so it is not repainted"
             );
         }
-    }
-}
-
-#[test]
-fn a_name_mixing_scripts_to_impersonate_is_told_apart() {
-    for text in [
-        "paypal",
-        "caf\u{e9}",
-        "Ελληνικά",
-        "日本語abc",
-        "한국어abc",
-        "",
-    ] {
-        assert!(!mixes_scripts(text), "{text:?}");
-    }
-    // Cyrillic а and о among Latin; Greek Ο among Latin.
-    for text in ["p\u{430}yp\u{430}l", "g\u{43e}\u{43e}gle", "\u{39f}ffice"] {
-        assert!(mixes_scripts(text), "{text:?}");
     }
 }

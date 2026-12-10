@@ -11,9 +11,8 @@ use tairix_smb::peer::DISK_SHARE;
 
 use super::FRESH_NS;
 use crate::front::served::tests::{create, listed, lookup, mounted, waiting, write};
-use crate::front::Caller;
 use crate::nodes::ROOT;
-use crate::testing::{connect, session, Bench, BOB, PASSWORD};
+use crate::testing::{bob, connect, Bench, PASSWORD};
 
 fn size(bench: &mut Bench, offer: OfferId, file: NodeId) -> u64 {
     crate::front::served::tests::ask(bench, offer, &Request::NodeInfo { node: file }, |result| {
@@ -126,10 +125,7 @@ fn another_writer_s_change_is_seen_within_the_second() {
     let (mut bench, offer) = mounted(false);
     let file = create(&mut bench, offer, b"shared", NodeKind::RegularFile);
     assert_eq!(size(&mut bench, offer, file), 0);
-    let bob = Caller {
-        uid: BOB,
-        session: Some(session(2)),
-    };
+    let bob = bob();
     let ticket = bench.call(
         bob,
         &NetshareRequest::Mount {
@@ -179,10 +175,7 @@ fn under_a_directory_lease_a_listing_and_its_entries_stand_until_the_lease_break
         "and what it said of its entries"
     );
 
-    let bob = Caller {
-        uid: BOB,
-        session: Some(session(2)),
-    };
+    let bob = bob();
     let ticket = bench.call(
         bob,
         &NetshareRequest::Mount {

@@ -1,12 +1,14 @@
 ## NAME
 
-mount — listar los sistemas de archivos montados o montar una imagen de disco o un archivo comprimido
+mount — listar los sistemas de archivos montados o montar una imagen de disco, un archivo comprimido o un recurso compartido de red
 
 ## SYNOPSIS
 
 `mount`
 
 `mount [option...] image [target]`
+
+`mount [option...] //host/share [target]`
 
 `mount --list-held`
 
@@ -80,6 +82,28 @@ cuando es posible. Responder requiere la autoridad de montaje
 (`CAP_FS_MOUNT`); para un disco extraíble, el escritorio también
 pregunta al usuario que está ante el ordenador.
 
+Un operando `//host/share` monta un recurso compartido de red, con `-t
+smb` o sin él. El servicio de recursos de red inicia sesión en el equipo
+por SMB 3, cifrado, y el recurso aparece en `/Storage/name`, con el nombre
+del propio recurso salvo que `-o name=` o un destino `/Storage/name` lo
+nombre, y también en un directorio `target`, como una imagen. El equipo es
+un nombre, una dirección o una dirección IPv6 entre corchetes con su
+enlace, `[fe80::1%eth0]`.
+
+La cuenta es la que nombra `-o user=`, si no la que nombra un archivo `-o
+credentials=`, si no la suya, y la contraseña se pide en el terminal, sin
+mostrar nada al escribirla, salvo que el archivo de credenciales contenga
+la contraseña de esa cuenta: una contraseña nunca se da en la línea de
+órdenes, ni se lee de otra cosa que un terminal. Un recurso se monta solo
+para usted, sean cuales sean los propietarios que registre el servidor:
+sus carpetas son `rwx------` y sus archivos `rw-------`, así que nadie más
+llega a él a través de su sesión. Con la autoridad de montaje
+(`CAP_FS_MOUNT`), `-o shared` lo muestra en su lugar al grupo de
+almacenamiento, y `uid=`, `gid=`, `file_mode=` y `dir_mode=` como
+indiquen; sin ella, `mount` los rechaza antes de pedir ninguna contraseña. Un recurso nunca ejecuta programas y sigue montado hasta que lo
+separe con `unmount` o termine su sesión; su conexión se rehace cuando
+vuelve la red.
+
 ## OPTIONS
 
 - `-r, --read-only` — montar el volumen en modo de solo lectura (como
@@ -101,10 +125,24 @@ pregunta al usuario que está ante el ordenador.
   que su ISO 9660 conserve registros Rock Ridge o RISC OS. Si la imagen
   no contiene ninguno de esos sistemas de archivos o si la lista no
   nombra ningún tipo que una imagen de disco contenga, no se monta.
+  El tipo de un recurso compartido de red es `smb`, o `smb3`, como lo
+  nombra la lista, o `cifs`, como lo nombra `mount.cifs`.
 - `-o, --options <list>` — una lista separada por comas de `ro`, `rw`
   (lectura y escritura cuando sea posible, el valor predeterminado),
   `noexec`, `loop` y `name=name`, el nombre que ha de tomar el volumen.
-  Una imagen se monta como `noexec` y `loop` en cualquier caso.
+  Una imagen se monta como `noexec` y `loop` en cualquier caso; un
+  recurso no admite `loop`.
+  Para un recurso, además `user=usuario` (o `dominio\usuario` o `dominio/usuario`),
+  `domain=dominio`, `credentials=archivo` — líneas `username=`, `domain=`
+  y `password=`, en un archivo suyo que nadie más pueda leer ni escribir
+  (modo `0600`) —, `port=puerto` (445 si no se indica) y
+  `vers=3.0`, `3.0.2` o `3.1.1` (también `3`, `3.02` y `3.11`), la versión
+  de SMB más antigua que se acepta, que solo puede elevar la más antigua
+  que acepta este equipo; con la autoridad de montaje,
+  también `shared`, `uid=` y `gid=` (un nombre o un número), y
+  `file_mode=` y `dir_mode=` (en octal), siendo toda parte no indicada la
+  de la presentación privada.
+  Las grafías de `mount.cifs` — `username=`, `dom=`, `workgroup=` y `cred=` — equivalen a `user=`, `domain=` y `credentials=`, y `seal` y `vers=default` dicen lo que todo montaje de un recurso ya es.
 - `-v, --verbose` — indicar dónde se montó el volumen.
 - `-l, --show-labels` — se acepta para el listado, que no tiene
   etiquetas que añadir.
@@ -135,17 +173,21 @@ pregunta al usuario que está ante el ordenador.
   respuesta.
 - `mount --replay-held backup` — escribir en su disco los cambios que
   retiene `/Storage/backup`.
+- `mount //office/photos` — montar el recurso `photos` de `office` en
+  `/Storage/photos`, iniciando sesión con su cuenta.
+- `mount -o user=ada,domain=OFFICE //office/photos /Storage/work` —
+  montarlo como `ada` del dominio `OFFICE`, con el nombre `work`.
 
 ## EXIT STATUS
 
 - `0` — se escribió la lista, se montó el volumen o se escribieron o
   descartaron sus cambios retenidos (o se escribió la ayuda breve).
-- `1` — no se entendió la línea de órdenes, o usted no puede responder
-  por los cambios del volumen.
-- `2` — no se pudo leer la lista de montajes o no se pudo escribir en
-  el terminal.
-- `32` — la imagen no se montó, o los cambios del volumen no se
-  escribieron ni se descartaron.
+- `1` — no se entendió la línea de órdenes, se rechazó un archivo de
+  credenciales, o usted no puede hacer lo que se pidió.
+- `2` — no se pudo leer la lista de montajes o su propia cuenta, o no
+  se pudo escribir en el terminal.
+- `32` — la imagen o el recurso no se montó, o los cambios del volumen no
+  se escribieron ni se descartaron.
 
 ## ENVIRONMENT
 
@@ -155,5 +197,6 @@ pregunta al usuario que está ante el ordenador.
 ## SEE ALSO
 
 - `unmount`
+- `smbtree`
 - `df`
 - `man`

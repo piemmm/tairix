@@ -370,6 +370,7 @@ members = [
     "userland/apps/setcap",
     "userland/apps/settings",
     "userland/apps/sleep",
+    "userland/apps/smbtree",
     "userland/apps/ss",
     "userland/apps/stat",
     "userland/apps/stress",

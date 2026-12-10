@@ -9,7 +9,9 @@
 //! # The reactor
 //!
 //! One wait-set: the endpoint, the exits of the login sessions mounts end
-//! with, the resolver's wake, and per connection its delivery port —
+//! with and of the programs that asked for them, the resolver's and the floor
+//! reader's wakes, the configuration's and the memory pressure's notices, each
+//! served volume's endpoint, and per connection its delivery port —
 //! registered only while the connection takes socket events, so a worker
 //! that has not caught up holds its server back — and its worker's two pipe
 //! ends, registered as its session wants them. A timeout is set for the one
@@ -32,34 +34,35 @@ mod program {
     use tairix_abi::fsserve::Span;
     use tairix_abi::net::{SocketAddr, SocketId, SocketStreamEvent};
     use tairix_abi::net_ipc::{NetAddrFamily, IF_NAME_LEN};
-    use tairix_abi::netattach::{FsserveCtl, NetworkOffer, OfferId};
+    use tairix_abi::netattach::{FsserveCtl, NetworkOffer, OfferId, Standing};
     use tairix_abi::netshare_ipc::{
         NetshareReply, HOST_MAX, NETSHARE_ENDPOINT, NETSHARE_MAX_REPLY, NETSHARE_MAX_REQUEST,
     };
     use tairix_abi::time::Time64;
     use tairix_abi::waitset::{WaitSetOp, WaitSourceKind};
-    use tairix_abi::{CapabilityId, Errno, FieldValue, ProcId};
+    use tairix_abi::{CapabilityId, Errno, FieldValue, NoticeTopic, ProcId};
     use tairix_caps::CapabilitySet;
-    use tairix_hash::BuildSipHash13;
+    use tairix_collections::HashMap;
+    use tairix_hash::{BuildFastHash, BuildSipHash13};
     use tairix_inline::ArrayString;
     use tairix_log::{Event, EventId, Field, Level};
-    use tairix_procinfo::IpcTransport;
+    use tairix_procinfo::{BoundedTransport, ConfigReading, IpcTransport, ANSWER_WITHIN_NS};
     use tairix_reclaim::PinnedShare;
     use tairix_resolver::RtDnsTransport;
     use tairix_rt::shm::ServeWindow;
     use tairix_rt::sync::WorkerWake;
     use tairix_rt::work::Worker;
-    use tairix_rt::{LogSink, PrivatePort};
+    use tairix_rt::{LogSink, PrivatePort, WaitSet};
     use tairix_sandbox::rt::{
         serve_session_stdio, session_worker_role, RtSessionChannel, SessionMembers,
     };
     use tairix_sandbox::WorkerMemory;
     use tairix_smbfs::events::{
-        CACHE_UNWATCHED, ORIGIN_UNREADABLE, RESOLVER_UNTHREADED, SERVICE_STARTED,
-        SERVICE_UNAVAILABLE,
+        CACHE_UNWATCHED, CONFIG_REFUSED, CONFIG_UNWATCHED, FLOOR_UNTHREADED, ORIGIN_UNREADABLE,
+        RESOLVER_UNTHREADED, SERVICE_STARTED, SERVICE_UNAVAILABLE,
     };
     use tairix_smbfs::front::{Caching, Caller, Front};
-    use tairix_smbfs::host::{Arming, ConnId, Host, Resolution, Unresolved};
+    use tairix_smbfs::host::{Abandon, Arming, ConnId, FloorAsk, Host, Resolution, Unresolved};
     use tairix_smbfs::worker::Worker as ConnectionWorker;
     use tairix_util::defer::JobQueue;
     use tairix_util::fallible;
@@ -90,6 +93,8 @@ mod program {
     const TOKEN_EXIT: u64 = 2;
     const TOKEN_RESOLVED: u64 = 3;
     const TOKEN_PRESSURE: u64 = 4;
+    const TOKEN_CONFIG: u64 = 5;
+    const TOKEN_FLOOR: u64 = 6;
     const CONN: u64 = 1 << 63;
     /// A served volume's token: its slot beneath this bit.
     const SERVED: u64 = 1 << 62;
@@ -162,6 +167,34 @@ mod program {
         resolver: Arc<Resolver>,
         /// Every offered volume, by the slot its token names.
         served: Vec<Option<Offered>>,
+        /// Each served offer's slot, so a call finds its offer without a scan.
+        slots: HashMap<u64, usize, BuildFastHash>,
+        floor: Arc<FloorDesk>,
+    }
+
+    /// Reads the machine's SMB floor off the loop: the configuration query
+    /// waits on the information service and the volume holding the store,
+    /// neither of which the shares' traffic may wait on.
+    type FloorDesk = Worker<bool, (), ConfigReading>;
+
+    /// The floor desk's body over whether the last read was refused: the
+    /// floor the configuration states, or `None` where it is not known —
+    /// before the root holding it is served, or, recorded once a run of them,
+    /// where it cannot be read or understood.
+    fn read_floor(refusing: &mut bool, (): &mut ()) -> ConfigReading {
+        let transport = BoundedTransport {
+            within_ns: ANSWER_WITHIN_NS,
+        };
+        let reading = tairix_procinfo::config_reading(&transport);
+        if tairix_procinfo::refusal_began(refusing, &reading) {
+            record(
+                CONFIG_REFUSED,
+                Level::Warn,
+                "smbfs: the machine configuration could not be read or understood",
+                "the floor last read, or the strictest, holds",
+            );
+        }
+        reading
     }
 
     impl RtHost {
@@ -193,10 +226,24 @@ mod program {
         }
 
         fn offered(&mut self, offer: OfferId) -> Option<&mut Offered> {
-            self.served
-                .iter_mut()
-                .flatten()
-                .find(|held| held.offer == offer)
+            let slot = *self.slots.get(&offer.get())?;
+            self.served.get_mut(slot)?.as_mut()
+        }
+
+        /// Stop serving `offer`, which the kernel no longer holds.
+        fn release(&mut self, offer: OfferId) {
+            let Some(slot) = self.slots.remove(&offer.get()) else {
+                return;
+            };
+            if let Some(held) = self.served.get_mut(slot).and_then(Option::take) {
+                let _ = tairix_rt::waitset_ctl(
+                    self.set,
+                    WaitSetOp::Del,
+                    WaitSourceKind::Endpoint,
+                    held.endpoint,
+                    SERVED | slot as u64,
+                );
+            }
         }
 
         /// The offer a served volume's token names.
@@ -311,6 +358,7 @@ mod program {
         }
 
         fn offer(&mut self, offer: &NetworkOffer<'_>) -> Result<OfferId, Errno> {
+            self.slots.try_reserve(1).map_err(|_| Errno::OutOfMemory)?;
             let slot = if let Some(slot) = self.served.iter().position(Option::is_none) {
                 slot
             } else {
@@ -331,6 +379,17 @@ mod program {
                 let _ = tairix_rt::fsserve_ctl(id, FsserveCtl::Withdraw);
                 return Err(Errno::OutOfMemory);
             }
+            if self.slots.try_insert(id.get(), slot).is_err() {
+                let _ = tairix_rt::waitset_ctl(
+                    self.set,
+                    WaitSetOp::Del,
+                    WaitSourceKind::Endpoint,
+                    endpoint,
+                    token,
+                );
+                let _ = tairix_rt::fsserve_ctl(id, FsserveCtl::Withdraw);
+                return Err(Errno::OutOfMemory);
+            }
             self.served[slot] = Some(Offered {
                 offer: id,
                 endpoint,
@@ -341,19 +400,16 @@ mod program {
 
         fn withdraw(&mut self, offer: OfferId) {
             let _ = tairix_rt::fsserve_ctl(offer, FsserveCtl::Withdraw);
-            let set = self.set;
-            for (slot, entry) in self.served.iter_mut().enumerate() {
-                if entry.as_ref().is_some_and(|held| held.offer == offer) {
-                    if let Some(held) = entry.take() {
-                        let _ = tairix_rt::waitset_ctl(
-                            set,
-                            WaitSetOp::Del,
-                            WaitSourceKind::Endpoint,
-                            held.endpoint,
-                            SERVED | slot as u64,
-                        );
-                    }
+            self.release(offer);
+        }
+
+        fn abandon(&mut self, offer: OfferId) -> Abandon {
+            match tairix_rt::fsserve_ctl(offer, FsserveCtl::Abandon) {
+                Ok(()) | Err(Errno::NotFound) => {
+                    self.release(offer);
+                    Abandon::Gone
                 }
+                Err(_) => Abandon::Kept,
             }
         }
 
@@ -388,6 +444,18 @@ mod program {
 
         fn alive(&mut self, offer: OfferId) {
             let _ = tairix_rt::fsserve_ctl(offer, FsserveCtl::Alive);
+        }
+
+        fn report(&mut self, offer: OfferId, standing: Standing) {
+            let _ = tairix_rt::fsserve_ctl(offer, FsserveCtl::Standing(standing));
+        }
+
+        fn read_floor(&mut self) -> FloorAsk {
+            if self.floor.submit(()) {
+                FloorAsk::Read(self.floor.collect().unwrap_or(ConfigReading::Unavailable))
+            } else {
+                FloorAsk::Asked
+            }
         }
     }
 
@@ -472,6 +540,7 @@ mod program {
             let caller = Caller {
                 uid: origin.uid(),
                 session: origin.login_session(),
+                process: origin.proc_id(),
             };
             let len = len.min(NETSHARE_MAX_REQUEST);
             front.call(now, ticket, caller, &mut request[..len]);
@@ -487,9 +556,10 @@ mod program {
             let _ = serve_session_stdio(&mut ConnectionWorker::new());
             return 0;
         }
-        let Ok(set) = u64::try_from(tairix_rt::waitset_create()) else {
+        let Ok(reactor) = WaitSet::create() else {
             return unavailable("the reactor wait-set could not be created");
         };
+        let set = reactor.handle();
         let Ok(resolver) = Worker::queued(look_up, None, WorkerWake::create(), RESOLVER_QUEUE)
         else {
             return unavailable("the resolver's queue could not be committed");
@@ -519,11 +589,43 @@ mod program {
                 "the kernel refused the memory-pressure wake",
             );
         }
+        let floor = Arc::new(FloorDesk::new(read_floor, false, WorkerWake::create()));
+        let threaded = Worker::start(&floor).is_ok()
+            && floor.wake().read_end().is_some_and(|fd| {
+                reactor
+                    .add(WaitSourceKind::Stream, u64::from(fd), TOKEN_FLOOR)
+                    .is_ok()
+            });
+        if !threaded {
+            // Unthreaded, it reads on the loop within its bound: slower, never
+            // wrong. A worker whose answers no wake would bring is let go.
+            floor.stop();
+            record(
+                FLOOR_UNTHREADED,
+                Level::Warn,
+                "smbfs: the SMB floor is read on the service's own thread",
+                "the kernel refused the floor's reader its thread or its wake",
+            );
+        }
+        let configuration = u64::from(NoticeTopic::Configuration.as_u32());
+        let followed = reactor
+            .add(WaitSourceKind::SystemNotice, configuration, TOKEN_CONFIG)
+            .is_ok();
+        if !followed {
+            record(
+                CONFIG_UNWATCHED,
+                Level::Warn,
+                "smbfs: the SMB floor is read again for every connection",
+                "the configuration's notice cannot be watched",
+            );
+        }
         let host = RtHost {
             set,
             deliveries: Vec::new(),
             resolver: Arc::clone(&resolver),
             served: Vec::new(),
+            slots: HashMap::with_hasher(BuildFastHash::new()),
+            floor,
         };
         let caching = Caching {
             memory: tairix_procinfo::memory_total_for_budget(&IpcTransport),
@@ -535,6 +637,10 @@ mod program {
         else {
             return unavailable("the front's buffers could not be committed");
         };
+        if !followed {
+            front.configuration_unfollowed();
+        }
+        front.configuration_moved(tairix_rt::clock_get());
         record(
             SERVICE_STARTED,
             Level::Info,
@@ -578,6 +684,13 @@ mod program {
                 TOKEN_PRESSURE => {
                     if tairix_procinfo::pressure::refresh() {
                         front.pressure_changed();
+                    }
+                }
+                TOKEN_CONFIG => front.configuration_moved(now),
+                TOKEN_FLOOR => {
+                    front.host_mut().floor.wake().drain();
+                    if let Some(floor) = front.host_mut().floor.collect() {
+                        front.floor_read(now, floor);
                     }
                 }
                 token if front.host_mut().served_token(token).is_some() => {

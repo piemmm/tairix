@@ -20,6 +20,7 @@ use alloc::vec::Vec;
 use tairix_abi::time::Duration64;
 use tairix_abi::{Errno, FileId, LimitKind, ResourceLimit};
 use tairix_resref::{ResourceRef, TargetClass};
+use tairix_util::secret::SecretRefusal;
 
 use crate::error::ParseError;
 use crate::job::{Pid, Signal, WaitOutcome};
@@ -318,9 +319,9 @@ pub trait Elevator {
     ///
     /// # Errors
     ///
-    /// Returns the host's [`Errno`] when echo cannot be suppressed (fail
-    /// closed — a password must never render) or the read fails.
-    fn read_secret(&self, buf: &mut [u8]) -> Result<usize, Errno>;
+    /// Why no line was read: echo could not be suppressed (fail closed — a
+    /// password must never render), or the read failed.
+    fn read_secret(&self, buf: &mut [u8]) -> Result<usize, SecretRefusal>;
 
     /// Run `program` with the arguments `args` as `username` after the
     /// supervisor re-authenticates `password`, blocking until it exits;
@@ -370,8 +371,8 @@ impl From<Errno> for Denied {
 pub(crate) struct NullElevator;
 
 impl Elevator for NullElevator {
-    fn read_secret(&self, _buf: &mut [u8]) -> Result<usize, Errno> {
-        Err(Errno::NotImplemented)
+    fn read_secret(&self, _buf: &mut [u8]) -> Result<usize, SecretRefusal> {
+        Err(SecretRefusal::NoTerminal(Errno::NotImplemented))
     }
 
     fn elevate(

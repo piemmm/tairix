@@ -68,7 +68,9 @@ prefix (`--rev`). `--` ends option parsing: every later argument is a
 path. The long format's link-count column is the count the
 filesystem itself records (a format that keeps none answers `1`), and
 owner/group render as numeric ids — the GNU numeric fallback — because
-name resolution needs the capability-gated user database.
+name resolution needs the capability-gated user database. A `+` after the
+mode marks an entry an access-control list decides beside its mode, as in
+GNU.
 
 ## Symbolic links
 

@@ -27,7 +27,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use tairix_abi::account::MAX_PASSWORD_LEN;
-use tairix_util::secret::wipe;
+use tairix_util::secret::{wipe, SecretRefusal};
 
 use crate::builtin::BuiltinContext;
 use crate::host::Denied;
@@ -54,27 +54,28 @@ pub(crate) fn elevate(ctx: &mut BuiltinContext<'_>, args: &[String]) -> i32 {
     }
     let operands: Vec<&str> = rest.iter().map(String::as_str).collect();
 
-    ctx.console.write_stdout(&format!(
+    ctx.console.write_stderr(&format!(
         "Password for {username}: ",
         username = quote_if_needed(username)
     ));
     let mut secret = [0u8; MAX_PASSWORD_LEN];
-    let result = match ctx.elevator.read_secret(&mut secret) {
-        Ok(len) => match core::str::from_utf8(&secret[..len]) {
-            // An empty password is offered as-is: whether it verifies is the
-            // supervisor's decision, not a spelling the shell pre-judges.
-            Ok(password) => ctx.elevator.elevate(username, password, program, &operands),
-            // Refuse malformed input locally without ever sending it — the
-            // same errno the wire decoder gives a bad encoding.
-            Err(_) => Err(Denied::Refused(tairix_abi::Errno::LengthOutOfRange)),
-        },
-        Err(err) => Err(Denied::Refused(err)),
-    };
+    // An empty password is offered as-is: whether it verifies is the
+    // supervisor's decision, not a spelling the shell pre-judges.
+    let result = ctx
+        .elevator
+        .read_secret(&mut secret)
+        .and_then(|len| core::str::from_utf8(&secret[..len]).map_err(|_| SecretRefusal::NotText))
+        .map(|password| ctx.elevator.elevate(username, password, program, &operands));
     wipe(&mut secret);
 
     match result {
-        Ok(exit_code) => exit_code,
-        Err(Denied::Cooling(retry_after)) => {
+        Err(why) => {
+            ctx.console
+                .write_stderr(&format!("elevate: no password was read: {why}\n"));
+            USAGE_ERROR
+        }
+        Ok(Ok(exit_code)) => exit_code,
+        Ok(Err(Denied::Cooling(retry_after))) => {
             ctx.console.write_stderr(&format!(
                 "elevate: too many attempts for {username}; try again in {} s\n",
                 retry_after.secs_rounded_up(),
@@ -82,7 +83,7 @@ pub(crate) fn elevate(ctx: &mut BuiltinContext<'_>, args: &[String]) -> i32 {
             ));
             USAGE_ERROR
         }
-        Err(Denied::Refused(err)) => {
+        Ok(Err(Denied::Refused(err))) => {
             ctx.console.write_stderr(&format!("elevate: {err}\n"));
             USAGE_ERROR
         }
@@ -97,6 +98,7 @@ mod tests {
     use alloc::vec::Vec;
     use core::cell::RefCell;
     use tairix_abi::Errno;
+    use tairix_util::secret::SecretRefusal;
 
     /// One posted request: the account, the offered secret, the program,
     /// and the arguments it was to be handed.
@@ -106,7 +108,7 @@ mod tests {
     /// scripted outcome.
     struct ScriptedElevator {
         secret: &'static str,
-        secret_result: Result<(), Errno>,
+        secret_result: Result<(), SecretRefusal>,
         outcome: Result<i32, Denied>,
         calls: RefCell<Vec<Posted>>,
     }
@@ -121,7 +123,7 @@ mod tests {
             }
         }
 
-        fn failing_read(err: Errno) -> Self {
+        fn failing_read(err: SecretRefusal) -> Self {
             Self {
                 secret: "",
                 secret_result: Err(err),
@@ -132,7 +134,7 @@ mod tests {
     }
 
     impl Elevator for ScriptedElevator {
-        fn read_secret(&self, buf: &mut [u8]) -> Result<usize, Errno> {
+        fn read_secret(&self, buf: &mut [u8]) -> Result<usize, SecretRefusal> {
             self.secret_result?;
             let bytes = self.secret.as_bytes();
             buf[..bytes.len()].copy_from_slice(bytes);
@@ -162,7 +164,7 @@ mod tests {
         let mut fixture = Fixture::with_elevator(&elevator);
         let status = fixture.run(&["elevate", "root", "/System/Applications/Tool.app/Run"]);
         assert_eq!(status, Some(42));
-        assert!(fixture.console.stdout().contains("Password for root: "));
+        assert!(fixture.console.stderr().contains("Password for root: "));
         assert_eq!(
             elevator.calls.borrow().as_slice(),
             &[(
@@ -243,7 +245,8 @@ mod tests {
 
     #[test]
     fn a_failed_secret_read_never_posts() {
-        let elevator = ScriptedElevator::failing_read(Errno::PermissionDenied);
+        let elevator =
+            ScriptedElevator::failing_read(SecretRefusal::NoTerminal(Errno::PermissionDenied));
         let mut fixture = Fixture::with_elevator(&elevator);
         let status = fixture.run(&["elevate", "root", "/System/Applications/Tool.app/Run"]);
         assert_eq!(status, Some(1));
@@ -277,10 +280,14 @@ mod tests {
         );
         let mut fixture = Fixture::with_elevator(&elevator);
         assert_eq!(fixture.run(&["elevate", "ro ot", "/p"]), Some(1));
-        assert_eq!(fixture.console.stdout(), "Password for 'ro ot': ");
+        assert_eq!(
+            fixture.console.stdout(),
+            "",
+            "nothing of it on standard output"
+        );
         assert_eq!(
             fixture.console.stderr(),
-            "elevate: too many attempts for 'ro ot'; try again in 1 s\n"
+            "Password for 'ro ot': elevate: too many attempts for 'ro ot'; try again in 1 s\n"
         );
     }
 }

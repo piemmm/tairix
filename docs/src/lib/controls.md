@@ -220,8 +220,9 @@ rows, and that shape is the `form` family's, not each application's. A
 `FieldRow` is one setting: a leading label, an optional secondary description,
 and a trailing slot holding one real `Toggle`, `Checkbox`, `FlagSet`,
 `ComboBox`, `Slider`, `NumberField`, `ColourField`, `TextField`, `Button`, a
-read-only `Reading`, or a stated `Unmeasured` absence of one
-(`FieldRow::choice` and `FieldRow::toggle` build the two commonest). A number
+read-only `Reading`, a read-only `Status` — a standing badged in the one
+`StatusPill` shape, toned by what it means — or a stated `Unmeasured` absence
+of one (`FieldRow::choice` and `FieldRow::toggle` build the two commonest). A number
 or colour slot settles as the keyboard leaves its row, by a key or a press
 elsewhere, and `FieldGroup::set_focus` answers that settle, so moving on never
 loses the durable change; in a form the group's cursor keeps Up and Down, so a

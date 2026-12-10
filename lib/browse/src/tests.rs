@@ -9963,6 +9963,7 @@ use tairix_abi::NodeTimes;
 fn props_stat(kind: FileKind, mode: u32) -> FileStat {
     FileStat {
         kind,
+        acl: false,
         nlink: 1,
         size: 1536,
         allocated: 4096,

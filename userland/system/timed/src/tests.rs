@@ -5,9 +5,8 @@
 //! record, and the audit records — with no processes and no sockets.
 
 use super::{
-    events, retune, Clock, NetworkSettings, NetworkTime, RecordStore, Retune, RtcSource, Step,
-    Timed, TimedConfig, Transport, CONFIG_RETRY_ATTEMPTS, CONFIG_RETRY_BASE_NANOS,
-    RTC_RETRY_ATTEMPTS, RTC_RETRY_BASE_NANOS,
+    events, Clock, NetworkTime, Reactor, RecordStore, RtcSource, Step, Timed, TimedConfig,
+    Transport, Unstarted, Watching, RTC_RETRY_ATTEMPTS, RTC_RETRY_BASE_NANOS,
 };
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -16,7 +15,7 @@ use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use tairix_abi::driver::rtc::RtcStatus;
 use tairix_abi::rtc_ipc::RtcReading;
-use tairix_abi::time::{Duration64, Time64};
+use tairix_abi::time::{Duration64, Time64, NANOS_PER_SEC_U64};
 use tairix_abi::{Errno, FieldValue, WallClockReading, WallTimeState, RELEASE_EPOCH_SECS};
 use tairix_log::{Event, EventId, Sink};
 use tairix_net::addr::{IpAddr, Ipv4Addr};
@@ -26,7 +25,6 @@ use tairix_sandbox::loopback::LoopbackLauncher;
 use tairix_sandbox::timesync::TimeSyncService;
 use tairix_sysconfig::RefreshCadence;
 use tairix_timesync::{select_servers, ServerSelection, ServerSource, SyncRecord, STALE_BOOT_GAP};
-use tairix_util::retry::RetryLadder;
 
 /// One captured record: its event id and its string fields.
 type Recorded = (EventId, Vec<(String, String)>);
@@ -144,6 +142,19 @@ impl RecordStore for FakeStore {
     }
 }
 
+/// The record `store` holds, as the reactor reads it once its volume is
+/// served.
+fn record_in(store: &FakeStore) -> SyncRecord {
+    let watching = Watching {
+        configuration: false,
+        mounts: false,
+        network: false,
+    };
+    Reactor::new(watching)
+        .take_record(store.read())
+        .unwrap_or(SyncRecord::EMPTY)
+}
+
 /// One `(server index, packet)` pair a fake transport was handed.
 type SentPacket = (u8, Vec<u8>);
 
@@ -152,10 +163,41 @@ type SentPacket = (u8, Vec<u8>);
 struct FakeTransport {
     sent: Rc<RefCell<Vec<SentPacket>>>,
     refuse: Option<Errno>,
+    stall: Option<Stall>,
+}
+
+/// How far a transport's two steps move a clock on.
+#[derive(Clone)]
+struct Stall {
+    clock: FakeClock,
+    /// Nanoseconds resolving the server's name takes.
+    route: u64,
+    /// Nanoseconds the stack takes to answer a send, the packet having left
+    /// at its start.
+    send: u64,
+}
+
+impl Stall {
+    fn by(&self, nanos: u64) {
+        let mut monotonic = self.clock.monotonic.borrow_mut();
+        *monotonic = Duration64::from_nanos(monotonic.saturating_total_nanos() + nanos);
+    }
 }
 
 impl Transport for FakeTransport {
-    fn send(&mut self, index: u8, packet: &[u8]) -> Result<(), Errno> {
+    type Route = u8;
+
+    fn route(&mut self, index: u8) -> Result<u8, Errno> {
+        if let Some(stall) = &self.stall {
+            stall.by(stall.route);
+        }
+        Ok(index)
+    }
+
+    fn send(&mut self, &index: &u8, packet: &[u8]) -> Result<(), Errno> {
+        if let Some(stall) = &self.stall {
+            stall.by(stall.send);
+        }
         if let Some(err) = self.refuse {
             return Err(err);
         }
@@ -245,6 +287,15 @@ type TestService = Timed<
     FakeRtc,
 >;
 
+type TestUnstarted = Unstarted<
+    FakeClock,
+    FakeStore,
+    FakeTransport,
+    LoopbackLauncher<fn() -> TimeSyncService>,
+    RecordingSink,
+    FakeRtc,
+>;
+
 /// A wall instant comfortably inside the plausibility window.
 fn plausible() -> Time64 {
     Time64::from_secs(RELEASE_EPOCH_SECS + 86_400)
@@ -286,7 +337,18 @@ fn service_with_rtc(
     sink: RecordingSink,
     rtc: FakeRtc,
 ) -> TestService {
-    Timed::new(TimedConfig {
+    let record = record_in(&store);
+    unstarted(clock, store, sink, rtc).start(record, Some(network_time(transport, selection)))
+}
+
+/// A service that has read its clock chip and decided nothing else yet.
+fn unstarted(
+    clock: FakeClock,
+    store: FakeStore,
+    sink: RecordingSink,
+    rtc: FakeRtc,
+) -> TestUnstarted {
+    Unstarted::new(TimedConfig {
         clock,
         store,
         sandbox: ParserSandbox::new(
@@ -295,7 +357,6 @@ fn service_with_rtc(
         ),
         sink,
         rtc,
-        network: Some(network_time(transport, selection)),
     })
 }
 
@@ -314,17 +375,7 @@ fn network_time(
 
 /// A service whose network time is switched off.
 fn service_off(clock: FakeClock, sink: RecordingSink, rtc: FakeRtc) -> TestService {
-    Timed::new(TimedConfig {
-        clock,
-        store: FakeStore::default(),
-        sandbox: ParserSandbox::new(
-            LoopbackLauncher::new(TimeSyncService::default as fn() -> TimeSyncService),
-            sink.clone(),
-        ),
-        sink,
-        rtc,
-        network: None,
-    })
+    unstarted(clock, FakeStore::default(), sink, rtc).start(SyncRecord::EMPTY, None)
 }
 
 /// Seconds from the NTP epoch (1900) to the Unix epoch (1970).
@@ -800,7 +851,6 @@ fn the_event_ids_are_frozen_inside_the_reserved_range() {
     for id in [
         events::SERVICE_READY,
         events::SERVICE_UNAVAILABLE,
-        events::SERVERS_FROM_FALLBACK,
         events::CLOCK_SET,
         events::CLOCK_SET_REFUSED,
         events::SAMPLE_REFUSED,
@@ -818,7 +868,7 @@ fn the_event_ids_are_frozen_inside_the_reserved_range() {
         events::NETWORK_TIME_CHANGED,
         events::CLOCK_DOUBTED,
         events::CONFIG_REFUSED,
-        events::CONFIG_NOT_FOLLOWED,
+        events::NOTICE_NOT_FOLLOWED,
     ] {
         assert!(
             (events::TIMED_RANGE_START..events::TIMED_RANGE_END).contains(&id.0),
@@ -829,81 +879,9 @@ fn the_event_ids_are_frozen_inside_the_reserved_range() {
     assert_eq!(events::RTC_WRITEBACK_REFUSED, EventId(23_017));
     assert_eq!(events::NETWORK_TIME_CHANGED, EventId(23_018));
     assert_eq!(events::CLOCK_DOUBTED, EventId(23_019));
-    assert_eq!(events::CONFIG_NOT_FOLLOWED, EventId(23_021));
+    assert_eq!(events::NOTICE_NOT_FOLLOWED, EventId(23_021));
     assert_eq!(events::TIMED_RANGE_START, 23_000);
     assert_eq!(events::TIMED_RANGE_END, 24_000);
-}
-
-/// The service starts before the root holding its store is mounted, so its first read finds nothing. The ladder must arm on that, or
-/// the service never re-reads and the clock is never set — which is exactly
-/// what stranded it when a failed open was mistaken for a volume-less boot.
-#[test]
-fn the_reread_ladder_arms_whenever_no_server_is_configured() {
-    let armed = RetryLadder::arm(0, CONFIG_RETRY_BASE_NANOS, CONFIG_RETRY_ATTEMPTS, false)
-        .expect("an unconfigured service re-reads");
-    assert_eq!(armed.at, CONFIG_RETRY_BASE_NANOS);
-}
-
-/// Nothing to wait for once a server is known.
-#[test]
-fn the_reread_ladder_stays_disarmed_when_a_server_is_configured() {
-    assert_eq!(
-        RetryLadder::arm(0, CONFIG_RETRY_BASE_NANOS, CONFIG_RETRY_ATTEMPTS, true),
-        None
-    );
-}
-
-/// The rungs double and the ladder is finite, so a machine that genuinely has
-/// no server configured stops reading instead of re-reading for the whole
-/// boot. The window must still outlast a lease arriving over a slow link by a
-/// wide margin.
-#[test]
-fn the_reread_ladder_doubles_and_is_spent_after_its_attempts() {
-    let mut rung =
-        RetryLadder::arm(0, CONFIG_RETRY_BASE_NANOS, CONFIG_RETRY_ATTEMPTS, false).expect("armed");
-    let mut at = rung.at;
-    let mut climbed = 1;
-    while rung.advance(at) {
-        assert!(rung.at > at, "each rung waits longer than the last");
-        at = rung.at;
-        climbed += 1;
-    }
-    assert_eq!(climbed, CONFIG_RETRY_ATTEMPTS);
-    // Rungs on time sum to (2^attempts - 1) base waits: ~17 minutes, against
-    // a lease measured in seconds once a link is up.
-    let window = u64::from(2u32.pow(CONFIG_RETRY_ATTEMPTS) - 1) * CONFIG_RETRY_BASE_NANOS;
-    assert_eq!(at, window);
-    assert!(
-        at >= 600_000_000_000,
-        "the window must outlast a slow lease, got {at} ns"
-    );
-}
-
-/// The deadline is absolute, so a rung reached late schedules from when it
-/// actually ran rather than compounding the lateness.
-#[test]
-fn a_late_rung_schedules_from_the_moment_it_ran() {
-    let mut rung =
-        RetryLadder::arm(0, CONFIG_RETRY_BASE_NANOS, CONFIG_RETRY_ATTEMPTS, false).expect("armed");
-    let late = rung.at + 60_000_000_000;
-    assert!(rung.advance(late));
-    assert_eq!(rung.at, late + 2 * CONFIG_RETRY_BASE_NANOS);
-}
-
-/// A clock near the end of its range must not wrap the deadline backwards and
-/// fire the ladder continuously.
-#[test]
-fn the_ladder_saturates_instead_of_wrapping_a_late_clock() {
-    let mut rung = RetryLadder::arm(
-        u64::MAX,
-        CONFIG_RETRY_BASE_NANOS,
-        CONFIG_RETRY_ATTEMPTS,
-        false,
-    )
-    .expect("armed");
-    assert_eq!(rung.at, u64::MAX);
-    assert!(rung.advance(u64::MAX));
-    assert_eq!(rung.at, u64::MAX);
 }
 
 // --- The board's real-time clock ----------------------------------------
@@ -1193,6 +1171,271 @@ fn switching_network_time_off_shuts_the_evaluation_worker_down() {
     assert!(!svc.evaluating());
 }
 
+/// A request is stamped once its server's name is resolved and before the
+/// stack has it: resolving is no part of the round trip, and a stamp taken
+/// after the stack answered could fall after the packet left, making a prompt
+/// reply's round trip short or negative.
+#[test]
+fn a_request_is_stamped_between_resolving_and_sending() {
+    const NONCE: u64 = 0xDEAD_BEEF_FEED_FACE;
+    const SEND: u64 = 5_000_000;
+    const FLIGHT: u64 = 20_000_000;
+    let clock = FakeClock::unset();
+    let transport = FakeTransport {
+        stall: Some(Stall {
+            clock: clock.clone(),
+            route: 300_000_000,
+            send: SEND,
+        }),
+        ..FakeTransport::default()
+    };
+    let sink = RecordingSink::default();
+    let mut svc = service(
+        clock.clone(),
+        FakeStore::default(),
+        transport,
+        configured(),
+        sink,
+    );
+    let due = svc.next_deadline().expect("a query is scheduled");
+    *clock.monotonic.borrow_mut() = due;
+    assert_eq!(svc.poll(due, NONCE), Step::Queried(0));
+    let at = Duration64::from_nanos(clock.monotonic().saturating_total_nanos() + FLIGHT);
+    let Step::ClockSet(update) = svc.on_datagram(at, &reply(NONCE, plausible())) else {
+        panic!("a well-formed reply sets the clock");
+    };
+    assert_eq!(update.round_trip, Duration64::from_nanos(SEND + FLIGHT));
+}
+
+/// A request that never left reached no server, so it holds back no later
+/// one: a replacement half asks when its own decision says, not a poll floor
+/// after the attempt.
+#[test]
+fn a_request_that_never_left_holds_back_no_later_one() {
+    let clock = FakeClock::unset();
+    let refusing = FakeTransport {
+        refuse: Some(Errno::NetworkUnreachable),
+        ..FakeTransport::default()
+    };
+    let sink = RecordingSink::default();
+    let mut svc = service(
+        clock.clone(),
+        FakeStore::default(),
+        refusing,
+        fallback(),
+        sink,
+    );
+    let due = svc.next_deadline().expect("a query is scheduled");
+    *clock.monotonic.borrow_mut() = due;
+    assert_eq!(svc.poll(due, 1), Step::NotSent(Errno::NetworkUnreachable));
+    svc.replace_network(Some(network_time(FakeTransport::default(), configured())));
+    let next = svc.next_deadline().expect("a query is scheduled");
+    assert!(
+        next.saturating_total_nanos()
+            < due.saturating_total_nanos() + tairix_net::ntp::MIN_POLL.saturating_total_nanos(),
+        "held a poll floor after a request that never left, until {next:?}"
+    );
+}
+
+/// A Kiss-o'-Death retires its server for the boot: a later half naming it
+/// again, as a network that keeps renaming its servers may, never asks it.
+#[test]
+fn a_server_retired_this_boot_is_never_asked_by_a_later_half() {
+    let clock = FakeClock::unset();
+    let transport = FakeTransport::default();
+    let sink = RecordingSink::default();
+    let mut svc = service(
+        clock.clone(),
+        FakeStore::default(),
+        transport.clone(),
+        configured(),
+        sink,
+    );
+    let (nonce, at) = in_flight(&mut svc);
+    let mut kiss = reply(nonce, plausible());
+    kiss[1] = 0;
+    kiss[12..16].copy_from_slice(b"DENY");
+    assert_eq!(svc.on_datagram(at, &kiss), Step::NoSample);
+    let renamed = select_servers(&[String::from("a.test"), String::from("c.test")], &[]);
+    svc.replace_network(Some(network_time(transport, renamed)));
+    for nonce in [5, 6] {
+        let due = svc.next_deadline().expect("a query is scheduled");
+        *clock.monotonic.borrow_mut() = due;
+        let mut step = svc.poll(due, nonce);
+        while step == Step::Idle {
+            let next = svc.next_deadline().expect("a retry is scheduled");
+            *clock.monotonic.borrow_mut() = next;
+            step = svc.poll(next, nonce);
+        }
+        assert_eq!(step, Step::Queried(1), "a.test refused this boot");
+    }
+}
+
+/// The correction is measured against the clock as it read when the reply
+/// arrived, not when the service came to it: a clock that was right then is
+/// neither reported wrong nor stepped.
+#[test]
+fn a_correction_is_measured_as_of_receipt() {
+    const LATE: u64 = 5 * NANOS_PER_SEC_U64;
+    let clock = FakeClock::reading(
+        plausible().saturating_add(Duration64::from_nanos(LATE)),
+        WallTimeState::Trusted,
+    );
+    let sink = RecordingSink::default();
+    let mut svc = service(
+        clock.clone(),
+        FakeStore::default(),
+        FakeTransport::default(),
+        configured(),
+        sink,
+    );
+    let (nonce, at) = in_flight(&mut svc);
+    *clock.monotonic.borrow_mut() = Duration64::from_nanos(at.saturating_total_nanos() + LATE);
+    let Step::ClockSet(update) = svc.on_datagram(at, &reply(nonce, plausible())) else {
+        panic!("a well-formed reply sets the clock");
+    };
+    assert!(!update.stepped, "{update:?}");
+    assert!(
+        update.correction < Some(Duration64::from_secs(1)),
+        "{update:?}"
+    );
+}
+
+/// A replacement made while a request is in flight abandons it and asks
+/// again exactly when the poll floor after it ends: no sooner, since the
+/// abandoned request reached a server, and no later, since its answer is lost.
+#[test]
+fn a_replacement_during_a_request_asks_when_the_floor_ends() {
+    let clock = FakeClock::unset();
+    let sink = RecordingSink::default();
+    let mut svc = service(
+        clock.clone(),
+        FakeStore::default(),
+        FakeTransport::default(),
+        configured(),
+        sink,
+    );
+    let due = svc.next_deadline().expect("a query is scheduled");
+    *clock.monotonic.borrow_mut() = due;
+    assert_eq!(svc.poll(due, 1), Step::Queried(0));
+    svc.replace_network(Some(network_time(FakeTransport::default(), fallback())));
+    assert_eq!(
+        svc.next_deadline(),
+        Some(due.saturating_add(tairix_net::ntp::MIN_POLL))
+    );
+}
+
+/// A server's rate limit is its own: a half built after the one it was asked
+/// of, naming the server again, waits the widened limit out rather than
+/// asking at the poll floor.
+#[test]
+fn a_rate_limit_holds_across_a_replacement() {
+    let only = || select_servers(&[String::from("a.test")], &[]);
+    let rate = |nonce| {
+        let mut kiss = reply(nonce, plausible());
+        kiss[1] = 0;
+        kiss[12..16].copy_from_slice(b"RATE");
+        kiss
+    };
+    let clock = FakeClock::unset();
+    let transport = FakeTransport::default();
+    let sink = RecordingSink::default();
+    let mut svc = service(
+        clock.clone(),
+        FakeStore::default(),
+        transport.clone(),
+        only(),
+        sink,
+    );
+    let (nonce, at) = in_flight(&mut svc);
+    assert_eq!(svc.on_datagram(at, &rate(nonce)), Step::NoSample);
+    let held = svc.next_deadline().expect("held off");
+    *clock.monotonic.borrow_mut() = held;
+    assert_eq!(svc.poll(held, nonce + 1), Step::Queried(0));
+    let again = Duration64::from_nanos(held.saturating_total_nanos() + 20_000_000);
+    assert_eq!(svc.on_datagram(again, &rate(nonce + 1)), Step::NoSample);
+    let widened = svc.next_deadline().expect("held off longer");
+
+    svc.replace_network(Some(network_time(transport, only())));
+    assert_eq!(svc.next_deadline(), Some(widened));
+}
+
+/// A replacement asks no later than the half it replaces would have, so a
+/// network renaming its servers can never postpone a refresh.
+#[test]
+fn a_replacement_never_postpones_the_next_query() {
+    let clock = FakeClock::reading(plausible(), WallTimeState::Trusted);
+    let sink = RecordingSink::default();
+    let mut svc = service(
+        clock.clone(),
+        FakeStore::default(),
+        FakeTransport::default(),
+        configured(),
+        sink,
+    );
+    let before = svc.next_deadline().expect("a refresh is scheduled");
+    assert!(
+        before > Duration64::from_secs(3_600),
+        "a believed clock waits"
+    );
+    advance(&clock, 3_600);
+    svc.replace_network(Some(network_time(FakeTransport::default(), reconfigured())));
+    let after = svc.next_deadline().expect("a refresh is scheduled");
+    assert!(after <= before, "postponed from {before:?} to {after:?}");
+}
+
+/// The sample is the true time when the reply was taken; however long its
+/// evaluation took — a worker started for it among it — is added before the
+/// clock is set.
+#[test]
+fn a_sample_is_applied_as_of_when_it_is_applied() {
+    let clock = FakeClock::unset();
+    let sink = RecordingSink::default();
+    let mut svc = service(
+        clock.clone(),
+        FakeStore::default(),
+        FakeTransport::default(),
+        configured(),
+        sink,
+    );
+    let (nonce, at) = in_flight(&mut svc);
+    *clock.monotonic.borrow_mut() =
+        Duration64::from_nanos(at.saturating_total_nanos() + 400_000_000);
+    let Step::ClockSet(update) = svc.on_datagram(at, &reply(nonce, plausible())) else {
+        panic!("a well-formed reply sets the clock");
+    };
+    let ahead = update.wall.saturating_duration_since(plausible());
+    assert!(
+        (Duration64::from_nanos(400_000_000)..Duration64::from_nanos(420_000_000)).contains(&ahead),
+        "the evaluation's 400 ms was added, got {ahead:?}"
+    );
+    assert_eq!(
+        clock.sets.borrow().first().map(|set| set.0),
+        Some(update.wall)
+    );
+}
+
+/// The clock chip is read as the service is built, before the start-up's
+/// readings of other services can delay it.
+#[test]
+fn the_clock_chip_is_read_before_anything_is_decided() {
+    let clock = FakeClock::unset();
+    let sink = RecordingSink::default();
+    let svc = unstarted(
+        clock.clone(),
+        FakeStore::default(),
+        sink.clone(),
+        FakeRtc::holding(plausible()),
+    );
+    assert_eq!(
+        clock.sets.borrow().first().map(|set| set.1),
+        Some(WallTimeState::Firmware)
+    );
+    assert!(!sink.saw(events::SERVICE_READY), "nothing else decided yet");
+    let _ = svc.start(SyncRecord::EMPTY, None);
+    assert!(sink.saw(events::SERVICE_READY));
+}
+
 #[test]
 fn switching_network_time_on_asks_promptly_but_never_inside_the_poll_floor() {
     let clock = FakeClock::reading(plausible(), WallTimeState::Adjusted);
@@ -1322,7 +1565,7 @@ fn a_record_read_once_the_store_is_reachable_doubts_a_chip_that_went_back() {
     let seen = Time64::from_secs(plausible().secs() + 86_400);
     *store.document.borrow_mut() = Some(SyncRecord::EMPTY.synced_at(seen).to_bytes().to_vec());
     advance(&clock, 30);
-    svc.store_reachable(5);
+    svc.store_reachable(record_in(&store), 5);
     assert_eq!(
         sink.field(events::CLOCK_DOUBTED, "urgency").as_deref(),
         Some("went_backwards")
@@ -1335,7 +1578,7 @@ fn a_record_read_once_the_store_is_reachable_doubts_a_chip_that_went_back() {
                 + tairix_timesync::INITIAL_DELAY_SPAN.saturating_total_nanos()
     );
     // Reachable twice changes nothing more.
-    svc.store_reachable(6);
+    svc.store_reachable(record_in(&store), 6);
     assert_eq!(sink.count(events::CLOCK_DOUBTED), 1);
 }
 
@@ -1363,7 +1606,7 @@ fn a_sync_before_the_store_was_reachable_is_kept_and_written_once_it_is() {
     let older = Time64::from_secs(plausible().secs() - 3_600);
     *store.document.borrow_mut() = Some(SyncRecord::EMPTY.synced_at(older).to_bytes().to_vec());
     store.write_result.set(None);
-    svc.store_reachable(5);
+    svc.store_reachable(record_in(&store), 5);
     let kept = SyncRecord::EMPTY.synced_at(older).synced_at(update.wall);
     assert_eq!(svc.record(), kept);
     let written = store.document.borrow().clone().expect("a record");
@@ -1372,84 +1615,4 @@ fn a_sync_before_the_store_was_reachable_is_kept_and_written_once_it_is() {
         !sink.saw(events::CLOCK_DOUBTED),
         "a clock synced this boot is believed"
     );
-}
-
-// --- Following the configuration ------------------------------------------
-
-fn settings(on: bool, configured: &[&str], refresh: RefreshCadence) -> NetworkSettings {
-    NetworkSettings {
-        on,
-        configured: configured.iter().map(|name| String::from(*name)).collect(),
-        refresh: refresh.interval(),
-    }
-}
-
-fn no_lease() -> Vec<IpAddr> {
-    Vec::new()
-}
-
-#[test]
-fn switching_network_time_off_and_on_is_answered_in_kind() {
-    let on = settings(true, &[], RefreshCadence::Daily);
-    let off = settings(false, &[], RefreshCadence::Daily);
-    assert_eq!(
-        retune(&on, Some(ServerSource::Fallback), &off, no_lease),
-        Retune::Off
-    );
-    assert_eq!(retune(&off, None, &off, no_lease), Retune::Keep);
-    assert_eq!(
-        retune(&off, None, &on, no_lease),
-        Retune::Select(fallback())
-    );
-}
-
-#[test]
-fn an_operators_server_change_applies_whatever_its_tier() {
-    let named = settings(true, &["a.test", "b.test"], RefreshCadence::Daily);
-    let renamed = settings(true, &["c.test"], RefreshCadence::Daily);
-    let cleared = settings(true, &[], RefreshCadence::Daily);
-    assert_eq!(
-        retune(&named, Some(ServerSource::Configured), &renamed, no_lease),
-        Retune::Select(reconfigured())
-    );
-    // Clearing them falls to a worse tier, and that applies too.
-    assert_eq!(
-        retune(&named, Some(ServerSource::Configured), &cleared, no_lease),
-        Retune::Select(fallback())
-    );
-    assert_eq!(
-        retune(&named, Some(ServerSource::Configured), &named, || panic!(
-            "an operator's servers outrank the lease, so it is not asked for"
-        )),
-        Retune::Keep
-    );
-}
-
-#[test]
-fn only_a_strictly_better_tier_replaces_the_servers_in_use() {
-    let held = settings(true, &[], RefreshCadence::Daily);
-    let lease = || vec![IpAddr::V4(Ipv4Addr::new(192, 168, 66, 1))];
-    let other_lease = || vec![IpAddr::V4(Ipv4Addr::new(192, 168, 66, 2))];
-    assert_eq!(
-        retune(&held, Some(ServerSource::Fallback), &held, lease),
-        Retune::Select(select_servers(&[], &lease()))
-    );
-    assert_eq!(
-        retune(&held, Some(ServerSource::Network), &held, other_lease),
-        Retune::Keep,
-        "a renewed lease naming another server keeps the rotation it has"
-    );
-}
-
-#[test]
-fn a_cadence_change_alone_applies_in_place() {
-    let held = settings(true, &["a.test"], RefreshCadence::Daily);
-    let next = settings(true, &["a.test"], RefreshCadence::SixHours);
-    assert_eq!(
-        retune(&held, Some(ServerSource::Configured), &next, no_lease),
-        Retune::Refresh(RefreshCadence::SixHours.interval())
-    );
-    let off = settings(false, &["a.test"], RefreshCadence::SixHours);
-    let still_off = settings(false, &["b.test"], RefreshCadence::Weekly);
-    assert_eq!(retune(&off, None, &still_off, no_lease), Retune::Keep);
 }

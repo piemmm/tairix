@@ -4,7 +4,7 @@
 extern crate alloc;
 
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -12,8 +12,9 @@ use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use super::{
     is_host_name, is_share_name, Connect, Credentials, DialectFloor, Endpoint, MountEntry,
     MountState, NetshareError, NetshareReply, NetshareRequest, Op, Pin, Records, Rejection,
-    ShareEntry, Shares, Shortfall, ACCOUNT_NAME_MAX, HOST_MAX, MOUNTS_MAX, NETSHARE_ENDPOINT,
-    NETSHARE_MAX_REPLY, NETSHARE_MAX_REQUEST, REMARK_MAX, SHARES_MAX, SHARE_NAME_MAX, SMB_PORT,
+    ShareEntry, ShareHost, ShareSource, Shares, Shortfall, ACCOUNT_NAME_MAX, HOST_MAX, MOUNTS_MAX,
+    NETSHARE_ENDPOINT, NETSHARE_MAX_REPLY, NETSHARE_MAX_REQUEST, REMARK_MAX, SHARES_MAX,
+    SHARE_NAME_MAX, SHARE_SOURCE_MAX, SMB_PORT,
 };
 use crate::account::MAX_PASSWORD_LEN;
 use crate::ipc::is_reserved_endpoint;
@@ -831,4 +832,243 @@ fn a_reply_out_of_shape_is_refused() {
     let mut no_offer = mounts.clone();
     no_offer[offer_at..offer_at + 8].copy_from_slice(&[0; 8]);
     assert_eq!(NetshareReply::decode(&no_offer), Err(Errno::OutOfRange));
+}
+
+fn host(text: &str) -> Option<ShareHost<'_>> {
+    ShareHost::parse(text)
+}
+
+fn link(name: &str) -> [u8; IF_NAME_LEN] {
+    crate::net_ipc::if_name_field(name).expect("a link name")
+}
+
+#[test]
+fn a_host_is_a_name_or_an_address() {
+    assert_eq!(
+        host("office"),
+        Some(ShareHost {
+            name: "office",
+            address: None,
+            interface: None,
+        })
+    );
+    assert_eq!(
+        host("192.0.2.7"),
+        Some(ShareHost {
+            name: "192.0.2.7",
+            address: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7))),
+            interface: None,
+        })
+    );
+    let v6: Ipv6Addr = "2001:db8::1".parse().expect("address");
+    for written in ["2001:db8::1", "[2001:db8::1]"] {
+        assert_eq!(
+            host(written),
+            Some(ShareHost {
+                name: "2001:db8::1",
+                address: Some(IpAddr::V6(v6)),
+                interface: None,
+            }),
+            "{written}"
+        );
+    }
+}
+
+#[test]
+fn a_link_local_address_is_named_with_its_link_and_only_then() {
+    let v6: Ipv6Addr = "fe80::1".parse().expect("address");
+    assert_eq!(
+        host("[fe80::1%eth0]"),
+        Some(ShareHost {
+            name: "fe80::1",
+            address: Some(IpAddr::V6(v6)),
+            interface: Some(link("eth0")),
+        })
+    );
+    assert_eq!(host("fe80::1"), None, "a link-local address needs its link");
+    assert_eq!(host("[fe80::1]"), None);
+    assert_eq!(
+        host("[2001:db8::1%eth0]"),
+        None,
+        "a link names nothing for a global address"
+    );
+    assert_eq!(host("[fe80::1%]"), None);
+    assert_eq!(
+        host("[fe80::1%Eth0]"),
+        None,
+        "a link is named as the grammar takes"
+    );
+    assert_eq!(host("[fe80::1%averyverylongname]"), None);
+}
+
+#[test]
+fn a_host_a_request_cannot_carry_is_refused() {
+    for refused in [
+        "",
+        "off ice",
+        "off\\ice",
+        "off/ice",
+        "off\u{7}ice",
+        "[192.0.2.7]",
+        "[office]",
+        "[2001:db8::1",
+        "2001:db8::1]",
+        "office]",
+        "office:445",
+    ] {
+        assert_eq!(host(refused), None, "{refused:?}");
+    }
+    let longest = "h".repeat(HOST_MAX);
+    assert!(host(&longest).is_some());
+    assert_eq!(host(&"h".repeat(HOST_MAX + 1)), None);
+}
+
+#[test]
+fn a_host_address_that_is_no_one_machine_is_refused() {
+    for refused in [
+        "0.0.0.0",
+        "255.255.255.255",
+        "224.0.0.251",
+        "::",
+        "ff02::fb",
+        "[ff02::fb]",
+    ] {
+        assert_eq!(host(refused), None, "{refused}");
+    }
+}
+
+#[test]
+fn a_share_source_names_a_host_and_a_share() {
+    let parsed = |source| ShareSource::parse(source).expect("a source");
+    let photos = parsed("//office/photos");
+    assert_eq!((photos.host.name, photos.share), ("office", "photos"));
+    assert_eq!(parsed("//office/photos/"), photos, "one trailing slash");
+    let linked = parsed("//[fe80::1%eth0]/Fotos ñ");
+    assert_eq!(
+        (linked.host.name, linked.host.interface, linked.share),
+        ("fe80::1", Some(link("eth0")), "Fotos ñ")
+    );
+    let bare = parsed("//2001:db8::1/c$");
+    assert_eq!((bare.host.name, bare.share), ("2001:db8::1", "c$"));
+}
+
+#[test]
+fn a_source_that_names_no_share_is_refused() {
+    for refused in [
+        "office/photos",
+        "/office/photos",
+        "\\\\office\\photos",
+        "//office",
+        "//office/",
+        "//office//",
+        "//office/photos//",
+        "//office/photos/2024",
+        "///photos",
+        "//[fe80::1%eth0]photos",
+        "//[fe80::1%eth0/photos",
+        "//fe80::1/photos",
+        "//office/pho\u{1}tos",
+    ] {
+        assert_eq!(ShareSource::parse(refused), None, "{refused:?}");
+    }
+    let longest = "s".repeat(SHARE_NAME_MAX);
+    assert!(ShareSource::parse(&format!("//office/{longest}")).is_some());
+    assert_eq!(ShareSource::parse(&format!("//office/{longest}s")), None);
+}
+
+#[test]
+fn a_source_is_spelled_back_in_the_one_form_every_spelling_reads_as() {
+    for (written, spelled) in [
+        ("//office/photos", "//office/photos"),
+        ("//192.0.2.7/c$", "//192.0.2.7/c$"),
+        ("//[2001:db8::1]/s", "//[2001:db8::1]/s"),
+        ("//2001:db8::1/s/", "//[2001:db8::1]/s"),
+        ("//2001:DB8:0:0::1/s", "//[2001:db8::1]/s"),
+        ("//[fe80::1%eth0]/Fotos ñ", "//[fe80::1%eth0]/Fotos ñ"),
+    ] {
+        let source = ShareSource::parse(written).expect("a source");
+        assert_eq!(source.to_string(), spelled, "{written}");
+        assert_eq!(
+            ShareSource::parse(spelled).map(|again| again.to_string()),
+            Some(String::from(spelled)),
+            "{spelled} reads back as itself"
+        );
+    }
+    let named = ShareSource {
+        host: ShareHost {
+            name: "office.local",
+            address: Some(IpAddr::V6("fe80::1".parse().expect("address"))),
+            interface: Some(link("eth0")),
+        },
+        share: "photos",
+    };
+    assert_eq!(
+        named.to_string(),
+        "//office.local/photos",
+        "a name's link is where it was found, not part of it"
+    );
+    let global = ShareSource {
+        host: ShareHost {
+            name: "2001:db8::1",
+            address: Some(IpAddr::V6("2001:db8::1".parse().expect("address"))),
+            interface: Some(link("eth0")),
+        },
+        share: "photos",
+    };
+    assert_eq!(
+        global.to_string(),
+        "//[2001:db8::1]/photos",
+        "nor a global address's"
+    );
+    assert_eq!(
+        ShareSource::parse(&global.to_string()).map(|again| again.to_string()),
+        Some(global.to_string()),
+        "so its spelling reads back"
+    );
+    let longest = ShareSource {
+        host: ShareHost {
+            name: &"h".repeat(HOST_MAX),
+            address: None,
+            interface: None,
+        },
+        share: &"\u{1F600}".repeat(SHARE_NAME_MAX),
+    };
+    assert_eq!(longest.to_string().len(), SHARE_SOURCE_MAX);
+}
+
+#[test]
+fn a_host_reaches_its_endpoint_on_the_port_given() {
+    let host = host("[fe80::1%eth0]").expect("host");
+    let endpoint = host.endpoint(4450);
+    assert_eq!(endpoint.host, "fe80::1");
+    assert_eq!(endpoint.address, host.address);
+    assert_eq!(endpoint.interface, host.interface);
+    assert_eq!(endpoint.port, 4450);
+}
+
+#[test]
+fn a_dialect_floor_has_one_spelling_and_the_higher_binds() {
+    for floor in DialectFloor::ALL {
+        assert_eq!(DialectFloor::from_name(floor.as_str()), Some(floor));
+    }
+    assert_eq!(
+        DialectFloor::ALL.map(DialectFloor::as_str),
+        ["3.0", "3.0.2", "3.1.1"]
+    );
+    for refused in ["3", "3.02", "3.11", "3.1", "2.1", "", "3.0 "] {
+        assert_eq!(DialectFloor::from_name(refused), None, "{refused:?}");
+    }
+    assert_eq!(
+        DialectFloor::Smb302.max(DialectFloor::Smb300),
+        DialectFloor::Smb302
+    );
+    assert_eq!(DialectFloor::default(), DialectFloor::Smb300);
+    assert!(
+        DialectFloor::ALL.windows(2).all(|pair| pair[0] < pair[1]),
+        "oldest first, so the last is the strictest"
+    );
+    assert_eq!(
+        DialectFloor::ALL.iter().max(),
+        Some(&DialectFloor::STRICTEST)
+    );
 }

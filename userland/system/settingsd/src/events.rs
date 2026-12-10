@@ -30,11 +30,16 @@ pub const REQUEST_REFUSED: EventId = EventId(34_006);
 /// refused.
 pub const ORIGIN_UNREADABLE: EventId = EventId(34_007);
 
+/// The kernel refused the announcement that the settings documents moved, so
+/// a service following them learns of the move only with the next one
+/// announced, or when it next starts.
+pub const CONFIGURATION_UNANNOUNCED: EventId = EventId(34_008);
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const ALL: [EventId; 8] = [
+    const ALL: [EventId; 9] = [
         SETTINGSD_READY,
         SERVICE_UNAVAILABLE,
         CHANGE_APPLIED,
@@ -43,6 +48,7 @@ mod tests {
         READ_REFUSED,
         REQUEST_REFUSED,
         ORIGIN_UNREADABLE,
+        CONFIGURATION_UNANNOUNCED,
     ];
 
     #[test]

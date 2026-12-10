@@ -1640,133 +1640,49 @@ mod tests {
         }
     }
 
-    /// Every program bundle `discover_app_manifests` finds in the real source
-    /// tree, by manifest name, pinned so dropping or mis-spelling a manifest is
-    /// a loud test diff.
-    const EXPECTED_PROGRAM_BUNDLES: &[&str] = &[
-        "BubbleUniverse",
-        "Clock",
-        "Draw",
-        "Life",
-        "OpenMicro",
-        "PCEmulator",
-        "Paint",
-        "Raytrace",
-        "RetroGames",
-        "Ribbon",
-        "Slideshow",
-        "Starfield",
-        "SystemMonitor",
-        "TAIRiXBridge",
-        "TextEdit",
-        "applib",
-        "audioctl",
-        "audiod",
-        "basename",
-        "blendcheck",
-        "cat",
-        "chmod",
-        "chown",
-        "cinder",
-        "clear",
-        "confd",
-        "configure",
-        "cp",
-        "datetime",
-        "desktop",
-        "devmgr",
-        "df",
-        "dirname",
-        "discoveryd",
-        "dns-sd",
-        "du",
-        "edit",
-        "elsh",
-        "false",
-        "files",
-        "flock",
-        "fontd",
-        "fstree",
-        "gpucheck",
-        "greeter",
-        "groupadd",
-        "groupdel",
-        "head",
-        "host",
-        "label",
-        "link",
-        "ln",
-        "login",
-        "ls",
-        "lspci",
-        "lsusb",
-        "man",
-        "mdadm",
-        "mkdir",
-        "mount",
-        "music",
-        "mv",
-        "netmap",
-        "netstack",
-        "passwd",
-        "patience",
-        "ping",
-        "play",
-        "printf",
-        "ps",
-        "readlink",
-        "recorder",
-        "reset",
-        "rm",
-        "rmdir",
-        "sapper",
-        "seatmgr",
-        "seq",
-        "servicectl",
-        "settings",
-        "settingsd",
-        "sleep",
-        "smbfs",
-        "soundd",
-        "ss",
-        "stat",
-        "stress",
-        "switchboard",
-        "sysinfo",
-        "sysinfod",
-        "sysmon",
-        "tail",
-        "tee",
-        "telnet",
-        "terminal",
-        "thermald",
-        "timed",
-        "top",
-        "traceroute",
-        "true",
-        "unlink",
-        "unmount",
-        "useradd",
-        "userdel",
-        "usermod",
-        "users",
-        "view",
-        "vim",
-        "wc",
-        "whoami",
-        "widgets",
-        "wintersun",
-        "yes",
-    ];
+    /// The programs userland builds that ship as no bundle: PID 1, the
+    /// compiled-in boot floor, and the journal service, whose launch
+    /// `plans/SYSLOG.md` stages.
+    const UNBUNDLED_PROGRAMS: &[&str] = &["tairix-init", "tairix-journald"];
 
     #[test]
     fn discovery_finds_every_program_bundle_in_the_real_tree() {
-        // The walk over the real source tree is the build-time source of truth
-        // for the store.
+        // The walk is the store's source of truth, so it is held to the tree
+        // itself rather than to a list every new bundle would have to join: a
+        // crate that builds a program ships as a bundle the walk finds, so a
+        // dropped or misnamed manifest fails here.
         let userland = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../userland");
         let found = discover_app_manifests(&userland).expect("discovery walks");
-        let names: Vec<&str> = found.iter().map(|d| d.manifest.name.as_str()).collect();
-        assert_eq!(names.as_slice(), EXPECTED_PROGRAM_BUNDLES);
+        assert!(
+            found
+                .windows(2)
+                .all(|pair| pair[0].manifest.name < pair[1].manifest.name),
+            "sorted by bundle name, each name claimed once"
+        );
+        let bundled: std::collections::BTreeSet<&str> =
+            found.iter().map(|app| app.package.as_str()).collect();
+        let crates = tairix_syshelp::bundles::manifest_crates(&userland, "Cargo.toml", |_| {})
+            .expect("the crate walk");
+        let mut programs = 0;
+        for crate_dir in crates {
+            let cargo = std::fs::read_to_string(crate_dir.join("Cargo.toml")).expect("readable");
+            if !cargo.lines().any(|line| line.trim() == "[[bin]]") {
+                continue;
+            }
+            programs += 1;
+            let package = tairix_syshelp::bundles::package_name(&cargo).expect("a package");
+            assert_eq!(
+                bundled.contains(package),
+                !UNBUNDLED_PROGRAMS.contains(&package),
+                "{package} builds a program, so it ships as a bundle beside its own \
+                 {APP_MANIFEST_SOURCE}, unless it is one kept unbundled"
+            );
+        }
+        assert_eq!(
+            programs,
+            found.len() + UNBUNDLED_PROGRAMS.len(),
+            "every bundle builds its program, and every program kept unbundled exists"
+        );
         for app in &found {
             assert!(app.crate_dir.join("Cargo.toml").is_file());
             assert!(!app.package.is_empty());

@@ -51,7 +51,7 @@
 //!   readiness would hand the client an endpoint that does not exist yet.
 //!
 //! A `service`, `enrolled`, or `ondemand` directive may carry trailing
-//! `key=value` options after its account; a `session` carries none. Five are
+//! `key=value` options after its account; a `session` carries none. Seven are
 //! defined:
 //!
 //! * `watchdog=<n>s` — the liveness interval the manager holds the service
@@ -69,13 +69,29 @@
 //!   establishes. A provider is `notify`-ready: what it provides holds from
 //!   its readiness announcement until it stops being ready, never from a
 //!   spawn that has established nothing.
+//! * `ready_within=<n>s` — how long a `notify` start may take to announce
+//!   readiness before it is forced down as having failed, in whole seconds;
+//!   90 unless declared. Declared for an `immediate` service it is a
+//!   contradiction.
 //! * `ready=immediate|notify` — whether a successful spawn is readiness or
 //!   the service announces it. A service whose readiness is something only it
 //!   can observe — an endpoint bound, the hardware it found settled — is
 //!   `notify`; a provider and an `ondemand` service are `notify` without
 //!   saying so, and declaring either `immediate` is a contradiction.
+//! * `after=<service>[,<service>…]` — the services, each declared by an
+//!   earlier `service` or `enrolled` directive, this one is started after:
+//!   once each has settled — announced readiness, ended, failed for good, or
+//!   had its readiness window close. An order, not a requirement — one that
+//!   fails releases it — so a service that asks a `notify` one something as it
+//!   starts is never started before that one answers, and is never held down
+//!   by its failure; an order after an `immediate` one is an order after its
+//!   spawn. Naming only earlier
+//!   directives keeps every order acyclic; an `ondemand` service starts when a
+//!   client asks, so ordering one is a contradiction, and a service that
+//!   `requires=` a condition may never start, so it cannot be followed.
 //!
-//! Each defaults to off (no watchdog, `never`, no conditions, `immediate`).
+//! Each defaults to off (no watchdog, `never`, no conditions, `immediate`, no
+//! order).
 //! An unknown option or value, a repeated option or condition, contradictory
 //! options, or an option on a `session` refuses the whole config rather than
 //! being ignored: a misspelled liveness interval that silently meant
@@ -152,7 +168,10 @@ pub const DEFAULT_CONFIG: &str = "\
 # TAIRiX PID 1 startup configuration (plans/PI.md P6b / P11): the console,
 # the boot-floor services, the enrolled and on-demand ones, and the login
 # session, each under its own service account (plans/USERS.md).
-# `sysinfod` starts first so its endpoint is published before any client asks.
+# `sysinfod` announces readiness once its endpoint is bound, and every service
+# that asks it something as it starts is ordered after it, so none asks an
+# endpoint not yet there, and none is held down if it fails. It restarts on
+# failure, since every program's view of the machine is lost while it is down.
 # `netstack` and `audiod` start before `devmgr`, which hands them the NIC and
 # sound-device channels it binds. `netstack` provides `network-up` once its
 # endpoints answer, and is the floor's one watchdog holder: a wedged stack is a
@@ -163,27 +182,27 @@ pub const DEFAULT_CONFIG: &str = "\
 # Those whose crash would leave the machine silent, unconfigurable or without
 # its `.local` names restart on failure. `timed`, `discoveryd`, `thermald` and
 # `smbfs` are `enrolled`, so an administrator's `disable` survives a reboot:
-# `timed` starts after `netstack` and paces its own retries, `discoveryd`
-# requires `network-up`, so a stack relaunch takes it down and brings it back,
-# `thermald` restarts on failure, since the fan's line is undriven while it is
-# down, and `smbfs` restarts on failure but does not require `network-up`: a
-# stack relaunch drops its connections, which it re-establishes, rather than
-# taking every mounted share down with it. `fontd`
-# is `ondemand`: only a graphical consumer wants glyphs, so it starts when one
-# asks the manager to connect to it.
+# `timed` restarts on failure, since nothing keeps the clock while it is down;
+# `discoveryd` requires `network-up`, so a stack relaunch takes it down and
+# brings it back; `thermald` restarts on failure, since the fan's line is
+# undriven while it is down; and `smbfs` restarts on failure but does not
+# require `network-up`: a stack relaunch drops its connections, which it
+# re-establishes, rather than taking every mounted share down with it.
+# `fontd` is `ondemand`: only a graphical consumer wants glyphs, so it starts
+# when one asks the manager to connect to it.
 console
-service /System/Services/sysinfod.app/Run sysinfod
+service /System/Services/sysinfod.app/Run sysinfod restart=on-failure ready=notify
 service /System/Services/netstack.app/Run netstack watchdog=30s restart=on-failure provides=network-up
 service /System/Services/audiod.app/Run audiod
-service /System/Services/soundd.app/Run soundd restart=on-failure ready=notify
-service /System/Services/devmgr.app/Run devmgr ready=notify
+service /System/Services/soundd.app/Run soundd restart=on-failure ready=notify after=sysinfod
+service /System/Services/devmgr.app/Run devmgr ready=notify after=sysinfod
 service /System/Services/seatmgr.app/Run seatmgr
 service /System/Services/confd.app/Run confd
 service /System/Services/settingsd.app/Run settingsd restart=on-failure ready=notify
-enrolled /System/Services/timed.app/Run timed
+enrolled /System/Services/timed.app/Run timed restart=on-failure after=sysinfod
 enrolled /System/Services/discoveryd.app/Run discoveryd restart=on-failure requires=network-up
-enrolled /System/Services/thermald.app/Run thermald restart=on-failure
-enrolled /System/Services/smbfs.app/Run smbfs restart=on-failure
+enrolled /System/Services/thermald.app/Run thermald restart=on-failure after=sysinfod
+enrolled /System/Services/smbfs.app/Run smbfs restart=on-failure after=sysinfod
 ondemand /System/Services/fontd.app/Run fontd
 session /System/Services/login.app/Run login
 ";
@@ -304,7 +323,7 @@ pub enum ConfigError {
     TooManyServices,
     /// A directive's trailing option was not a well-formed
     /// `watchdog=<n>s` with a non-zero whole-second count.
-    MalformedWatchdog,
+    MalformedInterval,
     /// A directive carried a trailing token that is not a `key=value`
     /// option, names an option the parser does not define for it, or gives
     /// one an unknown value.
@@ -313,8 +332,12 @@ pub enum ConfigError {
     /// option, twice.
     RepeatedOption,
     /// A directive's options contradict each other or its directive: an
-    /// `immediate` provider or `ondemand` service.
+    /// `immediate` provider or `ondemand` service, an ordered `ondemand`
+    /// service, or an order on a service that waits on a condition.
     ConflictingOptions,
+    /// An `after=` option named a service no earlier `service` or `enrolled`
+    /// directive declares.
+    UndeclaredOrder,
 }
 
 impl fmt::Display for ConfigError {
@@ -331,10 +354,13 @@ impl fmt::Display for ConfigError {
             Self::ConsoleRequired => "startup config omits the required `console` directive",
             Self::SessionRequired => "startup config omits the required `session` directive",
             Self::TooManyServices => "startup config declares too many `service` directives",
-            Self::MalformedWatchdog => "a startup directive's watchdog option is malformed",
+            Self::MalformedInterval => "a startup directive's interval option is malformed",
             Self::UnknownOption => "a startup directive names an unknown option",
             Self::RepeatedOption => "a startup directive repeats an option",
             Self::ConflictingOptions => "a startup directive's options contradict each other",
+            Self::UndeclaredOrder => {
+                "a startup directive is ordered after a service not declared before it"
+            }
         };
         f.write_str(message)
     }
@@ -364,6 +390,11 @@ pub struct Launch<'a> {
     pub provides: Conditions,
     /// How the service reaches readiness.
     pub readiness: ReadinessKind,
+    /// How long a `notify` start may take to announce readiness.
+    pub ready_within: Duration64,
+    /// The comma-separated names of the services it is started after, empty
+    /// for none.
+    pub after: &'a str,
 }
 
 impl<'a> Launch<'a> {
@@ -378,7 +409,14 @@ impl<'a> Launch<'a> {
             requires: Conditions::NONE,
             provides: Conditions::NONE,
             readiness: ReadinessKind::Immediate,
+            ready_within: tairix_init::DEFAULT_READY_WINDOW,
+            after: "",
         }
+    }
+
+    /// The names of the services it is started after.
+    pub fn after(&self) -> impl Iterator<Item = &'a str> {
+        self.after.split(',').filter(|name| !name.is_empty())
     }
 }
 
@@ -511,6 +549,7 @@ impl<'a> StartupConfig<'a> {
                 "service" => {
                     let launch =
                         parse_launch(argument.ok_or(ConfigError::MissingArgument)?, false)?;
+                    ordered_after_declared(&launch, &services[..service_count], &[])?;
                     // `service` is repeatable; overflow fails closed rather
                     // than overrunning the fixed array.
                     if service_count >= MAX_SERVICES {
@@ -522,6 +561,11 @@ impl<'a> StartupConfig<'a> {
                 "enrolled" => {
                     let launch =
                         parse_launch(argument.ok_or(ConfigError::MissingArgument)?, false)?;
+                    ordered_after_declared(
+                        &launch,
+                        &services[..service_count],
+                        &enrolled[..enrolled_count],
+                    )?;
                     if enrolled_count >= MAX_ENROLLED_SERVICES {
                         return Err(ConfigError::TooManyServices);
                     }
@@ -638,6 +682,42 @@ fn parse_session(argument: &str) -> Result<Launch<'_>, ConfigError> {
     Ok(Launch::plain(path, uid))
 }
 
+/// Refuse `launch` if it is ordered after a service none of the directives
+/// declared before it — `floor` and `enrolled` — names, or after one that
+/// waits on a condition, which may never hold and would hold it too.
+fn ordered_after_declared(
+    launch: &Launch<'_>,
+    floor: &[Launch<'_>],
+    enrolled: &[Launch<'_>],
+) -> Result<(), ConfigError> {
+    for name in launch.after() {
+        let before = floor
+            .iter()
+            .chain(enrolled)
+            .find(|before| service_name(before.path) == name)
+            .ok_or(ConfigError::UndeclaredOrder)?;
+        if !before.requires.is_empty() {
+            return Err(ConfigError::ConflictingOptions);
+        }
+    }
+    Ok(())
+}
+
+/// Validate an `after=` option's value: one or more names, none empty and
+/// none repeated.
+fn parse_after(list: &str) -> Result<&str, ConfigError> {
+    let mut names = list.split(',');
+    if names.clone().any(str::is_empty) {
+        return Err(ConfigError::UnknownOption);
+    }
+    while let Some(name) = names.next() {
+        if names.clone().any(|other| other == name) {
+            return Err(ConfigError::RepeatedOption);
+        }
+    }
+    Ok(list)
+}
+
 /// Parse a service argument — `<path> <account> [<key>=<value>…]` — into a
 /// validated [`Launch`], each option at most once.
 ///
@@ -651,10 +731,13 @@ fn parse_launch(argument: &str, announced: bool) -> Result<Launch<'_>, ConfigErr
     let mut requires = None;
     let mut provides = None;
     let mut ready = None;
+    let mut ready_within = None;
+    let mut after = None;
     for option in fields {
         let (key, value) = option.split_once('=').ok_or(ConfigError::UnknownOption)?;
         let repeated = match key {
-            "watchdog" => watchdog.replace(parse_watchdog(value)?).is_some(),
+            "watchdog" => watchdog.replace(parse_seconds(value)?).is_some(),
+            "ready_within" => ready_within.replace(parse_seconds(value)?).is_some(),
             "restart" => restart
                 .replace(RestartPolicy::from_name(value).ok_or(ConfigError::UnknownOption)?)
                 .is_some(),
@@ -663,6 +746,7 @@ fn parse_launch(argument: &str, announced: bool) -> Result<Launch<'_>, ConfigErr
             "ready" => ready
                 .replace(ReadinessKind::from_name(value).ok_or(ConfigError::UnknownOption)?)
                 .is_some(),
+            "after" => after.replace(parse_after(value)?).is_some(),
             _ => return Err(ConfigError::UnknownOption),
         };
         if repeated {
@@ -670,6 +754,9 @@ fn parse_launch(argument: &str, announced: bool) -> Result<Launch<'_>, ConfigErr
         }
     }
     let plain = Launch::plain(path, uid);
+    if announced && after.is_some() {
+        return Err(ConfigError::ConflictingOptions);
+    }
     let provides = provides.unwrap_or(plain.provides);
     let must_announce = announced || !provides.is_empty();
     let readiness = match ready {
@@ -680,33 +767,39 @@ fn parse_launch(argument: &str, announced: bool) -> Result<Launch<'_>, ConfigErr
         None if must_announce => ReadinessKind::Notify,
         None => plain.readiness,
     };
+    if ready_within.is_some() && readiness != ReadinessKind::Notify {
+        return Err(ConfigError::ConflictingOptions);
+    }
     Ok(Launch {
         watchdog: watchdog.unwrap_or(plain.watchdog),
         restart: restart.unwrap_or(plain.restart),
         requires: requires.unwrap_or(plain.requires),
         provides,
         readiness,
+        ready_within: ready_within.unwrap_or(plain.ready_within),
+        after: after.unwrap_or(plain.after),
         ..plain
     })
 }
 
-/// Parse a `watchdog=` option's value — `<n>s` — into its interval.
+/// Parse an interval option's value — `<n>s` — the one grammar `watchdog=`
+/// and `ready_within=` share.
 ///
 /// The `s` suffix is required and the count is whole seconds: a bare number
-/// would leave the unit to the reader, and a watchdog misread by a factor of
+/// would leave the unit to the reader, and an interval misread by a factor of
 /// a thousand either kills every healthy service or watches none of them.
-/// Zero is refused rather than silently meaning "unwatched", because a
-/// directive that bothers to spell the option meant to ask for one.
-fn parse_watchdog(value: &str) -> Result<Duration64, ConfigError> {
+/// Zero is refused rather than silently meaning "none", because a directive
+/// that bothers to spell the option meant to ask for one.
+fn parse_seconds(value: &str) -> Result<Duration64, ConfigError> {
     let digits = value
         .strip_suffix('s')
-        .ok_or(ConfigError::MalformedWatchdog)?;
+        .ok_or(ConfigError::MalformedInterval)?;
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(ConfigError::MalformedWatchdog);
+        return Err(ConfigError::MalformedInterval);
     }
-    let secs: i64 = digits.parse().map_err(|_| ConfigError::MalformedWatchdog)?;
+    let secs: i64 = digits.parse().map_err(|_| ConfigError::MalformedInterval)?;
     if secs == 0 {
-        return Err(ConfigError::MalformedWatchdog);
+        return Err(ConfigError::MalformedInterval);
     }
     Ok(Duration64::from_secs(secs))
 }
@@ -815,22 +908,26 @@ mod tests {
             config.session(),
             Launch::plain("/System/Services/login.app/Run", tairix_users::LOGIN_UID.0)
         );
-        // `sysinfod` is launched before `netstack`/`devmgr` so the
-        // introspection endpoint is published before any client queries it;
+        // `sysinfod` announces readiness once its endpoint is bound, and the
+        // services that query it as they start are ordered after it;
         // `netstack` is launched before `devmgr` so it is ready when `devmgr`
         // binds discovered NIC device channels to it, and `audiod` before
         // `devmgr` for the same reason with sound devices. `confd` needs
         // nothing from the others and nothing needs it before an application
         // runs.
         // `timed` is not here: it is the enrolment-governed tier, asserted
-        // separately below.
+        // in its own test.
         assert_eq!(
             config.services(),
             &[
-                Launch::plain(
-                    "/System/Services/sysinfod.app/Run",
-                    tairix_users::SYSINFOD_UID.0
-                ),
+                Launch {
+                    restart: RestartPolicy::OnFailure,
+                    readiness: ReadinessKind::Notify,
+                    ..Launch::plain(
+                        "/System/Services/sysinfod.app/Run",
+                        tairix_users::SYSINFOD_UID.0,
+                    )
+                },
                 // The floor's one watchdog holder, so its options are part
                 // of what the default config is asserted to mean.
                 Launch {
@@ -850,6 +947,7 @@ mod tests {
                 Launch {
                     restart: RestartPolicy::OnFailure,
                     readiness: ReadinessKind::Notify,
+                    after: "sysinfod",
                     ..Launch::plain(
                         "/System/Services/soundd.app/Run",
                         tairix_users::SOUNDD_UID.0,
@@ -857,6 +955,7 @@ mod tests {
                 },
                 Launch {
                     readiness: ReadinessKind::Notify,
+                    after: "sysinfod",
                     ..Launch::plain(
                         "/System/Services/devmgr.app/Run",
                         tairix_users::DEVMGR_UID.0,
@@ -877,13 +976,22 @@ mod tests {
                 },
             ],
         );
+    }
+
+    #[test]
+    fn default_config_enrols_the_governed_tier_and_starts_fontd_on_demand() {
+        let config = StartupConfig::parse(DEFAULT_CONFIG).expect("default config parses");
         // The enrolment-governed tier, so a user who turns automatic
         // time-setting, link-local discovery or the fan's control off keeps
         // it off across a reboot.
         assert_eq!(
             config.enrolled(),
             &[
-                Launch::plain("/System/Services/timed.app/Run", tairix_users::TIMED_UID.0),
+                Launch {
+                    restart: RestartPolicy::OnFailure,
+                    after: "sysinfod",
+                    ..Launch::plain("/System/Services/timed.app/Run", tairix_users::TIMED_UID.0)
+                },
                 Launch {
                     restart: RestartPolicy::OnFailure,
                     requires: network_up(),
@@ -894,6 +1002,7 @@ mod tests {
                 },
                 Launch {
                     restart: RestartPolicy::OnFailure,
+                    after: "sysinfod",
                     ..Launch::plain(
                         "/System/Services/thermald.app/Run",
                         tairix_users::THERMALD_UID.0,
@@ -901,6 +1010,7 @@ mod tests {
                 },
                 Launch {
                     restart: RestartPolicy::OnFailure,
+                    after: "sysinfod",
                     ..Launch::plain("/System/Services/smbfs.app/Run", tairix_users::SMBFS_UID.0)
                 },
             ],
@@ -1069,7 +1179,7 @@ mod tests {
                 alloc::format!("console\nservice /a.app/Run netstack {bad}\nsession /x login\n");
             assert_eq!(
                 StartupConfig::parse(&text),
-                Err(ConfigError::MalformedWatchdog),
+                Err(ConfigError::MalformedInterval),
                 "{bad}"
             );
         }
@@ -1080,6 +1190,40 @@ mod tests {
             ),
             Err(ConfigError::UnknownOption),
         );
+    }
+
+    /// A `notify` service may take longer than the default to come up when
+    /// it says so; an `immediate` one has no window to lengthen.
+    #[test]
+    fn a_readiness_window_is_declared_for_a_notify_service_alone() {
+        let text = "console\n\
+                    service /a.app/Run devmgr ready=notify ready_within=300s\n\
+                    session /x login\n";
+        let config = StartupConfig::parse(text).expect("options parse");
+        assert_eq!(
+            config.services()[0].ready_within,
+            Duration64::from_secs(300)
+        );
+        let defaulted = "console\nservice /a.app/Run devmgr ready=notify\nsession /x login\n";
+        assert_eq!(
+            StartupConfig::parse(defaulted).expect("parses").services()[0].ready_within,
+            tairix_init::DEFAULT_READY_WINDOW
+        );
+        for (bad, refusal) in [
+            ("ready_within=300s", ConfigError::ConflictingOptions),
+            (
+                "ready=notify ready_within=300",
+                ConfigError::MalformedInterval,
+            ),
+            (
+                "ready=notify ready_within=0s",
+                ConfigError::MalformedInterval,
+            ),
+        ] {
+            let text =
+                alloc::format!("console\nservice /a.app/Run devmgr {bad}\nsession /x login\n");
+            assert_eq!(StartupConfig::parse(&text), Err(refusal), "{bad}");
+        }
     }
 
     #[test]
@@ -1170,6 +1314,78 @@ mod tests {
             ),
         ] {
             assert_eq!(parse(directive), Err(refusal), "{directive}");
+        }
+    }
+
+    #[test]
+    fn an_order_names_only_services_declared_before_it() {
+        let text = "console\n\
+                    service /sysinfod.app/Run sysinfod ready=notify\n\
+                    service /soundd.app/Run soundd after=sysinfod\n\
+                    enrolled /smbfs.app/Run smbfs after=sysinfod,soundd\n\
+                    enrolled /timed.app/Run timed after=smbfs\n\
+                    session /x login\n";
+        let config = StartupConfig::parse(text).expect("orders parse");
+        assert!(config.services()[0].after().next().is_none());
+        assert!(config.services()[1].after().eq(["sysinfod"]));
+        assert!(config.enrolled()[0].after().eq(["sysinfod", "soundd"]));
+        assert!(config.enrolled()[1].after().eq(["smbfs"]));
+        let floor = "service /sysinfod.app/Run sysinfod\n";
+        for (directives, refusal) in [
+            // Declared later, or never: refusing both keeps every order acyclic.
+            (
+                "service /soundd.app/Run soundd after=sysinfod\n\
+                 service /sysinfod.app/Run sysinfod",
+                ConfigError::UndeclaredOrder,
+            ),
+            (
+                "service /soundd.app/Run soundd after=soundd",
+                ConfigError::UndeclaredOrder,
+            ),
+            (
+                "service /soundd.app/Run soundd after=sysinfo",
+                ConfigError::UndeclaredOrder,
+            ),
+            // A service is named by its bundle, never by its account.
+            (
+                "service /a.app/Run sysinfod\nservice /soundd.app/Run soundd after=sysinfod",
+                ConfigError::UndeclaredOrder,
+            ),
+            // A floor service is never ordered after one an administrator
+            // may disable.
+            (
+                "enrolled /smbfs.app/Run smbfs\nservice /soundd.app/Run soundd after=smbfs",
+                ConfigError::UndeclaredOrder,
+            ),
+        ] {
+            let text = alloc::format!("console\n{directives}\nsession /x login\n");
+            assert_eq!(StartupConfig::parse(&text), Err(refusal), "{directives}");
+        }
+        for (option, refusal) in [
+            ("after=", ConfigError::UnknownOption),
+            ("after=sysinfod,", ConfigError::UnknownOption),
+            (",after=sysinfod", ConfigError::UnknownOption),
+            ("after=sysinfod,sysinfod", ConfigError::RepeatedOption),
+            ("after=sysinfod after=sysinfod", ConfigError::RepeatedOption),
+        ] {
+            let text = alloc::format!(
+                "console\n{floor}service /soundd.app/Run soundd {option}\nsession /x login\n"
+            );
+            assert_eq!(StartupConfig::parse(&text), Err(refusal), "{option}");
+        }
+        for directives in [
+            // A client's connect starts it, not the boot.
+            "service /sysinfod.app/Run sysinfod\nondemand /fontd.app/Run fontd after=sysinfod",
+            // What waits on a condition may never start, and would hold it.
+            "service /discoveryd.app/Run discoveryd requires=network-up\n\
+             enrolled /smbfs.app/Run smbfs after=discoveryd",
+        ] {
+            let text = alloc::format!("console\n{directives}\nsession /x login\n");
+            assert_eq!(
+                StartupConfig::parse(&text),
+                Err(ConfigError::ConflictingOptions),
+                "{directives}"
+            );
         }
     }
 

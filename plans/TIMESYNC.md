@@ -247,18 +247,48 @@ non-empty tier wins **outright**; tiers are never merged.
 - **A network-supplied server carries its address**, so it needs no resolver:
   a machine whose only DNS advice would have come from the same lease still
   keeps time. Its audit name is the address's text, never parsed back.
-- **`ServerSource` is `Ord`ered worst-to-best**, so a caller compares tiers
-  rather than re-deriving the precedence, and a running engine's servers are
-  replaced only by a *strictly better* tier. An equal-tier change (a renewed
-  lease naming a different server) would reset the rotation and backoff and
-  forget which servers had refused, which costs more than it buys; the
-  re-selection ladder's finite length bounds that churn instead.
+- **The servers in use follow the current selection.** The service runs what
+  the settings in force and the network's current offer select, and replaces
+  its servers only when that selection — tier and servers both — differs from
+  the one running: a lease naming other servers replaces them, as a moved
+  machine's must, and one withdrawn leaves the fallback. A notice that moved
+  something else changes nothing, so the engine's rotation and backoff survive
+  every equal reading, and a replacement's first request waits out `MIN_POLL`
+  after the last that left, so no lease change can make a server asked more
+  often than the poll floor allows.
 - **The learned set is advice, not authority.** It reaches `timed` through the
   ungated `NET_TIME_SERVERS` system-information query (`netstack`'s
   `TimeServers` broker read, fronted by `sysinfod`) and is a set of addresses
   to *ask*. Every sample one returns is still nonce-gated and
   plausibility-checked in the §4 sandbox before any clock moves, so a hostile
-  DHCP server can misdirect a query but cannot set a clock.
+  DHCP server can misdirect a query but cannot set a clock. It is read on the
+  network stack's `Network` notice, which moves whenever an interface's
+  addresses or the servers its leases name do, so a lease arriving at any time
+  after start-up is used and nothing is polled for one.
+- **No relay stands between the operator's servers and the clock.** `timed`
+  reads `system.conf` itself under its own `CAP_FS_ACCESS`
+  (`SystemConfigFile::read_effective`, the layered read the kernel's
+  introspection uses), on the settings service's `Configuration` notice. The
+  operator's `time.servers` is the defence against a hostile network's advice,
+  so it must not pass through a service every process can reach; only the
+  offer, which is advice anyway, comes through the `sysinfod` relay.
+- **A replacement keeps what matters of the half it replaces.** It asks no
+  later than that half would have, so no change of servers postpones a query;
+  its first request waits out `MIN_POLL` after the last that left, whatever
+  later brings it forward; and what each server's Kiss-o'-Death codes asked
+  this boot — retirement, a widened rate limit — still holds, the service
+  carrying each server's standing (`ServerStanding`) across replacements in a
+  bounded list, the oldest forgotten first. A change
+  the offer alone asks for applies at most once per `MIN_POLL`, so a network
+  renaming its servers faster costs one change and one query a `MIN_POLL`;
+  the operator's changes apply at once. Notices that would read the offer are
+  spaced a second apart.
+- **A sample is measured where the packet is.** The network stack stamps each
+  datagram as it takes it from its interface (`SocketDatagram::received_at`),
+  a request is stamped just before the stack has it, after any name
+  resolution its send needed, and a sample is applied as of the moment it is
+  applied, its correction measured against the clock as it read at receipt,
+  so no work the service does in between is counted as time on the wire.
 
 ## 4. Security: the authority split
 
@@ -365,8 +395,8 @@ asked, and whether the clock service runs at all.
   network and keeps the clock chip, which is read at every start either way —
   unenrolling the service instead would leave a machine with a healthy
   battery-backed clock `Unset` at every boot. `timed` follows the
-  configuration while it runs (a directory watch, `timed` README) and applies a
-  change at once: off abandons the query in flight; on queries as promptly as
+  configuration while it runs (the settings service's `Configuration` notice,
+  `timed` README) and applies a change at once: off abandons the query in flight; on queries as promptly as
   an unset clock would (`SyncReason::SwitchedOn`); a changed server list
   replaces the servers in use; a changed cadence applies in place, keeping
   what the engine learned of its servers. A replacement's first request waits
@@ -484,13 +514,17 @@ Each stage leaves the whole-project §7 gate green before it is reported done.
   and the x86_64/riscv64 embedded spawn floor.
 - **Config availability is a boot-order fact, not a bug.** The store lives on
   the root volume and the service starts before it is mounted, so the first
-  read normally precedes the mount. The reactor then waits on the mount
-  table's notice (`lib/rt::follow`), which the kernel publishes when the root
-  comes to be served, however long the unlock takes; that wake arms the
-  configuration watch, which carries every later change (TS-6), and reads the
-  record. A DHCP lease acquired after start-up is picked up on a bounded
-  doubling one-shot ladder (8 attempts, ~17 minutes, parking between them;
-  TS-7).
+  read normally finds the root not served. The reactor waits on the settings
+  service's `Configuration` notice, published whenever what the store holds
+  moves — the root coming to be served, however long the unlock takes, and
+  every later change (TS-6) — and reads the store itself; the wake that first
+  finds the root served, on that notice or the mount table's, also reads the
+  record, which lives in the same tree. Until a reading lands the defaults
+  apply, whatever kept it from landing — a root not served, a layer that could
+  not be read, a document refused — so a configuration nobody could read is
+  never taken for network time switched off, and a failed reading is asked
+  again until one lands. A DHCP lease acquired after start-up arrives on the
+  `Network` notice (TS-7).
 - **Every socket client's delivery port is process-private.** The kernel's
   port registry is machine-wide, so a fixed well-known id would let a
   long-lived process deny another its deliveries for the boot;
@@ -509,12 +543,14 @@ Each stage leaves the whole-project §7 gate green before it is reported done.
   had no positive witness, because a spoofed packet is deliberately not
   audited (per-packet audit of an injected flood is itself a denial of
   service).
-- The configuration re-read ladder arms on any selection below the
-  `Configured` tier. A root not yet served is never a reason to stop looking
-  for the store: its `open` answers `NotImplemented`, which the follow treats
-  as not there yet, waiting on the mount table's notice rather than on the
-  ladder. Pinned by host tests over `ConfigRetry`, which lives in the engine
-  half so it is testable at all, and over `lib/rt::follow`.
+- The reactor's decisions (`tairix_timed::Reactor`) live in the engine half so
+  they are testable at all: what each wake reads, in what order, and what the
+  readings ask of the service; `src/run.rs` only takes the readings and makes
+  the syscalls. A root not yet served is never a reason to stop looking for
+  the store: the read answers `NotImplemented`, which
+  `tairix_procinfo::config_reading_of` reads as not served yet, and the notice
+  says when it is. Pinned by host tests over `Reactor` and over
+  `config_reading_of`.
 - The `spawn_session` verticals' silence after `login` spawns was **not** the
   §17.1 cooperative-dispatch defect. Their audit sinks keyed PASS on raw
   `ProcessSpawned`/`SyscallInvoked` totals, so adding `timed` to the startup
@@ -591,8 +627,8 @@ hardware-tree order.
 **`timed`** gained the `RtcSource` seam, the RTC read at start-up (before the
 decision matrix, so a board with a chip enters it with a `Firmware` clock),
 the write-back of a validated sample, and audit ids `23013..=23017`. The read
-climbs the same bounded doubling `RetryLadder` the configuration read does,
-since "no userland event says it is there now" is one problem, not two.
+climbs the bounded doubling `RetryLadder`, since no userland event says the
+driver is there now.
 
 **The generic FDT→hardware-tree walk is shared, and riscv64 is on it.**
 aarch64 held the only generic `compatible` walk; riscv64 emitted a root, a
@@ -890,8 +926,8 @@ no-NIC board its `Firmware` clock. The metadata is
 ### TS-6 — Network time on and off
 
 §6 states the design. `Key::TimeNetwork`, `timed`'s replaceable network half
-(`Timed::replace_network`, `Timed::set_refresh`), the configuration watch and
-`tairix_timed::retune`, the poll floor across replacements
+(`Timed::replace_network`, `Timed::set_refresh`), the configuration's notice
+and `tairix_timed::Reactor`, the poll floor across replacements
 (`TimeSync::not_before`), and the record read again once the root is reached
 (`Timed::store_reachable`, `TimeSync::reconsider`), which also gives the
 went-backwards and stale-boot rules the record they never saw before. The Date &
@@ -912,9 +948,11 @@ a stock installation keeps time with no configuration.
   reply carrying both is taken at its option-56 word rather than merged. Both
   are bounded by the same fixed `MAX_ADDRESSES` the router/DNS lists are, and
   the fuzz harnesses assert it.
-- **`Stack::dhcp_ntp_servers()`** is the twin of `dhcp_dns_servers()` over one
-  shared walk of the two live leases (`dhcp_learned`), so acquisition and
-  withdrawal track exactly and neither accessor can drift from the other.
+- **`Stack::leased_servers()`** holds both server sets of the two live leases
+  as their fixed lists, so acquisition and withdrawal track exactly, neither
+  set can drift from the other, and the network stack compares it, with
+  nothing allocated, to announce its `Network` notice when what the leases
+  name moves.
 - **One record type for both server sets.** `NetResolverServer` became
   `NetServerAddr`: an address is an address, so the resolver and time-server
   broker reads share one wire record, one codec, and one unicast check rather
@@ -928,17 +966,16 @@ a stock installation keeps time with no configuration.
   server is `time.servers`, which *outranks* the network's offer; mixing them
   in the stack would destroy the distinction `select_servers` needs.
 - **`lib/timesync::servers`** holds the policy: `FALLBACK_TIME_SERVERS`,
-  `ServerSource` (`Ord`ered worst-to-best), `TimeServer` (a spelling plus the
+  `ServerSource` (where a selection's servers came from), `TimeServer` (a spelling plus the
   address a source already supplied), and `select_servers`. Pure and host
   tested; the crate gained `alloc` for the owned result.
-- **`timed`** takes a `ServerSelection` and a refresh cadence rather than a
-  `SystemConfig`, drops the `tairix-sysconfig` edge from its engine half, and
-  audits the tier as a `source` field on its start-up record. Its reactor
-  re-selects on the existing ladder — one mechanism for both "the root is not
-  mounted yet" and "no lease yet" — replacing servers only on a strictly
-  better tier and disarming at `Configured`. Event 23_003 became
-  `SERVERS_FROM_FALLBACK`: the fact worth recording is no longer "no server
-  was configured" but "the search ended and the fallback stands".
+- **`timed`**'s engine (`Timed`) takes a `ServerSelection` and a refresh
+  cadence rather than a `SystemConfig`; only its reactor's projection reads
+  the configuration's keys. It audits the tier as a `source` field on its
+  start-up and change records.
+  Its reactor follows the lease on the `Network` notice and replaces servers
+  whenever the selection changes. Event 23_003 is retired: no search ends, and
+  the tier in use is on every record that states what the service asks.
 - The QEMU witness is `tairix-test-timed-dhcp-qemu-aarch64`, with **no**
   configured server: the peer's DHCP lease carries option 42 naming itself,
   and the guest must apply the fixture instant. Only a guest that read the

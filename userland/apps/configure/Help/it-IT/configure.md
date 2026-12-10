@@ -94,6 +94,12 @@ interessato — non cambia mai un risultato.
   kilobyte da inattivi e megabyte a buffer pieni: il bilancio porta
   molte connessioni tranquille o meno connessioni attive, secondo quel
   che il carico è davvero.
+- `smb.dialect.floor` — `3.0`, `3.0.2` o `3.1.1`: la versione più
+  vecchia di SMB con cui si raggiunge una condivisione di rete. `3.0` (il
+  valore predefinito) raggiunge ogni server che questo sistema può
+  raggiungere; un minimo più alto rifiuta un server che non lo parli, anche
+  quando una connessione caduta viene ristabilita. Ogni connessione è
+  cifrata, qualunque sia la scelta.
 - `time.servers` — `none` oppure un elenco di server di ora di rete
   separati da virgole, ciascuno un nome host o un indirizzo. `none` (il
   valore predefinito) non indica alcun server proprio: l'orologio viene

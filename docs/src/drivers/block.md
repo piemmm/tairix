@@ -1051,7 +1051,9 @@ Rigid Disk Block partitions attaches nothing and is never offered as
 blank), and the naming
 policy, which names a volume from itself: its own label in kebab case
 (`My Backup Disk` is `my-backup-disk`; FAT32's read from the root-directory
-label entry), else `<transport>_<fingerprint>` (`usb_25cm`); a label
+label entry), else `<transport>_<fingerprint>` (`usb_25cm`) — a network
+share, from the label its server offered (its own name), else its source,
+else `network_<fingerprint>`; a label
 already in use, or one spelling a root-view entry, a storage resolver or a
 resource namespace, takes `_<fingerprint>` of the volume's own identity,
 lengthened while taken. A label never yields `_`, so it cannot spell

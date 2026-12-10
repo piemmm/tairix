@@ -15,7 +15,6 @@ fault its policy meets and otherwise sleeps.
 |---|---|
 | `CAP_GPIO` | the fan's header line: claim, switch, release |
 | `CAP_SYSINFO_HW` | the hardware tree, its generation, and the sensors' channels |
-| `CAP_FS_ACCESS` | `system.conf` and the watch on its directory |
 | `CAP_IPC_BIND_PRIVILEGED` | the reserved `THERMAL_ENDPOINT` |
 | `CAP_LOG_EMIT` | its records, events 32 000–32 999 |
 
@@ -40,9 +39,10 @@ fault its policy meets and otherwise sleeps.
 
 ## Waking
 
-Its wait set: the status endpoint, the configuration's directory watch (the
-mount table's notice until that directory exists), and the hardware tree's
-generation. Its deadline is an automatic fan's next sample, or a call the
+Its wait set: the status endpoint, the settings service's `Configuration`
+notice, on which `system.conf` is read again through the ungated
+`SYSTEM_CONFIG` query (so it holds no filesystem access), and the hardware
+tree's generation. Its deadline is an automatic fan's next sample, or a call the
 header left unanswered asked again; off, always on, or with no line to
 switch, and owing the header no answer, the service arms none. A call to a
 driver parks on a second set, observing only its reply, for at most a

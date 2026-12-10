@@ -12,24 +12,27 @@
 //! # The reactor
 //!
 //! One wait-set over the delivery port the network stack posts this service's
-//! datagrams to and a watch on the machine configuration, armed with the
-//! timeout the engine's single folded deadline implies. The loop parks; it
-//! never polls. A wake is a datagram (evaluate it in the sandbox worker, apply
-//! the verdict), a configuration change (read it, apply `tairix_timed::retune`'s
-//! answer), or the deadline lapsing (send the next request). With no deadline
-//! left the service parks on the watch alone, since the configuration may yet
-//! switch network time on or name a server; only with no watch either does it
-//! exit, rather than hold a task and a bound port doing nothing.
+//! datagrams to, the settings service's notice that the configuration moved,
+//! the network stack's notice that an interface or what its leases name
+//! moved, and the mount table's notice until the record's volume is served,
+//! armed with the timeout the earliest of the engine's deadline and any
+//! reading due again implies. The loop parks; it never polls. Each wake takes
+//! the readings `tairix_timed::Reactor` asks for, in its order, hands the
+//! service the datagrams the stack delivered meanwhile, each with the stack's
+//! receive stamp, and carries out what the reactor decides. With nothing due
+//! the service parks while a notice it watches could still change what it
+//! asks, and otherwise exits rather than hold a task and a bound port doing
+//! nothing.
 //!
 //! # Where the servers come from
 //!
 //! The three tiers of `tairix_timesync::select_servers`: the operator's
-//! `time.servers`, else what DHCP offered, else the built-in fallback. The
+//! `time.servers`, else what DHCP offers now, else the built-in fallback. The
 //! service starts before either of the first two is knowable, so it starts on
-//! the fallback and re-selects on a bounded ladder, replacing its
-//! servers only when a *strictly better* tier appears. The root holding the
-//! configuration is waited for on the mount table's notice instead: the
-//! configuration is watched, and the record read again, once it is served.
+//! the fallback and follows both on their notices, asking whatever they select
+//! and changing the servers in use only when that selection changes. Every
+//! reading the information service answers is bounded, so a stalled one
+//! costs a wake its answer, never the service.
 //!
 //! # Two roles, one binary
 //!
@@ -62,31 +65,28 @@ mod program {
     use tairix_abi::net::{SocketAddr, SocketDatagram, SocketDelivery, SocketId};
     use tairix_abi::net_ipc::{ip_from_parts, NetAddrFamily};
     use tairix_abi::rtc_ipc::{self, RtcOp, RtcReading, RTC_ENDPOINT};
-    use tairix_abi::time::{Duration64, Time64};
-    use tairix_abi::waitset::WaitSourceKind;
-    use tairix_abi::{Errno, WallClockReading, WallTimeState, MAX_TIME_SERVERS};
+    use tairix_abi::time::{Duration64, Time64, NANOS_PER_SEC_U64, NO_TIMEOUT_NS};
+    use tairix_abi::waitset::{WaitSetOp, WaitSourceKind};
+    use tairix_abi::{Errno, NoticeTopic, WallClockReading, WallTimeState, MAX_TIME_SERVERS};
     use tairix_log::{Event, EventId, Level};
     use tairix_net::addr::IpAddr;
     use tairix_net::ntp::PORT;
-    use tairix_procinfo::{IpcTransport, WalkStep};
+    use tairix_procinfo::{BoundedTransport, ConfigReading, ListError, WalkStep, ANSWER_WITHIN_NS};
     use tairix_resolver::RtDnsTransport;
     use tairix_rng::{FastRng, RandU64};
-    use tairix_rt::follow::{Follow, Followed, Verdict};
     use tairix_rt::{LogSink, PrivatePort, WaitSet};
     use tairix_sandbox::host::ParserSandbox;
     use tairix_sandbox::rt::{worker_role, RtLauncher};
     use tairix_sandbox::timesync::TimeSyncService;
-    use tairix_sysconfig::{Switch, SystemConfig, CONFIG_PATH, MAX_CONFIG_LEN};
+    use tairix_sysconfig::MAX_CONFIG_LEN;
     use tairix_timed::{
-        retune, selection_for, Clock, NetworkSettings, NetworkTime, RecordStore, Retune, RtcSource,
-        Timed, TimedConfig, Transport, CONFIG_RETRY_ATTEMPTS, CONFIG_RETRY_BASE_NANOS,
+        Clock, NetworkTime, Reactor, Reading, RecordStore, Retune, RtcSource, Timed, TimedConfig,
+        Transport, Unstarted, Watching, Woken,
     };
     use tairix_timesync::events::{
-        CONFIG_NOT_FOLLOWED, CONFIG_REFUSED, SERVERS_FROM_FALLBACK, SERVICE_UNAVAILABLE,
-        TIMED_RANGE_START,
+        CONFIG_REFUSED, NOTICE_NOT_FOLLOWED, SERVICE_UNAVAILABLE, TIMED_RANGE_START,
     };
-    use tairix_timesync::{ServerSelection, ServerSource, TimeServer, RECORD_LEN, RECORD_PATH};
-    use tairix_util::retry::RetryLadder;
+    use tairix_timesync::{ServerSelection, SyncRecord, TimeServer, RECORD_LEN, RECORD_PATH};
 
     /// Exit code when the service cannot serve: its reactor could not be
     /// armed, or the kernel CSPRNG cannot key its nonces. The reason is
@@ -102,8 +102,19 @@ mod program {
     /// Wait-set token for the delivery port.
     const DELIVER_TOKEN: u64 = 1;
 
-    /// Wait-set token for the configuration watch.
-    const WATCH_TOKEN: u64 = 2;
+    /// Wait-set token for the configuration's notice.
+    const CONFIG_TOKEN: u64 = 2;
+
+    /// Wait-set token for the mount table's notice, watched only until the
+    /// record's volume is served.
+    const MOUNTS_TOKEN: u64 = 3;
+
+    /// Wait-set token for the network stack's notice.
+    const NETWORK_TOKEN: u64 = 4;
+
+    /// How long the clock chip's driver has to answer one call: a wedged
+    /// driver costs the boot its chip reading, never the service.
+    const RTC_CALL_WITHIN_NS: u64 = NANOS_PER_SEC_U64;
 
     /// The audit sink every record is written through.
     static LOG_SINK: LogSink = LogSink;
@@ -144,7 +155,7 @@ mod program {
         fn call(op: RtcOp, time: Time64, reply: &mut [u8]) -> Result<usize, Errno> {
             let mut request = [0u8; rtc_ipc::REQUEST_LEN];
             rtc_ipc::encode_request(&mut request, op, time)?;
-            tairix_rt::ipc_call(RTC_ENDPOINT, &request, reply).map_err(Errno::from_syscall)
+            tairix_rt::call_within(RTC_ENDPOINT, &request, reply, RTC_CALL_WITHIN_NS)
         }
     }
 
@@ -295,7 +306,9 @@ mod program {
     }
 
     impl Transport for RtTransport {
-        fn send(&mut self, index: u8, packet: &[u8]) -> Result<(), Errno> {
+        type Route = (SocketId, SocketAddr);
+
+        fn route(&mut self, index: u8) -> Result<Self::Route, Errno> {
             let address = self.address_of(index).ok_or(Errno::NetworkUnreachable)?;
             let (family, addr) = tairix_abi::net_ipc::address_parts(address);
             let socket = self.socket_for(family)?;
@@ -304,6 +317,10 @@ mod program {
                 addr,
                 port: PORT,
             };
+            Ok((socket, dest))
+        }
+
+        fn send(&mut self, &(socket, dest): &Self::Route, packet: &[u8]) -> Result<(), Errno> {
             tairix_rt::net::send(socket, Some(dest), None, packet)
         }
     }
@@ -333,175 +350,148 @@ mod program {
         );
     }
 
-    /// Read the network time servers this host's DHCP client(s) learned, over
+    /// Read the network time servers this host's DHCP clients learned, over
     /// the ungated system-information query `sysinfod` fronts.
     ///
     /// Advice, not authority: the answer is a set of addresses to *ask*, and
     /// every sample one returns is still nonce-gated and plausibility-checked
-    /// before the clock moves. An unavailable service (the usual case at
-    /// start-up, before `sysinfod` and `netstack` are up) is an
-    /// empty set, which simply leaves a lower tier in place; the caller's
-    /// bounded ladder is what looks again.
-    fn learned_time_servers() -> Vec<IpAddr> {
-        let mut servers = Vec::new();
-        let _ = tairix_procinfo::for_each_time_server(&IpcTransport, |record| {
-            servers.push(ip_from_parts(record.family, record.addr));
-            Ok(WalkStep::Continue)
-        });
-        servers
-    }
-
-    /// Read the network-time settings of the machine configuration as it
-    /// stands: the documented defaults where neither layer holds a document,
-    /// and `None`, recorded, for one that cannot be read or fully understood —
-    /// never a guess at a partial intent.
-    ///
-    /// Before the root is served the layers have no backing at all, which is
-    /// indistinguishable from a volume-less boot and equally yields the
-    /// defaults; the mount table's notice is what tells the caller to read
-    /// again.
-    fn load_settings() -> Option<NetworkSettings> {
-        let read = SystemConfigFile::System
-            .read_effective(|path| tairix_rt::read_document(path.as_bytes(), MAX_CONFIG_LEN));
-        let parsed = match read {
-            Ok(Some(text)) => SystemConfig::parse(&text).ok(),
-            Ok(None) | Err(Errno::NotImplemented) => Some(SystemConfig::default()),
-            Err(_) => None,
+    /// before the clock moves.
+    fn offered_time_servers() -> Result<Vec<IpAddr>, Errno> {
+        let transport = BoundedTransport {
+            within_ns: ANSWER_WITHIN_NS,
         };
-        if parsed.is_none() {
-            record(
-                CONFIG_REFUSED,
-                Level::Warn,
-                "timed: the machine configuration could not be read or understood; the settings in use stand",
-            );
-        }
-        parsed.as_ref().map(settings_of)
+        let mut servers = Vec::new();
+        // A selection takes no more than this many, so no later page is read.
+        tairix_procinfo::for_each_time_server(&transport, |record| {
+            servers.push(ip_from_parts(record.family, record.addr));
+            Ok(if servers.len() < MAX_TIME_SERVERS {
+                WalkStep::Continue
+            } else {
+                WalkStep::Stop
+            })
+        })
+        .map_err(ListError::errno)?;
+        Ok(servers)
     }
 
-    /// The network-time half of `config`.
-    fn settings_of(config: &SystemConfig) -> NetworkSettings {
-        NetworkSettings {
-            on: config.time_network == Switch::On,
-            configured: config.time_servers.clone(),
-            refresh: config.time_refresh.interval(),
-        }
+    /// Read the machine configuration as it stands, under this service's own
+    /// filesystem authority, so no relay stands between the operator's
+    /// servers and the clock.
+    fn read_config() -> ConfigReading {
+        let document = SystemConfigFile::System
+            .read_effective(|path| tairix_rt::read_document(path.as_bytes(), MAX_CONFIG_LEN));
+        tairix_procinfo::config_reading_of(
+            document.as_ref().map(Option::as_deref).map_err(|&err| err),
+        )
     }
 
-    /// Look for the configuration again, replacing `watch`; answers whether
-    /// the settings tree was there. Until it can be reached, the mount table's
-    /// notice wakes the loop under the watch's token instead. A tree that is
-    /// there but cannot be watched is recorded, since its changes then wait for
-    /// a restart.
-    fn refollow(set: &WaitSet, watch: &mut Option<Followed>) -> bool {
-        if let Some(old) = watch.take() {
-            old.leave(set);
-        }
-        match Followed::follow(CONFIG_PATH, set, WATCH_TOKEN) {
-            Follow::NotYet => false,
-            Follow::Watching(followed) => {
-                *watch = Some(followed);
-                true
-            }
-            Follow::Unwatched(err) => {
-                tairix_log::log(
-                    &LOG_SINK,
-                    &Event {
-                        level: Level::Warn,
-                        id: CONFIG_NOT_FOLLOWED,
-                        message: "timed: the machine configuration cannot be watched; a change to it applies when the service restarts",
-                        fields: &[tairix_log::Field {
-                            key: "error",
-                            value: tairix_abi::FieldValue::Error(err),
-                        }],
+    /// Watch `topic`'s notice under `token`, answering whether it is watched;
+    /// one that is not is recorded, since what it announces then waits for a
+    /// restart.
+    fn watch(set: &WaitSet, topic: NoticeTopic, token: u64, name: &str) -> bool {
+        let Err(err) = set.add(
+            WaitSourceKind::SystemNotice,
+            u64::from(topic.as_u32()),
+            token,
+        ) else {
+            return true;
+        };
+        tairix_log::log(
+            &LOG_SINK,
+            &Event {
+                level: Level::Warn,
+                id: NOTICE_NOT_FOLLOWED,
+                message: "timed: a notice it follows cannot be watched; what it announces applies when the service restarts",
+                fields: &[
+                    tairix_log::Field {
+                        key: "topic",
+                        value: tairix_abi::FieldValue::Str(name),
                     },
-                );
-                true
-            }
-        }
+                    tairix_log::Field {
+                        key: "error",
+                        value: tairix_abi::FieldValue::Error(err),
+                    },
+                ],
+            },
+        );
+        false
+    }
+
+    /// Stop following the mount table, once the record's volume is served.
+    fn leave_mounts(set: &WaitSet) {
+        let _ = tairix_rt::waitset_ctl(
+            set.handle(),
+            WaitSetOp::Del,
+            WaitSourceKind::SystemNotice,
+            u64::from(NoticeTopic::Mounts.as_u32()),
+            MOUNTS_TOKEN,
+        );
     }
 
     /// The running service.
     type Service = Timed<RtClock, RtRecordStore, RtTransport, RtLauncher, LogSink, RtRtc>;
 
-    /// Whether there is nothing better to look for: the operator named a
-    /// server, or switched network time off.
-    fn settled(service: &Service, held: &NetworkSettings) -> bool {
-        !held.on || service.source() == Some(ServerSource::Configured)
-    }
-
-    /// The service as it starts, asking the network as `held` says.
-    fn start(held: &NetworkSettings, deliver: u64, rng: &mut FastRng) -> Service {
-        Timed::new(TimedConfig {
-            clock: RtClock,
-            store: RtRecordStore,
-            sandbox: ParserSandbox::new(
-                RtLauncher::own_binary(tairix_sandbox::WorkerMemory::Messages),
-                LOG_SINK,
-            ),
-            sink: LOG_SINK,
-            rtc: RtRtc,
-            network: held.on.then(|| {
-                network_time(
-                    selection_for(held, learned_time_servers),
-                    held.refresh,
-                    deliver,
-                    rng.next_u64(),
-                )
-            }),
-        })
-    }
-
-    /// Climb `retry`'s rung at `woken`, stopping once nothing better can be
-    /// found or the ladder is spent; a spent ladder says so when the fallback
-    /// stands.
-    fn climb(
-        retry: &mut Option<RetryLadder>,
-        service: &Service,
-        held: &NetworkSettings,
-        woken: u64,
-    ) {
-        if settled(service, held) {
-            *retry = None;
-        } else if !retry.as_mut().is_some_and(|rung| rung.advance(woken)) {
-            if service.source() == Some(ServerSource::Fallback) {
-                record(
-                    SERVERS_FROM_FALLBACK,
-                    Level::Info,
-                    "timed: no configured or network-supplied time server was found within the start-up window; the built-in fallback stands",
-                );
+    /// Take every reading `reactor` asks for, in its order, answering the
+    /// record the first time its volume is served. Each reading is judged by
+    /// the clock as it stands once the reading is in, since any of them may
+    /// have waited.
+    fn take_readings(reactor: &mut Reactor, set: &WaitSet) -> Option<SyncRecord> {
+        let mut stored = None;
+        while let Some(reading) = reactor.next_reading(tairix_rt::clock_get()) {
+            match reading {
+                Reading::Record => {
+                    stored = reactor.take_record(RtRecordStore.read());
+                    if stored.is_some() {
+                        leave_mounts(set);
+                    }
+                }
+                Reading::Configuration => {
+                    let reading = read_config();
+                    if reactor.take_config(tairix_rt::clock_get(), reading) {
+                        record(
+                            CONFIG_REFUSED,
+                            Level::Warn,
+                            "timed: the machine configuration could not be read or understood; the settings in use stand",
+                        );
+                    }
+                }
+                Reading::Offer => {
+                    let offer = offered_time_servers();
+                    reactor.take_offer(tairix_rt::clock_get(), offer);
+                }
             }
-            *retry = None;
         }
+        stored
     }
 
-    /// Read the configuration again and apply what it asks of `service`,
-    /// which last applied `held`.
-    fn reread(service: &mut Service, held: &mut NetworkSettings, deliver: u64, rng: &mut FastRng) {
-        let Some(next) = load_settings() else {
-            return;
-        };
-        match retune(held, service.source(), &next, learned_time_servers) {
+    /// Make the change `retune` asks of `service`.
+    fn retune_service(service: &mut Service, retune: Retune, deliver: u64, rng: &mut FastRng) {
+        match retune {
             Retune::Keep => {}
             Retune::Off => service.replace_network(None),
-            Retune::Select(selection) => service.replace_network(Some(network_time(
+            Retune::Select { selection, refresh } => service.replace_network(Some(network_time(
                 selection,
-                next.refresh,
+                refresh,
                 deliver,
                 rng.next_u64(),
             ))),
             Retune::Refresh(refresh) => service.set_refresh(refresh),
         }
-        *held = next;
     }
 
-    /// Hand `service` every datagram the stack delivered to `deliver`; the
-    /// receive discards any other sender's post.
-    fn drain_datagrams(service: &mut Service, deliver: u64, scratch: &mut [u8], woken: Duration64) {
-        while let Ok(delivery) = tairix_rt::net::recv(deliver, scratch) {
+    /// Hand `service` the datagrams the stack delivered to `deliver`, each
+    /// with the stack's receive stamp, at most a mailbox's worth a wake so a
+    /// flood cannot hold the loop; the receive discards any other sender's
+    /// post.
+    fn drain_datagrams(service: &mut Service, deliver: u64, scratch: &mut [u8]) {
+        for _ in 0..DELIVER_CAPACITY {
+            let Ok(delivery) = tairix_rt::net::recv(deliver, scratch) else {
+                return;
+            };
             // Its sockets join no group, so a link edge never arrives; were
             // one to, it carries nothing for the clock.
             if let SocketDelivery::Datagram(datagram) = delivery {
-                service.on_datagram(woken, datagram.payload);
+                service.on_datagram(datagram.received_at, datagram.payload);
             }
         }
     }
@@ -525,20 +515,6 @@ mod program {
     /// count the wait-set and clock syscalls speak.
     fn nanos(span: Duration64) -> u64 {
         span.saturating_total_nanos()
-    }
-
-    /// The reactor's remaining wait until the earlier of two absolute
-    /// nanosecond deadlines, either of which may be absent.
-    ///
-    /// [`None`] means there is nothing left to wait for at all. Zero means a
-    /// deadline has already lapsed, so the next turn of the loop runs at once.
-    fn timeout_until(now: u64, engine: Option<u64>, config: Option<u64>) -> Option<u64> {
-        let soonest = match (engine, config) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) | (None, Some(a)) => a,
-            (None, None) => return None,
-        };
-        Some(soonest.saturating_sub(now))
     }
 
     /// Bind the delivery port and arm the reactor's wait-set over it,
@@ -601,33 +577,55 @@ mod program {
             return EXIT_UNAVAILABLE;
         };
 
-        // Watched before it is read, so no change falls between the two.
-        let mut watch = None;
-        let mut reachable = refollow(&set, &mut watch);
-        // Built immediately, from whatever is knowable right now — which at
-        // start-up is usually neither the store (the root is not mounted yet) nor a lease (no NIC is up), so it is usually the
-        // built-in fallback. Waiting here instead would hold the boot up
-        // behind a service nothing else is waiting for, and the fallback tier
-        // is exactly what makes waiting unnecessary.
-        let mut held = load_settings().unwrap_or_else(|| settings_of(&SystemConfig::default()));
-        let mut service = start(&held, deliver.id(), &mut rng);
-        let mut retry = RetryLadder::arm(
-            tairix_rt::clock_get(),
-            CONFIG_RETRY_BASE_NANOS,
-            CONFIG_RETRY_ATTEMPTS,
-            settled(&service, &held),
-        );
+        // Watched before anything is read, so no move falls between the two.
+        let mut reactor = Reactor::new(Watching {
+            configuration: watch(
+                &set,
+                NoticeTopic::Configuration,
+                CONFIG_TOKEN,
+                "configuration",
+            ),
+            mounts: watch(&set, NoticeTopic::Mounts, MOUNTS_TOKEN, "mounts"),
+            network: watch(&set, NoticeTopic::Network, NETWORK_TOKEN, "network"),
+        });
+        let unstarted = Unstarted::new(TimedConfig {
+            clock: RtClock,
+            store: RtRecordStore,
+            sandbox: ParserSandbox::new(
+                RtLauncher::own_binary(tairix_sandbox::WorkerMemory::Messages),
+                LOG_SINK,
+            ),
+            sink: LOG_SINK,
+            rtc: RtRtc,
+        });
+        // Started at once from whatever is knowable now — at start-up usually
+        // neither the store nor a lease, so the defaults and the built-in
+        // fallback, which is what makes waiting on the boot unnecessary.
+        let stored = take_readings(&mut reactor, &set);
+        let network = match reactor.retune(tairix_rt::clock_get()) {
+            Retune::Select { selection, refresh } => Some(network_time(
+                selection,
+                refresh,
+                deliver.id(),
+                rng.next_u64(),
+            )),
+            Retune::Keep | Retune::Off | Retune::Refresh(_) => None,
+        };
+        let mut service = unstarted.start(stored.unwrap_or(SyncRecord::EMPTY), network);
 
         let mut scratch = vec![0u8; SocketDatagram::MAX_WIRE_LEN];
         let mut token = 0u64;
         loop {
             let now = tairix_rt::clock_get();
-            let engine_at = service.next_deadline().map(nanos);
-            let timeout = match timeout_until(now, engine_at, retry.as_ref().map(|r| r.at)) {
-                Some(timeout) => timeout,
-                // Nothing is due, but the configuration may yet switch network
-                // time on or name a server, or the root holding it be served.
-                None if watch.is_some() || !reachable => u64::MAX,
+            let due = service
+                .next_deadline()
+                .map(nanos)
+                .into_iter()
+                .chain(reactor.next_at())
+                .min();
+            let timeout = match due {
+                Some(at) => at.saturating_sub(now),
+                None if reactor.can_change() => NO_TIMEOUT_NS,
                 // Nothing is due and nothing can change. Exit rather than hold
                 // a task and a bound delivery port for the rest of the boot
                 // doing nothing; a restart picks a later configuration up, and
@@ -635,24 +633,7 @@ mod program {
                 None => return 0,
             };
             let waited = tairix_rt::waitset_wait(set.handle(), timeout, &mut token);
-            let woken = Duration64::from_nanos(tairix_rt::clock_get());
-            let mut changed = false;
-            if waited == 0 && token == WATCH_TOKEN {
-                match watch.as_ref().map_or(Verdict::Rewatch, Followed::drain) {
-                    Verdict::Unconcerned => {}
-                    Verdict::Reread => changed = true,
-                    Verdict::Rewatch => {
-                        let was_reachable = reachable;
-                        reachable = refollow(&set, &mut watch);
-                        if reachable && !was_reachable {
-                            service.store_reachable(rng.next_u64());
-                        }
-                        changed = true;
-                    }
-                }
-            } else if waited == 0 {
-                drain_datagrams(&mut service, deliver.id(), &mut scratch, woken);
-            } else if Errno::from_syscall(waited) != Errno::TimedOut {
+            if waited != 0 && Errno::from_syscall(waited) != Errno::TimedOut {
                 // A dead wait-set would degrade the loop into a busy poll;
                 // exit fail-loud instead and let PID 1 relaunch the service.
                 record(
@@ -662,18 +643,26 @@ mod program {
                 );
                 return EXIT_UNAVAILABLE;
             }
-
-            // The ladder's rung, if one is due: a DHCP lease may have been
-            // acquired since the last.
-            let rung_due = retry.as_ref().is_some_and(|rung| nanos(woken) >= rung.at);
-            if rung_due || changed {
-                reread(&mut service, &mut held, deliver.id(), &mut rng);
+            reactor.woken(match (waited, token) {
+                (0, CONFIG_TOKEN) => Woken::Configuration,
+                (0, MOUNTS_TOKEN) => Woken::Mounts,
+                (0, NETWORK_TOKEN) => Woken::Network,
+                _ => Woken::Other,
+            });
+            let stored = take_readings(&mut reactor, &set);
+            // After the readings, so a reply that came in while they waited
+            // is judged before a replacement or a timeout ends its
+            // transaction.
+            drain_datagrams(&mut service, deliver.id(), &mut scratch);
+            let now = tairix_rt::clock_get();
+            let retune = reactor.retune(now);
+            retune_service(&mut service, retune, deliver.id(), &mut rng);
+            // After the retune, so only the network half that stands decides
+            // again from the record.
+            if let Some(stored) = stored {
+                service.store_reachable(stored, rng.next_u64());
             }
-            if rung_due {
-                climb(&mut retry, &service, &held, nanos(woken));
-            }
-
-            service.poll(woken, rng.next_u64());
+            service.poll(Duration64::from_nanos(now), rng.next_u64());
         }
     }
 

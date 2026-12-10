@@ -1090,8 +1090,9 @@ mod tests {
         let sink = NullSink;
         let mut caps = CapabilitySet::empty();
         caps.insert(tairix_abi::CapabilityId::IPC_BIND_PRIVILEGED);
-        let creator = TaskCapabilities::derive(ProcessId(owner), UserId(1), caps, caps, &sink)
-            .expect("derived");
+        let system = UserId(tairix_abi::system_account::SYSTEM_UID);
+        let creator =
+            TaskCapabilities::derive(ProcessId(owner), system, caps, caps, &sink).expect("derived");
         let limits = CallEndpointLimits {
             max_request: 64,
             max_reply: 64,

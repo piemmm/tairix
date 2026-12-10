@@ -34,7 +34,8 @@ request, and fails closed (§4, §5.4).
 PID 1 (`userland/system/init`) is already an embryonic service manager:
 
 - `service.rs` — `ServiceSpec { name, binary_path, account, dependencies,
-  readiness, requires, provides, activation, stop_grace, connect_capability }`
+  after, readiness, requires, provides, activation, stop_grace,
+  connect_capability }`
   and the `Spawner` / `Reaper` / `Stopper` seams (pure core, host-tested). The
   spec names the service **account** (a uid), not manifest bytes: the kernel
   derives the grant (SVC-A).
@@ -455,6 +456,19 @@ the live model wins, and the engine is reshaped to it in place (§2.13).
   once its endpoints are bound, and provides `network-up`, which `discoveryd`
   requires — its sockets live in the stack, so a stack relaunch brings it
   back against the new one rather than leaving it deaf.
+- **Orders** (`ServiceSpec::ordered_after`, the floor's `after=`): a service
+  is admitted only once each service it names has settled — ready, ended or
+  failed with no relaunch to come, its readiness window closed, or on-demand
+  — and one that fails releases it rather than skipping it, the weaker
+  relation a client of an endpoint needs where a dependency would hold it
+  down. An unregistered name orders nothing; orders are start-order edges, so
+  their cycles are refused with the dependencies'. The floor names only
+  earlier `service`/`enrolled` directives (`UndeclaredOrder` otherwise).
+  `sysinfod` is `notify`-ready and every service querying it at start is
+  ordered after it. A `notify` start is forced down as failed when its
+  readiness window (90 s, or `ready_within=`) closes; a start that never came
+  up spends its crash-loop budget however long it hung. A start asked for at
+  runtime waits for its orders as a boot start does.
 - Because `immediate` is the readiness default, the existing bring-up
   semantics (and their tests) are preserved unchanged; new host tests cover
   the `notify`/condition gating, the never-ready and explicit-failure paths,

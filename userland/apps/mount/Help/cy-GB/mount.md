@@ -1,12 +1,14 @@
 ## NAME
 
-mount — rhestru'r systemau ffeiliau wedi'u gosod, neu osod delwedd ddisg neu archif
+mount — rhestru'r systemau ffeiliau wedi'u gosod, neu osod delwedd ddisg, archif neu ranniad rhwydwaith
 
 ## SYNOPSIS
 
 `mount`
 
 `mount [option...] image [target]`
+
+`mount [option...] //host/share [target]`
 
 `mount --list-held`
 
@@ -80,6 +82,29 @@ yn gofyn am yr awdurdod gosod (`CAP_FS_MOUNT`); ar gyfer disg
 symudadwy, mae'r bwrdd gwaith hefyd yn gofyn i'r defnyddiwr wrth y
 cyfrifiadur.
 
+Mae operand `//host/share` yn gosod rhanniad rhwydwaith, gyda `-t smb` neu
+hebddo. Mae'r gwasanaeth rhanniadau rhwydwaith yn mewngofnodi i'r
+gwesteiwr dros SMB 3, wedi'i amgryptio, a dangosir y rhanniad yn
+`/Storage/name`, wedi'i enwi o enw'r rhanniad ei hun oni bai fod `-o
+name=` neu darged `/Storage/name` yn ei enwi, ac mewn cyfeiriadur `target`
+hefyd, fel delwedd. Enw, cyfeiriad, neu gyfeiriad IPv6 rhwng bachau sgwâr
+gyda'i gyswllt, `[fe80::1%eth0]`, yw'r gwesteiwr.
+
+Y cyfrif yw'r un a enwir gan `-o user=`, fel arall yr un a enwir gan ffeil
+`-o credentials=`, fel arall eich un chi, a gofynnir am y cyfrinair wrth y
+derfynell, heb ddangos dim wrth ei deipio, oni bai fod y ffeil manylion yn
+dal y cyfrinair ar gyfer y cyfrif hwnnw: ni roddir cyfrinair byth ar y
+llinell orchymyn, ac ni chaiff ei ddarllen o ddim ond terfynell. Gosodir rhanniad ar eich
+cyfer chi yn unig, pa berchnogion bynnag a gofnodir gan y gweinydd:
+`rwx------` yw ei ffolderi a `rw-------` ei ffeiliau, fel na all neb arall
+ei gyrraedd drwy eich mewngofnodi chi. Gydag awdurdod gosod
+(`CAP_FS_MOUNT`), mae `-o shared` yn ei ddangos i'r grŵp storio yn lle
+hynny, a `uid=`, `gid=`, `file_mode=` a `dir_mode=` fel y dywedant; hebddo, mae `mount` yn eu
+nacáu cyn gofyn am unrhyw gyfrinair. Nid yw
+rhanniad byth yn rhedeg rhaglenni, ac erys wedi'i osod nes i chi ei
+ddatgysylltu ag `unmount` neu i'ch sesiwn ddod i ben; ail-wneir ei
+gysylltiad pan ddaw'r rhwydwaith yn ôl.
+
 ## OPTIONS
 
 - `-r, --read-only` — gosod y gyfrol i'w darllen yn unig (fel `-o ro`).
@@ -100,10 +125,24 @@ cyfrifiadur.
   ogystal ag ISO 9660, oni bai bod yr ISO 9660 arni yn cadw cofnodion
   Rock Ridge neu RISC OS. Ni osodir delwedd nad yw'n dal yr un ohonynt,
   na rhestr nad yw'n enwi'r un math y mae delwedd ddisg yn ei ddal.
+  Math rhanniad rhwydwaith yw `smb`, neu `smb3` fel y'i henwir gan y
+  rhestr, neu `cifs` fel y'i henwir gan `mount.cifs`.
 - `-o, --options <list>` — rhestr wedi'i gwahanu â choma o `ro`, `rw`
   (i'w darllen a'i hysgrifennu lle bo modd, y rhagosodiad), `noexec`,
   `loop` a `name=name`, yr enw y mae'r gyfrol i'w gymryd. Fel `noexec`
-  a `loop` y gosodir delwedd beth bynnag.
+  a `loop` y gosodir delwedd beth bynnag; nid yw rhanniad yn cymryd
+  `loop`.
+  Ar gyfer rhanniad hefyd `user=defnyddiwr` (neu `parth\defnyddiwr` neu
+  `parth/defnyddiwr`),
+  `domain=parth`, `credentials=ffeil` — llinellau `username=`, `domain=` a
+  `password=`, mewn ffeil sy'n eiddo i chi na chaiff neb arall ei darllen
+  na'i hysgrifennu (modd `0600`) —, `port=porth` (445 os na roddir), a
+  `vers=3.0`, `3.0.2` neu `3.1.1` (hefyd `3`, `3.02` a `3.11`), y fersiwn
+  SMB hynaf a dderbynnir, na all ond codi'r hynaf a dderbynia'r cyfrifiadur
+  hwn; gydag awdurdod gosod
+  hefyd `shared`, `uid=` a `gid=` (enw neu rif), a `file_mode=` a
+  `dir_mode=` (wythol), a phob rhan na roddir yn un y cyflwyniad preifat.
+  Mae sillafiadau `mount.cifs` — `username=`, `dom=`, `workgroup=` a `cred=` — yn golygu'r un peth ag `user=`, `domain=` a `credentials=`, ac mae `seal` a `vers=default` yn dweud yr hyn yw pob gosodiad cyfran beth bynnag.
 - `-v, --verbose` — dweud ble y gosodwyd y gyfrol.
 - `-l, --show-labels` — derbynnir ar gyfer y rhestr, nad oes ganddi
   labeli i'w hychwanegu.
@@ -134,17 +173,21 @@ cyfrifiadur.
   am ateb.
 - `mount --replay-held backup` — ysgrifennu'r newidiadau y mae
   `/Storage/backup` yn eu dal i'w disg.
+- `mount //office/photos` — gosod y rhanniad `photos` gan `office` yn
+  `/Storage/photos`, gan fewngofnodi fel chi.
+- `mount -o user=ada,domain=OFFICE //office/photos /Storage/work` — ei
+  osod fel `ada` o'r parth `OFFICE`, gyda'r enw `work`.
 
 ## EXIT STATUS
 
 - `0` — ysgrifennwyd y rhestr, gosodwyd y gyfrol, neu ysgrifennwyd neu
   hepgorwyd ei newidiadau a ddaliwyd (neu ysgrifennwyd y cymorth byr).
-- `1` — ni ddeallwyd y llinell orchymyn, neu ni chewch ateb dros
-  newidiadau'r gyfrol.
-- `2` — ni ellid darllen y rhestr osodiadau, neu ni ellid ysgrifennu
-  i'r derfynell.
-- `32` — ni osodwyd y ddelwedd, neu ni ysgrifennwyd ac ni hepgorwyd
-  newidiadau'r gyfrol.
+- `1` — ni ddeallwyd y llinell orchymyn, gwrthodwyd ffeil manylion
+  mewngofnodi, neu ni chewch wneud yr hyn a ofynnwyd.
+- `2` — ni ellid darllen y rhestr osodiadau na'ch cyfrif eich hun, neu
+  ni ellid ysgrifennu i'r derfynell.
+- `32` — ni osodwyd y ddelwedd na'r rhanniad, neu ni ysgrifennwyd ac ni
+  hepgorwyd newidiadau'r gyfrol.
 
 ## ENVIRONMENT
 
@@ -154,5 +197,6 @@ cyfrifiadur.
 ## SEE ALSO
 
 - `unmount`
+- `smbtree`
 - `df`
 - `man`

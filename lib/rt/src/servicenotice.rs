@@ -60,8 +60,8 @@ fn send_notice(notice: ServiceNotice) -> Result<(ServiceState, Duration64), Errn
 ///
 /// [`Errno::NotFound`] when the manager matches this process to no service
 /// it is currently starting, or the transport error the call failed with. A
-/// refusal is not fatal to the caller by itself: the service is answerable
-/// either way, and only the manager's ordering is lost.
+/// `notify` service whose announcement is refused is forced down once its
+/// readiness window closes, so a refusal is worth stating.
 pub fn announce_ready() -> Result<Duration64, Errno> {
     send_notice(ServiceNotice::Lifecycle(LifecycleSignal::Ready)).map(|(_, watchdog)| watchdog)
 }

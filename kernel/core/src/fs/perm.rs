@@ -238,6 +238,15 @@ pub struct Metadata {
     pub posix: Option<PosixAcl>,
 }
 
+impl Metadata {
+    /// Whether an access-control list decides access beside, or instead of,
+    /// the mode bits.
+    #[must_use]
+    pub fn decides_by_acl(&self) -> bool {
+        !self.acl.is_empty() || self.posix.is_some()
+    }
+}
+
 /// A POSIX access ACL: the owning group's own entry, the named users' and
 /// groups' entries, and the mask every named entry and the group class are
 /// held under, each an `rwx` triad.

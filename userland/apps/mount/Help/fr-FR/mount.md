@@ -1,12 +1,14 @@
 ## NAME
 
-mount — lister les systèmes de fichiers montés, ou monter une image disque ou une archive
+mount — lister les systèmes de fichiers montés, ou monter une image disque, une archive ou un partage réseau
 
 ## SYNOPSIS
 
 `mount`
 
 `mount [option...] image [target]`
+
+`mount [option...] //host/share [target]`
 
 `mount --list-held`
 
@@ -83,6 +85,29 @@ lecture-écriture là où c'est possible. Répondre exige l'autorité de
 montage (`CAP_FS_MOUNT`) ; pour un disque amovible, le bureau pose
 aussi la question à l'utilisateur devant l'ordinateur.
 
+Un opérande `//host/share` monte un partage réseau, avec ou sans `-t smb`.
+Le service de partages réseau se connecte à l'hôte en SMB 3, chiffré, et
+le partage apparaît sur `/Storage/name`, nommé d'après le nom du partage
+sauf si `-o name=` ou une cible `/Storage/name` le nomme, et aussi dans un
+répertoire `target`, comme une image. L'hôte est un nom, une adresse, ou
+une adresse IPv6 entre crochets avec son lien, `[fe80::1%eth0]`.
+
+Le compte est celui que nomme `-o user=`, sinon celui que nomme un fichier
+`-o credentials=`, sinon le vôtre, et le mot de passe est demandé au
+terminal, sans rien afficher pendant la saisie, sauf si le fichier
+d'identifiants contient le mot de passe de ce compte : un mot de passe
+n'est jamais donné sur la ligne de commande, ni lu ailleurs que sur un
+terminal. Un
+partage est monté pour vous seul, quels que soient les propriétaires que
+note le serveur : ses dossiers sont `rwx------` et ses fichiers
+`rw-------`, et personne d'autre ne l'atteint par votre connexion. Avec
+l'autorité de montage (`CAP_FS_MOUNT`), `-o shared` le montre plutôt au
+groupe de stockage, et `uid=`, `gid=`, `file_mode=` et `dir_mode=` comme
+ils le disent ; sans elle, `mount` les refuse avant de demander un mot de
+passe. Un partage n'exécute jamais de programme, et reste monté
+jusqu'à ce que vous le détachiez avec `unmount` ou que votre session se
+termine, sa connexion refaite au retour du réseau.
+
 ## OPTIONS
 
 - `-r, --read-only` — monter le volume en lecture seule (comme
@@ -105,11 +130,25 @@ aussi la question à l'utilisateur devant l'ordinateur.
   enregistrements Rock Ridge ou RISC OS. Une image n'est pas montée si
   elle ne contient aucun de ces systèmes de fichiers, ou si la liste ne
   nomme aucun type que contienne une image disque.
+  Le type d'un partage réseau est `smb`, ou `smb3` comme le nomme la
+  liste, ou `cifs` comme le nomme `mount.cifs`.
 - `-o, --options <list>` — une liste, séparée par des virgules, de
   `ro`, `rw` (en lecture-écriture lorsque c'est possible, la valeur
   par défaut), `noexec`, `loop` et `name=name`, le nom que doit
   prendre le volume. Une image est de toute façon montée en `noexec`
-  et `loop`.
+  et `loop` ; un partage ne prend pas `loop`.
+  Pour un partage, aussi `user=utilisateur` (ou `domaine\utilisateur` ou
+  `domaine/utilisateur`),
+  `domain=domaine`, `credentials=fichier` — des lignes `username=`,
+  `domain=` et `password=`, dans un fichier à vous que personne d'autre ne
+  peut lire ni modifier (mode `0600`) —, `port=port` (445 par défaut), et
+  `vers=3.0`, `3.0.2` ou `3.1.1` (aussi `3`, `3.02` et `3.11`), la plus
+  ancienne version de SMB acceptée, qui ne peut que relever la plus
+  ancienne qu'accepte cet ordinateur ; avec
+  l'autorité de montage, aussi `shared`, `uid=` et `gid=` (un nom ou un
+  nombre), et `file_mode=` et `dir_mode=` (en octal), toute partie omise
+  étant celle de la présentation privée.
+  Les graphies de `mount.cifs` — `username=`, `dom=`, `workgroup=` et `cred=` — valent `user=`, `domain=` et `credentials=`, et `seal` et `vers=default` disent ce que tout montage de partage est déjà.
 - `-v, --verbose` — indiquer où le volume a été monté.
 - `-l, --show-labels` — accepté pour la liste, qui n'a pas d'étiquettes
   à ajouter.
@@ -140,18 +179,23 @@ aussi la question à l'utilisateur devant l'ordinateur.
   attendent une réponse.
 - `mount --replay-held backup` — écrire sur son disque les
   modifications que retient `/Storage/backup`.
+- `mount //office/photos` — monter le partage `photos` de `office` sur
+  `/Storage/photos`, en vous connectant sous votre compte.
+- `mount -o user=ada,domain=OFFICE //office/photos /Storage/work` — le
+  monter en tant que `ada` du domaine `OFFICE`, sous le nom `work`.
 
 ## EXIT STATUS
 
 - `0` — la liste a été écrite, le volume a été monté, ou ses
   modifications retenues ont été écrites ou abandonnées (ou l'aide
   courte a été écrite).
-- `1` — la ligne de commande n'a pas été comprise, ou vous ne pouvez
-  pas répondre pour les modifications du volume.
-- `2` — la liste des montages n'a pas pu être lue, ou l'écriture sur
-  le terminal a échoué.
-- `32` — l'image n'a pas été montée, ou les modifications du volume
-  n'ont été ni écrites ni abandonnées.
+- `1` — la ligne de commande n'a pas été comprise, un fichier
+  d'identifiants a été refusé, ou vous ne pouvez pas faire ce qui a été
+  demandé.
+- `2` — la liste des montages ou votre propre compte n'a pas pu être
+  lu, ou l'écriture sur le terminal a échoué.
+- `32` — l'image ou le partage n'a pas été monté, ou les modifications du
+  volume n'ont été ni écrites ni abandonnées.
 
 ## ENVIRONMENT
 
@@ -161,5 +205,6 @@ aussi la question à l'utilisateur devant l'ordinateur.
 ## SEE ALSO
 
 - `unmount`
+- `smbtree`
 - `df`
 - `man`

@@ -55,6 +55,23 @@ test-only global allocator scans every released block for the payload
 sentinel, and one of its cases leaks a payload deliberately so the scan
 cannot pass vacuously.
 
+## Reserved rendezvous
+
+The well-known ids system services publish are reserved, and each has one
+owner (`tairix_abi::ipc::reserved_owner`), the single definition of the set:
+
+| Owner | Binds | Ids |
+|---|---|---|
+| A service account (`tairix_abi::system_account`) | That service alone, holding `CAP_IPC_BIND_PRIVILEGED` | sysinfo, settings, app data, audio, the seat manager, the network stack, discovery, network shares, fonts, cues, cooling, the login session and the per-console elevation range |
+| The system account | Init, a driver or a kernel thread, holding the capability | the driver store, the mailbox, the display, the clock chip, service control, RAID, every per-node block |
+| The seat | The holder of a live seat lease, with no capability | windows, notifications, the tray summary, the pinboard |
+| Nobody | No process: the journal's service has no account | log ingress |
+
+`call_create` and `port_bind` refuse anyone else `PermissionDenied`, so the
+capability that binds one service's rendezvous never reaches another's: a
+service cannot take the sysinfo or settings rendezvous while their services
+restart and feed its followers forged configuration.
+
 ## Per-sender lanes
 
 Ports and call endpoints are reached by many senders at once, so each keeps

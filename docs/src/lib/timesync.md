@@ -56,8 +56,15 @@ it, each one the engine's own politeness still bounds:
 | `TimeSync::set_refresh` | The cadence changed | A query waiting out the old cadence is brought within the new one, never later; a backoff is left alone. |
 
 `TimeSync::not_before` holds a client built to replace another back to the poll
-floor after its predecessor's last request, so a replacement can never ask
-sooner than the engine itself would have.
+floor after its predecessor's last request, against `reconsider` and
+`no_later_than` alike, so a replacement can never ask sooner than the engine
+itself would have. What a server's Kiss-o'-Death codes asked is the server's,
+not the client's: `TimeSync::standing` reads it (`tairix_net::ntp::ServerStanding`)
+and `TimeSync::adopt` hands it to a successor naming the server again, never
+loosening what that one already holds, so a retirement or a widened rate limit
+outlives any one client. "Again" is `TimeServer::is_same_server`: the same
+spelling, ignoring ASCII case as host names and address text do, whichever
+source supplied it.
 
 ## Which servers
 
@@ -72,11 +79,9 @@ Three tiers, worst to best, first non-empty wins outright:
 
 The tiers are never merged. A machine whose network named a server must not go
 on querying the public pool as well, and an operator's list must not have a
-DHCP server's choice mixed into it. `ServerSource` is `Ord`ered worst-to-best so
-a caller compares tiers instead of re-deriving the precedence: a set may be
-replaced by one of a strictly greater source and never by an equal or lesser
-one, which is what stops a re-selection resetting a running engine's rotation
-and backoff for no gain.
+DHCP server's choice mixed into it. `ServerSource` names the tier
+`select_servers` chose, for the audit trail; the precedence lives in that one
+function.
 
 The result is never empty, because a machine that asks nobody has no clock —
 which is why the fallback tier exists at all. Each tier is truncated to

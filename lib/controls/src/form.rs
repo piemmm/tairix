@@ -64,7 +64,7 @@ use crate::value::{Slider, SliderAction};
 /// stated absence of one.
 ///
 /// These are the settables a pane actually has — a boolean, a few independent
-/// flags, a choice, a bounded value, a string, a command — plus the two
+/// flags, a choice, a bounded value, a string, a command — plus the three
 /// read-only forms. A row holds exactly one, because a setting with two
 /// controls is two settings.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -94,6 +94,9 @@ pub enum FieldControl {
     Button(Button),
     /// A read-only measurement, already formatted by the owner.
     Reading(String),
+    /// A read-only standing toned by what it means — connected, reconnecting,
+    /// unreachable — in the one status shape a condition is badged with.
+    Status(StatusPill),
     /// No measurement, and the owner's statement of why — never a blank, a
     /// dash, or a fabricated zero.
     Unmeasured(String),
@@ -316,6 +319,7 @@ impl FieldControl {
             FieldControl::Reading(text) | FieldControl::Unmeasured(text) => {
                 Some(font.text_width(text))
             }
+            FieldControl::Status(pill) => Some(pill.measured_width(scale, theme)),
             FieldControl::Slider(_) | FieldControl::Text(_) | FieldControl::Secret(_) => None,
         }
     }
@@ -367,14 +371,14 @@ impl FieldControl {
             FieldControl::Text(c) => c.set_state(apply(c.state())),
             FieldControl::Secret(c) => c.set_state(apply(c.state())),
             FieldControl::Button(c) => c.set_state(apply(c.state())),
-            FieldControl::Reading(_) | FieldControl::Unmeasured(_) => {}
+            FieldControl::Reading(_) | FieldControl::Status(_) | FieldControl::Unmeasured(_) => {}
         }
     }
 
     /// Give the control keyboard focus, if it takes any.
     ///
     /// A reading takes none, which is why [`FieldRow::set_focused`] keeps the
-    /// ring on the row itself for those two arms.
+    /// ring on the row itself for those arms.
     fn set_focused(&mut self, focused: bool) -> bool {
         match self {
             FieldControl::Toggle(c) => c.set_focused(focused),
@@ -387,7 +391,9 @@ impl FieldControl {
             FieldControl::Text(c) => c.set_focused(focused),
             FieldControl::Secret(c) => c.set_focused(focused),
             FieldControl::Button(c) => c.set_focused(focused),
-            FieldControl::Reading(_) | FieldControl::Unmeasured(_) => return false,
+            FieldControl::Reading(_) | FieldControl::Status(_) | FieldControl::Unmeasured(_) => {
+                return false
+            }
         }
         true
     }
@@ -421,6 +427,7 @@ impl FieldControl {
             FieldControl::Reading(text) => {
                 Self::paint_words(surface, text, rect, scale, theme, reading);
             }
+            FieldControl::Status(pill) => pill.render(surface, rect, scale, theme),
             // A stated absence is quiet whatever the row's disposition: it is
             // not a reading, and must never be mistaken for one.
             FieldControl::Unmeasured(text) => {
@@ -1142,6 +1149,7 @@ impl FieldRow {
             | FieldControl::Secret(_)
             | FieldControl::Button(_)
             | FieldControl::Reading(_)
+            | FieldControl::Status(_)
             | FieldControl::Unmeasured(_) => None,
         }
     }
@@ -1224,7 +1232,9 @@ impl FieldRow {
             FieldControl::Button(c) => c
                 .on_pointer(event, rect, damage)
                 .map(|_| FieldAction::Activated),
-            FieldControl::Reading(_) | FieldControl::Unmeasured(_) => None,
+            FieldControl::Reading(_) | FieldControl::Status(_) | FieldControl::Unmeasured(_) => {
+                None
+            }
         };
         self.reported(acted, layout, scale, theme, damage)
     }
@@ -1268,7 +1278,9 @@ impl FieldRow {
                 .map(FieldAction::Text),
             FieldControl::Secret(c) => c.on_key(stroke, rect, theme, damage).map(FieldAction::Text),
             FieldControl::Button(c) => c.on_key(key).map(|_| FieldAction::Activated),
-            FieldControl::Reading(_) | FieldControl::Unmeasured(_) => None,
+            FieldControl::Reading(_) | FieldControl::Status(_) | FieldControl::Unmeasured(_) => {
+                None
+            }
         };
         self.reported(acted, layout, scale, theme, damage)
     }
@@ -1289,6 +1301,7 @@ impl FieldRow {
             | FieldControl::Text(_)
             | FieldControl::Button(_)
             | FieldControl::Reading(_)
+            | FieldControl::Status(_)
             | FieldControl::Unmeasured(_) => None,
         }
     }

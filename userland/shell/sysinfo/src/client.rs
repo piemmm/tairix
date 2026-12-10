@@ -13,23 +13,24 @@ use tairix_abi::raid_admin::{
 };
 use tairix_abi::sysinfo::{
     CpuCoreClass, CpuInfoRecord, DmaFaultSignal, DmaTables, KernelMemoryStats, MemoryPressureStats,
-    MountAvailability, PageRequest, RamzipStats, ReclaimClassRecord, ResourceLimitRecord,
-    SeatRecord, SysinfoQueryId, SystemIdentity, Uptime, VolumeIoHealthRecord, VolumeIoQueueRecord,
-    VolumeIoStatsRecord, PRESSURE_BAND_NAMES, RECLAIM_CLASS_COUNT, RECLAIM_CLASS_NAMES,
+    PageRequest, RamzipStats, ReclaimClassRecord, ResourceLimitRecord, SeatRecord, SysinfoQueryId,
+    SystemIdentity, Uptime, VolumeIoHealthRecord, VolumeIoQueueRecord, VolumeIoStatsRecord,
+    PRESSURE_BAND_NAMES, RECLAIM_CLASS_COUNT, RECLAIM_CLASS_NAMES,
 };
 use tairix_abi::time::{Duration64, Time64};
 use tairix_abi::{Errno, LimitKind};
 
 use tairix_help::{own_short_help, HelpSource};
 use tairix_procinfo::{
-    call, emit_self_scope_omission, fetch_tree, for_each_audio_device, for_each_audio_stream,
-    for_each_cpu_load, for_each_desktop_frame_report, for_each_dma_group, for_each_dma_node,
-    for_each_dma_unit, for_each_gpu_device, for_each_irq, for_each_process, for_each_raid_array,
-    for_each_raid_member, format_count, format_size, format_tenths, render_audio_device,
-    render_audio_stream, render_gpu_device, render_limit_bound, render_process, resolve,
-    walk_records, Authorization, InfoValue, Metric, MetricKind, Output, Producer, ResetBehavior,
-    ResourceResponse, ResponsePayload, Sensitivity, StreamScope, Transport, Unit, ValueKind,
-    WalkStep, AUDIO_DEVICE_HEADER, AUDIO_STREAM_HEADER, GPU_DEVICE_HEADER, PROCESS_HEADER,
+    availability_marker, availability_name, call, emit_self_scope_omission, fetch_tree,
+    for_each_audio_device, for_each_audio_stream, for_each_cpu_load, for_each_desktop_frame_report,
+    for_each_dma_group, for_each_dma_node, for_each_dma_unit, for_each_gpu_device, for_each_irq,
+    for_each_process, for_each_raid_array, for_each_raid_member, format_count, format_size,
+    format_tenths, render_audio_device, render_audio_stream, render_gpu_device, render_limit_bound,
+    render_process, resolve, walk_records, Authorization, InfoValue, Metric, MetricKind, Output,
+    Producer, ResetBehavior, ResourceResponse, ResponsePayload, Sensitivity, StreamScope,
+    Transport, Unit, ValueKind, WalkStep, AUDIO_DEVICE_HEADER, AUDIO_STREAM_HEADER,
+    GPU_DEVICE_HEADER, PROCESS_HEADER,
 };
 
 use crate::command::Command;
@@ -932,21 +933,6 @@ fn ratio_tenths(part: u64, whole: u64) -> u32 {
     u32::try_from(tenths).unwrap_or(u32::MAX)
 }
 
-/// The short display name of a volume's availability, for the `storage`
-/// row. A closed match so a future [`MountAvailability`] variant is a
-/// compile error here rather than a silent blank.
-fn availability_name(availability: MountAvailability) -> &'static str {
-    match availability {
-        MountAvailability::Available => "available",
-        MountAvailability::Degraded => "degraded",
-        MountAvailability::Recovering => "recovering",
-        MountAvailability::UnavailableDirty => "lost-dirty",
-        MountAvailability::UnavailableLost => "lost",
-        MountAvailability::RecoveryConflict => "conflict",
-        MountAvailability::ReplayUnconfirmed => "unconfirmed",
-    }
-}
-
 /// Records requested per page of a per-volume list: bounds the reply without
 /// bounding how many volumes may be mounted.
 const VOLUME_PAGE: u16 = 64;
@@ -1060,7 +1046,7 @@ fn volume_queue_row(record: &VolumeIoQueueRecord) -> String {
 fn run_volume_health(transport: &dyn Transport, out: &dyn Output) -> Result<(), SysinfoError> {
     emit(
         out,
-        "volume            dev                 health      done  resets  tmout  medium  reissue",
+        "volume            dev                 health              done  resets  tmout  medium  reissue",
     )?;
     walk_records(
         transport,
@@ -1081,10 +1067,12 @@ fn volume_health_row(record: &VolumeIoHealthRecord) -> String {
     let volume_id = record.volume_id();
     let counters = record.counters();
     format!(
-        "{:<16}  {:#018x}  {:<10}  {:>4}  {:>6}  {:>5}  {:>6}  {:>7}",
+        "{:<16}  {:#018x}  {:<18}  {:>4}  {:>6}  {:>5}  {:>6}  {:>7}",
         hex(&volume_id[..8]),
         record.dev(),
-        availability_name(record.availability()),
+        // The mount listing's own one-word marker, so the two read alike.
+        availability_marker(record.availability())
+            .unwrap_or_else(|| availability_name(record.availability())),
         counters.completions,
         counters.resets,
         counters.timeouts,
@@ -1314,7 +1302,7 @@ fn name_lossy(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{graphics_row, run as engine_run, run_graphics_devices, USAGE};
+    use super::{graphics_row, run as engine_run, run_graphics_devices, volume_health_row, USAGE};
     use crate::command::Command;
     use crate::error::SysinfoError;
     use alloc::string::{String, ToString};
@@ -2786,6 +2774,33 @@ mod tests {
             SysinfoQueryId::VOLUME_IO_HEALTH,
         ] {
             assert!(fixture.seen.borrow().contains(&query), "{query:?}");
+        }
+    }
+
+    /// The health column reads a volume's availability in the mount
+    /// listing's own words, its longest still in line with the header.
+    #[test]
+    fn the_health_column_speaks_the_mount_listings_words() {
+        let header =
+            "volume            dev                 health              done  resets  tmout  \
+                      medium  reissue";
+        let done_at = header.find("done").expect("a done column") + "done".len();
+        for (availability, said) in [
+            (MountAvailability::Available, "available"),
+            (MountAvailability::UnavailableDirty, "unavailable-dirty"),
+            (MountAvailability::ReplayUnconfirmed, "replay-unconfirmed"),
+        ] {
+            let row = volume_health_row(&VolumeIoHealthRecord::new(
+                [0xAB; 16],
+                0x5953_2001,
+                availability,
+                BlkHealthCounters {
+                    completions: 4096,
+                    ..BlkHealthCounters::default()
+                },
+            ));
+            assert!(row.contains(&alloc::format!("  {said}  ")), "{row}");
+            assert_eq!(&row[done_at - 4..done_at], "4096", "{row}");
         }
     }
 

@@ -3187,13 +3187,14 @@ impl SyscallNumber {
     /// [`crate::CapabilityId::FS_SERVE`]; audited.
     pub const VOLUME_SERVE: Self = Self(158);
 
-    /// Offer a network volume to one principal (`plans/FSSERVE.md` §6).
+    /// Offer a network volume to one principal's program (`plans/FSSERVE.md`
+    /// §6).
     ///
     /// Arguments: `frame: *const u8` and `frame_len: usize` (a
     /// [`crate::netattach::NetworkOffer`]), `grant: *mut u8` and `grant_cap:
     /// usize`. The kernel creates the volume's call endpoint and data window
     /// and writes the [`crate::netattach::OfferGrant`] to `grant`, returning
-    /// its length. Nothing is mounted until the principal attaches it. Gated
+    /// its length. Nothing is mounted until that program attaches it. Gated
     /// by [`crate::CapabilityId::FS_SERVE`]; audited.
     pub const FSSERVE_OFFER: Self = Self(159);
 
@@ -3201,21 +3202,26 @@ impl SyscallNumber {
     ///
     /// Arguments: `offer: u64`, `frame: *const u8` and `frame_len: usize` (a
     /// [`crate::netattach::NetworkAttach`]), `reply: *mut u8` and
-    /// `reply_cap: usize`. Writes the [`crate::netattach::AttachReply`] and
-    /// returns its length. An offer made for anyone else is
-    /// [`Errno::NotFound`]; a shared or explicit presentation needs
-    /// [`crate::CapabilityId::FS_MOUNT`]. Ungated at the dispatcher, since
-    /// the offer names who may; audited.
+    /// `reply_cap: usize`. Writes the [`crate::netattach::NetworkAttachReply`]
+    /// and returns its length: a name or target that will not take the volume
+    /// is answered as such, and leaves the offer to be attached again. An
+    /// offer made for any other principal or program is [`Errno::NotFound`];
+    /// a shared or explicit presentation needs
+    /// [`crate::CapabilityId::FS_MOUNT`]. Ungated at the dispatcher, since the
+    /// offer names who may; audited.
     pub const FSSERVE_ATTACH: Self = Self(160);
 
     /// Tell the kernel about an offer this server made: that it is working on
-    /// the calls it holds, or that it withdraws the offer
-    /// ([`crate::netattach::FsserveCtl`]).
+    /// the calls it holds, that it withdraws the offer, that it abandons an
+    /// offer nobody attached, or how its connection stands for the mount
+    /// table to show ([`crate::netattach::FsserveCtl`]).
     ///
     /// Arguments: `offer: u64`, `op: u32`. Returns `0` or `-errno`; an offer
-    /// another server made is [`Errno::NotFound`]. Gated by
-    /// [`crate::CapabilityId::FS_SERVE`]; a withdrawal is audited, a sign of
-    /// life is not.
+    /// another server made is [`Errno::NotFound`], and an abandon of one
+    /// attached or lost, or held by an attach, [`Errno::Busy`] — the attach
+    /// retiring it as it lets go, unless it took it. Gated by
+    /// [`crate::CapabilityId::FS_SERVE`]; a withdrawal or an abandon is
+    /// audited, a sign of life or a standing is not.
     pub const FSSERVE_CTL: Self = Self(161);
 
     /// Project an attached volume's subtree at a directory under `/Users` or

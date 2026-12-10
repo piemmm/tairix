@@ -57,7 +57,8 @@ extern crate alloc;
 use tairix_abi::time::{Duration64, Time64};
 use tairix_abi::{is_plausible_wall_time, WallClockReading, WallTimeState};
 use tairix_net::ntp::{
-    jitter, KissCode, NtpClient, Outcome, Query, RejectReason, Reply, Sample, Transaction,
+    jitter, KissCode, NtpClient, Outcome, Query, RejectReason, Reply, Sample, ServerStanding,
+    Transaction,
 };
 
 /// How far the clock's reading may lag the persisted last-seen instant before
@@ -394,10 +395,20 @@ impl TimeSync {
 
     /// This client with its first query held back to `at` at the earliest, so
     /// one built to replace another never asks sooner after the last request
-    /// than the poll floor allows.
+    /// than the poll floor allows — not even when [`Self::reconsider`] or
+    /// [`Self::no_later_than`] later brings it forward.
     #[must_use]
     pub fn not_before(mut self, at: Duration64) -> Self {
         self.ntp.hold_until(at);
+        self
+    }
+
+    /// Bring the first query forward to `at` at the latest: a client
+    /// replacing another asks no later than the one it replaces would have,
+    /// so a replacement never postpones a query.
+    #[must_use]
+    pub fn no_later_than(mut self, at: Duration64) -> Self {
+        let _ = self.ntp.expedite_first(at);
         self
     }
 
@@ -470,6 +481,25 @@ impl TimeSync {
     /// nonce that authenticates the reply.
     pub fn poll(&mut self, now: Duration64, entropy: u64) -> Option<Query> {
         self.ntp.poll(now, entropy)
+    }
+
+    /// The request [`Self::poll`] returned left at monotonic `at`
+    /// ([`tairix_net::ntp::NtpClient::sent`]).
+    pub fn sent(&mut self, at: Duration64) {
+        self.ntp.sent(at);
+    }
+
+    /// The standing of the server at `server`
+    /// ([`tairix_net::ntp::NtpClient::standing`]).
+    #[must_use]
+    pub fn standing(&self, server: u8) -> Option<ServerStanding> {
+        self.ntp.standing(server)
+    }
+
+    /// Take over an earlier client's `standing` for the server at `server`
+    /// ([`tairix_net::ntp::NtpClient::adopt`]).
+    pub fn adopt(&mut self, server: u8, standing: ServerStanding) {
+        self.ntp.adopt(server, standing);
     }
 
     /// The transaction currently outstanding, if any — the nonce a reply must

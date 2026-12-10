@@ -124,8 +124,8 @@ arches, mirroring the DHCP D3 pattern.
 
 Done so far — the active-server aggregation and its observability surface:
 
-- `Stack::dhcp_dns_servers()` surfaces an interface's DHCP-learned servers
-  (IPv4 option 6, then IPv6 option 23) from the *live* lease.
+- `Stack::leased_servers().dns()` surfaces an interface's DHCP-learned
+  servers (IPv4 option 6, then IPv6 option 23) from the *live* lease.
 - `Netstack::resolver_servers()` aggregates those across every managed
   interface, deduplicated and bounded by
   `tairix_abi::net_ipc::MAX_RESOLVER_SERVERS` (4), and serves them as the

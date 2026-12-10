@@ -44,6 +44,9 @@ se muestra (y por cuál se ordena), y `--time-style` — o `--full-time` —
 fija su formato. La columna de número de enlaces indica cuántas entradas
 de directorio nombran el archivo, tal como lo registra el propio sistema
 de archivos; un formato que no lleva la cuenta responde `1`.
+Un `+` tras los bits de permiso señala un archivo cuyo acceso decide
+también una lista de control de acceso: los bits por sí solos no dicen
+quién puede alcanzarlo.
 
 Un enlace simbólico se muestra con la letra de tipo `l` y, en el formato
 largo, como `name -> target` — el destino exactamente como está

@@ -1,19 +1,24 @@
 //! Retry schedules: [`RetryLadder`] for waiting on something that has not
 //! appeared yet, [`RestartPacer`] for restarting something that keeps dying.
 
-/// A bounded, doubling one-shot schedule for retrying something that is not
-/// available yet and has no readiness event to wait on.
+/// A doubling one-shot schedule for retrying something that is not available
+/// yet and has no readiness event to wait on.
 ///
-/// Several boot-order problems are the same problem — no userland event says
-/// "it is there now" — so they climb this one definition rather than each
-/// carrying a schedule of its own: the clock service's real-time clock, behind
-/// a driver that binds after it starts, and the time servers a DHCP lease may
-/// name. A volume coming online is not one of them: the mount table's notice
-/// announces it.
+/// Several problems are the same problem — no userland event says "it is
+/// there now" — so they climb this one definition rather than each carrying a
+/// schedule of its own: the clock service's real-time clock, behind a driver
+/// that binds after it starts, and a reading the information service did not
+/// answer. A volume coming online, a configuration moving and a lease naming a
+/// server are not among them: a notice announces each.
 ///
 /// It is a one-shot ladder, never a poll loop: the caller parks until [`at`]
-/// and takes a single attempt, so a core is never pegged and a boot on which
-/// the thing never appears is bounded by the ladder's own finite length.
+/// and takes a single attempt, so a core is never pegged. [`advance`] bounds a
+/// boot on which the thing never appears by the ladder's own finite length;
+/// [`advance_held`] keeps asking at the ladder's last wait, for a reading a
+/// service cannot do without.
+///
+/// [`advance`]: Self::advance
+/// [`advance_held`]: Self::advance_held
 ///
 /// Why a failed attempt never disarms it: every way the thing can be missing
 /// looks the same from the caller. Reading one wrong is what strands a
@@ -49,6 +54,16 @@ impl RetryLadder {
         self.wait = self.wait.saturating_mul(2);
         self.at = now.saturating_add(self.wait);
         true
+    }
+
+    /// Advance to the next rung, which once the ladder's attempts are spent
+    /// waits as long as the last one did: the ladder is never spent.
+    pub fn advance_held(&mut self, now: u64) {
+        if self.left > 1 {
+            self.left -= 1;
+            self.wait = self.wait.saturating_mul(2);
+        }
+        self.at = now.saturating_add(self.wait);
     }
 }
 
@@ -100,6 +115,14 @@ impl RestartPacer {
     /// Record that the paced thing was restarted at `now`.
     pub fn started(&mut self, now: u64) {
         self.started_at = Some(now);
+    }
+
+    /// Pace, at `now`, the failure of a restart that never came up: however
+    /// long it took to fail, it never stayed up for the stable window, so its
+    /// count is kept.
+    pub fn failed_before_up(&mut self, now: u64) -> Restart {
+        self.started_at = Some(now);
+        self.failed(now)
     }
 
     /// Pace a failure at `now`.
@@ -184,6 +207,26 @@ mod tests {
         }
     }
 
+    /// A restart that hangs past the stable window without ever coming up has
+    /// not run well: its failure keeps the count, so a hang cannot relaunch
+    /// for ever.
+    #[test]
+    fn a_restart_that_never_came_up_keeps_counting_however_long_it_hung() {
+        let mut pacer = RestartPacer::new(MS, 1_000 * MS, 1_000 * MS);
+        let mut now = 0;
+        pacer.started(now);
+        for expected in 0..5 {
+            now += 90_000 * MS;
+            assert_eq!(pacer.failed_before_up(now).taken, expected);
+        }
+        now += 90_000 * MS;
+        assert_eq!(
+            pacer.failed(now).taken,
+            0,
+            "one that came up and ran well is forgiven"
+        );
+    }
+
     #[test]
     fn late_instants_saturate_rather_than_overflowing() {
         let mut pacer = RestartPacer::new(u64::MAX, u64::MAX, u64::MAX);
@@ -206,6 +249,24 @@ mod tests {
         assert_eq!(ladder.at, 7_000);
         // The third advance spends the last attempt.
         assert!(!ladder.advance(7_000));
+    }
+
+    /// Held, the ladder doubles as `advance` does, then keeps its last wait
+    /// rather than being spent.
+    #[test]
+    fn a_held_ladder_doubles_then_keeps_its_last_wait() {
+        let mut ladder = RetryLadder::arm(0, 1_000, 3, false).expect("arms");
+        ladder.advance_held(1_000);
+        assert_eq!(ladder.at, 3_000);
+        ladder.advance_held(3_000);
+        assert_eq!(ladder.at, 7_000);
+        for at in [7_000, 11_000, 15_000] {
+            ladder.advance_held(at);
+            assert_eq!(ladder.at, at + 4_000, "the last wait holds");
+        }
+        let mut late = RetryLadder::arm(u64::MAX, 1_000, 2, false).expect("arms");
+        late.advance_held(u64::MAX);
+        assert_eq!(late.at, u64::MAX, "a late instant saturates");
     }
 
     #[test]

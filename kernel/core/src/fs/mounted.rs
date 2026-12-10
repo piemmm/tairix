@@ -199,6 +199,13 @@ struct DriverEntry<F: 'static> {
     stand_in: bool,
 }
 
+impl<F: 'static> DriverEntry<F> {
+    /// The availability the mount table lists the volume at.
+    fn listed_availability(&self) -> MountAvailability {
+        overlaid_availability(self.availability, self.io.as_ref(), self.served.as_deref())
+    }
+}
+
 /// The registered volumes, in registration-instance order so a lookup by
 /// registration is a binary search, and indexed by handle so the lookup every
 /// filesystem operation makes is a tree search rather than a scan.
@@ -446,6 +453,18 @@ pub enum RegisterError {
     AlreadyRegistered,
     /// The heap could not hold the registration.
     OutOfMemory,
+}
+
+impl RegisterError {
+    /// The audited cause, and the errno, a refused registration is answered
+    /// with.
+    #[must_use]
+    pub const fn refusal(self) -> (&'static str, Errno) {
+        match self {
+            Self::AlreadyRegistered => ("handle_in_use", Errno::Busy),
+            Self::OutOfMemory => ("registration_unallocated", Errno::OutOfMemory),
+        }
+    }
 }
 
 impl<F: FilesystemWrite + Send + 'static> LateFilesystem<F> {
@@ -1104,12 +1123,31 @@ impl<F: FilesystemWrite + Send + 'static> LateFilesystem<F> {
     /// [`Errno::NotImplemented`] when `handle` names no registered volume
     /// (fail closed — nothing is attached).
     pub fn set_io_source(&self, handle: DriverHandle, io: VolumeIoSource) -> Result<(), Errno> {
-        let mut drivers = self.drivers.lock();
-        let entry = drivers
-            .by_handle_mut(handle.as_u64())
-            .ok_or(Errno::NotImplemented)?;
-        entry.io = Some(io);
-        Ok(())
+        self.relisted(handle, |entry| entry.io = Some(io)).map(drop)
+    }
+
+    /// Apply `change` to the entry registered for `handle`, telling the mount
+    /// table's followers, and answering, whether what it lists of the volume
+    /// moved: one woken by the registration may have read the entry before
+    /// `change`.
+    fn relisted(
+        &self,
+        handle: DriverHandle,
+        change: impl FnOnce(&mut DriverEntry<F>),
+    ) -> Result<bool, Errno> {
+        let moved = {
+            let mut drivers = self.drivers.lock();
+            let entry = drivers
+                .by_handle_mut(handle.as_u64())
+                .ok_or(Errno::NotImplemented)?;
+            let was = entry.listed_availability();
+            change(entry);
+            entry.listed_availability() != was
+        };
+        if moved {
+            crate::notice::mounts_changed();
+        }
+        Ok(moved)
     }
 
     /// Attach what the user-space driver serving the volume registered for
@@ -1125,12 +1163,8 @@ impl<F: FilesystemWrite + Send + 'static> LateFilesystem<F> {
         handle: DriverHandle,
         served: Option<Arc<ServedState>>,
     ) -> Result<(), Errno> {
-        let mut drivers = self.drivers.lock();
-        let entry = drivers
-            .by_handle_mut(handle.as_u64())
-            .ok_or(Errno::NotImplemented)?;
-        entry.served = served;
-        Ok(())
+        self.relisted(handle, |entry| entry.served = served)
+            .map(drop)
     }
 
     /// A snapshot of every fault-aware block-backed volume's live I/O health,
@@ -1331,11 +1365,7 @@ impl<F: FilesystemWrite + Send + 'static> LateFilesystem<F> {
                     driver: Arc::clone(&e.driver),
                     volume_id: e.volume_id,
                     identity: e.identity,
-                    availability: overlaid_availability(
-                        e.availability,
-                        e.io.as_ref(),
-                        e.served.as_deref(),
-                    ),
+                    availability: e.listed_availability(),
                     usage: Arc::clone(&e.usage),
                     owner: e.owner,
                     class: e.class,
@@ -2393,6 +2423,7 @@ fn catalog_stat(vfs: &Vfs, end: &CatalogEnd) -> Result<FileStat, VfsError> {
     let meta = catalog_record(vfs, end, VfsError::NotFound)?;
     Ok(FileStat {
         kind: FileKind::Directory,
+        acl: meta.decides_by_acl(),
         nlink: NodeInfo::SINGLE_NAME,
         size: 0,
         allocated: 0,
@@ -2583,6 +2614,7 @@ const fn node_identity(volume: [u8; 16], ino: u64) -> FileId {
 fn file_stat(info: &DelegatedInfo, volume: [u8; 16]) -> FileStat {
     FileStat {
         kind: file_kind(info.kind),
+        acl: info.meta.decides_by_acl(),
         nlink: info.nlink,
         size: info.size,
         allocated: info.allocated,

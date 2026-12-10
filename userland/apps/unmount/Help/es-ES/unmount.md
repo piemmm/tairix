@@ -25,6 +25,12 @@ Una ruta puede ser relativa o terminar en una barra: se resuelve como
 su nombre de archivo ni los directorios a los que está enlazado, así que
 se nombra por el lugar donde está montado en `/Storage`.
 
+Un recurso compartido de red se nombra también por el `//equipo/recurso`
+desde el que se montó (`//office/photos`), se escriba como se escriba su
+equipo — un nombre en mayúsculas o minúsculas, una dirección en cualquier
+forma — y su recurso en mayúsculas o minúsculas, como SMB compara los
+nombres.
+
 Un volumen cuyo dispositivo fue retirado con escrituras aún sin
 confirmar sigue visible como `unavailable-dirty` en la lista de
 montajes, y un `unmount` simple lo rechaza: sus datos retenidos se
@@ -70,6 +76,8 @@ del sistema no se pueden desmontar.
   `Workbench.adf`.
 - `unmount --force usb1` — retirar un volumen no disponible
   descartando sus datos retenidos sin confirmar.
+- `unmount //office/photos` — separar el recurso compartido de red montado
+  desde `//office/photos`.
 
 ## EXIT STATUS
 

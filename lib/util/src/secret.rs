@@ -27,6 +27,8 @@ use core::ops::{Deref, DerefMut};
 use core::ptr;
 use core::sync::atomic::{compiler_fence, Ordering};
 
+use tairix_abi::Errno;
+
 /// Overwrite every byte of `bytes` with zero, defeating dead-store
 /// elimination.
 ///
@@ -237,6 +239,14 @@ impl<T: Erasable> WipedBuf<T> {
         self.0.get_mut(held..)
     }
 
+    /// Keep only the first `len` elements, erasing what is cut off.
+    pub fn truncate(&mut self, len: usize) {
+        if let Some(cut) = self.0.get_mut(len..) {
+            T::erase(cut);
+        }
+        self.0.truncate(len);
+    }
+
     /// Erase the buffer now, rather than waiting for the end of the scope.
     pub fn wipe(&mut self) {
         wipe_block(&mut self.0);
@@ -270,11 +280,71 @@ impl<T: Erasable> Drop for WipedBuf<T> {
     }
 }
 
+/// Why no secret was read from a terminal.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum SecretRefusal {
+    /// Echo could not be turned off, for this reason: standard input is no
+    /// terminal this program may read. Nothing was read.
+    NoTerminal(Errno),
+    /// The input ended before the line did.
+    Ended,
+    /// The line was longer than is accepted.
+    TooLong,
+    /// The line is not text.
+    NotText,
+    /// The terminal could not be read, for this reason.
+    Unread(Errno),
+    /// No buffer could be had for it.
+    OutOfMemory,
+}
+
+impl fmt::Display for SecretRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoTerminal(Errno::NotFound | Errno::NotImplemented) => {
+                f.write_str("standard input is not a terminal")
+            }
+            Self::NoTerminal(Errno::NotForeground) => {
+                f.write_str("the terminal belongs to another program")
+            }
+            Self::NoTerminal(errno) => write!(f, "echo could not be turned off ({errno})"),
+            Self::Ended => f.write_str("the input ended first"),
+            Self::TooLong => f.write_str("it is longer than is accepted"),
+            Self::NotText => f.write_str("it is not text"),
+            Self::Unread(errno) => write!(f, "the terminal could not be read ({errno})"),
+            Self::OutOfMemory => f.write_str("no memory could be had for it"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::format;
+    use alloc::string::ToString;
 
     use super::{wipe, wipe_with, Wiped, WipedBuf};
+
+    #[test]
+    fn a_refused_secret_read_says_why_in_words() {
+        use super::SecretRefusal;
+        use tairix_abi::Errno;
+        assert_eq!(
+            SecretRefusal::NoTerminal(Errno::NotFound).to_string(),
+            "standard input is not a terminal"
+        );
+        assert_eq!(
+            SecretRefusal::NoTerminal(Errno::NotForeground).to_string(),
+            "the terminal belongs to another program"
+        );
+        assert!(SecretRefusal::NoTerminal(Errno::PermissionDenied)
+            .to_string()
+            .starts_with("echo could not be turned off ("));
+        assert_eq!(SecretRefusal::Ended.to_string(), "the input ended first");
+        assert_eq!(
+            SecretRefusal::TooLong.to_string(),
+            "it is longer than is accepted"
+        );
+    }
 
     #[test]
     fn no_debug_shows_what_a_buffer_holds() {
@@ -327,6 +397,27 @@ mod tests {
         // SAFETY: the wipe just wrote every spare element, so each is an
         // initialised `char`, and the borrow is the buffer's own.
         assert!(spare.iter().all(|ch| unsafe { ch.assume_init() } == '\0'));
+    }
+
+    /// Truncating keeps the block and erases what it cuts off at once, so a
+    /// secret read into a larger buffer than it fills leaves nothing past it.
+    #[test]
+    fn truncating_a_wiped_buffer_erases_what_it_cuts_off() {
+        let mut buf = WipedBuf::with_capacity(8).expect("a small block");
+        buf.extend_zeroed(8)
+            .expect("fits")
+            .copy_from_slice(b"pass1234");
+        let block = buf.0.as_ptr();
+        buf.truncate(4);
+        assert_eq!(&buf[..], b"pass");
+        assert_eq!(buf.0.as_ptr(), block, "the block never moves");
+        let spare = buf.0.spare_capacity_mut();
+        assert_eq!(spare.len(), 4);
+        // SAFETY: the truncate erased the four cut bytes before giving them
+        // up, so each is initialised, and the borrow is the buffer's own.
+        assert!(spare.iter().all(|byte| unsafe { byte.assume_init() } == 0));
+        buf.truncate(9);
+        assert_eq!(&buf[..], b"pass", "a longer length changes nothing");
     }
 
     /// Growth stays inside the block the buffer was made with, so it never

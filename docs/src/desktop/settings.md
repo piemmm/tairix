@@ -426,7 +426,54 @@ device sets.
 trip, so it goes to a worker on its own wait-set token: the pane asks when it
 comes on show, draws whatever has already arrived, and rebuilds when the
 answer lands as an ordinary wake. Coming back to the pane asks afresh, because
-unlike the shipped picture store the mount table moves.
+unlike the shipped picture store the mount table moves — and while the pane
+stays on show the mount table's notice asks again, so a disc taken out or a
+network share's server dropping is shown as it happens. Away from a pane
+listing volumes the notice costs a flag and no walk.
+
+## Sharing
+
+The network shares this user has connected, the oldest SMB version any of
+them may be reached with, and what this computer offers others — which is
+nothing yet. Three plates, one row per share and one control per row, never
+a plate per share.
+
+- **NETWORK SHARES** lists each share the mount table shows the reader, in
+  the order a reader looks names up: its name, its host and where it is
+  shown, whether it is read only or *shared by an administrator* — presented
+  to others as well — and how its server stands, as a status pill toned by
+  the shared volume-health roles (`FieldControl::Status`) — *connected*,
+  *reconnecting* while the network-share service makes a dropped connection
+  again inside its grace window, *unreachable* past it, or *degraded* after a
+  stalled or malformed reply. Those come from the mount table itself, which the service
+  tells of each change (`docs/src/userland/smbfs.md`), so this pane, the
+  Storage pane, `df` and the file manager can never disagree, and the pane
+  holds no network authority to learn it; Storage states a network volume in
+  the same words (`tairix_procinfo::standing_name`). A share the table names
+  only in part is shown with what it keeps, marked `…`, never as a whole.
+  The plate's caption wears how many shares stand worst off, in their
+  connection's words (*1 unreachable*), while one is not connected, and a
+  count of staged changes in front of it while there are any. A share moving
+  standing restates its own row; the plate is laid out again when shares come
+  or go, or when the caption's standing moves, and the resting pointer is
+  replayed where the rows moved under it. The shares are held once
+  (`sharing::SharesKnown`, an `Rc<[ShareReading]>`) by the shell and the form
+  alike, so a walk landing copies none. Until the table is read the row says
+  it is looking; a walk refused partway says so in a leading row whose *Try
+  Again* asks for the table again, the last whole list kept beneath it; with
+  no shares it says none. A share is connected with `mount` and disconnected
+  with `unmount`.
+- **CONNECTING TO SERVERS** stages the machine's `smb.dialect.floor` — SMB
+  3.0 (*most compatible*), 3.0.2 or 3.1.1 (*most secure*) — through the one
+  `configure` run every machine setting is applied by. The network-share service follows the store and holds every connection
+  made after a change to it, a dropped one made again included; one made
+  before keeps its version until it drops. The plate's footnote states what
+  no setting changes: every connection is encrypted and signs in to an
+  account, never as a guest.
+- **THIS COMPUTER** states that the machine runs no file server, no
+  remote-screen server and no web server, so it offers nothing to other
+  machines: an absence stated in the pane's own words rather than a control
+  that would change nothing.
 
 ## Networking
 
@@ -784,14 +831,16 @@ composes its own controls, and the rest state what is missing. It stays in the
 vocabulary because it is the honest thing for a category whose readings exist
 before its controls do.
 
-Six of the categories a desktop should offer have no subsystem beneath them
-on this tree at all: there is no Bluetooth stack, no print or scan stack, no
-touchpad or touch driver, no 802.11 driver, and no file- or screen-sharing
-server. Theme has its parts — an
-appearance and a picture are each set on their own panes — but no model that
-names them together, and no accent palette to choose. So those categories are
-present, reachable, and honest: each states what is missing and what would
-have to land.
+Some of the categories a desktop should offer have no subsystem beneath them
+on this tree at all: there is no Bluetooth stack, no print or scan stack and
+no 802.11 driver, and a touchscreen has nothing to set while there is one
+screen for it to cover. There is no file- or screen-sharing server either,
+which Sharing states on its THIS COMPUTER plate beside the network shares the
+machine reaches as a client. Theme has its parts — an appearance and a
+picture are each set on their own panes — but no model that names them
+together, and no accent palette to choose. So those categories are present,
+reachable, and honest: each states what is missing and what would have to
+land.
 
 ## Sound
 
@@ -898,7 +947,8 @@ One row per pane: what backs its readings, where a change goes, and what a
 refusal looks like. `plans/NEW-DESKTOP-SETTINGS.md` §2 is the full table and
 the staged source of truth; the shape of it is:
 
-- **read-only panes** (About, Date & Time, Storage) render a reading, or render
+- **read-only panes and plates** (About, Date & Time, Storage, Sharing's
+  NETWORK SHARES and THIS COMPUTER) render a reading, or render
   *unmeasured* when the reading could not be taken — never a fabricated zero.
   About states the machine's name, machine id, OS version, uptime, processor
   and memory, each from its own ungated `sysinfo-v1` query, so one refusal
@@ -919,7 +969,8 @@ the staged source of truth; the shape of it is:
   after the write succeeded, so memory and disk cannot diverge. A resolution is
   persisted only once its trial is kept;
 - **machine-scope panes** (Login & startup, Caching, TCP/IP, Ethernet, DNS,
-  Raspberry Pi) ask the console's elevation broker to re-authenticate an
+  Raspberry Pi, Sharing's CONNECTING TO SERVERS) ask the console's elevation broker to
+  re-authenticate an
   account that may, and run the same `configure` program the command line
   uses, so the CLI and the GUI are literally the same writer. They are
   **staged**: a choice edits a working copy, the pane's action band says how
@@ -929,8 +980,12 @@ the staged source of truth; the shape of it is:
   refusal leaves the working copy intact and states why; nothing is reported
   applied that was not. The two stores differ only in how they are *read*:
   the boot-time one is read through the ungated `SYSTEM_CONFIG` query and
-  parsed with `lib/sysconfig`, while the network one is not public at all and
-  is answered by an authenticated run of the same tool (above). Either way
+  parsed with `lib/sysconfig` — again whenever the settings service's
+  `Configuration` notice says it moved, so a pane follows a change made with
+  `configure` or another window as it happens, a change the reader staged
+  carried onto the new reading unless the store's own value for that setting
+  moved under it — while the network one is not public at all and is answered
+  by an authenticated run of the same tool (above). Either way
   the row and the writer read one engine, so what a row shows and what the
   tool would set cannot disagree;
 - **kernel-scope panes** (Date & Time, Users & Groups) ask for the program

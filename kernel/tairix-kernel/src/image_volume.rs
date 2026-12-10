@@ -41,14 +41,14 @@ use tairix_abi::{
 use tairix_bytedev::ByteDevice;
 use tairix_caps::CapabilitySet;
 use tairix_crypto::Sha256Stream;
-use tairix_fsprobe::name::{candidates, chosen, NameBase};
+use tairix_fsprobe::name::{chosen, NameBase};
 use tairix_fsprobe::{ProbedVolume, Recognised};
 use tairix_inline::{ArrayString, ArrayVec};
 use tairix_kernel_core::filelock::{self, Held, LockedNode, OwnerId, Request};
 use tairix_kernel_core::fs::served::{shows_life, ServedFs, ServerActivity};
 use tairix_kernel_core::fs::{
     Access, Acting, AnswerSink, At, Authority, FinalLink, ImageDirectory, ImageSource, Judged,
-    NodeHandle, Principal, ServeChannel, Start, Titling, VolumeNames, VolumeNodes,
+    NodeHandle, Principal, RegisterError, ServeChannel, Start, Titling, VolumeNames, VolumeNodes,
 };
 use tairix_kernel_core::session_reaper::{self, SessionObserver};
 use tairix_kernel_core::waitq::{
@@ -61,18 +61,16 @@ use tairix_kernel_core::{
 use tairix_kernel_sec::ProcessId;
 use tairix_log::{log, Event, EventId, Field, FieldValue, Level, Sink};
 use tairix_sync::SpinLock;
-use tairix_util::fallible::concatenated;
 
 use super::{
-    audit_retitled, mount_flags, probed_title, reattach, record, record_retired, records_owners,
-    refusal_level, refuse_retitle, storage_path, take_down, volume_node, write_held_title, GivenUp,
-    RuntimeVolumeService, Wiring, Writes, NAME_IN_USE,
+    audit_retitled, mount_flags, probed_title, publish_and_register, reattach, record,
+    record_retired, records_owners, refusal_level, refuse_retitle, show_named, storage_path,
+    take_down, volume_node, write_held_title, GivenUp, Naming, RuntimeVolumeService, Wiring,
+    Writes, NAME_IN_USE,
 };
 use crate::hwtree_node_ids::IMAGE_VOLUMES_NODE_ID;
 use crate::served_volume::{Granted, ServedVolume};
-use crate::system_mount::{
-    cached, publish_volume_identity, FS_SERVICE, LATE_FILESYSTEM, VOLUME_FOREST,
-};
+use crate::system_mount::{cached, FS_SERVICE, LATE_FILESYSTEM, VOLUME_FOREST};
 use crate::volume_policy::{presentation_word, Presented, PresentedFs};
 
 /// Audit event: an image volume's node was published; it is mounted once its
@@ -360,13 +358,13 @@ enum Stage {
     Refused(Refusal),
     /// Mounted as `name`, served over `server` while a driver serves it.
     Mounted {
-        name: String,
+        name: ArrayString<VOLUME_NAME_MAX>,
         format: FormatName,
         server: Option<u64>,
     },
     /// Its file's volume left while it held writes it had not published: the
     /// stand-in answers until its owner ejects it.
-    Lost { name: String },
+    Lost { name: ArrayString<VOLUME_NAME_MAX> },
 }
 
 /// One image volume.
@@ -391,11 +389,11 @@ struct ImageVolume {
     fstype: VolumeFsType,
     medium: BlkMedium,
     /// What the mount listing names it from: the file's name.
-    source: String,
+    source: ArrayString<FS_NAME_MAX>,
     /// What the mount listing titles it: its filesystem's label.
     title: VolumeTitle,
     /// The catalog name it must take, held for it while it awaits.
-    asked: Option<String>,
+    asked: Option<ArrayString<VOLUME_NAME_MAX>>,
     /// What its catalog name is made from otherwise.
     base: NameBase,
     presented: Presented,
@@ -540,7 +538,7 @@ impl ImageVolume {
     /// The catalog name it holds, mounted or lost.
     fn name(&self) -> Option<&str> {
         match &self.stage {
-            Stage::Mounted { name, .. } | Stage::Lost { name } => Some(name),
+            Stage::Mounted { name, .. } | Stage::Lost { name } => Some(name.as_str()),
             Stage::Awaiting | Stage::Refused(_) => None,
         }
     }
@@ -1069,15 +1067,15 @@ struct ServeTarget {
     fstype: VolumeFsType,
     medium: BlkMedium,
     served: Arc<ServedVolume<ImageBlock>>,
-    source: String,
+    source: ArrayString<FS_NAME_MAX>,
     title: VolumeTitle,
-    asked: Option<String>,
+    asked: Option<ArrayString<VOLUME_NAME_MAX>>,
     base: NameBase,
     presented: Presented,
     access: ImageAccess,
     task: u64,
     /// The name it was mounted as, for a driver serving it again.
-    mounted_as: Option<String>,
+    mounted_as: Option<ArrayString<VOLUME_NAME_MAX>>,
 }
 
 /// How an attach's wait for its driver ended.
@@ -1407,8 +1405,10 @@ impl RuntimeVolumeService {
             .map_err(|_| Unprepared::Failed("session_unrecorded", Errno::OutOfMemory))?;
         sessions.push(source.session);
         let base = match NameBase::of(probed.label(), Some(BlkTransport::Virtual)) {
-            NameBase::Unlabelled(_) => NameBase::of(stem(file_name), Some(BlkTransport::Virtual)),
             labelled @ NameBase::Label(_) => labelled,
+            NameBase::Unlabelled(_) | NameBase::Served => {
+                NameBase::of(stem(file_name), Some(BlkTransport::Virtual))
+            }
         };
         let hold = FileHold::take(&block.file, writable, source.task)
             .map_err(|errno| Unprepared::Failed("file_locked", errno))?;
@@ -1830,7 +1830,7 @@ impl RuntimeVolumeService {
             Stage::Awaiting => None,
             Stage::Mounted {
                 server: None, name, ..
-            } => Some(concatenated(&[name]).ok_or(Errno::OutOfMemory)?),
+            } => Some(*name),
             Stage::Mounted {
                 server: Some(_), ..
             } => return Err(Errno::AlreadyExists),
@@ -1839,7 +1839,8 @@ impl RuntimeVolumeService {
         if entry.custody.claimed() || entry.custody.retiring {
             return Err(Errno::Busy);
         }
-        let owned = |text: &str| concatenated(&[text]).ok_or(Errno::OutOfMemory);
+        // Nothing here may fail: a serve refused before its claim would leave
+        // the attach waiting on a driver that has given up.
         let target = ServeTarget {
             id: entry.id,
             owner: entry.owner,
@@ -1847,9 +1848,9 @@ impl RuntimeVolumeService {
             fstype: entry.fstype,
             medium: entry.medium,
             served: Arc::clone(&entry.served),
-            source: owned(&entry.source)?,
+            source: entry.source,
             title: entry.title,
-            asked: entry.asked.as_deref().map(owned).transpose()?,
+            asked: entry.asked,
             base: entry.base,
             presented: entry.presented,
             access: entry.access,
@@ -1906,7 +1907,7 @@ impl RuntimeVolumeService {
         offer: &ServeOffer,
         channel: ServeChannel,
         wiring: &Wiring,
-    ) -> Result<String, (&'static str, Errno)> {
+    ) -> Result<ArrayString<VOLUME_NAME_MAX>, (&'static str, Errno)> {
         // The kernel named the format from its own probe; a driver names only
         // the generation it is.
         if offer.format.family() != Some(target.fstype) {
@@ -1959,7 +1960,7 @@ impl RuntimeVolumeService {
                     VolumeClass::Image,
                 )
                 .map(drop)
-                .map_err(|_| ("handle_in_use", Errno::Busy))
+                .map_err(RegisterError::refusal)
         };
         let name = if let Some(name) = &target.mounted_as {
             // Under the stand-in's lock while it still answers the mount, as
@@ -1969,7 +1970,7 @@ impl RuntimeVolumeService {
             reattach(vfs, attachment(), storage_path(name)?, template)?;
             let _ = LATE_FILESYSTEM.unregister(target.handle);
             register(driver, watch)?;
-            concatenated(&[name]).ok_or(("name_unallocated", Errno::OutOfMemory))?
+            *name
         } else {
             let name = self.mount_named(vfs, target, attachment, &template)?;
             let unmount = || {
@@ -1977,22 +1978,8 @@ impl RuntimeVolumeService {
                     .mounts_write()
                     .detach(target.handle, BindsWithin::Withdraw);
             };
-            // Published before the driver is reachable, so a refusal has no
-            // operation to turn away.
-            publish_volume_identity(target.id, &["Storage", &name], &name, wiring.audit).map_err(
-                |err| {
-                    unmount();
-                    let errno = if err == tairix_kernel_core::VolumePublishError::OutOfMemory {
-                        Errno::OutOfMemory
-                    } else {
-                        Errno::Busy
-                    };
-                    ("identity_unpublishable", errno)
-                },
-            )?;
-            register(driver, watch).inspect_err(|_| {
-                unmount();
-                let _ = VOLUME_FOREST.unpublish(&target.id);
+            publish_and_register(target.id, &name, wiring.audit, unmount, || {
+                register(driver, watch)
             })?;
             name
         };
@@ -2021,9 +2008,14 @@ impl RuntimeVolumeService {
         target: &ServeTarget,
         attachment: impl Fn() -> Attachment,
         template: &tairix_kernel_core::Metadata,
-    ) -> Result<String, (&'static str, Errno)> {
+    ) -> Result<ArrayString<VOLUME_NAME_MAX>, (&'static str, Errno)> {
         let volume = target.served.id();
-        let shown_as = |name: &str| -> Result<bool, (&'static str, Errno)> {
+        let naming = Naming {
+            asked: target.asked.as_deref(),
+            base: target.base,
+            identity: target.id,
+        };
+        show_named(naming, |name| {
             if self.name_in_use(vfs, name, Some(volume)) {
                 return Ok(false);
             }
@@ -2035,24 +2027,7 @@ impl RuntimeVolumeService {
                 Err(VfsError::AlreadyExists) => Ok(false),
                 Err(err) => Err(("mount_refused", err.to_errno())),
             }
-        };
-        let owned =
-            |name: &str| concatenated(&[name]).ok_or(("name_unallocated", Errno::OutOfMemory));
-        if let Some(name) = &target.asked {
-            return if shown_as(name)? {
-                owned(name)
-            } else {
-                Err(NAME_IN_USE)
-            };
-        }
-        for candidate in candidates(target.base, target.id) {
-            let name = core::str::from_utf8(candidate.as_bytes())
-                .map_err(|_| ("name_invalid", Errno::OutOfRange))?;
-            if shown_as(name)? {
-                return owned(name);
-            }
-        }
-        Err(NAME_IN_USE)
+        })
     }
 
     /// Detach the image volume published as `id`: for `caller`, its owner or
@@ -2402,7 +2377,7 @@ impl RuntimeVolumeService {
             (
                 Arc::clone(&entry.served),
                 node,
-                ArrayString::<VOLUME_NAME_MAX>::from_str_truncating(name),
+                *name,
                 *format,
                 entry.handle,
                 entry.id,
@@ -2414,8 +2389,7 @@ impl RuntimeVolumeService {
             let source = {
                 let registry = self.images.registry.lock();
                 let volumes = &registry.volumes;
-                position(volumes, claim.volume)
-                    .map(|at| ArrayString::<FS_NAME_MAX>::from_str_truncating(&volumes[at].source))
+                position(volumes, claim.volume).map(|at| volumes[at].source)
             };
             Self::stand_in(
                 handle,
@@ -2434,8 +2408,7 @@ impl RuntimeVolumeService {
             let volumes = &mut registry.volumes;
             if let Some(at) = position(volumes, claim.volume) {
                 let entry = &mut volumes[at];
-                if let Stage::Mounted { name, .. } = &mut entry.stage {
-                    let name = core::mem::take(name);
+                if let Stage::Mounted { name, .. } = entry.stage {
                     entry.stage = Stage::Lost { name };
                 }
             }
@@ -2487,13 +2460,7 @@ impl RuntimeVolumeService {
                         return None;
                     }
                     *serving = None;
-                    Some((
-                        ArrayString::<VOLUME_NAME_MAX>::from_str_truncating(name),
-                        *format,
-                        v.handle,
-                        v.id,
-                        ArrayString::<FS_NAME_MAX>::from_str_truncating(&v.source),
-                    ))
+                    Some((*name, *format, v.handle, v.id, v.source))
                 })
         };
         let (name, format, handle, id, source) = lost?;
@@ -2619,11 +2586,20 @@ fn probe(block: &mut ImageBlock) -> Result<ProbedVolume, ImageRefusal> {
 fn owned_names(
     file_name: &str,
     asked: Option<&str>,
-) -> Result<(String, Option<String>), Unprepared> {
-    let owned = |text: &str| {
-        concatenated(&[text]).ok_or(Unprepared::Failed("name_unallocated", Errno::OutOfMemory))
-    };
-    Ok((owned(file_name)?, asked.map(owned).transpose()?))
+) -> Result<
+    (
+        ArrayString<FS_NAME_MAX>,
+        Option<ArrayString<VOLUME_NAME_MAX>>,
+    ),
+    Unprepared,
+> {
+    let held = ArrayString::try_from(file_name)
+        .map_err(|_| Unprepared::Failed("name_too_long", Errno::LengthOutOfRange))?;
+    let asked = asked
+        .map(ArrayString::try_from)
+        .transpose()
+        .map_err(|_| Unprepared::Failed("name_too_long", Errno::LengthOutOfRange))?;
+    Ok((held, asked))
 }
 
 /// Whether an attach asking `access` of an image whose file the caller may
@@ -2867,12 +2843,17 @@ fn audit_detached(
 
 #[cfg(test)]
 impl RuntimeVolumeService {
-    /// Run `during` while network volume `id` is held as an attach or detach
-    /// holds it, then let it go: one retired meanwhile takes what lies on it.
-    pub(super) fn while_share_held<T>(&self, id: &[u8; 16], during: impl FnOnce() -> T) -> T {
+    /// Run `during` while the network volume offered as `offer` is held as
+    /// an attach or detach holds it, then let it go: one retired meanwhile
+    /// takes what lies on it.
+    pub(super) fn while_share_held<T>(
+        &self,
+        offer: tairix_abi::netattach::OfferId,
+        during: impl FnOnce() -> T,
+    ) -> T {
         let audit = self.wiring().expect("wired").audit;
         self.network
-            .while_held(id, audit, &|gone| self.retire_images_on(gone), during)
+            .while_held(offer, audit, &|gone| self.retire_images_on(gone), during)
     }
 
     /// Run `during` while image volume `id` is held as a slow eject or serve

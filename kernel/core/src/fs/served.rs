@@ -29,7 +29,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use tairix_abi::driver::filesystem::{
     AllocationClass, DirEntry, DirVisit, FilesystemAttrs, FilesystemAttrsFs,
@@ -44,7 +44,7 @@ use tairix_abi::fsserve::{
     decode_reply, encode_request, Answer, DirEnd, Lanes, Op, Request, ServeOffer, ServerState,
     Span, FSSERVE_REPLY_MAX, FSSERVE_REQUEST_MAX, SERVED_IDLE_NS,
 };
-use tairix_abi::netattach::OfferId;
+use tairix_abi::netattach::{OfferId, Standing};
 use tairix_abi::sysinfo::MountAvailability;
 use tairix_abi::{CapabilityId, DriverError, DriverHandle, Errno};
 use tairix_caps::CapabilitySet;
@@ -150,7 +150,53 @@ impl Drop for ActivityGuard<'_> {
 #[derive(Debug, Default)]
 pub struct ServedState {
     unpublished: AtomicBool,
-    degraded: AtomicBool,
+    /// How the mount table reads the volume, as [`Listing`] packs it: reached
+    /// and well-behaved until told otherwise.
+    listing: AtomicU8,
+}
+
+/// A served volume's standing, as its server last reported it, and the
+/// driver's conduct, in one word so a change to either is judged against the
+/// other in the same step.
+#[derive(Copy, Clone)]
+struct Listing(u8);
+
+impl Listing {
+    const DEGRADED: u8 = 0b100;
+    const STANDING: u8 = 0b011;
+
+    /// Only [`with_standing`](Self::with_standing) writes the bits, so a code
+    /// naming none is unreachable; it would read as the worst standing.
+    fn standing(self) -> Standing {
+        Standing::from_code(u32::from(self.0 & Self::STANDING)).unwrap_or(Standing::Unreachable)
+    }
+
+    const fn degraded(self) -> bool {
+        self.0 & Self::DEGRADED != 0
+    }
+
+    const fn with_standing(self, standing: Standing) -> Self {
+        Self(self.0 & !Self::STANDING | standing.code())
+    }
+
+    const fn with_degraded(self, degraded: bool) -> Self {
+        if degraded {
+            Self(self.0 | Self::DEGRADED)
+        } else {
+            Self(self.0 & !Self::DEGRADED)
+        }
+    }
+
+    /// The worse of the standing and the conduct: degraded after a malformed
+    /// reply or a stall, until the driver answers cleanly again.
+    fn availability(self) -> MountAvailability {
+        let conduct = if self.degraded() {
+            MountAvailability::Degraded
+        } else {
+            MountAvailability::Available
+        };
+        self.standing().availability().worse_of(conduct)
+    }
 }
 
 impl ServedState {
@@ -161,15 +207,44 @@ impl ServedState {
         self.unpublished.load(Ordering::Relaxed)
     }
 
-    /// How the driver's conduct reads: degraded after a malformed reply or a
-    /// stall, until it answers cleanly again.
+    /// Record how the volume's server says its connection stands.
+    pub fn set_standing(&self, standing: Standing) {
+        let _ = self.relist(|listing| listing.with_standing(standing));
+    }
+
+    /// How the mount table reads the volume.
     #[must_use]
     pub fn availability(&self) -> MountAvailability {
-        if self.degraded.load(Ordering::Relaxed) {
-            MountAvailability::Degraded
-        } else {
-            MountAvailability::Available
+        self.listing().availability()
+    }
+
+    fn listing(&self) -> Listing {
+        Listing(self.listing.load(Ordering::Relaxed))
+    }
+
+    fn set_degraded(&self, degraded: bool) {
+        let _ = self.relist(|listing| listing.with_degraded(degraded));
+    }
+
+    /// Apply `change`, telling the mount table's followers, and answering,
+    /// whether what the table reads of the volume moved: the exchange makes
+    /// each transition exact, so concurrent changes can neither lose that
+    /// word nor repeat it.
+    fn relist(&self, change: impl Fn(Listing) -> Listing) -> bool {
+        let Ok(was) = self
+            .listing
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
+                Some(change(Listing(word)).0)
+            })
+        else {
+            return false;
+        };
+        let was = Listing(was);
+        let moved = change(was).availability() != was.availability();
+        if moved {
+            crate::notice::mounts_changed();
         }
+        moved
     }
 }
 
@@ -312,13 +387,22 @@ impl ServedFs {
         audit: &'static (dyn Sink + Sync),
     ) -> Result<Self, Errno> {
         let window = Arc::try_new(window).map_err(|_| Errno::OutOfMemory)?;
-        let mut lanes = Self::lanes(endpoint, &window, Lanes::ONE, offer, activity, audit)?;
+        let state = Arc::try_new(ServedState::default()).map_err(|_| Errno::OutOfMemory)?;
+        let mut lanes = Self::lanes(
+            endpoint,
+            &window,
+            Lanes::ONE,
+            offer,
+            activity,
+            &state,
+            audit,
+        )?;
         lanes.pop().ok_or(Errno::OutOfRange)
     }
 
     /// Serve the volume the driver `offer`ed over `endpoint` by `lanes`
     /// lanes, each moving file data through its own span of `window` and all
-    /// sharing the driver's liveness `activity` and the state it reports.
+    /// sharing the driver's liveness `activity` and the `state` it reports.
     /// Dropped, the lanes leave the endpoint and the window as they found
     /// them, so a refused attach can build them again.
     ///
@@ -334,6 +418,7 @@ impl ServedFs {
         lanes: Lanes,
         offer: ServeOffer,
         activity: &Arc<ServerActivity>,
+        state: &Arc<ServedState>,
         audit: &'static (dyn Sink + Sync),
     ) -> Result<Vec<Self>, Errno> {
         if window.len() != lanes.window_len() {
@@ -344,7 +429,6 @@ impl ServedFs {
         {
             return Err(Errno::MessageTooLarge);
         }
-        let state = Arc::try_new(ServedState::default()).map_err(|_| Errno::OutOfMemory)?;
         let mut served = Vec::new();
         served
             .try_reserve_exact(lanes.count())
@@ -357,7 +441,7 @@ impl ServedFs {
                 span,
                 offer,
                 Arc::clone(activity),
-                Arc::clone(&state),
+                Arc::clone(state),
                 audit,
             )?);
         }
@@ -439,7 +523,11 @@ impl ServedFs {
         };
         self.note(reply.state);
         let answer = reply.result?;
-        self.state.degraded.store(false, Ordering::Relaxed);
+        // Every answer passes here; only the rare recovery pays for an
+        // exchange.
+        if self.state.listing().degraded() {
+            self.state.set_degraded(false);
+        }
         take(self, answer)
     }
 
@@ -680,7 +768,7 @@ impl ServedFs {
     /// Record the driver misbehaving on `op`, and read the volume as
     /// degraded until it answers cleanly.
     fn misbehaved(&self, event: AuditEvent, op: Op) {
-        self.state.degraded.store(true, Ordering::Relaxed);
+        self.state.set_degraded(true);
         emit(
             self.audit,
             Level::Warn,

@@ -80,7 +80,9 @@ mod program {
         artwork_cache, ArtworkCache, IconArtworkSource, InlineArtwork, NoArtworkSeam,
     };
     use tairix_input::InputEvent;
-    use tairix_procinfo::{for_each_mount, IpcTransport, WalkStep};
+    use tairix_procinfo::{
+        for_each_mount, BoundedTransport, IpcTransport, WalkStep, ANSWER_WITHIN_NS,
+    };
     use tairix_raster::Surface;
     use tairix_reclaim::PressureBand;
     use tairix_settings::{
@@ -179,6 +181,15 @@ mod program {
     /// The wait-set token of the cue authority's answers to the volume's
     /// feedback, which the loop collects once the park ends.
     const CUE_TOKEN: u64 = app::FIRST_APP_TOKEN + 13;
+
+    /// The wait-set token the mount table's notice is watched under: a
+    /// volume came, went, or changed how it stands, a share's connection
+    /// among them.
+    const MOUNTS_NOTICE_TOKEN: u64 = app::FIRST_APP_TOKEN + 14;
+
+    /// The wait-set token the settings service's notice is watched under: the
+    /// machine's configuration moved, whoever moved it.
+    const CONFIG_NOTICE_TOKEN: u64 = app::FIRST_APP_TOKEN + 15;
 
     /// How often the Raspberry Pi pane re-reads the cooling service while it
     /// is on show: the temperature moves on its own.
@@ -279,7 +290,7 @@ mod program {
     /// the service took. A walk that fails part way keeps what arrived —
     /// listing the volumes it did learn about is better than listing none —
     /// and states the reason rather than showing a shorter table silently.
-    type Mounts = tairix_rt::work::Worker<(), (), Vec<VolumeReading>>;
+    type Mounts = tairix_rt::work::Worker<(), (), (Vec<VolumeReading>, bool)>;
 
     /// The machine readings: the boot-time configuration store, and the
     /// facts the About and Date & Time panes state.
@@ -308,14 +319,17 @@ mod program {
 
     /// The machine readings' body.
     fn read_machine(_: &mut (), (): &mut ()) -> (Option<SystemConfig>, MachineFacts) {
-        let config = match tairix_procinfo::system_config(&IpcTransport) {
+        let transport = BoundedTransport {
+            within_ns: ANSWER_WITHIN_NS,
+        };
+        let config = match tairix_procinfo::system_config(&transport) {
             Ok(config) => config.or_else(|| Some(SystemConfig::default())),
             Err(err) => {
                 app::report(
                     APP_NAME,
                     format_args!(
-                        "the machine's configuration could not be read ({err:?}); its rows \
-                     show no value"
+                        "the machine's configuration could not be read ({err:?}); it is shown \
+                     as last read, if it was, and read again"
                     ),
                 );
                 None
@@ -852,22 +866,24 @@ mod program {
         }
     }
 
-    /// The mount walk's body.
-    fn read_mounts(_: &mut (), (): &mut ()) -> Vec<VolumeReading> {
+    /// The mount walk's body: what it read, and whether that was the whole
+    /// table.
+    fn read_mounts(_: &mut (), (): &mut ()) -> (Vec<VolumeReading>, bool) {
         let mut volumes = Vec::new();
-        if let Err(err) = for_each_mount(&IpcTransport, |record| {
+        let walked = for_each_mount(&IpcTransport, |record| {
             volumes.extend(VolumeReading::of(record));
             Ok(WalkStep::Continue)
-        }) {
+        });
+        if let Err(err) = walked {
             app::report(
                 APP_NAME,
                 format_args!(
-                    "the mount table could not be read ({err:?}); the storage pane shows \
-                 what arrived"
+                    "the mount table could not be read ({err:?}); the panes listing volumes \
+                     show what arrived"
                 ),
             );
         }
-        volumes
+        (volumes, walked.is_ok())
     }
 
     /// The mount walk's client half: the desk it is submitted to, and
@@ -879,34 +895,50 @@ mod program {
     struct MountWalk<'a> {
         worker: &'a Mounts,
         pending: bool,
+        /// Set when the mount table's notice moves.
+        moved: &'a Cell<bool>,
     }
 
     impl MountWalk<'_> {
         /// Ask for a fresh mount table if the pane wants one and none is
-        /// outstanding, answering whether the pane changed.
+        /// outstanding, reporting into `damage` the rows one landing at once
+        /// moved, and answering whether it restated the pane whole.
         ///
         /// Submitted, never awaited: the answer arrives as an ordinary wake.
-        fn request(&mut self, shell: &mut Shell) -> bool {
+        fn request(
+            &mut self,
+            shell: &mut Shell,
+            seat: (Rect, Scale, &Theme),
+            damage: &mut Region,
+        ) -> bool {
+            if self.moved.take() {
+                shell.mounts_moved();
+            }
             if self.pending || !shell.volumes_wanted() {
                 return false;
             }
             // With no worker the walk was made on this thread and its
             // answer is already on the desk.
             if self.worker.submit(()) {
-                return self.settle(shell);
+                return self.settle(shell, seat, damage);
             }
             self.pending = true;
             false
         }
 
-        /// Adopt a landed mount table, answering whether the pane changed.
-        fn settle(&mut self, shell: &mut Shell) -> bool {
-            let Some(volumes) = self.worker.collect() else {
+        /// Adopt a landed mount table, reporting into `damage` the rows it
+        /// moved, and answering whether it restated the pane whole.
+        fn settle(
+            &mut self,
+            shell: &mut Shell,
+            seat: (Rect, Scale, &Theme),
+            damage: &mut Region,
+        ) -> bool {
+            let Some((volumes, whole)) = self.worker.collect() else {
                 return false;
             };
             self.pending = false;
-            shell.adopt_volumes(volumes);
-            true
+            shell.adopt_volumes(volumes, whole, seat, damage)
         }
     }
 
@@ -918,12 +950,17 @@ mod program {
     struct MachineRead<'a> {
         worker: &'a Machine,
         pending: bool,
+        /// Set when the settings service's notice moves.
+        moved: &'a Cell<bool>,
     }
 
     impl MachineRead<'_> {
         /// Ask for a fresh reading if a pane wants one and none is
         /// outstanding, answering whether anything on screen changed.
         fn request(&mut self, shell: &mut Shell) -> bool {
+            if self.moved.take() {
+                shell.configuration_moved();
+            }
             if self.pending || !shell.config_wanted() {
                 return false;
             }
@@ -940,9 +977,8 @@ mod program {
                 return false;
             };
             self.pending = false;
-            shell.adopt_config(config);
-            shell.adopt_machine(facts);
-            true
+            let config_moved = shell.adopt_config(config);
+            shell.adopt_machine(facts) || config_moved
         }
     }
 
@@ -1483,6 +1519,14 @@ mod program {
                 // rather than parking again on a ready source.
                 Wake::App(AUDIO_NOTICE_TOKEN) => {
                     self.workers.sound_moved.set(true);
+                    Ok(Parked::Interrupted)
+                }
+                Wake::App(MOUNTS_NOTICE_TOKEN) => {
+                    self.workers.mounts_moved.set(true);
+                    Ok(Parked::Interrupted)
+                }
+                Wake::App(CONFIG_NOTICE_TOKEN) => {
+                    self.workers.config_moved.set(true);
                     Ok(Parked::Interrupted)
                 }
                 // The cue authority answered the volume's feedback: the loop
@@ -2027,10 +2071,12 @@ mod program {
                 mounts: MountWalk {
                     worker: &workers.mounts,
                     pending: false,
+                    moved: &workers.mounts_moved,
                 },
                 machine: MachineRead {
                     worker: &workers.machine,
                     pending: false,
+                    moved: &workers.config_moved,
                 },
                 network: NetworkRead {
                     worker: &workers.network,
@@ -2348,7 +2394,7 @@ mod program {
             landed |= adopt_files_apply(shell, behind, applied);
         }
         landed |= desks.files_read.settle(shell);
-        landed |= desks.mounts.settle(shell);
+        landed |= desks.mounts.settle(shell, seat, damage);
         landed |= desks.machine.settle(shell);
         landed |= desks.network.settle(shell);
         landed |= desks.accounts.settle(shell);
@@ -2537,7 +2583,7 @@ mod program {
         desks.cooling.request(shell, seat, damage);
         let landed = [
             desks.files_read.request(shell),
-            desks.mounts.request(shell),
+            desks.mounts.request(shell, seat, damage),
             desks.machine.request(shell),
             desks.network.request(shell),
             desks.accounts.request(shell),
@@ -3309,7 +3355,10 @@ mod program {
         // has its volumes on its first frame rather than on a later wake.
         // The pane asks for them again each time it comes on show, because
         // unlike the picture store the mount table moves.
-        shell.adopt_volumes(read_mounts(&mut (), &mut ()));
+        let (volumes, whole) = read_mounts(&mut (), &mut ());
+        let seat = (surface.viewport(), desktop.scale(), themes.active());
+        // The first frame paints whole, so what this restates owes nothing.
+        let _ = shell.adopt_volumes(volumes, whole, seat, &mut tairix_controls::damage::sink());
         // And the machine's own readings, for the same reason: the window
         // opens on General, whose panes state them.
         let (config, facts) = read_machine(&mut (), &mut ());
@@ -3343,6 +3392,11 @@ mod program {
         sound: Arc<SoundDesk>,
         /// Set when the audio service announces a change, for the sound desk.
         sound_moved: Cell<bool>,
+        /// Set when the mount table's notice moves, for the mount walk.
+        mounts_moved: Cell<bool>,
+        /// Set when the settings service's notice moves, for the machine
+        /// reading.
+        config_moved: Cell<bool>,
         /// Where the sound desk posts the volume's feedback, answered under
         /// `CUE_TOKEN`.
         cue_post: RtCuePost,
@@ -3445,6 +3499,8 @@ mod program {
                     "sound",
                 ),
                 sound_moved: Cell::new(false),
+                mounts_moved: Cell::new(false),
+                config_moved: Cell::new(false),
                 cue_post: RtCuePost::new(set, CUE_TOKEN),
                 effects: started(effects, (set, EFFECTS_TOKEN), "sound-choices"),
                 cooling: started(
@@ -3473,30 +3529,37 @@ mod program {
             ]
         }
 
-        /// Put the audio service's notices on `set`, so the sound desk hears
-        /// of a device change while the loop is parked.
+        /// Put the audio service's notices, the mount table's and the settings
+        /// service's on `set`, so the sound desk, the mount walk and the
+        /// machine reading hear of a change while the loop is parked.
         ///
-        /// # Errors
-        ///
-        /// The exit code of the stated failure when the wait-set refuses one.
-        fn watched(set: u64) -> Result<(), i32> {
-            for topic in [NoticeTopic::AudioDevices, NoticeTopic::AudioCapture] {
+        /// Each only keeps an open pane current, since a pane reads what backs
+        /// it as it comes on show: one the wait-set refuses is stated, and the
+        /// app goes on without it.
+        fn watched(set: u64) {
+            for (topic, token) in [
+                (NoticeTopic::AudioDevices, AUDIO_NOTICE_TOKEN),
+                (NoticeTopic::AudioCapture, AUDIO_NOTICE_TOKEN),
+                (NoticeTopic::Mounts, MOUNTS_NOTICE_TOKEN),
+                (NoticeTopic::Configuration, CONFIG_NOTICE_TOKEN),
+            ] {
                 if tairix_rt::waitset_ctl(
                     set,
                     WaitSetOp::Add,
                     WaitSourceKind::SystemNotice,
                     u64::from(topic.as_u32()),
-                    AUDIO_NOTICE_TOKEN,
+                    token,
                 ) != 0
                 {
-                    return Err(app::fail(
+                    app::report(
                         APP_NAME,
-                        app::EXIT_NO_EVENTS,
-                        "sound notice wait refused",
-                    ));
+                        format_args!(
+                            "the {topic:?} notice could not be watched; a pane it keeps current \
+                             is read again only as it comes on show"
+                        ),
+                    );
                 }
             }
-            Ok(())
         }
 
         /// Drain the wake watched under `token`, answering whether it is one
@@ -3634,9 +3697,7 @@ mod program {
             Ok(workers) => workers,
             Err(code) => return code,
         };
-        if let Err(code) = Workers::watched(binding.set()) {
-            return code;
-        }
+        Workers::watched(binding.set());
 
         seat_first_frame(&mut shell, &mut surface, &desktop, &themes);
 

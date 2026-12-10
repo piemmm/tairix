@@ -1524,6 +1524,9 @@ impl FileId {
 pub struct FileStat {
     /// Whether the node is a regular file or a directory.
     pub kind: FileKind,
+    /// Whether an access-control list decides access to the node beside, or
+    /// instead of, `mode`: `mode` alone then does not say who may reach it.
+    pub acl: bool,
     /// How many directory entries name this node — POSIX `st_nlink`, what
     /// `ls -l`'s second column prints.
     ///
@@ -1565,7 +1568,7 @@ pub struct FileStat {
 impl FileStat {
     /// Encoded size of a [`FileStat`] on the wire.
     ///
-    /// `kind(1)` + `pad(3)` + `nlink(4)` + `size(8)` + `allocated(8)` +
+    /// `kind(1)` + `acl(1)` + `pad(2)` + `nlink(4)` + `size(8)` + `allocated(8)` +
     /// `mode(4)` + `uid(4)` + `gid(4)` + `pad(4)` + `id.volume(16)` +
     /// `id.node(8)` + `created(12)` + `modified(12)` + `accessed(12)` +
     /// `changed(12)` + `content_gen(8)`.
@@ -1583,6 +1586,7 @@ impl FileStat {
         }
         out[..Self::WIRE_LEN].fill(0);
         out[0] = self.kind.as_u8();
+        out[1] = u8::from(self.acl);
         put_u32(out, 4, self.nlink);
         put_u64(out, 8, self.size);
         put_u64(out, 16, self.allocated);
@@ -1606,15 +1610,21 @@ impl FileStat {
     /// * [`Errno::BufferTooSmall`] if `bytes` is shorter than
     ///   [`FileStat::WIRE_LEN`].
     /// * [`Errno::OutOfRange`] if the `kind` byte is not a defined
-    ///   [`FileKind`].
+    ///   [`FileKind`], or the `acl` byte is neither `0` nor `1`.
     /// * [`Errno::TimestampOutOfRange`] if any timestamp is not a canonical
     ///   [`Time64`] encoding.
     pub fn decode(bytes: &[u8]) -> Result<Self, Errno> {
         if bytes.len() < Self::WIRE_LEN {
             return Err(Errno::BufferTooSmall);
         }
+        let acl = match bytes[1] {
+            0 => false,
+            1 => true,
+            _ => return Err(Errno::OutOfRange),
+        };
         Ok(Self {
             kind: FileKind::from_u8(bytes[0])?,
+            acl,
             nlink: read_u32(bytes, 4),
             size: read_u64(bytes, 8),
             allocated: read_u64(bytes, 16),
@@ -2579,6 +2589,7 @@ mod tests {
     fn a_node_expectation_is_what_stat_reports() {
         let stat = FileStat {
             kind: FileKind::Regular,
+            acl: false,
             nlink: 1,
             size: 12,
             allocated: 4096,
@@ -2770,6 +2781,7 @@ mod tests {
     fn file_stat_round_trips() {
         let stat = FileStat {
             kind: FileKind::Regular,
+            acl: true,
             nlink: 3,
             size: 0x0123_4567_89AB_CDEF,
             allocated: 0x0FED_CBA9_8765_4321,
@@ -2804,6 +2816,7 @@ mod tests {
     fn file_stat_rejects_short_buffers() {
         let stat = FileStat {
             kind: FileKind::Directory,
+            acl: false,
             nlink: 2,
             size: 0,
             allocated: 0,
@@ -2827,6 +2840,17 @@ mod tests {
         let mut buf = [0u8; FileStat::WIRE_LEN];
         buf[0] = 9;
         assert_eq!(FileStat::decode(&buf), Err(Errno::OutOfRange));
+    }
+
+    /// The access-control flag is a flag: any other byte is refused, never
+    /// read as one way or the other.
+    #[test]
+    fn file_stat_decode_rejects_an_acl_byte_that_is_no_flag() {
+        let mut buf = [0u8; FileStat::WIRE_LEN];
+        buf[1] = 2;
+        assert_eq!(FileStat::decode(&buf), Err(Errno::OutOfRange));
+        buf[1] = 1;
+        assert_eq!(FileStat::decode(&buf).map(|stat| stat.acl), Ok(true));
     }
 
     #[test]
@@ -3367,6 +3391,7 @@ mod tests {
         };
         let stat = FileStat {
             kind: FileKind::Regular,
+            acl: false,
             nlink: 1,
             size: 640,
             allocated: 4096,

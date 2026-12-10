@@ -1237,6 +1237,9 @@ fn size_column_width(rows: &[Row], options: Options) -> usize {
 /// selected by `-c` / `-u` / `--time` (modified by default), rendered in the
 /// style chosen by `--time-style` / `--full-time`.
 ///
+/// A `+` after the mode marks a row an access-control list decides beside its
+/// mode; as in GNU, the column exists only in a listing where some row has one.
+///
 /// A row whose stat was refused renders every stat-derived cell as `?` and
 /// keeps the type letter the directory stream gave it, exactly as GNU does —
 /// which is how `ls -lL` shows a dangling link it has already reported.
@@ -1291,6 +1294,8 @@ fn render_long(
         .unwrap_or(0);
     let inode_width = inode_column_width(rows, options);
     let blocks_width = size_column_width(rows, options);
+    let decided_by_acl = |row: &Row| row.stat.is_some_and(|meta| meta.acl);
+    let acl_column = rows.iter().any(decided_by_acl);
     for row in rows {
         // Writing into a `String` is infallible, so the `fmt::Result` is
         // discarded deliberately.
@@ -1301,6 +1306,9 @@ fn render_long(
             let _ = write!(buf, "{:>blocks_width$} ", blocks_cell(row, options));
         }
         let _ = write!(buf, "{}", mode_string(row));
+        if acl_column {
+            buf.push(if decided_by_acl(row) { '+' } else { ' ' });
+        }
         let _ = write!(buf, " {:>links_width$}", links_cell(row));
         if !options.hide_owner {
             let _ = write!(buf, " {:>uid_width$}", owner_cell(row));
@@ -1936,6 +1944,7 @@ mod tests {
                     kind: FileKind::Symlink,
                     nlink: 1,
                     mode: 0o777,
+                    acl: false,
                     size,
                     allocated: size,
                     uid: UID,
@@ -2036,6 +2045,7 @@ mod tests {
                     kind: FileKind::Regular,
                     nlink: 1,
                     mode,
+                    acl: false,
                     size,
                     allocated: size,
                     uid: UID,
@@ -2055,6 +2065,7 @@ mod tests {
                     kind: FileKind::Directory,
                     nlink: 1,
                     mode: 0o755,
+                    acl: false,
                     size: 0,
                     allocated: 0,
                     uid: UID,
@@ -2098,6 +2109,19 @@ mod tests {
             self
         }
 
+        /// Have an access-control list decide the declared entry `name`
+        /// inside `dir`.
+        fn acl_decided(mut self, dir: &str, name: &str) -> Self {
+            let path = super::join(dir, name);
+            let row = self
+                .stat
+                .iter_mut()
+                .find(|(p, _)| *p == path)
+                .expect("the entry is declared");
+            row.1.acl = true;
+            self
+        }
+
         /// [`entry`](Self::entry) with an allocation that differs from the
         /// byte size (a sparse or tail-padded file), so the `-s` tests can
         /// prove the blocks column renders allocation, never `size`.
@@ -2127,6 +2151,7 @@ mod tests {
                     kind,
                     nlink: 1,
                     mode,
+                    acl: false,
                     size,
                     allocated,
                     uid: UID,
@@ -2157,6 +2182,7 @@ mod tests {
                     kind: FileKind::Regular,
                     nlink: 1,
                     mode: 0o644,
+                    acl: false,
                     size: 0,
                     allocated: 0,
                     uid: UID,
@@ -2206,6 +2232,7 @@ mod tests {
                 kind: FileKind::Directory,
                 nlink: 1,
                 mode: 0o755,
+                acl: false,
                 size: 0,
                 allocated: 0,
                 uid: UID,
@@ -2772,6 +2799,47 @@ mod tests {
             out.text(),
             "total 1\n-rw-r--r-- 12 1000 100 7 Jan  1  1970 many\n\
              -rw-r--r--  1 1000 100 7 Jan  1  1970 one\n"
+        );
+    }
+
+    #[test]
+    fn the_long_format_marks_an_entry_an_access_list_decides() {
+        // The mode alone does not say who may reach `granted`; `plain` pads
+        // the column so the link counts still align.
+        let fs = TreeFs::new()
+            .dir(".")
+            .entry(".", "granted", FileKind::Directory, 0o700, 4096)
+            .entry(".", "plain", FileKind::Regular, 0o600, 7)
+            .acl_decided(".", "granted");
+        let out = Recorder::new();
+        assert_eq!(
+            run_ls(list(false, true, &["."]), &fs, &out),
+            Ok(Outcome::Complete)
+        );
+        assert_eq!(
+            out.text(),
+            "total 5\ndrwx------+ 1 1000 100 4096 Jan  1  1970 granted\n\
+             -rw-------  1 1000 100    7 Jan  1  1970 plain\n"
+        );
+    }
+
+    #[test]
+    fn only_a_listing_holding_an_access_list_has_its_column() {
+        let fs = TreeFs::new()
+            .dir("a")
+            .entry("a", "granted", FileKind::Regular, 0o600, 7)
+            .acl_decided("a", "granted")
+            .dir("b")
+            .entry("b", "plain", FileKind::Regular, 0o600, 7);
+        let out = Recorder::new();
+        assert_eq!(
+            run_ls(list(false, true, &["a", "b"]), &fs, &out),
+            Ok(Outcome::Complete)
+        );
+        assert_eq!(
+            out.text(),
+            "a:\ntotal 1\n-rw-------+ 1 1000 100 7 Jan  1  1970 granted\n\n\
+             b:\ntotal 1\n-rw------- 1 1000 100 7 Jan  1  1970 plain\n"
         );
     }
 

@@ -43,20 +43,15 @@ use crate::le::{put_u16, put_u32, put_u64, read_u16, read_u32, read_u64};
 use crate::net_ipc::{validate_if_name, NetAddrFamily, IF_NAME_LEN};
 use crate::origin::{Origin, TrustDomain};
 use crate::reply::{decode_status_reply, encode_status_reply, STATUS_REPLY_LEN};
+use crate::system_account::NETSTACK_UID;
+use crate::time::Duration64;
 use crate::Errno;
-
-/// The uid of the service account the network stack runs as.
-///
-/// A system account compiled into the kernel's identity table, and attested
-/// on every IPC origin, so a socket client authenticates a delivery by it
-/// ([`from_network_stack`]) rather than by which sender happened to post to
-/// its delivery port first.
-pub const NETSTACK_UID: u32 = 14;
 
 /// Whether a message's kernel-attested `origin` is the network stack.
 ///
 /// A delivery port is an inbox any process may post to, so a message from
-/// anyone else claiming to be a delivery is forged.
+/// anyone else claiming to be a delivery is forged: a client authenticates a
+/// delivery by the stack's account, not by which sender posted first.
 #[must_use]
 pub fn from_network_stack(origin: &Origin) -> bool {
     origin.trust_domain() == TrustDomain::User && origin.uid() == NETSTACK_UID
@@ -976,6 +971,11 @@ pub struct SocketDatagram<'a> {
     /// rather than to this host alone — which says whether every member of
     /// the group heard it too.
     pub to_group: bool,
+    /// When the stack took the datagram from its interface, on the monotonic
+    /// clock, read once the stack holds it and so never before it arrived:
+    /// what a reader timing an exchange measures from, however long it took
+    /// to read the datagram itself.
+    pub received_at: Duration64,
     /// The datagram payload.
     pub payload: &'a [u8],
 }
@@ -989,8 +989,11 @@ const DATAGRAM_TO_GROUP: u8 = 0x02;
 /// Byte offset of a delivered datagram's flag byte.
 const DATAGRAM_FLAGS_OFFSET: usize = 6;
 
+/// Byte offset of a delivered datagram's receipt instant, in nanoseconds.
+const DATAGRAM_RECEIVED_AT_OFFSET: usize = 36;
+
 /// Byte offset of a delivered datagram's arrival-interface name.
-const DATAGRAM_INTERFACE_OFFSET: usize = 36;
+const DATAGRAM_INTERFACE_OFFSET: usize = DATAGRAM_RECEIVED_AT_OFFSET + 8;
 
 impl<'a> SocketDatagram<'a> {
     /// Byte length of the fixed delivery header preceding the payload.
@@ -1034,6 +1037,11 @@ impl<'a> SocketDatagram<'a> {
             out,
             32,
             u32::try_from(self.payload.len()).map_err(|_| Errno::LengthOutOfRange)?,
+        );
+        put_u64(
+            out,
+            DATAGRAM_RECEIVED_AT_OFFSET,
+            self.received_at.saturating_total_nanos(),
         );
         out[DATAGRAM_INTERFACE_OFFSET..Self::HEADER_LEN].copy_from_slice(&self.interface);
         out[Self::HEADER_LEN..total].copy_from_slice(self.payload);
@@ -1094,6 +1102,7 @@ impl<'a> SocketDatagram<'a> {
             source: SocketAddr { family, addr, port },
             source_on_link: flags & DATAGRAM_SOURCE_ON_LINK != 0,
             to_group: flags & DATAGRAM_TO_GROUP != 0,
+            received_at: Duration64::from_nanos(read_u64(bytes, DATAGRAM_RECEIVED_AT_OFFSET)),
             payload,
         })
     }
@@ -1801,6 +1810,7 @@ mod tests {
             source: v4(10, 0, 0, 1, 5353),
             source_on_link: true,
             to_group: false,
+            received_at: Duration64::from_nanos(42),
             payload: b"x",
         };
         let mut buf = [0u8; SocketDatagram::MAX_WIRE_LEN];
@@ -2373,11 +2383,17 @@ mod tests {
             source: v4(198, 51, 100, 9, 4000),
             source_on_link: true,
             to_group: false,
+            received_at: Duration64::from_nanos(42),
             payload: b"payload bytes",
         };
         let mut out = [0u8; SocketDatagram::MAX_WIRE_LEN];
         let n = dg.encode(&mut out).expect("encode");
         assert_eq!(SocketDatagram::parse(&out[..n]), Ok(dg));
+        assert_eq!(
+            SocketDatagram::parse(&out[..n]).map(|d| d.received_at),
+            Ok(Duration64::from_nanos(42)),
+            "the receipt instant travels exactly"
+        );
         // Truncation past the declared payload fails closed.
         assert_eq!(
             SocketDatagram::parse(&out[..n - 1]),
@@ -2396,6 +2412,7 @@ mod tests {
             source: v6(9),
             source_on_link: false,
             to_group: false,
+            received_at: Duration64::from_nanos(42),
             payload: &[],
         };
         let mut out = [0u8; SocketDatagram::HEADER_LEN];
@@ -2412,6 +2429,7 @@ mod tests {
             source: v4(10, 0, 0, 2, 5353),
             source_on_link: false,
             to_group: false,
+            received_at: Duration64::from_nanos(42),
             payload: b"x",
         };
         let mut out = [0u8; SocketDatagram::MAX_WIRE_LEN];
@@ -2443,6 +2461,7 @@ mod tests {
             source: v4(10, 0, 0, 2, 5353),
             source_on_link: true,
             to_group: false,
+            received_at: Duration64::from_nanos(42),
             payload: b"x",
         };
         let mut out = [0u8; SocketDatagram::MAX_WIRE_LEN];

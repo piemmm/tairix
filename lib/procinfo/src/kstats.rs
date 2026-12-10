@@ -34,6 +34,7 @@ use tairix_abi::sysinfo::{
 };
 use tairix_abi::Errno;
 use tairix_sysconfig::SystemConfig;
+use tairix_util::retry::RetryLadder;
 
 use crate::list::{walk_records, ListError, WalkStep};
 use crate::request::{call, CallError};
@@ -164,11 +165,12 @@ pub fn memory_total_for_budget(transport: &dyn Transport) -> usize {
 ///
 /// # Errors
 ///
-/// * [`CallError::Service`] — the transport failed, or the document did not
-///   parse (reported as [`Errno::BadMagic`]). A store a hand edit has taken
-///   outside the grammar is refused whole rather than half-read, exactly as
-///   `configure` refuses it: a surface must not show some of a document it
-///   does not understand.
+/// * [`CallError::Service`] — the transport failed; the volume holding the
+///   store is not served yet ([`Errno::NotImplemented`]); or the document did
+///   not parse (reported as [`Errno::BadMagic`]). A store a hand edit has
+///   taken outside the grammar is refused whole rather than half-read,
+///   exactly as `configure` refuses it: a surface must not show some of a
+///   document it does not understand.
 pub fn system_config(transport: &dyn Transport) -> Result<Option<SystemConfig>, CallError> {
     let reply = call(transport, SysinfoQueryId::SYSTEM_CONFIG, &[])?;
     if reply.is_empty() {
@@ -179,6 +181,206 @@ pub fn system_config(transport: &dyn Transport) -> Result<Option<SystemConfig>, 
         .and_then(|text| SystemConfig::parse(text).ok())
         .map(Some)
         .ok_or(CallError::Service(Errno::BadMagic))
+}
+
+/// What reading the machine configuration came to, for a service acting on
+/// it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ConfigReading {
+    /// The configuration as it stands: the documented defaults where the
+    /// store holds no document.
+    Read(SystemConfig),
+    /// The volume holding the store is not served, as before the root is
+    /// unlocked; the settings service announces the configuration moving
+    /// when it arrives.
+    NotServed,
+    /// The store holds a document this reader cannot read or understand as
+    /// it stands, which stands until the configuration moves.
+    Refused,
+    /// The service could not be reached or did not answer in time, or the
+    /// store could not be read.
+    Unavailable,
+}
+
+/// Read the machine configuration through the information service's
+/// [`SysinfoQueryId::SYSTEM_CONFIG`] relay as a service acting on it does
+/// ([`config_reading_of`]).
+pub fn config_reading(transport: &dyn Transport) -> ConfigReading {
+    match call(transport, SysinfoQueryId::SYSTEM_CONFIG, &[]) {
+        Ok(reply) if reply.is_empty() => config_reading_of(Ok(None)),
+        Ok(reply) => config_reading_of(
+            core::str::from_utf8(&reply)
+                .map(Some)
+                .map_err(|_| Errno::OutOfRange),
+        ),
+        Err(err) => config_reading_of(Err(err.errno())),
+    }
+}
+
+/// What a reading of the configuration's document came to, wherever it was
+/// read from: `None` where neither layer exists, which is the documented
+/// defaults; a store not served yet; a document this reader can never read as
+/// it stands — too long ([`Errno::LengthOutOfRange`]), not text
+/// ([`Errno::OutOfRange`]), not a file it may open, or not understood — which
+/// is refused whole; and any other failure, a reply that did not decode among
+/// them, which leaves it unread.
+pub fn config_reading_of(document: Result<Option<&str>, Errno>) -> ConfigReading {
+    match document {
+        Ok(Some(text)) => {
+            SystemConfig::parse(text).map_or(ConfigReading::Refused, ConfigReading::Read)
+        }
+        Ok(None) => ConfigReading::Read(SystemConfig::default()),
+        Err(Errno::NotImplemented) => ConfigReading::NotServed,
+        Err(
+            Errno::LengthOutOfRange
+            | Errno::OutOfRange
+            | Errno::PermissionDenied
+            | Errno::IsADirectory
+            | Errno::NotADirectory,
+        ) => ConfigReading::Refused,
+        Err(_) => ConfigReading::Unavailable,
+    }
+}
+
+/// Whether `reading` begins a run of readings that could not be read or
+/// understood, `refusing` carrying whether the last one was: a service states
+/// a run once, not at every ask.
+pub fn refusal_began(refusing: &mut bool, reading: &ConfigReading) -> bool {
+    let refused = matches!(reading, ConfigReading::Refused | ConfigReading::Unavailable);
+    let began = refused && !*refusing;
+    *refusing = refused;
+    began
+}
+
+/// How long a loop that must not stall waits on the information service for
+/// one answer before it reads the service as out of reach.
+pub const ANSWER_WITHIN_NS: u64 = 2_000_000_000;
+
+/// How soon a reading the information service did not answer is asked again.
+/// The wait doubles over a few asks, to about a minute, and every later ask
+/// waits that long.
+pub const UNANSWERED_RETRY_BASE_NS: u64 = 500_000_000;
+
+/// How many asks the wait for an unanswered reading doubles over: past a
+/// service manager's relaunch of the information service before it slows to
+/// once a minute.
+const UNANSWERED_RETRY_ATTEMPTS: u32 = 8;
+
+/// When a reading the information service did not answer at `now` is asked
+/// again: `retry`'s next rung when this was it, or the first. A reading taken
+/// early — for a notice — leaves the schedule as it was, so notices during an
+/// outage never hasten it.
+#[must_use]
+pub fn unanswered_again(retry: Option<RetryLadder>, now: u64) -> Option<RetryLadder> {
+    match retry {
+        Some(ladder) if now < ladder.at => Some(ladder),
+        Some(mut ladder) => {
+            ladder.advance_held(now);
+            Some(ladder)
+        }
+        None => RetryLadder::arm(
+            now,
+            UNANSWERED_RETRY_BASE_NS,
+            UNANSWERED_RETRY_ATTEMPTS,
+            false,
+        ),
+    }
+}
+
+/// The part of the machine configuration a service acts on, `project`ed out
+/// of each reading as it arrives.
+///
+/// What was last read stays in force through a store that goes away and
+/// through a reading that fails, so a service acts on the administrator's
+/// last word rather than on a guess. Before any reading has, a store not yet
+/// served stands for the documented defaults, and nothing is in force while
+/// the service cannot be reached or refuses the store. A reading the service
+/// did not answer is asked again on a widening one-shot schedule
+/// ([`retry_at`](Self::retry_at)) until one is answered, so a move announced
+/// while the service was out of reach is never left unread.
+///
+/// A run of readings that could not be read or understood is stated once, not
+/// at every ask ([`refusal_began`](Self::refusal_began)).
+#[derive(Clone, Debug)]
+pub struct ConfigFollower<T> {
+    project: fn(&SystemConfig) -> T,
+    in_force: Option<T>,
+    /// Whether what is in force was read from a served store.
+    served: bool,
+    retry: Option<RetryLadder>,
+    refusing: bool,
+    refusal_began: bool,
+}
+
+impl<T: PartialEq> ConfigFollower<T> {
+    /// A follower nothing has been read for, acting on what `project` takes
+    /// of the configuration.
+    #[must_use]
+    pub const fn new(project: fn(&SystemConfig) -> T) -> Self {
+        Self {
+            project,
+            in_force: None,
+            served: false,
+            retry: None,
+            refusing: false,
+            refusal_began: false,
+        }
+    }
+
+    /// Take `reading`, answered at `now`, answering what to act on when it
+    /// moved what is in force.
+    pub fn take(&mut self, now: u64, reading: ConfigReading) -> Option<&T> {
+        self.refusal_began = refusal_began(&mut self.refusing, &reading);
+        let next = match reading {
+            ConfigReading::Read(config) => {
+                self.served = true;
+                (self.project)(&config)
+            }
+            ConfigReading::NotServed if self.in_force.is_none() => {
+                (self.project)(&SystemConfig::default())
+            }
+            ConfigReading::Unavailable => {
+                self.retry = unanswered_again(self.retry, now);
+                return None;
+            }
+            ConfigReading::NotServed | ConfigReading::Refused => {
+                self.retry = None;
+                return None;
+            }
+        };
+        self.retry = None;
+        if self.in_force.as_ref() == Some(&next) {
+            return None;
+        }
+        self.in_force = Some(next);
+        self.in_force.as_ref()
+    }
+
+    /// What is in force, once any reading has landed.
+    #[must_use]
+    pub const fn in_force(&self) -> Option<&T> {
+        self.in_force.as_ref()
+    }
+
+    /// What a served store last stated, as against the defaults applied
+    /// before one did.
+    #[must_use]
+    pub fn stated(&self) -> Option<&T> {
+        self.in_force.as_ref().filter(|_| self.served)
+    }
+
+    /// Whether the reading last taken began a run that could not be read or
+    /// understood, which a service states once.
+    #[must_use]
+    pub const fn refusal_began(&self) -> bool {
+        self.refusal_began
+    }
+
+    /// When the configuration is to be read again for want of an answer.
+    #[must_use]
+    pub fn retry_at(&self) -> Option<u64> {
+        self.retry.map(|ladder| ladder.at)
+    }
 }
 
 /// Name the board through the ungated
@@ -469,11 +671,13 @@ pub fn for_each_net_bond_member(
 
 #[cfg(test)]
 mod tests {
+    use super::refusal_began;
     use super::{
-        for_each_cache_ledger, for_each_cpu_load, for_each_desktop_frame_report, for_each_irq,
-        for_each_reclaim_class, memory_pressure, memory_total_bytes, memory_total_for_budget,
-        platform_compatible, ramzip_stats, system_config, PlatformCompatible, WalkStep,
-        CACHE_LEDGER_PAGE, CPU_LOAD_PAGE, IRQ_PAGE, RECLAIM_PAGE,
+        config_reading, for_each_cache_ledger, for_each_cpu_load, for_each_desktop_frame_report,
+        for_each_irq, for_each_reclaim_class, memory_pressure, memory_total_bytes,
+        memory_total_for_budget, platform_compatible, ramzip_stats, system_config, ConfigFollower,
+        ConfigReading, PlatformCompatible, WalkStep, CACHE_LEDGER_PAGE, CPU_LOAD_PAGE, IRQ_PAGE,
+        RECLAIM_PAGE, UNANSWERED_RETRY_ATTEMPTS, UNANSWERED_RETRY_BASE_NS,
     };
     use crate::list::ListError;
     use crate::request::CallError;
@@ -486,6 +690,7 @@ mod tests {
         ReclaimClassRecord, SysinfoQueryId, SysinfoRequestHeader, RECLAIM_CLASS_COUNT,
     };
     use tairix_abi::Errno;
+    use tairix_sysconfig::SystemConfig;
 
     /// An in-memory `sysinfod` stand-in answering the kernel-stats queries
     /// from fixed data, decoding each request exactly as the real service
@@ -503,6 +708,8 @@ mod tests {
         system_config: Vec<u8>,
         deny: Option<SysinfoQueryId>,
         malformed: Option<SysinfoQueryId>,
+        /// A query the fixture answers with this refusal.
+        refuse: Option<(SysinfoQueryId, Errno)>,
         seen: RefCell<Vec<SysinfoQueryId>>,
     }
 
@@ -596,6 +803,7 @@ mod tests {
                 ],
                 frames: fixture_frames(),
                 deny: None,
+                refuse: None,
                 malformed: None,
                 seen: RefCell::new(Vec::new()),
             }
@@ -611,6 +819,9 @@ mod tests {
             }
             if self.malformed == Some(header.query) {
                 return Ok(alloc::vec![0u8; 3]);
+            }
+            if let Some((_, errno)) = self.refuse.filter(|(query, _)| *query == header.query) {
+                return Err(errno);
             }
             let payload = &request[SysinfoRequestHeader::WIRE_LEN
                 ..SysinfoRequestHeader::WIRE_LEN + header.payload_len as usize];
@@ -846,6 +1057,179 @@ mod tests {
             system_config(&fixture),
             Err(CallError::Service(Errno::BadMagic))
         );
+    }
+
+    /// A service tells a store not served yet, whose defaults it acts on, from
+    /// one it cannot read, where what it acts on stands.
+    #[test]
+    fn a_service_tells_an_unserved_store_from_an_unreadable_one() {
+        let mut fixture = Fixture::new();
+        let ConfigReading::Read(config) = config_reading(&fixture) else {
+            panic!("a store read");
+        };
+        assert_eq!(config.login_type, tairix_sysconfig::LoginType::Text);
+        fixture.system_config.clear();
+        assert_eq!(
+            config_reading(&fixture),
+            ConfigReading::Read(SystemConfig::default())
+        );
+        fixture.refuse = Some((SysinfoQueryId::SYSTEM_CONFIG, Errno::NotImplemented));
+        assert_eq!(config_reading(&fixture), ConfigReading::NotServed);
+        for (errno, reading) in [
+            (Errno::NotFound, ConfigReading::Unavailable),
+            (Errno::OutOfMemory, ConfigReading::Unavailable),
+            (Errno::TimedOut, ConfigReading::Unavailable),
+            (Errno::BadMagic, ConfigReading::Unavailable),
+            (Errno::LengthOutOfRange, ConfigReading::Refused),
+            (Errno::PermissionDenied, ConfigReading::Refused),
+        ] {
+            fixture.refuse = Some((SysinfoQueryId::SYSTEM_CONFIG, errno));
+            assert_eq!(config_reading(&fixture), reading, "{errno:?}");
+        }
+        fixture.refuse = None;
+        fixture.system_config = Vec::from(&b"os.notAKey wat\n"[..]);
+        assert_eq!(config_reading(&fixture), ConfigReading::Refused);
+        fixture.system_config = Vec::from(&b"time.network \xFF\n"[..]);
+        assert_eq!(config_reading(&fixture), ConfigReading::Refused);
+    }
+
+    /// The defaults apply only until a first reading lands; after one, a
+    /// store that goes away or a document refused leaves the last word in
+    /// force, and only a reading that moved it is news.
+    #[test]
+    fn a_follower_keeps_the_last_word_through_a_store_that_goes() {
+        use tairix_sysconfig::LoginType;
+        let mut follower = ConfigFollower::new(|config: &SystemConfig| config.login_type);
+        let default = SystemConfig::default().login_type;
+        assert_eq!(
+            follower.take(0, ConfigReading::NotServed),
+            Some(&default),
+            "the defaults until the store is served"
+        );
+        assert_eq!(follower.stated(), None, "and no store has said them");
+        let configured = SystemConfig {
+            login_type: LoginType::Text,
+            ..SystemConfig::default()
+        };
+        assert_eq!(
+            follower.take(1, ConfigReading::Read(configured.clone())),
+            Some(&LoginType::Text)
+        );
+        assert_eq!(
+            follower.take(2, ConfigReading::Read(configured)),
+            None,
+            "no news"
+        );
+        for reading in [
+            ConfigReading::NotServed,
+            ConfigReading::Refused,
+            ConfigReading::Unavailable,
+        ] {
+            assert_eq!(follower.take(3, reading), None);
+            assert_eq!(
+                follower.stated(),
+                Some(&LoginType::Text),
+                "the last word stands"
+            );
+        }
+    }
+
+    /// A document read directly comes to the same readings the relay's do:
+    /// none at all is the defaults, one this reader can never read as it
+    /// stands is refused whole, an unserved volume is not served yet, and a
+    /// passing fault leaves it unread.
+    #[test]
+    fn a_document_read_directly_comes_to_the_relays_readings() {
+        use super::config_reading_of;
+        assert_eq!(
+            config_reading_of(Ok(None)),
+            ConfigReading::Read(SystemConfig::default())
+        );
+        assert!(matches!(
+            config_reading_of(Ok(Some("time.network off\n"))),
+            ConfigReading::Read(_)
+        ));
+        assert_eq!(
+            config_reading_of(Ok(Some("os.notAKey wat\n"))),
+            ConfigReading::Refused
+        );
+        for (errno, reading) in [
+            (Errno::NotImplemented, ConfigReading::NotServed),
+            (Errno::LengthOutOfRange, ConfigReading::Refused),
+            (Errno::OutOfRange, ConfigReading::Refused),
+            (Errno::PermissionDenied, ConfigReading::Refused),
+            (Errno::IsADirectory, ConfigReading::Refused),
+            (Errno::NotADirectory, ConfigReading::Refused),
+            (Errno::DeviceFault, ConfigReading::Unavailable),
+            (Errno::BadMagic, ConfigReading::Unavailable),
+        ] {
+            assert_eq!(config_reading_of(Err(errno)), reading, "{errno:?}");
+        }
+    }
+
+    /// A run of readings that could not be read or understood is stated once,
+    /// and any reading that lands ends the run, so the next one is stated.
+    #[test]
+    fn a_run_of_refused_readings_is_stated_once() {
+        let mut refusing = false;
+        assert!(refusal_began(&mut refusing, &ConfigReading::Unavailable));
+        assert!(!refusal_began(&mut refusing, &ConfigReading::Unavailable));
+        assert!(!refusal_began(&mut refusing, &ConfigReading::Refused));
+        assert!(!refusal_began(&mut refusing, &ConfigReading::NotServed));
+        assert!(refusal_began(&mut refusing, &ConfigReading::Refused));
+        assert!(!refusal_began(
+            &mut refusing,
+            &ConfigReading::Read(SystemConfig::default())
+        ));
+        assert!(refusal_began(&mut refusing, &ConfigReading::Unavailable));
+    }
+
+    /// A reading taken early, for a notice, while an unanswered one waits to
+    /// be asked again leaves that schedule as it was: notices during an
+    /// outage never hasten it. The follower states the run once.
+    #[test]
+    fn a_notice_during_an_outage_leaves_the_schedule_alone() {
+        let mut follower = ConfigFollower::new(|config: &SystemConfig| config.login_type);
+        let _ = follower.take(0, ConfigReading::Unavailable);
+        assert!(follower.refusal_began());
+        let at = follower.retry_at().expect("asked again");
+        let _ = follower.take(at / 2, ConfigReading::Unavailable);
+        assert_eq!(
+            follower.retry_at(),
+            Some(at),
+            "the notice's reading hastened nothing"
+        );
+        assert!(!follower.refusal_began(), "stated once");
+        let _ = follower.take(at, ConfigReading::Unavailable);
+        assert!(follower.retry_at().expect("asked again") > at);
+    }
+
+    /// A reading the service did not answer is asked again, the wait
+    /// widening to about a minute and holding there, until one is answered:
+    /// a move announced while the service was out of reach is never left
+    /// unread, however long it stays away.
+    #[test]
+    fn a_follower_asks_again_until_the_service_answers() {
+        let mut follower = ConfigFollower::new(|config: &SystemConfig| config.login_type);
+        assert_eq!(follower.retry_at(), None);
+        let _ = follower.take(0, ConfigReading::Unavailable);
+        let mut at = follower.retry_at().expect("asked again");
+        assert_eq!(at, UNANSWERED_RETRY_BASE_NS);
+        let mut wait = UNANSWERED_RETRY_BASE_NS;
+        for _ in 0..4 * UNANSWERED_RETRY_ATTEMPTS {
+            let _ = follower.take(at, ConfigReading::Unavailable);
+            let next = follower.retry_at().expect("never given up");
+            assert!(next - at >= wait, "never sooner than the last wait");
+            wait = next - at;
+            at = next;
+        }
+        assert!(
+            (60_000_000_000..=70_000_000_000).contains(&wait),
+            "it slows to about once a minute, got {wait} ns"
+        );
+        let _ = follower.take(at, ConfigReading::Refused);
+        assert_eq!(follower.retry_at(), None, "an answer ends it");
+        assert_eq!(follower.in_force(), None, "and nothing was guessed");
     }
 
     /// The ungated total is the machine's own RAM size, in bytes, and is

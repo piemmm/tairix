@@ -3,13 +3,16 @@
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::net::{IpAddr, Ipv4Addr};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use tairix_abi::net_ipc::if_name_field;
 use tairix_abi::netshare_ipc::{
     Connect, Credentials, Endpoint, MountState, NetshareError, NetshareReply, NetshareRequest, Pin,
-    Rejection,
+    Rejection, MOUNTS_MAX,
 };
-use tairix_smb::peer::{DISK_SHARE, SERVER_GUID};
+use tairix_abi::sysinfo::MOUNT_SOURCE_MAX;
+use tairix_smb::negotiate::Dialect;
+use tairix_smb::peer::{PeerConfig, DISK_SHARE, SERVER_GUID};
 
 use super::{Caller, CALLS_MAX, CALL_DEADLINE_NS, CONNECTIONS_MAX, LINGER_NS};
 use crate::events::{
@@ -17,8 +20,8 @@ use crate::events::{
 };
 use crate::host::{Resolution, Unresolved};
 use crate::testing::{
-    alice, connect, mount, nas, session, shares, Bench, Hand, Perturb, ALICE, BOB, ELSEWHERE, NAS,
-    PASSWORD, SILENT,
+    alice, bob, connect, mount, nas, program, session, shares, Bench, Hand, Perturb, World, ALICE,
+    BOB, ELSEWHERE, NAS, PASSWORD, SILENT,
 };
 use crate::wire::Report;
 use tairix_smb::tree::ShareType;
@@ -164,9 +167,19 @@ fn a_listing_and_a_mount_with_the_same_account_share_one_connection() {
     assert_eq!(bench.world().opened(), 1, "one connection served both");
     assert_eq!(
         bench.world().offers,
-        [(offer, ALICE, String::from("//nas.example/share"))]
+        [(
+            offer,
+            ALICE,
+            program(1),
+            String::from("//nas.example/share")
+        )],
+        "offered for the program that asked, which alone may attach it"
     );
-    assert_eq!(bench.world().watched, [session(1)]);
+    assert_eq!(
+        bench.world().watched,
+        [session(1), program(1)],
+        "its session, and its asker until it attaches the offer"
+    );
     assert!(bench.logged(MOUNTED));
 
     let listed = bench.call(alice(), &NetshareRequest::Mounts);
@@ -181,6 +194,197 @@ fn a_listing_and_a_mount_with_the_same_account_share_one_connection() {
     assert_eq!(
         entries,
         [(offer, "nas.example", DISK_SHARE, MountState::Serving)]
+    );
+}
+
+#[test]
+fn a_share_at_a_link_local_address_is_recorded_as_mount_names_it_back() {
+    let link_local = IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0x10));
+    let mut bench = Bench::new(World::serving_at(
+        link_local,
+        PeerConfig {
+            host: "fe80::10",
+            ..PeerConfig::new(Dialect::Smb311)
+        },
+    ));
+    let asked = Connect {
+        endpoint: Endpoint {
+            host: "fe80::10",
+            address: Some(link_local),
+            interface: Some(if_name_field("eth0").expect("a link")),
+            port: tairix_abi::netshare_ipc::SMB_PORT,
+        },
+        ..connect(PASSWORD)
+    };
+    let ticket = bench.call(alice(), &mount(asked, DISK_SHARE));
+    let (_, offer) = bench.mounted(ticket);
+    assert_eq!(
+        bench.world().offers,
+        [(
+            offer,
+            ALICE,
+            program(1),
+            String::from("//[fe80::10%eth0]/share")
+        )]
+    );
+}
+
+#[test]
+fn a_mount_sharing_a_connection_keeps_the_spelling_its_caller_gave() {
+    let mut bench = Bench::new(nas());
+    let listing = bench.call(alice(), &shares(connect(PASSWORD)));
+    let _ = bench.reply(listing);
+    let shouted = Connect {
+        endpoint: Endpoint {
+            host: "NAS.Example",
+            ..connect(PASSWORD).endpoint
+        },
+        ..connect(PASSWORD)
+    };
+    let ticket = bench.call(alice(), &mount(shouted, DISK_SHARE));
+    let (_, offer) = bench.mounted(ticket);
+    assert_eq!(
+        bench.world().opened(),
+        1,
+        "a host's name is matched as DNS matches it"
+    );
+    assert_eq!(
+        bench.world().offers,
+        [(
+            offer,
+            ALICE,
+            program(1),
+            String::from("//NAS.Example/share")
+        )],
+        "but each mount is shown as its own caller named it"
+    );
+    let listed = bench.call(alice(), &NetshareRequest::Mounts);
+    let reply = bench.reply(listed);
+    let NetshareReply::Mounts(mounts) = NetshareReply::decode(&reply).expect("a reply") else {
+        panic!("not mounts");
+    };
+    let hosts: Vec<&str> = mounts.iter().map(|entry| entry.host).collect();
+    assert_eq!(hosts, ["NAS.Example"]);
+}
+
+#[test]
+fn a_source_longer_than_the_mount_table_shows_is_offered_whole() {
+    const LONG: &str = "a-share-server-whose-name-runs-past-what-the-mount-table-shows.example";
+    let mut bench = Bench::new(World::serving_at(
+        NAS,
+        PeerConfig {
+            host: LONG,
+            ..PeerConfig::new(Dialect::Smb311)
+        },
+    ));
+    let asked = Connect {
+        endpoint: Endpoint {
+            host: LONG,
+            ..connect(PASSWORD).endpoint
+        },
+        ..connect(PASSWORD)
+    };
+    let ticket = bench.call(alice(), &mount(asked, DISK_SHARE));
+    let (_, offer) = bench.mounted(ticket);
+    let source = alloc::format!("//{LONG}/share");
+    assert!(source.len() > MOUNT_SOURCE_MAX);
+    assert_eq!(
+        bench.world().offers,
+        [(offer, ALICE, program(1), source)],
+        "the kernel cuts what the table cannot show, and marks it cut"
+    );
+}
+
+#[test]
+fn a_session_ending_withdraws_every_mount_made_within_it() {
+    let mut bench = Bench::new(nas());
+    let principals = u32::try_from(MOUNTS_MAX).expect("small") + 1;
+    for uid in 2000..2000 + principals {
+        let caller = Caller {
+            uid,
+            session: Some(session(1)),
+            process: program(1),
+        };
+        let ticket = bench.call(caller, &mount(connect(PASSWORD), DISK_SHARE));
+        let _ = bench.mounted(ticket);
+    }
+    bench.front.peer_exited(bench.now, session(1));
+    bench.run();
+    assert_eq!(
+        bench.world().withdrawn.len(),
+        bench.world().offers.len(),
+        "more than one pass finds"
+    );
+    assert_eq!(bench.world().offers.len(), MOUNTS_MAX + 1);
+}
+
+#[test]
+fn an_offer_its_asker_never_attached_is_abandoned_when_the_asker_ends() {
+    let mut bench = Bench::new(nas());
+    let ticket = bench.call(alice(), &mount(connect(PASSWORD), DISK_SHARE));
+    let (_, offer) = bench.mounted(ticket);
+    bench.front.peer_exited(bench.now, program(1));
+    bench.run();
+    assert_eq!(bench.world().abandoned, [offer]);
+    assert!(
+        bench.world().withdrawn.is_empty(),
+        "abandoned, not withdrawn"
+    );
+    assert_eq!(bench.world().unwatched, [session(1), program(1)]);
+    assert!(bench.logged(UNMOUNTED));
+    let listed = bench.call(alice(), &NetshareRequest::Mounts);
+    let reply = bench.reply(listed);
+    let NetshareReply::Mounts(mounts) = NetshareReply::decode(&reply).expect("a reply") else {
+        panic!("not mounts");
+    };
+    assert!(mounts.is_empty());
+}
+
+#[test]
+fn an_attached_offer_outlives_its_asker_and_ends_with_its_session() {
+    let mut bench = Bench::new(nas());
+    let ticket = bench.call(alice(), &mount(connect(PASSWORD), DISK_SHARE));
+    let (_, offer) = bench.mounted(ticket);
+    bench.world().volume(offer).expect("offered").attached = true;
+    bench.front.peer_exited(bench.now, program(1));
+    bench.run();
+    assert!(bench.world().abandoned.is_empty());
+    assert_eq!(
+        bench.world().unwatched,
+        [program(1)],
+        "the asker alone is no longer watched"
+    );
+    let listed = bench.call(alice(), &NetshareRequest::Mounts);
+    let reply = bench.reply(listed);
+    let NetshareReply::Mounts(mounts) = NetshareReply::decode(&reply).expect("a reply") else {
+        panic!("not mounts");
+    };
+    assert_eq!(
+        mounts.iter().map(|entry| entry.offer).collect::<Vec<_>>(),
+        [offer]
+    );
+    bench.front.peer_exited(bench.now, session(1));
+    bench.run();
+    assert_eq!(bench.world().withdrawn, [offer]);
+    assert_eq!(bench.world().unwatched, [program(1), session(1)]);
+}
+
+#[test]
+fn a_mount_whose_asker_has_already_ended_is_withdrawn_at_once() {
+    let mut bench = Bench::new(nas());
+    bench.world().ended.push(program(1));
+    let ticket = bench.call(alice(), &mount(connect(PASSWORD), DISK_SHARE));
+    assert_eq!(bench.refusal(ticket), NetshareError::Failed);
+    let offers: Vec<_> = bench
+        .world()
+        .offers
+        .iter()
+        .map(|offered| offered.0)
+        .collect();
+    assert_eq!(
+        bench.world().withdrawn,
+        offers,
+        "nobody is left to attach it"
     );
 }
 
@@ -229,6 +433,7 @@ fn a_mount_needs_a_login_session_to_end_with() {
     let sessionless = Caller {
         uid: ALICE,
         session: None,
+        process: program(1),
     };
     let ticket = bench.call(sessionless, &mount(connect(PASSWORD), DISK_SHARE));
     assert_eq!(bench.refusal(ticket), NetshareError::NoSession);
@@ -258,10 +463,7 @@ fn only_its_owner_unmounts_a_mount() {
     let mut bench = Bench::new(nas());
     let ticket = bench.call(alice(), &mount(connect(PASSWORD), DISK_SHARE));
     let (_, offer) = bench.mounted(ticket);
-    let bob = Caller {
-        uid: BOB,
-        session: Some(session(2)),
-    };
+    let bob = bob();
     let theirs = bench.call(bob, &NetshareRequest::Unmount { offer });
     assert_eq!(bench.refusal(theirs), NetshareError::NoSuchMount);
     assert!(bench.world().withdrawn.is_empty());
@@ -269,7 +471,7 @@ fn only_its_owner_unmounts_a_mount() {
     let reply = bench.reply(own);
     assert_eq!(NetshareReply::decode(&reply), Ok(NetshareReply::Unmounted));
     assert_eq!(bench.world().withdrawn, [offer]);
-    assert_eq!(bench.world().unwatched, [session(1)]);
+    assert_eq!(bench.world().unwatched, [session(1), program(1)]);
     assert!(bench.logged(UNMOUNTED));
 }
 
@@ -281,13 +483,14 @@ fn the_end_of_a_login_session_withdraws_its_mounts_and_no_others() {
     let bob = Caller {
         uid: BOB,
         session: Some(session(7)),
+        process: program(7),
     };
     let second = bench.call(bob, &mount(connect(PASSWORD), DISK_SHARE));
     let (_, gone) = bench.mounted(second);
     bench.front.peer_exited(bench.now, session(7));
     bench.run();
     assert_eq!(bench.world().withdrawn, [gone]);
-    assert_eq!(bench.world().unwatched, [session(7)]);
+    assert_eq!(bench.world().unwatched, [session(7), program(7)]);
     let listed = bench.call(alice(), &NetshareRequest::Mounts);
     let reply = bench.reply(listed);
     let NetshareReply::Mounts(mounts) = NetshareReply::decode(&reply).expect("a reply") else {
@@ -381,10 +584,7 @@ fn a_principal_opens_no_more_connections_than_its_bound() {
     let over = bench.call(alice(), &shares(silent(&users[CONNECTIONS_MAX])));
     assert_eq!(bench.refusal(over), NetshareError::Limit);
     assert_eq!(bench.world().opened(), CONNECTIONS_MAX);
-    let bob = Caller {
-        uid: BOB,
-        session: Some(session(2)),
-    };
+    let bob = bob();
     let theirs = bench.call(bob, &shares(silent("bob")));
     assert!(
         bench.unanswered(theirs),
@@ -501,4 +701,244 @@ fn a_call_answered_with_a_report_for_another_kind_of_call_is_refused_and_costs_i
     );
     assert_eq!(bench.world().live(), 0);
     assert!(bench.logged(CONNECTION_ENDED));
+}
+
+#[test]
+fn the_machine_floor_binds_every_connection_above_what_a_call_asked() {
+    use tairix_abi::netshare_ipc::{DialectFloor, Shortfall};
+    let mut bench = Bench::new(World::serving(PeerConfig::new(Dialect::Smb302)));
+    bench.move_floor(DialectFloor::Smb311);
+    let ticket = bench.call(alice(), &shares(connect(PASSWORD)));
+    assert_eq!(
+        bench.refusal(ticket),
+        NetshareError::Unsupported(Shortfall::Dialect),
+        "a server speaking 3.0.2 is not reached under a 3.1.1 floor, though the call asked 3.0"
+    );
+    bench.move_floor(DialectFloor::Smb300);
+    let ticket = bench.call(alice(), &shares(connect(PASSWORD)));
+    assert!(matches!(
+        NetshareReply::decode(&bench.reply(ticket)),
+        Ok(NetshareReply::Shares(_))
+    ));
+}
+
+#[test]
+fn a_floor_that_cannot_be_read_holds_the_connection_to_the_strictest() {
+    use tairix_abi::netshare_ipc::Shortfall;
+    let mut bench = Bench::new(World::serving(PeerConfig::new(Dialect::Smb302)));
+    bench.world().floor_unread = Some(tairix_procinfo::ConfigReading::Unavailable);
+    let ticket = bench.call(alice(), &shares(connect(PASSWORD)));
+    assert_eq!(
+        bench.refusal(ticket),
+        NetshareError::Unsupported(Shortfall::Dialect),
+        "an unread policy is never taken for one weaker than the strictest"
+    );
+    bench.world().floor_unread = None;
+    let asked = bench.world().floor_asked;
+    let ticket = bench.call(alice(), &shares(connect(PASSWORD)));
+    assert_eq!(
+        bench.world().floor_asked,
+        asked,
+        "a refused read is not asked again before its backoff"
+    );
+    assert_eq!(
+        bench.refusal(ticket),
+        NetshareError::Unsupported(Shortfall::Dialect)
+    );
+    bench.pass(crate::front::RETRY_FIRST_NS);
+    let ticket = bench.call(alice(), &shares(connect(PASSWORD)));
+    assert!(
+        matches!(
+            NetshareReply::decode(&bench.reply(ticket)),
+            Ok(NetshareReply::Shares(_))
+        ),
+        "the next connection asks again, and is held to the policy read"
+    );
+}
+
+#[test]
+fn a_connection_waits_for_a_floor_being_read_and_is_held_to_its_answer() {
+    use tairix_abi::netshare_ipc::{DialectFloor, Shortfall};
+    let mut bench = Bench::new(World::serving(PeerConfig::new(Dialect::Smb302)));
+    bench.world().floor_deferred = true;
+    bench.front.configuration_moved(bench.now);
+    let ticket = bench.call(alice(), &shares(connect(PASSWORD)));
+    assert!(
+        bench
+            .world()
+            .replies
+            .iter()
+            .all(|(answered, _)| *answered != ticket),
+        "nothing negotiates before the floor in force is known"
+    );
+    bench.world().floor = DialectFloor::Smb311;
+    bench.answer_floor();
+    assert_eq!(
+        bench.refusal(ticket),
+        NetshareError::Unsupported(Shortfall::Dialect),
+        "held to the floor read, never one from before it"
+    );
+}
+
+/// One answer releases every connection waiting on it, in turns no longer
+/// than a wake's, so the loop is never held from its calls.
+#[test]
+fn one_floor_answer_releases_every_connection_waiting_on_it() {
+    use super::FLOORING_PER_WAKE;
+    let mut bench = Bench::new(nas());
+    bench.world().floor_deferred = true;
+    bench.front.configuration_moved(bench.now);
+    let tickets: Vec<u64> = (0..=FLOORING_PER_WAKE)
+        .map(|at| {
+            let caller = Caller {
+                uid: 2_000 + u32::try_from(at).expect("a small count"),
+                ..alice()
+            };
+            bench.call(caller, &shares(connect(PASSWORD)))
+        })
+        .collect();
+    assert!(
+        bench.world().replies.is_empty(),
+        "every connection waits for the floor"
+    );
+    bench.answer_floor();
+    for ticket in tickets {
+        assert!(
+            matches!(
+                NetshareReply::decode(&bench.reply(ticket)),
+                Ok(NetshareReply::Shares(_))
+            ),
+            "{ticket} was released"
+        );
+    }
+}
+
+/// Until a served store states a floor, every connection is held to the
+/// strictest: the image's default is not the administrator's word.
+#[test]
+fn a_store_not_yet_served_holds_connections_to_the_strictest() {
+    use tairix_abi::netshare_ipc::Shortfall;
+    let mut bench = Bench::new(World::serving(PeerConfig::new(Dialect::Smb302)));
+    bench.world().floor_unread = Some(tairix_procinfo::ConfigReading::NotServed);
+    let ticket = bench.call(alice(), &shares(connect(PASSWORD)));
+    assert_eq!(
+        bench.refusal(ticket),
+        NetshareError::Unsupported(Shortfall::Dialect)
+    );
+    bench.world().floor_unread = None;
+    bench.move_floor(tairix_abi::netshare_ipc::DialectFloor::Smb300);
+    let ticket = bench.call(alice(), &shares(connect(PASSWORD)));
+    assert!(matches!(
+        NetshareReply::decode(&bench.reply(ticket)),
+        Ok(NetshareReply::Shares(_))
+    ));
+}
+
+/// With no word of the configuration moving to come, every connection reads
+/// the floor as it then stands.
+#[test]
+fn an_unfollowed_configuration_is_read_for_every_connection() {
+    let mut bench = Bench::new(nas());
+    bench.front.configuration_unfollowed();
+    let asked = bench.world().floor_asked;
+    let first = bench.call(alice(), &shares(connect(PASSWORD)));
+    let _ = bench.reply(first);
+    let second = bench.call(bob(), &shares(connect(PASSWORD)));
+    let _ = bench.reply(second);
+    assert_eq!(bench.world().floor_asked, asked + 2);
+}
+
+/// The client speaks first: a server that sends before it is negotiated with
+/// breaks the protocol, and is never taken for a fault of the service's own.
+#[test]
+fn a_server_speaking_before_it_is_negotiated_with_breaks_the_protocol() {
+    let mut bench = Bench::new(nas());
+    bench.world().floor_deferred = true;
+    bench.front.configuration_moved(bench.now);
+    let ticket = bench.call(alice(), &shares(connect(PASSWORD)));
+    let socket = bench
+        .world()
+        .sockets
+        .iter_mut()
+        .flatten()
+        .next()
+        .expect("a socket");
+    socket
+        .pending
+        .push_back(crate::testing::Pending::Data(alloc::vec![
+            0xFE, b'S', b'M', b'B'
+        ]));
+    bench.run();
+    assert_eq!(bench.refusal(ticket), NetshareError::Protocol);
+}
+
+#[test]
+fn a_move_while_the_floor_is_read_is_read_again() {
+    use tairix_abi::netshare_ipc::DialectFloor;
+    let mut bench = Bench::new(nas());
+    bench.world().floor_deferred = true;
+    bench.front.configuration_moved(bench.now);
+    let asked = bench.world().floor_asked;
+    bench.front.configuration_moved(bench.now);
+    assert_eq!(bench.world().floor_asked, asked, "one read at a time");
+    bench.world().floor = DialectFloor::Smb311;
+    bench.answer_floor();
+    assert_eq!(
+        bench.world().floor_asked,
+        asked + 1,
+        "what a read taken before the move answered may be stale"
+    );
+}
+
+#[test]
+fn a_worker_settling_below_the_floor_it_was_asked_costs_its_connection() {
+    let mut world = nas();
+    world.hands.push_back(swapping(|report| match *report {
+        Report::Negotiated {
+            server_guid,
+            leasing,
+            ..
+        } => Some(Report::Negotiated {
+            server_guid,
+            dialect: Dialect::Smb300,
+            leasing,
+        }),
+        _ => None,
+    }));
+    let mut bench = Bench::new(world);
+    bench.move_floor(tairix_abi::netshare_ipc::DialectFloor::Smb302);
+    let ticket = bench.call(alice(), &shares(connect(PASSWORD)));
+    assert_eq!(bench.refusal(ticket), NetshareError::Protocol);
+}
+
+#[test]
+fn a_raised_floor_shares_no_connection_settled_below_it() {
+    use tairix_abi::netshare_ipc::{DialectFloor, Shortfall};
+    let mut bench = Bench::new(World::serving(PeerConfig::new(Dialect::Smb302)));
+    let first = bench.call(alice(), &shares(connect(PASSWORD)));
+    let _ = bench.reply(first);
+    bench.move_floor(DialectFloor::Smb311);
+    let second = bench.call(alice(), &shares(connect(PASSWORD)));
+    assert_eq!(
+        bench.refusal(second),
+        NetshareError::Unsupported(Shortfall::Dialect),
+        "a connection settled on 3.0.2 serves no call held to 3.1.1"
+    );
+    assert_eq!(bench.world().opened(), 2);
+}
+
+#[test]
+fn a_raised_floor_shares_a_connection_settled_above_it() {
+    use tairix_abi::netshare_ipc::DialectFloor;
+    let mut bench = Bench::new(nas());
+    let first = bench.call(alice(), &shares(connect(PASSWORD)));
+    let _ = bench.reply(first);
+    bench.move_floor(DialectFloor::Smb311);
+    let second = bench.call(alice(), &shares(connect(PASSWORD)));
+    let _ = bench.reply(second);
+    assert_eq!(
+        bench.world().opened(),
+        1,
+        "the connection settled on 3.1.1 already, which the raised floor allows"
+    );
 }

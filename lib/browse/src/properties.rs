@@ -370,6 +370,7 @@ mod tests {
     fn stat(kind: FileKind, mode: u32) -> FileStat {
         FileStat {
             kind,
+            acl: false,
             nlink: 1,
             size: 1536,
             allocated: 4096,

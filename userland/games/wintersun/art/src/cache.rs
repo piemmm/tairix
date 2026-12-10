@@ -105,12 +105,14 @@ impl MaterialCache {
     /// mutable calls; they come out of four [`peek`](Self::peek)s after
     /// one round of this. It is also the shape an interactive loop wants
     /// — ask first, paint from what arrived.
+    ///
+    /// A tile the band would refuse is not synthesised, since a caller reads
+    /// only a tile the cache holds.
     pub fn ensure(&mut self, quality: Quality, key: TileKey) -> bool {
         self.cache
-            .get_or_build(&quality, key, || {
+            .hold_or_build(&quality, key, key.mip.tile_bytes(), || {
                 MaterialTile::synthesise(key.ground, key.mip, quality).ok()
             })
-            .is_some_and(|served| served.is_cached())
     }
 
     /// The tile for `key` if it is held, without building one.

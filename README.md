@@ -124,6 +124,7 @@ for filesystems, the feature section below.
 | Removable-media filesystems served from user space (`fsserve-v1`: ARXFS, ext2/3/4, FAT32, ADFS, AmigaDOS, ISO 9660, UDF) | ▢ | ✓ | ▢ | — |
 | Disk images mounted for their owner (ISO 9660, UDF, FAT32, ADFS, AmigaDOS; double-click or `mount`; private; ejected, or gone with the session) | ▢ | ✓ | ▢ | — |
 | Archives mounted for their owner (zip, tar plain or gzip'd or bzip2'd, gzip, bzip2, Spark, ArcFS, Acorn DFS discs, RISC OS Squash files read and written; RAR read; RISC OS attributes carried) | ▢ | ✓ | ▢ | — |
+| Network shares mounted for their owner (SMB 3, always encrypted, NTLMv2; `smbfs`, `mount //host/share`, `smbtree`; private unless an administrator shares it) | ◐ | ◐ | ◐ | — |
 | Input devices | ✓ virtio + ◐ ps2 | ✓ virtio + ◐ USB HID | ✓ virtio | ✓ host |
 | Touch input (multitouch frames; tap, scroll and pinch gestures) | ◐ virtio | ◐ virtio + ◐ USB HID | ◐ virtio | ▢ |
 | Audio playback and capture (`audiod` mixer, one path, no bypass) | ◐ virtio + USB + HD Audio | ◐ virtio + USB + HD Audio + Pi jack, I²S, HDMI | ◐ virtio + USB + HD Audio | ▢ |

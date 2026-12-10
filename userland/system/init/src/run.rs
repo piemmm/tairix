@@ -199,17 +199,20 @@ mod program {
     ///
     /// The directive is the floor's unit metadata, so everything it
     /// declares — the account, the liveness interval, the restart policy,
-    /// the conditions — is applied here rather than special-cased per
-    /// service. A discovered bundle takes the same fields from its own
-    /// signed manifest through `ServiceSpec::from_manifest`, so the two paths
-    /// agree by shape.
+    /// the conditions, the readiness window, the orders — is applied here
+    /// rather than special-cased per service. A discovered bundle takes the
+    /// fields its signed manifest carries through `ServiceSpec::from_manifest`;
+    /// a manifest states no order or readiness window, which are the floor's
+    /// alone.
     fn floor_spec(entry: &FloorEntry<'_>) -> ServiceSpec {
         ServiceSpec::new(service_name(entry.path), entry.path, entry.uid, Vec::new())
             .with_watchdog(entry.watchdog)
             .with_restart(entry.restart)
             .with_readiness(entry.readiness)
+            .with_ready_within(entry.ready_within)
             .requiring(entry.requires.iter().collect::<Vec<_>>())
             .providing(entry.provides.iter().collect::<Vec<_>>())
+            .ordered_after(entry.after().map(String::from).collect::<Vec<_>>())
     }
 
     /// The engine's audit sink, which also states at the console each
@@ -641,6 +644,7 @@ mod program {
                 }
             }
             self.engine.arm_watchdogs(now);
+            self.engine.arm_readiness(now);
         }
 
         /// Serve one decoded activation frame, answering with the service's

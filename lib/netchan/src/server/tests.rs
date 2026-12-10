@@ -19,8 +19,8 @@ use tairix_abi::driver::net_ring::{
     REGION_ALIGN_PADDING,
 };
 use tairix_abi::driver::BufferClass;
-use tairix_abi::net::NETSTACK_UID;
 use tairix_abi::reply::decode_status_reply;
+use tairix_abi::system_account::NETSTACK_UID;
 use tairix_abi::DriverError;
 use tairix_abi::Errno;
 use tairix_abi::{CapabilitySummary, Origin, ProcId, TrustDomain, PROC_ID_LEN};

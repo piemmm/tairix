@@ -3,20 +3,29 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use tairix_abi::fs::FS_PERMISSION_BITS;
 use tairix_abi::imageattach::ImageAccess;
+use tairix_abi::netshare_ipc::{
+    DialectFloor, ShareHost, ShareSource, SHARE_SOURCE_PREFIX, SMB_PORT,
+};
 use tairix_abi::volume::{validate_volume_name, FormatName, ReplayAnswer, VolumeFsTypes};
 use tairix_abi::STORAGE_CATALOG;
+use tairix_util::count::{parse_decimal, parse_port};
 use tairix_util::getopt::{Arg, Opt, Order, Scan, Takes};
+use tairix_util::mode::Mode;
 
 use crate::error::MountError;
+use tairix_netshare::credentials::holds_password;
 
-/// One thing the `mount` tool can do.
+/// One thing the `mount` tool can do, read from arguments living for `'a`.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Command {
+pub enum Command<'a> {
     /// List the mount table (no operands), as [`Listing`] narrows it.
     List(Listing),
     /// Mount a disk image (one or two operands).
     Mount(MountRequest),
+    /// Mount a network share (a `//HOST/SHARE` operand).
+    Share(ShareRequest<'a>),
     /// Answer for the writes a volume holds awaiting one (`--replay-held`,
     /// `--discard-held`).
     Answer(HeldAnswer),
@@ -64,6 +73,71 @@ pub struct MountRequest {
     pub verbose: bool,
 }
 
+/// A network share to mount, and how.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ShareRequest<'a> {
+    /// The share, as given.
+    pub source: &'a str,
+    /// The host serving it.
+    pub host: ShareHost<'a>,
+    /// The share's name on the host.
+    pub share: &'a str,
+    /// The port (`-o port=`), [`SMB_PORT`] unless asked.
+    pub port: u16,
+    /// The oldest dialect accepted (`-o vers=`).
+    pub floor: DialectFloor,
+    /// The account (`-o user=`), as given.
+    pub user: Option<&'a str>,
+    /// Its domain (`-o domain=`).
+    pub domain: Option<&'a str>,
+    /// The credentials file (`-o credentials=`), as given.
+    pub credentials: Option<&'a str>,
+    /// The name it is to take in `/Storage`, or `None` for the one the
+    /// kernel gives it.
+    pub name: Option<String>,
+    /// The directory it is also to be shown at, as given.
+    pub target: Option<String>,
+    /// How writable it is asked to be: read-only (`-r`, `-o ro`), read-write
+    /// or not at all (`-w`), or read-write where the server allows.
+    pub access: ImageAccess,
+    /// Who it is presented as owned by, and with what modes.
+    pub presenting: Presenting,
+    /// Whether to say where it was mounted (`-v`).
+    pub verbose: bool,
+}
+
+/// Who a share is presented as owned by: its mounter alone unless the mount
+/// authority asks otherwise.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum Presenting {
+    /// The mounter's own, reachable by no one else.
+    #[default]
+    Private,
+    /// The storage group's (`-o shared`).
+    Shared,
+    /// As asked (`-o uid=`, `gid=`, `file_mode=`, `dir_mode=`), each part not
+    /// asked the mounter's own presentation's.
+    Explicit {
+        /// The owner.
+        uid: Option<Owner>,
+        /// The owning group.
+        gid: Option<Owner>,
+        /// A directory's mode bits.
+        dir_mode: Option<u16>,
+        /// A file's mode bits.
+        file_mode: Option<u16>,
+    },
+}
+
+/// An owner or group as a `uid=` or `gid=` names it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Owner {
+    /// By number.
+    Id(u32),
+    /// By name, read against the account or group directory.
+    Name(String),
+}
+
 /// The filesystem types a util-linux `-t` list names: comma-separated, a
 /// type spelled `no<type>` left out, and a list beginning `no` naming every
 /// type it does not. A listing's list is compared without regard to ASCII
@@ -80,11 +154,11 @@ impl TypeFilter {
     ///
     /// # Errors
     ///
-    /// [`MountError::BadOption`] for a list naming an empty type.
+    /// [`MountError::BadTypes`] for a list naming an empty type.
     fn parse(list: &str, exact: bool) -> Result<Self, MountError> {
         let named = list.strip_prefix("no").unwrap_or(list);
         if !list.is_empty() && named.split(',').any(str::is_empty) {
-            return Err(MountError::BadOption);
+            return Err(MountError::BadTypes(String::from(list)));
         }
         Ok(Self {
             list: String::from(list),
@@ -98,13 +172,7 @@ impl TypeFilter {
         if self.list.is_empty() {
             return true;
         }
-        let same = |name: &str| {
-            if self.exact {
-                name.as_bytes() == fstype
-            } else {
-                name.as_bytes().eq_ignore_ascii_case(fstype)
-            }
-        };
+        let same = |name: &str| FormatName::names(name, fstype, self.exact);
         let (negated, named) = match self.list.strip_prefix("no") {
             Some(rest) => (true, rest),
             None => (false, self.list.as_str()),
@@ -158,7 +226,8 @@ const OPTIONS: &[Opt<Flag>] = &[
 /// [`Command`].
 ///
 /// The grammar is `mount [-lrvw] [-t TYPE] [-o OPTIONS] [--] [IMAGE [TARGET]]`,
-/// or `mount [-v] --list-held | --replay-held NAME | --discard-held NAME`,
+/// `mount [-rvw] [-t smb] [-o OPTIONS] [--] //HOST/SHARE [TARGET]`, or
+/// `mount [-v] --list-held | --replay-held NAME | --discard-held NAME`,
 /// read as GNU's `getopt_long` reads it ([`Scan`]): options anywhere among
 /// the operands, clustered, a value attached or the next argument, a long
 /// option by any unambiguous prefix, `--` ending them.
@@ -168,6 +237,10 @@ const OPTIONS: &[Opt<Flag>] = &[
 /// * `IMAGE` — mount the disk image `IMAGE`.
 /// * `IMAGE /Storage/NAME` — mount it as `NAME`.
 /// * `IMAGE DIRECTORY` — mount it, and show it at `DIRECTORY` too.
+/// * `//HOST/SHARE`, or any operand with `-t smb` or `smb3` — mount the
+///   network share, placed as an image is; `-o` then also takes `user=`,
+///   `domain=`, `credentials=`, `port=`, `vers=`, `shared`, `uid=`, `gid=`,
+///   `dir_mode=` and `file_mode=`, and never a password.
 /// * `-r`/`-w` — read-only or read-write; the last of them, and of `-o ro`
 ///   and `-o rw`, wins. `-w` as util-linux's: read-write, or not mounted,
 ///   until a later `-r` takes it back.
@@ -188,12 +261,15 @@ const OPTIONS: &[Opt<Flag>] = &[
 /// * [`MountError::Usage`] — more than two operands, `-r`, `-w` or `-o` with
 ///   nothing to mount, two different names asked for, an operand beside
 ///   `--list-held`, or an answer that is not one alone naming a volume.
-/// * [`MountError::BadOption`] — an unknown or empty `-o` element, or a `-t`
-///   list naming an empty type.
+/// * [`MountError::BadOption`] — an unknown, empty or out-of-place `-o`
+///   element.
+/// * [`MountError::BadTypes`] — a `-t` list naming an empty type.
 /// * [`MountError::BadName`] — a name no volume may take.
 /// * [`MountError::UnknownType`] — a `-t` list naming no filesystem a disk
 ///   image holds.
-pub fn parse(args: &[&str]) -> Result<Command, MountError> {
+/// * [`MountError::BadShare`] — a share operand naming no share.
+/// * [`MountError::PasswordGiven`] — `password=`, or a `user=` holding one.
+pub fn parse<'a>(args: &'a [&'a str]) -> Result<Command<'a>, MountError> {
     let Some(asked) = Asked::scan(args)? else {
         return Ok(Command::Help);
     };
@@ -204,14 +280,15 @@ pub fn parse(args: &[&str]) -> Result<Command, MountError> {
         writability,
         verbose,
         types,
-        mut name,
+        name,
         operands,
         asks_a_mount,
         held,
+        specific,
         ..
     } = asked;
     let (image, target) = match operands.as_slice() {
-        [] if asks_a_mount => return Err(MountError::Usage),
+        [] if asks_a_mount || !specific.is_empty() => return Err(MountError::Usage),
         [] => {
             let types = TypeFilter::parse(types.unwrap_or_default(), false)?;
             return Ok(Command::List(Listing { types, held }));
@@ -221,19 +298,35 @@ pub fn parse(args: &[&str]) -> Result<Command, MountError> {
         [image, target] => (*image, Some(*target)),
         _ => return Err(MountError::Usage),
     };
-    let target = match target.map(storage_name) {
-        Some(Some(named)) => {
-            if name.as_deref().is_some_and(|asked| asked != named) {
-                return Err(MountError::Usage);
-            }
-            name = Some(String::from(named));
-            None
+    let named_types = types.filter(|&list| list != "auto");
+    let (admits_share, names_share) = share_types(named_types)?;
+    if image.starts_with(SHARE_SOURCE_PREFIX) || names_share {
+        if !admits_share {
+            return Err(MountError::UnknownType {
+                image: String::from(image),
+                name: String::from(types.unwrap_or_default()),
+            });
         }
-        _ => target.map(String::from),
-    };
-    if let Some(name) = &name {
-        validate_volume_name(name.as_bytes()).map_err(|_| MountError::BadName(name.clone()))?;
+        if specific.looped {
+            return Err(MountError::BadOption(String::from("loop")));
+        }
+        let source =
+            ShareSource::parse(image).ok_or_else(|| MountError::BadShare(String::from(image)))?;
+        let (name, target) = placed(name, target)?;
+        return share_request(
+            image,
+            source,
+            Placement { name, target },
+            writability.access(),
+            verbose,
+            specific.share,
+        )
+        .map(Command::Share);
     }
+    if let Some((key, _)) = specific.share.first() {
+        return Err(MountError::BadOption(String::from(*key)));
+    }
+    let (name, target) = placed(name, target)?;
     let expects = match types {
         None | Some("auto") => None,
         Some(asked) => Some(
@@ -251,6 +344,126 @@ pub fn parse(args: &[&str]) -> Result<Command, MountError> {
         access: writability.access(),
         verbose,
     }))
+}
+
+/// The name `name` and the operand `target` place a volume under: a
+/// `/Storage/NAME` target names it, any other directory shows it there too.
+///
+/// # Errors
+///
+/// [`MountError::Usage`] for two different names; [`MountError::BadName`] for
+/// one no volume may take.
+fn placed(
+    mut name: Option<String>,
+    target: Option<&str>,
+) -> Result<(Option<String>, Option<String>), MountError> {
+    let target = match target.map(storage_name) {
+        Some(Some(named)) => {
+            if name.as_deref().is_some_and(|asked| asked != named) {
+                return Err(MountError::Usage);
+            }
+            name = Some(String::from(named));
+            None
+        }
+        _ => target.map(String::from),
+    };
+    if let Some(name) = &name {
+        validate_volume_name(name.as_bytes()).map_err(|_| MountError::BadName(name.clone()))?;
+    }
+    Ok((name, target))
+}
+
+/// Where a share is to be shown.
+struct Placement {
+    name: Option<String>,
+    target: Option<String>,
+}
+
+/// The share `source`, as `written`, mounted as `options` ask.
+///
+/// # Errors
+///
+/// [`MountError::BadOption`] for `shared` beside an explicit owner or mode.
+fn share_request<'a>(
+    written: &'a str,
+    source: ShareSource<'a>,
+    placement: Placement,
+    access: ImageAccess,
+    verbose: bool,
+    options: Vec<(&'a str, ShareOption<'a>)>,
+) -> Result<ShareRequest<'a>, MountError> {
+    let mut request = ShareRequest {
+        source: written,
+        host: source.host,
+        share: source.share,
+        port: SMB_PORT,
+        floor: DialectFloor::default(),
+        user: None,
+        domain: None,
+        credentials: None,
+        name: placement.name,
+        target: placement.target,
+        access,
+        presenting: Presenting::Private,
+        verbose,
+    };
+    let mut shared = false;
+    let (mut uid, mut gid, mut dir_mode, mut file_mode) = (None, None, None, None);
+    for (_, option) in options {
+        match option {
+            ShareOption::User(user) => request.user = Some(user),
+            ShareOption::Domain(domain) => request.domain = Some(domain),
+            ShareOption::Credentials(file) => request.credentials = Some(file),
+            ShareOption::Port(port) => request.port = port,
+            ShareOption::Floor(floor) => request.floor = floor,
+            ShareOption::Shared => shared = true,
+            ShareOption::Uid(owner) => uid = Some(owner),
+            ShareOption::Gid(owner) => gid = Some(owner),
+            ShareOption::DirMode(mode) => dir_mode = Some(mode),
+            ShareOption::FileMode(mode) => file_mode = Some(mode),
+        }
+    }
+    let explicit = uid.is_some() || gid.is_some() || dir_mode.is_some() || file_mode.is_some();
+    request.presenting = match (shared, explicit) {
+        (true, true) => return Err(MountError::BadOption(String::from("shared"))),
+        (true, false) => Presenting::Shared,
+        (false, true) => Presenting::Explicit {
+            uid,
+            gid,
+            dir_mode,
+            file_mode,
+        },
+        (false, false) => Presenting::Private,
+    };
+    Ok(request)
+}
+
+/// What the `-t` list `list` says of a share: whether it admits one, and
+/// whether it asks for one by naming its type. The type's two names are one
+/// type, so naming either names it and excluding either excludes it; a list
+/// excluding types names none, and an empty one admits none, as it admits no
+/// image.
+///
+/// # Errors
+///
+/// [`MountError::BadTypes`] for a list naming an empty type.
+fn share_types(list: Option<&str>) -> Result<(bool, bool), MountError> {
+    let Some(list) = list else {
+        return Ok((true, false));
+    };
+    let filter = TypeFilter::parse(list, true)?;
+    let excluding = list.starts_with("no");
+    let share = FormatName::Smb3.as_str();
+    let mut shown = core::iter::once(share)
+        .chain(FormatName::Smb3.aliases().iter().copied())
+        .map(|name| filter.shows(name.as_bytes()));
+    let admits = !list.is_empty()
+        && if excluding {
+            shown.all(|shown| shown)
+        } else {
+            shown.any(|shown| shown)
+        };
+    Ok((admits, admits && !excluding))
 }
 
 /// How writable `-r`, `-w` and `-o` have asked a mount to be: the last of
@@ -288,6 +501,23 @@ struct Asked<'a> {
     held: bool,
     /// Each `--replay-held` and `--discard-held`, with the volume it names.
     answers: Vec<(ReplayAnswer, &'a str)>,
+    specific: SourceOptions<'a>,
+}
+
+/// The `-o` elements only one kind of source takes.
+#[derive(Default)]
+struct SourceOptions<'a> {
+    /// `loop`, which an image takes.
+    looped: bool,
+    /// The elements a share takes, in order, each with its key as written.
+    share: Vec<(&'a str, ShareOption<'a>)>,
+}
+
+impl SourceOptions<'_> {
+    /// Whether none was given.
+    fn is_empty(&self) -> bool {
+        !self.looped && self.share.is_empty()
+    }
 }
 
 impl<'a> Asked<'a> {
@@ -337,12 +567,14 @@ impl<'a> Asked<'a> {
     }
 
     /// Take the `-o` list `list`.
-    fn options(&mut self, list: &str) -> Result<(), MountError> {
+    fn options(&mut self, list: &'a str) -> Result<(), MountError> {
         for element in list.split(',') {
             match MountOption::parse(element)? {
                 MountOption::ReadOnly(asked) => self.writability.read_only = asked,
                 MountOption::Name(asked) => self.name = Some(String::from(asked)),
-                MountOption::Implied => {}
+                MountOption::NoExec | MountOption::Enforced => {}
+                MountOption::Loop => self.specific.looped = true,
+                MountOption::Share(option) => self.specific.share.push((key(element), option)),
             }
         }
         Ok(())
@@ -350,7 +582,7 @@ impl<'a> Asked<'a> {
 
     /// The one answer asked for, naming one volume, with nothing to mount or
     /// list beside it.
-    fn answer(&self) -> Result<Command, MountError> {
+    fn answer(&self) -> Result<Command<'a>, MountError> {
         let [(answer, name)] = self.answers.as_slice() else {
             return Err(MountError::Usage);
         };
@@ -359,6 +591,7 @@ impl<'a> Asked<'a> {
             || self.asks_a_mount
             || self.types.is_some()
             || !self.operands.is_empty()
+            || !self.specific.is_empty()
         {
             return Err(MountError::Usage);
         }
@@ -376,26 +609,109 @@ enum MountOption<'a> {
     ReadOnly(bool),
     /// `name=NAME`.
     Name(&'a str),
-    /// What a disk image is mounted as anyway: `noexec`, and `loop`.
-    Implied,
+    /// `noexec`, what every volume `mount` mounts is.
+    NoExec,
+    /// What every share mount does anyway: encrypted (`seal`), at the
+    /// machine's floor (`vers=default`).
+    Enforced,
+    /// `loop`, what a disk image is mounted as anyway.
+    Loop,
+    /// One only a share takes.
+    Share(ShareOption<'a>),
+}
+
+/// An `-o` element only a share takes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ShareOption<'a> {
+    User(&'a str),
+    Domain(&'a str),
+    Credentials(&'a str),
+    Port(u16),
+    Floor(DialectFloor),
+    Shared,
+    Uid(Owner),
+    Gid(Owner),
+    DirMode(u16),
+    FileMode(u16),
 }
 
 impl<'a> MountOption<'a> {
     /// The option `element` names.
     ///
     /// There are no setuid programs or device files to restrict, so `nosuid`
-    /// and `nodev` are refused rather than taken as no-ops, and an image is
-    /// never executable from, so `exec` is refused.
+    /// and `nodev` are refused rather than taken as no-ops, and nothing
+    /// mounted is executable from, so `exec` is refused. A password is never
+    /// taken from the command line, where others can read it.
     fn parse(element: &'a str) -> Result<Self, MountError> {
-        Ok(match element {
-            "ro" => Self::ReadOnly(true),
-            "rw" => Self::ReadOnly(false),
-            "noexec" | "loop" => Self::Implied,
-            _ => match element.strip_prefix("name=") {
-                Some(name) => Self::Name(name),
-                None => return Err(MountError::BadOption),
-            },
-        })
+        // A refusal names the key, so one holding an account's password is
+        // refused as one before it could be echoed.
+        if holds_password(key(element)) {
+            return Err(MountError::PasswordGiven);
+        }
+        let share = |option| Ok(Self::Share(option));
+        let bad = || MountError::BadOption(String::from(key(element)));
+        match element {
+            "ro" => return Ok(Self::ReadOnly(true)),
+            "rw" => return Ok(Self::ReadOnly(false)),
+            "noexec" => return Ok(Self::NoExec),
+            "loop" => return Ok(Self::Loop),
+            "shared" => return share(ShareOption::Shared),
+            "seal" | "vers=default" => return Ok(Self::Enforced),
+            _ => {}
+        }
+        let (key, value) = element.split_once('=').ok_or_else(bad)?;
+        match key {
+            "name" => Ok(Self::Name(value)),
+            "password" | "pass" => Err(MountError::PasswordGiven),
+            // `mount.cifs`'s spellings name the same.
+            "user" | "username" if holds_password(value) => Err(MountError::PasswordGiven),
+            "user" | "username" if !value.is_empty() => share(ShareOption::User(value)),
+            "domain" | "dom" | "workgroup" => share(ShareOption::Domain(value)),
+            "credentials" | "cred" if !value.is_empty() => share(ShareOption::Credentials(value)),
+            "port" => share(ShareOption::Port(parse_port(value).ok_or_else(bad)?)),
+            "vers" => share(ShareOption::Floor(floor(value).ok_or_else(bad)?)),
+            "uid" => share(ShareOption::Uid(owner(value).ok_or_else(bad)?)),
+            "gid" => share(ShareOption::Gid(owner(value).ok_or_else(bad)?)),
+            "dir_mode" => share(ShareOption::DirMode(mode(value).ok_or_else(bad)?)),
+            "file_mode" => share(ShareOption::FileMode(mode(value).ok_or_else(bad)?)),
+            _ => Err(bad()),
+        }
+    }
+}
+
+/// The key of the `-o` element `element`, its whole text where it has no
+/// value: what a refusal names, as a value may be anything.
+fn key(element: &str) -> &str {
+    element.split_once('=').map_or(element, |(key, _)| key)
+}
+
+/// The dialect floor `value` names, as `mount.cifs` spells a version: the
+/// one spelling, its `3.02` and `3.11`, or `3`, any SMB 3 dialect.
+fn floor(value: &str) -> Option<DialectFloor> {
+    match value {
+        "3" => Some(DialectFloor::Smb300),
+        "3.02" => Some(DialectFloor::Smb302),
+        "3.11" => Some(DialectFloor::Smb311),
+        _ => DialectFloor::from_name(value),
+    }
+}
+
+/// The owner or group `value` names: a number, else a name.
+fn owner(value: &str) -> Option<Owner> {
+    if value.is_empty() {
+        return None;
+    }
+    let id = parse_decimal(value).and_then(|id| u32::try_from(id).ok());
+    Some(id.map_or_else(|| Owner::Name(String::from(value)), Owner::Id))
+}
+
+/// The permission bits `value` names, in octal.
+fn mode(value: &str) -> Option<u16> {
+    match Mode::parse(value) {
+        Some(Mode::Octal { bits, .. }) if bits & !FS_PERMISSION_BITS == 0 => {
+            u16::try_from(bits).ok()
+        }
+        _ => None,
     }
 }
 
@@ -406,7 +722,7 @@ impl<'a> MountOption<'a> {
 ///
 /// # Errors
 ///
-/// [`MountError::BadOption`] for a list naming an empty type.
+/// [`MountError::BadTypes`] for a list naming an empty type.
 fn image_formats(list: &str) -> Result<Option<VolumeFsTypes>, MountError> {
     if list.is_empty() {
         return Ok(None);
@@ -437,10 +753,14 @@ fn storage_name(target: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse, Command, HeldAnswer, Listing, MountRequest, TypeFilter};
+    use super::{
+        parse, Command, HeldAnswer, Listing, MountRequest, Owner, Presenting, ShareRequest,
+        TypeFilter,
+    };
     use crate::error::MountError;
     use alloc::string::{String, ToString};
     use tairix_abi::imageattach::ImageAccess;
+    use tairix_abi::netshare_ipc::{DialectFloor, ShareHost, SMB_PORT};
     use tairix_abi::volume::ReplayAnswer;
     use tairix_abi::volume::VolumeFsType;
     use tairix_abi::volume::VolumeFsTypes;
@@ -456,7 +776,7 @@ mod tests {
         }
     }
 
-    fn mounted(request: MountRequest) -> Command {
+    fn mounted(request: MountRequest) -> Command<'static> {
         Command::Mount(request)
     }
 
@@ -477,7 +797,7 @@ mod tests {
     fn a_listing_shows_the_types_its_list_names() {
         let listed = |args: &[&str]| match parse(args) {
             Ok(Command::List(Listing { types, held: false })) => {
-                ["affs", "ISO9660", "fat32", "none"]
+                ["affs", "ISO9660", "fat32", "none", "smb3"]
                     .into_iter()
                     .filter(|fstype| types.shows(fstype.as_bytes()))
                     .collect::<alloc::vec::Vec<_>>()
@@ -485,12 +805,27 @@ mod tests {
             other => panic!("{args:?} is no listing: {other:?}"),
         };
         assert_eq!(listed(&["-t", "affs,iso9660"]), ["affs", "ISO9660"]);
-        assert_eq!(listed(&["-t", "noaffs,iso9660"]), ["fat32", "none"]);
+        for share in ["smb", "SMB", "cifs", "smb3"] {
+            assert_eq!(
+                listed(&["-t", share]),
+                ["smb3"],
+                "a share's {share} is its type"
+            );
+        }
+        assert!(!listed(&["-t", "nosmb"]).contains(&"smb3"));
+        assert_eq!(listed(&["-t", "noaffs,iso9660"]), ["fat32", "none", "smb3"]);
         assert_eq!(listed(&["-tiso9660,noaffs"]), ["ISO9660"]);
         assert_eq!(listed(&["--types=FAT32"]), ["fat32"]);
-        assert_eq!(listed(&["-t", ""]), ["affs", "ISO9660", "fat32", "none"]);
+        assert_eq!(
+            listed(&["-t", ""]),
+            ["affs", "ISO9660", "fat32", "none", "smb3"]
+        );
         for empty in ["affs,", "no", ",affs"] {
-            assert_eq!(parse(&["-t", empty]), Err(MountError::BadOption), "{empty}");
+            assert_eq!(
+                parse(&["-t", empty]),
+                Err(MountError::BadTypes(String::from(empty))),
+                "{empty}"
+            );
         }
     }
 
@@ -645,7 +980,7 @@ mod tests {
         assert_eq!(expects("rar"), only(Rar));
         assert_eq!(expects("udf,noiso9660"), only(Udf));
         assert_eq!(expects("vfat,iso9660"), only(Iso9660));
-        for none in ["vfat,smb3", "ISO9660", "Udf,AFFS"] {
+        for none in ["vfat,nosmb3", "ISO9660", "Udf,AFFS"] {
             assert_eq!(
                 parse(&["-t", none, "i"]),
                 Err(MountError::UnknownType {
@@ -657,7 +992,7 @@ mod tests {
         }
         assert_eq!(
             parse(&["-t", "udf,,iso9660", "i"]),
-            Err(MountError::BadOption)
+            Err(MountError::BadTypes(String::from("udf,,iso9660")))
         );
     }
 
@@ -713,19 +1048,38 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_option_value_is_bad_option() {
-        for bad in ["", "weird", "ro,,noexec", "exec", "nosuid", "nodev", "name"] {
+    fn a_bad_option_value_is_bad_option_naming_its_key() {
+        for (bad, key) in [
+            ("", ""),
+            ("weird", "weird"),
+            ("ro,,noexec", ""),
+            ("exec", "exec"),
+            ("nosuid", "nosuid"),
+            ("nodev", "nodev"),
+            ("name", "name"),
+        ] {
             assert_eq!(
                 parse(&["-o", bad, "i"]),
-                Err(MountError::BadOption),
+                Err(MountError::BadOption(String::from(key))),
                 "{bad:?}"
+            );
+        }
+        let refused = parse(&["-o", "ro,uid=unheard-of-value,weird=hunter2", "//h/s"]);
+        assert_eq!(refused, Err(MountError::BadOption(String::from("weird"))));
+        let said = refused.err().map(|refused| refused.to_string());
+        assert_eq!(said.as_deref(), Some("invalid mount option 'weird'"));
+        for typed in ["ada%hunter2", "ada%hunter2=x"] {
+            assert_eq!(
+                parse(&["-o", typed, "//h/s"]),
+                Err(MountError::PasswordGiven),
+                "an account's password is never echoed back: {typed}"
             );
         }
     }
 
     #[test]
     fn a_type_no_disk_image_holds_is_an_unknown_filesystem_type() {
-        for bad in ["", "smb3", "vfat", "ISO9660"] {
+        for bad in ["", "nfs", "vfat", "ISO9660"] {
             let unknown = Err(MountError::UnknownType {
                 image: String::from("i"),
                 name: String::from(bad),
@@ -808,14 +1162,16 @@ mod tests {
     /// operand, a mount option, a type list, or with an empty name.
     #[test]
     fn a_held_answer_names_one_volume_and_nothing_else() {
-        let answered =
-            |name: &str, answer: ReplayAnswer, verbose: bool| -> Result<Command, MountError> {
-                Ok(Command::Answer(HeldAnswer {
-                    name: String::from(name),
-                    answer,
-                    verbose,
-                }))
-            };
+        let answered = |name: &str,
+                        answer: ReplayAnswer,
+                        verbose: bool|
+         -> Result<Command<'static>, MountError> {
+            Ok(Command::Answer(HeldAnswer {
+                name: String::from(name),
+                answer,
+                verbose,
+            }))
+        };
         assert_eq!(
             parse(&["--replay-held", "usb1"]),
             answered("usb1", ReplayAnswer::Write, false)
@@ -854,6 +1210,249 @@ mod tests {
         assert_eq!(
             parse(&["--", "-weird.adf"]),
             Ok(mounted(image("-weird.adf")))
+        );
+    }
+
+    fn share<'a>(source: &'a str, host: &'a str, share: &'a str) -> ShareRequest<'a> {
+        ShareRequest {
+            source,
+            host: ShareHost::parse(host).expect("a host"),
+            share,
+            port: SMB_PORT,
+            floor: DialectFloor::default(),
+            user: None,
+            domain: None,
+            credentials: None,
+            name: None,
+            target: None,
+            access: ImageAccess::WritableWherePossible,
+            presenting: Presenting::Private,
+            verbose: false,
+        }
+    }
+
+    fn shared<'a>(args: &'a [&'a str]) -> ShareRequest<'a> {
+        match parse(args) {
+            Ok(Command::Share(request)) => request,
+            other => panic!("{args:?} is no share mount: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_share_operand_mounts_the_share() {
+        let photos = share("//office/photos", "office", "photos");
+        assert_eq!(
+            parse(&["//office/photos"]),
+            Ok(Command::Share(photos.clone()))
+        );
+        assert_eq!(shared(&["-t", "smb", "//office/photos"]), photos);
+        assert_eq!(shared(&["-t", "smb3", "//office/photos"]), photos);
+        assert_eq!(shared(&["-t", "auto", "//office/photos"]), photos);
+        assert_eq!(
+            shared(&["-t", "smb", "--", "//office/photos/"]).share,
+            "photos",
+            "one trailing slash allowed"
+        );
+        let linked = shared(&["//[fe80::1%eth0]/photos"]);
+        assert_eq!(linked.host.name, "fe80::1");
+        assert!(linked.host.address.is_some() && linked.host.interface.is_some());
+        assert_eq!(
+            shared(&["-rv", "//office/photos"]),
+            ShareRequest {
+                access: ImageAccess::ReadOnly,
+                verbose: true,
+                ..photos.clone()
+            }
+        );
+    }
+
+    #[test]
+    fn a_share_is_placed_as_an_image_is() {
+        let photos = share("//office/photos", "office", "photos");
+        assert_eq!(
+            shared(&["//office/photos", "/Storage/work"]),
+            ShareRequest {
+                name: Some(String::from("work")),
+                ..photos.clone()
+            }
+        );
+        assert_eq!(
+            shared(&["-o", "name=work", "//office/photos"])
+                .name
+                .as_deref(),
+            Some("work")
+        );
+        assert_eq!(
+            shared(&["//office/photos", "/Users/ada/mnt"])
+                .target
+                .as_deref(),
+            Some("/Users/ada/mnt")
+        );
+        assert_eq!(
+            parse(&["-o", "name=one", "//office/photos", "/Storage/two"]),
+            Err(MountError::Usage)
+        );
+        assert_eq!(
+            parse(&["-o", "name=Not A Name", "//office/photos"]),
+            Err(MountError::BadName(String::from("Not A Name")))
+        );
+    }
+
+    #[test]
+    fn a_shares_options_name_its_account_endpoint_and_presentation() {
+        let asked = shared(&[
+            "-o",
+            "user=OFFICE\\ada,domain=OFFICE,credentials=/Users/ada/.smb,port=4450,vers=3.1.1",
+            "//office/photos",
+        ]);
+        assert_eq!(asked.user, Some("OFFICE\\ada"));
+        assert_eq!(asked.domain, Some("OFFICE"));
+        assert_eq!(asked.credentials, Some("/Users/ada/.smb"));
+        assert_eq!(asked.port, 4450);
+        assert_eq!(asked.floor, DialectFloor::Smb311);
+        // `mount.cifs`'s spellings name the same, and its statements of what
+        // every share mount does are taken as said.
+        let cifs = shared(&[
+            "-t",
+            "cifs",
+            "-o",
+            "username=ada,workgroup=OFFICE,cred=/Users/ada/.smb,seal,vers=default",
+            "//office/photos",
+        ]);
+        assert_eq!(cifs.user, Some("ada"));
+        assert_eq!(cifs.domain, Some("OFFICE"));
+        assert_eq!(cifs.credentials, Some("/Users/ada/.smb"));
+        assert_eq!(cifs.floor, shared(&["//office/photos"]).floor);
+        assert_eq!(
+            shared(&["-o", "dom=OFFICE", "//o/p"]).domain,
+            Some("OFFICE")
+        );
+        for (written, floor) in [
+            ("3", DialectFloor::Smb300),
+            ("3.0", DialectFloor::Smb300),
+            ("3.0.2", DialectFloor::Smb302),
+            ("3.02", DialectFloor::Smb302),
+            ("3.11", DialectFloor::Smb311),
+        ] {
+            let option = alloc::format!("vers={written}");
+            assert_eq!(shared(&["-o", &option, "//o/p"]).floor, floor, "{written}");
+        }
+        assert_eq!(
+            shared(&["-o", "shared", "//o/p"]).presenting,
+            Presenting::Shared
+        );
+        assert_eq!(
+            shared(&["-o", "uid=ada,gid=100,dir_mode=0750,file_mode=640", "//o/p"]).presenting,
+            Presenting::Explicit {
+                uid: Some(Owner::Name(String::from("ada"))),
+                gid: Some(Owner::Id(100)),
+                dir_mode: Some(0o750),
+                file_mode: Some(0o640),
+            }
+        );
+        assert_eq!(
+            shared(&["-o", "file_mode=600", "//o/p"]).presenting,
+            Presenting::Explicit {
+                uid: None,
+                gid: None,
+                dir_mode: None,
+                file_mode: Some(0o600),
+            },
+            "each part not asked is the private presentation's"
+        );
+        assert_eq!(shared(&["-o", "domain=", "//o/p"]).domain, Some(""));
+    }
+
+    #[test]
+    fn a_password_is_never_taken_from_the_command_line() {
+        for options in [
+            "password=hunter2",
+            "pass=hunter2",
+            "user=ada%hunter2",
+            "username=ada%hunter2",
+        ] {
+            assert_eq!(
+                parse(&["-o", options, "//office/photos"]),
+                Err(MountError::PasswordGiven),
+                "{options}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_share_option_out_of_shape_is_refused() {
+        for (options, key) in [
+            ("port=0", "port"),
+            ("port=65536", "port"),
+            ("port=x", "port"),
+            ("vers=2.1", "vers"),
+            ("vers=3.1", "vers"),
+            ("vers=4", "vers"),
+            ("user=", "user"),
+            ("username=", "username"),
+            ("credentials=", "credentials"),
+            ("uid=", "uid"),
+            ("dir_mode=8", "dir_mode"),
+            ("file_mode=1777", "file_mode"),
+            ("file_mode=", "file_mode"),
+            ("shared,uid=1000", "shared"),
+            ("loop", "loop"),
+        ] {
+            assert_eq!(
+                parse(&["-o", options, "//office/photos"]),
+                Err(MountError::BadOption(String::from(key))),
+                "{options}"
+            );
+        }
+        assert_eq!(
+            parse(&["-o", "ro,dom=OFFICE,user=ada", "disk.adf"]),
+            Err(MountError::BadOption(String::from("dom"))),
+            "a share's option beside an image, named as written"
+        );
+        assert_eq!(parse(&["-o", "user=ada"]), Err(MountError::Usage));
+    }
+
+    #[test]
+    fn a_share_operand_naming_no_share_is_refused() {
+        for source in ["//office", "//office/", "//office/a/b", "//[fe80::1]/s"] {
+            assert_eq!(
+                parse(&[source]),
+                Err(MountError::BadShare(String::from(source))),
+                "{source}"
+            );
+        }
+        assert_eq!(
+            parse(&["-t", "smb", "disk.adf"]),
+            Err(MountError::BadShare(String::from("disk.adf"))),
+            "a share's type names a share"
+        );
+        for list in ["affs", "", "nosmb", "nosmb3", "nosmb,nosmb3", "udf,nosmb"] {
+            assert_eq!(
+                parse(&["-t", list, "//office/photos"]),
+                Err(MountError::UnknownType {
+                    image: String::from("//office/photos"),
+                    name: String::from(list),
+                }),
+                "{list:?} admits no share"
+            );
+        }
+        assert_eq!(
+            parse(&["-t", "vfat,smb3", "i"]),
+            Err(MountError::BadShare(String::from("i"))),
+            "a list naming a share's type asks for a share"
+        );
+    }
+
+    #[test]
+    fn a_list_excluding_types_names_no_share() {
+        assert_eq!(
+            shared(&["-t", "noudf", "//office/photos"]).share,
+            "photos",
+            "it admits one a // operand names"
+        );
+        assert!(
+            matches!(parse(&["-t", "noudf", "i"]), Ok(Command::Mount(_))),
+            "and asks for none"
         );
     }
 }

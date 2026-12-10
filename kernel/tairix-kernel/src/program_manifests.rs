@@ -530,9 +530,9 @@ pub const USERS_TOOL_MANIFEST: &[CapabilityId] = &[
 /// manager can record structured service-lifecycle events (skip, spawn,
 /// ready) through the diagnostic sink — the same authority the boot
 /// services it launches (`login`, `devmgr`, `sysinfod`) already carry, and
-/// `CAP_IPC_BIND_PRIVILEGED` to bind the two reserved control endpoints it
-/// serves as the system service manager — well-known ids a squatter could
-/// otherwise claim ahead of it, each bound restricted-sender so only a
+/// `CAP_IPC_BIND_PRIVILEGED` to bind the four reserved service-manager
+/// endpoints it serves — well-known ids a squatter could otherwise claim ahead
+/// of it; control and enrolment are bound restricted-sender so only a
 /// `CAP_SERVICE_CONTROL` holder can call them. `CAP_FS_ACCESS` is held solely
 /// for the two enrolment documents: the image's record it obeys, on the
 /// read-only `/System` volume its reach there can never write, and the
@@ -1405,15 +1405,39 @@ mod tests {
         CapabilityId::FS_ACCESS,
     ];
 
-    // The volume tools `unmount` (plans/DEVICES.md D4b), `label` and `mount`:
-    // the pure-tool request plus `CAP_FS_MOUNT`, which the kernel's
-    // `volume_detach`, `volume_retitle` and `volume_replay` paths re-check,
-    // auditing every decision. Not embedded spawn-floor programs, so the list
-    // lives only in this pin.
+    // The volume tools `unmount` (plans/DEVICES.md D4b) and `label`: the
+    // pure-tool request plus `CAP_FS_MOUNT`, which the kernel's
+    // `volume_detach` and `volume_retitle` paths re-check, auditing every
+    // decision. Not embedded spawn-floor programs, so the list lives only in
+    // this pin.
     const VOLUME_TOOL_REQUEST: &[CapabilityId] = &[
         CapabilityId::CONSOLE_WRITE,
         CapabilityId::FS_ACCESS,
         CapabilityId::FS_MOUNT,
+    ];
+
+    // `mount` (plans/DISK-IMAGES.md DI6, plans/SMB.md SMB10): the volume
+    // tools' request, `CAP_FS_MOUNT` being what `volume_replay` and a shared
+    // share's attach ask, plus `CAP_NET`, what the network-share service
+    // admits a caller by, and `CAP_CONSOLE_READ` for a share's password read
+    // with the console's echo off.
+    const MOUNT_TOOL_REQUEST: &[CapabilityId] = &[
+        CapabilityId::CONSOLE_WRITE,
+        CapabilityId::CONSOLE_READ,
+        CapabilityId::FS_ACCESS,
+        CapabilityId::NET,
+        CapabilityId::FS_MOUNT,
+    ];
+
+    // `smbtree` (plans/SMB.md SMB10): `CAP_NET`, what the discovery and
+    // network-share services admit a caller by, and `CAP_CONSOLE_READ` for a
+    // password read with the console's echo off, beside the pure-tool
+    // request.
+    const SMBTREE_TOOL_REQUEST: &[CapabilityId] = &[
+        CapabilityId::CONSOLE_WRITE,
+        CapabilityId::CONSOLE_READ,
+        CapabilityId::FS_ACCESS,
+        CapabilityId::NET,
     ];
 
     // The socket-listing tool `ss` (plans/NETWORK.md N8b-2): console write
@@ -1640,14 +1664,12 @@ mod tests {
     ];
 
     // The `thermald` cooling service: the fan's header line, the hardware
-    // tree and its sensors, the machine configuration it follows, its
-    // reserved status endpoint, and its records. Launched by init from its
-    // on-disk bundle only; the effective set is this request intersected with
-    // `THERMALD_CEILING`, the same five.
+    // tree and its sensors, its reserved status endpoint, and its records.
+    // Launched by init from its on-disk bundle only; the effective set is this
+    // request intersected with `THERMALD_CEILING`, the same four.
     const THERMALD_REQUEST: &[CapabilityId] = &[
         CapabilityId::GPIO,
         CapabilityId::SYSINFO_HW,
-        CapabilityId::FS_ACCESS,
         CapabilityId::IPC_BIND_PRIVILEGED,
         CapabilityId::LOG_EMIT,
     ];
@@ -1773,7 +1795,7 @@ mod tests {
         ("man", ProgramKind::Command, MAN_MANIFEST),
         ("mdadm", ProgramKind::Command, RAID_ADMIN_TOOL_REQUEST),
         ("mkdir", ProgramKind::Command, PURE_TOOL_REQUEST),
-        ("mount", ProgramKind::Command, VOLUME_TOOL_REQUEST),
+        ("mount", ProgramKind::Command, MOUNT_TOOL_REQUEST),
         (
             "music",
             ProgramKind::Application,
@@ -1801,6 +1823,7 @@ mod tests {
         ("settingsd", ProgramKind::Service, SETTINGSD_REQUEST),
         ("sleep", ProgramKind::Command, PURE_TOOL_REQUEST),
         ("smbfs", ProgramKind::Service, SMBFS_REQUEST),
+        ("smbtree", ProgramKind::Command, SMBTREE_TOOL_REQUEST),
         ("soundd", ProgramKind::Service, SOUNDD_REQUEST),
         ("ss", ProgramKind::Command, SS_TOOL_REQUEST),
         ("stat", ProgramKind::Command, PURE_TOOL_REQUEST),

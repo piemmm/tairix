@@ -14,13 +14,17 @@
 //! than dropped silently, so one peer cannot crowd out the others.
 
 use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::string::String;
+use alloc::format;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::net::IpAddr;
 
 use tairix_abi::discovery_ipc::{Entry, ServiceTypeField, Transport, REQUESTS_PER_ACCOUNT};
-use tairix_abi::net_ipc::IF_NAME_LEN;
+use tairix_abi::net_ipc::{if_name_str, IF_NAME_LEN};
 use tairix_abi::netshare_ipc::SMB_PORT;
+use tairix_net::addr::needs_zone;
+use tairix_net::dns::WireName;
+use tairix_util::utf8::shown;
 
 use crate::walk::{Ask, Bounds, Computer, Directory, Discovery, Service};
 use crate::OwnedMembership;
@@ -31,6 +35,11 @@ pub const STORAGE_TYPES: [ServiceTypeField<'static>; 1] = [ServiceTypeField {
     name: b"smb",
     transport: Transport::Tcp,
 }];
+
+/// The least a lost request waits before it is replaced, and the least a
+/// browse that left work waits before it asks again: long enough that an
+/// overloaded service is not pressed, short enough for a user waiting on it.
+pub const PACE_NS: u64 = 2_000_000_000;
 
 /// The most endpoints listed.
 pub const MAX_ENDPOINTS: usize = 256;
@@ -81,6 +90,77 @@ pub struct Endpoint {
     pub port: u16,
     /// The workgroup or domain a computer said it belongs to.
     pub membership: OwnedMembership,
+}
+
+/// What every surface says of a [`ShownName`] that mixes scripts: that it
+/// may not be the name it looks like.
+pub const MIXED_SCRIPTS: &str = "Name mixes scripts";
+
+/// An endpoint's name as a surface shows it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ShownName {
+    /// A peer's text through the display-safety policy.
+    pub text: String,
+    /// Whether it mixes scripts the way an impersonation needs — Latin with
+    /// Cyrillic or Greek, or any mixture no stricter UTS #39 restriction level
+    /// admits — so a surface can say it may not be what it looks like.
+    pub mixes_scripts: bool,
+}
+
+impl Endpoint {
+    /// Its name as shown.
+    #[must_use]
+    pub fn shown_name(&self) -> ShownName {
+        let decoded = String::from_utf8_lossy(&self.name);
+        ShownName {
+            text: shown(&decoded).into_owned(),
+            mixes_scripts: tairix_unicode::restriction_level(&decoded)
+                == tairix_unicode::RestrictionLevel::MinimallyRestrictive,
+        }
+    }
+
+    /// Where it is reached, as shown: its first address, the host it was
+    /// advertised at while no address is known, or nothing for a host the
+    /// user named.
+    #[must_use]
+    pub fn reached_at(&self) -> String {
+        match (self.addresses.first(), &self.host) {
+            (Some(&address), _) => spelled_address(address, self.interface),
+            (None, Some(host)) => WireName(host).to_string(),
+            (None, None) => String::new(),
+        }
+    }
+
+    /// The workgroup or domain it said it belongs to, as shown; empty for
+    /// neither.
+    #[must_use]
+    pub fn shown_membership(&self) -> String {
+        match &self.membership {
+            OwnedMembership::Workgroup(name) => shown(name).into_owned(),
+            OwnedMembership::Domain(name) => format!("{} (domain)", shown(name)),
+            OwnedMembership::Unstated => String::new(),
+        }
+    }
+}
+
+impl Source {
+    /// The source as shown, learned on `interface`.
+    #[must_use]
+    pub fn shown(&self, interface: [u8; IF_NAME_LEN]) -> String {
+        match self {
+            Self::Address(address) => spelled_address(*address, Some(interface)),
+            Self::Host(host) => WireName(host).to_string(),
+        }
+    }
+}
+
+/// `address`, qualified by the link it was met on when it names a host only
+/// within one (RFC 4007 §11).
+fn spelled_address(address: IpAddr, interface: Option<[u8; IF_NAME_LEN]>) -> String {
+    match interface.filter(|_| needs_zone(address)) {
+        Some(zone) => format!("{address}%{}", if_name_str(&zone)),
+        None => format!("{address}"),
+    }
 }
 
 /// The endpoints the catalogue lists now, and what it holds back.

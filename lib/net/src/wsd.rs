@@ -248,14 +248,8 @@ fn authority_parts(authority: &str) -> Option<(Host, u16)> {
     };
     let port = match port.strip_prefix(':') {
         None if port.is_empty() => 80,
-        Some(digits)
-            if !digits.is_empty()
-                && digits.len() <= 5
-                && digits.bytes().all(|b| b.is_ascii_digit()) =>
-        {
-            digits.parse::<u16>().ok().filter(|&port| port != 0)?
-        }
-        _ => return None,
+        Some(digits) => tairix_util::count::parse_port(digits)?,
+        None => return None,
     };
     Some((host, port))
 }

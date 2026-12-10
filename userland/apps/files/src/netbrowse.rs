@@ -9,12 +9,8 @@
 use alloc::vec::Vec;
 
 use tairix_browse::NetworkItem;
+use tairix_discovery::catalogue::PACE_NS;
 use tairix_discovery::DiscoveryError;
-
-/// How long a pass that left work waits before it is asked again, and the
-/// least a lost request waits before it is replaced: long enough that an
-/// overloaded service is not pressed, short enough for a user waiting on it.
-pub const PACE_NS: u64 = 2_000_000_000;
 
 /// What the loop asks the reader to do with the catalogue.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

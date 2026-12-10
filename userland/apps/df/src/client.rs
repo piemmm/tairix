@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 use tairix_abi::driver::filesystem::VolumeStats;
 use tairix_abi::stdinfo::{Human, Severity, StdInfoKind, StdInfoRecord, Suggestion};
 use tairix_abi::sysinfo::{MountRecord, ViewBindingRecord, VolumeClass};
+use tairix_abi::volume::FormatName;
 use tairix_help::{own_short_help, HelpSource};
 use tairix_procinfo::{field_lossy, source_text, Namespace, Transport, VolumeBytes};
 use tairix_util::size::{blocks_ceil, format_human, format_u128, SizeScale, SIZE_TEXT_MAX};
@@ -265,10 +266,15 @@ fn filtered_in(options: &Options, fs: &Fs) -> bool {
     if options.local && fs.class == VolumeClass::Network {
         return false;
     }
-    if options.exclude_types.contains(&fs.fstype) {
+    let named = |names: &[String]| {
+        names
+            .iter()
+            .any(|name| FormatName::names(name, fs.fstype.as_bytes(), true))
+    };
+    if named(&options.exclude_types) {
         return false;
     }
-    options.types.is_empty() || options.types.contains(&fs.fstype)
+    options.types.is_empty() || named(&options.types)
 }
 
 /// A table cell: its text and whether it right-aligns (numbers do).

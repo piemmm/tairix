@@ -467,6 +467,7 @@ fn from_on<'a>(name: &[u8], last: u8, on_link: bool, payload: &'a [u8]) -> Socke
         },
         source_on_link: on_link,
         to_group: true,
+        received_at: tairix_abi::time::Duration64::ZERO,
         payload,
     }
 }

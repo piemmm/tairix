@@ -22,6 +22,7 @@ use crate::le::{exact_len, put_u16, put_u32, put_u64, read_u16, read_u32, read_u
 use crate::origin::{Origin, TrustDomain};
 use crate::process::INIT_PID;
 use crate::reply::{put_refusal, take_payload, STATUS_REPLY_LEN};
+use crate::system_account::{DEVMGR_UID, LOGIN_UID, SOUNDD_UID};
 use crate::Errno;
 
 /// Reserved well-known call-endpoint id of the cue authority (`"SD"`).
@@ -30,22 +31,9 @@ use crate::Errno;
 /// which sounds every program makes.
 pub const SOUND_CUE_ENDPOINT: u64 = 0x5344_1001;
 
-/// The uid of the service account the cue authority runs as.
-///
-/// A system account compiled into the kernel's identity table and attested on
-/// every IPC origin, so the audio service admits a cue's tenancy by it
-/// ([`from_cue_authority`]) rather than by anything a request says.
-pub const SOUNDD_UID: u32 = 21;
-
-/// The uid of the login service's account, which owns a session's start and
-/// end.
-pub const LOGIN_UID: u32 = 13;
-
-/// The uid of the device manager's account, the one principal that sees a
-/// device both arrive and leave.
-pub const DEVMGR_UID: u32 = 10;
-
-/// Whether a request's kernel-attested `origin` is the cue authority.
+/// Whether a request's kernel-attested `origin` is the cue authority: the
+/// audio service admits a cue's tenancy by its account rather than by
+/// anything a request says.
 #[must_use]
 pub fn from_cue_authority(origin: &Origin) -> bool {
     origin.trust_domain() == TrustDomain::User && origin.uid() == SOUNDD_UID

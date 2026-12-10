@@ -9,7 +9,7 @@
 
 #[cfg(itest_aarch64)]
 mod kernel {
-    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicU64, Ordering};
 
     use tairix_appload::events::APP_LOADED;
     use tairix_itest_boot_chassis::{Level, Stream, Verdict, Witness};
@@ -31,8 +31,6 @@ mod kernel {
 
     /// The emulator launched, showed a window, and its own task exited.
     struct EmulatorWitness {
-        /// The emulator's bundle was loaded.
-        launched: AtomicBool,
         /// The emulator's task, its first syscall's after the launch: its workers share its name.
         app: AtomicU64,
         /// Armed by the launch, then the emulator's window.
@@ -43,7 +41,6 @@ mod kernel {
         /// Nothing seen yet.
         const fn new() -> Self {
             Self {
-                launched: AtomicBool::new(false),
                 app: AtomicU64::new(NO_TASK),
                 windows: ShownWindows::new(),
             }
@@ -58,16 +55,13 @@ mod kernel {
                     OPENMICRO_APP_NAME,
                 )
             }) {
-                self.launched.store(true, Ordering::Release);
                 self.windows.arm();
             }
         }
 
         /// Judge the emulator task's `exit` by whether its window was shown.
         fn note_syscall(&self, event: &Event<'_>) -> Verdict<Step> {
-            if !self.launched.load(Ordering::Acquire)
-                || field_str(event, "comm") != Some(OPENMICRO_APP_NAME)
-            {
+            if !self.windows.armed() || field_str(event, "comm") != Some(OPENMICRO_APP_NAME) {
                 return Verdict::Pending;
             }
             let Some(task) = field_str(event, "task")

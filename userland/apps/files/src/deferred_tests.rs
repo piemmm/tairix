@@ -27,6 +27,7 @@ fn summary(name: &str) -> Properties {
         EntryKind::File,
         &FileStat {
             kind: tairix_abi::fs::FileKind::Regular,
+            acl: false,
             nlink: 1,
             size: 0,
             allocated: 0,

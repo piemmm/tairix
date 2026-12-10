@@ -7,7 +7,8 @@
 # starts the capability-empty worker every connection's bytes are parsed in.
 # CAP_IPC_BIND_PRIVILEGED binds the reserved netshare endpoint, which a
 # squatter would otherwise be handed every password for, and CAP_LOG_EMIT
-# writes its records. It holds no filesystem access and mounts nothing.
+# writes its records. It holds no filesystem access and mounts nothing: the
+# machine's SMB floor is read through the ungated configuration query.
 id = "os.tairix.smbfs"
 name = "smbfs"
 title = "Network Shares"

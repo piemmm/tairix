@@ -113,6 +113,13 @@ impl Mip {
         TILE_SIDE >> self.0
     }
 
+    /// Bytes the texels of a tile at this level occupy.
+    #[must_use]
+    pub const fn tile_bytes(self) -> usize {
+        let side = self.side() as usize;
+        side * side * core::mem::size_of::<Texel>()
+    }
+
     /// The level a pixel spanning `footprint` world sub-units reads a
     /// material of grain `material_shift` at: the one whose texels are that
     /// far apart, raised to the next by `dither` sixteenths of the way.
@@ -393,8 +400,8 @@ impl MaterialTile {
 
     /// Bytes the texels occupy, for the cache's ledger.
     #[must_use]
-    pub fn payload_bytes(&self) -> usize {
-        self.texels.len() * core::mem::size_of::<Texel>()
+    pub const fn payload_bytes(&self) -> usize {
+        self.mip.tile_bytes()
     }
 
     /// Overwrite the texels before the tile is dropped.

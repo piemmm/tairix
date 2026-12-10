@@ -21,9 +21,10 @@ use tairix_abi::{Errno, NodeTimes};
 /// while describing the links inside a directory as themselves.
 pub use tairix_abi::fs::FinalLink;
 
-/// The metadata `ls` renders for a path: its kind, permission bits, size,
-/// stable node number, and four timestamps — the
-/// [`tairix_abi::fs::FileStat`] fields the listing actually shows.
+/// The metadata `ls` renders for a path: its kind, permission bits and
+/// whether an access-control list decides beside them, size, stable node
+/// number, and four timestamps — the [`tairix_abi::fs::FileStat`] fields the
+/// listing actually shows.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Metadata {
     /// What kind of object the path is.
@@ -35,6 +36,9 @@ pub struct Metadata {
     /// The POSIX mode bits. Only the low permission bits (`& 0o777`) are
     /// rendered by the long format; higher bits are ignored.
     pub mode: u32,
+    /// Whether an access-control list decides access beside `mode`, which the
+    /// long format marks with a `+` after the permission bits.
+    pub acl: bool,
     /// The size of the object in bytes.
     pub size: u64,
     /// Bytes of on-disk storage the object's data occupies, as the

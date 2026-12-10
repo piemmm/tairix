@@ -76,6 +76,10 @@ tairix-fscopy = { path = "../fscopy", version = "=0.0.0" }
 # `replace_file` creates when asked to.
 tairix-path = { path = "../path", version = "=0.0.0" }
 
+# The read line discipline's buffer half, which a line read from a terminal is
+# edited by, so what a program keeps matches what the console echoed.
+tairix-vt = { path = "../vt", version = "=0.0.0" }
+
 # The host trap seam used to assert the wrappers' marshalling without a kernel.
 # Enabled only for this crate's own tests, so the
 # `std`-pulling seam never reaches a shipping build.

@@ -31,7 +31,7 @@ extern crate std;
 
 use std::boxed::Box;
 use std::string::String;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc as StdArc, Condvar, Mutex};
 use std::time::Duration;
@@ -62,7 +62,7 @@ use tairix_abi::volume::{
     VolumeReplayRequest,
 };
 use tairix_abi::{
-    CapabilityId, CapabilityQuery, DriverError, DriverHandle, Errno, FileStat, LockRange,
+    CapabilityId, CapabilityQuery, DriverError, DriverHandle, Errno, FileStat, LockRange, ProcId,
     RenameFlags, UnlinkFlags,
 };
 use tairix_caps::CapabilitySet;
@@ -122,6 +122,14 @@ struct Recorded(Mutex<Vec<Audit>>);
 
 impl Sink for Recorded {
     fn write_event(&self, event: &Event<'_>) {
+        // The recording is the test's, not the kernel's, whose sink allocates
+        // nothing: none of its requests is the code under test's to refuse.
+        tairix_fuzzseed::meter::refusing_after(usize::MAX, || self.record(event));
+    }
+}
+
+impl Recorded {
+    fn record(&self, event: &Event<'_>) {
         let texts: Vec<(String, String)> = event
             .fields
             .iter()
@@ -490,6 +498,11 @@ struct TestFacility {
     window: *mut u8,
     served: Mutex<Vec<(u64, Window)>>,
     next_served: AtomicU64,
+    /// The heap requests each driver's serve is granted before the rest are
+    /// refused, as a heap running out partway does; `usize::MAX` refuses none.
+    serve_grants: AtomicUsize,
+    /// The heap requests the last serve granted them all made.
+    serve_requests: AtomicUsize,
 }
 // SAFETY: the windows are leaked process-lifetime memory; the facility only
 // hands their raw pointers out and frees nothing.
@@ -771,6 +784,15 @@ const ON_REMOVABLE_PORT: u32 = 4;
 /// with a monotonic clock does, rather than publishing every operation.
 static DEFER: AtomicBool = AtomicBool::new(false);
 
+/// Run `f` with each driver `facility` serves granted only `grants` heap
+/// requests.
+fn with_serve_grants<T>(facility: &TestFacility, grants: usize, f: impl FnOnce() -> T) -> T {
+    facility.serve_grants.store(grants, Ordering::Relaxed);
+    let out = f();
+    facility.serve_grants.store(usize::MAX, Ordering::Relaxed);
+    out
+}
+
 /// Each volume node a test driver serves, and the process that driver runs
 /// as.
 static DRIVEN: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
@@ -1037,7 +1059,17 @@ impl Driver {
         let offer = opened.offer();
         let (channel, window) = self.channel();
         let endpoint = StdArc::clone(&channel.endpoint);
-        let outcome = VOLUME_SERVICE.serve(self.volume, &offer, channel);
+        let grants = self.facility.serve_grants.load(Ordering::Relaxed);
+        let (outcome, metering) = tairix_fuzzseed::meter::metered(|| {
+            tairix_fuzzseed::meter::refusing_after(grants, || {
+                VOLUME_SERVICE.serve(self.volume, &offer, channel)
+            })
+        });
+        if grants == usize::MAX {
+            self.facility
+                .serve_requests
+                .store(metering.allocations, Ordering::Relaxed);
+        }
         let _ = offered.send(());
         if outcome.is_ok() {
             let mut server = Server::new(opened.fs, host).expect("a server");
@@ -1227,7 +1259,7 @@ fn an_unwired_service_fails_closed() {
         Err(Errno::NotImplemented)
     );
     assert_eq!(
-        service.attach_offered(&admin(), offer, &private_attach("share", None)),
+        service.attach_offered(&admin(), ASKER, offer, &private_attach("share", None)),
         Err(Errno::NotImplemented)
     );
     assert_eq!(
@@ -1618,6 +1650,8 @@ fn boot() -> Booted {
         window,
         served: Mutex::new(Vec::new()),
         next_served: AtomicU64::new(0),
+        serve_grants: AtomicUsize::new(usize::MAX),
+        serve_requests: AtomicUsize::new(0),
     }));
     install_shared_mem_facility(facility);
     LATE_FILESYSTEM
@@ -1640,7 +1674,7 @@ fn table_free(booted: &Booted, identity: [u8; 16]) -> bool {
     booted
         .watches
         .claim(identity, NameMatching::Exact, booted.pressure)
-        .is_some()
+        .is_ok()
 }
 
 #[test]
@@ -1827,10 +1861,16 @@ fn run_scenarios(window_ptr: *mut u8, facility: &'static TestFacility) {
     a_volume_awaiting_its_driver_detaches_scenario(window_ptr, facility);
     a_volume_out_of_the_table_still_detaches_scenario(window_ptr, facility);
     a_network_volume_is_attached_by_its_principal_alone_scenario(facility);
+    an_offer_is_attached_by_the_program_it_is_for_alone_scenario(facility);
     a_target_that_cannot_be_bound_leaves_the_offer_scenario(facility);
+    a_network_volume_is_named_from_its_label_scenario(facility);
+    an_offer_is_abandoned_only_unattached_scenario(facility);
+    an_offer_abandoned_during_its_attach_scenario(facility);
+    offers_waiting_for_one_process_are_bounded_scenario(facility);
     a_network_volume_is_presented_as_its_principal_may_ask_scenario(facility);
     a_network_volume_leaves_with_its_server_scenario(facility);
     a_lost_network_volume_waits_for_its_owner_scenario(facility);
+    a_network_volume_reads_as_its_connection_stands_scenario(facility);
     a_bind_within_a_network_volume_leaves_with_it_scenario(facility);
     image_scenarios::run(window_ptr, facility);
     twin_scenarios::run(window_ptr, facility);
@@ -4987,10 +5027,31 @@ fn private_attach<'a>(
     target: Option<&'a str>,
 ) -> tairix_abi::netattach::NetworkAttach<'a> {
     tairix_abi::netattach::NetworkAttach {
-        name,
+        name: Some(name),
         presentation: tairix_abi::netattach::Presentation::Private,
         read_only: false,
         target,
+    }
+}
+
+/// A private attach the kernel names.
+fn unnamed_attach() -> tairix_abi::netattach::NetworkAttach<'static> {
+    tairix_abi::netattach::NetworkAttach {
+        name: None,
+        presentation: tairix_abi::netattach::Presentation::Private,
+        read_only: false,
+        target: None,
+    }
+}
+
+/// The volume a network attach attached, failing the test with whatever it
+/// answered instead.
+fn network_attached(
+    answer: Result<tairix_abi::netattach::NetworkAttachReply, Errno>,
+) -> tairix_abi::netattach::AttachReply {
+    match answer {
+        Ok(tairix_abi::netattach::NetworkAttachReply::Attached(reply)) => reply,
+        other => panic!("not attached: {other:?}"),
     }
 }
 
@@ -4999,12 +5060,16 @@ fn member() -> Principal<'static> {
     plain(MEMBER_UID, STORAGE_GID)
 }
 
+/// The program each network volume is offered for, as `mount` asks `smbfs`
+/// for one.
+const ASKER: ProcId = ProcId::from_raw([0xA5; 16]);
+
 /// What a [`Gate`] tells the test waiting on it.
 enum Arrived {
     /// A call reached the gated server while the gate was shut.
     Call,
     /// The attach the test ran beside the server returned.
-    Returned(Result<tairix_abi::netattach::AttachReply, Errno>),
+    Returned(Result<tairix_abi::netattach::NetworkAttachReply, Errno>),
 }
 
 /// A gate a server's answers wait behind: shut, the serve loop reports each
@@ -5047,6 +5112,17 @@ impl Gate {
     }
 }
 
+/// What a test server's offer names: its key, the principal and the one
+/// process of it the offer is for, and how the volume is shown.
+#[derive(Clone, Copy)]
+struct Made<'a> {
+    key: [u8; 16],
+    for_uid: u32,
+    for_process: ProcId,
+    source: &'a str,
+    label: &'a str,
+}
+
 /// A network filesystem server, as `smbfs` runs: the volume it offered, and
 /// the task answering its lanes until its endpoint goes.
 struct NetServer {
@@ -5058,7 +5134,8 @@ struct NetServer {
 }
 
 impl NetServer {
-    /// Offer `fs`, shown as `source`, to `for_uid` under `key`, and serve it.
+    /// Offer `fs`, shown as `source` and labelled with its share as `smbfs`
+    /// labels one, to `for_uid` under `key`, and serve it.
     fn offer(
         facility: &'static TestFacility,
         key: [u8; 16],
@@ -5066,18 +5143,46 @@ impl NetServer {
         source: &str,
         fs: tairix_kernel_core::fs::memfs::RwMockFs,
     ) -> Self {
-        Self::offer_with(facility, key, for_uid, source, fs, None)
+        let share = source.rsplit('/').next().unwrap_or_default();
+        Self::offer_with(facility, key, for_uid, source, share, fs, None)
     }
 
-    /// [`Self::offer`], each call answered only as `gate` lets it through.
+    /// [`Self::offer`] labelled `label`, each call answered only as `gate`
+    /// lets it through.
     fn offer_with(
         facility: &'static TestFacility,
         key: [u8; 16],
         for_uid: u32,
         source: &str,
+        label: &str,
         fs: tairix_kernel_core::fs::memfs::RwMockFs,
         gate: Option<StdArc<Gate>>,
     ) -> Self {
+        let made = Made {
+            key,
+            for_uid,
+            for_process: ASKER,
+            source,
+            label,
+        };
+        Self::try_offer(facility, &made, fs, gate).expect("offered")
+    }
+
+    /// Offer `fs` as `made` says, each call answered only as `gate` lets it
+    /// through, or the kernel's refusal of the offer.
+    fn try_offer(
+        facility: &'static TestFacility,
+        made: &Made<'_>,
+        fs: tairix_kernel_core::fs::memfs::RwMockFs,
+        gate: Option<StdArc<Gate>>,
+    ) -> Result<Self, Errno> {
+        let Made {
+            key,
+            for_uid,
+            for_process,
+            source,
+            label,
+        } = *made;
         let owner = NEXT_DRIVER.fetch_add(1, Ordering::Relaxed);
         let lanes = net_lanes();
         let creator = TaskCapabilities::derive(
@@ -5122,25 +5227,28 @@ impl NetServer {
                 format: tairix_abi::volume::FormatName::Smb3,
             },
             for_uid,
+            for_process,
             key,
             lanes,
             source,
+            label,
         };
         let channel = ServeChannel {
             endpoint: StdArc::clone(&endpoint),
             window,
         };
-        VOLUME_SERVICE
-            .offer(
-                &OfferingServer {
-                    process: owner,
-                    app: &app,
-                },
-                &offer,
-                id,
-                channel,
-            )
-            .expect("offered");
+        if let Err(refused) = VOLUME_SERVICE.offer(
+            &OfferingServer {
+                process: owner,
+                app: &app,
+            },
+            &offer,
+            id,
+            channel,
+        ) {
+            tairix_kernel_core::callreg::take_down(endpoint.id(), &SINK);
+            return Err(refused);
+        }
         let host: &'static ServedHost<DriverClock> =
             tairix_kernel_core::forever(Box::new(ServedHost::new(DriverClock { defer: false })));
         let calls = StdArc::clone(&endpoint);
@@ -5160,13 +5268,13 @@ impl NetServer {
             };
             while serve_next(&calls, &mut reply, &SINK, stopped, &mut answer).is_ok() {}
         });
-        Self {
+        Ok(Self {
             owner,
             offer: id,
             endpoint,
             host,
             server: Some(server),
-        }
+        })
     }
 
     /// Wait for the server to see its endpoint go.
@@ -5190,6 +5298,43 @@ const NETWORK_ATTACH_REFUSED: u32 = 4302;
 const NETWORK_DETACH_REFUSED: u32 = 4304;
 const NETWORK_VOLUME_RETIRED: u32 = 4305;
 
+/// An offer is attached by the one program it is for: to another
+/// principal's, or another program of its own principal's, it does not exist.
+fn an_offer_is_attached_by_the_program_it_is_for_alone_scenario(facility: &'static TestFacility) {
+    let mut server = NetServer::offer(
+        facility,
+        *b"scenario-key-ask",
+        MEMBER_UID,
+        "//nas/asked",
+        share_fs(),
+    );
+    let attach = unnamed_attach();
+    for (principal, process, said) in [
+        (
+            plain(OUTSIDER_UID, OUTSIDER_UID),
+            ASKER,
+            "an offer is no one else's to attach, nor to learn of",
+        ),
+        (
+            member(),
+            ProcId::from_raw([0x5A; 16]),
+            "nor another program of the same principal's",
+        ),
+    ] {
+        assert_eq!(
+            VOLUME_SERVICE.attach_offered(&principal, process, server.offer, &attach),
+            Err(Errno::NotFound),
+            "{said}"
+        );
+    }
+    let reply =
+        network_attached(VOLUME_SERVICE.attach_offered(&member(), ASKER, server.offer, &attach));
+    VOLUME_SERVICE
+        .detach(&detach_of(reply.volume_id), &member())
+        .expect("detach");
+    server.join();
+}
+
 fn a_network_volume_is_attached_by_its_principal_alone_scenario(facility: &'static TestFacility) {
     let mut server = NetServer::offer(
         facility,
@@ -5199,18 +5344,13 @@ fn a_network_volume_is_attached_by_its_principal_alone_scenario(facility: &'stat
         share_fs(),
     );
     let attach = private_attach("share", None);
-    assert_eq!(
-        VOLUME_SERVICE.attach_offered(&plain(OUTSIDER_UID, OUTSIDER_UID), server.offer, &attach),
-        Err(Errno::NotFound),
-        "an offer is no one else's to attach, nor to learn of"
-    );
-    let reply = VOLUME_SERVICE
-        .attach_offered(&member(), server.offer, &attach)
-        .expect("attached");
+    let reply =
+        network_attached(VOLUME_SERVICE.attach_offered(&member(), ASKER, server.offer, &attach));
     assert_eq!(reply.name(), "share");
     assert_eq!(
-        VOLUME_SERVICE.attach_offered(&member(), server.offer, &attach),
-        Err(Errno::AlreadyExists)
+        VOLUME_SERVICE.attach_offered(&member(), ASKER, server.offer, &attach),
+        Err(Errno::AlreadyExists),
+        "an offer is attached once"
     );
     let record = mount_record(b"//nas/one");
     assert_eq!(record.owner(), Some(MEMBER_UID));
@@ -5246,10 +5386,24 @@ fn a_network_volume_is_attached_by_its_principal_alone_scenario(facility: &'stat
         "//nas/two",
         share_fs(),
     );
-    let again = VOLUME_SERVICE
-        .attach_offered(&member(), second.offer, &attach)
-        .expect("attached");
-    assert!(again.name().starts_with("share_"), "{}", again.name());
+    assert_eq!(
+        VOLUME_SERVICE.attach_offered(&member(), ASKER, second.offer, &attach),
+        Ok(tairix_abi::netattach::NetworkAttachReply::NameRefused(
+            Errno::AlreadyExists
+        )),
+        "a chosen name is given exactly or not at all"
+    );
+    assert_eq!(
+        audited(NETWORK_ATTACH_REFUSED, "share"),
+        vec![Some(String::from("name_in_use"))]
+    );
+    let again = network_attached(VOLUME_SERVICE.attach_offered(
+        &member(),
+        ASKER,
+        second.offer,
+        &unnamed_attach(),
+    ));
+    assert_eq!(again.name(), "two", "named from its label");
 
     let detach = |volume_id| VolumeDetachRequest {
         volume_id,
@@ -5282,6 +5436,337 @@ fn a_network_volume_is_attached_by_its_principal_alone_scenario(facility: &'stat
     second.join();
 }
 
+/// An attach naming no volume is named from the share's label, else its
+/// source, as the policy names a disk; a chosen name outside the policy's
+/// grammar is refused, and a refused name leaves the offer to be attached
+/// again.
+fn a_network_volume_is_named_from_its_label_scenario(facility: &'static TestFacility) {
+    let mut first = NetServer::offer(
+        facility,
+        *b"scenario-key-hp1",
+        MEMBER_UID,
+        "//nas/Holiday Photos",
+        share_fs(),
+    );
+    let reply = network_attached(VOLUME_SERVICE.attach_offered(
+        &member(),
+        ASKER,
+        first.offer,
+        &unnamed_attach(),
+    ));
+    assert_eq!(reply.name(), "holiday-photos");
+    let mut twin = NetServer::offer(
+        facility,
+        *b"scenario-key-hp2",
+        MEMBER_UID,
+        "//other/Holiday Photos",
+        share_fs(),
+    );
+    for refused in ["Holiday Photos", "network_1a2b", "storage", ""] {
+        assert_eq!(
+            VOLUME_SERVICE.attach_offered(
+                &member(),
+                ASKER,
+                twin.offer,
+                &private_attach(refused, None)
+            ),
+            Ok(tairix_abi::netattach::NetworkAttachReply::NameRefused(
+                Errno::OutOfRange
+            )),
+            "{refused:?} is no name a volume may be given"
+        );
+    }
+    let twin_reply = network_attached(VOLUME_SERVICE.attach_offered(
+        &member(),
+        ASKER,
+        twin.offer,
+        &unnamed_attach(),
+    ));
+    assert!(
+        twin_reply.name().starts_with("holiday-photos_"),
+        "{}",
+        twin_reply.name()
+    );
+    let mut unlabelled = NetServer::offer_with(
+        facility,
+        *b"scenario-key-hp3",
+        MEMBER_UID,
+        "//nas/ünï",
+        "",
+        share_fs(),
+        None,
+    );
+    let unlabelled_reply = network_attached(VOLUME_SERVICE.attach_offered(
+        &member(),
+        ASKER,
+        unlabelled.offer,
+        &unnamed_attach(),
+    ));
+    assert_eq!(
+        unlabelled_reply.name(),
+        "nas-n",
+        "no label, so named from the source"
+    );
+    for (server, volume) in [
+        (&mut first, reply.volume_id),
+        (&mut twin, twin_reply.volume_id),
+        (&mut unlabelled, unlabelled_reply.volume_id),
+    ] {
+        VOLUME_SERVICE
+            .detach(&detach_of(volume), &member())
+            .expect("detach");
+        server.join();
+    }
+}
+
+/// A server abandons an offer no one attached, but never one attached.
+fn an_offer_is_abandoned_only_unattached_scenario(facility: &'static TestFacility) {
+    use tairix_abi::netattach::FsserveCtl;
+    let mut unattached = NetServer::offer(
+        facility,
+        *b"scenario-key-ab1",
+        MEMBER_UID,
+        "//nas/abandoned",
+        share_fs(),
+    );
+    assert_eq!(
+        VOLUME_SERVICE.offer_ctl(unattached.owner + 1, unattached.offer, FsserveCtl::Abandon),
+        Err(Errno::NotFound),
+        "only the server that made an offer gives it up"
+    );
+    assert_eq!(
+        VOLUME_SERVICE.while_share_held(unattached.offer, || {
+            VOLUME_SERVICE.offer_ctl(unattached.owner, unattached.offer, FsserveCtl::Abandon)
+        }),
+        Err(Errno::Busy),
+        "an offer an attach holds is not taken from under it"
+    );
+    assert_eq!(
+        audited(NETWORK_VOLUME_RETIRED, "//nas/abandoned"),
+        vec![Some(String::from("abandoned"))],
+        "but is abandoned as that attach lets it go untaken"
+    );
+    assert_eq!(
+        VOLUME_SERVICE.attach_offered(&member(), ASKER, unattached.offer, &unnamed_attach()),
+        Err(Errno::NotFound),
+        "an abandoned offer is gone"
+    );
+    unattached.join();
+    assert!(
+        !tairix_kernel_core::callreg::contains(unattached.endpoint.id()),
+        "and its endpoint with it"
+    );
+
+    let mut server = NetServer::offer(
+        facility,
+        *b"scenario-key-ab2",
+        MEMBER_UID,
+        "//nas/kept",
+        share_fs(),
+    );
+    let reply = network_attached(VOLUME_SERVICE.attach_offered(
+        &member(),
+        ASKER,
+        server.offer,
+        &unnamed_attach(),
+    ));
+    assert_eq!(
+        VOLUME_SERVICE.offer_ctl(server.owner, server.offer, FsserveCtl::Abandon),
+        Err(Errno::Busy),
+        "an attached volume is detached, never abandoned"
+    );
+    let mut buf = [0u8; 32];
+    assert!(read_as(MEMBER_UID, "/Storage/kept/hello.txt", 0, &mut buf).is_ok());
+    VOLUME_SERVICE
+        .detach(&detach_of(reply.volume_id), &member())
+        .expect("detach");
+    server.join();
+}
+
+/// An offer abandoned while its attach holds it is retired as that attach
+/// lets it go, unless the attach took it.
+fn an_offer_abandoned_during_its_attach_scenario(facility: &'static TestFacility) {
+    let mut outer_fs = share_fs();
+    let root = outer_fs.root();
+    let directory = NodeSecurity::new(0o755, 0, 0);
+    let empty = outer_fs
+        .create(root, b"empty", NodeKind::Directory, &directory)
+        .expect("a directory");
+    let full = outer_fs
+        .create(root, b"full", NodeKind::Directory, &directory)
+        .expect("a directory");
+    let inside = outer_fs
+        .create(
+            full,
+            b"inside",
+            NodeKind::RegularFile,
+            &NodeSecurity::new(0o644, 0, 0),
+        )
+        .expect("a file in it");
+    for node in [empty, full, inside] {
+        outer_fs.forget_ownership(node);
+    }
+    let (arrived, arrivals) = mpsc::channel();
+    let gate = Gate::new(arrived.clone());
+    let mut outer = NetServer::offer_with(
+        facility,
+        *b"scenario-key-abo",
+        MEMBER_UID,
+        "//nas/abandonouter",
+        "abandonouter",
+        outer_fs,
+        Some(StdArc::clone(&gate)),
+    );
+    let outer_share = network_attached(VOLUME_SERVICE.attach_offered(
+        &member(),
+        ASKER,
+        outer.offer,
+        &private_attach("abandonouter", None),
+    ));
+    for each in [
+        (
+            *b"scenario-key-ab3",
+            "abandonkept",
+            "/Storage/abandonouter/empty",
+            true,
+        ),
+        (
+            *b"scenario-key-ab4",
+            "abandonfull",
+            "/Storage/abandonouter/full",
+            false,
+        ),
+    ] {
+        abandoned_while_attaching(facility, each, &gate, (&arrived, &arrivals));
+    }
+    VOLUME_SERVICE
+        .detach(&detach_of(outer_share.volume_id), &member())
+        .expect("detach");
+    outer.join();
+}
+
+/// A process has at most `OFFERS_PER_PROCESS` offers waiting for it: a
+/// server cannot hold the kernel's endpoints and windows without limit for a
+/// process that never attaches, and an attach frees its offer's place.
+fn offers_waiting_for_one_process_are_bounded_scenario(facility: &'static TestFacility) {
+    use tairix_abi::netattach::{FsserveCtl, OFFERS_PER_PROCESS};
+    const WAITER: ProcId = ProcId::from_raw([0xB7; 16]);
+    let made = |at: usize, source| {
+        let mut key = *b"scenario-key-ow0";
+        key[15] = b'a' + u8::try_from(at).expect("a small index");
+        Made {
+            key,
+            for_uid: MEMBER_UID,
+            for_process: WAITER,
+            source,
+            label: "waiting",
+        }
+    };
+    let mut waiting: Vec<NetServer> = (0..OFFERS_PER_PROCESS)
+        .map(|at| NetServer::try_offer(facility, &made(at, "//nas/waiting"), share_fs(), None))
+        .collect::<Result<_, _>>()
+        .expect("offers up to the bound are made");
+    let past = made(OFFERS_PER_PROCESS, "//nas/past");
+    assert_eq!(
+        NetServer::try_offer(facility, &past, share_fs(), None).err(),
+        Some(Errno::LimitExceeded)
+    );
+    let reply = network_attached(VOLUME_SERVICE.attach_offered(
+        &member(),
+        WAITER,
+        waiting[0].offer,
+        &private_attach("waiting", None),
+    ));
+    let mut later =
+        NetServer::try_offer(facility, &past, share_fs(), None).expect("an attach frees a place");
+    for server in waiting.iter().skip(1).chain(core::iter::once(&later)) {
+        VOLUME_SERVICE
+            .offer_ctl(server.owner, server.offer, FsserveCtl::Abandon)
+            .expect("abandoned");
+    }
+    VOLUME_SERVICE
+        .detach(&detach_of(reply.volume_id), &member())
+        .expect("detach");
+    for server in &mut waiting {
+        server.join();
+    }
+    later.join();
+}
+
+/// One attach an abandon arrives during, as
+/// [`an_offer_abandoned_during_its_attach_scenario`] runs it: the attach of
+/// `name` at `target`, held at its bind by `gate`, takes the offer where
+/// `taken` says it does.
+fn abandoned_while_attaching(
+    facility: &'static TestFacility,
+    (key, name, target, taken): ([u8; 16], &'static str, &'static str, bool),
+    gate: &StdArc<Gate>,
+    (arrived, arrivals): (&mpsc::Sender<Arrived>, &mpsc::Receiver<Arrived>),
+) {
+    use tairix_abi::netattach::{FsserveCtl, NetworkAttachReply};
+    let source = std::format!("//nas/{name}");
+    let mut server = NetServer::offer(facility, key, MEMBER_UID, &source, share_fs());
+    gate.shut();
+    let offer = server.offer;
+    let returned = arrived.clone();
+    let attaching = HostBoot::current().spawn(move || {
+        let answer = VOLUME_SERVICE.attach_offered(
+            &member(),
+            ASKER,
+            offer,
+            &private_attach(name, Some(target)),
+        );
+        let _ = returned.send(Arrived::Returned(answer));
+    });
+    assert!(
+        matches!(arrivals.recv(), Ok(Arrived::Call)),
+        "the attach holds the offer at its bind"
+    );
+    assert_eq!(
+        VOLUME_SERVICE.offer_ctl(server.owner, offer, FsserveCtl::Abandon),
+        Err(Errno::Busy),
+        "an offer an attach holds is not taken from under it"
+    );
+    gate.open();
+    let Ok(Arrived::Returned(answer)) = arrivals.recv() else {
+        std::panic!("the attach returned");
+    };
+    attaching.join();
+    if taken {
+        let reply = network_attached(answer);
+        let mut buf = [0u8; 32];
+        assert!(
+            read_as(
+                MEMBER_UID,
+                &std::format!("/Storage/{name}/hello.txt"),
+                0,
+                &mut buf
+            )
+            .is_ok(),
+            "the attach took it"
+        );
+        assert!(audited(NETWORK_VOLUME_RETIRED, &source).is_empty());
+        VOLUME_SERVICE
+            .detach(&detach_of(reply.volume_id), &member())
+            .expect("detach");
+    } else {
+        assert_eq!(
+            answer,
+            Ok(NetworkAttachReply::TargetRefused(Errno::NotEmpty))
+        );
+        assert_eq!(
+            audited(NETWORK_VOLUME_RETIRED, &source),
+            vec![Some(String::from("abandoned"))],
+            "retired as the attach let it go untaken"
+        );
+        assert_eq!(
+            VOLUME_SERVICE.attach_offered(&member(), ASKER, offer, &unnamed_attach()),
+            Err(Errno::NotFound)
+        );
+    }
+    server.join();
+}
+
 /// A target that cannot be bound leaves the offer to be attached again, and
 /// shows nothing meanwhile.
 fn a_target_that_cannot_be_bound_leaves_the_offer_scenario(facility: &'static TestFacility) {
@@ -5295,19 +5780,25 @@ fn a_target_that_cannot_be_bound_leaves_the_offer_scenario(facility: &'static Te
     assert_eq!(
         VOLUME_SERVICE.attach_offered(
             &member(),
+            ASKER,
             server.offer,
             &private_attach("third", Some("/Users/member/nas"))
         ),
-        Err(Errno::NotFound)
+        Ok(tairix_abi::netattach::NetworkAttachReply::TargetRefused(
+            Errno::NotFound
+        ))
     );
     assert!(FS_SERVICE
         .mount_snapshot()
         .expect("snapshot")
         .iter()
         .all(|record| record.source_bytes() != b"//nas/three"));
-    let reply = VOLUME_SERVICE
-        .attach_offered(&member(), server.offer, &private_attach("third", None))
-        .expect("attached on a second try");
+    let reply = network_attached(VOLUME_SERVICE.attach_offered(
+        &member(),
+        ASKER,
+        server.offer,
+        &private_attach("third", None),
+    ));
     VOLUME_SERVICE
         .detach(&detach_of(reply.volume_id), &member())
         .expect("detach");
@@ -5364,19 +5855,18 @@ fn a_network_volume_is_presented_as_its_principal_may_ask_scenario(
             share_fs(),
         );
         let asked = NetworkAttach {
-            name: "shown",
+            name: Some("shown"),
             presentation,
             read_only: true,
             target: None,
         };
         assert_eq!(
-            VOLUME_SERVICE.attach_offered(&member(), server.offer, &asked),
+            VOLUME_SERVICE.attach_offered(&member(), ASKER, server.offer, &asked),
             Err(Errno::PermissionDenied),
             "only the mount authority shows a volume to others"
         );
-        let reply = VOLUME_SERVICE
-            .attach_offered(&holder, server.offer, &asked)
-            .expect("attached");
+        let reply =
+            network_attached(VOLUME_SERVICE.attach_offered(&holder, ASKER, server.offer, &asked));
         assert_eq!(stat(admitted), Ok(shown));
         assert_eq!(stat(refused), Err(Errno::PermissionDenied));
         assert_eq!(
@@ -5412,7 +5902,7 @@ fn a_network_volume_leaves_with_its_server_scenario(facility: &'static TestFacil
     let offer = unattached.offer;
     unattached.exit();
     assert_eq!(
-        VOLUME_SERVICE.attach_offered(&member(), offer, &private_attach("off", None)),
+        VOLUME_SERVICE.attach_offered(&member(), ASKER, offer, &private_attach("off", None)),
         Err(Errno::NotFound)
     );
 
@@ -5424,9 +5914,12 @@ fn a_network_volume_leaves_with_its_server_scenario(facility: &'static TestFacil
         "//nas/exit",
         share_fs(),
     );
-    let reply = VOLUME_SERVICE
-        .attach_offered(&member(), server.offer, &private_attach("exit", None))
-        .expect("attached");
+    let reply = network_attached(VOLUME_SERVICE.attach_offered(
+        &member(),
+        ASKER,
+        server.offer,
+        &private_attach("exit", None),
+    ));
     server.exit();
     assert!(FS_SERVICE
         .mount_snapshot()
@@ -5447,9 +5940,12 @@ fn a_network_volume_leaves_with_its_server_scenario(facility: &'static TestFacil
         "//nas/wdr",
         share_fs(),
     );
-    VOLUME_SERVICE
-        .attach_offered(&member(), server.offer, &private_attach("withdrawn", None))
-        .expect("attached");
+    network_attached(VOLUME_SERVICE.attach_offered(
+        &member(),
+        ASKER,
+        server.offer,
+        &private_attach("withdrawn", None),
+    ));
     assert_eq!(
         VOLUME_SERVICE.offer_ctl(
             server.owner,
@@ -5473,9 +5969,12 @@ fn a_network_volume_leaves_with_its_server_scenario(facility: &'static TestFacil
 fn a_lost_network_volume_waits_for_its_owner_scenario(facility: &'static TestFacility) {
     let key = *b"scenario-key-lst";
     let server = NetServer::offer(facility, key, MEMBER_UID, "//nas/lost", share_fs());
-    let reply = VOLUME_SERVICE
-        .attach_offered(&member(), server.offer, &private_attach("lost", None))
-        .expect("attached");
+    let reply = network_attached(VOLUME_SERVICE.attach_offered(
+        &member(),
+        ASKER,
+        server.offer,
+        &private_attach("lost", None),
+    ));
     // The server now holds a commit it has not made, and says so in its next
     // reply.
     server
@@ -5483,9 +5982,15 @@ fn a_lost_network_volume_waits_for_its_owner_scenario(facility: &'static TestFac
         .writeback_due(DriverHandle::from_raw(1).expect("a handle"), Some(1));
     let mut buf = [0u8; 32];
     read_as(MEMBER_UID, "/Storage/lost/hello.txt", 0, &mut buf).expect("reads");
+    let (owner, offer) = (server.owner, server.offer);
     server.exit();
     let record = mount_record(b"//nas/lost");
     assert_eq!(record.availability(), MountAvailability::UnavailableLost);
+    assert_eq!(
+        VOLUME_SERVICE.offer_ctl(owner, offer, tairix_abi::netattach::FsserveCtl::Abandon),
+        Err(Errno::Busy),
+        "a lost volume is its owner's to detach, never its server's to abandon"
+    );
     assert_eq!(
         record.owner(),
         Some(MEMBER_UID),
@@ -5515,9 +6020,12 @@ fn a_lost_network_volume_waits_for_its_owner_scenario(facility: &'static TestFac
         .all(|record| record.source_bytes() != b"//nas/lost"));
     // Its identity is free again.
     let mut again = NetServer::offer(facility, key, MEMBER_UID, "//nas/lost", share_fs());
-    let reply = VOLUME_SERVICE
-        .attach_offered(&member(), again.offer, &private_attach("lost", None))
-        .expect("attached again");
+    let reply = network_attached(VOLUME_SERVICE.attach_offered(
+        &member(),
+        ASKER,
+        again.offer,
+        &private_attach("lost", None),
+    ));
     // Healthy now, so taking the lost is a plain detach: it revokes nothing.
     let held =
         Descriptor::open(MEMBER_UID, "/Storage/lost/hello.txt", OpenFlags::READ).expect("opens");
@@ -5533,6 +6041,59 @@ fn a_lost_network_volume_waits_for_its_owner_scenario(facility: &'static TestFac
     drop(held);
     VOLUME_SERVICE.detach(&lost, &member()).expect("detach");
     again.join();
+}
+
+/// The mount table reads a network volume as its server says its connection
+/// stands — what it said before the attach included — so no listing calls a
+/// share its server cannot reach available.
+fn a_network_volume_reads_as_its_connection_stands_scenario(facility: &'static TestFacility) {
+    use tairix_abi::netattach::{FsserveCtl, Standing};
+    let mut server = NetServer::offer(
+        facility,
+        *b"scenario-key-std",
+        MEMBER_UID,
+        "//nas/standing",
+        share_fs(),
+    );
+    let report = |standing: Standing| {
+        VOLUME_SERVICE.offer_ctl(server.owner, server.offer, FsserveCtl::Standing(standing))
+    };
+    assert_eq!(report(Standing::Reconnecting), Ok(()));
+    let reply = network_attached(VOLUME_SERVICE.attach_offered(
+        &member(),
+        ASKER,
+        server.offer,
+        &private_attach("standing", None),
+    ));
+    let availability = || mount_record(b"//nas/standing").availability();
+    assert_eq!(
+        availability(),
+        MountAvailability::Recovering,
+        "what the server said before the attach holds once it is attached"
+    );
+    for (standing, shown) in [
+        (Standing::Unreachable, MountAvailability::Unreachable),
+        (Standing::Reconnected, MountAvailability::Available),
+        (Standing::Reconnecting, MountAvailability::Recovering),
+        (Standing::Reconnected, MountAvailability::Available),
+    ] {
+        assert_eq!(report(standing), Ok(()));
+        assert_eq!(availability(), shown, "{standing:?}");
+    }
+    assert_eq!(
+        VOLUME_SERVICE.offer_ctl(
+            server.owner + 1,
+            server.offer,
+            FsserveCtl::Standing(Standing::Unreachable)
+        ),
+        Err(Errno::NotFound),
+        "only its own server speaks for its connection"
+    );
+    assert_eq!(availability(), MountAvailability::Available);
+    VOLUME_SERVICE
+        .detach(&detach_of(reply.volume_id), &member())
+        .expect("detach");
+    server.join();
 }
 
 /// A volume attached over a directory of another holds that one up until its
@@ -5557,9 +6118,12 @@ fn a_bind_within_a_network_volume_leaves_with_it_scenario(facility: &'static Tes
         "//nas/outer",
         outer_fs,
     );
-    let outer_reply = VOLUME_SERVICE
-        .attach_offered(&member(), outer.offer, &private_attach("outer", None))
-        .expect("attached");
+    let outer_reply = network_attached(VOLUME_SERVICE.attach_offered(
+        &member(),
+        ASKER,
+        outer.offer,
+        &private_attach("outer", None),
+    ));
     let mut inner = NetServer::offer(
         facility,
         *b"scenario-key-inn",
@@ -5567,13 +6131,12 @@ fn a_bind_within_a_network_volume_leaves_with_it_scenario(facility: &'static Tes
         "//nas/inner",
         share_fs(),
     );
-    let inner_reply = VOLUME_SERVICE
-        .attach_offered(
-            &member(),
-            inner.offer,
-            &private_attach("inner", Some("/Storage/outer/nest")),
-        )
-        .expect("attached over a directory of its principal's own volume");
+    let inner_reply = network_attached(VOLUME_SERVICE.attach_offered(
+        &member(),
+        ASKER,
+        inner.offer,
+        &private_attach("inner", Some("/Storage/outer/nest")),
+    ));
     let mut buf = [0u8; 32];
     let n = read_as(MEMBER_UID, "/Storage/outer/nest/hello.txt", 0, &mut buf)
         .expect("reached through the bind");

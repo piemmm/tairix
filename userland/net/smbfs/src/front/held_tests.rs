@@ -19,9 +19,9 @@ use crate::events::WRITE_BACK_LOST;
 use crate::front::served::tests::{
     answered, ask, create, lookup, mounted, mounted_in, node, read, rename, window, write,
 };
-use crate::front::{Caller, CALL_DEADLINE_NS};
+use crate::front::CALL_DEADLINE_NS;
 use crate::nodes::ROOT;
-use crate::testing::{connect, nas, session, Bench, World, BOB, PASSWORD};
+use crate::testing::{bob, connect, nas, session, Bench, World, PASSWORD};
 
 /// Hold `file` as an open descriptor does.
 pub(in crate::front) fn pin(bench: &mut Bench, offer: OfferId, file: NodeId) {
@@ -189,10 +189,7 @@ fn a_truncate_lands_after_the_bytes_written_before_it() {
 fn another_client_s_open_breaks_the_lease_and_finds_the_bytes_held() {
     let (mut bench, offer, file) = held(b"");
     write(&mut bench, offer, file, 0, b"alice's bytes");
-    let bob = Caller {
-        uid: BOB,
-        session: Some(session(2)),
-    };
+    let bob = bob();
     let ticket = bench.call(
         bob,
         &NetshareRequest::Mount {

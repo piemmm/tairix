@@ -2,9 +2,11 @@
 //! the network-share service, `smbfs` (`plans/SMB.md` SMB8).
 //!
 //! [`Client`] asks an endpoint for its shares, has one mounted, withdraws a
-//! mount, and lists the caller's own, over an injected [`Transport`]; the
-//! `program` feature adds `RtTransport`, the service's endpoint called through
-//! the kernel. Each request is built in a buffer erased when its call
+//! mount, and lists the caller's own, over an injected [`Transport`];
+//! [`credentials::sign_in`] settles the account and password a request signs
+//! in with. The `program` feature adds `RtTransport`, the service's endpoint
+//! called through the kernel, and `RtSignIn`, the sign-in made on the
+//! program's terminal. Each request is built in a buffer erased when its call
 //! returns, so the password a request carries outlives the exchange nowhere
 //! on this side. An answer borrows the client's reply buffer until the next
 //! request.
@@ -33,10 +35,12 @@ use tairix_abi::netshare_ipc::{
 use tairix_abi::Errno;
 use tairix_util::secret::Wiped;
 
+pub mod credentials;
+
 #[cfg(all(feature = "program", target_os = "none"))]
 mod rt;
 #[cfg(all(feature = "program", target_os = "none"))]
-pub use rt::RtTransport;
+pub use rt::{RtSignIn, RtTransport};
 
 /// How the client reaches the service.
 pub trait Transport {

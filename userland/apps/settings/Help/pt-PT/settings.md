@@ -72,6 +72,17 @@ controlo — montar e desmontar cabem ao gestor de ficheiros e ao comando
 `mount` — e um volume cujo formato não tem uma capacidade fixa di-lo em vez de
 mostrar uma barra. O `df` reporta os mesmos números numa shell.
 
+**Sharing** lista as partilhas de rede ligadas que consegue ver, pela ordem
+em que as procuraria — o nome de cada uma, o computador em que está, onde é
+mostrada, se é só de leitura ou
+*shared by an administrator*, e se o seu servidor está *connected*, *reconnecting*,
+*unreachable* ou *degraded* — e define a versão mais antiga do SMB com que se
+pode chegar a uma partilha; a alteração espera por *Apply*, que pede uma conta
+autorizada a fazê-la. Todas as ligações são cifradas, seja qual for a versão
+escolhida. Ligue uma partilha com `mount` e
+desligue-a com `unmount`; este computador ainda não oferece nada a
+outras máquinas.
+
 **Files** define como funciona o gestor de ficheiros: onde se abre uma
 janela nova e como mostra e ordena o que lista, se mostra a coluna de locais e
 a barra de ferramentas, se as pastas ficam no topo, que extensões de nomes e

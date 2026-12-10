@@ -155,6 +155,17 @@ What differs from a removable volume follows from other writers changing it:
 - **Identity.** Derived by the kernel from the server's attested application
   identity, the principal and the offer's key; the mount listing reports the
   volume's owner and its class (`VolumeClass::Network`).
+- **Name.** The catalog name the attach chose, exactly, or with none the
+  first free one the naming policy gives the label the server offered — a
+  share's own name — else the source, else `network_<fingerprint>`
+  ([block devices](../drivers/block.md)). A name refused, or a target, is
+  answered as such and leaves the offer to be attached again.
+- **Abandoned offers.** An offer is for the program that asked the server
+  for it, and the kernel admits that process's attach alone; when that
+  program ends first, the server abandons the offer
+  (`fsserve_ctl(Abandon)`). The kernel retires it at once if nothing holds
+  it, or as an attach holding it lets go without taking it; an offer
+  attached already stays.
 - **Owner detach.** Its owner detaches it without `CAP_FS_MOUNT`. A volume
   whose server withdraws it or dies leaves the namespace at once, unless the
   server held writes it had not published; that one stays `UnavailableLost`
@@ -168,7 +179,7 @@ What differs from a removable volume follows from other writers changing it:
 |------|----------------------------|---------|
 | 4300 | `fs.network.offered`       | a server offered a volume to a principal |
 | 4301 | `fs.network.attached`      | its principal attached it (`cause`: the presentation) |
-| 4302 | `fs.network.attach_refused` | an attach was refused (`cause`) |
+| 4302 | `fs.network.attach_refused` | an attach was refused (`cause`: `presentation_refused`, `name_reserved`, `name_in_use`, `target_refused`, …) |
 | 4303 | `fs.network.detached`      | detached (`cause`: `clean`, `forced`, or `forced_unflushed` when a flush was given up) |
 | 4304 | `fs.network.detach_refused` | a detach was refused (`cause`) |
-| 4305 | `fs.network.retired`       | its server withdrew it or was lost (`cause`, `outcome`) |
+| 4305 | `fs.network.retired`       | its server withdrew or abandoned it, or was lost (`cause`, `outcome`) |

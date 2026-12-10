@@ -102,10 +102,9 @@ use crate::Errno;
 /// the seat and the taskbar icon the summary drives. Like the window and
 /// notification rendezvous it is **seat-scoped**
 /// ([`crate::ipc::is_reserved_endpoint`],
-/// [`crate::ipc::is_seat_scoped_endpoint`]): the kernel authorises its bind
-/// either by `CAP_IPC_BIND_PRIVILEGED` or by the caller's kernel-attested
-/// **live seat lease**, so the session that owns the seat is the only
-/// unprivileged caller that can serve it. The bind itself is
+/// [`crate::ipc::is_seat_scoped_endpoint`]): the kernel binds it only under
+/// the caller's kernel-attested **live seat lease**, so the session that owns
+/// the seat is the only caller that can serve it. The bind itself is
 /// unrestricted-sender (any process may call in without a per-endpoint
 /// grant); the Switchboard instance that published a summary is instead
 /// attested per request from the kernel-provided caller identity

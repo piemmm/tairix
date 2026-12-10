@@ -752,23 +752,39 @@ fn a_returning_volume_is_watched_through_a_fresh_table() {
     table.file_member_remove(file);
 }
 
+/// A table the heap cannot hold is refused for memory, not mistaken for one
+/// another volume feeds, and leaves nothing claimed.
+#[test]
+fn a_claim_the_heap_cannot_hold_is_refused_for_memory() {
+    let registry = registry();
+    let pressure = unpressured();
+    crate::test_alloc::refuse_allocations_on_current_thread(true);
+    let refused = registry.claim([0xE5; 16], NameMatching::Exact, pressure);
+    crate::test_alloc::refuse_allocations_on_current_thread(false);
+    assert_eq!(refused.err(), Some(ClaimRefused::OutOfMemory));
+    assert!(registry
+        .claim([0xE5; 16], NameMatching::Exact, unpressured())
+        .is_ok());
+}
+
 #[test]
 fn a_second_volume_with_the_same_id_gets_no_table() {
     let registry = registry();
     let first = registry
         .claim([0xE4; 16], NameMatching::Exact, unpressured())
         .expect("claims");
-    assert!(
+    assert_eq!(
         registry
             .claim([0xE4; 16], NameMatching::Exact, unpressured())
-            .is_none(),
+            .err(),
+        Some(ClaimRefused::Fed),
         "a duplicate must not report into the first volume's watchers"
     );
     assert!(published(registry, [0xE4; 16]).is_some_and(|t| Arc::ptr_eq(&t, first.table())));
     drop(first);
     assert!(registry
         .claim([0xE4; 16], NameMatching::Exact, unpressured())
-        .is_some());
+        .is_ok());
 }
 
 #[test]

@@ -381,17 +381,16 @@ pub const SETTINGSD_CEILING: &[CapabilityId] = &[
 ];
 
 /// The `thermald` cooling service account's grant ceiling: switch the CPU
-/// fan's header line, read the hardware tree and the sensors it holds, follow
-/// the machine configuration, serve its reserved status endpoint, and emit its
-/// records — nothing more.
+/// fan's header line, read the hardware tree and the sensors it holds, serve
+/// its reserved status endpoint, and emit its records — nothing more.
 ///
 /// It is the only holder of `CAP_GPIO`, so the fan is the one load a
-/// compromise of it reaches. No spawn authority, no network, and no write
-/// authority over the configuration it follows.
+/// compromise of it reaches. No spawn authority, no network, and no
+/// filesystem access: the configuration it follows is read through the
+/// ungated configuration query.
 pub const THERMALD_CEILING: &[CapabilityId] = &[
     CapabilityId::GPIO,
     CapabilityId::SYSINFO_HW,
-    CapabilityId::FS_ACCESS,
     CapabilityId::IPC_BIND_PRIVILEGED,
     CapabilityId::LOG_EMIT,
 ];
@@ -404,7 +403,8 @@ pub const THERMALD_CEILING: &[CapabilityId] = &[
 /// The endpoint is bound requiring `CAP_NET` of a caller, which the service
 /// holds and never needs to check. It holds no filesystem access of its own:
 /// it reaches a share's files only over the network, as its caller's
-/// account, and the volume it offers is attached by the caller.
+/// account, the volume it offers is attached by the caller, and the machine's
+/// SMB floor is read through the ungated configuration query.
 pub const SMBFS_CEILING: &[CapabilityId] = &[
     CapabilityId::NET,
     CapabilityId::FS_SERVE,
@@ -627,8 +627,11 @@ mod tests {
         assert_eq!(DISCOVERYD_CEILING.len(), 5);
         assert_eq!(SOUNDD_CEILING.len(), 5);
         assert_eq!(SETTINGSD_CEILING.len(), 3);
-        assert_eq!(THERMALD_CEILING.len(), 5);
+        assert_eq!(THERMALD_CEILING.len(), 4);
         assert_eq!(SMBFS_CEILING.len(), 5);
+        // The cooling service reads the configuration through the ungated
+        // query, so it opens no file at all.
+        assert!(!capability_set(THERMALD_CEILING).contains(CapabilityId::FS_ACCESS));
         // The network-share service offers volumes its callers attach: it
         // reads no file of its own and mounts nothing itself.
         let smbfs = capability_set(SMBFS_CEILING);

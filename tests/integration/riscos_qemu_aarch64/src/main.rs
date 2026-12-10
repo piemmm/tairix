@@ -9,7 +9,7 @@
 
 #[cfg(itest_aarch64)]
 mod kernel {
-    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicUsize, Ordering};
 
     use tairix_appload::events::APP_LOADED;
     use tairix_itest_boot_chassis::{Level, Stream, Verdict, Witness};
@@ -36,8 +36,6 @@ mod kernel {
 
     /// The bridge launched, its launch placed, and its windows shown.
     struct ScreenWitness {
-        /// The bridge's bundle was loaded.
-        launched: AtomicBool,
         /// The windows to be shown before the screen's; zero until placed.
         before_screen: AtomicUsize,
         /// Armed by the launch: the bridge's windows.
@@ -48,7 +46,6 @@ mod kernel {
         /// Nothing seen yet.
         const fn new() -> Self {
             Self {
-                launched: AtomicBool::new(false),
                 before_screen: AtomicUsize::new(0),
                 windows: ShownWindows::new(),
             }
@@ -63,7 +60,6 @@ mod kernel {
                     BRIDGE_APP_NAME,
                 )
             }) {
-                self.launched.store(true, Ordering::Release);
                 self.windows.arm();
             }
         }
@@ -98,9 +94,7 @@ mod kernel {
         fn observe(&self, event: &Event<'_>, stream: Stream) -> Verdict<Step> {
             match stream {
                 Stream::Audit if event.id == APP_LOADED => self.note_bundle_loaded(event),
-                Stream::Log if self.launched.load(Ordering::Acquire) => {
-                    return self.note_log(event)
-                }
+                Stream::Log if self.windows.armed() => return self.note_log(event),
                 Stream::Audit | Stream::Log => {}
             }
             Verdict::Pending

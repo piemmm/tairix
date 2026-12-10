@@ -73,10 +73,9 @@ use crate::Errno;
 
 /// Reserved well-known call-endpoint id of the audio service (`"AU"`
 /// hex-spelled prefix, the convention every service rendezvous follows).
-/// Binding it requires `CAP_IPC_BIND_PRIVILEGED`
-/// ([`crate::ipc::is_reserved_endpoint`]): a squatter claiming the rendezvous
-/// first would receive every program's samples and learn their shared-memory
-/// grants.
+/// Reserved to the audio service's account ([`crate::ipc::reserved_owner`]):
+/// a squatter claiming the rendezvous first would receive every program's
+/// samples and learn their shared-memory grants.
 pub const AUDIO_ENDPOINT: u64 = 0x4155_1001;
 
 /// Magic number identifying an audio-service request (`"AUD1"`).

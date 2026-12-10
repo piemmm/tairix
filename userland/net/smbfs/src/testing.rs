@@ -15,7 +15,7 @@ use tairix_abi::driver::filesystem::AllocationClass;
 use tairix_abi::fsserve::{encode_request, Request, Span, FSSERVE_REQUEST_MAX, FSSERVE_WINDOW_LEN};
 use tairix_abi::net::{SocketAddr, SocketId, SocketStreamEvent, StreamCloseReason};
 use tairix_abi::net_ipc::{ip_from_parts, NetAddrFamily, IF_NAME_LEN};
-use tairix_abi::netattach::{NetworkOffer, OfferId};
+use tairix_abi::netattach::{NetworkOffer, OfferId, Standing};
 use tairix_abi::netshare_ipc::{
     Connect, Credentials, DialectFloor, Endpoint, NetshareError, NetshareReply, NetshareRequest,
     Pin, NETSHARE_MAX_REQUEST, SMB_PORT,
@@ -33,8 +33,9 @@ use tairix_smb::negotiate::Dialect;
 use tairix_smb::peer::{Peer, PeerConfig, Share};
 
 use crate::front::{Caching, Caller, Front};
-use crate::host::{Arming, ConnId, Host};
+use crate::host::{Abandon, Arming, ConnId, FloorAsk, Host};
 use crate::worker::Worker;
+use tairix_procinfo::ConfigReading;
 
 /// Where the scripted server answers.
 pub const NAS: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
@@ -57,12 +58,31 @@ pub fn session(byte: u8) -> ProcId {
     ProcId::from_raw([byte; 16])
 }
 
-/// [`ALICE`] in session 1.
+/// The program `byte` names: never a session's anchor.
+#[must_use]
+pub fn program(byte: u8) -> ProcId {
+    let mut raw = [byte; 16];
+    raw[0] = 0xA0;
+    ProcId::from_raw(raw)
+}
+
+/// [`ALICE`] in session 1, asking from program 1.
 #[must_use]
 pub fn alice() -> Caller {
     Caller {
         uid: ALICE,
         session: Some(session(1)),
+        process: program(1),
+    }
+}
+
+/// [`BOB`] in session 2, asking from program 2.
+#[must_use]
+pub fn bob() -> Caller {
+    Caller {
+        uid: BOB,
+        session: Some(session(2)),
+        process: program(2),
     }
 }
 
@@ -173,7 +193,11 @@ pub struct Offered {
     pub answers: Vec<(u64, Vec<u8>)>,
     /// How often the server said it was working.
     pub alive: usize,
-    /// Whether it was withdrawn, its endpoint taken down.
+    /// Each standing the server reported, in order.
+    pub standings: Vec<Standing>,
+    /// Whether its principal attached it.
+    pub attached: bool,
+    /// Whether it was withdrawn or abandoned, its endpoint taken down.
     pub gone: bool,
 }
 
@@ -192,14 +216,19 @@ pub struct World {
     pub replies: Vec<(u64, Vec<u8>)>,
     /// Every lookup asked, with the connection it is for.
     pub asked: Vec<(ConnId, String)>,
-    /// Every offer made: its id, its principal and its source.
-    pub offers: Vec<(OfferId, u32, String)>,
+    /// Every offer made: its id, its principal, the program it is for, and
+    /// its source.
+    pub offers: Vec<(OfferId, u32, ProcId, String)>,
     /// Every offer withdrawn.
     pub withdrawn: Vec<OfferId>,
+    /// Every offer abandoned.
+    pub abandoned: Vec<OfferId>,
     /// Every anchor watched.
     pub watched: Vec<ProcId>,
     /// Every anchor no longer watched.
     pub unwatched: Vec<ProcId>,
+    /// The anchors watched now.
+    pub watching: Vec<ProcId>,
     /// Anchors already gone, which a watch is refused for.
     pub ended: Vec<ProcId>,
     /// Per closed socket, whether its server had authenticated a session.
@@ -208,6 +237,15 @@ pub struct World {
     pub hands: VecDeque<Hand>,
     /// Every volume offered.
     pub volumes: Vec<Offered>,
+    /// The SMB floor the machine's configuration states.
+    pub floor: DialectFloor,
+    /// What a read of the configuration answers instead of it, if anything.
+    pub floor_unread: Option<ConfigReading>,
+    /// Whether a floor asked for is answered later, by the bench's
+    /// [`Bench::answer_floor`], rather than at once.
+    pub floor_deferred: bool,
+    /// How many times the front asked for the floor.
+    pub floor_asked: usize,
     /// Words of randomness drawn, each hashed into the next eight bytes, so
     /// no two keys drawn are alike as a byte counter's would be every 256.
     draws: u64,
@@ -218,10 +256,27 @@ impl World {
     /// A world with `config`'s server answering at [`NAS`].
     #[must_use]
     pub fn serving(config: PeerConfig) -> Self {
+        Self::serving_at(NAS, config)
+    }
+
+    /// A world with `config`'s server answering at `address`.
+    #[must_use]
+    pub fn serving_at(address: IpAddr, config: PeerConfig) -> Self {
         Self {
-            servers: vec![(NAS, config)],
+            servers: vec![(address, config)],
             ..Self::default()
         }
+    }
+
+    /// What a read of the configuration answers now.
+    #[must_use]
+    pub fn floor_now(&self) -> ConfigReading {
+        self.floor_unread.clone().unwrap_or_else(|| {
+            ConfigReading::Read(tairix_sysconfig::SystemConfig {
+                smb_dialect_floor: self.floor,
+                ..tairix_sysconfig::SystemConfig::default()
+            })
+        })
     }
 
     /// How many sockets the front opened.
@@ -472,14 +527,20 @@ impl Host for World {
     fn offer(&mut self, offer: &NetworkOffer<'_>) -> Result<OfferId, Errno> {
         self.changes += 1;
         let id = OfferId::new(100 + self.offers.len() as u64).expect("not zero");
-        self.offers
-            .push((id, offer.for_uid, String::from(offer.source)));
+        self.offers.push((
+            id,
+            offer.for_uid,
+            offer.for_process,
+            String::from(offer.source),
+        ));
         self.volumes.push(Offered {
             offer: id,
             waiting: VecDeque::new(),
             window: vec![0; FSSERVE_WINDOW_LEN],
             answers: Vec::new(),
             alive: 0,
+            standings: Vec::new(),
+            attached: false,
             gone: false,
         });
         Ok(id)
@@ -493,18 +554,34 @@ impl Host for World {
         }
     }
 
+    fn abandon(&mut self, offer: OfferId) -> Abandon {
+        self.changes += 1;
+        let Some(volume) = self.volume(offer).filter(|volume| !volume.gone) else {
+            return Abandon::Gone;
+        };
+        if volume.attached {
+            return Abandon::Kept;
+        }
+        volume.gone = true;
+        self.abandoned.push(offer);
+        Abandon::Gone
+    }
+
     fn watch(&mut self, anchor: ProcId) -> Result<(), Errno> {
         self.changes += 1;
         if self.ended.contains(&anchor) {
             return Err(Errno::NotFound);
         }
+        assert!(!self.watching.contains(&anchor), "{anchor:?} watched twice");
         self.watched.push(anchor);
+        self.watching.push(anchor);
         Ok(())
     }
 
     fn unwatch(&mut self, anchor: ProcId) {
         self.changes += 1;
         self.unwatched.push(anchor);
+        self.watching.retain(|watched| *watched != anchor);
     }
 
     fn served_take(
@@ -536,9 +613,25 @@ impl Host for World {
             .and_then(|volume| volume.window.get_mut(span.range()))
     }
 
+    fn report(&mut self, offer: OfferId, standing: Standing) {
+        self.changes += 1;
+        if let Some(volume) = self.volume(offer) {
+            volume.standings.push(standing);
+        }
+    }
+
     fn alive(&mut self, offer: OfferId) {
         if let Some(volume) = self.volume(offer) {
             volume.alive += 1;
+        }
+    }
+
+    fn read_floor(&mut self) -> FloorAsk {
+        self.floor_asked += 1;
+        if self.floor_deferred {
+            FloorAsk::Asked
+        } else {
+            FloorAsk::Read(self.floor_now())
         }
     }
 }
@@ -634,6 +727,22 @@ impl Bench {
     /// The world.
     pub fn world(&mut self) -> &mut World {
         self.front.host_mut()
+    }
+
+    /// The configuration moves to state `floor`, as the settings service's
+    /// notice says, and everything it causes is carried.
+    pub fn move_floor(&mut self, floor: DialectFloor) {
+        self.world().floor = floor;
+        self.front.configuration_moved(self.now);
+        self.run();
+    }
+
+    /// Answer the floor read the front asked for with what the world states
+    /// now, and carry everything it causes.
+    pub fn answer_floor(&mut self) {
+        let floor = self.world().floor_now();
+        self.front.floor_read(self.now, floor);
+        self.run();
     }
 
     /// Make the call `bytes` hold as `caller`, carry everything it causes

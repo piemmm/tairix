@@ -15539,15 +15539,11 @@ mod program {
             &mut self,
             sink: &mut dyn FnMut(&tairix_abi::sysinfo::MountRecord),
         ) -> Result<(), Errno> {
-            use tairix_procinfo::{CallError, ListError};
             tairix_procinfo::for_each_mount(&IpcTransport, |record| {
                 sink(record);
                 Ok(tairix_procinfo::WalkStep::Continue)
             })
-            .map_err(|err| match err {
-                ListError::Call(CallError::PermissionDenied) => Errno::PermissionDenied,
-                ListError::Call(CallError::Service(errno)) | ListError::Sink(errno) => errno,
-            })
+            .map_err(tairix_procinfo::ListError::errno)
         }
 
         fn replay(

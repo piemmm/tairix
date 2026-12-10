@@ -4,18 +4,20 @@
 //! The server offers ([`NetworkOffer`], `fsserve_offer`): the kernel mints the
 //! volume's endpoint and window as it does for a local volume a driver serves,
 //! so the kernel is the endpoint's only caller, and names the offer
-//! ([`OfferId`]). The principal the offer names attaches it
-//! ([`NetworkAttach`], `fsserve_attach`), choosing its name, its
+//! ([`OfferId`]). The process the offer names, of the principal it names,
+//! attaches it ([`NetworkAttach`], `fsserve_attach`), choosing its name, its
 //! [`Presentation`] and where it goes, so every authority decision is made
 //! against the real caller. The owner retires it by detaching, the server by
-//! withdrawing it ([`FsserveCtl::Withdraw`]).
+//! withdrawing it ([`FsserveCtl::Withdraw`]), or by abandoning it once the
+//! process that was to attach it has ended ([`FsserveCtl::Abandon`]).
 
 use core::num::NonZeroU64;
 
 use crate::fs::{FS_NAME_MAX, FS_PERMISSION_BITS};
 use crate::fsserve::{Lanes, ServeFrame, ServeGrant, ServeOffer, FSSERVE_VERSION, SERVE_FRAME_LEN};
 use crate::le::{exact_len, put_u16, put_u32, put_u64, read_u16, read_u32, read_u64};
-use crate::sysinfo::{MOUNT_SOURCE_MAX, MOUNT_TARGET_MAX};
+use crate::origin::{ProcId, PROC_ID_LEN};
+use crate::sysinfo::{MountAvailability, MOUNT_TARGET_MAX};
 use crate::volume::{is_binding_path, validate_volume_name, VOLUME_ID_LEN, VOLUME_NAME_MAX};
 use crate::Errno;
 
@@ -46,11 +48,21 @@ impl OfferId {
 /// kernel derives the volume's identity.
 pub const OFFER_KEY_LEN: usize = 16;
 
-/// The part of an encoded [`NetworkOffer`] ahead of its source.
-const OFFER_FIXED_LEN: usize = SERVE_FRAME_LEN + 12 + OFFER_KEY_LEN;
+/// The longest label an offer carries, in bytes. A server cuts a longer one
+/// at a character.
+pub const OFFER_LABEL_MAX: usize = 64;
 
-/// The largest [`NetworkOffer`]: a source at [`MOUNT_SOURCE_MAX`].
-pub const NETWORK_OFFER_MAX: usize = OFFER_FIXED_LEN + MOUNT_SOURCE_MAX;
+/// The longest source an offer names, in bytes: past the longest any
+/// protocol here spells one in. The mount table shows the start of a longer
+/// one than it holds, and says it is cut.
+pub const OFFER_SOURCE_MAX: usize = 1024;
+
+/// The part of an encoded [`NetworkOffer`] ahead of its source.
+const OFFER_FIXED_LEN: usize = SERVE_FRAME_LEN + 12 + OFFER_KEY_LEN + PROC_ID_LEN;
+
+/// The largest [`NetworkOffer`]: a source at [`OFFER_SOURCE_MAX`] and a label
+/// at [`OFFER_LABEL_MAX`].
+pub const NETWORK_OFFER_MAX: usize = OFFER_FIXED_LEN + OFFER_SOURCE_MAX + OFFER_LABEL_MAX;
 
 /// What a network filesystem server offers: the volume, for one principal.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -61,41 +73,57 @@ pub struct NetworkOffer<'a> {
     pub serve: ServeOffer,
     /// The only principal that may attach it.
     pub for_uid: u32,
+    /// The only process of it that may: the one that asked for the volume.
+    pub for_process: ProcId,
     /// The server's name for the volume: the kernel derives its identity from
     /// it, the principal and the server's attested application identity.
     pub key: [u8; OFFER_KEY_LEN],
     /// How its calls are spread.
     pub lanes: Lanes,
-    /// What the mount table shows as its source, `//host/share`.
+    /// What the mount table shows as its source, `//host/share`; at most
+    /// [`OFFER_SOURCE_MAX`] bytes.
     pub source: &'a str,
+    /// What the volume calls itself — a share's name — which the kernel names
+    /// it from when its attacher chooses no name; empty for nothing.
+    pub label: &'a str,
 }
 
 impl<'a> NetworkOffer<'a> {
     /// Encode the offer into `out`, returning its length: the [`ServeFrame`],
-    /// the uid (4), the lane count (1) and a pad (1), the source's length (1)
-    /// and a pad (1), the lane span (4), the key, then the source.
+    /// the uid (4), the lane count (1), the source's length (2) and the
+    /// label's (1), the lane span (4), the key, the process (16), then the
+    /// source and the label.
     ///
     /// # Errors
     ///
-    /// [`Errno::OutOfRange`] for a local format or a source out of shape;
-    /// [`Errno::BufferTooSmall`] when `out` cannot hold it.
+    /// [`Errno::OutOfRange`] for a local format, the kernel's process, or a
+    /// source or label out of shape; [`Errno::BufferTooSmall`] when `out`
+    /// cannot hold it.
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, Errno> {
-        check_offer(&self.serve, self.source)?;
+        check_offer(&self.serve, self.source, self.label)?;
+        if self.for_process.is_kernel() {
+            return Err(Errno::OutOfRange);
+        }
         let narrow = |_| Errno::OutOfRange;
         let count = u8::try_from(self.lanes.count()).map_err(narrow)?;
         let span = u32::try_from(self.lanes.span()).map_err(narrow)?;
-        let source_len = u8::try_from(self.source.len()).map_err(narrow)?;
-        let len = OFFER_FIXED_LEN + self.source.len();
+        let source_len = u16::try_from(self.source.len()).map_err(narrow)?;
+        let label_len = u8::try_from(self.label.len()).map_err(narrow)?;
+        let label_at = OFFER_FIXED_LEN + self.source.len();
+        let len = label_at + self.label.len();
         let out = out.get_mut(..len).ok_or(Errno::BufferTooSmall)?;
         out.fill(0);
         out[..SERVE_FRAME_LEN].copy_from_slice(&ServeFrame::Serve(self.serve).encode());
         let at = SERVE_FRAME_LEN;
         put_u32(out, at, self.for_uid);
         out[at + 4] = count;
-        out[at + 6] = source_len;
+        put_u16(out, at + 5, source_len);
+        out[at + 7] = label_len;
         put_u32(out, at + 8, span);
-        out[at + 12..OFFER_FIXED_LEN].copy_from_slice(&self.key);
-        out[OFFER_FIXED_LEN..].copy_from_slice(self.source.as_bytes());
+        out[at + 12..at + 12 + OFFER_KEY_LEN].copy_from_slice(&self.key);
+        out[at + 12 + OFFER_KEY_LEN..OFFER_FIXED_LEN].copy_from_slice(self.for_process.as_bytes());
+        out[OFFER_FIXED_LEN..label_at].copy_from_slice(self.source.as_bytes());
+        out[label_at..].copy_from_slice(self.label.as_bytes());
         Ok(len)
     }
 
@@ -106,9 +134,9 @@ impl<'a> NetworkOffer<'a> {
     ///
     /// The [`ServeFrame`]'s refusals, a refusal frame being
     /// [`Errno::OutOfRange`]; [`Errno::OutOfRange`] for a local format,
-    /// lanes out of bounds, a nonzero pad, or a source out of shape;
-    /// [`Errno::LengthOutOfRange`] for a frame that does not end where its
-    /// source does.
+    /// lanes out of bounds, the kernel's process, or a source or label out of
+    /// shape; [`Errno::LengthOutOfRange`] for a frame that does not end where
+    /// its label does.
     pub fn decode(bytes: &'a [u8]) -> Result<Self, Errno> {
         if bytes.len() < OFFER_FIXED_LEN || bytes.len() > NETWORK_OFFER_MAX {
             return Err(Errno::LengthOutOfRange);
@@ -117,36 +145,42 @@ impl<'a> NetworkOffer<'a> {
             return Err(Errno::OutOfRange);
         };
         let at = SERVE_FRAME_LEN;
-        if bytes[at + 5] != 0 || bytes[at + 7] != 0 {
-            return Err(Errno::OutOfRange);
-        }
         let lanes = Lanes::new(usize::from(bytes[at + 4]), read_u32(bytes, at + 8) as usize)?;
-        let source_len = usize::from(bytes[at + 6]);
-        if bytes.len() != OFFER_FIXED_LEN + source_len {
+        let label_at = OFFER_FIXED_LEN + usize::from(read_u16(bytes, at + 5));
+        if bytes.len() != label_at + usize::from(bytes[at + 7]) {
             return Err(Errno::LengthOutOfRange);
         }
-        let source =
-            core::str::from_utf8(&bytes[OFFER_FIXED_LEN..]).map_err(|_| Errno::OutOfRange)?;
-        check_offer(&serve, source)?;
+        let text = |part| core::str::from_utf8(part).map_err(|_| Errno::OutOfRange);
+        let source = text(&bytes[OFFER_FIXED_LEN..label_at])?;
+        let label = text(&bytes[label_at..])?;
+        check_offer(&serve, source, label)?;
         let mut key = [0; OFFER_KEY_LEN];
-        key.copy_from_slice(&bytes[at + 12..OFFER_FIXED_LEN]);
+        key.copy_from_slice(&bytes[at + 12..at + 12 + OFFER_KEY_LEN]);
+        let for_process = ProcId::from_bytes(&bytes[at + 12 + OFFER_KEY_LEN..OFFER_FIXED_LEN])?;
+        if for_process.is_kernel() {
+            return Err(Errno::OutOfRange);
+        }
         Ok(Self {
             serve,
             for_uid: read_u32(bytes, at),
+            for_process,
             key,
             lanes,
             source,
+            label,
         })
     }
 }
 
-/// Whether `serve` is over a network protocol and `source` is text the mount
-/// table can show.
-fn check_offer(serve: &ServeOffer, source: &str) -> Result<(), Errno> {
+/// Whether `serve` is over a network protocol, and `source` and `label` are
+/// text the mount table and the catalog-naming policy can take.
+fn check_offer(serve: &ServeOffer, source: &str, label: &str) -> Result<(), Errno> {
     if serve.format.family().is_some()
         || source.is_empty()
-        || source.len() > MOUNT_SOURCE_MAX
+        || source.len() > OFFER_SOURCE_MAX
         || source.chars().any(char::is_control)
+        || label.len() > OFFER_LABEL_MAX
+        || label.chars().any(char::is_control)
     {
         return Err(Errno::OutOfRange);
     }
@@ -195,17 +229,35 @@ impl OfferGrant {
 }
 
 /// What a server asks of an offer it made.
-#[repr(u32)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum FsserveCtl {
     /// It is working on the calls it holds: the kernel keeps waiting on them.
-    Alive = 1,
+    Alive,
     /// Retire the offer, and its attachment if it has one, once the server
     /// has written back everything it held.
-    Withdraw = 2,
+    Withdraw,
+    /// Retire the offer only if nobody has attached it: what a server asks
+    /// once the program the offer is for has ended. Refused [`Errno::Busy`]
+    /// for an offer attached or lost, or held by an attach — which retires it
+    /// as it lets go, unless it took it.
+    Abandon,
+    /// How its connection stands now, for the mount table to show.
+    Standing(Standing),
 }
 
 impl FsserveCtl {
+    /// The code the operation travels as: 1 to 3, then from 4 each
+    /// standing's [`code`](Standing::code) above that.
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        match self {
+            Self::Alive => 1,
+            Self::Withdraw => 2,
+            Self::Abandon => 3,
+            Self::Standing(standing) => STANDING_CODES + standing.code() as u32,
+        }
+    }
+
     /// The operation `raw` codes.
     ///
     /// # Errors
@@ -215,10 +267,86 @@ impl FsserveCtl {
         match raw {
             1 => Ok(Self::Alive),
             2 => Ok(Self::Withdraw),
-            _ => Err(Errno::OutOfRange),
+            3 => Ok(Self::Abandon),
+            _ => match standing_of(raw) {
+                Some(standing) => Ok(Self::Standing(standing)),
+                None => Err(Errno::OutOfRange),
+            },
         }
     }
 }
+
+/// Where the standings' codes begin among [`FsserveCtl`]'s.
+const STANDING_CODES: u32 = 4;
+
+/// The standing the operation code `raw` names, if it names one.
+const fn standing_of(raw: u32) -> Option<Standing> {
+    match raw.checked_sub(STANDING_CODES) {
+        Some(code) => Standing::from_code(code),
+        None => None,
+    }
+}
+
+/// How a network server says its volume's connection stands, for the mount
+/// table to show.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum Standing {
+    /// The connection dropped and is being made again: calls wait for it
+    /// within its grace window.
+    Reconnecting,
+    /// The grace window passed with the server out of reach: every call fails
+    /// at once while it is still sought.
+    Unreachable,
+    /// The server is reached again, and the volume serves.
+    Reconnected,
+}
+
+impl Standing {
+    /// Its code: zero for the reached standing a fresh volume holds.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Reconnected => 0,
+            Self::Reconnecting => 1,
+            Self::Unreachable => 2,
+        }
+    }
+
+    /// The standing `code` names, if any.
+    #[must_use]
+    pub const fn from_code(code: u32) -> Option<Self> {
+        match code {
+            0 => Some(Self::Reconnected),
+            1 => Some(Self::Reconnecting),
+            2 => Some(Self::Unreachable),
+            _ => None,
+        }
+    }
+
+    /// The availability the mount table shows the volume at.
+    #[must_use]
+    pub const fn availability(self) -> MountAvailability {
+        match self {
+            Self::Reconnecting => MountAvailability::Recovering,
+            Self::Unreachable => MountAvailability::Unreachable,
+            Self::Reconnected => MountAvailability::Available,
+        }
+    }
+}
+
+/// The most offers one process may have waiting for it to attach: a fixed
+/// containment bound, so a server cannot hold the kernel's endpoints and
+/// windows without limit on behalf of a process that never attaches.
+pub const OFFERS_PER_PROCESS: usize = 8;
+
+/// The directory mode bits of [`Presentation::Private`].
+pub const PRIVATE_DIR_MODE: u16 = 0o700;
+/// The file mode bits of [`Presentation::Private`].
+pub const PRIVATE_FILE_MODE: u16 = 0o600;
+/// The directory mode bits of [`Presentation::Shared`].
+pub const SHARED_DIR_MODE: u16 = 0o770;
+/// The file mode bits of [`Presentation::Shared`].
+pub const SHARED_FILE_MODE: u16 = 0o660;
 
 /// How an attached network volume's nodes are presented: who owns them and
 /// with what mode. A node the server marks read-only loses its write bits in
@@ -226,10 +354,12 @@ impl FsserveCtl {
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum Presentation {
     /// Owned by the attaching principal and its primary group, directories
-    /// `rwx------` and files `rw-------`: reachable by no one else.
+    /// [`PRIVATE_DIR_MODE`] and files [`PRIVATE_FILE_MODE`]: reachable by no
+    /// one else.
     Private,
-    /// Owned by the system and the storage group, directories `rwxrwx---`
-    /// and files `rw-rw----`. Needs `CAP_FS_MOUNT`.
+    /// Owned by the system and the storage group, directories
+    /// [`SHARED_DIR_MODE`] and files [`SHARED_FILE_MODE`]. Needs
+    /// `CAP_FS_MOUNT`.
     Shared,
     /// As given. Needs `CAP_FS_MOUNT`.
     Explicit {
@@ -242,6 +372,16 @@ pub enum Presentation {
         /// A file's mode bits.
         file_mode: u16,
     },
+}
+
+impl Presentation {
+    /// Whether presenting a volume this way needs `CAP_FS_MOUNT`: every way
+    /// but the attaching principal's own private one, as the volume may then
+    /// be reached by others.
+    #[must_use]
+    pub const fn needs_mount_authority(&self) -> bool {
+        !matches!(self, Self::Private)
+    }
 }
 
 /// The head every attach frame opens with, ahead of its name, its target
@@ -474,9 +614,10 @@ fn check_presentation(presentation: Presentation) -> Result<(), Errno> {
 /// How a principal attaches a volume offered to it.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct NetworkAttach<'a> {
-    /// The name it is attached under in `/Storage`, which the kernel suffixes
-    /// until one is free.
-    pub name: &'a str,
+    /// The catalog name it must take in `/Storage`, or `None` for the first
+    /// free one the naming policy gives the offer's label, else its source,
+    /// else `network_<fingerprint>`; the reply names the one it took.
+    pub name: Option<&'a str>,
     /// How its nodes are presented.
     pub presentation: Presentation,
     /// Whether to attach it read-only, whatever the server allows.
@@ -505,7 +646,7 @@ impl<'a> NetworkAttach<'a> {
                 0
             },
             own: 0,
-            name: self.name,
+            name: self.name.unwrap_or(""),
             target: self.target,
             leaf: "",
         }
@@ -528,7 +669,7 @@ impl<'a> NetworkAttach<'a> {
             return Err(Errno::OutOfRange);
         }
         let attach = Self {
-            name: frame.name,
+            name: (!frame.name.is_empty()).then_some(frame.name),
             presentation: frame.presentation,
             read_only: frame.flags & ATTACH_FLAG_READ_ONLY != 0,
             target: frame.target,
@@ -539,7 +680,7 @@ impl<'a> NetworkAttach<'a> {
 
     /// Whether its name, modes and target are each in shape.
     fn check(&self) -> Result<(), Errno> {
-        check_attach_fields(Some(self.name), self.presentation, self.target)
+        check_attach_fields(self.name, self.presentation, self.target)
     }
 }
 
@@ -630,6 +771,176 @@ impl AttachReply {
         volume_id.copy_from_slice(&bytes[..VOLUME_ID_LEN]);
         let text = core::str::from_utf8(&name[..name_len]).map_err(|_| Errno::OutOfRange)?;
         Self::new(volume_id, text, flags & ATTACH_REPLY_FLAG_READ_ONLY != 0)
+    }
+}
+
+/// Wire length of what an attach answers: the outcome (1), a refusal of the
+/// attach's own kind (1), a pad (2), the errno a name or target was refused
+/// with (4), and the [`AttachReply`], every field the outcome names no value
+/// for zero.
+pub const ATTACH_OUTCOME_LEN: usize = OUTCOME_HEAD_LEN + ATTACH_REPLY_LEN;
+
+/// The part of an outcome ahead of its volume.
+const OUTCOME_HEAD_LEN: usize = 8;
+
+/// The wire outcome of an attach that attached the volume. Every attach's
+/// outcomes, a network one's and an image one's, share this one code space.
+pub const ATTACH_OUTCOME_ATTACHED: u8 = 1;
+/// The wire outcome of an image attach whose principal had the volume
+/// attached already, an image attach's own.
+pub const IMAGE_ATTACH_OUTCOME_ALREADY_ATTACHED: u8 = 2;
+/// The wire outcome of an image the kernel will not attach, an image
+/// attach's own.
+pub const IMAGE_ATTACH_OUTCOME_REFUSED: u8 = 3;
+/// The wire outcome of an attach whose target would not take the volume.
+pub const ATTACH_OUTCOME_TARGET_REFUSED: u8 = 4;
+/// The wire outcome of an attach whose name would not be given the volume.
+pub const ATTACH_OUTCOME_NAME_REFUSED: u8 = 5;
+
+/// Where an outcome's errno is on the wire.
+const OUTCOME_ERRNO: core::ops::Range<usize> = 4..8;
+
+/// What an attach's outcome carries beside its code, in the layout both
+/// attaches answer in.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Carried {
+    /// The volume.
+    Volume(AttachReply),
+    /// A refusal of the attach's own kind, by its code.
+    Refusal(u8),
+    /// The errno a name or a target was refused with.
+    Errno(Errno),
+}
+
+impl Carried {
+    /// The answer of `outcome` carrying this.
+    pub(crate) fn encode(self, outcome: u8) -> [u8; ATTACH_OUTCOME_LEN] {
+        let mut out = [0; ATTACH_OUTCOME_LEN];
+        out[0] = outcome;
+        match self {
+            Self::Volume(reply) => out[OUTCOME_HEAD_LEN..].copy_from_slice(&reply.encode()),
+            Self::Refusal(why) => out[1] = why,
+            Self::Errno(errno) => out[OUTCOME_ERRNO].copy_from_slice(&errno.as_i32().to_le_bytes()),
+        }
+        out
+    }
+}
+
+/// An answer in the layout both attaches answer in, its pad checked, read for
+/// what its code says it carries: every other field must be zero.
+pub(crate) struct OutcomeFrame<'a>(&'a [u8]);
+
+impl<'a> OutcomeFrame<'a> {
+    /// The answer `bytes`.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::LengthOutOfRange`] for any length but
+    /// [`ATTACH_OUTCOME_LEN`]; [`Errno::OutOfRange`] for a nonzero pad.
+    pub(crate) fn read(bytes: &'a [u8]) -> Result<Self, Errno> {
+        exact_len(bytes, ATTACH_OUTCOME_LEN).map_err(|_| Errno::LengthOutOfRange)?;
+        if bytes[2..OUTCOME_ERRNO.start] != [0, 0] {
+            return Err(Errno::OutOfRange);
+        }
+        Ok(Self(bytes))
+    }
+
+    /// Its outcome code.
+    pub(crate) const fn code(&self) -> u8 {
+        self.0[0]
+    }
+
+    /// The volume it carries.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::OutOfRange`] for a refusal or an errno beside it, and the
+    /// [`AttachReply`]'s own refusals.
+    pub(crate) fn volume(&self) -> Result<AttachReply, Errno> {
+        self.only(true, false, false)?;
+        AttachReply::decode(&self.0[OUTCOME_HEAD_LEN..])
+    }
+
+    /// The refusal of the attach's own kind it carries.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::OutOfRange`] for an errno or a volume beside it.
+    pub(crate) fn refusal(&self) -> Result<u8, Errno> {
+        self.only(false, true, false)?;
+        Ok(self.0[1])
+    }
+
+    /// The errno it carries.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::OutOfRange`] for a refusal or a volume beside it, or an
+    /// unknown errno.
+    pub(crate) fn errno(&self) -> Result<Errno, Errno> {
+        self.only(false, false, true)?;
+        let mut raw = [0; 4];
+        raw.copy_from_slice(&self.0[OUTCOME_ERRNO]);
+        Errno::from_i32(i32::from_le_bytes(raw)).ok_or(Errno::OutOfRange)
+    }
+
+    /// Refuse a value in a field the code carries none in.
+    fn only(&self, volume: bool, refusal: bool, errno: bool) -> Result<(), Errno> {
+        let zero = |part: &[u8]| part.iter().all(|&b| b == 0);
+        let stray = (!refusal && self.0[1] != 0)
+            || (!errno && !zero(&self.0[OUTCOME_ERRNO]))
+            || (!volume && !zero(&self.0[OUTCOME_HEAD_LEN..]));
+        if stray {
+            return Err(Errno::OutOfRange);
+        }
+        Ok(())
+    }
+}
+
+/// What the kernel answers a network attach. A refused one attached nothing,
+/// and its offer waits to be attached again.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum NetworkAttachReply {
+    /// The volume was attached.
+    Attached(AttachReply),
+    /// The directory the volume was also to be shown at would not take it,
+    /// for the reason the errno states.
+    TargetRefused(Errno),
+    /// The catalog name asked for the volume would not be given it —
+    /// [`Errno::OutOfRange`] for one the naming policy keeps,
+    /// [`Errno::AlreadyExists`] for one in use.
+    NameRefused(Errno),
+}
+
+impl NetworkAttachReply {
+    /// Encode the reply.
+    #[must_use]
+    pub fn encode(&self) -> [u8; ATTACH_OUTCOME_LEN] {
+        match *self {
+            Self::Attached(reply) => Carried::Volume(reply).encode(ATTACH_OUTCOME_ATTACHED),
+            Self::TargetRefused(errno) => {
+                Carried::Errno(errno).encode(ATTACH_OUTCOME_TARGET_REFUSED)
+            }
+            Self::NameRefused(errno) => Carried::Errno(errno).encode(ATTACH_OUTCOME_NAME_REFUSED),
+        }
+    }
+
+    /// Decode a reply.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::LengthOutOfRange`] for any length but
+    /// [`ATTACH_OUTCOME_LEN`]; [`Errno::OutOfRange`] for an outcome a network
+    /// attach never answers, a nonzero field its outcome carries nothing in,
+    /// an unknown errno, and the [`AttachReply`]'s own refusals.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Errno> {
+        let frame = OutcomeFrame::read(bytes)?;
+        match frame.code() {
+            ATTACH_OUTCOME_ATTACHED => frame.volume().map(Self::Attached),
+            ATTACH_OUTCOME_TARGET_REFUSED => frame.errno().map(Self::TargetRefused),
+            ATTACH_OUTCOME_NAME_REFUSED => frame.errno().map(Self::NameRefused),
+            _ => Err(Errno::OutOfRange),
+        }
     }
 }
 

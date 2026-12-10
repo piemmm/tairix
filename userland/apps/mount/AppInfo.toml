@@ -1,21 +1,24 @@
 # Signed-AppInfo manifest source for the `mount` command app
-# (plans/DISK-IMAGES.md DI6). Discovered by the build's app-bundle composer;
-# the capability list is the bundle's request, intersected with the launching
-# user's grants. CAP_CONSOLE_WRITE covers the inherited standard streams;
-# CAP_FS_ACCESS opens the disk image the user names, and the tool's own
-# Help/ documents, through the secured VFS — the image attach itself asks
-# the caller for exactly that. A private image mount needs nothing more,
-# and the mount table comes from the ungated sysinfo-v1 queries.
-# CAP_FS_MOUNT is the authority the kernel's volume_replay path asks of an
-# answer for a volume's held writes from anywhere but the seat, and
-# re-checks on every call. It gates nothing else this tool asks: its attach
-# is always private, and the kernel binds an image's target short of it,
-# under its owner's rules, whoever runs the tool.
+# (plans/DISK-IMAGES.md DI6, plans/SMB.md SMB10). Discovered by the build's
+# app-bundle composer; the capability list is the bundle's request,
+# intersected with the launching user's grants. CAP_CONSOLE_WRITE covers the
+# inherited standard streams; CAP_FS_ACCESS opens the disk image or the
+# credentials file the user names, and the tool's own Help/ documents,
+# through the secured VFS — the image attach itself asks the caller for
+# exactly that. CAP_NET is what the network-share service's endpoint admits
+# a caller by: a share's names cross the network. CAP_CONSOLE_READ reads a
+# share's password at the console, its echo turned off first. A private
+# mount needs nothing more, and the mount table comes from the ungated
+# sysinfo-v1 queries. CAP_FS_MOUNT is the authority the kernel's volume_replay path asks
+# of an answer for a volume's held writes from anywhere but the seat, and a
+# share's attach of a shared or explicit presentation; the kernel re-checks
+# it on every call. An image's target is bound short of it, under its
+# owner's rules, whoever runs the tool.
 id = "os.tairix.mount"
 name = "mount"
 title = "Mount"
 version = "0.1.0"
 kind = "command"
-capabilities = ["CAP_CONSOLE_WRITE", "CAP_FS_ACCESS", "CAP_FS_MOUNT"]
+capabilities = ["CAP_CONSOLE_WRITE", "CAP_CONSOLE_READ", "CAP_FS_ACCESS", "CAP_NET", "CAP_FS_MOUNT"]
 # This bundle's own 256x256 icon master in its Resources/ (plans/ICONS.md).
 library-icon = "mount.png"

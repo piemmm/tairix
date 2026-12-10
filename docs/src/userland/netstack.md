@@ -82,10 +82,12 @@ hardware identity — and state on `CAP_SYSINFO_GLOBAL`).
 So that no reader has to poll those queries to learn the network moved, the
 stack publishes the `Network` system notice (`docs/src/abi/notice.md`) as the
 process bound to `NETSTACK_ENDPOINT`. After each pass of its loop it renders
-the interface-state records it would answer and compares them with the ones
-it last published; only a difference — an interface appearing or going, a link
-moving, an address added, removed or changing state — counts a change and
-publishes the new count. A pass that changed nothing visible publishes
+the interface-state records it would answer, beside the servers each
+interface's leases name (`Stack::leased_servers`), and compares them with the
+ones it last published; only a difference — an interface appearing or going, a
+link moving, an address added, removed or changing state, or a lease naming
+other resolvers or time servers, as a renewal can with every address standing
+— counts a change and publishes the new count. A pass that changed nothing visible publishes
 nothing, and the comparison buffer is reused, so a quiet stack allocates
 nothing for it. A refused publish is logged (`NOTICE_UNAVAILABLE`, 16029) and
 retried with the next change. The count resumes one past the value already on

@@ -87,7 +87,8 @@ pub enum Category {
     Accessibility,
     /// Language, region and civil time.
     Language,
-    /// What this machine offers to others.
+    /// Network shares, the security they are reached with, and what this
+    /// machine offers others.
     Sharing,
     /// Accounts and groups.
     Users,
@@ -157,7 +158,8 @@ pub enum Pane {
     Accessibility,
     /// Language, region and time zone.
     Language,
-    /// File, screen and remote-access sharing.
+    /// The network shares connected, the oldest SMB version they are reached
+    /// with, and what this computer offers others.
     Sharing,
     /// Accounts, groups and their grants.
     Users,
@@ -705,6 +707,16 @@ const WALLPAPER_SETTINGS: &[&str] = &[
     Chooser::Wallpaper.label(),
 ];
 
+/// The Sharing pane's searchable settings: the floor it stages, then what its
+/// discovered plates draw.
+const SHARING_SETTINGS: &[&str] = &[
+    MachineSetting::SmbFloor.label(),
+    crate::sharing::SHARING_FACTS[0],
+    crate::sharing::SHARING_FACTS[1],
+    crate::sharing::SHARING_FACTS[2],
+    crate::sharing::SHARING_FACTS[3],
+];
+
 /// The Files pane's settings, as its rows label them.
 const FILES_SETTINGS: &[&str] = &[
     FilesSetting::Start.label(),
@@ -991,12 +1003,8 @@ pub const CATEGORIES: &[CategoryRow] = &[
             name: "sharing",
             title: "Sharing",
             icon: None,
-            backing: PaneBacking::None {
-                missing: "This system offers nothing to other machines: it runs no file server, \
-                          no remote-screen server, and no web server.",
-                needs: "A sharing service for each thing a machine may offer.",
-            },
-            settings: &[],
+            backing: PaneBacking::Composed(PaneContent::Form(Composition::Sharing)),
+            settings: SHARING_SETTINGS,
         }],
     },
     CategoryRow {

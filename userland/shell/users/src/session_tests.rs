@@ -11,6 +11,7 @@ use tairix_abi::users_admin::{
 };
 use tairix_abi::{CapabilityId, Errno};
 use tairix_users::{PasswordRecord, SESSION_BASELINE};
+use tairix_util::secret::{SecretRefusal, WipedBuf};
 
 use super::{run_session, AdminChannel, SaltSource, SessionConfig, ToolIo};
 
@@ -46,8 +47,11 @@ impl ToolIo for ScriptedIo {
         self.lines.pop()
     }
 
-    fn read_secret(&mut self, _prompt: &str) -> Option<Vec<u8>> {
-        self.secrets.pop()
+    fn read_secret(&mut self, _prompt: &str) -> Result<WipedBuf, SecretRefusal> {
+        self.secrets
+            .pop()
+            .map(WipedBuf::new)
+            .ok_or(SecretRefusal::Ended)
     }
 }
 

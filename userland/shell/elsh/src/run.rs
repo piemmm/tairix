@@ -73,12 +73,12 @@ mod program {
     };
     use tairix_procinfo::{
         cpu_info, for_each_audio_device, for_each_irq, for_each_net_bond_member,
-        for_each_net_interface, CallError, IpcTransport, ListError, ResolveInfoError, Transport,
-        WalkStep,
+        for_each_net_interface, IpcTransport, ListError, ResolveInfoError, Transport, WalkStep,
     };
     use tairix_resref::SelectorDomain;
     use tairix_rt::io::{write_stderr_line, Read, StdInfo, Stderr, Stdin, Stdout, Write};
     use tairix_util::quote::quote_subject;
+    use tairix_util::secret::SecretRefusal;
 
     /// The shell's output sink, backed by the inherited standard output (fd 1)
     /// and standard error (fd 2) through the shared `tairix_rt::io` layer — the
@@ -347,7 +347,7 @@ mod program {
                         names.push(String::from(if_name_str(&record.name)));
                         Ok(WalkStep::Continue)
                     })
-                    .map_err(walk_errno)?;
+                    .map_err(ListError::errno)?;
                     Ok(names)
                 }
                 SelectorDomain::Bond => {
@@ -364,7 +364,7 @@ mod program {
                         }
                         Ok(WalkStep::Continue)
                     })
-                    .map_err(walk_errno)?;
+                    .map_err(ListError::errno)?;
                     Ok(names)
                 }
                 SelectorDomain::IrqLine => {
@@ -376,7 +376,7 @@ mod program {
                         lines.push(record.line.to_string());
                         Ok(WalkStep::Continue)
                     })
-                    .map_err(walk_errno)?;
+                    .map_err(ListError::errno)?;
                     Ok(lines)
                 }
                 // The device list is ungated: which outputs and inputs exist
@@ -397,24 +397,10 @@ mod program {
                         }
                         Ok(WalkStep::Continue)
                     })
-                    .map_err(walk_errno)?;
+                    .map_err(ListError::errno)?;
                     Ok(names)
                 }
             }
-        }
-    }
-
-    /// Map a paged-walk failure onto the seam's [`Errno`], keeping the
-    /// service's own reason rather than flattening every cause into one code.
-    ///
-    /// The completion engine treats any error as "no candidates", so nothing
-    /// depends on which code this is today — which is exactly why it should be
-    /// the true one: a refusal reported as "not supported" would mislead the
-    /// next reader of this seam.
-    fn walk_errno(err: ListError) -> Errno {
-        match err {
-            ListError::Call(CallError::PermissionDenied) => Errno::PermissionDenied,
-            ListError::Call(CallError::Service(errno)) | ListError::Sink(errno) => errno,
         }
     }
 
@@ -1020,52 +1006,9 @@ mod program {
     /// rendezvous and fails closed before posting.
     struct RtElevator;
 
-    impl RtElevator {
-        /// Read one edited input line (without its terminator) from standard
-        /// input — the read line discipline's **buffer** half
-        /// ([`tairix_vt::line::LineEditor`]) over the shared standard-input
-        /// reader, exactly as the REPL reads a command line. A zero-length
-        /// read means the stream closed and fails closed, and a refusal
-        /// surfaces its own reason; a line longer than `buf` is refused,
-        /// never truncated.
-        fn read_line_raw(buf: &mut [u8]) -> Result<usize, Errno> {
-            let mut editor = tairix_vt::line::LineEditor::new();
-            let mut len = 0;
-            let mut byte = [0u8; 1];
-            loop {
-                match Stdin.read(&mut byte) {
-                    Ok(0) => return Err(Errno::NotFound),
-                    Ok(_) => {}
-                    Err(err) => return Err(err.as_errno()),
-                }
-                match editor.push(buf, &mut len, byte[0]) {
-                    // This reader never drives `resolve_escape`, so a bare
-                    // `ESC` is only ever held, never surfaced as `Escape`;
-                    // either way a pending line reads on.
-                    tairix_vt::line::LineFeed::Pending | tairix_vt::line::LineFeed::Escape => {}
-                    tairix_vt::line::LineFeed::Complete => return Ok(len),
-                    tairix_vt::line::LineFeed::TooLong => return Err(Errno::LengthOutOfRange),
-                }
-            }
-        }
-    }
-
     impl Elevator for RtElevator {
-        fn read_secret(&self, buf: &mut [u8]) -> Result<usize, Errno> {
-            // A credential must never render: select the secret discipline
-            // for the read and fail closed if it cannot be selected.
-            let toggled = tairix_rt::set_input_mode(InputMode::Secret);
-            if toggled < 0 {
-                return Err(Errno::from_syscall(toggled));
-            }
-            let result = Self::read_line_raw(buf);
-            // Restoring the cooked default is best-effort — it cannot
-            // compromise the secret already read. The un-echoed Return key
-            // advanced no line, so advance one ourselves with a plain line
-            // feed, which the console line discipline cooks to CR-LF.
-            let _ = tairix_rt::set_input_mode(InputMode::Cooked);
-            let _ = Stdout.write_all(b"\n");
-            result
+        fn read_secret(&self, buf: &mut [u8]) -> Result<usize, SecretRefusal> {
+            tairix_rt::io::read_secret(buf)
         }
 
         fn elevate(

@@ -1,12 +1,14 @@
 ## NAME
 
-mount — 列出已挂载的文件系统，或挂载磁盘映像或归档文件
+mount — 列出已挂载的文件系统，或挂载磁盘映像、归档文件或网络共享
 
 ## SYNOPSIS
 
 `mount`
 
 `mount [option...] image [target]`
+
+`mount [option...] //host/share [target]`
 
 `mount --list-held`
 
@@ -61,6 +63,20 @@ BBC Micro 磁盘映像（`.ssd`、`.dsd`）挂载为由其中文件组成的卷�
 都会重新挂载，能读写时以读写方式挂载。作出应答需要挂载权限
 （`CAP_FS_MOUNT`）；对可移动磁盘，桌面也会询问坐在计算机前的用户。
 
+操作数 `//host/share` 会挂载网络共享，无论是否给出 `-t smb`。网络共享服务
+通过加密的 SMB 3 登录主机，共享显示在 `/Storage/name`，除非 `-o name=` 或 `/Storage/name` 目
+标为它命名，否则以共享自身的名称命名；它也会像映像一样显示在 `target` 目
+录中。主机可以是名称、地址，或放在方括号中并带上链路的 IPv6 地址，`[fe80::1%eth0]`。
+
+使用的帐户是 `-o user=` 指定的帐户，否则是 `-o credentials=` 文件指定的帐
+户，否则是您自己的帐户；除非凭据文件中含有该帐户的密码，否则会在终端上询
+问密码，输入时不显示任何内容：密码从不在命令行上给出，也只从终端读取。无论服务器记录了什么所有者，共享都
+只为您挂载：其文件夹为 `rwx------`，文件为 `rw-------`，因此别人无法借您
+的登录访问它。持有挂载权限（`CAP_FS_MOUNT`）时，`-o shared` 改为把它显示
+给存储组，`uid=`、`gid=`、`file_mode=` 和 `dir_mode=` 则按其所述设置；没有该权限时，`mount` 会在询问任何密码之前拒绝它们。共
+享从不运行程序，并保持挂载，直到您用 `unmount` 将其分离或您的登录会话结束
+；网络恢复时会重新建立连接。
+
 ## OPTIONS
 
 - `-r, --read-only` — 以只读方式挂载卷（同 `-o ro`）。
@@ -76,9 +92,17 @@ BBC Micro 磁盘映像（`.ssd`、`.dsd`）挂载为由其中文件组成的卷�
   此列表中的顺序不起任何选择作用：同时包含 UDF 和 ISO 9660 的光盘作为
   UDF 挂载，除非其 ISO 9660 保留了 Rock Ridge 或 RISC OS 记录。映像若不
   包含其中任何一种，或列表未列出任何磁盘映像会包含的类型，则不会被挂载。
+  网络共享的类型是 `smb`，或列表中所称的 `smb3`，或 `mount.cifs` 所称的 `cifs`。
 - `-o, --options <list>` — 以逗号分隔的列表，可包含 `ro`、`rw`（在可行时
   以读写方式挂载，为默认值）、`noexec`、`loop` 和 `name=name`（卷要采用
-  的名称）。`noexec` 和 `loop` 本来就是映像的挂载方式。
+  的名称）。`noexec` 和 `loop` 本来就是映像的挂载方式；共享不接受 `loop`。
+  对于共享，还可用 `user=用户`（或 `域\用户`、`域/用户`）、`domain=域`、`credentials=文件`——在
+  一个属于您、其他任何人都不能读写的文件（模式 `0600`）中写入 `username=`、`domain=` 和 `password=` 各
+  行——、`port=端口`（未指定时为 445），以及 `vers=3.0`、`3.0.2` 或 `3.1.1`（也可写作 `3`、`3.02`、`3.11`），即可接受的最旧 SMB 版
+  本，只能提高这台计算机所接受的最旧版本；持有挂载权限时，还可用 `shared`、`uid=` 和 `gid=`（名称或数字），以
+  及 `file_mode=` 和 `dir_mode=`（八进制），未给出的部分取私有呈现方式的
+  值。
+  `mount.cifs` 的写法 `username=`、`dom=`、`workgroup=` 和 `cred=` 与 `user=`、`domain=` 和 `credentials=` 同义，`seal` 与 `vers=default` 只说明每个共享挂载本来如此。
 - `-v, --verbose` — 说明卷挂载在何处。
 - `-l, --show-labels` — 为列表而接受；列表没有可添加的标签。
 - `--list-held` — 只列出保有等待 `--replay-held` 或 `--discard-held`
@@ -104,14 +128,18 @@ BBC Micro 磁盘映像（`.ssd`、`.dsd`）挂载为由其中文件组成的卷�
 - `mount --list-held` — 列出其更改正等待应答的卷。
 - `mount --replay-held backup` — 把 `/Storage/backup` 保有的更改写入
   其磁盘。
+- `mount //office/photos` — 以您自己的身份登录，把 `office` 的共享 `photos` 挂
+  载到 `/Storage/photos`。
+- `mount -o user=ada,domain=OFFICE //office/photos /Storage/work` — 以 `OFFICE` 域
+  的 `ada` 身份挂载它，命名为 `work`。
 
 ## EXIT STATUS
 
 - `0` — 已输出列表、卷已挂载，或其保有的更改已写入或已放弃（或已输出
   简短帮助）。
-- `1` — 无法理解命令行，或你无权为卷的更改作出应答。
-- `2` — 无法读取挂载列表，或无法写入终端。
-- `32` — 映像未被挂载，或卷的更改既未写入也未放弃。
+- `1` — 无法理解命令行、凭据文件被拒绝，或你无权执行所要求的操作。
+- `2` — 无法读取挂载列表或您自己的帐户，或无法写入终端。
+- `32` — 映像或共享未被挂载，或卷的更改既未写入也未放弃。
 
 ## ENVIRONMENT
 
@@ -120,5 +148,6 @@ BBC Micro 磁盘映像（`.ssd`、`.dsd`）挂载为由其中文件组成的卷�
 ## SEE ALSO
 
 - `unmount`
+- `smbtree`
 - `df`
 - `man`

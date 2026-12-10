@@ -43,6 +43,9 @@ ordena), e `--time-style` — ou `--full-time` — define o seu formato. A
 coluna de contagem de ligações indica quantas entradas de diretório
 nomeiam o ficheiro, tal como o próprio sistema de ficheiros o regista;
 um formato que não guarda essa contagem responde `1`.
+Um `+` após os bits de permissão assinala um ficheiro cujo acesso é
+também decidido por uma lista de controlo de acesso: os bits, por si só,
+não dizem quem lhe pode chegar.
 
 Uma ligação simbólica aparece com a letra de tipo `l` e, no formato longo,
 como `name -> target` — o alvo exatamente como está guardado, não

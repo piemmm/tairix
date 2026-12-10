@@ -218,6 +218,22 @@ pub fn if_name_str(name: &[u8; IF_NAME_LEN]) -> &str {
     core::str::from_utf8(if_name_bytes(name)).unwrap_or("?")
 }
 
+/// The interface-name field spelling `name`, NUL-padded.
+///
+/// # Errors
+///
+/// [`Errno::OutOfRange`] for a name [`validate_if_name`] refuses, or one
+/// longer than [`IF_NAME_LEN`].
+pub fn if_name_field(name: &str) -> Result<[u8; IF_NAME_LEN], Errno> {
+    let mut field = [0u8; IF_NAME_LEN];
+    field
+        .get_mut(..name.len())
+        .ok_or(Errno::OutOfRange)?
+        .copy_from_slice(name.as_bytes());
+    validate_if_name(&field)?;
+    Ok(field)
+}
+
 /// Validate an interface-name field: NUL-padded, non-empty, at most
 /// [`IF_NAME_LEN`] significant bytes of lowercase ASCII letters or
 /// digits (the ALIAS admin-chosen alias grammar), with nothing after
@@ -4615,6 +4631,18 @@ mod tests {
         assert_eq!(validate_if_name(&smuggled), Err(Errno::OutOfRange));
         // A full-width name is legal.
         assert!(validate_if_name(&name("abcdefghijklmnop")).is_ok());
+    }
+
+    #[test]
+    fn an_interface_field_is_built_only_from_a_name_the_grammar_takes() {
+        assert_eq!(if_name_field("eth0"), Ok(name("eth0")));
+        assert_eq!(
+            if_name_field("abcdefghijklmnop"),
+            Ok(name("abcdefghijklmnop"))
+        );
+        for bad in ["", "ETH0", "eth 0", "eth\u{0}0", "abcdefghijklmnopq"] {
+            assert_eq!(if_name_field(bad), Err(Errno::OutOfRange), "{bad:?}");
+        }
     }
 
     fn sample_facts() -> NetInterfaceFactsRecord {

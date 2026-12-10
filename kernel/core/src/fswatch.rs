@@ -1093,19 +1093,22 @@ impl WatchRegistry {
     /// feed it, retiring any table an earlier registration of the volume left
     /// behind: its nodes' pinned ids name nothing in this one.
     ///
-    /// [`None`] while a live wrapper already feeds a volume published under
-    /// the same key — a second device must never report its changes to the
-    /// first one's watchers, and a twin is published under a key of its own —
-    /// or if the registry cannot grow.
-    #[must_use]
+    /// # Errors
+    ///
+    /// [`ClaimRefused::Fed`] while a live wrapper already feeds a volume
+    /// published under the same key — a second device must never report its
+    /// changes to the first one's watchers, and a twin is published under a
+    /// key of its own — and [`ClaimRefused::OutOfMemory`] if the registry
+    /// cannot grow.
     pub fn claim(
         &'static self,
         volume: [u8; 16],
         matching: NameMatching,
         pressure: &'static MemoryPressure,
-    ) -> Option<Claim> {
+    ) -> Result<Claim, ClaimRefused> {
         let id = self.next_claim.fetch_add(1, Ordering::Relaxed);
-        let table = Arc::new(VolumeWatch::new(volume, matching, pressure, self));
+        let table = Arc::try_new(VolumeWatch::new(volume, matching, pressure, self))
+            .map_err(|_| ClaimRefused::OutOfMemory)?;
         let replaced = {
             let mut volumes = self.volumes.lock();
             let map = volumes.get_or_insert_with(|| HashMap::with_hasher(hasher()));
@@ -1117,18 +1120,28 @@ impl WatchRegistry {
                 .get(&volume)
                 .is_some_and(|table| table.claimed.load(Ordering::Acquire) != 0)
             {
-                return None;
+                return Err(ClaimRefused::Fed);
             }
             table.claimed.store(id, Ordering::Release);
             // A table left behind is replaced in place, which never allocates;
             // only a volume with none can be refused.
-            map.try_insert(volume, Arc::clone(&table)).ok()?
+            map.try_insert(volume, Arc::clone(&table))
+                .map_err(|_| ClaimRefused::OutOfMemory)?
         };
         if let Some(old) = replaced {
             old.retire();
         }
-        Some(Claim { table, id })
+        Ok(Claim { table, id })
     }
+}
+
+/// Why no watch table was claimed for a volume.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ClaimRefused {
+    /// A live wrapper already feeds a volume published under the same key.
+    Fed,
+    /// The registry could not grow.
+    OutOfMemory,
 }
 
 /// A volume's table, held by the one cache wrapper feeding it. Dropping it

@@ -62,11 +62,22 @@ pub const RECONNECTED: EventId = EventId(35_014);
 /// mounts fail every call until it is.
 pub const MOUNTS_LOST: EventId = EventId(35_015);
 
+/// The configuration's notice cannot be watched: the SMB floor is read again
+/// for every connection made.
+pub const CONFIG_UNWATCHED: EventId = EventId(35_016);
+
+/// The machine configuration could not be read or understood: connections
+/// are held to the floor last read, or to the strictest before one was.
+pub const CONFIG_REFUSED: EventId = EventId(35_017);
+/// The kernel refused the floor's reader its thread or its wake: the
+/// configuration is read on the service's own thread, within its bound.
+pub const FLOOR_UNTHREADED: EventId = EventId(35_018);
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const ALL: [EventId; 16] = [
+    const ALL: [EventId; 19] = [
         SERVICE_STARTED,
         SERVICE_UNAVAILABLE,
         MOUNTED,
@@ -83,6 +94,9 @@ mod tests {
         CONNECTION_LOST,
         RECONNECTED,
         MOUNTS_LOST,
+        CONFIG_UNWATCHED,
+        CONFIG_REFUSED,
+        FLOOR_UNTHREADED,
     ];
 
     #[test]

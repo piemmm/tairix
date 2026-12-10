@@ -76,6 +76,7 @@ use crate::notices;
 use crate::pi::Cooling;
 use crate::pictures::{self, Chooser, PictureWanted, Pictured, Pictures};
 use crate::saver::{self, SaverEntry, SaverRow};
+use crate::sharing::SharesKnown;
 use crate::sound::{self, SoundReading, SoundRow};
 
 /// The UI scales the surface offers, as percentages of the reference
@@ -1285,6 +1286,8 @@ pub(crate) enum Action {
     /// Show the screensaver the pane is set to now, through the desktop's
     /// own.
     PreviewScreensaver,
+    /// Read the network shares again after a walk of the mount table failed.
+    ReadShares,
 }
 
 impl Action {
@@ -1293,11 +1296,15 @@ impl Action {
         match self {
             Self::LockNow => "Lock now",
             Self::PreviewScreensaver => "Preview",
+            Self::ReadShares => crate::sharing::SHARES_LABEL,
         }
     }
 
     fn row(self, documents: Documents<'_>) -> FieldRow {
         let (button, description, refusal) = match self {
+            Self::ReadShares => {
+                return crate::sharing::retry_row(documents.shares.shares.is_some())
+            }
             Self::LockNow => (
                 "Lock Now",
                 "Covers the screen until this account's password is typed.",
@@ -1335,6 +1342,29 @@ impl Action {
     }
 }
 
+/// What a machine row adds where a move of the store discarded the change
+/// the reader had staged on it.
+const DISCARDED_NOTE: &str =
+    "Changed elsewhere while you were changing it, so your change was discarded.";
+
+/// `setting`'s row as `config` and `cooling` build it, noting a staged change
+/// a move of the store `discarded`.
+fn machine_row(
+    setting: MachineSetting,
+    (config, cooling): (Option<&SystemConfig>, &Cooling),
+    discarded: &[MachineSetting],
+) -> FieldRow {
+    let row = setting.row(config, cooling);
+    if !discarded.contains(&setting) {
+        return row;
+    }
+    let noted = match row.description() {
+        Some(stated) => alloc::format!("{stated} {DISCARDED_NOTE}"),
+        None => String::from(DISCARDED_NOTE),
+    };
+    row.with_description(noted)
+}
+
 impl Declared {
     /// The row's leading label, which is also its search term.
     const fn label(self) -> &'static str {
@@ -1360,7 +1390,11 @@ impl Declared {
                     machine_zone: documents.machine_zone.copied(),
                 },
             ),
-            Self::Machine(setting) => setting.row(documents.config, documents.cooling),
+            Self::Machine(setting) => machine_row(
+                setting,
+                (documents.config, documents.cooling),
+                documents.discarded,
+            ),
             Self::Files(setting) => setting.row(documents.files),
             Self::Action(action) => action.row(documents),
         }
@@ -1460,6 +1494,25 @@ const RASPBERRY_PI_GROUPS: [GroupSpec; 1] = [GroupSpec {
     pictures: None,
     footnote: Some(
         "Wire the fan through a transistor or a MOSFET: a header line cannot power a fan on its own.",
+    ),
+}];
+
+/// Where the Sharing pane's NETWORK SHARES plate sits: above the security
+/// its connections are held to.
+const SHARES_GROUP: usize = 0;
+
+/// The Sharing pane's declared group: the floor every connection to a share
+/// is held to, staged and applied through the settings writer as every
+/// machine setting is. Its NETWORK SHARES plate is discovered from the mount
+/// table, and its THIS COMPUTER plate states what the machine offers.
+const SHARING_GROUPS: [GroupSpec; 1] = [GroupSpec {
+    caption: "CONNECTING TO SERVERS",
+    settings: &[Declared::Machine(MachineSetting::SmbFloor)],
+    pictures: None,
+    footnote: Some(
+        "Every connection to a share is encrypted and signs in to an account: guest access is \
+         never used, and a server that cannot do both is never reached, whatever version is \
+         chosen.",
     ),
 }];
 
@@ -1815,6 +1868,9 @@ pub enum Composition {
     RaspberryPi,
     /// The Files pane: the file manager's settings.
     Files,
+    /// The Sharing pane: the network shares the reader has connected, the
+    /// floor their connections are held to, and what this computer offers.
+    Sharing,
 }
 
 impl Composition {
@@ -1838,6 +1894,7 @@ impl Composition {
             Self::Language => &LANGUAGE_GROUPS,
             Self::RaspberryPi => &RASPBERRY_PI_GROUPS,
             Self::Files => &FILES_GROUPS,
+            Self::Sharing => &SHARING_GROUPS,
             Self::Ethernet | Self::Dns | Self::Users | Self::Sound | Self::SoundEffects => &[],
         }
     }
@@ -1869,7 +1926,8 @@ impl Composition {
             | Self::Ethernet
             | Self::Dns
             | Self::Users
-            | Self::RaspberryPi => Posture::Staged,
+            | Self::RaspberryPi
+            | Self::Sharing => Posture::Staged,
         }
     }
 
@@ -1926,8 +1984,15 @@ impl Composition {
     pub(crate) const fn reads_machine(self) -> bool {
         matches!(
             self,
-            Self::LoginStartup | Self::Caching | Self::TcpIp | Self::RaspberryPi
+            Self::LoginStartup | Self::Caching | Self::TcpIp | Self::RaspberryPi | Self::Sharing
         )
+    }
+
+    /// Whether this composition lists the network shares the mount table
+    /// shows the reader.
+    #[must_use]
+    pub(crate) const fn reads_shares(self) -> bool {
+        matches!(self, Self::Sharing)
     }
 
     /// Whether this composition states what the cooling service reads.
@@ -1985,7 +2050,8 @@ impl Composition {
             | Self::Sound
             | Self::SoundEffects
             | Self::RaspberryPi
-            | Self::Files => &[],
+            | Self::Files
+            | Self::Sharing => &[],
         }
     }
 
@@ -2016,6 +2082,10 @@ impl Composition {
             Self::Notifications => self
                 .declared_labels()
                 .chain(notices::SOURCE_FACTS.iter().copied())
+                .collect(),
+            Self::Sharing => self
+                .declared_labels()
+                .chain(crate::sharing::SHARING_FACTS.iter().copied())
                 .collect(),
             // A saver's own rows are discovered, so the subject they are
             // searched by stands for them, with the feeds' rows and the
@@ -2134,20 +2204,40 @@ impl Composition {
                 }
                 built
             }
-            Self::RaspberryPi => {
-                let mut built = self.declared(documents);
-                built.groups.insert(
-                    COOLING_STATUS_GROUP,
-                    crate::pi::status_group(documents.cooling),
-                );
-                built.owners.insert(COOLING_STATUS_GROUP, Vec::new());
-                for chooser in &mut built.pictured {
-                    chooser.group += 1;
+            Self::RaspberryPi => self.with_plate(
+                documents,
+                COOLING_STATUS_GROUP,
+                crate::pi::status_group(documents.cooling),
+            ),
+            Self::Sharing => {
+                let refused = documents.shares.refused;
+                let retry = refused.then(|| Action::ReadShares.row(documents));
+                let shares = crate::sharing::shares_group(documents.shares, retry);
+                let mut built = self.with_plate(documents, SHARES_GROUP, shares);
+                // The retry row leads the plate, so it is the plate's one owner.
+                if let Some(owners) = built.owners.get_mut(SHARES_GROUP).filter(|_| refused) {
+                    owners.push(Owner::Action(Action::ReadShares));
                 }
+                built.groups.push(crate::sharing::served_group());
+                built.owners.push(Vec::new());
                 built
             }
             _ => self.declared(documents),
         }
+    }
+
+    /// The declared groups with the discovered `plate`, which owns no row,
+    /// inserted at `at`.
+    fn with_plate(self, documents: Documents<'_>, at: usize, plate: FieldGroup) -> Built {
+        let mut built = self.declared(documents);
+        built.groups.insert(at, plate);
+        built.owners.insert(at, Vec::new());
+        for chooser in &mut built.pictured {
+            if chooser.group >= at {
+                chooser.group += 1;
+            }
+        }
+        built
     }
 
     /// The groups a composition that declares its own draws.
@@ -2294,6 +2384,11 @@ pub(crate) struct Documents<'a> {
     pub(crate) sound: Option<&'a SoundReading>,
     /// What the cooling service has answered.
     pub(crate) cooling: &'a Cooling,
+    /// What is known of the network shares the mount table shows the reader.
+    pub(crate) shares: &'a SharesKnown,
+    /// The machine settings whose staged change a move of the store
+    /// discarded, each noted on its row until it is staged again.
+    pub(crate) discarded: &'a [MachineSetting],
     /// The user's sound choices the desktop session answered with, or `None`
     /// while the reading has not landed.
     pub(crate) effects: Option<&'a EffectsReading>,
@@ -2361,6 +2456,8 @@ pub enum FormOutcome {
     /// The reader asked to choose the time zone from every place the zone
     /// store lists.
     ChooseZone,
+    /// The reader asked for the network shares to be read again.
+    ReadShares,
     /// The reader asked to see the screensaver now: the screensaver keys'
     /// document as the pane shows them, which the desktop previews without
     /// keeping.
@@ -2399,6 +2496,9 @@ pub struct Form {
     column: FieldColumn,
     /// The settable each row writes, indexed as `groups`.
     owners: Vec<Vec<Owner>>,
+    /// The pill each plate was built with, which a count of its staged
+    /// changes stands in front of while there are any.
+    found_badges: Vec<Option<StatusPill>>,
     settings: DesktopSettings,
     /// The file manager's settings, `None` while none have been read.
     files: Option<FilerPreferences>,
@@ -2429,6 +2529,12 @@ pub struct Form {
     sound: Option<SoundReading>,
     /// What the cooling service has answered.
     cooling: Cooling,
+    /// What is known of the network shares the mount table showed the
+    /// reader, kept so a rebuild restates it.
+    shares: SharesKnown,
+    /// The machine settings whose staged change a move of the store
+    /// discarded, said on their rows rather than dropped in silence.
+    discarded: Vec<MachineSetting>,
     effects: Option<EffectsReading>,
     /// The account readings the plates are discovered from and a staged
     /// change is measured against.
@@ -2488,6 +2594,7 @@ impl Form {
         let mut form = Self {
             composition,
             column: FieldColumn::default(),
+            found_badges: Vec::new(),
             owners: Vec::new(),
             settings: documents.settings.clone(),
             files: documents.files.copied(),
@@ -2498,6 +2605,8 @@ impl Form {
             resolvers: documents.resolvers.map(<[_]>::to_vec),
             sound: documents.sound.cloned(),
             cooling: documents.cooling.clone(),
+            shares: documents.shares.clone(),
+            discarded: documents.discarded.to_vec(),
             effects: documents.effects.cloned(),
             accounts: documents.accounts.clone(),
             staged_accounts: documents.staged_accounts.to_vec(),
@@ -2551,15 +2660,72 @@ impl Form {
         self.files.as_ref()
     }
 
-    /// Adopt what the machine's store now holds.
+    /// Adopt what the machine's store now holds, answering whether the pane
+    /// was built again.
     ///
-    /// The working copy goes with it: a reading that lands is the truth,
-    /// and an edit staged against an older one would apply a change the
-    /// reader made to a value that has since moved.
-    pub fn adopt_config(&mut self, config: Option<&SystemConfig>) {
+    /// A change the reader staged is carried onto it where the store's own
+    /// value for that setting did not move under it. Where it did, the
+    /// reading is the truth and the change goes: it was made to a value that
+    /// has since moved, by an apply of the reader's own among others. One
+    /// moved to anything but what was staged is said on its row, so the
+    /// change is not lost unseen. A move the pane shows nothing of — another
+    /// pane's setting — builds and draws nothing again.
+    pub fn adopt_config(&mut self, config: Option<&SystemConfig>) -> bool {
+        if config == self.config_in_effect.as_ref() {
+            return false;
+        }
+        let shown = self.machine_shown();
+        let staged: Vec<(MachineSetting, String)> = self
+            .owners
+            .iter()
+            .flatten()
+            .filter_map(|owner| match owner {
+                Owner::Machine(setting) => Some((*setting, self.machine_change(*setting)?)),
+                _ => None,
+            })
+            .collect();
+        let before = self.config_in_effect.take();
         self.config = config.cloned();
         self.config_in_effect = config.cloned();
+        if let (Some(working), Some(before)) = (self.config.as_mut(), before) {
+            for (setting, value) in staged {
+                let theirs = setting.value(working);
+                if theirs == setting.value(&before) {
+                    // Rendered from this very key, so a value it takes.
+                    let _ = working.set(setting.key(), &value);
+                } else if theirs != value && !self.discarded.contains(&setting) {
+                    self.discarded.push(setting);
+                }
+            }
+        }
+        if self.machine_shown() == shown {
+            return false;
+        }
         self.rebuild();
+        true
+    }
+
+    /// What the pane shows of the machine's store: each machine row as the
+    /// working copy builds it, how many of each plate's rows differ from what
+    /// is in effect, and which staged changes a move discarded.
+    fn machine_shown(&self) -> (Vec<FieldRow>, Vec<usize>, Vec<MachineSetting>) {
+        let rows = self
+            .owners
+            .iter()
+            .flatten()
+            .filter_map(|owner| match owner {
+                Owner::Machine(setting) => Some(machine_row(
+                    *setting,
+                    (self.config.as_ref(), &self.cooling),
+                    &self.discarded,
+                )),
+                _ => None,
+            })
+            .collect();
+        let changes = (0..self.owners.len())
+            .map(|group| self.changed_in(group))
+            .collect();
+        (rows, changes, self.discarded.clone())
     }
 
     /// Adopt the addressing an authenticated run answered.
@@ -2603,15 +2769,28 @@ impl Form {
             self.rebuild();
             return;
         }
+        let fresh = crate::pi::status_rows(&self.cooling);
+        self.restate_plate(COOLING_STATUS_GROUP, &fresh, place, damage);
+    }
+
+    /// Adopt `fresh` as plate `group`'s rows in place, reporting into
+    /// `damage` the rows that moved, or rebuild the pane where one changed
+    /// shape.
+    fn restate_plate(
+        &mut self,
+        group: usize,
+        fresh: &[FieldRow],
+        place: ColumnPlace<'_>,
+        damage: &mut Region,
+    ) {
         let before = self.layouts(place);
         let mut moved = Vec::new();
         let mut reshaped = false;
-        if let Some(group) = self.column.groups_mut().get_mut(COOLING_STATUS_GROUP) {
-            let fresh = crate::pi::status_rows(&self.cooling);
-            for (index, (held, fresh)) in group.rows_mut().iter_mut().zip(&fresh).enumerate() {
+        if let Some(plate) = self.column.groups_mut().get_mut(group) {
+            for (index, (held, fresh)) in plate.rows_mut().iter_mut().zip(fresh).enumerate() {
                 match adopt_row(held, fresh) {
                     Adopted::Same => {}
-                    Adopted::Moved => moved.push((COOLING_STATUS_GROUP, index)),
+                    Adopted::Moved => moved.push((group, index)),
                     Adopted::Reshaped => reshaped = true,
                 }
             }
@@ -2621,6 +2800,42 @@ impl Form {
             return;
         }
         self.report_moved(&before, &moved, place, damage);
+    }
+
+    /// Adopt the network shares the mount table now shows, reporting into
+    /// `damage` the rows it moved: none for the shares already held, the rows
+    /// of those whose standing alone moved, and otherwise the pane rebuilt
+    /// from them, a staged floor and every other row's state carried across.
+    pub(crate) fn adopt_shares(
+        &mut self,
+        known: &SharesKnown,
+        place: ColumnPlace<'_>,
+        damage: &mut Region,
+    ) {
+        if self.shares == *known {
+            return;
+        }
+        let restated = self.shares.refused == known.refused
+            && match (self.shares.shares.as_deref(), known.shares.as_deref()) {
+                (Some(held), Some(fresh)) => {
+                    held.len() == fresh.len()
+                        && held
+                            .iter()
+                            .zip(fresh)
+                            .all(|(held, fresh)| held.same_share(fresh))
+                        && crate::sharing::shares_badge(Some(held))
+                            == crate::sharing::shares_badge(Some(fresh))
+                }
+                _ => false,
+            };
+        self.shares = known.clone();
+        if !restated {
+            self.rebuild();
+            return;
+        }
+        let retry = self.shares.refused.then(|| crate::sharing::retry_row(true));
+        let fresh = crate::sharing::share_rows(self.shares.shares.as_deref(), retry);
+        self.restate_plate(SHARES_GROUP, &fresh, place, damage);
     }
 
     /// Adopt what the desktop session answered of the user's sound choices.
@@ -2694,6 +2909,7 @@ impl Form {
     /// Put the working copies back to what the stores hold.
     pub fn revert(&mut self) {
         self.config.clone_from(&self.config_in_effect);
+        self.discarded.clear();
         self.staged.clear();
         self.staged_accounts.clear();
         self.drop_secrets();
@@ -2818,12 +3034,9 @@ impl Form {
             | Owner::Effects(_)
             | Owner::Saver(_)
             | Owner::Files(_) => None,
-            Owner::Machine(setting) => {
-                let (working, effect) = (self.config.as_ref()?, self.config_in_effect.as_ref()?);
-                let value = setting.value(working);
-                (value != setting.value(effect))
-                    .then(|| (String::from(setting.key().name()), value))
-            }
+            Owner::Machine(setting) => self
+                .machine_change(setting)
+                .map(|value| (String::from(setting.key().name()), value)),
             Owner::Interface(setting) => {
                 let captured = self.addressing.document()?;
                 let value = self.edited(setting)?;
@@ -2833,6 +3046,14 @@ impl Form {
                 Some((setting.name(captured)?, value))
             }
         }
+    }
+
+    /// What the working copy makes machine `setting` say, or `None` where
+    /// that is what the store holds.
+    fn machine_change(&self, setting: MachineSetting) -> Option<String> {
+        let (working, effect) = (self.config.as_ref()?, self.config_in_effect.as_ref()?);
+        let value = setting.value(working);
+        (value != setting.value(effect)).then_some(value)
     }
 
     /// What the reader has made `setting` say, or `None` where they have
@@ -3064,6 +3285,8 @@ impl Form {
             resolvers: self.resolvers.as_deref(),
             sound: self.sound.as_ref(),
             cooling: &self.cooling,
+            shares: &self.shares,
+            discarded: &self.discarded,
             effects: self.effects.as_ref(),
             accounts: &self.accounts,
             staged_accounts: &self.staged_accounts,
@@ -3074,6 +3297,7 @@ impl Form {
         });
         let mut groups = built.groups;
         self.owners = built.owners;
+        self.found_badges = groups.iter().map(|group| group.badge().cloned()).collect();
         self.pictures.adopt(built.pictured, &mut groups, pictures);
         self.column.replace(groups);
         self.restore_secrets(carried);
@@ -3164,7 +3388,7 @@ impl Form {
     pub(crate) fn restate_badges(&mut self) {
         for index in 0..self.column.len() {
             let badge = match self.changed_in(index) {
-                0 => None,
+                0 => self.found_badges.get(index).cloned().flatten(),
                 1 => Some(StatusPill::new("1 change").with_tone(SignalRole::Warning)),
                 count => Some(
                     StatusPill::new(alloc::format!("{count} changes"))
@@ -3375,6 +3599,7 @@ impl Form {
             config,
             cooling,
             files,
+            discarded,
             ..
         } = self;
         let mut moved = Vec::new();
@@ -3408,7 +3633,7 @@ impl Form {
                             .and_then(|saver| row.row(saver, settings, catalog))
                     }
                     (Owner::Machine(changed), Owner::Machine(setting)) if changed == setting => {
-                        Some(setting.row(config.as_ref(), cooling))
+                        Some(machine_row(setting, (config.as_ref(), cooling), discarded))
                     }
                     (Owner::Files(changed), Owner::Files(setting)) if changed == setting => {
                         Some(setting.row(files.as_ref()))
@@ -3470,6 +3695,7 @@ impl Form {
             }
             FieldAction::Activated => match owner {
                 Owner::Action(Action::LockNow) => FormOutcome::LockScreen,
+                Owner::Action(Action::ReadShares) => FormOutcome::ReadShares,
                 Owner::Desktop(Setting::TimeZone) => FormOutcome::ChooseZone,
                 Owner::Action(Action::PreviewScreensaver) => {
                     FormOutcome::PreviewScreensaver(self.applied())
@@ -3657,6 +3883,11 @@ impl Form {
                 };
                 if !setting.adopt(index, config, &self.cooling) {
                     return FormOutcome::Changed;
+                }
+                // Staged again, the change is the reader's once more.
+                if let Some(at) = self.discarded.iter().position(|held| *held == setting) {
+                    self.discarded.swap_remove(at);
+                    self.restating = Some(owner);
                 }
                 // A setting other rows state their effect against restates
                 // them: the master caching switch, the fan's mode, and the
@@ -4239,8 +4470,12 @@ fn adopt_row(held: &mut FieldRow, built: &FieldRow) -> Adopted {
         }
         // A reading holds no interaction state, so it is restated whole.
         (
-            held @ (FieldControl::Reading(_) | FieldControl::Unmeasured(_)),
-            built @ (FieldControl::Reading(_) | FieldControl::Unmeasured(_)),
+            held @ (FieldControl::Reading(_)
+            | FieldControl::Status(_)
+            | FieldControl::Unmeasured(_)),
+            built @ (FieldControl::Reading(_)
+            | FieldControl::Status(_)
+            | FieldControl::Unmeasured(_)),
         ) => {
             let differs = *held != *built;
             if differs {

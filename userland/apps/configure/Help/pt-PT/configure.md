@@ -92,6 +92,12 @@ afetado — nunca altera um resultado.
   porque o mesmo número de sockets são alguns kilobytes em repouso e
   megabytes com os buffers cheios: o orçamento leva muitas ligações
   tranquilas ou menos ligações ativas, conforme a carga realmente é.
+- `smb.dialect.floor` — `3.0`, `3.0.2` ou `3.1.1`: a versão mais antiga
+  do SMB com que se chega a uma partilha de rede. `3.0` (a predefinição)
+  chega a todos os servidores que este sistema consegue alcançar; um mínimo
+  mais alto recusa um servidor que não o fale, também quando uma ligação
+  perdida é refeita. Todas as ligações são cifradas, seja qual for a
+  escolha.
 - `time.servers` — `none` ou uma lista de servidores de hora de rede
   separada por vírgulas, cada um um nome de anfitrião ou um endereço.
   `none` (a predefinição) não indica nenhum servidor próprio: o relógio é

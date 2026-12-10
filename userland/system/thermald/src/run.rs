@@ -1,9 +1,10 @@
 //! The `Run` binary of the cooling service, installed at
 //! `/System/Services/thermald.app/Run`.
 //!
-//! It serves the ungated `thermal-v1` status, follows the machine
-//! configuration's `cooling.fan.*` keys through its directory's watch, and
-//! re-reads the hardware tree whenever its generation moves, driving
+//! It serves the ungated `thermal-v1` status, reads the machine
+//! configuration's `cooling.fan.*` keys again whenever the settings service
+//! announces the configuration moved, and re-reads the hardware tree whenever
+//! its generation moves, driving
 //! [`Thermald`](tairix_thermald::Thermald) from each. Its wait set observes
 //! those and the deadline the service states; a call to a driver parks on a
 //! second set, observing only that call's reply, for at most the call's own
@@ -26,7 +27,6 @@ mod program {
     use tairix_abi::driver::thermal::{
         decode_reading, encode_read, Millicelsius, SENSOR_REPLY_LEN, SENSOR_REQUEST_LEN,
     };
-    use tairix_abi::driver_store::SystemConfigFile;
     use tairix_abi::hwtree::{snapshot_nodes, HW_TREE_READ_START};
     use tairix_abi::thermal_ipc::{
         encode_status, FanPolicy, ThermalRequest, THERMAL_ENDPOINT, THERMAL_MAX_REPLY,
@@ -34,17 +34,17 @@ mod program {
     };
     use tairix_abi::time::NO_TIMEOUT_NS;
     use tairix_abi::waitset::WaitSourceKind;
-    use tairix_abi::{Errno, FieldValue};
+    use tairix_abi::{Errno, FieldValue, NoticeTopic};
     use tairix_caps::CapabilitySet;
     use tairix_log::{EventId, Field, Level};
-    use tairix_rt::follow::{Follow, Followed, Verdict};
+    use tairix_procinfo::{BoundedTransport, ConfigFollower};
     use tairix_rt::{LogSink, WaitSet};
-    use tairix_sysconfig::{SystemConfig, CONFIG_PATH, MAX_CONFIG_LEN};
+    use tairix_sysconfig::SystemConfig;
     use tairix_thermald::{Entry, Inventory, Journal, Machine, Thermald};
     use tairix_util::fallible::read_snapshot;
 
     const ENDPOINT_TOKEN: u64 = 0;
-    const WATCH_TOKEN: u64 = 1;
+    const CONFIG_TOKEN: u64 = 1;
     const TREE_TOKEN: u64 = 2;
 
     /// Status calls one caller may hold at once; each is answered before the
@@ -55,9 +55,10 @@ mod program {
     /// flood cannot hold the fan's sample back.
     const CALLS_PER_WAKE: usize = 8;
 
-    /// How long a sensor or the header has to answer one call: a wedged
-    /// sensor costs the fan a reading, which runs it, and a wedged header a
-    /// call asked again later, never the service.
+    /// How long a sensor, the header or the information service has to
+    /// answer one call: a wedged sensor costs the fan a reading, which runs
+    /// it, and a wedged header or service a call asked again later, never the
+    /// service.
     const CALL_DEADLINE_NS: u64 = 250_000_000;
 
     const EVENT_READY: EventId = EventId(32_000);
@@ -67,7 +68,7 @@ mod program {
     const EVENT_FAULT: EventId = EventId(32_004);
     const EVENT_RECOVERED: EventId = EventId(32_005);
     const EVENT_CONFIG_REFUSED: EventId = EventId(32_006);
-    const EVENT_CONFIG_UNFOLLOWED: EventId = EventId(32_007);
+    const EVENT_CONFIG_UNWATCHED: EventId = EventId(32_007);
     const EVENT_TREE_UNREAD: EventId = EventId(32_008);
     const EVENT_UNAVAILABLE: EventId = EventId(32_009);
     const EVENT_LOST: EventId = EventId(32_010);
@@ -89,22 +90,38 @@ mod program {
         let mut journal = LogJournal;
         let mut service = Thermald::default();
         let mut tree = Vec::new();
-        // Followed before it is read, so no change falls between the two.
-        let mut watch = None;
-        refollow(&set, &mut watch);
+        // Watched before it is read, so no move falls between the two.
+        let configuration = u64::from(NoticeTopic::Configuration.as_u32());
+        if let Err(err) = set.add(WaitSourceKind::SystemNotice, configuration, CONFIG_TOKEN) {
+            record(
+                EVENT_CONFIG_UNWATCHED,
+                Level::Warn,
+                "thermald: the configuration's notice cannot be watched; a change to it applies when the service restarts",
+                &[error_field(err)],
+            );
+        }
         if let Some(inventory) = inventory(&mut tree) {
             service.inventory_changed(inventory, &mut machine, &mut journal);
         }
-        if let Some(policy) = load_policy() {
+        let mut config = ConfigFollower::new(|config: &SystemConfig| config.cooling_fan);
+        if let Some(policy) = load_policy(&mut config) {
             service.policy_changed(policy, &mut machine, &mut journal);
         }
         record(EVENT_READY, Level::Info, "thermald: serving", &[]);
         let mut token = 0u64;
         loop {
             let now = machine.now_us();
-            let timeout = service.deadline_us().map_or(NO_TIMEOUT_NS, |due| {
-                due.saturating_sub(now).saturating_mul(1_000)
-            });
+            let service_ns = service
+                .deadline_us()
+                .map(|due| due.saturating_sub(now).saturating_mul(1_000));
+            let retry_ns = config
+                .retry_at()
+                .map(|at| at.saturating_sub(tairix_rt::clock_get()));
+            let timeout = service_ns
+                .into_iter()
+                .chain(retry_ns)
+                .min()
+                .unwrap_or(NO_TIMEOUT_NS);
             let waited = tairix_rt::waitset_wait(set.handle(), timeout, &mut token);
             if waited < 0 && Errno::from_syscall(waited) != Errno::TimedOut {
                 // A dead wait set would degrade the loop into a busy poll.
@@ -119,15 +136,9 @@ mod program {
             if waited == 0 {
                 match token {
                     ENDPOINT_TOKEN => answer(&mut service, &mut machine),
-                    WATCH_TOKEN => {
-                        let reread = watch.as_ref().map_or(Verdict::Rewatch, Followed::drain);
-                        if reread == Verdict::Rewatch {
-                            refollow(&set, &mut watch);
-                        }
-                        if reread != Verdict::Unconcerned {
-                            if let Some(policy) = load_policy() {
-                                service.policy_changed(policy, &mut machine, &mut journal);
-                            }
+                    CONFIG_TOKEN => {
+                        if let Some(policy) = load_policy(&mut config) {
+                            service.policy_changed(policy, &mut machine, &mut journal);
                         }
                     }
                     TREE_TOKEN => {
@@ -136,6 +147,14 @@ mod program {
                         }
                     }
                     _ => {}
+                }
+            }
+            if config
+                .retry_at()
+                .is_some_and(|at| at <= tairix_rt::clock_get())
+            {
+                if let Some(policy) = load_policy(&mut config) {
+                    service.policy_changed(policy, &mut machine, &mut journal);
                 }
             }
             if service
@@ -167,38 +186,17 @@ mod program {
         Some(set)
     }
 
-    /// Follow the configuration again, replacing `watch`. Until its
-    /// directories can be reached the follow wakes the loop on the mount
-    /// table's notice instead: the volume holding them being served is what
-    /// brings them.
-    fn refollow(set: &WaitSet, watch: &mut Option<Followed>) {
-        if let Some(old) = watch.take() {
-            old.leave(set);
-        }
-        match Followed::follow(CONFIG_PATH, set, WATCH_TOKEN) {
-            Follow::Watching(followed) => *watch = Some(followed),
-            Follow::NotYet => {}
-            Follow::Unwatched(err) => record(
-                EVENT_CONFIG_UNFOLLOWED,
-                Level::Warn,
-                "thermald: the machine configuration cannot be watched; a change to it applies when the service restarts",
-                &[error_field(err)],
-            ),
-        }
-    }
-
-    /// The fan policy the machine configuration states, defaults where there
-    /// is none; [`None`], stated, where it cannot be read or understood, so
-    /// the policy in use stands.
-    fn load_policy() -> Option<FanPolicy> {
-        let read = SystemConfigFile::System
-            .read_effective(|path| tairix_rt::read_document(path.as_bytes(), MAX_CONFIG_LEN));
-        let parsed = match read {
-            Ok(Some(text)) => SystemConfig::parse(&text).ok(),
-            Ok(None) | Err(Errno::NotImplemented) => Some(SystemConfig::default()),
-            Err(_) => None,
-        };
-        if parsed.is_none() {
+    /// The fan policy the machine configuration now states, when it moved
+    /// the one `config` holds in force; a run of readings that fail is
+    /// stated once, and the policy in use stands. The reading is held to the
+    /// same deadline as a driver call, so the fan's loop never waits longer
+    /// on it.
+    fn load_policy(config: &mut ConfigFollower<FanPolicy>) -> Option<FanPolicy> {
+        let reading = tairix_procinfo::config_reading(&BoundedTransport {
+            within_ns: CALL_DEADLINE_NS,
+        });
+        let policy = config.take(tairix_rt::clock_get(), reading).copied();
+        if config.refusal_began() {
             record(
                 EVENT_CONFIG_REFUSED,
                 Level::Warn,
@@ -206,7 +204,7 @@ mod program {
                 &[],
             );
         }
-        parsed.map(|config| config.cooling_fan)
+        policy
     }
 
     /// What the hardware tree holds now, read into `buffer`.

@@ -72,8 +72,10 @@ pub enum NoticeTopic {
     Desktop = 0,
     /// What the mount table reports changed: a mount point was attached,
     /// re-backed, or removed, or the volume behind one came online — an
-    /// unlocked root — went, became unavailable, or ran down to its reserve
-    /// or came back out of it. Payload-less — the
+    /// unlocked root — went, became unavailable, ran down to its reserve or
+    /// came back out of it, turned degraded or recovered, or, served over a
+    /// network, its server said its connection is reconnecting, unreachable
+    /// or reconnected. Payload-less — the
     /// generation *is* the news, and what is mounted is then read through the
     /// System Information API under the caller's own authority. Published by
     /// the kernel alone.
@@ -111,7 +113,8 @@ pub enum NoticeTopic {
     /// and readable by any process, as the devices themselves are.
     AudioDevices = 5,
     /// The machine's network interfaces moved: one appeared or went, its link
-    /// changed, or its addresses or an address's state did. The payload is the
+    /// changed, its addresses or an address's state did, or the servers its
+    /// leases name did. The payload is the
     /// network stack's own count of such changes, as a `u64`. Published by the
     /// network stack alone, the process the kernel attests bound the reserved
     /// stack rendezvous, and readable by any process: it says only that
@@ -131,6 +134,16 @@ pub enum NoticeTopic {
     /// process the kernel attests bound the reserved cue rendezvous, naming
     /// itself and nothing else, and readable by any process.
     CueAuthority = 8,
+    /// The machine's configuration stores moved: the settings service wrote
+    /// one, began serving them as they stand, or found what one reads as
+    /// moved on a `Mounts` edge — the volume holding the administrator's
+    /// layer arriving or leaving. The payload is the service's
+    /// own count of such moves, as a `u64`. Published by the settings service
+    /// alone, the process the kernel attests bound the reserved settings
+    /// rendezvous, and readable by any process: what the stores hold is read
+    /// through the ungated configuration query, so a service holding no
+    /// filesystem authority follows them too.
+    Configuration = 9,
 }
 
 impl NoticeTopic {
@@ -157,6 +170,7 @@ impl NoticeTopic {
             6 => Ok(Self::Network),
             7 => Ok(Self::DisplayOutput),
             8 => Ok(Self::CueAuthority),
+            9 => Ok(Self::Configuration),
             _ => Err(Errno::OutOfRange),
         }
     }
@@ -187,13 +201,13 @@ impl NoticeTopic {
             Self::MemoryPressure => 1,
             Self::DisplayLease => DisplayLease::WIRE_LEN,
             Self::AudioCapture => 4,
-            Self::AudioDevices | Self::Network | Self::DisplayOutput => 8,
+            Self::AudioDevices | Self::Network | Self::DisplayOutput | Self::Configuration => 8,
             Self::CueAuthority => PROC_ID_LEN,
         }
     }
 
     /// Every topic, for a caller that must cover them all.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Desktop,
         Self::Mounts,
         Self::MemoryPressure,
@@ -203,6 +217,7 @@ impl NoticeTopic {
         Self::Network,
         Self::DisplayOutput,
         Self::CueAuthority,
+        Self::Configuration,
     ];
 }
 
@@ -252,6 +267,12 @@ pub enum Notice {
         /// The process instance serving the cue rendezvous.
         instance: ProcId,
     },
+    /// [`NoticeTopic::Configuration`]: the configuration stores moved; read
+    /// them to learn how.
+    Configuration {
+        /// The settings service's count of moves so far.
+        changes: u64,
+    },
 }
 
 impl Notice {
@@ -268,6 +289,7 @@ impl Notice {
             Self::Network { .. } => NoticeTopic::Network,
             Self::DisplayOutput { .. } => NoticeTopic::DisplayOutput,
             Self::CueAuthority { .. } => NoticeTopic::CueAuthority,
+            Self::Configuration { .. } => NoticeTopic::Configuration,
         }
     }
 
@@ -279,6 +301,7 @@ impl Notice {
             NoticeTopic::AudioDevices => Some(Self::AudioDevices { changes }),
             NoticeTopic::Network => Some(Self::Network { changes }),
             NoticeTopic::DisplayOutput => Some(Self::DisplayOutput { changes }),
+            NoticeTopic::Configuration => Some(Self::Configuration { changes }),
             NoticeTopic::Desktop
             | NoticeTopic::Mounts
             | NoticeTopic::MemoryPressure
@@ -294,7 +317,8 @@ impl Notice {
         match self {
             Self::AudioDevices { changes }
             | Self::Network { changes }
-            | Self::DisplayOutput { changes } => Some(*changes),
+            | Self::DisplayOutput { changes }
+            | Self::Configuration { changes } => Some(*changes),
             Self::Desktop(_)
             | Self::Mounts
             | Self::MemoryPressure { .. }
@@ -333,6 +357,9 @@ impl Notice {
             NoticeTopic::DisplayOutput => Ok(Self::DisplayOutput {
                 changes: read_u64(bytes, 0),
             }),
+            NoticeTopic::Configuration => Ok(Self::Configuration {
+                changes: read_u64(bytes, 0),
+            }),
             // No process is the kernel's sentinel, so no publish names it.
             NoticeTopic::CueAuthority => match ProcId::from_bytes(bytes)? {
                 instance if instance.is_kernel() => Err(Errno::BadMagic),
@@ -362,7 +389,8 @@ impl Notice {
             Self::AudioCapture { live } => slot.copy_from_slice(&live.to_le_bytes()),
             Self::AudioDevices { changes }
             | Self::Network { changes }
-            | Self::DisplayOutput { changes } => {
+            | Self::DisplayOutput { changes }
+            | Self::Configuration { changes } => {
                 slot.copy_from_slice(&changes.to_le_bytes());
             }
             Self::CueAuthority { instance } if instance.is_kernel() => {
@@ -399,11 +427,12 @@ mod tests {
         assert_eq!(NoticeTopic::Network.as_u32(), 6);
         assert_eq!(NoticeTopic::DisplayOutput.as_u32(), 7);
         assert_eq!(NoticeTopic::CueAuthority.as_u32(), 8);
+        assert_eq!(NoticeTopic::Configuration.as_u32(), 9);
         for topic in NoticeTopic::ALL {
             assert_eq!(NoticeTopic::from_u32(topic.as_u32()), Ok(topic));
             assert_eq!(NoticeTopic::from_u64(u64::from(topic.as_u32())), Ok(topic));
         }
-        assert_eq!(NoticeTopic::from_u32(9), Err(Errno::OutOfRange));
+        assert_eq!(NoticeTopic::from_u32(10), Err(Errno::OutOfRange));
         assert_eq!(NoticeTopic::from_u32(u32::MAX), Err(Errno::OutOfRange));
     }
 
@@ -453,7 +482,10 @@ mod tests {
             let counted = Notice::counted(topic, 7);
             let is_counted = matches!(
                 topic,
-                NoticeTopic::AudioDevices | NoticeTopic::Network | NoticeTopic::DisplayOutput
+                NoticeTopic::AudioDevices
+                    | NoticeTopic::Network
+                    | NoticeTopic::DisplayOutput
+                    | NoticeTopic::Configuration
             );
             assert_eq!(counted.is_some(), is_counted, "{topic:?}");
             if let Some(notice) = counted {

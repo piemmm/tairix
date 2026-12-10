@@ -20,7 +20,7 @@ surprise removal, verified re-insert), `plans/FIX-IO.md` (deadlines, health),
 | FSS3 | The kernel `ServedFs` proxy: a `KernelFs` over the protocol with liveness-bounded, killable calls, window quarantine, hold calls settled rather than withdrawn, releases reaped by the volume's own operations, fail-closed reply validation, and the server-health overlay | done |
 | FSS4 | The volume block grant: `HwResourceKind::Volume` under `CAP_FS_SERVE`, the kernel's served-volume registry, and `volume_read` / `volume_write` / `volume_ctl` / `volume_serve` | done |
 | FSS5 | Removable volumes served from user space: the kernel-published volume node, the attach, serve, refusal, detach, unplug, server-loss and re-insert flows, the six driver bundles (ext4, FAT32, ADFS, ISO 9660, UDF, ARXFS), and the in-kernel removable path removed | done |
-| FSS6 | Network-served attachments, landing as `plans/SMB.md` SMB9a: the kernel-minted offer and its attach by the one principal it names, the presentations, owner and server detach, server-reported liveness, `MOUNT_LIST`'s owner and class, and the lanes that serve a multi-writer share concurrently and uncached | done |
+| FSS6 | Network-served attachments, landing as `plans/SMB.md` SMB9a: the kernel-minted offer and its attach by the one process it names, the presentations, owner and server detach, server-reported liveness, `MOUNT_LIST`'s owner and class, and the lanes that serve a multi-writer share concurrently and uncached | done |
 | FSS7 | Image-file attachments (`plans/DISK-IMAGES.md` DI3): a disk-image file's volume, its node under the kernel's image-volumes node, served by its format's bundle — the AmigaDOS driver (`affs`) among them — for its attacher, through the same served-volume registry | done |
 
 ## 0. Decisions (binding)
@@ -192,8 +192,12 @@ surprise removal, verified re-insert), `plans/FIX-IO.md` (deadlines, health),
 ## 6. Network attachments — FSS6
 
 - **Offer.** `fsserve_offer` — `CAP_FS_SERVE` — takes a `NetworkOffer`: the
-  `ServeOffer` (`FormatName::Smb3`), the uid it is for, a 16-byte volume key,
-  the source the mount table shows (`//host/share`), and its lanes. As
+  `ServeOffer` (`FormatName::Smb3`), the uid it is for, the process it is for
+  (the program that asked the server, as the kernel attested its request;
+  never the kernel's own), a 16-byte volume key, the source (`//host/share`),
+  whole, within `OFFER_SOURCE_MAX` — the mount table cuts it to what it shows
+  and marks the record cut — the label the volume is named from (a share's
+  name), and its lanes. As
   `volume_serve` does, the kernel mints the endpoint in the served range and
   the window, so the kernel is the endpoint's only caller, and answers the
   `ServeGrant` and an `OfferId`, never zero and never reused in a boot. An
@@ -217,12 +221,30 @@ surprise removal, verified re-insert), `plans/FIX-IO.md` (deadlines, health),
   working on are outstanding; a call is abandoned as in §0 once the server
   neither answers nor shows life for `SERVED_IDLE_NS`, and the caller stays
   killable throughout.
-- **Attach.** `fsserve_attach(offer, attach)` is called by the principal the
-  offer names, so every authority decision is made against the real caller;
-  anyone else is answered `NotFound`. It names the volume (a base name the
-  kernel suffixes through the shared volume-naming policy until one is free),
-  the presentation, an optional narrowing to read-only, and an optional
-  explicit target. The presentation is the identity map §0 applies to
+- **Standing.** The server reports how the volume's connection stands —
+  `Reconnecting`, `Unreachable`, `Reconnected` (`netattach::Standing`) — and
+  the mount table shows it (`Recovering`, `Unreachable`, `Available`), folded
+  with the proxy's own judgement of the server's conduct as the worse of the
+  two (`ServedState::availability`). A standing told before the attach holds
+  from the attach. `MountAvailability::Unreachable` is a network volume's
+  alone: every operation fails at once while the server is sought, the volume
+  stays attached, and a plain detach may go ahead.
+- **Attach.** `fsserve_attach(offer, attach)` is called by the process the
+  offer names, of the principal it names, so every authority decision is made
+  against the real caller; any other process — another principal's, or
+  another program of the same principal's — is answered `NotFound`. Offer
+  ids count up, so the binding, not their secrecy, is what keeps a program
+  from attaching the share another asked for. It carries the catalog name the volume
+  must take, exactly, or none, for the first free name the shared
+  volume-naming policy gives the offer's label, else its source, else
+  `network_<fingerprint>` (`NameBase::served`); the presentation; an optional
+  narrowing to read-only; and an optional explicit target. A chosen name the
+  policy keeps (judged before any lane is built) or one in use, and a target
+  that will not take the volume, are answered as such (`NetworkAttachReply`,
+  the outcome frame an image attach answers in too), the offer left to be
+  attached again; every name the policy gives taken fails the call
+  `AlreadyExists`. The naming and the publish-then-register step are the ones
+  image and device volumes use (`show_named`, `publish_and_register`). The presentation is the identity map §0 applies to
   removable volumes, generalised: *private* for a caller without
   `CAP_FS_MOUNT` — owner the caller, its primary group, directories
   `rwx------`, files `rw-------` — and, for a holder, also *shared* (the
@@ -239,7 +261,12 @@ surprise removal, verified re-insert), `plans/FIX-IO.md` (deadlines, health),
 - **Detach.** `volume_detach` succeeds for the attachment's owner without
   `CAP_FS_MOUNT`, and takes the endpoint down, which is how the server learns
   the volume is gone; `fsserve_ctl(offer, Withdraw)` lets the server retire
-  its own offer or attachment, after it has flushed what it holds.
+  its own offer or attachment, after it has flushed what it holds, and
+  `fsserve_ctl(offer, Abandon)`, which a server asks once the program the
+  offer is for has ended, retires an offer nobody holds at once and one an
+  attach holds as that attach lets go without taking it (`Busy` either way
+  for one held, attached or lost), so no offer outlives the program that
+  could attach it. A process has at most `OFFERS_PER_PROCESS` offers waiting.
 - **Retirement.** A volume its server withdraws, or whose server dies, leaves
   the namespace without the kernel waiting on the server's own lanes, unless
   the server last said it held writes it had not published: that one keeps its

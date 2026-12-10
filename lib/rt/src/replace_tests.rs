@@ -298,6 +298,7 @@ impl ReplaceFs for Medium {
         let node = &self.now.nodes[*file];
         Ok(FileStat {
             kind: FileKind::Regular,
+            acl: false,
             nlink: 1,
             size: node.data.len() as u64,
             allocated: node.data.len() as u64,

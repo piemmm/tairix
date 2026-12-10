@@ -2,7 +2,6 @@
 //! one `users_admin` password replacement.
 
 use alloc::string::String;
-use alloc::vec::Vec;
 use core::fmt;
 
 use tairix_abi::users_admin::UsersAdminRequest;
@@ -10,6 +9,7 @@ use tairix_abi::Errno;
 use tairix_help::HelpSource;
 use tairix_useradmin::{refusal, submit, AdminChannel};
 use tairix_users::{PasswordRecord, Salt, DEFAULT_ITERATIONS};
+use tairix_util::secret::{SecretRefusal, WipedBuf};
 
 use crate::command::{Command, Secret};
 
@@ -17,11 +17,13 @@ use crate::command::{Command, Secret};
 /// never a device.
 pub trait Terminal {
     /// Print `prompt` (no newline) and read one line with terminal echo
-    /// off; `None` on end-of-input.
+    /// off, into a buffer erased when it is dropped, so no copy of the
+    /// secret outlives its hashing.
     ///
-    /// Returned as raw bytes so the caller can zeroise the secret the
-    /// moment it has been hashed.
-    fn read_secret(&self, prompt: &str) -> Option<Vec<u8>>;
+    /// # Errors
+    ///
+    /// Why no line was read.
+    fn read_secret(&self, prompt: &str) -> Result<WipedBuf, SecretRefusal>;
 }
 
 /// The randomness the salt is drawn from (the kernel CSPRNG in
@@ -41,8 +43,8 @@ pub enum RunError {
     Refused(Errno),
     /// The two prompts did not agree.
     Mismatch,
-    /// Input ended before both prompts were answered.
-    NoInput,
+    /// A prompt was not answered, for this reason.
+    NoPassword(SecretRefusal),
     /// No randomness was available, so no salt could be drawn.
     NoEntropy,
     /// The password is outside the record format's length bounds.
@@ -58,7 +60,7 @@ impl fmt::Display for RunError {
         match self {
             Self::Refused(err) => f.write_str(refusal(*err)),
             Self::Mismatch => f.write_str("passwords do not match"),
-            Self::NoInput => f.write_str("no password was entered"),
+            Self::NoPassword(why) => write!(f, "no password was read: {why}"),
             Self::NoEntropy => f.write_str("no randomness available"),
             Self::BadPassword => f.write_str("password rejected (length bounds)"),
             Self::BadRecord => f.write_str("malformed password record"),
@@ -117,21 +119,15 @@ pub fn run(
 }
 
 /// Prompt twice with echo off and hash the confirmed password into its
-/// salted record, zeroising both plaintext buffers before returning.
+/// salted record; both plaintext buffers are erased as they drop.
 fn prompted_record(terminal: &dyn Terminal, entropy: &dyn SaltSource) -> Result<String, RunError> {
-    let mut first = terminal
+    let first = terminal
         .read_secret(FIRST_PROMPT)
-        .ok_or(RunError::NoInput)?;
-    let second = terminal.read_secret(REPEAT_PROMPT);
-    let built = second
-        .as_deref()
-        .ok_or(RunError::NoInput)
-        .and_then(|second| hash(&first, second, entropy));
-    first.fill(0);
-    if let Some(mut second) = second {
-        second.fill(0);
-    }
-    built
+        .map_err(RunError::NoPassword)?;
+    let second = terminal
+        .read_secret(REPEAT_PROMPT)
+        .map_err(RunError::NoPassword)?;
+    hash(&first, &second, entropy)
 }
 
 /// Hash a confirmed password into its salted PBKDF2 record.

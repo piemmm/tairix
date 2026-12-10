@@ -248,7 +248,8 @@ fn watched(key: [u8; 16]) -> bool {
     let watches = wiring.watches.expect("the change tables are wired");
     watches
         .claim(key, NameMatching::Exact, wiring.pressure)
-        .is_none()
+        .err()
+        == Some(tairix_kernel_core::fswatch::ClaimRefused::Fed)
 }
 
 /// `first` is listed under `identity` and `twin` beside it under a key of its

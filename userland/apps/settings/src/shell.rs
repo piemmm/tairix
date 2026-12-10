@@ -54,6 +54,7 @@ use crate::registry::{
     CATEGORIES,
 };
 use crate::saver::SaverEntry;
+use crate::sharing::{ShareReading, SharesKnown};
 use crate::sound::SoundReading;
 use crate::volumes::VolumeReading;
 use tairix_audio::stream::DeviceControl;
@@ -393,9 +394,15 @@ pub struct Shell {
     /// The mounted volumes the caller last read for the Storage pane, empty
     /// until it has.
     volumes: Vec<VolumeReading>,
+    /// What is known of the network shares among them: what the Sharing
+    /// pane lists.
+    shares: SharesKnown,
     /// The machine's boot-time configuration, or `None` while the read has
     /// not landed.
     config: Option<SystemConfig>,
+    /// Whether the configuration moved while no pane staging it was on show,
+    /// so the next such pane reads it again.
+    config_stale: bool,
     /// The machine readings the About and Date & Time panes state.
     machine: MachineFacts,
     /// The network readings the DNS pane states.
@@ -497,8 +504,10 @@ impl Shell {
             machine_zone: None,
             text: None,
             volumes: Vec::new(),
+            shares: SharesKnown::default(),
             wanted: Wanted::default(),
             config: None,
+            config_stale: false,
             machine: MachineFacts::default(),
             network: NetworkFacts::default(),
             accounts: AccountFacts::default(),
@@ -714,21 +723,49 @@ impl Shell {
     /// the rows unmeasured rather than showing defaults the reader could
     /// not have set; a store that simply does not exist decodes as the
     /// documented defaults and is a perfectly good reading.
-    pub fn adopt_config(&mut self, config: Option<SystemConfig>) {
-        self.config = config;
+    ///
+    /// A refused reading leaves a pane already showing one as it was, and
+    /// stale, so it is read again; a reading asked for before a move still
+    /// to be read leaves it stale too, and a reading of what it already shows
+    /// changes nothing. Answers whether the pane changed.
+    pub fn adopt_config(&mut self, config: Option<SystemConfig>) -> bool {
         self.wanted.landed(Reading::Config);
-        if let Some(form) = self.body.form_mut() {
-            form.adopt_config(self.config.as_ref());
+        if config.is_none() && self.config.is_some() {
+            self.config_stale = true;
+            return false;
         }
+        self.config_stale = self.wanted.holds(Reading::Config);
+        if config == self.config {
+            return false;
+        }
+        self.config = config;
+        if !self.body.stages_machine_settings() {
+            return false;
+        }
+        if self.body.mid_gesture() {
+            self.deferred = true;
+            return false;
+        }
+        let rebuilt = self
+            .body
+            .form_mut()
+            .is_some_and(|form| form.adopt_config(self.config.as_ref()));
         self.restate_footer();
+        rebuilt
     }
 
-    /// Adopt the machine readings the caller took.
-    pub fn adopt_machine(&mut self, machine: MachineFacts) {
+    /// Adopt the machine readings the caller took, answering whether the
+    /// pane changed.
+    pub fn adopt_machine(&mut self, machine: MachineFacts) -> bool {
+        if self.machine == machine {
+            return false;
+        }
         self.machine = machine;
-        if matches!(self.body, Body::Facts(_)) {
+        let states = matches!(self.body, Body::Facts(_));
+        if states {
             self.restate_body();
         }
+        states
     }
 
     /// Adopt a staged edit: what each plate and the band now say about it,
@@ -778,23 +815,135 @@ impl Shell {
 
     /// Whether the caller should read the mount table for this window.
     ///
-    /// Set when the Storage pane comes on show and cleared when a walk is
-    /// answered, so the volumes are as current as the last time the reader
-    /// looked at them without the pane ever waiting on a round trip.
+    /// Set when the Storage or Sharing pane comes on show, or the table moves
+    /// while one is, and cleared when a walk is answered, so the volumes are
+    /// as current as the last time the reader looked at them without the pane
+    /// ever waiting on a round trip.
     #[must_use]
     pub const fn volumes_wanted(&self) -> bool {
         self.wanted.holds(Reading::Volumes)
     }
 
-    /// Adopt the mounted volumes the caller walked the mount table for.
+    /// Adopt the mounted volumes the caller walked the mount table for —
+    /// `whole` where the walk read the table to its end — reporting into
+    /// `damage` the share rows it moved, and answering whether it restated
+    /// the Storage pane whole.
     ///
-    /// Requested, never awaited: the Storage pane opens on whatever has
-    /// arrived — nothing at all, at first — and rebuilds when it lands.
-    pub fn adopt_volumes(&mut self, volumes: Vec<VolumeReading>) {
-        self.volumes = volumes;
+    /// Requested, never awaited: a pane listing volumes opens on whatever
+    /// has arrived — nothing at all, at first — and is restated when it
+    /// lands. A walk refused partway leaves the last whole list of shares, or
+    /// none while none was read, and a walk finding what is already shown does
+    /// nothing.
+    pub fn adopt_volumes(
+        &mut self,
+        volumes: Vec<VolumeReading>,
+        whole: bool,
+        seat: (Rect, Scale, &Theme),
+        damage: &mut Region,
+    ) -> bool {
         self.wanted.landed(Reading::Volumes);
+        // A walk refused partway says nothing of the shares: the last whole
+        // list stands, or none while none has been read, and the pane says
+        // the walk failed.
+        let shares = if whole {
+            let mut shares: Vec<ShareReading> =
+                volumes.iter().filter_map(ShareReading::of).collect();
+            shares.sort_by(ShareReading::reader_cmp);
+            Some(shares.into())
+        } else {
+            self.shares.shares.clone()
+        };
+        let known = SharesKnown {
+            shares,
+            refused: !whole,
+        };
+        let volumes_moved = self.volumes != volumes;
+        let shares_moved = self.shares != known;
+        self.volumes = volumes;
+        if shares_moved {
+            self.shares = known;
+        }
         if matches!(self.body, Body::Volumes(_)) {
-            self.restate_body();
+            if volumes_moved {
+                self.restate_body();
+            }
+            return volumes_moved;
+        }
+        if shares_moved && self.states_shares() {
+            if self.body.mid_gesture() {
+                self.deferred = true;
+            } else {
+                self.restate_shares(seat, damage);
+            }
+        }
+        false
+    }
+
+    /// The machine's configuration moved, by this window's apply or anyone
+    /// else's: read again now if a pane staging it is on show, what the
+    /// reader has staged carried onto it, and otherwise when the next such
+    /// pane comes on show.
+    pub fn configuration_moved(&mut self) {
+        if self.body.stages_machine_settings() || self.wanted.holds(Reading::Config) {
+            // A read already on its way may predate the move: it is asked
+            // for again once it lands.
+            self.wanted.arm(Reading::Config);
+        } else {
+            self.config_stale = true;
+        }
+    }
+
+    /// The mount table moved: ask for it again if a pane listing its
+    /// volumes is on show, so a share reconnecting or a disc taken out is
+    /// shown as it happens.
+    pub fn mounts_moved(&mut self) {
+        if self.lists_volumes() {
+            self.wanted.arm(Reading::Volumes);
+        }
+    }
+
+    /// Whether the pane on show lists the mount table's volumes: the
+    /// Storage pane, or the Sharing pane's network shares.
+    fn lists_volumes(&self) -> bool {
+        matches!(self.body, Body::Volumes(_)) || self.states_shares()
+    }
+
+    /// Whether the pane on show lists the reader's network shares.
+    fn states_shares(&self) -> bool {
+        self.body
+            .composition()
+            .is_some_and(Composition::reads_shares)
+    }
+
+    /// Bring the Sharing pane's rows in line with what is known of the
+    /// shares.
+    fn restate_shares(&mut self, seat: (Rect, Scale, &Theme), damage: &mut Region) {
+        let known = self.shares.clone();
+        self.restate_form(seat, damage, |form, spot, drew| {
+            form.adopt_shares(&known, spot, drew);
+        });
+    }
+
+    /// Bring the pane's form in line with a reading through `adopt`,
+    /// reporting the rows it moved, or the pane laid out again where it
+    /// rebuilt them, and the resting pointer replayed where that moved what
+    /// lies under it.
+    fn restate_form(
+        &mut self,
+        seat: (Rect, Scale, &Theme),
+        damage: &mut Region,
+        adopt: impl FnOnce(&mut Form, ColumnPlace<'_>, &mut Region),
+    ) {
+        let (viewport, scale, theme) = seat;
+        let before = self.placement();
+        let frame = self.frame(viewport, scale, theme);
+        let _ = self.in_form(&frame, seat, damage, |form, _, spot, drew| {
+            adopt(form, spot, drew);
+            FormOutcome::Idle
+        });
+        self.refit(viewport, scale, theme, damage);
+        if self.placement() != before {
+            self.rehover(viewport, scale, theme, damage);
         }
     }
 
@@ -976,26 +1125,15 @@ impl Shell {
             self.deferred = true;
             return;
         }
-        let (viewport, scale, theme) = seat;
-        let before = self.placement();
         self.restate_cooling(seat, damage);
-        if self.placement() != before {
-            self.rehover(viewport, scale, theme, damage);
-        }
     }
 
-    /// Bring the pane's rows in line with the cooling service's reading,
-    /// reporting the rows it moved, or the pane laid out again where it
-    /// rebuilt them.
+    /// Bring the pane's rows in line with the cooling service's reading.
     fn restate_cooling(&mut self, seat: (Rect, Scale, &Theme), damage: &mut Region) {
-        let (viewport, scale, theme) = seat;
         let reading = self.cooling.clone();
-        let frame = self.frame(viewport, scale, theme);
-        let _ = self.in_form(&frame, seat, damage, |form, _, spot, drew| {
+        self.restate_form(seat, damage, |form, spot, drew| {
             form.adopt_cooling(&reading, spot, drew);
-            FormOutcome::Idle
         });
-        self.refit(viewport, scale, theme, damage);
     }
 
     /// Whether the pane on show is the Sound Effects pane.
@@ -1071,17 +1209,28 @@ impl Shell {
             return;
         }
         self.deferred = false;
+        // The cooling pane stages machine settings too, so what the gesture
+        // held back of the configuration is adopted below as well.
         if self.states_cooling() {
             self.restate_cooling(seat, damage);
-            return;
+        }
+        if self.states_shares() {
+            self.restate_shares(seat, damage);
         }
         let (sound, effects) = (self.states_sound(), self.states_effects());
+        let machine = self.body.stages_machine_settings();
         if let Some(form) = self.body.form_mut() {
             if sound {
                 form.adopt_sound(self.sound.as_ref());
             } else if effects {
                 form.adopt_effects(self.effects.as_ref());
             }
+            if machine {
+                let _ = form.adopt_config(self.config.as_ref());
+            }
+        }
+        if machine {
+            self.restate_footer();
         }
         let (viewport, scale, theme) = seat;
         self.refit(viewport, scale, theme, damage);
@@ -1421,12 +1570,15 @@ impl Shell {
         {
             self.files = Some(*asked);
         }
+        if acted == FormOutcome::ReadShares {
+            self.wanted.arm(Reading::Volumes);
+        }
         outcome_of(acted)
     }
 
     /// Build what the pane on show draws.
     fn restate_body(&mut self) {
-        let listed = matches!(self.body, Body::Volumes(_));
+        let listed = self.lists_volumes();
         let resolved = self.states_resolvers();
         let sounded = self.states_sound();
         let effected = self.states_effects();
@@ -1463,6 +1615,7 @@ impl Shell {
             civil: self.civil,
             machine_zone: self.machine_zone,
             volumes: &self.volumes,
+            shares: &self.shares,
             config: self.config.as_ref(),
             machine: &self.machine,
             network: &self.network,
@@ -1486,7 +1639,7 @@ impl Shell {
         // table is current each time the reader looks. Not on every rebuild:
         // adopting an answered walk rebuilds too, and re-arming there would
         // ask again for the table just handed over.
-        if !listed && matches!(self.body, Body::Volumes(_)) {
+        if !listed && self.lists_volumes() {
             self.wanted.arm(Reading::Volumes);
         }
         // The resolver set is live state the stack changes on its own, so
@@ -1531,7 +1684,7 @@ impl Shell {
         // Asked for when a pane that stages a machine setting comes on
         // show, for the same reason the mount table is: the store moves,
         // and a stale reading is a value the reader cannot account for.
-        if self.body.stages_machine_settings() && self.config.is_none() {
+        if self.body.stages_machine_settings() && (self.config.is_none() || self.config_stale) {
             self.wanted.arm(Reading::Config);
         }
         if self.states_files() && self.files.is_none() {
@@ -3597,6 +3750,8 @@ fn outcome_of(acted: FormOutcome) -> ShellOutcome {
         FormOutcome::ApplyFiles(document) => ShellOutcome::ApplyFiles(document),
         FormOutcome::LockScreen => ShellOutcome::LockScreen,
         FormOutcome::ChooseZone => ShellOutcome::ChooseZone,
+        // The walk it asks for is armed where the outcome is concluded.
+        FormOutcome::ReadShares => ShellOutcome::Changed,
         FormOutcome::PreviewScreensaver(document) => ShellOutcome::PreviewScreensaver(document),
         FormOutcome::Sound {
             device_id,

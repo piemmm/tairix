@@ -17,8 +17,8 @@ use tairix_abi::process::INIT_PID;
 use tairix_abi::reply::{decode_status_reply, STATUS_REPLY_LEN};
 use tairix_abi::sound_cue::{
     decode_cue_reply, Answer, CueOutcome, CueRequest, Silence, SoundEvent, CUE_REQUEST_MAX,
-    DEVMGR_UID, LOGIN_UID,
 };
+use tairix_abi::system_account::{DEVMGR_UID, LOGIN_UID};
 use tairix_abi::time::Time64;
 use tairix_abi::Errno;
 use tairix_hash::{BuildSipHash13, HashSeed};

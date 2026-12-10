@@ -28,14 +28,10 @@ pub enum DfError {
 }
 
 impl From<CallError> for DfError {
+    // The listing is ungated, so a denial is the service misbehaving, not an
+    // authority the user could be granted.
     fn from(err: CallError) -> Self {
-        match err {
-            // The mount-list query is ungated, so a denial is a
-            // service-level anomaly rather than a missing capability the
-            // user could grant; report it as such.
-            CallError::PermissionDenied => Self::Service(Errno::PermissionDenied),
-            CallError::Service(errno) => Self::Service(errno),
-        }
+        Self::Service(err.errno())
     }
 }
 

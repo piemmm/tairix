@@ -60,6 +60,7 @@ mod program {
                 kind: stat.kind,
                 nlink: stat.nlink,
                 mode: stat.mode,
+                acl: stat.acl,
                 size: stat.size,
                 allocated: stat.allocated,
                 uid: stat.uid,

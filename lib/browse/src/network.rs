@@ -10,27 +10,20 @@
 //! endpoint hands back the catalogue's own record of it, as it was displayed.
 
 use alloc::format;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::net::IpAddr;
 
-use tairix_abi::net_ipc::{if_name_str, IF_NAME_LEN};
-use tairix_discovery::catalogue::{Endpoint, Found, Listing, Source};
-use tairix_discovery::OwnedMembership;
+use tairix_abi::net_ipc::IF_NAME_LEN;
+use tairix_discovery::catalogue::{Endpoint, Found, Listing, Source, MIXED_SCRIPTS};
 use tairix_icon::IconKind;
-use tairix_net::addr::needs_zone;
-use tairix_net::dns::WireName;
-use tairix_util::utf8::shown;
 
 use crate::sort::{name_cmp, SortDirection, SortKey, SortMode};
 
 /// What the network location is called: its window's title, and the menu row
 /// that opens it.
 pub const NETWORK_TITLE: &str = "Network";
-
-/// What the type column says of an endpoint whose name mixes scripts.
-pub const MIXED_SCRIPTS_LABEL: &str = "Name mixes scripts";
 
 /// What the type column says of a row standing for what is not listed.
 pub const NOT_LISTED_LABEL: &str = "Not listed";
@@ -86,26 +79,16 @@ pub fn items(listing: Listing) -> Vec<NetworkItem> {
     items
 }
 
-/// Whether `text` mixes scripts the way an impersonation needs — Latin with
-/// Cyrillic or Greek, or any mixture no stricter UTS #39 restriction level
-/// admits — so the view can say it may not be what it looks like.
-fn mixes_scripts(text: &str) -> bool {
-    tairix_unicode::restriction_level(text)
-        == tairix_unicode::RestrictionLevel::MinimallyRestrictive
-}
-
 impl NetworkEndpoint {
     /// `endpoint` as it is shown.
     #[must_use]
     pub fn new(endpoint: Endpoint) -> Self {
-        let decoded = String::from_utf8_lossy(&endpoint.name);
-        let mixed = mixes_scripts(&decoded);
-        let name = shown(&decoded).into_owned();
+        let name = endpoint.shown_name();
         Self {
-            address: reached_at(&endpoint),
-            membership: membership(&endpoint.membership),
-            name,
-            mixed,
+            address: endpoint.reached_at(),
+            membership: endpoint.shown_membership(),
+            name: name.text,
+            mixed: name.mixes_scripts,
             endpoint,
         }
     }
@@ -153,7 +136,7 @@ impl NetworkEndpoint {
     #[must_use]
     pub const fn kind_label(&self) -> &'static str {
         if self.mixed {
-            return MIXED_SCRIPTS_LABEL;
+            return MIXED_SCRIPTS;
         }
         match self.endpoint.found {
             Found::Advertised | Found::Both => "File server",
@@ -191,10 +174,7 @@ impl Omission {
     /// `count` endpoints from `source`, learned on `interface`, held back.
     #[must_use]
     pub fn new(interface: [u8; IF_NAME_LEN], source: &Source, count: usize) -> Self {
-        let source = match source {
-            Source::Address(address) => spelled_address(*address, Some(interface)),
-            Source::Host(host) => WireName(host).to_string(),
-        };
+        let source = source.shown(interface);
         Self {
             interface,
             label: format!("{count} more from {source}"),
@@ -407,33 +387,6 @@ fn reach_order(endpoint: &NetworkEndpoint) -> (Option<IpAddr>, Option<&[u8]>) {
         endpoint.endpoint.addresses.first().copied(),
         endpoint.endpoint.host.as_deref(),
     )
-}
-
-/// Where `endpoint` is reached, as shown.
-fn reached_at(endpoint: &Endpoint) -> String {
-    match (endpoint.addresses.first(), &endpoint.host) {
-        (Some(&address), _) => spelled_address(address, endpoint.interface),
-        (None, Some(host)) => WireName(host).to_string(),
-        (None, None) => String::new(),
-    }
-}
-
-/// `address`, qualified by the link it was met on when it names a host only
-/// within one (RFC 4007 §11).
-fn spelled_address(address: IpAddr, interface: Option<[u8; IF_NAME_LEN]>) -> String {
-    match interface.filter(|_| needs_zone(address)) {
-        Some(zone) => format!("{address}%{}", if_name_str(&zone)),
-        None => format!("{address}"),
-    }
-}
-
-/// What a computer said it belongs to, as shown.
-fn membership(membership: &OwnedMembership) -> String {
-    match membership {
-        OwnedMembership::Workgroup(name) => shown(name).into_owned(),
-        OwnedMembership::Domain(name) => format!("{} (domain)", shown(name)),
-        OwnedMembership::Unstated => String::new(),
-    }
 }
 
 #[cfg(test)]

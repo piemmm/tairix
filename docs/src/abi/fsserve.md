@@ -129,43 +129,68 @@ resource its node carries.
 ## Network volumes
 
 A network filesystem server holds `CAP_FS_SERVE` and is admitted from a signed
-bundle; it serves no volume grant. It offers each volume to the one principal
-that may attach it, and the kernel mints the endpoint and the window as it
-does at `volume_serve`.
+bundle; it serves no volume grant. It offers each volume to the one program
+that may attach it — a process of the principal it is for — and the kernel
+mints the endpoint and the window as it does at `volume_serve`.
 
 | No. | Name             | Arguments                                         | Returns          |
 |-----|------------------|---------------------------------------------------|------------------|
 | 159 | `fsserve_offer`  | `NetworkOffer`, grant buffer                      | `OFFER_GRANT_LEN` |
-| 160 | `fsserve_attach` | offer, `NetworkAttach`, reply buffer              | `ATTACH_REPLY_LEN` |
+| 160 | `fsserve_attach` | offer, `NetworkAttach`, reply buffer              | `ATTACH_OUTCOME_LEN` |
 | 161 | `fsserve_ctl`    | offer, `FsserveCtl`                               | `errno`          |
 
 - A `NetworkOffer` (`lib/abi/src/netattach.rs`, at most `NETWORK_OFFER_MAX`)
   is a `ServeFrame` over a network `FormatName` (`smb3`), the uid it is for,
-  its lanes, a 16-byte key, and the source the mount table shows
-  (`//host/share`). It is answered with an `OfferGrant` (32 bytes): the
+  the process it is for — the program that asked the server for it, which the
+  server knows as the kernel attested its request, never the kernel's own —
+  its lanes, a 16-byte key, the source (`//host/share`, spelled by
+  `netshare_ipc::ShareSource`), whole, at most `OFFER_SOURCE_MAX` bytes —
+  the mount table cuts what it cannot show and marks the record cut — and
+  the label the volume calls itself, a share's name, at most
+  `OFFER_LABEL_MAX` bytes. It is answered with an `OfferGrant` (32 bytes): the
   `ServeGrant` and the `OfferId`, never zero and never reused in a boot. An
   offer mounts nothing. Only a server the kernel admitted from a signed bundle
   may make one: the volume's identity is derived from the server's attested
   application identity, the principal and the key, so a server never names a
   local volume, or another server's.
-- `fsserve_attach` is called by the principal the offer names; to anyone else
-  the offer does not exist (`NotFound`). A `NetworkAttach` names the volume (a
-  base name the kernel suffixes through the shared naming policy until one is
-  free), its presentation, a narrowing to read-only, and optionally a target
-  it is also bound at. *Private* — owner the caller, its primary group,
+- `fsserve_attach` is called by the process the offer names, of the principal
+  it names; to any other — another principal's, or another program of the
+  same principal's — the offer does not exist (`NotFound`). Offer ids count
+  up, so this, not their secrecy, is what keeps one program from attaching
+  the share another asked for. A `NetworkAttach` carries the
+  catalog name the volume must take, or none, for the first free name the
+  shared naming policy gives the offer's label, else its source, else
+  `network_<fingerprint>`; its presentation; a narrowing to read-only; and
+  optionally a target it is also bound at. *Private* — owner the caller, its primary group,
   `rwx------` and `rw-------` — is anyone's; *shared* (the storage group,
   `rwxrwx---`, `rw-rw----`) and *explicit* (an owner, group and modes held to
   the permission bits) need `CAP_FS_MOUNT`. Every node is presented so,
   whatever owner the server claims to record, and no security record is
-  stored through it; a node the server marks read-only loses its write bits. The volume appears at `/Storage/<name>`, `noexec`; the
-  reply (56 bytes) is its identity and the name it took. A target refused
-  leaves the offer to be attached again.
+  stored through it; a node the server marks read-only loses its write bits. The volume appears at `/Storage/<name>`, `noexec`. The reply
+  is a `NetworkAttachReply` (64 bytes, the outcome frame an image attach
+  answers in too): the volume's identity and the name it took, or the errno
+  a name chosen (`OutOfRange` for one the policy keeps, checked before the
+  lanes are built; `AlreadyExists` for one in use) or a target was refused
+  with, nothing attached and the offer left to be attached again. Every name
+  the policy gives taken fails the call `AlreadyExists`.
 - `fsserve_ctl` is the server's word on an offer it made: `Alive` while calls
   it is working on are outstanding — a network server touches no volume grant,
   so this is what keeps a slow call from being abandoned after
-  `SERVED_IDLE_NS` — and `Withdraw`, which retires the offer or its volume
-  without waiting on the server's own lanes. Another process naming the offer
-  is answered `NotFound`.
+  `SERVED_IDLE_NS` — `Withdraw`, which retires the offer or its volume
+  without waiting on the server's own lanes, and `Abandon`, what a server asks
+  once the program the offer is for has ended, so an offer nobody attached
+  does not outlive it. It retires an offer nobody holds at once. One an attach
+  holds is answered `Busy` and retired as that attach lets go, unless the
+  attach took it; one attached, or lost — which is its owner's to detach — is
+  refused `Busy`. An offer is held for at most `OFFERS_PER_PROCESS` (eight)
+  attaches of one process; a further offer for it is refused
+  `LimitExceeded`. `Reconnecting`,
+  `Unreachable` and `Reconnected` are how the volume's connection stands
+  (`netattach::Standing`), which the mount table shows as `Recovering`,
+  `Unreachable` and `Available` — told before the attach too, and held
+  until the server says otherwise — so no listing calls a share its server
+  cannot reach available. Another process naming the offer is answered
+  `NotFound`.
 - `volume_detach` retires an attached network volume for its owner, or any
   caller holding `CAP_FS_MOUNT`, and takes its endpoint down; the server
   learns the volume is gone by its endpoint going. A volume whose server is

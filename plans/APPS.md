@@ -902,7 +902,8 @@ platform floor).
   (`-h` takes the GNU human-readable meaning — short help is `-?`/`--help` —
   and the invented `--long` synonym is retired; long format shows numeric
   owner/group, the GNU numeric fallback, beside the link count the
-  filesystem records; the sort
+  filesystem records, and marks with GNU's `+` an entry an access-control
+  list decides; the sort
   key is name by default, `-S` size, `-t` time, `-X` extension, `-v` natural
   version order (the coreutils manual's version sort, §30), `-U`/`-f` no sort (directory
   order, `-f` also enabling `-a` and disabling `-l`/`-s`), or `--sort=WORD`

@@ -31,7 +31,7 @@ use crate::registry::{Category, Location, Pane, PaneContent, StripRow, CATEGORIE
 use crate::saver::SaverEntry;
 use crate::shell::{Shell, ShellOutcome};
 use crate::test_support::{
-    click, clicked, damage, opaque, raspberry_pi, row_at, rows, theme, WIDE,
+    click, clicked, damage, opaque, raspberry_pi, row_at, rows, theme, walked, WIDE,
 };
 use crate::volumes::VolumeReading;
 use tairix_controls::testkit::covers;
@@ -3006,6 +3006,7 @@ fn a_composed_panes_settings_are_the_labels_its_rows_actually_draw() {
         (Pane::LockScreen, Composition::LockScreen),
         (Pane::Language, Composition::Language),
         (Pane::Files, Composition::Files),
+        (Pane::Sharing, Composition::Sharing),
     ] {
         let row = pane.locate().expect("a located pane").1;
         assert_eq!(row.settings, composition.labels().as_slice(), "{pane:?}");
@@ -3239,7 +3240,10 @@ fn the_storage_pane_asks_for_the_mount_table_only_when_it_is_on_show() {
     shell.go_to_for_test(STORAGE, WIDE, Scale::ONE, &theme, &mut sink);
     assert!(shell.volumes_wanted(), "the pane on show asked for nothing");
 
-    shell.adopt_volumes(alloc::vec![volume(b"arx0p2", b"/System", 1024, 768)]);
+    walked(
+        &mut shell,
+        alloc::vec![volume(b"arx0p2", b"/System", 1024, 768)],
+    );
     assert!(
         !shell.volumes_wanted(),
         "an answered walk was asked for again"
@@ -3274,10 +3278,13 @@ fn the_storage_pane_opens_on_what_has_arrived_and_grows_when_the_rest_does() {
     assert!(empty.is_empty());
     let bare = shell.pane_height(600, Scale::ONE, &theme);
 
-    shell.adopt_volumes(alloc::vec![
-        volume(b"arx0p2", b"/System", 1024, 768),
-        volume(b"arx0p3", b"/Users", 4096, 1024),
-    ]);
+    walked(
+        &mut shell,
+        alloc::vec![
+            volume(b"arx0p2", b"/System", 1024, 768),
+            volume(b"arx0p3", b"/Users", 4096, 1024),
+        ],
+    );
     let readings = shell
         .readings_for_test()
         .expect("the storage pane draws its volumes");
@@ -3300,11 +3307,14 @@ fn the_storage_panes_column_scrolls_a_detent_by_the_wheel_step_through_cut_cards
     let mut shell = shell();
     let mut sink = damage();
     shell.go_to_for_test(STORAGE, short, Scale::ONE, &theme, &mut sink);
-    shell.adopt_volumes(alloc::vec![
-        volume(b"a", b"/Storage/a", 8, 4),
-        volume(b"b", b"/Storage/b", 8, 4),
-        volume(b"c", b"/Storage/c", 8, 4),
-    ]);
+    walked(
+        &mut shell,
+        alloc::vec![
+            volume(b"a", b"/Storage/a", 8, 4),
+            volume(b"b", b"/Storage/b", 8, 4),
+            volume(b"c", b"/Storage/c", 8, 4),
+        ],
+    );
     shell.lay_out(short, Scale::ONE, &theme);
 
     let frame = shell.frame(short, Scale::ONE, &theme);
@@ -3368,10 +3378,13 @@ fn the_storage_pane_offers_no_control_to_act_on() {
     let mut shell = shell();
     let mut sink = damage();
     shell.go_to_for_test(STORAGE, short, Scale::ONE, &theme, &mut sink);
-    shell.adopt_volumes(alloc::vec![
-        volume(b"a", b"/Storage/a", 8, 4),
-        volume(b"b", b"/Storage/b", 8, 4),
-    ]);
+    walked(
+        &mut shell,
+        alloc::vec![
+            volume(b"a", b"/Storage/a", 8, 4),
+            volume(b"b", b"/Storage/b", 8, 4),
+        ],
+    );
     shell.lay_out(short, Scale::ONE, &theme);
     assert!(shell.form_for_test().is_none());
 
@@ -3401,27 +3414,30 @@ fn the_storage_pane_draws_in_both_themes_and_at_both_densities() {
         for scale in [Scale::ONE, Scale::from_percent(200).expect("a valid scale")] {
             install_test_transport();
             let mut shell = shell_at(STORAGE);
-            shell.adopt_volumes(alloc::vec![
-                volume(b"arx0p2", b"/System", 1024, 768),
-                // One that reports no capacity at all: it must render its
-                // stated absence rather than a bar of nothing.
-                VolumeReading::of(
-                    &MountRecord::new(
-                        b"",
-                        b"/",
-                        b"tairixfs",
-                        MountFlags::READ_ONLY,
-                        MountVolumeState {
-                            usage: VolumeStats::default(),
-                            availability: MountAvailability::Degraded,
-                            medium: None,
-                        },
-                        [0; 16],
+            walked(
+                &mut shell,
+                alloc::vec![
+                    volume(b"arx0p2", b"/System", 1024, 768),
+                    // One that reports no capacity at all: it must render its
+                    // stated absence rather than a bar of nothing.
+                    VolumeReading::of(
+                        &MountRecord::new(
+                            b"",
+                            b"/",
+                            b"tairixfs",
+                            MountFlags::READ_ONLY,
+                            MountVolumeState {
+                                usage: VolumeStats::default(),
+                                availability: MountAvailability::Degraded,
+                                medium: None,
+                            },
+                            [0; 16],
+                        )
+                        .expect("a well-formed record"),
                     )
-                    .expect("a well-formed record"),
-                )
-                .expect("shown"),
-            ]);
+                    .expect("shown"),
+                ],
+            );
             shell.lay_out(WIDE, scale, &theme);
             let mut surface = Surface::new(WIDE.width, WIDE.height).expect("a surface");
             shell.render(&mut surface, WIDE, scale, opaque(&theme), &mut NoArtwork);

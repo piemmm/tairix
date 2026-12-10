@@ -96,8 +96,6 @@ pub use code::stage_code;
 
 pub mod copy;
 
-pub mod follow;
-
 pub mod io;
 
 pub mod keys;
@@ -2602,21 +2600,24 @@ pub fn fsserve_offer(
 }
 
 /// Attach the network volume `offer` names, as `attach` asks
-/// (`SyscallNumber::FSSERVE_ATTACH`).
+/// (`SyscallNumber::FSSERVE_ATTACH`). A name or target that will not take the
+/// volume is answered as such
+/// ([`NetworkAttachReply`](tairix_abi::netattach::NetworkAttachReply)), the
+/// offer left to be attached again.
 ///
 /// # Errors
 ///
 /// `attach`'s refusal to encode, or the kernel's: [`Errno::NotFound`] for an
 /// offer not made for the caller, [`Errno::PermissionDenied`] for a
-/// presentation or target it may not ask for.
+/// presentation it may not ask for.
 pub fn fsserve_attach(
     offer: tairix_abi::netattach::OfferId,
     attach: &tairix_abi::netattach::NetworkAttach<'_>,
-) -> Result<tairix_abi::netattach::AttachReply, Errno> {
-    use tairix_abi::netattach::{AttachReply, ATTACH_REPLY_LEN, NETWORK_ATTACH_MAX};
+) -> Result<tairix_abi::netattach::NetworkAttachReply, Errno> {
+    use tairix_abi::netattach::{NetworkAttachReply, ATTACH_OUTCOME_LEN, NETWORK_ATTACH_MAX};
     let mut frame = [0u8; NETWORK_ATTACH_MAX];
     let len = attach.encode(&mut frame)?;
-    let mut reply = [0u8; ATTACH_REPLY_LEN];
+    let mut reply = [0u8; ATTACH_OUTCOME_LEN];
     // SAFETY: as `fsserve_offer`: both pairs are live local arrays the kernel
     // validates before touching.
     let ret = unsafe {
@@ -2633,7 +2634,7 @@ pub fn fsserve_attach(
         )
     };
     let answered = count_result(ret, reply.len()).map_err(Errno::from_syscall)?;
-    AttachReply::decode(reply.get(..answered).ok_or(Errno::OutOfRange)?)
+    NetworkAttachReply::decode(reply.get(..answered).ok_or(Errno::OutOfRange)?)
 }
 
 /// Attach the volume the disk-image file open as `fd` holds, as `attach`
@@ -2661,12 +2662,11 @@ pub fn image_attach(
     attach: &tairix_abi::imageattach::ImageAttach<'_>,
     dir: Option<u32>,
 ) -> Result<tairix_abi::imageattach::ImageAttachReply, Errno> {
-    use tairix_abi::imageattach::{
-        ImageAttachReply, IMAGE_ATTACH_MAX, IMAGE_ATTACH_REPLY_LEN, IMAGE_NO_DIRECTORY,
-    };
+    use tairix_abi::imageattach::{ImageAttachReply, IMAGE_ATTACH_MAX, IMAGE_NO_DIRECTORY};
+    use tairix_abi::netattach::ATTACH_OUTCOME_LEN;
     let mut frame = [0u8; IMAGE_ATTACH_MAX];
     let len = attach.encode(&mut frame)?;
-    let mut reply = [0u8; IMAGE_ATTACH_REPLY_LEN];
+    let mut reply = [0u8; ATTACH_OUTCOME_LEN];
     // SAFETY: as `fsserve_attach`: both pairs are live local arrays the kernel
     // validates before touching.
     let ret = unsafe {
@@ -2775,7 +2775,7 @@ pub fn fsserve_ctl(
     let ret = unsafe {
         raw_syscall(
             NUM_FSSERVE_CTL,
-            [offer.get(), u64::from(op as u32), 0, 0, 0, 0],
+            [offer.get(), u64::from(op.as_u32()), 0, 0, 0, 0],
         )
     };
     status(ret.cast_signed())
@@ -9297,7 +9297,7 @@ mod tests {
         use tairix_abi::fsserve::{Lanes, ServeOffer};
         use tairix_abi::netattach::{
             FsserveCtl, NetworkAttach, NetworkOffer, OfferId, Presentation, ATTACH_HEAD_LEN,
-            ATTACH_REPLY_LEN, OFFER_GRANT_LEN,
+            ATTACH_OUTCOME_LEN, OFFER_GRANT_LEN,
         };
         let offer = NetworkOffer {
             serve: ServeOffer {
@@ -9311,9 +9311,11 @@ mod tests {
                 format: tairix_abi::volume::FormatName::Smb3,
             },
             for_uid: 1000,
+            for_process: tairix_abi::ProcId::from_raw([3; 16]),
             key: [7; 16],
             lanes: Lanes::new(4, 64 * 1024).expect("lanes"),
             source: "//nas/share",
+            label: "share",
         };
         // A grant the kernel never wrote is refused before any window is
         // built over it.
@@ -9321,29 +9323,49 @@ mod tests {
             assert_eq!(fsserve_offer(&offer).err(), Some(Errno::LengthOutOfRange));
         });
         assert_eq!(number, NUM_FSSERVE_OFFER);
-        assert_eq!(args[1], 44 + 11);
+        assert_eq!(
+            args[1],
+            60 + 11 + 5,
+            "the source and the label follow the head"
+        );
         assert_eq!(args[3], OFFER_GRANT_LEN as u64);
         let attach = NetworkAttach {
-            name: "share",
+            name: Some("share"),
             presentation: Presentation::Private,
             read_only: false,
             target: None,
         };
         let id = OfferId::new(9).expect("an offer");
-        let (number, args) = capture(ATTACH_REPLY_LEN as u64, || {
+        // An outcome the kernel never wrote is no outcome at all.
+        let (number, args) = capture(ATTACH_OUTCOME_LEN as u64, || {
             assert_eq!(fsserve_attach(id, &attach).err(), Some(Errno::OutOfRange));
         });
         assert_eq!(number, NUM_FSSERVE_ATTACH);
-        let frame = ATTACH_HEAD_LEN + attach.name.len();
+        let frame = ATTACH_HEAD_LEN + "share".len();
         assert_eq!(
             (args[0], args[2], args[4]),
-            (9, frame as u64, ATTACH_REPLY_LEN as u64)
+            (9, frame as u64, ATTACH_OUTCOME_LEN as u64)
         );
-        let (number, args) = capture(0, || {
-            assert_eq!(fsserve_ctl(id, FsserveCtl::Withdraw), Ok(()));
+        let (_, args) = capture(ATTACH_OUTCOME_LEN as u64, || {
+            let unnamed = NetworkAttach {
+                name: None,
+                ..attach
+            };
+            let _ = fsserve_attach(id, &unnamed);
         });
-        assert_eq!(number, NUM_FSSERVE_CTL);
-        assert_eq!(&args[..2], &[9, 2]);
+        assert_eq!(args[2], ATTACH_HEAD_LEN as u64, "no name, no name bytes");
+        // Each op travels as the one encoding the ABI defines for it.
+        let unreachable = FsserveCtl::Standing(tairix_abi::netattach::Standing::Unreachable);
+        for op in [FsserveCtl::Abandon, FsserveCtl::Withdraw, unreachable] {
+            let (number, args) = capture(0, || assert_eq!(fsserve_ctl(id, op), Ok(())));
+            assert_eq!(number, NUM_FSSERVE_CTL);
+            assert_eq!(&args[..2], &[9, u64::from(op.as_u32())], "{op:?}");
+        }
+        assert_ne!(
+            unreachable.as_u32(),
+            FsserveCtl::Withdraw.as_u32(),
+            "a standing travels as its own op"
+        );
         let (number, args) = capture(0, || assert_eq!(view_unbind("/Storage/x"), Ok(())));
         assert_eq!(number, NUM_VIEW_UNBIND);
         assert_eq!(args[1], 10);
@@ -9356,20 +9378,13 @@ mod tests {
             adopt: false,
             file_name: None,
         };
-        let (number, args) = capture(
-            tairix_abi::imageattach::IMAGE_ATTACH_REPLY_LEN as u64,
-            || {
-                assert_eq!(image_attach(5, &image, None).err(), Some(Errno::OutOfRange));
-            },
-        );
+        let (number, args) = capture(ATTACH_OUTCOME_LEN as u64, || {
+            assert_eq!(image_attach(5, &image, None).err(), Some(Errno::OutOfRange));
+        });
         assert_eq!(number, NUM_IMAGE_ATTACH);
         assert_eq!(
             (args[0], args[2], args[4]),
-            (
-                5,
-                ATTACH_HEAD_LEN as u64,
-                tairix_abi::imageattach::IMAGE_ATTACH_REPLY_LEN as u64
-            )
+            (5, ATTACH_HEAD_LEN as u64, ATTACH_OUTCOME_LEN as u64)
         );
     }
 
@@ -12064,6 +12079,7 @@ mod tests {
     fn file_stat_decodes_the_record() {
         let stat = FileStat {
             kind: tairix_abi::FileKind::Regular,
+            acl: false,
             nlink: 1,
             size: 1234,
             allocated: 4096,

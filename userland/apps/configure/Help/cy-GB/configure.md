@@ -90,6 +90,11 @@ dan sylw yn arafach — nid yw byth yn newid canlyniad.
   gilobeitiau pan fyddant yn segur ac yn fegabeitiau pan fyddant yn
   llawn: mae'r gyllideb yn cario llawer o gysylltiadau tawel neu lai o
   rai prysur, fel y mae'r llwyth mewn gwirionedd.
+- `smb.dialect.floor` — `3.0`, `3.0.2` neu `3.1.1`: y fersiwn hynaf o
+  SMB y cyrhaeddir cyfran rwydwaith â hi. Mae `3.0` (y rhagosodiad) yn
+  cyrraedd pob gweinydd y gall y system hon ei gyrraedd; mae isafswm uwch
+  yn gwrthod gweinydd na all ei siarad, gan gynnwys pan wneir cysylltiad a
+  ollyngwyd eto. Mae pob cysylltiad wedi'i amgryptio, beth bynnag a ddewisir.
 - `time.servers` — `none` neu restr o weinyddion amser rhwydwaith wedi
   eu gwahanu â choma, pob un yn enw gwesteiwr neu'n gyfeiriad. Nid yw
   `none` (y diofyn) yn enwi gweinydd o'ch eiddo chi: caiff y cloc ei osod

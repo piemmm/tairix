@@ -84,6 +84,18 @@ Dateimanagers und des Befehls `mount` —, und ein Datenträger, dessen Format
 keine feste Kapazität kennt, sagt das, statt einen Balken zu zeigen. `df` meldet
 dieselben Zahlen in einer Shell.
 
+**Sharing** listet die verbundenen Netzwerkfreigaben auf, die Sie sehen
+können, in der Reihenfolge, in der Sie sie nachschlagen würden — den Namen
+jeder Freigabe, den Rechner, auf dem sie liegt, wo sie gezeigt wird, ob sie
+nur lesbar ist oder *shared by an administrator*,
+und ob ihr Server *connected*, *reconnecting*, *unreachable* oder *degraded*
+ist — und legt die älteste SMB-Version fest, mit der eine Freigabe erreicht
+werden darf; die Änderung wartet auf *Apply*, das nach einem Konto fragt, das
+sie ändern darf. Jede Verbindung ist verschlüsselt, gleich welche Version
+gewählt ist. Verbinden Sie eine Freigabe mit `mount` und
+trennen Sie sie mit `unmount`; dieser Rechner selbst bietet anderen
+Rechnern noch nichts an.
+
 **Files** legt fest, wie der Dateimanager arbeitet: wo sich ein neues Fenster
 öffnet und wie es anzeigt und ordnet, was es auflistet, ob es die Orte-Leiste
 und die Werkzeugleiste zeigt, ob Ordner oben bleiben, welche Namensendungen und

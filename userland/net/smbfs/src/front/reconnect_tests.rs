@@ -8,6 +8,7 @@ use core::cell::Cell;
 
 use tairix_abi::driver::filesystem::{NodeKind, NodeSecurity};
 use tairix_abi::fsserve::{decode_reply, Answer, Request, Span};
+use tairix_abi::netattach::Standing;
 use tairix_abi::netshare_ipc::{MountState, NetshareReply, NetshareRequest};
 use tairix_abi::DriverError;
 
@@ -293,10 +294,19 @@ fn past_the_grace_window_every_call_fails_at_once_until_its_server_is_back() {
     let (_, server) = bench.world().servers.remove(0);
     cut(&mut bench);
     assert_eq!(listed(&mut bench), MountState::Reconnecting);
+    assert_eq!(
+        reported(&mut bench, offer),
+        [Standing::Reconnecting],
+        "the mount table is told as the mounts listing is"
+    );
     bench.pass(DEFAULT_GRACE_NS);
     assert!(bench.logged(MOUNTS_LOST));
     assert!(bench.logged(WRITE_BACK_LOST), "what was held never went");
     assert_eq!(listed(&mut bench), MountState::Lost);
+    assert_eq!(
+        reported(&mut bench, offer),
+        [Standing::Reconnecting, Standing::Unreachable]
+    );
     let ticket = bench.serve(offer, &Request::NodeInfo { node: file });
     assert!(!waiting(&mut bench, offer, ticket), "answered at once");
     assert_eq!(
@@ -309,10 +319,27 @@ fn past_the_grace_window_every_call_fails_at_once_until_its_server_is_back() {
     assert!(bench.logged(RECONNECTED), "still tried");
     assert_eq!(listed(&mut bench), MountState::Serving);
     assert_eq!(
+        reported(&mut bench, offer),
+        [
+            Standing::Reconnecting,
+            Standing::Unreachable,
+            Standing::Reconnected
+        ]
+    );
+    assert_eq!(
         read(&mut bench, offer, file, 0, 32),
         b"",
         "nothing ever reached it"
     );
+}
+
+/// What the kernel was told of `offer`'s connection, in order.
+fn reported(bench: &mut Bench, offer: tairix_abi::netattach::OfferId) -> Vec<Standing> {
+    bench
+        .world()
+        .volume(offer)
+        .map(|volume| volume.standings.clone())
+        .unwrap_or_default()
 }
 
 #[test]
@@ -434,5 +461,56 @@ fn an_unmount_with_its_server_gone_loses_what_was_held_and_says_so() {
     assert!(
         reply.state.unpublished,
         "the kernel told bytes were held that never went"
+    );
+}
+
+#[test]
+fn a_connection_made_again_is_held_to_the_floor_lowered_while_it_was_down() {
+    use tairix_abi::netshare_ipc::DialectFloor;
+    use tairix_smb::negotiate::Dialect;
+    use tairix_smb::peer::PeerConfig;
+    let mut world = crate::testing::World::serving(PeerConfig::new(Dialect::Smb302));
+    world.floor = DialectFloor::Smb302;
+    let (mut bench, _offer) = mounted_in(world, false);
+    // The server now speaks 3.0 alone, and the floor is lowered to let it.
+    bench.world().servers[0].1 = PeerConfig::new(Dialect::Smb300);
+    bench.move_floor(DialectFloor::Smb300);
+    cut(&mut bench);
+    assert!(
+        bench.logged(RECONNECTED),
+        "made again under the floor in force now, not the one it was made under"
+    );
+    assert_eq!(listed(&mut bench), MountState::Serving);
+}
+
+#[test]
+fn a_connection_made_again_is_held_to_the_floor_raised_while_it_was_down() {
+    use tairix_abi::netshare_ipc::DialectFloor;
+    use tairix_smb::negotiate::Dialect;
+    use tairix_smb::peer::PeerConfig;
+    let (mut bench, offer) = mounted_in(
+        crate::testing::World::serving(PeerConfig::new(Dialect::Smb302)),
+        false,
+    );
+    bench.move_floor(DialectFloor::Smb311);
+    cut(&mut bench);
+    assert!(
+        !bench.logged(RECONNECTED),
+        "the server speaks nothing as new as the floor now asks"
+    );
+    assert_eq!(listed(&mut bench), MountState::Reconnecting);
+    bench.pass(DEFAULT_GRACE_NS);
+    assert_eq!(listed(&mut bench), MountState::Lost);
+    bench.move_floor(DialectFloor::Smb300);
+    bench.pass(RETRY_MAX_NS);
+    assert!(bench.logged(RECONNECTED), "lowered again, it is reached");
+    assert_eq!(listed(&mut bench), MountState::Serving);
+    assert_eq!(
+        reported(&mut bench, offer),
+        [
+            Standing::Reconnecting,
+            Standing::Unreachable,
+            Standing::Reconnected
+        ]
     );
 }

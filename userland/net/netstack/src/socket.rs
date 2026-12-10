@@ -2297,13 +2297,19 @@ impl SocketService {
     /// Route one engine receive [`StackEvent`] the logical interface
     /// `arrival` raised to the sockets that should receive it, returning an
     /// encoded delivery per matching socket: a [`SocketDatagram`] for a
-    /// [`StackEvent::UdpDatagram`], or a [`SocketEcho`] for a
+    /// [`StackEvent::UdpDatagram`], stamped as taken from its interface at
+    /// monotonic `received`, or a [`SocketEcho`] for a
     /// [`StackEvent::EchoReply`] or [`StackEvent::EchoError`]. Any other event
     /// yields nothing.
     #[must_use]
-    pub fn deliver(&self, event: &StackEvent, arrival: [u8; IF_NAME_LEN]) -> Vec<Delivery> {
+    pub fn deliver(
+        &self,
+        event: &StackEvent,
+        arrival: [u8; IF_NAME_LEN],
+        received: Duration64,
+    ) -> Vec<Delivery> {
         match event {
-            StackEvent::UdpDatagram { .. } => self.deliver_datagram(event, arrival),
+            StackEvent::UdpDatagram { .. } => self.deliver_datagram(event, arrival, received),
             StackEvent::EchoReply {
                 source,
                 identifier,
@@ -2391,7 +2397,12 @@ impl SocketService {
     /// Route one [`StackEvent::UdpDatagram`] to the datagram sockets that
     /// should receive it, returning an encoded [`SocketDatagram`] delivery
     /// per matching socket.
-    fn deliver_datagram(&self, event: &StackEvent, arrival: [u8; IF_NAME_LEN]) -> Vec<Delivery> {
+    fn deliver_datagram(
+        &self,
+        event: &StackEvent,
+        arrival: [u8; IF_NAME_LEN],
+        received: Duration64,
+    ) -> Vec<Delivery> {
         let StackEvent::UdpDatagram {
             source,
             destination,
@@ -2443,6 +2454,7 @@ impl SocketService {
                 },
                 source_on_link: *source_on_link,
                 to_group: dest_multicast,
+                received_at: received,
                 payload,
             };
             let mut buf = alloc::vec![0u8; SocketDatagram::HEADER_LEN + payload.len()];

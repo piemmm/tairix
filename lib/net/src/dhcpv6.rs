@@ -907,8 +907,8 @@ impl Dhcp6Client {
 
     /// The lease currently held, if any.
     #[must_use]
-    pub fn lease(&self) -> Option<Lease6> {
-        self.lease
+    pub const fn lease(&self) -> Option<&Lease6> {
+        self.lease.as_ref()
     }
 
     /// The client's DUID, for [`Dhcp6Reply::parse`].
@@ -1720,7 +1720,7 @@ mod machine_tests {
         let actions = client.on_reply(at(2), &reply, &mut rng);
         assert!(matches!(actions.as_slice(), [Action::Configured(_)]));
         assert_eq!(client.state(), State::Bound);
-        let lease = client.lease().unwrap();
+        let lease = client.lease().copied().unwrap();
         assert_eq!(lease.addr, addr());
         assert_eq!(lease.t1, 1800);
         assert_eq!(lease.t2, 2880);

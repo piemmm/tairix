@@ -97,22 +97,6 @@ pub fn for_each_raid_member(
     )
 }
 
-/// Flatten a walk failure onto the frozen [`Errno`] vocabulary.
-///
-/// The `Vec`-returning fetches below answer with an [`Errno`] because their
-/// callers are whole command apps that report a single diagnosis; the
-/// distinction [`CallError`](crate::CallError) draws is only useful to a
-/// caller that renders a different line per case, which the paging walks
-/// above still expose.
-#[cfg(all(freestanding, feature = "program"))]
-fn flatten(error: ListError) -> Errno {
-    use crate::CallError;
-    match error {
-        ListError::Call(CallError::PermissionDenied) => Errno::PermissionDenied,
-        ListError::Call(CallError::Service(errno)) | ListError::Sink(errno) => errno,
-    }
-}
-
 /// Read every composed array through the production transport.
 ///
 /// The whole list is collected by paging [`for_each_raid_array`] until a
@@ -133,7 +117,7 @@ pub fn raid_arrays() -> Result<alloc::vec::Vec<RaidArrayRecord>, Errno> {
         records.push(*record);
         Ok(WalkStep::Continue)
     })
-    .map_err(flatten)?;
+    .map_err(ListError::errno)?;
     Ok(records)
 }
 
@@ -156,7 +140,7 @@ pub fn raid_members() -> Result<alloc::vec::Vec<RaidMemberRecord>, Errno> {
         records.push(*record);
         Ok(WalkStep::Continue)
     })
-    .map_err(flatten)?;
+    .map_err(ListError::errno)?;
     Ok(records)
 }
 

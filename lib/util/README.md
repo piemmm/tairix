@@ -92,8 +92,9 @@ nothing from here: the rule for a hidden character it needs is `lib/visible`'s.
 * `report` — a file's structure as a person reads it (`Builder`,
   `ReportLine`), capped at `MAX_REPORT_LINES` lines of `MAX_LINE_BYTES`
   bytes, with the text a file carries shown escaped.
-* `retry` — `RetryLadder`, a bounded doubling one-shot schedule for waiting on
-  something with no readiness event, and `RestartPacer`, a capped doubling
+* `retry` — `RetryLadder`, a doubling one-shot schedule for waiting on
+  something with no readiness event, spent after its attempts or held at its
+  last wait, and `RestartPacer`, a capped doubling
   delay between restarts of something that keeps dying, forgotten after a
   stable window.
 * `seconds` — the decimal-seconds operand a network tool's timing option takes

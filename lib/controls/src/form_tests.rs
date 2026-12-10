@@ -1003,6 +1003,47 @@ fn an_unmeasured_slot_draws_quietly_and_reports_nothing() {
     );
 }
 
+/// A standing is the status pill in the slot: as wide as the pill, washed in
+/// its tone, and as inert as any reading.
+#[test]
+fn a_status_slot_is_its_toned_pill_and_takes_no_input() {
+    let theme = Theme::dark();
+    let scale = Scale::ONE;
+    let pill = StatusPill::new("Unreachable").with_tone(SignalRole::Recovery);
+    let mut row = FieldRow::new("photos", FieldControl::Status(pill.clone()));
+    assert_eq!(
+        row.slot_width(scale, &theme),
+        Some(pill.measured_width(scale, &theme))
+    );
+    let toned = premul(theme.palette().signal(SignalRole::Recovery));
+    assert!(
+        has_pixel(&row_surface(&row, &theme, scale, W, H), toned),
+        "the standing wears its tone"
+    );
+    let plain = FieldRow::new("photos", FieldControl::Reading(String::from("Unreachable")));
+    assert!(!has_pixel(&row_surface(&plain, &theme, scale, W, H), toned));
+
+    row.set_focused(true);
+    assert!(row.state().focus.focused, "the row wears the ring");
+    let column = row.slot_width(scale, &theme).expect("a standing measures");
+    let layout = FieldLayout::new(Rect::new(0, 0, W, H), column);
+    assert_eq!(
+        press_at(&mut row, layout, &theme, Point::new(to_i32(W) - 10, 10)),
+        None
+    );
+    let mut damage = sink();
+    assert_eq!(
+        row.on_key(
+            keystroke(Key::Named(NamedKey::Enter)),
+            layout,
+            scale,
+            &theme,
+            &mut damage
+        ),
+        None
+    );
+}
+
 #[test]
 fn a_reading_row_reports_no_action_for_any_input() {
     let theme = Theme::dark();

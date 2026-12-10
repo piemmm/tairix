@@ -772,8 +772,8 @@ impl DhcpClient {
     /// The lease currently held, if any (present in BOUND/RENEWING/
     /// REBINDING).
     #[must_use]
-    pub fn lease(&self) -> Option<Lease> {
-        self.lease
+    pub const fn lease(&self) -> Option<&Lease> {
+        self.lease.as_ref()
     }
 
     /// The next instant [`DhcpClient::poll`] has timed work to do, or

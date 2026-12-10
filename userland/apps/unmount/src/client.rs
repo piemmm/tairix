@@ -67,10 +67,10 @@ impl Resolved {
 /// * [`UnmountError::NotShown`] — none shown to the caller matches `NAME`,
 ///   though another user's withheld private volume might.
 /// * [`UnmountError::Path`] — the path `NAME` spells could not be resolved.
-/// * [`UnmountError::Ambiguous`] — `NAME` is a file name more than one
+/// * [`UnmountError::Ambiguous`] — `NAME` is a file or share more than one
 ///   volume was attached from.
-/// * [`UnmountError::NameCut`] — `NAME` is a file name longer than the
-///   listing keeps, so it identifies no volume.
+/// * [`UnmountError::NameCut`] — `NAME` is a file or share name longer than
+///   the listing keeps, so it identifies no volume.
 /// * [`UnmountError::NotDetachable`] — the matched mount carries no
 ///   detachable volume identity (a permanent boot volume or view
 ///   binding).
@@ -635,6 +635,40 @@ mod tests {
         assert_eq!(detacher.detached.borrow()[0].volume_id, [3u8; 16]);
     }
 
+    /// A network share is named by the source it was mounted from, however
+    /// its host is written, and the caller's own mount of it before another's.
+    #[test]
+    fn a_share_is_named_by_its_source() {
+        let share = |source: &[u8], target: &[u8], owner, id| {
+            image(source, target, owner, id).with_class(VolumeClass::Network)
+        };
+        let fixture = Fixture::of(alloc::vec![
+            share(b"//office/photos", b"/Storage/photos", VIEWER + 1, 6),
+            share(b"//office/photos", b"/Storage/photos-2", VIEWER, 7),
+            share(b"//[2001:db8::1]/s", b"/Storage/s", VIEWER, 8),
+        ]);
+        for (name, volume) in [
+            ("//office/photos", 7u8),
+            ("//office/photos/", 7),
+            ("//2001:db8::1/s", 8),
+            ("//[2001:db8::1]/s", 8),
+        ] {
+            let detacher = MemDetacher::new();
+            run_args(&[name], &fixture, &detacher, &Recorder::new()).expect(name);
+            assert_eq!(
+                detacher.detached.borrow()[0].volume_id,
+                [volume; 16],
+                "{name}"
+            );
+        }
+        let detacher = MemDetacher::new();
+        assert_eq!(
+            run_args(&["//office/music"], &fixture, &detacher, &Recorder::new()),
+            Err(UnmountError::NotFound(String::from("//office/music")))
+        );
+        assert!(detacher.detached.borrow().is_empty());
+    }
+
     /// `mount IMAGE DIR` binds the volume at `DIR` too, and `DIR` names it as
     /// the catalog entry does.
     #[test]
@@ -920,7 +954,7 @@ mod tests {
         );
         assert_eq!(
             UnmountError::Ambiguous(String::from("disk.adf")).to_string(),
-            "disk.adf: more than one volume was mounted from a file of that name; \
+            "disk.adf: more than one volume was mounted from that source; \
              name it by where it is mounted."
         );
         assert!(UnmountError::NameCut(String::from("disk.adf"))

@@ -20,7 +20,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use tairix_abi::blkio::BlkMedium;
-use tairix_abi::sysinfo::{MountAvailability, MountRecord};
+use tairix_abi::driver::filesystem::MountFlags;
+use tairix_abi::sysinfo::{MountAvailability, MountRecord, VolumeClass};
 use tairix_controls::{
     stack, FieldControl, FieldGroup, FieldLayout, FieldRow, MeterValue, MetricInstrument,
     MetricTile, PressureKind, ProgressValue, StatusPill,
@@ -28,11 +29,12 @@ use tairix_controls::{
 use tairix_geometry::{to_i32, Rect, Scale};
 use tairix_icon::{disk_icon, IconArtwork, IconRequest};
 use tairix_procinfo::{
-    availability_name, medium_name, mount_name_bytes, volume_health_name, VolumeBytes,
+    medium_name, mount_name, source_text, standing_name, volume_health_name, VolumeBytes,
 };
 use tairix_raster::Surface;
 use tairix_theme::{SignalRole, Theme};
 use tairix_util::size::{format_binary, SIZE_TEXT_MAX};
+use tairix_util::utf8::{shown, whole_characters};
 
 /// The label of the capacity reading: the tile's own, and the row that
 /// states its absence.
@@ -72,19 +74,27 @@ const NOT_REPORTED: &str = "not reported";
 /// itself holds owned text and the shell never touches a transport. The
 /// decode is here rather than in the `Run` binary because the host build
 /// compiles that binary's stub and never its body, so logic living there is
-/// logic nothing tests.
+/// logic nothing tests. Every text is held as the desktop shows a name from
+/// elsewhere, since whoever mounted the volume spelled it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VolumeReading {
-    /// What the volume is called: its backing source, or its mount point
-    /// where the table gives it no source.
+    /// What the volume is called, as every surface names it
+    /// (`tairix_procinfo::mount_name`).
     name: String,
     /// Where it is mounted.
     target: String,
     /// The driver serving it.
     fstype: String,
     /// Its backing device, which may be nothing at all for a synthetic
-    /// mount.
+    /// mount, ending `…` where the table cut it.
     source: String,
+    /// Its source as the table spells it, before it is shown: what a share's
+    /// host and name are read from.
+    spelled: String,
+    /// Whether the table kept only the start of its source.
+    source_cut: bool,
+    /// Whether it is its owner's alone.
+    private: bool,
     /// The medium it sits on, or `None` where the mount has no block
     /// backing or the table did not classify it.
     medium: Option<BlkMedium>,
@@ -92,6 +102,10 @@ pub struct VolumeReading {
     availability: MountAvailability,
     /// What it holds, or `None` where the format tracks no fixed capacity.
     bytes: Option<VolumeBytes>,
+    /// What kind of volume it is.
+    class: VolumeClass,
+    /// Whether it is mounted read-only.
+    read_only: bool,
 }
 
 impl VolumeReading {
@@ -103,14 +117,25 @@ impl VolumeReading {
         if record.is_withheld() {
             return None;
         }
+        let source_bytes = record.source_bytes();
+        let spelled = text(if record.source_cut() {
+            whole_characters(source_bytes)
+        } else {
+            source_bytes
+        });
         Some(Self {
-            name: text(mount_name_bytes(record)),
-            target: text(record.target_bytes()),
-            fstype: text(record.fstype_bytes()),
-            source: text(record.source_bytes()),
+            name: mount_name(record),
+            target: shown(&text(record.target_bytes())).into_owned(),
+            fstype: shown(&text(record.fstype_bytes())).into_owned(),
+            source: source_text(record),
+            spelled,
+            source_cut: record.source_cut(),
+            private: record.private(),
             medium: record.medium(),
             availability: record.availability(),
             bytes: VolumeBytes::of(&record.usage()),
+            class: record.class(),
+            read_only: record.flags().contains(MountFlags::READ_ONLY),
         })
     }
 
@@ -118,6 +143,43 @@ impl VolumeReading {
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Where it is mounted.
+    #[must_use]
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+
+    /// What kind of volume it is.
+    #[must_use]
+    pub const fn class(&self) -> VolumeClass {
+        self.class
+    }
+
+    /// Whether it is mounted read-only.
+    #[must_use]
+    pub const fn read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Whether it is still answering.
+    #[must_use]
+    pub const fn availability(&self) -> MountAvailability {
+        self.availability
+    }
+
+    /// Its source as the table spells it, not yet shown, and whether the
+    /// table cut it.
+    #[must_use]
+    pub fn spelled_source(&self) -> (&str, bool) {
+        (&self.spelled, self.source_cut)
+    }
+
+    /// Whether it is its owner's alone.
+    #[must_use]
+    pub const fn private(&self) -> bool {
+        self.private
     }
 }
 
@@ -163,7 +225,7 @@ impl VolumeCard {
             FieldRow::new(MEDIUM, reading(medium_name(volume.medium))),
             FieldRow::new(
                 AVAILABILITY,
-                reading(availability_name(volume.availability))
+                reading(standing_name(volume.availability, volume.class))
             ),
         ];
         if volume.bytes.is_none() {

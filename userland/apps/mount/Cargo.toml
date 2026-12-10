@@ -1,6 +1,6 @@
 [package]
 name = "tairix-mount"
-description = "TAIRiX `mount` CLI: list the mounted filesystems, and mount a disk image for the user who runs it (`plans/DISK-IMAGES.md` DI6)."
+description = "TAIRiX `mount` CLI: list the mounted filesystems, and mount a disk image or a network share for the user who runs it (`plans/DISK-IMAGES.md` DI6, `plans/SMB.md` SMB10)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -35,8 +35,12 @@ tairix-help = { path = "../../../lib/help", version = "=0.0.0" }
 # The shared System Information API client: the mount-table paging walk,
 # the namespace join and the one `source on target` rendering.
 tairix-procinfo = { path = "../../../lib/procinfo", version = "=0.0.0" }
-# The shared `getopt` scanner, the output seam and the operand quoting.
+# The shared `getopt` scanner, the output seam, the operand quoting, and the
+# erased buffer a password is held in.
 tairix-util = { path = "../../../lib/util", version = "=0.0.0" }
+# The network-share service's client: a share served and offered, the offer
+# withdrawn, and the credentials file a password is read from.
+tairix-netshare = { path = "../../../lib/netshare", version = "=0.0.0" }
 
 # For the freestanding `Run` binary only: the userland runtime (`_start`,
 # canary, panic handler, allocator, standard streams, and the image attach
@@ -47,6 +51,7 @@ tairix-rt = { path = "../../../lib/rt", version = "=0.0.0", optional = true }
 # and `lib/procinfo`'s production `IpcTransport`.
 tairix-help = { path = "../../../lib/help", version = "=0.0.0", features = ["rt"] }
 tairix-procinfo = { path = "../../../lib/procinfo", version = "=0.0.0", features = ["program"] }
+tairix-netshare = { path = "../../../lib/netshare", version = "=0.0.0", features = ["program"] }
 
 [build-dependencies]
 tairix-buildcfg = { path = "../../../lib/buildcfg", version = "=0.0.0", features = ["std"] }

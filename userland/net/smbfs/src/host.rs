@@ -10,10 +10,11 @@ use core::net::IpAddr;
 use tairix_abi::fsserve::Span;
 use tairix_abi::net::{SocketAddr, SocketId};
 use tairix_abi::net_ipc::{NetAddrFamily, IF_NAME_LEN};
-use tairix_abi::netattach::{NetworkOffer, OfferId};
+use tairix_abi::netattach::{NetworkOffer, OfferId, Standing};
 use tairix_abi::time::Time64;
 use tairix_abi::{Errno, ProcId};
 use tairix_collections::{Key, SlotKey};
+use tairix_procinfo::ConfigReading;
 use tairix_sandbox::session::{SessionDescriptors, SessionTransport};
 
 /// One connection's name, as the front's connection table issued it: a slot
@@ -139,6 +140,9 @@ pub trait Host {
     /// Retire an offer, and its attachment if it has one.
     fn withdraw(&mut self, offer: OfferId);
 
+    /// Retire an offer only if nobody has attached it.
+    fn abandon(&mut self, offer: OfferId) -> Abandon;
+
     /// Learn when the process `anchor` ends.
     ///
     /// # Errors
@@ -146,7 +150,7 @@ pub trait Host {
     /// [`Errno::NotFound`] when it has already ended.
     fn watch(&mut self, anchor: ProcId) -> Result<(), Errno>;
 
-    /// Stop watching `anchor`.
+    /// Stop watching `anchor`; one not watched is let be.
     fn unwatch(&mut self, anchor: ProcId);
 
     /// Take the next call waiting on `offer`'s volume into `into`: its ticket
@@ -171,6 +175,34 @@ pub trait Host {
 
     /// Tell the kernel `offer`'s server is working on the calls it holds.
     fn alive(&mut self, offer: OfferId);
+
+    /// Tell the kernel how `offer`'s connection stands, for the mount table to
+    /// show; one the kernel holds no longer is let be.
+    fn report(&mut self, offer: OfferId, standing: Standing);
+
+    /// Read the machine's configuration, for its SMB floor, off the loop
+    /// where it can be.
+    fn read_floor(&mut self) -> FloorAsk;
+}
+
+/// What asking for the machine's configuration came to.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FloorAsk {
+    /// It is being read: answered to the front's `floor_read`.
+    Asked,
+    /// It was read at once, as with no worker to read it on.
+    Read(ConfigReading),
+}
+
+/// What abandoning an offer came to.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Abandon {
+    /// Nobody had attached it: it is retired, or the kernel held it no longer.
+    Gone,
+    /// It stays: attached by the process it was offered for, or held by its
+    /// owner's detach — or kept for a refusal of any other kind, to end with
+    /// its session.
+    Kept,
 }
 
 /// Why a host's name resolved to no address the service may connect to.

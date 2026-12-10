@@ -376,7 +376,7 @@ fn a_volume_cache_the_heap_cannot_hold_is_refused() {
                 tairix_abi::driver::filesystem::NameMatching::Exact,
                 pressure
             )
-            .is_some(),
+            .is_ok(),
         "the refused cache's change table is free again"
     );
     assert!(super::cached(RwMockFs::new(), 1, [0x3D; 16], pressure, &NullSink, None).is_ok());

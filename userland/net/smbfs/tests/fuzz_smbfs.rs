@@ -35,7 +35,7 @@ use tairix_smb::tree::ShareType;
 use tairix_smb::SmbError;
 use tairix_smbfs::front::{Caller, CALL_DEADLINE_NS, LINGER_NS, SETUP_DEADLINE_NS};
 use tairix_smbfs::testing::{
-    alice, connect, mount, nas, session, shares, Bench, Hand, World, BOB, PASSWORD,
+    alice, bob, connect, mount, nas, program, session, shares, Bench, Hand, World, BOB, PASSWORD,
 };
 use tairix_smbfs::wire::{
     Credential, FileOp, Leasing, Order, Report, Space, Stat, CHUNK_MAX, IO_MAX, KEY_LEN,
@@ -452,13 +452,11 @@ fn one_round(seed: u64) {
     let mut bench = Bench::new(world);
     let callers = [
         alice(),
-        Caller {
-            uid: BOB,
-            session: Some(session(2)),
-        },
+        bob(),
         Caller {
             uid: BOB,
             session: None,
+            process: program(3),
         },
     ];
     let mut tickets = Vec::new();
@@ -467,8 +465,33 @@ fn one_round(seed: u64) {
     for _ in 0..calls {
         let (pick, which) = {
             let mut rng = rng.borrow_mut();
-            (rng.below(callers.len()), rng.below(8))
+            (rng.below(callers.len()), rng.below(10))
         };
+        if which == 9 {
+            // The configuration moves, its read answered at once or later,
+            // read whole, or not at all.
+            let (deferred, answer, unread) = {
+                let mut rng = rng.borrow_mut();
+                (rng.below(2) == 0, rng.below(3) == 0, rng.below(5))
+            };
+            bench.world().floor_deferred = deferred;
+            bench.world().floor_unread = match unread {
+                0 => Some(tairix_procinfo::ConfigReading::NotServed),
+                1 => Some(tairix_procinfo::ConfigReading::Refused),
+                2 => Some(tairix_procinfo::ConfigReading::Unavailable),
+                _ => None,
+            };
+            bench.front.configuration_moved(bench.now);
+            if answer {
+                bench.answer_floor();
+            }
+            continue;
+        }
+        if which == 8 {
+            // The asking program ends, whether or not it attached its offers.
+            bench.front.peer_exited(bench.now, callers[pick].process);
+            continue;
+        }
         if which >= 5 {
             let live = bench
                 .world()
@@ -481,6 +504,10 @@ fn one_round(seed: u64) {
             bench.world().hold(held);
             let at = rng.borrow_mut().below(live.len().max(1));
             if let Some(&offer) = live.get(at) {
+                // The kernel routes calls only to an attached volume.
+                if let Some(volume) = bench.world().volume(offer) {
+                    volume.attached = true;
+                }
                 let request = served_request(&mut rng.borrow_mut());
                 let ticket = bench.serve(offer, &request);
                 served.push((offer, ticket, request));
@@ -508,16 +535,31 @@ fn one_round(seed: u64) {
             bench.pass(1 + u64::try_from(rng.borrow_mut().below(1 << 20)).expect("small"));
         }
     }
+    ended(&mut bench, &tickets, &served);
+}
+
+/// Let everything a round left in flight finish, every session and program
+/// end, and check that each call was answered once, in a reply its caller
+/// reads, and that nothing outlived them.
+fn ended(bench: &mut Bench, tickets: &[u64], served: &[(OfferId, u64, Request<'static>)]) {
     bench.world().hold(false);
+    // A read still in flight is answered, as its worker would.
+    bench.world().floor_deferred = false;
+    bench.answer_floor();
     bench.run();
     bench.pass(SETUP_DEADLINE_NS + CALL_DEADLINE_NS);
-    served_calls_answered(&mut bench, &served);
-    for anchor in [session(1), session(2)] {
+    served_calls_answered(bench, served);
+    for anchor in [session(1), session(2), program(1), program(2), program(3)] {
         bench.front.peer_exited(bench.now, anchor);
     }
     bench.run();
     bench.pass(LINGER_NS + 1);
-    for ticket in &tickets {
+    assert!(
+        bench.world().watching.is_empty(),
+        "a watch outlived its mounts: {:?}",
+        bench.world().watching
+    );
+    for ticket in tickets {
         let answers = bench
             .world()
             .replies
@@ -532,7 +574,7 @@ fn one_round(seed: u64) {
             "ticket {ticket}: {reply:?}"
         );
     }
-    served_calls_answered(&mut bench, &served);
+    served_calls_answered(bench, served);
     assert_eq!(bench.world().live(), 0, "a connection outlived everything");
     assert_eq!(bench.front.next_deadline(), None);
 }

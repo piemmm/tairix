@@ -421,6 +421,7 @@ impl State {
         };
         FileStat {
             kind,
+            acl: false,
             nlink,
             size,
             allocated: size,

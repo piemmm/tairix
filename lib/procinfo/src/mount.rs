@@ -744,6 +744,7 @@ mod tests {
             (MountAvailability::RecoveryConflict, "[recovery-conflict]"),
             (MountAvailability::ReplayUnconfirmed, "[replay-unconfirmed]"),
             (MountAvailability::UnavailableLost, "[unavailable-lost]"),
+            (MountAvailability::Unreachable, "[unreachable]"),
         ] {
             let record = MountRecord::new(
                 b"usb1",

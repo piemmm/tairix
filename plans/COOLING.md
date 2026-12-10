@@ -100,11 +100,11 @@ policy is set on the Settings application's Raspberry Pi pane.
 ## thermald (CL6)
 
 - Holds `CAP_SYSINFO_HW` (the tree and the sensors), `CAP_GPIO` (the fan's
-  line), `CAP_FS_ACCESS` (`system.conf` and its directory watch),
-  `CAP_IPC_BIND_PRIVILEGED` (its reserved endpoint) and `CAP_LOG_EMIT`.
-- Parks on its wait set: its endpoint, the settings directory's watch (the
-  mount table's notice until that directory exists), the hardware tree's
-  generation, and a one-shot deadline armed only while the fan is automatic
+  line), `CAP_IPC_BIND_PRIVILEGED` (its reserved endpoint) and
+  `CAP_LOG_EMIT`; no filesystem access, since `system.conf` is read through
+  the ungated `SYSTEM_CONFIG` query.
+- Parks on its wait set: its endpoint, the settings service's
+  `Configuration` notice, the hardware tree's generation, and a one-shot deadline armed only while the fan is automatic
   or the header owes it an answer. `on` and `off` sample nothing. A call to
   a driver parks on a second set observing only its reply, for at most the
   call's deadline.

@@ -27,7 +27,8 @@ refused query degrades exactly the field it backs, never fabricates one.
 
 The interfaces are not on that cycle. Their facts and state are read once at
 start and again on each `Network` system notice the network stack publishes
-when an interface's presence, link, addresses or address states change
+when an interface's presence, link, addresses, address states or leased
+servers change
 (`docs/src/abi/notice.md`), so the two audited queries cost what the network
 actually does rather than one call every two seconds. A reading that went
 unanswered is retried at each cycle until it is answered.

@@ -517,7 +517,8 @@ fn the_preferred_target_is_the_lowest_priority_then_the_heaviest() {
 /// and only the service's own doorbell for it rings the open session.
 #[test]
 fn only_the_services_doorbell_for_the_open_session_rings_it() {
-    use tairix_abi::discovery_ipc::{encode_doorbell, DISCOVERYD_UID};
+    use tairix_abi::discovery_ipc::encode_doorbell;
+    use tairix_abi::system_account::DISCOVERYD_UID;
     use tairix_abi::{CapabilitySummary, Origin, ProcId, TrustDomain};
     let from = |uid| {
         Origin::new(

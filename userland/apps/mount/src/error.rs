@@ -7,6 +7,8 @@ use tairix_abi::imageattach::ImageRefusal;
 use tairix_abi::volume::ReplayAnswer;
 use tairix_abi::Errno;
 use tairix_help::MISUSE;
+use tairix_netshare::credentials::SignInError;
+use tairix_netshare::Error as ShareError;
 use tairix_procinfo::{CallError, ListError, Unnamed};
 use tairix_util::getopt::Refusal;
 use tairix_util::quote::{quote, quote_if_needed, quote_subject};
@@ -19,10 +21,39 @@ pub enum MountError {
     /// More than two operands, options with nothing to mount, or two
     /// different names asked for.
     Usage,
-    /// An unknown or empty `-o` element.
-    BadOption,
+    /// An unknown, empty or out-of-place `-o` element, named by its key and
+    /// never its value.
+    BadOption(String),
+    /// A `-t` list naming an empty type.
+    BadTypes(String),
     /// A name no volume may take.
     BadName(String),
+    /// A `//` operand that names no share.
+    BadShare(String),
+    /// A password asked for on the command line, where others could read it.
+    PasswordGiven,
+    /// A `uid=` or `gid=` naming no account or group.
+    UnknownOwner {
+        /// The option, `uid` or `gid`.
+        option: &'static str,
+        /// The name, as given.
+        name: String,
+    },
+    /// The kernel would not attest the caller, whose identity a share's
+    /// presentation is decided by.
+    Unattested,
+    /// The share's sign-in could not be settled.
+    SignIn(SignInError),
+    /// A share asked to be presented to others, which needs the mount
+    /// authority the caller does not hold.
+    Presenting(String),
+    /// The network-share service did not mount the share.
+    ShareRefused {
+        /// The share, as given.
+        source: String,
+        /// Why.
+        error: ShareError,
+    },
     /// A `-t` value no disk image holds.
     UnknownType {
         /// The image, as given.
@@ -53,8 +84,8 @@ pub enum MountError {
     },
     /// The kernel refused or failed the mount.
     Mount {
-        /// The image, as given.
-        image: String,
+        /// The image or share, as given.
+        source: String,
         /// Its refusal.
         errno: Errno,
     },
@@ -103,14 +134,38 @@ impl MountError {
         match self {
             Self::Option(_)
             | Self::Usage
-            | Self::BadOption
+            | Self::BadOption(_)
+            | Self::BadTypes(_)
             | Self::BadName(_)
+            | Self::BadShare(_)
+            | Self::PasswordGiven
+            | Self::UnknownOwner { .. }
+            | Self::Presenting(_)
+            | Self::SignIn(
+                SignInError::File { .. }
+                | SignInError::NoUser
+                | SignInError::Domains
+                | SignInError::Unusable,
+            )
+            | Self::ShareRefused {
+                error: ShareError::NotPermitted,
+                ..
+            }
+            | Self::Mount {
+                errno: Errno::PermissionDenied,
+                ..
+            }
             | Self::Answer {
                 errno: Errno::PermissionDenied,
                 ..
             } => MISUSE,
-            Self::Service(_) | Self::Output(_) => 2,
-            Self::UnknownType { .. }
+            Self::Service(_)
+            | Self::Output(_)
+            | Self::Unattested
+            | Self::SignIn(SignInError::Directory(_)) => 2,
+            Self::SignIn(SignInError::NoPassword(_))
+            | Self::ShareRefused { .. }
+            | Self::UnknownType { .. }
             | Self::WriteProtected { .. }
             | Self::Refused { .. }
             | Self::AlreadyMounted { .. }
@@ -128,19 +183,30 @@ impl MountError {
     pub const fn misused(&self) -> bool {
         matches!(
             self,
-            Self::Option(_) | Self::Usage | Self::BadOption | Self::BadName(_)
+            Self::Option(_)
+                | Self::Usage
+                | Self::BadOption(_)
+                | Self::BadTypes(_)
+                | Self::BadName(_)
+                | Self::BadShare(_)
+                | Self::PasswordGiven
+                | Self::UnknownOwner { .. }
+                | Self::SignIn(SignInError::Domains)
         )
     }
 }
 
+impl From<SignInError> for MountError {
+    fn from(why: SignInError) -> Self {
+        Self::SignIn(why)
+    }
+}
+
 impl From<CallError> for MountError {
+    // The listing is ungated, so a denial is the service misbehaving, not an
+    // authority the user could be granted.
     fn from(err: CallError) -> Self {
-        match err {
-            // The mount-list query is ungated, so a denial is the service
-            // misbehaving, not an authority the user could be granted.
-            CallError::PermissionDenied => Self::Service(Errno::PermissionDenied),
-            CallError::Service(errno) => Self::Service(errno),
-        }
+        Self::Service(err.errno())
     }
 }
 
@@ -160,8 +226,32 @@ impl fmt::Display for MountError {
         match self {
             Self::Option(refusal) => write!(f, "{refusal}"),
             Self::Usage => f.write_str("invalid usage"),
-            Self::BadOption => f.write_str("invalid mount option"),
+            Self::BadOption(key) => write!(f, "invalid mount option {}", quote(key)),
+            Self::BadTypes(list) => write!(f, "invalid filesystem type list {}", quote(list)),
             Self::BadName(name) => write!(f, "{} cannot name a volume", quote(name)),
+            Self::BadShare(source) => write!(
+                f,
+                "{} is not a share: name one as //host/share",
+                quote(source)
+            ),
+            Self::PasswordGiven => f.write_str(
+                "a password is never given on the command line: mount asks for it, or reads \
+                 it from -o credentials=FILE",
+            ),
+            Self::UnknownOwner { option, name } => {
+                let what = if *option == "uid" { "user" } else { "group" };
+                write!(f, "{option}={}: no such {what}", quote_if_needed(name))
+            }
+            Self::Unattested => f.write_str("the account mount runs as could not be read."),
+            Self::SignIn(why) => write!(f, "{why}."),
+            Self::Presenting(source) => write!(
+                f,
+                "{}: only the mount authority may present a share to anyone but you.",
+                quote_subject(source)
+            ),
+            Self::ShareRefused { source, error } => {
+                write!(f, "{}: {error}.", quote_subject(source))
+            }
             Self::UnknownType { image, name } => write!(
                 f,
                 "{}: unknown filesystem type {}.",
@@ -183,7 +273,7 @@ impl fmt::Display for MountError {
                 quote_if_needed(image),
                 quote_if_needed(at)
             ),
-            Self::Mount { image, errno } => write!(f, "{}: {errno}.", quote_subject(image)),
+            Self::Mount { source, errno } => write!(f, "{}: {errno}.", quote_subject(source)),
             Self::Target { target, errno } => write!(f, "{}: {errno}.", quote_subject(target)),
             Self::Unresolved { name, why } => write!(f, "{}: {why}.", quote_subject(name)),
             Self::NotHeld(name) => write!(

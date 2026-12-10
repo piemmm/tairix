@@ -79,6 +79,7 @@ pub(super) fn run(window_ptr: *mut u8, facility: &'static TestFacility) {
     an_archive_reached_through_a_read_only_view_attaches_read_only_scenario(window_ptr, facility);
     an_image_is_retitled_by_its_owner_alone_scenario(window_ptr, facility);
     an_administrators_image_target_keeps_an_owners_rules_scenario(window_ptr, facility);
+    a_serve_refused_anywhere_leaves_nothing_behind_scenario(window_ptr, facility);
 }
 
 /// A served FAT32 volume shown as `/Storage/<name>`, the `n`th these
@@ -383,6 +384,57 @@ fn an_amiga_image_attaches_for_its_owner_alone_scenario(
         "a read-only descriptor makes a read-only volume"
     );
     eject(&again, DetachMode::Plain, &admin()).expect("the mount authority ejects any");
+    retire(host_id, DetachMode::Plain, round);
+}
+
+/// An image whose serve the kernel's heap refuses at any one of its requests
+/// is refused whole: nothing is left shown or published, so the same image
+/// attaches once the heap grants what the serve asks.
+fn a_serve_refused_anywhere_leaves_nothing_behind_scenario(
+    window_ptr: *mut u8,
+    facility: &'static TestFacility,
+) {
+    let (host_id, round) = host(window_ptr, facility, 42, b"imgs42");
+    let path = "/Storage/imgs42/Scarce.adf";
+    put(0, path, &amiga_floppy(b"Scarce", b"payload"));
+    let owner = plain(MEMBER_UID, STORAGE_GID);
+    let attach = || {
+        let from = source(MEMBER_UID, path, OpenFlags::READ, session());
+        attached(facility, &owner, from, &private(true))
+    };
+    let whole = mounted(attach());
+    let identity = whole.volume_id;
+    let requests = facility.serve_requests.load(Ordering::Relaxed);
+    assert!(
+        requests > 0,
+        "a serve that asks the heap for nothing refuses nothing"
+    );
+    eject(&whole, DetachMode::Plain, &owner).expect("its owner ejects it");
+    settled();
+    let mut refused = 0;
+    for grants in 0..requests {
+        let answer = with_serve_grants(facility, grants, attach);
+        settled();
+        // A request the serve can do without leaves it serving whole.
+        if let Ok(ImageAttachReply::Attached(volume)) = answer {
+            assert_eq!(volume.name(), "scarce");
+            eject(&volume, DetachMode::Plain, &owner).expect("its owner ejects it");
+            settled();
+        } else {
+            assert_eq!(answer, Err(Errno::OutOfMemory), "after {grants} grants");
+            refused += 1;
+        }
+        assert!(
+            !shown("scarce") && VOLUME_FOREST.resolve(&identity).is_none(),
+            "a serve refused after {grants} grants left its volume behind"
+        );
+    }
+    assert!(refused > 0, "no refusal reached the attach");
+    let volume = mounted(attach());
+    assert_eq!(volume.name(), "scarce");
+    eject(&volume, DetachMode::Plain, &owner).expect("its owner ejects it");
+    settled();
+    assert!(!shown("scarce"));
     retire(host_id, DetachMode::Plain, round);
 }
 
@@ -1337,9 +1389,12 @@ fn an_image_on_a_withdrawn_share_leaves_with_it_scenario(facility: &'static Test
         "//nas/images",
         share_fs(),
     );
-    VOLUME_SERVICE
-        .attach_offered(&member(), server.offer, &private_attach("images", None))
-        .expect("attached");
+    network_attached(VOLUME_SERVICE.attach_offered(
+        &member(),
+        ASKER,
+        server.offer,
+        &private_attach("images", None),
+    ));
     let path = "/Storage/images/OnShare.adf";
     put(MEMBER_UID, path, &amiga_floppy(b"OnShare", b"x"));
     let volume = mounted(attached(
@@ -1375,9 +1430,12 @@ fn an_image_is_settled_before_its_backing_share_detaches_scenario(facility: &'st
         "//nas/heldshare",
         share_fs(),
     );
-    let share = VOLUME_SERVICE
-        .attach_offered(&member(), server.offer, &private_attach("heldshare", None))
-        .expect("attached");
+    let share = network_attached(VOLUME_SERVICE.attach_offered(
+        &member(),
+        ASKER,
+        server.offer,
+        &private_attach("heldshare", None),
+    ));
     let path = "/Storage/heldshare/Anchored.adf";
     put(MEMBER_UID, path, &amiga_floppy(b"Anchored", b"anchored"));
     let image = mounted(attached(
@@ -1442,9 +1500,12 @@ fn an_image_on_a_share_withdrawn_while_held_leaves_with_it_scenario(
         "//nas/whileheld",
         share_fs(),
     );
-    let share = VOLUME_SERVICE
-        .attach_offered(&member(), server.offer, &private_attach("whileheld", None))
-        .expect("attached");
+    network_attached(VOLUME_SERVICE.attach_offered(
+        &member(),
+        ASKER,
+        server.offer,
+        &private_attach("whileheld", None),
+    ));
     let path = "/Storage/whileheld/Stranded.adf";
     put(MEMBER_UID, path, &amiga_floppy(b"Stranded", b"x"));
     let image = mounted(attached(
@@ -1453,7 +1514,7 @@ fn an_image_on_a_share_withdrawn_while_held_leaves_with_it_scenario(
         source(MEMBER_UID, path, OpenFlags::READ, session()),
         &private(true),
     ));
-    VOLUME_SERVICE.while_share_held(&share.volume_id, || {
+    VOLUME_SERVICE.while_share_held(server.offer, || {
         assert_eq!(
             VOLUME_SERVICE.offer_ctl(server.owner, server.offer, FsserveCtl::Withdraw),
             Ok(())
@@ -1510,12 +1571,16 @@ fn an_image_on_a_share_whose_target_is_refused_leaves_with_it_scenario(
         *b"scenario-key-gat",
         MEMBER_UID,
         "//nas/gateouter",
+        "gateouter",
         outer_fs,
         Some(StdArc::clone(&gate)),
     );
-    let outer_share = VOLUME_SERVICE
-        .attach_offered(&member(), outer.offer, &private_attach("gateouter", None))
-        .expect("attached");
+    let outer_share = network_attached(VOLUME_SERVICE.attach_offered(
+        &member(),
+        ASKER,
+        outer.offer,
+        &private_attach("gateouter", None),
+    ));
     let mut server = NetServer::offer(
         facility,
         *b"scenario-key-gto",
@@ -1528,6 +1593,7 @@ fn an_image_on_a_share_whose_target_is_refused_leaves_with_it_scenario(
     let binding = HostBoot::current().spawn(move || {
         let answer = VOLUME_SERVICE.attach_offered(
             &member(),
+            ASKER,
             offer,
             &private_attach("gated", Some("/Storage/gateouter/full")),
         );
@@ -1550,7 +1616,12 @@ fn an_image_on_a_share_whose_target_is_refused_leaves_with_it_scenario(
         std::panic!("the attach returned");
     };
     binding.join();
-    assert_eq!(answer.err(), Some(Errno::NotEmpty));
+    assert_eq!(
+        answer,
+        Ok(tairix_abi::netattach::NetworkAttachReply::TargetRefused(
+            Errno::NotEmpty
+        ))
+    );
     assert_eq!(
         audited(NETWORK_ATTACH_REFUSED, "gated"),
         [Some(String::from("target_refused"))]
@@ -1561,9 +1632,12 @@ fn an_image_on_a_share_whose_target_is_refused_leaves_with_it_scenario(
         [Some(String::from("backing_detached"))]
     );
     assert!(audited(IMAGE_VOLUME_RETIRED, image.name()).is_empty());
-    let share = VOLUME_SERVICE
-        .attach_offered(&member(), offer, &private_attach("gated", None))
-        .expect("the offer attaches again");
+    let share = network_attached(VOLUME_SERVICE.attach_offered(
+        &member(),
+        ASKER,
+        offer,
+        &private_attach("gated", None),
+    ));
     assert_eq!(eject(&share, DetachMode::Plain, &member()), Ok(()));
     assert_eq!(eject(&outer_share, DetachMode::Plain, &member()), Ok(()));
     server.join();

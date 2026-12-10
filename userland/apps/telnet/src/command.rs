@@ -244,10 +244,7 @@ pub fn parse(args: &[&str]) -> Result<Command, ParseError> {
 /// is no services database to look one up in, and silently defaulting to 23
 /// would connect somewhere the user did not ask for.
 pub fn parse_port(text: &str) -> Result<u16, ParseError> {
-    match text.parse::<u16>() {
-        Ok(port) if port > 0 => Ok(port),
-        _ => Err(ParseError::BadPort(text.to_string())),
-    }
+    tairix_util::count::parse_port(text).ok_or_else(|| ParseError::BadPort(text.to_string()))
 }
 
 impl Config {

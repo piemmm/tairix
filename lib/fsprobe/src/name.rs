@@ -11,7 +11,10 @@
 //!    `my-backup-disk`;
 //! 2. with no usable label, `<transport>_<fingerprint>`: the bus its device
 //!    is reached over and the start of its identity's fingerprint
-//!    (`usb_25cm`), so no unlabelled volume's name depends on another's;
+//!    (`usb_25cm`), so no unlabelled volume's name depends on another's. A
+//!    volume a network server offers is named from its source instead — the
+//!    host a share whose name holds no letter or digit is served from — and
+//!    with neither usable, `network_<fingerprint>`;
 //! 3. a label already in use, or one spelling a name the storage namespace
 //!    or the resource grammar already defines, takes `_<fingerprint>` of the
 //!    volume's own identity (`backup_k3x9`), and a generated name still in
@@ -80,6 +83,9 @@ pub enum NameBase {
     /// It has no usable label; its device is reached over this transport,
     /// or declared none.
     Unlabelled(Option<BlkTransport>),
+    /// A network server offers it, and neither its label nor its source is
+    /// usable.
+    Served,
 }
 
 impl NameBase {
@@ -88,6 +94,15 @@ impl NameBase {
     #[must_use]
     pub fn of(label: &[u8], transport: Option<BlkTransport>) -> Self {
         kebab(label).map_or(Self::Unlabelled(transport), Self::Label)
+    }
+
+    /// The base of a volume a network server offers, calling itself `label`,
+    /// shown as from `source`.
+    #[must_use]
+    pub fn served(label: &[u8], source: &[u8]) -> Self {
+        kebab(label)
+            .or_else(|| kebab(source))
+            .map_or(Self::Served, Self::Label)
     }
 }
 
@@ -102,6 +117,7 @@ pub fn candidates(base: NameBase, identity: [u8; 16]) -> impl Iterator<Item = Vo
     let (plain, stem) = match base {
         NameBase::Label(label) => ((!reserved(label.as_bytes())).then_some(label), label),
         NameBase::Unlabelled(transport) => (None, word(transport_word(transport))),
+        NameBase::Served => (None, word(b"network")),
     };
     let print = fingerprint(&identity);
     plain.into_iter().chain(
@@ -252,6 +268,43 @@ mod tests {
         );
         assert!(names(NameBase::Unlabelled(None), first)[0].starts_with(b"disk_"));
         assert!(names(NameBase::Unlabelled(Some(BlkTransport::Sd)), first)[0].starts_with(b"sd_"));
+    }
+
+    /// A share is named for itself, else for the source it is served from —
+    /// its host, when its own name holds no letter or digit — else for the
+    /// network.
+    #[test]
+    fn a_served_volume_is_named_from_its_label_else_its_source_else_the_network() {
+        let identity = [0x33; 16];
+        assert_eq!(
+            names(
+                NameBase::served(b"Photos 2024", b"//nas/Photos 2024"),
+                identity
+            )[0],
+            b"photos-2024"
+        );
+        assert_eq!(
+            names(
+                NameBase::served("写真".as_bytes(), "//office/写真".as_bytes()),
+                identity
+            )[0],
+            b"office"
+        );
+        assert_eq!(
+            names(NameBase::served(b"", b"//nas/x"), identity)[0],
+            b"nas-x"
+        );
+        let unnamed = NameBase::served("写真".as_bytes(), "//サーバ/写真".as_bytes());
+        assert_eq!(unnamed, NameBase::Served);
+        let mut expected = b"network_".to_vec();
+        expected.extend(print(identity, 4));
+        assert_eq!(names(unnamed, identity)[0], expected);
+        assert!(
+            names(NameBase::served(b"Users", b"//nas/Users"), identity)
+                .iter()
+                .all(|name| name != b"users"),
+            "a share named as a reserved word takes its fingerprint"
+        );
     }
 
     #[test]

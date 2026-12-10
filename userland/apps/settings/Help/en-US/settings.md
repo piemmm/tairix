@@ -87,6 +87,16 @@ unmounting are the file manager's and the `mount` command's — and a volume
 whose format keeps no fixed capacity says so rather than showing a bar. `df`
 reports the same figures at a shell.
 
+**Sharing** lists the network shares you can see connected, in the order
+you would look them up — each one's name, the computer it is on, where it is
+shown, whether it is read only or *shared by an administrator*, and
+whether its server is *connected*, *reconnecting*,
+*unreachable* or *degraded* — and sets the oldest SMB version any share may
+be reached with, which waits for *Apply* and asks for an account that may
+change it. Every connection is encrypted whichever version is chosen. Connect
+a share with `mount` and disconnect it with `unmount`; this computer itself
+offers nothing to other machines yet.
+
 **Files** sets how the file manager works: where a new window opens and how
 it shows and orders what it lists, whether it shows the places rail and the
 toolbar, whether folders stay on top, which name endings and which items are

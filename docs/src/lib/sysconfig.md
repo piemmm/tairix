@@ -31,6 +31,17 @@ layer is on the root volume, so a consumer that runs before the root is
 mounted has only the image's — the device manager reads it over the
 pre-unlock store endpoint — and one that can reach neither runs on defaults.
 
+A running service follows the store on the settings service's
+`Configuration` notice, published whenever what the store holds moves, and
+reads it through `tairix_procinfo::ConfigFollower`: the documented defaults
+while the store is not served and nothing has been read, and the last word
+through a store that goes away or a reading that fails, so the service never
+acts on a guess. The clock service
+reads the document itself, the first layer held through
+`SystemConfigFile::read_effective`, under its own filesystem authority; the
+cooling and network-share services, which hold none, read it through the
+ungated `SYSTEM_CONFIG` query. None polls it.
+
 Every account reads the document. Changing it is the settings service's
 alone, which admits only a caller holding `CAP_SETTINGS_WRITE` — an
 administrator's elevated program — and makes every change to the document as
@@ -53,6 +64,7 @@ it stands, so the first change keeps every setting the image shipped.
 | `net.tcp.keepalive` | `true` \| `false`   | the network stack (`netstack`): RFC 9293 §3.8.4 TCP keepalive probing on idle connections |
 | `net.tcp.ecn`     | `true` \| `false`     | the network stack (`netstack`): RFC 3168 Explicit Congestion Notification negotiation |
 | `net.sockets.mem` | `auto` \| a byte size   | the network stack (`netstack`): the socket-memory budget — `auto` derives it from the machine's RAM |
+| `smb.dialect.floor` | `3.0` \| `3.0.2` \| `3.1.1` | the network-share service (`smbfs`): the oldest SMB dialect any connection settles on, above what its calls ask, a connection made again included |
 | `time.servers`    | `none` \| a server list | the clock service (`timed`): the operator's time servers, outranking DHCP's and the public-pool fallback |
 | `time.refresh`    | `6h` \| `12h` \| `1d` \| `2d` \| `7d` | the clock service (`timed`): the uptime between steady-state re-queries |
 | `time.network`    | `on` \| `off`         | the clock service (`timed`): whether the clock is kept from the network at all; the clock chip is read either way |

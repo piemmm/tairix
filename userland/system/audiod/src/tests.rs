@@ -31,7 +31,7 @@ use tairix_abi::driver::audio_ring::{aligned_region, PcmGeometry, PcmRing, REGIO
 use tairix_abi::origin::{CapabilitySummary, Origin, ProcId, TrustDomain};
 use tairix_abi::reply::decode_status_reply;
 use tairix_abi::seat::{DisplayLease, ReleaseSurface};
-use tairix_abi::sound_cue::SOUNDD_UID;
+use tairix_abi::system_account::SOUNDD_UID;
 use tairix_abi::time::{MonotonicClock, Time64};
 use tairix_abi::waitset::WaitSetOp;
 use tairix_abi::{CapabilityId, DriverError, Errno};

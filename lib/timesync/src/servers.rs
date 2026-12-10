@@ -44,12 +44,8 @@ pub const FALLBACK_TIME_SERVERS: [&str; 4] = [
 
 const _: () = assert!(FALLBACK_TIME_SERVERS.len() <= MAX_TIME_SERVERS);
 
-/// Where the servers in use came from.
-///
-/// Ordered worst to best, so a caller compares tiers rather than
-/// re-deriving the precedence: a set may be replaced by one of a strictly
-/// greater source, never by an equal or lesser one.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+/// Where the servers in use came from: the tier [`select_servers`] chose.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ServerSource {
     /// The built-in [`FALLBACK_TIME_SERVERS`]: nobody named a server.
     Fallback,
@@ -103,6 +99,14 @@ impl TimeServer {
             name: address.to_string(),
             address: Some(address),
         }
+    }
+
+    /// Whether `other` is this server: the same spelling, ignoring ASCII case
+    /// as host names and address text do, whichever source supplied it — the
+    /// identity what a server asked of its clients is kept under.
+    #[must_use]
+    pub fn is_same_server(&self, other: &Self) -> bool {
+        self.name.eq_ignore_ascii_case(&other.name)
     }
 }
 
@@ -235,8 +239,14 @@ mod tests {
     }
 
     #[test]
-    fn the_tiers_are_ordered_so_a_caller_never_re_derives_the_precedence() {
-        assert!(ServerSource::Configured > ServerSource::Network);
-        assert!(ServerSource::Network > ServerSource::Fallback);
+    fn a_server_is_the_same_whatever_its_case_or_source() {
+        let learned = TimeServer::learned(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+        assert!(TimeServer::named("192.0.2.1").is_same_server(&learned));
+        let v6 = TimeServer::learned(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)));
+        assert!(TimeServer::named("2001:DB8::1").is_same_server(&v6));
+        assert!(
+            TimeServer::named("Pool.NTP.org").is_same_server(&TimeServer::named("pool.ntp.org"))
+        );
+        assert!(!TimeServer::named("a.test").is_same_server(&TimeServer::named("b.test")));
     }
 }

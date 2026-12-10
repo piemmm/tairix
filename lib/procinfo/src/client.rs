@@ -43,16 +43,42 @@ pub struct IpcTransport;
 
 impl Transport for IpcTransport {
     fn query(&self, request: &[u8]) -> Result<Vec<u8>, Errno> {
-        // A reply buffer sized to the endpoint's contract, so a served answer
-        // always fits; the service pages a longer list across requests.
-        let mut reply = fallible::zeroed(SYSINFO_MAX_REPLY).ok_or(Errno::OutOfMemory)?;
-        let n = tairix_rt::ipc_call(SYSINFO_ENDPOINT, request, &mut reply)
-            .map_err(Errno::from_syscall)?;
-        // Unwrap the status-word frame: a served payload, or the service's
-        // per-query Errno. A truncated or corrupt frame fails closed.
-        let payload = decode_reply(&reply[..n])?;
-        fallible::copied(payload).ok_or(Errno::OutOfMemory)
+        answered(request, |request, reply| {
+            tairix_rt::ipc_call(SYSINFO_ENDPOINT, request, reply).map_err(Errno::from_syscall)
+        })
     }
+}
+
+/// [`IpcTransport`] whose every query is answered, or read as
+/// [`Errno::TimedOut`], within `within_ns`: for a loop that must not wait on a
+/// stalled information service past that
+/// ([`ANSWER_WITHIN_NS`](crate::ANSWER_WITHIN_NS)).
+pub struct BoundedTransport {
+    /// The longest a query waits for its answer.
+    pub within_ns: u64,
+}
+
+impl Transport for BoundedTransport {
+    fn query(&self, request: &[u8]) -> Result<Vec<u8>, Errno> {
+        answered(request, |request, reply| {
+            tairix_rt::call_within(SYSINFO_ENDPOINT, request, reply, self.within_ns)
+        })
+    }
+}
+
+/// The payload `call` brings back for `request`, into a reply buffer sized to
+/// the endpoint's contract so a served answer always fits; the service pages
+/// a longer list across requests.
+fn answered(
+    request: &[u8],
+    call: impl FnOnce(&[u8], &mut [u8]) -> Result<usize, Errno>,
+) -> Result<Vec<u8>, Errno> {
+    let mut reply = fallible::zeroed(SYSINFO_MAX_REPLY).ok_or(Errno::OutOfMemory)?;
+    let n = call(request, &mut reply)?;
+    // A served payload, or the service's per-query Errno; a truncated or
+    // corrupt frame fails closed.
+    let payload = decode_reply(reply.get(..n).ok_or(Errno::BadMagic)?)?;
+    fallible::copied(payload).ok_or(Errno::OutOfMemory)
 }
 
 /// Why [`NamedSource::open`] refused, keeping the two refusals distinct.

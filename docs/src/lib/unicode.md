@@ -33,7 +33,7 @@ SASLprep.
   the Japanese, Korean and Chinese writing systems, Hiragana and Katakana with
   Japanese, Hangul with Korean, Bopomofo with Chinese) and judged against UAX
   #31's Recommended Scripts. `MinimallyRestrictive` — Latin with Cyrillic or
-  Greek, among other mixtures — is what the file manager's network view marks (`lib/browse`'s `NetworkEndpoint::mixes_scripts`). Levels 5
+  Greek, among other mixtures — is what the file manager's network view and `smbtree` mark (`lib/discovery`'s `Endpoint::shown_name`). Levels 5
   and 6 coincide, as no identifier profile applies to a name that is shown
   rather than parsed.
 - **`is_xid_start(ch)`, `is_xid_continue(ch)`** — UAX #31's identifier

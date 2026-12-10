@@ -220,3 +220,103 @@ fn a_computer_that_goes_leaves_the_catalogue() {
         "a flushed link takes its computers"
     );
 }
+
+fn named(name: &str, interface: Option<&[u8]>, addresses: Vec<IpAddr>) -> Endpoint {
+    Endpoint {
+        interface: interface.map(link),
+        name: name.as_bytes().to_vec(),
+        found: Found::Announced,
+        host: None,
+        addresses,
+        port: SMB_PORT,
+        membership: OwnedMembership::Unstated,
+    }
+}
+
+#[test]
+fn a_peers_name_is_shown_so_nothing_in_it_hides_or_is_dropped() {
+    assert_eq!(
+        named("Back\u{200B}up", None, Vec::new()).shown_name().text,
+        "Back\u{FFFD}up"
+    );
+    let mut raw = named("x", None, Vec::new());
+    raw.name = alloc::vec![b'N', b'A', b'S', 0xFF];
+    assert_eq!(raw.shown_name().text, "NAS\u{FFFD}");
+}
+
+#[test]
+fn a_name_mixing_scripts_to_impersonate_is_told_apart() {
+    for text in [
+        "paypal",
+        "caf\u{e9}",
+        "Ελληνικά",
+        "日本語abc",
+        "한국어abc",
+        "",
+    ] {
+        assert!(
+            !named(text, None, Vec::new()).shown_name().mixes_scripts,
+            "{text:?}"
+        );
+    }
+    // Cyrillic а and о among Latin; Greek Ο among Latin.
+    for text in ["p\u{430}yp\u{430}l", "g\u{43e}\u{43e}gle", "\u{39f}ffice"] {
+        assert!(
+            named(text, None, Vec::new()).shown_name().mixes_scripts,
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn an_endpoint_is_reached_at_its_address_on_its_link_else_its_host() {
+    let link_local = IpAddr::V6(core::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1));
+    let global = IpAddr::V6(core::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
+    assert_eq!(
+        named("a", Some(b"eth0"), alloc::vec![link_local, v4(1)]).reached_at(),
+        "fe80::1%eth0",
+        "the first address, with the link it names a host on"
+    );
+    assert_eq!(
+        named("b", Some(b"eth0"), alloc::vec![global]).reached_at(),
+        "2001:db8::1"
+    );
+    assert_eq!(
+        named("c", Some(b"eth0"), alloc::vec![v4(7)]).reached_at(),
+        "192.168.1.7"
+    );
+    let mut advertised = named("d", Some(b"eth0"), Vec::new());
+    advertised.host = Some(wire("nas.local"));
+    assert_eq!(advertised.reached_at(), "nas.local");
+    assert_eq!(named("e", None, Vec::new()).reached_at(), "");
+}
+
+#[test]
+fn a_membership_is_shown_as_a_workgroup_or_a_domain() {
+    let mut endpoint = named("a", None, Vec::new());
+    assert_eq!(endpoint.shown_membership(), "");
+    endpoint.membership = OwnedMembership::Workgroup(String::from("HOME"));
+    assert_eq!(endpoint.shown_membership(), "HOME");
+    endpoint.membership = OwnedMembership::Domain(String::from("corp.example"));
+    assert_eq!(endpoint.shown_membership(), "corp.example (domain)");
+    endpoint.membership = OwnedMembership::Workgroup(String::from("HO\u{202E}ME"));
+    assert_eq!(
+        endpoint.shown_membership(),
+        "HO\u{FFFD}ME",
+        "a peer's text hides nothing"
+    );
+}
+
+#[test]
+fn a_source_is_shown_as_the_host_or_the_address_on_its_link() {
+    let link_local = IpAddr::V6(core::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2));
+    assert_eq!(
+        Source::Address(link_local).shown(link(b"eth1")),
+        "fe80::2%eth1"
+    );
+    assert_eq!(Source::Address(v4(3)).shown(link(b"eth1")), "192.168.1.3");
+    assert_eq!(
+        Source::Host(wire("nas.local")).shown(link(b"eth1")),
+        "nas.local"
+    );
+}

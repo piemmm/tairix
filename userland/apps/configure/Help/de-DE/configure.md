@@ -93,6 +93,12 @@ Arbeit daher nur langsamer — es ändert niemals ein Ergebnis.
   Ruhezustand einige Kilobyte und vollständig gepuffert Megabyte: das
   Budget trägt viele stille Verbindungen oder weniger beschäftigte, je
   nach tatsächlicher Last.
+- `smb.dialect.floor` — `3.0`, `3.0.2` oder `3.1.1`: die älteste
+  SMB-Version, mit der eine Netzwerkfreigabe erreicht wird. `3.0` (die
+  Vorgabe) erreicht jeden Server, den dieses System erreichen kann; eine
+  höhere Untergrenze weist einen Server ab, der sie nicht spricht, auch
+  wenn eine abgebrochene Verbindung neu aufgebaut wird. Jede Verbindung ist
+  verschlüsselt, gleich welche Version gewählt ist.
 - `time.servers` — `none` oder eine kommagetrennte Liste von
   Netzwerkzeitservern, jeder ein Hostname oder eine Adresse. `none` (die
   Vorgabe) nennt keinen eigenen Server: Die Uhr wird dann von dem Server

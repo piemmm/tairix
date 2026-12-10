@@ -114,6 +114,7 @@ impl HelpSource for NoHelp {
 fn stat_of(kind: FileKind, mode: u32) -> FileStat {
     FileStat {
         kind,
+        acl: false,
         nlink: 3,
         size: 1234,
         allocated: 2048,

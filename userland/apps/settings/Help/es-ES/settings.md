@@ -79,6 +79,17 @@ control —montar y desmontar corresponden al gestor de archivos y al comando
 lugar de mostrar una barra. `df` informa de las mismas cifras en un intérprete
 de órdenes.
 
+**Sharing** enumera los recursos compartidos de red conectados que puede
+ver, en el orden en que los buscaría — el nombre de cada uno, el equipo en
+que está, dónde se muestra, si es de solo lectura o está
+*shared by an administrator*, y si su servidor está *connected*,
+*reconnecting*, *unreachable* o *degraded* — y establece la versión más
+antigua de SMB con la que se puede llegar a un recurso; el cambio espera a
+*Apply*, que pide una cuenta que pueda hacerlo. Toda conexión va cifrada, se
+elija la versión que se elija. Conecte un recurso
+con `mount` y desconéctelo con `unmount`; este equipo aún no ofrece
+nada a otras máquinas.
+
 **Files** establece cómo funciona el gestor de archivos: dónde se abre una
 ventana nueva y cómo muestra y ordena lo que enumera, si muestra la columna de
 lugares y la barra de herramientas, si las carpetas quedan arriba, qué sufijos

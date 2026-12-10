@@ -618,22 +618,31 @@ pub fn jitter(span: Duration64, entropy: u64) -> Duration64 {
     from_nanos(total - quarter + offset)
 }
 
-/// Per-server state: whether it is retired, when it may next be queried, and
-/// how far its Kiss-o'-Death rate limit has been widened.
+/// What a server's Kiss-o'-Death codes have asked of its clients: whether it
+/// retired them, when it may next be queried, and how far its rate limit has
+/// been widened.
+///
+/// It is the server's, not the client's, so a caller that replaces a client
+/// carries it to the next ([`NtpClient::standing`], [`NtpClient::adopt`]).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-struct ServerState {
+pub struct ServerStanding {
     retired: bool,
     not_before: u128,
     rate_limit: u128,
 }
 
-impl ServerState {
-    const fn new() -> Self {
-        Self {
-            retired: false,
-            not_before: 0,
-            rate_limit: 0,
-        }
+impl ServerStanding {
+    /// A server that has asked nothing.
+    pub const CLEAR: Self = Self {
+        retired: false,
+        not_before: 0,
+        rate_limit: 0,
+    };
+
+    /// Whether the server has asked nothing.
+    #[must_use]
+    pub const fn is_clear(&self) -> bool {
+        !self.retired && self.rate_limit == 0
     }
 }
 
@@ -691,14 +700,16 @@ pub enum Outcome {
 /// Each entry point yields at most one action, so nothing is allocated.
 #[derive(Clone, Debug)]
 pub struct NtpClient {
-    servers: [ServerState; MAX_SERVERS],
+    servers: [ServerStanding; MAX_SERVERS],
     server_count: u8,
     cursor: u8,
     phase: Phase,
     failures: u32,
     poll_interval: u128,
     /// Whether a request has ever left this client.
-    sent: bool,
+    queried: bool,
+    /// The earliest instant its next query may go ([`Self::hold_until`]).
+    held_until: u128,
 }
 
 impl NtpClient {
@@ -720,26 +731,29 @@ impl NtpClient {
             Phase::Scheduled(nanos(first_query_at))
         };
         Self {
-            servers: [ServerState::new(); MAX_SERVERS],
+            servers: [ServerStanding::CLEAR; MAX_SERVERS],
             server_count,
             cursor: 0,
             phase,
             failures: 0,
             poll_interval: nanos(poll_interval).max(nanos(MIN_POLL)),
-            sent: false,
+            queried: false,
+            held_until: 0,
         }
     }
 
-    /// Hold the next query back to monotonic `at` at the earliest. A request
-    /// in flight, or a client every server has retired, is left alone.
+    /// Hold the next query back to monotonic `at` at the earliest, against
+    /// anything that would later bring it forward. A request in flight, or a
+    /// client every server has retired, is left alone.
     pub fn hold_until(&mut self, at: Duration64) {
+        self.held_until = self.held_until.max(nanos(at));
         if let Phase::Scheduled(due) = self.phase {
-            self.phase = Phase::Scheduled(due.max(nanos(at)));
+            self.phase = Phase::Scheduled(due.max(self.held_until));
         }
     }
 
-    /// Bring the first query forward to monotonic `at`, never later; answers
-    /// whether one was still waiting to be sent.
+    /// Bring the first query forward to monotonic `at`, never later and never
+    /// inside a hold; answers whether one was still waiting to be sent.
     ///
     /// Only the first: once a request has left, the cadence, the backoff and
     /// every server's hold decide alone, so nothing a caller does here can
@@ -748,10 +762,12 @@ impl NtpClient {
         let Phase::Scheduled(due) = self.phase else {
             return false;
         };
-        if self.sent {
+        if self.queried {
             return false;
         }
-        self.phase = Phase::Scheduled(due.min(nanos(at)));
+        let available = self.earliest_available().unwrap_or(due);
+        let target = nanos(at).max(self.held_until).max(available);
+        self.phase = Phase::Scheduled(due.min(target));
         true
     }
 
@@ -765,7 +781,9 @@ impl NtpClient {
         self.poll_interval = nanos(poll_interval).max(nanos(MIN_POLL));
         if let Phase::Scheduled(due) = self.phase {
             if self.failures == 0 {
-                let within = nanos(now).saturating_add(self.poll_interval);
+                let within = nanos(now)
+                    .saturating_add(self.poll_interval)
+                    .max(self.held_until);
                 self.phase = Phase::Scheduled(due.min(within));
             }
         }
@@ -781,6 +799,52 @@ impl NtpClient {
     #[must_use]
     pub const fn is_exhausted(&self) -> bool {
         matches!(self.phase, Phase::Exhausted)
+    }
+
+    /// The request [`Self::poll`] returned was handed to the network at
+    /// monotonic `at`: its reply is measured, and waited for, from then. A
+    /// send path that does work of its own first — resolving the server's
+    /// name, opening a socket — stamps the request once that work is done and
+    /// before the stack has the packet, so the work is never counted as time
+    /// on the wire and the stamp never falls after the packet left. Nothing
+    /// outstanding, or an `at` before the claim, changes nothing.
+    pub fn sent(&mut self, at: Duration64) {
+        if let Phase::Awaiting { txn, deadline } = &mut self.phase {
+            if at > txn.sent_at {
+                txn.sent_at = at;
+                *deadline = nanos(at).saturating_add(nanos(RESPONSE_TIMEOUT));
+            }
+        }
+    }
+
+    /// The standing of the server at `server`, for a successor to adopt.
+    #[must_use]
+    pub fn standing(&self, server: u8) -> Option<ServerStanding> {
+        self.servers
+            .get(..usize::from(self.server_count))?
+            .get(usize::from(server))
+            .copied()
+    }
+
+    /// Take over `standing` for the server at `server`, as an earlier client
+    /// learned it, never loosening what this one already holds: a retired
+    /// server is never asked, a rate limit is waited out, and a client whose
+    /// every server is retired is exhausted.
+    pub fn adopt(&mut self, server: u8, standing: ServerStanding) {
+        let count = usize::from(self.server_count);
+        let index = usize::from(server);
+        let Some(state) = self.servers.get_mut(index).filter(|_| index < count) else {
+            return;
+        };
+        state.retired |= standing.retired;
+        state.not_before = state.not_before.max(standing.not_before);
+        state.rate_limit = state.rate_limit.max(standing.rate_limit);
+        if let Phase::Scheduled(due) = self.phase {
+            self.phase = match self.earliest_available() {
+                Some(available) => Phase::Scheduled(due.max(available)),
+                None => Phase::Exhausted,
+            };
+        }
     }
 
     /// The transaction currently outstanding, if any.
@@ -831,7 +895,7 @@ impl NtpClient {
         }
         let server = self.claim_server(now_ns)?;
         let nonce = NtpTimestamp::from_raw(entropy);
-        self.sent = true;
+        self.queried = true;
         self.phase = Phase::Awaiting {
             txn: Transaction {
                 server,

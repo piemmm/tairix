@@ -22,7 +22,7 @@ program = [
     "dep:tairix-rt",
     "dep:tairix-rng",
     "dep:tairix-resolver",
-    "dep:tairix-procinfo",
+    "tairix-procinfo/program",
     "tairix-sandbox/program",
 ]
 
@@ -55,19 +55,20 @@ tairix-sysconfig = { path = "../../../lib/sysconfig", version = "=0.0.0" }
 # The structured audit records every clock change, refused sample, and retired
 # server is written through.
 tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
-# The bounded doubling one-shot schedule the configuration store and the RTC
-# are both waited for on — shared with the service manager, which waits the
-# same way for the enrolment overrides on the encrypted root.
+# The doubling one-shot schedule the RTC is waited for on, and an unanswered
+# reading asked again on.
 tairix-util = { path = "../../../lib/util", version = "=0.0.0" }
+# The configuration follower and the readings the reactor's decisions take.
+tairix-procinfo = { path = "../../../lib/procinfo", version = "=0.0.0" }
 
 # The `Run` binary's freestanding userland runtime:
 # `tairix-rt` provides `_start`, the stack canary, the panic handler, the
 # `#[global_allocator]`, the wall-clock and monotonic syscall wrappers, the
 # `net`/`port_bind`/`waitset_*` socket reactor, and the `fs_*` reads and writes
 # the persisted record goes through. `tairix-resolver` turns a named server
-# into an address over one long-lived stub-resolver transport, and
-# `tairix-procinfo` reads the time servers the network offered over the ungated
-# system-information query. All are pulled in only for the bare-metal targets
+# into an address over one long-lived stub-resolver transport; the `program`
+# feature also gives `tairix-procinfo` the bounded transport the servers the
+# network offers are read over. All are pulled in only for the bare-metal targets
 # the program is built for; on the host the binary is an inert stub and none is
 # linked.
 [target.'cfg(target_os = "none")'.dependencies]
@@ -75,9 +76,6 @@ tairix-rt = { path = "../../../lib/rt", version = "=0.0.0", optional = true }
 # The nonce and jitter generator, keyed once from the kernel CSPRNG.
 tairix-rng = { path = "../../../lib/rng", version = "=0.0.0", optional = true }
 tairix-resolver = { path = "../../../lib/resolver", version = "=0.0.0", optional = true, features = [
-    "program",
-] }
-tairix-procinfo = { path = "../../../lib/procinfo", version = "=0.0.0", optional = true, features = [
     "program",
 ] }
 

@@ -8,7 +8,6 @@
 //! silently.
 
 use alloc::collections::VecDeque;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::{self, Write as _};
 
@@ -18,6 +17,7 @@ use tairix_abi::{
 };
 use tairix_caps::CapabilitySet;
 use tairix_log::{log, Event, EventId, Field, Level, Sink};
+use tairix_util::fallible::{filled, try_push};
 use tairix_util::retry::RestartPacer;
 
 use crate::error::{ActivateError, ControlError, InitError, NotifyError};
@@ -87,7 +87,8 @@ const fn restart_pacer() -> RestartPacer {
 }
 
 /// The synthetic exit code the reaper attributes to a process the liveness
-/// watchdog force-killed for wedging ([`Init::expire_watchdog`]).
+/// watchdog force-killed for wedging ([`Init::expire_watchdog`]), or that
+/// was forced down for not announcing readiness in time.
 ///
 /// A wedged process is force-terminated, so the exit code a real signal
 /// kill reports is not something the manager can rely on (a port might even
@@ -96,7 +97,7 @@ const fn restart_pacer() -> RestartPacer {
 /// a watchdog kill as a failure under `on-failure` exactly as under `always`.
 /// It is fed only to the restart-policy decision; the *real* child exit
 /// code is what the audit record reports.
-const WATCHDOG_KILL_EXIT_CODE: i32 = -1;
+const WEDGED_KILL_EXIT_CODE: i32 = -1;
 
 /// Construction-time configuration for an [`Init`] instance.
 ///
@@ -204,7 +205,7 @@ impl Relaunch {
     }
 }
 
-/// One of a service's four one-shot deadlines.
+/// One of a service's five one-shot deadlines.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum Deadline {
     /// An on-demand service's idle-stop timer.
@@ -215,13 +216,21 @@ enum Deadline {
     Restart,
     /// A running service's liveness watchdog.
     Watchdog,
+    /// A starting `notify` service's readiness window.
+    Ready,
 }
 
 impl Deadline {
-    /// The four kinds in the order a wakeup serves them: the force-down kinds
+    /// The five kinds in the order a wakeup serves them: the force-down kinds
     /// before the bring-up kind, so a wakeup that finds both does not relaunch
     /// a service it is about to kill.
-    const SERVED: [Self; 4] = [Self::Grace, Self::Watchdog, Self::Linger, Self::Restart];
+    const SERVED: [Self; 5] = [
+        Self::Grace,
+        Self::Watchdog,
+        Self::Ready,
+        Self::Linger,
+        Self::Restart,
+    ];
 
     /// The deadline of this kind `service` has armed.
     const fn armed_in(self, service: &Service) -> Option<Duration64> {
@@ -230,6 +239,7 @@ impl Deadline {
             Self::Grace => service.grace_deadline,
             Self::Restart => service.restart.at(),
             Self::Watchdog => service.watchdog_deadline,
+            Self::Ready => service.ready_deadline,
         }
     }
 }
@@ -288,12 +298,21 @@ struct Service {
     /// deadline, never a poll. `None` means the service opts out of the
     /// liveness watchdog or is not currently running.
     watchdog_deadline: Option<Duration64>,
-    /// Set when [`expire_watchdog`](Init::expire_watchdog) has force-killed a
-    /// wedged process, so [`reap`](Init::reap) classifies the resulting exit
-    /// as an unexpected *failure* (driving the restart policy) rather than a
-    /// clean stop, regardless of the exit code the killed process reports.
-    /// Cleared once that exit is reaped or the service is next started.
-    killed_by_watchdog: bool,
+    /// When set, the instant by which a `notify` service still starting must
+    /// have announced readiness: past it the service is forced down as having
+    /// failed to start, so nothing ordered after it or depending on it waits
+    /// on a start that will never finish. Armed by
+    /// [`arm_readiness`](Init::arm_readiness), cleared by the announcement.
+    ready_deadline: Option<Duration64>,
+    /// Set when the manager has forced a process down — a wedged one at its
+    /// watchdog, or a start at its readiness deadline — so [`reap`](Init::reap)
+    /// classifies the resulting exit as an unexpected *failure* (driving the
+    /// restart policy) rather than a clean stop, whatever code it reports, and
+    /// nothing it says meanwhile is believed. Cleared once that exit is reaped
+    /// or the service is next started.
+    killed_wedged: bool,
+    /// How the start under way has gone.
+    start: StartOutcome,
     /// Set when the service is stopped because a condition it requires was
     /// withdrawn, so [`reap`](Init::reap) returns it to admission rather than
     /// to rest: it runs again once the condition holds again.
@@ -306,20 +325,43 @@ struct Service {
     closure: u32,
 }
 
+/// How a service's start under way has gone.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum StartOutcome {
+    /// Not come up yet: a failure now has not run well.
+    Pending,
+    /// Announced readiness, or needs none.
+    CameUp,
+    /// Its readiness window closed on it, so what is ordered after it no
+    /// longer waits on that start.
+    TimedOut,
+}
+
 impl Service {
-    /// This service's four one-shot deadlines.
-    const fn armed_deadlines(&self) -> [Option<Duration64>; 4] {
+    /// This service's five one-shot deadlines.
+    const fn armed_deadlines(&self) -> [Option<Duration64>; 5] {
         [
             self.linger_deadline,
             self.grace_deadline,
             self.restart.at(),
             self.watchdog_deadline,
+            self.ready_deadline,
         ]
     }
 
     /// Whether it is down for now but coming back.
     const fn relaunch_pending(&self) -> bool {
         !matches!(self.restart, Relaunch::No)
+    }
+
+    /// Whether what waits on it may go on: it is ready, it starts only on
+    /// demand, it is down with no relaunch to come, or the readiness window
+    /// of its start closed. One waits on a start, never on a crash loop.
+    fn settled(&self) -> bool {
+        self.spec.activation().is_on_demand()
+            || self.state.is_ready()
+            || self.start == StartOutcome::TimedOut
+            || (self.state.is_terminal() && !self.relaunch_pending())
     }
 }
 
@@ -527,7 +569,9 @@ impl<'a> Init<'a> {
             restart: Relaunch::No,
             restart_pacer: restart_pacer(),
             watchdog_deadline: None,
-            killed_by_watchdog: false,
+            ready_deadline: None,
+            killed_wedged: false,
+            start: StartOutcome::Pending,
             held: false,
             enrolled: false,
             closure: 0,
@@ -652,11 +696,8 @@ impl<'a> Init<'a> {
             return false;
         }
         let settled = floor.into_iter().all(|name| {
-            self.index_of(name).is_none_or(|idx| {
-                let service = &self.services[idx];
-                service.state.is_ready()
-                    || (service.state.is_terminal() && !service.relaunch_pending())
-            })
+            self.index_of(name)
+                .is_none_or(|idx| self.services[idx].settled())
         });
         if settled {
             self.satisfy_condition(ReadyCondition::BootComplete);
@@ -695,7 +736,9 @@ impl<'a> Init<'a> {
     }
 
     fn notify_at(&mut self, idx: usize, signal: LifecycleSignal) -> Result<(), NotifyError> {
-        if self.services[idx].state != ServiceState::Starting {
+        // A start forced down at its readiness deadline is over, whatever it
+        // queued before it went.
+        if self.services[idx].state != ServiceState::Starting || self.services[idx].killed_wedged {
             self.audit(
                 events::NOTIFY_REJECTED,
                 Level::Warn,
@@ -709,6 +752,8 @@ impl<'a> Init<'a> {
             LifecycleSignal::Failed => {
                 self.services[idx].state = ServiceState::Failed;
                 self.services[idx].pid = None;
+                self.services[idx].ready_deadline = None;
+                self.services[idx].watchdog_deadline = None;
                 // It announced that it will not serve, so nothing parked on
                 // it is going to be connected.
                 self.abandon_waiters(idx);
@@ -1181,7 +1226,7 @@ impl<'a> Init<'a> {
             // window, so re-arming here would audit a watchdog placed on a
             // process the manager has just killed.
             let watched = self.services[idx].pid.is_some()
-                && !self.services[idx].killed_by_watchdog
+                && !self.services[idx].killed_wedged
                 && matches!(
                     self.services[idx].state,
                     ServiceState::Ready | ServiceState::Running
@@ -1197,6 +1242,49 @@ impl<'a> Init<'a> {
                 "watchdog armed",
             );
         }
+    }
+
+    /// Arm the readiness window of every `notify` service that is starting
+    /// and has none, from `now`.
+    ///
+    /// Called after each pass, as [`arm_watchdogs`](Self::arm_watchdogs) is:
+    /// a service is started inside the admission engine, which knows no time.
+    pub fn arm_readiness(&mut self, now: Duration64) {
+        for service in &mut self.services {
+            let starting = service.state == ServiceState::Starting
+                && service.pid.is_some()
+                && !service.killed_wedged
+                && service.spec.readiness() == ReadinessKind::Notify;
+            if starting && service.ready_deadline.is_none() {
+                service.ready_deadline = Some(now.saturating_add(service.spec.ready_within()));
+            }
+        }
+    }
+
+    /// Force service `idx` down as having failed to start if it is still
+    /// starting at its readiness deadline; its exit is then reaped as a
+    /// failure, so its restart policy applies.
+    fn expire_ready_at(&mut self, idx: usize, now: Duration64) {
+        let service = &mut self.services[idx];
+        let Some(deadline) = service.ready_deadline else {
+            return;
+        };
+        if now < deadline || service.state != ServiceState::Starting {
+            return;
+        }
+        let Some(pid) = service.pid else {
+            return;
+        };
+        service.ready_deadline = None;
+        service.killed_wedged = true;
+        service.start = StartOutcome::TimedOut;
+        let _ = self.cfg.stopper.force_terminate(pid);
+        self.audit(
+            events::SERVICE_READY_TIMEOUT,
+            Level::Warn,
+            self.services[idx].spec.name(),
+            "readiness not announced in time",
+        );
     }
 
     /// Renew a running service's liveness heartbeat.
@@ -1224,7 +1312,10 @@ impl<'a> Init<'a> {
         if interval == Duration64::ZERO {
             return false;
         }
+        // A process already forced down is over; its last word renews
+        // nothing.
         let watched = self.services[idx].pid.is_some()
+            && !self.services[idx].killed_wedged
             && matches!(
                 self.services[idx].state,
                 ServiceState::Ready | ServiceState::Running
@@ -1271,7 +1362,7 @@ impl<'a> Init<'a> {
     /// here.
     ///
     /// The kill is classified as an unexpected *failure*, not a clean stop:
-    /// the watchdog deadline is cleared and `killed_by_watchdog` is set so
+    /// the watchdog deadline is cleared and `killed_wedged` is set so
     /// [`reap`](Self::reap) drives the [`RestartPolicy`](tairix_abi::RestartPolicy)
     /// exactly as for any other abnormal exit (a wedged `on-failure` or
     /// `always` service is relaunched with the bounded crash-loop budget and
@@ -1305,7 +1396,7 @@ impl<'a> Init<'a> {
         // classified as a watchdog failure whichever way it goes.
         let _ = self.cfg.stopper.force_terminate(pid);
         self.services[idx].watchdog_deadline = None;
-        self.services[idx].killed_by_watchdog = true;
+        self.services[idx].killed_wedged = true;
         self.audit(
             events::SERVICE_WATCHDOG_TIMEOUT,
             Level::Warn,
@@ -1383,7 +1474,7 @@ impl<'a> Init<'a> {
     /// One wakeup can find several deadlines due — including several on one
     /// service — so this drives them all rather than the soonest alone;
     /// otherwise the transport would need a wakeup per deadline. Each of the
-    /// four is the existing guarded path, so a deadline that is no longer
+    /// five is the existing guarded path, so a deadline that is no longer
     /// genuinely due (a heartbeat arrived, the process already exited) is a
     /// no-op here exactly as when called by name.
     ///
@@ -1422,6 +1513,9 @@ impl<'a> Init<'a> {
                         Deadline::Restart => {
                             self.expire_restart_backoff_at(idx, now);
                         }
+                        Deadline::Ready => {
+                            self.expire_ready_at(idx, now);
+                        }
                     }
                     self.disarm_if_stale_at(idx, kind, now);
                 }
@@ -1456,7 +1550,7 @@ impl<'a> Init<'a> {
 
     /// Drop a one-shot that fired and found its condition already gone.
     ///
-    /// The four guarded paths decline such a wakeup and leave the deadline
+    /// The five guarded paths decline such a wakeup and leave the deadline
     /// set — correct when a caller drives them by name, but for
     /// [`expire_due`](Self::expire_due) it would mean the deadline stays
     /// lapsed and the transport's next wait is zero-length again. A fired
@@ -1471,6 +1565,7 @@ impl<'a> Init<'a> {
             Deadline::Linger => &mut service.linger_deadline,
             Deadline::Grace => &mut service.grace_deadline,
             Deadline::Watchdog => &mut service.watchdog_deadline,
+            Deadline::Ready => &mut service.ready_deadline,
             Deadline::Restart => {
                 if service.restart.at().is_some_and(|at| now >= at) {
                     service.restart = Relaunch::No;
@@ -1636,7 +1731,8 @@ impl<'a> Init<'a> {
         // liveness watchdog: disarm it so a service that is deliberately
         // being torn down is not force-killed and relaunched as if wedged.
         self.services[idx].watchdog_deadline = None;
-        self.services[idx].killed_by_watchdog = false;
+        self.services[idx].ready_deadline = None;
+        self.services[idx].killed_wedged = false;
         if let Some(pid) = self.services[idx].pid {
             // Best-effort graceful request; if it cannot be delivered the
             // process is already exiting and the reaper will observe it.
@@ -2062,11 +2158,24 @@ impl<'a> Init<'a> {
                     self.audit(events::SERVICE_ENROLMENT_DENIED, Level::Warn, name, reason);
                     return Err(refusal);
                 }
+                // The order is made again whole: a registered service ordered
+                // after this one, which ordered nothing until now, starts after
+                // it and stops before it.
+                match self.topological_order() {
+                    Ok(order) => self.order = order,
+                    Err(err) => {
+                        self.unregister_last(pos);
+                        self.audit_graph_rejected(err);
+                        self.audit(
+                            events::SERVICE_ENROLMENT_DENIED,
+                            Level::Warn,
+                            name,
+                            "its orders close a cycle with what runs",
+                        );
+                        return Err(ControlError::NotStartable);
+                    }
+                }
                 self.mark_enrolled();
-                // Its dependencies are registered and nothing registered can
-                // depend on it, so last is a valid place in the admission
-                // order. Its room was taken before the change was recorded.
-                self.order.push(self.services.len() - 1);
             }
             match self.start_service(name) {
                 Err(ControlError::Unavailable)
@@ -2321,27 +2430,30 @@ impl<'a> Init<'a> {
             if let Some(pos) = self.services.iter().position(|s| s.pid == Some(child.pid)) {
                 let was_stopping = self.services[pos].state == ServiceState::Stopping;
                 let was_ready = self.services[pos].state.is_ready();
-                let watchdog_kill = self.services[pos].killed_by_watchdog;
+                let forced_down = self.services[pos].killed_wedged;
                 let held = core::mem::take(&mut self.services[pos].held);
                 self.services[pos].pid = None;
                 // A watchdog kill is an unexpected *failure*, never a clean
                 // stop: the process was wedged, so it fails regardless of the
                 // exit code the forced termination happens to report.
                 self.services[pos].state = if was_stopping && held {
-                    readmit = true;
                     ServiceState::Inactive
-                } else if !watchdog_kill && (was_stopping || child.exit_code == 0) {
+                } else if !forced_down && (was_stopping || child.exit_code == 0) {
                     ServiceState::Stopped
                 } else {
                     ServiceState::Failed
                 };
+                // A service that ended may release what is ordered after it
+                // or skip what depends on it, as a held one may come back.
+                readmit = true;
                 self.services[pos].sink.clear();
                 self.abandon_waiters(pos);
                 self.services[pos].linger_deadline = None;
                 self.services[pos].grace_deadline = None;
                 self.services[pos].restart = Relaunch::No;
                 self.services[pos].watchdog_deadline = None;
-                self.services[pos].killed_by_watchdog = false;
+                self.services[pos].ready_deadline = None;
+                self.services[pos].killed_wedged = false;
                 self.audit_exit(self.services[pos].spec.name(), child);
                 if was_ready {
                     self.withdraw_provided(pos, now);
@@ -2354,8 +2466,8 @@ impl<'a> Init<'a> {
                 // `Always` both relaunch a wedged process (`Never` still
                 // leaves it down, loudly).
                 if !was_stopping {
-                    let exit_code = if watchdog_kill {
-                        WATCHDOG_KILL_EXIT_CODE
+                    let exit_code = if forced_down {
+                        WEDGED_KILL_EXIT_CODE
                     } else {
                         child.exit_code
                     };
@@ -2383,9 +2495,13 @@ impl<'a> Init<'a> {
         if !self.services[idx].spec.restart().should_restart(exit_code) {
             return;
         }
-        let restart = self.services[idx]
-            .restart_pacer
-            .failed(now.saturating_total_nanos());
+        let at = now.saturating_total_nanos();
+        let service = &mut self.services[idx];
+        let restart = if service.start == StartOutcome::CameUp {
+            service.restart_pacer.failed(at)
+        } else {
+            service.restart_pacer.failed_before_up(at)
+        };
         if restart.taken >= MAX_RESTART_ATTEMPTS {
             self.audit(
                 events::SERVICE_RESTART_EXHAUSTED,
@@ -2465,7 +2581,8 @@ impl<'a> Init<'a> {
     }
 
     /// Whether service `idx` may start now: every dependency it names has
-    /// reached readiness and every named condition it requires is satisfied.
+    /// reached readiness, every named condition it requires is satisfied, and
+    /// every service it is ordered after has settled.
     fn admissible(&self, idx: usize) -> bool {
         let service = &self.services[idx];
         let deps_ready = service.spec.dependencies().iter().all(|dep| {
@@ -2477,7 +2594,16 @@ impl<'a> Init<'a> {
             .requires()
             .iter()
             .all(|cond| self.satisfied[cond.as_u16() as usize]);
-        deps_ready && conditions_met
+        deps_ready && conditions_met && self.follows_settled(idx)
+    }
+
+    /// Whether every service `idx` is ordered after has settled
+    /// ([`Service::settled`]), or is not registered at all.
+    fn follows_settled(&self, idx: usize) -> bool {
+        self.services[idx].spec.after().iter().all(|name| {
+            self.index_of(name)
+                .is_none_or(|before| self.services[before].settled())
+        })
     }
 
     /// Whether any dependency of service `idx` has reached the terminal
@@ -2502,6 +2628,8 @@ impl<'a> Init<'a> {
     /// satisfy every named condition it provides.
     fn mark_ready(&mut self, idx: usize) {
         self.services[idx].state = ServiceState::Ready;
+        self.services[idx].ready_deadline = None;
+        self.services[idx].start = StartOutcome::CameUp;
         self.audit_ready(self.services[idx].spec.name());
         for position in 0..self.services[idx].spec.provides().len() {
             let condition = self.services[idx].spec.provides()[position];
@@ -2547,6 +2675,19 @@ impl<'a> Init<'a> {
     }
 
     /// Where `name` is in [`Self::by_name`], or where it would go.
+    /// Take back the service just registered, its spec returned to the
+    /// unenrolled set at `pos`, from where its registration took it.
+    fn unregister_last(&mut self, pos: usize) {
+        let Some(service) = self.services.pop() else {
+            return;
+        };
+        if let Ok(at) = self.name_place(service.spec.name()) {
+            self.by_name.remove(at);
+        }
+        // The removal that took it out left the room it goes back into.
+        self.unenrolled.insert(pos, service.spec);
+    }
+
     fn name_place(&self, name: &str) -> Result<usize, usize> {
         self.by_name
             .binary_search_by(|&idx| self.services[idx].spec.name().cmp(name))
@@ -2557,27 +2698,43 @@ impl<'a> Init<'a> {
     /// result is deterministic.
     fn topological_order(&self) -> Result<Vec<usize>, InitError> {
         let n = self.services.len();
-        let mut indegree = vec![0usize; n];
-        let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+        // Every edge, from what comes first to what comes after it. An order
+        // names what may be absent; one that is registered is an edge like a
+        // dependency, so a cycle of orders is refused too.
+        let mut edges: Vec<(usize, usize)> = Vec::new();
         for (i, service) in self.services.iter().enumerate() {
             for dep in service.spec.dependencies() {
                 let d = self.index_of(dep).ok_or(InitError::DependencyMissing)?;
-                dependents[d].push(i);
-                indegree[i] += 1;
+                try_push(&mut edges, (d, i)).map_err(|_| InitError::OutOfMemory)?;
             }
+            for before in service.spec.after() {
+                if let Some(d) = self.index_of(before) {
+                    try_push(&mut edges, (d, i)).map_err(|_| InitError::OutOfMemory)?;
+                }
+            }
+        }
+        // Each node's successors, a run of the sorted edges.
+        edges.sort_unstable();
+        let mut indegree = filled(n, 0usize).ok_or(InitError::OutOfMemory)?;
+        let mut first = filled(n + 1, 0usize).ok_or(InitError::OutOfMemory)?;
+        for &(from, to) in &edges {
+            indegree[to] += 1;
+            first[from + 1] += 1;
+        }
+        for at in 0..n {
+            first[at + 1] += first[at];
         }
 
         let mut queue: VecDeque<usize> = VecDeque::new();
-        for (i, &deg) in indegree.iter().enumerate() {
-            if deg == 0 {
-                queue.push_back(i);
-            }
-        }
-
-        let mut order = Vec::with_capacity(n);
+        queue.try_reserve(n).map_err(|_| InitError::OutOfMemory)?;
+        queue.extend((0..n).filter(|&i| indegree[i] == 0));
+        let mut order = Vec::new();
+        order
+            .try_reserve_exact(n)
+            .map_err(|_| InitError::OutOfMemory)?;
         while let Some(i) = queue.pop_front() {
             order.push(i);
-            for &dependent in &dependents[i] {
+            for &(_, dependent) in &edges[first[i]..first[i + 1]] {
                 indegree[dependent] -= 1;
                 if indegree[dependent] == 0 {
                     queue.push_back(dependent);
@@ -2621,8 +2778,17 @@ impl<'a> Init<'a> {
             }
         };
 
-        self.services[idx].state = ServiceState::Starting;
-        self.services[idx].pid = Some(pid);
+        let service = &mut self.services[idx];
+        service.state = ServiceState::Starting;
+        service.pid = Some(pid);
+        // Each start is judged afresh: its own window, its own coming up.
+        service.ready_deadline = None;
+        service.killed_wedged = false;
+        service.start = if service.spec.readiness() == ReadinessKind::Notify {
+            StartOutcome::Pending
+        } else {
+            StartOutcome::CameUp
+        };
         self.audit_started(self.services[idx].spec.name(), pid);
         Ok(pid)
     }
@@ -2820,6 +2986,7 @@ fn event_message(id: EventId) -> &'static str {
         events::SERVICE_ENROLMENT_DENIED => "service enrolment request denied",
         events::SERVICE_ENROLMENT_REVOKED => "service stopped: disabled by the administrator",
         events::CONDITION_WITHDRAWN => "readiness condition withdrawn",
+        events::SERVICE_READY_TIMEOUT => "readiness not announced in time",
         _ => "init event",
     }
 }
@@ -3605,6 +3772,91 @@ mod tests {
         assert_eq!(init.state_of("client"), Some(ServiceState::Running));
         assert!(init.condition_satisfied(ReadyCondition::NetworkUp));
         assert_eq!(sink.count(events::CONDITION_SATISFIED), 1);
+    }
+
+    #[test]
+    fn an_ordered_service_starts_only_once_what_it_follows_is_ready() {
+        let spawner = MockSpawner::new();
+        let reaper = IdleReaper;
+        let sink = RecordingSink::new();
+        let mut init = Init::new(cfg(&spawner, &reaper, &sink));
+        init.register(notify_spec("sysinfod", &[])).unwrap();
+        init.register(spec("smbfs", &[]).ordered_after(["sysinfod".to_string()]))
+            .unwrap();
+        init.register(spec("unordered", &[])).unwrap();
+        init.start_all().unwrap();
+        assert_eq!(sink.started(), ["sysinfod", "unordered"]);
+        assert_eq!(init.state_of("smbfs"), Some(ServiceState::Inactive));
+        sink.forget();
+        init.notify("sysinfod", LifecycleSignal::Ready).unwrap();
+        assert_eq!(sink.started(), ["smbfs"]);
+    }
+
+    #[test]
+    fn an_order_releases_rather_than_skips_when_what_it_follows_fails() {
+        let spawner = MockSpawner::new();
+        let reaper = ScriptedReaper::new(&[]);
+        let sink = RecordingSink::new();
+        let mut init = Init::new(cfg(&spawner, &reaper, &sink));
+        init.register(notify_spec("sysinfod", &[])).unwrap();
+        init.register(spec("thermald", &[]).ordered_after(["sysinfod".to_string()]))
+            .unwrap();
+        init.register(spec("needs", &["sysinfod"])).unwrap();
+        init.start_all().unwrap();
+        sink.forget();
+        // Ended before announcing anything, with no relaunch to come.
+        let pid = init.running_pid("sysinfod").unwrap();
+        reaper.push(ReapedChild { pid, exit_code: 1 });
+        init.reap(Duration64::from_secs(1));
+        assert_eq!(
+            sink.started(),
+            ["thermald"],
+            "an order is no requirement: what it follows failing releases it"
+        );
+        assert_eq!(
+            init.state_of("needs"),
+            Some(ServiceState::Failed),
+            "while a dependency failing skips what requires it, at once"
+        );
+    }
+
+    #[test]
+    fn an_order_waits_out_a_relaunch_and_orders_nothing_unregistered() {
+        let spawner = MockSpawner::new();
+        let reaper = ScriptedReaper::new(&[]);
+        let sink = RecordingSink::new();
+        let mut init = Init::new(cfg(&spawner, &reaper, &sink));
+        init.register(notify_spec("flaky", &[]).with_restart(RestartPolicy::OnFailure))
+            .unwrap();
+        init.register(spec("later", &[]).ordered_after(["flaky".to_string()]))
+            .unwrap();
+        init.register(spec("free", &[]).ordered_after(["disabled".to_string()]))
+            .unwrap();
+        init.start_all().unwrap();
+        assert_eq!(sink.started(), ["flaky", "free"]);
+        sink.forget();
+        let pid = init.running_pid("flaky").unwrap();
+        reaper.push(ReapedChild { pid, exit_code: 1 });
+        init.reap(Duration64::from_secs(1));
+        assert!(sink.started().is_empty(), "a relaunch is still to come");
+        let deadline = init.restart_deadline("flaky").unwrap();
+        init.expire_restart_backoff("flaky", deadline);
+        init.notify("flaky", LifecycleSignal::Ready).unwrap();
+        assert_eq!(sink.started(), ["flaky", "later"]);
+    }
+
+    #[test]
+    fn a_cycle_of_orders_starts_nothing() {
+        let spawner = MockSpawner::new();
+        let reaper = IdleReaper;
+        let sink = RecordingSink::new();
+        let mut init = Init::new(cfg(&spawner, &reaper, &sink));
+        init.register(spec("a", &[]).ordered_after(["b".to_string()]))
+            .unwrap();
+        init.register(spec("b", &[]).ordered_after(["a".to_string()]))
+            .unwrap();
+        assert_eq!(init.start_all(), Err(InitError::DependencyCycle));
+        assert!(sink.started().is_empty());
     }
 
     #[test]
@@ -5060,6 +5312,216 @@ mod tests {
             init.watchdog_deadline("svc"),
             Some(armed_at.saturating_add(init.watchdog_of("svc"))),
         );
+    }
+
+    #[test]
+    fn a_start_never_announced_is_forced_down_and_releases_its_followers() {
+        let spawner = MockSpawner::new();
+        let stopper = RecordingStopper::new();
+        let reaper = ScriptedReaper::new(&[]);
+        let sink = RecordingSink::new();
+        let mut init = Init::new(cfg_stop(&spawner, &stopper, &reaper, &sink));
+        init.register(notify_spec("sysinfod", &[])).unwrap();
+        init.register(spec("smbfs", &[]).ordered_after(["sysinfod".to_string()]))
+            .unwrap();
+        init.register(spec("immediate", &[])).unwrap();
+        init.start_all().unwrap();
+        let pid = init.running_pid("sysinfod").unwrap();
+        init.arm_readiness(Duration64::from_secs(10));
+        let deadline = Duration64::from_secs(10).saturating_add(crate::DEFAULT_READY_WINDOW);
+        assert_eq!(
+            init.next_deadline(),
+            Some(deadline),
+            "only the starting notify service has a window"
+        );
+        init.arm_readiness(Duration64::from_secs(20));
+        assert_eq!(init.next_deadline(), Some(deadline), "armed once");
+        init.expire_due(Duration64::from_secs(10).saturating_add(Duration64::from_secs(89)));
+        assert!(
+            stopper.forced.borrow().is_empty(),
+            "not before its window closes"
+        );
+        init.expire_due(deadline);
+        assert_eq!(stopper.forced.borrow().as_slice(), &[pid]);
+        assert_eq!(sink.count(events::SERVICE_READY_TIMEOUT), 1);
+        assert_eq!(init.state_of("smbfs"), Some(ServiceState::Inactive));
+        sink.forget();
+        // Its forced exit is a failure, whatever code it reports, and with no
+        // relaunch to come what was ordered after it starts.
+        reaper.push(ReapedChild { pid, exit_code: 0 });
+        init.reap(deadline);
+        assert_eq!(init.state_of("sysinfod"), Some(ServiceState::Failed));
+        assert_eq!(sink.started(), ["smbfs"]);
+        assert_eq!(init.next_deadline(), None);
+    }
+
+    /// A start that never comes up spends its crash-loop budget however long
+    /// each attempt hangs, and what is ordered after it goes on once the
+    /// first window closes rather than waiting on the loop.
+    #[test]
+    fn a_start_that_never_comes_up_spends_its_budget_and_releases_its_followers() {
+        let spawner = MockSpawner::new();
+        let stopper = RecordingStopper::new();
+        let reaper = ScriptedReaper::new(&[]);
+        let sink = RecordingSink::new();
+        let mut init = Init::new(cfg_stop(&spawner, &stopper, &reaper, &sink));
+        init.register(notify_spec("sysinfod", &[]).with_restart(RestartPolicy::OnFailure))
+            .unwrap();
+        init.register(spec("smbfs", &[]).ordered_after(["sysinfod".to_string()]))
+            .unwrap();
+        init.start_all().unwrap();
+        let mut now = Duration64::from_secs(10);
+        let mut windows = 0;
+        loop {
+            init.arm_readiness(now);
+            now = now.saturating_add(crate::DEFAULT_READY_WINDOW);
+            init.expire_due(now);
+            windows += 1;
+            let pid = *stopper.forced.borrow().last().expect("forced down");
+            reaper.push(ReapedChild { pid, exit_code: 0 });
+            init.reap(now);
+            assert_eq!(
+                init.state_of("smbfs"),
+                Some(ServiceState::Running),
+                "its follower went on after window {windows}"
+            );
+            let Some(relaunch) = init.next_deadline() else {
+                break;
+            };
+            now = relaunch;
+            init.expire_due(now);
+        }
+        assert_eq!(windows, MAX_RESTART_ATTEMPTS as usize + 1);
+        assert_eq!(sink.count(events::SERVICE_RESTART_EXHAUSTED), 1);
+        assert_eq!(init.state_of("sysinfod"), Some(ServiceState::Failed));
+    }
+
+    /// What a start forced down at its deadline queued before it went is not
+    /// believed: the killed process is never taken for ready.
+    #[test]
+    fn a_notice_from_a_start_forced_down_is_refused() {
+        let spawner = MockSpawner::new();
+        let stopper = RecordingStopper::new();
+        let reaper = ScriptedReaper::new(&[]);
+        let sink = RecordingSink::new();
+        let mut init = Init::new(cfg_stop(&spawner, &stopper, &reaper, &sink));
+        init.register(notify_spec("sysinfod", &[])).unwrap();
+        init.start_all().unwrap();
+        init.arm_readiness(Duration64::from_secs(10));
+        init.expire_due(Duration64::from_secs(10).saturating_add(crate::DEFAULT_READY_WINDOW));
+        assert_eq!(
+            init.notify("sysinfod", LifecycleSignal::Ready),
+            Err(NotifyError::NotStarting)
+        );
+        assert_eq!(init.state_of("sysinfod"), Some(ServiceState::Starting));
+    }
+
+    /// A start that reported its own failure leaves no window behind for the
+    /// next one to inherit.
+    #[test]
+    fn a_failed_start_leaves_the_next_start_its_own_window() {
+        let spawner = MockSpawner::new();
+        let stopper = RecordingStopper::new();
+        let reaper = IdleReaper;
+        let sink = RecordingSink::new();
+        let mut init = Init::new(cfg_stop(&spawner, &stopper, &reaper, &sink));
+        init.register(notify_spec("sysinfod", &[])).unwrap();
+        init.start_all().unwrap();
+        init.arm_readiness(Duration64::from_secs(5));
+        init.notify("sysinfod", LifecycleSignal::Failed).unwrap();
+        assert_eq!(init.next_deadline(), None);
+        init.start_service("sysinfod").unwrap();
+        let restarted = Duration64::from_secs(89);
+        init.arm_readiness(restarted);
+        assert_eq!(
+            init.next_deadline(),
+            Some(restarted.saturating_add(crate::DEFAULT_READY_WINDOW))
+        );
+    }
+
+    /// A service coming back after a clean exit has not settled: what is
+    /// ordered after it waits for the start it is coming back to.
+    #[test]
+    fn a_follower_waits_for_a_service_coming_back() {
+        let spawner = MockSpawner::new();
+        let stopper = RecordingStopper::new();
+        let reaper = ScriptedReaper::new(&[]);
+        let sink = RecordingSink::new();
+        let mut init = Init::new(cfg_stop(&spawner, &stopper, &reaper, &sink));
+        init.register(notify_spec("a", &[]).with_restart(RestartPolicy::Always))
+            .unwrap();
+        init.register(spec("b", &[]).ordered_after(["a".to_string()]))
+            .unwrap();
+        init.start_all().unwrap();
+        let pid = init.running_pid("a").unwrap();
+        reaper.push(ReapedChild { pid, exit_code: 0 });
+        init.reap(Duration64::from_secs(1));
+        assert_eq!(init.state_of("b"), Some(ServiceState::Inactive));
+        assert_eq!(
+            init.start_service("b"),
+            Err(ControlError::Unavailable),
+            "nor does a start asked for by hand jump the order"
+        );
+        let relaunch = init.next_deadline().expect("it comes back");
+        init.expire_due(relaunch);
+        init.notify("a", LifecycleSignal::Ready).unwrap();
+        assert_eq!(init.state_of("b"), Some(ServiceState::Running));
+    }
+
+    /// A heartbeat from a process the watchdog already forced down renews
+    /// nothing: no watchdog is armed for a process that is going.
+    #[test]
+    fn a_heartbeat_from_a_process_forced_down_renews_nothing() {
+        let spawner = MockSpawner::new();
+        let stopper = RecordingStopper::new();
+        let reaper = ScriptedReaper::new(&[]);
+        let sink = RecordingSink::new();
+        let mut init = Init::new(cfg_stop(&spawner, &stopper, &reaper, &sink));
+        init.register(watchdog_spec("svc", RestartPolicy::OnFailure))
+            .unwrap();
+        init.start_all().unwrap();
+        init.arm_watchdogs(Duration64::from_secs(10));
+        let due = init.watchdog_deadline("svc").expect("watched");
+        init.expire_due(due);
+        assert_eq!(stopper.forced.borrow().len(), 1);
+        assert!(!init.heartbeat("svc", due));
+        assert_eq!(init.watchdog_deadline("svc"), None);
+    }
+
+    /// A service declaring a longer readiness window is held to its own.
+    #[test]
+    fn a_start_is_held_to_the_readiness_window_it_declares() {
+        let spawner = MockSpawner::new();
+        let stopper = RecordingStopper::new();
+        let reaper = IdleReaper;
+        let sink = RecordingSink::new();
+        let mut init = Init::new(cfg_stop(&spawner, &stopper, &reaper, &sink));
+        let window = Duration64::from_secs(300);
+        init.register(notify_spec("devmgr", &[]).with_ready_within(window))
+            .unwrap();
+        init.start_all().unwrap();
+        init.arm_readiness(Duration64::from_secs(10));
+        assert_eq!(
+            init.next_deadline(),
+            Some(Duration64::from_secs(10).saturating_add(window))
+        );
+    }
+
+    #[test]
+    fn a_start_announced_in_time_keeps_no_window() {
+        let spawner = MockSpawner::new();
+        let stopper = RecordingStopper::new();
+        let reaper = IdleReaper;
+        let sink = RecordingSink::new();
+        let mut init = Init::new(cfg_stop(&spawner, &stopper, &reaper, &sink));
+        init.register(notify_spec("sysinfod", &[])).unwrap();
+        init.start_all().unwrap();
+        init.arm_readiness(Duration64::from_secs(10));
+        init.notify("sysinfod", LifecycleSignal::Ready).unwrap();
+        assert_eq!(init.next_deadline(), None);
+        init.expire_due(Duration64::from_secs(10).saturating_add(crate::DEFAULT_READY_WINDOW));
+        assert!(stopper.forced.borrow().is_empty());
+        assert_eq!(sink.count(events::SERVICE_READY_TIMEOUT), 0);
     }
 
     #[test]

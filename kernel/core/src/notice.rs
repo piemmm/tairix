@@ -17,7 +17,7 @@
 //! | Topic | Generation | Payload |
 //! |---|---|---|
 //! | `Desktop` | a counter bumped when the published record differs | retained here |
-//! | `Mounts` | a counter bumped by every mount-table mutation | none |
+//! | `Mounts` | a counter bumped by every mount-table mutation and every move in how a mounted volume stands | none |
 //! | `MemoryPressure` | the published band's depth | rendered from the gauge |
 //! | `DisplayLease` | the boot seat's lease word | the word and its holder's login session, read from the registry |
 //! | `AudioCapture` | a counter bumped when the published count differs | retained here |
@@ -25,6 +25,7 @@
 //! | `Network` | a counter bumped when the published change count differs | retained here |
 //! | `DisplayOutput` | a counter bumped when the published change count differs | retained here |
 //! | `CueAuthority` | a counter bumped when the published instance differs | retained here |
+//! | `Configuration` | a counter bumped when the published change count differs | retained here |
 //!
 //! The display lease's word only grows across transitions, so it is its own
 //! generation, and both are read from the seat registry the caller runs
@@ -94,20 +95,51 @@ static SLOTS: SpinLock<[Slot; NoticeTopic::ALL.len()]> =
     SpinLock::new([Slot::EMPTY; NoticeTopic::ALL.len()]);
 
 /// The mount table's change generation: bumped by every mutation of the
-/// table, which is the whole of the `Mounts` topic's news.
+/// table and every move in how a mounted volume stands, which is the whole of
+/// the `Mounts` topic's news.
 ///
 /// An atomic rather than a slot in [`SLOTS`]: a mount mutation runs with the
 /// filesystem's own locks held, so it must not take another.
 static MOUNT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
-/// Record that the mount table's composition changed, and flag a wake of
-/// every `Mounts` subscriber.
+/// Record that the mount table moved — its composition, or how a mounted
+/// volume stands — and flag a wake of every `Mounts` subscriber.
 ///
 /// Called from each [`crate::fs::MountTable`] mutator, so no call site that
-/// attaches, re-backs, or removes a mount can forget to.
+/// attaches, re-backs, or removes a mount can forget to, and from a served
+/// volume's standing and conduct as each moves.
 pub fn mounts_changed() {
     MOUNT_GENERATION.fetch_add(1, Ordering::Release);
     crate::waitq::notice_wake(NoticeTopic::Mounts);
+}
+
+/// Where a topic's value comes from: the one exhaustive classification every
+/// per-topic match reads, so a new topic is placed once.
+#[derive(Copy, Clone)]
+enum Source {
+    /// A user-space publisher's slot.
+    Published,
+    /// The mount table's generation.
+    Mounts,
+    /// The published pressure band.
+    MemoryPressure,
+    /// The seats' leases.
+    DisplayLease,
+}
+
+const fn source(topic: NoticeTopic) -> Source {
+    match topic {
+        NoticeTopic::Desktop
+        | NoticeTopic::AudioCapture
+        | NoticeTopic::AudioDevices
+        | NoticeTopic::Network
+        | NoticeTopic::DisplayOutput
+        | NoticeTopic::CueAuthority
+        | NoticeTopic::Configuration => Source::Published,
+        NoticeTopic::Mounts => Source::Mounts,
+        NoticeTopic::MemoryPressure => Source::MemoryPressure,
+        NoticeTopic::DisplayLease => Source::DisplayLease,
+    }
 }
 
 /// Whether the process `observer` may read `topic` or be woken by it.
@@ -117,16 +149,9 @@ pub fn mounts_changed() {
 /// rendezvous, which only a privileged bind can.
 #[must_use]
 pub fn may_observe(topic: NoticeTopic, observer: u64) -> bool {
-    match topic {
-        NoticeTopic::Desktop
-        | NoticeTopic::Mounts
-        | NoticeTopic::MemoryPressure
-        | NoticeTopic::AudioCapture
-        | NoticeTopic::AudioDevices
-        | NoticeTopic::Network
-        | NoticeTopic::DisplayOutput
-        | NoticeTopic::CueAuthority => true,
-        NoticeTopic::DisplayLease => {
+    match source(topic) {
+        Source::Published | Source::Mounts | Source::MemoryPressure => true,
+        Source::DisplayLease => {
             binds(DISPLAY_ENDPOINT, observer)
                 || binds(AUDIO_ENDPOINT, observer)
                 || binds(SOUND_CUE_ENDPOINT, observer)
@@ -146,20 +171,13 @@ pub fn binds(endpoint: u64, process: u64) -> bool {
 /// readiness scan uses for every topic.
 #[must_use]
 pub fn generation(topic: NoticeTopic, seats: &SeatRegistry) -> u64 {
-    match topic {
-        NoticeTopic::Desktop
-        | NoticeTopic::AudioCapture
-        | NoticeTopic::AudioDevices
-        | NoticeTopic::Network
-        | NoticeTopic::DisplayOutput
-        | NoticeTopic::CueAuthority => SLOTS.lock()[topic.as_u32() as usize].generation,
-        NoticeTopic::Mounts => MOUNT_GENERATION.load(Ordering::Acquire),
+    match source(topic) {
+        Source::Published => SLOTS.lock()[topic.as_u32() as usize].generation,
+        Source::Mounts => MOUNT_GENERATION.load(Ordering::Acquire),
         // The band depth *is* the generation, so a move and a move back
         // leave a waiter's view already correct.
-        NoticeTopic::MemoryPressure => {
-            u64::from(crate::memstats::MEM_STATS.published_band().depth())
-        }
-        NoticeTopic::DisplayLease => seats.boot_lease_epoch(),
+        Source::MemoryPressure => u64::from(crate::memstats::MEM_STATS.published_band().depth()),
+        Source::DisplayLease => seats.boot_lease_epoch(),
     }
 }
 
@@ -179,13 +197,8 @@ pub fn payload(
     caps: &RwLock<CapTable>,
     out: &mut [u8],
 ) -> Result<Option<usize>, Errno> {
-    match topic {
-        NoticeTopic::Desktop
-        | NoticeTopic::AudioCapture
-        | NoticeTopic::AudioDevices
-        | NoticeTopic::Network
-        | NoticeTopic::DisplayOutput
-        | NoticeTopic::CueAuthority => {
+    match source(topic) {
+        Source::Published => {
             let slot = SLOTS.lock()[topic.as_u32() as usize];
             if slot.len == 0 {
                 return Ok(None);
@@ -196,13 +209,13 @@ pub fn payload(
             dst.copy_from_slice(&slot.bytes[..slot.len]);
             Ok(Some(slot.len))
         }
-        NoticeTopic::Mounts => Notice::Mounts.encode(out).map(Some),
-        NoticeTopic::MemoryPressure => Notice::MemoryPressure {
+        Source::Mounts => Notice::Mounts.encode(out).map(Some),
+        Source::MemoryPressure => Notice::MemoryPressure {
             band: crate::memstats::MEM_STATS.published_band().depth(),
         }
         .encode(out)
         .map(Some),
-        NoticeTopic::DisplayLease => {
+        Source::DisplayLease => {
             // The table before any seat's lock, never after: a dying process's
             // seats are reclaimed with no table lock held.
             let caps = caps.read();
@@ -233,15 +246,7 @@ pub fn payload(
 /// sized to) and is reported rather than ignored.
 pub fn publish(notice: &Notice) -> Result<bool, Errno> {
     let topic = notice.topic();
-    if !matches!(
-        topic,
-        NoticeTopic::Desktop
-            | NoticeTopic::AudioCapture
-            | NoticeTopic::AudioDevices
-            | NoticeTopic::Network
-            | NoticeTopic::DisplayOutput
-            | NoticeTopic::CueAuthority
-    ) {
+    if !matches!(source(topic), Source::Published) {
         return Err(Errno::PermissionDenied);
     }
     let mut bytes = [0u8; NOTICE_PAYLOAD_MAX];

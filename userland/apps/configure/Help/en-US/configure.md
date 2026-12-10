@@ -85,6 +85,11 @@ never changes a result.
   a few kilobytes when idle and megabytes when fully buffered: the budget
   carries many quiet connections or fewer busy ones, as the workload
   really is.
+- `smb.dialect.floor` — `3.0`, `3.0.2`, or `3.1.1`: the oldest SMB version
+  a network share is reached with. `3.0` (the default) reaches every server
+  this system can; a higher floor refuses a server that cannot speak it,
+  including when a dropped connection is made again. Every connection is
+  encrypted whichever is chosen.
 - `time.servers` — `none` or a comma-separated list of network time
   servers, each a host name or an address literal. `none` (the default)
   names no server of your own: the clock is then kept from the server the

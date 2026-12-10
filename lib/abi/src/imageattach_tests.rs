@@ -9,10 +9,10 @@ use alloc::vec::Vec;
 
 use super::{
     ImageAccess, ImageAttach, ImageAttachReply, ImageRefusal, IMAGE_ATTACH_MAX,
-    IMAGE_ATTACH_REPLY_LEN, IMAGE_ATTACH_VERSION,
+    IMAGE_ATTACH_VERSION,
 };
 use crate::fs::FS_NAME_MAX;
-use crate::netattach::{AttachReply, Presentation};
+use crate::netattach::{AttachReply, NetworkAttachReply, Presentation, ATTACH_OUTCOME_LEN};
 use crate::sysinfo::MOUNT_TARGET_MAX;
 use crate::volume::{VolumeFsType, VolumeFsTypes, VOLUME_NAME_MAX};
 use crate::Errno;
@@ -254,14 +254,14 @@ fn a_reply_round_trips_and_refuses_what_it_could_not_carry() {
         "a refused target and a refused name are told apart"
     );
     assert_eq!(
-        ImageAttachReply::decode(&[0; IMAGE_ATTACH_REPLY_LEN - 1]),
+        ImageAttachReply::decode(&[0; ATTACH_OUTCOME_LEN - 1]),
         Err(Errno::LengthOutOfRange)
     );
     let attached = replies[0].encode();
     let refused = replies[2].encode();
     let target = replies[3].encode();
     let name = replies[4].encode();
-    let cases: [(&str, [u8; IMAGE_ATTACH_REPLY_LEN], usize, u8); 14] = [
+    let cases: [(&str, [u8; ATTACH_OUTCOME_LEN], usize, u8); 14] = [
         ("unknown outcome", attached, 0, 9),
         ("no outcome", attached, 0, 0),
         ("pad", attached, 3, 1),
@@ -312,7 +312,7 @@ fn an_image_attach_is_the_network_attach_frame_with_its_own_version_and_claim() 
         file_name: None,
     };
     let network = NetworkAttach {
-        name: "floppy",
+        name: Some("floppy"),
         presentation,
         read_only: true,
         target: Some("/Users/a/Home/disk"),
@@ -373,4 +373,29 @@ fn a_file_name_is_one_directory_entry() {
     let dot = bytes.len() - 2;
     bytes[dot] = b'/';
     assert_eq!(ImageAttach::decode(&bytes), Err(Errno::OutOfRange));
+}
+
+/// The outcomes both attaches answer are one frame: a network attach's answer
+/// reads as the image attach's of the same outcome, so a C program reads both
+/// through one struct.
+#[test]
+fn an_image_reply_shares_the_network_attach_outcomes() {
+    let volume = AttachReply::new([7; 16], "workbench", false).expect("a reply");
+    for (network, image) in [
+        (
+            NetworkAttachReply::Attached(volume),
+            ImageAttachReply::Attached(volume),
+        ),
+        (
+            NetworkAttachReply::TargetRefused(Errno::NotEmpty),
+            ImageAttachReply::TargetRefused(Errno::NotEmpty),
+        ),
+        (
+            NetworkAttachReply::NameRefused(Errno::OutOfRange),
+            ImageAttachReply::NameRefused(Errno::OutOfRange),
+        ),
+    ] {
+        assert_eq!(network.encode(), image.encode(), "{image:?}");
+        assert_eq!(ImageAttachReply::decode(&network.encode()), Ok(image));
+    }
 }

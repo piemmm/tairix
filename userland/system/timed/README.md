@@ -17,8 +17,11 @@ the network being asked; turning network time off alone is `time.network`.
 ## What it holds, and what it deliberately does not
 
 `CAP_TIME_SET` (the clock), `CAP_NET` (an ordinary UDP datagram socket),
-`CAP_SANDBOX_SPAWN` (the response evaluation worker), `CAP_FS_ACCESS` (its
-configuration and its own record), `CAP_LOG_EMIT` (its audit records).
+`CAP_SANDBOX_SPAWN` (the response evaluation worker), `CAP_FS_ACCESS` (the
+machine configuration and its own record), `CAP_LOG_EMIT` (its audit records).
+It reads the configuration itself, so no relay stands between the operator's
+servers and the clock; the servers the network offers are read through the
+ungated system-information query.
 
 It binds no endpoint — it is only ever a client — and holds no `CAP_NET_RAW`,
 no `CAP_NET_ADMIN`, no general spawn authority, and no chown or
@@ -50,8 +53,9 @@ as the network allows only when there is a *reason* to distrust the clock: it is
 unset, it reads outside the plausibility window, it has gone backwards, or the
 persisted last-seen record is further behind than five days. Otherwise the clock
 is believed and the next query waits for the configured cadence to elapse **in
-uptime** — so a machine that reboots ten times an hour still queries once a day,
-which is the whole point of trusting a working RTC.
+uptime** — so a machine that reboots ten times an hour does not query at each
+boot, but once its record shows the last sync more than five days old, which is
+the whole point of trusting a working RTC.
 
 The persisted record is `/System/Settings/Time/state`, a fixed-length
 checksummed document. A missing, corrupt, short or long one resolves to "time
@@ -76,32 +80,47 @@ service:
   server DHCP named, else the public pool.
 * `time.refresh` — `6h`, `12h`, `1d` (the default), `2d`, or `7d`.
 
-The service follows the document while it runs. A watch on its directory — on
-`/System/Settings` until that directory exists — wakes the reactor, which reads
-it again and applies only what changed: switching network time off abandons the
-query in flight, switching it on queries as promptly as an unset clock would, a
-changed server list replaces the servers in use, and a changed cadence applies
-in place, keeping what the engine learned of its servers. A replacement's first
-request waits out the poll floor after the last one sent, so flipping the
-switch cannot flood a server. A document that cannot be read or fully
+The service follows the document while it runs. The settings service's
+`Configuration` notice, published whenever what the store holds moves, wakes
+the reactor, which reads the document again — the first of its layers that
+exists — and applies only what changed: switching network time off abandons
+the query in flight, switching it on queries as promptly as an unset clock
+would, a changed server list replaces the servers in use, and a changed cadence
+applies in place, keeping what the engine learned of its servers. A
+replacement asks no later than the half it replaces would have, never sooner
+after the last request that left than the poll floor allows, and never against
+what a server's Kiss-o'-Death codes asked this boot — retirement, a widened
+rate limit — so flipping the switch can neither flood a server nor postpone a
+query. A document that cannot be read or fully
 understood changes nothing: the settings in use stand, and the refusal is
-recorded.
+recorded once for the run of them.
 
-The store lives on the root volume and this is a boot-floor service, so its
-first read normally happens before that root is mounted, and until it is the
-defaults apply — network time on, whatever the document says. There is no
-userland event for "the root is mounted", so the service looks for the store
-again on a bounded, doubling schedule folded into the reactor's own deadline —
-about seventeen minutes of attempts, parking between them, never a spin and
-never a wait on the start-up path. The same schedule picks up a DHCP lease
-acquired later; it stops once the operator has named a server or switched
-network time off, there being nothing better to look for.
+The store lives on the root volume, which this service usually starts before
+is served, and until a reading of it lands the defaults apply — network time
+on, whatever the document says — whatever kept it from landing: a root not
+served yet, a read that failed, or a document refused. A read that failed for
+a passing reason is asked again, the wait widening to about a minute, until
+one lands. The root coming to be served
+moves what the store holds, so the same notice says when it is, as the mount
+table's does; the first wake to find it served reads the service's own record,
+which lives in the same tree, and the configuration beside it.
 
-With nothing due, the service parks on the configuration watch, since the
-configuration may yet switch network time on or name a server. Only with no
-watch either — the store never reached, or one that cannot be watched — does it
-**exit** rather than hold a task and a bound delivery port doing nothing; PID 1
-audits the exit.
+The servers DHCP offers are followed the same way: the network stack's
+`Network` notice moves whenever an interface's addresses or the servers its
+leases name do, and the service reads the offer again then, whenever it could
+matter — network time on and no operator's server named — at most once a
+second however fast the notice moves. Whatever lease arrives, however long
+after start-up, is used, and the servers in use follow the current lease: one
+naming others replaces them, and one withdrawn leaves the built-in fallback.
+A change the lease alone asks for applies at most once per poll floor, so a
+network renaming its servers faster costs the service one change and one
+query a `MIN_POLL`, and what each server's Kiss-o'-Death codes asked holds
+across every change. Equal readings change nothing, so a notice that moved something
+else costs one bounded query.
+
+With nothing due, the service parks on its notices while one could still change
+what it asks. Only when none could does it **exit** rather than hold a task and
+a bound delivery port doing nothing; PID 1 audits the exit.
 
 ## Politeness
 

@@ -112,9 +112,8 @@ The settings service changes them for an elevated administrator
   *uptime* passes between steady-state re-queries.
 
 The service follows the administrator's layer while it runs — the image's never
-changes at runtime. It watches that layer's directory, or `/System/Settings`
-until that directory exists, and on a change reads the document again and asks
-`tairix_timed::retune` what it means:
+changes at runtime. On each `Configuration` notice it reads the document again,
+and `tairix_timed::Reactor` decides what it means:
 
 | Change | What the service does |
 |---|---|
@@ -133,24 +132,47 @@ that exists but cannot be read is such a refusal; the image's is never read in
 its place.
 
 The store lives on the root volume and this service starts before that root
-is mounted, so its first read normally finds nothing and the defaults apply —
-network time on, whatever the document says — until the root is reached. Until
-then the service waits on the mount table's notice, which the kernel publishes
-when a volume comes to be served, however long the unlock takes; that wake arms
-the watch and reads the record (below). A DHCP lease acquired after the service
-started is picked up on a bounded, doubling schedule folded into the reactor's
-own deadline — about seventeen minutes of attempts, parking between them, never
-a spin and never a wait on the start-up path, which would hold the boot up
-behind a service nothing else is waiting for. It ends once the operator has
-named a server or switched network time off, there being nothing better to
-look for.
+is mounted, so its first reading normally finds the root not served. Until a
+reading lands the defaults apply — network time on, whatever the document says
+— whatever kept it from landing: a root not served yet, a layer that could not
+be read, or a document refused. A configuration nobody could read is never
+taken for network time switched off. The service reads the document itself,
+under its own filesystem authority (`SystemConfigFile::read_effective`, mapped
+by `tairix_procinfo::config_reading_of`), each time the settings service
+publishes its `Configuration` notice, which it does whenever what the store
+holds moves — the root coming to be served, however long the unlock takes, is
+one such move; a reading that failed for a passing reason is asked again, the
+wait widening to about a minute, until one lands. The wake that first finds the root served, on that notice or
+the mount table's, reads the record (below), which lives in the same tree, and
+the configuration beside it. Reading the document itself keeps any relay out
+of the trust path between the operator's `time.servers` — the defence against
+a hostile network's advice — and the clock.
 
-Only a *strictly better* tier replaces the servers in use. An equal-tier change
-— a renewed lease naming a different server — would reset the engine's rotation
-and backoff and forget which servers had refused, which costs more than it
-buys; the ladder's finite length bounds that churn instead. Reaching the
-`configured` tier disarms the ladder outright, there being nothing better to
-look for.
+The servers the network offers are followed on the network stack's `Network`
+notice, which moves whenever an interface's addresses, or the servers its
+leases name, do: a renewal naming other servers moves it with every address
+standing. The service reads the offer again then, through the ungated
+`NET_TIME_SERVERS` query, whenever it could matter — network time on and no
+operator's server named — and at most once a second however fast the notice
+moves, so a lease arriving at any time after start-up is used, with no
+deadline polled for it. An offer the information service did not answer
+leaves the servers in use, never an empty offer, and is asked again until it
+is answered.
+
+The servers in use are always what the settings in force and the current offer
+select, and a wake replaces them only when that selection differs from the one
+running: a lease naming other servers replaces them, one withdrawn leaves the
+built-in fallback, and a notice that moved something else — an address coming
+and going — changes nothing. The operator's changes apply at once; one the
+offer alone asks for applies at most once per `MIN_POLL`, so a network renaming
+its servers faster costs one change, one audit record and one query a
+`MIN_POLL`. Every replacement keeps what matters of the half it replaces: it
+asks no later than that half would have, so no replacement postpones a query;
+its first request waits out `MIN_POLL` after the last that left, whatever later
+brings it forward; and what a server's Kiss-o'-Death codes asked this boot —
+retirement, a widened rate limit — still holds, the service carrying each
+server's standing across replacements, the oldest of a bounded number
+forgotten first.
 
 A server name resolves through the shared literal-first host-operand policy
 (`lib/resolver`), so an address literal works with no resolver configured at
@@ -185,15 +207,29 @@ schedule: the engine's own cadence decides.
 ## The reactor
 
 One wait-set over the delivery port the network stack posts the service's
-datagrams to and the configuration watch, armed with the timeout the engine's
-single folded deadline implies. The loop parks; it never polls. A wake is a
-datagram (evaluate it in the worker, apply the verdict), a configuration change
-(above), or the deadline lapsing (send the next request). With no deadline
-left — network time off, or every server retired by a Kiss-o'-Death, and the
-ladder spent — the service parks on the watch alone, or on the mount table's
-notice while the root is not yet served, since the configuration may yet switch
-network time on or name a server. Only with neither does it exit, rather than
-hold a task and a bound delivery port doing nothing.
+datagrams to, the `Configuration` and `Network` notices, and the `Mounts`
+notice until the record's volume is served, armed with the timeout the earliest
+of the engine's deadline, the clock chip's next look and any reading or change
+due again implies. The loop parks; it never polls. A reply is measured from
+the instant the network stack took it from its interface
+(`SocketDatagram::received_at`), and a request from just before the stack
+has it, after any name resolution its send needed, so nothing the service does
+in between —
+another reading, a record write, a worker started to evaluate the reply — is
+counted as time on the wire; a sample is applied as of the moment it is
+applied, its evaluation since receipt added, and its correction is measured
+against the clock as it read at receipt. Each wake takes the readings
+`tairix_timed::Reactor` asks for, in its order, then drains at most a
+mailbox's worth of datagrams, so a reply that arrived while a reading waited
+is judged before a replacement or a timeout ends its transaction, and carries
+out what the reactor decides. The clock chip is
+read before anything else at start, and every reading of another service is
+bounded, so a stalled one costs a wake its answer, never the service.
+
+With no deadline left — network time off, or every server retired by a
+Kiss-o'-Death — the service parks on its notices while one could still change
+what it asks. Only when none could does it exit, rather than hold a task and a
+bound delivery port doing nothing.
 
 Every nonce and jitter value comes from one generator keyed from the kernel
 CSPRNG at start-up. A service the kernel cannot key exits with its reason
@@ -218,7 +254,9 @@ server's stratum; every refused sample, retired server, rate limit, failed
 evaluation, unsent query, and unwritten record has its own stable id. A change
 to what the service asks the network (`NETWORK_TIME_CHANGED`) carries the state
 it now has, as the start-up record does; a configuration it could not read
-(`CONFIG_REFUSED`) or cannot watch (`CONFIG_NOT_FOLLOWED`) is recorded too. A spoofed
+(`CONFIG_REFUSED`, once for a run of them) or a notice it cannot watch
+(`NOTICE_NOT_FOLLOWED`, naming the topic) is
+recorded too. A spoofed
 datagram is deliberately *not* audited per packet — that would make an injected
 flood a log-flood denial of service — and is instead invisible in exactly the
 way the nonce gate makes it irrelevant.

@@ -8474,7 +8474,7 @@ mod program {
                 self.open_session.open(session.id());
                 let mut opened = NetworkSession {
                     session,
-                    catalogue: Catalogue::new(netbrowse::PACE_NS),
+                    catalogue: Catalogue::new(tairix_discovery::catalogue::PACE_NS),
                 };
                 drain_session(&mut opened)?;
                 *held = Some(opened);

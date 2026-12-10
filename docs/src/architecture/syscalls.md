@@ -212,7 +212,7 @@ release onward the table is frozen and new behaviour ships as `abi-v2`.
 | 157 | `volume_ctl`   | `u64 volume`, `user_ptr` (`VolumeCtl`), `len`, `user_ptr` (reply), `len` | `u64` (bytes) | `CAP_FS_SERVE` | no |
 | 158 | `volume_serve` | `u64 volume`, `user_ptr` (`ServeFrame`), `len`, `user_ptr` (`ServeGrant` out), `len` | `u64` (bytes) | `CAP_FS_SERVE` | yes |
 | 159 | `fsserve_offer` | `user_ptr` (`NetworkOffer`), `len`, `user_ptr` (`OfferGrant` out), `len` | `u64` (bytes) | `CAP_FS_SERVE` | yes |
-| 160 | `fsserve_attach` | `u64 offer`, `user_ptr` (`NetworkAttach`), `len`, `user_ptr` (`AttachReply` out), `len` | `u64` (bytes) | — (in-service: the offer's principal) | yes |
+| 160 | `fsserve_attach` | `u64 offer`, `user_ptr` (`NetworkAttach`), `len`, `user_ptr` (`NetworkAttachReply` out), `len` | `u64` (bytes) | — (in-service: the process and principal the offer names) | yes |
 | 161 | `fsserve_ctl`  | `u64 offer`, `u32 op`                   | `errno`       | `CAP_FS_SERVE`          | no      |
 | 162 | `view_bind`    | `user_ptr` (`ViewBindRequest`), `len`   | `errno`       | — (in-service)          | yes     |
 | 163 | `view_unbind`  | `user_ptr` (target), `len`              | `errno`       | — (in-service)          | yes     |
@@ -263,8 +263,8 @@ capability of every such driver; the handler checks the grant. See
 [Serving a filesystem](../abi/fsserve.md).
 
 `fsserve_offer`, `fsserve_attach` and `fsserve_ctl` (nos. 159–161) are a
-network filesystem server's offer of a volume to one principal, that
-principal's attach of it, and the server's word on it; `view_bind` and
+network filesystem server's offer of a volume to one program of one
+principal's, that program's attach of it, and the server's word on it; `view_bind` and
 `view_unbind` (nos. 162–163) show an attached volume's subtree at a further
 view path and withdraw it. Each attach and bind is judged on its caller's own
 authority — the presentation or target it may ask for, the volume it may bind —

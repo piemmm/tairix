@@ -22,17 +22,11 @@ pub const TIMED_RANGE_END: u32 = tairix_log::registry::TIMED.end();
 /// refresh cadence applies.
 pub const SERVICE_READY: EventId = EventId(23_001);
 
-/// The service could not come up — the delivery port could not be bound, the
-/// wait-set could not be armed, or no socket could be opened. It exits
-/// fail-closed rather than half-running, and PID 1 relaunches it.
+/// The service could not come up or keep running — the delivery port could
+/// not be bound, the wait-set could not be armed or failed, or the kernel's
+/// random source could not key the request nonces. It exits fail-closed
+/// rather than half-running, and PID 1 relaunches it.
 pub const SERVICE_UNAVAILABLE: EventId = EventId(23_002);
-
-/// Nobody named a time server within the start-up window, so the built-in
-/// public-pool fallback stands. Recorded once, when the search for a
-/// configured or network-supplied server ends: an operator reading the log
-/// must be able to tell "my server was never found" from "the servers did not
-/// answer".
-pub const SERVERS_FROM_FALLBACK: EventId = EventId(23_003);
 
 /// The clock was set from a validated network sample. Carries the applied
 /// instant, whether it was a step or a refinement, the correction magnitude
@@ -111,9 +105,10 @@ pub const CLOCK_DOUBTED: EventId = EventId(23_019);
 
 /// The machine configuration could not be read or fully understood, so the
 /// network-time settings already in use stand rather than a guess at a partial
-/// intent.
+/// intent. Recorded once for a run of such readings, not at every ask.
 pub const CONFIG_REFUSED: EventId = EventId(23_020);
 
-/// The machine configuration is there but cannot be watched, so a change to it
-/// applies only when the service restarts. Carries the refusal.
-pub const CONFIG_NOT_FOLLOWED: EventId = EventId(23_021);
+/// A notice the service follows cannot be watched — the configuration's, the
+/// mount table's, or the network stack's — so what it would announce reaches
+/// the service only when it restarts. Carries the topic and the refusal.
+pub const NOTICE_NOT_FOLLOWED: EventId = EventId(23_021);

@@ -122,6 +122,16 @@ fn dhcp_counter() -> alloc::boxed::Box<dyn FnMut() -> u32> {
     })
 }
 
+/// The resolvers `c`'s leases name.
+fn dns(c: &Stack) -> Vec<IpAddr> {
+    c.leased_servers().dns().collect()
+}
+
+/// The time servers `c`'s leases name.
+fn ntp(c: &Stack) -> Vec<IpAddr> {
+    c.leased_servers().ntp().collect()
+}
+
 /// A DHCPv4-configured client stack, IPv6 disabled so only DHCP frames
 /// egress (the test inspects them by index).
 fn dhcp_client() -> Stack {
@@ -338,15 +348,12 @@ fn disable_dhcp_withdraws_the_lease_and_stops_the_client() {
 #[test]
 fn dhcp_dns_servers_are_surfaced_from_the_lease() {
     let mut c = dhcp_client();
-    assert!(
-        c.dhcp_dns_servers().is_empty(),
-        "no learned servers before a lease"
-    );
+    assert!(dns(&c).is_empty(), "no learned servers before a lease");
     let xid = discover_xid(&c.advance_collect(t(0)).frames[0].bytes);
     c.on_frame_collect(&dhcp_server_frame(2, xid, Some(3600)), t(0));
     c.on_frame_collect(&dhcp_server_frame(5, xid, Some(3600)), t(0));
     assert_eq!(
-        c.dhcp_dns_servers(),
+        dns(&c),
         alloc::vec![IpAddr::V4(DHCP_DNS_1), IpAddr::V4(DHCP_DNS_2)],
         "the lease's DNS servers are surfaced in wire order"
     );
@@ -358,7 +365,7 @@ fn dhcp_dns_servers_are_surfaced_from_the_lease() {
     c.advance_collect(t(3150));
     c.advance_collect(t(3600));
     assert!(
-        c.dhcp_dns_servers().is_empty(),
+        dns(&c).is_empty(),
         "the learned servers are gone once the lease is withdrawn"
     );
 }
@@ -602,19 +609,16 @@ fn disable_dhcp6_withdraws_the_lease_and_stops_the_client() {
 #[test]
 fn dhcp6_dns_servers_are_surfaced_from_the_lease() {
     let mut c = dhcp6_client();
-    assert!(
-        c.dhcp_dns_servers().is_empty(),
-        "no learned servers before a lease"
-    );
+    assert!(dns(&c).is_empty(), "no learned servers before a lease");
     dhcp6_drive_to_bound(&mut c);
     assert_eq!(
-        c.dhcp_dns_servers(),
+        dns(&c),
         alloc::vec![IpAddr::V6(DHCP6_DNS_1), IpAddr::V6(DHCP6_DNS_2)],
         "the DHCPv6 lease's DNS servers are surfaced in wire order"
     );
     c.disable_dhcp6();
     assert!(
-        c.dhcp_dns_servers().is_empty(),
+        dns(&c).is_empty(),
         "the learned servers are gone once the lease is withdrawn"
     );
 }
@@ -622,19 +626,16 @@ fn dhcp6_dns_servers_are_surfaced_from_the_lease() {
 #[test]
 fn dhcp6_ntp_servers_prefer_the_rfc_5908_option_over_the_one_it_supersedes() {
     let mut c = dhcp6_client();
-    assert!(
-        c.dhcp_ntp_servers().is_empty(),
-        "no learned time servers before a lease"
-    );
+    assert!(ntp(&c).is_empty(), "no learned time servers before a lease");
     dhcp6_drive_to_bound(&mut c);
     assert_eq!(
-        c.dhcp_ntp_servers(),
+        ntp(&c),
         alloc::vec![IpAddr::V6(DHCP6_NTP_1), IpAddr::V6(DHCP6_NTP_2)],
         "the option-56 servers are surfaced and the option-31 one ignored"
     );
     c.disable_dhcp6();
     assert!(
-        c.dhcp_ntp_servers().is_empty(),
+        ntp(&c).is_empty(),
         "the learned time servers are gone once the lease is withdrawn"
     );
 }
@@ -642,15 +643,12 @@ fn dhcp6_ntp_servers_prefer_the_rfc_5908_option_over_the_one_it_supersedes() {
 #[test]
 fn dhcp_ntp_servers_are_surfaced_from_the_lease() {
     let mut c = dhcp_client();
-    assert!(
-        c.dhcp_ntp_servers().is_empty(),
-        "no learned time servers before a lease"
-    );
+    assert!(ntp(&c).is_empty(), "no learned time servers before a lease");
     let xid = discover_xid(&c.advance_collect(t(0)).frames[0].bytes);
     c.on_frame_collect(&dhcp_server_frame(2, xid, Some(3600)), t(0));
     c.on_frame_collect(&dhcp_server_frame(5, xid, Some(3600)), t(0));
     assert_eq!(
-        c.dhcp_ntp_servers(),
+        ntp(&c),
         alloc::vec![IpAddr::V4(DHCP_NTP_1), IpAddr::V4(DHCP_NTP_2)],
         "the lease's time servers are surfaced in wire order"
     );
@@ -661,9 +659,30 @@ fn dhcp_ntp_servers_are_surfaced_from_the_lease() {
     c.advance_collect(t(3150));
     c.advance_collect(t(3600));
     assert!(
-        c.dhcp_ntp_servers().is_empty(),
+        ntp(&c).is_empty(),
         "the learned time servers are gone once the lease is withdrawn"
     );
+}
+
+/// What the leases name compares equal exactly while it is the same: nothing
+/// before a lease or after its withdrawal, the lease's servers while it is
+/// held. A stack's notice that its servers moved rests on this comparison.
+#[test]
+fn what_the_leases_name_is_compared_not_tracked() {
+    let mut c = dhcp_client();
+    let none = c.leased_servers();
+    assert_eq!(none, LeasedServers::default());
+    let xid = discover_xid(&c.advance_collect(t(0)).frames[0].bytes);
+    c.on_frame_collect(&dhcp_server_frame(2, xid, Some(3600)), t(0));
+    assert_eq!(c.leased_servers(), none, "an offer is not a lease");
+    c.on_frame_collect(&dhcp_server_frame(5, xid, Some(3600)), t(0));
+    let leased = c.leased_servers();
+    assert_ne!(leased, none);
+    assert_eq!(leased, c.leased_servers(), "one lease, one answer");
+    c.advance_collect(t(1800));
+    c.advance_collect(t(3150));
+    c.advance_collect(t(3600));
+    assert_eq!(c.leased_servers(), none, "withdrawn, it names nothing");
 }
 
 #[test]
@@ -687,7 +706,7 @@ fn dhcp_dns_servers_are_v4_then_v6_across_both_families() {
     c.on_frame_collect(&dhcp_server_frame(5, xid, Some(3600)), t(0));
     dhcp6_drive_to_bound(&mut c);
     assert_eq!(
-        c.dhcp_dns_servers(),
+        dns(&c),
         alloc::vec![
             IpAddr::V4(DHCP_DNS_1),
             IpAddr::V4(DHCP_DNS_2),

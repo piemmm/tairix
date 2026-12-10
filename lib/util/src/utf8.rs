@@ -71,6 +71,18 @@ pub fn refusal_headline(name: &str, undone: &str) -> alloc::string::String {
     alloc::format!("\u{201c}{}\u{201d} could not be {undone}", shown(name))
 }
 
+/// `bytes` a cut ended, less the character the cut fell inside, so what is
+/// missing is never read as a replacement character.
+#[must_use]
+pub fn whole_characters(bytes: &[u8]) -> &[u8] {
+    match core::str::from_utf8(bytes) {
+        Err(error) if error.error_len().is_none() => {
+            bytes.get(..error.valid_up_to()).unwrap_or(bytes)
+        }
+        _ => bytes,
+    }
+}
+
 /// Cut `text` to at most `most` bytes at a character boundary, ending it in
 /// `…` when anything was cut, so a cut always shows.
 pub fn cut(text: &mut alloc::string::String, most: usize) {
@@ -90,7 +102,23 @@ mod tests {
     use alloc::borrow::Cow;
     use core::cmp::Ordering;
 
-    use super::{cut, fold, folded, reader_order, refusal_headline, sequence_len, shown};
+    use super::{
+        cut, fold, folded, reader_order, refusal_headline, sequence_len, shown, whole_characters,
+    };
+
+    #[test]
+    fn a_cut_drops_the_character_it_fell_inside_and_nothing_else() {
+        let euro = "€".as_bytes();
+        assert_eq!(whole_characters(&[b"ab", &euro[..2]].concat()), b"ab");
+        assert_eq!(whole_characters("ab€".as_bytes()), "ab€".as_bytes());
+        let invalid = [b'a', 0xFF, b'b'];
+        assert_eq!(
+            whole_characters(&invalid),
+            invalid,
+            "a byte no character begins with is not a cut, and is shown as it is"
+        );
+        assert_eq!(whole_characters(b""), b"");
+    }
 
     #[test]
     fn a_refused_name_is_quoted_with_what_hides_in_it_made_visible() {

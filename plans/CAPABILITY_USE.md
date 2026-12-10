@@ -727,14 +727,14 @@ exist from CU3).
   1, second concurrent post fails closed) and stays concurrent across
   consoles. A login without a bindable rendezvous degrades to broker-less
   sessions and audits `ELEVATE_UNAVAILABLE`.
-- Reserved-rendezvous hardening: `tairix_abi::ipc::is_reserved_endpoint`
-  is the one definition of the reserved well-known call-endpoint ids
-  (driver store, log ingress, mailbox, sysinfo, the elevate range), and
-  `CallEndpoint::create` refuses to bind any of them without
-  `CAP_IPC_BIND_PRIVILEGED` — even as an open bind — so an unprivileged
-  squatter can never receive a service's traffic (an elevation request
-  carries an offered password). `LOGIN_MANIFEST` and `SYSINFOD_MANIFEST`
-  carry the capability; the kernel-side binders already held it.
+- Reserved-rendezvous hardening: `tairix_abi::ipc::reserved_owner` is the
+  one definition of the reserved well-known call-endpoint ids and the owner of
+  each — a service account (`tairix_abi::system_account`), the system
+  account, a live seat lease, or nobody — and `call_create` and `port_bind`
+  bind one only for its owner, and but for the seat's channels only with
+  `CAP_IPC_BIND_PRIVILEGED` as well, even as an open bind: no squatter, and
+  no other service holding the capability, can receive a service's traffic
+  (an elevation request carries an offered password).
 - Authentication: `Authenticator::authenticate_uid(uid, password)` is the
   uid-keyed counterpart of `authenticate(credentials)`, sharing the same
   timing-equalised comparison — `lib/users`' `UsersDb::authenticate_uid`

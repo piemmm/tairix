@@ -26,7 +26,7 @@ use tairix_abi::sysinfo::{
 };
 use tairix_controls::{PressureKind, RateTrace};
 use tairix_procinfo::display::{format_bytes, format_rate, percent};
-use tairix_procinfo::{availability_name, medium_name, mount_name_bytes, VolumeBytes};
+use tairix_procinfo::{availability_name, medium_name, mount_name, VolumeBytes};
 use tairix_theme::SignalRole;
 
 use super::health_text;
@@ -95,13 +95,12 @@ impl StorageSubject<'_> {
         name.is_named().then(|| name.as_str().to_string())
     }
 
-    /// The volumes on the device, in rail order. A volume the mount table
-    /// gives no source for falls back to its mount point, so no volume is
-    /// ever nameless.
+    /// The volumes on the device, in rail order, each named as every surface
+    /// names it.
     fn volume_names(&self) -> Vec<String> {
         let mut names: Vec<String> = Vec::new();
         for volume in &self.volumes {
-            let name = String::from_utf8_lossy(mount_name_bytes(volume)).into_owned();
+            let name = mount_name(volume);
             if !name.is_empty() && !names.contains(&name) {
                 names.push(name);
             }

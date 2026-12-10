@@ -10,6 +10,7 @@ use tairix_abi::Errno;
 use tairix_help::{HelpSource, SourceError};
 use tairix_useradmin::AdminChannel;
 use tairix_users::{PasswordRecord, Salt, MIN_ITERATIONS, SALT_LEN};
+use tairix_util::secret::{SecretRefusal, WipedBuf};
 
 /// An in-memory `users_admin` endpoint recording the record it was sent.
 struct MemChannel {
@@ -64,8 +65,13 @@ impl ScriptedTerminal {
 }
 
 impl Terminal for ScriptedTerminal {
-    fn read_secret(&self, _prompt: &str) -> Option<Vec<u8>> {
-        self.0.borrow_mut().pop().flatten()
+    fn read_secret(&self, _prompt: &str) -> Result<WipedBuf, SecretRefusal> {
+        self.0
+            .borrow_mut()
+            .pop()
+            .flatten()
+            .map(WipedBuf::new)
+            .ok_or(SecretRefusal::Ended)
     }
 }
 
@@ -176,7 +182,7 @@ fn a_mismatch_absent_input_and_absent_randomness_each_send_nothing() {
             &ScriptedTerminal::new(&[None]),
             &FixedSalt
         ),
-        Err(RunError::NoInput)
+        Err(RunError::NoPassword(SecretRefusal::Ended))
     );
     assert_eq!(
         go(
@@ -185,7 +191,7 @@ fn a_mismatch_absent_input_and_absent_randomness_each_send_nothing() {
             &ScriptedTerminal::new(&[Some(b"x"), None]),
             &FixedSalt
         ),
-        Err(RunError::NoInput)
+        Err(RunError::NoPassword(SecretRefusal::Ended))
     );
     assert_eq!(
         go(

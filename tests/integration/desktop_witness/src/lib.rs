@@ -78,6 +78,12 @@ impl<const N: usize> ShownWindows<N> {
             .compare_exchange(UNARMED, floor, Ordering::AcqRel, Ordering::Acquire);
     }
 
+    /// Whether the tally has been armed.
+    #[must_use]
+    pub fn armed(&self) -> bool {
+        self.floor.load(Ordering::Acquire) != UNARMED
+    }
+
     /// Note the desktop's announcement that window `window` is on screen,
     /// answering how many windows have been counted since arming.
     pub fn note(&self, window: u64) -> usize {
@@ -169,6 +175,20 @@ mod tests {
         let shown = ShownWindows::<4>::new();
         assert_eq!(shown.note(5), 0);
         assert_eq!(shown.note(6), 0);
+        assert!(!shown.armed());
+    }
+
+    #[test]
+    fn a_tally_is_armed_from_its_first_arming_whatever_was_shown() {
+        let fresh = ShownWindows::<4>::new();
+        fresh.arm();
+        assert!(fresh.armed(), "armed with nothing shown yet");
+        let late = ShownWindows::<4>::new();
+        assert_eq!(late.note(7), 0);
+        late.arm();
+        assert!(late.armed());
+        late.arm();
+        assert!(late.armed(), "arming again keeps it armed");
     }
 
     #[test]

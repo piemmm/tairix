@@ -25,7 +25,7 @@ use alloc::vec::Vec;
 use tairix_abi::driver::filesystem::VolumeTitle;
 use tairix_abi::fsserve::ServeOffer;
 use tairix_abi::imageattach::{ImageAttach, ImageAttachReply};
-use tairix_abi::netattach::{AttachReply, FsserveCtl, NetworkAttach, NetworkOffer, OfferId};
+use tairix_abi::netattach::{FsserveCtl, NetworkAttach, NetworkAttachReply, NetworkOffer, OfferId};
 use tairix_abi::sysinfo::VolumeRemovalRecord;
 use tairix_abi::volume::{
     VolumeAttachRequest, VolumeCtl, VolumeDetachRequest, VolumeInfo, VolumeReplayRequest,
@@ -290,28 +290,34 @@ pub trait VolumeService: Sync {
         channel: ServeChannel,
     ) -> Result<(), Errno>;
 
-    /// Attach the network volume `offer` names for `caller`, as `attach`
-    /// asks.
+    /// Attach the network volume `offer` names for `caller`, running as the
+    /// process `process`, as `attach` asks. A name or target that will not
+    /// take it is answered as such, and the offer stays to be attached again.
     ///
     /// # Errors
     ///
-    /// [`Errno::NotFound`] for no offer made for `caller`;
-    /// [`Errno::AlreadyExists`] for one attached already, or every name it
-    /// could take in use; [`Errno::PermissionDenied`] for a presentation or
-    /// target `caller` may not ask for; the refusals of mounting it.
+    /// [`Errno::NotFound`] for no offer made for that process of `caller`'s;
+    /// [`Errno::AlreadyExists`] for one attached already;
+    /// [`Errno::PermissionDenied`] for a presentation `caller` may not ask
+    /// for; [`Errno::AlreadyExists`] when every name the naming policy gives
+    /// is taken; the refusals of mounting it.
     fn attach_offered(
         &self,
         caller: &Principal<'_>,
+        process: ProcId,
         offer: OfferId,
         attach: &NetworkAttach<'_>,
-    ) -> Result<AttachReply, Errno>;
+    ) -> Result<NetworkAttachReply, Errno>;
 
     /// `op` on the network volume `offer` names, from the server process
     /// `server`.
     ///
     /// # Errors
     ///
-    /// [`Errno::NotFound`] for no such offer made by `server`.
+    /// [`Errno::NotFound`] for no such offer made by `server`;
+    /// [`Errno::Busy`] for [`FsserveCtl::Abandon`] of one attached or lost,
+    /// or being attached — that attach retiring it as it lets go, unless it
+    /// took it.
     fn offer_ctl(&self, server: u64, offer: OfferId, op: FsserveCtl) -> Result<(), Errno>;
 
     /// Attach the volume the image file `source` holds for `caller`, as
@@ -495,9 +501,10 @@ impl VolumeService for NullVolumeService {
     fn attach_offered(
         &self,
         _caller: &Principal<'_>,
+        _process: ProcId,
         _offer: OfferId,
         _attach: &NetworkAttach<'_>,
-    ) -> Result<AttachReply, Errno> {
+    ) -> Result<NetworkAttachReply, Errno> {
         Err(Errno::NotImplemented)
     }
 
@@ -593,13 +600,13 @@ mod tests {
             Err(Errno::NotImplemented)
         );
         let attach = NetworkAttach {
-            name: "share",
+            name: Some("share"),
             presentation: tairix_abi::netattach::Presentation::Private,
             read_only: false,
             target: None,
         };
         assert_eq!(
-            NULL_VOLUME_SERVICE.attach_offered(&caller, offer, &attach),
+            NULL_VOLUME_SERVICE.attach_offered(&caller, ProcId::from_raw([1; 16]), offer, &attach),
             Err(Errno::NotImplemented)
         );
         let volume = Arc::new(super::super::VolumeNodes::new(1));

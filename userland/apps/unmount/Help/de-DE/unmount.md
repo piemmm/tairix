@@ -27,6 +27,12 @@ anderen Benutzers nennt weder seinen Dateinamen noch die Verzeichnisse,
 an die er gebunden ist; er wird daher dort genannt, wo er unter
 `/Storage` eingehängt ist.
 
+Eine Netzwerkfreigabe wird auch mit dem `//rechner/freigabe` benannt, von
+dem sie eingehängt wurde (`//office/photos`), wie auch immer ihr Rechner
+geschrieben ist — ein Name in beliebiger Schreibung, eine Adresse in
+beliebiger Form — und ihre Freigabe in beliebiger Groß- und
+Kleinschreibung, wie SMB Namen vergleicht.
+
 Ein Datenträger, dessen Gerät mit noch nicht festgeschriebenen
 Schreibvorgängen entfernt wurde, bleibt als `unavailable-dirty` in der
 Einhängeliste sichtbar, und ein einfaches `unmount` verweigert: die
@@ -76,6 +82,8 @@ lassen sich nicht aushängen.
 - `unmount --force usb1` — einen nicht verfügbaren Datenträger
   entfernen und seine zurückgehaltenen, nicht festgeschriebenen Daten
   verwerfen.
+- `unmount //office/photos` — die von `//office/photos` eingehängte
+  Netzwerkfreigabe lösen.
 
 ## EXIT STATUS
 

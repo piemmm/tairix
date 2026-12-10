@@ -45,9 +45,10 @@ directories are the whole of its reach. It holds no `CAP_SETTINGS_WRITE`, no
 
 ## Layout
 
-- `src/lib.rs` — the engine, over an injected `DocumentStore`, host-tested in
-  `src/tests.rs`.
+- `src/lib.rs` — the engine, over an injected `DocumentStore` and
+  `Rendezvous`, host-tested in `src/tests.rs`.
 - `src/events.rs` — the stable audit event ids (`34_000`–`34_999`).
-- `src/run.rs` — the freestanding `Run` binary: the VFS store and the serve loop.
+- `src/run.rs` — the freestanding `Run` binary: the VFS store, the kernel's
+  rendezvous and the wait-set loop.
 
 See `docs/src/userland/settingsd.md`.

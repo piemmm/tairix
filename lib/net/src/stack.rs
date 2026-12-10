@@ -686,6 +686,44 @@ struct PendingPacket {
     offload: TxOffload,
 }
 
+/// The servers an interface's DHCP leases name ([`Stack::leased_servers`]),
+/// held in each lease's own fixed-capacity lists so two can be compared with
+/// nothing allocated.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LeasedServers {
+    v4_dns: dhcp::AddressList,
+    v4_ntp: dhcp::AddressList,
+    v6_dns: dhcpv6::Ipv6List,
+    v6_ntp: dhcpv6::Ipv6List,
+}
+
+impl LeasedServers {
+    /// The recursive DNS servers, in wire order: the IPv4 lease's (RFC 2132
+    /// option 6), then the IPv6 lease's (RFC 3646 option 23).
+    pub fn dns(&self) -> impl Iterator<Item = IpAddr> + '_ {
+        v4_then_v6(&self.v4_dns, &self.v6_dns)
+    }
+
+    /// The network time servers, in wire order: the IPv4 lease's (RFC 2132
+    /// option 42), then the IPv6 lease's (RFC 5908 option 56, or the RFC 4075
+    /// option 31 it supersedes).
+    pub fn ntp(&self) -> impl Iterator<Item = IpAddr> + '_ {
+        v4_then_v6(&self.v4_ntp, &self.v6_ntp)
+    }
+}
+
+/// `v4`'s addresses, then `v6`'s.
+fn v4_then_v6<'a>(
+    v4: &'a dhcp::AddressList,
+    v6: &'a dhcpv6::Ipv6List,
+) -> impl Iterator<Item = IpAddr> + 'a {
+    v4.as_slice()
+        .iter()
+        .copied()
+        .map(IpAddr::V4)
+        .chain(v6.as_slice().iter().copied().map(IpAddr::V6))
+}
+
 /// One interface's DHCPv4 client and the CSPRNG source that feeds it the
 /// unpredictable transaction id and backoff jitter RFC 2131 requires.
 ///
@@ -926,53 +964,23 @@ impl Stack {
         }
     }
 
-    /// One address list each DHCP client's *current* lease carries, in wire
-    /// order: the IPv4 lease's addresses first, then the IPv6 lease's.
+    /// The servers this interface's DHCP clients' *current* leases name.
     ///
     /// Deriving from the live lease is what makes acquisition and withdrawal
-    /// track exactly — the list is empty when neither family holds a lease
+    /// track exactly — nothing is named when neither family holds a lease
     /// (INIT, or a lost/expired lease returns the client to INIT) — and the
     /// leases' fixed-capacity option lists are what stop a hostile server
-    /// sizing the allocation.
-    fn dhcp_learned(
-        &self,
-        from_v4: impl Fn(&dhcp::Lease) -> dhcp::AddressList,
-        from_v6: impl Fn(&dhcpv6::Lease6) -> dhcpv6::Ipv6List,
-    ) -> Vec<IpAddr> {
-        let mut servers = Vec::new();
-        if let Some(lease) = self.dhcp.as_ref().and_then(|d| d.client.lease()) {
-            servers.extend(from_v4(&lease).as_slice().iter().copied().map(IpAddr::V4));
-        }
-        if let Some(lease) = self.dhcp6.as_ref().and_then(|d| d.client.lease()) {
-            servers.extend(from_v6(&lease).as_slice().iter().copied().map(IpAddr::V6));
-        }
-        servers
-    }
-
-    /// The recursive DNS servers this interface's DHCP client(s) learned
-    /// from their current lease(s): the IPv4 lease's servers (RFC 2132
-    /// option 6) first, then the IPv6 lease's (RFC 3646 option 23).
-    ///
-    /// This is the pure `lib/net` source the `netstack` service aggregates
-    /// with any statically configured servers into an interface's active
-    /// resolver set (`plans/DNS.md` DNS2).
+    /// sizing an allocation.
     #[must_use]
-    pub fn dhcp_dns_servers(&self) -> Vec<IpAddr> {
-        self.dhcp_learned(|l| l.dns_servers, |l| l.dns_servers)
-    }
-
-    /// The network time servers this interface's DHCP client(s) learned from
-    /// their current lease(s): the IPv4 lease's servers (RFC 2132 option 42)
-    /// first, then the IPv6 lease's (RFC 5908 option 56, or the RFC 4075
-    /// option 31 it supersedes).
-    ///
-    /// This is the pure `lib/net` source the `netstack` service aggregates
-    /// into the host's learned time-server set, which `timed` prefers over
-    /// its built-in fallback and below an explicitly configured server
-    /// (`plans/TIMESYNC.md` §3).
-    #[must_use]
-    pub fn dhcp_ntp_servers(&self) -> Vec<IpAddr> {
-        self.dhcp_learned(|l| l.ntp_servers, |l| l.ntp_servers)
+    pub fn leased_servers(&self) -> LeasedServers {
+        let v4 = self.dhcp.as_ref().and_then(|d| d.client.lease());
+        let v6 = self.dhcp6.as_ref().and_then(|d| d.client.lease());
+        LeasedServers {
+            v4_dns: v4.map(|lease| lease.dns_servers).unwrap_or_default(),
+            v4_ntp: v4.map(|lease| lease.ntp_servers).unwrap_or_default(),
+            v6_dns: v6.map(|lease| lease.dns_servers).unwrap_or_default(),
+            v6_ntp: v6.map(|lease| lease.ntp_servers).unwrap_or_default(),
+        }
     }
 
     /// Configure the static IPv4 assignment: address, subnet, and

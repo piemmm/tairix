@@ -48,7 +48,9 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use tairix_abi::{Errno, STDERR, STDIN, STDINFO, STDOUT};
+use tairix_abi::{Errno, InputMode, STDERR, STDIN, STDINFO, STDOUT};
+use tairix_util::secret::{SecretRefusal, WipedBuf};
+use tairix_vt::line::{LineEditor, LineFeed};
 
 /// The error type for this layer. Small and fail-closed; `abi-v1` is not
 /// frozen, so it is extended in place as real callers need distinctions.
@@ -451,6 +453,108 @@ pub fn write_stderr_line(line: impl core::fmt::Display) {
     let _ = err.flush();
 }
 
+/// How an edited line ended.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum LineEnd {
+    /// A line terminator ended it.
+    Terminator,
+    /// The input ended first.
+    EndOfInput,
+}
+
+/// Read one line from `input` into `buf` as the read line discipline's buffer
+/// half edits it ([`LineEditor`]): erases applied and the terminator not
+/// stored, so what is kept is what the console showed. It is read a byte at a
+/// time and always through its terminator, so no part of it is left for the
+/// next reader to take as a line of its own. Answers the line's length and
+/// how it ended.
+///
+/// # Errors
+///
+/// [`Errno::LengthOutOfRange`] for a line longer than `buf`, never
+/// truncated; the read's own refusal. What was read stays in `buf`.
+pub fn read_edited_line(
+    input: &mut impl Read,
+    buf: &mut [u8],
+) -> core::result::Result<(usize, LineEnd), Errno> {
+    let mut editor = LineEditor::new();
+    let mut len = 0;
+    loop {
+        let Some(byte) = next_byte(input)? else {
+            return Ok((len, LineEnd::EndOfInput));
+        };
+        match editor.push(buf, &mut len, byte) {
+            LineFeed::Pending | LineFeed::Escape => {}
+            LineFeed::Complete => return Ok((len, LineEnd::Terminator)),
+            LineFeed::TooLong => {
+                while let Some(byte) = next_byte(input)? {
+                    if byte == tairix_vt::control::CR || byte == tairix_vt::control::LF {
+                        break;
+                    }
+                }
+                return Err(Errno::LengthOutOfRange);
+            }
+        }
+    }
+}
+
+/// The next byte `input` holds, or `None` at its end.
+fn next_byte(input: &mut impl Read) -> core::result::Result<Option<u8>, Errno> {
+    let mut byte = [0u8; 1];
+    match input.read(&mut byte) {
+        Ok(0) => Ok(None),
+        Ok(_) => Ok(Some(byte[0])),
+        Err(err) => Err(err.as_errno()),
+    }
+}
+
+/// Read a secret — a password — as one edited line from standard input with
+/// the console's echo off, then end on standard error the line the user's
+/// unechoed Return left open. Nothing is read unless echo could be turned off,
+/// and a line the input ended before its terminator is refused.
+///
+/// # Errors
+///
+/// [`SecretRefusal`]; a refused read leaves `buf` erased.
+pub fn read_secret(buf: &mut [u8]) -> core::result::Result<usize, SecretRefusal> {
+    let toggled = crate::set_input_mode(InputMode::Secret);
+    if toggled < 0 {
+        return Err(SecretRefusal::NoTerminal(Errno::from_syscall(toggled)));
+    }
+    let read = read_edited_line(&mut Stdin, buf);
+    // Restoring the interactive default cannot expose what was read.
+    let _ = crate::set_input_mode(InputMode::Cooked);
+    let _ = Write::write_all(&mut Stderr, b"\n");
+    let refusal = match read {
+        Ok((len, LineEnd::Terminator)) => return Ok(len),
+        Ok((_, LineEnd::EndOfInput)) => SecretRefusal::Ended,
+        Err(Errno::LengthOutOfRange) => SecretRefusal::TooLong,
+        Err(errno) => SecretRefusal::Unread(errno),
+    };
+    tairix_util::secret::wipe(buf);
+    Err(refusal)
+}
+
+/// Write `prompt` to standard error, so redirected output carries none of
+/// it, then read a password of at most
+/// [`MAX_PASSWORD_LEN`](tairix_abi::account::MAX_PASSWORD_LEN) bytes as
+/// [`read_secret`] does, into a buffer erased when it drops.
+///
+/// # Errors
+///
+/// As [`read_secret`].
+pub fn ask_secret(prompt: &str) -> core::result::Result<WipedBuf, SecretRefusal> {
+    let most = tairix_abi::account::MAX_PASSWORD_LEN;
+    let mut secret = WipedBuf::with_capacity(most).map_err(|_| SecretRefusal::OutOfMemory)?;
+    let slot = secret
+        .extend_zeroed(most)
+        .ok_or(SecretRefusal::OutOfMemory)?;
+    let _ = Write::write_all(&mut Stderr, prompt.as_bytes());
+    let len = read_secret(slot)?;
+    secret.truncate(len);
+    Ok(secret)
+}
+
 /// Default fixed capacity of a [`BufReader`] / [`BufWriter`] buffer, in bytes.
 pub const DEFAULT_BUF_CAPACITY: usize = 4096;
 
@@ -812,6 +916,184 @@ mod tests {
         fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
             Err(fmt::Error)
         }
+    }
+
+    /// A [`Read`] that refuses every read with `errno`.
+    struct RefusingReader(Errno);
+
+    impl Read for RefusingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> Result<usize> {
+            Err(Error::Os(self.0))
+        }
+    }
+
+    #[test]
+    fn an_edited_line_keeps_what_the_console_showed() {
+        let mut input = ChunkReader::new(b"abc\x08d\x1b[3~e\x7f\x7fx\rnext", 8);
+        let mut buf = [0xAAu8; 8];
+        assert_eq!(
+            read_edited_line(&mut input, &mut buf),
+            Ok((2, LineEnd::Terminator))
+        );
+        assert_eq!(&buf[..2], b"ax");
+        assert_eq!(buf[2], 0, "an erased byte is not kept");
+        assert_eq!(input.pos, 14, "nothing past the line is taken");
+
+        let mut input = ChunkReader::new(b"ab\n", 8);
+        assert_eq!(
+            read_edited_line(&mut input, &mut buf),
+            Ok((2, LineEnd::Terminator))
+        );
+    }
+
+    #[test]
+    fn an_edited_line_the_input_ended_says_so() {
+        let mut buf = [0u8; 8];
+        let mut input = ChunkReader::new(b"ab", 8);
+        assert_eq!(
+            read_edited_line(&mut input, &mut buf),
+            Ok((2, LineEnd::EndOfInput))
+        );
+        let mut input = ChunkReader::new(b"", 8);
+        assert_eq!(
+            read_edited_line(&mut input, &mut buf),
+            Ok((0, LineEnd::EndOfInput))
+        );
+    }
+
+    #[test]
+    fn an_edited_line_longer_than_its_buffer_is_refused_never_cut() {
+        let mut buf = [0u8; 3];
+        let mut input = ChunkReader::new(b"abc\n", 8);
+        assert_eq!(
+            read_edited_line(&mut input, &mut buf),
+            Ok((3, LineEnd::Terminator)),
+            "a line that fills the buffer exactly fits"
+        );
+        let mut input = ChunkReader::new(b"abc\x08d\n", 8);
+        assert_eq!(
+            read_edited_line(&mut input, &mut buf),
+            Ok((3, LineEnd::Terminator)),
+            "an erase makes room"
+        );
+        assert_eq!(&buf, b"abd");
+        let mut input = ChunkReader::new(b"abcdefg\rok\n", 8);
+        assert_eq!(
+            read_edited_line(&mut input, &mut buf),
+            Err(Errno::LengthOutOfRange)
+        );
+        assert_eq!(input.pos, 8, "read through its terminator, and no further");
+        assert_eq!(
+            read_edited_line(&mut input, &mut buf),
+            Ok((2, LineEnd::Terminator)),
+            "nothing of it is left to read as a line of its own"
+        );
+        assert_eq!(&buf[..2], b"ok");
+        let mut input = ChunkReader::new(b"abcdefg", 8);
+        assert_eq!(
+            read_edited_line(&mut input, &mut buf),
+            Err(Errno::LengthOutOfRange),
+            "the input ending inside it still refuses it"
+        );
+    }
+
+    #[test]
+    fn an_edited_line_surfaces_the_read_refusal() {
+        let mut buf = [0u8; 4];
+        assert_eq!(
+            read_edited_line(&mut RefusingReader(Errno::PermissionDenied), &mut buf),
+            Err(Errno::PermissionDenied)
+        );
+    }
+
+    fn input_mode(mode: InputMode) -> u64 {
+        u64::from(mode.as_u32())
+    }
+
+    #[test]
+    fn a_secret_is_never_read_unless_echo_is_off() {
+        seam::arm_script(&[refusal(Errno::PermissionDenied)], 0);
+        let mut buf = [0u8; 4];
+        assert_eq!(
+            read_secret(&mut buf),
+            Err(SecretRefusal::NoTerminal(Errno::PermissionDenied))
+        );
+        let calls = seam::calls();
+        assert_eq!(calls.len(), 1, "nothing is read: {calls:?}");
+        assert_eq!(calls[0].0, crate::NUM_STREAM_INPUT_MODE);
+        assert_eq!(calls[0].1[0], u64::from(STDIN));
+        assert_eq!(calls[0].1[1], input_mode(InputMode::Secret));
+    }
+
+    /// The traps a secret read issues after its last read: echo restored,
+    /// then the unechoed line ended on standard error.
+    fn assert_console_restored(calls: &[seam::Trap]) {
+        let [.., restore, newline] = calls else {
+            panic!("too few traps: {calls:?}");
+        };
+        assert_eq!(restore.0, crate::NUM_STREAM_INPUT_MODE);
+        assert_eq!(restore.1[1], input_mode(InputMode::Cooked));
+        assert_eq!(newline.0, crate::NUM_STREAM_WRITE);
+        assert_eq!(newline.1[0], u64::from(STDERR));
+        assert_eq!(newline.1[2], 1);
+    }
+
+    #[test]
+    fn a_secret_the_input_ended_is_refused_and_erased() {
+        // Two bytes are read, then the input ends before any Return.
+        seam::arm_script(&[0, 1, 1, 0, 0, 1], 0);
+        let mut buf = [0xAAu8; 4];
+        assert_eq!(read_secret(&mut buf), Err(SecretRefusal::Ended));
+        assert_eq!(buf, [0; 4]);
+        let calls = seam::calls();
+        assert_eq!(calls.len(), 6, "{calls:?}");
+        assert_eq!(calls[0].1[1], input_mode(InputMode::Secret));
+        assert!(
+            calls[1..4]
+                .iter()
+                .all(|(number, args)| *number == crate::NUM_STREAM_READ
+                    && args[0] == u64::from(STDIN))
+        );
+        assert_console_restored(&calls);
+    }
+
+    #[test]
+    fn a_refused_secret_read_still_restores_the_console() {
+        seam::arm_script(&[0, refusal(Errno::PermissionDenied), 0, 1], 0);
+        let mut buf = [0xAAu8; 4];
+        assert_eq!(
+            read_secret(&mut buf),
+            Err(SecretRefusal::Unread(Errno::PermissionDenied))
+        );
+        assert_eq!(buf, [0; 4]);
+        let calls = seam::calls();
+        assert_eq!(calls.len(), 4, "{calls:?}");
+        assert_console_restored(&calls);
+    }
+
+    #[test]
+    fn a_secret_longer_than_its_buffer_is_refused_and_erased() {
+        seam::arm_script(&[0, 1, 1, 1, 0, 1], 0);
+        let mut buf = [0xAAu8; 2];
+        assert_eq!(read_secret(&mut buf), Err(SecretRefusal::TooLong));
+        assert_eq!(buf, [0; 2]);
+        assert_console_restored(&seam::calls());
+    }
+
+    #[test]
+    fn a_secret_is_asked_for_on_standard_error_before_echo_goes_off() {
+        let prompt = "Password: ";
+        seam::arm_script(&[prompt.len() as u64, refusal(Errno::PermissionDenied)], 0);
+        assert_eq!(
+            ask_secret(prompt).map(|secret| secret.len()),
+            Err(SecretRefusal::NoTerminal(Errno::PermissionDenied))
+        );
+        let calls = seam::calls();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(calls[0].0, crate::NUM_STREAM_WRITE);
+        assert_eq!(calls[0].1[0], u64::from(STDERR));
+        assert_eq!(calls[0].1[2], prompt.len() as u64);
+        assert_eq!(calls[1].0, crate::NUM_STREAM_INPUT_MODE);
     }
 
     #[test]

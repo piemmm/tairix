@@ -33,9 +33,10 @@ change (§2.13).
 | SMB9c | The served filesystem: every driver-trait operation over SMB, node ids kept by a path-keyed map, concurrent calls, the front holding every byte not yet written | done |
 | SMB9d | Caching under leases: attributes and listings under a directory lease or for one second, file data and write-back under a read/write lease, every dirty byte flushed before a break is acknowledged, on `fsync`, close and unmount | done |
 | SMB9e | Reconnect: a dropped connection, a stack restart or a lost worker re-established with durable-v2 handles and the replay flag inside the grace window; past it the mount reports lost and is still tried | done |
-| SMB10 | The commands: the `mount` bundle with `-t smb` (closes D1014 for network sources), `unmount` for served volumes, `smbtree` | planned |
+| SMB10 | The commands: the `mount` bundle with `-t smb` (closes D1014 for network sources), `unmount` for served volumes, `smbtree` | done |
 | SMB11 | DFS referrals: following a namespace link to the server that holds it | planned |
 | SMB12 | The test peers: an in-tree SMB 3 server and KDC for host tests, and the QEMU vertical that mounts a share end to end | planned |
+| SMB13 | The machine's SMB floor and the shares' standing: `smb.dialect.floor` in `system.conf`, followed by `smbfs` and binding every connection made after it, a reconnection included; each share's connection reported to the kernel (`netattach::Standing`), so the mount table reads it recovering through its grace window and unreachable past it; and the Settings Sharing pane (`plans/NEW-DESKTOP-SETTINGS.md` DS35) over both | done |
 
 The ledger is the one status record (§13). The catalogue, the Network view and
 WS-Discovery are ZEROCONF Z8, Z9 and Z10, and the discovered-share mount Z11; the served-filesystem protocol and
@@ -46,7 +47,9 @@ Kerberos client is KERBEROS K1–K4.
 
 **Protocol floor.** Dialects 3.0, 3.0.2 and 3.1.1 only. SMB1 and every 2.x
 dialect are refused with a stated reason; a server offering nothing newer is
-not reachable. Every session is **encrypted** — 3.1.1 offers AES-256-GCM,
+not reachable. An administrator raises the floor for the whole machine with
+`smb.dialect.floor` (SMB13), and a caller for its own request with `vers=`;
+the higher binds. Every session is **encrypted** — 3.1.1 offers AES-256-GCM,
 AES-128-GCM, AES-256-CCM, AES-128-CCM in that order, 3.0/3.0.2 use AES-128-CCM
 — and nothing is ever sent or accepted in the clear after session setup. 3.1.1
 binds negotiation with SHA-512 pre-auth integrity; 3.0/3.0.2 send
@@ -88,11 +91,12 @@ user names in *Connect to Server*. NetBIOS and LLMNR never (ZEROCONF §1).
   `/Storage`. `/System` is refused to everyone, and the root view gains no
   entry (§16.1).
 - *Always `noexec`, with no relaxation* (ZEROCONF §6.3). `ro` may be added.
-- *Lifetime.* A private mount lives while the login session that made it does:
-  `smbfs` watches the session's process (`PeerExit`) and withdraws the mount,
-  flushing first, when it ends. An administrator's mount lives until
-  unmounted. Persistence across reboot is the signed namespace policy's
-  business (NS-3), not this plan's.
+- *Lifetime.* A mount lives while the login session that made it does, an
+  administrator's for everyone included: `smbfs` watches the session's
+  process (`PeerExit`) and withdraws the mount, flushing first, when it ends,
+  so no password is held past the session that gave it. A share mounted for
+  every login, or across a reboot, is the signed namespace policy's business
+  (NS-3), not this plan's.
 
 **Credentials and pinning** (ZEROCONF §6.4). Nothing is mounted and no
 credential is asked for on an arrival; a prompt follows a user's choice. A
@@ -304,20 +308,49 @@ down.
 
 ## 4. Commands
 
-- `mount -t smb [-r] [-o OPTIONS] //HOST/SHARE [TARGET]`. Options: `user=`,
-  `domain=`, `sec=auto|krb5|ntlmv2`, `credentials=FILE` (refused unless the
-  file is the caller's and mode `0600`), `port=`, `vers=3.0|3.0.2|3.1.1`
-  (raises the floor only), `name=`; administrators also `shared`, `uid=`,
-  `gid=`, `file_mode=`, `dir_mode=`. A password is read from the terminal with
-  echo off, as `elevate` reads one; there is no `password=`. With no operands
-  `mount` lists mounts as today.
-- `unmount NAME|PATH` detaches a served volume its caller owns, or any with
-  `CAP_FS_MOUNT`.
-- `smbtree [-a] [HOST…]` lists the catalogue's hosts, and a host's shares;
-  omissions (per-source quota, hidden shares) are `omission` records on fd 3.
+- `mount [-rvw] [-t smb] [-o OPTIONS] //HOST/SHARE [TARGET]` — a `//` source
+  is a share with `-t` or without, and a `-t` list naming `smb` (or `smb3`,
+  the listing's type) refuses any other source; a list excluding types only
+  admits or refuses a share a `//` source names. Options: `user=` (`DOMAIN\USER` too),
+  `domain=`, `credentials=FILE` (a regular file of the caller's own no one
+  else may read or write, judged on the descriptor it is read through),
+  `port=`, `vers=3.0|3.0.2|3.1.1` (raises the floor only), `name=` (exact);
+  `mount.cifs`'s `username=`, `dom=`, `workgroup=` and `cred=` name the same,
+  and its `seal` and `vers=default` are taken as said, every share mount being
+  both; `-t cifs` names the share type as `smb` does;
+  administrators also `shared`, `uid=`, `gid=` (a name or a number),
+  `file_mode=`, `dir_mode=`, an explicit presentation's missing parts the
+  private one's. `sec=` joins with KERBEROS K4. The password comes from the
+  credentials file, for the file's own account (its user, in the domain the
+  sign-in states), else the terminal with echo off, the prompt on standard
+  error naming the account and the share (`tairix_rt::io::ask_secret`);
+  `password=`, and a `user=` holding a `%`, are refused. The offer is for the
+  `mount` process alone (FSSERVE §6). A refused attach withdraws the offer;
+  one whose program ended first is abandoned by `smbfs`.
+- `unmount NAME|PATH|//HOST/SHARE` detaches a served volume its caller owns,
+  or any with `CAP_FS_MOUNT`; a share is named by its source as `umount` takes
+  one (`tairix_procinfo::named_volume`), its host and share matched ASCII
+  case aside, as SMB matches them. The mount table spells a source as
+  `mount` takes it back (`netshare_ipc::ShareSource`: the host as its caller
+  wrote it, an address canonical, a link-local IPv6 one bracketed with its
+  link), whole up to the table's bound, and a typed one is read into that
+  spelling first; a source the table had to cut is named by where it is
+  mounted instead.
+- `smbtree [-S | -D] [-t SECONDS]` lists the catalogue's hosts under their
+  workgroups (`-D`: the workgroups alone), and `smbtree [-a] [-U USER]
+  [-W DOMAIN] [-A FILE] [-p PORT] HOST…` each host's shares, each host asked
+  its own password at a prompt naming it unless the credentials file holds
+  the account's; omissions (per-source quota, the catalogue's bound, hidden,
+  unnamed and unlisted shares) are `omission` records on fd 3. Finding hosts
+  never prompts; naming one does.
 
-Each ships its `Help/` in every required locale and a `docs/src/userland/`
-page (§16.7: `mount` keeps util-linux's grammar).
+The source grammar (`netshare_ipc::ShareHost` and `ShareSource`), the
+credentials file, the account rule and the sign-in sequence
+(`tairix_netshare::credentials::sign_in`) are one definition the commands
+share, as is the catalogue's way of showing an endpoint
+(`tairix_discovery::catalogue::Endpoint`). Each ships its `Help/` in every
+required locale and a `docs/src/userland/` page (§16.7: `mount` keeps
+util-linux's grammar).
 
 ## 5. `files.app`
 
@@ -386,7 +419,8 @@ generated from a pinned Unicode 18.0.0 UCD snapshot by `cargo xtask unicode`:
   judged over canonical decompositions (UTS #39 §5.4, `MarkRun`);
 - UTS #39's minimally restrictive level (`tairix_unicode::restriction_level`),
   which a surface applies to mark a name whose scripts could impersonate
-  another (Z9's network view does, `NetworkEndpoint::mixes_scripts`).
+  another (Z9's network view and `smbtree` do, through
+  `tairix_discovery::catalogue::Endpoint::shown_name`).
 
 The length bound is each surface's layout budget — the file manager's
 middle cut that keeps an extension, the title bar's 512-character keep, a
@@ -477,7 +511,15 @@ a failed attempt. `lib/smb` provides `Client::echo`, and its peer an
 unsessioned `ECHO`, replay detection, durable timeouts (`Share::advance`),
 `Share::restart` and `PeerConfig::server_guid`.
 
-**SMB10 — the commands**, with their help and docs.
+**SMB10 — the commands.** §4's `mount -t smb`, `unmount` of a share by its
+source, and `smbtree`, with their help in every required locale and their
+docs; beneath them the kernel names a network volume as it names an image —
+an attach naming none is named from the label the server offers (the share's
+name), else its source, else `network_<fingerprint>`, and a chosen name is
+exact — and answers a refused name or target as such
+(`NetworkAttachReply`); a server abandons an offer whose asking program ended
+unattached (`FsserveCtl::Abandon`); and one terminal secret read
+(`tairix_rt::io::read_secret`, `ask_secret`) serves every prompt.
 
 **SMB11 — DFS.** `STATUS_PATH_NOT_COVERED` answered with
 `FSCTL_DFS_GET_REFERRALS`, the referral followed to its target under the same

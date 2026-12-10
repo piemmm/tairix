@@ -448,7 +448,7 @@ mod tests {
     fn base_text(plan: &VolumePlan) -> &[u8] {
         match &plan.base {
             NameBase::Label(label) => label.as_bytes(),
-            NameBase::Unlabelled(_) => b"<unlabelled>",
+            NameBase::Unlabelled(_) | NameBase::Served => b"<unlabelled>",
         }
     }
 

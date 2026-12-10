@@ -43,6 +43,9 @@ ddefnyddir i drefnu), ac mae `--time-style` (neu `--full-time`) yn gosod
 ei fformat. Mae colofn cyfrif y cysylltau yn adrodd faint o gofnodion
 cyfeiriadur sy'n enwi'r ffeil, fel y mae'r system ffeiliau ei hun yn ei
 gofnodi; mae fformat nad yw'n cadw cyfrif yn ateb `1`.
+Mae `+` ar ôl y didau caniatâd yn nodi ffeil y mae rhestr rheoli
+mynediad hefyd yn penderfynu pwy a all ei chyrraedd: nid yw'r didau ar
+eu pen eu hunain yn dweud hynny.
 
 Mae cysylltiad symbolaidd yn ymddangos â'r llythyren deip `l` ac, yn y
 fformat hir, fel `name -> target` — y targed yn union fel y'i cedwir, heb

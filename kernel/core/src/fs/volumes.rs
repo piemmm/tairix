@@ -100,6 +100,19 @@ pub enum VolumePublishError {
     OutOfMemory,
 }
 
+impl VolumePublishError {
+    /// The errno an attach refused this answers with: an identity a volume
+    /// still on its way out holds is a wait, not a fault.
+    #[must_use]
+    pub const fn errno(self) -> tairix_abi::Errno {
+        match self {
+            Self::NilIdentity => tairix_abi::Errno::OutOfRange,
+            Self::AlreadyPublished => tairix_abi::Errno::Busy,
+            Self::OutOfMemory => tairix_abi::Errno::OutOfMemory,
+        }
+    }
+}
+
 impl core::fmt::Display for VolumePublishError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let msg = match self {
@@ -330,6 +343,14 @@ mod tests {
             "the view's own root has no name"
         );
         assert_eq!(forest.shown_name(&[7; 16]), None);
+    }
+
+    #[test]
+    fn a_refused_publication_answers_the_errno_its_cause_is() {
+        use tairix_abi::Errno;
+        assert_eq!(VolumePublishError::NilIdentity.errno(), Errno::OutOfRange);
+        assert_eq!(VolumePublishError::AlreadyPublished.errno(), Errno::Busy);
+        assert_eq!(VolumePublishError::OutOfMemory.errno(), Errno::OutOfMemory);
     }
 
     #[test]

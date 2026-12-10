@@ -289,6 +289,7 @@ fn lanes_carry_calls_at_once_each_through_its_own_span() {
         lanes,
         offer,
         &activity,
+        &Arc::new(super::ServedState::default()),
         &SINK,
     )
     .expect("the lanes");
@@ -368,6 +369,7 @@ fn lanes_are_held_to_the_window_they_divide() {
         lanes,
         offer,
         &Arc::new(ServerActivity::default()),
+        &Arc::new(super::ServedState::default()),
         &SINK,
     );
     assert_eq!(built.err(), Some(tairix_abi::Errno::LengthOutOfRange));
@@ -807,4 +809,68 @@ fn what_never_reached_the_driver_is_kept_to_be_sent() {
     served.fs.unsettled = Some(Unsettled::Owed(held));
     assert_eq!(served.fs.node_info(file), Err(DriverError::DeviceOffline));
     assert!(matches!(served.fs.unsettled, Some(Unsettled::Owed(owed)) if owed == held));
+}
+
+#[test]
+fn a_served_volume_reads_at_the_worse_of_its_standing_and_its_conduct() {
+    let state = super::ServedState::default();
+    assert_eq!(state.availability(), MountAvailability::Available);
+    let generation = || {
+        crate::notice::generation(
+            tairix_abi::NoticeTopic::Mounts,
+            &crate::seat::NULL_SEAT_REGISTRY,
+        )
+    };
+    let before = generation();
+    state.set_standing(tairix_abi::netattach::Standing::Reconnecting);
+    assert_eq!(state.availability(), MountAvailability::Recovering);
+    assert!(
+        generation() > before,
+        "a listing following the mount table is told"
+    );
+    state.set_degraded(true);
+    assert_eq!(
+        state.availability(),
+        MountAvailability::Recovering,
+        "a reconnecting server outranks a stalled reply"
+    );
+    state.set_standing(tairix_abi::netattach::Standing::Reconnected);
+    assert_eq!(state.availability(), MountAvailability::Degraded);
+    state.set_standing(tairix_abi::netattach::Standing::Unreachable);
+    assert_eq!(state.availability(), MountAvailability::Unreachable);
+}
+
+/// Only what the mount table reads wakes its followers: a change the worse
+/// reading hides, or one that changes nothing, is not news.
+#[test]
+fn a_served_volume_announces_only_what_its_listing_shows() {
+    use tairix_abi::netattach::Standing;
+    let state = super::ServedState::default();
+    let standing = |to| move |listing: super::Listing| listing.with_standing(to);
+    let conduct = |bad| move |listing: super::Listing| listing.with_degraded(bad);
+    assert!(
+        !state.relist(standing(Standing::Reconnected)),
+        "reached already"
+    );
+    assert!(state.relist(standing(Standing::Unreachable)));
+    assert!(
+        !state.relist(conduct(true)),
+        "a stalled reply hides behind an unreachable server"
+    );
+    assert!(!state.relist(conduct(true)), "degraded already");
+    assert!(
+        state.relist(standing(Standing::Reconnected)),
+        "reached again, the stall shows"
+    );
+    assert_eq!(state.availability(), MountAvailability::Degraded);
+    assert!(state.relist(conduct(false)));
+    assert_eq!(state.availability(), MountAvailability::Available);
+}
+
+/// Every word the listing can hold reads as a standing, the one no writer
+/// spells reading as the worst.
+#[test]
+fn a_listing_word_no_writer_spells_reads_as_unreachable() {
+    let listing = super::Listing(super::Listing::STANDING);
+    assert_eq!(listing.availability(), MountAvailability::Unreachable);
 }
