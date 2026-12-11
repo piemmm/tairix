@@ -2202,6 +2202,17 @@ beneath the folder and acts as the user. Its name is the application's to take
 (`TakePickedName`). A folder that cannot be opened keeps the picker up stating
 why; a refused grant concludes `PickCancelled`.
 
+### A folder-path pick
+
+A `PickPurpose::FolderPath` pick names a folder and opens nothing. It is
+titled `FOLDER_TITLE` and carries the folder band, its committing answer
+*Choose*, choosing as a subtree pick does and never the top level. The picker
+closes with `PickStep::Path` and the serve loop concludes it with
+`conclude_path_pick`: the window engine delivers `PathPicked` and holds the
+folder's absolute path for its owner's one `TakePickedPath`. No reader opens
+the folder and no grant is made, so the requester learns a path the user chose
+and holds no authority over it.
+
 ### An application's documents folder
 
 `RequestDocumentsFolder` hands an application the one folder its signed

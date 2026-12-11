@@ -17,6 +17,10 @@ impl NtStatus {
     pub const BUFFER_OVERFLOW: Self = Self(0x8000_0005);
     /// A directory enumeration has no more entries.
     pub const NO_MORE_FILES: Self = Self(0x8000_0006);
+    /// The request failed: a lease acknowledged when no break of it waits.
+    pub const UNSUCCESSFUL: Self = Self(0xc000_0001);
+    /// The buffer is too small for the class's fixed part.
+    pub const INFO_LENGTH_MISMATCH: Self = Self(0xc000_0004);
     /// Authentication needs another round.
     pub const MORE_PROCESSING_REQUIRED: Self = Self(0xc000_0016);
     /// The request is not implemented.
@@ -35,6 +39,8 @@ impl NtStatus {
     pub const END_OF_FILE: Self = Self(0xc000_0011);
     /// Access is denied.
     pub const ACCESS_DENIED: Self = Self(0xc000_0022);
+    /// The buffer is too small for what is asked; its size is named.
+    pub const BUFFER_TOO_SMALL: Self = Self(0xc000_0023);
     /// The object is of another type than the request needs.
     pub const OBJECT_TYPE_MISMATCH: Self = Self(0xc000_0024);
     /// The name is not valid on the server.
@@ -51,8 +57,12 @@ impl NtStatus {
     pub const SHARING_VIOLATION: Self = Self(0xc000_0043);
     /// A byte-range lock conflicts.
     pub const FILE_LOCK_CONFLICT: Self = Self(0xc000_0054);
+    /// A lock that may not wait conflicts with one held.
+    pub const LOCK_NOT_GRANTED: Self = Self(0xc000_0055);
     /// The file is being deleted.
     pub const DELETE_PENDING: Self = Self(0xc000_0056);
+    /// The request needs a right no client is given.
+    pub const PRIVILEGE_NOT_HELD: Self = Self(0xc000_0061);
     /// No such user.
     pub const NO_SUCH_USER: Self = Self(0xc000_0064);
     /// The password is wrong.
@@ -69,6 +79,8 @@ impl NtStatus {
     pub const PASSWORD_EXPIRED: Self = Self(0xc000_0071);
     /// The account is disabled.
     pub const ACCOUNT_DISABLED: Self = Self(0xc000_0072);
+    /// An unlock names a range this open did not lock.
+    pub const RANGE_NOT_LOCKED: Self = Self(0xc000_007e);
     /// The disk is full.
     pub const DISK_FULL: Self = Self(0xc000_007f);
     /// The server lacks the resources to complete the request.
@@ -87,14 +99,22 @@ impl NtStatus {
     pub const NETWORK_ACCESS_DENIED: Self = Self(0xc000_00ca);
     /// No share by that name.
     pub const BAD_NETWORK_NAME: Self = Self(0xc000_00cc);
+    /// The server takes no more of this kind of request.
+    pub const REQUEST_NOT_ACCEPTED: Self = Self(0xc000_00d0);
     /// A rename crosses devices.
     pub const NOT_SAME_DEVICE: Self = Self(0xc000_00d4);
+    /// A read of a pipe with nothing written to it.
+    pub const PIPE_EMPTY: Self = Self(0xc000_00d9);
+    /// A break acknowledgement answers no break.
+    pub const INVALID_OPLOCK_PROTOCOL: Self = Self(0xc000_00e3);
     /// The directory is not empty.
     pub const DIRECTORY_NOT_EMPTY: Self = Self(0xc000_0101);
     /// A file was named where a directory is needed.
     pub const NOT_A_DIRECTORY: Self = Self(0xc000_0103);
     /// The name is too long.
     pub const NAME_TOO_LONG: Self = Self(0xc000_0106);
+    /// The session holds as many opens as it may.
+    pub const TOO_MANY_OPENED_FILES: Self = Self(0xc000_011f);
     /// The request was cancelled.
     pub const CANCELLED: Self = Self(0xc000_0120);
     /// The file cannot be deleted.
@@ -103,12 +123,20 @@ impl NtStatus {
     pub const FILE_CLOSED: Self = Self(0xc000_0128);
     /// The client's clock is too far from the domain controller's.
     pub const TIME_DIFFERENCE_AT_DC: Self = Self(0xc000_0133);
+    /// The storage beneath failed.
+    pub const IO_DEVICE_ERROR: Self = Self(0xc000_0185);
     /// The account has expired.
     pub const ACCOUNT_EXPIRED: Self = Self(0xc000_0193);
+    /// A DFS request to a server that serves no DFS.
+    pub const FS_DRIVER_REQUIRED: Self = Self(0xc000_019c);
+    /// A lock's range runs past the end of the offsets.
+    pub const INVALID_LOCK_RANGE: Self = Self(0xc000_01a1);
     /// The session was deleted on the server.
     pub const USER_SESSION_DELETED: Self = Self(0xc000_0203);
     /// The server lacks the resources for another session.
     pub const INSUFF_SERVER_RESOURCES: Self = Self(0xc000_0205);
+    /// A file has as many names as its format allows.
+    pub const TOO_MANY_LINKS: Self = Self(0xc000_0265);
     /// The password must be changed before the account signs in.
     pub const PASSWORD_MUST_CHANGE: Self = Self(0xc000_0224);
     /// The object was not found.
@@ -117,6 +145,8 @@ impl NtStatus {
     pub const ACCOUNT_LOCKED_OUT: Self = Self(0xc000_0234);
     /// The path is served by another server: a DFS referral is needed.
     pub const PATH_NOT_COVERED: Self = Self(0xc000_0257);
+    /// The object is not a reparse point.
+    pub const NOT_A_REPARSE_POINT: Self = Self(0xc000_0275);
     /// The session's credentials have expired.
     pub const NETWORK_SESSION_EXPIRED: Self = Self(0xc000_035c);
 

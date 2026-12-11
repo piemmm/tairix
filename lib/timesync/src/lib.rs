@@ -16,8 +16,9 @@
 //! outside the plausibility window, it has gone backwards, or the persisted
 //! last-seen instant is further behind than [`STALE_BOOT_GAP`]. Otherwise the
 //! clock is believed and the next query waits for the refresh cadence to
-//! elapse *in uptime*, so a machine that reboots ten times an hour still
-//! queries once a day.
+//! elapse *in uptime*, so a machine that reboots ten times an hour never
+//! queries at every boot: it queries once [`STALE_BOOT_GAP`] separates it
+//! from the last instant it saw.
 //!
 //! # Provenance describes the source, never the size of the change
 //!

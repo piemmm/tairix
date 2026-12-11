@@ -6,8 +6,8 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use tairix_abi::users_admin::{
-    gid_list_into, grant_list_into, AccountStateCode, ListResponseBuilder, UserEntry, UsersAdminOp,
-    UsersAdminRequest,
+    gid_list_into, grant_list_into, AccountStateCode, ListResponseBuilder, SmbSignInState,
+    UserEntry, UsersAdminOp, UsersAdminRequest,
 };
 use tairix_abi::{CapabilityId, Errno};
 use tairix_help::{HelpSource, SourceError};
@@ -26,6 +26,7 @@ enum Seen {
     },
     Grants(String, Vec<CapabilityId>),
     Lock(String, bool),
+    SmbSignIn(String, bool),
     List,
 }
 
@@ -90,6 +91,7 @@ impl AdminChannel for MemChannel {
                         shell: "/System/Commands/elsh.app/Run",
                         grants,
                         state: AccountStateCode::Active,
+                        smb_sign_in: SmbSignInState::Off,
                     })?;
                 }
                 Ok(builder.finish())
@@ -115,6 +117,12 @@ impl AdminChannel for MemChannel {
                 self.seen
                     .borrow_mut()
                     .push(Seen::Lock(username.to_string(), locked));
+                Ok(0)
+            }
+            UsersAdminRequest::SmbSignIn { username, on } => {
+                self.seen
+                    .borrow_mut()
+                    .push(Seen::SmbSignIn(username.to_string(), on));
                 Ok(0)
             }
             _ => Ok(0),
@@ -222,7 +230,8 @@ fn the_operations_are_issued_in_one_fixed_order() {
         Changes {
             comment: Some(String::from("Ada")),
             grants: Some(String::from("CAP_USER_ADMIN")),
-            lock: Some(Lock::Locked),
+            lock: Some(Lock::Unlocked),
+            smb_sign_in: Some(true),
             ..Changes::default()
         },
     )
@@ -237,7 +246,47 @@ fn the_operations_are_issued_in_one_fixed_order() {
             alloc::vec![CapabilityId::USER_ADMIN]
         ))
     );
-    assert_eq!(seen.get(3), Some(&Seen::Lock(String::from("ada"), true)));
+    assert_eq!(seen.get(3), Some(&Seen::Lock(String::from("ada"), false)));
+    // After the unlock, which an inactive account's sign-in would be refused
+    // without.
+    assert_eq!(
+        seen.get(4),
+        Some(&Seen::SmbSignIn(String::from("ada"), true))
+    );
+}
+
+#[test]
+fn a_refused_sign_in_says_what_it_needs_and_that_the_unlock_may_stand() {
+    let channel = MemChannel::refusing(UsersAdminOp::SmbSignIn, Errno::NotSupported);
+    let err = go(
+        &channel,
+        Changes {
+            lock: Some(Lock::Unlocked),
+            smb_sign_in: Some(true),
+            ..Changes::default()
+        },
+    )
+    .expect_err("sign-in is refused");
+    assert_eq!(err, RunError::Refused(Step::SmbSignIn, Errno::NotSupported));
+    let said = alloc::format!("{err}");
+    assert!(
+        said.contains(
+            "could not set SMB sign-in: SMB sign-in needs an active account on an encrypted system disk"
+        ),
+        "{said}"
+    );
+    assert!(said.contains("may already be in effect"));
+    // Another step's unsupported refusal is not worded as one about SMB.
+    let channel = MemChannel::refusing(UsersAdminOp::SetAccountState, Errno::NotSupported);
+    let err = go(
+        &channel,
+        Changes {
+            lock: Some(Lock::Locked),
+            ..Changes::default()
+        },
+    )
+    .expect_err("the lock is refused");
+    assert!(!alloc::format!("{err}").contains("SMB"));
 }
 
 #[test]

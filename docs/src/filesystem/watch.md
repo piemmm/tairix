@@ -80,7 +80,12 @@ checks only that directory, under the drainer's authority:
 | 136 | `fs_watch` | `u32 fd`, `u64 latency_ns` | `errno` |
 | 137 | `fs_watch_read` | `u32 fd`, `user_ptr` (buf), `len` | `u64` (bytes) |
 
-Both are gated on `CAP_FS_ACCESS` and unaudited, like `fs_readdir`.
+Both are authorised as `fs_readdir` on the same descriptor is, and unaudited
+like it: a directory capability — a delegated folder, or a directory opened
+beneath one — watches as the identity frozen into it, so its holder needs no
+filesystem capability; any other descriptor is the caller's own directory and
+needs its `CAP_FS_ACCESS`. Every drain re-checks the listing as that same
+identity.
 
 - **`fs_watch`** arms a watch on an open directory descriptor, once
   (`AlreadyExists` after). The watch belongs to the open file description and
@@ -91,9 +96,11 @@ Both are gated on `CAP_FS_ACCESS` and unaudited, like `fs_readdir`.
   table refuses with `NotImplemented`.
 - **`fs_watch_read`** drains into a `DirChangeBatch` (`lib/abi/src/fs.rs`): an
   8-byte header — status (`Changes`, `Rescan`, `Gone`), a *more* flag and a
-  record count — then `DirChange` records, each either *present* (tag 0 and the
-  very `DirEntry` record `fs_readdir` emits) or *absent* (tag 1, a `u16`
-  length, the name). The buffer must hold at least `DirChangeBatch::MIN_BUFFER`
+  record count — then `DirChange` records, each *present* (tag 0 and the very
+  `DirEntry` record `fs_readdir` emits), *arrived* (tag 2 and such a record:
+  the name was made, linked or renamed into the directory since this watcher
+  last drained) or *absent* (tag 1, a `u16` length, the name). A name renamed
+  over another did not arrive: it reports present. The buffer must hold at least `DirChangeBatch::MIN_BUFFER`
   bytes. A batch is committed only once it has been copied out, so a faulting
   buffer loses nothing.
 - **The `DirWatch` wait-set member** (kind 13; `id` is the descriptor) is how

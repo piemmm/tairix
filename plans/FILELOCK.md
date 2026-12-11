@@ -29,7 +29,8 @@ contributor must not re-litigate, and what is deliberately out of scope.
    `CAP_FS_ACCESS` at the dispatcher; the node the descriptor pinned
    re-authorised under the descriptor's authority on every call; a shared
    lock needs read access and an exclusive one write access; the
-   per-process record count bounded by `LimitKind::FileLocks`. A
+   per-process record count bounded by `LimitKind::FileLocks`, which the
+   process's leases (`plans/LEASES.md`) count against too. A
    descriptor of the opener's own or one conferred at spawn is a lock
    subject; a grant is not.
 
@@ -100,7 +101,7 @@ contributor must not re-litigate, and what is deliberately out of scope.
 | Owner identity | `Description` in `kernel/core/src/aspace.rs` |
 | Wait queue | `FILE_LOCK_WAITQ` + `file_lock_wake` in `kernel/core/src/waitq.rs` |
 | Handlers | `fs_lock` / `fs_lock_query` in `kernel/core/src/syscalls.rs` |
-| Resource limit | `LimitKind::FileLocks`, default `default_file_lock_records` in `kernel/core/src/rlimit.rs` |
+| Resource limit | `LimitKind::FileLocks`, default `default_file_lock_records` in `kernel/core/src/rlimit.rs`; lock records and leases share it |
 | Userland library | `tairix_rt::File::{lock, try_lock, lock_timeout, unlock, lock_conflict}` |
 | Command app | `userland/apps/flock` |
 | Reference | `docs/src/filesystem/locking.md` |

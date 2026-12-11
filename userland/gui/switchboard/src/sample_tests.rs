@@ -417,9 +417,11 @@ fn net_facts(name: &[u8], mtu: u32) -> NetInterfaceFactsRecord {
 fn net_state(name: &[u8], link_up: bool) -> NetInterfaceStateRecord {
     NetInterfaceStateRecord {
         name: if_name(name),
+        kind: tairix_abi::net_ipc::NetIfKind::Ethernet,
         link_up,
         addr_count: 0,
         addrs: [NetInterfaceStateRecord::EMPTY_ADDR; NET_IF_MAX_ADDRS],
+        discovery: tairix_abi::net_ipc::DiscoveryPosture::Browse,
     }
 }
 

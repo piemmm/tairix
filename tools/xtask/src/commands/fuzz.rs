@@ -506,6 +506,11 @@ pub const TARGETS: &[Target] = &[
         description: "network.conf store engine (per-interface parse, bounds, render round-trip)",
     },
     Target {
+        package: "tairix-shareconfig",
+        test: "fuzz_shareconfig",
+        description: "lib/shareconfig shares-document parser (untrusted shares.conf bytes)",
+    },
+    Target {
         package: "tairix-proglib",
         test: "fuzz_proglib",
         description: "program-library catalog store and the account's own record (entry grammar, \
@@ -628,6 +633,11 @@ pub const TARGETS: &[Target] = &[
         package: "tairix-compress",
         test: "fuzz_arc",
         description: "ARC family decode (packed, squeezed, crunched, LZW) + dynamic LZW round trip",
+    },
+    Target {
+        package: "tairix-compress",
+        test: "fuzz_implode",
+        description: "PKZIP imploding decode (untrusted Shannon-Fano trees, codes, copies)",
     },
     Target {
         package: "tairix-compress",
@@ -934,6 +944,11 @@ pub const TARGETS: &[Target] = &[
         description: "lib/users group-database parser (untrusted /System/Security/Groups bytes)",
     },
     Target {
+        package: "tairix-users",
+        test: "fuzz_ntlm",
+        description: "lib/users NT-hash store parser (untrusted /System/Security/Ntlm bytes)",
+    },
+    Target {
         package: "tairix-log",
         test: "fuzz_field",
         description: "lib/log typed-field value decoder (untrusted log-record field bytes)",
@@ -1023,6 +1038,12 @@ pub const TARGETS: &[Target] = &[
         test: "fuzz_smb",
         description:
             "lib/smb decoders (session, tree, file, listing, information-class, change and lease messages), SPNEGO and NTLM tokens, framer, connection core and client (hostile SMB 3 server bytes: never panics, accepted messages and classes re-encode stably, listings and change records walk to their end, a tampered sealed frame is never accepted, a session is never keyed from a changed final response or 3.1.1 negotiation, a 3.0 downgrade never yields a tree)",
+    },
+    Target {
+        package: "tairix-smb",
+        test: "fuzz_server",
+        description:
+            "lib/smb server engine and its driver wire (hostile SMB 3 client bytes: noise before and after sign-in never panics, drawn requests on a signed-in session never ask a read-only tree for a change, a sealed frame with any byte changed is refused and answers nothing; hostile request, answer, file-operation and configuration bytes never panic and whatever decodes re-encodes to its bytes)",
     },
     Target {
         package: "tairix-resref",

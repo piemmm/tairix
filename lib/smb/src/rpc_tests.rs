@@ -7,9 +7,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::{
-    read_share_enum, read_share_enum_request, write_share_enum, write_share_enum_request, Bind,
-    BindAck, Pdu, RequestFragment, ResponseFragment, ShareKind, ShareList, ShareListing,
-    ShareRecord, Syntax, ACCEPTANCE, MAX_FRAGMENT, NDR, SHARE_ENUM, SPECIAL, SRVSVC,
+    read_share_enum, read_share_enum_request, read_share_info_request, write_share_enum,
+    write_share_enum_request, write_share_info, write_share_info_request, Bind, BindAck, Pdu,
+    RequestFragment, ResponseFragment, ShareInfo, ShareKind, ShareList, ShareListing, ShareRecord,
+    Syntax, ACCEPTANCE, MAX_FRAGMENT, NDR, NET_NAME_NOT_FOUND, SHARE_ENUM, SPECIAL, SRVSVC,
 };
 use crate::file::create::{CreateAction, CreateResponse, OplockLevel};
 use crate::file::io::{CloseResponse, ReadResponse, WriteResponse};
@@ -729,4 +730,54 @@ fn the_syntaxes_are_spelled_as_dce_puts_them_on_the_wire() {
             version: 2,
         }
     );
+}
+
+#[test]
+fn a_share_info_request_names_its_share_and_level() {
+    let bytes = stub(|enc| write_share_info_request(enc, r"\\nas", "Photos", 1005));
+    assert_eq!(
+        read_share_info_request(&bytes),
+        Ok((String::from("Photos"), 1005))
+    );
+    let mut trailing = bytes;
+    trailing.extend_from_slice(&[0; 4]);
+    assert_eq!(read_share_info_request(&trailing), Err(SmbError::Malformed));
+}
+
+#[test]
+fn share_info_is_written_as_ndr_lays_each_level_out() {
+    let record = ShareRecord {
+        name: "pub",
+        share_type: ShareKind::Disk.code(),
+        remark: "",
+    };
+    assert_eq!(
+        stub(|enc| write_share_info(enc, 1, Ok(&ShareInfo::Summary(record)))),
+        vectors::bytes(concat!(
+            "01000000",
+            "00000200",
+            "04000200",
+            "00000000",
+            "08000200",
+            "04000000",
+            "00000000",
+            "04000000",
+            "7000750062000000",
+            "01000000",
+            "00000000",
+            "01000000",
+            "0000",
+            "0000",
+            "00000000",
+        ))
+    );
+    assert_eq!(
+        stub(|enc| write_share_info(enc, 1005, Ok(&ShareInfo::Flags(0x8000)))),
+        vectors::bytes(concat!("ed030000", "00000200", "00800000", "00000000"))
+    );
+    assert_eq!(
+        stub(|enc| write_share_info(enc, 1, Err(NET_NAME_NOT_FOUND))),
+        vectors::bytes(concat!("01000000", "00000000", "06090000"))
+    );
+    assert_eq!(ShareInfo::Flagged(record, 0).level(), 501);
 }

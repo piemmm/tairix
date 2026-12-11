@@ -610,7 +610,7 @@ another's is, and that holds.
 
 ### 3.6 The ABI (`lib/abi/src/appdata_ipc.rs`, `APPDATA_ENDPOINT`)
 
-A reserved well-known endpoint (added to `is_reserved_endpoint`, and
+A reserved well-known endpoint (the app-data service's account's in `reserved_owner`, and
 deliberately **not** seat-scoped — app data is not a property of a seat and a
 headless machine serves it identically), bound by `confd` under
 `CAP_IPC_BIND_PRIVILEGED` so a squatter cannot impersonate the store.

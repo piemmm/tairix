@@ -16,12 +16,17 @@
 //! rendezvous being bound requiring
 //! [`CAP_SETTINGS_WRITE`](crate::CapabilityId::SETTINGS_WRITE).
 //!
+//! A setting may carry the value the document must hold for it first
+//! ([`Setting::expected`]): a change made against a reading is then refused
+//! whole, [`Errno::Stale`], once another has moved that setting, rather than
+//! overwriting what it did not see.
+//!
 //! Every decode fails closed: an unknown magic, version, operation or
-//! document, a dirty reserved byte, a read naming settings, a change of none
-//! or of more than [`MAX_SETTINGS`], a name that is empty or longer than
-//! [`NAME_MAX`], values totalling more than [`DOCUMENT_MAX`], text that is not
-//! UTF-8 or carries a control character, or bytes past the end are all
-//! refused.
+//! document, a dirty reserved byte or flag, a read naming settings, a change of
+//! none or of more than [`MAX_SETTINGS`], a name that is empty or longer than
+//! [`NAME_MAX`], values or expected values each totalling more than
+//! [`DOCUMENT_MAX`], text that is not UTF-8 or carries a control character, or
+//! bytes past the end are all refused.
 
 use crate::bounded_text::is_forbidden_character;
 use crate::driver_store::SystemConfigFile;
@@ -31,10 +36,10 @@ use crate::Errno;
 
 /// Reserved well-known call-endpoint id of the settings service (`"SG"`).
 ///
-/// Binding it requires `CAP_IPC_BIND_PRIVILEGED`
-/// ([`crate::ipc::is_reserved_endpoint`]): a squatter holding it would be
-/// handed every change an administrator makes, and would decide what is
-/// written and what a read answers.
+/// Only the settings service's account binds it, holding
+/// `CAP_IPC_BIND_PRIVILEGED` ([`crate::ipc::reserved_owner`]): a squatter
+/// holding it would be handed every change an administrator makes, and would
+/// decide what is written and what a read answers.
 pub const SETTINGS_ENDPOINT: u64 = 0x5347_1001;
 
 /// Magic number identifying a settings request (`"STG1"` little-endian).
@@ -47,8 +52,13 @@ pub const SETTINGS_VERSION_V1: u16 = 1;
 /// reserved pair.
 const HEADER_LEN: usize = 12;
 
-/// A setting's name length (1) and value length (2).
-const SETTING_HEADER_LEN: usize = 3;
+/// A setting's name length (1), flags (1), value length (2) and expected
+/// value length (2).
+const SETTING_HEADER_LEN: usize = 6;
+
+/// The flag a setting carrying an expected value is marked with; every other
+/// flag bit is reserved.
+const EXPECTS: u8 = 1;
 
 /// Operation discriminants.
 mod op {
@@ -60,7 +70,7 @@ mod op {
 ///
 /// A validation bound: each document's engine pins that naming every one of
 /// its settings at once fits.
-pub const MAX_SETTINGS: usize = 512;
+pub const MAX_SETTINGS: usize = 1024;
 
 /// The longest setting name. Each document's engine pins that its longest
 /// name fits.
@@ -72,9 +82,9 @@ pub const NAME_MAX: usize = 64;
 pub const DOCUMENT_MAX: usize = 16 * 1024;
 
 /// The longest request: a change of the most settings, each at the longest
-/// name, with values totalling [`DOCUMENT_MAX`].
+/// name, with values and expected values each totalling [`DOCUMENT_MAX`].
 pub const SETTINGS_REQUEST_MAX: usize =
-    HEADER_LEN + MAX_SETTINGS * (SETTING_HEADER_LEN + NAME_MAX) + DOCUMENT_MAX;
+    HEADER_LEN + MAX_SETTINGS * (SETTING_HEADER_LEN + NAME_MAX) + 2 * DOCUMENT_MAX;
 
 /// A reply's status word, then the document's length.
 const REPLY_HEADER_LEN: usize = STATUS_REPLY_LEN + 2;
@@ -129,13 +139,14 @@ impl<'a> SettingsRequest<'a> {
             op::READ if count == 0 && body.is_empty() => Ok(Self::Read { document }),
             op::SET if count != 0 && count <= MAX_SETTINGS => {
                 let mut rest = body;
-                let mut values = 0;
+                let (mut values, mut expected) = (0, 0);
                 for _ in 0..count {
-                    let ((_, value), used) = setting_at(rest)?;
-                    values += value.len();
+                    let (setting, used) = setting_at(rest)?;
+                    values += setting.value.len();
+                    expected += setting.expected.map_or(0, str::len);
                     rest = &rest[used..];
                 }
-                if values > DOCUMENT_MAX || !rest.is_empty() {
+                if values > DOCUMENT_MAX || expected > DOCUMENT_MAX || !rest.is_empty() {
                     return Err(Errno::OutOfRange);
                 }
                 Ok(Self::Set {
@@ -161,16 +172,50 @@ pub fn encode_read(document: SystemConfigFile, out: &mut [u8]) -> Result<usize, 
     Ok(HEADER_LEN)
 }
 
+/// One setting a change sets.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct Setting<'a> {
+    /// Its name, as its document's registry spells it.
+    pub name: &'a str,
+    /// The value it is set to; empty clears a setting with no default.
+    pub value: &'a str,
+    /// The value the document must hold for it before the change, as its
+    /// registry spells it, where the change was made against one.
+    pub expected: Option<&'a str>,
+}
+
+impl<'a> Setting<'a> {
+    /// `name` set to `value`, whatever the document holds for it now.
+    #[must_use]
+    pub const fn new(name: &'a str, value: &'a str) -> Self {
+        Self {
+            name,
+            value,
+            expected: None,
+        }
+    }
+
+    /// This setting, made only while the document holds `held` for it.
+    #[must_use]
+    pub const fn expecting(self, held: &'a str) -> Self {
+        Self {
+            expected: Some(held),
+            ..self
+        }
+    }
+}
+
 /// The length [`encode_set`] writes for `settings`, so a caller sizes its
 /// buffer to the change rather than to [`SETTINGS_REQUEST_MAX`]. Saturates
 /// rather than wrapping, so an oversized change is still refused by the
 /// encoder.
 #[must_use]
-pub fn set_request_len(settings: &[(&str, &str)]) -> usize {
-    settings.iter().fold(HEADER_LEN, |len, (name, value)| {
+pub fn set_request_len(settings: &[Setting<'_>]) -> usize {
+    settings.iter().fold(HEADER_LEN, |len, setting| {
         len.saturating_add(SETTING_HEADER_LEN)
-            .saturating_add(name.len())
-            .saturating_add(value.len())
+            .saturating_add(setting.name.len())
+            .saturating_add(setting.value.len())
+            .saturating_add(setting.expected.map_or(0, str::len))
     })
 }
 
@@ -180,12 +225,13 @@ pub fn set_request_len(settings: &[(&str, &str)]) -> usize {
 /// # Errors
 ///
 /// [`Errno::LengthOutOfRange`] for no settings, more than [`MAX_SETTINGS`],
-/// a name past [`NAME_MAX`], or values past [`DOCUMENT_MAX`];
-/// [`Errno::OutOfRange`] for an empty name or text carrying a control
-/// character; [`Errno::BufferTooSmall`] if `out` cannot hold the frame.
+/// a name past [`NAME_MAX`], or values or expected values past
+/// [`DOCUMENT_MAX`]; [`Errno::OutOfRange`] for an empty name or text carrying
+/// a control character; [`Errno::BufferTooSmall`] if `out` cannot hold the
+/// frame.
 pub fn encode_set(
     document: SystemConfigFile,
-    settings: &[(&str, &str)],
+    settings: &[Setting<'_>],
     out: &mut [u8],
 ) -> Result<usize, Errno> {
     if settings.is_empty() || settings.len() > MAX_SETTINGS {
@@ -194,21 +240,33 @@ pub fn encode_set(
     let count = u16::try_from(settings.len()).map_err(|_| Errno::LengthOutOfRange)?;
     put_header(out, op::SET, document, count)?;
     let mut at = HEADER_LEN;
-    let mut values = 0;
-    for (name, value) in settings {
-        let name_len = check_name(name)?;
-        let value_len = check_value(value)?;
-        values += value.len();
-        if values > DOCUMENT_MAX {
+    let (mut values, mut expectations) = (0, 0);
+    for setting in settings {
+        let name_len = check_name(setting.name)?;
+        let value_len = check_value(setting.value)?;
+        let expected = setting.expected.unwrap_or_default();
+        let expected_len = check_value(expected)?;
+        values += setting.value.len();
+        expectations += expected.len();
+        if values > DOCUMENT_MAX || expectations > DOCUMENT_MAX {
             return Err(Errno::LengthOutOfRange);
         }
-        let end = at + SETTING_HEADER_LEN + name.len() + value.len();
+        let end =
+            at + SETTING_HEADER_LEN + setting.name.len() + setting.value.len() + expected.len();
         let frame = out.get_mut(at..end).ok_or(Errno::BufferTooSmall)?;
         frame[0] = name_len;
-        put_u16(frame, 1, value_len);
-        let (name_out, value_out) = frame[SETTING_HEADER_LEN..].split_at_mut(name.len());
-        name_out.copy_from_slice(name.as_bytes());
-        value_out.copy_from_slice(value.as_bytes());
+        frame[1] = if setting.expected.is_some() {
+            EXPECTS
+        } else {
+            0
+        };
+        put_u16(frame, 2, value_len);
+        put_u16(frame, 4, expected_len);
+        let (name_out, rest) = frame[SETTING_HEADER_LEN..].split_at_mut(setting.name.len());
+        let (value_out, expected_out) = rest.split_at_mut(setting.value.len());
+        name_out.copy_from_slice(setting.name.as_bytes());
+        value_out.copy_from_slice(setting.value.as_bytes());
+        expected_out.copy_from_slice(expected.as_bytes());
         at = end;
     }
     Ok(at)
@@ -288,7 +346,7 @@ pub struct Settings<'a> {
 }
 
 impl<'a> Settings<'a> {
-    /// Each `(name, value)`, in the order written.
+    /// Each setting, in the order written.
     #[must_use]
     pub const fn iter(&self) -> SettingsIter<'a> {
         SettingsIter {
@@ -299,7 +357,7 @@ impl<'a> Settings<'a> {
 }
 
 impl<'a> IntoIterator for Settings<'a> {
-    type Item = (&'a str, &'a str);
+    type Item = Setting<'a>;
     type IntoIter = SettingsIter<'a>;
 
     fn into_iter(self) -> SettingsIter<'a> {
@@ -308,7 +366,7 @@ impl<'a> IntoIterator for Settings<'a> {
 }
 
 impl<'a> IntoIterator for &Settings<'a> {
-    type Item = (&'a str, &'a str);
+    type Item = Setting<'a>;
     type IntoIter = SettingsIter<'a>;
 
     fn into_iter(self) -> SettingsIter<'a> {
@@ -324,7 +382,7 @@ pub struct SettingsIter<'a> {
 }
 
 impl<'a> Iterator for SettingsIter<'a> {
-    type Item = (&'a str, &'a str);
+    type Item = Setting<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.left == 0 {
@@ -375,21 +433,38 @@ fn has_control(text: &str) -> bool {
 }
 
 /// The setting at the front of `bytes`, and how many bytes it takes.
-fn setting_at(bytes: &[u8]) -> Result<((&str, &str), usize), Errno> {
+fn setting_at(bytes: &[u8]) -> Result<(Setting<'_>, usize), Errno> {
     let head = bytes
         .get(..SETTING_HEADER_LEN)
         .ok_or(Errno::BufferTooSmall)?;
     let name_len = usize::from(head[0]);
-    let end = SETTING_HEADER_LEN + name_len + usize::from(read_u16(head, 1));
+    let flags = head[1];
+    let value_len = usize::from(read_u16(head, 2));
+    let expected_len = usize::from(read_u16(head, 4));
+    let expects = flags == EXPECTS;
+    if flags & !EXPECTS != 0 || (!expects && expected_len != 0) {
+        return Err(Errno::OutOfRange);
+    }
+    let end = SETTING_HEADER_LEN + name_len + value_len + expected_len;
     let body = bytes
         .get(SETTING_HEADER_LEN..end)
         .ok_or(Errno::BufferTooSmall)?;
-    let (name, value) = body.split_at(name_len);
-    let name = core::str::from_utf8(name).map_err(|_| Errno::OutOfRange)?;
-    let value = core::str::from_utf8(value).map_err(|_| Errno::OutOfRange)?;
+    let (name, rest) = body.split_at(name_len);
+    let (value, expected) = rest.split_at(value_len);
+    let text = |bytes| core::str::from_utf8(bytes).map_err(|_| Errno::OutOfRange);
+    let (name, value, expected) = (text(name)?, text(value)?, text(expected)?);
     check_name(name).map_err(|_| Errno::OutOfRange)?;
     check_value(value).map_err(|_| Errno::OutOfRange)?;
-    Ok(((name, value), end))
+    check_value(expected).map_err(|_| Errno::OutOfRange)?;
+    let setting = Setting::new(name, value);
+    Ok((
+        if expects {
+            setting.expecting(expected)
+        } else {
+            setting
+        },
+        end,
+    ))
 }
 
 #[cfg(test)]

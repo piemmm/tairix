@@ -147,6 +147,15 @@ fn picked_name(client: &mut Client, window: u64) -> Result<String, Errno> {
     })
 }
 
+/// The path `window`'s folder-path pick chose, asked for and landed.
+fn picked_path(client: &mut Client, window: u64) -> Result<String, Errno> {
+    client.ask_picked_path(window)?;
+    land(client, |answer| match answer {
+        Answer::PickedPath { path, .. } => Ok(path),
+        other => Err(other),
+    })
+}
+
 /// The next file `window`'s folder pick delegated, asked for and landed.
 fn picked_file(client: &mut Client, window: u64) -> Result<crate::client::Picked, Errno> {
     client.ask_picked_files(window)?;
@@ -5674,12 +5683,11 @@ fn a_frame_is_drawn_only_once_the_previous_present_is_answered() {
         })
         .expect("presented")
     };
-    assert!(
+    let first = present(&mut client, &mut ring);
+    assert!(first.is_some(), "drawn with nothing in flight");
+    assert_eq!(
         present(&mut client, &mut ring),
-        "drawn with nothing in flight"
-    );
-    assert!(
-        !present(&mut client, &mut ring),
+        None,
         "nothing is drawn while both frames are the session's"
     );
     loopback.borrow_mut().serve_posted();
@@ -5687,11 +5695,12 @@ fn a_frame_is_drawn_only_once_the_previous_present_is_answered() {
         matches!(landed(&mut client), Some(Answer::FrameReturned { window_id }) if window_id == window),
         "the deferred paint is owed its frame back"
     );
-    assert!(present(&mut client, &mut ring), "and goes then");
+    let second = present(&mut client, &mut ring);
+    assert!(second > first, "and goes then, under a later serial");
     loopback.borrow_mut().serve_posted();
     client.reap_posted();
     ring.reset(&SURFACE, None);
-    assert!(present(&mut client, &mut ring));
+    assert!(present(&mut client, &mut ring).is_some());
     assert_eq!(
         drawn,
         [0, 1, 0],
@@ -7747,6 +7756,77 @@ fn a_subtree_pick_concludes_with_the_folder_handed_over_and_its_name() {
             .map(|(_, event)| WindowEvent::from_bytes(event)),
         Some(Ok(WindowEvent::PickCancelled { window_id: window }))
     );
+}
+
+#[test]
+fn a_folder_path_pick_concludes_with_a_path_taken_once_and_nothing_handed_over() {
+    let loopback = Loopback::with_regions(&[(7, FRAME_LEN)]);
+    let mut client = connected(&loopback);
+    let window = create_id(&mut client, 7, EVENTS_A, 1, "a").expect("a");
+    let mut sink = QueueSink::default();
+    let conclude_path = |sink: &mut QueueSink, path: &str| {
+        loopback
+            .borrow_mut()
+            .server
+            .conclude_path_pick(sink, window, path)
+    };
+
+    assert_eq!(
+        conclude_path(&mut sink, "/Users/ada/Home"),
+        Err(Errno::OutOfRange),
+        "nothing owed"
+    );
+    client
+        .pick_file(window, PickPurpose::FolderPath)
+        .expect("pick accepted");
+    assert_eq!(
+        loopback.borrow().host.picks,
+        alloc::vec![(window, PickPurpose::FolderPath)]
+    );
+    assert_eq!(
+        conclude(&loopback, &mut sink, window, Some((12, "Home", true))),
+        Err(Errno::OutOfRange),
+        "a folder named is handed over by no delegation"
+    );
+    assert_eq!(
+        conclude_path(&mut sink, "Users/ada"),
+        Err(Errno::OutOfRange),
+        "only an absolute path"
+    );
+    let past = alloc::format!("/{}", "a".repeat(tairix_abi::FS_PATH_MAX));
+    assert_eq!(
+        conclude_path(&mut sink, &past),
+        Err(Errno::LengthOutOfRange)
+    );
+    conclude_path(&mut sink, "/Users/ada/Home/Public").expect("concluded");
+    assert_eq!(
+        sink.delivered
+            .back()
+            .map(|(endpoint, event)| (*endpoint, WindowEvent::from_bytes(event))),
+        Some((EVENTS_A, Ok(WindowEvent::PathPicked { window_id: window })))
+    );
+    assert_eq!(
+        conclude_path(&mut sink, "/Users/ada"),
+        Err(Errno::OutOfRange),
+        "exactly one conclusion"
+    );
+    assert_eq!(
+        picked_path(&mut client, window),
+        Ok(String::from("/Users/ada/Home/Public"))
+    );
+    assert_eq!(picked_path(&mut client, window), Err(Errno::NotFound));
+
+    client
+        .pick_file(window, PickPurpose::FolderPath)
+        .expect("asked again");
+    conclude(&loopback, &mut sink, window, None).expect("cancelled");
+    assert_eq!(
+        sink.delivered
+            .back()
+            .map(|(_, event)| WindowEvent::from_bytes(event)),
+        Some(Ok(WindowEvent::PickCancelled { window_id: window }))
+    );
+    assert_eq!(picked_path(&mut client, window), Err(Errno::NotFound));
 }
 
 /// An application's documents folder is asked for by its window's owner,

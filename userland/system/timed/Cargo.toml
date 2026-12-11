@@ -79,5 +79,9 @@ tairix-resolver = { path = "../../../lib/resolver", version = "=0.0.0", optional
     "program",
 ] }
 
+[dev-dependencies]
+# The seeded generator the reactor's randomised wakes are drawn from.
+tairix-fuzzseed = { path = "../../../tests/fuzzseed", version = "=0.0.0" }
+
 [build-dependencies]
 tairix-buildcfg = { path = "../../../lib/buildcfg", version = "=0.0.0", features = ["std"] }

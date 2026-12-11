@@ -127,7 +127,7 @@ first release (mutable now — `abi-v1` is not frozen). The generated C view
 follows (`cargo xtask c-header`).
 
 - Reserved id `FONT_ENDPOINT` (ASCII-hex-spelled, per the existing
-  convention; register with `crate::ipc::is_reserved_endpoint`).
+  convention; owned by the font service's account in `crate::ipc::reserved_owner`).
 - Requests: `Glyphs { family, scalars, pixel_height, weight }`, `Metrics {
   family, pixel_height, weight }` returning the line metrics the client lays
   text out with, and `Families` listing the installed selectable families.
@@ -337,7 +337,7 @@ thin `lib/font` client over `FONT_ENDPOINT`.
 Load-bearing facts a future reader needs:
 
 - **Protocol** (`lib/abi/src/font_ipc.rs`, `FONT_ENDPOINT = 0x464E_5400`,
-  registered in `is_reserved_endpoint` as a privileged bind). A fixed 164-byte
+  owned by the font service's account in `reserved_owner`, a privileged bind). A fixed 164-byte
   `FontRequest` — `Glyphs { family, scalars: GlyphRun, pixel_height, weight }`
   / `Metrics { family, pixel_height, weight }` / `Families`, the family a
   validated `FamilyKey` and the scalars `char`s so a stray byte or a surrogate

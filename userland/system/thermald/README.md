@@ -40,9 +40,9 @@ fault its policy meets and otherwise sleeps.
 ## Waking
 
 Its wait set: the status endpoint, the settings service's `Configuration`
-notice, on which `system.conf` is read again through the ungated
-`SYSTEM_CONFIG` query (so it holds no filesystem access), and the hardware
-tree's generation. Its deadline is an automatic fan's next sample, or a call the
+notice, on which `system.conf` is read again from the kernel on a worker of
+its own (so it holds no filesystem access and the fan's sample never waits on
+storage), that worker's answers, and the hardware tree's generation. Its deadline is an automatic fan's next sample, or a call the
 header left unanswered asked again; off, always on, or with no line to
 switch, and owing the header no answer, the service arms none. A call to a
 driver parks on a second set, observing only its reply, for at most a

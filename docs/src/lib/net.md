@@ -314,6 +314,13 @@ deterministic and replayable and never generates randomness itself.
 `next_deadline` is a folded one-shot, so a bound interface with a permanent
 lease costs no timer wakeups.
 
+There is no DHCP server in the system, but tests and the QEMU verticals'
+host-side peer play one, and all of them do it through one `dhcp::server`
+behind the `test-support` feature: `write_reply` encodes an OFFER, ACK or
+NAK with the client codec's own option writer, `broadcast` frames it from
+the server's port to the limited broadcast address, and `option_value` reads
+a client's options through the same walk the client reads a reply with.
+
 `Stack` drives this client when an interface is configured for DHCPv4
 (`Stack::enable_dhcp`, selected by the `<iface>.ipv4.method = dhcp` key,
 `plans/DHCP.md` D2): it polls the client from `Stack::advance`, folds the
@@ -622,9 +629,9 @@ the longest lifetime a responder gives one, so a peer cannot plant a record
 for decades.
 
 `MdnsEngine` is the responder and querier. A unique name is probed for
-three times 250 ms apart before it is announced (RFC 6762 §8.1), and a
-simultaneous probe is settled by the RFC 6762 §8.2 comparison rather than a
-race. A response from a port other than 5353 is never an answer (RFC 6762
+three times 250 ms apart and claimed only once a further quarter second has
+passed with no objection (RFC 6762 §8.1), and a simultaneous probe is
+settled by the RFC 6762 §8.2 comparison rather than a race. A response from a port other than 5353 is never an answer (RFC 6762
 §11) and changes nothing. One claiming a name this host has established
 sends that name back to probing rather than renaming it, since the claim
 may be a stale record a probe would expose (RFC 6762 §9); a name its probe
@@ -636,6 +643,21 @@ end, so a peer that keeps claiming whatever name we move to would otherwise
 walk a host through the integers forever. After `MAX_RENAMES` the
 publication fails closed to *not published* and says so. A name being
 withdrawn is not fought for.
+
+Those edges — established, renamed, given up — reach the caller through
+`take_event` and are never lost however long it waits: they coalesce per
+publication rather than queue, so a name renamed twice is told once with
+`name_of` saying where it is now, and an establishment a conflict undid
+before it was taken is not told. A publication given up is held against
+`MAX_PUBLISHED` until the caller takes it, which bounds the untaken edges
+by the same figure as the records. `update` replaces a publication's
+records under the name it holds (RFC 6762 §8.4): a claimed name is not
+probed again but announced afresh, a unique publication's cache-flush bit
+retiring its old data and a shared one's old records sent their goodbyes
+first. And a peer asserting one of our records with under half the lifetime
+we give it — a mistaken goodbye above all — has ours sent to the group again
+(RFC 6762 §6.6), after the shared-answer jitter where the record is shared,
+so neighbours do not drop a record this host still holds.
 
 Answering a query is bounded three ways. A record is multicast at most once
 per second (RFC 6762 §6), so a flood of identical questions produces one

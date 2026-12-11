@@ -1459,6 +1459,7 @@ fn an_interface_address_is_spelled_the_one_way_every_surface_spells_it() {
             slot[..4].copy_from_slice(&[192, 168, 1, 10]);
             slot
         },
+        temporary: false,
     };
     addrs[1] = NetIfAddr {
         family: NetAddrFamily::V6,
@@ -1470,14 +1471,17 @@ fn an_interface_address_is_spelled_the_one_way_every_surface_spells_it() {
             slot[15] = 1;
             slot
         },
+        temporary: false,
     };
     let sample = Sample {
         net_facts: Some(alloc::vec![iface("eth0")]),
         net_state: Some(alloc::vec![NetInterfaceStateRecord {
             name: if_name(b"eth0"),
+            kind: tairix_abi::net_ipc::NetIfKind::Ethernet,
             link_up: true,
             addr_count: 2,
             addrs,
+            discovery: tairix_abi::net_ipc::DiscoveryPosture::Browse,
         }]),
         ..permitted()
     };

@@ -120,7 +120,13 @@ pub fn parse<'a>(args: &'a [&'a str]) -> Result<Command<'a>, SmbtreeError> {
     };
     let mut signs_in = false;
     for arg in Scan::new(OPTIONS, args, Order::Permute) {
-        let arg = arg.map_err(SmbtreeError::Option)?;
+        let arg = arg.map_err(|refusal| {
+            if tairix_netshare::credentials::echoes_password(&refusal) {
+                SmbtreeError::PasswordGiven
+            } else {
+                SmbtreeError::Option(refusal)
+            }
+        })?;
         let value = |value: Option<&'a str>| match value {
             Some(value) if !value.is_empty() => Ok(value),
             _ => Err(SmbtreeError::Usage),
@@ -337,5 +343,11 @@ mod tests {
         assert_eq!(parse(&["-h", "office"]), Ok(Command::Help));
         assert_eq!(parse(&["-?"]), Ok(Command::Help));
         assert!(matches!(parse(&["-x"]), Err(SmbtreeError::Option(_))));
+        // One it does not know whose argument holds a password is refused as
+        // the password, never echoed.
+        assert_eq!(
+            parse(&["--usr=ada%pw", "office"]),
+            Err(SmbtreeError::PasswordGiven)
+        );
     }
 }

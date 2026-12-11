@@ -29,7 +29,9 @@ use tairix_abi::sysinfo::{
     VolumeIoStatsRecord, VolumeRemovalRecord,
 };
 use tairix_abi::time::Duration64;
-use tairix_abi::{CapabilityQuery, Errno, LimitKind, Origin, ProcId};
+use tairix_abi::{
+    CapabilityQuery, Errno, LimitKind, Origin, ProcId, ServiceClass, ServiceStanding,
+};
 
 /// The authenticated principal on whose behalf a request is served.
 ///
@@ -151,6 +153,17 @@ pub trait SysinfoSource {
     /// keys, which [`crate::root_platform`] reads from a tree. Answered to any
     /// caller; the tree itself stays behind its gate.
     fn platform_compatible(&self, caller: &Caller) -> Result<PlatformCompatible, Errno>;
+
+    /// Return the standing of the system service `name`, as the service
+    /// manager answers it, or [`Errno::NotFound`] for one it does not know.
+    /// Answered to any caller: on a running system the source asks the
+    /// manager's introspection endpoint, which only this service may reach.
+    fn service_standing(&self, caller: &Caller, name: &str) -> Result<ServiceStanding, Errno>;
+
+    /// Return the services of the class `class` with their standings, as the
+    /// service manager answers for them; answered to any caller, as
+    /// [`service_standing`](Self::service_standing) is.
+    fn service_class(&self, caller: &Caller, class: &str) -> Result<ServiceClass, Errno>;
 
     /// Return the machine identity (machine ID, OS version, hostname).
     fn system_identity(&self, caller: &Caller) -> Result<SystemIdentity, Errno>;
@@ -275,17 +288,6 @@ pub trait SysinfoSource {
     /// `KernelMemoryStats::total_bytes`; a source must thread both from
     /// one reading so the two can never disagree.
     fn memory_total(&self, caller: &Caller) -> Result<MemoryTotal, Errno>;
-
-    /// Return the boot-time system-configuration document as its own bytes,
-    /// read fresh, or an empty vector where no store exists.
-    ///
-    /// Ungated, like the mount table and the account directory: the
-    /// document is the machine's public configuration, world-readable by
-    /// its own inode policy, and it carries no credential. The broker
-    /// serves the **text**, never a parse of it — the store's grammar has
-    /// one definition in `lib/sysconfig`, and a client reads it through
-    /// that engine.
-    fn system_config(&self, caller: &Caller) -> Result<Vec<u8>, Errno>;
 
     /// Return the kernel's own per-cache ledger rows: one
     /// [`CacheLedgerRecord`] per cache the kernel measures directly, in the

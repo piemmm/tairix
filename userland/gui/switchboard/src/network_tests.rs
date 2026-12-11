@@ -15,9 +15,11 @@ fn name(text: &str) -> [u8; IF_NAME_LEN] {
 fn state(text: &str, link_up: bool) -> NetInterfaceStateRecord {
     NetInterfaceStateRecord {
         name: name(text),
+        kind: tairix_abi::net_ipc::NetIfKind::Ethernet,
         link_up,
         addr_count: 0,
         addrs: [NetInterfaceStateRecord::EMPTY_ADDR; NET_IF_MAX_ADDRS],
+        discovery: tairix_abi::net_ipc::DiscoveryPosture::Browse,
     }
 }
 
@@ -34,4 +36,17 @@ fn the_report_names_each_interface_in_the_stacks_order() {
     assert!(made.is_measured());
     let named: Vec<_> = made.interfaces().map(|i| i.name).collect();
     assert_eq!(named, [name("bond0"), name("eth0")]);
+}
+
+#[test]
+fn the_loopback_interface_never_makes_the_machine_connected() {
+    let lo = NetInterfaceStateRecord {
+        kind: tairix_abi::net_ipc::NetIfKind::Loopback,
+        ..state("lo", true)
+    };
+    let states = [lo, state("eth0", false)];
+    let made = report(Some(&states));
+    let named: Vec<_> = made.interfaces().map(|i| i.name).collect();
+    assert_eq!(named, [name("eth0")]);
+    assert_eq!(made.omitted(), 0);
 }

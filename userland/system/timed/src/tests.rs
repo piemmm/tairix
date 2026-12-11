@@ -151,7 +151,7 @@ fn record_in(store: &FakeStore) -> SyncRecord {
         network: false,
     };
     Reactor::new(watching)
-        .take_record(store.read())
+        .take_record(store.read(), 0)
         .unwrap_or(SyncRecord::EMPTY)
 }
 
@@ -338,7 +338,7 @@ fn service_with_rtc(
     rtc: FakeRtc,
 ) -> TestService {
     let record = record_in(&store);
-    unstarted(clock, store, sink, rtc).start(record, Some(network_time(transport, selection)))
+    unstarted(clock, store, sink, rtc).start(Some(record), Some(network_time(transport, selection)))
 }
 
 /// A service that has read its clock chip and decided nothing else yet.
@@ -375,7 +375,7 @@ fn network_time(
 
 /// A service whose network time is switched off.
 fn service_off(clock: FakeClock, sink: RecordingSink, rtc: FakeRtc) -> TestService {
-    unstarted(clock, FakeStore::default(), sink, rtc).start(SyncRecord::EMPTY, None)
+    unstarted(clock, FakeStore::default(), sink, rtc).start(None, None)
 }
 
 /// Seconds from the NTP epoch (1900) to the Unix epoch (1970).
@@ -1271,6 +1271,55 @@ fn a_server_retired_this_boot_is_never_asked_by_a_later_half() {
     }
 }
 
+/// A retirement outlasts any run of rate limits: a network naming more
+/// rate-limiting servers than the service keeps standings for pushes out the
+/// limits, never the server that retired it.
+///
+/// Regression: the oldest standing went first whatever it was, so thirty-two
+/// rate limits after a retirement forgot it and the server was asked again.
+#[test]
+fn a_retirement_outlasts_a_run_of_rate_limits() {
+    let kiss = |nonce, code: &[u8; 4]| {
+        let mut kiss = reply(nonce, plausible());
+        kiss[1] = 0;
+        kiss[12..16].copy_from_slice(code);
+        kiss
+    };
+    let clock = FakeClock::unset();
+    let transport = FakeTransport::default();
+    let only = |name: &str| select_servers(&[String::from(name)], &[]);
+    let mut svc = service(
+        clock.clone(),
+        FakeStore::default(),
+        transport.clone(),
+        only("a.test"),
+        RecordingSink::default(),
+    );
+    let ask = |svc: &mut TestService, code: &[u8; 4]| {
+        let due = svc.next_deadline().expect("a query is scheduled");
+        *clock.monotonic.borrow_mut() = due;
+        let (nonce, at) = in_flight(svc);
+        assert_eq!(svc.on_datagram(at, &kiss(nonce, code)), Step::NoSample);
+    };
+    ask(&mut svc, b"DENY");
+    for at in 0..super::STANDINGS_KEPT {
+        let name = alloc::format!("s{at}.test");
+        svc.replace_network(Some(network_time(transport.clone(), only(&name))));
+        ask(&mut svc, b"RATE");
+    }
+    let both = select_servers(&[String::from("a.test"), String::from("z.test")], &[]);
+    svc.replace_network(Some(network_time(transport, both)));
+    let due = svc.next_deadline().expect("a query is scheduled");
+    *clock.monotonic.borrow_mut() = due;
+    let mut step = svc.poll(due, 9);
+    while step == Step::Idle {
+        let next = svc.next_deadline().expect("a retry is scheduled");
+        *clock.monotonic.borrow_mut() = next;
+        step = svc.poll(next, 9);
+    }
+    assert_eq!(step, Step::Queried(1), "a.test retired it this boot");
+}
+
 /// The correction is measured against the clock as it read when the reply
 /// arrived, not when the service came to it: a clock that was right then is
 /// neither reported wrong nor stepped.
@@ -1432,7 +1481,7 @@ fn the_clock_chip_is_read_before_anything_is_decided() {
         Some(WallTimeState::Firmware)
     );
     assert!(!sink.saw(events::SERVICE_READY), "nothing else decided yet");
-    let _ = svc.start(SyncRecord::EMPTY, None);
+    let _ = svc.start(None, None);
     assert!(sink.saw(events::SERVICE_READY));
 }
 
@@ -1580,6 +1629,42 @@ fn a_record_read_once_the_store_is_reachable_doubts_a_chip_that_went_back() {
     // Reachable twice changes nothing more.
     svc.store_reachable(record_in(&store), 6);
     assert_eq!(sink.count(events::CLOCK_DOUBTED), 1);
+}
+
+/// A sync made before the stored record is read writes nothing over it: the
+/// record a reply would have replaced is read and kept, the sync merged in.
+///
+/// Regression: a reply landing before the record was read wrote this boot's
+/// sync over a record never read, losing the last instant an earlier boot saw.
+#[test]
+fn a_sync_before_the_record_is_read_writes_nothing_over_it() {
+    let clock = FakeClock::unset();
+    let store = FakeStore::default();
+    let older = Time64::from_secs(plausible().secs() - 3_600);
+    *store.document.borrow_mut() = Some(SyncRecord::EMPTY.synced_at(older).to_bytes().to_vec());
+    let sink = RecordingSink::default();
+    let mut svc = unstarted(clock, store.clone(), sink.clone(), FakeRtc::no_reading()).start(
+        None,
+        Some(network_time(FakeTransport::default(), configured())),
+    );
+    let (nonce, at) = in_flight(&mut svc);
+    let Step::ClockSet(update) = svc.on_datagram(at, &reply(nonce, plausible())) else {
+        panic!("a well-formed reply sets the clock");
+    };
+    assert_eq!(
+        store
+            .document
+            .borrow()
+            .clone()
+            .map(|bytes| SyncRecord::from_bytes(&bytes)),
+        Some(SyncRecord::EMPTY.synced_at(older)),
+        "nothing written over a record not yet read"
+    );
+    assert!(!sink.saw(events::RECORD_NOT_WRITTEN));
+    svc.store_reachable(record_in(&store), 5);
+    let kept = SyncRecord::EMPTY.synced_at(older).synced_at(update.wall);
+    let written = store.document.borrow().clone().expect("a record");
+    assert_eq!(SyncRecord::from_bytes(&written), kept);
 }
 
 #[test]

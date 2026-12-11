@@ -28,10 +28,10 @@ use crate::Errno;
 
 /// Reserved well-known call-endpoint id of the network-stack service
 /// (`"NET1"` little-endian, the [`crate::display_ipc::DISPLAY_ENDPOINT`]
-/// convention). Binding it requires `CAP_IPC_BIND_PRIVILEGED`
-/// ([`crate::ipc::is_reserved_endpoint`]): a squatter claiming the
-/// rendezvous first would receive interface mutations and serve forged
-/// network state.
+/// convention). Only the network stack's account binds it, holding
+/// `CAP_IPC_BIND_PRIVILEGED` ([`crate::ipc::reserved_owner`]): a squatter
+/// claiming the rendezvous first would receive interface mutations and serve
+/// forged network state.
 pub const NETSTACK_ENDPOINT: u64 = 0x4E45_5431;
 
 /// Magic number identifying a netstack request (`"NST1"`
@@ -121,6 +121,15 @@ pub fn is_unicast(address: core::net::IpAddr) -> bool {
         core::net::IpAddr::V4(a) => !(a.is_unspecified() || a.is_multicast() || a.is_broadcast()),
         core::net::IpAddr::V6(a) => !(a.is_unspecified() || a.is_multicast()),
     }
+}
+
+/// Whether `address` names a host only on one link, so a spelling of it
+/// carries the link it is on, `fe80::1%eth0`: an IPv6 link-local unicast
+/// address (RFC 4291 §2.5.6). Every other address reaches its host through
+/// the routing table, link or no link.
+#[must_use]
+pub fn names_a_link(address: core::net::IpAddr) -> bool {
+    matches!(address, core::net::IpAddr::V6(v6) if v6.is_unicast_link_local())
 }
 
 /// The network `addr` is on under a `prefix`-bit prefix: `addr` with every
@@ -529,6 +538,17 @@ pub enum NetstackRequest {
         /// Most records to return (`1..=NETSTACK_LIST_LIMIT_MAX`).
         limit: u16,
     },
+    /// The same pages for the discovery service alone, which reads each
+    /// interface's discovery posture and the addresses an announcement of
+    /// this host may carry. Gated on the caller being that service rather
+    /// than on the broker's capability, which would show it every
+    /// introspection the broker serves.
+    DiscoveryInterfaces {
+        /// First interface index to report.
+        offset: u32,
+        /// Most records to return (`1..=NETSTACK_LIST_LIMIT_MAX`).
+        limit: u16,
+    },
     /// Page the whole system's live per-interface throughput rates over a
     /// caller-requested window (sysinfo broker). Each record reports the
     /// rates averaged over the window that *actually* elapsed, which may be
@@ -702,6 +722,8 @@ const OP_TIME_SERVERS: u16 = 14;
 const OP_NEIGHBORS: u16 = 15;
 /// Wire operation discriminant of [`NetstackRequest::Routes`].
 const OP_ROUTES: u16 = 16;
+/// Wire operation discriminant of [`NetstackRequest::DiscoveryInterfaces`].
+const OP_DISCOVERY_IFACES: u16 = 17;
 
 impl NetstackRequest {
     /// Encoded size on the wire: magic (4), version (2), op (2), and a
@@ -755,6 +777,9 @@ impl NetstackRequest {
             }
             Self::InterfaceState { offset, limit } => {
                 put_paged(&mut out, OP_IF_STATE, offset, limit);
+            }
+            Self::DiscoveryInterfaces { offset, limit } => {
+                put_paged(&mut out, OP_DISCOVERY_IFACES, offset, limit);
             }
             Self::InterfaceRates {
                 offset,
@@ -881,13 +906,14 @@ impl NetstackRequest {
                     next_hop,
                 })
             }
-            OP_IF_FACTS | OP_IF_STATE | OP_IF_COUNTERS | OP_SOCKETS | OP_BOND_MEMBERS
-            | OP_NEIGHBORS | OP_ROUTES => {
+            OP_IF_FACTS | OP_IF_STATE | OP_DISCOVERY_IFACES | OP_IF_COUNTERS | OP_SOCKETS
+            | OP_BOND_MEMBERS | OP_NEIGHBORS | OP_ROUTES => {
                 reserved_zero(bytes, 14)?;
                 let (offset, limit) = paged_offset_limit(bytes)?;
                 Ok(match op {
                     OP_IF_FACTS => Self::InterfaceFacts { offset, limit },
                     OP_IF_STATE => Self::InterfaceState { offset, limit },
+                    OP_DISCOVERY_IFACES => Self::DiscoveryInterfaces { offset, limit },
                     OP_IF_COUNTERS => Self::InterfaceCounters { offset, limit },
                     OP_SOCKETS => Self::Sockets { offset, limit },
                     OP_BOND_MEMBERS => Self::BondMembers { offset, limit },
@@ -1179,6 +1205,9 @@ pub struct NetInterfaceConfigMsg {
     /// (`<iface>.dns.servers`), empty when none are set. They join the
     /// interface's DHCP-learned servers in the host's active resolver set.
     pub dns: NetDnsServers,
+    /// What link-local service discovery may do on it
+    /// (`<iface>.discovery.mode`).
+    pub discovery: DiscoveryPosture,
 }
 
 impl NetInterfaceConfigMsg {
@@ -1206,8 +1235,9 @@ impl NetInterfaceConfigMsg {
     /// (1), reserved (1), alias (16), mac (6), ipv4 {method (1), prefix
     /// (1), addr (4), `gw_present` (1), gw (4)}, ipv6 {method (1), prefix
     /// (1), addr (16), `gw_present` (1), gw (16)}, mtu (2), `node_present`
-    /// (1, byte 78), reserved (1, byte 79), `match_node` (8, bytes 80..88),
-    /// and the DNS-server list ([`NetDnsServers::WIRE_LEN`], bytes 88..).
+    /// (1, byte 78), the discovery posture (1, byte 79), `match_node` (8,
+    /// bytes 80..88), and the DNS-server list ([`NetDnsServers::WIRE_LEN`],
+    /// bytes 88..).
     pub const WIRE_LEN: usize = 88 + NetDnsServers::WIRE_LEN;
 
     /// Encode `self` little-endian.
@@ -1261,6 +1291,7 @@ impl NetInterfaceConfigMsg {
             out[78] = 1;
             put_u64(&mut out, 80, node);
         }
+        out[79] = self.discovery.as_u8();
         out[88..88 + NetDnsServers::WIRE_LEN].copy_from_slice(&self.dns.to_le_bytes());
         out
     }
@@ -1274,8 +1305,8 @@ impl NetInterfaceConfigMsg {
     ///   `0`/`1`, a set field behind a clear present-flag, or a dirty
     ///   reserved tail.
     /// * [`Errno::AbiVersionUnsupported`] — not `net-iface-config-v1`.
-    /// * [`Errno::OutOfRange`] — an unknown method, an out-of-range or
-    ///   zero static prefix, or an invalid alias.
+    /// * [`Errno::OutOfRange`] — an unknown method or discovery posture, an
+    ///   out-of-range or zero static prefix, or an invalid alias.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Errno> {
         if bytes.len() < Self::WIRE_LEN {
             return Err(Errno::BufferTooSmall);
@@ -1286,12 +1317,13 @@ impl NetInterfaceConfigMsg {
         if read_u16(bytes, 4) != NET_INTERFACE_CONFIG_VERSION_V1 {
             return Err(Errno::AbiVersionUnsupported);
         }
-        // Reserved bytes: the mac-present padding (7) and the node-present
-        // padding (79) must be zero. The DNS-server list occupies bytes
-        // 88.. and is decoded (and validated for its own filler) below.
-        if bytes[7] != 0 || bytes[79] != 0 {
+        // The mac-present padding (7) is reserved. The DNS-server list
+        // occupies bytes 88.. and is decoded (and validated for its own
+        // filler) below.
+        if bytes[7] != 0 {
             return Err(Errno::BadMagic);
         }
+        let discovery = DiscoveryPosture::from_u8(bytes[79])?;
         let match_node = match bytes[78] {
             0 => {
                 if bytes[80..88].iter().any(|&b| b != 0) {
@@ -1331,6 +1363,7 @@ impl NetInterfaceConfigMsg {
             ipv6,
             mtu,
             dns,
+            discovery,
         })
     }
 
@@ -1882,6 +1915,45 @@ impl NetInterfaceFactsRecord {
     }
 }
 
+/// What link-local service discovery may do on an interface
+/// (`plans/ZEROCONF.md` §7).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[repr(u8)]
+pub enum DiscoveryPosture {
+    /// Nothing: the discovery groups are not joined, so no discovery traffic
+    /// is sent or received there.
+    Off = 1,
+    /// Consume the segment and announce nothing: the posture of a network
+    /// nobody has classified.
+    #[default]
+    Browse = 2,
+    /// Browse, and announce this computer by its own name and the services it
+    /// offers.
+    Publish = 3,
+}
+
+impl DiscoveryPosture {
+    /// The wire value.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// The posture a wire value names.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::OutOfRange`] for any other value.
+    pub const fn from_u8(value: u8) -> Result<Self, Errno> {
+        match value {
+            1 => Ok(Self::Off),
+            2 => Ok(Self::Browse),
+            3 => Ok(Self::Publish),
+            _ => Err(Errno::OutOfRange),
+        }
+    }
+}
+
 /// Address assignment state carried in a state record.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -1927,22 +1999,31 @@ pub struct NetIfAddr {
     pub state: NetAddrState,
     /// The address; V4 uses the first four bytes.
     pub addr: [u8; 16],
+    /// An RFC 8981 temporary address: one the host rotates so its traffic
+    /// carries no lasting identifier.
+    pub temporary: bool,
 }
 
+/// [`NetIfAddr`] flag bit: a temporary address.
+const ADDR_TEMPORARY: u8 = 0x01;
+
 impl NetIfAddr {
-    /// Encoded size: family (1), prefix (1), state (1), reserved (1),
-    /// address (16).
+    /// Encoded size: family (1), prefix (1), state (1), flags (1), address
+    /// (16).
     pub const WIRE_LEN: usize = 20;
 
     fn write(&self, out: &mut [u8]) {
         out[0] = self.family.as_u8();
         out[1] = self.prefix;
         out[2] = self.state.as_u8();
+        if self.temporary {
+            out[3] = ADDR_TEMPORARY;
+        }
         out[4..20].copy_from_slice(&self.addr);
     }
 
     fn read(bytes: &[u8]) -> Result<Self, Errno> {
-        if bytes[3] != 0 {
+        if bytes[3] & !ADDR_TEMPORARY != 0 {
             return Err(Errno::BadMagic);
         }
         let family = NetAddrFamily::from_u8(bytes[0])?;
@@ -1953,7 +2034,9 @@ impl NetIfAddr {
         let state = NetAddrState::from_u8(bytes[2])?;
         let mut addr = [0u8; 16];
         addr.copy_from_slice(&bytes[4..20]);
-        if family == NetAddrFamily::V4 && addr[4..].iter().any(|&b| b != 0) {
+        let temporary = bytes[3] & ADDR_TEMPORARY != 0;
+        // Temporary addresses are IPv6's alone (RFC 8981).
+        if family == NetAddrFamily::V4 && (temporary || addr[4..].iter().any(|&b| b != 0)) {
             return Err(Errno::BadMagic);
         }
         Ok(Self {
@@ -1961,6 +2044,7 @@ impl NetIfAddr {
             prefix,
             state,
             addr,
+            temporary,
         })
     }
 }
@@ -1976,17 +2060,22 @@ pub const NET_IF_MAX_ADDRS: usize = 8;
 pub struct NetInterfaceStateRecord {
     /// The interface's admin-chosen alias, NUL-padded.
     pub name: [u8; IF_NAME_LEN],
+    /// What the interface is: a reader deciding whether the machine reaches
+    /// a network passes over the loopback interface, which is always up.
+    pub kind: NetIfKind,
     /// Whether the link carries frames.
     pub link_up: bool,
     /// How many entries of `addrs` are significant.
     pub addr_count: u8,
     /// The bound addresses; entries past `addr_count` must be zero.
     pub addrs: [NetIfAddr; NET_IF_MAX_ADDRS],
+    /// What link-local service discovery may do on it.
+    pub discovery: DiscoveryPosture,
 }
 
 impl NetInterfaceStateRecord {
-    /// Encoded size: name (16), link (1), count (1), reserved (2),
-    /// addresses (8 × 20).
+    /// Encoded size: name (16), link (1), count (1), kind (1), discovery
+    /// posture (1), addresses (8 × 20).
     pub const WIRE_LEN: usize = 20 + NET_IF_MAX_ADDRS * NetIfAddr::WIRE_LEN;
 
     /// A zeroed address slot (the padding value past `addr_count`).
@@ -1995,6 +2084,7 @@ impl NetInterfaceStateRecord {
         prefix: 0,
         state: NetAddrState::Preferred,
         addr: [0; 16],
+        temporary: false,
     };
 
     /// Encode `self` little-endian.
@@ -2004,6 +2094,8 @@ impl NetInterfaceStateRecord {
         out[..16].copy_from_slice(&self.name);
         out[16] = u8::from(self.link_up);
         out[17] = self.addr_count;
+        out[18] = self.kind.as_u8();
+        out[19] = self.discovery.as_u8();
         for (index, addr) in self.addrs.iter().enumerate().take(self.addr_count as usize) {
             addr.write(&mut out[20 + index * NetIfAddr::WIRE_LEN..]);
         }
@@ -2015,20 +2107,19 @@ impl NetInterfaceStateRecord {
     /// # Errors
     ///
     /// * [`Errno::BufferTooSmall`] — `bytes` cannot hold a record.
-    /// * [`Errno::BadMagic`] — a dirty reserved byte, or a non-zero
-    ///   address slot past `addr_count`.
-    /// * [`Errno::OutOfRange`] — an invalid name, link flag, count,
-    ///   family, prefix, or address state.
+    /// * [`Errno::BadMagic`] — a dirty reserved bit, or a non-zero address
+    ///   slot past `addr_count`.
+    /// * [`Errno::OutOfRange`] — an invalid name, kind, link flag, count,
+    ///   family, prefix, address state, or discovery posture.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Errno> {
         if bytes.len() < Self::WIRE_LEN {
             return Err(Errno::BufferTooSmall);
         }
-        if bytes[18] != 0 || bytes[19] != 0 {
-            return Err(Errno::BadMagic);
-        }
+        let discovery = DiscoveryPosture::from_u8(bytes[19])?;
         let mut name = [0u8; IF_NAME_LEN];
         name.copy_from_slice(&bytes[..16]);
         validate_if_name(&name)?;
+        let kind = NetIfKind::from_u8(bytes[18])?;
         let link_up = decode_bool(bytes[16])?;
         let addr_count = bytes[17];
         if addr_count as usize > NET_IF_MAX_ADDRS {
@@ -2046,9 +2137,11 @@ impl NetInterfaceStateRecord {
         }
         Ok(Self {
             name,
+            kind,
             link_up,
             addr_count,
             addrs,
+            discovery,
         })
     }
 }
@@ -3228,6 +3321,10 @@ mod tests {
                 offset: 0,
                 limit: NETSTACK_LIST_LIMIT_MAX,
             },
+            NetstackRequest::DiscoveryInterfaces {
+                offset: 1,
+                limit: 4,
+            },
             NetstackRequest::InterfaceRates {
                 offset: 2,
                 limit: 4,
@@ -3478,6 +3575,7 @@ mod tests {
             ipv6: NetIpv6Config::Disabled,
             mtu: 0,
             dns: NetDnsServers::default(),
+            discovery: DiscoveryPosture::Browse,
         };
         assert!(msg.selects(&mac, 0), "the MAC wins over the node");
         assert!(!msg.selects(&[0; 6], 0xfd58_0000));
@@ -3524,6 +3622,7 @@ mod tests {
                     },
                 ])
                 .expect("two servers fit"),
+                discovery: DiscoveryPosture::Browse,
             },
             // Disabled v4, SLAAC v6, no MAC selector, no MTU override.
             NetInterfaceConfigMsg {
@@ -3536,6 +3635,7 @@ mod tests {
                 ipv6: NetIpv6Config::Slaac,
                 mtu: 0,
                 dns: NetDnsServers::EMPTY,
+                discovery: DiscoveryPosture::Browse,
             },
             // Static v4 with no gateway, disabled v6.
             NetInterfaceConfigMsg {
@@ -3550,6 +3650,7 @@ mod tests {
                 ipv6: NetIpv6Config::Disabled,
                 mtu: 9000,
                 dns: NetDnsServers::EMPTY,
+                discovery: DiscoveryPosture::Browse,
             },
             // DHCPv4 (no static address fields), SLAAC v6.
             NetInterfaceConfigMsg {
@@ -3560,6 +3661,7 @@ mod tests {
                 ipv6: NetIpv6Config::Slaac,
                 mtu: 0,
                 dns: NetDnsServers::EMPTY,
+                discovery: DiscoveryPosture::Browse,
             },
             // Disabled v4, DHCPv6 (no static address fields).
             NetInterfaceConfigMsg {
@@ -3570,6 +3672,7 @@ mod tests {
                 ipv6: NetIpv6Config::Dhcp,
                 mtu: 1500,
                 dns: NetDnsServers::EMPTY,
+                discovery: DiscoveryPosture::Browse,
             },
         ] {
             let bytes = msg.to_le_bytes();
@@ -3600,6 +3703,7 @@ mod tests {
             ipv6: NetIpv6Config::Slaac,
             mtu: 0,
             dns,
+            discovery: DiscoveryPosture::Browse,
         };
         let bytes = msg.to_le_bytes();
         let decoded = NetInterfaceConfigMsg::from_bytes(&bytes).expect("round-trips");
@@ -3662,6 +3766,7 @@ mod tests {
             ipv6: NetIpv6Config::Disabled,
             mtu: 0,
             dns: NetDnsServers::EMPTY,
+            discovery: DiscoveryPosture::Browse,
         }
         .to_le_bytes();
         assert_eq!(
@@ -3696,6 +3801,7 @@ mod tests {
             ipv6: NetIpv6Config::Dhcp,
             mtu: 0,
             dns: NetDnsServers::EMPTY,
+            discovery: DiscoveryPosture::Browse,
         }
         .to_le_bytes();
         assert_eq!(
@@ -3744,6 +3850,7 @@ mod tests {
             ipv6: NetIpv6Config::Slaac,
             mtu: 1500,
             dns: NetDnsServers::EMPTY,
+            discovery: DiscoveryPosture::Browse,
         }
         .to_le_bytes();
         // A short buffer.
@@ -3836,13 +3943,15 @@ mod tests {
             NetInterfaceConfigMsg::from_bytes(&bad),
             Err(Errno::BadMagic)
         );
-        // A dirty node-present padding byte (offset 79).
-        let mut bad = good;
-        bad[79] = 1;
-        assert_eq!(
-            NetInterfaceConfigMsg::from_bytes(&bad),
-            Err(Errno::BadMagic)
-        );
+        // No posture, or one no posture is (offset 79).
+        for posture in [0, 4] {
+            let mut bad = good;
+            bad[79] = posture;
+            assert_eq!(
+                NetInterfaceConfigMsg::from_bytes(&bad),
+                Err(Errno::OutOfRange)
+            );
+        }
     }
 
     #[test]
@@ -3861,6 +3970,7 @@ mod tests {
                 ipv6: NetIpv6Config::Disabled,
                 mtu: 0,
                 dns: NetDnsServers::EMPTY,
+                discovery: DiscoveryPosture::Browse,
             }
             .validate(),
             Err(Errno::OutOfRange)
@@ -3879,6 +3989,7 @@ mod tests {
                 ipv6: NetIpv6Config::Disabled,
                 mtu: 0,
                 dns: NetDnsServers::EMPTY,
+                discovery: DiscoveryPosture::Browse,
             }
             .validate(),
             Err(Errno::OutOfRange)
@@ -3893,6 +4004,7 @@ mod tests {
                 ipv6: NetIpv6Config::Slaac,
                 mtu: 500,
                 dns: NetDnsServers::EMPTY,
+                discovery: DiscoveryPosture::Browse,
             }
             .validate(),
             Err(Errno::OutOfRange)
@@ -3916,6 +4028,7 @@ mod tests {
                 },
                 mtu: 0,
                 dns: NetDnsServers::EMPTY,
+                discovery: DiscoveryPosture::Browse,
             }
             .validate(),
             Err(Errno::OutOfRange)
@@ -4694,18 +4807,22 @@ mod tests {
             prefix: 24,
             state: NetAddrState::Preferred,
             addr: v4(10, 0, 2, 15),
+            temporary: false,
         };
         addrs[1] = NetIfAddr {
             family: NetAddrFamily::V6,
             prefix: 64,
             state: NetAddrState::Tentative,
             addr: [0xFE; 16],
+            temporary: true,
         };
         NetInterfaceStateRecord {
             name: name("wan"),
+            kind: NetIfKind::Ethernet,
             link_up: true,
             addr_count: 2,
             addrs,
+            discovery: DiscoveryPosture::Publish,
         }
     }
 
@@ -4725,6 +4842,41 @@ mod tests {
         assert_eq!(
             NetInterfaceStateRecord::from_bytes(&wide_count),
             Err(Errno::OutOfRange)
+        );
+        let loopback = NetInterfaceStateRecord {
+            kind: NetIfKind::Loopback,
+            ..record
+        };
+        assert_eq!(
+            NetInterfaceStateRecord::from_bytes(&loopback.to_le_bytes()),
+            Ok(loopback)
+        );
+        let mut unknown_kind = bytes;
+        unknown_kind[18] = 3;
+        assert_eq!(
+            NetInterfaceStateRecord::from_bytes(&unknown_kind),
+            Err(Errno::OutOfRange)
+        );
+        for posture in [0, 4] {
+            let mut unknown_posture = bytes;
+            unknown_posture[19] = posture;
+            assert_eq!(
+                NetInterfaceStateRecord::from_bytes(&unknown_posture),
+                Err(Errno::OutOfRange)
+            );
+        }
+        // A temporary address is IPv6's alone, and no other flag is defined.
+        let mut temporary_v4 = bytes;
+        temporary_v4[20 + 3] = 1;
+        assert_eq!(
+            NetInterfaceStateRecord::from_bytes(&temporary_v4),
+            Err(Errno::BadMagic)
+        );
+        let mut undefined_flag = bytes;
+        undefined_flag[20 + NetIfAddr::WIRE_LEN + 3] = 2;
+        assert_eq!(
+            NetInterfaceStateRecord::from_bytes(&undefined_flag),
+            Err(Errno::BadMagic)
         );
         // A non-zero address slot past addr_count is refused.
         let mut smuggled = bytes;

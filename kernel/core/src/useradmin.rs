@@ -1,45 +1,55 @@
 //! The `CAP_USER_ADMIN` account-administration engine behind the
-//! `users_admin` syscall (`plans/CAPABILITY_USE.md` CU4).
+//! `users_admin` syscall (`plans/CAPABILITY_USE.md` CU4), and the NT-hash
+//! store SMB sign-in is verified against (`plans/SHARING.md` §2).
 //!
 //! The engine is the single kernel-side writer of the account state: it
-//! owns the parsed user/group databases, applies one validated, typed
-//! operation at a time, re-verifies the whole identity table with the
-//! same checks the boot load runs, persists the edited `users-v1` /
-//! `groups-v1` texts to the root volume, and only then swaps the live
-//! [`LateUsersDb`] text and [`LateIdentity`] table. A change therefore
-//! binds at the *next* spawn or login; running processes keep the
+//! owns the parsed user and group databases and the NT-hash store, applies
+//! one validated, typed operation at a time, re-verifies the whole identity
+//! table with the same checks the boot load runs, persists what changed to
+//! the root volume, and only then swaps the live [`LateUsersDb`] text,
+//! [`LateIdentity`] table and sign-in verifier. A change therefore binds at
+//! the *next* spawn, login or sign-in; running processes keep the
 //! capability record they were derived with.
 //!
 //! Enforcement the engine adds on top of the dispatch-level
 //! `CAP_USER_ADMIN` gate:
 //!
 //! * **Delegation narrows** — a grant edit may add only capabilities the
-//!   *caller's own* effective set holds; an administrator cannot mint an
-//!   account more powerful than themselves.
+//!   *caller's own* effective set holds.
 //! * **User management cannot be bricked** — the last active account
-//!   holding `CAP_USER_ADMIN` can be neither deleted, locked, nor
-//!   stripped of that grant.
+//!   holding `CAP_USER_ADMIN` can be neither deleted, locked, nor stripped
+//!   of that grant.
 //! * **The on-disk format bounds hold** — every field passes the
-//!   `lib/users` validating constructors, and the serialised texts are
-//!   refused if they exceed the format maxima the next boot's parser
-//!   enforces.
+//!   `lib/users` validating constructors, and a serialised text past the
+//!   format maxima the next boot's parser enforces is refused.
+//! * **The NT-hash store is never wider than the accounts beside it** — a
+//!   password set, a lock and a deletion return the account's sign-in to
+//!   waiting or off, written to the store before the account database, so
+//!   no crash leaves an old password's hash beside a new password; and no
+//!   hash is kept on a root that is not encrypted.
 //!
 //! Every operation outcome is audited with a stable event id and the
 //! caller's kernel-attested uid; no password material ever appears in a
 //! record or a response.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
+use tairix_abi::ntlm::{NtlmVerified, NtlmVerifyRequest, PASSWORD_DIGEST_LEN};
 use tairix_abi::users_admin::{
-    gid_list_into, grant_list_into, AccountStateCode, GroupEntry, ListResponseBuilder, UserEntry,
-    UsersAdminRequest,
+    gid_list_into, grant_list_into, AccountStateCode, GroupEntry, ListResponseBuilder,
+    SmbSignInState, UserEntry, UsersAdminRequest,
 };
 use tairix_abi::{CapabilityId, CapabilityQuery, Errno};
 use tairix_caps::CapabilitySet;
+use tairix_crypto::ct_eq;
+use tairix_crypto::ntlm::NtHash;
+use tairix_kernel_sec::IdentityTable;
 use tairix_log::{Field, FieldValue, Level, Sink};
 use tairix_users::{
-    AccountState, Gid, GroupRecord, GroupsDb, Identity, ParseError, PasswordRecord, StoredPassword,
-    Uid, UserRecord, UsersDb, MAX_DB_LEN, MAX_GROUPS_DB_LEN, NO_PATH_MARKER,
+    AccountState, Gid, GroupRecord, GroupsDb, Identity, NtlmStanding, NtlmStore, NtlmStoreError,
+    ParseError, PasswordRecord, SecurityFile, StoredPassword, Uid, UserRecord, UsersDb, MAX_DB_LEN,
+    MAX_GROUPS_DB_LEN, NO_PATH_MARKER,
 };
 use tairix_util::fmt::{format_u64, format_usize};
 
@@ -47,11 +57,12 @@ use crate::audit::{emit, AuditEvent};
 use crate::fs::LateIdentity;
 use crate::groups::build_identity_table;
 use crate::groups::LateGroupsDb;
+use crate::ntlm::{LoadedNtlm, NtlmVerifier};
 use crate::sleeplock::SleepLock;
 use crate::users::{HeldUsersDbSource, LateUsersDb};
 
-/// The facility seam the `users_admin` syscall handler dispatches into
-/// (mirrors [`crate::users::UsersDbSource`]).
+/// The facility seam the `users_admin`, `ntlm_capture` and `ntlm_verify`
+/// syscall handlers dispatch into (mirrors [`crate::users::UsersDbSource`]).
 ///
 /// `Sync` because the single installed engine is shared by the per-CPU
 /// syscall handlers.
@@ -72,6 +83,33 @@ pub trait UsersAdmin: Sync {
         request: &UsersAdminRequest<'_>,
         out: &mut [u8],
     ) -> Result<u64, Errno>;
+
+    /// Keep `hash` as `uid`'s NT hash: the hash of the password `login` just
+    /// verified against the record whose digest is `digest`. Answers whether
+    /// it was kept, which it is only for an active account whose sign-in
+    /// waits and whose password record is still that one.
+    ///
+    /// # Errors
+    ///
+    /// The stable [`Errno`] for a commit that failed; nothing changed.
+    fn ntlm_capture(
+        &self,
+        uid: u32,
+        digest: &[u8; PASSWORD_DIGEST_LEN],
+        hash: NtHash,
+    ) -> Result<bool, Errno>;
+
+    /// Verify an NTLMv2 sign-in at monotonic `now_ns`.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::Busy`] while the account cools down after wrong proofs, and
+    /// [`Errno::PermissionDenied`] for every other refusal.
+    fn ntlm_verify(
+        &self,
+        request: &NtlmVerifyRequest<'_>,
+        now_ns: u64,
+    ) -> Result<NtlmVerified, Errno>;
 }
 
 /// The fail-closed default: every operation reports
@@ -88,6 +126,23 @@ impl UsersAdmin for NullUsersAdmin {
         _request: &UsersAdminRequest<'_>,
         _out: &mut [u8],
     ) -> Result<u64, Errno> {
+        Err(Errno::NotImplemented)
+    }
+
+    fn ntlm_capture(
+        &self,
+        _uid: u32,
+        _digest: &[u8; PASSWORD_DIGEST_LEN],
+        _hash: NtHash,
+    ) -> Result<bool, Errno> {
+        Err(Errno::NotImplemented)
+    }
+
+    fn ntlm_verify(
+        &self,
+        _request: &NtlmVerifyRequest<'_>,
+        _now_ns: u64,
+    ) -> Result<NtlmVerified, Errno> {
         Err(Errno::NotImplemented)
     }
 }
@@ -108,7 +163,7 @@ pub struct UsersAdminAlreadyInstalled;
 /// both databases are verified, which is long past the point the
 /// dispatch hook is wired. The hook therefore holds a
 /// `&'static LateUsersAdmin` from boot; until the trusted unlock step
-/// installs the engine every `users_admin` call fails closed with
+/// installs the engine every call fails closed with
 /// [`Errno::NotImplemented`], and the install is set-once so no later
 /// code path can swap the live engine.
 pub struct LateUsersAdmin {
@@ -141,6 +196,13 @@ impl LateUsersAdmin {
     pub fn is_installed(&self) -> bool {
         self.engine.is_initialised()
     }
+
+    fn engine(&self) -> Result<&UserAdminEngine, Errno> {
+        match self.engine.get() {
+            Ok(Some(engine)) => Ok(engine),
+            _ => Err(Errno::NotImplemented),
+        }
+    }
 }
 
 impl Default for LateUsersAdmin {
@@ -157,10 +219,24 @@ impl UsersAdmin for LateUsersAdmin {
         request: &UsersAdminRequest<'_>,
         out: &mut [u8],
     ) -> Result<u64, Errno> {
-        match self.engine.get() {
-            Ok(Some(engine)) => engine.handle(caller_uid, caller_caps, request, out),
-            _ => Err(Errno::NotImplemented),
-        }
+        self.engine()?.handle(caller_uid, caller_caps, request, out)
+    }
+
+    fn ntlm_capture(
+        &self,
+        uid: u32,
+        digest: &[u8; PASSWORD_DIGEST_LEN],
+        hash: NtHash,
+    ) -> Result<bool, Errno> {
+        self.engine()?.ntlm_capture(uid, digest, hash)
+    }
+
+    fn ntlm_verify(
+        &self,
+        request: &NtlmVerifyRequest<'_>,
+        now_ns: u64,
+    ) -> Result<NtlmVerified, Errno> {
+        self.engine()?.ntlm_verify(request, now_ns)
     }
 }
 
@@ -172,15 +248,14 @@ impl UsersAdmin for LateUsersAdmin {
 /// under the engine's operation lock, so implementations need no
 /// ordering of their own.
 pub trait UserAdminBacking: Sync {
-    /// Persist both database texts to `/System/Security/Users` and
-    /// `/System/Security/Groups`, durably (written and flushed before
-    /// returning).
+    /// Replace each of `files` with its text, whole, in the order given, and
+    /// make the replacements durable before returning.
     ///
     /// # Errors
     ///
-    /// The stable [`Errno`] for the write failure; the caller treats any
-    /// error as "nothing changed" and keeps the previous state live.
-    fn persist(&self, users_text: &str, groups_text: &str) -> Result<(), Errno>;
+    /// The stable [`Errno`] for the write failure; files before the failing
+    /// one may already have been replaced.
+    fn persist(&self, files: &[(SecurityFile, &[u8])]) -> Result<(), Errno>;
 
     /// Create the directory `home` owned by `(uid, gid)` with an
     /// owner-only mode, so a freshly created account can use its home on
@@ -204,14 +279,49 @@ pub trait UserAdminBacking: Sync {
 /// unbounded kernel allocation.
 pub const USERS_ADMIN_MAX_RESPONSE: usize = 2 * MAX_DB_LEN;
 
+/// The verified account state the unlock read, which the engine starts
+/// from.
+pub struct BootAccounts {
+    /// The parsed user database.
+    pub users: UsersDb,
+    /// The parsed group registry.
+    pub groups: GroupsDb,
+    /// The NT-hash store.
+    pub ntlm: LoadedNtlm,
+    /// Whether the root volume was unlocked through the encryption layer,
+    /// without which no account may have SMB sign-in.
+    pub protected: bool,
+}
+
 /// The parsed account state the engine owns and edits.
 struct AdminState {
     users: UsersDb,
     groups: GroupsDb,
+    ntlm: NtlmStore,
+    /// Whether the volume is known to hold exactly `ntlm`.
+    ntlm_settled: bool,
 }
 
-/// The production [`UsersAdmin`]: owns the parsed databases and commits
-/// each operation through validate → verify → persist → swap.
+/// A proposed account state checked as the boot load checks it: the texts
+/// the volume is given and the identity table spawns resolve against.
+struct VerifiedAccounts {
+    users_text: String,
+    groups_text: String,
+    table: IdentityTable,
+}
+
+/// The next account state an operation proposes: each part it changes,
+/// every other part as held.
+#[derive(Default)]
+struct Next {
+    users: Option<UsersDb>,
+    groups: Option<GroupsDb>,
+    ntlm: Option<NtlmStore>,
+}
+
+/// The production [`UsersAdmin`]: owns the parsed databases and the NT-hash
+/// store, and commits each operation through validate → verify → persist →
+/// swap.
 ///
 /// Constructed by the boot path *after* the unlock has installed the
 /// boot databases into the live cells, over the same parsed state, so
@@ -221,6 +331,11 @@ pub struct UserAdminEngine {
     /// parks on disk I/O while persisting, and operations are strictly
     /// one at a time (no lost updates, no partial interleavings).
     state: SleepLock<AdminState>,
+    /// What `ntlm_verify` reads, swapped on every successful commit and
+    /// never locked across a disk write.
+    verifier: NtlmVerifier,
+    /// Whether the root volume is encrypted.
+    protected: bool,
     /// The live users-database text the `users_db_read` syscall serves;
     /// swapped on every successful mutation.
     users_cell: &'static LateUsersDb,
@@ -238,74 +353,157 @@ pub struct UserAdminEngine {
 }
 
 impl UserAdminEngine {
-    /// Build the engine over the boot-loaded databases and the live
-    /// cells they were installed into.
-    #[must_use]
+    /// Build the engine over the boot-loaded account state and the live
+    /// cells it was installed into.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::OutOfMemory`] when the sign-in verifier cannot be held.
     pub fn new(
-        users: UsersDb,
-        groups: GroupsDb,
+        accounts: BootAccounts,
         users_cell: &'static LateUsersDb,
         identity_cell: &'static LateIdentity,
         groups_cell: &'static LateGroupsDb,
         backing: &'static dyn UserAdminBacking,
         audit: &'static (dyn Sink + Sync),
-    ) -> Self {
-        Self {
-            state: SleepLock::new(AdminState { users, groups }),
+    ) -> Result<Self, Errno> {
+        let BootAccounts {
+            users,
+            groups,
+            ntlm,
+            protected,
+        } = accounts;
+        let verifier = NtlmVerifier::new();
+        verifier.install(NtlmVerifier::prepare(&ntlm.store, &users)?);
+        Ok(Self {
+            state: SleepLock::new(AdminState {
+                users,
+                groups,
+                ntlm: ntlm.store,
+                ntlm_settled: ntlm.settled,
+            }),
+            verifier,
+            protected,
             users_cell,
             identity_cell,
             groups_cell,
             backing,
             audit,
-        }
+        })
     }
 
-    /// Validate `candidate` as the complete next account state, persist
-    /// it, and swap the live cells — the single commit path every
+    /// Write the store the engine holds over one the volume holds otherwise
+    /// — one refused at unlock — rather than leave it until the next commit.
+    ///
+    /// # Errors
+    ///
+    /// The stable [`Errno`] for a failed write; the next commit tries again.
+    pub fn settle(&self) -> Result<(), Errno> {
+        let mut state = self.state.lock();
+        if state.ntlm_settled {
+            return Ok(());
+        }
+        self.commit(&mut state, Next::default())
+    }
+
+    /// Validate `next` as the complete next account state, persist what
+    /// changed, and swap the live views — the single commit path every
     /// mutating operation funnels through (whole or not at all).
-    fn commit(&self, state: &mut AdminState, candidate: AdminState) -> Result<(), Errno> {
-        // The last active administrator must survive every edit: an
-        // account state in which no active account holds CAP_USER_ADMIN
-        // could never be administered again (fail closed).
-        let administrable = candidate.users.records().iter().any(|record| {
+    fn commit(&self, state: &mut AdminState, next: Next) -> Result<(), Errno> {
+        let users = next.users.as_ref().unwrap_or(&state.users);
+        let groups = next.groups.as_ref().unwrap_or(&state.groups);
+        let store = next.ntlm.as_ref().unwrap_or(&state.ntlm);
+
+        let accounts = if next.users.is_some() || next.groups.is_some() {
+            Some(self.verified_accounts(users, groups)?)
+        } else {
+            None
+        };
+        let store_text = if next.ntlm.is_some() || !state.ntlm_settled {
+            Some(store.serialise().map_err(store_errno)?)
+        } else {
+            None
+        };
+        let signers = NtlmVerifier::prepare(store, users)?;
+
+        // The store first: every commit that changes the accounts beside it
+        // only ever narrows it, so no crash leaves it the wider.
+        let mut files: [(SecurityFile, &[u8]); 3] = [(SecurityFile::Ntlm, &[]); 3];
+        let mut count = 0;
+        if let Some(text) = &store_text {
+            files[count] = (SecurityFile::Ntlm, text);
+            count += 1;
+        }
+        if let Some(accounts) = &accounts {
+            files[count] = (SecurityFile::Users, accounts.users_text.as_bytes());
+            files[count + 1] = (SecurityFile::Groups, accounts.groups_text.as_bytes());
+            count += 2;
+        }
+        if count > 0 {
+            if let Err(err) = self.backing.persist(&files[..count]) {
+                // Whether the store landed is unknown, so the next commit
+                // writes it again.
+                if store_text.is_some() {
+                    state.ntlm_settled = false;
+                }
+                return Err(err);
+            }
+        }
+
+        // The verifier first: a narrowed store binds even if a cell swap
+        // below refuses.
+        self.verifier.install(signers);
+        if store_text.is_some() {
+            state.ntlm_settled = true;
+        }
+        if let Some(store) = next.ntlm {
+            state.ntlm = store;
+        }
+        if let Some(accounts) = accounts {
+            // Both cells were installed at boot (the engine is only
+            // constructed afterwards), so neither replace can refuse; a
+            // refusal would mean the engine was mis-wired and the operation
+            // reports it rather than half-applying.
+            self.users_cell
+                .replace(HeldUsersDbSource::new(accounts.users_text.into_bytes()))?;
+            self.identity_cell.replace(accounts.table)?;
+            self.groups_cell.publish(accounts.groups_text.into_bytes());
+        }
+        if let Some(users) = next.users {
+            state.users = users;
+        }
+        if let Some(groups) = next.groups {
+            state.groups = groups;
+        }
+        Ok(())
+    }
+
+    /// The texts and identity table of a proposed account state, checked as
+    /// the boot load checks them, and refused where no active account could
+    /// administer it again.
+    fn verified_accounts(
+        &self,
+        users: &UsersDb,
+        groups: &GroupsDb,
+    ) -> Result<VerifiedAccounts, Errno> {
+        let administrable = users.records().iter().any(|record| {
             record.state() == AccountState::Active
                 && record.capabilities().contains(CapabilityId::USER_ADMIN)
         });
         if !administrable {
             return Err(Errno::PermissionDenied);
         }
-
-        // Re-verify the whole identity table with the same checks the
-        // boot load runs (group referential integrity, uid/gid
-        // uniqueness, supplementary bounds).
-        let table = build_identity_table(&candidate.users, &candidate.groups, self.audit)?;
-
-        // The serialised texts must stay parseable by the next boot's
-        // reader, whose format maxima are validation bounds.
-        let users_text = candidate.users.serialise().map_err(parse_errno)?;
-        let groups_text = candidate.groups.serialise().map_err(parse_errno)?;
+        let table = build_identity_table(users, groups, self.audit)?;
+        let users_text = users.serialise().map_err(parse_errno)?;
+        let groups_text = groups.serialise().map_err(parse_errno)?;
         if users_text.len() > MAX_DB_LEN || groups_text.len() > MAX_GROUPS_DB_LEN {
             return Err(Errno::NoSpace);
         }
-
-        // Persist first: the on-disk databases are what the next boot
-        // reads, so the disk commits before the live view moves.
-        self.backing.persist(&users_text, &groups_text)?;
-
-        // Swap the live views. Both cells were installed at boot (the
-        // engine is only constructed afterwards), so neither replace can
-        // refuse; a refusal would mean the engine was mis-wired and the
-        // operation reports it rather than half-applying.
-        let mut users_bytes = users_text.into_bytes();
-        let replaced = self
-            .users_cell
-            .replace(HeldUsersDbSource::new(core::mem::take(&mut users_bytes)));
-        replaced?;
-        self.identity_cell.replace(table)?;
-        self.groups_cell.publish(groups_text.into_bytes());
-
-        *state = candidate;
-        Ok(())
+        Ok(VerifiedAccounts {
+            users_text,
+            groups_text,
+            table,
+        })
     }
 
     /// Record one operation outcome with the caller's attested uid.
@@ -362,22 +560,29 @@ impl UserAdminEngine {
         Ok(())
     }
 
-    /// The index of `username`'s record, or [`Errno::NotFound`].
-    fn find_user(users: &UsersDb, username: &str) -> Result<usize, Errno> {
+    /// `username`'s record, or [`Errno::NotFound`].
+    fn find_user<'s>(users: &'s UsersDb, username: &str) -> Result<(usize, &'s UserRecord), Errno> {
         users
             .records()
             .iter()
-            .position(|record| record.username() == username)
+            .enumerate()
+            .find(|(_, record)| record.username() == username)
             .ok_or(Errno::NotFound)
     }
 
-    /// Apply one mutating rebuild of the user list: replace the records
-    /// wholesale and re-run the whole-database invariants.
-    fn users_with(state: &AdminState, records: Vec<UserRecord>) -> Result<AdminState, Errno> {
-        Ok(AdminState {
-            users: UsersDb::new(records).map_err(parse_errno)?,
-            groups: state.groups.clone(),
-        })
+    /// The user list with its records replaced wholesale, the
+    /// whole-database invariants re-run.
+    fn users_of(records: Vec<UserRecord>) -> Result<UsersDb, Errno> {
+        UsersDb::new(records).map_err(parse_errno)
+    }
+
+    /// The store with `edit` applied, or `None` where it changes nothing.
+    fn store_with(
+        state: &AdminState,
+        edit: impl FnOnce(&mut NtlmStore) -> Result<bool, NtlmStoreError>,
+    ) -> Result<Option<NtlmStore>, Errno> {
+        let mut store = state.ntlm.try_clone().map_err(store_errno)?;
+        Ok(edit(&mut store).map_err(store_errno)?.then_some(store))
     }
 
     fn create_user(
@@ -408,14 +613,20 @@ impl UserAdminEngine {
 
         let mut records = state.users.records().to_vec();
         records.push(record);
-        let candidate = Self::users_with(state, records)?;
+        let users = Self::users_of(records)?;
 
         // Provision the home before the commit: creation is idempotent
         // and an orphaned directory from a later refusal is harmless,
         // whereas a committed account with no usable home is a defect.
         self.backing
             .provision_home(req.home, req.uid, req.primary_gid)?;
-        self.commit(state, candidate)
+        self.commit(
+            state,
+            Next {
+                users: Some(users),
+                ..Next::default()
+            },
+        )
     }
 
     fn modify_user(
@@ -423,8 +634,7 @@ impl UserAdminEngine {
         req: &tairix_abi::users_admin::ModifyUser<'_>,
         state: &mut AdminState,
     ) -> Result<(), Errno> {
-        let index = Self::find_user(&state.users, req.username)?;
-        let old = &state.users.records()[index];
+        let (index, old) = Self::find_user(&state.users, req.username)?;
         let supplementary: Vec<Gid> = req.supplementary_gids.iter().map(Gid).collect();
         let rebuilt = UserRecord::new(
             Identity {
@@ -446,19 +656,30 @@ impl UserAdminEngine {
         let (uid, gid) = (old.uid().0, Gid(req.primary_gid).0);
         let mut records = state.users.records().to_vec();
         records[index] = rebuilt;
-        let candidate = Self::users_with(state, records)?;
+        let users = Self::users_of(records)?;
         if home_changed {
             self.backing.provision_home(req.home, uid, gid)?;
         }
-        self.commit(state, candidate)
+        self.commit(
+            state,
+            Next {
+                users: Some(users),
+                ..Next::default()
+            },
+        )
     }
 
     fn delete_user(&self, username: &str, state: &mut AdminState) -> Result<(), Errno> {
-        let index = Self::find_user(&state.users, username)?;
+        let (index, record) = Self::find_user(&state.users, username)?;
+        let uid = record.uid();
         let mut records = state.users.records().to_vec();
         records.remove(index);
-        let candidate = Self::users_with(state, records)?;
-        self.commit(state, candidate)
+        let next = Next {
+            users: Some(Self::users_of(records)?),
+            ntlm: Self::store_with(state, |store| Ok(store.turn_off(uid)))?,
+            ..Next::default()
+        };
+        self.commit(state, next)
     }
 
     fn set_account_state(
@@ -472,7 +693,7 @@ impl UserAdminEngine {
         } else {
             AccountState::Active
         };
-        Self::rebuild_user(state, username, |old, supplementary| {
+        let (users, uid) = Self::rebuild_user(state, username, |old, supplementary| {
             UserRecord::new(
                 Identity {
                     username: old.username(),
@@ -487,8 +708,20 @@ impl UserAdminEngine {
                 },
                 old.password().clone(),
             )
-        })
-        .and_then(|candidate| self.commit(state, candidate))
+        })?;
+        // A locked account keeps no hash: whoever holds the password next
+        // signs in through `login` first.
+        let ntlm = if locked {
+            Self::store_with(state, |store| Ok(store.forget_password(uid)))?
+        } else {
+            None
+        };
+        let next = Next {
+            users: Some(users),
+            ntlm,
+            ..Next::default()
+        };
+        self.commit(state, next)
     }
 
     fn set_grants(
@@ -498,12 +731,9 @@ impl UserAdminEngine {
         grants: CapabilitySet,
         state: &mut AdminState,
     ) -> Result<(), Errno> {
-        {
-            let index = Self::find_user(&state.users, username)?;
-            let old = &state.users.records()[index];
-            Self::check_never_widen(caller_caps, &old.capabilities(), &grants)?;
-        }
-        Self::rebuild_user(state, username, |old, supplementary| {
+        let (_, old) = Self::find_user(&state.users, username)?;
+        Self::check_never_widen(caller_caps, &old.capabilities(), &grants)?;
+        let (users, _) = Self::rebuild_user(state, username, |old, supplementary| {
             UserRecord::new(
                 Identity {
                     username: old.username(),
@@ -518,8 +748,14 @@ impl UserAdminEngine {
                 },
                 old.password().clone(),
             )
-        })
-        .and_then(|candidate| self.commit(state, candidate))
+        })?;
+        self.commit(
+            state,
+            Next {
+                users: Some(users),
+                ..Next::default()
+            },
+        )
     }
 
     fn set_password(
@@ -530,7 +766,7 @@ impl UserAdminEngine {
     ) -> Result<(), Errno> {
         let password =
             StoredPassword::Password(PasswordRecord::decode(password_record).map_err(parse_errno)?);
-        Self::rebuild_user(state, username, |old, supplementary| {
+        let (users, uid) = Self::rebuild_user(state, username, |old, supplementary| {
             UserRecord::new(
                 Identity {
                     username: old.username(),
@@ -545,36 +781,67 @@ impl UserAdminEngine {
                 },
                 password.clone(),
             )
-        })
-        .and_then(|candidate| self.commit(state, candidate))
+        })?;
+        let next = Next {
+            users: Some(users),
+            ntlm: Self::store_with(state, |store| Ok(store.forget_password(uid)))?,
+            ..Next::default()
+        };
+        self.commit(state, next)
+    }
+
+    fn smb_sign_in(&self, username: &str, on: bool, state: &mut AdminState) -> Result<(), Errno> {
+        let (_, record) = Self::find_user(&state.users, username)?;
+        let uid = record.uid();
+        let ntlm = if on {
+            if !self.protected || record.state() != AccountState::Active {
+                return Err(Errno::NotSupported);
+            }
+            Self::store_with(state, |store| store.turn_on(uid))?
+        } else {
+            Self::store_with(state, |store| Ok(store.turn_off(uid)))?
+        };
+        if ntlm.is_none() {
+            return Ok(());
+        }
+        self.commit(
+            state,
+            Next {
+                ntlm,
+                ..Next::default()
+            },
+        )
     }
 
     /// Rebuild `username`'s record through `build` (which receives the
-    /// old record and its supplementary-gid slice) into a candidate
-    /// state.
+    /// old record and its supplementary-gid slice) into a candidate user
+    /// database, answering it and the account's uid.
     fn rebuild_user(
         state: &AdminState,
         username: &str,
         build: impl Fn(&UserRecord, &[Gid]) -> Result<UserRecord, ParseError>,
-    ) -> Result<AdminState, Errno> {
-        let index = Self::find_user(&state.users, username)?;
-        let old = &state.users.records()[index];
+    ) -> Result<(UsersDb, Uid), Errno> {
+        let (index, old) = Self::find_user(&state.users, username)?;
         let supplementary: Vec<Gid> = old.supplementary_gids().to_vec();
         let rebuilt = build(old, &supplementary).map_err(parse_errno)?;
+        let uid = old.uid();
         let mut records = state.users.records().to_vec();
         records[index] = rebuilt;
-        Self::users_with(state, records)
+        Ok((Self::users_of(records)?, uid))
     }
 
     fn create_group(&self, name: &str, gid: u32, state: &mut AdminState) -> Result<(), Errno> {
         let record = GroupRecord::new(name, Gid(gid)).map_err(parse_errno)?;
         let mut records = state.groups.records().to_vec();
         records.push(record);
-        let candidate = AdminState {
-            users: state.users.clone(),
-            groups: GroupsDb::new(records).map_err(parse_errno)?,
-        };
-        self.commit(state, candidate)
+        let groups = GroupsDb::new(records).map_err(parse_errno)?;
+        self.commit(
+            state,
+            Next {
+                groups: Some(groups),
+                ..Next::default()
+            },
+        )
     }
 
     fn delete_group(&self, name: &str, state: &mut AdminState) -> Result<(), Errno> {
@@ -586,17 +853,30 @@ impl UserAdminEngine {
             .ok_or(Errno::NotFound)?;
         let mut records = state.groups.records().to_vec();
         records.remove(index);
-        let candidate = AdminState {
-            users: state.users.clone(),
-            groups: GroupsDb::new(records).map_err(parse_errno)?,
-        };
+        let groups = GroupsDb::new(records).map_err(parse_errno)?;
         // A group still referenced by any account fails the identity
         // verification inside `commit` (referential integrity), so the
         // deletion is refused rather than stranding a user.
-        self.commit(state, candidate)
+        self.commit(
+            state,
+            Next {
+                groups: Some(groups),
+                ..Next::default()
+            },
+        )
     }
 
-    fn list_users(state: &AdminState, out: &mut [u8]) -> Result<u64, Errno> {
+    /// Where `record`'s SMB sign-in stands, as the listing reports it.
+    fn sign_in_state(&self, state: &AdminState, record: &UserRecord) -> SmbSignInState {
+        match state.ntlm.standing(record.uid()) {
+            Some(NtlmStanding::Waiting) => SmbSignInState::Waiting,
+            Some(NtlmStanding::Ready(_)) => SmbSignInState::Ready,
+            None if self.protected && record.state() == AccountState::Active => SmbSignInState::Off,
+            None => SmbSignInState::Unavailable,
+        }
+    }
+
+    fn list_users(&self, state: &AdminState, out: &mut [u8]) -> Result<u64, Errno> {
         let mut builder = ListResponseBuilder::new(out)?;
         for record in state.users.records() {
             let ids: Vec<CapabilityId> = record.capabilities().iter().collect();
@@ -623,6 +903,7 @@ impl UserAdminEngine {
                     AccountState::Locked => AccountStateCode::Locked,
                     AccountState::NoLogin => AccountStateCode::NoLogin,
                 },
+                smb_sign_in: self.sign_in_state(state, record),
             })?;
         }
         Ok(builder.finish() as u64)
@@ -662,6 +943,14 @@ impl UsersAdmin for UserAdminEngine {
             UsersAdminRequest::DeleteGroup { name } => ("delete_group", name),
             UsersAdminRequest::ListUsers => ("list_users", ""),
             UsersAdminRequest::ListGroups => ("list_groups", ""),
+            UsersAdminRequest::SmbSignIn { username, on } => (
+                if *on {
+                    "smb_sign_in_on"
+                } else {
+                    "smb_sign_in_off"
+                },
+                *username,
+            ),
         };
         let result = match request {
             UsersAdminRequest::CreateUser(req) => self
@@ -694,11 +983,66 @@ impl UsersAdmin for UserAdminEngine {
             UsersAdminRequest::DeleteGroup { name } => {
                 self.delete_group(name, &mut state).map(|()| 0u64)
             }
-            UsersAdminRequest::ListUsers => Self::list_users(&state, out),
+            UsersAdminRequest::ListUsers => self.list_users(&state, out),
             UsersAdminRequest::ListGroups => Self::list_groups(&state, out),
+            UsersAdminRequest::SmbSignIn { username, on } => {
+                self.smb_sign_in(username, *on, &mut state).map(|()| 0u64)
+            }
         };
         self.audit_outcome(caller_uid, op, target, result.err());
         result
+    }
+
+    fn ntlm_capture(
+        &self,
+        uid: u32,
+        digest: &[u8; PASSWORD_DIGEST_LEN],
+        hash: NtHash,
+    ) -> Result<bool, Errno> {
+        // Every successful login offers a hash; only a waiting account takes
+        // the operation lock.
+        if !self.verifier.waiting(uid) {
+            return Ok(false);
+        }
+        let mut state = self.state.lock();
+        let current = state.users.records().iter().find(|record| {
+            record.uid() == Uid(uid)
+                && record.state() == AccountState::Active
+                && matches!(record.password(), StoredPassword::Password(held)
+                    if ct_eq(&held.digest(), digest))
+        });
+        if current.is_none()
+            || !matches!(state.ntlm.standing(Uid(uid)), Some(NtlmStanding::Waiting))
+        {
+            return Ok(false);
+        }
+        let ntlm = Self::store_with(&state, |store| Ok(store.capture(Uid(uid), hash)))?;
+        self.commit(
+            &mut state,
+            Next {
+                ntlm,
+                ..Next::default()
+            },
+        )?;
+        let mut buf = [0u8; 20];
+        emit(
+            self.audit,
+            Level::Info,
+            AuditEvent::NtlmCaptured,
+            &[Field {
+                key: "uid",
+                value: FieldValue::Str(format_u64(u64::from(uid), &mut buf)),
+            }],
+        );
+        Ok(true)
+    }
+
+    fn ntlm_verify(
+        &self,
+        request: &NtlmVerifyRequest<'_>,
+        now_ns: u64,
+    ) -> Result<NtlmVerified, Errno> {
+        self.verifier.verify(request, now_ns, self.audit)
     }
 }
 
@@ -725,6 +1069,18 @@ fn parse_errno(err: ParseError) -> Errno {
         ParseError::TooManyUsers | ParseError::TooManyGroups => Errno::NoSpace,
         ParseError::TooLong | ParseError::LineTooLong => Errno::LengthOutOfRange,
         _ => Errno::OutOfRange,
+    }
+}
+
+/// Map a store refusal onto the stable [`Errno`] the syscall reports.
+fn store_errno(err: NtlmStoreError) -> Errno {
+    match err {
+        NtlmStoreError::OutOfMemory => Errno::OutOfMemory,
+        NtlmStoreError::TooMany => Errno::NoSpace,
+        NtlmStoreError::TooLong
+        | NtlmStoreError::Header
+        | NtlmStoreError::Record
+        | NtlmStoreError::Order => Errno::OutOfRange,
     }
 }
 

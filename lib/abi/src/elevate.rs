@@ -56,6 +56,12 @@
 //! console check already uses, so a lock screen can never be tricked into
 //! checking a password against someone else's account.
 //!
+//! [`ElevateRequest::VerifyAccount`] re-authenticates a *named* account and
+//! runs nothing: how the password of an account whose SMB sign-in an
+//! administrator has just turned on is typed now rather than at its next
+//! sign-in (`plans/SHARING.md` §2.3). It widens nothing a [`ElevateRequest::Run`]
+//! does not already offer, and is metered and audited the same way.
+//!
 //! # Rendezvous
 //!
 //! Each console's supervisor binds its own synchronous call endpoint under
@@ -112,10 +118,11 @@ pub const ELEVATE_MAX_REQUEST: usize = 2048;
 /// Most arguments one [`ElevateRequest::Run`] may carry.
 ///
 /// A containment bound, not a capacity: the vector exists so a caller can
-/// hand a store-writing tool the one change a user asked for, and every such
-/// invocation this system has is a handful of words. A vector a reviewer
-/// cannot read at a glance is not one worth running as another account.
-pub const ELEVATE_MAX_ARGS: usize = 16;
+/// hand a store-writing tool the changes a user asked for, and a staged
+/// change costs `configure` three words — its expectation, its key and its
+/// value — so twenty-one changes and the `--` before them fit.
+/// [`ELEVATE_MAX_ARGV_BYTES`] bounds the request whatever the count.
+pub const ELEVATE_MAX_ARGS: usize = 64;
 
 /// Longest single argument, in bytes.
 ///
@@ -507,6 +514,8 @@ const OPCODE_CAPTURE: u8 = 3;
 const OPCODE_AUTHORISERS: u8 = 4;
 /// Wire opcode naming an [`ElevateRequest::LaunchWired`] request.
 const OPCODE_LAUNCH_WIRED: u8 = 5;
+/// Wire opcode naming an [`ElevateRequest::VerifyAccount`] request.
+const OPCODE_VERIFY_ACCOUNT: u8 = 6;
 
 /// One elevation request, posted to the console's supervisor.
 ///
@@ -543,10 +552,10 @@ pub enum ElevateRequest<'a> {
     ///
     /// The same authority, re-authentication, signed load gate, run-as-uid
     /// and audit as [`Self::Run`]; the difference is the information flow,
-    /// which is why it is its own form. The child's standard output is
-    /// bound to a pipe the supervisor owns rather than the caller's
-    /// console, drained under [`ELEVATE_MAX_OUTPUT`], and returned as
-    /// [`ElevateReply::Captured`]. Its standard input is closed — a run
+    /// which is why it is its own form. The child's standard output and
+    /// standard error are bound to one pipe the supervisor owns rather than
+    /// the caller's console, drained under [`ELEVATE_MAX_OUTPUT`], and
+    /// returned as [`ElevateReply::Captured`]. Its standard input is closed — a run
     /// nobody can see cannot be prompting — and a run that prints more
     /// than the bound is answered [`ElevateReply::Overran`] with no bytes
     /// at all, never a truncation the caller could mistake for the whole.
@@ -570,6 +579,17 @@ pub enum ElevateRequest<'a> {
     /// primitive a screen lock needs and nothing more.
     Verify {
         /// The offered password for the caller's own account.
+        password: Secret<'a>,
+    },
+    /// Re-authenticate `username` against `password`; run nothing.
+    ///
+    /// A verified password reaches the kernel as every verification's does,
+    /// which keeps its NT hash for an account whose SMB sign-in waits for
+    /// one. Answered [`ElevateReply::Verified`].
+    VerifyAccount {
+        /// The account whose password is offered.
+        username: &'a str,
+        /// The offered password for that account.
         password: Secret<'a>,
     },
     /// Re-authenticate `username` and, on success, start `program` as that
@@ -681,6 +701,10 @@ impl<'a> ElevateRequest<'a> {
                 w.str(program)?;
             }
             Self::Verify { password } => w.str(password.expose())?,
+            Self::VerifyAccount { username, password } => {
+                w.str(username)?;
+                w.str(password.expose())?;
+            }
             Self::Authorisers { program, offset } => {
                 w.str(program)?;
                 w.u32(offset)?;
@@ -734,6 +758,12 @@ impl<'a> ElevateRequest<'a> {
                 }
                 2 + password.len()
             }
+            Self::VerifyAccount { username, password } => {
+                if username.is_empty() || password.is_empty() {
+                    return Err(Errno::LengthOutOfRange);
+                }
+                (2 + username.len()) + (2 + password.len())
+            }
             Self::Authorisers { program, .. } => {
                 if program.is_empty() {
                     return Err(Errno::LengthOutOfRange);
@@ -749,6 +779,7 @@ impl<'a> ElevateRequest<'a> {
         match *self {
             Self::Run { .. } => OPCODE_RUN,
             Self::Verify { .. } => OPCODE_VERIFY,
+            Self::VerifyAccount { .. } => OPCODE_VERIFY_ACCOUNT,
             Self::Launch { .. } => OPCODE_LAUNCH,
             Self::Capture { .. } => OPCODE_CAPTURE,
             Self::Authorisers { .. } => OPCODE_AUTHORISERS,
@@ -811,6 +842,14 @@ impl<'a> ElevateRequest<'a> {
                     return Err(Errno::LengthOutOfRange);
                 }
                 Self::Verify { password }
+            }
+            OPCODE_VERIFY_ACCOUNT => {
+                let username = r.str()?;
+                let password = Secret::new(r.str()?);
+                if username.is_empty() || password.is_empty() {
+                    return Err(Errno::LengthOutOfRange);
+                }
+                Self::VerifyAccount { username, password }
             }
             OPCODE_AUTHORISERS => {
                 let program = r.str()?;
@@ -882,7 +921,8 @@ pub enum ElevateReply<'a> {
     /// that account with its output bound to the supervisor's pipe, and it
     /// exited with this code having printed these bytes.
     ///
-    /// The output is the program's *whole* standard output: a run that
+    /// The output is *everything* the program wrote, its standard error
+    /// among it, so a refusal is read in the program's own words: a run that
     /// printed more than [`ELEVATE_MAX_OUTPUT`] answers [`Self::Overran`]
     /// instead, so a caller never reads a prefix as if it were the lot.
     /// The bytes are the program's, not the supervisor's — arbitrary,
@@ -1350,6 +1390,30 @@ mod tests {
     }
 
     #[test]
+    fn verify_account_round_trips_and_refuses_an_empty_field_both_ways() {
+        let req = ElevateRequest::VerifyAccount {
+            username: "ada",
+            password: Secret::new("hunter2"),
+        };
+        let mut buf = [0u8; ELEVATE_MAX_REQUEST];
+        let len = req.encode(&mut buf).expect("encodes");
+        assert_eq!(ElevateRequest::decode(&buf[..len]), Ok(req));
+        for (username, password) in [("", "p"), ("u", "")] {
+            assert_eq!(
+                ElevateRequest::VerifyAccount {
+                    username,
+                    password: Secret::new(password)
+                }
+                .encode(&mut buf),
+                Err(Errno::LengthOutOfRange)
+            );
+        }
+        // Opcode 6, an empty username, then "p".
+        let bytes = [1, 0, 6, 0, 0, 1, 0, b'p'];
+        assert_eq!(ElevateRequest::decode(&bytes), Err(Errno::LengthOutOfRange));
+    }
+
+    #[test]
     fn run_request_rejects_empty_fields_both_ways() {
         let mut buf = [0u8; ELEVATE_MAX_REQUEST];
         for req in [
@@ -1427,9 +1491,9 @@ mod tests {
             ElevateRequest::decode(&wrong[..len]),
             Err(Errno::OutOfRange)
         );
-        // Unknown opcode (one past the six the protocol defines).
+        // Unknown opcode (one past the seven the protocol defines).
         let mut unknown_opcode = buf;
-        unknown_opcode[2] = 6;
+        unknown_opcode[2] = 7;
         assert_eq!(
             ElevateRequest::decode(&unknown_opcode[..len]),
             Err(Errno::OutOfRange)

@@ -33,11 +33,9 @@ se `-a` ou `-A` for dado; quando há entradas ocultadas, emite-se uma
 nota no fluxo de informação padrão (fd 3), nunca na própria listagem.
 
 O formato longo (`-l`) apresenta os bits de tipo e permissão, o dono e
-o grupo, o tamanho, uma data e depois o nome. O dono e o grupo são ids
-numéricos: resolver nomes de conta exigiria a base de dados de
-utilizadores protegida por capacidade, que uma listagem não deve exigir,
-pelo que a saída corresponde ao recurso numérico da ferramenta GNU (`-n`
-produz o mesmo). A data é, por omissão, a hora de modificação; `-c`,
+o grupo, o tamanho, uma data e depois o nome. Os donos e os grupos
+são mostrados pelo nome, ou pelo número quando nenhuma conta ou grupo
+tem esse id. A data é, por omissão, a hora de modificação; `-c`,
 `-u` e `--time` escolhem qual das quatro datas é mostrada (e por qual se
 ordena), e `--time-style` — ou `--full-time` — define o seu formato. A
 coluna de contagem de ligações indica quantas entradas de diretório
@@ -114,9 +112,8 @@ aspas no estilo da listagem, tal como qualquer `:` que contenha.
 - `-l` — formato longo: bits de permissão, dono, grupo, tamanho e
   depois o nome.
 - `-m` — nomes separados por vírgulas, ajustados à largura de saída.
-- `-n, --numeric-uid-gid` — formato longo com dono e grupo numéricos;
-  implica `-l`. Aqui o dono e o grupo são sempre numéricos (ver
-  acima), pelo que corresponde a `-l`.
+- `-n, --numeric-uid-gid` — formato longo com todos os donos e grupos
+  mostrados pelo número; implica `-l`.
 - `-o` — formato longo sem a coluna do grupo; implica `-l`.
 - `-p` — acrescentar `/` aos diretórios.
 - `-N, --literal` — imprimir os nomes tal como são, sem aspas

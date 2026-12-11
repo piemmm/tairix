@@ -101,7 +101,7 @@ pub enum Disposition {
 }
 
 impl Disposition {
-    const fn code(self) -> u32 {
+    pub(crate) const fn code(self) -> u32 {
         match self {
             Self::Supersede => 0,
             Self::Open => 1,
@@ -112,7 +112,7 @@ impl Disposition {
         }
     }
 
-    const fn from_code(code: u32) -> Option<Self> {
+    pub(crate) const fn from_code(code: u32) -> Option<Self> {
         match code {
             0 => Some(Self::Supersede),
             1 => Some(Self::Open),
@@ -139,7 +139,7 @@ pub enum CreateAction {
 }
 
 impl CreateAction {
-    const fn code(self) -> u32 {
+    pub(crate) const fn code(self) -> u32 {
         match self {
             Self::Superseded => 0,
             Self::Opened => 1,
@@ -148,7 +148,7 @@ impl CreateAction {
         }
     }
 
-    const fn from_code(code: u32) -> Option<Self> {
+    pub(crate) const fn from_code(code: u32) -> Option<Self> {
         match code {
             0 => Some(Self::Superseded),
             1 => Some(Self::Opened),
@@ -250,6 +250,50 @@ mod name {
     pub const RECONNECT: [u8; 4] = *b"DH2C";
     pub const MAXIMAL_ACCESS: [u8; 4] = *b"MxAc";
     pub const DISK_ID: [u8; 4] = *b"QFid";
+    pub const ALLOCATION: [u8; 4] = *b"AlSi";
+    pub const SNAPSHOT: [u8; 4] = *b"TWrp";
+}
+
+/// The data lengths of the contexts only a server reads.
+const ALLOCATION_LEN: usize = 8;
+const SNAPSHOT_LEN: usize = 8;
+
+/// What a server reads of a create's contexts that this client never sends.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct Extras {
+    /// The bytes to reserve for a file the create makes or replaces.
+    pub allocation: Option<u64>,
+    /// Whether the create asks for a snapshot's version of the object.
+    pub snapshot: bool,
+}
+
+impl Extras {
+    /// The extras of the `CREATE` request `message`, header included.
+    ///
+    /// # Errors
+    ///
+    /// [`SmbError::Malformed`] as [`CreateRequest::decode`] refuses the
+    /// context list, or for one of these contexts of the wrong length.
+    pub fn decode(message: &[u8]) -> Result<Self, SmbError> {
+        let mut r = structure(message, 57)?;
+        r.skip(REQUEST_FIXED - 8 - 2)?;
+        let offset = usize::try_from(r.u32()?).map_err(|_| SmbError::Malformed)?;
+        let len = usize::try_from(r.u32()?).map_err(|_| SmbError::Malformed)?;
+        let mut extras = Self::default();
+        for context in read_contexts(message, offset, len)? {
+            match <[u8; 4]>::try_from(context.name) {
+                Ok(name::ALLOCATION) => {
+                    extras.allocation = Some(exactly(context.data, ALLOCATION_LEN)?.u64()?);
+                }
+                Ok(name::SNAPSHOT) => {
+                    exactly(context.data, SNAPSHOT_LEN)?;
+                    extras.snapshot = true;
+                }
+                _ => {}
+            }
+        }
+        Ok(extras)
+    }
 }
 
 /// The fixed part of a `CREATE` request's body, which its name follows.
@@ -515,8 +559,10 @@ impl CreateRequest {
                 }
             }
         }
-        if (oplock == OplockLevel::Lease) != request.lease.is_some() {
-            return Err(SmbError::Malformed);
+        // A lease context rides only on a lease request, and a lease request
+        // without one asks for none (MS-SMB2 §3.3.5.9.8).
+        if oplock != OplockLevel::Lease {
+            request.lease = None;
         }
         Ok(request)
     }

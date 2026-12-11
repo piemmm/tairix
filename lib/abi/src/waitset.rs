@@ -342,6 +342,39 @@ pub enum WaitSourceKind {
     /// **Level-triggered**, as [`Port`](Self::Port) is: taking the rows is
     /// what makes the member idle again.
     ConsoleDamage = 16,
+    /// Every lease the caller's **own** process holds (its `id` is always
+    /// `0`; any other refuses with the same oracle-free `NotFound` the other
+    /// kinds use).
+    ///
+    /// Ready while a break of one of them is pending: another process's open,
+    /// a truncation, or an unlink or rename asked for room a lease does not
+    /// leave. **Level-triggered**, as [`Port`](Self::Port) is: lowering each
+    /// breaking lease to the level its break asks for, or releasing it, makes
+    /// the member idle again; [`crate::SyscallNumber::FS_LEASE_BREAKS`] names
+    /// the descriptors and what each break asks.
+    LeaseBreak = 17,
+    /// Room on a regular file for an operation a lease held it back from
+    /// (its `id` is a [`LeaseRoom`](crate::LeaseRoom): a descriptor of the
+    /// caller's **own** open table naming the file — of any access, a
+    /// descriptor that only resolved it among them — and the most another
+    /// process's lease may hold). A descriptor naming anything else, an
+    /// unopened number, another task's descriptor and a level no lease can be
+    /// all refuse with the same oracle-free `NotFound` the other kinds use.
+    ///
+    /// Ready while every lease another process holds on the file is within
+    /// the level, or is past the end of the break asked of it — the bound
+    /// after which the operation asked again lowers it itself.
+    /// **Level-triggered**, as [`PortRoom`](Self::PortRoom) is, and for the
+    /// same reason: it is armed after the refusal, and an edge seeded then
+    /// could already have passed. Lowering or releasing a lease that was
+    /// breaking wakes it.
+    ///
+    /// It is what lets a server that must keep answering its other clients
+    /// refuse to wait for one lease (`OpenFlags::NONBLOCK`,
+    /// `UnlinkFlags::NONBLOCK`, `RenameFlags::NONBLOCK`) and still learn the
+    /// moment to ask again, without a thread parked in the operation and
+    /// without polling.
+    LeaseRoom = 18,
 }
 
 impl WaitSourceKind {
@@ -376,6 +409,8 @@ impl WaitSourceKind {
             14 => Ok(Self::Foreground),
             15 => Ok(Self::HardwareTree),
             16 => Ok(Self::ConsoleDamage),
+            17 => Ok(Self::LeaseBreak),
+            18 => Ok(Self::LeaseRoom),
             _ => Err(Errno::OutOfRange),
         }
     }
@@ -414,10 +449,12 @@ mod tests {
             WaitSourceKind::Foreground,
             WaitSourceKind::HardwareTree,
             WaitSourceKind::ConsoleDamage,
+            WaitSourceKind::LeaseBreak,
+            WaitSourceKind::LeaseRoom,
         ] {
             assert_eq!(WaitSourceKind::from_u32(kind.as_u32()), Ok(kind));
         }
-        assert_eq!(WaitSourceKind::from_u32(17), Err(Errno::OutOfRange));
+        assert_eq!(WaitSourceKind::from_u32(19), Err(Errno::OutOfRange));
         assert_eq!(WaitSourceKind::from_u32(u32::MAX), Err(Errno::OutOfRange));
     }
 

@@ -77,12 +77,12 @@ The crate provides:
   desktop that spelled one address two ways would be asking a reader which is
   the machine's — the `info:`/`state:` reads, the Switchboard's interface
   section and the Settings DNS pane all render through this.
-- `system_config` — the machine's boot-time configuration store, read through
-  the ungated `SYSTEM_CONFIG` query and parsed by `lib/sysconfig`, the engine
-  `configure` writes through. `Ok(None)` is an installation that has never had
-  a store, which means the documented defaults; a document outside the grammar
-  is refused whole, exactly as the tool refuses it. This is how a surface with
-  no filesystem authority shows what the machine is configured to be.
+- `config` — the machine configuration, read by the kernel itself
+  (`system_config_read`) and parsed by `lib/sysconfig`, the engine
+  `configure` writes through. `system_config` is a surface's reading:
+  `Ok(None)` is an installation that has never had a store, which means the
+  documented defaults; a document outside the grammar is refused whole,
+  exactly as the tool refuses it.
 - `display` — the desktop's spellings of a reading: `format_bytes`,
   `byte_parts`, `format_rate`, `percent`, `whole_percent` and
   `format_duration`. The Switchboard and the System Monitor screensaver both
@@ -104,16 +104,14 @@ The crate provides:
   a reader consumes, bounded so a caller can size a pipe write against it.
 
 - `config_reading` / `config_reading_of` / `ConfigReading` — the machine
-  configuration as a service acting on it reads it, through the
-  `SYSTEM_CONFIG` relay or from a read of its own: the document, a store not
-  served yet, a document refused, or a service out of reach. One mapping
-  serves both sources.
+  configuration as a service acting on it reads it: the document, a store not
+  served yet, a document refused, or a store that could not be read.
 - `ConfigFollower` — what of the configuration is in force across readings:
   the documented defaults while the store is not served and nothing has been
   read, nothing while the first readings fail, the last word through a store
-  that goes away or a reading that fails, an unanswered reading asked again
-  (`unanswered_again`) until it is answered, and the start of a run of refused
-  readings (`refusal_began`), which a service states once.
+  that goes away or a reading that fails, a store that could not be read read
+  again (`unanswered_again`) until it answers, and the start of a run of
+  refused readings (`refusal_began`), which a service states once.
 
 Each consuming tool keeps its own argument grammar, usage banner, and error
 enum; this crate owns only the parts they share.

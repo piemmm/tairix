@@ -10,12 +10,18 @@
 //!
 //! One wait-set: the delivery port the stack posts datagrams and link events
 //! to — registered only while the front will take them — the port fetch
-//! connections' events arrive on, the decoder's two pipe ends, registered as
-//! its session wants them, the discovery endpoint, the exits of its clients,
-//! room in each client port a doorbell is owed to — watched only while one
-//! is, and changed only for a port whose count crossed zero — and a timeout
-//! for the one instant the front must next act by, a doorbell's memory retry
-//! among them. The loop parks; it never polls.
+//! connections' events and its publications' watch releases arrive on, the
+//! decoder's two pipe ends, registered as its session wants them, the
+//! discovery endpoint, the exits of its clients, room in each client port a
+//! doorbell is owed to — watched only while one is, and changed only for a
+//! port whose count crossed zero — the network and configuration notices, its
+//! own signal intake, and a timeout for the one instant the front must next
+//! act by, a doorbell's memory retry among them. The loop parks; it never
+//! polls.
+//!
+//! Asked to stop, it withdraws everything it announces and waits — bounded —
+//! for the decoder to send the last goodbye, so a peer drops this computer's
+//! records at once rather than when their lifetimes run out.
 //!
 //! On the host it is an inert stub so `cargo build --workspace`, clippy, and
 //! fmt still cover the file.
@@ -26,16 +32,27 @@
 
 #[cfg(all(freestanding, feature = "program"))]
 mod program {
+    extern crate alloc;
+
+    use alloc::string::String;
+    use alloc::vec::Vec;
     use core::fmt::Write as _;
 
     use tairix_abi::discovery_ipc::{
         DISCOVERY_ENDPOINT, DISCOVERY_MAX_REPLY, DISCOVERY_MAX_REQUEST,
     };
     use tairix_abi::discovery_policy::{DISCOVERY_POLICY_MAX, DISCOVERY_POLICY_PATH};
-    use tairix_abi::net::{SocketAddr, SocketDatagram, SocketId, SocketStreamEvent};
-    use tairix_abi::net_ipc::{address_parts, NetAddrFamily, IF_NAME_LEN};
+    use tairix_abi::net::{
+        SocketAddr, SocketDatagram, SocketId, SocketStreamEvent, SocketType, WatchedEndpoint,
+    };
+    use tairix_abi::net_ipc::{
+        address_parts, NetAddrFamily, NetInterfaceStateRecord, NetstackRequest, IF_NAME_LEN,
+        NETSTACK_ENDPOINT, NETSTACK_LIST_LIMIT_MAX, NETSTACK_MAX_REPLY,
+    };
+    use tairix_abi::notice::NoticeTopic;
+    use tairix_abi::reply::decode_page_reply;
     use tairix_abi::waitset::{WaitSetOp, WaitSourceKind};
-    use tairix_abi::{Errno, FieldValue, Origin, ProcId};
+    use tairix_abi::{Errno, FieldValue, Origin, ProcId, SignalIntakeOp};
     use tairix_caps::CapabilitySet;
     use tairix_discoveryd::decoder::Decoder;
     use tairix_discoveryd::events::{GRANTS_REFUSED, SERVICE_STARTED, SERVICE_UNAVAILABLE};
@@ -75,6 +92,16 @@ mod program {
     const TOKEN_EXIT: u64 = 5;
     const TOKEN_ROOM: u64 = 6;
     const TOKEN_STREAM: u64 = 7;
+    const TOKEN_NETWORK: u64 = 8;
+    const TOKEN_CONFIGURATION: u64 = 9;
+    const TOKEN_SIGNAL: u64 = 10;
+
+    /// Pages of interfaces read at most: far past every interface a machine
+    /// holds, so a reply that never ends cannot hold the loop.
+    const INTERFACE_PAGES_MAX: u32 = 64;
+
+    /// How long a read of the stack's interfaces may wait on it.
+    const INTERFACES_WITHIN_NS: u64 = tairix_abi::time::NANOS_PER_SEC_U64;
 
     /// The audit sink every record is written through.
     static LOG_SINK: LogSink = LogSink;
@@ -137,6 +164,64 @@ mod program {
 
         fn watch(&mut self, peer: ProcId) -> Result<(), Errno> {
             tairix_rt::peer_watch(peer)
+        }
+
+        fn watch_endpoint(
+            &mut self,
+            owner: ProcId,
+            family: NetAddrFamily,
+            port: u16,
+            sock_type: SocketType,
+        ) -> Result<WatchedEndpoint, Errno> {
+            let endpoint = SocketAddr {
+                family,
+                addr: [0; 16],
+                port,
+            };
+            tairix_rt::net::watch(owner, endpoint, sock_type, self.stream_port)
+        }
+
+        fn unwatch(&mut self, watch: SocketId) {
+            let _ = tairix_rt::net::close(watch);
+        }
+
+        fn discovery_interfaces(&mut self) -> Result<Vec<NetInterfaceStateRecord>, Errno> {
+            let mut records = Vec::new();
+            let mut reply = [0u8; NETSTACK_MAX_REPLY];
+            for page in 0..INTERFACE_PAGES_MAX {
+                let offset = page * u32::from(NETSTACK_LIST_LIMIT_MAX);
+                let request = NetstackRequest::DiscoveryInterfaces {
+                    offset,
+                    limit: NETSTACK_LIST_LIMIT_MAX,
+                };
+                let len = tairix_rt::call_within(
+                    NETSTACK_ENDPOINT,
+                    &request.to_le_bytes(),
+                    &mut reply,
+                    INTERFACES_WITHIN_NS,
+                )?;
+                let (count, body) = decode_page_reply(
+                    &reply[..len],
+                    NetInterfaceStateRecord::WIRE_LEN,
+                    NETSTACK_LIST_LIMIT_MAX,
+                )?;
+                records
+                    .try_reserve(usize::from(count))
+                    .map_err(|_| Errno::OutOfMemory)?;
+                for chunk in body.as_chunks::<{ NetInterfaceStateRecord::WIRE_LEN }>().0 {
+                    records.push(NetInterfaceStateRecord::from_bytes(chunk)?);
+                }
+                if count < NETSTACK_LIST_LIMIT_MAX {
+                    return Ok(records);
+                }
+            }
+            Ok(records)
+        }
+
+        fn hostname(&mut self) -> Result<Vec<u8>, Errno> {
+            tairix_procinfo::hostname(&tairix_procinfo::IpcTransport)
+                .map(String::into_bytes)
+                .map_err(|_| Errno::NotFound)
         }
     }
 
@@ -430,6 +515,9 @@ mod program {
         ) else {
             return unavailable("the front's buffers could not be committed");
         };
+        if !follow(set) {
+            return unavailable("the notices and signals it follows could not be watched");
+        }
         tairix_log::log(
             &LOG_SINK,
             &Event {
@@ -439,7 +527,30 @@ mod program {
                 fields: &families,
             },
         );
+        let now = tairix_rt::clock_get();
+        front.on_configuration(now);
+        front.on_interfaces(now);
         serve(&mut front, set, deliver, stream_port)
+    }
+
+    /// Watch the notices whose moves change what is announced, and this
+    /// process's own signal intake, which is how the service manager asks it
+    /// to stop.
+    fn follow(set: u64) -> bool {
+        let notice = |topic: NoticeTopic, token| {
+            tairix_rt::waitset_ctl(
+                set,
+                WaitSetOp::Add,
+                WaitSourceKind::SystemNotice,
+                u64::from(topic.as_u32()),
+                token,
+            ) == 0
+        };
+        notice(NoticeTopic::Network, TOKEN_NETWORK)
+            && notice(NoticeTopic::Configuration, TOKEN_CONFIGURATION)
+            && tairix_rt::signal_intake(SignalIntakeOp::Enable) == 0
+            && tairix_rt::waitset_ctl(set, WaitSetOp::Add, WaitSourceKind::Signal, 0, TOKEN_SIGNAL)
+                == 0
     }
 
     /// Serve for the life of the service, returning only the exit code of a
@@ -453,13 +564,19 @@ mod program {
     where
         L: tairix_sandbox::supervise::SessionLauncher,
     {
-        let (Some(mut scratch), Some(mut stream), Some(mut request), Some(mut reply)) = (
+        let (Some(scratch), Some(stream), Some(request), Some(reply)) = (
             fallible::filled(SocketDatagram::MAX_WIRE_LEN, 0u8),
             fallible::filled(SocketStreamEvent::MAX_WIRE_LEN, 0u8),
             fallible::filled(DISCOVERY_MAX_REQUEST, 0u8),
             fallible::filled(DISCOVERY_MAX_REPLY, 0u8),
         ) else {
             return unavailable("the receive buffers could not be committed");
+        };
+        let mut buffers = Buffers {
+            scratch,
+            stream,
+            request,
+            reply,
         };
         let mut members = SessionMembers::new(set, TOKEN_READ, TOKEN_WRITE);
         let mut port_armed = false;
@@ -516,45 +633,77 @@ mod program {
             let waited = tairix_rt::waitset_wait(set, timeout, &mut token);
             let now = tairix_rt::clock_get();
             if waited == 0 {
-                match token {
-                    TOKEN_PORT => {
-                        // Bounded, so a segment that refills the mailbox as
-                        // fast as it drains cannot keep the loop from the
-                        // decoder's pipes, its clients, or its timer.
-                        for _ in 0..DELIVER_CAPACITY {
-                            if !front.wants_deliveries() {
-                                break;
-                            }
-                            let Ok(delivery) = tairix_rt::net::recv(deliver, &mut scratch) else {
-                                break;
-                            };
-                            front.on_delivery(now, &delivery);
-                        }
-                    }
-                    TOKEN_STREAM => {
-                        for _ in 0..STREAM_CAPACITY {
-                            let Ok(event) = tairix_rt::net::stream_recv(stream_port, &mut stream)
-                            else {
-                                break;
-                            };
-                            front.on_stream(now, &event);
-                        }
-                    }
-                    TOKEN_READ => front.on_decoder_readable(now),
-                    TOKEN_WRITE => front.on_decoder_writable(now),
-                    TOKEN_CALL => serve_call(front, now, &mut request, &mut reply),
-                    TOKEN_EXIT => {
-                        while let Ok(peer) = tairix_rt::peer_exit_take() {
-                            front.on_peer_exit(now, peer);
-                        }
-                    }
-                    TOKEN_ROOM => front.retry_rings(),
-                    _ => {}
-                }
+                on_token(front, token, now, (deliver, stream_port), &mut buffers);
             } else if Errno::from_syscall(waited) != Errno::TimedOut {
                 // A dead wait-set would degrade the loop into a busy poll.
                 return unavailable("the reactor wait-set failed");
             }
+            if front.retired(tairix_rt::clock_get()) {
+                return 0;
+            }
+        }
+    }
+
+    /// The loop's receive buffers.
+    struct Buffers {
+        scratch: Vec<u8>,
+        stream: Vec<u8>,
+        request: Vec<u8>,
+        reply: Vec<u8>,
+    }
+
+    /// Carry out what the wait-set member `token` became ready for; `ports`
+    /// are the delivery port and the fetch connections' port.
+    fn on_token<L>(
+        front: &mut Front<L, LogSink, RtHost>,
+        token: u64,
+        now: u64,
+        (deliver, stream_port): (u64, u64),
+        buffers: &mut Buffers,
+    ) where
+        L: tairix_sandbox::supervise::SessionLauncher,
+    {
+        match token {
+            TOKEN_PORT => {
+                // Bounded, so a segment that refills the mailbox as fast as it
+                // drains cannot keep the loop from the decoder's pipes, its
+                // clients, or its timer.
+                for _ in 0..DELIVER_CAPACITY {
+                    if !front.wants_deliveries() {
+                        break;
+                    }
+                    let Ok(delivery) = tairix_rt::net::recv(deliver, &mut buffers.scratch) else {
+                        break;
+                    };
+                    front.on_delivery(now, &delivery);
+                }
+            }
+            TOKEN_STREAM => {
+                for _ in 0..STREAM_CAPACITY {
+                    let Ok(event) = tairix_rt::net::stream_recv(stream_port, &mut buffers.stream)
+                    else {
+                        break;
+                    };
+                    front.on_stream(now, &event);
+                }
+            }
+            TOKEN_READ => front.on_decoder_readable(now),
+            TOKEN_WRITE => front.on_decoder_writable(now),
+            TOKEN_CALL => serve_call(front, now, &mut buffers.request, &mut buffers.reply),
+            TOKEN_EXIT => {
+                while let Ok(peer) = tairix_rt::peer_exit_take() {
+                    front.on_peer_exit(now, peer);
+                }
+            }
+            TOKEN_ROOM => front.retry_rings(),
+            TOKEN_NETWORK => front.on_interfaces(now),
+            TOKEN_CONFIGURATION => front.on_configuration(now),
+            TOKEN_SIGNAL => {
+                // Every signal observed is a request to stop.
+                let _ = tairix_rt::signal_intake(SignalIntakeOp::Take);
+                front.retire(now);
+            }
+            _ => {}
         }
     }
 

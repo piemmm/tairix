@@ -1,11 +1,12 @@
 //! Unit tests for SPNEGO, held to the tokens a Windows client and server
 //! exchanged.
 
+use alloc::vec;
 use alloc::vec::Vec;
 
 use tairix_der::Writer;
 
-use super::{initial, mech_list, offered, response, NegState, Reply, OID};
+use super::{accept, hints, initial, mech_list, offered, response, Init, NegState, Reply, OID};
 use crate::ntlm;
 use crate::vectors::{bytes, qts_tokens, windows_ntlm};
 use crate::SmbError;
@@ -75,34 +76,20 @@ fn sambas_hints_offer_ntlm_past_its_placeholder_hint() {
     assert_eq!(offered(&hints).expect("decodes"), [ntlm::OID]);
 }
 
-/// `negTokenInit2` hints listing `mechanisms`, as `write` adds to them.
-fn hints(mechanisms: &[&[u8]]) -> Vec<u8> {
-    let mut w = Writer::new();
-    w.constructed(tairix_der::Tag::application(0), |w| {
-        w.oid(OID);
-        w.explicit(0, |w| {
-            w.sequence(|w| {
-                w.explicit(0, |w| {
-                    w.sequence(|w| {
-                        for mechanism in mechanisms {
-                            w.oid(mechanism);
-                        }
-                    });
-                });
-            });
-        });
-    });
-    w.finish().expect("encodes")
-}
-
 #[test]
 fn hints_are_bounded_and_belong_to_spnego() {
     let many: Vec<&[u8]> = core::iter::repeat_n(ntlm::OID, 17).collect();
-    assert_eq!(offered(&hints(&many)), Err(SmbError::TooLarge));
-    assert_eq!(offered(&hints(&many[..16])).map(|m| m.len()), Ok(16));
-    assert_eq!(offered(&hints(&[])), Ok(Vec::new()));
+    assert_eq!(
+        offered(&hints(&many).expect("encodes")),
+        Err(SmbError::TooLarge)
+    );
+    assert_eq!(
+        offered(&hints(&many[..16]).expect("encodes")).map(|m| m.len()),
+        Ok(16)
+    );
+    assert_eq!(offered(&hints(&[]).expect("encodes")), Ok(Vec::new()));
 
-    let mut foreign = hints(&[ntlm::OID]);
+    let mut foreign = hints(&[ntlm::OID]).expect("encodes");
     let at = foreign
         .windows(OID.len())
         .position(|window| window == OID)
@@ -133,5 +120,104 @@ fn a_malformed_or_foreign_reply_is_refused() {
         (Vec::new(), SmbError::Malformed),
     ] {
         assert_eq!(Reply::decode(&token), Err(err), "{token:02x?}");
+    }
+}
+
+#[test]
+fn an_initial_token_reads_back_its_mechanisms_and_token() {
+    let windows = windows_ntlm();
+    let token = initial(ntlm::OID, &windows.negotiate).expect("encodes");
+    let init = Init::decode(&token).expect("decodes");
+    assert_eq!(init.mechanisms, [ntlm::OID]);
+    assert_eq!(init.mech_types, mech_list(ntlm::OID).expect("encodes"));
+    assert_eq!(init.token, Some(&windows.negotiate[..]));
+
+    let mut w = Writer::new();
+    w.constructed(tairix_der::Tag::application(0), |w| {
+        w.oid(OID);
+        w.explicit(0, |w| {
+            w.sequence(|w| {
+                w.explicit(0, |w| {
+                    w.sequence(|w| {
+                        w.oid(NEGOEX);
+                        w.oid(ntlm::OID);
+                    });
+                });
+            });
+        });
+    });
+    let tokenless = w.finish().expect("encodes");
+    let init = Init::decode(&tokenless).expect("decodes");
+    assert_eq!(
+        (init.mechanisms, init.token),
+        (vec![NEGOEX, ntlm::OID], None)
+    );
+}
+
+#[test]
+fn a_malformed_or_empty_initial_token_is_refused() {
+    let windows = windows_ntlm();
+    let token = initial(ntlm::OID, &windows.negotiate).expect("encodes");
+    let mut trailing = token.clone();
+    trailing.push(0);
+    let mut empty_list = Writer::new();
+    empty_list.constructed(tairix_der::Tag::application(0), |w| {
+        w.oid(OID);
+        w.explicit(0, |w| w.sequence(|w| w.explicit(0, |w| w.sequence(|_| {}))));
+    });
+    let many: Vec<&[u8]> = core::iter::repeat_n(ntlm::OID, 17).collect();
+    let mut long = Writer::new();
+    long.constructed(tairix_der::Tag::application(0), |w| {
+        w.oid(OID);
+        w.explicit(0, |w| {
+            w.sequence(|w| {
+                w.explicit(0, |w| {
+                    w.sequence(|w| {
+                        for mechanism in &many {
+                            w.oid(mechanism);
+                        }
+                    });
+                });
+            });
+        });
+    });
+    for (bytes, err) in [
+        (trailing, SmbError::Malformed),
+        (empty_list.finish().expect("encodes"), SmbError::Malformed),
+        (long.finish().expect("encodes"), SmbError::TooLarge),
+        (token[..12].to_vec(), SmbError::Malformed),
+        (response(b"t", b"m").expect("encodes"), SmbError::Malformed),
+    ] {
+        assert_eq!(Init::decode(&bytes), Err(err), "{bytes:02x?}");
+    }
+}
+
+#[test]
+fn an_acceptors_reply_reads_back_as_it_was_written() {
+    for (state, mechanism, token, mic) in [
+        (
+            NegState::AcceptIncomplete,
+            Some(ntlm::OID),
+            Some(&b"challenge"[..]),
+            None,
+        ),
+        (
+            NegState::AcceptCompleted,
+            None,
+            None,
+            Some(&b"0123456789abcdef"[..]),
+        ),
+        (NegState::Reject, None, None, None),
+    ] {
+        let bytes = accept(state, mechanism, token, mic).expect("encodes");
+        assert_eq!(
+            Reply::decode(&bytes).expect("decodes"),
+            Reply {
+                state: Some(state),
+                mechanism,
+                token,
+                mic,
+            }
+        );
     }
 }

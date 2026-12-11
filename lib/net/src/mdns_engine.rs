@@ -150,8 +150,9 @@ const PEER_REPLY_RATE: u32 = 4;
 const LINK_REPLY_BURST: u32 = 40;
 const LINK_REPLY_RATE: u32 = 20;
 
-/// Lifecycle events the engine surfaces for the caller to log and act on.
-const MAX_EVENTS: usize = 8;
+/// A publication's lifecycle edges the caller has not taken yet.
+const UNTOLD_RENAMED: u8 = 1;
+const UNTOLD_ESTABLISHED: u8 = 2;
 
 /// Records compared before two probing hosts are treated as proposing the
 /// same thing. A fixed bound on the work one probe datagram can ask for.
@@ -264,6 +265,8 @@ pub enum PublishError {
     /// per pair: consumers wanting the same answer share the one that
     /// exists.
     Duplicate,
+    /// No publication of that id is held, or it is being withdrawn.
+    NotHeld,
 }
 
 /// How one question's answer set moved.
@@ -353,6 +356,17 @@ struct Group {
     /// The announcement interval, doubling as RFC 6762 §8.3 allows.
     interval: u128,
     renames: u8,
+    /// [`UNTOLD_RENAMED`] and [`UNTOLD_ESTABLISHED`], until taken.
+    untold: u8,
+}
+
+impl Group {
+    /// Whether the group has a step due at `next_at`. A probing group with
+    /// no probe left still has one: the quiet quarter second after its last
+    /// probe that decides the name is ours (RFC 6762 §8.1).
+    fn scheduled(&self) -> bool {
+        self.remaining > 0 || self.state == ServiceState::Probing
+    }
 }
 
 /// One continuous question this host asks.
@@ -738,7 +752,11 @@ pub struct MdnsEngine {
     replies: PeerBudgets<IpAddr, MAX_TRACKED_PEERS>,
     /// What continuing known-answer lists may cost.
     continuations: TokenBucket,
-    events: ArrayVec<MdnsEvent, MAX_EVENTS>,
+    /// Publications given up whose caller has not been told. Each is charged
+    /// against [`MAX_PUBLISHED`] until taken, which is what bounds them.
+    exhausted: ArrayVec<PublishId, MAX_PUBLISHED>,
+    /// Groups holding an edge not yet taken.
+    untold: usize,
     /// When the latest conflicts were heard, oldest first.
     conflicts: ArrayVec<u128, CONFLICT_STORM>,
     next_id: u32,
@@ -764,7 +782,8 @@ impl MdnsEngine {
                 LINK_REPLY_RATE,
             ),
             continuations: TokenBucket::new(CONTINUATION_BURST, CONTINUATION_RATE),
-            events: ArrayVec::new(),
+            exhausted: ArrayVec::new(),
+            untold: 0,
             conflicts: ArrayVec::new(),
             next_id: 0,
         }
@@ -790,9 +809,50 @@ impl MdnsEngine {
         self.questions.compared.take()
     }
 
-    /// The next lifecycle event, oldest first.
+    /// The next lifecycle edge: publications given up first, then each live
+    /// publication's rename before its establishment.
+    ///
+    /// Edges coalesce rather than queue, so none is lost however long the
+    /// caller waits: a publication renamed twice is told once, with
+    /// [`Self::name_of`] saying where it is now, and an establishment a
+    /// conflict undid before it was taken is not told at all.
     pub fn take_event(&mut self) -> Option<MdnsEvent> {
-        self.events.remove(0)
+        if let Some(id) = self.exhausted.remove(0) {
+            return Some(MdnsEvent::ConflictBudgetExhausted { id });
+        }
+        if self.untold == 0 {
+            return None;
+        }
+        let index = self.groups.iter().position(|group| group.untold != 0)?;
+        let group = &self.groups[index];
+        let (id, edge) = (group.id, group.untold & group.untold.wrapping_neg());
+        self.untell(index, edge);
+        Some(if edge == UNTOLD_RENAMED {
+            MdnsEvent::Renamed { id }
+        } else {
+            MdnsEvent::Established { id }
+        })
+    }
+
+    /// Note an edge for the caller, coalesced with any it has not taken.
+    fn tell(&mut self, index: usize, edge: u8) {
+        let group = &mut self.groups[index];
+        if group.untold == 0 {
+            self.untold += 1;
+        }
+        group.untold |= edge;
+    }
+
+    /// Withdraw an edge not yet taken.
+    fn untell(&mut self, index: usize, edge: u8) {
+        let group = &mut self.groups[index];
+        if group.untold & edge == 0 {
+            return;
+        }
+        group.untold &= !edge;
+        if group.untold == 0 {
+            self.untold -= 1;
+        }
     }
 
     /// Where a publication is in its lifecycle, or `None` for an id this
@@ -807,6 +867,12 @@ impl MdnsEngine {
     #[must_use]
     pub fn name_of(&self, id: PublishId) -> Option<Name> {
         self.group(id).map(|group| group.name)
+    }
+
+    /// Whether anything is published, or still being withdrawn.
+    #[must_use]
+    pub fn is_publishing(&self) -> bool {
+        !self.groups.is_empty()
     }
 
     /// Publish `data` at `name`.
@@ -839,45 +905,14 @@ impl MdnsEngine {
         if data.is_empty() {
             return Err(PublishError::NoRecords);
         }
-        let extra = usize::from(unique);
-        if self.published.len() + data.len() + extra > MAX_PUBLISHED {
-            return Err(PublishError::TooMany);
-        }
-        self.published
-            .try_reserve(data.len() + extra)
-            .map_err(|_| PublishError::NoMemory)?;
+        self.make_room(self.published.len() + data.len() + usize::from(unique))?;
         self.groups
             .try_reserve(1)
             .map_err(|_| PublishError::NoMemory)?;
 
-        let id = PublishId(self.next_id);
-        self.next_id = self.next_id.wrapping_add(1);
+        let id = self.mint();
         let now_ns = nanos(now);
-        for item in data {
-            self.published.push(Published {
-                record: if unique {
-                    Record::unique(name, *item)
-                } else {
-                    Record::shared(name, *item)
-                },
-                group: id,
-                derived: false,
-                last_sent: None,
-            });
-        }
-        if unique {
-            let mut bitmap = TypeBitmap::new();
-            for item in data {
-                bitmap.insert(item.record_type());
-            }
-            bitmap.insert(RecordType::Nsec);
-            self.published.push(Published {
-                record: Record::unique(name, RData::Nsec(bitmap)),
-                group: id,
-                derived: true,
-                last_sent: None,
-            });
-        }
+        self.attach(id, &name, unique, data);
 
         let (state, delay) = if unique {
             (ServiceState::Probing, jitter(rng, 0, PROBE_FIRST_DELAY_MAX))
@@ -894,25 +929,175 @@ impl MdnsEngine {
             remaining: if unique { PROBE_COUNT } else { ANNOUNCE_COUNT },
             interval: ANNOUNCE_INTERVAL,
             renames: 0,
+            untold: 0,
         });
         Ok(id)
     }
 
+    /// Replace a publication's records, keeping the name it holds now
+    /// (RFC 6762 §8.4).
+    ///
+    /// A claimed name is not probed again; its announcements are repeated so
+    /// neighbouring caches learn the change. A unique publication's
+    /// cache-flush bit retires the old data with no goodbye; a shared one's
+    /// old records are sent their goodbyes first, because nothing else would
+    /// retire them. A name still being probed for simply probes with the new
+    /// data.
+    ///
+    /// # Errors
+    ///
+    /// [`PublishError::NoRecords`] for an empty `data`,
+    /// [`PublishError::NotHeld`] for an id not held or being withdrawn,
+    /// [`PublishError::TooMany`] when the records would not fit
+    /// [`MAX_PUBLISHED`], and [`PublishError::NoMemory`] when the allocator
+    /// refuses.
+    pub fn update(
+        &mut self,
+        now: Duration64,
+        id: PublishId,
+        data: &[RData],
+    ) -> Result<(), PublishError> {
+        if data.is_empty() {
+            return Err(PublishError::NoRecords);
+        }
+        let Some(index) = self
+            .groups
+            .iter()
+            .position(|group| group.id == id && group.state != ServiceState::Retiring)
+        else {
+            return Err(PublishError::NotHeld);
+        };
+        let (name, kind, unique) = {
+            let group = &self.groups[index];
+            (group.name, group.kind, group.unique)
+        };
+        let mut held = 0usize;
+        let mut sent = false;
+        for published in self.published.iter().filter(|p| p.group == id) {
+            held += 1;
+            sent |= published.last_sent.is_some();
+        }
+        let goodbyes = !unique && sent;
+        let kept = if goodbyes {
+            self.published.len()
+        } else {
+            self.published.len() - held
+        };
+        self.make_room(kept + data.len() + usize::from(unique))?;
+        if goodbyes {
+            self.groups
+                .try_reserve(1)
+                .map_err(|_| PublishError::NoMemory)?;
+        }
+
+        let now_ns = nanos(now);
+        let index = if goodbyes {
+            let retiring = self.mint();
+            for published in self.published.iter_mut().filter(|p| p.group == id) {
+                published.group = retiring;
+            }
+            self.drop_pending_of(retiring);
+            // Walked before the replacement, so the goodbyes lead.
+            self.groups.insert(
+                index,
+                Group {
+                    id: retiring,
+                    name,
+                    kind,
+                    unique: false,
+                    state: ServiceState::Retiring,
+                    next_at: now_ns,
+                    remaining: GOODBYE_COUNT,
+                    interval: ANNOUNCE_INTERVAL,
+                    renames: 0,
+                    untold: 0,
+                },
+            );
+            index + 1
+        } else {
+            self.drop_records(id);
+            index
+        };
+        self.attach(id, &name, unique, data);
+        let group = &mut self.groups[index];
+        if matches!(group.state, ServiceState::Announcing | ServiceState::Live) {
+            group.state = ServiceState::Announcing;
+            group.remaining = ANNOUNCE_COUNT;
+            group.interval = ANNOUNCE_INTERVAL;
+            group.next_at = now_ns;
+        }
+        Ok(())
+    }
+
+    /// Refuse a published set that would grow to `records` with no room for
+    /// it, and reserve the room otherwise.
+    fn make_room(&mut self, records: usize) -> Result<(), PublishError> {
+        if records + self.exhausted.len() > MAX_PUBLISHED {
+            return Err(PublishError::TooMany);
+        }
+        self.published
+            .try_reserve(records.saturating_sub(self.published.len()))
+            .map_err(|_| PublishError::NoMemory)
+    }
+
+    fn mint(&mut self) -> PublishId {
+        let id = PublishId(self.next_id);
+        self.next_id = self.next_id.wrapping_add(1);
+        id
+    }
+
+    /// Add `data` at `name` under `id`, and the `NSEC` a unique name asserts
+    /// exactly what it holds with (RFC 6762 §6.1). The room is the caller's to
+    /// have made.
+    fn attach(&mut self, id: PublishId, name: &Name, unique: bool, data: &[RData]) {
+        for item in data {
+            self.published.push(Published {
+                record: if unique {
+                    Record::unique(*name, *item)
+                } else {
+                    Record::shared(*name, *item)
+                },
+                group: id,
+                derived: false,
+                last_sent: None,
+            });
+        }
+        if unique {
+            let mut bitmap = TypeBitmap::new();
+            for item in data {
+                bitmap.insert(item.record_type());
+            }
+            bitmap.insert(RecordType::Nsec);
+            self.published.push(Published {
+                record: Record::unique(*name, RData::Nsec(bitmap)),
+                group: id,
+                derived: true,
+                last_sent: None,
+            });
+        }
+    }
+
     /// Withdraw a publication, sending the RFC 6762 §10.1 goodbyes so every
     /// querier drops it now rather than when its TTL runs out.
+    ///
+    /// Its edges not yet taken go with it: the caller asked for it gone.
     pub fn withdraw(&mut self, now: Duration64, id: PublishId) {
-        let now_ns = nanos(now);
-        let Some(group) = self.groups.iter_mut().find(|group| group.id == id) else {
+        let Some(index) = self.groups.iter().position(|group| group.id == id) else {
             return;
         };
         // A name that was never established has nothing to take back.
-        if matches!(group.state, ServiceState::Probing | ServiceState::Deferred) {
+        if matches!(
+            self.groups[index].state,
+            ServiceState::Probing | ServiceState::Deferred
+        ) {
             self.forget(id);
             return;
         }
+        self.untell(index, UNTOLD_RENAMED | UNTOLD_ESTABLISHED);
+        let group = &mut self.groups[index];
         group.state = ServiceState::Retiring;
         group.remaining = GOODBYE_COUNT;
-        group.next_at = now_ns;
+        group.next_at = nanos(now);
     }
 
     /// Ask a continuous question under the caller's `id`, re-asked on the RFC
@@ -979,7 +1164,7 @@ impl MdnsEngine {
             earliest = earliest.min(known.at);
         }
         for group in &self.groups {
-            if group.remaining > 0 {
+            if group.scheduled() {
                 earliest = earliest.min(group.next_at);
             }
         }
@@ -1053,7 +1238,7 @@ impl MdnsEngine {
             // A responder sends from 5353 (RFC 6762 §11); a response from
             // any other port is a resolver's or a forger's, never an answer.
             if sender.port == PORT {
-                self.on_response(now, &message, sender, answers);
+                self.on_response(now, &message, sender, rng, answers);
             }
             return None;
         }
@@ -1079,16 +1264,21 @@ impl MdnsEngine {
         now: Duration64,
         message: &Message<'_>,
         sender: Sender,
+        rng: &mut dyn FnMut() -> u32,
         answers: &mut dyn FnMut(&Answer<'_>),
     ) {
+        let mut answerable = self.answerable();
         for (section, record) in message.records() {
             if section == Section::Authority {
                 continue;
             }
             if self.conflicts_with_ours(&record) {
                 self.on_conflict(now, &record);
+                // A conflict re-probes, renames, or drops records.
+                answerable = self.answerable();
                 continue;
             }
+            self.rescue(nanos(now), &record, &answerable, rng);
             let keyed = self.cache.keyed(&record);
             let watcher = self.questions.watcher(keyed);
             let learned =
@@ -1121,6 +1311,38 @@ impl MdnsEngine {
                 self.suppress_pending(&record);
             }
         }
+    }
+
+    /// RFC 6762 §6.6: a peer asserting one of our records with under half
+    /// the lifetime we give it — a goodbye above all — would have the
+    /// segment drop it early, so ours goes to the group again. A shared
+    /// record waits the shared-answer jitter, so the responders rescuing it
+    /// together are heard once.
+    fn rescue(
+        &mut self,
+        now_ns: u128,
+        record: &Record,
+        answerable: &BitSet256,
+        rng: &mut dyn FnMut() -> u32,
+    ) {
+        let mut rescued = BitSet256::new();
+        let mut shared = false;
+        for bit in answerable {
+            let Some(published) = self.published.get(usize::from(bit)) else {
+                continue;
+            };
+            if published.record.same_record(record) && record.ttl < published.record.ttl / 2 {
+                rescued.insert(bit);
+                shared |= !published.record.cache_flush;
+            }
+        }
+        let delay = if shared {
+            jitter(rng, RESPONSE_JITTER_MIN, RESPONSE_JITTER_SPAN)
+        } else {
+            0
+        };
+        self.pending
+            .schedule(&rescued, now_ns.saturating_add(delay), &BitSet256::new());
     }
 
     /// Whether `record` claims a unique name of ours with data we did not
@@ -1178,23 +1400,18 @@ impl MdnsEngine {
                 group.remaining = PROBE_COUNT;
                 group.next_at = at;
                 group.interval = ANNOUNCE_INTERVAL;
+                self.untell(index, UNTOLD_ESTABLISHED);
                 self.drop_pending_of(id);
                 return;
             }
             ServiceState::Probing | ServiceState::Deferred => {}
         }
         if self.groups[index].renames >= MAX_RENAMES {
-            self.forget(id);
-            let _ = self
-                .events
-                .try_push(MdnsEvent::ConflictBudgetExhausted { id });
+            self.give_up(id);
             return;
         }
         let Ok(next) = rename(&old, kind) else {
-            self.forget(id);
-            let _ = self
-                .events
-                .try_push(MdnsEvent::ConflictBudgetExhausted { id });
+            self.give_up(id);
             return;
         };
         let at = self.after_conflict(now_ns);
@@ -1212,7 +1429,15 @@ impl MdnsEngine {
             published.last_sent = None;
         }
         self.drop_pending_of(id);
-        let _ = self.events.try_push(MdnsEvent::Renamed { id });
+        self.tell(index, UNTOLD_RENAMED);
+    }
+
+    /// Give a publication up for good, telling the caller.
+    fn give_up(&mut self, id: PublishId) {
+        self.forget(id);
+        // Room is certain: the forgotten group held at least one record of
+        // the budget an exhaustion is charged against.
+        let _ = self.exhausted.try_push(id);
     }
 
     /// Count a conflict heard at `now_ns`, returning when the probe it forces
@@ -1367,17 +1592,23 @@ impl MdnsEngine {
     ///
     /// A name still being probed for is not yet ours to answer with.
     fn answerable(&self) -> BitSet256 {
+        // Sorted once, so a query costs a search per record rather than a
+        // walk of every group per record.
+        let mut live: ArrayVec<u32, MAX_PUBLISHED> = ArrayVec::new();
+        for group in &self.groups {
+            if matches!(group.state, ServiceState::Announcing | ServiceState::Live) {
+                // Every group holds a record, so the groups never outnumber
+                // the room.
+                let _ = live.try_push(group.id.0);
+            }
+        }
+        live.sort_unstable();
         let mut set = BitSet256::new();
         for (index, published) in self.published.iter().enumerate() {
-            let Ok(bit) = u16::try_from(index) else {
-                continue;
-            };
-            let live = self.groups.iter().any(|group| {
-                group.id == published.group
-                    && matches!(group.state, ServiceState::Announcing | ServiceState::Live)
-            });
-            if live {
-                set.insert(bit);
+            if live.binary_search(&published.group.0).is_ok() {
+                if let Ok(bit) = u16::try_from(index) {
+                    set.insert(bit);
+                }
             }
         }
         set
@@ -1553,7 +1784,7 @@ impl MdnsEngine {
     fn advance_groups(&mut self, now_ns: u128, out: &mut [u8]) -> Option<Emit> {
         let mut index = 0;
         while let Some(group) = self.groups.get(index) {
-            if group.next_at > now_ns || group.remaining == 0 {
+            if group.next_at > now_ns || !group.scheduled() {
                 index += 1;
                 continue;
             }
@@ -1563,20 +1794,21 @@ impl MdnsEngine {
                     self.groups[index].next_at = now_ns;
                     None
                 }
+                ServiceState::Probing if group.remaining == 0 => {
+                    // Nobody objected within a quarter second of the last
+                    // probe: the name is ours, and announced at once.
+                    let group = &mut self.groups[index];
+                    group.state = ServiceState::Announcing;
+                    group.remaining = ANNOUNCE_COUNT;
+                    group.interval = ANNOUNCE_INTERVAL;
+                    self.tell(index, UNTOLD_ESTABLISHED);
+                    continue;
+                }
                 ServiceState::Probing => {
                     let built = self.build_probe(index, out);
                     let group = &mut self.groups[index];
                     group.remaining -= 1;
-                    if group.remaining == 0 {
-                        group.state = ServiceState::Announcing;
-                        group.remaining = ANNOUNCE_COUNT;
-                        group.interval = ANNOUNCE_INTERVAL;
-                        group.next_at = now_ns;
-                        let id = group.id;
-                        let _ = self.events.try_push(MdnsEvent::Established { id });
-                    } else {
-                        group.next_at = now_ns.saturating_add(PROBE_INTERVAL);
-                    }
+                    group.next_at = now_ns.saturating_add(PROBE_INTERVAL);
                     built
                 }
                 ServiceState::Announcing | ServiceState::Retiring => {
@@ -1947,13 +2179,22 @@ impl MdnsEngine {
     }
 
     /// Drop a withdrawn publication: its group, and its records.
+    fn forget(&mut self, id: PublishId) {
+        if let Some(index) = self.groups.iter().position(|group| group.id == id) {
+            if self.groups[index].untold != 0 {
+                self.untold -= 1;
+            }
+            self.groups.remove(index);
+        }
+        self.drop_records(id);
+    }
+
+    /// Drop a publication's records.
     ///
     /// The published set is indexed by position, so removing entries would
     /// invalidate the pending bitmap; it is rebuilt here rather than left to
     /// name a record that has moved.
-    fn forget(&mut self, id: PublishId) {
-        self.groups.retain(|group| group.id != id);
-        self.drop_pending_of(id);
+    fn drop_records(&mut self, id: PublishId) {
         let mut moved = BitSet256::new();
         let mut moved_waived = BitSet256::new();
         let mut write = 0usize;

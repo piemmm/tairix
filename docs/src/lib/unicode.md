@@ -40,6 +40,12 @@ SASLprep.
   properties, `XID_Start` and `XID_Continue`: what an identifier may begin
   and go on with. `lib/wgsl`'s lexer reads WGSL's identifiers by them, as its
   grammar defines them; an ASCII character is answered without the tables.
+- **`simple_upper_bmp(ch)`, `eq_ignoring_case_bmp(a, b)`** — case as Windows
+  compares names: the simple uppercase mapping of `UnicodeData.txt`, one
+  UTF-16 unit for one, so a character outside the Basic Multilingual Plane or
+  one whose capital is not a single unit stays as it is (`ß` is not `SS`).
+  NTOWFv2 upper-cases a user name by it (`lib/smb`) and a share name is
+  matched under it (`lib/shareconfig`).
 
 ## Normalization
 
@@ -116,8 +122,10 @@ decomposes by compatibility through its canonical parts — the characters that
 follow another in a primary composite, which spare every other character the
 composites' search, the primary composites — every canonical pair but the
 composition exclusions, the singletons and the non-starter decompositions —
-Unicode 3.2's five corrected decompositions, and the stringprep tables
-SASLprep reads, taken from `rfc3454.txt` between its table markers, its page
+Unicode 3.2's five corrected decompositions, the simple uppercase mappings
+of one UTF-16 unit to another — folded into runs of one delta, each taking
+every code point or every second one, no code point lying within a run it
+does not belong to — and the stringprep tables SASLprep reads, taken from `rfc3454.txt` between its table markers, its page
 furniture passed over and any other line refused. `MarkRun` reads the marks a
 character carries from the canonical decompositions alone, so a binary that
 only escapes text links none of the compatibility data. The generator refuses

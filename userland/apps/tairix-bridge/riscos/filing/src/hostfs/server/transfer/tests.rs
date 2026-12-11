@@ -428,7 +428,8 @@ fn a_writable_delivery_is_saved_over_in_place_its_type_its_names_where_nothing_e
 }
 
 /// A writable delivery open on a handle is read through it, typed by its
-/// name, and restamped through it as it closes.
+/// name, and restamped through it as it closes; a stamp of a type its name
+/// cannot give is refused, written or closed.
 #[test]
 fn a_writable_delivery_is_read_and_restamped_through_its_handle() {
     let tree = Tree::new()
@@ -449,6 +450,22 @@ fn a_writable_delivery_is_read_and_restamped_through_its_handle() {
     };
     let open = ask(&mut server, &Request::ReadOpen { handle });
     assert_eq!(open, Reply::Object(object(&mut server, b"1.Letter/txt")));
+    let sprite = acorn::encode_typed(acorn::Filetype::from_low_bits(0xFF9), 0x66_0000_0000)
+        .expect("a stamp");
+    let unkept = Reply::Refused(Refusal::Unrepresentable);
+    let write_info = Request::WriteInfo {
+        root: TRANSFER,
+        path: b"1.Letter/txt",
+        load: sprite.0,
+        exec: sprite.1,
+        attributes: 0x03,
+    };
+    assert_eq!(ask(&mut server, &write_info), unkept, "written");
+    let close = Request::Close {
+        handle,
+        stamp: Some(sprite),
+    };
+    assert_eq!(ask(&mut server, &close), unkept, "closed");
     let renewed = acorn::encode_typed(acorn::Filetype::from_low_bits(0xFFF), 0x66_0000_0000)
         .expect("a stamp");
     assert_eq!(

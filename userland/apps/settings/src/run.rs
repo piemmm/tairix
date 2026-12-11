@@ -48,6 +48,7 @@ mod program {
 
     use tairix_abi::driver::audio::StreamDirection;
     use tairix_abi::driver::display::{DamageRect, DisplayMode};
+    use tairix_abi::elevate::{ElevateReply, ElevateRequest, ELEVATE_MAX_REPLY};
     use tairix_abi::input::KeyInput;
     use tairix_abi::latency::DEFAULT_FRAME_BUDGET_NS;
     use tairix_abi::net_ipc::{NetServerAddr, MAX_RESOLVER_SERVERS};
@@ -58,13 +59,15 @@ mod program {
     };
     use tairix_abi::reply::{decode_status_reply, STATUS_REPLY_LEN};
     use tairix_abi::seat::SEAT_PRIMARY;
+    use tairix_abi::secret::Secret;
     use tairix_abi::sysinfo::{SysinfoQueryId, Uptime};
     use tairix_abi::thermal_ipc::{
         decode_status, ThermalRequest, THERMAL_ENDPOINT, THERMAL_MAX_REPLY, THERMAL_REQUEST_LEN,
     };
     use tairix_abi::time::{Time64, NANOS_PER_SEC_U64};
     use tairix_abi::window_ipc::{
-        AuthorisedOutcome, DialogModality, PreviewOutcome, PreviewSubject, SystemTask, WindowEvent,
+        AuthorisedOutcome, DialogModality, PickPurpose, PreviewOutcome, PreviewSubject, SystemTask,
+        WindowEvent,
     };
     use tairix_abi::Errno;
     use tairix_abi::{NoticeTopic, WaitSetOp, WaitSourceKind};
@@ -81,20 +84,23 @@ mod program {
     };
     use tairix_input::InputEvent;
     use tairix_procinfo::{
-        for_each_mount, BoundedTransport, IpcTransport, WalkStep, ANSWER_WITHIN_NS,
+        for_each_mount, BoundedTransport, ConfigReading, WalkStep, ANSWER_WITHIN_NS,
     };
     use tairix_raster::Surface;
     use tairix_reclaim::PressureBand;
     use tairix_settings::{
-        notified, win_sizing, AccountFacts, Authorised, DesktopAnswer, DesktopAsk, DesktopAsks,
-        MachineFacts, OwnAccount, Pane, PictureWanted, Renders, Roster, Round, Shell, ShellOutcome,
-        VolumeReading, MOST_OUTSTANDING, WINDOW_GROUND, WIN_HEIGHT, WIN_WIDTH,
+        notified, pane_name, win_sizing, AccountFacts, Authorised, ConfigReads, Derived,
+        DesktopAnswer, DesktopAsk, DesktopAsks, Location, MachineFacts, OwnAccount, Pane,
+        PasswordJob, PictureWanted, Reask, Renders, Roster, Round, SettledWitness, Shell,
+        ShellOutcome, VolumeReading, MOST_OUTSTANDING, PANE_SETTLED, PANE_SETTLED_MESSAGE,
+        WINDOW_GROUND, WIN_HEIGHT, WIN_WIDTH,
     };
-    use tairix_settings::{Board, Cooling, SaverEntry, SoundReading};
+    use tairix_settings::{Board, Cooling, SaverEntry, SoundReading, SERVICES_CLASS};
     use tairix_settings::{EffectsAsk, EffectsAsks, EffectsReading, EffectsTrip};
+    use tairix_settings::{Verification, Verified, VerifyJob};
+    use tairix_shareconfig::SharesConfig;
     use tairix_soundtheme::cue::RtCuePost;
     use tairix_soundtheme::{Answer, PostedCues, SoundEvent, CUE_ANSWER_DEADLINE_NS};
-    use tairix_sysconfig::SystemConfig;
     use tairix_theme::{CursorSetId, Theme, ThemeRegistry};
     use tairix_tz::ZoneInfo;
     use tairix_users::{Salt, SALT_LEN};
@@ -122,15 +128,14 @@ mod program {
     /// and a shared latest-wins desk would let one evict the other.
     const MOUNTS_TOKEN: u64 = app::FIRST_APP_TOKEN + 1;
 
-    /// The wait-set token of the machine-reading desk's wake: readable
-    /// exactly when a fresh reading of the machine's configuration and
-    /// facts has landed.
-    const MACHINE_TOKEN: u64 = app::FIRST_APP_TOKEN + 2;
+    /// The wait-set token of the facts desk's wake: readable exactly when a
+    /// fresh reading of the machine facts has landed.
+    const FACTS_TOKEN: u64 = app::FIRST_APP_TOKEN + 2;
 
     /// The wait-set token of the network-reading desk's wake: readable
     /// exactly when a fresh reading of the stack's resolver set has landed.
     ///
-    /// Its own desk rather than the machine desk's: the two are wanted by
+    /// Its own desk rather than the facts desk's: the two are wanted by
     /// different panes, and folding them together would spend a network
     /// round trip every time the About pane came on show.
     const NETWORK_TOKEN: u64 = app::FIRST_APP_TOKEN + 3;
@@ -190,6 +195,37 @@ mod program {
     /// The wait-set token the settings service's notice is watched under: the
     /// machine's configuration moved, whoever moved it.
     const CONFIG_NOTICE_TOKEN: u64 = app::FIRST_APP_TOKEN + 15;
+
+    /// The wait-set token of the configuration desk's wake: readable exactly
+    /// when a fresh reading of the machine's store has landed.
+    const CONFIG_TOKEN: u64 = app::FIRST_APP_TOKEN + 16;
+
+    /// The wait-set token of the password desk's wake: readable exactly when
+    /// an applied password's record has been derived.
+    const PASSWORD_TOKEN: u64 = app::FIRST_APP_TOKEN + 17;
+
+    /// The wait-set token of the services desk's wake: a reading of the
+    /// sharing services has landed.
+    const SERVICES_TOKEN: u64 = app::FIRST_APP_TOKEN + 18;
+
+    /// The wait-set token the service manager's notice is watched under: a
+    /// service's enrolment or state moved, whoever moved it.
+    const SERVICES_NOTICE_TOKEN: u64 = app::FIRST_APP_TOKEN + 19;
+
+    /// The wait-set token of the shares desk's wake: a reading of the shares
+    /// document has landed.
+    const SHARES_TOKEN: u64 = app::FIRST_APP_TOKEN + 20;
+
+    /// The wait-set token of the verify desk's wake: the elevation broker has
+    /// answered a password offered for an account's sign-in.
+    const VERIFY_TOKEN: u64 = app::FIRST_APP_TOKEN + 21;
+
+    /// Every information-service query this window makes: answered, or read
+    /// as timed out, within the bound a loop that must not stall waits, so a
+    /// stalled service costs a reading and never the window or a desk.
+    const SYSINFO: BoundedTransport = BoundedTransport {
+        within_ns: ANSWER_WITHIN_NS,
+    };
 
     /// How often the Raspberry Pi pane re-reads the cooling service while it
     /// is on show: the temperature moves on its own.
@@ -292,18 +328,78 @@ mod program {
     /// and states the reason rather than showing a shorter table silently.
     type Mounts = tairix_rt::work::Worker<(), (), (Vec<VolumeReading>, bool)>;
 
-    /// The machine readings: the boot-time configuration store, and the
-    /// facts the About and Date & Time panes state.
-    ///
-    /// One desk for all of them because they are one refresh: a pane that
-    /// comes on show wants the reading that backs it, and the queries are
-    /// each a single ungated round trip. A reading that is refused is left
-    /// absent, so its row states that rather than showing a value the
-    /// reader could not account for.
-    type Machine = tairix_rt::work::Worker<(), (), (Option<SystemConfig>, MachineFacts)>;
+    /// The machine's boot-time configuration store, read by the kernel from
+    /// the volume it sits on.
+    type ConfigDesk = tairix_rt::work::Worker<(), (), ConfigReading>;
+
+    /// The password desk: an applied password's record derived at the
+    /// interactive PBKDF2 cost, which would stall every frame on the window's
+    /// own thread.
+    type PasswordDesk = tairix_rt::work::Worker<(), PasswordJob, Derived>;
+
+    /// The password desk's body.
+    fn derive_password(_: &mut (), job: &mut PasswordJob) -> Derived {
+        job.derive()
+    }
+
+    /// The machine facts the About and Date & Time panes state. A reading
+    /// that is refused is left absent, so its row states that rather than
+    /// showing a value the reader could not account for.
+    type FactsDesk = tairix_rt::work::Worker<(), (), MachineFacts>;
 
     /// The cooling desk: one ungated round trip to the cooling service.
     type CoolingDesk = tairix_rt::work::Worker<(), (), Cooling>;
+
+    /// The services desk: one ungated reading of the sharing services, `None`
+    /// where it failed.
+    type ServicesDesk = tairix_rt::work::Worker<(), (), Option<tairix_abi::ServiceClass>>;
+
+    /// The services desk's body.
+    fn read_services(_: &mut (), (): &mut ()) -> Option<tairix_abi::ServiceClass> {
+        tairix_procinfo::service_class(&SYSINFO, SERVICES_CLASS).ok()
+    }
+
+    /// The shares desk: the shares document, read by the kernel from the
+    /// volume it sits on.
+    type SharesDesk = tairix_rt::work::Worker<(), (), ConfigReading<SharesConfig>>;
+
+    /// The shares desk's body.
+    fn read_shares(_: &mut (), (): &mut ()) -> ConfigReading<SharesConfig> {
+        tairix_procinfo::document_reading::<SharesConfig>()
+    }
+
+    /// The verify desk: a password offered to the elevation broker for an
+    /// account whose sign-in was just turned on, which the broker checks at
+    /// the interactive cost a frame cannot wait on.
+    type VerifyDesk = tairix_rt::work::Worker<(), VerifyJob, Verified>;
+
+    /// The verify desk's body: the broker's answer, the password erased
+    /// before it is returned.
+    fn verify_password(_: &mut (), job: &mut VerifyJob) -> Verified {
+        let mut reply = [0u8; ELEVATE_MAX_REPLY];
+        let verification = {
+            let request = ElevateRequest::VerifyAccount {
+                username: job.username(),
+                password: Secret::new(job.password()),
+            };
+            match tairix_rt::elevate(&request, &mut reply) {
+                Ok(ElevateReply::Verified) => Verification::Verified,
+                Ok(ElevateReply::Cooling { .. }) => Verification::Cooling,
+                Ok(ElevateReply::Refused(err)) | Err(err) => Verification::Refused(err),
+                // A reply to a request this window did not send is no
+                // verification.
+                Ok(
+                    ElevateReply::Completed { .. }
+                    | ElevateReply::Launched { .. }
+                    | ElevateReply::Wired(_)
+                    | ElevateReply::Captured { .. }
+                    | ElevateReply::Overran { .. }
+                    | ElevateReply::Authorisers { .. },
+                ) => Verification::Refused(Errno::BadMagic),
+            }
+        };
+        job.answered(verification)
+    }
 
     /// The cooling desk's body.
     fn read_cooling(_: &mut (), (): &mut ()) -> Cooling {
@@ -317,25 +413,14 @@ mod program {
         status.map_or(Cooling::Unanswered, Cooling::Read)
     }
 
-    /// The machine readings' body.
-    fn read_machine(_: &mut (), (): &mut ()) -> (Option<SystemConfig>, MachineFacts) {
-        let transport = BoundedTransport {
-            within_ns: ANSWER_WITHIN_NS,
-        };
-        let config = match tairix_procinfo::system_config(&transport) {
-            Ok(config) => config.or_else(|| Some(SystemConfig::default())),
-            Err(err) => {
-                app::report(
-                    APP_NAME,
-                    format_args!(
-                        "the machine's configuration could not be read ({err:?}); it is shown \
-                     as last read, if it was, and read again"
-                    ),
-                );
-                None
-            }
-        };
-        (config, machine_facts())
+    /// The configuration desk's body.
+    fn read_config(_: &mut (), (): &mut ()) -> ConfigReading {
+        tairix_procinfo::config_reading()
+    }
+
+    /// The facts desk's body.
+    fn read_facts(_: &mut (), (): &mut ()) -> MachineFacts {
+        machine_facts()
     }
 
     /// The network readings: the resolver set the stack is actually using.
@@ -395,7 +480,7 @@ mod program {
         };
         let mut captures = Vec::new();
         if let Err(err) = tairix_procinfo::for_each_audio_stream(
-            &IpcTransport,
+            &SYSINFO,
             tairix_procinfo::StreamScope::Own,
             |stream| {
                 if stream.direction == StreamDirection::Capture {
@@ -503,7 +588,7 @@ mod program {
     /// server" are different facts, and the pane states which it has.
     fn read_network(_: &mut (), (): &mut ()) -> Option<Vec<NetServerAddr>> {
         let mut resolvers = Vec::with_capacity(MAX_RESOLVER_SERVERS);
-        match tairix_procinfo::for_each_resolver_server(&IpcTransport, |record| {
+        match tairix_procinfo::for_each_resolver_server(&SYSINFO, |record| {
             resolvers.push(*record);
             // The stack bounds its own set, so a reply that keeps going
             // past the bound is a service this window will not grow a heap
@@ -544,7 +629,7 @@ mod program {
         let facts = AccountFacts {
             own: own_account(),
             users: directory(|sink| {
-                tairix_procinfo::for_each_user(&IpcTransport, |record| {
+                tairix_procinfo::for_each_user(&SYSINFO, |record| {
                     sink((
                         record.uid,
                         tairix_procinfo::field_lossy(record.name_bytes()),
@@ -553,7 +638,7 @@ mod program {
                 })
             }),
             groups: directory(|sink| {
-                tairix_procinfo::for_each_group(&IpcTransport, |record| {
+                tairix_procinfo::for_each_group(&SYSINFO, |record| {
                     sink((
                         record.gid,
                         tairix_procinfo::field_lossy(record.name_bytes()),
@@ -573,7 +658,7 @@ mod program {
     /// read that could not be taken. A display that collapsed the last two
     /// would report the machine's state for its own failure.
     fn own_account() -> OwnAccount {
-        match tairix_procinfo::self_account(&IpcTransport) {
+        match tairix_procinfo::self_account(&SYSINFO) {
             Ok(Some(record)) => OwnAccount::Known(alloc::boxed::Box::new(record)),
             Ok(None) => OwnAccount::Unknown,
             Err(err) => {
@@ -632,18 +717,18 @@ mod program {
     /// on its own so one refusal costs one reading rather than all of them.
     fn machine_facts() -> MachineFacts {
         MachineFacts {
-            identity: tairix_procinfo::system_identity(&IpcTransport).ok(),
+            identity: tairix_procinfo::system_identity(&SYSINFO).ok(),
             uptime: read_scalar(SysinfoQueryId::UPTIME)
                 .and_then(|reply| Uptime::from_bytes(&reply).ok()),
-            cpus: tairix_procinfo::cpu_info(&IpcTransport).unwrap_or_default(),
-            memory_bytes: tairix_procinfo::memory_total_bytes(&IpcTransport).ok(),
+            cpus: tairix_procinfo::cpu_info(&SYSINFO).unwrap_or_default(),
+            memory_bytes: tairix_procinfo::memory_total_bytes(&SYSINFO).ok(),
             clock: wall_clock(),
         }
     }
 
     /// One scalar System Information API reading.
     fn read_scalar(query: SysinfoQueryId) -> Option<Vec<u8>> {
-        tairix_procinfo::call(&IpcTransport, query, &[]).ok()
+        tairix_procinfo::call(&SYSINFO, query, &[]).ok()
     }
 
     /// The machine's wall clock, or `None` where it could not be read.
@@ -870,7 +955,7 @@ mod program {
     /// table.
     fn read_mounts(_: &mut (), (): &mut ()) -> (Vec<VolumeReading>, bool) {
         let mut volumes = Vec::new();
-        let walked = for_each_mount(&IpcTransport, |record| {
+        let walked = for_each_mount(&SYSINFO, |record| {
             volumes.extend(VolumeReading::of(record));
             Ok(WalkStep::Continue)
         });
@@ -897,6 +982,8 @@ mod program {
         pending: bool,
         /// Set when the mount table's notice moves.
         moved: &'a Cell<bool>,
+        /// When a walk refused partway is made again.
+        reask: Reask,
     }
 
     impl MountWalk<'_> {
@@ -911,7 +998,7 @@ mod program {
             seat: (Rect, Scale, &Theme),
             damage: &mut Region,
         ) -> bool {
-            if self.moved.take() {
+            if self.moved.take() || self.reask.due_now(tairix_rt::clock_get()) {
                 shell.mounts_moved();
             }
             if self.pending || !shell.volumes_wanted() {
@@ -938,30 +1025,53 @@ mod program {
                 return false;
             };
             self.pending = false;
+            if whole {
+                self.reask.ended();
+            } else {
+                self.reask.unanswered(tairix_rt::clock_get());
+            }
             shell.adopt_volumes(volumes, whole, seat, damage)
+        }
+
+        /// When the window is to wake to walk the table again.
+        fn due(&self) -> Option<u64> {
+            self.reask.due()
         }
     }
 
-    /// The machine-reading desk's client half.
+    /// The configuration desk's client half.
     ///
     /// One reading at a time, because a pane only ever wants the latest
-    /// and re-asking while one is in flight would spend a round trip on
-    /// readings it is about to be told anyway.
-    struct MachineRead<'a> {
-        worker: &'a Machine,
+    /// and re-asking while one is in flight would spend a read on a store
+    /// it is about to be told anyway.
+    struct ConfigRead<'a, D> {
+        worker: &'a tairix_rt::work::Worker<(), (), ConfigReading<D>>,
         pending: bool,
-        /// Set when the settings service's notice moves.
-        moved: &'a Cell<bool>,
+        /// Set when the settings service's notice moves, for the one desk
+        /// that tells the shell: the shell asks again for every document the
+        /// pane on show reads.
+        moved: Option<&'a Cell<bool>>,
+        reads: ConfigReads,
+        /// The document, as a reading that failed names it.
+        what: &'static str,
+        /// Whether the shell wants a reading.
+        wanted: fn(&Shell) -> bool,
+        /// Adopt a reading, answering whether anything on screen changed.
+        adopt: fn(&mut Shell, Option<D>) -> bool,
+        /// Ask for the document again, its schedule's rung having come.
+        again: fn(&mut Shell),
     }
 
-    impl MachineRead<'_> {
+    impl<D> ConfigRead<'_, D> {
         /// Ask for a fresh reading if a pane wants one and none is
         /// outstanding, answering whether anything on screen changed.
         fn request(&mut self, shell: &mut Shell) -> bool {
-            if self.moved.take() {
+            if self.moved.is_some_and(Cell::take) {
                 shell.configuration_moved();
+            } else if self.reads.due_now(tairix_rt::clock_get()) {
+                (self.again)(shell);
             }
-            if self.pending || !shell.config_wanted() {
+            if self.pending || !(self.wanted)(shell) {
                 return false;
             }
             if self.worker.submit(()) {
@@ -973,12 +1083,31 @@ mod program {
 
         /// Adopt a landed reading, answering whether anything changed.
         fn settle(&mut self, shell: &mut Shell) -> bool {
-            let Some((config, facts)) = self.worker.collect() else {
+            let Some(reading) = self.worker.collect() else {
                 return false;
             };
             self.pending = false;
-            let config_moved = shell.adopt_config(config);
-            shell.adopt_machine(facts) || config_moved
+            if self.reads.refusal_began(&reading) {
+                let read_again = match reading {
+                    ConfigReading::Refused => "once it moves",
+                    _ => "shortly",
+                };
+                app::report(
+                    APP_NAME,
+                    format_args!(
+                        "{} could not be read; it is shown as last read, if it was, and read \
+                         again {read_again}",
+                        self.what
+                    ),
+                );
+            }
+            let document = self.reads.landed(tairix_rt::clock_get(), reading);
+            (self.adopt)(shell, document)
+        }
+
+        /// When the window is to wake to ask for the store again.
+        fn due(&self) -> Option<u64> {
+            self.reads.due()
         }
     }
 
@@ -1036,22 +1165,42 @@ mod program {
         }
     }
 
-    /// The network-reading desk's client half.
-    ///
-    /// One reading at a time, for the same reason the machine desk holds
-    /// one: a pane only ever wants the latest.
-    struct NetworkRead<'a> {
-        worker: &'a Network,
+    /// A reading desk's client half: one reading at a time, asked while the
+    /// shell wants it and adopted as it lands. A pane only ever wants the
+    /// latest, so re-asking while one is in flight would spend a round trip
+    /// on a reading it is about to be told anyway.
+    struct ReadingDesk<'a, Ans> {
+        worker: &'a tairix_rt::work::Worker<(), (), Ans>,
         pending: bool,
+        /// Whether the shell wants a reading.
+        wanted: fn(&Shell) -> bool,
+        /// Adopt a landed reading, answering whether anything on screen
+        /// changed.
+        adopt: fn(&mut Shell, Ans) -> bool,
     }
 
-    impl NetworkRead<'_> {
-        /// Ask for a fresh reading if a pane wants one and none is
+    impl<'a, Ans> ReadingDesk<'a, Ans> {
+        const fn new(
+            worker: &'a tairix_rt::work::Worker<(), (), Ans>,
+            wanted: fn(&Shell) -> bool,
+            adopt: fn(&mut Shell, Ans) -> bool,
+        ) -> Self {
+            Self {
+                worker,
+                pending: false,
+                wanted,
+                adopt,
+            }
+        }
+
+        /// Ask for a fresh reading if the shell wants one and none is
         /// outstanding, answering whether anything on screen changed.
         fn request(&mut self, shell: &mut Shell) -> bool {
-            if self.pending || !shell.network_wanted() {
+            if self.pending || !(self.wanted)(shell) {
                 return false;
             }
+            // With no worker the reading was taken on this thread and its
+            // answer is already on the desk.
             if self.worker.submit(()) {
                 return self.settle(shell);
             }
@@ -1061,78 +1210,48 @@ mod program {
 
         /// Adopt a landed reading, answering whether anything changed.
         fn settle(&mut self, shell: &mut Shell) -> bool {
-            let Some(facts) = self.worker.collect() else {
+            let Some(reading) = self.worker.collect() else {
                 return false;
             };
             self.pending = false;
-            shell.adopt_resolvers(facts);
-            true
+            (self.adopt)(shell, reading)
         }
     }
 
-    /// The account-reading desk's client half.
-    ///
-    /// One reading at a time, for the same reason every other desk holds
-    /// one: the pane only ever wants the latest.
-    struct AccountRead<'a> {
-        worker: &'a Accounts,
+    /// The verify desk's client half: one password at a time, handed over
+    /// once the shell has one due.
+    struct VerifyRead<'a> {
+        worker: &'a VerifyDesk,
         pending: bool,
     }
 
-    impl AccountRead<'_> {
-        /// Ask for a fresh reading if the pane wants one, or wants a salt
-        /// it has spent, and none is outstanding.
-        fn request(&mut self, shell: &mut Shell) -> bool {
-            if self.pending || !(shell.accounts_wanted() || shell.salt_wanted()) {
-                return false;
-            }
-            if self.worker.submit(()) {
-                return self.settle(shell);
-            }
-            self.pending = true;
-            false
-        }
-
-        /// Adopt a landed reading, answering whether anything changed.
-        fn settle(&mut self, shell: &mut Shell) -> bool {
-            let Some((facts, salt)) = self.worker.collect() else {
-                return false;
-            };
-            self.pending = false;
-            shell.adopt_accounts(facts);
-            shell.adopt_salt(salt);
-            true
-        }
-    }
-
-    /// The file manager's settings reader's client half: one reading at a
-    /// time, as every reading desk holds.
-    struct FilesRead<'a> {
-        worker: &'a FilesReader,
-        pending: bool,
-    }
-
-    impl FilesRead<'_> {
-        /// Ask for a reading if the Files rows want one and none is
+    impl VerifyRead<'_> {
+        /// Hand over the password the shell has due, if one is and none is
         /// outstanding, answering whether anything on screen changed.
         fn request(&mut self, shell: &mut Shell) -> bool {
-            if self.pending || !shell.files_wanted() {
+            if self.pending {
                 return false;
             }
-            if self.worker.submit(()) {
+            let Some(job) = shell.take_verify_job() else {
+                return false;
+            };
+            // With no worker the broker was asked on this thread and its
+            // answer is already on the desk.
+            if self.worker.submit(job) {
                 return self.settle(shell);
             }
             self.pending = true;
             false
         }
 
-        /// Adopt a landed reading, answering whether the rows changed.
+        /// Adopt the broker's answer, answering whether one landed.
         fn settle(&mut self, shell: &mut Shell) -> bool {
-            let Some(files) = self.worker.collect() else {
+            let Some(verified) = self.worker.collect() else {
                 return false;
             };
             self.pending = false;
-            shell.adopt_files(files)
+            shell.adopt_verified(verified);
+            true
         }
     }
 
@@ -1529,6 +1648,10 @@ mod program {
                     self.workers.config_moved.set(true);
                     Ok(Parked::Interrupted)
                 }
+                Wake::App(SERVICES_NOTICE_TOKEN) => {
+                    self.workers.services_moved.set(true);
+                    Ok(Parked::Interrupted)
+                }
                 // The cue authority answered the volume's feedback: the loop
                 // collects the answer, which is what ends its readiness.
                 Wake::App(CUE_TOKEN) => Ok(Parked::Interrupted),
@@ -1557,6 +1680,8 @@ mod program {
         /// The built-in pictures the shell draws — the categories' badges —
         /// rasterised once per side rather than once per frame.
         artwork: ArtworkCache,
+        /// When the pane on show reached the screen holding its readings.
+        witness: SettledWitness,
     }
 
     impl SettingsWindow {
@@ -1643,6 +1768,117 @@ mod program {
             }
             Ok(())
         }
+
+        /// Take the turn's end for the witness: what is on show, whether it
+        /// holds every reading it asked for, and the present carrying it.
+        fn note_settled(&mut self, shell: &Shell) {
+            let covering = self.window.covering();
+            if let Some(pane) =
+                self.witness
+                    .note(shell.location(), shell.readings_landed(), covering)
+            {
+                witness_settled(pane);
+            }
+        }
+
+        /// Take the session's word that the window's presents up to `serial`
+        /// are finished, `shown` whether the newest reached the screen.
+        fn presented(&mut self, window_id: u64, serial: u64, shown: bool) {
+            if self.window.window_id() != Some(window_id) {
+                return;
+            }
+            if let Some(pane) = self.witness.presented(serial, shown) {
+                witness_settled(pane);
+            }
+        }
+    }
+
+    /// Record that `pane` reached the screen holding every reading it asked
+    /// for.
+    fn witness_settled(pane: Location) {
+        tairix_log::log(
+            &tairix_rt::LogSink,
+            &tairix_log::Event {
+                level: tairix_log::Level::Info,
+                id: PANE_SETTLED,
+                message: PANE_SETTLED_MESSAGE,
+                fields: &[tairix_log::Field {
+                    key: "pane",
+                    value: tairix_log::FieldValue::Str(pane_name(pane)),
+                }],
+            },
+        );
+    }
+
+    /// Ask the desktop to perform `task`: submitted, not awaited, since the
+    /// desktop puts its prompt up from its own loop and what the task came to
+    /// arrives as an event.
+    fn authorise(
+        surface: &mut SettingsWindow,
+        shell: &mut Shell,
+        desks: &mut Desks<'_>,
+        task: &SystemTask,
+    ) -> Carried {
+        let Some(window_id) = surface.window.window_id() else {
+            shell.adopt_authorisation(Authorised::Refused(String::from(
+                "The settings window is not open.",
+            )));
+            return Carried::Answered;
+        };
+        Carried::answered_if(desks.desktop.submit(
+            shell,
+            &DesktopAsk::Authorise {
+                window_id,
+                task: *task,
+            },
+        ))
+    }
+
+    /// Ask the desktop's trusted picker to name a folder to share: asked, not
+    /// awaited, since the picker is the desktop's and the folder it names
+    /// arrives as an event. A request that could not be made is stated.
+    fn ask_folder(surface: &mut SettingsWindow, shell: &mut Shell) -> Carried {
+        let asked = surface
+            .window
+            .window_id()
+            .ok_or(Errno::NotFound)
+            .and_then(|id| {
+                surface
+                    .window
+                    .client()
+                    .pick_file(id, PickPurpose::FolderPath)
+            });
+        match asked {
+            Ok(()) => Carried::Nothing,
+            Err(err) => {
+                shell.adopt_picked_folder(Err(err));
+                Carried::Answered
+            }
+        }
+    }
+
+    /// Take the path of the folder the picker named for window `window_id`,
+    /// which lands as an answer; a request that could not be made is stated.
+    fn take_folder(surface: &mut SettingsWindow, shell: &mut Shell, window_id: u64) -> Acted {
+        match surface.window.client().ask_picked_path(window_id) {
+            Ok(()) => Acted::Idle,
+            Err(err) => {
+                shell.adopt_picked_folder(Err(err));
+                Acted::Changed
+            }
+        }
+    }
+
+    /// Take a derived password record, if one has landed, and ask for the task
+    /// that sets it.
+    fn derived(surface: &mut SettingsWindow, shell: &mut Shell, desks: &mut Desks<'_>) -> Carried {
+        let Some(derived) = desks.passwords.collect() else {
+            return Carried::Nothing;
+        };
+        match shell.adopt_derived(derived) {
+            Some(task) => authorise(surface, shell, desks, &task),
+            None => Carried::Answered,
+        }
     }
 
     /// What one delivered event concluded.
@@ -1662,6 +1898,9 @@ mod program {
         ApplyFiles(String),
         /// The reader asked for a system task: ask the desktop to perform it.
         Authorise(Box<SystemTask>),
+        /// The reader applied a new password: derive its record on the
+        /// password desk, then ask for the task that sets it.
+        DerivePassword,
         /// The desktop said what came of the task it was asked for.
         Authorised(AuthorisedOutcome),
         /// The desktop queued a target: drain the queue and show what it
@@ -1693,6 +1932,9 @@ mod program {
         LockScreen,
         /// The reader asked to choose the time zone: open the chooser.
         ChooseZone,
+        /// The reader asked to choose a folder to share: ask the desktop's
+        /// trusted picker to name one.
+        PickFolder,
         /// The reader asked to see the screensaver: ask the desktop to show
         /// this document's.
         PreviewScreensaver(String),
@@ -1762,6 +2004,7 @@ mod program {
                 Acted::Idle
             }
             WindowEvent::Authorised { outcome, .. } => Acted::Authorised(*outcome),
+            WindowEvent::PathPicked { window_id } => take_folder(surface, shell, *window_id),
             // A picture a pane asked for. Answered by the loop, which holds
             // the region it was rendered into.
             WindowEvent::PreviewRendered {
@@ -1902,8 +2145,10 @@ mod program {
             ShellOutcome::Apply(document) => Acted::Apply(document),
             ShellOutcome::ApplyFiles(document) => Acted::ApplyFiles(document),
             ShellOutcome::Authorise(task) => Acted::Authorise(task),
+            ShellOutcome::DerivePassword => Acted::DerivePassword,
             ShellOutcome::LockScreen => Acted::LockScreen,
             ShellOutcome::ChooseZone => Acted::ChooseZone,
+            ShellOutcome::PickFolder => Acted::PickFolder,
             ShellOutcome::PreviewScreensaver(document) => Acted::PreviewScreensaver(document),
             ShellOutcome::Sound {
                 device_id,
@@ -1941,8 +2186,10 @@ mod program {
                     ShellOutcome::Apply(_)
                         | ShellOutcome::ApplyFiles(_)
                         | ShellOutcome::Authorise(_)
+                        | ShellOutcome::DerivePassword
                         | ShellOutcome::LockScreen
                         | ShellOutcome::ChooseZone
+                        | ShellOutcome::PickFolder
                         | ShellOutcome::PreviewScreensaver(_)
                 )
             };
@@ -2036,16 +2283,24 @@ mod program {
         /// The file manager's apply a Files row posts.
         files: &'a FilesApplier,
         /// The file manager's settings, read for Files rows that hold none.
-        files_read: FilesRead<'a>,
+        files_read: ReadingDesk<'a, Option<FilerPreferences>>,
         /// The mount-table walk the Storage pane lists.
         mounts: MountWalk<'a>,
-        /// The machine's configuration and facts the General panes state.
-        machine: MachineRead<'a>,
+        /// The record an applied password is hashed into, off this thread.
+        passwords: &'a PasswordDesk,
+        /// The machine's configuration the staging panes show.
+        config: ConfigRead<'a, tairix_sysconfig::SystemConfig>,
+        /// The shares document the File Sharing pane edits.
+        shares: ConfigRead<'a, SharesConfig>,
+        /// The password typed for an account's sign-in, offered to the broker.
+        verify: VerifyRead<'a>,
+        /// The machine facts the About and Date & Time panes state.
+        facts: ReadingDesk<'a, MachineFacts>,
         /// The network readings the DNS pane states.
-        network: NetworkRead<'a>,
+        network: ReadingDesk<'a, Option<Vec<NetServerAddr>>>,
         /// The account readings the Users pane states, and the salt a new
         /// password is hashed under.
-        accounts: AccountRead<'a>,
+        accounts: ReadingDesk<'a, (AccountFacts, Option<Salt>)>,
         /// The render requests the panes' pictures cost.
         asker: &'a Asker,
         /// What only the desktop answers.
@@ -2056,36 +2311,93 @@ mod program {
         effects: EffectsRead<'a>,
         /// The cooling service's status the Raspberry Pi pane states.
         cooling: CoolingRead<'a>,
+        /// The sharing services the Sharing pane lists.
+        services: ReadingDesk<'a, Option<tairix_abi::ServiceClass>>,
+        /// Set when the service manager's notice moves, for the services
+        /// desk.
+        services_moved: &'a Cell<bool>,
     }
 
     impl<'a> Desks<'a> {
+        /// When a desk is next to wake the window to ask again.
+        fn due(&self) -> Option<u64> {
+            self.cooling
+                .due()
+                .into_iter()
+                .chain(self.config.due())
+                .chain(self.shares.due())
+                .chain(self.mounts.due())
+                .min()
+        }
+
         /// The loop's view of `workers`, with no reading yet asked for.
         fn of(workers: &'a Workers) -> Self {
             Self {
                 applier: &workers.applier,
                 files: &workers.files,
-                files_read: FilesRead {
-                    worker: &workers.files_read,
-                    pending: false,
-                },
+                files_read: ReadingDesk::new(
+                    &workers.files_read,
+                    Shell::files_wanted,
+                    Shell::adopt_files,
+                ),
                 mounts: MountWalk {
                     worker: &workers.mounts,
                     pending: false,
                     moved: &workers.mounts_moved,
+                    reask: Reask::default(),
                 },
-                machine: MachineRead {
-                    worker: &workers.machine,
+                passwords: &workers.passwords,
+                config: ConfigRead {
+                    worker: &workers.config,
                     pending: false,
-                    moved: &workers.config_moved,
+                    moved: Some(&workers.config_moved),
+                    reads: ConfigReads::default(),
+                    what: "the machine's configuration",
+                    wanted: Shell::config_wanted,
+                    adopt: Shell::adopt_config,
+                    again: Shell::configuration_moved,
                 },
-                network: NetworkRead {
-                    worker: &workers.network,
+                shares: ConfigRead {
+                    worker: &workers.shares,
+                    pending: false,
+                    moved: None,
+                    reads: ConfigReads::default(),
+                    what: "the shares document",
+                    wanted: Shell::shares_doc_wanted,
+                    adopt: Shell::adopt_shares_doc,
+                    again: Shell::shares_doc_moved,
+                },
+                verify: VerifyRead {
+                    worker: &workers.verify,
                     pending: false,
                 },
-                accounts: AccountRead {
-                    worker: &workers.accounts,
-                    pending: false,
-                },
+                facts: ReadingDesk::new(&workers.facts, Shell::facts_wanted, Shell::adopt_machine),
+                services: ReadingDesk::new(
+                    &workers.services,
+                    Shell::services_wanted,
+                    |shell, class| {
+                        shell.adopt_services(class.as_ref());
+                        true
+                    },
+                ),
+                services_moved: &workers.services_moved,
+                network: ReadingDesk::new(
+                    &workers.network,
+                    Shell::network_wanted,
+                    |shell, read| {
+                        shell.adopt_resolvers(read);
+                        true
+                    },
+                ),
+                accounts: ReadingDesk::new(
+                    &workers.accounts,
+                    |shell| shell.accounts_wanted() || shell.salt_wanted(),
+                    |shell, (accounts, salt)| {
+                        shell.adopt_accounts(accounts);
+                        shell.adopt_salt(salt);
+                        true
+                    },
+                ),
                 asker: &workers.asker,
                 desktop: DesktopDesk {
                     worker: &workers.desktop,
@@ -2395,7 +2707,11 @@ mod program {
         }
         landed |= desks.files_read.settle(shell);
         landed |= desks.mounts.settle(shell, seat, damage);
-        landed |= desks.machine.settle(shell);
+        landed |= desks.config.settle(shell);
+        landed |= desks.shares.settle(shell);
+        landed |= desks.verify.settle(shell);
+        landed |= desks.facts.settle(shell);
+        landed |= desks.services.settle(shell);
         landed |= desks.network.settle(shell);
         landed |= desks.accounts.settle(shell);
         landed |= desks.desktop.settle(shell);
@@ -2459,22 +2775,18 @@ mod program {
                 surface.close();
                 return Carried::Quit;
             }
-            Acted::Authorise(task) => {
-                // Submitted, not awaited: the desktop puts its prompt up from
-                // its own loop, and what the task came to arrives as an event.
-                let Some(window_id) = surface.window.window_id() else {
-                    shell.adopt_authorisation(Authorised::Refused(String::from(
-                        "The settings window is not open.",
-                    )));
-                    return Carried::Answered;
+            Acted::Authorise(task) => authorise(surface, shell, desks, task),
+            Acted::DerivePassword => {
+                let Some(job) = shell.take_password_job() else {
+                    return Carried::Nothing;
                 };
-                Carried::answered_if(desks.desktop.submit(
-                    shell,
-                    &DesktopAsk::Authorise {
-                        window_id,
-                        task: **task,
-                    },
-                ))
+                // With no worker the record was derived on this thread, and is
+                // already on the desk.
+                if desks.passwords.submit(job) {
+                    derived(surface, shell, desks)
+                } else {
+                    Carried::Nothing
+                }
             }
             Acted::Authorised(AuthorisedOutcome::Captured { exit_code, .. }) => {
                 // What it printed is fetched before the pane is told.
@@ -2531,6 +2843,7 @@ mod program {
                 }
                 Carried::Nothing
             }
+            Acted::PickFolder => ask_folder(surface, shell),
             Acted::PreviewScreensaver(document) => {
                 // Submitted, not awaited, as the lock is; a document the wire
                 // cannot carry is refused here, in memory.
@@ -2581,10 +2894,17 @@ mod program {
         damage: &mut Region,
     ) -> bool {
         desks.cooling.request(shell, seat, damage);
+        if desks.services_moved.take() {
+            shell.services_moved();
+        }
         let landed = [
+            desks.services.request(shell),
             desks.files_read.request(shell),
             desks.mounts.request(shell, seat, damage),
-            desks.machine.request(shell),
+            desks.config.request(shell),
+            desks.shares.request(shell),
+            desks.verify.request(shell),
+            desks.facts.request(shell),
             desks.network.request(shell),
             desks.accounts.request(shell),
             desks.desktop.request_sources(shell),
@@ -2614,6 +2934,9 @@ mod program {
             shell.retry_unavailable_pictures();
         }
         let seat = (surface.viewport(), desktop.scale(), themes.active());
+        if derived(surface, shell, desks) != Carried::Nothing {
+            round.answered = true;
+        }
         if adopt_answers(shell, desks, seat, damage) {
             // Rows no layout has measured, laid out before a marker or a held
             // bar steps over them.
@@ -3092,6 +3415,15 @@ mod program {
         if matches!(event, WindowEvent::ContentReleased { .. }) {
             surface.window.release_frames();
         }
+        if let WindowEvent::FramePresented {
+            window_id,
+            serial,
+            shown,
+            ..
+        } = event
+        {
+            surface.presented(*window_id, *serial, *shown);
+        }
         Some(Round {
             whole: carried == Carried::Moved || matches!(acted, Acted::Whole),
             acted: !matches!(acted, Acted::Idle),
@@ -3184,10 +3516,11 @@ mod program {
                 &mut damage,
             );
             let due = next_due(shell, &mut zones, (themes, desktop));
-            timed_due.set(due.into_iter().chain(desks.cooling.due()).min());
+            timed_due.set(due.into_iter().chain(desks.due()).min());
             if present_round(round, &mut damage, (surface, shell), (themes, desktop)).is_err() {
                 break 'serve app::fail(APP_NAME, EXIT_CHANNEL_LOST, "present refused");
             }
+            surface.note_settled(shell);
             present_chooser(&mut zones, surface, desktop, themes);
             // A drain cut short goes on without parking.
             if !drained {
@@ -3288,6 +3621,10 @@ mod program {
                         }
                     }
                 }
+                Landed::PickedPath { path, .. } => {
+                    shell.adopt_picked_folder(path);
+                    round.whole = true;
+                }
                 // Nothing else is asked for on this window's channel.
                 _ => {}
             }
@@ -3310,11 +3647,10 @@ mod program {
         surface.present(shell, themes, desktop.scale(), area)
     }
 
-    /// Read everything the window's first frame needs, before it opens.
-    ///
-    /// Each of these is answered from memory or from one ungated round
-    /// trip, so taking them here costs a moment at start-up and spares the
-    /// reader a first frame that states nothing it could have stated.
+    /// Take what the window's first frame needs from the desktop session,
+    /// before it opens: the session answers each from memory. Readings from
+    /// the machine's services are asked by the loop's desks, so a stalled
+    /// service never keeps the window from opening.
     fn seat_first_frame(
         shell: &mut Shell,
         surface: &mut SettingsWindow,
@@ -3351,19 +3687,6 @@ mod program {
                 );
             }
         }
-        // After the launch target, so a window opened *at* the storage pane
-        // has its volumes on its first frame rather than on a later wake.
-        // The pane asks for them again each time it comes on show, because
-        // unlike the picture store the mount table moves.
-        let (volumes, whole) = read_mounts(&mut (), &mut ());
-        let seat = (surface.viewport(), desktop.scale(), themes.active());
-        // The first frame paints whole, so what this restates owes nothing.
-        let _ = shell.adopt_volumes(volumes, whole, seat, &mut tairix_controls::damage::sink());
-        // And the machine's own readings, for the same reason: the window
-        // opens on General, whose panes state them.
-        let (config, facts) = read_machine(&mut (), &mut ());
-        shell.adopt_config(config);
-        shell.adopt_machine(facts);
         // And the sources that have notified, should the launch have named
         // the pane that lists them.
         if shell.notify_sources_wanted() {
@@ -3384,7 +3707,9 @@ mod program {
         files: Arc<FilesApplier>,
         files_read: Arc<FilesReader>,
         mounts: Arc<Mounts>,
-        machine: Arc<Machine>,
+        passwords: Arc<PasswordDesk>,
+        config: Arc<ConfigDesk>,
+        facts: Arc<FactsDesk>,
         network: Arc<Network>,
         accounts: Arc<Accounts>,
         asker: Arc<Asker>,
@@ -3394,14 +3719,20 @@ mod program {
         sound_moved: Cell<bool>,
         /// Set when the mount table's notice moves, for the mount walk.
         mounts_moved: Cell<bool>,
-        /// Set when the settings service's notice moves, for the machine
-        /// reading.
+        /// Set when the settings service's notice moves, for the
+        /// configuration desk.
         config_moved: Cell<bool>,
         /// Where the sound desk posts the volume's feedback, answered under
         /// `CUE_TOKEN`.
         cue_post: RtCuePost,
         effects: Arc<EffectsDesk>,
         cooling: Arc<CoolingDesk>,
+        services: Arc<ServicesDesk>,
+        /// Set when the service manager's notice moves, for the services
+        /// desk.
+        services_moved: Cell<bool>,
+        shares: Arc<SharesDesk>,
+        verify: Arc<VerifyDesk>,
     }
 
     impl Workers {
@@ -3414,43 +3745,7 @@ mod program {
         /// The exit code of the stated failure when the asker's queue could
         /// not be held.
         fn started(set: u64) -> Result<Self, i32> {
-            // One render in flight at a time: the desktop takes one per window.
-            let Ok(asker) = Asker::queued(
-                ask_preview,
-                tairix_window::WindowClient::new(app::RtWindowTransport),
-                tairix_rt::sync::WorkerWake::create(),
-                1,
-            ) else {
-                return Err(app::fail(
-                    APP_NAME,
-                    app::EXIT_NO_EVENTS,
-                    "no room for the preview queue",
-                ));
-            };
-            let Ok(desktop) = DesktopAsker::queued(
-                ask_desktop,
-                tairix_window::WindowClient::new(app::RtWindowTransport),
-                tairix_rt::sync::WorkerWake::create(),
-                MOST_OUTSTANDING,
-            ) else {
-                return Err(app::fail(
-                    APP_NAME,
-                    app::EXIT_NO_EVENTS,
-                    "no room for the desktop's requests",
-                ));
-            };
-            let Ok(effects) = EffectsDesk::queued(
-                serve_effects,
-                (),
-                tairix_rt::sync::WorkerWake::create(),
-                EFFECTS_JOBS,
-            ) else {
-                return Err(app::fail(
-                    APP_NAME,
-                    app::EXIT_NO_EVENTS,
-                    "no room for the desktop's sound requests",
-                ));
-            };
+            let (asker, desktop, effects) = Self::queues()?;
             Ok(Self {
                 applier: started(
                     Applier::new(send_apply, (), tairix_rt::sync::WorkerWake::create()),
@@ -3472,10 +3767,20 @@ mod program {
                     (set, MOUNTS_TOKEN),
                     "mount-table",
                 ),
-                machine: started(
-                    Machine::new(read_machine, (), tairix_rt::sync::WorkerWake::create()),
-                    (set, MACHINE_TOKEN),
-                    "machine-readings",
+                passwords: started(
+                    PasswordDesk::new(derive_password, (), tairix_rt::sync::WorkerWake::create()),
+                    (set, PASSWORD_TOKEN),
+                    "password",
+                ),
+                config: started(
+                    ConfigDesk::new(read_config, (), tairix_rt::sync::WorkerWake::create()),
+                    (set, CONFIG_TOKEN),
+                    "configuration",
+                ),
+                facts: started(
+                    FactsDesk::new(read_facts, (), tairix_rt::sync::WorkerWake::create()),
+                    (set, FACTS_TOKEN),
+                    "machine-facts",
                 ),
                 network: started(
                     Network::new(read_network, (), tairix_rt::sync::WorkerWake::create()),
@@ -3508,17 +3813,67 @@ mod program {
                     (set, COOLING_TOKEN),
                     "cooling",
                 ),
+                services: started(
+                    ServicesDesk::new(read_services, (), tairix_rt::sync::WorkerWake::create()),
+                    (set, SERVICES_TOKEN),
+                    "sharing-services",
+                ),
+                services_moved: Cell::new(false),
+                shares: started(
+                    SharesDesk::new(read_shares, (), tairix_rt::sync::WorkerWake::create()),
+                    (set, SHARES_TOKEN),
+                    "shares-document",
+                ),
+                verify: started(
+                    VerifyDesk::new(verify_password, (), tairix_rt::sync::WorkerWake::create()),
+                    (set, VERIFY_TOKEN),
+                    "sign-in-password",
+                ),
             })
         }
 
+        /// The desks that queue their requests, each queue held up front.
+        ///
+        /// # Errors
+        ///
+        /// The exit code of the stated failure when a queue could not be held.
+        fn queues() -> Result<(Asker, DesktopAsker, EffectsDesk), i32> {
+            let held = |what| app::fail(APP_NAME, app::EXIT_NO_EVENTS, what);
+            // One render in flight at a time: the desktop takes one per window.
+            let asker = Asker::queued(
+                ask_preview,
+                tairix_window::WindowClient::new(app::RtWindowTransport),
+                tairix_rt::sync::WorkerWake::create(),
+                1,
+            )
+            .map_err(|_| held("no room for the preview queue"))?;
+            let desktop = DesktopAsker::queued(
+                ask_desktop,
+                tairix_window::WindowClient::new(app::RtWindowTransport),
+                tairix_rt::sync::WorkerWake::create(),
+                MOST_OUTSTANDING,
+            )
+            .map_err(|_| held("no room for the desktop's requests"))?;
+            let effects = EffectsDesk::queued(
+                serve_effects,
+                (),
+                tairix_rt::sync::WorkerWake::create(),
+                EFFECTS_JOBS,
+            )
+            .map_err(|_| held("no room for the desktop's sound requests"))?;
+            Ok((asker, desktop, effects))
+        }
+
         /// Each desk's wake and the token it is watched under.
-        fn wakes(&self) -> [(&tairix_rt::sync::WorkerWake, u64); 12] {
+        fn wakes(&self) -> [(&tairix_rt::sync::WorkerWake, u64); 17] {
             [
                 (self.applier.wake(), APPLY_TOKEN),
                 (self.files.wake(), FILES_TOKEN),
                 (self.files_read.wake(), FILES_READ_TOKEN),
                 (self.mounts.wake(), MOUNTS_TOKEN),
-                (self.machine.wake(), MACHINE_TOKEN),
+                (self.passwords.wake(), PASSWORD_TOKEN),
+                (self.config.wake(), CONFIG_TOKEN),
+                (self.facts.wake(), FACTS_TOKEN),
                 (self.network.wake(), NETWORK_TOKEN),
                 (self.accounts.wake(), ACCOUNTS_TOKEN),
                 (self.asker.wake(), ASK_TOKEN),
@@ -3526,12 +3881,16 @@ mod program {
                 (self.sound.wake(), SOUND_TOKEN),
                 (self.effects.wake(), EFFECTS_TOKEN),
                 (self.cooling.wake(), COOLING_TOKEN),
+                (self.services.wake(), SERVICES_TOKEN),
+                (self.shares.wake(), SHARES_TOKEN),
+                (self.verify.wake(), VERIFY_TOKEN),
             ]
         }
 
-        /// Put the audio service's notices, the mount table's and the settings
-        /// service's on `set`, so the sound desk, the mount walk and the
-        /// machine reading hear of a change while the loop is parked.
+        /// Put the audio service's notices, the mount table's, the settings
+        /// service's and the service manager's on `set`, so the sound desk,
+        /// the mount walk, the machine reading and the services desk hear of
+        /// a change while the loop is parked.
         ///
         /// Each only keeps an open pane current, since a pane reads what backs
         /// it as it comes on show: one the wait-set refuses is stated, and the
@@ -3542,6 +3901,7 @@ mod program {
                 (NoticeTopic::AudioCapture, AUDIO_NOTICE_TOKEN),
                 (NoticeTopic::Mounts, MOUNTS_NOTICE_TOKEN),
                 (NoticeTopic::Configuration, CONFIG_NOTICE_TOKEN),
+                (NoticeTopic::Services, SERVICES_NOTICE_TOKEN),
             ] {
                 if tairix_rt::waitset_ctl(
                     set,
@@ -3588,7 +3948,9 @@ mod program {
             self.files.stop();
             self.files_read.stop();
             self.mounts.stop();
-            self.machine.stop();
+            self.passwords.stop();
+            self.config.stop();
+            self.facts.stop();
             self.network.stop();
             self.accounts.stop();
             self.asker.stop();
@@ -3596,6 +3958,9 @@ mod program {
             self.desktop.stop();
             self.effects.stop();
             self.cooling.stop();
+            self.services.stop();
+            self.shares.stop();
+            self.verify.stop();
         }
     }
 
@@ -3629,7 +3994,7 @@ mod program {
             SEAT_PRIMARY,
             (
                 frame_bytes,
-                tairix_procinfo::memory_total_for_budget(&IpcTransport),
+                tairix_procinfo::memory_total_for_budget(&SYSINFO),
             ),
             tairix_rt::pressure::gauge(),
             &LOG_SINK,
@@ -3665,6 +4030,7 @@ mod program {
             mode,
             title: "",
             artwork: icon_cache(frame_bytes),
+            witness: SettledWitness::default(),
         };
 
         let binding = match app::bind_event_mailbox() {
@@ -3676,7 +4042,7 @@ mod program {
         // The board decides the categories only some boards show, so it is
         // read before the strip is drawn; an unanswered read shows none of
         // them.
-        let board = tairix_procinfo::platform_compatible(&IpcTransport)
+        let board = tairix_procinfo::platform_compatible(&SYSINFO)
             .map_or_else(|_| Board::default(), |platform| Board::of(&platform));
         // One read: both registries the rows show are in the one document.
         let document = published();

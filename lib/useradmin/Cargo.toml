@@ -19,3 +19,5 @@ tairix-abi = { path = "../abi", version = "=0.0.0" }
 # the database maxima the reply buffer is sized to, and the salted
 # PBKDF2 builder a password-setting tool composes a record with.
 tairix-users = { path = "../users", version = "=0.0.0" }
+# The volatile erasure a request carrying a password record is wiped with.
+tairix-util = { path = "../util", version = "=0.0.0" }

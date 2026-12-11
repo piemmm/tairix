@@ -79,16 +79,35 @@ control —montar y desmontar corresponden al gestor de archivos y al comando
 lugar de mostrar una barra. `df` informa de las mismas cifras en un intérprete
 de órdenes.
 
-**Sharing** enumera los recursos compartidos de red conectados que puede
-ver, en el orden en que los buscaría — el nombre de cada uno, el equipo en
-que está, dónde se muestra, si es de solo lectura o está
-*shared by an administrator*, y si su servidor está *connected*,
-*reconnecting*, *unreachable* o *degraded* — y establece la versión más
-antigua de SMB con la que se puede llegar a un recurso; el cambio espera a
-*Apply*, que pide una cuenta que pueda hacerlo. Toda conexión va cifrada, se
-elija la versión que se elija. Conecte un recurso
-con `mount` y desconéctelo con `unmount`; este equipo aún no ofrece
-nada a otras máquinas.
+**Sharing** tiene tres paneles. *Sharing* enumera los servicios que este equipo
+ofrece a otros equipos, cada uno con una casilla que lo activa o lo desactiva de
+forma permanente y una palabra que indica cómo está; activar o desactivar uno
+pide una cuenta que pueda hacerlo. *Options…* junto a un servicio abre su propio
+panel.
+
+*File Sharing* enumera las carpetas que comparte este equipo. Para cada una,
+usted elige hasta dónde pueden llegar en ella cada cuenta y cada grupo, y todos
+los demás — *Read & Write*, *Read Only* o *No Access* — y nadie llega más lejos
+de lo que permiten los permisos propios de la carpeta. *Add folder…* comparte
+otra carpeta dentro de /Users o /Storage, y *Remove share* deja de compartir
+una. *SMB SIGN-IN* establece qué cuentas pueden iniciar sesión en estos recursos
+compartidos desde otro equipo: *Show Accounts…* las lee, y una cuenta que usted
+active podrá iniciar sesión en cuanto vuelva a iniciar sesión aquí, o al
+instante si teclea su contraseña. El inicio de sesión solo puede activarse para
+una cuenta activa en un disco del sistema cifrado. Los cambios esperan a
+*Apply*, que pide una cuenta que pueda hacerlos y cada vez cambia o bien los
+recursos compartidos, o bien el inicio de sesión de una sola cuenta. El panel
+muestra la dirección en la que otros equipos llegan a este.
+
+*Network Shares* enumera los recursos compartidos de red conectados que puede
+ver, en el orden en que los buscaría — el nombre de cada uno, el equipo en que
+está, dónde se muestra, si es de solo lectura o está
+*shared by an administrator*, y si su servidor está *connected*, *reconnecting*,
+*unreachable* o *degraded*, o si el recurso está *unavailable (lost)* y hay que
+volver a conectarlo — y establece la versión más antigua de SMB con la que se
+puede llegar a un recurso; el cambio espera a *Apply*, que pide una cuenta que
+pueda hacerlo. Toda conexión va cifrada, se elija la versión que se elija.
+Conecte un recurso con `mount` y desconéctelo con `unmount`.
 
 **Files** establece cómo funciona el gestor de archivos: dónde se abre una
 ventana nueva y cómo muestra y ordena lo que enumera, si muestra la columna de

@@ -41,9 +41,21 @@ field means.
 
 The line form is `:`-delimited because the `users-v1` and `groups-v1`
 databases already forbid `:` in every field, so no value can contain one
-and no escaping is needed. A line the parser does not recognise is
+and no escaping is needed. An account line carries its SMB sign-in standing
+last, as one letter: `o` off, `w` waiting, `r` ready, `u` unavailable (off,
+and refused if turned on — an account that is not active, or a system disk
+that is not encrypted). A line the parser does not recognise is
 skipped rather than failing the whole read, so one record a future build
 spells differently never hides the rest.
+
+## Wording
+
+`refusal` words every operation's `Errno` the same way. `sign_in_refusal`
+words a refused SMB sign-in change, the one operation `NotSupported` answers
+for a reason the person can act on — an account that is not active, or an
+unencrypted system disk — so another operation's unsupported write is never
+worded as a statement about SMB. `state_word` and `sign_in_word` are how a
+listing shows an account's state and sign-in.
 
 ## Secret hygiene
 

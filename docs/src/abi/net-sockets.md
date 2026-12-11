@@ -127,8 +127,9 @@ fields.
 | `Shutdown` | socket (a connected stream socket), `ShutdownHow` | status |
 | `JoinMulticast` / `LeaveMulticast` | socket, group `SocketAddr` (port must be `0`) | status |
 | `Listen` | socket (a bound stream socket) | status |
-| `Accept` | listening socket, child delivery-port endpoint id | child `SocketId` (`encode_socket_reply`), or `WouldBlock` |
+| `Accept` | listening socket, child delivery-port endpoint id | an `AcceptedConnection`: the child `SocketId`, the peer it came from and the local address it reached (`encode_accept_reply`), or `WouldBlock` |
 | `SendEcho` | socket, optional dest (`None` ⇒ connected peer; port must be `0`), sequence, payload | status |
+| `Watch` | the owning `ProcId`, an endpoint (family and port; the address unspecified), `SocketType`, delivery-port endpoint id | a `WatchedEndpoint`: the watch's own `SocketId` and where the watched socket is bound (`encode_watch_reply`) |
 
 `SocketType` serves `Datagram` (`2`), `Stream` (`1`), and `IcmpEcho` (`3`),
 and `ShutdownHow` serves `Read` (`1`), `Write` (`2`), and `Both` (`3`);
@@ -143,11 +144,24 @@ count (`encode_send_reply`), since a stream `send` is flow-controlled and may
 accept fewer bytes than offered; a datagram `Send` is all-or-nothing and
 replies bare status.
 
+`Watch` is the discovery service's alone (its account, as the discovery
+ports are): it is how publication's ownership gate (`plans/ZEROCONF.md` §3)
+learns that the process named holds the socket a port reaches — a listener
+for `Stream`, an unconnected bound socket for `Datagram` — and is told when
+that socket ends. Anything else, an endpoint already watched, or the wrong
+owner, is the same `NotFound` (`AlreadyExists` for a second watch on one
+socket), so the answer says nothing of whose a port is. The watch is a row in
+the caller's own socket table, charged like any socket and closed with
+`Close`; its owner's exit takes it. When the watched socket closes or its
+owner exits, the watch is sent one `SocketStreamEvent::Released` and nothing
+more, never lost to a full port.
+
 A datagram `Send` may name the one logical interface it leaves by. A
 link-scoped protocol names it, because a link-local destination names no link
 by itself and a message built from one link's state must not reach another's;
 a named interface that cannot carry the datagram refuses it rather than
-choosing another. With none named the stack chooses: the first interface that
+choosing another. A datagram to a discovery group must name its interface,
+and goes out of none whose `discovery.mode` is `off`. With none named the stack chooses: the first interface that
 reaches a unicast destination, every interface for a multicast group. A
 link-local destination with none named goes out its default zone (RFC 4007),
 the one link that could carry it, and is refused (`OutOfRange`) as ambiguous
@@ -203,7 +217,8 @@ handshake becomes a **pending** child stream socket keyed to the same
 principal; the stack delivers an `Accepted` readiness event to the listener's
 delivery port. The server responds with `Accept`, which claims the oldest
 pending connection, binds it to a delivery port the caller owns, hands back a
-new child `SocketId`, and delivers any bytes the peer already sent. `Accept`
+new child `SocketId` with the peer it came from and the local address it
+reached, and delivers any bytes the peer already sent. `Accept`
 with no connection ready replies the retryable `WouldBlock`. Until a
 connection is accepted its received bytes buffer in the bounded TCB, so the
 server never sees data for a connection it has not taken.

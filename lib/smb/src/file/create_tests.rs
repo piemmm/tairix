@@ -9,7 +9,7 @@ use super::{
     Access, CreateAction, CreateOptions, CreateRequest, CreateResponse, DiskId, Disposition,
     Durable, MaximalAccess, OplockLevel, ShareAccess, MAX_CONTEXTS,
 };
-use crate::file::lease::{Lease, LeaseState};
+use crate::file::lease::{Lease, LeaseState, LeaseVersion};
 use crate::file::name::SharePath;
 use crate::file::{FileAttributes, FileTimes};
 use crate::header::HEADER_LEN;
@@ -48,6 +48,7 @@ fn lease() -> Lease {
         parent: None,
         epoch: 1,
         breaking: false,
+        version: LeaseVersion::Two,
     }
 }
 
@@ -202,6 +203,49 @@ fn a_request_s_contexts_are_aligned_from_its_header_and_each_named_once() {
         context_names(&bytes, offset),
         [*b"RqLs", *b"DH2Q", *b"MxAc", *b"QFid"]
     );
+    assert_eq!(CreateRequest::decode(&bytes), Ok(create));
+}
+
+#[test]
+fn a_lease_context_off_a_lease_request_is_ignored_and_one_missing_asks_none() {
+    let create = CreateRequest {
+        lease: Some(lease()),
+        ..request(shared(&["a"]))
+    };
+    let mut bytes = vectors::message(|enc| create.encode(enc));
+    bytes[HEADER_LEN + 3] = 0x09;
+    assert_eq!(
+        CreateRequest::decode(&bytes),
+        Ok(CreateRequest {
+            lease: None,
+            ..create.clone()
+        }),
+        "a batch oplock request carries no lease"
+    );
+    let mut bare = vectors::message(|enc| request(shared(&["a"])).encode(enc));
+    bare[HEADER_LEN + 3] = 0xff;
+    assert_eq!(
+        CreateRequest::decode(&bare),
+        Ok(request(shared(&["a"]))),
+        "the lease oplock without its context asks for nothing"
+    );
+}
+
+#[test]
+fn a_first_version_lease_context_is_read_in_its_version() {
+    let first = Lease {
+        parent: None,
+        epoch: 0,
+        version: LeaseVersion::One,
+        ..lease()
+    };
+    let create = CreateRequest {
+        lease: Some(first),
+        ..request(shared(&["a"]))
+    };
+    let bytes = vectors::message(|enc| create.encode(enc));
+    let offset = le32(&bytes, HEADER_LEN + 48);
+    assert_eq!(le32(&bytes, offset + 12), 32, "the first version's length");
     assert_eq!(CreateRequest::decode(&bytes), Ok(create));
 }
 

@@ -35,7 +35,7 @@ use tairix_abi::volume::{FormatName, ViewBindRequest, VolumeDetachRequest, VOLUM
 use tairix_abi::{AppIdentity, DriverHandle, Errno};
 use tairix_crypto::Sha256Stream;
 use tairix_fsprobe::name::{chosen, NameBase};
-use tairix_inline::ArrayString;
+use tairix_inline::{ArrayString, ArrayVec};
 use tairix_kernel_core::fs::served::{ServedFs, ServedState, ServerActivity};
 use tairix_kernel_core::fs::{OfferingServer, Principal, RegisterError, ServeChannel};
 use tairix_kernel_core::sharedreg::KernelHold;
@@ -47,7 +47,7 @@ use tairix_util::fallible::concatenated;
 
 use super::{
     mount_flags, publish_and_register, record, record_retired, refusal_level, show_named,
-    storage_path, take_down, Naming, Wiring, Writes, NAME_IN_USE,
+    storage_path, take_down, Naming, Refused, Wiring, Writes,
 };
 use crate::kernel_fs::KernelFs;
 use crate::system_mount::{FS_SERVICE, LATE_FILESYSTEM, VOLUME_FOREST};
@@ -199,13 +199,14 @@ impl NetworkVolumes {
         }
     }
 
-    /// Hold the volume `server` offers as `id` over `channel`.
+    /// Hold the volume `server` offers as `id` over `channel`, for a process
+    /// the caller has proven live and the principal's.
     ///
     /// # Errors
     ///
     /// [`Errno::AlreadyExists`] for a volume of the same identity offered,
     /// attached or published already; [`Errno::LimitExceeded`] for a process
-    /// with [`OFFERS_PER_PROCESS`] offers it has not attached;
+    /// with [`OFFERS_PER_PROCESS`] offers from `server` it has not attached;
     /// [`Errno::OutOfMemory`].
     pub(super) fn offer(
         &self,
@@ -218,7 +219,7 @@ impl NetworkVolumes {
         let volume_id = identity(server.app, offer.for_uid, &offer.key);
         let window = Arc::try_new(channel.window).map_err(|_| Errno::OutOfMemory)?;
         let activity = Arc::try_new(ServerActivity::default()).map_err(|_| Errno::OutOfMemory)?;
-        let state = Arc::try_new(ServedState::default()).map_err(|_| Errno::OutOfMemory)?;
+        let state = Arc::try_new(ServedState::unlisted()).map_err(|_| Errno::OutOfMemory)?;
         let source = concatenated(&[offer.source]).ok_or(Errno::OutOfMemory)?;
         let volume = NetworkVolume {
             offer: id,
@@ -243,13 +244,21 @@ impl NetworkVolumes {
         };
         {
             let mut volumes = self.volumes.lock();
-            if volumes.iter().any(|v| v.volume_id == volume_id) {
-                return Err(Errno::AlreadyExists);
+            // One pass: the identity taken, and what this server already
+            // offers this process unattached — one server cannot fill
+            // another's room.
+            let mut pending = 0;
+            for held in volumes.iter() {
+                if held.volume_id == volume_id {
+                    return Err(Errno::AlreadyExists);
+                }
+                if held.server == server.process
+                    && held.for_process == offer.for_process
+                    && held.offered()
+                {
+                    pending += 1;
+                }
             }
-            let pending = volumes
-                .iter()
-                .filter(|v| v.for_process == offer.for_process && v.offered())
-                .count();
             if pending >= OFFERS_PER_PROCESS {
                 return Err(Errno::LimitExceeded);
             }
@@ -276,6 +285,35 @@ impl NetworkVolumes {
             },
         );
         Ok(())
+    }
+
+    /// The process `process` ended: every offer waiting unattached for it is
+    /// retired, and one an attach holds is retired as that attach lets go.
+    pub(super) fn process_ended(&self, wiring: &Wiring, process: ProcId) {
+        loop {
+            let mut ended = ArrayVec::<OfferId, OFFERS_PER_PROCESS>::new();
+            {
+                let mut volumes = self.volumes.lock();
+                for volume in volumes
+                    .iter_mut()
+                    .filter(|v| v.for_process == process && v.offered() && !v.abandoning)
+                {
+                    if volume.claimed {
+                        volume.abandoning = true;
+                    } else if ended.try_push(volume.offer).is_ok() {
+                        volume.claimed = true;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if ended.is_empty() {
+                return;
+            }
+            for offer in ended {
+                self.retire_claimed(offer, wiring.audit, "abandoned", &|_| {});
+            }
+        }
     }
 
     /// `op` on the volume `server` offered as `offer`, telling `departed` of
@@ -422,10 +460,16 @@ impl NetworkVolumes {
         };
         let name = match Self::mount(handle, read_only, presented, naming, name_reserved) {
             Ok(name) => name,
-            Err((cause, errno)) if attach.name.is_some() && (cause, errno) == NAME_IN_USE => {
+            // A naming outcome whether a name was asked or the policy's are
+            // all taken: nothing attached, the offer left to attach again.
+            Err(Refused::NameInUse) => {
+                let (cause, errno) = Refused::NameInUse.parts();
                 return Ok(NetworkAttachReply::NameRefused(refused(cause, errno)));
             }
-            Err((cause, errno)) => return Err(refused(cause, errno)),
+            Err(unshown) => {
+                let (cause, errno) = unshown.parts();
+                return Err(refused(cause, errno));
+            }
         };
         let shown = Shown {
             handle,
@@ -433,6 +477,9 @@ impl NetworkVolumes {
             read_only,
             owner: presented.owner(caller.uid),
         };
+        // Listed before it is registered, so no move of its standing falls
+        // between the table showing it and its followers being told.
+        offered.served.list();
         let reply = Self::register(&shown, lanes, &offered, audit)
             .map_err(|(cause, errno)| refused(cause, errno))?;
         let attached = Attached {
@@ -732,7 +779,7 @@ impl NetworkVolumes {
         offered: &Claimed,
         presented: Presented,
         audit: &'static (dyn Sink + Sync),
-    ) -> Result<Built, Errno> {
+    ) -> Result<Vec<Box<dyn KernelFs>>, Errno> {
         let built = ServedFs::lanes(
             &offered.endpoint,
             &offered.window,
@@ -751,7 +798,7 @@ impl NetworkVolumes {
                 Box::try_new(PresentedFs::whole(fs, presented)).map_err(|_| Errno::OutOfMemory)?;
             drivers.push(lane);
         }
-        Ok(Built { drivers })
+        Ok(drivers)
     }
 
     /// Make the volume `shown` mounted reachable: its reply, its identity
@@ -763,7 +810,7 @@ impl NetworkVolumes {
     /// The cause and errno of the step refused.
     fn register(
         shown: &Shown<'_>,
-        lanes: Built,
+        lanes: Vec<Box<dyn KernelFs>>,
         offered: &Claimed,
         audit: &'static (dyn Sink + Sync),
     ) -> Result<AttachReply, (&'static str, Errno)> {
@@ -783,7 +830,7 @@ impl NetworkVolumes {
             LATE_FILESYSTEM
                 .register_network(
                     shown.handle,
-                    lanes.drivers,
+                    lanes,
                     &offered.source,
                     offered.serve.format.as_str(),
                     offered.volume_id,
@@ -801,18 +848,18 @@ impl NetworkVolumes {
     ///
     /// # Errors
     ///
-    /// [`NAME_IN_USE`] for the name asked for, or every name the policy gives,
-    /// taken; the mount table's refusals.
+    /// [`Refused::NameInUse`] for the name asked for, or every name the policy
+    /// gives, taken; the mount table's refusals.
     fn mount(
         handle: DriverHandle,
         read_only: bool,
         presented: Presented,
         naming: Naming<'_>,
         name_reserved: &dyn Fn(&str) -> bool,
-    ) -> Result<ArrayString<VOLUME_NAME_MAX>, (&'static str, Errno)> {
+    ) -> Result<ArrayString<VOLUME_NAME_MAX>, Refused> {
         let vfs = LATE_FILESYSTEM
             .vfs()
-            .map_err(|errno| ("name_unavailable", errno))?;
+            .map_err(|errno| Refused::Because("name_unavailable", errno))?;
         show_named(naming, |name| {
             if name_reserved(name) {
                 return Ok(false);
@@ -885,11 +932,6 @@ pub(super) struct HeldOn<'a> {
 /// namespace or stands in lost, told the handle it was registered as,
 /// whichever path it left by. Called with no registry lock held.
 pub(super) type Departed<'a> = &'a dyn Fn(DriverHandle);
-
-/// What a network attach mounts: its lanes.
-struct Built {
-    drivers: Vec<Box<dyn KernelFs>>,
-}
 
 impl NetworkVolume {
     /// Offered and not yet attached.

@@ -137,27 +137,35 @@ pub(crate) enum Packing<'a> {
     Stored,
     Deflated,
     Bzip2,
-    /// Bytes another archiver coded, with its method and the version it
-    /// says is needed to extract them.
+    /// Bytes another archiver coded, with its method, the general purpose
+    /// flags it coded them under, and the version it says is needed to
+    /// extract them.
     Raw {
         method: u16,
+        flags: u16,
         needed: u16,
         coded: &'a [u8],
     },
 }
 
 impl Packing<'_> {
-    /// The method, the version needed, and `data` coded so.
-    fn code(self, data: &[u8]) -> (u16, u16, Vec<u8>) {
+    /// The method, its flags, the version needed, and `data` coded so.
+    fn code(self, data: &[u8]) -> (u16, u16, u16, Vec<u8>) {
         match self {
-            Self::Stored => (0, 10, data.to_vec()),
-            Self::Deflated => (8, 20, tairix_test_archive_image::deflate(data).unwrap()),
-            Self::Bzip2 => (12, 46, tairix_test_archive_image::bzip2(data, 1).unwrap()),
+            Self::Stored => (0, 0, 10, data.to_vec()),
+            Self::Deflated => (8, 0, 20, tairix_test_archive_image::deflate(data).unwrap()),
+            Self::Bzip2 => (
+                12,
+                0,
+                46,
+                tairix_test_archive_image::bzip2(data, 1).unwrap(),
+            ),
             Self::Raw {
                 method,
+                flags,
                 needed,
                 coded,
-            } => (method, needed, coded.to_vec()),
+            } => (method, flags, needed, coded.to_vec()),
         }
     }
 }
@@ -170,10 +178,10 @@ pub(crate) fn foreign_zip(members: &[(&[u8], &[u8], Packing<'_>)]) -> Vec<u8> {
     let mut central = Vec::new();
     for &(name, data, packing) in members {
         let crc = tairix_crc32::checksum(data);
-        let (method, needed, packed) = packing.code(data);
+        let (method, flags, needed, packed) = packing.code(data);
         let local = u32::try_from(out.len()).unwrap();
         le32(&mut out, 0x0403_4b50);
-        for value in [needed, 0, method, 0x6000, 0x5a21] {
+        for value in [needed, flags, method, 0x6000, 0x5a21] {
             le16(&mut out, value);
         }
         le32(&mut out, crc);
@@ -184,7 +192,7 @@ pub(crate) fn foreign_zip(members: &[(&[u8], &[u8], Packing<'_>)]) -> Vec<u8> {
         out.extend_from_slice(name);
         out.extend_from_slice(&packed);
         le32(&mut central, 0x0201_4b50);
-        for value in [20u16, needed, 0, method, 0x6000, 0x5a21] {
+        for value in [20u16, needed, flags, method, 0x6000, 0x5a21] {
             le16(&mut central, value);
         }
         le32(&mut central, crc);

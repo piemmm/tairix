@@ -78,6 +78,7 @@ Every key is `<iface>.<suffix>` where the suffix is drawn from the closed
 | `bond.mode`             | `active-backup` \| `balance`             | the bond transmit policy |
 | `bond.monitor-interval` | `100..=60000` (ms)                       | the member-health probe interval |
 | `bond.primary`          | a member alias                           | the preferred active member |
+| `discovery.mode`        | `off` \| `browse` \| `publish`         | what link-local service discovery may do here (default `browse`): `off` leaves its groups; `publish` also announces this computer and its services (`plans/ZEROCONF.md` §7) |
 
 Adding a key is adding an `IfaceKey` variant (plus its `InterfaceConfig`
 field and the parse/render arms) in the same change — the compiler then
@@ -154,7 +155,9 @@ consumers make it — the device manager delivers it at boot and on every
 hardware-tree bump, and `configure` pushes it after writing a live edit — so
 neither can invent its own reading of what a setting means. `message_for` /
 `bond_for` answer what a plan carries for one alias, which is how a consumer
-tells an interface an edit changed from one it left alone.
+tells an interface an edit changed from one it left alone. An interface's
+`discovery.mode` travels in its `NetInterfaceConfigMsg`, so the stack's group
+membership and send gate follow the document like its addressing does.
 
 ## Changing the document
 

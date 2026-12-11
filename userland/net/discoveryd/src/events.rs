@@ -37,11 +37,29 @@ pub const GRANTS_REFUSED: EventId = EventId(25_005);
 /// doubled.
 pub const DOORBELLS_LOST: EventId = EventId(25_006);
 
+/// A publication was admitted — attested, granted and owned; carries the
+/// application's uid, its service type and its port.
+pub const PUBLISHED: EventId = EventId(25_007);
+
+/// A publication was withdrawn, its goodbyes sent; carries the uid, the type,
+/// the port, and why: stopped, its session closed, its owner exited, the
+/// socket serving its port closed, or the service stopping.
+pub const PUBLICATION_WITHDRAWN: EventId = EventId(25_008);
+
+/// A publication was given up on one interface: peers claimed every name it
+/// moved to. Carries the interface and the type.
+pub const PUBLICATION_CONFLICTED: EventId = EventId(25_009);
+
+/// This computer's host record was given up on one interface, and every
+/// publication there with it; carries the interface.
+pub const HOST_CONFLICTED: EventId = EventId(25_010);
+
 #[cfg(test)]
 mod tests {
     use super::{
         DECODER_STARTED, DISCOVERYD_RANGE_END, DISCOVERYD_RANGE_START, DOORBELLS_LOST,
-        GRANTS_REFUSED, REQUEST_DENIED, SERVICE_STARTED, SERVICE_UNAVAILABLE,
+        GRANTS_REFUSED, HOST_CONFLICTED, PUBLICATION_CONFLICTED, PUBLICATION_WITHDRAWN, PUBLISHED,
+        REQUEST_DENIED, SERVICE_STARTED, SERVICE_UNAVAILABLE,
     };
     use tairix_log::EventId;
 
@@ -53,6 +71,10 @@ mod tests {
         assert_eq!(REQUEST_DENIED, EventId(25_004));
         assert_eq!(GRANTS_REFUSED, EventId(25_005));
         assert_eq!(DOORBELLS_LOST, EventId(25_006));
+        assert_eq!(PUBLISHED, EventId(25_007));
+        assert_eq!(PUBLICATION_WITHDRAWN, EventId(25_008));
+        assert_eq!(PUBLICATION_CONFLICTED, EventId(25_009));
+        assert_eq!(HOST_CONFLICTED, EventId(25_010));
         for id in [
             SERVICE_STARTED,
             DECODER_STARTED,
@@ -60,6 +82,10 @@ mod tests {
             REQUEST_DENIED,
             GRANTS_REFUSED,
             DOORBELLS_LOST,
+            PUBLISHED,
+            PUBLICATION_WITHDRAWN,
+            PUBLICATION_CONFLICTED,
+            HOST_CONFLICTED,
         ] {
             assert!((DISCOVERYD_RANGE_START..DISCOVERYD_RANGE_END).contains(&id.0));
         }

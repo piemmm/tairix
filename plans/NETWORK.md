@@ -13,6 +13,30 @@ first; every rule in all of them applies here without exception. `abi-v1`
 is **not frozen** (PLAN.md Stage 1): the ABI types this plan adds and the
 in-place evolutions it makes are ordinary pre-release changes (§2.13).
 
+## Ledger
+
+| id | What it is | Status |
+|---|---|---|
+| N1 | `lib/net` foundation: addresses, checksum, Ethernet, ARP and the neighbour contract ND shares | done |
+| N2 | The IPv4 and IPv6 network layer: ICMP and ICMPv6, ND, reassembly, routing | done |
+| N3 | The `netstack` service and the evolved driver seam: frames end to end, the QEMU verticals | done |
+| N4 | UDP, the socket ABI, multicast membership, the NIC device channel, live driver processes, `netstack` a boot service | done |
+| N5 | TCP: the segment codec, the RFC 9293 state machine, the stream socket surface | done |
+| N6 | Pluggable congestion control, SACK loss recovery, listeners and SYN-flood defence | done |
+| N7 | Hardware offloads: receive and transmit checksum, TSO, mergeable buffers, multiqueue receive | done |
+| N8 | Interface counters and rates through `sysinfo`, `ss`, `ping` | done |
+| N9 | `network.conf`, the stack-wide `net.*` keys, bonding and failover | done |
+| N10 | RFC 8981 temporary IPv6 addresses | done |
+| N11 | RFC 8200 IPv6 source fragmentation | done |
+| N12 | TCP keepalive | done |
+| N13 | Explicit Congestion Notification | done |
+| N14 | The Broadcom GENET v5 link driver | done |
+| N15 | The socket half-close | done |
+| N16 | Connection-exhaustion defence and its vertical | done |
+| N17 | Receive-path cost: interrupt masking, no per-frame RPC, an SPSC ring, the receive pre-filter | done |
+| N18 | GENET offloads; reverse (`PTR`) resolution | done |
+| N19 | The loopback interface: `127.0.0.0/8`, `::1` and every packet to the host's own addresses; loopback and own-address sources refused off the wire | done |
+
 ## 0. Scope and decisions (binding for this plan)
 
 - **The stack is a user-space service; drivers stay dumb pipes.** The
@@ -296,10 +320,10 @@ the gated operation, never new capabilities.
 ## 4. Staged increments
 
 Each increment is one deliverable change: code + tests + docs + the §7
-gate, and each leaves the tree fully working. Status marks: `[ ]`
-planned, `[~]` in progress, `[x]` done.
+gate, and each leaves the tree fully working. The ledger above records
+where each stands.
 
-### N1 — `lib/net` foundation: addresses, checksum, Ethernet, ARP/ND-ready neighbour contract `[x]`
+### N1 — `lib/net` foundation: addresses, checksum, Ethernet, ARP/ND-ready neighbour contract
 - `tairix-net` exists (`no_std`, `#![forbid(unsafe_code)]`, §6 README,
   tier experimental): the dual-stack address vocabulary re-exports the
   `core::net` types and adds RFC 4007 `Ipv6Scope` (fail-closed on
@@ -326,7 +350,7 @@ planned, `[~]` in progress, `[x]` done.
   registered in `cargo xtask fuzz`.
 - Docs: `docs/src/lib/net.md`.
 
-### N2 — IPv4 + IPv6 network layer: parse/emit, ICMP+ICMPv6, ND, reassembly, routing `[x]`
+### N2 — IPv4 + IPv6 network layer: parse/emit, ICMP+ICMPv6, ND, reassembly, routing
 - `ipv4` evolved in place: options-tolerant parse (checksum-verified,
   options surfaced opaquely, fragment fields typed with the offset in
   bytes), strict option-free emit, and emit-side fragmentation
@@ -371,12 +395,12 @@ planned, `[~]` in progress, `[x]` done.
   harnesses registered in `cargo xtask fuzz`. Docs:
   `docs/src/lib/net.md` + `lib/net/README.md` refreshed.
 
-### N3 — the `netstack` service + evolved driver seam: frames flow end to end `[x]`
+### N3 — the `netstack` service + evolved driver seam: frames flow end to end
 
 N3 landed as three tree-green sub-increments (each complete with tests,
 docs, and the full gate) because the whole was too large for one change:
 
-#### N3a — interface/address engine + host engine in `lib/net` `[x]`
+#### N3a — interface/address engine + host engine in `lib/net`
 - Landed: `iface` — the per-interface RFC 4862 address engine (static
   v4/v6 assignment; SLAAC with DAD, RS scheduling per RFC 4861 §6.3.7,
   preferred/valid lifetimes with the §5.5.3(e) two-hour rule; addresses
@@ -406,7 +430,7 @@ docs, and the full gate) because the whole was too large for one change:
   `cargo xtask fuzz`. Docs: `docs/src/lib/net.md` + `lib/net/README.md`
   refreshed.
 
-#### N3b — the `netstack` service process `[x]`
+#### N3b — the `netstack` service process
 - Landed: `userland/net/netstack` (engine library + freestanding `Run`
   binary, the `netstack.app` service bundle, service account uid 14
   with the pinned `NETSTACK_CEILING`): the alias-named interface table
@@ -439,7 +463,7 @@ docs, and the full gate) because the whole was too large for one change:
   Docs: `docs/src/userland/netstack.md`, `docs/src/drivers/network.md`,
   and the driver-trait page refreshed.
 
-#### N3c — QEMU verticals + `userland/net/icmp` deletion `[x]`
+#### N3c — QEMU verticals + `userland/net/icmp` deletion
 - Landed: the `netstack` engine drives a live virtio-net device end to
   end through the ring pump in the QEMU verticals
   `tests/integration/netstack_{pci_x86_64,mmio_riscv64,mmio_aarch64}`.
@@ -453,7 +477,7 @@ docs, and the full gate) because the whole was too large for one change:
   SUMMARY entry); the `lib/net` `fuzz_net_*` harnesses carry its parser
   coverage. Nothing links it.
 
-### N4 — UDP + the socket ABI + multicast membership `[x]`
+### N4 — UDP + the socket ABI + multicast membership
 - **Engine UDP layer landed:** `lib/net::udp` is the dual-stack UDP
   codec (RFC 768) — one `write`/`UdpDatagram::parse` core folding the
   family-appropriate pseudo-header checksum, IPv4-optional /
@@ -485,7 +509,7 @@ docs, and the full gate) because the whole was too large for one change:
     multicast for ND is formalised here (auto-joined on
     `AddressPreferred`, left on invalidation) and the all-systems group
     is auto-joined on v4 configuration.
-- **N4a — socket ABI wire contract + network errnos `[x]` (landed).**
+- **N4a — socket ABI wire contract + network errnos.**
   `lib/abi/src/net.rs` (`tairix_abi::net`) is the pure, versioned,
   fail-closed wire contract: `SocketRequest`
   (`socket`/`bind`/`connect`/`send`/`close` + multicast `join`/`leave`,
@@ -501,7 +525,7 @@ docs, and the full gate) because the whole was too large for one change:
   `CAP_NET` is **not** introduced here — a capability lands only with a
   live enforcement point and holder (§5.2), which is N4b. Docs:
   `docs/src/abi/net-sockets.md`.
-- **N4b — the socket service + client + multicast transmit `[x]`.**
+- **N4b — the socket service + client + multicast transmit.**
   - `CAP_NET` (`CapabilityId::NET` = 36) in `SESSION_BASELINE`, enforced
     in the `netstack` socket dispatcher before any state is touched;
   - `tairix_netstack::SocketService`: the origin (`ProcId`)-keyed socket
@@ -533,7 +557,7 @@ docs, and the full gate) because the whole was too large for one change:
     the engine tests over the same `SocketService` + `Stack` the live
     service runs.
 
-### N4c — the cross-process NIC device-channel handoff contract `[x]`
+### N4c — the cross-process NIC device-channel handoff contract
 
 The stack and a NIC driver run as **separate processes** (the true
 microkernel shape, §2/§4). `lib/abi::driver::net_channel`
@@ -570,7 +594,7 @@ the [`net_ring`] frame region across that boundary:
   `shm_grant`/`shm_map`, endpoint, and `irq_wait` primitives. Docs:
   `docs/src/drivers/network.md`.
 
-### N4d — live driver-process wiring `[x]`
+### N4d — live driver-process wiring
 
 The N4c device-channel contract is wired end to end so a real NIC's frames
 reach the running `netstack` process. Done:
@@ -623,7 +647,7 @@ reach the running `netstack` process. Done:
   ceilings and the manifest requests (effective = ceiling ∩ manifest); the
   stack still never holds `CAP_NET_ADMIN`, it *enforces* it. No new syscall.
 
-### N4e-α — netstack is a launched core boot service `[x]`
+### N4e-α — netstack is a launched core boot service
 
 The prerequisite the two-process vertical builds on: `netstack` is now a
 real, launched core service on **every** Tier-1 arch, coming up owning an
@@ -645,7 +669,7 @@ empty interface table and ready to be handed NIC device channels.
 - Until a NIC is bound the interface table is empty, the deadline is
   unarmed, and the loop parks solely on its endpoints — no work, no CPU.
 
-### N4e-β — two-process QEMU vertical (aarch64 first) `[x]`
+### N4e-β — two-process QEMU vertical (aarch64 first)
 
 The aarch64 two-process production-boot vertical
 (`tests/integration/netstack_autoload_qemu_aarch64`) proves the whole
@@ -694,7 +718,7 @@ improvement, not test scaffolding):
   `net_device_arg` on all three arches.
 
 **Follow-up increments.**
-- **N4e-x86_64 `[x]` DONE** — x86_64 is now fully two-process over
+- **N4e-x86_64** — x86_64 is now fully two-process over
   virtio-**PCI**, so all three Tier-1 targets match. Both live verticals pass a
   real guest boot: `autoload_input_qemu_x86_64` (autoloaded user-space
   `virtio_kbd` delivering an injected keypress, PASS on
@@ -863,7 +887,7 @@ improvement, not test scaffolding):
   two-process `netstack_autoload_qemu_x86_64`) now live-exercise these
   contracts and pass a real guest boot (see the DONE summary above), which is
   where the kernel-routed MSI-X fix landed.
-- **§18.5 scaffold removal `[x]` DONE** — with all three arches two-process,
+- **§18.5 scaffold removal** — with all three arches two-process,
   the single-process in-kernel netstack path is gone: the `register` shell in
   `drivers/network/virtio_net` was deleted (the crate is now a pure
   `BIND_KEYS` + `VirtioNet`/`VIRTIO_NET_DEVICE_ID` re-export), the
@@ -879,12 +903,12 @@ improvement, not test scaffolding):
   stays: it still spawns the in-kernel-floor block driver and the input driver
   for their live single-process verticals — it was never net-only.)
 
-### N5 — TCP core: the RFC 9293 state machine, retransmission, flow control `[x]`
+### N5 — TCP core: the RFC 9293 state machine, retransmission, flow control
 
 Split into three tree-green sub-increments (the N3 precedent), because
 the whole is too large for one change and each leaves the tree working.
 
-#### N5a — the TCP segment codec + sequence-space arithmetic `[x]`
+#### N5a — the TCP segment codec + sequence-space arithmetic
 - `lib/net::tcp` is the pure, dual-stack RFC 9293 wire layer: the fixed
   20-byte header, the eight control flags (`TcpFlags` — named `SYN`/`ACK`/…
   bits, `contains`, `|`), and the recognised options — MSS, window scale
@@ -915,7 +939,7 @@ the whole is too large for one change and each leaves the tree working.
   registered in `cargo xtask fuzz`. Docs: `docs/src/lib/net.md`,
   `lib/net/README.md`.
 
-#### N5b — the TCP connection state machine `[x]`
+#### N5b — the TCP connection state machine
 - `lib/net::tcp::conn` is the pure, event-driven RFC 9293 transmission
   control block (`Tcb`), built on the N5a segment codec + `SeqNumber`.
   It carries the full state machine (active/passive/simultaneous open,
@@ -946,7 +970,7 @@ the whole is too large for one change and each leaves the tree working.
   (two live TCBs + a hostile parseable-segment injector; asserts no panic
   and that every emitted segment re-parses).
 
-#### N5c — the stream socket surface + QEMU vertical `[x]`
+#### N5c — the stream socket surface + QEMU vertical
 - **The software path is landed and host-gate-green.** `SocketType::Stream`
   is wired through the whole stack:
   - `lib/net::stack`: the engine gained a `StackEvent::TcpSegment`
@@ -1024,9 +1048,9 @@ the whole is too large for one change and each leaves the tree working.
   `tcp_bulk_transfer_over_ipv6_respects_the_link_mtu` drives a multi-segment
   transfer over a real v6 link and asserts every byte arrives in order.
 
-### N6 — TCP listeners, SYN-flood defence, congestion control, SACK `[x]`
+### N6 — TCP listeners, SYN-flood defence, congestion control, SACK
 
-#### N6a — pluggable congestion control `[x]`
+#### N6a — pluggable congestion control
 - `lib/net::tcp::cc` is the pluggable congestion-control policy layer, the
   §17.1 scheduler-policy precedent applied to TCP: a `CongestionControl`
   trait the connection consults for its send window, RFC 9438 **CUBIC**
@@ -1050,7 +1074,7 @@ the whole is too large for one change and each leaves the tree working.
   property test now also exercises cwnd + go-back-N together. Docs in
   `lib/net` lib.rs, `lib/net/README.md`, `docs/src/lib/net.md`.
 
-#### N6b-1 — RFC 6675 SACK-based selective loss recovery `[x]`
+#### N6b-1 — RFC 6675 SACK-based selective loss recovery
 - `lib/net::tcp::conn` now recovers loss selectively when the peer
   negotiated SACK, replacing go-back-N. A bounded `Scoreboard` records the
   peer's SACKed send ranges — coalesced, capped at `MAX_SACK_RANGES`, and
@@ -1082,9 +1106,9 @@ the whole is too large for one change and each leaves the tree working.
   injection at the sender. Docs: `lib/net` lib.rs, `README.md`,
   `docs/src/lib/net.md`.
 
-#### N6b-2 — listeners, SYN-flood defence `[x]`
+#### N6b-2 — listeners, SYN-flood defence
 
-##### N6b-2-α — the pure `lib/net` listener + SYN-cookie engine `[x]`
+##### N6b-2-α — the pure `lib/net` listener + SYN-cookie engine
 - `lib/net::tcp::listen` is the demultiplexing server-side `Listener`
   above `tcp::conn`: it demuxes inbound segments by `Peer`, holds a
   bounded backlog of half-open (SYN-RECEIVED) handshakes with a timeout,
@@ -1111,7 +1135,7 @@ the whole is too large for one change and each leaves the tree working.
   SYN/ACK/RST flood asserting no panic + bounded queues + every emitted
   segment parses). Docs: `lib/net` lib.rs, `README.md`, `docs/src/lib/net.md`.
 
-##### N6b-2-β-1 — the socket surface + capability + cookie secret `[x]`
+##### N6b-2-β-1 — the socket surface + capability + cookie secret
 - `tcp::listen` is exposed through `netstack`: the socket ABI
   (`lib/abi/src/net.rs`) carries `SocketRequest::Listen` (op 8) and
   `SocketRequest::Accept { deliver_port }` (op 9) and the
@@ -1140,7 +1164,7 @@ the whole is too large for one change and each leaves the tree working.
   round-trip/fail-closed tests for the new ops and event. Docs:
   `docs/src/abi/net-sockets.md`.
 
-##### N6b-2-β-2 — the live two-process QEMU listener vertical `[x]`
+##### N6b-2-β-2 — the live two-process QEMU listener vertical
 - `netstack_listener_qemu_aarch64` is the role-swapped mirror of the N5c
   stream vertical: a guest **server** command app (`tcpserve_program`) binds
   the well-known (**privileged**) `wire::GUEST_TCP_PORT`, `listen`s, `accept`s
@@ -1167,9 +1191,9 @@ the whole is too large for one change and each leaves the tree working.
 - The standalone connection-exhaustion/SYN-flood *vertical* is N16b; this
   vertical proves the ordinary accept-and-serve path live.
 
-### N7 — hardware offloads + performance hardening `[x]`
+### N7 — hardware offloads + performance hardening
 
-#### N7a — receive-checksum offload, negotiated end to end `[x]`
+#### N7a — receive-checksum offload, negotiated end to end
 - The frame-ring transport carries a per-slot offload descriptor
   (`tairix_abi::driver::net_ring::FrameOffload` — `None` / `Validated` /
   `NeedsChecksum{csum_start,csum_offset}`) in a 5-byte fail-closed meta
@@ -1200,7 +1224,7 @@ the whole is too large for one change and each leaves the tree working.
   meta round-trip + unknown-tag-fail-closed, driver RX-tag, and the
   netstack completion/fail-closed paths are all unit-tested.
 
-#### N7b-1 — transmit-side TCP checksum offload `[x]`
+#### N7b-1 — transmit-side TCP checksum offload
 - The stack emits a TCP segment carrying only the partial (pseudo-header)
   checksum plus a per-frame TX offload descriptor when the egress
   interface negotiated `NetOffloads::TX_CSUM_TCP` and the segment is a
@@ -1229,7 +1253,7 @@ the whole is too large for one change and each leaves the tree working.
   verticals exercise it once `virtio_net` advertises `VIRTIO_NET_F_CSUM`
   (QEMU recomputes the checksum on loopback).
 
-#### N7b-2 — TCP segmentation offload (TSO) `[x]`
+#### N7b-2 — TCP segmentation offload (TSO)
 - The frame ring now carries **per-direction** capacities: `RingGeometry`
   holds a receive and a transmit slot capacity, sized by the one shared
   `RingGeometry::for_device(facts, slots)` (RX = MTU + Ethernet header; TX
@@ -1281,7 +1305,7 @@ the whole is too large for one change and each leaves the tree working.
   datagram that folds to zero. `virtio_net` therefore never advertises
   `TX_CSUM_UDP`; the rationale is documented in `device_facts`.
 
-#### N7c-1 — mergeable receive buffers (`MRG_RXBUF`) `[x]`
+#### N7c-1 — mergeable receive buffers (`MRG_RXBUF`)
 - `lib/virtio_net` negotiates `VIRTIO_NET_F_MRG_RXBUF` (feature bit 15)
   when the device offers it. The `virtio_net_hdr` becomes the 12-byte
   `virtio_net_hdr_mrg_rxbuf` on **both** rings (a transitional device
@@ -1318,7 +1342,7 @@ the whole is too large for one change and each leaves the tree working.
   virtio-net offers `MRG_RXBUF` (its default); the host reassembly tests
   are the authoritative multi-buffer proof (the N7a/N7b precedent).
 
-#### N7c-2 — multiqueue receive (`VIRTIO_NET_F_MQ` / RSS) `[x]`
+#### N7c-2 — multiqueue receive (`VIRTIO_NET_F_MQ` / RSS)
 - **The transport carries one receive ring per device receive queue.**
   `RingGeometry` gained `rx_queues` (bounded by `MAX_RX_QUEUES` = 8, a
   pinned-memory resource bound), so a region is `rx_queues` receive rings
@@ -1364,7 +1388,7 @@ the whole is too large for one change and each leaves the tree working.
   existing dgram verticals. A `tap`-backed multiqueue vertical is the
   future consumer if the harness ever gains privileged networking.
 
-#### N7c-3 — measured budgets + per-arch offload matrix `[x]`
+#### N7c-3 — measured budgets + per-arch offload matrix
 - The engine's data-plane hot path is **allocation-free in steady state**,
   and that budget is enforced as a regression, not merely documented. Every
   `Stack` entry point takes a caller-owned, reused `&mut StackOutput`
@@ -1397,9 +1421,9 @@ the whole is too large for one change and each leaves the tree working.
   riscv64, `—` on wasm32; the offloads are the arch-neutral driver's, so the
   only per-arch difference is the discovery bus).
 
-### N8 — `ping`/`ss`-class command apps + observability `[x]`
+### N8 — `ping`/`ss`-class command apps + observability
 
-#### N8a — per-interface counters through the System Information API `[x]`
+#### N8a — per-interface counters through the System Information API
 - `lib/net::StackCounters` carries honest byte accounting (`rx_bytes`,
   `tx_bytes`) beside the frame/drop/ICMP/reassembly counters; bytes are
   counted at the single receive entry and the single transmit funnel.
@@ -1418,7 +1442,7 @@ the whole is too large for one change and each leaves the tree working.
   fail-closed and host-tested; the engine keeps one honest per-direction
   `dropped` bucket rather than a fabricated errors/dropped split.
 
-#### N8b-1 — windowed throughput rate queries `[x]`
+#### N8b-1 — windowed throughput rate queries
 - The live `stats:net/<iface>/{rx,tx}.{pps,bps}?window=…` rates exposed
   through the System Information API (§16.6) — never a `/proc` shape. The
   pure tickless `tairix_net::rate::RateMeter` (a bounded ring of coalesced
@@ -1432,7 +1456,7 @@ the whole is too large for one change and each leaves the tree working.
   new QEMU vertical (guest-driven, the N8a precedent). Docs: `sysinfo.md`,
   `netstack.md`, `lib/net.md`.
 
-#### N8b-2a — the `ss` socket-listing tool + posture docs `[x]`
+#### N8b-2a — the `ss` socket-listing tool + posture docs
 - The system-wide open-socket table is exposed through the System
   Information API: `NetSocketRecord` + `NetstackRequest::Sockets` +
   `SysinfoQueryId::NET_SOCKETS` (id 23, `CAP_SYSINFO_GLOBAL`, audited),
@@ -1455,9 +1479,9 @@ the whole is too large for one change and each leaves the tree working.
   tables. Host-tested at every layer; no new QEMU vertical (the query is
   the N8a-precedent guest-driven path; the app is host-tested + planted).
 
-#### N8b-2b — the `ping` command app `[x]`
+#### N8b-2b — the `ping` command app
 
-##### N8b-2b-α — the ICMP-echo socket path + the `ping` app `[x]`
+##### N8b-2b-α — the ICMP-echo socket path + the `ping` app
 - **The ICMP-echo socket path is landed end to end** (host-tested).
   `SocketType::IcmpEcho` (wire value `3`) is served: `lib/abi/src/net.rs`
   adds the `SendEcho` request op (caller-chosen sequence; the stack owns the
@@ -1483,7 +1507,7 @@ the whole is too large for one change and each leaves the tree working.
   test. Covered by unit tests at every layer (ABI round-trip/fail-closed,
   netstack open-gate/send/deliver, engine loss/quiet/verify).
 
-##### N8b-2b-β — the live two-process QEMU vertical `[x]`
+##### N8b-2b-β — the live two-process QEMU vertical
 - `tairix-test-netstack-icmp-qemu-aarch64` boots the production aarch64
   pipeline over the net-tool encrypted-root disk carrying the system command
   store (so the real `ping` and `traceroute` bundles are present — no test
@@ -1506,9 +1530,9 @@ the whole is too large for one change and each leaves the tree working.
   the `CAP_NET_BIND_PRIVILEGED` precedent. The pinned administrator-ceiling
   count is 21→22. Ordinary transport use stays baseline `CAP_NET`.
 
-### N9 — interface configuration, bonding, failover `[x]`
+### N9 — interface configuration, bonding, failover
 
-#### N9a — the `lib/netconfig` store engine `[x]`
+#### N9a — the `lib/netconfig` store engine
 - `lib/netconfig` is the one definition of the
   `/System/Settings/Network/network.conf` document: the per-interface
   `<iface>.<key>` grammar, the closed `IfaceKey` registry (`kind`,
@@ -1528,7 +1552,7 @@ the whole is too large for one change and each leaves the tree working.
   (`fuzz_netconfig`, registered in `cargo xtask fuzz`). README (experimental
   tier) + `docs/src/lib/netconfig.md`.
 
-#### N9b-1 — the `configure net.*` stack-wide keys in `lib/sysconfig` `[x]`
+#### N9b-1 — the `configure net.*` stack-wide keys in `lib/sysconfig`
 - `configure` gains the `net.*` stack-wide keys in `lib/sysconfig`'s closed
   registry (§6.2): `net.ipv4.enabled`, `net.ipv6.enabled`,
   `net.ipv6.privacy` (typed `NetToggle`, `true`/`false`), and
@@ -1542,7 +1566,7 @@ the whole is too large for one change and each leaves the tree working.
   defaults, closed-value rejection, and round-trip. `netstack` delivery +
   enforcement is N9b-2.
 
-#### N9b-2 — deliver + enforce the `net.*` settings in `netstack` `[x]`
+#### N9b-2 — deliver + enforce the `net.*` settings in `netstack`
 - **ABI** (`lib/abi/src/net_ipc.rs`): `NetworkSettings { ipv4_enabled,
   ipv6_enabled, syncookies_always, ipv6_privacy, tcp_keepalive, tcp_ecn }`
   (a `Default` matching the sysconfig defaults; `tcp_keepalive` added by
@@ -1577,7 +1601,7 @@ the whole is too large for one change and each leaves the tree working.
   a live QEMU vertical (the enforcement is host-tested; a knob whose effect
   needs on-wire proof gets one when it lands).
 
-#### N9b-3-1 — per-interface `network.conf` applied (static addressing) `[x]`
+#### N9b-3-1 — per-interface `network.conf` applied (static addressing)
 Per-interface static addressing is delivered and enforced end to end
 (bonding excluded; that is N9b-3-2). The interface is bound to hardware by
 its **stable MAC** (approach A: `netstack` holds each interface's MAC, so
@@ -1627,7 +1651,7 @@ alias).
   increment is host-tested; the guest path is guest-driven and exercised
   once an image carries a configured static interface).
 
-#### N9b-3-2-α — the pure `lib/net::bond` engine `[x]`
+#### N9b-3-2-α — the pure `lib/net::bond` engine
 The link-aggregation decision core (`lib/net::bond`), landed ahead of its
 netstack wiring (the N9a/N6b-2-α "engine before wiring" precedent). It is a
 pure, family-agnostic, `neigh`/`mcast`-shaped state machine over member
@@ -1662,7 +1686,7 @@ routes, or I/O.
   so no new fuzz harness (§19.6). Docs: `lib/net` lib.rs, `README.md`,
   `docs/src/lib/net.md`.
 
-#### N9b-3-2-β-1 — bond wiring, failover, reload (host-gate-green) `[x]`
+#### N9b-3-2-β-1 — bond wiring, failover, reload (host-gate-green)
 The bond is composed end to end and host-tested; the live path is wired
 but its QEMU verticals are β-2.
 - **ABI** (`lib/abi/net_ipc`): `NetIfKind::Bond`; the self-identifying
@@ -1702,7 +1726,7 @@ but its QEMU verticals are β-2.
 - Docs: `docs/src/userland/netstack.md` (bond section), `security/network.md`
   (threat row + event registry 16_016..16_019).
 
-#### N9b-3-2-β-2-i — bond observability query `[x]`
+#### N9b-3-2-β-2-i — bond observability query
 Bond members and live failover state are observable end to end through
 the one System Information API path (never a `/proc` shape), host-tested
 at every layer.
@@ -1726,7 +1750,7 @@ at every layer.
   layer. Docs: `abi/sysinfo.md`, `userland/{netstack,networking}.md`,
   `security/network.md`.
 
-#### N9b-3-2-β-2-ii-a — `match.node` interface binding (host-gate-green) `[x]`
+#### N9b-3-2-β-2-ii-a — `match.node` interface binding (host-gate-green)
 An interface (plain or bond member) can be bound to hardware by its stable
 **bus location** — `<iface>.match.node`, the register-window base of its
 hardware-tree node — as an alternative to `match.mac`, independent of MAC
@@ -1757,7 +1781,7 @@ order-independent (retried like `match.mac` until the interface appears).
 - Docs: `lib/netconfig.md`, `userland/netstack.md`, code rustdoc; `devmgr`
   event `13_016` doc broadened.
 
-#### N9b-3-2-β-2-ii-b-static — the live static-addressing vertical (gate-green) `[x]`
+#### N9b-3-2-β-2-ii-b-static — the live static-addressing vertical (gate-green)
 `tairix-test-netstack-static-qemu-aarch64` boots the production aarch64
 pipeline against a `static-net-root` disk (net-only driver bundle + a planted
 `/System/Defaults/Network/network.conf` binding the NIC to the `wan` alias by
@@ -1807,7 +1831,7 @@ transports; QEMU fills them top-down and the root disk takes the top slot).
 sinks are reused unchanged. No production code changed — all riscv64 autoload
 foundations were already in place.
 
-#### N9b-3-2-β-2-ii-b-bond — the live bond-failover vertical (gate-green) `[x]`
+#### N9b-3-2-β-2-ii-b-bond — the live bond-failover vertical (gate-green)
 `tairix-test-netstack-bond-qemu-aarch64` boots the production aarch64 pipeline
 against a `bond-net-root` disk: the net-only signed driver bundle **plus** a
 planted `network.conf` binding two NICs by `match.mac` as the members of one
@@ -1870,7 +1894,7 @@ and reused verbatim; the two NICs and the failover live on the board's
 virtio-mmio transports. No production code changed. With it all three Tier-1
 targets carry both declarative-config verticals.
 
-#### N10 — RFC 8981 IPv6 temporary (privacy) addresses `[x]`
+#### N10 — RFC 8981 IPv6 temporary (privacy) addresses
 The `net.ipv6.privacy` policy is enforced end to end: in addition to the
 stable SLAAC address of each autonomous prefix, the interface forms a
 short-lived temporary address with a randomised interface identifier,
@@ -1897,7 +1921,7 @@ address across sessions.
   per-interface `TempAddrSource` over a generator forked from the service's
   CSPRNG-keyed one; host tests inject a deterministic one.
 
-#### N11 — RFC 8200 §4.5 IPv6 source fragmentation `[x]`
+#### N11 — RFC 8200 §4.5 IPv6 source fragmentation
 An IPv6 datagram the host originates larger than the path MTU is
 source-fragmented — the only entity that may fragment an IPv6 datagram is
 its source, since routers never do — closing the dual-stack parity gap
@@ -1921,7 +1945,7 @@ where IPv4 fragmented on emit but IPv6 refused with `SendError::TooLarge`.
   formed fragments that a member reassembles. TCP is unaffected (segments
   are MSS-sized, never IP-fragmented).
 
-#### N12 — RFC 9293 §3.8.4 TCP keepalive `[x]`
+#### N12 — RFC 9293 §3.8.4 TCP keepalive
 An established but idle TCP connection can be probed for peer liveness and
 torn down when the peer becomes unreachable, so a long-lived idle
 connection does not linger forever against a silently-dead peer.
@@ -1959,7 +1983,7 @@ connection does not linger forever against a silently-dead peer.
   `netstack` (`listen_config` template) and `lib/sysconfig`/`devmgr`
   (registry + mapping).
 
-#### N13 — RFC 3168 Explicit Congestion Notification `[x]`
+#### N13 — RFC 3168 Explicit Congestion Notification
 
 The pure `lib/net` ECN engine, its full data-path threading, the
 stack-wide operator toggle, **and a live two-process QEMU vertical
@@ -2024,7 +2048,7 @@ asserting the ECN handshake on the wire** are all landed and gate-green.
   (`ecn_system_conf_enables_only_ecn`), and the ECN store/disk/peer reuse
   the stream vertical's one builder and delivery path (no duplication).
 
-#### N14 — the Broadcom GENET v5 link driver (Raspberry Pi 4B) `[x]`
+#### N14 — the Broadcom GENET v5 link driver (Raspberry Pi 4B)
 
 The first NIC driver that is not virtio: the Pi 4B's on-board gigabit
 Ethernet (`brcm,bcm2711-genet-v5`, a UniMAC with an embedded MDIO master
@@ -2033,7 +2057,7 @@ device-channel seam, so the whole stack — sockets, TCP, DNS, DHCP — reaches
 real hardware with no change above the driver boundary. Before this the
 flashable Pi image shipped no NIC at all.
 
-##### N14a — the `netchan-v1` driver side hoisted to `lib/netchan` `[x]`
+##### N14a — the `netchan-v1` driver side hoisted to `lib/netchan`
 `NetChannelServer` lived in `lib/virtio_net` and the ~250 lines of
 device-agnostic process glue around it in `virtio_net_driver/src/main.rs`; a
 Broadcom MAC driver can link neither. Both moved verbatim into the new
@@ -2053,7 +2077,7 @@ Broadcom MAC driver can link neither. Both moved verbatim into the new
 behaviour is unchanged — proven by the existing `netstack_autoload_qemu_*`,
 `netstack_dhcp_qemu_*` and `netstack_dhcp6_qemu_*` verticals staying green.
 
-##### N14b — the `drivers/network/genet` device engine `[x]`
+##### N14b — the `drivers/network/genet` device engine
 One crate, `drivers/bus/pcie_brcm`-shaped: a host-testable `lib` target plus
 the `Run` binary, co-located because a NIC sits above the §18.6 bootstrap
 floor and so has no charter-legal non-driver consumer for a `lib/*`
@@ -2105,7 +2129,7 @@ device-support crate (§2.22). Key facts for the next worker:
   wrap, receive delivery past the 2-byte pad, every drop class, back-pressure
   without loss, and sensitive-class scrubbing in both directions.
 
-##### N14c — discovery, the signed bundle, and the shipped image `[x]`
+##### N14c — discovery, the signed bundle, and the shipped image
 - **A latent defect fixed**: `push_irq_resources`
   (`kernel/arch/aarch64/src/platform.rs`) emitted the *raw* device-tree
   `interrupts` cell as the IRQ resource instead of the GICv2 INTID
@@ -2148,7 +2172,7 @@ device-support crate (§2.22). Key facts for the next worker:
   slot at all, which on metal means the NIC receives nothing; the omission was
   invisible to the register-level suite until it asserted the filter.
 
-##### N14d — the driver-side multicast group filter `[x]`
+##### N14d — the driver-side multicast group filter
 A MAC that filters destinations admits a frame only if it matches an enabled
 filter slot, so a group address needs a slot: without this the GENET received
 no multicast at all and IPv6 — whose neighbour discovery, router solicitation,
@@ -2204,7 +2228,7 @@ next worker:
   refused whole). No QEMU vertical is possible for the GENET; the virtio
   verticals continue to exercise the `Unfiltered` path.
 
-#### N15 — the socket half-close (`shutdown`) `[x]`
+#### N15 — the socket half-close (`shutdown`)
 
 The POSIX `shutdown` surface N5c named and N6 did not land: a client could
 only `Close` a stream, which releases the socket, so it had no way to signal
@@ -2243,13 +2267,13 @@ end-of-request and still read the response. Key facts for the next worker:
   repeat, read-discard with a drained receive queue, `Both`, and the four
   refusal cases. Docs: `docs/src/abi/net-sockets.md`.
 
-#### N16 — connection-exhaustion defence: observability, then the live vertical `[x]`
+#### N16 — connection-exhaustion defence: observability, then the live vertical
 
 N6b-2-β-2 deferred the standalone SYN-flood vertical "to N7+", and N7 is
 done. Auditing it first turned up a prerequisite: the defence counters the
 vertical needs as its witness were tracked but unreadable.
 
-##### N16a — the stack-wide TCP defence counters `[x]`
+##### N16a — the stack-wide TCP defence counters
 
 `tcp::listen::ListenerStats` had **no consumer anywhere in the tree**, so
 §5's promise that SYN-cookie activations are visible under
@@ -2283,7 +2307,7 @@ a test asserting `stats:net/stack/syn-cookies` resolved to
 - Docs: `docs/src/userland/{networking,netstack}.md`, the `ss` help, and
   §5's counter list above.
 
-##### N16b — the live connection-exhaustion vertical `[x]`
+##### N16b — the live connection-exhaustion vertical
 
 `tests/integration/netstack_synflood_qemu_aarch64` is the N6b-2-β-2 listener
 vertical run against a *hostile* peer. Key facts for the next worker:
@@ -2350,7 +2374,7 @@ vertical run against a *hostile* peer. Key facts for the next worker:
   not weaken this vertical: the run above is proven by its transcript, its
   pcap, and the peer's verdict, none of which a status could forge.
 
-### N17 — receive-path cost: the interrupt storm, the per-frame RPC, and the pre-filter `[x]`
+### N17 — receive-path cost: the interrupt storm, the per-frame RPC, and the pre-filter
 
 The reported symptom was a Raspberry Pi 4 spending ~15% of a core while
 idle on a LAN, receiving nothing but background traffic. Three distinct
@@ -2547,7 +2571,7 @@ Raspberry Pi 4: of 7994 frames the stack was woken for, it discarded 7917.
   not overwrite one another; a bond reports their sum, as its other
   counters already aggregate them.
 
-### N18 — GENET offloads and reverse resolution `[x]`
+### N18 — GENET offloads and reverse resolution
 
 The two items N17 left open, both now closed.
 
@@ -2604,6 +2628,36 @@ per run), and `host <address>`.
 
 Nothing remains from N17's original list: both items it deferred are
 closed by N18 above.
+
+### N19 — the loopback interface
+
+- **The engine's loopback mode.** `IfaceConfig::loopback` builds an address
+  engine holding `127.0.0.1/8` and `::1/128` from the start (`Identity::
+  Loopback`: no identifier, no link-local, no DAD, no router solicitation);
+  the `Stack` over it resolves no neighbour (every next hop is the
+  destination, every frame to its own zero MAC), takes every unicast
+  destination, sends to a local address outside its own prefixes *from* that
+  address, and reports no IGMP or MLD membership. Loopback addresses are
+  refused on every other interface's engine, and an ordinary interface drops
+  a packet from or to them.
+- **`lo` in the service.** `Netstack::add_loopback` makes it at start (kind
+  `Loopback`, MTU 65535, the TCP transmit-checksum and receive-validated
+  offloads, since nothing on it crosses a wire). Its device is the service's
+  `LoopbackQueue` (4 MiB, a drop counted in `lo`'s `rx_dropped`), drained at
+  the top of the loop through the one event dispatch every NIC's frames take;
+  the wait does not park while frames remain. `local_route` sends every
+  packet to a local address out `lo`, ahead of any named interface, and the
+  egress scans never otherwise choose it. `lo` refuses every configuration.
+- **Forged local sources.** `Netstack::forged` drops a datagram, echo or TCP
+  segment arriving on any other interface whose source is an address of
+  this host, counted on that interface: such a packet could otherwise be
+  demultiplexed onto a connection between two local programs.
+- **One checksum per segment.** The connection layer re-reads a segment the
+  engine verified with `ChecksumCheck::Validated`, so a received segment is
+  folded once (and not at all under a device's receive offload).
+- **Kind in the state record.** `NetInterfaceStateRecord` carries the
+  interface kind, so the switchboard's network report and `netmap` pass over
+  `lo`, which is always up and reaches no other computer.
 
 ## 5. Observability: `info:` / `state:` / `stats:` for every interface
 

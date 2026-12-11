@@ -579,32 +579,6 @@ impl SysinfoQueryId {
     /// second averaging convention appears.
     pub const GPU_DEVICE_STATS: Self = Self(40);
 
-    /// Read the machine's boot-time configuration store — the operator's
-    /// `system.conf` document — as its own text, bounded by
-    /// [`SYSTEM_CONFIG_MAX_LEN`] (which is the store engine's own parse
-    /// bound, pinned equal by that crate's test). An installation that has
-    /// never had one answers nothing, which is the documented defaults.
-    ///
-    /// The **document**, not a parse of it: the store's grammar, key
-    /// registry and value sets have one definition in `lib/sysconfig`, and
-    /// a second spelling here would be a second thing to keep in step. A
-    /// reader parses the text through that one engine, so a surface showing
-    /// a setting and the tool writing it can never disagree about what the
-    /// store says.
-    ///
-    /// Ungated, exactly as [`Self::MOUNT_LIST`] and [`Self::USER_DIRECTORY`]
-    /// are: the document is the machine's public configuration, world-
-    /// readable by its own inode policy, and it carries no credential. What
-    /// it is *not* is writable from here — changing it is a re-authenticated
-    /// run of the tool that owns the store, and this query adds no path to
-    /// one.
-    ///
-    /// Refused [`Errno::NotImplemented`] while the volume holding the
-    /// administrator's layer is not served yet, as before the root is
-    /// unlocked: a store that may exist cannot be answered as one that does
-    /// not.
-    pub const SYSTEM_CONFIG: Self = Self(41);
-
     /// List the group directory: every group's gid and name, one
     /// [`GroupDirectoryRecord`] per group.
     ///
@@ -613,7 +587,7 @@ impl SysinfoQueryId {
     /// and the pairing carries no membership list, no ACL, and no grant. A
     /// system whose group registry is not loaded answers with the
     /// compiled-in system groups alone, never a fabricated one.
-    pub const GROUP_DIRECTORY: Self = Self(42);
+    pub const GROUP_DIRECTORY: Self = Self(41);
 
     /// Read the **calling principal's own** account record: its name,
     /// display name, home, shell, primary group, and group memberships —
@@ -631,7 +605,7 @@ impl SysinfoQueryId {
     /// is a map of the machine's authority rather than directory data, the
     /// state enumerates which accounts are live, and credentials stay behind
     /// `CAP_USERS_READ`.
-    pub const SELF_ACCOUNT: Self = Self(43);
+    pub const SELF_ACCOUNT: Self = Self(42);
 
     /// List every discovered DMA translation unit: one [`DmaUnitRecord`] —
     /// its family, whether it translates or why not, how it raises its
@@ -641,7 +615,7 @@ impl SysinfoQueryId {
     /// Requires `CAP_SYSINFO_HW` and is audited, like [`Self::IRQ_LIST`]:
     /// which devices a unit confines, and how often they fault, is hardware
     /// topology rather than a per-principal fact.
-    pub const DMA_UNITS: Self = Self(44);
+    pub const DMA_UNITS: Self = Self(43);
 
     /// List the isolation groups an owner has taken: one [`DmaGroupRecord`]
     /// per group — its unit and the node and generation holding it — paged
@@ -649,7 +623,7 @@ impl SysinfoQueryId {
     ///
     /// Requires `CAP_SYSINFO_HW` and is audited, for the same reason as
     /// [`Self::DMA_UNITS`].
-    pub const DMA_GROUPS: Self = Self(45);
+    pub const DMA_GROUPS: Self = Self(44);
 
     /// List the translation state of every node a unit translates for an
     /// owner: one [`DmaNodeRecord`] — its unit and group, its owner's
@@ -658,7 +632,7 @@ impl SysinfoQueryId {
     ///
     /// Requires `CAP_SYSINFO_HW` and is audited, for the same reason as
     /// [`Self::DMA_UNITS`].
-    pub const DMA_NODES: Self = Self(46);
+    pub const DMA_NODES: Self = Self(45);
 
     /// List the sound devices: one
     /// [`AudioDeviceDescriptor`](crate::audio::AudioDeviceDescriptor) record
@@ -673,7 +647,7 @@ impl SysinfoQueryId {
     /// no caller's controls, so every record's `controllable` is clear;
     /// whether a caller may change a device is answered by the audio service
     /// to that caller itself.
-    pub const AUDIO_DEVICES: Self = Self(47);
+    pub const AUDIO_DEVICES: Self = Self(46);
 
     /// List the caller's own sound streams: one
     /// [`StreamDescriptor`](crate::audio::StreamDescriptor) per stream a
@@ -681,7 +655,7 @@ impl SysinfoQueryId {
     ///
     /// Ungated, exactly as [`Self::SELF_PROCESS_LIST`] is: a principal
     /// describes only what is its own.
-    pub const SELF_AUDIO_STREAMS: Self = Self(48);
+    pub const SELF_AUDIO_STREAMS: Self = Self(47);
 
     /// List every sound stream on the machine: one
     /// [`StreamDescriptor`](crate::audio::StreamDescriptor) per stream,
@@ -690,7 +664,7 @@ impl SysinfoQueryId {
     /// Requires `CAP_SYSINFO_GLOBAL` and is audited, exactly as
     /// [`Self::GLOBAL_PROCESS_LIST`] is: what another principal is playing,
     /// and whether it is recording, is theirs.
-    pub const GLOBAL_AUDIO_STREAMS: Self = Self(49);
+    pub const GLOBAL_AUDIO_STREAMS: Self = Self(48);
 
     /// List every interface's neighbour cache, ARP and IPv6 Neighbour
     /// Discovery alike: one
@@ -702,7 +676,7 @@ impl SysinfoQueryId {
     /// Requires `CAP_SYSINFO_HW` and is audited: it names the link-layer
     /// addresses of other hosts on every attached segment — hardware identity
     /// of machines that are not this one, and a census of who is on the link.
-    pub const NET_NEIGHBORS: Self = Self(50);
+    pub const NET_NEIGHBORS: Self = Self(49);
 
     /// List every interface's routes, the IPv6 default routers learned from
     /// Router Advertisements included: one
@@ -712,7 +686,7 @@ impl SysinfoQueryId {
     ///
     /// Requires `CAP_SYSINFO_GLOBAL` and is audited: it is system-wide
     /// topology, the same class as [`Self::NET_INTERFACE_STATE`].
-    pub const NET_ROUTES: Self = Self(51);
+    pub const NET_ROUTES: Self = Self(50);
     /// List the view bindings: each view path and the subtree of the attached
     /// volume it shows, one [`ViewBindingRecord`] each, paged by a
     /// [`PageRequest`]. Ungated, exactly as [`Self::MOUNT_LIST`], whose
@@ -721,7 +695,7 @@ impl SysinfoQueryId {
     /// another principal only where it is the volume's catalog entry
     /// (`/Storage/<name>`, which the catalog shows anyone), then
     /// [`withheld`](ViewBindingRecord::withheld).
-    pub const VIEW_LIST: Self = Self(52);
+    pub const VIEW_LIST: Self = Self(51);
     /// Name the board: the `compatible` strings its firmware's device tree
     /// states at its root, most specific first, as one
     /// [`PlatformCompatible`]. A machine whose firmware describes no board
@@ -729,7 +703,7 @@ impl SysinfoQueryId {
     ///
     /// Ungated: the board's model is no secret, and every other system shows
     /// it to every user.
-    pub const PLATFORM_COMPATIBLE: Self = Self(53);
+    pub const PLATFORM_COMPATIBLE: Self = Self(52);
     /// List the device-backed volumes whose device went away while they were
     /// attached, oldest first, the most recent the kernel keeps: one
     /// [`VolumeRemovalRecord`] each, paged by a [`PageRequest`].
@@ -737,7 +711,7 @@ impl SysinfoQueryId {
     /// Ungated, exactly as [`Self::MOUNT_LIST`]: a device-backed volume is
     /// listed there to every principal, so that it went away discloses
     /// nothing that listing did not.
-    pub const VOLUME_REMOVALS: Self = Self(54);
+    pub const VOLUME_REMOVALS: Self = Self(53);
 
     /// List the served GPUs: one
     /// [`GpuDeviceDescriptor`](crate::gpu::GpuDeviceDescriptor) per device
@@ -746,7 +720,25 @@ impl SysinfoQueryId {
     /// Ungated and unaudited, as [`Self::AUDIO_DEVICES`] is: which GPUs a
     /// machine has is no principal's secret, and the channel itself refuses a
     /// caller without `CAP_GPU`.
-    pub const GPU_DEVICES: Self = Self(55);
+    pub const GPU_DEVICES: Self = Self(54);
+
+    /// One system service's standing: whether it is enabled and how it runs,
+    /// as one [`ServiceStanding`](crate::ServiceStanding). The request payload
+    /// is the service's name; one the manager does not know answers
+    /// [`Errno::NotFound`].
+    ///
+    /// Ungated and unaudited: a service's standing names no process and no
+    /// principal, and whether it is on is no secret, since the port it opens
+    /// says as much.
+    pub const SERVICE_STATE: Self = Self(55);
+
+    /// The services of one class, as one [`ServiceClass`](crate::ServiceClass):
+    /// each one's name and standing. The request payload is the class's name;
+    /// a class no service declares answers an empty one.
+    ///
+    /// Ungated and unaudited, as [`Self::SERVICE_STATE`] is: it names services
+    /// and nothing about who runs them.
+    pub const SERVICE_CLASS: Self = Self(56);
 
     /// Inclusive upper bound on the query identifier space in `sysinfo-v1`.
     ///
@@ -878,18 +870,6 @@ pub enum IntrospectDomain {
     /// [`IoBudget`] in force), with the syscall's
     /// `arg` naming the record offset to page from.
     VolumeIoQueue = 21,
-    /// The boot-time system-configuration store, read fresh off the volume
-    /// as its own text: at most [`SYSTEM_CONFIG_MAX_LEN`] bytes, and none at
-    /// all where no store exists.
-    ///
-    /// Read rather than remembered, because a surface that shows a setting
-    /// has to show what the store says *now* — a snapshot taken at boot
-    /// would still report the old value after the tool that owns the store
-    /// had written a new one, which is the fabricated reading the whole
-    /// System Information API exists to avoid. The document is tiny, lives
-    /// on the root volume behind the block cache, and is bounded before a
-    /// byte is read.
-    SystemConfig = 22,
     /// The group directory: every group, one packed
     /// [`GroupDirectoryRecord`], with the syscall's `arg` naming the record
     /// offset to page from. The sibling of [`Self::UserDirectory`].
@@ -959,7 +939,6 @@ impl IntrospectDomain {
             19 => Ok(Self::MemoryTotalBytes),
             20 => Ok(Self::VolumeIoStats),
             21 => Ok(Self::VolumeIoQueue),
-            22 => Ok(Self::SystemConfig),
             23 => Ok(Self::GroupDirectory),
             24 => Ok(Self::Account),
             25 => Ok(Self::DmaUnits),
@@ -971,17 +950,6 @@ impl IntrospectDomain {
         }
     }
 }
-
-/// Hard byte bound on the boot-time configuration document
-/// [`IntrospectDomain::SystemConfig`] and
-/// [`SysinfoQueryId::SYSTEM_CONFIG`] carry.
-///
-/// Equal to the bound the store engine's own parser enforces
-/// (`tairix_sysconfig::MAX_CONFIG_LEN`), which the engine pins with a test
-/// rather than this crate depending on it: `lib/abi` sits beneath every
-/// other crate and may not read one. A store larger than this is refused
-/// whole by the parser too, so serving more would only move the refusal.
-pub const SYSTEM_CONFIG_MAX_LEN: usize = 4096;
 
 /// Maximum length, in bytes, of the ASCII `name` of any [`SysinfoQuerySpec`].
 ///
@@ -1026,6 +994,12 @@ pub struct SysinfoQuerySpec {
     /// observers are not, to avoid drowning the audit log.
     pub audit: bool,
 }
+
+/// How long a client that must not stall waits for one answer before it reads
+/// the information service as out of reach. The service itself answers a
+/// query it must ask another service about within half of it, so the client
+/// hears that service's silence as a refusal rather than timing out itself.
+pub const ANSWER_WITHIN_NS: u64 = 2_000_000_000;
 
 /// The frozen `sysinfo-v1` query registry.
 ///
@@ -1279,12 +1253,6 @@ pub const SYSINFO_QUERIES: &[SysinfoQuerySpec] = &[
         audit: true,
     },
     SysinfoQuerySpec {
-        id: SysinfoQueryId::SYSTEM_CONFIG,
-        name: "system_config",
-        required_capability: None,
-        audit: false,
-    },
-    SysinfoQuerySpec {
         id: SysinfoQueryId::GROUP_DIRECTORY,
         name: "group_directory",
         required_capability: None,
@@ -1365,6 +1333,18 @@ pub const SYSINFO_QUERIES: &[SysinfoQuerySpec] = &[
     SysinfoQuerySpec {
         id: SysinfoQueryId::GPU_DEVICES,
         name: "gpu_devices",
+        required_capability: None,
+        audit: false,
+    },
+    SysinfoQuerySpec {
+        id: SysinfoQueryId::SERVICE_STATE,
+        name: "service_state",
+        required_capability: None,
+        audit: false,
+    },
+    SysinfoQuerySpec {
+        id: SysinfoQueryId::SERVICE_CLASS,
+        name: "service_class",
         required_capability: None,
         audit: false,
     },
@@ -2885,6 +2865,39 @@ pub const MACHINE_ID_LEN: usize = 16;
 
 /// Maximum bytes of a hostname carried in a [`SystemIdentity`].
 pub const HOSTNAME_MAX: usize = 64;
+
+/// The host name of a machine no administrator has named.
+pub const DEFAULT_HOSTNAME: &str = "tairix";
+
+/// Where the machine id is kept: its [`MACHINE_ID_LEN`] raw bytes,
+/// world-readable and written only by the system user.
+pub const MACHINE_ID_PATH: &str = "/System/Security/MachineId";
+
+/// Whether `name` is a host name (RFC 952 as RFC 1123 §2.1 relaxed it):
+/// dot-separated host labels, at most [`HOSTNAME_MAX`] octets.
+#[must_use]
+pub fn is_host_name(name: &[u8]) -> bool {
+    name.len() <= HOSTNAME_MAX && name.split(|&byte| byte == b'.').all(is_host_label)
+}
+
+/// The first label of the host name `name`, when it is a host label: what
+/// this computer is called by on a link.
+#[must_use]
+pub fn host_label(name: &[u8]) -> Option<&[u8]> {
+    name.split(|&byte| byte == b'.')
+        .next()
+        .filter(|label| is_host_label(label))
+}
+
+/// `1..=63` letters, digits and inner hyphens.
+fn is_host_label(label: &[u8]) -> bool {
+    (1..=crate::discovery_ipc::LABEL_MAX).contains(&label.len())
+        && label
+            .iter()
+            .all(|&byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        && label.first() != Some(&b'-')
+        && label.last() != Some(&b'-')
+}
 
 /// Response payload for [`SysinfoQueryId::SYSTEM_IDENTITY`].
 ///
@@ -7931,9 +7944,9 @@ mod tests {
         // What a translation unit confines and how often it faults is
         // hardware topology, read under the tree's authority.
         for (query, id) in [
-            (SysinfoQueryId::DMA_UNITS, 44),
-            (SysinfoQueryId::DMA_GROUPS, 45),
-            (SysinfoQueryId::DMA_NODES, 46),
+            (SysinfoQueryId::DMA_UNITS, 43),
+            (SysinfoQueryId::DMA_GROUPS, 44),
+            (SysinfoQueryId::DMA_NODES, 45),
         ] {
             assert_eq!(query.as_u16(), id);
             let spec = spec_for(query).unwrap();
@@ -7949,11 +7962,11 @@ mod tests {
     #[test]
     fn the_sound_queries_are_scoped_as_the_processes_they_name() {
         for (query, id, gate) in [
-            (SysinfoQueryId::AUDIO_DEVICES, 47, None),
-            (SysinfoQueryId::SELF_AUDIO_STREAMS, 48, None),
+            (SysinfoQueryId::AUDIO_DEVICES, 46, None),
+            (SysinfoQueryId::SELF_AUDIO_STREAMS, 47, None),
             (
                 SysinfoQueryId::GLOBAL_AUDIO_STREAMS,
-                49,
+                48,
                 Some(CapabilityId::SYSINFO_GLOBAL),
             ),
         ] {
@@ -7968,7 +7981,7 @@ mod tests {
     /// devices are.
     #[test]
     fn the_gpu_listing_is_open() {
-        assert_eq!(SysinfoQueryId::GPU_DEVICES.as_u16(), 55);
+        assert_eq!(SysinfoQueryId::GPU_DEVICES.as_u16(), 54);
         let spec = spec_for(SysinfoQueryId::GPU_DEVICES).unwrap();
         assert_eq!(spec.required_capability, None);
         assert!(!spec.audit);
@@ -7980,8 +7993,8 @@ mod tests {
     #[test]
     fn the_neighbor_and_route_queries_are_gated_and_audited() {
         for (query, id, gate) in [
-            (SysinfoQueryId::NET_NEIGHBORS, 50, CapabilityId::SYSINFO_HW),
-            (SysinfoQueryId::NET_ROUTES, 51, CapabilityId::SYSINFO_GLOBAL),
+            (SysinfoQueryId::NET_NEIGHBORS, 49, CapabilityId::SYSINFO_HW),
+            (SysinfoQueryId::NET_ROUTES, 50, CapabilityId::SYSINFO_GLOBAL),
         ] {
             assert_eq!(query.as_u16(), id);
             let spec = spec_for(query).unwrap();
@@ -8050,7 +8063,6 @@ mod tests {
             (19, IntrospectDomain::MemoryTotalBytes),
             (20, IntrospectDomain::VolumeIoStats),
             (21, IntrospectDomain::VolumeIoQueue),
-            (22, IntrospectDomain::SystemConfig),
             (23, IntrospectDomain::GroupDirectory),
             (24, IntrospectDomain::Account),
             (25, IntrospectDomain::DmaUnits),
@@ -9155,6 +9167,42 @@ mod tests {
         let decoded = SystemIdentity::from_bytes(&bytes).unwrap();
         assert_eq!(decoded, id);
         assert_eq!(decoded.hostname_bytes(), b"tairix-box");
+    }
+
+    #[test]
+    fn a_host_name_is_dotted_host_labels_and_names_its_first() {
+        use super::{host_label, is_host_name};
+        for good in [
+            &b"alpha"[..],
+            b"Alpha-2",
+            b"a",
+            b"alpha.example.com",
+            b"9lives",
+        ] {
+            assert!(is_host_name(good), "{good:?}");
+        }
+        let long_label = [b'a'; 64];
+        let mut long_name = [b'a'; HOSTNAME_MAX + 1];
+        long_name[1] = b'.';
+        for bad in [
+            &b""[..],
+            b"-alpha",
+            b"alpha-",
+            b"al_pha",
+            b"alpha..beta",
+            b"alpha.",
+            b"al pha",
+            &long_label,
+            &long_name,
+        ] {
+            assert!(!is_host_name(bad), "{bad:?}");
+        }
+        assert_eq!(host_label(b"alpha.example.com"), Some(&b"alpha"[..]));
+        assert_eq!(host_label(b"alpha"), Some(&b"alpha"[..]));
+        assert_eq!(host_label(b"al_pha.example.com"), None);
+        assert_eq!(host_label(b""), None);
+        assert_eq!(host_label(&long_label), None);
+        assert_eq!(host_label(&long_label[..63]), Some(&long_label[..63]));
     }
 
     #[test]

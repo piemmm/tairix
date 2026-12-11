@@ -118,6 +118,11 @@ pub trait Services {
     /// The loop again neither reads nor interprets the wire.
     fn serve_enrol(&mut self);
 
+    /// Answer one pending request on the service-introspection endpoint: a
+    /// service's standing, for the information service. Read-only, and the
+    /// loop neither reads nor interprets the wire.
+    fn serve_introspect(&mut self);
+
     /// Answer one pending request on the service-activation endpoint.
     ///
     /// The client-facing sibling of [`serve_control`](Self::serve_control): a
@@ -214,6 +219,9 @@ pub enum Woke {
     Control,
     /// The service-enrolment endpoint has a request waiting to be answered.
     Enrol,
+    /// The service-introspection endpoint has a request waiting to be
+    /// answered.
+    Introspect,
     /// The service-activation endpoint has a request waiting to be answered.
     Activation,
     /// The service-lifecycle-notice endpoint has a notice waiting to be
@@ -299,6 +307,21 @@ impl Slot<'_> {
 
     fn alive(&self) -> bool {
         self.pid >= 0
+    }
+}
+
+/// Route a wake that is the services' own to its server.
+fn serve<E: Services>(services: &mut E, woke: Woke) {
+    match woke {
+        Woke::Control => services.serve_control(),
+        Woke::Enrol => services.serve_enrol(),
+        Woke::Introspect => services.serve_introspect(),
+        Woke::Activation => services.serve_activation(),
+        Woke::Notice => services.serve_notice(),
+        Woke::Cue => services.serve_cue(),
+        Woke::Mounts => services.serve_mounts(),
+        Woke::Deadline => services.expire_deadlines(),
+        Woke::Child(_) | Woke::Short | Woke::Failed => {}
     }
 }
 
@@ -402,35 +425,11 @@ pub fn supervise<E: Services, S: Sessions>(
                 continue;
             }
             Woke::Failed => return Outcome::WaitFailed,
-            Woke::Control => {
-                services.serve_control();
-                continue;
-            }
-            Woke::Enrol => {
-                services.serve_enrol();
-                continue;
-            }
-            Woke::Activation => {
-                services.serve_activation();
-                continue;
-            }
-            Woke::Notice => {
-                services.serve_notice();
-                continue;
-            }
-            Woke::Cue => {
-                services.serve_cue();
-                continue;
-            }
-            Woke::Mounts => {
-                services.serve_mounts();
-                continue;
-            }
-            Woke::Deadline => {
-                services.expire_deadlines();
-                continue;
-            }
             Woke::Child(pid) => pid,
+            theirs => {
+                serve(services, theirs);
+                continue;
+            }
         };
 
         if let Some(index) = slots[..consoles]
@@ -502,6 +501,8 @@ mod tests {
         noticed: usize,
         /// Enrolment requests the loop asked the engine to answer.
         enrolled: usize,
+        /// Introspection requests the loop asked the engine to answer.
+        introspected: usize,
         /// Deadline wakeups the loop asked the engine to expire.
         expired: usize,
         /// Cue answers the loop asked the engine to collect.
@@ -523,6 +524,7 @@ mod tests {
                 activated: 0,
                 noticed: 0,
                 enrolled: 0,
+                introspected: 0,
                 expired: 0,
                 cued: 0,
                 mounted: 0,
@@ -559,6 +561,9 @@ mod tests {
         }
         fn serve_enrol(&mut self) {
             self.enrolled += 1;
+        }
+        fn serve_introspect(&mut self) {
+            self.introspected += 1;
         }
         fn serve_activation(&mut self) {
             self.activated += 1;
@@ -965,6 +970,7 @@ mod tests {
                 Woke::Deadline,
                 Woke::Control,
                 Woke::Enrol,
+                Woke::Introspect,
                 Woke::Activation,
                 Woke::Notice,
                 Woke::Cue,
@@ -972,6 +978,7 @@ mod tests {
                 Woke::Deadline,
                 Woke::Control,
                 Woke::Enrol,
+                Woke::Introspect,
                 Woke::Activation,
                 Woke::Notice,
                 Woke::Cue,
@@ -988,13 +995,14 @@ mod tests {
             (
                 services.served,
                 services.enrolled,
+                services.introspected,
                 services.activated,
                 services.noticed,
                 services.cued,
                 services.mounted,
                 services.expired
             ),
-            (2, 2, 2, 2, 2, 2, 2)
+            (2, 2, 2, 2, 2, 2, 2, 2)
         );
         // The child exit was the session's, so it was relaunched rather than
         // routed to the engine.

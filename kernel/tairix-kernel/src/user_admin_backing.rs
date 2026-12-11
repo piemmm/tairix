@@ -12,10 +12,10 @@
 //! every mutation is visible to the filesystem cache wrapped around that
 //! driver.
 //!
-//! Persistence is crash-safe: each database is written whole to a
-//! sibling temporary node carrying the original's security record, then
+//! Persistence is crash-safe: each file is written whole to a sibling
+//! temporary node carrying the record the file is defined to have, then
 //! renamed over the original, so a power cut mid-write leaves either the
-//! old or the new database — never a torn one. Home provisioning walks
+//! old or the new file — never a torn one. Home provisioning walks
 //! and creates the directory path, the leaf born owner-only for the new
 //! account, and gives it the fixed home shape through the one shared walk
 //! ([`tairix_users::provision_home_shape`]).
@@ -28,7 +28,7 @@ use tairix_abi::driver::filesystem::{
 };
 use tairix_abi::{DriverError, Errno};
 use tairix_kernel_core::{DriverLock, UserAdminBacking};
-use tairix_users::{provision_home_shape, ShapeError, HOME_MODE};
+use tairix_users::{provision_home_shape, SecurityFile, ShapeError, HOME_MODE};
 
 /// The production [`UserAdminBacking`]: commits the engine's edits to the
 /// mounted root volume.
@@ -53,13 +53,13 @@ impl<F> UserAdminBacking for RootAdminBacking<F>
 where
     F: FilesystemRead + FilesystemWrite + FilesystemSecurity + Send + 'static,
 {
-    /// The two databases are the system's own write set, so their rewrite
+    /// The account files are the system's own write set, so their rewrite
     /// may draw on the volume's reserve once users have filled it.
-    fn persist(&self, users_text: &str, groups_text: &str) -> Result<(), Errno> {
+    fn persist(&self, files: &[(SecurityFile, &[u8])]) -> Result<(), Errno> {
         let mut fs = self.fs.lock();
         let fs = &mut *fs;
         fs.set_allocation_class(AllocationClass::System);
-        let persisted = persist_databases(fs, users_text, groups_text);
+        let persisted = persist_files(fs, files);
         fs.set_allocation_class(AllocationClass::Ordinary);
         persisted
     }
@@ -129,59 +129,58 @@ where
     }
 }
 
-/// Replace both account databases and make the replacement durable.
-fn persist_databases<F>(fs: &mut F, users_text: &str, groups_text: &str) -> Result<(), Errno>
+/// Replace each of `files`, in order, and make the replacements durable.
+fn persist_files<F>(fs: &mut F, files: &[(SecurityFile, &[u8])]) -> Result<(), Errno>
 where
     F: FilesystemRead + FilesystemWrite + FilesystemSecurity + ?Sized,
 {
-    let security_dir = resolve_security_dir(fs)?;
-    replace_file(
-        fs,
-        security_dir,
-        b"Users",
-        b"Users.tmp",
-        users_text.as_bytes(),
-    )?;
-    replace_file(
-        fs,
-        security_dir,
-        b"Groups",
-        b"Groups.tmp",
-        groups_text.as_bytes(),
-    )?;
+    let mut held: Option<(&str, NodeId)> = None;
+    for (file, text) in files {
+        let (parent, _) = file.path().rsplit_once('/').ok_or(Errno::OutOfRange)?;
+        let dir = match held {
+            Some((path, dir)) if path == parent => dir,
+            _ => {
+                let dir = resolve_dir(fs, parent)?;
+                held = Some((parent, dir));
+                dir
+            }
+        };
+        replace_file(fs, dir, *file, text)?;
+    }
     fs.flush().map_err(DriverError::as_errno)
 }
 
-/// Resolve `/System/Security` on the root volume's own tree.
-fn resolve_security_dir<F>(fs: &mut F) -> Result<NodeId, Errno>
+/// Resolve the absolute directory `path` on the root volume's own tree.
+fn resolve_dir<F>(fs: &mut F, path: &str) -> Result<NodeId, Errno>
 where
     F: FilesystemRead + ?Sized,
 {
-    let system = fs
-        .lookup(fs.root(), b"System")
-        .map_err(DriverError::as_errno)?;
-    fs.lookup(system, b"Security")
-        .map_err(DriverError::as_errno)
+    let mut dir = fs.root();
+    for component in path.split('/').filter(|component| !component.is_empty()) {
+        dir = fs
+            .lookup(dir, component.as_bytes())
+            .map_err(DriverError::as_errno)?;
+    }
+    Ok(dir)
 }
 
-/// Replace `dir/name` with `data`, crash-safely: the bytes are written
-/// whole to `dir/tmp_name` (carrying the original's security record), then
-/// renamed over the original. The target must already exist — the boot
-/// image authors both databases, so a missing one is a provisioning defect
-/// surfaced as [`Errno::NotFound`], never silently created with a guessed
-/// security record.
-fn replace_file<F>(
-    fs: &mut F,
-    dir: NodeId,
-    name: &[u8],
-    tmp_name: &[u8],
-    data: &[u8],
-) -> Result<(), Errno>
+/// Replace `file` in `dir` with `data`, crash-safely: the bytes are written
+/// whole to a sibling temporary carrying the file's own record, then renamed
+/// over the original. A missing original is created by the rename: the
+/// record is the file's definition, never a guess.
+fn replace_file<F>(fs: &mut F, dir: NodeId, file: SecurityFile, data: &[u8]) -> Result<(), Errno>
 where
     F: FilesystemRead + FilesystemWrite + FilesystemSecurity + ?Sized,
 {
-    let existing = fs.lookup(dir, name).map_err(DriverError::as_errno)?;
-    let security = fs.security(existing).map_err(DriverError::as_errno)?;
+    const TMP_SUFFIX: &[u8] = b".tmp";
+    let name = file.name().as_bytes();
+    let mut tmp_name = [0u8; 32];
+    let tmp_name = tmp_name
+        .get_mut(..name.len() + TMP_SUFFIX.len())
+        .ok_or(Errno::LengthOutOfRange)?;
+    let (stem, suffix) = tmp_name.split_at_mut(name.len());
+    stem.copy_from_slice(name);
+    suffix.copy_from_slice(TMP_SUFFIX);
 
     // Clear any stale temporary from an interrupted earlier commit.
     match fs.remove(dir, tmp_name) {
@@ -190,18 +189,18 @@ where
     }
 
     let tmp = fs
-        .create(dir, tmp_name, NodeKind::RegularFile, &security)
+        .create(dir, tmp_name, NodeKind::RegularFile, &file.record())
         .map_err(DriverError::as_errno)?;
-    // The whole database or none of it: a driver may store less than it was
+    // The whole file or none of it: a driver may store less than it was
     // handed as back-pressure, so the write resumes rather than being read as
     // a failure — but a genuine refusal still drops the temp instead of
-    // letting a truncated database be renamed over the live one.
+    // letting a truncated file be renamed over the live one.
     if let Err(err) = fs.write_all(tmp, 0, data) {
         let _ = fs.remove(dir, tmp_name);
         return Err(err.as_errno());
     }
     // Land the temp durably before it replaces the original, so the rename
-    // can never expose a half-written database.
+    // can never expose a half-written file.
     fs.flush().map_err(DriverError::as_errno)?;
     fs.rename(dir, tmp_name, dir, name)
         .map_err(DriverError::as_errno)
@@ -223,9 +222,9 @@ mod tests {
 
     const SYSTEM_DIR: NodeSecurity = NodeSecurity::created(NodeKind::Directory, 0, 0);
     const SYSTEM_FILE: NodeSecurity = NodeSecurity::created(NodeKind::RegularFile, 0, 0);
-    /// The databases' own record: owner-only, unlike any default, so a
-    /// replacement that fell back to one is caught.
-    const DATABASE: NodeSecurity = NodeSecurity::new(0o600, 0, 0);
+    /// A record no security file is defined to have, so a replacement that
+    /// kept the original's is caught.
+    const STRAY: NodeSecurity = NodeSecurity::new(0o666, 7, 7);
     const SECTOR: usize = 512;
     const SECTOR_U32: u32 = 512;
 
@@ -279,8 +278,8 @@ mod tests {
     }
 
     /// A small volume laid out like an image's default root, plaintext
-    /// included: the system-owned `/System/Security/{Users,Groups}` and an
-    /// empty `/Users`.
+    /// included: `/System/Security/{Ntlm,Users,Groups}` under a stray record,
+    /// and an empty `/Users`.
     fn backing() -> RootAdminBacking<ARXFS<VecBlock>> {
         let block = VecBlock(alloc::vec![0u8; 4 * 1024 * 1024]);
         let mut fs = ARXFS::format(block, 64, Keying::Plaintext, &mut TestEntropy(3))
@@ -292,9 +291,9 @@ mod tests {
         let security = fs
             .create(system, b"Security", NodeKind::Directory, &SYSTEM_DIR)
             .expect("mkdir Security");
-        for name in [&b"Users"[..], &b"Groups"[..]] {
+        for name in [&b"Ntlm"[..], &b"Users"[..], &b"Groups"[..]] {
             let file = fs
-                .create(security, name, NodeKind::RegularFile, &DATABASE)
+                .create(security, name, NodeKind::RegularFile, &STRAY)
                 .expect("create db file");
             let written = fs.write_at(file, 0, b"seed").expect("seed db file");
             assert_eq!(written, 4);
@@ -308,7 +307,7 @@ mod tests {
     fn read_file(backing: &RootAdminBacking<ARXFS<VecBlock>>, name: &[u8]) -> Vec<u8> {
         let mut fs = backing.fs.lock();
         let fs = &mut *fs;
-        let security = resolve_security_dir(fs).expect("Security resolves");
+        let security = resolve_dir(fs, "/System/Security").expect("Security resolves");
         let node = fs.lookup(security, name).expect("file exists");
         let info = fs.node_info(node).expect("info");
         let mut buf = alloc::vec![0u8; usize::try_from(info.size).expect("fits")];
@@ -317,33 +316,44 @@ mod tests {
         buf
     }
 
+    const WRITES: [(SecurityFile, &[u8]); 3] = [
+        (SecurityFile::Ntlm, b"tairix-ntlm-v1\n"),
+        (SecurityFile::Users, b"tairix-users-v1\n"),
+        (SecurityFile::Groups, b"tairix-groups-v1\n"),
+    ];
+
     #[test]
-    fn persist_replaces_both_databases_whole_and_keeps_their_security() {
+    fn persist_replaces_each_file_whole_under_its_own_record() {
         let backing = backing();
-        let before = {
+        backing.persist(&WRITES).expect("persists");
+        {
             let mut fs = backing.fs.lock();
             let fs = &mut *fs;
-            let security = resolve_security_dir(fs).expect("resolves");
-            let node = fs.lookup(security, b"Users").expect("exists");
-            fs.security(node).expect("security")
-        };
-        backing
-            .persist("tairix-users-v1\n", "tairix-groups-v1\n")
-            .expect("persists");
-        assert_eq!(read_file(&backing, b"Users"), b"tairix-users-v1\n");
-        assert_eq!(read_file(&backing, b"Groups"), b"tairix-groups-v1\n");
-        // The replacement carries the original's security record, and no
-        // temporary is left behind.
-        let mut fs = backing.fs.lock();
-        let fs = &mut *fs;
-        let security_dir = resolve_security_dir(fs).expect("resolves");
-        let node = fs.lookup(security_dir, b"Users").expect("exists");
-        assert_eq!(before, DATABASE);
-        assert_eq!(fs.security(node), Ok(before));
-        assert_eq!(
-            fs.lookup(security_dir, b"Users.tmp").unwrap_err(),
-            DriverError::NotFound
-        );
+            let security_dir = resolve_dir(fs, "/System/Security").expect("resolves");
+            for (file, _) in WRITES {
+                let node = fs
+                    .lookup(security_dir, file.name().as_bytes())
+                    .expect("exists");
+                assert_eq!(fs.security(node), Ok(file.record()), "{file:?}");
+                let tmp = alloc::format!("{}.tmp", file.name());
+                assert_eq!(
+                    fs.lookup(security_dir, tmp.as_bytes()).unwrap_err(),
+                    DriverError::NotFound,
+                    "no temporary is left behind"
+                );
+            }
+        }
+        for (file, text) in WRITES {
+            assert_eq!(read_file(&backing, file.name().as_bytes()), text);
+        }
+    }
+
+    #[test]
+    fn persist_writes_only_the_files_it_is_given() {
+        let backing = backing();
+        backing.persist(&WRITES[..1]).expect("persists");
+        assert_eq!(read_file(&backing, b"Ntlm"), b"tairix-ntlm-v1\n");
+        assert_eq!(read_file(&backing, b"Users"), b"seed");
     }
 
     /// Fill the volume with ordinary writes under `/Users` until it refuses.
@@ -370,7 +380,7 @@ mod tests {
         let backing = backing();
         fill(&backing);
         backing
-            .persist("tairix-users-v1\n", "tairix-groups-v1\n")
+            .persist(&WRITES)
             .expect("the system's own write draws on the reserve");
         assert_eq!(read_file(&backing, b"Users"), b"tairix-users-v1\n");
         assert_eq!(read_file(&backing, b"Groups"), b"tairix-groups-v1\n");
@@ -388,18 +398,21 @@ mod tests {
     }
 
     #[test]
-    fn persist_fails_closed_when_a_database_is_missing() {
+    fn persist_recreates_a_missing_file_under_its_own_record() {
         let backing = backing();
         {
             let mut fs = backing.fs.lock();
             let fs = &mut *fs;
-            let security = resolve_security_dir(fs).expect("resolves");
-            fs.remove(security, b"Groups").expect("removes");
+            let security = resolve_dir(fs, "/System/Security").expect("resolves");
+            fs.remove(security, b"Ntlm").expect("removes");
         }
-        assert_eq!(
-            backing.persist("tairix-users-v1\n", "tairix-groups-v1\n"),
-            Err(Errno::NotFound)
-        );
+        backing.persist(&WRITES[..1]).expect("persists");
+        assert_eq!(read_file(&backing, b"Ntlm"), b"tairix-ntlm-v1\n");
+        let mut fs = backing.fs.lock();
+        let fs = &mut *fs;
+        let security = resolve_dir(fs, "/System/Security").expect("resolves");
+        let node = fs.lookup(security, b"Ntlm").expect("recreated");
+        assert_eq!(fs.security(node), Ok(SecurityFile::Ntlm.record()));
     }
 
     #[test]

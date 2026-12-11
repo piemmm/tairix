@@ -28,6 +28,7 @@ request, and fails closed (§4, §5.4).
 | SVC-8 | Control API, `servicectl`, audit, the live liveness watchdog, rlimits, docs/gate | in progress |
 | SVC-9 | Reclaiming an activated service when its last client dies | planned |
 | SVC-10 | Readiness as a wake source a client can wait on *beside* its own, so a client that must observe something else does not fall back to a deadline | planned |
+| SVC-11 | Services that ship off and are turned on at run time: `default=off` on an `enrolled` line; an administrator's enable registering and starting a service the boot skipped; the ungated `SERVICE_STATE` query over the introspection endpoint, and the `Services` notice (`plans/SHARING.md` SH2–SH3) | done |
 
 ## 1. What exists today (evolve, do not greenfield)
 
@@ -811,7 +812,7 @@ it does not.
   boot path.
 - **Control surface (start/stop) — DONE (ABI + engine core).** The versioned
   reserved-endpoint control protocol is `lib/abi/src/service_control.rs`:
-  `SERVICE_CONTROL_ENDPOINT` (registered in `is_reserved_endpoint`), a
+  `SERVICE_CONTROL_ENDPOINT` (the system account's in `reserved_owner`), a
   fixed-size bounds-checked `ServiceControlRequest` (`ServiceControlOp::{Start,
   Stop}` + a bounded UTF-8 service name, reusing `SERVICE_MANIFEST_MAX_NAME_LEN`,
   §2.2) with canonical framing, and a status-framed reply carrying the resulting

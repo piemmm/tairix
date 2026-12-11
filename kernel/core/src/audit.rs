@@ -241,6 +241,22 @@ pub enum AuditEvent {
     /// and nothing changed (fail closed). Carries
     /// [`Self::UserAdminApplied`]'s fields and the refusing `errno`.
     UserAdminRejected,
+    /// `/System/Security/Ntlm` was read at unlock (`crate::ntlm`); `accounts`
+    /// counts those with SMB sign-in on.
+    NtlmStoreLoaded,
+    /// The NT-hash store was refused at unlock — unreadable, malformed, or
+    /// holding a hash on a root that is not encrypted — so every account's
+    /// SMB sign-in starts off and the store is rewritten empty. `cause` says
+    /// why.
+    NtlmStoreRejected,
+    /// An account's NT hash was kept from the password `login` verified;
+    /// `uid` names it.
+    NtlmCaptured,
+    /// An SMB sign-in proved the account's password; `uid` names it.
+    NtlmSignInVerified,
+    /// An SMB sign-in was refused: `cause` is `unknown`, `waiting`, `cooling`
+    /// or `proof`, and `uid` names the account where one was charged.
+    NtlmSignInRefused,
     /// An input driver delivered the **first** record of its kind to the
     /// seat registry (`crate::seat`, `plans/PI.md` P11 —
     /// the autoload-by-discovery witness).
@@ -684,6 +700,15 @@ pub enum AuditEvent {
     /// record carries the same fields plus the refusal's `errno`, so an attempt to mutate state the caller may not
     /// touch is as visible as a successful one.
     FsMutationDenied,
+    /// A lease was taken or raised on a regular file (`plans/LEASES.md`):
+    /// the holder's process (`pid`), the level (`level`), and the node
+    /// (`volume`, `node`). A lease delays other principals' opens of the
+    /// holder's own file, so each one is on the record.
+    LeaseTaken,
+    /// The kernel lowered a lease whose holder let a break's time run out:
+    /// the holder's process (`holder`), the node (`volume`, `node`) and the
+    /// process whose operation was waiting (`pid`), one record per lease.
+    LeaseBreakForced,
     /// The boot-time system configuration store
     /// (`/System/Settings/Configuration/system.conf`) was read off the
     /// unlocked root and applied (`crate::syscfg`).
@@ -882,6 +907,11 @@ impl AuditEvent {
             Self::DriverStoreScanned => 4042,
             Self::UserAdminApplied => 4045,
             Self::UserAdminRejected => 4046,
+            Self::NtlmStoreLoaded => 4047,
+            Self::NtlmStoreRejected => 4048,
+            Self::NtlmCaptured => 4049,
+            Self::NtlmSignInVerified => 4056,
+            Self::NtlmSignInRefused => 4057,
             Self::InputDelivered => 4050,
             Self::SeatSwitched => 4051,
             Self::SeatLeaseRevoked => 4052,
@@ -918,6 +948,8 @@ impl AuditEvent {
             Self::DmaQuarantineReleased => 4092,
             Self::HwNodeGrantsRevoked => 4093,
             Self::DeviceWindowOverMemory => 4315,
+            Self::LeaseTaken => 4316,
+            Self::LeaseBreakForced => 4317,
             Self::DmaTranslationBypass => 4087,
             Self::DmaTranslationFault => 4088,
             Self::DmaTranslationStorm => 4089,
@@ -991,6 +1023,11 @@ impl AuditEvent {
             Self::DriverStoreScanned => "driver store scanned",
             Self::UserAdminApplied => "user administration applied",
             Self::UserAdminRejected => "user administration rejected",
+            Self::NtlmStoreLoaded => "NT-hash store loaded",
+            Self::NtlmStoreRejected => "NT-hash store rejected",
+            Self::NtlmCaptured => "NT hash captured",
+            Self::NtlmSignInVerified => "SMB sign-in verified",
+            Self::NtlmSignInRefused => "SMB sign-in refused",
             Self::InputDelivered => "first input delivered to focus arbiter",
             Self::SeatSwitched => "seat foreground switched",
             Self::SeatLeaseRevoked => "seat lease revoked",
@@ -1041,6 +1078,8 @@ impl AuditEvent {
             Self::InterruptRemapping => "interrupt sources routed",
             Self::FsNodeMutated => "filesystem node mutated",
             Self::FsMutationDenied => "filesystem mutation denied",
+            Self::LeaseTaken => "lease taken on a file",
+            Self::LeaseBreakForced => "lease lowered by the kernel: its break ran out",
             Self::SystemConfigApplied => "system configuration applied",
             Self::SystemConfigRejected => "system configuration rejected",
             Self::CpuOpsRoutineSelected => "cpu accelerated routine selected",
@@ -1135,6 +1174,11 @@ mod tests {
         AuditEvent::GroupsDbRejected,
         AuditEvent::UserAdminApplied,
         AuditEvent::UserAdminRejected,
+        AuditEvent::NtlmStoreLoaded,
+        AuditEvent::NtlmStoreRejected,
+        AuditEvent::NtlmCaptured,
+        AuditEvent::NtlmSignInVerified,
+        AuditEvent::NtlmSignInRefused,
         AuditEvent::InputDelivered,
         AuditEvent::SeatSwitched,
         AuditEvent::SeatLeaseRevoked,
@@ -1206,6 +1250,8 @@ mod tests {
         AuditEvent::ViewUnbindRefused,
         AuditEvent::ServedReplyMalformed,
         AuditEvent::ServedCallStalled,
+        AuditEvent::LeaseTaken,
+        AuditEvent::LeaseBreakForced,
     ];
 
     #[test]
@@ -1213,7 +1259,7 @@ mod tests {
         // A guard on the list itself: the count is the one thing neither
         // exhaustive match can enforce, so it is asserted rather than
         // assumed.
-        assert_eq!(ALL.len(), 99, "a new event belongs in `ALL`");
+        assert_eq!(ALL.len(), 106, "a new event belongs in `ALL`");
     }
 
     #[test]

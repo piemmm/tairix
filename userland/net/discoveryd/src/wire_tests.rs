@@ -1,16 +1,19 @@
 //! Unit tests for the front ↔ decoder channel.
 
 use super::{
-    Budgets, Edge, FetchRequest, Form, FromDecoder, FromWsd, ToDecoder, ToWsd, ASK_HEADER_LEN,
-    CACHE_KEY_LEN, CONFIGURE_LEN, DATAGRAM_HEADER_LEN, DEADLINE_LEN, FETCHED_HEADER_LEN,
-    FETCH_HEADER_LEN, GROUP_BURST, LINK_LEN, MAX_FROM_DECODER, MAX_TO_DECODER, REPLAYED_LEN,
-    REPLAY_LEN, RNG_KEY_LEN, STOPPED_LEN, STOP_LEN, TICK_LEN, TRANSMIT_HEADER_LEN, WSD_BURST,
-    WSD_DATAGRAM_HEADER_LEN, WSD_TRANSMIT_HEADER_LEN,
+    Budgets, Edge, FetchRequest, Form, FromDecoder, FromWsd, HostAddresses, Reported, ToDecoder,
+    ToWsd, ASK_HEADER_LEN, CACHE_KEY_LEN, CONFIGURE_LEN, CONTROL_MAX, DATAGRAM_HEADER_LEN,
+    DEADLINE_LEN, FETCHED_HEADER_LEN, FETCH_HEADER_LEN, GROUP_BURST, HOST_ADDRESSES_MAX,
+    HOST_HEADER_LEN, HOST_NAMED_HEADER_LEN, LINK_LEN, MAX_FROM_DECODER, MAX_TO_DECODER,
+    PUBLICATION_HEADER_LEN, REPLAYED_LEN, REPLAY_LEN, RNG_KEY_LEN, STOPPED_LEN, STOP_LEN, TICK_LEN,
+    TRANSMIT_HEADER_LEN, WSD_BURST, WSD_DATAGRAM_HEADER_LEN, WSD_TRANSMIT_HEADER_LEN,
 };
 use crate::wsd_fixtures;
 use alloc::vec;
 use alloc::vec::Vec;
-use tairix_abi::discovery_ipc::{Answer, Change, Entry};
+use tairix_abi::discovery_ipc::{
+    Answer, Change, Entry, ServiceTypeField, Transport, LABEL_MAX, SERVICE_NAME_MAX, TXT_MAX,
+};
 use tairix_abi::net::SOCKET_MAX_DATAGRAM;
 use tairix_abi::net_ipc::IF_NAME_LEN;
 use tairix_abi::time::NANOS_PER_SEC_U64;
@@ -684,4 +687,340 @@ fn a_fetch_outside_its_grammar_is_never_built_nor_believed() {
     let mut trailing = good;
     trailing.push(b'x');
     assert_eq!(FromDecoder::decode(&trailing), Err(WireError::Malformed));
+}
+
+fn host_addresses(count: usize) -> HostAddresses {
+    let mut addresses = HostAddresses::default();
+    for last in 0..u8::try_from(count).unwrap() {
+        assert!(addresses.push(IpAddr::V4(Ipv4Addr::new(10, 0, 0, last))));
+    }
+    addresses
+}
+
+#[test]
+fn every_announcement_frame_round_trips_at_its_bounds() {
+    let label = [b'a'; LABEL_MAX];
+    let service = [b's'; SERVICE_NAME_MAX];
+    let txt = [b't'; TXT_MAX];
+    let mut addresses = host_addresses(HOST_ADDRESSES_MAX - 1);
+    assert!(addresses.push(IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1))));
+    for frame in [
+        ToDecoder::Host {
+            now: u64::MAX,
+            interface: iface(b"eth0"),
+            claim: u64::MAX,
+            label: &label,
+            addresses,
+        },
+        ToDecoder::Host {
+            now: 0,
+            interface: iface(b"eth0"),
+            claim: 1,
+            label: b"",
+            addresses: HostAddresses::default(),
+        },
+        ToDecoder::Publish {
+            now: 1,
+            interface: iface(b"eth0"),
+            publication: u32::MAX,
+            claim: u64::MAX,
+            port: u16::MAX,
+            service: ServiceTypeField {
+                name: &service,
+                transport: Transport::Udp,
+            },
+            instance: &label,
+            txt: &txt,
+        },
+        ToDecoder::Withdraw {
+            now: 2,
+            interface: iface(b"wlan0"),
+            publication: 7,
+        },
+        ToDecoder::Retire { now: 3 },
+    ] {
+        let bytes = encoded(&frame);
+        assert!(
+            bytes.len() <= CONTROL_MAX,
+            "the front's control buffer holds it"
+        );
+        assert_eq!(ToDecoder::decode(&bytes), Ok(frame));
+    }
+    for frame in [
+        FromDecoder::Publication {
+            interface: iface(b"eth0"),
+            publication: u32::MAX,
+            claim: u64::MAX,
+            reported: Reported::Live { label: &label },
+        },
+        FromDecoder::Publication {
+            interface: iface(b"eth0"),
+            publication: 0,
+            claim: 1,
+            reported: Reported::Conflicted,
+        },
+        FromDecoder::HostConflicted {
+            interface: iface(b"bond1"),
+            claim: u64::MAX,
+        },
+        FromDecoder::HostNamed {
+            interface: iface(b"bond1"),
+            claim: 7,
+            label: &label,
+        },
+        FromDecoder::Retired,
+    ] {
+        assert_eq!(FromDecoder::decode(&from_decoder(&frame)), Ok(frame));
+    }
+}
+
+#[test]
+fn an_announcement_frame_out_of_shape_is_never_built() {
+    let mut out = vec![0u8; MAX_TO_DECODER];
+    let ipp = ServiceTypeField {
+        name: b"ipp",
+        transport: Transport::Tcp,
+    };
+    let refused = [
+        ToDecoder::Host {
+            now: 0,
+            interface: iface(b"eth0"),
+            claim: 1,
+            label: b"desk",
+            addresses: HostAddresses::default(),
+        },
+        ToDecoder::Host {
+            now: 0,
+            interface: iface(b"eth0"),
+            claim: 1,
+            label: b"",
+            addresses: host_addresses(1),
+        },
+        ToDecoder::Host {
+            now: 0,
+            interface: iface(b"eth0"),
+            claim: 1,
+            label: &[b'a'; LABEL_MAX + 1],
+            addresses: host_addresses(1),
+        },
+        ToDecoder::Publish {
+            now: 0,
+            interface: iface(b"eth0"),
+            publication: 1,
+            claim: 1,
+            port: 0,
+            service: ipp,
+            instance: b"Hall",
+            txt: b"",
+        },
+        ToDecoder::Publish {
+            now: 0,
+            interface: iface(b"eth0"),
+            publication: 1,
+            claim: 1,
+            port: 631,
+            service: ServiceTypeField {
+                name: b"",
+                transport: Transport::Tcp,
+            },
+            instance: b"Hall",
+            txt: b"",
+        },
+        ToDecoder::Publish {
+            now: 0,
+            interface: iface(b"eth0"),
+            publication: 1,
+            claim: 1,
+            port: 631,
+            service: ipp,
+            instance: b"",
+            txt: b"",
+        },
+        ToDecoder::Publish {
+            now: 0,
+            interface: iface(b"eth0"),
+            publication: 1,
+            claim: 1,
+            port: 631,
+            service: ipp,
+            instance: b"Hall",
+            txt: &[0; TXT_MAX + 1],
+        },
+    ];
+    for frame in refused {
+        assert_eq!(frame.encode(&mut out), None, "{frame:?}");
+    }
+    let mut out = vec![0u8; MAX_FROM_DECODER];
+    let long = [b'a'; LABEL_MAX + 1];
+    for label in [&b""[..], &long] {
+        let frame = FromDecoder::Publication {
+            interface: iface(b"eth0"),
+            publication: 1,
+            claim: 1,
+            reported: Reported::Live { label },
+        };
+        assert_eq!(frame.encode(&mut out), None, "{label:?}");
+        let named = FromDecoder::HostNamed {
+            interface: iface(b"eth0"),
+            claim: 1,
+            label,
+        };
+        assert_eq!(named.encode(&mut out), None, "{label:?}");
+    }
+}
+
+#[test]
+fn a_host_frame_out_of_shape_is_never_believed() {
+    let host = encoded(&ToDecoder::Host {
+        now: 0,
+        interface: iface(b"eth0"),
+        claim: 1,
+        label: b"desk",
+        addresses: host_addresses(2),
+    });
+    let patched = |at: usize, byte: u8| {
+        let mut frame = host.clone();
+        frame[at] = byte;
+        ToDecoder::decode(&frame).map(|_| ())
+    };
+    let label = HOST_HEADER_LEN - 2;
+    assert_eq!(
+        patched(label, 0),
+        Err(WireError::Malformed),
+        "addresses, no label"
+    );
+    assert_eq!(
+        patched(label + 1, 0),
+        Err(WireError::Malformed),
+        "a label, no address"
+    );
+    let past = u8::try_from(HOST_ADDRESSES_MAX + 1).unwrap();
+    assert_eq!(patched(label + 1, past), Err(WireError::Malformed));
+    assert_eq!(
+        patched(label, u8::try_from(LABEL_MAX + 1).unwrap()),
+        Err(WireError::Malformed)
+    );
+    let first = HOST_HEADER_LEN + b"desk".len();
+    assert_eq!(
+        patched(first, 9),
+        Err(WireError::Malformed),
+        "an unknown family"
+    );
+    assert_eq!(
+        patched(first + 5, 1),
+        Err(WireError::Malformed),
+        "a dirty IPv4 tail"
+    );
+    let mut twice = host.clone();
+    twice.copy_within(first..first + 17, first + 17);
+    assert_eq!(
+        ToDecoder::decode(&twice),
+        Err(WireError::Malformed),
+        "one address twice"
+    );
+    let mut trailing = host.clone();
+    trailing.push(0);
+    assert_eq!(ToDecoder::decode(&trailing), Err(WireError::Malformed));
+}
+
+#[test]
+fn a_publish_frame_out_of_shape_is_never_believed() {
+    let publish = encoded(&ToDecoder::Publish {
+        now: 0,
+        interface: iface(b"eth0"),
+        publication: 1,
+        claim: 1,
+        port: 631,
+        service: ServiceTypeField {
+            name: b"ipp",
+            transport: Transport::Tcp,
+        },
+        instance: b"Hall",
+        txt: b"",
+    });
+    let patched = |at: usize, byte: u8| {
+        let mut frame = publish.clone();
+        frame[at] = byte;
+        ToDecoder::decode(&frame).map(|_| ())
+    };
+    let port = 1 + 8 + IF_NAME_LEN + 4 + 8;
+    for (at, byte, why) in [
+        (port, 0, "port zero"),
+        (port + 2, 0xFF, "an unknown transport"),
+        (port + 3, 0, "no service name"),
+        (port + 4, 0, "no instance label"),
+        (port + 6, 0xFF, "a TXT past its bound"),
+    ] {
+        let mut frame = publish.clone();
+        frame[at] = byte;
+        if at == port {
+            frame[at + 1] = 0;
+        }
+        assert_eq!(
+            ToDecoder::decode(&frame),
+            Err(WireError::Malformed),
+            "{why}"
+        );
+    }
+    assert_eq!(
+        patched(0, 0x7F),
+        Err(WireError::Malformed),
+        "an unknown tag"
+    );
+    assert_eq!(
+        ToDecoder::decode(&publish[..publish.len() - 1]),
+        Err(WireError::Truncated)
+    );
+}
+
+#[test]
+fn a_report_on_a_publication_out_of_shape_is_never_believed() {
+    let live = from_decoder(&FromDecoder::Publication {
+        interface: iface(b"eth0"),
+        publication: 1,
+        claim: 1,
+        reported: Reported::Live { label: b"Hall" },
+    });
+    let kind = PUBLICATION_HEADER_LEN - 2;
+    let mut conflicted_with_label = live.clone();
+    conflicted_with_label[kind] = 2;
+    assert_eq!(
+        FromDecoder::decode(&conflicted_with_label),
+        Err(WireError::Malformed)
+    );
+    for standing in [0, 3, 0xFF] {
+        let mut frame = live.clone();
+        frame[kind] = standing;
+        assert_eq!(
+            FromDecoder::decode(&frame),
+            Err(WireError::Malformed),
+            "no lapse"
+        );
+    }
+    let empty_live = [&live[..kind], &[1, 0][..]].concat();
+    assert_eq!(FromDecoder::decode(&empty_live), Err(WireError::Malformed));
+    let mut retired = from_decoder(&FromDecoder::Retired);
+    retired.push(0);
+    assert_eq!(FromDecoder::decode(&retired), Err(WireError::Malformed));
+    let mut unnamed = from_decoder(&FromDecoder::HostConflicted {
+        interface: iface(b"eth0"),
+        claim: 1,
+    });
+    unnamed[1] = b'E';
+    assert_eq!(FromDecoder::decode(&unnamed), Err(WireError::Malformed));
+    let named = from_decoder(&FromDecoder::HostNamed {
+        interface: iface(b"eth0"),
+        claim: 1,
+        label: b"desk",
+    });
+    let length = HOST_NAMED_HEADER_LEN - 1;
+    for (byte, why) in [(0, "no label"), (5, "a label past the frame")] {
+        let mut frame = named.clone();
+        frame[length] = byte;
+        assert!(FromDecoder::decode(&frame).is_err(), "{why}");
+    }
+    let mut long = named.clone();
+    long[length] = u8::try_from(LABEL_MAX + 1).unwrap();
+    long.resize(HOST_NAMED_HEADER_LEN + LABEL_MAX + 1, b'a');
+    assert_eq!(FromDecoder::decode(&long), Err(WireError::Malformed));
 }

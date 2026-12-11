@@ -353,3 +353,11 @@ fn aes128_gmac_binds_the_nonce_and_the_data() {
         &tag
     ));
 }
+
+#[test]
+fn keying_an_hmac_has_no_panic_path() {
+    assert!(
+        !include_str!("mac.rs").contains(concat!(".expect", "(")),
+        "an HMAC is keyed through the padded block `KeyInit::new` takes, which cannot fail"
+    );
+}

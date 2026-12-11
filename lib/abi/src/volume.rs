@@ -253,6 +253,26 @@ impl VolumeFsTypes {
     }
 }
 
+/// How a name is compared: as spelled, or without regard to ASCII case.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Spelling {
+    /// Byte for byte.
+    Exact,
+    /// Without regard to ASCII case, as SMB and FAT compare names.
+    Caseless,
+}
+
+impl Spelling {
+    /// Whether `a` and `b` are the same name.
+    #[must_use]
+    pub fn same(self, a: &[u8], b: &[u8]) -> bool {
+        match self {
+            Self::Exact => a == b,
+            Self::Caseless => a.eq_ignore_ascii_case(b),
+        }
+    }
+}
+
 /// What the mount table calls a volume: its format, and for a format with
 /// generations, the one this volume is; or, for a network volume, the protocol
 /// it is served over.
@@ -353,16 +373,10 @@ impl FormatName {
 
     /// Whether `name` names the format the mount table lists as `fstype`:
     /// that type, or one of its [`aliases`](Self::aliases), compared as
-    /// spelled where `exact` and without regard to ASCII case otherwise.
+    /// `spelling` compares names.
     #[must_use]
-    pub fn names(name: &str, fstype: &[u8], exact: bool) -> bool {
-        let same = |a: &[u8], b: &[u8]| {
-            if exact {
-                a == b
-            } else {
-                a.eq_ignore_ascii_case(b)
-            }
-        };
+    pub fn names(name: &str, fstype: &[u8], spelling: Spelling) -> bool {
+        let same = |a: &[u8], b: &[u8]| spelling.same(a, b);
         same(name.as_bytes(), fstype)
             || core::str::from_utf8(fstype)
                 .ok()

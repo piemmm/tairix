@@ -746,6 +746,7 @@ tairix/
 │   ├── seat/            # Arch-neutral seat model.
 │   ├── shaderir/        # The shader IR every GPU back end lowers from, and its front end.
 │   ├── shaders/         # The pinned shader set: the desktop's passes as committed SPIR-V.
+│   ├── shareconfig/     # shares.conf engine: each shared folder and who may reach it.
 │   ├── smb/             # The pure SMB 3 protocol engine (no I/O, clock, or RNG).
 │   ├── softfloat/       # Software floating point: binary16, binary32, binary64
 │   │                    #   and double-extended, rounded in every IEEE 754 mode.
@@ -768,7 +769,7 @@ tairix/
 │   ├── touch/           # Seat touch gesture recogniser: frames to pointer, scroll, pinch.
 │   ├── tty/             # Shared tty line discipline (echo/ONLCR/^C).
 │   ├── tz/              # Civil time zones: compiled IANA rule store reader.
-│   ├── unicode/         # Unicode properties, normalization, SASLprep (UCD tables).
+│   ├── unicode/         # Unicode properties, normalization, SASLprep, case (UCD tables).
 │   ├── usb/             # Bus-agnostic xHCI USB host-controller protocol.
 │   ├── useradmin/       # Shared `users_admin` client: requests, listings, refusals.
 │   ├── users/           # User-account database.
@@ -817,6 +818,7 @@ tairix/
 │   ├── net/             # Userland networking services.
 │   │   ├── netstack/    # The dual-stack network service (IPv4/IPv6/TCP/UDP).
 │   │   ├── discoveryd/  # Link-local service discovery (mDNS / DNS-SD).
+│   │   ├── smbd/        # The SMB 3 file server: this computer's shared folders.
 │   │   └── smbfs/       # Network shares: SMB 3 listing, mounting and serving.
 │   ├── apps/            # Default apps. Each app is its own crate, but for:
 │   │   └── tairix-bridge/ # TAIRiX Bridge: other systems' applications on the
@@ -1723,6 +1725,7 @@ You are not exempt from any rule above. In addition:
     | Boot namespace assembly: which volume backs which root, the signed namespace policy on `/System`, volume attachment vs view projection, mount-flag narrowing, and the user-space root-volume unlock | `plans/NEW-NAMESPACE.md` |
     | Open files and names: open file descriptions bound to a pinned node, driver pins and each format's deferred deletion, the descriptor-relative calls and their one resolver, create modes and the umask, setgid and sticky directories, the descriptor limit | `plans/OPENFILE.md` |
     | Advisory file locking: byte-range locks owned by the open file description, the conflict/fairness/deadlock rules, the `file-locks` bound, `fs_lock`/`fs_lock_query`, and the `flock` command | `plans/FILELOCK.md` |
+    | Leases on open files: the read, write and handle levels, the owner rule, the bounded break wait, `fs_lease` and the break wait-set source, and the SMB server's leases and change notification over them | `plans/LEASES.md` |
     | Links, symbolic and hard, and path canonicalisation: the `FileKind`/`NodeKind` kind, `NO_FOLLOW`, `fs_symlink`/`fs_readlink`/`fs_link`/`fs_realpath`, VFS per-component resolution with its hop bound and mount-projection floor, `RealpathMode`, the per-format on-disk spellings, the link-count lifecycle, `ln`/`ls`/`readlink`, desktop shortcuts | `plans/SYMLINKS.md` |
     | ARXFS | `docs/src/filesystem/arxfs-spec.md` (binding spec); `plans/IMPLEMENT-OUTSTANDING-ARXFS.md` (the ordered ledger of what is left); `plans/SPARSE.md`; `plans/ARXFS-METADATA.md`; `plans/ARXFS-WRITEBACK.md`; `plans/ARXFS-MAINTENANCE.md`; `plans/ARXFS-SNAPSHOT.md`; `plans/ARXFS-FEC.md` |
     | Filesystem write durability: the ARXFS dirty-block set, commit batching, the commit barrier, and the device-class dirty-age policy | `plans/ARXFS-WRITEBACK.md` |
@@ -1760,6 +1763,7 @@ You are not exempt from any rule above. In addition:
     | Name resolution: the DNS stub resolver (RFC 1035/RFC 5452) engine and its socket integration | `plans/DNS.md` |
     | Link-local service discovery: the mDNS/DNS-SD engine, the three-gate publication authority (attested identity, granted type, demonstrated port ownership), the unprivileged socket-owning decoder, per-interface posture and cache scoping, the permanent LLMNR/NetBIOS exclusion, WS-Discovery, and the storage catalogue and `files.app` Network view | `plans/ZEROCONF.md` |
     | Network shares: the SMB 3 client (`lib/smb`), the `smbfs` service and its sandboxed workers, share enumeration, private and administrator-placed mounts, credentials bound to endpoint pins, `mount -t smb`, `smbtree`, and the files.app *Network* menu row | `plans/SMB.md`; `plans/FSSERVE.md`; `plans/KERBEROS.md`; `plans/ZEROCONF.md` (Z8–Z10) |
+    | Sharing this computer: the Settings services list and its checkboxes, the `smbd` SMB 3 server — its front, protocol and file workers and share openers — the shares document and its per-account access, SMB sign-in per account and the kernel-held NT hashes, their capture by `login` and verification by the kernel, and services that ship off | `plans/SHARING.md`; `plans/SMB.md`; `plans/NEW-SERVICEMANAGER.md` |
     | Serving a filesystem from user space: `fsserve-v1`, the kernel's served-filesystem proxy, the partition-scoped volume block grant and `volume_io`, the volume node and `volume_serve` a filesystem driver bundle serves its volume through, moving the removable-media drivers out of ring 0, and the network attachments with their owner-bound presentation and `CAP_FS_SERVE` | `plans/FSSERVE.md` |
     | Kerberos: the `lib/krb5` client, KDC location by DNS SRV, the accepted enctypes, and the GSS-API mechanism | `plans/KERBEROS.md` |
     | Remote access: the SSH engine, the `sshd` monitor and its capability-empty per-connection worker, the no-signing-oracle key exchange, host keys, the `authorized_keys` ACL grant, the `ssh` client and key tooling, the agent, forwarding, and SFTP/SCP | `plans/SSH.md` |
@@ -1923,6 +1927,7 @@ Authoritative subdirectories:
 ├── Security/    # Users, Groups, machine-id, capability authority, keys, policy.
 │   ├── Users     # User database (see §5.1).
 │   ├── Groups    # Group database (see §5.1).
+│   ├── Ntlm      # NT hashes of the accounts SMB sign-in is on for; kernel-held.
 │   ├── MachineId # Non-secret per-installation machine-id (§16.2 note below).
 │   ├── Keys/     # Local capability-authority signing material.
 │   └── Policy/   # MAC and capability policy.

@@ -23,7 +23,7 @@ use crate::registry::{strip_rows, Pane, PaneBacking, PaneContent, StripRow};
 use crate::shell::{Authorised, Shell};
 use crate::test_support::{
     asked_task, band_line, captions, damage, labels, press_band, row_at, row_for, showing, stated,
-    task_words, theme, WIDE,
+    task_words, theme, writes, WIDE,
 };
 use tairix_abi::window_ipc::SystemTask;
 
@@ -109,7 +109,7 @@ fn tcp_ip_states_what_the_store_holds_and_stages_a_change() {
     assert!(shell.choose_for_test(0, 0, 1), "the row stages its change");
     assert!(!shell.authorising(), "a choice is not a write");
     assert_eq!(
-        shell.form_for_test().expect("a form").pending(),
+        writes(shell.form_for_test().expect("a form")),
         alloc::vec![staged(Key::NetIpv4Enabled, "false")]
     );
 }
@@ -142,7 +142,7 @@ fn every_stack_wide_option_is_reachable_and_writes_its_own_key() {
             "group {group} row {row} stages its change"
         );
         assert_eq!(
-            shell.form_for_test().expect("a form").pending(),
+            writes(shell.form_for_test().expect("a form")),
             alloc::vec![staged(key, value)],
             "group {group} row {row} writes only its own key"
         );
@@ -155,22 +155,19 @@ fn applying_runs_the_one_tool_that_owns_the_store_with_every_changed_key() {
     assert!(shell.choose_for_test(0, 1, 1), "IPv6 off");
     assert!(shell.choose_for_test(1, 0, 1), "cookies always");
 
-    let argv: Vec<String> = shell
-        .form_for_test()
-        .expect("a form")
-        .pending()
-        .into_iter()
-        .flat_map(|(key, value)| [key, value])
-        .collect();
     // One invocation carrying both, in registry order, so the document is
-    // rendered once and cannot be left holding half the change.
+    // rendered once and cannot be left holding half the change; each made
+    // only while the store holds what it was staged against.
     assert_eq!(
-        argv,
-        alloc::vec![
-            "net.ipv6.enabled".to_string(),
-            "false".to_string(),
-            "net.tcp.syncookies".to_string(),
-            "always".to_string(),
+        shell.configure_argv_for_test(),
+        [
+            "--expect=net.ipv6.enabled=true",
+            "--expect=net.tcp.syncookies=auto",
+            "--",
+            "net.ipv6.enabled",
+            "false",
+            "net.tcp.syncookies",
+            "always",
         ]
     );
 }
@@ -468,7 +465,7 @@ fn typing_an_address_stages_one_key_of_one_interface() {
     let (group, row) = row_at(&shell, "wan", "IPv4 address");
     assert!(shell.type_for_test(group, row, "10.0.0.9/24"));
     assert_eq!(
-        shell.form_for_test().expect("a form").pending(),
+        writes(shell.form_for_test().expect("a form")),
         alloc::vec![("wan.ipv4.address".to_string(), "10.0.0.9/24".to_string())],
         "one interface's one key, named as the tool takes it"
     );
@@ -497,7 +494,7 @@ fn clearing_an_entry_stages_the_removal_the_registry_spells_as_empty() {
     let (group, row) = row_at(&shell, "wan", "IPv4 gateway");
     assert!(shell.type_for_test(group, row, ""));
     assert_eq!(
-        shell.form_for_test().expect("a form").pending(),
+        writes(shell.form_for_test().expect("a form")),
         alloc::vec![("wan.ipv4.gateway".to_string(), String::new())]
     );
 }
@@ -556,6 +553,10 @@ fn moving_an_interface_off_a_static_address_takes_both_halves_together() {
     assert_eq!(
         task_words(&asked),
         [
+            "--expect=wan.ipv4.method=static",
+            "--expect=wan.ipv4.address=10.0.0.7/24",
+            "--expect=wan.ipv4.gateway=10.0.0.1",
+            "--",
             "wan.ipv4.method",
             "dhcp",
             "wan.ipv4.address",
@@ -595,21 +596,23 @@ fn a_change_larger_than_one_task_is_refused_before_anything_is_asked() {
     // has been asked for a password.
     let mut shell = showing("ethernet");
     let _ = ask_for_addressing(&mut shell);
+    // Each change costs its expectation, its key and its value.
+    let changes = tairix_abi::elevate::ELEVATE_MAX_ARGS / 3 + 1;
     let mut listing = String::new();
-    for index in 0..9 {
+    for index in 0..changes {
         let _ = write!(
             listing,
-            "if{index}.match.node 0x3f20{index}000\nif{index}.ipv4.method dhcp\n"
+            "if{index}.match.node 0x3f2{index:02}000\nif{index}.ipv4.method dhcp\n"
         );
     }
     shell.adopt_authorisation(Authorised::Printed(0, listing.into_bytes()));
     shell.lay_out(WIDE, Scale::ONE, &theme());
-    for index in 0..9 {
+    for index in 0..changes {
         let (group, row) = row_at(&shell, &alloc::format!("if{index}"), "MTU");
         assert!(shell.type_for_test(group, row, "9000"));
     }
     assert!(
-        shell.form_for_test().expect("a form").pending().len() > 8,
+        shell.form_for_test().expect("a form").pending().len() == changes,
         "more pairs than one request carries"
     );
     press_band(&mut shell, 1);
@@ -665,7 +668,7 @@ fn a_refused_apply_keeps_the_working_copy_and_says_why() {
     )));
     assert!(band_line(&shell).contains("could not be asked"));
     assert_eq!(
-        shell.form_for_test().expect("a form").pending(),
+        writes(shell.form_for_test().expect("a form")),
         alloc::vec![("wan.ipv4.address".to_string(), "10.0.0.9/24".to_string())],
         "the staged change is still there to retry"
     );
@@ -841,7 +844,7 @@ fn dns_states_the_live_set_above_each_interfaces_own() {
     let (group, row) = row_at(&shell, "wan", "Name servers");
     assert!(shell.type_for_test(group, row, "10.0.0.53,10.0.0.54"));
     assert_eq!(
-        shell.form_for_test().expect("a form").pending(),
+        writes(shell.form_for_test().expect("a form")),
         alloc::vec![(
             "wan.dns.servers".to_string(),
             "10.0.0.53,10.0.0.54".to_string()

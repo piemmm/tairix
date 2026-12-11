@@ -2,12 +2,12 @@
 //!
 //! The shadow-utils `usermod` surface over the `users_admin` syscall: the
 //! identity fields (`-c`, `-d`, `-s`, `-g`, `-G`), the lock state
-//! (`-L`/`-U`), and the TAIRiX-native capability grant ceiling
-//! (`--grants`). Every decision is made kernel-side under the caller's
-//! attested identity — the `CAP_USER_ADMIN` dispatch gate, the never-widen
-//! grant rule, the last-active-administrator guard, referential integrity
-//! on the groups named — so this crate builds requests and reports a
-//! verdict it did not make.
+//! (`-L`/`-U`), and the TAIRiX-native capability grant ceiling (`--grants`)
+//! and SMB sign-in (`--smb-sign-in`). Every decision is made kernel-side
+//! under the caller's attested identity — the `CAP_USER_ADMIN` dispatch
+//! gate, the never-widen grant rule, the last-active-administrator guard,
+//! referential integrity on the groups named — so this crate builds requests
+//! and reports a verdict it did not make.
 //!
 //! # An identity edit is a whole-record replacement
 //!
@@ -23,8 +23,8 @@
 //! The kernel applies one operation at a time, whole-or-nothing, and there
 //! is no combined "modify and lock" request — nor should there be, since
 //! the two are validated by different rules. A command line asking for
-//! several therefore issues several, in one fixed order (identity, then
-//! grants, then lock state), stopping at the first refusal and saying
+//! several therefore issues several, in one fixed order (identity, grants,
+//! lock state, then SMB sign-in), stopping at the first refusal and saying
 //! which step it was. This is the same posture GNU `usermod` has, and the
 //! tool states it rather than leaving a partly-applied edit silent.
 //!
@@ -51,4 +51,5 @@ pub use command::{parse, Changes, Command, Lock, UsageError};
 /// The usage banner the short-help switches print when the bundle's own
 /// `Help/` tree is unavailable.
 pub const USAGE: &str = "usage: usermod [-c COMMENT] [-d HOME] [-s SHELL] [-g GID] [-G LIST]\n\
-                         \x20              [-L | -U] [--grants LIST] [--] NAME\n";
+                         \x20              [-L | -U] [--grants LIST] [--smb-sign-in on|off]\n\
+                         \x20              [--] NAME\n";

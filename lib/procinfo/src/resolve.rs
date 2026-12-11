@@ -3364,6 +3364,7 @@ mod tests {
             prefix: 24,
             state: NetAddrState::Preferred,
             addr: v4,
+            temporary: false,
         };
         let mut v6 = [0u8; 16];
         v6[0] = 0xFE;
@@ -3374,12 +3375,15 @@ mod tests {
             prefix: 64,
             state: NetAddrState::Tentative,
             addr: v6,
+            temporary: false,
         };
         NetInterfaceStateRecord {
             name,
+            kind: tairix_abi::net_ipc::NetIfKind::Ethernet,
             link_up: true,
             addr_count: 2,
             addrs,
+            discovery: tairix_abi::net_ipc::DiscoveryPosture::Browse,
         }
     }
 

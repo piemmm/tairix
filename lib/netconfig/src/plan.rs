@@ -9,7 +9,7 @@
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
-use tairix_abi::net_ipc::{NetBondConfigMsg, NetInterfaceConfigMsg, IF_NAME_LEN};
+use tairix_abi::net_ipc::{DiscoveryPosture, NetBondConfigMsg, NetInterfaceConfigMsg, IF_NAME_LEN};
 
 use crate::{
     BondMode, IfaceKind, InterfaceConfig, Ipv4Method, Ipv6Method, NetworkConfig, MAX_BOND_MEMBERS,
@@ -129,6 +129,7 @@ impl InterfaceConfigPlan {
                         ipv6,
                         mtu: iface.mtu.unwrap_or(0),
                         dns,
+                        discovery: iface.discovery_mode(),
                     });
                 }
                 IfaceKind::Ethernet => {
@@ -156,6 +157,8 @@ impl InterfaceConfigPlan {
                             ipv6: tairix_abi::net_ipc::NetIpv6Config::Disabled,
                             mtu: iface.mtu.unwrap_or(0),
                             dns: tairix_abi::net_ipc::NetDnsServers::EMPTY,
+                            // The bond's posture rules the link it carries.
+                            discovery: DiscoveryPosture::default(),
                         });
                         continue;
                     }
@@ -175,6 +178,7 @@ impl InterfaceConfigPlan {
                         ipv6,
                         mtu: iface.mtu.unwrap_or(0),
                         dns,
+                        discovery: iface.discovery_mode(),
                     });
                 }
             }
@@ -408,6 +412,30 @@ wan.ipv4.method dhcp
             .find(|m| m.alias == iface_name("wan"))
             .expect("wan");
         assert!(matches!(wan.ipv4, tairix_abi::net_ipc::NetIpv4Config::Dhcp));
+        assert!(plan.rejected.is_empty());
+    }
+
+    #[test]
+    fn each_interface_carries_its_discovery_posture_to_the_stack() {
+        let text = "\
+wan.match.mac aa:bb:cc:dd:ee:ff
+wan.discovery.mode off
+lan.match.mac aa:bb:cc:dd:ee:01
+eth0.match.mac aa:bb:cc:dd:ee:02
+eth1.match.mac aa:bb:cc:dd:ee:03
+bond0.kind bond
+bond0.bond.members eth0,eth1
+bond0.discovery.mode publish
+";
+        let config = NetworkConfig::parse(text).expect("parses");
+        let plan = InterfaceConfigPlan::of(&config);
+        let posture = |alias: &str| {
+            plan.message_for(&iface_name(alias))
+                .map(|message| message.discovery)
+        };
+        assert_eq!(posture("wan"), Some(DiscoveryPosture::Off));
+        assert_eq!(posture("lan"), Some(DiscoveryPosture::Browse));
+        assert_eq!(posture("bond0"), Some(DiscoveryPosture::Publish));
         assert!(plan.rejected.is_empty());
     }
 

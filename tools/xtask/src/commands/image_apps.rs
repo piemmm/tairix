@@ -30,10 +30,14 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
-use tairix_abi::discovery_policy::{Grant, DISCOVERY_POLICY_PATH};
+use tairix_abi::discovery_ipc::ServiceTypeField;
+use tairix_abi::discovery_policy::{
+    is_reserved, Grant, GrantVerb, DISCOVERY_POLICY_PATH, GRANT_LINE_MAX,
+};
 use tairix_abi::driver_store::SystemConfigFile;
 use tairix_abi::{
-    browse_type_at, AppInfoHeader, BundleEntry, BundleFileDigest, ProgramKind, APPINFO_MAGIC,
+    browse_type_at, publish_type_at, AppInfoHeader, BundleEntry, BundleFileDigest, ProgramKind,
+    APPINFO_MAGIC,
 };
 use tairix_fontface::FAMILY_MANIFEST;
 use tairix_image::{DecodeLimits, ImageFormat};
@@ -213,18 +217,27 @@ pub fn app_store_files(
         .map_err(Clone::clone)
 }
 
+/// The reserved service types this image's administrator grants, as
+/// (bundle identifier, `_<name>._<transport>`): each for the bundle of that
+/// identifier the image itself signs, and only while that bundle's own
+/// manifest asks for the type.
+const ADMINISTRATOR_PUBLISH_GRANTS: &[(&str, &str)] = &[("os.tairix.smbd", "_smb._tcp")];
+
 /// The link-local discovery grant store the image plants
-/// (`plans/ZEROCONF.md` Z4): for every bundle whose composed manifest declares
-/// `browses`, exactly those types, recorded for the identity the load gate
-/// attests the bundle under. The image builder is the store's only writer —
-/// the trusted channel through which the OS vouches for its own bundles — so a
-/// grant is never more than the signed manifest asked for.
+/// (`plans/ZEROCONF.md` Z4, Z5), recorded for the identity the load gate
+/// attests each bundle under: every type a composed manifest `browses`, every
+/// unreserved type it `publishes`, and a reserved one it publishes only where
+/// [`ADMINISTRATOR_PUBLISH_GRANTS`] grants it. The image builder is the store's
+/// only writer — the trusted channel through which the OS vouches for its own
+/// bundles — so a grant is never more than the signed manifest asked for.
 ///
 /// # Errors
 ///
-/// A string naming a composed manifest that does not decode or a grant the
-/// store's codec refuses; the build fails closed rather than planting a store
-/// that grants something unverified.
+/// A string naming a composed manifest that does not decode, a grant the
+/// store's codec refuses, or a bundle asking for a reserved type no
+/// administrator granted it; the build fails closed rather than planting a
+/// store that grants something unverified or ship a service that cannot be
+/// found.
 fn discovery_grant_store(bundles: &[BuiltAppBundle]) -> Result<AppStoreFile, String> {
     let mut text = String::from("# Link-local discovery grants, written by the image builder.\n");
     for bundle in bundles {
@@ -236,16 +249,10 @@ fn discovery_grant_store(bundles: &[BuiltAppBundle]) -> Result<AppStoreFile, Str
         })?;
         let body = &bundle.appinfo[AppInfoHeader::WIRE_LEN..];
         let publisher = tairix_appload::publisher_id_of(&header);
-        for index in 0..usize::from(header.browse_count) {
-            let service = browse_type_at(
-                body,
-                usize::from(header.capability_count),
-                usize::from(header.mime_count),
-                index,
-            )
-            .map_err(|e| format!("image: {} browsed type {index}: {e:?}", bundle.bundle_dir))?;
-            let mut line = [0u8; 256];
+        let mut grant = |verb: GrantVerb, service: ServiceTypeField<'_>| -> Result<(), String> {
+            let mut line = [0u8; GRANT_LINE_MAX];
             let len = Grant {
+                verb,
                 bundle_id: header.bundle_id(),
                 publisher,
                 service,
@@ -255,9 +262,43 @@ fn discovery_grant_store(bundles: &[BuiltAppBundle]) -> Result<AppStoreFile, Str
             text.push_str(
                 std::str::from_utf8(&line[..len]).map_err(|_| "image: a grant is not text")?,
             );
+            Ok(())
+        };
+        for index in 0..usize::from(header.browse_count) {
+            let service = browse_type_at(body, &header, index)
+                .map_err(|e| format!("image: {} browsed type {index}: {e:?}", bundle.bundle_dir))?;
+            grant(GrantVerb::Browse, service)?;
+        }
+        for index in 0..usize::from(header.publish_count) {
+            let service = publish_type_at(body, &header, index).map_err(|e| {
+                format!("image: {} published type {index}: {e:?}", bundle.bundle_dir)
+            })?;
+            if is_reserved(&service) && !administrator_grants(header.bundle_id(), &service) {
+                return Err(format!(
+                    "image: {} asks to publish the reserved type _{}.{}, which no administrator \
+                     granted it",
+                    bundle.bundle_dir,
+                    String::from_utf8_lossy(service.name),
+                    service.transport.label()
+                ));
+            }
+            grant(GrantVerb::Publish, service)?;
         }
     }
     AppStoreFile::at(DISCOVERY_POLICY_PATH, text.into_bytes())
+}
+
+/// Whether [`ADMINISTRATOR_PUBLISH_GRANTS`] grants `bundle_id` the reserved
+/// `service`.
+fn administrator_grants(bundle_id: &str, service: &ServiceTypeField<'_>) -> bool {
+    let spelled = format!(
+        "_{}.{}",
+        String::from_utf8_lossy(service.name).to_ascii_lowercase(),
+        service.transport.label()
+    );
+    ADMINISTRATOR_PUBLISH_GRANTS
+        .iter()
+        .any(|&(granted, grant)| granted == bundle_id && grant == spelled)
 }
 
 /// The civil-time zone store every clock reads (`plans/TIMEZONES.md`),
@@ -1504,10 +1545,14 @@ fn verify_vector_master(
 #[cfg(test)]
 mod tests {
     use super::{
-        verify_icon_master, verify_library_icon, verify_saver_preview, verify_screensaver_preview,
-        widest_chooser_picture, zone_store_file, AppStoreFile,
+        discovery_grant_store, verify_icon_master, verify_library_icon, verify_saver_preview,
+        verify_screensaver_preview, widest_chooser_picture, zone_store_file, AppStoreFile,
+        BuiltAppBundle,
     };
     use tairix_abi::ProgramKind;
+    use tairix_itest_harness::app_image::{
+        compose_signed_appinfo, AppManifestSource, PublisherSource,
+    };
     use tairix_sandbox::imagerender::{MAX_DESTINATION_HEIGHT, MAX_DESTINATION_WIDTH};
     use tairix_svg::font::NoFonts;
 
@@ -1551,6 +1596,74 @@ mod tests {
             .collect();
         let picture = tairix_image::Picture::rgba(width, height, rgba).expect("a picture");
         tairix_image::encode_png(&picture).expect("it encodes")
+    }
+
+    /// A service bundle `id` whose manifest adds `extra` lines.
+    fn service(id: &str, extra: &str) -> BuiltAppBundle {
+        let name = id.rsplit('.').next().expect("a name");
+        let text = format!(
+            "id = \"{id}\"\nname = \"{name}\"\nversion = \"1.0.0\"\nkind = \"service\"\n\
+             capabilities = []\n{extra}"
+        );
+        let manifest = AppManifestSource::parse(&text).expect("the manifest parses");
+        let composed = compose_signed_appinfo(
+            &[3; 32],
+            PublisherSource::Delegating(&[4; 32]),
+            &manifest,
+            [0; 32],
+            &[],
+        )
+        .expect("it composes");
+        BuiltAppBundle {
+            store_dir: "Services",
+            bundle_dir: format!("{name}.app"),
+            appinfo: composed.bytes,
+            run: Vec::new(),
+        }
+    }
+
+    fn grants(bundles: &[BuiltAppBundle]) -> Result<Vec<String>, String> {
+        let store = discovery_grant_store(bundles)?;
+        let text = String::from_utf8(store.bytes).expect("text");
+        Ok(text
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .map(|line| {
+                let mut fields = line.split(' ');
+                let verb = fields.next().unwrap_or_default();
+                let bundle = fields.next().unwrap_or_default();
+                let service = fields.nth(1).unwrap_or_default();
+                format!("{verb} {bundle} {service}")
+            })
+            .collect())
+    }
+
+    #[test]
+    fn the_grant_store_grants_what_a_manifest_asks_and_a_reserved_type_only_by_grant() {
+        let planted = grants(&[
+            service("os.tairix.dns-sd", "browses = [\"_ipp._tcp\"]\n"),
+            service("os.tairix.smbd", "publishes = [\"_smb._tcp\"]\n"),
+            service("os.example.game", "publishes = [\"_game-lobby._udp\"]\n"),
+        ])
+        .expect("granted");
+        assert_eq!(
+            planted,
+            [
+                "browse os.tairix.dns-sd _ipp._tcp",
+                "publish os.tairix.smbd _smb._tcp",
+                "publish os.example.game _game-lobby._udp",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_reserved_type_no_administrator_granted_fails_the_build() {
+        let refused = grants(&[service("os.example.term", "publishes = [\"_ssh._tcp\"]\n")]);
+        let why = refused.expect_err("refused");
+        assert!(why.contains("reserved type _ssh._tcp"), "{why}");
+        // The grant is the bundle's alone: another identity asking for the
+        // same type is refused too.
+        assert!(grants(&[service("os.example.smbd", "publishes = [\"_smb._tcp\"]\n")]).is_err());
     }
 
     #[test]

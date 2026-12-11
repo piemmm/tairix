@@ -22,11 +22,10 @@ default = ["program"]
 program = ["dep:tairix-rt"]
 
 # The package is both the `tairix-journald` dispatch-core library and the `Run`
-# entry-point binary of the journal service installed at
-# `/System/Services/journald` — the long-running
-# user-space service PID 1 `init` launches to own authoritative system-log
-# segment writes. The binary is a freestanding pure-Rust program on the native
-# Tier-1 targets and an inert host stub elsewhere (see `src/run.rs`).
+# entry-point binary of the journal service, which owns authoritative
+# system-log segment writes; `init` does not launch it yet. The binary is a
+# freestanding pure-Rust program on the native Tier-1 targets and an inert
+# host stub elsewhere (see `src/run.rs`).
 [[bin]]
 name = "tairix-journald-run"
 path = "src/run.rs"

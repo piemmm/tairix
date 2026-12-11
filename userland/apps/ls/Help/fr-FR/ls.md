@@ -34,11 +34,9 @@ masquées, une note est émise sur le flux d'information standard (fd 3),
 jamais dans la liste elle-même.
 
 Le format long (`-l`) affiche le type et les bits de permission, le
-propriétaire et le groupe, la taille, un horodatage, puis le nom. Le
-propriétaire et le groupe sont des identifiants numériques : résoudre
-les noms de comptes exige la base d'utilisateurs protégée par capacité,
-qu'une liste ne doit pas exiger ; la sortie correspond donc au repli
-numérique de l'outil GNU (`-n` produit la même chose). L'horodatage est
+propriétaire et le groupe, la taille, un horodatage, puis le nom. Les
+propriétaires et les groupes sont affichés par leur nom, ou par leur
+numéro si aucun compte ni groupe n'a cet identifiant. L'horodatage est
 par défaut l'heure de modification ; `-c`, `-u` et `--time` choisissent
 laquelle des quatre marques est affichée (et sert au tri), et
 `--time-style` — ou `--full-time` — fixe son format. La colonne du
@@ -123,9 +121,8 @@ guillemets dans le style de la liste, tout `:` qu'il contient compris.
   taille, puis nom.
 - `-m` — noms séparés par des virgules, répartis sur la largeur de
   sortie.
-- `-n, --numeric-uid-gid` — format long avec propriétaire et groupe
-  numériques ; implique `-l`. Le propriétaire et le groupe sont
-  toujours numériques ici (voir ci-dessus), donc identique à `-l`.
+- `-n, --numeric-uid-gid` — format long avec tous les propriétaires et
+  groupes affichés par leur numéro ; implique `-l`.
 - `-o` — format long sans la colonne groupe ; implique `-l`.
 - `-p` — ajouter `/` aux répertoires.
 - `-N, --literal` — afficher les noms tels quels, sans guillemets

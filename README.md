@@ -96,12 +96,13 @@ for filesystems, the feature section below.
 | Fast user switching (concurrent desktop sessions) | ▢ | ◐ | ▢ | ▢ |
 | Block storage | ✓ virtio | ✓ virtio + eMMC + USB | ✓ virtio | — |
 | Networking | ◐ virtio | ◐ virtio + GENET | ◐ virtio | — |
+| Loopback interface (`lo`: `127.0.0.0/8`, `::1`, every packet to the host's own addresses) | ✓ | ✓ | ✓ | — |
 | DHCPv4 / DHCPv6 address configuration | ✓ | ✓ | ✓ | — |
 | DNS name resolution, forward and reverse (`A`/`AAAA`/`PTR`) | ✓ | ✓ | ✓ | — |
 | Neighbour-cache and routing-table reads (`NET_NEIGHBORS`, `NET_ROUTES`, `state:net/<iface>/…`) | ✓ | ✓ | ✓ | — |
 | Path tracing (`traceroute`): hop-limited echo probes and ICMP-error delivery to them | ✓ | ✓ | ✓ | — |
 | Link-local service browse, resolve, and `.local` lookup (mDNS / DNS-SD, `discoveryd`, `dns-sd`) | ✓ | ✓ | ✓ | — |
-| Link-local service publication (mDNS / DNS-SD) | ▢ | ▢ | ▢ | — |
+| Link-local service publication (mDNS / DNS-SD): attested, granted and owned; per-network `discovery.mode` | ✓ | ✓ | ✓ | — |
 | Network map (`netmap.app`): topology, advertised services, hardware makers, passive device and OS inference | ✓ | ✓ | ✓ | — |
 | Network map active reachability probing (`netmap.app`: polite ICMP-echo sweep + TCP well-known-port check, posture-configurable, audited) | ✓ | ✓ | ✓ | — |
 | Network clock synchronisation (`timed`, sandboxed NTP client) | ✓ | ✓ | ✓ | — |
@@ -125,6 +126,7 @@ for filesystems, the feature section below.
 | Disk images mounted for their owner (ISO 9660, UDF, FAT32, ADFS, AmigaDOS; double-click or `mount`; private; ejected, or gone with the session) | ▢ | ✓ | ▢ | — |
 | Archives mounted for their owner (zip, tar plain or gzip'd or bzip2'd, gzip, bzip2, Spark, ArcFS, Acorn DFS discs, RISC OS Squash files read and written; RAR read; RISC OS attributes carried) | ▢ | ✓ | ▢ | — |
 | Network shares mounted for their owner (SMB 3, always encrypted, NTLMv2; `smbfs`, `mount //host/share`, `smbtree`; private unless an administrator shares it) | ◐ | ◐ | ◐ | — |
+| Folders shared with other computers (`smbd`, SMB 3, every session encrypted; sign-in opt-in per account, only on an encrypted system disk; access per folder for each account and group; off until an administrator turns it on in Settings) | ◐ | ◐ | ◐ | — |
 | Input devices | ✓ virtio + ◐ ps2 | ✓ virtio + ◐ USB HID | ✓ virtio | ✓ host |
 | Touch input (multitouch frames; tap, scroll and pinch gestures) | ◐ virtio | ◐ virtio + ◐ USB HID | ◐ virtio | ▢ |
 | Audio playback and capture (`audiod` mixer, one path, no bypass) | ◐ virtio + USB + HD Audio | ◐ virtio + USB + HD Audio + Pi jack, I²S, HDMI | ◐ virtio + USB + HD Audio | ▢ |
@@ -248,12 +250,14 @@ no ambient root, signed code) are designed in from the kernel up.
 | Continuous fuzzing of parsers/ABI/IPC/syscalls (§19.6) | Input-handling memory-safety bugs | ✓ | ✓ | ✓ | ✓ |
 | Keyed hashing of caller-chosen keys, per-boot / per-process (§26.2, §26.4) | Hash-flooding: chosen keys collapsing a hash index onto one bucket to starve a shared lock or a bonded link | ✓ | ✓ | ✓ boot seed | ◐ unkeyed |
 | Unpredictable network identifiers, fail-closed without entropy (§22, §5.4) | Off-path TCP injection and SYN-cookie forgery; DNS, NTP, and DHCP spoofing through guessable sequence numbers, ports, ids, and nonces | ✓ | ✓ | ✓ | — |
+| Loopback addresses and the host's own refused as a source off the wire (§26.4) | A forged packet passing as local traffic or reaching a connection between two of the host's programs | ✓ | ✓ | ✓ | — |
 | Hash-chained tamper-evident audit log (§19.4) | Log tampering, forensic evasion | ◐ | ◐ | ◐ | ◐ |
 | Signed driver / app manifests (§9, §16.5) | Unsigned / malicious code execution | ◐ | ◐ | ◐ | ◐ |
 | Supply-chain pinning: SBOM, source-hash, advisory SLA (§19.3) | Dependency compromise (xz-utils class) | ◐ | ◐ | ◐ | ◐ |
 | Stack canaries / shadow stack (§19.2) | Return-address / saved-state overwrite | ◐ | ◐ | ◐ | ◐ |
 | KPTI / kernel-user address-space isolation (§19.1) | Meltdown-class kernel-memory disclosure | ◐ | ◐ | ◐ | — |
 | Minimum-capability parser sandboxes (§19.5) | Untrusted-input parser compromise (font/image/net/removable filesystems) | ◐ | ◐ | ◐ | ▢ |
+| SMB server split: a front that parses nothing, a capability-empty protocol worker per connection, file work as the signed-in account with no capability, a folder delegated per share (`plans/SHARING.md` §1) | A hostile client compromising the SMB parser, reaching another account's files or anything outside the shared folders | ✓ | ✓ | ✓ | — |
 | Untrusted shader admission: compiled in the sandbox, validated, every dynamic index guarded (§5.4, §19.5) | A hostile shader reading another context's memory or past a resource it was bound, or a malformed module reaching a driver's compiler | ✓ | ✓ | ✓ | ▢ |
 | Hardware memory tagging — MTE / ADI (§19.10) | Use-after-free (hardware-enforced) | — | ▢ | ▢ | — |
 

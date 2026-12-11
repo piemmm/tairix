@@ -45,9 +45,9 @@ pub struct Metadata {
     /// filesystem reports it (`-s` and the `total` line render this,
     /// never a value derived from `size`).
     pub allocated: u64,
-    /// The owning user id, rendered numerically by the long format.
+    /// The owning user id, which the long format names.
     pub uid: u32,
-    /// The owning group id, rendered numerically by the long format.
+    /// The owning group id, which the long format names.
     pub gid: u32,
     /// The node's stable identity: the volume it lives on and that volume's
     /// node number. `-i` / `--inode` renders the node number, and `-R`
@@ -145,4 +145,15 @@ pub trait Terminal: Output {
     /// `None` and the listing degrades to plain one-per-line output rather
     /// than guessing a width.
     fn terminal_width(&self) -> Option<usize>;
+}
+
+/// The account names the long format shows for owners and groups.
+pub trait Accounts {
+    /// The name of each user among `uids` the account directory holds; one it
+    /// does not hold, or every one when it cannot be read, is left out.
+    fn user_names(&self, uids: &[u32]) -> Vec<(u32, String)>;
+
+    /// The name of each group among `gids` the group directory holds, on the
+    /// same terms.
+    fn group_names(&self, gids: &[u32]) -> Vec<(u32, String)>;
 }

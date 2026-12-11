@@ -15,6 +15,7 @@
 //! Where implementations disagree — whether a literal `0x90` becomes the byte
 //! a later run repeats — this follows deark and `XADMaster`: it does.
 
+use crate::bits::Bits;
 use crate::lzw::{self, Clearing, Dialect, Status, GROUP_BYTES};
 use crate::{Input, Output};
 
@@ -122,27 +123,6 @@ impl Method {
             Self::Packed | Self::Squeezed => true,
             Self::Crunched { rle, .. } | Self::Lzw { rle, .. } => rle,
         }
-    }
-}
-
-/// Bits taken least significant first, as squeezing packs them.
-#[derive(Default)]
-struct Bits {
-    held: u64,
-    count: u32,
-}
-
-impl Bits {
-    /// The next `n` bits, or `None` where the input ends first.
-    fn take(&mut self, input: &mut dyn Input, n: u32) -> Option<u32> {
-        while self.count < n {
-            self.held |= u64::from(input.byte()?) << self.count;
-            self.count += 8;
-        }
-        let value = self.held & ((1 << n) - 1);
-        self.held >>= n;
-        self.count -= n;
-        u32::try_from(value).ok()
     }
 }
 

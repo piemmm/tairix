@@ -38,6 +38,9 @@ pub enum SystemTask {
     /// `id::<volume-id>/`, and the title, which `label` is handed, then the
     /// catalog name the prompt names it by. An empty title clears it.
     Retitle(ElevateWords),
+    /// Turn a service on or off for good: `servicectl` with these words,
+    /// `enable` or `disable` and then the service's name.
+    Service(ElevateWords),
 }
 
 impl SystemTask {
@@ -49,7 +52,8 @@ impl SystemTask {
             | Self::ChangeAccount(words)
             | Self::SetPassword(words)
             | Self::Eject(words)
-            | Self::Retitle(words) => Some(words),
+            | Self::Retitle(words)
+            | Self::Service(words) => Some(words),
             Self::ShowAddressing | Self::ShowAccounts | Self::SetClock => None,
         }
     }
@@ -74,6 +78,7 @@ impl SystemTask {
             Self::SetClock => KIND_SET_CLOCK,
             Self::Eject(_) => KIND_EJECT,
             Self::Retitle(_) => KIND_RETITLE,
+            Self::Service(_) => KIND_SERVICE,
         }
     }
 }
@@ -94,6 +99,8 @@ const KIND_SET_CLOCK: u8 = 6;
 const KIND_EJECT: u8 = 7;
 /// Wire kind of [`SystemTask::Retitle`].
 const KIND_RETITLE: u8 = 8;
+/// Wire kind of [`SystemTask::Service`].
+const KIND_SERVICE: u8 = 9;
 
 /// Byte offset of a task's kind within its operand block.
 const KIND_AT: usize = 0;
@@ -154,6 +161,7 @@ pub(super) fn read(block: &[u8]) -> Result<SystemTask, Errno> {
         KIND_SET_PASSWORD => SystemTask::SetPassword(words),
         KIND_EJECT => SystemTask::Eject(words),
         KIND_RETITLE => SystemTask::Retitle(words),
+        KIND_SERVICE => SystemTask::Service(words),
         KIND_SHOW_ADDRESSING | KIND_SHOW_ACCOUNTS | KIND_SET_CLOCK if !words.is_empty() => {
             return Err(Errno::OutOfRange);
         }

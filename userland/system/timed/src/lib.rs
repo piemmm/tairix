@@ -29,9 +29,9 @@
 //! # Nothing here polls
 //!
 //! [`Timed::next_deadline`] folds the engine's single monotonic wake instant.
-//! The reactor arms one timer, calls [`Timed::poll`] when it lapses and
-//! [`Timed::on_datagram`] when a datagram arrives, and otherwise gives the CPU
-//! up. A send that fails is not retried on the spot: the engine's own response
+//! The reactor arms one timer and calls [`Timed::poll`] on every wake — the
+//! timer lapsing among them — and [`Timed::on_datagram`] when a datagram
+//! arrives, and otherwise gives the CPU up. A send that fails is not retried on the spot: the engine's own response
 //! timeout ends the transaction and its bounded backoff schedules the next
 //! attempt, so a machine whose network is not up yet costs nothing and no
 //! packet is sent faster than the politeness policy allows.
@@ -222,14 +222,15 @@ impl<C: Clock, R: RecordStore, T: Transport, L: Launcher, S: Sink + Clone, K: Rt
             rtc,
             rtc_retry,
             record: SyncRecord::EMPTY,
+            record_held: false,
             last_query: None,
             standings: Vec::new(),
             network: None,
         })
     }
 
-    /// Decide from the clock's reading and `record` — [`SyncRecord::EMPTY`]
-    /// where its volume is not served yet or it could not be read — when the
+    /// Decide from the clock's reading and the stored `record` — `None` where
+    /// it has not been read, as while its volume is not served — when the
     /// first query of this boot is due, asking `network`, or nothing while
     /// network time is off.
     ///
@@ -238,11 +239,12 @@ impl<C: Clock, R: RecordStore, T: Transport, L: Launcher, S: Sink + Clone, K: Rt
     #[must_use]
     pub fn start(
         self,
-        record: SyncRecord,
+        record: Option<SyncRecord>,
         network: Option<NetworkTime<T>>,
     ) -> Timed<C, R, T, L, S, K> {
         let mut timed = self.0;
-        timed.record = record;
+        timed.record_held = record.is_some();
+        timed.record = record.unwrap_or(SyncRecord::EMPTY);
         timed.network = network.map(|network| timed.build(network, false, None));
         timed.audit_network(events::SERVICE_READY, "timed: running");
         timed
@@ -263,6 +265,9 @@ pub struct Timed<C: Clock, R: RecordStore, T: Transport, L: Launcher, S: Sink, K
     rtc_retry: Option<RetryLadder>,
     /// The persisted record as this boot knows it.
     record: SyncRecord,
+    /// Whether the stored record has been read into [`Self::record`]: until
+    /// it has, nothing is written over it.
+    record_held: bool,
     /// When the last request left, so a replacement network half asks no
     /// sooner after it than the poll floor allows.
     last_query: Option<Duration64>,
@@ -401,6 +406,7 @@ impl<C: Clock, R: RecordStore, T: Transport, L: Launcher, S: Sink + Clone, K: Rt
             None => stored,
         };
         self.record = merged;
+        self.record_held = true;
         if merged != stored {
             self.write_record();
         }
@@ -676,13 +682,22 @@ impl<C: Clock, R: RecordStore, T: Transport, L: Launcher, S: Sink + Clone, K: Rt
             };
             let known = self
                 .standings
-                .iter_mut()
-                .find(|(kept, _)| kept.is_same_server(server));
-            if let Some((_, kept)) = known {
-                *kept = standing;
+                .iter()
+                .position(|(kept, _)| kept.is_same_server(server));
+            if let Some(at) = known {
+                // Heard again, it is the last to go.
+                let (kept, _) = self.standings.remove(at);
+                self.standings.push((kept, standing));
             } else {
                 if self.standings.len() == STANDINGS_KEPT {
-                    self.standings.remove(0);
+                    // A widened rate limit lapses on its own and a retirement
+                    // does not, so the oldest limit goes before any retirement.
+                    let evict = self
+                        .standings
+                        .iter()
+                        .position(|(_, kept)| !kept.is_retired())
+                        .unwrap_or(0);
+                    self.standings.remove(evict);
                 }
                 self.standings.push((server.clone(), standing));
             }
@@ -759,9 +774,12 @@ impl<C: Clock, R: RecordStore, T: Transport, L: Launcher, S: Sink + Clone, K: Rt
             ],
         );
         // The record is what lets a future boot tell a short power-off from a
-        // long one. Losing it costs that distinction, never the clock.
+        // long one. Losing it costs that distinction, never the clock. Until
+        // the stored one is read, the sync waits to be merged into it.
         self.record = self.record.synced_at(update.wall);
-        self.write_record();
+        if self.record_held {
+            self.write_record();
+        }
         // Write the validated instant back to the board's clock chip, so a
         // machine that syncs once then boots offline still starts from a good
         // time. A refusal costs the next boot its head start and nothing
@@ -1069,9 +1087,9 @@ const fn failure_name(failure: tairix_sandbox::timesync::TimeSyncFailure) -> &'s
     }
 }
 
-/// How many servers' standings are remembered, the oldest forgotten first: a
-/// containment bound on what a network naming ever more servers can make the
-/// service hold.
+/// How many servers' standings are remembered: a containment bound on what a
+/// network naming ever more servers can make the service hold. The one heard
+/// longest ago goes first, a rate limit before any retirement.
 const STANDINGS_KEPT: usize = 4 * tairix_abi::MAX_TIME_SERVERS;
 
 /// First delay before re-reading the board's real-time clock, in nanoseconds.

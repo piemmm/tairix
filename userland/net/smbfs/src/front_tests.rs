@@ -703,6 +703,16 @@ fn a_call_answered_with_a_report_for_another_kind_of_call_is_refused_and_costs_i
     assert!(bench.logged(CONNECTION_ENDED));
 }
 
+/// A mount the kernel refuses for the caller's offers waiting unattached is
+/// answered as the limit it is, not as the service failing.
+#[test]
+fn a_mount_past_the_kernel_s_offer_limit_is_refused_as_a_limit() {
+    let mut bench = Bench::new(nas());
+    bench.world().offer_refusal = Some(tairix_abi::Errno::LimitExceeded);
+    let ticket = bench.call(alice(), &mount(connect(PASSWORD), DISK_SHARE));
+    assert_eq!(bench.refusal(ticket), NetshareError::Limit);
+}
+
 #[test]
 fn the_machine_floor_binds_every_connection_above_what_a_call_asked() {
     use tairix_abi::netshare_ipc::{DialectFloor, Shortfall};

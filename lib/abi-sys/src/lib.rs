@@ -247,6 +247,18 @@ const NUM_DMA_CONTEXT_SELECT: u64 = SyscallNumber::DMA_CONTEXT_SELECT.as_u16() a
 const NUM_DMA_CONTEXT_END: u64 = SyscallNumber::DMA_CONTEXT_END.as_u16() as u64;
 /// `device_reset` syscall number (as above).
 const NUM_DEVICE_RESET: u64 = SyscallNumber::DEVICE_RESET.as_u16() as u64;
+/// `system_config_read` syscall number (as above).
+const NUM_SYSTEM_CONFIG_READ: u64 = SyscallNumber::SYSTEM_CONFIG_READ.as_u16() as u64;
+/// `ntlm_capture` syscall number (as above).
+const NUM_NTLM_CAPTURE: u64 = SyscallNumber::NTLM_CAPTURE.as_u16() as u64;
+/// `ntlm_verify` syscall number (as above).
+const NUM_NTLM_VERIFY: u64 = SyscallNumber::NTLM_VERIFY.as_u16() as u64;
+/// `fs_lease` syscall number (as above).
+const NUM_FS_LEASE: u64 = SyscallNumber::FS_LEASE.as_u16() as u64;
+/// `fs_lease_query` syscall number (as above).
+const NUM_FS_LEASE_QUERY: u64 = SyscallNumber::FS_LEASE_QUERY.as_u16() as u64;
+/// `fs_lease_breaks` syscall number (as above).
+const NUM_FS_LEASE_BREAKS: u64 = SyscallNumber::FS_LEASE_BREAKS.as_u16() as u64;
 const NUM_WAITSET_CLOSE: u64 = SyscallNumber::WAITSET_CLOSE.as_u16() as u64;
 const NUM_CALL_PEER_ORIGIN: u64 = SyscallNumber::CALL_PEER_ORIGIN.as_u16() as u64;
 const NUM_WALL_TIME_GET: u64 = SyscallNumber::WALL_TIME_GET.as_u16() as u64;
@@ -591,6 +603,129 @@ pub extern "C" fn sys_dma_context_end(context: u64) -> i32 {
 pub extern "C" fn sys_device_reset() -> i32 {
     // SAFETY: see `sys_yield`; the call takes no argument.
     unsafe { ret_i32(raw_syscall(NUM_DEVICE_RESET, [0; 6])) }
+}
+
+/// `system_config_read`: read the settings document `which` as it stands —
+/// the administrator's layer, else the image's default — into `out`
+/// (`SyscallNumber::SYSTEM_CONFIG_READ`). Returns the number of bytes
+/// written, `0` where neither exists, or a `TAIRIX_E_*` code reinterpreted
+/// into the result; the network document is `TAIRIX_E_PERMISSION_DENIED`,
+/// and an `out` shorter than the document fails closed with
+/// `TAIRIX_E_BUFFER_TOO_SMALL`.
+#[must_use]
+#[export_name = "tairix_sys_system_config_read"]
+pub extern "C" fn sys_system_config_read(which: u32, out: *mut c_void, out_len: usize) -> u64 {
+    // SAFETY: see `sys_ipc_send`; the kernel validates `(out, out_len)`.
+    unsafe {
+        raw_syscall(
+            NUM_SYSTEM_CONFIG_READ,
+            [u64::from(which), ptr_arg(out), out_len as u64, 0, 0, 0],
+        )
+    }
+}
+
+/// `ntlm_capture`: offer `hash` (16 bytes), the NT hash of the password just
+/// verified for `uid` against the password record whose SHA-256 digest is
+/// `digest` (32 bytes) (`SyscallNumber::NTLM_CAPTURE`). Returns `1` where the
+/// kernel kept it — only for an active account whose SMB sign-in waits and
+/// whose record is still that one — `0` where it did not, or a `TAIRIX_E_*`
+/// code reinterpreted into the result. Gated on `TAIRIX_CAP_USERS_READ`.
+#[must_use]
+#[export_name = "tairix_sys_ntlm_capture"]
+pub extern "C" fn sys_ntlm_capture(uid: u32, digest: *mut c_void, hash: *mut c_void) -> u64 {
+    // SAFETY: see `sys_ipc_send`; the kernel validates both fixed-length
+    // operands against the caller's address space.
+    unsafe {
+        raw_syscall(
+            NUM_NTLM_CAPTURE,
+            [u64::from(uid), ptr_arg(digest), ptr_arg(hash), 0, 0, 0],
+        )
+    }
+}
+
+/// `ntlm_verify`: verify the NTLMv2 sign-in `(request, request_len)`
+/// describes, writing the account it proved and the session's key into
+/// `(out, out_len)` (`SyscallNumber::NTLM_VERIFY`). Returns the answer's byte
+/// count, or a `TAIRIX_E_*` code reinterpreted into the result:
+/// `TAIRIX_E_BUSY` while the account cools down after wrong proofs,
+/// `TAIRIX_E_PERMISSION_DENIED` for every other refusal. Gated on
+/// `TAIRIX_CAP_SMB_SERVE`; the caller erases the session key once used.
+#[must_use]
+#[export_name = "tairix_sys_ntlm_verify"]
+pub extern "C" fn sys_ntlm_verify(
+    request: *mut c_void,
+    request_len: usize,
+    out: *mut c_void,
+    out_len: usize,
+) -> u64 {
+    // SAFETY: see `sys_ipc_send`; the kernel validates both `(ptr, len)`
+    // pairs against the caller's address space before touching them.
+    unsafe {
+        raw_syscall(
+            NUM_NTLM_VERIFY,
+            [
+                ptr_arg(request),
+                request_len as u64,
+                ptr_arg(out),
+                out_len as u64,
+                0,
+                0,
+            ],
+        )
+    }
+}
+
+/// `fs_lease`: take, raise, lower or release the lease of the open file
+/// description behind `fd` to `level`, a `TAIRIX_LEASE_*` combination, or
+/// acknowledge a break of it (`SyscallNumber::FS_LEASE`, `plans/LEASES.md`).
+/// Returns a `TAIRIX_E_*` code: `TAIRIX_E_PERMISSION_DENIED` for a file the
+/// caller's account does not own, `TAIRIX_E_BUSY` while another open or a
+/// pending break stands in the way.
+#[must_use]
+#[export_name = "tairix_sys_fs_lease"]
+pub extern "C" fn sys_fs_lease(fd: u32, level: u32) -> i32 {
+    // SAFETY: see `sys_yield`. No user pointer is dereferenced; the kernel
+    // validates the level and resolves `fd` against the caller's own table.
+    unsafe {
+        ret_i32(raw_syscall(
+            NUM_FS_LEASE,
+            [u64::from(fd), u64::from(level), 0, 0, 0, 0],
+        ))
+    }
+}
+
+/// `fs_lease_query`: write where the lease of the description behind `fd`
+/// stands — the level held and the level a pending break asks for — into
+/// `out` (`SyscallNumber::FS_LEASE_QUERY`). Returns the bytes written, or a
+/// `TAIRIX_E_*` code reinterpreted into the result.
+#[must_use]
+#[export_name = "tairix_sys_fs_lease_query"]
+pub extern "C" fn sys_fs_lease_query(fd: u32, out: *mut c_void, out_cap: usize) -> u64 {
+    // SAFETY: see `sys_ipc_send`; the kernel validates `(out, out_cap)`
+    // against the caller's address space before writing the status.
+    unsafe {
+        raw_syscall(
+            NUM_FS_LEASE_QUERY,
+            [u64::from(fd), ptr_arg(out), out_cap as u64, 0, 0, 0],
+        )
+    }
+}
+
+/// `fs_lease_breaks`: write the caller's descriptors whose lease has a break
+/// pending into `out`, as many records as it holds
+/// (`SyscallNumber::FS_LEASE_BREAKS`). Returns the records written, or a
+/// `TAIRIX_E_*` code reinterpreted into the result.
+#[must_use]
+#[export_name = "tairix_sys_fs_lease_breaks"]
+pub extern "C" fn sys_fs_lease_breaks(out: *mut c_void, out_cap: usize) -> u64 {
+    // SAFETY: see `sys_ipc_send`; the kernel validates `(out, out_cap)`
+    // against the caller's address space before writing the records.
+    unsafe {
+        raw_syscall(
+            NUM_FS_LEASE_BREAKS,
+            [ptr_arg(out), out_cap as u64, 0, 0, 0, 0],
+        )
+    }
 }
 
 /// `call_destroy`: take down a call endpoint the caller bound
@@ -4682,6 +4817,12 @@ mod tests {
         (NUM_DMA_CONTEXT_SELECT, "dma_context_select", 1),
         (NUM_DMA_CONTEXT_END, "dma_context_end", 1),
         (NUM_DEVICE_RESET, "device_reset", 0),
+        (NUM_SYSTEM_CONFIG_READ, "system_config_read", 3),
+        (NUM_NTLM_CAPTURE, "ntlm_capture", 3),
+        (NUM_NTLM_VERIFY, "ntlm_verify", 4),
+        (NUM_FS_LEASE, "fs_lease", 2),
+        (NUM_FS_LEASE_QUERY, "fs_lease_query", 3),
+        (NUM_FS_LEASE_BREAKS, "fs_lease_breaks", 2),
         (NUM_CALL_PEER_PORT, "call_peer_port", 3),
         (NUM_WAITSET_CLOSE, "waitset_close", 1),
         (NUM_PORT_RESOLVE, "port_resolve", 2),
@@ -6275,6 +6416,64 @@ mod tests {
         });
         assert_eq!(number, NUM_FS_VOLUME_STATS);
         assert_eq!(args, [0x104, ptr as usize as u64, 48, 0, 0, 0]);
+    }
+
+    #[test]
+    fn system_config_read_marshals_the_document_pointer_and_len() {
+        let mut buffer = [0u8; 64];
+        let ptr = buffer.as_mut_ptr().cast::<c_void>();
+        let (number, args) = capture(17, || {
+            assert_eq!(sys_system_config_read(2, ptr, 64), 17);
+        });
+        assert_eq!(number, NUM_SYSTEM_CONFIG_READ);
+        assert_eq!(args, [2, ptr as usize as u64, 64, 0, 0, 0]);
+    }
+
+    #[test]
+    fn ntlm_capture_and_verify_marshal_their_operands() {
+        let mut digest = [0u8; 32];
+        let mut hash = [0u8; 16];
+        let (digest_ptr, hash_ptr) = (
+            digest.as_mut_ptr().cast::<c_void>(),
+            hash.as_mut_ptr().cast::<c_void>(),
+        );
+        let (number, args) = capture(1, || {
+            assert_eq!(sys_ntlm_capture(1001, digest_ptr, hash_ptr), 1);
+        });
+        assert_eq!(number, NUM_NTLM_CAPTURE);
+        assert_eq!(
+            args,
+            [
+                1001,
+                digest_ptr as usize as u64,
+                hash_ptr as usize as u64,
+                0,
+                0,
+                0
+            ]
+        );
+
+        let mut request = [0u8; 96];
+        let mut out = [0u8; 64];
+        let (request_ptr, out_ptr) = (
+            request.as_mut_ptr().cast::<c_void>(),
+            out.as_mut_ptr().cast::<c_void>(),
+        );
+        let (number, args) = capture(44, || {
+            assert_eq!(sys_ntlm_verify(request_ptr, 96, out_ptr, 64), 44);
+        });
+        assert_eq!(number, NUM_NTLM_VERIFY);
+        assert_eq!(
+            args,
+            [
+                request_ptr as usize as u64,
+                96,
+                out_ptr as usize as u64,
+                64,
+                0,
+                0
+            ]
+        );
     }
 
     #[test]

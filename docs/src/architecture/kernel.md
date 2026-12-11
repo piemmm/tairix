@@ -244,12 +244,17 @@ compiled in only under the `watchdog-diagnostics` feature:
 | 4044 | Error | `GROUPS_DB_REJECTED`        | audit  |
 | 4045 | Info  | `USER_ADMIN_APPLIED`        | audit  |
 | 4046 | Warn  | `USER_ADMIN_REJECTED`       | audit  |
+| 4047 | Info  | `NTLM_STORE_LOADED`         | audit  |
+| 4048 | Error | `NTLM_STORE_REJECTED`       | audit  |
+| 4049 | Info  | `NTLM_CAPTURED`             | audit  |
 | 4050 | Info  | `INPUT_DELIVERED`           | audit  |
 | 4051 | Info  | `SEAT_SWITCHED`             | audit  |
 | 4052 | Warn  | `SEAT_LEASE_REVOKED`        | audit  |
 | 4053 | Info  | `SEAT_CREATED`              | audit  |
 | 4054 | Warn  | `SEAT_DESTROYED`            | audit  |
 | 4055 | Warn  | `SEAT_LEASE_RECLAIMED`      | audit  |
+| 4056 | Info  | `NTLM_SIGN_IN_VERIFIED`     | audit  |
+| 4057 | Warn  | `NTLM_SIGN_IN_REFUSED`      | audit  |
 | 4060 | Info  | `ENTROPY_RESERVE_SEEDED`    | audit  |
 | 4061 | Info  | `ENTROPY_RESERVE_UNSEEDED`  | audit  |
 | 4062 | Info  | `BOOT_ID_MINTED`            | audit  |
@@ -315,6 +320,8 @@ compiled in only under the `watchdog-diagnostics` feature:
 | 4313 | Warn  | `VIEW_UNBIND_REFUSED`       | audit  |
 | 4314 | Warn  | `DEVICE_OPERATION_FAILED`   | audit  |
 | 4315 | Warn  | `DEVICE_WINDOW_OVER_MEMORY` | audit  |
+| 4316 | Info  | `LEASE_TAKEN`               | audit  |
+| 4317 | Warn  | `LEASE_BREAK_FORCED`        | audit  |
 
 `SECONDARY_CPU_START_FAILED` is at Warn for a CPU that did not come up — a
 start the port refused (`cpu`, `cause`, and `status`, the port's raw
@@ -899,7 +906,11 @@ database is published into the set-once `LateUsersDb` cell through the shared
 authenticate. Account administration is then built over the same databases
 (`plans/CAPABILITY_USE.md` CU4); a heap that cannot hold its backing leaves
 `users_admin` failing closed (`4271` `ROOT_UNLOCK_ADMIN_UNAVAILABLE`) and login
-unaffected. A wrong passphrase
+unaffected. The NT-hash store is read beside the databases and never fails
+the unlock: a store refused there is rewritten empty before the engine is
+published, and one that cannot be rewritten is said (`4272`
+`ROOT_UNLOCK_NTLM_UNSETTLED`), SMB sign-in staying off until the next account
+change writes it. A wrong passphrase
 (`Mount(PermissionDenied)`) is audited (`4137` `ROOT_UNLOCK_RETRY`, no
 oracle), rate-limited by a minimum three-second timed park
 (`tairix_kernel::unlock_service::park_for_ns`, never a busy-wait) so a

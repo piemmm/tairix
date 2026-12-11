@@ -17,8 +17,10 @@ pub mod dir;
 pub mod info;
 pub mod io;
 pub mod lease;
+pub mod lock;
 pub mod name;
 pub mod notify;
+pub mod pattern;
 
 /// A file id: the persistent and volatile halves a `CREATE` returns
 /// (MS-SMB2 §2.2.14.1).

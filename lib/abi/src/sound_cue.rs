@@ -26,9 +26,9 @@ use crate::system_account::{DEVMGR_UID, LOGIN_UID, SOUNDD_UID};
 use crate::Errno;
 
 /// Reserved well-known call-endpoint id of the cue authority (`"SD"`).
-/// Binding it requires `CAP_IPC_BIND_PRIVILEGED`
-/// ([`crate::ipc::is_reserved_endpoint`]): a squatter holding it would decide
-/// which sounds every program makes.
+/// Only the cue authority's account binds it, holding
+/// `CAP_IPC_BIND_PRIVILEGED` ([`crate::ipc::reserved_owner`]): a squatter
+/// holding it would decide which sounds every program makes.
 pub const SOUND_CUE_ENDPOINT: u64 = 0x5344_1001;
 
 /// Whether a request's kernel-attested `origin` is the cue authority: the

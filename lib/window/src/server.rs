@@ -52,23 +52,23 @@ use tairix_abi::window_ipc::{
     WINDOW_AUTHORISED_OUTPUT_REPLY_MAX, WINDOW_SCREENSAVER_REPLY_MAX,
 };
 use tairix_abi::window_ipc::{
-    encode_clipboard_reply, encode_connect_reply, encode_cursor_sets_reply, encode_drag_spot_reply,
+    encode_clipboard_reply, encode_connect_reply, encode_cursor_sets_reply,
     encode_drop_target_reply, encode_hand_over_reply, encode_handle_reply, encode_menu_text_reply,
     encode_notify_sources_reply, encode_offered_file_reply, encode_offered_items_reply,
-    encode_open_target_reply, encode_picked_file_reply, encode_picked_name_reply,
-    encode_terrain_reply, encode_wallpapers_reply, AlertOutcome, AlertSpec, AppBar, AppMenu,
-    ApplicationName, ClipboardHeld, ClipboardKind, CursorShape, DialogModality, DocumentName,
-    DragAt, DragItems, DropOperation, DropSite, DropTarget, HandOverOutcome, HandOverTarget,
-    LayerDepth, ObjectIds, OfferDrop, OfferedItem, OpenTarget, PickPurpose, PreviewSubject,
-    TerrainPlate, WallpaperEntry, WindowEvent, WindowRegion, WindowRequest, WindowTitle,
-    ALERT_MAX_OPEN, APP_MENU_ENTRY_MAX, DESKTOP_LAYER_MAX_PER_CLIENT, DESKTOP_LAYER_MAX_PER_SEAT,
-    DESKTOP_LAYER_MAX_PLATES, OBJECT_RANGES_MAX, WINDOW_CLIPBOARD_REPLY_LEN,
-    WINDOW_CONNECT_REPLY_LEN, WINDOW_CURSOR_SETS_REPLY_MAX, WINDOW_DRAG_SPOT_REPLY_MAX,
+    encode_open_target_reply, encode_path_reply, encode_picked_file_reply,
+    encode_picked_name_reply, encode_terrain_reply, encode_wallpapers_reply, AlertOutcome,
+    AlertSpec, AppBar, AppMenu, ApplicationName, ClipboardHeld, ClipboardKind, CursorShape,
+    DialogModality, DocumentName, DragAt, DragItems, DropOperation, DropSite, DropTarget,
+    HandOverOutcome, HandOverTarget, LayerDepth, ObjectIds, OfferDrop, OfferedItem, OpenTarget,
+    PickPurpose, PreviewSubject, TerrainPlate, WallpaperEntry, WindowEvent, WindowRegion,
+    WindowRequest, WindowTitle, ALERT_MAX_OPEN, APP_MENU_ENTRY_MAX, DESKTOP_LAYER_MAX_PER_CLIENT,
+    DESKTOP_LAYER_MAX_PER_SEAT, DESKTOP_LAYER_MAX_PLATES, OBJECT_RANGES_MAX,
+    WINDOW_CLIPBOARD_REPLY_LEN, WINDOW_CONNECT_REPLY_LEN, WINDOW_CURSOR_SETS_REPLY_MAX,
     WINDOW_DROP_TARGET_REPLY_MAX, WINDOW_FOLDER_PICK_MAX, WINDOW_HANDLE_REPLY_LEN,
     WINDOW_HAND_OVER_REPLY_LEN, WINDOW_MAX_OPEN_TARGETS, WINDOW_MENU_TEXT_REPLY_MAX,
     WINDOW_NOTIFY_SOURCES_REPLY_MAX, WINDOW_OFFERED_FILE_REPLY_MAX, WINDOW_OFFERED_ITEMS_REPLY_MAX,
-    WINDOW_OPEN_TARGET_REPLY_MAX, WINDOW_PICKED_FILE_REPLY_MAX, WINDOW_PICKED_NAME_REPLY_MAX,
-    WINDOW_TERRAIN_REPLY_MAX, WINDOW_WALLPAPERS_REPLY_MAX,
+    WINDOW_OPEN_TARGET_REPLY_MAX, WINDOW_PATH_REPLY_MAX, WINDOW_PICKED_FILE_REPLY_MAX,
+    WINDOW_PICKED_NAME_REPLY_MAX, WINDOW_TERRAIN_REPLY_MAX, WINDOW_WALLPAPERS_REPLY_MAX,
 };
 use tairix_abi::window_ipc::{
     encode_riscos_applications_reply, encode_riscos_seen_reply, KeyboardMode, LandingStep,
@@ -133,7 +133,7 @@ pub const WINDOW_REPLY_MAX: usize = {
                                         wider(
                                             WINDOW_DROP_TARGET_REPLY_MAX,
                                             wider(
-                                                WINDOW_DRAG_SPOT_REPLY_MAX,
+                                                WINDOW_PATH_REPLY_MAX,
                                                 wider(
                                                     WINDOW_OFFERED_ITEMS_REPLY_MAX,
                                                     WINDOW_OFFERED_FILE_REPLY_MAX,
@@ -2503,7 +2503,7 @@ struct WindowRecord<R> {
     /// the region it lies in.
     kept: Option<u32>,
     /// A `PickFile` was accepted for this purpose and its conclusion
-    /// (`FilePicked`, `FolderPicked` or `PickCancelled`) has not been
+    /// (`FilePicked`, `FolderPicked`, `PathPicked` or `PickCancelled`) has not been
     /// delivered yet. At most one pick is pending per window; the engine sets
     /// it on acceptance and
     /// clears it when the conclusion is delivered, so the protocol's
@@ -2512,6 +2512,9 @@ struct WindowRecord<R> {
     /// The name of the file the last pick chose, until the owner takes it
     /// or asks for another pick.
     picked_name: Option<DocumentName>,
+    /// The path the last folder-path pick chose, until the owner takes it or
+    /// asks for another pick.
+    picked_path: Option<String>,
     /// The files the last folder pick delegated that the owner has not
     /// taken. Never dropped untaken: a delegation cannot be withdrawn, so a
     /// further pick waits until they are taken.
@@ -2589,6 +2592,7 @@ impl<R> WindowRecord<R> {
             kept: None,
             pick_pending: None,
             picked_name: None,
+            picked_path: None,
             picked_files: VecDeque::new(),
             drag_pending: false,
             drag_count: 0,
@@ -3288,6 +3292,7 @@ impl<M: ShmMapper> WindowServer<M> {
             WindowRequest::PickFile { .. }
             | WindowRequest::TakePickedName { .. }
             | WindowRequest::TakePickedFile { .. }
+            | WindowRequest::TakePickedPath { .. }
             | WindowRequest::BeginDrag { .. }
             | WindowRequest::TakeDropTarget { .. }
             | WindowRequest::DragVerdict { .. }
@@ -3400,6 +3405,35 @@ impl<M: ShmMapper> WindowServer<M> {
     /// Act on a request that moves a file between an application and the
     /// user — a trusted pick or a drag — each honoured only for a window the
     /// caller owns.
+    /// Hand the owner what its window's last pick concluded with, each
+    /// one-shot: the name chosen, the next file delegated, or the path of the
+    /// folder named.
+    fn take_picked(
+        &mut self,
+        caller: ProcId,
+        request: &WindowRequest,
+        reply: &mut [u8; WINDOW_REPLY_MAX],
+    ) -> usize {
+        match *request {
+            WindowRequest::TakePickedName { window_id } => {
+                let taken = owned_window_mut(&mut self.windows, caller, window_id)
+                    .and_then(|record| record.picked_name.take().ok_or(Errno::NotFound));
+                picked_name_reply(reply, taken.as_ref().map_err(|&err| err))
+            }
+            WindowRequest::TakePickedFile { window_id } => {
+                let taken = owned_window_mut(&mut self.windows, caller, window_id)
+                    .and_then(|record| record.picked_files.pop_front().ok_or(Errno::NotFound));
+                picked_file_reply(reply, taken.as_ref().map_err(|&err| err))
+            }
+            WindowRequest::TakePickedPath { window_id } => {
+                let taken = owned_window_mut(&mut self.windows, caller, window_id)
+                    .and_then(|record| record.picked_path.take().ok_or(Errno::NotFound));
+                path_reply(reply, taken.as_deref().map_err(|&err| err))
+            }
+            _ => status(reply, Err(Errno::NotSupported)),
+        }
+    }
+
     fn dispatch_transfer(
         &mut self,
         host: &mut dyn WindowHost,
@@ -3412,16 +3446,9 @@ impl<M: ShmMapper> WindowServer<M> {
                 window_id,
                 ref purpose,
             } => status(reply, self.pick_file(host, caller, window_id, purpose)),
-            WindowRequest::TakePickedName { window_id } => {
-                let taken = owned_window_mut(&mut self.windows, caller, window_id)
-                    .and_then(|record| record.picked_name.take().ok_or(Errno::NotFound));
-                picked_name_reply(reply, taken.as_ref().map_err(|&err| err))
-            }
-            WindowRequest::TakePickedFile { window_id } => {
-                let taken = owned_window_mut(&mut self.windows, caller, window_id)
-                    .and_then(|record| record.picked_files.pop_front().ok_or(Errno::NotFound));
-                picked_file_reply(reply, taken.as_ref().map_err(|&err| err))
-            }
+            WindowRequest::TakePickedName { .. }
+            | WindowRequest::TakePickedFile { .. }
+            | WindowRequest::TakePickedPath { .. } => self.take_picked(caller, request, reply),
             WindowRequest::BeginDrag {
                 window_id,
                 ref items,
@@ -3495,7 +3522,7 @@ impl<M: ShmMapper> WindowServer<M> {
                             _ => Err(Errno::NotFound),
                         }
                     });
-                drag_spot_reply(reply, read)
+                path_reply(reply, read)
             }
             WindowRequest::DropLanding {
                 window_id,
@@ -3833,6 +3860,7 @@ impl<M: ShmMapper> WindowServer<M> {
             WindowRequest::TakePickedFile { .. } => {
                 picked_file_reply(reply, Err(Errno::NotSupported))
             }
+            WindowRequest::TakePickedPath { .. } => path_reply(reply, Err(Errno::NotSupported)),
 
             // ...and a hand-over, likewise.
             WindowRequest::HandOverLaunch { .. } => {
@@ -4664,6 +4692,7 @@ impl<M: ShmMapper> WindowServer<M> {
         let record = owned_window_mut(&mut self.windows, caller, window_id)?;
         record.pick_pending = Some(*purpose);
         record.picked_name = None;
+        record.picked_path = None;
         Ok(())
     }
 
@@ -5936,7 +5965,7 @@ impl<M: ShmMapper> WindowServer<M> {
     ///
     /// * [`Errno::NotFound`] — no such window.
     /// * [`Errno::OutOfRange`] — no pick is pending on it, a zero handle, or
-    ///   one file for a pick that asked for a folder's files.
+    ///   one file for a pick that asked for a folder's files or path.
     /// * Any [`Errno`] the sink surfaces; the pick is still owed.
     pub fn conclude_pick(
         &mut self,
@@ -5947,7 +5976,7 @@ impl<M: ShmMapper> WindowServer<M> {
         let record = self.windows.get_mut(&window_id).ok_or(Errno::NotFound)?;
         let owed = match record.pick_pending {
             None => false,
-            Some(PickPurpose::Folder) => chosen.is_none(),
+            Some(PickPurpose::Folder | PickPurpose::FolderPath) => chosen.is_none(),
             Some(
                 PickPurpose::Open
                 | PickPurpose::Import
@@ -5976,6 +6005,41 @@ impl<M: ShmMapper> WindowServer<M> {
         sink.deliver(record.event_endpoint, &event)?;
         record.pick_pending = None;
         record.picked_name = chosen.map(|file| *file.name);
+        Ok(())
+    }
+
+    /// Conclude window `window_id`'s pending folder-path pick with the
+    /// absolute `path` of the folder the user chose.
+    ///
+    /// Delivers `PathPicked` and, once the sink accepted it, holds the path for
+    /// the owner's `TakePickedPath`. Nothing is delegated.
+    ///
+    /// # Errors
+    ///
+    /// * [`Errno::NotFound`] — no such window.
+    /// * [`Errno::OutOfRange`] — no folder-path pick is pending on it, or a
+    ///   path that is not absolute.
+    /// * [`Errno::LengthOutOfRange`] — a path past [`tairix_abi::FS_PATH_MAX`].
+    /// * Any [`Errno`] the sink surfaces; the pick is still owed.
+    pub fn conclude_path_pick(
+        &mut self,
+        sink: &mut dyn EventSink,
+        window_id: u64,
+        path: &str,
+    ) -> Result<(), Errno> {
+        let record = self.windows.get_mut(&window_id).ok_or(Errno::NotFound)?;
+        if record.pick_pending != Some(PickPurpose::FolderPath) || !path.starts_with('/') {
+            return Err(Errno::OutOfRange);
+        }
+        if path.len() > tairix_abi::FS_PATH_MAX {
+            return Err(Errno::LengthOutOfRange);
+        }
+        sink.deliver(
+            record.event_endpoint,
+            &WindowEvent::PathPicked { window_id },
+        )?;
+        record.pick_pending = None;
+        record.picked_path = Some(String::from(path));
         Ok(())
     }
 
@@ -6622,11 +6686,11 @@ fn menu_text_reply(
     len
 }
 
-/// Write a `QueryDragSpot` outcome into `reply` in place, answering its
-/// length.
-fn drag_spot_reply(reply: &mut [u8; WINDOW_REPLY_MAX], result: Result<&str, Errno>) -> usize {
-    match reply.first_chunk_mut::<WINDOW_DRAG_SPOT_REPLY_MAX>() {
-        Some(frame) => encode_drag_spot_reply(frame, result),
+/// Write a path reply — a `QueryDragSpot` or `TakePickedPath` outcome — into
+/// `reply` in place, answering its length.
+fn path_reply(reply: &mut [u8; WINDOW_REPLY_MAX], result: Result<&str, Errno>) -> usize {
+    match reply.first_chunk_mut::<WINDOW_PATH_REPLY_MAX>() {
+        Some(frame) => encode_path_reply(frame, result),
         None => status(reply, Err(Errno::BufferTooSmall)),
     }
 }

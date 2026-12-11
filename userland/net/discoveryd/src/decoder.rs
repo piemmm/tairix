@@ -19,6 +19,10 @@
 //! read as its question's form (a browse `PTR` naming an instance of another
 //! type) is not an answer to it.
 //!
+//! What the front publishes is announced per link as well ([`crate::announce`]):
+//! this computer's host record and each service instance, published by the
+//! engine of each link the front names, which reports back where each stands.
+//!
 //! Each link also runs a WS-Discovery engine, browsing only while the front
 //! asks the computers question. It names a computer by asking the front to
 //! fetch its metadata — the front builds and sends the request, so this
@@ -45,10 +49,15 @@ use tairix_rng::{FastRng, RandU64};
 use tairix_sandbox::session::{FrameOut, SessionService, SessionStep};
 use tairix_util::fallible;
 
+use crate::announce::{Announced, Told};
 use crate::wire::{
-    Budgets, Edge, FetchRequest, Form, FromDecoder, FromWsd, ToDecoder, ToWsd, GROUP_BURST,
-    GROUP_RATE, GROUP_RESERVE, MAX_FROM_DECODER, WSD_BURST, WSD_RATE,
+    Budgets, Edge, FetchRequest, Form, FromDecoder, FromWsd, Reported, ToDecoder, ToWsd,
+    GROUP_BURST, GROUP_RATE, GROUP_RESERVE, MAX_FROM_DECODER, WSD_BURST, WSD_RATE,
 };
+
+/// Rounds one transmit pass gives a link: an edge an engine reports can call
+/// for a record due at once, which the next round sends.
+const SETTLE_ROUNDS: usize = 4;
 
 /// The service a decoder worker serves over its pipes.
 #[derive(Default)]
@@ -64,6 +73,9 @@ pub struct Decoder {
     reported: Option<u64>,
     /// The latest instant seen, so time never runs backwards.
     now: u64,
+    /// The front asked for everything to be withdrawn, and whether it has
+    /// been told the last goodbye has gone.
+    retiring: Option<bool>,
 }
 
 /// What the front's configuration keyed, and the buffers it paid for.
@@ -93,6 +105,8 @@ struct Link {
     wsd: WsdEngine,
     /// The interface's WS-Discovery budget, charged as the front charges it.
     wsd_group: TokenBucket,
+    /// What this computer announces on it.
+    announced: Announced,
 }
 
 impl Link {
@@ -176,6 +190,7 @@ impl SessionService for Decoder {
         let answering = matches!(frame, ToDecoder::Tick { .. });
         let alive = self.apply(&mut configured, frame, out)
             && self.transmit(&mut configured, out)
+            && self.retired(&mut configured.frame, out)
             && self.report(&mut configured.frame, out, answering);
         self.configured = Some(configured);
         if alive {
@@ -264,7 +279,110 @@ impl Decoder {
                 self.replay(&mut configured.frame, question, token, out)
             }
             ToDecoder::Wsd(frame) => self.on_wsd(configured, frame, out),
+            frame @ (ToDecoder::Host { .. }
+            | ToDecoder::Publish { .. }
+            | ToDecoder::Withdraw { .. }
+            | ToDecoder::Retire { .. }) => self.announce(configured, frame, out),
         }
+    }
+
+    /// Carry out one frame about what this computer announces, reporting
+    /// whether the session goes on.
+    fn announce(
+        &mut self,
+        configured: &mut Configured,
+        frame: ToDecoder<'_>,
+        out: &mut dyn FrameOut,
+    ) -> bool {
+        match frame {
+            ToDecoder::Host {
+                now,
+                interface,
+                claim,
+                label,
+                addresses,
+            } => {
+                self.now = self.now.max(now);
+                let now = Duration64::from_nanos(self.now);
+                let Some(link) = self.links.iter_mut().find(|link| link.name == interface) else {
+                    return false;
+                };
+                let Configured { rng, frame, .. } = configured;
+                let mut alive = true;
+                let set = link.announced.set_host(
+                    &mut link.engine,
+                    now,
+                    claim,
+                    label,
+                    addresses,
+                    &mut || draw(rng),
+                    &mut |told| alive &= tell(frame, out, interface, &told),
+                );
+                set.is_ok() && alive
+            }
+            ToDecoder::Publish {
+                now,
+                interface,
+                publication,
+                claim,
+                port,
+                service,
+                instance,
+                txt,
+            } => {
+                self.now = self.now.max(now);
+                let now = Duration64::from_nanos(self.now);
+                let Some(link) = self.links.iter_mut().find(|link| link.name == interface) else {
+                    return false;
+                };
+                let rng = &mut configured.rng;
+                link.announced
+                    .publish(
+                        &mut link.engine,
+                        now,
+                        (publication, claim),
+                        service,
+                        instance,
+                        port,
+                        txt,
+                        &mut || draw(rng),
+                    )
+                    .is_ok()
+            }
+            ToDecoder::Withdraw {
+                now,
+                interface,
+                publication,
+            } => {
+                self.now = self.now.max(now);
+                let now = Duration64::from_nanos(self.now);
+                // A link gone down took its publications with it.
+                if let Some(link) = self.links.iter_mut().find(|link| link.name == interface) {
+                    link.announced.withdraw(&mut link.engine, now, publication);
+                }
+                true
+            }
+            ToDecoder::Retire { now } => {
+                self.now = self.now.max(now);
+                let now = Duration64::from_nanos(self.now);
+                for link in &mut self.links {
+                    link.announced.retire(&mut link.engine, now);
+                }
+                self.retiring.get_or_insert(false);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Tell the front, once, that everything a retirement withdrew is gone.
+    fn retired(&mut self, frame: &mut [u8], out: &mut dyn FrameOut) -> bool {
+        if self.retiring != Some(false) || self.links.iter().any(|link| link.engine.is_publishing())
+        {
+            return true;
+        }
+        self.retiring = Some(true);
+        send(frame, out, &FromDecoder::Retired)
     }
 
     /// Hand one WS-Discovery frame to its interface's engine, relaying the
@@ -441,12 +559,16 @@ impl Decoder {
         if self.links.try_reserve(1).is_err() {
             return false;
         }
+        let Ok(announced) = Announced::new() else {
+            return false;
+        };
         self.links.push(Link {
             name: interface,
             engine: MdnsEngine::new(configured.cache),
             group: TokenBucket::with_level(GROUP_BURST, GROUP_RATE, budgets.group),
             wsd: WsdEngine::new(configured.cache),
             wsd_group: TokenBucket::with_level(WSD_BURST, WSD_RATE, budgets.wsd),
+            announced,
         });
         let link = self.links.len() - 1;
         (0..self.questions.len()).all(|slot| match self.questions[slot] {
@@ -543,43 +665,66 @@ impl Decoder {
     /// Run every engine's due work at the current instant — expire, refresh,
     /// and send each question that is due — while its interface's group
     /// budget, less the reserve, can pay for what that sends. Work it cannot
-    /// pay for stays due until the budget can.
+    /// pay for stays due until the budget can. What the engine's edges call
+    /// for is announced in the same pass.
     fn transmit(&mut self, configured: &mut Configured, out: &mut dyn FrameOut) -> bool {
         let now = Duration64::from_nanos(self.now);
-        let Configured { message, frame, .. } = configured;
+        let Configured {
+            rng,
+            message,
+            frame,
+            ..
+        } = configured;
         for link in &mut self.links {
             let Link {
                 name,
                 engine,
                 group,
+                announced,
                 ..
             } = link;
-            let mut alive = true;
-            while group.ready(now, GROUP_RESERVE) {
-                let Some(emit) = engine.poll(now, message, &mut |answer| {
-                    alive &= relay(frame, out, *name, &self.questions, answer);
-                }) else {
-                    break;
-                };
-                if emit.to == Destination::Group {
-                    group.allow(now);
+            for _ in 0..SETTLE_ROUNDS {
+                let mut alive = true;
+                while group.ready(now, GROUP_RESERVE) {
+                    let Some(emit) = engine.poll(now, message, &mut |answer| {
+                        alive &= relay(frame, out, *name, &self.questions, answer);
+                    }) else {
+                        break;
+                    };
+                    if emit.to == Destination::Group {
+                        group.allow(now);
+                    }
+                    alive &= send(
+                        frame,
+                        out,
+                        &FromDecoder::Transmit {
+                            interface: *name,
+                            at: self.now,
+                            to: emit.to,
+                            payload: &message[..emit.len],
+                        },
+                    );
+                    if !alive {
+                        return false;
+                    }
                 }
-                alive &= send(
-                    frame,
-                    out,
-                    &FromDecoder::Transmit {
-                        interface: *name,
-                        at: self.now,
-                        to: emit.to,
-                        payload: &message[..emit.len],
-                    },
-                );
                 if !alive {
                     return false;
                 }
-            }
-            if !alive {
-                return false;
+                let mut edges = 0usize;
+                while let Some(event) = engine.take_event() {
+                    edges += 1;
+                    let told =
+                        announced.on_event(engine, now, event, &mut || draw(rng), &mut |told| {
+                            alive &= tell(frame, out, *name, &told);
+                        });
+                    if told.is_err() || !alive {
+                        return false;
+                    }
+                }
+                if edges == 0 {
+                    break;
+                }
             }
         }
         self.transmit_wsd(configured, out)
@@ -650,6 +795,43 @@ impl Decoder {
         }
         true
     }
+}
+
+/// Tell the front one announcement edge on `interface`.
+fn tell(
+    frame: &mut [u8],
+    out: &mut dyn FrameOut,
+    interface: [u8; IF_NAME_LEN],
+    told: &Told,
+) -> bool {
+    let message = match told {
+        Told::Live {
+            publication,
+            claim,
+            label,
+        } => FromDecoder::Publication {
+            interface,
+            publication: *publication,
+            claim: *claim,
+            reported: Reported::Live { label },
+        },
+        Told::Conflicted { publication, claim } => FromDecoder::Publication {
+            interface,
+            publication: *publication,
+            claim: *claim,
+            reported: Reported::Conflicted,
+        },
+        Told::HostConflicted { claim } => FromDecoder::HostConflicted {
+            interface,
+            claim: *claim,
+        },
+        Told::HostNamed { claim, label } => FromDecoder::HostNamed {
+            interface,
+            claim: *claim,
+            label,
+        },
+    };
+    send(frame, out, &message)
 }
 
 /// Relay one WS-Discovery change as the computers question's answer.

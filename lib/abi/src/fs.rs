@@ -469,6 +469,11 @@ impl OpenFlags {
     /// therefore the `lstat` posture: it stats the link rather than its
     /// target.
     pub const NO_FOLLOW: Self = Self(1 << 7);
+    /// Do not wait for a lease another process holds on the file
+    /// (`plans/LEASES.md`): the open starts the break and fails
+    /// [`Errno::WouldBlock`], leaving nothing open, so the caller may ask
+    /// again once the holder has had its chance to lower it.
+    pub const NONBLOCK: Self = Self(1 << 8);
 
     /// The set of all defined flag bits.
     const DEFINED_BITS: u32 = Self::READ.0
@@ -478,7 +483,8 @@ impl OpenFlags {
         | Self::APPEND.0
         | Self::DIRECTORY.0
         | Self::EXCLUSIVE.0
-        | Self::NO_FOLLOW.0;
+        | Self::NO_FOLLOW.0
+        | Self::NONBLOCK.0;
 
     /// An empty flag set.
     #[must_use]
@@ -496,6 +502,12 @@ impl OpenFlags {
     #[must_use]
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
+    }
+
+    /// `self` without the bits of `other`.
+    #[must_use]
+    pub const fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
     }
 
     /// Build a flag set from raw bits, rejecting any reserved bit and any
@@ -653,9 +665,14 @@ impl UnlinkFlags {
     /// Remove the name only if it names that node with every field of the
     /// expectation unchanged.
     pub const EXPECT_UNCHANGED: Self = Self(1 << 2);
+    /// Do not wait for a lease another process holds on the node
+    /// (`plans/LEASES.md`): start its break and fail [`Errno::WouldBlock`],
+    /// removing nothing.
+    pub const NONBLOCK: Self = Self(1 << 3);
 
     /// The set of all defined flag bits.
-    const DEFINED_BITS: u32 = Self::DIRECTORY.0 | Self::EXPECT_NODE.0 | Self::EXPECT_UNCHANGED.0;
+    const DEFINED_BITS: u32 =
+        Self::DIRECTORY.0 | Self::EXPECT_NODE.0 | Self::EXPECT_UNCHANGED.0 | Self::NONBLOCK.0;
 
     /// An empty flag set: remove the named file or (empty) directory.
     #[must_use]
@@ -710,6 +727,12 @@ impl UnlinkFlags {
     #[must_use]
     pub const fn expects(self) -> bool {
         self.0 & (Self::EXPECT_NODE.0 | Self::EXPECT_UNCHANGED.0) != 0
+    }
+
+    /// Whether a lease in the way fails the removal rather than holds it.
+    #[must_use]
+    pub const fn is_nonblock(self) -> bool {
+        self.0 & Self::NONBLOCK.0 != 0
     }
 }
 
@@ -805,9 +828,13 @@ impl RenameFlags {
     /// Move the source only if it names the node the expectation names; the
     /// expectation's other fields must be zero.
     pub const EXPECT_NODE: Self = Self(1 << 1);
+    /// Do not wait for a lease another process holds on either node
+    /// (`plans/LEASES.md`): start its break and fail [`Errno::WouldBlock`],
+    /// moving nothing.
+    pub const NONBLOCK: Self = Self(1 << 2);
 
     /// The set of all defined flag bits.
-    const DEFINED_BITS: u32 = Self::NO_REPLACE.0 | Self::EXPECT_NODE.0;
+    const DEFINED_BITS: u32 = Self::NO_REPLACE.0 | Self::EXPECT_NODE.0 | Self::NONBLOCK.0;
 
     /// An empty flag set: POSIX `rename()`, replacing an existing destination.
     #[must_use]
@@ -850,6 +877,12 @@ impl RenameFlags {
     #[must_use]
     pub const fn expects(self) -> bool {
         self.0 & Self::EXPECT_NODE.0 != 0
+    }
+
+    /// Whether a lease in the way fails the move rather than holds it.
+    #[must_use]
+    pub const fn is_nonblock(self) -> bool {
+        self.0 & Self::NONBLOCK.0 != 0
     }
 }
 
@@ -2004,6 +2037,10 @@ impl DirWatchStatus {
 pub enum DirChange<'a> {
     /// The name exists: exactly the record `fs_readdir` reports for it now.
     Present(DirEntry<'a>),
+    /// The name exists and was brought into the directory — made, linked or
+    /// renamed there — since the watcher last drained: the record
+    /// `fs_readdir` reports for it now.
+    Arrived(DirEntry<'a>),
     /// The name no longer exists.
     Absent(&'a [u8]),
 }
@@ -2015,6 +2052,9 @@ impl<'a> DirChange<'a> {
     /// The tag byte of a [`DirChange::Absent`] record, followed by a
     /// little-endian `u16` name length and the name.
     pub const ABSENT: u8 = 1;
+    /// The tag byte of a [`DirChange::Arrived`] record, followed by one
+    /// [`DirEntry`].
+    pub const ARRIVED: u8 = 2;
     const ABSENT_HEADER_LEN: usize = 3;
 
     /// The longest record: a present entry with the longest name.
@@ -2034,8 +2074,17 @@ impl<'a> DirChange<'a> {
     #[must_use]
     pub const fn name(&self) -> &'a [u8] {
         match self {
-            Self::Present(entry) => entry.name,
+            Self::Present(entry) | Self::Arrived(entry) => entry.name,
             Self::Absent(name) => name,
+        }
+    }
+
+    /// What the name lists as now, or `None` once it is gone.
+    #[must_use]
+    pub const fn entry(&self) -> Option<DirEntry<'a>> {
+        match self {
+            Self::Present(entry) | Self::Arrived(entry) => Some(*entry),
+            Self::Absent(_) => None,
         }
     }
 
@@ -2048,10 +2097,14 @@ impl<'a> DirChange<'a> {
     /// record.
     pub fn encode_into(&self, out: &mut [u8]) -> Result<usize, Errno> {
         match self {
-            Self::Present(entry) => {
+            Self::Present(entry) | Self::Arrived(entry) => {
                 let (tag, rest) = out.split_first_mut().ok_or(Errno::BufferTooSmall)?;
                 let written = entry.encode_into(rest)?;
-                *tag = Self::PRESENT;
+                *tag = if matches!(self, Self::Arrived(_)) {
+                    Self::ARRIVED
+                } else {
+                    Self::PRESENT
+                };
                 Ok(1 + written)
             }
             Self::Absent(name) => {
@@ -2079,9 +2132,14 @@ impl<'a> DirChange<'a> {
     pub fn decode(bytes: &'a [u8]) -> Result<(Self, usize), Errno> {
         let (&tag, rest) = bytes.split_first().ok_or(Errno::BufferTooSmall)?;
         match tag {
-            Self::PRESENT => {
+            Self::PRESENT | Self::ARRIVED => {
                 let (entry, used) = DirEntry::decode(rest)?;
-                Ok((Self::Present(entry), 1 + used))
+                let change = if tag == Self::ARRIVED {
+                    Self::Arrived(entry)
+                } else {
+                    Self::Present(entry)
+                };
+                Ok((change, 1 + used))
             }
             Self::ABSENT => {
                 let header = bytes
@@ -2413,7 +2471,13 @@ mod tests {
 
     #[test]
     fn open_flags_reject_reserved_bits() {
-        assert_eq!(OpenFlags::from_bits(1 << 8), Err(Errno::OutOfRange));
+        assert_eq!(OpenFlags::from_bits(1 << 9), Err(Errno::OutOfRange));
+        assert_eq!(
+            OpenFlags::from_bits(OpenFlags::READ.union(OpenFlags::NONBLOCK).bits())
+                .map(OpenFlags::bits),
+            Ok(OpenFlags::READ.union(OpenFlags::NONBLOCK).bits()),
+            "a lease's break need not be waited for"
+        );
         assert_eq!(OpenFlags::from_bits(u32::MAX), Err(Errno::OutOfRange));
         assert_eq!(OpenFlags::from_bits(0).map(OpenFlags::bits), Ok(0));
     }
@@ -2440,8 +2504,10 @@ mod tests {
 
     #[test]
     fn unlink_flags_reject_reserved_bits_and_decode_directory() {
-        // Bits 0..=2 are defined; anything else fails closed.
-        assert_eq!(UnlinkFlags::from_bits(1 << 3), Err(Errno::OutOfRange));
+        // Bits 0..=3 are defined; anything else fails closed.
+        assert_eq!(UnlinkFlags::from_bits(1 << 4), Err(Errno::OutOfRange));
+        let at_once = UnlinkFlags::from_bits(UnlinkFlags::NONBLOCK.bits()).unwrap();
+        assert!(at_once.is_nonblock() && !at_once.is_directory_only());
         assert_eq!(UnlinkFlags::from_bits(u32::MAX), Err(Errno::OutOfRange));
         let plain = UnlinkFlags::from_bits(0).unwrap();
         assert!(!plain.is_directory_only());
@@ -2473,7 +2539,9 @@ mod tests {
 
     #[test]
     fn rename_flags_reject_reserved_bits_and_decode_no_replace() {
-        assert_eq!(RenameFlags::from_bits(1 << 2), Err(Errno::OutOfRange));
+        assert_eq!(RenameFlags::from_bits(1 << 3), Err(Errno::OutOfRange));
+        let at_once = RenameFlags::from_bits(RenameFlags::NONBLOCK.bits()).unwrap();
+        assert!(at_once.is_nonblock() && !at_once.refuses_replace());
         assert_eq!(RenameFlags::from_bits(u32::MAX), Err(Errno::OutOfRange));
         let plain = RenameFlags::from_bits(0).unwrap();
         assert!(!plain.refuses_replace());
@@ -3232,7 +3300,7 @@ mod tests {
             let len = change.encode_into(&mut buf[off..]).expect("fits");
             assert_eq!(
                 len,
-                DirChange::len_for(matches!(change, DirChange::Present(_)), change.name().len())
+                DirChange::len_for(change.entry().is_some(), change.name().len())
             );
             off += len;
         }
@@ -3245,6 +3313,7 @@ mod tests {
         let changes = [
             DirChange::Present(present(b"report.txt")),
             DirChange::Absent(b"old.log"),
+            DirChange::Arrived(present(b"new.txt")),
             DirChange::Present(present(&[b'n'; FS_NAME_MAX])),
         ];
         let bytes = batch(DirWatchStatus::Changes, true, &changes);
@@ -3252,6 +3321,18 @@ mod tests {
         assert_eq!(decoded.status, DirWatchStatus::Changes);
         assert!(decoded.more);
         assert!(decoded.changes().eq(changes.iter().copied()));
+        assert_eq!(
+            changes[2].entry().map(|entry| entry.name),
+            Some(&b"new.txt"[..])
+        );
+        assert_eq!(changes[1].entry(), None);
+        let mut unknown = batch(DirWatchStatus::Changes, false, &[changes[2]]);
+        unknown[DirChangeBatch::HEADER_LEN] = 3;
+        assert_eq!(
+            DirChangeBatch::decode(&unknown),
+            Err(Errno::OutOfRange),
+            "an unknown tag"
+        );
     }
 
     #[test]

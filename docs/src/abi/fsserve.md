@@ -169,10 +169,11 @@ mints the endpoint and the window as it does at `volume_serve`.
   stored through it; a node the server marks read-only loses its write bits. The volume appears at `/Storage/<name>`, `noexec`. The reply
   is a `NetworkAttachReply` (64 bytes, the outcome frame an image attach
   answers in too): the volume's identity and the name it took, or the errno
-  a name chosen (`OutOfRange` for one the policy keeps, checked before the
-  lanes are built; `AlreadyExists` for one in use) or a target was refused
-  with, nothing attached and the offer left to be attached again. Every name
-  the policy gives taken fails the call `AlreadyExists`.
+  a name (`OutOfRange` for one the policy keeps, checked before the lanes
+  are built; `AlreadyExists` for the one chosen, or every one the policy
+  gives, in use) or a target was refused with, nothing attached and the
+  offer left to be attached again. The call itself fails `AlreadyExists`
+  only for an offer attached already.
 - `fsserve_ctl` is the server's word on an offer it made: `Alive` while calls
   it is working on are outstanding — a network server touches no volume grant,
   so this is what keeps a slow call from being abandoned after
@@ -182,9 +183,11 @@ mints the endpoint and the window as it does at `volume_serve`.
   does not outlive it. It retires an offer nobody holds at once. One an attach
   holds is answered `Busy` and retired as that attach lets go, unless the
   attach took it; one attached, or lost — which is its owner's to detach — is
-  refused `Busy`. An offer is held for at most `OFFERS_PER_PROCESS` (eight)
-  attaches of one process; a further offer for it is refused
-  `LimitExceeded`. `Reconnecting`,
+  refused `Busy`. A server may have at most `OFFERS_PER_PROCESS` (eight)
+  offers waiting unattached for one process; a further one for it is refused
+  `LimitExceeded`. An offer is made only for a live process of the principal
+  it names — any other is refused `NotFound` — and every offer still waiting
+  for a process is retired when it ends, whatever its server does. `Reconnecting`,
   `Unreachable` and `Reconnected` are how the volume's connection stands
   (`netattach::Standing`), which the mount table shows as `Recovering`,
   `Unreachable` and `Available` — told before the attach too, and held

@@ -9,6 +9,7 @@
 use tairix_abi::imageattach::{ImageAttach, ImageAttachReply};
 use tairix_abi::netattach::{NetworkAttach, NetworkAttachReply, OfferId};
 use tairix_abi::netshare_ipc::Connect;
+use tairix_abi::sysinfo::VOLUME_ID_LEN;
 use tairix_abi::volume::VolumeReplayRequest;
 use tairix_abi::Errno;
 use tairix_netshare::{Error as ShareError, Mounted};
@@ -88,4 +89,12 @@ pub trait Mounter: Caller {
         offer: OfferId,
         attach: &NetworkAttach<'_>,
     ) -> Result<NetworkAttachReply, Errno>;
+
+    /// Take down the volume published as `volume_id`, which the caller
+    /// attached.
+    ///
+    /// # Errors
+    ///
+    /// The kernel's refusal: e.g. [`Errno::Busy`] while a file on it is open.
+    fn detach(&self, volume_id: [u8; VOLUME_ID_LEN]) -> Result<(), Errno>;
 }

@@ -14,7 +14,7 @@ design is `plans/ARCHIVES.md`.
 
 | Format | `mount -t` | Read | Written | RISC OS fields |
 |---|---|---|---|---|
-| zip | `zip` | stored, deflate, bzip2; ZIP64; UTF-8, code page 437 and Info-ZIP Unicode names; Unix modes and links; extended times | deflate or stored | the `SparkFS` field |
+| zip | `zip` | stored, deflate, bzip2, PKZIP 1's imploding; ZIP64; UTF-8, code page 437 and Info-ZIP Unicode names; Unix modes and links; extended times | deflate or stored | the `SparkFS` field |
 | tar | `tar` | v7, ustar, pax and GNU headers: long names and links, times to the nanosecond, owners, hard links | ustar, a pax record where a field needs one | `SCHILY.xattr.acorn.*` pax records |
 | tar in gzip or bzip2 | `tar.gz`, `tar.bz2` | multi-member gzip, concatenated bzip2 | compressed again whole | as tar |
 | one gzip or bzip2 stream | `gzip`, `bzip2` | the one file it holds | yes | none |
@@ -147,10 +147,12 @@ unless the nearest is asked. A member's clock stamps are held the same way, so
 what a stat reports is what the committed archive reads back.
 
 A member this driver cannot read — an encrypted zip member, one coded by a
-method it does not decode — is kept as it is through every commit, under its
-own record's method, flags, stamp and version needed, its name flagged UTF-8;
-a change that would rewrite its record (a rename, an attribute change) is
-refused with the member's own reason.
+method it does not decode, PKZIP 1's shrinking and reducing among them — is
+kept as it is through every commit, under its own record's method, flags,
+stamp and version needed, its name flagged UTF-8; a change that would
+rewrite its record (a rename, an attribute change) is refused with the
+member's own reason. An imploded member is read, and kept so while its bytes
+are unchanged.
 
 A change stands once it is made. A commit that fails stops the archive being
 written, and every flush after answers its reason. A member removed while

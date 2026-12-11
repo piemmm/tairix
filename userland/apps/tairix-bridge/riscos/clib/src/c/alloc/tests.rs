@@ -735,17 +735,13 @@ fn a_first_region_too_small_for_its_end_block_leaves_the_heap_unbegun() {
 }
 
 #[test]
-fn a_module_heap_whose_regions_go_round_is_kept_and_left_at_once() {
+fn a_heap_whose_regions_go_round_is_found_overwritten_at_once() {
     let mut client = Client::new();
     let statics = Statics::of_base(STATICS);
-    let region = {
+    {
         let mut os = client.session.kernel.os();
-        let region = os.rma_claim(64).expect("a region");
-        statics
-            .write(&mut os, kernel_at::MODULE, 1)
-            .expect("a module's");
-        assert!(start(&mut os, statics, region, 16).expect("laid"));
-        Block(region)
+        assert!(start(&mut os, statics, HEAP, 16).expect("laid"));
+        Block(HEAP)
             .mark(&mut os, 0u32.wrapping_sub(HEADER) | GAP)
             .expect("a gap back to itself");
         for (field, value) in [(at::HEAP_LOW, 0), (at::HEAP_HIGH, u32::MAX)] {
@@ -753,13 +749,126 @@ fn a_module_heap_whose_regions_go_round_is_kept_and_left_at_once() {
                 .write(&mut os, field, value)
                 .expect("steps for the whole address space");
         }
-        region
-    };
+    }
     // Stopped at its first slice of work: the walk must see it go round
     // before that.
     client.session.allow_words(Some(0));
     let mut os = client.session.kernel.os();
-    release(&mut os, statics).expect("left at once");
-    assert_eq!(statics.read(&mut os, at::HEAP_BASE).expect("read"), region);
-    os.rma_free(region).expect("still claimed");
+    let merged = Heap(statics).merge(&mut os);
+    assert!(matches!(merged, Err(Stop::Misuse(Misuse::Overwritten))));
+}
+
+/// Below the heap, between the test's scratch memory and its stack.
+const LOW: u32 = crate::c::testing::FREE + 0x4000;
+
+/// The kernel heap made to give from `top` to `limit` next.
+fn kernel_gives(client: &mut Client, top: u32, limit: u32) {
+    client.put(STATICS + kernel_at::HEAP, &top.to_le_bytes());
+    client.put(STATICS + kernel_at::HEAP_LIMIT, &limit.to_le_bytes());
+}
+
+/// Recorded on RISC OS 5.30: a region `_kernel_alloc` gives below the heap
+/// becomes its base, the block ending its last region its end still, its
+/// piece last in the chain and counted; and the next growth keeps a sixth of
+/// the whole span free. RISC OS leaves the region unlinked and then hands
+/// one block out twice; here a gap links it, and a merge walks it whole.
+#[test]
+fn a_region_given_below_the_heap_becomes_its_base() {
+    let mut client = client();
+    client.answer(malloc, &[1000]);
+    client.answer(malloc, &[1000]);
+    let (top, old_end) = (kernel_top(&mut client), end(&mut client));
+    let counted = free_count(&mut client);
+    kernel_gives(&mut client, LOW, LOW + 0x4000);
+    assert_eq!(client.answer(malloc, &[7000]), LOW + HEADER);
+    assert_eq!(heap_word(&mut client, at::HEAP_BASE), LOW);
+    assert_eq!(end(&mut client), old_end);
+    assert_eq!(kernel_top(&mut client), LOW + 0x2000, "2048 words");
+    let room = 0x2000 - HEADER - END_BLOCK;
+    assert_eq!(free_count(&mut client), counted + room.cast_signed() - 7008);
+    assert_eq!(
+        header(&mut client, LOW + 0x2000),
+        [GUARD, (HEAP - (LOW + 0x2000)) | GAP]
+    );
+    kernel_gives(&mut client, top, crate::c::testing::SLOT_END);
+    let counted = free_count(&mut client).cast_unsigned();
+    let wanted = reserve(old_end - LOW).saturating_sub(counted) + 12000 + HEADER + END_BLOCK;
+    assert_ne!(client.answer(malloc, &[12000]), 0);
+    assert_eq!(kernel_top(&mut client) - top, wanted.next_multiple_of(4));
+    let statics = Statics::of_base(STATICS);
+    let mut os = client.session.kernel.os();
+    assert!(Heap(statics).merge(&mut os).is_ok(), "walked whole");
+}
+
+/// `length` bytes at `start` handed to the heap as a region apart from its
+/// own: whether it took them.
+fn given_apart(client: &mut Client, start: u32, length: u32) -> bool {
+    let statics = Statics::of_base(STATICS);
+    let (end, counted) = (end(client), free_count(client).cast_unsigned());
+    let mut os = client.session.kernel.os();
+    matches!(
+        Heap(statics).apart(&mut os, end, start, length, counted),
+        Ok(true)
+    )
+}
+
+fn merges_whole(client: &mut Client) -> bool {
+    let statics = Statics::of_base(STATICS);
+    let mut os = client.session.kernel.os();
+    Heap(statics).merge(&mut os).is_ok()
+}
+
+#[test]
+fn a_region_given_within_a_gap_splits_it_and_memory_the_heap_holds_is_refused() {
+    let mut client = client();
+    let first_end = end(&mut client);
+    assert!(given_apart(&mut client, HEAP + 0x1_0000, 0x2000));
+    let last_end = end(&mut client);
+    let counted = free_count(&mut client);
+    assert!(given_apart(&mut client, HEAP + 0x4000, 0x2000));
+    assert_eq!(
+        header(&mut client, first_end + HEADER),
+        [GUARD, (HEAP + 0x4000 - (first_end + HEADER)) | GAP]
+    );
+    assert_eq!(
+        header(&mut client, HEAP + 0x6000),
+        [GUARD, 0xA000 | GAP],
+        "reaching the region past it"
+    );
+    assert_eq!(
+        (end(&mut client), heap_word(&mut client, at::HEAP_BASE)),
+        (last_end, HEAP)
+    );
+    assert_eq!(heap_word(&mut client, at::HEAP_LAST), HEAP + 0x4000);
+    let room = 0x2000 - HEADER - END_BLOCK;
+    assert_eq!(free_count(&mut client), counted + room.cast_signed());
+    assert!(merges_whole(&mut client));
+    let counted = free_count(&mut client);
+    for (start, held) in [
+        (HEAP + 0x5000, "a region it holds"),
+        (HEAP + 0x100, "its first region"),
+    ] {
+        assert!(!given_apart(&mut client, start, 0x2000), "{held}");
+    }
+    assert_eq!(free_count(&mut client), counted, "nothing changed");
+    assert!(merges_whole(&mut client));
+}
+
+#[test]
+fn a_region_given_below_a_settled_heap_reaches_its_first_region_s_start() {
+    let mut client = client();
+    client.answer(malloc, &[100]);
+    settle(&mut client);
+    assert_ne!(
+        heap_word(&mut client, at::HEAP_BASE),
+        HEAP,
+        "the base past the library's blocks"
+    );
+    assert!(given_apart(&mut client, LOW, 0x2000));
+    assert_eq!(
+        header(&mut client, LOW + 0x2000),
+        [GUARD, (HEAP - (LOW + 0x2000)) | GAP]
+    );
+    assert_eq!(heap_word(&mut client, at::HEAP_BASE), LOW);
+    assert!(merges_whole(&mut client));
 }

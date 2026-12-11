@@ -257,6 +257,7 @@ fn copy_rows(
             advanced(sprite.address(sprite.image), stride * u64::from(index)),
             &row,
         )?;
+        os.yield_point()?;
     }
     Ok(())
 }

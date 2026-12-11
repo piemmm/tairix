@@ -79,11 +79,15 @@ so delegation can only narrow. Every derivation emits the
 `TaskCapabilitiesDerived` audit event carrying the derived count.
 
 *Which* capability admits the spawn at all is decided by the attach block
-rather than at dispatch. A caller holding neither `CAP_PROC_SPAWN` nor the
-narrow `CAP_SANDBOX_SPAWN` is refused before any work; then a canonical
-parser-sandbox block (capability-empty child, no credential switch, no
-console inherit) is admitted by *either*, while every other spawn requires
-`CAP_PROC_SPAWN`. The narrow capability lets a principal decode untrusted
+and the path rather than at dispatch. A caller holding none of
+`CAP_PROC_SPAWN`, the narrow `CAP_SANDBOX_SPAWN` or `CAP_SPAWN_AS_USER` is
+refused before any work; then a canonical parser-sandbox block
+(capability-empty child, no credential switch, no console inherit) is
+admitted by `CAP_SANDBOX_SPAWN` or `CAP_PROC_SPAWN`, a spawn of the caller's
+own attested program (`SPAWN_SELF`, not sandboxed) by `CAP_SPAWN_AS_USER` or
+`CAP_PROC_SPAWN` — a service starting its own code in another role, as
+another account, and nothing else, as the file server `smbd` does — and every
+other spawn requires `CAP_PROC_SPAWN`. The narrow capability lets a principal decode untrusted
 input in an isolated worker without also holding the authority to start a
 general process — the graphical login screen holds it and nothing else
 does, because `CAP_PROC_SPAWN` already subsumes it
@@ -171,9 +175,14 @@ them.
   the owning layer. Holding a class capability is necessary, never
   sufficient.
 - **Release.** A process's set is released implicitly and atomically at
-  process exit. There is no runtime capability-drop syscall: sandboxed
-  parsers get their narrow sets by being *spawned* narrow, which the
-  manifest side of the intersection already expresses.
+  process exit. A process may also narrow its own effective set at any time
+  with `cap_delegate` naming itself (`tairix_rt::cap_narrow`), so a service
+  drops what one phase needed before the next begins — `smbd`'s file worker
+  keeps no capability before it serves a request, and a share opener keeps
+  only what its one delegation needs. The kernel
+  never widens a set. Sandboxed parsers get their narrow sets by being
+  *spawned* narrow, which the manifest side of the intersection already
+  expresses.
 - **Revoke.** Editing an account's grant (or locking the account) takes
   effect at the **next spawn/login**; running processes keep the set they
   were derived with, exactly as POSIX processes keep their open fds. A
@@ -402,8 +411,9 @@ hard-bound raise refused because the shell's manifest does not request
 A running system edits its accounts through one `CAP_USER_ADMIN`-gated,
 audited syscall, `users_admin` (`lib/abi::users_admin`): a versioned,
 typed request per operation — create/modify/delete an account,
-lock/unlock, replace its grant ceiling or stored password record,
-create/delete a group, or list either database's non-secret fields.
+lock/unlock, replace its grant ceiling or stored password record, turn its
+SMB sign-in on or off, create/delete a group, or list either database's
+non-secret fields.
 There is no raw-text edit path: the databases' salted password records
 never leave the kernel (`CAP_USERS_READ` stays login's alone), and every
 decision is audited per operation (`USER_ADMIN_APPLIED` /
@@ -424,15 +434,27 @@ each operation whole-or-not-at-all through one commit path:
   runs (group referential integrity included), and the serialised texts
   are bounded by the on-disk format maxima the next boot's parser
   enforces.
-- **Disk first, then live.** The edited `users-v1`/`groups-v1` texts are
-  persisted crash-safely to `/System/Security` (a temp node carrying the
-  original's security record, renamed over it) through a dedicated
-  writable window onto the root volume, and only then are the live
-  users-database text and identity table swapped — so a change binds at
-  the **next** spawn/login while running processes keep the sets they
-  were derived with (the revoke model above). Creating an account also
+- **Disk first, then live.** What an operation changes is persisted
+  crash-safely to `/System/Security` (each file written whole to a temp
+  node carrying the record `lib/users`' `SecurityFile` defines for it, then
+  renamed over the original) through the root volume's one writable
+  driver, and only then are the live users-database text, identity table
+  and SMB sign-in verifier swapped — so a change binds at the **next**
+  spawn, login or sign-in while running processes keep the sets they were
+  derived with (the revoke model above). Creating an account also
   provisions its `/Users/<name>` home, owned by the new account,
   owner-only.
+- **The NT-hash store never outruns the accounts.** A password set, a lock
+  and a deletion return the account's SMB sign-in to waiting or off, and
+  that commit writes `/System/Security/Ntlm` before the account database,
+  so no crash leaves an old password's hash beside a new password. Turning
+  sign-in on is refused unless the account is active and the root volume is
+  encrypted (`plans/SHARING.md` §2).
+
+`CAP_SMB_SERVE` is the right to have the kernel verify an NTLMv2 sign-in
+against the NT-hash store (`ntlm_verify`). It guards that whole class of
+verification — an oracle over password-equivalents, metered per account —
+and is held by the SMB file server's account alone.
 
 The first holder is the interactive `users` tool
 (`userland/shell/users`, `/System/Commands/users.app/Run`), whose manifest

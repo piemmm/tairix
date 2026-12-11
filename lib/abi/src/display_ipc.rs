@@ -37,9 +37,11 @@ use crate::Errno;
 
 /// Reserved well-known call-endpoint id of the display service (`"DIS"`
 /// hex-spelled prefix, mirroring [`crate::seat::SEATMGR_ENDPOINT`]'s
-/// convention). Binding it requires `CAP_IPC_BIND_PRIVILEGED`
-/// ([`crate::ipc::is_reserved_endpoint`]): a squatter claiming the
-/// rendezvous first would be handed the desktop session's frames. One
+/// convention). Only a driver of the store's `display` class binds it — the
+/// display engine — holding `CAP_IPC_BIND_PRIVILEGED`
+/// ([`crate::ipc::reserved_owner`]):
+/// a squatter claiming the rendezvous first would be handed the desktop
+/// session's frames. One
 /// endpoint serves every seat — requests carry the seat id in-protocol.
 pub const DISPLAY_ENDPOINT: u64 = 0x0D15_1001;
 

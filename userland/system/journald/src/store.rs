@@ -29,13 +29,6 @@ pub const LOGS_ROOT: &str = "/System/Logs";
 /// read-only `/System/Security/Keys` (the installer/image writes it there).
 pub const LOG_ATTESTATION_KEY_PATH: &str = "/System/Security/Keys/LogAttestation";
 
-/// Absolute path of the per-installation **machine-id** the journal reads at
-/// startup to bind each stream's hash-chain genesis to this installation
-/// (SYSLOG §7.1). Non-secret, world-readable public identity (the TAIRiX
-/// equivalent of `/etc/machine-id`); the installer/image provisions it, so a
-/// missing file means an unprovisioned system.
-pub const MACHINE_ID_PATH: &str = "/System/Security/MachineId";
-
 /// Derive where a closed segment image belongs on disk — its containing
 /// per-stream directory and its `/System/Logs/<stream>/<id>.seg` file path —
 /// by parsing the segment's own self-checksummed header for the stream and

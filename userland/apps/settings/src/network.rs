@@ -21,11 +21,14 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use tairix_abi::net_ipc::DiscoveryPosture;
 use tairix_abi::net_ipc::NetServerAddr;
 use tairix_controls::{
     ComboBox, ControlState, FieldControl, FieldGroup, FieldRow, TextField, ValidationState,
 };
-use tairix_netconfig::{valid_iface_name, IfaceKey, Ipv4Method, Ipv6Method, NetworkConfig};
+use tairix_netconfig::{
+    discovery_mode_str, valid_iface_name, IfaceKey, Ipv4Method, Ipv6Method, NetworkConfig,
+};
 use tairix_procinfo::{render_server, UNMEASURED};
 use tairix_util::conf::ValueShape;
 
@@ -343,6 +346,7 @@ pub(crate) const fn settable(key: IfaceKey) -> bool {
             | IfaceKey::Ipv6Gateway
             | IfaceKey::DnsServers
             | IfaceKey::Mtu
+            | IfaceKey::DiscoveryMode
     )
 }
 
@@ -364,6 +368,7 @@ pub(crate) const fn label(key: IfaceKey) -> &'static str {
         IfaceKey::BondMode => "Bond mode",
         IfaceKey::BondMonitorInterval => "Bond monitor interval",
         IfaceKey::BondPrimary => "Bond primary member",
+        IfaceKey::DiscoveryMode => "Local network discovery",
     }
 }
 
@@ -399,6 +404,10 @@ const fn purpose(key: IfaceKey) -> &'static str {
         IfaceKey::BondMode => "How the bond spreads traffic over its members.",
         IfaceKey::BondMonitorInterval => "How often each member is probed for health.",
         IfaceKey::BondPrimary => "The member the bond prefers while it is healthy.",
+        IfaceKey::DiscoveryMode => {
+            "Whether this computer looks for printers, file servers and other services on this \
+             network, and whether it announces itself and the services it shares there."
+        }
     }
 }
 
@@ -434,6 +443,7 @@ fn fallback(key: IfaceKey) -> Option<&'static str> {
     match key {
         IfaceKey::Ipv4Method => Some(Ipv4Method::default().as_str()),
         IfaceKey::Ipv6Method => Some(Ipv6Method::default().as_str()),
+        IfaceKey::DiscoveryMode => Some(discovery_mode_str(DiscoveryPosture::default())),
         _ => None,
     }
 }

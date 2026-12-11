@@ -23,7 +23,7 @@ callers the kernel holds to `CAP_NET`. The service page is
 | `front` | the calls, the connections they share, the mounts they made, the volumes it serves and what it caches of them, deadlines |
 | `nodes` | a served volume's node ids, keyed by the share's folded path |
 | `link` | one connection's worker session, its waiting orders and its socket backlog |
-| `mounts` | the mount table, the login sessions it ends with, the volume key |
+| `mounts` | the mount table, the login sessions and asking processes each mount is tied to, indexed by process, the volume key |
 | `judge` | what each error a worker reports answers a caller |
 | `host` | the seam the front runs over |
 | `worker`, `files`, `wire` | the sandboxed worker, the opens it keeps for the front, and the frames crossing to it |

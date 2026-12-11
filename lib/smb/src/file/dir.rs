@@ -1,5 +1,6 @@
-//! `QUERY_DIRECTORY` (MS-SMB2 §2.2.33, §2.2.34) and the one listing class
-//! this client reads, `FileIdBothDirectoryInformation` (MS-FSCC §2.4.22).
+//! `QUERY_DIRECTORY` (MS-SMB2 §2.2.33, §2.2.34), the listing classes a
+//! server writes (MS-FSCC §2.4), and the one this client reads,
+//! `FileIdBothDirectoryInformation` (MS-FSCC §2.4.22).
 //!
 //! Entries are walked in place, nothing copied: an entry's structure is
 //! checked as it is reached, and its name decoded only when asked for, so one
@@ -12,11 +13,8 @@ use tairix_util::flags;
 use crate::file::name::decode_name;
 use crate::file::{output_buffer, write_output_buffer, FileAttributes, FileId, FileTimes};
 use crate::header::{structure, HEADER_LEN};
-use crate::wire::{utf16le, utf16le_len, Encoder, Reader};
+use crate::wire::{buffer_at, from_utf16le, utf16le, utf16le_len, Encoder, Reader};
 use crate::SmbError;
-
-/// `FileIdBothDirectoryInformation`'s class number.
-const ID_BOTH_DIRECTORY: u8 = 0x25;
 
 /// The pattern every listing is asked with: every entry.
 const EVERYTHING: &str = "*";
@@ -27,6 +25,77 @@ const REQUEST_FIXED: usize = 32;
 
 /// The fixed part of one entry, which its name follows.
 const ENTRY_FIXED: usize = 104;
+
+/// The longest search pattern a request may carry, in bytes: a name's 255
+/// UTF-16 units, and room for the wildcards around one.
+const MAX_PATTERN_BYTES: usize = 1024;
+
+/// A directory information class a listing is written in (MS-FSCC §2.4).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum ListClass {
+    /// `FileDirectoryInformation`.
+    Directory,
+    /// `FileFullDirectoryInformation`.
+    FullDirectory,
+    /// `FileBothDirectoryInformation`.
+    BothDirectory,
+    /// `FileNamesInformation`.
+    Names,
+    /// `FileIdBothDirectoryInformation`.
+    IdBothDirectory,
+    /// `FileIdFullDirectoryInformation`.
+    IdFullDirectory,
+}
+
+impl ListClass {
+    const ALL: [Self; 6] = [
+        Self::Directory,
+        Self::FullDirectory,
+        Self::BothDirectory,
+        Self::Names,
+        Self::IdBothDirectory,
+        Self::IdFullDirectory,
+    ];
+
+    /// The class's code.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Directory => 0x01,
+            Self::FullDirectory => 0x02,
+            Self::BothDirectory => 0x03,
+            Self::Names => 0x0c,
+            Self::IdBothDirectory => 0x25,
+            Self::IdFullDirectory => 0x26,
+        }
+    }
+
+    /// The class with `code`, where this crate writes it.
+    #[must_use]
+    pub fn from_code(code: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|class| class.code() == code)
+    }
+
+    /// An entry's fixed part, before its name.
+    const fn fixed(self) -> usize {
+        match self {
+            Self::Directory => 64,
+            Self::FullDirectory => 68,
+            Self::BothDirectory => 94,
+            Self::Names => 12,
+            Self::IdBothDirectory => ENTRY_FIXED,
+            Self::IdFullDirectory => 80,
+        }
+    }
+
+    /// The bytes an entry named `name` takes in a listing, padded to the
+    /// eight-byte alignment the next entry starts at: what a listing sized
+    /// to a buffer adds up.
+    #[must_use]
+    pub fn entry_len(self, name: &str) -> usize {
+        (self.fixed() + utf16le_len(name)).next_multiple_of(8)
+    }
+}
 
 /// The most output one listing response may carry: a bound on what a server
 /// can make the client hold at once, and so on how many entries it holds.
@@ -47,7 +116,7 @@ flags! {
 }
 
 /// A `QUERY_DIRECTORY` request for every entry of a directory.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QueryDirectoryRequest {
     /// How to list.
     pub flags: ListingFlags,
@@ -57,6 +126,10 @@ pub struct QueryDirectoryRequest {
     pub file_id: FileId,
     /// The most output the server may answer with.
     pub output_length: u32,
+    /// The class to list in, as its code.
+    pub class: u8,
+    /// The names to list: `*`, `?` and the DOS wildcards.
+    pub pattern: String,
 }
 
 impl QueryDirectoryRequest {
@@ -67,16 +140,16 @@ impl QueryDirectoryRequest {
             enc.fail(SmbError::TooLarge);
         }
         enc.u16(33);
-        enc.u8(ID_BOTH_DIRECTORY);
+        enc.u8(self.class);
         enc.u8(self.flags.bits());
         enc.u32(self.file_index);
         enc.bytes(&self.file_id);
         let offset = enc.u16_of(HEADER_LEN + REQUEST_FIXED);
         enc.u16(offset);
-        let len = enc.u16_of(utf16le_len(EVERYTHING));
+        let len = enc.u16_of(utf16le_len(&self.pattern));
         enc.u16(len);
         enc.u32(self.output_length);
-        utf16le(EVERYTHING, enc);
+        utf16le(&self.pattern, enc);
     }
 
     /// The request in `message`, header included.
@@ -87,19 +160,38 @@ impl QueryDirectoryRequest {
     /// class.
     pub fn decode(message: &[u8]) -> Result<Self, SmbError> {
         let mut r = structure(message, 33)?;
-        if r.u8()? != ID_BOTH_DIRECTORY {
-            return Err(SmbError::Malformed);
-        }
+        let class = r.u8()?;
         let flags = ListingFlags::from_bits(r.u8()?);
         let file_index = r.u32()?;
         let file_id = r.array()?;
-        r.skip(4)?;
+        let offset = usize::from(r.u16()?);
+        let len = usize::from(r.u16()?);
+        if len > MAX_PATTERN_BYTES {
+            return Err(SmbError::TooLarge);
+        }
+        let output_length = r.u32()?;
         Ok(Self {
             flags,
             file_index,
             file_id,
-            output_length: r.u32()?,
+            output_length,
+            class,
+            pattern: from_utf16le(buffer_at(message, offset, len)?)?,
         })
+    }
+
+    /// A listing of every entry in `FileIdBothDirectoryInformation`: what
+    /// this client asks.
+    #[must_use]
+    pub fn everything(flags: ListingFlags, file_id: FileId, output_length: u32) -> Self {
+        Self {
+            flags,
+            file_index: 0,
+            file_id,
+            output_length,
+            class: ListClass::IdBothDirectory.code(),
+            pattern: String::from(EVERYTHING),
+        }
     }
 }
 
@@ -260,10 +352,13 @@ pub struct EntryRecord<'a> {
     pub name: &'a str,
 }
 
-/// Write `records` as one listing's output into `enc`, positioned at the
-/// output's start, each entry eight-byte aligned from there.
+/// Write `records` as one listing's output in `class` into `enc`,
+/// positioned at the output's start, each entry eight-byte aligned from
+/// there. A record's file id is written only where the class carries one,
+/// and its extended-attribute size where the class has the field.
 pub fn write_entries<'r>(
     enc: &mut Encoder,
+    class: ListClass,
     records: impl IntoIterator<Item = &'r EntryRecord<'r>>,
 ) {
     let mut records = records.into_iter().peekable();
@@ -271,15 +366,31 @@ pub fn write_entries<'r>(
         let start = enc.position();
         enc.u32(0);
         enc.u32(record.file_index);
-        record.times.write(enc);
-        enc.u64(record.end_of_file);
-        enc.u64(record.allocation_size);
-        enc.u32(record.attributes.bits());
-        let len = enc.u32_of(utf16le_len(record.name));
-        enc.u32(len);
-        enc.u32(record.ea_size);
-        enc.zeros(28);
-        enc.u64(record.file_id);
+        let name_len = enc.u32_of(utf16le_len(record.name));
+        if class == ListClass::Names {
+            enc.u32(name_len);
+        } else {
+            record.times.write(enc);
+            enc.u64(record.end_of_file);
+            enc.u64(record.allocation_size);
+            enc.u32(record.attributes.bits());
+            enc.u32(name_len);
+            if class != ListClass::Directory {
+                enc.u32(record.ea_size);
+            }
+            match class {
+                ListClass::BothDirectory => enc.zeros(26),
+                ListClass::IdBothDirectory => {
+                    enc.zeros(28);
+                    enc.u64(record.file_id);
+                }
+                ListClass::IdFullDirectory => {
+                    enc.zeros(4);
+                    enc.u64(record.file_id);
+                }
+                ListClass::Directory | ListClass::FullDirectory | ListClass::Names => {}
+            }
+        }
         utf16le(record.name, enc);
         if records.peek().is_some() {
             enc.align(8);

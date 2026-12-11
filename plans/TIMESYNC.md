@@ -260,18 +260,21 @@ non-empty tier wins **outright**; tiers are never merged.
   ungated `NET_TIME_SERVERS` system-information query (`netstack`'s
   `TimeServers` broker read, fronted by `sysinfod`) and is a set of addresses
   to *ask*. Every sample one returns is still nonce-gated and
-  plausibility-checked in the §4 sandbox before any clock moves, so a hostile
-  DHCP server can misdirect a query but cannot set a clock. It is read on the
+  plausibility-checked in the §4 sandbox before any clock moves, but a server
+  a hostile DHCP lease names answers its own queries, so it can set the clock
+  to any time the plausibility check admits; the operator's `time.servers`,
+  which outranks the learned set, is the defence. It is read on the
   network stack's `Network` notice, which moves whenever an interface's
   addresses or the servers its leases name do, so a lease arriving at any time
   after start-up is used and nothing is polled for one.
 - **No relay stands between the operator's servers and the clock.** `timed`
-  reads `system.conf` itself under its own `CAP_FS_ACCESS`
-  (`SystemConfigFile::read_effective`, the layered read the kernel's
-  introspection uses), on the settings service's `Configuration` notice. The
-  operator's `time.servers` is the defence against a hostile network's advice,
-  so it must not pass through a service every process can reach; only the
-  offer, which is advice anyway, comes through the `sysinfod` relay.
+  reads `system.conf` from the kernel itself (`system_config_read`, the
+  layered read of `SystemConfigFile::System`), on the settings service's
+  `Configuration` notice. The operator's `time.servers` is the defence against
+  a hostile network's advice, so it must not pass through a service every
+  process can reach; only the offer, which is advice anyway, comes through the
+  `sysinfod` relay. Every service acting on a security-relevant setting reads
+  it the same way (`thermald`, `smbfs`).
 - **A replacement keeps what matters of the half it replaces.** It asks no
   later than that half would have, so no change of servers postpones a query;
   its first request waits out `MIN_POLL` after the last that left, whatever

@@ -187,7 +187,7 @@ mod program {
             match accept(listener, CONN_PORT) {
                 Ok(child) => {
                     await_connected(set, deadline)?;
-                    return Ok(child);
+                    return Ok(child.socket);
                 }
                 Err(Errno::WouldBlock) => {}
                 Err(_) => return Err("tcpserve: accept refused"),
@@ -273,6 +273,9 @@ mod program {
                 }
                 Ok(SocketStreamEvent::Accepted { .. }) => {
                     return Err("tcpserve: Accepted event on a connection socket")
+                }
+                Ok(SocketStreamEvent::Released { .. }) => {
+                    return Err("tcpserve: a watch's release on a connection socket")
                 }
                 Ok(SocketStreamEvent::Room { socket }) if socket == child => {}
                 Ok(SocketStreamEvent::Room { .. }) => {

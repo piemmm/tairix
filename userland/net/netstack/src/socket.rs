@@ -81,14 +81,15 @@ use core::num::NonZeroU8;
 
 use tairix_abi::ipc::{SendWait, Sent};
 use tairix_abi::net::{
-    encode_bind_reply, encode_send_reply, encode_socket_reply, EchoOutcome, ShutdownHow,
-    SocketAddr, SocketDatagram, SocketEcho, SocketId, SocketLinkEvent, SocketRequest,
-    SocketStreamEvent, SocketType, StreamCloseReason, SOCKET_MAX_DATAGRAM,
-    SOCKET_PRIVILEGED_PORT_MAX,
+    encode_accept_reply, encode_bind_reply, encode_send_reply, encode_socket_reply,
+    encode_watch_reply, AcceptedConnection, EchoOutcome, ShutdownHow, SocketAddr, SocketDatagram,
+    SocketEcho, SocketId, SocketLinkEvent, SocketRequest, SocketStreamEvent, SocketType,
+    StreamCloseReason, WatchedEndpoint, SOCKET_MAX_DATAGRAM, SOCKET_PRIVILEGED_PORT_MAX,
 };
 use tairix_abi::net_ipc::{
-    address_parts, ip_from_parts, NetAddrFamily, NetSockProto, NetSockState, NetSocketRecord,
-    NetStackDefenceCounters, NetworkSettings, CONNECTION_BUFFER_SHARE_DIVISOR, IF_NAME_LEN,
+    address_parts, ip_from_parts, DiscoveryPosture, NetAddrFamily, NetSockProto, NetSockState,
+    NetSocketRecord, NetStackDefenceCounters, NetworkSettings, CONNECTION_BUFFER_SHARE_DIVISOR,
+    IF_NAME_LEN,
 };
 use tairix_abi::origin::ProcId;
 use tairix_abi::reply::{encode_status_reply, STATUS_REPLY_LEN};
@@ -97,6 +98,7 @@ use tairix_collections::HashMap;
 use tairix_hash::{BuildSipHash13, HashSeed};
 use tairix_log::{log, Doubling, Event, EventId, Field, FieldValue, Level, Sink};
 use tairix_net::addr::{zone_of, Ecn, IpAddr, Ipv4Addr};
+use tairix_net::checksum::ChecksumCheck;
 use tairix_net::checksum::Pseudo;
 use tairix_net::icmp::IcmpErrorKind;
 use tairix_net::stack::{EchoProbe, StackEvent};
@@ -157,6 +159,14 @@ struct EchoState {
     /// Connected default peer address, if [`SocketRequest::Connect`] was
     /// called (the port is always zero — ICMP has none).
     peer: Option<SocketAddr>,
+}
+
+/// A watch on another socket, whose one event is that socket's end.
+struct WatchState {
+    /// The socket watched, until it ends.
+    target: Option<SocketId>,
+    /// Whether its end has been told.
+    told: bool,
 }
 
 /// Per-socket state of a connection-oriented stream socket, once
@@ -237,6 +247,9 @@ enum Proto {
     Listen(Box<Listening>),
     /// An ICMP/`ICMPv6` echo socket (the `ping` path).
     Echo(EchoState),
+    /// The discovery service's watch on a socket it advertises: it holds no
+    /// port, carries no traffic, and is told once, when that socket ends.
+    Watch(WatchState),
 }
 
 /// A passive listener and the ends of the queue its pending children form,
@@ -317,9 +330,11 @@ impl SocketEntry {
     /// Derive this socket's read-only [`NetSocketRecord`] for the listing
     /// query. A datagram socket reports `UNCONN` until `connect` sets a
     /// default peer; a stream socket reports its RFC 9293 state and its
-    /// connection's peer and queue depths; a listener reports `LISTEN`.
-    fn to_record(&self) -> NetSocketRecord {
+    /// connection's peer and queue depths; a listener reports `LISTEN`. A
+    /// watch carries no traffic and is not listed.
+    fn to_record(&self) -> Option<NetSocketRecord> {
         let (proto, state, peer_addr, peer_port, recv_q, send_q) = match &self.proto {
+            Proto::Watch(_) => return None,
             Proto::Datagram(datagram) => match datagram.peer {
                 Some(peer) => (
                     NetSockProto::Udp,
@@ -359,7 +374,7 @@ impl SocketEntry {
                 }
             }
         };
-        NetSocketRecord {
+        Some(NetSocketRecord {
             proto,
             state,
             family: self.family,
@@ -370,7 +385,7 @@ impl SocketEntry {
             owner: self.owner_pid,
             recv_q,
             send_q,
-        }
+        })
     }
 }
 
@@ -504,6 +519,8 @@ pub struct SocketService {
     by_port: HashMap<PortKey, PortSlot, BuildSipHash13>,
     /// What each owning principal holds, for the per-principal share.
     owned: HashMap<ProcId, OwnerUsage, BuildSipHash13>,
+    /// A watched socket to the watch on it.
+    watched: HashMap<SocketId, SocketId, BuildSipHash13>,
     /// Bytes every live socket accounts for, summed. The stack-wide budget
     /// is checked against this plus the containers' own spare capacity.
     bytes_total: u64,
@@ -553,6 +570,7 @@ impl SocketService {
             by_conn: HashMap::with_hasher(hasher),
             by_port: HashMap::with_hasher(hasher),
             owned: HashMap::with_hasher(hasher),
+            watched: HashMap::with_hasher(hasher),
             bytes_total: 0,
             next_id: 0,
             port_assignments: 0,
@@ -615,9 +633,9 @@ impl SocketService {
     pub fn socket_records(&self, offset: u32, limit: u16) -> Vec<NetSocketRecord> {
         self.sockets
             .iter()
+            .filter_map(SocketEntry::to_record)
             .skip(offset as usize)
             .take(limit as usize)
-            .map(SocketEntry::to_record)
             .collect()
     }
 
@@ -693,7 +711,58 @@ impl SocketService {
         result
     }
 
-    /// The one dispatch arm per socket operation.
+    /// Refuse, audited, what the caller may not ask whatever it names: the
+    /// discovery ports and groups are the discovery service's, a discovery
+    /// datagram goes out only by a link whose posture lets discovery speak,
+    /// and a well-known local port needs its own capability, so no process
+    /// squats one to impersonate a system service.
+    fn gate(
+        interfaces: &Netstack,
+        caller: &Caller,
+        audit: &dyn Sink,
+        decoded: &SocketRequest<'_>,
+    ) -> Result<(), Errno> {
+        let refusal = match *decoded {
+            _ if claims_discovery(decoded) && !is_discovery(caller) => Some(
+                "socket request denied: the multicast DNS and WS-Discovery ports and groups are reserved to the discovery service",
+            ),
+            SocketRequest::Send {
+                dest: Some(dest),
+                interface,
+                ..
+            } if is_discovery_group(dest)
+                && !interface
+                    .and_then(|name| interfaces.interface(name))
+                    .is_some_and(|iface| iface.discovery() != DiscoveryPosture::Off) =>
+            {
+                Some("socket send denied: a discovery datagram must name an interface discovery is on for")
+            }
+            SocketRequest::Bind { local, .. }
+                if local.port != 0
+                    && local.port <= SOCKET_PRIVILEGED_PORT_MAX
+                    && !caller
+                        .capabilities()
+                        .holds(CapabilityId::NET_BIND_PRIVILEGED) =>
+            {
+                Some("socket bind denied: privileged port needs CAP_NET_BIND_PRIVILEGED")
+            }
+            _ => None,
+        };
+        let Some(message) = refusal else {
+            return Ok(());
+        };
+        emit(
+            audit,
+            Level::Warn,
+            events::SOCKET_DENIED,
+            message,
+            &[op_field(decoded)],
+        );
+        Err(Errno::PermissionDenied)
+    }
+
+    /// The one dispatch arm per socket operation, once [`Self::gate`] admits
+    /// it.
     #[allow(clippy::too_many_arguments)]
     fn dispatch(
         &mut self,
@@ -706,16 +775,7 @@ impl SocketService {
         response: &mut [u8],
         now: Duration64,
     ) -> Result<SocketReply, Errno> {
-        if claims_discovery(&decoded) && !is_discovery(caller) {
-            emit(
-                audit,
-                Level::Warn,
-                events::SOCKET_DENIED,
-                "socket request denied: the multicast DNS and WS-Discovery ports and groups are reserved to the discovery service",
-                &[op_field(&decoded)],
-            );
-            return Err(Errno::PermissionDenied);
-        }
+        Self::gate(interfaces, caller, audit, &decoded)?;
         match decoded {
             SocketRequest::Socket {
                 family,
@@ -731,25 +791,6 @@ impl SocketService {
                 response,
             ),
             SocketRequest::Bind { socket, local } => {
-                // Claiming a specific privileged (well-known) local port is
-                // a further gate beyond CAP_NET: an unprivileged process
-                // must not squat a low port and impersonate a system
-                // service. A `0` (ephemeral) request is never privileged.
-                if local.port != 0
-                    && local.port <= SOCKET_PRIVILEGED_PORT_MAX
-                    && !caller
-                        .capabilities()
-                        .holds(CapabilityId::NET_BIND_PRIVILEGED)
-                {
-                    emit(
-                        audit,
-                        Level::Warn,
-                        events::SOCKET_DENIED,
-                        "socket bind denied: privileged port needs CAP_NET_BIND_PRIVILEGED",
-                        &[op_field(&decoded)],
-                    );
-                    return Err(Errno::PermissionDenied);
-                }
                 self.bind(interfaces, entropy, owner, socket, local, response)
             }
             SocketRequest::Connect {
@@ -794,6 +835,134 @@ impl SocketService {
                 interfaces, entropy, audit, owner, socket, dest, sequence, hop_limit, payload, now,
                 response,
             ),
+            SocketRequest::Watch {
+                owner: watched,
+                endpoint,
+                sock_type,
+                deliver_port,
+            } => self.watch(
+                interfaces,
+                caller,
+                audit,
+                watched,
+                endpoint,
+                sock_type,
+                deliver_port,
+                response,
+            ),
+        }
+    }
+
+    /// Watch the socket `watched` serves `endpoint`'s port from, as
+    /// [`SocketRequest::Watch`] describes; the caller is the discovery
+    /// service, checked before this is reached.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the dispatcher's shared context plus the request's own fields, each used once"
+    )]
+    fn watch(
+        &mut self,
+        interfaces: &Netstack,
+        caller: &Caller,
+        audit: &dyn Sink,
+        watched: ProcId,
+        endpoint: SocketAddr,
+        sock_type: SocketType,
+        deliver_port: u64,
+        response: &mut [u8],
+    ) -> Result<SocketReply, Errno> {
+        let owner = caller.origin().proc_id();
+        if deliver_port == 0 {
+            return refuse(
+                audit,
+                "socket watch refused: zero delivery port",
+                Errno::OutOfRange,
+            );
+        }
+        if !caller.owns_port(deliver_port) {
+            return refuse(
+                audit,
+                "socket watch denied: delivery port not the caller's",
+                Errno::PermissionDenied,
+            );
+        }
+        // Only what the endpoint's port actually reaches, and only the
+        // process named: anything else is the same not-found, so the answer
+        // says nothing of whose a port is.
+        let target = self
+            .demux_index(endpoint.family, endpoint.port)
+            .map(|index| &self.sockets[index])
+            .filter(|target| {
+                target.owner == watched
+                    && match (&target.proto, sock_type) {
+                        (Proto::Listen(_), SocketType::Stream) => true,
+                        (Proto::Datagram(dg), SocketType::Datagram) => dg.peer.is_none(),
+                        _ => false,
+                    }
+            })
+            .ok_or(Errno::NotFound)?;
+        let (target_id, local) = (
+            target.id,
+            SocketAddr {
+                family: target.family,
+                addr: target.local_addr,
+                port: target.local_port,
+            },
+        );
+        if self.watched.contains_key(&target_id) {
+            return Err(Errno::AlreadyExists);
+        }
+        if self.budget_exhausted(&interfaces.settings(), owner) {
+            return refuse(
+                audit,
+                "socket watch refused: socket memory budget exhausted",
+                Errno::LimitExceeded,
+            );
+        }
+        self.watched
+            .try_reserve(1)
+            .map_err(|_| Errno::OutOfMemory)?;
+        let id = self.alloc_id();
+        self.insert_entry(SocketEntry {
+            id,
+            owner,
+            owner_pid: caller.origin().pid(),
+            deliver_port,
+            family: endpoint.family,
+            local_addr: [0u8; 16],
+            local_port: 0,
+            accounted_bytes: 0,
+            owed_at: None,
+            proto: Proto::Watch(WatchState {
+                target: Some(target_id),
+                told: false,
+            }),
+        })?;
+        // Reserved above, so the row goes in.
+        let _ = self.watched.try_insert(target_id, id);
+        emit(
+            audit,
+            Level::Info,
+            events::SOCKET_WATCHED,
+            "socket watched",
+            &[],
+        );
+        let len = encode_watch_reply(Ok(WatchedEndpoint { watch: id, local }), response)?;
+        Ok(SocketReply {
+            len,
+            tx: Vec::new(),
+            watch: None,
+        })
+    }
+
+    /// Tell the watch `watch` that the socket it watches has ended.
+    fn release(&mut self, watch: SocketId) {
+        let Some(&index) = self.by_id.get(&watch) else {
+            return;
+        };
+        if let Proto::Watch(state) = &mut self.sockets[index].proto {
+            state.target = None;
+            self.owe(index);
         }
     }
 
@@ -912,7 +1081,10 @@ impl SocketService {
         response: &mut [u8],
     ) -> Result<SocketReply, Errno> {
         let index = self.owned_index(owner, socket)?;
-        if local.family != self.sockets[index].family {
+        // A watch holds no port.
+        if local.family != self.sockets[index].family
+            || matches!(self.sockets[index].proto, Proto::Watch(_))
+        {
             return Err(Errno::OutOfRange);
         }
         // A socket already carrying a local port is not re-bound. Moving
@@ -975,8 +1147,9 @@ impl SocketService {
             }
             Proto::Stream(Some(_)) => Err(Errno::AlreadyExists),
             // A passive listener cannot actively open a connection: it is
-            // in the wrong state for a connect, not a duplicate of one.
-            Proto::Listen(_) => Err(Errno::OutOfRange),
+            // in the wrong state for a connect, not a duplicate of one; a
+            // watch carries no traffic at all.
+            Proto::Listen(_) | Proto::Watch(_) => Err(Errno::OutOfRange),
             Proto::Stream(None) => {
                 self.connect_stream(interfaces, entropy, index, peer, interface, now, response)
             }
@@ -1030,8 +1203,8 @@ impl SocketService {
             Proto::Listen(_) => Err(Errno::NotConnected),
             // An echo socket sends only through the dedicated `SendEcho`
             // operation (which carries the sequence number); a plain
-            // datagram `send` on it is malformed.
-            Proto::Echo(_) => Err(Errno::OutOfRange),
+            // datagram `send` on it is malformed, as on a watch.
+            Proto::Echo(_) | Proto::Watch(_) => Err(Errno::OutOfRange),
         }
     }
 
@@ -1136,7 +1309,7 @@ impl SocketService {
             // stream socket has none yet.
             Proto::Stream(None) | Proto::Listen(_) => return Err(Errno::NotConnected),
             // A half-close is a FIN, which only TCP has.
-            Proto::Datagram(_) | Proto::Echo(_) => return Err(Errno::OutOfRange),
+            Proto::Datagram(_) | Proto::Echo(_) | Proto::Watch(_) => return Err(Errno::OutOfRange),
         }
         let discarded = self.settle_stream(index);
         let tx = if how.closes_write() || discarded {
@@ -1265,6 +1438,15 @@ impl SocketService {
             return Err(Errno::WouldBlock);
         };
         let child_id = self.sockets[child].id;
+        let Proto::Stream(Some(conn)) = &self.sockets[child].proto else {
+            return Err(Errno::NotConnected);
+        };
+        let peer = conn.peer;
+        let local = SocketAddr {
+            family: self.sockets[child].family,
+            addr: self.sockets[child].local_addr,
+            port: self.sockets[child].local_port,
+        };
         self.sockets[child].deliver_port = deliver_port;
         self.release_holder(child, Holder::Client);
         emit(
@@ -1278,7 +1460,12 @@ impl SocketService {
         // buffered received bytes, a close it already saw) is owed now that
         // it has an owner and a delivery port.
         self.settle_stream(child);
-        let len = encode_socket_reply(Ok(child_id), response)?;
+        let accepted = AcceptedConnection {
+            socket: child_id,
+            peer,
+            local,
+        };
+        let len = encode_accept_reply(Ok(accepted), response)?;
         Ok(SocketReply {
             len,
             tx: FrameBatch::default(),
@@ -1306,7 +1493,7 @@ impl SocketService {
         let family = self.sockets[index].family;
         let peer = match &self.sockets[index].proto {
             Proto::Datagram(dg) => dg.peer,
-            Proto::Stream(_) | Proto::Listen(_) | Proto::Echo(_) => None,
+            Proto::Stream(_) | Proto::Listen(_) | Proto::Echo(_) | Proto::Watch(_) => None,
         };
         let Some(target) = dest.or(peer) else {
             return refuse(
@@ -1366,7 +1553,7 @@ impl SocketService {
         let peer = match &self.sockets[index].proto {
             Proto::Echo(echo) => echo.peer,
             // A non-echo socket cannot originate an echo request.
-            Proto::Datagram(_) | Proto::Stream(_) | Proto::Listen(_) => {
+            Proto::Datagram(_) | Proto::Stream(_) | Proto::Listen(_) | Proto::Watch(_) => {
                 return Err(Errno::OutOfRange)
             }
         };
@@ -1568,7 +1755,8 @@ impl SocketService {
         secret: &dyn CookieSecret,
     ) -> StreamIo {
         let pseudo = pseudo_for(source, destination);
-        let Some(seg) = TcpSegment::parse(pseudo, segment) else {
+        // The engine verified the checksum before surfacing the segment.
+        let Some(seg) = TcpSegment::parse_with(pseudo, segment, ChecksumCheck::Validated) else {
             return StreamIo::default();
         };
         let (fam, src_bytes) = address_parts(source);
@@ -1734,6 +1922,7 @@ impl SocketService {
                 addr: paddr,
                 port: conn.peer.port,
             };
+            let (_, local_addr) = address_parts(conn.local);
             let id = self.alloc_id();
             let child = self.insert_entry(SocketEntry {
                 id,
@@ -1742,7 +1931,7 @@ impl SocketService {
                 // Inherited until `Accept` rebinds it to the client's port.
                 deliver_port,
                 family,
-                local_addr: [0u8; 16],
+                local_addr,
                 local_port,
                 accounted_bytes: 0,
                 owed_at: None,
@@ -1808,9 +1997,9 @@ impl SocketService {
                     io.tx.extend(self.advance_listener(interfaces, i, now));
                     self.drain_listener_accepts(interfaces, i, now);
                 }
-                // A datagram socket, an echo socket, and an unconnected
-                // stream socket have no timers to advance.
-                Proto::Datagram(_) | Proto::Stream(None) | Proto::Echo(_) => {}
+                // A datagram socket, an echo socket, an unconnected stream
+                // socket and a watch have no timers to advance.
+                Proto::Datagram(_) | Proto::Stream(None) | Proto::Echo(_) | Proto::Watch(_) => {}
             }
             i += 1;
         }
@@ -1994,6 +2183,19 @@ impl SocketService {
             Proto::Listen(_) => {
                 let paid = match landed(&SocketStreamEvent::Accepted { socket }, frame) {
                     Ok(()) => Paid::InFull,
+                    Err(wait) => Paid::Waits(wait),
+                };
+                return (paid, false);
+            }
+            Proto::Watch(watch) => {
+                if watch.target.is_some() || watch.told {
+                    return (Paid::InFull, false);
+                }
+                let paid = match landed(&SocketStreamEvent::Released { socket }, frame) {
+                    Ok(()) => {
+                        watch.told = true;
+                        Paid::InFull
+                    }
                     Err(wait) => Paid::Waits(wait),
                 };
                 return (paid, false);
@@ -2288,7 +2490,7 @@ impl SocketService {
                 self.retired_defence =
                     fold_defence(self.retired_defence, listening.listener.stats());
             }
-            Proto::Stream(None) | Proto::Echo(_) => {}
+            Proto::Stream(None) | Proto::Echo(_) | Proto::Watch(_) => {}
         }
         self.remove_at(position);
         tx
@@ -2554,9 +2756,9 @@ impl SocketService {
     fn committed_of(&self, index: usize) -> u64 {
         let transport = match &self.sockets[index].proto {
             Proto::Datagram(_) => MAX_GROUPS_PER_SOCKET * size_of::<[u8; 16]>(),
-            // An echo socket and an unconnected stream socket hold nothing
-            // beyond their table slot.
-            Proto::Echo(_) | Proto::Stream(None) => 0,
+            // An echo socket, an unconnected stream socket and a watch hold
+            // nothing beyond their table slot.
+            Proto::Echo(_) | Proto::Stream(None) | Proto::Watch(_) => 0,
             // The boxed allocation, then the connection's own buffers,
             // which `committed_bytes` deliberately excludes it from.
             Proto::Stream(Some(conn)) => size_of::<StreamConn>() + conn.tcb.committed_bytes(),
@@ -2778,6 +2980,19 @@ impl SocketService {
             }
         }
         assert_eq!(self.by_conn.len(), conns, "by_conn row count");
+        let mut watches = 0usize;
+        for entry in &self.sockets {
+            if let Proto::Watch(WatchState {
+                target: Some(target),
+                ..
+            }) = entry.proto
+            {
+                assert!(self.by_id.contains_key(&target), "a watch on a gone socket");
+                assert_eq!(self.watched.get(&target), Some(&entry.id), "watched row");
+                watches += 1;
+            }
+        }
+        assert_eq!(self.watched.len(), watches, "watched row count");
         assert_eq!(self.by_port.len(), ports.len(), "by_port row count");
         for (key, want) in ports {
             let got = self.by_port.get(&key).expect("indexed port");
@@ -2885,6 +3100,14 @@ impl SocketService {
     /// other socket changes position and only its `by_id` row is repaired
     /// — every other index is keyed to a handle, not a position.
     fn remove_at(&mut self, index: usize) {
+        let id = self.sockets[index].id;
+        if let Proto::Watch(watch) = &self.sockets[index].proto {
+            if let Some(target) = watch.target {
+                self.watched.remove(&target);
+            }
+        } else if let Some(watch) = self.watched.remove(&id) {
+            self.release(watch);
+        }
         self.unqueue(index);
         self.unlist(index);
         self.unindex_entry(index);
@@ -3336,18 +3559,14 @@ fn claims_discovery(request: &SocketRequest<'_>) -> bool {
         }
         SocketRequest::Connect { peer, .. } => is_discovery_group(peer),
         SocketRequest::Send { dest, .. } => dest.is_some_and(is_discovery_group),
+        SocketRequest::Watch { .. } => true,
         _ => false,
     }
 }
 
 /// Whether `peer` is a discovery group on its protocol's port.
 fn is_discovery_group(peer: SocketAddr) -> bool {
-    let group = ip_of(peer);
-    let mdns = group == IpAddr::V4(tairix_net::mdns::GROUP_V4)
-        || group == IpAddr::V6(tairix_net::mdns::GROUP_V6);
-    let wsd = group == IpAddr::V4(tairix_net::wsd::GROUP_V4)
-        || group == IpAddr::V6(tairix_net::wsd::GROUP_V6);
-    (mdns && peer.port == tairix_net::mdns::PORT) || (wsd && peer.port == tairix_net::wsd::PORT)
+    tairix_net::discovery_group_port(ip_of(peer)) == Some(peer.port)
 }
 
 /// Whether the caller is the discovery service's account, the one principal
@@ -3494,6 +3713,7 @@ fn op_field(request: &SocketRequest<'_>) -> Field<'static> {
         SocketRequest::Listen { .. } => "listen",
         SocketRequest::Accept { .. } => "accept",
         SocketRequest::SendEcho { .. } => "send_echo",
+        SocketRequest::Watch { .. } => "watch",
     };
     Field {
         key: "op",

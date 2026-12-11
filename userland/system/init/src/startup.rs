@@ -51,9 +51,15 @@
 //!   readiness would hand the client an endpoint that does not exist yet.
 //!
 //! A `service`, `enrolled`, or `ondemand` directive may carry trailing
-//! `key=value` options after its account; a `session` carries none. Seven are
+//! `key=value` options after its account; a `session` carries none. Nine are
 //! defined:
 //!
+//! * `class=<word>` — what kind of service it is, for a surface listing a kind
+//!   (`sharing`: a service other computers reach); a word of the service-name
+//!   alphabet.
+//! * `default=off` — on an `enrolled` line only: the service is known and may
+//!   be enabled, but the image's own layer does not enable it, so it runs only
+//!   once an administrator does.
 //! * `watchdog=<n>s` — the liveness interval the manager holds the service
 //!   to, in whole seconds. A service that declares one must renew its
 //!   heartbeat (`tairix_rt::servicenotice`) or be force-restarted as
@@ -90,8 +96,8 @@
 //!   client asks, so ordering one is a contradiction, and a service that
 //!   `requires=` a condition may never start, so it cannot be followed.
 //!
-//! Each defaults to off (no watchdog, `never`, no conditions, `immediate`, no
-//! order).
+//! Each defaults to off (no class, no watchdog, `never`, no conditions,
+//! `immediate`, no order, enabled by the image).
 //! An unknown option or value, a repeated option or condition, contradictory
 //! options, or an option on a `session` refuses the whole config rather than
 //! being ignored: a misspelled liveness interval that silently meant
@@ -180,7 +186,9 @@ pub const DEFAULT_CONFIG: &str = "\
 # sound waits on. `confd` and `settingsd` bind straight away and answer a typed
 # refusal until the root is mounted, since a headless machine needs both.
 # Those whose crash would leave the machine silent, unconfigurable or without
-# its `.local` names restart on failure. `timed`, `discoveryd`, `thermald` and
+# its `.local` names restart on failure, and so does `devmgr`, without which
+# nothing is bound for the rest of the boot; its readiness window is the
+# default, which is sized for a large machine's hardware to settle. `timed`, `discoveryd`, `thermald` and
 # `smbfs` are `enrolled`, so an administrator's `disable` survives a reboot:
 # `timed` restarts on failure, since nothing keeps the clock while it is down;
 # `discoveryd` requires `network-up`, so a stack relaunch takes it down and
@@ -188,6 +196,9 @@ pub const DEFAULT_CONFIG: &str = "\
 # undriven while it is down; and `smbfs` restarts on failure but does not
 # require `network-up`: a stack relaunch drops its connections, which it
 # re-establishes, rather than taking every mounted share down with it.
+# `smbd` is `enrolled` and ships off: an administrator turns file sharing on,
+# in Settings' list of the `sharing` class. Its listeners die with the stack,
+# so it requires `network-up`.
 # `fontd` is `ondemand`: only a graphical consumer wants glyphs, so it starts
 # when one asks the manager to connect to it.
 console
@@ -195,7 +206,7 @@ service /System/Services/sysinfod.app/Run sysinfod restart=on-failure ready=noti
 service /System/Services/netstack.app/Run netstack watchdog=30s restart=on-failure provides=network-up
 service /System/Services/audiod.app/Run audiod
 service /System/Services/soundd.app/Run soundd restart=on-failure ready=notify after=sysinfod
-service /System/Services/devmgr.app/Run devmgr ready=notify after=sysinfod
+service /System/Services/devmgr.app/Run devmgr restart=on-failure ready=notify after=sysinfod
 service /System/Services/seatmgr.app/Run seatmgr
 service /System/Services/confd.app/Run confd
 service /System/Services/settingsd.app/Run settingsd restart=on-failure ready=notify
@@ -203,6 +214,7 @@ enrolled /System/Services/timed.app/Run timed restart=on-failure after=sysinfod
 enrolled /System/Services/discoveryd.app/Run discoveryd restart=on-failure requires=network-up
 enrolled /System/Services/thermald.app/Run thermald restart=on-failure after=sysinfod
 enrolled /System/Services/smbfs.app/Run smbfs restart=on-failure after=sysinfod
+enrolled /System/Services/smbd.app/Run smbd restart=on-failure requires=network-up default=off class=sharing
 ondemand /System/Services/fontd.app/Run fontd
 session /System/Services/login.app/Run login
 ";
@@ -321,8 +333,8 @@ pub enum ConfigError {
     SessionRequired,
     /// More than [`MAX_SERVICES`] `service` directives were declared.
     TooManyServices,
-    /// A directive's trailing option was not a well-formed
-    /// `watchdog=<n>s` with a non-zero whole-second count.
+    /// A directive's `watchdog=<n>s` or `ready_within=<n>s` option was not a
+    /// non-zero whole-second count.
     MalformedInterval,
     /// A directive carried a trailing token that is not a `key=value`
     /// option, names an option the parser does not define for it, or gives
@@ -333,7 +345,8 @@ pub enum ConfigError {
     RepeatedOption,
     /// A directive's options contradict each other or its directive: an
     /// `immediate` provider or `ondemand` service, an ordered `ondemand`
-    /// service, or an order on a service that waits on a condition.
+    /// service, a `ready_within=` on a service that is not `notify`-ready, or
+    /// an order naming a service that waits on a condition.
     ConflictingOptions,
     /// An `after=` option named a service no earlier `service` or `enrolled`
     /// directive declares.
@@ -395,6 +408,11 @@ pub struct Launch<'a> {
     /// The comma-separated names of the services it is started after, empty
     /// for none.
     pub after: &'a str,
+    /// Whether the image's own enrolment layer enables it: `false` for an
+    /// `enrolled` line declaring `default=off`.
+    pub enabled_by_default: bool,
+    /// The kind of service it is, empty for none.
+    pub class: &'a str,
 }
 
 impl<'a> Launch<'a> {
@@ -411,6 +429,8 @@ impl<'a> Launch<'a> {
             readiness: ReadinessKind::Immediate,
             ready_within: tairix_init::DEFAULT_READY_WINDOW,
             after: "",
+            enabled_by_default: true,
+            class: "",
         }
     }
 
@@ -547,8 +567,10 @@ impl<'a> StartupConfig<'a> {
                     session = Some(launch);
                 }
                 "service" => {
-                    let launch =
-                        parse_launch(argument.ok_or(ConfigError::MissingArgument)?, false)?;
+                    let launch = parse_launch(
+                        argument.ok_or(ConfigError::MissingArgument)?,
+                        Directive::Service,
+                    )?;
                     ordered_after_declared(&launch, &services[..service_count], &[])?;
                     // `service` is repeatable; overflow fails closed rather
                     // than overrunning the fixed array.
@@ -559,8 +581,10 @@ impl<'a> StartupConfig<'a> {
                     service_count += 1;
                 }
                 "enrolled" => {
-                    let launch =
-                        parse_launch(argument.ok_or(ConfigError::MissingArgument)?, false)?;
+                    let launch = parse_launch(
+                        argument.ok_or(ConfigError::MissingArgument)?,
+                        Directive::Enrolled,
+                    )?;
                     ordered_after_declared(
                         &launch,
                         &services[..service_count],
@@ -573,7 +597,10 @@ impl<'a> StartupConfig<'a> {
                     enrolled_count += 1;
                 }
                 "ondemand" => {
-                    let launch = parse_launch(argument.ok_or(ConfigError::MissingArgument)?, true)?;
+                    let launch = parse_launch(
+                        argument.ok_or(ConfigError::MissingArgument)?,
+                        Directive::OnDemand,
+                    )?;
                     if ondemand_count >= MAX_ONDEMAND_SERVICES {
                         return Err(ConfigError::TooManyServices);
                     }
@@ -622,6 +649,15 @@ impl<'a> StartupConfig<'a> {
     #[must_use]
     pub fn enrolled(&self) -> &[Launch<'a>] {
         &self.enrolled[..self.enrolled_count]
+    }
+
+    /// The image's own enrolment layer: the name of every enrolled service
+    /// its line does not ship off.
+    pub fn enabled_by_image(&self) -> impl Iterator<Item = &'a str> + '_ {
+        self.enrolled()
+            .iter()
+            .filter(|entry| entry.enabled_by_default)
+            .map(|entry| service_name(entry.path))
     }
 
     /// The on-demand services, in declaration order. Each is registered so a
@@ -718,12 +754,22 @@ fn parse_after(list: &str) -> Result<&str, ConfigError> {
     Ok(list)
 }
 
-/// Parse a service argument — `<path> <account> [<key>=<value>…]` — into a
-/// validated [`Launch`], each option at most once.
-///
-/// `announced` is set for a directive whose service must announce its own
-/// readiness whatever its options say (`ondemand`).
-fn parse_launch(argument: &str, announced: bool) -> Result<Launch<'_>, ConfigError> {
+/// Which directive a launch line is.
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum Directive {
+    /// A boot-floor `service`.
+    Service,
+    /// An `enrolled` service, which the enrolment record governs.
+    Enrolled,
+    /// An `ondemand` service, which must announce its own readiness whatever
+    /// its options say.
+    OnDemand,
+}
+
+/// Parse a `directive`'s argument — `<path> <account> [<key>=<value>…]` —
+/// into a validated [`Launch`], each option at most once.
+fn parse_launch(argument: &str, directive: Directive) -> Result<Launch<'_>, ConfigError> {
+    let announced = directive == Directive::OnDemand;
     let mut fields = argument.split_whitespace();
     let (path, uid) = parse_target(&mut fields)?;
     let mut watchdog = None;
@@ -733,6 +779,8 @@ fn parse_launch(argument: &str, announced: bool) -> Result<Launch<'_>, ConfigErr
     let mut ready = None;
     let mut ready_within = None;
     let mut after = None;
+    let mut off_by_default = None;
+    let mut class = None;
     for option in fields {
         let (key, value) = option.split_once('=').ok_or(ConfigError::UnknownOption)?;
         let repeated = match key {
@@ -747,6 +795,10 @@ fn parse_launch(argument: &str, announced: bool) -> Result<Launch<'_>, ConfigErr
                 .replace(ReadinessKind::from_name(value).ok_or(ConfigError::UnknownOption)?)
                 .is_some(),
             "after" => after.replace(parse_after(value)?).is_some(),
+            "default" if value == "off" => off_by_default.replace(()).is_some(),
+            "class" if tairix_enrolment::validate_service_name(value).is_ok() => {
+                class.replace(value).is_some()
+            }
             _ => return Err(ConfigError::UnknownOption),
         };
         if repeated {
@@ -755,6 +807,11 @@ fn parse_launch(argument: &str, announced: bool) -> Result<Launch<'_>, ConfigErr
     }
     let plain = Launch::plain(path, uid);
     if announced && after.is_some() {
+        return Err(ConfigError::ConflictingOptions);
+    }
+    // Only the enrolment record can turn a service on, so only an enrolled
+    // one can ship off.
+    if off_by_default.is_some() && directive != Directive::Enrolled {
         return Err(ConfigError::ConflictingOptions);
     }
     let provides = provides.unwrap_or(plain.provides);
@@ -778,6 +835,8 @@ fn parse_launch(argument: &str, announced: bool) -> Result<Launch<'_>, ConfigErr
         readiness,
         ready_within: ready_within.unwrap_or(plain.ready_within),
         after: after.unwrap_or(plain.after),
+        enabled_by_default: off_by_default.is_none(),
+        class: class.unwrap_or(plain.class),
         ..plain
     })
 }
@@ -954,6 +1013,7 @@ mod tests {
                     )
                 },
                 Launch {
+                    restart: RestartPolicy::OnFailure,
                     readiness: ReadinessKind::Notify,
                     after: "sysinfod",
                     ..Launch::plain(
@@ -1012,6 +1072,13 @@ mod tests {
                     restart: RestartPolicy::OnFailure,
                     after: "sysinfod",
                     ..Launch::plain("/System/Services/smbfs.app/Run", tairix_users::SMBFS_UID.0)
+                },
+                Launch {
+                    restart: RestartPolicy::OnFailure,
+                    requires: network_up(),
+                    enabled_by_default: false,
+                    class: "sharing",
+                    ..Launch::plain("/System/Services/smbd.app/Run", tairix_users::SMBD_UID.0)
                 },
             ],
         );
@@ -1190,6 +1257,45 @@ mod tests {
             ),
             Err(ConfigError::UnknownOption),
         );
+    }
+
+    /// Only the enrolment record turns a service on, so only an enrolled
+    /// service ships off; anything else is a contradiction refused whole.
+    #[test]
+    fn an_enrolled_service_alone_ships_off() {
+        let text = "console\n\
+                    enrolled /System/Services/thermald.app/Run thermald default=off\n\
+                    enrolled /System/Services/timed.app/Run timed\n\
+                    session /x login\n";
+        let config = StartupConfig::parse(text).expect("parses");
+        assert!(!config.enrolled()[0].enabled_by_default);
+        assert!(config.enrolled()[1].enabled_by_default, "on unless it says");
+        assert!(config.enabled_by_image().eq(["timed"]), "the image's layer");
+        for (line, refusal) in [
+            (
+                "service /a.app/Run netstack default=off",
+                ConfigError::ConflictingOptions,
+            ),
+            (
+                "ondemand /a.app/Run fontd default=off",
+                ConfigError::ConflictingOptions,
+            ),
+            (
+                "enrolled /a.app/Run timed default=on",
+                ConfigError::UnknownOption,
+            ),
+            (
+                "enrolled /a.app/Run timed default=",
+                ConfigError::UnknownOption,
+            ),
+            (
+                "enrolled /a.app/Run timed default=off default=off",
+                ConfigError::RepeatedOption,
+            ),
+        ] {
+            let text = alloc::format!("console\n{line}\nsession /x login\n");
+            assert_eq!(StartupConfig::parse(&text), Err(refusal), "{line}");
+        }
     }
 
     /// A `notify` service may take longer than the default to come up when
@@ -1443,9 +1549,9 @@ mod tests {
         // to the floor is a conscious one.
         assert_eq!(MAX_SERVICES, 8);
         // The same derivation over the `enrolled` keyword: `timed`,
-        // `discoveryd`, `thermald` and `smbfs`.
+        // `discoveryd`, `thermald`, `smbfs` and `smbd`.
         assert_eq!(floor.enrolled().len(), MAX_ENROLLED_SERVICES);
-        assert_eq!(MAX_ENROLLED_SERVICES, 4);
+        assert_eq!(MAX_ENROLLED_SERVICES, 5);
         // And over `ondemand`: `fontd` alone.
         assert_eq!(floor.ondemand().len(), MAX_ONDEMAND_SERVICES);
         assert_eq!(MAX_ONDEMAND_SERVICES, 1);

@@ -27,11 +27,11 @@
 //!    database. So [`supervise`] reloads it **before each round**.
 //!
 //! Once the unlock resolves, the read returns either [`DbLoad::Present`]
-//! (wire the [`UsersAuthenticator`] and authenticate against it) or
+//! (wire a [`LiveAuthenticator`], which reads it again at every attempt) or
 //! [`DbLoad::Absent`] (an installer image, or an unlock that gave up — wire
 //! the fail-closed [`DenyAll`]).
 
-use crate::auth::{DenyAll, UsersAuthenticator};
+use crate::auth::{DenyAll, HashOffer, LiveAuthenticator};
 use crate::session::Authenticator;
 
 use tairix_users::UsersDb;
@@ -73,14 +73,17 @@ pub enum DbLoad {
 /// login screen without a second read; [`None`] on a round with no
 /// database, whose deny-all authenticator refuses every credential anyway.
 ///
-/// A [`DbLoad::Present`] round wires a [`UsersAuthenticator`]; a
-/// [`DbLoad::Absent`] round wires the fail-closed [`DenyAll`]. Reloading per round — rather than once at process start — is
-/// what lets a `login` spawned before the root is mounted pick
-/// up the database the instant it becomes available, instead of caching a
-/// stale answer for its whole lifetime (`plans/PI.md` P11).
-pub fn supervise<L, W, R>(mut load_db: L, mut wait: W, mut run_round: R)
+/// A [`DbLoad::Present`] round wires a [`LiveAuthenticator`] over `load_db`,
+/// so each attempt in it is verified against the database as it then stands
+/// and each verified password's NT hash is offered to `offer`;
+/// a [`DbLoad::Absent`] round wires the fail-closed [`DenyAll`]. Reloading per
+/// round — rather than once at process start — is what lets a `login` spawned
+/// before the root is mounted pick up the database the instant it becomes
+/// available, instead of caching a stale answer for its whole lifetime
+/// (`plans/PI.md` P11).
+pub fn supervise<L, W, R>(offer: &dyn HashOffer, load_db: L, mut wait: W, mut run_round: R)
 where
-    L: FnMut() -> DbLoad,
+    L: Fn() -> DbLoad,
     W: FnMut(),
     R: FnMut(&dyn Authenticator, Option<&UsersDb>) -> bool,
 {
@@ -93,7 +96,7 @@ where
             // task off the run queue.
             DbLoad::Pending => wait(),
             DbLoad::Present(db) => {
-                if !run_round(&UsersAuthenticator::new(&db), Some(&db)) {
+                if !run_round(&LiveAuthenticator::new(&load_db, offer), Some(&db)) {
                     return;
                 }
             }
@@ -109,6 +112,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::{supervise, DbLoad};
+    use crate::auth::HashOffer;
     use crate::session::Credentials;
 
     use alloc::vec;
@@ -117,9 +121,27 @@ mod tests {
     use tairix_caps::CapabilitySet;
     use tairix_users::{AccountState, Gid, Identity, Uid, UserRecord, UsersDb, MIN_ITERATIONS};
 
+    /// One NT hash offered: the uid, the record's digest and the hash.
+    type Offered = (u32, [u8; 32], [u8; 16]);
+
+    /// Every NT hash offered.
+    #[derive(Default)]
+    struct Offers(RefCell<vec::Vec<Offered>>);
+
+    impl HashOffer for Offers {
+        fn offer(&self, uid: Uid, digest: &[u8; 32], hash: &tairix_crypto::ntlm::NtHash) {
+            self.0.borrow_mut().push((uid.0, *digest, *hash.as_bytes()));
+        }
+    }
+
     /// A one-record database whose `root`/`root` account authenticates — the
     /// debug-image seed shape (`tools/mkimage`).
     fn db() -> UsersDb {
+        db_with(b"root")
+    }
+
+    /// The same account, its password `password`.
+    fn db_with(password: &[u8]) -> UsersDb {
         let record = UserRecord::with_password(
             Identity {
                 username: "root",
@@ -132,7 +154,7 @@ mod tests {
                 capabilities: CapabilitySet::empty(),
                 state: AccountState::Active,
             },
-            b"root",
+            password,
             [0x11; 16],
             MIN_ITERATIONS,
         )
@@ -151,7 +173,9 @@ mod tests {
         let loads = Cell::new(0u32);
         let waits = Cell::new(0u32);
         let outcomes = RefCell::new(vec![]);
+        let offers = Offers::default();
         supervise(
+            &offers,
             || {
                 let n = loads.get();
                 loads.set(n + 1);
@@ -189,7 +213,9 @@ mod tests {
     fn an_absent_database_prompts_deny_all_without_waiting() {
         let waits = Cell::new(0u32);
         let denied = Cell::new(false);
+        let offers = Offers::default();
         supervise(
+            &offers,
             || DbLoad::Absent,
             || waits.set(waits.get() + 1),
             |authenticator, _db| {
@@ -219,7 +245,9 @@ mod tests {
     fn the_users_database_is_reloaded_before_each_round() {
         let calls = Cell::new(0u32);
         let outcomes = RefCell::new(vec![]);
+        let offers = Offers::default();
         supervise(
+            &offers,
             || {
                 if calls.get() >= 1 {
                     DbLoad::Present(db())
@@ -244,13 +272,14 @@ mod tests {
         assert_eq!(outcomes.into_inner(), vec![false, true]);
     }
 
-    /// The round is handed the same database its authenticator verifies
-    /// against, so a graphical round lists exactly the accounts that round
-    /// could authenticate — never a separately-read, possibly stale one.
+    /// The round is handed the database read to start it, so a graphical
+    /// round lists the machine's accounts without a second read.
     #[test]
-    fn the_round_receives_the_database_it_authenticates_against() {
+    fn the_round_receives_the_database_read_for_it() {
         let seen = RefCell::new(vec![]);
+        let offers = Offers::default();
         supervise(
+            &offers,
             || DbLoad::Present(db()),
             || {},
             |_authenticator, database| {
@@ -262,13 +291,87 @@ mod tests {
         assert_eq!(seen.into_inner(), vec![Some(1)]);
     }
 
+    /// A round lasts as long as its session, and verifies the lock screen and
+    /// every elevation too: a password reset, or an account locked, while it
+    /// runs takes effect at the very next attempt.
+    #[test]
+    fn a_password_reset_during_a_round_refuses_the_old_password_at_once() {
+        let reset = Cell::new(false);
+        let outcomes = RefCell::new(vec![]);
+        let offers = Offers::default();
+        supervise(
+            &offers,
+            || {
+                let password: &[u8] = if reset.get() { b"fresh" } else { b"root" };
+                DbLoad::Present(db_with(password))
+            },
+            || {},
+            |authenticator, _db| {
+                let attempt = |password| {
+                    authenticator
+                        .authenticate(&Credentials {
+                            username: "root",
+                            password: Secret::new(password),
+                        })
+                        .is_ok()
+                };
+                outcomes.borrow_mut().push(attempt("root"));
+                reset.set(true);
+                outcomes.borrow_mut().push(attempt("root"));
+                outcomes.borrow_mut().push(attempt("fresh"));
+                false
+            },
+        );
+        assert_eq!(outcomes.into_inner(), vec![true, false, true]);
+    }
+
+    /// A verified password's NT hash is offered with the digest of the record
+    /// it verified against; a refused one offers nothing.
+    #[test]
+    fn a_verified_password_offers_its_nt_hash_for_the_record_it_matched() {
+        let offers = Offers::default();
+        supervise(
+            &offers,
+            || DbLoad::Present(db()),
+            || {},
+            |authenticator, _db| {
+                let attempt = |password| {
+                    authenticator
+                        .authenticate(&Credentials {
+                            username: "root",
+                            password: Secret::new(password),
+                        })
+                        .is_ok()
+                };
+                assert!(!attempt("wrong"));
+                assert!(attempt("root"));
+                assert!(authenticator
+                    .authenticate_uid(0, Secret::new("root"))
+                    .is_ok());
+                false
+            },
+        );
+        let tairix_users::StoredPassword::Password(record) = db().records()[0].password().clone()
+        else {
+            panic!("the fixture holds a password");
+        };
+        let expected = (
+            0,
+            record.digest(),
+            *tairix_crypto::ntlm::NtHash::of_password("root").as_bytes(),
+        );
+        assert_eq!(offers.0.into_inner(), vec![expected, expected]);
+    }
+
     /// A round with no database is told so, rather than being handed an
     /// invented empty one it could not tell apart from a real machine with
     /// no accounts.
     #[test]
     fn a_round_with_no_database_is_handed_none() {
         let seen = RefCell::new(vec![]);
+        let offers = Offers::default();
         supervise(
+            &offers,
             || DbLoad::Absent,
             || {},
             |_authenticator, database| {
@@ -285,7 +388,9 @@ mod tests {
     fn a_dead_console_returns_after_one_round() {
         let loads = Cell::new(0u32);
         let rounds = Cell::new(0u32);
+        let offers = Offers::default();
         supervise(
+            &offers,
             || {
                 loads.set(loads.get() + 1);
                 DbLoad::Absent

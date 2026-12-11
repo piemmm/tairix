@@ -43,7 +43,7 @@ mod program {
     };
     use tairix_abi::reply::{decode_status_reply, STATUS_REPLY_LEN};
     use tairix_abi::settings_ipc::{
-        decode_reply, encode_read, encode_set, set_request_len, READ_REQUEST_LEN,
+        decode_reply, encode_read, encode_set, set_request_len, Setting, READ_REQUEST_LEN,
         SETTINGS_ENDPOINT, SETTINGS_REPLY_MAX,
     };
     use tairix_abi::Errno;
@@ -51,8 +51,8 @@ mod program {
     use tairix_help::BundleHelp;
     use tairix_rt::io::{write_stderr_line, Stderr, Stdout};
 
-    /// The production [`Documents`]: the machine configuration's layers
-    /// through the VFS, and the settings service for the rest.
+    /// The production [`Documents`]: the world-readable documents as the
+    /// kernel reads them, and the settings service for the rest.
     struct Service;
 
     /// A zeroed buffer of `len` bytes, or the refusal when the heap cannot
@@ -77,11 +77,13 @@ mod program {
     impl Documents for Service {
         fn read(&self, which: SystemConfigFile) -> Result<String, Errno> {
             match which {
-                SystemConfigFile::System => which
-                    .read_effective(|path| {
-                        tairix_rt::read_document(path.as_bytes(), tairix_sysconfig::MAX_CONFIG_LEN)
-                    })
-                    .map(Option::unwrap_or_default),
+                // World-readable, so the kernel reads it under no authority.
+                SystemConfigFile::System | SystemConfigFile::Sharing => {
+                    let mut text = buffer(which.max_len())?;
+                    let len = tairix_rt::system_config_read(which, &mut text)?;
+                    text.truncate(len);
+                    String::from_utf8(text).map_err(|_| Errno::OutOfRange)
+                }
                 // Not open: it names the machine's hardware and addresses.
                 SystemConfigFile::Network => {
                     let mut request = [0u8; READ_REQUEST_LEN];
@@ -94,7 +96,7 @@ mod program {
         fn change(
             &self,
             which: SystemConfigFile,
-            settings: &[(&str, &str)],
+            settings: &[Setting<'_>],
         ) -> Result<String, Errno> {
             let mut request = buffer(set_request_len(settings))?;
             let len = encode_set(which, settings, &mut request)?;

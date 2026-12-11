@@ -72,16 +72,35 @@ controlo — montar e desmontar cabem ao gestor de ficheiros e ao comando
 `mount` — e um volume cujo formato não tem uma capacidade fixa di-lo em vez de
 mostrar uma barra. O `df` reporta os mesmos números numa shell.
 
-**Sharing** lista as partilhas de rede ligadas que consegue ver, pela ordem
+**Sharing** tem três painéis. *Sharing* lista os serviços que este computador
+oferece a outros computadores, cada um com uma caixa que o ativa ou desativa de
+forma permanente e uma palavra que indica o seu estado; ativar ou desativar um
+deles pede uma conta autorizada a fazê-lo. *Options…* ao lado de um serviço abre
+o respetivo painel.
+
+*File Sharing* lista as pastas que este computador partilha. Para cada uma,
+escolhe até onde podem chegar cada conta e grupo, e todos os outros —
+*Read & Write*, *Read Only* ou *No Access* — e ninguém vai além do que as
+permissões da própria pasta permitem. *Add folder…* partilha outra pasta dentro
+de /Users ou /Storage, e *Remove share* deixa de partilhar uma. *SMB SIGN-IN*
+define que contas podem iniciar sessão nestas partilhas a partir de outro
+computador: *Show Accounts…* lê-as, e uma conta que ative pode fazê-lo assim que
+voltar a iniciar sessão aqui, ou de imediato se escrever a palavra-passe dela. O
+início de sessão só pode ser ativado para uma conta ativa num disco de sistema
+cifrado. As alterações esperam por *Apply*, que pede uma conta autorizada a
+fazê-las e altera, de cada vez, ou as partilhas ou o início de sessão de uma só
+conta. O painel mostra o endereço pelo qual os outros computadores chegam a
+este.
+
+*Network Shares* lista as partilhas de rede ligadas que consegue ver, pela ordem
 em que as procuraria — o nome de cada uma, o computador em que está, onde é
-mostrada, se é só de leitura ou
-*shared by an administrator*, e se o seu servidor está *connected*, *reconnecting*,
-*unreachable* ou *degraded* — e define a versão mais antiga do SMB com que se
-pode chegar a uma partilha; a alteração espera por *Apply*, que pede uma conta
-autorizada a fazê-la. Todas as ligações são cifradas, seja qual for a versão
-escolhida. Ligue uma partilha com `mount` e
-desligue-a com `unmount`; este computador ainda não oferece nada a
-outras máquinas.
+mostrada, se é só de leitura ou *shared by an administrator*, e se o seu
+servidor está *connected*, *reconnecting*, *unreachable* ou *degraded*, ou se a
+partilha está *unavailable (lost)* e tem de ser ligada de novo — e define a
+versão mais antiga do SMB com que se pode chegar a uma partilha; a alteração
+espera por *Apply*, que pede uma conta autorizada a fazê-la. Todas as ligações
+são cifradas, seja qual for a versão escolhida. Ligue uma partilha com `mount` e
+desligue-a com `unmount`.
 
 **Files** define como funciona o gestor de ficheiros: onde se abre uma
 janela nova e como mostra e ordena o que lista, se mostra a coluna de locais e

@@ -8,14 +8,14 @@ use tairix_abi::imageattach::ImageAccess;
 use tairix_abi::netshare_ipc::{
     DialectFloor, ShareHost, ShareSource, SHARE_SOURCE_PREFIX, SMB_PORT,
 };
-use tairix_abi::volume::{validate_volume_name, FormatName, ReplayAnswer, VolumeFsTypes};
+use tairix_abi::volume::{validate_volume_name, FormatName, ReplayAnswer, Spelling, VolumeFsTypes};
 use tairix_abi::STORAGE_CATALOG;
 use tairix_util::count::{parse_decimal, parse_port};
 use tairix_util::getopt::{Arg, Opt, Order, Scan, Takes};
 use tairix_util::mode::Mode;
 
 use crate::error::MountError;
-use tairix_netshare::credentials::holds_password;
+use tairix_netshare::credentials::{echoes_password, holds_password};
 
 /// One thing the `mount` tool can do, read from arguments living for `'a`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -172,7 +172,12 @@ impl TypeFilter {
         if self.list.is_empty() {
             return true;
         }
-        let same = |name: &str| FormatName::names(name, fstype, self.exact);
+        let spelling = if self.exact {
+            Spelling::Exact
+        } else {
+            Spelling::Caseless
+        };
+        let same = |name: &str| FormatName::names(name, fstype, spelling);
         let (negated, named) = match self.list.strip_prefix("no") {
             Some(rest) => (true, rest),
             None => (false, self.list.as_str()),
@@ -421,6 +426,7 @@ fn share_request<'a>(
             ShareOption::Gid(owner) => gid = Some(owner),
             ShareOption::DirMode(mode) => dir_mode = Some(mode),
             ShareOption::FileMode(mode) => file_mode = Some(mode),
+            ShareOption::Enforced => {}
         }
     }
     let explicit = uid.is_some() || gid.is_some() || dir_mode.is_some() || file_mode.is_some();
@@ -526,7 +532,13 @@ impl<'a> Asked<'a> {
     fn scan(args: &'a [&'a str]) -> Result<Option<Self>, MountError> {
         let mut asked = Self::default();
         for arg in Scan::new(OPTIONS, args, Order::Permute) {
-            let arg = arg.map_err(MountError::Option)?;
+            let arg = arg.map_err(|refusal| {
+                if echoes_password(&refusal) {
+                    MountError::PasswordGiven
+                } else {
+                    MountError::Option(refusal)
+                }
+            })?;
             asked.asks_a_mount |= matches!(
                 arg,
                 Arg::Opt(Flag::ReadOnly | Flag::ReadWrite | Flag::Options, _)
@@ -572,7 +584,7 @@ impl<'a> Asked<'a> {
             match MountOption::parse(element)? {
                 MountOption::ReadOnly(asked) => self.writability.read_only = asked,
                 MountOption::Name(asked) => self.name = Some(String::from(asked)),
-                MountOption::NoExec | MountOption::Enforced => {}
+                MountOption::NoExec => {}
                 MountOption::Loop => self.specific.looped = true,
                 MountOption::Share(option) => self.specific.share.push((key(element), option)),
             }
@@ -611,9 +623,6 @@ enum MountOption<'a> {
     Name(&'a str),
     /// `noexec`, what every volume `mount` mounts is.
     NoExec,
-    /// What every share mount does anyway: encrypted (`seal`), at the
-    /// machine's floor (`vers=default`).
-    Enforced,
     /// `loop`, what a disk image is mounted as anyway.
     Loop,
     /// One only a share takes.
@@ -633,6 +642,9 @@ enum ShareOption<'a> {
     Gid(Owner),
     DirMode(u16),
     FileMode(u16),
+    /// What every share mount does anyway: encrypted (`seal`), at the
+    /// machine's floor (`vers=default`).
+    Enforced,
 }
 
 impl<'a> MountOption<'a> {
@@ -656,7 +668,7 @@ impl<'a> MountOption<'a> {
             "noexec" => return Ok(Self::NoExec),
             "loop" => return Ok(Self::Loop),
             "shared" => return share(ShareOption::Shared),
-            "seal" | "vers=default" => return Ok(Self::Enforced),
+            "seal" | "vers=default" => return share(ShareOption::Enforced),
             _ => {}
         }
         let (key, value) = element.split_once('=').ok_or_else(bad)?;
@@ -1120,6 +1132,11 @@ mod tests {
             refused(&["--read-only=1", "a"]),
             "option '--read-only' doesn't allow an argument"
         );
+        // An option it does not know, or cannot tell, whose argument holds a
+        // password is refused as the password, never echoed.
+        for args in [&["--opitons=user=ada%pw", "a"][..], &["--re=ada%pw", "a"]] {
+            assert_eq!(parse(args), Err(MountError::PasswordGiven), "{args:?}");
+        }
     }
 
     /// `getopt_long` reads `mount --read-o --ty=affs` as
@@ -1409,6 +1426,13 @@ mod tests {
             Err(MountError::BadOption(String::from("dom"))),
             "a share's option beside an image, named as written"
         );
+        for (options, key) in [("seal", "seal"), ("ro,vers=default", "vers")] {
+            assert_eq!(
+                parse(&["-o", options, "disk.adf"]),
+                Err(MountError::BadOption(String::from(key))),
+                "what only a share does is no option for an image: {options}"
+            );
+        }
         assert_eq!(parse(&["-o", "user=ada"]), Err(MountError::Usage));
     }
 

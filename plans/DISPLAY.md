@@ -725,7 +725,7 @@ Sub-stages, each shipped complete (code + tests + docs, §7 gate green):
   attested `CAP_SYSINFO_HW` and serves the Switchboard's graphics reading
   through `sysinfod`, `plans/NEW-SWITCHBOARD.md` Q3), every reserved tail
   zero-checked) and the reserved `DISPLAY_ENDPOINT`
-  (`0x0D15_1001`, in `is_reserved_endpoint`; one endpoint — the service
+  (`0x0D15_1001`, the system account's in `reserved_owner`; one endpoint — the service
   carries seat ids in-protocol, so a later multi-GPU broker is additive,
   not a v2); the shared `lib/abi::reply` status frame (hoisted from the
   seatmgr module, §2.2); the `lib/display` crate hosting **both** halves

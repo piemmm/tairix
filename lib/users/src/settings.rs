@@ -52,7 +52,7 @@ impl SettingsDir {
 }
 
 /// Every service's directory under `/System/Settings`.
-pub const SETTINGS_DIRS: [SettingsDir; 4] = [
+pub const SETTINGS_DIRS: [SettingsDir; 5] = [
     SettingsDir {
         path: SystemConfigFile::System.dir(),
         mode: 0o755,
@@ -64,6 +64,14 @@ pub const SETTINGS_DIRS: [SettingsDir; 4] = [
     SettingsDir {
         path: SystemConfigFile::Network.dir(),
         mode: 0o750,
+        uid: SETTINGSD_UID,
+        gid: SERVICES_GID,
+    },
+    // Every principal reads which folders are shared and with whom, and only
+    // the settings service writes it.
+    SettingsDir {
+        path: SystemConfigFile::Sharing.dir(),
+        mode: 0o755,
         uid: SETTINGSD_UID,
         gid: SERVICES_GID,
     },
@@ -87,6 +95,7 @@ pub const fn document_dir(which: SystemConfigFile) -> SettingsDir {
     match which {
         SystemConfigFile::System => SETTINGS_DIRS[0],
         SystemConfigFile::Network => SETTINGS_DIRS[1],
+        SystemConfigFile::Sharing => SETTINGS_DIRS[2],
     }
 }
 
@@ -112,7 +121,7 @@ pub fn provision_default_dirs<T>(tree: &mut T, volume: NodeId) -> Result<(), Sha
 where
     T: ShapeTree + ?Sized,
 {
-    for which in [SystemConfigFile::System, SystemConfigFile::Network] {
+    for which in SystemConfigFile::ALL {
         let path = which.volume_path();
         let dirs = path.rsplit_once('/').map_or("", |(dirs, _)| dirs);
         let (above, leaf) = dirs.rsplit_once('/').unwrap_or(("", dirs));

@@ -19,7 +19,8 @@ use crate::file::create::{
     Durable, MaximalAccess, OplockLevel,
 };
 use crate::file::dir::{
-    write_entries, EntryRecord, ListingFlags, QueryDirectoryRequest, QueryDirectoryResponse,
+    write_entries, EntryRecord, ListClass, ListingFlags, QueryDirectoryRequest,
+    QueryDirectoryResponse,
 };
 use crate::file::info::{
     BasicInfo, BasicUpdate, Class, DispositionInfo, EndOfFileInfo, FsAbilities, FsAttribute,
@@ -30,7 +31,9 @@ use crate::file::io::{
     CloseRequest, CloseResponse, ClosedAttributes, FlushRequest, ReadRequest, ReadResponse,
     WriteRequest, WriteResponse,
 };
-use crate::file::lease::{BreakNotice, Lease, LeaseAck, LeaseBreak, LeaseKey, LeaseState};
+use crate::file::lease::{
+    BreakNotice, Lease, LeaseAck, LeaseBreak, LeaseKey, LeaseState, LeaseVersion,
+};
 use crate::file::name::SharePath;
 use crate::file::notify::{
     write_changes, Action, Change, ChangeNotifyRequest, ChangeNotifyResponse, NotifyFilter,
@@ -1005,6 +1008,7 @@ impl Share {
             parent: asked.parent,
             epoch: entry.epoch,
             breaking: entry.breaking_to.is_some(),
+            version: asked.version,
         }))
     }
 
@@ -1091,6 +1095,9 @@ impl Share {
                     parent: request.lease.and_then(|lease| lease.parent),
                     epoch: entry.epoch,
                     breaking: entry.breaking_to.is_some(),
+                    version: request
+                        .lease
+                        .map_or(LeaseVersion::Two, |lease| lease.version),
                 })
             }
             None => None,
@@ -1349,7 +1356,7 @@ impl Share {
             });
         }
         let mut enc = Encoder::new();
-        write_entries(&mut enc, &records);
+        write_entries(&mut enc, ListClass::IdBothDirectory, &records);
         let output = enc.finish()?;
         self.opens[at].listed = start + count;
         done(|enc| QueryDirectoryResponse { output: &output }.encode(enc))
@@ -1411,7 +1418,7 @@ impl Share {
                 bytes_per_sector: 512,
             }
             .encode(&mut enc),
-            Class::Rename | Class::Disposition | Class::EndOfFile => {
+            Class::Rename | Class::Disposition | Class::EndOfFile | Class::Other(..) => {
                 return Err(NtStatus::INVALID_INFO_CLASS.into());
             }
         }

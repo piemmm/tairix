@@ -355,6 +355,9 @@ struct Data {
     marks: Vec<(u32, u32)>,
     /// The Hangul syllables, which decompose by arithmetic, not by mapping.
     syllables: (u32, u32),
+    /// Each simple uppercase mapping of one UTF-16 unit to another, in code
+    /// point order.
+    uppercase: Vec<(u32, u32)>,
 }
 
 impl Data {
@@ -363,13 +366,21 @@ impl Data {
         let mut compatibility = BTreeMap::new();
         let mut classes = BTreeMap::new();
         let mut marks = Vec::new();
+        let mut uppercase = Vec::new();
         let (mut first_syllable, mut last_syllable) = (None, None);
         for line in text.lines() {
             let fields: Vec<&str> = line.split(';').collect();
-            let [code, name, category, class, _, mapping, ..] = fields[..] else {
+            let [code, name, category, class, _, mapping, _, _, _, _, _, _, upper, ..] = fields[..]
+            else {
                 return Err(format!("unicode: short UnicodeData line `{line}`"));
             };
             let code = code_point(code)?;
+            if !upper.is_empty() {
+                let upper = code_point(upper)?;
+                if u16::try_from(code).is_ok() && u16::try_from(upper).is_ok() {
+                    uppercase.push((code, upper));
+                }
+            }
             match name {
                 "<Hangul Syllable, First>" => first_syllable = Some(code),
                 "<Hangul Syllable, Last>" => last_syllable = Some(code),
@@ -413,6 +424,7 @@ impl Data {
             classes,
             marks: merged(marks),
             syllables: (first, last),
+            uppercase,
         };
         // The runtime decomposes a syllable by arithmetic before any mapping
         // is looked up, so no mapping may reach one.
@@ -897,6 +909,7 @@ fn generate(root: &Path) -> Result<String, String> {
     push_ranges(&mut out, "XID_START", &xid_start);
     out.push_str("\n/// The `XID_Continue` code points: those an identifier may go on with.\n");
     push_ranges(&mut out, "XID_CONTINUE", &xid_continue);
+    push_uppercase(&mut out, &uppercase_runs(&data.uppercase)?);
     emit_normalization(&mut out, root, &data, &stringprep.unassigned)?;
     emit_stringprep(&mut out, root, &data, &stringprep)?;
     Ok(out)
@@ -1115,6 +1128,74 @@ fn literal(value: u64, digits: usize) -> String {
     format!("0x{grouped}")
 }
 
+/// One run of simple uppercase mappings: every `stride`-th code point from
+/// `first` through `last` maps to itself plus `delta`, modulo 2^16.
+#[derive(Debug, PartialEq, Eq)]
+struct CaseRun {
+    first: u32,
+    last: u32,
+    stride: u32,
+    delta: u16,
+}
+
+/// `mappings`, in code point order, folded into disjoint runs: a run of
+/// stride two takes the next code point two on only when the one between
+/// maps to nothing, so no code point lies within a run it does not belong
+/// to.
+fn uppercase_runs(mappings: &[(u32, u32)]) -> Result<Vec<CaseRun>, String> {
+    let unit = |code: u32| {
+        u16::try_from(code).map_err(|_| format!("unicode: U+{code:04X} is not one UTF-16 unit"))
+    };
+    let mut runs: Vec<CaseRun> = Vec::new();
+    for &(code, upper) in mappings {
+        if runs.last().is_some_and(|run| code <= run.last) {
+            return Err(format!(
+                "unicode: U+{code:04X}'s case mapping is out of order"
+            ));
+        }
+        let delta = unit(upper)?.wrapping_sub(unit(code)?);
+        if let Some(run) = runs.last_mut().filter(|run| run.delta == delta) {
+            if run.first == run.last && code - run.last <= 2 {
+                run.stride = code - run.last;
+                run.last = code;
+                continue;
+            }
+            if code - run.last == run.stride {
+                run.last = code;
+                continue;
+            }
+        }
+        runs.push(CaseRun {
+            first: code,
+            last: code,
+            stride: 1,
+            delta,
+        });
+    }
+    Ok(runs)
+}
+
+fn push_uppercase(out: &mut String, runs: &[CaseRun]) {
+    out.push_str(
+        "\n/// Each simple uppercase mapping of one UTF-16 unit to another, as\n\
+         /// `(first, last, stride, delta)` runs in code point order: every `stride`-th\n\
+         /// code point from `first` through `last` maps to itself plus `delta`,\n\
+         /// modulo 2^16. No code point lies within a run it does not belong to.\n\
+         pub(crate) const SIMPLE_UPPERCASE: &[(u16, u16, u8, u16)] = &[\n",
+    );
+    for run in runs {
+        let _ = writeln!(
+            out,
+            "    ({}, {}, {}, {}),",
+            literal(u64::from(run.first), 4),
+            literal(u64::from(run.last), 4),
+            run.stride,
+            literal(u64::from(run.delta), 4)
+        );
+    }
+    out.push_str("];\n");
+}
+
 fn push_ranges(out: &mut String, name: &str, ranges: &[(u32, u32)]) {
     let _ = writeln!(out, "pub(crate) const {name}: &[(u32, u32)] = &[");
     for (first, last) in ranges {
@@ -1169,6 +1250,39 @@ mod tests {
         3392;SQUARE MHZ;So;0;L;<square> 1EC7 0048;;;;N;;;;;\n\
         AC00;<Hangul Syllable, First>;Lo;0;L;;;;;N;;;;;\n\
         D7A3;<Hangul Syllable, Last>;Lo;0;L;;;;;N;;;;;\n";
+
+    #[test]
+    fn case_mappings_fold_into_disjoint_runs() {
+        let data = Data::read(FRAGMENT).expect("well-formed");
+        assert_eq!(data.uppercase, [(0x65, 0x45)]);
+        let mappings: Vec<(u32, u32)> = (0x61..=0x7a)
+            .map(|code| (code, code - 0x20))
+            .chain((0x101..=0x107).step_by(2).map(|code| (code, code - 1)))
+            .chain([(0x108, 0x107), (0x10a, 0x109)])
+            .chain([(0x10d, 0x10c), (0x10e, 0x100), (0x10f, 0x10e)])
+            .collect();
+        let run = |first, last, stride, delta| CaseRun {
+            first,
+            last,
+            stride,
+            delta,
+        };
+        assert_eq!(
+            uppercase_runs(&mappings),
+            Ok(vec![
+                run(0x61, 0x7a, 1, 0xffe0),
+                run(0x101, 0x107, 2, 0xffff),
+                run(0x108, 0x10a, 2, 0xffff),
+                run(0x10d, 0x10d, 1, 0xffff),
+                run(0x10e, 0x10e, 1, 0xfff2),
+                run(0x10f, 0x10f, 1, 0xffff),
+            ]),
+            "a run takes only the code point its stride reaches next, and none across one \
+             mapped otherwise"
+        );
+        assert!(uppercase_runs(&[(0x62, 0x42), (0x61, 0x41)]).is_err());
+        assert!(uppercase_runs(&[(0x1_0428, 0x1_0400)]).is_err());
+    }
 
     #[test]
     fn decompositions_expand_fully_each_way() {

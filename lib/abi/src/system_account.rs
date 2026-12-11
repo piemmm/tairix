@@ -41,3 +41,7 @@ pub const SETTINGSD_UID: u32 = 22;
 pub const THERMALD_UID: u32 = 23;
 /// The network-share service.
 pub const SMBFS_UID: u32 = 24;
+/// The journal service.
+pub const JOURNALD_UID: u32 = 25;
+/// The SMB file server.
+pub const SMBD_UID: u32 = 26;

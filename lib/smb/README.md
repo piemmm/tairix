@@ -2,8 +2,9 @@
 
 Stability tier: **experimental**.
 
-The SMB 3 protocol engine (`plans/SMB.md`): what the sandboxed `smbfs` worker
-runs. Pure — no I/O, clock or randomness; the host passes in the bytes a
+The SMB 3 protocol engine (`plans/SMB.md`, `plans/SHARING.md`): what the
+sandboxed `smbfs` worker runs as a client and `smbd`'s protocol worker runs as
+a server. Pure — no I/O, clock or randomness; the host passes in the bytes a
 socket read and the random bytes a session needs.
 
 ## What it covers
@@ -38,8 +39,16 @@ socket read and the random bytes a session needs.
   acknowledgment; the name mapping both TAIRiX and SMB carry, and exact
   FILETIME times.
 - `rpc` — connection-oriented DCE/RPC over a named pipe, NDR for
-  `NetrShareEnum` level 1, and `ShareListing`, the whole share listing as
-  requests on `IPC$`.
+  `NetrShareEnum` level 1 and `NetrShareGetInfo`, and `ShareListing`, the
+  whole share listing as requests on `IPC$`.
+- `ntlm::acceptor` — the NTLMv2 acceptor: a standalone server's challenge,
+  the `AUTHENTICATE_MESSAGE` read for the kernel to verify, the MIC and the
+  mechListMICs.
+- `server` — the server engine: one client connection's negotiation,
+  sign-in, credits, compounds, trees and file commands, asking its driver for
+  verification, share decisions and file operations (`server::op`); `IPC$`'s
+  `srvsvc`; and, under `test-support`, a test system serving a share from
+  memory.
 
 ## Guarantees
 

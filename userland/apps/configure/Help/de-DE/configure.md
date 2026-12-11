@@ -4,7 +4,7 @@ configure — die Einstellungen des Rechners lesen und setzen
 
 ## SYNOPSIS
 
-`configure [<key> [<value> [<key> <value>]...]]`
+`configure [<key> [<value> [<key> <value>]...] [--expect <key>=<value>]...]`
 
 ## DESCRIPTION
 
@@ -41,6 +41,11 @@ Auswahl abgelehnt und ändert nichts.
   die Desktop-Sitzung und fällt auf die Textanmeldung zurück, wenn die
   Maschine keine ausführen kann; `text` startet die Shell des Kontos —
   der Desktop läuft nur aus einer grafischen Anmeldung.
+- `os.hostname` — ein Hostname wie `desk` oder `desk.example.org`:
+  der Name dieses Computers, standardmäßig `tairix`. Netzwerke, die auf
+  Veröffentlichen eingestellt sind, kündigen den Computer unter dem
+  ersten Label des Namens an, und sein Dateiserver antwortet auf dieses
+  Label; beide folgen einer Änderung sofort.
 - `cache.all` — `on` oder `off`: der Haupt-Caching-Schalter. `on` (die
   Vorgabe) lässt jede Cache-Klasse unten ihrer eigenen Einstellung
   folgen; `off` ist eine Obergrenze, die jeden Speicher-Cache
@@ -209,8 +214,47 @@ Schnittstelle stilllegt. Eine Schnittstelle, die weder mit `match.mac`
 noch mit `match.node` gespeichert wurde, kann nie an ein Gerät gebunden
 werden; sie wird daher gespeichert und die Ablehnung genannt.
 
+Ein Schlüssel, der in keiner der beiden Listen steht, wird in einem dritten
+Register gesucht: in den Ordnern, die dieser Rechner im Netzwerk freigibt,
+abgelegt unter `/System/Settings/Sharing/shares.conf`. Seine Schlüssel
+lauten `share.<id>.<setting>`, wobei `<id>` ein kurzer Name ist, den Sie
+für die Freigabe wählen (höchstens 16 Kleinbuchstaben, Ziffern und `-`),
+und `<setting>` einer der folgenden ist:
+
+- `name` — der Name, unter dem andere Rechner die Freigabe erreichen:
+  höchstens 80 Zeichen, darunter keines von `\ / : * ? " < > |`, nicht
+  auf `$` endend und ohne Rücksicht auf Groß- und Kleinschreibung vom
+  Namen jeder anderen Freigabe verschieden.
+- `path` — der freigegebene Ordner, unterhalb von `/Users` oder `/Storage`.
+- `user.<uid>` — `rw`, `ro` oder `none`: wie weit der Zugriff des Kontos
+  mit dieser Benutzerkennung auf die Freigabe reicht.
+- `group.<gid>` — dasselbe für die Mitglieder dieser Gruppe.
+- `others` — dasselbe für jedes andere Konto.
+
+Der eigene Eintrag eines Kontos entscheidet, wie weit sein Zugriff auf
+eine Freigabe reicht; fehlt er, dann der großzügigste Eintrag seiner
+Gruppen; fehlen auch solche, dann `others`; und fehlt auch dieser, hat
+das Konto keinen Zugriff. Eine Freigabe schränkt immer nur ein, was ein
+Konto tun darf: Eine Datei, die das Konto nicht ändern darf, bleibt auch
+in einer Freigabe unverändert, in die es schreiben darf.
+
+Jedes Konto darf die Freigaben lesen; ändern darf sie nur ein
+Administrator. Wie die Netzwerkeinstellungen haben sie keine Vorgaben,
+daher entfernt ein leerer Wert eine Einstellung, und eine Freigabe, deren
+Einstellungen alle entfernt sind, ist nicht mehr freigegeben. Jede Freigabe
+braucht einen Namen und einen Ordner: Eine Änderung, die eine Freigabe
+ohne Namen oder ohne Ordner hinterließe, wird abgelehnt, und nichts wird
+gespeichert.
+
 ## OPTIONS
 
+- `--expect <key>=<value>` — `<key>` nur ändern, solange er noch
+  `<value>` hat. Hat eine andere Änderung ihn seither verstellt, wird
+  überhaupt nichts geändert, und `configure` sagt, welche Einstellungen
+  verstellt wurden und welchen Wert sie jetzt haben. Geben Sie eines für
+  jeden Schlüssel an, dessen aktueller Wert der Entscheidung über die
+  Änderung zugrunde lag; der Schlüssel muss einer sein, den die
+  Befehlszeile setzt.
 - `-h, -?` — die Kurzhilfe dieses Befehls anzeigen.
 
 ## EXAMPLES
@@ -237,6 +281,13 @@ werden; sie wird daher gespeichert und die Ablehnung genannt.
   — `wan` von statischer Adressierung auf DHCP umstellen.
 - `configure wan.dns.servers 9.9.9.9,2001:db8::53` — die rekursiven
   DNS-Server setzen, die auf `wan` verwendet werden.
+- `configure --expect smb.dialect.floor=3.0 smb.dialect.floor 3.1.1` —
+  die SMB-Untergrenze anheben, es sei denn, jemand anderes hat sie
+  zuerst geändert.
+- `configure share.photos.name 'Family Photos' share.photos.path /Users/ada/Pictures share.photos.others ro`
+  — einen Ordner freigeben, den jedes Konto lesen darf.
+- `configure share.photos.user.1001 rw` — dem Konto mit der
+  Benutzerkennung 1001 erlauben, die Dateien dieser Freigabe zu ändern.
 
 ## EXIT STATUS
 
@@ -245,9 +296,11 @@ werden; sie wird daher gespeichert und die Ablehnung genannt.
   (z. B. darf der Aufrufer die Einstellungen des Rechners nicht ändern
   oder seine Netzwerkeinstellungen nicht lesen), der Schlüssel ist
   unbekannt, der Wert liegt außerhalb der Menge des Schlüssels, die
-  Änderung würde die Netzwerkkonfiguration widersprüchlich hinterlassen,
-  oder die Ausgabe konnte nicht zugestellt werden. Eine nicht verstandene
-  Befehlszeile endet ebenfalls mit `1`.
+  Änderung würde die Netzwerkkonfiguration oder die Freigaben
+  widersprüchlich hinterlassen, eine Einstellung hatte nicht mehr den
+  Wert, den ein `--expect` nannte, oder die Ausgabe konnte nicht
+  zugestellt werden. Eine nicht verstandene Befehlszeile endet ebenfalls
+  mit `1`.
 
 ## ENVIRONMENT
 

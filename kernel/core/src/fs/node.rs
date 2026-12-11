@@ -48,6 +48,8 @@ pub struct VolumeNodes {
     /// A release was queued that has not been reaped.
     reap_due: AtomicBool,
     queue: SpinLock<ReleaseQueue>,
+    /// Who has its regular files open, and the leases held on them.
+    leases: crate::lease::Leases,
 }
 
 /// The pins a registration's descriptors hold, and the releases waiting for
@@ -87,7 +89,14 @@ impl VolumeNodes {
                 outstanding: 0,
                 pending: VecDeque::new(),
             }),
+            leases: crate::lease::Leases::new(),
         }
+    }
+
+    /// The lease accounting of the registration's regular files.
+    #[must_use]
+    pub fn leases(&self) -> &crate::lease::Leases {
+        &self.leases
     }
 
     /// Whether the operations on the volume reap its releases, rather than

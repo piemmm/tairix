@@ -495,10 +495,42 @@ impl RtSessionChannel {
         argv: &[&[u8]],
         reaper: Arc<dyn Reaper + Send + Sync>,
     ) -> Result<(Self, Origin), Errno> {
-        let (pid, write_fd, read_fd) = tairix_rt::spawn_piped(path, argv, |wires| SpawnAttach {
+        Self::launch_attested(path, argv, reaper, |wires| SpawnAttach {
             wires,
             ..SpawnAttach::INHERIT
-        })?;
+        })
+    }
+
+    /// [`launch_component`](Self::launch_component), the program running as
+    /// the account `uid`, holding that account's authority within its own
+    /// manifest's, and ending when this process does: a service's own code
+    /// run for an account it acts for.
+    ///
+    /// # Errors
+    ///
+    /// As [`launch_component`](Self::launch_component).
+    pub fn launch_as(
+        path: &[u8],
+        argv: &[&[u8]],
+        uid: u32,
+        reaper: Arc<dyn Reaper + Send + Sync>,
+    ) -> Result<(Self, Origin), Errno> {
+        Self::launch_attested(path, argv, reaper, |wires| SpawnAttach {
+            target_uid: uid,
+            wires,
+            session: tairix_abi::SpawnSession::Anchored,
+            ..SpawnAttach::INHERIT
+        })
+    }
+
+    /// Spawn over the pipe pair as `attach` says, and attest the child.
+    fn launch_attested(
+        path: &[u8],
+        argv: &[&[u8]],
+        reaper: Arc<dyn Reaper + Send + Sync>,
+        attach: impl FnOnce([tairix_abi::FdWire; 4]) -> SpawnAttach,
+    ) -> Result<(Self, Origin), Errno> {
+        let (pid, write_fd, read_fd) = tairix_rt::spawn_piped(path, argv, attach)?;
         let channel = Self {
             pid: Some(pid),
             write_fd,

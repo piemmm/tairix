@@ -33,11 +33,10 @@ yn benodol. Cuddir cofnodion y mae eu henw'n dechrau â `.` oni roddir
 gwybodaeth safonol (fd 3), byth yn y rhestriad ei hun.
 
 Mae'r fformat hir (`-l`) yn dangos y didau math a chaniatâd, y
-perchennog a'r grŵp, y maint, stamp amser, yna'r enw. IDau rhifol yw'r
-perchennog a'r grŵp: byddai datrys enwau cyfrifon yn gofyn am y gronfa
-ddata defnyddwyr a warchodir gan allu, na ddylai rhestriad ei mynnu,
-felly mae'r allbwn yn cyfateb i ateb rhifol yr offeryn GNU (mae `-n` yn
-rendro'n unfath). Yr amser addasu yw'r stamp amser yn ragosodedig; mae
+perchennog a'r grŵp, y maint, stamp amser, yna'r enw. Dangosir
+perchnogion a grwpiau wrth eu henw, neu wrth eu rhif lle nad oes gan yr
+un cyfrif na grŵp yr ID hwnnw. Yr amser addasu yw'r stamp amser yn
+ragosodedig; mae
 `-c`, `-u` a `--time` yn dewis pa un o'r pedwar stamp a ddangosir (ac a
 ddefnyddir i drefnu), ac mae `--time-style` (neu `--full-time`) yn gosod
 ei fformat. Mae colofn cyfrif y cysylltau yn adrodd faint o gofnodion
@@ -115,9 +114,8 @@ phob `:` sydd ynddo hefyd.
 - `-l` — fformat hir: didau caniatâd, perchennog, grŵp, maint, yna'r
   enw.
 - `-m` — enwau wedi'u gwahanu â choma, wedi'u lapio i led yr allbwn.
-- `-n, --numeric-uid-gid` — fformat hir gyda pherchennog a grŵp
-  rhifol; mae'n awgrymu `-l`. Mae'r perchennog a'r grŵp bob amser yn
-  rhifol yma (gweler uchod), felly mae'n cyfateb i `-l`.
+- `-n, --numeric-uid-gid` — fformat hir gyda phob perchennog a grŵp
+  wedi'u dangos wrth eu rhif; mae'n awgrymu `-l`.
 - `-o` — fformat hir heb golofn y grŵp; mae'n awgrymu `-l`.
 - `-p` — atodi `/` at gyfeiriaduron.
 - `-N, --literal` — argraffu enwau'n llythrennol, heb ddyfynnu

@@ -293,14 +293,16 @@ pub struct Options {
     pub block_size: SizeFormat,
     /// Omit the owner column from the long format (`-g`).
     pub hide_owner: bool,
+    /// Show owners and groups by number, never by name (`-n`).
+    pub numeric_ids: bool,
     /// Omit the group column from the long format (`-o` / `-G` /
     /// `--no-group`). Note `-o` also selects the long format, whereas `-G`
     /// only drops the column and has no effect outside the long format.
     pub hide_group: bool,
     /// Print the author column in the long format (`--author`). TAIRiX has
     /// no separate author, so — as on any normal system the GNU tool runs
-    /// on — the author is the owning user; the column repeats the numeric
-    /// owner, placed after the owner and before the group.
+    /// on — the author is the owning user; the column repeats the owner,
+    /// placed after the owner and before the group.
     pub author: bool,
     /// Which timestamp the long format shows and `-t` sorts by (`-c` / `-u`
     /// / `--time`).
@@ -438,6 +440,7 @@ impl Options {
         file_size: SizeFormat::BYTES,
         block_size: SizeFormat::KIBI_BLOCKS,
         hide_owner: false,
+        numeric_ids: false,
         hide_group: false,
         author: false,
         time_field: TimeField::Modified,
@@ -790,9 +793,11 @@ impl ParseState {
             Flag::IndicatorStyle => options.indicator = parse_indicator_style(given()?)?,
             Flag::Kibibytes => self.kibibytes = true,
             Flag::Literal => options.quoting = Some(QuotingStyle::Literal),
-            // `-n` selects the long format like `-l`; its numeric
-            // owner/group is already the only output.
-            Flag::Long | Flag::NumericUidGid => options.format = Some(Format::Long),
+            Flag::Long => options.format = Some(Format::Long),
+            Flag::NumericUidGid => {
+                options.format = Some(Format::Long);
+                options.numeric_ids = true;
+            }
             Flag::NoGroup => options.hide_group = true,
             Flag::QuoteName => options.quoting = Some(QuotingStyle::C),
             Flag::QuotingStyle => options.quoting = Some(parse_quoting_style(given()?)?),
@@ -1206,13 +1211,14 @@ mod tests {
     }
 
     #[test]
-    fn numeric_uid_gid_implies_long() {
+    fn numeric_uid_gid_implies_long_and_numbers() {
         for args in [["-n"], ["--numeric-uid-gid"]] {
             assert_eq!(
                 parse(&args),
                 Ok(list(
                     Options {
                         format: Some(Format::Long),
+                        numeric_ids: true,
                         ..Options::DEFAULT
                     },
                     &["."],

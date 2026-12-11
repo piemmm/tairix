@@ -14,7 +14,7 @@ use tairix_net::mdns::{is_link_local_address, is_link_local_name, LOCAL_LABEL};
 use crate::wire::Form;
 
 /// The name the RFC 6763 §9 type enumeration asks about.
-const SERVICES_NAME: &str = "_services._dns-sd._udp.local";
+pub(crate) const SERVICES_NAME: &str = "_services._dns-sd._udp.local";
 
 /// The service type whose grant lets a caller browse computers: what they
 /// offer is learned by connecting to their file service.

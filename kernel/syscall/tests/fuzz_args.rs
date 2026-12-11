@@ -30,10 +30,11 @@ use tairix_abi::driver::RegionCaching;
 use tairix_abi::netattach::FsserveCtl;
 use tairix_abi::seat::ReleaseSurface;
 use tairix_abi::{
-    spec_for, AbiType, AtFlags, CapabilityId, Errno, IrqHandle, LinkFlags, LockFlags, LockMode,
-    LockRange, MapFlags, OpenFlags, PortWidth, PowerAction, RandomFlags, RealpathMode, SeekRegion,
-    SyscallNumber, SyscallSpec, UnlinkFlags, WaitFlags, ENCODED_TABLE_LEN, FS_ATTR_KEY_MAX,
-    FS_ATTR_VALUE_MAX, FS_MODE_MASK, FS_UMASK_BITS, FS_UMASK_QUERY, SYSCALLS, SYSCALL_MAX_ARGS,
+    spec_for, AbiType, AtFlags, CapabilityId, Errno, IrqHandle, LeaseLevel, LinkFlags, LockFlags,
+    LockMode, LockRange, MapFlags, OpenFlags, PortWidth, PowerAction, RandomFlags, RealpathMode,
+    SeekRegion, SyscallNumber, SyscallSpec, UnlinkFlags, WaitFlags, ENCODED_TABLE_LEN,
+    FS_ATTR_KEY_MAX, FS_ATTR_VALUE_MAX, FS_MODE_MASK, FS_UMASK_BITS, FS_UMASK_QUERY, SYSCALLS,
+    SYSCALL_MAX_ARGS,
 };
 use tairix_caps::CapabilitySet;
 use tairix_fuzzseed::Prng;
@@ -538,6 +539,37 @@ impl SyscallHandlers for AcceptingHandlers {
         &self,
         _c: &CallerContext<'_>,
         _fd: u32,
+        _out: u64,
+        _out_len: usize,
+    ) -> SyscallResult {
+        *self.invocations.borrow_mut() += 1;
+        Ok(0)
+    }
+    fn system_config_read(
+        &self,
+        _c: &CallerContext<'_>,
+        _which: u32,
+        _out: u64,
+        _out_len: usize,
+    ) -> SyscallResult {
+        *self.invocations.borrow_mut() += 1;
+        Ok(0)
+    }
+    fn ntlm_capture(
+        &self,
+        _c: &CallerContext<'_>,
+        _uid: u32,
+        _digest: u64,
+        _hash: u64,
+    ) -> SyscallResult {
+        *self.invocations.borrow_mut() += 1;
+        Ok(0)
+    }
+    fn ntlm_verify(
+        &self,
+        _c: &CallerContext<'_>,
+        _request: u64,
+        _request_len: usize,
         _out: u64,
         _out_len: usize,
     ) -> SyscallResult {
@@ -1053,6 +1085,24 @@ impl SyscallHandlers for AcceptingHandlers {
         *self.invocations.borrow_mut() += 1;
         Ok(0)
     }
+    fn fs_lease(&self, _c: &CallerContext<'_>, _fd: u32, _level: LeaseLevel) -> SyscallResult {
+        *self.invocations.borrow_mut() += 1;
+        Ok(0)
+    }
+    fn fs_lease_query(
+        &self,
+        _c: &CallerContext<'_>,
+        _fd: u32,
+        _out: u64,
+        _out_cap: usize,
+    ) -> SyscallResult {
+        *self.invocations.borrow_mut() += 1;
+        Ok(0)
+    }
+    fn fs_lease_breaks(&self, _c: &CallerContext<'_>, _out: u64, _out_cap: usize) -> SyscallResult {
+        *self.invocations.borrow_mut() += 1;
+        Ok(0)
+    }
     fn fs_realpath(
         &self,
         _c: &CallerContext<'_>,
@@ -1516,6 +1566,11 @@ fn filelock_operands_accept(spec: &SyscallSpec, args: &[u64; SYSCALL_MAX_ARGS]) 
         if LockRange::new(args[2], args[3]).is_err() {
             return false;
         }
+    }
+    // `fs_lease`'s level runs through the same decode: an unknown bit, write
+    // or handle without read, is refused before the handler sees it.
+    if spec.number == SyscallNumber::FS_LEASE && LeaseLevel::from_bits(low_word(args[1])).is_err() {
+        return false;
     }
     true
 }

@@ -35,8 +35,10 @@ withdraws a mount, and lists its own, through the network-share service over
   file's), `filed_password` (the file's password, only for the file's own
   account — its user, in the domain the sign-in states), `split_account`,
   and the credentials file — `parse` of its `key=value` lines (`username`,
-  `domain`, `password`; a line out of shape, or a `username` holding a `%`,
-  refuses the whole file, named by number, never by its text) and
+  `domain`, `password`; a line out of shape, a `username` holding a `%`, a
+  password with space around it beyond the one that may follow `=`, or one
+  longer than `MAX_PASSWORD_LEN`, refuses the whole file, named by number,
+  never by its text) and
   `admissible`, a regular file of the caller's own no one else may read or
   write. The prompt, on standard error, names the account and the place:
   `Password for ada on //nas/photos: `.

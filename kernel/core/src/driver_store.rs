@@ -64,15 +64,10 @@ use crate::fs::{BoundedReadError, Credentials, DirPosition, FinalLink, Path, Vfs
 pub use tairix_abi::driver_store::DRIVER_STORE_PATH;
 
 /// Path of the signed-driver store **relative to the root of a dedicated
-/// read-only `/System` volume** (design B, `plans/PI.md`).
-///
-/// On the design-B layout `/System` is its own volume mounted at the
-/// `/System` mount point, so the volume's own root *is* `/System` and the
-/// `/System/Drivers/` store sits at the volume-relative `/Drivers`.
-/// This is the same store names globally [`DRIVER_STORE_PATH`]; only
-/// the volume it is addressed on differs. The kernel boot path passes this
-/// when it scans the pre-unlock `/System` volume.
-pub const SYSTEM_VOLUME_STORE_PATH: &str = "/Drivers";
+/// read-only `/System` volume** (design B, `plans/PI.md`): the store
+/// [`DRIVER_STORE_PATH`] names, addressed on that volume. The kernel boot
+/// path passes this when it scans the pre-unlock `/System` volume.
+pub use tairix_abi::driver_store::SYSTEM_VOLUME_STORE_PATH;
 
 /// Path of the image's settings defaults **relative to the root of the
 /// read-only `/System` volume**: `/System/Defaults` as the volume sees it.

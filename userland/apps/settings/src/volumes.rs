@@ -16,25 +16,33 @@
 //! percentage: its card says so in the row where the reading would have
 //! been.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use alloc::borrow::Cow;
+use alloc::format;
+
 use tairix_abi::blkio::BlkMedium;
 use tairix_abi::driver::filesystem::MountFlags;
+use tairix_abi::netshare_ipc::ShareSource;
 use tairix_abi::sysinfo::{MountAvailability, MountRecord, VolumeClass};
 use tairix_controls::{
     stack, FieldControl, FieldGroup, FieldLayout, FieldRow, MeterValue, MetricInstrument,
     MetricTile, PressureKind, ProgressValue, StatusPill,
 };
-use tairix_geometry::{to_i32, Rect, Scale};
+use tairix_geometry::{to_i32, Rect, Region, Scale};
 use tairix_icon::{disk_icon, IconArtwork, IconRequest};
 use tairix_procinfo::{
-    medium_name, mount_name, source_text, standing_name, volume_health_name, VolumeBytes,
+    field_lossy, medium_name, mount_name, source_kept, source_text, standing_name,
+    volume_health_name, VolumeBytes,
 };
 use tairix_raster::Surface;
 use tairix_theme::{SignalRole, Theme};
 use tairix_util::size::{format_binary, SIZE_TEXT_MAX};
-use tairix_util::utf8::{shown, whole_characters};
+use tairix_util::utf8::shown;
+
+use crate::sharing::LOOKING;
 
 /// The label of the capacity reading: the tile's own, and the row that
 /// states its absence.
@@ -68,6 +76,12 @@ pub(crate) const VOLUME_FACTS: &[&str] = &[
 /// What a field states when the mount table reports nothing for it.
 const NOT_REPORTED: &str = "not reported";
 
+/// The caption of the plate saying where the reading of the volumes stands,
+/// while that is not simply the list.
+const VOLUMES_CAPTION: &str = "VOLUMES";
+/// The row that plate holds.
+const VOLUMES_LABEL: &str = "Mounted volumes";
+
 /// One mounted volume, as this pane reads it.
 ///
 /// Decoded from the wire record at the edge of the program, so the pane
@@ -88,11 +102,9 @@ pub struct VolumeReading {
     /// Its backing device, which may be nothing at all for a synthetic
     /// mount, ending `…` where the table cut it.
     source: String,
-    /// Its source as the table spells it, before it is shown: what a share's
-    /// host and name are read from.
-    spelled: String,
-    /// Whether the table kept only the start of its source.
-    source_cut: bool,
+    /// The share a network volume is, read from its source; `None` for any
+    /// other volume.
+    share: Option<ShareName>,
     /// Whether it is its owner's alone.
     private: bool,
     /// The medium it sits on, or `None` where the mount has no block
@@ -117,19 +129,12 @@ impl VolumeReading {
         if record.is_withheld() {
             return None;
         }
-        let source_bytes = record.source_bytes();
-        let spelled = text(if record.source_cut() {
-            whole_characters(source_bytes)
-        } else {
-            source_bytes
-        });
         Some(Self {
             name: mount_name(record),
-            target: shown(&text(record.target_bytes())).into_owned(),
-            fstype: shown(&text(record.fstype_bytes())).into_owned(),
+            target: field_lossy(record.target_bytes()),
+            fstype: field_lossy(record.fstype_bytes()),
             source: source_text(record),
-            spelled,
-            source_cut: record.source_cut(),
+            share: ShareName::of(record),
             private: record.private(),
             medium: record.medium(),
             availability: record.availability(),
@@ -169,11 +174,10 @@ impl VolumeReading {
         self.availability
     }
 
-    /// Its source as the table spells it, not yet shown, and whether the
-    /// table cut it.
+    /// The share it is, if it is a network volume.
     #[must_use]
-    pub fn spelled_source(&self) -> (&str, bool) {
-        (&self.spelled, self.source_cut)
+    pub const fn share(&self) -> Option<&ShareName> {
+        self.share.as_ref()
     }
 
     /// Whether it is its owner's alone.
@@ -194,10 +198,55 @@ fn reading(text: &str) -> FieldControl {
     FieldControl::Reading(String::from(text))
 }
 
-/// Wire bytes as display text, lossily: a driver that reported a name this
-/// build cannot decode still names something, rather than vanishing.
-fn text(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
+/// A network volume's share and host, read from the table's spelling of its
+/// source and each then shown, so the parse sees what the table holds.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ShareName {
+    /// The share's own name, ending `…` where the table cut the source.
+    pub share: String,
+    /// The host it is on, or nothing where the table cut the source before
+    /// its share began.
+    pub host: String,
+}
+
+impl ShareName {
+    /// The share `record`'s volume is, or `None` for one that is not on the
+    /// network.
+    fn of(record: &MountRecord) -> Option<Self> {
+        if record.class() != VolumeClass::Network {
+            return None;
+        }
+        let spelled = String::from_utf8_lossy(source_kept(record));
+        let ellipsis = if record.source_cut() { "…" } else { "" };
+        // A cut prefix still names its host, and the start of its share.
+        Some(match ShareSource::parse(&spelled) {
+            Some(source) => {
+                let host = format!("{}", source.host);
+                Self {
+                    share: format!("{}{ellipsis}", shown(source.share)),
+                    host: match shown(&host) {
+                        Cow::Owned(shown) => shown,
+                        Cow::Borrowed(_) => host,
+                    },
+                }
+            }
+            None => Self {
+                share: format!("{}{ellipsis}", shown(&spelled)),
+                host: String::new(),
+            },
+        })
+    }
+}
+
+/// The plate saying where the reading of the volumes stands: `control` on its
+/// one row, and why, where it is not simply on its way.
+fn status_plate(control: FieldControl, why: Option<&str>) -> Box<FieldGroup> {
+    let row = FieldRow::new(VOLUMES_LABEL, control);
+    let row = match why {
+        Some(why) => row.with_description(why),
+        None => row,
+    };
+    Box::new(FieldGroup::new(VOLUMES_CAPTION, alloc::vec![row]))
 }
 
 /// One volume's card: the plate of facts it is identified by, and the
@@ -322,20 +371,45 @@ fn capacity_tile(bytes: VolumeBytes, medium: Option<BlkMedium>) -> MetricTile {
 }
 
 /// The Storage pane's body: one card per mounted volume not withheld from the
-/// reader.
+/// reader, beneath a plate saying where the reading stands while the list is
+/// on its way, could not be read, or could not be read again.
 ///
 /// Read-only throughout, so it routes no input: the pane's keyboard is its
-/// scrollbar's, exactly as a pane that states an absence.
+/// scrollbar's, exactly as a pane that states an absence. A walk that failed
+/// is asked for again on its own schedule.
 pub struct Readings {
+    /// Boxed: drawn only while the list is not simply shown.
+    status: Option<Box<FieldGroup>>,
     cards: Vec<VolumeCard>,
 }
 
 impl Readings {
-    /// The cards `volumes` draws.
+    /// What the pane draws of `volumes`, as a walk last read them to its end,
+    /// `None` while none has, and `refused` whether the latest walk failed.
     #[must_use]
-    pub fn new(volumes: &[VolumeReading]) -> Self {
+    pub fn new(volumes: Option<&[VolumeReading]>, refused: bool) -> Self {
+        let status = match (volumes, refused) {
+            (None, false) => Some(status_plate(
+                FieldControl::Unmeasured(String::from(LOOKING)),
+                None,
+            )),
+            (None, true) => Some(status_plate(
+                FieldControl::Unmeasured(String::from("not read")),
+                Some("The list of mounted volumes could not be read. It is asked for again shortly."),
+            )),
+            (Some(_), true) => Some(status_plate(
+                FieldControl::Unmeasured(String::from("as last read")),
+                Some("The list could not be refreshed, so the volumes below are as it was last read."),
+            )),
+            (Some(_), false) => None,
+        };
         Self {
-            cards: volumes.iter().map(VolumeCard::of).collect(),
+            status,
+            cards: volumes
+                .unwrap_or_default()
+                .iter()
+                .map(VolumeCard::of)
+                .collect(),
         }
     }
 
@@ -351,21 +425,84 @@ impl Readings {
         self.cards.is_empty()
     }
 
-    /// The physical height every card needs, stacked in a column `width`
-    /// pixels wide.
+    /// The physical height the column needs, stacked `width` pixels wide.
     #[must_use]
     pub fn measured_height(&self, width: u32, scale: Scale, theme: &Theme) -> u32 {
         let plate = stack::plate_width(width, scale, theme);
         stack::height(
-            self.cards
-                .iter()
-                .map(|card| card.measured_height(plate, scale, theme)),
+            (0..self.plates()).map(|index| self.plate_height(index, plate, scale, theme)),
             scale,
             theme,
         )
     }
 
-    /// Draw the cards into `surface` stacked down `bounds`.
+    /// How many plates the column stacks: the status plate, then the cards.
+    fn plates(&self) -> usize {
+        usize::from(self.status.is_some()) + self.cards.len()
+    }
+
+    /// The card plate `index` of the column is, `None` for the status plate.
+    fn card_at(&self, index: usize) -> Option<usize> {
+        index.checked_sub(usize::from(self.status.is_some()))
+    }
+
+    /// The height plate `index` needs at `plate` wide.
+    fn plate_height(&self, index: usize, plate: u32, scale: Scale, theme: &Theme) -> u32 {
+        match (self.card_at(index), &self.status) {
+            (Some(card), _) => self
+                .cards
+                .get(card)
+                .map_or(0, |card| card.measured_height(plate, scale, theme)),
+            (None, Some(status)) => {
+                let column = status.slot_column(plate, scale, theme);
+                status.measured_height(plate, column, scale, theme)
+            }
+            (None, None) => 0,
+        }
+    }
+
+    /// Take `new` in place of `old`, the readings the cards were drawn from,
+    /// where only what some cards state moved, reporting into `drew` where
+    /// each moved card is placed down `bounds`; `false`, changing nothing,
+    /// where a volume came or went or a card would change height, which lays
+    /// the column out again.
+    pub(crate) fn restate(
+        &mut self,
+        (old, new): (&[VolumeReading], &[VolumeReading]),
+        bounds: Rect,
+        (scale, theme): (Scale, &Theme),
+        drew: &mut Region,
+    ) -> bool {
+        if self.status.is_some() || old.len() != self.cards.len() || new.len() != self.cards.len() {
+            return false;
+        }
+        let plate = stack::plate_width(bounds.width, scale, theme);
+        let mut moved = Vec::new();
+        for (index, (was, now)) in old.iter().zip(new).enumerate() {
+            if was == now {
+                continue;
+            }
+            let card = VolumeCard::of(now);
+            let height = |card: &VolumeCard| card.measured_height(plate, scale, theme);
+            if self.cards.get(index).map(height) != Some(height(&card)) {
+                return false;
+            }
+            moved.push((index, card));
+        }
+        if moved.is_empty() {
+            return true;
+        }
+        let placed = self.placed(bounds, scale, theme);
+        for (index, card) in moved {
+            if let (Some(slot), Some(&(_, rect))) = (self.cards.get_mut(index), placed.get(index)) {
+                *slot = card;
+                drew.add(rect);
+            }
+        }
+        true
+    }
+
+    /// Draw the column into `surface` stacked down `bounds`.
     pub fn render(
         &self,
         surface: &mut Surface,
@@ -374,21 +511,43 @@ impl Readings {
         theme: &Theme,
         artwork: &mut dyn IconArtwork,
     ) {
-        for (index, rect) in self.placed(bounds, scale, theme) {
-            if let Some(card) = self.cards.get(index) {
-                card.render(surface, rect, scale, theme, artwork);
+        for (index, rect) in self.stacked(bounds, scale, theme) {
+            match (self.card_at(index), &self.status) {
+                (Some(card), _) => {
+                    if let Some(card) = self.cards.get(card) {
+                        card.render(surface, rect, scale, theme, artwork);
+                    }
+                }
+                (None, Some(status)) => {
+                    let column = status.slot_column(rect.width, scale, theme);
+                    status.render(surface, FieldLayout::new(rect, column), scale, theme);
+                }
+                (None, None) => {}
             }
         }
     }
 
-    /// Where each card is placed down `bounds`, at its natural size.
-    fn placed(&self, bounds: Rect, scale: Scale, theme: &Theme) -> Vec<(usize, Rect)> {
+    /// Where each plate of the column is placed down `bounds`, at its natural
+    /// size.
+    fn stacked(&self, bounds: Rect, scale: Scale, theme: &Theme) -> Vec<(usize, Rect)> {
         let plate = stack::plate_width(bounds.width, scale, theme);
-        stack::place(bounds, self.cards.len(), scale, theme, |index| {
-            self.cards
-                .get(index)
-                .map_or(0, |card| card.measured_height(plate, scale, theme))
+        stack::place(bounds, self.plates(), scale, theme, |index| {
+            self.plate_height(index, plate, scale, theme)
         })
+    }
+
+    /// Where each card is placed down `bounds`, indexed by card.
+    fn placed(&self, bounds: Rect, scale: Scale, theme: &Theme) -> Vec<(usize, Rect)> {
+        self.stacked(bounds, scale, theme)
+            .into_iter()
+            .filter_map(|(index, rect)| Some((self.card_at(index)?, rect)))
+            .collect()
+    }
+
+    /// The rows of the plate saying where the reading stands, for a test.
+    #[cfg(test)]
+    pub(crate) fn status_rows(&self) -> Option<&[FieldRow]> {
+        Some(self.status.as_ref()?.rows())
     }
 
     /// Where each card is placed down `bounds`, for a test that asks what a

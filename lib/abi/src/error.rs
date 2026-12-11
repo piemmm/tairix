@@ -463,7 +463,9 @@ pub enum Errno {
     /// replaced, and a removal or a move whose [`crate::NodeExpect`] the name
     /// no longer meets answers it with nothing changed. The desktop session
     /// answers a pinboard apply with it, publishing nothing, when the apply
-    /// was made over defaults standing in for settings it had not yet read.
+    /// was made over defaults standing in for settings it had not yet read;
+    /// the settings service answers a change with it, writing nothing, when
+    /// the document no longer holds a value the change expected.
     /// Distinct from [`NotFound`](Self::NotFound): something may well be at
     /// the path, it is just not what the handle reached or the caller
     /// expected.

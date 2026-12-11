@@ -256,6 +256,16 @@ fn dispatch(
     }
 }
 
+/// The service or class a [`SysinfoQueryId::SERVICE_STATE`] or
+/// [`SysinfoQueryId::SERVICE_CLASS`] payload names: bounded and text, its
+/// policy left to the service manager, which owns it.
+fn service_name(payload: &[u8]) -> Result<&str, Errno> {
+    if payload.is_empty() || payload.len() > tairix_abi::SERVICE_MANIFEST_MAX_NAME_LEN {
+        return Err(Errno::LengthOutOfRange);
+    }
+    core::str::from_utf8(payload).map_err(|_| Errno::BadMagic)
+}
+
 /// Answer a query whose reply is one record, or a report a process submits.
 fn scalar(
     source: &dyn SysinfoSource,
@@ -286,8 +296,6 @@ fn scalar(
         )
     } else if query == SysinfoQueryId::MEMORY_TOTAL {
         write_bytes(&source.memory_total(caller)?.to_le_bytes(), response)
-    } else if query == SysinfoQueryId::SYSTEM_CONFIG {
-        write_bytes(&source.system_config(caller)?, response)
     } else if query == SysinfoQueryId::PLATFORM_COMPATIBLE {
         let mut board = [0u8; PlatformCompatible::WIRE_MAX];
         let len = source.platform_compatible(caller)?.encode(&mut board)?;
@@ -300,6 +308,18 @@ fn scalar(
         write_bytes(&source.ramzip_stats(caller)?.to_le_bytes(), response)
     } else if query == SysinfoQueryId::NET_STACK_DEFENCE {
         write_bytes(&source.net_stack_defence(caller)?.to_le_bytes(), response)
+    } else if query == SysinfoQueryId::SERVICE_STATE {
+        write_bytes(
+            &source
+                .service_standing(caller, service_name(payload)?)?
+                .to_le_bytes(),
+            response,
+        )
+    } else if query == SysinfoQueryId::SERVICE_CLASS {
+        source
+            .service_class(caller, service_name(payload)?)?
+            .write(response)
+            .map_err(|_| Errno::BufferTooSmall)
     } else if query == SysinfoQueryId::PROCESS_IDENTITY {
         // The answer is the caller's own kernel-attested origin, which the
         // dispatcher already holds: it is the attested principal, not state a
@@ -909,6 +929,21 @@ fn query_field(name: &'static str) -> Field<'static> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_forwarded_read_waits_a_bounded_time() {
+        // The program's own source: a forwarded read is the one place another
+        // service's stall could reach the loop every client is answered from.
+        let program = include_str!("run.rs");
+        assert!(
+            !program.contains(concat!("tairix_rt::ipc", "_call(")),
+            "a forwarded read goes through `forward`, which waits a bounded time"
+        );
+        assert!(
+            !program.contains(concat!("RtAudio", "::new()")),
+            "the audio listing is forwarded, never asked through the blocking client"
+        );
+    }
+
     use super::{mounts_shown, serve, views_shown, SelfReports, Walks};
     use crate::events;
     use crate::reporters::{MIN_REPORTERS, RAM_BYTES_PER_REPORTER};
@@ -1193,8 +1228,6 @@ mod tests {
         mounts: alloc::vec::Vec<MountRecord>,
         views: alloc::vec::Vec<ViewBindingRecord>,
         cache_ledgers: alloc::vec::Vec<CacheLedgerRecord>,
-        /// The boot-time configuration document the fixture serves.
-        system_config: alloc::vec::Vec<u8>,
         /// Which process instances `live_process_instances` reports as
         /// live, set by tests through [`FixtureSource::set_live`]; empty by
         /// default, since most tests never report a cache and so never
@@ -1290,7 +1323,6 @@ mod tests {
                         .unwrap(),
                 ],
                 cache_ledgers: fixture_cache_ledgers(),
-                system_config: alloc::vec::Vec::from(&b"os.loginType text\n"[..]),
                 live: RefCell::new(alloc::vec::Vec::new()),
                 live_calls: RefCell::new(0),
                 list_reads: RefCell::new(0),
@@ -1329,6 +1361,29 @@ mod tests {
             _caller: &Caller,
         ) -> Result<super::PlatformCompatible, Errno> {
             super::root_platform(&self.hwtree)
+        }
+        fn service_standing(
+            &self,
+            _caller: &Caller,
+            name: &str,
+        ) -> Result<tairix_abi::ServiceStanding, Errno> {
+            match name {
+                "smbd" => Ok(tairix_abi::ServiceStanding {
+                    enrolment: tairix_abi::ServiceEnrolment::Disabled,
+                    state: None,
+                }),
+                _ => Err(Errno::NotFound),
+            }
+        }
+        fn service_class(
+            &self,
+            caller: &Caller,
+            class: &str,
+        ) -> Result<tairix_abi::ServiceClass, Errno> {
+            let members = (class == "sharing")
+                .then(|| self.service_standing(caller, "smbd").map(|s| ("smbd", s)))
+                .transpose()?;
+            tairix_abi::ServiceClass::of(members)
         }
         fn user_directory(
             &self,
@@ -1439,9 +1494,6 @@ mod tests {
             })
         }
 
-        fn system_config(&self, _caller: &Caller) -> Result<alloc::vec::Vec<u8>, Errno> {
-            Ok(self.system_config.clone())
-        }
         fn cache_ledger_records(
             &self,
             _caller: &Caller,
@@ -2265,6 +2317,69 @@ mod tests {
     }
 
     #[test]
+    fn a_services_standing_is_answered_ungated_for_the_name_it_carries() {
+        let source = FixtureSource::new();
+        let caps = Caps(&[]);
+        let sink = RecordingSink::new();
+        let mut resp = [0u8; 64];
+        let req = request_bytes(SysinfoQueryId::SERVICE_STATE, b"smbd");
+        let n = serve_once(&source, &caller(&caps), &sink, &req, &mut resp).unwrap();
+        assert_eq!(
+            tairix_abi::ServiceStanding::from_le_bytes(&resp[..n]),
+            Ok(tairix_abi::ServiceStanding {
+                enrolment: tairix_abi::ServiceEnrolment::Disabled,
+                state: None,
+            })
+        );
+        assert!(sink.events.borrow().as_slice().is_empty(), "not audited");
+        let unknown = request_bytes(SysinfoQueryId::SERVICE_STATE, b"nosuch");
+        assert_eq!(
+            serve_once(&source, &caller(&caps), &sink, &unknown, &mut resp),
+            Err(Errno::NotFound)
+        );
+        let long = [b'a'; tairix_abi::SERVICE_MANIFEST_MAX_NAME_LEN + 1];
+        for payload in [&b""[..], &long[..]] {
+            let req = request_bytes(SysinfoQueryId::SERVICE_STATE, payload);
+            assert_eq!(
+                serve_once(&source, &caller(&caps), &sink, &req, &mut resp),
+                Err(Errno::LengthOutOfRange)
+            );
+        }
+        let not_text = request_bytes(SysinfoQueryId::SERVICE_STATE, &[0xff, 0xfe]);
+        assert_eq!(
+            serve_once(&source, &caller(&caps), &sink, &not_text, &mut resp),
+            Err(Errno::BadMagic)
+        );
+    }
+
+    #[test]
+    fn a_classs_services_are_answered_ungated_by_name_and_standing() {
+        let source = FixtureSource::new();
+        let caps = Caps(&[]);
+        let sink = RecordingSink::new();
+        let mut resp = [0u8; tairix_abi::ServiceClass::MAX_WIRE_LEN];
+        let req = request_bytes(SysinfoQueryId::SERVICE_CLASS, b"sharing");
+        let n = serve_once(&source, &caller(&caps), &sink, &req, &mut resp).unwrap();
+        let class = tairix_abi::ServiceClass::read(&resp[..n]).expect("decodes");
+        assert!(class
+            .members()
+            .map(tairix_abi::ClassMember::name)
+            .eq(["smbd"]));
+        assert!(sink.events.borrow().as_slice().is_empty(), "not audited");
+        let none = request_bytes(SysinfoQueryId::SERVICE_CLASS, b"printing");
+        let n = serve_once(&source, &caller(&caps), &sink, &none, &mut resp).unwrap();
+        assert_eq!(
+            tairix_abi::ServiceClass::read(&resp[..n]).map(|c| c.members().count()),
+            Ok(0)
+        );
+        let empty = request_bytes(SysinfoQueryId::SERVICE_CLASS, b"");
+        assert_eq!(
+            serve_once(&source, &caller(&caps), &sink, &empty, &mut resp),
+            Err(Errno::LengthOutOfRange)
+        );
+    }
+
+    #[test]
     fn the_served_gpus_are_the_channels_their_nodes_drivers_could_bind() {
         use tairix_abi::gpu::{GpuDeviceDescriptor, GPU_CHANNEL_ENDPOINTS, GPU_NODE_COMPATIBLE};
         use tairix_abi::hwtree::{HwMatchKey, HwResource};
@@ -2892,12 +3007,15 @@ mod tests {
                 a[..4].copy_from_slice(&[10, 0, 2, 15]);
                 a
             },
+            temporary: false,
         };
         NetInterfaceStateRecord {
             name,
+            kind: tairix_abi::net_ipc::NetIfKind::Ethernet,
             link_up: true,
             addr_count: 1,
             addrs,
+            discovery: tairix_abi::net_ipc::DiscoveryPosture::Browse,
         }
     }
 
@@ -4386,29 +4504,6 @@ mod tests {
 
         // Unaudited: an ungated query a process may issue on every band
         // change must not be able to drive the security log.
-        assert!(sink.events.borrow().as_slice().is_empty());
-    }
-
-    #[test]
-    fn the_system_configuration_is_served_ungated_unaudited_and_verbatim() {
-        tairix_log::set_max_level(Level::Trace);
-        let source = FixtureSource::new();
-        let req = request_bytes(SysinfoQueryId::SYSTEM_CONFIG, &[]);
-        let mut resp = [0u8; 256];
-
-        // No capability at all: the store document is the machine's public
-        // configuration, world-readable by its own inode policy, and it
-        // carries no credential.
-        let sink = RecordingSink::new();
-        let none = Caps(&[]);
-        let n = serve_once(&source, &caller(&none), &sink, &req, &mut resp).expect("ungated");
-
-        // The text, not a parse of it: the store's grammar has one
-        // definition and the broker is not a second one.
-        assert_eq!(&resp[..n], b"os.loginType text\n");
-
-        // Unaudited: a reading a surface takes on every refresh must not be
-        // able to drive the security log.
         assert!(sink.events.borrow().as_slice().is_empty());
     }
 

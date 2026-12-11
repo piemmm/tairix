@@ -12,7 +12,7 @@ use tairix_abi::time::{Duration64, NANOS_PER_SEC_U64};
 use tairix_abi::Errno;
 use tairix_net::addr::IpAddr;
 use tairix_net::ntp::MIN_POLL;
-use tairix_procinfo::{unanswered_again, ConfigFollower, ConfigReading};
+use tairix_procinfo::{unanswered_again, unreadable_as_it_stands, ConfigFollower, ConfigReading};
 use tairix_sysconfig::{Switch, SystemConfig};
 use tairix_timesync::{select_servers, ServerSelection, SyncRecord};
 use tairix_util::retry::RetryLadder;
@@ -76,6 +76,9 @@ struct Running {
 enum Record {
     /// Not served yet; `due` once a notice may have announced it.
     Unserved { due: bool },
+    /// Served, but a read failed for a passing reason: read again at the
+    /// ladder's rung.
+    Unread { retry: RetryLadder },
     /// Served, and its record read.
     Read,
 }
@@ -159,7 +162,7 @@ impl Reactor {
             }
             Woken::Other => false,
         };
-        if announced && self.record != Record::Read {
+        if announced && matches!(self.record, Record::Unserved { .. }) {
             self.record = Record::Unserved { due: true };
         }
     }
@@ -171,7 +174,12 @@ impl Reactor {
     /// due while the information service is not answering.
     #[must_use]
     pub fn next_reading(&self, now: u64) -> Option<Reading> {
-        if self.record == (Record::Unserved { due: true }) {
+        let record_due = match self.record {
+            Record::Unserved { due } => due,
+            Record::Unread { retry } => now >= retry.at,
+            Record::Read => false,
+        };
+        if record_due {
             Some(Reading::Record)
         } else if self.config_due || self.config.retry_at().is_some_and(|at| now >= at) {
             Some(Reading::Configuration)
@@ -187,17 +195,35 @@ impl Reactor {
         }
     }
 
-    /// Take a read of the record, answering it the first time its volume is
-    /// served. A record that cannot be read there reads as
-    /// [`SyncRecord::EMPTY`]; only [`Errno::NotImplemented`] says the volume
-    /// is not served yet.
-    pub fn take_record(&mut self, read: Result<Option<Vec<u8>>, Errno>) -> Option<SyncRecord> {
-        if self.record == Record::Read {
-            return None;
-        }
-        if matches!(read, Err(Errno::NotImplemented)) {
-            self.record = Record::Unserved { due: false };
-            return None;
+    /// Take a read of the record taken at `now`, answering it the first time
+    /// its volume is served. [`Errno::NotImplemented`] says the volume is not
+    /// served yet; a read that failed for a passing reason is taken again on
+    /// a widening schedule, so a record that is there is never taken for
+    /// none and written over; one that can never be read as it stands reads
+    /// as [`SyncRecord::EMPTY`].
+    pub fn take_record(
+        &mut self,
+        read: Result<Option<Vec<u8>>, Errno>,
+        now: u64,
+    ) -> Option<SyncRecord> {
+        let retry = match self.record {
+            Record::Read => return None,
+            Record::Unread { retry } => Some(retry),
+            Record::Unserved { .. } => None,
+        };
+        match read {
+            Err(Errno::NotImplemented) => {
+                self.record = Record::Unserved { due: false };
+                return None;
+            }
+            Err(err) if !unreadable_as_it_stands(err) => {
+                self.record = unanswered_again(retry, now)
+                    .map_or(Record::Unserved { due: false }, |retry| Record::Unread {
+                        retry,
+                    });
+                return None;
+            }
+            _ => {}
         }
         self.record = Record::Read;
         self.config_due = true;
@@ -284,7 +310,11 @@ impl Reactor {
             None => self.spaced_until().filter(|_| self.offer.due),
         };
         let held = self.held_until().filter(|_| self.offer.moved);
-        [self.config.retry_at(), offer, held]
+        let record = match self.record {
+            Record::Unread { retry } => Some(retry.at),
+            Record::Unserved { .. } | Record::Read => None,
+        };
+        [self.config.retry_at(), offer, held, record]
             .into_iter()
             .flatten()
             .min()

@@ -18,12 +18,15 @@ fn interface(name: &str, link_up: bool) -> NetInterfaceStateRecord {
         prefix: 24,
         state: NetAddrState::Preferred,
         addr: [10, 0, 2, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        temporary: false,
     };
     NetInterfaceStateRecord {
         name: bytes,
+        kind: crate::net_ipc::NetIfKind::Ethernet,
         link_up,
         addr_count: 1,
         addrs,
+        discovery: crate::net_ipc::DiscoveryPosture::Browse,
     }
 }
 

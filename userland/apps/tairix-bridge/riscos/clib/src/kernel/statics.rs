@@ -88,7 +88,8 @@ pub(crate) mod at {
     /// The base of the small stack an allocator runs on during stack
     /// extension: the root chunk's top.
     pub(crate) const EXTENSION_STACK: u32 = 0x300;
-    /// Whether this is a module's library, not an application's.
+    /// Whether this is a module's library, not an application's: one whose
+    /// blocks are the RMA's where it is called in a privileged mode.
     pub(crate) const MODULE: u32 = 0x304;
     /// `_kernel_init`'s walk of the initialisation procedures: the next
     /// description, and the run procedure the first to offer one gave.

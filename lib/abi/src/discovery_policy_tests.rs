@@ -44,11 +44,12 @@ fn read(store: &str) -> Result<(Seen<'_>, usize), Errno> {
 #[test]
 fn a_written_line_reads_back_as_the_grant_it_was() {
     let grant = Grant {
+        verb: GrantVerb::Browse,
         bundle_id: "os.tairix.dns-sd",
         publisher: PublisherId::from_raw([1; PUBLISHER_ID_LEN]),
         service: ipp(),
     };
-    let mut out = [0u8; 160];
+    let mut out = [0u8; GRANT_LINE_MAX];
     let len = grant.write_line(&mut out).unwrap();
     let line = core::str::from_utf8(&out[..len]).unwrap();
     assert_eq!(
@@ -68,6 +69,68 @@ fn a_written_line_reads_back_as_the_grant_it_was() {
     .unwrap();
     assert_eq!(back, Some((grant.publisher, Transport::Tcp, 3)));
     assert_eq!(grant.write_line(&mut [0u8; 40]), Err(Errno::BufferTooSmall));
+}
+
+#[test]
+fn a_publish_grant_reads_back_as_a_publish_grant() {
+    let grant = Grant {
+        verb: GrantVerb::Publish,
+        bundle_id: "os.tairix.smbd",
+        publisher: PublisherId::from_raw([1; PUBLISHER_ID_LEN]),
+        service: ServiceTypeField {
+            name: b"smb",
+            transport: Transport::Tcp,
+        },
+    };
+    let mut out = [0u8; GRANT_LINE_MAX];
+    let len = grant.write_line(&mut out).unwrap();
+    assert!(out[..len].starts_with(b"publish os.tairix.smbd "));
+    let mut verbs = vec![];
+    read_grants(&out[..len], &mut |read| {
+        verbs.push(read.verb);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(verbs, [GrantVerb::Publish]);
+}
+
+#[test]
+fn the_longest_grant_line_fills_its_bound_exactly() {
+    let bundle = "b".repeat(crate::appinfo::BUNDLE_ID_MAX);
+    let name = [b'n'; SERVICE_NAME_MAX];
+    let grant = Grant {
+        verb: GrantVerb::Publish,
+        bundle_id: &bundle,
+        publisher: PublisherId::from_raw([1; PUBLISHER_ID_LEN]),
+        service: ServiceTypeField {
+            name: &name,
+            transport: Transport::Udp,
+        },
+    };
+    let mut out = [0u8; GRANT_LINE_MAX];
+    assert_eq!(grant.write_line(&mut out), Ok(GRANT_LINE_MAX));
+    let mut short = [0u8; GRANT_LINE_MAX - 1];
+    assert_eq!(grant.write_line(&mut short), Err(Errno::BufferTooSmall));
+}
+
+#[test]
+fn the_reserved_types_are_well_formed_and_matched_without_case() {
+    for reserved in RESERVED_SERVICE_TYPES {
+        assert!(
+            reserved.name.len() <= SERVICE_NAME_MAX
+                && reserved
+                    .name
+                    .iter()
+                    .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+            "{:?}",
+            core::str::from_utf8(reserved.name)
+        );
+    }
+    let smb = |name: &'static [u8], transport| ServiceTypeField { name, transport };
+    assert!(is_reserved(&smb(b"smb", Transport::Tcp)));
+    assert!(is_reserved(&smb(b"SMB", Transport::Tcp)));
+    assert!(!is_reserved(&smb(b"smb", Transport::Udp)));
+    assert!(!is_reserved(&smb(b"myapp", Transport::Tcp)));
 }
 
 #[test]

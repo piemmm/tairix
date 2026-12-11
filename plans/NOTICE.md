@@ -58,7 +58,7 @@ filesystem's locks.
 | `Network` | how many times an interface's presence, link, addresses, address states or the servers its leases name changed (8 B) | the network stack, by its reserved rendezvous | the Switchboard, which re-reads the interfaces it reports to the bar's network signal; the clock service, which reads the time servers the network offers again; `ping`, `traceroute` and `telnet`, which wait on it for a route rather than a timer |
 | `DisplayOutput` | how many times the display's output arrived, left or ran another mode (8 B) | the display service, by its reserved rendezvous | the desktop session and the login screen, which re-read the output and follow it (`plans/DISPLAY.md` D12) |
 | `CueAuthority` | the cue authority's process instance (16 B) | the cue authority, by its reserved rendezvous, naming only itself | the desktop session, which delegates its user's chosen sound files to that instance and hands its choices over again when a new one starts (`plans/SOUND.md` SND23) |
-| `Configuration` | how many times what the machine's settings documents hold moved (8 B) | the settings service, by its reserved rendezvous | the clock service, which reads the documents again itself; the cooling and network-share services, which read the store again through the ungated `SYSTEM_CONFIG` query; and the Settings application |
+| `Configuration` | how many times what the machine's settings documents hold moved (8 B) | the settings service, by its reserved rendezvous | the clock, cooling and network-share services and the Settings application, which read the store again from the kernel (`system_config_read`) |
 
 Authority carries **no new capability**:
 
@@ -87,9 +87,11 @@ Authority carries **no new capability**:
   them; what they hold stays behind the store's own read.
 - `Mounts`, `MemoryPressure` and `DisplayLease` are kernel-owned: a userland
   publish to any of them is refused outright.
-- Each rendezvous a topic is gated on is bound only by its own service's
-  account (`tairix_abi::ipc::reserved_owner`), so no other service takes one
-  while its service restarts.
+- Each rendezvous a topic is gated on is bound only by its owner
+  (`tairix_abi::ipc::reserved_owner`): a service's by its account, so no
+  other service takes one while its service restarts; the display rendezvous
+  `DisplayOutput` is gated on by the system account, which every driver runs
+  as.
 - *Reading* is ungated for every topic but `DisplayLease`. The others are
   machine-wide facts no principal owns, each already readable or, for the
   capture count, as public as a device in use is on every system — so gating

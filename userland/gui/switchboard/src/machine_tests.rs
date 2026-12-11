@@ -397,9 +397,11 @@ fn more_devices_than_a_report_names_are_still_counted() {
 fn state(name: &[u8], link_up: bool) -> NetInterfaceStateRecord {
     NetInterfaceStateRecord {
         name: if_name(name),
+        kind: tairix_abi::net_ipc::NetIfKind::Ethernet,
         link_up,
         addr_count: 0,
         addrs: [NetInterfaceStateRecord::EMPTY_ADDR; NET_IF_MAX_ADDRS],
+        discovery: tairix_abi::net_ipc::DiscoveryPosture::Browse,
     }
 }
 

@@ -40,6 +40,7 @@ use tairix_abi::desktop::{Appearance, Contrast, Density, Motion};
 use tairix_abi::font_ipc::FamilyEntry;
 use tairix_abi::net_ipc::NetServerAddr;
 use tairix_abi::time::Duration64;
+use tairix_abi::users_admin::SmbSignInState;
 use tairix_abi::window_ipc::PreviewSubject;
 use tairix_abi::zone::ZoneName;
 use tairix_abi::{BundleId, Errno};
@@ -66,16 +67,20 @@ use tairix_wallpaper::{
     TextFamily, TextSize, WallpaperFit,
 };
 
-use crate::accounts::{self, AccountFacts, AccountField, AccountRun, AccountSetting, Unappliable};
+use crate::accounts::{
+    self, AccountApply, AccountFacts, AccountField, AccountSetting, Unappliable,
+};
 use crate::civil::{self, CivilChoices};
 use crate::effects::{self, EffectsAsk, EffectsReading, EffectsRow};
 use crate::files::FilesSetting;
+use crate::fileshare::{self, ShareEdit, ShareRow, SharesDoc, VerifyJob};
 use crate::machine::MachineSetting;
 use crate::network::{self, Addressing, Choice, IfaceSetting};
 use crate::notices;
 use crate::pi::Cooling;
 use crate::pictures::{self, Chooser, PictureWanted, Pictured, Pictures};
 use crate::saver::{self, SaverEntry, SaverRow};
+use crate::services::{self, ServiceRow, ServicesKnown};
 use crate::sharing::SharesKnown;
 use crate::sound::{self, SoundReading, SoundRow};
 
@@ -1255,6 +1260,11 @@ pub(crate) enum Owner {
     /// One of the file manager's settings, which the desktop session keeps
     /// beside its own and adopts a change to through an apply of its own.
     Files(FilesSetting),
+    /// One row of the sharing services, which the service manager owns.
+    Service(ServiceRow),
+    /// One row of the File Sharing pane: the shares document's, which
+    /// `configure` writes, or an account's sign-in, which `usermod` changes.
+    Share(ShareRow),
 }
 
 /// A settable a composition **declares** in a static table, as opposed to
@@ -1300,7 +1310,7 @@ impl Action {
         }
     }
 
-    fn row(self, documents: Documents<'_>) -> FieldRow {
+    fn row(self, documents: &Documents<'_>) -> FieldRow {
         let (button, description, refusal) = match self {
             Self::ReadShares => {
                 return crate::sharing::retry_row(documents.shares.shares.is_some())
@@ -1344,7 +1354,7 @@ impl Action {
 
 /// What a machine row adds where a move of the store discarded the change
 /// the reader had staged on it.
-const DISCARDED_NOTE: &str =
+pub(crate) const DISCARDED_NOTE: &str =
     "Changed elsewhere while you were changing it, so your change was discarded.";
 
 /// `setting`'s row as `config` and `cooling` build it, noting a staged change
@@ -1378,7 +1388,7 @@ impl Declared {
 
     /// The row this settable draws from what its own store currently
     /// holds.
-    fn row(self, documents: Documents<'_>) -> FieldRow {
+    fn row(self, documents: &Documents<'_>) -> FieldRow {
         match self {
             Self::Desktop(setting) => setting.row(
                 documents.settings,
@@ -1497,14 +1507,14 @@ const RASPBERRY_PI_GROUPS: [GroupSpec; 1] = [GroupSpec {
     ),
 }];
 
-/// Where the Sharing pane's NETWORK SHARES plate sits: above the security
-/// its connections are held to.
+/// Where the Network Shares pane's NETWORK SHARES plate sits: above the
+/// security its connections are held to.
 const SHARES_GROUP: usize = 0;
 
-/// The Sharing pane's declared group: the floor every connection to a share
-/// is held to, staged and applied through the settings writer as every
+/// The Network Shares pane's declared group: the floor every connection to a
+/// share is held to, staged and applied through the settings writer as every
 /// machine setting is. Its NETWORK SHARES plate is discovered from the mount
-/// table, and its THIS COMPUTER plate states what the machine offers.
+/// table.
 const SHARING_GROUPS: [GroupSpec; 1] = [GroupSpec {
     caption: "CONNECTING TO SERVERS",
     settings: &[Declared::Machine(MachineSetting::SmbFloor)],
@@ -1868,9 +1878,14 @@ pub enum Composition {
     RaspberryPi,
     /// The Files pane: the file manager's settings.
     Files,
-    /// The Sharing pane: the network shares the reader has connected, the
-    /// floor their connections are held to, and what this computer offers.
-    Sharing,
+    /// The Network Shares pane: the network shares the reader has connected
+    /// and the floor their connections are held to.
+    NetworkShares,
+    /// The Sharing pane: every sharing service, each with its checkbox.
+    SharingServices,
+    /// The File Sharing pane: the folders this computer shares, their
+    /// access, and each account's SMB sign-in.
+    FileSharing,
 }
 
 impl Composition {
@@ -1894,8 +1909,14 @@ impl Composition {
             Self::Language => &LANGUAGE_GROUPS,
             Self::RaspberryPi => &RASPBERRY_PI_GROUPS,
             Self::Files => &FILES_GROUPS,
-            Self::Sharing => &SHARING_GROUPS,
-            Self::Ethernet | Self::Dns | Self::Users | Self::Sound | Self::SoundEffects => &[],
+            Self::NetworkShares => &SHARING_GROUPS,
+            Self::Ethernet
+            | Self::Dns
+            | Self::Users
+            | Self::Sound
+            | Self::SoundEffects
+            | Self::SharingServices
+            | Self::FileSharing => &[],
         }
     }
 
@@ -1916,7 +1937,8 @@ impl Composition {
             | Self::Language
             | Self::Sound
             | Self::SoundEffects
-            | Self::Files => Posture::Immediate,
+            | Self::Files
+            | Self::SharingServices => Posture::Immediate,
             // Writing either of the machine's stores is a re-authenticated
             // run of the tool that owns them, which is not something to ask
             // for per pointer sample.
@@ -1927,7 +1949,8 @@ impl Composition {
             | Self::Dns
             | Self::Users
             | Self::RaspberryPi
-            | Self::Sharing => Posture::Staged,
+            | Self::NetworkShares
+            | Self::FileSharing => Posture::Staged,
         }
     }
 
@@ -1984,7 +2007,11 @@ impl Composition {
     pub(crate) const fn reads_machine(self) -> bool {
         matches!(
             self,
-            Self::LoginStartup | Self::Caching | Self::TcpIp | Self::RaspberryPi | Self::Sharing
+            Self::LoginStartup
+                | Self::Caching
+                | Self::TcpIp
+                | Self::RaspberryPi
+                | Self::NetworkShares
         )
     }
 
@@ -1992,7 +2019,7 @@ impl Composition {
     /// shows the reader.
     #[must_use]
     pub(crate) const fn reads_shares(self) -> bool {
-        matches!(self, Self::Sharing)
+        matches!(self, Self::NetworkShares)
     }
 
     /// Whether this composition states what the cooling service reads.
@@ -2020,7 +2047,7 @@ impl Composition {
     /// account has answered one.
     #[must_use]
     pub(crate) const fn reads_roster(self) -> bool {
-        matches!(self, Self::Users)
+        matches!(self, Self::Users | Self::FileSharing)
     }
 
     /// The registry keys an apply from this composition renders.
@@ -2051,7 +2078,9 @@ impl Composition {
             | Self::SoundEffects
             | Self::RaspberryPi
             | Self::Files
-            | Self::Sharing => &[],
+            | Self::NetworkShares
+            | Self::SharingServices
+            | Self::FileSharing => &[],
         }
     }
 
@@ -2083,10 +2112,12 @@ impl Composition {
                 .declared_labels()
                 .chain(notices::SOURCE_FACTS.iter().copied())
                 .collect(),
-            Self::Sharing => self
+            Self::NetworkShares => self
                 .declared_labels()
                 .chain(crate::sharing::SHARING_FACTS.iter().copied())
                 .collect(),
+            Self::SharingServices => services::SERVICES_FACTS.to_vec(),
+            Self::FileSharing => fileshare::FILE_SHARING_FACTS.to_vec(),
             // A saver's own rows are discovered, so the subject they are
             // searched by stands for them, with the feeds' rows and the
             // preview the chosen saver's group carries.
@@ -2120,7 +2151,7 @@ impl Composition {
     /// The groups, the settable each of their rows carries, and the picture
     /// choosers among them, built from what each store currently holds and
     /// the choice spaces the desktop answered.
-    fn build(self, documents: Documents<'_>) -> Built {
+    fn build(self, documents: &Documents<'_>) -> Built {
         match self {
             Self::Ethernet => Built::plain(interfaces(documents, IfaceKey::ALL)),
             Self::Dns => {
@@ -2209,26 +2240,36 @@ impl Composition {
                 COOLING_STATUS_GROUP,
                 crate::pi::status_group(documents.cooling),
             ),
-            Self::Sharing => {
-                let refused = documents.shares.refused;
-                let retry = refused.then(|| Action::ReadShares.row(documents));
-                let shares = crate::sharing::shares_group(documents.shares, retry);
-                let mut built = self.with_plate(documents, SHARES_GROUP, shares);
-                // The retry row leads the plate, so it is the plate's one owner.
-                if let Some(owners) = built.owners.get_mut(SHARES_GROUP).filter(|_| refused) {
-                    owners.push(Owner::Action(Action::ReadShares));
-                }
-                built.groups.push(crate::sharing::served_group());
-                built.owners.push(Vec::new());
-                built
+            Self::NetworkShares => self.network_shares(documents),
+            Self::SharingServices => {
+                let (group, rows) = services::group(documents.services);
+                Built::plain((
+                    alloc::vec![group],
+                    alloc::vec![rows.into_iter().map(Owner::Service).collect()],
+                ))
             }
+            Self::FileSharing => file_sharing(documents),
             _ => self.declared(documents),
         }
     }
 
+    /// The Network Shares pane: its declared floor beneath the shares the
+    /// mount table lists, a retry leading them where the walk failed.
+    fn network_shares(self, documents: &Documents<'_>) -> Built {
+        let refused = documents.shares.refused;
+        let retry = refused.then(|| Action::ReadShares.row(documents));
+        let shares = crate::sharing::shares_group(documents.shares, retry);
+        let mut built = self.with_plate(documents, SHARES_GROUP, shares);
+        // The retry row leads the plate, so it is the plate's one owner.
+        if let Some(owners) = built.owners.get_mut(SHARES_GROUP).filter(|_| refused) {
+            owners.push(Owner::Action(Action::ReadShares));
+        }
+        built
+    }
+
     /// The declared groups with the discovered `plate`, which owns no row,
     /// inserted at `at`.
-    fn with_plate(self, documents: Documents<'_>, at: usize, plate: FieldGroup) -> Built {
+    fn with_plate(self, documents: &Documents<'_>, at: usize, plate: FieldGroup) -> Built {
         let mut built = self.declared(documents);
         built.groups.insert(at, plate);
         built.owners.insert(at, Vec::new());
@@ -2241,7 +2282,7 @@ impl Composition {
     }
 
     /// The groups a composition that declares its own draws.
-    fn declared(self, documents: Documents<'_>) -> Built {
+    fn declared(self, documents: &Documents<'_>) -> Built {
         let mut built = Built {
             groups: Vec::with_capacity(self.groups().len()),
             owners: Vec::with_capacity(self.groups().len()),
@@ -2307,7 +2348,21 @@ impl Built {
 /// The own-account and group plates carry no owner, because neither is
 /// settable here: a principal reads its own record without holding
 /// anything, and a group is created and deleted by its own tools.
-fn users(documents: Documents<'_>) -> (Vec<FieldGroup>, Vec<Vec<Owner>>) {
+/// The File Sharing pane's plates and each row's owner.
+fn file_sharing(documents: &Documents<'_>) -> Built {
+    let (groups, rows) = fileshare::groups(fileshare::View {
+        held: *documents.sharing,
+        accounts: documents.accounts,
+    });
+    Built::plain((
+        groups,
+        rows.into_iter()
+            .map(|rows| rows.into_iter().map(Owner::Share).collect())
+            .collect(),
+    ))
+}
+
+fn users(documents: &Documents<'_>) -> (Vec<FieldGroup>, Vec<Vec<Owner>>) {
     let facts = documents.accounts;
     let (plates, settings) = accounts::roster_groups(facts, documents.staged_accounts);
     let mut groups = Vec::with_capacity(plates.len().saturating_add(2));
@@ -2326,7 +2381,7 @@ fn users(documents: Documents<'_>) -> (Vec<FieldGroup>, Vec<Vec<Owner>>) {
 }
 
 /// The per-interface plates `documents` implies, with each row's owner.
-fn interfaces(documents: Documents<'_>, keys: &[IfaceKey]) -> (Vec<FieldGroup>, Vec<Vec<Owner>>) {
+fn interfaces(documents: &Documents<'_>, keys: &[IfaceKey]) -> (Vec<FieldGroup>, Vec<Vec<Owner>>) {
     let (groups, settings) =
         network::interface_groups(documents.addressing, documents.staged, keys);
     (
@@ -2386,6 +2441,11 @@ pub(crate) struct Documents<'a> {
     pub(crate) cooling: &'a Cooling,
     /// What is known of the network shares the mount table shows the reader.
     pub(crate) shares: &'a SharesKnown,
+    /// What is known of the services other computers reach.
+    pub(crate) services: &'a ServicesKnown,
+    /// The shares document, the reader's changes to it and to one account's
+    /// sign-in, and the machine's name.
+    pub(crate) sharing: &'a fileshare::Held<'a>,
     /// The machine settings whose staged change a move of the store
     /// discarded, each noted on its row until it is staged again.
     pub(crate) discarded: &'a [MachineSetting],
@@ -2423,7 +2483,9 @@ const fn secret_owner(owner: Owner) -> bool {
         | Owner::Sound(_)
         | Owner::Effects(_)
         | Owner::Saver(_)
-        | Owner::Files(_) => false,
+        | Owner::Files(_)
+        | Owner::Service(_) => false,
+        Owner::Share(row) => row.is_secret(),
     }
 }
 
@@ -2458,6 +2520,20 @@ pub enum FormOutcome {
     ChooseZone,
     /// The reader asked for the network shares to be read again.
     ReadShares,
+    /// The reader asked for a sharing service to be turned on or off for
+    /// good.
+    Service {
+        /// The service.
+        name: String,
+        /// Whether it is to be on.
+        on: bool,
+    },
+    /// The reader asked for the pane of this name.
+    OpenPane(&'static str),
+    /// The reader asked to choose a folder to share.
+    PickFolder,
+    /// The reader asked to read every account's sign-in.
+    ShowAccounts,
     /// The reader asked to see the screensaver now: the screensaver keys'
     /// document as the pane shows them, which the desktop previews without
     /// keeping.
@@ -2481,6 +2557,19 @@ pub enum FormOutcome {
         /// Whether the interaction has ended.
         settled: bool,
     },
+}
+
+/// A change a form has staged: the `<key> <value>` an apply writes, and what
+/// the store held for the key when it was staged, which the apply expects it
+/// still to hold.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Pending {
+    /// The setting's name, as its registry spells it.
+    pub key: String,
+    /// The value it is set to.
+    pub value: String,
+    /// The value it was staged against.
+    pub held: String,
 }
 
 /// A composed pane: the groups it draws, and the setting behind each row.
@@ -2532,6 +2621,16 @@ pub struct Form {
     /// What is known of the network shares the mount table showed the
     /// reader, kept so a rebuild restates it.
     shares: SharesKnown,
+    /// What is known of the sharing services, kept so a rebuild restates it.
+    services: ServicesKnown,
+    /// What is known of the shares document.
+    shares_doc: SharesDoc,
+    /// The reader's changes to it, each checked whole with the rest.
+    staged_shares: Vec<ShareEdit>,
+    /// The reader's change to one account's sign-in.
+    staged_sign_in: Option<(usize, bool)>,
+    /// The machine's name, once read.
+    machine_name: Option<String>,
     /// The machine settings whose staged change a move of the store
     /// discarded, said on their rows rather than dropped in silence.
     discarded: Vec<MachineSetting>,
@@ -2590,7 +2689,7 @@ pub struct Form {
 impl Form {
     /// The form `composition` draws for the stores in `documents`.
     #[must_use]
-    pub(crate) fn new(composition: Composition, documents: Documents<'_>) -> Self {
+    pub(crate) fn new(composition: Composition, documents: &Documents<'_>) -> Self {
         let mut form = Self {
             composition,
             column: FieldColumn::default(),
@@ -2606,6 +2705,11 @@ impl Form {
             sound: documents.sound.cloned(),
             cooling: documents.cooling.clone(),
             shares: documents.shares.clone(),
+            services: documents.services.clone(),
+            shares_doc: documents.sharing.doc.clone(),
+            staged_shares: documents.sharing.edits.to_vec(),
+            staged_sign_in: documents.sharing.sign_in,
+            machine_name: documents.sharing.machine.map(String::from),
             discarded: documents.discarded.to_vec(),
             effects: documents.effects.cloned(),
             accounts: documents.accounts.clone(),
@@ -2680,7 +2784,7 @@ impl Form {
             .iter()
             .flatten()
             .filter_map(|owner| match owner {
-                Owner::Machine(setting) => Some((*setting, self.machine_change(*setting)?)),
+                Owner::Machine(setting) => Some((*setting, self.machine_change(*setting)?.0)),
                 _ => None,
             })
             .collect();
@@ -2838,6 +2942,20 @@ impl Form {
         self.restate_plate(SHARES_GROUP, &fresh, place, damage);
     }
 
+    /// Adopt what is known of the sharing services, rebuilding a pane that
+    /// lists them where it moved, or unchanged when `forced`: a box the
+    /// reader ticked for a change that did not happen shows the service's
+    /// standing again.
+    pub(crate) fn adopt_services(&mut self, known: &ServicesKnown, forced: bool) {
+        if self.services == *known && !forced {
+            return;
+        }
+        self.services = known.clone();
+        if self.composition == Composition::SharingServices {
+            self.rebuild();
+        }
+    }
+
     /// Adopt what the desktop session answered of the user's sound choices.
     pub(crate) fn adopt_effects(&mut self, reading: Option<&EffectsReading>) {
         self.effects = reading.cloned();
@@ -2912,6 +3030,8 @@ impl Form {
         self.discarded.clear();
         self.staged.clear();
         self.staged_accounts.clear();
+        self.staged_shares.clear();
+        self.staged_sign_in = None;
         self.drop_secrets();
         self.rebuild();
     }
@@ -3002,14 +3122,15 @@ impl Form {
     }
 
     /// The store settings this form's working copy differs from what is in
-    /// effect on, each with the value it would be set to.
+    /// effect on, each with the value it would be set to and the value it was
+    /// staged against.
     ///
     /// The whole of what an apply asks for, as the `<key> <value>` pairs
     /// the one elevated run takes, so every change is written together and
     /// the document is rendered once. A key the reader cleared is spelled
     /// as the empty value, which is how that registry says *remove this*.
     #[must_use]
-    pub fn pending(&self) -> Vec<(String, String)> {
+    pub fn pending(&self) -> Vec<Pending> {
         self.owners
             .iter()
             .flatten()
@@ -3023,7 +3144,7 @@ impl Form {
     /// Only the two stores `configure` writes as `<key> <value>` pairs
     /// answer one: the desktop's document is posted whole and an account
     /// is changed by a command line of its own, so neither is a pair.
-    fn pending_for(&self, owner: Owner) -> Option<(String, String)> {
+    fn pending_for(&self, owner: Owner) -> Option<Pending> {
         match owner {
             Owner::Desktop(_)
             | Owner::Account(_)
@@ -3033,27 +3154,36 @@ impl Form {
             | Owner::Sound(_)
             | Owner::Effects(_)
             | Owner::Saver(_)
-            | Owner::Files(_) => None,
-            Owner::Machine(setting) => self
-                .machine_change(setting)
-                .map(|value| (String::from(setting.key().name()), value)),
+            | Owner::Files(_)
+            | Owner::Service(_)
+            | Owner::Share(_) => None,
+            Owner::Machine(setting) => self.machine_change(setting).map(|(value, held)| Pending {
+                key: String::from(setting.key().name()),
+                value,
+                held,
+            }),
             Owner::Interface(setting) => {
                 let captured = self.addressing.document()?;
                 let value = self.edited(setting)?;
-                if value == setting.held(captured).unwrap_or_default() {
+                let held = setting.held(captured).unwrap_or_default();
+                if value == held {
                     return None;
                 }
-                Some((setting.name(captured)?, value))
+                Some(Pending {
+                    key: setting.name(captured)?,
+                    value,
+                    held,
+                })
             }
         }
     }
 
-    /// What the working copy makes machine `setting` say, or `None` where
-    /// that is what the store holds.
-    fn machine_change(&self, setting: MachineSetting) -> Option<String> {
+    /// What the working copy makes machine `setting` say, and what the store
+    /// holds, or `None` where the two agree.
+    fn machine_change(&self, setting: MachineSetting) -> Option<(String, String)> {
         let (working, effect) = (self.config.as_ref()?, self.config_in_effect.as_ref()?);
-        let value = setting.value(working);
-        (value != setting.value(effect)).then_some(value)
+        let (value, held) = (setting.value(working), setting.value(effect));
+        (value != held).then_some((value, held))
     }
 
     /// What the reader has made `setting` say, or `None` where they have
@@ -3092,6 +3222,9 @@ impl Form {
     /// because the row is the only place it is: something typed into it is
     /// a change, and an empty one is the password left alone.
     fn differs(&self, group: usize, row: usize, owner: Owner) -> bool {
+        if let Owner::Share(share_row) = owner {
+            return self.share_differs(share_row);
+        }
         let Owner::Account(setting) = owner else {
             return self.pending_for(owner).is_some();
         };
@@ -3137,8 +3270,8 @@ impl Form {
             .map(|(_, value)| value.as_str())
     }
 
-    /// The one elevated run the staged account change becomes, or `None`
-    /// where nothing is staged.
+    /// What applying the staged account change takes, or `None` where
+    /// nothing is staged.
     ///
     /// A change spanning more than one account, or one account's password
     /// together with its other fields, is **refused**: the seam carries
@@ -3148,7 +3281,7 @@ impl Form {
     pub(crate) fn account_run(
         &self,
         salt: Option<Salt>,
-    ) -> Option<Result<AccountRun, Unappliable>> {
+    ) -> Option<Result<AccountApply, Unappliable>> {
         let mut named: Option<usize> = None;
         let mut changes: Vec<(AccountField, String)> = Vec::new();
         // Borrowed from the entry that holds it, so the plaintext is never
@@ -3269,7 +3402,8 @@ impl Form {
     fn rebuild(&mut self) {
         let carried = self.take_secrets();
         let pictures = self.pictures.take(self.column.groups_mut());
-        let built = self.composition.build(Documents {
+        let sharing = self.sharing();
+        let built = self.composition.build(&Documents {
             settings: &self.settings,
             files: self.files.as_ref(),
             cursor_sets: &self.cursor_sets,
@@ -3286,6 +3420,8 @@ impl Form {
             sound: self.sound.as_ref(),
             cooling: &self.cooling,
             shares: &self.shares,
+            services: &self.services,
+            sharing: &sharing,
             discarded: &self.discarded,
             effects: self.effects.as_ref(),
             accounts: &self.accounts,
@@ -3669,6 +3805,12 @@ impl Form {
         if let Owner::Effects(row) = owner {
             return self.effects_acted(row, &action.action);
         }
+        if let Owner::Service(row) = owner {
+            return self.service_acted(row, &action.action);
+        }
+        if let Owner::Share(row) = owner {
+            return self.share_acted(row, &action.action);
+        }
         match action.action {
             FieldAction::Selected { index } => self.chose(owner, index),
             FieldAction::Set { on } => match owner {
@@ -3714,6 +3856,339 @@ impl Form {
             // nothing else.
             _ => FormOutcome::Changed,
         }
+    }
+
+    /// What a services row's `action` asks: a service turned on or off, or
+    /// its options opened.
+    fn service_acted(&mut self, row: ServiceRow, action: &FieldAction) -> FormOutcome {
+        match (row, action) {
+            (ServiceRow::Toggle(index), FieldAction::Set { on }) => {
+                match self.services.service(index) {
+                    Some(service) if service.enabled() != *on => FormOutcome::Service {
+                        name: service.name.clone(),
+                        on: *on,
+                    },
+                    _ => FormOutcome::Changed,
+                }
+            }
+            (ServiceRow::Options(index), FieldAction::Activated) => self
+                .services
+                .service(index)
+                .and_then(crate::services::SharingService::pane)
+                .map_or(FormOutcome::Changed, FormOutcome::OpenPane),
+            _ => FormOutcome::Changed,
+        }
+    }
+
+    /// What a File Sharing row's `action` stages or asks for.
+    fn share_acted(&mut self, row: ShareRow, action: &FieldAction) -> FormOutcome {
+        match (row, action) {
+            (ShareRow::Access { share, key }, FieldAction::Selected { index }) => {
+                match fileshare::access_at(*index) {
+                    Some(access) => self.stage_share(share, key, access.name()),
+                    None => FormOutcome::Changed,
+                }
+            }
+            (ShareRow::AddEntry { share }, FieldAction::Selected { index }) => {
+                self.add_entry(share, *index)
+            }
+            (ShareRow::Remove { share }, FieldAction::Activated) => self.remove_share(share),
+            (ShareRow::Keep { share }, FieldAction::Activated) => {
+                let id = self
+                    .shares_doc
+                    .config
+                    .as_ref()
+                    .and_then(|doc| doc.shares().get(share))
+                    .map(|share| String::from(share.id()));
+                if let Some(id) = id {
+                    self.staged_shares.retain(|edit| edit.id != id);
+                    self.rebuild();
+                }
+                FormOutcome::Staged
+            }
+            (ShareRow::AddFolder, FieldAction::Activated) => FormOutcome::PickFolder,
+            (ShareRow::ShowAccounts, FieldAction::Activated) => FormOutcome::ShowAccounts,
+            (ShareRow::SignIn { account }, FieldAction::Set { on }) => {
+                self.stage_sign_in(account, *on)
+            }
+            (ShareRow::Password { .. }, FieldAction::Text(_)) => FormOutcome::Staged,
+            _ => FormOutcome::Changed,
+        }
+    }
+
+    /// Stage the account or group at `index` of the share shown at `share`'s
+    /// list — past its prompt — given read-only access.
+    fn add_entry(&mut self, share: usize, index: usize) -> FormOutcome {
+        let chosen = index.checked_sub(1).and_then(|at| {
+            let doc = self.shares_doc.config.as_ref()?;
+            let shown = fileshare::shown_config(doc, &self.staged_shares);
+            let share = shown.shares().get(share)?;
+            fileshare::candidates(share, &self.accounts)
+                .into_iter()
+                .nth(at)
+        });
+        match chosen {
+            Some((key, _)) => {
+                self.stage_share(share, key, tairix_shareconfig::Access::ReadOnly.name())
+            }
+            None => FormOutcome::Changed,
+        }
+    }
+
+    /// Stage account `account`'s sign-in turned `on` or off, or drop the
+    /// change where that is how it stands.
+    fn stage_sign_in(&mut self, account: usize, on: bool) -> FormOutcome {
+        let held = self.accounts.roster.account(account).map(|account| {
+            !matches!(
+                account.smb_sign_in,
+                SmbSignInState::Off | SmbSignInState::Unavailable
+            )
+        });
+        self.staged_sign_in = (held != Some(on)).then_some((account, on));
+        self.rebuild();
+        FormOutcome::Staged
+    }
+
+    /// Stage `value` for `key` of the share shown at `share`.
+    fn stage_share(
+        &mut self,
+        share: usize,
+        key: tairix_shareconfig::ShareKey,
+        value: &str,
+    ) -> FormOutcome {
+        let Some(doc) = self.shares_doc.config.as_ref() else {
+            return FormOutcome::Changed;
+        };
+        let shown = fileshare::shown_config(doc, &self.staged_shares);
+        let Some(id) = shown
+            .shares()
+            .get(share)
+            .map(|share| String::from(share.id()))
+        else {
+            return FormOutcome::Changed;
+        };
+        fileshare::stage(&mut self.staged_shares, doc, &id, key, value);
+        self.rebuild();
+        FormOutcome::Staged
+    }
+
+    /// Stage clearing every key of the share shown at `share`, which removes
+    /// it.
+    fn remove_share(&mut self, share: usize) -> FormOutcome {
+        let Some(doc) = self.shares_doc.config.as_ref() else {
+            return FormOutcome::Changed;
+        };
+        let shown = fileshare::shown_config(doc, &self.staged_shares);
+        let Some(share) = shown.shares().get(share) else {
+            return FormOutcome::Changed;
+        };
+        let id = String::from(share.id());
+        let keys: Vec<_> = share.settings().map(|(key, _)| key).collect();
+        for key in keys {
+            fileshare::stage(&mut self.staged_shares, doc, &id, key, "");
+        }
+        self.rebuild();
+        FormOutcome::Staged
+    }
+
+    /// Whether a File Sharing row differs from what is in effect.
+    fn share_differs(&self, row: ShareRow) -> bool {
+        let shown_id = |share: usize| {
+            let doc = self.shares_doc.config.as_ref()?;
+            let shown = fileshare::shown_config(doc, &self.staged_shares);
+            shown
+                .shares()
+                .get(share)
+                .map(|share| String::from(share.id()))
+        };
+        match row {
+            ShareRow::Access { share, key } => shown_id(share).is_some_and(|id| {
+                self.staged_shares
+                    .iter()
+                    .any(|edit| edit.id == id && edit.key == key)
+            }),
+            ShareRow::Folder { share } => shown_id(share).is_some_and(|id| {
+                self.staged_shares.iter().any(|edit| {
+                    edit.id == id
+                        && matches!(
+                            edit.key,
+                            tairix_shareconfig::ShareKey::Name | tairix_shareconfig::ShareKey::Path
+                        )
+                })
+            }),
+            ShareRow::Keep { .. } => true,
+            ShareRow::SignIn { account } => self
+                .staged_sign_in
+                .is_some_and(|(staged, _)| staged == account),
+            ShareRow::AddEntry { .. }
+            | ShareRow::Remove { .. }
+            | ShareRow::AddFolder
+            | ShareRow::ShowAccounts
+            | ShareRow::Password { .. }
+            | ShareRow::Statement => false,
+        }
+    }
+
+    /// Adopt a reading of the shares document, rebuilding a pane that shows
+    /// it.
+    pub(crate) fn adopt_shares_doc(&mut self, doc: &SharesDoc) {
+        if self.shares_doc == *doc {
+            return;
+        }
+        self.shares_doc = doc.clone();
+        self.restage_shares(&[]);
+        if self.composition == Composition::FileSharing {
+            self.rebuild();
+        }
+    }
+
+    /// Adopt the machine's name, rebuilding a pane that states it.
+    pub(crate) fn adopt_machine_name(&mut self, name: Option<&str>) {
+        if self.machine_name.as_deref() == name {
+            return;
+        }
+        self.machine_name = name.map(String::from);
+        if self.composition == Composition::FileSharing {
+            self.rebuild();
+        }
+    }
+
+    /// Stage sharing the folder at `path`.
+    ///
+    /// # Errors
+    ///
+    /// Why the folder cannot be shared.
+    pub(crate) fn stage_folder(&mut self, path: &str) -> Result<(), &'static str> {
+        let doc = self
+            .shares_doc
+            .config
+            .as_ref()
+            .ok_or("The shares document has not been read.")?;
+        let shown = fileshare::shown_config(doc, &self.staged_shares);
+        let (id, name) = fileshare::new_share(&shown, path)?;
+        fileshare::stage(
+            &mut self.staged_shares,
+            doc,
+            &id,
+            tairix_shareconfig::ShareKey::Name,
+            &name,
+        );
+        fileshare::stage(
+            &mut self.staged_shares,
+            doc,
+            &id,
+            tairix_shareconfig::ShareKey::Path,
+            path,
+        );
+        self.rebuild();
+        Ok(())
+    }
+
+    /// What applying the File Sharing pane runs, `None` for nothing staged.
+    ///
+    /// # Errors
+    ///
+    /// Why the staged changes cannot be applied as they stand.
+    pub(crate) fn file_sharing_applying(
+        &self,
+    ) -> Result<Option<fileshare::Applying>, &'static str> {
+        fileshare::applying(fileshare::View {
+            held: self.sharing(),
+            accounts: &self.accounts,
+        })
+    }
+
+    /// The job verifying the password typed to turn the staged account's
+    /// sign-in on now, `None` where none was typed.
+    ///
+    /// Read out of its masked entry once, here, into a buffer that erases
+    /// itself: the entry is gone with the rebuild that follows the apply.
+    pub(crate) fn sign_in_verify_job(&self) -> Option<Result<VerifyJob, &'static str>> {
+        let (account, true) = self.staged_sign_in? else {
+            return None;
+        };
+        let (group, row) = self.owners.iter().enumerate().find_map(|(group, rows)| {
+            rows.iter()
+                .position(|owner| *owner == Owner::Share(ShareRow::Password { account }))
+                .map(|row| (group, row))
+        })?;
+        let password = self.secret_at(group, row)?.secret()?;
+        let username = &self.accounts.roster.account(account)?.username;
+        Some(fileshare::verify_job(account, username, password))
+    }
+
+    /// The shares document, the edits staged to it, the sign-in change staged
+    /// and the machine's name, as the File Sharing pane is built from them.
+    fn sharing(&self) -> fileshare::Held<'_> {
+        fileshare::Held {
+            doc: &self.shares_doc,
+            edits: &self.staged_shares,
+            sign_in: self.staged_sign_in,
+            machine: self.machine_name.as_deref(),
+        }
+    }
+
+    /// Whether the shares document has been read, which is what the pane
+    /// stages against.
+    pub(crate) const fn shares_doc_read(&self) -> bool {
+        self.shares_doc.config.is_some()
+    }
+
+    /// The share edits the reader has staged, so a pane rebuilt from a fresh
+    /// reading keeps them.
+    pub(crate) fn staged_shares(&self) -> &[ShareEdit] {
+        &self.staged_shares
+    }
+
+    /// The sign-in change the reader has staged, kept across a rebuild on
+    /// the same terms.
+    pub(crate) const fn staged_sign_in(&self) -> Option<(usize, bool)> {
+        self.staged_sign_in
+    }
+
+    /// A shares run carrying `applied` went in: the pane takes `doc`, the
+    /// document now in effect, and keeps only what was staged since the run
+    /// was asked for and the document does not already hold.
+    pub(crate) fn adopt_shares_applied(&mut self, applied: &[ShareEdit], doc: &SharesDoc) {
+        self.shares_doc = doc.clone();
+        self.restage_shares(applied);
+        self.rebuild();
+    }
+
+    /// Stage again every staged edit but those in `drop`, against the
+    /// document now held, so none it already holds is left staged.
+    fn restage_shares(&mut self, drop: &[ShareEdit]) {
+        let kept = core::mem::take(&mut self.staged_shares);
+        let Some(doc) = self.shares_doc.config.as_ref() else {
+            return;
+        };
+        for edit in kept.iter().filter(|edit| !drop.contains(edit)) {
+            fileshare::stage(
+                &mut self.staged_shares,
+                doc,
+                &edit.id,
+                edit.key,
+                &edit.value,
+            );
+        }
+    }
+
+    /// Account `account`'s sign-in went in turned on or off: the listing moves
+    /// on to hold it, waiting for the account's next sign-in where it is on.
+    pub(crate) fn adopt_sign_in_applied(&mut self, account: usize, on: bool) {
+        if self.staged_sign_in == Some((account, on)) {
+            self.staged_sign_in = None;
+        }
+        self.accounts
+            .adopt_sign_in(account, fileshare::sign_in_applied(on));
+        self.rebuild();
+    }
+
+    /// Account `account`'s password was verified, so its hash is kept: the
+    /// listing moves on to say its sign-in is ready.
+    pub(crate) fn adopt_sign_in_ready(&mut self, account: usize) {
+        self.accounts.adopt_sign_in(account, SmbSignInState::Ready);
+        self.rebuild();
     }
 
     /// What a sound row's `action` asks of the audio service, shown at once:
@@ -3816,6 +4291,38 @@ impl Form {
         FormOutcome::ApplyFiles(files.document_of(self.composition.files_keys()).render())
     }
 
+    /// The machine setting `setting` chosen at `index` of its list, staged in
+    /// the working copy.
+    fn chose_machine(&mut self, setting: MachineSetting, index: usize) -> FormOutcome {
+        // A working copy, never a write: one per pointer sample is what a
+        // staged pane exists to avoid.
+        let Some(config) = self.config.as_mut() else {
+            return FormOutcome::Changed;
+        };
+        if !setting.adopt(index, config, &self.cooling) {
+            return FormOutcome::Changed;
+        }
+        // Staged again, the change is the reader's once more.
+        if let Some(at) = self.discarded.iter().position(|held| *held == setting) {
+            self.discarded.swap_remove(at);
+            self.restating = Some(Owner::Machine(setting));
+        }
+        // Rows that state their effect against this setting are restated.
+        if matches!(
+            setting,
+            MachineSetting::CacheAll
+                | MachineSetting::FanMode
+                | MachineSetting::FanStart
+                | MachineSetting::FanHysteresis
+        ) {
+            self.rebuild();
+        } else if setting == MachineSetting::FanLine {
+            // Its choices are drawn around the line it stages.
+            self.restating = Some(Owner::Machine(setting));
+        }
+        FormOutcome::Staged
+    }
+
     /// Adopt the choice at `index` for `owner`.
     fn chose(&mut self, owner: Owner, index: usize) -> FormOutcome {
         match owner {
@@ -3873,39 +4380,7 @@ impl Form {
                 }
                 FormOutcome::Apply(self.applied())
             }
-            Owner::Machine(setting) => {
-                // A working copy, never a write: the store is reached by
-                // re-running the tool that owns it, and doing that per
-                // pointer sample is exactly what a staged pane exists to
-                // avoid.
-                let Some(config) = self.config.as_mut() else {
-                    return FormOutcome::Changed;
-                };
-                if !setting.adopt(index, config, &self.cooling) {
-                    return FormOutcome::Changed;
-                }
-                // Staged again, the change is the reader's once more.
-                if let Some(at) = self.discarded.iter().position(|held| *held == setting) {
-                    self.discarded.swap_remove(at);
-                    self.restating = Some(owner);
-                }
-                // A setting other rows state their effect against restates
-                // them: the master caching switch, the fan's mode, and the
-                // temperatures each automatic row names.
-                if matches!(
-                    setting,
-                    MachineSetting::CacheAll
-                        | MachineSetting::FanMode
-                        | MachineSetting::FanStart
-                        | MachineSetting::FanHysteresis
-                ) {
-                    self.rebuild();
-                } else if setting == MachineSetting::FanLine {
-                    // Its choices are drawn around the line it stages.
-                    self.restating = Some(owner);
-                }
-                FormOutcome::Staged
-            }
+            Owner::Machine(setting) => self.chose_machine(setting, index),
             Owner::Interface(setting) => {
                 let ValueShape::Closed(values) = setting.key.shape() else {
                     return FormOutcome::Changed;
@@ -3926,7 +4401,11 @@ impl Form {
             }
             // A command row offers no choice list to choose from, and the
             // sound rows answer their own actions before any choice is read.
-            Owner::Action(_) | Owner::Sound(_) | Owner::Effects(_) => FormOutcome::Changed,
+            Owner::Action(_)
+            | Owner::Sound(_)
+            | Owner::Effects(_)
+            | Owner::Service(_)
+            | Owner::Share(_) => FormOutcome::Changed,
             Owner::Account(setting) => {
                 // The lock state is the pane's one closed account field;
                 // an index outside the list this surface built stages

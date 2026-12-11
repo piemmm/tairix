@@ -75,7 +75,7 @@ use crate::test_support::theme;
 
 fn readings(records: &[MountRecord]) -> Readings {
     let volumes: Vec<VolumeReading> = records.iter().filter_map(VolumeReading::of).collect();
-    Readings::new(&volumes)
+    Readings::new(Some(&volumes), false)
 }
 
 /// What one row of a card says, as `(label, reading)` — with the reading
@@ -312,14 +312,127 @@ fn a_column_too_short_for_every_card_lays_each_out_at_its_natural_size() {
     assert!(readings.measured_height(600, Scale::ONE, &theme) > 120);
 }
 
+/// A disk mounted at `/Storage/disk`, standing as `availability`, its
+/// capacity tracked or not.
+fn disk(availability: MountAvailability, tracked: bool) -> VolumeReading {
+    let usage = if tracked {
+        usage(4, 2, 2)
+    } else {
+        VolumeStats::default()
+    };
+    VolumeReading::of(&record(
+        b"disk",
+        b"/Storage/disk",
+        b"arxfs",
+        usage,
+        availability,
+        None,
+    ))
+    .expect("shown")
+}
+
+#[test]
+fn a_card_whose_volume_moved_is_restated_alone() {
+    let theme = theme();
+    let bounds = Rect::new(0, 0, 600, 4000);
+    let system = VolumeReading::of(&system()).expect("shown");
+    let was = [system.clone(), disk(MountAvailability::Available, true)];
+    let now = [system, disk(MountAvailability::Degraded, true)];
+    let mut readings = Readings::new(Some(&was), false);
+    let mut drew = tairix_controls::damage::sink();
+    assert!(readings.restate((&was, &now), bounds, (Scale::ONE, &theme), &mut drew));
+    let placed = readings.placed_for_test(bounds, Scale::ONE, &theme);
+    assert_eq!(drew.rects(), [placed[1].1], "the moved card, and it alone");
+    assert_eq!(
+        readings.pill(1),
+        Some(&StatusPill::new("Degraded").with_tone(SignalRole::Warning))
+    );
+    let mut still = tairix_controls::damage::sink();
+    assert!(readings.restate((&now, &now), bounds, (Scale::ONE, &theme), &mut still));
+    assert!(still.is_empty(), "nothing moved, nothing drawn");
+}
+
+#[test]
+fn a_volume_coming_or_a_card_changing_height_lays_the_column_out_again() {
+    let theme = theme();
+    let bounds = Rect::new(0, 0, 600, 4000);
+    let was = [disk(MountAvailability::Available, true)];
+    let mut readings = Readings::new(Some(&was), false);
+    let mut drew = tairix_controls::damage::sink();
+    let came = [was[0].clone(), disk(MountAvailability::Available, true)];
+    assert!(!readings.restate((&was, &came), bounds, (Scale::ONE, &theme), &mut drew));
+    let untracked = [disk(MountAvailability::Available, false)];
+    assert!(!readings.restate((&was, &untracked), bounds, (Scale::ONE, &theme), &mut drew));
+    assert!(drew.is_empty());
+    assert_eq!(
+        readings.pill(0),
+        Some(&StatusPill::new("Healthy").with_tone(SignalRole::Success)),
+        "a refusal changes nothing"
+    );
+}
+
 #[test]
 fn a_machine_with_no_mounted_volume_draws_no_card() {
-    let readings = Readings::new(&[]);
+    let readings = Readings::new(Some(&[]), false);
     assert!(readings.is_empty());
     assert_eq!(readings.caption(0), None);
+    assert_eq!(readings.status_rows(), None);
     assert!(readings
         .placed_for_test(Rect::new(0, 0, 600, 800), Scale::ONE, &theme())
         .is_empty());
+}
+
+/// What the plate saying where the reading stands holds: its one row's value,
+/// and whether it says why.
+fn status(readings: &Readings) -> Option<(String, bool)> {
+    let rows = readings.status_rows()?;
+    assert_eq!(rows.len(), 1);
+    let FieldControl::Unmeasured(said) = rows[0].control() else {
+        panic!("a statement, never a measurement: {:?}", rows[0].control());
+    };
+    Some((said.clone(), rows[0].description().is_some()))
+}
+
+#[test]
+fn a_pane_opened_before_its_reading_says_it_is_looking() {
+    let theme = theme();
+    let readings = Readings::new(None, false);
+    assert_eq!(status(&readings), Some((String::from("Looking…"), false)));
+    assert!(readings.is_empty());
+    assert!(
+        readings.measured_height(600, Scale::ONE, &theme) > 0,
+        "the plate is drawn, never an empty column"
+    );
+}
+
+#[test]
+fn a_walk_that_failed_says_so_above_the_volumes_as_last_read() {
+    let theme = theme();
+    let unread = Readings::new(None, true);
+    assert_eq!(status(&unread), Some((String::from("not read"), true)));
+
+    let volumes = [VolumeReading::of(&system()).expect("shown")];
+    let stale = Readings::new(Some(&volumes), true);
+    assert_eq!(status(&stale), Some((String::from("as last read"), true)));
+    assert_eq!(stale.len(), 1, "the last whole list still stands");
+    assert_eq!(stale.caption(0), Some("arx0p2"));
+    let bounds = Rect::new(0, 0, 600, 4000);
+    let card = stale.placed_for_test(bounds, Scale::ONE, &theme)[0].1;
+    assert!(
+        card.top() > bounds.top(),
+        "the statement stands above the card"
+    );
+    let mut drew = tairix_controls::damage::sink();
+    let mut stale = stale;
+    assert!(
+        !stale.restate(
+            (&volumes, &volumes),
+            bounds,
+            (Scale::ONE, &theme),
+            &mut drew
+        ),
+        "a statement going lays the column out again"
+    );
 }
 
 #[test]

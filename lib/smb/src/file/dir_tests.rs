@@ -6,8 +6,8 @@ use alloc::vec::Vec;
 use tairix_abi::time::Time64;
 
 use super::{
-    write_entries, EntryRecord, ListingFlags, QueryDirectoryRequest, QueryDirectoryResponse,
-    MAX_LISTING,
+    write_entries, EntryRecord, ListClass, ListingFlags, QueryDirectoryRequest,
+    QueryDirectoryResponse, MAX_LISTING,
 };
 use crate::file::{FileAttributes, FileTimes};
 use crate::header::HEADER_LEN;
@@ -43,7 +43,7 @@ fn record(name: &str, attributes: FileAttributes) -> EntryRecord<'_> {
 
 fn listing(records: &[EntryRecord<'_>]) -> Vec<u8> {
     let mut enc = Encoder::new();
-    write_entries(&mut enc, records);
+    write_entries(&mut enc, ListClass::IdBothDirectory, records);
     enc.finish().expect("encodes")
 }
 
@@ -66,13 +66,8 @@ fn walked(output: &[u8]) -> Vec<Result<Option<String>, SmbError>> {
 }
 
 #[test]
-fn a_listing_asks_for_every_entry_of_its_one_class() {
-    let request = QueryDirectoryRequest {
-        flags: ListingFlags::RESTART_SCANS,
-        file_index: 0,
-        file_id: [8; 16],
-        output_length: 65_536,
-    };
+fn a_listing_asks_for_every_entry_in_the_class_this_client_reads() {
+    let request = QueryDirectoryRequest::everything(ListingFlags::RESTART_SCANS, [8; 16], 65_536);
     let bytes = vectors::message(|enc| request.encode(enc));
     assert_eq!(
         bytes[HEADER_LEN + 2],
@@ -85,14 +80,14 @@ fn a_listing_asks_for_every_entry_of_its_one_class() {
         "the pattern at 96"
     );
     assert_eq!(bytes[96..], [b'*', 0]);
-    assert_eq!(QueryDirectoryRequest::decode(&bytes), Ok(request));
+    assert_eq!(QueryDirectoryRequest::decode(&bytes).as_ref(), Ok(&request));
 
+    // A server reads any class and any pattern, and judges them itself.
     let mut other = bytes;
     other[HEADER_LEN + 2] = 0x01;
-    assert_eq!(
-        QueryDirectoryRequest::decode(&other),
-        Err(SmbError::Malformed)
-    );
+    other[96] = b'?';
+    let read = QueryDirectoryRequest::decode(&other).expect("decodes");
+    assert_eq!((read.class, read.pattern.as_str()), (0x01, "?"));
 
     let greedy = QueryDirectoryRequest {
         output_length: u32::try_from(MAX_LISTING + 1).expect("a length"),
@@ -208,4 +203,34 @@ fn a_listing_past_its_bound_is_refused() {
         QueryDirectoryResponse::decode(&bytes),
         Err(SmbError::TooLarge)
     );
+}
+
+#[test]
+fn each_class_writes_its_own_layout_and_names_its_entry_length() {
+    let record = record("ab", FileAttributes::ARCHIVE);
+    for (class, fixed) in [
+        (ListClass::Directory, 64),
+        (ListClass::FullDirectory, 68),
+        (ListClass::BothDirectory, 94),
+        (ListClass::Names, 12),
+        (ListClass::IdBothDirectory, 104),
+        (ListClass::IdFullDirectory, 80),
+    ] {
+        assert_eq!(ListClass::from_code(class.code()), Some(class));
+        let mut enc = Encoder::new();
+        write_entries(&mut enc, class, [&record, &record]);
+        let output = enc.finish().expect("encodes");
+        let first = (fixed + 4_usize).next_multiple_of(8);
+        assert_eq!(class.entry_len("ab"), first, "{class:?}");
+        assert_eq!(output.len(), first + fixed + 4, "{class:?}");
+        assert_eq!(
+            le32(&output, 0),
+            u32::try_from(first).expect("fits"),
+            "{class:?}"
+        );
+        let name_at = if class == ListClass::Names { 8 } else { 60 };
+        assert_eq!(le32(&output, name_at), 4, "the name's length, {class:?}");
+        assert_eq!(output[fixed..fixed + 4], [b'a', 0, b'b', 0], "{class:?}");
+    }
+    assert_eq!(ListClass::from_code(0x3c), None);
 }

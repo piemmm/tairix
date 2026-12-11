@@ -16,7 +16,7 @@ use alloc::vec::Vec;
 use core::net::{IpAddr, Ipv4Addr};
 
 use tairix_abi::net_ipc::{
-    address_parts, ip_from_parts, ip_network, ipv4_network, NetInterfaceFactsRecord,
+    address_parts, ip_from_parts, ip_network, ipv4_network, NetIfKind, NetInterfaceFactsRecord,
     NetInterfaceStateRecord, NetNeighborRecord, NetNeighborState, NetRouteRecord,
 };
 use tairix_procinfo::render_ip;
@@ -68,13 +68,21 @@ impl Inventory {
         Self::default()
     }
 
-    /// Record (or replace) an interface's static facts.
+    /// Record (or replace) an interface's static facts. The loopback
+    /// interface is no part of the network and is not mapped.
     pub fn observe_interface_facts(&mut self, facts: NetInterfaceFactsRecord) {
+        if facts.kind == NetIfKind::Loopback {
+            return;
+        }
         self.interfaces.entry(facts.name).or_default().facts = Some(facts);
     }
 
-    /// Record (or replace) an interface's live state.
+    /// Record (or replace) an interface's live state, the loopback
+    /// interface's excepted.
     pub fn observe_interface_state(&mut self, state: NetInterfaceStateRecord) {
+        if state.kind == NetIfKind::Loopback {
+            return;
+        }
         self.interfaces.entry(state.name).or_default().state = Some(state);
     }
 

@@ -11,11 +11,14 @@
 
 use alloc::string::ToString;
 
+use tairix_abi::ntlm::PASSWORD_DIGEST_LEN;
 use tairix_abi::secret::Secret;
 use tairix_abi::Errno;
-use tairix_users::{Uid, UserRecord, UsersDb};
+use tairix_crypto::ntlm::NtHash;
+use tairix_users::{StoredPassword, Uid, UserRecord, UsersDb};
 
 use crate::session::{AuthenticatedUser, Authenticator, Credentials};
+use crate::supervise::DbLoad;
 
 /// An [`Authenticator`] backed by a parsed, validated [`UsersDb`].
 pub struct UsersAuthenticator<'a> {
@@ -71,6 +74,68 @@ impl Authenticator for UsersAuthenticator<'_> {
             .authenticate_uid(Uid(uid), password.expose().as_bytes())
             .map_err(|_| Errno::PermissionDenied)?;
         authenticated_user(record)
+    }
+}
+
+/// Where a verified password's NT hash is offered: the kernel keeps it for an
+/// account whose SMB sign-in waits for one (`plans/SHARING.md` §2.3), and
+/// takes it only for the password record it holds when offered.
+pub trait HashOffer {
+    /// Offer `hash` for `uid`, whose password record has digest `digest`.
+    fn offer(&self, uid: Uid, digest: &[u8; PASSWORD_DIGEST_LEN], hash: &NtHash);
+}
+
+/// An [`Authenticator`] that verifies every attempt against the database as it
+/// stands at that attempt, read through `load`, and offers each verified
+/// password's NT hash to `offer`.
+///
+/// A round lasts as long as the session it starts and verifies the lock
+/// screen's and every elevation's password as well: a copy held for the round
+/// would let a reset password or a locked account go on passing until it ends.
+pub struct LiveAuthenticator<'a> {
+    load: &'a dyn Fn() -> DbLoad,
+    offer: &'a dyn HashOffer,
+}
+
+impl<'a> LiveAuthenticator<'a> {
+    /// Verify against what `load` reads at each attempt, offering what
+    /// verifies to `offer`.
+    #[must_use]
+    pub fn new(load: &'a dyn Fn() -> DbLoad, offer: &'a dyn HashOffer) -> Self {
+        Self { load, offer }
+    }
+
+    /// Verify `password` through `verify` against the database read now,
+    /// refusing while none is held, and offer its NT hash once it verifies.
+    fn with_db(
+        &self,
+        password: Secret<'_>,
+        verify: impl FnOnce(&UsersAuthenticator<'_>) -> Result<AuthenticatedUser, Errno>,
+    ) -> Result<AuthenticatedUser, Errno> {
+        let DbLoad::Present(db) = (self.load)() else {
+            return Err(Errno::PermissionDenied);
+        };
+        let user = verify(&UsersAuthenticator::new(&db))?;
+        let held = db
+            .records()
+            .iter()
+            .find(|record| record.uid() == user.uid)
+            .map(UserRecord::password);
+        if let Some(StoredPassword::Password(record)) = held {
+            let hash = NtHash::of_password(password.expose());
+            self.offer.offer(user.uid, &record.digest(), &hash);
+        }
+        Ok(user)
+    }
+}
+
+impl Authenticator for LiveAuthenticator<'_> {
+    fn authenticate(&self, credentials: &Credentials<'_>) -> Result<AuthenticatedUser, Errno> {
+        self.with_db(credentials.password, |auth| auth.authenticate(credentials))
+    }
+
+    fn authenticate_uid(&self, uid: u32, password: Secret<'_>) -> Result<AuthenticatedUser, Errno> {
+        self.with_db(password, |auth| auth.authenticate_uid(uid, password))
     }
 }
 

@@ -408,7 +408,12 @@ Stability tier: **experimental**.
   path, `tairix_rt::spawn_piped`, which the login broker's wired launch
   shares; `--sandbox-session-worker`), reporting its two descriptor numbers
   so the owner can register them, and `session_worker_role` +
-  `serve_session_stdio` are its worker half; its standard-stream channel is
+  `serve_session_stdio` are its worker half. `RtSessionChannel::launch_component`
+  starts a service's own component as its sibling, and
+  `RtSessionChannel::launch_as` the same running as an account it acts for —
+  that account's authority within the component's manifest, ending with this
+  process — which is how `smbd` runs a session's file worker and a tree's
+  share opener; its standard-stream channel is
   also the `TimedChannel` a `WorkerLink` reads, a wait of nothing being the
   shortest wait the kernel measures. Ending a session kills its
   worker and reaps it at once if it has gone; one still running is handed to

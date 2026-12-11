@@ -104,7 +104,7 @@ pub mod supervise;
 pub mod table;
 pub mod view;
 
-pub use auth::{DenyAll, UsersAuthenticator};
+pub use auth::{DenyAll, HashOffer, LiveAuthenticator, UsersAuthenticator};
 pub use broker::{
     handle_session_request, DbAccounts, SessionDirectory, SessionReply, ZoneStoreGrant,
 };

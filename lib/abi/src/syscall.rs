@@ -690,7 +690,11 @@ impl SyscallNumber {
     /// fail-closed memory bound). Returns `0`, or `-errno`.
     ///
     /// Binding a **restricted-sender** endpoint (non-empty `send_caps`)
-    /// requires [`crate::CapabilityId::IPC_BIND_PRIVILEGED`], enforced before any state is touched; an id already bound fails
+    /// requires [`crate::CapabilityId::IPC_BIND_PRIVILEGED`], and a reserved
+    /// well-known id binds only for its owner ([`crate::ipc::reserved_owner`])
+    /// holding it too — a seat's channel for the holder of its live lease
+    /// instead — each enforced before any state is touched
+    /// ([`crate::Errno::PermissionDenied`]); an id already bound fails
     /// closed with [`crate::Errno::AlreadyExists`] so the kernel never
     /// re-points a live endpoint. The endpoint's worst case — `capacity`
     /// calls of the larger payload — is charged to the creator's
@@ -1809,10 +1813,11 @@ impl SyscallNumber {
     /// owner authenticates senders on receive — and is drained only by
     /// its owner through [`Self::IPC_RECV`], parked via a wait-set member
     /// of kind [`crate::WaitSourceKind::Port`]. A reserved well-known
-    /// endpoint id ([`crate::ipc::is_reserved_endpoint`]) additionally
-    /// requires `CAP_IPC_BIND_PRIVILEGED`, exactly as
+    /// endpoint id binds only for its owner ([`crate::ipc::reserved_owner`];
+    /// no port is a seat's) holding `CAP_IPC_BIND_PRIVILEGED`, exactly as
     /// [`Self::CALL_CREATE`] does, so a squatter cannot claim a service
-    /// rendezvous; an id already bound fails closed with
+    /// rendezvous, nor one service's privilege another's; an id already
+    /// bound fails closed with
     /// [`crate::Errno::AlreadyExists`]. The port is torn down by
     /// [`Self::PORT_UNBIND`] or when its owner exits.
     pub const PORT_BIND: Self = Self(88);
@@ -3527,6 +3532,98 @@ impl SyscallNumber {
     /// [`crate::Errno::DeviceFault`] where the device did not come back — its
     /// clock not running — and stays held.
     pub const DEVICE_RESET: Self = Self(181);
+    /// Read a machine settings document as it stands: the administrator's
+    /// layer, else the image's default
+    /// ([`crate::driver_store::SystemConfigFile`]).
+    ///
+    /// Arguments: `which: u32` (the document's discriminant), `out: *mut u8`
+    /// and `out_len: usize`. Returns the number of bytes written, `0` where
+    /// neither layer exists and the documented defaults apply. Ungated: the
+    /// machine configuration and the shares document are world-readable, hold
+    /// no credential, and are read by the kernel itself under no authority, so
+    /// a service acting on a setting trusts no relay and needs no filesystem
+    /// access. [`crate::Errno::PermissionDenied`] for the network document,
+    /// which only the settings service reads; [`crate::Errno::OutOfRange`]
+    /// for an unknown document; [`crate::Errno::NotImplemented`] while the
+    /// volume holding the administrator's layer is not served, as before the
+    /// root is unlocked; [`crate::Errno::LengthOutOfRange`] for a document
+    /// past its [`max_len`](crate::driver_store::SystemConfigFile::max_len);
+    /// [`crate::Errno::BufferTooSmall`] where `out_len` cannot hold the whole
+    /// document. Not audited.
+    pub const SYSTEM_CONFIG_READ: Self = Self(182);
+    /// Offer the kernel the NT hash of a password `login` has just verified
+    /// for account `uid`, to keep for the account's SMB sign-in.
+    ///
+    /// Arguments: `uid: u32`, `digest: *const u8` (exactly
+    /// [`crate::ntlm::PASSWORD_DIGEST_LEN`] bytes: the digest of the password
+    /// record the password was verified against), `hash: *const u8` (exactly
+    /// [`crate::ntlm::NT_HASH_LEN`] bytes). Gated on `CAP_USERS_READ`, the
+    /// authentication principal's. The kernel takes the hash only while the
+    /// account's sign-in waits for one, the account is active, and `digest`
+    /// names the password record it holds now — so a database read before a
+    /// password changed can never offer the old one — and reads `hash` only
+    /// then. Answers `1` when it took the hash and `0` when none was wanted;
+    /// [`crate::Errno::Stale`] when `digest` names another record than the
+    /// account's, [`crate::Errno::NotFound`] for an unknown `uid`, and
+    /// [`crate::Errno::NotImplemented`] before the account engine runs.
+    /// Audited.
+    pub const NTLM_CAPTURE: Self = Self(183);
+    /// Verify an NTLMv2 sign-in against the NT hash the kernel keeps for the
+    /// account it names, answering the account and the session's key.
+    ///
+    /// Arguments: `request: *const u8` and `request_len: usize`, one
+    /// [`crate::ntlm::NtlmVerifyRequest`]; `out: *mut u8` and `out_len: usize`
+    /// for the [`crate::ntlm::NtlmVerified`] answer. Gated on
+    /// `CAP_SMB_SERVE`. Every failure of the sign-in itself — an unknown
+    /// account, sign-in off or waiting, a wrong proof, a malformed response —
+    /// is the one [`crate::Errno::PermissionDenied`] and costs the same work;
+    /// [`crate::Errno::Busy`] while the account cools down after wrong
+    /// proofs, which is answered without verifying; [`crate::Errno::BadMagic`]
+    /// or [`crate::Errno::LengthOutOfRange`] for a request that does not
+    /// decode; [`crate::Errno::BufferTooSmall`] where `out` cannot hold the
+    /// answer. Audited.
+    pub const NTLM_VERIFY: Self = Self(184);
+    /// Take, raise, lower or release the lease the **open file description**
+    /// behind a descriptor holds, or acknowledge a break of it
+    /// (`plans/LEASES.md`).
+    ///
+    /// Arguments are `(fd: u32, level: u32)`, `level` a
+    /// [`crate::LeaseLevel`]'s bits. A level the description does not hold
+    /// takes or raises its lease: only on a regular file the caller's
+    /// kernel-attested account owns — through a delegated folder, the
+    /// delegation's frozen account — read caching only on a description open
+    /// for reading with no other description of the file open for writing,
+    /// write caching only on one open for writing with no other description
+    /// open at all, and nothing while a break of it is pending. A level within
+    /// the one held lowers it, acknowledging a pending break it meets; `0`
+    /// releases it. The lease is released when the last descriptor on the
+    /// description closes.
+    ///
+    /// Returns `0`, or `-errno`: [`Errno::NotFound`] for an unopened
+    /// descriptor, [`Errno::NotSupported`] for a descriptor that is not a
+    /// regular file's, [`Errno::PermissionDenied`] for a file the account does
+    /// not own or a level the description's access cannot carry,
+    /// [`Errno::Busy`] when another description's open stands in the way or a
+    /// break is pending, [`Errno::OutOfRange`] for a malformed level, and
+    /// [`Errno::LimitExceeded`] at the process's `file-locks` bound. Audited.
+    pub const FS_LEASE: Self = Self(185);
+    /// Report where the lease of the description behind a descriptor stands.
+    ///
+    /// Arguments are `(fd: u32, out: UserPtr, out_cap: Len)`; the answer is a
+    /// [`crate::LeaseStatus`]: the level held and the level a pending break
+    /// asks for. Returns the bytes written or `-errno`, as
+    /// [`Self::FS_LEASE`]'s descriptor checks, and
+    /// [`Errno::BufferTooSmall`] where `out` cannot hold the status.
+    pub const FS_LEASE_QUERY: Self = Self(186);
+    /// List the caller's descriptors whose lease has a break pending.
+    ///
+    /// Arguments are `(out: UserPtr, out_cap: Len)`; the answer is a run of
+    /// [`crate::LeaseBreakRecord`]s, in descriptor order, as many as `out`
+    /// holds: a caller with more sees the rest on its next call, its
+    /// `LeaseBreak` member staying ready until every break is answered.
+    /// Returns the records written, `0` where no break is pending, or
+    /// [`Errno::BufferTooSmall`] where `out` holds no record.
+    pub const FS_LEASE_BREAKS: Self = Self(187);
 
     /// Inclusive upper bound on the syscall identifier space in `abi-v1`.
     pub const MAX: u16 = 1023;
@@ -3860,6 +3957,7 @@ mod tests {
         assert_eq!(SyscallNumber::DMA_CONTEXT_SELECT.as_u16(), 179);
         assert_eq!(SyscallNumber::DMA_CONTEXT_END.as_u16(), 180);
         assert_eq!(SyscallNumber::DEVICE_RESET.as_u16(), 181);
+        assert_eq!(SyscallNumber::SYSTEM_CONFIG_READ.as_u16(), 182);
     }
 
     #[test]

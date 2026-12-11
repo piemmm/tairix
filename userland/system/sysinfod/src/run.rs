@@ -14,9 +14,10 @@
 //!
 //! `sysinfod` is the only server of the `sysinfo` API. At startup it binds the
 //! well-known [`tairix_abi::sysinfo::SYSINFO_ENDPOINT`] (an unrestricted-sender
-//! call endpoint — any process may query, but the id is a reserved rendezvous,
-//! so binding it needs the manifest's `CAP_IPC_BIND_PRIVILEGED`: a squatter
-//! could otherwise serve forged system state), announces its readiness, which
+//! call endpoint — any process may query, but the id is a reserved rendezvous
+//! the kernel binds only for the `sysinfod` account holding the manifest's
+//! `CAP_IPC_BIND_PRIVILEGED`: a squatter could otherwise serve forged system
+//! state), announces its readiness, which
 //! releases every service ordered after it, and then blocks in a serve loop:
 //! receive a request, read the caller's kernel-attested `Origin`
 //! (`call_peer_origin`, never a caller claim), run the capability-checked
@@ -74,11 +75,9 @@ mod program {
         SystemIdentity, Uptime, UserDirectoryRecord, ViewBindingRecord, VolumeIoHealthRecord,
         VolumeIoQueueRecord, VolumeIoStatsRecord, VolumeRemovalRecord, RESOURCE_LIMITS_REPORT_LEN,
         SYSINFO_ENDPOINT, SYSINFO_MAX_REPLY, SYSINFO_MAX_REQUEST, SYSINFO_REPLY_PAYLOAD_MAX,
-        SYSTEM_CONFIG_MAX_LEN,
     };
     use tairix_abi::time::Duration64;
     use tairix_abi::{Errno, LimitKind, PROC_ID_LEN};
-    use tairix_audio::live::RtAudio;
     use tairix_audio::stream::{devices, streams};
     use tairix_caps::CapabilitySet;
     use tairix_rt::LogSink;
@@ -197,6 +196,38 @@ mod program {
             Ok(*self.platform.get_or_init(|| board))
         }
 
+        fn service_standing(
+            &self,
+            _caller: &Caller,
+            name: &str,
+        ) -> Result<tairix_abi::ServiceStanding, Errno> {
+            use tairix_abi::service_control::{
+                decode_introspect_reply, ServiceIntrospectRequest, INTROSPECT_REPLY_LEN,
+                REQUEST_LEN, SERVICE_INTROSPECT_ENDPOINT,
+            };
+            let mut request = [0u8; REQUEST_LEN];
+            let len = ServiceIntrospectRequest::Standing { name }.encode(&mut request)?;
+            let mut reply = [0u8; INTROSPECT_REPLY_LEN];
+            let got = forward(SERVICE_INTROSPECT_ENDPOINT, &request[..len], &mut reply)?;
+            decode_introspect_reply(reply.get(..got).ok_or(Errno::BadMagic)?)
+        }
+
+        fn service_class(
+            &self,
+            _caller: &Caller,
+            class: &str,
+        ) -> Result<tairix_abi::ServiceClass, Errno> {
+            use tairix_abi::service_control::{
+                decode_class_reply, ServiceIntrospectRequest, INTROSPECT_MAX_REPLY, REQUEST_LEN,
+                SERVICE_INTROSPECT_ENDPOINT,
+            };
+            let mut request = [0u8; REQUEST_LEN];
+            let len = ServiceIntrospectRequest::Class { class }.encode(&mut request)?;
+            let mut reply = [0u8; INTROSPECT_MAX_REPLY];
+            let got = forward(SERVICE_INTROSPECT_ENDPOINT, &request[..len], &mut reply)?;
+            decode_class_reply(reply.get(..got).ok_or(Errno::BadMagic)?)
+        }
+
         fn system_identity(&self, _caller: &Caller) -> Result<SystemIdentity, Errno> {
             SystemIdentity::from_bytes(&read_scalar(IntrospectDomain::Identity)?)
         }
@@ -291,21 +322,6 @@ mod program {
 
         fn memory_total(&self, _caller: &Caller) -> Result<MemoryTotal, Errno> {
             MemoryTotal::from_bytes(&read_scalar(IntrospectDomain::MemoryTotalBytes)?)
-        }
-
-        fn system_config(&self, _caller: &Caller) -> Result<Vec<u8>, Errno> {
-            // The whole document in one call: the kernel bounds it at
-            // `SYSTEM_CONFIG_MAX_LEN` before reading a byte and answers the
-            // whole thing or refuses, so there is nothing to page.
-            let mut buf = Vec::new();
-            buf.try_reserve_exact(SYSTEM_CONFIG_MAX_LEN)
-                .map_err(|_| Errno::OutOfMemory)?;
-            buf.resize(SYSTEM_CONFIG_MAX_LEN, 0);
-            let n =
-                tairix_rt::sysinfo_introspect(IntrospectDomain::SystemConfig.as_u32(), 0, &mut buf)
-                    .map_err(Errno::from_syscall)?;
-            buf.truncate(n);
-            Ok(buf)
         }
 
         fn cache_ledger_records(&self, _caller: &Caller) -> Result<Vec<CacheLedgerRecord>, Errno> {
@@ -479,7 +495,7 @@ mod program {
         }
 
         fn audio_devices(&self, _caller: &Caller) -> Result<Vec<AudioDeviceDescriptor>, Errno> {
-            let mut transport = RtAudio::new();
+            let mut transport = ForwardedAudio;
             let mut listed = devices(&mut transport, StreamDirection::Playback)?;
             let sources = devices(&mut transport, StreamDirection::Capture)?;
             listed
@@ -490,7 +506,7 @@ mod program {
         }
 
         fn audio_streams(&self, _caller: &Caller) -> Result<Vec<StreamDescriptor>, Errno> {
-            streams(&mut RtAudio::new())
+            streams(&mut ForwardedAudio)
         }
 
         fn resource_limits(
@@ -698,11 +714,40 @@ mod program {
             &mut reply,
             |offset, reply| {
                 let request = page.request(offset, NETSTACK_LIST_LIMIT_MAX);
-                tairix_rt::ipc_call(NETSTACK_ENDPOINT, &request.to_le_bytes(), reply)
-                    .map_err(Errno::from_syscall)
+                forward(NETSTACK_ENDPOINT, &request.to_le_bytes(), reply)
             },
             P::decode,
         )
+    }
+
+    /// How long a forwarded read waits on the service that owns its answer:
+    /// half the bound its own client waits, so the client hears that
+    /// service's silence as a refusal rather than timing out itself.
+    const FORWARD_WITHIN_NS: u64 = tairix_abi::sysinfo::ANSWER_WITHIN_NS / 2;
+
+    /// Ask `endpoint`, the service that owns a forwarded answer, within
+    /// [`FORWARD_WITHIN_NS`]: a stalled service costs that one reading, never
+    /// the loop every other client is answered from.
+    fn forward(endpoint: u64, request: &[u8], reply: &mut [u8]) -> Result<usize, Errno> {
+        tairix_rt::call_within(endpoint, request, reply, FORWARD_WITHIN_NS)
+    }
+
+    /// The audio service, reached by [`forward`]: a listing only, so it opens
+    /// no stream and parks on no notify mailbox.
+    struct ForwardedAudio;
+
+    impl tairix_audio::stream::AudioTransport for ForwardedAudio {
+        fn call(&mut self, request: &[u8], reply: &mut [u8]) -> Result<usize, Errno> {
+            forward(tairix_abi::audio::AUDIO_ENDPOINT, request, reply)
+        }
+
+        fn wait_notify(&mut self, _mailbox: u64, _out: &mut [u8]) -> Result<usize, Errno> {
+            Err(Errno::NotSupported)
+        }
+
+        fn try_notify(&mut self, _mailbox: u64, _out: &mut [u8]) -> Result<Option<usize>, Errno> {
+            Err(Errno::NotSupported)
+        }
     }
 
     /// Read the graphics devices' statistics from the display service.
@@ -720,8 +765,7 @@ mod program {
     fn read_graphics_devices() -> Result<Vec<DisplayStats>, Errno> {
         let mut reply = [0u8; DISPLAY_STATS_REPLY_LEN];
         let request = DisplayRequest::QueryStats.to_le_bytes();
-        let n = tairix_rt::ipc_call(DISPLAY_ENDPOINT, &request, &mut reply)
-            .map_err(Errno::from_syscall)?;
+        let n = forward(DISPLAY_ENDPOINT, &request, &mut reply)?;
         if n != DISPLAY_STATS_REPLY_LEN {
             return Err(Errno::BadMagic);
         }
@@ -744,8 +788,7 @@ mod program {
     fn read_netstack_defence() -> Result<NetStackDefenceCounters, Errno> {
         let mut reply = [0u8; NETSTACK_MAX_REPLY];
         let request = NetstackRequest::StackDefence.to_le_bytes();
-        let n = tairix_rt::ipc_call(NETSTACK_ENDPOINT, &request, &mut reply)
-            .map_err(Errno::from_syscall)?;
+        let n = forward(NETSTACK_ENDPOINT, &request, &mut reply)?;
         if n != NetStackDefenceCounters::WIRE_LEN {
             return Err(Errno::BadMagic);
         }
@@ -819,8 +862,7 @@ mod program {
             &mut reply,
             |offset, reply| {
                 let request_len = page.op(offset, RAID_LIST_LIMIT_MAX).encode(&mut request)?;
-                tairix_rt::ipc_call(RAID_CONTROL_ENDPOINT, &request[..request_len], reply)
-                    .map_err(Errno::from_syscall)
+                forward(RAID_CONTROL_ENDPOINT, &request[..request_len], reply)
             },
             P::decode,
         )
@@ -844,7 +886,8 @@ mod program {
         );
         if bound != 0 {
             tairix_rt::io::write_stderr_line(format_args!(
-                "sysinfod: the system-information endpoint could not be bound"
+                "sysinfod: the system-information endpoint could not be bound ({})",
+                Errno::from_syscall(bound)
             ));
             return 1;
         }
@@ -859,7 +902,7 @@ mod program {
             Ok(total) => total.total_bytes,
             Err(err) => {
                 tairix_rt::io::write_stderr_line(format_args!(
-                    "sysinfod: the machine's memory size could not be read ({err:?})"
+                    "sysinfod: the machine's memory size could not be read ({err})"
                 ));
                 return 1;
             }

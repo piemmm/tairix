@@ -78,14 +78,17 @@ alone for at most a quarter of a second, so a wedged driver never stalls the
 service, though its endpoint, the notice and the tree wait meanwhile: a
 wedged sensor costs the fan a reading, which runs it. Every such call goes
 through `tairix_rt::call_within`, the deadline call the block client shares.
-The configuration is read through the ungated `SYSTEM_CONFIG` query
-(`tairix_procinfo::config_reading`), as the network-share service reads it,
-so the service holds no filesystem access: before the root is served
-the documented defaults apply, and a reading that fails leaves the policy in
-use standing, recorded once for a run of such readings. One the information
-service did not answer is asked again, the wait widening to about a minute,
-until it is answered (`tairix_procinfo::ConfigFollower`), so a move announced
-while that service was away is never left unread.
+The configuration is read from the kernel itself (`system_config_read`,
+through `tairix_procinfo::config_reading`), as the network-share service reads
+it, so no service stands between the operator's policy and the fan and the
+service holds no filesystem access. The read waits on the volume holding the
+store, so it runs on a worker of its own and lands as a wake: the fan's sample
+never waits on storage. Before the root is served the documented defaults
+apply, and a reading that fails leaves the policy in use standing, recorded
+once for a run of such readings. A store that could not be read is read again,
+the wait widening to about a minute, until it answers
+(`tairix_procinfo::ConfigFollower`), so a move announced meanwhile is never
+left unread.
 
 ## The status
 

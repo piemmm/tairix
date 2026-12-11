@@ -275,13 +275,15 @@ pub trait VolumeService: Sync {
     fn refuse(&self, volume: u64, why: DriverError) -> Result<(), Errno>;
 
     /// Hold the network volume `server` offers, named `id`, served over
-    /// `channel`, for the one principal `offer` names.
+    /// `channel`, for the one principal `offer` names, whose process the
+    /// caller has proven live and that principal's.
     ///
     /// # Errors
     ///
     /// [`Errno::AlreadyExists`] for a volume of that identity offered or
-    /// attached already, [`Errno::OutOfMemory`], or
-    /// [`Errno::NotImplemented`] before a service is installed.
+    /// attached already, [`Errno::LimitExceeded`] for a process `server`
+    /// already offers as many unattached as it may, [`Errno::OutOfMemory`],
+    /// or [`Errno::NotImplemented`] before a service is installed.
     fn offer(
         &self,
         server: &OfferingServer<'_>,
@@ -289,6 +291,10 @@ pub trait VolumeService: Sync {
         id: OfferId,
         channel: ServeChannel,
     ) -> Result<(), Errno>;
+
+    /// The process `process` ended: every network volume offered for it and
+    /// never attached is retired.
+    fn process_ended(&self, process: ProcId);
 
     /// Attach the network volume `offer` names for `caller`, running as the
     /// process `process`, as `attach` asks. A name or target that will not
@@ -299,8 +305,8 @@ pub trait VolumeService: Sync {
     /// [`Errno::NotFound`] for no offer made for that process of `caller`'s;
     /// [`Errno::AlreadyExists`] for one attached already;
     /// [`Errno::PermissionDenied`] for a presentation `caller` may not ask
-    /// for; [`Errno::AlreadyExists`] when every name the naming policy gives
-    /// is taken; the refusals of mounting it.
+    /// for; the refusals of mounting it. A name refused — the one asked, or
+    /// every one the naming policy gives — is the reply's, not an error.
     fn attach_offered(
         &self,
         caller: &Principal<'_>,
@@ -497,6 +503,8 @@ impl VolumeService for NullVolumeService {
     ) -> Result<(), Errno> {
         Err(Errno::NotImplemented)
     }
+
+    fn process_ended(&self, _process: ProcId) {}
 
     fn attach_offered(
         &self,

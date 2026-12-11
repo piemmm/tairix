@@ -23,11 +23,13 @@ use crate::accounts::{AccountFacts, AccountSetting};
 use crate::civil::CivilChoices;
 use crate::effects::EffectsReading;
 use crate::facts::{Facts, MachineFacts};
+use crate::fileshare::{Held, ShareEdit};
 use crate::form::{Documents, Form, TextChoices};
 use crate::network::{IfaceSetting, NetworkFacts};
 use crate::pi::Cooling;
 use crate::registry::{PaneContent, PaneRow};
 use crate::saver::SaverEntry;
+use crate::services::ServicesKnown;
 use crate::sharing::SharesKnown;
 use crate::sound::SoundReading;
 use crate::statement;
@@ -60,10 +62,12 @@ pub(crate) struct Answered<'a> {
     pub(crate) civil: Option<&'static CivilChoices>,
     /// The machine's own time zone, as the desktop states it.
     pub(crate) machine_zone: Option<ZoneName>,
-    /// The mounted volumes the mount-table walk answered with.
-    pub(crate) volumes: &'a [VolumeReading],
+    /// The mounted volumes a walk last read to its end, `None` until one has.
+    pub(crate) volumes: Option<&'a [VolumeReading]>,
     /// What is known of the network shares among them.
     pub(crate) shares: &'a SharesKnown,
+    /// What is known of the services other computers reach.
+    pub(crate) services: &'a ServicesKnown,
     /// The machine's boot-time configuration, or `None` while the read has
     /// not landed. Absent is not the same fact as a store of defaults, so
     /// a machine row with no reading says so rather than showing one.
@@ -80,6 +84,9 @@ pub(crate) struct Answered<'a> {
     /// The per-account edits a returning Users pane carries, which is none
     /// for every other pane.
     pub(crate) staged_accounts: &'a [(AccountSetting, String)],
+    /// The shares document, and the share and sign-in edits a returning File
+    /// Sharing pane carries.
+    pub(crate) sharing: Held<'a>,
     /// The sources the desktop said have notified, or `None` while it has
     /// not said.
     pub(crate) notify_sources: Option<&'a [BundleId]>,
@@ -115,10 +122,12 @@ impl Answered<'_> {
             sound: self.sound,
             cooling: self.cooling,
             shares: self.shares,
+            services: self.services,
             discarded: &[],
             effects: self.effects,
             accounts: self.accounts,
             staged_accounts: self.staged_accounts,
+            sharing: &self.sharing,
             notify_sources: self.notify_sources,
             sources_full: false,
             lock_refusal: self.lock_refusal,
@@ -149,9 +158,11 @@ impl Body {
         match pane.content() {
             None => Self::Statement,
             Some(PaneContent::Form(composition)) => {
-                Self::Form(Box::new(Form::new(composition, answered.documents())))
+                Self::Form(Box::new(Form::new(composition, &answered.documents())))
             }
-            Some(PaneContent::Volumes) => Self::Volumes(Readings::new(answered.volumes)),
+            Some(PaneContent::Volumes) => {
+                Self::Volumes(Readings::new(answered.volumes, answered.shares.refused))
+            }
             Some(PaneContent::About) => Self::Facts(Facts::about(answered.machine)),
             Some(PaneContent::Clock) => {
                 let zones = answered.civil.map(|civil| civil.zones);
@@ -210,6 +221,16 @@ impl Body {
     /// The per-account edits the body is holding, on the same terms.
     pub(crate) fn staged_accounts(&self) -> &[(AccountSetting, String)] {
         self.form().map_or(&[], Form::staged_accounts)
+    }
+
+    /// The share edits the body is holding, on the same terms.
+    pub(crate) fn staged_shares(&self) -> &[ShareEdit] {
+        self.form().map_or(&[], Form::staged_shares)
+    }
+
+    /// The sign-in change the body is holding, on the same terms.
+    pub(crate) fn staged_sign_in(&self) -> Option<(usize, bool)> {
+        self.form().and_then(Form::staged_sign_in)
     }
 
     /// Whether a row holds the pointer until it resolves, wherever the pointer

@@ -62,7 +62,7 @@
 
 use crate::le::{put_u16, put_u32, read_u16, read_u32};
 use crate::service::SERVICE_MANIFEST_MAX_NAME_LEN;
-use crate::{Duration64, Errno, ServiceEnrolment, ServiceState};
+use crate::{Duration64, Errno, ServiceClass, ServiceEnrolment, ServiceStanding, ServiceState};
 
 /// Well-known kernel-owned call-endpoint id of the service manager's control
 /// surface (`"SVC\0"` little-endian).
@@ -135,6 +135,27 @@ pub const SERVICE_ACTIVATION_MAGIC: u32 = u32::from_le_bytes(*b"SVCA");
 /// match to a service in the state that report requires is refused with
 /// [`Errno::NotFound`] before any state is touched.
 pub const SERVICE_NOTICE_ENDPOINT: u64 = 0x5356_4E00;
+
+/// Well-known kernel-owned call-endpoint id of the service manager's
+/// **introspection** surface (`"SVI\0"` little-endian): one service's
+/// standing, or a class's services with theirs, for the information service
+/// to answer [`crate::SysinfoQueryId::SERVICE_STATE`] and
+/// [`crate::SysinfoQueryId::SERVICE_CLASS`] with.
+///
+/// Its send gate is `CAP_SYSINFO_INTROSPECT`, so every program reads a
+/// service's standing through the System Information API rather than round
+/// the side of it.
+pub const SERVICE_INTROSPECT_ENDPOINT: u64 = 0x5356_4900;
+
+/// Magic number identifying an `abi-v1` service-introspection request
+/// (`"SVCI"` little-endian).
+pub const SERVICE_INTROSPECT_MAGIC: u32 = u32::from_le_bytes(*b"SVCI");
+
+/// The introspection operation asking one service's standing.
+const INTROSPECT_STANDING: u16 = 1;
+
+/// The introspection operation asking a class's services.
+const INTROSPECT_CLASS: u16 = 2;
 
 /// Version of the service-control protocol carried in every request.
 pub const SERVICE_CONTROL_VERSION_V1: u16 = 1;
@@ -690,7 +711,125 @@ pub fn decode_notice_reply(reply: &[u8]) -> Result<(ServiceState, Duration64), E
     Ok((state, watchdog))
 }
 
-/// The status word of a reply frame, shared by both endpoints' decoders.
+/// What one introspection request asks. The manager re-validates the name it
+/// carries against its own strict service-name policy.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ServiceIntrospectRequest<'a> {
+    /// The standing of the service it names.
+    Standing {
+        /// The service asked about.
+        name: &'a str,
+    },
+    /// Every service of the class it names, each with its standing.
+    Class {
+        /// The class asked about.
+        class: &'a str,
+    },
+}
+
+impl<'a> ServiceIntrospectRequest<'a> {
+    /// Encode this request into `buf`, returning the number of bytes written.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::BufferTooSmall`] if `buf` cannot hold [`REQUEST_LEN`] bytes,
+    /// [`Errno::LengthOutOfRange`] for an over-bound name.
+    pub fn encode(&self, buf: &mut [u8]) -> Result<usize, Errno> {
+        let (op, name) = match *self {
+            Self::Standing { name } => (INTROSPECT_STANDING, name),
+            Self::Class { class } => (INTROSPECT_CLASS, class),
+        };
+        encode_frame(buf, SERVICE_INTROSPECT_MAGIC, op, name)
+    }
+
+    /// Decode a request, failing closed on any defect.
+    ///
+    /// # Errors
+    ///
+    /// As the shared frame decoder, and [`Errno::OutOfRange`] for an unknown
+    /// operation.
+    pub fn decode(bytes: &'a [u8]) -> Result<Self, Errno> {
+        match decode_frame(bytes, SERVICE_INTROSPECT_MAGIC)? {
+            (INTROSPECT_STANDING, name) => Ok(Self::Standing { name }),
+            (INTROSPECT_CLASS, class) => Ok(Self::Class { class }),
+            _ => Err(Errno::OutOfRange),
+        }
+    }
+}
+
+/// Encoded length of a standing reply: the status word and the
+/// [`ServiceStanding`].
+pub const INTROSPECT_REPLY_LEN: usize = REPLY_STATUS_LEN + ServiceStanding::WIRE_LEN;
+
+/// The longest introspection reply, a class's widest answer: the endpoint's
+/// maximum reply size.
+pub const INTROSPECT_MAX_REPLY: usize = REPLY_STATUS_LEN + ServiceClass::MAX_WIRE_LEN;
+
+const _: () = assert!(INTROSPECT_REPLY_LEN <= INTROSPECT_MAX_REPLY);
+
+/// Encode a successful introspection reply carrying `standing`.
+///
+/// # Errors
+///
+/// [`Errno::BufferTooSmall`] if `buf` cannot hold [`INTROSPECT_REPLY_LEN`]
+/// bytes.
+pub fn encode_introspect_reply(buf: &mut [u8], standing: ServiceStanding) -> Result<usize, Errno> {
+    let Some(out) = buf.get_mut(..INTROSPECT_REPLY_LEN) else {
+        return Err(Errno::BufferTooSmall);
+    };
+    out[..REPLY_STATUS_LEN].fill(0);
+    out[REPLY_STATUS_LEN..].copy_from_slice(&standing.to_le_bytes());
+    Ok(INTROSPECT_REPLY_LEN)
+}
+
+/// Decode an introspection reply.
+///
+/// # Errors
+///
+/// The carried [`Errno`] for an error frame, [`Errno::BadMagic`] for a
+/// success frame of the wrong length or a malformed standing, and
+/// [`Errno::BufferTooSmall`] if `reply` is shorter than the status word.
+pub fn decode_introspect_reply(reply: &[u8]) -> Result<ServiceStanding, Errno> {
+    match reply_status(reply)? {
+        0 => match reply.get(REPLY_STATUS_LEN..) {
+            Some(body) if body.len() == ServiceStanding::WIRE_LEN => {
+                ServiceStanding::from_le_bytes(body).map_err(|_| Errno::BadMagic)
+            }
+            _ => Err(Errno::BadMagic),
+        },
+        negative => Err(Errno::try_from_status(negative).unwrap_or(Errno::BadMagic)),
+    }
+}
+
+/// Encode a successful class reply carrying `class`.
+///
+/// # Errors
+///
+/// [`Errno::BufferTooSmall`] if `buf` cannot hold the answer.
+pub fn encode_class_reply(buf: &mut [u8], class: &ServiceClass) -> Result<usize, Errno> {
+    let out = buf
+        .get_mut(..REPLY_STATUS_LEN)
+        .ok_or(Errno::BufferTooSmall)?;
+    out.fill(0);
+    let body = class.write(&mut buf[REPLY_STATUS_LEN..])?;
+    Ok(REPLY_STATUS_LEN + body)
+}
+
+/// Decode a class reply.
+///
+/// # Errors
+///
+/// The carried [`Errno`] for an error frame, the [`ServiceClass::read`]
+/// refusal for a malformed answer, and [`Errno::BufferTooSmall`] if `reply`
+/// is shorter than the status word.
+pub fn decode_class_reply(reply: &[u8]) -> Result<ServiceClass, Errno> {
+    match reply_status(reply)? {
+        0 => ServiceClass::read(&reply[REPLY_STATUS_LEN..]),
+        negative => Err(Errno::try_from_status(negative).unwrap_or(Errno::BadMagic)),
+    }
+}
+
+/// The status word of a reply frame, shared by every endpoint's decoders.
 ///
 /// # Errors
 ///
@@ -705,6 +844,97 @@ fn reply_status(reply: &[u8]) -> Result<i32, Errno> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ClassMember;
+
+    #[test]
+    fn a_class_reply_round_trips_and_counts_what_it_could_not_name() {
+        let on = ServiceStanding {
+            enrolment: ServiceEnrolment::Enabled,
+            state: Some(ServiceState::Running),
+        };
+        let off = ServiceStanding {
+            enrolment: ServiceEnrolment::Disabled,
+            state: None,
+        };
+        let class = ServiceClass::of([("smbd", on), ("sshd", off)]).expect("named");
+        let mut reply = [0u8; INTROSPECT_MAX_REPLY];
+        let len = encode_class_reply(&mut reply, &class).expect("encodes");
+        let read = decode_class_reply(&reply[..len]).expect("decodes");
+        assert_eq!(read, class);
+        assert!(read.members().map(ClassMember::name).eq(["smbd", "sshd"]));
+        assert_eq!(read.members().nth(1).map(|m| m.standing), Some(off));
+
+        let many = (0..crate::SERVICE_CLASS_MAX + 3).map(|_| ("svc", off));
+        let full = ServiceClass::of(many).expect("named");
+        assert_eq!(full.members().count(), crate::SERVICE_CLASS_MAX);
+        assert_eq!(full.omitted(), 3);
+        let len = encode_class_reply(&mut reply, &full).expect("encodes");
+        let unused =
+            (crate::SERVICE_MANIFEST_MAX_NAME_LEN - "svc".len()) * crate::SERVICE_CLASS_MAX;
+        assert_eq!(len, INTROSPECT_MAX_REPLY - unused);
+        assert_eq!(decode_class_reply(&reply[..len]), Ok(full));
+
+        let len = encode_class_reply(&mut reply, &class).expect("encodes");
+        assert_eq!(
+            decode_class_reply(&reply[..len - 1]),
+            Err(Errno::LengthOutOfRange)
+        );
+        let mut dirty = reply;
+        dirty[REPLY_STATUS_LEN + 1] = 1;
+        assert_eq!(decode_class_reply(&dirty[..len]), Err(Errno::BadMagic));
+        let mut false_omission = reply;
+        false_omission[REPLY_STATUS_LEN + 2] = 1;
+        assert_eq!(
+            decode_class_reply(&false_omission[..len]),
+            Err(Errno::BadMagic)
+        );
+        let len = encode_error_reply(&mut reply, Errno::PermissionDenied).expect("encodes");
+        assert_eq!(
+            decode_class_reply(&reply[..len]),
+            Err(Errno::PermissionDenied)
+        );
+    }
+
+    #[test]
+    fn an_introspection_request_and_its_reply_round_trip() {
+        let mut buf = [0u8; REQUEST_LEN];
+        for request in [
+            ServiceIntrospectRequest::Standing { name: "smbd" },
+            ServiceIntrospectRequest::Class { class: "sharing" },
+        ] {
+            let len = request.encode(&mut buf).expect("encodes");
+            assert_eq!(ServiceIntrospectRequest::decode(&buf[..len]), Ok(request));
+        }
+        let len = ServiceIntrospectRequest::Class { class: "sharing" }
+            .encode(&mut buf)
+            .expect("encodes");
+        buf[OFF_OP] = 3;
+        assert_eq!(
+            ServiceIntrospectRequest::decode(&buf[..len]),
+            Err(Errno::OutOfRange)
+        );
+        // A frame for another endpoint is refused by its magic.
+        let other = ServiceControlRequest {
+            op: ServiceControlOp::Start,
+            name: "smbd",
+        };
+        other.encode(&mut buf).expect("encodes");
+        assert_eq!(ServiceIntrospectRequest::decode(&buf), Err(Errno::BadMagic));
+
+        let standing = ServiceStanding {
+            enrolment: ServiceEnrolment::Enabled,
+            state: Some(ServiceState::Running),
+        };
+        let mut reply = [0u8; INTROSPECT_REPLY_LEN];
+        let len = encode_introspect_reply(&mut reply, standing).expect("encodes");
+        assert_eq!(decode_introspect_reply(&reply[..len]), Ok(standing));
+        let len = encode_error_reply(&mut reply, Errno::NotFound).expect("encodes");
+        assert_eq!(decode_introspect_reply(&reply[..len]), Err(Errno::NotFound));
+        assert_eq!(
+            decode_introspect_reply(&[0, 0, 0, 0, 1]),
+            Err(Errno::BadMagic)
+        );
+    }
 
     fn round_trip(op: ServiceControlOp, name: &str) {
         let req = ServiceControlRequest { op, name };

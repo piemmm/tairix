@@ -161,6 +161,7 @@ plan's ledger. A `blocked` row names its blocker.
 | DNS | The DNS stub resolver (`plans/DNS.md`) | in progress |
 | ZEROCONF | mDNS / DNS-SD and WS-Discovery: `discoveryd`, the `lib/discovery` client and catalogue, `dns-sd` (`plans/ZEROCONF.md`) | in progress |
 | SMB | SMB 3 network shares: `lib/smb`, the `smbfs` service, private and placed mounts, `mount -t smb`, `smbtree` (`plans/SMB.md`) | in progress |
+| SHARING | Sharing this computer: the Settings services list, the `smbd` server and its announcement, SMB sign-in per account, the shares document, leases and change notification, the computer's name (`plans/SHARING.md`); SH15, the Settings *Computer name* row, remains | in progress |
 | KERBEROS | The Kerberos 5 client and its GSS-API mechanism (`plans/KERBEROS.md`) | planned |
 | TELNET | The `telnet` client (`plans/TELNET.md`) | blocked: T2 needs the TLS client engine, `lib/tls` (`plans/BROWSER.md` BR1) |
 | SSH | The SSH client, server and tools (`plans/SSH.md`) | in progress |
@@ -318,13 +319,15 @@ decoder, the rasteriser and the drawing editor share, `plans/DRAW.md`),
 and groups in layers, its styles and gradients, and the SVG it is read from
 and written to exactly, `plans/DRAW.md`), `lib/der` (the one strict DER codec, which
 SPNEGO and Kerberos read and write through), `lib/smb` (the pure SMB 3
-protocol engine the sandboxed `smbfs` worker runs), `lib/netshare` (the one
+protocol engine in both roles: the client the sandboxed `smbfs` worker runs,
+and the server engine `smbd`'s protocol worker runs), `lib/netshare` (the one
 `netshare-v1` client, through which `files.app` and the share commands are
-to reach `smbfs`), `lib/unicode` (the
+to reach `smbfs`), `lib/shareconfig` (the shares document's engine:
+each shared folder and who may reach it, `plans/SHARING.md`), `lib/unicode` (the
 Unicode character properties showing text from elsewhere needs — the hidden
 characters, the UTS #39 mark-sequence and restriction-level checks — the four
-normalization forms, and SASLprep over Unicode 3.2 for the PDF reader's
-passwords, from tables generated out of a pinned UCD snapshot and RFC 3454), `lib/bytedev` (the one byte-addressed reader
+normalization forms, SASLprep over Unicode 3.2 for the PDF reader's
+passwords, and the simple case mapping SMB compares names under, from tables generated out of a pinned UCD snapshot and RFC 3454), `lib/bytedev` (the one byte-addressed reader
 over a block device, which every filesystem driver addressing a device in bytes
 or in a block of its own, and the volume probe, read through), `lib/fscopy` (the one file copy, keeping holes and
 extended attributes and reporting what a destination could not keep),

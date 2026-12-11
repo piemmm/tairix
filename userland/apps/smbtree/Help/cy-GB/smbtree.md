@@ -30,8 +30,8 @@ gan `-U`, fel arall yr un a enwir gan ffeil manylion mewngofnodi `-A`, fel
 arall eich un chi. Gofynnir am gyfrinair wrth y derfynell ar gyfer pob gwesteiwr yn
 ei dro, mewn anogwr sy'n ei enwi, heb ddangos dim wrth ei deipio, oni bai
 fod y ffeil manylion yn dal y cyfrinair ar gyfer y cyfrif hwnnw; ni roddir
-cyfrinair byth ar y llinell orchymyn, ac ni chaiff ei ddarllen o ddim ond
-terfynell.
+cyfrinair byth ar y llinell orchymyn, a dim ond o derfynell y darllenir
+un a deipir.
 
 Mae pob sesiwn wedi'i hamgryptio, gydag SMB 3.0 neu'n fwy diweddar: ni
 restrir gweinydd sy'n cynnig llai, neu fynediad gwestai yn unig, ac mae

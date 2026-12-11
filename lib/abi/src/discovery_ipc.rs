@@ -1,5 +1,6 @@
-//! The discovery channel: the reserved rendezvous a program browses for and
-//! resolves link-local services through (`plans/ZEROCONF.md` Z4).
+//! The discovery channel: the reserved rendezvous a program browses for,
+//! resolves, and publishes link-local services through (`plans/ZEROCONF.md`
+//! Z4, Z5).
 //!
 //! The service (`discoveryd`) answers in **sessions**. A caller opens one,
 //! naming a private delivery port; starts typed requests in it; and is rung —
@@ -20,6 +21,11 @@
 //! channel merges two links: a record learned on one network is never
 //! presented as reachable on another.
 //!
+//! A publication is a request too ([`DiscoveryRequest::Publish`]): it lives
+//! as long as its session, is withdrawn — goodbyes sent — when it is stopped,
+//! its session closes or its owner exits, and is told where it stands on each
+//! interface ([`Entry::Publication`]).
+//!
 //! # Wire shape
 //!
 //! A request is one fixed little-endian header and, for the requests that
@@ -35,19 +41,21 @@
 //! 24  u32  capacity      Collect only: the caller's reply buffer
 //! 28  u8   query         Start only
 //! 29  u8   families      Host only
-//! 30  u8   transport     Browse and Resolve only
-//! 31  u8   service_len   Browse and Resolve only
-//! 32  [16] service       Browse and Resolve only, zero past service_len
+//! 30  u8   transport     Browse, Resolve and Publish
+//! 31  u8   service_len   Browse, Resolve and Publish
+//! 32  [16] service       Browse, Resolve and Publish, zero past service_len
 //! 48  u8   family        Reverse only
-//! 49  u8   name_len      Resolve (an instance label) and Host (a wire name)
-//! 50  u16  reserved      zero
+//! 49  u8   name_len      Resolve and Publish (an instance label), Host (a
+//!                        wire name)
+//! 50  u16  port          Publish only
 //! 52  [16] address       Reverse only
 //! 68  name               name_len bytes
+//!     txt                Publish only: the rest of the frame
 //! ```
 //!
 //! A field an operation does not use must be zero, and the frame must end
-//! exactly where its name does, so no request smuggles one field through
-//! another's. The *structure* of every field is judged here; the DNS-SD
+//! exactly where its name does — a publication's where its `TXT` does — so no
+//! request smuggles one field through another's. The *structure* of every field is judged here; the DNS-SD
 //! grammar of a service type or an instance label has one home,
 //! `tairix_net::dnssd`, which the service applies.
 
@@ -116,6 +124,15 @@ pub const MEMBERSHIP_NAME_MAX: usize = NAME_MAX;
 /// just above that.
 pub const TXT_MAX: usize = 512;
 
+/// Publications one account may make in a burst, and per second after; one
+/// past them is refused [`Errno::Busy`] until the account's rate allows it.
+/// Each costs every link's engine its records until its goodbyes have gone,
+/// so churn cannot outrun them.
+pub const PUBLISH_ACCOUNT_BURST: u32 = 4;
+
+/// The rate [`PUBLISH_ACCOUNT_BURST`] refills at, per second.
+pub const PUBLISH_ACCOUNT_RATE: u32 = 1;
+
 /// Sessions one account may hold open at once.
 ///
 /// A fixed containment bound, not a capacity: every session holds a queue in
@@ -149,8 +166,17 @@ pub const DISCOVERY_MAX_REPLY: usize = 8192;
 /// Length of the fixed request header.
 pub const REQUEST_HEADER_LEN: usize = 68;
 
-/// The largest request: the header and a longest name.
-pub const DISCOVERY_MAX_REQUEST: usize = REQUEST_HEADER_LEN + NAME_MAX;
+/// The largest request: the header and a longest name, or a publication's
+/// longest instance label and `TXT`.
+pub const DISCOVERY_MAX_REQUEST: usize = REQUEST_HEADER_LEN + max(NAME_MAX, LABEL_MAX + TXT_MAX);
+
+const fn max(a: usize, b: usize) -> usize {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
 
 /// Length of a session or request reply: the status and the id.
 pub const ID_REPLY_LEN: usize = STATUS_REPLY_LEN + 4;
@@ -179,6 +205,7 @@ const OP_CLOSE: u16 = 2;
 const OP_START: u16 = 3;
 const OP_STOP: u16 = 4;
 const OP_COLLECT: u16 = 5;
+const OP_PUBLISH: u16 = 6;
 
 const QUERY_BROWSE: u8 = 1;
 const QUERY_RESOLVE: u8 = 2;
@@ -199,7 +226,7 @@ const OFF_SERVICE: usize = 32;
 const SERVICE_FIELD_LEN: usize = 16;
 const OFF_FAMILY: usize = 48;
 const OFF_NAME_LEN: usize = 49;
-const OFF_RESERVED: usize = 50;
+const OFF_PORT: usize = 50;
 const OFF_ADDRESS: usize = 52;
 
 const _: () = assert!(SERVICE_NAME_MAX < SERVICE_FIELD_LEN);
@@ -386,6 +413,30 @@ pub enum DiscoveryRequest<'a> {
         /// The caller's reply buffer, at least [`COLLECT_MIN_CAPACITY`].
         capacity: u32,
     },
+    /// Announce an instance of `service` reached on `port` of this computer,
+    /// on every interface whose posture lets this computer announce itself.
+    /// Answered with the request id ([`decode_id_reply`]), or refused:
+    /// [`Errno::PermissionDenied`] when the caller is not an application, is
+    /// not granted the type, or does not itself hold a socket serving `port`
+    /// of the type's transport, and [`Errno::LimitExceeded`] at a bound.
+    ///
+    /// The publication stands until it is stopped, its session closes, or its
+    /// owner exits, and is withdrawn — goodbyes sent — then. It is withdrawn
+    /// too, and told [`Entry::Released`], once the socket serving `port`
+    /// closes, so an announcement never outlives the endpoint it names.
+    Publish {
+        /// The session.
+        session: u32,
+        /// The instance's own label, `1..=LABEL_MAX` octets.
+        instance: &'a [u8],
+        /// The type it is an instance of.
+        service: ServiceTypeField<'a>,
+        /// The port it is reached on, non-zero.
+        port: u16,
+        /// Its `TXT` rdata, `0..=TXT_MAX` octets; empty for an instance with
+        /// nothing to say of itself.
+        txt: &'a [u8],
+    },
 }
 
 impl<'a> DiscoveryRequest<'a> {
@@ -402,6 +453,7 @@ impl<'a> DiscoveryRequest<'a> {
                     query: Query::Host { name, .. },
                     ..
                 } => name.len(),
+                Self::Publish { instance, txt, .. } => instance.len() + txt.len(),
                 _ => 0,
             }
     }
@@ -443,6 +495,26 @@ impl<'a> DiscoveryRequest<'a> {
                 put_u16(frame, 6, OP_START);
                 put_u32(frame, OFF_SESSION, session);
                 encode_query(&query, frame)?;
+            }
+            Self::Publish {
+                session,
+                instance,
+                service,
+                port,
+                txt,
+            } => {
+                put_u16(frame, 6, OP_PUBLISH);
+                put_u32(frame, OFF_SESSION, session);
+                encode_service(&service, frame)?;
+                encode_name(instance, LABEL_MAX, frame)?;
+                if port == 0 {
+                    return Err(Errno::OutOfRange);
+                }
+                if txt.len() > TXT_MAX {
+                    return Err(Errno::LengthOutOfRange);
+                }
+                put_u16(frame, OFF_PORT, port);
+                frame[REQUEST_HEADER_LEN + instance.len()..].copy_from_slice(txt);
             }
         }
         Ok(len)
@@ -488,6 +560,7 @@ impl<'a> DiscoveryRequest<'a> {
                 session,
                 query: decode_query(bytes)?,
             },
+            OP_PUBLISH => decode_publish(session, bytes)?,
             _ => return Err(Errno::OutOfRange),
         };
         // Everything the operation did not read must be zero.
@@ -496,7 +569,7 @@ impl<'a> DiscoveryRequest<'a> {
             Self::Close { .. } => (false, false, false, false),
             Self::Stop { .. } => (true, false, false, false),
             Self::Collect { .. } => (false, false, true, false),
-            Self::Start { .. } => (false, false, false, true),
+            Self::Start { .. } | Self::Publish { .. } => (false, false, false, true),
         };
         let unused = [
             (!uses_request).then_some(u64::from(request)),
@@ -583,7 +656,7 @@ fn decode_query(bytes: &[u8]) -> Result<Query<'_>, Errno> {
     let family = header[OFF_FAMILY];
     let name_len = usize::from(header[OFF_NAME_LEN]);
     let address = &header[OFF_ADDRESS..OFF_ADDRESS + 16];
-    if read_u16(header, OFF_RESERVED) != 0 {
+    if read_u16(header, OFF_PORT) != 0 {
         return Err(Errno::BadMagic);
     }
     let name = bytes
@@ -647,6 +720,55 @@ fn decode_query(bytes: &[u8]) -> Result<Query<'_>, Errno> {
         (QUERY_COMPUTERS, None) => Ok(Query::Computers),
         _ => Err(Errno::OutOfRange),
     }
+}
+
+/// Decode a `Publish` frame: the service type, the instance label, a non-zero
+/// port, and the `TXT` that ends the frame, every field another operation
+/// owns zero.
+fn decode_publish(session: u32, bytes: &[u8]) -> Result<DiscoveryRequest<'_>, Errno> {
+    let header = &bytes[..REQUEST_HEADER_LEN];
+    if header[OFF_QUERY] != 0
+        || header[OFF_FAMILIES] != 0
+        || header[OFF_FAMILY] != 0
+        || header[OFF_ADDRESS..OFF_ADDRESS + 16]
+            .iter()
+            .any(|&byte| byte != 0)
+    {
+        return Err(Errno::BadMagic);
+    }
+    let service_len = usize::from(header[OFF_SERVICE_LEN]);
+    if service_len == 0 || service_len > SERVICE_NAME_MAX {
+        return Err(Errno::LengthOutOfRange);
+    }
+    let service_field = &header[OFF_SERVICE..OFF_SERVICE + SERVICE_FIELD_LEN];
+    if service_field[service_len..].iter().any(|&byte| byte != 0) {
+        return Err(Errno::BadMagic);
+    }
+    let name_len = usize::from(header[OFF_NAME_LEN]);
+    if name_len == 0 || name_len > LABEL_MAX {
+        return Err(Errno::LengthOutOfRange);
+    }
+    let rest = &bytes[REQUEST_HEADER_LEN..];
+    let (instance, txt) = rest
+        .split_at_checked(name_len)
+        .ok_or(Errno::LengthOutOfRange)?;
+    if txt.len() > TXT_MAX {
+        return Err(Errno::LengthOutOfRange);
+    }
+    let port = read_u16(header, OFF_PORT);
+    if port == 0 {
+        return Err(Errno::OutOfRange);
+    }
+    Ok(DiscoveryRequest::Publish {
+        session,
+        instance,
+        service: ServiceTypeField {
+            name: &service_field[..service_len],
+            transport: Transport::from_u8(header[OFF_TRANSPORT])?,
+        },
+        port,
+        txt,
+    })
 }
 
 /// An address field: a family and sixteen octets, an IPv4 address's tail
@@ -880,7 +1002,47 @@ pub enum Entry<'a> {
         /// The request.
         request: u32,
     },
+    /// Where a publication stands on `interface`.
+    Publication {
+        /// The publication.
+        request: u32,
+        /// The interface.
+        interface: [u8; IF_NAME_LEN],
+        /// Where it stands there.
+        standing: Standing<'a>,
+    },
+    /// A publication's endpoint ended — the socket serving its port closed —
+    /// so it was withdrawn from every interface and the request is gone.
+    Released {
+        /// The publication.
+        request: u32,
+    },
 }
+
+/// Where a publication stands on one interface.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Standing<'a> {
+    /// Announced, under `label`: the instance label asked for, or the one a
+    /// peer's conflicting claim moved it to (RFC 6762 §9), `1..=LABEL_MAX`
+    /// octets. Peers reach it at `host` in `local`: this computer's host
+    /// label, or the one a conflicting claim moved it to.
+    Live {
+        /// The label it is announced under.
+        label: &'a [u8],
+        /// The host label it is reached at, a host label (RFC 1123).
+        host: &'a [u8],
+    },
+    /// Not announced there now: the link went down or stopped letting this
+    /// computer announce itself, or the service had to start over. It is
+    /// announced again, and told [`Standing::Live`], as soon as it may be.
+    Lapsed,
+    /// Given up there: peers claimed every name it was moved to.
+    Conflicted,
+}
+
+const STANDING_LIVE: u8 = 1;
+const STANDING_LAPSED: u8 = 2;
+const STANDING_CONFLICTED: u8 = 3;
 
 const KIND_INSTANCE: u8 = 1;
 const KIND_SERVICE: u8 = 2;
@@ -891,6 +1053,8 @@ const KIND_TYPE: u8 = 6;
 const KIND_FLUSH: u8 = 7;
 const KIND_LOST: u8 = 8;
 const KIND_COMPUTER: u8 = 9;
+const KIND_PUBLICATION: u8 = 10;
+const KIND_RELEASED: u8 = 11;
 
 /// A computer answer's fixed payload: key, family, address, membership kind,
 /// name length and membership name length.
@@ -932,6 +1096,16 @@ impl Entry<'_> {
             },
             Self::Flush { interface, .. } => Self::Flush { request, interface },
             Self::Lost { .. } => Self::Lost { request },
+            Self::Publication {
+                interface,
+                standing,
+                ..
+            } => Self::Publication {
+                request,
+                interface,
+                standing,
+            },
+            Self::Released { .. } => Self::Released { request },
         }
     }
 
@@ -951,7 +1125,14 @@ impl Entry<'_> {
                         name, membership, ..
                     } => COMPUTER_FIXED_LEN + name.len() + membership.parts().1.len(),
                 },
-                Self::Flush { .. } | Self::Lost { .. } => 0,
+                Self::Publication {
+                    standing: Standing::Live { label, host },
+                    ..
+                } => 2 + label.len() + host.len(),
+                Self::Flush { .. }
+                | Self::Lost { .. }
+                | Self::Publication { .. }
+                | Self::Released { .. } => 0,
             }
     }
 
@@ -998,6 +1179,41 @@ impl Entry<'_> {
             Self::Lost { request } => {
                 frame[2] = KIND_LOST;
                 put_u32(frame, 4, request);
+            }
+            Self::Released { request } => {
+                frame[2] = KIND_RELEASED;
+                put_u32(frame, 4, request);
+            }
+            Self::Publication {
+                request,
+                interface,
+                standing,
+            } => {
+                validate_if_name(&interface)?;
+                frame[2] = KIND_PUBLICATION;
+                put_u32(frame, 4, request);
+                frame[8..24].copy_from_slice(&interface);
+                frame[3] = match standing {
+                    Standing::Live { label, host } => {
+                        if label.is_empty()
+                            || label.len() > LABEL_MAX
+                            || crate::sysinfo::host_label(host) != Some(host)
+                        {
+                            return Err(Errno::LengthOutOfRange);
+                        }
+                        let payload = &mut frame[ENTRY_HEADER_LEN..];
+                        let (label_field, host_field) = payload.split_at_mut(1 + label.len());
+                        label_field[0] =
+                            u8::try_from(label.len()).map_err(|_| Errno::LengthOutOfRange)?;
+                        label_field[1..].copy_from_slice(label);
+                        host_field[0] =
+                            u8::try_from(host.len()).map_err(|_| Errno::LengthOutOfRange)?;
+                        host_field[1..].copy_from_slice(host);
+                        STANDING_LIVE
+                    }
+                    Standing::Lapsed => STANDING_LAPSED,
+                    Standing::Conflicted => STANDING_CONFLICTED,
+                };
             }
         }
         Ok(len)
@@ -1114,20 +1330,16 @@ fn decode_entry(bytes: &[u8]) -> Result<Entry<'_>, Errno> {
         exact(at + 1 + len)?;
         Ok(&payload[at + 1..])
     };
-    let answer = match kind {
-        KIND_FLUSH | KIND_LOST => {
-            if change != 0 || ttl != 0 || !payload.is_empty() {
-                return Err(Errno::BadMagic);
-            }
-            if kind == KIND_LOST {
-                if interface.iter().any(|&byte| byte != 0) {
-                    return Err(Errno::BadMagic);
-                }
-                return Ok(Entry::Lost { request });
-            }
-            validate_if_name(&interface)?;
-            return Ok(Entry::Flush { request, interface });
+    if matches!(
+        kind,
+        KIND_FLUSH | KIND_LOST | KIND_RELEASED | KIND_PUBLICATION
+    ) {
+        if ttl != 0 {
+            return Err(Errno::BadMagic);
         }
+        return decode_request_entry(kind, change, request, interface, payload);
+    }
+    let answer = match kind {
         KIND_INSTANCE => Answer::Instance {
             label: counted(0, LABEL_MAX)?,
         },
@@ -1185,6 +1397,63 @@ fn decode_entry(bytes: &[u8]) -> Result<Entry<'_>, Errno> {
         change: Change::from_u8(change)?,
         ttl,
         answer,
+    })
+}
+
+/// An entry about a request rather than an answer: a flush, a loss, a
+/// release, or a publication's standing.
+fn decode_request_entry(
+    kind: u8,
+    change: u8,
+    request: u32,
+    interface: [u8; IF_NAME_LEN],
+    payload: &[u8],
+) -> Result<Entry<'_>, Errno> {
+    if kind == KIND_PUBLICATION {
+        validate_if_name(&interface)?;
+        let standing = match (change, payload.split_first()) {
+            (STANDING_LIVE, Some((&len, rest))) => {
+                let len = usize::from(len);
+                if len == 0 || len > LABEL_MAX || rest.len() <= len {
+                    return Err(Errno::LengthOutOfRange);
+                }
+                let (label, host) = rest.split_at(len);
+                let (&host_len, host) = host.split_first().ok_or(Errno::LengthOutOfRange)?;
+                if host.len() != usize::from(host_len)
+                    || crate::sysinfo::host_label(host) != Some(host)
+                {
+                    return Err(Errno::LengthOutOfRange);
+                }
+                Standing::Live { label, host }
+            }
+            (STANDING_LIVE, None) => return Err(Errno::BufferTooSmall),
+            (STANDING_LAPSED | STANDING_CONFLICTED, _) if !payload.is_empty() => {
+                return Err(Errno::LengthOutOfRange)
+            }
+            (STANDING_LAPSED, _) => Standing::Lapsed,
+            (STANDING_CONFLICTED, _) => Standing::Conflicted,
+            _ => return Err(Errno::OutOfRange),
+        };
+        return Ok(Entry::Publication {
+            request,
+            interface,
+            standing,
+        });
+    }
+    if change != 0 || !payload.is_empty() {
+        return Err(Errno::BadMagic);
+    }
+    if kind == KIND_FLUSH {
+        validate_if_name(&interface)?;
+        return Ok(Entry::Flush { request, interface });
+    }
+    if interface.iter().any(|&byte| byte != 0) {
+        return Err(Errno::BadMagic);
+    }
+    Ok(if kind == KIND_LOST {
+        Entry::Lost { request }
+    } else {
+        Entry::Released { request }
     })
 }
 

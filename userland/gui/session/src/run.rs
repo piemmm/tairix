@@ -16777,8 +16777,9 @@ mod program {
 
     /// Carry out what a pick asked for: the chosen file — or the chosen
     /// folder's files — opened on the reader of its volume for the window's
-    /// owner as `openers` says it opens documents, and a pick the user walked
-    /// away from concluded.
+    /// owner as `openers` says it opens documents, a folder only named
+    /// answered with its path, and a pick the user walked away from
+    /// concluded.
     #[allow(clippy::too_many_arguments)] // The serve loop's whole mutable state, threaded explicitly.
     fn step_pick<S: DirectorySource, F: PickSources<S>>(
         step: Option<PickStep>,
@@ -16800,6 +16801,29 @@ mod program {
                 conclude(
                     asked, None, server, sink, shell, compositor, windows, picker, apps, menu,
                 );
+                return;
+            }
+            Some(PickStep::Path {
+                pick,
+                for_window,
+                path,
+            }) => {
+                release_pick_hold(pick, windows, shell, compositor);
+                if let Some(owner) = server.owner_of(for_window) {
+                    if let Err(Errno::NotFound) = server.conclude_path_pick(sink, for_window, &path)
+                    {
+                        drop_departed(
+                            owner,
+                            server,
+                            shell,
+                            compositor,
+                            windows,
+                            picker,
+                            &mut apps.service,
+                            menu,
+                        );
+                    }
+                }
                 return;
             }
             Some(PickStep::Menu {

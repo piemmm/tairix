@@ -93,7 +93,8 @@ A conta é a que `-o user=` indica, senão a de um ficheiro `-o
 credentials=`, senão a sua, e a palavra-passe é pedida no terminal, sem
 mostrar nada ao ser escrita, a menos que o ficheiro de credenciais
 contenha a palavra-passe dessa conta: uma palavra-passe nunca é dada na
-linha de comandos, nem lida de outra coisa que não um terminal. Uma partilha é montada só
+linha de comandos, e a que for escrita só é lida de um terminal.
+Uma partilha é montada só
 para si, sejam quais forem os proprietários que o servidor registe: as
 suas pastas são `rwx------` e os seus ficheiros `rw-------`, e mais
 ninguém lhe chega através da sua sessão. Com a autoridade de montagem

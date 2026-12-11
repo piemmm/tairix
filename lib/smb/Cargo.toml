@@ -1,6 +1,6 @@
 [package]
 name = "tairix-smb"
-description = "TAIRiX SMB 3 protocol engine: the SMB2/3 message codec in both directions, dialect 3.0–3.1.1 negotiation with pre-auth integrity and validate-negotiate, credits and message ids, signing (AES-CMAC, AES-GMAC) and the mandatory encryption transform (AES-CCM, AES-GCM), compounding, SPNEGO and NTLMv2 authentication, the client the sandboxed smbfs worker runs (one principal's connection, its session and its trees), the file operations on a tree (create with leases and durable handles, read and write, listings, information, change notification), and share listing over DCE/RPC. Pure: no I/O, clock or randomness. no_std + alloc, forbids unsafe, bounded and fail-closed on every byte a server sends."
+description = "TAIRiX SMB 3 protocol engine: the SMB2/3 message codec in both directions, dialect 3.0–3.1.1 negotiation with pre-auth integrity and validate-negotiate, credits and message ids, signing (AES-CMAC, AES-GMAC) and the mandatory encryption transform (AES-CCM, AES-GCM), compounding, SPNEGO and NTLMv2 authentication, the client the sandboxed smbfs worker runs (one principal's connection, its session and its trees), the file operations on a tree (create with leases and durable handles, read and write, listings, information, change notification), share listing over DCE/RPC, and the server engine smbd runs: negotiation, the NTLMv2 acceptor, credits, compounds, trees and the file commands asked of a session's file program. Pure: no I/O, clock or randomness. no_std + alloc, forbids unsafe, bounded and fail-closed on every byte a peer sends."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -29,6 +29,9 @@ tairix-abi = { path = "../abi", version = "=0.0.0" }
 # The table of outstanding requests, keyed by the message ids this client
 # assigns, whose insertion fails rather than aborts when memory runs out.
 tairix-collections = { path = "../collections", version = "=0.0.0" }
+# Unicode's simple uppercase mapping over UTF-16 units, which NTOWFv2 upper-cases
+# a user name with.
+tairix-unicode = { path = "../unicode", version = "=0.0.0" }
 tairix-hash = { path = "../hash", version = "=0.0.0" }
 # The bounded vector a tree's compound is assembled in, so sending allocates
 # nothing beyond the frame.

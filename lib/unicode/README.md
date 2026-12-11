@@ -32,6 +32,8 @@ algorithms.
 - `saslprep`, `Unassigned` and `SaslprepError` — RFC 4013's stringprep
   profile for user names and passwords, over Unicode 3.2 as RFC 3454 fixes it,
   into a buffer sized alike.
+- `simple_upper_bmp`, `eq_ignoring_case_bmp` — the simple uppercase
+  mapping, one UTF-16 unit for one, as Windows compares names.
 - `VERSION` — the Unicode version the tables describe.
 
 ## Provenance

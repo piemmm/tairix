@@ -86,6 +86,7 @@ pub struct ServiceSpec {
     limits: Vec<ServiceLimit>,
     watchdog: Duration64,
     ready_within: Duration64,
+    class: String,
 }
 
 impl ServiceSpec {
@@ -128,6 +129,7 @@ impl ServiceSpec {
             limits: Vec::new(),
             watchdog: Duration64::ZERO,
             ready_within: DEFAULT_READY_WINDOW,
+            class: String::new(),
         }
     }
 
@@ -261,9 +263,10 @@ impl ServiceSpec {
 
     /// Order this service at boot after the services `after` names,
     /// consuming and returning `self`: it is started only once each has
-    /// settled — announced readiness, ended, or failed with no relaunch to
-    /// come. An order, never a requirement: one that fails releases it rather
-    /// than holding it down, and one not registered orders nothing.
+    /// settled — announced readiness, had its readiness window close, started
+    /// only on demand, or ended with no relaunch to come. An order, never a
+    /// requirement: one that fails releases it rather than holding it down,
+    /// and one not registered orders nothing.
     #[must_use]
     pub fn ordered_after(mut self, after: impl Into<Vec<String>>) -> Self {
         self.after = after.into();
@@ -283,6 +286,13 @@ impl ServiceSpec {
     #[must_use]
     pub fn with_ready_within(mut self, window: Duration64) -> Self {
         self.ready_within = window;
+        self
+    }
+
+    /// Set the kind of service this is, consuming and returning `self`.
+    #[must_use]
+    pub fn in_class(mut self, class: impl Into<String>) -> Self {
+        self.class = class.into();
         self
     }
 
@@ -351,6 +361,12 @@ impl ServiceSpec {
     #[must_use]
     pub fn ready_within(&self) -> Duration64 {
         self.ready_within
+    }
+
+    /// The kind of service this is, empty for none.
+    #[must_use]
+    pub fn class(&self) -> &str {
+        &self.class
     }
 
     /// The named readiness conditions that gate this service's start.

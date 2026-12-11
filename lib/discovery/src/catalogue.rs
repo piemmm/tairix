@@ -20,9 +20,8 @@ use alloc::vec::Vec;
 use core::net::IpAddr;
 
 use tairix_abi::discovery_ipc::{Entry, ServiceTypeField, Transport, REQUESTS_PER_ACCOUNT};
-use tairix_abi::net_ipc::{if_name_str, IF_NAME_LEN};
+use tairix_abi::net_ipc::{if_name_str, names_a_link, IF_NAME_LEN};
 use tairix_abi::netshare_ipc::SMB_PORT;
-use tairix_net::addr::needs_zone;
 use tairix_net::dns::WireName;
 use tairix_util::utf8::shown;
 
@@ -155,9 +154,9 @@ impl Source {
 }
 
 /// `address`, qualified by the link it was met on when it names a host only
-/// within one (RFC 4007 §11).
+/// on one, as a share's host is spelled and read back.
 fn spelled_address(address: IpAddr, interface: Option<[u8; IF_NAME_LEN]>) -> String {
-    match interface.filter(|_| needs_zone(address)) {
+    match interface.filter(|_| names_a_link(address)) {
         Some(zone) => format!("{address}%{}", if_name_str(&zone)),
         None => format!("{address}"),
     }

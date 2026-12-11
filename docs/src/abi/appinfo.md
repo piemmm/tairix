@@ -105,11 +105,12 @@ field. It carries:
   visible leaf name (`tairix_path::validate_visible_name`). Three zero
   `padding` bytes after the length bytes keep the in-memory and wire images
   one length.
-- `capability_count`, `mime_count`, and `browse_count` describing the body.
+- `capability_count`, `mime_count`, `browse_count` and `publish_count`
+  describing the body.
 - `kind` — the program's `ProgramKind` byte (`command` 1, `application` 2,
   `service` 3, `component` 4, `screensaver` 5; `TAIRIX_PROGRAM_KIND_*` in C),
   signed with the rest, then `option_count`: how many option entries a
-  screensaver's body carries after its browsed services, at most
+  screensaver's body carries after its service types, at most
   `SAVER_MAX_OPTIONS`, and zero for any other kind. Each entry is a fixed
   `SAVER_OPTION_ENTRY_LEN` bytes — a key, a label and a note, and a switch, a
   choice of two to `SAVER_MAX_CHOICES` labelled words, or a range of at most
@@ -177,14 +178,20 @@ that pins it.
 The variable body that follows the header is the requested capability-id
 list (`capability_count` little-endian `u16`s, decoded by the shared
 `decode_capability_ids`), the MIME-type table (`mime_count` fixed-stride
-entries, read by `mime_type_at`), and the browse table (`browse_count`
-entries, at most `APPINFO_MAX_BROWSE`, each a transport byte, a length byte,
-and a service name padded to `SERVICE_NAME_MAX`, read by `browse_type_at`):
-the link-local service types the bundle asks to browse, from which the image
-builder writes its grants (`docs/src/userland/discoveryd.md`). The manifest key
-is `browses = ["_ipp._tcp", …]`, each type in its lowercase canonical spelling
-and none twice, so the signed table is the one form a grant can match. `body_len` gives
-the exact body size for given counts.
+entries, read by `mime_type_at`), the browse table (`browse_count` entries,
+at most `APPINFO_MAX_BROWSE`, read by `browse_type_at`) and the publish table
+(`publish_count` entries, at most `APPINFO_MAX_PUBLISH`, read by
+`publish_type_at`). Each service-type entry is a transport byte, a length
+byte, and a service name padded with zeros to `SERVICE_NAME_MAX`; both readers
+take the header and refuse an index past their table's count. They are the
+link-local service types the bundle asks to browse and to publish, from which
+the image builder writes its grants (`docs/src/userland/discoveryd.md`) — a
+reserved type to publish only where the builder's administrator table names
+the bundle. The manifest keys are `browses = ["_ipp._tcp", …]` and
+`publishes = ["_smb._tcp", …]`, each type in its lowercase canonical spelling
+and none twice, so the signed table is the one form a grant can match. A
+screensaver may declare neither. `body_len` gives the exact body size for
+given counts.
 
 ## Bundle content digest
 

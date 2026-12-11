@@ -37,10 +37,11 @@ decided by the kernel against the real caller.
 - **Source** — a share as a command line names it and the mount table shows
   it, `ShareSource` over a `ShareHost`: `//host/share`, one trailing `/`
   allowed. `parse` reads it — a name, which holds no colon or bracket; an
-  IPv4 address; or an IPv6 one bracketed, with its link when it is
-  link-local (`//[fe80::1%eth0]/share`), and only then — and `Display`
-  spells it back in the one form every spelling of it reads as: a name as
-  written, an address canonical. So the table shows what `mount` and
+  IPv4 address; or an IPv6 one, bare or bracketed, which must be bracketed
+  to carry its link, as a link-local one must and only it may
+  (`//[fe80::1%eth0]/share`) — and `Display` spells it back in the one form
+  every spelling of it reads as: a name as written, an address canonical,
+  an IPv6 one bracketed. So the table shows what `mount` and
   `unmount` take back. `SHARE_SOURCE_MAX` bounds the spelling.
 - **Pin** — the server GUID a `NEGOTIATE` answered with and the address it was
   reached at. A remembered credential is offered only with the pin it was

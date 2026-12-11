@@ -23,6 +23,7 @@ fn v4(a: u8, b: u8, c: u8, d: u8) -> NetIfAddr {
         prefix: 24,
         state: NetAddrState::Preferred,
         addr,
+        temporary: false,
     }
 }
 
@@ -35,9 +36,11 @@ fn state_with(
     slots[..addrs.len()].copy_from_slice(addrs);
     NetInterfaceStateRecord {
         name: name_bytes,
+        kind: tairix_abi::net_ipc::NetIfKind::Ethernet,
         link_up: up,
         addr_count: u8::try_from(addrs.len()).expect("few addresses"),
         addrs: slots,
+        discovery: tairix_abi::net_ipc::DiscoveryPosture::Browse,
     }
 }
 
@@ -89,6 +92,24 @@ fn one_interface_projects_host_interface_and_subnet() {
 }
 
 #[test]
+fn the_loopback_interface_is_not_mapped() {
+    let lo = name("lo");
+    let mut inv = Inventory::new();
+    inv.observe_interface_facts(NetInterfaceFactsRecord {
+        kind: NetIfKind::Loopback,
+        ..facts(lo)
+    });
+    inv.observe_interface_state(NetInterfaceStateRecord {
+        kind: NetIfKind::Loopback,
+        ..state_with(lo, true, &[v4(127, 0, 0, 1)])
+    });
+    assert!(inv.interfaces().is_empty());
+    let map = inv.build(42);
+    assert!(map.id_for(&NodeKey::Interface(lo)).is_none());
+    assert!(map.nodes().iter().all(|n| n.kind != NodeKind::Subnet));
+}
+
+#[test]
 fn build_is_deterministic() {
     let eth0 = name("eth0");
     let wlan0 = name("wlan0");
@@ -121,6 +142,7 @@ fn ipv6_subnet_network_is_masked() {
         prefix: 64,
         state: NetAddrState::Preferred,
         addr,
+        temporary: false,
     };
     let mut inv = Inventory::new();
     inv.observe_interface_state(state_with(eth0, true, &[v6]));

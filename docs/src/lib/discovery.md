@@ -1,7 +1,7 @@
 # `tairix-discovery` — the link-local discovery client
 
 `lib/discovery` is how a program browses for, resolves, and looks up link-local
-services. It never speaks multicast DNS itself: the network stack reserves the
+services, and announces one it serves. It never speaks multicast DNS itself: the network stack reserves the
 port and groups to [`discoveryd`](../userland/discoveryd.md), which asks the
 segment for every client and admits each request against the caller's
 kernel-attested identity. Stability tier: **experimental**.
@@ -13,16 +13,25 @@ kernel-attested identity. Stability tier: **experimental**.
   (`Query`: browse, resolve, host, reverse, or every type) and returns its id;
   `collect` takes whatever has arrived, never waiting; `stop` ends one request
   and `close` (or dropping the session) ends them all. Requests are answered
-  continuously until stopped.
+  continuously until stopped. `publish` announces an instance of a type the
+  program serves on a port it serves, returning the publication's request:
+  the service admits it only for an application the kernel attests, granted
+  the type, that holds the socket on that port, and tells it where the
+  instance stands on each interface (`Entry::Publication`: live under a label,
+  reached at a host label, or lapsed, or given up) and when its socket closed
+  (`Entry::Released`).
 - **`Held`** — one request's current answers, kept from the entries `collect`
   returns. Each entry says an answer was added, renewed, or retired, that
   everything held on one interface is void, or that updates were lost for
   want of room to queue them; `apply` folds one in and reports what moved, so a
-  browse that runs for an hour costs what changes rather than what is held.
+  browse that runs for an hour costs what changes rather than what is held. A
+  publication's entries move no answer.
 - **`RtDiscovery`** (the `program` feature) — the production glue: the endpoint
   call, and a wait on the session's doorbell that the service wakes. A
   doorbell is believed only when its kernel-attested sender is the service's
-  account and it names this session.
+  account and it names this session. `follow` adds another wait source, so
+  one park covers the session and, say, a notice its owner follows; a wait
+  that source ends returns `Waited::Woken` with its token.
 - **`host_addresses` / `reverse_name`** — one-shot lookups bounded by a
   deadline, which `lib/resolver` routes every `.local` name and link-local
   address to.
@@ -79,8 +88,8 @@ that does not decode (`Malformed`).
 ## Tests
 
 The pure layer is host-tested over a fake transport: the session lifecycle and
-its close on drop, an absent service and a refusal, `Held`'s folding of every
-edge, a flush, and a loss; the walk's descent, unwinding, replacement and
+its close on drop, an absent service and a refusal, a publication's every
+field and its refusal, `Held`'s folding of every edge, a flush, and a loss; the walk's descent, unwinding, replacement and
 backoff, bounds and refusals; and the catalogue's roots, its merge of an
 instance and a computer per address and link, the per-source quota and its
 count of what it held back, named hosts, and a flushed link. `dns-sd` and `lib/resolver` exercise it end

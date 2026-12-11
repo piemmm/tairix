@@ -223,6 +223,237 @@ impl ServiceState {
     }
 }
 
+/// One service's standing as its manager holds it: whether it is enabled,
+/// and how it runs if this boot registered it at all.
+///
+/// Names no process and no principal, so any program may read it: whether a
+/// service is on is no secret, since the port it opens says as much.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ServiceStanding {
+    /// Whether the effective enrolment enables it.
+    pub enrolment: ServiceEnrolment,
+    /// How it runs, or `None` for one this boot never registered: shipped off
+    /// and never enabled.
+    pub state: Option<ServiceState>,
+}
+
+impl ServiceStanding {
+    /// Encoded length: the enrolment, whether it is registered, its state,
+    /// and a reserved byte.
+    pub const WIRE_LEN: usize = 4;
+
+    /// The wire form.
+    #[must_use]
+    pub const fn to_le_bytes(self) -> [u8; Self::WIRE_LEN] {
+        let (registered, state) = match self.state {
+            Some(state) => (1, state.as_u8()),
+            None => (0, 0),
+        };
+        [self.enrolment.as_u8(), registered, state, 0]
+    }
+
+    /// Decode a wire form, refusing any byte outside the closed sets.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::LengthOutOfRange`] for a record of the wrong length, and
+    /// [`Errno::BadMagic`] for an unknown enrolment or state, a registered
+    /// flag other than 0 or 1, a state beside an unregistered service, or a
+    /// dirty reserved byte.
+    pub fn from_le_bytes(bytes: &[u8]) -> Result<Self, Errno> {
+        let &[enrolment, registered, state, reserved] = bytes else {
+            return Err(Errno::LengthOutOfRange);
+        };
+        let enrolment = ServiceEnrolment::from_u8(enrolment).ok_or(Errno::BadMagic)?;
+        let state = match (registered, state, reserved) {
+            (0, 0, 0) => None,
+            (1, state, 0) => Some(ServiceState::from_u8(state).ok_or(Errno::BadMagic)?),
+            _ => return Err(Errno::BadMagic),
+        };
+        Ok(Self { enrolment, state })
+    }
+}
+
+/// Most services one [`ServiceClass`] names: a bound on the answer, not on
+/// the services a class may hold, which are counted past it as omitted.
+pub const SERVICE_CLASS_MAX: usize = 16;
+
+/// One service of a class, by name, with its standing.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ClassMember {
+    name: [u8; SERVICE_MANIFEST_MAX_NAME_LEN],
+    len: u8,
+    /// Whether it is enabled, and how it runs.
+    pub standing: ServiceStanding,
+}
+
+impl ClassMember {
+    /// A member named `name`.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::LengthOutOfRange`] for an empty name or one longer than
+    /// [`SERVICE_MANIFEST_MAX_NAME_LEN`].
+    pub fn new(name: &str, standing: ServiceStanding) -> Result<Self, Errno> {
+        let bytes = name.as_bytes();
+        let len = u8::try_from(bytes.len())
+            .ok()
+            .filter(|&len| len != 0 && usize::from(len) <= SERVICE_MANIFEST_MAX_NAME_LEN)
+            .ok_or(Errno::LengthOutOfRange)?;
+        let mut held = [0u8; SERVICE_MANIFEST_MAX_NAME_LEN];
+        held[..bytes.len()].copy_from_slice(bytes);
+        Ok(Self {
+            name: held,
+            len,
+            standing,
+        })
+    }
+
+    /// The service's name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        // Only ever filled from a `&str`, or from bytes checked as UTF-8.
+        core::str::from_utf8(&self.name[..usize::from(self.len)]).unwrap_or_default()
+    }
+
+    fn wire_len(&self) -> usize {
+        1 + usize::from(self.len) + ServiceStanding::WIRE_LEN
+    }
+}
+
+/// The services of one class, as the service manager answers for them: each
+/// one's name and standing, in the manager's order.
+///
+/// Names its services and nothing about who runs them, so any program may
+/// read it, as it may a [`ServiceStanding`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ServiceClass {
+    members: [Option<ClassMember>; SERVICE_CLASS_MAX],
+    count: u8,
+    omitted: u16,
+}
+
+impl ServiceClass {
+    /// Encoded length of the widest answer: its count, a reserved byte and
+    /// the omitted count, then each member's name length, name and standing.
+    pub const MAX_WIRE_LEN: usize =
+        4 + SERVICE_CLASS_MAX * (1 + SERVICE_MANIFEST_MAX_NAME_LEN + ServiceStanding::WIRE_LEN);
+
+    /// The answer naming `members`, those past [`SERVICE_CLASS_MAX`] counted
+    /// as omitted.
+    ///
+    /// # Errors
+    ///
+    /// As [`ClassMember::new`] for a member's name.
+    pub fn of<'a>(
+        members: impl IntoIterator<Item = (&'a str, ServiceStanding)>,
+    ) -> Result<Self, Errno> {
+        let mut class = Self {
+            members: [None; SERVICE_CLASS_MAX],
+            count: 0,
+            omitted: 0,
+        };
+        for (name, standing) in members {
+            let member = ClassMember::new(name, standing)?;
+            match class.members.get_mut(usize::from(class.count)) {
+                Some(slot) => {
+                    *slot = Some(member);
+                    class.count += 1;
+                }
+                None => class.omitted = class.omitted.saturating_add(1),
+            }
+        }
+        Ok(class)
+    }
+
+    /// The services the answer names.
+    pub fn members(&self) -> impl Iterator<Item = &ClassMember> {
+        self.members.iter().flatten()
+    }
+
+    /// How many services of the class the answer had no room to name.
+    #[must_use]
+    pub const fn omitted(&self) -> u16 {
+        self.omitted
+    }
+
+    /// Encoded length of this answer.
+    #[must_use]
+    pub fn wire_len(&self) -> usize {
+        4 + self.members().map(ClassMember::wire_len).sum::<usize>()
+    }
+
+    /// Write the answer at the front of `out`, returning its length.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::BufferTooSmall`] when `out` is shorter than
+    /// [`wire_len`](Self::wire_len).
+    pub fn write(&self, out: &mut [u8]) -> Result<usize, Errno> {
+        let len = self.wire_len();
+        let out = out.get_mut(..len).ok_or(Errno::BufferTooSmall)?;
+        out[0] = self.count;
+        out[1] = 0;
+        put_u16(out, 2, self.omitted);
+        let mut at = 4;
+        for member in self.members() {
+            let name = member.name().as_bytes();
+            out[at] = member.len;
+            out[at + 1..at + 1 + name.len()].copy_from_slice(name);
+            at += 1 + name.len();
+            out[at..at + ServiceStanding::WIRE_LEN].copy_from_slice(&member.standing.to_le_bytes());
+            at += ServiceStanding::WIRE_LEN;
+        }
+        Ok(len)
+    }
+
+    /// Decode an answer that is exactly `bytes`, refusing it whole on any
+    /// defect.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::LengthOutOfRange`] for a short or long answer, a count past
+    /// [`SERVICE_CLASS_MAX`] or an empty or over-long name, and
+    /// [`Errno::BadMagic`] for a dirty reserved byte, a name that is not
+    /// UTF-8, an unknown standing, or an omission beside a count with room
+    /// to spare.
+    pub fn read(bytes: &[u8]) -> Result<Self, Errno> {
+        let header = bytes.get(..4).ok_or(Errno::LengthOutOfRange)?;
+        let count = usize::from(header[0]);
+        if count > SERVICE_CLASS_MAX {
+            return Err(Errno::LengthOutOfRange);
+        }
+        let omitted = read_u16(header, 2);
+        if header[1] != 0 || (omitted != 0 && count < SERVICE_CLASS_MAX) {
+            return Err(Errno::BadMagic);
+        }
+        let mut class = Self {
+            members: [None; SERVICE_CLASS_MAX],
+            count: header[0],
+            omitted,
+        };
+        let mut at = 4;
+        for slot in class.members.iter_mut().take(count) {
+            let len = usize::from(*bytes.get(at).ok_or(Errno::LengthOutOfRange)?);
+            let name = bytes
+                .get(at + 1..at + 1 + len)
+                .ok_or(Errno::LengthOutOfRange)?;
+            let name = core::str::from_utf8(name).map_err(|_| Errno::BadMagic)?;
+            at += 1 + len;
+            let standing = bytes
+                .get(at..at + ServiceStanding::WIRE_LEN)
+                .ok_or(Errno::LengthOutOfRange)?;
+            let standing = ServiceStanding::from_le_bytes(standing)?;
+            at += ServiceStanding::WIRE_LEN;
+            *slot = Some(ClassMember::new(name, standing)?);
+        }
+        if at != bytes.len() {
+            return Err(Errno::LengthOutOfRange);
+        }
+        Ok(class)
+    }
+}
+
 /// One of the closed set of **named readiness conditions** a service may
 /// require before it starts, and that a providing service (or the manager)
 /// satisfies.
@@ -1431,7 +1662,40 @@ mod tests {
         SERVICE_VERSION_V1,
     };
     use crate::rlimit::{LimitKind, ResourceLimit};
-    use crate::{CapabilityId, Duration64, Errno};
+    use crate::{CapabilityId, Duration64, Errno, ServiceEnrolment, ServiceStanding};
+
+    #[test]
+    fn a_standing_round_trips_and_refuses_every_malformed_byte() {
+        let standings = ServiceState::ALL
+            .into_iter()
+            .map(Some)
+            .chain([None])
+            .flat_map(|state| {
+                [ServiceEnrolment::Enabled, ServiceEnrolment::Disabled]
+                    .map(|enrolment| ServiceStanding { enrolment, state })
+            });
+        for standing in standings {
+            let wire = standing.to_le_bytes();
+            assert_eq!(ServiceStanding::from_le_bytes(&wire), Ok(standing));
+        }
+        for bad in [
+            [0, 0, 0, 0], // no enrolment
+            [1, 2, 0, 0], // registered neither yes nor no
+            [1, 0, 3, 0], // a state beside an unregistered service
+            [1, 1, 7, 0], // no such state
+            [1, 1, 3, 1], // a dirty reserved byte
+        ] {
+            assert_eq!(
+                ServiceStanding::from_le_bytes(&bad),
+                Err(Errno::BadMagic),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            ServiceStanding::from_le_bytes(&[1, 0, 0]),
+            Err(Errno::LengthOutOfRange)
+        );
+    }
 
     #[test]
     fn readiness_kind_round_trips_and_defaults_immediate() {

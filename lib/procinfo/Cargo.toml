@@ -48,11 +48,13 @@ tairix-reclaim = { path = "../reclaim", version = "=0.0.0" }
 # a figure reads the same on every desktop surface and in Settings.
 tairix-util = { path = "../util", version = "=0.0.0" }
 
-# The boot-time configuration store's one engine: `system_config` answers the
+# The boot-time configuration store's one engine: the kernel answers the
 # document's text, and this crate parses it through the same grammar, key
 # registry and value sets the `configure` tool writes through, so a surface
 # showing a setting and the tool changing it cannot disagree about it.
 tairix-sysconfig = { path = "../sysconfig", version = "=0.0.0" }
+# The shares document's engine, read through the same reading model.
+tairix-shareconfig = { path = "../shareconfig", version = "=0.0.0" }
 
 # The `program`-feature client seams (`IpcTransport`, `RtOutput`) link the
 # freestanding userland runtime for `ipc_call` and the standard streams. It is

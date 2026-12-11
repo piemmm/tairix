@@ -8,12 +8,11 @@ use alloc::vec::Vec;
 use tairix_abi::time::Time64;
 use tairix_crypto::ntlm::{ntlm_checksum, ntlm_hmac, ntlm_signing_key, NtlmDirection};
 
+use super::acceptor::{challenge_message, CHALLENGE_FLAGS};
 use super::{
-    av, flag, message_integrity, ntlmv2_response, upper_simple, Challenge, NtlmCredential,
-    NtlmInitiator, NtlmInputs, ACCEPTED, MAX_NAME_BYTES, MIC, NEGOTIATE_FLAGS, SIGNATURE_LEN,
-    VERSION,
+    av, flag, message_integrity, ntlmv2_response, Challenge, NtlmCredential, NtlmInitiator,
+    NtlmInputs, ACCEPTED, MAX_NAME_BYTES, MIC, NEGOTIATE_FLAGS, SIGNATURE_LEN, VERSION,
 };
-use crate::peer::{challenge_message, CHALLENGE_FLAGS};
 use crate::vectors::{bytes, qts_tokens, windows_ntlm, windows_session_key};
 use crate::wire::{filetime_floor, from_utf16le, Encoder, Reader};
 use crate::{Refusal, SmbError};
@@ -470,26 +469,6 @@ fn calls_out_of_turn_are_refused() {
 
 #[test]
 fn the_user_name_is_upper_cased_one_unit_for_one_as_windows_does() {
-    for (lower, upper) in [
-        ('a', 'A'),
-        ('é', 'É'),
-        ('ı', 'I'),
-        ('ǆ', 'Ǆ'),
-        ('ß', 'ß'),
-        ('ﬀ', 'ﬀ'),
-        ('ŉ', 'ŉ'),
-        ('\u{1f80}', '\u{1f88}'),
-        ('\u{1fa7}', '\u{1faf}'),
-        ('\u{1fb3}', '\u{1fbc}'),
-        ('\u{1fc3}', '\u{1fcc}'),
-        ('\u{1ff3}', '\u{1ffc}'),
-        ('\u{1fb2}', '\u{1fb2}'),
-        ('\u{10428}', '\u{10428}'),
-        ('A', 'A'),
-        ('7', '7'),
-    ] {
-        assert_eq!(upper_simple(lower), upper, "{lower:?}");
-    }
     let key = |user: &str, domain: &str| {
         *NtlmCredential::new(user, domain, "pw")
             .expect("fits")

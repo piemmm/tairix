@@ -11,10 +11,12 @@
 //! Encoders write into a buffer the caller holds, because the relay encodes
 //! every datagram a segment carries and must not allocate per datagram.
 
-use tairix_abi::discovery_ipc::{Entry, ENTRY_MAX, NAME_MAX};
+use tairix_abi::discovery_ipc::{
+    Entry, ServiceTypeField, Transport, ENTRY_MAX, LABEL_MAX, NAME_MAX, SERVICE_NAME_MAX, TXT_MAX,
+};
 use tairix_abi::net::SOCKET_MAX_DATAGRAM;
 use tairix_abi::net_ipc::{
-    address_parts, ip_from_parts, validate_if_name, NetAddrFamily, IF_NAME_LEN,
+    address_parts, ip_from_parts, validate_if_name, NetAddrFamily, IF_NAME_LEN, NET_IF_MAX_ADDRS,
 };
 use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_net::dns::RecordType;
@@ -61,6 +63,10 @@ const TAG_REPLAY: u8 = 7;
 const TAG_WSD_DATAGRAM: u8 = 8;
 const TAG_FETCHED: u8 = 9;
 const TAG_FETCH_FAILED: u8 = 10;
+const TAG_HOST: u8 = 11;
+const TAG_PUBLISH: u8 = 12;
+const TAG_WITHDRAW: u8 = 13;
+const TAG_RETIRE: u8 = 14;
 
 const TAG_DEADLINE: u8 = 1;
 const TAG_ANSWER: u8 = 2;
@@ -71,6 +77,10 @@ const TAG_LINKED: u8 = 6;
 const TAG_STOPPED: u8 = 7;
 const TAG_WSD_TRANSMIT: u8 = 8;
 const TAG_FETCH: u8 = 9;
+const TAG_PUBLICATION: u8 = 10;
+const TAG_HOST_CONFLICTED: u8 = 11;
+const TAG_RETIRED: u8 = 12;
+const TAG_HOST_NAMED: u8 = 13;
 
 const TO_GROUP: u8 = 0;
 const TO_PEER: u8 = 1;
@@ -132,6 +142,42 @@ pub const STOPPED_LEN: usize = 1 + 4;
 /// interface, instant, destination kind, family, address, port.
 pub const TRANSMIT_HEADER_LEN: usize = 1 + IF_NAME_LEN + 8 + 1 + 1 + 16 + 2;
 
+/// The most addresses one host record carries: as many as an interface
+/// reports.
+pub const HOST_ADDRESSES_MAX: usize = NET_IF_MAX_ADDRS;
+
+/// Length of a [`ToDecoder::Host`] frame before its label and addresses: tag,
+/// time, interface, claim, label length, address count.
+pub const HOST_HEADER_LEN: usize = 1 + 8 + IF_NAME_LEN + 8 + 1 + 1;
+
+/// Length of one address a host frame carries: family and sixteen octets.
+const ADDRESS_LEN: usize = 1 + 16;
+
+/// Length of a [`ToDecoder::Publish`] frame before its texts: tag, time,
+/// interface, publication, claim, port, transport, and the lengths of the
+/// service name, the instance label and the `TXT`.
+pub const PUBLISH_HEADER_LEN: usize = 1 + 8 + IF_NAME_LEN + 4 + 8 + 2 + 1 + 1 + 1 + 2;
+
+/// Length of a [`ToDecoder::Withdraw`] frame.
+pub const WITHDRAW_LEN: usize = 1 + 8 + IF_NAME_LEN + 4;
+
+/// Length of a [`ToDecoder::Retire`] frame.
+pub const RETIRE_LEN: usize = 1 + 8;
+
+/// Length of a [`FromDecoder::Publication`] frame before its label: tag,
+/// interface, publication, claim, what is reported, label length.
+pub const PUBLICATION_HEADER_LEN: usize = 1 + IF_NAME_LEN + 4 + 8 + 1 + 1;
+
+/// Length of a [`FromDecoder::HostConflicted`] frame: tag, interface, claim.
+pub const HOST_CONFLICTED_LEN: usize = 1 + IF_NAME_LEN + 8;
+
+/// Length of a [`FromDecoder::HostNamed`] frame before its label: tag,
+/// interface, claim, label length.
+pub const HOST_NAMED_HEADER_LEN: usize = 1 + IF_NAME_LEN + 8 + 1;
+
+const REPORTED_LIVE: u8 = 1;
+const REPORTED_CONFLICTED: u8 = 2;
+
 /// The longest frame the front sends: a metadata response at its bound, or a
 /// datagram carrying the largest payload the stack delivers.
 pub const MAX_TO_DECODER: usize =
@@ -144,7 +190,32 @@ pub const MAX_TO_DECODER: usize =
 /// The longest frame the decoder sends: a datagram to transmit.
 pub const MAX_FROM_DECODER: usize = TRANSMIT_HEADER_LEN + MAX_MESSAGE_LEN;
 
-const _: () = assert!(ASK_HEADER_LEN + NAME_MAX <= MAX_TO_DECODER);
+/// The longest frame the front sends but a relayed datagram, a fetch's
+/// outcome or the decoder's keys: what its control buffer holds.
+pub const CONTROL_MAX: usize = longest(&[
+    LINK_LEN,
+    STOP_LEN,
+    REPLAY_LEN,
+    WITHDRAW_LEN,
+    RETIRE_LEN,
+    ASK_HEADER_LEN + NAME_MAX,
+    PUBLISH_HEADER_LEN + SERVICE_NAME_MAX + LABEL_MAX + TXT_MAX,
+    HOST_HEADER_LEN + LABEL_MAX + HOST_ADDRESSES_MAX * ADDRESS_LEN,
+]);
+
+const fn longest(lens: &[usize]) -> usize {
+    let mut longest = 0;
+    let mut at = 0;
+    while at < lens.len() {
+        if lens[at] > longest {
+            longest = lens[at];
+        }
+        at += 1;
+    }
+    longest
+}
+
+const _: () = assert!(CONTROL_MAX <= MAX_TO_DECODER);
 const _: () = assert!(1 + 4 + ENTRY_MAX <= MAX_FROM_DECODER);
 const _: () =
     assert!(FETCH_HEADER_LEN + MAX_PATH + MAX_ENDPOINT + MAX_HOST_NAME <= MAX_FROM_DECODER);
@@ -278,6 +349,102 @@ pub enum ToDecoder<'a> {
     },
     /// A frame for the decoder's WS-Discovery engines.
     Wsd(ToWsd<'a>),
+    /// This computer's host record on `interface`: `label` (in `.local`) and
+    /// the addresses it is reached at there. With none, nothing is announced
+    /// for this computer there any more, and its label is empty.
+    Host {
+        /// The monotonic instant, in nanoseconds.
+        now: u64,
+        /// The interface.
+        interface: [u8; IF_NAME_LEN],
+        /// The front's name for this frame, never reused, which the decoder's
+        /// reports on the record name.
+        claim: u64,
+        /// The host label, `1..=LABEL_MAX` octets, or empty with no address.
+        label: &'a [u8],
+        /// Where it is reached on the interface.
+        addresses: HostAddresses,
+    },
+    /// Announce an instance of `service` on `interface`, reached on `port` at
+    /// the host record — which the front sends first.
+    Publish {
+        /// The monotonic instant, in nanoseconds.
+        now: u64,
+        /// The interface.
+        interface: [u8; IF_NAME_LEN],
+        /// The front's id for the publication.
+        publication: u32,
+        /// The front's name for this frame, never reused, which the decoder's
+        /// reports on the instance name.
+        claim: u64,
+        /// The port.
+        port: u16,
+        /// The type, its name `1..=SERVICE_NAME_MAX` octets.
+        service: ServiceTypeField<'a>,
+        /// The instance label, `1..=LABEL_MAX` octets.
+        instance: &'a [u8],
+        /// The `TXT` rdata, `0..=TXT_MAX` octets.
+        txt: &'a [u8],
+    },
+    /// Withdraw a publication from `interface`, goodbyes sent.
+    Withdraw {
+        /// The monotonic instant, in nanoseconds.
+        now: u64,
+        /// The interface.
+        interface: [u8; IF_NAME_LEN],
+        /// The publication.
+        publication: u32,
+    },
+    /// Withdraw everything announced on every interface, and say
+    /// [`FromDecoder::Retired`] once the last goodbye has gone.
+    Retire {
+        /// The monotonic instant, in nanoseconds.
+        now: u64,
+    },
+}
+
+/// The addresses a [`ToDecoder::Host`] names, each at most once.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HostAddresses {
+    held: [IpAddr; HOST_ADDRESSES_MAX],
+    len: u8,
+}
+
+impl Default for HostAddresses {
+    fn default() -> Self {
+        Self {
+            held: [IpAddr::V4(tairix_net::Ipv4Addr::UNSPECIFIED); HOST_ADDRESSES_MAX],
+            len: 0,
+        }
+    }
+}
+
+impl HostAddresses {
+    /// Add `address`, unless it is already held; `false` when it is not held
+    /// and there is no room for it.
+    pub fn push(&mut self, address: IpAddr) -> bool {
+        if self.as_slice().contains(&address) {
+            return true;
+        }
+        let Some(slot) = self.held.get_mut(usize::from(self.len)) else {
+            return false;
+        };
+        *slot = address;
+        self.len += 1;
+        true
+    }
+
+    /// The addresses, in the order added.
+    #[must_use]
+    pub fn as_slice(&self) -> &[IpAddr] {
+        &self.held[..usize::from(self.len)]
+    }
+
+    /// Whether there are none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
 }
 
 impl<'a> ToDecoder<'a> {
@@ -378,6 +545,92 @@ impl<'a> ToDecoder<'a> {
                 Some(REPLAY_LEN)
             }
             Self::Wsd(frame) => frame.encode(out),
+            Self::Host { .. }
+            | Self::Publish { .. }
+            | Self::Withdraw { .. }
+            | Self::Retire { .. } => self.encode_announcement(out),
+        }
+    }
+
+    /// [`Self::encode`] for a frame about what this computer announces.
+    fn encode_announcement(&self, out: &mut [u8]) -> Option<usize> {
+        match *self {
+            Self::Host {
+                now,
+                interface,
+                claim,
+                label,
+                addresses,
+            } => {
+                if label.len() > LABEL_MAX || label.is_empty() != addresses.is_empty() {
+                    return None;
+                }
+                let at = HOST_HEADER_LEN + label.len();
+                let len = at + addresses.as_slice().len() * ADDRESS_LEN;
+                let frame = out.get_mut(..len)?;
+                stamp(frame, TAG_HOST, now, interface);
+                frame[25..33].copy_from_slice(&claim.to_le_bytes());
+                frame[33] = u8::try_from(label.len()).ok()?;
+                frame[34] = addresses.len;
+                frame[HOST_HEADER_LEN..at].copy_from_slice(label);
+                for (index, &address) in addresses.as_slice().iter().enumerate() {
+                    let field = at + index * ADDRESS_LEN;
+                    put_address(&mut frame[field..field + ADDRESS_LEN], address);
+                }
+                Some(len)
+            }
+            Self::Publish {
+                now,
+                interface,
+                publication,
+                claim,
+                port,
+                service,
+                instance,
+                txt,
+            } => {
+                let well_formed = port != 0
+                    && (1..=SERVICE_NAME_MAX).contains(&service.name.len())
+                    && (1..=LABEL_MAX).contains(&instance.len())
+                    && txt.len() <= TXT_MAX;
+                if !well_formed {
+                    return None;
+                }
+                let len = PUBLISH_HEADER_LEN + service.name.len() + instance.len() + txt.len();
+                let frame = out.get_mut(..len)?;
+                stamp(frame, TAG_PUBLISH, now, interface);
+                frame[25..29].copy_from_slice(&publication.to_le_bytes());
+                frame[29..37].copy_from_slice(&claim.to_le_bytes());
+                frame[37..39].copy_from_slice(&port.to_le_bytes());
+                frame[39] = service.transport.as_u8();
+                frame[40] = u8::try_from(service.name.len()).ok()?;
+                frame[41] = u8::try_from(instance.len()).ok()?;
+                frame[42..PUBLISH_HEADER_LEN]
+                    .copy_from_slice(&u16::try_from(txt.len()).ok()?.to_le_bytes());
+                let mut at = PUBLISH_HEADER_LEN;
+                for part in [service.name, instance, txt] {
+                    frame[at..at + part.len()].copy_from_slice(part);
+                    at += part.len();
+                }
+                Some(len)
+            }
+            Self::Withdraw {
+                now,
+                interface,
+                publication,
+            } => {
+                let frame = out.get_mut(..WITHDRAW_LEN)?;
+                stamp(frame, TAG_WITHDRAW, now, interface);
+                frame[25..].copy_from_slice(&publication.to_le_bytes());
+                Some(WITHDRAW_LEN)
+            }
+            Self::Retire { now } => {
+                let frame = out.get_mut(..RETIRE_LEN)?;
+                frame[0] = TAG_RETIRE;
+                frame[1..].copy_from_slice(&now.to_le_bytes());
+                Some(RETIRE_LEN)
+            }
+            _ => None,
         }
     }
 
@@ -466,6 +719,14 @@ impl<'a> ToDecoder<'a> {
             tag @ (TAG_WSD_DATAGRAM | TAG_FETCHED | TAG_FETCH_FAILED) => {
                 Self::Wsd(ToWsd::decode(tag, &mut reader, frame.len())?)
             }
+            TAG_HOST => decode_host(&mut reader)?,
+            TAG_PUBLISH => decode_publish(&mut reader)?,
+            TAG_WITHDRAW => Self::Withdraw {
+                now: reader.u64()?,
+                interface: interface(&mut reader)?,
+                publication: reader.u32()?,
+            },
+            TAG_RETIRE => Self::Retire { now: reader.u64()? },
             _ => return Err(WireError::Malformed),
         };
         if !reader.is_exhausted() {
@@ -473,6 +734,80 @@ impl<'a> ToDecoder<'a> {
         }
         Ok(decoded)
     }
+}
+
+/// A [`ToDecoder::Host`] after its tag: a label and as many distinct
+/// addresses, both or neither.
+fn decode_host<'a>(reader: &mut Reader<'a>) -> Result<ToDecoder<'a>, WireError> {
+    let now = reader.u64()?;
+    let interface = interface(reader)?;
+    let claim = reader.u64()?;
+    let label_len = usize::from(reader.u8()?);
+    let count = usize::from(reader.u8()?);
+    if label_len > LABEL_MAX || count > HOST_ADDRESSES_MAX || (label_len == 0) != (count == 0) {
+        return Err(WireError::Malformed);
+    }
+    let label = reader.take(label_len)?;
+    let mut addresses = HostAddresses::default();
+    for _ in 0..count {
+        let address = address(reader)?;
+        if addresses.as_slice().contains(&address) || !addresses.push(address) {
+            return Err(WireError::Malformed);
+        }
+    }
+    Ok(ToDecoder::Host {
+        now,
+        interface,
+        claim,
+        label,
+        addresses,
+    })
+}
+
+/// A [`ToDecoder::Publish`] after its tag.
+fn decode_publish<'a>(reader: &mut Reader<'a>) -> Result<ToDecoder<'a>, WireError> {
+    let now = reader.u64()?;
+    let interface = interface(reader)?;
+    let publication = reader.u32()?;
+    let claim = reader.u64()?;
+    let port = u16::from_le_bytes(*fixed(reader)?);
+    let transport = Transport::from_u8(reader.u8()?).map_err(|_| WireError::Malformed)?;
+    let service_len = usize::from(reader.u8()?);
+    let instance_len = usize::from(reader.u8()?);
+    let txt_len = usize::from(u16::from_le_bytes(*fixed(reader)?));
+    let well_formed = port != 0
+        && (1..=SERVICE_NAME_MAX).contains(&service_len)
+        && (1..=LABEL_MAX).contains(&instance_len)
+        && txt_len <= TXT_MAX;
+    if !well_formed {
+        return Err(WireError::Malformed);
+    }
+    Ok(ToDecoder::Publish {
+        now,
+        interface,
+        publication,
+        claim,
+        port,
+        service: ServiceTypeField {
+            name: reader.take(service_len)?,
+            transport,
+        },
+        instance: reader.take(instance_len)?,
+        txt: reader.take(txt_len)?,
+    })
+}
+
+/// What a [`FromDecoder::Publication`] reports of one claim of an instance
+/// name: claimed, or given up. Only the front decides one lapsed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Reported<'a> {
+    /// Claimed, under `label`, `1..=LABEL_MAX` octets.
+    Live {
+        /// The instance label claimed.
+        label: &'a [u8],
+    },
+    /// Given up to conflicting claims.
+    Conflicted,
 }
 
 /// A frame the decoder sends its front.
@@ -524,6 +859,42 @@ pub enum FromDecoder<'a> {
     },
     /// A frame from the decoder's WS-Discovery engines.
     Wsd(FromWsd<'a>),
+    /// Where a publication stands on `interface`: live under a label, or
+    /// given up to conflicting claims. Only the front decides a publication
+    /// has lapsed.
+    Publication {
+        /// The interface.
+        interface: [u8; IF_NAME_LEN],
+        /// The front's id for it.
+        publication: u32,
+        /// The [`ToDecoder::Publish`] it reports on.
+        claim: u64,
+        /// What it came to.
+        reported: Reported<'a>,
+    },
+    /// Peers claimed every name this computer's host record moved to on
+    /// `interface`, so nothing is announced for it there: every publication
+    /// there was given up with it.
+    HostConflicted {
+        /// The interface.
+        interface: [u8; IF_NAME_LEN],
+        /// The [`ToDecoder::Host`] the record was last claimed or moved by.
+        claim: u64,
+    },
+    /// The host record on `interface` is claimed under `label`: the one asked
+    /// for, or the one a conflicting claim moved it to. Said after every
+    /// [`ToDecoder::Host`] that leaves a record, and on every such move.
+    HostNamed {
+        /// The interface.
+        interface: [u8; IF_NAME_LEN],
+        /// The [`ToDecoder::Host`] the record was last claimed or moved by.
+        claim: u64,
+        /// The label, `1..=LABEL_MAX` octets.
+        label: &'a [u8],
+    },
+    /// Everything a [`ToDecoder::Retire`] withdrew is gone, its last goodbye
+    /// sent.
+    Retired,
 }
 
 impl<'a> FromDecoder<'a> {
@@ -603,6 +974,69 @@ impl<'a> FromDecoder<'a> {
                 Some(STOPPED_LEN)
             }
             Self::Wsd(frame) => frame.encode(out),
+            Self::Publication { .. }
+            | Self::HostConflicted { .. }
+            | Self::HostNamed { .. }
+            | Self::Retired => self.encode_announcement(out),
+        }
+    }
+
+    /// [`Self::encode`] for a report about what this computer announces.
+    fn encode_announcement(&self, out: &mut [u8]) -> Option<usize> {
+        match *self {
+            Self::Publication {
+                interface,
+                publication,
+                claim,
+                reported,
+            } => {
+                let (kind, label): (u8, &[u8]) = match reported {
+                    Reported::Live { label } if (1..=LABEL_MAX).contains(&label.len()) => {
+                        (REPORTED_LIVE, label)
+                    }
+                    Reported::Live { .. } => return None,
+                    Reported::Conflicted => (REPORTED_CONFLICTED, &[]),
+                };
+                let len = PUBLICATION_HEADER_LEN + label.len();
+                let frame = out.get_mut(..len)?;
+                frame[0] = TAG_PUBLICATION;
+                frame[1..=IF_NAME_LEN].copy_from_slice(&interface);
+                frame[17..21].copy_from_slice(&publication.to_le_bytes());
+                frame[21..29].copy_from_slice(&claim.to_le_bytes());
+                frame[29] = kind;
+                frame[30] = u8::try_from(label.len()).ok()?;
+                frame[PUBLICATION_HEADER_LEN..].copy_from_slice(label);
+                Some(len)
+            }
+            Self::HostConflicted { interface, claim } => {
+                let frame = out.get_mut(..HOST_CONFLICTED_LEN)?;
+                frame[0] = TAG_HOST_CONFLICTED;
+                frame[1..=IF_NAME_LEN].copy_from_slice(&interface);
+                frame[17..].copy_from_slice(&claim.to_le_bytes());
+                Some(HOST_CONFLICTED_LEN)
+            }
+            Self::HostNamed {
+                interface,
+                claim,
+                label,
+            } => {
+                if !(1..=LABEL_MAX).contains(&label.len()) {
+                    return None;
+                }
+                let len = HOST_NAMED_HEADER_LEN + label.len();
+                let frame = out.get_mut(..len)?;
+                frame[0] = TAG_HOST_NAMED;
+                frame[1..=IF_NAME_LEN].copy_from_slice(&interface);
+                frame[17..25].copy_from_slice(&claim.to_le_bytes());
+                frame[25] = u8::try_from(label.len()).ok()?;
+                frame[HOST_NAMED_HEADER_LEN..].copy_from_slice(label);
+                Some(len)
+            }
+            Self::Retired => {
+                *out.first_mut()? = TAG_RETIRED;
+                Some(1)
+            }
+            _ => None,
         }
     }
 
@@ -673,6 +1107,45 @@ impl<'a> FromDecoder<'a> {
             tag @ (TAG_WSD_TRANSMIT | TAG_FETCH) => {
                 Self::Wsd(FromWsd::decode(tag, &mut reader, frame.len())?)
             }
+            TAG_PUBLICATION => {
+                let interface = interface(&mut reader)?;
+                let publication = reader.u32()?;
+                let claim = reader.u64()?;
+                let kind = reader.u8()?;
+                let label_len = usize::from(reader.u8()?);
+                let label = reader.take(label_len)?;
+                let reported = match kind {
+                    REPORTED_LIVE if (1..=LABEL_MAX).contains(&label.len()) => {
+                        Reported::Live { label }
+                    }
+                    REPORTED_CONFLICTED if label.is_empty() => Reported::Conflicted,
+                    _ => return Err(WireError::Malformed),
+                };
+                Self::Publication {
+                    interface,
+                    publication,
+                    claim,
+                    reported,
+                }
+            }
+            TAG_HOST_CONFLICTED => Self::HostConflicted {
+                interface: interface(&mut reader)?,
+                claim: reader.u64()?,
+            },
+            TAG_HOST_NAMED => {
+                let interface = interface(&mut reader)?;
+                let claim = reader.u64()?;
+                let label_len = usize::from(reader.u8()?);
+                if !(1..=LABEL_MAX).contains(&label_len) {
+                    return Err(WireError::Malformed);
+                }
+                Self::HostNamed {
+                    interface,
+                    claim,
+                    label: reader.take(label_len)?,
+                }
+            }
+            TAG_RETIRED => Self::Retired,
             _ => return Err(WireError::Malformed),
         };
         if !reader.is_exhausted() {

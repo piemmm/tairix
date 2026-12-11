@@ -1,0 +1,79 @@
+[package]
+name = "tairix-smbd"
+description = "TAIRiX SMB 3 file server (`plans/SHARING.md`): a sharded front holding the listeners and every authority, a capability-empty sandboxed protocol worker per connection running the `tairix-smb` server engine, a file worker per session running as its account with no capability, and an opener per tree connect delegating the share's folder."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# The `Run` binary's freestanding userland runtime (`tairix-rt`) is an
+# optional, on-by-default build feature, so host tooling builds only the
+# library and the host test build never pulls the runtime's `_start`,
+# allocator or panic handler.
+[features]
+default = ["program"]
+program = [
+    "dep:tairix-rt",
+    "tairix-discovery/program",
+    "tairix-procinfo/program",
+    "tairix-sandbox/program",
+]
+
+# The package is both the `tairix-smbd` library (every role's logic,
+# host-testable over injected seams) and the `Run` entry-point binary
+# installed at `/System/Services/smbd.app/Run`, which serves as the front or,
+# re-entered by it, as a connection's protocol worker, a session's file worker
+# or a tree connect's opener.
+[[bin]]
+name = "tairix-smbd-run"
+path = "src/run.rs"
+
+[dependencies]
+# The ABI types the roles exchange with the kernel and the stack.
+tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
+# The SMB 3 server engine, its driver wire, and the stream table.
+tairix-smb = { path = "../../../lib/smb", version = "=0.0.0" }
+# The duplex session each protocol worker runs under, and its framing.
+tairix-sandbox = { path = "../../../lib/sandbox", version = "=0.0.0" }
+# The structured audit records the front writes.
+tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
+# The shares document and who reaches each share.
+tairix-shareconfig = { path = "../../../lib/shareconfig", version = "=0.0.0" }
+# The shares document's reader and follower, the mount list and the CPU count.
+tairix-procinfo = { path = "../../../lib/procinfo", version = "=0.0.0" }
+# The cooldown a source of failed sign-ins earns, as an account's does.
+tairix-users = { path = "../../../lib/users", version = "=0.0.0" }
+# The comparison a name is matched ignoring case by, as a share's name is.
+tairix-unicode = { path = "../../../lib/unicode", version = "=0.0.0" }
+# The maps a front keeps its connections, sessions and opens in.
+tairix-collections = { path = "../../../lib/collections", version = "=0.0.0" }
+tairix-hash = { path = "../../../lib/hash", version = "=0.0.0" }
+# The capability set each child narrows itself to.
+tairix-caps = { path = "../../../lib/caps", version = "=0.0.0" }
+# The unpredictable generator a protocol worker draws from, keyed by the front.
+tairix-rng = { path = "../../../lib/rng", version = "=0.0.0" }
+# The digest a stable server GUID is drawn from.
+tairix-crypto = { path = "../../../lib/crypto", version = "=0.0.0" }
+# The discovery session the server is announced on the link through.
+tairix-discovery = { path = "../../../lib/discovery", version = "=0.0.0" }
+# Fixed-capacity labels: a host label never needs the heap.
+tairix-inline = { path = "../../../lib/inline", version = "=0.0.0" }
+# Wiping a session key and a sign-in's challenge once they are spent.
+zeroize = { version = "1.8.1", default-features = false }
+
+[target.'cfg(target_os = "none")'.dependencies]
+tairix-rt = { path = "../../../lib/rt", version = "=0.0.0", optional = true }
+
+[dev-dependencies]
+# The engine's in-memory test system the roles are driven against.
+tairix-smb = { path = "../../../lib/smb", version = "=0.0.0", features = ["test-support"] }
+# The fuzz harness draws its inputs through the shared seed/budget seam.
+tairix-fuzzseed = { path = "../../../tests/fuzzseed", version = "=0.0.0" }
+
+[build-dependencies]
+tairix-buildcfg = { path = "../../../lib/buildcfg", version = "=0.0.0", features = ["std"] }

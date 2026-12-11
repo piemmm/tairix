@@ -30,8 +30,8 @@ celui que nomme un fichier d'identifiants `-A`, sinon le vôtre. Un mot de
 passe est demandé au terminal pour chaque hôte tour à tour, par une invite
 qui le nomme, sans rien afficher pendant la saisie, sauf si le fichier
 d'identifiants contient le mot de passe de ce compte ; un mot de passe
-n'est jamais donné sur la ligne de commande, ni lu ailleurs que sur un
-terminal.
+n'est jamais donné sur la ligne de commande, et celui qui est saisi
+n'est lu que sur un terminal.
 
 Chaque session est chiffrée, en SMB 3.0 ou plus récent : un serveur qui
 offre moins, ou seulement un accès invité, n'est pas listé, et `smbtree`

@@ -252,9 +252,11 @@ impl Machine<'_, '_> {
     }
 
     /// Execution moved past the end of the structure `seek` names, along the
-    /// lines after the current one, nested structures passed whole.
+    /// lines after the current one, nested structures passed whole: one the
+    /// rest of the current line opens among them, as `WHEN 1:CASE a OF` or
+    /// `ELSE IF b THEN` does.
     fn seek(&mut self, seek: Seek) -> Step {
-        let mut depth = 0_u32;
+        let mut depth = u32::from(self.line_opens(seek)?);
         self.skip_line()?;
         loop {
             let line = self.ptr;
@@ -298,8 +300,8 @@ impl Machine<'_, '_> {
         }
     }
 
-    /// Whether the line at the pointer opens a structure of `seek`'s kind
-    /// that its own end closes: a block `IF`, a `WHILE`, a `CASE`.
+    /// Whether the line from the pointer on opens a structure of `seek`'s
+    /// kind that its own end closes: a block `IF`, or a `CASE`.
     fn line_opens(&mut self, seek: Seek) -> Step<bool> {
         let start = self.ptr;
         let mut opens = false;

@@ -21,7 +21,8 @@ use super::{line_label, names_raspberry_pi, status_rows, temperature_text, Cooli
 use crate::registry::{strip_rows, Board, Category, Pane, StripRow};
 use crate::shell::{Shell, ShellOutcome};
 use crate::test_support::{
-    captions, click, damage, platform, raspberry_pi, rows, task_words, theme, value_of, WIDE,
+    captions, click, damage, platform, raspberry_pi, rows, task_words, theme, value_of, writes,
+    WIDE,
 };
 use tairix_controls::DisclosureSet;
 
@@ -62,7 +63,7 @@ fn pi_pane(config: SystemConfig) -> Shell {
 }
 
 fn pending(shell: &Shell) -> Vec<(String, String)> {
-    shell.form_for_test().expect("a composed pane").pending()
+    writes(shell.form_for_test().expect("a composed pane"))
 }
 
 #[test]
@@ -173,7 +174,15 @@ fn the_fan_is_staged_and_applied_through_one_configure_run() {
     };
     assert_eq!(
         task_words(&task),
-        ["cooling.fan.mode", "auto", "cooling.fan.line", "18"]
+        [
+            "--expect=cooling.fan.mode=off",
+            "--expect=cooling.fan.line=none",
+            "--",
+            "cooling.fan.mode",
+            "auto",
+            "cooling.fan.line",
+            "18"
+        ]
     );
 }
 

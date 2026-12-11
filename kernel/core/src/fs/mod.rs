@@ -86,7 +86,8 @@ pub use path::{spell, Path, MAX_COMPONENT_LEN, MAX_PATH_COMPONENTS};
 pub use perm::{Access, AclEntry, AclWho, CreateMode, Credentials, Judged, Metadata, Mode};
 pub use retained::{JournaledBlock, ReplaySnapshot, RetainedWrites};
 pub use service::{
-    FilesystemService, LookedUp, NullFilesystemService, Opened, ReaddirEntry, NULL_FILESYSTEM,
+    FilesystemService, LookedUp, NameGate, NullFilesystemService, Opened, ReaddirEntry,
+    NULL_FILESYSTEM,
 };
 pub use vfs::Vfs;
 pub use volsvc::{
@@ -315,6 +316,10 @@ pub enum VfsError {
     /// An instant the volume cannot keep, set without asking for the nearest
     /// it can.
     TimestampOutOfRange,
+    /// A lease another process holds on the node leaves no room for the
+    /// change: a break of it is pending, which the caller waits out and asks
+    /// again (`plans/LEASES.md`).
+    Leased,
 }
 
 impl VfsError {
@@ -364,6 +369,7 @@ impl VfsError {
             Self::Interrupted => Errno::Interrupted,
             Self::Busy => Errno::Busy,
             Self::TimestampOutOfRange => Errno::TimestampOutOfRange,
+            Self::Leased => Errno::WouldBlock,
         }
     }
 }
@@ -396,6 +402,7 @@ impl fmt::Display for VfsError {
             Self::Interrupted => "caller terminated before the volume answered",
             Self::Busy => "a bind stands on the directory",
             Self::TimestampOutOfRange => "a time the volume cannot keep",
+            Self::Leased => "a lease in the way is being broken",
         };
         f.write_str(message)
     }

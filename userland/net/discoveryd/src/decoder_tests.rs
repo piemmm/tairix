@@ -3,16 +3,18 @@
 
 use super::Decoder;
 use crate::wire::{
-    Budgets, Edge, Form, FromDecoder, FromWsd, ToDecoder, ToWsd, CACHE_KEY_LEN, GROUP_BURST,
-    GROUP_RATE, GROUP_RESERVE, MAX_TO_DECODER, RNG_KEY_LEN, WSD_BURST, WSD_RATE,
+    Budgets, Edge, Form, FromDecoder, FromWsd, HostAddresses, Reported, ToDecoder, ToWsd,
+    CACHE_KEY_LEN, GROUP_BURST, GROUP_RATE, GROUP_RESERVE, MAX_TO_DECODER, RNG_KEY_LEN, WSD_BURST,
+    WSD_RATE,
 };
 use crate::wsd_fixtures;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use tairix_abi::discovery_ipc::{Answer, Change, Entry};
+use tairix_abi::discovery_ipc::{Answer, Change, Entry, ServiceTypeField, Transport};
 use tairix_abi::net_ipc::IF_NAME_LEN;
 use tairix_net::dns::{Name, RecordType};
-use tairix_net::mdns::{Destination, MessageWriter, RData, Record, Section, Service};
+use tairix_net::mdns::{Destination, MessageWriter, RData, Record, Section, Service, MAX_RENAMES};
 use tairix_net::rate::BucketLevel;
 use tairix_net::{IpAddr, Ipv4Addr};
 use tairix_sandbox::proto::ProtoError;
@@ -46,6 +48,11 @@ enum Said {
     Stopped(u32),
     WsdTransmit([u8; IF_NAME_LEN]),
     Fetch([u8; IF_NAME_LEN], u32, IpAddr, u16, Vec<u8>),
+    Live([u8; IF_NAME_LEN], u32, u64, Vec<u8>),
+    Conflicted([u8; IF_NAME_LEN], u32, u64),
+    HostConflicted([u8; IF_NAME_LEN], u64),
+    HostNamed([u8; IF_NAME_LEN], u64, Vec<u8>),
+    Retired,
 }
 
 fn label_of(entry: &Entry<'_>) -> Vec<u8> {
@@ -109,6 +116,26 @@ impl Collected {
                         request.port,
                         request.path.as_bytes().to_vec(),
                     ),
+                    FromDecoder::Publication {
+                        interface,
+                        publication,
+                        claim,
+                        reported,
+                    } => match reported {
+                        Reported::Live { label } => {
+                            Said::Live(interface, publication, claim, label.to_vec())
+                        }
+                        Reported::Conflicted => Said::Conflicted(interface, publication, claim),
+                    },
+                    FromDecoder::HostConflicted { interface, claim } => {
+                        Said::HostConflicted(interface, claim)
+                    }
+                    FromDecoder::HostNamed {
+                        interface,
+                        claim,
+                        label,
+                    } => Said::HostNamed(interface, claim, label.to_vec()),
+                    FromDecoder::Retired => Said::Retired,
                 },
             )
             .collect()
@@ -905,4 +932,285 @@ fn a_probe_the_ws_discovery_budget_cannot_pay_for_waits_due_until_it_can() {
         &mut out,
     );
     assert!(out.take().contains(&Said::WsdTransmit(iface(b"eth0"))));
+}
+
+/// The host frame claimed under 1 naming `label` at 192.168.1.`last`.
+fn host(now: u64, interface: &[u8], label: &[u8], last: u8) -> Vec<u8> {
+    host_claimed(now, interface, 1, label, last)
+}
+
+fn host_claimed(now: u64, interface: &[u8], claim: u64, label: &[u8], last: u8) -> Vec<u8> {
+    let mut addresses = HostAddresses::default();
+    if !label.is_empty() {
+        assert!(addresses.push(IpAddr::V4(Ipv4Addr::new(192, 168, 1, last))));
+    }
+    frame(&ToDecoder::Host {
+        now,
+        interface: iface(interface),
+        claim,
+        label,
+        addresses,
+    })
+}
+
+/// The publish frame publication `publication` is asked for under.
+fn claim_of(publication: u32) -> u64 {
+    100 + u64::from(publication)
+}
+
+fn publish(now: u64, interface: &[u8], publication: u32, label: &[u8]) -> Vec<u8> {
+    frame(&ToDecoder::Publish {
+        now,
+        interface: iface(interface),
+        publication,
+        claim: claim_of(publication),
+        port: 631,
+        service: ServiceTypeField {
+            name: b"ipp",
+            transport: Transport::Tcp,
+        },
+        instance: label,
+        txt: b"",
+    })
+}
+
+/// Tick `decoder` every quarter second from `from` for `steps`, returning
+/// what it said.
+fn ticked(decoder: &mut Decoder, from: u64, steps: u64) -> Vec<Said> {
+    let mut out = Collected::default();
+    for step in 0..steps {
+        let tick = frame(&ToDecoder::Tick {
+            now: from + step * 250 * MS,
+        });
+        assert_eq!(handled(decoder, &tick, &mut out), SessionStep::Continue);
+    }
+    out.take()
+}
+
+#[test]
+fn a_publication_is_reported_live_once_its_name_is_claimed() {
+    let (mut decoder, mut out) = linked();
+    for request in [
+        host(0, b"eth0", b"desk", 2),
+        publish(0, b"eth0", 7, b"Hall"),
+    ] {
+        assert_eq!(
+            handled(&mut decoder, &request, &mut out),
+            SessionStep::Continue
+        );
+    }
+    let said = ticked(&mut decoder, 0, 12);
+    let live: Vec<&Said> = said
+        .iter()
+        .filter(|s| matches!(s, Said::Live(..)))
+        .collect();
+    assert_eq!(
+        live,
+        [&Said::Live(
+            iface(b"eth0"),
+            7,
+            claim_of(7),
+            b"Hall".to_vec()
+        )]
+    );
+    assert!(
+        said.iter()
+            .any(|s| *s == Said::Transmit(iface(b"eth0"), Destination::Group)),
+        "probed and announced to the group"
+    );
+}
+
+#[test]
+fn an_announcement_naming_no_link_or_no_host_record_ends_the_session() {
+    let mut out = Collected::default();
+    assert_eq!(
+        handled(&mut configured(), &host(0, b"eth0", b"desk", 2), &mut out),
+        SessionStep::Finished,
+        "a host record on a link it was never told of"
+    );
+    let (mut decoder, mut out) = linked();
+    assert_eq!(
+        handled(&mut decoder, &publish(0, b"eth0", 1, b"Hall"), &mut out),
+        SessionStep::Finished,
+        "an instance with no host record to name"
+    );
+    let (mut decoder, mut out) = linked();
+    assert_eq!(
+        handled(&mut decoder, &host(0, b"eth0", b"-desk", 2), &mut out),
+        SessionStep::Finished,
+        "a label that is no host label"
+    );
+    let (mut decoder, mut out) = linked();
+    for request in [
+        host(0, b"eth0", b"desk", 2),
+        publish(0, b"eth0", 1, b"Hall"),
+    ] {
+        assert_eq!(
+            handled(&mut decoder, &request, &mut out),
+            SessionStep::Continue
+        );
+    }
+    assert_eq!(
+        handled(&mut decoder, &publish(0, b"eth0", 1, b"Annex"), &mut out),
+        SessionStep::Finished,
+        "one publication announced twice"
+    );
+}
+
+#[test]
+fn a_host_frame_is_answered_with_the_name_its_record_stands_under() {
+    let (mut decoder, mut out) = linked();
+    assert_eq!(
+        handled(
+            &mut decoder,
+            &host_claimed(0, b"eth0", 4, b"desk", 2),
+            &mut out
+        ),
+        SessionStep::Continue
+    );
+    assert!(out
+        .take()
+        .contains(&Said::HostNamed(iface(b"eth0"), 4, b"desk".to_vec())));
+    assert_eq!(
+        handled(&mut decoder, &host_claimed(0, b"eth0", 5, b"", 0), &mut out),
+        SessionStep::Continue
+    );
+    assert!(
+        !out.take().iter().any(|s| matches!(s, Said::HostNamed(..))),
+        "a record withdrawn is named by nothing"
+    );
+}
+
+/// A peer that takes every name the host record moves to has it given up;
+/// a publication the front asked for before it heard is made nowhere, and
+/// the session lives.
+#[test]
+fn a_publication_asked_for_on_a_record_given_up_ends_no_session() {
+    let (mut decoder, mut out) = linked();
+    assert_eq!(
+        handled(
+            &mut decoder,
+            &host_claimed(0, b"eth0", 3, b"desk", 2),
+            &mut out
+        ),
+        SessionStep::Continue
+    );
+    let mut now = 0;
+    let mut said = Vec::new();
+    for rename in 0..=u64::from(MAX_RENAMES) {
+        let name = if rename == 0 {
+            String::from("desk.local")
+        } else {
+            alloc::format!("desk-{}.local", rename + 1)
+        };
+        for _ in 0..2 {
+            now += 10 * MS;
+            let rival = datagram(now, b"eth0", &announcement(&name, 99, 120));
+            assert_eq!(
+                handled(&mut decoder, &rival, &mut out),
+                SessionStep::Continue
+            );
+        }
+        said.extend(out.take());
+        said.extend(ticked(&mut decoder, now, 12));
+        now += 3 * SEC;
+    }
+    assert!(said.contains(&Said::HostConflicted(iface(b"eth0"), 3)));
+    assert_eq!(
+        handled(&mut decoder, &publish(now, b"eth0", 1, b"Hall"), &mut out),
+        SessionStep::Continue
+    );
+    assert!(ticked(&mut decoder, now, 12)
+        .iter()
+        .all(|s| !matches!(s, Said::Live(..))));
+    assert_eq!(
+        handled(
+            &mut decoder,
+            &host_claimed(now, b"eth0", 9, b"desk", 2),
+            &mut out
+        ),
+        SessionStep::Continue,
+        "the next host frame claims afresh"
+    );
+}
+
+#[test]
+fn a_withdrawal_for_a_link_gone_down_or_a_publication_gone_is_nothing() {
+    let (mut decoder, mut out) = linked();
+    for request in [
+        frame(&ToDecoder::Withdraw {
+            now: 0,
+            interface: iface(b"wlan0"),
+            publication: 3,
+        }),
+        frame(&ToDecoder::Withdraw {
+            now: 0,
+            interface: iface(b"eth0"),
+            publication: 3,
+        }),
+    ] {
+        assert_eq!(
+            handled(&mut decoder, &request, &mut out),
+            SessionStep::Continue
+        );
+    }
+}
+
+#[test]
+fn a_retirement_is_said_to_be_over_once_every_goodbye_has_gone() {
+    let (mut decoder, mut out) = linked();
+    for request in [
+        host(0, b"eth0", b"desk", 2),
+        publish(0, b"eth0", 1, b"Hall"),
+    ] {
+        assert_eq!(
+            handled(&mut decoder, &request, &mut out),
+            SessionStep::Continue
+        );
+    }
+    ticked(&mut decoder, 0, 12);
+    let retire = frame(&ToDecoder::Retire { now: 3 * SEC });
+    assert_eq!(
+        handled(&mut decoder, &retire, &mut out),
+        SessionStep::Continue
+    );
+    let mut said = out.take();
+    said.extend(ticked(&mut decoder, 3 * SEC, 12));
+    let retired = said.iter().filter(|s| **s == Said::Retired).count();
+    assert_eq!(retired, 1, "said once");
+    let at = said.iter().position(|s| *s == Said::Retired).unwrap();
+    assert!(
+        said[..at]
+            .iter()
+            .any(|s| matches!(s, Said::Transmit(_, Destination::Group))),
+        "after the goodbyes"
+    );
+    assert!(ticked(&mut decoder, 6 * SEC, 4)
+        .iter()
+        .all(|s| *s != Said::Retired));
+}
+
+#[test]
+fn a_link_down_takes_what_it_announced_and_a_new_edge_up_starts_afresh() {
+    let (mut decoder, mut out) = linked();
+    for request in [
+        host(0, b"eth0", b"desk", 2),
+        publish(0, b"eth0", 1, b"Hall"),
+    ] {
+        assert_eq!(
+            handled(&mut decoder, &request, &mut out),
+            SessionStep::Continue
+        );
+    }
+    for request in [link(SEC, b"eth0", false), link(SEC, b"eth0", true)] {
+        assert_eq!(
+            handled(&mut decoder, &request, &mut out),
+            SessionStep::Continue
+        );
+    }
+    assert_eq!(
+        handled(&mut decoder, &publish(SEC, b"eth0", 2, b"Annex"), &mut out),
+        SessionStep::Finished,
+        "the host record went with the link"
+    );
 }

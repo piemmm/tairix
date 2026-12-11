@@ -54,20 +54,25 @@ that follows.
 Every connection is held to the machine's SMB floor, `smb.dialect.floor` in
 `system.conf` (3.0, 3.0.2 or 3.1.1; 3.0 by default), above whatever floor
 its calls asked: a server speaking nothing as new is refused
-`Unsupported(Dialect)`. The floor is read through the ungated `SYSTEM_CONFIG`
-query off the loop, within two seconds, at start and again whenever the
+`Unsupported(Dialect)`. The floor is read from the kernel itself
+(`system_config_read`, so no service stands between the operator's floor and
+the connections) on a worker off the loop, at start and again whenever the
 settings service's `Configuration` notice says the configuration moved
 (`tairix_procinfo::ConfigFollower`), so a change binds every connection made
-after it — one made again after a drop included — while one already made keeps
-the dialect it settled on until it drops. A connection made while a read is in
+after it — one made again after a drop included. A raise binds the connections
+already made too: each settled, or negotiating, below it is dropped and made
+again under it, its calls asked again on the new connection, and one nothing
+rests on simply ends. A server that cannot meet the raised floor is refused on
+the attempt, so its mounts wait out their grace window and are then
+unreachable — failing closed, never served below the floor — until it can or
+the floor comes down. A connection made while a read is in
 flight waits for its answer, and a call chooses a connection to share as if
 the floor were the strictest until then: one made under a raised floor never
 rides a connection made under a lower one. Until a served store has stated a
 floor — before the root is unlocked, or while the configuration cannot be read
 or understood — every connection is held to the strictest, 3.1.1; a store that
-goes away later leaves the floor it stated in force. A read that could not
-reach the information service is asked again on a widening schedule until it
-is answered, and with
+goes away later leaves the floor it stated in force. A store that could not
+be read is read again on a widening schedule until it answers, and with
 no notice to watch, the floor is read for every connection. One answer
 releases the connections waiting on it eight at a time, so the loop is never
 held from its calls.
@@ -307,7 +312,7 @@ Each bound fails closed with a typed refusal.
 | 35000 | serving |
 | 35001 | cannot serve, and why |
 | 35002 | a share was mounted |
-| 35003 | a mount was withdrawn: unmounted, its session ended, or its connection ended |
+| 35003 | a mount was withdrawn: unmounted; its session or asker ended; abandoned or detached; its share refused, or no longer a disk share, on a reconnect; or its connection lost |
 | 35004 | a request was refused, and why |
 | 35005 | a host is not the one a remembered sign-in is for |
 | 35006 | a server refused the credentials |
@@ -321,7 +326,9 @@ Each bound fails closed with a typed refusal.
 | 35014 | a dropped connection was made again |
 | 35015 | a dropped connection was not made again within its grace window |
 | 35016 | the configuration's notice cannot be watched, so the SMB floor is read for every connection |
-| 35017 | the machine configuration could not be read or understood, so the connection being made is held to the strictest floor |
+| 35017 | the machine configuration could not be read or understood: connections are held to the floor last read, or the strictest before one was |
+| 35018 | the configuration is read on the service's own thread, the kernel having refused its reader a thread or a wake |
+| 35019 | a connection below a raised SMB floor was dropped to be made again under it: the host, its dialect and the floor |
 
 A record names what it concerns — the principal, the host, the address it was
 reached at, the share, the offer — and never a credential or an account name.

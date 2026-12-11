@@ -84,17 +84,38 @@ Dateimanagers und des Befehls `mount` —, und ein Datenträger, dessen Format
 keine feste Kapazität kennt, sagt das, statt einen Balken zu zeigen. `df` meldet
 dieselben Zahlen in einer Shell.
 
-**Sharing** listet die verbundenen Netzwerkfreigaben auf, die Sie sehen
-können, in der Reihenfolge, in der Sie sie nachschlagen würden — den Namen
-jeder Freigabe, den Rechner, auf dem sie liegt, wo sie gezeigt wird, ob sie
-nur lesbar ist oder *shared by an administrator*,
-und ob ihr Server *connected*, *reconnecting*, *unreachable* oder *degraded*
-ist — und legt die älteste SMB-Version fest, mit der eine Freigabe erreicht
-werden darf; die Änderung wartet auf *Apply*, das nach einem Konto fragt, das
-sie ändern darf. Jede Verbindung ist verschlüsselt, gleich welche Version
-gewählt ist. Verbinden Sie eine Freigabe mit `mount` und
-trennen Sie sie mit `unmount`; dieser Rechner selbst bietet anderen
-Rechnern noch nichts an.
+**Sharing** hat drei Bereiche. *Sharing* listet die Dienste auf, die dieser
+Rechner anderen Rechnern anbietet, jeden mit einem Kästchen, das ihn dauerhaft
+ein- oder ausschaltet, und einem Wort dazu, wie es um ihn steht; das Ein- oder
+Ausschalten eines Dienstes fragt nach einem Konto, das dies darf. *Options…*
+neben einem Dienst öffnet dessen eigenen Bereich.
+
+*File Sharing* listet die Ordner auf, die dieser Rechner freigibt. Für jeden
+davon wählen Sie, wie weit jedes Konto und jede Gruppe sowie alle anderen auf
+ihn zugreifen dürfen — *Read & Write*, *Read Only* oder *No Access* —, und
+niemand gelangt weiter, als die eigenen Berechtigungen des Ordners zulassen.
+*Add folder…* gibt einen weiteren Ordner innerhalb von /Users oder /Storage
+frei, und *Remove share* hebt die Freigabe eines Ordners auf. *SMB SIGN-IN* legt
+fest, welche Konten sich von einem anderen Rechner aus bei diesen Freigaben
+anmelden dürfen: *Show Accounts…* liest sie ein, und ein Konto, das Sie
+einschalten, kann sich anmelden, sobald es sich das nächste Mal hier anmeldet,
+oder sofort, wenn Sie sein Passwort eingeben. Die Anmeldung lässt sich nur für
+ein aktives Konto auf einem verschlüsselten Systemdatenträger einschalten.
+Änderungen warten auf *Apply*, das nach einem Konto fragt, das sie vornehmen
+darf; es ändert jeweils entweder die Freigaben oder die Anmeldung eines einzigen
+Kontos. Der Bereich zeigt die Adresse, unter der andere Rechner diesen
+erreichen.
+
+*Network Shares* listet die verbundenen Netzwerkfreigaben auf, die Sie sehen
+können, in der Reihenfolge, in der Sie sie nachschlagen würden — den Namen jeder
+Freigabe, den Rechner, auf dem sie liegt, wo sie gezeigt wird, ob sie nur lesbar
+ist oder *shared by an administrator*, und ob ihr Server *connected*,
+*reconnecting*, *unreachable* oder *degraded* ist, oder die Freigabe
+*unavailable (lost)* ist und erneut verbunden werden muss — und legt die älteste
+SMB-Version fest, mit der eine Freigabe erreicht werden darf; die Änderung
+wartet auf *Apply*, das nach einem Konto fragt, das sie ändern darf. Jede
+Verbindung ist verschlüsselt, gleich welche Version gewählt ist. Verbinden Sie
+eine Freigabe mit `mount` und trennen Sie sie mit `unmount`.
 
 **Files** legt fest, wie der Dateimanager arbeitet: wo sich ein neues Fenster
 öffnet und wie es anzeigt und ordnet, was es auflistet, ob es die Orte-Leiste

@@ -31,8 +31,8 @@ Konto ist das von `-U` genannte, sonst das einer Anmeldedatei `-A`, sonst
 Ihr eigenes. Ein Passwort wird am Terminal für jeden Rechner der Reihe nach
 abgefragt, mit einer Eingabeaufforderung, die ihn nennt, ohne dass beim
 Tippen etwas angezeigt wird, außer die Anmeldedatei enthält das Passwort
-für dieses Konto; ein Passwort wird nie auf der Befehlszeile angegeben und
-nur von einem Terminal gelesen.
+für dieses Konto; ein Passwort wird nie auf der Befehlszeile angegeben,
+und ein eingetipptes wird nur von einem Terminal gelesen.
 
 Jede Sitzung ist verschlüsselt, mit SMB 3.0 oder neuer: ein Server, der
 weniger oder nur Gastzugang anbietet, wird nicht aufgelistet, und

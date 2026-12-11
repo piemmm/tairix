@@ -39,9 +39,9 @@ use crate::Errno;
 
 /// Well-known kernel-owned call-endpoint id of the RTC service.
 ///
-/// The bytes spell `"RTC\0"`. Reserved to the system account
-/// ([`crate::ipc::reserved_owner`]), so no other process can claim it ahead of
-/// the driver and hand the clock authority a forged reading. A driver binds it
+/// The bytes spell `"RTC\0"`. Reserved to the drivers of the store's `rtc`
+/// class ([`crate::ipc::reserved_owner`]), so no other process can claim it
+/// ahead of the driver and hand the clock authority a forged reading. A driver binds it
 /// restricted-sender under
 /// [`CapabilityId::TIME_SET`](crate::CapabilityId::TIME_SET): the only
 /// principal with a reason to read or write the board's clock chip is the one

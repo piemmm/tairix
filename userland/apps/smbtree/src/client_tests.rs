@@ -664,6 +664,30 @@ fn each_host_is_asked_its_own_password_and_a_host_that_fails_is_said_alone() {
     assert_eq!(service.asked, [asked("gone", false), asked("nas", false)]);
 }
 
+/// A refusal true of every host — no share service, or no network for this
+/// program — is said once, and no other host is asked a password for.
+///
+/// Regression: each host went on to be asked its password, only to be refused
+/// the same way.
+#[test]
+fn a_refusal_true_of_every_host_ends_the_listing() {
+    for refusal in [ShareError::Unavailable, ShareError::NotPermitted] {
+        let mut service = Service::answering(vec![Err(refusal)]);
+        let terminal = Terminal::typing();
+        let (outcome, out, err) = ran(
+            &["gone", "nas"],
+            &mut Session::default(),
+            &mut service,
+            &terminal,
+        );
+        assert_eq!(outcome, Ok(1));
+        assert_eq!(out.text(), "");
+        assert_eq!(err, alloc::format!("smbtree: {refusal}.\n"));
+        assert_eq!(*terminal.prompts.borrow(), ["Password for ada on gone: "]);
+        assert_eq!(service.asked, [asked("gone", false)]);
+    }
+}
+
 #[test]
 fn a_credentials_file_signs_in_without_a_prompt() {
     let mut service = Service::answering(vec![Ok(Listing::default())]);

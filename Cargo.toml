@@ -170,6 +170,7 @@ members = [
     "lib/xml",
     "lib/sync",
     "lib/syntax",
+    "lib/shareconfig",
     "lib/sysconfig",
     "lib/termcap",
     "lib/terrain",
@@ -410,6 +411,7 @@ members = [
     "userland/gui/screensavers/systemmonitor",
     "userland/net/netstack",
     "userland/net/discoveryd",
+    "userland/net/smbd",
     "userland/net/smbfs",
 
     # Userland — games. A leaf subtree: its crates compose each other and
@@ -679,6 +681,7 @@ members = [
     "tests/integration/rtc_mc146818_qemu_x86_64",
     "tests/integration/enrol_qemu_aarch64",
     "tests/integration/servicectl_qemu_aarch64",
+    "tests/integration/smbd_qemu_aarch64",
     "tests/integration/arxfs_image",
     "tests/integration/client_frame_qemu_aarch64",
     "tests/integration/client_frame_qemu_riscv64",

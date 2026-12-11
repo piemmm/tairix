@@ -4,7 +4,7 @@ configure — darllen a gosod gosodiadau'r peiriant
 
 ## SYNOPSIS
 
-`configure [<key> [<value> [<key> <value>]...]]`
+`configure [<key> [<value> [<key> <value>]...] [--expect <key>=<value>]...]`
 
 ## DESCRIPTION
 
@@ -37,6 +37,11 @@ allan i set allwedd, gan nodi'r dewisiadau dilys a heb newid dim.
   uniongyrchol ar ôl dilysu, gan ddisgyn yn ôl i'r mewngofnodi testun ar
   beiriant na all redeg un; mae `text` yn cychwyn cragen y cyfrif — dim
   ond o fewngofnodi graffigol y mae'r bwrdd gwaith yn rhedeg.
+- `os.hostname` — enw gwesteiwr, fel `desk` neu `desk.example.org`:
+  enw'r cyfrifiadur hwn, `tairix` yn ddiofyn. Mae rhwydweithiau sydd
+  wedi'u gosod i gyhoeddi yn cyhoeddi'r cyfrifiadur wrth label cyntaf
+  yr enw, ac mae ei weinydd ffeiliau'n ymateb i'r label hwnnw; mae'r
+  ddau'n dilyn newid ar unwaith.
 - `cache.all` — `on` neu `off`: y prif switsh storio dros dro. Mae
   `on` (y rhagosodiad) yn gadael i bob dosbarth storfa isod ddilyn ei
   osodiad ei hun; mae `off` yn nenfwd sy'n analluogi pob storfa gof
@@ -199,8 +204,44 @@ roddwyd i'r pentwr ddiwethaf, am nad oes gan y pentwr neges sy'n dirwyn
 un i ben. Ni ellir byth rhwymo rhyngwyneb a gadwyd heb `match.mac` na
 `match.node` wrth ddyfais, felly caiff ei gadw a nodir y gwrthodiad.
 
+Darllenir allwedd nad yw yn y naill restr na'r llall yn erbyn trydedd
+gofrestr: y ffolderi y mae'r cyfrifiadur hwn yn eu rhannu dros y rhwydwaith,
+a gedwir yn `/System/Settings/Sharing/shares.conf`. Caiff ei hallweddi
+eu sillafu `share.<id>.<setting>`, lle mai `<id>` yw enw byr a ddewiswch
+ar gyfer y gyfran — hyd at 16 o lythrennau bach, digidau a `-` — ac mai
+`<setting>` yw un o'r canlynol:
+
+- `name` — yr enw y mae cyfrifiaduron eraill yn ei ddefnyddio i gyrraedd
+  y gyfran: hyd at 80 nod, heb yr un o `\ / : * ? " < > |`, heb orffen â
+  `$`, ac yn wahanol i enw pob cyfran arall heb wahaniaethu rhwng
+  priflythrennau a llythrennau bach.
+- `path` — y ffolder a rennir, dan `/Users` neu `/Storage`.
+- `user.<uid>` — `rw`, `ro` neu `none`: pa mor bell y mae'r cyfrif â'r
+  dynodwr defnyddiwr hwnnw yn cyrraedd y gyfran.
+- `group.<gid>` — yr un peth ar gyfer aelodau'r grŵp hwnnw.
+- `others` — yr un peth ar gyfer pob cyfrif arall.
+
+Mae cofnod y cyfrif ei hun yn penderfynu pa mor bell y mae'n cyrraedd
+cyfran; hebddo, y cofnod mwyaf hael ymhlith grwpiau'r cyfrif; heb y
+rheini, `others`; a heb hwnnw, nid oes ganddo fynediad. Ni all cyfran ond
+cyfyngu ar yr hyn y caiff cyfrif ei wneud: mae ffeil na chaiff y cyfrif
+ei newid yn aros heb ei newid mewn cyfran y caiff ysgrifennu iddi.
+
+Caiff unrhyw un ddarllen y cyfrannau; mae angen gweinyddwr i'w newid. Fel
+gosodiadau'r rhwydwaith, nid oes ganddynt werthoedd diofyn, felly mae
+gwerth gwag yn tynnu gosodiad, ac nid yw cyfran y tynnir pob un o'i
+gosodiadau yn cael ei rhannu mwyach. Mae angen enw a ffolder ar bob
+cyfran: gwrthodir newid a fyddai'n gadael cyfran heb enw neu heb ffolder
+ac ni chedwir dim.
+
 ## OPTIONS
 
+- `--expect <key>=<value>` — newid `<key>` dim ond tra bo'n dal
+  `<value>` o hyd. Os symudodd newid arall hi ers hynny, ni newidir dim
+  o gwbl, ac mae `configure` yn dweud pa osodiadau a symudodd a beth y
+  maent yn ei ddal nawr. Rhowch un ar gyfer pob allwedd y penderfynwyd
+  ar y newid ar sail ei gwerth cyfredol; rhaid i'r allwedd fod yn un y
+  mae'r llinell orchymyn yn ei gosod.
 - `-h, -?` — dangos cymorth byr y gorchymyn hwn.
 
 ## EXAMPLES
@@ -226,6 +267,12 @@ un i ben. Ni ellir byth rhwymo rhyngwyneb a gadwyd heb `match.mac` na
   — symud `wan` o gyfeirio sefydlog i DHCP.
 - `configure wan.dns.servers 9.9.9.9,2001:db8::53` — gosod y gweinyddion
   DNS ailadroddol i'w defnyddio ar `wan`.
+- `configure --expect smb.dialect.floor=3.0 smb.dialect.floor 3.1.1` —
+  codi isafswm SMB, oni bai i rywun arall ei newid yn gyntaf.
+- `configure share.photos.name 'Family Photos' share.photos.path /Users/ada/Pictures share.photos.others ro`
+  — rhannu ffolder y caiff pob cyfrif ei darllen.
+- `configure share.photos.user.1001 rw` — gadael i'r cyfrif â'r dynodwr
+  defnyddiwr 1001 newid y ffeiliau yn y gyfran honno.
 
 ## EXIT STATUS
 
@@ -233,9 +280,10 @@ un i ben. Ni ellir byth rhwymo rhyngwyneb a gadwyd heb `match.mac` na
 - `1` — ni ellid darllen na newid y gosodiadau (er enghraifft ni chaiff
   y galwr newid gosodiadau'r peiriant, neu ni chaiff ddarllen ei
   osodiadau rhwydwaith), mae'r allwedd yn anhysbys, mae'r gwerth y tu allan
-  i set yr allwedd, byddai'r newid yn gadael cyfluniad y rhwydwaith yn
-  anghyson, neu ni ellid cyflwyno'r allbwn. Mae llinell orchymyn na
-  ddeallwyd hefyd yn gorffen â `1`.
+  i set yr allwedd, byddai'r newid yn gadael cyfluniad y rhwydwaith neu'r
+  cyfrannau'n anghyson, nid oedd gosodiad bellach yn dal y gwerth a
+  enwodd `--expect`, neu ni ellid cyflwyno'r allbwn. Mae llinell orchymyn
+  na ddeallwyd hefyd yn gorffen â `1`.
 
 ## ENVIRONMENT
 

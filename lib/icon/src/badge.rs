@@ -196,7 +196,11 @@ impl IconKind {
             | Self::FileManager => BadgeHue::Blue,
             Self::Wallpaper | Self::WiFi => BadgeHue::Sky,
             Self::Screensaver | Self::DateTime => BadgeHue::Indigo,
-            Self::Sharing | Self::Caching => BadgeHue::Purple,
+            Self::Sharing
+            | Self::SharingServices
+            | Self::FileSharing
+            | Self::NetworkShares
+            | Self::Caching => BadgeHue::Purple,
             Self::Language | Self::Dns => BadgeHue::Teal,
             Self::Power | Self::Startup => BadgeHue::Green,
             Self::Sound | Self::SoundDevices | Self::SoundEffects => BadgeHue::Pink,

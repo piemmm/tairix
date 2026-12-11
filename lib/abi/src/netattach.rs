@@ -282,7 +282,10 @@ const STANDING_CODES: u32 = 4;
 /// The standing the operation code `raw` names, if it names one.
 const fn standing_of(raw: u32) -> Option<Standing> {
     match raw.checked_sub(STANDING_CODES) {
-        Some(code) => Standing::from_code(code),
+        Some(code) => match code.to_le_bytes() {
+            [code, 0, 0, 0] => Standing::from_code(code),
+            _ => None,
+        },
         None => None,
     }
 }
@@ -314,7 +317,7 @@ impl Standing {
 
     /// The standing `code` names, if any.
     #[must_use]
-    pub const fn from_code(code: u32) -> Option<Self> {
+    pub const fn from_code(code: u8) -> Option<Self> {
         match code {
             0 => Some(Self::Reconnected),
             1 => Some(Self::Reconnecting),
@@ -334,9 +337,10 @@ impl Standing {
     }
 }
 
-/// The most offers one process may have waiting for it to attach: a fixed
-/// containment bound, so a server cannot hold the kernel's endpoints and
-/// windows without limit on behalf of a process that never attaches.
+/// The most offers one server may have waiting for one process to attach: a
+/// fixed containment bound, so a server cannot hold the kernel's endpoints and
+/// windows without limit on behalf of a process that never attaches, nor fill
+/// another server's room.
 pub const OFFERS_PER_PROCESS: usize = 8;
 
 /// The directory mode bits of [`Presentation::Private`].

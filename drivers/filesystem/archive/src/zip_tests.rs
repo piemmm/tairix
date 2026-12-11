@@ -134,6 +134,7 @@ fn a_member_in_a_method_not_decoded_keeps_its_record_through_a_rewrite() {
     // LZMA, which APPNOTE says needs 6.3 to extract.
     let lzma = Packing::Raw {
         method: 14,
+        flags: 0,
         needed: 63,
         coded: b"coded as another archiver left it",
     };
@@ -165,6 +166,86 @@ fn a_member_in_a_method_not_decoded_keeps_its_record_through_a_rewrite() {
     let mut reopened = open(&MemoryAttachment::new(&written, false, b"archive.zip"));
     let root = reopened.root();
     assert_eq!(names(&mut reopened, root), [b"lzma".to_vec()]);
+}
+
+/// `TEXT_IMPLODED` imploded by PKZIP 1's method under an 8 KiB dictionary
+/// and two trees, and under a 4 KiB one and three: Info-ZIP's `unzip`
+/// decodes both to it.
+const IMPLODED: [(u16, &[u8]); 2] = [
+    (
+        2,
+        &[
+            0x03, 0xF5, 0xF5, 0xF5, 0xF5, 0x03, 0xF5, 0xF5, 0xF5, 0xF5, 0x93, 0xB6, 0x85, 0xCB,
+            0xF6, 0x2D, 0xD9, 0xB2, 0x64, 0x59, 0x82, 0x48, 0xFC, 0xFD, 0x10,
+        ],
+    ),
+    (
+        4,
+        &[
+            0x0F, 0xF7, 0xF7, 0xF7, 0xF7, 0xF7, 0xF7, 0xF7, 0xF7, 0xF7, 0xF7, 0xF7, 0xF7, 0xF7,
+            0xF7, 0xF7, 0xF7, 0x03, 0xF5, 0xF5, 0xF5, 0xF5, 0x03, 0xF5, 0xF5, 0xF5, 0xF5, 0xDB,
+            0x26, 0x8D, 0x9F, 0x3C, 0x61, 0xF6, 0xAC, 0xD9, 0x97, 0xEF, 0x4B, 0xFE, 0xE1, 0x1E,
+        ],
+    ),
+];
+const TEXT_IMPLODED: &[u8] = b"Imploded, Imploded, Imploded!";
+
+#[test]
+fn an_imploded_member_reads_under_its_flags_and_keeps_its_record_through_a_rewrite() {
+    let members: Vec<(&[u8], &[u8], Packing<'_>)> = [&b"large"[..], b"literal"]
+        .into_iter()
+        .zip(IMPLODED)
+        .map(|(name, (flags, coded))| {
+            let packing = Packing::Raw {
+                method: 6,
+                flags,
+                needed: 10,
+                coded,
+            };
+            (name, TEXT_IMPLODED, packing)
+        })
+        .collect();
+    let archive = foreign_zip(&members);
+    let attachment = MemoryAttachment::new(&archive, true, b"archive.zip");
+    let mut fs = open(&attachment);
+    for name in [&b"large"[..], b"literal"] {
+        let member = walk(&mut fs, &[name]);
+        assert_eq!(contents(&mut fs, member), TEXT_IMPLODED, "{name:?}");
+    }
+    let root = fs.root();
+    fs.remove(root, b"literal").unwrap();
+    fs.flush().unwrap();
+    let written = attachment.archive();
+    let kept = said(&written, b"large");
+    assert_eq!((kept.method, kept.coded.as_slice()), (6, IMPLODED[0].1));
+    let mut reopened = open(&MemoryAttachment::new(&written, false, b"archive.zip"));
+    let member = walk(&mut reopened, &[b"large"]);
+    assert_eq!(
+        contents(&mut reopened, member),
+        TEXT_IMPLODED,
+        "its flags kept"
+    );
+}
+
+#[test]
+fn a_damaged_imploded_member_is_refused() {
+    let (flags, coded) = IMPLODED[1];
+    let mut damaged = coded.to_vec();
+    damaged[30] ^= 0x40;
+    let packing = Packing::Raw {
+        method: 6,
+        flags,
+        needed: 10,
+        coded: &damaged,
+    };
+    let archive = foreign_zip(&[(b"member", TEXT_IMPLODED, packing)]);
+    let mut fs = open(&MemoryAttachment::new(&archive, false, b"archive.zip"));
+    let member = walk(&mut fs, &[b"member"]);
+    let mut buf = std::vec![0u8; TEXT_IMPLODED.len()];
+    assert_eq!(
+        fs.read_at(member, 0, &mut buf),
+        Err(DriverError::MediumError)
+    );
 }
 
 /// Where the end record of `zip` starts.
@@ -347,6 +428,7 @@ fn a_self_extractors_program_survives_every_commit() {
 fn a_kept_members_code_page_437_name_is_flagged_utf8_when_written_back() {
     let unknown = Packing::Raw {
         method: 99,
+        flags: 0,
         needed: 63,
         coded: b"coded",
     };
@@ -608,6 +690,7 @@ fn a_member_shorter_than_a_bzip2_block_is_decoded_in_room_its_size() {
     let coded = tairix_test_archive_image::bzip2(target, 9).unwrap();
     let link = Packing::Raw {
         method: 12,
+        flags: 0,
         needed: 46,
         coded: &coded,
     };

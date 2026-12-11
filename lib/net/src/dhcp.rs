@@ -335,31 +335,31 @@ impl ReplyBuilder {
     }
 }
 
-/// Walk one TLV option region, folding each recognised option into
-/// `builder`. Returns when the region ends (an `END` option or the region
-/// is exhausted). Totally bounded by `region.len()`: `PAD` consumes one
-/// byte, every other option consumes its `1 + 1 + len` bytes, and a
-/// truncated length/value ends the walk (fail closed).
-fn walk_options(builder: &mut ReplyBuilder, region: &[u8]) {
-    let mut i = 0;
-    while i < region.len() {
-        let code = region[i];
-        i += 1;
+/// Each `(code, value)` option of one TLV option region, until an `END`
+/// option or the region's end. Totally bounded by `region.len()`: `PAD`
+/// consumes one byte, every other option its `1 + 1 + len` bytes, and a
+/// truncated length or value ends the walk (fail closed).
+fn options(region: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
+    let mut rest = region;
+    core::iter::from_fn(move || loop {
+        let (&code, tail) = rest.split_first()?;
+        rest = tail;
         match code {
             opt::PAD => continue,
-            opt::END => break,
+            opt::END => return None,
             _ => {}
         }
-        let Some(&len) = region.get(i) else {
-            break;
-        };
-        i += 1;
-        let len = usize::from(len);
-        let Some(data) = region.get(i..i + len) else {
-            break;
-        };
+        let (&len, tail) = rest.split_first()?;
+        let (data, tail) = tail.split_at_checked(usize::from(len))?;
+        rest = tail;
+        return Some((code, data));
+    })
+}
+
+/// Fold each option of one TLV option region into `builder` ([`options`]).
+fn walk_options(builder: &mut ReplyBuilder, region: &[u8]) {
+    for (code, data) in options(region) {
         builder.absorb(code, data);
-        i += len;
     }
 }
 
@@ -600,6 +600,106 @@ pub fn write_message(spec: &MessageSpec, out: &mut [u8]) -> Result<usize, WriteE
     // The remaining bytes are already zero (PAD) from the initial fill,
     // padding the message up to MIN_MESSAGE_LEN.
     Ok(MIN_MESSAGE_LEN)
+}
+
+/// A DHCPv4 server's side of the exchange, for a test or a host-side test
+/// peer playing the server: there is no server in the system, so none of it
+/// is built into a product.
+#[cfg(any(test, feature = "test-support"))]
+pub mod server {
+    use alloc::vec::Vec;
+
+    use super::{
+        opt, options, MessageType, OptionWriter, WriteError, BOOTP_HEADER_LEN, CHADDR_OFFSET,
+        CLIENT_PORT, HLEN_ETHERNET, HTYPE_ETHERNET, MAGIC_COOKIE, MIN_MESSAGE_LEN, OPTIONS_OFFSET,
+        OP_BOOTREPLY, SERVER_PORT, XID_OFFSET, YIADDR_OFFSET,
+    };
+    use crate::addr::Ipv4Addr;
+    use crate::eth::{write_header, BROADCAST, ETHERNET_HEADER_LEN, ETHERTYPE_IPV4};
+    use crate::ipv4::{Ipv4Header, IPV4_HEADER_LEN};
+    use crate::udp::{Pseudo, PROTOCOL_UDP, UDP_HEADER_LEN};
+    use tairix_abi::driver::net::{MacAddress, MAC_ADDRESS_LEN};
+
+    /// What a server's reply says.
+    #[derive(Clone, Copy, Debug)]
+    pub struct ServerReply<'a> {
+        /// Its message type (option 53).
+        pub message_type: MessageType,
+        /// The client's transaction id.
+        pub xid: u32,
+        /// The address offered or acknowledged (`yiaddr`).
+        pub your_addr: Ipv4Addr,
+        /// The client's hardware address.
+        pub chaddr: MacAddress,
+        /// Every option after the message type, in order.
+        pub options: &'a [(u8, &'a [u8])],
+    }
+
+    /// Encode `reply` into `out`, padded to the minimum message length as a
+    /// client's message is, answering its length.
+    ///
+    /// # Errors
+    ///
+    /// [`WriteError::BufferTooSmall`] where `out` cannot hold it.
+    pub fn write_reply(reply: &ServerReply<'_>, out: &mut [u8]) -> Result<usize, WriteError> {
+        let header = out
+            .get_mut(..MIN_MESSAGE_LEN)
+            .ok_or(WriteError::BufferTooSmall)?;
+        header.fill(0);
+        header[0] = OP_BOOTREPLY;
+        header[1] = HTYPE_ETHERNET;
+        header[2] = HLEN_ETHERNET;
+        header[XID_OFFSET..XID_OFFSET + 4].copy_from_slice(&reply.xid.to_be_bytes());
+        header[YIADDR_OFFSET..YIADDR_OFFSET + 4].copy_from_slice(&reply.your_addr.octets());
+        header[CHADDR_OFFSET..CHADDR_OFFSET + MAC_ADDRESS_LEN].copy_from_slice(&reply.chaddr.0);
+        header[BOOTP_HEADER_LEN..OPTIONS_OFFSET].copy_from_slice(&MAGIC_COOKIE);
+        let mut w = OptionWriter {
+            out,
+            pos: OPTIONS_OFFSET,
+        };
+        w.option(opt::MESSAGE_TYPE, &[reply.message_type.code()])?;
+        for (code, data) in reply.options {
+            w.option(*code, data)?;
+        }
+        w.byte(opt::END)?;
+        Ok(w.pos.max(MIN_MESSAGE_LEN))
+    }
+
+    /// `message` from `server`, whose interface is `mac`, to every client:
+    /// UDP from the server's port to the client's, IPv4 to the limited
+    /// broadcast address under `identification`, and Ethernet broadcast, since
+    /// the client has no address yet.
+    #[must_use]
+    pub fn broadcast(
+        message: &[u8],
+        (server, mac): (Ipv4Addr, MacAddress),
+        identification: u16,
+    ) -> Option<Vec<u8>> {
+        let destination = Ipv4Addr::BROADCAST;
+        let datagram_len = UDP_HEADER_LEN + message.len();
+        let mut frame = alloc::vec![0u8; ETHERNET_HEADER_LEN + IPV4_HEADER_LEN + datagram_len];
+        write_header(&mut frame, BROADCAST, mac, ETHERTYPE_IPV4)?;
+        let packet = frame.get_mut(ETHERNET_HEADER_LEN..)?;
+        let mut header = Ipv4Header::new(server, destination, PROTOCOL_UDP);
+        header.identification = identification;
+        header.write(packet, datagram_len)?;
+        let pseudo = Pseudo::V4 {
+            source: server,
+            destination,
+        };
+        let datagram = packet.get_mut(IPV4_HEADER_LEN..)?;
+        crate::udp::write(pseudo, SERVER_PORT, CLIENT_PORT, message, datagram).ok()?;
+        Some(frame)
+    }
+
+    /// The value of option `code` in a DHCP `message`'s options, walked as
+    /// the client walks them.
+    #[must_use]
+    pub fn option_value(message: &[u8], code: u8) -> Option<&[u8]> {
+        options(message.get(OPTIONS_OFFSET..)?)
+            .find(|&(found, _)| found == code)
+            .map(|(_, data)| data)
+    }
 }
 
 // ---------------------------------------------------------------------------

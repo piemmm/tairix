@@ -1,0 +1,19 @@
+# Signed-AppInfo manifest source for `smbd`, the SMB 3 file server
+# (plans/SHARING.md). Discovered by the build's app-bundle composer, planted
+# under /System/Services/, and enrolled shipping off.
+#
+# CAP_NET and CAP_NET_BIND_PRIVILEGED serve port 445. CAP_SANDBOX_SPAWN starts
+# the capability-empty worker every connection's bytes are parsed in.
+# CAP_SPAWN_AS_USER starts a session's file worker and a tree's opener as the
+# signed-in account, and CAP_SMB_SERVE has the kernel verify a sign-in.
+# CAP_FS_ACCESS is the opener's alone: the smbd account's ceiling omits it, so
+# the front never holds it. CAP_LOG_EMIT writes its records.
+id = "os.tairix.smbd"
+name = "smbd"
+title = "File Sharing"
+version = "0.1.0"
+kind = "service"
+capabilities = ["CAP_NET", "CAP_NET_BIND_PRIVILEGED", "CAP_SANDBOX_SPAWN", "CAP_SPAWN_AS_USER", "CAP_SMB_SERVE", "CAP_FS_ACCESS", "CAP_LOG_EMIT"]
+# The computer's file sharing, announced on networks set to publish. A
+# reserved type: the image's administrator grants it.
+publishes = ["_smb._tcp"]

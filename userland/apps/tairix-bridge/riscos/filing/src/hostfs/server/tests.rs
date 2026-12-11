@@ -951,12 +951,12 @@ fn a_file_is_opened_read_written_and_restamped_as_it_closes() {
     );
 }
 
-/// The file `path` opened to be written, its handle.
-fn opened_for_update(server: &mut Server<Handle>, path: &[u8]) -> u32 {
+/// The file `path` on `root` opened to be written, its handle.
+fn opened_for_update(server: &mut Server<Handle>, root: u32, path: &[u8]) -> u32 {
     match ask(
         server,
         &Request::Open {
-            root: 0,
+            root,
             path,
             update: true,
         },
@@ -1002,7 +1002,7 @@ fn renamed(server: &mut Server<Handle>, from: &[u8], to: &[u8]) -> Reply<'static
 fn a_file_deleted_while_open_still_closes() {
     let tree = Tree::new().file("/data", b"abc");
     let mut server = server(&tree, true);
-    let handle = opened_for_update(&mut server, b"data");
+    let handle = opened_for_update(&mut server, 0, b"data");
     assert!(deleted(&mut server, b"data"), "deleted while open");
     assert_eq!(
         closed(&mut server, handle, typed(0xFFD, 0x55_0000_0000)),
@@ -1036,7 +1036,7 @@ fn a_file_renamed_while_open_is_read_and_restamped_where_it_lies() {
         ),
         Reply::Done
     );
-    let handle = opened_for_update(&mut server, b"data");
+    let handle = opened_for_update(&mut server, 0, b"data");
     assert_eq!(renamed(&mut server, b"data", b"moved"), Reply::Done);
     assert_eq!(
         ask(&mut server, &Request::ReadOpen { handle }),
@@ -1058,7 +1058,7 @@ fn a_file_renamed_while_open_on_a_volume_keeping_no_metadata_keeps_its_suffix() 
         .refuses_attr("acorn.loadaddr", Errno::NotSupported)
         .file("/data,123", b"abc");
     let mut server = server(&tree, true);
-    let handle = opened_for_update(&mut server, b"data");
+    let handle = opened_for_update(&mut server, 0, b"data");
     assert_eq!(renamed(&mut server, b"data", b"moved"), Reply::Done);
     let Reply::Object(open) = ask(&mut server, &Request::ReadOpen { handle }) else {
         panic!("what the open file is");
@@ -1086,7 +1086,7 @@ fn a_file_renamed_while_open_on_a_volume_keeping_no_metadata_keeps_its_suffix() 
 fn a_file_made_under_the_name_of_one_open_keeps_its_own_stamp() {
     let tree = Tree::new().file("/data", b"abc");
     let mut server = server(&tree, true);
-    let handle = opened_for_update(&mut server, b"data");
+    let handle = opened_for_update(&mut server, 0, b"data");
     assert!(deleted(&mut server, b"data"));
     let theirs = typed(0x456, 0x11_0000_0000);
     assert_eq!(
@@ -1119,7 +1119,7 @@ fn a_file_made_under_the_name_of_one_open_keeps_its_suffix_on_a_volume_keeping_n
         .refuses_attr("acorn.loadaddr", Errno::NotSupported)
         .file("/data,123", b"abc");
     let mut server = server(&tree, true);
-    let handle = opened_for_update(&mut server, b"data");
+    let handle = opened_for_update(&mut server, 0, b"data");
     assert!(deleted(&mut server, b"data"));
     let theirs = typed(0x456, 0x11_0000_0000);
     assert_eq!(
@@ -1152,7 +1152,7 @@ fn a_close_never_retypes_a_name_another_node_took_meanwhile() {
         .refuses_attr("acorn.loadaddr", Errno::NotSupported)
         .file("/data", b"abc");
     let mut server = server(&tree, true);
-    let handle = opened_for_update(&mut server, b"data");
+    let handle = opened_for_update(&mut server, 0, b"data");
     tree.before_line(
         "rename /data -> /data,123",
         Box::new(|tree: &Tree| {
@@ -1176,6 +1176,58 @@ fn a_close_never_retypes_a_name_another_node_took_meanwhile() {
         Reply::Done,
         "the refused close left it open"
     );
+}
+
+/// `/edit` of `tree` handed over to `server` again as `!Edit`, read-only.
+fn edit_handed_over_again_read_only(server: &mut Server<Handle>, tree: &Tree) {
+    let mut adding = server.adding();
+    assert_eq!(
+        adding.add_root(given(tree, "/edit", "!Edit", false), node(7)),
+        Ok(placed(b"!Edit", b"!Edit"))
+    );
+    adding.commit();
+}
+
+/// A close changes no name in a folder handed over again read-only: a type
+/// only a suffix could give is refused as protected, the file left open, and
+/// a type its name gives still closes it.
+#[test]
+fn a_close_renames_nothing_in_a_folder_handed_over_again_read_only() {
+    let tree = Tree::new()
+        .refuses_attr("acorn.loadaddr", Errno::NotSupported)
+        .dir("/edit")
+        .file("/edit/data,123", b"abc");
+    let mut server = holding_edit(&tree);
+    let handle = opened_for_update(&mut server, 1, b"!Edit.data");
+    edit_handed_over_again_read_only(&mut server, &tree);
+    assert_eq!(
+        closed(&mut server, handle, typed(0xFFF, 0x22_0000_0000)),
+        Reply::Refused(Refusal::WriteProtected)
+    );
+    assert_eq!(tree.names("/edit"), ["data,123"]);
+    assert_eq!(
+        closed(&mut server, handle, typed(0x123, 0x22_0000_0000)),
+        Reply::Done,
+        "the refused close left it open"
+    );
+}
+
+/// A file open to be written when its folder is handed over again read-only
+/// keeps the access it was opened with: its close still stamps it.
+#[test]
+fn a_file_open_when_its_folder_is_handed_over_again_read_only_is_still_stamped() {
+    let tree = Tree::new().dir("/edit").file("/edit/data", b"abc");
+    let mut server = holding_edit(&tree);
+    let handle = opened_for_update(&mut server, 1, b"!Edit.data");
+    edit_handed_over_again_read_only(&mut server, &tree);
+    let stamp = typed(0xFFD, 0x22_0000_0000);
+    assert_eq!(closed(&mut server, handle, stamp), Reply::Done);
+    let path = b"!Edit.data";
+    let Reply::Object(data) = ask(&mut server, &Request::Read { root: 1, path }) else {
+        panic!("the file");
+    };
+    assert_eq!((data.load, data.exec), stamp);
+    assert_eq!(tree.names("/edit"), ["data"]);
 }
 
 /// A rename moves only the node whose lock it checked: another put under the
@@ -1205,8 +1257,8 @@ fn a_rename_never_moves_a_node_other_than_the_one_it_checked() {
 fn a_file_renamed_or_removed_beneath_the_session_still_closes() {
     let tree = Tree::new().file("/a", b"a").file("/b", b"b");
     let mut server = server(&tree, true);
-    let a = opened_for_update(&mut server, b"a");
-    let b = opened_for_update(&mut server, b"b");
+    let a = opened_for_update(&mut server, 0, b"a");
+    let b = opened_for_update(&mut server, 0, b"b");
     tree.rename("/a", "/elsewhere");
     tree.remove("/b");
     let renewed = typed(0xFFD, 0x22_0000_0000);
@@ -1224,7 +1276,7 @@ fn a_refused_stamp_leaves_the_file_open_to_be_closed_again() {
         .file("/data", b"abc")
         .refuse("attr_set /data", Errno::NoSpace);
     let mut server = server(&tree, true);
-    let handle = opened_for_update(&mut server, b"data");
+    let handle = opened_for_update(&mut server, 0, b"data");
     let renewed = typed(0xFFD, 0x22_0000_0000);
     assert_eq!(
         closed(&mut server, handle, renewed),

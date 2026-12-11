@@ -2,6 +2,8 @@
 //! reads from it: words and bits taken as the ARM's 32-bit arithmetic takes
 //! them, so a width of nought, held as -1 words, has no pixels.
 
+use core::ops::Range;
+
 use tairix_image::{
     sprite_control as control, sprite_mask_stride, SpriteName, SPRITE_HEADER_LEN,
     SPRITE_PALETTE_ENTRY_LEN,
@@ -20,6 +22,12 @@ pub(crate) fn word_at(block: &[u8], offset: u32) -> u32 {
 /// `address` moved on `offset` bytes, wrapping as the ARM's sums do.
 pub(crate) fn advanced(address: u32, offset: u64) -> u32 {
     address.wrapping_add(u32::try_from(offset & u64::from(u32::MAX)).unwrap_or(0))
+}
+
+/// The rows a walk of `rows` rows of `stride` bytes visits: none where they
+/// hold no bytes, as a sprite nought words wide may count any number of them.
+pub(crate) const fn rows_walked(rows: u32, stride: u64) -> Range<u32> {
+    0..if stride == 0 { 0 } else { rows }
 }
 
 /// A sprite: where its control block starts, and what the block holds.
@@ -276,7 +284,8 @@ impl Sprite {
 /// What [`Sprite::whole`] proves of a sprite: the bytes of its rows and of
 /// its blocks, each block within the sprite. A sprite of no rows bounds its
 /// rows' bytes by nothing, so a walk of its rows does nothing before it
-/// takes room for one.
+/// takes room for one; rows of no bytes bound their count by nothing, so a
+/// walk visits only [`rows_walked`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Extents {
     /// The bytes each row of its image takes.

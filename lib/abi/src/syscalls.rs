@@ -3421,9 +3421,10 @@ pub const SYSCALLS: &[SyscallSpec] = &[
         ],
         ret: AbiType::U64,
         // A watch observes no more than `fs_readdir` on the same descriptor
-        // shows, under the same blanket gate and the same per-inode check;
-        // arming one mutates nothing, so it is unaudited like the read.
-        required_capability: Some(CapabilityId::FS_ACCESS),
+        // shows, as the same identity: a directory capability's, else the
+        // caller's with `CAP_FS_ACCESS`, checked in the handler. Arming one
+        // mutates nothing, so it is unaudited like the read.
+        required_capability: None,
         audit: false,
     },
     SyscallSpec {
@@ -3439,7 +3440,8 @@ pub const SYSCALLS: &[SyscallSpec] = &[
             AbiType::Unit,
         ],
         ret: AbiType::U64,
-        required_capability: Some(CapabilityId::FS_ACCESS),
+        // Checked in the handler as `fs_watch` is.
+        required_capability: None,
         audit: false,
     },
     SyscallSpec {
@@ -4318,6 +4320,121 @@ pub const SYSCALLS: &[SyscallSpec] = &[
         required_capability: Some(CapabilityId::MEM_DMA),
         audit: true,
     },
+    SyscallSpec {
+        number: SyscallNumber::SYSTEM_CONFIG_READ,
+        name: "system_config_read",
+        arg_count: 3,
+        args: [
+            AbiType::U32,
+            AbiType::UserPtr,
+            AbiType::Len,
+            AbiType::Unit,
+            AbiType::Unit,
+            AbiType::Unit,
+        ],
+        // The bytes written, or `-errno`.
+        ret: AbiType::U64,
+        // A world-readable document holding no credential, read under no
+        // authority: a pure observer.
+        required_capability: None,
+        audit: false,
+    },
+    SyscallSpec {
+        number: SyscallNumber::NTLM_CAPTURE,
+        name: "ntlm_capture",
+        arg_count: 3,
+        args: [
+            AbiType::U32,
+            AbiType::UserPtr,
+            AbiType::UserPtr,
+            AbiType::Unit,
+            AbiType::Unit,
+            AbiType::Unit,
+        ],
+        // `1` taken, `0` not wanted, or `-errno`.
+        ret: AbiType::U64,
+        // Only the authentication principal holds a password it has just
+        // verified.
+        required_capability: Some(CapabilityId::USERS_READ),
+        audit: true,
+    },
+    SyscallSpec {
+        number: SyscallNumber::NTLM_VERIFY,
+        name: "ntlm_verify",
+        arg_count: 4,
+        args: [
+            AbiType::UserPtr,
+            AbiType::Len,
+            AbiType::UserPtr,
+            AbiType::Len,
+            AbiType::Unit,
+            AbiType::Unit,
+        ],
+        // The answer's length, or `-errno`.
+        ret: AbiType::U64,
+        // An oracle over every kept NT hash, held by the SMB server alone.
+        required_capability: Some(CapabilityId::SMB_SERVE),
+        audit: true,
+    },
+    SyscallSpec {
+        number: SyscallNumber::FS_LEASE,
+        name: "fs_lease",
+        arg_count: 2,
+        args: [
+            // The descriptor and the `LeaseLevel`'s bits.
+            AbiType::U32,
+            AbiType::U32,
+            AbiType::Unit,
+            AbiType::Unit,
+            AbiType::Unit,
+            AbiType::Unit,
+        ],
+        ret: AbiType::Errno,
+        // The owner rule is the authority: a lease delays only operations on
+        // its holder's own files, which no capability expresses better.
+        required_capability: None,
+        // A lease delays other principals' opens of the holder's file, so
+        // each take is kept on the record.
+        audit: true,
+    },
+    SyscallSpec {
+        number: SyscallNumber::FS_LEASE_QUERY,
+        name: "fs_lease_query",
+        arg_count: 3,
+        args: [
+            // The descriptor, then the caller's `LeaseStatus` buffer.
+            AbiType::U32,
+            AbiType::UserPtr,
+            AbiType::Len,
+            AbiType::Unit,
+            AbiType::Unit,
+            AbiType::Unit,
+        ],
+        // Bytes written.
+        ret: AbiType::U64,
+        required_capability: None,
+        // A read of the caller's own lease.
+        audit: false,
+    },
+    SyscallSpec {
+        number: SyscallNumber::FS_LEASE_BREAKS,
+        name: "fs_lease_breaks",
+        arg_count: 2,
+        args: [
+            // The caller's buffer of `LeaseBreakRecord`s.
+            AbiType::UserPtr,
+            AbiType::Len,
+            AbiType::Unit,
+            AbiType::Unit,
+            AbiType::Unit,
+            AbiType::Unit,
+        ],
+        // Records written.
+        ret: AbiType::U64,
+        required_capability: None,
+        // A read of the caller's own leases.
+        audit: false,
+    },
 ];
 
 /// Length, in bytes, of the canonical encoding stored in
@@ -4641,6 +4758,7 @@ mod tests {
             SyscallNumber::CAP_QUERY,
             SyscallNumber::CLOCK_GET,
             SyscallNumber::IPC_RECV,
+            SyscallNumber::SYSTEM_CONFIG_READ,
         ] {
             assert!(spec_for(n).unwrap().required_capability.is_none());
         }
@@ -4721,6 +4839,8 @@ mod tests {
             SyscallNumber::FS_LINK,
             SyscallNumber::FS_ACCESS,
             SyscallNumber::FS_SET_TIMES,
+            SyscallNumber::FS_WATCH,
+            SyscallNumber::FS_WATCH_READ,
         ] {
             assert_eq!(
                 spec_for(n).unwrap().required_capability,
@@ -4730,8 +4850,6 @@ mod tests {
             );
         }
         for n in [
-            SyscallNumber::FS_WATCH,
-            SyscallNumber::FS_WATCH_READ,
             SyscallNumber::FS_CHDIR,
             SyscallNumber::FS_SET_MODE,
             SyscallNumber::FS_SET_OWNER,
@@ -4742,35 +4860,6 @@ mod tests {
                 spec_for(n).unwrap().required_capability,
                 Some(CapabilityId::FS_ACCESS),
                 "{} must be gated on CAP_FS_ACCESS",
-                spec_for(n).unwrap().name
-            );
-        }
-        // The descriptor-operating calls carry no blanket dispatcher gate;
-        // the handler enforces the backing-specific authority (a path-backed
-        // descriptor still requires CAP_FS_ACCESS). Lock that down so a
-        // refactor cannot silently re-impose or drop the coarse gate.
-        for n in [
-            SyscallNumber::FS_CLOSE,
-            SyscallNumber::FS_READ,
-            SyscallNumber::FS_WRITE,
-            SyscallNumber::FS_STAT,
-            SyscallNumber::FS_VOLUME_STATS,
-            SyscallNumber::FS_TRUNCATE,
-            SyscallNumber::FS_SYNC,
-            SyscallNumber::FILE_MAP,
-            SyscallNumber::FS_SEEK_REGION,
-            SyscallNumber::FS_PUNCH,
-            SyscallNumber::FS_LOCK,
-            SyscallNumber::FS_LOCK_QUERY,
-            SyscallNumber::FS_ATTR_GET,
-            SyscallNumber::FS_ATTR_LIST,
-            SyscallNumber::FS_ATTR_SET,
-            SyscallNumber::FS_ATTR_REMOVE,
-        ] {
-            assert_eq!(
-                spec_for(n).unwrap().required_capability,
-                None,
-                "{} must be ungated at the dispatcher (backing-specific check in handler)",
                 spec_for(n).unwrap().name
             );
         }
@@ -4785,6 +4874,7 @@ mod tests {
             SyscallNumber::FS_SET_MODE,
             SyscallNumber::FS_ATTR_SET,
             SyscallNumber::FS_ATTR_REMOVE,
+            SyscallNumber::FS_LEASE,
         ] {
             assert!(
                 spec_for(n).unwrap().audit,
@@ -4804,6 +4894,8 @@ mod tests {
             SyscallNumber::FS_ATTR_GET,
             SyscallNumber::FS_ATTR_LIST,
             SyscallNumber::FS_ACCESS,
+            SyscallNumber::FS_LEASE_QUERY,
+            SyscallNumber::FS_LEASE_BREAKS,
         ] {
             assert!(
                 !spec_for(n).unwrap().audit,
@@ -4817,6 +4909,42 @@ mod tests {
         assert_eq!(umask.required_capability, None);
         assert!(!umask.audit, "fs_umask must not audit per call");
         assert_eq!(umask.arg_count, 1);
+    }
+
+    #[test]
+    fn fs_descriptor_calls_are_ungated_at_the_dispatcher() {
+        // The descriptor-operating calls carry no blanket dispatcher gate;
+        // the handler enforces the backing-specific authority (a path-backed
+        // descriptor still requires CAP_FS_ACCESS). Lock that down so a
+        // refactor cannot silently re-impose or drop the coarse gate.
+        for n in [
+            SyscallNumber::FS_CLOSE,
+            SyscallNumber::FS_READ,
+            SyscallNumber::FS_WRITE,
+            SyscallNumber::FS_STAT,
+            SyscallNumber::FS_VOLUME_STATS,
+            SyscallNumber::FS_TRUNCATE,
+            SyscallNumber::FS_SYNC,
+            SyscallNumber::FILE_MAP,
+            SyscallNumber::FS_SEEK_REGION,
+            SyscallNumber::FS_PUNCH,
+            SyscallNumber::FS_LOCK,
+            SyscallNumber::FS_LOCK_QUERY,
+            SyscallNumber::FS_LEASE,
+            SyscallNumber::FS_LEASE_QUERY,
+            SyscallNumber::FS_LEASE_BREAKS,
+            SyscallNumber::FS_ATTR_GET,
+            SyscallNumber::FS_ATTR_LIST,
+            SyscallNumber::FS_ATTR_SET,
+            SyscallNumber::FS_ATTR_REMOVE,
+        ] {
+            assert_eq!(
+                spec_for(n).unwrap().required_capability,
+                None,
+                "{} must be ungated at the dispatcher (backing-specific check in handler)",
+                spec_for(n).unwrap().name
+            );
+        }
     }
 
     #[test]

@@ -924,6 +924,39 @@ fn a_held_query_waits_and_a_hold_never_brings_one_forward() {
     );
 }
 
+/// A hold taken while a request is in flight binds the query after it, so a
+/// failure's short backoff cannot send inside the hold.
+#[test]
+fn a_hold_taken_in_flight_binds_the_query_after_it() {
+    let mut client = NtpClient::new(1, MIN_POLL, Duration64::from_secs(10));
+    assert!(client.poll(Duration64::from_secs(10), NONCE).is_some());
+    client.hold_until(Duration64::from_secs(5000));
+    let timed_out = Duration64::from_nanos(
+        Duration64::from_secs(10).saturating_total_nanos()
+            + RESPONSE_TIMEOUT.saturating_total_nanos(),
+    );
+    assert!(
+        client.poll(timed_out, NONCE).is_none(),
+        "the failure reschedules"
+    );
+    assert_eq!(client.next_deadline(), Some(Duration64::from_secs(5000)));
+}
+
+/// A new cadence never brings a query inside a server's hold, which would
+/// only wake the caller to find every server still held off.
+#[test]
+fn a_new_cadence_waits_for_a_server_held_off() {
+    let mut client = NtpClient::new(1, Duration64::from_secs(86_400), Duration64::from_secs(10));
+    let held = ServerStanding {
+        not_before: u128::from(Duration64::from_secs(4000).saturating_total_nanos()),
+        ..ServerStanding::CLEAR
+    };
+    client.adopt(0, held);
+    client.set_poll_interval(MIN_POLL, Duration64::from_secs(100));
+    let due = client.next_deadline().expect("a query waits");
+    assert!(due >= Duration64::from_secs(4000), "{due:?}");
+}
+
 #[test]
 fn only_a_first_query_not_yet_sent_is_brought_forward() {
     let mut client = NtpClient::new(1, MIN_POLL, Duration64::from_secs(86_400));

@@ -46,8 +46,9 @@ pure-Rust userland runtime `tairix-rt`, and at startup:
   writes each closed segment as its own file under `/System/Logs/<stream>/`,
   deriving the placement from the segment's own header, creating it
   exclusively so no segment is ever overwritten, and `fs_sync`-ing it;
-- binds `LOG_INGRESS_ENDPOINT` (unrestricted-sender; the reserved id needs
-  `CAP_IPC_BIND_PRIVILEGED` to bind) and serves: receive a
+- binds `LOG_INGRESS_ENDPOINT` (unrestricted-sender; the reserved id binds
+  only for the `journald` account, holding `CAP_IPC_BIND_PRIVILEGED`) and
+  serves: receive a
   request, attest the peer origin (`call_peer_origin`), stamp the current
   monotonic + wall time, and hand it to `serve`.
 

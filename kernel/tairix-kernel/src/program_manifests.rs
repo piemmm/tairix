@@ -1212,9 +1212,9 @@ mod tests {
         CapabilityId::FS_CHOWN,
     ];
 
-    // `configure` reads the machine configuration and its own Help/
-    // (CAP_FS_ACCESS), asks the settings service to change either document
-    // and to read the closed network one (CAP_SETTINGS_WRITE), and hands a
+    // `configure` reads its own Help/ (CAP_FS_ACCESS), asks the settings
+    // service to change a document and to read the closed network one
+    // (CAP_SETTINGS_WRITE), and hands a
     // changed `net.*` key or interface to the *running* network stack over
     // its admin endpoint (CAP_NET_ADMIN), since a saved change alone takes
     // effect at the next boot. A caller whose ceiling withholds the last
@@ -1546,6 +1546,14 @@ mod tests {
     // row or manifest constant exists for them.
     const WINDOWED_APP_REQUEST: &[CapabilityId] = &[CapabilityId::CONSOLE_WRITE, CapabilityId::SHM];
 
+    // The Settings application: the windowed pair, and its records — the
+    // witness a pane settled under, which the desktop vertical waits for.
+    const SETTINGS_REQUEST: &[CapabilityId] = &[
+        CapabilityId::CONSOLE_WRITE,
+        CapabilityId::SHM,
+        CapabilityId::LOG_EMIT,
+    ];
+
     // The screen recorder (plans/CAPTURE.md CP8): its frame slots, the sound
     // it may hear, and the log every refusal goes to.
     const RECORDER_REQUEST: &[CapabilityId] = &[
@@ -1687,6 +1695,21 @@ mod tests {
         CapabilityId::LOG_EMIT,
     ];
 
+    // The `smbd` file server (plans/SHARING.md): its two listeners, the
+    // protocol worker's sandbox, the file workers and openers it spawns as an
+    // account, NT-hash verification and its records. `CAP_FS_ACCESS` is the
+    // opener's alone: the account's ceiling strips it from the front, and the
+    // opener is spawned holding nothing else.
+    const SMBD_REQUEST: &[CapabilityId] = &[
+        CapabilityId::NET,
+        CapabilityId::NET_BIND_PRIVILEGED,
+        CapabilityId::SANDBOX_SPAWN,
+        CapabilityId::SPAWN_AS_USER,
+        CapabilityId::SMB_SERVE,
+        CapabilityId::FS_ACCESS,
+        CapabilityId::LOG_EMIT,
+    ];
+
     // The `greeter` login screen (plans/NEW-DESKTOP-LOGIN.md G3):
     // `CAP_DISPLAY` holds the seat's lease, configures the display service
     // and switches the display off while the login screen sleeps,
@@ -1819,9 +1842,10 @@ mod tests {
         ("seatmgr", ProgramKind::Service, SEATMGR_MANIFEST),
         ("seq", ProgramKind::Command, PURE_TOOL_REQUEST),
         ("servicectl", ProgramKind::Command, SERVICECTL_TOOL_REQUEST),
-        ("settings", ProgramKind::Component, WINDOWED_APP_REQUEST),
+        ("settings", ProgramKind::Component, SETTINGS_REQUEST),
         ("settingsd", ProgramKind::Service, SETTINGSD_REQUEST),
         ("sleep", ProgramKind::Command, PURE_TOOL_REQUEST),
+        ("smbd", ProgramKind::Service, SMBD_REQUEST),
         ("smbfs", ProgramKind::Service, SMBFS_REQUEST),
         ("smbtree", ProgramKind::Command, SMBTREE_TOOL_REQUEST),
         ("soundd", ProgramKind::Service, SOUNDD_REQUEST),
@@ -1867,6 +1891,14 @@ mod tests {
     #[test]
     fn the_network_share_service_requests_exactly_its_ceiling() {
         assert_eq!(set(SMBFS_REQUEST), set(tairix_users::SMBFS_CEILING));
+    }
+
+    #[test]
+    fn the_file_server_requests_its_ceiling_and_the_openers_folder_access() {
+        let mut ceiling = set(tairix_users::SMBD_CEILING);
+        assert!(!ceiling.contains(CapabilityId::FS_ACCESS));
+        ceiling.insert(CapabilityId::FS_ACCESS);
+        assert_eq!(set(SMBD_REQUEST), ceiling);
     }
 
     #[test]

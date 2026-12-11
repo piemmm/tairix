@@ -5,11 +5,12 @@
 extern crate std;
 
 use super::{handle_session_request, DbAccounts, SessionDirectory, ZoneStoreGrant};
-use crate::budget::{AttemptBudget, FREE_ATTEMPTS};
+use crate::budget::AttemptBudget;
 use crate::elevate::ElevateDirectory;
 use crate::events;
 use crate::session::{AuthenticatedUser, Authenticator, Credentials, Gid, Uid};
 use crate::table::LiveSessions;
+use tairix_users::FREE_ATTEMPTS;
 
 use alloc::string::{String, ToString};
 use alloc::vec;

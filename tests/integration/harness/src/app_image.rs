@@ -27,7 +27,9 @@
 //! `name`, `version`, `kind`, and `capabilities` (a single-line array of
 //! canonical `CAP_*` names); and the optional keys `associations` (the
 //! declared file-type hints), `browses` (the service types link-local
-//! discovery may grant the bundle, spelled `_ipp._tcp`), `library` (the
+//! discovery may grant the bundle, spelled `_ipp._tcp`), `publishes` (the
+//! service types it asks to announce, granted only as discovery's grants
+//! say), `library` (the
 //! program-library folder a
 //! graphical application lists itself under — absence means the library
 //! never shows the bundle), `library-icon` (an icon asset inside the
@@ -63,15 +65,15 @@ use tairix_abi::saver::{
     SAVER_MAX_OPTIONS, SAVER_OPTION_ENTRY_LEN,
 };
 use tairix_abi::{
-    browse_entry, digest_bundle_contents, AppInfoHeader, BundleFileDigest, CapabilityId,
+    digest_bundle_contents, service_type_entry, AppInfoHeader, BundleFileDigest, CapabilityId,
     LibraryCategory, ProgramKind, ABI_VERSION_CURRENT, APPINFO_FLAG_DOCUMENT_WRITE,
     APPINFO_FLAG_FEED_KEEP, APPINFO_FLAG_FEED_MACHINE, APPINFO_FLAG_FEED_SLIDES,
     APPINFO_FLAG_HOSTS_DESKTOP, APPINFO_FLAG_MULTI_INSTANCE, APPINFO_FLAG_NO_ICON_BAR,
     APPINFO_FLAG_SAVER_LARGE_MEMORY, APPINFO_FLAG_SAVER_PARALLEL, APPINFO_MAGIC,
-    APPINFO_MAX_BROWSE, APPINFO_MAX_CAPABILITIES, APPINFO_MAX_MIME, BROWSE_ENTRY_LEN,
+    APPINFO_MAX_BROWSE, APPINFO_MAX_CAPABILITIES, APPINFO_MAX_MIME, APPINFO_MAX_PUBLISH,
     BUNDLE_AUTHOR_MAX, BUNDLE_ID_MAX, BUNDLE_NAME_MAX, BUNDLE_PURPOSE_MAX, BUNDLE_SUFFIX,
     BUNDLE_TITLE_MAX, BUNDLE_VERSION_MAX, DOCUMENTS_FOLDER_MAX, LIBRARY_ICON_MAX, MIME_ENTRY_LEN,
-    MIME_TYPE_MAX,
+    MIME_TYPE_MAX, SERVICE_TYPE_ENTRY_LEN,
 };
 use tairix_crypto::sha256;
 use tairix_crypto::Ed25519SecretKey;
@@ -131,6 +133,10 @@ pub struct AppManifestSource {
     /// order: the most link-local discovery will ever grant it. Empty when it
     /// declares none — the key is optional — and then it browses nothing.
     pub browses: Vec<ServiceType>,
+    /// The service types the bundle asks to announce on the local network,
+    /// in manifest order: a request, never an authorisation. Empty when it
+    /// declares none — the key is optional — and then it publishes nothing.
+    pub publishes: Vec<ServiceType>,
     /// The program-library folder the bundle lists itself under, or `None`
     /// for a bundle the desktop's Program Library never shows. Listing is
     /// an explicit opt-in — exactly as a desktop entry is elsewhere — so a
@@ -207,6 +213,53 @@ struct SaverKeys {
     memory: Option<()>,
 }
 
+/// The keys only a desktop program declares, as read.
+#[derive(Default)]
+struct DesktopKeys {
+    icon_bar: Option<bool>,
+    instances: Option<bool>,
+    document_access: Option<bool>,
+    documents_folder: Option<String>,
+    hosts: Option<Hosted>,
+}
+
+impl DesktopKeys {
+    /// Read `key = value`, at `at`, when it is a desktop key; `false` when it
+    /// is none.
+    fn take(&mut self, at: &str, key: &str, value: &str) -> Result<bool, AppImageError> {
+        match key {
+            "icon-bar" => set(at, key, &mut self.icon_bar, parse_bool(at, value)?)?,
+            "instances" => set(at, key, &mut self.instances, parse_instances(at, value)?)?,
+            "document-access" => set(
+                at,
+                key,
+                &mut self.document_access,
+                parse_document_access(at, value)?,
+            )?,
+            "documents-folder" => {
+                set(
+                    at,
+                    key,
+                    &mut self.documents_folder,
+                    parse_string(at, value)?,
+                )?;
+            }
+            "hosts" => set(at, key, &mut self.hosts, parse_hosts(at, value)?)?,
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// Whether any was read.
+    fn any(&self) -> bool {
+        self.icon_bar.is_some()
+            || self.instances.is_some()
+            || self.document_access.is_some()
+            || self.documents_folder.is_some()
+            || self.hosts.is_some()
+    }
+}
+
 impl SaverKeys {
     /// Read `key = value`, at `at`, as a screensaver key.
     fn take(&mut self, at: &str, key: &str, value: &str) -> Result<(), AppImageError> {
@@ -255,9 +308,10 @@ impl AppManifestSource {
     /// duplicate key, a missing key, a malformed string or array value, an
     /// over-long or empty identity field, a name that is not a plain
     /// command word, an unknown `kind`, an unknown or duplicate `CAP_*`
-    /// name, a capability list exceeding the manifest bound, a `browses`
-    /// entry that is not a lowercase `_name._tcp`/`_name._udp` of RFC 6335
-    /// grammar or that repeats, more browsed types than the manifest bound,
+    /// name, a capability list exceeding the manifest bound, a `browses` or
+    /// `publishes` entry that is not a lowercase `_name._tcp`/`_name._udp` of
+    /// RFC 6335 grammar or that repeats, more browsed or published types than
+    /// the manifest bound,
     /// an unknown library folder, an over-long `library-icon`, `title`,
     /// `purpose`, or `author`,
     /// an `icon-bar` that is not a bare `true`/`false`, an `instances` that is
@@ -273,15 +327,12 @@ impl AppManifestSource {
         let mut capabilities = None;
         let mut associations = None;
         let mut browses = None;
+        let mut publishes = None;
         let mut library = None;
         let mut library_icon = None;
         let mut purpose = None;
         let mut author = None;
-        let mut icon_bar = None;
-        let mut instances = None;
-        let mut document_access = None;
-        let mut documents_folder = None;
-        let mut hosts = None;
+        let mut desktop = DesktopKeys::default();
         let mut saver_keys = SaverKeys::default();
         for (number, entry) in tairix_syshelp::bundles::manifest_entries(text) {
             let at = format!("{ctx} line {number}");
@@ -299,36 +350,33 @@ impl AppManifestSource {
                 "associations" => {
                     set(&at, key, &mut associations, parse_associations(&at, value)?)?;
                 }
-                "browses" => set(&at, key, &mut browses, parse_browses(&at, value)?)?,
+                "browses" => set(
+                    &at,
+                    key,
+                    &mut browses,
+                    parse_service_types(&at, value, "browsed")?,
+                )?,
+                "publishes" => set(
+                    &at,
+                    key,
+                    &mut publishes,
+                    parse_service_types(&at, value, "published")?,
+                )?,
                 "library" => set(&at, key, &mut library, parse_library(&at, value)?)?,
                 "library-icon" => {
                     set(&at, key, &mut library_icon, parse_string(&at, value)?)?;
                 }
                 "purpose" => set(&at, key, &mut purpose, parse_string(&at, value)?)?,
                 "author" => set(&at, key, &mut author, parse_string(&at, value)?)?,
-                "icon-bar" => set(&at, key, &mut icon_bar, parse_bool(&at, value)?)?,
-                "instances" => set(&at, key, &mut instances, parse_instances(&at, value)?)?,
-                "document-access" => {
-                    set(
-                        &at,
-                        key,
-                        &mut document_access,
-                        parse_document_access(&at, value)?,
-                    )?;
+                other => {
+                    if !desktop.take(&at, other, value)? {
+                        saver_keys.take(&at, other, value)?;
+                    }
                 }
-                "documents-folder" => {
-                    set(&at, key, &mut documents_folder, parse_string(&at, value)?)?;
-                }
-                "hosts" => set(&at, key, &mut hosts, parse_hosts(&at, value)?)?,
-                other => saver_keys.take(&at, other, value)?,
             }
         }
         let declares_saver = saver_keys.any();
-        let desktop_keys = icon_bar.is_some()
-            || instances.is_some()
-            || document_access.is_some()
-            || documents_folder.is_some()
-            || hosts.is_some();
+        let desktop_keys = desktop.any();
         let manifest = Self {
             id: require(id, "id")?,
             name: require(name, "name")?,
@@ -343,6 +391,7 @@ impl AppManifestSource {
             // its class artwork instead of one of its own.
             associations: associations.unwrap_or_default(),
             browses: browses.unwrap_or_default(),
+            publishes: publishes.unwrap_or_default(),
             library,
             library_icon,
             purpose,
@@ -350,15 +399,15 @@ impl AppManifestSource {
             // A bundle is on the icon bar unless it says otherwise, so the
             // opt-out is a deliberate line in a manifest rather than the
             // default a forgotten key falls into.
-            icon_bar: icon_bar.unwrap_or(true),
+            icon_bar: desktop.icon_bar.unwrap_or(true),
             // Absent means one instance per user, which is what a user means
             // by clicking a program they already have open.
-            multi_instance: instances.unwrap_or(false),
+            multi_instance: desktop.instances.unwrap_or(false),
             // Absent means read-only: a program is handed nothing it could
             // change unless it says it edits.
-            writes_documents: document_access.unwrap_or(false),
-            documents_folder,
-            hosts,
+            writes_documents: desktop.document_access.unwrap_or(false),
+            documents_folder: desktop.documents_folder,
+            hosts: desktop.hosts,
             saver: saver_keys.declaration(),
         };
         let saver = manifest.kind == ProgramKind::Screensaver;
@@ -422,6 +471,9 @@ impl AppManifestSource {
         if self.browses.len() > usize::from(APPINFO_MAX_BROWSE) {
             return Err(AppImageError::new(ctx, "too many browsed service types"));
         }
+        if self.publishes.len() > usize::from(APPINFO_MAX_PUBLISH) {
+            return Err(AppImageError::new(ctx, "too many published service types"));
+        }
         if let Some(icon) = &self.library_icon {
             check_len(ctx, "library-icon", icon, LIBRARY_ICON_MAX)?;
         }
@@ -468,13 +520,14 @@ impl AppManifestSource {
         }
         let requests = !self.capabilities.is_empty()
             || !self.associations.is_empty()
-            || !self.browses.is_empty();
+            || !self.browses.is_empty()
+            || !self.publishes.is_empty();
         if self.kind == ProgramKind::Screensaver && requests {
             // A saver runs capability-empty in the drawing sandbox: there is
             // nothing a request could be granted.
             return Err(AppImageError::new(
                 ctx,
-                "a `screensaver` requests no capability, file type or browsed service",
+                "a `screensaver` requests no capability, file type or service",
             ));
         }
         if self.saver.options.len() > usize::from(SAVER_MAX_OPTIONS) {
@@ -645,9 +698,14 @@ fn parse_associations(at: &str, value: &str) -> Result<Vec<String>, AppImageErro
 }
 
 /// Parse a single-line array of double-quoted service types — the types the
-/// bundle may browse for — each spelled `_<name>._tcp` or `_<name>._udp` in
-/// the lowercase a grant store records. Duplicates are refused.
-fn parse_browses(at: &str, value: &str) -> Result<Vec<ServiceType>, AppImageError> {
+/// bundle may browse for or publish, as `what` says — each spelled
+/// `_<name>._tcp` or `_<name>._udp` in the lowercase a grant store records.
+/// Duplicates are refused.
+fn parse_service_types(
+    at: &str,
+    value: &str,
+    what: &str,
+) -> Result<Vec<ServiceType>, AppImageError> {
     let inner = value
         .strip_prefix('[')
         .and_then(|rest| rest.strip_suffix(']'))
@@ -679,7 +737,7 @@ fn parse_browses(at: &str, value: &str) -> Result<Vec<ServiceType>, AppImageErro
         if types.contains(&service) {
             return Err(AppImageError::new(
                 at,
-                format!("duplicate browsed type `{spelled}`"),
+                format!("duplicate {what} type `{spelled}`"),
             ));
         }
         types.push(service);
@@ -1097,6 +1155,8 @@ pub fn compose_signed_appinfo(
         .map_err(|_| AppImageError::new(ctx, "too many associations"))?;
     let browse_count = u16::try_from(manifest.browses.len())
         .map_err(|_| AppImageError::new(ctx, "too many browsed service types"))?;
+    let publish_count = u8::try_from(manifest.publishes.len())
+        .map_err(|_| AppImageError::new(ctx, "too many published service types"))?;
     let option_count = u8::try_from(manifest.saver.options.len())
         .map_err(|_| AppImageError::new(ctx, "too many options"))?;
     let header = AppInfoHeader {
@@ -1131,7 +1191,8 @@ pub fn compose_signed_appinfo(
             manifest.documents_folder.as_deref(),
             DOCUMENTS_FOLDER_MAX,
         )?,
-        padding: [0; 3],
+        publish_count,
+        padding: [0; 2],
         library: LibraryCategory::to_wire(manifest.library),
         id: inline_buf(&manifest.id),
         name: inline_buf(&manifest.name),
@@ -1166,7 +1227,7 @@ pub fn compose_signed_appinfo(
         AppInfoHeader::WIRE_LEN
             + manifest.capabilities.len() * 2
             + manifest.associations.len() * MIME_ENTRY_LEN
-            + manifest.browses.len() * BROWSE_ENTRY_LEN
+            + (manifest.browses.len() + manifest.publishes.len()) * SERVICE_TYPE_ENTRY_LEN
             + manifest.saver.options.len() * SAVER_OPTION_ENTRY_LEN,
     );
     bytes.extend_from_slice(&header.to_le_bytes());
@@ -1189,8 +1250,8 @@ pub fn compose_signed_appinfo(
 
 /// Append the body the header counts: the capability ids, then the MIME
 /// table `mime_type_at` reads (a length byte and the type in a
-/// `MIME_TYPE_MAX` buffer per association), the browse table
-/// `browse_type_at` reads, then a screensaver's options.
+/// `MIME_TYPE_MAX` buffer per association), the browse and publish tables
+/// `browse_type_at` and `publish_type_at` read, then a screensaver's options.
 fn append_body(
     ctx: &str,
     manifest: &AppManifestSource,
@@ -1207,12 +1268,12 @@ fn append_body(
         entry[1..=mime.len()].copy_from_slice(mime.as_bytes());
         bytes.extend_from_slice(&entry);
     }
-    for service in &manifest.browses {
-        let entry = browse_entry(&ServiceTypeField {
+    for service in manifest.browses.iter().chain(&manifest.publishes) {
+        let entry = service_type_entry(&ServiceTypeField {
             name: service.name(),
             transport: service.transport(),
         })
-        .map_err(|e| AppImageError::new(ctx, format!("browsed type: {e:?}")))?;
+        .map_err(|e| AppImageError::new(ctx, format!("service type: {e:?}")))?;
         bytes.extend_from_slice(&entry);
     }
     for option in &manifest.saver.options {
@@ -1645,12 +1706,63 @@ mod tests {
     /// `plans/SYSLOG.md` stages.
     const UNBUNDLED_PROGRAMS: &[&str] = &["tairix-init", "tairix-journald"];
 
+    /// Whether the crate at `dir`, whose manifest is `cargo`, builds a
+    /// program: a `[[bin]]` it declares, or one Cargo finds itself unless
+    /// the manifest turns finding them off.
+    fn builds_a_program(dir: &Path, cargo: &str) -> bool {
+        let declared = cargo.lines().any(|line| line.trim() == "[[bin]]");
+        let found = !cargo
+            .lines()
+            .any(|line| line.split_whitespace().collect::<String>() == "autobins=false")
+            && (dir.join("src/main.rs").is_file() || dir.join("src/bin").is_dir());
+        declared || found
+    }
+
+    #[test]
+    fn a_program_is_one_declared_or_one_cargo_finds() {
+        let root =
+            std::env::temp_dir().join(format!("tairix-app-image-bin-{}", std::process::id()));
+        let crate_with = |name: &str, cargo: &str, file: Option<&str>| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(dir.join("src")).expect("mkdir");
+            if let Some(file) = file {
+                let path = dir.join(file);
+                std::fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
+                std::fs::write(&path, "fn main() {}\n").expect("source");
+            }
+            (dir, String::from(cargo))
+        };
+        let cases = [
+            (crate_with("declared", "[package]\n[[bin]]\n", None), true),
+            (crate_with("main", "[package]\n", Some("src/main.rs")), true),
+            (
+                crate_with("bins", "[package]\n", Some("src/bin/tool.rs")),
+                true,
+            ),
+            (
+                crate_with("off", "[package]\nautobins = false\n", Some("src/main.rs")),
+                false,
+            ),
+            (
+                crate_with("library", "[package]\n", Some("src/lib.rs")),
+                false,
+            ),
+        ];
+        let answers: Vec<bool> = cases
+            .iter()
+            .map(|((dir, cargo), _)| builds_a_program(dir, cargo))
+            .collect();
+        std::fs::remove_dir_all(&root).expect("cleanup");
+        let expected: Vec<bool> = cases.iter().map(|(_, program)| *program).collect();
+        assert_eq!(answers, expected);
+    }
+
     #[test]
     fn discovery_finds_every_program_bundle_in_the_real_tree() {
         // The walk is the store's source of truth, so it is held to the tree
         // itself rather than to a list every new bundle would have to join: a
         // crate that builds a program ships as a bundle the walk finds, so a
-        // dropped or misnamed manifest fails here.
+        // dropped manifest fails here.
         let userland = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../userland");
         let found = discover_app_manifests(&userland).expect("discovery walks");
         assert!(
@@ -1666,7 +1778,7 @@ mod tests {
         let mut programs = 0;
         for crate_dir in crates {
             let cargo = std::fs::read_to_string(crate_dir.join("Cargo.toml")).expect("readable");
-            if !cargo.lines().any(|line| line.trim() == "[[bin]]") {
+            if !builds_a_program(&crate_dir, &cargo) {
                 continue;
             }
             programs += 1;
@@ -1715,6 +1827,7 @@ mod tests {
                 "netstack",
                 "seatmgr",
                 "settingsd",
+                "smbd",
                 "smbfs",
                 "soundd",
                 "switchboard",
@@ -2099,12 +2212,8 @@ mod tests {
         assert_eq!(header.browse_count, 2);
         let body = &composed.bytes[AppInfoHeader::WIRE_LEN..];
         assert_eq!(body.len(), header.body_len().expect("fits"));
-        let (caps, mimes) = (
-            usize::from(header.capability_count),
-            usize::from(header.mime_count),
-        );
         let read = |index| {
-            tairix_abi::browse_type_at(body, caps, mimes, index)
+            tairix_abi::browse_type_at(body, &header, index)
                 .map(|service| (service.name.to_vec(), service.transport))
         };
         assert_eq!(read(0), Ok((b"ipp".to_vec(), Transport::Tcp)));

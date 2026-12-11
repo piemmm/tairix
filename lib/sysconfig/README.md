@@ -22,13 +22,12 @@ The settings service writes the store through this engine on behalf of the
 `configure` command app; every consumer reads it through the same engine, so
 producer and consumer can never diverge. A reader with no filesystem
 authority — the desktop Settings application — reaches the same document
-through the ungated `SYSTEM_CONFIG` System Information API query and parses
-it with this engine (`tairix_procinfo::system_config`), so what a settings row
-shows and what `configure` would set cannot disagree. A service that follows
-the store reads it each time the settings service publishes the
+through the kernel's ungated `system_config_read` and parses it with this
+engine (`tairix_procinfo::system_config`), so what a settings row shows and
+what `configure` would set cannot disagree. A service that follows the store
+reads it the same way each time the settings service publishes the
 `Configuration` notice, which it does whenever what either of its documents
-holds moves, and comes to the same reading whether it asked that query or read
-the document itself (`tairix_procinfo::config_reading`,
+holds moves (`tairix_procinfo::config_reading`, mapped by
 `tairix_procinfo::config_reading_of`).
 
 The crate performs no

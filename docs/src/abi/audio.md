@@ -173,7 +173,7 @@ which plays whoever holds the room — withheld included, since the login screen
 and a session switch are exactly when such sounds play — and
 `Tenancy::Session`, another session's sound, which plays only while that
 session holds the room. `audiod` admits either only from the cue authority's
-attested service account (`sound_cue::SOUNDD_UID`) and only for a playback
+attested service account (`system_account::SOUNDD_UID`) and only for a playback
 stream of the `Notification` role, refusing anyone else with
 `PermissionDenied` and an audited record. The session field is zero unless
 the tenancy is a session's, and a session's is never the zero no session is.

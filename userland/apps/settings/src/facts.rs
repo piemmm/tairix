@@ -68,6 +68,16 @@ pub struct MachineFacts {
     pub clock: Option<WallClockReading>,
 }
 
+impl MachineFacts {
+    /// The machine's name, once read and provisioned.
+    pub(crate) fn hostname(&self) -> Option<&str> {
+        self.identity
+            .as_ref()
+            .and_then(|id| core::str::from_utf8(id.hostname_bytes()).ok())
+            .filter(|name| !name.is_empty())
+    }
+}
+
 /// A read-only column of facts: one captioned plate, scrolled like every
 /// other plate column.
 pub(crate) struct Facts {
@@ -166,13 +176,10 @@ fn about_rows(facts: &MachineFacts) -> Vec<FieldRow> {
     alloc::vec![
         reading(
             ABOUT_FACTS[0],
-            identity.map_or_else(unmeasured, |id| {
-                let name = core::str::from_utf8(id.hostname_bytes()).unwrap_or("");
-                if name.is_empty() {
-                    String::from(UNPROVISIONED)
-                } else {
-                    name.to_string()
-                }
+            identity.map_or_else(unmeasured, |_| {
+                facts
+                    .hostname()
+                    .map_or_else(|| String::from(UNPROVISIONED), ToString::to_string)
             }),
         ),
         reading(ABOUT_FACTS[1], identity.map_or_else(unmeasured, machine_id),),

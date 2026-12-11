@@ -56,7 +56,7 @@ use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use tairix_abi::driver::net::MAC_ADDRESS_LEN;
 use tairix_abi::driver_store::SystemConfigFile;
 use tairix_abi::field::MacAddr;
-use tairix_abi::net_ipc::is_unicast;
+use tairix_abi::net_ipc::{is_unicast, DiscoveryPosture};
 use tairix_util::conf::{setting_line, Located, ValueShape};
 
 /// The administrator's layer of the document.
@@ -88,10 +88,9 @@ const _: () = {
 pub const SETTINGS_PANE: &str = "ethernet";
 
 /// Maximum length, in bytes, of a store text [`NetworkConfig::parse`] will
-/// consider. A larger input is refused outright ([`ConfigError::TooLong`])
-/// rather than scanned — the store is small, and an unboundedly large one
-/// is a defect, not a workload.
-pub const MAX_CONFIG_LEN: usize = 16 * 1024;
+/// consider: the document's own bound. A larger input is refused outright
+/// ([`ConfigError::TooLong`]) rather than scanned.
+pub const MAX_CONFIG_LEN: usize = SystemConfigFile::Network.max_len();
 
 /// Maximum number of interfaces a single store may declare. A document
 /// naming more is refused ([`ConfigError::TooManyInterfaces`]).
@@ -176,6 +175,44 @@ impl IfaceKind {
             _ => None,
         }
     }
+}
+
+/// Every `<iface>.discovery.mode` posture, in the order a chooser offers
+/// them: what link-local service discovery may do on the interface.
+pub const DISCOVERY_MODES: [DiscoveryPosture; 3] = [
+    DiscoveryPosture::Off,
+    DiscoveryPosture::Browse,
+    DiscoveryPosture::Publish,
+];
+
+/// Every `discovery.mode` spelling, in [`DISCOVERY_MODES`] order.
+pub const DISCOVERY_MODE_VALUES: &[&str] = &{
+    let mut out = [""; DISCOVERY_MODES.len()];
+    let mut index = 0;
+    while index < out.len() {
+        out[index] = discovery_mode_str(DISCOVERY_MODES[index]);
+        index += 1;
+    }
+    out
+};
+
+/// The `discovery.mode` spelling of `posture`.
+#[must_use]
+pub const fn discovery_mode_str(posture: DiscoveryPosture) -> &'static str {
+    match posture {
+        DiscoveryPosture::Off => "off",
+        DiscoveryPosture::Browse => "browse",
+        DiscoveryPosture::Publish => "publish",
+    }
+}
+
+/// The posture a `discovery.mode` spelling names; `None` outside the closed
+/// set.
+#[must_use]
+pub fn discovery_mode_from(value: &str) -> Option<DiscoveryPosture> {
+    DISCOVERY_MODES
+        .into_iter()
+        .find(|&posture| discovery_mode_str(posture) == value)
 }
 
 /// How an interface obtains its IPv4 address (`<iface>.ipv4.method`).
@@ -517,6 +554,8 @@ pub enum IfaceKey {
     BondMonitorInterval,
     /// `bond.primary` — the preferred active member (for `active-backup`).
     BondPrimary,
+    /// `discovery.mode` — what link-local service discovery may do here.
+    DiscoveryMode,
 }
 
 impl IfaceKey {
@@ -538,6 +577,7 @@ impl IfaceKey {
         Self::BondMode,
         Self::BondMonitorInterval,
         Self::BondPrimary,
+        Self::DiscoveryMode,
     ];
 
     /// The canonical suffix spelling (the part after `<iface>.`).
@@ -559,6 +599,7 @@ impl IfaceKey {
             Self::BondMode => "bond.mode",
             Self::BondMonitorInterval => "bond.monitor-interval",
             Self::BondPrimary => "bond.primary",
+            Self::DiscoveryMode => "discovery.mode",
         }
     }
 
@@ -597,6 +638,7 @@ impl IfaceKey {
             Self::BondMode => ValueShape::Closed(BondMode::VALUES),
             Self::BondMonitorInterval => ValueShape::Free("whole milliseconds, 100 to 60000"),
             Self::BondPrimary => ValueShape::Free("a member alias"),
+            Self::DiscoveryMode => ValueShape::Closed(DISCOVERY_MODE_VALUES),
         }
     }
 
@@ -653,8 +695,8 @@ pub enum ConfigError {
     /// The interface set is semantically inconsistent — a `bond.*` key on a
     /// non-bond, a bond with too few members, a static method with no
     /// address (or an address with a non-static method), a bond member that
-    /// is undeclared, itself carries an address, or is enrolled twice, or a
-    /// `bond.primary` that is not a member.
+    /// is undeclared, itself carries an address or a discovery posture, or is
+    /// enrolled twice, or a `bond.primary` that is not a member.
     InconsistentInterface,
 }
 
@@ -729,6 +771,9 @@ pub struct InterfaceConfig {
     pub bond_monitor_interval_ms: Option<u32>,
     /// `<iface>.bond.primary`.
     pub bond_primary: Option<String>,
+    /// `<iface>.discovery.mode` (default [`DiscoveryPosture::Browse`]: an
+    /// unclassified network is browsed and nothing is announced on it).
+    pub discovery_mode: Option<DiscoveryPosture>,
 }
 
 impl InterfaceConfig {
@@ -757,6 +802,12 @@ impl InterfaceConfig {
     #[must_use]
     pub fn ipv6_method(&self) -> Ipv6Method {
         self.ipv6_method.unwrap_or_default()
+    }
+
+    /// The effective discovery posture (the set value, else the default).
+    #[must_use]
+    pub fn discovery_mode(&self) -> DiscoveryPosture {
+        self.discovery_mode.unwrap_or_default()
     }
 
     /// Whether any `bond.*` key is set on this interface.
@@ -819,6 +870,7 @@ impl InterfaceConfig {
             IfaceKey::BondMode => String::from(self.bond_mode?.as_str()),
             IfaceKey::BondMonitorInterval => render_display(&self.bond_monitor_interval_ms?),
             IfaceKey::BondPrimary => self.bond_primary.clone()?,
+            IfaceKey::DiscoveryMode => String::from(discovery_mode_str(self.discovery_mode?)),
         })
     }
 
@@ -887,6 +939,10 @@ impl InterfaceConfig {
                 validate_iface_name(value)?;
                 self.bond_primary = Some(String::from(value));
             }
+            IfaceKey::DiscoveryMode => {
+                self.discovery_mode =
+                    Some(discovery_mode_from(value).ok_or(ConfigError::InvalidValue)?);
+            }
         }
         Ok(())
     }
@@ -910,6 +966,7 @@ impl InterfaceConfig {
             IfaceKey::BondMode => self.bond_mode = None,
             IfaceKey::BondMonitorInterval => self.bond_monitor_interval_ms = None,
             IfaceKey::BondPrimary => self.bond_primary = None,
+            IfaceKey::DiscoveryMode => self.discovery_mode = None,
         }
     }
 
@@ -1293,7 +1350,8 @@ impl NetworkConfig {
                 if iface.kind() != IfaceKind::Ethernet {
                     return Err(ConfigError::InconsistentInterface);
                 }
-                if iface.has_explicit_address_key() {
+                // The bond's posture is the members' too.
+                if iface.has_explicit_address_key() || iface.discovery_mode.is_some() {
                     return Err(ConfigError::InconsistentInterface);
                 }
                 if enrolled.contains(&member.as_str()) {
@@ -2073,6 +2131,53 @@ bond0.bond.primary eth0
         for mode in [BondMode::ActiveBackup, BondMode::Balance] {
             assert_eq!(BondMode::from_value(mode.as_str()), Some(mode));
         }
+        for posture in DISCOVERY_MODES {
+            assert_eq!(
+                discovery_mode_from(discovery_mode_str(posture)),
+                Some(posture)
+            );
+        }
+        assert_eq!(discovery_mode_from("announce"), None);
+    }
+
+    #[test]
+    fn a_discovery_posture_round_trips_and_an_unclassified_network_browses() {
+        let text = "\
+wan.match.mac 52:54:00:00:00:01
+wan.discovery.mode publish
+lan.match.mac 52:54:00:00:00:02
+";
+        let config = NetworkConfig::parse(text).expect("parses");
+        assert_eq!(
+            config.interface("wan").map(InterfaceConfig::discovery_mode),
+            Some(DiscoveryPosture::Publish)
+        );
+        assert_eq!(
+            config.interface("lan").map(InterfaceConfig::discovery_mode),
+            Some(DiscoveryPosture::Browse),
+            "announce nothing on a network nobody classified"
+        );
+        assert_eq!(
+            NetworkConfig::parse(&config.render()).as_ref(),
+            Ok(&config),
+            "the posture survives a render"
+        );
+        assert_eq!(
+            err("wan.match.mac 52:54:00:00:00:01\nwan.discovery.mode on\n"),
+            ConfigError::InvalidValue
+        );
+    }
+
+    #[test]
+    fn a_bond_member_may_not_carry_a_discovery_posture() {
+        let text = "\
+eth0.match.mac 52:54:00:00:00:01
+eth0.discovery.mode off
+eth1.match.mac 52:54:00:00:00:02
+bond0.kind bond
+bond0.bond.members eth0,eth1
+";
+        assert_eq!(err(text), ConfigError::InconsistentInterface);
     }
 
     #[test]

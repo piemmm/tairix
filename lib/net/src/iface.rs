@@ -85,6 +85,13 @@ pub const RTR_SOLICITATION_INTERVAL: Duration64 = Duration64::from_secs(4);
 /// The RFC 4862 §5.5.3(e) two-hour floor for remaining valid lifetime.
 const TWO_HOURS_NANOS: u128 = 7_200 * ONE_SEC_NANOS;
 
+/// The loopback interface's IPv4 address and prefix: all of `127.0.0.0/8`
+/// is this host's (RFC 1122 §3.2.1.3).
+pub const LOOPBACK_V4: (Ipv4Addr, u8) = (Ipv4Addr::LOCALHOST, 8);
+
+/// The loopback interface's IPv6 address and prefix (RFC 4291 §2.5.3).
+pub const LOOPBACK_V6: (Ipv6Addr, u8) = (Ipv6Addr::LOCALHOST, 128);
+
 /// The injected source of unpredictable material RFC 8981 temporary
 /// (privacy) addresses require.
 ///
@@ -150,6 +157,10 @@ pub struct IfaceConfig {
     /// temporary address (defaults to [`TEMP_VALID_LIFETIME`]), capped
     /// further by each prefix's advertised valid lifetime.
     pub temp_valid_lifetime: Duration64,
+    /// Whether this is the host's loopback interface: it holds
+    /// [`LOOPBACK_V4`] and [`LOOPBACK_V6`] from the start, forms no
+    /// link-local address, runs no DAD and solicits no router.
+    pub loopback: bool,
 }
 
 impl IfaceConfig {
@@ -167,6 +178,19 @@ impl IfaceConfig {
             privacy: false,
             temp_preferred_lifetime: TEMP_PREFERRED_LIFETIME,
             temp_valid_lifetime: TEMP_VALID_LIFETIME,
+            loopback: false,
+        }
+    }
+
+    /// The loopback interface's configuration: no identifier to form
+    /// addresses from, nothing to detect duplicates of, no privacy
+    /// addresses.
+    #[must_use]
+    pub fn loopback() -> Self {
+        Self {
+            dad_transmits: 0,
+            loopback: true,
+            ..Self::new([0; 8])
         }
     }
 }
@@ -216,6 +240,8 @@ pub enum AddrOrigin {
     /// held with no interface-driven expiry — the client withdraws it on
     /// lease loss rather than the interface aging it out.
     Dhcp,
+    /// The loopback interface's [`LOOPBACK_V6`].
+    Loopback,
 }
 
 /// Typed outputs of the engine: send-intents the caller turns into
@@ -354,7 +380,7 @@ struct TempGuard {
 /// The per-interface address engine. See the module docs.
 #[derive(Debug)]
 pub struct Iface {
-    interface_id: [u8; 8],
+    identity: Identity,
     dad_transmits: u8,
     retrans_timer: u128,
     start_delay: u128,
@@ -392,6 +418,17 @@ pub struct Iface {
     temp_maintenance_at: u128,
 }
 
+/// What an interface's own IPv6 addresses are formed from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Identity {
+    /// A link's 64-bit interface identifier, which its link-local and
+    /// SLAAC addresses carry.
+    Link([u8; 8]),
+    /// The loopback interface's: it forms no address, holding
+    /// [`LOOPBACK_V4`] and [`LOOPBACK_V6`] instead.
+    Loopback,
+}
+
 impl Iface {
     /// Create the engine and begin bring-up at `now`: the link-local
     /// address enters DAD (its first solicitation due after
@@ -417,7 +454,11 @@ impl Iface {
                 .saturating_mul(retrans),
         );
         let mut iface = Self {
-            interface_id: config.interface_id,
+            identity: if config.loopback {
+                Identity::Loopback
+            } else {
+                Identity::Link(config.interface_id)
+            },
             dad_transmits: config.dad_transmits,
             retrans_timer: retrans,
             start_delay: nanos(config.start_delay),
@@ -435,30 +476,40 @@ impl Iface {
             temp_guards: Vec::new(),
             temp_maintenance_at: NEVER,
         };
+        if iface.is_loopback() {
+            iface.v4 = Some(LOOPBACK_V4);
+            iface.rs = RsState::Done;
+        }
         if !iface.v6_admin_disabled {
             iface.start_link_local(now);
         }
         iface
     }
 
-    /// Form the link-local address and begin its DAD/RS bring-up at
-    /// `now`. Called at construction and when IPv6 is re-enabled; a
-    /// no-op if a link-local record already exists.
+    /// Whether this is the host's loopback interface.
+    #[must_use]
+    pub fn is_loopback(&self) -> bool {
+        self.identity == Identity::Loopback
+    }
+
+    /// Form the link-local address — the loopback address on the loopback
+    /// interface — and begin its DAD/RS bring-up at `now`. Called at
+    /// construction and when IPv6 is re-enabled; a no-op if the record
+    /// already exists.
     fn start_link_local(&mut self, now: Duration64) {
-        let link_local = self.address_in(LINK_LOCAL_PREFIX);
-        if self.find_v6(link_local).is_some() {
+        let (addr, prefix_len, origin) = match self.identity {
+            Identity::Loopback => (LOOPBACK_V6.0, LOOPBACK_V6.1, AddrOrigin::Loopback),
+            Identity::Link(iid) => (
+                address_with_iid(LINK_LOCAL_PREFIX, iid),
+                64,
+                AddrOrigin::LinkLocal,
+            ),
+        };
+        if self.find_v6(addr).is_some() {
             return;
         }
         let start = nanos(now).saturating_add(self.start_delay);
-        self.push_v6(
-            link_local,
-            64,
-            AddrOrigin::LinkLocal,
-            NEVER,
-            NEVER,
-            NEVER,
-            start,
-        );
+        self.push_v6(addr, prefix_len, origin, NEVER, NEVER, NEVER, start);
     }
 
     /// Administratively enable or disable IPv6 on this interface
@@ -524,11 +575,15 @@ impl Iface {
     ///
     /// # Errors
     ///
-    /// [`AddrError::NotUnicast`] for the unspecified, loopback,
-    /// multicast, or limited-broadcast address;
-    /// [`AddrError::BadPrefixLen`] for a prefix length over 32.
+    /// [`AddrError::NotUnicast`] for the unspecified, multicast, or
+    /// limited-broadcast address, or a loopback address anywhere but the
+    /// loopback interface; [`AddrError::BadPrefixLen`] for a prefix length
+    /// over 32.
     pub fn set_ipv4(&mut self, addr: Ipv4Addr, prefix_len: u8) -> Result<(), AddrError> {
-        if addr.is_unspecified() || addr.is_loopback() || addr.is_multicast() || addr.is_broadcast()
+        if addr.is_unspecified()
+            || (addr.is_loopback() && !self.is_loopback())
+            || addr.is_multicast()
+            || addr.is_broadcast()
         {
             return Err(AddrError::NotUnicast);
         }
@@ -562,7 +617,10 @@ impl Iface {
         if self.v6_disabled || self.v6_admin_disabled {
             return Err(AddrError::V6Disabled);
         }
-        if addr.is_unspecified() || addr.is_loopback() || addr.is_multicast() {
+        if addr.is_unspecified()
+            || (addr.is_loopback() && !self.is_loopback())
+            || addr.is_multicast()
+        {
             return Err(AddrError::NotUnicast);
         }
         if prefix_len == 0 || prefix_len > 128 {
@@ -587,12 +645,15 @@ impl Iface {
     }
 
     /// Remove an IPv6 address, reporting whether it existed. The
-    /// link-local address cannot be removed this way.
+    /// link-local and loopback addresses cannot be removed this way.
     pub fn remove_ipv6(&mut self, addr: Ipv6Addr) -> bool {
         let Some(index) = self.find_v6(addr) else {
             return false;
         };
-        if self.v6[index].origin == AddrOrigin::LinkLocal {
+        if matches!(
+            self.v6[index].origin,
+            AddrOrigin::LinkLocal | AddrOrigin::Loopback
+        ) {
             return false;
         }
         self.v6.swap_remove(index);
@@ -647,6 +708,9 @@ impl Iface {
     /// Router Solicitation schedule (RFC 4861 §6.3.7).
     pub fn on_router_advertisement(&mut self, prefixes: &[PrefixInformation], now: Duration64) {
         self.rs = RsState::Done;
+        let Identity::Link(iid) = self.identity else {
+            return;
+        };
         if self.v6_disabled {
             return;
         }
@@ -664,7 +728,7 @@ impl Iface {
             {
                 continue;
             }
-            let addr = self.address_in(prefix_bits(info.prefix));
+            let addr = address_with_iid(prefix_bits(info.prefix), iid);
             let valid_until = lifetime_deadline(now, info.valid_lifetime);
             let preferred_until = lifetime_deadline(now, info.preferred_lifetime);
             if let Some(index) = self.find_v6(addr) {
@@ -874,7 +938,7 @@ impl Iface {
         for _ in 0..DRAW_ATTEMPTS {
             let mut iid = [0u8; 8];
             self.temp_source.fill_random(&mut iid);
-            if is_reserved_iid(iid) || iid == self.interface_id {
+            if is_reserved_iid(iid) || self.identity == Identity::Link(iid) {
                 continue;
             }
             let addr = address_with_iid(prefix, iid);
@@ -1127,12 +1191,6 @@ impl Iface {
     pub fn is_tentative(&self, addr: Ipv6Addr) -> bool {
         self.find_v6(addr)
             .is_some_and(|index| matches!(self.v6[index].state, AddrState::Tentative { .. }))
-    }
-
-    /// Form this interface's address inside the /64 `prefix` bits
-    /// using the stable interface identifier.
-    fn address_in(&self, prefix: [u8; 8]) -> Ipv6Addr {
-        address_with_iid(prefix, self.interface_id)
     }
 
     fn find_v6(&self, addr: Ipv6Addr) -> Option<usize> {

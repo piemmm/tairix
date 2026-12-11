@@ -14,8 +14,8 @@ use tairix_abi::DriverError;
 
 use super::{DEFAULT_GRACE_NS, ECHO_AFTER_NS, RETRY_FIRST_NS, RETRY_MAX_NS};
 use crate::events::{
-    AUTHENTICATION_REJECTED, CONNECTION_ENDED, CONNECTION_LOST, MOUNTS_LOST, RECONNECTED,
-    WRITE_BACK_LOST,
+    AUTHENTICATION_REJECTED, CONNECTION_ENDED, CONNECTION_LOST, FLOOR_RAISED, MOUNTS_LOST,
+    RECONNECTED, WRITE_BACK_LOST,
 };
 use crate::front::held::tests::{held, pin};
 use crate::front::served::tests::{
@@ -364,6 +364,28 @@ fn an_account_the_server_now_refuses_ends_the_mounts_rather_than_being_tried_aga
     assert_eq!(bench.world().opened(), opened, "never tried again");
 }
 
+/// An unmount waiting on a held file is answered when its mount goes another
+/// way first: its server refusing the account on the reconnect.
+///
+/// Regression: the volume went with the unmount's ticket still in it, so the
+/// caller waited for an answer nothing would ever send.
+#[test]
+fn an_unmount_waiting_on_a_held_file_is_answered_when_its_mount_goes_first() {
+    let (mut bench, offer, file) = held(b"");
+    write(&mut bench, offer, file, 0, b"not yet sent");
+    bench.world().hold(true);
+    let unmounting = bench.call(alice(), &NetshareRequest::Unmount { offer });
+    assert!(bench.unanswered(unmounting), "it waits for the held file");
+    bench.world().servers[0].1.password = "changed meanwhile";
+    cut(&mut bench);
+    assert!(bench.logged(AUTHENTICATION_REJECTED));
+    assert!(!bench.unanswered(unmounting));
+    assert!(matches!(
+        NetshareReply::decode(&bench.reply(unmounting)),
+        Ok(NetshareReply::Unmounted)
+    ));
+}
+
 #[test]
 fn attempts_on_a_server_that_is_gone_wait_longer_each_time_and_never_stop() {
     let (mut bench, _offer) = mounted(false);
@@ -484,7 +506,7 @@ fn a_connection_made_again_is_held_to_the_floor_lowered_while_it_was_down() {
 }
 
 #[test]
-fn a_connection_made_again_is_held_to_the_floor_raised_while_it_was_down() {
+fn a_connection_below_a_raised_floor_is_held_down_while_its_server_cannot_meet_it() {
     use tairix_abi::netshare_ipc::DialectFloor;
     use tairix_smb::negotiate::Dialect;
     use tairix_smb::peer::PeerConfig;
@@ -493,7 +515,7 @@ fn a_connection_made_again_is_held_to_the_floor_raised_while_it_was_down() {
         false,
     );
     bench.move_floor(DialectFloor::Smb311);
-    cut(&mut bench);
+    assert!(bench.logged(FLOOR_RAISED), "dropped for the floor");
     assert!(
         !bench.logged(RECONNECTED),
         "the server speaks nothing as new as the floor now asks"
@@ -512,5 +534,110 @@ fn a_connection_made_again_is_held_to_the_floor_raised_while_it_was_down() {
             Standing::Unreachable,
             Standing::Reconnected
         ]
+    );
+}
+
+#[test]
+fn a_connection_below_a_raised_floor_is_made_again_under_it() {
+    use tairix_abi::netshare_ipc::DialectFloor;
+    use tairix_smb::negotiate::Dialect;
+    use tairix_smb::peer::PeerConfig;
+    let (mut bench, _offer) = mounted_in(
+        crate::testing::World::serving(PeerConfig::new(Dialect::Smb302)),
+        false,
+    );
+    let first = bench.world().live_sockets();
+    bench.world().servers[0].1 = PeerConfig::new(Dialect::Smb311);
+    bench.move_floor(DialectFloor::Smb311);
+    assert!(bench.logged(FLOOR_RAISED));
+    assert!(
+        bench.logged(RECONNECTED),
+        "made again under the raised floor"
+    );
+    assert_eq!(listed(&mut bench), MountState::Serving);
+    assert_ne!(bench.world().live_sockets(), first, "on a fresh connection");
+    assert!(
+        bench
+            .front
+            .conns
+            .values()
+            .all(|conn| conn.dialect == Some(Dialect::Smb311)),
+        "settled on what the floor asks"
+    );
+}
+
+#[test]
+fn a_lowered_floor_drops_nothing() {
+    use tairix_abi::netshare_ipc::DialectFloor;
+    use tairix_smb::negotiate::Dialect;
+    use tairix_smb::peer::PeerConfig;
+    let mut world = crate::testing::World::serving(PeerConfig::new(Dialect::Smb302));
+    world.floor = DialectFloor::Smb302;
+    let (mut bench, _offer) = mounted_in(world, false);
+    let first = bench.world().live_sockets();
+    bench.move_floor(DialectFloor::Smb300);
+    assert!(!bench.logged(FLOOR_RAISED));
+    assert_eq!(bench.world().live_sockets(), first, "the connection stands");
+    assert_eq!(listed(&mut bench), MountState::Serving);
+}
+
+#[test]
+fn a_call_on_a_connection_below_a_raised_floor_is_answered_once_it_is_made_again() {
+    use crate::testing::{connect, shares, PASSWORD};
+    use tairix_abi::netshare_ipc::DialectFloor;
+    use tairix_smb::negotiate::Dialect;
+    use tairix_smb::peer::PeerConfig;
+    let mut bench = Bench::new(crate::testing::World::serving(PeerConfig::new(
+        Dialect::Smb302,
+    )));
+    let ticket = bench.call(alice(), &shares(connect(PASSWORD)));
+    assert!(matches!(
+        NetshareReply::decode(&bench.reply(ticket)),
+        Ok(NetshareReply::Shares(_))
+    ));
+    bench.world().hold(true);
+    let ticket = bench.call(alice(), &shares(connect(PASSWORD)));
+    bench.world().servers[0].1 = PeerConfig::new(Dialect::Smb311);
+    bench.move_floor(DialectFloor::Smb311);
+    assert!(bench.logged(FLOOR_RAISED));
+    assert!(
+        matches!(
+            NetshareReply::decode(&bench.reply(ticket)),
+            Ok(NetshareReply::Shares(_))
+        ),
+        "asked again on the connection made under the floor"
+    );
+}
+
+#[test]
+fn an_idle_connection_below_a_raised_floor_ends() {
+    use crate::testing::{connect, shares, PASSWORD};
+    use tairix_abi::netshare_ipc::{DialectFloor, NetshareError, Shortfall};
+    use tairix_smb::negotiate::Dialect;
+    use tairix_smb::peer::PeerConfig;
+    let mut bench = Bench::new(crate::testing::World::serving(PeerConfig::new(
+        Dialect::Smb302,
+    )));
+    let ticket = bench.call(alice(), &shares(connect(PASSWORD)));
+    assert!(matches!(
+        NetshareReply::decode(&bench.reply(ticket)),
+        Ok(NetshareReply::Shares(_))
+    ));
+    assert_eq!(
+        bench.world().live_sockets().len(),
+        1,
+        "kept for the next call"
+    );
+    bench.move_floor(DialectFloor::Smb311);
+    assert!(bench.logged(FLOOR_RAISED));
+    assert!(
+        bench.world().live_sockets().is_empty(),
+        "nothing rested on it"
+    );
+    let ticket = bench.call(alice(), &shares(connect(PASSWORD)));
+    assert_eq!(
+        bench.refusal(ticket),
+        NetshareError::Unsupported(Shortfall::Dialect),
+        "never served again below the floor"
     );
 }

@@ -8,7 +8,9 @@ use core::fmt;
 use tairix_abi::users_admin::{gid_list_into, grant_list_into, ModifyUser, UsersAdminRequest};
 use tairix_abi::{CapabilityId, Errno};
 use tairix_help::HelpSource;
-use tairix_useradmin::{account, parse_grants, refusal, submit, Account, AdminChannel};
+use tairix_useradmin::{
+    account, parse_grants, refusal, sign_in_refusal, submit, Account, AdminChannel,
+};
 
 use crate::command::{Changes, Command, Lock};
 
@@ -30,6 +32,8 @@ pub enum Step {
     Grants,
     /// Setting the account's lock state.
     LockState,
+    /// Turning the account's SMB sign-in on or off.
+    SmbSignIn,
 }
 
 impl Step {
@@ -40,13 +44,22 @@ impl Step {
             Self::Identity => "change the fields",
             Self::Grants => "set the grants",
             Self::LockState => "set the lock state",
+            Self::SmbSignIn => "set SMB sign-in",
         }
     }
 
     /// Whether a refusal at this step may have left an earlier one
     /// applied, which is what the diagnostic has to warn about.
     const fn follows_a_write(self) -> bool {
-        matches!(self, Self::Grants | Self::LockState)
+        matches!(self, Self::Grants | Self::LockState | Self::SmbSignIn)
+    }
+
+    /// How a refusal at this step is worded.
+    fn refusal(self, err: Errno) -> &'static str {
+        match self {
+            Self::SmbSignIn => sign_in_refusal(err),
+            _ => refusal(err),
+        }
     }
 }
 
@@ -69,7 +82,7 @@ impl fmt::Display for RunError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Refused(step, err) => {
-                write!(f, "could not {}: {}", step.word(), refusal(*err))?;
+                write!(f, "could not {}: {}", step.word(), step.refusal(*err))?;
                 if step.follows_a_write() {
                     // Each switch is its own kernel operation, so an
                     // earlier one may already be durable. Saying so is the
@@ -128,6 +141,18 @@ pub fn run(
             },
         )
         .map_err(|err| RunError::Refused(Step::LockState, err))?;
+    }
+    // Last: unlocking in the same command must land before sign-in is turned
+    // on, which an account that is not active is refused.
+    if let Some(on) = changes.smb_sign_in {
+        submit(
+            channel,
+            &UsersAdminRequest::SmbSignIn {
+                username: &name,
+                on,
+            },
+        )
+        .map_err(|err| RunError::Refused(Step::SmbSignIn, err))?;
     }
     Ok(())
 }

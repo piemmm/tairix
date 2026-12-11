@@ -28,6 +28,9 @@
 //!   The graphical default still degrades to the text prompt on a machine
 //!   that cannot run one — no live display service, no desktop bundle, or
 //!   no login-screen bundle — never an error.
+//! * `os.hostname` — the machine's host name (RFC 1123), `tairix` by
+//!   default: what the system identity reports, and, by its first label,
+//!   what the machine is announced as and its file server answers to.
 //! * `cache.all` — `on` (default) or `off`: the master caching switch. `off`
 //!   is a ceiling that disables every SMARTRAM cache regardless of the
 //!   per-class settings below.
@@ -215,10 +218,10 @@ pub const MAX_TIME_SERVER_LEN: usize = 253;
 pub const NO_TIME_SERVERS: &str = "none";
 
 /// Maximum length, in bytes, of a store text [`SystemConfig::parse`] will
-/// consider. A larger input is refused outright ([`ConfigError::TooLong`])
-/// rather than scanned — the store is tiny, and an unboundedly large one is
-/// a defect, not a workload.
-pub const MAX_CONFIG_LEN: usize = 4096;
+/// consider: the document's own bound, which the kernel's read answers. A
+/// larger input is refused outright ([`ConfigError::TooLong`]) rather than
+/// scanned.
+pub const MAX_CONFIG_LEN: usize = SystemConfigFile::System.max_len();
 
 /// Which session type the login service starts for an authenticated user
 /// (`os.loginType`). System policy, never a per-login prompt.
@@ -609,6 +612,8 @@ impl RefreshCadence {
 pub enum Key {
     /// `os.loginType` — the login service's boot-default session type.
     LoginType,
+    /// `os.hostname` — the machine's host name.
+    Hostname,
     /// `cache.all` — the master caching switch / ceiling.
     CacheAll,
     /// `cache.filesystem` — the filesystem cache's per-class switch.
@@ -671,6 +676,7 @@ impl Key {
     /// Every registry key, in the canonical listing (and render) order.
     pub const ALL: &'static [Self] = &[
         Self::LoginType,
+        Self::Hostname,
         Self::CacheAll,
         Self::CacheFilesystem,
         Self::CacheBlock,
@@ -716,6 +722,7 @@ impl Key {
             | Self::NetTcpEcn
             | Self::NetSocketsMem => true,
             Self::LoginType
+            | Self::Hostname
             | Self::CacheAll
             | Self::CacheFilesystem
             | Self::CacheBlock
@@ -753,6 +760,7 @@ impl Key {
     pub const fn name(self) -> &'static str {
         match self {
             Self::LoginType => "os.loginType",
+            Self::Hostname => "os.hostname",
             Self::CacheAll => "cache.all",
             Self::CacheFilesystem => "cache.filesystem",
             Self::CacheBlock => "cache.block",
@@ -807,6 +815,9 @@ impl Key {
             Self::SmbDialectFloor => &SMB_DIALECT_FLOORS,
             Self::TimeRefresh => &["6h", "12h", "1d", "2d", "7d"],
             Self::NetSocketsMem => return ValueShape::Free("`auto`, or a byte size such as `64M`"),
+            Self::Hostname => {
+                return ValueShape::Free("a host name such as `desk` or `desk.example.org`")
+            }
             Self::TimeServers => {
                 return ValueShape::Free("`none`, or a comma-separated list of host names")
             }
@@ -852,6 +863,33 @@ fn render_byte_size(bytes: u64) -> String {
 
 /// The spelling of `time.zone` naming no zone: the zone store's default.
 pub const DEFAULT_ZONE: &str = "default";
+
+/// The machine's host name (`os.hostname`): dot-separated host labels (RFC
+/// 1123), at most [`HOSTNAME_MAX`](tairix_abi::sysinfo::HOSTNAME_MAX)
+/// octets.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Hostname(String);
+
+impl Hostname {
+    /// `name`, when it is a host name.
+    #[must_use]
+    pub fn new(name: &str) -> Option<Self> {
+        tairix_abi::sysinfo::is_host_name(name.as_bytes()).then(|| Self(String::from(name)))
+    }
+
+    /// Its spelling.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Default for Hostname {
+    /// The name of a machine no administrator has named.
+    fn default() -> Self {
+        Self(String::from(tairix_abi::sysinfo::DEFAULT_HOSTNAME))
+    }
+}
 
 /// The spelling of "no preference" for an `audio.*` device key.
 const AUTO: &str = "auto";
@@ -998,6 +1036,8 @@ impl fmt::Display for ConfigError {
 pub struct SystemConfig {
     /// The login service's boot-default session type (`os.loginType`).
     pub login_type: LoginType,
+    /// The machine's host name (`os.hostname`).
+    pub hostname: Hostname,
     /// The master caching switch (`cache.all`): a ceiling over every
     /// per-class mode below.
     pub cache_all: Switch,
@@ -1080,6 +1120,7 @@ impl Default for SystemConfig {
     fn default() -> Self {
         Self {
             login_type: LoginType::default(),
+            hostname: Hostname::default(),
             cache_all: Switch::default(),
             cache_filesystem: CacheMode::default(),
             cache_block: CacheMode::default(),
@@ -1191,6 +1232,7 @@ impl SystemConfig {
     pub fn render_value(&self, key: Key) -> String {
         match key {
             Key::TimeServers => render_time_servers(&self.time_servers),
+            Key::Hostname => String::from(self.hostname.as_str()),
             Key::TimeZone => String::from(
                 self.time_zone
                     .as_ref()
@@ -1231,8 +1273,9 @@ impl SystemConfig {
         match key {
             Key::TimeServers => NO_TIME_SERVERS,
             Key::TimeZone => DEFAULT_ZONE,
-            // Rendered numerically by `render_value`; no fixed spelling exists.
-            Key::InputMouseDebounce
+            // Rendered by `render_value`; no fixed spelling exists.
+            Key::Hostname
+            | Key::InputMouseDebounce
             | Key::AudioLevel
             | Key::CoolingFanStart
             | Key::CoolingFanHysteresis => "",
@@ -1296,6 +1339,9 @@ impl SystemConfig {
         match key {
             Key::LoginType => {
                 self.login_type = LoginType::from_value(value).ok_or(ConfigError::InvalidValue)?;
+            }
+            Key::Hostname => {
+                self.hostname = Hostname::new(value).ok_or(ConfigError::InvalidValue)?;
             }
             Key::CacheAll => {
                 self.cache_all = Switch::from_value(value).ok_or(ConfigError::InvalidValue)?;
@@ -1489,10 +1535,10 @@ mod tests {
     use std::string::String;
 
     use super::{
-        CacheClass, CacheMode, ConfigError, Key, LoginType, NetToggle, ParseError, RefreshCadence,
-        SocketBudget, Switch, SynCookies, SystemConfig, ValueShape, ZoneName, CONFIG_PATH,
-        DEFAULT_CLICK_DEBOUNCE_MS, DEFAULT_ZONE, MAX_CLICK_DEBOUNCE_MS, MAX_CONFIG_LEN,
-        MAX_TIME_SERVERS, MAX_TIME_SERVER_LEN, NO_TIME_SERVERS,
+        CacheClass, CacheMode, ConfigError, Hostname, Key, LoginType, NetToggle, ParseError,
+        RefreshCadence, SocketBudget, Switch, SynCookies, SystemConfig, ValueShape, ZoneName,
+        CONFIG_PATH, DEFAULT_CLICK_DEBOUNCE_MS, DEFAULT_ZONE, MAX_CLICK_DEBOUNCE_MS,
+        MAX_CONFIG_LEN, MAX_TIME_SERVERS, MAX_TIME_SERVER_LEN, NO_TIME_SERVERS,
     };
     use std::string::ToString;
     use std::vec;
@@ -1531,19 +1577,6 @@ mod tests {
         assert_eq!(
             SystemConfig::parse(&text),
             Err(ParseError::whole(ConfigError::TooLong))
-        );
-    }
-
-    /// The document the System Information API carries and the document
-    /// this parser accepts are the same document, so their bounds are the
-    /// same number. `lib/abi` sits beneath this crate and cannot read the
-    /// constant, so the equality is pinned here.
-    #[test]
-    fn the_abi_carries_exactly_what_this_parser_accepts() {
-        assert_eq!(
-            tairix_abi::sysinfo::SYSTEM_CONFIG_MAX_LEN,
-            MAX_CONFIG_LEN,
-            "the sysinfo query and the store parser bound the same document"
         );
     }
 
@@ -1786,6 +1819,32 @@ mod tests {
     }
 
     #[test]
+    fn the_host_name_is_a_host_name_and_tairix_by_default() {
+        assert_eq!(
+            SystemConfig::default().render_value(Key::Hostname),
+            "tairix"
+        );
+        let named = parse_kind("os.hostname Desk-2.example.org\n").expect("a host name");
+        assert_eq!(named.hostname.as_str(), "Desk-2.example.org");
+        assert_eq!(named.render_value(Key::Hostname), "Desk-2.example.org");
+        let mut config = SystemConfig::default();
+        let long = "a".repeat(tairix_abi::sysinfo::HOSTNAME_MAX + 1);
+        for refused in ["", "-desk", "de_sk", "desk.", "de sk", long.as_str()] {
+            assert_eq!(
+                config.set(Key::Hostname, refused),
+                Err(ConfigError::InvalidValue),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(
+            config.hostname,
+            Hostname::default(),
+            "a refusal changes nothing"
+        );
+        assert!(!Key::Hostname.is_network() && !Key::Hostname.is_audio());
+    }
+
+    #[test]
     fn render_parse_round_trips_exactly() {
         for login_type in [LoginType::Text, LoginType::Graphical] {
             for cache_all in [Switch::On, Switch::Off] {
@@ -1798,6 +1857,8 @@ mod tests {
                                 let keepalive = NetToggle::Enabled;
                                 let config = SystemConfig {
                                     login_type,
+                                    hostname: Hostname::new("desk.example.org")
+                                        .expect("a host name"),
                                     cache_all,
                                     cache_filesystem,
                                     cache_block: CacheMode::Off,

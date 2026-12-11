@@ -371,6 +371,11 @@ pub enum PickPurpose {
     /// signed manifest declares it edits documents and the user may write the
     /// folder, and only read it otherwise.
     Subtree,
+    /// A folder named, nothing handed over: the session answers the chosen
+    /// folder's absolute path ([`WindowEvent::PathPicked`], then
+    /// [`WindowRequest::TakePickedPath`]). For a requester that writes the
+    /// path into a document another program acts on under its own authority.
+    FolderPath,
     /// Where to save a document, delegated write-only: an existing file the
     /// user agrees to replace, or a new one the session creates. Nothing is
     /// truncated on the way: the requester writes from the start and cuts the
@@ -390,7 +395,7 @@ impl PickPurpose {
     /// The suggested name's length on the wire: none for an open.
     const fn suggested_len_byte(&self) -> u8 {
         match self {
-            Self::Open | Self::Import | Self::Folder | Self::Subtree => 0,
+            Self::Open | Self::Import | Self::Folder | Self::Subtree | Self::FolderPath => 0,
             Self::Save { suggested, .. } => suggested.len_byte(),
         }
     }
@@ -398,7 +403,9 @@ impl PickPurpose {
     /// The formats it saves in: none for an open.
     const fn formats(&self) -> &SaveFormats {
         match self {
-            Self::Open | Self::Import | Self::Folder | Self::Subtree => &SaveFormats::ANY,
+            Self::Open | Self::Import | Self::Folder | Self::Subtree | Self::FolderPath => {
+                &SaveFormats::ANY
+            }
             Self::Save { formats, .. } => formats,
         }
     }
@@ -3594,7 +3601,8 @@ pub enum WindowRequest {
     /// or — for an application whose signed manifest edits documents, where
     /// the user may write it — read-write), a [`WindowEvent::FolderPicked`]
     /// for a folder's files, a [`WindowEvent::SubtreePicked`] for a folder
-    /// handed over, or a [`WindowEvent::PickCancelled`] delivered to the
+    /// handed over, a [`WindowEvent::PathPicked`] for a folder named, or a
+    /// [`WindowEvent::PickCancelled`] delivered to the
     /// window's event endpoint. One pick may be pending per window and
     /// [`PICK_MAX_OPEN`] per application, one of them a folder's: past the
     /// window's it is refused `AlreadyExists`, past the application's
@@ -3625,6 +3633,13 @@ pub enum WindowRequest {
     /// is taken.
     TakePickedFile {
         /// The window whose folder pick concluded.
+        window_id: u64,
+    },
+    /// Take the path window `window_id`'s last folder-path pick chose, once
+    /// its [`WindowEvent::PathPicked`] has arrived. One-shot; the reply is a
+    /// [`decode_path_reply`] frame, and `NotFound` once taken.
+    TakePickedPath {
+        /// The window whose pick concluded.
         window_id: u64,
     },
     /// Hand the session the drag the user began on `items` in window
@@ -3670,7 +3685,7 @@ pub enum WindowRequest {
     /// [`WindowEvent::DragEnded`] numbered `serial` named, for the drag window
     /// `window_id` began. The folder is held for every report made while the
     /// pointer stays on it, so a report superseded there still reads it. The
-    /// reply is a [`decode_drag_spot_reply`] frame, and `NotFound` once the
+    /// reply is a [`decode_path_reply`] frame, and `NotFound` once the
     /// pointer has gone elsewhere.
     QueryDragSpot {
         /// The window the drag began in.
@@ -4545,6 +4560,8 @@ const OP_SET_FURNITURE: u16 = 66;
 const OP_CREATE_ATTACHED: u16 = 67;
 /// Wire operation of [`WindowRequest::PlaceAttached`].
 const OP_PLACE_ATTACHED: u16 = 68;
+/// Wire operation of [`WindowRequest::TakePickedPath`].
+const OP_TAKE_PICKED_PATH: u16 = 79;
 /// Wire operation discriminant of [`WindowRequest::QueryWallpapers`].
 const OP_QUERY_WALLPAPERS: u16 = 23;
 /// Wire operation discriminant of [`WindowRequest::RenderPreview`].
@@ -4661,6 +4678,8 @@ const PICK_PURPOSE_FOLDER: u8 = 2;
 const PICK_PURPOSE_IMPORT: u8 = 3;
 /// Wire value of [`PickPurpose::Subtree`].
 const PICK_PURPOSE_SUBTREE: u8 = 4;
+/// Wire value of [`PickPurpose::FolderPath`].
+const PICK_PURPOSE_FOLDER_PATH: u8 = 5;
 
 /// Encoded size of a [`WindowRequest::PickFile`] suggesting a `name`-byte
 /// name.
@@ -5392,6 +5411,7 @@ impl WindowRequest {
             Self::Close { .. }
             | Self::TakePickedName { .. }
             | Self::TakePickedFile { .. }
+            | Self::TakePickedPath { .. }
             | Self::TakeDropTarget { .. }
             | Self::TakeTerrain { .. }
             | Self::ActivateWindow { .. }
@@ -5580,6 +5600,7 @@ impl WindowRequest {
             Self::PickFile { .. } => OP_PICK_FILE,
             Self::TakePickedName { .. } => OP_TAKE_PICKED_NAME,
             Self::TakePickedFile { .. } => OP_TAKE_PICKED_FILE,
+            Self::TakePickedPath { .. } => OP_TAKE_PICKED_PATH,
             Self::BeginDrag { .. } => OP_BEGIN_DRAG,
             Self::TakeDropTarget { .. } => OP_TAKE_DROP_TARGET,
             Self::DragVerdict { .. } => OP_DRAG_VERDICT,
@@ -5843,6 +5864,7 @@ impl WindowRequest {
             Self::Close { window_id }
             | Self::TakePickedName { window_id }
             | Self::TakePickedFile { window_id }
+            | Self::TakePickedPath { window_id }
             | Self::TakeDropTarget { window_id }
             | Self::TakeTerrain { window_id }
             | Self::ActivateWindow { window_id }
@@ -6318,6 +6340,7 @@ impl WindowRequest {
             OP_PICK_FILE
             | OP_TAKE_PICKED_NAME
             | OP_TAKE_PICKED_FILE
+            | OP_TAKE_PICKED_PATH
             | OP_BEGIN_DRAG
             | OP_TAKE_DROP_TARGET
             | OP_DRAG_VERDICT
@@ -6655,6 +6678,7 @@ fn write_transfer_operands(request: &WindowRequest, out: &mut [u8]) {
                 PickPurpose::Import => (PICK_PURPOSE_IMPORT, ""),
                 PickPurpose::Folder => (PICK_PURPOSE_FOLDER, ""),
                 PickPurpose::Subtree => (PICK_PURPOSE_SUBTREE, ""),
+                PickPurpose::FolderPath => (PICK_PURPOSE_FOLDER_PATH, ""),
                 PickPurpose::Save { suggested, .. } => (PICK_PURPOSE_SAVE, suggested.as_str()),
             };
             out[PICK_PURPOSE_OFFSET] = wire;
@@ -6901,6 +6925,7 @@ fn read_transfer_request(op: u16, bytes: &[u8]) -> Result<WindowRequest, Errno> 
             Ok(match op {
                 OP_TAKE_PICKED_NAME => WindowRequest::TakePickedName { window_id },
                 OP_TAKE_PICKED_FILE => WindowRequest::TakePickedFile { window_id },
+                OP_TAKE_PICKED_PATH => WindowRequest::TakePickedPath { window_id },
                 _ => WindowRequest::TakeDropTarget { window_id },
             })
         }
@@ -7115,6 +7140,7 @@ fn read_pick_file(bytes: &[u8]) -> Result<WindowRequest, Errno> {
         PICK_PURPOSE_IMPORT if name_len == 0 && formats.is_empty() => PickPurpose::Import,
         PICK_PURPOSE_FOLDER if name_len == 0 && formats.is_empty() => PickPurpose::Folder,
         PICK_PURPOSE_SUBTREE if name_len == 0 && formats.is_empty() => PickPurpose::Subtree,
+        PICK_PURPOSE_FOLDER_PATH if name_len == 0 && formats.is_empty() => PickPurpose::FolderPath,
         PICK_PURPOSE_SAVE => {
             let mut name = [0u8; crate::FS_NAME_MAX];
             name.get_mut(..len)
@@ -9332,30 +9358,31 @@ impl LandingOutcome {
     }
 }
 
-/// Longest reply to a [`WindowRequest::QueryDragSpot`]: the status word, the
-/// path's length, and the widest path.
-pub const WINDOW_DRAG_SPOT_REPLY_MAX: usize = DRAG_SPOT_REPLY_PATH_OFFSET + crate::FS_PATH_MAX;
-/// Byte offset of a drag spot reply's path length.
-const DRAG_SPOT_REPLY_LEN_OFFSET: usize = 4;
+/// Longest reply answering a path — [`WindowRequest::QueryDragSpot`]'s and
+/// [`WindowRequest::TakePickedPath`]'s: the status word, the path's length,
+/// and the widest path.
+pub const WINDOW_PATH_REPLY_MAX: usize = PATH_REPLY_TEXT_OFFSET + crate::FS_PATH_MAX;
+/// Byte offset of a path reply's path length.
+const PATH_REPLY_LEN_OFFSET: usize = 4;
 /// Byte offset of its path.
-const DRAG_SPOT_REPLY_PATH_OFFSET: usize = DRAG_SPOT_REPLY_LEN_OFFSET + 2;
+const PATH_REPLY_TEXT_OFFSET: usize = PATH_REPLY_LEN_OFFSET + 2;
 
-/// Encode a [`WindowRequest::QueryDragSpot`] outcome into `out`, answering the
-/// number of bytes written. A path past [`crate::FS_PATH_MAX`] is refused as
+/// Encode a path reply into `out`, answering the number of bytes written. A
+/// path past [`crate::FS_PATH_MAX`] is refused as
 /// [`Errno::LengthOutOfRange`] rather than cut.
 #[must_use]
-pub fn encode_drag_spot_reply(
-    out: &mut [u8; WINDOW_DRAG_SPOT_REPLY_MAX],
+pub fn encode_path_reply(
+    out: &mut [u8; WINDOW_PATH_REPLY_MAX],
     result: Result<&str, Errno>,
 ) -> usize {
-    *out = [0u8; WINDOW_DRAG_SPOT_REPLY_MAX];
-    match result.and_then(|path| put_reply_path(out, DRAG_SPOT_REPLY_LEN_OFFSET, path)) {
+    *out = [0u8; WINDOW_PATH_REPLY_MAX];
+    match result.and_then(|path| put_reply_path(out, PATH_REPLY_LEN_OFFSET, path)) {
         Ok(len) => len,
         Err(err) => refused_reply(out, err),
     }
 }
 
-/// Decode a [`WindowRequest::QueryDragSpot`] reply.
+/// Decode a path reply.
 ///
 /// # Errors
 ///
@@ -9364,8 +9391,8 @@ pub fn encode_drag_spot_reply(
 /// * [`Errno::LengthOutOfRange`] for a frame whose length is not the one it
 ///   states, or a path past the bound.
 /// * [`Errno::OutOfRange`] for a path that is empty or not text.
-pub fn decode_drag_spot_reply(bytes: &[u8]) -> Result<&str, Errno> {
-    read_reply_path(bytes, DRAG_SPOT_REPLY_LEN_OFFSET)
+pub fn decode_path_reply(bytes: &[u8]) -> Result<&str, Errno> {
+    read_reply_path(bytes, PATH_REPLY_LEN_OFFSET)
 }
 
 /// Longest reply to a [`WindowRequest::OfferedFile`]: the status word, the
@@ -9626,7 +9653,7 @@ fn put_reply_path(out: &mut [u8], len_offset: usize, path: &str) -> Result<usize
 ///
 /// # Errors
 ///
-/// As [`decode_drag_spot_reply`].
+/// As [`decode_path_reply`].
 fn read_reply_path(bytes: &[u8], len_offset: usize) -> Result<&str, Errno> {
     if bytes.len() >= 4 {
         crate::reply::decode_status_reply(&bytes[..4])?;
@@ -11393,6 +11420,8 @@ const EV_MOVED: u16 = 41;
 const EV_RESTACKED: u16 = 42;
 /// Wire event discriminant of [`WindowEvent::ScrollRequested`].
 const EV_SCROLL_REQUESTED: u16 = 43;
+/// Wire event discriminant of [`WindowEvent::PathPicked`].
+const EV_PATH_PICKED: u16 = 51;
 
 /// Wire pointer-action discriminant of [`PointerAction::Moved`].
 const PTR_MOVED: u16 = 0;
@@ -11557,6 +11586,12 @@ pub enum WindowEvent {
         files: u32,
         /// Files the application opens that were not delegated.
         left_out: u32,
+    },
+    /// The user chose the folder a [`PickPurpose::FolderPath`] pick names: its
+    /// path waits for [`WindowRequest::TakePickedPath`].
+    PathPicked {
+        /// The window whose pick concluded.
+        window_id: u64,
     },
     /// Where the drag a [`WindowRequest::BeginDrag`] began now is, for its
     /// application to answer with a [`WindowRequest::DragVerdict`].
@@ -12316,6 +12351,7 @@ impl WindowEvent {
             | Self::DocumentsFolderRefused { window_id, .. }
             | Self::PickCancelled { window_id }
             | Self::FolderPicked { window_id, .. }
+            | Self::PathPicked { window_id }
             | Self::DragOver { window_id, .. }
             | Self::DragEnded { window_id, .. }
             | Self::SaveOffered { window_id, .. }
@@ -12385,7 +12421,6 @@ impl WindowEvent {
                 put_u64(out, 16, handle);
                 out[24] = u8::from(writable);
             }
-            Self::PickCancelled { .. } => put_u16(out, 6, EV_PICK_CANCELLED),
             Self::DocumentsFolder { handle, .. } => {
                 put_u16(out, 6, EV_DOCUMENTS_FOLDER);
                 put_u64(out, 16, handle);
@@ -12455,17 +12490,17 @@ impl WindowEvent {
             Self::Moved { .. } | Self::Restacked { .. } | Self::ScrollRequested { .. } => {
                 self.write_placement(&mut out);
             }
-            Self::CloseRequested { .. } => {
-                put_u16(&mut out, 6, EV_CLOSE_REQUESTED);
-            }
-            Self::AlternateCloseRequested { .. } => {
-                put_u16(&mut out, 6, EV_ALTERNATE_CLOSE_REQUESTED);
-            }
+            Self::CloseRequested { .. }
+            | Self::AlternateCloseRequested { .. }
+            | Self::PickCancelled { .. }
+            | Self::PathPicked { .. }
+            | Self::Minimized { .. }
+            | Self::RedrawRequested { .. }
+            | Self::ContentReleased { .. } => self.write_id_only(&mut out),
             Self::FilePicked { .. }
             | Self::SubtreePicked { .. }
             | Self::DocumentsFolder { .. }
             | Self::DocumentsFolderRefused { .. }
-            | Self::PickCancelled { .. }
             | Self::FolderPicked { .. } => {
                 self.write_pick(&mut out);
             }
@@ -12475,19 +12510,10 @@ impl WindowEvent {
             Self::TerrainChanged { .. } | Self::LayerPointer { .. } => {
                 self.write_layer_feed(&mut out);
             }
-            Self::Minimized { .. } => {
-                put_u16(&mut out, 6, EV_MINIMIZED);
-            }
             Self::Resized { .. } => self.write_resized(&mut out),
             Self::FramePresented { .. } => self.write_frame_presented(&mut out),
-            Self::RedrawRequested { .. } => {
-                put_u16(&mut out, 6, EV_REDRAW_REQUESTED);
-            }
             Self::OpenRequested { .. } => {
                 put_u16(&mut out, 6, EV_OPEN_REQUESTED);
-            }
-            Self::ContentReleased { .. } => {
-                put_u16(&mut out, 6, EV_CONTENT_RELEASED);
             }
             Self::AppBarDefault | Self::AppBarMenu { .. } | Self::AppBarEntered { .. } => {
                 self.write_app_bar(&mut out);
@@ -12508,6 +12534,23 @@ impl WindowEvent {
             }
         }
         out
+    }
+
+    /// Write an event whose whole payload is its window id — the encoding
+    /// half of [`read_id_only_event`] — into the already-headed frame `out`.
+    /// A no-op for any other event.
+    fn write_id_only(&self, out: &mut [u8; Self::WIRE_LEN]) {
+        let kind = match self {
+            Self::CloseRequested { .. } => EV_CLOSE_REQUESTED,
+            Self::AlternateCloseRequested { .. } => EV_ALTERNATE_CLOSE_REQUESTED,
+            Self::PickCancelled { .. } => EV_PICK_CANCELLED,
+            Self::PathPicked { .. } => EV_PATH_PICKED,
+            Self::Minimized { .. } => EV_MINIMIZED,
+            Self::RedrawRequested { .. } => EV_REDRAW_REQUESTED,
+            Self::ContentReleased { .. } => EV_CONTENT_RELEASED,
+            _ => return,
+        };
+        put_u16(out, 6, kind);
     }
 
     /// Write a move's or a restack's own operand block into the
@@ -13377,6 +13420,7 @@ fn read_id_only_event(
         EV_CLOSE_REQUESTED => WindowEvent::CloseRequested { window_id },
         EV_ALTERNATE_CLOSE_REQUESTED => WindowEvent::AlternateCloseRequested { window_id },
         EV_PICK_CANCELLED => WindowEvent::PickCancelled { window_id },
+        EV_PATH_PICKED => WindowEvent::PathPicked { window_id },
         EV_MINIMIZED => WindowEvent::Minimized { window_id },
         EV_REDRAW_REQUESTED => WindowEvent::RedrawRequested { window_id },
         EV_CONTENT_RELEASED => WindowEvent::ContentReleased { window_id },
@@ -13519,25 +13563,25 @@ mod tests {
 
     use super::{
         app_bar_wire_len, decode_clipboard_reply, decode_connect_reply, decode_cursor_sets_reply,
-        decode_drag_spot_reply, decode_drop_target_reply, decode_hand_over_reply,
-        decode_handle_reply, decode_menu_text_reply, decode_notify_sources_reply,
-        decode_offered_items_reply, decode_open_target_reply, decode_picked_name_reply,
+        decode_drop_target_reply, decode_hand_over_reply, decode_handle_reply,
+        decode_menu_text_reply, decode_notify_sources_reply, decode_offered_items_reply,
+        decode_open_target_reply, decode_path_reply, decode_picked_name_reply,
         decode_terrain_reply, decode_wallpapers_reply, encode_clipboard_reply,
-        encode_connect_reply, encode_cursor_sets_reply, encode_drag_spot_reply,
-        encode_drop_target_reply, encode_hand_over_reply, encode_handle_reply,
-        encode_menu_text_reply, encode_notify_sources_reply, encode_offered_items_reply,
-        encode_open_target_reply, encode_picked_name_reply, encode_terrain_reply,
-        encode_wallpapers_reply, hand_over_wire_len, open_menu_wire_len, put_i32, put_u16, put_u32,
-        put_u64, read_i32, read_u16, read_u32, AppBar, AppBarClick, AppMenu, AppMenuEntry,
-        AppMenuEntryText, AppMenuIconView, AppMenuItem, AppMenuItemId, AppMenuLabel, AppMenuMark,
-        AppMenuReason, AppMenuRole, AppMenuRow, AppMenuRowView, AppMenuShortcut, AppMenuSymbol,
-        BundleRunPath, ClipboardHeld, ClipboardKind, CursorShape, DocumentName, DragAt, DragItems,
-        DropOperation, DropSite, DropTarget, HandOverDocument, HandOverOutcome, HandOverTarget,
-        IconAsset, KeyboardMode, LayerDepth, MenuAnchor, MenuOutcome, MenuOwner, MenuRefusal,
-        OfferDrop, OfferedItem, OpenTarget, PaneName, PickPurpose, PinchPhase, PointerAction,
-        SaveFormat, SaveFormats, TerrainPlate, TooltipText, WallpaperEntry, WindowEvent,
-        WindowRegion, WindowRequest, WindowSizeState, WindowSizing, WindowTitle,
-        APP_BAR_CLICK_OFFSET, APP_BAR_MAX_WIRE_LEN, APP_BAR_ROWS_OFFSET, APP_BAR_ROW_COUNT_OFFSET,
+        encode_connect_reply, encode_cursor_sets_reply, encode_drop_target_reply,
+        encode_hand_over_reply, encode_handle_reply, encode_menu_text_reply,
+        encode_notify_sources_reply, encode_offered_items_reply, encode_open_target_reply,
+        encode_path_reply, encode_picked_name_reply, encode_terrain_reply, encode_wallpapers_reply,
+        hand_over_wire_len, open_menu_wire_len, put_i32, put_u16, put_u32, put_u64, read_i32,
+        read_u16, read_u32, AppBar, AppBarClick, AppMenu, AppMenuEntry, AppMenuEntryText,
+        AppMenuIconView, AppMenuItem, AppMenuItemId, AppMenuLabel, AppMenuMark, AppMenuReason,
+        AppMenuRole, AppMenuRow, AppMenuRowView, AppMenuShortcut, AppMenuSymbol, BundleRunPath,
+        ClipboardHeld, ClipboardKind, CursorShape, DocumentName, DragAt, DragItems, DropOperation,
+        DropSite, DropTarget, HandOverDocument, HandOverOutcome, HandOverTarget, IconAsset,
+        KeyboardMode, LayerDepth, MenuAnchor, MenuOutcome, MenuOwner, MenuRefusal, OfferDrop,
+        OfferedItem, OpenTarget, PaneName, PickPurpose, PinchPhase, PointerAction, SaveFormat,
+        SaveFormats, TerrainPlate, TooltipText, WallpaperEntry, WindowEvent, WindowRegion,
+        WindowRequest, WindowSizeState, WindowSizing, WindowTitle, APP_BAR_CLICK_OFFSET,
+        APP_BAR_MAX_WIRE_LEN, APP_BAR_ROWS_OFFSET, APP_BAR_ROW_COUNT_OFFSET,
         APP_BAR_TEXT_LEN_OFFSET, APP_MENU_ENTRY_MAX, APP_MENU_KIND_SEPARATOR,
         APP_MENU_KIND_SUBMENU, APP_MENU_LABEL_MAX, APP_MENU_MAX_DEPTH, APP_MENU_MAX_ROWS,
         APP_MENU_MAX_TOTAL_ROWS, APP_MENU_REASON_MAX, APP_MENU_ROW_ENTRY_LEN_OFFSET,
@@ -13580,13 +13624,13 @@ mod tests {
         TAKE_APP_BAR_TEXT_WIRE_LEN, TAKE_OPEN_TARGET_WIRE_LEN, TITLED_MENU_ROWS,
         TITLED_MENU_ROW_COUNT, TITLED_MENU_TEXT_LEN, TITLED_MENU_TITLE_LEN, TOOLTIP_TEXT_MAX,
         WALLPAPERS_REPLY_COUNT_OFFSET, WINDOW_BACKDROP_BLUR_MAX_PX, WINDOW_CONNECT_REPLY_LEN,
-        WINDOW_CURSOR_SETS_REPLY_MAX, WINDOW_DRAG_SPOT_REPLY_MAX, WINDOW_DROP_TARGET_REPLY_MAX,
-        WINDOW_ENDPOINT, WINDOW_EVENT_MAGIC, WINDOW_HANDLE_REPLY_LEN, WINDOW_HAND_OVER_REPLY_LEN,
+        WINDOW_CURSOR_SETS_REPLY_MAX, WINDOW_DROP_TARGET_REPLY_MAX, WINDOW_ENDPOINT,
+        WINDOW_EVENT_MAGIC, WINDOW_HANDLE_REPLY_LEN, WINDOW_HAND_OVER_REPLY_LEN,
         WINDOW_ID_WIRE_LEN, WINDOW_MAX_FRAMES, WINDOW_MENU_TEXT_REPLY_MAX,
         WINDOW_NOTIFY_SOURCES_REPLY_MAX, WINDOW_OFFERED_ITEMS_REPLY_MAX,
-        WINDOW_OPEN_TARGET_REPLY_MAX, WINDOW_PANE_NAME_MAX, WINDOW_PICKED_NAME_REPLY_MAX,
-        WINDOW_PREVIEW_MAX_SIDE, WINDOW_REQUEST_MAGIC, WINDOW_TERRAIN_REPLY_MAX, WINDOW_TITLE_MAX,
-        WINDOW_WALLPAPERS_REPLY_MAX,
+        WINDOW_OPEN_TARGET_REPLY_MAX, WINDOW_PANE_NAME_MAX, WINDOW_PATH_REPLY_MAX,
+        WINDOW_PICKED_NAME_REPLY_MAX, WINDOW_PREVIEW_MAX_SIDE, WINDOW_REQUEST_MAGIC,
+        WINDOW_TERRAIN_REPLY_MAX, WINDOW_TITLE_MAX, WINDOW_WALLPAPERS_REPLY_MAX,
     };
     use super::{
         DocumentsRefusal, ScrollAxis, ScrollBarPlace, ScrollBars, ScrollRequest, ScrollSpan,
@@ -13610,8 +13654,9 @@ mod tests {
     };
     use super::{
         decode_picked_file_reply, encode_picked_file_reply, PickedFile,
-        PICKED_FILE_REPLY_HANDLE_OFFSET, PICK_PURPOSE_FOLDER, PICK_PURPOSE_IMPORT,
-        PICK_PURPOSE_SUBTREE, WINDOW_FOLDER_PICK_MAX, WINDOW_PICKED_FILE_REPLY_MAX,
+        PICKED_FILE_REPLY_HANDLE_OFFSET, PICK_PURPOSE_FOLDER, PICK_PURPOSE_FOLDER_PATH,
+        PICK_PURPOSE_IMPORT, PICK_PURPOSE_SUBTREE, WINDOW_FOLDER_PICK_MAX,
+        WINDOW_PICKED_FILE_REPLY_MAX,
     };
     use super::{
         decode_screensaver_reply, encode_screensaver_reply, SaverOrigin, SaverStanding,
@@ -14175,7 +14220,12 @@ mod tests {
     /// The pick and drag requests [`each_request`] visits: each purpose, with
     /// the narrowest and widest name.
     fn each_pick_request(visit: &mut impl FnMut(WindowRequest)) {
-        for purpose in [PickPurpose::Open, PickPurpose::Import, PickPurpose::Subtree] {
+        for purpose in [
+            PickPurpose::Open,
+            PickPurpose::Import,
+            PickPurpose::Subtree,
+            PickPurpose::FolderPath,
+        ] {
             visit(WindowRequest::PickFile {
                 window_id: 9,
                 purpose,
@@ -14217,6 +14267,7 @@ mod tests {
         }
         visit(WindowRequest::TakePickedName { window_id: 9 });
         visit(WindowRequest::TakePickedFile { window_id: 9 });
+        visit(WindowRequest::TakePickedPath { window_id: 9 });
         visit(WindowRequest::PickFile {
             window_id: 9,
             purpose: PickPurpose::Folder,
@@ -16849,6 +16900,7 @@ mod tests {
             PICK_PURPOSE_FOLDER,
             PICK_PURPOSE_SUBTREE,
             PICK_PURPOSE_IMPORT,
+            PICK_PURPOSE_FOLDER_PATH,
         ] {
             let mut lying = named.frame();
             lying[PICK_PURPOSE_OFFSET] = purpose;
@@ -16930,7 +16982,7 @@ mod tests {
         assert_eq!(WindowRequest::from_bytes(&frame[..len]), Ok(save));
 
         let mut unknown = frame;
-        unknown[PICK_PURPOSE_OFFSET] = PICK_PURPOSE_SUBTREE + 1;
+        unknown[PICK_PURPOSE_OFFSET] = PICK_PURPOSE_FOLDER_PATH + 1;
         assert_eq!(
             WindowRequest::from_bytes(&unknown[..len]),
             Err(Errno::OutOfRange)
@@ -18086,33 +18138,27 @@ mod tests {
     }
 
     #[test]
-    fn a_drag_spot_reply_round_trips_and_refuses_a_frame_that_misstates_it() {
-        let mut out = [0u8; WINDOW_DRAG_SPOT_REPLY_MAX];
+    fn a_path_reply_round_trips_and_refuses_a_frame_that_misstates_it() {
+        let mut out = [0u8; WINDOW_PATH_REPLY_MAX];
         let mut widest = "d".repeat(crate::FS_PATH_MAX - 1);
         widest.insert(0, '/');
         for path in ["/Users/ann/Desktop", widest.as_str()] {
-            let len = encode_drag_spot_reply(&mut out, Ok(path));
-            assert_eq!(decode_drag_spot_reply(&out[..len]), Ok(path));
+            let len = encode_path_reply(&mut out, Ok(path));
+            assert_eq!(decode_path_reply(&out[..len]), Ok(path));
             assert_eq!(
-                decode_drag_spot_reply(&out[..len - 1]),
+                decode_path_reply(&out[..len - 1]),
                 Err(Errno::LengthOutOfRange)
             );
         }
         let mut too_long = "d".repeat(crate::FS_PATH_MAX);
         too_long.insert(0, '/');
-        let len = encode_drag_spot_reply(&mut out, Ok(&too_long));
-        assert_eq!(
-            decode_drag_spot_reply(&out[..len]),
-            Err(Errno::LengthOutOfRange)
-        );
-        let len = encode_drag_spot_reply(&mut out, Err(Errno::NotFound));
-        assert_eq!(decode_drag_spot_reply(&out[..len]), Err(Errno::NotFound));
-        let len = encode_drag_spot_reply(&mut out, Ok(""));
-        assert_eq!(decode_drag_spot_reply(&out[..len]), Err(Errno::OutOfRange));
-        assert_eq!(
-            decode_drag_spot_reply(&out[..3]),
-            Err(Errno::BufferTooSmall)
-        );
+        let len = encode_path_reply(&mut out, Ok(&too_long));
+        assert_eq!(decode_path_reply(&out[..len]), Err(Errno::LengthOutOfRange));
+        let len = encode_path_reply(&mut out, Err(Errno::NotFound));
+        assert_eq!(decode_path_reply(&out[..len]), Err(Errno::NotFound));
+        let len = encode_path_reply(&mut out, Ok(""));
+        assert_eq!(decode_path_reply(&out[..len]), Err(Errno::OutOfRange));
+        assert_eq!(decode_path_reply(&out[..3]), Err(Errno::BufferTooSmall));
     }
 
     #[test]
@@ -19387,6 +19433,7 @@ mod tests {
                 writable: true,
             },
             WindowEvent::PickCancelled { window_id: 4 },
+            WindowEvent::PathPicked { window_id: 4 },
             WindowEvent::DragEnded {
                 window_id: 4,
                 site: DropSite::Application,
@@ -21067,9 +21114,14 @@ mod tests {
         let mut unflagged = picked;
         unflagged[24] = 2;
         assert_eq!(WindowEvent::from_bytes(&unflagged), Err(Errno::OutOfRange));
-        let mut cancelled = WindowEvent::PickCancelled { window_id: 4 }.to_le_bytes();
-        cancelled[16] = 1;
-        assert_eq!(WindowEvent::from_bytes(&cancelled), Err(Errno::BadMagic));
+        for bare in [
+            WindowEvent::PickCancelled { window_id: 4 },
+            WindowEvent::PathPicked { window_id: 4 },
+        ] {
+            let mut dirty = bare.to_le_bytes();
+            dirty[16] = 1;
+            assert_eq!(WindowEvent::from_bytes(&dirty), Err(Errno::BadMagic));
+        }
     }
 
     #[test]

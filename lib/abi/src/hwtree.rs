@@ -844,10 +844,10 @@ pub const HW_TREE_READ_START: usize = 64 * 1024;
 /// A reserved block of call-endpoint ids, one per hardware-tree node id.
 ///
 /// The block spans the whole `u32` node-id space above its base, so the
-/// mapping is collision-free by construction. Every block is reserved
-/// ([`crate::ipc::is_reserved_endpoint`]) because binding one of its ids is
-/// authorised by a duty on one specific node: a squatter serving it first
-/// would answer that node's clients with forgeries.
+/// mapping is collision-free by construction. Every block is reserved to the
+/// system account ([`crate::ipc::reserved_owner`]) because binding one of its
+/// ids is authorised by a duty on one specific node: a squatter serving it
+/// first would answer that node's clients with forgeries.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct NodeEndpointBlock {
     base: u64,

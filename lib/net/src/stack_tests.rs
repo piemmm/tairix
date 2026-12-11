@@ -165,63 +165,39 @@ fn dhcp_out(frame: &[u8]) -> Option<(u16, u16, Vec<u8>)> {
     Some((dg.source_port, dg.destination_port, dg.payload.to_vec()))
 }
 
-/// Build a server→client DHCP reply frame (broadcast at layer 2, since the
-/// client has no address yet): BOOTREPLY with the given type and options,
-/// wrapped in UDP(67→68)/IPv4(server→255.255.255.255)/Ethernet.
+/// A server→client DHCP reply frame of type `msg`, broadcast since the client
+/// has no address yet, naming two resolvers and two time servers.
 fn dhcp_server_frame(msg: u8, xid: u32, lease_secs: Option<u32>) -> Vec<u8> {
-    let mut dhcp = alloc::vec![0u8; 240];
-    dhcp[0] = 2; // BOOTREPLY
-    dhcp[1] = 1; // htype Ethernet
-    dhcp[2] = 6; // hlen
-    dhcp[4..8].copy_from_slice(&xid.to_be_bytes());
-    dhcp[16..20].copy_from_slice(&DHCP_LEASED.octets());
-    dhcp[28..34].copy_from_slice(&MAC_A.0);
-    dhcp[236..240].copy_from_slice(&[99, 130, 83, 99]);
-    let mut opt = |code: u8, data: &[u8]| {
-        dhcp.push(code);
-        dhcp.push(u8::try_from(data.len()).expect("fits"));
-        dhcp.extend_from_slice(data);
+    use crate::dhcp::{opt, server, MessageType, MAX_MESSAGE_LEN};
+    let pair = |a: Ipv4Addr, b: Ipv4Addr| {
+        let mut both = [0u8; 8];
+        both[..4].copy_from_slice(&a.octets());
+        both[4..].copy_from_slice(&b.octets());
+        both
     };
-    opt(53, &[msg]);
-    opt(54, &DHCP_SERVER.octets());
-    opt(1, &DHCP_MASK.octets());
-    opt(3, &DHCP_SERVER.octets());
-    // DNS servers (option 6): two addresses, concatenated four-octet each.
-    let mut dns = [0u8; 8];
-    dns[..4].copy_from_slice(&DHCP_DNS_1.octets());
-    dns[4..].copy_from_slice(&DHCP_DNS_2.octets());
-    opt(6, &dns);
-    // Time servers (option 42), same four-octet concatenation.
-    let mut ntp = [0u8; 8];
-    ntp[..4].copy_from_slice(&DHCP_NTP_1.octets());
-    ntp[4..].copy_from_slice(&DHCP_NTP_2.octets());
-    opt(42, &ntp);
-    if let Some(l) = lease_secs {
-        opt(51, &l.to_be_bytes());
+    let (dns, ntp) = (pair(DHCP_DNS_1, DHCP_DNS_2), pair(DHCP_NTP_1, DHCP_NTP_2));
+    let (server_id, mask) = (DHCP_SERVER.octets(), DHCP_MASK.octets());
+    let lease = lease_secs.map(u32::to_be_bytes);
+    let mut options: Vec<(u8, &[u8])> = alloc::vec![
+        (opt::SERVER_ID, &server_id[..]),
+        (opt::SUBNET_MASK, &mask[..]),
+        (opt::ROUTER, &server_id[..]),
+        (opt::DOMAIN_NAME_SERVER, &dns[..]),
+        (opt::NTP_SERVER, &ntp[..]),
+    ];
+    if let Some(lease) = &lease {
+        options.push((opt::LEASE_TIME, &lease[..]));
     }
-    dhcp.push(255);
-    let src = DHCP_SERVER;
-    let dst = Ipv4Addr::BROADCAST;
-    let mut udpbuf = alloc::vec![0u8; crate::udp::UDP_HEADER_LEN + dhcp.len()];
-    crate::udp::write(
-        crate::udp::Pseudo::V4 {
-            source: src,
-            destination: dst,
-        },
-        67,
-        68,
-        &dhcp,
-        &mut udpbuf,
-    )
-    .expect("udp");
-    let ip = Ipv4Header::new(src, dst, crate::udp::PROTOCOL_UDP);
-    let mut packet = alloc::vec![0u8; IPV4_HEADER_LEN + udpbuf.len()];
-    ip.write(&mut packet, udpbuf.len()).expect("ipv4");
-    packet[IPV4_HEADER_LEN..].copy_from_slice(&udpbuf);
-    let mut frame = alloc::vec![0u8; ETHERNET_HEADER_LEN + packet.len()];
-    write_header(&mut frame, BROADCAST, MAC_B, ETHERTYPE_IPV4).expect("eth");
-    frame[ETHERNET_HEADER_LEN..].copy_from_slice(&packet);
-    frame
+    let reply = server::ServerReply {
+        message_type: MessageType::from_code(msg).expect("a message type"),
+        xid,
+        your_addr: DHCP_LEASED,
+        chaddr: MAC_A,
+        options: &options,
+    };
+    let mut message = [0u8; MAX_MESSAGE_LEN];
+    let len = server::write_reply(&reply, &mut message).expect("the reply fits");
+    server::broadcast(&message[..len], (DHCP_SERVER, MAC_B), 0).expect("framed")
 }
 
 /// The client's outstanding transaction id, read from the DISCOVER it

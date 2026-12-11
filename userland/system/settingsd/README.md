@@ -26,9 +26,10 @@ service takes the document as it stands — the administrator's layer at
 `/System/Settings/…` where one exists, else the image's default at
 `/System/Defaults/…` — applies every setting through the document's own engine,
 and replaces the administrator's layer whole and at once (`tairix_rt::replace_file`).
-Any setting refused, a name given twice, or a document its engine cannot read
-writes nothing at all. Requests are served one at a time, so two programs
-changing one document at once lose neither change.
+Any setting refused, a name given twice, a document its engine cannot read, or
+a change that leaves the document as it stands writes nothing at all. Requests
+are served one at a time, so two programs changing one document at once lose
+neither change.
 
 The service never tells the running network stack about a change: the tool that
 asked holds `CAP_NET_ADMIN` and does that itself.

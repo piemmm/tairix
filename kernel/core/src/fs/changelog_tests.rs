@@ -422,3 +422,68 @@ fn a_full_trail_forgets_the_binding_resolved_longest_ago() {
     assert!(trail.binding_of(2).is_none(), "the oldest went");
     assert!(trail.binding_of(100).is_some());
 }
+
+/// What `node`'s journal holds for `watcher`, drained, each name with whether
+/// it arrived.
+fn drained_arrivals(table: &VolumeWatch, node: NodeId, watcher: u64) -> Vec<(String, bool)> {
+    match table
+        .take(node.raw(), watcher, usize::MAX, false)
+        .expect("copies out")
+    {
+        Some(Drain::Names { names, upto, .. }) => {
+            table.commit(node.raw(), watcher, upto, 0);
+            names
+                .iter()
+                .zip(names.arrivals())
+                .map(|(n, arrived)| (String::from_utf8(n.to_vec()).expect("utf-8"), arrived))
+                .collect()
+        }
+        _ => alloc::vec::Vec::new(),
+    }
+}
+
+#[test]
+fn a_name_made_or_renamed_into_a_directory_arrives_and_one_renamed_over_does_not() {
+    let (claim, table) = claimed();
+    let w = arm(&table, DIR);
+    let parent = arm(&table, DIR2);
+    let mut log = ChangeLog::new(claim);
+    log.added(DIR, b"made.txt", Some(FILE));
+    log.resolved(SUB, DIR, b"sub");
+    log.added(SUB, b"inside.txt", None);
+    assert_eq!(
+        drained_arrivals(&table, DIR, w),
+        [
+            (String::from("made.txt"), true),
+            (String::from("sub"), false)
+        ],
+        "a subfolder's entry only changes when something arrives inside it"
+    );
+    log.renamed((DIR, b"made.txt"), (DIR, b"moved.txt"), Some(FILE), None);
+    assert_eq!(
+        drained_arrivals(&table, DIR, w),
+        [
+            (String::from("made.txt"), false),
+            (String::from("moved.txt"), true)
+        ]
+    );
+    log.renamed(
+        (DIR, b"moved.txt"),
+        (DIR2, b"taken.txt"),
+        Some(FILE),
+        Some(SUB),
+    );
+    assert_eq!(
+        drained_arrivals(&table, DIR2, parent),
+        [(String::from("taken.txt"), false)],
+        "a name that already named something did not arrive"
+    );
+    log.removed(DIR, b"other", None);
+    assert_eq!(
+        drained_arrivals(&table, DIR, w),
+        [
+            (String::from("moved.txt"), false),
+            (String::from("other"), false)
+        ]
+    );
+}

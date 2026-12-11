@@ -146,15 +146,23 @@ pub const SERVICE_ENROLMENT_REVOKED: EventId = EventId(9_028);
 pub const CONDITION_WITHDRAWN: EventId = EventId(9_029);
 /// A `notify` service had not announced readiness when its window closed, so
 /// it was forced down as having failed to start; its restart policy decides
-/// whether it comes back, and nothing waits on it meanwhile.
+/// whether it comes back, and what is ordered after it no longer waits on it.
 pub const SERVICE_READY_TIMEOUT: EventId = EventId(9_030);
+/// A service's process that is still there could not be forced down: the kill
+/// is sent again each second until it lands or the process is reaped. Stated
+/// once for a run of such failures.
+pub const SERVICE_KILL_FAILED: EventId = EventId(9_031);
+/// A service the image ships off was **started because the administrator's
+/// enrolment override became readable** and enables it: the counterpart of
+/// [`SERVICE_ENROLMENT_REVOKED`] for a service the administrator turned on.
+pub const SERVICE_ENROLMENT_ADOPTED: EventId = EventId(9_032);
 
 /// Every event id this crate emits, in numeric order.
 ///
 /// One list, so the uniqueness/range checks and the message table's coverage
 /// check cannot disagree about which ids exist — an id missing from here would
 /// otherwise render as the generic fallback with nothing to catch it.
-pub const ALL: [EventId; 29] = [
+pub const ALL: [EventId; 31] = [
     SERVICE_STARTED,
     SERVICE_START_FAILED,
     SERVICE_SKIPPED,
@@ -184,6 +192,8 @@ pub const ALL: [EventId; 29] = [
     SERVICE_ENROLMENT_REVOKED,
     CONDITION_WITHDRAWN,
     SERVICE_READY_TIMEOUT,
+    SERVICE_KILL_FAILED,
+    SERVICE_ENROLMENT_ADOPTED,
 ];
 
 #[cfg(test)]

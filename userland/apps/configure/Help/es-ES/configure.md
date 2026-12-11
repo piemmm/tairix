@@ -4,7 +4,7 @@ configure — leer y establecer los ajustes de la máquina
 
 ## SYNOPSIS
 
-`configure [<key> [<value> [<key> <value>]...]]`
+`configure [<key> [<value> [<key> <value>]...] [--expect <key>=<value>]...]`
 
 ## DESCRIPTION
 
@@ -40,6 +40,11 @@ válidas y no cambia nada.
   máquina que no puede ejecutar ninguna; `text` inicia el shell de la
   cuenta — el escritorio solo se ejecuta desde un inicio de sesión
   gráfico.
+- `os.hostname` — un nombre de host, como `desk` o `desk.example.org`:
+  el nombre de este equipo, `tairix` de forma predeterminada. Las redes
+  configuradas para publicar anuncian el equipo por la primera etiqueta
+  del nombre, y su servidor de archivos responde a esa etiqueta; ambos
+  siguen un cambio al instante.
 - `cache.all` — `on` u `off`: el conmutador maestro de caché. `on` (el
   valor por defecto) deja que cada clase de caché de abajo siga su
   propio ajuste; `off` es un techo que desactiva toda caché en memoria
@@ -206,8 +211,45 @@ ningún mensaje que retire una. Una interfaz guardada sin `match.mac` ni
 `match.node` nunca puede vincularse a un dispositivo, así que se guarda
 y se indica el rechazo.
 
+Una clave que no está en ninguna de las dos listas se busca en un tercer
+registro: las carpetas que este equipo comparte en la red, guardadas en
+`/System/Settings/Sharing/shares.conf`. Sus claves se escriben
+`share.<id>.<setting>`, donde `<id>` es un nombre corto que usted elige
+para el recurso compartido — como máximo 16 letras minúsculas, dígitos y
+`-` — y `<setting>` es uno de los siguientes:
+
+- `name` — el nombre con el que otros equipos llegan al recurso: como
+  máximo 80 caracteres, ninguno de `\ / : * ? " < > |`, sin `$` al final
+  y distinto del nombre de cualquier otro recurso, sin distinguir
+  mayúsculas de minúsculas.
+- `path` — la carpeta compartida, bajo `/Users` o `/Storage`.
+- `user.<uid>` — `rw`, `ro` o `none`: hasta dónde llega el acceso al
+  recurso de la cuenta con ese identificador de usuario.
+- `group.<gid>` — lo mismo para los miembros de ese grupo.
+- `others` — lo mismo para cualquier otra cuenta.
+
+La entrada propia de una cuenta decide hasta dónde llega su acceso a un
+recurso; si no la hay, la entrada más generosa entre las de sus grupos;
+si tampoco las hay, `others`; y si tampoco existe, la cuenta no tiene
+acceso. Un recurso compartido nunca hace más que restringir lo que una
+cuenta puede hacer: un archivo que la cuenta no puede cambiar sigue sin
+cambios en un recurso en el que puede escribir.
+
+Cualquier cuenta puede leer los recursos compartidos; solo un administrador
+puede cambiarlos. Como los ajustes de red, no tienen valores por defecto,
+así que un valor vacío elimina un ajuste, y un recurso al que se le
+eliminan todos los ajustes deja de compartirse. Cada recurso necesita un
+nombre y una carpeta: un cambio que dejaría a un recurso sin nombre o
+sin carpeta se rechaza y no se guarda nada.
+
 ## OPTIONS
 
+- `--expect <key>=<value>` — cambiar `<key>` solo mientras aún tenga el
+  valor `<value>`. Si otro cambio lo ha modificado desde entonces, no se
+  cambia nada en absoluto, y `configure` indica qué ajustes cambiaron y
+  qué valor tienen ahora. Dé una por cada clave cuyo valor actual se usó
+  para decidir el cambio; la clave debe ser una de las que establece la
+  línea de órdenes.
 - `-h, -?` — mostrar la ayuda breve de esta orden.
 
 ## EXAMPLES
@@ -234,6 +276,12 @@ y se indica el rechazo.
   — pasar `wan` del direccionamiento estático a DHCP.
 - `configure wan.dns.servers 9.9.9.9,2001:db8::53` — establecer los
   servidores DNS recursivos que se usarán en `wan`.
+- `configure --expect smb.dialect.floor=3.0 smb.dialect.floor 3.1.1` —
+  elevar el mínimo de SMB, salvo que alguien más lo haya cambiado antes.
+- `configure share.photos.name 'Family Photos' share.photos.path /Users/ada/Pictures share.photos.others ro`
+  — compartir una carpeta que cualquier cuenta puede leer.
+- `configure share.photos.user.1001 rw` — permitir que la cuenta con el
+  identificador de usuario 1001 cambie los archivos de ese recurso.
 
 ## EXIT STATUS
 
@@ -241,9 +289,10 @@ y se indica el rechazo.
 - `1` — los ajustes no se pudieron leer o cambiar (por ejemplo, quien
   llama no puede cambiar los ajustes de la máquina, o no puede leer sus
   ajustes de red), la clave es desconocida, el valor está fuera del
-  conjunto de la clave, el cambio dejaría incoherente la configuración
-  de red, o la salida no se pudo entregar. Una línea de órdenes no
-  entendida también termina con `1`.
+  conjunto de la clave, el cambio dejaría la configuración de red o los
+  recursos compartidos en un estado incoherente, un ajuste ya no tenía el
+  valor que nombraba un `--expect`, o la salida no se pudo entregar. Una
+  línea de órdenes no entendida también termina con `1`.
 
 ## ENVIRONMENT
 

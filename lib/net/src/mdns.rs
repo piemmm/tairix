@@ -131,8 +131,9 @@ pub const MAX_RECORDS_PER_SOURCE: usize = 256;
 /// name can displace nothing held under another.
 pub const MAX_RECORDS_PER_KEY: usize = 256;
 
-/// The largest number of records one interface may publish.
-pub const MAX_PUBLISHED: usize = 64;
+/// The largest number of records one interface may publish: what the pending
+/// answer's bitmap indexes.
+pub const MAX_PUBLISHED: usize = 256;
 
 /// The largest number of distinct continuous questions one interface may ask.
 ///

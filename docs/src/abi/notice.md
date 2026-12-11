@@ -52,7 +52,8 @@ blocking I/O an interactive surface may not perform.
 | `Network` | how many times an interface's presence, link, addresses, address states or the servers its leases name changed (`u64`, 8 bytes) | the network stack | the Switchboard, which re-reads the interfaces for the bar's network signal; the clock service, which reads the time servers the network offers again; `ping`, `traceroute` and `telnet`, which wait on it for a route rather than a timer |
 | `DisplayOutput` | how many times the display's output arrived, left or ran another mode (`u64`, 8 bytes) | the display service | the desktop session and the login screen, which re-read the output and follow it, and login's text prompt, which gives way to a graphical login once one can start |
 | `CueAuthority` | the cue authority's process instance (`ProcId`, 16 bytes) | the cue authority, naming itself | the desktop session, which hands its user's chosen sound files to that instance |
-| `Configuration` | how many times what the machine's settings documents hold moved (`u64`, 8 bytes) | the settings service | the clock service, which reads the documents again itself; the cooling and network-share services and the Settings application, which read the store again through the ungated `SYSTEM_CONFIG` query |
+| `Configuration` | how many times what the machine's settings documents hold moved (`u64`, 8 bytes) | the settings service | the clock, cooling and network-share services and the Settings application, which read the store again from the kernel (`system_config_read`) |
+| `Services` | how many times a service's enrolment or state moved (`u64`, 8 bytes) | the service manager (PID 1) | the Settings application's Sharing pane, which asks each sharing service's state again (`SERVICE_STATE`) |
 
 The set is closed and deliberately small. A topic exists only where a *state*
 must be agreed; an occurrence a subscriber must witness individually — a
@@ -108,16 +109,22 @@ Publishing is authorised per topic, and no topic needed a new capability:
 - **`Configuration`** admits only the process bound to `SETTINGS_ENDPOINT` —
   the settings service, the documents' one writer, so no program can fake or
   hide a change to them.
+- **`Services`** admits only the process bound to `SERVICE_CONTROL_ENDPOINT` —
+  the service manager, which holds every service's enrolment and state, so no
+  program can fake or hide a service starting or stopping.
 - **`Mounts`**, **`MemoryPressure`** and **`DisplayLease`** are kernel-owned: a
   userland publish to any of them is refused with `PermissionDenied`.
 
-Each rendezvous a topic is gated on is bound only by its own service's account
-([reserved rendezvous](../architecture/ipc.md#reserved-rendezvous)), so no
-other service can take one while its service restarts and publish in its name.
+Each rendezvous a topic is gated on is bound only by its owner
+([reserved rendezvous](../architecture/ipc.md#reserved-rendezvous)): a
+service's by that service's account, so no other service can take one while
+its service restarts and publish in its name; the display rendezvous
+`DisplayOutput` is gated on by the system account, which every driver runs
+as.
 
 *Reading* is ungated for every topic but one. `Desktop`, `Mounts`,
 `MemoryPressure`, `AudioCapture`, `AudioDevices`, `Network`, `DisplayOutput`,
-`CueAuthority` and `Configuration` are machine-wide facts no principal owns — whether a sound
+`CueAuthority`, `Configuration` and `Services` are machine-wide facts no principal owns — whether a sound
 device is in use is public on every system, the network and output edges say
 only that something moved, never what, and a service's instance is a name to
 hand things to, which grants nothing — so gating them would only force
@@ -176,6 +183,9 @@ Each generation comes from its topic's own source of truth:
   differs from its last reading — after it serves calls, and on each `Mounts`
   edge until both documents are readable, so the root holding the
   administrator's layer arriving is a move.
+- `Services`' is bumped whenever the service manager's count of moves does:
+  a service's state changing, an enrolment or administrator's layer changing
+  which services run, and a service the boot skipped being admitted.
 
 A counted topic outlives its publisher, and publishing the value in force wakes
 nobody, so a restarted service counting from zero could repeat the count its

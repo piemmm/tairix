@@ -943,6 +943,81 @@ const ENCRYPTED_ROOT: tairix_test_encrypted_root_image::RootProtection<'static> 
 /// record (`EventId(4139)`), which can only follow `continue`
 /// resuming the normal unlock and that unlock mounting the encrypted `ARXFS`
 /// root.
+/// The SMB sharing vertical's dialogue. Each `printf '…-%s'` marker appears
+/// only in its command's output, never in the typed line's echo.
+const SMBD_SCRIPT: &[(&str, Duration, &str)] = &[
+    ("ARXFS passphrase: ", Duration::ZERO, UNLOCK_PASSPHRASE_LINE),
+    ("Username:", Duration::ZERO, SESSION_USERNAME_LINE),
+    ("Password", Duration::ZERO, SESSION_PASSWORD_LINE),
+    (
+        "root@tairix ~% ",
+        Duration::ZERO,
+        "usermod --smb-sign-in on root && printf 'sign-in-%s\\n' waiting\n",
+    ),
+    // Sign-in keeps no hash until the password next reaches login.
+    ("sign-in-waiting", Duration::ZERO, "exit\n"),
+    ("Username:", Duration::ZERO, SESSION_USERNAME_LINE),
+    ("Password", Duration::ZERO, SESSION_PASSWORD_LINE),
+    (
+        "root@tairix ~% ",
+        Duration::ZERO,
+        "configure share.t.name T share.t.path /Users/root/Home share.t.others rw \
+         share.r.name R share.r.path /Users/root/Home share.r.others ro \
+         && printf 'shares-%s\\n' written\n",
+    ),
+    (
+        "shares-written",
+        Duration::ZERO,
+        "printf 'local-%s\\n' copy > /Users/root/Home/local.txt \
+         && printf 'kept\\n' > /Users/root/Home/secret.txt \
+         && chmod 000 /Users/root/Home/secret.txt && servicectl enable smbd\n",
+    ),
+    // The server's own record that it listens.
+    (
+        SMBD_LISTENING_MARKER,
+        Duration::ZERO,
+        "mount -t smb -o user=root //127.0.0.1/T /Storage/t\n",
+    ),
+    (
+        "Password for root on //127.0.0.1/T: ",
+        Duration::ZERO,
+        SESSION_PASSWORD_LINE,
+    ),
+    // The server's own record of the tree it connected.
+    (
+        SMBD_TREE_MARKER,
+        Duration::ZERO,
+        "printf 'smb-%s\\n' loopback > /Storage/t/hello.txt && cat /Users/root/Home/hello.txt\n",
+    ),
+    ("smb-loopback", Duration::ZERO, "cat /Storage/t/local.txt\n"),
+    (
+        "local-copy",
+        Duration::ZERO,
+        "cat /Storage/t/secret.txt || printf 'perm-%s\\n' refused\n",
+    ),
+    (
+        "perm-refused",
+        Duration::ZERO,
+        "mount -t smb -o user=root //127.0.0.1/R /Storage/r\n",
+    ),
+    (
+        "Password for root on //127.0.0.1/R: ",
+        Duration::ZERO,
+        SESSION_PASSWORD_LINE,
+    ),
+    (
+        "root@tairix ~% ",
+        Duration::ZERO,
+        "printf 'no\\n' > /Storage/r/no.txt || printf 'ro-%s\\n' refused\n",
+    ),
+    (
+        "ro-refused",
+        Duration::ZERO,
+        "unmount /Storage/t && unmount /Storage/r && printf 'shares-%s\\n' gone\n",
+    ),
+    ("shares-gone", Duration::ZERO, "exit\n"),
+];
+
 const SUPERVISOR_ESC_SCRIPT: &[(&str, Duration, &str)] = &[
     ("[Press ESC for supervisor]", Duration::ZERO, "\x1b"),
     ("Supervisor", Duration::ZERO, "help\n"),
@@ -1227,6 +1302,13 @@ const WINDOW_SHOWN_MARKER: &str = tairix_desktop_session::WINDOW_SHOWN_MESSAGE;
 /// that content too: its requests are served in order, so the frame carrying
 /// the title carries everything it presented before asking for it.
 const WINDOW_RETITLED_MARKER: &str = tairix_desktop_session::WINDOW_RETITLED_MESSAGE;
+
+/// Serial marker the Settings vertical's Storage dump waits on: Settings' own
+/// record that the Storage pane reached the screen holding its mount table,
+/// which lands after the pane's title does. Its `pane` field alone, since the
+/// kernel's attribution stands between a record's message and its fields; only
+/// [`tairix_settings::PANE_SETTLED`] carries that field.
+const SETTINGS_STORAGE_SETTLED_MARKER: &str = "pane=storage";
 
 /// Serial marker the netmap vertical's quit gesture waits on: the map's own
 /// record of a finished reachability probe. Gating the quit on it holds the map
@@ -1644,11 +1726,23 @@ const LOGIN_PLAYED_MARKER: &str = "id=22008 soundd: the login sound played out";
 /// [`STARTUP_PLAYED_MARKER`] for the logout sound.
 const LOGOUT_PLAYED_MARKER: &str = "id=22008 soundd: the logout sound played out";
 
+/// `smbd`'s record that it listens, as the kernel's diagnostic sink writes it.
+/// It and its sibling are pinned to the service's own events by a unit test
+/// below.
+const SMBD_LISTENING_MARKER: &str = "id=42000 file server listening";
+/// `smbd`'s record that a tree connected.
+const SMBD_TREE_MARKER: &str = "id=42007 tree connected";
+
 /// The serial markers that are one-shot witnesses rather than prompts: records
 /// a run emits once, each the effect of the script's own previous step, so they
 /// are matched over the whole transcript and one landing before that step's
 /// match still opens its step.
-const SERIAL_WITNESSES: [&str; 2] = [STARTUP_PLAYED_MARKER, LOGIN_PLAYED_MARKER];
+const SERIAL_WITNESSES: [&str; 4] = [
+    STARTUP_PLAYED_MARKER,
+    LOGIN_PLAYED_MARKER,
+    SMBD_LISTENING_MARKER,
+    SMBD_TREE_MARKER,
+];
 
 /// The serial script the lifecycle verticals run: unlock, sign in once the
 /// startup sound has played out, and sign out once the login sound has, so no
@@ -6593,6 +6687,32 @@ static TESTS: &[QemuTest] = &[
         ],
         expect: Expect::Pass,
     },
+    // `plans/SHARING.md` SH12: `smbfs` mounting the shares `smbd` serves,
+    // over the loopback interface, on an encrypted root. Each marker is a
+    // step's own output or the server's own record; the witness passes on the
+    // shell's exit after the shares were let go.
+    QemuTest {
+        package: "tairix-test-smbd-qemu-aarch64",
+        binary: "tairix-test-smbd-qemu-aarch64",
+        target: "aarch64-unknown-none",
+        cpus: 1,
+        timeout: Duration::from_secs(300),
+        ram_mib: None,
+        disk_sectors: None,
+        netstack_peer: NetPeerMode::None,
+        display: Display::None,
+        crypto: false,
+        fs_disk: FsDisk::EncryptedRootDisk,
+        rtc_base: None,
+        keyboard: None,
+        typed_keys: &[],
+        screendumps: &[],
+        pointer_script: None,
+        bounded_pointer_script: false,
+        cpu: None,
+        serial: SMBD_SCRIPT,
+        expect: Expect::Pass,
+    },
     // `plans/NEW-SERVICEMANAGER.md` SVC-8: the live liveness-watchdog
     // vertical. `tairix-test-watchdog-qemu-aarch64` boots the *production*
     // aarch64 pipeline against a disk whose `netstack` service bundle is the
@@ -7941,8 +8061,10 @@ static TESTS: &[QemuTest] = &[
     // the strip by its own scrollbar; the desktop redrawn in the other
     // appearance after the Appearance pane's choice; and the desktop drawn
     // smaller than its output after Displays asks for the largest size the
-    // output offers below its own. Each window dump is gated on the session's
-    // witness that a frame carrying that pane's title is on screen — the
+    // output offers below its own. The Storage dump is gated on Settings'
+    // witness that the pane reached the screen holding its mount table, which
+    // it reads after the pane opens. Every other window dump is gated on the
+    // session's witness that a frame carrying that pane's title is on screen — the
     // window retitles only after presenting the pane — the restyled dump on
     // the witness that the restyled desktop is, and the resized dump on the
     // witness that the desktop is on screen whole at its new size. The walk
@@ -8009,8 +8131,8 @@ static TESTS: &[QemuTest] = &[
                 assert: assert_settings_absence_screendump,
             },
             ScreendumpPlan {
-                marker: WINDOW_RETITLED_MARKER,
-                occurrences: 3,
+                marker: SETTINGS_STORAGE_SETTLED_MARKER,
+                occurrences: 1,
                 suffix: SETTINGS_STORAGE_DUMP,
                 assert: assert_settings_storage_screendump,
             },
@@ -14522,8 +14644,8 @@ fn settings_pointer_script() -> Result<Vec<tairix_qemu::PointerStep>, String> {
         walk.storage_row,
     );
     pen.click(
-        WINDOW_RETITLED_MARKER,
-        3,
+        SETTINGS_STORAGE_SETTLED_MARKER,
+        1,
         MouseButton::Primary,
         walk.strip_page_up,
     );
@@ -19328,6 +19450,18 @@ mod tests {
     use tairix_qemu::screendump::Rgb;
     use tairix_qemu::{CpuState, Display, Outcome};
 
+    #[test]
+    fn the_storage_settled_marker_is_the_line_settings_logs() {
+        let storage = tairix_settings::Location {
+            category: tairix_settings::Category::Storage,
+            pane: tairix_settings::Pane::Storage,
+        };
+        assert_eq!(
+            super::SETTINGS_STORAGE_SETTLED_MARKER,
+            format!("pane={}", tairix_settings::pane_name(storage))
+        );
+    }
+
     use super::{
         appbar_pointer_script, armed_irq_drivers, autoload_desktop_pointer_script, build_targets,
         desktop_hover_pointer_script, enrolled, fatal_verdict, filepick_pointer_script,
@@ -19343,10 +19477,11 @@ mod tests {
         IPI_SMP_AARCH64, KEYBOARD_ONLY_ARMED_OCCURRENCES, LIBRARY_SHOWN_MARKER, LIFECYCLE_SERIAL,
         LOGIN_PLAYED_MARKER, LOGOUT_PLAYED_MARKER, MEMSOAK_PASS_PREFIX, OPTICAL_COMMAND_LINE,
         OPTICAL_PASS_PREFIX, PLAY_LINE, PLAY_SERIAL, RISCV64_TARGET, SCRIPTED_LIFECYCLE,
-        STALLTRACE_COMMAND_LINE, STALLTRACE_PROVOKED_MARKER, STARTUP_PLAYED_MARKER,
-        SUPERVISOR_ESC_AT_PROMPT_SCRIPT, SUPERVISOR_ESC_SCRIPT, SUPERVISOR_MOUNT_SCRIPT,
-        SVGTEXT_MEASURED_MARKER, TCPECHO_PASS_PREFIX, TCPSERVE_PASS_PREFIX, TESTS,
-        UNLOCK_PASSPHRASE_LINE, UNPROVISIONED_MACHINE_ID_MARKER, VALUE_OPERAND_PHYSICAL_LINE,
+        SMBD_LISTENING_MARKER, SMBD_TREE_MARKER, STALLTRACE_COMMAND_LINE,
+        STALLTRACE_PROVOKED_MARKER, STARTUP_PLAYED_MARKER, SUPERVISOR_ESC_AT_PROMPT_SCRIPT,
+        SUPERVISOR_ESC_SCRIPT, SUPERVISOR_MOUNT_SCRIPT, SVGTEXT_MEASURED_MARKER,
+        TCPECHO_PASS_PREFIX, TCPSERVE_PASS_PREFIX, TESTS, UNLOCK_PASSPHRASE_LINE,
+        UNPROVISIONED_MACHINE_ID_MARKER, VALUE_OPERAND_PHYSICAL_LINE,
         VALUE_OPERAND_PHYSICAL_MARKER, VALUE_PIPE_PHYSICAL_LINE, VALUE_PIPE_PHYSICAL_MARKER,
         VALUE_PIPE_WRITE_REFUSED_MARKER, X86_64_TARGET,
     };
@@ -21362,6 +21497,22 @@ mod tests {
         assert!(
             master.len() / 2 > tairix_abi::driver::audio::ring_bounds::MAX_FRAMES as usize,
             "the cue outlasts one ring, so the authority must refill it"
+        );
+    }
+
+    /// The file server's vertical steps on the records `smbd` writes.
+    #[test]
+    fn the_smbd_vertical_steps_on_the_servers_own_records() {
+        use tairix_smbd::events::{
+            LISTENING, SERVICE_STARTED, TREE_CONNECTED, TREE_CONNECTED_MESSAGE,
+        };
+        assert_eq!(
+            SMBD_LISTENING_MARKER,
+            format!("id={} {LISTENING}", SERVICE_STARTED.0)
+        );
+        assert_eq!(
+            SMBD_TREE_MARKER,
+            format!("id={} {TREE_CONNECTED_MESSAGE}", TREE_CONNECTED.0)
         );
     }
 

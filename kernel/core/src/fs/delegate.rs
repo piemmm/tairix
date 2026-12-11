@@ -1662,6 +1662,7 @@ impl<F: FilesystemRead + FilesystemSecurity + FilesystemWrite + ?Sized> Delegate
         walk: Walk,
         dir_only: bool,
         expect: Option<Expected<'_>>,
+        gate: NodeGate<'_>,
     ) -> Result<(), VfsError> {
         let place = walk.place()?.for_write(cred)?;
         let Some((node, info, meta)) = &place.found else {
@@ -1680,6 +1681,7 @@ impl<F: FilesystemRead + FilesystemSecurity + FilesystemWrite + ?Sized> Delegate
         } else if dir_only {
             return Err(VfsError::NotADirectory);
         }
+        gate(*node)?;
         self.mutate(|fs| fs.remove(place.parent, place.name.as_bytes()))
             .map_err(map_driver_error)
     }
@@ -1760,7 +1762,7 @@ impl<F: FilesystemRead + FilesystemSecurity + FilesystemWrite + ?Sized> Delegate
         flags: RenameFlags,
         expect: Option<Expected<'_>>,
         replacing: Option<Expected<'_>>,
-        guarded: &dyn Fn(NodeId) -> bool,
+        (guarded, gate): (&dyn Fn(NodeId) -> bool, NodeGate<'_>),
     ) -> Result<(), VfsError> {
         let src = self.place_in(src_dir, src_name)?.for_write(cred)?;
         let dst = self.place_in(dst_dir, dst_name)?.for_new_name(cred)?;
@@ -1811,6 +1813,11 @@ impl<F: FilesystemRead + FilesystemSecurity + FilesystemWrite + ?Sized> Delegate
         // write permission on the directory itself is required as well.
         if src.parent != dst.parent && moving_dir {
             src_meta.authorize(cred, Access::Write)?;
+        }
+        // Each node whose name moves or goes asks its leases for room first.
+        gate(*src_node)?;
+        if let Some((dst_node, _, _)) = dst.found.as_ref().filter(|(node, _, _)| node != src_node) {
+            gate(*dst_node)?;
         }
         self.mutate(|fs| {
             fs.rename(
@@ -2560,6 +2567,10 @@ impl<R: FilesystemRead + FilesystemAttrs + FilesystemWrite + ?Sized> HeldNode<'_
         })
     }
 }
+
+/// What a name change asks, under the driver's lock, of a node it would
+/// remove or rename: [`VfsError::Leased`] refuses the change unmade.
+pub(super) type NodeGate<'g> = &'g dyn Fn(NodeId) -> Result<(), VfsError>;
 
 /// Refuse a node whose bytes a read or write may not touch.
 ///

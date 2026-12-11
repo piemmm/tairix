@@ -899,6 +899,7 @@ mod program {
             | WindowEvent::PickCancelled { .. }
             | WindowEvent::FolderPicked { .. }
             | WindowEvent::SubtreePicked { .. }
+            | WindowEvent::PathPicked { .. }
             | WindowEvent::DocumentsFolder { .. }
             | WindowEvent::DocumentsFolderRefused { .. }
             | WindowEvent::DragOver { .. }

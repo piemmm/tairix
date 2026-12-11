@@ -609,7 +609,8 @@ fn the_storage_catalog_lists_its_volumes_and_stores_nothing() {
             &caps,
             at("/Storage"),
             UnlinkFlags::DIRECTORY,
-            None
+            None,
+            &|_, _| Ok(())
         ),
         Err(read_only)
     );
@@ -1053,6 +1054,7 @@ fn a_listing_reads_the_directory_it_was_opened_on_however_its_path_moves() {
         at(&path("old")),
         RenameFlags::empty(),
         None,
+        &|_, _| Ok(()),
     )
     .expect("rename away");
     svc.mkdir(TEST_UID, &caps, at(&path("d")), new_dir())
@@ -1115,6 +1117,7 @@ fn a_held_directory_removed_lists_nothing_and_keeps_its_number() {
         at(&path("d/a")),
         UnlinkFlags::empty(),
         None,
+        &|_, _| Ok(()),
     )
     .expect("unlink");
     svc.unlink(
@@ -1123,6 +1126,7 @@ fn a_held_directory_removed_lists_nothing_and_keeps_its_number() {
         at(&path("d")),
         UnlinkFlags::DIRECTORY,
         None,
+        &|_, _| Ok(()),
     )
     .expect("rmdir");
     svc.mkdir(TEST_UID, &caps, at(&path("d")), new_dir())
@@ -1343,8 +1347,15 @@ fn unlink_removes_the_file() {
         OpenFlags::CREATE.union(OpenFlags::WRITE),
     )
     .expect("create");
-    svc.unlink(TEST_UID, &caps, at(&p), UnlinkFlags::empty(), None)
-        .expect("unlink");
+    svc.unlink(
+        TEST_UID,
+        &caps,
+        at(&p),
+        UnlinkFlags::empty(),
+        None,
+        &|_, _| Ok(()),
+    )
+    .expect("unlink");
     let mut buf = [0u8; 4];
     assert_eq!(
         read_path(&svc, TEST_UID, &caps, &p, 0, &mut buf),
@@ -1369,7 +1380,14 @@ fn directory_only_unlink_refuses_a_file_and_removes_an_empty_directory() {
     )
     .expect("create");
     assert_eq!(
-        svc.unlink(TEST_UID, &caps, at(&file), UnlinkFlags::DIRECTORY, None),
+        svc.unlink(
+            TEST_UID,
+            &caps,
+            at(&file),
+            UnlinkFlags::DIRECTORY,
+            None,
+            &|_, _| Ok(())
+        ),
         Err(Errno::NotADirectory)
     );
     svc.stat(TEST_UID, &caps, at(&file), FinalLink::Follow)
@@ -1377,8 +1395,15 @@ fn directory_only_unlink_refuses_a_file_and_removes_an_empty_directory() {
     let dir = path("empty");
     svc.mkdir(TEST_UID, &caps, at(&dir), new_dir())
         .expect("mkdir");
-    svc.unlink(TEST_UID, &caps, at(&dir), UnlinkFlags::DIRECTORY, None)
-        .expect("dir-only remove of an empty directory");
+    svc.unlink(
+        TEST_UID,
+        &caps,
+        at(&dir),
+        UnlinkFlags::DIRECTORY,
+        None,
+        &|_, _| Ok(()),
+    )
+    .expect("dir-only remove of an empty directory");
     assert_eq!(
         svc.stat(TEST_UID, &caps, at(&dir), FinalLink::Follow),
         Err(Errno::NotFound)
@@ -1554,6 +1579,7 @@ fn rename_moves_a_file_under_the_attested_identity() {
         at(&dst),
         RenameFlags::empty(),
         None,
+        &|_, _| Ok(()),
     )
     .expect("rename");
     let mut buf = [0u8; 2];
@@ -1611,6 +1637,7 @@ fn a_no_replace_rename_refuses_an_occupied_destination_and_keeps_both() {
             at(&path("b")),
             RenameFlags::NO_REPLACE,
             None,
+            &|_, _| Ok(()),
         ),
         Err(Errno::AlreadyExists)
     );
@@ -1639,6 +1666,7 @@ fn a_no_replace_rename_to_a_free_name_moves_the_file() {
         at(&path("c")),
         RenameFlags::NO_REPLACE,
         None,
+        &|_, _| Ok(()),
     )
     .expect("rename");
     assert_eq!(root_names(&svc), [b"c".to_vec()]);
@@ -1660,6 +1688,7 @@ fn a_no_replace_rename_refuses_a_sibling_differing_only_in_case() {
             at(&path("B")),
             RenameFlags::NO_REPLACE,
             None,
+            &|_, _| Ok(()),
         ),
         Err(Errno::AlreadyExists)
     );
@@ -1687,6 +1716,7 @@ fn a_rename_respells_its_own_entry_on_a_folding_volume() {
             at(&path("foo.txt")),
             flags,
             None,
+            &|_, _| Ok(()),
         )
         .expect("re-spell");
         assert_eq!(root_names(&svc), [b"foo.txt".to_vec()]);
@@ -1711,6 +1741,7 @@ fn rename_of_a_missing_source_fails_closed() {
             at(&path("x")),
             RenameFlags::empty(),
             None,
+            &|_, _| Ok(()),
         ),
         Err(Errno::NotFound)
     );
@@ -1728,6 +1759,7 @@ fn rename_on_a_read_only_mount_fails_closed() {
             at(&path("b")),
             RenameFlags::empty(),
             None,
+            &|_, _| Ok(()),
         ),
         Err(Errno::ReadOnly)
     );
@@ -2042,6 +2074,7 @@ fn rename_before_a_mount_is_installed_fails_closed() {
             at(&path("b")),
             RenameFlags::empty(),
             None,
+            &|_, _| Ok(()),
         ),
         Err(Errno::NotImplemented)
     );
@@ -2118,8 +2151,16 @@ fn a_sticky_directory_guards_each_name_for_its_owner_and_the_directory_s() {
         open_path(&svc, WRITER, &caps, &path(name), create).expect("a writer creates");
     }
     open_path(&svc, OTHER, &caps, &path("drop/mine"), create).expect("a writer creates");
-    let unlink =
-        |uid, name: &str| svc.unlink(uid, &caps, at(&path(name)), UnlinkFlags::empty(), None);
+    let unlink = |uid, name: &str| {
+        svc.unlink(
+            uid,
+            &caps,
+            at(&path(name)),
+            UnlinkFlags::empty(),
+            None,
+            &|_, _| Ok(()),
+        )
+    };
     let rename = |uid, from: &str, to: &str| {
         svc.rename(
             uid,
@@ -2128,6 +2169,7 @@ fn a_sticky_directory_guards_each_name_for_its_owner_and_the_directory_s() {
             at(&path(to)),
             RenameFlags::empty(),
             None,
+            &|_, _| Ok(()),
         )
     };
     let denied = Err(Errno::PermissionDenied);
@@ -3015,6 +3057,7 @@ fn rename_to_a_path_outside_the_mounted_volume_fails_closed() {
             at("/System/Applications/b"),
             RenameFlags::empty(),
             None,
+            &|_, _| Ok(()),
         ),
         Err(Errno::NotFound)
     );
@@ -4395,6 +4438,7 @@ mod watch {
             at("/Storage/vol/old.txt"),
             RenameFlags::empty(),
             None,
+            &|_, _| Ok(()),
         )
         .expect("rename");
         assert_eq!(drained(), ["new.txt", "old.txt"]);
@@ -4409,6 +4453,7 @@ mod watch {
             at("/Storage/vol/old.txt"),
             UnlinkFlags::empty(),
             None,
+            &|_, _| Ok(()),
         )
         .expect("unlink");
         assert_eq!(drained(), ["old.txt"]);
@@ -4624,6 +4669,7 @@ mod held {
             at(&path("b")),
             RenameFlags::empty(),
             None,
+            &|_, _| Ok(()),
         )
         .expect("rename");
         file_with(&svc, "a", b"new");
@@ -4657,6 +4703,7 @@ mod held {
             at(&path("moved")),
             RenameFlags::empty(),
             None,
+            &|_, _| Ok(()),
         )
         .expect("rename away");
         svc.symlink(TEST_UID, &caps, "victim", at(&path("mine")))
@@ -4685,6 +4732,7 @@ mod held {
             at(&path("doomed")),
             UnlinkFlags::empty(),
             None,
+            &|_, _| Ok(()),
         )
         .expect("unlink");
         let mut buf = [0u8; 16];
@@ -4930,6 +4978,7 @@ mod held {
             at(&path("doomed")),
             UnlinkFlags::empty(),
             None,
+            &|_, _| Ok(()),
         )
         .expect("unlink");
         drop(held);
@@ -5002,6 +5051,7 @@ mod held {
             at(&path("doomed")),
             UnlinkFlags::empty(),
             None,
+            &|_, _| Ok(()),
         )
         .expect("unlink");
         drop(held);
@@ -5112,6 +5162,7 @@ mod held {
             at(&path("d")),
             UnlinkFlags::DIRECTORY,
             None,
+            &|_, _| Ok(()),
         )
         .expect("rmdir");
         assert_eq!(
@@ -5263,6 +5314,7 @@ mod held {
             at("/Users/whole/Sub"),
             UnlinkFlags::DIRECTORY,
             None,
+            &|_, _| Ok(()),
         )
         .expect("rmdir");
         assert_eq!(names(&floor), Ok(Vec::new()));
@@ -5696,6 +5748,7 @@ mod resolve {
             at(&path("e")),
             RenameFlags::empty(),
             None,
+            &|_, _| Ok(()),
         )
         .expect("rename");
         svc.mkdir(TEST_UID, &caps, at(&path("d")), new_dir())
@@ -5725,6 +5778,7 @@ mod resolve {
             at(&path("d")),
             UnlinkFlags::DIRECTORY,
             None,
+            &|_, _| Ok(()),
         )
         .expect("rmdir");
         assert_eq!(
@@ -5866,7 +5920,8 @@ mod resolve {
                 &caps,
                 at(&path("f")),
                 UnlinkFlags::EXPECT_NODE,
-                Some(&elsewhere)
+                Some(&elsewhere),
+                &|_, _| Ok(())
             ),
             Err(Errno::Stale)
         );
@@ -5878,6 +5933,7 @@ mod resolve {
                 at(&path("g")),
                 RenameFlags::EXPECT_NODE,
                 Some(&elsewhere),
+                &|_, _| Ok(()),
             ),
             Err(Errno::Stale)
         );
@@ -5887,7 +5943,8 @@ mod resolve {
                 &caps,
                 at(&path("f")),
                 UnlinkFlags::EXPECT_NODE,
-                Some(&wrong)
+                Some(&wrong),
+                &|_, _| Ok(())
             ),
             Err(Errno::Stale)
         );
@@ -5899,7 +5956,8 @@ mod resolve {
                 &caps,
                 at(&path("f")),
                 UnlinkFlags::EXPECT_UNCHANGED,
-                Some(&unchanged)
+                Some(&unchanged),
+                &|_, _| Ok(())
             ),
             Err(Errno::Stale)
         );
@@ -5910,7 +5968,8 @@ mod resolve {
                 at(&path("f")),
                 at(&path("g")),
                 RenameFlags::EXPECT_NODE,
-                Some(&wrong)
+                Some(&wrong),
+                &|_, _| Ok(())
             ),
             Err(Errno::Stale)
         );
@@ -5929,6 +5988,7 @@ mod resolve {
             at(&path("g")),
             RenameFlags::EXPECT_NODE,
             Some(&its_own),
+            &|_, _| Ok(()),
         )
         .expect("the node expected moves");
         svc.unlink(
@@ -5937,6 +5997,7 @@ mod resolve {
             at(&path("g")),
             UnlinkFlags::EXPECT_NODE,
             Some(&its_own),
+            &|_, _| Ok(()),
         )
         .expect("the node expected goes");
     }
@@ -5954,7 +6015,11 @@ mod resolve {
             .id;
         let alone = NodeExpect::of_node(id);
         let padded = NodeExpect { size: 1, ..alone };
-        let unlink = |flags, expect| svc.unlink(TEST_UID, &caps, at(&path("f")), flags, expect);
+        let unlink = |flags, expect| {
+            svc.unlink(TEST_UID, &caps, at(&path("f")), flags, expect, &|_, _| {
+                Ok(())
+            })
+        };
         assert_eq!(
             unlink(UnlinkFlags::empty(), Some(&alone)),
             Err(Errno::OutOfRange)
@@ -5979,6 +6044,7 @@ mod resolve {
                 at(&path("g")),
                 flags,
                 expect,
+                &|_, _| Ok(()),
             )
         };
         assert_eq!(
@@ -6011,6 +6077,7 @@ mod resolve {
             at(&path("e")),
             RenameFlags::empty(),
             None,
+            &|_, _| Ok(()),
         )
         .expect("rename");
         let final_name = svc.realpath(TEST_UID, &caps, beneath(&held, "x"), RealpathMode::Final);
@@ -6095,6 +6162,7 @@ mod resolve {
             at(&path("d")),
             UnlinkFlags::DIRECTORY,
             None,
+            &|_, _| Ok(()),
         )
         .expect("rmdir");
         assert_eq!(
@@ -6114,7 +6182,8 @@ mod resolve {
                 at(&path("g")),
                 beneath(&held, "g"),
                 RenameFlags::empty(),
-                None
+                None,
+                &|_, _| Ok(())
             ),
             Err(Errno::NotFound)
         );

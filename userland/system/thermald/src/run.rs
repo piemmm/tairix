@@ -6,9 +6,10 @@
 //! announces the configuration moved, and re-reads the hardware tree whenever
 //! its generation moves, driving
 //! [`Thermald`](tairix_thermald::Thermald) from each. Its wait set observes
-//! those and the deadline the service states; a call to a driver parks on a
-//! second set, observing only that call's reply, for at most the call's own
-//! deadline. On the host it is an inert stub.
+//! those, the worker the configuration is read on, and the deadline the
+//! service states; a call to a driver parks on a second set, observing only
+//! that call's reply, for at most the call's own deadline. On the host it is
+//! an inert stub.
 
 #![cfg_attr(all(freestanding, feature = "program"), no_std)]
 #![cfg_attr(all(freestanding, feature = "program"), no_main)]
@@ -18,6 +19,7 @@
 mod program {
     extern crate alloc;
 
+    use alloc::sync::Arc;
     use alloc::vec::Vec;
 
     use tairix_abi::driver::gpio::{
@@ -37,7 +39,9 @@ mod program {
     use tairix_abi::{Errno, FieldValue, NoticeTopic};
     use tairix_caps::CapabilitySet;
     use tairix_log::{EventId, Field, Level};
-    use tairix_procinfo::{BoundedTransport, ConfigFollower};
+    use tairix_procinfo::{ConfigFollower, ConfigReading};
+    use tairix_rt::sync::WorkerWake;
+    use tairix_rt::work::Worker;
     use tairix_rt::{LogSink, WaitSet};
     use tairix_sysconfig::SystemConfig;
     use tairix_thermald::{Entry, Inventory, Journal, Machine, Thermald};
@@ -46,6 +50,7 @@ mod program {
     const ENDPOINT_TOKEN: u64 = 0;
     const CONFIG_TOKEN: u64 = 1;
     const TREE_TOKEN: u64 = 2;
+    const CONFIG_READ_TOKEN: u64 = 3;
 
     /// Status calls one caller may hold at once; each is answered before the
     /// next.
@@ -55,10 +60,9 @@ mod program {
     /// flood cannot hold the fan's sample back.
     const CALLS_PER_WAKE: usize = 8;
 
-    /// How long a sensor, the header or the information service has to
-    /// answer one call: a wedged sensor costs the fan a reading, which runs
-    /// it, and a wedged header or service a call asked again later, never the
-    /// service.
+    /// How long a sensor or the header has to answer one call: a wedged
+    /// sensor costs the fan a reading, which runs it, and a wedged header a
+    /// call asked again later, never the service.
     const CALL_DEADLINE_NS: u64 = 250_000_000;
 
     const EVENT_READY: EventId = EventId(32_000);
@@ -72,6 +76,11 @@ mod program {
     const EVENT_TREE_UNREAD: EventId = EventId(32_008);
     const EVENT_UNAVAILABLE: EventId = EventId(32_009);
     const EVENT_LOST: EventId = EventId(32_010);
+    const EVENT_CONFIG_UNTHREADED: EventId = EventId(32_011);
+
+    /// Reads the machine configuration off the loop: the read waits on the
+    /// volume holding the store, which the fan's sample may not wait on.
+    type ConfigDesk = Worker<(), (), ConfigReading>;
 
     /// The status a service that cannot run ends with.
     const EXIT_UNAVAILABLE: i32 = 1;
@@ -103,10 +112,9 @@ mod program {
         if let Some(inventory) = inventory(&mut tree) {
             service.inventory_changed(inventory, &mut machine, &mut journal);
         }
+        let desk = config_desk(&set);
         let mut config = ConfigFollower::new(|config: &SystemConfig| config.cooling_fan);
-        if let Some(policy) = load_policy(&mut config) {
-            service.policy_changed(policy, &mut machine, &mut journal);
-        }
+        ask_policy(&desk, &mut config, &mut service, &mut machine, &mut journal);
         record(EVENT_READY, Level::Info, "thermald: serving", &[]);
         let mut token = 0u64;
         loop {
@@ -137,8 +145,18 @@ mod program {
                 match token {
                     ENDPOINT_TOKEN => answer(&mut service, &mut machine),
                     CONFIG_TOKEN => {
-                        if let Some(policy) = load_policy(&mut config) {
-                            service.policy_changed(policy, &mut machine, &mut journal);
+                        ask_policy(&desk, &mut config, &mut service, &mut machine, &mut journal);
+                    }
+                    CONFIG_READ_TOKEN => {
+                        desk.wake().drain();
+                        if let Some(reading) = desk.collect() {
+                            adopt_policy(
+                                reading,
+                                &mut config,
+                                &mut service,
+                                &mut machine,
+                                &mut journal,
+                            );
                         }
                     }
                     TREE_TOKEN => {
@@ -153,9 +171,7 @@ mod program {
                 .retry_at()
                 .is_some_and(|at| at <= tairix_rt::clock_get())
             {
-                if let Some(policy) = load_policy(&mut config) {
-                    service.policy_changed(policy, &mut machine, &mut journal);
-                }
+                ask_policy(&desk, &mut config, &mut service, &mut machine, &mut journal);
             }
             if service
                 .deadline_us()
@@ -186,16 +202,62 @@ mod program {
         Some(set)
     }
 
-    /// The fan policy the machine configuration now states, when it moved
-    /// the one `config` holds in force; a run of readings that fail is
-    /// stated once, and the policy in use stands. The reading is held to the
-    /// same deadline as a driver call, so the fan's loop never waits longer
-    /// on it.
-    fn load_policy(config: &mut ConfigFollower<FanPolicy>) -> Option<FanPolicy> {
-        let reading = tairix_procinfo::config_reading(&BoundedTransport {
-            within_ns: CALL_DEADLINE_NS,
-        });
-        let policy = config.take(tairix_rt::clock_get(), reading).copied();
+    /// The desk the configuration is read on, its wake watched by `set`.
+    /// Unthreaded, or with no wake to bring its answers, it reads on the loop:
+    /// slower, never wrong.
+    fn config_desk(set: &WaitSet) -> Arc<ConfigDesk> {
+        let desk = Arc::new(ConfigDesk::new(read_config, (), WorkerWake::create()));
+        let threaded = Worker::start(&desk).is_ok()
+            && desk.wake().read_end().is_some_and(|fd| {
+                set.add(WaitSourceKind::Stream, u64::from(fd), CONFIG_READ_TOKEN)
+                    .is_ok()
+            });
+        if !threaded {
+            desk.stop();
+            record(
+                EVENT_CONFIG_UNTHREADED,
+                Level::Warn,
+                "thermald: the machine configuration is read on the service's own thread",
+                &[],
+            );
+        }
+        desk
+    }
+
+    /// The desk's body: the configuration as it stands.
+    fn read_config(_: &mut (), (): &mut ()) -> ConfigReading {
+        tairix_procinfo::config_reading()
+    }
+
+    /// Ask for the configuration, adopting it at once where the desk read it
+    /// on this thread.
+    fn ask_policy(
+        desk: &ConfigDesk,
+        config: &mut ConfigFollower<FanPolicy>,
+        service: &mut Thermald,
+        machine: &mut RtMachine,
+        journal: &mut LogJournal,
+    ) {
+        if desk.submit(()) {
+            if let Some(reading) = desk.collect() {
+                adopt_policy(reading, config, service, machine, journal);
+            }
+        }
+    }
+
+    /// Apply the fan policy `reading` states, when it moved the one `config`
+    /// holds in force; a run of readings that fail is stated once, and the
+    /// policy in use stands.
+    fn adopt_policy(
+        reading: ConfigReading,
+        config: &mut ConfigFollower<FanPolicy>,
+        service: &mut Thermald,
+        machine: &mut RtMachine,
+        journal: &mut LogJournal,
+    ) {
+        if let Some(&policy) = config.take(tairix_rt::clock_get(), reading) {
+            service.policy_changed(policy, machine, journal);
+        }
         if config.refusal_began() {
             record(
                 EVENT_CONFIG_REFUSED,
@@ -204,7 +266,6 @@ mod program {
                 &[],
             );
         }
-        policy
     }
 
     /// What the hardware tree holds now, read into `buffer`.

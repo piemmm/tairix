@@ -188,8 +188,8 @@ release onward the table is frozen and new behaviour ships as `abi-v2`.
 | 133 | `shm_map_from` | `Handle` (grant), `*const ProcId grantor`, `usize len`, `user_ptr` (len out) | `u64` (base) | `CAP_SHM` | yes |
 | 134 | `touch_inject` | `u64 seat`, `user_ptr` (frame), `len`   | `u64` (bytes) | `CAP_INPUT_INJECT` | no |
 | 135 | `touch_read`   | `u64 seat`, `user_ptr` (buf), `len`     | `u64` (bytes) | `CAP_INPUT_READ` | no    |
-| 136 | `fs_watch`     | `u32 fd`, `u64 latency_ns`              | `errno`       | `CAP_FS_ACCESS`  | no    |
-| 137 | `fs_watch_read` | `u32 fd`, `user_ptr` (buf), `len`      | `u64` (bytes) | `CAP_FS_ACCESS`  | no    |
+| 136 | `fs_watch`     | `u32 fd`, `u64 latency_ns`              | `errno`       | — (as `fs_readdir`) | no |
+| 137 | `fs_watch_read` | `u32 fd`, `user_ptr` (buf), `len`      | `u64` (bytes) | — (as `fs_readdir`) | no |
 | 138 | `port_admit`   | `IpcEndpoint` (own port), `IpcEndpoint` (server) | `errno` | —                       | yes     |
 | 139 | `foreground_held` | `u32 fd`                             | `u64` (`1` held, `0` not) | `CAP_CONSOLE_READ` | no |
 | 140 | `hw_node_settle` | —                                     | `errno`       | `CAP_HW_EMIT`    | no    |
@@ -234,6 +234,12 @@ release onward the table is frozen and new behaviour ships as `abi-v2`.
 | 179 | `dma_context_select` | `Handle` (context) | `errno` | `CAP_MEM_DMA` | no |
 | 180 | `dma_context_end` | `Handle` (context) | `errno` | `CAP_MEM_DMA` | yes |
 | 181 | `device_reset` | — | `errno` | `CAP_MEM_DMA` | yes |
+| 182 | `system_config_read` | `u32` (document), `user_ptr` (out), `len` | `u64` (bytes) | — | no |
+| 183 | `ntlm_capture` | `u32` (uid), `user_ptr` (digest), `user_ptr` (hash) | `u64` (kept: 0/1) | `CAP_USERS_READ` | yes |
+| 184 | `ntlm_verify` | `user_ptr` (request), `len`, `user_ptr` (out), `len` | `u64` (bytes) | `CAP_SMB_SERVE` | yes |
+| 185 | `fs_lease` | `u32 fd`, `u32 level` | `errno` | — (owner rule) | yes |
+| 186 | `fs_lease_query` | `u32 fd`, `user_ptr` (status), `len` | `u64` (bytes) | — | no |
+| 187 | `fs_lease_breaks` | `user_ptr` (records), `len` | `u64` (records) | — | no |
 
 The table in `lib/abi/src/syscalls.rs` is the source of truth, and
 `cargo xtask abi-check` is what enforces it.
@@ -354,6 +360,57 @@ call. Holding the descriptor is the authority, checked as `fs_stat` checks it,
 so a directory capability's holder learns how much room its folder has; a
 pipe, a resource and the storage catalog lie on no volume and are
 `NotSupported`.
+
+`system_config_read` (no. 182) answers a machine settings document as it
+stands: the administrator's layer, else the image's default, whole, at most
+the document's `SystemConfigFile::max_len`, and nothing where neither layer
+exists. Its first argument names the document: the machine configuration
+(`system.conf`) or the shares (`shares.conf`); the network configuration names
+the machine's hardware and addresses, so it is `PermissionDenied` here and read
+only through the settings service, and an unknown document is `OutOfRange`.
+The kernel reads it itself, under no authority, so it passes the document's
+own world-readable inode policy on its merits; a service acting on a setting —
+the fan policy, the SMB floor, the time servers, the shares — therefore trusts
+no relay for it and needs no filesystem access. It is **ungated** and
+unaudited: neither document holds a credential. `NotImplemented` while the
+administrator's layer is not served (before the root is unlocked);
+`LengthOutOfRange` for a longer document; `BufferTooSmall` for a buffer that
+cannot hold the whole of it.
+
+`ntlm_capture` (no. 183) and `ntlm_verify` (no. 184) are the kernel's part in
+SMB sign-in (`plans/SHARING.md` §2). `login` offers each password it verifies
+as its NT hash with the SHA-256 digest of the password record it verified
+against; the kernel keeps it only for an active account whose sign-in is
+waiting and whose record still has that digest, answering `1` where it was kept
+and `0` otherwise. `ntlm_verify` takes an `NtlmVerifyRequest` — the account
+name and domain the client sent, the challenge the server issued, the client's
+`NTProofStr` and NTLMv2 blob — and answers an `NtlmVerified`: the account's
+uid, gid and groups, the session base key, and the target name inside the
+proof, if any. Every refusal short of a cooldown is `PermissionDenied` and
+costs a proof's work; an account cooling down after wrong proofs is `Busy`,
+answered without checking. Both are audited; no NT hash ever leaves the
+kernel.
+
+`fs_lease` (no. 185) and `fs_lease_query` (no. 186) hold and observe a lease
+on the open file description behind a descriptor
+([leases](../filesystem/leases.md), `plans/LEASES.md`). `fs_lease` takes,
+raises, lowers or releases it and acknowledges a break; a raise needs a
+regular file the identity the descriptor acts as owns, judged under the
+volume's driver lock, and is refused `Busy` while another process's open
+stands in its way or a break of it is pending. Releasing and lowering ask
+nothing. `fs_lease_query` writes the `LeaseStatus`; a short buffer is
+`BufferTooSmall`. A pipe, a directory, a one-file grant and a network
+volume's file hold no lease (`NotSupported`). Every call of `fs_lease` is
+audited, and every take carries a `LEASE_TAKEN` record naming the node.
+`fs_lease_breaks` (no. 187) writes a `LeaseBreakRecord` — descriptor and
+status — for each of the caller's descriptors whose lease has a break
+pending, in descriptor order and as many as the buffer holds; a buffer it
+fills may have more to come, so a caller asks again with more room, since the
+`LeaseBreak` member tells of each move only once. `UnlinkFlags::NONBLOCK` and
+`RenameFlags::NONBLOCK` make a name change start the break of a lease in its
+way and fail `WouldBlock` rather than wait, as `OpenFlags::NONBLOCK` does for
+an open; any of them asked once the break has run out lowers the lease itself
+and goes ahead.
 
 `fs_access` (no. 154) is `faccessat(2)` under the caller's real identity:
 whether the node a path reaches grants every `Access` bit asked (`READ`,
@@ -758,7 +815,7 @@ state. The matrix is exhaustive — anything not listed below is ungated:
 | `CAP_PROC_SPAWN`   | `spawn` (checked in-handler: required by every non-sandbox spawn, and admits a sandbox spawn too) |
 | `CAP_SANDBOX_SPAWN`| `spawn` (checked in-handler: canonical parser-sandbox blocks only) |
 | `CAP_CONSOLE_READ` | `stream_read` (console-backed descriptors only, checked in-handler), `stream_input_mode`, `console_foreground`, `foreground_held`, `terminal_purge` (checked in-handler, in addition to the dispatcher's `CAP_CONSOLE_WRITE`) |
-| `CAP_USERS_READ`   | `users_db_read`, `users_db_wait` |
+| `CAP_USERS_READ`   | `users_db_read`, `users_db_wait`, `ntlm_capture` |
 | `CAP_INPUT_INJECT` | `key_inject`, `pointer_inject`, `touch_inject` |
 | `CAP_DISPLAY`      | `display_acquire`, `display_release` |
 | `CAP_INPUT_READ`   | `keyboard_read`, `pointer_read`, `touch_read` |
@@ -770,7 +827,7 @@ state. The matrix is exhaustive — anything not listed below is ungated:
 | `CAP_SYSINFO_INTROSPECT` | `sysinfo_introspect` |
 | `CAP_LOG_EMIT`     | `log_emit`                 |
 | `CAP_HW_EMIT`      | `hw_emit_node`, `hw_remove_node` |
-| `CAP_FS_ACCESS`    | `fs_symlink`, `fs_realpath`, `fs_set_mode`, `fs_set_owner`, `fs_chdir` (the path-taking calls that never act through a directory capability), `fs_getcwd`, `fs_watch`, `fs_watch_read`, `fd_grant`, `fd_redeem_location`, and — enforced *in the handler* against the identity a node-backed descriptor acts as: the caller's own, or the one frozen into a conferred or granted descriptor — `fs_read`, `fs_write`, `fs_close`, `fs_stat`, `fs_volume_stats`, `fs_truncate`, `fs_sync`, `fs_seek_region`, `fs_punch`, `fs_lock`, `fs_lock_query`, `file_map`, `fs_attr_get` and `fs_attr_list` — as that identity through a descriptor open for reading, as the caller's own otherwise — and `fs_attr_set` and `fs_attr_remove`, as a writing grant's identity, as the caller's own through any other descriptor; every attribute call is admitted before its key or value is copied in; and in the handler against the caller, or the identity frozen into the directory capability a path is named through or a listing reads: `fs_open`, `fs_readdir`, `fs_mkdir`, `fs_unlink`, `fs_rename`, `fs_readlink`, `fs_link`, `fs_access`, and `fs_set_times`, whose descriptor form acts as a writing grant's identity |
+| `CAP_FS_ACCESS`    | `fs_symlink`, `fs_realpath`, `fs_set_mode`, `fs_set_owner`, `fs_chdir` (the path-taking calls that never act through a directory capability), `fs_getcwd`, `fd_grant`, `fd_redeem_location`, and — enforced *in the handler* against the identity a node-backed descriptor acts as: the caller's own, or the one frozen into a conferred or granted descriptor — `fs_read`, `fs_write`, `fs_close`, `fs_stat`, `fs_volume_stats`, `fs_truncate`, `fs_sync`, `fs_seek_region`, `fs_punch`, `fs_lock`, `fs_lock_query`, `file_map`, `fs_attr_get` and `fs_attr_list` — as that identity through a descriptor open for reading, as the caller's own otherwise — and `fs_attr_set` and `fs_attr_remove`, as a writing grant's identity, as the caller's own through any other descriptor; every attribute call is admitted before its key or value is copied in; and in the handler against the caller, or the identity frozen into the directory capability a path is named through or a listing reads: `fs_open`, `fs_readdir`, `fs_watch`, `fs_watch_read`, `fs_mkdir`, `fs_unlink`, `fs_rename`, `fs_readlink`, `fs_link`, `fs_access`, and `fs_set_times`, whose descriptor form acts as a writing grant's identity |
 | `CAP_FS_CHOWN`     | `fs_set_owner` (the privileged per-inode rule inside the VFS: reassigning the uid or setting a non-member gid; the coarse dispatch gate stays `CAP_FS_ACCESS`) |
 | `CAP_FS_SERVE`     | `volume_read`, `volume_write`, `volume_ctl`, `volume_serve` (each also needs the caller's grant on the volume it names), `fsserve_offer` (from an attested application alone), `fsserve_ctl` |
 | `CAP_TIME_SET`     | `wall_time_set`            |
@@ -778,6 +835,7 @@ state. The matrix is exhaustive — anything not listed below is ungated:
 | `CAP_SYSTEM_POWER` | `system_power`             |
 | `CAP_PROC_CONTROL` | `signal`, `sched_set_priority` (both enforced *in the handler*: the capability is one tier of the per-target rule — own child, else same principal, else this capability — so the dispatcher cannot gate the call flat; `sched_set_priority` additionally requires it for any *raise*) |
 | `CAP_JIT_MAP_EXEC` | `code_install`              |
+| `CAP_SMB_SERVE`    | `ntlm_verify`               |
 
 The `CAP_IRQ_BIND` rationale, the wake-up contract, and the failure
 modes are documented in
@@ -2052,6 +2110,22 @@ with `PermissionDenied`), so a display that hosts the console only once it
 finds a sink can join before it does. It is level-triggered, ready while the
 console is hosted for that driver instance (`console_adopt`, no. 141) and owes
 it painted rows; taking them with `console_damage` (no. 148) idles it.
+
+It accepts a `LeaseBreak` member: `id` is `0`, standing for every lease the
+caller's process holds (anything else refuses with `NotFound`). It is
+edge-triggered on the process's break generation, ready once a break of any
+of them has started, asked for less, or been forced since the member last
+reported — so a holder that answers only once its own client has is not
+woken on every wait meanwhile; `fs_lease_breaks` (no. 187) names the
+descriptors, and `fs_lease` (no. 185) acknowledges each.
+
+It accepts a `LeaseRoom` member: `id` is a `LeaseRoom` — a descriptor of the
+caller's own table naming a regular file, of any access and authority, in the
+low word, and a lease level above it (anything else refuses with `NotFound`).
+It is level-triggered, ready while every lease another process holds on the
+file is within that level or past the end of its break, and is woken whenever
+a breaking lease is lowered or released: how a caller refused `WouldBlock`
+learns when to ask again. See [Leases on open files](../filesystem/leases.md).
 
 `self_origin` (no. 68) is the self-directed twin of `call_peer_origin` (no.
 58): where that lets a server read the kernel-attested identity of the *peer*

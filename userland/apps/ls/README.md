@@ -37,7 +37,7 @@ ls [-aACdFghlmnopQrRsSx1] [-w cols] [--] [path...]
   -h, --human-readable   with -l, sizes like `1.1K`, `23M`
   -l                     long format: mode, owner, group, size, name
   -m                     comma-separated names, wrapped to the width
-  -n, --numeric-uid-gid  long format, numeric owner/group (same as -l)
+  -n, --numeric-uid-gid  long format, owner/group by number
   -o                     long format without the group column
   -p                     append `/` to directories
   -Q, --quote-name       double-quote each name
@@ -67,8 +67,8 @@ be combined (e.g. `-la`), and a long option shortened to any unambiguous
 prefix (`--rev`). `--` ends option parsing: every later argument is a
 path. The long format's link-count column is the count the
 filesystem itself records (a format that keeps none answers `1`), and
-owner/group render as numeric ids — the GNU numeric fallback — because
-name resolution needs the capability-gated user database. A `+` after the
+owners and groups are named from the ungated user and group directories,
+an id neither names shown as its number. A `+` after the
 mode marks an entry an access-control list decides beside its mode, as in
 GNU.
 

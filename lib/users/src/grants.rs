@@ -386,8 +386,7 @@ pub const SETTINGSD_CEILING: &[CapabilityId] = &[
 ///
 /// It is the only holder of `CAP_GPIO`, so the fan is the one load a
 /// compromise of it reaches. No spawn authority, no network, and no
-/// filesystem access: the configuration it follows is read through the
-/// ungated configuration query.
+/// filesystem access: the configuration it follows is read from the kernel.
 pub const THERMALD_CEILING: &[CapabilityId] = &[
     CapabilityId::GPIO,
     CapabilityId::SYSINFO_HW,
@@ -404,7 +403,7 @@ pub const THERMALD_CEILING: &[CapabilityId] = &[
 /// holds and never needs to check. It holds no filesystem access of its own:
 /// it reaches a share's files only over the network, as its caller's
 /// account, the volume it offers is attached by the caller, and the machine's
-/// SMB floor is read through the ungated configuration query.
+/// SMB floor is read from the kernel.
 pub const SMBFS_CEILING: &[CapabilityId] = &[
     CapabilityId::NET,
     CapabilityId::FS_SERVE,
@@ -412,6 +411,33 @@ pub const SMBFS_CEILING: &[CapabilityId] = &[
     CapabilityId::SANDBOX_SPAWN,
     CapabilityId::LOG_EMIT,
 ];
+
+/// The `smbd` file server account's grant ceiling: serve port 445, parse
+/// every client's bytes in capability-empty workers, start a session's file
+/// worker and a tree's opener as the signed-in account, have the kernel
+/// verify a sign-in, and emit its audit records — nothing more.
+///
+/// It holds no filesystem access: a share's folder is opened by the opener,
+/// as the account, under the account's own ceiling, and only that folder is
+/// handed to the session's file worker.
+pub const SMBD_CEILING: &[CapabilityId] = &[
+    CapabilityId::NET,
+    CapabilityId::NET_BIND_PRIVILEGED,
+    CapabilityId::SANDBOX_SPAWN,
+    CapabilityId::SPAWN_AS_USER,
+    CapabilityId::SMB_SERVE,
+    CapabilityId::LOG_EMIT,
+];
+
+/// The `journald` journal service account's grant ceiling: serve the reserved
+/// log ingress, write each stream's segments under `/System/Logs`, and read
+/// the installation identity they are sealed under — nothing more.
+///
+/// It is the log, so it emits nothing through it, and it holds no network,
+/// no spawn authority, no `CAP_FS_CHOWN`, and none of the `CAP_LOG_*`
+/// authorities it enforces against the records it is handed.
+pub const JOURNALD_CEILING: &[CapabilityId] =
+    &[CapabilityId::IPC_BIND_PRIVILEGED, CapabilityId::FS_ACCESS];
 
 /// The `discoveryd` link-local discovery service account's grant ceiling:
 /// hold the multicast DNS sockets, parse every datagram in a capability-empty
@@ -629,6 +655,20 @@ mod tests {
         assert_eq!(SETTINGSD_CEILING.len(), 3);
         assert_eq!(THERMALD_CEILING.len(), 4);
         assert_eq!(SMBFS_CEILING.len(), 5);
+        assert_eq!(SMBD_CEILING.len(), 6);
+        // The file server reaches a share only through its opener, as the
+        // signed-in account: it opens no file and mounts nothing itself.
+        let smbd = capability_set(SMBD_CEILING);
+        for cap in [
+            CapabilityId::FS_ACCESS,
+            CapabilityId::FS_MOUNT,
+            CapabilityId::PROC_SPAWN,
+            CapabilityId::NET_RAW,
+            CapabilityId::NET_ADMIN,
+            CapabilityId::USERS_READ,
+        ] {
+            assert!(!smbd.contains(cap), "{cap:?} must stay off smbd");
+        }
         // The cooling service reads the configuration through the ungated
         // query, so it opens no file at all.
         assert!(!capability_set(THERMALD_CEILING).contains(CapabilityId::FS_ACCESS));
@@ -679,6 +719,12 @@ mod tests {
         // The discovery service enforces the whole-segment grant; it never
         // holds it.
         assert!(!capability_set(DISCOVERYD_CEILING).contains(CapabilityId::NET_DISCOVER_ALL));
+    }
+
+    /// The capability that defines each core service stays that service's
+    /// alone, and the login screen holds nothing that yields an account.
+    #[test]
+    fn each_core_service_keeps_its_defining_capability() {
         let devmgr = capability_set(DEVMGR_CEILING);
         let sysinfod = capability_set(SYSINFOD_CEILING);
         let netstack = capability_set(NETSTACK_CEILING);

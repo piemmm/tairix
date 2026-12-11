@@ -671,6 +671,7 @@ mod tests {
             ipv6: tairix_abi::net_ipc::NetIpv6Config::Slaac,
             mtu: 0,
             dns: tairix_abi::net_ipc::NetDnsServers::EMPTY,
+            discovery: tairix_abi::net_ipc::DiscoveryPosture::Browse,
         }
     }
 

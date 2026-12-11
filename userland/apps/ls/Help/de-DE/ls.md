@@ -36,10 +36,8 @@ selbst.
 
 Das lange Format (`-l`) zeigt die Typ- und Berechtigungsbits, den
 Besitzer und die Gruppe, die Größe, einen Zeitstempel und dann den
-Namen. Besitzer und Gruppe sind numerische Ids: das Auflösen von
-Kontonamen erfordert die fähigkeitsgeschützte Benutzerdatenbank, die
-eine Auflistung nicht verlangen darf; die Ausgabe entspricht daher dem
-numerischen Rückfall des GNU-Werkzeugs (`-n` liefert dasselbe). Der
+Namen. Besitzer und Gruppen werden mit Namen angezeigt oder als Nummer,
+wo kein Konto oder keine Gruppe diese Id hat. Der
 Zeitstempel ist standardmäßig die Änderungszeit; `-c`, `-u` und
 `--time` wählen, welcher der vier Zeitstempel angezeigt (und wonach
 sortiert) wird, und `--time-style` — oder `--full-time` — legt sein
@@ -120,9 +118,8 @@ Anführung im Stil der Auflistung, ebenso jeder `:` darin.
 - `-l` — langes Format: Berechtigungsbits, Besitzer, Gruppe, Größe,
   dann Name.
 - `-m` — durch Kommas getrennte Namen, auf die Ausgabebreite umgebrochen.
-- `-n, --numeric-uid-gid` — langes Format mit numerischem Besitzer
-  und numerischer Gruppe; impliziert `-l`. Besitzer und Gruppe sind
-  hier immer numerisch (siehe oben), also identisch zu `-l`.
+- `-n, --numeric-uid-gid` — langes Format, in dem jeder Besitzer und
+  jede Gruppe als Nummer angezeigt wird; impliziert `-l`.
 - `-o` — langes Format ohne die Gruppenspalte; impliziert `-l`.
 - `-p` — `/` an Verzeichnisse anhängen.
 - `-N, --literal` — Namen unverändert ausgeben, ohne Anführung

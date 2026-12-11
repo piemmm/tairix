@@ -279,6 +279,14 @@ pub enum IconKind {
     SoundDevices,
     /// A beamed pair of notes, for the desktop's own sounds.
     SoundEffects,
+    /// Two switches, one on and one off, for the list of sharing services.
+    SharingServices,
+    /// A folder carrying an outward arrow, for the folders this computer
+    /// shares.
+    FileSharing,
+    /// A drive joined to a network line, for the shares this computer
+    /// reaches.
+    NetworkShares,
     /// A board with its header's pins and a fan, for a board's own hardware
     /// and its cooling.
     BoardFan,
@@ -845,6 +853,9 @@ impl IconKind {
             "tcp-ip" => Self::TcpIp,
             "sound-devices" => Self::SoundDevices,
             "sound-effects" => Self::SoundEffects,
+            "sharing-services" => Self::SharingServices,
+            "file-sharing" => Self::FileSharing,
+            "network-shares" => Self::NetworkShares,
             "board-fan" => Self::BoardFan,
             "theme" => Self::Theme,
             "tool-select" => Self::ToolSelect,
@@ -1411,6 +1422,9 @@ impl IconKind {
             Self::ReverseDirection => 320,
             Self::Clip => 321,
             Self::ReleaseClip => 322,
+            Self::SharingServices => 323,
+            Self::FileSharing => 324,
+            Self::NetworkShares => 325,
         }
     }
 
@@ -1514,6 +1528,9 @@ impl IconKind {
             Self::TcpIp => "tcp-ip",
             Self::SoundDevices => "sound-devices",
             Self::SoundEffects => "sound-effects",
+            Self::SharingServices => "sharing-services",
+            Self::FileSharing => "file-sharing",
+            Self::NetworkShares => "network-shares",
             Self::BoardFan => "board-fan",
             Self::Theme => "theme",
             Self::ToolSelect => "tool-select",
@@ -2005,6 +2022,9 @@ fn polygons(kind: IconKind, color: Color) -> Option<Vec<IconLayer>> {
         | IconKind::TcpIp
         | IconKind::SoundDevices
         | IconKind::SoundEffects
+        | IconKind::SharingServices
+        | IconKind::FileSharing
+        | IconKind::NetworkShares
         | IconKind::BoardFan
         | IconKind::AlertError
         | IconKind::AlertWarning

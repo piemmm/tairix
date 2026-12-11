@@ -35,9 +35,7 @@ use tairix_abi::volume::DetachMode;
 #[cfg(any(feature = "rt", test))]
 use tairix_abi::volume::VolumeDetachRequest;
 #[cfg(feature = "rt")]
-use tairix_abi::volume::{
-    VolumeRetitleRequest, VOLUME_DETACH_LEN, VOLUME_LEFT_IN_USE, VOLUME_RETITLE_MAX_LEN,
-};
+use tairix_abi::volume::{VolumeRetitleRequest, VOLUME_RETITLE_MAX_LEN};
 use tairix_abi::window_ipc::{AlertButton, AlertButtonRole, AlertSeverity, AlertSpec, SystemTask};
 use tairix_abi::{Errno, STORAGE_CATALOG};
 
@@ -170,12 +168,9 @@ const fn detach_request(volume_id: [u8; VOLUME_ID_LEN], asked: EjectAsked) -> Vo
 /// caller may not detach.
 #[cfg(feature = "rt")]
 fn eject(volume_id: [u8; VOLUME_ID_LEN], asked: EjectAsked) -> Result<Mounted, Errno> {
-    let mut frame = [0u8; VOLUME_DETACH_LEN];
-    detach_request(volume_id, asked).encode(&mut frame)?;
-    match tairix_rt::volume_detach(&frame) {
-        0 => Ok(Mounted::Ejected),
-        ret if u64::try_from(ret) == Ok(VOLUME_LEFT_IN_USE) => Ok(Mounted::LeftInUse),
-        err => Err(Errno::from_syscall(err)),
+    match tairix_rt::volume_detach(&detach_request(volume_id, asked))? {
+        tairix_rt::Detached::Gone => Ok(Mounted::Ejected),
+        tairix_rt::Detached::LeftInUse => Ok(Mounted::LeftInUse),
     }
 }
 

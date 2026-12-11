@@ -32,6 +32,10 @@
 //!     sent from any port, to the group or not, never panic the parser or
 //!     the engine, nor leave the engine disagreeing with itself, and what the
 //!     engine answers with parses.
+//! 12. Publishing, updating and withdrawing at arbitrary times keep every
+//!     invariant above, and a lifecycle edge is never stale when taken: an
+//!     establishment is told only of a name claimed now, a rename only of a
+//!     publication still held, an exhaustion only of one forgotten.
 //!
 //! Runs the fixed smoke sweep under plain `cargo test`; keeps drawing from
 //! the same seeded stream until `TAIRIX_FUZZ_BUDGET_SECS` elapses under
@@ -45,9 +49,9 @@ use tairix_net::dnssd::{
     ServiceInstance, ServiceType, TxtAttributes, TxtBuilder, TxtValue, MAX_TXT_STRING_LEN,
 };
 use tairix_net::mdns::{
-    Answer, AnswerChange, Destination, MdnsEngine, NameKind, QuestionId, QuestionType, RData,
-    Record, RecordCache, Sender, Service, TxtRecord, MAX_RECORDS, MAX_RECORDS_PER_KEY,
-    MAX_RECORDS_PER_SOURCE, MAX_TXT_LEN, PORT,
+    Answer, AnswerChange, Destination, MdnsEngine, MdnsEvent, NameKind, PublishId, QuestionId,
+    QuestionType, RData, Record, RecordCache, Sender, Service, ServiceState, TxtRecord,
+    MAX_RECORDS, MAX_RECORDS_PER_KEY, MAX_RECORDS_PER_SOURCE, MAX_TXT_LEN, PORT,
 };
 use tairix_net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -349,6 +353,35 @@ struct Asked {
     held: Vec<Record>,
 }
 
+/// What a run has asked, stopped asking, and published.
+struct Tracked {
+    asked: Vec<Asked>,
+    stopped: Vec<QuestionId>,
+    published: Vec<PublishId>,
+}
+
+/// Invariant 12 for one lifecycle edge.
+fn check_event(engine: &MdnsEngine, event: MdnsEvent) {
+    match event {
+        MdnsEvent::Established { id } => assert!(
+            matches!(
+                engine.state_of(id),
+                Some(ServiceState::Announcing | ServiceState::Live)
+            ),
+            "an establishment is told only of a name claimed now"
+        ),
+        MdnsEvent::Renamed { id } => assert!(
+            matches!(engine.state_of(id), Some(state) if state != ServiceState::Retiring),
+            "a rename is told only of a publication held"
+        ),
+        MdnsEvent::ConflictBudgetExhausted { id } => assert_eq!(
+            engine.state_of(id),
+            None,
+            "an exhaustion is told only of a publication forgotten"
+        ),
+    }
+}
+
 /// Invariant 9 for one edge.
 fn check_answer(asked: &mut [Asked], stopped: &[QuestionId], answer: &Answer<'_>) {
     assert!(
@@ -387,29 +420,22 @@ fn exercise_engine(rng: &mut Prng) {
     let mut rand = || csprng.next_u32();
     let mut engine = engine();
     let mut buf = [0u8; BUF];
-    let mut asked = seed_engine(rng, &mut engine, &mut rand);
-    let mut stopped: Vec<QuestionId> = Vec::new();
+    let mut tracked = seed_engine(rng, &mut engine, &mut rand);
 
     let mut millis = 0u64;
     for _ in 0..48 {
         millis = millis.saturating_add(u64::from(rng.next_u32() % 3_000));
         let now = Duration64::from_nanos(millis.saturating_mul(1_000_000));
-        engine_step(
-            rng,
-            &mut engine,
-            &mut rand,
-            &mut buf,
-            now,
-            &mut asked,
-            &mut stopped,
-        );
-        while engine.take_event().is_some() {}
+        engine_step(rng, &mut engine, &mut rand, &mut buf, now, &mut tracked);
+        while let Some(event) = engine.take_event() {
+            check_event(&engine, event);
+        }
         if let Some(deadline) = engine.next_deadline() {
             assert!(deadline.secs() >= 0);
         }
         engine.assert_consistent();
         assert!(engine.cache().len() <= MAX_RECORDS);
-        for question in &asked {
+        for question in &tracked.asked {
             let cache = engine.cache();
             let key = cache.key_of(&question.name, question.record_type);
             let cached = cache
@@ -444,28 +470,39 @@ fn exercise_engine(rng: &mut Prng) {
     assert_eq!(engine.next_deadline(), deadline_before);
 }
 
-/// Publish a few records and ask a few questions, returning each question
-/// with what it was told it starts from.
-fn seed_engine(
+/// Publish arbitrary records at an arbitrary name, keeping the id.
+fn publish_one(
     rng: &mut Prng,
     engine: &mut MdnsEngine,
     rand: &mut dyn FnMut() -> u32,
-) -> Vec<Asked> {
+    now: Duration64,
+    published: &mut Vec<PublishId>,
+) {
+    let data = [draw_rdata(rng), draw_rdata(rng)];
+    let kind = if rng.next_u64() & 1 == 0 {
+        NameKind::Host
+    } else {
+        NameKind::Instance
+    };
+    let count = 1 + rng.below(data.len());
+    if let Ok(id) = engine.publish(
+        now,
+        draw_name(rng),
+        kind,
+        rng.next_u64() & 1 == 0,
+        &data[..count],
+        rand,
+    ) {
+        published.push(id);
+    }
+}
+
+/// Publish a few records and ask a few questions, returning each question
+/// with what it was told it starts from.
+fn seed_engine(rng: &mut Prng, engine: &mut MdnsEngine, rand: &mut dyn FnMut() -> u32) -> Tracked {
+    let mut published = Vec::new();
     for _ in 0..=rng.below(3) {
-        let data = [draw_rdata(rng)];
-        let kind = if rng.next_u64() & 1 == 0 {
-            NameKind::Host
-        } else {
-            NameKind::Instance
-        };
-        let _ = engine.publish(
-            Duration64::from_secs(0),
-            draw_name(rng),
-            kind,
-            rng.next_u64() & 1 == 0,
-            &data,
-            rand,
-        );
+        publish_one(rng, engine, rand, Duration64::from_secs(0), &mut published);
     }
     let mut asked = Vec::new();
     for raw in 0..rng.below(4) {
@@ -492,20 +529,29 @@ fn seed_engine(
             });
         }
     }
-    asked
+    Tracked {
+        asked,
+        stopped: Vec::new(),
+        published,
+    }
 }
 
 /// One arbitrary event at `now`: a datagram of noise or a well-formed
-/// message, a poll, a lost link, or a question stopped.
+/// message, a poll, a publication made, updated or withdrawn, a lost link,
+/// or a question stopped.
 fn engine_step(
     rng: &mut Prng,
     engine: &mut MdnsEngine,
     rand: &mut dyn FnMut() -> u32,
     buf: &mut [u8; BUF],
     now: Duration64,
-    asked: &mut Vec<Asked>,
-    stopped: &mut Vec<QuestionId>,
+    tracked: &mut Tracked,
 ) {
+    let Tracked {
+        asked,
+        stopped,
+        published,
+    } = tracked;
     let mut sink = |answer: &Answer<'_>| check_answer(asked, stopped, answer);
     if rng.next_u64().is_multiple_of(16) {
         // One source past its own bound, at the names the questions ask, so
@@ -524,7 +570,7 @@ fn engine_step(
         }
         return;
     }
-    match rng.next_u64() % 4 {
+    match rng.next_u64() % 5 {
         0 => {
             let mut datagram = [0u8; 512];
             let size = rng.below(datagram.len() + 1);
@@ -559,6 +605,19 @@ fn engine_step(
                 check_emit(Some((emit.to, emit.len)), buf);
             }
         }
+        3 => match rng.below(3) {
+            0 => publish_one(rng, engine, rand, now, published),
+            1 if !published.is_empty() => {
+                let id = published[rng.below(published.len())];
+                let data = [draw_rdata(rng), draw_rdata(rng)];
+                let _ = engine.update(now, id, &data[..=rng.below(data.len())]);
+            }
+            _ if !published.is_empty() => {
+                let id = published.swap_remove(rng.below(published.len()));
+                engine.withdraw(now, id);
+            }
+            _ => {}
+        },
         _ => {
             if rng.next_u64() & 1 == 0 {
                 engine.on_link_down(&mut sink);

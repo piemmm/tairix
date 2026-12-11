@@ -1560,9 +1560,11 @@ session with none keeps `Choices` on a second memory disc, held within
   the open file itself (`ReadOpen`, `Close`), so a file renamed while open is
   restamped where it lies and one made under its name since keeps its own; a
   `,xxx` suffix is renamed in only while the path it was opened by still
-  finds that file, and a rename holds to the node it checked. A close the
-  volume refuses leaves the file open, its FileSwitch handle with it, so a
-  close asked again can finish.
+  finds that file and its folder may still be written, and a rename holds to
+  the node it checked. A file open keeps the access it was opened with when
+  its folder is handed over again read-only, but a close that would rename it
+  there is refused as protected. A refused close leaves the file open, its
+  FileSwitch handle with it, so a close asked again can finish.
 - **The read cache.** A file's bytes cross a 4 KiB block at a time and are
   kept in a reclaimable cache under the version of its data its volume names —
   its identity and content generation — so every open of that version finds
@@ -2369,6 +2371,10 @@ module that describes the mode.
   in the destination's own pixel form, a numbered mode's rows keeping the
   screen's word alignment; pixels outside the graphics window are the
   background colour.
+- **Steps.** Each row a shape change, a transparency conversion or a take
+  from the screen walks is a step of work toward the host's word, so the
+  host can stop a long one. A sprite nought words wide holds no bytes in its
+  rows, so a walk of them takes no step however many rows it counts.
 - **Output to a sprite** (60–62): every drawing path writes the destination
   — the screen or a sprite or its mask — in its own pixel form, with
   `Service_SwitchingOutputToSprite`; save areas hold the VDU state in the
@@ -2920,13 +2926,25 @@ chunks built: a stub naming one it does not hold is refused (&800E81).
   random number generator seeded with one, the heap's first region of 2048
   words — which the library kernel's stack chunks are then claimed from — and
   the sixteen streams: `stdin` to read, `stdout` and `stderr` to write, each
-  with its extra block, the sixteen blocks the heap's first.
+  with its extra block, the sixteen blocks the heap's first. A module's
+  library begins no heap, its base &7FFFFFFF until the first block its
+  application asks for, though its stack chunks are claimed through it all
+  the same; it lays its streams, their extra blocks one block of the RMA,
+  only where called in a privileged mode, and leaves them as they are where
+  called from its application.
 - **The heap** is kept as RISC OS 5.30's is, its words where that library
   keeps them, so a program's blocks land where they landed there.
   - **Blocks.** Each has an eight-byte header: a guard word, then its size,
     the low bit set while it is free.
   - **Regions.** Each ends in an empty block. Where memory arrives
-    elsewhere, that block becomes a gap reaching the next region.
+    elsewhere, that block becomes a gap reaching the next region. Memory
+    below the heap becomes its base, ending in a gap reaching the old one,
+    and memory within a gap splits it; memory the heap may already hold is
+    refused.
+  - **A module's library**, called in a privileged mode, takes each block
+    from the RMA as `OS_Module` claims one, gives it back as it frees one,
+    and resizes it as it extends one; called from its application, it uses
+    its heap, in the application space.
   - **`free`.** A block of up to 60 bytes goes to the head of its size's
     bin. A larger one is only marked free. Both are counted free.
   - **`malloc`.** A request takes the first bin's block from its own size
@@ -2966,8 +2984,8 @@ chunks built: a stub naming one it does not hold is refused (&800E81).
   example language does: the functions `atexit` registered are called, the
   last first, then every stream is closed — delivered, its file closed, a
   temporary file removed. `_clib_finalisemodule` does the same for a module,
-  then gives its heap and its workspace back to the RMA, clearing the private
-  word so the kernel frees nothing again.
+  then gives its streams' extra blocks and its workspace back to the RMA,
+  clearing the private word so the kernel frees nothing again.
 - **Streams.** Each `FILE` block, and the extra block beside it, is laid as
   the headers and RISC OS 5.30 lay them, so the `getc` and `putc` macros a
   program was compiled with work on it too. A file's 4 KiB buffer is taken
@@ -3068,6 +3086,11 @@ Known differences from RISC OS 5.30, each deliberate:
 - a finalisation procedure that ends the program again ends it, the
   procedures not called a second time; RISC OS 5.30's exit handler calls them
   again, without end;
+- memory a heap is given below its base is linked into it by a gap; RISC OS
+  5.30 links nothing, then hands one block out twice, and a merge finds its
+  heap overwritten;
+- a module's finalisation gives its streams' extra blocks back to the RMA,
+  which RISC OS 5.30 was not seen to do;
 - unwinding back across an extension puts SL in the chunk before, as the PRM
   says; RISC OS 5.30 leaves it as it was given;
 - a trap the library raises itself dumps R0 to R3 as the caller had them,

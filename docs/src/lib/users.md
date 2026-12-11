@@ -152,6 +152,42 @@ over-long password (> 256 bytes) is rejected without
 deriving anything — a work-factor bound, not a capacity (`AGENTS.md`
 §24.4).
 
+## Guess metering
+
+`cooldown_secs(failures)` is the one cooldown every authority that checks a
+password meters guesses with — `login`'s prompt, its elevation broker, and the
+kernel's SMB verifier: nothing for the first `FREE_ATTEMPTS` (three) refusals,
+then `COOLDOWN_BASE_SECS` (five seconds) doubling to `COOLDOWN_MAX_SECS` (five
+minutes), capped so whoever holds the password always reaches a retry within a
+knowable time.
+
+## The account system's files
+
+`SecurityFile` names the three files beneath `/System/Security` once — `Ntlm`,
+`Users`, `Groups` — with each one's name, absolute path, and the security
+record it is written with whoever writes it: `SYSTEM_SECRET_FILE` (owner-only,
+the system user's) for the NT-hash store and the user database,
+`SYSTEM_FILE` (world-readable) for the group registry. The image builder
+authors them and the kernel's account engine rewrites them through this one
+definition, so a file's record cannot depend on who wrote it last.
+`SecurityFile::ALL` is the order a commit writes them in: the store first, so
+a commit that narrows it never leaves it the wider after a crash.
+
+## The NT-hash store (`tairix-ntlm-v1`)
+
+`NtlmStore` is `/System/Security/Ntlm` (`plans/SHARING.md` §2.1): the accounts
+whose SMB sign-in is on and, once each one's password has been seen, its NT
+hash. The header line `tairix-ntlm-v1` is followed by one line per account in
+ascending uid order — `uid:waiting` or `uid:ready:<32 lowercase hex>` — and
+every line ends in a newline. Only the kernel writes the store, so the parser
+admits exactly the spelling `serialise` writes and refuses anything else
+whole, at the line that raised it; the text is bounded by `MAX_NTLM_LEN`, a
+record per account the user database may hold. `turn_on`, `turn_off`,
+`forget_password` and `capture` move one account each and answer whether the
+store changed. Every hash is a `lib/crypto` `NtHash`, erased when dropped; the
+serialised text is a `WipedBuf`. A fuzz harness (`fuzz_ntlm`) holds the parser
+to never panicking and to a parsed store spelling itself back exactly.
+
 ## Authoring
 
 `UserRecord::with_password` hashes a fresh password under a caller-supplied
@@ -215,8 +251,9 @@ another's.
 
 `/System/Settings` is the system user's, so a service writes only in a
 directory laid out for it. `SETTINGS_DIRS` names each one and whose it is —
-the settings service's `Configuration` (`0755`) and `Network` (`0750`, the
-services group alone), the time service's `Time`, and PID 1's `Services` — and
+the settings service's `Configuration` (`0755`), `Network` (`0750`, the
+services group alone) and `Sharing` (`0755`), the time service's `Time`, and
+PID 1's `Services` — and
 `provision_settings_dirs` lays them out over the same `ShapeTree` seam,
 re-stamping one already there, so the image builder and the QEMU fixtures can
 never differ in who owns which. A document planted in one of them takes the
@@ -231,9 +268,9 @@ too: `system_accounts()` — the no-login `system` record (uid 0, group
 resolves to) plus one no-login account per system service (`devmgr` 10,
 `sysinfod` 11, `seatmgr` 12, `login` 13, `netstack` 14, `fontd` 15,
 `greeter` 16, `confd` 17, `timed` 18, `audiod` 19, `discoveryd` 20,
-`soundd` 21, `settingsd` 22, `thermald` 23, `smbfs` 24, primary group
-`services` gid 101), each carrying exactly its own service's grant ceiling
-(`DEVMGR_CEILING` … `SMBFS_CEILING`) so the ceiling∩manifest intersection does real work. The uids a protocol
+`soundd` 21, `settingsd` 22, `thermald` 23, `smbfs` 24, `journald` 25, `smbd` 26,
+primary group `services` gid 101), each carrying exactly its own service's
+grant ceiling (`DEVMGR_CEILING` … `SMBD_CEILING`) so the ceiling∩manifest intersection does real work. The uids a protocol
 authenticates its peer by — the network stack's, the discovery service's,
 the cue authority's, and the login service's and device manager's the cue
 authority admits lifecycle sounds by — are defined in that protocol's

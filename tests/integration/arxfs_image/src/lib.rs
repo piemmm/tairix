@@ -38,7 +38,8 @@ use tairix_abi::home::HOME_FILES_DIR;
 use tairix_abi::DriverError;
 use tairix_drv_fs_arxfs::{EntropySource, Keying, Security, VolumeKey, ARXFS, VOLUME_KEY_LEN};
 use tairix_users::{
-    AccountState, Gid, GroupRecord, GroupsDb, Identity, ParseError, Salt, Uid, UserRecord, UsersDb,
+    AccountState, Gid, GroupRecord, GroupsDb, Identity, ParseError, Salt, SecurityFile, Uid,
+    UserRecord, UsersDb,
 };
 
 /// The record the fixture's own skeleton is laid with: the system user's.
@@ -464,18 +465,26 @@ pub fn build_users_root_image_keyed(
         }
         if name == "System" {
             let security = fs.create(node, b"Security", NodeKind::Directory, &SYSTEM_DIR)?;
-            let users = fs.create(security, b"Users", NodeKind::RegularFile, &SYSTEM_FILE)?;
-            let written = fs.write_at(users, 0, text.as_bytes())?;
-            if written != text.len() {
-                return Err(DriverError::DeviceFault);
-            }
-            // The group registry the kernel identity-table build resolves
-            // the planted account's primary gid against; without it the
-            // build fails closed on the dangling gid 0 reference.
-            let groups = fs.create(security, b"Groups", NodeKind::RegularFile, &SYSTEM_FILE)?;
-            let written = fs.write_at(groups, 0, groups_text.as_bytes())?;
-            if written != groups_text.len() {
-                return Err(DriverError::DeviceFault);
+            // As an image lays them: the group registry the identity-table
+            // build resolves the planted account's gid against, and a store
+            // with no account's SMB sign-in on.
+            let ntlm = tairix_users::NtlmStore::new()
+                .serialise()
+                .map_err(|_| DriverError::OutOfMemory)?;
+            for (file, bytes) in [
+                (SecurityFile::Ntlm, &ntlm[..]),
+                (SecurityFile::Users, text.as_bytes()),
+                (SecurityFile::Groups, groups_text.as_bytes()),
+            ] {
+                let node = fs.create(
+                    security,
+                    file.name().as_bytes(),
+                    NodeKind::RegularFile,
+                    &file.record(),
+                )?;
+                if fs.write_at(node, 0, bytes)? != bytes.len() {
+                    return Err(DriverError::DeviceFault);
+                }
             }
         }
     }
@@ -563,6 +572,22 @@ mod tests {
         let bytes = build_image().expect("the fixture builds a valid arxfs volume");
         let dev = VecBlock { store: bytes };
         ARXFS::open(dev, FIXTURE_KEYING).expect("the built image is a valid arxfs volume")
+    }
+
+    #[test]
+    fn the_security_files_are_laid_as_an_image_lays_them() {
+        use tairix_abi::driver::filesystem::FilesystemSecurity;
+        let bytes = build_users_root_image().expect("builds");
+        let mut fs =
+            ARXFS::open(VecBlock { store: bytes }, FIXTURE_KEYING).expect("a valid volume");
+        let system = fs.lookup(fs.root(), b"System").expect("System");
+        let security = fs.lookup(system, b"Security").expect("Security");
+        for file in SecurityFile::ALL {
+            let node = fs
+                .lookup(security, file.name().as_bytes())
+                .expect("each file is laid");
+            assert_eq!(fs.security(node), Ok(file.record()), "{file:?}");
+        }
     }
 
     #[test]

@@ -4,7 +4,7 @@ configure — ler e alterar as definições da máquina
 
 ## SYNOPSIS
 
-`configure [<key> [<value> [<key> <value>]...]]`
+`configure [<key> [<value> [<key> <value>]...] [--expect <key>=<value>]...]`
 
 ## DESCRIPTION
 
@@ -41,6 +41,11 @@ válidas e nada altera.
   texto numa máquina que não consegue executar uma; `text` inicia a
   shell da conta — o ambiente de trabalho só é executado a partir de um
   início de sessão gráfico.
+- `os.hostname` — um nome de anfitrião, como `desk` ou
+  `desk.example.org`: o nome deste computador, `tairix` por
+  predefinição. As redes definidas para publicar anunciam o computador
+  pela primeira etiqueta do nome, e o seu servidor de ficheiros responde
+  a essa etiqueta; ambos acompanham uma alteração de imediato.
 - `cache.all` — `on` ou `off`: o comutador principal da cache. `on` (a
   omissão) deixa cada classe de cache abaixo seguir a sua própria
   opção; `off` é um teto que desativa toda a cache em memória
@@ -206,8 +211,45 @@ nenhuma mensagem que retire uma interface. Uma interface guardada sem
 `match.mac` nem `match.node` nunca pode ser associada a um dispositivo,
 pelo que é guardada e a recusa é indicada.
 
+Uma chave que não esteja em nenhuma das duas listas é procurada num terceiro
+registo: as pastas que este computador partilha na rede, listadas em
+`/System/Settings/Sharing/shares.conf`. As suas chaves escrevem-se
+`share.<id>.<setting>`, em que `<id>` é um nome curto que escolhe para a
+partilha — no máximo 16 caracteres, só letras minúsculas, dígitos e `-` — e
+`<setting>` é um dos seguintes:
+
+- `name` — o nome com que os outros computadores chegam à partilha: no
+  máximo 80 caracteres, sem nenhum de `\ / : * ? " < > |`, não terminado em
+  `$` e diferente do nome de qualquer outra partilha, mesmo sem distinguir
+  maiúsculas de minúsculas.
+- `path` — a pasta partilhada, dentro de `/Users` ou de `/Storage`.
+- `user.<uid>` — `rw`, `ro` ou `none`: o acesso que a conta com esse id de
+  utilizador tem à partilha.
+- `group.<gid>` — o mesmo para os membros desse grupo.
+- `others` — o mesmo para todas as outras contas.
+
+O acesso de uma conta a uma partilha é decidido pela entrada da própria
+conta; na falta dela, pela entrada mais generosa entre as dos seus grupos;
+na falta destas, por `others`; e, sem esta última, a conta não tem acesso.
+Uma partilha apenas restringe o que uma conta pode fazer: um ficheiro que a
+conta não pode alterar continua inalterado mesmo numa partilha em que ela
+pode escrever.
+
+Qualquer conta pode ler as definições das partilhas, mas só um administrador
+as pode alterar. Tal como as definições de rede, não têm predefinições, pelo
+que um valor vazio remove uma definição, e uma partilha cujas definições
+sejam todas removidas deixa de ser partilhada. Cada partilha precisa de um
+nome e de uma pasta: uma alteração que deixaria uma partilha sem nome ou sem
+pasta é recusada e nada é guardado.
+
 ## OPTIONS
 
+- `--expect <key>=<value>` — alterar `<key>` apenas enquanto ainda tiver
+  `<value>`. Se outra alteração a tiver mudado entretanto, não se altera
+  rigorosamente nada, e o `configure` indica que definições mudaram e
+  que valores têm agora. Indique uma por cada chave cujo valor atual
+  serviu de base à decisão da alteração; a chave tem de ser uma das que
+  a linha de comandos altera.
 - `-h, -?` — mostrar a ajuda breve deste comando.
 
 ## EXAMPLES
@@ -234,6 +276,12 @@ pelo que é guardada e a recusa é indicada.
   — passar a interface `wan` do endereçamento estático para DHCP.
 - `configure wan.dns.servers 9.9.9.9,2001:db8::53` — definir os
   servidores DNS recursivos a usar na interface `wan`.
+- `configure --expect smb.dialect.floor=3.0 smb.dialect.floor 3.1.1` —
+  subir o mínimo do SMB, salvo se outra pessoa o tiver alterado antes.
+- `configure share.photos.name 'Family Photos' share.photos.path /Users/ada/Pictures share.photos.others ro`
+  — partilhar uma pasta que todas as contas podem ler.
+- `configure share.photos.user.1001 rw` — permitir que a conta com id de
+  utilizador 1001 altere os ficheiros dessa partilha.
 
 ## EXIT STATUS
 
@@ -243,8 +291,9 @@ pelo que é guardada e a recusa é indicada.
   quem chama não pode alterar as definições da máquina, ou não pode ler
   as suas definições de rede), a chave é desconhecida, o valor está fora do
   conjunto da chave, a alteração deixaria incoerente a configuração de
-  rede, ou a saída não pôde ser entregue. Uma linha de comandos não
-  compreendida também termina com `1`.
+  rede ou a das partilhas, uma definição já não tinha o valor que um
+  `--expect` indicava, ou a saída não pôde ser entregue. Uma linha de
+  comandos não compreendida também termina com `1`.
 
 ## ENVIRONMENT
 

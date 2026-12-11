@@ -1120,6 +1120,19 @@ that found them.
   `lib/help`'s `rt` feature beside `BundleHelp`: one printer taking the word
   and the fallback and answering the exit code. Each diff is small but
   freestanding, so each binary needs its three-target clippy run.
+- **Every served endpoint spells its own call-taking seam and loop.** The
+  settings service (`Rendezvous`, `answer_calls`), the display service
+  (`lib/display`'s `Rendezvous::take_request`/`reply`), the cooling service
+  and the network-share service each take at most a bounded number of calls
+  per wake, attest the caller, serve and reply in a loop of their own, and
+  `lib/audiochan` and `lib/drvrt` carry the same ticket-and-reply seam. The
+  shared home is a host-testable `Calls` trait (next waiting call, its
+  attested origin, the answer) with one bounded `take_waiting` loop, and the
+  production endpoint impl over `call_recv_ready`/`peer_origin`/`call_reply`
+  in `lib/rt`. It needs a home both a host-tested service and `lib/rt` reach —
+  `lib/util` beside `ServedCall` moved from `lib/rt` (31 users), or a crate of
+  its own — and six crates' seams and tests move onto it, so it is its own
+  change.
 - **Every windowed app spells its own `fail`, `fail_shell` and `report`.**
   Thirteen GUI `Run` binaries define the same three functions, differing only
   in the program name they prefix before writing `stderr`. The shared home is

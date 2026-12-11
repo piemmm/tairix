@@ -85,6 +85,8 @@ const EVERY_PANE: &[Pane] = &[
     Pane::Accessibility,
     Pane::Language,
     Pane::Sharing,
+    Pane::FileSharing,
+    Pane::NetworkShares,
     Pane::Users,
     Pane::Storage,
 ];

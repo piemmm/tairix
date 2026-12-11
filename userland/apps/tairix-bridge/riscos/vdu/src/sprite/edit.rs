@@ -13,7 +13,7 @@ use tairix_util::bitfield::{field_at, set_field_at};
 
 use super::create::{new_palette_entries, Shape, Target};
 use super::format::Pixels;
-use super::header::{advanced, Extents, Sprite};
+use super::header::{advanced, rows_walked, Extents, Sprite};
 use super::{FULL_PALETTE, NO_DEEP_PALETTE, NO_MEMORY, NO_ROOM_TO_GROW, OUTSIDE, UNRECOGNISED};
 use crate::palette::{default_words, grouped_colours, GROUP_BASES};
 
@@ -134,16 +134,17 @@ impl Target {
             Ok(os.yield_point()?)
         };
         let end = bytes32(os, u64::from(at) + old_bytes)?;
+        let walked = rows_walked(rows, old.max(new));
         if new > old {
             let grown = bytes32(os, new_bytes - old_bytes)?;
             self.open(os, end, grown, NO_ROOM_TO_GROW)?;
             self.past(end, block, |offset| offset.wrapping_add(grown));
-            for row in (0..rows).rev() {
+            for row in walked.rev() {
                 each(os, row, &self.sprite)?;
             }
         } else {
             let shrunk = bytes32(os, old_bytes - new_bytes)?;
-            for row in 0..rows {
+            for row in walked {
                 each(os, row, &self.sprite)?;
             }
             let kept = end - shrunk;
@@ -272,7 +273,7 @@ fn flip_block(
     stride: u64,
     (top, bottom): (&mut [u8], &mut [u8]),
 ) -> Result<(), Fail> {
-    for row in 0..rows / 2 {
+    for row in rows_walked(rows / 2, stride) {
         let (upper, lower) = (
             advanced(address, stride * u64::from(row)),
             advanced(address, stride * u64::from(rows - 1 - row)),
@@ -383,7 +384,7 @@ fn mirror_block(
         Mirror::Fields { .. } => 0,
     };
     let reversed = &mut reversed[..usize::try_from(bits_used.div_ceil(8)).unwrap_or(0)];
-    for index in 0..sprite.rows() {
+    for index in rows_walked(sprite.rows(), stride) {
         let address = advanced(sprite.address(at), stride * u64::from(index));
         os.read_bytes(address, row)?;
         match mirror {

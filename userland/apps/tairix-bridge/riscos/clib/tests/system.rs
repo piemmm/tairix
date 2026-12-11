@@ -387,6 +387,50 @@ fn entermodule_lays_the_root_chunk_at_the_application_space_and_starts_the_clien
     );
 }
 
+/// [`ENTERED`] with the C library as its library's second chunk, its run
+/// code starting the library and asking for two blocks of 100 bytes, kept
+/// at the out area's 1024.
+fn entered_with_the_c_library() -> String {
+    let edits = [
+        (
+            "LDR r4, Lmstat\nADD r3, r4, #&300\nADD r3, r3, #&1C\nMOV r5, r3\n",
+            "LDR r4, Lmstat\nLDR r3, Lmend\nMOV r5, r3\n",
+        ),
+        (".Lmstat DCD mstat\n", ".Lmstat DCD mstat\n.Lmend DCD mcstat+&B48\n"),
+        (
+            "SWI \"OS_GetEnv\"\nLDR r12, Lres2\n",
+            "BL mcvec+4*20\nMOV r0, #100\nBL mcvec+4*68\nLDR r12, Lka\nSTR r0, [r12]\nMOV r0, #100\nBL mcvec+4*68\nLDR r12, Lka\nSTR r0, [r12, #4]\nSWI \"OS_GetEnv\"\nLDR r12, Lres2\n",
+        ),
+        (".Lrres DCD res+128\n", ".Lrres DCD res+128\n.Lka DCD res+1024\n"),
+        (
+            "DCD -1\n.pw DCD pwblk\n",
+            "DCD 2\nDCD mcvec\nDCD mcvec+4*183\nDCD mcstat\nDCD mcstat+&B48\nDCD -1\n.pw DCD pwblk\n",
+        ),
+    ];
+    edits.iter().fold(ENTERED.to_string(), |text, (old, new)| {
+        assert_eq!(text.matches(old).count(), 1, "{old}");
+        text.replacen(old, new, 1)
+    })
+}
+
+#[test]
+fn a_module_run_as_an_application_has_its_heap_in_the_application_space() {
+    let assembly = entered_with_the_c_library();
+    let text = numbered(&Builder {
+        name: "Mk",
+        origin: 0x10_0000,
+        assembly: &assembly,
+        layout: "mvec=(P%+3) AND NOT 3:mcvec=mvec+4*96:mstat=mcvec+4*366:mcstat=mstat+&31C:res=mcstat+&B48:ws=res+2048",
+        save: "SYS \"OS_File\",0,\"HostFS:$.CTest\",&100000,&100000,code%,O%",
+    });
+    let probe = run_built(&[("Mk", &text)], "Run HostFS:$.CTest probe args", &[]);
+    assert_eq!(
+        probe.words(1024, 2),
+        [0x9284, 0x92F0],
+        "past the root chunk and its extension stack, as RISC OS 5.30 lays them"
+    );
+}
+
 fn sub_program(exiting: &str) -> common::Probe {
     let main = program(&Build::trapping(SUB_PROGRAM));
     let child = numbered(&Builder {

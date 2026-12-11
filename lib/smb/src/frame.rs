@@ -10,7 +10,7 @@ use crate::wire::owned;
 use crate::SmbError;
 
 /// The largest frame this engine sends or accepts: a fixed bound on what a
-/// server can make a client buffer, and the sandbox frame a worker moves.
+/// peer can make it buffer.
 pub const MAX_FRAME: usize = 8 << 20;
 
 /// The most messages one compound may carry.
@@ -52,20 +52,40 @@ impl Frame {
 /// A frame that ends the bytes buffered is handed over in the buffer it
 /// arrived in, so a large one is never copied; one followed by more bytes
 /// costs a copy of whichever of the two is shorter.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Framer {
     buf: Vec<u8>,
     start: usize,
+    limit: usize,
+}
+
+impl Default for Framer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Framer {
-    /// A framer holding nothing.
+    /// A framer holding nothing, taking frames up to [`MAX_FRAME`].
     #[must_use]
     pub const fn new() -> Self {
+        Self::with_limit(MAX_FRAME)
+    }
+
+    /// A framer holding nothing, taking frames up to `limit` bytes, at most
+    /// [`MAX_FRAME`]: a server's bound on a peer it has not yet authenticated.
+    #[must_use]
+    pub const fn with_limit(limit: usize) -> Self {
         Self {
             buf: Vec::new(),
             start: 0,
+            limit: if limit < MAX_FRAME { limit } else { MAX_FRAME },
         }
+    }
+
+    /// Take frames up to `limit` bytes from now on, at most [`MAX_FRAME`].
+    pub fn set_limit(&mut self, limit: usize) {
+        self.limit = limit.min(MAX_FRAME);
     }
 
     /// Take `bytes` the stream delivered.
@@ -91,8 +111,8 @@ impl Framer {
     /// # Errors
     ///
     /// [`SmbError::Malformed`] for a prefix whose first byte is not zero,
-    /// [`SmbError::TooLarge`] for a frame past [`MAX_FRAME`] — either ends
-    /// the stream, which can no longer be framed — and
+    /// [`SmbError::TooLarge`] for a frame past the framer's limit — either
+    /// ends the stream, which can no longer be framed — and
     /// [`SmbError::OutOfMemory`] when a frame cannot be given its own buffer.
     pub fn next_frame(&mut self) -> Result<Option<Frame>, SmbError> {
         let pending = &self.buf[self.start..];
@@ -104,7 +124,7 @@ impl Framer {
         }
         let len = usize::try_from(u32::from_be_bytes([0, prefix[1], prefix[2], prefix[3]]))
             .map_err(|_| SmbError::TooLarge)?;
-        if len > MAX_FRAME {
+        if len > self.limit {
             return Err(SmbError::TooLarge);
         }
         let missing = (PREFIX_LEN + len).saturating_sub(pending.len());

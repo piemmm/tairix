@@ -1070,6 +1070,29 @@ impl SyscallHandlers for CountingHandlers {
         self.bump();
         Ok(0)
     }
+    fn fs_lease(
+        &self,
+        _c: &CallerContext<'_>,
+        _fd: u32,
+        _level: tairix_abi::LeaseLevel,
+    ) -> SyscallResult {
+        self.bump();
+        Ok(0)
+    }
+    fn fs_lease_query(
+        &self,
+        _c: &CallerContext<'_>,
+        _fd: u32,
+        _out: u64,
+        _out_cap: usize,
+    ) -> SyscallResult {
+        self.bump();
+        Ok(0)
+    }
+    fn fs_lease_breaks(&self, _c: &CallerContext<'_>, _out: u64, _out_cap: usize) -> SyscallResult {
+        self.bump();
+        Ok(0)
+    }
     fn fs_realpath(
         &self,
         _c: &CallerContext<'_>,
@@ -1112,6 +1135,37 @@ impl SyscallHandlers for CountingHandlers {
         &self,
         _c: &CallerContext<'_>,
         _fd: u32,
+        _out: u64,
+        _out_len: usize,
+    ) -> SyscallResult {
+        self.bump();
+        Ok(0)
+    }
+    fn system_config_read(
+        &self,
+        _c: &CallerContext<'_>,
+        _which: u32,
+        _out: u64,
+        _out_len: usize,
+    ) -> SyscallResult {
+        self.bump();
+        Ok(0)
+    }
+    fn ntlm_capture(
+        &self,
+        _c: &CallerContext<'_>,
+        _uid: u32,
+        _digest: u64,
+        _hash: u64,
+    ) -> SyscallResult {
+        self.bump();
+        Ok(0)
+    }
+    fn ntlm_verify(
+        &self,
+        _c: &CallerContext<'_>,
+        _request: u64,
+        _request_len: usize,
         _out: u64,
         _out_len: usize,
     ) -> SyscallResult {

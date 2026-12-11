@@ -214,7 +214,8 @@ locked, so the common case is untouched.
 ## Resource limit
 
 `LimitKind::FileLocks` (`ulimit` name `file-locks`) bounds the live record
-count per process. The default is derived from discovered RAM — one record
+count per process, together with the [leases](leases.md) it holds: one bound
+for both kinds of coordination state. The default is derived from discovered RAM — one record
 per 64 KiB, with a floor so the smallest board still leaves room for real
 coordination — never a hard-wired ceiling. Live usage is reported through
 the System Information API like every other limit, and raising the hard

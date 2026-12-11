@@ -2,16 +2,16 @@
 //!
 //! Every line-oriented store in the tree — the boot-time system
 //! configuration (`lib/sysconfig`), the network configuration
-//! (`lib/netconfig`), the service enrolment overrides (`lib/enrolment`),
-//! and the startup list (`userland/system/init`) — reads the same shape of
-//! document: a `#`
-//! begins a comment that runs to the end of the line, and blank lines
-//! carry no setting. That tokenisation lives here once, so a change to how
-//! a comment is recognised cannot apply to some stores and not others.
+//! (`lib/netconfig`), the shares (`lib/shareconfig`), the service enrolment
+//! overrides (`lib/enrolment`), and the startup list (`userland/system/init`)
+//! — reads the same shape of document: a `#` begins a comment that runs to
+//! the end of the line, and blank lines carry no setting. That tokenisation
+//! lives here once, so a change to how a comment is recognised cannot apply
+//! to some stores and not others.
 //!
-//! No store's keys or values may contain `#`; each store's own validators
-//! enforce that, which is what makes cutting at the first `#`
-//! unambiguous.
+//! No store's keys or values may contain a literal `#` — each store's own
+//! validators refuse one, or its writer escapes it — which is what makes
+//! cutting at the first `#` unambiguous.
 
 /// What a configuration key accepts.
 ///

@@ -3,19 +3,22 @@
 //! character hides, whether it is a nonspacing mark, whether a combining
 //! sequence carries too many marks or one twice, and how a string's scripts
 //! mix (UTS #39 §5, Unicode Security Mechanisms) — normalization (UAX #15),
-//! and SASLprep (RFC 4013), from tables generated out of the Unicode
-//! Character Database and RFC 3454 in the crate's `assets/`.
+//! SASLprep (RFC 4013), and the simple case mapping names are compared under,
+//! from tables generated out of the Unicode Character Database and RFC 3454
+//! in the crate's `assets/`.
 
 #![no_std]
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod case;
 mod normalize;
 mod stringprep;
 // Generated, so laid out by its generator.
 #[rustfmt::skip]
 mod tables;
 
+pub use case::{eq_ignoring_case_bmp, simple_upper_bmp};
 pub use normalize::{normalize, Form, Overflow};
 pub use stringprep::{saslprep, SaslprepError, Unassigned};
 pub use tables::{MAX_DECOMPOSITION, VERSION};

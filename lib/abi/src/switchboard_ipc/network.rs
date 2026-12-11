@@ -67,17 +67,21 @@ impl NetworkReport {
     /// A report naming `interfaces`, in the order the stack lists them. Those
     /// beyond [`NETWORK_REPORT_INTERFACES_MAX`] are counted as omitted.
     #[must_use]
-    pub fn measured(interfaces: &[NetInterfaceStateRecord]) -> Self {
-        let named = interfaces.len().min(NETWORK_REPORT_INTERFACES_MAX);
+    pub fn measured<'a>(interfaces: impl IntoIterator<Item = &'a NetInterfaceStateRecord>) -> Self {
         let mut slots = [None; NETWORK_REPORT_INTERFACES_MAX];
-        for (slot, interface) in slots.iter_mut().zip(interfaces) {
-            *slot = Some(*interface);
+        let mut listed = 0usize;
+        for interface in interfaces {
+            if let Some(slot) = slots.get_mut(listed) {
+                *slot = Some(*interface);
+            }
+            listed += 1;
         }
+        let named = listed.min(NETWORK_REPORT_INTERFACES_MAX);
         Self {
             measured: true,
             // Bounded by NETWORK_REPORT_INTERFACES_MAX (8).
             count: u8::try_from(named).unwrap_or(u8::MAX),
-            omitted: u16::try_from(interfaces.len() - named).unwrap_or(u16::MAX),
+            omitted: u16::try_from(listed - named).unwrap_or(u16::MAX),
             interfaces: slots,
         }
     }

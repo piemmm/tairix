@@ -96,8 +96,8 @@ Le compte est celui que nomme `-o user=`, sinon celui que nomme un fichier
 `-o credentials=`, sinon le vôtre, et le mot de passe est demandé au
 terminal, sans rien afficher pendant la saisie, sauf si le fichier
 d'identifiants contient le mot de passe de ce compte : un mot de passe
-n'est jamais donné sur la ligne de commande, ni lu ailleurs que sur un
-terminal. Un
+n'est jamais donné sur la ligne de commande, et celui qui est saisi
+n'est lu que sur un terminal. Un
 partage est monté pour vous seul, quels que soient les propriétaires que
 note le serveur : ses dossiers sont `rwx------` et ses fichiers
 `rw-------`, et personne d'autre ne l'atteint par votre connexion. Avec

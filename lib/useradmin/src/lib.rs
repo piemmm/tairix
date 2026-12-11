@@ -35,11 +35,12 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use tairix_abi::users_admin::{
-    decode_group_list, decode_user_list, AccountStateCode, UsersAdminRequest,
+    decode_group_list, decode_user_list, AccountStateCode, SmbSignInState, UsersAdminRequest,
     USERS_ADMIN_MAX_REQUEST,
 };
 use tairix_abi::{CapabilityId, Errno};
 use tairix_users::{MAX_DB_LEN, MAX_GROUPS_DB_LEN};
+use tairix_util::secret::wipe;
 
 /// Byte capacity every listing reply is read into: twice the on-disk
 /// database maximum, which is the kernel's own response bound, so a full
@@ -93,6 +94,8 @@ pub struct Account {
     pub grants: Vec<CapabilityId>,
     /// Whether the account may log in.
     pub state: AccountStateCode,
+    /// Where the account's SMB sign-in stands.
+    pub smb_sign_in: SmbSignInState,
 }
 
 /// One group as a listing answers it, owned for the same reason
@@ -120,7 +123,7 @@ pub fn submit(channel: &dyn AdminChannel, request: &UsersAdminRequest<'_>) -> Re
     let outcome = request
         .encode_into(&mut buf)
         .and_then(|len| channel.call(&buf[..len], &mut []));
-    buf.fill(0);
+    wipe(&mut buf);
     outcome.map(|_| ())
 }
 
@@ -161,6 +164,7 @@ pub fn decode_accounts(bytes: &[u8]) -> Result<Vec<Account>, Errno> {
             shell: String::from(entry.shell),
             grants: entry.grants.iter().collect(),
             state: entry.state,
+            smb_sign_in: entry.smb_sign_in,
         });
     }
     Ok(accounts)
@@ -262,6 +266,30 @@ pub const fn state_word(state: AccountStateCode) -> &'static str {
     }
 }
 
+/// How a listing renders where an account's SMB sign-in stands.
+#[must_use]
+pub const fn sign_in_word(state: SmbSignInState) -> &'static str {
+    match state {
+        SmbSignInState::Off => "off",
+        SmbSignInState::Waiting => "waiting",
+        SmbSignInState::Ready => "ready",
+        SmbSignInState::Unavailable => "unavailable",
+    }
+}
+
+/// The wording for a refused change to an account's SMB sign-in.
+///
+/// [`Errno::NotSupported`] answers only that change, so it is worded here
+/// rather than in [`refusal`], where another operation's unsupported write
+/// would read as a statement about SMB.
+#[must_use]
+pub fn sign_in_refusal(err: Errno) -> &'static str {
+    match err {
+        Errno::NotSupported => "SMB sign-in needs an active account on an encrypted system disk",
+        other => refusal(other),
+    }
+}
+
 /// An account's grant ceiling as a comma-separated list of capability
 /// names, empty for an account holding none.
 ///
@@ -323,7 +351,7 @@ pub mod listing {
     use alloc::string::String;
     use alloc::vec::Vec;
     use core::fmt::Write as _;
-    use tairix_abi::users_admin::AccountStateCode;
+    use tairix_abi::users_admin::{AccountStateCode, SmbSignInState};
     use tairix_abi::CapabilityId;
 
     /// Tag of an account line.
@@ -331,7 +359,7 @@ pub mod listing {
     /// Tag of a group line.
     const GROUP: &str = "g";
     /// Fields an account line carries, including its tag.
-    const USER_FIELDS: usize = 10;
+    const USER_FIELDS: usize = 11;
     /// Fields a group line carries, including its tag.
     const GROUP_FIELDS: usize = 3;
 
@@ -351,7 +379,7 @@ pub mod listing {
         for account in accounts {
             let _ = writeln!(
                 out,
-                "{USER}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+                "{USER}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
                 account.username,
                 account.uid,
                 account.primary_gid,
@@ -361,6 +389,7 @@ pub mod listing {
                 account.shell,
                 super::render_grants(&account.grants),
                 state_code(account.state),
+                sign_in_code(account.smb_sign_in),
             );
         }
         for group in groups {
@@ -413,6 +442,7 @@ pub mod listing {
             shell: String::from(fields[7]),
             grants: super::parse_grants(fields[8]).ok()?,
             state: state_of(fields[9])?,
+            smb_sign_in: sign_in_of(fields[10])?,
         })
     }
 
@@ -453,6 +483,28 @@ pub mod listing {
             "a" => Some(AccountStateCode::Active),
             "l" => Some(AccountStateCode::Locked),
             "n" => Some(AccountStateCode::NoLogin),
+            _ => None,
+        }
+    }
+
+    /// The one-letter spelling of where an account's SMB sign-in stands.
+    const fn sign_in_code(state: SmbSignInState) -> &'static str {
+        match state {
+            SmbSignInState::Off => "o",
+            SmbSignInState::Waiting => "w",
+            SmbSignInState::Ready => "r",
+            SmbSignInState::Unavailable => "u",
+        }
+    }
+
+    /// The sign-in standing a spelling names, or `None` for one this build
+    /// does not know, which drops the record.
+    fn sign_in_of(text: &str) -> Option<SmbSignInState> {
+        match text {
+            "o" => Some(SmbSignInState::Off),
+            "w" => Some(SmbSignInState::Waiting),
+            "r" => Some(SmbSignInState::Ready),
+            "u" => Some(SmbSignInState::Unavailable),
             _ => None,
         }
     }

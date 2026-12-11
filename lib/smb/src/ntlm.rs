@@ -15,9 +15,10 @@ use tairix_abi::netshare_ipc::ACCOUNT_NAME_MAX;
 use tairix_abi::time::Time64;
 use tairix_crypto::ct_eq;
 use tairix_crypto::ntlm::{
-    ntlm_checksum, ntlm_checksum_verify, ntlm_hmac, ntlm_signing_key, ntowfv2, NtlmDirection,
+    ntlm_checksum, ntlm_checksum_verify, ntlm_hmac, ntlm_signing_key, NtHash, NtlmDirection,
     NtlmKey,
 };
+use tairix_unicode::simple_upper_bmp;
 use zeroize::Zeroize;
 
 use crate::wire::{buffer_at, filetime_floor, owned, utf16le, utf16le_len, Encoder, Reader};
@@ -73,7 +74,7 @@ const REQUIRED: u32 = flag::UNICODE
 
 /// The VERSION a message carries: product version zero, for the field is a
 /// debugging aid and names nothing, and NTLM revision 15, the only one.
-const VERSION: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0x0f];
+pub(crate) const VERSION: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0x0f];
 
 /// `AV_PAIR` ids (MS-NLMP §2.2.2.1).
 pub(crate) mod av {
@@ -99,7 +100,7 @@ const _: () = assert!(2 * ACCOUNT_NAME_MAX <= MAX_NAME_BYTES);
 
 /// Where an AUTHENTICATE message's MIC lies, and where its payload starts.
 pub(crate) const MIC: core::ops::Range<usize> = 72..88;
-const AUTHENTICATE_FIXED: usize = 88;
+pub(crate) const AUTHENTICATE_FIXED: usize = 88;
 
 /// What NTLMv2 authenticates with: the account, and the key its password
 /// derives (NTOWFv2), held in place of the password and wiped on drop.
@@ -140,7 +141,7 @@ impl NtlmCredential {
         let user = bounded_name(user)?;
         let domain = bounded_name(domain)?;
         let mut identity = Encoder::new();
-        for c in user.chars().map(upper_simple) {
+        for c in user.chars().map(simple_upper_bmp) {
             let mut units = [0u16; 2];
             for unit in c.encode_utf16(&mut units) {
                 identity.u16(*unit);
@@ -148,9 +149,7 @@ impl NtlmCredential {
         }
         utf16le(&domain, &mut identity);
         let identity = identity.finish()?;
-        let mut secret = utf16le_exact(password)?;
-        let response_key = ntowfv2(&secret, &identity);
-        secret.zeroize();
+        let response_key = NtHash::of_password(password).response_key(&identity);
         Ok(Self {
             user,
             domain,
@@ -204,18 +203,6 @@ impl NtlmCredential {
     }
 }
 
-/// `text` as UTF-16LE in a buffer reserved whole before it is written, so a
-/// secret is never left behind in a buffer outgrown on the way.
-fn utf16le_exact(text: &str) -> Result<Vec<u8>, SmbError> {
-    let mut out = Vec::new();
-    out.try_reserve_exact(utf16le_len(text))
-        .map_err(|_| SmbError::OutOfMemory)?;
-    for unit in text.encode_utf16() {
-        out.extend_from_slice(&unit.to_le_bytes());
-    }
-    Ok(out)
-}
-
 /// `name`, held, once its UTF-16 fits the bound.
 fn bounded_name(name: &str) -> Result<String, SmbError> {
     if utf16le_len(name) > MAX_NAME_BYTES {
@@ -226,33 +213,6 @@ fn bounded_name(name: &str) -> Result<String, SmbError> {
         .map_err(|_| SmbError::OutOfMemory)?;
     out.push_str(name);
     Ok(out)
-}
-
-/// `c` upper-cased as NTOWFv2's `Uppercase` is by Windows and Samba: Unicode's
-/// simple mapping over UTF-16 units, so a character outside the Basic
-/// Multilingual Plane, or one with no one-character capital, stays as it is.
-fn upper_simple(c: char) -> char {
-    if u32::from(c) > 0xffff {
-        return c;
-    }
-    let mut upper = c.to_uppercase();
-    match (upper.next(), upper.next()) {
-        (Some(single), None) => single,
-        _ => iota_subscript_capital(c).unwrap_or(c),
-    }
-}
-
-/// The simple capital of a Greek small letter with iota subscript, whose
-/// full uppercase is two letters: in the UCD these are the only characters
-/// whose simple mapping a one-character full mapping does not give.
-fn iota_subscript_capital(c: char) -> Option<char> {
-    let code = u32::from(c);
-    let capital = match code {
-        0x1f80..=0x1f87 | 0x1f90..=0x1f97 | 0x1fa0..=0x1fa7 => code + 8,
-        0x1fb3 | 0x1fc3 | 0x1ff3 => code + 9,
-        _ => return None,
-    };
-    char::from_u32(capital)
 }
 
 /// What the host's random and clock contribute to one exchange.
@@ -654,6 +614,8 @@ fn ntlmv2_response(
     response[..16].copy_from_slice(&proof);
     Ok((response, ntlm_hmac(response_key, &[&proof])))
 }
+
+pub mod acceptor;
 
 #[cfg(test)]
 #[path = "ntlm_tests.rs"]

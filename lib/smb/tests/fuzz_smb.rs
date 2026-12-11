@@ -37,7 +37,8 @@ use tairix_smb::file::create::{
     Durable, MaximalAccess, OplockLevel, ShareAccess,
 };
 use tairix_smb::file::dir::{
-    write_entries, EntryRecord, ListingFlags, QueryDirectoryRequest, QueryDirectoryResponse,
+    write_entries, EntryRecord, ListClass, ListingFlags, QueryDirectoryRequest,
+    QueryDirectoryResponse,
 };
 use tairix_smb::file::info::{
     BasicInfo, BasicUpdate, Class, DispositionInfo, EndOfFileInfo, FsAbilities, FsAttribute,
@@ -613,6 +614,7 @@ impl Sample {
                 parent: Some([0x70; 16]),
                 epoch: 3,
                 breaking: false,
+                version: tairix_smb::file::lease::LeaseVersion::Two,
             },
             path: ["docs", "2026", "report.txt"]
                 .iter()
@@ -730,13 +732,8 @@ fn listing_template(rng: &mut Prng, sample: &Sample, header: &Header) -> Vec<u8>
     };
     if rng.below(2) == 0 {
         return message(&header, |enc| {
-            QueryDirectoryRequest {
-                flags: ListingFlags::RESTART_SCANS,
-                file_index: 0,
-                file_id: sample.file_id,
-                output_length: 65_536,
-            }
-            .encode(enc);
+            QueryDirectoryRequest::everything(ListingFlags::RESTART_SCANS, sample.file_id, 65_536)
+                .encode(enc);
         });
     }
     let records: Vec<EntryRecord<'_>> = [".", "..", "report.txt", "a:stream"]
@@ -753,7 +750,7 @@ fn listing_template(rng: &mut Prng, sample: &Sample, header: &Header) -> Vec<u8>
         })
         .collect();
     let mut entries = Encoder::new();
-    write_entries(&mut entries, &records);
+    write_entries(&mut entries, ListClass::IdBothDirectory, &records);
     let output = entries.finish().expect("encodes");
     message(&header, |enc| {
         QueryDirectoryResponse { output: &output }.encode(enc);
@@ -769,6 +766,7 @@ fn information_template(rng: &mut Prng, sample: &Sample, header: &Header) -> Vec
                 class: Class::NetworkOpen,
                 output_length: 4096,
                 file_id: sample.file_id,
+                additional: 0,
             }
             .encode(enc);
         }),

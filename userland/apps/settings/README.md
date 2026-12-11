@@ -78,8 +78,8 @@ there.
   IPC round trip and runs on a worker: the pane asks when it comes on show
   and draws what has arrived.
 - **A machine setting is staged, and applied by the tool that owns it.**
-  Login & startup and Caching read `system.conf` through the ungated
-  `SYSTEM_CONFIG` query and parse it with `lib/sysconfig` — the engine
+  Login & startup and Caching read `system.conf` from the kernel (the
+  ungated `system_config_read`) and parse it with `lib/sysconfig` — the engine
   `configure` writes through — so a row and the tool cannot disagree about
   what the store admits. A choice edits a **working copy**: the pane's action
   band says how many rows differ, Revert puts them back, and Apply asks the

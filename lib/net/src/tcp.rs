@@ -522,9 +522,8 @@ impl<'a> TcpSegment<'a> {
     }
 
     /// Parse a TCP segment under `pseudo`, verifying the mandatory
-    /// checksum in software unless `check` reports the device already
-    /// validated it ([`ChecksumCheck::DeviceValidated`], the negotiated
-    /// receive checksum offload — `plans/NETWORK.md` §2.3).
+    /// checksum in software unless `check` reports it already validated
+    /// ([`ChecksumCheck::Validated`]).
     ///
     /// The offload suppresses **only** the one's-complement fold; every
     /// other validation still runs, including the data-offset range and

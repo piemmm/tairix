@@ -164,6 +164,45 @@ program case_when
 130 WHEN 1:PRINT "no"
 140 ENDCASE:PRINT "done"
 
+program case_nested_on_a_when_line
+10 FOR I%=1 TO 3
+20 CASE I% OF
+30 WHEN 1:CASE I%*2 OF
+40 WHEN 2:PRINT "inner two"
+50 ENDCASE
+60 WHEN 2:PRINT "outer two"
+70 WHEN 3:CASE I% OF
+80 WHEN 9:PRINT "nine"
+90 OTHERWISE PRINT "inner other"
+100 ENDCASE
+110 PRINT "after inner"
+120 ENDCASE
+130 NEXT
+
+program case_nested_on_an_otherwise_line
+10 FOR I%=1 TO 2
+20 CASE I% OF
+30 WHEN 1:PRINT "one"
+40 OTHERWISE CASE I% OF
+50 WHEN 2:PRINT "inner two"
+60 ENDCASE
+70 PRINT "after inner"
+80 ENDCASE
+90 NEXT
+
+program else_if_on_an_else_line
+10 FOR J%=1 TO 3
+20 IF J%=1 THEN
+30 PRINT "one"
+40 ELSE IF J%=2 THEN
+50 PRINT "two"
+60 ELSE
+70 PRINT "other"
+80 ENDIF
+90 PRINT "after inner"
+100 ENDIF
+110 NEXT
+
 program routines
 10 a=1:b%=2:c$="c"
 20 PROCchange(a,b%,c$):PRINT a;b%;c$

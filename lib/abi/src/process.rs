@@ -656,6 +656,19 @@ pub const NO_PID: u64 = 0;
 /// process can ever hold it.
 pub const INIT_PID: u64 = 1;
 
+/// The first process number a scheduler may draw. Everything below is
+/// reserved: [`INIT_PID`], and the identities the kernel's own services bind
+/// interrupts, endpoints and capability records under, which no process is
+/// ever given.
+pub const FIRST_DRAWN_PID: u64 = 0x1000;
+
+/// Whether `pid` is one of the kernel's own service identities: reserved,
+/// and not init's.
+#[must_use]
+pub const fn is_kernel_identity(pid: u64) -> bool {
+    pid < FIRST_DRAWN_PID && pid != INIT_PID
+}
+
 /// The `console` argument to [`crate::SyscallNumber::SPAWN`] that attaches
 /// the child to the **caller's own** descriptor table instead of naming an
 /// installed console index.

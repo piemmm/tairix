@@ -15,10 +15,17 @@
 //! bytes; else grown by `_kernel_alloc` enough to keep that sixth free, and
 //! merged after all where it cannot grow.
 //!
+//! A module's library begins no heap as it is initialised: called from its
+//! application, it begins one at the first block asked for, in the
+//! application space; called in a privileged mode, each block is one of the
+//! RMA's ([`rma`]), as RISC OS 5.30's library decides by the caller's mode.
+//!
 //! Nothing the client could have overwritten is trusted: a block whose size
 //! no block could have, a bin's or the chain's block that is not a free block
 //! of its kind, or a walk that leaves the heap or comes round again, ends the
 //! program as a heap overwritten rather than spreading the damage.
+
+use core::ops::ControlFlow;
 
 use tairix_riscos_kernel::os::{Fail, Os, Regs};
 
@@ -60,6 +67,78 @@ const MERGE_MARGIN: i64 = 4092;
 const REGION_LEAST: u32 = HEADER + LEAST + END_BLOCK;
 /// The least a region is claimed as, as `_kernel_alloc` gives.
 const REGION_CLAIM_LEAST: u32 = 4 * heap::ALLOC_LEAST_WORDS;
+/// A module's heap base until its first block from the heap: none begun.
+const NOT_BEGUN: u32 = 0x7FFF_FFFF;
+
+/// Where a call's blocks come from and go back to: the client's heap, or,
+/// for a module's library called in a privileged mode, the RMA.
+#[derive(Clone, Copy)]
+enum Source {
+    Heap(Heap),
+    Rma,
+}
+
+impl Source {
+    fn of(os: &mut Os<'_>, statics: Statics) -> Result<Self, Fail> {
+        let module = statics.read(os, kernel_at::MODULE)? != 0;
+        Ok(if module && os.caller_privileged() {
+            Self::Rma
+        } else {
+            Self::Heap(Heap(statics))
+        })
+    }
+
+    /// A block of `size`: its data, or nought where there is none or no size
+    /// at all; none where the program was ended for its misuse of the heap.
+    fn take(
+        self,
+        os: &mut Os<'_>,
+        statics: Statics,
+        size: Option<u32>,
+    ) -> Result<Option<u32>, Fail> {
+        match (self, size) {
+            (Self::Rma, Some(size)) => Ok(Some(rma::claim(os, size)?)),
+            (Self::Rma, None) => Ok(Some(0)),
+            (Self::Heap(heap), size) => {
+                let allocated = heap.malloc(os, size);
+                settled(os, statics, allocated)
+            }
+        }
+    }
+
+    /// The size of the block handed out at `data`; none where it is not one,
+    /// a heap's misuse reported.
+    fn size(self, os: &mut Os<'_>, statics: Statics, data: u32) -> Result<Option<u32>, Fail> {
+        match self {
+            Self::Rma => rma::held(os, data),
+            Self::Heap(heap) => {
+                let checked = heap.given(os, data);
+                settled(os, statics, checked)
+            }
+        }
+    }
+
+    /// The block at `data`, of `size`, given back.
+    fn give_back(self, os: &mut Os<'_>, data: u32, size: u32) -> Result<(), Fail> {
+        match self {
+            Self::Rma => rma::free(os, data),
+            Self::Heap(heap) => heap.release(os, data, size),
+        }
+    }
+
+    /// The block handed out at `data` given back; nothing where it is not
+    /// one, a heap's misuse reported. The RMA checks a block as it frees it,
+    /// so its size is not read first.
+    fn free(self, os: &mut Os<'_>, statics: Statics, data: u32) -> Result<(), Fail> {
+        if let Self::Rma = self {
+            return rma::free(os, data);
+        }
+        match self.size(os, statics, data)? {
+            Some(size) => self.give_back(os, data, size),
+            None => Ok(()),
+        }
+    }
+}
 
 /// Why the heap stopped: its misuse, or the call's own failure.
 enum Stop {
@@ -97,6 +176,15 @@ const OVERWRITTEN: Stop = Stop::Misuse(Misuse::Overwritten);
 enum Taken {
     Given(u32),
     Short(u32),
+}
+
+/// Where a region apart from the heap's lies: past its last region, below
+/// its first (which starts at the address given), or within a gap, which
+/// reaches the address given.
+enum Placed {
+    After,
+    Below(u32),
+    Within { gap: Block, reach: u32 },
 }
 
 /// A block, by its header's address.
@@ -417,29 +505,19 @@ impl Heap {
         }
         os.as_caller().fill(self.bin(0), 4 * HEAP_BIN_WORDS, 0)?;
         self.write(os, at::HEAP_LAST, 0)?;
-        let end = self.read(os, at::HEAP_END)?;
-        let span = self.span(os)?;
         let mut free = 0u32;
-        let mut steps = span.steps();
-        let mut block = Block(self.read(os, at::HEAP_BASE)?);
-        let mut lap = Lap::from(block.0);
         let mut run: Option<Block> = None;
-        while block.0 != end {
-            steps = steps.checked_sub(1).ok_or(OVERWRITTEN)?;
-            let (word, next) = span.stepped(os, block).ok_or(OVERWRITTEN)?;
-            if lap.repeated(next.0) {
-                return Err(OVERWRITTEN);
-            }
+        self.walk(os, |os, block, word, _| {
             if word & (FREE | GAP) == FREE {
                 run.get_or_insert(block);
             } else if let Some(start) = run.take() {
                 free = free.wrapping_add(self.list(os, &mut tails, start, block)?);
             }
-            block = next;
-            os.yield_point()?;
-        }
+            Ok(ControlFlow::<()>::Continue(()))
+        })?;
         if let Some(start) = run {
-            free = free.wrapping_add(self.list(os, &mut tails, start, block)?);
+            let end = Block(self.read(os, at::HEAP_END)?);
+            free = free.wrapping_add(self.list(os, &mut tails, start, end)?);
         }
         self.write(os, at::HEAP_FREE, free)?;
         Ok(())
@@ -505,9 +583,7 @@ impl Heap {
         let Some((start, length)) = claim_region(os, self.0, bytes)? else {
             return Ok(false);
         };
-        // A module's regions stay apart, each to go back to the RMA itself.
-        let module = self.read(os, kernel_at::MODULE)? != 0;
-        if !module && start == end.wrapping_add(END_BLOCK) {
+        if start == end.wrapping_add(END_BLOCK) {
             self.joined(os, end, length, counted)
         } else {
             self.apart(os, end, start, length, counted)
@@ -545,9 +621,13 @@ impl Heap {
         Ok(true)
     }
 
-    /// `length` bytes at `start`, apart from the last region: the block
-    /// ending that made a gap reaching them, and they a region of their own,
-    /// its piece last in the chain.
+    /// `length` bytes at `start`, apart from the heap's regions: a region of
+    /// their own, its piece last in the chain, linked into the walk where it
+    /// lies. Past the last region, the block ending that becomes a gap
+    /// reaching it. Below the first, as RISC OS 5.30 moves the base there,
+    /// the region ends in a gap reaching the first; RISC OS leaves that
+    /// unlinked, and a merge then finds its heap overwritten. Within a gap,
+    /// it splits the gap. Memory the heap may already hold is refused.
     fn apart(
         self,
         os: &mut Os<'_>,
@@ -556,24 +636,120 @@ impl Heap {
         length: u32,
         counted: u32,
     ) -> Result<bool, Stop> {
-        if length < REGION_LEAST {
+        let limit = start.checked_add(length);
+        let Some(limit) = limit.filter(|_| length >= REGION_LEAST && start.is_multiple_of(4))
+        else {
             return Ok(false);
-        }
+        };
+        let Some(placed) = self.placed(os, end, start, limit)? else {
+            return Ok(false);
+        };
+        let tail = Block(limit - END_BLOCK);
         let last = Block(self.read(os, at::HEAP_LAST)?);
         if last.0 != 0 {
             self.span(os)?.listed(os, last)?;
         }
-        let gap = start.wrapping_sub(end.wrapping_add(END_BLOCK));
-        Block(end).mark(os, gap | GAP)?;
         let room = length - HEADER - END_BLOCK;
         Block(start).free_linked(os, room, 0)?;
+        match placed {
+            Placed::After => {
+                let gap = start.wrapping_sub(end.wrapping_add(END_BLOCK));
+                Block(end).mark(os, gap | GAP)?;
+                tail.mark(os, 0)?;
+                self.write(os, at::HEAP_END, tail.0)?;
+            }
+            Placed::Below(first) => {
+                tail.mark(os, (first - limit) | GAP)?;
+                self.write(os, at::HEAP_BASE, start)?;
+            }
+            Placed::Within { gap, reach } => {
+                gap.mark(os, (start - gap.data()) | GAP)?;
+                tail.mark(os, (reach - limit) | GAP)?;
+            }
+        }
         self.chained(os, last, Block(start))?;
-        let new_end = start.wrapping_add(length - END_BLOCK);
-        Block(new_end).mark(os, 0)?;
-        self.write(os, at::HEAP_END, new_end)?;
-        self.cover(os, start, start.wrapping_add(length))?;
+        self.cover(os, start, limit)?;
         self.write(os, at::HEAP_FREE, counted.wrapping_add(room))?;
         Ok(true)
+    }
+
+    /// Where a region `start..limit` apart from the heap's lies, the heap's
+    /// last region ending at `end`; none where the heap may already hold it.
+    fn placed(
+        self,
+        os: &mut Os<'_>,
+        end: u32,
+        start: u32,
+        limit: u32,
+    ) -> Result<Option<Placed>, Stop> {
+        if start >= end.saturating_add(END_BLOCK) {
+            return Ok(Some(Placed::After));
+        }
+        let first = self.first(os)?;
+        if limit <= first {
+            return Ok(Some(Placed::Below(first)));
+        }
+        let within = self.gap_holding(os, start, limit)?;
+        Ok(within.map(|(gap, reach)| Placed::Within { gap, reach }))
+    }
+
+    /// Where the heap's first region starts: before the library's own
+    /// blocks where `_main` has moved the base past them.
+    fn first(self, os: &mut Os<'_>) -> Result<u32, Fail> {
+        let base = self.read(os, at::HEAP_BASE)?;
+        Ok(match self.read(os, at::HEAP_OWN)? {
+            0 => base,
+            own => own.min(base),
+        })
+    }
+
+    /// The gap a walk from the base meets that spans `start..limit` whole,
+    /// and where it reaches; none where none does.
+    fn gap_holding(
+        self,
+        os: &mut Os<'_>,
+        start: u32,
+        limit: u32,
+    ) -> Result<Option<(Block, u32)>, Stop> {
+        self.walk(os, |_, block, word, next| {
+            Ok(
+                if word & GAP != 0 && block.data() <= start && limit <= next.0 {
+                    ControlFlow::Break((block, next.0))
+                } else {
+                    ControlFlow::Continue(())
+                },
+            )
+        })
+    }
+
+    /// Walks the heap from its base to the block ending its last region,
+    /// handing `each` every block, its size word and the block after it, until
+    /// `each` breaks: what it broke with, none where the walk reached that
+    /// block. A walk leaving the span, coming round again or taking more
+    /// steps than a sound heap needs finds the heap overwritten.
+    fn walk<'o, T>(
+        self,
+        os: &mut Os<'o>,
+        mut each: impl FnMut(&mut Os<'o>, Block, u32, Block) -> Result<ControlFlow<T>, Stop>,
+    ) -> Result<Option<T>, Stop> {
+        let end = self.read(os, at::HEAP_END)?;
+        let span = self.span(os)?;
+        let mut steps = span.steps();
+        let mut block = Block(self.read(os, at::HEAP_BASE)?);
+        let mut lap = Lap::from(block.0);
+        while block.0 != end {
+            steps = steps.checked_sub(1).ok_or(OVERWRITTEN)?;
+            let (word, next) = span.stepped(os, block).ok_or(OVERWRITTEN)?;
+            if lap.repeated(next.0) {
+                return Err(OVERWRITTEN);
+            }
+            if let ControlFlow::Break(found) = each(os, block, word, next)? {
+                return Ok(Some(found));
+            }
+            block = next;
+            os.yield_point()?;
+        }
+        Ok(None)
     }
 
     /// `piece` put at the chain's end, after `last` where the chain has a
@@ -596,9 +772,11 @@ impl Heap {
     }
 
     /// A block of `size`: its data's address, none where the heap has no
-    /// room even grown, or was never begun.
+    /// room even grown, or was never begun. A module's heap is begun here,
+    /// at its first block.
     fn allocate(self, os: &mut Os<'_>, size: u32) -> Result<Option<u32>, Stop> {
-        if self.read(os, at::HEAP_BASE)? == 0 {
+        let base = self.read(os, at::HEAP_BASE)?;
+        if base == 0 || (base == NOT_BEGUN && !begin(os, self.0)?) {
             return Ok(None);
         }
         let rooms = match self.take(os, size)? {
@@ -645,44 +823,6 @@ impl Heap {
             return Err(Stop::Misuse(Misuse::FreeOverwritten));
         }
         Ok(word)
-    }
-
-    /// Walks a module's heap from `first`, its first region, to the block
-    /// ending its last, handing `each` every region's start once the walk
-    /// has read all it needs of it: whether the walk reached that block,
-    /// every block sound, within the steps a sound heap takes.
-    fn walk_regions<'o>(
-        self,
-        os: &mut Os<'o>,
-        first: u32,
-        mut each: impl FnMut(&mut Os<'o>, u32) -> Result<(), Fail>,
-    ) -> Result<bool, Fail> {
-        let end = self.read(os, at::HEAP_END)?;
-        let span = self.span(os)?;
-        let mut steps = span.steps();
-        let mut region = first;
-        let mut block = Block(first);
-        let mut lap = Lap::from(first);
-        while block.0 != end {
-            let Some(left) = steps.checked_sub(1) else {
-                return Ok(false);
-            };
-            steps = left;
-            let Some((word, next)) = span.stepped(os, block) else {
-                return Ok(false);
-            };
-            if lap.repeated(next.0) {
-                return Ok(false);
-            }
-            if word & GAP != 0 {
-                each(os, region)?;
-                region = next.0;
-            }
-            block = next;
-            os.yield_point()?;
-        }
-        each(os, region)?;
-        Ok(true)
     }
 
     /// A block of `size`, as `malloc` answers: its data, or nought where
@@ -754,22 +894,11 @@ fn realloc_size(n: u32) -> Option<u32> {
     Some(n.checked_add(7)? & !3)
 }
 
-/// Memory for a region of at least `bytes`: an application's from the heap
-/// `_kernel_alloc` takes from, a module's from the RMA. Its start and its
-/// length; none where there is none.
+/// Memory for a region of at least `bytes`, from the heap `_kernel_alloc`
+/// takes from: its start and its length; none where there is none.
 fn claim_region(os: &mut Os<'_>, statics: Statics, bytes: u32) -> Result<Option<(u32, u32)>, Fail> {
-    if statics.read(os, kernel_at::MODULE)? == 0 {
-        let (start, words) = heap::take(os, statics, bytes.div_ceil(4))?;
-        return Ok((words != 0).then_some((start, 4 * words)));
-    }
-    let Some(length) = bytes.max(REGION_CLAIM_LEAST).checked_next_multiple_of(4) else {
-        return Ok(None);
-    };
-    match os.rma_claim(length) {
-        Ok(start) => Ok(Some((start, length))),
-        Err(Fail::Error(_)) => Ok(None),
-        Err(unwind) => Err(unwind),
-    }
+    let (start, words) = heap::take(os, statics, bytes.div_ceil(4))?;
+    Ok((words != 0).then_some((start, 4 * words)))
 }
 
 /// The heap begun: its first region claimed and laid out. Whether there was
@@ -827,20 +956,22 @@ pub(crate) fn settle_base(os: &mut Os<'_>, statics: Statics) -> Result<(), Fail>
     Ok(())
 }
 
-/// A module's heap given back to the RMA, region by region, once a walk has
-/// found the whole of it sound: a heap whose walk goes astray keeps what is
-/// left of it rather than freeing memory it may not own.
-pub(crate) fn release(os: &mut Os<'_>, statics: Statics) -> Result<(), Fail> {
-    let heap = Heap(statics);
-    let first = heap.read(os, at::HEAP_BASE)?;
-    if statics.read(os, kernel_at::MODULE)? == 0 || first == 0 {
-        return Ok(());
+/// A module's heap left unbegun, as RISC OS 5.30's `_clib_initialise` leaves
+/// it: begun at the first block its application asks for.
+pub(crate) fn leave_unbegun(os: &mut Os<'_>, statics: Statics) -> Result<(), Fail> {
+    os.as_caller()
+        .fill(statics.field(at::HEAP_BINS), 4 * HEAP_BIN_WORDS, 0)?;
+    for (field, value) in [
+        (at::HEAP_LOW, 0),
+        (at::HEAP_HIGH, 0),
+        (at::HEAP_BASE, NOT_BEGUN),
+        (at::HEAP_END, 0),
+        (at::HEAP_OWN, 0),
+        (at::HEAP_FREE, 0),
+        (at::HEAP_LAST, 0),
+    ] {
+        statics.write(os, field, value)?;
     }
-    if !heap.walk_regions(os, first, |_, _| Ok(()))? {
-        return Ok(());
-    }
-    heap.write(os, at::HEAP_BASE, 0)?;
-    heap.walk_regions(os, first, Os::rma_free)?;
     Ok(())
 }
 
@@ -867,8 +998,7 @@ fn settled<T>(
 
 /// A block of `size` where there is one: its data, or nought.
 fn allocate(os: &mut Os<'_>, statics: Statics, size: Option<u32>) -> Result<Option<u32>, Fail> {
-    let allocated = Heap(statics).malloc(os, size);
-    settled(os, statics, allocated)
+    Source::of(os, statics)?.take(os, statics, size)
 }
 
 /// A block of at least `bytes` kept for the library's own use at `field`
@@ -880,20 +1010,20 @@ pub(crate) fn kept_buffer(
     field: u32,
     bytes: u32,
 ) -> Result<Option<u32>, Fail> {
-    let heap = Heap(statics);
+    let source = Source::of(os, statics)?;
     let kept = statics.read(os, field)?;
     if kept != 0 {
-        let checked = heap.given(os, kept);
-        let Some(size) = settled(os, statics, checked)? else {
+        let Some(size) = source.size(os, statics, kept)? else {
             return Ok(None);
         };
         if size >= bytes {
             return Ok(Some(kept));
         }
-        heap.release(os, kept, size)?;
+        source.give_back(os, kept, size)?;
         statics.write(os, field, 0)?;
     }
-    let Some(data) = allocate(os, statics, malloc_size(bytes))?.filter(|&data| data != 0) else {
+    let taken = source.take(os, statics, malloc_size(bytes))?;
+    let Some(data) = taken.filter(|&data| data != 0) else {
         return Ok(None);
     };
     statics.write(os, field, data)?;
@@ -912,12 +1042,7 @@ pub(crate) fn freed(os: &mut Os<'_>, statics: Statics, data: u32) -> Result<(), 
     if data == 0 {
         return Ok(());
     }
-    let heap = Heap(statics);
-    let checked = heap.given(os, data);
-    if let Some(size) = settled(os, statics, checked)? {
-        heap.release(os, data, size)?;
-    }
-    Ok(())
+    Source::of(os, statics)?.free(os, statics, data)
 }
 
 /// `aligned_alloc(alignment, size)`: a block of `size + alignment + 8`
@@ -926,16 +1051,23 @@ pub(crate) fn freed(os: &mut Os<'_>, statics: Statics, data: u32) -> Result<(), 
 /// block of its own, as RISC OS 5.30 splits it. Nought for an alignment
 /// that is no power of two, or where the heap has no room. A size of nought
 /// is asked as the least size, so the block aligned is one `free` can take
-/// back.
+/// back. A module's library called in a privileged mode claims it of the
+/// RMA aligned.
 pub(crate) fn aligned_alloc(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     let statics = context::statics_at(os, regs.r[10])?;
-    let (alignment, size) = (regs.r[0], regs.r[1]);
+    let (alignment, size) = (regs.r[0], regs.r[1].max(LEAST));
     regs.r[0] = 0;
+    if !alignment.is_power_of_two() {
+        return Ok(());
+    }
+    if let Source::Rma = Source::of(os, statics)? {
+        regs.r[0] = rma::claim_aligned(os, size, alignment)?;
+        return Ok(());
+    }
     let request = size
-        .max(LEAST)
         .checked_add(alignment)
         .and_then(|n| n.checked_add(HEADER));
-    let Some(request) = request.filter(|_| alignment.is_power_of_two()) else {
+    let Some(request) = request else {
         return Ok(());
     };
     let data = allocated(os, statics, request)?;
@@ -958,10 +1090,19 @@ pub(crate) fn aligned_alloc(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail
     Ok(())
 }
 
-/// The size of the block at `data`, where it is one the heap holds and has
-/// handed out; none, and nothing reported, otherwise.
+/// The size of the block at `data`, where it is one handed out; none, and
+/// nothing reported, otherwise.
 pub(crate) fn size_of(os: &mut Os<'_>, statics: Statics, data: u32) -> Result<Option<u32>, Fail> {
-    match Heap(statics).given(os, data) {
+    match Source::of(os, statics)? {
+        Source::Rma => rma::held(os, data),
+        Source::Heap(heap) => quietly_given(os, heap, data),
+    }
+}
+
+/// The size of the heap's block handed out at `data`; none, and nothing
+/// reported, where it is not one.
+fn quietly_given(os: &mut Os<'_>, heap: Heap, data: u32) -> Result<Option<u32>, Fail> {
+    match heap.given(os, data) {
         Ok(size) => Ok(Some(size)),
         Err(Stop::Misuse(_)) => Ok(None),
         Err(Stop::Fail(fail)) => Err(fail),
@@ -970,14 +1111,18 @@ pub(crate) fn size_of(os: &mut Os<'_>, statics: Statics, data: u32) -> Result<Op
 
 /// The block at `data` marked free and nothing more, as `__rt_freeauto`
 /// marks one: neither binned nor counted, so only a merge takes it back.
-/// Nothing for nought, or for anything that is not a block in use.
+/// Nothing for nought, or for anything that is not a block in use. An RMA
+/// block is given back.
 pub(crate) fn marked_free(os: &mut Os<'_>, statics: Statics, data: u32) -> Result<(), Fail> {
     if data == 0 {
         return Ok(());
     }
-    match size_of(os, statics, data)? {
-        Some(size) => Block::of_data(data).mark(os, size | FREE),
-        None => Ok(()),
+    match Source::of(os, statics)? {
+        Source::Rma => rma::free(os, data),
+        Source::Heap(heap) => match quietly_given(os, heap, data)? {
+            Some(size) => Block::of_data(data).mark(os, size | FREE),
+            None => Ok(()),
+        },
     }
 }
 
@@ -1016,12 +1161,35 @@ pub(crate) fn free(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
 /// answering nought.
 pub(super) fn realloc(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     let statics = context::statics_at(os, regs.r[10])?;
-    let resized = Heap(statics).reallocate(os, regs.r[0], regs.r[1]);
-    if let Some(data) = settled(os, statics, resized)? {
-        regs.r[0] = data;
+    let (data, n) = (regs.r[0], regs.r[1]);
+    match Source::of(os, statics)? {
+        Source::Rma => regs.r[0] = rma_reallocated(os, data, n)?,
+        Source::Heap(heap) => {
+            let resized = heap.reallocate(os, data, n);
+            if let Some(data) = settled(os, statics, resized)? {
+                regs.r[0] = data;
+            }
+        }
     }
     Ok(())
 }
 
+/// `realloc` of a block of the RMA: one claimed for none, given back for a
+/// size of nought, else resized as `OS_Module` extends it.
+fn rma_reallocated(os: &mut Os<'_>, data: u32, n: u32) -> Result<u32, Fail> {
+    let Some(size) = malloc_size(n) else {
+        return Ok(0);
+    };
+    if data == 0 {
+        return rma::claim(os, size);
+    }
+    if n == 0 {
+        rma::free(os, data)?;
+        return Ok(0);
+    }
+    rma::resized(os, data, size)
+}
+
+mod rma;
 #[cfg(test)]
 mod tests;

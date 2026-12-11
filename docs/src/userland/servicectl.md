@@ -99,8 +99,11 @@ its entry rather than pinning the old default.
 PID 1 boots on the vendor layer alone and adopts the administrator's the moment
 the writable root is mounted, however late the unlock — the `Mounts` notice
 says when — stopping anything it disables and recording
-`SERVICE_ENROLMENT_REVOKED`. A disabled service therefore does run for the few
-seconds before the unlock, every boot. Closing that window would need the
+`SERVICE_ENROLMENT_REVOKED`, and starting anything it enables that the image
+ships off (`default=off`), recording `SERVICE_ENROLMENT_ADOPTED`. A service
+the image ships off therefore starts only once the root is mounted, and one
+the administrator disabled does run for the few seconds before the unlock,
+every boot. Closing that window would need the
 document readable pre-unlock, which the volume layout forbids; deferring the
 whole enrolled tier until the unlock would deny a never-unlocking machine — a
 recovery session — its clock, which is worse. Nothing is *granted* by the

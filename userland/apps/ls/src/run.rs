@@ -40,7 +40,10 @@ mod program {
     use tairix_abi::time::Time64;
     use tairix_abi::Errno;
     use tairix_help::BundleHelp;
-    use tairix_ls::{parse, run, Entry, FinalLink, Listing, Metadata, Outcome, Output, Terminal};
+    use tairix_ls::{
+        parse, run, Accounts, Entry, FinalLink, Listing, Metadata, Outcome, Output, Seams, Terminal,
+    };
+    use tairix_procinfo::IpcTransport;
     use tairix_rt::io::{write_stderr_line, Stdout};
     use tairix_rt::File;
 
@@ -163,20 +166,30 @@ mod program {
         let now = tairix_rt::wall_time().map_or(Time64::UNIX_EPOCH, |reading| reading.time());
         // The tool's own bundle's `Help/` tree, read through the shared
         // syscall-backed source for the short-help switches.
-        match run(
-            command,
-            locale,
-            now,
-            term,
-            &RtListing,
-            &BundleHelp::new("ls"),
-            &Console,
-        ) {
+        let seams = Seams {
+            fs: &RtListing,
+            help: &BundleHelp::new("ls"),
+            accounts: &RtAccounts,
+        };
+        match run(command, locale, now, term, seams, &Console) {
             Ok(outcome) => outcome.exit_status(),
             Err(err) => {
                 write_stderr_line(format_args!("ls: {err}"));
                 2
             }
+        }
+    }
+
+    /// The account names, read from the ungated user and group directories.
+    struct RtAccounts;
+
+    impl Accounts for RtAccounts {
+        fn user_names(&self, uids: &[u32]) -> Vec<(u32, String)> {
+            tairix_procinfo::user_names(&IpcTransport, Some(uids))
+        }
+
+        fn group_names(&self, gids: &[u32]) -> Vec<(u32, String)> {
+            tairix_procinfo::group_names(&IpcTransport, Some(gids))
         }
     }
 

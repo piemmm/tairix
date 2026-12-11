@@ -41,11 +41,12 @@ use tairix_drv_fs_arxfs::{
 use tairix_drv_fs_fat32::Fat32;
 use tairix_kernel_core::boot_session::{LateBootSession, LATE_BOOT_SESSION};
 use tairix_kernel_core::{
-    build_identity_table, load_groups_db, load_users_db_source, read_bootstrap_file,
-    read_image_system_config, BoundedReadError, ConsoleRead, ConsoleWrite, DriverLock,
-    GroupsLoadError, HeldUsersDbSource, ImageConfig, LateGroupsDb, LateIdentity, LateUsersAdmin,
-    LateUsersDb, UserAdminEngine, UsersAdminAlreadyInstalled, UsersDbSource, UsersLoadError,
-    VfsError, GROUPS_DB, SYSTEM_CONFIG, USERS_DB,
+    build_identity_table, load_groups_db, load_ntlm_store, load_users_db_source,
+    read_bootstrap_file, read_image_system_config, BootAccounts, BoundedReadError, ConsoleRead,
+    ConsoleWrite, DriverLock, GroupsLoadError, HeldUsersDbSource, ImageConfig, LateGroupsDb,
+    LateIdentity, LateUsersAdmin, LateUsersDb, LoadedNtlm, UserAdminEngine,
+    UsersAdminAlreadyInstalled, UsersDbSource, UsersLoadError, VfsError, GROUPS_DB, SYSTEM_CONFIG,
+    USERS_DB,
 };
 use tairix_kernel_sec::{GroupId, IdentityTable};
 use tairix_log::{log, Event, EventId, Field, Level, Sink};
@@ -234,6 +235,8 @@ pub struct UnlockedRoot {
     pub users_db: UsersDb,
     /// The parsed group registry, retained for the same engine.
     pub groups_db: GroupsDb,
+    /// The NT-hash store, retained for the same engine.
+    pub ntlm: LoadedNtlm,
     /// How the root volume opens, carried out of the mount so a
     /// [`WritableRootSink`] can open its read-write view and publish it as the
     /// writable `/System/Logs` + `/System/Settings` backing.
@@ -465,12 +468,16 @@ fn load_root<B: Block>(
         UsersDb::parse(users_text).map_err(|_| RootMountError::Identity(Errno::BadMagic))?;
     let identity =
         build_identity_table(&users_db, &groups_db, audit).map_err(RootMountError::Identity)?;
+    // Fail-soft: a refused store turns every account's SMB sign-in off and
+    // never fails the mount.
+    let ntlm = load_ntlm_store(&mut fs, matches!(keying, RootKeying::Key(_)), audit);
 
     Ok(UnlockedRoot {
         users,
         identity,
         users_db,
         groups_db,
+        ntlm,
         keying,
     })
 }
@@ -788,9 +795,13 @@ const ROOT_UNLOCK_RETRY: EventId = EventId(4137);
 /// The `cause` field names which check refused, secret-free.
 const ROOT_UNLOCK_GAVE_UP: EventId = EventId(4138);
 
-/// Audit event: the heap could not hold account administration's backing, so
+/// Audit event: the heap could not hold account administration, so
 /// `users_admin` stays closed; the users database is installed regardless.
 const ROOT_UNLOCK_ADMIN_UNAVAILABLE: EventId = EventId(4271);
+
+/// Audit event: the NT-hash store refused at unlock could not be rewritten,
+/// so the next account change writes it. SMB sign-in is off meanwhile.
+const ROOT_UNLOCK_NTLM_UNSETTLED: EventId = EventId(4272);
 
 /// The single source of the encrypted-root filesystem's operator-facing
 /// label. Both the unlock prompt and the post-unlock line are built from
@@ -1020,8 +1031,10 @@ pub(crate) fn finish_install(
         identity,
         users_db,
         groups_db,
+        ntlm,
         keying,
     } = unlocked;
+    let protected = matches!(keying, RootKeying::Key(_));
     // Publish the writable `/System/Logs` + `/System/Settings` backing while
     // an encrypted root's key is still live — and receive the registered
     // driver itself, which the account-administration engine shares (one
@@ -1067,7 +1080,13 @@ pub(crate) fn finish_install(
     // yielded no admin window, leaves `users_admin` failing closed — never a
     // partial engine.
     if let (Some(admin), Some(fs)) = (&install.admin, admin_fs) {
-        if install_admin(admin, fs, users_db, groups_db, audit).is_err() {
+        let accounts = BootAccounts {
+            users: users_db,
+            groups: groups_db,
+            ntlm,
+            protected,
+        };
+        if install_admin(admin, fs, accounts, audit).is_err() {
             gave_up(audit, "users_admin_already_installed");
             return UnlockOutcome::GaveUp;
         }
@@ -1084,19 +1103,20 @@ pub(crate) fn finish_install(
     UnlockOutcome::Installed
 }
 
-/// Build the `CAP_USER_ADMIN` engine over the verified databases and publish
-/// it (`plans/CAPABILITY_USE.md` CU4).
+/// Build the `CAP_USER_ADMIN` engine over the verified account state and
+/// publish it (`plans/CAPABILITY_USE.md` CU4).
 ///
-/// A heap that cannot hold the engine's backing leaves `users_admin` failing
-/// closed and records why; the users database already installed stays.
+/// A heap that cannot hold the engine leaves `users_admin` failing closed and
+/// records why; the users database already installed stays. A store refused
+/// at unlock is rewritten before the engine is published, so an unencrypted
+/// disk keeps no NT hash past its unlock.
 fn install_admin(
     admin: &AdminInstall,
     fs: Arc<DriverLock<Box<dyn KernelFs>>>,
-    users_db: UsersDb,
-    groups_db: GroupsDb,
+    accounts: BootAccounts,
     audit: &dyn Sink,
 ) -> Result<(), UsersAdminAlreadyInstalled> {
-    let Ok(backing) = Box::try_new(RootAdminBacking::new(fs)) else {
+    let unavailable = || {
         log(
             audit,
             &Event {
@@ -1107,19 +1127,36 @@ fn install_admin(
                 fields: &[],
             },
         );
+    };
+    let Ok(backing) = Box::try_new(RootAdminBacking::new(fs)) else {
+        unavailable();
         return Ok(());
     };
     let backing: &'static RootAdminBacking<Box<dyn KernelFs>> =
         tairix_kernel_core::forever(backing);
-    admin.cell.install(UserAdminEngine::new(
-        users_db,
-        groups_db,
+    let Ok(engine) = UserAdminEngine::new(
+        accounts,
         admin.users,
         admin.identity,
         admin.groups,
         backing,
         admin.audit,
-    ))
+    ) else {
+        unavailable();
+        return Ok(());
+    };
+    if engine.settle().is_err() {
+        log(
+            audit,
+            &Event {
+                level: Level::Error,
+                id: ROOT_UNLOCK_NTLM_UNSETTLED,
+                message: "root-unlock: the NT-hash store could not be rewritten",
+                fields: &[],
+            },
+        );
+    }
+    admin.cell.install(engine)
 }
 
 /// A `lib/supervisor` [`Report`](SupReport) backed by the primary console's
@@ -2717,20 +2754,26 @@ mod tests {
         }
     }
 
-    /// The plaintext fixture's verified databases, as an unlock hands them on.
-    fn unlocked_databases() -> (UsersDb, GroupsDb) {
+    /// The plaintext fixture's verified account state, as an unlock hands it
+    /// on.
+    fn unlocked_accounts() -> BootAccounts {
         let unlocked = mount_disk(&mut plaintext_disk(), b"", &RecordingSink::new())
             .expect("the plaintext root mounts");
-        (unlocked.users_db, unlocked.groups_db)
+        assert!(unlocked.ntlm.settled, "the image's empty store loads");
+        BootAccounts {
+            users: unlocked.users_db,
+            groups: unlocked.groups_db,
+            ntlm: unlocked.ntlm,
+            protected: false,
+        }
     }
 
     #[test]
     fn account_administration_is_published_over_the_unlocked_databases() {
         let admin = admin_targets();
-        let (users, groups) = unlocked_databases();
         let sink = RecordingSink::new();
 
-        install_admin(&admin, admin_fs(), users, groups, &sink)
+        install_admin(&admin, admin_fs(), unlocked_accounts(), &sink)
             .expect("a fresh cell takes the engine");
 
         assert!(admin.cell.is_installed());
@@ -2738,9 +2781,25 @@ mod tests {
     }
 
     #[test]
+    fn a_store_refused_at_unlock_that_cannot_be_rewritten_is_said_and_administration_opens() {
+        let admin = admin_targets();
+        let sink = RecordingSink::new();
+        let accounts = BootAccounts {
+            ntlm: LoadedNtlm::unread(),
+            ..unlocked_accounts()
+        };
+
+        // The conformance volume has no `/System/Security` to write into.
+        install_admin(&admin, admin_fs(), accounts, &sink).expect("a fresh cell takes the engine");
+
+        assert!(admin.cell.is_installed());
+        assert_eq!(sink.ids(), [ROOT_UNLOCK_NTLM_UNSETTLED.0]);
+    }
+
+    #[test]
     fn a_heap_refusing_the_admin_backing_leaves_administration_closed_and_says_so() {
         let admin = admin_targets();
-        let (users, groups) = unlocked_databases();
+        let accounts = unlocked_accounts();
         let fs = admin_fs();
         // Room for the one record, so the sink's own push asks the heap for nothing.
         let sink = RecordingSink {
@@ -2748,7 +2807,7 @@ mod tests {
         };
 
         let published = tairix_fuzzseed::meter::refusing_above(0, || {
-            install_admin(&admin, fs, users, groups, &sink)
+            install_admin(&admin, fs, accounts, &sink)
         });
 
         assert!(published.is_ok(), "a refused backing is no logic error");

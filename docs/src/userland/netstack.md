@@ -245,7 +245,7 @@ pins (`docs/src/platform/aarch64.md`). Only one is ever discovered, so the
 other is simply never configured — the `NotFound` retry above, indefinitely,
 which is what an unbound node costs. An image that plants no NIC driver
 ships the canonical **empty** document ("no managed interfaces beyond
-loopback").
+loopback", which the stack makes itself).
 
 The store is read as two layers, neither copied into the other: the device
 manager reads the administrator's document at the canonical
@@ -256,6 +256,41 @@ writer — `configure` grows no interface sub-grammar — so the per-interface
 document stays image- and installer-authored; the stack-wide `net.*` policy
 in `system.conf` does have one, and `configure` both persists it and delivers
 it to the running stack (`docs/src/lib/sysconfig.md`).
+
+## The loopback interface (`lo`)
+
+The stack makes `lo` itself at start, before any NIC binds: kind
+`loopback`, always up, MTU 65535, holding `127.0.0.1/8` and `::1/128` from
+the start — no link-local address, no duplicate detection, no router
+solicitation, no IGMP or MLD report (`IfaceConfig::loopback`, the engine's
+loopback mode).
+
+- **Every packet to this host goes through it.** A destination in
+  `127.0.0.0/8`, `::1`, or an address any interface holds is sent out `lo`,
+  whatever interface holds the address and whatever one the caller named;
+  no other interface is ever chosen for one. A packet to one of the host's
+  other addresses leaves from that address, so both ends of the connection
+  name it. Outside those, `lo` is never an egress candidate, and a multicast
+  datagram leaves through `lo` only when the caller names it.
+- **Its device is a queue in the service.** A frame sent on `lo` waits for
+  the next turn of the loop, which receives it through the same event
+  dispatch every NIC's frames take. A pass takes the frames queued when it
+  began; what is left keeps the next wait from parking. The queue holds
+  4 MiB, past which a frame is dropped and counted in `lo`'s `rx_dropped`.
+  Nothing on `lo` crosses a wire, so a TCP segment's checksum is never
+  folded there and never checked.
+- **It cannot be configured.** `AddrAdd`, `RouteAdd`, a `network.conf`
+  entry naming it and a bond enrolling it are refused `PermissionDenied`;
+  `network.conf`'s `loopback` kind configures nothing.
+- **Loopback addresses never come off a wire.** An ordinary interface drops a
+  packet from or to `127.0.0.0/8` or `::1` (RFC 1122 §3.2.1.3, RFC 4291
+  §2.5.3), and the service drops one that claims as its source an address
+  of this host, counted in the arrival interface's `rx_dropped`: only `lo`
+  carries the host's own traffic, so such a packet could otherwise reach a
+  connection between two of its programs.
+- **It is listed, and left out where only networks count.** The interface
+  pages list `lo`; its state record carries its kind, so the session's
+  network status and the network map pass over it.
 
 ## Link aggregation (bonds)
 
@@ -348,8 +383,18 @@ full mailbox or a spent budget. A principal's
 first socket asks the kernel's `peer_watch` for its exit, and the exit releases
 everything the principal held — groups, connections, listeners, ports — so a
 crashed process never holds a port for the rest of the boot. The multicast DNS
-port and groups are reserved to the discovery service's account
-(`docs/src/abi/net-sockets.md`).
+and WS-Discovery ports and groups are reserved to the discovery service's
+account (`docs/src/abi/net-sockets.md`), and so is `Watch`, which tells that
+service when a socket a publication names has ended.
+
+Each interface carries its `discovery.mode` from `network.conf`, in its
+interface configuration and its state record. `off` leaves the discovery
+groups on that interface — a join of the groups covers only the interfaces
+whose posture allows it, and a posture moving to or from `off` joins or leaves
+them there, a join refused leaving none half-joined — and a datagram to a
+discovery group must name an interface whose posture is not `off`. A posture
+change counts a change of interface state, so the `Network` notice tells
+`discoveryd`.
 
 A socket bound to the wildcard address (or to a broadcast
 address) receives IPv4 broadcast on its port, and after every socket

@@ -22,11 +22,11 @@ use tairix_abi::{Errno, LimitKind};
 
 use tairix_help::{own_short_help, HelpSource};
 use tairix_procinfo::{
-    availability_marker, availability_name, call, emit_self_scope_omission, fetch_tree,
-    for_each_audio_device, for_each_audio_stream, for_each_cpu_load, for_each_desktop_frame_report,
-    for_each_dma_group, for_each_dma_node, for_each_dma_unit, for_each_gpu_device, for_each_irq,
-    for_each_process, for_each_raid_array, for_each_raid_member, format_count, format_size,
-    format_tenths, render_audio_device, render_audio_stream, render_gpu_device, render_limit_bound,
+    availability_marker, call, emit_self_scope_omission, fetch_tree, for_each_audio_device,
+    for_each_audio_stream, for_each_cpu_load, for_each_desktop_frame_report, for_each_dma_group,
+    for_each_dma_node, for_each_dma_unit, for_each_gpu_device, for_each_irq, for_each_process,
+    for_each_raid_array, for_each_raid_member, format_count, format_size, format_tenths,
+    render_audio_device, render_audio_stream, render_gpu_device, render_limit_bound,
     render_process, resolve, walk_records, Authorization, InfoValue, Metric, MetricKind, Output,
     Producer, ResetBehavior, ResourceResponse, ResponsePayload, Sensitivity, StreamScope,
     Transport, Unit, ValueKind, WalkStep, AUDIO_DEVICE_HEADER, AUDIO_STREAM_HEADER,
@@ -1070,9 +1070,9 @@ fn volume_health_row(record: &VolumeIoHealthRecord) -> String {
         "{:<16}  {:#018x}  {:<18}  {:>4}  {:>6}  {:>5}  {:>6}  {:>7}",
         hex(&volume_id[..8]),
         record.dev(),
-        // The mount listing's own one-word marker, so the two read alike.
-        availability_marker(record.availability())
-            .unwrap_or_else(|| availability_name(record.availability())),
+        // The mount listing's own one-word marker, which an available volume
+        // carries none of, so the two read alike.
+        availability_marker(record.availability()).unwrap_or("available"),
         counters.completions,
         counters.resets,
         counters.timeouts,

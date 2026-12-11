@@ -28,6 +28,7 @@ mod civil;
 mod effects;
 mod facts;
 mod files;
+mod fileshare;
 mod footer;
 mod form;
 mod frame;
@@ -40,21 +41,26 @@ mod registry;
 mod renders;
 mod round;
 mod saver;
+mod services;
+pub use services::CLASS as SERVICES_CLASS;
 mod sharing;
 mod shell;
 mod sound;
 mod statement;
 mod volumes;
+mod witness;
 
-pub use accounts::{AccountFacts, OwnAccount, Roster};
+pub use accounts::{AccountFacts, Derived, OwnAccount, PasswordJob, Roster};
 pub use asks::{notified, DesktopAnswer, DesktopAsk, DesktopAsks, MOST_OUTSTANDING};
 pub use effects::{EffectFile, EffectsAsk, EffectsAsks, EffectsReading, EffectsTrip};
 pub use facts::MachineFacts;
+pub use fileshare::{Verification, Verified, VerifyJob};
 pub use form::{Composition, Form, FormOutcome, Offered, Setting};
 pub use frame::{
     resolve_frame, win_sizing, Actions, Overflow, ShellFrame, CONTENT_FLOOR, SIDEBAR_WIDTH,
     WINDOW_GROUND, WIN_HEIGHT, WIN_RESIZABLE, WIN_WIDTH,
 };
+pub use machine::{ConfigReads, Reask};
 pub use network::{Addressing, NetworkFacts};
 pub use pi::Cooling;
 pub use pictures::{Chooser, PictureWanted, NONE_LABEL};
@@ -68,6 +74,7 @@ pub use saver::{SaverEntry, SaverRow};
 pub use shell::{Authorised, Shell, ShellOutcome};
 pub use sound::SoundReading;
 pub use volumes::{Readings, VolumeReading};
+pub use witness::{pane_name, SettledWitness, PANE_SETTLED, PANE_SETTLED_MESSAGE};
 
 #[cfg(test)]
 mod test_support;

@@ -7,7 +7,8 @@
 //! kernel-attested identity.
 //!
 //! * [`Session`] — the pure client over an injected [`Transport`]: open a
-//!   session, [`start`](Session::start) typed requests in it,
+//!   session, [`start`](Session::start) typed requests in it or
+//!   [`publish`](Session::publish) a service this program serves,
 //!   [`collect`](Session::collect) what has arrived, and
 //!   [`stop`](Session::stop) what is no longer wanted. Answers are
 //!   incremental — each entry says an answer was added, renewed, or retired,
@@ -37,7 +38,7 @@ use alloc::vec::Vec;
 
 use tairix_abi::discovery_ipc::{
     decode_id_reply, Answer, Change, CollectReply, DiscoveryRequest, Entry, Membership, Query,
-    DISCOVERY_MAX_REPLY, DISCOVERY_MAX_REQUEST,
+    ServiceTypeField, DISCOVERY_MAX_REPLY, DISCOVERY_MAX_REQUEST,
 };
 use tairix_abi::net_ipc::IF_NAME_LEN;
 use tairix_abi::reply::decode_status_reply;
@@ -62,6 +63,9 @@ pub enum Waited {
     Rung,
     /// The deadline passed first.
     TimedOut,
+    /// Another source the waiter follows became ready first: the token it
+    /// was followed under.
+    Woken(u64),
 }
 
 /// One call on the discovery endpoint.
@@ -167,6 +171,37 @@ impl<T: Transport> Session<T> {
         let len = self.call(&DiscoveryRequest::Start {
             session: self.id,
             query: *query,
+        })?;
+        decode_id_reply(&self.reply[..len]).map_err(refusal)
+    }
+
+    /// Announce on the link an instance of `service` labelled `instance`,
+    /// reached on `port` of this computer and saying `txt` of itself,
+    /// returning the publication's request id.
+    ///
+    /// The service admits it only for an application the kernel attests,
+    /// granted the type, that itself serves `port`; where the instance stands
+    /// on each interface arrives through [`Self::collect`]. Stopping the
+    /// request withdraws it, and the socket serving `port` closing ends it.
+    ///
+    /// # Errors
+    ///
+    /// The service's refusal — [`Errno::PermissionDenied`] when any of the
+    /// three does not hold, [`Errno::Busy`] past the account's publishing
+    /// rate — or the call's failure.
+    pub fn publish(
+        &mut self,
+        instance: &[u8],
+        service: ServiceTypeField<'_>,
+        port: u16,
+        txt: &[u8],
+    ) -> Result<u32, DiscoveryError> {
+        let len = self.call(&DiscoveryRequest::Publish {
+            session: self.id,
+            instance,
+            service,
+            port,
+            txt,
         })?;
         decode_id_reply(&self.reply[..len]).map_err(refusal)
     }
@@ -479,6 +514,8 @@ impl Held {
                 self.lost = true;
                 Applied::Lost
             }
+            // A publication's, never a query's.
+            Entry::Publication { .. } | Entry::Released { .. } => Applied::Unchanged,
         }
     }
 
@@ -499,9 +536,11 @@ impl Held {
 #[must_use]
 pub const fn request_of(entry: &Entry<'_>) -> u32 {
     match entry {
-        Entry::Answer { request, .. } | Entry::Flush { request, .. } | Entry::Lost { request } => {
-            *request
-        }
+        Entry::Answer { request, .. }
+        | Entry::Flush { request, .. }
+        | Entry::Lost { request }
+        | Entry::Publication { request, .. }
+        | Entry::Released { request } => *request,
     }
 }
 

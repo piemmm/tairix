@@ -251,6 +251,7 @@ impl<A: VolumeAccess> ArchiveFs<A> {
                 | Coding::Deflate { .. }
                 | Coding::Bzip2 { .. }
                 | Coding::Arc { .. }
+                | Coding::Imploded { .. }
                 | Coding::Stream
                 | Coding::Rar { .. } => {
                     let mut buf = tairix_util::fallible::filled(64 * 1024, 0u8)

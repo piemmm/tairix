@@ -246,6 +246,8 @@ pub struct World {
     pub floor_deferred: bool,
     /// How many times the front asked for the floor.
     pub floor_asked: usize,
+    /// What the kernel answers the next offer with instead of taking it.
+    pub offer_refusal: Option<Errno>,
     /// Words of randomness drawn, each hashed into the next eight bytes, so
     /// no two keys drawn are alike as a byte counter's would be every 256.
     draws: u64,
@@ -525,6 +527,9 @@ impl Host for World {
     }
 
     fn offer(&mut self, offer: &NetworkOffer<'_>) -> Result<OfferId, Errno> {
+        if let Some(refusal) = self.offer_refusal.take() {
+            return Err(refusal);
+        }
         self.changes += 1;
         let id = OfferId::new(100 + self.offers.len() as u64).expect("not zero");
         self.offers.push((

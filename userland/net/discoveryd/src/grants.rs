@@ -1,19 +1,19 @@
-//! The browse grants a request is admitted against: the store at
+//! The grants a request is admitted against: the store at
 //! [`DISCOVERY_POLICY_PATH`](tairix_abi::discovery_policy::DISCOVERY_POLICY_PATH),
 //! read once at start and held as the attested identities it names.
 
-use tairix_abi::discovery_policy::read_grants;
+use tairix_abi::discovery_policy::{read_grants, GrantVerb};
 use tairix_abi::{AppIdentity, Errno};
 use tairix_collections::HashSet;
 use tairix_hash::BuildFastHash;
 use tairix_net::dnssd::ServiceType;
 
-/// Which application may browse for which service type.
+/// Which application may browse for, or publish, which service type.
 ///
 /// The store is the administrator's, never shaped by a client, so it is
 /// hashed unkeyed.
 pub struct Grants {
-    entries: HashSet<(AppIdentity, ServiceType), BuildFastHash>,
+    entries: HashSet<(GrantVerb, AppIdentity, ServiceType), BuildFastHash>,
 }
 
 impl Default for Grants {
@@ -43,7 +43,7 @@ impl Grants {
                 .map_err(|_| Errno::OutOfRange)?;
             grants
                 .entries
-                .try_insert((app, service))
+                .try_insert((grant.verb, app, service))
                 .map_err(|_| Errno::OutOfMemory)?;
             Ok(())
         })?;
@@ -52,8 +52,14 @@ impl Grants {
 
     /// Whether `app` may browse for `service`.
     #[must_use]
-    pub fn allows(&self, app: &AppIdentity, service: &ServiceType) -> bool {
-        self.entries.contains(&(*app, *service))
+    pub fn browses(&self, app: &AppIdentity, service: &ServiceType) -> bool {
+        self.entries.contains(&(GrantVerb::Browse, *app, *service))
+    }
+
+    /// Whether `app` may publish `service`.
+    #[must_use]
+    pub fn publishes(&self, app: &AppIdentity, service: &ServiceType) -> bool {
+        self.entries.contains(&(GrantVerb::Publish, *app, *service))
     }
 }
 
@@ -79,14 +85,33 @@ mod tests {
         let grants = Grants::load(store.as_bytes()).unwrap();
         let printing = app("os.example.printing");
         assert!(
-            grants.allows(&printing, &ipp(b"IPP")),
+            grants.browses(&printing, &ipp(b"IPP")),
             "names compare case-blind"
         );
-        assert!(!grants.allows(&printing, &ipp(b"http")));
-        assert!(!grants.allows(&app("os.example.other"), &ipp(b"ipp")));
-        assert!(!grants.allows(
+        assert!(!grants.browses(&printing, &ipp(b"http")));
+        assert!(!grants.browses(&app("os.example.other"), &ipp(b"ipp")));
+        assert!(!grants.browses(
             &printing,
             &ServiceType::new(b"ipp", Transport::Udp).unwrap()
         ));
+    }
+
+    #[test]
+    fn browsing_a_type_and_publishing_it_are_granted_apart() {
+        let store = alloc::format!(
+            "browse os.example.printing {PUBLISHER} _ipp._tcp\n\
+             publish os.example.server {PUBLISHER} _ipp._tcp\n"
+        );
+        let grants = Grants::load(store.as_bytes()).unwrap();
+        let (printing, server) = (app("os.example.printing"), app("os.example.server"));
+        assert!(
+            !grants.publishes(&printing, &ipp(b"ipp")),
+            "browsing is not publishing"
+        );
+        assert!(grants.publishes(&server, &ipp(b"ipp")));
+        assert!(
+            !grants.browses(&server, &ipp(b"ipp")),
+            "nor the other way about"
+        );
     }
 }

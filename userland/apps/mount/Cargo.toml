@@ -35,8 +35,8 @@ tairix-help = { path = "../../../lib/help", version = "=0.0.0" }
 # The shared System Information API client: the mount-table paging walk,
 # the namespace join and the one `source on target` rendering.
 tairix-procinfo = { path = "../../../lib/procinfo", version = "=0.0.0" }
-# The shared `getopt` scanner, the output seam, the operand quoting, and the
-# erased buffer a password is held in.
+# The shared `getopt` scanner, the operand quoting, the port and mode
+# parsers.
 tairix-util = { path = "../../../lib/util", version = "=0.0.0" }
 # The network-share service's client: a share served and offered, the offer
 # withdrawn, and the credentials file a password is read from.

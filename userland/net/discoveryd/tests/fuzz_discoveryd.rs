@@ -8,15 +8,19 @@
 //!    decodes to what was encoded, and a frame that decodes re-encodes to
 //!    exactly its bytes.
 //! 2. The real decoder, fed any frame, never panics, ends its session on a
-//!    frame out of order, and emits only frames the front believes.
+//!    frame out of order, emits only frames the front believes, announces
+//!    what it is told to across renames, moves and withdrawals, and says
+//!    once that a retirement's goodbyes are gone.
 //! 3. Against a decoder saying anything at all, the front never panics, never
 //!    asks to be woken at or before the instant it last acted on, configures
 //!    every decoder first and once under fresh keys and tells it its links
 //!    before relaying from one or handing it a fetch made there, spaces its
 //!    ticks, contains a decoder that says what no decoder says, relays again
 //!    once the replacement starts, delivers a tick owed while its queue was
-//!    full once the queue drains, sends only to its protocols' groups, and
-//!    opens a fetch only to a WS-Discovery sender heard on that link.
+//!    full once the queue drains, sends only to its protocols' groups,
+//!    opens a fetch only to a WS-Discovery sender heard on that link, and
+//!    contains a decoder reporting a publication never made or a retirement
+//!    never asked for.
 //! 4. Any call bytes from any caller are answered with a reply the client's
 //!    decoders read, and never panic the front. Each sweep first names a
 //!    computer: a session asks for computers, one announces itself, and its
@@ -24,9 +28,13 @@
 //!    accounts and processes against a real decoder after that — joins,
 //!    stops, collects, closes, exits, foreign doorbell ports, doorbells that
 //!    block or vanish, segment traffic, computers announcing themselves and
-//!    their metadata fetched, link edges and decoder exits — its tables stay
-//!    consistent after every step, and once every client has gone nothing
-//!    they asked for is left behind.
+//!    their metadata fetched, publications made, stopped and released, link
+//!    postures and the host name moving, link edges and decoder exits — its
+//!    tables stay consistent after every step; it asks a decoder to announce
+//!    an instance only under a host record it holds on that link, and to
+//!    withdraw only what it asked it to announce there; and once every
+//!    client has gone nothing they asked for is left behind, no watch is
+//!    left open, and a retirement ends.
 //!
 //! Every structural case runs on every iteration; the random draws choose
 //! content within it.
@@ -41,25 +49,31 @@ use std::rc::Rc;
 
 use tairix_abi::discovery_ipc::{
     Answer, Change, CollectReply, DiscoveryRequest, Entry, Families, Query, ServiceTypeField,
-    Transport, DISCOVERY_MAX_REPLY,
+    Standing, Transport, DISCOVERY_MAX_REPLY,
 };
 use tairix_abi::net::{
     SocketAddr, SocketDatagram, SocketDelivery, SocketId, SocketLinkEvent, SocketStreamEvent,
-    StreamCloseReason,
+    SocketType, StreamCloseReason, WatchedEndpoint,
 };
-use tairix_abi::net_ipc::{address_parts, IF_NAME_LEN};
+use tairix_abi::net_ipc::{
+    address_parts, DiscoveryPosture, NetAddrFamily, NetAddrState, NetIfAddr, NetIfKind,
+    NetInterfaceStateRecord, IF_NAME_LEN, NET_IF_MAX_ADDRS,
+};
 use tairix_abi::reply::decode_status_reply;
 use tairix_abi::time::NANOS_PER_MILLI as MS;
 use tairix_abi::time::NANOS_PER_SEC_U64 as SEC;
-use tairix_abi::{CapabilityId, CapabilitySummary, Errno, Origin, ProcId, TrustDomain};
+use tairix_abi::{
+    AppIdentity, CapabilityId, CapabilitySummary, Errno, Origin, ProcId, PublisherId, TrustDomain,
+};
 use tairix_discoveryd::decoder::Decoder;
 use tairix_discoveryd::front::{
     Caller, Front, Host, Protocol, Sockets, MIN_TICK_INTERVAL_NS, OUTBOUND_QUEUE,
 };
 use tairix_discoveryd::grants::Grants;
 use tairix_discoveryd::wire::{
-    Budgets, Edge, FetchRequest, Form, FromDecoder, FromWsd, ToDecoder, ToWsd, CACHE_KEY_LEN,
-    DATAGRAM_HEADER_LEN, GROUP_BURST, MAX_FROM_DECODER, MAX_TO_DECODER, RNG_KEY_LEN, WSD_BURST,
+    Budgets, Edge, FetchRequest, Form, FromDecoder, FromWsd, HostAddresses, Reported, ToDecoder,
+    ToWsd, CACHE_KEY_LEN, DATAGRAM_HEADER_LEN, GROUP_BURST, MAX_FROM_DECODER, MAX_TO_DECODER,
+    RNG_KEY_LEN, WSD_BURST,
 };
 use tairix_fuzzseed::Prng;
 use tairix_log::{Event, Sink};
@@ -80,7 +94,7 @@ use tairix_sandbox::supervise::SessionLauncher;
 const SMOKE_ITERATIONS: u64 = 200;
 
 /// The kinds of thing a hostile decoder says, one per round in turn.
-const SAYINGS: usize = 17;
+const SAYINGS: usize = 21;
 
 /// Both send budgets as full as they can be, at the start of time.
 const FULL: Budgets = Budgets {
@@ -122,6 +136,15 @@ struct World {
     /// Fetch connections opened and not yet closed.
     open: Vec<SocketId>,
     opened: u32,
+    /// The sockets its processes serve: owner, family, port and type.
+    serving: Vec<(ProcId, NetAddrFamily, u16, SocketType)>,
+    /// Watches open.
+    watches: Vec<SocketId>,
+    watched: u32,
+    /// The interfaces the stack reports.
+    interfaces: Vec<NetInterfaceStateRecord>,
+    /// This computer's host name.
+    hostname: Vec<u8>,
 }
 
 /// A stand-in host: each draw a fresh byte pattern, so generations differ.
@@ -188,6 +211,75 @@ impl Host for Keys {
     fn watch(&mut self, _peer: ProcId) -> Result<(), Errno> {
         Ok(())
     }
+
+    fn watch_endpoint(
+        &mut self,
+        owner: ProcId,
+        family: NetAddrFamily,
+        port: u16,
+        sock_type: SocketType,
+    ) -> Result<WatchedEndpoint, Errno> {
+        let mut world = self.0.borrow_mut();
+        if !world.serving.contains(&(owner, family, port, sock_type)) {
+            return Err(Errno::NotFound);
+        }
+        world.watched += 1;
+        let watch = 5000 + world.watched;
+        world.watches.push(watch);
+        Ok(WatchedEndpoint {
+            watch,
+            local: SocketAddr {
+                family,
+                addr: [0; 16],
+                port,
+            },
+        })
+    }
+
+    fn unwatch(&mut self, watch: SocketId) {
+        let mut world = self.0.borrow_mut();
+        assert!(world.watches.contains(&watch), "a watch ended twice");
+        world.watches.retain(|open| *open != watch);
+    }
+
+    fn discovery_interfaces(&mut self) -> Result<Vec<NetInterfaceStateRecord>, Errno> {
+        Ok(self.0.borrow().interfaces.clone())
+    }
+
+    fn hostname(&mut self) -> Result<Vec<u8>, Errno> {
+        Ok(self.0.borrow().hostname.clone())
+    }
+}
+
+/// The addresses a host record on a drawn link carries.
+fn host_addresses(rng: &mut Prng) -> HostAddresses {
+    let mut addresses = HostAddresses::default();
+    for _ in 0..=rng.below(3) {
+        assert!(addresses.push(peer(rng.next_u8())));
+    }
+    addresses
+}
+
+/// A publication's frame, of a drawn label, under claim `claim`.
+fn publish_frame<'a>(
+    rng: &mut Prng,
+    now: u64,
+    interface: [u8; IF_NAME_LEN],
+    (publication, claim): (u32, u64),
+) -> ToDecoder<'a> {
+    ToDecoder::Publish {
+        now,
+        interface,
+        publication,
+        claim,
+        port: 631,
+        service: ServiceTypeField {
+            name: b"ipp",
+            transport: Transport::Tcp,
+        },
+        instance: rng.pick(&[b"Hall".as_slice(), b"Lobby", b"Annex"]),
+        txt: b"\x06rp=ipp",
+    }
 }
 
 fn named(name: &[u8]) -> [u8; IF_NAME_LEN] {
@@ -242,6 +334,37 @@ fn framed(payload: &[u8]) -> Vec<u8> {
     let mut out = declared.to_le_bytes().to_vec();
     out.extend_from_slice(payload);
     out
+}
+
+/// One frame of each shape about what this computer announces.
+fn announcement_shapes(rng: &mut Prng) -> [ToDecoder<'static>; 5] {
+    let (now, interface, publication) = (rng.next_u64(), iface(rng), rng.next_u32());
+    let claim = rng.next_u64();
+    [
+        ToDecoder::Host {
+            now: rng.next_u64(),
+            interface: iface(rng),
+            claim: rng.next_u64(),
+            label: b"desk",
+            addresses: host_addresses(rng),
+        },
+        ToDecoder::Host {
+            now: rng.next_u64(),
+            interface: iface(rng),
+            claim: rng.next_u64(),
+            label: b"",
+            addresses: HostAddresses::default(),
+        },
+        publish_frame(rng, now, interface, (publication, claim)),
+        ToDecoder::Withdraw {
+            now: rng.next_u64(),
+            interface: iface(rng),
+            publication: rng.next_u32(),
+        },
+        ToDecoder::Retire {
+            now: rng.next_u64(),
+        },
+    ]
 }
 
 /// Invariant 1.
@@ -326,7 +449,7 @@ fn exercise_codecs(rng: &mut Prng, noise: &[u8]) {
             fetch: rng.next_u32(),
         }),
     ];
-    for shape in shapes {
+    for shape in shapes.into_iter().chain(announcement_shapes(rng)) {
         let mut bytes = encoded(&shape);
         assert_eq!(ToDecoder::decode(&bytes), Ok(shape));
         let at = rng.below(bytes.len());
@@ -407,6 +530,28 @@ fn exercise_decoder_codec(rng: &mut Prng, noise: &[u8]) {
             endpoint: rng.pick(&["urn:uuid:0001", "uuid:x", "http://[fe80::1]/e"]),
             name: *rng.pick(&[None, Some("OFFICE"), Some("nas.example")]),
         })),
+        FromDecoder::Publication {
+            interface: iface(rng),
+            publication: rng.next_u32(),
+            claim: rng.next_u64(),
+            reported: Reported::Live { label },
+        },
+        FromDecoder::Publication {
+            interface: iface(rng),
+            publication: rng.next_u32(),
+            claim: rng.next_u64(),
+            reported: Reported::Conflicted,
+        },
+        FromDecoder::HostConflicted {
+            interface: iface(rng),
+            claim: rng.next_u64(),
+        },
+        FromDecoder::HostNamed {
+            interface: iface(rng),
+            claim: rng.next_u64(),
+            label,
+        },
+        FromDecoder::Retired,
     ] {
         let mut bytes = from_decoder(&shape);
         assert_eq!(FromDecoder::decode(&bytes), Ok(shape));
@@ -511,6 +656,141 @@ fn exercise_decoder_order(rng: &mut Prng, noise: &[u8], configure: &[u8]) {
         SessionStep::Finished,
         "nor a WS-Discovery datagram for a link it was not told of"
     );
+    let host = encoded(&ToDecoder::Host {
+        now: 0,
+        interface: named(b"eth0"),
+        claim: 1,
+        label: b"desk",
+        addresses: host_addresses(rng),
+    });
+    let mut unlinked = Decoder::new();
+    assert_eq!(
+        unlinked.handle(configure, &mut Believed),
+        SessionStep::Continue
+    );
+    assert_eq!(
+        unlinked.handle(&host, &mut Believed),
+        SessionStep::Finished,
+        "nor a host record for a link it was not told of"
+    );
+    let mut unhosted = Decoder::new();
+    let up = encoded(&ToDecoder::Link {
+        now: 0,
+        interface: named(b"eth0"),
+        edge: Edge::Up(FULL),
+    });
+    for frame in [configure, &up] {
+        assert_eq!(unhosted.handle(frame, &mut Believed), SessionStep::Continue);
+    }
+    let publish = encoded(&publish_frame(rng, 0, named(b"eth0"), (1, 2)));
+    assert_eq!(
+        unhosted.handle(&publish, &mut Believed),
+        SessionStep::Finished,
+        "nor an instance with no host record for it to name"
+    );
+}
+
+/// Every frame the decoder emits is believed, and a retirement's end is said
+/// once.
+#[derive(Default)]
+struct Noted {
+    retired: bool,
+}
+
+impl FrameOut for Noted {
+    fn frame(&mut self, payload: &[u8]) -> Result<(), ProtoError> {
+        let frame = FromDecoder::decode(payload).expect("a frame the front believes");
+        if frame == FromDecoder::Retired {
+            assert!(!self.retired, "a retirement's end is said once");
+            self.retired = true;
+        }
+        Ok(())
+    }
+}
+
+/// Invariant 2, for what this computer announces: a host record on every
+/// link, publications on one, renamed, moved, added and withdrawn as the
+/// rounds go, then everything retired.
+fn exercise_announcing(rng: &mut Prng, configure: &[u8]) {
+    let mut decoder = Decoder::new();
+    assert_eq!(
+        decoder.handle(configure, &mut Believed),
+        SessionStep::Continue
+    );
+    let mut claims = 0u64;
+    for name in INTERFACES {
+        claims += 1;
+        for frame in [
+            ToDecoder::Link {
+                now: 0,
+                interface: named(name),
+                edge: Edge::Up(FULL),
+            },
+            ToDecoder::Host {
+                now: 0,
+                interface: named(name),
+                claim: claims,
+                label: b"desk",
+                addresses: host_addresses(rng),
+            },
+        ] {
+            assert_eq!(
+                decoder.handle(&encoded(&frame), &mut Believed),
+                SessionStep::Continue
+            );
+        }
+    }
+    let mut published: Vec<u32> = Vec::new();
+    let mut next = 0u32;
+    let mut now = 0u64;
+    for _ in 0..24 {
+        now += u64::from(rng.next_u32() % 400) * MS;
+        claims += 1;
+        let frame = match rng.below(5) {
+            0 => ToDecoder::Host {
+                now,
+                interface: named(b"eth0"),
+                claim: claims,
+                label: rng.pick(&[b"desk".as_slice(), b"study"]),
+                addresses: host_addresses(rng),
+            },
+            1 if !published.is_empty() => {
+                let publication = published.swap_remove(rng.below(published.len()));
+                ToDecoder::Withdraw {
+                    now,
+                    interface: named(b"eth0"),
+                    publication,
+                }
+            }
+            2 | 3 => {
+                next += 1;
+                published.push(next);
+                publish_frame(rng, now, named(b"eth0"), (next, claims))
+            }
+            _ => ToDecoder::Tick { now },
+        };
+        assert_eq!(
+            decoder.handle(&encoded(&frame), &mut Believed),
+            SessionStep::Continue,
+            "an honest front's announcements never end the session"
+        );
+    }
+    let mut noted = Noted::default();
+    assert_eq!(
+        decoder.handle(&encoded(&ToDecoder::Retire { now }), &mut noted),
+        SessionStep::Continue
+    );
+    for _ in 0..40 {
+        if noted.retired {
+            break;
+        }
+        now += 250 * MS;
+        assert_eq!(
+            decoder.handle(&encoded(&ToDecoder::Tick { now }), &mut noted),
+            SessionStep::Continue
+        );
+    }
+    assert!(noted.retired, "the goodbyes went and it said so");
 }
 
 /// A computer announcing itself, from a small pool of endpoints and
@@ -639,6 +919,7 @@ fn exercise_decoder(rng: &mut Prng, noise: &[u8]) {
         rng_key: &[rng.next_u8(); RNG_KEY_LEN],
     });
     exercise_decoder_order(rng, noise, &configure);
+    exercise_announcing(rng, &configure);
     let mut decoder = Decoder::new();
     assert_eq!(
         decoder.handle(&configure, &mut Believed),
@@ -803,6 +1084,8 @@ type Under = Front<Launcher, Quiet, Keys>;
 
 /// Tell the front every interface is up on the IPv4 socket.
 fn links_up<L: SessionLauncher>(front: &mut Front<L, Quiet, Keys>) {
+    // Discovery runs on an interface only once its posture is read.
+    front.on_interfaces(0);
     for name in INTERFACES {
         front.on_delivery(
             0,
@@ -986,6 +1269,35 @@ fn say(wires: &Wires, kind: usize, rng: &mut Prng, noise: &[u8], now: u64) -> bo
             true,
         ),
         14..=16 => wsd_said(kind, rng, now),
+        // A publication no client ever made.
+        17 => (
+            framed(&from_decoder(&FromDecoder::Publication {
+                interface: named(b"eth0"),
+                publication: rng.next_u32(),
+                claim: u64::MAX,
+                reported: Reported::Live { label: b"x" },
+            })),
+            true,
+        ),
+        // A host record given up under a claim the front never made.
+        18 => (
+            framed(&from_decoder(&FromDecoder::HostConflicted {
+                interface: named(b"eth0"),
+                claim: u64::MAX,
+            })),
+            true,
+        ),
+        // A host record named under a claim the front never made.
+        20 => (
+            framed(&from_decoder(&FromDecoder::HostNamed {
+                interface: named(b"eth0"),
+                claim: u64::MAX,
+                label: b"desk",
+            })),
+            true,
+        ),
+        // The end of a retirement never asked for.
+        19 => (framed(&from_decoder(&FromDecoder::Retired)), true),
         // A whole frame of noise: believed or contained, and aligned either way.
         5 => (framed(&noise[..noise.len().min(64)]), false),
         6 => {
@@ -1052,6 +1364,7 @@ fn set_stalled(wires: &Wires, stalled: bool) {
 fn exercise_front(rng: &mut Prng, noise: &[u8]) {
     let wires: Wires = Rc::default();
     let world = Keys::default();
+    world.0.borrow_mut().interfaces = INTERFACES.iter().map(|name| browsing(name)).collect();
     let mut front = Front::new(
         Launcher {
             wires: wires.clone(),
@@ -1149,7 +1462,16 @@ fn check_written(wires: &Wires, world: &Keys) {
                     linked.contains(interface),
                     "a fetch is answered only on a link the decoder runs"
                 ),
-                ToDecoder::Ask { .. } | ToDecoder::Stop { .. } | ToDecoder::Replay { .. } => {}
+                ToDecoder::Host { interface, .. }
+                | ToDecoder::Publish { interface, .. }
+                | ToDecoder::Withdraw { interface, .. } => assert!(
+                    linked.contains(interface),
+                    "an announcement is made only on a link the decoder runs"
+                ),
+                ToDecoder::Ask { .. }
+                | ToDecoder::Stop { .. }
+                | ToDecoder::Replay { .. }
+                | ToDecoder::Retire { .. } => {}
             }
         }
     }
@@ -1214,6 +1536,8 @@ fn owed_tick(rng: &mut Prng, front: &mut Under, wires: &Wires, now: &mut u64, la
 struct Mortal {
     session: LoopbackSession<Decoder>,
     dead: Rc<Cell<bool>>,
+    /// Every byte the front wrote to each decoder, by generation.
+    written: Rc<RefCell<Vec<Vec<u8>>>>,
 }
 
 impl SessionTransport for Mortal {
@@ -1228,7 +1552,11 @@ impl SessionTransport for Mortal {
         if self.dead.get() {
             return Err(Errno::BrokenPipe);
         }
-        self.session.write(buf)
+        let taken = self.session.write(buf)?;
+        if let Some(generation) = self.written.borrow_mut().last_mut() {
+            generation.extend_from_slice(&buf[..taken]);
+        }
+        Ok(taken)
     }
 
     fn descriptors(&self) -> Option<SessionDescriptors> {
@@ -1243,6 +1571,7 @@ impl SessionTransport for Mortal {
 /// Launches real decoders; setting `dead` ends the live one.
 struct Mortals {
     dead: Rc<Cell<bool>>,
+    written: Rc<RefCell<Vec<Vec<u8>>>>,
 }
 
 impl SessionLauncher for Mortals {
@@ -1250,10 +1579,75 @@ impl SessionLauncher for Mortals {
 
     fn launch(&mut self) -> Result<Mortal, Errno> {
         self.dead.set(false);
+        self.written.borrow_mut().push(Vec::new());
         Ok(Mortal {
             session: LoopbackSession::new(Decoder::new()),
             dead: self.dead.clone(),
+            written: self.written.clone(),
         })
+    }
+}
+
+/// Every decoder was asked to announce an instance only under a host record
+/// it holds on that link, to withdraw only what it was asked to announce
+/// there, and nothing more after a retirement.
+fn check_announcements(generations: &[Vec<u8>]) {
+    for written in generations {
+        let mut hosted: Vec<[u8; IF_NAME_LEN]> = Vec::new();
+        let mut published: Vec<([u8; IF_NAME_LEN], u32)> = Vec::new();
+        let mut retired = false;
+        for frame in frames(written) {
+            match frame {
+                ToDecoder::Link {
+                    interface,
+                    edge: Edge::Down,
+                    ..
+                } => {
+                    hosted.retain(|link| *link != interface);
+                    published.retain(|&(link, _)| link != interface);
+                }
+                ToDecoder::Host {
+                    interface,
+                    addresses,
+                    ..
+                } => {
+                    assert!(!retired, "nothing is claimed after a retirement");
+                    hosted.retain(|link| *link != interface);
+                    if addresses.is_empty() {
+                        published.retain(|&(link, _)| link != interface);
+                    } else {
+                        hosted.push(interface);
+                    }
+                }
+                ToDecoder::Publish {
+                    interface,
+                    publication,
+                    ..
+                } => {
+                    assert!(!retired, "nothing is announced after a retirement");
+                    assert!(
+                        hosted.contains(&interface),
+                        "an instance is announced only under a host record there"
+                    );
+                    if !published.contains(&(interface, publication)) {
+                        published.push((interface, publication));
+                    }
+                }
+                ToDecoder::Withdraw {
+                    interface,
+                    publication,
+                    ..
+                } => {
+                    let at = published
+                        .iter()
+                        .position(|&held| held == (interface, publication))
+                        .expect("only what was announced there is withdrawn");
+                    published.swap_remove(at);
+                }
+                ToDecoder::Retire { .. } => retired = true,
+                _ => {}
+            }
+        }
     }
 }
 
@@ -1287,6 +1681,57 @@ impl Caller for Asker {
 
     fn owns_port(&self, port: u64) -> bool {
         port == self.owned
+    }
+}
+
+/// The printing application, as the kernel attests it.
+fn printer_app() -> AppIdentity {
+    AppIdentity::new("os.example.printing", PublisherId::from_raw([7; 32])).expect("an identity")
+}
+
+/// `name` as the stack reports it, browsing and holding no address.
+fn browsing(name: &[u8]) -> NetInterfaceStateRecord {
+    NetInterfaceStateRecord {
+        name: named(name),
+        kind: NetIfKind::Ethernet,
+        link_up: true,
+        addr_count: 0,
+        addrs: [NetInterfaceStateRecord::EMPTY_ADDR; NET_IF_MAX_ADDRS],
+        discovery: DiscoveryPosture::Browse,
+    }
+}
+
+/// `name` as the stack reports it: a drawn posture, and 192.168.1.`last`
+/// usable, tentative or gone.
+fn interface(rng: &mut Prng, name: &[u8], last: u8) -> NetInterfaceStateRecord {
+    let mut addrs = [NetInterfaceStateRecord::EMPTY_ADDR; NET_IF_MAX_ADDRS];
+    let addressed = rng.below(8) != 0;
+    if addressed {
+        addrs[0] = NetIfAddr {
+            family: NetAddrFamily::V4,
+            prefix: 24,
+            state: *rng.pick(&[
+                NetAddrState::Preferred,
+                NetAddrState::Preferred,
+                NetAddrState::Tentative,
+            ]),
+            addr: address_parts(IpAddr::V4(Ipv4Addr::new(192, 168, 1, last))).1,
+            temporary: false,
+        };
+    }
+    NetInterfaceStateRecord {
+        name: named(name),
+        kind: NetIfKind::Ethernet,
+        link_up: true,
+        addr_count: u8::from(addressed),
+        addrs,
+        discovery: *rng.pick(&[
+            DiscoveryPosture::Publish,
+            DiscoveryPosture::Publish,
+            DiscoveryPosture::Publish,
+            DiscoveryPosture::Browse,
+            DiscoveryPosture::Off,
+        ]),
     }
 }
 
@@ -1357,6 +1802,8 @@ struct Reached {
     computers: u32,
     blocked: u32,
     deaths: u32,
+    published: u32,
+    live: u32,
 }
 
 /// Whether `reply` is one the client reads for `call`, and the id it carries.
@@ -1364,7 +1811,9 @@ fn read_reply(call: &DiscoveryRequest<'_>, reply: &[u8], reached: &mut Reached) 
     let refused =
         reply.len() == tairix_abi::reply::STATUS_REPLY_LEN && decode_status_reply(reply).is_err();
     match call {
-        DiscoveryRequest::Open { .. } | DiscoveryRequest::Start { .. } => {
+        DiscoveryRequest::Open { .. }
+        | DiscoveryRequest::Start { .. }
+        | DiscoveryRequest::Publish { .. } => {
             let id = tairix_abi::discovery_ipc::decode_id_reply(reply).ok();
             assert!(id.is_some() || refused, "an id or a refusal");
             id
@@ -1372,11 +1821,18 @@ fn read_reply(call: &DiscoveryRequest<'_>, reply: &[u8], reached: &mut Reached) 
         DiscoveryRequest::Collect { .. } => {
             if let Ok(collected) = CollectReply::parse(reply) {
                 for entry in collected.entries() {
-                    if let Entry::Answer { answer, .. } = entry {
-                        reached.answers += 1;
-                        if matches!(answer, Answer::Computer { .. }) {
-                            reached.computers += 1;
+                    match entry {
+                        Entry::Answer { answer, .. } => {
+                            reached.answers += 1;
+                            if matches!(answer, Answer::Computer { .. }) {
+                                reached.computers += 1;
+                            }
                         }
+                        Entry::Publication {
+                            standing: Standing::Live { .. },
+                            ..
+                        } => reached.live += 1,
+                        _ => {}
                     }
                 }
             } else {
@@ -1396,6 +1852,7 @@ fn read_reply(call: &DiscoveryRequest<'_>, reply: &[u8], reached: &mut Reached) 
 struct Crowd {
     world: Keys,
     dead: Rc<Cell<bool>>,
+    written: Rc<RefCell<Vec<Vec<u8>>>>,
     front: Lived,
     clients: Vec<Asker>,
     opened: Vec<(usize, u32)>,
@@ -1410,14 +1867,53 @@ impl Crowd {
     /// The client that names each sweep's first computer.
     const BROWSER: usize = 0;
 
+    /// The application serving TCP 631, granted `_ipp._tcp`.
+    const SERVER: usize = 1;
+
+    /// The same application in a process serving nothing.
+    const IDLE: usize = 2;
+
     /// The front with its links up, and five processes over three accounts,
     /// so accounts span processes. The first, [`Self::BROWSER`], may browse
     /// computers; the rest hold what they draw.
     fn new(rng: &mut Prng) -> Self {
         let world = Keys::default();
+        {
+            let mut world = world.0.borrow_mut();
+            world.hostname = b"desk".to_vec();
+            world.interfaces = INTERFACES
+                .iter()
+                .zip(10u8..)
+                .map(|(name, last)| interface(rng, name, last))
+                .collect();
+            // One link always publishes, for the sweep's first service.
+            world.interfaces[0].discovery = DiscoveryPosture::Publish;
+            world.interfaces[0].addr_count = 1;
+            world.interfaces[0].addrs[0] = NetIfAddr {
+                family: NetAddrFamily::V4,
+                prefix: 24,
+                state: NetAddrState::Preferred,
+                addr: address_parts(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))).1,
+                temporary: false,
+            };
+            world.serving.push((
+                ProcId::from_raw([u8::try_from(Self::SERVER).expect("small") + 1; 16]),
+                NetAddrFamily::V4,
+                631,
+                SocketType::Stream,
+            ));
+        }
         let dead: Rc<Cell<bool>> = Rc::default();
+        let written: Rc<RefCell<Vec<Vec<u8>>>> = Rc::default();
+        let grants = format!(
+            "publish os.example.printing {} _ipp._tcp\n",
+            "07".repeat(32)
+        );
         let mut front = Front::new(
-            Mortals { dead: dead.clone() },
+            Mortals {
+                dead: dead.clone(),
+                written: written.clone(),
+            },
             Quiet,
             world.clone(),
             Sockets {
@@ -1426,33 +1922,42 @@ impl Crowd {
                 wsd_v4: Some(WSD_V4),
                 wsd_v6: None,
             },
-            Grants::default(),
+            Grants::load(grants.as_bytes()).expect("the grants load"),
         )
         .expect("the buffers commit");
         wake(&mut front, 0);
         settle(&mut front, 0);
+        front.on_configuration(0);
+        front.on_interfaces(0);
         links_up(&mut front);
         settle(&mut front, 0);
         let clients = (0..5u8)
             .map(|n| {
                 let browser = usize::from(n) == Self::BROWSER;
+                let server = usize::from(n) == Self::SERVER;
                 let mut summary = CapabilitySummary::EMPTY;
-                if rng.below(8) != 0 || browser {
+                if rng.below(8) != 0 || browser || server {
                     summary.insert(CapabilityId::NET);
                 }
                 if rng.below(4) != 0 || browser {
                     summary.insert(CapabilityId::NET_DISCOVER_ALL);
                 }
+                let origin = Origin::new(
+                    TrustDomain::User,
+                    1000 + u32::from(n % 3),
+                    100,
+                    u64::from(n) + 7,
+                    ProcId::from_raw([n + 1; 16]),
+                    summary,
+                    tairix_abi::ORIGIN_CONSOLE_NONE,
+                );
+                let publisher = [Self::SERVER, Self::IDLE].contains(&usize::from(n));
                 Asker {
-                    origin: Origin::new(
-                        TrustDomain::User,
-                        1000 + u32::from(n % 3),
-                        100,
-                        u64::from(n) + 7,
-                        ProcId::from_raw([n + 1; 16]),
-                        summary,
-                        tairix_abi::ORIGIN_CONSOLE_NONE,
-                    ),
+                    origin: if publisher {
+                        origin.with_app(printer_app())
+                    } else {
+                        origin
+                    },
                     owned: 100 + u64::from(n),
                 }
             })
@@ -1460,6 +1965,7 @@ impl Crowd {
         Self {
             world,
             dead,
+            written,
             front,
             clients,
             opened: Vec::new(),
@@ -1499,7 +2005,7 @@ impl Crowd {
         reached: &mut Reached,
     ) -> Option<DiscoveryRequest<'h>> {
         let now = self.now;
-        match rng.below(20) {
+        match rng.below(24) {
             0 | 1 => Some(DiscoveryRequest::Open {
                 deliver_port: self.clients[if foreign {
                     (who + 1) % self.clients.len()
@@ -1551,7 +2057,7 @@ impl Crowd {
                 None
             }
             13 => {
-                self.announce_computer(rng, now);
+                self.announce_computer(rng, now, None);
                 None
             }
             16 => {
@@ -1578,6 +2084,7 @@ impl Crowd {
                 }
                 None
             }
+            kind @ 17..=20 => self.publishing(rng, kind, session),
             _ => {
                 self.now = match self.front.wake_at() {
                     Some(at) if rng.below(4) != 0 => at.max(now),
@@ -1588,6 +2095,55 @@ impl Crowd {
                 None
             }
         }
+    }
+
+    /// One publishing step of `kind`: a publication, a watched socket
+    /// closing, an interface moving, or the host name moving.
+    fn publishing(
+        &mut self,
+        rng: &mut Prng,
+        kind: usize,
+        session: u32,
+    ) -> Option<DiscoveryRequest<'static>> {
+        let now = self.now;
+        match kind {
+            17 => {
+                return Some(DiscoveryRequest::Publish {
+                    session,
+                    instance: rng.pick(&[b"Hall".as_slice(), b"Lobby"]),
+                    service: ServiceTypeField {
+                        name: &POOL_TYPES[rng.below(2)][1..],
+                        transport: Transport::Tcp,
+                    },
+                    port: *rng.pick(&[631, 631, 632]),
+                    txt: b"",
+                })
+            }
+            18 => {
+                let open = self.world.0.borrow().watches.clone();
+                if !open.is_empty() {
+                    let socket = *rng.pick(&open);
+                    self.front
+                        .on_stream(now, &SocketStreamEvent::Released { socket });
+                }
+            }
+            19 => {
+                {
+                    let mut world = self.world.0.borrow_mut();
+                    let at = rng.below(world.interfaces.len());
+                    let name = INTERFACES[at];
+                    let last = rng.next_u8();
+                    world.interfaces[at] = interface(rng, name, last);
+                }
+                self.front.on_interfaces(now);
+            }
+            _ => {
+                self.world.0.borrow_mut().hostname =
+                    rng.pick(&[b"desk".as_slice(), b"study", b"-"]).to_vec();
+                self.front.on_configuration(now);
+            }
+        }
+        None
     }
 
     /// Name one computer before the random steps, so every sweep reaches the
@@ -1605,7 +2161,8 @@ impl Crowd {
         };
         self.serve(&start, browser, false, reached);
         settle(&mut self.front, self.now);
-        self.announce_computer(rng, self.now);
+        // On the link that always publishes: one set off runs no discovery.
+        self.announce_computer(rng, self.now, Some(INTERFACES[0]));
         settle(&mut self.front, self.now);
         let socket = *self
             .world
@@ -1630,11 +2187,63 @@ impl Crowd {
         );
     }
 
+    /// Publish one service before the random steps, so every sweep reaches
+    /// the announcing path and is told the service is live.
+    fn publish_a_service(&mut self, reached: &mut Reached) {
+        let server = Self::SERVER;
+        let open = DiscoveryRequest::Open {
+            deliver_port: self.clients[server].owned,
+        };
+        self.serve(&open, server, false, reached);
+        let &(_, session) = self.opened.last().expect("the server opens a session");
+        let publish = DiscoveryRequest::Publish {
+            session,
+            instance: b"Hall",
+            service: ServiceTypeField {
+                name: b"ipp",
+                transport: Transport::Tcp,
+            },
+            port: 631,
+            txt: b"",
+        };
+        let published = reached.published;
+        self.serve(&publish, server, false, reached);
+        assert_eq!(
+            reached.published,
+            published + 1,
+            "attested, granted and served"
+        );
+        settle(&mut self.front, self.now);
+        let live = reached.live;
+        let collect = DiscoveryRequest::Collect {
+            session,
+            capacity: u32::try_from(DISCOVERY_MAX_REPLY).expect("fits"),
+        };
+        for _ in 0..64 {
+            self.serve(&collect, server, false, reached);
+            if reached.live > live {
+                return;
+            }
+            self.now = self.front.wake_at().expect("probing wakes").max(self.now);
+            wake(&mut self.front, self.now);
+            settle(&mut self.front, self.now);
+        }
+        panic!("the service published was never told live");
+    }
+
     /// A computer from the announcers' pool says Hello on a drawn link.
-    fn announce_computer(&mut self, rng: &mut Prng, now: u64) {
+    fn announce_computer(&mut self, rng: &mut Prng, now: u64, on: Option<&[u8]>) {
         let last = 2 * (rng.next_u8() % 4);
         let payload = hello(rng, peer(last));
-        let datagram = wsd_delivery(rng, &self.world, last, &payload);
+        let mut datagram = wsd_delivery(rng, &self.world, last, &payload);
+        if let Some(name) = on {
+            datagram.interface = named(name);
+            self.world
+                .0
+                .borrow_mut()
+                .heard
+                .push((datagram.interface, datagram.source.addr));
+        }
         self.front
             .on_delivery(now, &SocketDelivery::Datagram(datagram));
     }
@@ -1712,6 +2321,10 @@ impl Crowd {
                 reached.started += 1;
                 self.started.push((who, *session, id));
             }
+            (DiscoveryRequest::Publish { session, .. }, Some(id)) => {
+                reached.published += 1;
+                self.started.push((who, *session, id));
+            }
             (DiscoveryRequest::Close { session }, _) => {
                 self.opened.retain(|&held| held != (who, *session));
                 self.started
@@ -1738,7 +2351,28 @@ impl Crowd {
         settle(&mut self.front, self.now);
         self.front.sync_room_watches(&mut |_| true, &mut |_| {});
         self.front.assert_idle();
+        assert!(
+            self.world.0.borrow().watches.is_empty(),
+            "no watch outlives its publication"
+        );
         reached.blocked += self.world.0.borrow().blocked;
+
+        self.front.retire(self.now);
+        settle(&mut self.front, self.now);
+        for _ in 0..64 {
+            if self.front.retired(self.now) {
+                break;
+            }
+            self.now = self
+                .front
+                .wake_at()
+                .expect("a retirement wakes")
+                .max(self.now);
+            wake(&mut self.front, self.now);
+            settle(&mut self.front, self.now);
+        }
+        assert!(self.front.retired(self.now), "a retirement ends");
+        check_announcements(&self.written.borrow());
     }
 }
 
@@ -1747,6 +2381,7 @@ fn exercise_clients(rng: &mut Prng, noise: &[u8], reached: &mut Reached) {
     let hosts = POOL_HOSTS.map(|host| Name::encode(host).expect("fixed names encode"));
     let mut crowd = Crowd::new(rng);
     crowd.name_a_computer(rng, reached);
+    crowd.publish_a_service(reached);
     for _ in 0..96 {
         crowd.world.0.borrow_mut().ring = match rng.below(8) {
             0 | 1 => Some(Errno::WouldBlock),
@@ -1781,14 +2416,16 @@ fn exercise_clients(rng: &mut Prng, noise: &[u8], reached: &mut Reached) {
     crowd.assert_left_idle(reached);
 }
 
-/// One sweep names a computer whatever it draws: the naming path is reached
-/// by construction, where the random steps alone rarely completed it.
+/// One sweep names a computer and has a service told live whatever it
+/// draws: each path is reached by construction, where the random steps alone
+/// rarely completed it.
 #[test]
-fn every_client_sweep_names_a_computer() {
+fn every_client_sweep_names_a_computer_and_publishes_a_service() {
     for seed in [1, 40, 57, 10_194_581_964_832_627_012] {
         let mut reached = Reached::default();
         exercise_clients(&mut Prng::new(seed), &[0xA5; 32], &mut reached);
         assert!(reached.computers > 0, "seed {seed} named no computer");
+        assert!(reached.live > 0, "seed {seed} had no service told live");
     }
 }
 
@@ -1822,11 +2459,20 @@ fn hostile_frames_and_decoders_never_break_the_front() {
         computers,
         blocked,
         deaths,
+        published,
+        live,
     } = reached;
     assert!(
-        opened > 0 && started > 0 && answers > 0 && computers > 0 && blocked > 0 && deaths > 0,
+        opened > 0
+            && started > 0
+            && answers > 0
+            && computers > 0
+            && blocked > 0
+            && deaths > 0
+            && published > 0
+            && live > 0,
         "the client sweep reached too little: {opened} opened, {started} started, \
          {answers} answers, {computers} computers named, {blocked} doorbells blocked, \
-         {deaths} decoder exits"
+         {deaths} decoder exits, {published} published, {live} told live"
     );
 }

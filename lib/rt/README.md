@@ -449,12 +449,15 @@ out over it, so neither hand-rolls the ticket bookkeeping.
 ## Announcing a change count (`changenotice` module)
 
 `ChangeNotice` is a counted notice topic's publishing side — `AudioDevices` for
-the audio service, `Network` for the stack. The kernel keeps a topic's value
-past its publisher and wakes nobody for a re-statement of it, so
+the audio service, `Network` for the stack, `Configuration` for the settings
+service, `DisplayOutput` for the display service. The kernel keeps a topic's
+value past its publisher and wakes nobody for a re-statement of it, so
 `ChangeNotice::resume` answers the count to go on from: one past the value on
 the board. A restarted service therefore never announces its last instance's
 count, and its first announcement always reaches the subscribers.
-`ChangeNotice::announce` publishes each count once.
+`ChangeNotice::announce` publishes each count once, for a service whose own
+state counts its changes; `ChangeNotice::announce_next` announces the count
+after the last, for one whose count exists only for its notice.
 
 ## Targets
 

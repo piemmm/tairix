@@ -36,11 +36,10 @@ A running service follows the store on the settings service's
 reads it through `tairix_procinfo::ConfigFollower`: the documented defaults
 while the store is not served and nothing has been read, and the last word
 through a store that goes away or a reading that fails, so the service never
-acts on a guess. The clock service
-reads the document itself, the first layer held through
-`SystemConfigFile::read_effective`, under its own filesystem authority; the
-cooling and network-share services, which hold none, read it through the
-ungated `SYSTEM_CONFIG` query. None polls it.
+acts on a guess. The clock, cooling and network-share services read it
+from the kernel itself (`system_config_read`), so no service stands between
+the store and the setting each acts on, and none needs filesystem access for
+it. None polls it.
 
 Every account reads the document. Changing it is the settings service's
 alone, which admits only a caller holding `CAP_SETTINGS_WRITE` — an
@@ -52,6 +51,7 @@ it stands, so the first change keeps every setting the image shipped.
 | Key               | Values               | Consumer                                                        |
 |-------------------|----------------------|-----------------------------------------------------------------|
 | `os.loginType`    | `text` \| `graphical` | `login`: the boot-default session type (`graphical`, the default, starts the desktop directly, degrading to the text prompt on a machine that cannot run one; `text` keeps the prompt) |
+| `os.hostname`     | a host name (RFC 1123), `tairix` by default | the kernel's system identity: what `discoveryd` announces this computer as by its first label and `smbd` answers to, both following a change at once |
 | `cache.all`       | `on` \| `off`         | the kernel cache-admission control: the master caching switch / ceiling |
 | `cache.filesystem`| `auto` \| `off`       | the kernel filesystem cache (`kernel/core::fs::CachedFs`) |
 | `cache.block`     | `auto` \| `off`       | the kernel whole-disk block cache (`kernel/tairix-kernel::block_cache`) |

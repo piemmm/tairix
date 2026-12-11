@@ -1516,6 +1516,7 @@ dependencies = [
  "tairix-procinfo",
  "tairix-rt",
  "tairix-settingsd",
+ "tairix-shareconfig",
  "tairix-sysconfig",
  "tairix-util",
 ]
@@ -1740,6 +1741,7 @@ dependencies = [
  "tairix-controls",
  "tairix-cursor",
  "tairix-display",
+ "tairix-enrolment",
  "tairix-font",
  "tairix-fscopy",
  "tairix-fsmeta",
@@ -1762,6 +1764,7 @@ dependencies = [
  "tairix-reclaim",
  "tairix-rt",
  "tairix-sandbox",
+ "tairix-shareconfig",
  "tairix-soundtheme",
  "tairix-svg",
  "tairix-sysconfig",
@@ -1880,6 +1883,7 @@ dependencies = [
  "tairix-inline",
  "tairix-log",
  "tairix-net",
+ "tairix-procinfo",
  "tairix-rng",
  "tairix-rt",
  "tairix-sandbox",
@@ -4033,6 +4037,7 @@ dependencies = [
  "tairix-appstore",
  "tairix-buildcfg",
  "tairix-caps",
+ "tairix-crypto",
  "tairix-curses",
  "tairix-fsmeta",
  "tairix-log",
@@ -4063,11 +4068,13 @@ dependencies = [
  "tairix-abi",
  "tairix-buildcfg",
  "tairix-curses",
+ "tairix-digits",
  "tairix-fsmeta",
  "tairix-fuzzseed",
  "tairix-glob",
  "tairix-help",
  "tairix-path",
+ "tairix-procinfo",
  "tairix-rt",
  "tairix-termcap",
  "tairix-util",
@@ -4668,6 +4675,7 @@ dependencies = [
  "tairix-reclaim",
  "tairix-resref",
  "tairix-rt",
+ "tairix-shareconfig",
  "tairix-sysconfig",
  "tairix-util",
 ]
@@ -5491,12 +5499,14 @@ dependencies = [
  "tairix-geometry",
  "tairix-icon",
  "tairix-input",
+ "tairix-log",
  "tairix-netconfig",
  "tairix-path",
  "tairix-procinfo",
  "tairix-raster",
  "tairix-reclaim",
  "tairix-rt",
+ "tairix-shareconfig",
  "tairix-soundtheme",
  "tairix-sysconfig",
  "tairix-theme",
@@ -5504,6 +5514,7 @@ dependencies = [
  "tairix-useradmin",
  "tairix-users",
  "tairix-util",
+ "tairix-visible",
  "tairix-vt",
  "tairix-wallpaper",
  "tairix-window",
@@ -5519,6 +5530,7 @@ dependencies = [
  "tairix-log",
  "tairix-netconfig",
  "tairix-rt",
+ "tairix-shareconfig",
  "tairix-sysconfig",
  "tairix-util",
 ]
@@ -5544,6 +5556,17 @@ dependencies = [
  "tairix-parallel",
  "tairix-raster",
  "tairix-spirv",
+ "tairix-util",
+]
+
+[[package]]
+name = "tairix-shareconfig"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-digits",
+ "tairix-fuzzseed",
+ "tairix-unicode",
  "tairix-util",
 ]
 
@@ -5578,7 +5601,33 @@ dependencies = [
  "tairix-hash",
  "tairix-inline",
  "tairix-smb",
+ "tairix-unicode",
  "tairix-util",
+ "zeroize",
+]
+
+[[package]]
+name = "tairix-smbd"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-buildcfg",
+ "tairix-caps",
+ "tairix-collections",
+ "tairix-crypto",
+ "tairix-discovery",
+ "tairix-fuzzseed",
+ "tairix-hash",
+ "tairix-inline",
+ "tairix-log",
+ "tairix-procinfo",
+ "tairix-rng",
+ "tairix-rt",
+ "tairix-sandbox",
+ "tairix-shareconfig",
+ "tairix-smb",
+ "tairix-unicode",
+ "tairix-users",
  "zeroize",
 ]
 
@@ -8686,6 +8735,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tairix-test-smbd-qemu-aarch64"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-boot-chassis",
+ "tairix-itest-harness",
+ "tairix-itest-witness",
+]
+
+[[package]]
 name = "tairix-test-smp-vertical"
 version = "0.0.0"
 dependencies = [
@@ -9847,6 +9905,7 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-buildcfg",
+ "tairix-fuzzseed",
  "tairix-log",
  "tairix-net",
  "tairix-procinfo",
@@ -10008,6 +10067,7 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-users",
+ "tairix-util",
 ]
 
 [[package]]
@@ -10557,6 +10617,7 @@ dependencies = [
  "tairix-settings",
  "tairix-shaders",
  "tairix-signkeys",
+ "tairix-smbd",
  "tairix-softfloat",
  "tairix-sound",
  "tairix-soundd",

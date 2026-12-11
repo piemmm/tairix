@@ -73,16 +73,35 @@ controllo — montare e smontare spettano al gestore di file e al comando
 `mount` — e un volume il cui formato non ha una capacità fissa lo dice
 anziché mostrare una barra. `df` riporta le stesse cifre in una shell.
 
-**Sharing** elenca le condivisioni di rete collegate che puoi vedere,
+**Sharing** ha tre pannelli. *Sharing* elenca i servizi che questo computer
+offre ad altri computer, ciascuno con una casella che lo attiva o lo disattiva
+in modo permanente e una parola che ne indica lo stato; attivarne o disattivarne
+uno chiede un account autorizzato a farlo. *Options…* accanto a un servizio apre
+il relativo pannello.
+
+*File Sharing* elenca le cartelle che questo computer condivide. Per ciascuna
+scegli fin dove possono arrivare ogni account e gruppo, e tutti gli altri —
+*Read & Write*, *Read Only* o *No Access* — e nessuno va oltre ciò che
+consentono i permessi della cartella stessa. *Add folder…* condivide un'altra
+cartella all'interno di /Users o /Storage, e *Remove share* smette di
+condividerne una. *SMB SIGN-IN* imposta quali account possono accedere a queste
+condivisioni da un altro computer: *Show Accounts…* li legge, e un account che
+abiliti potrà accedervi dopo il suo prossimo accesso a questo computer, o subito
+se ne digiti la password. L'accesso si può abilitare solo per un account attivo
+su un disco di sistema cifrato. Le modifiche attendono *Apply*, che chiede un
+account autorizzato a farle e ogni volta cambia o le condivisioni o l'accesso di
+un solo account. Il pannello mostra l'indirizzo a cui gli altri computer
+raggiungono questo.
+
+*Network Shares* elenca le condivisioni di rete collegate che puoi vedere,
 nell'ordine in cui le cercheresti — il nome di ciascuna, il computer su cui si
-trova, dove viene mostrata, se è di sola lettura o
-*shared by an administrator*, e se il suo server è *connected*, *reconnecting*,
-*unreachable* o *degraded* — e imposta la versione più vecchia di SMB con cui
-si può raggiungere una condivisione; la modifica attende *Apply*, che chiede
-un account autorizzato a farla. Ogni connessione è cifrata, qualunque versione
-sia scelta. Collega una condivisione con `mount` e
-scollegala con `unmount`; questo computer non offre ancora nulla ad altre
-macchine.
+trova, dove viene mostrata, se è di sola lettura o *shared by an administrator*,
+e se il suo server è *connected*, *reconnecting*, *unreachable* o *degraded*,
+oppure la condivisione è *unavailable (lost)* e deve essere ricollegata — e
+imposta la versione più vecchia di SMB con cui si può raggiungere una
+condivisione; la modifica attende *Apply*, che chiede un account autorizzato a
+farla. Ogni connessione è cifrata, qualunque versione sia scelta. Collega una
+condivisione con `mount` e scollegala con `unmount`.
 
 **Files** imposta il modo in cui funziona il gestore di file: dove si apre una
 nuova finestra e come mostra e ordina ciò che elenca, se mostra la colonna dei

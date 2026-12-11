@@ -29,7 +29,7 @@ use tairix_abi::driver::block::{Block, BlockGeometry};
 use tairix_abi::driver::filesystem::{MountFlags, VolumeTitle};
 use tairix_abi::fsserve::{ServeOffer, SERVED_IDLE_NS};
 use tairix_abi::imageattach::{ImageAccess, ImageAttach, ImageAttachReply, ImageRefusal};
-use tairix_abi::netattach::AttachReply;
+use tairix_abi::netattach::{AttachReply, Presentation};
 use tairix_abi::sysinfo::{MountAvailability, VolumeClass};
 use tairix_abi::volume::{
     ArchiveName, DetachMode, FormatName, ViewBindRequest, VolumeFsType, VOLUME_NAME_MAX,
@@ -50,6 +50,7 @@ use tairix_kernel_core::fs::{
     Access, Acting, AnswerSink, At, Authority, FinalLink, ImageDirectory, ImageSource, Judged,
     NodeHandle, Principal, RegisterError, ServeChannel, Start, Titling, VolumeNames, VolumeNodes,
 };
+use tairix_kernel_core::lease::{self, Counted};
 use tairix_kernel_core::session_reaper::{self, SessionObserver};
 use tairix_kernel_core::waitq::{
     nearest_timed_deadline, park_calling_task, volume_attach_wake, wait_arch, WaitQueueArch,
@@ -65,8 +66,8 @@ use tairix_sync::SpinLock;
 use super::{
     audit_retitled, mount_flags, probed_title, publish_and_register, reattach, record,
     record_retired, records_owners, refusal_level, refuse_retitle, show_named, storage_path,
-    take_down, volume_node, write_held_title, GivenUp, Naming, RuntimeVolumeService, Wiring,
-    Writes, NAME_IN_USE,
+    take_down, volume_node, write_held_title, GivenUp, Naming, Refused, RuntimeVolumeService,
+    Wiring, Writes,
 };
 use crate::hwtree_node_ids::IMAGE_VOLUMES_NODE_ID;
 use crate::served_volume::{Granted, ServedVolume};
@@ -143,6 +144,9 @@ pub(crate) struct ImageBlock {
     shape: Shape,
     /// The name an archive was attached by.
     archive_name: Option<ArchiveName>,
+    /// The attachment's count on the file, as the reader or writer it is,
+    /// which every lease's conditions see for as long as it is attached.
+    _counted: Option<Counted>,
 }
 
 /// What an image file is read as.
@@ -177,6 +181,7 @@ impl ImageBlock {
             form: BlkForm::Unspecified,
             shape: Shape::Disk,
             archive_name: None,
+            _counted: None,
         };
         let stat = FS_SERVICE.stat_node(&block.file, &block.acting())?;
         block.len = stat.size;
@@ -843,27 +848,27 @@ impl ImageVolumes {
     ///
     /// # Errors
     ///
-    /// The cause and refusal to record.
-    fn enter(&self, volume: ImageVolume) -> Result<(), (&'static str, Errno)> {
+    /// The refusal to record.
+    fn enter(&self, volume: ImageVolume) -> Result<(), Refused> {
         let mut registry = self.registry.lock();
         let volumes = &mut registry.volumes;
         let asked = volume.asked.as_deref();
         let refusal = if volume.stranded() {
-            ("backing_gone", Errno::NotAttached)
+            Refused::Because("backing_gone", Errno::NotAttached)
         } else if volumes.iter().any(|v| v.id == volume.id) {
-            ("identity_attached", Errno::Busy)
+            Refused::Because("identity_attached", Errno::Busy)
         } else if volumes.iter().filter(|v| v.owner == volume.owner).count()
             >= IMAGE_VOLUMES_PER_PRINCIPAL
         {
-            ("too_many_images", Errno::LimitExceeded)
+            Refused::Because("too_many_images", Errno::LimitExceeded)
         } else if asked.is_some_and(|asked| {
             volumes
                 .iter()
                 .any(|v| v.name() == Some(asked) || v.asked.as_deref() == Some(asked))
         }) {
-            NAME_IN_USE
+            Refused::NameInUse
         } else if volumes.try_reserve(1).is_err() {
-            ("registry_full", Errno::OutOfMemory)
+            Refused::Because("registry_full", Errno::OutOfMemory)
         } else {
             let at = volumes.partition_point(|v| v.served.id() < volume.served.id());
             volumes.insert(at, volume);
@@ -1247,10 +1252,11 @@ impl RuntimeVolumeService {
         let (id, task, fstype) = (entry.id, entry.task, entry.fstype);
         let served = Arc::clone(&entry.served);
         let volume = served.id();
-        if let Err((cause, errno)) = self.images.enter(entry) {
+        if let Err(unentered) = self.images.enter(entry) {
             self.retire_served(Some(&served), None);
+            let (cause, errno) = unentered.parts();
             refused(cause, errno);
-            if (cause, errno) == NAME_IN_USE {
+            if unentered == Refused::NameInUse {
                 return answer(&ImageAttachReply::NameRefused(errno));
             }
             return Err(errno);
@@ -1260,24 +1266,8 @@ impl RuntimeVolumeService {
             volume,
             end: BuildEnd::Abandoned,
         };
-        // An unprivileged principal asks for it, so it may not spend the ids
-        // devices need.
-        let node = volume_node(IMAGE_VOLUMES_NODE_ID, fstype, volume)
-            .and_then(|node| {
-                wiring
-                    .tree
-                    .publish_requested_child(IMAGE_VOLUMES_NODE_ID, node)
-            })
+        self.publish_awaiting(wiring, (volume, fstype), (label, attach.presentation))
             .map_err(|errno| refused("volume_node_unpublished", errno))?;
-        self.record_node(volume, node);
-        record(
-            audit,
-            Level::Info,
-            IMAGE_VOLUME_AWAITING,
-            "image-volume: published; awaiting its filesystem driver",
-            label,
-            presentation_word(attach.presentation),
-        );
         match self.await_driver(volume, task, &served.activity()) {
             Waited::Mounted => {}
             Waited::Refused(Refusal::Driver(why)) => {
@@ -1320,6 +1310,57 @@ impl RuntimeVolumeService {
                 Err(errno)
             }
         }
+    }
+
+    /// Refuse a name `asked` that another volume already goes by.
+    fn name_free(&self, asked: Option<&str>) -> Result<(), Unprepared> {
+        let Some(name) = asked else {
+            return Ok(());
+        };
+        let vfs = LATE_FILESYSTEM
+            .vfs()
+            .map_err(|errno| Unprepared::Failed("no_mount_table", errno))?;
+        if self.name_in_use(vfs, name, None) {
+            let (cause, errno) = Refused::NameInUse.parts();
+            return Err(Unprepared::Name(cause, errno));
+        }
+        Ok(())
+    }
+
+    /// Count the attachment's reads, and its writes where `writes`, on
+    /// `file`, as the kernel's: the attachment outlives its attacher's
+    /// descriptor, and a lease taken on the file must see it. The leases it
+    /// leaves no room for are broken first.
+    fn count_attached(
+        &self,
+        file: &NodeHandle,
+        writes: bool,
+    ) -> Result<Option<Counted>, Unprepared> {
+        let audit = self
+            .wiring()
+            .map_err(|errno| Unprepared::Failed("no_audit", errno))?
+            .audit;
+        let access = lease::Access {
+            read: true,
+            write: writes,
+        };
+        let counted = lease::opened(
+            &file.node,
+            filelock::mint_owner(),
+            ProcessId::KERNEL,
+            access,
+        )
+        .map_err(|errno| Unprepared::Failed("file_uncounted", errno))?;
+        lease::await_room(
+            file.node.volume(),
+            file.node.pinned(),
+            ProcessId::KERNEL,
+            lease::Need::of_open(access),
+            false,
+            audit,
+        )
+        .map_err(|errno| Unprepared::Failed("lease_unbroken", errno))?;
+        Ok(counted)
     }
 
     /// The work files of a writable archive held under `place`, which its
@@ -1390,14 +1431,7 @@ impl RuntimeVolumeService {
         )?;
         // An archive is never written in place.
         block.writable = writable && !archive;
-        if let Some(name) = attach.name {
-            let vfs = LATE_FILESYSTEM
-                .vfs()
-                .map_err(|errno| Unprepared::Failed("no_mount_table", errno))?;
-            if self.name_in_use(vfs, name, None) {
-                return Err(Unprepared::Name(NAME_IN_USE.0, NAME_IN_USE.1));
-            }
-        }
+        self.name_free(attach.name)?;
         let (shown_from, asked) = owned_names(file_name, attach.name)?;
         let mut sessions = Vec::new();
         sessions
@@ -1412,6 +1446,10 @@ impl RuntimeVolumeService {
         };
         let hold = FileHold::take(&block.file, writable, source.task)
             .map_err(|errno| Unprepared::Failed("file_locked", errno))?;
+        let mut block = ImageBlock {
+            _counted: self.count_attached(&block.file, block.writable)?,
+            ..block
+        };
         let hold = Arc::try_new(SleepLock::new(hold))
             .map_err(|_| Unprepared::Failed("lock_unrecorded", Errno::OutOfMemory))?;
         if let (true, Some(place)) = (writable, place.as_ref()) {
@@ -1495,6 +1533,33 @@ impl RuntimeVolumeService {
         let shown =
             storage_path(name).is_ok_and(|path| vfs.mounts().resolve(&path).path() == &path);
         shown || self.device_name_reserved(name) || self.images.reserves(name, except)
+    }
+
+    /// Publish the node `volume`'s filesystem driver binds to, recording
+    /// that the volume `label` names awaits one.
+    fn publish_awaiting(
+        &self,
+        wiring: &Wiring,
+        (volume, fstype): (u64, VolumeFsType),
+        (label, presentation): (&str, Presentation),
+    ) -> Result<(), Errno> {
+        // An unprivileged principal asks for it, so it may not spend the ids
+        // devices need.
+        let node = volume_node(IMAGE_VOLUMES_NODE_ID, fstype, volume).and_then(|node| {
+            wiring
+                .tree
+                .publish_requested_child(IMAGE_VOLUMES_NODE_ID, node)
+        })?;
+        self.record_node(volume, node);
+        record(
+            wiring.audit,
+            Level::Info,
+            IMAGE_VOLUME_AWAITING,
+            "image-volume: published; awaiting its filesystem driver",
+            label,
+            presentation_word(presentation),
+        );
+        Ok(())
     }
 
     /// Record the node image volume `volume` was published as; withdraw it
@@ -1714,7 +1779,8 @@ impl RuntimeVolumeService {
             .unwrap_or(&target.source);
         let name = match mounted {
             Ok(name) => name,
-            Err((cause, errno)) => {
+            Err(unshown) => {
+                let (cause, errno) = unshown.parts();
                 record(
                     audit,
                     Level::Warn,
@@ -1723,7 +1789,7 @@ impl RuntimeVolumeService {
                     label,
                     cause,
                 );
-                let refusal = if (cause, errno) == NAME_IN_USE && target.asked.is_some() {
+                let refusal = if unshown == Refused::NameInUse && target.asked.is_some() {
                     Refusal::Name(errno)
                 } else {
                     Refusal::Kernel(errno)
@@ -1907,17 +1973,17 @@ impl RuntimeVolumeService {
         offer: &ServeOffer,
         channel: ServeChannel,
         wiring: &Wiring,
-    ) -> Result<ArrayString<VOLUME_NAME_MAX>, (&'static str, Errno)> {
+    ) -> Result<ArrayString<VOLUME_NAME_MAX>, Refused> {
         // The kernel named the format from its own probe; a driver names only
         // the generation it is.
         if offer.format.family() != Some(target.fstype) {
-            return Err(("format_mismatch", Errno::BadMagic));
+            return Err(Refused::Because("format_mismatch", Errno::BadMagic));
         }
         let read_only = target.served.read_only() || offer.write_refusal.is_some();
         // The attach's own contract; a driver serving it again keeps it
         // mounted, read-only or not.
         if !target.access.accepts(read_only) && target.mounted_as.is_none() {
-            return Err(("write_protected", Errno::ReadOnly));
+            return Err(Refused::Because("write_protected", Errno::ReadOnly));
         }
         let vfs = LATE_FILESYSTEM
             .vfs()
@@ -2000,15 +2066,15 @@ impl RuntimeVolumeService {
     ///
     /// # Errors
     ///
-    /// `("name_in_use", AlreadyExists)` once no name it may take is free; the
-    /// mount table's other refusals.
+    /// [`Refused::NameInUse`] once no name it may take is free; the mount
+    /// table's other refusals.
     fn mount_named(
         &self,
         vfs: &Vfs,
         target: &ServeTarget,
         attachment: impl Fn() -> Attachment,
         template: &tairix_kernel_core::Metadata,
-    ) -> Result<ArrayString<VOLUME_NAME_MAX>, (&'static str, Errno)> {
+    ) -> Result<ArrayString<VOLUME_NAME_MAX>, Refused> {
         let volume = target.served.id();
         let naming = Naming {
             asked: target.asked.as_deref(),

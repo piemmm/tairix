@@ -97,7 +97,8 @@ Das Konto ist das von `-o user=` genannte, sonst das einer Datei `-o
 credentials=`, sonst Ihr eigenes, und das Passwort wird am Terminal
 abgefragt, ohne dass beim Tippen etwas angezeigt wird, außer die
 Anmeldedatei enthält das Passwort für dieses Konto: ein Passwort wird nie
-auf der Befehlszeile angegeben und nur von einem Terminal gelesen. Eine Freigabe wird
+auf der Befehlszeile angegeben, und ein eingetipptes wird nur von einem
+Terminal gelesen. Eine Freigabe wird
 nur für Sie eingehängt, welche Eigentümer der Server auch verzeichnet:
 ihre Ordner sind `rwx------` und ihre Dateien `rw-------`, sodass niemand
 sonst sie über Ihre Anmeldung erreicht. Mit der Einhängebefugnis

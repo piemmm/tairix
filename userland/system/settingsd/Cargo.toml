@@ -37,6 +37,8 @@ tairix-util = { path = "../../../lib/util", version = "=0.0.0" }
 tairix-sysconfig = { path = "../../../lib/sysconfig", version = "=0.0.0" }
 # The network configuration's engine.
 tairix-netconfig = { path = "../../../lib/netconfig", version = "=0.0.0" }
+# The shares document's engine.
+tairix-shareconfig = { path = "../../../lib/shareconfig", version = "=0.0.0" }
 # The audit records every read and change is written through.
 tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
 

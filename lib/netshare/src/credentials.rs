@@ -22,10 +22,12 @@ use alloc::format;
 use alloc::string::String;
 use core::fmt;
 
+use tairix_abi::account::MAX_PASSWORD_LEN;
 use tairix_abi::fs::{FileKind, FileStat};
 use tairix_abi::netshare_ipc::{is_account_name, Credentials};
 use tairix_abi::secret::Secret;
 use tairix_abi::Errno;
+use tairix_util::getopt::Refusal;
 use tairix_util::quote::quote_if_needed;
 use tairix_util::secret::{SecretRefusal, WipedBuf};
 
@@ -85,9 +87,12 @@ pub enum CredentialsError {
     Line(usize),
     /// This line's username holds a password, `user%password`.
     PasswordInName(usize),
-    /// This line's password ends in spaces or tabs, which may or may not be
-    /// part of it.
+    /// This line's password begins or ends in spaces or tabs, beyond the one
+    /// that may follow `=`, which may or may not be part of it.
     PasswordSpaced(usize),
+    /// This line's password is longer than
+    /// [`MAX_PASSWORD_LEN`].
+    PasswordTooLong(usize),
 }
 
 impl fmt::Display for CredentialsError {
@@ -109,7 +114,11 @@ impl fmt::Display for CredentialsError {
             ),
             Self::PasswordSpaced(line) => write!(
                 f,
-                "line {line}'s password ends in spaces or tabs; whether they are part of it cannot be told"
+                "line {line}'s password begins or ends in spaces or tabs; whether they are part of it cannot be told"
+            ),
+            Self::PasswordTooLong(line) => write!(
+                f,
+                "line {line}'s password is longer than {MAX_PASSWORD_LEN} bytes"
             ),
         }
     }
@@ -153,12 +162,16 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<FileCredentials<'_>, CredentialsErro
         let refused = CredentialsError::Line(index + 1);
         let (key, value) = line.split_once('=').ok_or(refused)?;
         let key = trimmed(key);
-        // A password is taken as written: only the space after `=` is not
-        // part of it, and space after it is refused rather than guessed at.
+        // A password is taken as written: one space or tab after `=` is the
+        // separator, and any more space around it is refused rather than
+        // guessed at.
         let value = if key.eq_ignore_ascii_case("password") {
-            let value = value.trim_start_matches([' ', '\t']);
-            if value.ends_with([' ', '\t']) {
+            let value = value.strip_prefix([' ', '\t']).unwrap_or(value);
+            if value.starts_with([' ', '\t']) || value.ends_with([' ', '\t']) {
                 return Err(CredentialsError::PasswordSpaced(index + 1));
+            }
+            if value.len() > MAX_PASSWORD_LEN {
+                return Err(CredentialsError::PasswordTooLong(index + 1));
             }
             value
         } else {
@@ -188,6 +201,17 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<FileCredentials<'_>, CredentialsErro
 #[must_use]
 pub fn holds_password(account: &str) -> bool {
     account.contains('%')
+}
+
+/// Whether `refusal` would echo an argument holding a password — an unknown
+/// or ambiguous long option written `--key=user%password` — which a command
+/// refuses as a password given instead, so the refusal never prints it.
+#[must_use]
+pub fn echoes_password(refusal: &Refusal) -> bool {
+    match refusal {
+        Refusal::UnknownLong(given) | Refusal::Ambiguous { given, .. } => holds_password(given),
+        _ => false,
+    }
 }
 
 /// `account` as Windows writes one, `DOMAIN\user` or `DOMAIN/user`: the
@@ -250,15 +274,14 @@ pub(crate) fn filed_password<'a>(
     filed: &FileCredentials<'a>,
     (user, domain): (&str, &str),
 ) -> Option<Secret<'a>> {
-    let theirs = filed.user.is_none_or(|named| {
-        let (prefix, name) = split_account(named);
-        name.eq_ignore_ascii_case(user)
-            && (domain.is_empty()
-                || prefix
-                    .or(filed.domain)
-                    .is_none_or(|stated| stated.eq_ignore_ascii_case(domain)))
+    let (named, stated) = filed.user.map_or((None, filed.domain), |account| {
+        let (prefix, name) = split_account(account);
+        (Some(name), prefix.or(filed.domain))
     });
-    filed.password.filter(|_| theirs)
+    let same_user = named.is_none_or(|name| name.eq_ignore_ascii_case(user));
+    let same_domain =
+        domain.is_empty() || stated.is_none_or(|stated| stated.eq_ignore_ascii_case(domain));
+    filed.password.filter(|_| same_user && same_domain)
 }
 
 /// What a sign-in asks of the program making it.

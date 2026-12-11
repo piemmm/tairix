@@ -119,7 +119,7 @@ mod program {
         // account directory, resolved once up front (the account database
         // changes far more rarely than the process list); an empty
         // directory degrades the column to numeric uids.
-        model.set_user_names(user_names(&transport));
+        model.set_user_names(user_names(&transport, None));
         let result = run(&mut model, &transport, &mut screen);
         let left = screen.leave_full_screen();
 

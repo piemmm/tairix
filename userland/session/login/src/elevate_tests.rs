@@ -9,7 +9,7 @@ use super::{
     AuthoriserPage, Authority, Caller, Captured, ElevateDirectory, ElevateLauncher,
     ProgramRequests, Wired,
 };
-use crate::budget::{AttemptBudget, FREE_ATTEMPTS};
+use crate::budget::AttemptBudget;
 use crate::events;
 use crate::session::{AuthenticatedUser, Authenticator, Credentials, Gid, Uid};
 use alloc::string::ToString;
@@ -27,6 +27,7 @@ use tairix_abi::time::Duration64;
 use tairix_abi::{AppIdentity, CapabilityId, Errno, ProcId, PublisherId, LOAD_UNVERIFIED};
 use tairix_caps::CapabilitySet;
 use tairix_log::{Event, EventId, Sink};
+use tairix_users::FREE_ATTEMPTS;
 
 /// One decided request, kept as the frame the supervisor would post.
 ///
@@ -943,6 +944,55 @@ fn a_read_failure_surfaces_verbatim_and_reports_nothing_partial() {
         drain_bounded(&mut out, |_| Err(Errno::BrokenPipe)),
         Err(Errno::BrokenPipe)
     );
+}
+
+fn encoded_verify_account(username: &str, password: &str) -> ([u8; ELEVATE_MAX_REQUEST], usize) {
+    let mut buf = [0u8; ELEVATE_MAX_REQUEST];
+    let len = ElevateRequest::VerifyAccount {
+        username,
+        password: Secret::new(password),
+    }
+    .encode(&mut buf)
+    .expect("encodes");
+    (buf, len)
+}
+
+#[test]
+fn verifying_a_named_account_runs_nothing_and_is_metered_as_a_run_is() {
+    let launcher = MockLauncher::new(Ok(0));
+    let sink = CountSink::default();
+    let bench = Bench::new(&FixedAuth, &launcher, &sink);
+    // Any caller may ask about any account: the gate is the password.
+    let (right, right_len) = encoded_verify_account("root", "correct");
+    let reply = bench.decide(&right[..right_len], shell(OWN_CONSOLE, Some(1000)));
+    assert_eq!(reply, ElevateReply::Verified);
+    assert_eq!(sink.count(events::ACCOUNT_VERIFIED), 1);
+    assert_eq!(sink.field("uid").as_deref(), Some("0"));
+
+    let (wrong, wrong_len) = encoded_verify_account("root", "wrong");
+    for _ in 0..=FREE_ATTEMPTS {
+        let reply = bench.decide(&wrong[..wrong_len], shell(OWN_CONSOLE, Some(1000)));
+        assert_eq!(reply, ElevateReply::Refused(Errno::PermissionDenied));
+    }
+    // The guesses earned the account a cooldown every named form meets.
+    let (run, run_len) = encoded_run("root", "correct", "/System/Commands/users.app/Run");
+    for bytes in [&right[..right_len], &run[..run_len]] {
+        let reply = bench.decide(bytes, shell(OWN_CONSOLE, Some(1000)));
+        assert!(
+            matches!(reply.reply(), ElevateReply::Cooling { .. }),
+            "{reply:?}"
+        );
+    }
+    assert_eq!(
+        sink.count(events::ACCOUNT_VERIFY_REFUSED),
+        FREE_ATTEMPTS as usize + 2
+    );
+    assert!(launcher.runs.borrow().is_empty(), "nothing ran");
+    assert!(!sink
+        .fields
+        .borrow()
+        .iter()
+        .any(|(_, value)| value.contains("correct") || value.contains("wrong")));
 }
 
 #[test]

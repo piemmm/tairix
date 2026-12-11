@@ -72,8 +72,8 @@ pub const AUDIO_CHANNEL_VERSION_V1: u16 = 1;
 /// the kernel admits for that driver alone, so no two drivers ever reach for
 /// one id.
 ///
-/// The block is reserved ([`crate::ipc::is_reserved_endpoint`]), so binding
-/// one also requires
+/// The block is reserved ([`crate::ipc::reserved_owner`]), so only a process
+/// of the system account binds one, holding
 /// [`CapabilityId::IPC_BIND_PRIVILEGED`](crate::CapabilityId::IPC_BIND_PRIVILEGED).
 /// The driver binds it **restricted sender** on the audio-device capability
 /// the mixer alone holds (`plans/SOUND.md`), so the kernel refuses at dispatch

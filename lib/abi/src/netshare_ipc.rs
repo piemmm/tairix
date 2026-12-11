@@ -68,8 +68,8 @@ use core::net::{IpAddr, Ipv6Addr};
 use crate::account::MAX_PASSWORD_LEN;
 use crate::le::{decode_bool, Reader, Writer};
 use crate::net_ipc::{
-    address_parts, if_name_field, if_name_str, ip_from_parts, is_unicast, validate_if_name,
-    NetAddrFamily, IF_NAME_LEN,
+    address_parts, if_name_field, if_name_str, ip_from_parts, is_unicast, names_a_link,
+    validate_if_name, NetAddrFamily, IF_NAME_LEN,
 };
 use crate::netattach::OfferId;
 use crate::secret::Secret;
@@ -78,9 +78,10 @@ use crate::Errno;
 /// Reserved well-known call-endpoint id of the network-share service
 /// (`"NSH1"` little-endian).
 ///
-/// Reserved ([`crate::ipc::is_reserved_endpoint`]), so binding it requires
-/// `CAP_IPC_BIND_PRIVILEGED`: a squatter claiming it first would be handed
-/// every password a program offers a share. Calling it requires `CAP_NET`.
+/// Reserved ([`crate::ipc::reserved_owner`]): only the network-share service's
+/// account binds it, holding `CAP_IPC_BIND_PRIVILEGED`, since a squatter
+/// claiming it first would be handed every password a program offers a share.
+/// Calling it requires `CAP_NET`.
 pub const NETSHARE_ENDPOINT: u64 = u64::from_le_bytes(*b"NSH1\0\0\0\0");
 
 /// Magic opening every request.
@@ -139,7 +140,7 @@ impl<'a> ShareHost<'a> {
         if !is_host_name(name) || (address.is_none() && name.contains([':', '[', ']'])) {
             return None;
         }
-        let link_local = matches!(address, Some(IpAddr::V6(v6)) if v6.is_unicast_link_local());
+        let link_local = address.is_some_and(names_a_link);
         if address.is_some_and(|address| !is_unicast(address)) || link_local != interface.is_some()
         {
             return None;
@@ -171,7 +172,7 @@ impl fmt::Display for ShareHost<'_> {
         match self.name.parse::<IpAddr>() {
             Ok(IpAddr::V6(v6)) => {
                 write!(f, "[{v6}")?;
-                if let (true, Some(link)) = (v6.is_unicast_link_local(), &self.interface) {
+                if let (true, Some(link)) = (names_a_link(IpAddr::V6(v6)), &self.interface) {
                     write!(f, "%{}", if_name_str(link))?;
                 }
                 f.write_str("]")
@@ -530,7 +531,7 @@ impl NetshareRequest<'_> {
 
 fn check_connect(connect: &Connect<'_>) -> Result<(), Errno> {
     let endpoint = &connect.endpoint;
-    let link_local = matches!(endpoint.address, Some(IpAddr::V6(v6)) if v6.is_unicast_link_local());
+    let link_local = endpoint.address.is_some_and(names_a_link);
     let credentials = &connect.credentials;
     if !is_host_name(endpoint.host)
         || endpoint.address.is_some_and(|address| !is_unicast(address))

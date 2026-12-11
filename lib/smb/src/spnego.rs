@@ -5,6 +5,10 @@
 //! choice for an attacker to steer: a mechanism that fails is never traded for
 //! another. The mechListMIC is still sent, and checked whenever the server
 //! sends one.
+//!
+//! The acceptor offers one mechanism too, NTLMSSP. A client listing others
+//! first is answered with NTLMSSP as the one it may use, and the mechListMIC
+//! that then proves the list untampered is demanded of every client.
 
 use alloc::vec::Vec;
 
@@ -15,8 +19,13 @@ use crate::SmbError;
 /// SPNEGO's OID, 1.3.6.1.5.5.2, as DER contents.
 pub const OID: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x02];
 
-/// The most mechanisms a server's hints may list.
+/// The most mechanisms a server's hints, or a client's initial token, may
+/// list.
 const MAX_MECHANISMS: usize = 16;
+
+/// The hint name MS-SPNG's `negTokenInit2` carries where the acceptor has
+/// none to give.
+const PLACEHOLDER_HINT: &[u8] = b"not_defined_in_RFC4178@please_ignore";
 
 /// How the acceptor's side of the negotiation stands: `negState`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -144,6 +153,114 @@ impl<'a> Reply<'a> {
             token,
             mic,
         })
+    }
+}
+
+/// An acceptor's `negTokenResp`: where the negotiation stands, the mechanism
+/// it settled on in its first reply, its mechanism's `token` and its `mic`.
+///
+/// # Errors
+///
+/// [`SmbError::TooLarge`] past what DER lengths carry.
+pub fn accept(
+    state: NegState,
+    mechanism: Option<&[u8]>,
+    token: Option<&[u8]>,
+    mic: Option<&[u8]>,
+) -> Result<Vec<u8>, SmbError> {
+    let mut w = Writer::new();
+    w.explicit(1, |w| {
+        w.sequence(|w| {
+            w.explicit(0, |w| w.enumerated(state.code()));
+            if let Some(mechanism) = mechanism {
+                w.explicit(1, |w| w.oid(mechanism));
+            }
+            if let Some(token) = token {
+                w.explicit(2, |w| w.octet_string(token));
+            }
+            if let Some(mic) = mic {
+                w.explicit(3, |w| w.octet_string(mic));
+            }
+        });
+    });
+    Ok(w.finish()?)
+}
+
+/// The hints a server's `NEGOTIATE` response carries: a `negTokenInit2`
+/// offering `mechanisms`, with the placeholder hint name.
+///
+/// # Errors
+///
+/// As [`mech_list`].
+pub fn hints(mechanisms: &[&[u8]]) -> Result<Vec<u8>, SmbError> {
+    let mut w = Writer::new();
+    w.constructed(Tag::application(0), |w| {
+        w.oid(OID);
+        w.explicit(0, |w| {
+            w.sequence(|w| {
+                w.explicit(0, |w| {
+                    w.sequence(|w| {
+                        for mechanism in mechanisms {
+                            w.oid(mechanism);
+                        }
+                    });
+                });
+                w.explicit(3, |w| {
+                    w.sequence(|w| w.explicit(0, |w| w.general_string(PLACEHOLDER_HINT)));
+                });
+            });
+        });
+    });
+    Ok(w.finish()?)
+}
+
+/// A client's initial token, a `negTokenInit` inside GSS-API's framing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Init<'a> {
+    /// Its `MechTypeList` as encoded, which the mechListMIC is made over.
+    pub mech_types: &'a [u8],
+    /// The mechanisms it lists, most preferred first.
+    pub mechanisms: Vec<&'a [u8]>,
+    /// The optimistic token for its first mechanism.
+    pub token: Option<&'a [u8]>,
+}
+
+impl<'a> Init<'a> {
+    /// The initial token that is the whole of `token`.
+    ///
+    /// # Errors
+    ///
+    /// [`SmbError::Malformed`] for anything else, [`SmbError::TooLarge`] for
+    /// more mechanisms than the bound.
+    pub fn decode(token: &'a [u8]) -> Result<Self, SmbError> {
+        let mut r = Reader::new(token);
+        let init = r.nested(Tag::application(0), |r| {
+            if r.oid()? != OID {
+                return Err(DerError::UnexpectedTag);
+            }
+            r.explicit(0, |r| {
+                r.sequence(|r| {
+                    let types = r.explicit(0, Reader::tlv)?;
+                    let mechanisms = Reader::new(types.encoding).sequence(mechanism_list)?;
+                    // reqFlags, unread.
+                    r.explicit_optional(1, |r| r.tlv().map(|_| ()))?;
+                    let token = r.explicit_optional(2, Reader::octet_string)?;
+                    // A client's mechListMIC here would precede the mechanism's
+                    // own keys, so none is read.
+                    r.explicit_optional(3, |r| r.tlv().map(|_| ()))?;
+                    Ok(Init {
+                        mech_types: types.encoding,
+                        mechanisms,
+                        token,
+                    })
+                })
+            })
+        })?;
+        r.finish()?;
+        if init.mechanisms.is_empty() {
+            return Err(SmbError::Malformed);
+        }
+        Ok(init)
     }
 }
 

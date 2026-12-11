@@ -191,3 +191,35 @@ pub mod wsd;
 
 pub use addr::{IpAddr, Ipv4Addr, Ipv6Addr};
 pub use checksum::internet_checksum;
+
+/// The port of the link-local service-discovery protocol whose group `addr`
+/// is — multicast DNS's or WS-Discovery's, in either family — or `None` for
+/// any other address.
+#[must_use]
+pub fn discovery_group_port(addr: IpAddr) -> Option<u16> {
+    match addr {
+        IpAddr::V4(group) if group == mdns::GROUP_V4 => Some(mdns::PORT),
+        IpAddr::V6(group) if group == mdns::GROUP_V6 => Some(mdns::PORT),
+        IpAddr::V4(group) if group == wsd::GROUP_V4 => Some(wsd::PORT),
+        IpAddr::V6(group) if group == wsd::GROUP_V6 => Some(wsd::PORT),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod discovery_group_tests {
+    use super::*;
+
+    #[test]
+    fn each_discovery_group_names_its_protocols_port_and_nothing_else_does() {
+        assert_eq!(discovery_group_port(IpAddr::V4(mdns::GROUP_V4)), Some(5353));
+        assert_eq!(discovery_group_port(IpAddr::V6(mdns::GROUP_V6)), Some(5353));
+        assert_eq!(discovery_group_port(IpAddr::V4(wsd::GROUP_V4)), Some(3702));
+        assert_eq!(discovery_group_port(IpAddr::V6(wsd::GROUP_V6)), Some(3702));
+        assert_eq!(
+            discovery_group_port(IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1))),
+            None
+        );
+        assert_eq!(discovery_group_port(IpAddr::V6(Ipv6Addr::LOCALHOST)), None);
+    }
+}

@@ -35,6 +35,8 @@ const PASSWD_RUN_PATH: &str = "/System/Commands/passwd.app/Run";
 const UNMOUNT_RUN_PATH: &str = "/System/Commands/unmount.app/Run";
 /// The command that sets a volume's title.
 const LABEL_RUN_PATH: &str = "/System/Commands/label.app/Run";
+/// The command that turns a service on or off for good.
+const SERVICECTL_RUN_PATH: &str = "/System/Commands/servicectl.app/Run";
 
 /// The file manager's signed identifier: the identity the desktop trusts it
 /// by.
@@ -61,7 +63,8 @@ impl Component {
             | SystemTask::SetPassword(_)
             | SystemTask::ShowAddressing
             | SystemTask::ShowAccounts
-            | SystemTask::SetClock => Self::Settings,
+            | SystemTask::SetClock
+            | SystemTask::Service(_) => Self::Settings,
         }
     }
 
@@ -100,6 +103,9 @@ const CONFIGURE_PURPOSE: &str = "wants to change the settings of this computer."
 /// What a configuration change touching only the network says.
 const CONFIGURE_NETWORK_PURPOSE: &str = "wants to change the network settings of this computer.";
 
+/// What a change to the shares document alone says.
+const CONFIGURE_SHARING_PURPOSE: &str = "wants to change which folders this computer shares.";
+
 /// What reading the configuration says: its network addressing names the
 /// machine's hardware and its addresses, which is why it is not open.
 const SHOW_ADDRESSING_PURPOSE: &str = "wants to read the network addressing of this computer.";
@@ -118,14 +124,7 @@ pub fn request_for(task: &SystemTask, asker: Asker) -> Result<Request, Errno> {
     let (program, elevation, purpose) = match task {
         SystemTask::Configure(words) => {
             let words = owned(words);
-            if !words.len().is_multiple_of(2) {
-                return Err(Errno::OutOfRange);
-            }
-            let purpose = if changes_only_network(&words) {
-                CONFIGURE_NETWORK_PURPOSE
-            } else {
-                CONFIGURE_PURPOSE
-            };
+            let purpose = configure_purpose(&configure_keys(&words)?);
             (
                 CONFIGURE_RUN_PATH,
                 Elevation::Run(words),
@@ -205,6 +204,7 @@ pub fn request_for(task: &SystemTask, asker: Asker) -> Result<Request, Errno> {
             let run = alloc::vec![String::from("--"), root.clone(), title.clone()];
             (LABEL_RUN_PATH, Elevation::Run(run), purpose)
         }
+        SystemTask::Service(words) => service_run(&owned(words))?,
     };
     let component = Component::of(task);
     Ok(Request {
@@ -240,6 +240,26 @@ fn owned(words: &ElevateWords) -> Vec<String> {
     words.argv().iter().map(String::from).collect()
 }
 
+/// `servicectl`'s run turning a service on or off for good, as `words` —
+/// the verb, then the service — ask, with what the prompt says it is for.
+/// Captured, so a refusal reaches the window in the tool's own words.
+fn service_run(words: &[String]) -> Result<(&'static str, Elevation, String), Errno> {
+    let [verb, service] = words else {
+        return Err(Errno::OutOfRange);
+    };
+    let act = match verb.as_str() {
+        "enable" => "turn on",
+        "disable" => "turn off",
+        _ => return Err(Errno::OutOfRange),
+    };
+    if tairix_enrolment::validate_service_name(service).is_err() {
+        return Err(Errno::OutOfRange);
+    }
+    let purpose = format!("wants to {act} the service \u{201c}{service}\u{201d}.");
+    let run = alloc::vec![String::from("--"), verb.clone(), service.clone()];
+    Ok((SERVICECTL_RUN_PATH, Elevation::Capture(run), purpose))
+}
+
 /// The one account `usermod`'s words end with, after the `--` that ends its
 /// options.
 ///
@@ -262,13 +282,57 @@ fn is_volume_root(spelled: &str) -> bool {
     })
 }
 
-/// Whether every key of `pairs` is one of the network's: a machine key of
-/// the stack-wide family, or a key the machine registry does not hold, which
-/// `configure` reads as an interface's.
-fn changes_only_network(pairs: &[String]) -> bool {
-    pairs.iter().step_by(2).all(|key| {
-        tairix_sysconfig::Key::from_name(key).is_none_or(tairix_sysconfig::Key::is_network)
-    })
+/// The keys `configure`'s words set, in either form the desktop passes on:
+/// bare key and value pairs, or the form Settings stages a change in — an
+/// `--expect=<key>=<value>` for each key the pairs set, then `--`, then the
+/// pairs. A bare word that `configure` would read as an option is refused.
+fn configure_keys(words: &[String]) -> Result<Vec<&str>, Errno> {
+    let (expected, pairs) = match words.iter().position(|word| word == "--") {
+        Some(end) => (&words[..end], &words[end + 1..]),
+        None if words.iter().any(|word| word.starts_with('-')) => return Err(Errno::OutOfRange),
+        None => (&words[..0], words),
+    };
+    if pairs.is_empty() || !pairs.len().is_multiple_of(2) {
+        return Err(Errno::OutOfRange);
+    }
+    let keys: Vec<&str> = pairs.iter().step_by(2).map(String::as_str).collect();
+    let mut named: Vec<&str> = Vec::with_capacity(expected.len());
+    for word in expected {
+        let key = word
+            .strip_prefix("--expect=")
+            .and_then(|expectation| expectation.split_once('='))
+            .map(|(key, _)| key)
+            .ok_or(Errno::OutOfRange)?;
+        if !keys.contains(&key) || named.contains(&key) {
+            return Err(Errno::OutOfRange);
+        }
+        named.push(key);
+    }
+    Ok(keys)
+}
+
+/// What a configuration change setting `keys` says.
+fn configure_purpose(keys: &[&str]) -> &'static str {
+    if keys
+        .iter()
+        .all(|key| tairix_shareconfig::resolve_name(key).is_ok())
+    {
+        CONFIGURE_SHARING_PURPOSE
+    } else if keys.iter().all(|key| is_network_key(key)) {
+        CONFIGURE_NETWORK_PURPOSE
+    } else {
+        CONFIGURE_PURPOSE
+    }
+}
+
+/// Whether `key` is one of the network's: a machine key of the stack-wide
+/// family, or one neither the machine registry nor the shares document
+/// holds, which `configure` reads as an interface's.
+fn is_network_key(key: &str) -> bool {
+    match tairix_sysconfig::Key::from_name(key) {
+        Some(key) => key.is_network(),
+        None => tairix_shareconfig::resolve_name(key).is_err(),
+    }
 }
 
 #[cfg(test)]
@@ -307,6 +371,10 @@ mod tests {
             (
                 SystemTask::Retitle(words(&[ROOT, "Photos", "usb1"])),
                 LABEL_RUN_PATH,
+            ),
+            (
+                SystemTask::Service(words(&["enable", "smbd"])),
+                SERVICECTL_RUN_PATH,
             ),
         ];
         for (task, program) in cases {
@@ -525,6 +593,108 @@ mod tests {
             CONFIGURE_PURPOSE
         );
         assert_eq!(purpose(&["time.servers", "none"]), CONFIGURE_PURPOSE);
+    }
+
+    /// Settings stages each change under the value it last read, so a run
+    /// carrying two changes is three words each and the `--` between: the
+    /// shape every multi-change Apply takes.
+    #[test]
+    fn staged_changes_with_their_expectations_are_one_configure_run() {
+        let staged = [
+            "--expect=wan.ipv4.method=static",
+            "--expect=net.tcp.ecn=false",
+            "--",
+            "wan.ipv4.method",
+            "dhcp",
+            "net.tcp.ecn",
+            "true",
+        ];
+        let request =
+            request_for(&SystemTask::Configure(words(&staged)), ASKER).expect("well formed");
+        assert_eq!(request.purpose, CONFIGURE_NETWORK_PURPOSE);
+        assert_eq!(
+            request.elevation,
+            Elevation::Run(staged.iter().map(|word| String::from(*word)).collect())
+        );
+    }
+
+    #[test]
+    fn a_change_to_the_shares_alone_says_so() {
+        let purpose = |words_: &[&str]| {
+            request_for(&SystemTask::Configure(words(words_)), ASKER)
+                .expect("well formed")
+                .purpose
+        };
+        assert_eq!(
+            purpose(&[
+                "--expect=share.photos.others=",
+                "--",
+                "share.photos.others",
+                "ro"
+            ]),
+            CONFIGURE_SHARING_PURPOSE
+        );
+        assert_eq!(
+            purpose(&["share.photos.others", "ro", "wan.ipv4.method", "dhcp"]),
+            CONFIGURE_PURPOSE
+        );
+    }
+
+    #[test]
+    fn an_expectation_names_a_key_the_change_sets_once() {
+        for staged in [
+            &["--expect=a.b=1", "--", "a.c", "2"][..],
+            &["--expect=a.b=1", "--expect=a.b=1", "--", "a.b", "2"],
+            &["--expect=a.b", "--", "a.b", "2"],
+            &["--expected=a.b=1", "--", "a.b", "2"],
+            &["--expect=a.b=1", "--", "a.b"],
+            &["--expect=a.b=1", "--"],
+            &["a.b", "-2"],
+            &["-a", "b"],
+        ] {
+            assert_eq!(
+                request_for(&SystemTask::Configure(words(staged)), ASKER).map(|_| ()),
+                Err(Errno::OutOfRange),
+                "{staged:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_service_is_turned_on_and_off_through_servicectl_with_its_words_captured() {
+        let on = request_for(&SystemTask::Service(words(&["enable", "smbd"])), ASKER)
+            .expect("well formed");
+        assert_eq!(
+            on.purpose,
+            "wants to turn on the service \u{201c}smbd\u{201d}."
+        );
+        assert_eq!(
+            on.elevation,
+            Elevation::Capture(alloc::vec![
+                String::from("--"),
+                String::from("enable"),
+                String::from("smbd")
+            ])
+        );
+        let off = request_for(&SystemTask::Service(words(&["disable", "smbd"])), ASKER)
+            .expect("well formed");
+        assert_eq!(
+            off.purpose,
+            "wants to turn off the service \u{201c}smbd\u{201d}."
+        );
+        for refused in [
+            &["start", "smbd"][..],
+            &["enable", "Smbd"],
+            &["enable", "../smbd"],
+            &["enable"],
+            &["enable", "smbd", "timed"],
+        ] {
+            assert_eq!(
+                request_for(&SystemTask::Service(words(refused)), ASKER).map(|_| ()),
+                Err(Errno::OutOfRange),
+                "{refused:?}"
+            );
+        }
     }
 
     #[test]

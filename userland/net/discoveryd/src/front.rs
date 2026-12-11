@@ -27,10 +27,17 @@
 //!   no room for is held, and everything after it waits, so the decoder sees
 //!   frames in the order they were decided; ticks come no closer together
 //!   than [`MIN_TICK_INTERVAL_NS`].
+//! * **Publication.** A client's publication is admitted only when the
+//!   caller is an application the kernel attests, granted the type, and
+//!   itself serving the port it names — which the stack confirms and then
+//!   watches, so the announcement ends with the socket. It is announced on
+//!   every link whose posture is `publish` and from which the socket is
+//!   reached, at this computer's host record there ([`crate::publications`]).
 //! * **Containment.** A decoder that dies, breaks the framing, or sends a
 //!   frame the front cannot believe is reaped and logged, everything derived
 //!   from it is dropped and flushed from every client, and its replacement —
-//!   keyed afresh — is told every link and asked every question again.
+//!   keyed afresh — is told every link and asked every question again, and
+//!   announces every publication again.
 //!
 //! Every instant here is monotonic nanoseconds, the unit the owner's clock and
 //! wait-set speak.
@@ -39,23 +46,26 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use tairix_abi::discovery_ipc::{
-    encode_doorbell, encode_id_reply, Change, DiscoveryRequest, Entry, Query, NAME_MAX,
-    REQUESTS_PER_ACCOUNT,
+    encode_doorbell, encode_id_reply, Change, DiscoveryRequest, Entry, Query, ServiceTypeField,
+    Standing, Transport, PUBLISH_ACCOUNT_BURST, PUBLISH_ACCOUNT_RATE, REQUESTS_PER_ACCOUNT,
 };
 use tairix_abi::net::{
     SocketAddr, SocketDatagram, SocketDelivery, SocketId, SocketLinkEvent, SocketStreamEvent,
-    StreamCloseReason,
+    SocketType, StreamCloseReason, WatchedEndpoint,
 };
-use tairix_abi::net_ipc::{address_parts, ip_from_parts, IF_NAME_LEN};
+use tairix_abi::net_ipc::{
+    address_parts, ip_from_parts, DiscoveryPosture, NetAddrFamily, NetInterfaceStateRecord,
+    IF_NAME_LEN,
+};
 use tairix_abi::reply::encode_status_reply;
 use tairix_abi::time::{Duration64, NANOS_PER_SEC_U64};
 use tairix_abi::{CapabilityId, Errno, FieldValue, Origin, ProcId};
 use tairix_hash::HashSeed;
 use tairix_inline::{ArrayString, ArrayVec};
 use tairix_log::{Event, Field, Level, Sink};
-use tairix_net::dnssd::ServiceType;
+use tairix_net::dnssd::{InstanceName, ServiceType, MAX_SERVICE_TYPE_TEXT_LEN};
 use tairix_net::http::{Authority, Host as UrlHost, HostName};
-use tairix_net::mdns::{Destination, GROUP_V4, GROUP_V6, MAX_QUESTIONS, PORT};
+use tairix_net::mdns::{Destination, NameKind, TxtRecord, GROUP_V4, GROUP_V6, MAX_QUESTIONS, PORT};
 use tairix_net::rate::{PeerBudgets, TokenBucket};
 use tairix_net::wsd::{self, Endpoint, MetadataPath, Uuid, MAX_FETCHES, MAX_METADATA};
 use tairix_net::IpAddr;
@@ -65,15 +75,22 @@ use tairix_sandbox::supervise::{SessionLauncher, SupervisedSession};
 use tairix_util::fallible;
 use tairix_util::secret::Wiped;
 
-use crate::events::{DECODER_STARTED, DOORBELLS_LOST, REQUEST_DENIED};
+use crate::events::{
+    DECODER_STARTED, DOORBELLS_LOST, HOST_CONFLICTED, PUBLICATION_CONFLICTED,
+    PUBLICATION_WITHDRAWN, PUBLISHED, REQUEST_DENIED,
+};
 use crate::grants::Grants;
+use crate::publications::{
+    admits_rename, Admitted, Announcement, HostLabel, HostTold, InterfaceView, OnLink, Publication,
+    Publications, Serving,
+};
 use crate::query::{plan, Needs, QUESTIONS_PER_REQUEST};
 use crate::questions::{Questions, Spend, Verdict};
 use crate::sessions::{Session, Sessions, Subscribed};
 use crate::wire::{
-    Budgets, Edge, FetchRequest, FromDecoder, FromWsd, ToDecoder, ToWsd, ASK_HEADER_LEN,
-    CACHE_KEY_LEN, CONFIGURE_LEN, GROUP_BURST, GROUP_RATE, MAX_FROM_DECODER, MAX_TO_DECODER,
-    RNG_KEY_LEN, TICK_LEN, WSD_BURST, WSD_RATE,
+    Budgets, Edge, FetchRequest, FromDecoder, FromWsd, HostAddresses, Reported, ToDecoder, ToWsd,
+    CACHE_KEY_LEN, CONFIGURE_LEN, CONTROL_MAX, GROUP_BURST, GROUP_RATE, MAX_FROM_DECODER,
+    MAX_TO_DECODER, RNG_KEY_LEN, TICK_LEN, WSD_BURST, WSD_RATE,
 };
 
 /// Bytes of frames the front may hold queued for its decoder.
@@ -160,6 +177,20 @@ const ASKER_WINDOW_NS: u64 = NANOS_PER_SEC_U64;
 /// Direct replies one sender can be owed at once.
 const ASKER_CREDITS: u8 = 4;
 
+/// Publications every account together may make in a burst, and per second
+/// after.
+const PUBLISH_SHARED_BURST: u32 = 16;
+const PUBLISH_SHARED_RATE: u32 = 4;
+
+/// How long a retirement waits for the decoder's last goodbye: past the
+/// half-second two goodbyes take, well within the service manager's grace.
+const RETIRE_LIMIT_NS: u64 = 2 * NANOS_PER_SEC_U64;
+
+/// How long after the stack's interfaces could not be read they are read
+/// again, doubling with each failure to [`INTERFACES_RETRY_MAX_NS`].
+const INTERFACES_RETRY_NS: u64 = NANOS_PER_SEC_U64;
+const INTERFACES_RETRY_MAX_NS: u64 = 32 * NANOS_PER_SEC_U64;
+
 /// How long the decoder may owe an acknowledgement before it is condemned.
 /// An honest one answers as it reads the frame, so only a withheld answer
 /// runs this long — holding question slots and account charges hostage —
@@ -240,6 +271,40 @@ pub trait Host {
     ///
     /// [`Errno::NotFound`] when it already has, or the kernel's refusal.
     fn watch(&mut self, peer: ProcId) -> Result<(), Errno>;
+
+    /// Watch the socket `owner` serves `port` from in `family` — a listener
+    /// for a stream type, a bound socket for a datagram one — its end arriving
+    /// through [`Front::on_stream`] as a release.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::NotFound`] when `owner` serves no such socket, or the stack's
+    /// other refusals.
+    fn watch_endpoint(
+        &mut self,
+        owner: ProcId,
+        family: NetAddrFamily,
+        port: u16,
+        sock_type: SocketType,
+    ) -> Result<WatchedEndpoint, Errno>;
+
+    /// End a watch.
+    fn unwatch(&mut self, watch: SocketId);
+
+    /// Every interface's discovery posture and addresses, as the stack holds
+    /// them.
+    ///
+    /// # Errors
+    ///
+    /// The stack's refusal.
+    fn discovery_interfaces(&mut self) -> Result<Vec<NetInterfaceStateRecord>, Errno>;
+
+    /// This computer's host name.
+    ///
+    /// # Errors
+    ///
+    /// The refusal of the query that reads it.
+    fn hostname(&mut self) -> Result<Vec<u8>, Errno>;
 }
 
 /// A call in service on the discovery endpoint, as the kernel attests it.
@@ -334,9 +399,25 @@ struct Link {
     /// Whether each family's socket says it is up.
     v4: bool,
     v6: bool,
+    /// Its posture as the stack last reported it, or `None` before it was
+    /// read; off or unknown, it is down for discovery whatever its sockets
+    /// say.
+    posture: Option<DiscoveryPosture>,
     told: Told,
     /// Edges told the decoder it has not yet acknowledged.
     pending: u8,
+    /// The host record the decoder was last told for it.
+    host: Option<HostTold>,
+    /// The last host frame sent for it, which the decoder's reports on the
+    /// record name.
+    host_claim: u64,
+    /// The label the decoder said the record stands under for `host_claim`,
+    /// when it has.
+    claimed: Option<HostLabel>,
+    /// Peers claimed every name the host record moved to: nothing is
+    /// announced here until the host name, the addresses or the posture
+    /// change, or the link starts over.
+    host_conflicted: bool,
     group: TokenBucket,
     wsd_group: TokenBucket,
     /// The fetches its engine has asked for, no more than an honest engine
@@ -346,8 +427,17 @@ struct Link {
 }
 
 impl Link {
-    fn up(&self) -> bool {
+    /// A socket says it is up.
+    fn present(&self) -> bool {
         self.v4 || self.v6
+    }
+
+    /// It is up for discovery.
+    fn up(&self) -> bool {
+        self.present()
+            && self
+                .posture
+                .is_some_and(|posture| posture != DiscoveryPosture::Off)
     }
 
     fn told_up(&self) -> bool {
@@ -533,6 +623,25 @@ pub struct Front<L: SessionLauncher, S: Sink + Clone, H: Host> {
     owed: VecDeque<(Owed, u64)>,
     /// Flush passes made, so each request is told once per pass.
     flush_pass: u64,
+    /// What clients publish.
+    publications: Publications,
+    /// What each account's publications may cost.
+    publishing: PeerBudgets<u32, BUDGETED_ACCOUNTS>,
+    /// This computer's host label, when its host name is one.
+    hostname: Option<HostLabel>,
+    /// Each interface as the stack last reported it.
+    interfaces: Vec<InterfaceView>,
+    /// The last reading of the interfaces failed: when they are read again,
+    /// and how long the wait was. Nothing is announced until one succeeds.
+    interfaces_retry: Option<(u64, u64)>,
+    /// The claim the next host or publish frame is sent under: never reused,
+    /// so a report on an older one is known for what it is.
+    next_claim: u64,
+    /// A retirement under way: when it stops waiting, and whether the decoder
+    /// has been asked.
+    retiring: Option<(u64, bool)>,
+    /// The decoder has withdrawn everything a retirement asked it to.
+    retired: bool,
 }
 
 impl<L: SessionLauncher, S: Sink + Clone, H: Host> Front<L, S, H> {
@@ -600,6 +709,19 @@ impl<L: SessionLauncher, S: Sink + Clone, H: Host> Front<L, S, H> {
             askers: ArrayVec::new(),
             owed: VecDeque::new(),
             flush_pass: 0,
+            publications: Publications::default(),
+            publishing: PeerBudgets::new(
+                PUBLISH_ACCOUNT_BURST,
+                PUBLISH_ACCOUNT_RATE,
+                PUBLISH_SHARED_BURST,
+                PUBLISH_SHARED_RATE,
+            ),
+            hostname: None,
+            interfaces: Vec::new(),
+            interfaces_retry: None,
+            next_claim: 1,
+            retiring: None,
+            retired: false,
         })
     }
 
@@ -623,12 +745,18 @@ impl<L: SessionLauncher, S: Sink + Clone, H: Host> Front<L, S, H> {
             .flat_map(|link| link.fetches.iter())
             .filter_map(Fetch::deadline)
             .min();
+        let retire = self
+            .retiring
+            .filter(|_| !self.retired)
+            .map(|(until, _)| until);
         [
             self.decoder.restart_deadline(),
             tick,
             overdue,
             fetch,
             self.sessions.retry_at(),
+            retire,
+            self.interfaces_retry.map(|(at, _)| at),
         ]
         .into_iter()
         .flatten()
@@ -673,6 +801,9 @@ impl<L: SessionLauncher, S: Sink + Clone, H: Host> Front<L, S, H> {
         }
         if expired {
             self.sync(now);
+        }
+        if self.interfaces_retry.is_some_and(|(at, _)| now >= at) {
+            self.on_interfaces(now);
         }
         let Self { sessions, host, .. } = self;
         sessions.retry_starved(now, &mut |port, session| {
@@ -767,6 +898,10 @@ impl<L: SessionLauncher, S: Sink + Clone, H: Host> Front<L, S, H> {
         self.questions.assert_idle();
         self.sessions.assert_idle();
         assert!(self.owed.is_empty(), "an acknowledgement owed for nothing");
+        assert!(
+            self.publications.is_empty(),
+            "a publication held for nobody"
+        );
     }
 
     /// Answer one call on the discovery endpoint from `caller`, writing the
@@ -794,13 +929,100 @@ impl<L: SessionLauncher, S: Sink + Clone, H: Host> Front<L, S, H> {
         }
     }
 
-    /// `peer` has exited: its sessions end, and the questions only it asked
-    /// stop being asked.
+    /// `peer` has exited: its sessions end, the questions only it asked stop
+    /// being asked, and its publications are withdrawn.
     pub fn on_peer_exit(&mut self, now: u64, peer: ProcId) {
         while let Some(session) = self.sessions.close_any(peer) {
             self.unsubscribe_all(&session);
+            self.end_publications_of(&session, "its owner exited");
         }
         self.sync(now);
+    }
+
+    /// The stack's interfaces moved: read each one's posture and addresses
+    /// again, and bring every link's announcements in line. A reading that
+    /// fails announces nothing anywhere until one succeeds, retried after a
+    /// wait that doubles with each failure.
+    pub fn on_interfaces(&mut self, now: u64) {
+        let Some(views) = self.read_interfaces() else {
+            let wait = self
+                .interfaces_retry
+                .map_or(INTERFACES_RETRY_NS, |(_, wait)| {
+                    wait.saturating_mul(2).min(INTERFACES_RETRY_MAX_NS)
+                });
+            self.interfaces_retry = Some((now.saturating_add(wait), wait));
+            self.sync(now);
+            return;
+        };
+        self.interfaces_retry = None;
+        // An address set or posture that moved is a new host record to claim,
+        // so a name given up on the old one may be tried again.
+        for link in &mut self.links {
+            let old = self.interfaces.iter().find(|view| view.name == link.name);
+            let new = views.iter().find(|view| view.name == link.name);
+            let shape =
+                |view: Option<&InterfaceView>| view.map(|view| (view.advertised, view.posture));
+            if shape(old) != shape(new) {
+                link.host_conflicted = false;
+            }
+            link.posture = new.map(|view| view.posture);
+        }
+        self.interfaces = views;
+        self.sync(now);
+    }
+
+    /// Each interface as the stack reports it now, or `None` when it cannot
+    /// be read whole.
+    fn read_interfaces(&mut self) -> Option<Vec<InterfaceView>> {
+        let records = self.host.discovery_interfaces().ok()?;
+        let mut views = Vec::new();
+        views.try_reserve(records.len()).ok()?;
+        views.extend(records.iter().map(InterfaceView::of));
+        Some(views)
+    }
+
+    /// The machine's configuration moved: read the host name again, and
+    /// announce this computer under it.
+    pub fn on_configuration(&mut self, now: u64) {
+        let Ok(name) = self.host.hostname() else {
+            return;
+        };
+        let label = HostLabel::of(&name);
+        if label != self.hostname {
+            self.hostname = label;
+            for link in &mut self.links {
+                link.host_conflicted = false;
+            }
+        }
+        self.sync(now);
+    }
+
+    /// Withdraw everything announced, the service stopping: the decoder sends
+    /// every goodbye and says so, and [`Self::retired`] reports when the
+    /// owner may exit.
+    pub fn retire(&mut self, now: u64) {
+        if self.retiring.is_some() {
+            return;
+        }
+        self.retiring = Some((now.saturating_add(RETIRE_LIMIT_NS), false));
+        while let Some(index) = self.publications.first_live() {
+            let Some(publication) = self.publications.get(index) else {
+                break;
+            };
+            let (session, owner, request) =
+                (publication.session, publication.owner, publication.request);
+            let _ = self.sessions.remove_request(session, owner, request);
+            self.end_publication(index, "the service stopping");
+        }
+        self.sync(now);
+    }
+
+    /// Whether a retirement has finished: every goodbye sent, no decoder left
+    /// to send them, or the wait over.
+    #[must_use]
+    pub fn retired(&self, now: u64) -> bool {
+        self.retiring
+            .is_some_and(|(until, _)| self.retired || !self.decoder.is_live() || now >= until)
     }
 
     /// Bring the owner's watches on client ports in line with the doorbells
@@ -1053,13 +1275,20 @@ impl<L: SessionLauncher, S: Sink + Clone, H: Host> Front<L, S, H> {
         }
     }
 
-    /// Take one event on a fetch connection at `now`.
+    /// Take one event on a fetch connection, or on a publication's watch, at
+    /// `now`.
     pub fn on_stream(&mut self, now: u64, event: &SocketStreamEvent<'_>) {
         let (SocketStreamEvent::Connected { socket }
         | SocketStreamEvent::Data { socket, .. }
         | SocketStreamEvent::Closed { socket, .. }
         | SocketStreamEvent::Room { socket }
-        | SocketStreamEvent::Accepted { socket }) = *event;
+        | SocketStreamEvent::Accepted { socket }) = *event
+        else {
+            if let SocketStreamEvent::Released { socket } = *event {
+                self.on_released(now, socket);
+            }
+            return;
+        };
         let Some(fetch) = self
             .links
             .iter_mut()
@@ -1079,7 +1308,41 @@ impl<L: SessionLauncher, S: Sink + Clone, H: Host> Front<L, S, H> {
             SocketStreamEvent::Room { .. } => fetch.send(host),
             SocketStreamEvent::Data { payload, .. } => fetch.receive(host, payload),
             SocketStreamEvent::Closed { reason, .. } => fetch.closed(host, reason),
-            SocketStreamEvent::Accepted { .. } => fetch.land(host, None),
+            SocketStreamEvent::Accepted { .. } | SocketStreamEvent::Released { .. } => {
+                fetch.land(host, None);
+            }
+        }
+        self.sync(now);
+    }
+
+    /// A socket the watch `watch` watched has ended. Each publication using
+    /// it is announced on whatever links its other socket still reaches, or,
+    /// with none left, withdrawn everywhere and its request told it is gone.
+    fn on_released(&mut self, now: u64, watch: SocketId) {
+        if !self.publications.forget_watch(watch) {
+            return;
+        }
+        self.host.unwatch(watch);
+        while let Some(index) = self.publications.by_watch(watch) {
+            let Some(publication) = self.publications.get_mut(index) else {
+                break;
+            };
+            publication.serving.retain(|socket| socket.watch != watch);
+            if !publication.serving.is_empty() {
+                continue;
+            }
+            let (session, request, owner) =
+                (publication.session, publication.request, publication.owner);
+            self.end_publication(index, "the socket serving its port closed");
+            // Queued while the request stands; one its client has no room for
+            // is told lost instead, and the request stands for it to stop.
+            let queued = self
+                .sessions
+                .queue(session, request, &Entry::Released { request });
+            ring(&mut self.sessions, &mut self.host, session, queued.ring);
+            if queued.taking {
+                let _ = self.sessions.remove_request(session, owner, request);
+            }
         }
         self.sync(now);
     }
@@ -1190,12 +1453,21 @@ impl<L: SessionLauncher, S: Sink + Clone, H: Host> Front<L, S, H> {
             if !event.up || self.links.try_reserve(1).is_err() {
                 return;
             }
+            let view = self
+                .interfaces
+                .iter()
+                .find(|view| view.name == event.interface);
             self.links.push(Link {
                 name: event.interface,
                 v4: false,
                 v6: false,
+                posture: view.map(|view| view.posture),
                 told: Told::Down,
                 pending: 0,
+                host: None,
+                host_conflicted: false,
+                host_claim: 0,
+                claimed: None,
                 group: TokenBucket::new(GROUP_BURST, GROUP_RATE),
                 wsd_group: TokenBucket::new(WSD_BURST, WSD_RATE),
                 fetches: ArrayVec::new(),
@@ -1257,6 +1529,7 @@ impl<L: SessionLauncher, S: Sink + Clone, H: Host> Front<L, S, H> {
             if down {
                 link.told = Told::Down;
                 link.drop_fetches(&mut self.host);
+                self.forget_announcements(at);
                 self.flush_pass += 1;
                 let Self {
                     questions,
@@ -1275,7 +1548,7 @@ impl<L: SessionLauncher, S: Sink + Clone, H: Host> Front<L, S, H> {
         // A link whose socket no longer reports it, and which the decoder is
         // done with, is forgotten.
         self.links
-            .retain(|link| link.up() || link.told_up() || link.pending > 0);
+            .retain(|link| link.present() || link.told_up() || link.pending > 0);
         while let Some(question) = self.questions.next_stop() {
             if !self.send_owed(now, &ToDecoder::Stop { question }, Owed::Stopped(question)) {
                 return;
@@ -1303,7 +1576,258 @@ impl<L: SessionLauncher, S: Sink + Clone, H: Host> Front<L, S, H> {
             }
             self.questions.replay_sent(question, token);
         }
+        if !self.sync_announcements(now) {
+            return;
+        }
         self.deliver_landed(now);
+    }
+
+    /// Tell the decoder what each settled link should announce: first every
+    /// withdrawal it is owed, then, link by link, the publications that
+    /// should go, the host record, and the publications that should come —
+    /// in that order, so no instance ever names a host record the decoder is
+    /// not holding. A retirement, once asked for, goes last. `false` when the
+    /// decoder's queue filled.
+    fn sync_announcements(&mut self, now: u64) -> bool {
+        while let Some((interface, publication)) = self.publications.next_owed() {
+            if !self.send_control(&ToDecoder::Withdraw {
+                now,
+                interface,
+                publication,
+            }) {
+                return false;
+            }
+            self.publications.owed_sent();
+        }
+        if self.retiring.is_none() {
+            for at in 0..self.links.len() {
+                if self.links[at].settled() && !self.sync_link(now, at) {
+                    return false;
+                }
+            }
+        }
+        if let Some((until, false)) = self.retiring {
+            if !self.send_control(&ToDecoder::Retire { now }) {
+                return false;
+            }
+            self.retiring = Some((until, true));
+        }
+        true
+    }
+
+    /// [`Self::sync_announcements`] for the link at `at`.
+    fn sync_link(&mut self, now: u64, at: usize) -> bool {
+        let desired = self.desired_host(at);
+        let interface = self.links[at].name;
+        let reach = Reach::of(
+            desired.as_ref(),
+            self.view(&interface).map(|view| view.held),
+        );
+        for index in 0..self.publications.len() {
+            let Some(publication) = self.publications.get(index) else {
+                continue;
+            };
+            let Some(standing) = publication.on(&interface).map(|on| on.standing) else {
+                continue;
+            };
+            let wire = publication.wire;
+            if !matches!(standing, Announcement::Asked | Announcement::Live)
+                || reach.is_some_and(|reach| reach.reaches(publication))
+            {
+                continue;
+            }
+            if !self.send_control(&ToDecoder::Withdraw {
+                now,
+                interface,
+                publication: wire,
+            }) {
+                return false;
+            }
+            let Self {
+                publications,
+                sessions,
+                host,
+                ..
+            } = self;
+            if let Some(publication) = publications.get_mut(index) {
+                publication.forget(&interface);
+                lapse(sessions, host, publication, interface, Some(standing));
+            }
+        }
+        if desired != self.links[at].host && !self.send_host(now, at, desired) {
+            return false;
+        }
+        if self.links[at].host.is_none() {
+            return true;
+        }
+        let host = self.links[at].host_claim;
+        for index in 0..self.publications.len() {
+            if !self.publications.get(index).is_some_and(|publication| {
+                publication.on(&interface).is_none()
+                    && reach.is_some_and(|reach| reach.reaches(publication))
+            }) {
+                continue;
+            }
+            if !self.send_publish(now, index, interface, host) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Tell the decoder the host record `desired` for the link at `at`;
+    /// `false` when its queue filled.
+    fn send_host(&mut self, now: u64, at: usize, desired: Option<HostTold>) -> bool {
+        let interface = self.links[at].name;
+        let claim = self.claim();
+        let empty = HostAddresses::default();
+        let (label, addresses) = desired.as_ref().map_or((&[][..], empty), |host| {
+            (host.label.as_bytes(), host.addresses)
+        });
+        if !self.send_control(&ToDecoder::Host {
+            now,
+            interface,
+            claim,
+            label,
+            addresses,
+        }) {
+            return false;
+        }
+        let link = &mut self.links[at];
+        if desired.as_ref().map(|host| &host.label) != link.host.as_ref().map(|host| &host.label) {
+            link.claimed = None;
+        }
+        link.host_claim = claim;
+        link.host = desired;
+        if link.host.is_none() {
+            // The decoder dropped the link's every claim, so a publication
+            // given up there is tried afresh under the next.
+            self.publications.forget_link(&interface, &mut |_, _| {});
+        }
+        true
+    }
+
+    /// Ask the decoder to announce the publication at `index` on
+    /// `interface`, under the record host frame `host` claimed there; `false`
+    /// when its queue filled. It is recorded first, so the decoder's report
+    /// on it always finds it; with no room to record it, it is asked at the
+    /// next sync instead.
+    fn send_publish(
+        &mut self,
+        now: u64,
+        index: usize,
+        interface: [u8; IF_NAME_LEN],
+        host: u64,
+    ) -> bool {
+        let claim = self.claim();
+        let mut bytes = [0u8; CONTROL_MAX];
+        let Some(publication) = self.publications.get_mut(index) else {
+            return true;
+        };
+        let encoded = ToDecoder::Publish {
+            now,
+            interface,
+            publication: publication.wire,
+            claim,
+            port: publication.port,
+            service: ServiceTypeField {
+                name: publication.service.name(),
+                transport: publication.service.transport(),
+            },
+            instance: publication.instance.as_bytes(),
+            txt: publication.txt.as_octets(),
+        }
+        .encode(&mut bytes);
+        let Some(len) = encoded else {
+            return true;
+        };
+        let asked = OnLink {
+            link: interface,
+            standing: Announcement::Asked,
+            claim,
+            host,
+            label: ArrayVec::new(),
+        };
+        if publication.set(asked).is_err() {
+            return true;
+        }
+        if self.send_encoded(&bytes[..len]) {
+            return true;
+        }
+        if let Some(publication) = self.publications.get_mut(index) {
+            publication.forget(&interface);
+        }
+        false
+    }
+
+    /// The next claim, never one handed out before: 2^64 frames are never
+    /// sent.
+    fn claim(&mut self) -> u64 {
+        let claim = self.next_claim;
+        self.next_claim = claim.wrapping_add(1);
+        claim
+    }
+
+    /// Whether `claim` was handed out.
+    fn issued(&self, claim: u64) -> bool {
+        claim != 0 && claim < self.next_claim
+    }
+
+    /// The interface named `name` as the stack last reported it.
+    fn view(&self, name: &[u8; IF_NAME_LEN]) -> Option<&InterfaceView> {
+        self.interfaces.iter().find(|view| view.name == *name)
+    }
+
+    /// The host record the link at `at` should carry: this computer's label
+    /// and the addresses an announcement may carry there, where its posture
+    /// is `publish`, its name is not given up, and the interfaces were read.
+    fn desired_host(&self, at: usize) -> Option<HostTold> {
+        let link = &self.links[at];
+        if link.host_conflicted || self.interfaces_retry.is_some() {
+            return None;
+        }
+        let label = self.hostname.clone()?;
+        let view = self.view(&link.name)?;
+        if view.posture != DiscoveryPosture::Publish {
+            return None;
+        }
+        let mut addresses = HostAddresses::default();
+        for &address in view.advertised.as_slice() {
+            let up = if address.is_ipv4() { link.v4 } else { link.v6 };
+            if up {
+                addresses.push(address);
+            }
+        }
+        (!addresses.is_empty()).then_some(HostTold { label, addresses })
+    }
+
+    /// The host label clients are told the link at `at` reaches this
+    /// computer at: the one the decoder said its record stands under, else
+    /// the one asked for.
+    fn host_label(&self, at: usize) -> Option<HostLabel> {
+        let link = &self.links[at];
+        link.claimed
+            .clone()
+            .or_else(|| link.host.as_ref().map(|host| host.label.clone()))
+    }
+
+    /// Forget what the link at `at` announced, which went down with it:
+    /// every publication live there lapses, and the next edge up starts its
+    /// host record afresh.
+    fn forget_announcements(&mut self, at: usize) {
+        let interface = self.links[at].name;
+        self.links[at].host = None;
+        self.links[at].claimed = None;
+        self.links[at].host_conflicted = false;
+        let Self {
+            publications,
+            sessions,
+            host,
+            ..
+        } = self;
+        publications.forget_link(&interface, &mut |publication, was| {
+            lapse(sessions, host, publication, interface, Some(was));
+        });
     }
 
     /// Send a control frame the decoder answers with `owed`, recording the
@@ -1342,11 +1866,17 @@ impl<L: SessionLauncher, S: Sink + Clone, H: Host> Front<L, S, H> {
 
     /// Send one control frame, reporting whether the decoder's queue took it.
     fn send_control(&mut self, frame: &ToDecoder<'_>) -> bool {
-        let mut bytes = [0u8; ASK_HEADER_LEN + NAME_MAX];
+        let mut bytes = [0u8; CONTROL_MAX];
         let Some(len) = frame.encode(&mut bytes) else {
             return false;
         };
-        match self.decoder.send(&bytes[..len]) {
+        self.send_encoded(&bytes[..len])
+    }
+
+    /// Send one encoded control frame, reporting whether the decoder's queue
+    /// took it.
+    fn send_encoded(&mut self, bytes: &[u8]) -> bool {
+        match self.decoder.send(bytes) {
             Ok(()) => true,
             Err(SessionError::WorkerFailed) => {
                 self.forget_decoder();
@@ -1426,7 +1956,242 @@ impl<L: SessionLauncher, S: Sink + Clone, H: Host> Front<L, S, H> {
             FromDecoder::Stopped { question } => {
                 self.acknowledged(Owed::Stopped(question)) && self.questions.on_stopped(question)
             }
+            FromDecoder::Publication {
+                interface,
+                publication,
+                claim,
+                reported,
+            } => self.on_publication(interface, (publication, claim), reported),
+            FromDecoder::HostConflicted { interface, claim } => {
+                self.on_host_conflicted(interface, claim)
+            }
+            FromDecoder::HostNamed {
+                interface,
+                claim,
+                label,
+            } => self.on_host_named(interface, claim, label),
+            // Said once, and only once asked.
+            FromDecoder::Retired => {
+                if self.retired || !matches!(self.retiring, Some((_, true))) {
+                    return false;
+                }
+                self.retired = true;
+                true
+            }
         }
+    }
+
+    /// The decoder reports where the publication named `wire` stands on
+    /// `interface`, as the publish frame `claim` asked; `false` when no
+    /// honest decoder reports it.
+    fn on_publication(
+        &mut self,
+        interface: [u8; IF_NAME_LEN],
+        (wire, claim): (u32, u64),
+        reported: Reported<'_>,
+    ) -> bool {
+        if !self.publications.issued(wire) || !self.issued(claim) {
+            return false;
+        }
+        let Some(at) = self.settled_link(&interface) else {
+            return true;
+        };
+        let host_label = self.host_label(at);
+        // Withdrawn from the link, or everywhere, since the decoder spoke.
+        let Some(publication) = self
+            .publications
+            .by_wire(wire)
+            .and_then(|index| self.publications.get_mut(index))
+        else {
+            return true;
+        };
+        let Some(on) = publication.on(&interface).cloned() else {
+            return true;
+        };
+        if claim != on.claim {
+            // Asked again since; a later claim than its own was never made.
+            return claim < on.claim;
+        }
+        // A name given up is never claimed again, and only the front decides
+        // a publication lapsed.
+        let (standing, label) = match (on.standing, reported) {
+            (Announcement::Conflicted, _) => return false,
+            (_, Reported::Live { label }) => (Announcement::Live, label),
+            (_, Reported::Conflicted) => (Announcement::Conflicted, &[][..]),
+        };
+        let renamed = standing == Announcement::Conflicted
+            || admits_rename(publication.instance.as_bytes(), label, NameKind::Instance);
+        let (Some(host_label), true, Ok(label)) = (host_label, renamed, ArrayVec::try_from(label))
+        else {
+            return false;
+        };
+        if publication
+            .set(OnLink {
+                standing,
+                label,
+                ..on
+            })
+            .is_err()
+        {
+            return true;
+        }
+        let (session, request, service) = (
+            publication.session,
+            publication.request,
+            publication.service,
+        );
+        let entry_standing = match reported {
+            Reported::Live { label } => Standing::Live {
+                label,
+                host: host_label.as_bytes(),
+            },
+            Reported::Conflicted => {
+                self.audit_interface(
+                    PUBLICATION_CONFLICTED,
+                    "discoveryd: a publication was given up to conflicting claims",
+                    interface,
+                    Some(service),
+                );
+                Standing::Conflicted
+            }
+        };
+        inform(
+            &mut self.sessions,
+            &mut self.host,
+            session,
+            request,
+            &Entry::Publication {
+                request,
+                interface,
+                standing: entry_standing,
+            },
+        );
+        true
+    }
+
+    /// The decoder gave up on `interface` the host record the host frame
+    /// `claim` last claimed or moved, and every publication there with it;
+    /// `false` when no honest decoder says so.
+    fn on_host_conflicted(&mut self, interface: [u8; IF_NAME_LEN], claim: u64) -> bool {
+        if !self.issued(claim) {
+            return false;
+        }
+        let Some(at) = self.settled_link(&interface) else {
+            return true;
+        };
+        let link = &mut self.links[at];
+        if claim > link.host_claim || (claim == link.host_claim && link.host.is_none()) {
+            return false;
+        }
+        // A claim since moved by a later host frame is the decoder's to claim
+        // afresh under that frame; the current one is given up until a new
+        // claim.
+        if claim == link.host_claim {
+            link.host = None;
+            link.claimed = None;
+            link.host_conflicted = true;
+        }
+        self.audit_interface(
+            HOST_CONFLICTED,
+            "discoveryd: this computer's name was given up to conflicting claims",
+            interface,
+            None,
+        );
+        // Every publication asked for under that record went with it, and is
+        // asked again under the next claim.
+        let Self {
+            publications,
+            sessions,
+            host,
+            ..
+        } = self;
+        publications.forget_host(&interface, claim, &mut |publication, was| {
+            if was != Announcement::Conflicted {
+                let request = publication.request;
+                inform(
+                    sessions,
+                    host,
+                    publication.session,
+                    request,
+                    &Entry::Publication {
+                        request,
+                        interface,
+                        standing: Standing::Conflicted,
+                    },
+                );
+            }
+        });
+        true
+    }
+
+    /// The decoder says the host record on `interface` stands under `label`
+    /// for the host frame `claim`; `false` when no honest decoder says so.
+    /// Every publication live there is told the label clients reach it at.
+    fn on_host_named(&mut self, interface: [u8; IF_NAME_LEN], claim: u64, label: &[u8]) -> bool {
+        if !self.issued(claim) {
+            return false;
+        }
+        let Some(at) = self.settled_link(&interface) else {
+            return true;
+        };
+        let link = &self.links[at];
+        if claim != link.host_claim {
+            // Moved by a later host frame, whose own naming follows.
+            return claim < link.host_claim;
+        }
+        let Some(asked) = &link.host else {
+            return false;
+        };
+        let Some(named) = HostLabel::of(label).filter(|named| {
+            admits_rename(asked.label.as_bytes(), named.as_bytes(), NameKind::Host)
+        }) else {
+            return false;
+        };
+        if link.claimed.as_ref() == Some(&named) {
+            return true;
+        }
+        self.links[at].claimed = Some(named.clone());
+        let Self {
+            publications,
+            sessions,
+            host,
+            ..
+        } = self;
+        for index in 0..publications.len() {
+            let Some(publication) = publications.get(index) else {
+                continue;
+            };
+            let Some(on) = publication
+                .on(&interface)
+                .filter(|on| on.standing == Announcement::Live)
+            else {
+                continue;
+            };
+            let request = publication.request;
+            inform(
+                sessions,
+                host,
+                publication.session,
+                request,
+                &Entry::Publication {
+                    request,
+                    interface,
+                    standing: Standing::Live {
+                        label: &on.label,
+                        host: named.as_bytes(),
+                    },
+                },
+            );
+        }
+        true
+    }
+
+    /// The index of the link named `interface`, when the decoder runs an
+    /// engine for it and has said everything about the one before.
+    fn settled_link(&self, interface: &[u8; IF_NAME_LEN]) -> Option<usize> {
+        self.links
+            .iter()
+            .position(|link| link.name == *interface && link.settled())
     }
 
     /// The link a datagram the decoder built at `at` may leave `interface`
@@ -1603,6 +2368,7 @@ impl<L: SessionLauncher, S: Sink + Clone, H: Host> Front<L, S, H> {
             DiscoveryRequest::Close { session } => {
                 let closed = self.sessions.close(session, owner)?;
                 self.unsubscribe_all(&closed);
+                self.end_publications_of(&closed, "its session closed");
                 status_ok(reply)
             }
             DiscoveryRequest::Start { session, query } => {
@@ -1614,6 +2380,9 @@ impl<L: SessionLauncher, S: Sink + Clone, H: Host> Front<L, S, H> {
                 for &question in &stopped.questions {
                     self.questions.unsubscribe(question, session, request);
                 }
+                if let Some(index) = self.publications.find(session, request) {
+                    self.end_publication(index, "stopped");
+                }
                 status_ok(reply)
             }
             DiscoveryRequest::Collect { session, capacity } => self.sessions.collect(
@@ -1622,7 +2391,274 @@ impl<L: SessionLauncher, S: Sink + Clone, H: Host> Front<L, S, H> {
                 usize::try_from(capacity).map_err(|_| Errno::OutOfRange)?,
                 reply,
             ),
+            DiscoveryRequest::Publish {
+                session,
+                instance,
+                service,
+                port,
+                txt,
+            } => {
+                let id = self.publish(now, origin, session, instance, service, port, txt)?;
+                encode_id_reply(Ok(id), reply)
+            }
         }
+    }
+
+    /// Admit one publication — attested, granted and owned — returning its
+    /// request id.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the caller's identity, its session, and each field of the publication"
+    )]
+    fn publish(
+        &mut self,
+        now: u64,
+        origin: &Origin,
+        session: u32,
+        instance: &[u8],
+        service: ServiceTypeField<'_>,
+        port: u16,
+        txt: &[u8],
+    ) -> Result<u32, Errno> {
+        let owner = origin.proc_id();
+        // Who: an application the kernel attests, never a claim on the wire.
+        let Some(app) = origin.app() else {
+            self.deny(origin, "publishing needs an attested application", None);
+            return Err(Errno::PermissionDenied);
+        };
+        let kind =
+            ServiceType::new(service.name, service.transport).map_err(|_| Errno::OutOfRange)?;
+        let instance = InstanceName::new(instance).map_err(|_| Errno::OutOfRange)?;
+        let txt = TxtRecord::new(txt).map_err(|_| Errno::OutOfRange)?;
+        // What: a type granted to that application.
+        if !self.grants.publishes(app, &kind) {
+            self.deny(origin, "publishing a type needs a grant for it", Some(kind));
+            return Err(Errno::PermissionDenied);
+        }
+        if self.retiring.is_some() {
+            return Err(Errno::Busy);
+        }
+        let account = self.sessions.owned(session, owner)?.uid();
+        if !self.sessions.has_room(session, owner)? || self.publications.full_for(account) {
+            return Err(Errno::LimitExceeded);
+        }
+        if !self.publishing.allow(Duration64::from_nanos(now), account) {
+            return Err(Errno::Busy);
+        }
+        // Where: a socket the caller itself serves the port from, watched so
+        // the announcement ends with it.
+        let sock_type = match kind.transport() {
+            Transport::Tcp => SocketType::Stream,
+            Transport::Udp => SocketType::Datagram,
+        };
+        let serving = match self.watch_port(owner, port, sock_type) {
+            Ok(serving) if !serving.is_empty() => serving,
+            Ok(_) => {
+                self.deny(
+                    origin,
+                    "publishing needs the caller to serve the port it names",
+                    Some(kind),
+                );
+                return Err(Errno::PermissionDenied);
+            }
+            Err(err) => return Err(err),
+        };
+        let request = match self.sessions.add_request(session, owner, Subscribed::new()) {
+            Ok(request) => request,
+            Err(err) => {
+                self.unwatch_all(&serving);
+                return Err(err);
+            }
+        };
+        let admitted = Admitted {
+            session,
+            request,
+            owner,
+            account,
+            service: kind,
+            instance,
+            port,
+            txt,
+            serving: serving.clone(),
+        };
+        if let Err(err) = self.publications.admit(admitted) {
+            self.unwatch_all(&serving);
+            let _ = self.sessions.remove_request(session, owner, request);
+            return Err(err);
+        }
+        self.audit_publication(
+            PUBLISHED,
+            "discoveryd: publication admitted",
+            account,
+            (kind, port),
+            None,
+        );
+        Ok(request)
+    }
+
+    /// The sockets `owner` serves `port` from, a watch on each shared with
+    /// its other publications on it: none when it serves the port in neither
+    /// family.
+    ///
+    /// # Errors
+    ///
+    /// The stack's refusal of a watch for any reason but the port not being
+    /// served, and [`Errno::OutOfMemory`] when a watch cannot be held; no
+    /// watch is kept.
+    fn watch_port(
+        &mut self,
+        owner: ProcId,
+        port: u16,
+        kind: SocketType,
+    ) -> Result<ArrayVec<Serving, 2>, Errno> {
+        let mut serving = ArrayVec::<Serving, 2>::new();
+        for family in [NetAddrFamily::V4, NetAddrFamily::V6] {
+            let watched = match self.publications.share_watch(owner, family, port, kind) {
+                Some(shared) => Ok(shared),
+                // The stack says the same however the port is not served.
+                None => match self.host.watch_endpoint(owner, family, port, kind) {
+                    Err(Errno::NotFound) => continue,
+                    Err(err) => Err(err),
+                    Ok(watched) => {
+                        let fresh = Serving {
+                            watch: watched.watch,
+                            local: watched.local,
+                        };
+                        self.publications
+                            .add_watch(owner, kind, fresh)
+                            .map(|()| fresh)
+                            .inspect_err(|_| self.host.unwatch(fresh.watch))
+                    }
+                },
+            };
+            match watched {
+                Ok(socket) => {
+                    let _ = serving.try_push(socket);
+                }
+                Err(err) => {
+                    self.unwatch_all(&serving);
+                    return Err(err);
+                }
+            }
+        }
+        Ok(serving)
+    }
+
+    /// Give up one publication's use of each of `serving`'s watches, ending
+    /// every watch no publication uses any longer.
+    fn unwatch_all(&mut self, serving: &[Serving]) {
+        for socket in serving {
+            if self.publications.release_watch(socket.watch) {
+                self.host.unwatch(socket.watch);
+            }
+        }
+    }
+
+    /// End the live publication at `index`, ending each watch no other
+    /// publication uses; the decoder is told to withdraw it from every link
+    /// as the queue allows.
+    fn end_publication(&mut self, index: usize, why: &'static str) {
+        let Some(publication) = self.publications.get(index) else {
+            return;
+        };
+        let (account, endpoint) = (publication.account, (publication.service, publication.port));
+        for watch in self.publications.end(index) {
+            self.host.unwatch(watch);
+        }
+        self.audit_publication(
+            PUBLICATION_WITHDRAWN,
+            "discoveryd: publication withdrawn",
+            account,
+            endpoint,
+            Some(why),
+        );
+    }
+
+    /// Withdraw every publication `session` held.
+    fn end_publications_of(&mut self, session: &Session, why: &'static str) {
+        for request in session.requests() {
+            if let Some(index) = self.publications.find(session.id(), request.id) {
+                self.end_publication(index, why);
+            }
+        }
+    }
+
+    /// Audit one publication's admission or withdrawal: its account, its
+    /// type and port, and why it went.
+    fn audit_publication(
+        &self,
+        id: tairix_log::EventId,
+        message: &'static str,
+        account: u32,
+        (service, port): (ServiceType, u16),
+        why: Option<&'static str>,
+    ) {
+        let mut rendered = ArrayString::<MAX_SERVICE_TYPE_TEXT_LEN>::new();
+        let _ = core::fmt::Write::write_fmt(&mut rendered, format_args!("{service}"));
+        tairix_log::log(
+            &self.sink,
+            &Event {
+                level: Level::Info,
+                id,
+                message,
+                fields: &[
+                    Field {
+                        key: "uid",
+                        value: FieldValue::UnsignedInt(u64::from(account)),
+                    },
+                    Field {
+                        key: "service",
+                        value: FieldValue::Str(rendered.as_str()),
+                    },
+                    Field {
+                        key: "port",
+                        value: FieldValue::UnsignedInt(u64::from(port)),
+                    },
+                    Field {
+                        key: "reason",
+                        value: FieldValue::Str(why.unwrap_or("")),
+                    },
+                ],
+            },
+        );
+    }
+
+    /// Audit a name given up on `interface`.
+    fn audit_interface(
+        &self,
+        id: tairix_log::EventId,
+        message: &'static str,
+        interface: [u8; IF_NAME_LEN],
+        service: Option<ServiceType>,
+    ) {
+        let mut rendered = ArrayString::<MAX_SERVICE_TYPE_TEXT_LEN>::new();
+        if let Some(service) = service {
+            let _ = core::fmt::Write::write_fmt(&mut rendered, format_args!("{service}"));
+        }
+        let end = interface
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(IF_NAME_LEN);
+        tairix_log::log(
+            &self.sink,
+            &Event {
+                level: Level::Warn,
+                id,
+                message,
+                fields: &[
+                    Field {
+                        key: "interface",
+                        value: FieldValue::Str(
+                            core::str::from_utf8(&interface[..end]).unwrap_or(""),
+                        ),
+                    },
+                    Field {
+                        key: "service",
+                        value: FieldValue::Str(rendered.as_str()),
+                    },
+                ],
+            },
+        );
     }
 
     /// Admit and start one request, returning its id.
@@ -1643,7 +2679,7 @@ impl<L: SessionLauncher, S: Sink + Clone, H: Host> Front<L, S, H> {
             Needs::Type(service) => {
                 let granted = origin
                     .app()
-                    .is_some_and(|app| self.grants.allows(app, &service));
+                    .is_some_and(|app| self.grants.browses(app, &service));
                 if !(everything || granted) {
                     self.deny(
                         origin,
@@ -1717,7 +2753,7 @@ impl<L: SessionLauncher, S: Sink + Clone, H: Host> Front<L, S, H> {
     /// Audit a refused request, naming what the caller lacked and the type it
     /// asked for — never whether anyone else holds it.
     fn deny(&self, origin: &Origin, reason: &'static str, service: Option<ServiceType>) {
-        let mut rendered = ArrayString::<24>::new();
+        let mut rendered = ArrayString::<MAX_SERVICE_TYPE_TEXT_LEN>::new();
         if let Some(service) = service {
             let _ = core::fmt::Write::write_fmt(&mut rendered, format_args!("{service}"));
         }
@@ -1758,6 +2794,24 @@ impl<L: SessionLauncher, S: Sink + Clone, H: Host> Front<L, S, H> {
             link.told = Told::Down;
             link.pending = 0;
         }
+        for link in &mut self.links {
+            link.host = None;
+            link.claimed = None;
+            link.host_conflicted = false;
+        }
+        let Self {
+            publications,
+            sessions,
+            host,
+            ..
+        } = self;
+        publications.forget_decoder(&mut |publication, interface, was| {
+            lapse(sessions, host, publication, interface, Some(was));
+        });
+        // A replacement withdraws nothing it never announced.
+        if let Some((until, _)) = self.retiring {
+            self.retiring = Some((until, false));
+        }
         let Self {
             questions,
             sessions,
@@ -1791,6 +2845,44 @@ fn flush_request<H: Host>(
     ring(sessions, host, session, rung);
 }
 
+/// Queue `entry` for request `request` of `session`, ringing it when it was
+/// quiet.
+fn inform<H: Host>(
+    sessions: &mut Sessions,
+    host: &mut H,
+    session: u32,
+    request: u32,
+    entry: &Entry<'_>,
+) {
+    let queued = sessions.queue(session, request, entry);
+    ring(sessions, host, session, queued.ring);
+}
+
+/// Tell `publication`'s request it lapsed on `interface`, when it was live
+/// there.
+fn lapse<H: Host>(
+    sessions: &mut Sessions,
+    host: &mut H,
+    publication: &Publication,
+    interface: [u8; IF_NAME_LEN],
+    was: Option<Announcement>,
+) {
+    if was == Some(Announcement::Live) {
+        let request = publication.request;
+        inform(
+            sessions,
+            host,
+            publication.session,
+            request,
+            &Entry::Publication {
+                request,
+                interface,
+                standing: Standing::Lapsed,
+            },
+        );
+    }
+}
+
 /// Ring `session` on the port `rung` names, when queueing for it asked for a
 /// doorbell, and record how the post went.
 fn ring<H: Host>(sessions: &mut Sessions, host: &mut H, session: u32, rung: Option<u64>) {
@@ -1800,11 +2892,49 @@ fn ring<H: Host>(sessions: &mut Sessions, host: &mut H, session: u32, rung: Opti
     }
 }
 
+/// Where a link's host record sends peers: the families it carries, and the
+/// addresses the link holds.
+#[derive(Clone, Copy)]
+struct Reach {
+    v4: bool,
+    v6: bool,
+    held: HostAddresses,
+}
+
+impl Reach {
+    /// The reach of `host` on a link holding `held`, when it announces one.
+    fn of(host: Option<&HostTold>, held: Option<HostAddresses>) -> Option<Self> {
+        let (v4, v6) = host?.families();
+        Some(Self {
+            v4,
+            v6,
+            held: held?,
+        })
+    }
+
+    /// Whether `publication`'s owner serves its port in every family the
+    /// record carries: the stack keeps each family's ports apart, so a peer
+    /// sent to one it does not serve could reach another process.
+    fn reaches(&self, publication: &Publication) -> bool {
+        let served = |family| {
+            publication
+                .serving
+                .iter()
+                .any(|socket| socket.local.family == family && socket.reached_from(&self.held))
+        };
+        (self.v4 || self.v6)
+            && (!self.v4 || served(NetAddrFamily::V4))
+            && (!self.v6 || served(NetAddrFamily::V6))
+    }
+}
+
 /// The interface an answer entry names.
 fn entry_interface(entry: &Entry<'_>) -> Option<[u8; IF_NAME_LEN]> {
     match entry {
-        Entry::Answer { interface, .. } | Entry::Flush { interface, .. } => Some(*interface),
-        Entry::Lost { .. } => None,
+        Entry::Answer { interface, .. }
+        | Entry::Flush { interface, .. }
+        | Entry::Publication { interface, .. } => Some(*interface),
+        Entry::Lost { .. } | Entry::Released { .. } => None,
     }
 }
 

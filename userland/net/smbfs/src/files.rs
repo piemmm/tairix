@@ -25,7 +25,7 @@ use tairix_smb::file::info::{
 use tairix_smb::file::io::{
     CloseRequest, FlushRequest, ReadRequest, ReadResponse, WriteRequest, WriteResponse,
 };
-use tairix_smb::file::lease::{BreakNotice, Lease, LeaseAck, LeaseKey, LeaseState};
+use tairix_smb::file::lease::{BreakNotice, Lease, LeaseAck, LeaseKey, LeaseState, LeaseVersion};
 use tairix_smb::file::name::SharePath;
 use tairix_smb::file::{credit_charge, FileAttributes, FileId, FileTimes, NO_FILE};
 use tairix_smb::header::{Command, Flags, Header};
@@ -213,6 +213,7 @@ const fn lease(key: LeaseKey, state: LeaseState) -> Lease {
         parent: None,
         epoch: 0,
         breaking: false,
+        version: LeaseVersion::Two,
     }
 }
 
@@ -768,16 +769,12 @@ impl Files {
         let held = self.handle(handle)?;
         let file_id = held.file_id.ok_or(SmbError::Protocol)?;
         if let Planned::Page(_) = planned {
-            let query = QueryDirectoryRequest {
-                flags: if held.started {
-                    ListingFlags::NONE
-                } else {
-                    ListingFlags::RESTART_SCANS
-                },
-                file_index: 0,
-                file_id,
-                output_length: PAGE_LEN,
+            let flags = if held.started {
+                ListingFlags::NONE
+            } else {
+                ListingFlags::RESTART_SCANS
             };
+            let query = QueryDirectoryRequest::everything(flags, file_id, PAGE_LEN);
             let body = |enc: &mut Encoder| query.encode(enc);
             let request = alone(
                 Command::QueryDirectory,
@@ -1121,6 +1118,7 @@ fn space(client: &mut Client, tree: u32) -> Result<Vec<Ticket>, SmbError> {
         class: Class::FsFullSize,
         output_length: u32::try_from(FsFullSize::LEN).unwrap_or(u32::MAX),
         file_id: NO_FILE,
+        additional: 0,
     };
     let body = |enc: &mut Encoder| query.encode(enc);
     let middle: Middle<'_> = (Command::QueryInfo, &body, 1);

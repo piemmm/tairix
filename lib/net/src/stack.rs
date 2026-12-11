@@ -63,7 +63,7 @@ use crate::frag::{FragKey, PushOutcome, Reassembler, ReassemblyConfig};
 use crate::icmp::{
     error_allowed, ErrorContext, IcmpContext, IcmpEcho, IcmpError, IcmpErrorKind, IcmpMessage,
 };
-use crate::iface::{Iface, IfaceAction, IfaceConfig, TempAddrSource};
+use crate::iface::{Iface, IfaceAction, IfaceConfig, TempAddrSource, LOOPBACK_V4, LOOPBACK_V6};
 use crate::igmp::{IgmpMessage, PROTOCOL_IGMP};
 use crate::ipv4::{Ipv4Header, IPV4_HEADER_LEN, PROTOCOL_ICMP};
 use crate::ipv6::{
@@ -827,6 +827,10 @@ pub struct Stack {
     dhcp6: Option<Dhcp6Driver>,
     /// Recycled byte buffers backing the allocation-free hot path.
     bufs: BufPool,
+    /// Whether this is the host's loopback interface: only this host
+    /// sends on it, so it resolves no neighbour and takes every packet
+    /// addressed to a local address.
+    loopback: bool,
 }
 
 /// Largest TCP super-segment payload the engine will hand the device for
@@ -901,6 +905,7 @@ impl Stack {
             counters: StackCounters::default(),
             dhcp: None,
             dhcp6: None,
+            loopback: config.iface.loopback,
         })
     }
 
@@ -958,6 +963,9 @@ impl Stack {
     /// destination needs no next hop.
     #[must_use]
     pub fn is_on_link(&self, peer: IpAddr) -> bool {
+        if self.loopback {
+            return true;
+        }
         match peer {
             IpAddr::V4(v4) => v4.is_link_local() || self.routes_v4.is_on_link(v4),
             IpAddr::V6(v6) => is_unicast_link_local(&v6) || self.routes_v6.is_on_link(v6),
@@ -1135,6 +1143,8 @@ impl Stack {
         if !enabled {
             self.iface.clear_ipv4();
             self.routes_v4 = RoutingTable::new();
+        } else if self.loopback {
+            let _ = self.iface.set_ipv4(LOOPBACK_V4.0, LOOPBACK_V4.1);
         }
     }
 
@@ -1281,7 +1291,7 @@ impl Stack {
         // The device's checksum assurance is honoured only when the stack
         // opted into the offload; a per-frame claim is otherwise ignored.
         let check = if rx.checksum_validated && self.rx_csum_offload {
-            ChecksumCheck::DeviceValidated
+            ChecksumCheck::Validated
         } else {
             ChecksumCheck::Verify
         };
@@ -1348,6 +1358,11 @@ impl Stack {
             self.counters.rx_dropped += 1;
             return;
         };
+        // 127.0.0.0/8 never appears off the host (RFC 1122 §3.2.1.3).
+        if !self.loopback && (header.source.is_loopback() || header.destination.is_loopback()) {
+            self.counters.rx_dropped += 1;
+            return;
+        }
         // A DHCP reply reaches the client before any address is configured
         // — it is broadcast to 255.255.255.255 (or unicast to the leased
         // address during renewal). Intercept it here, ahead of the
@@ -1365,10 +1380,9 @@ impl Stack {
             return;
         };
         let broadcast = self.accepts_v4_broadcast(header.destination);
-        if header.destination != our_v4
-            && !self.accepts_v4_multicast(header.destination)
-            && !broadcast
-        {
+        let local = header.destination == our_v4
+            || (self.loopback && is_unicast(IpAddr::V4(header.destination)));
+        if !local && !self.accepts_v4_multicast(header.destination) && !broadcast {
             self.counters.rx_dropped += 1;
             return;
         }
@@ -1580,10 +1594,9 @@ impl Stack {
     /// [`StackEvent::IcmpErrorReceived`]. Whether the request was ours is
     /// decided by its quoted source, never by the identifier alone.
     fn error_event(&self, reporter: IpAddr, error: &IcmpError<'_>) -> StackEvent {
-        let ours = error.quoted_echo().filter(|quoted| match quoted.source {
-            IpAddr::V4(source) => self.iface.ipv4().is_some_and(|(own, _)| own == source),
-            IpAddr::V6(source) => self.iface.is_assigned(source),
-        });
+        let ours = error
+            .quoted_echo()
+            .filter(|quoted| self.owns(quoted.source));
         match ours {
             Some(quoted) => StackEvent::EchoError {
                 reporter,
@@ -1622,6 +1635,11 @@ impl Stack {
             return;
         };
         let dest = header.destination;
+        // ::1 is never sent off the host (RFC 4291 §2.5.3).
+        if !self.loopback && (header.source.is_loopback() || dest.is_loopback()) {
+            self.counters.rx_dropped += 1;
+            return;
+        }
         let dest_is_multicast = dest.is_multicast();
         // A DHCPv6 server reply (UDP source 547 → destination 546) is
         // delivered to the interface's link-local address. Intercept it
@@ -1635,7 +1653,7 @@ impl Stack {
         {
             return;
         }
-        let for_us = self.iface.is_assigned(dest)
+        let for_us = self.owns(IpAddr::V6(dest))
             || self.iface.is_tentative(dest)
             || dest == ALL_NODES
             || self.is_our_solicited_node(dest)
@@ -2130,6 +2148,12 @@ impl Stack {
         offload: TxOffload,
         now: Duration64,
     ) {
+        if self.loopback {
+            let mac = self.mac;
+            self.push_frame_offloaded(out, mac, ethertype, &packet, offload);
+            self.bufs.give(packet);
+            return;
+        }
         match self.neighbors.lookup(next_hop, now) {
             LookupResult::Send(mac) => {
                 self.push_frame_offloaded(out, mac, ethertype, &packet, offload);
@@ -2370,7 +2394,7 @@ impl Stack {
     /// harmless on a plain interface (a redundant announcement) and does
     /// nothing while the link is down.
     pub fn announce_presence(&mut self, out: &mut StackOutput, now: Duration64) {
-        if !self.link_up {
+        if !self.link_up || self.loopback {
             return;
         }
         if let Some((our_v4, _)) = self.iface.ipv4() {
@@ -2392,8 +2416,47 @@ impl Stack {
     /// RFC 6724 source selection over the interface's usable
     /// addresses.
     fn source_for_v6(&self, dest: Ipv6Addr) -> Option<Ipv6Addr> {
+        if self.sends_from_destination(IpAddr::V6(dest)) {
+            return Some(dest);
+        }
         let candidates: Vec<CandidateAddr> = self.iface.candidates();
         crate::route::select_source(&candidates, dest)
+    }
+
+    /// The IPv4 source for a datagram to `dest`.
+    fn source_v4(&self, dest: Ipv4Addr) -> Option<Ipv4Addr> {
+        let (own, _) = self.iface.ipv4()?;
+        Some(if self.sends_from_destination(IpAddr::V4(dest)) {
+            dest
+        } else {
+            own
+        })
+    }
+
+    /// Whether a packet to `dest` leaves from `dest` itself: on the loopback
+    /// interface, a local address outside its own prefixes is answered from,
+    /// so a connection to this host's own address names that address at
+    /// both ends.
+    fn sends_from_destination(&self, dest: IpAddr) -> bool {
+        self.loopback
+            && is_unicast(dest)
+            && match dest {
+                IpAddr::V4(v4) => !v4.is_loopback(),
+                IpAddr::V6(v6) => v6 != LOOPBACK_V6.0,
+            }
+    }
+
+    /// Whether `addr` is this interface's: one it holds, or, on the
+    /// loopback interface, any unicast address, since only this host sends
+    /// there and it sends only to its own addresses.
+    fn owns(&self, addr: IpAddr) -> bool {
+        if self.loopback && is_unicast(addr) {
+            return true;
+        }
+        match addr {
+            IpAddr::V4(v4) => self.iface.ipv4().is_some_and(|(own, _)| own == v4),
+            IpAddr::V6(v6) => self.iface.is_assigned(v6),
+        }
     }
 
     /// The next hop for a unicast IPv6 destination: the destination
@@ -2401,7 +2464,7 @@ impl Stack {
     /// link-local), a route's gateway, or a reachable-preferred
     /// default router (RFC 4861 §5.2, §6.3.6).
     fn next_hop_v6(&mut self, dest: Ipv6Addr, _now: Duration64) -> Option<Ipv6Addr> {
-        if is_unicast_link_local(&dest) {
+        if self.loopback || is_unicast_link_local(&dest) {
             return Some(dest);
         }
         if let Some(route) = self.routes_v6.lookup(dest) {
@@ -2418,6 +2481,9 @@ impl Stack {
 
     /// The next hop for a unicast IPv4 destination.
     fn next_hop_v4(&self, dest: Ipv4Addr) -> Option<Ipv4Addr> {
+        if self.loopback {
+            return Some(dest);
+        }
         let route = self.routes_v4.lookup(dest)?;
         Some(route.next_hop.unwrap_or(dest))
     }
@@ -2812,7 +2878,7 @@ impl Stack {
         // Reply from the invoked address when it is ours; otherwise
         // select a source for the reporter.
         let source = if !invoking.destination.is_multicast()
-            && self.iface.is_assigned(invoking.destination)
+            && self.owns(IpAddr::V6(invoking.destination))
         {
             invoking.destination
         } else {
@@ -2871,7 +2937,7 @@ impl Stack {
         }
         match probe.dest {
             IpAddr::V4(dest) => {
-                let Some((source, _)) = self.iface.ipv4() else {
+                let Some(source) = self.source_v4(dest) else {
                     return Err(SendError::NoSourceAddress);
                 };
                 if self.next_hop_v4(dest).is_none() {
@@ -2985,7 +3051,7 @@ impl Stack {
                 if dest.is_broadcast() || dest.is_unspecified() {
                     return Err(SendError::NotUnicast);
                 }
-                let Some((source, _)) = self.iface.ipv4() else {
+                let Some(source) = self.source_v4(dest) else {
                     return Err(SendError::NoSourceAddress);
                 };
                 if !dest.is_multicast() && self.next_hop_v4(dest).is_none() {
@@ -3117,7 +3183,7 @@ impl Stack {
         }
         let (mtu, ip_header) = match dest {
             IpAddr::V4(d) => {
-                self.iface.ipv4()?;
+                self.source_v4(d)?;
                 self.next_hop_v4(d)?;
                 (self.link_mtu, IPV4_HEADER_LEN)
             }
@@ -3260,7 +3326,7 @@ impl Stack {
         let tcp_header_len = tcp::TCP_HEADER_LEN + meta.options.wire_len();
         match dest {
             IpAddr::V4(dest) => {
-                let Some((source, _)) = self.iface.ipv4() else {
+                let Some(source) = self.source_v4(dest) else {
                     return Err(SendError::NoSourceAddress);
                 };
                 if self.next_hop_v4(dest).is_none() {
@@ -4060,6 +4126,10 @@ impl Stack {
         now: Duration64,
     ) {
         let _ = now;
+        // No router listens on the loopback interface.
+        if self.loopback {
+            return;
+        }
         let Some((our_v4, _)) = self.iface.ipv4() else {
             return;
         };
@@ -4115,6 +4185,9 @@ impl Stack {
         report: MembershipReport<Ipv6Addr>,
         now: Duration64,
     ) {
+        if self.loopback {
+            return;
+        }
         // A link-local source is required for MLD (RFC 3810 §5.2.13);
         // `source_for_v6` selects one for the link-local report group.
         let Some(source) = self.source_for_v6(ALL_MLDV2_ROUTERS) else {
@@ -4341,3 +4414,7 @@ impl Stack {
 #[cfg(test)]
 #[path = "stack_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "stack_loopback_tests.rs"]
+mod loopback_tests;

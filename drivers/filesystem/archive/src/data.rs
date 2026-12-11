@@ -18,7 +18,7 @@ use alloc::vec::Vec;
 use tairix_abi::volume::{ARCHIVE_REGION, ARCHIVE_STAGING};
 use tairix_abi::DriverError;
 use tairix_compress::inflate::Checkpoint;
-use tairix_compress::{arc, bzip2};
+use tairix_compress::{arc, bzip2, implode};
 use tairix_dfs::image::{Layout, TRACK_LEN};
 use tairix_fsserve::VolumeAccess;
 
@@ -51,6 +51,14 @@ pub(crate) enum Coding {
         skip: u8,
         /// How the stream is coded.
         method: arc::Method,
+    },
+    /// PKZIP's imploding, `packed` bytes of it, as `flags` say: a zip
+    /// member.
+    Imploded {
+        /// The compressed length.
+        packed: u64,
+        /// Its dictionary and trees.
+        flags: implode::Flags,
     },
     /// At `at` of the decoded stream the whole archive is: a member of a
     /// compressed tar, or a lone compressed file.
@@ -156,6 +164,7 @@ impl Archived {
             Coding::Deflate { packed }
             | Coding::Bzip2 { packed }
             | Coding::Arc { packed, .. }
+            | Coding::Imploded { packed, .. }
             | Coding::Refused { packed, .. } => packed,
         }
     }
@@ -457,6 +466,7 @@ enum Decoding {
     Inflate(Inflate),
     Bunzip(Bunzip),
     Arc(Heap<arc::Decoder<Vec<u32>, Vec<u8>>>),
+    Implode(Heap<implode::Decoder<Vec<u8>>>),
 }
 
 /// One member being decoded in order.
@@ -754,7 +764,10 @@ impl Cursors {
                     Err(DriverError::MediumError)
                 };
             }
-            Coding::Deflate { .. } | Coding::Bzip2 { .. } | Coding::Arc { .. } => {}
+            Coding::Deflate { .. }
+            | Coding::Bzip2 { .. }
+            | Coding::Arc { .. }
+            | Coding::Imploded { .. } => {}
         }
         self.clock += 1;
         let clock = self.clock;
@@ -1005,9 +1018,23 @@ impl Cursor {
                 let at = archived.at.checked_add(skip).ok_or(DriverError::BadMagic)?;
                 (arc_decoding(method)?, Input::new(at, stream)?)
             }
-            (Coding::Deflate { .. } | Coding::Bzip2 { .. } | Coding::Arc { .. }, _) => {
-                return Err(DriverError::DeviceFault)
+            (Coding::Imploded { packed, flags }, None) => {
+                let window = tairix_util::fallible::filled(implode::WINDOW, 0u8)
+                    .ok_or(DriverError::OutOfMemory)?;
+                let decoder =
+                    implode::Decoder::new(window, flags).map_err(|_| DriverError::DeviceFault)?;
+                (
+                    Decoding::Implode(Heap::new(decoder)?),
+                    Input::new(archived.at, packed)?,
+                )
             }
+            (
+                Coding::Deflate { .. }
+                | Coding::Bzip2 { .. }
+                | Coding::Arc { .. }
+                | Coding::Imploded { .. },
+                _,
+            ) => return Err(DriverError::DeviceFault),
             (
                 Coding::Stored
                 | Coding::Refused { .. }
@@ -1052,6 +1079,14 @@ impl Cursor {
                 bunzip(decoder, regions, &mut self.input, &mut out[..room], wants)?
             }
             Decoding::Arc(decoder) => {
+                let mut bytes = ByteInput::new(&mut self.input, regions);
+                let got = decoder
+                    .get()?
+                    .read(&mut bytes, &mut out[..room])
+                    .map_err(|_| bytes.fault_or(DriverError::MediumError))?;
+                (got, None)
+            }
+            Decoding::Implode(decoder) => {
                 let mut bytes = ByteInput::new(&mut self.input, regions);
                 let got = decoder
                     .get()?

@@ -25,8 +25,8 @@ fn counter() -> impl FnMut() -> u32 {
     }
 }
 
-/// Build a server reply (OFFER/ACK/NAK) for `xid`/`MAC` with the given
-/// options, exercising the same encoding a real server would.
+/// A server reply (OFFER/ACK/NAK) for `xid`/`MAC` with the given options,
+/// written by the shared server side.
 fn server_reply(
     msg: MessageType,
     xid: u32,
@@ -34,34 +34,49 @@ fn server_reply(
     server_id: Option<Ipv4Addr>,
     lease_secs: Option<u32>,
 ) -> Vec<u8> {
-    let mut out = alloc::vec![0u8; 512];
-    out[0] = 2; // BOOTREPLY
-    out[1] = 1; // Ethernet
-    out[2] = 6; // hlen
-    out[4..8].copy_from_slice(&xid.to_be_bytes());
-    out[16..20].copy_from_slice(&yiaddr.octets());
-    out[28..34].copy_from_slice(&MAC.0);
-    out[236..240].copy_from_slice(&[99, 130, 83, 99]);
-    let mut i = 240;
-    let mut opt = |i: &mut usize, code: u8, data: &[u8]| {
-        out[*i] = code;
-        out[*i + 1] = u8::try_from(data.len()).expect("option data fits a byte");
-        out[*i + 2..*i + 2 + data.len()].copy_from_slice(data);
-        *i += 2 + data.len();
+    reply_with(msg, (xid, yiaddr), (server_id, lease_secs), &[])
+}
+
+/// [`server_reply`] carrying `extra` options after its own.
+fn reply_with(
+    msg: MessageType,
+    (xid, yiaddr): (u32, Ipv4Addr),
+    (server_id, lease_secs): (Option<Ipv4Addr>, Option<u32>),
+    extra: &[(u8, &[u8])],
+) -> Vec<u8> {
+    let (id, mask, router, dns, ntp) = (
+        server_id.map(|id| id.octets()),
+        MASK.octets(),
+        SERVER.octets(),
+        DNS.octets(),
+        NTP.octets(),
+    );
+    let lease = lease_secs.map(u32::to_be_bytes);
+    let mut options: Vec<(u8, &[u8])> = Vec::new();
+    if let Some(id) = &id {
+        options.push((opt::SERVER_ID, id));
+    }
+    options.extend_from_slice(&[
+        (opt::SUBNET_MASK, &mask[..]),
+        (opt::ROUTER, &router[..]),
+        (opt::DOMAIN_NAME_SERVER, &dns[..]),
+        (opt::NTP_SERVER, &ntp[..]),
+    ]);
+    if let Some(lease) = &lease {
+        options.push((opt::LEASE_TIME, lease));
+    }
+    options.extend_from_slice(extra);
+    let reply = server::ServerReply {
+        message_type: msg,
+        xid,
+        your_addr: yiaddr,
+        chaddr: MAC,
+        options: &options,
     };
-    opt(&mut i, 53, &[msg.code()]);
-    if let Some(id) = server_id {
-        opt(&mut i, 54, &id.octets());
-    }
-    opt(&mut i, 1, &MASK.octets());
-    opt(&mut i, 3, &SERVER.octets());
-    opt(&mut i, 6, &DNS.octets());
-    opt(&mut i, opt::NTP_SERVER, &NTP.octets());
-    if let Some(l) = lease_secs {
-        opt(&mut i, 51, &l.to_be_bytes());
-    }
-    out[i] = 255;
-    out.truncate(i + 1);
+    // As long as the client says it can reassemble, which a server may use.
+    let mut out = alloc::vec![0u8; usize::from(MAX_MESSAGE_SIZE_ADVERTISED)];
+    let len = server::write_reply(&reply, &mut out).expect("the reply fits");
+    out.truncate(len);
     out
 }
 
@@ -194,17 +209,16 @@ fn the_parameter_request_list_asks_for_the_time_servers() {
 fn a_time_server_option_past_the_fixed_bound_is_dropped_whole() {
     // Five addresses offered, four the fixed capacity admits: the excess is
     // ignored rather than sizing anything on the server's word.
-    let mut bytes = server_reply(MessageType::Ack, 0x1234, LEASED, Some(SERVER), Some(60));
-    let end = bytes.len() - 1;
     let mut wide = Vec::new();
     for last in 1..=5u8 {
         wide.extend_from_slice(&Ipv4Addr::new(10, 0, 0, last).octets());
     }
-    bytes.truncate(end);
-    bytes.push(opt::NTP_SERVER);
-    bytes.push(u8::try_from(wide.len()).expect("fits"));
-    bytes.extend_from_slice(&wide);
-    bytes.push(opt::END);
+    let bytes = reply_with(
+        MessageType::Ack,
+        (0x1234, LEASED),
+        (Some(SERVER), Some(60)),
+        &[(opt::NTP_SERVER, &wide)],
+    );
     let reply = DhcpReply::parse(&bytes, 0x1234, MAC).expect("parse");
     assert_eq!(
         reply.ntp_servers.len(),
@@ -216,13 +230,12 @@ fn a_time_server_option_past_the_fixed_bound_is_dropped_whole() {
 
 #[test]
 fn a_truncated_trailing_time_server_address_is_ignored() {
-    let mut bytes = server_reply(MessageType::Ack, 0x1234, LEASED, Some(SERVER), Some(60));
-    let end = bytes.len() - 1;
-    bytes.truncate(end);
-    bytes.push(opt::NTP_SERVER);
-    bytes.push(6);
-    bytes.extend_from_slice(&[10, 0, 0, 9, 10, 0]);
-    bytes.push(opt::END);
+    let bytes = reply_with(
+        MessageType::Ack,
+        (0x1234, LEASED),
+        (Some(SERVER), Some(60)),
+        &[(opt::NTP_SERVER, &[10, 0, 0, 9, 10, 0])],
+    );
     let reply = DhcpReply::parse(&bytes, 0x1234, MAC).expect("parse");
     assert_eq!(
         reply.ntp_servers.as_slice(),

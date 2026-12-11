@@ -220,33 +220,112 @@ impl MemoryPause {
     }
 }
 
-/// Who alone may bind a reserved rendezvous id.
+/// Who alone may bind a reserved rendezvous id: each a holder the kernel can
+/// prove, never merely the system account, which every driver runs as.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum EndpointOwner {
     /// The service running as this account
     /// ([`crate::system_account`]).
     Account(u32),
-    /// A process running as the system account: init, a driver, or the
-    /// kernel's own threads.
-    System,
+    /// One of the kernel's own services
+    /// ([`crate::process::is_kernel_identity`]).
+    Kernel,
+    /// Init ([`crate::process::INIT_PID`]).
+    Init,
+    /// A driver the kernel loaded from this service's class of the driver
+    /// store.
+    Driver(DriverService),
+    /// The driver holding the node duty the id names — a link supplier's
+    /// role or a device's channel — which the kernel proves for each id.
+    NodeDuty,
     /// The holder of a live seat lease: the desktop session, serving the
     /// seat it owns.
     Seat,
-    /// No process: the service it is for has no account yet.
-    Nobody,
+}
+
+/// What the kernel attests of a process binding a reserved id, resolved
+/// from its own records and never from anything the process supplied.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct Binder {
+    /// Its process number.
+    pub pid: u64,
+    /// The account it runs as.
+    pub uid: u32,
+    /// Whether it holds a live seat lease.
+    pub seat: bool,
+    /// The service its class of the driver store serves, when it is a driver
+    /// the kernel loaded from the store.
+    pub driver: Option<DriverService>,
 }
 
 impl EndpointOwner {
-    /// Whether a process running as `uid`, which `seat_attested` says holds a
-    /// live seat lease, may bind an id this owner holds.
+    /// Whether `binder` may bind an id this owner holds.
     #[must_use]
-    pub const fn admits(self, uid: u32, seat_attested: bool) -> bool {
+    pub const fn admits(self, binder: Binder) -> bool {
+        let system = binder.uid == crate::system_account::SYSTEM_UID;
         match self {
-            Self::Account(owner) => uid == owner,
-            Self::System => uid == crate::system_account::SYSTEM_UID,
-            Self::Seat => seat_attested,
-            Self::Nobody => false,
+            Self::Account(owner) => binder.uid == owner,
+            Self::Kernel => system && crate::process::is_kernel_identity(binder.pid),
+            Self::Init => system && binder.pid == crate::process::INIT_PID,
+            Self::Driver(service) => {
+                system && matches!(binder.driver, Some(serves) if serves as u8 == service as u8)
+            }
+            Self::NodeDuty => system,
+            Self::Seat => binder.seat,
         }
+    }
+}
+
+/// A rendezvous one class of drivers serves, named by the class of the driver
+/// store its drivers are installed in. The store is the read-only `/System`
+/// volume's, so a driver's class is fixed by the image and proven by the path
+/// the kernel loaded it from.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum DriverService {
+    /// The real-time clock ([`crate::rtc_ipc::RTC_ENDPOINT`]).
+    Rtc = 1,
+    /// The display engine ([`crate::display_ipc::DISPLAY_ENDPOINT`]); the
+    /// encoders it drives are a class of their own.
+    Display = 2,
+    /// The firmware mailbox ([`crate::mailbox_ipc::MAILBOX_ENDPOINT`]).
+    Mailbox = 3,
+    /// The RAID composer ([`crate::raid_ipc::RAID_REGISTRY_ENDPOINT`],
+    /// [`crate::raid_admin::RAID_CONTROL_ENDPOINT`]); its members are storage
+    /// drivers like any other.
+    Raid = 4,
+}
+
+impl DriverService {
+    /// Every service.
+    pub const ALL: [Self; 4] = [Self::Rtc, Self::Display, Self::Mailbox, Self::Raid];
+
+    /// The class directory of the driver store
+    /// ([`crate::driver_store::DRIVER_STORE_PATH`]) the service's drivers are
+    /// installed in.
+    #[must_use]
+    pub const fn store_class(self) -> &'static str {
+        match self {
+            Self::Rtc => "rtc",
+            Self::Display => "display",
+            Self::Mailbox => "bus_mailbox",
+            Self::Raid => "storage_raid",
+        }
+    }
+
+    /// The service a driver installed at `path` in the driver store serves:
+    /// `path` names it from the store's place in the namespace, or from a
+    /// dedicated `/System` volume's root, as the scan that found it did.
+    #[must_use]
+    pub fn of_store_path(path: &[u8]) -> Option<Self> {
+        use crate::driver_store::{DRIVER_STORE_PATH, SYSTEM_VOLUME_STORE_PATH};
+        let installed = [DRIVER_STORE_PATH, SYSTEM_VOLUME_STORE_PATH]
+            .into_iter()
+            .find_map(|root| path.strip_prefix(root.as_bytes())?.strip_prefix(b"/"))?;
+        let class = installed.split(|&byte| byte == b'/').next()?;
+        Self::ALL
+            .into_iter()
+            .find(|service| service.store_class().as_bytes() == class)
     }
 }
 
@@ -267,7 +346,7 @@ impl EndpointOwner {
 #[must_use]
 pub const fn reserved_owner(id: u64) -> Option<EndpointOwner> {
     use crate::system_account as account;
-    use EndpointOwner::{Account, Nobody, Seat, System};
+    use EndpointOwner::{Account, Driver, Init, Kernel, Seat};
     let owner = match id {
         crate::appdata_ipc::APPDATA_ENDPOINT => Account(account::CONFD_UID),
         crate::audio::AUDIO_ENDPOINT => Account(account::AUDIOD_UID),
@@ -287,30 +366,31 @@ pub const fn reserved_owner(id: u64) -> Option<EndpointOwner> {
         | crate::notify_ipc::NOTIFY_ENDPOINT
         | crate::switchboard_ipc::SWITCHBOARD_ENDPOINT
         | crate::pinboard_ipc::PINBOARD_ENDPOINT => Seat,
-        crate::driver_store::DRIVER_STORE_ENDPOINT
-        | crate::mailbox_ipc::MAILBOX_ENDPOINT
-        | crate::display_ipc::DISPLAY_ENDPOINT
-        | crate::rtc_ipc::RTC_ENDPOINT
-        | crate::service_control::SERVICE_CONTROL_ENDPOINT
+        crate::driver_store::DRIVER_STORE_ENDPOINT => Kernel,
+        crate::service_control::SERVICE_CONTROL_ENDPOINT
         | crate::service_control::SERVICE_ENROL_ENDPOINT
         | crate::service_control::SERVICE_ACTIVATION_ENDPOINT
         | crate::service_control::SERVICE_NOTICE_ENDPOINT
-        | crate::raid_ipc::RAID_REGISTRY_ENDPOINT
-        | crate::raid_admin::RAID_CONTROL_ENDPOINT => System,
-        // Its journal service has no account: nothing serves it yet.
-        crate::log_ingress::LOG_INGRESS_ENDPOINT => Nobody,
-        _ => return blocked_owner(id),
+        | crate::service_control::SERVICE_INTROSPECT_ENDPOINT => Init,
+        crate::mailbox_ipc::MAILBOX_ENDPOINT => Driver(DriverService::Mailbox),
+        crate::display_ipc::DISPLAY_ENDPOINT => Driver(DriverService::Display),
+        crate::rtc_ipc::RTC_ENDPOINT => Driver(DriverService::Rtc),
+        crate::raid_ipc::RAID_REGISTRY_ENDPOINT | crate::raid_admin::RAID_CONTROL_ENDPOINT => {
+            Driver(DriverService::Raid)
+        }
+        crate::log_ingress::LOG_INGRESS_ENDPOINT => Account(account::JOURNALD_UID),
+        _ => return owner_by_range(id),
     };
     Some(owner)
 }
 
 /// The owner of `id` within a per-node block or the elevation range.
-const fn blocked_owner(id: u64) -> Option<EndpointOwner> {
+const fn owner_by_range(id: u64) -> Option<EndpointOwner> {
     let blocks = crate::hwtree::NodeEndpointBlock::ALL;
     let mut i = 0;
     while i < blocks.len() {
         if blocks[i].contains(id) {
-            return Some(EndpointOwner::System);
+            return Some(EndpointOwner::NodeDuty);
         }
         i += 1;
     }
@@ -865,12 +945,11 @@ mod tests {
         assert!(!is_seat_scoped_endpoint(u64::MAX));
     }
 
-    /// Each service's rendezvous is its own account's, the drivers' and
-    /// init's the system account's, the clock chip's among them, and the
-    /// journal's nobody's until its service has an account.
+    /// Each service's rendezvous is its own account's, each driver-served
+    /// one its class's, init's init's, and the driver store the kernel's.
     #[test]
     fn each_reserved_rendezvous_names_the_one_owner_that_binds_it() {
-        use super::{reserved_owner, EndpointOwner};
+        use super::{reserved_owner, DriverService, EndpointOwner};
         use crate::system_account as account;
         for (id, owner) in [
             (
@@ -889,32 +968,162 @@ mod tests {
                 crate::elevate::ELEVATE_ENDPOINT_BASE,
                 EndpointOwner::Account(account::LOGIN_UID),
             ),
-            (crate::rtc_ipc::RTC_ENDPOINT, EndpointOwner::System),
+            (
+                crate::rtc_ipc::RTC_ENDPOINT,
+                EndpointOwner::Driver(DriverService::Rtc),
+            ),
+            (
+                crate::display_ipc::DISPLAY_ENDPOINT,
+                EndpointOwner::Driver(DriverService::Display),
+            ),
+            (
+                crate::mailbox_ipc::MAILBOX_ENDPOINT,
+                EndpointOwner::Driver(DriverService::Mailbox),
+            ),
+            (
+                crate::raid_ipc::RAID_REGISTRY_ENDPOINT,
+                EndpointOwner::Driver(DriverService::Raid),
+            ),
+            (
+                crate::raid_admin::RAID_CONTROL_ENDPOINT,
+                EndpointOwner::Driver(DriverService::Raid),
+            ),
             (
                 crate::service_control::SERVICE_CONTROL_ENDPOINT,
-                EndpointOwner::System,
+                EndpointOwner::Init,
+            ),
+            (
+                crate::service_control::SERVICE_INTROSPECT_ENDPOINT,
+                EndpointOwner::Init,
+            ),
+            (
+                crate::driver_store::DRIVER_STORE_ENDPOINT,
+                EndpointOwner::Kernel,
             ),
             (
                 crate::hwtree::NodeEndpointBlock::ALL[0].endpoint(0),
-                EndpointOwner::System,
+                EndpointOwner::NodeDuty,
             ),
             (crate::window_ipc::WINDOW_ENDPOINT, EndpointOwner::Seat),
             (
                 crate::log_ingress::LOG_INGRESS_ENDPOINT,
-                EndpointOwner::Nobody,
+                EndpointOwner::Account(account::JOURNALD_UID),
             ),
         ] {
             assert_eq!(reserved_owner(id), Some(owner), "{id:#x}");
         }
         assert_eq!(reserved_owner(0), None);
-        let settings = EndpointOwner::Account(account::SETTINGSD_UID);
-        assert!(settings.admits(account::SETTINGSD_UID, false));
-        assert!(!settings.admits(account::SYSTEM_UID, true));
-        assert!(EndpointOwner::System.admits(account::SYSTEM_UID, false));
-        assert!(!EndpointOwner::System.admits(account::THERMALD_UID, false));
-        assert!(EndpointOwner::Seat.admits(1000, true));
-        assert!(!EndpointOwner::Seat.admits(account::SYSTEM_UID, false));
-        assert!(!EndpointOwner::Nobody.admits(account::SYSTEM_UID, true));
+    }
+
+    fn binder(pid: u64, uid: u32) -> super::Binder {
+        super::Binder {
+            pid,
+            uid,
+            seat: false,
+            driver: None,
+        }
+    }
+
+    /// The system account alone proves nothing: every driver runs as it.
+    #[test]
+    fn an_owner_admits_only_the_holder_the_kernel_proves() {
+        use super::{Binder, DriverService, EndpointOwner};
+        use crate::process::{FIRST_DRAWN_PID, INIT_PID};
+        use crate::system_account::{SETTINGSD_UID, SYSTEM_UID, THERMALD_UID};
+        let drawn = FIRST_DRAWN_PID + 7;
+        let settings = EndpointOwner::Account(SETTINGSD_UID);
+        assert!(settings.admits(binder(drawn, SETTINGSD_UID)));
+        assert!(!settings.admits(binder(drawn, SYSTEM_UID)));
+
+        let kernel_service = FIRST_DRAWN_PID - 1;
+        assert!(EndpointOwner::Kernel.admits(binder(kernel_service, SYSTEM_UID)));
+        for refused in [binder(drawn, SYSTEM_UID), binder(INIT_PID, SYSTEM_UID)] {
+            assert!(!EndpointOwner::Kernel.admits(refused), "{refused:?}");
+        }
+
+        assert!(EndpointOwner::Init.admits(binder(INIT_PID, SYSTEM_UID)));
+        for refused in [binder(drawn, SYSTEM_UID), binder(INIT_PID, THERMALD_UID)] {
+            assert!(!EndpointOwner::Init.admits(refused), "{refused:?}");
+        }
+
+        let rtc = EndpointOwner::Driver(DriverService::Rtc);
+        let driver = |service| Binder {
+            driver: Some(service),
+            ..binder(drawn, SYSTEM_UID)
+        };
+        assert!(rtc.admits(driver(DriverService::Rtc)));
+        assert!(
+            !rtc.admits(driver(DriverService::Display)),
+            "another class's"
+        );
+        assert!(!rtc.admits(binder(drawn, SYSTEM_UID)), "no loaded driver");
+        assert!(!rtc.admits(Binder {
+            uid: THERMALD_UID,
+            ..driver(DriverService::Rtc)
+        }));
+
+        assert!(EndpointOwner::NodeDuty.admits(binder(drawn, SYSTEM_UID)));
+        assert!(!EndpointOwner::NodeDuty.admits(binder(drawn, THERMALD_UID)));
+        let leased = Binder {
+            seat: true,
+            ..binder(drawn, 1000)
+        };
+        assert!(EndpointOwner::Seat.admits(leased));
+        assert!(!EndpointOwner::Seat.admits(binder(drawn, SYSTEM_UID)));
+    }
+
+    #[test]
+    fn a_driver_serves_what_its_class_of_the_store_serves() {
+        use super::DriverService;
+        for (path, service) in [
+            (
+                &b"/System/Drivers/rtc/pl031/Run"[..],
+                Some(DriverService::Rtc),
+            ),
+            (b"/System/Drivers/rtc/ds3231", Some(DriverService::Rtc)),
+            (b"/Drivers/rtc/pl031/Run", Some(DriverService::Rtc)),
+            (
+                b"/Drivers/display/framebuffer/Run",
+                Some(DriverService::Display),
+            ),
+            (b"/Driversx/rtc/pl031/Run", None),
+            (b"/Drivers", None),
+            (
+                b"/System/Drivers/display/virtio_gpu/Run",
+                Some(DriverService::Display),
+            ),
+            (b"/System/Drivers/display_encoder/hdmi/Run", None),
+            (
+                b"/System/Drivers/bus_mailbox/vcmailbox/Run",
+                Some(DriverService::Mailbox),
+            ),
+            (
+                b"/System/Drivers/storage_raid/raid/Run",
+                Some(DriverService::Raid),
+            ),
+            (b"/System/Drivers/storage/usb_msd/Run", None),
+            (b"/System/Drivers/rtcx/pl031/Run", None),
+            (b"/System/Driversx/rtc/pl031/Run", None),
+            (b"/Users/me/Drivers/rtc/pl031/Run", None),
+            (b"/System/Drivers", None),
+            (b"", None),
+        ] {
+            assert_eq!(DriverService::of_store_path(path), service, "{path:?}");
+        }
+        for service in DriverService::ALL {
+            let mut path = [0u8; 64];
+            let mut len = 0;
+            for part in [
+                crate::driver_store::DRIVER_STORE_PATH,
+                "/",
+                service.store_class(),
+                "/x/Run",
+            ] {
+                path[len..len + part.len()].copy_from_slice(part.as_bytes());
+                len += part.len();
+            }
+            assert_eq!(DriverService::of_store_path(&path[..len]), Some(service));
+        }
     }
 
     fn sample() -> IpcMessageHeader {

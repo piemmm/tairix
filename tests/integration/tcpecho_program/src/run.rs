@@ -182,6 +182,9 @@ mod program {
                 Ok(SocketStreamEvent::Accepted { .. }) => {
                     return Err("tcpecho: unexpected Accepted event on a client socket")
                 }
+                Ok(SocketStreamEvent::Released { .. }) => {
+                    return Err("tcpecho: a watch's release on a client socket")
+                }
                 Ok(SocketStreamEvent::Room { .. }) => {
                     return Err("tcpecho: Room before the connection was established")
                 }
@@ -240,6 +243,9 @@ mod program {
                 }
                 Ok(SocketStreamEvent::Accepted { .. }) => {
                     return Err("tcpecho: unexpected Accepted event on a client socket")
+                }
+                Ok(SocketStreamEvent::Released { .. }) => {
+                    return Err("tcpecho: a watch's release on a client socket")
                 }
                 Err(Errno::WouldBlock) => park_for_event(set, deadline)?,
                 Err(_) => return Err("tcpecho: event receive failed"),

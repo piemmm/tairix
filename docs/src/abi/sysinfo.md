@@ -85,6 +85,8 @@ discipline as adding a syscall (`AGENTS.md` §9, §16.6):
 | `GLOBAL_AUDIO_STREAMS`  | `CAP_SYSINFO_GLOBAL`   | yes     |
 | `NET_NEIGHBORS`         | `CAP_SYSINFO_HW`       | yes     |
 | `NET_ROUTES`            | `CAP_SYSINFO_GLOBAL`   | yes     |
+| `SERVICE_STATE`         | none                   | no      |
+| `SERVICE_CLASS`         | none                   | no      |
 
 `CAP_SYSINFO_GLOBAL`, `CAP_SYSINFO_KERNEL`, and `CAP_SYSINFO_HW` are
 [`CapabilityId`] values 13, 14, and 15. Self-scoped observers ("list my
@@ -233,37 +235,11 @@ reads it.
 
 ### The machine's boot-time configuration
 
-`SYSTEM_CONFIG` answers the operator's `system.conf` document as its own
-text, read fresh off the volume, bounded by `SYSTEM_CONFIG_MAX_LEN`, and
-empty where no store exists (a fresh installation, which means the
-documented defaults and is not an error).
-
-It is ungated and unaudited, on the same ground as `MOUNT_LIST` and
-`USER_DIRECTORY`: the document is the machine's *public* configuration,
-world-readable by its own inode policy under `/System/Settings`, and it
-carries no credential — every secret the machine holds lives under
-`/System/Security`, behind the capabilities that guard it. What the query
-does **not** offer is a way to change it: writing the store is a
-re-authenticated run of the `configure` tool that owns it, and this read
-adds no path to one.
-
-The **text**, never a parse of it. The store's grammar, closed key registry
-and value sets have one definition in `lib/sysconfig`, and a second
-spelling in the wire format would be a second thing to keep in step; a
-client reads the document through that one engine
-(`tairix_procinfo::system_config`), so a surface showing a setting and the
-tool writing it can never disagree about what the store says. A document a
-hand edit has taken outside the grammar is refused whole rather than
-half-read.
-
-It is **read**, not remembered. A snapshot taken at the root unlock would
-still report the old value after `configure` had written a new one, which
-is exactly the fabricated reading this whole API exists to avoid: the
-kernel re-reads the document — a page at most, on the root volume behind
-the block cache, bounded before a byte is read — and a document past the
-bound is refused rather than truncated, because the store's own parser
-refuses it too and serving a prefix would only turn a refusal into data
-that reads as the truth.
+Not a query. The configuration document is read from the kernel itself
+(`system_config_read`, `docs/src/architecture/syscalls.md`), so no service
+stands between the store and a reader acting on a setting. `lib/procinfo`
+carries the readers: `system_config` for a surface showing it, and
+`config_reading` for a service acting on it (below).
 
 ### Where the RAM went: the memory-class partition
 
@@ -444,6 +420,33 @@ the identical bar on a caller that asks it directly, so the query cannot
 be side-stepped. A machine with no running composer fails closed with the
 transport's own error, never a fabricated empty table: "no arrays" and
 "nothing answered" are different answers.
+
+`SERVICE_STATE` answers, for the one service its request names, a
+`ServiceStanding`: whether its effective enrolment enables it, and how it runs
+— `None` for one this boot never registered because it ships off and nobody
+enabled it. It is ungated: whether a service is on is no secret, since the
+port it opens says as much, and the standing names no process and no
+principal, which is what keeps the full service rows of the service manager's
+control endpoint gated. The broker forwards it to PID 1's introspection
+endpoint (`SERVICE_INTROSPECT_ENDPOINT`), which admits only a holder of
+`CAP_SYSINFO_INTROSPECT`, so the broker is the one door to it; an unknown name
+is `NotFound`. A reader following a service subscribes to the `Services`
+notice, counted when any service's enablement or state moves
+([notice](notice.md)). Every forwarded query is held to half the answer
+deadline (`ANSWER_WITHIN_NS`), so a stalled owner costs its reader that one
+reading, never the broker's other callers.
+
+`SERVICE_CLASS` answers, for the class its request names — the `class=`
+word a service's `enrolled` line declares, `sharing` for the services
+another computer reaches — a `ServiceClass`: each member's name and
+`ServiceStanding`, the registered services first, at most
+`SERVICE_CLASS_MAX` of them with any past that counted as omitted rather than
+cut silently. It is ungated and forwarded on exactly the terms
+`SERVICE_STATE` is, naming services and nothing about who runs them; a class
+no service declares answers an empty list, and an empty or malformed class
+name is refused. It is what lets a surface list a kind of service without
+holding a list of its own: Settings' Sharing pane is the manager's `sharing`
+class, read again on the `Services` notice.
 
 `DMA_UNITS`, `DMA_GROUPS` and `DMA_NODES` are the kernel's DMA translation
 state, gated and audited like `IRQ_LIST`, since which devices a unit
@@ -748,16 +751,18 @@ the request/render libraries stay testable against in-memory fixtures.
 own loop must not wait on a stalled information service past it
 (`ANSWER_WITHIN_NS`, or the caller's own call deadline).
 
-A service acting on the machine configuration reads it as a
-`ConfigReading` — the document, a store not served yet, a document refused, or
-a service out of reach — through `config_reading` over the
-`SYSTEM_CONFIG` relay, or `config_reading_of` over a read it made itself, the
-one mapping both share. `ConfigFollower` holds what is in force across
-readings: the documented defaults while the store is not served and nothing
-has been read, nothing while the first readings fail, and the last word
-through a store that goes away or a reading that fails. It asks an unanswered reading
-again (`unanswered_again`), the wait widening to about a minute, until one is
-answered, and says when a run of refused readings begins
+A service acting on a settings document reads it as a `ConfigReading` — the
+document, a store not served yet, a document refused, or a store that could
+not be read — through `document_reading`, over the kernel's read, mapped by
+`config_reading_of`. The document is any `SettingsDocument`: the machine
+configuration (`config_reading` reads that one) or the shares, each parsed by
+its own engine and standing for its own absence. `ConfigFollower` holds what
+is in force across readings: the documented defaults while the store is not
+served and
+nothing has been read, nothing while the first readings fail, and the last
+word through a store that goes away or a reading that fails. It reads a store
+that could not be read again (`unanswered_again`), the wait widening to about
+a minute, until it answers, and says when a run of refused readings begins
 (`refusal_began`), which a service states once.
 
 ## Typed payloads
@@ -806,8 +811,12 @@ answered, and says when a run of refused readings begins
   the 64-bit-native time types, never a seconds-only scalar
   (`AGENTS.md` §21).
 - [`SystemIdentity`] — the per-installation machine id
-  ([`MACHINE_ID_LEN`] bytes), the OS version triple, and an inline
-  hostname bounded by [`HOSTNAME_MAX`].
+  ([`MACHINE_ID_LEN`] bytes, read from [`MACHINE_ID_PATH`], all zero
+  before one is minted), the OS version triple, and an inline hostname
+  bounded by [`HOSTNAME_MAX`]: the machine configuration's `os.hostname`,
+  [`DEFAULT_HOSTNAME`] where the document names none or cannot be read
+  whole. [`host_label`] is its first label, what the machine is called on a
+  link, and [`is_host_name`] the one host-name grammar (RFC 1123).
 - [`MountRecord`] — one mount-table entry: the backing `source` (bounded
   by [`MOUNT_SOURCE_MAX`]; a longer name is cut between characters and the
   record marked `source_cut`, so a cut never passes for the whole), the
@@ -886,10 +895,10 @@ answered, and says when a run of refused readings begins
   numerators, but only the first counts it as part of the medium, so on a
   reserved format `df` reads the higher figure.
 
-  [`MountAvailability::health`] bands the seven availability states into the
+  [`MountAvailability::health`] bands the eight availability states into the
   three [`VolumeHealth`] answers a reader acts on — nothing to do, watch it,
   it is not serving. It is derived, never transmitted: the wire carries the
-  seven-state availability. The banding preserves the
+  eight-state availability. The banding preserves the
   [`MountAvailability::severity`] ranking, so folding a stack of layers with
   `worse_of` and banding the result agrees with banding each layer and taking
   the worst. `lib/theme`'s `SignalRole::for_volume_health` is the one binding
@@ -937,6 +946,10 @@ Every payload is `#[repr(C)]`, allocation-free, and exposes a
 [`SystemIdentity`]: ../../tairix_abi/sysinfo/struct.SystemIdentity.html
 [`MACHINE_ID_LEN`]: ../../tairix_abi/sysinfo/constant.MACHINE_ID_LEN.html
 [`HOSTNAME_MAX`]: ../../tairix_abi/sysinfo/constant.HOSTNAME_MAX.html
+[`MACHINE_ID_PATH`]: ../../tairix_abi/sysinfo/constant.MACHINE_ID_PATH.html
+[`DEFAULT_HOSTNAME`]: ../../tairix_abi/sysinfo/constant.DEFAULT_HOSTNAME.html
+[`host_label`]: ../../tairix_abi/sysinfo/fn.host_label.html
+[`is_host_name`]: ../../tairix_abi/sysinfo/fn.is_host_name.html
 [`MountRecord`]: ../../tairix_abi/sysinfo/struct.MountRecord.html
 [`MountRecord::medium`]: ../../tairix_abi/sysinfo/struct.MountRecord.html#method.medium
 [`MountAvailability`]: ../../tairix_abi/sysinfo/enum.MountAvailability.html

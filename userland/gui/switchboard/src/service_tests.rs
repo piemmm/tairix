@@ -179,9 +179,11 @@ fn a_changed_network_report_is_published_again() {
     assert_eq!(host.networks, [NetworkReport::UNMEASURED]);
     let one = NetStateTransport(alloc::vec![NetInterfaceStateRecord {
         name: if_name(b"eth0"),
+        kind: tairix_abi::net_ipc::NetIfKind::Ethernet,
         link_up: true,
         addr_count: 0,
         addrs: [NetInterfaceStateRecord::EMPTY_ADDR; NET_IF_MAX_ADDRS],
+        discovery: tairix_abi::net_ipc::DiscoveryPosture::Browse,
     }]);
     service.network_moved(&mut host, &one, &NO_AUTHORITY);
     assert_eq!(host.networks.len(), 2);

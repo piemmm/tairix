@@ -190,7 +190,7 @@ Four panes, two kinds.
 - **Login & startup** (whether the machine starts at a text login or a
   graphical one) and **Caching** (how much memory each cache class may keep,
   under one master switch) are **staged** over the machine's `system.conf`,
-  read through the ungated `SYSTEM_CONFIG` query and parsed by the
+  read from the kernel (the ungated `system_config_read`) and parsed by the
   `lib/sysconfig` engine `configure` writes through. Apply asks for an
   account once and runs `configure` once with every changed key (see the
   authority map below). The master switch's ceiling is stated on the rows it
@@ -433,10 +433,87 @@ listing volumes the notice costs a flag and no walk.
 
 ## Sharing
 
-The network shares this user has connected, the oldest SMB version any of
-them may be reached with, and what this computer offers others — which is
-nothing yet. Three plates, one row per share and one control per row, never
-a plate per share.
+The Sharing category discloses three panes: **Sharing**, the services this
+computer offers other computers; **File Sharing**, the folders it shares and
+who reaches each; and **Network Shares**, the shares this user reaches as a
+client (`plans/SHARING.md` §6).
+
+### Sharing
+
+One row per service the service manager's `sharing` class holds, read
+ungated with `SysinfoQueryId::SERVICE_CLASS` — names and standing, nothing
+more — as the pane comes on show and again on the `Services` notice. Each row
+is a checkbox and the service's state in words: *On*, *Off*, *Starting*,
+*Stopping*, *Stopped by an error*, or *On, waiting for what it needs* for one
+enabled and not yet started. The list is the manager's, never this
+application's: a service it has a pane for is named by that pane (`smbd` is
+*File Sharing*) and offers *Options…*, which opens it; any other is listed by
+its own name with its checkbox alone.
+
+A checkbox is the decision, taken at once rather than staged: the desktop is
+asked for the `Service` system task, `servicectl -- enable|disable <service>`
+behind the authorisation prompt, captured so a refusal is stated in the
+tool's own words in the plate's footnote. The box then shows the standing the
+manager reports, so a refusal or a declined prompt puts it back. One task at
+a time: a click while one is asked is undone.
+
+### File Sharing
+
+Staged, over the shares document (`SystemConfigFile::Sharing`, read through
+`lib/shareconfig`), read ungated with `system_config_read` as the pane comes on
+show and again when the settings service's `Configuration` notice moves, on
+the same widening schedule as the machine's store when a reading goes
+unanswered. The pane shows the document with the staged edits applied through
+the document's own engine, so a change it would refuse is said before it is
+asked for.
+
+- **One plate per share**: its folder; a *Read & Write* / *Read Only* /
+  *No Access* list for each account and each group the share names, then
+  *Everyone else*; *Add account or group*, offering the people and groups the
+  share has no row for — never a system account or group, below the first
+  user id; and *Remove share*. A share staged for removal keeps a plate saying
+  so, with *Keep share*.
+- **SHARE A FOLDER**: *Add folder…* opens the desktop's trusted picker to name
+  a folder (`PickPurpose::FolderPath`), which answers the folder's path and
+  hands nothing over. The share is given an id and a name drawn from the
+  folder's own name that no share holds, and the document's rules decide
+  whether the folder may be shared at all: inside `/Users` or `/Storage`, a
+  level down. The footnote says each account reaches a share no further than
+  both its access here and the folder's own permissions allow.
+- **SMB SIGN-IN**: each person's *Allow SMB sign-in* and its state — *Off*,
+  *On, waiting for the account's next sign-in*, *On*, or why it cannot be (an
+  account that is not active, or a system disk that is not encrypted).
+  The states come from the authenticated account listing, so until it is read
+  the plate offers *Show Accounts…*, the same `users --list` capture the Users
+  pane reads, kept between the two panes and dropped on leaving them. Turning
+  an account on offers a *Password*: typed, sign-in turns on now; left empty,
+  at the account's next sign-in.
+- **THIS COMPUTER** states the address other computers reach it at,
+  `smb://<name>`.
+
+**One tool per Apply.** The shares go in as one `configure` run carrying an
+`--expect` of the value each changed key was staged against, so a document
+another administrator changed meanwhile is refused rather than overwritten;
+one account's sign-in goes in as one `usermod --smb-sign-in on|off -- <name>`
+run. A change mixing the two is refused with the reason, as the Users pane
+applies one account at a time. A run that went in is adopted exactly as it was
+asked for: an edit staged while it was on its way stays staged, and the
+document is read again.
+
+A password typed for an account being turned on is offered to the elevation
+broker's `VerifyAccount` once `usermod` has gone in. It is read once out of its
+masked entry into a buffer that erases itself, offered on a worker — the
+broker checks it at the interactive cost — and erased when the broker answers,
+or as soon as the run turns out not to have gone in. A verified password's NT
+hash is kept by the kernel, so the account's sign-in reads *On*; a refusal is
+stated, a wrong password told apart from an account cooling down or a broker
+that could not check, and sign-in waits for the account's next sign-in.
+
+### Network Shares
+
+The network shares this user has connected and the oldest SMB version any of
+them may be reached with: two plates, one row per share and one control per
+row, never a plate per share.
 
 - **NETWORK SHARES** lists each share the mount table shows the reader, in
   the order a reader looks names up: its name, its host and where it is
@@ -444,16 +521,18 @@ a plate per share.
   to others as well — and how its server stands, as a status pill toned by
   the shared volume-health roles (`FieldControl::Status`) — *connected*,
   *reconnecting* while the network-share service makes a dropped connection
-  again inside its grace window, *unreachable* past it, or *degraded* after a
-  stalled or malformed reply. Those come from the mount table itself, which the service
+  again inside its grace window, *unreachable* past it, *degraded* after a
+  stalled or malformed reply, or *unavailable (lost)* once the volume was
+  retired, every call failing until it is disconnected. Those come from the mount table itself, which the service
   tells of each change (`docs/src/userland/smbfs.md`), so this pane, the
   Storage pane, `df` and the file manager can never disagree, and the pane
   holds no network authority to learn it; Storage states a network volume in
   the same words (`tairix_procinfo::standing_name`). A share the table names
   only in part is shown with what it keeps, marked `…`, never as a whole.
-  The plate's caption wears how many shares stand worst off, in their
-  connection's words (*1 unreachable*), while one is not connected, and a
-  count of staged changes in front of it while there are any. A share moving
+  The plate's caption wears the worst standing among the shares, by the
+  shared severity order (`MountAvailability::worse_of`), and how many stand
+  so, in their connection's words (*1 unreachable*), while one is not
+  connected. A share moving
   standing restates its own row; the plate is laid out again when shares come
   or go, or when the caption's standing moves, and the resting pointer is
   replayed where the rows moved under it. The shares are held once
@@ -465,15 +544,13 @@ a plate per share.
   with `unmount`.
 - **CONNECTING TO SERVERS** stages the machine's `smb.dialect.floor` — SMB
   3.0 (*most compatible*), 3.0.2 or 3.1.1 (*most secure*) — through the one
-  `configure` run every machine setting is applied by. The network-share service follows the store and holds every connection
-  made after a change to it, a dropped one made again included; one made
-  before keeps its version until it drops. The plate's footnote states what
+  `configure` run every machine setting is applied by. The network-share
+  service follows the store and holds every connection to it: one settled
+  below a raised floor is dropped and made again under it, and a share whose
+  server cannot meet it stays unreachable until it can or the floor comes
+  down. The plate's footnote states what
   no setting changes: every connection is encrypted and signs in to an
   account, never as a guest.
-- **THIS COMPUTER** states that the machine runs no file server, no
-  remote-screen server and no web server, so it offers nothing to other
-  machines: an absence stated in the pane's own words rather than a control
-  that would change nothing.
 
 ## Networking
 
@@ -529,8 +606,10 @@ refused run states the refusal and leaves the pane saying nothing was read.
 
 With a document in hand the plates are **settable**: the addressing rows
 (both method rows, both addresses, both gateways, the MTU and the interface's
-own name servers) are controls, while `kind`, the two `match.*` keys and the
-`bond.*` keys stay readings — which device an alias stands for and how a bond
+own name servers) and *Local network discovery* — the interface's
+`discovery.mode`: off, look only (the default), or look and announce this
+computer and the services it shares (`plans/ZEROCONF.md` §7) — are controls,
+while `kind`, the two `match.*` keys and the `bond.*` keys stay readings — which device an alias stands for and how a bond
 is composed are not a settings pane's to change. A method row's choices come
 from the key's own `ValueShape`, so the set a reader is offered and the set the
 parser admits are one definition; its leading entry is the one thing only the
@@ -834,9 +913,7 @@ before its controls do.
 Some of the categories a desktop should offer have no subsystem beneath them
 on this tree at all: there is no Bluetooth stack, no print or scan stack and
 no 802.11 driver, and a touchscreen has nothing to set while there is one
-screen for it to cover. There is no file- or screen-sharing server either,
-which Sharing states on its THIS COMPUTER plate beside the network shares the
-machine reaches as a client. Theme has its parts — an appearance and a
+screen for it to cover. Theme has its parts — an appearance and a
 picture are each set on their own panes — but no model that names them
 together, and no accent palette to choose. So those categories are present,
 reachable, and honest: each states what is missing and what would have to
@@ -947,13 +1024,18 @@ One row per pane: what backs its readings, where a change goes, and what a
 refusal looks like. `plans/NEW-DESKTOP-SETTINGS.md` §2 is the full table and
 the staged source of truth; the shape of it is:
 
-- **read-only panes and plates** (About, Date & Time, Storage, Sharing's
-  NETWORK SHARES and THIS COMPUTER) render a reading, or render
+- **read-only panes and plates** (About, Date & Time, Storage, Network
+  Shares' NETWORK SHARES, File Sharing's THIS COMPUTER) render a reading, or render
   *unmeasured* when the reading could not be taken — never a fabricated zero.
   About states the machine's name, machine id, OS version, uptime, processor
   and memory, each from its own ungated `sysinfo-v1` query, so one refusal
   costs one row rather than the pane; Date & Time states the wall clock and
-  which source it came from. Storage draws
+  which source it came from. Both are read on a worker as either pane comes
+  on show, so the uptime and the clock are as of the reader's looking, and
+  every information-service query the window makes is answered or read as
+  timed out within the one bound a loop that must not stall waits
+  (`tairix_procinfo::ANSWER_WITHIN_NS`): a stalled service costs a reading,
+  never the window, which opens on whatever has arrived. Storage draws
   one card per mounted volume not withheld from the user, from the ungated
   `MOUNT_LIST` query, derived by
   the shared volume view model every other surface reads, so it needs no
@@ -969,37 +1051,52 @@ the staged source of truth; the shape of it is:
   after the write succeeded, so memory and disk cannot diverge. A resolution is
   persisted only once its trial is kept;
 - **machine-scope panes** (Login & startup, Caching, TCP/IP, Ethernet, DNS,
-  Raspberry Pi, Sharing's CONNECTING TO SERVERS) ask the console's elevation broker to
+  Raspberry Pi, File Sharing's shares, Network Shares' CONNECTING TO SERVERS)
+  ask the console's elevation broker to
   re-authenticate an
   account that may, and run the same `configure` program the command line
   uses, so the CLI and the GUI are literally the same writer. They are
   **staged**: a choice edits a working copy, the pane's action band says how
   many rows differ, and **Apply** asks for an account once and runs
   `configure` once, carrying every changed key — so the document is rendered
-  a single time and a group of settings can never be left half written. A
-  refusal leaves the working copy intact and states why; nothing is reported
-  applied that was not. The two stores differ only in how they are *read*:
-  the boot-time one is read through the ungated `SYSTEM_CONFIG` query and
-  parsed with `lib/sysconfig` — again whenever the settings service's
+  a single time and a group of settings can never be left half written —
+  each with an `--expect` of the value it was staged against, so a change
+  another landed meanwhile is refused rather than overwritten. A
+  refusal leaves the working copy intact and states why, and the store is
+  read again: a staged change whose setting another moved goes, said on its
+  row; nothing is reported applied that was not. The two stores differ only in how they are *read*:
+  the boot-time one is read from the kernel (the ungated
+  `system_config_read`) on a worker of its own and parsed with `lib/sysconfig` — again whenever the settings service's
   `Configuration` notice says it moved, so a pane follows a change made with
   `configure` or another window as it happens, a change the reader staged
   carried onto the new reading unless the store's own value for that setting
-  moved under it — while the network one is not public at all and is answered
+  moved under it. A reading the store could not answer leaves the pane as last
+  read and is asked again on the information readers' widening schedule while
+  a pane staging it is on show; a document refused as it stands waits for the
+  next move — while the network one is not public at all and is answered
   by an authenticated run of the same tool (above). Either way
   the row and the writer read one engine, so what a row shows and what the
   tool would set cannot disagree;
-- **kernel-scope panes** (Date & Time, Users & Groups) ask for the program
-  that owns the change, never acquiring the capability here. Date & Time's
-  action band opens `datetime.app` and leaves it running. Users & Groups asks
-  for the account tools instead: the listing `users -l` prints, to read what
-  no unprivileged caller may, and one `usermod` or `passwd` run to write it.
-  It reimplements none of them.
+- **kernel-scope panes** (Date & Time, Users & Groups, File Sharing's SMB
+  SIGN-IN) ask for the program that owns the change, never acquiring the
+  capability here. Date & Time's action band opens `datetime.app` and leaves
+  it running. Users & Groups asks for the account tools instead: the listing
+  `users -l` prints, to read what no unprivileged caller may, and one
+  `usermod` or `passwd` run to write it; File Sharing's sign-in plate reads
+  the same listing and writes with one `usermod --smb-sign-in` run. They
+  reimplement none of them;
+- **the Sharing pane's services** ask for the service manager's own tool,
+  `servicectl`, to enable or disable one service, so the enrolment record
+  stays the one place a service is turned on or off.
 
-Settings collects no password and sees none. Every privileged action is one of
-a closed set of **system tasks** (`window_ipc::SystemTask`) it asks the desktop
-for through its window: changing the machine's configuration with the pairs it
-staged, changing one account or its password, showing the network addressing,
-showing the accounts, or opening Date & Time. The task is all that crosses —
+Settings collects no administrator's password and sees none. Every privileged
+action is one of a closed set of **system tasks** (`window_ipc::SystemTask`) it
+asks the desktop for through its window: changing the machine's configuration
+with the pairs it staged, changing one account or its password, showing the
+network addressing, showing the accounts, turning a sharing service on or off,
+or opening Date & Time. The one password it ever sends anywhere is the one typed
+to turn an account's SMB sign-in on now, which goes to the broker's
+`VerifyAccount` and authorises nothing. The task is all that crosses —
 no program path and no prompt wording — so the desktop decides what runs and
 says in the system's own prompt what is being allowed, naming Settings as the
 one asking (`docs/src/desktop/session.md`). The answer arrives once, as

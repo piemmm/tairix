@@ -935,8 +935,11 @@ system data comes from TAIRiX APIs and the log files under `/System/Logs`.
 The shared logging data model, encoders, decoders, query primitives, and
 renderers live in `lib/log` unless they need a narrower home.
 
-The journal service is a userland system service. Kernel code owns early boot
-ring buffers, trusted origin attachment, and privileged audit/security ingress.
+The journal service is a userland system service running as its own
+`journald` account (`plans/USERS.md`), the one account the kernel binds the
+reserved log ingress for, so no other holder of `CAP_IPC_BIND_PRIVILEGED` can
+take every process's log traffic. Kernel code owns early boot ring buffers,
+trusted origin attachment, and privileged audit/security ingress.
 
 Architecture-specific code is limited to the minimum pieces required to obtain
 per-CPU identity, monotonic time, early boot output, and platform sealing

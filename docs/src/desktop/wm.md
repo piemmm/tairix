@@ -2756,7 +2756,12 @@ the document's to keep and never the file's to change. `PickPurpose::Folder`
 delegates a chosen folder's files the requester opens, and
 `PickPurpose::Subtree` the folder itself, as a directory capability confined
 beneath it, under the same rule of writing as an open, concluding with
-`SubtreePicked`.
+`SubtreePicked`. `PickPurpose::FolderPath` names a folder and hands nothing
+over: it concludes with `PathPicked`, and the requester takes the folder's
+absolute path once with `TakePickedPath` (`decode_path_reply`, the frame
+`QueryDragSpot` answers in too) — for a requester that writes the path into a
+document another program acts on under its own authority, as Settings writes
+a shared folder into the shares document.
 `PickPurpose::Save { suggested,
 formats }` chooses where a document goes, in the **Save panel**
 (`plans/SAVE-DIALOG.md`): a dialog of the requesting window holding the

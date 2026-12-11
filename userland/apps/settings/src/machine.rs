@@ -17,7 +17,9 @@ use tairix_abi::driver::gpio::Polarity;
 use tairix_abi::netshare_ipc::DialectFloor;
 use tairix_abi::thermal_ipc::{FanMode, FanPolicy, FAN_HYSTERESIS_CELSIUS, FAN_START_CELSIUS};
 use tairix_controls::{ComboBox, FieldControl, FieldRow, Slider};
+use tairix_procinfo::{refusal_began, unanswered_again, ConfigReading};
 use tairix_sysconfig::{CacheMode, Key, LoginType, NetToggle, Switch, SynCookies, SystemConfig};
+use tairix_util::retry::RetryLadder;
 
 use crate::pi::{self, Cooling};
 
@@ -176,8 +178,8 @@ impl MachineSetting {
             }
             Self::SmbFloor => {
                 "The oldest version of the file-sharing protocol this computer reaches a network \
-                 share with. A server that supports only older versions can't be reached. A \
-                 share already connected keeps its version until it reconnects."
+                 share with. A server that supports only older versions can't be reached. \
+                 Raising it reconnects any share connected with an older version."
             }
         }
     }
@@ -691,5 +693,165 @@ const fn polarity_label(polarity: Polarity) -> &'static str {
     match polarity {
         Polarity::ActiveHigh => "On when high",
         Polarity::ActiveLow => "On when low",
+    }
+}
+
+/// When a reading that went unanswered is asked again: the information
+/// readers' widening one-shot schedule, each rung asked for once.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Reask {
+    retry: Option<RetryLadder>,
+    /// Whether the schedule's current rung has been asked for.
+    asked: bool,
+}
+
+impl Reask {
+    /// A reading landed at `now` unanswered: climb to the next rung.
+    pub fn unanswered(&mut self, now: u64) {
+        self.asked = false;
+        self.retry = unanswered_again(self.retry, now);
+    }
+
+    /// A reading landed that ends the schedule.
+    pub fn ended(&mut self) {
+        self.asked = false;
+        self.retry = None;
+    }
+
+    /// Whether the schedule's rung has come at `now` and is to be asked for.
+    pub fn due_now(&mut self, now: u64) -> bool {
+        let due = !self.asked && self.retry.is_some_and(|ladder| ladder.at <= now);
+        self.asked |= due;
+        due
+    }
+
+    /// When the window is next to wake for a rung not yet asked for.
+    #[must_use]
+    pub fn due(&self) -> Option<u64> {
+        self.retry.filter(|_| !self.asked).map(|ladder| ladder.at)
+    }
+}
+
+/// How the window takes a settings document's readings — the machine
+/// configuration's, the shares document's: what each comes to for the panes,
+/// and when one the store could not answer is asked again.
+///
+/// An unanswered reading is asked again on [`Reask`]'s schedule, so a pane
+/// staging the configuration is never left holding a value it was told is
+/// stale; a document refused as it stands, or a store not served yet, waits
+/// for the configuration to move.
+#[derive(Clone, Debug, Default)]
+pub struct ConfigReads {
+    reask: Reask,
+    /// Whether the last reading could not be read or understood.
+    refusing: bool,
+}
+
+impl ConfigReads {
+    /// Take `reading`, landed at `now`: the document for the panes, or `None`
+    /// where there is none to show.
+    pub fn landed<D>(&mut self, now: u64, reading: ConfigReading<D>) -> Option<D> {
+        match reading {
+            ConfigReading::Read(config) => {
+                self.reask.ended();
+                Some(config)
+            }
+            ConfigReading::Unavailable => {
+                self.reask.unanswered(now);
+                None
+            }
+            ConfigReading::NotServed | ConfigReading::Refused => {
+                self.reask.ended();
+                None
+            }
+        }
+    }
+
+    /// Whether `reading` begins a run that could not be read or understood,
+    /// which the window states once rather than at every reading.
+    pub fn refusal_began<D>(&mut self, reading: &ConfigReading<D>) -> bool {
+        refusal_began(&mut self.refusing, reading)
+    }
+
+    /// Whether the schedule's rung has come at `now` and is to be asked for.
+    pub fn due_now(&mut self, now: u64) -> bool {
+        self.reask.due_now(now)
+    }
+
+    /// When the window is next to wake for a rung not yet asked for.
+    #[must_use]
+    pub fn due(&self) -> Option<u64> {
+        self.reask.due()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ConfigReads;
+    use tairix_procinfo::{ConfigReading, UNANSWERED_RETRY_BASE_NS};
+    use tairix_sysconfig::SystemConfig;
+
+    const BASE: u64 = UNANSWERED_RETRY_BASE_NS;
+
+    #[test]
+    fn an_unanswered_reading_is_asked_again_once_a_rung_on_a_widening_schedule() {
+        let mut reads = ConfigReads::default();
+        assert_eq!(
+            reads.landed(100, ConfigReading::<SystemConfig>::Unavailable),
+            None
+        );
+        assert_eq!(reads.due(), Some(100 + BASE));
+        assert!(!reads.due_now(100 + BASE - 1), "not before the rung");
+        assert!(reads.due_now(100 + BASE));
+        assert!(!reads.due_now(100 + BASE + 1), "a rung is asked for once");
+        assert_eq!(reads.due(), None, "nothing to wake for while it is asked");
+        let at = 100 + BASE + 7;
+        assert_eq!(
+            reads.landed(at, ConfigReading::<SystemConfig>::Unavailable),
+            None
+        );
+        assert_eq!(
+            reads.due(),
+            Some(at + 2 * BASE),
+            "the next rung waits longer"
+        );
+    }
+
+    #[test]
+    fn a_reading_taken_early_neither_hastens_nor_drops_the_schedule() {
+        let mut reads = ConfigReads::default();
+        reads.landed(0, ConfigReading::<SystemConfig>::Unavailable);
+        reads.landed(BASE / 2, ConfigReading::<SystemConfig>::Unavailable);
+        assert_eq!(reads.due(), Some(BASE));
+    }
+
+    #[test]
+    fn a_reading_or_a_standing_refusal_ends_the_schedule() {
+        for ended in [
+            ConfigReading::Read(SystemConfig::default()),
+            ConfigReading::<SystemConfig>::Refused,
+            ConfigReading::<SystemConfig>::NotServed,
+        ] {
+            let mut reads = ConfigReads::default();
+            reads.landed(0, ConfigReading::<SystemConfig>::Unavailable);
+            assert!(reads.due_now(BASE));
+            let shown = reads.landed(BASE + 1, ended.clone());
+            assert_eq!(
+                shown.is_some(),
+                matches!(ended, ConfigReading::Read(_)),
+                "{ended:?}"
+            );
+            assert_eq!(reads.due(), None, "{ended:?}");
+            assert!(!reads.due_now(u64::MAX), "{ended:?}");
+        }
+    }
+
+    #[test]
+    fn a_run_of_refusals_is_stated_once() {
+        let mut reads = ConfigReads::default();
+        assert!(reads.refusal_began(&ConfigReading::<SystemConfig>::Unavailable));
+        assert!(!reads.refusal_began(&ConfigReading::<SystemConfig>::Refused));
+        assert!(!reads.refusal_began(&ConfigReading::Read(SystemConfig::default())));
+        assert!(reads.refusal_began(&ConfigReading::<SystemConfig>::Refused));
     }
 }

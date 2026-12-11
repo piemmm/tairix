@@ -28,10 +28,12 @@
 
 extern crate alloc;
 
+pub mod announce;
 pub mod decoder;
 pub mod events;
 pub mod front;
 pub mod grants;
+pub mod publications;
 pub mod query;
 pub mod questions;
 pub mod sessions;

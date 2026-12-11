@@ -33,6 +33,7 @@ fn v4(octets: [u8; 4], state: NetAddrState) -> NetIfAddr {
         prefix: 24,
         state,
         addr,
+        temporary: false,
     }
 }
 
@@ -42,6 +43,7 @@ fn v6(addr: [u8; 16], state: NetAddrState) -> NetIfAddr {
         prefix: 64,
         state,
         addr,
+        temporary: false,
     }
 }
 
@@ -56,9 +58,11 @@ fn interface(name: &str, link_up: bool, addrs: &[NetIfAddr]) -> NetInterfaceStat
     slots[..addrs.len()].copy_from_slice(addrs);
     NetInterfaceStateRecord {
         name: bytes,
+        kind: tairix_abi::net_ipc::NetIfKind::Ethernet,
         link_up,
         addr_count: u8::try_from(addrs.len()).expect("a few"),
         addrs: slots,
+        discovery: tairix_abi::net_ipc::DiscoveryPosture::Browse,
     }
 }
 

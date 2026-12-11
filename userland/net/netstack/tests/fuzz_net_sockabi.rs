@@ -13,6 +13,9 @@
 //!    socket is told each link's edges alternately, starting with the link
 //!    coming up, holds exactly the published links once its port drains, and
 //!    nothing a principal held survives its reclaim.
+//! 5. Whatever servers open, bind, close and exit with under the discovery
+//!    service's watches, each watch is told its socket ended at most once,
+//!    and nothing either side held survives its reclaim.
 //!
 //! Runs a fixed smoke sweep under plain `cargo test`; keeps drawing from
 //! the same seeded stream until `TAIRIX_FUZZ_BUDGET_SECS` elapses under
@@ -332,4 +335,205 @@ fn link_events_and_reclaims_never_lose_or_leak_state() {
             break;
         }
     }
+}
+
+/// The discovery service, the one principal a watch is served to.
+fn discovery() -> Caller {
+    let mut summary = CapabilitySummary::EMPTY;
+    summary.insert(CapabilityId::NET);
+    Caller::new(
+        Origin::new(
+            TrustDomain::User,
+            tairix_abi::system_account::DISCOVERYD_UID,
+            tairix_abi::system_account::DISCOVERYD_UID,
+            9,
+            ProcId::from_raw([9; 16]),
+            summary,
+            ORIGIN_CONSOLE_NONE,
+        ),
+        ServedCall {
+            endpoint: 0,
+            ticket: 0,
+            probe: |_, _, _| true,
+        },
+    )
+}
+
+const WATCH_PORTS: [u16; 3] = [8440, 8441, 8442];
+
+/// One watch sweep's world: two servers' sockets, the discovery service's
+/// watches, and every release it has been told.
+struct WatchSweep {
+    svc: SocketService,
+    stack: Netstack,
+    discovery: Caller,
+    sockets: Vec<(u8, u32)>,
+    watches: Vec<u32>,
+    told: Vec<u32>,
+    watched: usize,
+}
+
+impl WatchSweep {
+    fn new() -> Self {
+        Self {
+            svc: SocketService::new(tairix_hash::HashSeed::from_words(3, 4)),
+            stack: routed_stack(),
+            discovery: discovery(),
+            sockets: Vec::new(),
+            watches: Vec::new(),
+            told: Vec::new(),
+            watched: 0,
+        }
+    }
+
+    /// `owner` opens a socket on a drawn port: a listener or a datagram one.
+    fn serve_port(&mut self, rng: &mut Prng, owner: u8) {
+        let who = caller(true, owner);
+        let stream = rng.below(2) == 0;
+        let sock_type = if stream {
+            SocketType::Stream
+        } else {
+            SocketType::Datagram
+        };
+        let request = SocketRequest::Socket {
+            family: NetAddrFamily::V4,
+            sock_type,
+            deliver_port: u64::from(owner),
+        };
+        let Ok(socket) =
+            decode_socket_reply(&serve(&mut self.svc, &mut self.stack, &who, &request))
+        else {
+            return;
+        };
+        self.sockets.push((owner, socket));
+        let local = SocketAddr {
+            family: NetAddrFamily::V4,
+            addr: [0; 16],
+            port: WATCH_PORTS[rng.below(WATCH_PORTS.len())],
+        };
+        let _ = serve(
+            &mut self.svc,
+            &mut self.stack,
+            &who,
+            &SocketRequest::Bind { socket, local },
+        );
+        if stream {
+            let _ = serve(
+                &mut self.svc,
+                &mut self.stack,
+                &who,
+                &SocketRequest::Listen { socket },
+            );
+        }
+    }
+
+    fn close_socket(&mut self, rng: &mut Prng) {
+        if self.sockets.is_empty() {
+            return;
+        }
+        let (owner, socket) = self.sockets.swap_remove(rng.below(self.sockets.len()));
+        let who = caller(true, owner);
+        let _ = serve(
+            &mut self.svc,
+            &mut self.stack,
+            &who,
+            &SocketRequest::Close { socket },
+        );
+    }
+
+    /// The discovery service watches `owner`'s drawn endpoint.
+    fn watch(&mut self, rng: &mut Prng, owner: u8) {
+        let request = SocketRequest::Watch {
+            owner: ProcId::from_raw([owner; 16]),
+            endpoint: SocketAddr {
+                family: NetAddrFamily::V4,
+                addr: [0; 16],
+                port: WATCH_PORTS[rng.below(WATCH_PORTS.len())],
+            },
+            sock_type: if rng.below(2) == 0 {
+                SocketType::Stream
+            } else {
+                SocketType::Datagram
+            },
+            deliver_port: 0x7000,
+        };
+        let reply = serve(&mut self.svc, &mut self.stack, &self.discovery, &request);
+        if let Ok(watched) = tairix_abi::net::decode_watch_reply(&reply) {
+            assert!(!self.watches.contains(&watched.watch), "a fresh watch");
+            self.watches.push(watched.watch);
+            self.watched += 1;
+        }
+    }
+
+    fn unwatch(&mut self, rng: &mut Prng) {
+        if self.watches.is_empty() {
+            return;
+        }
+        let watch = self.watches.swap_remove(rng.below(self.watches.len()));
+        let close = SocketRequest::Close { socket: watch };
+        let _ = serve(&mut self.svc, &mut self.stack, &self.discovery, &close);
+    }
+
+    fn reclaim(&mut self, owner: u8, now: Duration64) {
+        let _ = self
+            .svc
+            .reclaim_owner(&mut self.stack, ProcId::from_raw([owner; 16]), now);
+        self.sockets.retain(|&(held, _)| held != owner);
+    }
+
+    /// Deliver what is owed, holding each release to once.
+    fn deliver(&mut self, now: Duration64) {
+        let told = &mut self.told;
+        self.svc
+            .deliver_owed(&mut self.stack, now, &mut |port, frame| {
+                if let Ok(tairix_abi::net::SocketStreamEvent::Released { socket }) =
+                    tairix_abi::net::SocketStreamEvent::parse(frame)
+                {
+                    assert_eq!(port, 0x7000, "told on the watcher's port");
+                    assert!(!told.contains(&socket), "a release is told once");
+                    told.push(socket);
+                }
+                Ok(())
+            });
+    }
+}
+
+/// Invariant 5: whatever two servers open, bind, close and exit with under
+/// the discovery service's watches, each watch is told its socket ended at
+/// most once and nothing survives its owners' reclaim.
+#[test]
+fn watches_are_told_once_and_leak_nothing() {
+    let mut rng = Prng::new(tairix_fuzzseed::start(
+        "watches_are_told_once_and_leak_nothing",
+        tairix_fuzzseed::FUZZ_SEED_ENV,
+    ));
+    let deadline = tairix_fuzzseed::budget_deadline(tairix_fuzzseed::FUZZ_BUDGET_ENV);
+    let mut watched = 0usize;
+    loop {
+        for _ in 0..SMOKE_ITERATIONS / 50 {
+            let mut sweep = WatchSweep::new();
+            for step in 0..96i64 {
+                let now = Duration64::from_secs(3 + step);
+                let owner = 1 + rng.next_u8() % 2;
+                match rng.below(8) {
+                    0..=2 => sweep.serve_port(&mut rng, owner),
+                    3 => sweep.close_socket(&mut rng),
+                    4 | 5 => sweep.watch(&mut rng, owner),
+                    6 => sweep.unwatch(&mut rng),
+                    _ => sweep.reclaim(owner, now),
+                }
+                sweep.deliver(now);
+            }
+            let end = Duration64::from_secs(200);
+            for owner in [1, 2, 9] {
+                sweep.reclaim(owner, end);
+            }
+            assert_eq!(sweep.svc.len(), 0, "nothing survives its owners' reclaim");
+            watched += sweep.watched;
+        }
+        if !tairix_fuzzseed::within_budget(deadline) {
+            break;
+        }
+    }
+    assert!(watched > 0, "the sweep watched something");
 }

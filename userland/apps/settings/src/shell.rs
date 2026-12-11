@@ -18,9 +18,10 @@ use alloc::vec::Vec;
 use tairix_abi::elevate::ElevateWords;
 use tairix_abi::font_ipc::FamilyEntry;
 use tairix_abi::net_ipc::NetServerAddr;
+use tairix_abi::users_admin::SmbSignInState;
 use tairix_abi::window_ipc::{PreviewSubject, SystemTask};
 use tairix_abi::zone::ZoneName;
-use tairix_abi::BundleId;
+use tairix_abi::{BundleId, Errno, ServiceClass};
 use tairix_browse::FilerPreferences;
 use tairix_controls::{
     ground_fill, plate_rect, Breadcrumb, BreadcrumbAction, ChromeLayer, ColumnPlace, Crumb,
@@ -32,17 +33,19 @@ use tairix_geometry::{to_i32, Point, Rect, Region, Scale};
 use tairix_icon::{IconArtwork, IconKind};
 use tairix_input::{InputEvent, Key, NamedKey};
 use tairix_raster::{Color, Surface};
+use tairix_shareconfig::SharesConfig;
 use tairix_sysconfig::SystemConfig;
 use tairix_theme::{CursorSetId, Fonts, Grounds, Theme};
 use tairix_tz::ZoneInfo;
 use tairix_users::Salt;
 use tairix_wallpaper::{ApplyOutcome, CatalogItem, DesktopSettings, ScreensaverChoice};
 
-use crate::accounts::{AccountFacts, AccountTool, Roster};
+use crate::accounts::{AccountApply, AccountFacts, AccountTool, Derived, PasswordJob, Roster};
 use crate::body::{self, Body};
 use crate::civil::CivilChoices;
 use crate::effects::{EffectsAsk, EffectsReading};
 use crate::facts::MachineFacts;
+use crate::fileshare::{self, ShareEdit, SharesDoc, Verified, VerifyJob};
 use crate::footer::{Footer, FooterAction, Standing};
 use crate::form::{Action, Composition, Form, FormOutcome, Posture, Setting, TextChoices};
 use crate::frame::{resolve_frame, Actions, Overflow, ShellFrame};
@@ -54,6 +57,7 @@ use crate::registry::{
     CATEGORIES,
 };
 use crate::saver::SaverEntry;
+use crate::services::ServicesKnown;
 use crate::sharing::{ShareReading, SharesKnown};
 use crate::sound::SoundReading;
 use crate::volumes::VolumeReading;
@@ -72,6 +76,8 @@ const ROOT_CRUMB: &str = "Settings";
 enum Reading {
     /// The machine's boot-time configuration store.
     Config,
+    /// The machine facts the About and Date & Time panes state.
+    Facts,
     /// The mount table.
     Volumes,
     /// The stack's resolver set.
@@ -90,6 +96,10 @@ enum Reading {
     Cooling,
     /// The file manager's settings, for rows that hold none.
     Files,
+    /// The sharing services and how each stands.
+    Services,
+    /// The shares document the File Sharing pane edits.
+    SharesDoc,
 }
 
 impl Reading {
@@ -136,6 +146,11 @@ impl Wanted {
     /// Whether `reading` is still wanted.
     const fn holds(self, reading: Reading) -> bool {
         self.armed & reading.bit() != 0
+    }
+
+    /// Whether no reading is wanted.
+    const fn none(self) -> bool {
+        self.armed == 0
     }
 }
 
@@ -228,6 +243,8 @@ enum Captures {
     Addressing,
     /// The account and group listing, for the Users pane.
     Roster,
+    /// What a service task said, which is its refusal when it failed.
+    Service,
 }
 
 impl Captures {
@@ -236,6 +253,7 @@ impl Captures {
         match self {
             Self::Addressing => composition.reads_addressing(),
             Self::Roster => composition.reads_roster(),
+            Self::Service => matches!(composition, Composition::SharingServices),
         }
     }
 }
@@ -246,6 +264,28 @@ struct Authorising {
     /// What a captured task answers, and `None` for a task whose outcome is
     /// the whole answer.
     captures: Option<Captures>,
+}
+
+/// What the File Sharing pane's run in flight carries, adopted exactly once
+/// it has gone in: an edit staged meanwhile is not one it applied.
+enum SharingApply {
+    /// These share edits, as one `configure` run.
+    Shares(Vec<ShareEdit>),
+    /// Account `account`'s sign-in turned on or off as one `usermod` run, and
+    /// the password typed to be verified once it is on.
+    SignIn {
+        account: usize,
+        on: bool,
+        verify: Option<VerifyJob>,
+    },
+}
+
+/// What an apply asks for: a task to authorise, or a password's record to be
+/// derived first.
+enum Asked {
+    /// Boxed: a task carries its whole argument vector inline.
+    Task(Box<SystemTask>),
+    Derive,
 }
 
 /// What one routed event concluded, for a caller that must act outside the
@@ -275,6 +315,10 @@ pub enum ShellOutcome {
     /// task carries its whole argument vector inline, and every outcome
     /// would otherwise be that wide.
     Authorise(Box<SystemTask>),
+    /// The reader applied a new password: the caller takes its job
+    /// ([`Shell::take_password_job`]), derives the record off the window's
+    /// thread, and hands what that came to back to [`Shell::adopt_derived`].
+    DerivePassword,
     /// The reader asked for the screen to be locked now: the request the
     /// caller makes of the desktop session, whose lock it is.
     LockScreen,
@@ -282,6 +326,10 @@ pub enum ShellOutcome {
     /// chooser over [`Shell::zone_rows`] and hands back what was chosen
     /// through [`Shell::choose_zone`].
     ChooseZone,
+    /// The reader asked to choose a folder to share: the caller opens the
+    /// desktop's trusted picker to name one and hands back the path it named
+    /// through [`Shell::adopt_picked_folder`].
+    PickFolder,
     /// The reader asked to see the screensaver now: the screensaver keys'
     /// document as the pane shows them, for the caller to hand the desktop
     /// session, which previews it and keeps none of it.
@@ -327,8 +375,10 @@ impl ShellOutcome {
             | Self::Changed
             | Self::ApplyFiles(_)
             | Self::Authorise(_)
+            | Self::DerivePassword
             | Self::LockScreen
             | Self::ChooseZone
+            | Self::PickFolder
             | Self::PreviewScreensaver(_)
             | Self::Sound { .. }
             | Self::Effects(_) => None,
@@ -391,12 +441,16 @@ pub struct Shell {
     machine_zone: Option<ZoneName>,
     /// The font store's families and the theme's own text, once listed.
     text: Option<TextChoices>,
-    /// The mounted volumes the caller last read for the Storage pane, empty
-    /// until it has.
-    volumes: Vec<VolumeReading>,
-    /// What is known of the network shares among them: what the Sharing
-    /// pane lists.
+    /// The mounted volumes a walk last read to its end, `None` until one has.
+    volumes: Option<Vec<VolumeReading>>,
+    /// What is known of the network shares among them: what the Network
+    /// Shares pane lists.
     shares: SharesKnown,
+    /// What is known of the sharing services: what the Sharing pane lists.
+    services: ServicesKnown,
+    /// What is known of the shares document: what the File Sharing pane
+    /// edits.
+    shares_doc: SharesDoc,
     /// The machine's boot-time configuration, or `None` while the read has
     /// not landed.
     config: Option<SystemConfig>,
@@ -436,6 +490,13 @@ pub struct Shell {
     /// draws another. With none held a password apply is refused rather
     /// than salted with something predictable.
     salt: Option<Salt>,
+    /// A new password applied whose record the caller is yet to derive.
+    password_job: Option<PasswordJob>,
+    /// What the File Sharing pane's run in flight carries.
+    sharing_apply: Option<SharingApply>,
+    /// A password the caller is to have the elevation broker verify, the run
+    /// turning its account's sign-in on having gone in.
+    verify_due: Option<VerifyJob>,
     /// Which readings the caller should take for this window.
     wanted: Wanted,
     /// The action band beneath the pane on show, for a pane that has one.
@@ -503,8 +564,10 @@ impl Shell {
             civil: None,
             machine_zone: None,
             text: None,
-            volumes: Vec::new(),
+            volumes: None,
             shares: SharesKnown::default(),
+            services: ServicesKnown::default(),
+            shares_doc: SharesDoc::default(),
             wanted: Wanted::default(),
             config: None,
             config_stale: false,
@@ -520,6 +583,9 @@ impl Shell {
             lock_refusal: None,
             preview_refusal: None,
             salt: None,
+            password_job: None,
+            sharing_apply: None,
+            verify_due: None,
             footer: None,
             authorising: None,
             pictures_epoch: 0,
@@ -553,8 +619,7 @@ impl Shell {
     /// process, so they are kept for its life as the store is.
     pub fn adopt_zones(&mut self, zones: Option<&'static ZoneInfo<'static>>) {
         self.civil = zones.map(|zones| &*Box::leak(Box::new(CivilChoices::of(zones))));
-        let reads = matches!(self.body, Body::Facts(_))
-            || self.body.composition() == Some(Composition::Language);
+        let reads = self.states_facts() || self.body.composition() == Some(Composition::Language);
         if reads {
             self.restate_body();
         }
@@ -624,8 +689,7 @@ impl Shell {
         if core::mem::replace(&mut self.machine_zone, zone) == zone {
             return;
         }
-        let reads = matches!(self.body, Body::Facts(_))
-            || self.body.composition() == Some(Composition::Language);
+        let reads = self.states_facts() || self.body.composition() == Some(Composition::Language);
         if reads {
             self.restate_body();
         }
@@ -754,18 +818,45 @@ impl Shell {
         rebuilt
     }
 
-    /// Adopt the machine readings the caller took, answering whether the
-    /// pane changed.
+    /// Whether every reading the pane on show asked for has landed.
+    #[must_use]
+    pub const fn readings_landed(&self) -> bool {
+        self.wanted.none()
+    }
+
+    /// Whether the caller should read the machine facts for this window: set
+    /// as a pane stating them comes on show, so the uptime and the clock are
+    /// as of the reader's looking.
+    #[must_use]
+    pub const fn facts_wanted(&self) -> bool {
+        self.wanted.holds(Reading::Facts)
+    }
+
+    /// Adopt the machine facts the caller read, answering whether the pane
+    /// changed.
     pub fn adopt_machine(&mut self, machine: MachineFacts) -> bool {
+        self.wanted.landed(Reading::Facts);
         if self.machine == machine {
             return false;
         }
         self.machine = machine;
-        let states = matches!(self.body, Body::Facts(_));
+        if self.states_shares_doc() {
+            let name = self.machine.hostname();
+            if let Some(form) = self.body.form_mut() {
+                form.adopt_machine_name(name);
+            }
+            return true;
+        }
+        let states = self.states_facts();
         if states {
             self.restate_body();
         }
         states
+    }
+
+    /// Whether the pane on show states the machine facts.
+    fn states_facts(&self) -> bool {
+        matches!(self.body, Body::Facts(_))
     }
 
     /// Adopt a staged edit: what each plate and the band now say about it,
@@ -826,14 +917,15 @@ impl Shell {
 
     /// Adopt the mounted volumes the caller walked the mount table for —
     /// `whole` where the walk read the table to its end — reporting into
-    /// `damage` the share rows it moved, and answering whether it restated
-    /// the Storage pane whole.
+    /// `damage` the share rows and volume cards it moved, and answering
+    /// whether it restated the Storage pane whole, as a volume coming or
+    /// going does.
     ///
     /// Requested, never awaited: a pane listing volumes opens on whatever
-    /// has arrived — nothing at all, at first — and is restated when it
-    /// lands. A walk refused partway leaves the last whole list of shares, or
-    /// none while none was read, and a walk finding what is already shown does
-    /// nothing.
+    /// has arrived, saying it is looking until one has, and is restated when
+    /// it lands. A walk refused partway leaves the volumes and shares as last
+    /// read whole, or none while none was, and says so; a walk finding what is
+    /// already shown does nothing.
     pub fn adopt_volumes(
         &mut self,
         volumes: Vec<VolumeReading>,
@@ -842,9 +934,6 @@ impl Shell {
         damage: &mut Region,
     ) -> bool {
         self.wanted.landed(Reading::Volumes);
-        // A walk refused partway says nothing of the shares: the last whole
-        // list stands, or none while none has been read, and the pane says
-        // the walk failed.
         let shares = if whole {
             let mut shares: Vec<ShareReading> =
                 volumes.iter().filter_map(ShareReading::of).collect();
@@ -857,17 +946,27 @@ impl Shell {
             shares,
             refused: !whole,
         };
-        let volumes_moved = self.volumes != volumes;
+        let was_refused = self.shares.refused;
         let shares_moved = self.shares != known;
-        self.volumes = volumes;
         if shares_moved {
             self.shares = known;
         }
+        let was = whole.then(|| self.volumes.replace(volumes));
+        let volumes_moved =
+            was_refused == whole || was.as_ref().is_some_and(|was| *was != self.volumes);
         if matches!(self.body, Body::Volumes(_)) {
-            if volumes_moved {
-                self.restate_body();
+            if !volumes_moved {
+                return false;
             }
-            return volumes_moved;
+            // Only cards' facts can have moved: a whole list over a whole list,
+            // with no statement above them coming or going.
+            if let Some(Some(was)) = &was {
+                if !was_refused && self.restate_cards(was, seat, damage) {
+                    return false;
+                }
+            }
+            self.restate_body();
+            return true;
         }
         if shares_moved && self.states_shares() {
             if self.body.mid_gesture() {
@@ -891,6 +990,7 @@ impl Shell {
         } else {
             self.config_stale = true;
         }
+        self.shares_doc_moved();
     }
 
     /// The mount table moved: ask for it again if a pane listing its
@@ -913,6 +1013,27 @@ impl Shell {
         self.body
             .composition()
             .is_some_and(Composition::reads_shares)
+    }
+
+    /// Restate only the Storage pane's cards whose volume moved from `was`,
+    /// reporting into `damage` what they cover; `false` where the column must
+    /// be laid out again.
+    fn restate_cards(
+        &mut self,
+        was: &[VolumeReading],
+        (viewport, scale, theme): (Rect, Scale, &Theme),
+        damage: &mut Region,
+    ) -> bool {
+        let frame = self.frame(viewport, scale, theme);
+        let (spot, view) = self.pane_view(&frame, viewport, scale, theme);
+        let Body::Volumes(readings) = &mut self.body else {
+            return false;
+        };
+        let mut drew = tairix_controls::damage::sink();
+        let now = self.volumes.as_deref().unwrap_or_default();
+        let restated = readings.restate((was, now), spot.bounds, (scale, theme), &mut drew);
+        view.report(&drew, damage);
+        restated
     }
 
     /// Bring the Sharing pane's rows in line with what is known of the
@@ -1071,6 +1192,147 @@ impl Shell {
         self.body.composition() == Some(Composition::Sound)
     }
 
+    /// Whether the pane on show lists the sharing services.
+    fn states_services(&self) -> bool {
+        self.body.composition() == Some(Composition::SharingServices)
+    }
+
+    /// Whether the caller should read the sharing services.
+    #[must_use]
+    pub const fn services_wanted(&self) -> bool {
+        self.wanted.holds(Reading::Services)
+    }
+
+    /// The services moved, whoever moved them: read them again if the pane
+    /// that lists them is on show.
+    pub fn services_moved(&mut self) {
+        if self.states_services() {
+            self.wanted.arm(Reading::Services);
+        }
+    }
+
+    /// Adopt a reading of the sharing services, or `None` where it failed.
+    pub fn adopt_services(&mut self, class: Option<&ServiceClass>) {
+        self.services.adopt(class);
+        self.wanted.landed(Reading::Services);
+        self.restate_services(false);
+    }
+
+    /// Bring the services plate in line with what is known, rebuilding it
+    /// even unchanged when `forced`, so a box the reader ticked shows the
+    /// service's standing again after a change that did not happen.
+    fn restate_services(&mut self, forced: bool) {
+        if !self.states_services() {
+            return;
+        }
+        if self.body.mid_gesture() {
+            self.deferred = true;
+            return;
+        }
+        if let Some(form) = self.body.form_mut() {
+            form.adopt_services(&self.services, forced);
+        }
+    }
+
+    /// Whether the pane on show edits the shares document.
+    fn states_shares_doc(&self) -> bool {
+        self.body.composition() == Some(Composition::FileSharing)
+    }
+
+    /// Whether the caller should read the shares document.
+    #[must_use]
+    pub const fn shares_doc_wanted(&self) -> bool {
+        self.wanted.holds(Reading::SharesDoc)
+    }
+
+    /// Ask for the shares document again if the pane that edits it is on
+    /// show.
+    pub fn shares_doc_moved(&mut self) {
+        if self.states_shares_doc() {
+            self.wanted.arm(Reading::SharesDoc);
+        }
+    }
+
+    /// Adopt a reading of the shares document, `None` where none could be
+    /// taken, which leaves a document already shown as it was last read.
+    /// Answers whether the pane changed.
+    pub fn adopt_shares_doc(&mut self, config: Option<SharesConfig>) -> bool {
+        self.wanted.landed(Reading::SharesDoc);
+        let known = SharesDoc {
+            unreadable: config.is_none(),
+            config: config.or_else(|| self.shares_doc.config.take()),
+        };
+        if known == self.shares_doc {
+            return false;
+        }
+        self.shares_doc = known;
+        if !self.states_shares_doc() {
+            return false;
+        }
+        if self.body.mid_gesture() {
+            self.deferred = true;
+            return false;
+        }
+        let stageable = self.stageable();
+        if let Some(form) = self.body.form_mut() {
+            form.adopt_shares_doc(&self.shares_doc);
+        }
+        // A pane that had no document to stage against offers one now.
+        if self.stageable() == stageable {
+            self.restate_footer();
+        } else {
+            self.footer = self.band();
+        }
+        true
+    }
+
+    /// Adopt the folder the trusted picker named to be shared, or why it
+    /// named none: staged as a share of its own, or the reason it cannot be
+    /// stated.
+    pub fn adopt_picked_folder(&mut self, path: Result<String, Errno>) {
+        if !self.states_shares_doc() {
+            return;
+        }
+        let staged = match path {
+            Ok(path) => self
+                .body
+                .form_mut()
+                .map_or(Ok(()), |form| form.stage_folder(&path)),
+            Err(_) => Err("The folder chosen could not be read back from the desktop."),
+        };
+        match staged {
+            Ok(()) => self.restate_footer(),
+            Err(reason) => self.refuse(String::from(reason)),
+        }
+    }
+
+    /// The password the caller is to have the elevation broker verify, once
+    /// the run turning its account's sign-in on has gone in.
+    pub fn take_verify_job(&mut self) -> Option<VerifyJob> {
+        self.verify_due.take()
+    }
+
+    /// Adopt what the broker answered the password typed for an account's
+    /// sign-in: ready where it verified, and otherwise why sign-in waits for
+    /// the account's next sign-in, stated while the pane is on show.
+    pub fn adopt_verified(&mut self, verified: Verified) {
+        let Some(refusal) = fileshare::verification_refusal(verified.verification) else {
+            self.accounts
+                .adopt_sign_in(verified.account, SmbSignInState::Ready);
+            if let Some(form) = self
+                .body
+                .form_mut()
+                .filter(|form| form.composition().reads_roster())
+            {
+                form.adopt_sign_in_ready(verified.account);
+            }
+            return;
+        };
+        if self.states_shares_doc() {
+            self.refuse(String::from(refusal));
+        }
+    }
+
     /// The board this window was opened on.
     #[must_use]
     pub const fn board(&self) -> Board {
@@ -1216,6 +1478,9 @@ impl Shell {
         }
         if self.states_shares() {
             self.restate_shares(seat, damage);
+        }
+        if self.states_services() {
+            self.restate_services(false);
         }
         let (sound, effects) = (self.states_sound(), self.states_effects());
         let machine = self.body.stages_machine_settings();
@@ -1564,25 +1829,75 @@ impl Shell {
     /// The shell outcome `acted` implies, holding a Files choice as the
     /// newest the rows asked for, which a pane built again before its answer
     /// lands shows.
-    fn form_concluded(&mut self, acted: FormOutcome) -> ShellOutcome {
+    fn form_concluded(
+        &mut self,
+        acted: FormOutcome,
+        seat: (Rect, Scale, &Theme),
+        damage: &mut Region,
+    ) -> ShellOutcome {
         if let (FormOutcome::ApplyFiles(_), Some(asked)) =
             (&acted, self.body.form().and_then(Form::files))
         {
             self.files = Some(*asked);
         }
-        if acted == FormOutcome::ReadShares {
-            self.wanted.arm(Reading::Volumes);
+        match acted {
+            FormOutcome::ReadShares => {
+                self.wanted.arm(Reading::Volumes);
+                ShellOutcome::Changed
+            }
+            FormOutcome::Service { name, on } => self.ask_service(&name, on),
+            FormOutcome::PickFolder => ShellOutcome::PickFolder,
+            FormOutcome::ShowAccounts => self.ask_roster(),
+            FormOutcome::OpenPane(name) => {
+                let (viewport, scale, theme) = seat;
+                ShellOutcome::of(self.go_to_pane(name, viewport, scale, theme, damage))
+            }
+            acted => outcome_of(acted),
         }
-        outcome_of(acted)
+    }
+
+    /// Ask for the account listing a pane reads, behind the desktop's prompt:
+    /// one task at a time.
+    fn ask_roster(&mut self) -> ShellOutcome {
+        if self.authorising.is_some() {
+            return ShellOutcome::Changed;
+        }
+        self.authorising = Some(Authorising {
+            captures: Some(Captures::Roster),
+        });
+        ShellOutcome::Authorise(Box::new(SystemTask::ShowAccounts))
+    }
+
+    /// Ask for the service `name` to be turned on or off for good: one task
+    /// at a time, so a second click while the first is asked is undone.
+    fn ask_service(&mut self, name: &str, on: bool) -> ShellOutcome {
+        let verb = if on { "enable" } else { "disable" };
+        let words = ElevateWords::new(&[verb, name]);
+        match words {
+            Ok(words) if self.authorising.is_none() => {
+                self.services.refusal = None;
+                self.authorising = Some(Authorising {
+                    captures: Some(Captures::Service),
+                });
+                ShellOutcome::Authorise(Box::new(SystemTask::Service(words)))
+            }
+            _ => {
+                self.restate_services(true);
+                ShellOutcome::Changed
+            }
+        }
     }
 
     /// Build what the pane on show draws.
     fn restate_body(&mut self) {
+        let faced = self.states_facts();
         let listed = self.lists_volumes();
         let resolved = self.states_resolvers();
         let sounded = self.states_sound();
         let effected = self.states_effects();
         let cooled = self.states_cooling();
+        let serviced = self.states_services();
+        let shared_doc = self.states_shares_doc();
         // A pane that is not discovered from the capture drops it before
         // it is built: the machine's address book is a privileged reading,
         // and one held while the reader browses elsewhere is one this
@@ -1604,6 +1919,8 @@ impl Shell {
         let saved = self.states_savers();
         let staged = self.body.staged().to_vec();
         let staged_accounts = self.body.staged_accounts().to_vec();
+        let staged_shares = self.body.staged_shares().to_vec();
+        let staged_sign_in = self.body.staged_sign_in();
         let answered = body::Answered {
             settings: &self.settings,
             files: self.files.as_ref(),
@@ -1614,14 +1931,21 @@ impl Shell {
             output: self.output,
             civil: self.civil,
             machine_zone: self.machine_zone,
-            volumes: &self.volumes,
+            volumes: self.volumes.as_deref(),
             shares: &self.shares,
+            services: &self.services,
             config: self.config.as_ref(),
             machine: &self.machine,
             network: &self.network,
             staged: &staged,
             accounts: &self.accounts,
             staged_accounts: &staged_accounts,
+            sharing: fileshare::Held {
+                doc: &self.shares_doc,
+                edits: &staged_shares,
+                sign_in: staged_sign_in,
+                machine: self.machine.hostname(),
+            },
             notify_sources: self.notify_sources.as_deref(),
             sound: self.sound.as_ref(),
             cooling: &self.cooling,
@@ -1642,6 +1966,9 @@ impl Shell {
         if !listed && self.lists_volumes() {
             self.wanted.arm(Reading::Volumes);
         }
+        if !faced && self.states_facts() {
+            self.wanted.arm(Reading::Facts);
+        }
         // The resolver set is live state the stack changes on its own, so
         // it is re-read when its pane *comes* on show for the same reason
         // the mount table is, and not on the rebuild that adopting one
@@ -1653,6 +1980,17 @@ impl Shell {
         // terminal — so it is re-read whenever the pane comes on show.
         if !sounded && self.states_sound() {
             self.wanted.arm(Reading::Sound);
+        }
+        // Started and stopped by other hands too, so read as the pane comes
+        // on show.
+        if !serviced && self.states_services() {
+            self.wanted.arm(Reading::Services);
+        }
+        // Another administrator may have changed the shares, so they are read
+        // as their pane comes on show, and the name it states with them.
+        if !shared_doc && self.states_shares_doc() {
+            self.wanted.arm(Reading::SharesDoc);
+            self.wanted.arm(Reading::Facts);
         }
         // The temperature moves on its own, so it is read as its pane comes on
         // show and again on the caller's period while it stays.
@@ -1732,6 +2070,9 @@ impl Shell {
             return false;
         }
         let composition = form.composition();
+        if composition == Composition::FileSharing {
+            return form.shares_doc_read();
+        }
         if composition.reads_roster() {
             return !form.roster().accounts().is_empty();
         }
@@ -2430,7 +2771,7 @@ impl Shell {
             self.restate_staged(frame, viewport, scale, theme, damage);
         }
         self.refit(viewport, scale, theme, damage);
-        self.form_concluded(acted)
+        self.form_concluded(acted, (viewport, scale, theme), damage)
     }
 
     /// Lay the pane out again where a choice rebuilt its form — another
@@ -2674,7 +3015,7 @@ impl Shell {
                     // to.
                     let frame = self.frame(viewport, scale, theme);
                     self.reveal_cursor(&frame, viewport, scale, theme, damage);
-                    return self.form_concluded(acted);
+                    return self.form_concluded(acted, (viewport, scale, theme), damage);
                 }
                 let Some(rect) = frame.scrollbar else {
                     return ShellOutcome::Idle;
@@ -2721,17 +3062,38 @@ impl Shell {
             .authorising
             .take()
             .and_then(|authorising| authorising.captures);
+        // A sharing run that did not go in leaves nothing to adopt, and the
+        // password held for it is erased as it is dropped.
+        if !matches!(outcome, Authorised::Ran(0) | Authorised::Launched) {
+            self.sharing_apply = None;
+            if self.states_shares_doc() {
+                self.wanted.arm(Reading::SharesDoc);
+            }
+        }
         match outcome {
             Authorised::Ran(0) | Authorised::Launched => self.settled(),
-            Authorised::Ran(_) => self.refuse(String::from(
-                "The command ran but did not accept the change.",
-            )),
+            Authorised::Ran(_) => {
+                // Re-read, so a change another landed first is shown, and the
+                // staged change it overtook is said on its row.
+                if self.body.stages_machine_settings() {
+                    self.wanted.arm(Reading::Config);
+                }
+                self.refuse(String::from(
+                    "The command ran but did not accept the change.",
+                ));
+            }
+            Authorised::Printed(code, output) if captures == Some(Captures::Service) => {
+                self.services.refusal =
+                    (code != 0).then(|| String::from(String::from_utf8_lossy(&output).trim()));
+                self.wanted.arm(Reading::Services);
+                self.restate_services(true);
+            }
             Authorised::Printed(0, output) => match captures {
                 Some(Captures::Addressing) => {
                     self.read_addressing(Addressing::from_listing(&output));
                 }
                 Some(Captures::Roster) => self.read_roster(Roster::from_capture(&output)),
-                None => {}
+                Some(Captures::Service) | None => {}
             },
             Authorised::Printed(..) => self.refuse(String::from(
                 "The command ran but could not read the configuration.",
@@ -2741,8 +3103,19 @@ impl Shell {
             Authorised::Overran => match captures {
                 Some(Captures::Addressing) => self.read_addressing(Addressing::Overran),
                 Some(Captures::Roster) => self.read_roster(Roster::Overran),
+                Some(Captures::Service) => {
+                    self.wanted.arm(Reading::Services);
+                    self.restate_services(true);
+                }
                 None => {}
             },
+            Authorised::Declined if captures == Some(Captures::Service) => {
+                self.restate_services(true);
+            }
+            Authorised::Refused(reason) if captures == Some(Captures::Service) => {
+                self.services.refusal = Some(reason);
+                self.restate_services(true);
+            }
             Authorised::Declined => {}
             Authorised::Refused(reason) => self.refuse(reason),
         }
@@ -2759,6 +3132,13 @@ impl Shell {
     fn settled(&mut self) {
         if self.body.stages_machine_settings() {
             self.wanted.arm(Reading::Config);
+        }
+        if let Some(apply) = self.sharing_apply.take() {
+            self.settled_sharing(apply);
+            if let Some(band) = self.footer.as_mut() {
+                band.settled();
+            }
+            return;
         }
         // An account change went in whole or was refused whole, so the
         // listing moves on to hold it rather than being dropped and
@@ -2869,9 +3249,11 @@ impl Shell {
             }
             Some(FooterAction::Apply) => {
                 damage.add(viewport);
-                self.ask_to_apply().map_or(ShellOutcome::Changed, |task| {
-                    ShellOutcome::Authorise(Box::new(task))
-                })
+                match self.ask_to_apply() {
+                    Some(Asked::Task(task)) => ShellOutcome::Authorise(task),
+                    Some(Asked::Derive) => ShellOutcome::DerivePassword,
+                    None => ShellOutcome::Changed,
+                }
             }
             None => ShellOutcome::Changed,
         }
@@ -2884,17 +3266,18 @@ impl Shell {
     /// partly-applied store is not a state this can reach. A reading's is
     /// the read its pane shows, or the application that owns its subject.
     /// One task is asked at a time.
-    fn ask_to_apply(&mut self) -> Option<SystemTask> {
+    fn ask_to_apply(&mut self) -> Option<Asked> {
         if self.authorising.is_some() {
             return None;
         }
-        let (task, captures) = if self.stageable() {
+        let (asked, captures) = if self.stageable() {
             (self.staging()?, None)
         } else {
-            self.reading()?
+            let (task, captures) = self.reading()?;
+            (Asked::Task(Box::new(task)), captures)
         };
         self.authorising = Some(Authorising { captures });
-        Some(task)
+        Some(asked)
     }
 
     /// The task that applies what the pane on show has staged.
@@ -2903,8 +3286,11 @@ impl Shell {
     /// half-moved off a static address is a change the store would refuse,
     /// and saying so here names what is wrong rather than leaving the
     /// reader with a run that failed.
-    fn staging(&mut self) -> Option<SystemTask> {
+    fn staging(&mut self) -> Option<Asked> {
         let composition = self.body.composition()?;
+        if composition == Composition::FileSharing {
+            return self.staging_file_sharing();
+        }
         if composition.reads_roster() {
             return self.staging_account();
         }
@@ -2918,7 +3304,88 @@ impl Shell {
         if argv.is_empty() {
             return None;
         }
-        self.carried(&argv).map(SystemTask::Configure)
+        self.carried(&argv)
+            .map(|words| Asked::Task(Box::new(SystemTask::Configure(words))))
+    }
+
+    /// The task that applies what the File Sharing pane has staged: the
+    /// shares as one `configure` run expecting every value it changes, or
+    /// one account's sign-in as one `usermod` run, the password typed with it
+    /// held to be verified once the run has gone in.
+    fn staging_file_sharing(&mut self) -> Option<Asked> {
+        let form = self.body.form()?;
+        let staged = form
+            .file_sharing_applying()
+            .and_then(|applying| Ok((applying, form.sign_in_verify_job().transpose()?)));
+        let (applying, verify) = match staged {
+            Ok((Some(applying), verify)) => (applying, verify),
+            Ok((None, _)) => return None,
+            Err(reason) => {
+                self.refuse(String::from(reason));
+                return None;
+            }
+        };
+        let carrying = match applying {
+            fileshare::Applying::Configure(_) => {
+                SharingApply::Shares(form.staged_shares().to_vec())
+            }
+            fileshare::Applying::SignIn(_) => {
+                let (account, on) = form.staged_sign_in()?;
+                SharingApply::SignIn {
+                    account,
+                    on,
+                    verify,
+                }
+            }
+        };
+        let task = match applying {
+            fileshare::Applying::Configure(argv) => SystemTask::Configure(self.carried(&argv)?),
+            fileshare::Applying::SignIn(argv) => SystemTask::ChangeAccount(self.carried(&argv)?),
+        };
+        self.sharing_apply = Some(carrying);
+        Some(Asked::Task(Box::new(task)))
+    }
+
+    /// Adopt what the File Sharing pane's run went in as, whichever pane is
+    /// on show by then: the shares document now in effect, read again; or
+    /// the account's sign-in, its typed password handed to the broker.
+    fn settled_sharing(&mut self, apply: SharingApply) {
+        match apply {
+            SharingApply::Shares(edits) => {
+                let effective = self
+                    .shares_doc
+                    .config
+                    .as_ref()
+                    .and_then(|doc| fileshare::effective(doc, &edits).ok());
+                if effective.is_some() {
+                    self.shares_doc.config = effective;
+                }
+                if let Some(form) = self
+                    .body
+                    .form_mut()
+                    .filter(|form| form.composition() == Composition::FileSharing)
+                {
+                    form.adopt_shares_applied(&edits, &self.shares_doc);
+                }
+                self.shares_doc_moved();
+            }
+            SharingApply::SignIn {
+                account,
+                on,
+                verify,
+            } => {
+                self.accounts
+                    .adopt_sign_in(account, fileshare::sign_in_applied(on));
+                if let Some(form) = self
+                    .body
+                    .form_mut()
+                    .filter(|form| form.composition().reads_roster())
+                {
+                    form.adopt_sign_in_applied(account, on);
+                }
+                self.verify_due = verify;
+            }
+        }
     }
 
     /// The task that applies what the Users pane has staged.
@@ -2927,21 +3394,58 @@ impl Shell {
     /// accounts, or a password together with the fields beside it, needs
     /// two runs — and half of a change made durable is exactly the state
     /// the one-invocation rule exists to prevent. The salt is *consumed*
-    /// here, so the next password is hashed under a fresh one.
-    fn staging_account(&mut self) -> Option<SystemTask> {
-        let run = match self.body.form()?.account_run(self.salt)? {
-            Ok(run) => run,
+    /// here, so the next password is hashed under a fresh one; a password's
+    /// record is derived by the caller off this thread.
+    fn staging_account(&mut self) -> Option<Asked> {
+        let applying = match self.body.form()?.account_run(self.salt)? {
+            Ok(applying) => applying,
             Err(err) => {
                 self.refuse(String::from(err.reason()));
                 return None;
             }
         };
         self.salt = None;
-        let words = self.carried(&run.argv)?;
-        Some(match run.tool {
+        match applying {
+            AccountApply::Run(run) => self
+                .task_of(&run.argv, run.tool)
+                .map(|task| Asked::Task(Box::new(task))),
+            AccountApply::Derive(job) => {
+                self.password_job = Some(job);
+                Some(Asked::Derive)
+            }
+        }
+    }
+
+    /// The account task `argv` spells for `tool`, or a stated refusal where it
+    /// is more than one task carries.
+    fn task_of(&mut self, argv: &[String], tool: AccountTool) -> Option<SystemTask> {
+        let words = self.carried(argv)?;
+        Some(match tool {
             AccountTool::Fields => SystemTask::ChangeAccount(words),
             AccountTool::Password => SystemTask::SetPassword(words),
         })
+    }
+
+    /// The password job an apply staged, for the caller to derive off the
+    /// window's thread ([`ShellOutcome::DerivePassword`]).
+    pub fn take_password_job(&mut self) -> Option<PasswordJob> {
+        self.password_job.take()
+    }
+
+    /// Take what deriving the staged password's record came to, answering the
+    /// task to ask the desktop for; a refusal is stated, and nothing is asked.
+    pub fn adopt_derived(&mut self, derived: Derived) -> Option<SystemTask> {
+        let task = match derived.0 {
+            Ok(run) => self.task_of(&run.argv, run.tool),
+            Err(err) => {
+                self.refuse(String::from(err.reason()));
+                None
+            }
+        };
+        if task.is_none() {
+            self.authorising = None;
+        }
+        task
     }
 
     /// `argv` as the words one task carries, or a stated refusal where they
@@ -3511,6 +4015,27 @@ impl Shell {
         outcome_of(acted)
     }
 
+    /// Hand the pane's row `row` of group `group` the report `action` and
+    /// conclude what the form answered as a pointer round would, for a test.
+    #[cfg(test)]
+    pub(crate) fn act_and_conclude_for_test(
+        &mut self,
+        (group, row): (usize, usize),
+        action: tairix_controls::FieldAction,
+        seat: (Rect, Scale, &Theme),
+    ) -> ShellOutcome {
+        let acted = self.body.form_mut().map_or(FormOutcome::Idle, |form| {
+            form.act_for_test(group, row, action)
+        });
+        self.form_concluded(acted, seat, &mut tairix_controls::damage::sink())
+    }
+
+    /// The command line an Apply of the pane on show runs, for a test.
+    #[cfg(test)]
+    pub(crate) fn configure_argv_for_test(&self) -> Vec<String> {
+        self.body.form().map(configure_argv).unwrap_or_default()
+    }
+
     /// The volume cards the pane on show draws, for a test that asks what
     /// the machine reported.
     #[cfg(test)]
@@ -3724,15 +4249,25 @@ const TOO_MANY_CHANGES: &str =
     "More changes than one command can carry. Apply one interface at a time.";
 
 /// The command line that applies everything `form` has staged: one
-/// `<key> <value>` pair per row that differs, in registry order.
+/// `<key> <value>` pair per row that differs, in registry order, each made
+/// only while the store holds what it was staged against — so a change landed
+/// meanwhile by another is refused rather than overwritten.
 ///
 /// One invocation rather than one per row, because the tool renders the
 /// document once: a run per key could leave the store holding half a
-/// change if the second were refused.
+/// change if the second were refused. The pairs follow `--`, so a value
+/// beginning with a dash is never read as an option.
 fn configure_argv(form: &Form) -> Vec<String> {
-    form.pending()
-        .into_iter()
-        .flat_map(|(key, value)| [key, value])
+    let pending = form.pending();
+    let expected = pending
+        .iter()
+        .map(|change| alloc::format!("--expect={}={}", change.key, change.held));
+    let pairs = pending
+        .iter()
+        .flat_map(|change| [change.key.clone(), change.value.clone()]);
+    expected
+        .chain(core::iter::once(String::from("--")))
+        .chain(pairs)
         .collect()
 }
 
@@ -3743,15 +4278,20 @@ fn outcome_of(acted: FormOutcome) -> ShellOutcome {
         // A staged edit changed only a working copy; like any other change
         // that is not durable, all it asks for is a repaint — the pane's
         // action band included, which the caller redraws with it.
-        FormOutcome::Changed | FormOutcome::Staged | FormOutcome::Effects { ask: None, .. } => {
-            ShellOutcome::Changed
-        }
+        // The shell concludes the walk, the service task and the pane asked
+        // for, each of which it owns.
+        FormOutcome::Changed
+        | FormOutcome::Staged
+        | FormOutcome::Effects { ask: None, .. }
+        | FormOutcome::ReadShares
+        | FormOutcome::Service { .. }
+        | FormOutcome::OpenPane(_)
+        | FormOutcome::PickFolder
+        | FormOutcome::ShowAccounts => ShellOutcome::Changed,
         FormOutcome::Apply(document) => ShellOutcome::Apply(document),
         FormOutcome::ApplyFiles(document) => ShellOutcome::ApplyFiles(document),
         FormOutcome::LockScreen => ShellOutcome::LockScreen,
         FormOutcome::ChooseZone => ShellOutcome::ChooseZone,
-        // The walk it asks for is armed where the outcome is concluded.
-        FormOutcome::ReadShares => ShellOutcome::Changed,
         FormOutcome::PreviewScreensaver(document) => ShellOutcome::PreviewScreensaver(document),
         FormOutcome::Sound {
             device_id,

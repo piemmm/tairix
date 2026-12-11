@@ -381,20 +381,21 @@ impl Port {
     /// [`tairix_abi::CapabilityId::IPC_BIND_PRIVILEGED`] when
     /// `required_send_caps` is non-empty — i.e. a port that restricts
     /// who may *send* into it is by definition a privileged endpoint —
-    /// **or** when `id` is a reserved well-known service rendezvous
-    /// ([`tairix_abi::ipc::is_reserved_endpoint`]): an open bind on a
-    /// reserved id would let an unprivileged squatter claim traffic
-    /// meant for the service, exactly the refusal
-    /// [`crate::CallEndpoint::create`] makes. The creator becomes the
-    /// port's [`owner`](Self::owner).
+    /// **or** when `id` is a reserved well-known service rendezvous, which
+    /// is bound only for its owner as well
+    /// ([`tairix_abi::ipc::reserved_owner`]; no port is a seat's): a squatter
+    /// must not claim traffic meant for the service, nor one service's
+    /// privilege reach another's rendezvous, exactly the refusal
+    /// [`crate::CallEndpoint::create`] makes. The creator becomes the port's
+    /// [`owner`](Self::owner).
     ///
     /// `per_sender` bounds the messages one sending process instance may have
     /// queued at once.
     ///
     /// # Errors
     ///
-    /// * [`Errno::PermissionDenied`] if `creator` does not satisfy the
-    ///   bind authority described above.
+    /// * [`Errno::PermissionDenied`] if `creator` is not a reserved id's
+    ///   owner or does not hold the privilege described above.
     /// * [`Errno::LengthOutOfRange`] if `max_payload >
     ///   IPC_MESSAGE_MAX_PAYLOAD_LEN`, or `per_sender` is `0` or above
     ///   [`IPC_SENDER_DEPTH_MAX`].
@@ -445,9 +446,16 @@ impl Port {
 
         // A port that restricts who may send is privileged, and so is a
         // reserved well-known rendezvous id, which only its owner binds: a
-        // squatter must not claim a service's traffic. No port is a seat's.
+        // squatter must not claim a service's traffic. No port is a seat's or
+        // a class of drivers'.
         let owner = tairix_abi::ipc::reserved_owner(id.0);
-        let not_owner = owner.is_some_and(|owner| !owner.admits(creator.owner().0, false));
+        let binder = tairix_abi::ipc::Binder {
+            pid: creator.process().0,
+            uid: creator.owner().0,
+            seat: false,
+            driver: None,
+        };
+        let not_owner = owner.is_some_and(|owner| !owner.admits(binder));
         if not_owner
             || ((!required_send_caps.is_empty() || owner.is_some())
                 && !creator.has(tairix_abi::CapabilityId::IPC_BIND_PRIVILEGED))

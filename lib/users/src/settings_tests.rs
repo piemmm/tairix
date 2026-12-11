@@ -53,6 +53,11 @@ fn the_settings_service_owns_both_documents_and_only_its_group_reaches_the_netwo
         Some(NodeSecurity::new(0o750, SETTINGSD_UID.0, SERVICES_GID.0))
     );
     assert_eq!(
+        security_of(&tree, leaf(SystemConfigFile::Sharing)),
+        Some(NodeSecurity::new(0o755, SETTINGSD_UID.0, SERVICES_GID.0)),
+        "every principal reads which folders are shared"
+    );
+    assert_eq!(
         security_of(&tree, "Time"),
         Some(NodeSecurity::new(0o755, TIMED_UID.0, SERVICES_GID.0))
     );
@@ -106,7 +111,7 @@ fn a_file_in_a_directory_s_place_is_refused() {
 
 #[test]
 fn each_document_s_directory_is_its_own_and_its_default_has_the_same_reach() {
-    for which in [SystemConfigFile::System, SystemConfigFile::Network] {
+    for which in SystemConfigFile::ALL {
         let dir = document_dir(which);
         assert_eq!(dir.path, which.dir(), "{which:?}");
         assert_eq!(
@@ -143,7 +148,7 @@ fn a_document_belongs_to_its_directory_s_owner_and_is_never_executable() {
 fn each_image_default_s_directory_is_laid_out_with_its_document_s_reach() {
     let mut tree = Tree::new();
     provision_default_dirs(&mut tree, ROOT).expect("laid out");
-    for which in [SystemConfigFile::System, SystemConfigFile::Network] {
+    for which in SystemConfigFile::ALL {
         let path = which.volume_path();
         let (dirs, _) = path.rsplit_once('/').expect("a file in a directory");
         let names: alloc::vec::Vec<&str> = dirs.split('/').collect();

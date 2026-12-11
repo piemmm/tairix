@@ -160,6 +160,10 @@ pub const BROWSE: EventRange = EventRange::new(38_000, 38_100);
 pub const RISCOS: EventRange = EventRange::new(39_000, 40_000);
 /// The freestanding QEMU test kernels' own records.
 pub const TEST_KERNEL: EventRange = EventRange::new(40_000, 41_000);
+/// The Settings application.
+pub const SETTINGS: EventRange = EventRange::new(41_000, 42_000);
+/// The SMB file server.
+pub const SMBD: EventRange = EventRange::new(42_000, 43_000);
 
 /// Every range and the crates that take identifiers from it.
 pub const OWNERS: &[Owner] = &[
@@ -394,6 +398,14 @@ pub const OWNERS: &[Owner] = &[
     Owner {
         range: TEST_KERNEL,
         crates: &["tests/integration/port_kernel"],
+    },
+    Owner {
+        range: SETTINGS,
+        crates: &["userland/apps/settings"],
+    },
+    Owner {
+        range: SMBD,
+        crates: &["userland/net/smbd"],
     },
 ];
 

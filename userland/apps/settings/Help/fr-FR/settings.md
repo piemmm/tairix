@@ -82,16 +82,37 @@ de la commande `mount` — et un volume dont le format ne prévoit aucune capaci
 fixe le dit plutôt que d'afficher une barre. `df` rapporte les mêmes chiffres
 dans un shell.
 
-**Sharing** répertorie les partages réseau connectés que vous pouvez voir,
-dans l'ordre où vous les chercheriez — le nom de chacun, l'ordinateur sur
-lequel il se trouve, l'endroit où il est montré, s'il est en lecture seule ou
-*shared by an administrator*, et si son serveur est
-*connected*, *reconnecting*, *unreachable* ou *degraded* — et fixe la version
-de SMB la plus ancienne avec laquelle un partage peut être atteint ; la
-modification attend *Apply*, qui demande un compte autorisé à la faire. Toute
-connexion est chiffrée, quelle que soit la version choisie. Connectez un
-partage avec `mount` et déconnectez-le avec `unmount` ; cet ordinateur n'offre encore rien aux
-autres machines.
+**Sharing** comporte trois panneaux. *Sharing* répertorie les services que cet
+ordinateur offre à d'autres ordinateurs, chacun avec une case qui l'active ou le
+désactive durablement et un mot qui dit où il en est ; activer ou désactiver un
+service demande un compte autorisé à le faire. *Options…* à côté d'un service
+ouvre son propre panneau.
+
+*File Sharing* répertorie les dossiers que cet ordinateur partage. Pour chacun,
+vous choisissez dans quelle mesure chaque compte et chaque groupe, ainsi que
+tous les autres, peuvent y accéder — *Read & Write*, *Read Only* ou *No Access*
+— et personne ne va plus loin que ne le permettent les permissions propres du
+dossier. *Add folder…* partage un autre dossier situé dans /Users ou /Storage,
+et *Remove share* cesse d'en partager un. *SMB SIGN-IN* définit quels comptes
+peuvent se connecter à ces partages depuis un autre ordinateur :
+*Show Accounts…* les lit, et un compte que vous activez peut se connecter dès sa
+prochaine ouverture de session ici, ou aussitôt si vous saisissez son mot de
+passe. La connexion ne peut être activée que pour un compte actif sur un disque
+système chiffré. Les modifications attendent *Apply*, qui demande un compte
+autorisé à les faire et modifie à chaque fois soit les partages, soit la
+connexion d'un seul compte. Le panneau indique l'adresse à laquelle les autres
+ordinateurs joignent celui-ci.
+
+*Network Shares* répertorie les partages réseau connectés que vous pouvez voir,
+dans l'ordre où vous les chercheriez — le nom de chacun, l'ordinateur sur lequel
+il se trouve, l'endroit où il est montré, s'il est en lecture seule ou
+*shared by an administrator*, et si son serveur est *connected*, *reconnecting*,
+*unreachable* ou *degraded*, ou si le partage est *unavailable (lost)* et doit
+être connecté à nouveau — et fixe la version de SMB la plus ancienne avec
+laquelle un partage peut être atteint ; la modification attend *Apply*, qui
+demande un compte autorisé à la faire. Toute connexion est chiffrée, quelle que
+soit la version choisie. Connectez un partage avec `mount` et déconnectez-le
+avec `unmount`.
 
 **Files** définit la manière dont fonctionne le gestionnaire de fichiers :
 où s'ouvre une nouvelle fenêtre et comment elle affiche et trie ce qu'elle

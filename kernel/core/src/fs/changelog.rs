@@ -294,7 +294,8 @@ impl ChangeLog {
 
     /// `dir` gained the entry `name`, naming `node` when the driver said.
     pub(crate) fn added(&mut self, dir: NodeId, name: &[u8], node: Option<NodeId>) {
-        self.table().entries_changed(dir, name, self.within(dir));
+        self.table()
+            .entries_changed(dir, name, true, self.within(dir));
         if let Some(node) = node {
             self.resolved(node, dir, name);
         }
@@ -320,7 +321,8 @@ impl ChangeLog {
         if let Some(victim) = victim {
             self.unplace(victim, dir_raw, name);
         }
-        self.table().entries_changed(dir, name, self.within(dir));
+        self.table()
+            .entries_changed(dir, name, false, self.within(dir));
         if let Some(victim) = victim {
             self.table().node_removed(victim);
         }
@@ -355,10 +357,15 @@ impl ChangeLog {
             self.replace(moved, (src_raw, src_name), (dst_raw, dst_name));
         }
         self.table()
-            .entries_changed(src_dir, src_name, self.within(src_dir));
+            .entries_changed(src_dir, src_name, false, self.within(src_dir));
         if dst_raw != src_raw || dst_name != src_name {
-            self.table()
-                .entries_changed(dst_dir, dst_name, self.within(dst_dir));
+            // A name the rename made is new there; one it replaced was not.
+            self.table().entries_changed(
+                dst_dir,
+                dst_name,
+                overwritten.is_none(),
+                self.within(dst_dir),
+            );
         }
         if let Some(overwritten) = overwritten {
             self.table().node_removed(overwritten);

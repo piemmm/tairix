@@ -36,7 +36,7 @@ change (§2.13).
 | SMB10 | The commands: the `mount` bundle with `-t smb` (closes D1014 for network sources), `unmount` for served volumes, `smbtree` | done |
 | SMB11 | DFS referrals: following a namespace link to the server that holds it | planned |
 | SMB12 | The test peers: an in-tree SMB 3 server and KDC for host tests, and the QEMU vertical that mounts a share end to end | planned |
-| SMB13 | The machine's SMB floor and the shares' standing: `smb.dialect.floor` in `system.conf`, followed by `smbfs` and binding every connection made after it, a reconnection included; each share's connection reported to the kernel (`netattach::Standing`), so the mount table reads it recovering through its grace window and unreachable past it; and the Settings Sharing pane (`plans/NEW-DESKTOP-SETTINGS.md` DS35) over both | done |
+| SMB13 | The machine's SMB floor and the shares' standing: `smb.dialect.floor` in `system.conf`, read from the kernel and followed by `smbfs`, binding every connection made after it, a reconnection included, and dropping and making again under it every connection settled below a raised one; each share's connection reported to the kernel (`netattach::Standing`), so the mount table reads it recovering through its grace window and unreachable past it; and the Settings Sharing pane (`plans/NEW-DESKTOP-SETTINGS.md` DS35) over both | done |
 
 The ledger is the one status record (§13). The catalogue, the Network view and
 WS-Discovery are ZEROCONF Z8, Z9 and Z10, and the discovered-share mount Z11; the served-filesystem protocol and
@@ -528,6 +528,9 @@ presented for confirmation, never followed silently.
 
 **SMB12 — test peers.** A host-side SMB 3 server over a directory and a KDC,
 both first-party Rust under `tests/smbpeer/`, used by the engine tests and run
-by `cargo xtask` beside QEMU for the vertical. The server grows from
-`lib/smb`'s scripted `peer` rather than beside it, so the protocol's server
-side is written once.
+by `cargo xtask` beside QEMU for the vertical. The server is `lib/smb`'s
+server engine (`plans/SHARING.md` SH8), driven by a test system that answers
+its requests from a directory; the scripted `peer` builds its messages through
+the same acceptor and codecs and stays the client's double for durable
+handles and scripted faults. `smbd` serves the same engine from a TAIRiX
+machine.

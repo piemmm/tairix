@@ -7,7 +7,7 @@ use tairix_abi::imageattach::ImageRefusal;
 use tairix_abi::volume::ReplayAnswer;
 use tairix_abi::Errno;
 use tairix_help::MISUSE;
-use tairix_netshare::credentials::SignInError;
+use tairix_netshare::credentials::{CredentialsFileError, SignInError};
 use tairix_netshare::Error as ShareError;
 use tairix_procinfo::{CallError, ListError, Unnamed};
 use tairix_util::getopt::Refusal;
@@ -65,6 +65,16 @@ pub enum MountError {
     WriteProtected {
         /// The image, as given.
         image: String,
+    },
+    /// A share that takes no writes, which `-w` asked for, was mounted
+    /// read-only and could not be taken back down.
+    LeftMounted {
+        /// The share, as given.
+        image: String,
+        /// Where it stays mounted.
+        at: String,
+        /// The kernel's refusal to take it down.
+        errno: Errno,
     },
     /// The image holds nothing the kernel mounts.
     Refused {
@@ -142,7 +152,10 @@ impl MountError {
             | Self::UnknownOwner { .. }
             | Self::Presenting(_)
             | Self::SignIn(
-                SignInError::File { .. }
+                SignInError::File {
+                    why: CredentialsFileError::Io(_) | CredentialsFileError::Refused(_),
+                    ..
+                }
                 | SignInError::NoUser
                 | SignInError::Domains
                 | SignInError::Unusable,
@@ -159,14 +172,22 @@ impl MountError {
                 errno: Errno::PermissionDenied,
                 ..
             } => MISUSE,
+            // The kernel would not attest the caller, however it was asked.
             Self::Service(_)
             | Self::Output(_)
             | Self::Unattested
-            | Self::SignIn(SignInError::Directory(_)) => 2,
+            | Self::SignIn(
+                SignInError::Directory(_)
+                | SignInError::File {
+                    why: CredentialsFileError::Unattested(_),
+                    ..
+                },
+            ) => 2,
             Self::SignIn(SignInError::NoPassword(_))
             | Self::ShareRefused { .. }
             | Self::UnknownType { .. }
             | Self::WriteProtected { .. }
+            | Self::LeftMounted { .. }
             | Self::Refused { .. }
             | Self::AlreadyMounted { .. }
             | Self::Mount { .. }
@@ -262,6 +283,12 @@ impl fmt::Display for MountError {
                 f,
                 "{} is write-protected but explicit read-write mode requested.",
                 quote_if_needed(image)
+            ),
+            Self::LeftMounted { image, at, errno } => write!(
+                f,
+                "{} is write-protected but explicit read-write mode requested; it stays mounted read-only on {}, as taking it down failed: {errno}.",
+                quote_if_needed(image),
+                quote_if_needed(at)
             ),
             Self::Refused { image, why } => {
                 write!(f, "{}: {}.", quote_subject(image), why.reason())

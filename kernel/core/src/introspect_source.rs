@@ -22,14 +22,15 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use tairix_abi::sysinfo::SYSTEM_CONFIG_MAX_LEN;
+use tairix_abi::driver_store::SystemConfigFile;
 use tairix_abi::sysinfo::{
     CacheLedgerRecord, CpuCoreClass, CpuInfoRecord, CpuLoadRecord, CpuTimeRecord,
     GroupDirectoryRecord, KernelMemoryStats, LoadAverage, MemoryPressureBand, MemoryPressureStats,
     MemoryTotal, MountRecord, ProcessRecord, ProcessState, ResourceLimitRecord, SelfAccountRecord,
     SystemIdentity, Uptime, UserDirectoryRecord, ViewBindingRecord, VolumeIoHealthRecord,
     VolumeIoQueueRecord, VolumeIoStatsRecord, CPU_INFO_FLAG_FREQ_MEASURED, CPU_MODEL_NAME_MAX,
-    PRESSURE_BAND_COUNT, PROCESS_CPU_NONE, RESOURCE_LIMITS_REPORT_LEN,
+    MACHINE_ID_LEN, MACHINE_ID_PATH, PRESSURE_BAND_COUNT, PROCESS_CPU_NONE,
+    RESOURCE_LIMITS_REPORT_LEN,
 };
 use tairix_abi::{
     CapabilityId, CapabilityQuery, Duration64, Errno, LimitKind, ProcId, Time64, MEMORY_CLASS_COUNT,
@@ -198,13 +199,10 @@ fn resident_bytes(aspaces: &AddressSpaceRegistry, process: ProcessId) -> u64 {
 }
 
 /// The unprovisioned machine-id sentinel: all zero, meaning "no per-install
-/// identity has been generated yet".
-///
-/// The installer (not yet built) mints a real per-installation machine id and
-/// hostname; until it does, reporting the all-zero sentinel is the honest
-/// answer — exactly as `BootId::UNSET` is honest for an unseeded boot id —
-/// rather than fabricating an identity the system does not have.
-const UNPROVISIONED_MACHINE_ID: [u8; 16] = [0u8; 16];
+/// identity has been minted yet" — the honest answer before one is, exactly
+/// as `BootId::UNSET` is for an unseeded boot id, rather than a fabricated
+/// identity.
+const UNPROVISIONED_MACHINE_ID: [u8; MACHINE_ID_LEN] = [0u8; MACHINE_ID_LEN];
 
 /// The live [`IntrospectSource`] backed by the running kernel's authoritative
 /// state.
@@ -323,20 +321,50 @@ impl<A: KernelArch + 'static> KernelIntrospectSource<A> {
     }
 }
 
-/// The machine configuration as it stands, read through `filesystem`: empty
-/// where neither of its layers exists — the fresh installation, whose
+/// The settings document `which` as it stands, read through `filesystem`:
+/// empty where neither of its layers exists — the fresh installation, whose
 /// documented defaults apply.
-fn system_config_of(filesystem: &(dyn FilesystemService + '_)) -> Result<Vec<u8>, Errno> {
-    tairix_abi::driver_store::SystemConfigFile::System
-        .read_effective(|path| system_config_layer(filesystem, path))
+fn system_config_of(
+    filesystem: &(dyn FilesystemService + '_),
+    which: SystemConfigFile,
+) -> Result<Vec<u8>, Errno> {
+    which
+        .read_effective(|path| world_readable_file(filesystem, path, which.max_len()))
         .map(Option::unwrap_or_default)
 }
 
-/// The machine configuration's layer at `path`, or `None` where it does not
-/// exist.
-fn system_config_layer(
+/// The machine's identity: the machine id minted for it, or the
+/// unprovisioned sentinel before one is, and the host name its configuration
+/// names — the default where the document is absent or cannot be read whole,
+/// as every reader of it runs on defaults then.
+fn system_identity(filesystem: &(dyn FilesystemService + '_)) -> Result<SystemIdentity, Errno> {
+    let machine_id = world_readable_file(filesystem, MACHINE_ID_PATH, MACHINE_ID_LEN)
+        .ok()
+        .flatten()
+        .and_then(|bytes| <[u8; MACHINE_ID_LEN]>::try_from(bytes.as_slice()).ok())
+        .unwrap_or(UNPROVISIONED_MACHINE_ID);
+    let config = system_config_of(filesystem, SystemConfigFile::System)
+        .ok()
+        .and_then(|document| {
+            let text = core::str::from_utf8(&document).ok()?;
+            tairix_sysconfig::SystemConfig::parse(text).ok()
+        })
+        .unwrap_or_default();
+    SystemIdentity::new(
+        machine_id,
+        OS_VERSION_MAJOR,
+        OS_VERSION_MINOR,
+        OS_VERSION_PATCH,
+        config.hostname.as_str().as_bytes(),
+    )
+}
+
+/// The file at `path` — a settings document's layer, or the machine id —
+/// whole, at most `max_len` bytes, or `None` where it does not exist.
+fn world_readable_file(
     filesystem: &(dyn FilesystemService + '_),
     path: &str,
+    max_len: usize,
 ) -> Result<Option<Vec<u8>>, Errno> {
     // The kernel's own uid-0 bootstrap identity holds no capability, so the
     // read passes the per-inode owner/mode/ACL check on its merits: the
@@ -369,7 +397,7 @@ fn system_config_layer(
         if read == 0 {
             return Ok(Some(document));
         }
-        if document.len().saturating_add(read) > SYSTEM_CONFIG_MAX_LEN {
+        if document.len().saturating_add(read) > max_len {
             // The document's own parser refuses an over-long one whole, so
             // serving a prefix would only turn a refusal into data that reads
             // as the truth.
@@ -521,21 +549,12 @@ impl<A: KernelArch + 'static> IntrospectSource for KernelIntrospectSource<A> {
         )
     }
 
-    fn system_config(&self) -> Result<Vec<u8>, Errno> {
-        system_config_of(self.filesystem)
+    fn system_config(&self, which: SystemConfigFile) -> Result<Vec<u8>, Errno> {
+        system_config_of(self.filesystem, which)
     }
 
     fn identity(&self) -> Result<Vec<u8>, Errno> {
-        // Machine id / hostname are the honest "unprovisioned" sentinel until
-        // the installer mints them; the OS version is the real build version.
-        let identity = SystemIdentity::new(
-            UNPROVISIONED_MACHINE_ID,
-            OS_VERSION_MAJOR,
-            OS_VERSION_MINOR,
-            OS_VERSION_PATCH,
-            b"",
-        )?;
-        copied(&identity.to_le_bytes())
+        copied(&system_identity(self.filesystem)?.to_le_bytes())
     }
 
     fn uptime(&self) -> Result<Vec<u8>, Errno> {
@@ -830,9 +849,10 @@ impl<A: KernelArch + 'static> IntrospectSource for KernelIntrospectSource<A> {
         // The thread count is the `Threads` limit's live usage, read from the
         // authoritative thread-group table rather than counted anywhere else.
         let thread_usage = self.state.caps.read().thread_count(ProcessId(task_id.0)) as u64;
-        // The live advisory-lock record count, read from the lock registry
-        // that charges it rather than recounted here.
-        let lock_usage = crate::filelock::usage(ProcessId(task_id.0));
+        // Lock records and leases share the bound, each read from the
+        // registry that charges it rather than recounted here.
+        let lock_usage = crate::filelock::usage(ProcessId(task_id.0))
+            .saturating_add(crate::lease::usage(ProcessId(task_id.0)));
         let (limits, aspace_usage, stack_usage, pinned_usage, file_usage) = {
             let aspaces = self.state.aspaces.read();
             let process = ProcessId(task_id.0);
@@ -1626,12 +1646,13 @@ mod tests {
         use crate::test_bundle::MemFs;
         use tairix_abi::driver_store::SystemConfigFile;
 
-        let [administrator, image] = SystemConfigFile::System.layers();
+        let system = SystemConfigFile::System;
+        let [administrator, image] = system.layers();
         let neither = MemFs::new(&[]);
-        assert_eq!(super::system_config_of(&neither), Ok(Vec::new()));
+        assert_eq!(super::system_config_of(&neither, system), Ok(Vec::new()));
         let shipped = MemFs::new(&[(image, b"cache.block off\n")]);
         assert_eq!(
-            super::system_config_of(&shipped).as_deref(),
+            super::system_config_of(&shipped, system).as_deref(),
             Ok(&b"cache.block off\n"[..])
         );
         let replaced = MemFs::new(&[
@@ -1639,9 +1660,81 @@ mod tests {
             (administrator, b"cache.all off\n"),
         ]);
         assert_eq!(
-            super::system_config_of(&replaced).as_deref(),
+            super::system_config_of(&replaced, system).as_deref(),
             Ok(&b"cache.all off\n"[..]),
             "the administrator's layer replaces the image's whole"
+        );
+    }
+
+    /// The identity reports the machine id minted for the machine and the
+    /// host name its configuration names; before either exists, the
+    /// unprovisioned sentinel and the default name.
+    #[test]
+    fn the_identity_names_the_machine_as_minted_and_configured() {
+        use crate::test_bundle::MemFs;
+        use tairix_abi::driver_store::SystemConfigFile;
+        use tairix_abi::sysinfo::{DEFAULT_HOSTNAME, MACHINE_ID_PATH};
+
+        let unprovisioned = super::system_identity(&MemFs::new(&[])).expect("an identity");
+        assert_eq!(unprovisioned.machine_id, super::UNPROVISIONED_MACHINE_ID);
+        assert_eq!(unprovisioned.hostname_bytes(), DEFAULT_HOSTNAME.as_bytes());
+
+        let [administrator, image] = SystemConfigFile::System.layers();
+        let id = [0x5a; 16];
+        let named = MemFs::new(&[
+            (MACHINE_ID_PATH, &id),
+            (image, b"os.hostname shipped\n"),
+            (administrator, b"os.hostname desk.example.org\n"),
+        ]);
+        let identity = super::system_identity(&named).expect("an identity");
+        assert_eq!(identity.machine_id, id);
+        assert_eq!(identity.hostname_bytes(), b"desk.example.org");
+
+        let damaged = MemFs::new(&[
+            (MACHINE_ID_PATH, &id[..15]),
+            (administrator, b"os.hostname de_sk\n"),
+        ]);
+        let identity = super::system_identity(&damaged).expect("an identity");
+        assert_eq!(
+            identity.machine_id,
+            super::UNPROVISIONED_MACHINE_ID,
+            "a short id is none"
+        );
+        assert_eq!(
+            identity.hostname_bytes(),
+            DEFAULT_HOSTNAME.as_bytes(),
+            "a document refused reads as defaults"
+        );
+    }
+
+    #[test]
+    fn each_document_is_read_from_its_own_layers_within_its_own_bound() {
+        use crate::test_bundle::MemFs;
+        use tairix_abi::driver_store::SystemConfigFile;
+
+        let sharing = SystemConfigFile::Sharing;
+        let [administrator, _] = sharing.layers();
+        let shares = MemFs::new(&[
+            (SystemConfigFile::System.path(), b"cache.all off\n"),
+            (administrator, b"share.a.name A\n"),
+        ]);
+        assert_eq!(
+            super::system_config_of(&shares, sharing).as_deref(),
+            Ok(&b"share.a.name A\n"[..])
+        );
+        // Past the machine configuration's bound but within the shares'.
+        let long = alloc::vec![b'#'; SystemConfigFile::System.max_len() + 1];
+        let wide = MemFs::new(&[
+            (SystemConfigFile::System.path(), &long),
+            (administrator, &long),
+        ]);
+        assert_eq!(
+            super::system_config_of(&wide, SystemConfigFile::System),
+            Err(Errno::LengthOutOfRange)
+        );
+        assert_eq!(
+            super::system_config_of(&wide, sharing).map(|document| document.len()),
+            Ok(long.len())
         );
     }
 
@@ -1649,26 +1742,31 @@ mod tests {
     fn the_user_directory_pages_across_the_compiled_and_human_halves() {
         let cell = human_db();
         // The whole directory: compiled rows first, then the human half.
+        let compiled = tairix_users::system_accounts().expect("the compiled identity");
+        let seam_at = u64::try_from(compiled.len()).expect("a count");
         let all = rows(&user_directory_page(&cell, 0, 64).expect("page encodes"));
-        assert_eq!(all.len(), 17);
+        assert_eq!(all.len(), compiled.len() + 1);
         assert_eq!(all[0], (0, 0, String::from("system")));
-        assert_eq!(all[16], (1000, 1000, String::from("root")));
+        assert_eq!(all[compiled.len()], (1000, 1000, String::from("root")));
         // A page straddling the seam carries the tail of the compiled half
         // and the head of the human half.
-        let seam = rows(&user_directory_page(&cell, 15, 2).expect("page encodes"));
+        let last = compiled.last().expect("a compiled account");
+        let seam = rows(&user_directory_page(&cell, seam_at - 1, 2).expect("page encodes"));
         assert_eq!(
             seam,
             alloc::vec![
                 (
-                    tairix_users::SMBFS_UID.0,
-                    tairix_users::SERVICES_GID.0,
-                    String::from("smbfs")
+                    last.uid().0,
+                    last.primary_gid().0,
+                    String::from(last.username())
                 ),
                 (1000, 1000, String::from("root")),
             ]
         );
         // An offset past the end is the empty paging terminator.
-        assert!(rows(&user_directory_page(&cell, 17, 64).expect("page encodes")).is_empty());
+        assert!(
+            rows(&user_directory_page(&cell, seam_at + 1, 64).expect("page encodes")).is_empty()
+        );
     }
 
     /// Decode a group page's packed records into owned `(gid, name)` rows.

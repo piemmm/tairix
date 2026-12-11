@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 use tairix_abi::discovery_ipc::{
     encode_id_reply, Answer, Change, CollectWriter, DiscoveryRequest, Entry, Membership, Query,
-    ServiceTypeField, Transport as Proto,
+    ServiceTypeField, Standing, Transport as Proto,
 };
 use tairix_abi::net_ipc::IF_NAME_LEN;
 use tairix_abi::reply::encode_status_reply;
@@ -36,6 +36,7 @@ struct Fake {
     /// The entries the next collect answers with.
     waiting: Vec<(Change, Vec<u8>)>,
     refuse_start: Option<Errno>,
+    refuse_publish: Option<Errno>,
     absent: bool,
 }
 
@@ -49,6 +50,9 @@ impl Transport for &mut Fake {
             DiscoveryRequest::Open { .. } => encode_id_reply(Ok(7), reply),
             DiscoveryRequest::Start { .. } => {
                 encode_id_reply(self.refuse_start.map_or(Ok(1), Err), reply)
+            }
+            DiscoveryRequest::Publish { .. } => {
+                encode_id_reply(self.refuse_publish.map_or(Ok(3), Err), reply)
             }
             DiscoveryRequest::Stop { .. } | DiscoveryRequest::Close { .. } => {
                 let status = encode_status_reply(Ok(()));
@@ -236,4 +240,69 @@ fn an_owned_answer_keeps_what_the_entry_said() {
             target: b"\x07printer\x05local\x00".to_vec(),
         }
     );
+}
+
+fn smb() -> ServiceTypeField<'static> {
+    ServiceTypeField {
+        name: b"smb",
+        transport: Proto::Tcp,
+    }
+}
+
+#[test]
+fn a_publication_carries_every_field_and_its_refusal_is_reported() {
+    let mut fake = Fake::default();
+    let mut session = Session::open(&mut fake, 9).unwrap();
+    assert_eq!(session.publish(b"desk", smb(), 445, b""), Ok(3));
+    drop(session);
+    match DiscoveryRequest::decode(&fake.calls[1]).unwrap() {
+        DiscoveryRequest::Publish {
+            session,
+            instance,
+            service,
+            port,
+            txt,
+        } => {
+            assert_eq!(
+                (session, instance, port, txt),
+                (7, &b"desk"[..], 445, &b""[..])
+            );
+            assert_eq!(service, smb());
+        }
+        other => panic!("a publication, not {other:?}"),
+    }
+
+    let mut fake = Fake {
+        refuse_publish: Some(Errno::PermissionDenied),
+        ..Fake::default()
+    };
+    let mut session = Session::open(&mut fake, 9).unwrap();
+    assert_eq!(
+        session.publish(b"desk", smb(), 445, b""),
+        Err(DiscoveryError::Refused(Errno::PermissionDenied))
+    );
+    assert_eq!(
+        session.publish(b"", smb(), 445, b""),
+        Err(DiscoveryError::Refused(Errno::LengthOutOfRange)),
+        "a label the service would refuse is never sent"
+    );
+}
+
+#[test]
+fn a_publications_entries_name_it_and_move_no_answer() {
+    let live = Entry::Publication {
+        request: 3,
+        interface: iface(b"eth0"),
+        standing: Standing::Live {
+            label: b"desk",
+            host: b"alpha",
+        },
+    };
+    let released = Entry::Released { request: 3 };
+    assert_eq!(super::request_of(&live), 3);
+    assert_eq!(super::request_of(&released), 3);
+    let mut held = Held::default();
+    assert_eq!(held.apply(&live), Applied::Unchanged);
+    assert_eq!(held.apply(&released), Applied::Unchanged);
+    assert!(held.answers().is_empty() && !held.is_lost());
 }

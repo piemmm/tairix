@@ -69,7 +69,8 @@ pub const DESKTOP_BUNDLE: &str = "os.tairix.desktop";
 /// [`crate::switchboard_ipc::SWITCHBOARD_ENDPOINT`] and
 /// [`crate::seat::SEATMGR_ENDPOINT`]).
 ///
-/// Bound by `login`, which holds `CAP_IPC_BIND_PRIVILEGED`. It is reserved
+/// Bound by `login` alone, its account owning it, holding
+/// `CAP_IPC_BIND_PRIVILEGED` ([`crate::ipc::reserved_owner`]). It is reserved
 /// rather than seat-scoped ([`crate::ipc::is_seat_scoped_endpoint`]): the
 /// authority owns no seat, and a process that merely held the seat lease
 /// must never be able to serve the rendezvous that hands out account names

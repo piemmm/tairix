@@ -30,7 +30,7 @@ indica, senão a de um ficheiro de credenciais `-A`, senão a sua. É
 pedida uma palavra-passe no terminal para cada anfitrião à vez, num pedido
 que o nomeia, sem mostrar nada ao ser escrita, a menos que o ficheiro de
 credenciais contenha a palavra-passe dessa conta; uma palavra-passe nunca
-é dada na linha de comandos, nem lida de outra coisa que não um terminal.
+é dada na linha de comandos, e a que for escrita só é lida de um terminal.
 
 Cada sessão é cifrada, com SMB 3.0 ou mais recente: um servidor que
 ofereça menos, ou apenas acesso de convidado, não é listado, e `smbtree`

@@ -111,6 +111,17 @@ fn copy_name(name: &[u8]) -> Option<Name> {
     Some(Name(bytes.into_boxed_slice()))
 }
 
+/// Where a name stands in its directory's journal.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+struct Recorded {
+    /// The position of its latest change.
+    seq: u64,
+    /// The position of the change that last brought it into the directory, or
+    /// `0` for none the journal saw: a watcher standing below it is told the
+    /// name arrived since it last drained.
+    arrived: u64,
+}
+
 /// Where one watcher stands in its directory's journal.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct Position {
@@ -134,7 +145,7 @@ struct Journal {
     /// takes it reads the entry after now — so recording it again adds
     /// nothing.
     taken: u64,
-    names: LruMap<Name, u64, BuildSipHash13>,
+    names: LruMap<Name, Recorded, BuildSipHash13>,
     /// The estimate a journal's share of the budget bounds.
     bytes: usize,
     registry: &'static WatchRegistry,
@@ -196,11 +207,26 @@ impl Journal {
         self.counted = now;
     }
 
-    /// Record that `name`'s entry changed. `budget` is the heap every journal
+    /// Record that `name`'s entry changed, and with `arrived` that the change
+    /// brought it into the directory. `budget` is the heap every journal
     /// together may hold, `share` the most this one may.
-    fn note(&mut self, name: &[u8], precise: bool, (budget, share): (usize, usize)) -> Noted {
-        let pending = self.names.peek(name).map_or(self.floor, |&seq| seq);
+    fn note(
+        &mut self,
+        name: &[u8],
+        precise: bool,
+        arrived: bool,
+        (budget, share): (usize, usize),
+    ) -> Noted {
+        let pending = self
+            .names
+            .peek(name)
+            .map_or(self.floor, |recorded| recorded.seq);
         if pending > self.taken {
+            // Every watcher stands below the pending change, so an arrival
+            // dated to it is news to each.
+            if let (true, Some(recorded)) = (arrived, self.names.peek_mut(name)) {
+                recorded.arrived = recorded.seq;
+            }
             return Noted::Covered;
         }
         self.seq += 1;
@@ -208,8 +234,11 @@ impl Journal {
             self.lose_names();
             return Noted::Advanced;
         }
-        if let Some(seq) = self.names.get_mut(name) {
-            *seq = self.seq;
+        if let Some(recorded) = self.names.get_mut(name) {
+            recorded.seq = self.seq;
+            if arrived {
+                recorded.arrived = self.seq;
+            }
             return Noted::Advanced;
         }
         let cost = name_cost(name.len());
@@ -222,7 +251,11 @@ impl Journal {
             self.lose_names();
             return Noted::Advanced;
         };
-        if self.names.try_insert(copy, self.seq).is_err() {
+        let recorded = Recorded {
+            seq: self.seq,
+            arrived: if arrived { self.seq } else { 0 },
+        };
+        if self.names.try_insert(copy, recorded).is_err() {
             self.lose_names();
             return Noted::Advanced;
         }
@@ -237,11 +270,11 @@ impl Journal {
     fn shed_to(&mut self, bytes: usize) {
         let before = self.bytes;
         while self.bytes > bytes {
-            let Some((evicted, seq)) = self.names.pop_lru() else {
+            let Some((evicted, recorded)) = self.names.pop_lru() else {
                 break;
             };
             self.bytes -= name_cost(evicted.0.len());
-            self.floor = self.floor.max(seq);
+            self.floor = self.floor.max(recorded.seq);
         }
         if self.bytes == before {
             return;
@@ -259,13 +292,13 @@ impl Journal {
         else {
             return;
         };
-        while let Some((name, seq)) = self.names.pop_lru() {
+        while let Some((name, recorded)) = self.names.pop_lru() {
             let cost = name_cost(name.0.len());
             // The room was reserved; a name refused anyway is one its
             // cursors rescan for.
-            if kept.try_insert(name, seq).is_err() {
+            if kept.try_insert(name, recorded).is_err() {
                 self.bytes -= cost;
-                self.floor = self.floor.max(seq);
+                self.floor = self.floor.max(recorded.seq);
             }
         }
         self.names = kept;
@@ -354,11 +387,11 @@ impl Journal {
             .names
             .iter_lru()
             .rev()
-            .take_while(|(_, &seq)| seq > cursor)
+            .take_while(|(_, recorded)| recorded.seq > cursor)
             .count();
         let start = self.names.len() - pending;
         let (mut count, mut bytes, mut spent, mut upto) = (0, 0, 0, cursor);
-        for (name, &seq) in self.names.iter_lru().skip(start) {
+        for (name, recorded) in self.names.iter_lru().skip(start) {
             let cost = DirChange::len_for(true, name.0.len());
             if spent + cost > budget {
                 break;
@@ -366,7 +399,7 @@ impl Journal {
             spent += cost;
             count += 1;
             bytes += name.0.len();
-            upto = seq;
+            upto = recorded.seq;
         }
         let more = count < pending;
         if !more {
@@ -377,7 +410,7 @@ impl Journal {
                 .iter_lru()
                 .skip(start)
                 .take(count)
-                .map(|(name, _)| &*name.0),
+                .map(|(name, recorded)| (&*name.0, recorded.arrived > cursor)),
             count,
             bytes,
         )?;
@@ -406,8 +439,8 @@ impl Journal {
         } else {
             self.oldest
         };
-        while let Some((_, &seq)) = self.names.peek_lru() {
-            if seq > oldest {
+        while let Some((_, recorded)) = self.names.peek_lru() {
+            if recorded.seq > oldest {
                 break;
             }
             if let Some((name, _)) = self.names.pop_lru() {
@@ -431,10 +464,11 @@ impl Drop for Journal {
 }
 
 /// The names a drain took, in the order they were recorded, in one exactly
-/// sized allocation, wiped before it is released as a recorded name is.
+/// sized allocation, wiped before it is released as a recorded name is; each
+/// with whether it arrived in the directory since the watcher last drained.
 pub struct ChangedNames {
     bytes: WipedBuf,
-    ends: Vec<usize>,
+    ends: Vec<(usize, bool)>,
 }
 
 impl ChangedNames {
@@ -444,7 +478,7 @@ impl ChangedNames {
     ///
     /// [`Errno::OutOfMemory`] if the allocation is refused.
     fn with_exact<'a>(
-        names: impl Iterator<Item = &'a [u8]>,
+        names: impl Iterator<Item = (&'a [u8], bool)>,
         count: usize,
         bytes: usize,
     ) -> Result<Self, Errno> {
@@ -455,9 +489,9 @@ impl ChangedNames {
         let mut ends = Vec::new();
         ends.try_reserve_exact(count)
             .map_err(|_| Errno::OutOfMemory)?;
-        for name in names.take(count) {
+        for (name, arrived) in names.take(count) {
             joined.extend_from_slice(name);
-            ends.push(joined.len());
+            ends.push((joined.len(), arrived));
         }
         Ok(Self {
             bytes: WipedBuf::new(joined),
@@ -480,11 +514,17 @@ impl ChangedNames {
     /// The names, in recorded order.
     pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
         let mut start = 0;
-        self.ends.iter().map(move |&end| {
+        self.ends.iter().map(move |&(end, _)| {
             let name = self.bytes.get(start..end).unwrap_or_default();
             start = end;
             name
         })
+    }
+
+    /// Whether each name, in recorded order, arrived since the watcher last
+    /// drained.
+    pub fn arrivals(&self) -> impl Iterator<Item = bool> + '_ {
+        self.ends.iter().map(|&(_, arrived)| arrived)
     }
 }
 
@@ -694,7 +734,13 @@ impl VolumeWatch {
     /// journal both move, and so does `dir`'s own entry in the directory
     /// holding it, `within`, when that is known — its stamp and link count
     /// changed.
-    pub fn entries_changed(&self, dir: NodeId, name: &[u8], within: Option<(NodeId, &[u8])>) {
+    pub fn entries_changed(
+        &self,
+        dir: NodeId,
+        name: &[u8],
+        arrived: bool,
+        within: Option<(NodeId, &[u8])>,
+    ) {
         if self.idle() {
             return;
         }
@@ -702,15 +748,18 @@ impl VolumeWatch {
         let wakes = {
             let mut nodes = self.nodes.lock();
             let listed = nodes.get_mut(&dir.raw()).and_then(|watch| {
-                let advanced = watch
-                    .journal
-                    .as_mut()
-                    .is_some_and(|journal| journal.note(name, precise, limits) == Noted::Advanced);
+                let advanced = watch.journal.as_mut().is_some_and(|journal| {
+                    journal.note(name, precise, arrived, limits) == Noted::Advanced
+                });
                 watch.changed(advanced)
             });
             let holder = within.and_then(|(parent, dir_name)| {
                 let watch = nodes.get_mut(&parent.raw())?;
-                match watch.journal.as_mut()?.note(dir_name, precise, limits) {
+                match watch
+                    .journal
+                    .as_mut()?
+                    .note(dir_name, precise, false, limits)
+                {
                     Noted::Advanced => watch.wake(),
                     Noted::Covered => None,
                 }
@@ -758,7 +807,7 @@ impl VolumeWatch {
             });
             let listed = nodes.get_mut(&dir.raw()).and_then(|watch| {
                 let journal = watch.journal.as_mut()?;
-                match journal.note(name, precise, limits) {
+                match journal.note(name, precise, false, limits) {
                     Noted::Advanced => watch.wake(),
                     Noted::Covered => None,
                 }

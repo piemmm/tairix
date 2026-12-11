@@ -80,6 +80,8 @@ impl Peer {
 pub struct Connection {
     /// The peer this connection is with.
     pub peer: Peer,
+    /// The local address the peer reached.
+    pub local: IpAddr,
     /// The established transmission control block.
     pub tcb: Tcb,
 }
@@ -296,7 +298,7 @@ impl Listener {
     {
         // A segment matching a full-state half-open connection drives it.
         if let Some(index) = self.find_half_open(peer) {
-            self.drive_half_open(index, peer, seg, now, &mut emit);
+            self.drive_half_open(index, local, peer, seg, now, &mut emit);
             return;
         }
 
@@ -392,6 +394,7 @@ impl Listener {
     fn drive_half_open<F>(
         &mut self,
         index: usize,
+        local: IpAddr,
         peer: Peer,
         seg: &TcpSegment<'_>,
         now: Duration64,
@@ -406,8 +409,11 @@ impl Listener {
         if self.half_open[index].tcb.is_established() {
             let ho = self.half_open.swap_remove(index);
             if self.accept_queue.len() < self.cfg.max_accept {
-                self.accept_queue
-                    .push_back(Connection { peer, tcb: ho.tcb });
+                self.accept_queue.push_back(Connection {
+                    peer,
+                    local,
+                    tcb: ho.tcb,
+                });
                 self.stats.accepted += 1;
             } else {
                 // Fail closed: refuse the completed connection with a RST
@@ -500,7 +506,7 @@ impl Listener {
             return;
         }
         if let Some(tcb) = self.reconstruct(peer, seg, now, mss) {
-            self.accept_queue.push_back(Connection { peer, tcb });
+            self.accept_queue.push_back(Connection { peer, local, tcb });
             self.stats.cookies_accepted += 1;
             self.stats.accepted += 1;
         } else {

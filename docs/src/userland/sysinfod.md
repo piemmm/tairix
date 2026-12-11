@@ -94,6 +94,8 @@ ledger registry. See [Reported cache ledgers](#reported-cache-ledgers).
 | `PLATFORM_COMPATIBLE`    | none                 | no      | `PlatformCompatible`                |
 | `VOLUME_REMOVALS`        | none                 | no      | packed `VolumeRemovalRecord`s       |
 | `GPU_DEVICES`            | none                 | no      | packed `GpuDeviceDescriptor`s       |
+| `SERVICE_STATE`          | none                 | no      | `ServiceStanding`                   |
+| `SERVICE_CLASS`          | none                 | no      | `ServiceClass`                      |
 
 `MEMORY_PRESSURE_BAND` and `MEMORY_TOTAL` are the two ungated, unaudited
 self-regulation reads a process makes about its own resource use: the
@@ -155,6 +157,14 @@ channel, kept only where its endpoint is the GPU block's for the node it sits
 under — the one channel the kernel lets that node's driver bind — so no node
 lists another's endpoint. It is ungated because the channel is gated on
 `CAP_GPU` itself.
+
+`SERVICE_STATE` and `SERVICE_CLASS` forward to PID 1's introspection
+endpoint (`SERVICE_INTROSPECT_ENDPOINT`) as a `ServiceIntrospectRequest` —
+`Standing` naming one service, `Class` naming a class — which PID 1 admits only
+from a holder of `CAP_SYSINFO_INTROSPECT`, so the broker is the one door to
+them. Both answer names and standings only, never a process or a principal,
+which is why they need no capability while the service manager's full service
+rows stay gated on its control endpoint.
 
 The mount table is scoped here too. A volume another principal attached
 presented to itself alone (`MountRecord::private`) is listed

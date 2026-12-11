@@ -1,9 +1,11 @@
 //! The listing engine: inspect each operand, read each directory, and write
 //! the sorted, formatted listing to the terminal.
 
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 use core::cmp::Reverse;
 use core::fmt::Write as _;
 
@@ -26,7 +28,7 @@ use crate::command::{
     TimeStyle,
 };
 use crate::error::LsError;
-use crate::io::{Entry, FinalLink, Listing, Metadata, Output, Terminal};
+use crate::io::{Accounts, Entry, FinalLink, Listing, Metadata, Output, Terminal};
 use tairix_util::quote::{quote, quote_subject};
 
 /// The usage banner the short-help switches print when `ls`'s own Help tree
@@ -68,17 +70,16 @@ pub fn run(
     locale: Option<&str>,
     now: Time64,
     term: Option<&str>,
-    fs: &dyn Listing,
-    help: &dyn HelpSource,
+    seams: Seams<'_>,
     out: &dyn Terminal,
 ) -> Result<Outcome, LsError> {
     match command {
-        Command::Help => short_help(locale, help, out).map(|()| Outcome::Complete),
+        Command::Help => short_help(locale, seams.help, out).map(|()| Outcome::Complete),
         Command::List {
             options,
             filters,
             paths,
-        } => list(options, &filters, &paths, now, term, fs, out),
+        } => list(options, &filters, &paths, now, term, seams, out),
     }
 }
 
@@ -230,9 +231,11 @@ fn list(
     paths: &[String],
     now: Time64,
     term: Option<&str>,
-    fs: &dyn Listing,
+    seams: Seams<'_>,
     out: &dyn Terminal,
 ) -> Result<Outcome, LsError> {
+    let fs = seams.fs;
+    let names = OwnerNames::new(seams.accounts);
     // The attested console width is the one signal that decides the GNU
     // arrangement, the quoting default, and (with `--color` and `TERM`) the
     // colour. It is read once here and reused for all three.
@@ -294,6 +297,7 @@ fn list(
         now,
         quoting,
         painter,
+        names: &names,
     };
     let mut buf = String::new();
     let mut first = true;
@@ -334,7 +338,7 @@ struct Walk<'a> {
     format: Format,
     width: usize,
     headered: bool,
-    ctx: RenderCtx,
+    ctx: RenderCtx<'a>,
 }
 
 /// Walk `dirs` depth-first, rendering and **writing** one block per
@@ -888,10 +892,127 @@ fn resolve_width(options: Options, terminal: Option<usize>) -> usize {
 /// entry point's argument list small and guarantees every arrangement sees the
 /// same decisions.
 #[derive(Clone, Copy)]
-struct RenderCtx {
+struct RenderCtx<'a> {
     now: Time64,
     quoting: Quoting,
     painter: Painter,
+    names: &'a OwnerNames<'a>,
+}
+
+/// The seams a listing reads the world through.
+#[derive(Copy, Clone)]
+pub struct Seams<'a> {
+    /// The filesystem listed.
+    pub fs: &'a dyn Listing,
+    /// The bundle's own help, for the short help.
+    pub help: &'a dyn HelpSource,
+    /// The account names owners and groups are shown by.
+    pub accounts: &'a dyn Accounts,
+}
+
+/// An owner or group as the long format shows it: a name, left-aligned, or
+/// a number, right-aligned, as GNU's `ls` aligns each.
+#[derive(Copy, Clone)]
+enum Ident<'n> {
+    Name(&'n str),
+    Number(u32),
+    /// The row's stat was refused.
+    Unknown,
+}
+
+impl Ident<'_> {
+    fn width(self) -> usize {
+        match self {
+            Self::Name(name) => str_width(name),
+            Self::Number(id) => tairix_digits::decimal::significant(u64::from(id)),
+            Self::Unknown => UNKNOWN_CELL.len(),
+        }
+    }
+
+    /// Write it after a space, padded to `width`.
+    fn write(self, buf: &mut String, width: usize) {
+        // Writing into a `String` is infallible.
+        let _ = match self {
+            Self::Name(name) => {
+                let pad = width.saturating_sub(str_width(name));
+                write!(buf, " {name}{:pad$}", "")
+            }
+            Self::Number(id) => write!(buf, " {id:>width$}"),
+            Self::Unknown => write!(buf, " {UNKNOWN_CELL:>width$}"),
+        };
+    }
+}
+
+/// Each id met so far and the name its directory gives it, if any.
+type Known = BTreeMap<u32, Option<String>>;
+
+/// The names the long format shows for owners and groups, each id asked of
+/// `accounts` once, so a recursive listing reads a directory once for each
+/// owner it has not met rather than once a folder. An id no directory
+/// names is shown as its number.
+struct OwnerNames<'a> {
+    accounts: &'a dyn Accounts,
+    users: RefCell<Known>,
+    groups: RefCell<Known>,
+}
+
+impl<'a> OwnerNames<'a> {
+    fn new(accounts: &'a dyn Accounts) -> Self {
+        Self {
+            accounts,
+            users: RefCell::new(Known::new()),
+            groups: RefCell::new(Known::new()),
+        }
+    }
+
+    /// Learn the names of the owners of `rows` not met before.
+    fn learn_users(&self, rows: &[Row]) {
+        let uids = rows.iter().filter_map(|row| row.stat.map(|meta| meta.uid));
+        learn_names(&mut self.users.borrow_mut(), uids, |ids| {
+            self.accounts.user_names(ids)
+        });
+    }
+
+    /// Learn the names of the groups of `rows` not met before.
+    fn learn_groups(&self, rows: &[Row]) {
+        let gids = rows.iter().filter_map(|row| row.stat.map(|meta| meta.gid));
+        learn_names(&mut self.groups.borrow_mut(), gids, |ids| {
+            self.accounts.group_names(ids)
+        });
+    }
+}
+
+/// Ask `ask` the names of the `ids` `known` has not met, recording each,
+/// named or not. Only an id asked is recorded, and the first name a
+/// directory gives it.
+fn learn_names(
+    known: &mut Known,
+    ids: impl Iterator<Item = u32>,
+    ask: impl FnOnce(&[u32]) -> Vec<(u32, String)>,
+) {
+    let mut fresh: Vec<u32> = ids.filter(|id| !known.contains_key(id)).collect();
+    if fresh.is_empty() {
+        return;
+    }
+    fresh.sort_unstable();
+    fresh.dedup();
+    let named = ask(&fresh);
+    known.extend(fresh.iter().map(|&id| (id, None)));
+    for (id, name) in named {
+        if fresh.binary_search(&id).is_ok() {
+            known.entry(id).and_modify(|slot| {
+                slot.get_or_insert(name);
+            });
+        }
+    }
+}
+
+/// `id` as `known` names it, or its number.
+fn ident(known: &Known, id: u32) -> Ident<'_> {
+    match known.get(&id) {
+        Some(Some(name)) => Ident::Name(name),
+        _ => Ident::Number(id),
+    }
 }
 
 /// Render `rows` into `buf` in the resolved `format`, wrapping column and
@@ -903,15 +1024,16 @@ fn render_rows(
     options: Options,
     format: Format,
     width: usize,
-    ctx: RenderCtx,
+    ctx: RenderCtx<'_>,
 ) {
     let RenderCtx {
-        now,
         quoting,
         painter,
+        names,
+        ..
     } = ctx;
     match format {
-        Format::Long => render_long(buf, rows, options, now, quoting, painter),
+        Format::Long => render_long(buf, rows, options, ctx, names),
         Format::OnePerLine => render_one_per_line(buf, rows, options, quoting, painter),
         Format::Columns => {
             render_grid(
@@ -1247,10 +1369,25 @@ fn render_long(
     buf: &mut String,
     rows: &[Row],
     options: Options,
-    now: Time64,
-    quoting: Quoting,
-    painter: Painter,
+    ctx: RenderCtx<'_>,
+    names: &OwnerNames<'_>,
 ) {
+    let RenderCtx {
+        now,
+        quoting,
+        painter,
+        ..
+    } = ctx;
+    if !options.numeric_ids {
+        if !options.hide_owner || options.author {
+            names.learn_users(rows);
+        }
+        if !options.hide_group {
+            names.learn_groups(rows);
+        }
+    }
+    let (users, groups) = (names.users.borrow(), names.groups.borrow());
+    let (users, groups): (&Known, &Known) = (&users, &groups);
     let size_cell = |row: &Row| match row.stat {
         Some(meta) => render_size(options.file_size, meta.size),
         None => String::from(UNKNOWN_CELL),
@@ -1268,18 +1405,26 @@ fn render_long(
         None => String::from(UNKNOWN_CELL),
     };
     let owner_cell = |row: &Row| match row.stat {
-        Some(meta) => format!("{}", meta.uid),
-        None => String::from(UNKNOWN_CELL),
+        Some(meta) => ident(users, meta.uid),
+        None => Ident::Unknown,
     };
     let group_cell = |row: &Row| match row.stat {
-        Some(meta) => format!("{}", meta.gid),
-        None => String::from(UNKNOWN_CELL),
+        Some(meta) => ident(groups, meta.gid),
+        None => Ident::Unknown,
     };
     let width_of =
         |cell: &dyn Fn(&Row) -> String| rows.iter().map(|row| cell(row).len()).max().unwrap_or(1);
     let links_width = width_of(&links_cell);
-    let uid_width = width_of(&owner_cell);
-    let gid_width = width_of(&group_cell);
+    let uid_width = rows
+        .iter()
+        .map(|row| owner_cell(row).width())
+        .max()
+        .unwrap_or(1);
+    let gid_width = rows
+        .iter()
+        .map(|row| group_cell(row).width())
+        .max()
+        .unwrap_or(1);
     // The `--author` column repeats the owning user (TAIRiX has no separate
     // author), so it is the same values and width as the owner column.
     let author_width = uid_width;
@@ -1311,13 +1456,13 @@ fn render_long(
         }
         let _ = write!(buf, " {:>links_width$}", links_cell(row));
         if !options.hide_owner {
-            let _ = write!(buf, " {:>uid_width$}", owner_cell(row));
+            owner_cell(row).write(buf, uid_width);
         }
         if options.author {
-            let _ = write!(buf, " {:>author_width$}", owner_cell(row));
+            owner_cell(row).write(buf, author_width);
         }
         if !options.hide_group {
-            let _ = write!(buf, " {:>gid_width$}", group_cell(row));
+            group_cell(row).write(buf, gid_width);
         }
         // The name is the last field on the line, so its (possibly coloured)
         // text is emitted verbatim — no column follows it to be shifted.
@@ -1856,13 +2001,13 @@ mod version {
 
 #[cfg(test)]
 mod tests {
-    use super::{run, Outcome, QuotingStyle, USAGE};
+    use super::{run, Outcome, QuotingStyle, Seams, USAGE};
     use crate::command::{
         Command, Dereference, Filters, Format, Hidden, Indicator, Options, SizeFormat, Sort,
         TimeField, TimeStyle,
     };
     use crate::error::LsError;
-    use crate::io::{Entry, FinalLink, Listing, Metadata, Output, Terminal};
+    use crate::io::{Accounts, Entry, FinalLink, Listing, Metadata, Output, Terminal};
     use alloc::format;
     use alloc::string::{String, ToString};
     use alloc::vec::Vec;
@@ -2099,26 +2244,33 @@ mod tests {
             nlink: u32,
         ) -> Self {
             self = self.entry(dir, name, kind, mode, size);
+            self.declared(dir, name).nlink = nlink;
+            self
+        }
+
+        /// The metadata of the declared entry `name` inside `dir`.
+        fn declared(&mut self, dir: &str, name: &str) -> &mut Metadata {
             let path = super::join(dir, name);
-            let row = self
-                .stat
+            self.stat
                 .iter_mut()
                 .find(|(p, _)| *p == path)
-                .expect("the entry just declared");
-            row.1.nlink = nlink;
-            self
+                .map(|(_, meta)| meta)
+                .expect("the entry is declared")
         }
 
         /// Have an access-control list decide the declared entry `name`
         /// inside `dir`.
         fn acl_decided(mut self, dir: &str, name: &str) -> Self {
-            let path = super::join(dir, name);
-            let row = self
-                .stat
-                .iter_mut()
-                .find(|(p, _)| *p == path)
-                .expect("the entry is declared");
-            row.1.acl = true;
+            self.declared(dir, name).acl = true;
+            self
+        }
+
+        /// Give the declared entry `name` inside `dir` the owner `uid` and
+        /// the group `gid`.
+        fn owned(mut self, dir: &str, name: &str, uid: u32, gid: u32) -> Self {
+            let meta = self.declared(dir, name);
+            meta.uid = uid;
+            meta.gid = gid;
             self
         }
 
@@ -2274,6 +2426,68 @@ mod tests {
             _file_name: &str,
         ) -> Result<Option<Vec<u8>>, SourceError> {
             Ok(None)
+        }
+    }
+
+    /// An account directory naming nobody: every owner shows as its number.
+    struct NoAccounts;
+
+    impl Accounts for NoAccounts {
+        fn user_names(&self, _uids: &[u32]) -> Vec<(u32, String)> {
+            Vec::new()
+        }
+
+        fn group_names(&self, _gids: &[u32]) -> Vec<(u32, String)> {
+            Vec::new()
+        }
+    }
+
+    /// An account directory over fixed tables, recording every question
+    /// asked of it.
+    struct Directory {
+        users: &'static [(u32, &'static str)],
+        groups: &'static [(u32, &'static str)],
+        asked: RefCell<Vec<(&'static str, Vec<u32>)>>,
+    }
+
+    impl Directory {
+        fn new(
+            users: &'static [(u32, &'static str)],
+            groups: &'static [(u32, &'static str)],
+        ) -> Self {
+            Self {
+                users,
+                groups,
+                asked: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn answer(
+            &self,
+            which: &'static str,
+            table: &[(u32, &str)],
+            ids: &[u32],
+        ) -> Vec<(u32, String)> {
+            self.asked.borrow_mut().push((which, ids.to_vec()));
+            table
+                .iter()
+                .filter(|(id, _)| ids.contains(id))
+                .map(|&(id, name)| (id, name.to_string()))
+                .collect()
+        }
+
+        fn asked(&self) -> Vec<(&'static str, Vec<u32>)> {
+            self.asked.borrow().clone()
+        }
+    }
+
+    impl Accounts for Directory {
+        fn user_names(&self, uids: &[u32]) -> Vec<(u32, String)> {
+            self.answer("users", self.users, uids)
+        }
+
+        fn group_names(&self, gids: &[u32]) -> Vec<(u32, String)> {
+            self.answer("groups", self.groups, gids)
         }
     }
 
@@ -2453,8 +2667,30 @@ mod tests {
         )
     }
 
+    fn seams(fs: &dyn Listing) -> Seams<'_> {
+        Seams {
+            fs,
+            help: &NoHelp,
+            accounts: &NoAccounts,
+        }
+    }
+
     fn run_ls(command: Command, fs: &dyn Listing, out: &Recorder) -> Result<Outcome, LsError> {
-        run(command, None, NOW, None, fs, &NoHelp, out)
+        run(command, None, NOW, None, seams(fs), out)
+    }
+
+    /// Run a listing whose owners and groups `accounts` names.
+    fn run_named(
+        command: Command,
+        fs: &dyn Listing,
+        accounts: &dyn Accounts,
+        out: &Recorder,
+    ) -> Result<Outcome, LsError> {
+        let seams = Seams {
+            accounts,
+            ..seams(fs)
+        };
+        run(command, None, NOW, None, seams, out)
     }
 
     /// Run a listing with an explicit `TERM`, for the colour tests. The
@@ -2465,7 +2701,7 @@ mod tests {
         fs: &dyn Listing,
         out: &Recorder,
     ) -> Result<Outcome, LsError> {
-        run(command, None, NOW, term, fs, &NoHelp, out)
+        run(command, None, NOW, term, seams(fs), out)
     }
 
     #[test]
@@ -2473,7 +2709,17 @@ mod tests {
         let fs = TreeFs::new();
         let out = Recorder::new();
         assert_eq!(
-            run(Command::Help, None, NOW, None, &fs, &OneDoc, &out),
+            run(
+                Command::Help,
+                None,
+                NOW,
+                None,
+                Seams {
+                    help: &OneDoc,
+                    ..seams(&fs)
+                },
+                &out
+            ),
             Ok(Outcome::Complete)
         );
         let text = out.text();
@@ -2486,7 +2732,7 @@ mod tests {
         let fs = TreeFs::new();
         let out = Recorder::new();
         assert_eq!(
-            run(Command::Help, None, NOW, None, &fs, &NoHelp, &out),
+            run(Command::Help, None, NOW, None, seams(&fs), &out),
             Ok(Outcome::Complete)
         );
         let mut expected = String::from(USAGE);
@@ -3847,6 +4093,175 @@ mod tests {
             hidden_group.text(),
             "total 1\n-rw-r--r-- 1 1000 7 Jan  1  1970 f\n"
         );
+    }
+
+    const USERS: &[(u32, &str)] = &[(1000, "alice"), (1001, "bob")];
+    const GROUPS: &[(u32, &str)] = &[(100, "staff")];
+
+    /// `a` and `c` are owned by users and a group the directories name, `b`
+    /// by ids they do not.
+    fn mixed_owners() -> TreeFs {
+        TreeFs::new()
+            .dir(".")
+            .entry(".", "a", FileKind::Regular, 0o644, 7)
+            .owned(".", "a", 1000, 100)
+            .entry(".", "b", FileKind::Regular, 0o644, 7)
+            .owned(".", "b", 5, 7)
+            .entry(".", "c", FileKind::Regular, 0o644, 7)
+            .owned(".", "c", 1001, 100)
+    }
+
+    fn long_with(options: Options, paths: &[&str]) -> Command {
+        list_with(
+            Options {
+                format: Some(Format::Long),
+                ..options
+            },
+            paths,
+        )
+    }
+
+    #[test]
+    fn the_long_format_names_owners_left_and_numbers_them_right() {
+        let accounts = Directory::new(USERS, GROUPS);
+        let out = Recorder::new();
+        assert_eq!(
+            run_named(list(false, true, &["."]), &mixed_owners(), &accounts, &out),
+            Ok(Outcome::Complete)
+        );
+        assert_eq!(
+            out.text(),
+            "total 1\n-rw-r--r-- 1 alice staff 7 Jan  1  1970 a\n\
+             -rw-r--r-- 1     5     7 7 Jan  1  1970 b\n\
+             -rw-r--r-- 1 bob   staff 7 Jan  1  1970 c\n"
+        );
+        assert_eq!(
+            accounts.asked(),
+            [
+                ("users", alloc::vec![5, 1000, 1001]),
+                ("groups", alloc::vec![7, 100]),
+            ]
+        );
+    }
+
+    #[test]
+    fn numeric_ids_ask_no_directory() {
+        let accounts = Directory::new(USERS, GROUPS);
+        let out = Recorder::new();
+        let numeric = Options {
+            numeric_ids: true,
+            ..Options::DEFAULT
+        };
+        assert_eq!(
+            run_named(long_with(numeric, &["."]), &mixed_owners(), &accounts, &out),
+            Ok(Outcome::Complete)
+        );
+        assert_eq!(
+            out.text(),
+            "total 1\n-rw-r--r-- 1 1000 100 7 Jan  1  1970 a\n\
+             -rw-r--r-- 1    5   7 7 Jan  1  1970 b\n\
+             -rw-r--r-- 1 1001 100 7 Jan  1  1970 c\n"
+        );
+        assert_eq!(accounts.asked(), []);
+    }
+
+    #[test]
+    fn only_the_directories_of_columns_shown_are_asked() {
+        let ask = |options: Options| {
+            let accounts = Directory::new(USERS, GROUPS);
+            let out = Recorder::new();
+            assert_eq!(
+                run_named(long_with(options, &["."]), &mixed_owners(), &accounts, &out),
+                Ok(Outcome::Complete)
+            );
+            accounts
+                .asked()
+                .into_iter()
+                .map(|(which, _)| which)
+                .collect::<Vec<_>>()
+        };
+        let no_owner = Options {
+            hide_owner: true,
+            ..Options::DEFAULT
+        };
+        let no_group = Options {
+            hide_group: true,
+            ..Options::DEFAULT
+        };
+        assert_eq!(ask(no_owner), ["groups"]);
+        assert_eq!(ask(no_group), ["users"]);
+        assert_eq!(
+            ask(Options {
+                hide_group: true,
+                ..no_owner
+            }),
+            [] as [&str; 0]
+        );
+        assert_eq!(
+            ask(Options {
+                hide_group: true,
+                author: true,
+                ..no_owner
+            }),
+            ["users"]
+        );
+    }
+
+    #[test]
+    fn a_recursive_listing_asks_only_of_owners_not_met() {
+        let fs = TreeFs::new()
+            .dir("top")
+            .entry("top", "a", FileKind::Regular, 0o644, 0)
+            .owned("top", "a", 1000, 100)
+            .dir("top/sub")
+            .entry("top/sub", "x", FileKind::Regular, 0o644, 0)
+            .owned("top/sub", "x", 6, 100)
+            .entry("top/sub", "y", FileKind::Regular, 0o644, 0)
+            .owned("top/sub", "y", 1000, 100);
+        let fs = fs
+            .entry("top", "sub", FileKind::Directory, 0o755, 0)
+            .owned("top", "sub", 1000, 100);
+        let accounts = Directory::new(USERS, GROUPS);
+        let out = Recorder::new();
+        let recursive = Options {
+            recursive: true,
+            ..Options::DEFAULT
+        };
+        assert_eq!(
+            run_named(long_with(recursive, &["top"]), &fs, &accounts, &out),
+            Ok(Outcome::Complete)
+        );
+        assert_eq!(
+            accounts.asked(),
+            [
+                ("users", alloc::vec![1000]),
+                ("groups", alloc::vec![100]),
+                ("users", alloc::vec![6]),
+            ]
+        );
+        assert!(out.text().contains(" 6 staff "), "{}", out.text());
+    }
+
+    #[test]
+    fn only_ids_asked_are_learned_each_by_its_first_name() {
+        let mut known = super::Known::new();
+        super::learn_names(&mut known, [5].into_iter(), |_| Vec::new());
+        super::learn_names(&mut known, [1000, 6, 1000].into_iter(), |ids| {
+            assert_eq!(ids, [6, 1000]);
+            alloc::vec![
+                (1000, String::from("first")),
+                (5, String::from("late")),
+                (7, String::from("stray")),
+                (1000, String::from("second")),
+            ]
+        });
+        assert_eq!(known.get(&1000), Some(&Some(String::from("first"))));
+        assert_eq!(known.get(&5), Some(&None));
+        assert_eq!(known.get(&6), Some(&None));
+        assert_eq!(known.get(&7), None);
+        super::learn_names(&mut known, [5, 6, 1000].into_iter(), |_| {
+            panic!("every id is already known")
+        });
     }
 
     #[test]

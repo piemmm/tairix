@@ -3,8 +3,8 @@
 The one home for lossless compression in TAIRiX. Its codecs do not compete:
 the first-party `RLZ1` codec is what TAIRiX's own storage uses, and the
 foreign codecs — RFC 1951 / RFC 1950 DEFLATE and zlib, the RFC 1952 gzip
-member read over DEFLATE, bzip2, the ARC family's methods, and RISC OS's
-Squash — are what other software already speaks.
+member read over DEFLATE, bzip2, the ARC family's methods, PKZIP 1's
+imploding, and RISC OS's Squash — are what other software already speaks.
 
 The crate needs no `alloc` and allocates nothing, and its one dependency,
 `lib/crc32`, the checksum gzip's trailer is held to, needs neither. Its
@@ -47,7 +47,10 @@ written in them long before TAIRiX. The archive driver
 (`docs/src/filesystem/archive.md`) reads `.tar.bz2` and `.bz2` through bzip2,
 ARC, Spark and ArcFS members through the ARC methods, and a Squash file
 through Squash. It writes them all back, because changing an archive means
-compressing what changed the way the archive's own tools would. TAIRiX
+compressing what changed the way the archive's own tools would. Imploding
+(`implode`) is read only: a zip member PKZIP 1 imploded is decoded under the
+two or three Shannon-Fano trees it opens with, every tree checked as
+APPNOTE.TXT builds it, and an unchanged one keeps its record as it was. TAIRiX
 Bridge's Squash module ([TAIRiX Bridge](../desktop/tairix-bridge.md)) answers
 a RISC OS program's `Squash_Compress` and `Squash_Decompress` through the
 same Squash, so a stream either writes the other reads.
@@ -57,7 +60,7 @@ same Squash, so a stream either writes the other reads.
 | Shape | Entry point | For |
 |---|---|---|
 | Whole stream | `compress` / `decompress` / `decompressed_len`, `inflate::inflate_into`, `inflate::inflate_prefix`, `zlib::decompress_into`, `gzip::Header::parse`, `gzip::decompress` | data that is present in one buffer: a filesystem record, a PNG `IDAT`, the header of a compressed archive member, a gzip stream of one member or several |
-| Streaming | `deflate::Deflate`, `inflate::Inflater`, `zlib::Encoder`, `zlib::Decoder`, `gzip::Member`, `bzip2::Decoder`, `bzip2::Encoder`, `arc::Decoder`, `arc::Encoder`, `squash::compress`, `squash::decompress` | a conversation, one stream per direction flushed per message; or an archive member read from, or written to, the middle of a file larger than memory |
+| Streaming | `deflate::Deflate`, `inflate::Inflater`, `zlib::Encoder`, `zlib::Decoder`, `gzip::Member`, `bzip2::Decoder`, `bzip2::Encoder`, `arc::Decoder`, `arc::Encoder`, `implode::Decoder`, `squash::compress`, `squash::decompress` | a conversation, one stream per direction flushed per message; or an archive member read from, or written to, the middle of a file larger than memory |
 
 A one-shot function cannot express what a protocol needs. `zlib@openssh.com`
 keeps a single zlib stream alive for the whole session and flushes it at each

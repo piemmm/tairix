@@ -5,13 +5,15 @@ usermod — modificar una cuenta de usuario
 ## SYNOPSIS
 
 `usermod [-c COMMENT] [-d HOME] [-s SHELL] [-g GID] [-G LIST] [-L | -U]
-[--grants LIST] [--] NAME`
+[--grants LIST] [--smb-sign-in on|off] [--] NAME`
 
 ## DESCRIPTION
 
-Cambia los campos de identidad de una cuenta, su estado de bloqueo o su
-techo de capacidades. Modificar una cuenta es una operación administrativa:
-la base rechaza a quien no posea la capacidad de administración de usuarios.
+Cambia los campos de identidad de una cuenta, su estado de bloqueo, su
+techo de capacidades o su permiso para iniciar sesión en las carpetas
+compartidas de este equipo. Modificar una cuenta es una operación
+administrativa: la base rechaza a quien no posea la capacidad de
+administración de usuarios.
 
 Una edición de identidad sustituye todo el conjunto de campos no
 relacionados con la seguridad, así que la herramienta lee primero el
@@ -20,15 +22,21 @@ cuenta que la base no lista se rechaza antes de enviar nada.
 
 Cada conmutador es su propia operación de base, aplicada de una en una y
 entera o nada. Una línea que pide varias emite varias, en un orden fijo —
-campos, luego capacidades, luego bloqueo — y se detiene en el primer
-rechazo, nombrando el paso y advirtiendo de que un cambio anterior puede
-estar ya en vigor.
+campos, capacidades, bloqueo y luego inicio de sesión SMB — y se detiene
+en el primer rechazo, nombrando el paso y advirtiendo de que un cambio
+anterior puede estar ya en vigor.
 
 `-G` sustituye todo el conjunto suplementario en lugar de añadir: la base
 toma conjuntos enteros, y añadir sobre una lectura obsoleta sería peor que
 una sustitución explícita. `--grants` es un concepto propio de TAIRiX,
 escrito sólo en forma larga; la base rechaza cualquier capacidad que la
 cuenta llamante no posea.
+
+`--smb-sign-in on` permite a la cuenta iniciar sesión en las carpetas
+compartidas de este equipo. Requiere una cuenta activa y que el disco del
+sistema esté cifrado. La cuenta podrá iniciar sesión en cuanto se vuelva a
+teclear su contraseña — en un inicio de sesión, un desbloqueo o una
+elevación de privilegios. `--smb-sign-in off` le retira ese permiso.
 
 `--` termina el análisis de opciones: todo argumento posterior es un operando.
 
@@ -45,6 +53,8 @@ cuenta llamante no posea.
 - `-U, --unlock` — permitirlo de nuevo.
 - `--grants LIST` — los nombres de capacidades, separados por comas, que
   forman todo el techo. Una lista vacía lo borra.
+- `--smb-sign-in on|off` — si la cuenta puede iniciar sesión
+  en las carpetas compartidas de este equipo.
 - `-h, -?, --help` — mostrar la ayuda breve propia de esta orden.
 
 ## EXAMPLES
@@ -52,6 +62,8 @@ cuenta llamante no posea.
 - `usermod -c 'Ada Lovelace' ada` — fijar el nombre completo de la cuenta.
 - `usermod -L ada` — bloquear la cuenta.
 - `usermod --grants LIST` — sustituir el techo de capacidades.
+- `usermod --smb-sign-in on ada` — permitir a la cuenta iniciar sesión en
+  las carpetas compartidas.
 
 ## EXIT STATUS
 

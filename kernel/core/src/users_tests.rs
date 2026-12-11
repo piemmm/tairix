@@ -493,3 +493,11 @@ fn the_late_users_db_is_set_once_and_refuses_replacement() {
     // duplicate was dropped (and its bytes zeroed) inside `install`.
     assert_eq!(late.text().expect("served text"), original.as_bytes());
 }
+
+#[test]
+fn credential_bytes_are_erased_where_the_optimiser_cannot_drop_it() {
+    assert!(
+        !include_str!("users.rs").contains(".fill(0)"),
+        "a secret is erased with `tairix_util::secret::wipe`: a plain fill is a dead store a release build may drop"
+    );
+}

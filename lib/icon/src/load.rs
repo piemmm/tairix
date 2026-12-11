@@ -347,6 +347,9 @@ pub const ICON_KINDS: [IconKind; core::mem::variant_count::<IconKind>()] = [
     IconKind::ReverseDirection,
     IconKind::Clip,
     IconKind::ReleaseClip,
+    IconKind::SharingServices,
+    IconKind::FileSharing,
+    IconKind::NetworkShares,
 ];
 
 /// A source of on-disk SVG icon assets, one per [`IconKind`].

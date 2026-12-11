@@ -397,6 +397,9 @@ pub fn handle_elevate_request<'o>(
             Started { program, argv },
         ),
         ElevateRequest::Verify { password } => handle_verify(&mut gate, caller.uid, password),
+        ElevateRequest::VerifyAccount { username, password } => {
+            handle_verify_account(&mut gate, &Credentials { username, password })
+        }
         ElevateRequest::Launch {
             username,
             password,
@@ -745,6 +748,69 @@ fn handle_verify(
         return ElevateReply::Verified;
     }
     refuse_verify(sink, refused("authentication failed"))
+}
+
+/// Decide an [`ElevateRequest::VerifyAccount`] request: re-authenticate the
+/// named account; run nothing.
+///
+/// Metered and charged exactly as a [`ElevateRequest::Run`] naming the
+/// account is, so it is no cheaper an oracle than one. A password that
+/// verifies reaches the kernel through the authenticator, as every verified
+/// password does.
+fn handle_verify_account(
+    gate: &mut Gate<'_, '_>,
+    credentials: &Credentials<'_>,
+) -> ElevateReply<'static> {
+    let sink = gate.authority.sink;
+    let username = credentials.username;
+    let retry_after = gate.meter.retry_after(username, gate.now);
+    if retry_after > Duration64::ZERO {
+        let cooling = Refusal {
+            cause: "cooling down",
+            denial: Denial::Cooling(retry_after),
+        };
+        return refuse_verify_account(sink, cooling);
+    }
+    let Ok(user) = gate.authority.authenticator.authenticate(credentials) else {
+        gate.meter.note_failure(username, gate.now);
+        return refuse_verify_account(sink, refused("authentication failed"));
+    };
+    gate.meter.note_success(username);
+    audit_account_verified(sink, user.uid.0);
+    ElevateReply::Verified
+}
+
+/// Audit a refused [`ElevateRequest::VerifyAccount`] and answer it.
+fn refuse_verify_account(sink: &dyn Sink, refusal: Refusal) -> ElevateReply<'static> {
+    let mut answer_buf = DecBuf::new();
+    emit(
+        sink,
+        Level::Warn,
+        events::ACCOUNT_VERIFY_REFUSED,
+        "account verification refused",
+        &[
+            Field {
+                key: "cause",
+                value: tairix_log::FieldValue::Str(refusal.cause),
+            },
+            answer_field(&mut answer_buf, refusal.denial),
+        ],
+    );
+    refusal.denial.reply()
+}
+
+fn audit_account_verified(sink: &dyn Sink, uid: u32) {
+    let mut uid_buf = DecBuf::new();
+    emit(
+        sink,
+        Level::Info,
+        events::ACCOUNT_VERIFIED,
+        "account verified",
+        &[Field {
+            key: "uid",
+            value: tairix_log::FieldValue::Str(uid_buf.format(i128::from(uid))),
+        }],
+    );
 }
 
 /// Audit a refused [`ElevateRequest::Verify`] and answer it.

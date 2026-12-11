@@ -1,20 +1,10 @@
-# Signed-AppInfo manifest source for the `configure` command app
-# (plans/APPS.md deliverable 8). Discovered by the build's app-bundle
-# composer; the capability list is the bundle's request, intersected with
-# the launching user's grants. CAP_CONSOLE_WRITE covers the setting
-# listing (and the short help) written to the inherited standard output;
-# CAP_FS_ACCESS covers reading the machine configuration's two layers and
-# the short-help read of the bundle's own Help/ documents, both authorised
-# per-inode under the caller's attested identity. CAP_SETTINGS_WRITE asks the
-# settings service to change either document and to read the network one,
-# which is not open — the service is their one writer, so only an elevated
-# administrator changes a setting. CAP_NET_ADMIN lets a changed net.* key or
-# interface reach the *running* network stack over its admin endpoint: a
-# saved change alone takes effect at the next boot, and the stack holds no
-# filesystem capability so it cannot read the store itself. A caller whose
-# ceiling withholds it still saves the setting and is told the running stack
-# did not take it. The tool reads no input, so it requests no
-# CAP_CONSOLE_READ and nothing else.
+# Signed-AppInfo manifest source for the `configure` command app.
+# CAP_CONSOLE_WRITE: the listing and the short help. CAP_FS_ACCESS: the
+# bundle's own Help/ documents; the kernel reads the machine configuration
+# and the shares under no authority. CAP_SETTINGS_WRITE: the settings
+# service, which writes every document and alone reads the network one.
+# CAP_NET_ADMIN: a changed net.* key or interface reaches the running stack;
+# without it the change is saved for the next boot and the caller is told.
 id = "os.tairix.configure"
 name = "configure"
 title = "Configure"

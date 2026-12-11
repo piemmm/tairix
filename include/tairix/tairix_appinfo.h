@@ -38,8 +38,10 @@
 #define TAIRIX_MIME_ENTRY_LEN 65u
 /* Maximum number of service types a bundle may declare it browses for. */
 #define TAIRIX_APPINFO_MAX_BROWSE 16u
-/* Encoded length of one browsed service type (transport, length, name buffer). */
-#define TAIRIX_BROWSE_ENTRY_LEN 17u
+/* Maximum number of service types a bundle may declare it publishes. */
+#define TAIRIX_APPINFO_MAX_PUBLISH 16u
+/* Encoded length of one browsed or published service type (transport, length, name buffer). */
+#define TAIRIX_SERVICE_TYPE_ENTRY_LEN 17u
 /* Maximum length, in bytes, of a bundle's library icon asset name. */
 #define TAIRIX_LIBRARY_ICON_MAX 64u
 /* Maximum length, in bytes, of a bundle's one-line purpose. */
@@ -107,7 +109,8 @@ typedef struct tairix_appinfo_header {
     uint8_t author_len;
     uint8_t title_len;
     uint8_t documents_folder_len;
-    uint8_t padding[3];
+    uint8_t publish_count;
+    uint8_t padding[2];
     uint8_t id[TAIRIX_BUNDLE_ID_MAX];
     uint8_t name[TAIRIX_BUNDLE_NAME_MAX];
     uint8_t version[TAIRIX_BUNDLE_VERSION_MAX];

@@ -161,14 +161,25 @@ pub const WIRED_REFUSED: EventId = EventId(10_038);
 /// [`WIRED_GRANTED`] record opened; a reserved load-failure status is named in
 /// words.
 pub const WIRED_ENDED: EventId = EventId(10_039);
+/// A [`tairix_abi::elevate::ElevateRequest::VerifyAccount`] request
+/// re-authenticated the account it named; nothing was run.
+pub const ACCOUNT_VERIFIED: EventId = EventId(10_040);
+/// A [`tairix_abi::elevate::ElevateRequest::VerifyAccount`] request was
+/// refused — a failed re-authentication or an account cooling down (cause
+/// never disclosed to the caller, only audited).
+pub const ACCOUNT_VERIFY_REFUSED: EventId = EventId(10_041);
+/// The kernel refused the NT hash of a password login had just verified, so
+/// the account's SMB sign-in stays waiting; `errno` says why.
+pub const NT_HASH_OFFER_REFUSED: EventId = EventId(10_042);
 
 #[cfg(test)]
 mod tests {
     use super::{
-        AUTHORISERS_REFUSED, AUTHORISERS_SENT, AUTH_COOLING, AUTH_FAILED, CAPTURE_GRANTED,
-        CAPTURE_REFUSED, CONSOLE_ERROR, ELEVATE_GRANTED, ELEVATE_REFUSED, ELEVATE_UNAVAILABLE,
-        GREETER_DEGRADED, GREETER_FAILED, LAUNCH_ENDED_ABNORMALLY, LAUNCH_GRANTED, LAUNCH_REFUSED,
-        LOCKED_OUT, LOGIN_RANGE_END, LOGIN_RANGE_START, ROUND_CHOSEN, SESSION_ACCOUNTS_SENT,
+        ACCOUNT_VERIFIED, ACCOUNT_VERIFY_REFUSED, AUTHORISERS_REFUSED, AUTHORISERS_SENT,
+        AUTH_COOLING, AUTH_FAILED, CAPTURE_GRANTED, CAPTURE_REFUSED, CONSOLE_ERROR,
+        ELEVATE_GRANTED, ELEVATE_REFUSED, ELEVATE_UNAVAILABLE, GREETER_DEGRADED, GREETER_FAILED,
+        LAUNCH_ENDED_ABNORMALLY, LAUNCH_GRANTED, LAUNCH_REFUSED, LOCKED_OUT, LOGIN_RANGE_END,
+        LOGIN_RANGE_START, NT_HASH_OFFER_REFUSED, ROUND_CHOSEN, SESSION_ACCOUNTS_SENT,
         SESSION_AUTH_GRANTED, SESSION_AUTH_REFUSED, SESSION_BACKGROUNDED, SESSION_ENDED,
         SESSION_ENDED_ON_EXIT, SESSION_ENDPOINT_UNAVAILABLE, SESSION_HOME_REFUSED,
         SESSION_LAUNCH_FAILED, SESSION_REQUEST_REFUSED, SESSION_RESUMED, SESSION_STARTED,
@@ -176,7 +187,10 @@ mod tests {
         WIRED_GRANTED, WIRED_REFUSED, ZONE_STORE_WITHHELD,
     };
 
-    const ALL: [u32; 37] = [
+    const ALL: [u32; 40] = [
+        ACCOUNT_VERIFIED.0,
+        ACCOUNT_VERIFY_REFUSED.0,
+        NT_HASH_OFFER_REFUSED.0,
         SESSION_STARTED.0,
         AUTH_FAILED.0,
         LOCKED_OUT.0,

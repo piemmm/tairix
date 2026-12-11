@@ -2,7 +2,9 @@
 
 use alloc::vec::Vec;
 
-use super::{BreakNotice, Lease, LeaseAck, LeaseBreak, LeaseState, OplockBreak, LEASE_CONTEXT_LEN};
+use super::{
+    BreakNotice, Lease, LeaseAck, LeaseBreak, LeaseState, LeaseVersion, OplockBreak, V1_LEN, V2_LEN,
+};
 use crate::header::HEADER_LEN;
 use crate::vectors;
 use crate::wire::Encoder;
@@ -18,6 +20,7 @@ fn lease(parent: Option<[u8; 16]>, breaking: bool) -> Lease {
         parent,
         epoch: 7,
         breaking,
+        version: LeaseVersion::Two,
     }
 }
 
@@ -30,7 +33,7 @@ fn encoded(lease: &Lease) -> Vec<u8> {
 #[test]
 fn a_lease_context_lays_out_its_key_state_parent_and_epoch() {
     let bytes = encoded(&lease(Some(PARENT), false));
-    assert_eq!(bytes.len(), LEASE_CONTEXT_LEN);
+    assert_eq!(bytes.len(), V2_LEN);
     assert_eq!(bytes[..16], KEY);
     assert_eq!(bytes[16..20], 3_u32.to_le_bytes(), "read and handle");
     assert_eq!(bytes[20..24], 4_u32.to_le_bytes(), "the parent key is set");
@@ -57,13 +60,41 @@ fn a_parent_key_without_its_flag_is_not_read() {
 #[test]
 fn a_lease_context_of_any_other_length_is_refused() {
     let bytes = encoded(&lease(None, false));
-    assert_eq!(
-        Lease::decode(&bytes[..LEASE_CONTEXT_LEN - 1]),
-        Err(SmbError::Malformed)
-    );
+    for len in [V1_LEN - 1, V1_LEN + 1, V2_LEN - 1] {
+        assert_eq!(
+            Lease::decode(&bytes[..len]),
+            Err(SmbError::Malformed),
+            "{len}"
+        );
+    }
     let mut long = bytes;
     long.push(0);
     assert_eq!(Lease::decode(&long), Err(SmbError::Malformed));
+}
+
+#[test]
+fn a_first_version_context_carries_no_parent_or_epoch_and_answers_in_kind() {
+    let first = Lease {
+        parent: Some(PARENT),
+        epoch: 7,
+        version: LeaseVersion::One,
+        ..lease(None, true)
+    };
+    let bytes = encoded(&first);
+    assert_eq!(bytes.len(), V1_LEN);
+    assert_eq!(
+        bytes[20..24],
+        2_u32.to_le_bytes(),
+        "only the break flag, never the parent's"
+    );
+    assert_eq!(
+        Lease::decode(&bytes),
+        Ok(Lease {
+            parent: None,
+            epoch: 0,
+            ..first
+        })
+    );
 }
 
 #[test]

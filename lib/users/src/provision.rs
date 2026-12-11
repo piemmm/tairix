@@ -48,9 +48,9 @@ use tairix_abi::CapabilityId;
 
 use crate::grants::{
     capability_set, AUDIOD_CEILING, CONFD_CEILING, DEVMGR_CEILING, DISCOVERYD_CEILING,
-    FONTD_CEILING, GREETER_CEILING, LOGIN_CEILING, NETSTACK_CEILING, SEATMGR_CEILING,
-    SETTINGSD_CEILING, SMBFS_CEILING, SOUNDD_CEILING, SYSINFOD_CEILING, THERMALD_CEILING,
-    TIMED_CEILING,
+    FONTD_CEILING, GREETER_CEILING, JOURNALD_CEILING, LOGIN_CEILING, NETSTACK_CEILING,
+    SEATMGR_CEILING, SETTINGSD_CEILING, SMBD_CEILING, SMBFS_CEILING, SOUNDD_CEILING,
+    SYSINFOD_CEILING, THERMALD_CEILING, TIMED_CEILING,
 };
 use crate::groups::GroupRecord;
 use crate::password::StoredPassword;
@@ -175,6 +175,18 @@ pub const SMBFS_USERNAME: &str = "smbfs";
 
 /// The [`Uid`] of [`SMBFS_USERNAME`].
 pub const SMBFS_UID: Uid = Uid(account::SMBFS_UID);
+
+/// Name of the journal service account, which alone serves the log ingress.
+pub const JOURNALD_USERNAME: &str = "journald";
+
+/// The [`Uid`] of [`JOURNALD_USERNAME`].
+pub const JOURNALD_UID: Uid = Uid(account::JOURNALD_UID);
+
+/// Name of the SMB file server's account.
+pub const SMBD_USERNAME: &str = "smbd";
+
+/// The [`Uid`] of [`SMBD_USERNAME`].
+pub const SMBD_UID: Uid = Uid(account::SMBD_UID);
 
 /// One compiled-in account's specification: the single row both
 /// [`system_accounts`] and [`system_account_uid`] read, so the record
@@ -301,6 +313,20 @@ const SYSTEM_ACCOUNTS: &[SystemAccountSpec] = &[
         primary_gid: SERVICES_GID,
         display_name: "Network Share Service",
         ceiling: SMBFS_CEILING,
+    },
+    SystemAccountSpec {
+        username: JOURNALD_USERNAME,
+        uid: JOURNALD_UID,
+        primary_gid: SERVICES_GID,
+        display_name: "Journal Service",
+        ceiling: JOURNALD_CEILING,
+    },
+    SystemAccountSpec {
+        username: SMBD_USERNAME,
+        uid: SMBD_UID,
+        primary_gid: SERVICES_GID,
+        display_name: "File Sharing Service",
+        ceiling: SMBD_CEILING,
     },
 ];
 
@@ -471,6 +497,8 @@ mod tests {
                 ("settingsd", 22, 101),
                 ("thermald", 23, 101),
                 ("smbfs", 24, 101),
+                ("journald", 25, 101),
+                ("smbd", 26, 101),
             ]
         );
         for record in &records {
@@ -549,6 +577,11 @@ mod tests {
             by_name("smbfs").capabilities(),
             capability_set(SMBFS_CEILING)
         );
+        assert_eq!(
+            by_name("journald").capabilities(),
+            capability_set(JOURNALD_CEILING)
+        );
+        assert_eq!(by_name("smbd").capabilities(), capability_set(SMBD_CEILING));
     }
 
     #[test]

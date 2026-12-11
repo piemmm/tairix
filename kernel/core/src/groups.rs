@@ -51,8 +51,8 @@ use tairix_kernel_sec::{
 };
 use tairix_log::{Field, Level, Sink};
 use tairix_users::{
-    is_system_account_name, is_system_group_name, GroupsDb, IdRange, LocatedError, UsersDb,
-    MAX_GROUPS_DB_LEN, STORAGE_GID, STORAGE_GROUP,
+    is_system_account_name, is_system_group_name, GroupsDb, IdRange, LocatedError, SecurityFile,
+    UsersDb, MAX_GROUPS_DB_LEN, STORAGE_GID, STORAGE_GROUP,
 };
 use tairix_util::fmt::format_usize;
 
@@ -60,7 +60,7 @@ use crate::audit::{emit, AuditEvent};
 use crate::fs::{read_bootstrap_file, BootstrapFile, BoundedReadError, VfsError};
 
 /// Absolute path of the group registry on the root volume.
-pub const GROUPS_DB_PATH: &str = "/System/Security/Groups";
+pub const GROUPS_DB_PATH: &str = SecurityFile::Groups.path();
 
 /// The group registry as the boot reads it.
 pub const GROUPS_DB: BootstrapFile = BootstrapFile {

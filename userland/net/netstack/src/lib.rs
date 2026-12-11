@@ -39,7 +39,7 @@ pub use channel::{FrameService, LocalFrameService, NetChannelClient, NetChannelT
 pub use cookie::CryptoCookieSecret;
 pub use iface::{
     queue_tx, BondChange, BondMemberHealth, DhcpRngFactory, FrameBatch, Interface, Netstack,
-    PublishedLink, ServiceHint, ServiceOutcome, TempAddrFactory,
+    PublishedLink, ServiceHint, ServiceOutcome, TempAddrFactory, LOOPBACK_NAME,
 };
 pub use service::{serve, Caller, PortProbe, ServedCall};
 pub use socket::{Delivery, Post, SocketReply, SocketService, StreamIo, MAX_GROUPS_PER_SOCKET};

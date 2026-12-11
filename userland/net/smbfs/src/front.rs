@@ -33,15 +33,15 @@ use tairix_abi::net_ipc::{address_parts, is_unicast, IF_NAME_LEN};
 use tairix_abi::netattach::{NetworkOffer, OfferId, OFFER_LABEL_MAX};
 use tairix_abi::netshare_ipc::{
     Connect, DialectFloor, Endpoint, MountState, NetshareError, NetshareReply, NetshareRequest, Op,
-    Pin, Records, ShareEntry, ShareHost, ShareSource, Shares, HOST_MAX, MOUNTS_MAX, SHARES_MAX,
-    SHARE_NAME_BYTES, SHARE_SOURCE_MAX,
+    Pin, Records, ShareEntry, ShareHost, ShareSource, Shares, Shortfall, HOST_MAX, MOUNTS_MAX,
+    SHARES_MAX, SHARE_NAME_BYTES, SHARE_SOURCE_MAX,
 };
 use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::volume::FormatName;
 use tairix_abi::{Errno, FieldValue, ProcId};
 use tairix_collections::{HashMap, IndexedHeap, SlotMap, TryReserveError};
 use tairix_hash::{BuildFastHash, BuildSipHash13};
-use tairix_inline::ArrayString;
+use tairix_inline::{ArrayString, ArrayVec};
 use tairix_log::{Event, EventId, Field, Level, Sink};
 use tairix_procinfo::{ConfigFollower, ConfigReading};
 use tairix_reclaim::{CacheBudget, PinnedAccounting, PinnedShare, PressureGauge};
@@ -57,8 +57,8 @@ use tairix_util::secret::wipe;
 use tairix_writeback::WritebackBound;
 
 use crate::events::{
-    AUTHENTICATION_REJECTED, CONNECTION_ENDED, CONNECTION_LOST, MOUNTED, MOUNTS_LOST, PIN_MISMATCH,
-    RECONNECTED, REQUEST_REFUSED, REQUEST_UNREADABLE, UNMOUNTED,
+    AUTHENTICATION_REJECTED, CONNECTION_ENDED, CONNECTION_LOST, FLOOR_RAISED, MOUNTED, MOUNTS_LOST,
+    PIN_MISMATCH, RECONNECTED, REQUEST_REFUSED, REQUEST_UNREADABLE, UNMOUNTED,
 };
 use crate::host::{Abandon, Arming, ConnId, FloorAsk, Host, Resolution, Unresolved};
 use crate::judge;
@@ -337,6 +337,13 @@ impl<T: SessionTransport, S: Sink> Connection<T, S> {
             && self.credential.matches(credential)
     }
 
+    /// Whether it settled, or is negotiating, beneath `floor`.
+    fn below(&self, floor: Dialect) -> bool {
+        self.dialect
+            .or(self.opened_floor)
+            .is_some_and(|dialect| dialect < floor)
+    }
+
     /// How its mounts reach their shares.
     const fn state(&self) -> MountState {
         match self.outage {
@@ -482,6 +489,14 @@ const fn floor_dialect(floor: DialectFloor) -> Dialect {
         DialectFloor::Smb302 => Dialect::Smb302,
         DialectFloor::Smb311 => Dialect::Smb311,
     }
+}
+
+/// The dialect as a store and a command line write it.
+fn dialect_name(dialect: Dialect) -> &'static str {
+    DialectFloor::ALL
+        .into_iter()
+        .find(|&floor| floor_dialect(floor) == dialect)
+        .map_or("", DialectFloor::as_str)
 }
 
 /// The operation a reply answers, and the largest a reply to it can be.
@@ -656,7 +671,7 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
     /// The machine's configuration moved, or the service started: its SMB
     /// floor is read again, and every connection negotiating from now on —
     /// a dropped one made again included — is held to what it says. One
-    /// already made keeps the dialect it settled on until it drops.
+    /// settled below a raised floor is made again under it.
     pub fn configuration_moved(&mut self, now: u64) {
         if self.machine.reading {
             self.machine.moved = true;
@@ -678,8 +693,69 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
             self.ask_floor(now);
             return;
         }
-        let _ = self.machine.follower.take(now, reading);
+        if self.machine.follower.take(now, reading).is_some() {
+            self.enforce_floor(now);
+        }
         self.release_flooring(now);
+    }
+
+    /// Drop every connection settled, or negotiating, below the floor now in
+    /// force, so it is made again under it: a server that cannot meet it is
+    /// refused on the attempt, and the mounts on it fail closed until it can
+    /// or the floor comes down. One nothing rests on ends.
+    ///
+    /// Taken a batch at a time, since each connection dropped leaves the
+    /// table as it is walked; one dropped is below no floor, so the walk ends.
+    fn enforce_floor(&mut self, now: u64) {
+        const BATCH: usize = 32;
+        let floor = floor_dialect(self.machine.in_force());
+        loop {
+            let mut below = ArrayVec::<ConnId, BATCH>::new();
+            for (id, _) in self.conns.iter().filter(|(_, conn)| conn.below(floor)) {
+                if below.try_push(id).is_err() {
+                    break;
+                }
+            }
+            if below.is_empty() {
+                return;
+            }
+            for id in below {
+                self.drop_below_floor(now, id);
+            }
+        }
+    }
+
+    /// Drop `id`, beneath the floor in force, to be made again under it.
+    fn drop_below_floor(&mut self, now: u64, id: ConnId) {
+        let Some(conn) = self.conns.get(id) else {
+            return;
+        };
+        let dialect = conn.dialect.or(conn.opened_floor).map_or("", dialect_name);
+        record(
+            &self.sink,
+            FLOOR_RAISED,
+            Level::Info,
+            "smbfs: a connection below the raised SMB floor is made again under it",
+            &[
+                Field {
+                    key: "host",
+                    value: FieldValue::Str(&conn.host),
+                },
+                Field {
+                    key: "dialect",
+                    value: FieldValue::Str(dialect),
+                },
+                Field {
+                    key: "floor",
+                    value: FieldValue::Str(self.machine.in_force().as_str()),
+                },
+            ],
+        );
+        if conn.mounts == 0 && conn.calls.is_empty() {
+            self.end(now, id, None);
+        } else {
+            self.lose(now, id, NetshareError::Unsupported(Shortfall::Dialect));
+        }
     }
 
     /// Negotiate the connections waiting on the floor, at most
@@ -1867,6 +1943,7 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
             })
             .map_err(|errno| match errno {
                 Errno::AlreadyExists => NetshareError::AlreadyMounted,
+                Errno::LimitExceeded => NetshareError::Limit,
                 _ => NetshareError::Failed,
             })?;
         let Ok(share) = ArrayString::<SHARE_NAME_BYTES>::try_from(share) else {
@@ -1888,6 +1965,36 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
             self.host.withdraw(offer);
             return Err(NetshareError::Failed);
         };
+        self.serve_volume((id, tree), offer, read_only)?;
+        if let Some(held) = self.principals.get_mut(&uid) {
+            held.mounts += 1;
+        }
+        for anchor in fresh {
+            if self.host.watch(anchor).is_ok() {
+                continue;
+            }
+            // It ended before the mount was made: a session with its mount, an
+            // asker before it could attach the offer.
+            let (cause, refusal) = if anchor == ties.session {
+                ("session ended", NetshareError::NoSession)
+            } else {
+                ("asker ended", NetshareError::Failed)
+            };
+            self.withdraw(now, offer, cause);
+            return Err(refusal);
+        }
+        Ok(offer)
+    }
+
+    /// Serve the volume of the mount `offer` records, connected as `tree` on
+    /// `id`; a volume that cannot be held takes the mount back out with its
+    /// offer.
+    fn serve_volume(
+        &mut self,
+        (id, tree): (ConnId, u32),
+        offer: OfferId,
+        read_only: bool,
+    ) -> Result<(), NetshareError> {
         let directories = self
             .conns
             .get(id)
@@ -1914,24 +2021,7 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
             conn.mounts += 1;
             conn.offers.push(offer);
         }
-        if let Some(held) = self.principals.get_mut(&uid) {
-            held.mounts += 1;
-        }
-        for anchor in fresh {
-            if self.host.watch(anchor).is_ok() {
-                continue;
-            }
-            // It ended before the mount was made: a session with its mount, an
-            // asker before it could attach the offer.
-            let (cause, refusal) = if anchor == ties.session {
-                ("session ended", NetshareError::NoSession)
-            } else {
-                ("asker ended", NetshareError::Failed)
-            };
-            self.withdraw(now, offer, cause);
-            return Err(refusal);
-        }
-        Ok(offer)
+        Ok(())
     }
 
     /// Withdraw the mount `offer` names, for `cause`.
@@ -1952,6 +2042,10 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
             return;
         };
         let tree = self.volumes.get(&offer.get()).map(|volume| volume.tree);
+        let retiring = self
+            .volumes
+            .get_mut(&offer.get())
+            .and_then(|volume| volume.retiring.take());
         self.abandon_volume(offer);
         release(&mut self.host);
         for anchor in unneeded {
@@ -1996,6 +2090,15 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
                 },
             ],
         );
+        // An unmount waiting on the volume asked for what has now happened.
+        for ticket in retiring.into_iter().flat_map(|retiring| retiring.unmounts) {
+            answer(
+                &mut self.host,
+                &mut self.reply,
+                ticket,
+                &NetshareReply::Unmounted,
+            );
+        }
         self.settled(now, mount.conn);
         self.settle(mount.uid);
     }
@@ -2006,7 +2109,7 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
     pub fn peer_exited(&mut self, now: u64, anchor: ProcId) {
         loop {
             let volumes = &self.volumes;
-            let ended = self.mounts.picked(|mount| {
+            let ended = self.mounts.picked(anchor, |mount| {
                 mount.session == anchor
                     && volumes
                         .get(&mount.offer.get())
@@ -2020,7 +2123,9 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
             }
         }
         loop {
-            let unasked = self.mounts.picked(|mount| mount.asker == Some(anchor));
+            let unasked = self
+                .mounts
+                .picked(anchor, |mount| mount.asker == Some(anchor));
             for &offer in &unasked {
                 match self.host.abandon(offer) {
                     Abandon::Gone => self.forget(now, offer, "abandoned", |_| {}),
@@ -2248,7 +2353,8 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
     /// `id`'s connection dropped, or an attempt to make it again failed: its
     /// socket and worker go, and the next attempt waits its turn. On the
     /// first, the mounts start waiting out the grace window — the longest
-    /// the server keeps any of their files' opens.
+    /// the server keeps any of their files' opens — and the calls on it are
+    /// asked again once it is back.
     fn lose(&mut self, now: u64, id: ConnId, error: NetshareError) {
         let Some(conn) = self.conns.get(id) else {
             return;
@@ -2261,30 +2367,32 @@ impl<H: Host, S: Sink + Clone> Front<H, S> {
                 .filter_map(|volume| volume.held.longest_durable_ms())
                 .max()
                 .map_or(DEFAULT_GRACE_NS, |ms| u64::from(ms) * 1_000_000);
-            record(
-                &self.sink,
-                CONNECTION_LOST,
-                Level::Warn,
-                "smbfs: a connection mounted shares need dropped",
-                &[
-                    Field {
-                        key: "host",
-                        value: FieldValue::Str(&conn.host),
-                    },
-                    Field {
-                        key: "address",
-                        value: address_field(conn.address),
-                    },
-                    Field {
-                        key: "reason",
-                        value: FieldValue::Str(reason(error)),
-                    },
-                    Field {
-                        key: "grace_ms",
-                        value: FieldValue::UnsignedInt(grace / 1_000_000),
-                    },
-                ],
-            );
+            if conn.mounts > 0 {
+                record(
+                    &self.sink,
+                    CONNECTION_LOST,
+                    Level::Warn,
+                    "smbfs: a connection mounted shares need dropped",
+                    &[
+                        Field {
+                            key: "host",
+                            value: FieldValue::Str(&conn.host),
+                        },
+                        Field {
+                            key: "address",
+                            value: address_field(conn.address),
+                        },
+                        Field {
+                            key: "reason",
+                            value: FieldValue::Str(reason(error)),
+                        },
+                        Field {
+                            key: "grace_ms",
+                            value: FieldValue::UnsignedInt(grace / 1_000_000),
+                        },
+                    ],
+                );
+            }
             if let Some(conn) = self.conns.get_mut(id) {
                 let flapping = conn
                     .recovered_at

@@ -21,27 +21,7 @@
 
 use tairix_abi::session_ipc::SESSION_LOGIN_NAME_MAX;
 use tairix_abi::time::{Duration64, NANOS_PER_SEC_U64};
-
-/// Refusals an account may collect before any cooldown applies.
-///
-/// Three, matching the text prompt's per-round budget: a mistyped password
-/// (or two) is ordinary human behaviour and must not put a delay in front
-/// of the person at the machine.
-pub const FREE_ATTEMPTS: u32 = 3;
-
-/// Cooldown, in seconds, applied to the first refusal past
-/// [`FREE_ATTEMPTS`]. It doubles with each further refusal.
-///
-/// Five seconds is imperceptible to someone who mistyped once more, and
-/// already cuts a scripted guesser's rate by orders of magnitude.
-pub const COOLDOWN_BASE_SECS: u64 = 5;
-
-/// Longest cooldown the doubling reaches, in seconds (five minutes).
-///
-/// Capped rather than unbounded so an account cannot be delayed out of
-/// use: whoever is at the machine must always reach a retry within a
-/// knowable time.
-pub const COOLDOWN_MAX_SECS: u64 = 300;
+use tairix_users::cooldown_secs;
 
 /// Accounts the budget tracks at once.
 ///
@@ -51,10 +31,6 @@ pub const COOLDOWN_MAX_SECS: u64 = 300;
 /// seat's users actually cycle between, and the full-table rule below
 /// keeps a saturated table both attack-proof and self-clearing.
 pub const TRACKED_ACCOUNTS: usize = 16;
-
-/// Doublings applied before [`COOLDOWN_MAX_SECS`] is reached, so the shift
-/// can never overflow.
-const MAX_DOUBLINGS: u32 = 6;
 
 /// One tracked account's refusal history.
 #[derive(Copy, Clone)]
@@ -246,17 +222,6 @@ fn key_of(login_name: &str) -> &[u8] {
     &bytes[..bytes.len().min(SESSION_LOGIN_NAME_MAX)]
 }
 
-/// The cooldown `failures` refusals earn, in seconds: nothing for the free
-/// attempts, then [`COOLDOWN_BASE_SECS`] doubling to [`COOLDOWN_MAX_SECS`].
-fn cooldown_secs(failures: u32) -> u64 {
-    let over = failures.saturating_sub(FREE_ATTEMPTS);
-    if over == 0 {
-        return 0;
-    }
-    let doublings = (over - 1).min(MAX_DOUBLINGS);
-    (COOLDOWN_BASE_SECS << doublings).min(COOLDOWN_MAX_SECS)
-}
-
 /// `now` advanced by `secs`, saturating rather than wrapping.
 fn after(now: Duration64, secs: u64) -> Duration64 {
     Duration64::from_nanos(
@@ -267,12 +232,10 @@ fn after(now: Duration64, secs: u64) -> Duration64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        cooldown_secs, AttemptBudget, COOLDOWN_BASE_SECS, COOLDOWN_MAX_SECS, FREE_ATTEMPTS,
-        SESSION_LOGIN_NAME_MAX, TRACKED_ACCOUNTS,
-    };
+    use super::{cooldown_secs, AttemptBudget, SESSION_LOGIN_NAME_MAX, TRACKED_ACCOUNTS};
     use alloc::format;
     use tairix_abi::time::Duration64;
+    use tairix_users::{COOLDOWN_BASE_SECS, COOLDOWN_MAX_SECS, FREE_ATTEMPTS};
 
     fn at(secs: i64) -> Duration64 {
         Duration64::from_secs(secs)

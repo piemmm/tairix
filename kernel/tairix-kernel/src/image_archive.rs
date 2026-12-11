@@ -18,10 +18,13 @@ use tairix_abi::volume::{
 };
 use tairix_abi::{Errno, FileId};
 use tairix_caps::CapabilitySet;
+use tairix_kernel_core::filelock;
 use tairix_kernel_core::fs::{
     Acting, At, Authority, CreateMode, FrozenAuthority, ImageDirectory, NodeHandle, Opened, Start,
 };
+use tairix_kernel_core::lease::{self, Counted};
 use tairix_kernel_core::{FilesystemService, SleepLock};
+use tairix_kernel_sec::ProcessId;
 use tairix_log::{log, Event, EventId, Field, FieldValue, Level, Sink};
 
 use super::{FileHold, ImageBlock, Shape, IMAGE_BLOCK};
@@ -58,6 +61,9 @@ struct WorkFile {
     file: NodeHandle,
     id: FileId,
     len: u64,
+    /// The kernel's count on it as its writer, so no lease is taken on a
+    /// file the attachment is still writing.
+    _counted: Option<Counted>,
 }
 
 /// The next archive while it is being written: a work file still named in
@@ -192,20 +198,23 @@ impl WorkFiles {
             )
             .map(|stat| stat.id);
         settled(named, next.work.id, was, || {
-            FS_SERVICE.rename(
-                who.uid,
-                &who.caps,
-                At {
-                    start: Start::Dir(&self.dir),
-                    path: &next.name,
-                },
-                At {
-                    start: Start::Dir(&self.dir),
-                    path: &self.name,
-                },
-                RenameFlags::NO_REPLACE.union(RenameFlags::EXPECT_NODE),
-                Some(&NodeExpect::of_node(next.work.id)),
-            )
+            lease::changing_names(ProcessId::KERNEL, self.audit, false, |gate| {
+                FS_SERVICE.rename(
+                    who.uid,
+                    &who.caps,
+                    At {
+                        start: Start::Dir(&self.dir),
+                        path: &next.name,
+                    },
+                    At {
+                        start: Start::Dir(&self.dir),
+                        path: &self.name,
+                    },
+                    RenameFlags::NO_REPLACE.union(RenameFlags::EXPECT_NODE),
+                    Some(&NodeExpect::of_node(next.work.id)),
+                    gate,
+                )
+            })
         })
     }
 
@@ -281,43 +290,71 @@ impl WorkFiles {
             opened_as,
             at_floor,
         };
-        let id = match FS_SERVICE.stat_node(&file, &who.acting()) {
-            Ok(stat) => stat.id,
+        let counted = lease::opened(
+            &file.node,
+            filelock::mint_owner(),
+            ProcessId::KERNEL,
+            lease::Access {
+                read: true,
+                write: true,
+            },
+        );
+        let made = counted.and_then(|counted| {
+            FS_SERVICE
+                .stat_node(&file, &who.acting())
+                .map(|stat| (stat.id, counted))
+        });
+        let (id, counted) = match made {
+            Ok(made) => made,
             Err(errno) => {
                 self.forsake(&name, who);
                 return Err(errno);
             }
         };
-        Ok((WorkFile { file, id, len: 0 }, name))
+        Ok((
+            WorkFile {
+                file,
+                id,
+                len: 0,
+                _counted: counted,
+            },
+            name,
+        ))
     }
 
     /// Remove `name`, a work file this attachment just made and has not yet
     /// identified, as far as that will go.
     fn forsake(&self, name: &str, who: &Attacher) {
-        let _ = FS_SERVICE.unlink(
-            who.uid,
-            &who.caps,
-            At {
-                start: Start::Dir(&self.dir),
-                path: name,
-            },
-            UnlinkFlags::empty(),
-            None,
-        );
+        let _ = lease::changing_names(ProcessId::KERNEL, self.audit, false, |gate| {
+            FS_SERVICE.unlink(
+                who.uid,
+                &who.caps,
+                At {
+                    start: Start::Dir(&self.dir),
+                    path: name,
+                },
+                UnlinkFlags::empty(),
+                None,
+                gate,
+            )
+        });
     }
 
     /// Remove `name` from the archive's directory while it names `id`.
     fn unlink(&self, name: &str, id: FileId, who: &Attacher) -> Result<(), Errno> {
-        FS_SERVICE.unlink(
-            who.uid,
-            &who.caps,
-            At {
-                start: Start::Dir(&self.dir),
-                path: name,
-            },
-            UnlinkFlags::EXPECT_NODE,
-            Some(&NodeExpect::of_node(id)),
-        )
+        lease::changing_names(ProcessId::KERNEL, self.audit, false, |gate| {
+            FS_SERVICE.unlink(
+                who.uid,
+                &who.caps,
+                At {
+                    start: Start::Dir(&self.dir),
+                    path: name,
+                },
+                UnlinkFlags::EXPECT_NODE,
+                Some(&NodeExpect::of_node(id)),
+                gate,
+            )
+        })
     }
 
     /// The work file `region`, made first where `make` asks and it has none
@@ -403,20 +440,23 @@ impl ImageBlock {
         give_record(&archive, &next.work.file, &who)?;
         // Taken before the rename, so no writer comes between.
         let hold = FileHold::take(&next.work.file, true, files.task)?;
-        let replaced = FS_SERVICE.rename_replacing(
-            who.uid,
-            who.caps,
-            At {
-                start: Start::Dir(&files.dir),
-                path: &next.name,
-            },
-            At {
-                start: Start::Dir(&files.dir),
-                path: &files.name,
-            },
-            &NodeExpect::of_node(next.work.id),
-            &NodeExpect::of_node(was.id),
-        );
+        let replaced = lease::changing_names(ProcessId::KERNEL, files.audit, false, |gate| {
+            FS_SERVICE.rename_replacing(
+                who.uid,
+                who.caps,
+                At {
+                    start: Start::Dir(&files.dir),
+                    path: &next.name,
+                },
+                At {
+                    start: Start::Dir(&files.dir),
+                    path: &files.name,
+                },
+                &NodeExpect::of_node(next.work.id),
+                &NodeExpect::of_node(was.id),
+                gate,
+            )
+        });
         if let Err(errno) = replaced {
             let next = files.next.as_ref().ok_or(Errno::OutOfRange)?;
             match files.settle(next, was.id, &attacher) {

@@ -10,8 +10,8 @@ use tairix_abi::{
     RenameFlags, SeekRegion, UnlinkFlags,
 };
 use tairix_kernel_core::fs::{
-    Acting, At, CreateMode, FinalLink, Listing, LookedUp, MountTable, NodeHandle, NodeRef, Opened,
-    Path, VfsError, VolumeNodes,
+    Acting, At, CreateMode, FinalLink, Listing, LookedUp, MountTable, NameGate, NodeHandle,
+    NodeRef, Opened, Path, VfsError, VolumeNodes,
 };
 use tairix_kernel_core::FilesystemService;
 use tairix_test_file_map_wire::{CONTENT, FILE_LEN, FILE_PATH};
@@ -213,6 +213,7 @@ impl FilesystemService for FixtureFs {
         _at: At<'_>,
         _flags: UnlinkFlags,
         _expect: Option<&NodeExpect>,
+        _gate: NameGate<'_>,
     ) -> Result<(), Errno> {
         Err(Errno::ReadOnly)
     }
@@ -225,6 +226,7 @@ impl FilesystemService for FixtureFs {
         _to: At<'_>,
         _flags: RenameFlags,
         _expect: Option<&NodeExpect>,
+        _gate: NameGate<'_>,
     ) -> Result<(), Errno> {
         Err(Errno::ReadOnly)
     }

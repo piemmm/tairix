@@ -204,12 +204,13 @@ impl Pseudo {
 }
 
 /// Whether a transport-layer parse must fold and verify the checksum,
-/// or may trust that a network device already validated it.
+/// or may trust that it was validated already.
 ///
-/// The offloaded value ([`ChecksumCheck::DeviceValidated`]) is passed
-/// only when the driver reported the frame as receive-checksum-validated
-/// *and* the interface negotiated that offload (`plans/NETWORK.md`
-/// §2.3). It suppresses **only** the redundant one's-complement fold;
+/// [`ChecksumCheck::Validated`] is passed when the driver reported the
+/// frame as receive-checksum-validated *and* the interface negotiated that
+/// offload (`plans/NETWORK.md` §2.3), and when the connection layer
+/// re-reads a segment the engine verified before handing it on. It
+/// suppresses **only** the redundant one's-complement fold;
 /// every other validation the parser performs — header lengths, the
 /// mandatory-checksum rule for IPv6, the pseudo-header length bound —
 /// still runs. The offload is never load-bearing for security: trust is
@@ -221,8 +222,8 @@ pub enum ChecksumCheck {
     /// Fold and verify the checksum in software — the canonical path.
     #[default]
     Verify,
-    /// The device validated the transport checksum; skip the fold.
-    DeviceValidated,
+    /// The transport checksum was validated already; skip the fold.
+    Validated,
 }
 
 impl ChecksumCheck {

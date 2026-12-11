@@ -4,7 +4,7 @@ configure — read and set the machine's settings
 
 ## SYNOPSIS
 
-`configure [<key> [<value> [<key> <value>]...]]`
+`configure [<key> [<value> [<key> <value>]...] [--expect <key>=<value>]...]`
 
 ## DESCRIPTION
 
@@ -36,6 +36,10 @@ set, is refused with the valid choices stated and changes nothing.
   starts the desktop session directly after authentication, degrading
   to the text login on a machine that cannot run one; `text` starts the
   account's shell — the desktop runs only from a graphical login.
+- `os.hostname` — a host name, such as `desk` or `desk.example.org`:
+  this computer's name, `tairix` by default. Networks set to publish
+  announce the computer by the name's first label, and its file server
+  answers to that label; both follow a change at once.
 - `cache.all` — `on` or `off`: the master caching switch. `on` (the
   default) lets each cache class below follow its own setting; `off`
   is a ceiling that disables every memory cache regardless of the
@@ -187,8 +191,40 @@ retires one. An interface saved with neither `match.mac` nor
 `match.node` can never be bound to a device, so it is saved and the
 refusal stated.
 
+A key in neither list is read against a third: the folders this computer
+shares over the network, kept at `/System/Settings/Sharing/shares.conf`.
+Its keys are spelled `share.<id>.<setting>`, where `<id>` is a short name
+you choose for the share — at most 16 lowercase letters, digits and `-` —
+and `<setting>` is one of:
+
+- `name` — the name other computers reach the share by: at most 80
+  characters, none of `\ / : * ? " < > |`, not ending in `$`, and unlike
+  every other share's name however either is capitalised.
+- `path` — the folder shared, beneath `/Users` or `/Storage`.
+- `user.<uid>` — `rw`, `ro` or `none`: how far the account with that user
+  id reaches the share.
+- `group.<gid>` — the same for the members of that group.
+- `others` — the same for every other account.
+
+An account's own entry decides how far it reaches a share; without one,
+the most generous entry among its groups; without those, `others`; and
+without that, it has no access. A share only ever narrows what an account
+may do: a file the account may not change stays unchanged in a share it
+may write.
+
+Anyone may read the shares; changing them needs an administrator. Like
+the network settings they have no defaults, so an empty value removes a
+setting, and a share whose every setting is removed is no longer shared.
+Each share needs a name and a folder: a change that would leave one
+without either is refused and nothing is saved.
+
 ## OPTIONS
 
+- `--expect <key>=<value>` — change `<key>` only while it still holds
+  `<value>`. If another change has moved it since, nothing at all is
+  changed, and `configure` says which settings moved and what they hold
+  now. Give one for each key whose current value the change was decided
+  against; the key must be one the command line sets.
 - `-h, -?` — show this command's own short help.
 
 ## EXAMPLES
@@ -210,6 +246,12 @@ refusal stated.
   — move `wan` from static addressing to DHCP.
 - `configure wan.dns.servers 9.9.9.9,2001:db8::53` — set the recursive
   name servers to use on `wan`.
+- `configure --expect smb.dialect.floor=3.0 smb.dialect.floor 3.1.1` —
+  raise the SMB floor, unless someone else has changed it first.
+- `configure share.photos.name 'Family Photos' share.photos.path /Users/ada/Pictures share.photos.others ro`
+  — share a folder every account may read.
+- `configure share.photos.user.1001 rw` — let the account with user id
+  1001 change the files in that share.
 
 ## EXIT STATUS
 
@@ -217,9 +259,11 @@ refusal stated.
 - `1` — the settings could not be read or changed (for example the
   caller may not change the machine's settings, or may not read its
   network settings), the key is unknown, the value is outside the key's
-  set, the change would leave the network configuration inconsistent, or
-  the output could not be delivered. A command line that was not
-  understood exits `1` too.
+  set, the change would leave the network configuration or the shares
+  inconsistent, a
+  setting no longer held the value an `--expect` named, or the output
+  could not be delivered. A command line that was not understood exits
+  `1` too.
 
 ## ENVIRONMENT
 

@@ -74,8 +74,9 @@ mod program {
     use alloc::vec::Vec;
 
     use tairix_abi::service_control::{
-        encode_enrol_reply, encode_error_reply, ServiceActivationOp, ServiceActivationRequest,
-        ServiceControlRequest, ServiceEnrolRequest,
+        encode_class_reply, encode_enrol_reply, encode_error_reply, encode_introspect_reply,
+        ServiceActivationOp, ServiceActivationRequest, ServiceControlRequest, ServiceEnrolRequest,
+        ServiceIntrospectRequest,
     };
     use tairix_abi::{
         ActivationMode, CapabilityId, Duration64, Errno, NoticeTopic, ReadyCondition,
@@ -89,6 +90,7 @@ mod program {
         ServiceSender, ServiceSpec, Spawner, Stopper,
     };
     use tairix_log::{Event, FieldValue, Sink};
+    use tairix_rt::changenotice::ChangeNotice;
     use tairix_rt::io::{Stderr, Stdout, Write};
     use tairix_rt::LogSink;
     use tairix_soundtheme::cue::RtCuePost;
@@ -162,14 +164,12 @@ mod program {
             }
         }
         let enrolled: Vec<ServiceSpec> = config.enrolled().iter().map(floor_spec).collect();
-        // The image's layer is the `enrolled` tier itself: every directive it
-        // carries is enrolled by default. It cannot come off disk, because a
-        // document under `/System` is not reliably readable at the instant PID
-        // 1 must decide what to bring up — the writable root is not mounted
-        // and the read-only volume's availability is a boot-order fact PID 1
-        // has no event for. The administrator's layer *is* on disk and is
-        // adopted as soon as it can be read.
-        let Ok(vendor) = Enrolment::of(enrolled.iter().map(ServiceSpec::name)) else {
+        // The image's layer is the `enrolled` tier itself, less what ships
+        // `default=off`. It cannot come off disk, because a document under
+        // `/System` is not reliably readable at the instant PID 1 must decide
+        // what to bring up; the administrator's layer is adopted as soon as
+        // the root that holds it is.
+        let Ok(vendor) = Enrolment::of(config.enabled_by_image()) else {
             let _ = Stderr.write_fmt(format_args!(
                 "init: an enrolled service's name is not a valid identifier; refusing to boot\n"
             ));
@@ -213,6 +213,7 @@ mod program {
             .requiring(entry.requires.iter().collect::<Vec<_>>())
             .providing(entry.provides.iter().collect::<Vec<_>>())
             .ordered_after(entry.after().map(String::from).collect::<Vec<_>>())
+            .in_class(entry.class)
     }
 
     /// The engine's audit sink, which also states at the console each
@@ -400,6 +401,8 @@ mod program {
         /// stalls the loop that owes every other endpoint an answer.
         cues: PostedCues,
         cue_post: RtCuePost,
+        /// The `Services` notice, and the count it resumed from.
+        services_notice: (ChangeNotice, u64),
     }
 
     impl Services for EngineServices<'_, '_> {
@@ -512,6 +515,33 @@ mod program {
             self.settled(now);
         }
 
+        fn serve_introspect(&mut self) {
+            const ENDPOINT: u64 = tairix_abi::service_control::SERVICE_INTROSPECT_ENDPOINT;
+            let mut request = [0u8; tairix_abi::service_control::REQUEST_LEN];
+            let mut ticket = 0u64;
+            let Ok(len) = tairix_rt::call_recv_nonblock(ENDPOINT, &mut request, &mut ticket) else {
+                return;
+            };
+            let mut reply = [0u8; tairix_abi::service_control::INTROSPECT_MAX_REPLY];
+            let written = match ServiceIntrospectRequest::decode(&request[..len]) {
+                Ok(ServiceIntrospectRequest::Standing { name }) => {
+                    match self.engine.standing(name).map_err(ControlError::errno) {
+                        Ok(standing) => encode_introspect_reply(&mut reply, standing),
+                        Err(err) => encode_error_reply(&mut reply, err),
+                    }
+                }
+                Ok(ServiceIntrospectRequest::Class { class }) => {
+                    match tairix_abi::ServiceClass::of(self.engine.class_members(class)) {
+                        Ok(members) => encode_class_reply(&mut reply, &members),
+                        Err(err) => encode_error_reply(&mut reply, err),
+                    }
+                }
+                Err(err) => encode_error_reply(&mut reply, err),
+            };
+            // Answered whatever happened, since the caller is parked on it.
+            let _ = tairix_rt::call_reply(ENDPOINT, ticket, &reply[..written.unwrap_or(0)]);
+        }
+
         fn serve_activation(&mut self) {
             const ENDPOINT: u64 = tairix_abi::service_control::SERVICE_ACTIVATION_ENDPOINT;
             let mut request = [0u8; tairix_abi::service_control::REQUEST_LEN];
@@ -622,6 +652,13 @@ mod program {
                 .complete_boot(self.floor.iter().map(String::as_str))
             {
                 self.release_parked_clients();
+            }
+            let (notice, base) = &mut self.services_notice;
+            if let Err(err) = notice.announce(base.wrapping_add(self.engine.moves())) {
+                let _ = Stderr.write_fmt(format_args!(
+                    "init: the services notice was refused ({err:?}); a service's standing is \
+                     still read through the service-state query\n"
+                ));
             }
             if !self.start_sounded
                 && self
@@ -821,6 +858,9 @@ mod program {
     /// Wait-set token for "the mount table moved".
     const TOKEN_MOUNTS: u64 = 7;
 
+    /// Wait-set token for the service-introspection endpoint.
+    const TOKEN_INTROSPECT: u64 = 8;
+
     /// The production [`Sessions`] backing: the real `tairix-rt` syscall
     /// wrappers (`console_count`, and `spawn_in` with the console-selecting
     /// `service_attach` block) over the wait-set PID 1 parks on. The per-console session table lives on
@@ -862,6 +902,19 @@ mod program {
                 if created != 0 {
                     return Err(created);
                 }
+            }
+            // A service's standing is read through the System Information API
+            // alone: only the information service may reach this endpoint.
+            let created = tairix_rt::call_create(
+                tairix_abi::service_control::SERVICE_INTROSPECT_ENDPOINT,
+                &introspect_send_caps(),
+                &CapabilitySet::empty(),
+                tairix_abi::service_control::REQUEST_LEN,
+                tairix_abi::service_control::INTROSPECT_MAX_REPLY,
+                crate::CONTROL_QUEUE_DEPTH,
+            );
+            if created != 0 {
+                return Err(created);
             }
             // The activation endpoint carries no send restriction: any
             // principal may *ask* to use a shared service, and what decides
@@ -917,6 +970,11 @@ mod program {
                 ),
                 (
                     WaitSourceKind::Endpoint,
+                    tairix_abi::service_control::SERVICE_INTROSPECT_ENDPOINT,
+                    TOKEN_INTROSPECT,
+                ),
+                (
+                    WaitSourceKind::Endpoint,
                     tairix_abi::service_control::SERVICE_ACTIVATION_ENDPOINT,
                     TOKEN_ACTIVATION,
                 ),
@@ -951,6 +1009,13 @@ mod program {
         caps
     }
 
+    /// The introspection endpoint's send gate: the information service's.
+    fn introspect_send_caps() -> CapabilitySet {
+        let mut caps = CapabilitySet::empty();
+        caps.insert(CapabilityId::SYSINFO_INTROSPECT);
+        caps
+    }
+
     impl Sessions for RtSessions {
         fn console_count(&mut self) -> i64 {
             tairix_rt::console_count()
@@ -977,6 +1042,7 @@ mod program {
             match token {
                 TOKEN_CONTROL => Woke::Control,
                 TOKEN_ENROL => Woke::Enrol,
+                TOKEN_INTROSPECT => Woke::Introspect,
                 TOKEN_ACTIVATION => Woke::Activation,
                 TOKEN_NOTICE => Woke::Notice,
                 TOKEN_CUE => Woke::Cue,
@@ -1163,6 +1229,7 @@ mod program {
                 .collect(),
             cues: PostedCues::new(),
             cue_post: RtCuePost::new(sessions.set, TOKEN_CUE),
+            services_notice: ChangeNotice::resume(NoticeTopic::Services),
         };
         // The notice wakes for a mount that moves after the member joined;
         // one already mounted, and a floor of `immediate` services already
@@ -1236,6 +1303,7 @@ impl supervisor::Sessions for StubSessions {
 struct StubServices {
     control: usize,
     enrol: usize,
+    introspect: usize,
     activation: usize,
     notice: usize,
     deadlines: usize,
@@ -1260,6 +1328,9 @@ impl supervisor::Services for StubServices {
     }
     fn serve_enrol(&mut self) {
         self.enrol += 1;
+    }
+    fn serve_introspect(&mut self) {
+        self.introspect += 1;
     }
     fn serve_activation(&mut self) {
         self.activation += 1;
@@ -1300,6 +1371,7 @@ fn main() {
         }
         let _ = (
             config.session(),
+            config.enabled_by_image().count(),
             startup::render_banner(None, &mut banner_buf),
         );
     }
@@ -1314,6 +1386,7 @@ fn main() {
         script: &[
             supervisor::Woke::Control,
             supervisor::Woke::Enrol,
+            supervisor::Woke::Introspect,
             supervisor::Woke::Activation,
             supervisor::Woke::Notice,
             supervisor::Woke::Cue,
@@ -1340,6 +1413,7 @@ fn main() {
         (
             services.control,
             services.enrol,
+            services.introspect,
             services.activation,
             services.notice,
             services.cues,
@@ -1347,6 +1421,6 @@ fn main() {
             services.deadlines,
             services.exits
         ),
-        (1, 1, 1, 1, 1, 1, 1, 1)
+        (1, 1, 1, 1, 1, 1, 1, 1, 1)
     );
 }

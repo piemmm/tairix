@@ -21,6 +21,7 @@
 
 use std::sync::OnceLock;
 
+use tairix_abi::ipc::DriverService;
 use tairix_abi::{CapabilityId, DriverKind, DriverManifest, DRIVER_MANIFEST_MAGIC};
 use tairix_itest_harness::driver_image::build_signed_driver_image;
 use tairix_itest_harness::elf2rxe::elf_to_rxe;
@@ -34,12 +35,20 @@ use super::image_apps::{memo_slot, AppStoreFile, MEMO_SLOTS};
 use super::pie_build::cross_compile_pie_elf;
 use crate::Context;
 
+/// The class directories of the driver store whose drivers serve a
+/// rendezvous for their whole class: the kernel binds it only for a driver it
+/// loaded from that directory.
+const RTC: &[u8] = DriverService::Rtc.store_class().as_bytes();
+const DISPLAY: &[u8] = DriverService::Display.store_class().as_bytes();
+const MAILBOX: &[u8] = DriverService::Mailbox.store_class().as_bytes();
+const RAID: &[u8] = DriverService::Raid.store_class().as_bytes();
+
 /// Store path of the `VideoCore` mailbox service-driver bundle, **relative to
 /// the `/System` volume root** (whose root *is* `/System`, design B). The
 /// namespace is `Drivers/<class>[_<subtype>]/<leaf>/<driver>`: class
 /// `bus`, subtype `mailbox`, the `vcmailbox` leaf naming the device, the
 /// `Run` entry binary.
-pub const VCMAILBOX_STORE_PATH: &[&[u8]] = &[b"Drivers", b"bus_mailbox", b"vcmailbox", b"Run"];
+pub const VCMAILBOX_STORE_PATH: &[&[u8]] = &[b"Drivers", MAILBOX, b"vcmailbox", b"Run"];
 
 /// Store path of the BCM2711 PCIe root-complex bus-driver bundle: class `bus`,
 /// subtype `pcie`, the chip leaf `bcm2711` (the
@@ -68,20 +77,21 @@ pub const VIRTIO_KBD_STORE_PATH: &[&[u8]] = &[b"Drivers", b"input", b"virtio_kbd
 /// Store path of the framebuffer display-service bundle: class `display`,
 /// the `framebuffer` leaf naming the (vendor-neutral) service that drives
 /// any platform-published linear scan-out surface.
-pub const FRAMEBUFFER_STORE_PATH: &[&[u8]] = &[b"Drivers", b"display", b"framebuffer", b"Run"];
+pub const FRAMEBUFFER_STORE_PATH: &[&[u8]] = &[b"Drivers", DISPLAY, b"framebuffer", b"Run"];
 
 /// Store path of the virtio-gpu display bundle: class `display`, the
 /// `virtio_gpu` leaf naming the (vendor-neutral) driver.
-pub const VIRTIO_GPU_STORE_PATH: &[&[u8]] = &[b"Drivers", b"display", b"virtio_gpu", b"Run"];
+pub const VIRTIO_GPU_STORE_PATH: &[&[u8]] = &[b"Drivers", DISPLAY, b"virtio_gpu", b"Run"];
 
 /// Store path of the BCM2711 display engine bundle: class `display`, the part
 /// leaf `bcm2711_hvs` (the HVS and the pixel valves feeding the HDMI outputs).
-pub const BCM2711_HVS_STORE_PATH: &[&[u8]] = &[b"Drivers", b"display", b"bcm2711_hvs", b"Run"];
+pub const BCM2711_HVS_STORE_PATH: &[&[u8]] = &[b"Drivers", DISPLAY, b"bcm2711_hvs", b"Run"];
 
-/// Store path of the BCM2711 HDMI transmitter bundle: class `display`, the
-/// part leaf `bcm2711_hdmi` (each HDMI block, an encoder of the display
-/// engine).
-pub const BCM2711_HDMI_STORE_PATH: &[&[u8]] = &[b"Drivers", b"display", b"bcm2711_hdmi", b"Run"];
+/// Store path of the BCM2711 HDMI transmitter bundle: class `display`,
+/// subtype `encoder` — an encoder is not the display engine, so it may not
+/// bind the engine's rendezvous — the part leaf `bcm2711_hdmi`.
+pub const BCM2711_HDMI_STORE_PATH: &[&[u8]] =
+    &[b"Drivers", b"display_encoder", b"bcm2711_hdmi", b"Run"];
 
 /// Store path of the virtio-net link-layer driver bundle: class `network`,
 /// the `virtio_net` leaf naming the (vendor-neutral) driver — the path the
@@ -135,29 +145,30 @@ pub const VOLMGR_STORE_PATH: &[&[u8]] = &[b"Drivers", b"storage", b"volmgr", b"R
 /// binds the array-member nodes the volume manager emits.
 pub const RAID_MEMBER_STORE_PATH: &[&[u8]] = &[b"Drivers", b"storage", b"raid_member", b"Run"];
 
-/// Store path of the RAID array-composer driver bundle: class `storage`, the
-/// `raid` leaf naming the (vendor-neutral, bus-neutral) policy driver that
-/// binds the kernel's synthetic virtual bus and composes the offered members
-/// into served arrays.
-pub const RAID_STORE_PATH: &[&[u8]] = &[b"Drivers", b"storage", b"raid", b"Run"];
+/// Store path of the RAID array-composer driver bundle: class `storage`,
+/// subtype `raid` — the composer alone serves the registry its members' disks
+/// are offered to — the `raid` leaf naming the (vendor-neutral, bus-neutral)
+/// policy driver that binds the kernel's synthetic virtual bus and composes
+/// the offered members into served arrays.
+pub const RAID_STORE_PATH: &[&[u8]] = &[b"Drivers", RAID, b"raid", b"Run"];
 
 /// Store path of the PL031 real-time-clock driver bundle: class `rtc`, the
 /// chip leaf `pl031` (the part name appears only at the leaf; the class
 /// namespace above it stays vendor-neutral).
-pub const PL031_STORE_PATH: &[&[u8]] = &[b"Drivers", b"rtc", b"pl031", b"Run"];
+pub const PL031_STORE_PATH: &[&[u8]] = &[b"Drivers", RTC, b"pl031", b"Run"];
 
 /// Store path of the Goldfish real-time-clock driver bundle: class `rtc`,
 /// the chip leaf `goldfish` (the riscv64 `virt` board's clock).
-pub const GOLDFISH_STORE_PATH: &[&[u8]] = &[b"Drivers", b"rtc", b"goldfish", b"Run"];
+pub const GOLDFISH_STORE_PATH: &[&[u8]] = &[b"Drivers", RTC, b"goldfish", b"Run"];
 
 /// Store path of the MC146818 real-time-clock driver bundle: class `rtc`,
 /// the chip leaf `mc146818` (the PC-compatible CMOS clock).
-pub const MC146818_STORE_PATH: &[&[u8]] = &[b"Drivers", b"rtc", b"mc146818", b"Run"];
+pub const MC146818_STORE_PATH: &[&[u8]] = &[b"Drivers", RTC, b"mc146818", b"Run"];
 
 /// Store path of the Raspberry Pi real-time-clock driver bundle: class `rtc`,
 /// the chip leaf `rpi` (the Pi 5's PMIC clock, reached over the firmware
 /// mailbox).
-pub const RPI_RTC_STORE_PATH: &[&[u8]] = &[b"Drivers", b"rtc", b"rpi", b"Run"];
+pub const RPI_RTC_STORE_PATH: &[&[u8]] = &[b"Drivers", RTC, b"rpi", b"Run"];
 
 /// Store path of the Raspberry Pi firmware-clocks driver bundle: class
 /// `clock`, the leaf `rpi_firmware` (the clocks the `VideoCore` firmware owns,
@@ -201,15 +212,15 @@ pub const DVP_BCM2711_STORE_PATH: &[&[u8]] = &[b"Drivers", b"clock", b"bcm2711_d
 
 /// Store path of the DS3231 / DS1307 real-time-clock driver bundle: class
 /// `rtc`, the chip leaf `ds3231`.
-pub const DS3231_STORE_PATH: &[&[u8]] = &[b"Drivers", b"rtc", b"ds3231", b"Run"];
+pub const DS3231_STORE_PATH: &[&[u8]] = &[b"Drivers", RTC, b"ds3231", b"Run"];
 
 /// Store path of the PCF8523 real-time-clock driver bundle: class `rtc`, the
 /// chip leaf `pcf8523`.
-pub const PCF8523_STORE_PATH: &[&[u8]] = &[b"Drivers", b"rtc", b"pcf8523", b"Run"];
+pub const PCF8523_STORE_PATH: &[&[u8]] = &[b"Drivers", RTC, b"pcf8523", b"Run"];
 
 /// Store path of the PCF85063A real-time-clock driver bundle: class `rtc`,
 /// the chip leaf `pcf85063a`.
-pub const PCF85063A_STORE_PATH: &[&[u8]] = &[b"Drivers", b"rtc", b"pcf85063a", b"Run"];
+pub const PCF85063A_STORE_PATH: &[&[u8]] = &[b"Drivers", RTC, b"pcf85063a", b"Run"];
 
 /// A filesystem driver served from user space (`plans/FSSERVE.md` FSS5): its
 /// package, the bind table the kernel's volume nodes of its format match, and

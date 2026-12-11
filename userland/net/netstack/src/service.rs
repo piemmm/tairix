@@ -86,6 +86,7 @@ impl Caller {
 ///   [`CapabilityId::SYSINFO_INTROSPECT`] (the sysinfo broker;
 ///   per-client narrowing lives in that audited broker, exactly as it
 ///   does above the kernel's introspection primitive).
+/// * `DiscoveryInterfaces` — the caller being the discovery service.
 ///
 /// # Errors
 ///
@@ -119,7 +120,10 @@ pub fn serve(
         }
     };
 
-    let required = match decoded {
+    let permitted = match decoded {
+        NetstackRequest::DiscoveryInterfaces { .. } => {
+            tairix_abi::discovery_ipc::from_discovery_service(caller.origin())
+        }
         NetstackRequest::InterfaceFacts { .. }
         | NetstackRequest::InterfaceState { .. }
         | NetstackRequest::InterfaceCounters { .. }
@@ -130,10 +134,12 @@ pub fn serve(
         | NetstackRequest::Routes { .. }
         | NetstackRequest::ResolverServers
         | NetstackRequest::TimeServers
-        | NetstackRequest::StackDefence => CapabilityId::SYSINFO_INTROSPECT,
-        _ => CapabilityId::NET_ADMIN,
+        | NetstackRequest::StackDefence => caller
+            .capabilities()
+            .holds(CapabilityId::SYSINFO_INTROSPECT),
+        _ => caller.capabilities().holds(CapabilityId::NET_ADMIN),
     };
-    if !caller.capabilities().holds(required) {
+    if !permitted {
         emit(
             audit,
             Level::Warn,
@@ -172,6 +178,7 @@ pub fn serve(
         }
         NetstackRequest::InterfaceFacts { .. }
         | NetstackRequest::InterfaceState { .. }
+        | NetstackRequest::DiscoveryInterfaces { .. }
         | NetstackRequest::InterfaceCounters { .. }
         | NetstackRequest::InterfaceRates { .. }
         | NetstackRequest::Sockets { .. }
@@ -214,8 +221,8 @@ pub fn serve(
 ///
 /// Split out of [`serve`] so the dispatcher stays small: every arm here
 /// encodes its records with the one [`encode_page_reply`] page codec, and
-/// the caller has already gated the read on `CAP_SYSINFO_INTROSPECT`. A
-/// non-read request never reaches this function.
+/// the caller has already gated the read. A non-read request never reaches
+/// this function.
 fn serve_read(
     stack: &mut Netstack,
     sockets: &SocketService,
@@ -232,7 +239,8 @@ fn serve_read(
                 .collect();
             encode_page_reply(&records, NETSTACK_LIST_LIMIT_MAX, response)
         }
-        NetstackRequest::InterfaceState { offset, limit } => {
+        NetstackRequest::InterfaceState { offset, limit }
+        | NetstackRequest::DiscoveryInterfaces { offset, limit } => {
             let records: alloc::vec::Vec<_> = stack
                 .state_records(offset, limit)
                 .iter()
@@ -384,6 +392,7 @@ fn op_field(request: &NetstackRequest) -> Field<'static> {
         NetstackRequest::InterfaceCounters { .. } => "interface counters",
         NetstackRequest::InterfaceFacts { .. } => "interface facts",
         NetstackRequest::InterfaceState { .. } => "interface state",
+        NetstackRequest::DiscoveryInterfaces { .. } => "discovery interfaces",
         NetstackRequest::InterfaceRates { .. } => "interface rates",
         NetstackRequest::Sockets { .. } => "sockets",
         NetstackRequest::BondMembers { .. } => "bond members",

@@ -144,6 +144,13 @@ pub enum NoticeTopic {
     /// through the ungated configuration query, so a service holding no
     /// filesystem authority follows them too.
     Configuration = 9,
+    /// The system services moved: one was enabled or disabled, or started,
+    /// stopped or failed. The payload is the service manager's own count of
+    /// such moves, as a `u64`. Published by the service manager alone, the
+    /// process the kernel attests bound the reserved service-control
+    /// rendezvous, and readable by any process: what each service is doing is
+    /// read through the ungated service-state query.
+    Services = 10,
 }
 
 impl NoticeTopic {
@@ -171,6 +178,7 @@ impl NoticeTopic {
             7 => Ok(Self::DisplayOutput),
             8 => Ok(Self::CueAuthority),
             9 => Ok(Self::Configuration),
+            10 => Ok(Self::Services),
             _ => Err(Errno::OutOfRange),
         }
     }
@@ -201,13 +209,17 @@ impl NoticeTopic {
             Self::MemoryPressure => 1,
             Self::DisplayLease => DisplayLease::WIRE_LEN,
             Self::AudioCapture => 4,
-            Self::AudioDevices | Self::Network | Self::DisplayOutput | Self::Configuration => 8,
+            Self::AudioDevices
+            | Self::Network
+            | Self::DisplayOutput
+            | Self::Configuration
+            | Self::Services => 8,
             Self::CueAuthority => PROC_ID_LEN,
         }
     }
 
     /// Every topic, for a caller that must cover them all.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Desktop,
         Self::Mounts,
         Self::MemoryPressure,
@@ -218,6 +230,7 @@ impl NoticeTopic {
         Self::DisplayOutput,
         Self::CueAuthority,
         Self::Configuration,
+        Self::Services,
     ];
 }
 
@@ -273,6 +286,12 @@ pub enum Notice {
         /// The settings service's count of moves so far.
         changes: u64,
     },
+    /// [`NoticeTopic::Services`]: the system services moved; read them to
+    /// learn how.
+    Services {
+        /// The service manager's count of moves so far.
+        changes: u64,
+    },
 }
 
 impl Notice {
@@ -290,6 +309,7 @@ impl Notice {
             Self::DisplayOutput { .. } => NoticeTopic::DisplayOutput,
             Self::CueAuthority { .. } => NoticeTopic::CueAuthority,
             Self::Configuration { .. } => NoticeTopic::Configuration,
+            Self::Services { .. } => NoticeTopic::Services,
         }
     }
 
@@ -302,6 +322,7 @@ impl Notice {
             NoticeTopic::Network => Some(Self::Network { changes }),
             NoticeTopic::DisplayOutput => Some(Self::DisplayOutput { changes }),
             NoticeTopic::Configuration => Some(Self::Configuration { changes }),
+            NoticeTopic::Services => Some(Self::Services { changes }),
             NoticeTopic::Desktop
             | NoticeTopic::Mounts
             | NoticeTopic::MemoryPressure
@@ -318,7 +339,8 @@ impl Notice {
             Self::AudioDevices { changes }
             | Self::Network { changes }
             | Self::DisplayOutput { changes }
-            | Self::Configuration { changes } => Some(*changes),
+            | Self::Configuration { changes }
+            | Self::Services { changes } => Some(*changes),
             Self::Desktop(_)
             | Self::Mounts
             | Self::MemoryPressure { .. }
@@ -360,6 +382,9 @@ impl Notice {
             NoticeTopic::Configuration => Ok(Self::Configuration {
                 changes: read_u64(bytes, 0),
             }),
+            NoticeTopic::Services => Ok(Self::Services {
+                changes: read_u64(bytes, 0),
+            }),
             // No process is the kernel's sentinel, so no publish names it.
             NoticeTopic::CueAuthority => match ProcId::from_bytes(bytes)? {
                 instance if instance.is_kernel() => Err(Errno::BadMagic),
@@ -390,7 +415,8 @@ impl Notice {
             Self::AudioDevices { changes }
             | Self::Network { changes }
             | Self::DisplayOutput { changes }
-            | Self::Configuration { changes } => {
+            | Self::Configuration { changes }
+            | Self::Services { changes } => {
                 slot.copy_from_slice(&changes.to_le_bytes());
             }
             Self::CueAuthority { instance } if instance.is_kernel() => {
@@ -428,11 +454,12 @@ mod tests {
         assert_eq!(NoticeTopic::DisplayOutput.as_u32(), 7);
         assert_eq!(NoticeTopic::CueAuthority.as_u32(), 8);
         assert_eq!(NoticeTopic::Configuration.as_u32(), 9);
+        assert_eq!(NoticeTopic::Services.as_u32(), 10);
         for topic in NoticeTopic::ALL {
             assert_eq!(NoticeTopic::from_u32(topic.as_u32()), Ok(topic));
             assert_eq!(NoticeTopic::from_u64(u64::from(topic.as_u32())), Ok(topic));
         }
-        assert_eq!(NoticeTopic::from_u32(10), Err(Errno::OutOfRange));
+        assert_eq!(NoticeTopic::from_u32(11), Err(Errno::OutOfRange));
         assert_eq!(NoticeTopic::from_u32(u32::MAX), Err(Errno::OutOfRange));
     }
 
@@ -462,6 +489,8 @@ mod tests {
             Notice::AudioDevices { changes: 9 },
             Notice::Network { changes: 11 },
             Notice::DisplayOutput { changes: 13 },
+            Notice::Configuration { changes: 15 },
+            Notice::Services { changes: 17 },
             Notice::CueAuthority {
                 instance: ProcId::from_raw([0x5d; 16]),
             },
@@ -486,6 +515,7 @@ mod tests {
                     | NoticeTopic::Network
                     | NoticeTopic::DisplayOutput
                     | NoticeTopic::Configuration
+                    | NoticeTopic::Services
             );
             assert_eq!(counted.is_some(), is_counted, "{topic:?}");
             if let Some(notice) = counted {

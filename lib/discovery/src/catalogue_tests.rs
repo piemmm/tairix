@@ -319,4 +319,14 @@ fn a_source_is_shown_as_the_host_or_the_address_on_its_link() {
         Source::Host(wire("nas.local")).shown(link(b"eth1")),
         "nas.local"
     );
+    // Spelled as a share's host is read back: only a link-local address
+    // carries its link.
+    let site_local = IpAddr::V6(core::net::Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 1));
+    let shown = Source::Address(site_local).shown(link(b"eth1"));
+    assert_eq!(shown, "fec0::1");
+    let bracketed = alloc::format!("[{shown}]");
+    assert!(tairix_abi::netshare_ipc::ShareHost::parse(&bracketed).is_some());
+    let link_local = Source::Address(link_local).shown(link(b"eth1"));
+    let bracketed = alloc::format!("[{link_local}]");
+    assert!(tairix_abi::netshare_ipc::ShareHost::parse(&bracketed).is_some());
 }

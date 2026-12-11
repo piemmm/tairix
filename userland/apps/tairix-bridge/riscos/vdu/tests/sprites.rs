@@ -25,6 +25,8 @@ const AREA: u32 = 0x2_0000;
 const AREA_BYTES: u32 = 0x1_0000;
 const NAME: u32 = 0x9000;
 const OTHER_NAME: u32 = 0x9100;
+/// A RISC OS 3.5 mode word: 32-bit pixels at 90 dots to the inch.
+const DEEP: u32 = 0x3016_80B5;
 
 /// The screen's first byte, as `OS_ReadVduVariables` 148 gives it.
 fn screen_start(session: &mut Session) -> u32 {
@@ -211,11 +213,7 @@ fn modes_no_sprite_may_be_in_are_refused_as_recorded() {
     );
     put_name(&mut session, NAME, b"deep");
     assert_eq!(
-        op(
-            &mut session,
-            [USER + 15, AREA, NAME, 1, 4, 4, 0x3016_80B5, 0]
-        )
-        .err(),
+        op(&mut session, [USER + 15, AREA, NAME, 1, 4, 4, DEEP, 0]).err(),
         Some(0x718),
         "a palette for sixteen million colours"
     );
@@ -438,6 +436,97 @@ fn flipping_left_to_right_moves_an_old_format_sprite_s_wastage_across() {
 }
 
 #[test]
+fn a_sprite_nought_pixels_wide_is_changed_without_walking_its_rows() {
+    // Its rows hold no bytes, so each change costs a million of them what it
+    // costs two.
+    let work = |rows: u32| {
+        let mut session = with_area();
+        make(&mut session, b"n", 0, rows, DEEP, false);
+        put_name(&mut session, NAME, b"n");
+        [[33, 0], [47, 0], [58, 0], [38, 3 << 30], [38, 2 << 30]].map(|[reason, r3]| {
+            let before = session.kernel.os().work_done();
+            op(&mut session, [USER + reason, AREA, NAME, r3, 0, 0, 0, 0])
+                .unwrap_or_else(|e| panic!("reason {reason}: error &{e:X}"));
+            session.kernel.os().work_done() - before
+        })
+    };
+    assert_eq!(work(2), work(1 << 20));
+}
+
+/// The work `OS_SpriteOp` `reason` with R3 `r3` counts toward the host's
+/// word on a sprite of 32-bit pixels one wide and `rows` high, `prepare`d.
+fn counted(rows: u32, prepare: fn(&mut Session, u32), [reason, r3]: [u32; 2]) -> u64 {
+    let mut session = with_area();
+    make(&mut session, b"c", 1, rows, DEEP, false);
+    put_name(&mut session, NAME, b"c");
+    prepare(&mut session, rows);
+    let before = session.kernel.os().work_done();
+    op(&mut session, [USER + reason, AREA, NAME, r3, 0, 0, 0, 0])
+        .unwrap_or_else(|e| panic!("reason {reason}: error &{e:X}"));
+    session.kernel.os().work_done() - before
+}
+
+/// The work a walk of a sprite's rows counts for each row it visits, as a
+/// flip, which visits them a pair at a time, counts it.
+fn row_step() -> u64 {
+    let flip = |rows| counted(rows, |_, _| {}, [33, 0]);
+    (flip(258) - flip(2)) / 128
+}
+
+#[test]
+fn converting_transparency_counts_each_row_toward_the_host_s_word() {
+    // As every walk of a sprite's rows does, so that a long one can be
+    // stopped.
+    let growth = |prepare: fn(&mut Session, u32), change| {
+        counted(258, prepare, change) - counted(2, prepare, change)
+    };
+    let alphas_lost_in_one_bit = |session: &mut Session, rows: u32| {
+        op(session, [USER + 38, AREA, NAME, 3 << 30, 0, 0, 0, 0]).expect("a channel");
+        let at = address(session, b"c");
+        let image = header(session, at)[5];
+        for y in 0..rows {
+            let pixel = at + image + 4 * y;
+            session
+                .kernel
+                .os()
+                .write_word(pixel, 0x8000_0000)
+                .expect("written");
+        }
+    };
+    let step = 256 * row_step();
+    assert_ne!(step, 0);
+    assert_eq!(
+        growth(|_, _| {}, [38, 3 << 30]),
+        step,
+        "the channel written"
+    );
+    assert_eq!(
+        growth(alphas_lost_in_one_bit, [38, 0]),
+        step,
+        "the alphas read"
+    );
+    assert_eq!(growth(|_, _| {}, [38, 2 << 30]), step, "the mask written");
+}
+
+#[test]
+fn a_sprite_taken_from_the_screen_counts_each_row_toward_the_host_s_word() {
+    let taken = |top: u32| {
+        let mut session = with_area();
+        put_name(&mut session, NAME, b"g");
+        let before = session.kernel.os().work_done();
+        op(&mut session, [USER + 16, AREA, NAME, 0, 0, 0, 0, top]).expect("taken");
+        let work = session.kernel.os().work_done() - before;
+        let rows = op(&mut session, [USER + 40, AREA, NAME, 0, 0, 0, 0, 0])
+            .expect("read")
+            .r[4];
+        (work, rows)
+    };
+    let ((short_work, short), (tall_work, tall)) = (taken(16), taken(512));
+    assert!(tall > short);
+    assert_eq!(tall_work - short_work, u64::from(tall - short) * row_step());
+}
+
+#[test]
 fn a_palette_made_where_there_was_one_is_rebuilt_from_its_first_sixteen() {
     let mut session = with_area();
     make(&mut session, b"p", 3, 2, 28, false);
@@ -487,7 +576,7 @@ fn a_palette_made_where_there_was_one_is_rebuilt_from_its_first_sixteen() {
     op(&mut session, [USER + 37, AREA, NAME, 0, 0, 0, 0, 0]).expect("removed");
     let regs = op(&mut session, [USER + 37, AREA, NAME, u32::MAX, 0, 0, 0, 0]).expect("read");
     assert_eq!((regs.r[3], regs.r[4]), (0, 0));
-    make(&mut session, b"deep", 3, 2, 0x3016_80B5, false);
+    make(&mut session, b"deep", 3, 2, DEEP, false);
     put_name(&mut session, NAME, b"deep");
     assert_eq!(
         op(&mut session, [USER + 37, AREA, NAME, 1, 0, 0, 0, 0]).err(),
@@ -857,11 +946,10 @@ fn a_jpeg_on_a_palettised_screen_takes_each_colour_from_colourtrans_s_32k_table(
     )
     .expect("plotted");
     let guard = AREA + 0x7000;
-    let deep_mode = 0x3016_80B5;
     swi(
         &mut session,
         SELECT_TABLE,
-        [deep_mode, u32::MAX, u32::MAX, u32::MAX, guard, 0, 0, 0],
+        [DEEP, u32::MAX, u32::MAX, u32::MAX, guard, 0, 0, 0],
     )
     .expect("a 32K table");
     let table = session
@@ -1211,10 +1299,10 @@ fn a_masked_colour_plot_meets_the_colour_s_words_on_lines_off_a_word() {
         ],
     )
     .expect("background");
-    make(&mut session, b"masked", 4, 4, 0x3016_80B5, false);
+    make(&mut session, b"masked", 4, 4, DEEP, false);
     put_name(&mut session, NAME, b"masked");
     op(&mut session, [USER + 29, AREA, NAME, 0, 0, 0, 0, 0]).expect("mask made");
-    make(&mut session, b"plain", 4, 4, 0x3016_80B5, false);
+    make(&mut session, b"plain", 4, 4, DEEP, false);
     let screen = screen_start(&mut session);
     let mut drawn = Vec::new();
     for name in [b"masked".as_slice(), b"plain"] {
@@ -1498,7 +1586,7 @@ fn a_plot_whose_colour_mapping_moves_output_draws_nothing_more() {
     vdu(&mut session, &[22, 28]).expect("mode 28");
     // A sprite of direct colour, whose every pixel the mapping is given in
     // turn.
-    make(&mut session, b"tall", 8, 64, 0x3016_80B5, false);
+    make(&mut session, b"tall", 8, 64, DEEP, false);
     let at = address(&mut session, b"tall");
     let image = at + session.kernel.os().read_word(at + 32).expect("its offset");
     common::write_words(&mut session, image, &[0x00FF_FFFF; 8 * 64]);
@@ -1546,9 +1634,9 @@ fn a_colour_mapping_is_given_each_source_pixel_as_genuine_risc_os_gives_it() {
     const SCALE: u32 = 0xBE00;
     let mut session = with_area();
     vdu(&mut session, &[22, 28]).expect("mode 28");
-    make(&mut session, b"rep", 8, 1, 0x3016_80B5, false);
-    make(&mut session, b"sq", 2, 2, 0x3016_80B5, false);
-    make(&mut session, b"mk", 4, 1, 0x3016_80B5, false);
+    make(&mut session, b"rep", 8, 1, DEEP, false);
+    make(&mut session, b"sq", 2, 2, DEEP, false);
+    make(&mut session, b"mk", 4, 1, DEEP, false);
     put_name(&mut session, NAME, b"mk");
     op(&mut session, [USER + 29, AREA, NAME, 0, 0, 0, 0, 0]).expect("a mask");
     let image = |s: &mut Session, name: &[u8]| {

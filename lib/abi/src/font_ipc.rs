@@ -48,10 +48,10 @@ use crate::Errno;
 
 /// Reserved well-known call-endpoint id of the font service (`"FNT"`
 /// hex-spelled prefix, mirroring [`crate::mailbox_ipc::MAILBOX_ENDPOINT`]'s
-/// convention). Binding it requires `CAP_IPC_BIND_PRIVILEGED`
-/// ([`crate::ipc::is_reserved_endpoint`]): a squatter claiming the
-/// rendezvous first would feed forged glyph coverage to the compositor and
-/// every app, so only the trusted `fontd` service may bind it. One endpoint
+/// convention). Only the font service's account binds it, holding
+/// `CAP_IPC_BIND_PRIVILEGED` ([`crate::ipc::reserved_owner`]): a squatter
+/// claiming the rendezvous first would feed forged glyph coverage to the
+/// compositor and every app. One endpoint
 /// serves every client — requests carry the family, scalars and pixel height
 /// in-protocol.
 pub const FONT_ENDPOINT: u64 = 0x464E_5400;

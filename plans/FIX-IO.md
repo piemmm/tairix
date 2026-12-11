@@ -1667,7 +1667,7 @@ the critical path and land first.
   - **The protocol** is `lib/abi/src/raid_ipc.rs`: `RAID_MEMBER_COMPATIBLE`
     (the node string, held here because both the emitting `volmgr` and the
     binding RAID driver must mean the same thing and neither may depend on the
-    other, §17.4), `RAID_REGISTRY_ENDPOINT` (enrolled in `is_reserved_endpoint`,
+    other, §17.4), `RAID_REGISTRY_ENDPOINT` (the system account's in `reserved_owner`,
     so binding it demands `CAP_IPC_BIND_PRIVILEGED` — the gate that stops a
     squatter being handed every array member on the machine), the fixed-width
     `MemberOffer{endpoint, window_grant, node}` (the window named by the
@@ -1821,7 +1821,7 @@ the critical path and land first.
   target. An array's node is published as its runtime's last act, so nothing
   is ever withdrawn on a failed build and a reused pending endpoint and window
   were never conferred. The
-  signed bundle ships at `/System/Drivers/storage/raid/Run` requesting exactly
+  signed bundle ships at `/System/Drivers/storage_raid/raid/Run` requesting exactly
   `CAP_IPC_ENDPOINT`, `CAP_SHM`, `CAP_HW_EMIT`, `CAP_LOG_EMIT`, and
   `CAP_IPC_BIND_PRIVILEGED`.
 

@@ -114,6 +114,7 @@ pub(crate) fn value_of(row: &FieldRow) -> String {
         FieldControl::Text(entry) => String::from(entry.text()),
         FieldControl::Secret(entry) => entry.secret().map(String::from).unwrap_or_default(),
         FieldControl::Combo(combo) => combo.selected_text().map(String::from).unwrap_or_default(),
+        FieldControl::Status(pill) => String::from(pill.label()),
         _ => String::new(),
     }
 }
@@ -198,10 +199,17 @@ pub(crate) fn click(shell: &mut Shell, at: Point, viewport: Rect, theme: &Theme)
 /// Press the band's command at `index` and hand back the system task the
 /// shell asked the desktop for.
 pub(crate) fn asked_task(shell: &mut Shell, index: usize) -> SystemTask {
-    let ShellOutcome::Authorise(task) = press_band(shell, index) else {
-        panic!("the band asks the desktop for a task");
-    };
-    *task
+    match press_band(shell, index) {
+        ShellOutcome::Authorise(task) => *task,
+        // The worker's part, done here: derive the record, hand it back.
+        ShellOutcome::DerivePassword => {
+            let mut job = shell.take_password_job().expect("a staged password");
+            shell
+                .adopt_derived(job.derive())
+                .expect("the derived record is asked for")
+        }
+        other => panic!("the band asks the desktop for a task, not {other:?}"),
+    }
 }
 
 /// The words `task` hands its program.
@@ -237,4 +245,12 @@ pub(crate) fn walked(
         (WIDE, tairix_geometry::Scale::ONE, &theme()),
         &mut damage(),
     )
+}
+
+/// What `form` would write, as the `(key, value)` pairs an apply carries.
+pub(crate) fn writes(form: &crate::form::Form) -> Vec<(String, String)> {
+    form.pending()
+        .into_iter()
+        .map(|change| (change.key, change.value))
+        .collect()
 }

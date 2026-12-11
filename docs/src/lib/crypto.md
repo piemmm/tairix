@@ -98,11 +98,17 @@ and none offered as a general digest or cipher:
   directly, pinned by the FIPS-197 answer.
 - **Kerberos string-to-key**: `pbkdf2_sha1`, PBKDF2 over HMAC-SHA1 with any
   output length, sharing one PBKDF2 composition with `pbkdf2_sha256`.
-- **NTLMv2** (`ntlm`): `ntowfv2`, `ntlm_hmac` (HMAC-MD5, the proof, session
-  base key and MIC), `ntlm_signing_key` and `ntlm_checksum`. This module is
-  one of the two places MD4 or MD5 is computed, and it exposes neither
-  digest. The forms are extended session security without key exchange,
-  which is all TAIRiX negotiates, so NTLM uses no RC4.
+- **NTLMv2** (`ntlm`): `NtHash` (the NT hash, `MD4(UNICODE(password))`, from
+  `of_password`, which encodes the password to UTF-16LE as it hashes so no
+  copy is made; erased on drop, never cloned or shown) and its `response_key`
+  (NTOWFv2), `ntlm_hmac` (HMAC-MD5, the proof, session base key and MIC),
+  `ntlmv2_verify` (a server's check of a client's `NTProofStr`, in constant
+  time, answering the session base key and the `MsvAvTargetName` the client
+  signed, its AV pairs read only once the proof has verified; the answer
+  erases its key on drop), `AvPairs`, `ntlm_signing_key` and `ntlm_checksum`.
+  This module is one of the two places MD4 or MD5 is computed, and it exposes
+  neither digest. The forms are extended session security without key
+  exchange, which is all TAIRiX negotiates, so NTLM uses no RC4.
 - **The PDF standard security handler** (`pdf`, ISO 32000-2 §7.6.4), for
   reading files written elsewhere and never for protecting data:
   `pdf_legacy_file_key` (revisions 2 to 4, Algorithms 2 and 4 to 7: a

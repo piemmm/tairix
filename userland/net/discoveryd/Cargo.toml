@@ -19,7 +19,7 @@ workspace = true
 default = ["program"]
 # The tables' consistency oracle, for this crate's own fuzz harness.
 test-support = []
-program = ["dep:tairix-rt", "tairix-sandbox/program"]
+program = ["dep:tairix-rt", "dep:tairix-procinfo", "tairix-sandbox/program"]
 
 # The package is both the `tairix-discoveryd` library (the front and the
 # decoder, host-testable over injected seams) and the `Run` entry-point binary
@@ -60,6 +60,11 @@ tairix-collections = { path = "../../../lib/collections", version = "=0.0.0" }
 # syscall. Pulled only for the bare-metal targets the program is built for.
 [target.'cfg(target_os = "none")'.dependencies]
 tairix-rt = { path = "../../../lib/rt", version = "=0.0.0", optional = true }
+# This computer's host name, read again whenever the settings service
+# announces the configuration moved.
+tairix-procinfo = { path = "../../../lib/procinfo", version = "=0.0.0", optional = true, features = [
+    "program",
+] }
 # The empty capability sets the discovery endpoint is bound with: every call
 # is admitted by the front against the caller's attested origin.
 tairix-caps = { path = "../../../lib/caps", version = "=0.0.0" }

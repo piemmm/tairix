@@ -223,8 +223,8 @@ fn a_server_asks_only_what_it_may() {
     assert_eq!(FsserveCtl::from_u32(1), Ok(FsserveCtl::Alive));
     assert_eq!(FsserveCtl::from_u32(2), Ok(FsserveCtl::Withdraw));
     assert_eq!(FsserveCtl::from_u32(3), Ok(FsserveCtl::Abandon));
-    for raw in [0, 7, u32::MAX] {
-        assert_eq!(FsserveCtl::from_u32(raw), Err(Errno::OutOfRange));
+    for raw in [0, 7, 4 + 256, 4 + 257, u32::MAX] {
+        assert_eq!(FsserveCtl::from_u32(raw), Err(Errno::OutOfRange), "{raw}");
     }
     for (raw, standing, shown) in [
         (4, Standing::Reconnected, MountAvailability::Available),
@@ -236,10 +236,7 @@ fn a_server_asks_only_what_it_may() {
             Ok(FsserveCtl::Standing(standing))
         );
         assert_eq!(standing.availability(), shown, "{standing:?}");
-        assert_eq!(
-            Standing::from_code(u32::from(standing.code())),
-            Some(standing)
-        );
+        assert_eq!(Standing::from_code(standing.code()), Some(standing));
     }
     assert_eq!(Standing::Reconnected.code(), 0, "a fresh volume is reached");
     assert_eq!(Standing::from_code(3), None);

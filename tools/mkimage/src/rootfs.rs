@@ -31,7 +31,8 @@ use tairix_abi::driver_store::SystemConfigFile;
 use tairix_abi::{stored_root_entries, DriverError};
 use tairix_drv_fs_arxfs::{plant_nested_file, EntropySource, Keying, Security, ARXFS};
 use tairix_users::{
-    provision_default_dirs, provision_home_shape, provision_settings_dirs, HOME_MODE,
+    provision_default_dirs, provision_home_shape, provision_settings_dirs, NtlmStore, SecurityFile,
+    HOME_MODE, SYSTEM_FILE, SYSTEM_SECRET_FILE,
 };
 
 use crate::device::MemBlock;
@@ -86,27 +87,27 @@ pub const WRITABLE_SYSTEM_SUBDIRS: [&str; 3] = [
 /// The record the image's own directories are laid with: the system user's.
 const SYSTEM_DIR: Security = Security::created(NodeKind::Directory, 0, 0);
 
-/// The record of a file the image plants for the system: readable by every
-/// principal, written by the system user alone.
-const SYSTEM_FILE: Security = Security::created(NodeKind::RegularFile, 0, 0);
-
 /// Number of inodes the root volume is formatted with: ample for the
 /// skeleton plus the installer's first-boot output, while trivial against
 /// the volume size (`ARXFS` allocates inodes from this hint's table).
 const ROOT_INODE_HINT: u32 = 4096;
-
-/// Name of the user database file under `/System/Security`.
-pub const USERS_DB_NAME: &str = "Users";
-
-/// Name of the group registry file under `/System/Security`.
-pub const GROUPS_DB_NAME: &str = "Groups";
 
 /// Name of the per-installation machine-id file under `/System/Security`. Its
 /// bytes are the raw [`tairix_abi::MACHINE_ID_LEN`] machine-id — non-secret
 /// per-installation identity (the TAIRiX equivalent of `/etc/machine-id`) that
 /// the system log binds its stream-genesis to (`plans/SYSLOG.md` §7.1). The
 /// journal service reads it at startup.
-pub const MACHINE_ID_NAME: &str = "MachineId";
+pub const MACHINE_ID_NAME: &str = final_component(tairix_abi::sysinfo::MACHINE_ID_PATH);
+
+/// `path`'s final component.
+const fn final_component(path: &str) -> &str {
+    let bytes = path.as_bytes();
+    let mut at = bytes.len();
+    while at > 0 && bytes[at - 1] != b'/' {
+        at -= 1;
+    }
+    path.split_at(at).1
+}
 
 /// Mode for the machine-id file: world-readable, owner-writable (`0o644`).
 /// The machine-id is **not** a secret — unlike the log-attestation key it is
@@ -118,13 +119,6 @@ const MACHINE_ID_MODE: u32 = 0o644;
 /// `/System/Security/Keys`. Its bytes are the
 /// [`tairix_log::LogAttestationKey`] on-disk image.
 pub const LOG_ATTESTATION_KEY_NAME: &str = "LogAttestation";
-
-/// Restrictive mode for the log-attestation key file: owner read/write only
-/// (`0o600`). The key is a secret; together with the system-user ownership
-/// (uid/gid 0) and the read-only-until-a-holder-exists policy, this keeps it
-/// unreadable by any ordinary principal until the journal/attestation
-/// principal exists.
-const LOG_ATTESTATION_KEY_MODE: u32 = 0o600;
 
 /// Everything seeded onto the root volume beyond the directory
 /// skeleton. Every image profile seeds both account databases (the
@@ -318,8 +312,18 @@ fn populate_system_subtree(
     let security = fs
         .lookup(system, b"Security")
         .map_err(MkimageError::RootPartition)?;
-    write_security_file(fs, security, USERS_DB_NAME, seed.users_db)?;
-    write_security_file(fs, security, GROUPS_DB_NAME, seed.groups_db)?;
+    // No account has SMB sign-in on until an administrator turns it on.
+    let ntlm = NtlmStore::new()
+        .serialise()
+        .map_err(|_| MkimageError::RootPartition(DriverError::OutOfMemory))?;
+    write_security_file(fs, security, SecurityFile::Ntlm, &ntlm)?;
+    write_security_file(fs, security, SecurityFile::Users, seed.users_db.as_bytes())?;
+    write_security_file(
+        fs,
+        security,
+        SecurityFile::Groups,
+        seed.groups_db.as_bytes(),
+    )?;
     write_library_config(fs, system, seed.library_conf)?;
     let settings = fs
         .lookup(system, b"Settings")
@@ -397,25 +401,24 @@ fn create_security_subdirs(
     Ok(())
 }
 
-/// Create `/System/Security/<name>` and write `text` into it whole; a short
-/// write is a build failure, never a truncated database. The one definition
-/// the users-database and group-registry authoring both go through, so the
-/// two cannot drift in how a security file is laid down.
+/// Create `file` under `/System/Security` with its own record and write `text`
+/// into it whole; a short write is a build failure, never a truncated
+/// database.
 fn write_security_file(
     fs: &mut ARXFS<MemBlock>,
-    security: tairix_abi::driver::filesystem::NodeId,
-    name: &str,
-    text: &str,
+    security: NodeId,
+    file: SecurityFile,
+    text: &[u8],
 ) -> Result<(), MkimageError> {
-    let file = fs
+    let node = fs
         .create(
             security,
-            name.as_bytes(),
+            file.name().as_bytes(),
             NodeKind::RegularFile,
-            &SYSTEM_FILE,
+            &file.record(),
         )
         .map_err(MkimageError::RootPartition)?;
-    fs.write_all(file, 0, text.as_bytes())
+    fs.write_all(node, 0, text)
         .map_err(MkimageError::RootPartition)
 }
 
@@ -461,7 +464,7 @@ fn write_library_config(
 
 /// Create `/System/Security/Keys/<name>`, write the secret `bytes` into it
 /// whole, and lock it down to system-user-owned, owner-read/write-only
-/// ([`LOG_ATTESTATION_KEY_MODE`]). The bytes are stored whole, never a
+/// ([`SYSTEM_SECRET_FILE`]). The bytes are stored whole, never a
 /// truncated key. The restrictive security record is the only thing gating
 /// the secret until the journal/attestation principal exists (no new
 /// capability is minted ahead of that holder).
@@ -479,7 +482,7 @@ fn write_key_file(
             keys,
             name.as_bytes(),
             NodeKind::RegularFile,
-            &Security::new(LOG_ATTESTATION_KEY_MODE, 0, 0),
+            &SYSTEM_SECRET_FILE,
         )
         .map_err(MkimageError::RootPartition)?;
     fs.write_all(file, 0, bytes)
@@ -839,6 +842,7 @@ mod tests {
 
     #[test]
     fn a_seeded_users_database_is_written_and_reads_back() {
+        use tairix_abi::driver::filesystem::FilesystemSecurity;
         let text = TEST_USERS;
         let bytes = build();
         let dev = MemBlock::from_bytes(bytes).expect("whole sectors");
@@ -847,13 +851,36 @@ mod tests {
         let system = fs.lookup(root, b"System").expect("/System exists");
         let security = fs.lookup(system, b"Security").expect("Security exists");
         let users = fs
-            .lookup(security, USERS_DB_NAME.as_bytes())
+            .lookup(security, SecurityFile::Users.name().as_bytes())
             .expect("Users database exists");
         let mut buf = vec![0u8; text.len() + 16];
         let read = fs
             .read_at(users, 0, &mut buf)
             .expect("Users database reads");
         assert_eq!(&buf[..read], text.as_bytes());
+        // Every password record is in it: no principal but its owner, the
+        // system user, may read it.
+        let sec = fs.security(users).expect("security present");
+        assert_eq!((sec.mode & 0o777, sec.uid, sec.gid), (0o600, 0, 0));
+    }
+
+    #[test]
+    fn the_ntlm_store_ships_empty_and_owner_only() {
+        use tairix_abi::driver::filesystem::FilesystemSecurity;
+        let dev = MemBlock::from_bytes(build()).expect("whole sectors");
+        let mut fs = ARXFS::open(dev, Keying::Plaintext).expect("mounts");
+        let root = fs.root();
+        let system = fs.lookup(root, b"System").expect("/System exists");
+        let security = fs.lookup(system, b"Security").expect("Security exists");
+        let ntlm = fs
+            .lookup(security, SecurityFile::Ntlm.name().as_bytes())
+            .expect("the store exists");
+        let mut buf = [0u8; 64];
+        let read = fs.read_at(ntlm, 0, &mut buf).expect("reads");
+        let store = NtlmStore::parse(&buf[..read]).expect("a store the kernel reads");
+        assert!(store.is_empty(), "no account has SMB sign-in on");
+        let sec = fs.security(ntlm).expect("security present");
+        assert_eq!((sec.mode & 0o777, sec.uid, sec.gid), (0o600, 0, 0));
     }
 
     #[test]
@@ -866,7 +893,7 @@ mod tests {
         let system = fs.lookup(root, b"System").expect("/System exists");
         let security = fs.lookup(system, b"Security").expect("Security exists");
         let groups = fs
-            .lookup(security, GROUPS_DB_NAME.as_bytes())
+            .lookup(security, SecurityFile::Groups.name().as_bytes())
             .expect("Groups registry exists");
         let mut buf = vec![0u8; text.len() + 16];
         let read = fs
@@ -987,9 +1014,9 @@ mod tests {
         // The databases are always seeded; the log-attestation key never is
         // on an installer-shaped root — the first-boot installer generates
         // the per-installation key, never the image.
-        fs.lookup(security, USERS_DB_NAME.as_bytes())
+        fs.lookup(security, SecurityFile::Users.name().as_bytes())
             .expect("Users database exists");
-        fs.lookup(security, GROUPS_DB_NAME.as_bytes())
+        fs.lookup(security, SecurityFile::Groups.name().as_bytes())
             .expect("Groups registry exists");
         let keys = fs.lookup(security, b"Keys").expect("Keys exists");
         assert!(fs
@@ -1033,7 +1060,7 @@ mod tests {
         assert!(LogAttestationKey::from_file_bytes(&buf).is_ok());
         // Locked down: system-user-owned, owner-read/write-only.
         let sec = fs.security(key_node).expect("security present");
-        assert_eq!(sec.mode, LOG_ATTESTATION_KEY_MODE);
+        assert_eq!(sec.mode, SYSTEM_SECRET_FILE.mode);
         assert_eq!(sec.uid, 0);
         assert_eq!(sec.gid, 0);
     }
@@ -1059,6 +1086,11 @@ mod tests {
         let root = fs.root();
         let system = fs.lookup(root, b"System").expect("/System exists");
         let security = fs.lookup(system, b"Security").expect("Security exists");
+        assert_eq!(
+            format!("/System/Security/{MACHINE_ID_NAME}"),
+            tairix_abi::sysinfo::MACHINE_ID_PATH,
+            "planted where the system reads it"
+        );
         let node = fs
             .lookup(security, MACHINE_ID_NAME.as_bytes())
             .expect("machine-id exists");

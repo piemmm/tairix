@@ -122,6 +122,7 @@ fn an_interface_address_carries_its_prefix_and_only_a_notable_state() {
         prefix: 24,
         addr: v4([192, 168, 1, 10]),
         state: NetAddrState::Preferred,
+        temporary: false,
     };
     assert_eq!(render_if_addr(&preferred), "192.168.1.10/24");
 
@@ -136,6 +137,7 @@ fn an_interface_address_carries_its_prefix_and_only_a_notable_state() {
         prefix: 64,
         addr: v6([0xfe80, 0, 0, 0, 0, 0, 0, 1]),
         state: NetAddrState::Deprecated,
+        temporary: false,
     };
     assert_eq!(render_if_addr(&deprecated), "fe80::1/64 (deprecated)");
 }

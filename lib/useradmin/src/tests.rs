@@ -1,15 +1,15 @@
 //! Host tests for the shared `users_admin` client.
 
 use super::{
-    account, list_groups, list_users, parse_grants, refusal, render_grants, state_word, submit,
-    AdminChannel,
+    account, list_groups, list_users, parse_grants, refusal, render_grants, sign_in_refusal,
+    sign_in_word, state_word, submit, AdminChannel,
 };
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use tairix_abi::users_admin::{
-    gid_list_into, grant_list_into, AccountStateCode, GroupEntry, ListResponseBuilder, UserEntry,
-    UsersAdminOp, UsersAdminRequest,
+    gid_list_into, grant_list_into, AccountStateCode, GroupEntry, ListResponseBuilder,
+    SmbSignInState, UserEntry, UsersAdminOp, UsersAdminRequest,
 };
 use tairix_abi::{CapabilityId, Errno};
 
@@ -89,6 +89,11 @@ impl AdminChannel for MemChannel {
                         shell: "/System/Commands/elsh.app/Run",
                         grants,
                         state: *state,
+                        smb_sign_in: if *uid == 0 {
+                            SmbSignInState::Ready
+                        } else {
+                            SmbSignInState::Unavailable
+                        },
                     })?;
                 }
             }
@@ -112,6 +117,8 @@ fn a_listing_decodes_every_field_into_owned_rows() {
     assert_eq!(accounts[0].grants, alloc::vec![CapabilityId::USER_ADMIN]);
     assert_eq!(accounts[0].state, AccountStateCode::Active);
     assert_eq!(accounts[1].state, AccountStateCode::Locked);
+    assert_eq!(accounts[0].smb_sign_in, SmbSignInState::Ready);
+    assert_eq!(accounts[1].smb_sign_in, SmbSignInState::Unavailable);
     assert_eq!(accounts[1].home, "/Users/x");
 
     let groups = list_groups(&channel).expect("the listing decodes");
@@ -202,6 +209,23 @@ fn every_refusal_and_state_has_one_wording() {
     assert_eq!(state_word(AccountStateCode::Active), "active");
     assert_eq!(state_word(AccountStateCode::Locked), "locked");
     assert_eq!(state_word(AccountStateCode::NoLogin), "nologin");
+    assert_eq!(sign_in_word(SmbSignInState::Off), "off");
+    assert_eq!(sign_in_word(SmbSignInState::Waiting), "waiting");
+    assert_eq!(sign_in_word(SmbSignInState::Ready), "ready");
+    assert_eq!(sign_in_word(SmbSignInState::Unavailable), "unavailable");
+}
+
+#[test]
+fn only_a_sign_in_change_words_an_unsupported_refusal_as_one_about_smb() {
+    assert_eq!(
+        sign_in_refusal(Errno::NotSupported),
+        "SMB sign-in needs an active account on an encrypted system disk"
+    );
+    assert_eq!(refusal(Errno::NotSupported), "operation failed");
+    assert_eq!(
+        sign_in_refusal(Errno::PermissionDenied),
+        "permission denied"
+    );
 }
 
 #[test]
@@ -218,6 +242,7 @@ fn a_relayed_listing_round_trips_through_one_definition() {
             shell: "/System/Commands/elsh.app/Run".to_string(),
             grants: alloc::vec![CapabilityId::USER_ADMIN],
             state: AccountStateCode::Locked,
+            smb_sign_in: SmbSignInState::Waiting,
         },
         super::Account {
             username: "svc".to_string(),
@@ -229,6 +254,7 @@ fn a_relayed_listing_round_trips_through_one_definition() {
             shell: "none".to_string(),
             grants: Vec::new(),
             state: AccountStateCode::NoLogin,
+            smb_sign_in: SmbSignInState::Unavailable,
         },
     ];
     let groups = alloc::vec![super::Group {
@@ -255,16 +281,31 @@ fn an_unreadable_listing_line_is_skipped_rather_than_hiding_the_rest() {
             shell: "/bin/sh".to_string(),
             grants: Vec::new(),
             state: AccountStateCode::Active,
+            smb_sign_in: SmbSignInState::Off,
         }],
         &[],
     );
-    // A line of the wrong arity, an unknown state, an unreadable gid, and
-    // a word that is not a capability each drop their own record only.
+    // Each bad line differs from a readable one in a single field.
+    let line = |fields: [&str; 11]| fields.join(":");
+    let readable = ["u", "x", "1", "1", "", "", "/a", "/b", "", "a", "o"];
+    let mut bad = alloc::vec![String::from("u:short:1")];
+    for (index, word) in [(2, "x"), (4, "x"), (8, "CAP_NOPE"), (9, "z"), (10, "z")] {
+        let mut fields = readable;
+        fields[index] = word;
+        bad.push(line(fields));
+    }
     let mixed = alloc::format!(
-        "{good}u:short:1\nu:bad:1:1::::::z\nu:gid:1:1:x::::::a\ng:staff:1000\ng:bad:x\n"
+        "{good}{}\n{}\ng:staff:1000\ng:bad:x\n",
+        bad.join("\n"),
+        line(readable)
     );
     let read = listing::parse(mixed.as_bytes()).expect("the listing parses");
-    assert_eq!(read.accounts.len(), 1);
+    assert_eq!(
+        read.accounts.len(),
+        2,
+        "only the good line and the readable one"
+    );
+    assert_eq!(read.accounts[1].username, "x");
     assert_eq!(read.accounts[0].username, "ada");
     assert_eq!(read.groups.len(), 1);
     assert_eq!(read.groups[0].name, "staff");
@@ -289,4 +330,9 @@ fn a_reply_longer_than_the_buffer_is_refused_rather_than_clamped() {
     // both walks refuse instead.
     assert_eq!(list_users(&Overlong), Err(Errno::LengthOutOfRange));
     assert_eq!(list_groups(&Overlong), Err(Errno::LengthOutOfRange));
+}
+
+#[test]
+fn a_request_carrying_a_password_record_is_erased_where_the_optimiser_cannot_drop_it() {
+    assert!(!include_str!("lib.rs").contains(".fill(0)"), "a secret is erased with `tairix_util::secret::wipe`: a plain fill is a dead store a release build may drop");
 }

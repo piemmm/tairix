@@ -404,8 +404,15 @@ fn nothing_on_the_way_to_a_bind_is_renamed_or_removed_while_it_stands() {
     let f = fixture();
     f.svc.view_bind(ANN, &caps(), &bind(NAS)).expect("binds");
     let rename = |from: &str, to: &str| {
-        f.svc
-            .rename(ANN, &caps(), at(from), at(to), RenameFlags::default(), None)
+        f.svc.rename(
+            ANN,
+            &caps(),
+            at(from),
+            at(to),
+            RenameFlags::default(),
+            None,
+            &|_, _| Ok(()),
+        )
     };
     assert_eq!(
         rename("/Users/ann/Home", "/Users/ann/Home2"),
@@ -422,8 +429,14 @@ fn nothing_on_the_way_to_a_bind_is_renamed_or_removed_while_it_stands() {
         "what a bind covers has no name of its own"
     );
     assert_eq!(
-        f.svc
-            .unlink(ANN, &caps(), at(NAS), UnlinkFlags::DIRECTORY, None),
+        f.svc.unlink(
+            ANN,
+            &caps(),
+            at(NAS),
+            UnlinkFlags::DIRECTORY,
+            None,
+            &|_, _| Ok(())
+        ),
         Err(Errno::OutOfRange)
     );
     assert_eq!(f.svc.view_unbind(ANN, &caps(), NAS), Ok(()));
@@ -546,4 +559,41 @@ fn a_bind_stands_within_an_attached_volume_or_another_bind() {
         .expect("a forced one withdraws them first");
     assert!(f.names(NAS).is_empty());
     assert_eq!(f.root_pins(), 0);
+}
+
+/// A network volume's files change at its server, unseen by any open the
+/// kernel counts, so none holds a lease; a local volume's file is judged
+/// under its driver with its own metadata.
+#[test]
+fn a_network_volumes_file_holds_no_lease() {
+    let f = fixture();
+    assert_eq!(f.svc.view_bind(ANN, &caps(), &bind(NAS)), Ok(()));
+    let open = |path: &str| {
+        crate::test_bundle::node_handle(
+            f.svc
+                .open(
+                    ANN,
+                    &caps(),
+                    at(path),
+                    OpenFlags::READ,
+                    crate::fs::CreateMode::NONE,
+                )
+                .expect("opens"),
+        )
+    };
+    let mut judged = None;
+    assert_eq!(
+        f.svc
+            .lease_node(&open("/Users/ann/Home/nas/hello"), &mut |stat| judged =
+                Some(stat.uid)),
+        Err(Errno::NotSupported)
+    );
+    assert_eq!(judged, None, "nothing was judged");
+    assert_eq!(
+        f.svc
+            .lease_node(&open("/Users/ann/Home/full/kept"), &mut |stat| judged =
+                Some(stat.uid)),
+        Ok(())
+    );
+    assert_eq!(judged, Some(ANN), "the file's owner, read under its driver");
 }

@@ -266,6 +266,9 @@ const FOLDER_PROMPT: &str = "Opens the files in the folder shown";
 const SHARE_LABEL: &str = "Share";
 const SUBTREE_PROMPT: &str = "Shares the folder shown, and all it holds";
 const TOP_NOT_SHARED: &str = "Choose a folder to share: the top level is not one";
+const CHOOSE_LABEL: &str = "Choose";
+const PATH_PROMPT: &str = "Chooses the folder shown";
+const TOP_NOT_CHOSEN: &str = "Choose a folder: the top level is not one";
 
 /// How the file a pick chose is opened.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -377,6 +380,16 @@ pub enum PickStep {
         pick: PickId,
         /// The window-channel id of the requesting app's window.
         for_window: u64,
+    },
+    /// The user chose the folder a folder-path pick names; it is closed, and
+    /// its path is the requesting app's to take. Nothing is opened.
+    Path {
+        /// The pick concluded.
+        pick: PickId,
+        /// The window-channel id of the requesting app's window.
+        for_window: u64,
+        /// The folder's absolute path.
+        path: String,
     },
     /// Make the folder at `path`, and answer through
     /// [`SessionPicker::folder_made`] with `pick` and `serial`. The picker
@@ -697,12 +710,14 @@ enum FolderUse {
     Files,
     /// It is handed over whole.
     Whole,
+    /// It is named, and nothing is handed over.
+    Path,
 }
 
 impl FolderUse {
     const fn title(self) -> &'static str {
         match self {
-            Self::Files => FOLDER_TITLE,
+            Self::Files | Self::Path => FOLDER_TITLE,
             Self::Whole => SUBTREE_TITLE,
         }
     }
@@ -711,6 +726,7 @@ impl FolderUse {
         match self {
             Self::Files => FOLDER_PROMPT,
             Self::Whole => SUBTREE_PROMPT,
+            Self::Path => PATH_PROMPT,
         }
     }
 
@@ -718,13 +734,26 @@ impl FolderUse {
         match self {
             Self::Files => OPEN_LABEL,
             Self::Whole => SHARE_LABEL,
+            Self::Path => CHOOSE_LABEL,
         }
     }
 
-    const fn access(self) -> PickAccess {
+    /// How the folder is opened, `None` for one only named.
+    const fn access(self) -> Option<PickAccess> {
         match self {
-            Self::Files => PickAccess::Folder,
-            Self::Whole => PickAccess::Subtree,
+            Self::Files => Some(PickAccess::Folder),
+            Self::Whole => Some(PickAccess::Subtree),
+            Self::Path => None,
+        }
+    }
+
+    /// Why the top level, which is every place the user reaches, is not
+    /// taken, `None` where it is.
+    const fn top_refused(self) -> Option<&'static str> {
+        match self {
+            Self::Files => None,
+            Self::Whole => Some(TOP_NOT_SHARED),
+            Self::Path => Some(TOP_NOT_CHOSEN),
         }
     }
 
@@ -733,6 +762,7 @@ impl FolderUse {
         match self {
             Self::Files => "Not opened",
             Self::Whole => "Not shared",
+            Self::Path => "Not chosen",
         }
     }
 }
@@ -761,6 +791,11 @@ fn bands(purpose: &PickPurpose) -> (Option<SaveBand>, Option<FolderBand>, PickAc
         PickPurpose::Subtree => (
             None,
             Some(FolderBand::new(FolderUse::Whole)),
+            PickAccess::Read,
+        ),
+        PickPurpose::FolderPath => (
+            None,
+            Some(FolderBand::new(FolderUse::Path)),
             PickAccess::Read,
         ),
         PickPurpose::Save { suggested, formats } => (
@@ -1555,7 +1590,8 @@ impl<S: DirectorySource, F: PickSources<S>> SessionPicker<S, F> {
             PickPurpose::Open
             | PickPurpose::Import
             | PickPurpose::Folder
-            | PickPurpose::Subtree => None,
+            | PickPurpose::Subtree
+            | PickPurpose::FolderPath => None,
         }
         .unwrap_or_else(|| self.shared.start.clone());
         let browser = loop {
@@ -3000,8 +3036,9 @@ impl<S: DirectorySource> Pick<S> {
         }
     }
 
-    /// Choose the folder the picker shows, asking the embedder to delegate
-    /// its files or the folder itself.
+    /// Choose the folder the picker shows: the embedder asked to delegate
+    /// its files or the folder itself, or the pick concluded with its path
+    /// where the folder is only named.
     fn choose_folder(
         &mut self,
         cx: &mut Shared,
@@ -3010,22 +3047,28 @@ impl<S: DirectorySource> Pick<S> {
     ) -> Option<PickStep> {
         let purpose = self.folder.as_ref()?.purpose;
         let components = self.browser.folder()?;
-        // The top level is every place the user reaches, not a folder to hand
-        // over.
-        if purpose == FolderUse::Whole && components.is_empty() {
+        if let Some(refusal) = purpose.top_refused().filter(|_| components.is_empty()) {
             if let Some(band) = self.folder.as_mut() {
-                band.message = Some(String::from(TOP_NOT_SHARED));
+                band.message = Some(String::from(refusal));
             }
             redraw_band(self, shell, compositor);
             return None;
         }
         let path = vfs::absolute_path(components).ok()?;
+        let Some(access) = purpose.access() else {
+            self.end(Some(path.clone()));
+            return Some(PickStep::Path {
+                pick: self.id,
+                for_window: self.for_window()?,
+                path,
+            });
+        };
         let name = components
             .last()
             .map_or_else(|| String::from("/"), String::clone);
         self.request_at(
             (name, path, None),
-            (purpose.access(), Typing::default()),
+            (access, Typing::default()),
             cx,
             shell,
             compositor,

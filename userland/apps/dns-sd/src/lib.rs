@@ -344,7 +344,8 @@ pub fn run(
         let waited = discovery.wait(until, &mut |entry| render(entry, &request, &mut lines));
         out.write_all(lines.as_bytes())?;
         match waited {
-            Ok(Waited::Rung) => {}
+            // It follows nothing but its session.
+            Ok(Waited::Rung | Waited::Woken(_)) => {}
             Ok(Waited::TimedOut) => return Ok(0),
             Err(error) => return refused(error, &request, err),
         }
@@ -463,6 +464,8 @@ fn render(entry: &Entry<'_>, request: &Request, lines: &mut String) {
         Entry::Lost { .. } => {
             lines.push_str("Lost   updates were dropped; what is shown may be incomplete\n");
         }
+        // Its requests are queries, which a publication's entries never name.
+        Entry::Publication { .. } | Entry::Released { .. } => {}
     }
 }
 

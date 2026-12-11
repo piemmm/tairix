@@ -9,19 +9,22 @@ use alloc::vec::Vec;
 
 use tairix_abi::users_admin::{
     decode_group_list, decode_user_list, gid_list_into, grant_list_into, AccountStateCode,
-    CreateUser, ModifyUser, UsersAdminRequest,
+    CreateUser, ModifyUser, SmbSignInState, UsersAdminRequest,
 };
 use tairix_abi::{CapabilityId, CapabilityQuery, Errno};
 use tairix_caps::CapabilitySet;
+use tairix_crypto::ntlm::NtHash;
 use tairix_sync::SpinLock;
 use tairix_users::{
-    AccountState, Gid, GroupRecord, GroupsDb, Identity, StoredPassword, Uid, UserRecord, UsersDb,
+    AccountState, Gid, GroupRecord, GroupsDb, Identity, NtlmStore, PasswordRecord, SecurityFile,
+    StoredPassword, Uid, UserRecord, UsersDb,
 };
 
 use crate::fs::LateIdentity;
 use crate::groups::{GroupsDbSource, LateGroupsDb};
+use crate::ntlm::LoadedNtlm;
 use crate::test_sink::TestSink;
-use crate::useradmin::{UserAdminBacking, UserAdminEngine, UsersAdmin};
+use crate::useradmin::{BootAccounts, UserAdminBacking, UserAdminEngine, UsersAdmin};
 use crate::users::{HeldUsersDbSource, LateUsersDb, UsersDbSource};
 
 // Each password's stored record under a `0x22` salt at the minimum accepted
@@ -56,10 +59,13 @@ impl CapabilityQuery for BaselineCaller {
     }
 }
 
+/// One commit's writes, in the order made.
+type Commit = Vec<(SecurityFile, Vec<u8>)>;
+
 /// A recording, fault-injectable [`UserAdminBacking`].
 #[derive(Default)]
 struct RecordingBacking {
-    persisted: SpinLock<Vec<(String, String)>>,
+    persisted: SpinLock<Vec<Commit>>,
     homes: SpinLock<Vec<(String, u32, u32)>>,
     fail_persist: SpinLock<bool>,
 }
@@ -72,16 +78,48 @@ impl RecordingBacking {
     fn set_fail(&self) {
         *self.fail_persist.lock() = true;
     }
+
+    fn clear_fail(&self) {
+        *self.fail_persist.lock() = false;
+    }
+
+    /// The files the last commit wrote, in order.
+    fn last_files(&self) -> Vec<SecurityFile> {
+        self.persisted
+            .lock()
+            .last()
+            .map(|commit| commit.iter().map(|(file, _)| *file).collect())
+            .unwrap_or_default()
+    }
+
+    /// The store the last commit that wrote one wrote.
+    fn last_store(&self) -> NtlmStore {
+        let persisted = self.persisted.lock();
+        let text = persisted
+            .iter()
+            .rev()
+            .find_map(|commit| {
+                commit
+                    .iter()
+                    .find(|(file, _)| *file == SecurityFile::Ntlm)
+                    .map(|(_, text)| text.clone())
+            })
+            .expect("a store was written");
+        NtlmStore::parse(&text).expect("the written store parses")
+    }
 }
 
 impl UserAdminBacking for RecordingBacking {
-    fn persist(&self, users_text: &str, groups_text: &str) -> Result<(), Errno> {
+    fn persist(&self, files: &[(SecurityFile, &[u8])]) -> Result<(), Errno> {
         if *self.fail_persist.lock() {
             return Err(Errno::NoSpace);
         }
-        self.persisted
-            .lock()
-            .push((String::from(users_text), String::from(groups_text)));
+        self.persisted.lock().push(
+            files
+                .iter()
+                .map(|(file, text)| (*file, text.to_vec()))
+                .collect(),
+        );
         Ok(())
     }
 
@@ -118,10 +156,22 @@ struct Fixture {
     sink: &'static TestSink,
 }
 
-/// Build an engine over a two-account, two-group state, with the boot
-/// databases installed into leaked live cells exactly as the boot path
-/// does.
+/// Build an engine over a two-account, two-group state on an encrypted root
+/// with every account's SMB sign-in off.
 fn fixture() -> Fixture {
+    fixture_with(
+        LoadedNtlm {
+            store: NtlmStore::new(),
+            settled: true,
+        },
+        true,
+    )
+}
+
+/// Build an engine over a two-account, two-group state with `ntlm` as the
+/// store the unlock read, on a root `protected` or not, with the boot
+/// databases installed into the live cells exactly as the boot path does.
+fn fixture_with(ntlm: LoadedNtlm, protected: bool) -> Fixture {
     let admin_grants = tairix_users::administrator_ceiling();
     let mut baseline = CapabilitySet::empty();
     for cap in tairix_users::SESSION_BASELINE {
@@ -156,14 +206,19 @@ fn fixture() -> Fixture {
 
     Fixture {
         engine: UserAdminEngine::new(
-            users,
-            groups,
+            BootAccounts {
+                users,
+                groups,
+                ntlm,
+                protected,
+            },
             users_cell,
             identity_cell,
             groups_cell,
             backing,
             sink,
-        ),
+        )
+        .expect("the engine builds"),
         users_cell,
         identity_cell,
         groups_cell,
@@ -623,4 +678,269 @@ fn handle_list(f: &Fixture, request: &UsersAdminRequest<'_>, out: &mut [u8]) -> 
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn sign_in(f: &Fixture, username: &str, on: bool) -> Result<u64, Errno> {
+    handle(f, &UsersAdminRequest::SmbSignIn { username, on })
+}
+
+fn listed_sign_in(f: &Fixture, username: &str) -> SmbSignInState {
+    let mut out = alloc::vec![0u8; 4096];
+    let len = handle_list(f, &UsersAdminRequest::ListUsers, &mut out);
+    decode_user_list(&out[..len])
+        .expect("decodes")
+        .map(|entry| entry.expect("an entry decodes"))
+        .find(|entry| entry.username == username)
+        .expect("listed")
+        .smb_sign_in
+}
+
+fn digest_of(record: &str) -> [u8; 32] {
+    PasswordRecord::decode(record).expect("decodes").digest()
+}
+
+fn utf16le(text: &str) -> Vec<u8> {
+    text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+/// `ada` turned on and her NT hash kept for the password `byron`.
+fn ready_ada() -> Fixture {
+    let f = fixture();
+    assert_eq!(sign_in(&f, "ada", true), Ok(0));
+    let hash = NtHash::of_password("byron");
+    assert_eq!(
+        f.engine.ntlm_capture(1001, &digest_of(BYRON_RECORD), hash),
+        Ok(true)
+    );
+    f
+}
+
+const CHALLENGE: [u8; 8] = [7; 8];
+const BLOB: [u8; 32] = [
+    1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa,
+    0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+/// A client's NTLMv2 sign-in as `name` with `password`.
+fn sign_in_over_smb(f: &Fixture, name: &str, password: &str) -> Result<u32, Errno> {
+    let domain = utf16le("HALL");
+    let mut identity = utf16le(&name.to_ascii_uppercase());
+    identity.extend_from_slice(&domain);
+    let key = NtHash::of_password(password).response_key(&identity);
+    let proof = tairix_crypto::ntlm::ntlm_hmac(&key, &[&CHALLENGE, &BLOB]);
+    let user = utf16le(name);
+    let request = tairix_abi::ntlm::NtlmVerifyRequest {
+        user: &user,
+        domain: &domain,
+        server_challenge: CHALLENGE,
+        proof,
+        blob: &BLOB,
+    };
+    f.engine
+        .ntlm_verify(&request, 0)
+        .map(|verified| verified.uid)
+}
+
+#[test]
+fn smb_sign_in_turns_on_waiting_and_off_erasing_writing_the_store_alone() {
+    let f = fixture();
+    assert_eq!(listed_sign_in(&f, "ada"), SmbSignInState::Off);
+    assert_eq!(sign_in(&f, "ada", true), Ok(0));
+    assert_eq!(f.backing.last_files(), [SecurityFile::Ntlm]);
+    assert_eq!(listed_sign_in(&f, "ada"), SmbSignInState::Waiting);
+    let hash = NtHash::of_password("byron");
+    assert_eq!(
+        f.engine.ntlm_capture(1001, &digest_of(BYRON_RECORD), hash),
+        Ok(true)
+    );
+    assert_eq!(f.sink.event_ids().last(), Some(&4049));
+    assert_eq!(f.backing.last_files(), [SecurityFile::Ntlm]);
+    assert_eq!(listed_sign_in(&f, "ada"), SmbSignInState::Ready);
+
+    // On again leaves the kept hash where it is and writes nothing.
+    let commits = f.backing.persist_count();
+    assert_eq!(sign_in(&f, "ada", true), Ok(0));
+    assert_eq!(f.backing.persist_count(), commits);
+    assert_eq!(listed_sign_in(&f, "ada"), SmbSignInState::Ready);
+
+    assert_eq!(sign_in(&f, "ada", false), Ok(0));
+    assert!(f.backing.last_store().is_empty(), "off erases the hash");
+    assert_eq!(listed_sign_in(&f, "ada"), SmbSignInState::Off);
+    assert_eq!(
+        sign_in_over_smb(&f, "ada", "byron"),
+        Err(Errno::PermissionDenied)
+    );
+}
+
+#[test]
+fn smb_sign_in_needs_an_encrypted_root_and_an_active_account() {
+    let unprotected = fixture_with(
+        LoadedNtlm {
+            store: NtlmStore::new(),
+            settled: true,
+        },
+        false,
+    );
+    assert_eq!(sign_in(&unprotected, "ada", true), Err(Errno::NotSupported));
+    assert_eq!(unprotected.sink.event_ids().last(), Some(&4046));
+    assert_eq!(
+        listed_sign_in(&unprotected, "ada"),
+        SmbSignInState::Unavailable
+    );
+    assert_eq!(unprotected.backing.persist_count(), 0);
+
+    let f = fixture();
+    let lock = |locked| UsersAdminRequest::SetAccountState {
+        username: "ada",
+        locked,
+    };
+    assert_eq!(handle(&f, &lock(true)), Ok(0));
+    assert_eq!(listed_sign_in(&f, "ada"), SmbSignInState::Unavailable);
+    assert_eq!(sign_in(&f, "ada", true), Err(Errno::NotSupported));
+    assert_eq!(handle(&f, &lock(false)), Ok(0));
+    assert_eq!(sign_in(&f, "ada", true), Ok(0));
+    assert_eq!(sign_in(&f, "nobody", true), Err(Errno::NotFound));
+}
+
+#[test]
+fn a_password_set_lock_or_deletion_narrows_the_store_before_the_accounts() {
+    let narrowing: [UsersAdminRequest<'_>; 3] = [
+        UsersAdminRequest::SetPassword {
+            username: "ada",
+            password_record: NEW_SECRET_RECORD,
+        },
+        UsersAdminRequest::SetAccountState {
+            username: "ada",
+            locked: true,
+        },
+        UsersAdminRequest::DeleteUser { username: "ada" },
+    ];
+    for (index, request) in narrowing.iter().enumerate() {
+        let f = ready_ada();
+        assert_eq!(sign_in_over_smb(&f, "ada", "byron"), Ok(1001));
+        assert_eq!(handle(&f, request), Ok(0));
+        assert_eq!(
+            f.backing.last_files(),
+            [
+                SecurityFile::Ntlm,
+                SecurityFile::Users,
+                SecurityFile::Groups
+            ],
+            "{request:?}"
+        );
+        let store = f.backing.last_store();
+        let left = store.standing(Uid(1001)).is_some();
+        assert_eq!(
+            left,
+            index < 2,
+            "a deletion erases, the rest wait: {request:?}"
+        );
+        assert!(!matches!(
+            store.standing(Uid(1001)),
+            Some(tairix_users::NtlmStanding::Ready(_))
+        ));
+        assert_eq!(
+            sign_in_over_smb(&f, "ada", "byron"),
+            Err(Errno::PermissionDenied),
+            "the old password no longer signs in: {request:?}"
+        );
+    }
+}
+
+#[test]
+fn a_capture_is_kept_only_for_an_active_waiting_account_and_its_current_record() {
+    let f = fixture();
+    let hash = || NtHash::of_password("byron");
+    // Off: nothing to wait for, so not even the operation lock is taken.
+    assert_eq!(
+        f.engine
+            .ntlm_capture(1001, &digest_of(BYRON_RECORD), hash()),
+        Ok(false)
+    );
+    assert_eq!(sign_in(&f, "ada", true), Ok(0));
+    let commits = f.backing.persist_count();
+    // A record read before the password changed is not the one held now.
+    assert_eq!(
+        f.engine
+            .ntlm_capture(1001, &digest_of(NEW_SECRET_RECORD), hash()),
+        Ok(false)
+    );
+    assert_eq!(f.engine.ntlm_capture(4242, &[0; 32], hash()), Ok(false));
+    assert_eq!(f.backing.persist_count(), commits, "nothing written");
+    assert_eq!(listed_sign_in(&f, "ada"), SmbSignInState::Waiting);
+    assert_eq!(
+        f.engine
+            .ntlm_capture(1001, &digest_of(BYRON_RECORD), hash()),
+        Ok(true)
+    );
+    assert_eq!(sign_in_over_smb(&f, "ada", "byron"), Ok(1001));
+    assert_eq!(
+        sign_in_over_smb(&f, "ADA", "byron"),
+        Ok(1001),
+        "names match as typed"
+    );
+    assert_eq!(
+        sign_in_over_smb(&f, "ada", "lovelace"),
+        Err(Errno::PermissionDenied)
+    );
+}
+
+#[test]
+fn a_store_refused_at_unlock_is_settled_and_a_failed_write_is_written_again() {
+    let f = fixture_with(LoadedNtlm::unread(), true);
+    assert_eq!(f.engine.settle(), Ok(()));
+    assert_eq!(f.backing.last_files(), [SecurityFile::Ntlm]);
+    assert!(f.backing.last_store().is_empty());
+    assert_eq!(f.engine.settle(), Ok(()));
+    assert_eq!(
+        f.backing.persist_count(),
+        1,
+        "a settled store is not rewritten"
+    );
+
+    assert_eq!(sign_in(&f, "ada", true), Ok(0));
+    f.backing.set_fail();
+    assert_eq!(sign_in(&f, "ada", false), Err(Errno::NoSpace));
+    f.backing.clear_fail();
+    // Whether the failed write landed is unknown, so the next commit writes
+    // the store it holds again, first.
+    assert_eq!(
+        handle(
+            &f,
+            &UsersAdminRequest::CreateGroup {
+                name: "audio",
+                gid: 2000,
+            },
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        f.backing.last_files(),
+        [
+            SecurityFile::Ntlm,
+            SecurityFile::Users,
+            SecurityFile::Groups
+        ]
+    );
+    assert!(f.backing.last_store().standing(Uid(1001)).is_some());
+}
+
+#[test]
+fn an_accounts_only_commit_leaves_a_settled_store_unwritten() {
+    let f = ready_ada();
+    assert_eq!(
+        handle(
+            &f,
+            &UsersAdminRequest::CreateGroup {
+                name: "audio",
+                gid: 2000,
+            },
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        f.backing.last_files(),
+        [SecurityFile::Users, SecurityFile::Groups]
+    );
+    assert_eq!(sign_in_over_smb(&f, "ada", "byron"), Ok(1001));
 }

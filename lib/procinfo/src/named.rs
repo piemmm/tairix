@@ -24,6 +24,7 @@ use core::fmt;
 
 use tairix_abi::netshare_ipc::{ShareSource, SHARE_SOURCE_PREFIX};
 use tairix_abi::sysinfo::{MountRecord, ViewBindingRecord, VOLUME_ID_LEN};
+use tairix_abi::volume::Spelling;
 use tairix_abi::{Errno, STORAGE_CATALOG};
 use tairix_path::{Root, Step};
 
@@ -152,28 +153,11 @@ pub fn named_volume<'n, C: Caller + ?Sized>(
     from_source(name, Spelling::Exact)
 }
 
-/// How a name is compared with the sources a listing shows: a file's name
-/// exactly, a share's as SMB compares names, without regard to ASCII case.
-#[derive(Copy, Clone)]
-enum Spelling {
-    Exact,
-    Caseless,
-}
-
-impl Spelling {
-    /// Whether `name` spells `source`.
-    fn same(self, name: &[u8], source: &[u8]) -> bool {
-        match self {
-            Self::Exact => name == source,
-            Self::Caseless => name.eq_ignore_ascii_case(source),
-        }
-    }
-
-    /// Whether `name` begins with `start`.
-    fn begins(self, name: &[u8], start: &[u8]) -> bool {
-        name.get(..start.len())
-            .is_some_and(|head| self.same(head, start))
-    }
+/// Whether `name` begins with `start`, spelled as `spelling` compares names: a
+/// file's name exactly, a share's as SMB compares names.
+fn begins(spelling: Spelling, name: &[u8], start: &[u8]) -> bool {
+    name.get(..start.len())
+        .is_some_and(|head| spelling.same(head, start))
 }
 
 /// The identity `name` spells as a volume's durable root, `id::<volume-id>`
@@ -221,7 +205,7 @@ fn by_source<'v>(
     for volume in volumes {
         let source = volume.source_bytes();
         if volume.source_cut() {
-            cut |= spelling.begins(name.as_bytes(), source);
+            cut |= begins(spelling, name.as_bytes(), source);
             continue;
         }
         if !spelling.same(name.as_bytes(), source) {

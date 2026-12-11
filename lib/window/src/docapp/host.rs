@@ -519,6 +519,14 @@ struct OwnedPane {
     chrome: Chrome,
 }
 
+/// Which window a pointer event is routed to: document window or application
+/// window `index`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Pointed {
+    Document(usize),
+    App(usize),
+}
+
 /// Which of a document window's views an input is fed to: the window's own,
 /// or its dialog's.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2572,7 +2580,9 @@ impl<A: DocumentApp> Host<A> {
             WindowEvent::ItemsOfferEnded { window_id, .. } => self.offers.ended(*window_id),
             // A document app asks for no folder, so a folder answer ends its
             // pick as a cancellation does.
-            WindowEvent::PickCancelled { .. } | WindowEvent::FolderPicked { .. } => {
+            WindowEvent::PickCancelled { .. }
+            | WindowEvent::FolderPicked { .. }
+            | WindowEvent::PathPicked { .. } => {
                 let _ = window.file.end_pick();
             }
             WindowEvent::SubtreePicked { handle, .. } => {
@@ -2594,7 +2604,7 @@ impl<A: DocumentApp> Host<A> {
             WindowEvent::Pointer { .. }
             | WindowEvent::Scrolled { .. }
             | WindowEvent::Pinch { .. } => {
-                self.pointed(index, event);
+                self.pointed(Pointed::Document(index), event);
             }
             WindowEvent::Minimized { .. }
             | WindowEvent::Shown { .. }
@@ -2626,9 +2636,9 @@ impl<A: DocumentApp> Host<A> {
         }
     }
 
-    /// Route a pointer's press or motion, a scroll or a pinch to window
-    /// `index`.
-    fn pointed(&mut self, index: usize, event: &WindowEvent) {
+    /// Route a pointer's press or motion, a scroll or a pinch to `target`; a
+    /// no-op for any other event.
+    fn pointed(&mut self, target: Pointed, event: &WindowEvent) {
         match *event {
             WindowEvent::Pointer {
                 x,
@@ -2640,7 +2650,7 @@ impl<A: DocumentApp> Host<A> {
             } => {
                 let at = pointer_point(x, y);
                 let events = pointer_input_events(action, at);
-                self.point((index, None), at, modifiers, events, at_ns);
+                self.point_to(target, at, modifiers, events, at_ns);
             }
             // A scrolled strip puts another tool under the pointer, which is
             // why a turn is owed a hover check as a move is.
@@ -2654,7 +2664,7 @@ impl<A: DocumentApp> Host<A> {
             } => {
                 let at = pointer_point(x, y);
                 let events = scroll_input_events(at, dx, dy);
-                self.point((index, None), at, modifiers, events, tairix_rt::clock_get());
+                self.point_to(target, at, modifiers, events, tairix_rt::clock_get());
             }
             WindowEvent::Pinch {
                 x,
@@ -2666,9 +2676,24 @@ impl<A: DocumentApp> Host<A> {
             } => {
                 let at = pointer_point(x, y);
                 let pinch = pinch_input_events(at, phase, scale);
-                self.point((index, None), at, modifiers, pinch, tairix_rt::clock_get());
+                self.point_to(target, at, modifiers, pinch, tairix_rt::clock_get());
             }
             _ => {}
+        }
+    }
+
+    /// Feed `inputs`, landing at `at` with `modifiers` held, to `target`.
+    fn point_to(
+        &mut self,
+        target: Pointed,
+        at: Point,
+        modifiers: AbiModifiers,
+        inputs: impl Iterator<Item = InputEvent>,
+        at_ns: u64,
+    ) {
+        match target {
+            Pointed::Document(index) => self.point((index, None), at, modifiers, inputs, at_ns),
+            Pointed::App(index) => self.point_app(index, at, modifiers, inputs, at_ns),
         }
     }
 
@@ -2705,44 +2730,12 @@ impl<A: DocumentApp> Host<A> {
                 let key = core::iter::once(key_input_event(*key));
                 self.feed_app(index, key, tairix_rt::clock_get());
             }
-            WindowEvent::Pointer {
-                x,
-                y,
-                action,
-                modifiers,
-                at_ns,
-                ..
-            } => {
-                let at = pointer_point(*x, *y);
-                let inputs = pointer_input_events(*action, at);
-                self.point_app(index, at, *modifiers, inputs, *at_ns);
-            }
-            WindowEvent::Scrolled {
-                x,
-                y,
-                dx,
-                dy,
-                modifiers,
-                ..
-            } => {
-                let at = pointer_point(*x, *y);
-                let inputs = scroll_input_events(at, *dx, *dy);
-                self.point_app(index, at, *modifiers, inputs, tairix_rt::clock_get());
-            }
-            WindowEvent::Pinch {
-                x,
-                y,
-                phase,
-                scale,
-                modifiers,
-                ..
-            } => {
-                let at = pointer_point(*x, *y);
-                let pinch = pinch_input_events(at, *phase, *scale);
-                self.point_app(index, at, *modifiers, pinch, tairix_rt::clock_get());
-            }
+            WindowEvent::Pointer { .. }
+            | WindowEvent::Scrolled { .. }
+            | WindowEvent::Pinch { .. } => self.pointed(Pointed::App(index), event),
             WindowEvent::PickCancelled { .. }
             | WindowEvent::FolderPicked { .. }
+            | WindowEvent::PathPicked { .. }
             | WindowEvent::MenuClosed { .. }
             | WindowEvent::MenuChosen { .. }
             | WindowEvent::Minimized { .. }
@@ -2917,6 +2910,7 @@ impl<A: DocumentApp> Host<A> {
             | WindowEvent::FramePresented { .. }
             | WindowEvent::PickCancelled { .. }
             | WindowEvent::FolderPicked { .. }
+            | WindowEvent::PathPicked { .. }
             | WindowEvent::MenuClosed { .. }
             | WindowEvent::MenuChosen { .. }
             | WindowEvent::AppBarDefault

@@ -20,13 +20,14 @@ and keeps LLMNR and NetBIOS permanently out (§1 below).
 | Z2 | `lib/net::dnssd` DNS-SD vocabulary: the instance/type/domain triple, TXT key-value grammar, service-type grammar | done |
 | Z3 | `discoveryd` split process: a capability-empty sandboxed decoder, a front owning the sockets and every authority, the `lib/sandbox` supervised session | done |
 | Z4 | Browse + resolve, scoped by grant; `.local` routing in `lib/resolver`; `lib/discovery` client | done |
-| Z5 | Publication: the three-gate authority check (attested / granted / owned), manifest `publishes` section, grant store | planned |
-| Z6 | Per-interface `discovery.mode` posture, per-network identity, service-manager advertise/goodbye lifecycle | planned |
+| Z5 | Publication: the three-gate authority check (attested / granted / owned), manifest `publishes` section, grant store, the stack's endpoint watch, the per-link announcement of host record and instances | done |
+| Z6 | Per-interface `discovery.mode` posture, the advertised-address rule, conflict containment, goodbye-on-stop | done |
 | Z7 | Attested records over TOFU host keys — **decision pending**, may be dropped | planned |
 | Z8 | The catalogue query surface: storage-class filter over `_smb._tcp` instances, WS-Discovery computers (Z10) and hosts the user names, per-source fairness, the endpoint a choice carries | done |
 | Z9 | The `files.app` Network view over the existing renderer, opened by a *Network* menu row above *Trash*; its names drawn through the §6.6 display-safety policy | done |
 | Z10 | WS-Discovery: the `lib/net::wsd` engine (SOAP-over-UDP Probe/ProbeMatches/Hello/Bye/Resolve, the WS-Transfer `pub:Computer` reading), the 3702 sockets and metadata fetch in the `discoveryd` front, the decode in its sandboxed worker, the discovery-v1 computers query | done |
 | Z11 | The discovered-share mount into `Storage:` with §6.3's forced flags, and the QEMU vertical that mounts a discovered share | blocked: its vertical awaits the host SMB server of `plans/SMB.md` SMB12 |
+| Z12 | Discovery-driven on-demand activation: a service started over the SVC-4 path when a peer asks for a type it publishes | planned |
 
 ## 0. Scope and decisions (binding)
 
@@ -128,15 +129,22 @@ for another.
      auto-granted at install.
    - A non-reserved type may be auto-granted at install from the manifest
      request, because publishing `_myapp._tcp` claims no established role.
-   - The reserved set is **data**, carried beside the content-type registry
-     (`plans/ICONS.md` precedent), never a `match` arm in code.
+   - The reserved set is **data** — `RESERVED_SERVICE_TYPES` in
+     `lib/abi::discovery_policy`, the one table every grant writer reads —
+     never a `match` arm in code. The image builder grants a composed
+     bundle's unreserved `publishes` types, and a reserved one only where its
+     `ADMINISTRATOR_PUBLISH_GRANTS` table names the bundle (`smbd`'s
+     `_smb._tcp`).
 3. **Owned — is that endpoint actually theirs?** `netstack` confirms the
-   calling `ProcId` holds a listening socket on port *P* bound reachably on
-   *I*. This is the gate that stops one process advertising another's
-   endpoint. It is **not** an authority gate: ports ≥ 1024 need no capability,
-   so owning a port says "a peer connecting here reaches you", nothing more.
-   Ownership is re-checked on the interface-change edge, and the advert is
-   withdrawn the instant the socket closes.
+   calling `ProcId` holds the socket port *P* reaches — a listener for a TCP
+   type, an unconnected bound socket for a UDP one — and hands `discoveryd` a
+   *watch* on it (`SocketRequest::Watch`, served to the discovery account
+   alone). A link carries the advert only while the socket is reached from it:
+   bound to no address, or to one the link holds. This is the gate that stops
+   one process advertising another's endpoint. It is **not** an authority
+   gate: ports ≥ 1024 need no capability, so owning a port says "a peer
+   connecting here reaches you", nothing more. The watch's one release event
+   withdraws the advert the instant the socket closes or its owner exits.
 
 Every grant, refusal, publish, and withdrawal is a §19.4 hash-chained audit
 event with a stable id. Refusals state their reason to the caller (§2.24)
@@ -345,26 +353,36 @@ Network view.
 
 ## 7. Posture and privacy
 
-- **Per-interface `discovery.mode`** — a new `lib/netconfig` `IfaceKey`:
-  `off` / `browse` / `publish`. **An unclassified network defaults to
-  `browse`**: consume the segment, announce nothing. Fail-closed (§5.4)
-  applied to a protocol whose default posture the field got backwards.
-- **Per-network host identity.** The published label is derived with
-  `lib/hash`'s keyed SipHash from (per-install secret, interface, network
-  selector), so one LAN sees a stable name while two LANs cannot correlate
-  one host. The real hostname is published only where the user set `publish`.
-  - **This is privacy hygiene, not a security boundary, and the plan says so.**
-    The network selector (gateway MAC / SSID / DHCP server id) is
-    attacker-controlled in both directions: forgeable to force correlation,
-    changeable to force churn.
-  - **An advert MUST carry the RFC 8981 temporary address, never the stable
-    one** (N10, already shipped). A randomised hostname published over a
-    stable `AAAA` is theatre, and shipping it would be worse than shipping
-    nothing, because it looks like a defence.
-- **Conflict resolution is bounded.** RFC 6762 §9 renaming is weaponisable: a
-  peer that keeps claiming our name walks us to `host-47.local`. After a
-  bounded rename budget the interface fails closed to *not published*, raising
-  a §NOTICE and an audit event, rather than silently degrading.
+- **Per-interface `discovery.mode`** — a `lib/netconfig` key, `off` /
+  `browse` / `publish`, written through the settings service and planned into
+  the stack's interface configuration. `off` leaves the discovery groups and
+  lets no discovery datagram out of the link; `browse` (the default for an
+  unclassified network — fail closed) asks the segment and answers nothing
+  about this computer; `publish` also announces this computer and the
+  publications reached there. The stack reports each interface's posture in
+  its interface state, and `discoveryd` follows it on the `Network` notice.
+- **No derived per-network label.** A computer is announced only where an
+  administrator set `publish`, and there under its own host label; under
+  `browse` or `off` it announces nothing at all, so there is no name for a
+  network to correlate. A keyed per-network label would buy nothing on a
+  network the administrator chose to announce on — peers there are meant to
+  find this computer by name — and its network selector (gateway MAC, SSID,
+  DHCP server id) is attacker-controlled either way.
+- **An announcement carries only an address that is no lasting identifier**:
+  an IPv4 address, or an RFC 8981 temporary IPv6 address, each preferred now.
+  A stable IPv6 address is never announced. A link holding no such address
+  announces no host record, and so no instance.
+- **Conflict is contained.** RFC 6762 §9 renaming is weaponisable: a peer
+  that keeps claiming our names walks us to `host-47.local`. After the
+  engine's bounded rename budget the name is given up: the host record and
+  every instance with it on that link, or the one instance. Each is an audit
+  event, and each publisher is told its publication stands `Conflicted`
+  there. A name given up is claimed afresh only under a new claim — an
+  address set or host name that moved, or the posture leaving `publish` and
+  returning.
+- **Goodbye on stop.** A publication withdrawn, a socket released, and the
+  service stopping (`retire`: every goodbye sent, bounded at two seconds)
+  each send RFC 6762 §10.1 goodbyes rather than letting records decay.
 
 ## 8. Resource bounds (§24.4 — fixed, not capacities)
 
@@ -420,12 +438,13 @@ membership alone, so joining `224.0.0.251` / `ff02::fb` admits the traffic
 
 ## 11. Capabilities
 
-Z1–Z3 and Z5 add **no** capability: publication authority is the §3 gate
-composition, which is stronger than a capability would be and adds no
+Z1–Z3, Z5 and Z6 add **no** capability: publication authority is the §3
+gate composition, which is stronger than a capability would be and adds no
 vocabulary (§5.2 minimalism). Z4 adds exactly one,
 `CAP_NET_DISCOVER_ALL`, with its holder and enforcement point in the same
-increment. Posture changes (§7) are `CAP_NET_ADMIN`, which already covers
-interface reconfiguration.
+increment. Posture (§7) is a `network.conf` key, written through the settings
+service under `CAP_SETTINGS_WRITE` and applied through the stack's interface
+configuration under `CAP_NET_ADMIN`.
 
 ## 12. Stages
 
@@ -784,22 +803,65 @@ What it now guarantees:
 
 ### Z5 — publication and the three gates
 
-`AppInfo` `publishes` section (the `mime_count` declarations precedent); the
-grant store and the reserved-type data set; the netstack ownership query; the
-audit events. The increment this plan exists for.
+A client publishes through `discovery-v1`'s `Publish` request and learns
+where each instance stands, interface by interface, as `Publication` entries
+(`Live` under the label it holds and the host label peers reach it at,
+`Lapsed`, `Conflicted`) and `Released` when its socket goes. The front admits
+a publication only through the §3 gates — the attested `AppIdentity`, the
+grant store's `publish` lines, the stack's watch, refused as the caller's
+only where the stack answers `NotFound` — and holds each to fixed bounds:
+sixteen publications in all, four an account, and a burst of four then one a
+second per account (`PUBLISH_ACCOUNT_BURST`/`_RATE` in `lib/abi`, which a
+publisher retries by). The bound on the total is derived so one link's engine
+always has room for the host record and every publication twice over while a
+withdrawn generation's goodbyes go. Every publication one owner holds on one
+socket shares its one watch. A publication goes onto a link only where its
+owner serves the port in every family the link's host record carries, since
+the stack keeps each family's ports apart.
 
-The gates bind only what reaches the wire through `discoveryd`, which is why
-Z4 reserves UDP 5353 to the service account: no other principal can speak
-multicast DNS around them.
+Ending a publication cannot fail: an ended one is kept, answering nothing,
+until the decoder has been told to withdraw it from every link it stood on,
+so no withdrawal is lost to a full pipe or a refused allocation.
+
+The decoder (`announce.rs`) holds, per link, a unique host record
+(`A`/`AAAA` with its `NSEC`) and each instance as a unique `SRV`/`TXT`
+naming the host record's claimed name. The type's `PTR` to an instance is
+announced only once the engine has claimed the instance name, so this host
+never points peers at a name another responder owns, and each type is listed
+once under `_services._dns-sd._udp.local` while any instance of it stands.
+A renamed host record retargets every `SRV`; a renamed instance moves its
+`PTR`. Each `Host` and `Publish` frame carries a claim the front never
+reuses and every report names the claim it follows from, so a report that
+crossed a later frame is stale rather than a lie: the newer claim stands. The
+decoder says the name each host record stands under after every `Host` that
+leaves one and on every rename (`HostNamed`), and the front passes it to every
+live publication there once it is the asked label or one the engine's renaming
+leads to. A host record given up takes every publication asked for under it,
+or an earlier claim; one asked for after the decoder gave the record up, and
+before the front heard, is made nowhere. The front holds the decoder to its
+word: a report on a publication or claim never made, a claim later than any
+the front made there, a name already given up, a host name outside the rename
+chain, or a lapse (only the front decides one) condemns it.
 
 ### Z6 — posture, privacy, lifecycle
 
-`discovery.mode` in `lib/netconfig`, with the group memberships joined and
-left per interface as its posture allows (a socket's join covers every
-interface today); per-network identity bound to the RFC
-8981 temporary address; service-manager advertise-on-ready and
-**goodbye-on-stop** (deterministic withdrawal, not TTL decay); discovery-driven
-on-demand activation over the existing SVC-4 path.
+`discovery.mode` per §7: the netconfig key, the Settings network pane, the
+stack's per-interface group membership and send gate, and `discoveryd`
+following each interface's posture and addresses. An interface set `off`, or
+one not yet read, is down for discovery in the front: no engine runs for it,
+so it sends nothing, not even a goodbye, exactly as the stack enforces. A
+reading of the interfaces that fails announces nothing anywhere until one
+succeeds, retried after a wait doubling from a second to 32. The host label is
+the system identity's, the machine configuration's `os.hostname`. `smbd` is
+the first publisher (`plans/SHARING.md` SH11). Retiring on the service
+manager's stop sends every goodbye before the process exits.
+
+### Z12 — on-demand activation
+
+A service enrolled to start on demand is started over the SVC-4 activation
+path when a peer queries for a type its manifest publishes, so a rarely used
+service costs nothing until asked for. Not needed by any publisher today:
+`smbd` publishes while it runs.
 
 ### Z7 — attested records — decision pending
 

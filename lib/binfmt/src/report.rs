@@ -11,13 +11,15 @@
 use alloc::string::{String, ToString};
 use core::fmt::{self, Write as _};
 
+use tairix_abi::discovery_ipc::ServiceTypeField;
+use tairix_abi::Errno;
 use tairix_abi::{
-    browse_type_at, decode_bind_keys, decode_capability_ids, mime_type_at, AppInfoHeader,
-    CapabilityId, DriverBindKey, DriverError, DriverImage, DriverKind, DriverManifest, HwMatchKey,
-    HwMatchKind, LoadHeader, ManifestHeader, NeededLibrary, ProgramKind, PublisherBinding,
-    RxeError, RxePermission, Segment, APPINFO_MAX_CAPABILITIES, BROWSE_ENTRY_LEN,
+    browse_type_at, decode_bind_keys, decode_capability_ids, mime_type_at, publish_type_at,
+    AppInfoHeader, CapabilityId, DriverBindKey, DriverError, DriverImage, DriverKind,
+    DriverManifest, HwMatchKey, HwMatchKind, LoadHeader, ManifestHeader, NeededLibrary,
+    ProgramKind, PublisherBinding, RxeError, RxePermission, Segment, APPINFO_MAX_CAPABILITIES,
     DRIVER_MANIFEST_MAX_BIND_KEYS, DRIVER_MANIFEST_MAX_CAPABILITIES, LOAD_FLAG_PIE, LOAD_MAGIC,
-    MANIFEST_MAX_CAPABILITIES, MIME_ENTRY_LEN,
+    MANIFEST_MAX_CAPABILITIES, MIME_ENTRY_LEN, SERVICE_TYPE_ENTRY_LEN,
 };
 use tairix_util::report::{clean, digest, Builder, Report};
 
@@ -311,25 +313,49 @@ fn appinfo(bytes: &[u8], out: &mut Builder) {
     }
     let browses = usize::from(header.browse_count);
     let at = at + mimes * MIME_ENTRY_LEN;
-    if browses > 0 {
-        out.record(
-            at,
-            "browses",
-            browses * BROWSE_ENTRY_LEN,
-            format_args!("{}", counted(browses, "service type", "service types")),
-        );
-        for index in 0..browses {
-            match browse_type_at(body, caps, mimes, index) {
-                Ok(service) => out.fact(
-                    0,
-                    format_args!("_{}.{}", clean(service.name), service.transport.label()),
-                ),
-                Err(error) => {
-                    return out.stop(at + index * BROWSE_ENTRY_LEN, &error.to_string());
-                }
-            };
-        }
+    if !service_types(out, at, "browses", browses, &|index| {
+        browse_type_at(body, &header, index)
+    }) {
+        return;
     }
+    let publishes = usize::from(header.publish_count);
+    let at = at + browses * SERVICE_TYPE_ENTRY_LEN;
+    service_types(out, at, "publishes", publishes, &|index| {
+        publish_type_at(body, &header, index)
+    });
+}
+
+/// Report one service-type table of `count` entries starting at `at`, each
+/// read by `entry`; `false` once an entry fails to decode.
+fn service_types<'a>(
+    out: &mut Builder,
+    at: usize,
+    what: &str,
+    count: usize,
+    entry: &dyn Fn(usize) -> Result<ServiceTypeField<'a>, Errno>,
+) -> bool {
+    if count == 0 {
+        return true;
+    }
+    out.record(
+        at,
+        what,
+        count * SERVICE_TYPE_ENTRY_LEN,
+        format_args!("{}", counted(count, "service type", "service types")),
+    );
+    for index in 0..count {
+        match entry(index) {
+            Ok(service) => out.fact(
+                0,
+                format_args!("_{}.{}", clean(service.name), service.transport.label()),
+            ),
+            Err(error) => {
+                out.stop(at + index * SERVICE_TYPE_ENTRY_LEN, &error.to_string());
+                return false;
+            }
+        };
+    }
+    true
 }
 
 /// What a bundle's `AppInfo` says the bundle is.

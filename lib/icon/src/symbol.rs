@@ -357,6 +357,9 @@ pub(crate) fn marks(kind: IconKind) -> Option<&'static [Mark]> {
         IconKind::TcpIp => EXCHANGE,
         IconKind::SoundDevices => FADERS,
         IconKind::SoundEffects => NOTES,
+        IconKind::SharingServices => TOGGLES,
+        IconKind::FileSharing => FOLDER_SHARED,
+        IconKind::NetworkShares => NETWORK_DRIVE,
         IconKind::Theme => PALETTE,
         IconKind::FileManager => FOLDER,
         IconKind::Computer => COMPUTER,
@@ -856,6 +859,40 @@ const NOTES: &[Mark] = &[fill(&[
     circle(15.8, 15.6, 2.4),
     Outline::Path("M7.6 17.6V6L19.4 3.4V15.6H17.8V6.4L9.2 8.3V17.6Z"),
 ])];
+
+/// Two switches, the upper on and the lower off.
+const TOGGLES: &[Mark] = &[
+    stroke(
+        &[
+            Outline::Path("M7 4.4H17A3.6 3.6 0 0 1 17 11.6H7A3.6 3.6 0 0 1 7 4.4Z"),
+            Outline::Path("M7 12.4H17A3.6 3.6 0 0 1 17 19.6H7A3.6 3.6 0 0 1 7 12.4Z"),
+        ],
+        1.6,
+    ),
+    fill(&[circle(16.6, 8.0, 2.2), circle(7.4, 16.0, 2.2)]),
+];
+
+/// A folder with an arrow leaving it cut through its front.
+const FOLDER_SHARED: &[Mark] = &[cut(&[
+    Outline::Path(
+        "M3 6.4A2 2 0 0 1 5 4.4H9.3A1.6 1.6 0 0 1 10.5 4.9L12.1 6.6H19A2 2 0 0 1 21 8.6V17.6\
+         A2 2 0 0 1 19 19.6H5A2 2 0 0 1 3 17.6Z",
+    ),
+    Outline::Path("M11 17V12.6H8.8L12 9.2L15.2 12.6H13V17Z"),
+])];
+
+/// A drive, its light cut out, hung from a network line.
+const NETWORK_DRIVE: &[Mark] = &[
+    cut(&[
+        Outline::Path(
+            "M4.6 3.6H19.4A1.6 1.6 0 0 1 21 5.2V11A1.6 1.6 0 0 1 19.4 12.6H4.6\
+             A1.6 1.6 0 0 1 3 11V5.2A1.6 1.6 0 0 1 4.6 3.6Z",
+        ),
+        circle(17.2, 8.1, 1.2),
+    ]),
+    stroke(&[Outline::Path("M12 12.6V17.4M3.6 17.4H20.4")], 1.8),
+    fill(&[circle(12.0, 17.4, 2.2)]),
+];
 
 /// A folder, its tab raised and the edge of its front flap cut across it.
 const FOLDER: &[Mark] = &[cut(&[

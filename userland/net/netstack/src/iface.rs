@@ -10,24 +10,25 @@
 //! pure engine; this module only owns, names, and feeds it.
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use tairix_abi::driver::net::{DeviceFacts, LinkState, MacAddress, McastFilter, NetOffloads};
 use tairix_abi::driver::net_channel::RxFilterPolicy;
-use tairix_abi::driver::net_ring::{FrameOffload, FrameRings};
+use tairix_abi::driver::net_ring::{FrameOffload, FrameRings, RingGeometry};
 use tairix_abi::net_ipc::{
-    address_parts, validate_if_name, NetAddrFamily, NetAddrState, NetBondConfigMsg,
-    NetBondMemberRecord, NetBondMode, NetCounters, NetIfAddr, NetIfKind, NetInterfaceConfigMsg,
-    NetInterfaceCountersRecord, NetInterfaceFactsRecord, NetInterfaceRatesRecord,
-    NetInterfaceStateRecord, NetIpv4Config, NetIpv6Config, NetNeighborRecord, NetNeighborState,
-    NetRouteOrigin, NetRouteRecord, NetServerAddr, NetworkSettings, IF_NAME_LEN,
-    MAX_RESOLVER_SERVERS, NET_IF_MAX_ADDRS,
+    address_parts, is_unicast, validate_if_name, DiscoveryPosture, NetAddrFamily, NetAddrState,
+    NetBondConfigMsg, NetBondMemberRecord, NetBondMode, NetCounters, NetIfAddr, NetIfKind,
+    NetInterfaceConfigMsg, NetInterfaceCountersRecord, NetInterfaceFactsRecord,
+    NetInterfaceRatesRecord, NetInterfaceStateRecord, NetIpv4Config, NetIpv6Config,
+    NetNeighborRecord, NetNeighborState, NetRouteOrigin, NetRouteRecord, NetServerAddr,
+    NetworkSettings, IF_NAME_LEN, MAX_RESOLVER_SERVERS, NET_IF_MAX_ADDRS,
 };
 use tairix_abi::{Duration64, Errno, MAX_TIME_SERVERS};
 use tairix_hash::HashSeed;
 use tairix_net::addr::{needs_zone, Ecn, IpAddr, Ipv4Addr, Ipv6Addr};
 use tairix_net::bond::{flow_hash, Bond, BondConfig, BondEvent, BondMode, MemberId};
-use tairix_net::iface::{eui64_interface_id, AddrError, TempAddrSource};
+use tairix_net::iface::{eui64_interface_id, AddrError, AddrOrigin, IfaceConfig, TempAddrSource};
 use tairix_net::internet_checksum;
 use tairix_net::neigh::NeighborState;
 use tairix_net::rate::{RateCounters, RateMeter, RateSelector};
@@ -73,6 +74,55 @@ enum BondRole {
 /// interface's TX ring. The one definition every egress helper
 /// ([`Netstack::originate`], the multicast join/leave paths) returns.
 pub type FrameBatch = Vec<([u8; IF_NAME_LEN], Vec<TxFrame>)>;
+
+/// The loopback interface's name.
+pub const LOOPBACK_NAME: [u8; IF_NAME_LEN] = {
+    let mut name = [0u8; IF_NAME_LEN];
+    name[0] = b'l';
+    name[1] = b'o';
+    name
+};
+
+/// The loopback interface's device: nothing on it crosses a wire, so a sent
+/// segment's checksum is left unfolded and a received one is not checked.
+const LOOPBACK_OFFLOADS: NetOffloads = match NetOffloads::from_bits(
+    NetOffloads::TX_CSUM_TCP.bits() | NetOffloads::RX_CSUM_VALIDATED.bits(),
+) {
+    Ok(set) => set,
+    // Unreachable: both bits are defined, and a bit that were not would fail
+    // const evaluation, never a running service.
+    Err(_) => panic!("every loopback offload bit is defined"),
+};
+
+/// The bytes the loopback interface holds between a send and the pass that
+/// delivers it, as a ring holds a device's frames: a frame past it is
+/// dropped and counted, and its transport recovers it as from any loss.
+pub(crate) const LOOPBACK_QUEUE_BYTES: usize = 4 << 20;
+
+/// The frames sent on the loopback interface and not yet received.
+#[derive(Debug, Default)]
+struct LoopbackQueue {
+    frames: VecDeque<Vec<u8>>,
+    bytes: usize,
+    dropped: u64,
+}
+
+impl LoopbackQueue {
+    fn push(&mut self, frame: Vec<u8>) {
+        if self.bytes + frame.len() > LOOPBACK_QUEUE_BYTES || self.frames.try_reserve(1).is_err() {
+            self.dropped += 1;
+            return;
+        }
+        self.bytes += frame.len();
+        self.frames.push_back(frame);
+    }
+
+    fn pop(&mut self) -> Option<Vec<u8>> {
+        let frame = self.frames.pop_front()?;
+        self.bytes -= frame.len();
+        Some(frame)
+    }
+}
 
 /// What a bond mutation did: the presence announcements to transmit and the
 /// transitions to audit.
@@ -300,9 +350,22 @@ pub struct Interface {
     /// the stack target would be overwritten by whichever member was pumped
     /// last. A bond reports the sum of its members'.
     rx_filtered: u64,
+    /// Packets refused for claiming to come from this host, which only the
+    /// loopback interface carries.
+    forged: u64,
+    /// What link-local service discovery may do here: whether the discovery
+    /// groups ride this interface at all, and whether this host announces on
+    /// it.
+    discovery: DiscoveryPosture,
 }
 
 impl Interface {
+    /// What link-local service discovery may do on it.
+    #[must_use]
+    pub fn discovery(&self) -> DiscoveryPosture {
+        self.discovery
+    }
+
     /// The interface's admin-chosen alias, NUL-padded.
     #[must_use]
     pub fn name(&self) -> [u8; IF_NAME_LEN] {
@@ -332,6 +395,7 @@ impl Interface {
                 prefix,
                 state: NetAddrState::Preferred,
                 addr: v4_bytes(addr),
+                temporary: false,
             };
             count += 1;
         }
@@ -350,14 +414,17 @@ impl Interface {
                     NetAddrState::Preferred
                 },
                 addr: info.addr.octets(),
+                temporary: matches!(info.origin, AddrOrigin::Temporary),
             };
             count += 1;
         }
         NetInterfaceStateRecord {
             name: self.name,
+            kind: self.kind,
             link_up: self.link_up(),
             addr_count: count,
             addrs,
+            discovery: self.discovery,
         }
     }
 
@@ -473,6 +540,8 @@ pub struct Netstack {
     /// because a peer that could predict either would choose which bond
     /// member it lands on, or a set of addresses that all crowd one bucket.
     peer_hash_key: HashSeed,
+    /// What the loopback interface's device holds.
+    loopback: LoopbackQueue,
 }
 
 impl Netstack {
@@ -505,6 +574,7 @@ impl Netstack {
             state_changes: 0,
             groups: Vec::new(),
             peer_hash_key,
+            loopback: LoopbackQueue::default(),
         }
     }
 
@@ -549,6 +619,42 @@ impl Netstack {
         node_location: u64,
         now: Duration64,
     ) -> Result<(), Errno> {
+        let config = StackConfig::new(facts, interface_id, ipv4_ident_seed, self.peer_hash_key);
+        self.insert(name, kind, facts, config, node_location, now)
+    }
+
+    /// Add the loopback interface, [`LOOPBACK_NAME`]: the stack's own,
+    /// carrying every packet this host sends to one of its own addresses.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::AlreadyExists`] — it is already present.
+    pub fn add_loopback(&mut self, now: Duration64) -> Result<(), Errno> {
+        let facts = DeviceFacts {
+            mac: MacAddress([0; 6]),
+            mtu: DeviceFacts::MAX_MTU,
+            link: LinkState::Up,
+            offloads: LOOPBACK_OFFLOADS,
+            rx_queues: 1,
+            max_tx_frame: RingGeometry::MAX_SLOT_CAPACITY,
+            multicast_filter: McastFilter::Unfiltered,
+        };
+        // No packet on it leaves this host, so its identification needs no
+        // secret start.
+        let mut config = StackConfig::new(facts, [0; 8], 0, self.peer_hash_key);
+        config.iface = IfaceConfig::loopback();
+        self.insert(LOOPBACK_NAME, NetIfKind::Loopback, facts, config, 0, now)
+    }
+
+    fn insert(
+        &mut self,
+        name: [u8; IF_NAME_LEN],
+        kind: NetIfKind,
+        facts: DeviceFacts,
+        mut config: StackConfig,
+        node_location: u64,
+        now: Duration64,
+    ) -> Result<(), Errno> {
         validate_if_name(&name)?;
         if self.find(name).is_some() {
             return Err(Errno::AlreadyExists);
@@ -556,7 +662,6 @@ impl Netstack {
         // A new interface adopts the current stack-wide family policy at
         // construction: a disabled family forms no address (no link-local
         // for v6) and the engine answers nothing for it.
-        let mut config = StackConfig::new(facts, interface_id, ipv4_ident_seed, self.peer_hash_key);
         config.ipv4_enabled = self.settings.ipv4_enabled;
         config.iface.ipv6_enabled = self.settings.ipv6_enabled;
         config.iface.privacy = self.settings.ipv6_privacy;
@@ -575,12 +680,22 @@ impl Netstack {
             pushed_multicast: None,
             pushed_rx_filter: None,
             rx_filtered: 0,
+            forged: 0,
+            discovery: DiscoveryPosture::default(),
         });
         Ok(())
     }
 
     fn find(&self, name: [u8; IF_NAME_LEN]) -> Option<usize> {
         self.interfaces.iter().position(|i| i.name == name)
+    }
+
+    /// Whether the entry at `index` may be configured: neither an enrolled
+    /// bond member, whose bond owns its addresses, nor the loopback
+    /// interface, whose addresses are the stack's own.
+    fn configurable(&self, index: usize) -> bool {
+        let iface = &self.interfaces[index];
+        !matches!(iface.role, BondRole::Member { .. }) && iface.kind != NetIfKind::Loopback
     }
 
     /// The current stack-wide `net.*` policy.
@@ -672,6 +787,9 @@ impl Netstack {
                 }
             })
             .ok_or(Errno::NotFound)?;
+        if self.interfaces[index].kind == NetIfKind::Loopback {
+            return Err(Errno::PermissionDenied);
+        }
         // A bond member owns no addresses: the bond does. Refuse a direct
         // address assignment (static v4/v6, DHCPv4, or SLAAC) to an
         // enrolled member (fail closed) — the member is a pure frame
@@ -693,13 +811,13 @@ impl Netstack {
         // closed rather than collide two aliases). Report the rename so the
         // caller can retarget the interface's bound driver channel (whose
         // stored name is the pre-rename one).
+        if self.find(msg.alias).is_some_and(|other| other != index) {
+            return Err(Errno::AlreadyExists);
+        }
+        // The last refusal: a refused join leaves the interface as it was.
+        self.set_discovery(index, msg.discovery, now)?;
         let mut renamed = None;
         if self.interfaces[index].name != msg.alias {
-            if let Some(other) = self.find(msg.alias) {
-                if other != index {
-                    return Err(Errno::AlreadyExists);
-                }
-            }
             let old = self.interfaces[index].name;
             self.interfaces[index].name = msg.alias;
             renamed = Some((old, msg.alias));
@@ -753,6 +871,49 @@ impl Netstack {
         Ok(renamed)
     }
 
+    /// Move the interface at `index` to `posture`, joining or leaving the
+    /// discovery groups sockets hold as it lets them ride the interface.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::LimitExceeded`] when the engine refuses a group, leaving the
+    /// posture as it was.
+    fn set_discovery(
+        &mut self,
+        index: usize,
+        posture: DiscoveryPosture,
+        now: Duration64,
+    ) -> Result<(), Errno> {
+        let Self {
+            interfaces, groups, ..
+        } = self;
+        let iface = &mut interfaces[index];
+        let was_off = iface.discovery == DiscoveryPosture::Off;
+        let now_off = posture == DiscoveryPosture::Off;
+        let discovery_groups = || {
+            groups
+                .iter()
+                .map(|&(group, _)| group)
+                .filter(|&group| tairix_net::discovery_group_port(group).is_some())
+        };
+        if was_off && !now_off {
+            for (joined, group) in discovery_groups().enumerate() {
+                if iface.stack.join_multicast(group, now).is_err() {
+                    for group in discovery_groups().take(joined) {
+                        iface.stack.leave_multicast(group, now);
+                    }
+                    return Err(Errno::LimitExceeded);
+                }
+            }
+        } else if now_off && !was_off {
+            for group in discovery_groups() {
+                iface.stack.leave_multicast(group, now);
+            }
+        }
+        iface.discovery = posture;
+        Ok(())
+    }
+
     /// Borrow a managed interface by alias.
     #[must_use]
     pub fn interface(&self, name: [u8; IF_NAME_LEN]) -> Option<&Interface> {
@@ -776,7 +937,8 @@ impl Netstack {
     ///
     /// * [`Errno::NotFound`] — no interface bears `name`.
     /// * [`Errno::PermissionDenied`] — the interface is an enrolled bond
-    ///   member (it owns no addresses; the bond does).
+    ///   member (it owns no addresses; the bond does) or the loopback
+    ///   interface.
     /// * [`Errno::OutOfRange`] — the engine refused the address
     ///   (bad prefix, gateway off-subnet, table full).
     pub fn addr_add(
@@ -788,7 +950,7 @@ impl Netstack {
         now: Duration64,
     ) -> Result<(), Errno> {
         let index = self.find(name).ok_or(Errno::NotFound)?;
-        if matches!(self.interfaces[index].role, BondRole::Member { .. }) {
+        if !self.configurable(index) {
             return Err(Errno::PermissionDenied);
         }
         let stack = &mut self.interfaces[index].stack;
@@ -808,7 +970,8 @@ impl Netstack {
     ///
     /// * [`Errno::NotFound`] — no interface bears `name`.
     /// * [`Errno::PermissionDenied`] — the interface is an enrolled bond
-    ///   member (it owns no routes; the bond does).
+    ///   member (it owns no routes; the bond does) or the loopback
+    ///   interface.
     /// * [`Errno::OutOfRange`] — the engine refused the route.
     pub fn route_add(
         &mut self,
@@ -819,7 +982,7 @@ impl Netstack {
         next_hop: Option<[u8; 16]>,
     ) -> Result<(), Errno> {
         let index = self.find(name).ok_or(Errno::NotFound)?;
-        if matches!(self.interfaces[index].role, BondRole::Member { .. }) {
+        if !self.configurable(index) {
             return Err(Errno::PermissionDenied);
         }
         let stack = &mut self.interfaces[index].stack;
@@ -848,7 +1011,10 @@ impl Netstack {
                     counters: NetCounters {
                         rx_frames: c.rx_frames,
                         rx_bytes: c.rx_bytes,
-                        rx_dropped: c.rx_dropped,
+                        rx_dropped: c
+                            .rx_dropped
+                            .saturating_add(self.queue_drops_of(i))
+                            .saturating_add(i.forged),
                         tx_frames: c.tx_frames,
                         tx_bytes: c.tx_bytes,
                         icmp_errors_sent: c.icmp_errors_sent,
@@ -862,6 +1028,16 @@ impl Netstack {
                 }
             })
             .collect()
+    }
+
+    /// The frames `iface`'s own queue refused: only the loopback interface's
+    /// device is a queue of this service's.
+    fn queue_drops_of(&self, iface: &Interface) -> u64 {
+        if iface.kind == NetIfKind::Loopback {
+            self.loopback.dropped
+        } else {
+            0
+        }
     }
 
     /// The pre-filter count to report for `iface`: its own device's, or for
@@ -974,9 +1150,10 @@ impl Netstack {
                 return Err(Errno::NotFound);
             }
         }
-        let egress = match egress {
-            Some(name) => Some(name),
-            None => self.default_zone(dest, now)?,
+        let egress = match (self.local_route(dest), egress) {
+            (Some(lo), _) => Some(lo),
+            (None, Some(name)) => Some(name),
+            (None, None) => self.default_zone(dest, now)?,
         };
         let multicast = match dest {
             IpAddr::V4(v4) => v4.is_multicast(),
@@ -993,10 +1170,7 @@ impl Netstack {
             ..
         } = self;
         let peer_hash_key = *peer_hash_key;
-        for iface in interfaces
-            .iter_mut()
-            .filter(|iface| egress.is_none_or(|name| iface.name == name))
-        {
+        for iface in interfaces.iter_mut().filter(|iface| reaches(iface, egress)) {
             match iface
                 .stack
                 .send_datagram(dest, source_port, destination_port, payload, now, out)
@@ -1052,7 +1226,10 @@ impl Netstack {
         probe: &EchoProbe<'_>,
         now: Duration64,
     ) -> Result<FrameBatch, Errno> {
-        let zone = self.default_zone(probe.dest, now)?;
+        let zone = match self.local_route(probe.dest) {
+            Some(lo) => Some(lo),
+            None => self.default_zone(probe.dest, now)?,
+        };
         let mut deferred: Option<Errno> = None;
         let Self {
             interfaces,
@@ -1061,10 +1238,7 @@ impl Netstack {
             ..
         } = self;
         let peer_hash_key = *peer_hash_key;
-        for iface in interfaces
-            .iter_mut()
-            .filter(|iface| zone.is_none_or(|name| iface.name == name))
-        {
+        for iface in interfaces.iter_mut().filter(|iface| reaches(iface, zone)) {
             match iface.stack.send_echo_request(probe, now, out) {
                 Ok(()) => {
                     let frames = core::mem::take(&mut out.frames);
@@ -1161,9 +1335,10 @@ impl Netstack {
         named: Option<[u8; IF_NAME_LEN]>,
         now: Duration64,
     ) -> Result<([u8; IF_NAME_LEN], u16), Errno> {
-        let named = match named {
-            Some(name) => Some(name),
-            None => self.default_zone(dest, now)?,
+        let named = match (self.local_route(dest), named) {
+            (Some(lo), _) => Some(lo),
+            (None, Some(name)) => Some(name),
+            (None, None) => self.default_zone(dest, now)?,
         };
         if let Some(name) = named {
             let iface = self.interface_mut(name).ok_or(Errno::NetworkUnreachable)?;
@@ -1173,12 +1348,24 @@ impl Netstack {
                 .map(|mss| (iface.name, mss))
                 .ok_or(Errno::NetworkUnreachable);
         }
-        for iface in &mut self.interfaces {
+        for iface in self
+            .interfaces
+            .iter_mut()
+            .filter(|iface| iface.kind != NetIfKind::Loopback)
+        {
             if let Some(mss) = iface.stack.tcp_local_mss(dest, now) {
                 return Ok((iface.name, mss));
             }
         }
         Err(Errno::NetworkUnreachable)
+    }
+
+    /// The loopback interface, when `dest` is one of this host's own
+    /// addresses: a packet to it never leaves the host, whichever
+    /// interface holds the address and whichever one a caller named.
+    fn local_route(&self, dest: IpAddr) -> Option<[u8; IF_NAME_LEN]> {
+        (is_unicast(dest) && self.is_local(dest) && self.find(LOOPBACK_NAME).is_some())
+            .then_some(LOOPBACK_NAME)
     }
 
     /// The default zone of a unicast `dest` that [needs one](needs_zone)
@@ -1202,7 +1389,8 @@ impl Netstack {
             return Ok(None);
         }
         let mut reaching = self.interfaces.iter_mut().filter_map(|iface| {
-            let logical = !matches!(iface.role, BondRole::Member { .. });
+            let logical =
+                !matches!(iface.role, BondRole::Member { .. }) && iface.kind != NetIfKind::Loopback;
             (logical && iface.stack.tcp_local_mss(dest, now).is_some()).then_some(iface.name)
         });
         match (reaching.next(), reaching.next()) {
@@ -1217,17 +1405,106 @@ impl Netstack {
     /// holds could never source a datagram).
     #[must_use]
     pub fn has_local_address(&self, family: NetAddrFamily, addr: [u8; 16]) -> bool {
-        self.interfaces.iter().any(|iface| match family {
-            NetAddrFamily::V4 => iface
-                .stack
-                .iface()
-                .ipv4()
-                .is_some_and(|(a, _)| a == v4_of(addr)),
-            NetAddrFamily::V6 => iface
+        self.is_local(match family {
+            NetAddrFamily::V4 => IpAddr::V4(v4_of(addr)),
+            NetAddrFamily::V6 => IpAddr::V6(Ipv6Addr::from(addr)),
+        })
+    }
+
+    /// Whether `addr` is one of this host's: held by an interface, or, while
+    /// the loopback interface is present, anywhere in `127.0.0.0/8`.
+    #[must_use]
+    pub fn is_local(&self, addr: IpAddr) -> bool {
+        if matches!(addr, IpAddr::V4(v4) if v4.is_loopback()) {
+            return self.find(LOOPBACK_NAME).is_some();
+        }
+        self.interfaces.iter().any(|iface| match addr {
+            IpAddr::V4(v4) => iface.stack.iface().ipv4().is_some_and(|(a, _)| a == v4),
+            IpAddr::V6(v6) => iface
                 .stack
                 .iface()
                 .ipv6_addresses()
-                .any(|info| info.addr == Ipv6Addr::from(addr)),
+                .any(|info| info.addr == v6),
+        })
+    }
+
+    /// Whether `event`, received on `interface`, claims to come from this
+    /// host when only the loopback interface carries this host's own
+    /// traffic: a forgery that could otherwise reach a connection between
+    /// two of its programs. Counted as a drop on the interface it arrived on.
+    pub fn forged(&mut self, interface: [u8; IF_NAME_LEN], event: &StackEvent) -> bool {
+        let source = match event {
+            StackEvent::UdpDatagram { source, .. }
+            | StackEvent::EchoReply { source, .. }
+            | StackEvent::TcpSegment { source, .. } => *source,
+            _ => return false,
+        };
+        if interface == LOOPBACK_NAME || !self.is_local(source) {
+            return false;
+        }
+        if let Some(index) = self.find(interface) {
+            self.interfaces[index].forged += 1;
+        }
+        true
+    }
+
+    /// Queue frames sent on the loopback interface for its next pass.
+    pub fn queue_loopback(&mut self, frames: Vec<TxFrame>) {
+        for frame in frames {
+            self.loopback.push(frame.bytes);
+        }
+    }
+
+    /// Whether frames wait on the loopback interface.
+    #[must_use]
+    pub fn loopback_pending(&self) -> bool {
+        !self.loopback.frames.is_empty()
+    }
+
+    /// One pass of the loopback interface: its due timers, then the frames
+    /// queued when the pass began, received as a device delivers them. What
+    /// its engine answers with waits for the next pass, so a conversation
+    /// on it cannot hold the service. `None` without a loopback interface.
+    pub fn service_loopback(&mut self, now: Duration64) -> Option<ServiceOutcome> {
+        let index = self.find(LOOPBACK_NAME)?;
+        let Self {
+            interfaces,
+            out,
+            loopback,
+            ..
+        } = self;
+        let iface = &mut interfaces[index];
+        let mut events = Vec::new();
+        let due = iface
+            .stack
+            .next_deadline()
+            .is_some_and(|at| at.saturating_total_nanos() <= now.saturating_total_nanos());
+        if due {
+            iface.stack.advance(now, out);
+            events.append(&mut out.events);
+            for frame in out.frames.drain(..) {
+                loopback.push(frame.bytes);
+            }
+        }
+        let delivered = RxMeta {
+            checksum_validated: true,
+        };
+        for _ in 0..loopback.frames.len() {
+            let Some(frame) = loopback.pop() else {
+                break;
+            };
+            iface.stack.on_frame_meta(&frame, delivered, now, out);
+            events.append(&mut out.events);
+            for answer in out.frames.drain(..) {
+                loopback.push(answer.bytes);
+            }
+        }
+        iface.rates.record(now, rate_counters_of(&iface.stack));
+        Some(ServiceOutcome {
+            events,
+            interface: LOOPBACK_NAME,
+            link_change: None,
+            multicast_refused: None,
         })
     }
 
@@ -1266,10 +1543,13 @@ impl Netstack {
             return Err(Errno::LimitExceeded);
         }
         self.groups.try_reserve(1).map_err(|_| Errno::OutOfMemory)?;
-        let refused = self
-            .interfaces
-            .iter_mut()
-            .position(|iface| iface.stack.join_multicast(group, now).is_err());
+        // A discovery group rides no interface whose posture turns discovery
+        // off; leaving one never joined is a no-op.
+        let discovery = tairix_net::discovery_group_port(group).is_some();
+        let refused = self.interfaces.iter_mut().position(|iface| {
+            !(discovery && iface.discovery == DiscoveryPosture::Off)
+                && iface.stack.join_multicast(group, now).is_err()
+        });
         if let Some(refused) = refused {
             for iface in &mut self.interfaces[..refused] {
                 iface.stack.leave_multicast(group, now);
@@ -1657,6 +1937,7 @@ impl Netstack {
             state_changes: _,
             groups: _,
             peer_hash_key: _,
+            loopback: _,
         } = self;
         let iface = &mut interfaces[index];
         let mut events = Vec::new();
@@ -1863,8 +2144,10 @@ impl Netstack {
         // up front so the composition below is atomic (fail closed).
         for member in msg.members() {
             let idx = self.find(*member).ok_or(Errno::NotFound)?;
-            if matches!(self.interfaces[idx].kind, NetIfKind::Bond) {
-                return Err(Errno::AlreadyExists);
+            match self.interfaces[idx].kind {
+                NetIfKind::Bond => return Err(Errno::AlreadyExists),
+                NetIfKind::Loopback => return Err(Errno::PermissionDenied),
+                NetIfKind::Ethernet => {}
             }
             match self.interfaces[idx].role {
                 BondRole::None => {}
@@ -1952,6 +2235,8 @@ impl Netstack {
             pushed_multicast: None,
             pushed_rx_filter: None,
             rx_filtered: 0,
+            forged: 0,
+            discovery: DiscoveryPosture::default(),
         });
         Ok(())
     }
@@ -2512,6 +2797,13 @@ fn queue_frames(rings: &mut FrameRings<'_>, frames: &[TxFrame]) {
             break;
         }
     }
+}
+
+/// Whether a datagram may leave through `iface`: the one `egress` names, or,
+/// with none named, any interface but the loopback, which carries only what
+/// is addressed to this host.
+fn reaches(iface: &Interface, egress: Option<[u8; IF_NAME_LEN]>) -> bool {
+    egress.map_or(iface.kind != NetIfKind::Loopback, |name| iface.name == name)
 }
 
 /// Pre-queue an outbound frame batch onto a frame service's TX ring.

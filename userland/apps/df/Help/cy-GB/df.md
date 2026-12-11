@@ -43,7 +43,8 @@ gael eto.
   cuddio.
 - `-T, --print-type` — ychwanegu colofn math y system ffeiliau.
 - `-t, --type <type>` — adrodd am systemau ffeiliau o'r math `type`
-  yn unig (ailadroddadwy).
+  yn unig (ailadroddadwy). Enwir math fel y mae `mount` yn ei restru neu
+  wrth un arall o'i enwau: mae `smb` a `cifs` yn enwi `smb3`.
 - `-x, --exclude-type <type>` — hepgor systemau ffeiliau o'r math
   `type` (ailadroddadwy).
 - `-i, --inodes` — adrodd ar gyfrifon inodau yn lle defnydd blociau.

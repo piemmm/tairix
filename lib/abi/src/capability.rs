@@ -859,6 +859,20 @@ impl CapabilityId {
     /// its clients'.
     pub const GPU: Self = Self(55);
 
+    /// Ask the kernel to verify an NTLMv2 sign-in against the NT hash it keeps
+    /// for an account ([`SyscallNumber::NTLM_VERIFY`](crate::SyscallNumber::NTLM_VERIFY)),
+    /// and be answered that account and the session's key.
+    ///
+    /// It guards the whole class of NT-hash verification: every account whose
+    /// SMB sign-in is on can be proved against through it, which is an
+    /// oracle over a password equivalent, so the verification is metered and
+    /// held by the SMB server alone.
+    ///
+    /// Not covered by an existing capability: `CAP_USERS_READ` reads the
+    /// account database and verifies nothing, and no other capability reaches
+    /// the kept NT hashes at all.
+    pub const SMB_SERVE: Self = Self(56);
+
     /// Every capability assigned a canonical name in `abi-v1`, paired with
     /// that name.
     ///
@@ -924,6 +938,7 @@ impl CapabilityId {
         (Self::FS_SERVE, "CAP_FS_SERVE"),
         (Self::JIT_MAP_EXEC, "CAP_JIT_MAP_EXEC"),
         (Self::GPU, "CAP_GPU"),
+        (Self::SMB_SERVE, "CAP_SMB_SERVE"),
     ];
 
     /// The canonical `CAP_*` name of this capability, or [`None`] for an
@@ -1140,15 +1155,15 @@ mod tests {
 
     #[test]
     fn every_assigned_id_has_a_name() {
-        // Capabilities 1..=55 are assigned in abi-v1; each must carry a
+        // Capabilities 1..=56 are assigned in abi-v1; each must carry a
         // canonical name so `getcap`/`setcap` can render and accept it.
-        for raw in 1..=55 {
+        for raw in 1..=56 {
             let cap = CapabilityId::from_raw(raw).expect("in range");
             assert!(cap.name().is_some(), "capability {raw} has no name");
         }
         // …and the assigned range stops there: the next id is free, so a new
         // capability cannot silently reuse one.
-        assert_eq!(CapabilityId::from_raw(56).expect("in range").name(), None);
+        assert_eq!(CapabilityId::from_raw(57).expect("in range").name(), None);
     }
 
     #[test]

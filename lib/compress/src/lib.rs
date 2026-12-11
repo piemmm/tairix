@@ -65,10 +65,11 @@
 //! a full 32 KiB window and, on the encode side, a match finder, so they are
 //! tens to hundreds of kilobytes: heap-own one, do not put it on a stack.
 //!
-//! # Archive formats: [`bzip2`], [`arc`] and [`squash`]
+//! # Archive formats: [`bzip2`], [`arc`], [`implode`] and [`squash`]
 //!
 //! [`bzip2`] and the ARC family's methods ([`arc`]) are the other foreign
-//! formats archives are written in, both directions. They stream through
+//! formats archives are written in, both directions; PKZIP 1's imploding
+//! ([`implode`]), which old zips hold, is decoded only. They stream through
 //! [`Input`] and [`Output`] over workspace the caller places — a bzip2 block
 //! decodes through four bytes a symbol — and bzip2 reports where each block
 //! begins and resumes there, so a reader can seek into a long stream.
@@ -85,9 +86,11 @@
 #![deny(missing_docs)]
 
 pub mod arc;
+mod bits;
 pub mod bzip2;
 pub mod deflate;
 pub mod gzip;
+pub mod implode;
 pub mod inflate;
 mod lzw;
 pub mod squash;

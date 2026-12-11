@@ -462,11 +462,23 @@ fn take_from_total<K: Ord>(totals: &mut OrderedMap<K, u64>, key: &K, amount: u64
 /// its own descriptor, as the captured identity of a conferred or granted one.
 #[derive(Clone, Debug)]
 pub struct FileRegion {
+    /// The mapped file, which a fault clones a reference to rather than the
+    /// handle.
+    pub file: Arc<MappedFile>,
+    /// Page-aligned byte offset into the file of the region's first page.
+    pub offset: u64,
+}
+
+/// The file a demand-paged mapping reads.
+#[derive(Debug)]
+pub struct MappedFile {
     /// The mapped node, with the authority of the descriptor it was mapped
     /// from.
     pub handle: NodeHandle,
-    /// Page-aligned byte offset into the file of the region's first page.
-    pub offset: u64,
+    /// The mapping's count on its regular file: a reader for as long as it
+    /// is mapped, past the close of the descriptor it was mapped from, which
+    /// a lease's conditions see (`plans/LEASES.md`).
+    pub counted: Option<crate::lease::Counted>,
 }
 
 /// One live task's reserved user-stack span: the structural bound the
@@ -778,6 +790,10 @@ pub struct Description {
     /// The change watch armed on this directory description
     /// (`docs/src/filesystem/watch.md`), released with it.
     watch: OnceCell<crate::fswatch::ArmedWatch>,
+    /// This description's count on its regular file, which every lease
+    /// condition reads and through which a lease is held
+    /// (`plans/LEASES.md`); `None` for every other backing.
+    counted: Option<crate::lease::Counted>,
     /// Where this directory description's `fs_readdir` listing stands, made
     /// by its first batch. Boxed, so a description that never lists pays one
     /// pointer; a one-element slice, because that is the box a failed
@@ -789,11 +805,25 @@ impl Description {
     /// A fresh description: its stream cursor at the start, and a lock owner
     /// of its own.
     fn fresh() -> Result<Arc<Self>, Errno> {
+        Self::with(crate::filelock::mint_owner(), None)
+    }
+
+    /// A fresh description of a regular file, holding its lock and its lease
+    /// through the identity it was `counted` under.
+    fn counted(counted: crate::lease::Counted) -> Result<Arc<Self>, Errno> {
+        Self::with(counted.owner(), Some(counted))
+    }
+
+    fn with(
+        lock_owner: OwnerId,
+        counted: Option<crate::lease::Counted>,
+    ) -> Result<Arc<Self>, Errno> {
         Arc::try_new(Self {
             cursor: AtomicU64::new(0),
-            lock_owner: crate::filelock::mint_owner(),
+            lock_owner,
             watch: OnceCell::new(),
             listing: OnceCell::new(),
+            counted,
         })
         .map_err(|_| Errno::OutOfMemory)
     }
@@ -843,7 +873,29 @@ impl OpenFile {
     ///
     /// `backing`, handed back, when the description cannot be allocated.
     pub fn new(backing: OpenBacking, flags: OpenFlags) -> Result<Self, OpenBacking> {
-        match Description::fresh() {
+        Self::described(backing, flags, Description::fresh())
+    }
+
+    /// A fresh entry over the regular file `backing` with `flags`, its
+    /// description the one `counted` on the file.
+    ///
+    /// # Errors
+    ///
+    /// `backing`, handed back, when the description cannot be allocated.
+    pub fn counted_on(
+        backing: OpenBacking,
+        flags: OpenFlags,
+        counted: crate::lease::Counted,
+    ) -> Result<Self, OpenBacking> {
+        Self::described(backing, flags, Description::counted(counted))
+    }
+
+    fn described(
+        backing: OpenBacking,
+        flags: OpenFlags,
+        description: Result<Arc<Description>, Errno>,
+    ) -> Result<Self, OpenBacking> {
+        match description {
             Ok(description) => Ok(Self {
                 backing,
                 flags,
@@ -1038,6 +1090,13 @@ impl OpenFile {
         self.description.lock_owner
     }
 
+    /// The description's count on its regular file, through which a lease is
+    /// held; `None` for every other backing.
+    #[must_use]
+    pub fn counted(&self) -> Option<&crate::lease::Counted> {
+        self.description.counted.as_ref()
+    }
+
     /// Where this descriptor points, held by user `holder`: the path it was
     /// opened as, which a later rename can leave stale, and the user it acts
     /// as — the holder for its own, the frozen identity for one conferred or
@@ -1213,11 +1272,12 @@ impl<'a> FdPromise<'a> {
         opened: Opened,
         flags: OpenFlags,
         authority: Authority,
+        counted: Option<crate::lease::Counted>,
     ) -> Result<u32, Refused> {
         self.kept = true;
         self.registry
             .write()
-            .keep_fd(self.task, opened, flags, authority)
+            .keep_fd(self.task, opened, flags, authority, counted)
     }
 }
 
@@ -4057,13 +4117,18 @@ impl AddressSpaceRegistry {
         opened: Opened,
         flags: OpenFlags,
         authority: Authority,
+        counted: Option<crate::lease::Counted>,
     ) -> Result<u32, Refused> {
         let backing = OpenBacking::opened_as(opened, authority);
         let Some(table) = self.open_files.get_mut(&task) else {
             return Err(Refused::backing(Errno::NotFound, backing));
         };
         table.promised -= 1;
-        let file = match OpenFile::new(backing, flags) {
+        let made = match counted {
+            Some(counted) => OpenFile::counted_on(backing, flags, counted),
+            None => OpenFile::new(backing, flags),
+        };
+        let file = match made {
             Ok(file) => file,
             Err(backing) => return Err(Refused::backing(Errno::OutOfMemory, backing)),
         };
@@ -4339,6 +4404,7 @@ impl AddressSpaceRegistry {
         instance: ProcId,
         handle: u64,
         from: Option<ProcId>,
+        counted: Option<crate::lease::Counted>,
     ) -> Result<u32, Errno> {
         if matches!(
             self.pending_for(task, instance, handle, from)?.conveys,
@@ -4348,7 +4414,10 @@ impl AddressSpaceRegistry {
         }
         // Had before anything is consumed, so a heap that refuses it leaves
         // the delegation pending.
-        let description = Description::fresh()?;
+        let description = match counted {
+            Some(counted) => Description::counted(counted)?,
+            None => Description::fresh()?,
+        };
         let limit = self.open_files_limit(task);
         let Self {
             open_files,
@@ -4489,6 +4558,26 @@ impl AddressSpaceRegistry {
                     && from.is_none_or(|grantor| pending.grantor_instance == grantor)
             })
             .ok_or(Errno::NotFound)
+    }
+
+    /// The regular file and access the descriptor delegation `handle` minted
+    /// to `task` would open, for its redemption to be counted on the file
+    /// first; `None` for any other delegation, or none.
+    #[must_use]
+    pub fn delegated_file(
+        &self,
+        task: ProcessId,
+        instance: ProcId,
+        handle: u64,
+        from: Option<ProcId>,
+    ) -> Option<(crate::fs::NodeRef, OpenFlags)> {
+        match &self.pending_for(task, instance, handle, from).ok()?.conveys {
+            Conveyed::Descriptor {
+                what: HandedOn::File(held),
+                flags,
+            } if held.node.kind() == NodeKind::RegularFile => Some((held.node.clone(), *flags)),
+            Conveyed::Descriptor { .. } | Conveyed::Location(_) => None,
+        }
     }
 
     /// Remove the delegation `handle` minted to `task`, counted off its
@@ -4636,6 +4725,23 @@ impl AddressSpaceRegistry {
     #[must_use]
     pub fn open_file_entry(&self, task: ProcessId, fd: u32) -> Option<OpenFile> {
         self.open_files.get(&task)?.by_fd.get(&fd).cloned()
+    }
+
+    /// Call `each` with every descriptor of `task`'s table whose description
+    /// is counted on a regular file, in descriptor order, with that count.
+    pub fn for_each_counted(
+        &self,
+        task: ProcessId,
+        mut each: impl FnMut(u32, &crate::lease::Counted),
+    ) {
+        let Some(files) = self.open_files.get(&task) else {
+            return;
+        };
+        for (fd, file) in &files.by_fd {
+            if let Some(counted) = file.counted() {
+                each(*fd, counted);
+            }
+        }
     }
 
     /// Whether `task`'s open table holds `fd`, which then shadows any
@@ -6725,7 +6831,7 @@ mod tests {
         flags: OpenFlags,
     ) -> Result<u32, Refused> {
         match reg.promise_fd(task) {
-            Ok(()) => reg.keep_fd(task, opened, flags, Authority::Holder),
+            Ok(()) => reg.keep_fd(task, opened, flags, Authority::Holder, None),
             Err(errno) => Err(Refused::backing(errno, OpenBacking::opened(opened))),
         }
     }
@@ -6919,14 +7025,32 @@ mod tests {
             )
             .expect("mints");
         assert_eq!(
-            reg.redeem_fd_delegation(ProcessId(11), deputy, handle, Some(instance_of(stranger))),
+            reg.redeem_fd_delegation(
+                ProcessId(11),
+                deputy,
+                handle,
+                Some(instance_of(stranger)),
+                None
+            ),
             Err(Errno::NotFound)
         );
         assert!(reg
-            .redeem_fd_delegation(ProcessId(11), deputy, handle, Some(instance_of(owner)))
+            .redeem_fd_delegation(
+                ProcessId(11),
+                deputy,
+                handle,
+                Some(instance_of(owner)),
+                None
+            )
             .is_ok());
         assert_eq!(
-            reg.redeem_fd_delegation(ProcessId(11), deputy, handle, Some(instance_of(owner))),
+            reg.redeem_fd_delegation(
+                ProcessId(11),
+                deputy,
+                handle,
+                Some(instance_of(owner)),
+                None
+            ),
             Err(Errno::NotFound),
             "a bound redemption is one-shot too"
         );
@@ -7004,10 +7128,10 @@ mod tests {
         // suppression never turned two grants into one *redeemable*
         // descriptor that outlives its consumption.
         assert!(reg
-            .redeem_fd_delegation(ProcessId(2), who, first, None)
+            .redeem_fd_delegation(ProcessId(2), who, first, None, None)
             .is_ok());
         assert_eq!(
-            reg.redeem_fd_delegation(ProcessId(2), who, first, None),
+            reg.redeem_fd_delegation(ProcessId(2), who, first, None, None),
             Err(Errno::NotFound)
         );
         // With nothing pending, granting the same file again mints anew.
@@ -7052,17 +7176,17 @@ mod tests {
         // refused exactly like a handle that never existed, so the number
         // space leaks nothing either.
         assert_eq!(
-            reg.redeem_fd_delegation(ProcessId(7), newcomer, handle, None),
+            reg.redeem_fd_delegation(ProcessId(7), newcomer, handle, None, None),
             Err(Errno::NotFound)
         );
         // The refusal consumed nothing: the process the grantor chose can
         // still redeem.
         assert!(reg
-            .redeem_fd_delegation(ProcessId(7), chosen, handle, None)
+            .redeem_fd_delegation(ProcessId(7), chosen, handle, None, None)
             .is_ok());
         // And one-shot still holds.
         assert_eq!(
-            reg.redeem_fd_delegation(ProcessId(7), chosen, handle, None),
+            reg.redeem_fd_delegation(ProcessId(7), chosen, handle, None, None),
             Err(Errno::NotFound)
         );
     }
@@ -7142,7 +7266,7 @@ mod tests {
         // The refused mint cost the earlier ones nothing, and redeeming one
         // makes room for another.
         assert!(reg
-            .redeem_fd_delegation(recipient, who, first, None)
+            .redeem_fd_delegation(recipient, who, first, None, None)
             .is_ok());
         assert!(reg
             .mint_fd_delegation(
@@ -7202,10 +7326,12 @@ mod tests {
         drop(withdrawn);
         assert_eq!(volume.outstanding(), 1);
         assert_eq!(
-            reg.redeem_fd_delegation(recipient, who, dropped, None),
+            reg.redeem_fd_delegation(recipient, who, dropped, None, None),
             Err(Errno::NotFound)
         );
-        assert!(reg.redeem_fd_delegation(recipient, who, kept, None).is_ok());
+        assert!(reg
+            .redeem_fd_delegation(recipient, who, kept, None, None)
+            .is_ok());
         // The recipient's handles still never repeat.
         let fresh = reg
             .mint_fd_delegation(
@@ -7247,7 +7373,7 @@ mod tests {
             "the end in flight writes"
         );
         let fd = reg
-            .redeem_fd_delegation(recipient, who, handle, None)
+            .redeem_fd_delegation(recipient, who, handle, None, None)
             .expect("redeems");
         assert_eq!(
             crate::pipe::read_into(&read, &mut out),
@@ -7340,7 +7466,7 @@ mod tests {
         );
         drop((reading, writing));
         let fd = reg
-            .redeem_fd_delegation(recipient, who, first, None)
+            .redeem_fd_delegation(recipient, who, first, None, None)
             .expect("redeems");
         drop(reg.close_file(recipient, fd));
         let mut out = [0u8; 1];
@@ -7400,7 +7526,7 @@ mod tests {
         );
         let held = recipients[0];
         assert!(reg
-            .redeem_fd_delegation(held, instance_of(held), first, None)
+            .redeem_fd_delegation(held, instance_of(held), first, None, None)
             .is_ok());
         assert!(
             send(&mut reg, 2).is_ok(),
@@ -7449,7 +7575,13 @@ mod tests {
                         if !pending.is_empty() {
                             let (holder, handle) = pending.swap_remove(prng.below(pending.len()));
                             let fd = reg
-                                .redeem_fd_delegation(holder, instance_of(holder), handle, None)
+                                .redeem_fd_delegation(
+                                    holder,
+                                    instance_of(holder),
+                                    handle,
+                                    None,
+                                    None,
+                                )
                                 .expect("redeems");
                             open.push((holder, fd));
                         }
@@ -7519,7 +7651,7 @@ mod tests {
         let redeemer = ProcessId(47);
         let handle = send(&mut reg, redeemer).expect("mints");
         assert_eq!(counted_sent(&reg, grantor), Some((1, 1)));
-        reg.redeem_fd_delegation(redeemer, instance_of(redeemer), handle, None)
+        reg.redeem_fd_delegation(redeemer, instance_of(redeemer), handle, None, None)
             .expect("redeems");
         assert_eq!(counted_sent(&reg, grantor), None, "redeemed");
         send(&mut reg, ProcessId(48)).expect("mints");
@@ -8006,11 +8138,14 @@ mod tests {
         .unwrap();
         assert!(reg.install_std_entry(task, 0, node_file("/tty")).is_ok());
         assert_eq!(
-            reg.redeem_fd_delegation(task, who, handle, None),
+            reg.redeem_fd_delegation(task, who, handle, None, None),
             Err(Errno::LimitExceeded)
         );
         assert!(reg.close_file(task, 0).is_some());
-        assert_eq!(reg.redeem_fd_delegation(task, who, handle, None), Ok(4));
+        assert_eq!(
+            reg.redeem_fd_delegation(task, who, handle, None, None),
+            Ok(4)
+        );
     }
 
     #[test]
@@ -8097,7 +8232,10 @@ mod tests {
 
     fn file_region() -> FileRegion {
         FileRegion {
-            handle: crate::test_bundle::node_handle(opened("/big")),
+            file: Arc::new(MappedFile {
+                handle: crate::test_bundle::node_handle(opened("/big")),
+                counted: None,
+            }),
             offset: 0x1000,
         }
     }
@@ -8143,7 +8281,7 @@ mod tests {
             .file_page_source(ProcessId(2), 0x10_2000)
             .expect("inside the first region");
         assert_eq!(offset, 0x1000 + 0x2000);
-        assert_eq!(&*region.handle.opened_as, "/big");
+        assert_eq!(&*region.file.handle.opened_as, "/big");
         // The second region resolves independently, from its own base.
         let (offset, _) = reg
             .file_page_source(ProcessId(2), 0x20_0000)
@@ -8225,7 +8363,7 @@ mod tests {
         let removed = reg
             .remove_file_region(ProcessId(2), 0x10_0000)
             .expect("recorded");
-        assert_eq!(&*removed.handle.opened_as, "/big");
+        assert_eq!(&*removed.file.handle.opened_as, "/big");
         // Gone: neither an exact lookup, a covering lookup, nor a second
         // removal can see it.
         assert!(!reg.file_region_exact(ProcessId(2), 0x10_0000, 0x4000));
@@ -9052,8 +9190,8 @@ mod tests {
         let pipe = reg.open_pipe(t);
         let pty = reg.open_pty(t, size);
         let resource = reg.open_resource(t, ResourceBacking::Random, OpenFlags::READ);
-        let kept = reg.keep_fd(t, node, OpenFlags::READ, Authority::Holder);
-        let redeemed = reg.redeem_fd_delegation(t, who, handle, None);
+        let kept = reg.keep_fd(t, node, OpenFlags::READ, Authority::Holder, None);
+        let redeemed = reg.redeem_fd_delegation(t, who, handle, None, None);
         crate::test_alloc::refuse_allocations_on_current_thread(false);
         assert_eq!(pipe, Err(Errno::OutOfMemory));
         assert_eq!(pty, Err(Errno::OutOfMemory));
@@ -9084,13 +9222,13 @@ mod tests {
         // A redemption with no memory for its descriptor leaves the
         // delegation pending.
         crate::test_alloc::refuse_allocations_on_current_thread(true);
-        let redeemed = reg.redeem_fd_delegation(recipient, instance, 1, None);
+        let redeemed = reg.redeem_fd_delegation(recipient, instance, 1, None, None);
         crate::test_alloc::refuse_allocations_on_current_thread(false);
         assert_eq!(redeemed, Err(Errno::OutOfMemory));
         assert!(reg.pending_for(recipient, instance, 1, None).is_ok());
         assert_eq!(reg.open_file_count(recipient), 0);
         assert_eq!(
-            reg.redeem_fd_delegation(recipient, instance, 1, None),
+            reg.redeem_fd_delegation(recipient, instance, 1, None, None),
             Ok(4)
         );
     }

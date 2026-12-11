@@ -25,12 +25,14 @@
 use core::num::NonZeroU8;
 
 use tairix_abi::net::{
-    decode_bind_reply, decode_send_reply, decode_socket_reply, from_network_stack, ShutdownHow,
-    SocketAddr, SocketDelivery, SocketEcho, SocketId, SocketRequest, SocketStreamEvent, SocketType,
-    NETSTACK_SOCKET_ENDPOINT, SOCKET_MAX_REPLY,
+    decode_accept_reply, decode_bind_reply, decode_send_reply, decode_socket_reply,
+    decode_watch_reply, from_network_stack, AcceptedConnection, ShutdownHow, SocketAddr,
+    SocketDelivery, SocketEcho, SocketId, SocketRequest, SocketStreamEvent, SocketType,
+    WatchedEndpoint, NETSTACK_SOCKET_ENDPOINT, SOCKET_MAX_REPLY,
 };
 use tairix_abi::net_ipc::{address_parts, NetAddrFamily, IF_NAME_LEN};
 use tairix_abi::notice::NoticeTopic;
+use tairix_abi::origin::{ProcId, PROC_ID_LEN};
 use tairix_abi::reply::decode_status_reply;
 use tairix_abi::waitset::WaitSourceKind;
 use tairix_abi::{Errno, Origin};
@@ -127,7 +129,8 @@ pub fn stream_send(socket: SocketId, payload: &[u8]) -> Result<u32, Errno> {
 ///
 /// * The raw negative kernel result (as an [`Errno`] via
 ///   [`Errno::from_syscall`]) if the receive fails — [`Errno::WouldBlock`]
-///   once nothing the stack sent is waiting.
+///   once nothing the stack sent is waiting, or after a bounded run of posts
+///   it did not send, which are discarded.
 /// * A decode [`Errno`] if the stack's message is not a well-formed
 ///   [`SocketStreamEvent`].
 pub fn stream_recv(deliver_port: u64, buf: &mut [u8]) -> Result<SocketStreamEvent<'_>, Errno> {
@@ -154,7 +157,8 @@ pub fn listen(socket: SocketId) -> Result<(), Errno> {
 }
 
 /// Claim the next established connection queued on a listening `socket`,
-/// returning a new child stream [`SocketId`] whose stream events
+/// returning its new child stream [`SocketId`] and the peer it came from;
+/// the connection's stream events
 /// ([`Connected`](SocketStreamEvent::Connected)/`Data`/`Closed`) are
 /// delivered to `deliver_port` (an endpoint the caller has already bound).
 ///
@@ -168,7 +172,7 @@ pub fn listen(socket: SocketId) -> Result<(), Errno> {
 /// connection is ready, [`Errno::OutOfRange`] if `socket` is not a
 /// listener, [`Errno::LimitExceeded`] at the socket-memory budget, or a transport
 /// error.
-pub fn accept(socket: SocketId, deliver_port: u64) -> Result<SocketId, Errno> {
+pub fn accept(socket: SocketId, deliver_port: u64) -> Result<AcceptedConnection, Errno> {
     let request = SocketRequest::Accept {
         socket,
         deliver_port,
@@ -176,7 +180,7 @@ pub fn accept(socket: SocketId, deliver_port: u64) -> Result<SocketId, Errno> {
     let mut buf = [0u8; REQUEST_HEADER_MAX];
     let mut reply = [0u8; SOCKET_MAX_REPLY];
     let len = call(&request, &mut buf, &mut reply)?;
-    decode_socket_reply(&reply[..len])
+    decode_accept_reply(&reply[..len])
 }
 
 /// Bind `socket` to a local address and port; a `port` of `0` requests a
@@ -255,6 +259,33 @@ pub fn send(
 /// The typed [`Errno`] the stack returned.
 pub fn close(socket: SocketId) -> Result<(), Errno> {
     status_call(&SocketRequest::Close { socket })
+}
+
+/// Watch the socket `owner` serves `endpoint`'s port from — the discovery
+/// service's alone — its end delivered to `deliver_port` as a
+/// [`SocketStreamEvent::Released`]. The watch is closed with [`close`].
+///
+/// # Errors
+///
+/// The typed [`Errno`] the stack returned — [`Errno::NotFound`] when `owner`
+/// serves no such socket, [`Errno::PermissionDenied`] for any caller but the
+/// discovery service, or a transport error.
+pub fn watch(
+    owner: ProcId,
+    endpoint: SocketAddr,
+    sock_type: SocketType,
+    deliver_port: u64,
+) -> Result<WatchedEndpoint, Errno> {
+    let request = SocketRequest::Watch {
+        owner,
+        endpoint,
+        sock_type,
+        deliver_port,
+    };
+    let mut buf = [0u8; SocketRequest::HEADER_LEN + PROC_ID_LEN];
+    let mut reply = [0u8; SOCKET_MAX_REPLY];
+    let len = call(&request, &mut buf, &mut reply)?;
+    decode_watch_reply(&reply[..len])
 }
 
 /// Half-close one or both directions of a connected stream socket, keeping
@@ -357,7 +388,8 @@ pub fn leave_multicast(socket: SocketId, group: SocketAddr) -> Result<(), Errno>
 ///
 /// * The raw negative kernel result (as an [`Errno`] via
 ///   [`Errno::from_syscall`]) if the receive fails — [`Errno::WouldBlock`]
-///   once nothing the stack sent is waiting.
+///   once nothing the stack sent is waiting, or after a bounded run of posts
+///   it did not send, which are discarded.
 /// * [`Errno::BadMagic`] / [`Errno::LengthOutOfRange`] / … if the stack's
 ///   message is not a well-formed [`SocketDelivery`].
 pub fn recv(deliver_port: u64, buf: &mut [u8]) -> Result<SocketDelivery<'_>, Errno> {
@@ -374,7 +406,8 @@ pub fn recv(deliver_port: u64, buf: &mut [u8]) -> Result<SocketDelivery<'_>, Err
 ///
 /// * The raw negative kernel result (as an [`Errno`] via
 ///   [`Errno::from_syscall`]) if the receive fails — [`Errno::WouldBlock`]
-///   once nothing the stack sent is waiting.
+///   once nothing the stack sent is waiting, or after a bounded run of posts
+///   it did not send, which are discarded.
 /// * [`Errno::BadMagic`] / [`Errno::LengthOutOfRange`] / … if the stack's
 ///   message is not a well-formed [`SocketEcho`].
 pub fn recv_echo(deliver_port: u64, buf: &mut [u8]) -> Result<SocketEcho<'_>, Errno> {

@@ -1,6 +1,6 @@
 [package]
 name = "tairix-netshare"
-description = "TAIRiX network-share client: the `netshare-v1` requests a program makes of `smbfs` — an endpoint's shares, a mount and its withdrawal, the caller's own mounts — over an injected transport, each request built in a buffer erased once its call returns; how a command line names a share, and the account and credentials file it signs in with (`plans/SMB.md` SMB8, SMB10)."
+description = "TAIRiX network-share client: the `netshare-v1` requests a program makes of `smbfs` — an endpoint's shares, a mount and its withdrawal, the caller's own mounts — over an injected transport, each request built in a buffer erased once its call returns; the account and credentials file a command signs in with (`plans/SMB.md` SMB8, SMB10)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -20,7 +20,7 @@ program = ["dep:tairix-rt", "dep:tairix-procinfo"]
 # The one wire definition of the protocol.
 tairix-abi = { path = "../abi", version = "=0.0.0" }
 # The buffer a request, and the password in it, is built in, erased when the
-# call returns; the decimal a port is written in.
+# call returns; the `getopt` refusal a password must not be echoed in.
 tairix-util = { path = "../util", version = "=0.0.0" }
 
 # For the `program` feature only: the IPC call, the password prompt, and the

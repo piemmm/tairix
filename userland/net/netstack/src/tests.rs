@@ -15,16 +15,17 @@ use tairix_abi::driver::net_ring::{
 };
 use tairix_abi::driver::BufferClass;
 use tairix_abi::net::{
-    decode_bind_reply, decode_send_reply, decode_socket_reply, EchoOutcome, ShutdownHow,
-    SocketAddr, SocketId, SocketRequest, SocketStreamEvent, SocketType, SOCKET_MAX_DATAGRAM,
+    decode_accept_reply, decode_bind_reply, decode_send_reply, decode_socket_reply,
+    decode_watch_reply, EchoOutcome, ShutdownHow, SocketAddr, SocketId, SocketRequest,
+    SocketStreamEvent, SocketType, WatchedEndpoint, SOCKET_MAX_DATAGRAM,
 };
 use tairix_abi::net_ipc::{
-    NetAddrFamily, NetAddrState, NetBondConfigMsg, NetBondMemberRecord, NetBondMode, NetDnsServers,
-    NetIfKind, NetInterfaceConfigMsg, NetInterfaceCountersRecord, NetInterfaceFactsRecord,
-    NetInterfaceRatesRecord, NetInterfaceStateRecord, NetIpv4Config, NetIpv6Config,
-    NetNeighborRecord, NetNeighborState, NetRouteOrigin, NetRouteRecord, NetServerAddr,
-    NetSockProto, NetSockState, NetSocketRecord, NetstackRequest, NetworkSettings, IF_NAME_LEN,
-    MAX_CONNECTION_BUFFER_BYTES, MIN_CONNECTION_BUFFER_BYTES, NETSTACK_LIST_LIMIT_MAX,
+    DiscoveryPosture, NetAddrFamily, NetAddrState, NetBondConfigMsg, NetBondMemberRecord,
+    NetBondMode, NetDnsServers, NetIfKind, NetInterfaceConfigMsg, NetInterfaceCountersRecord,
+    NetInterfaceFactsRecord, NetInterfaceRatesRecord, NetInterfaceStateRecord, NetIpv4Config,
+    NetIpv6Config, NetNeighborRecord, NetNeighborState, NetRouteOrigin, NetRouteRecord,
+    NetServerAddr, NetSockProto, NetSockState, NetSocketRecord, NetstackRequest, NetworkSettings,
+    IF_NAME_LEN, MAX_CONNECTION_BUFFER_BYTES, MIN_CONNECTION_BUFFER_BYTES, NETSTACK_LIST_LIMIT_MAX,
     NETSTACK_MAX_REPLY, NET_BOND_MAX_MEMBERS,
 };
 use tairix_abi::reply::{decode_page_reply, decode_status_reply};
@@ -454,6 +455,7 @@ fn an_interface_renamed_moves_the_count() {
         ipv6: NetIpv6Config::Slaac,
         mtu: 0,
         dns: NetDnsServers::EMPTY,
+        discovery: DiscoveryPosture::Browse,
     };
     stack.apply_interface_config(&msg, t(1)).expect("applied");
     assert!(stack.publish_state(), "the entry was renamed");
@@ -484,7 +486,7 @@ impl DhcpServerNet {
     /// The server's answer to `frame`, when it is a client's DISCOVER or
     /// REQUEST.
     fn answer(&self, frame: &[u8]) -> Option<Vec<u8>> {
-        use tairix_net::dhcp::{self, opt, MessageType};
+        use tairix_net::dhcp::{self, opt, server, MessageType};
         let eth = tairix_net::eth::EthernetFrame::parse(frame)?;
         let (header, _, packet) = tairix_net::ipv4::Ipv4Header::parse(eth.payload)?;
         let pseudo = tairix_net::udp::Pseudo::V4 {
@@ -498,8 +500,8 @@ impl DhcpServerNet {
             return None;
         }
         let message = datagram.payload;
-        let asked = *dhcp_option(message, opt::MESSAGE_TYPE)?.first()?;
-        let reply = if asked == MessageType::Discover.code() {
+        let asked = *server::option_value(message, opt::MESSAGE_TYPE)?.first()?;
+        let message_type = if asked == MessageType::Discover.code() {
             MessageType::Offer
         } else if asked == MessageType::Request.code() {
             self.acked.set(self.acked.get() + 1);
@@ -507,74 +509,30 @@ impl DhcpServerNet {
         } else {
             return None;
         };
-        let mut reply_message = vec![0u8; dhcp::OPTIONS_OFFSET];
-        reply_message[0] = dhcp::OP_BOOTREPLY;
-        reply_message[1] = dhcp::HTYPE_ETHERNET;
-        reply_message[2] = dhcp::HLEN_ETHERNET;
-        reply_message[dhcp::XID_OFFSET..dhcp::XID_OFFSET + 4]
-            .copy_from_slice(message.get(dhcp::XID_OFFSET..dhcp::XID_OFFSET + 4)?);
-        reply_message[dhcp::YIADDR_OFFSET..dhcp::YIADDR_OFFSET + 4].copy_from_slice(&V4_A.octets());
-        reply_message[dhcp::CHADDR_OFFSET..dhcp::CHADDR_OFFSET + 6].copy_from_slice(&MAC_A.0);
-        reply_message[dhcp::BOOTP_HEADER_LEN..dhcp::OPTIONS_OFFSET]
-            .copy_from_slice(&dhcp::MAGIC_COOKIE);
+        let xid = u32::from_be_bytes(
+            message
+                .get(dhcp::XID_OFFSET..dhcp::XID_OFFSET + 4)?
+                .try_into()
+                .ok()?,
+        );
         let servers: Vec<u8> = self.ntp.iter().flat_map(Ipv4Addr::octets).collect();
-        for (code, data) in [
-            (opt::MESSAGE_TYPE, &[reply.code()][..]),
-            (opt::SERVER_ID, &V4_B.octets()[..]),
-            (opt::SUBNET_MASK, &[255, 255, 255, 0][..]),
-            (opt::LEASE_TIME, &3600u32.to_be_bytes()[..]),
-            (opt::NTP_SERVER, &servers[..]),
-        ] {
-            reply_message.push(code);
-            reply_message.push(u8::try_from(data.len()).ok()?);
-            reply_message.extend_from_slice(data);
-        }
-        reply_message.push(opt::END);
-        broadcast_from_server(&reply_message)
+        let (server_id, lease) = (V4_B.octets(), 3600u32.to_be_bytes());
+        let reply = server::ServerReply {
+            message_type,
+            xid,
+            your_addr: V4_A,
+            chaddr: MAC_A,
+            options: &[
+                (opt::SERVER_ID, &server_id[..]),
+                (opt::SUBNET_MASK, &[255, 255, 255, 0][..]),
+                (opt::LEASE_TIME, &lease[..]),
+                (opt::NTP_SERVER, &servers[..]),
+            ],
+        };
+        let mut reply_message = [0u8; dhcp::MAX_MESSAGE_LEN];
+        let len = server::write_reply(&reply, &mut reply_message).ok()?;
+        server::broadcast(&reply_message[..len], (V4_B, MAC_B), 0)
     }
-}
-
-/// The value of option `code` in a DHCP message's options, past the cookie.
-fn dhcp_option(message: &[u8], code: u8) -> Option<&[u8]> {
-    use tairix_net::dhcp::{opt, OPTIONS_OFFSET};
-    let mut at = OPTIONS_OFFSET;
-    loop {
-        match *message.get(at)? {
-            opt::END => return None,
-            opt::PAD => at += 1,
-            found => {
-                let len = usize::from(*message.get(at + 1)?);
-                let value = message.get(at + 2..at + 2 + len)?;
-                if found == code {
-                    return Some(value);
-                }
-                at += 2 + len;
-            }
-        }
-    }
-}
-
-/// `dhcp` from the server's port on [`V4_B`] to every client's port.
-fn broadcast_from_server(dhcp: &[u8]) -> Option<Vec<u8>> {
-    use tairix_net::dhcp::{CLIENT_PORT, SERVER_PORT};
-    use tairix_net::eth::{write_header, BROADCAST, ETHERNET_HEADER_LEN, ETHERTYPE_IPV4};
-    use tairix_net::ipv4::{Ipv4Header, IPV4_HEADER_LEN};
-    use tairix_net::udp::{Pseudo, PROTOCOL_UDP, UDP_HEADER_LEN};
-    let destination = Ipv4Addr::BROADCAST;
-    let mut datagram = vec![0u8; UDP_HEADER_LEN + dhcp.len()];
-    let pseudo = Pseudo::V4 {
-        source: V4_B,
-        destination,
-    };
-    tairix_net::udp::write(pseudo, SERVER_PORT, CLIENT_PORT, dhcp, &mut datagram).ok()?;
-    let mut frame = vec![0u8; ETHERNET_HEADER_LEN + IPV4_HEADER_LEN + datagram.len()];
-    write_header(&mut frame, BROADCAST, MAC_B, ETHERTYPE_IPV4)?;
-    let packet = frame.get_mut(ETHERNET_HEADER_LEN..)?;
-    Ipv4Header::new(V4_B, destination, PROTOCOL_UDP).write(packet, datagram.len())?;
-    packet
-        .get_mut(IPV4_HEADER_LEN..)?
-        .copy_from_slice(&datagram);
-    Some(frame)
 }
 
 impl Net for DhcpServerNet {
@@ -616,6 +574,7 @@ fn a_renewal_naming_other_time_servers_moves_the_count() {
         ipv6: NetIpv6Config::Disabled,
         mtu: 0,
         dns: NetDnsServers::EMPTY,
+        discovery: DiscoveryPosture::Browse,
     };
     stack.apply_interface_config(&dhcp, t(0)).expect("applied");
     let first = Ipv4Addr::new(192, 168, 66, 1);
@@ -4682,6 +4641,7 @@ fn statically_configured_dns_servers_join_the_resolver_set() {
         ipv6: NetIpv6Config::Slaac,
         mtu: 0,
         dns,
+        discovery: DiscoveryPosture::Browse,
     };
     ns.apply_interface_config(&msg, t(2)).expect("applied");
     let servers = ns.resolver_servers();
@@ -4894,6 +4854,7 @@ fn interface_config_matches_by_mac_and_renames() {
         ipv6: NetIpv6Config::Slaac,
         mtu: 0,
         dns: NetDnsServers::EMPTY,
+        discovery: DiscoveryPosture::Browse,
     };
     stack.apply_interface_config(&msg, t(2)).expect("applied");
     // The MAC-matched interface was renamed to the admin alias.
@@ -4938,6 +4899,7 @@ fn interface_config_matches_by_hardware_node_and_renames() {
         ipv6: NetIpv6Config::Slaac,
         mtu: 0,
         dns: NetDnsServers::EMPTY,
+        discovery: DiscoveryPosture::Browse,
     };
     stack.apply_interface_config(&msg, t(1)).expect("applied");
     assert!(stack.interface(name("net0")).is_none());
@@ -4956,6 +4918,7 @@ fn interface_config_matches_by_hardware_node_and_renames() {
         ipv6: NetIpv6Config::Slaac,
         mtu: 0,
         dns: NetDnsServers::EMPTY,
+        discovery: DiscoveryPosture::Browse,
     };
     assert_eq!(
         stack.apply_interface_config(&miss, t(1)),
@@ -4978,6 +4941,7 @@ fn interface_config_applies_by_alias_and_overrides_mtu() {
         ipv6: NetIpv6Config::Slaac,
         mtu: 9000,
         dns: NetDnsServers::EMPTY,
+        discovery: DiscoveryPosture::Browse,
     };
     stack.apply_interface_config(&msg, t(2)).expect("applied");
     let iface = stack.interface(name("wan")).expect("still wan");
@@ -4999,6 +4963,7 @@ fn interface_config_dhcp_starts_and_stops_the_client() {
         ipv6: NetIpv6Config::Disabled,
         mtu: 0,
         dns: NetDnsServers::EMPTY,
+        discovery: DiscoveryPosture::Browse,
     };
     stack.apply_interface_config(&dhcp, t(1)).expect("applied");
     {
@@ -5028,6 +4993,7 @@ fn interface_config_dhcp_starts_and_stops_the_client() {
         ipv6: NetIpv6Config::Disabled,
         mtu: 0,
         dns: NetDnsServers::EMPTY,
+        discovery: DiscoveryPosture::Browse,
     };
     stack
         .apply_interface_config(&static_cfg, t(3))
@@ -5053,6 +5019,7 @@ fn interface_config_dhcp6_starts_and_stops_the_client() {
         ipv6: NetIpv6Config::Dhcp,
         mtu: 0,
         dns: NetDnsServers::EMPTY,
+        discovery: DiscoveryPosture::Browse,
     };
     stack.apply_interface_config(&dhcp6, t(1)).expect("applied");
     assert!(
@@ -5081,6 +5048,7 @@ fn interface_config_dhcp6_starts_and_stops_the_client() {
         ipv6: NetIpv6Config::Slaac,
         mtu: 0,
         dns: NetDnsServers::EMPTY,
+        discovery: DiscoveryPosture::Browse,
     };
     stack
         .apply_interface_config(&slaac, t(3))
@@ -5111,6 +5079,7 @@ fn interface_config_assigns_a_static_ipv6_address() {
         },
         mtu: 0,
         dns: NetDnsServers::EMPTY,
+        discovery: DiscoveryPosture::Browse,
     };
     stack.apply_interface_config(&msg, t(2)).expect("applied");
     let has_addr = stack
@@ -5153,6 +5122,7 @@ fn interface_config_reports_the_rename_it_performs() {
         ipv6: NetIpv6Config::Disabled,
         mtu: 0,
         dns: NetDnsServers::EMPTY,
+        discovery: DiscoveryPosture::Browse,
     };
     // The first apply renames the MAC-matched `net0` to its admin alias.
     let renamed = stack.apply_interface_config(&msg, t(2)).expect("applied");
@@ -5181,6 +5151,7 @@ fn interface_config_disables_both_families() {
                 ipv6: NetIpv6Config::Slaac,
                 mtu: 0,
                 dns: NetDnsServers::EMPTY,
+                discovery: DiscoveryPosture::Browse,
             },
             t(2),
         )
@@ -5195,6 +5166,7 @@ fn interface_config_disables_both_families() {
                 ipv6: NetIpv6Config::Disabled,
                 mtu: 0,
                 dns: NetDnsServers::EMPTY,
+                discovery: DiscoveryPosture::Browse,
             },
             t(3),
         )
@@ -5215,6 +5187,7 @@ fn interface_config_not_found_for_an_unknown_mac() {
         ipv6: NetIpv6Config::Slaac,
         mtu: 0,
         dns: NetDnsServers::EMPTY,
+        discovery: DiscoveryPosture::Browse,
     };
     assert_eq!(
         stack.apply_interface_config(&msg, t(2)),
@@ -5240,6 +5213,7 @@ fn interface_config_leaves_state_untouched_on_a_refusal() {
                 ipv6: NetIpv6Config::Slaac,
                 mtu: 0,
                 dns: NetDnsServers::EMPTY,
+                discovery: DiscoveryPosture::Browse,
             },
             t(2),
         )
@@ -5258,6 +5232,7 @@ fn interface_config_leaves_state_untouched_on_a_refusal() {
         ipv6: NetIpv6Config::Slaac,
         mtu: 0,
         dns: NetDnsServers::EMPTY,
+        discovery: DiscoveryPosture::Browse,
     };
     assert_eq!(
         stack.apply_interface_config(&bad, t(3)),
@@ -5295,6 +5270,7 @@ fn interface_config_is_idempotent() {
         },
         mtu: 0,
         dns: NetDnsServers::EMPTY,
+        discovery: DiscoveryPosture::Browse,
     };
     stack.apply_interface_config(&msg, t(2)).expect("first");
     stack
@@ -5349,6 +5325,7 @@ fn interface_config_rejects_an_alias_already_taken() {
         ipv6: NetIpv6Config::Slaac,
         mtu: 0,
         dns: NetDnsServers::EMPTY,
+        discovery: DiscoveryPosture::Browse,
     };
     assert_eq!(
         stack.apply_interface_config(&msg, t(1)),
@@ -5503,6 +5480,7 @@ fn two_member_bond() -> Netstack {
                 ipv6: NetIpv6Config::Disabled,
                 mtu: 0,
                 dns: NetDnsServers::EMPTY,
+                discovery: DiscoveryPosture::Browse,
             },
             t(0),
         )
@@ -5629,6 +5607,7 @@ fn receive_only_wan() -> Netstack {
                 ipv6: NetIpv6Config::Disabled,
                 mtu: 0,
                 dns: NetDnsServers::EMPTY,
+                discovery: DiscoveryPosture::Browse,
             },
             t(0),
         )
@@ -5902,6 +5881,7 @@ fn a_bond_member_refuses_direct_addressing() {
         ipv6: NetIpv6Config::Disabled,
         mtu: 0,
         dns: NetDnsServers::EMPTY,
+        discovery: DiscoveryPosture::Browse,
     };
     assert_eq!(
         stack.apply_interface_config(&msg, t(3)),
@@ -6077,6 +6057,7 @@ fn composing_a_bond_reports_a_bring_up_not_a_failover() {
                 ipv6: NetIpv6Config::Disabled,
                 mtu: 0,
                 dns: NetDnsServers::EMPTY,
+                discovery: DiscoveryPosture::Browse,
             },
             t(0),
         )
@@ -6469,7 +6450,18 @@ fn a_listener_and_its_children_are_priced_against_the_owners_share() {
             &mut response,
         )
         .expect("a connection was ready");
-    let child = decode_socket_reply(&response[..reply.len]).expect("child id");
+    let accepted = decode_accept_reply(&response[..reply.len]).expect("a connection");
+    assert_eq!(
+        accepted.peer,
+        sockaddr_v4(V4_B, PEER_PORT),
+        "the accept names the peer it came from"
+    );
+    assert_eq!(
+        accepted.local,
+        sockaddr_v4(V4_A, PORT),
+        "and the local address it reached"
+    );
+    let child = accepted.socket;
     let window = fx
         .svc
         .send_window_of(child)
@@ -6540,7 +6532,7 @@ fn accept_refuses_a_delivery_port_the_caller_does_not_own() {
     let reply = fx
         .serve(accept(0x6000), &mut response)
         .expect("the refused connection is still pending");
-    assert!(decode_socket_reply(&response[..reply.len]).is_ok());
+    assert!(decode_accept_reply(&response[..reply.len]).is_ok());
 }
 
 #[test]
@@ -6678,10 +6670,308 @@ fn the_multicast_dns_port_and_groups_are_reserved_to_the_discovery_service() {
             &mut svc,
             &mut stack,
             &discovery,
-            &query(id, mdns_group_v4())
+            &SocketRequest::Send {
+                socket: id,
+                dest: Some(mdns_group_v4()),
+                interface: Some(name("wan")),
+                payload: b"q",
+            }
         ),
         Ok(())
     );
+}
+
+/// `wan`'s configuration as [`routed_stack`] holds it, at `posture`.
+fn wan_at(posture: DiscoveryPosture) -> NetInterfaceConfigMsg {
+    NetInterfaceConfigMsg {
+        alias: name("wan"),
+        match_mac: Some(MAC_A_OCTETS),
+        match_node: None,
+        ipv4: NetIpv4Config::Static {
+            addr: V4_A.octets(),
+            prefix: 24,
+            gateway: None,
+        },
+        ipv6: NetIpv6Config::Slaac,
+        mtu: 0,
+        dns: NetDnsServers::EMPTY,
+        discovery: posture,
+    }
+}
+
+#[test]
+fn a_discovery_datagram_goes_out_only_by_an_interface_discovery_is_on_for() {
+    let mut svc = socket_service();
+    let mut stack = routed_stack();
+    let discovery = net_caller_as(tairix_abi::system_account::DISCOVERYD_UID, 2);
+    let id = datagram_bound(&mut svc, &mut stack, &discovery, 5353);
+    let query = |interface| SocketRequest::Send {
+        socket: id,
+        dest: Some(mdns_group_v4()),
+        interface,
+        payload: b"q",
+    };
+    let sent = |svc: &mut SocketService, stack: &mut Netstack, interface| {
+        serve_req(svc, stack, &discovery, &query(interface))
+    };
+    assert_eq!(
+        sent(&mut svc, &mut stack, None),
+        Err(Errno::PermissionDenied),
+        "a link not named"
+    );
+    assert_eq!(
+        sent(&mut svc, &mut stack, Some(name("lan"))),
+        Err(Errno::PermissionDenied),
+        "a link not held"
+    );
+    assert_eq!(sent(&mut svc, &mut stack, Some(name("wan"))), Ok(()));
+    stack
+        .apply_interface_config(&wan_at(DiscoveryPosture::Off), t(3))
+        .expect("applied");
+    assert_eq!(
+        sent(&mut svc, &mut stack, Some(name("wan"))),
+        Err(Errno::PermissionDenied),
+        "discovery off there"
+    );
+    stack
+        .apply_interface_config(&wan_at(DiscoveryPosture::Publish), t(4))
+        .expect("applied");
+    assert_eq!(sent(&mut svc, &mut stack, Some(name("wan"))), Ok(()));
+}
+
+#[test]
+fn the_discovery_groups_ride_no_interface_whose_posture_is_off() {
+    let mut svc = socket_service();
+    let mut stack = routed_stack();
+    let discovery = net_caller_as(tairix_abi::system_account::DISCOVERYD_UID, 2);
+    let id = datagram_bound(&mut svc, &mut stack, &discovery, 5353);
+    let join = |group: SocketAddr| SocketRequest::JoinMulticast { socket: id, group };
+    let mdns = v4_addr(224, 0, 0, 251, 0);
+    let wsd = v4_addr(239, 255, 255, 250, 0);
+    let other = v4_addr(239, 1, 2, 3, 0);
+    let rides = |stack: &Netstack, group: SocketAddr| {
+        let mut macs = Vec::new();
+        stack
+            .interface(name("wan"))
+            .expect("wan")
+            .stack()
+            .multicast_macs(&mut macs);
+        let octets = &group.addr;
+        macs.contains(&MacAddress([
+            0x01,
+            0x00,
+            0x5e,
+            octets[1] & 0x7f,
+            octets[2],
+            octets[3],
+        ]))
+    };
+    serve_req(&mut svc, &mut stack, &discovery, &join(mdns)).expect("join");
+    assert!(rides(&stack, mdns));
+    stack
+        .apply_interface_config(&wan_at(DiscoveryPosture::Off), t(3))
+        .expect("applied");
+    assert!(!rides(&stack, mdns), "left as discovery went off");
+    serve_req(&mut svc, &mut stack, &discovery, &join(wsd)).expect("join");
+    serve_req(&mut svc, &mut stack, &discovery, &join(other)).expect("join");
+    assert!(!rides(&stack, wsd), "joined while off, it rides nothing");
+    assert!(
+        rides(&stack, other),
+        "a group discovery does not own is unaffected"
+    );
+    assert_eq!(
+        stack.state_records(0, 1)[0].discovery,
+        DiscoveryPosture::Off,
+        "the posture is the interface's state"
+    );
+    stack
+        .apply_interface_config(&wan_at(DiscoveryPosture::Browse), t(4))
+        .expect("applied");
+    assert!(
+        rides(&stack, mdns) && rides(&stack, wsd),
+        "both ride it again"
+    );
+}
+
+#[test]
+fn a_posture_change_moves_the_interface_state_count() {
+    let mut stack = routed_stack();
+    assert!(stack.publish_state());
+    let before = stack.state_changes();
+    stack
+        .apply_interface_config(&wan_at(DiscoveryPosture::Publish), t(3))
+        .expect("applied");
+    assert!(stack.publish_state(), "the posture moved");
+    assert_eq!(stack.state_changes(), before + 1);
+    assert_eq!(
+        stack.state_records(0, 1)[0].discovery,
+        DiscoveryPosture::Publish
+    );
+}
+
+/// The watch request for `owner`'s socket on `port` of IPv4.
+fn watch_request(owner: u8, port: u16, sock_type: SocketType) -> Vec<u8> {
+    encode_request(&SocketRequest::Watch {
+        owner: ProcId::from_raw([owner; 16]),
+        endpoint: v4_addr(0, 0, 0, 0, port),
+        sock_type,
+        deliver_port: 0x7000,
+    })
+}
+
+/// Serve a watch for `who`, returning what it answered.
+fn watch_as(
+    svc: &mut SocketService,
+    stack: &mut Netstack,
+    who: &Caller,
+    request: &[u8],
+) -> Result<WatchedEndpoint, Errno> {
+    let sink = RecordingSink::new();
+    let mut ent = seeded_entropy();
+    let mut reply = [0u8; 64];
+    let out = svc.serve(stack, who, &sink, &mut ent, request, &mut reply, t(2))?;
+    decode_watch_reply(&reply[..out.len])
+}
+
+/// A listener of `who`'s on IPv4 `port`.
+fn listening(svc: &mut SocketService, stack: &mut Netstack, who: &Caller, port: u16) -> u32 {
+    let id = open_socket(svc, stack, who, SocketType::Stream).expect("open");
+    serve_req(
+        svc,
+        stack,
+        who,
+        &SocketRequest::Bind {
+            socket: id,
+            local: v4_addr(0, 0, 0, 0, port),
+        },
+    )
+    .expect("bind");
+    serve_req(svc, stack, who, &SocketRequest::Listen { socket: id }).expect("listen");
+    id
+}
+
+/// Every release delivered for `watch` by one delivery pass.
+fn releases(svc: &mut SocketService, stack: &mut Netstack, watch: u32) -> usize {
+    let mut told = 0usize;
+    svc.deliver_owed(stack, t(5), &mut |port, frame| {
+        if port == 0x7000
+            && SocketStreamEvent::parse(frame) == Ok(SocketStreamEvent::Released { socket: watch })
+        {
+            told += 1;
+        }
+        Ok(())
+    });
+    told
+}
+
+#[test]
+fn a_watch_is_told_once_when_the_listener_it_watches_closes() {
+    let mut svc = socket_service();
+    let mut stack = routed_stack();
+    let server = net_caller_as(1000, 1);
+    let discovery = net_caller_as(tairix_abi::system_account::DISCOVERYD_UID, 2);
+    let listener = listening(&mut svc, &mut stack, &server, 8445);
+    let request = watch_request(1, 8445, SocketType::Stream);
+    assert_eq!(
+        watch_as(&mut svc, &mut stack, &server, &request),
+        Err(Errno::PermissionDenied),
+        "the discovery service's alone"
+    );
+    let watched = watch_as(&mut svc, &mut stack, &discovery, &request).expect("watched");
+    assert_eq!(watched.local, v4_addr(0, 0, 0, 0, 8445));
+    assert_eq!(
+        watch_as(&mut svc, &mut stack, &discovery, &request),
+        Err(Errno::AlreadyExists)
+    );
+    assert_eq!(releases(&mut svc, &mut stack, watched.watch), 0);
+    serve_req(
+        &mut svc,
+        &mut stack,
+        &server,
+        &SocketRequest::Close { socket: listener },
+    )
+    .expect("close");
+    assert_eq!(releases(&mut svc, &mut stack, watched.watch), 1);
+    assert_eq!(
+        releases(&mut svc, &mut stack, watched.watch),
+        0,
+        "told once"
+    );
+    serve_req(
+        &mut svc,
+        &mut stack,
+        &discovery,
+        &SocketRequest::Close {
+            socket: watched.watch,
+        },
+    )
+    .expect("the watch closes");
+}
+
+#[test]
+fn a_watch_names_only_what_the_port_reaches_and_whose_it_is() {
+    let mut svc = socket_service();
+    let mut stack = routed_stack();
+    let server = net_caller_as(1000, 1);
+    let discovery = net_caller_as(tairix_abi::system_account::DISCOVERYD_UID, 2);
+    listening(&mut svc, &mut stack, &server, 8445);
+    datagram_bound(&mut svc, &mut stack, &server, 8446);
+    for (owner, port, sock_type) in [
+        (3, 8445, SocketType::Stream),
+        (1, 8445, SocketType::Datagram),
+        (1, 8446, SocketType::Stream),
+        (1, 8447, SocketType::Stream),
+    ] {
+        assert_eq!(
+            watch_as(
+                &mut svc,
+                &mut stack,
+                &discovery,
+                &watch_request(owner, port, sock_type)
+            ),
+            Err(Errno::NotFound),
+            "owner {owner} port {port} {sock_type:?}"
+        );
+    }
+    assert!(watch_as(
+        &mut svc,
+        &mut stack,
+        &discovery,
+        &watch_request(1, 8446, SocketType::Datagram)
+    )
+    .is_ok());
+}
+
+#[test]
+fn a_watch_outlives_neither_end() {
+    let mut svc = socket_service();
+    let mut stack = routed_stack();
+    let server = net_caller_as(1000, 1);
+    let discovery = net_caller_as(tairix_abi::system_account::DISCOVERYD_UID, 2);
+    listening(&mut svc, &mut stack, &server, 8445);
+    let watched = watch_as(
+        &mut svc,
+        &mut stack,
+        &discovery,
+        &watch_request(1, 8445, SocketType::Stream),
+    )
+    .expect("watched");
+    svc.reclaim_owner(&mut stack, ProcId::from_raw([1; 16]), t(4));
+    assert_eq!(
+        releases(&mut svc, &mut stack, watched.watch),
+        1,
+        "its owner's exit ends the listener"
+    );
+    listening(&mut svc, &mut stack, &server, 8445);
+    watch_as(
+        &mut svc,
+        &mut stack,
+        &discovery,
+        &watch_request(1, 8445, SocketType::Stream),
+    )
+    .expect("watched again");
+    svc.reclaim_owner(&mut stack, ProcId::from_raw([2; 16]), t(5));
+    assert_eq!(svc.len(), 1, "the watcher's exit takes its watches");
 }
 
 /// WS-Discovery's port and groups are the discovery service's, as multicast
@@ -7444,6 +7734,7 @@ fn a_link_that_stops_being_logical_is_told_as_down() {
                 ipv6: NetIpv6Config::Disabled,
                 mtu: 0,
                 dns: NetDnsServers::EMPTY,
+                discovery: DiscoveryPosture::Browse,
             },
             t(3),
         )
@@ -7878,3 +8169,6 @@ fn a_stream_to_a_link_local_peer_names_its_link() {
         "the SYN leaves by the named link"
     );
 }
+
+#[path = "loopback_tests.rs"]
+mod loopback;

@@ -1914,7 +1914,8 @@ mod program {
             // folder answer is nothing chosen too.
             WindowEvent::PickCancelled { .. }
             | WindowEvent::FolderPicked { .. }
-            | WindowEvent::SubtreePicked { .. } => {
+            | WindowEvent::SubtreePicked { .. }
+            | WindowEvent::PathPicked { .. } => {
                 if app.windows[index].view.document().is_some() {
                     Acted::Idle
                 } else {

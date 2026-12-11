@@ -1820,7 +1820,10 @@ is fuzzed.
     the last piece — a merge once the count exceeds what the chain holds,
     reaches a sixth of the heap and passes the request by 4092 bytes, and
     growth by what keeps a sixth free. Its rules are held to probes run on
-    RISC OS 5.30, and to !Hopper's start-up recorded there and replayed.
+    RISC OS 5.30, and to !Hopper's start-up recorded there and replayed. A
+    module's library begins no heap as it is initialised: called in a
+    privileged mode each block is one of the RMA's, called from its
+    application the heap is begun in the application space, as recorded.
   - `_kernel_swi`, `_kernel_swi_c` and `_kernel_oscli` perform their SWI as
     the program's own, as RISC OS 5.30's library does, through a stub in the
     library's code (`SWI OS_CallASWIR12`), what the call keeps below the

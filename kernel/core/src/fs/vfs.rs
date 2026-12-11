@@ -36,11 +36,12 @@ use super::delegate::{
 };
 use super::listing::{DirPosition, ListEnd};
 use super::mount::{Cover, MountTable, Projection};
-use super::node::{At, Floor, NodeHandle, NodeRef, Start};
+use super::node::{At, Floor, NodeHandle, NodeRef, Start, VolumeNodes};
 use super::path::{
     owned_name, parse_caller_path, spell, CallerPath, Path, Step, TargetStep, MAX_PATH_COMPONENTS,
 };
 use super::perm::{Access, Credentials, Metadata, Mode};
+use super::service::NameGate;
 use super::{BoundedReadError, VfsError};
 
 /// A node's payload: a directory (name → child) or a file (bytes).
@@ -576,6 +577,11 @@ pub(super) trait Drivers {
     /// The published identity of the volume the hold `facts` describe is
     /// of, which every node id it reports carries.
     fn volume(facts: &Self::Facts) -> [u8; 16];
+
+    /// The registration the hold `facts` describe pins under, whose leases a
+    /// name change asks, or `None` where nothing is pinned a lease could be
+    /// held through.
+    fn leases(facts: &Self::Facts) -> Option<&Arc<VolumeNodes>>;
 }
 
 /// The one driver a boot reader holds: it serves the first volume a walk
@@ -616,6 +622,11 @@ impl<F: FilesystemRead + FilesystemSecurity + ?Sized> Drivers for One<'_, F> {
     /// A boot reader's volume publishes no identity.
     fn volume(_facts: &Self::Facts) -> [u8; 16] {
         FileId::NONE.volume
+    }
+
+    /// A boot reader pins nothing a lease could be held through.
+    fn leases(_facts: &Self::Facts) -> Option<&Arc<VolumeNodes>> {
+        None
     }
 }
 
@@ -927,6 +938,7 @@ impl Vfs {
         flags: RenameFlags,
         expect: Option<Expect<'_>>,
         replacing: Option<Expect<'_>>,
+        gate: NameGate<'_>,
     ) -> Result<(), VfsError>
     where
         D: Drivers,
@@ -946,6 +958,7 @@ impl Vfs {
                 && self.mounts().covers().guards(&src.projection, node)
         };
         drivers.hold(serve, |fs, facts| {
+            let gated = |node: NodeId| D::leases(facts).map_or(Ok(()), |volume| gate(volume, node));
             DelegatedFs::bind(fs, &src.projection).rename_places(
                 cred,
                 src.dir.id(),
@@ -955,7 +968,7 @@ impl Vfs {
                 flags,
                 expect.map(|expect| expect.on(D::volume(facts))),
                 replacing.map(|replacing| replacing.on(D::volume(facts))),
-                &guarded,
+                (&guarded, &gated),
             )
         })
     }

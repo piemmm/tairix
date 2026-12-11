@@ -61,7 +61,6 @@ mod program {
     use alloc::vec;
     use alloc::vec::Vec;
 
-    use tairix_abi::driver_store::SystemConfigFile;
     use tairix_abi::net::{SocketAddr, SocketDatagram, SocketDelivery, SocketId};
     use tairix_abi::net_ipc::{ip_from_parts, NetAddrFamily};
     use tairix_abi::rtc_ipc::{self, RtcOp, RtcReading, RTC_ENDPOINT};
@@ -71,14 +70,13 @@ mod program {
     use tairix_log::{Event, EventId, Level};
     use tairix_net::addr::IpAddr;
     use tairix_net::ntp::PORT;
-    use tairix_procinfo::{BoundedTransport, ConfigReading, ListError, WalkStep, ANSWER_WITHIN_NS};
+    use tairix_procinfo::{BoundedTransport, ListError, WalkStep, ANSWER_WITHIN_NS};
     use tairix_resolver::RtDnsTransport;
     use tairix_rng::{FastRng, RandU64};
     use tairix_rt::{LogSink, PrivatePort, WaitSet};
     use tairix_sandbox::host::ParserSandbox;
     use tairix_sandbox::rt::{worker_role, RtLauncher};
     use tairix_sandbox::timesync::TimeSyncService;
-    use tairix_sysconfig::MAX_CONFIG_LEN;
     use tairix_timed::{
         Clock, NetworkTime, Reactor, Reading, RecordStore, Retune, RtcSource, Timed, TimedConfig,
         Transport, Unstarted, Watching, Woken,
@@ -180,9 +178,6 @@ mod program {
 
     impl RecordStore for RtRecordStore {
         fn read(&self) -> Result<Option<Vec<u8>>, Errno> {
-            // One byte past the record's length is read, so a longer document
-            // is refused by the record's own length check rather than read as
-            // its first bytes.
             match tairix_rt::read_path_to_end(RECORD_PATH.as_bytes(), RECORD_LEN) {
                 Ok(bytes) => Ok(Some(bytes)),
                 // A machine that has never synchronised has no record; that
@@ -374,17 +369,6 @@ mod program {
         Ok(servers)
     }
 
-    /// Read the machine configuration as it stands, under this service's own
-    /// filesystem authority, so no relay stands between the operator's
-    /// servers and the clock.
-    fn read_config() -> ConfigReading {
-        let document = SystemConfigFile::System
-            .read_effective(|path| tairix_rt::read_document(path.as_bytes(), MAX_CONFIG_LEN));
-        tairix_procinfo::config_reading_of(
-            document.as_ref().map(Option::as_deref).map_err(|&err| err),
-        )
-    }
-
     /// Watch `topic`'s notice under `token`, answering whether it is watched;
     /// one that is not is recorded, since what it announces then waits for a
     /// restart.
@@ -440,13 +424,13 @@ mod program {
         while let Some(reading) = reactor.next_reading(tairix_rt::clock_get()) {
             match reading {
                 Reading::Record => {
-                    stored = reactor.take_record(RtRecordStore.read());
+                    stored = reactor.take_record(RtRecordStore.read(), tairix_rt::clock_get());
                     if stored.is_some() {
                         leave_mounts(set);
                     }
                 }
                 Reading::Configuration => {
-                    let reading = read_config();
+                    let reading = tairix_procinfo::config_reading();
                     if reactor.take_config(tairix_rt::clock_get(), reading) {
                         record(
                             CONFIG_REFUSED,
@@ -611,7 +595,7 @@ mod program {
             )),
             Retune::Keep | Retune::Off | Retune::Refresh(_) => None,
         };
-        let mut service = unstarted.start(stored.unwrap_or(SyncRecord::EMPTY), network);
+        let mut service = unstarted.start(stored, network);
 
         let mut scratch = vec![0u8; SocketDatagram::MAX_WIRE_LEN];
         let mut token = 0u64;

@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use tairix_abi::driver::filesystem::VolumeStats;
 use tairix_abi::stdinfo::{Human, Severity, StdInfoKind, StdInfoRecord, Suggestion};
 use tairix_abi::sysinfo::{MountRecord, ViewBindingRecord, VolumeClass};
-use tairix_abi::volume::FormatName;
+use tairix_abi::volume::{FormatName, Spelling};
 use tairix_help::{own_short_help, HelpSource};
 use tairix_procinfo::{field_lossy, source_text, Namespace, Transport, VolumeBytes};
 use tairix_util::size::{blocks_ceil, format_human, format_u128, SizeScale, SIZE_TEXT_MAX};
@@ -269,7 +269,7 @@ fn filtered_in(options: &Options, fs: &Fs) -> bool {
     let named = |names: &[String]| {
         names
             .iter()
-            .any(|name| FormatName::names(name, fs.fstype.as_bytes(), true))
+            .any(|name| FormatName::names(name, fs.fstype.as_bytes(), Spelling::Exact))
     };
     if named(&options.exclude_types) {
         return false;
@@ -1004,6 +1004,58 @@ mod tests {
             )
         };
         assert_eq!(result, Err(DfError::NothingProcessed));
+    }
+
+    /// A share's format is named by `mount.cifs`'s spellings too, so `-t` and
+    /// `-x` take `smb` and `cifs` for `smb3`, exactly as spelled, and no
+    /// near miss.
+    #[test]
+    fn a_format_is_selected_by_its_aliases_as_spelled() {
+        let fixture = Fixture::new(
+            alloc::vec![
+                record("ARXFSRoot", "/", "arxfs", usage(512, 4096, 2048, 2032), 1),
+                record(
+                    "//nas/share",
+                    "/Storage/share",
+                    "smb3",
+                    usage(512, 64, 32, 32),
+                    2
+                ),
+            ],
+            alloc::vec![
+                view("/", "/", 1),
+                view("/Storage", "", 0),
+                view("/Storage/share", "/", 2),
+            ],
+        );
+        for kept in ["smb3", "smb", "cifs"] {
+            let (clean, out, _, _) = run_case(&["-t", kept], &fixture, &MemProbe::new(&[]));
+            assert!(clean, "{kept}");
+            assert!(
+                out.contains("/Storage/share") && !out.contains("ARXFSRoot"),
+                "{kept}"
+            );
+        }
+        for dropped in ["smb", "cifs"] {
+            let (_, out, _, _) = run_case(&["-x", dropped], &fixture, &MemProbe::new(&[]));
+            assert!(
+                !out.contains("/Storage/share") && out.contains("ARXFSRoot"),
+                "{dropped}"
+            );
+        }
+        for missed in ["SMB", "cif", "smb2"] {
+            let command = parse(&["-t", missed]).expect("parse");
+            let result = run(
+                command,
+                None,
+                &fixture,
+                &MemProbe::new(&[]),
+                &NoHelp,
+                &MemOut::default(),
+                &MemOut::default(),
+            );
+            assert_eq!(result, Err(DfError::NothingProcessed), "{missed}");
+        }
     }
 
     #[test]

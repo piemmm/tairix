@@ -46,7 +46,8 @@ continue avec le reste. Les options GNU `--output`, `--sync` et
 - `-T, --print-type` — ajouter la colonne du type de système de
   fichiers.
 - `-t, --type <type>` — ne rapporter que les systèmes de fichiers du
-  type `type` (répétable).
+  type `type` (répétable). Un type est nommé tel que `mount` le liste ou
+  par un autre de ses noms : `smb` et `cifs` désignent `smb3`.
 - `-x, --exclude-type <type>` — omettre les systèmes de fichiers du
   type `type` (répétable).
 - `-i, --inodes` — rapporter les comptes d'inœuds au lieu de

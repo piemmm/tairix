@@ -35,10 +35,8 @@ nell'elenco stesso.
 
 Il formato lungo (`-l`) mostra i bit di tipo e permessi, il
 proprietario e il gruppo, la dimensione, una marca temporale e poi il
-nome. Proprietario e gruppo sono identificatori numerici: risolvere i
-nomi degli account richiede il database utenti protetto da capacità, che
-un elenco non deve pretendere; l'output corrisponde quindi al ripiego
-numerico dello strumento GNU (`-n` produce lo stesso). La marca temporale
+nome. Proprietari e gruppi sono mostrati per nome, o per numero quando
+nessun account o gruppo ha quell'identificatore. La marca temporale
 è per impostazione predefinita l'ora di modifica; `-c`, `-u` e `--time`
 scelgono quale delle quattro marche è mostrata (e usata per
 l'ordinamento), e `--time-style` — o `--full-time` — ne fissa il
@@ -120,9 +118,8 @@ virgolettatura dell'elenco, compreso ogni `:` che contiene.
   dimensione e poi nome.
 - `-m` — nomi separati da virgole, distribuiti sulla larghezza
   dell'output.
-- `-n, --numeric-uid-gid` — formato lungo con proprietario e gruppo
-  numerici; implica `-l`. Proprietario e gruppo sono sempre numerici
-  qui (vedi sopra), quindi coincide con `-l`.
+- `-n, --numeric-uid-gid` — formato lungo che mostra per numero ogni
+  proprietario e gruppo; implica `-l`.
 - `-o` — formato lungo senza la colonna del gruppo; implica `-l`.
 - `-p` — aggiungere `/` alle directory.
 - `-N, --literal` — stampare i nomi così come sono, senza virgolette

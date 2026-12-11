@@ -127,24 +127,78 @@ pub fn first_user<T>(
     first_picked(|sink| for_each_user(transport, sink), pick)
 }
 
-/// Collect the whole account directory into an owned `(uid, name)` list,
-/// decoding each name lossily for display.
+/// The account directory's `(uid, name)` pairs for the users `among` names —
+/// sorted ascending — or for every user where it is `None`, each name decoded
+/// lossily for display. An id the directory lists twice keeps its first name,
+/// and the walk stops once every user named has one.
 ///
-/// The convenience form both `top`'s `USER` column and any future
-/// `ls -l`-style owner column consume: a transport failure yields an empty
-/// map (the callers degrade to numeric uids — the honest answer), never a
-/// fabricated name.
+/// What `top`'s `USER` column and `ls -l`'s owner column show: a transport
+/// failure yields nothing (the callers degrade to numeric uids — the honest
+/// answer), never a fabricated name.
 #[must_use]
-pub fn user_names(transport: &dyn Transport) -> Vec<(u32, alloc::string::String)> {
-    let mut names = Vec::new();
-    let walked = for_each_user(transport, |record| {
-        names.push((record.uid, crate::list::field_lossy(record.name_bytes())));
-        Ok(WalkStep::Continue)
-    });
-    if walked.is_err() {
+pub fn user_names(
+    transport: &dyn Transport,
+    among: Option<&[u32]>,
+) -> Vec<(u32, alloc::string::String)> {
+    let mut gathered = Gathered::new(among);
+    if gathered.complete() {
         return Vec::new();
     }
-    names
+    let walked = for_each_user(transport, |record| {
+        Ok(gathered.keep(record.uid, record.name_bytes()))
+    });
+    gathered.finish(walked)
+}
+
+/// The names a directory walk keeps for [`user_names`] and [`group_names`].
+struct Gathered<'a> {
+    among: Option<&'a [u32]>,
+    /// Which ids of `among` have a name, by position.
+    named: Vec<bool>,
+    names: Vec<(u32, alloc::string::String)>,
+}
+
+impl<'a> Gathered<'a> {
+    fn new(among: Option<&'a [u32]>) -> Self {
+        Self {
+            among,
+            named: alloc::vec![false; among.map_or(0, <[u32]>::len)],
+            names: Vec::new(),
+        }
+    }
+
+    /// Whether every id asked has a name; never when every id is wanted.
+    fn complete(&self) -> bool {
+        self.among.is_some_and(|ids| self.names.len() == ids.len())
+    }
+
+    /// Keep `id`'s `name` if it is wanted and not yet named, answering whether
+    /// the walk goes on.
+    fn keep(&mut self, id: u32, name: &[u8]) -> WalkStep {
+        let fresh = match self.among {
+            None => true,
+            Some(ids) => ids
+                .binary_search(&id)
+                .is_ok_and(|at| !core::mem::replace(&mut self.named[at], true)),
+        };
+        if fresh {
+            self.names.push((id, crate::list::field_lossy(name)));
+        }
+        if self.complete() {
+            WalkStep::Stop
+        } else {
+            WalkStep::Continue
+        }
+    }
+
+    /// What the walk kept, or nothing when it failed.
+    fn finish(self, walked: Result<(), ListError>) -> Vec<(u32, alloc::string::String)> {
+        if walked.is_ok() {
+            self.names
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 /// Number of [`GroupDirectoryRecord`]s requested per directory page.
@@ -229,23 +283,21 @@ fn first_picked<R, T>(
     Ok(found)
 }
 
-/// Collect the whole group directory into an owned `(gid, name)` list,
-/// decoding each name lossily for display.
-///
-/// The group form of [`user_names`], and degrades the same way: a
-/// transport failure yields an empty map rather than a fabricated name, so
-/// a caller renders numeric gids — the honest answer.
+/// The group directory's `(gid, name)` pairs for the groups `among` names, or
+/// every group: the group form of [`user_names`], degrading the same way.
 #[must_use]
-pub fn group_names(transport: &dyn Transport) -> Vec<(u32, alloc::string::String)> {
-    let mut names = Vec::new();
-    let walked = for_each_group(transport, |record| {
-        names.push((record.gid, crate::list::field_lossy(record.name_bytes())));
-        Ok(WalkStep::Continue)
-    });
-    if walked.is_err() {
+pub fn group_names(
+    transport: &dyn Transport,
+    among: Option<&[u32]>,
+) -> Vec<(u32, alloc::string::String)> {
+    let mut gathered = Gathered::new(among);
+    if gathered.complete() {
         return Vec::new();
     }
-    names
+    let walked = for_each_group(transport, |record| {
+        Ok(gathered.keep(record.gid, record.name_bytes()))
+    });
+    gathered.finish(walked)
 }
 
 /// Read the caller's **own** account record: its name, display name, home,
@@ -347,13 +399,81 @@ mod tests {
     #[test]
     fn user_names_collects_pairs_and_degrades_to_empty_on_failure() {
         let fixture = users(&[record(0, b"root"), record(1000, b"alice")]);
-        let names = user_names(&fixture);
+        let names = user_names(&fixture, None);
         assert_eq!(names.len(), 2);
         assert_eq!(names[0].0, 0);
         assert_eq!(names[0].1, "root");
         assert_eq!(names[1].1, "alice");
 
-        assert!(user_names(&Failing).is_empty());
+        assert!(user_names(&Failing, None).is_empty());
+    }
+
+    /// Asked for some users, the walk keeps those alone and stops once each
+    /// is found; one the directory does not hold is left out.
+    #[test]
+    fn user_names_among_keeps_those_asked_and_stops_when_found() {
+        let fixture = users(&[
+            record(0, b"root"),
+            record(1000, b"alice"),
+            record(1001, b"bob"),
+        ]);
+        let names = user_names(&fixture, Some(&[0, 1000]));
+        assert_eq!(
+            names,
+            [
+                (0, alloc::string::String::from("root")),
+                (1000, alloc::string::String::from("alice"))
+            ]
+        );
+        assert_eq!(
+            user_names(&fixture, Some(&[1001, 4242])),
+            [(1001, alloc::string::String::from("bob"))]
+        );
+        assert!(user_names(&fixture, Some(&[])).is_empty());
+        assert_eq!(
+            fixture.seen.borrow().len(),
+            2,
+            "nothing asked, nothing read"
+        );
+    }
+
+    #[test]
+    fn a_name_walk_ends_at_the_page_naming_the_last_id_asked() {
+        let records: Vec<_> = (0..200).map(|uid| record(uid, b"user")).collect();
+        let fixture = users(&records);
+        assert_eq!(user_names(&fixture, Some(&[3, 70])).len(), 2);
+        assert_eq!(fixture.seen.borrow().len(), 2, "stopped in the second page");
+        assert_eq!(user_names(&fixture, None).len(), 200);
+        assert_eq!(fixture.seen.borrow().len(), 2 + 4);
+    }
+
+    #[test]
+    fn an_id_listed_twice_keeps_its_first_name_and_the_walk_goes_on() {
+        let fixture = users(&[
+            record(10, b"devmgr"),
+            record(10, b"devmgr-again"),
+            record(1000, b"alice"),
+            record(1001, b"bob"),
+        ]);
+        assert_eq!(
+            user_names(&fixture, Some(&[10, 1001])),
+            [
+                (10, alloc::string::String::from("devmgr")),
+                (1001, alloc::string::String::from("bob"))
+            ]
+        );
+        let groups = groups(&[
+            group(7, b"wheel"),
+            group(7, b"wheel-again"),
+            group(9, b"audio"),
+        ]);
+        assert_eq!(
+            group_names(&groups, Some(&[7, 9])),
+            [
+                (7, alloc::string::String::from("wheel")),
+                (9, alloc::string::String::from("audio"))
+            ]
+        );
     }
 
     #[test]
@@ -425,12 +545,16 @@ mod tests {
         assert_eq!(*seen.borrow(), usize::from(GROUP_DIRECTORY_PAGE) + 1);
 
         let fixture = groups(&[group(0, b"system"), group(100, b"storage")]);
-        let names = group_names(&fixture);
+        let names = group_names(&fixture, None);
         assert_eq!(names.len(), 2);
         assert_eq!(names[1], (100, alloc::string::String::from("storage")));
+        assert_eq!(
+            group_names(&fixture, Some(&[100])),
+            [(100, alloc::string::String::from("storage"))]
+        );
         // A transport failure degrades to numeric gids, never a fabricated
         // name.
-        assert!(group_names(&Failing).is_empty());
+        assert!(group_names(&Failing, None).is_empty());
     }
 
     #[test]

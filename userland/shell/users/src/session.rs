@@ -8,11 +8,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use tairix_abi::users_admin::{
-    decode_group_list, decode_user_list, gid_list_into, grant_list_into, AccountStateCode,
-    CreateUser, UsersAdminRequest, USERS_ADMIN_MAX_REQUEST,
+    decode_group_list, decode_user_list, gid_list_into, grant_list_into, CreateUser,
+    UsersAdminRequest, USERS_ADMIN_MAX_REQUEST,
 };
 use tairix_abi::CapabilityId;
-use tairix_useradmin::{refusal, AdminChannel};
+use tairix_useradmin::{refusal, render_grants, sign_in_word, state_word, AdminChannel};
 use tairix_users::{
     default_home, PasswordRecord, Salt, DEFAULT_ITERATIONS, DEFAULT_SHELL, MAX_DB_LEN,
     SESSION_BASELINE,
@@ -26,8 +26,9 @@ pub trait ToolIo {
     fn write_line(&mut self, line: &str);
     /// Write one line to standard error.
     fn error_line(&mut self, line: &str);
-    /// Print `prompt` (no newline) and read one echoed line; `None` on
-    /// end-of-input.
+    /// Print `prompt` (no newline) and read one echoed line; `None` where no
+    /// more can be read — end-of-input, or a terminal or memory failure the
+    /// implementation has already stated.
     fn read_line(&mut self, prompt: &str) -> Option<String>;
     /// Print `prompt` (no newline) and read one line with terminal echo off,
     /// into a buffer erased when it is dropped.
@@ -210,30 +211,23 @@ fn list_users(io: &mut dyn ToolIo, channel: &dyn AdminChannel) {
         io.error_line("users: malformed response");
         return;
     };
-    io.write_line("NAME                             UID        GID        STATE   GRANTS");
+    io.write_line(
+        "NAME                             UID        GID        STATE   SMB         GRANTS",
+    );
     for entry in entries {
         let Ok(entry) = entry else {
             io.error_line("users: malformed response");
             return;
         };
-        let mut grants = String::new();
-        for cap in entry.grants.iter() {
-            if !grants.is_empty() {
-                grants.push(',');
-            }
-            grants.push_str(cap.name().unwrap_or("CAP_?"));
-        }
+        let grants: Vec<CapabilityId> = entry.grants.iter().collect();
         io.write_line(&format!(
-            "{:<32} {:<10} {:<10} {:<7} {}",
+            "{:<32} {:<10} {:<10} {:<7} {:<11} {}",
             entry.username,
             entry.uid,
             entry.primary_gid,
-            match entry.state {
-                AccountStateCode::Active => "active",
-                AccountStateCode::Locked => "locked",
-                AccountStateCode::NoLogin => "nologin",
-            },
-            grants,
+            state_word(entry.state),
+            sign_in_word(entry.smb_sign_in),
+            render_grants(&grants),
         ));
     }
 }

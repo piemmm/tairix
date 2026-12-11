@@ -486,7 +486,7 @@ impl Volume {
     /// Remove the name `path` as `who`, under `flags`.
     pub fn unlink(&self, who: Caller, path: &str, flags: UnlinkFlags) -> Result<(), Errno> {
         self.service
-            .unlink(who.uid, &who.caps, root(path), flags, None)
+            .unlink(who.uid, &who.caps, root(path), flags, None, &|_, _| Ok(()))
     }
 
     /// Move `src` to `dst` as `who`.
@@ -498,6 +498,7 @@ impl Volume {
             root(dst),
             RenameFlags::empty(),
             None,
+            &|_, _| Ok(()),
         );
         self.settle();
         moved

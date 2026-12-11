@@ -82,6 +82,25 @@ fn the_grant_ceiling_is_long_only_so_it_cannot_collide_with_shadow_utils() {
 }
 
 #[test]
+fn smb_sign_in_is_long_only_and_takes_on_or_off() {
+    assert_eq!(
+        changes(&["--smb-sign-in", "on", "ada"]).smb_sign_in,
+        Some(true)
+    );
+    assert_eq!(
+        changes(&["--smb-sign-in=off", "ada"]).smb_sign_in,
+        Some(false)
+    );
+    for bad in ["yes", "", "On"] {
+        assert_eq!(
+            parse(&["--smb-sign-in", bad, "ada"]),
+            Err(UsageError::Usage),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
 fn the_help_switches_win_immediately() {
     for flag in ["-h", "-?", "--help"] {
         assert_eq!(parse(&[flag]), Ok(Command::Help));

@@ -87,15 +87,33 @@ unmounting are the file manager's and the `mount` command's — and a volume
 whose format keeps no fixed capacity says so rather than showing a bar. `df`
 reports the same figures at a shell.
 
-**Sharing** lists the network shares you can see connected, in the order
+**Sharing** has three panes. *Sharing* lists the services this computer
+offers other computers, each with a box that turns it on or off for good and
+a word for how it stands; turning one on or off asks for an account that may.
+*Options…* beside a service opens its own pane.
+
+*File Sharing* lists the folders this computer shares. For each one you choose
+how far each account and group, and everyone else, may reach it — *Read &
+Write*, *Read Only* or *No Access* — and no one reaches further than the
+folder's own permissions allow. *Add folder…* shares another folder inside
+/Users or /Storage, and *Remove share* stops sharing one. *SMB SIGN-IN* sets
+which accounts may sign in to these shares from another computer: *Show
+Accounts…* reads them, and an account you turn on can sign in once it next
+signs in here, or at once if you type its password. Sign-in can be turned on
+only for an active account on an encrypted system disk. Changes wait for
+*Apply*, which asks for an account that may make them and changes either the
+shares or one account's sign-in at a time. The pane shows the address other
+computers reach this one at.
+
+*Network Shares* lists the network shares you can see connected, in the order
 you would look them up — each one's name, the computer it is on, where it is
-shown, whether it is read only or *shared by an administrator*, and
-whether its server is *connected*, *reconnecting*,
-*unreachable* or *degraded* — and sets the oldest SMB version any share may
-be reached with, which waits for *Apply* and asks for an account that may
-change it. Every connection is encrypted whichever version is chosen. Connect
-a share with `mount` and disconnect it with `unmount`; this computer itself
-offers nothing to other machines yet.
+shown, whether it is read only or *shared by an administrator*, and whether
+its server is *connected*, *reconnecting*, *unreachable* or *degraded*, or the
+share is *unavailable (lost)* and must be connected again — and sets the
+oldest SMB version any share may be reached with, which waits for *Apply* and
+asks for an account that may change it. Every connection is encrypted
+whichever version is chosen. Connect a share with `mount` and disconnect it
+with `unmount`.
 
 **Files** sets how the file manager works: where a new window opens and how
 it shows and orders what it lists, whether it shows the places rail and the

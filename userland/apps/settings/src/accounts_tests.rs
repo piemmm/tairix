@@ -10,7 +10,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use tairix_abi::sysinfo::{SelfAccountRecord, SelfAccountText};
-use tairix_abi::users_admin::AccountStateCode;
+use tairix_abi::users_admin::{AccountStateCode, SmbSignInState};
 use tairix_abi::CapabilityId;
 use tairix_controls::testkit::keystroke;
 use tairix_controls::{FieldControl, Keystroke, ValidationState};
@@ -29,7 +29,7 @@ use crate::accounts::{AccountFacts, OwnAccount, Roster};
 use crate::form::Composition;
 use crate::registry::Board;
 use crate::registry::{Pane, PaneBacking, PaneContent};
-use crate::shell::{Authorised, Shell};
+use crate::shell::{Authorised, Shell, ShellOutcome};
 use crate::test_support::{
     asked_task, band_line, captions, click, damage, labels, opaque, press_band, row_at, row_for,
     rows, showing, stated, task_words, theme, value_of, WIDE,
@@ -84,6 +84,7 @@ fn account(name: &str, uid: u32, state: AccountStateCode) -> Account {
         shell: String::from("/System/Commands/elsh.app/Run"),
         grants: alloc::vec![CapabilityId::FS_ACCESS],
         state,
+        smb_sign_in: SmbSignInState::Off,
     }
 }
 
@@ -99,6 +100,7 @@ fn service(name: &str, uid: u32) -> Account {
         shell: String::from("none"),
         grants: alloc::vec![CapabilityId::DRV_LOAD],
         state: AccountStateCode::NoLogin,
+        smb_sign_in: SmbSignInState::Unavailable,
     }
 }
 
@@ -668,6 +670,20 @@ fn a_password_is_hashed_here_and_only_the_record_rides_the_command_line() {
         !argv.iter().any(|arg| arg.contains("correct horse")),
         "no plaintext rides the command line: {argv:?}"
     );
+}
+
+#[test]
+fn applying_a_password_hashes_nothing_on_the_windows_thread() {
+    let mut shell = showing_listing(&[account("ada", 1000, AccountStateCode::Active)]);
+    let (group, row) = row_at(&shell, "ada (1000)", "New password");
+    assert!(shell.type_for_test(group, row, "correct horse"));
+    assert_eq!(press_band(&mut shell, 1), ShellOutcome::DerivePassword);
+    assert!(shell.authorising(), "a second apply waits for this one");
+    assert_eq!(press_band(&mut shell, 1), ShellOutcome::Changed);
+    let mut job = shell.take_password_job().expect("the job, for the worker");
+    assert!(shell.take_password_job().is_none(), "handed over once");
+    let asked = shell.adopt_derived(job.derive()).expect("then asked for");
+    assert!(matches!(asked, SystemTask::SetPassword(_)));
 }
 
 #[test]

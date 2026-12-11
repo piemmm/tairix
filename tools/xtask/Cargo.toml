@@ -88,6 +88,9 @@ tairix-soundtheme = { path = "../../lib/soundtheme", version = "=0.0.0" }
 # lifecycle verticals step their script on.
 tairix-appconf = { path = "../../lib/appconf", version = "=0.0.0" }
 tairix-soundd = { path = "../../userland/system/soundd", version = "=0.0.0", default-features = false }
+# The file server's records of listening and of a tree connected, which its
+# vertical steps its script on.
+tairix-smbd = { path = "../../userland/net/smbd", version = "=0.0.0", default-features = false }
 # `test --qemu` (Stage 2 deliverable) drives the bare-metal integration
 # tests through the audited `tools/qemu` runner. Sharing the runner
 # crate keeps the test-execution contract (`isa-debug-exit`, strict
@@ -116,7 +119,7 @@ tairix-sysconfig = { path = "../../lib/sysconfig", version = "=0.0.0" }
 # `lib/net` protocol engine the guest's netstack drives, run by the
 # harness over the QEMU dgram netdev, configured from the shared
 # `tairix-test-netstack-wire` topology so the two ends cannot drift.
-tairix-net = { path = "../../lib/net", version = "=0.0.0" }
+tairix-net = { path = "../../lib/net", version = "=0.0.0", features = ["test-support"] }
 tairix-test-netstack-wire = { path = "../../tests/integration/netstack_wire", version = "=0.0.0" }
 # The clock-chip fixture instant: the harness pins the emulated RTC to it on
 # the QEMU command line and the guest checks the applied reading against the

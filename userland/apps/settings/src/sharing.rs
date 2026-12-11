@@ -1,6 +1,5 @@
-//! The Sharing pane's discovered plates: the network shares this reader can
-//! see connected, as the mount table states them, and what this computer
-//! offers other machines, which is nothing yet.
+//! The Network Shares pane's discovered plate: the network shares this reader
+//! can see connected, as the mount table states them.
 //!
 //! The one setting the pane stages, the machine's SMB floor, is a declared
 //! machine row (`crate::machine`). A share is connected and disconnected by
@@ -12,32 +11,29 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
-use tairix_abi::netshare_ipc::ShareSource;
 use tairix_abi::sysinfo::{MountAvailability, VolumeClass, VolumeHealth};
 use tairix_controls::{
     Button, ButtonContent, ControlRole, FieldControl, FieldGroup, FieldRow, StatusPill,
 };
 use tairix_procinfo::standing_name;
 use tairix_theme::SignalRole;
-use tairix_util::utf8::{reader_order, shown};
+use tairix_util::utf8::reader_order;
 
 use crate::volumes::VolumeReading;
 
 const SHARES_CAPTION: &str = "NETWORK SHARES";
 /// What the plate's one row says the shares are while it lists none of them.
 pub(crate) const SHARES_LABEL: &str = "Connected shares";
-const LOOKING: &str = "Looking…";
+/// What a row says while the reading it states is on its way.
+pub(crate) const LOOKING: &str = "Looking…";
 const SHARES_FOOTNOTE: &str = "Shares are connected with mount //host/share and disconnected with \
                                unmount //host/share. One you connect is yours alone and lasts \
                                until you disconnect it or log out; one shared by an administrator \
                                others may use too.";
-const SERVED_CAPTION: &str = "THIS COMPUTER";
-const SERVED_LABEL: &str = "Shared with other computers";
 
 /// Every caption and label the pane's discovered plates draw, for the search
 /// index.
-pub(crate) const SHARING_FACTS: &[&str] =
-    &[SHARES_CAPTION, SHARES_LABEL, SERVED_CAPTION, SERVED_LABEL];
+pub(crate) const SHARING_FACTS: &[&str] = &[SHARES_CAPTION, SHARES_LABEL];
 
 /// What the window knows of the network shares the mount table shows the
 /// reader: those the last walk that read the table to its end found, once
@@ -49,7 +45,8 @@ pub(crate) const SHARING_FACTS: &[&str] =
 pub(crate) struct SharesKnown {
     /// The shares, sorted for the reader, or `None` while none has been read.
     pub(crate) shares: Option<Rc<[ShareReading]>>,
-    /// Whether the last walk failed partway, leaving `shares` as last read.
+    /// Whether the last walk failed partway, leaving `shares`, and the volumes
+    /// the Storage pane lists, as last read.
     pub(crate) refused: bool,
 }
 
@@ -73,22 +70,10 @@ impl ShareReading {
     /// The share `volume` is, or `None` for a volume that is not one.
     #[must_use]
     pub fn of(volume: &VolumeReading) -> Option<Self> {
-        if volume.class() != VolumeClass::Network {
-            return None;
-        }
-        let (spelled, cut) = volume.spelled_source();
-        let ellipsis = if cut { "…" } else { "" };
-        // A cut prefix still names its host, and the start of its share.
-        let (share, host) = match ShareSource::parse(spelled) {
-            Some(source) => (
-                format!("{}{ellipsis}", shown(source.share)),
-                shown(&format!("{}", source.host)).into_owned(),
-            ),
-            None => (format!("{}{ellipsis}", shown(spelled)), String::new()),
-        };
+        let name = volume.share()?;
         Some(Self {
-            share,
-            host,
+            share: name.share.clone(),
+            host: name.host.clone(),
             place: String::from(volume.target()),
             read_only: volume.read_only(),
             shared: !volume.private(),
@@ -187,18 +172,20 @@ pub(crate) fn shares_badge(shares: Option<&[ShareReading]>) -> Option<StatusPill
     let shares = shares?;
     let worst = shares
         .iter()
-        .map(|share| share.availability.health())
-        .max()?;
-    if worst == VolumeHealth::Healthy {
+        .map(|share| share.availability)
+        .reduce(MountAvailability::worse_of)?;
+    let health = worst.health();
+    if health == VolumeHealth::Healthy {
         return None;
     }
-    let mut standing = shares
+    let count = shares
         .iter()
-        .filter(|share| share.availability.health() == worst);
-    let first = standing.next()?.availability;
-    let count = 1 + standing.count();
-    let word = standing_name(first, VolumeClass::Network);
-    Some(StatusPill::new(format!("{count} {word}")).with_tone(SignalRole::for_volume_health(worst)))
+        .filter(|share| share.availability == worst)
+        .count();
+    let word = standing_name(worst, VolumeClass::Network);
+    Some(
+        StatusPill::new(format!("{count} {word}")).with_tone(SignalRole::for_volume_health(health)),
+    )
 }
 
 /// The row offering to read the shares again after a walk failed: what
@@ -230,16 +217,4 @@ pub(crate) fn shares_group(known: &SharesKnown, retry: Option<FieldRow>) -> Fiel
         Some(badge) => group.with_badge(badge),
         None => group,
     }
-}
-
-/// The THIS COMPUTER plate: what the machine offers others, which no server
-/// here provides yet.
-#[must_use]
-pub(crate) fn served_group() -> FieldGroup {
-    let offered = FieldRow::new(SERVED_LABEL, FieldControl::Reading(String::from("nothing")))
-        .with_description(
-            "This computer runs no file server, no remote-screen server and no web server, so it \
-             offers nothing to other machines.",
-        );
-    FieldGroup::new(SERVED_CAPTION, alloc::vec![offered])
 }

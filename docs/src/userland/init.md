@@ -168,9 +168,11 @@ dependency blocks, until nothing changes. A chain of `immediate` services
 comes up in one pass; a `notify` service pauses the chain until it announces
 readiness, or until its readiness window closes — 90 seconds unless it
 declares another (`ready_within=<n>s`) — when it is forced down as having
-failed to start (`SERVICE_READY_TIMEOUT`, 9030) and its restart policy
-applies. A start that never came up spends its crash-loop budget however
-long it hung, so a hang cannot relaunch for ever. Every service the manager
+failed to start (`SERVICE_READY_TIMEOUT`, 9030), what is ordered after it
+goes on at once, and its restart policy applies. A start that never came up
+spends its crash-loop budget however long it hung, so a hang cannot relaunch
+for ever. A kill that cannot reach a process still there is sent again each
+second until it lands (`SERVICE_KILL_FAILED`, 9031, stated once). Every service the manager
 reaps runs the fixpoint again, so one that fails for good skips what requires
 it.
 
@@ -242,8 +244,9 @@ PID 1 boots on the vendor layer alone and calls `Init::adopt_overrides` the
 moment the writable root is mounted — it watches the `Mounts` notice, which the
 kernel publishes when the unlocked root's driver registers behind its mounts,
 and confirms the root answers — stopping anything the document disables and
-recording `SERVICE_ENROLMENT_REVOKED`. A root holding no document leaves the
-vendor layer standing. A disabled service therefore runs for the few seconds
+recording `SERVICE_ENROLMENT_REVOKED`, and registering and starting anything
+it enables that the image ships off, recording `SERVICE_ENROLMENT_ADOPTED`. A
+root holding no document leaves the vendor layer standing. A disabled service therefore runs for the few seconds
 before the unlock; nothing is *granted* by the document being unreadable, so
 this is a narrowing that arrives late, not a fail-open. Until the layer is
 adopted every enrolment change is refused (`RecordUnread`, answered `NoData`)
@@ -356,8 +359,19 @@ bounds-checked `ServiceControlRequest` — a `ServiceControlOp` (`start` /
 `stop`) plus a bounded, UTF-8-validated service name — and a status-framed
 reply carrying the resulting `ServiceState`). Persistent enablement
 (`enable`/`disable`, which mutates the enrolment registry) and observability
-(`status`, served through the System Information API, `AGENTS.md` §16.6) are
-separate concerns and are **not** carried on this endpoint.
+(`status`, served through the System Information API) are separate concerns
+and are **not** carried on this endpoint.
+
+A service's standing — whether it is enabled and how it runs, naming no
+process and no principal — is answered on a second reserved endpoint,
+`SERVICE_INTROSPECT_ENDPOINT`, which PID 1 binds restricted to
+`CAP_SYSINFO_INTROSPECT` and serves from the same park: a
+`ServiceIntrospectRequest` naming one service is answered with its
+`ServiceStanding`, and the information service forwards the ungated
+`SERVICE_STATE` query to it ([sysinfo](../abi/sysinfo.md)). Each time a
+service's enrolment or state moves, the manager counts the move and publishes
+the count as the `Services` notice once its turn settles, so a surface
+following a service asks again rather than polling.
 
 The engine side is `Init::control`, which dispatches a decoded request to
 `Init::start_service` (`start`) or `Init::stop` (`stop`). **Authorization is
@@ -589,6 +603,8 @@ plumbing and exhaustively testable.
 | 9011 | `SERVICE_NOT_ENROLLED` | Info  | a discovered bundle was skipped because it is not enrolled |
 | 9029 | `CONDITION_WITHDRAWN`  | Info  | the last ready provider of a condition stopped being ready, so what requires it is held |
 | 9030 | `SERVICE_READY_TIMEOUT` | Warn | a `notify` start did not announce readiness within its window and was forced down |
+| 9031 | `SERVICE_KILL_FAILED` | Error | a kill could not reach a service's process that is still there; it is sent again each second, stated once |
+| 9032 | `SERVICE_ENROLMENT_ADOPTED` | Info | a service the image ships off was registered and started because the administrator's record enables it |
 
 (On-demand-activation and stop/linger events `9012`–`9017`, the restart and
 scope events `9018`–`9020`, the control-surface events `9021`
@@ -672,8 +688,19 @@ account its program runs as, resolved to a uid at parse time:
 A `service`, `enrolled`, or `ondemand` directive may follow its account with
 `key=value` options, the floor's unit metadata: `watchdog=<n>s`,
 `restart=never|on-failure|always`, `requires=<condition>[,…]`,
-`provides=<condition>[,…]`, `ready=immediate|notify`, and
-`after=<service>[,…]`. A provider and an `ondemand` service are
+`provides=<condition>[,…]`, `ready=immediate|notify`,
+`ready_within=<n>s` (a `notify` service's readiness window), and
+`after=<service>[,…]`. An `enrolled` directive may also say `default=off`:
+the image ships the service disabled, so it runs only once an administrator
+enables it — a service another computer reaches, such as the SMB server, ships
+this way; on any other directive it refuses the config (`ConflictingOptions`).
+Any of the three may say `class=<word>`, what kind of service it is — a word
+spelled as a service name is — so a surface can list a kind without keeping a
+list of its own: the services another computer reaches say `class=sharing`,
+and Settings' Sharing pane is whatever answers to that class
+(`Init::class_members`, served ungated as `SysinfoQueryId::SERVICE_CLASS`). A
+service declaring no class is in none.
+A provider and an `ondemand` service are
 `notify`-ready without saying so, since what a provider provides cannot hold
 before it announces it and an on-demand client waits for the endpoint;
 declaring either `immediate` refuses the config (`ConflictingOptions`). An

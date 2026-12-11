@@ -3,7 +3,7 @@ use ::alloc::vec::Vec;
 use super::*;
 use crate::c::stdio::stream::Stream;
 use crate::c::testing::{Client, CODE, FREE, HEAP, RETURN, SLOT_END, STATICS};
-use tairix_riscos_kernel::swi::os::{MODULE, READ_DYNAMIC_AREA};
+use tairix_riscos_kernel::swi::os::{HEAP as OS_HEAP, MODULE, READ_DYNAMIC_AREA};
 use tairix_riscos_kernel::swi::X;
 
 const CURSOR: u32 = FREE + 0x100;
@@ -232,32 +232,145 @@ fn rma_used(client: &mut Client) -> u32 {
     area.r[1] - free.r[3]
 }
 
-#[test]
-fn a_module_s_heap_lies_in_the_rma_and_its_finalisation_gives_it_back() {
+/// The size `OS_Heap` reads of the RMA's block at `block`.
+fn rma_held(client: &mut Client, block: u32) -> u32 {
+    let mut os = client.session.kernel.os();
+    let mut area = Regs::default();
+    area.r[0] = 1;
+    os.perform(X | READ_DYNAMIC_AREA, &mut area)
+        .expect("the RMA");
+    let mut read = Regs::default();
+    read.r[0] = 6;
+    read.r[1] = area.r[0];
+    read.r[2] = block;
+    os.perform(X | OS_HEAP, &mut read)
+        .expect("a block of the RMA");
+    read.r[3]
+}
+
+/// A client of a module's library, called in the privileged mode a
+/// module's initialisation runs in.
+fn module_client() -> Client {
     let mut client = client();
+    client.put(STATICS + kernel_at::MODULE, &[1, 0, 0, 0]);
+    assert!(client.session.kernel.os().caller_privileged());
+    client
+}
+
+fn stdin_of(client: &mut Client) -> Stream {
+    let statics = Statics::of_base(STATICS);
+    Stream::load(&mut client.session.kernel.os(), stream::stdin(statics)).expect("stdin")
+}
+
+/// Recorded on RISC OS 5.30: a module's library begins no heap as it is
+/// initialised, its streams' extra blocks one block of the RMA, and called
+/// in a privileged mode takes each block of the RMA, extended in place.
+#[test]
+fn a_module_s_library_called_in_a_privileged_mode_takes_each_block_from_the_rma() {
+    let mut client = module_client();
+    let start = rma_used(&mut client);
+    client.call(clib_initialise, &[]);
+    assert_eq!(
+        client.word(STATICS + at::HEAP_BASE),
+        0x7FFF_FFFF,
+        "none begun"
+    );
+    let alloc_routine =
+        context::routine(&mut client.session.kernel.os(), Routine::HeapAlloc).expect("routine");
+    assert_eq!(
+        client.word(STATICS + kernel_at::ALLOC),
+        alloc_routine,
+        "stack chunks through it all the same"
+    );
+    let extras = stdin_of(&mut client).extra;
+    assert_eq!(rma_held(&mut client, extras), 0x260);
+    assert_eq!(rma_used(&mut client) - start, 0x260);
+    let block = client.answer(alloc::malloc, &[100]);
+    assert_eq!(rma_held(&mut client, block), 0x80);
+    let used = rma_used(&mut client);
+    client.call(alloc::free, &[block]);
+    assert_eq!(used - rma_used(&mut client), 0x80, "given back");
+    let again = client.answer(alloc::malloc, &[100]);
+    assert_eq!(again, block);
+    let grown = client.answer(alloc::realloc, &[again, 200]);
+    assert_eq!(rma_held(&mut client, grown), 0xE0);
+    let larger = client.answer(alloc::realloc, &[grown, 253]);
+    assert!(
+        rma_held(&mut client, larger) - 4 >= 253,
+        "holding all it was asked for"
+    );
+    assert_eq!(
+        client.word(STATICS + at::HEAP_BASE),
+        0x7FFF_FFFF,
+        "still none"
+    );
+}
+
+#[test]
+fn a_module_s_library_called_in_a_privileged_mode_frees_nothing_the_rma_does_not_hold() {
+    let mut client = module_client();
+    client.call(clib_initialise, &[]);
+    let block = client.answer(alloc::malloc, &[100]);
+    let used = rma_used(&mut client);
+    for stray in [block + 4, HEAP + 8] {
+        assert!(client.outcome(alloc::free, &[stray]).is_ok(), "{stray:#x}");
+    }
+    assert_eq!(rma_used(&mut client), used, "nothing given back");
+    client.call(alloc::free, &[block]);
+    assert_eq!(used - rma_used(&mut client), 0x80, "the block given back");
+}
+
+#[test]
+fn a_module_s_finalisation_gives_back_its_streams_blocks_and_its_workspace() {
+    let mut client = module_client();
     let start = rma_used(&mut client);
     let workspace = client.session.kernel.os().rma_claim(64).expect("claimed");
     let private = FREE + 0x200;
     client.put(private, &workspace.to_le_bytes());
-    client.put(STATICS + kernel_at::MODULE, &[1, 0, 0, 0]);
     client.call(clib_initialise, &[]);
-    let first = client.word(STATICS + at::HEAP_BASE);
-    assert!(first >= SLOT_END, "in the RMA: {first:#x}");
-    let big = client.answer(alloc::malloc, &[40_000]);
-    assert!(big != 0 && big != first + 8, "a second region");
-    client.call(alloc::free, &[big]);
+    let block = client.answer(alloc::malloc, &[40_000]);
+    client.call(alloc::free, &[block]);
     assert!(rma_used(&mut client) > start);
-    client.running_with(&[private]);
-    let (done, _, _) = client.subroutine(clib_finalisemodule);
-    assert!(done.is_ok());
+    assert!(client.outcome(clib_finalisemodule, &[private]).is_ok());
     assert_eq!(
         rma_used(&mut client),
         start,
-        "the heap and the workspace given back"
+        "the streams' blocks and the workspace given back"
     );
     assert_eq!(
         client.word(private),
         0,
         "the private word cleared, so the kernel frees nothing again"
     );
+}
+
+/// Recorded on RISC OS 5.30: whether a module's library takes a block from
+/// the RMA or from its heap is its caller's mode, the heap begun, in the
+/// application space, at the application's first block; initialised again
+/// from the application, it leaves its streams as they were laid.
+#[test]
+fn a_module_s_library_takes_a_block_where_its_caller_s_mode_says() {
+    let mut client = module_client();
+    client.call(clib_initialise, &[]);
+    let laid = stdin_of(&mut client);
+    let from_the_rma = client.answer(alloc::malloc, &[100]);
+    assert_eq!(rma_held(&mut client, from_the_rma), 0x80);
+    client.running();
+    client.call(clib_initialise, &[]);
+    let kept = stdin_of(&mut client);
+    assert_eq!((kept.flag, kept.extra), (laid.flag, laid.extra));
+    assert_eq!(client.answer(alloc::malloc, &[100]), HEAP + 8);
+    assert_eq!(client.word(STATICS + at::HEAP_BASE), HEAP, "begun");
+}
+
+/// Recorded on RISC OS 5.30: a module's library first initialised from its
+/// application lays no streams.
+#[test]
+fn a_module_s_library_initialised_only_from_its_application_lays_no_streams() {
+    let mut client = module_client();
+    client.running();
+    client.call(clib_initialise, &[]);
+    assert_eq!(client.word(STATICS + at::HEAP_BASE), 0x7FFF_FFFF);
+    let stdin = stdin_of(&mut client);
+    assert_eq!((stdin.flag, stdin.extra), (0, 0));
 }

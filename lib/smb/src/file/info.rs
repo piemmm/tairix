@@ -29,21 +29,21 @@ pub enum InfoType {
     File,
     /// The filesystem it is on.
     FileSystem,
+    /// Its security descriptor.
+    Security,
+    /// The volume's quotas.
+    Quota,
 }
 
 impl InfoType {
-    const fn code(self) -> u8 {
+    /// The type's code.
+    #[must_use]
+    pub const fn code(self) -> u8 {
         match self {
             Self::File => 0x01,
             Self::FileSystem => 0x02,
-        }
-    }
-
-    const fn from_code(code: u8) -> Option<Self> {
-        match code {
-            0x01 => Some(Self::File),
-            0x02 => Some(Self::FileSystem),
-            _ => None,
+            Self::Security => 0x03,
+            Self::Quota => 0x04,
         }
     }
 }
@@ -71,6 +71,9 @@ pub enum Class {
     FsAttribute,
     /// `FileFsFullSizeInformation`: the volume's sizes.
     FsFullSize,
+    /// Any other, by its type's code and its number: what a server reads of
+    /// a request for a class this client never asks.
+    Other(u8, u8),
 }
 
 impl Class {
@@ -87,10 +90,11 @@ impl Class {
         Self::FsFullSize,
     ];
 
-    /// The type the class belongs to and its number there: the numbers of
-    /// the two types overlap.
-    const fn codes(self) -> (InfoType, u8) {
-        match self {
+    /// The type the class belongs to and its number there, as their codes:
+    /// the numbers of the types overlap.
+    #[must_use]
+    pub const fn codes(self) -> (u8, u8) {
+        let (info_type, code) = match self {
             Self::Basic => (InfoType::File, 4),
             Self::Standard => (InfoType::File, 5),
             Self::Internal => (InfoType::File, 6),
@@ -101,26 +105,26 @@ impl Class {
             Self::FsVolume => (InfoType::FileSystem, 1),
             Self::FsAttribute => (InfoType::FileSystem, 5),
             Self::FsFullSize => (InfoType::FileSystem, 7),
-        }
-    }
-
-    fn from_codes(info_type: InfoType, code: u8) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|class| class.codes() == (info_type, code))
+            Self::Other(info_type, code) => return (info_type, code),
+        };
+        (info_type.code(), code)
     }
 
     /// Append the type and the number.
     fn write(self, enc: &mut Encoder) {
         let (info_type, code) = self.codes();
-        enc.u8(info_type.code());
+        enc.u8(info_type);
         enc.u8(code);
     }
 
-    /// The type and number next in `r`, as a class this client uses.
+    /// The type and number next in `r`: a class this client names, or any
+    /// other as [`Class::Other`].
     fn read(r: &mut Reader<'_>) -> Result<Self, SmbError> {
-        let info_type = InfoType::from_code(r.u8()?).ok_or(SmbError::Malformed)?;
-        Self::from_codes(info_type, r.u8()?).ok_or(SmbError::Malformed)
+        let codes = (r.u8()?, r.u8()?);
+        Ok(Self::ALL
+            .into_iter()
+            .find(|class| class.codes() == codes)
+            .unwrap_or(Self::Other(codes.0, codes.1)))
     }
 }
 
@@ -139,6 +143,8 @@ pub struct QueryInfoRequest {
     pub output_length: u32,
     /// The open asked about.
     pub file_id: FileId,
+    /// Which parts of a security descriptor are asked for; zero otherwise.
+    pub additional: u32,
 }
 
 impl QueryInfoRequest {
@@ -154,7 +160,7 @@ impl QueryInfoRequest {
         enc.u16(0);
         enc.u16(0);
         enc.u32(0);
-        enc.u32(0);
+        enc.u32(self.additional);
         enc.u32(0);
         enc.bytes(&self.file_id);
         enc.u8(0);
@@ -170,11 +176,14 @@ impl QueryInfoRequest {
         let mut r = structure(message, 41)?;
         let class = Class::read(&mut r)?;
         let output_length = r.u32()?;
-        r.skip(16)?;
+        r.skip(8)?;
+        let additional = r.u32()?;
+        r.skip(4)?;
         Ok(Self {
             class,
             output_length,
             file_id: r.array()?,
+            additional,
         })
     }
 }
@@ -255,13 +264,13 @@ impl SetInfoRequest {
     ///
     /// # Errors
     ///
-    /// [`SmbError::Malformed`] when it is not a well-formed request for a
-    /// class this client sets, [`SmbError::TooLarge`] past [`MAX_INFO`].
+    /// [`SmbError::Malformed`] when it is not a well-formed request,
+    /// [`SmbError::TooLarge`] past [`MAX_SET_INFO`].
     pub fn decode(message: &[u8]) -> Result<Self, SmbError> {
         let mut r = structure(message, 33)?;
         let class = Class::read(&mut r)?;
         let len = usize::try_from(r.u32()?).map_err(|_| SmbError::Malformed)?;
-        if len > MAX_INFO {
+        if len > MAX_SET_INFO {
             return Err(SmbError::TooLarge);
         }
         let offset = usize::from(r.u16()?);
@@ -329,6 +338,10 @@ impl BasicInfo {
     }
 }
 
+/// The FILETIMEs a set uses to stop, and to restore, a time's own updates.
+const STOP_UPDATES: u64 = u64::MAX;
+const RESTORE_UPDATES: u64 = u64::MAX - 1;
+
 /// `FileBasicInformation`, as set: what is left `None` is left unchanged.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct BasicUpdate {
@@ -367,16 +380,19 @@ impl BasicUpdate {
         enc.u32(0);
     }
 
-    /// The class in `buffer`, zero read as unchanged.
+    /// The class in `buffer`, zero read as unchanged, and so the two
+    /// FILETIMEs MS-FSCC reserves to stop and restore a time's own updates,
+    /// which change nothing now.
     ///
     /// # Errors
     ///
-    /// [`SmbError::Malformed`] at any other length.
+    /// [`SmbError::Malformed`] at any other length,
+    /// [`SmbError::TimeOutOfRange`] for a time no `Time64` carries.
     pub fn decode(buffer: &[u8]) -> Result<Self, SmbError> {
         let mut r = exactly(buffer, BasicInfo::LEN)?;
         let mut time = || -> Result<Option<Time64>, SmbError> {
             Ok(match r.u64()? {
-                0 => None,
+                0 | STOP_UPDATES | RESTORE_UPDATES => None,
                 filetime => Some(time_of_filetime(filetime)?),
             })
         };
@@ -578,8 +594,16 @@ pub struct RenameInfo {
     pub target: SharePath,
 }
 
-/// The least a rename's structure may be, padded.
-const RENAME_MIN: usize = 24;
+/// The fixed part of `FileRenameInformation` and `FileLinkInformation`,
+/// before the target's name.
+const RENAME_FIXED: usize = 20;
+
+/// The least a rename's structure may be: its one-character name padded.
+const RENAME_MIN: usize = (RENAME_FIXED + 2).next_multiple_of(8);
+
+/// The most a set request may carry: a rename to the longest path a create
+/// may name.
+pub const MAX_SET_INFO: usize = RENAME_FIXED + 2 * crate::file::name::MAX_PATH_UNITS;
 
 impl RenameInfo {
     /// The class in `buffer`.

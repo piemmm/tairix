@@ -133,6 +133,7 @@ fn user_list_response() -> Vec<u8> {
             shell: "/System/Commands/elsh.app/Run",
             grants,
             state: tairix_abi::users_admin::AccountStateCode::Active,
+            smb_sign_in: tairix_abi::users_admin::SmbSignInState::Waiting,
         })
         .expect("entry fits");
     let len = builder.finish();
@@ -277,6 +278,7 @@ fn listings_render_and_refusals_report_tersely() {
 
     assert!(io.out.iter().any(|line| line.contains("ada")
         && line.contains("active")
+        && line.contains("waiting")
         && line.contains("CAP_FS_ACCESS")));
     assert!(io.out.iter().any(|line| line.contains("system")));
     assert!(io

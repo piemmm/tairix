@@ -90,7 +90,7 @@ The account is the one `-o user=` names, else the one an `-o credentials=`
 file names, else your own, and the password is asked for at the
 terminal, with nothing shown as it is typed, unless the credentials file
 holds the password for that account: a password is never given on the
-command line, nor read from anything but a terminal. A share is mounted for you alone,
+command line, and one typed is read only from a terminal. A share is mounted for you alone,
 whatever owners the server records: its folders are `rwx------` and its
 files `rw-------`, so no one else reaches it through your sign-in. With
 the mount authority (`CAP_FS_MOUNT`), `-o shared` shows it to the storage

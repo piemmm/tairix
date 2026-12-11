@@ -4,7 +4,7 @@ configure — leggere e modificare le impostazioni della macchina
 
 ## SYNOPSIS
 
-`configure [<key> [<value> [<key> <value>]...]]`
+`configure [<key> [<value> [<key> <value>]...] [--expect <key>=<value>]...]`
 
 ## DESCRIPTION
 
@@ -40,6 +40,11 @@ valide e non cambia nulla.
   l'autenticazione, ripiegando sull'accesso testuale su una macchina che
   non può eseguirne una; `text` avvia la shell dell'account — il desktop
   si avvia solo da un accesso grafico.
+- `os.hostname` — un nome host, come `desk` o `desk.example.org`: il
+  nome di questo computer, `tairix` per impostazione predefinita. Le
+  reti impostate per pubblicare annunciano il computer con la prima
+  etichetta del nome, e il suo file server risponde a quell'etichetta;
+  entrambi seguono subito una modifica.
 - `cache.all` — `on` o `off`: l'interruttore principale della cache.
   `on` (il predefinito) lascia che ogni classe di cache sottostante
   segua la propria impostazione; `off` è un tetto che disabilita ogni
@@ -210,8 +215,46 @@ non ha alcun messaggio che ne ritiri una. Un'interfaccia salvata senza
 `match.mac` né `match.node` non può mai essere associata a un
 dispositivo, quindi viene salvata e il rifiuto viene indicato.
 
+Una chiave che non compare in nessuno dei due elenchi viene cercata in un
+terzo registro: le cartelle che questo computer condivide in rete, elencate
+in `/System/Settings/Sharing/shares.conf`. Le sue chiavi si scrivono
+`share.<id>.<setting>`, dove `<id>` è un nome breve che scegliete per la
+condivisione — al massimo 16 caratteri tra lettere minuscole, cifre e `-` —
+e `<setting>` è uno dei seguenti:
+
+- `name` — il nome con cui gli altri computer raggiungono la condivisione:
+  al massimo 80 caratteri, privo di `\ / : * ? " < > |` e di un `$` finale,
+  e diverso dal nome di ogni altra condivisione anche ignorando maiuscole e
+  minuscole.
+- `path` — la cartella condivisa, all'interno di `/Users` o di `/Storage`.
+- `user.<uid>` — `rw`, `ro` o `none`: il livello di accesso alla
+  condivisione dell'account con quell'identificatore utente.
+- `group.<gid>` — lo stesso per i membri di quel gruppo.
+- `others` — lo stesso per ogni altro account.
+
+Il livello di accesso di un account a una condivisione è deciso dalla voce
+dell'account stesso; in sua assenza, dalla voce più generosa tra quelle dei
+suoi gruppi; in assenza anche di queste, da `others`; e senza nemmeno
+quella, l'account non ha accesso. Una condivisione può soltanto restringere
+ciò che un account può fare: un file che l'account non può modificare resta
+invariato anche in una condivisione in cui può scrivere.
+
+Chiunque può leggere le impostazioni delle condivisioni; per modificarle
+serve un amministratore. Come le impostazioni di rete, non hanno valori
+predefiniti, quindi un valore vuoto rimuove un'impostazione, e una
+condivisione di cui si rimuovono tutte le impostazioni non è più condivisa.
+Ogni condivisione richiede un nome e una cartella: una modifica che
+lascerebbe una condivisione senza nome o senza cartella è rifiutata e non si
+salva nulla.
+
 ## OPTIONS
 
+- `--expect <key>=<value>` — modificare `<key>` solo se contiene ancora
+  `<value>`. Se un'altra modifica l'ha cambiata nel frattempo, non viene
+  cambiato assolutamente nulla, e `configure` dice quali impostazioni
+  sono cambiate e che valore hanno ora. Indicarne uno per ogni chiave in
+  base al cui valore attuale si è decisa la modifica; la chiave deve
+  essere una di quelle che la riga di comando imposta.
 - `-h, -?` — mostrare la guida breve di questo comando.
 
 ## EXAMPLES
@@ -237,6 +280,12 @@ dispositivo, quindi viene salvata e il rifiuto viene indicato.
   — passare `wan` dall'indirizzamento statico a DHCP.
 - `configure wan.dns.servers 9.9.9.9,2001:db8::53` — impostare i server
   DNS ricorsivi da usare su `wan`.
+- `configure --expect smb.dialect.floor=3.0 smb.dialect.floor 3.1.1` —
+  alzare il minimo SMB, salvo che qualcun altro l'abbia cambiato prima.
+- `configure share.photos.name 'Family Photos' share.photos.path /Users/ada/Pictures share.photos.others ro`
+  — condividere una cartella che ogni account può leggere.
+- `configure share.photos.user.1001 rw` — permettere all'account con
+  identificatore utente 1001 di modificare i file di quella condivisione.
 
 ## EXIT STATUS
 
@@ -245,8 +294,10 @@ dispositivo, quindi viene salvata e il rifiuto viene indicato.
   esempio il chiamante non può cambiare le impostazioni della macchina,
   o non può leggerne le impostazioni di rete), la chiave è sconosciuta,
   il valore è fuori dall'insieme della chiave, la modifica lascerebbe
-  incoerente la configurazione di rete, oppure l'output non si è potuto
-  consegnare. Anche una riga di comando non compresa termina con `1`.
+  incoerente la configurazione di rete o quella delle condivisioni,
+  un'impostazione non conteneva più il valore indicato da un `--expect`,
+  oppure l'output non si è potuto consegnare. Anche una riga di comando
+  non compresa termina con `1`.
 
 ## ENVIRONMENT
 

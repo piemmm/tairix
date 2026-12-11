@@ -758,6 +758,9 @@ pub struct WindowPane {
     /// one comes back ([`Self::present_deferred`]): in a frame's rows, the
     /// view's after the window's.
     deferred: Option<DamageList>,
+    /// The serial of the present carrying everything drawn so far, `None`
+    /// while a drawing waits for a frame or was dropped unseen.
+    covering: Option<u64>,
 }
 
 /// A view a pane's frames carry, and the picture it is drawn from.
@@ -798,7 +801,17 @@ impl WindowPane {
             view: None,
             ring: FrameRing::new(mode, None),
             deferred: None,
+            covering: None,
         }
+    }
+
+    /// The serial of the present that carries everything drawn into the
+    /// window so far: once the session reports it finished on screen, so is
+    /// all of that. `None` while a drawing waits for a frame to come back, or
+    /// was dropped because nobody could see the window.
+    #[must_use]
+    pub const fn covering(&self) -> Option<u64> {
+        self.covering
     }
 
     /// The view the frames carry, if they carry one.
@@ -1211,6 +1224,7 @@ impl WindowPane {
         let window = self.window;
         if client.is_hidden(window) {
             self.deferred = None;
+            self.covering = None;
             return Ok(());
         }
         if client.present_state(window) == PresentState::InFlight {
@@ -1276,8 +1290,11 @@ impl WindowPane {
             },
         );
         match sent {
-            Ok(true) => Ok(()),
-            Ok(false) => {
+            Ok(Some(serial)) => {
+                self.covering = Some(serial);
+                Ok(())
+            }
+            Ok(None) => {
                 self.defer(&damage);
                 Ok(())
             }
@@ -1298,6 +1315,7 @@ impl WindowPane {
         rows: &DisplayMode,
     ) -> Result<bool, Errno> {
         self.deferred = None;
+        self.covering = None;
         let grant = self.frames.reattach().ok_or(Errno::NotAttached)?;
         if let Err(errno) = client.resize(self.window, grant, FRAME_COUNT, rows, self.view()) {
             // The session never took the fresh region, so none is kept.
@@ -1332,6 +1350,7 @@ impl WindowPane {
 
     /// Keep `damage` for the present a returned frame makes.
     fn defer(&mut self, damage: &DamageList) {
+        self.covering = None;
         let framed = self.framed();
         self.deferred = Some(match self.deferred {
             Some(held) => framed
@@ -1434,6 +1453,7 @@ impl WindowPane {
         self.ring.reset(new_mode, view.as_ref());
         // The fresh region is painted whole.
         self.deferred = None;
+        self.covering = None;
         Fitted::Adopted
     }
 
@@ -1468,6 +1488,7 @@ impl WindowPane {
     pub fn release_frames(&mut self) {
         self.frames.release();
         self.deferred = None;
+        self.covering = None;
     }
 
     /// Close the window.
@@ -1532,6 +1553,17 @@ impl AppWindow {
     /// app-bar declaration, a pick, a menu, a tooltip, a retitle).
     pub fn client(&mut self) -> &mut WindowClient<RtWindowTransport> {
         &mut self.client
+    }
+
+    /// The serial of the present carrying everything drawn into the open
+    /// window so far ([`WindowPane::covering`]), `None` while some of it is
+    /// still to reach the session or no window is open.
+    #[must_use]
+    pub fn covering(&self) -> Option<u64> {
+        self.retained
+            .as_ref()
+            .filter(|held| held.torn.is_none())
+            .and_then(|held| held.pane.covering())
     }
 
     /// Whether a window is open.
@@ -1695,6 +1727,7 @@ impl AppWindow {
         // Nobody can see it; the present after the session asks for it again
         // sends the whole window.
         if self.client.is_hidden(held.pane.id()) {
+            held.pane.covering = None;
             return Ok(Ok(()));
         }
         // Painted whole after either side let the frames go: a paint skipped
@@ -1714,6 +1747,7 @@ impl AppWindow {
         );
         if painted.is_err() {
             held.torn = Some(damage);
+            held.pane.covering = None;
             return Ok(painted);
         }
         if let Err(err) = held.pane.present(&mut self.client, &held.surface, damage) {

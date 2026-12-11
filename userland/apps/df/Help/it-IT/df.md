@@ -44,7 +44,8 @@ continua con il resto. Le opzioni GNU `--output`, `--sync` e
   nasconde.
 - `-T, --print-type` — aggiungere la colonna del tipo di filesystem.
 - `-t, --type <type>` — riportare solo i filesystem del tipo `type`
-  (ripetibile).
+  (ripetibile). Un tipo si indica come lo elenca `mount` o con un altro
+  dei suoi nomi: `smb` e `cifs` indicano `smb3`.
 - `-x, --exclude-type <type>` — omettere i filesystem del tipo
   `type` (ripetibile).
 - `-i, --inodes` — riportare i conteggi degli inode invece dell'uso

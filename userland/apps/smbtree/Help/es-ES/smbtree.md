@@ -30,7 +30,7 @@ la que nombra un archivo de credenciales `-A`, si no la suya. Se pide
 una contraseña en el terminal para cada equipo por turno, con un aviso que
 lo nombra, sin mostrar nada al escribirla, salvo que el archivo de
 credenciales contenga la contraseña de esa cuenta; una contraseña nunca se
-da en la línea de órdenes, ni se lee de otra cosa que un terminal.
+da en la línea de órdenes, y la tecleada solo se lee de un terminal.
 
 Cada sesión va cifrada, con SMB 3.0 o posterior: un servidor que ofrezca
 menos, o solo acceso de invitado, no se lista, y `smbtree` dice por qué.

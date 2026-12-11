@@ -35,7 +35,8 @@ use super::listing::Listing;
 use super::mount::Projection;
 use super::node::{Acting, At, Cwd, NodeHandle, NodeRef, Start, VolumeNodes};
 use super::perm::{Access, CreateMode, Judged};
-use tairix_abi::driver::filesystem::{DirVisit, NodeKind, VolumeStats};
+use super::VfsError;
+use tairix_abi::driver::filesystem::{DirVisit, NodeId, NodeKind, VolumeStats};
 use tairix_abi::fs::{Access as Wanted, NodeExpect};
 
 use tairix_abi::sysinfo::{
@@ -176,6 +177,12 @@ pub enum Opened {
     /// presents.
     Catalog(Arc<Projection>),
 }
+
+/// What a name change asks, under the driver's lock, of each node it would
+/// remove or rename — the registration that serves it and the id it has
+/// there (`plans/LEASES.md`): [`VfsError::Leased`] refuses it unchanged,
+/// sending the caller to wait out the break that started and ask again.
+pub type NameGate<'g> = &'g dyn Fn(&Arc<VolumeNodes>, NodeId) -> Result<(), VfsError>;
 
 /// The set of secured filesystem operations a userland `fs_*` syscall needs.
 ///
@@ -449,6 +456,7 @@ pub trait FilesystemService: Send + Sync {
         at: At<'_>,
         flags: UnlinkFlags,
         expect: Option<&NodeExpect>,
+        gate: NameGate<'_>,
     ) -> Result<(), Errno>;
 
     /// Move the file or directory `src` names to `dst`, preserving its
@@ -466,6 +474,9 @@ pub trait FilesystemService: Send + Sync {
     /// between projections), [`Errno::Stale`] when the source is not the
     /// node expected, which changes nothing, or [`Errno::NotImplemented`]
     /// when no filesystem is mounted.
+    // The identity, both places, what the move may do, what the source must
+    // hold, and what each lease on them must leave room for.
+    #[allow(clippy::too_many_arguments)]
     fn rename(
         &self,
         uid: u32,
@@ -474,6 +485,7 @@ pub trait FilesystemService: Send + Sync {
         dst: At<'_>,
         flags: RenameFlags,
         expect: Option<&NodeExpect>,
+        gate: NameGate<'_>,
     ) -> Result<(), Errno>;
 
     /// Rename the file `src` names over the one `dst` names, only while `src`
@@ -487,6 +499,8 @@ pub trait FilesystemService: Send + Sync {
     /// As [`Self::rename`]; [`Errno::Stale`] when either end holds another
     /// node, which changes nothing. The default fails closed with
     /// [`Errno::NotImplemented`].
+    // The two places, the two nodes each must hold, and the lease gate.
+    #[allow(clippy::too_many_arguments)]
     fn rename_replacing(
         &self,
         _uid: u32,
@@ -495,6 +509,7 @@ pub trait FilesystemService: Send + Sync {
         _dst: At<'_>,
         _moving: &NodeExpect,
         _replacing: &NodeExpect,
+        _gate: NameGate<'_>,
     ) -> Result<(), Errno> {
         Err(Errno::NotImplemented)
     }
@@ -738,6 +753,25 @@ pub trait FilesystemService: Send + Sync {
     /// with [`Errno::NotImplemented`].
     fn stat_node(&self, _node: &NodeHandle, _who: &Acting<'_>) -> Result<FileStat, Errno> {
         Err(Errno::NotImplemented)
+    }
+
+    /// Call `raise` with the node's metadata while holding the volume's
+    /// driver, which every name change holds from its lease gate to the
+    /// change, so a lease raised in `raise` is seen by every gate after it
+    /// (`plans/LEASES.md`).
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::NotSupported`] for a volume whose files change where no open
+    /// the kernel counts can see it — a network filesystem's, changed at its
+    /// server; [`Errno::Stale`], or the driver's refusal. The default fails
+    /// closed with [`Errno::NotSupported`].
+    fn lease_node(
+        &self,
+        _node: &NodeHandle,
+        _raise: &mut dyn FnMut(&FileStat),
+    ) -> Result<(), Errno> {
+        Err(Errno::NotSupported)
     }
 
     /// The space accounting of the volume the node `node` holds lies on, as
@@ -1270,6 +1304,7 @@ impl FilesystemService for NullFilesystemService {
         _at: At<'_>,
         _flags: UnlinkFlags,
         _expect: Option<&NodeExpect>,
+        _gate: NameGate<'_>,
     ) -> Result<(), Errno> {
         Err(Errno::NotImplemented)
     }
@@ -1282,6 +1317,7 @@ impl FilesystemService for NullFilesystemService {
         _dst: At<'_>,
         _flags: RenameFlags,
         _expect: Option<&NodeExpect>,
+        _gate: NameGate<'_>,
     ) -> Result<(), Errno> {
         Err(Errno::NotImplemented)
     }

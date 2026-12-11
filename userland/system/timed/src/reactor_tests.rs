@@ -86,7 +86,7 @@ fn wake(
         asked.push(reading);
         match reading {
             Reading::Record => {
-                stored = reactor.take_record(answers.record.take().expect("a record answer"));
+                stored = reactor.take_record(answers.record.take().expect("a record answer"), now);
             }
             Reading::Configuration => {
                 let _ = reactor.take_config(now, answers.config.take().expect("a configuration"));
@@ -417,13 +417,12 @@ fn an_operators_change_overtakes_a_held_one() {
 /// before its own instant, so the loop can never spin on one.
 #[test]
 fn no_wake_leaves_a_deadline_already_due() {
-    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
-    let mut draw = |n: u64| {
-        state = state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1);
-        (state >> 33) % n
-    };
+    let mut rng = tairix_fuzzseed::Prng::new(tairix_fuzzseed::start(
+        "no_wake_leaves_a_deadline_already_due",
+        tairix_fuzzseed::PROPTEST_SEED_ENV,
+    ));
+    let mut draw =
+        |n: u64| u64::try_from(rng.below(usize::try_from(n).unwrap_or(usize::MAX))).unwrap_or(0);
     let mut reactor = Reactor::new(ALL);
     let mut now = 0;
     for _ in 0..2_000 {
@@ -639,12 +638,44 @@ fn the_record_is_read_once_its_volume_is_served() {
 
     for unreadable in [
         Err(Errno::PermissionDenied),
-        Err(Errno::DeviceFault),
+        Err(Errno::OutOfRange),
         Ok(None),
     ] {
         let mut reactor = Reactor::new(ALL);
-        assert_eq!(reactor.take_record(unreadable), Some(SyncRecord::EMPTY));
+        assert_eq!(reactor.take_record(unreadable, 0), Some(SyncRecord::EMPTY));
     }
+}
+
+/// A record whose read failed for a passing reason is read again on a widening
+/// schedule, a notice meanwhile hastening nothing, rather than taken for none
+/// and written over.
+///
+/// Regression: any refusal but an unserved volume read as no record, never
+/// asked again, so the next sync replaced the record on disk.
+#[test]
+fn a_record_read_that_failed_for_a_passing_reason_is_read_again() {
+    let mut reactor = Reactor::new(ALL);
+    let _ = reactor.take_config(0, config(true, &["a.test"], RefreshCadence::Daily));
+    assert_eq!(reactor.take_record(Err(Errno::DeviceFault), 0), None);
+    let at = reactor.next_at().expect("read again");
+    assert!(at > 0);
+    assert_eq!(reactor.next_reading(at - 1), None, "not before its rung");
+    reactor.woken(Woken::Mounts);
+    assert_eq!(
+        reactor.next_reading(at - 1),
+        None,
+        "a notice hastens nothing"
+    );
+    assert_eq!(reactor.next_reading(at), Some(Reading::Record));
+    assert_eq!(reactor.take_record(Err(Errno::OutOfMemory), at), None);
+    let later = reactor.next_at().expect("read again");
+    assert!(later - at >= at, "the wait widens");
+    let synced = SyncRecord::EMPTY.synced_at(tairix_abi::time::Time64::from_secs(1_900_000_000));
+    assert_eq!(
+        reactor.take_record(Ok(Some(synced.to_bytes().to_vec())), later),
+        Some(synced)
+    );
+    assert_eq!(reactor.next_at(), None, "read at last");
 }
 
 /// A run of readings that cannot be read or understood is recorded once.
@@ -663,7 +694,7 @@ fn a_run_of_refused_readings_is_recorded_once() {
 #[test]
 fn with_nothing_due_it_parks_only_while_a_notice_could_change_something() {
     let mut reactor = Reactor::new(Watching::default());
-    let _ = reactor.take_record(Err(Errno::NotImplemented));
+    let _ = reactor.take_record(Err(Errno::NotImplemented), 0);
     let _ = reactor.take_config(0, ConfigReading::NotServed);
     assert!(!reactor.can_change(), "nothing watched");
 
@@ -672,9 +703,9 @@ fn with_nothing_due_it_parks_only_while_a_notice_could_change_something() {
         ..Watching::default()
     };
     let mut reactor = Reactor::new(mounts);
-    let _ = reactor.take_record(Err(Errno::NotImplemented));
+    let _ = reactor.take_record(Err(Errno::NotImplemented), 0);
     assert!(reactor.can_change(), "the record's volume may yet arrive");
-    let _ = reactor.take_record(Ok(None));
+    let _ = reactor.take_record(Ok(None), 0);
     assert!(!reactor.can_change(), "and it has");
 
     let network = Watching {

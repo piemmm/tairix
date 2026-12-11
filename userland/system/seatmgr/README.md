@@ -41,8 +41,9 @@ revoke record carrying the evicted owner's task id.
 ## Endpoint
 
 The reserved rendezvous `SEATMGR_ENDPOINT` (`tairix_abi::seat`) is
-squat-protected: binding it requires `CAP_IPC_BIND_PRIVILEGED`
-(`tairix_abi::ipc::is_reserved_endpoint`). Replies are the 4-byte status
+squat-protected: only the seat manager's account binds it, holding
+`CAP_IPC_BIND_PRIVILEGED` (`tairix_abi::ipc::reserved_owner`). Replies are the
+4-byte status
 frame (`0` or a negative `Errno`).
 
 ## Testing

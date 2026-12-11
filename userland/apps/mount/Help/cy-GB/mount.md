@@ -94,7 +94,8 @@ Y cyfrif yw'r un a enwir gan `-o user=`, fel arall yr un a enwir gan ffeil
 `-o credentials=`, fel arall eich un chi, a gofynnir am y cyfrinair wrth y
 derfynell, heb ddangos dim wrth ei deipio, oni bai fod y ffeil manylion yn
 dal y cyfrinair ar gyfer y cyfrif hwnnw: ni roddir cyfrinair byth ar y
-llinell orchymyn, ac ni chaiff ei ddarllen o ddim ond terfynell. Gosodir rhanniad ar eich
+llinell orchymyn, a dim ond o derfynell y darllenir un a deipir. Gosodir
+rhanniad ar eich
 cyfer chi yn unig, pa berchnogion bynnag a gofnodir gan y gweinydd:
 `rwx------` yw ei ffolderi a `rw-------` ei ffeiliau, fel na all neb arall
 ei gyrraedd drwy eich mewngofnodi chi. Gydag awdurdod gosod

@@ -1,8 +1,8 @@
 //! TAIRiX `settingsd` — the machine-settings service (`settings-v1`).
 //!
-//! The one writer of the administrator's layer of the machine's two settings
-//! documents ([`SystemConfigFile`]): the machine configuration and the
-//! per-interface network configuration. An administrator's program, run
+//! The one writer of the administrator's layer of the machine's settings
+//! documents ([`SystemConfigFile`]): the machine configuration, the
+//! per-interface network configuration, and the shares document. An administrator's program, run
 //! elevated, asks it to read a document or to change one; the kernel admits
 //! only a caller holding `CAP_SETTINGS_WRITE`.
 //!
@@ -35,6 +35,7 @@ use tairix_abi::{CapabilityId, Errno};
 use tairix_log::field::FieldValue;
 use tairix_log::{Event, EventId, Field, Level, Sink};
 use tairix_netconfig::{ConfigError as NetworkError, NetworkConfig};
+use tairix_shareconfig::{ConfigError as SharesError, SharesConfig};
 use tairix_sysconfig::{Key, SystemConfig};
 
 /// Both layers of each document, as the service reaches them.
@@ -45,7 +46,7 @@ pub trait DocumentStore {
     /// # Errors
     ///
     /// A layer that exists but cannot be read, or holds more than
-    /// [`document_ceiling`] bytes or text that is not UTF-8.
+    /// [`SystemConfigFile::max_len`] bytes or text that is not UTF-8.
     fn read(&mut self, which: SystemConfigFile) -> Result<Option<String>, Errno>;
 
     /// Replace the administrator's layer of `which` with `text`, whole: a
@@ -53,7 +54,9 @@ pub trait DocumentStore {
     ///
     /// # Errors
     ///
-    /// The volume's refusal, which leaves the layer as it was.
+    /// The volume's refusal. One before `text` takes the layer's name leaves
+    /// the layer as it was; a refusal of the final sync comes after, leaving
+    /// the layer holding `text`, which may not yet be on the medium.
     fn replace(&mut self, which: SystemConfigFile, text: &str) -> Result<(), Errno>;
 }
 
@@ -93,18 +96,30 @@ pub trait Rendezvous {
     fn answer(&mut self, ticket: u64, reply: &[u8]);
 }
 
-/// The longest `which` its own engine reads.
-#[must_use]
-pub const fn document_ceiling(which: SystemConfigFile) -> usize {
-    match which {
-        SystemConfigFile::System => tairix_sysconfig::MAX_CONFIG_LEN,
-        SystemConfigFile::Network => tairix_netconfig::MAX_CONFIG_LEN,
-    }
+/// What woke the service.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Wake {
+    /// Calls wait at the rendezvous.
+    Calls,
+    /// The mount table moved: the volume holding the administrator's layer
+    /// may have arrived or left, at any time in the service's life.
+    Mounts,
+}
+
+/// What one wake came to.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Woken {
+    /// What a document reads as moved; its followers are owed the news.
+    Moved,
+    /// Nothing a follower reads moved.
+    Unmoved,
+    /// The rendezvous stopped receiving.
+    Stopped,
 }
 
 /// The documents [`SettingsService::moved`] compares, in the order it holds
 /// their readings.
-const DOCUMENTS: [SystemConfigFile; 2] = [SystemConfigFile::System, SystemConfigFile::Network];
+const DOCUMENTS: [SystemConfigFile; 3] = SystemConfigFile::ALL;
 
 /// What reading one document came to.
 type Reading = Result<Option<String>, Errno>;
@@ -130,7 +145,7 @@ impl<S: DocumentStore, L: Sink> SettingsService<S, L> {
         }
     }
 
-    /// Read both documents as they stand, answering whether either moved
+    /// Read every document as it stands, answering whether one moved
     /// since the last reading: written, or made readable as the volume holding
     /// the administrator's layer arrived. The first reading always has, since
     /// nothing a follower read before this service came up can be vouched for.
@@ -205,16 +220,22 @@ impl<S: DocumentStore, L: Sink> SettingsService<S, L> {
     }
 
     /// Set each of `settings` in `which`, all or none, answering the document
-    /// written.
+    /// as it then stands. A change to what already stands writes nothing.
     fn set(&mut self, which: SystemConfigFile, settings: Settings<'_>) -> Result<String, Errno> {
         refuse_repeats(settings)?;
         let current = self.store.read(which)?;
         let document = match which {
             SystemConfigFile::System => changed_machine(current.as_deref(), settings)?,
             SystemConfigFile::Network => changed_network(current.as_deref(), settings)?,
+            SystemConfigFile::Sharing => changed_shares(current.as_deref(), settings)?,
         };
-        self.store.replace(which, &document)?;
+        if current.as_deref() == Some(document.as_str()) {
+            return Ok(document);
+        }
+        // A replace refused at its final sync has already landed, so the
+        // documents are compared again whatever it answers.
         self.written = true;
+        self.store.replace(which, &document)?;
         Ok(document)
     }
 
@@ -240,16 +261,20 @@ impl<S: DocumentStore, L: Sink> SettingsService<S, L> {
                 Ok(Some(call)) => call,
                 Ok(None) => return true,
                 Err(_) => {
-                    self.note(
+                    note(
+                        &self.log,
                         events::SERVICE_UNAVAILABLE,
+                        Level::Warn,
                         "settingsd: the rendezvous stopped receiving",
                     );
                     return false;
                 }
             };
             let Ok(origin) = at.origin(call.ticket) else {
-                self.note(
+                note(
+                    &self.log,
                     events::ORIGIN_UNREADABLE,
+                    Level::Warn,
                     "settingsd: the kernel would not attest a caller",
                 );
                 at.answer(
@@ -265,26 +290,24 @@ impl<S: DocumentStore, L: Sink> SettingsService<S, L> {
         true
     }
 
-    /// Record a warning about the service itself, `message` its reason.
-    fn note(&self, id: EventId, message: &str) {
-        tairix_log::log(
-            &self.log,
-            &Event {
-                level: Level::Warn,
-                id,
-                message,
-                fields: &[],
-            },
-        );
-    }
-
-    /// Whether a document could not be read for want of the volume holding
-    /// it, which its arrival on the mount table makes readable.
-    #[must_use]
-    pub fn awaits_a_volume(&self) -> bool {
-        self.held
-            .iter()
-            .any(|held| matches!(held, None | Some(Err(Errno::NotImplemented))))
+    /// Handle one wake: answer the calls waiting at `at` for [`Wake::Calls`],
+    /// then read the documents again if the mount table moved or a call
+    /// tried to write one.
+    pub fn woken(
+        &mut self,
+        wake: Wake,
+        at: &mut dyn Rendezvous,
+        request: &mut [u8],
+        reply: &mut [u8],
+    ) -> Woken {
+        if wake == Wake::Calls && !self.answer_calls(at, request, reply) {
+            return Woken::Stopped;
+        }
+        if (wake == Wake::Mounts || self.written) && self.moved() {
+            Woken::Moved
+        } else {
+            Woken::Unmoved
+        }
     }
 
     /// Record a decision about `which` for `caller`: `ids` are the allowed
@@ -330,6 +353,20 @@ impl<S: DocumentStore, L: Sink> SettingsService<S, L> {
     }
 }
 
+/// Record event `id` at `level` to `log`, `message` its reason, with no
+/// fields: what the service says about itself rather than about a caller.
+pub fn note(log: &impl Sink, id: EventId, level: Level, message: &str) {
+    tairix_log::log(
+        log,
+        &Event {
+            level,
+            id,
+            message,
+            fields: &[],
+        },
+    );
+}
+
 /// Refuse a change that names one setting twice: there is no order in which
 /// both are honoured.
 fn refuse_repeats(settings: Settings<'_>) -> Result<(), Errno> {
@@ -337,7 +374,7 @@ fn refuse_repeats(settings: Settings<'_>) -> Result<(), Errno> {
     names
         .try_reserve_exact(settings.iter().len())
         .map_err(|_| Errno::OutOfMemory)?;
-    names.extend(settings.iter().map(|(name, _)| name));
+    names.extend(settings.iter().map(|setting| setting.name));
     names.sort_unstable();
     if names.windows(2).any(|pair| pair[0] == pair[1]) {
         return Err(Errno::AlreadyExists);
@@ -346,15 +383,25 @@ fn refuse_repeats(settings: Settings<'_>) -> Result<(), Errno> {
 }
 
 /// The machine configuration `current` (the defaults where there is none)
-/// with `settings` set, rendered.
+/// with `settings` set, rendered; [`Errno::Stale`] where it no longer holds a
+/// value one of them expected.
 fn changed_machine(current: Option<&str>, settings: Settings<'_>) -> Result<String, Errno> {
     let mut config = match current {
         Some(text) => SystemConfig::parse(text).map_err(|_| Errno::BadMagic)?,
         None => SystemConfig::default(),
     };
-    for (name, value) in settings {
-        let key = Key::from_name(name).ok_or(Errno::NotFound)?;
-        config.set(key, value).map_err(|_| Errno::OutOfRange)?;
+    let key_of = |name| Key::from_name(name).ok_or(Errno::NotFound);
+    for setting in settings {
+        if let Some(held) = setting.expected {
+            if config.render_value(key_of(setting.name)?) != held {
+                return Err(Errno::Stale);
+            }
+        }
+    }
+    for setting in settings {
+        config
+            .set(key_of(setting.name)?, setting.value)
+            .map_err(|_| Errno::OutOfRange)?;
     }
     let document = config.render();
     if document.len() > tairix_sysconfig::MAX_CONFIG_LEN {
@@ -364,18 +411,68 @@ fn changed_machine(current: Option<&str>, settings: Settings<'_>) -> Result<Stri
 }
 
 /// The network configuration `current` (none where there is none) with
-/// `settings` set, rendered; the empty value clears a setting.
+/// `settings` set, rendered; the empty value clears a setting, and an unset
+/// one is expected as the empty value. [`Errno::Stale`] where it no longer
+/// holds a value one of them expected.
 fn changed_network(current: Option<&str>, settings: Settings<'_>) -> Result<String, Errno> {
     let config = match current {
         Some(text) => NetworkConfig::parse(text).map_err(|_| Errno::BadMagic)?,
         None => NetworkConfig::default(),
     };
     let mut draft = config.edit();
-    for (name, value) in settings {
-        let (iface, key) = tairix_netconfig::resolve_name(name).map_err(|_| Errno::NotFound)?;
-        draft.apply(iface, key, value).map_err(network_errno)?;
+    for setting in settings {
+        let (iface, key) =
+            tairix_netconfig::resolve_name(setting.name).map_err(|_| Errno::NotFound)?;
+        if let Some(held) = setting.expected {
+            let stands = config
+                .interface(iface)
+                .and_then(|found| found.render_value(key))
+                .unwrap_or_default();
+            if stands != held {
+                return Err(Errno::Stale);
+            }
+        }
+        draft
+            .apply(iface, key, setting.value)
+            .map_err(network_errno)?;
     }
     Ok(draft.commit().map_err(network_errno)?.render())
+}
+
+/// The shares document `current` (no shares where there is none) with
+/// `settings` set, rendered; the empty value clears a setting, and an unset
+/// one is expected as the empty value. [`Errno::Stale`] where it no longer
+/// holds a value one of them expected.
+fn changed_shares(current: Option<&str>, settings: Settings<'_>) -> Result<String, Errno> {
+    let config = match current {
+        Some(text) => SharesConfig::parse(text).map_err(|_| Errno::BadMagic)?,
+        None => SharesConfig::default(),
+    };
+    let mut draft = config.edit();
+    for setting in settings {
+        let (id, key) =
+            tairix_shareconfig::resolve_name(setting.name).map_err(|_| Errno::NotFound)?;
+        if let Some(held) = setting.expected {
+            if config.value(id, key).unwrap_or_default() != held {
+                return Err(Errno::Stale);
+            }
+        }
+        draft.apply(id, key, setting.value).map_err(shares_errno)?;
+    }
+    Ok(draft.commit().map_err(shares_errno)?.render())
+}
+
+/// The refusal a shares edit is answered with.
+const fn shares_errno(err: SharesError) -> Errno {
+    match err {
+        SharesError::TooManyShares => Errno::LimitExceeded,
+        SharesError::TooLong => Errno::LengthOutOfRange,
+        SharesError::UnknownKey | SharesError::InvalidShareId => Errno::NotFound,
+        SharesError::DuplicateName => Errno::AlreadyExists,
+        SharesError::InvalidValue | SharesError::DuplicateKey | SharesError::IncompleteShare => {
+            Errno::OutOfRange
+        }
+    }
 }
 
 /// The refusal a network edit is answered with.

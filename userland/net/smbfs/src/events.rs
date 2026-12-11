@@ -15,7 +15,9 @@ pub const SERVICE_UNAVAILABLE: EventId = EventId(35_001);
 pub const MOUNTED: EventId = EventId(35_002);
 
 /// A mount was withdrawn: whose, the host, the share, the offer, and why —
-/// its owner asked, its login session ended, or its connection was lost.
+/// its owner asked; its login session or the process that asked for it ended;
+/// it was abandoned or detached; its share was refused or no longer a disk
+/// share on a reconnect; or its connection was lost.
 pub const UNMOUNTED: EventId = EventId(35_003);
 
 /// A request was refused: whose, the host it named, and why.
@@ -70,14 +72,19 @@ pub const CONFIG_UNWATCHED: EventId = EventId(35_016);
 /// are held to the floor last read, or to the strictest before one was.
 pub const CONFIG_REFUSED: EventId = EventId(35_017);
 /// The kernel refused the floor's reader its thread or its wake: the
-/// configuration is read on the service's own thread, within its bound.
+/// configuration is read on the service's own thread.
 pub const FLOOR_UNTHREADED: EventId = EventId(35_018);
+
+/// The SMB floor was raised above the dialect a connection settled on, or is
+/// negotiating: the connection is dropped and made again under the floor —
+/// one nothing rests on ends instead. The host and the dialect.
+pub const FLOOR_RAISED: EventId = EventId(35_019);
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const ALL: [EventId; 19] = [
+    const ALL: [EventId; 20] = [
         SERVICE_STARTED,
         SERVICE_UNAVAILABLE,
         MOUNTED,
@@ -97,6 +104,7 @@ mod tests {
         CONFIG_UNWATCHED,
         CONFIG_REFUSED,
         FLOOR_UNTHREADED,
+        FLOOR_RAISED,
     ];
 
     #[test]

@@ -69,8 +69,9 @@ dropped is a category the surface then has to lie about.
 | **DS31** | Files — the file manager's settings (`tairix_browse::FilerPreferences`, `files.*`) on an immediate pane of their own, posted through `PinboardRequest::ApplyFiles` on a desk of their own and reached by the file manager's *Settings…* through `tairix_browse::SETTINGS_PANE` | DS3, `plans/NEW-FILEMANAGER.md` FM23 | DS31 | done |
 | **DS32** | A desktop row posts only what its choice changed, follows `settings_generation`, and adopts only its newest answer: today an immediate pane posts its whole key group from the reading it opened on, so a later choice there puts back a key another writer moved since (the backdrop menu's `icons`/`sort` under Wallpaper), and its desk adopts every answer as Files no longer does | DS3, DS31 | DS32 | planned |
 | **DS33** | The session re-reads a settings store it could not read on a backoff of its own, rather than only when the next change is asked, and answers an ask a later one displaced with the outcome of the job that carried its values, never `Busy` for a change that was published | DS3 | DS33 | planned |
-| **DS34** | Settings hygiene: a reading never rebuilds the form while a choice list is open on another row; one `pick`/`set` pair (`machine.rs` repeats `form.rs`'s); one reading-desk client half for the mount, machine, network, account and files readers; refusals stated in words, not `Errno` debug names | DS3 | DS34 | planned |
-| **DS35** | Sharing — the network shares the reader can see connected, one row each with its server's standing as the mount table states it, in the words Storage uses (followed through the `Mounts` notice while the pane is on show, a standing restating its own row); the machine's SMB floor (`smb.dialect.floor`) staged through the one `configure` run and re-read on the `Configuration` notice; and the stated absence of any server of this computer's own | DS5, DS6, `plans/SMB.md` SMB13 | §2, §3 | done |
+| **DS34** | Settings hygiene: a reading never rebuilds the form while a choice list is open on another row (the configuration, share, cooling, sound and effects readings are held until it closes; the resolver, account, files, screensaver, catalog and notifying-source readings are not yet); one `pick`/`set` pair (`machine.rs` repeats `form.rs`'s); refusals stated in words, not `Errno` debug names. The facts, network, account and files readers share one client half (`ReadingDesk`); the mount walk and the configuration reader keep their own, carrying a notice, damage and a retry schedule | DS3 | DS34 | in progress |
+| **DS35** | Network Shares — the network shares the reader can see connected, one row each with its server's standing as the mount table states it, in the words Storage uses (followed through the `Mounts` notice while the pane is on show, a standing restating its own row); and the machine's SMB floor (`smb.dialect.floor`) staged through the one `configure` run and re-read on the `Configuration` notice | DS5, DS6, `plans/SMB.md` SMB13 | §2, §3 | done |
+| **DS36** | Sharing's three disclosed panes (`plans/SHARING.md` SH10): **Sharing**, the `sharing` class's services read with `SERVICE_CLASS`, a checkbox each asking at once for the captured `Service` task, their state followed on the `Services` notice; **File Sharing**, the shares document read with `system_config_read`, its per-account, per-group and everyone-else access, *Add folder…* through the picker's `FolderPath` purpose, and each account's SMB sign-in — one `configure` run with an `--expect` per key, or one `usermod --smb-sign-in` run, adopted exactly as asked, a typed password offered to the broker's `VerifyAccount` on a worker once `usermod` went in; **Network Shares**, DS35 | DS35, `plans/SHARING.md` SH2–SH7, SH9 | §2, §3 | done |
 
 **DS9a, the plumbing the pane composes.** DS9's read half needs three
 answers of different authority, and its write half needs tools an
@@ -136,9 +137,8 @@ re-derived:
 **The honest shape of the deliverable.** Some of what the desktop should
 offer has no subsystem beneath it: there is no Bluetooth stack, no print/scan
 stack and no 802.11 driver, a touchscreen has nothing to set while there is
-one screen, and no server shares this computer's folders or screen (Sharing
-states that on its THIS COMPUTER plate, beside the network shares it reaches
-as a client). Theme is another: the
+one screen, and no server shares this computer's screen or pages (its folders
+are `plans/SHARING.md`'s). Theme is another: the
 appearance and the picture it would gather are each set on their own panes,
 but nothing names them together and there is no accent palette to choose. Settings cannot
 invent any of them,
@@ -420,8 +420,8 @@ owner the change goes to; the last column is what a refusal looks like.
 | Category → pane | Read | Write goes to | On refusal |
 |---|---|---|---|
 | General → About | `SYSTEM_IDENTITY`, `UPTIME`, `CPU_INFO`, `MEMORY_TOTAL` | — (read-only) | reading renders unmeasured |
-| General → Login & startup | ungated `SYSTEM_CONFIG`, parsed by `lib/sysconfig` | elevated `configure`, which asks the settings service | working copy stands, refusal stated |
-| General → Caching | ungated `SYSTEM_CONFIG`, parsed by `lib/sysconfig` | elevated `configure`, which asks the settings service | working copy stands, refusal stated |
+| General → Login & startup | ungated `system_config_read`, parsed by `lib/sysconfig` | elevated `configure`, which asks the settings service | working copy stands, refusal stated |
+| General → Caching | ungated `system_config_read`, parsed by `lib/sysconfig` | elevated `configure`, which asks the settings service | working copy stands, refusal stated |
 | General → Date & Time | `WallClockReading`, read in the user's zone and region from the delegated zone store | the elevated Date & Time dialog (launched), which asks the settings service for network time and the zone | refusal stated, clock untouched; no store reads UTC |
 | Appearance | the session's published settings document; the font store's families (`FontRequest::Families`) | session apply (merged over what it holds) | apply refused, stated on `stderr`, row reverts |
 | Wallpaper | session's published settings document; the store catalog and each preview served by the session | session apply (merged) | apply refused, stated; a preview that did not arrive draws its placeholder |
@@ -431,11 +431,11 @@ owner the change goes to; the last column is what a refusal looks like.
 | Lock Screen | the session's published settings document (`lock.after_min`) | session apply; *Lock Now* is the `LockScreen` window request | apply refused, stated; a refused lock stated on its row |
 | Screensaver | the session's published settings document (`screensaver.*`) | session apply | apply refused, stated |
 | Power | — | — (no policy interface, §3) | pane states absence |
-| Raspberry Pi (shown on a Raspberry Pi only) | ungated `SYSTEM_CONFIG`, parsed by `lib/sysconfig`; ungated `thermal-v1` `Status` from `thermald` | elevated `configure`, which asks the settings service; `thermald` follows the store | working copy stands, refusal stated; a reading not answered is stated |
+| Raspberry Pi (shown on a Raspberry Pi only) | ungated `system_config_read`, parsed by `lib/sysconfig`; ungated `thermal-v1` `Status` from `thermald` | elevated `configure`, which asks the settings service; `thermald` follows the store | working copy stands, refusal stated; a reading not answered is stated |
 | Networking → Ethernet | nothing ungated exists: the live readings need `CAP_SYSINFO_HW`/`CAP_SYSINFO_GLOBAL` and stay the Switchboard's, and `network.conf` carries the very identity and addressing those gates protect. The configured addressing is read by the admin-authenticated run (DS8a) | elevated `configure`, which asks the settings service for the change and hands the changed interfaces to the running stack (DS8) | pane states where the live readings live; a refused apply keeps the working copy and states why |
 | Networking → Wi-Fi | — | — | pane states absence (§3) |
 | Networking → DNS | ungated `NET_RESOLVER_SERVERS` (the live aggregated set) | elevated `configure` over each interface's own `dns.servers` (DS8) | reading renders unmeasured; a refused apply keeps the working copy and states why |
-| Networking → TCP/IP | ungated `SYSTEM_CONFIG`, parsed by `lib/sysconfig` | elevated `configure`, which asks the settings service and hands the policy to the running stack | working copy stands, refusal stated; a stack that did not take it keeps the saved value for next boot and says so |
+| Networking → TCP/IP | ungated `system_config_read`, parsed by `lib/sysconfig` | elevated `configure`, which asks the settings service and hands the policy to the running stack | working copy stands, refusal stated; a stack that did not take it keeps the saved value for next boot and says so |
 | Bluetooth | — | — | pane states absence (§3) |
 | Sound → Output & Input | `audio-v1` `Enumerate` (each device as the service shows this session), the user's own `SELF_AUDIO_STREAMS` captures, the `AudioCapture` count; re-read on the `AudioDevices` and `AudioCapture` notices | `audio-v1` `SetDefault`, `SetLevel`, `SetMute`, admitted by the room's tenancy | another session's room: controls drawn disabled under an Authority Mark; a refused control stated |
 | Sound → Sound Effects | the session's `SoundRead` (the user's choices over the machine's, each file by name) and `SoundThemes` pages; re-read after every answered change | session `SoundApply`, `SoundPick` (the session's own picker), `SoundUseTheme` | a refused change stated, and the pane re-read |
@@ -447,7 +447,7 @@ owner the change goes to; the last column is what a refusal looks like.
 | Printers & Scanners | — | — | pane states absence (§3) |
 | Accessibility | the session's published settings document (contrast, density, motion, scale, the pointer's set, size and aids) | session apply (merged) | apply refused, stated on `stderr`, row reverts |
 | Language & Region | the session's published settings document (`region`, `time.zone`); the regions and places from the zone store, read through the read-only delegation the session mints any attested application (`TakeZoneStore`) | session apply, which refuses a region or zone the store does not hold | apply refused, stated; with no store delegated the rows offer the default and the held value alone |
-| Sharing | ungated `MOUNT_LIST` (the reader's network shares and each one's standing); ungated `SYSTEM_CONFIG` (`smb.dialect.floor`), parsed by `lib/sysconfig` | elevated `configure`, which asks the settings service; `smbfs` follows the store | working copy stands, refusal stated; a mount table not yet read is stated; this computer's own servers: plate states absence (§3) |
+| Sharing | the ungated `SERVICE_STATE` query for each sharing service, followed on the `Services` notice; ungated `system_config_read` of the shares document (`lib/shareconfig`) and of `smb.dialect.floor` (`lib/sysconfig`); each account's SMB sign-in state from the account listing after administrator authentication (DS9); ungated `MOUNT_LIST` (the reader's network shares and each one's standing) | elevated `servicectl` (the service task); elevated `configure`, which asks the settings service; elevated `usermod --smb-sign-in`; `login`'s broker for a password that turns sign-in on now | working copy stands, refusal stated; sign-in on an unencrypted disk refused with the reason; a reading not yet arrived is stated |
 | Users & Groups | ungated `USER_DIRECTORY` / `GROUP_DIRECTORY` roster + own record; other accounts' fields, lock state and grants only after admin authentication (DS9) | elevated user-admin tool (DS9) | Authority Mark, account unchanged |
 | Storage | ungated `MOUNT_LIST` alone — its `VolumeStats` and its availability overlay; `VOLUME_IO_HEALTH` needs `CAP_SYSINFO_KERNEL` and stays the Switchboard's | — (read-only; mounting is the file manager's) | reading renders unmeasured |
 
@@ -471,7 +471,7 @@ would change nothing.
 | Bluetooth | no HCI transport, no host stack, no pairing store | a new `plans/BLUETOOTH.md` |
 | Printers & Scanners | no print spooler, no scan API, no driver class | a new `plans/PRINTING.md` |
 | Touchscreen | nothing to set: a touchscreen covers the one screen edge to edge, and what a touch means is the recogniser's (`plans/POINTING.md`) | a second screen, to choose which one a touchscreen covers |
-| Sharing → this computer's own servers | no SMB, VNC/RDP or HTTP server in the tree: `smbfs` is a client, and nothing serves this machine's folders, screen or pages to others | a new `plans/SHARING.md` |
+| Sharing → screen and web sharing | no VNC/RDP or HTTP server in the tree: nothing serves this machine's screen or pages to others | a plan of its own for each |
 | Networking → Wi-Fi | no 802.11 driver, no supplicant, no scan/associate vocabulary | a new `plans/WIRELESS.md` |
 | Displays → the output's own mode, rotation, arrangement | `display_ipc` (`Query`, `Configure`, `Present`, `QueryStats`, `SetPower`) lists no output modes and sets none, and there is one output per seat | a mode-enumeration and mode-set request in `display_ipc` with driver support, and a second output to arrange |
 | Power → sleep, battery | no power-supply or battery interface, and no driver to serve one; the processor's temperature and fan are the Raspberry Pi category's, the one board with both | a power-supply interface and its driver + an ACPI/PSCI sleep path |
@@ -1044,13 +1044,13 @@ so it cannot know which is a secret. The shell's `elevate` builtin grew the
 same operands, so the CLI and the GUI reach the writer identically.
 
 **Reading the machine's store.** Settings holds no `CAP_FS_ACCESS` and never
-will, so `system.conf` is served by a new ungated `sysinfo-v1` query,
-`SYSTEM_CONFIG`, over a kernel introspect domain of the same name: the kernel
-already owns the VFS and already parses this document at the root unlock, so
-serving it adds no authority to anything and no manifest widens. It answers
-the **text** as it stands — the administrator's layer, else the image's —
-read fresh (a boot snapshot would report the old value after a change), and
-`lib/procinfo::system_config` parses it with `lib/sysconfig` — the engine the
+will, so `system.conf` is read from the kernel through the ungated
+`system_config_read`: the kernel already owns the VFS and already parses this
+document at the root unlock, so serving it adds no authority to anything and
+no manifest widens, and no service stands between the store and a reader. It
+answers the **text** as it stands — the administrator's layer, else the
+image's — read fresh (a boot snapshot would report the old value after a
+change), and `lib/procinfo::system_config` parses it with `lib/sysconfig` — the engine the
 settings service writes through. It is read again on the settings service's
 `Configuration` notice, so a pane follows a change made elsewhere; a staged
 change is carried onto the new reading unless the store's own value for that
@@ -1113,7 +1113,7 @@ point of the stage.
 **TCP/IP** is the six stack-wide `net.*` keys (IPv4/IPv6 enable, IPv6 privacy
 addresses, SYN cookies, keepalive, ECN) as six more `MachineSetting`s in a
 third `Composition` — the same staged posture, the same ungated
-`SYSTEM_CONFIG` read, and the same single elevated `configure` run as
+`system_config_read`, and the same single elevated `configure` run as
 Login & startup and Caching, with no new form machinery and no second writer.
 It applies **live**: `configure` already hands a changed `net.*` policy to the
 running stack over `CAP_NET_ADMIN` after writing the store, and reports a

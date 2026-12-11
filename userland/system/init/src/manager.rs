@@ -8,12 +8,14 @@
 //! silently.
 
 use alloc::collections::VecDeque;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::{self, Write as _};
 
 use tairix_abi::{
     Duration64, EnrolOutcome, Errno, LifecycleSignal, ReadinessKind, ReadyCondition,
-    ServiceControlOp, ServiceControlRequest, ServiceEnrolRequest, ServiceEnrolment, ServiceState,
+    ServiceControlOp, ServiceControlRequest, ServiceEnrolRequest, ServiceEnrolment,
+    ServiceStanding, ServiceState,
 };
 use tairix_caps::CapabilitySet;
 use tairix_log::{log, Event, EventId, Field, Level, Sink};
@@ -76,6 +78,9 @@ const RESTART_BACKOFF_CAP_NS: u64 = 30_000_000_000;
 /// its next exit as a fresh, isolated failure with a full
 /// [`MAX_RESTART_ATTEMPTS`] budget, rather than part of a crash loop.
 const RESTART_STABLE_WINDOW_NS: u64 = 30_000_000_000;
+
+/// How soon a kill that could not reach a process still there is sent again.
+const KILL_RETRY: Duration64 = Duration64::from_secs(1);
 
 /// A fresh restart pacer carrying the manager's backoff policy.
 const fn restart_pacer() -> RestartPacer {
@@ -218,13 +223,16 @@ enum Deadline {
     Watchdog,
     /// A starting `notify` service's readiness window.
     Ready,
+    /// A kill that could not be delivered, sent again.
+    Kill,
 }
 
 impl Deadline {
-    /// The five kinds in the order a wakeup serves them: the force-down kinds
+    /// The kinds in the order a wakeup serves them: the force-down kinds
     /// before the bring-up kind, so a wakeup that finds both does not relaunch
     /// a service it is about to kill.
-    const SERVED: [Self; 5] = [
+    const SERVED: [Self; 6] = [
+        Self::Kill,
         Self::Grace,
         Self::Watchdog,
         Self::Ready,
@@ -240,6 +248,7 @@ impl Deadline {
             Self::Restart => service.restart.at(),
             Self::Watchdog => service.watchdog_deadline,
             Self::Ready => service.ready_deadline,
+            Self::Kill => service.kill_deadline,
         }
     }
 }
@@ -304,6 +313,8 @@ struct Service {
     /// on a start that will never finish. Armed by
     /// [`arm_readiness`](Init::arm_readiness), cleared by the announcement.
     ready_deadline: Option<Duration64>,
+    /// When a kill that could not reach the process is sent again.
+    kill_deadline: Option<Duration64>,
     /// Set when the manager has forced a process down — a wedged one at its
     /// watchdog, or a start at its readiness deadline — so [`reap`](Init::reap)
     /// classifies the resulting exit as an unexpected *failure* (driving the
@@ -338,14 +349,15 @@ enum StartOutcome {
 }
 
 impl Service {
-    /// This service's five one-shot deadlines.
-    const fn armed_deadlines(&self) -> [Option<Duration64>; 5] {
+    /// This service's one-shot deadlines.
+    const fn armed_deadlines(&self) -> [Option<Duration64>; 6] {
         [
             self.linger_deadline,
             self.grace_deadline,
             self.restart.at(),
             self.watchdog_deadline,
             self.ready_deadline,
+            self.kill_deadline,
         ]
     }
 
@@ -456,6 +468,9 @@ pub struct Init<'a> {
     /// what lets an administrator enable it later by name instead of the
     /// manager having forgotten it exists.
     unenrolled: Vec<ServiceSpec>,
+    /// How many times a service's standing has moved — enabled, disabled,
+    /// registered, or its state changed — so the caller can announce it.
+    moves: u64,
 }
 
 impl<'a> Init<'a> {
@@ -476,6 +491,7 @@ impl<'a> Init<'a> {
             overrides: EnrolmentOverride::empty(),
             overrides_read: false,
             unenrolled: Vec::new(),
+            moves: 0,
         }
     }
 
@@ -534,13 +550,19 @@ impl<'a> Init<'a> {
     /// * [`InitError::DuplicateService`] if a service with the same name is
     ///   already registered.
     pub fn register(&mut self, spec: ServiceSpec) -> Result<(), InitError> {
-        // The authority boundary is checked before any state is touched: a
-        // per-user manager may manage only services that run as its own user,
-        // so a spec naming a system service account or another user's uid is
-        // refused (fail closed) before it can be recorded. The system manager
-        // permits any account. This is an identity check on the account the
-        // spec already names, never a capability derivation — the kernel
-        // remains the single capability authority.
+        let at = self.place_for(&spec)?;
+        self.reserve_one()?;
+        self.record(spec, at);
+        Ok(())
+    }
+
+    /// Where `spec` would be registered, refusing one outside this manager's
+    /// authority or one it already holds; nothing is recorded.
+    fn place_for(&self, spec: &ServiceSpec) -> Result<usize, InitError> {
+        // A per-user manager may manage only services that run as its own
+        // user. This is an identity check on the account the spec already
+        // names, never a capability derivation: the kernel remains the single
+        // capability authority.
         if !self.cfg.scope.permits_account(spec.account()) {
             self.audit(
                 events::SERVICE_SCOPE_REJECTED,
@@ -550,13 +572,23 @@ impl<'a> Init<'a> {
             );
             return Err(InitError::ScopeViolation);
         }
-        let Err(at) = self.name_place(spec.name()) else {
-            return Err(InitError::DuplicateService);
-        };
+        self.name_place(spec.name())
+            .err()
+            .ok_or(InitError::DuplicateService)
+    }
+
+    /// Hold room for one more service, so [`record`](Self::record) cannot
+    /// fail.
+    fn reserve_one(&mut self) -> Result<(), InitError> {
         self.services
             .try_reserve(1)
             .and_then(|()| self.by_name.try_reserve(1))
-            .map_err(|_| InitError::OutOfMemory)?;
+            .map_err(|_| InitError::OutOfMemory)
+    }
+
+    /// Record `spec` at its name's place `at`, room held by
+    /// [`reserve_one`](Self::reserve_one).
+    fn record(&mut self, spec: ServiceSpec, at: usize) {
         self.by_name.insert(at, self.services.len());
         self.services.push(Service {
             spec,
@@ -570,13 +602,14 @@ impl<'a> Init<'a> {
             restart_pacer: restart_pacer(),
             watchdog_deadline: None,
             ready_deadline: None,
+            kill_deadline: None,
             killed_wedged: false,
             start: StartOutcome::Pending,
             held: false,
             enrolled: false,
             closure: 0,
         });
-        Ok(())
+        self.moved();
     }
 
     /// Register the discovered service bundles that are **enrolled**,
@@ -750,7 +783,7 @@ impl<'a> Init<'a> {
         match signal {
             LifecycleSignal::Ready => self.mark_ready(idx),
             LifecycleSignal::Failed => {
-                self.services[idx].state = ServiceState::Failed;
+                self.set_state(idx, ServiceState::Failed);
                 self.services[idx].pid = None;
                 self.services[idx].ready_deadline = None;
                 self.services[idx].watchdog_deadline = None;
@@ -1143,8 +1176,8 @@ impl<'a> Init<'a> {
         let Some(pid) = self.services[idx].pid else {
             return false;
         };
-        let _ = self.cfg.stopper.force_terminate(pid);
         self.services[idx].grace_deadline = None;
+        self.force_down(idx, pid, now);
         self.audit(
             events::SERVICE_FORCE_TERMINATED,
             Level::Warn,
@@ -1193,7 +1226,7 @@ impl<'a> Init<'a> {
         self.services[idx]
             .restart_pacer
             .started(now.saturating_total_nanos());
-        self.services[idx].state = ServiceState::Inactive;
+        self.set_state(idx, ServiceState::Inactive);
         self.pump();
     }
 
@@ -1278,13 +1311,35 @@ impl<'a> Init<'a> {
         service.ready_deadline = None;
         service.killed_wedged = true;
         service.start = StartOutcome::TimedOut;
-        let _ = self.cfg.stopper.force_terminate(pid);
+        self.force_down(idx, pid, now);
         self.audit(
             events::SERVICE_READY_TIMEOUT,
             Level::Warn,
             self.services[idx].spec.name(),
             "readiness not announced in time",
         );
+        // What is ordered after it waits on it no longer.
+        self.pump();
+    }
+
+    /// Force `idx`'s process `pid` down. One still there that the kill could
+    /// not reach is sent it again in [`KILL_RETRY`]; one already gone is the
+    /// reaper's to see.
+    fn force_down(&mut self, idx: usize, pid: Pid, now: Duration64) {
+        let refused = match self.cfg.stopper.force_terminate(pid) {
+            Ok(()) | Err(Errno::NotFound) => None,
+            Err(err) => Some(err),
+        };
+        let first = self.services[idx].kill_deadline.is_none();
+        self.services[idx].kill_deadline = refused.map(|_| now.saturating_add(KILL_RETRY));
+        if refused.is_some() && first {
+            self.audit(
+                events::SERVICE_KILL_FAILED,
+                Level::Error,
+                self.services[idx].spec.name(),
+                "the kill could not be delivered; it is sent again",
+            );
+        }
     }
 
     /// Renew a running service's liveness heartbeat.
@@ -1391,12 +1446,10 @@ impl<'a> Init<'a> {
         let Some(pid) = self.services[idx].pid else {
             return false;
         };
-        // Best-effort force-down; if it cannot be delivered the process is
-        // already exiting and the reaper will observe it. The exit is
-        // classified as a watchdog failure whichever way it goes.
-        let _ = self.cfg.stopper.force_terminate(pid);
+        // The exit is classified as a watchdog failure whichever way it goes.
         self.services[idx].watchdog_deadline = None;
         self.services[idx].killed_wedged = true;
+        self.force_down(idx, pid, now);
         self.audit(
             events::SERVICE_WATCHDOG_TIMEOUT,
             Level::Warn,
@@ -1516,6 +1569,11 @@ impl<'a> Init<'a> {
                         Deadline::Ready => {
                             self.expire_ready_at(idx, now);
                         }
+                        Deadline::Kill => {
+                            if let Some(pid) = self.services[idx].pid {
+                                self.force_down(idx, pid, now);
+                            }
+                        }
                     }
                     self.disarm_if_stale_at(idx, kind, now);
                 }
@@ -1566,6 +1624,7 @@ impl<'a> Init<'a> {
             Deadline::Grace => &mut service.grace_deadline,
             Deadline::Watchdog => &mut service.watchdog_deadline,
             Deadline::Ready => &mut service.ready_deadline,
+            Deadline::Kill => &mut service.kill_deadline,
             Deadline::Restart => {
                 if service.restart.at().is_some_and(|at| now >= at) {
                     service.restart = Relaunch::No;
@@ -1738,7 +1797,7 @@ impl<'a> Init<'a> {
             // process is already exiting and the reaper will observe it.
             let _ = self.cfg.stopper.request_stop(pid);
         }
-        self.services[idx].state = ServiceState::Stopping;
+        self.set_state(idx, ServiceState::Stopping);
         let grace = self.services[idx].spec.stop_grace();
         self.services[idx].grace_deadline = Some(now.saturating_add(grace));
         self.audit(
@@ -1760,7 +1819,7 @@ impl<'a> Init<'a> {
         service.restart = Relaunch::No;
         service.held = false;
         if service.state == ServiceState::Inactive && !service.spec.activation().is_on_demand() {
-            service.state = ServiceState::Stopped;
+            self.set_state(idx, ServiceState::Stopped);
         }
         if self.is_alive(idx) {
             self.begin_stop(idx, now, reason);
@@ -1826,9 +1885,9 @@ impl<'a> Init<'a> {
     /// down before what it needs.
     ///
     /// The order is computed when the graph is validated
-    /// ([`start_all`](Self::start_all)) and grows with each service enabled
-    /// after; before then registration order stands in, which keeps every
-    /// walk total.
+    /// ([`start_all`](Self::start_all)) and made again whole with each service
+    /// enabled after; before then registration order stands in, which keeps
+    /// every walk total.
     fn ordered(&self, position: usize) -> usize {
         if self.order.len() == self.services.len() {
             self.order[position]
@@ -1971,6 +2030,57 @@ impl<'a> Init<'a> {
         }
     }
 
+    /// Why `request` may not be enacted, before anything is changed, or
+    /// `None` where it may.
+    fn enrolment_refusal(
+        &self,
+        request: &ServiceEnrolRequest<'_>,
+    ) -> Option<(ControlError, &'static str)> {
+        let name = request.name;
+        if validate_service_name(name).is_err() {
+            return Some((ControlError::UnknownService, "invalid service name"));
+        }
+        if !self.overrides_read {
+            return Some((
+                ControlError::RecordUnread,
+                "the administrator's record has not been read yet",
+            ));
+        }
+        if let Some(at) = self.index_of(name) {
+            return (!self.services[at].enrolled).then_some((
+                ControlError::BootFloor,
+                "a boot-floor service, which no enrolment governs",
+            ));
+        }
+        match self.unenrolled.iter().find(|s| s.name() == name) {
+            None => Some((ControlError::UnknownService, "unknown service")),
+            Some(spec) if !self.cfg.scope.permits_account(spec.account()) => {
+                self.audit(
+                    events::SERVICE_SCOPE_REJECTED,
+                    Level::Warn,
+                    name,
+                    "service account outside manager scope",
+                );
+                Some((
+                    ControlError::UnknownService,
+                    "outside this manager's authority",
+                ))
+            }
+            // Registering it later must keep the graph whole, or the record
+            // would outlive a service that can never be admitted.
+            Some(spec)
+                if request.op.wanted().is_enabled()
+                    && spec
+                        .dependencies()
+                        .iter()
+                        .any(|dep| self.index_of(dep).is_none()) =>
+            {
+                Some((ControlError::Unavailable, "a dependency is not registered"))
+            }
+            Some(_) => None,
+        }
+    }
+
     /// Apply a decoded [`ServiceEnrolRequest`] — the engine side of the
     /// capability-gated **enrolment** surface.
     ///
@@ -2019,48 +2129,7 @@ impl<'a> Init<'a> {
         persist: impl FnOnce(&str) -> Result<(), Errno>,
     ) -> Result<EnrolReport, ControlError> {
         let name = request.name;
-        let refusal = if validate_service_name(name).is_err() {
-            Some((ControlError::UnknownService, "invalid service name"))
-        } else if !self.overrides_read {
-            Some((
-                ControlError::RecordUnread,
-                "the administrator's record has not been read yet",
-            ))
-        } else if let Some(at) = self.index_of(name) {
-            (!self.services[at].enrolled).then_some((
-                ControlError::BootFloor,
-                "a boot-floor service, which no enrolment governs",
-            ))
-        } else {
-            match self.unenrolled.iter().find(|s| s.name() == name) {
-                None => Some((ControlError::UnknownService, "unknown service")),
-                Some(spec) if !self.cfg.scope.permits_account(spec.account()) => {
-                    self.audit(
-                        events::SERVICE_SCOPE_REJECTED,
-                        Level::Warn,
-                        name,
-                        "service account outside manager scope",
-                    );
-                    Some((
-                        ControlError::UnknownService,
-                        "outside this manager's authority",
-                    ))
-                }
-                // Registering it later must keep the graph whole, or the
-                // record would outlive a service that can never be admitted.
-                Some(spec)
-                    if request.op.wanted().is_enabled()
-                        && spec
-                            .dependencies()
-                            .iter()
-                            .any(|dep| self.index_of(dep).is_none()) =>
-                {
-                    Some((ControlError::Unavailable, "a dependency is not registered"))
-                }
-                Some(_) => None,
-            }
-        };
-        if let Some((err, reason)) = refusal {
+        if let Some((err, reason)) = self.enrolment_refusal(&request) {
             self.audit(events::SERVICE_ENROLMENT_DENIED, Level::Warn, name, reason);
             return Err(err);
         }
@@ -2072,19 +2141,24 @@ impl<'a> Init<'a> {
                 outcome: EnrolOutcome::Unchanged,
             });
         }
-        // Room to register what it enables, taken before anything is
-        // recorded, so the record never outlives a start that had no room.
-        let unregistered = wanted.is_enabled() && self.index_of(name).is_none();
-        let room = !unregistered
-            || (self.services.try_reserve(1).is_ok()
-                && self.by_name.try_reserve(1).is_ok()
-                && self.order.try_reserve(1).is_ok());
-        let change = if room {
-            self.overrides.set(&self.vendor, name, wanted).ok()
+        // A service this boot skipped is registered, and the order it joins
+        // made, before anything is recorded: the record never outlives a start
+        // that had no room or could never be ordered.
+        let admitted = if wanted.is_enabled() && self.index_of(name).is_none() {
+            match self.admit_unregistered(name) {
+                Ok(admitted) => Some(admitted),
+                Err((err, reason)) => {
+                    self.audit(events::SERVICE_ENROLMENT_DENIED, Level::Warn, name, reason);
+                    return Err(err);
+                }
+            }
         } else {
             None
         };
-        let Some(change) = change else {
+        let Some(change) = self.overrides.set(&self.vendor, name, wanted).ok() else {
+            if let Some((pos, _)) = admitted {
+                self.unregister_last(pos);
+            }
             self.audit(
                 events::SERVICE_ENROLMENT_DENIED,
                 Level::Warn,
@@ -2100,6 +2174,9 @@ impl<'a> Init<'a> {
         };
         if let Err(err) = recorded {
             self.overrides.undo(change);
+            if let Some((pos, _)) = admitted {
+                self.unregister_last(pos);
+            }
             let reason = match err {
                 ControlError::RecordFull => "the enrolment record cannot hold another change",
                 ControlError::OutOfMemory => "no memory to make the change",
@@ -2108,12 +2185,17 @@ impl<'a> Init<'a> {
             self.audit(events::SERVICE_ENROLMENT_DENIED, Level::Warn, name, reason);
             return Err(err);
         }
+        if let Some((_, order)) = admitted {
+            self.order = order;
+            self.mark_enrolled();
+        }
         self.audit(
             events::SERVICE_ENROLMENT_CHANGED,
             Level::Info,
             name,
             wanted.as_str(),
         );
+        self.moved();
         let outcome = match self.enact_enrolment(name, wanted, now) {
             Ok(()) => EnrolOutcome::Applied,
             Err(err) => EnrolOutcome::Unapplied(err.errno()),
@@ -2124,9 +2206,55 @@ impl<'a> Init<'a> {
         })
     }
 
+    /// Register `name`, a service this boot skipped, and make the order it
+    /// joins, answering where its spec was and that order — adopted by the
+    /// caller once the enrolment is recorded. Any refusal leaves nothing
+    /// registered and the spec where it was.
+    ///
+    /// The order is made again whole: a registered service ordered after this
+    /// one, which ordered nothing until now, starts after it and stops before
+    /// it.
+    fn admit_unregistered(
+        &mut self,
+        name: &str,
+    ) -> Result<(usize, Vec<usize>), (ControlError, &'static str)> {
+        let pos = self
+            .unenrolled
+            .iter()
+            .position(|s| s.name() == name)
+            .ok_or((ControlError::UnknownService, "unknown service"))?;
+        let at = self
+            .place_for(&self.unenrolled[pos])
+            .and_then(|at| self.reserve_one().map(|()| at))
+            .map_err(|err| match err {
+                InitError::OutOfMemory => {
+                    (ControlError::OutOfMemory, "no memory to make the change")
+                }
+                _ => (
+                    ControlError::UnknownService,
+                    "outside this manager's authority",
+                ),
+            })?;
+        let spec = self.unenrolled.remove(pos);
+        self.record(spec, at);
+        match self.topological_order() {
+            Ok(order) => Ok((pos, order)),
+            Err(err) => {
+                self.unregister_last(pos);
+                if err == InitError::OutOfMemory {
+                    return Err((ControlError::OutOfMemory, "no memory to make the change"));
+                }
+                self.audit_graph_rejected(err);
+                Err((
+                    ControlError::NotStartable,
+                    "its orders close a cycle with what runs",
+                ))
+            }
+        }
+    }
+
     /// Make a just-recorded enrolment true of the *running* system: start a
-    /// newly-enabled service (registering it first if this boot skipped it),
-    /// or tear a newly-disabled one down.
+    /// newly-enabled service, or tear a newly-disabled one down.
     ///
     /// A service whose readiness conditions are unmet is left an admission
     /// candidate, which is the enrolment applied: it comes up once they hold.
@@ -2137,46 +2265,6 @@ impl<'a> Init<'a> {
         now: Duration64,
     ) -> Result<(), ControlError> {
         if wanted.is_enabled() {
-            if self.index_of(name).is_none() {
-                let Some(pos) = self.unenrolled.iter().position(|s| s.name() == name) else {
-                    return Err(ControlError::UnknownService);
-                };
-                let spec = self.unenrolled.remove(pos);
-                // `register` is where the scope check lives, so a service
-                // this manager may not manage is refused here rather than
-                // being brought to life by an enrolment request.
-                if let Err(err) = self.register(spec) {
-                    let (refusal, reason) = match err {
-                        InitError::OutOfMemory => {
-                            (ControlError::OutOfMemory, "no memory to make the change")
-                        }
-                        _ => (
-                            ControlError::UnknownService,
-                            "outside this manager's authority",
-                        ),
-                    };
-                    self.audit(events::SERVICE_ENROLMENT_DENIED, Level::Warn, name, reason);
-                    return Err(refusal);
-                }
-                // The order is made again whole: a registered service ordered
-                // after this one, which ordered nothing until now, starts after
-                // it and stops before it.
-                match self.topological_order() {
-                    Ok(order) => self.order = order,
-                    Err(err) => {
-                        self.unregister_last(pos);
-                        self.audit_graph_rejected(err);
-                        self.audit(
-                            events::SERVICE_ENROLMENT_DENIED,
-                            Level::Warn,
-                            name,
-                            "its orders close a cycle with what runs",
-                        );
-                        return Err(ControlError::NotStartable);
-                    }
-                }
-                self.mark_enrolled();
-            }
             match self.start_service(name) {
                 Err(ControlError::Unavailable)
                     if self.state_of(name) == Some(ServiceState::Inactive) =>
@@ -2193,18 +2281,22 @@ impl<'a> Init<'a> {
     }
 
     /// Adopt an administrator override layer that has become readable, and
-    /// narrow the running system to it.
+    /// bring the running system in line with it.
     ///
     /// Pre-unlock the manager obeys the image's enrolment layer alone, because
-    /// the override document lives on the root volume. This is the moment
-    /// that narrowing arrives, and from it an enrolment change may be written:
-    /// every service the overrides disable and this boot started is stopped,
-    /// each recorded with
-    /// [`events::SERVICE_ENROLMENT_REVOKED`]. Nothing is *started* here — an
-    /// override that enables a service the image does not is honoured at the
-    /// next boot's registration, so a late document can never bring an
-    /// unregistered service up behind the dependency graph's back.
+    /// the override document lives on the root volume. From this moment an
+    /// enrolment change may be written: every service the overrides disable
+    /// and this boot started is stopped, each recorded with
+    /// [`events::SERVICE_ENROLMENT_REVOKED`], and every service the image
+    /// ships off that they enable is admitted and started exactly as its
+    /// enable request would admit it — ordered into the graph made again
+    /// whole — each recorded with [`events::SERVICE_ENROLMENT_ADOPTED`]. The
+    /// override document is read only here, so a service enabled in it is
+    /// started at every boot's unlock.
     pub fn adopt_overrides(&mut self, overrides: EnrolmentOverride, now: Duration64) {
+        if self.overrides != overrides {
+            self.moved();
+        }
         self.overrides = overrides;
         self.overrides_read = true;
         for idx in 0..self.services.len() {
@@ -2220,6 +2312,69 @@ impl<'a> Init<'a> {
             );
             self.stop_at(idx, now);
         }
+        let enabled: Vec<String> = self
+            .unenrolled
+            .iter()
+            .map(ServiceSpec::name)
+            .filter(|name| enabled(&self.vendor, &self.overrides, name))
+            .map(String::from)
+            .collect();
+        for name in enabled {
+            self.adopt_enabled(&name, now);
+        }
+    }
+
+    /// Admit and start `name`, a service the image ships off that the
+    /// administrator's override enables.
+    fn adopt_enabled(&mut self, name: &str, now: Duration64) {
+        match self.admit_unregistered(name) {
+            Ok((_, order)) => {
+                self.order = order;
+                self.mark_enrolled();
+                self.audit(
+                    events::SERVICE_ENROLMENT_ADOPTED,
+                    Level::Info,
+                    name,
+                    "enabled by the administrator's override",
+                );
+                if self
+                    .enact_enrolment(name, ServiceEnrolment::Enabled, now)
+                    .is_err()
+                {
+                    self.audit(
+                        events::SERVICE_START_FAILED,
+                        Level::Warn,
+                        name,
+                        "enabled by the administrator's override, but could not be started",
+                    );
+                }
+            }
+            Err((_, reason)) => {
+                self.audit(events::SERVICE_ENROLMENT_DENIED, Level::Warn, name, reason);
+            }
+        }
+    }
+
+    /// Set service `idx`'s state, counting the move when it changes it.
+    fn set_state(&mut self, idx: usize, state: ServiceState) {
+        if let Some(service) = self.services.get_mut(idx) {
+            if service.state != state {
+                service.state = state;
+                self.moves = self.moves.wrapping_add(1);
+            }
+        }
+    }
+
+    /// Count a move of a service's standing that no state change records.
+    fn moved(&mut self) {
+        self.moves = self.moves.wrapping_add(1);
+    }
+
+    /// How many times a service's standing has moved: enabled, disabled,
+    /// registered, or its state changed. A caller announces each new count.
+    #[must_use]
+    pub const fn moves(&self) -> u64 {
+        self.moves
     }
 
     /// Mark the service registered last as one the enrolment governs.
@@ -2243,6 +2398,58 @@ impl<'a> Init<'a> {
         } else {
             ServiceEnrolment::Disabled
         }
+    }
+
+    /// The standing of `name`, as the introspection endpoint answers it: a
+    /// service the enrolment governs is enabled as its record says, any other
+    /// registered one always is, and one never registered has no state.
+    ///
+    /// # Errors
+    ///
+    /// [`ControlError::UnknownService`] for a policy-invalid name or one this
+    /// manager does not know.
+    pub fn standing(&self, name: &str) -> Result<ServiceStanding, ControlError> {
+        tairix_enrolment::validate_service_name(name).map_err(|_| ControlError::UnknownService)?;
+        if let Some(idx) = self.index_of(name) {
+            let service = &self.services[idx];
+            let enrolment = if service.enrolled {
+                self.enrolment_of(name)
+            } else {
+                ServiceEnrolment::Enabled
+            };
+            return Ok(ServiceStanding {
+                enrolment,
+                state: Some(service.state),
+            });
+        }
+        if self.unenrolled.iter().any(|spec| spec.name() == name) {
+            return Ok(ServiceStanding {
+                enrolment: self.enrolment_of(name),
+                state: None,
+            });
+        }
+        Err(ControlError::UnknownService)
+    }
+
+    /// Every service of `class` this manager knows, the registered ones
+    /// first, each with its standing as [`standing`](Self::standing) answers
+    /// it. A service declaring no class is in none, so an empty `class`
+    /// names nothing.
+    pub fn class_members<'s>(
+        &'s self,
+        class: &'s str,
+    ) -> impl Iterator<Item = (&'s str, ServiceStanding)> + 's {
+        let of_class = move |spec: &&ServiceSpec| !class.is_empty() && spec.class() == class;
+        let registered = self
+            .services
+            .iter()
+            .map(|service| &service.spec)
+            .filter(of_class);
+        let unregistered = self.unenrolled.iter().filter(of_class);
+        registered.chain(unregistered).filter_map(move |spec| {
+            let standing = self.standing(spec.name()).ok()?;
+            Some((spec.name(), standing))
+        })
     }
 
     /// Bring a specific registered service up now, on a control request — the
@@ -2304,14 +2511,9 @@ impl<'a> Init<'a> {
                 // An explicit start supersedes any queued restart backoff and
                 // resets the service to a clean admission candidate.
                 self.services[idx].restart = Relaunch::No;
-                self.services[idx].state = ServiceState::Inactive;
-                if !self.admissible(idx) {
-                    self.audit(
-                        events::SERVICE_CONTROL_DENIED,
-                        Level::Warn,
-                        name,
-                        "readiness conditions unmet",
-                    );
+                self.set_state(idx, ServiceState::Inactive);
+                if let Some(reason) = self.held_back(idx) {
+                    self.audit(events::SERVICE_CONTROL_DENIED, Level::Warn, name, reason);
                     return Err(ControlError::Unavailable);
                 }
                 match self.try_start(idx) {
@@ -2433,16 +2635,17 @@ impl<'a> Init<'a> {
                 let forced_down = self.services[pos].killed_wedged;
                 let held = core::mem::take(&mut self.services[pos].held);
                 self.services[pos].pid = None;
-                // A watchdog kill is an unexpected *failure*, never a clean
-                // stop: the process was wedged, so it fails regardless of the
-                // exit code the forced termination happens to report.
-                self.services[pos].state = if was_stopping && held {
+                // A watchdog or readiness kill is an unexpected *failure*,
+                // never a clean stop: the process was wedged, so it fails
+                // whatever exit code the forced termination reports.
+                let ended = if was_stopping && held {
                     ServiceState::Inactive
                 } else if !forced_down && (was_stopping || child.exit_code == 0) {
                     ServiceState::Stopped
                 } else {
                     ServiceState::Failed
                 };
+                self.set_state(pos, ended);
                 // A service that ended may release what is ordered after it
                 // or skip what depends on it, as a held one may come back.
                 readmit = true;
@@ -2453,6 +2656,7 @@ impl<'a> Init<'a> {
                 self.services[pos].restart = Relaunch::No;
                 self.services[pos].watchdog_deadline = None;
                 self.services[pos].ready_deadline = None;
+                self.services[pos].kill_deadline = None;
                 self.services[pos].killed_wedged = false;
                 self.audit_exit(self.services[pos].spec.name(), child);
                 if was_ready {
@@ -2461,10 +2665,10 @@ impl<'a> Init<'a> {
                 // A manager-initiated stop is final: the manager asked it to
                 // go, so it is never fought with a restart. Only an
                 // *unexpected* exit of a still-wanted service is a restart
-                // candidate. A watchdog kill is such an exit, and is fed to
-                // the restart policy as an abnormal exit so `OnFailure` and
-                // `Always` both relaunch a wedged process (`Never` still
-                // leaves it down, loudly).
+                // candidate. A watchdog or readiness kill is such an exit,
+                // and is fed to the restart policy as an abnormal exit so
+                // `OnFailure` and `Always` both relaunch a wedged process
+                // (`Never` still leaves it down, loudly).
                 if !was_stopping {
                     let exit_code = if forced_down {
                         WEDGED_KILL_EXIT_CODE
@@ -2549,7 +2753,7 @@ impl<'a> Init<'a> {
                     continue;
                 }
                 if self.dependency_failed(idx) {
-                    self.services[idx].state = ServiceState::Failed;
+                    self.set_state(idx, ServiceState::Failed);
                     self.audit(
                         events::SERVICE_SKIPPED,
                         Level::Warn,
@@ -2573,9 +2777,9 @@ impl<'a> Init<'a> {
                 break;
             }
         }
-        for service in &mut self.services {
-            if service.state == ServiceState::Ready {
-                service.state = ServiceState::Running;
+        for idx in 0..self.services.len() {
+            if self.services[idx].state == ServiceState::Ready {
+                self.set_state(idx, ServiceState::Running);
             }
         }
     }
@@ -2584,17 +2788,31 @@ impl<'a> Init<'a> {
     /// reached readiness, every named condition it requires is satisfied, and
     /// every service it is ordered after has settled.
     fn admissible(&self, idx: usize) -> bool {
+        self.held_back(idx).is_none()
+    }
+
+    /// Why service `idx` may not start yet, or `None` when it may.
+    fn held_back(&self, idx: usize) -> Option<&'static str> {
         let service = &self.services[idx];
         let deps_ready = service.spec.dependencies().iter().all(|dep| {
             self.index_of(dep)
                 .is_some_and(|d| self.services[d].state.is_ready())
         });
+        if !deps_ready {
+            return Some("a dependency is not ready");
+        }
         let conditions_met = service
             .spec
             .requires()
             .iter()
             .all(|cond| self.satisfied[cond.as_u16() as usize]);
-        deps_ready && conditions_met && self.follows_settled(idx)
+        if !conditions_met {
+            return Some("readiness conditions unmet");
+        }
+        if !self.follows_settled(idx) {
+            return Some("a service it is ordered after has not settled");
+        }
+        None
     }
 
     /// Whether every service `idx` is ordered after has settled
@@ -2627,7 +2845,7 @@ impl<'a> Init<'a> {
     /// `Running` once its dependents are released), audit the readiness, and
     /// satisfy every named condition it provides.
     fn mark_ready(&mut self, idx: usize) {
-        self.services[idx].state = ServiceState::Ready;
+        self.set_state(idx, ServiceState::Ready);
         self.services[idx].ready_deadline = None;
         self.services[idx].start = StartOutcome::CameUp;
         self.audit_ready(self.services[idx].spec.name());
@@ -2674,20 +2892,24 @@ impl<'a> Init<'a> {
         self.name_place(name).ok().map(|at| self.by_name[at])
     }
 
-    /// Where `name` is in [`Self::by_name`], or where it would go.
     /// Take back the service just registered, its spec returned to the
     /// unenrolled set at `pos`, from where its registration took it.
     fn unregister_last(&mut self, pos: usize) {
+        // Out of the name index while the service it names is still there to
+        // be compared against.
+        if let Some(last) = self.services.last() {
+            if let Ok(at) = self.name_place(last.spec.name()) {
+                self.by_name.remove(at);
+            }
+        }
         let Some(service) = self.services.pop() else {
             return;
         };
-        if let Ok(at) = self.name_place(service.spec.name()) {
-            self.by_name.remove(at);
-        }
         // The removal that took it out left the room it goes back into.
         self.unenrolled.insert(pos, service.spec);
     }
 
+    /// Where `name` is in [`Self::by_name`], or where it would go.
     fn name_place(&self, name: &str) -> Result<usize, usize> {
         self.by_name
             .binary_search_by(|&idx| self.services[idx].spec.name().cmp(name))
@@ -2760,7 +2982,7 @@ impl<'a> Init<'a> {
         let pid = match self.cfg.spawner.spawn(&self.services[idx].spec) {
             Ok(pid) => pid,
             Err(err) => {
-                self.services[idx].state = ServiceState::Failed;
+                self.set_state(idx, ServiceState::Failed);
                 let deferred = err == Errno::OutOfMemory;
                 if deferred {
                     self.services[idx].restart = Relaunch::Refused;
@@ -2778,8 +3000,8 @@ impl<'a> Init<'a> {
             }
         };
 
+        self.set_state(idx, ServiceState::Starting);
         let service = &mut self.services[idx];
-        service.state = ServiceState::Starting;
         service.pid = Some(pid);
         // Each start is judged afresh: its own window, its own coming up.
         service.ready_deadline = None;
@@ -2987,6 +3209,8 @@ fn event_message(id: EventId) -> &'static str {
         events::SERVICE_ENROLMENT_REVOKED => "service stopped: disabled by the administrator",
         events::CONDITION_WITHDRAWN => "readiness condition withdrawn",
         events::SERVICE_READY_TIMEOUT => "readiness not announced in time",
+        events::SERVICE_KILL_FAILED => "a kill could not be delivered",
+        events::SERVICE_ENROLMENT_ADOPTED => "service started: enabled by the administrator",
         _ => "init event",
     }
 }
@@ -3047,7 +3271,7 @@ mod tests {
     use tairix_abi::{
         ActivationMode, CapabilityId, Duration64, EnrolOutcome, Errno, LifecycleSignal, ProcId,
         ReadinessKind, ReadyCondition, RestartPolicy, ServiceControlOp, ServiceControlRequest,
-        ServiceEnrolOp, ServiceEnrolRequest, ServiceEnrolment, ServiceState,
+        ServiceEnrolOp, ServiceEnrolRequest, ServiceEnrolment, ServiceStanding, ServiceState,
     };
     use tairix_caps::CapabilitySet;
     use tairix_log::{Event, EventId, FieldValue, Level, Sink};
@@ -5344,14 +5568,119 @@ mod tests {
         init.expire_due(deadline);
         assert_eq!(stopper.forced.borrow().as_slice(), &[pid]);
         assert_eq!(sink.count(events::SERVICE_READY_TIMEOUT), 1);
-        assert_eq!(init.state_of("smbfs"), Some(ServiceState::Inactive));
+        // What was ordered after it waits on that start no longer: it starts
+        // at the timeout, not when the forced process is reaped.
+        assert_eq!(sink.started(), ["sysinfod", "immediate", "smbfs"]);
+        assert_eq!(init.state_of("smbfs"), Some(ServiceState::Running));
         sink.forget();
-        // Its forced exit is a failure, whatever code it reports, and with no
-        // relaunch to come what was ordered after it starts.
+        // Its forced exit is a failure, whatever code it reports.
         reaper.push(ReapedChild { pid, exit_code: 0 });
         init.reap(deadline);
         assert_eq!(init.state_of("sysinfod"), Some(ServiceState::Failed));
-        assert_eq!(sink.started(), ["smbfs"]);
+        assert!(sink.started().is_empty());
+        assert_eq!(init.next_deadline(), None);
+    }
+
+    /// A start held back is refused with what holds it: a dependency, a
+    /// readiness condition, or an order not settled.
+    ///
+    /// Regression: every one was audited as unmet readiness conditions.
+    #[test]
+    fn a_start_held_back_is_refused_with_what_holds_it() {
+        let spawner = MockSpawner::new();
+        let reaper = IdleReaper;
+        let sink = RecordingSink::new();
+        let mut init = Init::new(cfg(&spawner, &reaper, &sink));
+        init.register(notify_spec("sysinfod", &[])).unwrap();
+        init.register(spec("smbfs", &[]).ordered_after(["sysinfod".to_string()]))
+            .unwrap();
+        init.register(spec("needs", &["sysinfod"])).unwrap();
+        init.register(spec("discoveryd", &[]).requiring([ReadyCondition::NetworkUp]))
+            .unwrap();
+        init.start_all().unwrap();
+        sink.forget();
+        for (name, reason) in [
+            ("smbfs", "a service it is ordered after has not settled"),
+            ("needs", "a dependency is not ready"),
+            ("discoveryd", "readiness conditions unmet"),
+        ] {
+            assert_eq!(init.start_service(name), Err(ControlError::Unavailable));
+            let denied = sink.take(&[events::SERVICE_CONTROL_DENIED]);
+            assert_eq!(denied.len(), 1, "{name}");
+            assert_eq!(denied[0].reason, reason, "{name}");
+        }
+    }
+
+    /// A stopper whose kills fail with `refusal` until it is cleared.
+    struct RefusingStopper {
+        refusal: Cell<Option<Errno>>,
+        forced: RefCell<Vec<Pid>>,
+    }
+    impl Stopper for RefusingStopper {
+        fn request_stop(&self, _pid: Pid) -> Result<(), Errno> {
+            Ok(())
+        }
+        fn force_terminate(&self, pid: Pid) -> Result<(), Errno> {
+            self.forced.borrow_mut().push(pid);
+            self.refusal.get().map_or(Ok(()), Err)
+        }
+    }
+
+    /// A kill that cannot reach a process still there is sent again each
+    /// second until it lands, stated once; one already gone is not.
+    ///
+    /// Regression: a refused kill was dropped, leaving the service starting
+    /// for good with nothing to force it down again.
+    #[test]
+    fn a_kill_that_cannot_be_delivered_is_sent_again_until_it_lands() {
+        let spawner = MockSpawner::new();
+        let stopper = RefusingStopper {
+            refusal: Cell::new(Some(Errno::OutOfMemory)),
+            forced: RefCell::new(Vec::new()),
+        };
+        let reaper = ScriptedReaper::new(&[]);
+        let sink = RecordingSink::new();
+        let mut init = Init::new(cfg_stop(&spawner, &stopper, &reaper, &sink));
+        init.register(notify_spec("sysinfod", &[])).unwrap();
+        init.start_all().unwrap();
+        let pid = init.running_pid("sysinfod").unwrap();
+        init.arm_readiness(Duration64::from_secs(10));
+        let deadline = Duration64::from_secs(10).saturating_add(crate::DEFAULT_READY_WINDOW);
+        init.expire_due(deadline);
+        assert_eq!(sink.count(events::SERVICE_KILL_FAILED), 1);
+        let retry = deadline.saturating_add(super::KILL_RETRY);
+        assert_eq!(init.next_deadline(), Some(retry), "sent again");
+        init.expire_due(retry);
+        assert_eq!(stopper.forced.borrow().as_slice(), &[pid, pid]);
+        assert_eq!(sink.count(events::SERVICE_KILL_FAILED), 1, "stated once");
+        stopper.refusal.set(None);
+        let landed = retry.saturating_add(super::KILL_RETRY);
+        init.expire_due(landed);
+        assert_eq!(stopper.forced.borrow().as_slice(), &[pid, pid, pid]);
+        assert_eq!(init.next_deadline(), None, "nothing more to send");
+        reaper.push(ReapedChild { pid, exit_code: 0 });
+        init.reap(landed);
+        assert_eq!(init.state_of("sysinfod"), Some(ServiceState::Failed));
+    }
+
+    /// A kill answered with the process already gone is not sent again: the
+    /// reaper sees the exit.
+    #[test]
+    fn a_kill_finding_the_process_gone_is_not_sent_again() {
+        let spawner = MockSpawner::new();
+        let stopper = RefusingStopper {
+            refusal: Cell::new(Some(Errno::NotFound)),
+            forced: RefCell::new(Vec::new()),
+        };
+        let reaper = ScriptedReaper::new(&[]);
+        let sink = RecordingSink::new();
+        let mut init = Init::new(cfg_stop(&spawner, &stopper, &reaper, &sink));
+        init.register(notify_spec("sysinfod", &[])).unwrap();
+        init.start_all().unwrap();
+        init.arm_readiness(Duration64::from_secs(10));
+        let deadline = Duration64::from_secs(10).saturating_add(crate::DEFAULT_READY_WINDOW);
+        init.expire_due(deadline);
+        assert_eq!(sink.count(events::SERVICE_KILL_FAILED), 0);
         assert_eq!(init.next_deadline(), None);
     }
 
@@ -5959,6 +6288,110 @@ mod tests {
         assert_eq!(init.state_of("discoveryd"), Some(ServiceState::Running));
     }
 
+    /// An enable refused memory at any request it makes records nothing it
+    /// could not then register and order, and leaves the manager whole: the
+    /// same enable is honoured once there is room.
+    ///
+    /// Regression: the order was made after the record was written, and a
+    /// refusal there took the registration back by an index the name table
+    /// still held, ending PID 1.
+    #[test]
+    fn an_enable_refused_memory_at_any_request_records_only_what_it_registered() {
+        let now = Duration64::from_secs(1);
+        let reaper = IdleReaper;
+        let boot = |init: &mut Init<'_>| {
+            init.register(spec("first", &[]).ordered_after(["timed".to_string()]))
+                .unwrap();
+            booted_enrolled(init, &["timed", "discoveryd"], &["timed"]).unwrap();
+            init.start_all().unwrap();
+        };
+        let spawner = QuietSpawner(Cell::new(100));
+        let mut init = Init::new(quiet_cfg(&spawner, &reaper));
+        boot(&mut init);
+        let ((), taken) = tairix_fuzzseed::meter::metered(|| {
+            init.enrol_control(enable_req("discoveryd"), now, |_| Ok(()))
+                .map(drop)
+                .expect("made with room to spare");
+        });
+        assert!(taken.allocations > 0, "no request to refuse");
+        for granted in 0..taken.allocations {
+            let spawner = QuietSpawner(Cell::new(100));
+            let mut init = Init::new(quiet_cfg(&spawner, &reaper));
+            boot(&mut init);
+            let writes = Cell::new(0);
+            let answer = tairix_fuzzseed::meter::refusing_after(granted, || {
+                init.enrol_control(enable_req("discoveryd"), now, |_| {
+                    writes.set(writes.get() + 1);
+                    Ok(())
+                })
+            });
+            match answer {
+                Err(ControlError::OutOfMemory) => {
+                    assert_eq!(writes.get(), 0, "recorded at request {granted}");
+                    assert_eq!(init.state_of("discoveryd"), None);
+                    assert_eq!(init.enrolment_of("discoveryd"), ServiceEnrolment::Disabled);
+                    let report = init
+                        .enrol_control(enable_req("discoveryd"), now, |_| Ok(()))
+                        .expect("with room, the same enable goes through");
+                    assert_eq!(report.outcome, EnrolOutcome::Applied);
+                }
+                Ok(_) => assert!(
+                    init.state_of("discoveryd").is_some(),
+                    "recorded without registering at request {granted}"
+                ),
+                Err(other) => panic!("{other:?} at request {granted}"),
+            }
+        }
+    }
+
+    /// Enabling a service whose orders close a cycle with one already
+    /// registered is refused before anything is recorded, and leaves the
+    /// manager whole.
+    ///
+    /// Regression: taking the registration back read the name table by an
+    /// index the registry had just let go, ending PID 1.
+    #[test]
+    fn enabling_a_service_that_closes_a_cycle_records_nothing() {
+        use tairix_enrolment::{Enrolment, EnrolmentOverride};
+        let spawner = MockSpawner::new();
+        let reaper = IdleReaper;
+        let sink = RecordingSink::new();
+        let mut init = Init::new(cfg(&spawner, &reaper, &sink));
+        init.register(spec("first", &[]).ordered_after(["second".to_string()]))
+            .unwrap();
+        init.register_enrolled(
+            [spec("second", &["first"]), spec("other", &[])].into(),
+            Enrolment::empty(),
+            Some(EnrolmentOverride::empty()),
+        )
+        .unwrap();
+        init.start_all().unwrap();
+        let store = OverrideStore::default();
+        assert_eq!(
+            init.enrol_control(
+                enable_req("second"),
+                Duration64::from_secs(1),
+                store.persist()
+            ),
+            Err(ControlError::NotStartable)
+        );
+        assert_eq!(store.writes(), 0, "nothing recorded");
+        assert_eq!(init.enrolment_of("second"), ServiceEnrolment::Disabled);
+        assert_eq!(init.state_of("second"), None, "nothing registered");
+        assert_eq!(sink.count(events::SERVICE_ENROLMENT_DENIED), 1);
+        assert_eq!(sink.count(events::GRAPH_REJECTED), 1);
+        let report = init
+            .enrol_control(
+                enable_req("other"),
+                Duration64::from_secs(2),
+                store.persist(),
+            )
+            .unwrap();
+        assert_eq!(report.outcome, EnrolOutcome::Applied);
+        assert_eq!(init.state_of("other"), Some(ServiceState::Running));
+        assert_eq!(init.state_of("first"), Some(ServiceState::Running));
+    }
+
     /// The override layer that disables `names` over `vendor`.
     fn disabling(
         vendor: &tairix_enrolment::Enrolment,
@@ -6420,10 +6853,10 @@ mod tests {
     }
 
     #[test]
-    fn adopting_an_override_layer_never_starts_anything() {
-        // An override that *enables* a service the image does not is honoured
-        // at the next boot's registration, never by bringing an unregistered
-        // service up behind the dependency graph's back.
+    fn adopting_an_override_layer_starts_a_service_the_image_ships_off() {
+        // The override is read only at the unlock, so the unlock is the one
+        // moment a service the image ships off and the administrator enabled
+        // can ever start.
         use tairix_enrolment::EnrolmentOverride;
         let spawner = MockSpawner::new();
         let reaper = IdleReaper;
@@ -6432,14 +6865,91 @@ mod tests {
         booted_enrolled(&mut init, &["timed", "netstack"], &["netstack"]).unwrap();
         init.start_all().unwrap();
         let launched_before = spawner.launched.borrow().len();
+        assert_eq!(init.state_of("timed"), None, "skipped at boot");
 
         let overrides = EnrolmentOverride::parse("timed enabled\n").expect("parses");
         init.adopt_overrides(overrides, Duration64::from_secs(30));
         assert!(revoked(&sink).is_empty());
-        assert_eq!(spawner.launched.borrow().len(), launched_before);
-        assert_eq!(init.state_of("timed"), None);
-        // The record does say it is enabled — the next boot registers it.
+        assert_eq!(sink.count(events::SERVICE_ENROLMENT_ADOPTED), 1);
+        assert_eq!(spawner.launched.borrow().len(), launched_before + 1);
+        assert!(init.state_of("timed").is_some(), "registered and started");
         assert_eq!(init.enrolment_of("timed"), ServiceEnrolment::Enabled);
+    }
+
+    #[test]
+    fn a_standing_and_its_moves_follow_the_service() {
+        use tairix_enrolment::EnrolmentOverride;
+        let spawner = MockSpawner::new();
+        let reaper = IdleReaper;
+        let sink = RecordingSink::new();
+        let mut init = Init::new(cfg(&spawner, &reaper, &sink));
+        booted_enrolled(&mut init, &["timed", "netstack"], &["netstack"]).unwrap();
+        init.start_all().unwrap();
+        let off = ServiceStanding {
+            enrolment: ServiceEnrolment::Disabled,
+            state: None,
+        };
+        assert_eq!(
+            init.standing("timed"),
+            Ok(off),
+            "known, shipped off, never registered"
+        );
+        assert_eq!(
+            init.standing("netstack").map(|standing| standing.enrolment),
+            Ok(ServiceEnrolment::Enabled)
+        );
+        assert_eq!(init.standing("nosuch"), Err(ControlError::UnknownService));
+        assert_eq!(init.standing("../etc"), Err(ControlError::UnknownService));
+
+        let before = init.moves();
+        let overrides = EnrolmentOverride::parse("timed enabled\n").expect("parses");
+        init.adopt_overrides(overrides.clone(), Duration64::from_secs(30));
+        assert!(init.moves() > before, "a service enabled and started moves");
+        let standing = init.standing("timed").expect("known");
+        assert_eq!(standing.enrolment, ServiceEnrolment::Enabled);
+        assert!(standing.state.is_some(), "registered now");
+
+        let settled = init.moves();
+        init.adopt_overrides(overrides, Duration64::from_secs(31));
+        assert_eq!(init.moves(), settled, "the same layer again moves nothing");
+    }
+
+    #[test]
+    fn a_class_is_its_services_registered_or_not_each_with_its_standing() {
+        use tairix_enrolment::{Enrolment, EnrolmentOverride};
+        let spawner = MockSpawner::new();
+        let reaper = IdleReaper;
+        let sink = RecordingSink::new();
+        let mut init = Init::new(cfg(&spawner, &reaper, &sink));
+        let discovered = Vec::from([
+            spec("smbd", &[]).in_class("sharing"),
+            spec("sshd", &[]).in_class("sharing"),
+            spec("timed", &[]),
+        ]);
+        init.register_enrolled(
+            discovered,
+            Enrolment::of(["sshd", "timed"]).expect("valid names"),
+            Some(EnrolmentOverride::empty()),
+        )
+        .unwrap();
+        init.start_all().unwrap();
+        let members: Vec<_> = init.class_members("sharing").collect();
+        let names: Vec<_> = members.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, ["sshd", "smbd"], "the registered one first");
+        assert_eq!(
+            members[1].1,
+            ServiceStanding {
+                enrolment: ServiceEnrolment::Disabled,
+                state: None,
+            }
+        );
+        assert_eq!(members[0].1.enrolment, ServiceEnrolment::Enabled);
+        assert_eq!(init.class_members("printing").count(), 0);
+        assert_eq!(
+            init.class_members("").count(),
+            0,
+            "a classless service is in none"
+        );
     }
 
     #[test]

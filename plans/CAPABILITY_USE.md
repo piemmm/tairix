@@ -164,8 +164,10 @@ The life of a capability, from disk to exercise to revocation:
   `CapabilitySet` grant (`lib/users`), verified and installed into the
   kernel `IdentityTable` (whose `UserRecord.capability_grants` documents
   itself as "the maximum capability set this user may ever exercise").
-- `CAP_SPAWN_AS_USER` held only by PID 1 and login (and `CAP_USERS_READ`
-  only by login); `resolve_credential` resolving the target's groups
+- `CAP_SPAWN_AS_USER` held only by PID 1, login and `smbd` (and
+  `CAP_USERS_READ` only by login); without `CAP_PROC_SPAWN` it admits only a
+  spawn of the caller's own attested program, so `smbd` can start its own
+  roles as an account and nothing else; `resolve_credential` resolving the target's groups
   **and capability ceiling** from the table, fail closed with no table /
   on unknown uid.
 - Per-inode owner/mode/ACL enforcement under kernel-attested credentials in

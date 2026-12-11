@@ -24,7 +24,8 @@
 //! * gid list — `u16` count, then `count` × `u32`;
 //! * grant list — `u16` count, then `count` × `u16` [`CapabilityId`] raw
 //!   values (each validated by [`CapabilityId::from_raw`]);
-//! * state — one byte, `0` = active, `1` = locked.
+//! * state — one byte, `0` = active, `1` = locked;
+//! * switch — one byte, `0` = off, `1` = on.
 //!
 //! Trailing bytes after a payload are rejected (a request is exactly one
 //! record). The list responses are described on
@@ -78,6 +79,8 @@ pub enum UsersAdminOp {
     ListUsers = 9,
     /// List every group.
     ListGroups = 10,
+    /// Turn an account's SMB sign-in on or off (`plans/SHARING.md` §2.2).
+    SmbSignIn = 11,
 }
 
 impl UsersAdminOp {
@@ -98,6 +101,7 @@ impl UsersAdminOp {
             8 => Self::DeleteGroup,
             9 => Self::ListUsers,
             10 => Self::ListGroups,
+            11 => Self::SmbSignIn,
             _ => return Err(Errno::OutOfRange),
         })
     }
@@ -294,6 +298,13 @@ pub enum UsersAdminRequest<'a> {
     ListUsers,
     /// List every group.
     ListGroups,
+    /// Turn the named account's SMB sign-in on (`on == true`) or off.
+    SmbSignIn {
+        /// Account whose SMB sign-in changes.
+        username: &'a str,
+        /// `true` to turn it on, `false` to turn it off and erase its hash.
+        on: bool,
+    },
 }
 
 impl<'a> UsersAdminRequest<'a> {
@@ -363,6 +374,10 @@ impl<'a> UsersAdminRequest<'a> {
             UsersAdminOp::DeleteGroup => Self::DeleteGroup { name: cur.str()? },
             UsersAdminOp::ListUsers => Self::ListUsers,
             UsersAdminOp::ListGroups => Self::ListGroups,
+            UsersAdminOp::SmbSignIn => Self::SmbSignIn {
+                username: cur.str()?,
+                on: decode_bool(cur.u8()?)?,
+            },
         };
         if !cur.exhausted() {
             return Err(Errno::LengthOutOfRange);
@@ -384,6 +399,7 @@ impl<'a> UsersAdminRequest<'a> {
             Self::DeleteGroup { .. } => UsersAdminOp::DeleteGroup,
             Self::ListUsers => UsersAdminOp::ListUsers,
             Self::ListGroups => UsersAdminOp::ListGroups,
+            Self::SmbSignIn { .. } => UsersAdminOp::SmbSignIn,
         }
     }
 
@@ -444,6 +460,10 @@ impl<'a> UsersAdminRequest<'a> {
             }
             Self::DeleteGroup { name } => w.str(name)?,
             Self::ListUsers | Self::ListGroups => {}
+            Self::SmbSignIn { username, on } => {
+                w.str(username)?;
+                w.u8(u8::from(*on))?;
+            }
         }
         Ok(w.written())
     }
@@ -532,13 +552,44 @@ impl AccountStateCode {
     }
 }
 
+/// Where an account's SMB sign-in stands (`plans/SHARING.md` §2), as a
+/// [`UserEntry`] reports it: never the hash itself.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum SmbSignInState {
+    /// SMB sign-in is off: no hash is kept.
+    Off = 0,
+    /// On, and waiting for the account's password to reach `login` so its
+    /// hash can be kept.
+    Waiting = 1,
+    /// On, with the hash of the account's current password kept.
+    Ready = 2,
+    /// Off, and it cannot be turned on: the account is not active, or the
+    /// system disk is not encrypted.
+    Unavailable = 3,
+}
+
+impl SmbSignInState {
+    /// Decode the one-byte wire form, failing closed on anything unknown.
+    fn decode(byte: u8) -> Result<Self, Errno> {
+        match byte {
+            0 => Ok(Self::Off),
+            1 => Ok(Self::Waiting),
+            2 => Ok(Self::Ready),
+            3 => Ok(Self::Unavailable),
+            _ => Err(Errno::OutOfRange),
+        }
+    }
+}
+
 /// One account's non-secret fields in a [`UsersAdminOp::ListUsers`]
 /// response.
 ///
 /// The response is `version: u16`, `count: u16`, then `count` entries in
 /// database order, each encoded with the request field primitives
-/// (strings, gid list, grant list) plus the one-byte state. No password
-/// material — not even the record's cost parameters — is ever included.
+/// (strings, gid list, grant list) plus the one-byte state and the one-byte
+/// SMB sign-in state. No password material — not even the record's cost
+/// parameters — is ever included.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct UserEntry<'a> {
     /// Account name.
@@ -561,6 +612,8 @@ pub struct UserEntry<'a> {
     pub grants: GrantList<'a>,
     /// The account's state.
     pub state: AccountStateCode,
+    /// Where the account's SMB sign-in stands.
+    pub smb_sign_in: SmbSignInState,
 }
 
 impl<'a> UserEntry<'a> {
@@ -574,7 +627,8 @@ impl<'a> UserEntry<'a> {
         w.str(self.home)?;
         w.str(self.shell)?;
         encode_grants(w, &self.grants)?;
-        w.u8(self.state as u8)
+        w.u8(self.state as u8)?;
+        w.u8(self.smb_sign_in as u8)
     }
 
     /// Decode one entry at the cursor.
@@ -589,6 +643,7 @@ impl<'a> UserEntry<'a> {
             shell: cur.str()?,
             grants: GrantList::decode(cur)?,
             state: AccountStateCode::decode(cur.u8()?)?,
+            smb_sign_in: SmbSignInState::decode(cur.u8()?)?,
         })
     }
 }
@@ -820,6 +875,12 @@ mod tests {
         round_trip(&UsersAdminRequest::DeleteGroup { name: "staff" });
         round_trip(&UsersAdminRequest::ListUsers);
         round_trip(&UsersAdminRequest::ListGroups);
+        for on in [true, false] {
+            round_trip(&UsersAdminRequest::SmbSignIn {
+                username: "ada",
+                on,
+            });
+        }
     }
 
     #[test]
@@ -829,13 +890,13 @@ mod tests {
             UsersAdminRequest::decode(&[2, 0, 9, 0]),
             Err(Errno::AbiVersionUnsupported)
         );
-        // Op 0 and op 11 are outside the closed set.
+        // Op 0 and op 12 are outside the closed set.
         assert_eq!(
             UsersAdminRequest::decode(&[1, 0, 0, 0]),
             Err(Errno::OutOfRange)
         );
         assert_eq!(
-            UsersAdminRequest::decode(&[1, 0, 11, 0]),
+            UsersAdminRequest::decode(&[1, 0, 12, 0]),
             Err(Errno::OutOfRange)
         );
         // A trailing byte after a complete payload is refused.
@@ -886,16 +947,19 @@ mod tests {
     }
 
     #[test]
-    fn a_hostile_lock_state_byte_is_rejected() {
-        let mut buf = [0u8; 16];
-        buf[..4].copy_from_slice(&[1, 0, 4, 0]);
-        buf[4..6].copy_from_slice(&3u16.to_le_bytes());
-        buf[6..9].copy_from_slice(b"ada");
-        buf[9] = 2;
-        assert_eq!(
-            UsersAdminRequest::decode(&buf[..10]),
-            Err(Errno::OutOfRange)
-        );
+    fn a_hostile_lock_state_or_sign_in_switch_byte_is_rejected() {
+        for op in [4, 11] {
+            let mut buf = [0u8; 16];
+            buf[..4].copy_from_slice(&[1, 0, op, 0]);
+            buf[4..6].copy_from_slice(&3u16.to_le_bytes());
+            buf[6..9].copy_from_slice(b"ada");
+            buf[9] = 2;
+            assert_eq!(
+                UsersAdminRequest::decode(&buf[..10]),
+                Err(Errno::OutOfRange),
+                "op {op}"
+            );
+        }
     }
 
     #[test]
@@ -915,6 +979,7 @@ mod tests {
             shell: "/System/Commands/elsh.app/Run",
             grants,
             state: AccountStateCode::Locked,
+            smb_sign_in: SmbSignInState::Waiting,
         };
 
         let mut out = [0u8; 256];
@@ -939,13 +1004,40 @@ mod tests {
             let mut iter = decode_user_list(&buf[..n]).expect("decodes");
             assert_eq!(iter.next(), Some(Ok(UserEntry { state, ..entry })));
         }
-        let mut buf = [0u8; 256];
-        let mut b = ListResponseBuilder::new(&mut buf).expect("header fits");
-        b.push_user(&entry).expect("fits");
-        let n = b.finish();
-        buf[n - 1] = 3;
-        let mut iter = decode_user_list(&buf[..n]).expect("header decodes");
-        assert_eq!(iter.next(), Some(Err(Errno::OutOfRange)));
+        for smb_sign_in in [
+            SmbSignInState::Off,
+            SmbSignInState::Waiting,
+            SmbSignInState::Ready,
+            SmbSignInState::Unavailable,
+        ] {
+            let mut buf = [0u8; 256];
+            let mut b = ListResponseBuilder::new(&mut buf).expect("header fits");
+            b.push_user(&UserEntry {
+                smb_sign_in,
+                ..entry
+            })
+            .expect("fits");
+            let n = b.finish();
+            let mut iter = decode_user_list(&buf[..n]).expect("decodes");
+            assert_eq!(
+                iter.next(),
+                Some(Ok(UserEntry {
+                    smb_sign_in,
+                    ..entry
+                }))
+            );
+        }
+        // An unknown state byte, and an unknown sign-in byte after it, are
+        // each refused.
+        for from_end in [2, 1] {
+            let mut buf = [0u8; 256];
+            let mut b = ListResponseBuilder::new(&mut buf).expect("header fits");
+            b.push_user(&entry).expect("fits");
+            let n = b.finish();
+            buf[n - from_end] = 4;
+            let mut iter = decode_user_list(&buf[..n]).expect("header decodes");
+            assert_eq!(iter.next(), Some(Err(Errno::OutOfRange)), "{from_end}");
+        }
 
         // Truncating the encoded body surfaces an error, then stops.
         let mut truncated = decode_user_list(&out[..len - 1]).expect("header decodes");

@@ -170,12 +170,23 @@ pub const fn standing_name(availability: MountAvailability, class: VolumeClass) 
 /// never read as the whole, and a character the cut fell inside left out.
 #[must_use]
 pub fn source_text(record: &MountRecord) -> alloc::string::String {
-    if !record.source_cut() {
-        return crate::field_lossy(record.source_bytes());
+    let mut text = crate::field_lossy(source_kept(record));
+    if record.source_cut() {
+        text.push('…');
     }
-    let mut text = crate::field_lossy(whole_characters(record.source_bytes()));
-    text.push('…');
     text
+}
+
+/// `record`'s source as the table spells it, before it is shown: all of it,
+/// or where the table kept only its start, the whole characters of that.
+#[must_use]
+pub fn source_kept(record: &MountRecord) -> &[u8] {
+    let bytes = record.source_bytes();
+    if record.source_cut() {
+        whole_characters(bytes)
+    } else {
+        bytes
+    }
 }
 
 /// The name a surface shows a mount by: its source as [`source_text`] shows
@@ -574,7 +585,16 @@ mod tests {
             [0; 16],
         )
         .expect("a record keeping the start");
+        // Taken off the wire one byte short, as a table cutting by bytes
+        // would send it, so the cut falls inside the last character.
+        let mut wire = cut.to_le_bytes();
+        wire[4] -= 1;
+        let cut = MountRecord::from_bytes(&wire).expect("a record a reader decodes");
         assert!(cut.source_cut());
+        assert!(
+            core::str::from_utf8(cut.source_bytes()).is_err(),
+            "cut mid-character"
+        );
         let named = mount_name(&cut);
         assert!(
             named.ends_with("€…") && !named.contains('\u{FFFD}'),

@@ -558,8 +558,15 @@ fn delegated_remove_unlinks() {
     let caps = caps();
     let file = path("gone.txt");
     create_path(svc, ADMIN_UID, &caps, &file, new_file()).expect("create");
-    svc.unlink(ADMIN_UID, &caps, at(&file), UnlinkFlags::empty(), None)
-        .expect("remove");
+    svc.unlink(
+        ADMIN_UID,
+        &caps,
+        at(&file),
+        UnlinkFlags::empty(),
+        None,
+        &|_, _| Ok(()),
+    )
+    .expect("remove");
     let mut buf = [0u8; 4];
     assert_eq!(
         read_path(svc, ADMIN_UID, &caps, &file, 0, &mut buf),
@@ -602,7 +609,14 @@ fn delegated_remove_non_empty_directory_is_not_empty() {
         .expect("mkdir");
     create_path(svc, ADMIN_UID, &caps, &path("d/f"), new_file()).expect("create child");
     assert_eq!(
-        svc.unlink(ADMIN_UID, &caps, at(&path("d")), UnlinkFlags::empty(), None),
+        svc.unlink(
+            ADMIN_UID,
+            &caps,
+            at(&path("d")),
+            UnlinkFlags::empty(),
+            None,
+            &|_, _| Ok(())
+        ),
         Err(Errno::NotEmpty)
     );
 }
@@ -618,7 +632,14 @@ fn delegated_dir_only_remove_of_a_file_is_not_a_directory() {
     let file = path("plain.txt");
     create_path(svc, ADMIN_UID, &caps, &file, new_file()).expect("create");
     assert_eq!(
-        svc.unlink(ADMIN_UID, &caps, at(&file), UnlinkFlags::DIRECTORY, None),
+        svc.unlink(
+            ADMIN_UID,
+            &caps,
+            at(&file),
+            UnlinkFlags::DIRECTORY,
+            None,
+            &|_, _| Ok(())
+        ),
         Err(Errno::NotADirectory)
     );
     svc.stat(ADMIN_UID, &caps, at(&file), FinalLink::Follow)
@@ -633,8 +654,15 @@ fn delegated_dir_only_remove_of_an_empty_directory_succeeds() {
     let dir = path("d");
     svc.mkdir(ADMIN_UID, &caps, at(&dir), new_dir())
         .expect("mkdir");
-    svc.unlink(ADMIN_UID, &caps, at(&dir), UnlinkFlags::DIRECTORY, None)
-        .expect("dir-only remove of an empty directory");
+    svc.unlink(
+        ADMIN_UID,
+        &caps,
+        at(&dir),
+        UnlinkFlags::DIRECTORY,
+        None,
+        &|_, _| Ok(()),
+    )
+    .expect("dir-only remove of an empty directory");
     assert_eq!(
         svc.stat(ADMIN_UID, &caps, at(&dir), FinalLink::Follow),
         Err(Errno::NotFound)
@@ -673,7 +701,14 @@ fn a_mount_root_exists_and_no_removal_names_it() {
         Err(Errno::AlreadyExists)
     );
     assert_eq!(
-        svc.unlink(ADMIN_UID, &caps, at(MOUNT), UnlinkFlags::DIRECTORY, None),
+        svc.unlink(
+            ADMIN_UID,
+            &caps,
+            at(MOUNT),
+            UnlinkFlags::DIRECTORY,
+            None,
+            &|_, _| Ok(())
+        ),
         Err(VfsError::InvalidPath.to_errno())
     );
 }
@@ -701,6 +736,7 @@ fn delegated_create_of_legacy_top_level_name_is_allowed() {
         at("/var"),
         RenameFlags::empty(),
         None,
+        &|_, _| Ok(()),
     )
     .expect("a rename into a legacy top-level name is allowed");
 }
@@ -723,7 +759,8 @@ fn delegated_rename_across_two_backed_mounts_is_cross_volume() {
             at("/Scratch"),
             at("/Storage/usb0/Scratch"),
             RenameFlags::empty(),
-            None
+            None,
+            &|_, _| Ok(())
         ),
         Err(Errno::CrossVolume)
     );
@@ -2014,6 +2051,7 @@ fn unlink_and_rename_still_act_on_the_link_itself() {
         at(&path("renamed")),
         RenameFlags::empty(),
         None,
+        &|_, _| Ok(()),
     )
     .expect("rename the link");
     assert_eq!(
@@ -2027,6 +2065,7 @@ fn unlink_and_rename_still_act_on_the_link_itself() {
         at(&path("alias")),
         UnlinkFlags::empty(),
         None,
+        &|_, _| Ok(()),
     )
     .expect("unlink the link");
     // The target is untouched by either.
@@ -2048,7 +2087,14 @@ fn a_removal_of_a_gated_node_needs_the_capability() {
     gate_child(&serving, b"gated.txt");
 
     assert_eq!(
-        svc.unlink(ADMIN_UID, &caps, at(&gated), UnlinkFlags::empty(), None),
+        svc.unlink(
+            ADMIN_UID,
+            &caps,
+            at(&gated),
+            UnlinkFlags::empty(),
+            None,
+            &|_, _| Ok(())
+        ),
         Err(Errno::PermissionDenied)
     );
     svc.unlink(
@@ -2057,6 +2103,7 @@ fn a_removal_of_a_gated_node_needs_the_capability() {
         at(&gated),
         UnlinkFlags::empty(),
         None,
+        &|_, _| Ok(()),
     )
     .expect("the capability holder may remove it");
 }
@@ -2083,6 +2130,7 @@ fn a_rename_of_a_gated_node_needs_the_capability() {
             at(&aside),
             RenameFlags::empty(),
             None,
+            &|_, _| Ok(()),
         )
     };
     assert_eq!(rename(&caps), Err(Errno::PermissionDenied));
@@ -2109,7 +2157,8 @@ fn a_rename_over_a_gated_destination_needs_the_capability() {
             at(&src),
             at(&dst),
             RenameFlags::empty(),
-            None
+            None,
+            &|_, _| Ok(())
         ),
         Err(Errno::PermissionDenied)
     );
@@ -2167,10 +2216,18 @@ fn a_driver_reported_structural_refusal_keeps_its_own_class() {
             at(to),
             RenameFlags::empty(),
             None,
+            &|_, _| Ok(()),
         )
     };
     assert_eq!(
-        svc.unlink(ADMIN_UID, &caps, at("/dir"), UnlinkFlags::DIRECTORY, None),
+        svc.unlink(
+            ADMIN_UID,
+            &caps,
+            at("/dir"),
+            UnlinkFlags::DIRECTORY,
+            None,
+            &|_, _| Ok(())
+        ),
         Err(Errno::NotEmpty)
     );
     assert_eq!(rename("/spare", "/dir"), Err(Errno::NotEmpty));
@@ -2318,6 +2375,7 @@ fn a_rename_between_kinds_is_refused_by_which_kind_moves() {
             at(to),
             RenameFlags::empty(),
             None,
+            &|_, _| Ok(()),
         )
     };
     assert_eq!(rename("/dir", "/file"), Err(Errno::NotADirectory));

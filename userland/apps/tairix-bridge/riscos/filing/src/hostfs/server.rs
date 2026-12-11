@@ -162,6 +162,16 @@ struct Open<F> {
     writable: bool,
 }
 
+/// Where the name an open file was found under lies now.
+enum Named<'a, D> {
+    /// Its path still finds it, in this directory, whose root may be written.
+    Changeable(&'a D),
+    /// Its path still finds it, in a root handed over again read-only.
+    Protected,
+    /// Its name has gone, or holds another node.
+    Lost,
+}
+
 /// The last directory listed, its entries in the order a listing gives them,
 /// kept while the directory is unchanged so a listing read a page at a time
 /// is read once.
@@ -798,21 +808,25 @@ impl<D: Dir> Server<D> {
         Ok((file, writable))
     }
 
-    /// `work` handed the name `owned` has, and the directory holding it while
-    /// the path it was opened by still finds it: once that name has gone, or
-    /// holds another node, the name it was opened under and no directory.
+    /// `work` handed where the name `owned` has lies, and that name: the one
+    /// the path it was opened by finds while it does, else the one it was
+    /// opened under.
     fn named<T>(
         &self,
         owned: &Owned<D::File>,
-        work: impl FnOnce(Option<&D>, &str) -> Result<T, Refusal>,
+        work: impl FnOnce(Named<'_, D>, &str) -> Result<T, Refusal>,
     ) -> Result<T, Refusal> {
         let found = match self.root(owned.root)? {
             Reached::Held(held) => Self::still_named(held, owned)?.map(|found| (held, found)),
             Reached::Transfer => None,
         };
         match &found {
-            Some((held, (parent, name))) => work(Some(parent.as_ref().unwrap_or(&held.dir)), name),
-            None => work(None, &owned.leaf),
+            Some((held, (parent, name))) if held.writable => work(
+                Named::Changeable(parent.as_ref().unwrap_or(&held.dir)),
+                name,
+            ),
+            Some((_, (_, name))) => work(Named::Protected, name),
+            None => work(Named::Lost, &owned.leaf),
         }
     }
 
@@ -855,23 +869,31 @@ impl<D: Dir> Server<D> {
         self.named(owned, |_, leaf| object(&owned.file, &stat, leaf))
     }
 
-    /// `open` restamped `load` and `exec` as it closes: the file itself, a
+    /// `open` restamped `load` and `exec` as it closes: the file itself, as
+    /// RISC OS 5's HostFS restamps a file renamed or deleted while open, and a
     /// type its name must give written there only while its path still finds
-    /// it, as RISC OS 5's HostFS restamps a file renamed or deleted while open.
+    /// it and its root may be written. The open keeps the access it was opened
+    /// with; a read-only grant since protects only its folder's names.
     fn restamp(&self, open: &Open<D::File>, load: u32, exec: u32) -> Result<(), Refusal> {
         let owned = match &open.body {
             Body::Delivered(number) => return self.transfer.restamp(*number, load, exec),
             Body::Own(owned) => owned,
         };
         let stat = owned.file.stat().map_err(refusal)?;
-        self.named(owned, |dir, leaf| {
+        self.named(owned, |named, leaf| {
             let attributes = object(&owned.file, &stat, leaf)?.attributes;
-            let fixed = dir.is_none().then_some(leaf);
+            let fixed = match named {
+                Named::Changeable(_) => None,
+                Named::Protected => Some((leaf, Refusal::WriteProtected)),
+                Named::Lost => Some((leaf, Refusal::Unrepresentable)),
+            };
             let stamping = keep_first(&owned.file, load, exec, attributes, fixed)?;
             stamping.finish(&owned.file)?;
-            match dir {
-                Some(dir) => retype(dir, leaf, &stamping, Some(&NodeExpect::of_node(owned.node))),
-                None => Ok(()),
+            match named {
+                Named::Changeable(dir) => {
+                    retype(dir, leaf, &stamping, Some(&NodeExpect::of_node(owned.node)))
+                }
+                Named::Protected | Named::Lost => Ok(()),
             }
         })
     }
@@ -1493,14 +1515,14 @@ impl Stamping {
 /// The first of keeping `load`, `exec` and `attributes` on `node`, done
 /// before its data changes so a refusal leaves it as it was: written as the
 /// volume's `acorn.*` attributes where it keeps them, else checked to be
-/// keepable as a stamp, and as a type its name gives where that name, `fixed`,
-/// cannot change.
+/// keepable as a stamp, and as a type its name gives where that name cannot
+/// change: `fixed`, with the refusal a type it does not give meets.
 fn keep_first<N: Node>(
     node: &N,
     load: u32,
     exec: u32,
     attributes: u8,
-    fixed: Option<&str>,
+    fixed: Option<(&str, Refusal)>,
 ) -> Result<Stamping, Refusal> {
     let riscos = acorn::Object {
         load,
@@ -1524,8 +1546,8 @@ fn keep_first<N: Node>(
     };
     let modified =
         acorn::centiseconds_to_time64(centiseconds).map_err(|_| Refusal::Unrepresentable)?;
-    if fixed.is_some_and(|name| implied_type(name) != filetype.get()) {
-        return Err(Refusal::Unrepresentable);
+    if let Some((_, refused)) = fixed.filter(|(name, _)| implied_type(name) != filetype.get()) {
+        return Err(refused);
     }
     Ok(Stamping::Stamp {
         filetype,

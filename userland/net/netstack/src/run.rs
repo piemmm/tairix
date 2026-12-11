@@ -71,7 +71,8 @@ mod program {
     use tairix_net::stack::StackEvent;
     use tairix_netstack::{
         events, queue_tx, serve, BondChange, Caller, CryptoCookieSecret, Delivery, FrameBatch,
-        NetChannelClient, NetChannelTransport, Netstack, ServedCall, ServiceHint, SocketService,
+        NetChannelClient, NetChannelTransport, Netstack, ServedCall, ServiceHint, ServiceOutcome,
+        SocketService, LOOPBACK_NAME,
     };
     use tairix_rng::{FastRng, RandU64};
     use tairix_rt::changenotice::ChangeNotice;
@@ -296,6 +297,9 @@ mod program {
         let temp_factory =
             Box::new(move || Box::new(TempSource(temp_parent.fork())) as Box<dyn TempAddrSource>);
         let mut stack = Netstack::new(temp_factory, dhcp_rng_factory(rng.fork()), hash_key);
+        if stack.add_loopback(now()).is_err() {
+            return unavailable("the loopback interface could not be made");
+        }
         let (mut state_notice, from) = ChangeNotice::resume(NoticeTopic::Network);
         stack.resume_state_changes(from);
         // The socket table's demux indices hash under the same process key
@@ -314,6 +318,9 @@ mod program {
         let mut watchdog = Watchdog::announce_ready(now().saturating_total_nanos());
         let mut rooms: Vec<u64> = Vec::new();
         loop {
+            // What this host sent itself arrives first, so the stream events
+            // it owes are posted below with every other.
+            pump_loopback(&mut stack, &mut sockets, &mut channels, &secret);
             // Whatever the last event was, a link it moved is told to the
             // sockets whose memberships ride it, and every stream event it
             // left owed is posted, before anything else is.
@@ -346,13 +353,22 @@ mod program {
             // (DAD, SLAAC RS, IGMP, retransmits), then re-arms below
             // against the new `now`.
             let mut token = 0u64;
-            let mut timeout = timeout_ns(&stack, &sockets, &watchdog);
+            // Frames still on the loopback interface are work in hand: look
+            // for any other event without parking, then come back to them.
+            let loopback_pending = stack.loopback_pending();
+            let mut timeout = if loopback_pending {
+                0
+            } else {
+                timeout_ns(&stack, &sockets, &watchdog)
+            };
             if starved {
                 timeout = timeout.min(tairix_abi::ipc::IPC_MEMORY_RETRY_NS);
             }
             let woke = tairix_rt::waitset_wait(set, timeout, &mut token);
             if woke != 0 {
-                pump_all(&mut stack, &mut sockets, &mut channels, &secret, now());
+                if !loopback_pending {
+                    pump_all(&mut stack, &mut sockets, &mut channels, &secret, now());
+                }
                 continue;
             }
             match token {
@@ -449,7 +465,7 @@ mod program {
     ) {
         let change = stack.on_member_link_change(iface, link, now);
         audit_bond_change(&change, PATH_CHANGED_ON_LINK_REPORT);
-        transmit_batch(stack, sockets, channels, secret, &change.announcements);
+        transmit_batch(stack, sockets, channels, secret, change.announcements);
     }
 
     /// The path-change audit message for a transition a member's own link
@@ -773,7 +789,7 @@ mod program {
                 if let Some(owner) = out.watch {
                     if let Err(err) = tairix_rt::peer_watch(owner) {
                         let tx = sockets.reclaim_owner(stack, owner, now());
-                        transmit_batch(stack, sockets, channels, secret, &tx);
+                        transmit_batch(stack, sockets, channels, secret, tx);
                         reply_error(NETSTACK_SOCKET_ENDPOINT, ticket, err);
                         return;
                     }
@@ -784,7 +800,7 @@ mod program {
                 // ACK opened by an accept) out their interfaces and pump so
                 // the driver doorbell sends them and any received reply is
                 // delivered.
-                transmit_batch(stack, sockets, channels, secret, &out.tx);
+                transmit_batch(stack, sockets, channels, secret, out.tx);
             }
             Err(err) => reply_error(NETSTACK_SOCKET_ENDPOINT, ticket, err),
         }
@@ -800,7 +816,7 @@ mod program {
     ) {
         while let Ok(owner) = tairix_rt::peer_exit_take() {
             let tx = sockets.reclaim_owner(stack, owner, now());
-            transmit_batch(stack, sockets, channels, secret, &tx);
+            transmit_batch(stack, sockets, channels, secret, tx);
         }
     }
 
@@ -845,7 +861,7 @@ mod program {
         secret: &CryptoCookieSecret,
     ) -> Vec<u64> {
         let tx = sockets.deliver_owed(stack, now(), &mut post);
-        transmit_batch(stack, sockets, channels, secret, &tx);
+        transmit_batch(stack, sockets, channels, secret, tx);
         sockets.owed_ports()
     }
 
@@ -1155,25 +1171,31 @@ mod program {
     const PUMP_ROUNDS: usize = 32;
 
     /// Stage each interface's outbound frame batch onto its channel's TX
-    /// ring and pump it, so the driver doorbell transmits it. A batch for
-    /// an interface with no bound channel is dropped — its link is gone.
+    /// ring and pump it, so the driver doorbell transmits it. The loopback
+    /// interface's batch waits for its next pass at the top of the loop. A
+    /// batch for an interface with no bound channel is dropped — its link is
+    /// gone.
     fn transmit_batch(
         stack: &mut Netstack,
         sockets: &mut SocketService,
         channels: &mut [Option<Channel>],
         secret: &CryptoCookieSecret,
-        batch: &FrameBatch,
+        batch: FrameBatch,
     ) {
         for (name, frames) in batch {
+            if name == LOOPBACK_NAME {
+                stack.queue_loopback(frames);
+                continue;
+            }
             // Resolve the frame's target channel: a bond tag becomes its
             // selected member; a member/plain tag is itself. A batch for an
             // interface with no bound channel (or a bond with no eligible
             // member) is dropped — its link is gone.
-            let target = stack.egress_member(*name, 0).unwrap_or(*name);
+            let target = stack.egress_member(name, 0).unwrap_or(name);
             let Some(channel) = channels.iter_mut().flatten().find(|c| c.iface == target) else {
                 continue;
             };
-            let _ = queue_tx(&mut channel.client, frames);
+            let _ = queue_tx(&mut channel.client, &frames);
             // A link change observed while draining a TX batch is left for
             // the next notify/timer pump to act on (the channels table is
             // borrowed here); `facts.link` is untouched until handled, so it
@@ -1238,78 +1260,16 @@ mod program {
                     "netstack: NIC refused the multicast group set; those groups are not delivered",
                 );
             }
+            let saw_event = !outcome.events.is_empty();
             let mut staged = false;
-            let mut saw_event = false;
-            for event in &outcome.events {
-                saw_event = true;
-                match event {
-                    StackEvent::EchoRequestServed { .. } => audit(
-                        events::INBOUND_ECHO_SERVED,
-                        Level::Info,
-                        "netstack: inbound echo request served (reply queued)",
-                    ),
-                    StackEvent::DhcpLeaseAcquired { .. } => audit(
-                        events::DHCP_LEASE_ACQUIRED,
-                        Level::Info,
-                        "netstack: DHCPv4 lease acquired (address applied)",
-                    ),
-                    StackEvent::DhcpLeaseLost => audit(
-                        events::DHCP_LEASE_LOST,
-                        Level::Info,
-                        "netstack: DHCPv4 lease lost (address withdrawn)",
-                    ),
-                    StackEvent::Dhcp6LeaseAcquired { .. } => audit(
-                        events::DHCP6_LEASE_ACQUIRED,
-                        Level::Info,
-                        "netstack: DHCPv6 lease acquired (address applied)",
-                    ),
-                    StackEvent::Dhcp6LeaseLost => audit(
-                        events::DHCP6_LEASE_LOST,
-                        Level::Info,
-                        "netstack: DHCPv6 lease lost (address withdrawn)",
-                    ),
-                    StackEvent::UdpDatagram { .. }
-                    | StackEvent::EchoReply { .. }
-                    | StackEvent::EchoError { .. } => {
-                        let deliveries = sockets.deliver(event, outcome.interface, at);
-                        emit_deliveries(sockets, &deliveries);
-                    }
-                    StackEvent::TcpSegment {
-                        source,
-                        destination,
-                        ecn,
-                        segment,
-                    } => {
-                        let io = sockets.on_tcp_segment(
-                            stack,
-                            outcome.interface,
-                            *source,
-                            *destination,
-                            *ecn,
-                            segment,
-                            at,
-                            secret,
-                        );
-                        if io.cookies_engaged {
-                            audit(
-                                events::SYN_COOKIES_ENGAGED,
-                                Level::Warn,
-                                events::SYN_COOKIES_ENGAGED_MESSAGE,
-                            );
-                        }
-                        for (name, frames) in &io.tx {
-                            // A connection's frames are tagged by its logical
-                            // interface; resolve a bond to its active member
-                            // so a reply staged here lands on the member this
-                            // pump drives.
-                            let target = stack.egress_member(*name, 0).unwrap_or(*name);
-                            if target == channel.iface && !frames.is_empty() {
-                                let _ = queue_tx(&mut channel.client, frames);
-                                staged = true;
-                            }
-                        }
-                    }
-                    _ => {}
+            for (name, frames) in dispatch(stack, sockets, secret, &outcome, at) {
+                // A connection's frames are tagged by its logical interface;
+                // resolve a bond to its active member so a reply staged here
+                // lands on the member this pump drives.
+                let target = stack.egress_member(name, 0).unwrap_or(name);
+                if target == channel.iface && !frames.is_empty() {
+                    let _ = queue_tx(&mut channel.client, &frames);
+                    staged = true;
                 }
             }
             if !saw_event && !staged {
@@ -1317,6 +1277,106 @@ mod program {
             }
         }
         link_change
+    }
+
+    /// Route one pass's engine events: audit what is audited, deliver
+    /// datagrams and echoes to their sockets, and feed each TCP segment to
+    /// its connection, returning the frames the connections answered with.
+    fn dispatch(
+        stack: &mut Netstack,
+        sockets: &mut SocketService,
+        secret: &CryptoCookieSecret,
+        outcome: &ServiceOutcome,
+        at: Duration64,
+    ) -> FrameBatch {
+        let mut tx = FrameBatch::new();
+        for event in &outcome.events {
+            if stack.forged(outcome.interface, event) {
+                continue;
+            }
+            match event {
+                StackEvent::EchoRequestServed { .. } => audit(
+                    events::INBOUND_ECHO_SERVED,
+                    Level::Info,
+                    "netstack: inbound echo request served (reply queued)",
+                ),
+                StackEvent::DhcpLeaseAcquired { .. } => audit(
+                    events::DHCP_LEASE_ACQUIRED,
+                    Level::Info,
+                    "netstack: DHCPv4 lease acquired (address applied)",
+                ),
+                StackEvent::DhcpLeaseLost => audit(
+                    events::DHCP_LEASE_LOST,
+                    Level::Info,
+                    "netstack: DHCPv4 lease lost (address withdrawn)",
+                ),
+                StackEvent::Dhcp6LeaseAcquired { .. } => audit(
+                    events::DHCP6_LEASE_ACQUIRED,
+                    Level::Info,
+                    "netstack: DHCPv6 lease acquired (address applied)",
+                ),
+                StackEvent::Dhcp6LeaseLost => audit(
+                    events::DHCP6_LEASE_LOST,
+                    Level::Info,
+                    "netstack: DHCPv6 lease lost (address withdrawn)",
+                ),
+                StackEvent::UdpDatagram { .. }
+                | StackEvent::EchoReply { .. }
+                | StackEvent::EchoError { .. } => {
+                    let deliveries = sockets.deliver(event, outcome.interface, at);
+                    emit_deliveries(sockets, &deliveries);
+                }
+                StackEvent::TcpSegment {
+                    source,
+                    destination,
+                    ecn,
+                    segment,
+                } => {
+                    let io = sockets.on_tcp_segment(
+                        stack,
+                        outcome.interface,
+                        *source,
+                        *destination,
+                        *ecn,
+                        segment,
+                        at,
+                        secret,
+                    );
+                    if io.cookies_engaged {
+                        audit(
+                            events::SYN_COOKIES_ENGAGED,
+                            Level::Warn,
+                            events::SYN_COOKIES_ENGAGED_MESSAGE,
+                        );
+                    }
+                    tx.extend(io.tx);
+                }
+                _ => {}
+            }
+        }
+        tx
+    }
+
+    /// Deliver what waits on the loopback interface, a bounded number of
+    /// passes per turn of the loop; what is left keeps the next wait from
+    /// parking.
+    fn pump_loopback(
+        stack: &mut Netstack,
+        sockets: &mut SocketService,
+        channels: &mut [Option<Channel>],
+        secret: &CryptoCookieSecret,
+    ) {
+        for _ in 0..PUMP_ROUNDS {
+            let at = now();
+            let Some(outcome) = stack.service_loopback(at) else {
+                return;
+            };
+            let tx = dispatch(stack, sockets, secret, &outcome, at);
+            transmit_batch(stack, sockets, channels, secret, tx);
+            if !stack.loopback_pending() {
+                return;
+            }
+        }
     }
 
     /// Pump every bound channel (a deadline lapse): first advance every
@@ -1332,13 +1392,14 @@ mod program {
         now: Duration64,
     ) {
         let io = sockets.advance_streams(stack, now);
-        transmit_batch(stack, sockets, channels, secret, &io.tx);
+        transmit_batch(stack, sockets, channels, secret, io.tx);
+        pump_loopback(stack, sockets, channels, secret);
         // Advance every bond's failover health monitor (admitting recovered
         // members past their up-delay), audit whatever transition that
         // produced, and transmit the gratuitous announcements.
         let change = stack.advance_bonds(now);
         audit_bond_change(&change, PATH_CHANGED_ON_MONITOR_SWEEP);
-        transmit_batch(stack, sockets, channels, secret, &change.announcements);
+        transmit_batch(stack, sockets, channels, secret, change.announcements);
         // Pump each channel; collect any live link change a driver report
         // surfaced so it can be applied after this borrow of `channels`
         // ends (a failover announcement egresses a *different* member's

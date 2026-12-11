@@ -142,6 +142,7 @@ Compiled into the kernel (`lib/users/src/provision.rs`):
 | `settingsd` | 22 | `services` | no-login | none | the settings rendezvous and its two directories |
 | `thermald` | 23 | `services` | no-login | none | incl. `CAP_GPIO` |
 | `smbfs` | 24 | `services` | no-login | none | incl. `CAP_FS_SERVE` |
+| `journald` | 25 | `services` | no-login | none | the log ingress and `/System/Logs` |
 
 Seeded on disk (human data): the debug image's `root` (uid
 `FIRST_USER_UID` = 1000, primary group `wheel` gid `FIRST_USER_GID` =

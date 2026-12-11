@@ -142,7 +142,7 @@ speculative:
   `WindowEvent`s
   (`Focus`, `Key` embedding the one `KeyInput` codec, window-local
   `Pointer`, `CloseRequested`, `RedrawRequested`). `WINDOW_ENDPOINT`
-  (`0x5749_1001`) joined `is_reserved_endpoint`; the decoders are
+  (`0x5749_1001`) is the seat's in `reserved_owner`; the decoders are
   enrolled in `fuzz_decode`.
 - **The icon-bar declaration** (`plans/NEW-TASKBAR.md` T7) is the one
   *caller-scoped* request on this channel: `WindowRequest::SetAppBar(AppBar)`

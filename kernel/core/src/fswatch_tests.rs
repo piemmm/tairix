@@ -97,7 +97,7 @@ fn a_name_changed_many_times_is_one_record() {
     for _ in 0..changes {
         watch.entry_changed(DIR, b"build.log", Some(FILE));
     }
-    watch.entries_changed(DIR, b"new.o", None);
+    watch.entries_changed(DIR, b"new.o", false, None);
     assert_eq!(drain_all(&watch, w), ["build.log", "new.o"]);
     assert!(
         drain_all(&watch, w).is_empty(),
@@ -129,7 +129,7 @@ fn a_change_already_pending_for_every_watcher_moves_nothing() {
 fn a_covered_change_wakes_no_one_and_leaves_the_member_parked() {
     let watch = table(17);
     let w = arm(&watch, DIR);
-    watch.entries_changed(DIR, b"lock", None);
+    watch.entries_changed(DIR, b"lock", false, None);
     let pacing = Pacing {
         watcher: w,
         observed: watch.journal_seq(DIR.raw()),
@@ -139,7 +139,7 @@ fn a_covered_change_wakes_no_one_and_leaves_the_member_parked() {
     assert!(parked(&watch, DIR));
     // The consumer is holding the report back; the name churns meanwhile.
     for _ in 0..100 {
-        watch.entries_changed(DIR, b"lock", None);
+        watch.entries_changed(DIR, b"lock", false, None);
     }
     assert!(
         parked(&watch, DIR),
@@ -170,12 +170,12 @@ fn a_change_during_a_drain_is_recorded_again() {
 fn a_new_watcher_starts_where_the_journal_stands() {
     let watch = table(4);
     let first = arm(&watch, DIR);
-    watch.entries_changed(DIR, b"before", None);
+    watch.entries_changed(DIR, b"before", false, None);
     let second = arm(&watch, DIR);
     // A change to a name still pending for the first watcher is new to the
     // second, so it may not be dismissed as covered.
-    watch.entries_changed(DIR, b"before", None);
-    watch.entries_changed(DIR, b"after", None);
+    watch.entries_changed(DIR, b"before", false, None);
+    watch.entries_changed(DIR, b"after", false, None);
     assert_eq!(drain_all(&watch, first), ["before", "after"]);
     assert_eq!(drain_all(&watch, second), ["before", "after"]);
 }
@@ -190,7 +190,7 @@ fn a_journal_past_its_bound_asks_the_lagging_watcher_to_rescan() {
     for i in 0..fits + 4 {
         let mut name = alloc::vec![b'x'; name_len];
         name[..8].copy_from_slice(&(i as u64).to_le_bytes());
-        watch.entries_changed(DIR, &name, None);
+        watch.entries_changed(DIR, &name, false, None);
         if i == fits / 2 {
             drain_all(&watch, keeping_up);
         }
@@ -233,7 +233,7 @@ fn a_journal_holds_no_more_than_its_share_of_a_small_machine() {
     let w = arm(&watch, DIR);
     let (_, share) = watch.journal_limits();
     for i in 0..1_000u32 {
-        watch.entries_changed(DIR, alloc::format!("{i:08}").as_bytes(), None);
+        watch.entries_changed(DIR, alloc::format!("{i:08}").as_bytes(), false, None);
     }
     assert!(journal_bytes(&watch) <= share);
     assert!(
@@ -296,6 +296,7 @@ fn a_watcher_that_never_drains_crowds_out_no_other_journal() {
             table.entries_changed(
                 NodeId::from_raw(node),
                 alloc::format!("{i:08}").as_bytes(),
+                false,
                 None,
             );
         }
@@ -313,7 +314,7 @@ fn a_watcher_that_never_drains_crowds_out_no_other_journal() {
     for (node, _) in &hogs {
         assert!(node_journal_bytes(table, NodeId::from_raw(*node)) <= share);
     }
-    table.entries_changed(SUB, b"mine", None);
+    table.entries_changed(SUB, b"mine", false, None);
     let Ok(Some(Drain::Names { names, .. })) = other.take(usize::MAX, false) else {
         panic!("the other journal still names its change");
     };
@@ -328,7 +329,7 @@ fn a_journal_drained_empty_returns_its_memory() {
     let armed = registry.journal_bytes.load(Ordering::Relaxed);
     assert_eq!(registry.journal_count.load(Ordering::Relaxed), 1);
     for i in 0..200u32 {
-        watch.entries_changed(DIR, alloc::format!("burst-{i}").as_bytes(), None);
+        watch.entries_changed(DIR, alloc::format!("burst-{i}").as_bytes(), false, None);
     }
     assert!(registry.journal_bytes.load(Ordering::Relaxed) > armed);
     drain_all(&watch, w);
@@ -351,7 +352,7 @@ fn a_name_folding_volume_always_rescans() {
         registry(),
     );
     let w = arm(&watch, DIR);
-    watch.entries_changed(DIR, b"README", None);
+    watch.entries_changed(DIR, b"README", false, None);
     assert!(is_rescan(&watch.take(DIR.raw(), w, usize::MAX, false)));
 }
 
@@ -362,7 +363,7 @@ fn memory_pressure_shrinks_a_journal_as_it_does_filesystem_metadata() {
     let w = arm(&watch, DIR);
     source.set_free(free_for(PressureBand::Mild));
     gauge.sample();
-    watch.entries_changed(DIR, b"kept", None);
+    watch.entries_changed(DIR, b"kept", false, None);
     assert_eq!(
         drain_all(&watch, w),
         ["kept"],
@@ -370,7 +371,7 @@ fn memory_pressure_shrinks_a_journal_as_it_does_filesystem_metadata() {
     );
     source.set_free(free_for(PressureBand::Severe));
     gauge.sample();
-    watch.entries_changed(DIR, b"dropped", None);
+    watch.entries_changed(DIR, b"dropped", false, None);
     assert!(is_rescan(&watch.take(DIR.raw(), w, usize::MAX, false)));
     assert_eq!(
         journal_bytes(&watch),
@@ -384,8 +385,8 @@ fn names_every_watcher_took_are_released() {
     let watch = table(8);
     let a = arm(&watch, DIR);
     let b = arm(&watch, DIR);
-    watch.entries_changed(DIR, b"one", None);
-    watch.entries_changed(DIR, b"two", None);
+    watch.entries_changed(DIR, b"one", false, None);
+    watch.entries_changed(DIR, b"two", false, None);
     drain_all(&watch, a);
     assert!(journal_bytes(&watch) > 0, "b has not taken them");
     drain_all(&watch, b);
@@ -397,7 +398,7 @@ fn a_drain_fills_its_budget_and_continues() {
     let watch = table(9);
     let w = arm(&watch, DIR);
     for name in [b"aa".as_slice(), b"bb", b"cc"] {
-        watch.entries_changed(DIR, name, None);
+        watch.entries_changed(DIR, name, false, None);
     }
     let one = DirChange::len_for(true, 2);
     let (first, upto, more) = names_of(watch.take(DIR.raw(), w, one * 2, false));
@@ -411,7 +412,7 @@ fn a_drain_fills_its_budget_and_continues() {
 fn a_drain_asked_to_rescan_takes_everything_recorded() {
     let watch = table(20);
     let w = arm(&watch, DIR);
-    watch.entries_changed(DIR, b"secret-plan.txt", None);
+    watch.entries_changed(DIR, b"secret-plan.txt", false, None);
     let Ok(Some(drain)) = watch.take(DIR.raw(), w, usize::MAX, true) else {
         panic!("the watcher is armed");
     };
@@ -427,7 +428,7 @@ fn a_drain_asked_to_rescan_takes_everything_recorded() {
 fn a_removed_directory_makes_its_watchers_rescan() {
     let watch = table(10);
     let w = arm(&watch, DIR);
-    watch.entries_changed(DIR, b"a", None);
+    watch.entries_changed(DIR, b"a", false, None);
     watch.node_removed(DIR);
     assert!(is_rescan(&watch.take(DIR.raw(), w, usize::MAX, false)));
 }
@@ -439,7 +440,7 @@ fn a_moved_directory_keeps_its_watchers_names() {
     let watch = table(17);
     let w = arm(&watch, DIR);
     let base = watch.file_member_add(DIR.raw()).expect("adds");
-    watch.entries_changed(DIR, b"a", None);
+    watch.entries_changed(DIR, b"a", false, None);
     watch.node_changed(DIR);
     assert!(watch.file_ready(DIR.raw(), base), "its File members see it");
     assert_eq!(drain_all(&watch, w), ["a"]);
@@ -450,7 +451,7 @@ fn a_moved_directory_keeps_its_watchers_names() {
 fn an_entry_inside_a_subfolder_updates_the_subfolders_own_entry() {
     let watch = table(11);
     let w = arm(&watch, DIR);
-    watch.entries_changed(SUB, b"inner.txt", Some((DIR, b"sub")));
+    watch.entries_changed(SUB, b"inner.txt", false, Some((DIR, b"sub")));
     assert_eq!(drain_all(&watch, w), ["sub"]);
 }
 
@@ -472,13 +473,13 @@ fn a_member_is_idle_then_ready_then_held_by_its_latency() {
     };
     assert_eq!(state(observed, None, 1_000), MemberState::Idle);
     assert!(parked(&watch, DIR), "an idle scan leaves the node parked");
-    watch.entries_changed(DIR, b"x", None);
+    watch.entries_changed(DIR, b"x", false, None);
     assert!(!parked(&watch, DIR), "the change consumed the park");
     // A member that never reported reports its first change at once ...
     assert_eq!(state(observed, None, 0), MemberState::Ready);
     // ... and holds the next until its latency has run.
     let reported = watch.journal_seq(DIR.raw());
-    watch.entries_changed(DIR, b"y", None);
+    watch.entries_changed(DIR, b"y", false, None);
     assert_eq!(state(reported, Some(1_000), 1_050), MemberState::Due(1_100));
     assert_eq!(state(reported, Some(1_000), 1_100), MemberState::Ready);
     // ... as does one whose previous report is older than its latency.
@@ -524,7 +525,7 @@ fn a_reported_mount_move_holds_its_member_until_the_watcher_drains() {
         latency_ns: 0,
         reported_at: Some(1_000),
     };
-    watch.entries_changed(DIR, b"later", None);
+    watch.entries_changed(DIR, b"later", false, None);
     assert_eq!(
         watch.dir_state(DIR.raw(), &reported, 1, 2_000),
         MemberState::Idle
@@ -601,7 +602,7 @@ fn a_member_of_a_closed_watch_never_reports() {
     let keep = arm(&watch, DIR);
     let closed = arm(&watch, DIR);
     watch.unwatch(DIR.raw(), closed);
-    watch.entries_changed(DIR, b"x", None);
+    watch.entries_changed(DIR, b"x", false, None);
     let member = |watcher| Pacing {
         watcher,
         ..Pacing::default()
@@ -628,7 +629,7 @@ fn file_members_follow_their_nodes_generation() {
         "a write is not a rotation"
     );
     assert!(watch.file_ready(FILE.raw(), file_base));
-    watch.entries_changed(DIR, b"f", None);
+    watch.entries_changed(DIR, b"f", false, None);
     assert!(watch.file_ready(DIR.raw(), dir_base), "a create is");
     watch.node_changed(FILE);
     assert_eq!(watch.generation(FILE.raw()), file_base.wrapping_add(2));
@@ -640,7 +641,7 @@ fn file_members_follow_their_nodes_generation() {
 #[test]
 fn an_unwatched_volume_records_nothing() {
     let watch = table(15);
-    watch.entries_changed(DIR, b"x", None);
+    watch.entries_changed(DIR, b"x", false, None);
     assert!(!watch.active());
     assert!(watch.nodes.lock().is_empty());
 }
@@ -743,7 +744,7 @@ fn a_returning_volume_is_watched_through_a_fresh_table() {
         .claim([0xE3; 16], NameMatching::Exact, unpressured())
         .expect("reclaims");
     assert!(!Arc::ptr_eq(back.table(), &table));
-    back.table().entries_changed(DIR, b"after", None);
+    back.table().entries_changed(DIR, b"after", false, None);
     let (names, _, _) = names_of(armed.take(usize::MAX, false));
     assert!(
         names.is_empty(),
@@ -825,8 +826,77 @@ fn a_table_nothing_holds_is_dropped_from_the_registry() {
 fn changed_names_iterate_in_recorded_order() {
     let all: [&[u8]; 3] = [b"b", b"a", b"long-name"];
     let bytes = all.iter().map(|n| n.len()).sum();
-    let names = ChangedNames::with_exact(all.into_iter(), 3, bytes).expect("fits");
+    let names =
+        ChangedNames::with_exact(all.into_iter().zip([true, false, true]), 3, bytes).expect("fits");
     let got: Vec<&[u8]> = names.iter().collect();
     assert_eq!(got, all);
     assert_eq!(names.len(), 3);
+    assert!(names.arrivals().eq([true, false, true]));
+}
+
+/// What a drain reports of each name: whether it arrived since the watcher
+/// last drained.
+fn arrivals_of(drain: Result<Option<Drain>, Errno>) -> Vec<(String, bool)> {
+    match drain.expect("the names copy out") {
+        Some(Drain::Names { names, .. }) => names
+            .iter()
+            .zip(names.arrivals())
+            .map(|(name, arrived)| (String::from_utf8(name.to_vec()).expect("utf-8"), arrived))
+            .collect(),
+        other => panic!("{:?}", other.map(|drain| drain.upto())),
+    }
+}
+
+#[test]
+fn a_name_arrived_is_news_to_each_watcher_that_drained_before_it() {
+    let watch = table(9);
+    let early = arm(&watch, DIR);
+    watch.entries_changed(DIR, b"kept", false, None);
+    let Ok(Some(Drain::Names { upto, .. })) = watch.take(DIR.raw(), early, usize::MAX, false)
+    else {
+        panic!("names");
+    };
+    commit(&watch, early, upto);
+    let late = arm(&watch, DIR);
+    watch.entries_changed(DIR, b"made", true, None);
+    watch.entries_changed(DIR, b"kept", false, None);
+    assert_eq!(
+        arrivals_of(watch.take(DIR.raw(), early, usize::MAX, false)),
+        [(String::from("made"), true), (String::from("kept"), false)]
+    );
+    assert_eq!(
+        arrivals_of(watch.take(DIR.raw(), late, usize::MAX, false)),
+        [(String::from("made"), true), (String::from("kept"), false)],
+        "both stood below the arrival"
+    );
+    let Ok(Some(Drain::Names { upto, .. })) = watch.take(DIR.raw(), early, usize::MAX, false)
+    else {
+        panic!("names");
+    };
+    commit(&watch, early, upto);
+    watch.entries_changed(DIR, b"made", false, None);
+    assert_eq!(
+        arrivals_of(watch.take(DIR.raw(), early, usize::MAX, false)),
+        [(String::from("made"), false)],
+        "seen arriving once, then only changing"
+    );
+    assert_eq!(
+        arrivals_of(watch.take(DIR.raw(), late, usize::MAX, false)),
+        [(String::from("kept"), false), (String::from("made"), true)],
+        "a watcher that has not drained still owes the arrival"
+    );
+    for watcher in [early, late] {
+        let Ok(Some(Drain::Names { upto, .. })) = watch.take(DIR.raw(), watcher, usize::MAX, false)
+        else {
+            panic!("names");
+        };
+        commit(&watch, watcher, upto);
+    }
+    watch.entry_changed(DIR, b"kept", None);
+    watch.entries_changed(DIR, b"kept", true, None);
+    assert_eq!(
+        arrivals_of(watch.take(DIR.raw(), early, usize::MAX, false)),
+        [(String::from("kept"), true)],
+        "made anew while its change was already pending for everyone"
+    );
 }

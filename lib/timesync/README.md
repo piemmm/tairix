@@ -31,7 +31,8 @@ to leave to a caller to get right.
     instant.
 
   Otherwise it returns `RefreshAfter(cadence)`, measured in **uptime**, so a
-  machine that reboots ten times an hour still queries once a day.
+  machine that reboots ten times an hour never queries at every boot: it
+  queries once `STALE_BOOT_GAP` separates it from the last instant it saw.
 - `SyncRecord` — the persisted last-sync / last-seen pair. `last_seen` never
   moves backwards, so one bad sample cannot defeat the `WentBackwards` rule. A
   missing or unreadable store resolves to `EMPTY`, which makes the gap rules

@@ -13,11 +13,18 @@ use core::num::NonZeroU32;
 
 use alloc::string::String;
 
-use tairix_crypto::{pbkdf2_sha256, pbkdf2_sha256_verify, PasswordHash, PASSWORD_HASH_LEN};
+use tairix_crypto::{
+    pbkdf2_sha256, pbkdf2_sha256_verify, PasswordHash, Sha256Digest, Sha256Stream,
+    PASSWORD_HASH_LEN,
+};
 use tairix_util::fallible::written;
 use tairix_util::secret::wipe;
 
 use crate::ParseError;
+
+// The digest a capture is bound by crosses the kernel boundary at the ABI's
+// length.
+const _: () = assert!(tairix_crypto::SHA256_OUTPUT_LEN == tairix_abi::ntlm::PASSWORD_DIGEST_LEN);
 
 /// Scheme tag every `users-v1` password record begins with. Exactly one
 /// scheme exists; an unknown tag is rejected, never guessed at.
@@ -157,6 +164,19 @@ impl PasswordRecord {
     pub fn iterations(&self) -> u32 {
         self.iterations.get()
     }
+
+    /// SHA-256 over the record — its cost, salt and hash: what ties something
+    /// derived from a password this record accepted to this very record, so
+    /// one replaced since cannot be matched by it.
+    #[must_use]
+    pub fn digest(&self) -> Sha256Digest {
+        let mut stream = Sha256Stream::new();
+        stream.update(PASSWORD_SCHEME.as_bytes());
+        stream.update(&self.iterations.get().to_le_bytes());
+        stream.update(&self.salt);
+        stream.update(&self.hash);
+        stream.finalize()
+    }
 }
 
 /// The stored spelling of "this account has no password and never
@@ -238,7 +258,7 @@ fn checked_iterations(iterations: u32) -> Result<NonZeroU32, ParseError> {
 }
 
 /// Decode exactly `N` bytes of lowercase hex, rejecting anything else.
-fn unhex<const N: usize>(text: &str) -> Result<[u8; N], ParseError> {
+pub(crate) fn unhex<const N: usize>(text: &str) -> Result<[u8; N], ParseError> {
     let bytes = text.as_bytes();
     if bytes.len() != 2 * N {
         return Err(ParseError::PasswordRecord);
@@ -292,6 +312,22 @@ mod tests {
             alloc::format!("{:?}", record()),
             alloc::format!("PasswordRecord {{ iterations: {MIN_ITERATIONS}, .. }}")
         );
+    }
+
+    #[test]
+    fn a_records_digest_is_its_own_and_moves_with_any_part_of_it() {
+        let held = record();
+        assert_eq!(
+            held.digest(),
+            record().digest(),
+            "the same record, the same digest"
+        );
+        let other_password = PasswordRecord::new(b"ada", SALT, MIN_ITERATIONS).expect("valid");
+        let other_salt = PasswordRecord::new(b"byron", [0x5A; 16], MIN_ITERATIONS).expect("valid");
+        let other_cost = PasswordRecord::new(b"byron", SALT, MIN_ITERATIONS + 1).expect("valid");
+        for other in [other_password, other_salt, other_cost] {
+            assert_ne!(held.digest(), other.digest());
+        }
     }
 
     #[test]

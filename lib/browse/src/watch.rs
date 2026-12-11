@@ -97,7 +97,7 @@ pub(crate) fn decode_batch(
             let mut changes = Vec::new();
             for change in batch.changes() {
                 changes.push(match change {
-                    DirChange::Present(record) => {
+                    DirChange::Present(record) | DirChange::Arrived(record) => {
                         EntryChange::Upsert(entry_from_record(directory, &record, reader)?)
                     }
                     DirChange::Absent(name) => EntryChange::Remove(String::from(

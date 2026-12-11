@@ -58,6 +58,13 @@ fn address(last: u8) -> RData {
     RData::A(Ipv4Addr::new(10, 0, 0, last))
 }
 
+/// `count` distinct `A` records.
+fn distinct_addresses(count: usize) -> Vec<RData> {
+    (0..u32::try_from(count).expect("small"))
+        .map(|n| RData::A(Ipv4Addr::from((0x0a00_0000 + n).to_be_bytes())))
+        .collect()
+}
+
 /// Drive `poll` once and decode whatever it emitted.
 fn poll(engine: &mut MdnsEngine, now: Duration64) -> Option<(Destination, Vec<u8>)> {
     let mut buf = [0u8; BUF];
@@ -180,19 +187,58 @@ fn a_unique_name_is_probed_three_times_then_announced() {
         probes += 1;
     }
     assert_eq!(probes, 3);
-    assert_eq!(engine.state_of(id), Some(ServiceState::Announcing));
-    assert_eq!(engine.take_event(), Some(MdnsEvent::Established { id }));
+    // A quarter second after the last probe for a rival to object in.
+    assert_eq!(engine.state_of(id), Some(ServiceState::Probing));
+    assert_eq!(engine.take_event(), None);
+    assert_eq!(engine.next_deadline(), Some(at(750)));
+    assert!(poll(&mut engine, at(749)).is_none(), "not claimed yet");
 
     // Two announcements, the second a second later, and the records now
     // carry the cache-flush bit that claims the name.
-    let (_, first) = poll(&mut engine, at(500)).expect("the first announcement");
+    let (_, first) = poll(&mut engine, at(750)).expect("the first announcement");
+    assert_eq!(engine.take_event(), Some(MdnsEvent::Established { id }));
     let announced = answers(&first);
     assert!(announced.iter().any(|record| record.data == address(5)));
     assert!(announced.iter().all(|record| record.cache_flush));
     assert_eq!(engine.state_of(id), Some(ServiceState::Announcing));
-    assert!(poll(&mut engine, at(900)).is_none(), "not yet due");
-    assert!(poll(&mut engine, at(1500)).is_some());
+    assert!(poll(&mut engine, at(1700)).is_none(), "not yet due");
+    assert!(poll(&mut engine, at(1750)).is_some());
     assert_eq!(engine.state_of(id), Some(ServiceState::Live));
+}
+
+/// RFC 6762 §8.1: a conflict heard in the quarter second after the third
+/// probe still costs the name.
+#[test]
+fn a_claim_just_after_the_last_probe_still_renames() {
+    let mut engine = engine();
+    let mut rng = lowest();
+    let id = engine
+        .publish(
+            at(0),
+            name("printer.local"),
+            NameKind::Host,
+            true,
+            &[address(5)],
+            &mut rng,
+        )
+        .expect("publishes");
+    for step in 0..3 {
+        poll(&mut engine, at(step * 250)).expect("a probe is due");
+    }
+    assert!(poll(&mut engine, at(600)).is_none(), "not claimed yet");
+    let mut buf = [0u8; BUF];
+    engine.on_message(
+        at(700),
+        &claim(&name("printer.local")),
+        on_link(9),
+        &mut rng,
+        &mut buf,
+        &mut |_| {},
+    );
+    assert_eq!(engine.take_event(), Some(MdnsEvent::Renamed { id }));
+    assert_eq!(engine.take_event(), None, "never established");
+    assert_eq!(engine.name_of(id), Some(name("printer-2.local")));
+    assert_eq!(engine.state_of(id), Some(ServiceState::Probing));
 }
 
 #[test]
@@ -263,9 +309,7 @@ fn a_unique_publication_gains_an_nsec_asserting_what_it_does_not_hold() {
 fn a_publication_past_the_bound_is_refused() {
     let mut engine = engine();
     let mut rng = lowest();
-    let all: Vec<RData> = (0..u8::try_from(super::MAX_PUBLISHED).expect("small"))
-        .map(address)
-        .collect();
+    let all = distinct_addresses(super::MAX_PUBLISHED);
     assert_eq!(
         engine.publish(
             at(0),
@@ -2647,4 +2691,564 @@ fn a_known_answer_list_costs_no_more_datagrams_than_its_budget() {
         "the next round pays at the rate: {}",
         next.len()
     );
+}
+
+// -- lifecycle edges -----------------------------------------------------
+
+/// Poll at `now` until nothing more is due, however many datagrams it takes.
+fn settle(engine: &mut MdnsEngine, now: Duration64) {
+    let mut buf = [0u8; BUF];
+    for _ in 0..1024 {
+        if engine.poll(now, &mut buf, &mut |_| {}).is_none() {
+            return;
+        }
+    }
+    panic!("poll did not settle");
+}
+
+fn host(n: usize) -> Name {
+    name(&alloc::format!("host{n}.local"))
+}
+
+fn every_event(engine: &mut MdnsEngine) -> Vec<MdnsEvent> {
+    let mut told = Vec::new();
+    while let Some(event) = engine.take_event() {
+        told.push(event);
+        assert!(told.len() <= 4 * super::MAX_PUBLISHED, "events never end");
+    }
+    told
+}
+
+/// More publications than a queue of edges would hold, all established
+/// before the caller looks: each is told exactly once.
+#[test]
+fn every_publication_is_told_established_however_late_the_caller_looks() {
+    let mut engine = engine();
+    let mut rng = lowest();
+    // Each unique publication holds its record and the NSEC beside it.
+    let ids: Vec<PublishId> = (0..super::MAX_PUBLISHED / 2)
+        .map(|n| {
+            engine
+                .publish(
+                    at(0),
+                    host(n),
+                    NameKind::Host,
+                    true,
+                    &[address(5)],
+                    &mut rng,
+                )
+                .expect("publishes")
+        })
+        .collect();
+    let mut millis = 0;
+    while ids
+        .iter()
+        .any(|&id| engine.state_of(id) != Some(ServiceState::Live))
+    {
+        settle(&mut engine, at(millis));
+        millis += 250;
+        assert!(millis < 10_000, "never went live");
+    }
+    let expected: Vec<MdnsEvent> = ids
+        .iter()
+        .map(|&id| MdnsEvent::Established { id })
+        .collect();
+    assert_eq!(every_event(&mut engine), expected);
+}
+
+#[test]
+fn renames_not_yet_taken_are_told_once_with_the_name_held_now() {
+    let mut engine = engine();
+    let mut rng = lowest();
+    let id = engine
+        .publish(
+            at(0),
+            name("printer.local"),
+            NameKind::Host,
+            true,
+            &[address(5)],
+            &mut rng,
+        )
+        .expect("publishes");
+    poll(&mut engine, at(0)).expect("the first probe");
+    let mut buf = [0u8; BUF];
+    for (millis, claimed) in [(10, "printer.local"), (20, "printer-2.local")] {
+        engine.on_message(
+            at(millis),
+            &claim(&name(claimed)),
+            on_link(9),
+            &mut rng,
+            &mut buf,
+            &mut |_| {},
+        );
+    }
+    assert_eq!(every_event(&mut engine), [MdnsEvent::Renamed { id }]);
+    assert_eq!(engine.name_of(id), Some(name("printer-3.local")));
+}
+
+#[test]
+fn an_establishment_a_conflict_undid_before_it_was_taken_is_not_told() {
+    let mut engine = engine();
+    let mut rng = lowest();
+    let id = engine
+        .publish(
+            at(0),
+            name("printer.local"),
+            NameKind::Host,
+            true,
+            &[address(5)],
+            &mut rng,
+        )
+        .expect("publishes");
+    let live = establish_after(&mut engine, id, 0);
+    let mut buf = [0u8; BUF];
+    engine.on_message(
+        at(live + 10),
+        &claim(&name("printer.local")),
+        on_link(9),
+        &mut rng,
+        &mut buf,
+        &mut |_| {},
+    );
+    assert_eq!(engine.state_of(id), Some(ServiceState::Probing));
+    assert_eq!(engine.take_event(), None, "it is not established now");
+
+    establish_after(&mut engine, id, live + 10);
+    assert_eq!(every_event(&mut engine), [MdnsEvent::Established { id }]);
+}
+
+#[test]
+fn a_withdrawn_publication_is_told_nothing_more() {
+    let mut engine = engine();
+    let mut rng = lowest();
+    let id = engine
+        .publish(
+            at(0),
+            name("printer.local"),
+            NameKind::Host,
+            true,
+            &[address(5)],
+            &mut rng,
+        )
+        .expect("publishes");
+    let live = establish_after(&mut engine, id, 0);
+    engine.withdraw(at(live), id);
+    assert_eq!(engine.take_event(), None);
+}
+
+/// An exhaustion not yet taken is charged against the publication bound,
+/// which is what keeps the untaken edges bounded too.
+#[test]
+fn a_publication_given_up_holds_its_room_until_the_caller_is_told() {
+    let mut engine = engine();
+    let mut rng = lowest();
+    let id = engine
+        .publish(
+            at(0),
+            name("printer.local"),
+            NameKind::Host,
+            true,
+            &[address(5)],
+            &mut rng,
+        )
+        .expect("publishes");
+    poll(&mut engine, at(0)).expect("the first probe");
+    let mut buf = [0u8; BUF];
+    let mut millis = 10;
+    while let Some(claimed) = engine.name_of(id) {
+        engine.on_message(
+            at(millis),
+            &claim(&claimed),
+            on_link(9),
+            &mut rng,
+            &mut buf,
+            &mut |_| {},
+        );
+        millis += 10;
+        assert!(millis < 1000, "the rename budget never ran out");
+    }
+
+    let all = distinct_addresses(super::MAX_PUBLISHED);
+    let mut publish_all = |engine: &mut MdnsEngine| {
+        engine.publish(
+            at(millis),
+            browse(),
+            NameKind::Instance,
+            false,
+            &all,
+            &mut rng,
+        )
+    };
+    assert_eq!(publish_all(&mut engine), Err(PublishError::TooMany));
+    assert_eq!(
+        every_event(&mut engine),
+        [MdnsEvent::ConflictBudgetExhausted { id }],
+        "a rename not taken is moot once the name is given up"
+    );
+    assert!(
+        publish_all(&mut engine).is_ok(),
+        "told, so its room is free"
+    );
+}
+
+// -- updates -------------------------------------------------------------
+
+fn nsec_types(records: &[Record]) -> Option<TypeBitmap> {
+    records.iter().find_map(|record| match record.data {
+        RData::Nsec(bitmap) => Some(bitmap),
+        _ => None,
+    })
+}
+
+#[test]
+fn updating_a_claimed_name_announces_the_new_data_without_probe_or_goodbye() {
+    let mut engine = engine();
+    let mut rng = lowest();
+    let id = engine
+        .publish(
+            at(0),
+            name("printer.local"),
+            NameKind::Host,
+            true,
+            &[address(5)],
+            &mut rng,
+        )
+        .expect("publishes");
+    establish(&mut engine, id);
+    let _ = every_event(&mut engine);
+
+    engine
+        .update(
+            at(5000),
+            id,
+            &[
+                address(6),
+                RData::Aaaa(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 5)),
+            ],
+        )
+        .expect("updates");
+    assert_eq!(engine.state_of(id), Some(ServiceState::Announcing));
+    let (_, bytes) = poll(&mut engine, at(5000)).expect("announced at once");
+    assert!(questions(&bytes).is_empty(), "a claimed name is not probed");
+    let records = answers(&bytes);
+    assert!(records.iter().all(|record| record.ttl != 0), "no goodbye");
+    assert!(records.iter().all(|record| record.cache_flush));
+    assert!(records.iter().any(|record| record.data == address(6)));
+    assert!(!records.iter().any(|record| record.data == address(5)));
+    let nsec = nsec_types(&records).expect("the NSEC goes with them");
+    assert!(nsec.contains(RecordType::A) && nsec.contains(RecordType::Aaaa));
+
+    assert!(poll(&mut engine, at(5999)).is_none());
+    assert!(
+        poll(&mut engine, at(6000)).is_some(),
+        "the second announcement"
+    );
+    assert_eq!(engine.state_of(id), Some(ServiceState::Live));
+    assert_eq!(engine.take_event(), None, "the name never moved");
+}
+
+#[test]
+fn updating_a_shared_record_sends_the_old_ones_goodbyes_first() {
+    let mut engine = engine();
+    let mut rng = lowest();
+    let id = engine
+        .publish(
+            at(0),
+            browse(),
+            NameKind::Instance,
+            false,
+            &[RData::Ptr(instance())],
+            &mut rng,
+        )
+        .expect("publishes");
+    settle(&mut engine, at(0));
+    settle(&mut engine, at(1000));
+    assert_eq!(engine.state_of(id), Some(ServiceState::Live));
+
+    let moved =
+        Name::from_labels(&[b"Annex Printer", b"_ipp", b"_tcp", b"local"]).expect("labels encode");
+    engine
+        .update(at(5000), id, &[RData::Ptr(moved)])
+        .expect("updates");
+    let (_, goodbye) = poll(&mut engine, at(5000)).expect("the goodbye leads");
+    let said = answers(&goodbye);
+    assert!(said
+        .iter()
+        .all(|record| record.ttl == 0 && record.data == RData::Ptr(instance())));
+    let (_, announced) = poll(&mut engine, at(5000)).expect("then the replacement");
+    let said = answers(&announced);
+    assert!(said
+        .iter()
+        .all(|record| record.ttl != 0 && record.data == RData::Ptr(moved)));
+    let (_, last) = poll(&mut engine, at(5250)).expect("the second goodbye");
+    assert!(answers(&last).iter().all(|record| record.ttl == 0));
+
+    let asked = query(&browse(), QuestionType::Record(RecordType::Ptr), true);
+    let mut buf = [0u8; BUF];
+    let emit = engine
+        .on_message(
+            at(7000),
+            &asked,
+            on_link(9),
+            &mut rng,
+            &mut buf,
+            &mut |_| {},
+        )
+        .expect("answers");
+    let given = answers(&buf[..emit.len]);
+    assert_eq!(given.len(), 1);
+    assert_eq!(given[0].data, RData::Ptr(moved));
+}
+
+/// The new data is owed its full set of announcements, however far through
+/// the old data's set the update came.
+#[test]
+fn an_update_while_announcing_starts_the_announcements_over() {
+    let mut engine = engine();
+    let mut rng = lowest();
+    let id = engine
+        .publish(
+            at(0),
+            name("printer.local"),
+            NameKind::Host,
+            true,
+            &[address(5)],
+            &mut rng,
+        )
+        .expect("publishes");
+    for step in 0..4 {
+        settle(&mut engine, at(step * 250));
+    }
+    assert_eq!(engine.state_of(id), Some(ServiceState::Announcing));
+    engine.update(at(800), id, &[address(6)]).expect("updates");
+    let mut carried = 0;
+    for millis in [800, 1800, 3800] {
+        if let Some((_, bytes)) = poll(&mut engine, at(millis)) {
+            assert!(answers(&bytes)
+                .iter()
+                .any(|record| record.data == address(6)));
+            carried += 1;
+        }
+    }
+    assert_eq!(carried, 2);
+    assert_eq!(engine.state_of(id), Some(ServiceState::Live));
+}
+
+#[test]
+fn a_shared_record_never_sent_is_replaced_with_no_goodbye() {
+    let mut engine = engine();
+    let mut rng = lowest();
+    let id = engine
+        .publish(
+            at(0),
+            browse(),
+            NameKind::Instance,
+            false,
+            &[RData::Ptr(instance())],
+            &mut rng,
+        )
+        .expect("publishes");
+    let moved =
+        Name::from_labels(&[b"Annex Printer", b"_ipp", b"_tcp", b"local"]).expect("labels encode");
+    engine
+        .update(at(0), id, &[RData::Ptr(moved)])
+        .expect("updates");
+    let (_, bytes) = poll(&mut engine, at(0)).expect("announced");
+    let said = answers(&bytes);
+    assert!(said
+        .iter()
+        .all(|record| record.ttl != 0 && record.data == RData::Ptr(moved)));
+}
+
+#[test]
+fn updating_a_name_still_being_probed_for_probes_with_the_new_data() {
+    let mut engine = engine();
+    let mut rng = lowest();
+    let id = engine
+        .publish(
+            at(0),
+            name("printer.local"),
+            NameKind::Host,
+            true,
+            &[address(5)],
+            &mut rng,
+        )
+        .expect("publishes");
+    poll(&mut engine, at(0)).expect("the first probe");
+    engine.update(at(100), id, &[address(6)]).expect("updates");
+    assert_eq!(engine.state_of(id), Some(ServiceState::Probing));
+    let (_, bytes) = poll(&mut engine, at(250)).expect("the second probe");
+    let proposed = authority(&bytes);
+    assert_eq!(proposed.len(), 1);
+    assert_eq!(proposed[0].data, address(6));
+}
+
+#[test]
+fn an_update_to_nothing_held_or_too_much_is_refused() {
+    let mut engine = engine();
+    let mut rng = lowest();
+    let id = engine
+        .publish(
+            at(0),
+            name("printer.local"),
+            NameKind::Host,
+            true,
+            &[address(5)],
+            &mut rng,
+        )
+        .expect("publishes");
+    establish(&mut engine, id);
+    assert_eq!(
+        engine.update(at(5000), id, &[]),
+        Err(PublishError::NoRecords)
+    );
+    let all = distinct_addresses(super::MAX_PUBLISHED);
+    assert_eq!(
+        engine.update(at(5000), id, &all),
+        Err(PublishError::TooMany)
+    );
+    assert_eq!(engine.state_of(id), Some(ServiceState::Live), "untouched");
+
+    engine.withdraw(at(5000), id);
+    assert_eq!(
+        engine.update(at(5000), id, &[address(6)]),
+        Err(PublishError::NotHeld),
+        "being withdrawn"
+    );
+    settle(&mut engine, at(5000));
+    settle(&mut engine, at(5250));
+    assert_eq!(
+        engine.update(at(6000), id, &[address(6)]),
+        Err(PublishError::NotHeld),
+        "forgotten"
+    );
+}
+
+// -- rescuing a record a peer understates --------------------------------
+
+fn live_pointer(engine: &mut MdnsEngine) -> PublishId {
+    let mut rng = lowest();
+    let id = engine
+        .publish(
+            at(0),
+            browse(),
+            NameKind::Instance,
+            false,
+            &[RData::Ptr(instance())],
+            &mut rng,
+        )
+        .expect("publishes");
+    settle(engine, at(0));
+    settle(engine, at(1000));
+    assert_eq!(engine.state_of(id), Some(ServiceState::Live));
+    id
+}
+
+/// RFC 6762 §6.6 and §10.1: a cooperating responder's mistaken goodbye
+/// leaves its peers a second to rescue the record, after the shared-answer
+/// jitter.
+#[test]
+fn a_peers_goodbye_for_a_shared_record_we_also_publish_is_answered_with_ours() {
+    let mut engine = engine();
+    live_pointer(&mut engine);
+    let mut told = Told::new();
+    hear(&mut engine, at(5000), &announced(&[pointer(0)]), &mut told);
+    assert_eq!(engine.next_deadline(), Some(at(5020)));
+    assert!(poll(&mut engine, at(5019)).is_none());
+    let (to, bytes) = poll(&mut engine, at(5020)).expect("ours goes again");
+    assert_eq!(to, Destination::Group);
+    let said = answers(&bytes);
+    assert_eq!(said.len(), 1);
+    assert_eq!(said[0].data, RData::Ptr(instance()));
+    assert_eq!(said[0].ttl, crate::mdns::TTL_OTHER_SECS);
+}
+
+#[test]
+fn a_peer_giving_our_record_half_its_lifetime_or_more_is_left_alone() {
+    let mut engine = engine();
+    live_pointer(&mut engine);
+    let mut told = Told::new();
+    let half = crate::mdns::TTL_OTHER_SECS / 2;
+    hear(
+        &mut engine,
+        at(5000),
+        &announced(&[pointer(half)]),
+        &mut told,
+    );
+    assert!(poll(&mut engine, at(5200)).is_none(), "left alone");
+    hear(
+        &mut engine,
+        at(6000),
+        &announced(&[pointer(half - 1)]),
+        &mut told,
+    );
+    assert!(poll(&mut engine, at(6019)).is_none());
+    assert!(poll(&mut engine, at(6020)).is_some(), "rescued");
+}
+
+#[test]
+fn a_unique_record_a_peer_says_goodbye_to_is_reasserted_at_once() {
+    let mut engine = engine();
+    let mut rng = lowest();
+    let id = engine
+        .publish(
+            at(0),
+            name("printer.local"),
+            NameKind::Host,
+            true,
+            &[address(5)],
+            &mut rng,
+        )
+        .expect("publishes");
+    establish(&mut engine, id);
+    let mut goodbye = Record::unique(name("printer.local"), address(5));
+    goodbye.ttl = 0;
+    let mut told = Told::new();
+    hear(&mut engine, at(9000), &announced(&[goodbye]), &mut told);
+    assert_eq!(engine.next_deadline(), Some(at(9000)));
+    let (_, bytes) = poll(&mut engine, at(9000)).expect("reasserted");
+    assert!(answers(&bytes)
+        .iter()
+        .any(|record| record.data == address(5) && record.ttl == TTL_HOST_SECS));
+}
+
+/// A name still being probed for is not ours to assert, so nothing a peer
+/// says of it is rescued.
+#[test]
+fn a_record_still_being_probed_for_is_never_rescued() {
+    let mut engine = engine();
+    let mut rng = lowest();
+    let id = engine
+        .publish(
+            at(0),
+            name("printer.local"),
+            NameKind::Host,
+            true,
+            &[address(5)],
+            &mut rng,
+        )
+        .expect("publishes");
+    poll(&mut engine, at(0)).expect("the first probe");
+    let mut goodbye = Record::unique(name("printer.local"), address(5));
+    goodbye.ttl = 0;
+    let mut told = Told::new();
+    hear(&mut engine, at(10), &announced(&[goodbye]), &mut told);
+    assert_eq!(engine.state_of(id), Some(ServiceState::Probing));
+    let (_, bytes) = poll(&mut engine, at(250)).expect("the second probe");
+    assert!(answers(&bytes).is_empty(), "a probe, never an answer");
+    assert_eq!(engine.next_deadline(), Some(at(500)));
+}
+
+#[test]
+fn our_own_goodbyes_heard_back_are_not_rescued() {
+    let mut engine = engine();
+    let id = live_pointer(&mut engine);
+    engine.withdraw(at(5000), id);
+    let (_, ours) = poll(&mut engine, at(5000)).expect("a goodbye");
+    let mut told = Told::new();
+    hear(&mut engine, at(5001), &ours, &mut told);
+    assert!(poll(&mut engine, at(5200)).is_none(), "nothing rescued");
+    let (_, second) = poll(&mut engine, at(5250)).expect("the second goodbye");
+    assert!(answers(&second).iter().all(|record| record.ttl == 0));
+    assert_eq!(engine.next_deadline(), None);
 }

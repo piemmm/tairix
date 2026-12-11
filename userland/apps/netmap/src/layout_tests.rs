@@ -24,6 +24,7 @@ fn v4_addr(a: u8, b: u8, c: u8, d: u8) -> NetIfAddr {
         prefix: 24,
         state: NetAddrState::Preferred,
         addr,
+        temporary: false,
     }
 }
 
@@ -32,9 +33,11 @@ fn state(name_bytes: [u8; IF_NAME_LEN], addr: NetIfAddr) -> NetInterfaceStateRec
     slots[0] = addr;
     NetInterfaceStateRecord {
         name: name_bytes,
+        kind: tairix_abi::net_ipc::NetIfKind::Ethernet,
         link_up: true,
         addr_count: 1,
         addrs: slots,
+        discovery: tairix_abi::net_ipc::DiscoveryPosture::Browse,
     }
 }
 

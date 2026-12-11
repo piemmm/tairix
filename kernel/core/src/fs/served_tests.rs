@@ -867,6 +867,30 @@ fn a_served_volume_announces_only_what_its_listing_shows() {
     assert_eq!(state.availability(), MountAvailability::Available);
 }
 
+/// A volume offered and not yet in the mount table tells its followers
+/// nothing of how it stands; once listed, a move is news, and what it moved
+/// through meanwhile is what the table then reads.
+///
+/// Regression: a standing reported on an offer no table listed woke every
+/// follower of the mount table for nothing.
+#[test]
+fn a_volume_not_yet_listed_tells_no_follower() {
+    use tairix_abi::netattach::Standing;
+    let state = super::ServedState::unlisted();
+    let standing = |to| move |listing: super::Listing| listing.with_standing(to);
+    assert!(
+        !state.relist(standing(Standing::Unreachable)),
+        "no one to tell"
+    );
+    assert_eq!(state.availability(), MountAvailability::Unreachable);
+    state.list();
+    assert_eq!(state.availability(), MountAvailability::Unreachable, "kept");
+    assert!(
+        state.relist(standing(Standing::Reconnected)),
+        "listed, it is news"
+    );
+}
+
 /// Every word the listing can hold reads as a standing, the one no writer
 /// spells reading as the worst.
 #[test]

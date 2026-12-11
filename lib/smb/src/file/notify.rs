@@ -142,7 +142,7 @@ pub enum Action {
 }
 
 impl Action {
-    const fn code(self) -> u32 {
+    pub(crate) const fn code(self) -> u32 {
         match self {
             Self::Added => 1,
             Self::Removed => 2,
@@ -154,7 +154,7 @@ impl Action {
 
     /// The action of `code`, or `None` for a stream or object-id action, which
     /// names nothing a path reaches.
-    const fn from_code(code: u32) -> Option<Self> {
+    pub(crate) const fn from_code(code: u32) -> Option<Self> {
         match code {
             1 => Some(Self::Added),
             2 => Some(Self::Removed),

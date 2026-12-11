@@ -41,7 +41,7 @@ use core::num::NonZeroU8;
 
 use crate::le::{put_u16, put_u32, put_u64, read_u16, read_u32, read_u64};
 use crate::net_ipc::{validate_if_name, NetAddrFamily, IF_NAME_LEN};
-use crate::origin::{Origin, TrustDomain};
+use crate::origin::{Origin, ProcId, TrustDomain};
 use crate::reply::{decode_status_reply, encode_status_reply, STATUS_REPLY_LEN};
 use crate::system_account::NETSTACK_UID;
 use crate::time::Duration64;
@@ -61,9 +61,9 @@ pub fn from_network_stack(origin: &Origin) -> bool {
 /// surface (`"NSK1"` little-endian). Distinct from the admin
 /// [`crate::net_ipc::NETSTACK_ENDPOINT`] so the data-plane and the
 /// configuration surface are separate reserved rendezvous with their own
-/// message sizes. Binding it requires `CAP_IPC_BIND_PRIVILEGED`
-/// ([`crate::ipc::is_reserved_endpoint`]): a squatter claiming it first would
-/// receive every process's socket calls.
+/// message sizes. Only the network stack's account binds it, holding
+/// `CAP_IPC_BIND_PRIVILEGED` ([`crate::ipc::reserved_owner`]): a squatter
+/// claiming it first would receive every process's socket calls.
 pub const NETSTACK_SOCKET_ENDPOINT: u64 = u64::from_le_bytes(*b"NSK1\0\0\0\0");
 
 /// Magic number identifying a socket request (`"NSKR"` little-endian).
@@ -296,6 +296,8 @@ const OP_ACCEPT: u16 = 9;
 const OP_SEND_ECHO: u16 = 10;
 /// Wire operation discriminant of [`SocketRequest::Shutdown`].
 const OP_SHUTDOWN: u16 = 11;
+/// Wire operation discriminant of [`SocketRequest::Watch`].
+const OP_WATCH: u16 = 12;
 
 /// A server-assigned socket handle, scoped to the creating principal.
 ///
@@ -456,6 +458,28 @@ pub enum SocketRequest<'a> {
         /// The echo payload (at most [`SOCKET_MAX_DATAGRAM`] bytes).
         payload: &'a [u8],
     },
+    /// Watch the socket `owner` serves `endpoint`'s port from — a listener
+    /// for [`SocketType::Stream`], a bound datagram socket for
+    /// [`SocketType::Datagram`] — so the caller learns, as a
+    /// [`SocketStreamEvent::Released`] on `deliver_port`, the instant it
+    /// ends. The reply names the watch, itself a socket the caller closes, and
+    /// the address the watched socket is bound to.
+    ///
+    /// The discovery service's alone: it advertises another process's
+    /// endpoint only while that endpoint stands, so a port given up cannot be
+    /// taken by someone else under an announcement made for its first owner.
+    /// One watch per watched socket; another is [`Errno::AlreadyExists`].
+    Watch {
+        /// The process the watched socket must belong to.
+        owner: ProcId,
+        /// The family and port watched; the address is unspecified.
+        endpoint: SocketAddr,
+        /// What the watched socket must be.
+        sock_type: SocketType,
+        /// The async port the release is sent to, owned by the caller as
+        /// for [`SocketRequest::Socket`].
+        deliver_port: u64,
+    },
 }
 
 impl<'a> SocketRequest<'a> {
@@ -476,8 +500,13 @@ impl<'a> SocketRequest<'a> {
     /// * [`Errno::OutOfRange`] — a [`Send`](Self::Send) interface outside the
     ///   interface-name grammar.
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, Errno> {
+        let owner;
         let payload = match self {
             Self::Send { payload, .. } | Self::SendEcho { payload, .. } => *payload,
+            Self::Watch { owner: watched, .. } => {
+                owner = watched.to_le_bytes();
+                &owner[..]
+            }
             _ => &[],
         };
         if payload.len() > SOCKET_MAX_DATAGRAM {
@@ -492,6 +521,13 @@ impl<'a> SocketRequest<'a> {
         }
         put_u32(out, 0, SOCKET_REQUEST_MAGIC);
         put_u16(out, 4, SOCKET_VERSION_V1);
+        self.put_fields(out)?;
+        out[Self::HEADER_LEN..total].copy_from_slice(payload);
+        Ok(total)
+    }
+
+    /// Write the operation's own header fields; the payload is the caller's.
+    fn put_fields(&self, out: &mut [u8]) -> Result<(), Errno> {
         match *self {
             Self::Socket {
                 family,
@@ -520,14 +556,13 @@ impl<'a> SocketRequest<'a> {
                 socket,
                 dest,
                 interface,
-                payload,
+                ..
             } => {
                 put_op(out, OP_SEND, socket);
                 if let Some(dest) = dest {
                     put_addr(out, dest);
                 }
                 write_interface(&mut out[INTERFACE_OFFSET..Self::HEADER_LEN], interface)?;
-                out[Self::HEADER_LEN..total].copy_from_slice(payload);
             }
             Self::Close { socket } => put_op(out, OP_CLOSE, socket),
             Self::Shutdown { socket, how } => {
@@ -555,7 +590,7 @@ impl<'a> SocketRequest<'a> {
                 dest,
                 sequence,
                 hop_limit,
-                payload,
+                ..
             } => {
                 put_op(out, OP_SEND_ECHO, socket);
                 out[HOP_LIMIT_OFFSET] = hop_limit.map_or(0, NonZeroU8::get);
@@ -563,10 +598,20 @@ impl<'a> SocketRequest<'a> {
                 if let Some(dest) = dest {
                     put_addr(out, dest);
                 }
-                out[Self::HEADER_LEN..total].copy_from_slice(payload);
+            }
+            Self::Watch {
+                endpoint,
+                sock_type,
+                deliver_port,
+                ..
+            } => {
+                put_op(out, OP_WATCH, 0);
+                out[TYPE_OFFSET] = sock_type.as_u8();
+                put_addr(out, endpoint);
+                put_u64(out, DELIVER_OFFSET, deliver_port);
             }
         }
-        Ok(total)
+        Ok(())
     }
 
     /// Decode a request from `bytes`, failing closed on any malformed input.
@@ -597,9 +642,9 @@ impl<'a> SocketRequest<'a> {
         }
         let op = read_u16(bytes, 6);
         let payload = &bytes[Self::HEADER_LEN..];
-        // Only the send operations carry a payload; every other operation is
-        // header-only.
-        if op != OP_SEND && op != OP_SEND_ECHO && !payload.is_empty() {
+        // Only the send operations and a watch carry a payload; every other
+        // operation is header-only.
+        if op != OP_SEND && op != OP_SEND_ECHO && op != OP_WATCH && !payload.is_empty() {
             return Err(Errno::LengthOutOfRange);
         }
         if payload.len() > SOCKET_MAX_DATAGRAM {
@@ -741,8 +786,46 @@ impl<'a> SocketRequest<'a> {
                 })
             }
             OP_SEND_ECHO => Self::decode_send_echo(bytes, addr_block, socket, payload),
+            OP_WATCH => Self::decode_watch(bytes, addr_block, socket, payload),
             _ => Err(Errno::OutOfRange),
         }
+    }
+
+    /// Decode an [`OP_WATCH`] header: the socket type, the watched family and
+    /// port in the address block with an unspecified address, the delivery
+    /// port, and the owner as the payload. The handle, family and sequence
+    /// fields are `Socket`'s and `SendEcho`'s and must be zero.
+    fn decode_watch(
+        bytes: &[u8],
+        addr_block: &[u8],
+        socket: SocketId,
+        payload: &[u8],
+    ) -> Result<Self, Errno> {
+        if socket != 0 || bytes[FAMILY_OFFSET] != 0 || read_u16(bytes, SEQUENCE_OFFSET) != 0 {
+            return Err(Errno::BadMagic);
+        }
+        let sock_type = SocketType::from_u8(bytes[TYPE_OFFSET])?;
+        if sock_type == SocketType::IcmpEcho {
+            return Err(Errno::OutOfRange);
+        }
+        let endpoint = SocketAddr::read(addr_block)?;
+        if endpoint.addr != [0u8; 16] {
+            return Err(Errno::BadMagic);
+        }
+        if endpoint.port == 0 {
+            return Err(Errno::OutOfRange);
+        }
+        let owner = ProcId::from_bytes(payload)?;
+        // A watch is on a process; the all-zero identifier names none.
+        if owner.is_kernel() {
+            return Err(Errno::OutOfRange);
+        }
+        Ok(Self::Watch {
+            owner,
+            endpoint,
+            sock_type,
+            deliver_port: read_u64(bytes, DELIVER_OFFSET),
+        })
     }
 
     /// Decode an [`OP_SEND_ECHO`] header: the handle, the hop limit (byte
@@ -857,8 +940,129 @@ pub const SOCKET_OPEN_REPLY_LEN: usize = STATUS_REPLY_LEN + 4;
 /// reserved pair.
 pub const SOCKET_BIND_REPLY_LEN: usize = STATUS_REPLY_LEN + 4;
 
+/// Byte length of an accept reply: the status word, the connection's
+/// [`SocketId`], the peer it came from and the local address it reached.
+pub const SOCKET_ACCEPT_REPLY_LEN: usize = STATUS_REPLY_LEN + 4 + 2 * SocketAddr::WIRE_LEN;
+
 /// Largest reply the [`NETSTACK_SOCKET_ENDPOINT`] emits.
-pub const SOCKET_MAX_REPLY: usize = SOCKET_OPEN_REPLY_LEN;
+pub const SOCKET_MAX_REPLY: usize = SOCKET_ACCEPT_REPLY_LEN;
+
+/// A connection a listener accepted.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct AcceptedConnection {
+    /// The connection's handle, its accepter's from now on.
+    pub socket: SocketId,
+    /// The peer it came from.
+    pub peer: SocketAddr,
+    /// The local address and port the peer reached.
+    pub local: SocketAddr,
+}
+
+/// Encode an accept outcome: the status frame, and on success the
+/// connection's handle and peer; on refusal the status frame alone.
+///
+/// # Errors
+///
+/// [`Errno::BufferTooSmall`] — `out` cannot hold the reply.
+pub fn encode_accept_reply(
+    result: Result<AcceptedConnection, Errno>,
+    out: &mut [u8],
+) -> Result<usize, Errno> {
+    match result {
+        Ok(accepted) => {
+            if out.len() < SOCKET_ACCEPT_REPLY_LEN {
+                return Err(Errno::BufferTooSmall);
+            }
+            out[..STATUS_REPLY_LEN].copy_from_slice(&encode_status_reply(Ok(())));
+            put_u32(out, STATUS_REPLY_LEN, accepted.socket);
+            let peer_at = STATUS_REPLY_LEN + 4;
+            let local_at = peer_at + SocketAddr::WIRE_LEN;
+            accepted.peer.write(&mut out[peer_at..local_at]);
+            accepted
+                .local
+                .write(&mut out[local_at..SOCKET_ACCEPT_REPLY_LEN]);
+            Ok(SOCKET_ACCEPT_REPLY_LEN)
+        }
+        Err(err) => encode_status_only(err, out),
+    }
+}
+
+/// Decode an accept reply.
+///
+/// # Errors
+///
+/// * [`Errno::BufferTooSmall`] — `bytes` cannot hold the reply.
+/// * [`Errno::BadMagic`] or [`Errno::OutOfRange`] — a malformed peer.
+/// * The decoded [`Errno`] — the service refused the request.
+pub fn decode_accept_reply(bytes: &[u8]) -> Result<AcceptedConnection, Errno> {
+    decode_status_reply(&bytes[..bytes.len().min(STATUS_REPLY_LEN)])?;
+    if bytes.len() < SOCKET_ACCEPT_REPLY_LEN {
+        return Err(Errno::BufferTooSmall);
+    }
+    let peer_at = STATUS_REPLY_LEN + 4;
+    let local_at = peer_at + SocketAddr::WIRE_LEN;
+    Ok(AcceptedConnection {
+        socket: read_u32(bytes, STATUS_REPLY_LEN),
+        peer: SocketAddr::read(&bytes[peer_at..local_at])?,
+        local: SocketAddr::read(&bytes[local_at..SOCKET_ACCEPT_REPLY_LEN])?,
+    })
+}
+
+/// Length of a watch reply: the status, the watch's handle, and the watched
+/// socket's bound address.
+pub const SOCKET_WATCH_REPLY_LEN: usize = STATUS_REPLY_LEN + 4 + SocketAddr::WIRE_LEN;
+
+/// What a [`SocketRequest::Watch`] answers with.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct WatchedEndpoint {
+    /// The watch, a socket of the caller's that it closes once done.
+    pub watch: SocketId,
+    /// The address and port the watched socket is bound to: unspecified when
+    /// it is reached on every interface.
+    pub local: SocketAddr,
+}
+
+/// Encode a watch outcome: the status frame, and on success the watch and
+/// the watched socket's bound address.
+///
+/// # Errors
+///
+/// [`Errno::BufferTooSmall`] — `out` cannot hold the reply.
+pub fn encode_watch_reply(
+    result: Result<WatchedEndpoint, Errno>,
+    out: &mut [u8],
+) -> Result<usize, Errno> {
+    match result {
+        Ok(watched) => {
+            let frame = out
+                .get_mut(..SOCKET_WATCH_REPLY_LEN)
+                .ok_or(Errno::BufferTooSmall)?;
+            frame[..STATUS_REPLY_LEN].copy_from_slice(&encode_status_reply(Ok(())));
+            put_u32(frame, STATUS_REPLY_LEN, watched.watch);
+            watched.local.write(&mut frame[STATUS_REPLY_LEN + 4..]);
+            Ok(SOCKET_WATCH_REPLY_LEN)
+        }
+        Err(err) => encode_status_only(err, out),
+    }
+}
+
+/// Decode a watch reply.
+///
+/// # Errors
+///
+/// * [`Errno::BufferTooSmall`] — `bytes` cannot hold the reply.
+/// * [`Errno::BadMagic`] or [`Errno::OutOfRange`] — a malformed address.
+/// * The decoded [`Errno`] — the service refused the request.
+pub fn decode_watch_reply(bytes: &[u8]) -> Result<WatchedEndpoint, Errno> {
+    decode_status_reply(&bytes[..bytes.len().min(STATUS_REPLY_LEN)])?;
+    if bytes.len() < SOCKET_WATCH_REPLY_LEN {
+        return Err(Errno::BufferTooSmall);
+    }
+    Ok(WatchedEndpoint {
+        watch: read_u32(bytes, STATUS_REPLY_LEN),
+        local: SocketAddr::read(&bytes[STATUS_REPLY_LEN + 4..SOCKET_WATCH_REPLY_LEN])?,
+    })
+}
 
 /// Encode a socket-open outcome: the status frame, and on success the
 /// assigned handle; on refusal the status frame alone.
@@ -1574,6 +1778,12 @@ pub enum SocketStreamEvent<'a> {
         /// The socket that may send again.
         socket: SocketId,
     },
+    /// The socket a [`Watch`](SocketRequest::Watch) watches has ended: its
+    /// owner closed it or exited. The only event a watch is sent, once.
+    Released {
+        /// The watch.
+        socket: SocketId,
+    },
 }
 
 /// Wire event discriminant of [`SocketStreamEvent::Connected`].
@@ -1586,6 +1796,8 @@ const STREAM_EV_CLOSED: u16 = 3;
 const STREAM_EV_ACCEPTED: u16 = 4;
 /// Wire event discriminant of [`SocketStreamEvent::Room`].
 const STREAM_EV_ROOM: u16 = 5;
+/// Wire event discriminant of [`SocketStreamEvent::Released`].
+const STREAM_EV_RELEASED: u16 = 6;
 
 impl<'a> SocketStreamEvent<'a> {
     /// Byte length of the fixed event header preceding any payload.
@@ -1646,6 +1858,10 @@ impl<'a> SocketStreamEvent<'a> {
             }
             Self::Room { socket } => {
                 put_u16(out, 6, STREAM_EV_ROOM);
+                put_u32(out, 8, socket);
+            }
+            Self::Released { socket } => {
+                put_u16(out, 6, STREAM_EV_RELEASED);
                 put_u32(out, 8, socket);
             }
         }
@@ -1714,11 +1930,15 @@ impl<'a> SocketStreamEvent<'a> {
                 }
                 Ok(Self::Accepted { socket })
             }
-            STREAM_EV_ROOM => {
+            STREAM_EV_ROOM | STREAM_EV_RELEASED => {
                 if !header_only || bytes[12..Self::HEADER_LEN].iter().any(|&b| b != 0) {
                     return Err(Errno::BadMagic);
                 }
-                Ok(Self::Room { socket })
+                Ok(if kind == STREAM_EV_ROOM {
+                    Self::Room { socket }
+                } else {
+                    Self::Released { socket }
+                })
             }
             _ => Err(Errno::OutOfRange),
         }
@@ -1924,6 +2144,7 @@ mod tests {
             },
             SocketStreamEvent::Accepted { socket: 42 },
             SocketStreamEvent::Room { socket: 7 },
+            SocketStreamEvent::Released { socket: 9 },
         ];
         for event in events {
             let mut out = [0u8; SocketStreamEvent::MAX_WIRE_LEN];
@@ -2330,6 +2551,155 @@ mod tests {
         assert_eq!(decode_socket_reply(&out[..n]), Ok(0x1234_5678));
         let n = encode_socket_reply(Err(Errno::PermissionDenied), &mut out).expect("encode");
         assert_eq!(decode_socket_reply(&out[..n]), Err(Errno::PermissionDenied));
+    }
+
+    use crate::origin::PROC_ID_LEN;
+
+    fn watch(sock_type: SocketType) -> SocketRequest<'static> {
+        SocketRequest::Watch {
+            owner: ProcId::from_raw([7; PROC_ID_LEN]),
+            endpoint: SocketAddr {
+                family: NetAddrFamily::V6,
+                addr: [0; 16],
+                port: 445,
+            },
+            sock_type,
+            deliver_port: 0x55,
+        }
+    }
+
+    #[test]
+    fn a_watch_round_trips_with_its_owner_as_the_payload() {
+        for sock_type in [SocketType::Stream, SocketType::Datagram] {
+            let request = watch(sock_type);
+            let mut out = [0u8; SocketRequest::MAX_WIRE_LEN];
+            let n = request.encode(&mut out).expect("encode");
+            assert_eq!(n, SocketRequest::HEADER_LEN + PROC_ID_LEN);
+            assert_eq!(SocketRequest::from_bytes(&out[..n]), Ok(request));
+        }
+    }
+
+    #[test]
+    fn a_watch_out_of_shape_is_refused() {
+        let mut out = [0u8; SocketRequest::MAX_WIRE_LEN];
+        let n = watch(SocketType::Stream).encode(&mut out).expect("encode");
+        let refused = |edit: &dyn Fn(&mut [u8]) -> usize| {
+            let mut bytes = out;
+            let len = edit(&mut bytes);
+            SocketRequest::from_bytes(&bytes[..len]).map(|_| ())
+        };
+        assert_eq!(
+            refused(&|_| n - 1),
+            Err(Errno::LengthOutOfRange),
+            "the owner cut short"
+        );
+        assert_eq!(
+            refused(&|b| {
+                b[ADDR_OFFSET + 4] = 1;
+                n
+            }),
+            Err(Errno::BadMagic),
+            "a watched address"
+        );
+        assert_eq!(
+            refused(&|b| {
+                b[ADDR_OFFSET + 2..ADDR_OFFSET + 4].fill(0);
+                n
+            }),
+            Err(Errno::OutOfRange),
+            "port zero"
+        );
+        assert_eq!(
+            refused(&|b| {
+                b[TYPE_OFFSET] = SocketType::IcmpEcho.as_u8();
+                n
+            }),
+            Err(Errno::OutOfRange),
+            "an echo socket serves nothing"
+        );
+        assert_eq!(
+            refused(&|b| {
+                b[SOCKET_OFFSET] = 1;
+                n
+            }),
+            Err(Errno::BadMagic),
+            "a handle"
+        );
+        assert_eq!(
+            refused(&|b| {
+                b[SocketRequest::HEADER_LEN..n].fill(0);
+                n
+            }),
+            Err(Errno::OutOfRange),
+            "the owner no process has"
+        );
+    }
+
+    #[test]
+    fn watch_replies_round_trip() {
+        let mut out = [0u8; SOCKET_MAX_REPLY];
+        let watched = WatchedEndpoint {
+            watch: 0x0a0b_0c0d,
+            local: SocketAddr {
+                family: NetAddrFamily::V4,
+                addr: [0; 16],
+                port: 445,
+            },
+        };
+        let n = encode_watch_reply(Ok(watched), &mut out).expect("encode");
+        assert_eq!(n, SOCKET_WATCH_REPLY_LEN);
+        assert_eq!(decode_watch_reply(&out[..n]), Ok(watched));
+        assert_eq!(
+            decode_watch_reply(&out[..n - 1]),
+            Err(Errno::BufferTooSmall)
+        );
+        let n = encode_watch_reply(Err(Errno::NotFound), &mut out).expect("encode");
+        assert_eq!(decode_watch_reply(&out[..n]), Err(Errno::NotFound));
+    }
+
+    #[test]
+    fn accept_replies_round_trip_and_refuse_a_dirty_peer() {
+        let mut out = [0u8; SOCKET_MAX_REPLY];
+        let accepted = AcceptedConnection {
+            socket: 0x0102_0304,
+            peer: SocketAddr {
+                family: NetAddrFamily::V6,
+                addr: [0xfe; 16],
+                port: 51_000,
+            },
+            local: SocketAddr {
+                family: NetAddrFamily::V6,
+                addr: [0xfd; 16],
+                port: 445,
+            },
+        };
+        let n = encode_accept_reply(Ok(accepted), &mut out).expect("encode");
+        assert_eq!(n, SOCKET_ACCEPT_REPLY_LEN);
+        assert_eq!(decode_accept_reply(&out[..n]), Ok(accepted));
+        assert_eq!(
+            decode_accept_reply(&out[..n - 1]),
+            Err(Errno::BufferTooSmall)
+        );
+        let n = encode_accept_reply(Err(Errno::WouldBlock), &mut out).expect("encode");
+        assert_eq!(decode_accept_reply(&out[..n]), Err(Errno::WouldBlock));
+        let four = AcceptedConnection {
+            peer: SocketAddr {
+                family: NetAddrFamily::V4,
+                addr: [192, 0, 2, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                port: 50_000,
+            },
+            local: SocketAddr {
+                family: NetAddrFamily::V4,
+                addr: [192, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                port: 445,
+            },
+            ..accepted
+        };
+        let n = encode_accept_reply(Ok(four), &mut out).expect("encode");
+        assert_eq!(decode_accept_reply(&out[..n]), Ok(four));
+        let mut dirty = out;
+        dirty[STATUS_REPLY_LEN + 4 + 4 + 5] = 1;
+        assert_eq!(decode_accept_reply(&dirty[..n]), Err(Errno::BadMagic));
     }
 
     #[test]

@@ -91,7 +91,7 @@ pub mod command;
 pub mod error;
 pub mod io;
 
-pub use client::{run, Outcome, USAGE};
+pub use client::{run, Outcome, Seams, USAGE};
 pub use command::{parse, Command, Dereference};
 pub use error::LsError;
-pub use io::{Entry, FinalLink, Listing, Metadata, Output, Terminal};
+pub use io::{Accounts, Entry, FinalLink, Listing, Metadata, Output, Terminal};

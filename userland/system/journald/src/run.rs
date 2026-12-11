@@ -1,7 +1,6 @@
-//! The `Run` entry-point binary of the journal service, installed at
-//! `/System/Services/journald` — the long-running user-space service PID 1
-//! `init` launches to own authoritative system-log segment writes (SYSLOG
-//! §12/§15).
+//! The `Run` entry-point binary of the journal service — the long-running
+//! user-space service that owns authoritative system-log segment writes
+//! (`plans/SYSLOG.md` §12/§15). `init` does not launch it yet.
 //!
 //! This is a **pure-Rust** program: TAIRiX is Rust-only, so it links the Rust
 //! userland runtime `tairix-rt` — never the C ABI, which exists solely for
@@ -21,9 +20,10 @@
 //! FS-backed `SegmentStore` that writes each closed segment as its own
 //! immutable file under `/System/Logs/<stream>/`. It then binds the well-known
 //! `LOG_INGRESS_ENDPOINT` (an unrestricted-sender call endpoint — any process
-//! may post a log record, but the id is a reserved rendezvous, so binding it
-//! needs `CAP_IPC_BIND_PRIVILEGED`: a squatter could otherwise capture every
-//! process's log traffic) and blocks in a serve loop: receive a framed
+//! may post a log record, but the id is a reserved rendezvous the kernel binds
+//! only for the `journald` account holding `CAP_IPC_BIND_PRIVILEGED`: a
+//! squatter could otherwise capture every process's log traffic) and blocks in
+//! a serve loop: receive a framed
 //! request, read the caller's kernel-attested `Origin` (`call_peer_origin`,
 //! never a caller claim), stamp the record with the journal's own ingest lane
 //! and the current monotonic + wall time, and hand it to the `serve` dispatch
@@ -62,12 +62,12 @@ mod program {
     use tairix_abi::log_ingress::{
         encode_reply, LOG_INGRESS_ENDPOINT, LOG_INGRESS_MAX_REQUEST, LOG_INGRESS_REPLY_LEN,
     };
+    use tairix_abi::sysinfo::MACHINE_ID_PATH;
     use tairix_abi::time::{Duration64, WallClockReading};
     use tairix_abi::{Errno, MACHINE_ID_LEN};
     use tairix_caps::CapabilitySet;
     use tairix_journald::store::{
         next_segment_id, segment_placement_for, stream_directory, LOG_ATTESTATION_KEY_PATH,
-        MACHINE_ID_PATH,
     };
     use tairix_journald::{serve, Clock, Ingest};
     use tairix_log::{

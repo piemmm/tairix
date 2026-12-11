@@ -5,18 +5,44 @@ use std::vec;
 use std::vec::Vec;
 
 use super::{
-    decode_reply, encode_read, encode_reply, encode_set, set_request_len, SettingsRequest,
-    DOCUMENT_MAX, HEADER_LEN, MAX_SETTINGS, NAME_MAX, READ_REQUEST_LEN, SETTINGS_MAGIC,
-    SETTINGS_REPLY_MAX, SETTINGS_REQUEST_MAX, SETTING_HEADER_LEN,
+    decode_reply, encode_read, encode_reply, Setting, SettingsRequest, DOCUMENT_MAX, EXPECTS,
+    HEADER_LEN, MAX_SETTINGS, NAME_MAX, READ_REQUEST_LEN, SETTINGS_MAGIC, SETTINGS_REPLY_MAX,
+    SETTINGS_REQUEST_MAX, SETTING_HEADER_LEN,
 };
 use crate::driver_store::SystemConfigFile;
 use crate::Errno;
 
-fn encoded(document: SystemConfigFile, settings: &[(&str, &str)]) -> Vec<u8> {
+/// `(name, value)` pairs as settings expecting nothing.
+fn pairs<'a>(settings: &[(&'a str, &'a str)]) -> Vec<Setting<'a>> {
+    settings
+        .iter()
+        .map(|&(name, value)| Setting::new(name, value))
+        .collect()
+}
+
+/// [`super::encode_set`] over pairs.
+fn encode_set(
+    document: SystemConfigFile,
+    settings: &[(&str, &str)],
+    out: &mut [u8],
+) -> Result<usize, Errno> {
+    super::encode_set(document, &pairs(settings), out)
+}
+
+/// [`super::set_request_len`] over pairs.
+fn set_request_len(settings: &[(&str, &str)]) -> usize {
+    super::set_request_len(&pairs(settings))
+}
+
+fn encoded_settings(document: SystemConfigFile, settings: &[Setting<'_>]) -> Vec<u8> {
     let mut out = vec![0u8; SETTINGS_REQUEST_MAX];
-    let len = encode_set(document, settings, &mut out).expect("the change encodes");
+    let len = super::encode_set(document, settings, &mut out).expect("the change encodes");
     out.truncate(len);
     out
+}
+
+fn encoded(document: SystemConfigFile, settings: &[(&str, &str)]) -> Vec<u8> {
+    encoded_settings(document, &pairs(settings))
 }
 
 fn decoded(bytes: &[u8]) -> (SystemConfigFile, Vec<(String, String)>) {
@@ -25,7 +51,7 @@ fn decoded(bytes: &[u8]) -> (SystemConfigFile, Vec<(String, String)>) {
     };
     let settings = settings
         .iter()
-        .map(|(name, value)| (String::from(name), String::from(value)))
+        .map(|setting| (String::from(setting.name), String::from(setting.value)))
         .collect();
     (document, settings)
 }
@@ -82,7 +108,7 @@ fn a_buffer_of_the_stated_length_holds_the_change_exactly() {
 
 #[test]
 fn a_read_round_trips_and_names_no_settings() {
-    for document in [SystemConfigFile::System, SystemConfigFile::Network] {
+    for document in SystemConfigFile::ALL {
         let mut out = [0u8; HEADER_LEN];
         let len = encode_read(document, &mut out).expect("the read encodes");
         assert_eq!(
@@ -176,7 +202,7 @@ fn the_values_together_are_bounded() {
     let at = HEADER_LEN + SETTING_HEADER_LEN + 1 + half.len();
     forged.insert(at + SETTING_HEADER_LEN + 1, b'v');
     let longer = u16::try_from(rest.len() + 1).expect("fits");
-    forged[at + 1..at + 3].copy_from_slice(&longer.to_le_bytes());
+    forged[at + 2..at + 4].copy_from_slice(&longer.to_le_bytes());
     assert_eq!(SettingsRequest::decode(&forged), Err(Errno::OutOfRange));
 }
 
@@ -233,7 +259,7 @@ fn the_header_is_checked_whole() {
         );
     }
     let mut document = good.clone();
-    document[7] = 2;
+    document[7] = 3;
     assert_eq!(SettingsRequest::decode(&document), Err(Errno::OutOfRange));
     for reserved in [10, 11] {
         let mut dirty = good.clone();
@@ -289,15 +315,82 @@ fn the_longest_change_fits_the_request_bound_exactly() {
         .collect();
     let mut values = vec![String::new(); MAX_SETTINGS];
     values[0] = "v".repeat(DOCUMENT_MAX);
-    let settings: Vec<(&str, &str)> = names
+    let held = "e".repeat(DOCUMENT_MAX);
+    let mut settings: Vec<Setting<'_>> = names
         .iter()
         .zip(&values)
-        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .map(|(name, value)| Setting::new(name, value))
         .collect();
-    let bytes = encoded(SystemConfigFile::Network, &settings);
+    settings[1] = settings[1].expecting(&held);
+    let bytes = encoded_settings(SystemConfigFile::Network, &settings);
     assert_eq!(bytes.len(), SETTINGS_REQUEST_MAX);
     let (_, read) = decoded(&bytes);
     assert_eq!(read.len(), MAX_SETTINGS);
+}
+
+#[test]
+fn an_expectation_travels_beside_its_value_and_the_empty_one_is_kept() {
+    let settings = [
+        Setting::new("time.zone", "Europe/London").expecting("UTC"),
+        Setting::new("time.network", "off"),
+        Setting::new("wan.ipv4.address", "10.0.0.2").expecting(""),
+    ];
+    let bytes = encoded_settings(SystemConfigFile::System, &settings);
+    assert_eq!(bytes.len(), super::set_request_len(&settings));
+    let Ok(SettingsRequest::Set { settings: read, .. }) = SettingsRequest::decode(&bytes) else {
+        panic!("a change decodes as one");
+    };
+    assert_eq!(read.iter().collect::<Vec<_>>(), settings);
+}
+
+#[test]
+fn a_dirty_flag_or_an_expectation_without_its_flag_is_refused() {
+    let plain = encoded(SystemConfigFile::System, &[("time.zone", "UTC")]);
+    let flags = HEADER_LEN + 1;
+    for dirty in [EXPECTS << 1, 0x80, EXPECTS | 0x40] {
+        let mut forged = plain.clone();
+        forged[flags] = dirty;
+        assert_eq!(
+            SettingsRequest::decode(&forged),
+            Err(Errno::OutOfRange),
+            "{dirty:#x}"
+        );
+    }
+    let mut unflagged = encoded_settings(
+        SystemConfigFile::System,
+        &[Setting::new("time.zone", "UTC").expecting("GB")],
+    );
+    unflagged[flags] = 0;
+    assert_eq!(SettingsRequest::decode(&unflagged), Err(Errno::OutOfRange));
+}
+
+#[test]
+fn the_expected_values_together_are_bounded() {
+    let mut out = vec![0u8; SETTINGS_REQUEST_MAX];
+    let half = "e".repeat(DOCUMENT_MAX / 2);
+    let more = "e".repeat(DOCUMENT_MAX - half.len() + 1);
+    let bounded = [
+        Setting::new("a", "1").expecting(&half),
+        Setting::new("b", "2").expecting(&half),
+    ];
+    assert!(super::encode_set(SystemConfigFile::System, &bounded, &mut out).is_ok());
+    let over = [
+        Setting::new("a", "1").expecting(&half),
+        Setting::new("b", "2").expecting(&more),
+    ];
+    assert_eq!(
+        super::encode_set(SystemConfigFile::System, &over, &mut out),
+        Err(Errno::LengthOutOfRange)
+    );
+    assert_eq!(
+        super::encode_set(
+            SystemConfigFile::System,
+            &[Setting::new("a", "1").expecting("x\ny")],
+            &mut out
+        ),
+        Err(Errno::OutOfRange),
+        "an expected value is one line of its document too"
+    );
 }
 
 #[test]

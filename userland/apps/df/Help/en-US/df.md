@@ -39,7 +39,8 @@ available.
   other users' private volumes, that the default hides.
 - `-T, --print-type` — add the filesystem-type column.
 - `-t, --type <type>` — report only filesystems of `type`
-  (repeatable).
+  (repeatable). A type is named as `mount` lists it or by another of its
+  names: `smb` and `cifs` name `smb3`.
 - `-x, --exclude-type <type>` — omit filesystems of `type`
   (repeatable).
 - `-i, --inodes` — report inode counts instead of block usage.

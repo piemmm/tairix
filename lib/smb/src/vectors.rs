@@ -10,8 +10,9 @@
 use alloc::vec::Vec;
 
 use crate::negotiate::{Cipher, Dialect, NegotiateResponse};
-use crate::peer::{behind_header, read_init};
+use crate::peer::behind_header;
 use crate::session::{SessionSetupRequest, SessionSetupResponse};
+use crate::spnego::Init;
 use crate::spnego::Reply;
 use crate::wire::Encoder;
 
@@ -70,7 +71,11 @@ pub fn windows_ntlm() -> WindowsNtlm {
     let final_buffer = SessionSetupResponse::decode(&bytes(SMB311_GCM_FINAL_SETUP))
         .expect("decodes")
         .security_buffer;
-    let (_, negotiate) = read_init(&init_buffer).expect("a negTokenInit");
+    let negotiate = Init::decode(&init_buffer)
+        .expect("a negTokenInit")
+        .token
+        .expect("an optimistic token")
+        .to_vec();
     let reply = Reply::decode(&reply_buffer).expect("a negTokenResp");
     let answer = Reply::decode(&answer_buffer).expect("a negTokenResp");
     WindowsNtlm {

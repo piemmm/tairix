@@ -39,6 +39,7 @@ fn an_unpublished_topic_resumes_from_one() {
 fn each_count_is_announced_once() {
     let mut notice = ChangeNotice {
         topic: NoticeTopic::AudioDevices,
+        resumed: 1,
         announced: None,
     };
     let (number, args) = capture(0, || assert_eq!(notice.announce(3), Ok(())));
@@ -53,6 +54,7 @@ fn each_count_is_announced_once() {
 fn a_refused_count_surfaces_and_is_not_offered_again() {
     let mut notice = ChangeNotice {
         topic: NoticeTopic::Network,
+        resumed: 1,
         announced: None,
     };
     let _ = capture(refusal(Errno::PermissionDenied), || {
@@ -65,7 +67,32 @@ fn a_refused_count_surfaces_and_is_not_offered_again() {
 fn a_topic_without_a_count_is_refused_without_a_trap() {
     let mut notice = ChangeNotice {
         topic: NoticeTopic::Mounts,
+        resumed: 1,
         announced: None,
     };
     no_trap(|| assert_eq!(notice.announce(1), Err(Errno::OutOfRange)));
+}
+
+#[test]
+fn each_next_count_follows_the_last_announced_from_the_resumed_one() {
+    let mut notice = ChangeNotice {
+        topic: NoticeTopic::Configuration,
+        resumed: 42,
+        announced: None,
+    };
+    for expected in [42, 43] {
+        let (number, _) = capture(0, || assert_eq!(notice.announce_next(), Ok(())));
+        assert_eq!(number, NOTICE_PUBLISH);
+        assert_eq!(notice.announced, Some(expected));
+    }
+    let _ = capture(refusal(Errno::PermissionDenied), || {
+        assert_eq!(notice.announce_next(), Err(Errno::PermissionDenied));
+    });
+    let (number, _) = capture(0, || assert_eq!(notice.announce_next(), Ok(())));
+    assert_eq!(number, NOTICE_PUBLISH);
+    assert_eq!(
+        notice.announced,
+        Some(45),
+        "a refused count is spent, not offered again"
+    );
 }

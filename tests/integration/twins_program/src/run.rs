@@ -17,7 +17,7 @@ mod program {
     use alloc::vec::Vec;
 
     use tairix_abi::sysinfo::MountRecord;
-    use tairix_abi::volume::{DetachMode, VolumeDetachRequest, VOLUME_DETACH_LEN, VOLUME_ID_LEN};
+    use tairix_abi::volume::{DetachMode, VolumeDetachRequest, VOLUME_ID_LEN};
     use tairix_abi::{Errno, FileId, NoticeTopic, OpenFlags, WaitSourceKind};
     use tairix_procinfo::{for_each_mount, IpcTransport, WalkStep};
     use tairix_rt::io::{write_stderr_line, Stdout, Write};
@@ -63,16 +63,11 @@ mod program {
         }
 
         fn detach(&mut self, volume_id: [u8; VOLUME_ID_LEN]) -> Result<(), Errno> {
-            let request = VolumeDetachRequest {
+            tairix_rt::volume_detach(&VolumeDetachRequest {
                 volume_id,
                 mode: DetachMode::Plain,
-            };
-            let mut frame = [0u8; VOLUME_DETACH_LEN];
-            let len = request.encode(&mut frame)?;
-            match tairix_rt::volume_detach(&frame[..len]) {
-                0 => Ok(()),
-                ret => Err(Errno::from_syscall(ret)),
-            }
+            })
+            .map(drop)
         }
 
         fn say(&mut self, line: &str) -> Result<(), String> {

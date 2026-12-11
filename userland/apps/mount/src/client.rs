@@ -270,11 +270,18 @@ fn mount_share(
     };
     let refused = match mounter.attach_share(offer, &attach) {
         // Read-write or not at all: one the server will not write is taken
-        // back out, as a write-protected image is never mounted.
+        // back down, as a write-protected image is never mounted.
         Ok(NetworkAttachReply::Attached(volume))
             if request.access == ImageAccess::Writable && volume.read_only() =>
         {
-            MountError::WriteProtected { image: source() }
+            return Err(match mounter.detach(volume.volume_id) {
+                Ok(()) => MountError::WriteProtected { image: source() },
+                Err(errno) => MountError::LeftMounted {
+                    image: source(),
+                    at: target.unwrap_or_else(|| catalog_path(volume.name())),
+                    errno,
+                },
+            });
         }
         Ok(NetworkAttachReply::Attached(volume)) => {
             let at = target.unwrap_or_else(|| catalog_path(volume.name()));
@@ -299,8 +306,9 @@ fn mount_share(
             errno,
         },
     };
-    // The service holds an offer for its caller until it is withdrawn, or
-    // until this program ends; a withdrawal refused changes nothing reported.
+    // The service holds an offer not attached for its caller until it is
+    // withdrawn, or until this program ends; a withdrawal refused changes
+    // nothing reported.
     let _ = mounter.withdraw(offer);
     Err(refused)
 }
@@ -666,6 +674,8 @@ mod tests {
         placing: Result<NetworkAttachReply, Errno>,
         placed: RefCell<Vec<Placed>>,
         withdrawn: RefCell<Vec<OfferId>>,
+        detaching: Result<(), Errno>,
+        detached: RefCell<Vec<[u8; 16]>>,
         user: Option<u32>,
         may_mount: bool,
         file: Result<Vec<u8>, CredentialsFileError>,
@@ -687,6 +697,8 @@ mod tests {
                 placing: Ok(NetworkAttachReply::Attached(volume("photos", false))),
                 placed: RefCell::new(Vec::new()),
                 withdrawn: RefCell::new(Vec::new()),
+                detaching: Ok(()),
+                detached: RefCell::new(Vec::new()),
                 user: Some(1000),
                 may_mount: true,
                 file: Err(CredentialsFileError::Io(Errno::NotFound)),
@@ -813,6 +825,11 @@ mod tests {
         fn withdraw(&self, offer: OfferId) -> Result<(), ShareError> {
             self.withdrawn.borrow_mut().push(offer);
             Ok(())
+        }
+
+        fn detach(&self, volume_id: [u8; 16]) -> Result<(), Errno> {
+            self.detached.borrow_mut().push(volume_id);
+            self.detaching
         }
 
         fn attach_share(
@@ -1501,7 +1518,33 @@ mod tests {
                 image: String::from("//office/photos")
             })
         );
-        assert_eq!(mounter.withdrawn.borrow().len(), 1, "and taken back out");
+        assert_eq!(
+            mounter.detached.borrow().as_slice(),
+            [[7; 16]],
+            "taken back down"
+        );
+    }
+
+    /// A share mounted read-only that `-w` refused but the kernel would not
+    /// take back down is reported as still mounted, not as never mounted.
+    ///
+    /// Regression: the volume was given back to the service, whose refusal
+    /// was ignored, leaving it mounted while `mount` said it was not.
+    #[test]
+    fn a_share_refused_to_w_that_cannot_be_taken_down_is_reported_mounted() {
+        let mut mounter =
+            MemMounter::placing(Ok(NetworkAttachReply::Attached(volume("photos", true))));
+        mounter.detaching = Err(Errno::Busy);
+        let (outcome, _, _) = ran(&["-w", "//office/photos"], &mounter, &Fixture::accounts());
+        let left = MountError::LeftMounted {
+            image: String::from("//office/photos"),
+            at: String::from("/Storage/photos"),
+            errno: Errno::Busy,
+        };
+        assert!(left
+            .to_string()
+            .contains("stays mounted read-only on /Storage/photos"));
+        assert_eq!(outcome, Err(left));
     }
 
     #[test]
@@ -1645,6 +1688,24 @@ mod tests {
             assert_eq!(refused.status(), 1);
             assert!(mounter.served.borrow().is_empty() && mounter.prompts.borrow().is_empty());
         }
+    }
+
+    /// A credentials file the kernel would not attest the caller for exits as
+    /// every other failed attestation does: `2`, never as a misused command.
+    #[test]
+    fn an_unattested_credentials_file_exits_as_a_failed_attestation() {
+        let mounter = MemMounter {
+            file: Err(CredentialsFileError::Unattested(Errno::NotSupported)),
+            ..MemMounter::attaching("x")
+        };
+        let (outcome, _, _) = ran(
+            &["-o", "credentials=/Users/ada/.smb", "//office/photos"],
+            &mounter,
+            &Fixture::accounts(),
+        );
+        let refused = outcome.expect_err("refused");
+        assert_eq!(refused.status(), 2);
+        assert_eq!(refused.status(), MountError::Unattested.status());
     }
 
     #[test]

@@ -94,7 +94,7 @@ La cuenta es la que nombra `-o user=`, si no la que nombra un archivo `-o
 credentials=`, si no la suya, y la contraseña se pide en el terminal, sin
 mostrar nada al escribirla, salvo que el archivo de credenciales contenga
 la contraseña de esa cuenta: una contraseña nunca se da en la línea de
-órdenes, ni se lee de otra cosa que un terminal. Un recurso se monta solo
+órdenes, y la tecleada solo se lee de un terminal. Un recurso se monta solo
 para usted, sean cuales sean los propietarios que registre el servidor:
 sus carpetas son `rwx------` y sus archivos `rw-------`, así que nadie más
 llega a él a través de su sesión. Con la autoridad de montaje

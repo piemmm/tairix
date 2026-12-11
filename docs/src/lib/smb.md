@@ -1,14 +1,16 @@
 # `tairix-smb` — the SMB 3 protocol engine
 
-`lib/smb` speaks SMB 3 (MS-SMB2) for the `smbfs` service: the message codec,
-negotiation, key derivation, signing, the encryption transform, the
-connection core, SPNEGO and NTLMv2 authentication, the client that holds one
-principal's session and trees, what is done with files on a tree, and the
-listing of a server's shares over DCE/RPC. It is pure — no socket, clock or
-random source — so the code the tests and the fuzzer drive is the code the
-capability-empty sandbox worker runs: the worker hands it the bytes the front
-read and the random bytes a session needs, and writes back what it returns.
-`plans/KERBEROS.md` K4 adds the Kerberos mechanism beside NTLM.
+`lib/smb` speaks SMB 3 (MS-SMB2) in both roles: for the `smbfs` service as a
+client, and for `smbd` as a server. It holds the message codec, negotiation,
+key derivation, signing, the encryption transform, the connection core,
+SPNEGO and NTLMv2 authentication, the client that holds one principal's
+session and trees, what is done with files on a tree, the listing of a
+server's shares over DCE/RPC, and the server engine that answers a client. It
+is pure — no socket, clock or random source — so the code the tests and the
+fuzzer drive is the code the capability-empty sandbox workers run: a worker
+hands it the bytes the front read and the random bytes a session needs, and
+writes back what it returns. `plans/KERBEROS.md` K4 adds the Kerberos
+mechanism beside NTLM.
 
 ## The protocol floor
 
@@ -229,6 +231,112 @@ each answer before naming the next request:
 Both names and remarks are a stranger's text, for `lib/visible`'s policy to
 show.
 
+## The server
+
+`server::Server` is one client connection, server side (`plans/SHARING.md`
+§5.1). It asks for what only the system can do as a `server::Request` and is
+answered with a `server::Answer`; nothing waits — a request suspends only the
+compound that made it.
+
+- **Negotiation.** The highest of 3.0, 3.0.2 and 3.1.1 that the client offers
+  at or above the configured floor; on 3.1.1 one SHA-512 pre-auth context is
+  required, a cipher is chosen in GCM-then-CCM, 256-then-128 order and AES-GMAC
+  is preferred for signing; on 3.0 and 3.0.2 the client must announce
+  encryption. A client that cannot seal is refused, and an SMB1 frame — the
+  multi-protocol negotiate included — ends the connection.
+- **Sign-in.** NTLMv2 inside SPNEGO, or raw NTLMSSP. The acceptor
+  (`ntlm::acceptor`) reads the `NEGOTIATE_MESSAGE` (`Negotiate::read`), asks
+  the driver for the challenge (`Request::Challenge`) — the program verifying
+  sign-ins chooses it, so a sign-in is only ever verified against a challenge
+  it issued — answers with a standalone server's challenge, and reads the
+  `AUTHENTICATE_MESSAGE` into a `server::SignIn`, which the driver has the
+  kernel verify (`Request::Verify`, naming the session; `ntlm_verify`);
+  the engine then checks the MIC, the mechListMIC, and that a named service
+  (`MsvAvTargetName`) is `cifs/` one of this server's names — a response bound
+  to another server is a relayed one. Key exchange, LM and NTLMv1 responses,
+  guest and anonymous sign-ins, and a response with no MIC are refused. A
+  client listing NTLMSSP after another mechanism is told NTLMSSP and its first
+  token awaited. A second leg arriving while one is answered is refused
+  (`STATUS_REQUEST_NOT_ACCEPTED`) rather than restarting the sign-in. Failed
+  sign-ins end the connection past the configured count, and a client that has
+  not signed in within the grace time is dropped. `server::binds_this_server`
+  is the one check of a bound service against a server's names.
+- **Sessions.** The session key derives the SMB keys over the session's own
+  pre-auth hash; the final response is signed, and every message after it must
+  arrive sealed under the session's keys — one that does not ends the
+  connection. A renewal must prove the same account and keeps the keys. A
+  session naming one it replaces is reported (`Request::Replaces`) for the
+  front to end wherever it is, which `Server::expire` does on the connection
+  holding it.
+- **Credits.** Message ids are used once each within the window the server
+  grants (`server::MAX_CREDITS`), which also refuses a replayed frame; a
+  multi-credit request is charged by its payload, and an asynchronous request's
+  credits are granted with its interim response.
+- **Compounds.** A related request inherits its predecessor's session, tree
+  and open — a create's open by its all-ones `FileId` — and fails with its
+  predecessor's status; responses are compounded in turn, each eight-byte
+  aligned from the compound's start.
+- **Trees.** `IPC$` is the engine's own; a disk share is the front's to grant
+  (`Request::Connect`), read-only or read-write, and the administrative `$`
+  shares never exist. On a read-only tree no right to change anything is ever
+  granted or asked of the file program — an open-or-create is asked as an open,
+  and its missing object refused as the creation it would have been. A tree the
+  front withdraws (`Server::revoke`) answers as deleted from then on.
+- **Files.** Each command is decoded, checked against its open's granted
+  rights and the tree, and asked of the session's file program as a
+  `server::op::FileOp` in SMB's own terms, with paths always `SharePath`s
+  beneath the tree's folder; the program's `FileAnswer` is encoded as the
+  response. Generic rights are mapped and the rights no client is given
+  (`WRITE_DAC`, `WRITE_OWNER`, `ACCESS_SYSTEM_SECURITY`) refused. Listings are
+  sized to the client's buffer with `ListClass::entry_len` in six classes and
+  matched by `file::pattern` (`*`, `?` and the DOS wildcards, ignoring case);
+  the information classes and a security descriptor (owner and group as Unix
+  SIDs, a DACL from the permission bits) are made from the object's metadata;
+  a byte range reaching past any file's end is refused. A lone lock that may
+  wait is answered pending and completes, or is cancelled, later; so is any
+  request the file program reports will be a while (`Server::going_async`),
+  where nothing after it in its frame waits on it. At most
+  `Limits::async_requests` (512) wait so at once; past it a request waits
+  unannounced.
+- **Leases and change notification.** `LEASING` is offered, never directory
+  leasing. A create naming a lease (v1 or v2, only with a lease oplock level)
+  asks it of the file program as a `LeaseAsk` and answers whatever the program
+  granted, in the version it was asked in; `Server::lease_break` tells a
+  session's client of a break, unsolicited, under no session or message and
+  sealed under that session's keys, and drops one for a session already gone.
+  An acknowledgement is asked as `FileOp::LeaseAck`; an oplock's is refused,
+  as no oplock is granted. `CHANGE_NOTIFY` on a folder open with list access
+  goes pending at once and is answered with the program's changes, or
+  `STATUS_NOTIFY_ENUM_DIR` when they do not fit the client's buffer.
+  `server::leases::Leases` is the protocol's lease bookkeeping a program
+  keeps: each key's file, state, epoch and break, acknowledgements held to
+  what was told, and a break unacknowledged by its deadline dropping the lease
+  to nothing.
+- **FSCTLs.** Validate-negotiate, which ends the connection on any
+  disagreement; `IPC$`'s transceive; sparse files, zeroing and allocated
+  ranges; and server-side copy by resume key, within 256 chunks of 1 MiB and
+  16 MiB in all. DFS referrals answer that no DFS is served, a reparse query
+  that there is no reparse point, and any other control that it is no request
+  the device takes.
+- **Sharing and locks.** `server::streams::StreamTable` is what every open of
+  one file shares across every session that holds one, with Windows' semantics
+  as MS-FSA states them: the sharing check an open is admitted under, the
+  byte-range locks (an exclusive lock overlaps nothing, even its owner's; a
+  shared one holds back exclusive intent, its owner's too; a zero-length range
+  overlaps only strictly inside), the I/O conflict checks, exact-match unlock
+  preferring the exclusive lock, waiting requests granted in the order they
+  queued, and a file's pending deletion. Files are keyed by the holder's
+  identity under a keyed hash; locks per open are bounded. `smbd`'s front and
+  the engine's test system both keep it.
+- **The driver wire.** `server::wire` encodes every request, answer, file
+  operation and configuration for a driver that runs the engine in one process
+  and answers it from others; each decoder takes hostile bytes, re-parses every
+  path, and refuses a value whole; the encoding is canonical.
+- **`srvsvc`.** `NetrShareEnum` lists the disk shares the session's account
+  may reach, as the front stated them, and `IPC$`; `NetrShareGetInfo` answers
+  levels 0, 1, 501 and 1005, refuses the administrator's levels, and names
+  `ERROR_INVALID_LEVEL` for any other.
+
 ## Bounds
 
 A frame is at most 8 MiB and a compound 32 messages; negotiate contexts and
@@ -242,6 +350,13 @@ and an answer of at most 256 KiB, and keeps 256 shares. These are security
 bounds on a
 stranger's bytes, not capacities. Nothing a server sends is allocated for
 infallibly: exhaustion is `SmbError::OutOfMemory`.
+
+A server takes frames of at most 16 KiB before sign-in and of the largest
+read or write negotiated and 64 KiB more after it; it grants at most 512
+credits, and by default holds 16 sessions a connection, 64 trees and 4096
+opens a session, three failed sign-ins and 30 seconds to sign in
+(`server::Limits`). A `LOCK` carries at most 64 ranges, a pipe holds 256
+messages unread, and a query is answered in at most 64 KiB.
 
 ## Tests
 
@@ -274,6 +389,22 @@ held until the lease it breaks is acknowledged, a related compound, and a
 durable open reclaimed over a new connection. Its `IPC$` serves `srvsvc`,
 answering a listing in as many fragments as it takes, or refusing the bind,
 denying the call, or naming a share no tree connect could take.
+
+The server runs against the client itself (`server_tests.rs`), answered by a
+test system that verifies as the kernel does, decides shares as the front
+does, and serves files from memory as a session's file program does: sign-in
+and sealing on 3.1.1, a wrong password refused until the connection ends, a
+response bound to another server refused as relayed, files written and read
+back, a read-only share refusing every change, the share listing, listings by
+pattern, a related compound inheriting its create's open, a waiting lock
+granted and cancelled, a tree withdrawn, logoff, a security descriptor too
+large for its buffer, the sign-in grace, an SMB1 frame, a replayed message,
+and an unsealed request after sign-in.
+
+`tests/fuzz_server.rs` feeds the server noise before and after sign-in, sends
+drawn requests on a signed-in session — the test system panicking if one ever
+asks a read-only tree for a change — and requires that a sealed frame with
+any byte changed is refused with nothing answered or asked.
 
 `tests/fuzz_smb.rs` feeds noise, mutated messages and splices to every
 decoder — session, tree, file, listing, information-class, change, lease and

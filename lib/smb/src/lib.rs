@@ -36,6 +36,9 @@
 //!   leases and durable handles.
 //! - [`rpc`] — DCE/RPC over a named pipe, and listing a server's shares
 //!   through its `srvsvc` pipe on `IPC$`.
+//! - [`server`] — the server engine: one client connection's negotiation,
+//!   sign-in, trees and file operations, asking the program driving it for
+//!   what only the system can do.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -53,6 +56,7 @@ pub mod ioctl;
 pub mod negotiate;
 pub mod ntlm;
 pub mod rpc;
+pub mod server;
 pub mod session;
 pub mod simple;
 pub mod spnego;

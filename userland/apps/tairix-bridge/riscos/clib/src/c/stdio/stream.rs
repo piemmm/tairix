@@ -1024,6 +1024,13 @@ pub(crate) fn start(os: &mut Os<'_>, statics: Statics) -> Result<(), Fail> {
     Ok(())
 }
 
+/// The one block the streams' extra blocks were cut from given back, as a
+/// module's library is finalised.
+pub(crate) fn give_back_extras(os: &mut Os<'_>, statics: Statics) -> Result<(), Fail> {
+    let extras = Stream::load(os, stdin(statics))?.extra;
+    alloc::freed(os, statics, extras)
+}
+
 /// Every open stream closed, as the C language's finalisation closes them.
 pub(crate) fn close_all(os: &mut Os<'_>, statics: Statics) -> Result<(), Fail> {
     for n in 0..STREAMS {

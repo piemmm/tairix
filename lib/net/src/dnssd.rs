@@ -82,6 +82,10 @@ pub use tairix_abi::discovery_ipc::Transport;
 const TRANSPORT_LABEL_LEN: usize = Transport::Tcp.label().len();
 const _: () = assert!(Transport::Udp.label().len() == TRANSPORT_LABEL_LEN);
 
+/// The longest a [`ServiceType`] is written: `_`, its name, `.`, and its
+/// transport's label.
+pub const MAX_SERVICE_TYPE_TEXT_LEN: usize = 1 + MAX_SERVICE_NAME_LEN + 1 + TRANSPORT_LABEL_LEN;
+
 /// A service type: the registered service name and its transport, spelled
 /// `_ipp._tcp` (RFC 6763 §4.1.2).
 ///

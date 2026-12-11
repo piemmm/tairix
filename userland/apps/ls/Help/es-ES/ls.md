@@ -34,11 +34,9 @@ información estándar (fd 3), nunca en la lista misma.
 
 El formato largo (`-l`) muestra los bits de tipo y permisos, el
 propietario y el grupo, el tamaño, una marca de tiempo y luego el
-nombre. El propietario y el grupo son identificadores numéricos:
-resolver nombres de cuentas exige la base de datos de usuarios protegida
-por capacidad, que un listado no debe exigir; la salida coincide por
-tanto con el repliegue numérico de la herramienta GNU (`-n` produce lo
-mismo). La marca de tiempo es la hora de modificación de forma
+nombre. Los propietarios y los grupos se muestran por su nombre, o por
+su número cuando no hay cuenta o grupo con ese identificador. La marca
+de tiempo es la hora de modificación de forma
 predeterminada; `-c`, `-u` y `--time` eligen cuál de las cuatro marcas
 se muestra (y por cuál se ordena), y `--time-style` — o `--full-time` —
 fija su formato. La columna de número de enlaces indica cuántas entradas
@@ -115,9 +113,8 @@ contenga.
 - `-l` — formato largo: bits de permisos, propietario, grupo, tamaño
   y luego nombre.
 - `-m` — nombres separados por comas, ajustados al ancho de salida.
-- `-n, --numeric-uid-gid` — formato largo con propietario y grupo
-  numéricos; implica `-l`. El propietario y el grupo siempre son
-  numéricos aquí (véase arriba), así que coincide con `-l`.
+- `-n, --numeric-uid-gid` — formato largo con todos los propietarios y
+  grupos mostrados por su número; implica `-l`.
 - `-o` — formato largo sin la columna de grupo; implica `-l`.
 - `-p` — añadir `/` a los directorios.
 - `-N, --literal` — imprimir los nombres tal cual, sin entrecomillar

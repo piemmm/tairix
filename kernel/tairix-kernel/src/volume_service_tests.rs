@@ -1867,6 +1867,7 @@ fn run_scenarios(window_ptr: *mut u8, facility: &'static TestFacility) {
     an_offer_is_abandoned_only_unattached_scenario(facility);
     an_offer_abandoned_during_its_attach_scenario(facility);
     offers_waiting_for_one_process_are_bounded_scenario(facility);
+    offers_waiting_for_a_process_go_with_it_scenario(facility);
     a_network_volume_is_presented_as_its_principal_may_ask_scenario(facility);
     a_network_volume_leaves_with_its_server_scenario(facility);
     a_lost_network_volume_waits_for_its_owner_scenario(facility);
@@ -4768,6 +4769,7 @@ fn a_descriptor_follows_its_node_past_its_names(volume: &str) {
                 root(&at(to)),
                 RenameFlags::empty(),
                 None,
+                &|_, _| Ok(()),
             )
             .expect("renames");
     };
@@ -4819,7 +4821,14 @@ fn an_unlinked_file_keeps_its_blocks_until_its_last_close(volume: &str) {
     let named = space(volume);
     let data = body.len() as u64 / u64::from(named.block_size);
     FS_SERVICE
-        .unlink(0, &NoCaps, root(&at("big.bin")), UnlinkFlags::empty(), None)
+        .unlink(
+            0,
+            &NoCaps,
+            root(&at("big.bin")),
+            UnlinkFlags::empty(),
+            None,
+            &|_, _| Ok(()),
+        )
         .expect("unlinks");
     let mut back = vec![0u8; body.len()];
     assert_eq!(big.read(0, &mut back), Ok(body.len()));
@@ -4937,6 +4946,7 @@ fn a_fat_files_lock_follows_it_through_writes_and_renames_scenario(
             root("/Storage/lockfat/locked.txt"),
             RenameFlags::empty(),
             None,
+            &|_, _| Ok(()),
         )
         .expect("renames");
     let second = Descriptor::open(0, "/Storage/lockfat/locked.txt", OpenFlags::READ)
@@ -5121,6 +5131,8 @@ struct Made<'a> {
     for_process: ProcId,
     source: &'a str,
     label: &'a str,
+    /// The server process offering it, or a fresh one.
+    server: Option<u64>,
 }
 
 /// A network filesystem server, as `smbfs` runs: the volume it offered, and
@@ -5164,6 +5176,7 @@ impl NetServer {
             for_process: ASKER,
             source,
             label,
+            server: None,
         };
         Self::try_offer(facility, &made, fs, gate).expect("offered")
     }
@@ -5182,8 +5195,9 @@ impl NetServer {
             for_process,
             source,
             label,
+            server,
         } = *made;
-        let owner = NEXT_DRIVER.fetch_add(1, Ordering::Relaxed);
+        let owner = server.unwrap_or_else(|| NEXT_DRIVER.fetch_add(1, Ordering::Relaxed));
         let lanes = net_lanes();
         let creator = TaskCapabilities::derive(
             ProcessId(owner),
@@ -5651,6 +5665,7 @@ fn an_offer_abandoned_during_its_attach_scenario(facility: &'static TestFacility
 fn offers_waiting_for_one_process_are_bounded_scenario(facility: &'static TestFacility) {
     use tairix_abi::netattach::{FsserveCtl, OFFERS_PER_PROCESS};
     const WAITER: ProcId = ProcId::from_raw([0xB7; 16]);
+    let server = NEXT_DRIVER.fetch_add(1, Ordering::Relaxed);
     let made = |at: usize, source| {
         let mut key = *b"scenario-key-ow0";
         key[15] = b'a' + u8::try_from(at).expect("a small index");
@@ -5660,6 +5675,7 @@ fn offers_waiting_for_one_process_are_bounded_scenario(facility: &'static TestFa
             for_process: WAITER,
             source,
             label: "waiting",
+            server: Some(server),
         }
     };
     let mut waiting: Vec<NetServer> = (0..OFFERS_PER_PROCESS)
@@ -5671,6 +5687,15 @@ fn offers_waiting_for_one_process_are_bounded_scenario(facility: &'static TestFa
         NetServer::try_offer(facility, &past, share_fs(), None).err(),
         Some(Errno::LimitExceeded)
     );
+    // The bound is each server's: one cannot fill another's room.
+    let mut elsewhere = made(OFFERS_PER_PROCESS + 1, "//other/share");
+    elsewhere.server = None;
+    let mut other =
+        NetServer::try_offer(facility, &elsewhere, share_fs(), None).expect("another server's");
+    VOLUME_SERVICE
+        .offer_ctl(other.owner, other.offer, FsserveCtl::Abandon)
+        .expect("abandoned");
+    other.join();
     let reply = network_attached(VOLUME_SERVICE.attach_offered(
         &member(),
         WAITER,
@@ -5691,6 +5716,68 @@ fn offers_waiting_for_one_process_are_bounded_scenario(facility: &'static TestFa
         server.join();
     }
     later.join();
+}
+
+/// A name taken is told apart by type, not by a cause's spelling: whether the
+/// name asked for is taken or every name the policy gives is, the refusal is
+/// the one a caller answers in band; any other refusal passes through whole.
+#[test]
+fn every_name_taken_is_told_apart_from_any_other_refusal() {
+    use crate::volume_service::{show_named, Naming, Refused};
+    use tairix_fsprobe::name::NameBase;
+    let naming = |asked| Naming {
+        asked,
+        base: NameBase::served(b"photos", b"//nas/photos"),
+        identity: [7; 16],
+    };
+    let mut tried = 0;
+    assert_eq!(
+        show_named(naming(None), |_| {
+            tried += 1;
+            Ok(false)
+        }),
+        Err(Refused::NameInUse)
+    );
+    assert!(tried > 1, "every name the policy gives was tried");
+    assert_eq!(
+        show_named(naming(Some("photos")), |_| Ok(false)),
+        Err(Refused::NameInUse)
+    );
+    assert_eq!(
+        show_named(naming(None), |_| Err(("mount_refused", Errno::Busy))),
+        Err(Refused::Because("mount_refused", Errno::Busy))
+    );
+    assert_eq!(
+        Refused::NameInUse.parts(),
+        ("name_in_use", Errno::AlreadyExists)
+    );
+}
+
+/// A process's end retires every offer still waiting for it: none is left
+/// for an attach no one can make.
+///
+/// Regression: only the server's own abandon retired an offer, so one whose
+/// server never sent it stayed held after its process ended.
+fn offers_waiting_for_a_process_go_with_it_scenario(facility: &'static TestFacility) {
+    const GONE: ProcId = ProcId::from_raw([0xB8; 16]);
+    let made = Made {
+        key: *b"scenario-key-gn0",
+        for_uid: MEMBER_UID,
+        for_process: GONE,
+        source: "//nas/gone",
+        label: "gone",
+        server: None,
+    };
+    let mut server = NetServer::try_offer(facility, &made, share_fs(), None).expect("offered");
+    VOLUME_SERVICE.process_ended(GONE);
+    assert_eq!(
+        VOLUME_SERVICE
+            .attach_offered(&member(), GONE, server.offer, &private_attach("gone", None))
+            .err(),
+        Some(Errno::NotFound),
+        "retired with its process"
+    );
+    server.join();
 }
 
 /// One attach an abandon arrives during, as

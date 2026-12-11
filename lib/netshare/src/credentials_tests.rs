@@ -88,13 +88,20 @@ fn a_credentials_file_names_its_account_and_password() {
     assert_eq!(filed.user, Some("ada"), "a key in any case");
     assert_eq!(filed.domain, None);
     assert_eq!(exposed(&filed), Some("pass word"));
-    for spaced in [&b"password=word \n"[..], b"password=word\t\r\n"] {
+    for spaced in [
+        &b"password=word \n"[..],
+        b"password=word\t\r\n",
+        b"password =  word\n",
+        b"password=\t\tword\n",
+    ] {
         assert_eq!(
             parse(spaced).map(|filed| exposed(&filed).map(str::len)),
             Err(CredentialsError::PasswordSpaced(1)),
-            "a password ending in space is never cut or kept on a guess"
+            "a password with space around it is never cut or kept on a guess"
         );
     }
+    let filed = parse(b"password= word").expect("one space after = separates");
+    assert_eq!(exposed(&filed), Some("word"));
 
     let filed = parse(b"password=a=b#c").expect("only the first = divides");
     assert_eq!(exposed(&filed), Some("a=b#c"));
@@ -105,6 +112,24 @@ fn a_credentials_file_names_its_account_and_password() {
     assert_eq!(parse(b""), Ok(FileCredentials::default()));
     let filed = parse(b"password=").expect("an empty password is one");
     assert_eq!(exposed(&filed), Some(""));
+}
+
+/// A password past what any sign-in carries refuses the file by its line,
+/// rather than reaching the service and coming back as a bad host or share.
+#[test]
+fn an_over_long_password_refuses_the_file_by_its_line() {
+    use tairix_abi::account::MAX_PASSWORD_LEN;
+    let longest = alloc::format!("username=ada\npassword={}\n", "p".repeat(MAX_PASSWORD_LEN));
+    let filed = parse(longest.as_bytes()).expect("the longest password is taken");
+    assert_eq!(exposed(&filed).map(str::len), Some(MAX_PASSWORD_LEN));
+    let longer = alloc::format!(
+        "username=ada\npassword={}\n",
+        "p".repeat(MAX_PASSWORD_LEN + 1)
+    );
+    assert_eq!(
+        parse(longer.as_bytes()).map(|filed| exposed(&filed).map(str::len)),
+        Err(CredentialsError::PasswordTooLong(2))
+    );
 }
 
 #[test]
@@ -248,6 +273,27 @@ fn the_files_password_is_offered_only_for_the_files_own_account() {
     assert_eq!(
         filed_password(&FileCredentials::default(), ("bob", "")),
         None
+    );
+}
+
+#[test]
+fn a_file_stating_only_a_domain_offers_its_password_in_that_domain_alone() {
+    let filed = FileCredentials {
+        user: None,
+        domain: Some("CORP"),
+        password: Some(Secret::new("filed")),
+    };
+    let offered = |account| filed_password(&filed, account).map(Secret::expose);
+    assert_eq!(offered(("alice", "corp")), Some("filed"));
+    assert_eq!(
+        offered(("alice", "")),
+        Some("filed"),
+        "the sign-in stating no domain"
+    );
+    assert_eq!(
+        offered(("alice", "EVIL")),
+        None,
+        "another domain's account is another account"
     );
 }
 

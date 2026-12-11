@@ -1,10 +1,7 @@
-# Signed-AppInfo manifest source for `smbtree`, the network-share browser
-# (plans/SMB.md SMB10). CAP_CONSOLE_WRITE writes the listing, CAP_FS_ACCESS
-# reads the bundle's own Help/ tree and a credentials file the user names, and
-# CAP_NET is what both the discovery service and the network-share service
-# admit a caller by, and CAP_CONSOLE_READ reads a password at the console,
-# its echo turned off first. It browses the storage types alone, as the file
-# manager's Network view does, and holds no CAP_NET_DISCOVER_ALL.
+# `smbtree`, the network-share browser (plans/SMB.md SMB10). CAP_FS_ACCESS
+# reads Help/ and a credentials file; CAP_NET is what the discovery and share
+# services admit a caller by; CAP_CONSOLE_READ reads a password with echo off.
+# It browses the storage types alone, so holds no CAP_NET_DISCOVER_ALL.
 id = "os.tairix.smbtree"
 name = "smbtree"
 title = "Shares"

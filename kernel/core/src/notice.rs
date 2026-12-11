@@ -135,7 +135,8 @@ const fn source(topic: NoticeTopic) -> Source {
         | NoticeTopic::Network
         | NoticeTopic::DisplayOutput
         | NoticeTopic::CueAuthority
-        | NoticeTopic::Configuration => Source::Published,
+        | NoticeTopic::Configuration
+        | NoticeTopic::Services => Source::Published,
         NoticeTopic::Mounts => Source::Mounts,
         NoticeTopic::MemoryPressure => Source::MemoryPressure,
         NoticeTopic::DisplayLease => Source::DisplayLease,
@@ -146,7 +147,7 @@ const fn source(topic: NoticeTopic) -> Source {
 ///
 /// The display lease is for the services following the seat alone: the
 /// processes the kernel attests bound the reserved display, audio and cue
-/// rendezvous, which only a privileged bind can.
+/// rendezvous, which only their owning accounts' privileged binds can.
 #[must_use]
 pub fn may_observe(topic: NoticeTopic, observer: u64) -> bool {
     match source(topic) {

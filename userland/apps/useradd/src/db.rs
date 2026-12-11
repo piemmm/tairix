@@ -96,7 +96,7 @@ impl<'a> UsersAdminDb<'a> {
         let mut secret = [0u8; THROWAWAY_SECRET_LEN];
         self.entropy.fill(&mut secret)?;
         let record = PasswordRecord::new(&secret, salt, MIN_ITERATIONS);
-        secret.fill(0);
+        tairix_util::secret::wipe(&mut secret);
         // Unreachable by construction (the length and iteration count are
         // in bounds), but fail closed rather than panic.
         let record = record.map_err(|_| Errno::OutOfRange)?;
@@ -154,6 +154,11 @@ mod tests {
     };
     use tairix_abi::Errno;
     use tairix_users::{PasswordRecord, DEFAULT_SHELL, SESSION_BASELINE};
+
+    #[test]
+    fn the_throwaway_secret_is_erased_where_the_optimiser_cannot_drop_it() {
+        assert!(!include_str!("db.rs").contains(concat!(".fill", "(0)")), "a secret is erased with `tairix_util::secret::wipe`: a plain fill is a dead store a release build may drop");
+    }
 
     /// An in-memory `users_admin` endpoint: serves `ListUsers` from a
     /// `(name, uid)` table and records every decoded `CreateUser`.
@@ -220,6 +225,7 @@ mod tests {
                             shell: DEFAULT_SHELL,
                             grants: tairix_abi::users_admin::grant_list_into(&[], &mut [])?,
                             state: tairix_abi::users_admin::AccountStateCode::Active,
+                            smb_sign_in: tairix_abi::users_admin::SmbSignInState::Off,
                         })?;
                     }
                     Ok(builder.finish())

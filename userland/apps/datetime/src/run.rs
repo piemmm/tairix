@@ -43,7 +43,7 @@ mod program {
     use tairix_abi::latency::DEFAULT_FRAME_BUDGET_NS;
     use tairix_abi::rtc_ipc::{self, RtcOp, RTC_ENDPOINT};
     use tairix_abi::settings_ipc::{
-        decode_reply, encode_set, set_request_len, SETTINGS_ENDPOINT, SETTINGS_REPLY_MAX,
+        decode_reply, encode_set, set_request_len, Setting, SETTINGS_ENDPOINT, SETTINGS_REPLY_MAX,
     };
     use tairix_abi::time::{Time64, WallTimeState, NANOS_PER_SEC_U64};
     use tairix_abi::window_ipc::{
@@ -140,17 +140,11 @@ mod program {
     /// The machine configuration as every surface reads it, or the store's
     /// defaults where it has none.
     fn read_config() -> Result<SystemConfig, Errno> {
-        match tairix_procinfo::system_config(&tairix_procinfo::IpcTransport) {
-            Ok(config) => Ok(config.unwrap_or_default()),
-            Err(tairix_procinfo::CallError::Service(err)) => Err(err),
-            Err(_) => Err(Errno::NotSupported),
-        }
+        tairix_procinfo::system_config().map(Option::unwrap_or_default)
     }
 
     /// What the time service last recorded; empty where it never has.
     fn read_record() -> SyncRecord {
-        // A byte past the record is read, so a longer document is refused by
-        // the record's own length check rather than read as its first bytes.
         tairix_rt::read_path_to_end(RECORD_PATH.as_bytes(), RECORD_LEN)
             .map_or(SyncRecord::EMPTY, |bytes| SyncRecord::from_bytes(&bytes))
     }
@@ -168,7 +162,8 @@ mod program {
     /// Ask the settings service for `change`, answering the document it
     /// wrote.
     fn ask_settings(change: SettingChange) -> Result<SystemConfig, Errno> {
-        let setting = [change.setting()];
+        let (name, value) = change.setting();
+        let setting = [Setting::new(name, value)];
         let mut request = buffer(set_request_len(&setting))?;
         let len = encode_set(SystemConfigFile::System, &setting, &mut request)?;
         let mut reply = buffer(SETTINGS_REPLY_MAX)?;

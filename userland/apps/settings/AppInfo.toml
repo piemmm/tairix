@@ -4,10 +4,10 @@
 # plants the bundle on the read-only /System/Components store; the system
 # menu's "Settings..." row launches it.
 #
-# The capability list is the bundle's request, and it is deliberately the
-# smallest set a window can be drawn with: CAP_CONSOLE_WRITE for its fail-loud
-# stderr diagnostics, and CAP_SHM to create and grant the zero-copy window
-# frame region the desktop session maps. That is the whole request.
+# The capability list is the bundle's request: CAP_CONSOLE_WRITE for its
+# fail-loud stderr diagnostics, CAP_SHM for the window frame region the desktop
+# session maps, and CAP_LOG_EMIT to record each pane reaching the screen with
+# its readings.
 #
 # Settings holds no domain authority and never will. It does not request
 # CAP_TIME_SET, CAP_NET_ADMIN, CAP_USER_ADMIN, CAP_SYSTEM_POWER,
@@ -38,7 +38,7 @@ kind = "component"
 # about itself (plans/NEW-TASKBAR.md).
 purpose = "Configure the desktop and this machine"
 author = "The TAIRiX Project"
-capabilities = ["CAP_CONSOLE_WRITE", "CAP_SHM"]
+capabilities = ["CAP_CONSOLE_WRITE", "CAP_SHM", "CAP_LOG_EMIT"]
 # This bundle's own 256x256 icon master in its Resources/ (plans/ICONS.md).
 library-icon = "settings.png"
 # No icon-bar slot of its own: Settings is part of the desktop rather than an

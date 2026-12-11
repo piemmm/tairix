@@ -30,8 +30,8 @@ indicato da `-U`, altrimenti quello di un file di credenziali `-A`,
 altrimenti il vostro. Una password è chiesta al terminale per ciascun host a turno,
 con un invito che lo nomina, senza mostrare nulla durante la digitazione,
 a meno che il file di credenziali non contenga la password di
-quell'account; una password non si dà mai sulla riga di comando, né si
-legge da altro che un terminale.
+quell'account; una password non si dà mai sulla riga di comando,
+e quella digitata si legge solo da un terminale.
 
 Ogni sessione è cifrata, con SMB 3.0 o successivo: un server che offre
 meno, o solo l'accesso ospite, non è elencato, e `smbtree` dice perché. Le

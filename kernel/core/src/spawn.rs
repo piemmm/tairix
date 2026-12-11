@@ -504,6 +504,10 @@ pub enum SpawnMode {
     /// An ordinary spawn: a child that runs with its own credential,
     /// descriptors, and manifest∩grant authority.
     General,
+    /// A spawn of the caller's own attested program (`SPAWN_SELF`), not
+    /// sandboxed: a service starting its own code in another role, possibly
+    /// as another account, and nothing else.
+    OwnProgram,
     /// A canonical parser sandbox: a child the kernel brands
     /// capability-empty, with no credential switch and no console inherit,
     /// so untrusted input is decoded outside the caller's address space.
@@ -511,29 +515,31 @@ pub enum SpawnMode {
 }
 
 impl SpawnMode {
-    /// The mode a parsed attach block asks for.
+    /// The mode a parsed attach block asks for, of the caller's own program
+    /// when `own` says the path was `SPAWN_SELF`.
     #[must_use]
-    pub const fn of_attach(is_sandbox: bool) -> Self {
-        if is_sandbox {
-            Self::ParserSandbox
-        } else {
-            Self::General
+    pub const fn of_attach(is_sandbox: bool, own: bool) -> Self {
+        match (is_sandbox, own) {
+            (true, _) => Self::ParserSandbox,
+            (false, true) => Self::OwnProgram,
+            (false, false) => Self::General,
         }
     }
 
     /// Whether `caps` may spawn in this mode.
     ///
-    /// `CAP_PROC_SPAWN` admits both modes: a principal that may start *any*
-    /// process may obviously start a restricted one, so the broad capability
-    /// subsumes the narrow `CAP_SANDBOX_SPAWN` rather than sitting beside it.
+    /// `CAP_PROC_SPAWN` admits every mode: a principal that may start *any*
+    /// process may obviously start a restricted one. `CAP_SPAWN_AS_USER`
+    /// admits only the caller's own program, so a service that runs its own
+    /// code as an account cannot start anything else.
     #[must_use]
     pub fn admits(self, caps: &dyn CapabilityQuery) -> bool {
-        match self {
-            Self::General => caps.holds(CapabilityId::PROC_SPAWN),
-            Self::ParserSandbox => {
-                caps.holds(CapabilityId::SANDBOX_SPAWN) || caps.holds(CapabilityId::PROC_SPAWN)
+        caps.holds(CapabilityId::PROC_SPAWN)
+            || match self {
+                Self::General => false,
+                Self::OwnProgram => caps.holds(CapabilityId::SPAWN_AS_USER),
+                Self::ParserSandbox => caps.holds(CapabilityId::SANDBOX_SPAWN),
             }
-        }
     }
 }
 
@@ -544,7 +550,13 @@ impl SpawnMode {
 /// Derived from [`SpawnMode::admits`], never a second copy of the rule.
 #[must_use]
 pub fn may_spawn_any_mode(caps: &dyn CapabilityQuery) -> bool {
-    SpawnMode::General.admits(caps) || SpawnMode::ParserSandbox.admits(caps)
+    [
+        SpawnMode::General,
+        SpawnMode::OwnProgram,
+        SpawnMode::ParserSandbox,
+    ]
+    .into_iter()
+    .any(|mode| mode.admits(caps))
 }
 
 /// A stable `&'static str` naming a [`SpawnError`] for the audit `cause`
@@ -1886,24 +1898,30 @@ mod tests {
     fn the_spawn_mode_rule_is_the_narrow_capability_plus_subsumption() {
         let nothing = Granted(&[]);
         let narrow = Granted(&[CapabilityId::SANDBOX_SPAWN]);
+        let own = Granted(&[CapabilityId::SPAWN_AS_USER]);
         let broad = Granted(&[CapabilityId::PROC_SPAWN]);
+        let modes = [
+            SpawnMode::General,
+            SpawnMode::OwnProgram,
+            SpawnMode::ParserSandbox,
+        ];
+        let admitted = |caps: &Granted| modes.map(|mode| mode.admits(caps));
 
-        assert!(!SpawnMode::General.admits(&nothing));
-        assert!(!SpawnMode::ParserSandbox.admits(&nothing));
+        assert_eq!(admitted(&nothing), [false, false, false]);
         assert!(!may_spawn_any_mode(&nothing));
-
-        // The narrow capability buys a parser sandbox and nothing else.
-        assert!(SpawnMode::ParserSandbox.admits(&narrow));
-        assert!(!SpawnMode::General.admits(&narrow));
+        // Each narrow capability buys its own mode and nothing else.
+        assert_eq!(admitted(&narrow), [false, false, true]);
         assert!(may_spawn_any_mode(&narrow));
-
-        // The broad one subsumes it.
-        assert!(SpawnMode::ParserSandbox.admits(&broad));
-        assert!(SpawnMode::General.admits(&broad));
+        assert_eq!(admitted(&own), [false, true, false]);
+        assert!(may_spawn_any_mode(&own));
+        // The broad one subsumes both.
+        assert_eq!(admitted(&broad), [true, true, true]);
         assert!(may_spawn_any_mode(&broad));
 
-        assert_eq!(SpawnMode::of_attach(true), SpawnMode::ParserSandbox);
-        assert_eq!(SpawnMode::of_attach(false), SpawnMode::General);
+        assert_eq!(SpawnMode::of_attach(true, false), SpawnMode::ParserSandbox);
+        assert_eq!(SpawnMode::of_attach(true, true), SpawnMode::ParserSandbox);
+        assert_eq!(SpawnMode::of_attach(false, true), SpawnMode::OwnProgram);
+        assert_eq!(SpawnMode::of_attach(false, false), SpawnMode::General);
     }
 
     #[test]

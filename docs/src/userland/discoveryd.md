@@ -11,8 +11,9 @@ starts it again against the new one. The staged design is `plans/ZEROCONF.md`. P
 `tairix_net::mdns` and `tairix_net::wsd` ([`lib/net`](../lib/net.md)); the
 containment is the supervised session of [`lib/sandbox`](../security/sandbox.md).
 
-It asks and answers questions for its clients. It publishes nothing of its own
-yet.
+It asks questions of the segment for its clients, and announces the services
+its clients serve — and this computer, under its host label — on the networks
+an administrator set to publish.
 
 ## The authority split
 
@@ -23,8 +24,8 @@ printer. The process that parses them therefore holds nothing worth taking.
 | | Front | Decoder |
 |---|---|---|
 | Is | the service as started | the same binary, respawned in the kernel's sandbox spawn mode |
-| Holds | the multicast DNS and WS-Discovery sockets, the connections metadata is fetched over, the discovery endpoint, `CAP_NET`, `CAP_SANDBOX_SPAWN`, `CAP_IPC_BIND_PRIVILEGED`, `CAP_FS_ACCESS` (the grant store, read once at start), `CAP_LOG_EMIT` | two pipe ends; an empty capability record and the sandbox syscall allow-list |
-| Parses | nothing a peer sent; only fixed fields from its decoder, each bounds-checked | every datagram and metadata response, through one engine of each protocol per interface |
+| Holds | the multicast DNS and WS-Discovery sockets, the connections metadata is fetched over, the watches on each publication's socket, the discovery endpoint, `CAP_NET`, `CAP_SANDBOX_SPAWN`, `CAP_IPC_BIND_PRIVILEGED`, `CAP_FS_ACCESS` (the grant store, read once at start), `CAP_LOG_EMIT` | two pipe ends; an empty capability record and the sandbox syscall allow-list |
+| Parses | nothing a peer sent; only fixed fields from its decoder, each bounds-checked | every datagram and metadata response, through one engine of each protocol per interface, which also holds what that interface announces |
 | Has a clock | yes | no: each frame that moves time carries the instant |
 | Has randomness | the kernel CSPRNG | none of its own: its cache key and CSPRNG key arrive in its first frame |
 
@@ -38,8 +39,9 @@ responder on it.
 A client opens a **session** on the reserved `DISCOVERY_ENDPOINT`, naming a
 delivery port its own process owns, and starts typed requests in it
 (`tairix_abi::discovery_ipc`): browse a service type, resolve an instance, look
-up a host's addresses, name a link-local address, enumerate every type, or
-browse the computers WS-Discovery names. The
+up a host's addresses, name a link-local address, enumerate every type,
+browse the computers WS-Discovery names, or publish a service it serves
+([Publication](#publication)). The
 kernel attests the port's owner
 ([`call_peer_port`](../architecture/syscalls.md)); any other port, bound or
 not, is refused alike, so no caller can aim the service's doorbell at another
@@ -72,11 +74,15 @@ touched:
 | browse, resolve | a grant for the type, or `CAP_NET_DISCOVER_ALL` |
 | computers | a grant for `_smb._tcp`, or `CAP_NET_DISCOVER_ALL`: what a computer offers is learned from its file service |
 | enumerate types | `CAP_NET_DISCOVER_ALL` |
+| publish | an application the kernel attests, a `publish` grant for the type, and the caller serving the port it names |
 
 Grants live in `/System/Security/Policy/Discovery`. The image builder writes
-them from each signed manifest's `browses` list, keyed on the bundle id and
-publisher the load gate attests, so a grant is never more than a verified
-manifest asked for. The service reads the store once at start and takes it
+them from each signed manifest's `browses` and `publishes` lists, keyed on the
+bundle id and publisher the load gate attests, so a grant is never more than a
+verified manifest asked for. A type worth impersonating — the file server,
+the login host, the printer, the web interface — is *reserved*
+(`RESERVED_SERVICE_TYPES`), and the builder grants publishing one only where
+its own administrator table names the bundle (`smbd`'s `_smb._tcp`). The service reads the store once at start and takes it
 whole or not at all: a store that does not parse grants nothing, and says why.
 A refusal names what the caller lacked and the type it asked for, never whether
 another principal holds that type.
@@ -125,6 +131,90 @@ A session ends when its owner exits: the service watches every principal it
 holds a session for through the kernel's peer-exit watch
 ([`peer_watch`](../architecture/syscalls.md)), so a client that dies takes its
 questions with it.
+
+## Publication
+
+A client publishes an instance of a service type, its label, its port and its
+`TXT`, and is told where it stands on each interface as it moves: `Live` under
+the label it holds there — the one asked for, or one a peer's conflicting
+claim moved it to — and the host label peers reach it at there, `Lapsed`
+when that interface stops carrying it, and
+`Conflicted` when peers claimed every name it was moved to. Stopping the
+request withdraws it; the socket serving its port closing ends it and is told
+as `Released`, after which the request is gone. A client whose queue has no
+room for that is told `Lost` instead, and the request stands for it to stop.
+
+The three gates are checked before anything is held:
+
+- **Attested.** The caller's `AppIdentity` comes from the kernel, never the
+  wire; a caller with none may not publish.
+- **Granted.** The grant store must hold a `publish` grant for that identity
+  and type.
+- **Owned.** The stack must find the caller's own socket on the port — a
+  listener for a TCP type, an unconnected bound socket for a UDP one — and
+  hands the service a *watch* on it, whose one release event ends the
+  publication. A socket bound to one address is reached only from a link that
+  holds it. Every publication its owner holds on one socket shares that
+  socket's one watch, which ends with the last of them. The stack answers
+  `NotFound` however the port is not served, and only that is the caller's
+  refusal; any other answer — no room for a watch, say — is the stack's, and
+  is the publication's error as it stands.
+
+Bounds, fixed: sixteen publications in all, four an account, and a burst of
+four then one a second for each account (sixteen, then four a second, for
+every account together). Sixteen is what one interface's engine always has
+room for beside the host record, every publication twice over while a
+withdrawn generation's goodbyes are still going.
+
+Ending a publication never fails: it is kept, answering nothing, until the
+decoder has been told to withdraw it from every interface it stood on, so no
+withdrawal is lost to a full pipe or a refused allocation.
+
+### What an interface announces
+
+An interface announces anything only while its posture is `publish`, this
+computer has a host label — the host name's first label — and the interface
+holds an address an announcement may carry: an IPv4 address, or an RFC 8981
+temporary IPv6 address, each usable now. A stable IPv6 address is never
+announced. There it announces a unique host record (`A`/`AAAA`, with its
+`NSEC`) and each publication reached from it, as a unique `SRV`/`TXT` naming
+the host record's claimed name. A publication is reached from an interface
+only where its owner serves the port in every family the host record there
+carries: the stack keeps each family's ports apart, so a peer sent to a
+family the owner does not serve could reach another process on the port.
+A type's `PTR` to an instance is announced
+only once the instance name is claimed, so peers are never pointed at a name
+another responder owns, and each type is listed once under
+`_services._dns-sd._udp.local` while any instance of it stands. A host record
+renamed by a conflict retargets every `SRV`; an instance renamed moves its
+`PTR`. Under `browse` or `off` this computer announces nothing.
+
+A name given up to conflicting claims is an audit event and is claimed
+afresh only under a new claim: the host name or the address set moving, or
+the posture leaving `publish` and coming back. Withdrawing anything sends
+RFC 6762 §10.1 goodbyes rather than letting records decay.
+
+### Posture
+
+Each interface's `discovery.mode` (`plans/ZEROCONF.md` §7) is `off`, `browse`
+(the default) or `publish`, set in `network.conf` and applied by the stack:
+`off` leaves the discovery groups on that interface and lets no discovery
+datagram out of it, not even a goodbye. The front treats an interface set
+`off`, or one whose posture it has not read, as down: no engine runs for it
+and nothing heard on it is relayed. It reads every interface's posture and
+addresses from the stack's interface state at start and again on each
+`Network` notice, and the host name — the system identity's, which the
+machine configuration's `os.hostname` names — on each `Configuration`
+notice. A reading of the interfaces that fails announces nothing anywhere
+until one succeeds, tried again after a second, then a wait doubling to 32
+seconds.
+
+### Stopping
+
+The service manager stops the service with a signal. The front then ends
+every publication and asks the decoder to retire: every record goes with its
+goodbyes, and the decoder says so once the goodbyes are sent. The front exits
+then, or after two seconds, whichever is sooner.
 
 ## Questions
 
@@ -220,6 +310,10 @@ exactly its bytes.
 | front → decoder | `Replay` | a question id and a token naming the requests owed it |
 | front → decoder | `Wsd` `Datagram` | the instant, the arrival interface, the sender's address, the payload unread |
 | front → decoder | `Wsd` `Fetched` / `FetchFailed` | the instant, the interface and the fetch id, and for a fetch that completed the whole response, at most 16 KiB, unread |
+| front → decoder | `Host` | the instant, an interface, a claim, and the host label and addresses to announce there, or neither to announce nothing |
+| front → decoder | `Publish` | the instant, an interface, a publication id, a claim, its port, type, instance label and `TXT` |
+| front → decoder | `Withdraw` | the instant, an interface and a publication id |
+| front → decoder | `Retire` | the instant: withdraw everything, which the decoder answers with `Retired` |
 | decoder → front | `Deadline` | the earliest instant any engine next needs time, or none |
 | decoder → front | `Answer` | one edge in one question's answers, already typed |
 | decoder → front | `Held` / `Replayed` | a replay's answers, then its end |
@@ -228,6 +322,10 @@ exactly its bytes.
 | decoder → front | `Stopped` | the acknowledgement of one stop, after which nothing about the question follows |
 | decoder → front | `Wsd` `Transmit` | a WS-Discovery datagram for an interface's groups and the instant it was charged at |
 | decoder → front | `Wsd` `Fetch` | a fetch id, the interface, the target's address and port, the path and endpoint its URL and message named, and the name its URL gives its host, if it gives one |
+| decoder → front | `Publication` | an interface, a publication id, the claim of the `Publish` it reports on, and whether it is live there under a label or was given up |
+| decoder → front | `HostConflicted` | an interface whose host record, and every publication there, was given up, and the claim of the `Host` that last claimed or moved it |
+| decoder → front | `HostNamed` | an interface, the claim of the `Host` that last claimed or moved its record, and the label the record stands under; said after every `Host` that leaves a record, and on every rename |
+| decoder → front | `Retired` | every goodbye a retirement asked for has been sent |
 
 The decoder acknowledges every link edge. The front believes an answer about a
 link, and sends a datagram built for it, only once every edge it told the
@@ -237,9 +335,25 @@ something there one `Flush`, however many of its questions held answers on
 it, and finding those requests needs no memory, so a flush is never lost to
 an allocation.
 
+Every `Host` and `Publish` carries a claim the front never reuses, and the
+decoder's reports name the claim they follow from, so a report that crossed a
+later frame — a give-up sent before a withdrawal or a new address set was
+read, a conflict on an instance since asked for again — is known for what it
+is: a stale claim is no lie and changes nothing, while one later than any
+the front made for that link, or never made, condemns the decoder. A host
+record given up takes with it every publication asked for under it or an
+earlier claim, each told `Conflicted` and asked again under the next claim;
+the record itself is claimed again only under a new one. A `HostNamed`
+label must be the one asked for or one the engine's renaming leads to, and
+every publication live there is told the label peers reach it at.
+
 A decoder that receives anything before its configuration, a second
 configuration, or a frame it cannot decode ends its session: the front never
-sends one, so guessing would only hide a bug.
+sends one, so guessing would only hide a bug. So does a host record for an
+interface it was never told of or a label that is no host label, and a
+publication announced twice, or with no host record to name that was never
+given up — one asked for on a record the decoder gave up before the front
+heard is made nowhere.
 
 ## The front's rules
 
@@ -300,15 +414,24 @@ sends one, so guessing would only hide a bug.
   asked the questions again.
 - **Without entropy, no decoder.** If the random source refuses the keys a
   decoder needs, the service logs why and exits.
+- **A publication's report is held to what was asked.** A report on a
+  publication never made, on one already given up on that interface, or of a
+  lapse — only the front decides one — condemns the decoder, as does a
+  `Retired` no retirement asked for, or a second. A host record given up on an
+  interface the decoder holds none on condemns it too.
+- **A replacement announces everything again.** A replaced decoder's
+  publications lapse, and the replacement is told each interface's host record
+  and publications afresh.
 
 ## The reactor
 
 One wait-set holds the delivery port (registered only while the front takes
 datagrams, and drained at most one mailbox's worth per wake), the port the
-fetch connections' events arrive on, the decoder's two pipe ends, the
-discovery endpoint, the thread's peer-exit feed, and room on any
-client port a doorbell is owed to, with a timeout for the one instant the front
-must next act by, a doorbell's memory retry among them. A port is watched only
+fetch connections' and watches' events arrive on, the decoder's two pipe ends,
+the discovery endpoint, the thread's peer-exit feed, the `Network` and
+`Configuration` notices, the process's signal intake, and room on any client
+port a doorbell is owed to, with a timeout for the one instant the front must
+next act by, a doorbell's memory retry and a retirement's limit among them. A port is watched only
 while a doorbell is owed there for room, and the watches change only for a port
 whose count crossed zero since the last turn. The doorbells owed at a port whose
 watch is refused wait on the memory retry instead, and the watch is tried again
@@ -329,6 +452,10 @@ decoder launch is its `6001`.
 | `25_004` | `REQUEST_DENIED` | Warn | A client request was refused for want of authority; carries what was lacking, the caller's uid, and the type asked for. |
 | `25_005` | `GRANTS_REFUSED` | Warn | The grant store could not be opened or read, or was refused whole, so no application may browse; carries the reason. |
 | `25_006` | `DOORBELLS_LOST` | Warn | Doorbells client ports refused for good were given up on, their answers left for a collect; carries the running total, recorded each time it doubles. |
+| `25_007` | `PUBLISHED` | Info | A publication was admitted — attested, granted and owned; carries the uid, the type and the port. |
+| `25_008` | `PUBLICATION_WITHDRAWN` | Info | A publication was withdrawn, its goodbyes sent; carries the uid, the type, the port, and why. |
+| `25_009` | `PUBLICATION_CONFLICTED` | Warn | A publication was given up on one interface to conflicting claims; carries the interface and the type. |
+| `25_010` | `HOST_CONFLICTED` | Warn | This computer's host record was given up on one interface, and every publication there with it; carries the interface. |
 
 ## Tests
 
@@ -355,7 +482,32 @@ oversized or reset fetch, a fetch past the engine's bound or reusing an id, the
 longest fetch a decoder may ask for, a link going down mid-fetch, an answer of
 another kind than its question asks, a computer announced, fetched and answered
 end to end, and a QNAP NAS's captured answer, from an ephemeral port and naming
-its host, fetched at its address under that name and answered.
+its host, fetched at its address under that name and answered. Publication is
+tested end to end through the real decoder — announced and told live only on a
+publishing interface, the three gates each refusing with no watch left open, a
+released socket withdrawn and its request gone, a release with no room told
+lost and the request kept, a stop and an owner's exit ending the watch, posture
+moving a publication between live and lapsed, a retirement ending once the
+goodbyes are sent — and against lying decoders: a report on a publication
+never made, a host record taken and the publication asked again only under a
+new claim, an instance given up and asked again only under a new one, an
+unasked `Retired`, a retirement's limit, a replacement announcing everything
+again, and a churning publisher held to its rate; a report on a claim since
+asked for again, and a host record given up as it was withdrawn or as its
+addresses moved, each condemning no decoder and leaving the newer claim to the
+front; a host record moved and every live publication told its name, and a
+name beyond any rename condemned; a publication announced only where its owner
+serves every family the host record carries; a failed interface reading
+withdrawing everything until a retry succeeds; an interface set `off`, or never
+read, running no engine; a given-up record claimed again when the posture
+returns to `publish`; a watch the stack had no room for refusing the
+publication with the stack's own error; and two publications sharing one
+socket's watch. What one interface announces is tested against the real
+engine: the `PTR` only after the claim, a type listed once, renames
+retargeting `SRV` and moving `PTR`, conflicts giving up an instance or the host
+record and everything with it, each report naming its claim, every `Host`
+answered with the name its record stands under, a publication on a record
+given up made nowhere, and every refusal.
 
 `fuzz_discoveryd` is enrolled in `cargo xtask fuzz`: both codecs canonical under
 random frames and single-bit mutations, the decoder total over hostile and
@@ -368,9 +520,13 @@ several accounts and processes against a real decoder — foreign doorbell
 ports, doorbells refused for room, the budget, memory or good, or vanishing,
 segment answers, computers announcing
 themselves and their metadata fetched, link edges, and the decoder killed and
-replaced mid-sweep — checking the front's tables after every step, that a
-computer is named, and that nothing any client asked for is left once every
-client has gone.
+replaced mid-sweep, publications made, stopped and released, interfaces'
+postures and addresses and the host name moving — checking the front's tables
+after every step, that a computer is named and a service told live, that the
+front asks a decoder to announce an instance only under a host record it
+holds on that interface and to withdraw only what it asked it to announce
+there, and that nothing any client asked for, and no watch, is left once every
+client has gone, after which a retirement ends.
 
 The live vertical `tairix-test-discovery-qemu-aarch64` boots the production
 aarch64 image with a host-side multicast DNS responder on the wire and runs

@@ -642,9 +642,8 @@ fn the_cursor_reaches_every_row_of_the_strip() {
         let Some(expected) = shell.rows()[index].destination() else {
             continue;
         };
-        let Some(at) = row_point(&shell, index, WIDE, &theme) else {
-            continue;
-        };
+        shell.reveal_for_test(index, WIDE, Scale::ONE, &theme);
+        let at = row_point(&shell, index, WIDE, &theme).expect("a revealed row is seated");
         click(&mut shell, at, WIDE, &theme);
         assert_eq!(shell.location(), expected, "row {index}");
     }
@@ -659,9 +658,12 @@ fn category_row(shell: &Shell, category: Category) -> usize {
         .unwrap_or_else(|| panic!("the strip lists {category:?}"))
 }
 
-/// Press `category`'s own strip row.
+/// Press `category`'s own strip row, scrolled into view first as a reader
+/// would scroll a long strip to reach it.
 fn press_category(shell: &mut Shell, category: Category, viewport: Rect, theme: &Theme) {
-    let at = row_point(shell, category_row(shell, category), viewport, theme)
+    let row = category_row(shell, category);
+    shell.reveal_for_test(row, viewport, Scale::ONE, theme);
+    let at = row_point(shell, row, viewport, theme)
         .unwrap_or_else(|| panic!("the strip seats {category:?}"));
     click(shell, at, viewport, theme);
 }
@@ -3006,7 +3008,9 @@ fn a_composed_panes_settings_are_the_labels_its_rows_actually_draw() {
         (Pane::LockScreen, Composition::LockScreen),
         (Pane::Language, Composition::Language),
         (Pane::Files, Composition::Files),
-        (Pane::Sharing, Composition::Sharing),
+        (Pane::Sharing, Composition::SharingServices),
+        (Pane::FileSharing, Composition::FileSharing),
+        (Pane::NetworkShares, Composition::NetworkShares),
     ] {
         let row = pane.locate().expect("a located pane").1;
         assert_eq!(row.settings, composition.labels().as_slice(), "{pane:?}");
@@ -3270,12 +3274,13 @@ fn the_storage_pane_asks_for_the_mount_table_only_when_it_is_on_show() {
 fn the_storage_pane_opens_on_what_has_arrived_and_grows_when_the_rest_does() {
     let theme = theme();
     let mut shell = shell_at(STORAGE);
-    // Nothing has been answered yet, so there is nothing to draw — and that
-    // is a pane with no cards, never a fabricated one.
+    // Nothing has been answered yet: the pane says it is looking, and draws
+    // no card it could only have fabricated.
     let empty = shell
         .readings_for_test()
         .expect("the storage pane draws its volumes");
     assert!(empty.is_empty());
+    assert!(empty.status_rows().is_some(), "a blank pane says nothing");
     let bare = shell.pane_height(600, Scale::ONE, &theme);
 
     walked(
@@ -3289,12 +3294,48 @@ fn the_storage_pane_opens_on_what_has_arrived_and_grows_when_the_rest_does() {
         .readings_for_test()
         .expect("the storage pane draws its volumes");
     assert_eq!(readings.len(), 2);
+    assert_eq!(readings.status_rows(), None, "the list is simply shown");
     assert_eq!(readings.caption(0), Some("arx0p2"));
     assert_eq!(readings.caption(1), Some("arx0p3"));
     assert!(
         shell.pane_height(600, Scale::ONE, &theme) > bare,
         "the answered volumes did not grow the column"
     );
+}
+
+#[test]
+fn a_walk_refused_partway_keeps_the_volumes_as_last_read_and_says_so() {
+    let theme = theme();
+    let mut shell = shell_at(STORAGE);
+    let listed = alloc::vec![
+        volume(b"arx0p2", b"/System", 1024, 768),
+        volume(b"arx0p3", b"/Users", 4096, 1024),
+    ];
+    walked(&mut shell, listed.clone());
+    let seat = (WIDE, Scale::ONE, &theme);
+
+    // What a failed walk got before it failed is not the table.
+    let part = alloc::vec![listed[0].clone()];
+    assert!(
+        shell.adopt_volumes(part.clone(), false, seat, &mut damage()),
+        "a statement coming lays the pane out again"
+    );
+    let readings = shell.readings_for_test().expect("the storage pane");
+    assert_eq!(readings.len(), 2, "the last whole list stands");
+    assert!(readings.status_rows().is_some(), "and says it is the last");
+    assert!(
+        !shell.adopt_volumes(part, false, seat, &mut damage()),
+        "a second refusal changes nothing drawn"
+    );
+
+    assert!(shell.adopt_volumes(listed, true, seat, &mut damage()));
+    let readings = shell.readings_for_test().expect("the storage pane");
+    assert_eq!(
+        readings.status_rows(),
+        None,
+        "a whole walk ends the statement"
+    );
+    assert_eq!(readings.len(), 2);
 }
 
 #[test]

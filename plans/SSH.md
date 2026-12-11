@@ -353,8 +353,8 @@ write path refuses the edit outright. The OpenSSH keyword → TAIRiX key mapping
 is a table in `Help/` and `docs/src/userland/ssh.md` — documentation, never a
 second parser.
 
-**Accounts.** `lib/users/src/provision.rs` gains `sshd` (uid 19, the next free
-after `timed` at 18) and `grants.rs` gains its ceiling: the capabilities of
+**Accounts.** `lib/users/src/provision.rs` gains `sshd` (uid 27, the next free
+after `smbd` at 26) and `grants.rs` gains its ceiling: the capabilities of
 §1.5. That uid is also the subject of the §1.4 ACL grants, so it is one
 definition shared by the account, the ceiling, and the home-provisioning
 policy. The worker needs no account: a sandbox has no credential of

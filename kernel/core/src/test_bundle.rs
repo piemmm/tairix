@@ -630,6 +630,7 @@ impl FilesystemService for MemFs {
         _at: At<'_>,
         _flags: UnlinkFlags,
         _expect: Option<&NodeExpect>,
+        _gate: crate::fs::NameGate<'_>,
     ) -> Result<(), Errno> {
         Err(Errno::NotImplemented)
     }
@@ -642,6 +643,7 @@ impl FilesystemService for MemFs {
         _dst: At<'_>,
         _flags: tairix_abi::RenameFlags,
         _expect: Option<&NodeExpect>,
+        _gate: crate::fs::NameGate<'_>,
     ) -> Result<(), Errno> {
         Err(Errno::NotImplemented)
     }
@@ -727,6 +729,7 @@ pub(crate) fn composed_bundle_published_by(
         capabilities: caps,
         associations: Vec::new(),
         browses: Vec::new(),
+        publishes: Vec::new(),
         library: None,
         library_icon: None,
         purpose: None,
@@ -800,6 +803,7 @@ pub(crate) fn composed_saver(
         capabilities: Vec::new(),
         associations: Vec::new(),
         browses: Vec::new(),
+        publishes: Vec::new(),
         library: None,
         library_icon: None,
         purpose: None,

@@ -136,17 +136,18 @@ is mounted, so its first reading normally finds the root not served. Until a
 reading lands the defaults apply — network time on, whatever the document says
 — whatever kept it from landing: a root not served yet, a layer that could not
 be read, or a document refused. A configuration nobody could read is never
-taken for network time switched off. The service reads the document itself,
-under its own filesystem authority (`SystemConfigFile::read_effective`, mapped
-by `tairix_procinfo::config_reading_of`), each time the settings service
-publishes its `Configuration` notice, which it does whenever what the store
-holds moves — the root coming to be served, however long the unlock takes, is
-one such move; a reading that failed for a passing reason is asked again, the
-wait widening to about a minute, until one lands. The wake that first finds the root served, on that notice or
-the mount table's, reads the record (below), which lives in the same tree, and
-the configuration beside it. Reading the document itself keeps any relay out
-of the trust path between the operator's `time.servers` — the defence against
-a hostile network's advice — and the clock.
+taken for network time switched off. The service reads the document from the
+kernel itself (`system_config_read`, through
+`tairix_procinfo::config_reading`) each time the settings service publishes
+its `Configuration` notice, which it does whenever what the store holds moves —
+the root coming to be served, however long the unlock takes, is one such move;
+a reading that failed for a passing reason is asked again, the wait widening to
+about a minute, until one lands. The wake that first finds the root served, on
+that notice or the mount table's, reads the record (below), which lives in the
+same tree, and the configuration beside it. Reading the document from the
+kernel keeps any relay out of the trust path between the operator's
+`time.servers` — the defence against a hostile network's advice — and the
+clock.
 
 The servers the network offers are followed on the network stack's `Network`
 notice, which moves whenever an interface's addresses, or the servers its
@@ -195,9 +196,13 @@ file can recompute it, and only the per-inode policy on the document keeps a
 forged instant out.
 
 The record lives on the root, which is usually mounted after the service has
-started and decided, so it is read again when the root is first reached
-(`Timed::store_reachable`). What this boot synchronised is kept beside it and
-written out, since a write before the root was there failed. If the record then
+started and decided, so it is read when the root is first reached
+(`Timed::store_reachable`). Nothing is written over it until it has been read:
+what this boot synchronised meanwhile is held, then merged into the record read
+and written out. A read that failed for a passing reason — no memory, a device
+fault — is taken again on a widening schedule rather than taken for no record,
+so a record that is there is never written over unread; one that can never be
+read as it stands reads as none. If the record then
 gives a reason to distrust a clock the service believed — the chip lost its time
 to a plausible date, or the machine was off for longer than five days — a first
 query not yet sent is brought forward (`TimeSync::reconsider`), recorded as

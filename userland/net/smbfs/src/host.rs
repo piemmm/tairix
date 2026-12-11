@@ -186,6 +186,10 @@ pub trait Host {
 }
 
 /// What asking for the machine's configuration came to.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "made once a configuration move and consumed at once; a box would add an allocation that can fail to a path needing none"
+)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FloorAsk {
     /// It is being read: answered to the front's `floor_read`.

@@ -253,23 +253,17 @@ fn bind(wakes: &[DeviceWake]) -> Result<u64, i32> {
     Ok(wait_set)
 }
 
-/// The output as last announced on [`NoticeTopic::DisplayOutput`], and the
-/// count of moves announced with it.
+/// The output as last announced on [`NoticeTopic::DisplayOutput`].
 struct Announced {
     notice: ChangeNotice,
-    changes: u64,
     output: Option<OutputMode>,
 }
 
 impl Announced {
     /// Take the topic up for `output`, announcing it at once.
     fn resume(output: Option<OutputMode>) -> Self {
-        let (notice, changes) = ChangeNotice::resume(NoticeTopic::DisplayOutput);
-        let mut announced = Self {
-            notice,
-            changes,
-            output,
-        };
+        let (notice, _) = ChangeNotice::resume(NoticeTopic::DisplayOutput);
+        let mut announced = Self { notice, output };
         announced.announce();
         announced
     }
@@ -281,7 +275,6 @@ impl Announced {
             return;
         }
         self.output = output;
-        self.changes = self.changes.wrapping_add(1);
         let (width, height) = output.map_or((0, 0), |output| {
             (output.mode.width_px, output.mode.height_px)
         });
@@ -311,7 +304,7 @@ impl Announced {
     }
 
     fn announce(&mut self) {
-        if self.notice.announce(self.changes).is_err() {
+        if self.notice.announce_next().is_err() {
             record(
                 Level::Warn,
                 OUTPUT_UNANNOUNCED,

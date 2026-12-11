@@ -11,8 +11,9 @@ use tairix_util::getopt::{Arg, Opt, Order, Refusal, Scan, Takes};
 pub enum UsageError {
     /// An option `getopt` refuses, worded as it words it.
     Option(Refusal),
-    /// A non-decimal id, a contradictory lock request, an operand count
-    /// other than one, or a line that asks for no change.
+    /// A non-decimal id, a contradictory lock request, an SMB sign-in value
+    /// other than `on` or `off`, an operand count other than one, or a line
+    /// that asks for no change.
     Usage,
 }
 
@@ -55,6 +56,8 @@ pub struct Changes {
     pub grants: Option<String>,
     /// `-L` / `-U`: the lock state.
     pub lock: Option<Lock>,
+    /// `--smb-sign-in on|off`: whether the account may sign in over SMB.
+    pub smb_sign_in: Option<bool>,
 }
 
 impl Changes {
@@ -72,7 +75,10 @@ impl Changes {
     /// Whether the line asked for nothing at all.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        !self.touches_identity() && self.grants.is_none() && self.lock.is_none()
+        !self.touches_identity()
+            && self.grants.is_none()
+            && self.lock.is_none()
+            && self.smb_sign_in.is_none()
     }
 }
 
@@ -101,12 +107,14 @@ enum Flag {
     Grants,
     Lock,
     Unlock,
+    SmbSignIn,
     Help,
 }
 
 /// `usermod`'s options and the reserved help switches. `--grants`, the
-/// capability ceiling, is a TAIRiX concept with no shadow-utils counterpart,
-/// so it is long-only and cannot collide with a shadow-utils switch.
+/// capability ceiling, and `--smb-sign-in` are TAIRiX concepts with no
+/// shadow-utils counterpart, so they are long-only and cannot collide with a
+/// shadow-utils switch.
 const OPTIONS: &[Opt<Flag>] = &[
     Opt::valued('c', &["comment"], Flag::Comment),
     Opt::valued('d', &["home"], Flag::Home),
@@ -116,6 +124,7 @@ const OPTIONS: &[Opt<Flag>] = &[
     Opt::long(&["grants"], Takes::Value, Flag::Grants),
     Opt::flag('L', &["lock"], Flag::Lock),
     Opt::flag('U', &["unlock"], Flag::Unlock),
+    Opt::long(&["smb-sign-in"], Takes::Value, Flag::SmbSignIn),
     Opt::flag('h', &["help"], Flag::Help),
     Opt::letter('?', Takes::Nothing, Flag::Help),
 ];
@@ -124,7 +133,8 @@ const OPTIONS: &[Opt<Flag>] = &[
 ///
 /// The grammar is
 /// `usermod [-c COMMENT] [-d HOME] [-s SHELL] [-g GID] [-G LIST] [-L | -U]
-/// [--grants LIST] [--] NAME`, read as GNU's `getopt_long` reads it
+/// [--grants LIST] [--smb-sign-in on|off] [--] NAME`, read as GNU's
+/// `getopt_long` reads it
 /// ([`Scan`]): options anywhere among the operands, clustered, a value
 /// attached (`-g0`, `--gid=0`) or following, a long one by any unambiguous
 /// prefix, `--` ending them. The help switches (`-h`, `-?`, `--help`) answer
@@ -140,8 +150,9 @@ const OPTIONS: &[Opt<Flag>] = &[
 /// # Errors
 ///
 /// [`UsageError::Option`] for an option `getopt` refuses, and
-/// [`UsageError::Usage`] for a non-decimal id, both lock switches, an
-/// operand count other than one, or an empty change set.
+/// [`UsageError::Usage`] for a non-decimal id, both lock switches, an SMB
+/// sign-in value other than `on` or `off`, an operand count other than one,
+/// or an empty change set.
 pub fn parse(args: &[&str]) -> Result<Command, UsageError> {
     let mut changes = Changes::default();
     let mut operands: Vec<&str> = Vec::new();
@@ -159,6 +170,9 @@ pub fn parse(args: &[&str]) -> Result<Command, UsageError> {
             Arg::Opt(Flag::Grants, value) => changes.grants = value.map(String::from),
             Arg::Opt(Flag::Lock, _) => set_lock(&mut changes, Lock::Locked)?,
             Arg::Opt(Flag::Unlock, _) => set_lock(&mut changes, Lock::Unlocked)?,
+            Arg::Opt(Flag::SmbSignIn, value) => {
+                changes.smb_sign_in = value.map(switch).transpose()?;
+            }
         }
     }
     let [name] = operands.as_slice() else {
@@ -181,6 +195,15 @@ fn set_lock(changes: &mut Changes, lock: Lock) -> Result<(), UsageError> {
             changes.lock = Some(lock);
             Ok(())
         }
+    }
+}
+
+/// An `on` or `off` option value.
+fn switch(value: &str) -> Result<bool, UsageError> {
+    match value {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(UsageError::Usage),
     }
 }
 

@@ -101,8 +101,9 @@ policy is set on the Settings application's Raspberry Pi pane.
 
 - Holds `CAP_SYSINFO_HW` (the tree and the sensors), `CAP_GPIO` (the fan's
   line), `CAP_IPC_BIND_PRIVILEGED` (its reserved endpoint) and
-  `CAP_LOG_EMIT`; no filesystem access, since `system.conf` is read through
-  the ungated `SYSTEM_CONFIG` query.
+  `CAP_LOG_EMIT`; no filesystem access, since `system.conf` is read from the
+  kernel (the ungated `system_config_read`), on a worker so the fan's sample
+  never waits on storage.
 - Parks on its wait set: its endpoint, the settings service's
   `Configuration` notice, the hardware tree's generation, and a one-shot deadline armed only while the fan is automatic
   or the header owes it an answer. `on` and `off` sample nothing. A call to

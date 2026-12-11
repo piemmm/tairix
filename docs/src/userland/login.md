@@ -418,8 +418,8 @@ The operations that touch the outside world are injected, mirroring
   exit code; `handle_elevate_request` drives it from the elevation broker
   (`plans/CAPABILITY_USE.md` CU5). Its siblings are `launch_as`, which starts
   the program and answers its pid without waiting, `capture_as`, which
-  runs it with its standard output bound to a pipe the launcher owns and
-  answers what it printed, and `launch_wired_as`, which starts it over two
+  runs it with its standard output and standard error bound to one pipe the
+  launcher owns and answers what it wrote, and `launch_wired_as`, which starts it over two
   pipes whose other ends it hands the requester and answers what the
   requester takes them up by.
 
@@ -442,6 +442,18 @@ including the user's **shell of choice**, which the `SessionLauncher`
 launches as the text session. The graphical round verifies through the
 same seam, so a login screen's `Authenticate` and the text prompt cannot
 adjudicate differently.
+
+A round wires `auth::LiveAuthenticator` around it: each attempt — a
+sign-in, the lock screen's, every elevation's — is verified against the
+database as it stands then, and each password that verifies is offered to the
+kernel as its NT hash through the `HashOffer` seam (`ntlm_capture` in the
+`Run` binary), with the digest of the record it matched. The kernel keeps it
+only for an active account whose SMB sign-in waits for one and whose record is
+still that one (`plans/SHARING.md` §2.3); a refused offer is logged
+(`NT_HASH_OFFER_REFUSED`). The elevation broker's `VerifyAccount` request
+re-authenticates a named account and runs nothing, metered and charged as a
+`Run` naming the account is: how Settings captures an account's hash at once
+when an administrator turns its SMB sign-in on.
 
 ## The `Run` binary (`/System/Services/login.app/Run`)
 
@@ -691,6 +703,9 @@ the font service's, are retired.
 | 10037 | `WIRED_GRANTED`         | Info  | a `LaunchWired` request re-authenticated and the recorder was started as the account, its pipes handed to the requester |
 | 10038 | `WIRED_REFUSED`         | Warn  | a `LaunchWired` request was refused: another program, a failed re-authentication or authority check (cause audited, never disclosed), or a hand-over that failed |
 | 10039 | `WIRED_ENDED`           | Info/Warn | a program started for a `LaunchWired` request ended, however it ended (`Warn` when not cleanly); a reserved load-failure status is named in words |
+| 10040 | `ACCOUNT_VERIFIED`      | Info  | a `VerifyAccount` request re-authenticated the account it named; nothing ran |
+| 10041 | `ACCOUNT_VERIFY_REFUSED` | Warn | a `VerifyAccount` request was refused, or its account was cooling down (cause audited, never disclosed) |
+| 10042 | `NT_HASH_OFFER_REFUSED` | Warn  | the kernel refused a verified password's NT hash; the account's SMB sign-in stays waiting |
 
 A refusal record names the account offered and the attested uid, never the
 offered secret, and never *which* credential fault it was: refusals stay

@@ -91,7 +91,12 @@ impl Presented {
     /// `rwxrwx---`, files `rw-rw----`.
     #[must_use]
     pub const fn shared(gid: GroupId) -> Self {
-        Self::explicit(0, gid, SHARED_DIR_MODE, SHARED_FILE_MODE)
+        Self::explicit(
+            tairix_abi::system_account::SYSTEM_UID,
+            gid,
+            SHARED_DIR_MODE,
+            SHARED_FILE_MODE,
+        )
     }
 
     /// `uid` and `gid`, with `dir_mode` and `file_mode`, which a caller holds

@@ -1,0 +1,28 @@
+[package]
+name = "tairix-shareconfig"
+description = "TAIRiX shares document engine: the one definition of `/System/Settings/Sharing/shares.conf` — which folders this computer shares over SMB, under what names, and how far each account, group and everyone else reaches each — its bounded fail-closed parser, canonical render and access rule, shared by its writer (the settings service, through `configure`) and its readers (`smbd`, Settings) (`lib/`)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The document's paths and its bound, and the settings protocol's limits each
+# share key must fit.
+tairix-abi = { path = "../abi", version = "=0.0.0" }
+# The one `key value` line grammar every configuration store shares.
+tairix-util = { path = "../util", version = "=0.0.0" }
+# The canonical decimal a uid or gid key is spelled in.
+tairix-digits = { path = "../digits", version = "=0.0.0" }
+# Share names compared as an SMB server compares them: Unicode's simple
+# uppercase mapping over UTF-16 units.
+tairix-unicode = { path = "../unicode", version = "=0.0.0" }
+
+[dev-dependencies]
+# The fuzz harness's per-run seed and budget.
+tairix-fuzzseed = { path = "../../tests/fuzzseed", version = "=0.0.0" }

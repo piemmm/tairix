@@ -166,6 +166,8 @@ const NUM_MEM_PIN: u64 = SyscallNumber::MEM_PIN.as_u16() as u64;
 const NUM_SIGNAL_INTAKE: u64 = SyscallNumber::SIGNAL_INTAKE.as_u16() as u64;
 /// `cap_query` syscall number (as above).
 const NUM_CAP_QUERY: u64 = SyscallNumber::CAP_QUERY.as_u16() as u64;
+/// `cap_delegate` syscall number (as above).
+const NUM_CAP_DELEGATE: u64 = SyscallNumber::CAP_DELEGATE.as_u16() as u64;
 /// `sched_set_realtime` syscall number (as above).
 const NUM_SCHED_SET_REALTIME: u64 = SyscallNumber::SCHED_SET_REALTIME.as_u16() as u64;
 
@@ -240,6 +242,7 @@ const NUM_DMA_CONTEXT_SELECT: u64 = SyscallNumber::DMA_CONTEXT_SELECT.as_u16() a
 const NUM_DMA_CONTEXT_END: u64 = SyscallNumber::DMA_CONTEXT_END.as_u16() as u64;
 /// `device_reset` syscall number (as above).
 const NUM_DEVICE_RESET: u64 = SyscallNumber::DEVICE_RESET.as_u16() as u64;
+const NUM_SYSTEM_CONFIG_READ: u64 = SyscallNumber::SYSTEM_CONFIG_READ.as_u16() as u64;
 
 /// `shm_create_dma` syscall number (as above).
 const NUM_SHM_CREATE_DMA: u64 = SyscallNumber::SHM_CREATE_DMA.as_u16() as u64;
@@ -290,6 +293,12 @@ const NUM_USERS_DB_WAIT: u64 = SyscallNumber::USERS_DB_WAIT.as_u16() as u64;
 
 /// `users_admin` syscall number (as above).
 const NUM_USERS_ADMIN: u64 = SyscallNumber::USERS_ADMIN.as_u16() as u64;
+
+/// `ntlm_capture` syscall number (as above).
+const NUM_NTLM_CAPTURE: u64 = SyscallNumber::NTLM_CAPTURE.as_u16() as u64;
+
+/// `ntlm_verify` syscall number (as above).
+const NUM_NTLM_VERIFY: u64 = SyscallNumber::NTLM_VERIFY.as_u16() as u64;
 
 /// `console_count` syscall number (as above).
 const NUM_CONSOLE_COUNT: u64 = SyscallNumber::CONSOLE_COUNT.as_u16() as u64;
@@ -458,6 +467,15 @@ const NUM_FS_LOCK: u64 = SyscallNumber::FS_LOCK.as_u16() as u64;
 
 /// `fs_lock_query` syscall number (as above).
 const NUM_FS_LOCK_QUERY: u64 = SyscallNumber::FS_LOCK_QUERY.as_u16() as u64;
+
+/// `fs_lease` syscall number (as above).
+const NUM_FS_LEASE: u64 = SyscallNumber::FS_LEASE.as_u16() as u64;
+
+/// `fs_lease_query` syscall number (as above).
+const NUM_FS_LEASE_QUERY: u64 = SyscallNumber::FS_LEASE_QUERY.as_u16() as u64;
+
+/// `fs_lease_breaks` syscall number (as above).
+const NUM_FS_LEASE_BREAKS: u64 = SyscallNumber::FS_LEASE_BREAKS.as_u16() as u64;
 
 /// `fs_read` syscall number (as above).
 const NUM_FS_READ: u64 = SyscallNumber::FS_READ.as_u16() as u64;
@@ -2232,6 +2250,30 @@ pub fn cap_query(cap: CapabilityId) -> bool {
     ret == 1
 }
 
+/// Narrow the calling process's own effective capability set to `keep`
+/// (`SyscallNumber::CAP_DELEGATE` on itself). A capability outside `keep` is
+/// gone for the rest of the process's life: the kernel never widens a set.
+///
+/// # Errors
+///
+/// The kernel's refusal: [`Errno::BadAddress`] or a malformed set, which a
+/// correct caller never produces.
+pub fn cap_narrow(keep: &tairix_caps::CapabilitySet) -> Result<(), Errno> {
+    let own = self_origin().map_err(Errno::from_syscall)?.pid();
+    let set = keep.to_le_bytes();
+    // SAFETY: `raw_syscall` is always safe to invoke. The one pointer is to
+    // this frame's `set` array, live across the call and exactly the
+    // `CapabilitySet::WIRE_LEN` bytes the kernel copies in.
+    #[allow(clippy::cast_possible_wrap)]
+    // The kernel guarantees the status encoding (0, else -errno).
+    let ret =
+        unsafe { raw_syscall(NUM_CAP_DELEGATE, [own, set.as_ptr() as u64, 0, 0, 0, 0]) } as i64;
+    if ret < 0 {
+        return Err(Errno::from_syscall(ret));
+    }
+    Ok(())
+}
+
 /// Set the calling task's scheduling class — enter (`realtime` true) or
 /// leave (false) the strict-priority real-time band
 /// (`SyscallNumber::SCHED_SET_REALTIME`, `plans/USB.md`).
@@ -2331,33 +2373,50 @@ pub fn volume_attach(request: &[u8]) -> i64 {
     ret as i64
 }
 
-/// Detach a runtime-attached volume: flush it, retract its mount, and
-/// unpublish its root (`SyscallNumber::VOLUME_DETACH`, `plans/DEVICES.md`
-/// D3b).
+/// What a [`volume_detach`] did with the volume.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Detached {
+    /// Taken down.
+    Gone,
+    /// Left as it is, an idle detach finding it still in use.
+    LeftInUse,
+}
+
+/// Detach a runtime-attached volume as `request` asks: flush it, retract its
+/// mount, and unpublish its root (`SyscallNumber::VOLUME_DETACH`,
+/// `plans/DEVICES.md` D3b).
 ///
-/// `request` is an encoded [`tairix_abi::volume::VolumeDetachRequest`]
-/// (the volume's stable 16-byte identity plus the
-/// [`DetachMode`](tairix_abi::volume::DetachMode) byte). The user who
-/// attached a disk image or a network share may detach it; any other volume
-/// needs `CAP_FS_MOUNT`, and only a runtime-attached volume can be detached.
-/// A plain detach fails closed, each refusal the errno
+/// The user who attached a disk image or a network share may detach it; any
+/// other volume needs `CAP_FS_MOUNT`, and only a runtime-attached volume can
+/// be detached. A plain detach fails closed rather than discarding
+/// uncommitted data; a force detach retracts the volume anyway, deliberately
+/// discarding the retained set with its own audit event; a lost detach forces
+/// only a volume recorded lost, and an idle one leaves a volume still in use
+/// as it is.
+///
+/// # Errors
+///
+/// Each refusal
 /// [`VolumeDetachRequest`](tairix_abi::volume::VolumeDetachRequest) lists,
-/// rather than discarding uncommitted data; a force detach retracts the
-/// volume anyway, deliberately discarding the retained set with its own
-/// audit event; a lost detach forces only a volume recorded lost, and an
-/// idle one leaves a volume still in use as it is. Returns `0` for a volume
-/// taken down, [`VOLUME_LEFT_IN_USE`](tairix_abi::volume::VOLUME_LEFT_IN_USE)
-/// for one an idle detach left, or `-errno`.
-#[must_use]
-#[allow(clippy::cast_possible_wrap)] // The kernel guarantees the i64 result encoding (0 or VOLUME_LEFT_IN_USE, else -errno).
-pub fn volume_detach(request: &[u8]) -> i64 {
-    let ptr = request.as_ptr() as usize as u64;
+/// and [`Errno::OutOfRange`] for the all-zero identity no volume has.
+pub fn volume_detach(request: &tairix_abi::volume::VolumeDetachRequest) -> Result<Detached, Errno> {
+    let mut frame = [0u8; tairix_abi::volume::VOLUME_DETACH_LEN];
+    let len = request.encode(&mut frame)?;
     // SAFETY: `raw_syscall` is always safe to invoke; the kernel validates
     // the `(ptr, len)` pair against the caller's address space before
-    // reading it. `request` is a live shared `&[u8]` for the duration of
-    // the call.
-    let ret = unsafe { raw_syscall(NUM_VOLUME_DETACH, [ptr, request.len() as u64, 0, 0, 0, 0]) };
-    ret as i64
+    // reading it. `frame` is a live local for the duration of the call.
+    let ret = unsafe {
+        raw_syscall(
+            NUM_VOLUME_DETACH,
+            [frame.as_ptr() as u64, len as u64, 0, 0, 0, 0],
+        )
+    };
+    match ret {
+        0 => Ok(Detached::Gone),
+        tairix_abi::volume::VOLUME_LEFT_IN_USE => Ok(Detached::LeftInUse),
+        #[allow(clippy::cast_possible_wrap)] // The kernel's `-errno` encoding fits an i64.
+        err => Err(Errno::from_syscall(err as i64)),
+    }
 }
 
 /// Title a published volume: write the label its filesystem records
@@ -3823,6 +3882,74 @@ pub fn users_admin(req: &[u8], out: &mut [u8]) -> Result<usize, i64> {
     // Defence in depth: clamp the kernel's count to the buffer so a buggy
     // count can never drive an out-of-bounds slice in the caller, exactly
     // as `users_db_read` clamps.
+    #[allow(clippy::cast_possible_truncation)]
+    #[allow(clippy::cast_sign_loss)]
+    Ok((ret as usize).min(out.len()))
+}
+
+/// Offer the kernel `hash`, the NT hash of the password just verified for
+/// `uid` against the password record whose digest is `digest`
+/// (`SyscallNumber::NTLM_CAPTURE`, `plans/SHARING.md` §2.3). Answers whether
+/// it was kept: only for an active account whose SMB sign-in waits and whose
+/// record is still that one. Gated kernel-side on
+/// [`tairix_abi::CapabilityId::USERS_READ`].
+///
+/// # Errors
+///
+/// The raw negative kernel result (`-errno`): the caller lacks the
+/// capability, an operand is unreadable, or the store could not be written.
+pub fn ntlm_capture(
+    uid: u32,
+    digest: &[u8; tairix_abi::ntlm::PASSWORD_DIGEST_LEN],
+    hash: &[u8; tairix_abi::ntlm::NT_HASH_LEN],
+) -> Result<bool, i64> {
+    let digest = digest.as_ptr() as usize as u64;
+    let hash = hash.as_ptr() as usize as u64;
+    // SAFETY: `raw_syscall` is always safe to invoke; the kernel validates
+    // both fixed-length operands against the caller's address space, and
+    // both are live shared borrows for the duration of the call.
+    #[allow(clippy::cast_possible_wrap)]
+    // The kernel guarantees the i64 count-result encoding (count ≥ 0, else -errno).
+    let ret =
+        unsafe { raw_syscall(NUM_NTLM_CAPTURE, [u64::from(uid), digest, hash, 0, 0, 0]) } as i64;
+    if ret < 0 {
+        return Err(ret);
+    }
+    Ok(ret != 0)
+}
+
+/// Verify the encoded [`tairix_abi::ntlm::NtlmVerifyRequest`] `request`,
+/// writing the encoded [`tairix_abi::ntlm::NtlmVerified`] into `out` and
+/// answering its length (`SyscallNumber::NTLM_VERIFY`, `plans/SHARING.md`
+/// §2.4). Gated kernel-side on [`tairix_abi::CapabilityId::SMB_SERVE`]; the
+/// answer carries the session key, which the caller erases once used.
+///
+/// # Errors
+///
+/// The raw negative kernel result (`-errno`): `Busy` while the account cools
+/// down after wrong proofs, `PermissionDenied` for every other refusal, or a
+/// malformed request or short `out`.
+pub fn ntlm_verify(request: &[u8], out: &mut [u8]) -> Result<usize, i64> {
+    let request_ptr = request.as_ptr() as usize as u64;
+    let request_len = request.len() as u64;
+    let out_ptr = out.as_mut_ptr() as usize as u64;
+    let out_len = out.len() as u64;
+    // SAFETY: `raw_syscall` is always safe to invoke; the kernel validates
+    // both `(ptr, len)` pairs against the caller's address space before
+    // touching them. `request` is a live shared borrow and `out` a live
+    // exclusive borrow for the duration of the call.
+    #[allow(clippy::cast_possible_wrap)]
+    // The kernel guarantees the i64 count-result encoding (count ≥ 0, else -errno).
+    let ret = unsafe {
+        raw_syscall(
+            NUM_NTLM_VERIFY,
+            [request_ptr, request_len, out_ptr, out_len, 0, 0],
+        )
+    } as i64;
+    if ret < 0 {
+        return Err(ret);
+    }
+    // Defence in depth: clamp the kernel's count to the buffer.
     #[allow(clippy::cast_possible_truncation)]
     #[allow(clippy::cast_sign_loss)]
     Ok((ret as usize).min(out.len()))
@@ -5949,6 +6076,18 @@ impl WaitSet {
         }
     }
 
+    /// Remove the member observing `id` of `kind`.
+    ///
+    /// # Errors
+    ///
+    /// The kernel's refusal: [`Errno::NotFound`] for no such member.
+    pub fn remove(&self, kind: WaitSourceKind, id: u64) -> Result<(), Errno> {
+        match waitset_ctl(self.0, WaitSetOp::Del, kind, id, 0) {
+            0 => Ok(()),
+            refused => Err(Errno::from_syscall(refused)),
+        }
+    }
+
     /// Park until a member is ready or the monotonic clock reaches
     /// `deadline_ns` ([`u64::MAX`] for never), answering the ready member's
     /// token, or [`None`] once the deadline is due.
@@ -6482,6 +6621,48 @@ pub fn fs_volume_stats(fd: u32) -> Result<tairix_abi::driver::filesystem::Volume
         return Err(tairix_abi::Errno::BufferTooSmall.to_syscall());
     }
     VolumeStats::from_le_bytes(&buf).map_err(Errno::to_syscall)
+}
+
+/// Read the settings document `which` as it stands into `out`: the
+/// administrator's layer, else the image's default, read by the kernel itself
+/// (`SyscallNumber::SYSTEM_CONFIG_READ`). `Ok(0)` where neither exists. A
+/// buffer of the document's
+/// [`max_len`](tairix_abi::driver_store::SystemConfigFile::max_len) holds any
+/// answer.
+///
+/// # Errors
+///
+/// [`Errno::PermissionDenied`] for the network document, which only the
+/// settings service reads; [`Errno::NotImplemented`] while the
+/// administrator's layer is not served; [`Errno::LengthOutOfRange`] for a
+/// document past the bound, or a count past `out`;
+/// [`Errno::BufferTooSmall`] for an `out` shorter than the document; any
+/// error reading the store.
+pub fn system_config_read(
+    which: tairix_abi::driver_store::SystemConfigFile,
+    out: &mut [u8],
+) -> Result<usize, Errno> {
+    // SAFETY: `raw_syscall` is always safe to invoke; the kernel validates the
+    // `(out, len)` pair against the caller's address space before writing at
+    // most `out.len()` bytes of it, and `out` is a live exclusive borrow for
+    // the duration of the call.
+    let ret = unsafe {
+        raw_syscall(
+            NUM_SYSTEM_CONFIG_READ,
+            [
+                u64::from(which.as_u8()),
+                out.as_mut_ptr() as u64,
+                out.len() as u64,
+                0,
+                0,
+                0,
+            ],
+        )
+    };
+    let len = count_result(ret, usize::MAX).map_err(Errno::from_syscall)?;
+    (len <= out.len())
+        .then_some(len)
+        .ok_or(Errno::LengthOutOfRange)
 }
 
 /// Set the length of the regular file open at descriptor `fd` to `size`
@@ -7432,6 +7613,90 @@ pub fn fs_lock_query(
         .map_err(Errno::to_syscall)
 }
 
+/// Take, raise, lower or release the lease of the open file description
+/// behind `fd` to `level`, or acknowledge a break of it
+/// ([`SyscallNumber::FS_LEASE`], `plans/LEASES.md`).
+///
+/// # Errors
+///
+/// The raw negative kernel result (`-errno`): `PermissionDenied` for a file
+/// the descriptor's identity does not own or a level the description's
+/// access cannot carry, `Busy` while another process's open or a pending
+/// break stands in the way of a raise, `NotSupported` for a descriptor no
+/// lease can be held through, and `LimitExceeded` at the process's
+/// `file-locks` bound.
+pub fn fs_lease(fd: u32, level: tairix_abi::LeaseLevel) -> Result<(), i64> {
+    // SAFETY: `raw_syscall` is always safe to invoke; both arguments are
+    // scalars the kernel re-validates, and no pointer is passed.
+    let ret = unsafe {
+        raw_syscall(
+            NUM_FS_LEASE,
+            [u64::from(fd), u64::from(level.bits()), 0, 0, 0, 0],
+        )
+    };
+    let ret = i64::from_ne_bytes(ret.to_ne_bytes());
+    if ret < 0 {
+        return Err(ret);
+    }
+    Ok(())
+}
+
+/// Where the lease of the description behind `fd` stands
+/// ([`SyscallNumber::FS_LEASE_QUERY`]).
+///
+/// # Errors
+///
+/// The raw negative kernel result (`-errno`), or `OutOfRange` for a status
+/// this build cannot decode.
+pub fn fs_lease_query(fd: u32) -> Result<tairix_abi::LeaseStatus, i64> {
+    let mut raw = [0u8; tairix_abi::LeaseStatus::WIRE_LEN];
+    let ptr = raw.as_mut_ptr() as usize as u64;
+    // SAFETY: `raw_syscall` is always safe to invoke; the kernel validates
+    // the `(out, out_cap)` pair against the caller's address space before
+    // writing it, and `raw` is a live exclusive local for the whole call.
+    let ret = unsafe {
+        raw_syscall(
+            NUM_FS_LEASE_QUERY,
+            [u64::from(fd), ptr, raw.len() as u64, 0, 0, 0],
+        )
+    };
+    let ret = i64::from_ne_bytes(ret.to_ne_bytes());
+    if ret < 0 {
+        return Err(ret);
+    }
+    tairix_abi::LeaseStatus::from_le_bytes(&raw).map_err(Errno::to_syscall)
+}
+
+/// Fill `out` with the caller's descriptors whose lease has a break pending
+/// ([`SyscallNumber::FS_LEASE_BREAKS`]), answering how many records it
+/// wrote: at most `out`'s length, the rest on a later call.
+///
+/// # Errors
+///
+/// The raw negative kernel result (`-errno`), or `OutOfRange` for a record
+/// this build cannot decode.
+pub fn fs_lease_breaks(out: &mut [tairix_abi::LeaseBreakRecord]) -> Result<usize, i64> {
+    const LEN: usize = tairix_abi::LeaseBreakRecord::WIRE_LEN;
+    let mut raw = alloc::vec::Vec::new();
+    raw.try_reserve_exact(out.len().saturating_mul(LEN))
+        .map_err(|_| Errno::OutOfMemory.to_syscall())?;
+    raw.resize(out.len() * LEN, 0);
+    let ptr = raw.as_mut_ptr() as usize as u64;
+    // SAFETY: `raw_syscall` is always safe to invoke; the kernel validates
+    // the `(out, out_cap)` pair against the caller's address space before
+    // writing it, and `raw` is a live exclusive local for the whole call.
+    let ret = unsafe { raw_syscall(NUM_FS_LEASE_BREAKS, [ptr, raw.len() as u64, 0, 0, 0, 0]) };
+    let ret = i64::from_ne_bytes(ret.to_ne_bytes());
+    if ret < 0 {
+        return Err(ret);
+    }
+    let written = usize::try_from(ret).unwrap_or(usize::MAX).min(out.len());
+    for (slot, bytes) in out.iter_mut().zip(raw.as_chunks::<LEN>().0).take(written) {
+        *slot = tairix_abi::LeaseBreakRecord::from_le_bytes(bytes).map_err(Errno::to_syscall)?;
+    }
+    Ok(written)
+}
+
 /// Whether `target` is spelled as a resource reference, which the resource
 /// resolver answers rather than the filesystem.
 fn names_resource(target: &[u8]) -> bool {
@@ -8151,7 +8416,23 @@ impl Dir {
     /// `fs_stat` after it; `-NotADirectory` for a delegation of anything but a
     /// directory, which is let go.
     pub fn from_delegation(handle: u64) -> Result<Self, i64> {
-        let file = File::from_delegation(handle)?;
+        Self::directory(File::from_delegation(handle)?)
+    }
+
+    /// [`from_delegation`](Self::from_delegation), redeeming only a handle
+    /// `grantor` minted ([`fd_redeem_from`]), so no other process's
+    /// delegation can stand in for the one expected.
+    ///
+    /// # Errors
+    ///
+    /// As [`from_delegation`](Self::from_delegation); `-NotFound` for a
+    /// handle `grantor` did not mint to this task.
+    pub fn from_delegation_by(handle: u64, grantor: ProcId) -> Result<Self, i64> {
+        Self::directory(File::from_delegation_by(handle, grantor)?)
+    }
+
+    /// `file` as a directory, refused and let go where it is anything else.
+    fn directory(file: File) -> Result<Self, i64> {
         if file.stat()?.kind != tairix_abi::FileKind::Directory {
             return Err(Errno::NotADirectory.to_syscall());
         }
@@ -10041,6 +10322,64 @@ mod tests {
     }
 
     #[test]
+    fn volume_detach_frames_its_request_and_reads_what_it_did() {
+        use tairix_abi::volume::{
+            DetachMode, VolumeDetachRequest, VOLUME_DETACH_LEN, VOLUME_LEFT_IN_USE,
+        };
+        let request = VolumeDetachRequest {
+            volume_id: [7; 16],
+            mode: DetachMode::Plain,
+        };
+        let (number, args) = capture(0, || {
+            assert_eq!(volume_detach(&request), Ok(Detached::Gone));
+        });
+        assert_eq!(number, NUM_VOLUME_DETACH);
+        assert_ne!(args[0], 0, "the frame is passed by address");
+        assert_eq!(&args[1..], &[VOLUME_DETACH_LEN as u64, 0, 0, 0, 0]);
+        capture(VOLUME_LEFT_IN_USE, || {
+            assert_eq!(volume_detach(&request), Ok(Detached::LeftInUse));
+        });
+        seam::arm(refusal(Errno::Busy));
+        assert_eq!(volume_detach(&request), Err(Errno::Busy));
+        let nothing = VolumeDetachRequest {
+            volume_id: [0; 16],
+            mode: DetachMode::Plain,
+        };
+        assert_eq!(
+            volume_detach(&nothing),
+            Err(Errno::OutOfRange),
+            "refused before the call"
+        );
+    }
+
+    #[test]
+    fn system_config_read_takes_no_answer_longer_than_its_buffer() {
+        use tairix_abi::driver_store::SystemConfigFile;
+        let mut out = [0u8; 32];
+        let (number, args) = capture(5, || {
+            assert_eq!(
+                system_config_read(SystemConfigFile::Sharing, &mut out),
+                Ok(5)
+            );
+        });
+        assert_eq!(number, NUM_SYSTEM_CONFIG_READ);
+        assert_eq!(args[0], u64::from(SystemConfigFile::Sharing.as_u8()));
+        assert_ne!(args[1], 0, "the buffer is passed by address");
+        assert_eq!(&args[2..], &[32, 0, 0, 0]);
+        capture(33, || {
+            assert_eq!(
+                system_config_read(SystemConfigFile::System, &mut out),
+                Err(Errno::LengthOutOfRange)
+            );
+        });
+        seam::arm(refusal(Errno::NotImplemented));
+        assert_eq!(
+            system_config_read(SystemConfigFile::System, &mut out),
+            Err(Errno::NotImplemented)
+        );
+    }
+
+    #[test]
     fn fd_redeem_location_takes_no_answer_longer_than_its_buffer() {
         let grantor = ProcId::from_raw([0xA5; tairix_abi::PROC_ID_LEN]);
         let mut out = [0u8; 32];
@@ -11172,6 +11511,48 @@ mod tests {
         assert_eq!(args[0], u64::MAX);
         // No memory operand; the only argument is the scalar timeout.
         assert_eq!(&args[1..], &[0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn ntlm_capture_and_verify_marshal_their_operands_and_answers() {
+        let digest = [1u8; 32];
+        let hash = [2u8; 16];
+        let (number, args) = capture(1, || {
+            assert_eq!(ntlm_capture(1001, &digest, &hash), Ok(true));
+        });
+        assert_eq!(number, NUM_NTLM_CAPTURE);
+        assert_eq!(
+            args,
+            [
+                1001,
+                digest.as_ptr() as usize as u64,
+                hash.as_ptr() as usize as u64,
+                0,
+                0,
+                0
+            ]
+        );
+        let _ = capture(0, || {
+            assert_eq!(ntlm_capture(1001, &digest, &hash), Ok(false));
+        });
+
+        let request = [3u8; 40];
+        let mut out = [0u8; 32];
+        let (number, args) = capture(99, || {
+            assert_eq!(
+                ntlm_verify(&request, &mut out),
+                Ok(32),
+                "clamped to the buffer"
+            );
+        });
+        assert_eq!(number, NUM_NTLM_VERIFY);
+        assert_eq!(args[1], 40);
+        assert_eq!(args[3], 32);
+        let busy = tairix_abi::Errno::Busy.to_syscall();
+        #[allow(clippy::cast_sign_loss)]
+        let _ = capture(busy as u64, || {
+            assert_eq!(ntlm_verify(&request, &mut out), Err(busy));
+        });
     }
 
     #[test]

@@ -46,6 +46,9 @@ tairix-sysconfig = { path = "../../../lib/sysconfig", version = "=0.0.0" }
 # settings service and the device manager, so this tool's second registry is
 # that engine's and not a copy of it.
 tairix-netconfig = { path = "../../../lib/netconfig", version = "=0.0.0" }
+# The shares document's engine: the `share.<id>.<key>` registry this tool's
+# third set of keys is.
+tairix-shareconfig = { path = "../../../lib/shareconfig", version = "=0.0.0" }
 # The ungated System Information API client: the machine's total RAM, which
 # a derived `net.*` capacity is sized from when a live edit is delivered.
 tairix-procinfo = { path = "../../../lib/procinfo", version = "=0.0.0" }

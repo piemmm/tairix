@@ -26,7 +26,7 @@ use crate::file::io::{
     CloseRequest, CloseResponse, ClosedAttributes, FlushRequest, ReadRequest, ReadResponse,
     WriteRequest, WriteResponse,
 };
-use crate::file::lease::{BreakNotice, Lease, LeaseAck, LeaseBreak, LeaseState};
+use crate::file::lease::{BreakNotice, Lease, LeaseAck, LeaseBreak, LeaseState, LeaseVersion};
 use crate::file::name::SharePath;
 use crate::file::notify::{
     Action, Change, ChangeNotifyRequest, ChangeNotifyResponse, NotifyFilter,
@@ -127,6 +127,7 @@ fn leased(names: &[&str], key: [u8; 16], state: LeaseState) -> CreateRequest {
             parent: None,
             epoch: 0,
             breaking: false,
+            version: LeaseVersion::Two,
         }),
         ..opening(names, Disposition::OpenIf)
     }
@@ -222,6 +223,7 @@ impl Files {
             class,
             output_length: u32::try_from(MAX_INFO).expect("a length"),
             file_id,
+            additional: 0,
         };
         let message = self.call(Command::QueryInfo, &|enc| query.encode(enc));
         assert_eq!(status(&message), NtStatus::SUCCESS, "{class:?}");
@@ -241,12 +243,7 @@ impl Files {
     }
 
     fn list(&mut self, file_id: FileId, flags: ListingFlags, output_length: u32) -> Message {
-        let query = QueryDirectoryRequest {
-            flags,
-            file_index: 0,
-            file_id,
-            output_length,
-        };
+        let query = QueryDirectoryRequest::everything(flags, file_id, output_length);
         self.call(Command::QueryDirectory, &|enc| query.encode(enc))
     }
 }
@@ -1110,6 +1107,7 @@ fn a_directory_lease_is_granted_only_where_offered_and_breaks_when_its_listing_w
             parent: None,
             epoch: 0,
             breaking: false,
+            version: LeaseVersion::Two,
         }),
         ..directory(&["docs"], Disposition::OpenIf)
     };

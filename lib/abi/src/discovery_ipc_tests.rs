@@ -88,7 +88,90 @@ fn every_request() -> Vec<DiscoveryRequest<'static>> {
             session: 2,
             query: Query::Computers,
         },
+        smb_publication(b""),
+        smb_publication(b"\x07path=/x\x00"),
     ]
+}
+
+fn smb_publication(txt: &'static [u8]) -> DiscoveryRequest<'static> {
+    DiscoveryRequest::Publish {
+        session: 4,
+        instance: "Ian\u{2019}s Desk".as_bytes(),
+        service: ServiceTypeField {
+            name: b"smb",
+            transport: Transport::Tcp,
+        },
+        port: 445,
+        txt,
+    }
+}
+
+#[test]
+fn a_publication_out_of_shape_is_refused() {
+    let good = encoded(&smb_publication(b"\x01a"));
+    let refused = |edit: &dyn Fn(&mut Vec<u8>)| {
+        let mut bytes = good.clone();
+        edit(&mut bytes);
+        DiscoveryRequest::decode(&bytes).map(|_| ())
+    };
+    assert_eq!(
+        refused(&|b| b[OFF_PORT..OFF_PORT + 2].fill(0)),
+        Err(Errno::OutOfRange),
+        "no port"
+    );
+    assert_eq!(
+        refused(&|b| b[OFF_QUERY] = QUERY_BROWSE),
+        Err(Errno::BadMagic),
+        "a query beside it"
+    );
+    assert_eq!(
+        refused(&|b| b[OFF_NAME_LEN] = 0),
+        Err(Errno::LengthOutOfRange),
+        "no instance label"
+    );
+    assert_eq!(
+        refused(&|b| b.resize(REQUEST_HEADER_LEN + 15 + TXT_MAX + 1, 1)),
+        Err(Errno::LengthOutOfRange),
+        "a TXT past its bound"
+    );
+    assert_eq!(
+        refused(&|b| b[OFF_ADDRESS] = 1),
+        Err(Errno::BadMagic),
+        "an address"
+    );
+    let mut long_txt = vec![0u8; DISCOVERY_MAX_REQUEST + 1];
+    assert!(DiscoveryRequest::Publish {
+        session: 1,
+        instance: b"x",
+        service: ipp(),
+        port: 1,
+        txt: &[1; TXT_MAX + 1],
+    }
+    .encode(&mut long_txt)
+    .is_err());
+    // Its port is a field no start carries.
+    let mut start = encoded(&DiscoveryRequest::Start {
+        session: 1,
+        query: Query::Browse { service: ipp() },
+    });
+    start[OFF_PORT] = 1;
+    assert_eq!(DiscoveryRequest::decode(&start), Err(Errno::BadMagic));
+}
+
+#[test]
+fn the_longest_publication_fits_the_largest_request() {
+    let label = [b'a'; LABEL_MAX];
+    let txt = [1u8; TXT_MAX];
+    let request = DiscoveryRequest::Publish {
+        session: 1,
+        instance: &label,
+        service: ipp(),
+        port: 631,
+        txt: &txt,
+    };
+    assert_eq!(request.wire_len(), DISCOVERY_MAX_REQUEST);
+    let bytes = encoded(&request);
+    assert_eq!(DiscoveryRequest::decode(&bytes), Ok(request));
 }
 
 #[test]
@@ -415,6 +498,25 @@ fn every_entry() -> Vec<Entry<'static>> {
             interface: eth,
         },
         Entry::Lost { request: 3 },
+        Entry::Publication {
+            request: 5,
+            interface: eth,
+            standing: Standing::Live {
+                label: b"Ian (2)",
+                host: b"alpha-2",
+            },
+        },
+        Entry::Publication {
+            request: 5,
+            interface: eth,
+            standing: Standing::Lapsed,
+        },
+        Entry::Publication {
+            request: 5,
+            interface: eth,
+            standing: Standing::Conflicted,
+        },
+        Entry::Released { request: 5 },
     ]
 }
 
@@ -498,13 +600,14 @@ fn a_malformed_collect_reply_is_refused_whole() {
 }
 
 #[test]
-fn a_flush_or_lost_entry_carrying_an_answer_field_is_refused() {
+fn a_flush_lost_or_released_entry_carrying_an_answer_field_is_refused() {
     for entry in [
         Entry::Flush {
             request: 1,
             interface: iface(b"eth0"),
         },
         Entry::Lost { request: 1 },
+        Entry::Released { request: 1 },
     ] {
         let mut bytes = vec![0u8; entry.wire_len()];
         entry.encode(&mut bytes).expect("encodes");
@@ -514,6 +617,70 @@ fn a_flush_or_lost_entry_carrying_an_answer_field_is_refused() {
             assert_eq!(decode_entry(&dirty), Err(Errno::BadMagic), "{at}");
         }
     }
+}
+
+#[test]
+fn a_publication_entry_is_held_to_its_shape() {
+    let live = Entry::Publication {
+        request: 1,
+        interface: iface(b"eth0"),
+        standing: Standing::Live {
+            label: b"desk",
+            host: b"alpha",
+        },
+    };
+    let mut bytes = vec![0u8; live.wire_len()];
+    live.encode(&mut bytes).expect("encodes");
+    assert_eq!(decode_entry(&bytes), Ok(live));
+    for host in [&b""[..], b"al_pha", b"-alpha", b"alpha.local"] {
+        let refused = Entry::Publication {
+            request: 1,
+            interface: iface(b"eth0"),
+            standing: Standing::Live {
+                label: b"desk",
+                host,
+            },
+        };
+        let mut out = vec![0u8; ENTRY_MAX];
+        assert_eq!(
+            refused.encode(&mut out),
+            Err(Errno::LengthOutOfRange),
+            "{host:?} is no host label"
+        );
+    }
+    let host_at = ENTRY_HEADER_LEN + 1 + b"desk".len();
+    let mut underscored = bytes.clone();
+    underscored[host_at + 3] = b'_';
+    assert_eq!(
+        decode_entry(&underscored),
+        Err(Errno::LengthOutOfRange),
+        "a host label decoded is one"
+    );
+    let mut short = bytes.clone();
+    short[host_at] += 1;
+    assert_eq!(decode_entry(&short), Err(Errno::LengthOutOfRange));
+    let mut unknown = bytes.clone();
+    unknown[3] = 4;
+    assert_eq!(decode_entry(&unknown), Err(Errno::OutOfRange));
+    let mut timed = bytes.clone();
+    timed[24] = 1;
+    assert_eq!(decode_entry(&timed), Err(Errno::BadMagic), "no lifetime");
+    let mut lapsed_with_label = bytes.clone();
+    lapsed_with_label[3] = STANDING_LAPSED;
+    assert_eq!(
+        decode_entry(&lapsed_with_label),
+        Err(Errno::LengthOutOfRange),
+        "only a live publication names its label"
+    );
+    let mut nameless = bytes[..ENTRY_HEADER_LEN].to_vec();
+    nameless[0] = u8::try_from(ENTRY_HEADER_LEN).expect("small");
+    nameless[3] = STANDING_LAPSED;
+    nameless[8..24].fill(0);
+    assert_eq!(
+        decode_entry(&nameless),
+        Err(Errno::OutOfRange),
+        "no interface"
+    );
 }
 
 #[test]

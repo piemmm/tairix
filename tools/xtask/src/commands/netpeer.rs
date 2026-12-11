@@ -35,7 +35,7 @@ use tairix_net::dhcp::{self, MessageType};
 use tairix_net::dhcpv6::{self, Duid, MessageType as Dhcp6MessageType};
 use tairix_net::dns::{Name, RecordType};
 use tairix_net::eth::{
-    self, ipv6_multicast_mac, BROADCAST, ETHERNET_HEADER_LEN, ETHERTYPE_IPV4, ETHERTYPE_IPV6,
+    self, ipv6_multicast_mac, ETHERNET_HEADER_LEN, ETHERTYPE_IPV4, ETHERTYPE_IPV6,
 };
 use tairix_net::icmp::{IcmpContext, IcmpError, IcmpErrorKind, TYPE_V6_ECHO_REQUEST};
 use tairix_net::iface::{eui64_interface_id, TempAddrSource};
@@ -1018,21 +1018,17 @@ fn run_dhcp_time_peer(
     }
 }
 
-/// A minimal DHCPv4 **server** codec for the harness peer.
-///
-/// TAIRiX ships no DHCP server — only the RFC 2131 *client*
-/// ([`tairix_net::dhcp`]) — so the server side of the exchange lives here,
-/// in the test peer that is its only consumer. It encodes and decodes the
-/// *same* wire layout the production client codec exposes (that module's
-/// public header offsets, magic cookie, and option registry), never a
-/// second copy of the format; the round-trip unit tests additionally parse
-/// every reply this module builds back through the real
-/// [`tairix_net::dhcp::DhcpReply::parse`], so the two sides cannot drift.
+/// The harness peer's DHCPv4 server: the requests it acts on and the
+/// replies it sends, written through `lib/net`'s own server side
+/// ([`tairix_net::dhcp::server`]), the one encoder every test that plays the
+/// server shares; the round-trip unit tests parse every reply back through the
+/// real [`tairix_net::dhcp::DhcpReply::parse`].
 mod dhcp_server {
     use super::{
-        dhcp, eth, udp, wire, Ipv4Addr, Ipv4Header, MacAddress, MessageType, Pseudo, BROADCAST,
-        ETHERNET_HEADER_LEN, ETHERTYPE_IPV4, IPV4_HEADER_LEN, MAC_ADDRESS_LEN, PROTOCOL_UDP,
+        dhcp, eth, udp, wire, Ipv4Addr, Ipv4Header, MacAddress, MessageType, Pseudo,
+        ETHERTYPE_IPV4, MAC_ADDRESS_LEN, PROTOCOL_UDP,
     };
+    use tairix_net::dhcp::server;
 
     /// The parts of a client `DISCOVER` / `REQUEST` the server acts on.
     pub struct Request {
@@ -1094,7 +1090,10 @@ mod dhcp_server {
         ]);
         let mut mac = [0u8; MAC_ADDRESS_LEN];
         mac.copy_from_slice(&header[dhcp::CHADDR_OFFSET..dhcp::CHADDR_OFFSET + MAC_ADDRESS_LEN]);
-        let message_type = message_type_of(&payload[dhcp::OPTIONS_OFFSET..])?;
+        let message_type = match server::option_value(payload, dhcp::opt::MESSAGE_TYPE)? {
+            [code] => MessageType::from_code(*code)?,
+            _ => return None,
+        };
         Some(Request {
             message_type,
             xid,
@@ -1102,143 +1101,53 @@ mod dhcp_server {
         })
     }
 
-    /// Walk the option region for the message-type option (53). Bounded by
-    /// the region length; a truncated length/value ends the walk.
-    fn message_type_of(region: &[u8]) -> Option<MessageType> {
-        let mut i = 0;
-        while i < region.len() {
-            let code = region[i];
-            i += 1;
-            match code {
-                dhcp::opt::PAD => continue,
-                dhcp::opt::END => break,
-                _ => {}
-            }
-            let len = usize::from(*region.get(i)?);
-            i += 1;
-            let data = region.get(i..i + len)?;
-            if code == dhcp::opt::MESSAGE_TYPE {
-                if let [value] = data {
-                    return MessageType::from_code(*value);
-                }
-            }
-            i += len;
-        }
-        None
-    }
-
-    /// Append one `code`/`data` TLV option at `*pos`, advancing it.
-    fn put_option(out: &mut [u8], pos: &mut usize, code: u8, data: &[u8]) {
-        out[*pos] = code;
-        out[*pos + 1] =
-            u8::try_from(data.len()).expect("a DHCP option value never exceeds 255 bytes");
-        out[*pos + 2..*pos + 2 + data.len()].copy_from_slice(data);
-        *pos += 2 + data.len();
-    }
-
-    /// Encode a server→client `OFFER` or `ACK` into `out`. The lease
-    /// (address, mask, router, lease time) comes from the shared wire
-    /// constants, so the value the peer offers and the value the guest is
-    /// pinged at are one and the same. The trailing bytes stay zero (`PAD`),
-    /// padding the message to its fixed length.
-    fn write_reply(
-        kind: MessageType,
-        request: &Request,
-        time_server: Option<Ipv4Addr>,
-        out: &mut [u8; dhcp::MAX_MESSAGE_LEN],
-    ) {
-        out.fill(0);
-        out[0] = dhcp::OP_BOOTREPLY;
-        out[1] = dhcp::HTYPE_ETHERNET;
-        out[2] = dhcp::HLEN_ETHERNET;
-        out[dhcp::XID_OFFSET..dhcp::XID_OFFSET + 4].copy_from_slice(&request.xid.to_be_bytes());
-        out[dhcp::YIADDR_OFFSET..dhcp::YIADDR_OFFSET + 4]
-            .copy_from_slice(&wire::DHCP_LEASED_V4.octets());
-        out[dhcp::CHADDR_OFFSET..dhcp::CHADDR_OFFSET + MAC_ADDRESS_LEN]
-            .copy_from_slice(&request.chaddr.0);
-        out[dhcp::BOOTP_HEADER_LEN..dhcp::OPTIONS_OFFSET].copy_from_slice(&dhcp::MAGIC_COOKIE);
-        let mut pos = dhcp::OPTIONS_OFFSET;
-        put_option(out, &mut pos, dhcp::opt::MESSAGE_TYPE, &[kind.code()]);
-        put_option(
-            out,
-            &mut pos,
-            dhcp::opt::SERVER_ID,
-            &wire::DHCP_SERVER_V4.octets(),
-        );
-        put_option(
-            out,
-            &mut pos,
-            dhcp::opt::SUBNET_MASK,
-            &wire::DHCP_SUBNET_MASK.octets(),
-        );
-        put_option(
-            out,
-            &mut pos,
-            dhcp::opt::ROUTER,
-            &wire::DHCP_SERVER_V4.octets(),
-        );
-        put_option(
-            out,
-            &mut pos,
-            dhcp::opt::LEASE_TIME,
-            &wire::DHCP_LEASE_SECS.to_be_bytes(),
-        );
-        // Option 42 only where the vertical is about it, so the plain DHCP
-        // vertical's wire stays exactly what it was and this option is the
-        // one difference the time vertical turns on.
-        if let Some(server) = time_server {
-            put_option(out, &mut pos, dhcp::opt::NTP_SERVER, &server.octets());
-        }
-        out[pos] = dhcp::opt::END;
-    }
-
-    /// Build the full Ethernet frame carrying a server→client reply,
-    /// link-layer broadcast (the client has no address yet). Frames the
-    /// DHCP message as UDP(67→68)/IPv4(`server`→`255.255.255.255`)/Ethernet
-    /// with the production `lib/net` writers, so the guest's client decodes
-    /// it exactly as it would a real server's.
+    /// The Ethernet frame carrying the server's `kind` reply to `request`,
+    /// link-layer broadcast (the client has no address yet), under IPv4
+    /// identification `ident`. The lease (address, mask, router, lease time)
+    /// comes from the shared wire constants, so the value the peer offers and
+    /// the value the guest is pinged at are one and the same.
     pub fn build_frame(
         kind: MessageType,
         request: &Request,
         time_server: Option<Ipv4Addr>,
         ident: u16,
     ) -> Vec<u8> {
+        let (server_id, mask) = (
+            wire::DHCP_SERVER_V4.octets(),
+            wire::DHCP_SUBNET_MASK.octets(),
+        );
+        let (lease, time) = (
+            wire::DHCP_LEASE_SECS.to_be_bytes(),
+            time_server.map(|server| server.octets()),
+        );
+        let mut options: Vec<(u8, &[u8])> = vec![
+            (dhcp::opt::SERVER_ID, &server_id),
+            (dhcp::opt::SUBNET_MASK, &mask),
+            (dhcp::opt::ROUTER, &server_id),
+            (dhcp::opt::LEASE_TIME, &lease),
+        ];
+        // Option 42 only where the vertical is about it, so the plain DHCP
+        // vertical's wire stays exactly what it was and this option is the
+        // one difference the time vertical turns on.
+        if let Some(time) = &time {
+            options.push((dhcp::opt::NTP_SERVER, time));
+        }
+        let reply = server::ServerReply {
+            message_type: kind,
+            xid: request.xid,
+            your_addr: wire::DHCP_LEASED_V4,
+            chaddr: request.chaddr,
+            options: &options,
+        };
         let mut message = [0u8; dhcp::MAX_MESSAGE_LEN];
-        write_reply(kind, request, time_server, &mut message);
-
-        let source = wire::DHCP_SERVER_V4;
-        let destination = Ipv4Addr::BROADCAST;
-        let mut datagram = vec![0u8; udp::UDP_HEADER_LEN + message.len()];
-        udp::write(
-            Pseudo::V4 {
-                source,
-                destination,
-            },
-            dhcp::SERVER_PORT,
-            dhcp::CLIENT_PORT,
-            &message,
-            &mut datagram,
+        let len = server::write_reply(&reply, &mut message)
+            .expect("a reply of these options fits a DHCP message");
+        server::broadcast(
+            &message[..len],
+            (wire::DHCP_SERVER_V4, MacAddress(wire::PEER_MAC)),
+            ident,
         )
-        .expect("the UDP buffer is sized for the DHCP message");
-
-        let mut header = Ipv4Header::new(source, destination, PROTOCOL_UDP);
-        header.identification = ident;
-        let mut packet = vec![0u8; IPV4_HEADER_LEN + datagram.len()];
-        header
-            .write(&mut packet, datagram.len())
-            .expect("the IPv4 header fits the sized packet");
-        packet[IPV4_HEADER_LEN..].copy_from_slice(&datagram);
-
-        let mut frame = vec![0u8; ETHERNET_HEADER_LEN + packet.len()];
-        eth::write_header(
-            &mut frame,
-            BROADCAST,
-            MacAddress(wire::PEER_MAC),
-            ETHERTYPE_IPV4,
-        )
-        .expect("the Ethernet header fits the sized frame");
-        frame[ETHERNET_HEADER_LEN..].copy_from_slice(&packet);
-        frame
+        .expect("the frame is sized for the DHCP message")
     }
 
     #[cfg(test)]

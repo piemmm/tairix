@@ -17,6 +17,8 @@ use crate::{notice_publish, notice_read};
 #[derive(Debug)]
 pub struct ChangeNotice {
     topic: NoticeTopic,
+    /// The count the service resumed from.
+    resumed: u64,
     announced: Option<u64>,
 }
 
@@ -31,13 +33,29 @@ impl ChangeNotice {
             .ok()
             .and_then(|len| buf.get(..len))
             .and_then(|bytes| Notice::decode(topic, bytes).ok());
+        let resumed = resumed_after(board.as_ref());
         (
             Self {
                 topic,
+                resumed,
                 announced: None,
             },
-            resumed_after(board.as_ref()),
+            resumed,
         )
+    }
+
+    /// Announce one change more than the count last announced, or the count
+    /// resumed from first: for a service whose count exists only for its
+    /// notice.
+    ///
+    /// # Errors
+    ///
+    /// As [`announce`](Self::announce).
+    pub fn announce_next(&mut self) -> Result<(), Errno> {
+        let next = self
+            .announced
+            .map_or(self.resumed, |last| last.wrapping_add(1));
+        self.announce(next)
     }
 
     /// Announce `changes`, unless it is the count last announced.

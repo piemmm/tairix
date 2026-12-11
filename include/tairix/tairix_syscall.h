@@ -206,6 +206,12 @@ extern "C" {
 #define TAIRIX_SYS_DMA_CONTEXT_SELECT 179u
 #define TAIRIX_SYS_DMA_CONTEXT_END 180u
 #define TAIRIX_SYS_DEVICE_RESET 181u
+#define TAIRIX_SYS_SYSTEM_CONFIG_READ 182u
+#define TAIRIX_SYS_NTLM_CAPTURE 183u
+#define TAIRIX_SYS_NTLM_VERIFY 184u
+#define TAIRIX_SYS_FS_LEASE 185u
+#define TAIRIX_SYS_FS_LEASE_QUERY 186u
+#define TAIRIX_SYS_FS_LEASE_BREAKS 187u
 
 /* The timeout_ns, or call_post() deadline_ns, that never elapses: the wait
 * lasts until it is answered. */
@@ -289,7 +295,8 @@ typedef struct tairix_wait_status {
 * CREATE|DIRECTORY without EXCLUSIVE or with READ). CREATE|DIRECTORY|EXCLUSIVE
 * makes a directory and returns it open with neither READ nor WRITE, and an
 * EXCLUSIVE create never follows a final symbolic link. An open with neither
-* READ nor WRITE is a resolve-only handle. */
+* READ nor WRITE is a resolve-only handle. NONBLOCK starts a break of a
+* lease in the open's way and fails TAIRIX_E_WOULD_BLOCK rather than wait. */
 #define TAIRIX_OPEN_FLAG_READ 0x1u
 #define TAIRIX_OPEN_FLAG_WRITE 0x2u
 #define TAIRIX_OPEN_FLAG_CREATE 0x4u
@@ -298,6 +305,7 @@ typedef struct tairix_wait_status {
 #define TAIRIX_OPEN_FLAG_DIRECTORY 0x20u
 #define TAIRIX_OPEN_FLAG_EXCLUSIVE 0x40u
 #define TAIRIX_OPEN_FLAG_NO_FOLLOW 0x80u
+#define TAIRIX_OPEN_FLAG_NONBLOCK 0x100u
 
 /* fs_unlink() flag bits (uint32_t). Every undefined bit is reserved and rejected
 * with TAIRIX_E_OUT_OF_RANGE. 0 removes the named file or (empty) directory; with
@@ -307,10 +315,12 @@ typedef struct tairix_wait_status {
 * node the tairix_node_expect_t at `expect` names, and EXPECT_UNCHANGED only
 * while that node is also unchanged; otherwise the call fails with
 * TAIRIX_E_STALE and removes nothing. At most one of the two is set, and
-* `expect` is NULL exactly when neither is. */
+* `expect` is NULL exactly when neither is. NONBLOCK starts the break of a
+* lease in the way and fails TAIRIX_E_WOULD_BLOCK rather than wait. */
 #define TAIRIX_UNLINK_FLAG_DIRECTORY 0x1u
 #define TAIRIX_UNLINK_FLAG_EXPECT_NODE 0x2u
 #define TAIRIX_UNLINK_FLAG_EXPECT_UNCHANGED 0x4u
+#define TAIRIX_UNLINK_FLAG_NONBLOCK 0x8u
 
 /* fs_link() flag bits (uint32_t). Every undefined bit is reserved and rejected
 * with TAIRIX_E_OUT_OF_RANGE. 0 is POSIX link(): neither operand's final
@@ -327,9 +337,12 @@ typedef struct tairix_wait_status {
 * own, decided under the volume's lock (the renameat2(RENAME_NOREPLACE) posture).
 * With EXPECT_NODE the source moves only while it names the node the
 * tairix_node_expect_t at `expect` names, else the call fails with
-* TAIRIX_E_STALE; `expect` is NULL exactly when EXPECT_NODE is clear. */
+* TAIRIX_E_STALE; `expect` is NULL exactly when EXPECT_NODE is clear. NONBLOCK
+* starts the break of a lease in the way and fails TAIRIX_E_WOULD_BLOCK
+* rather than wait. */
 #define TAIRIX_RENAME_FLAG_NO_REPLACE 0x1u
 #define TAIRIX_RENAME_FLAG_EXPECT_NODE 0x2u
+#define TAIRIX_RENAME_FLAG_NONBLOCK 0x4u
 
 /* One name of fs_rename() or fs_link(): `len` bytes of path at the address
 * `path`, resolved from `dirfd` as fs_open() resolves a path. A length outside
@@ -644,8 +657,10 @@ typedef struct tairix_attach_outcome {
 * TAIRIX_DIR_CHANGE_BATCH_HEADER_LEN bytes - status, flags, two zero bytes, a
 * little-endian uint32_t record count - then that many records: a PRESENT tag
 * and one fs_readdir() record (TAIRIX_DIR_ENTRY_HEADER_LEN bytes and the name),
-* or an ABSENT tag, a little-endian uint16_t name length and the name. RESCAN
-* asks for an fs_readdir() of the whole directory; GONE ends the watch. */
+* an ARRIVED tag and one such record for a name made, linked or renamed into
+* the directory since the last drain, or an ABSENT tag, a little-endian
+* uint16_t name length and the name. RESCAN asks for an fs_readdir() of the
+* whole directory; GONE ends the watch. */
 #define TAIRIX_DIR_WATCH_LATENCY_MAX_NS 60000000000ull
 #define TAIRIX_DIR_CHANGE_BATCH_HEADER_LEN 8u
 #define TAIRIX_DIR_CHANGE_BATCH_MIN_BUFFER 332u
@@ -655,6 +670,7 @@ typedef struct tairix_attach_outcome {
 #define TAIRIX_DIR_WATCH_STATUS_GONE 2u
 #define TAIRIX_DIR_CHANGE_PRESENT 0u
 #define TAIRIX_DIR_CHANGE_ABSENT 1u
+#define TAIRIX_DIR_CHANGE_ARRIVED 2u
 #define TAIRIX_DIR_ENTRY_HEADER_LEN 68u
 
 /* fd_grant() write_ceiling that passes on the grantor's own reach: unbounded
@@ -708,6 +724,40 @@ typedef struct tairix_lock_conflict {
 	uint64_t len;       /* TAIRIX_LOCK_LEN_TO_END when unbounded */
 	uint64_t pid;
 } tairix_lock_conflict_t;
+
+/* fs_lease() / fs_lease_query() — leases on open files (plans/LEASES.md).
+* A lease is held by the OPEN FILE DESCRIPTION behind the descriptor, on a
+* regular file the identity it acts as owns. READ caches reads, WRITE (with
+* READ) writes too, HANDLE (with READ) the open itself. Another process's
+* open, a truncation, or an unlink or rename the lease leaves no room for
+* waits until the holder lowers it, at most TAIRIX_LEASE_BREAK_NS, after
+* which the kernel lowers it; the holder learns of the break through a wait
+* set's LeaseBreak member, and acknowledges it with fs_lease() even once
+* the kernel has lowered it (breaking_to then equals held). */
+#define TAIRIX_LEASE_READ 1u
+#define TAIRIX_LEASE_WRITE 2u
+#define TAIRIX_LEASE_HANDLE 4u
+#define TAIRIX_LEASE_BREAK_NS 35000000000ull
+#define TAIRIX_LEASE_STATUS_BREAKING 1u
+#define TAIRIX_LEASE_STATUS_LEN 12u
+typedef struct tairix_lease_status {
+	uint32_t held;         /* TAIRIX_LEASE_* bits held */
+	uint32_t flags;        /* TAIRIX_LEASE_STATUS_BREAKING while a break waits */
+	uint32_t breaking_to;  /* the level the pending break asks for */
+} tairix_lease_status_t;
+/* One record of fs_lease_breaks(): a descriptor whose lease has a break pending. */
+#define TAIRIX_LEASE_BREAK_RECORD_LEN 16u
+typedef struct tairix_lease_break_record {
+	uint32_t fd;
+	tairix_lease_status_t status;
+} tairix_lease_break_record_t;
+/* The id of a LeaseRoom wait-set member: room on the regular file `fd` names,
+* every other process's lease on it within the TAIRIX_LEASE_* level `within`.
+* A caller refused TAIRIX_E_WOULD_BLOCK for a lease waits on it, then asks
+* again; at most TAIRIX_LEASE_BREAK_NS after the refusal the operation asked
+* again lowers whatever is still in its way. */
+#define TAIRIX_LEASE_ROOM_ID(fd, within) \
+	((uint64_t)(uint32_t)(fd) | ((uint64_t)(uint32_t)(within) << 32))
 
 /* signal() control signals (the `signal` argument, uint32_t). 0 is reserved and
 * never valid; a value outside this set is rejected with TAIRIX_E_OUT_OF_RANGE. */
@@ -779,6 +829,8 @@ typedef struct tairix_lock_conflict {
 #define TAIRIX_WAIT_SOURCE_FOREGROUND 14u
 #define TAIRIX_WAIT_SOURCE_HARDWARE_TREE 15u
 #define TAIRIX_WAIT_SOURCE_CONSOLE_DAMAGE 16u
+#define TAIRIX_WAIT_SOURCE_LEASE_BREAK 17u
+#define TAIRIX_WAIT_SOURCE_LEASE_ROOM 18u
 /* waitset_wait() child-member id that observes any child. */
 #define TAIRIX_WAITSET_CHILD_ANY ((uint64_t)0xffffffffffffffffull)
 
@@ -811,6 +863,8 @@ typedef struct tairix_lock_conflict {
 #define TAIRIX_NOTICE_PAYLOAD_LEN_CUE_AUTHORITY 16u
 #define TAIRIX_NOTICE_TOPIC_CONFIGURATION 9u
 #define TAIRIX_NOTICE_PAYLOAD_LEN_CONFIGURATION 8u
+#define TAIRIX_NOTICE_TOPIC_SERVICES 10u
+#define TAIRIX_NOTICE_PAYLOAD_LEN_SERVICES 8u
 
 /* latency_watch() — declare the calling thread's interactive frame budget in
 * nanoseconds. Returns the budget actually armed: the value clamped up to
@@ -1029,6 +1083,12 @@ uint64_t tairix_sys_dma_context_create(uint64_t a0, uint64_t a1);
 int32_t tairix_sys_dma_context_select(uint64_t a0);
 int32_t tairix_sys_dma_context_end(uint64_t a0);
 int32_t tairix_sys_device_reset(void);
+uint64_t tairix_sys_system_config_read(uint32_t a0, void * a1, uintptr_t a2);
+uint64_t tairix_sys_ntlm_capture(uint32_t a0, void * a1, void * a2);
+uint64_t tairix_sys_ntlm_verify(void * a0, uintptr_t a1, void * a2, uintptr_t a3);
+int32_t tairix_sys_fs_lease(uint32_t a0, uint32_t a1);
+uint64_t tairix_sys_fs_lease_query(uint32_t a0, void * a1, uintptr_t a2);
+uint64_t tairix_sys_fs_lease_breaks(void * a0, uintptr_t a1);
 
 #ifdef __cplusplus
 } /* extern "C" */

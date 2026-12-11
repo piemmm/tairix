@@ -179,6 +179,10 @@ pub const DELIVERIES_LOST: EventId = EventId(16_030);
 pub const SYN_COOKIES_ENGAGED_MESSAGE: &str =
     "netstack: SYN backlog full, answering with stateless cookies";
 
+/// The discovery service began watching a socket it advertises
+/// ([`Watch`](tairix_abi::net::SocketRequest::Watch)), recorded at `Info`.
+pub const SOCKET_WATCHED: EventId = EventId(16_031);
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -190,7 +194,7 @@ mod tests {
     use super::{BOND_CONFIG_APPLIED, BOND_CONFIG_REFUSED, BOND_DOWN, BOND_FAILOVER, BOND_UP};
     use super::{
         DELIVERIES_LOST, MULTICAST_FILTER_REFUSED, NOTICE_UNAVAILABLE, SERVICE_UNAVAILABLE,
-        SYN_COOKIES_ENGAGED,
+        SOCKET_WATCHED, SYN_COOKIES_ENGAGED,
     };
     use super::{DHCP6_LEASE_ACQUIRED, DHCP6_LEASE_LOST, DHCP_LEASE_ACQUIRED, DHCP_LEASE_LOST};
 
@@ -265,6 +269,7 @@ mod tests {
             SERVICE_UNAVAILABLE.0,
             NOTICE_UNAVAILABLE.0,
             DELIVERIES_LOST.0,
+            SOCKET_WATCHED.0,
         ];
         ids.sort_unstable();
         for w in ids.windows(2) {

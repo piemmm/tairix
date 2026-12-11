@@ -26,7 +26,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use tairix_abi::sysinfo::SelfAccountRecord;
-use tairix_abi::users_admin::AccountStateCode;
+use tairix_abi::users_admin::{AccountStateCode, SmbSignInState};
 use tairix_controls::{
     ComboBox, ControlState, FieldControl, FieldGroup, FieldRow, SecretField, TextField,
     ValidationState,
@@ -37,6 +37,7 @@ use tairix_useradmin::{render_grants, state_word, Account};
 use tairix_users::{
     valid_display_name, valid_path, Salt, MAX_PASSWORD_LEN, MAX_SUPPLEMENTARY_GIDS, NO_PATH_MARKER,
 };
+use tairix_util::secret::WipedBuf;
 
 /// What this pane contributes to the search index.
 ///
@@ -232,6 +233,17 @@ impl AccountFacts {
         for (setting, value) in staged {
             if let Some(account) = listing.accounts.get_mut(setting.account) {
                 setting.field.apply_to(account, value, groups);
+            }
+        }
+    }
+
+    /// Record that account `index`'s SMB sign-in now stands at `state`, after
+    /// a change that went in; an index the listing no longer holds is
+    /// skipped.
+    pub(crate) fn adopt_sign_in(&mut self, index: usize, state: SmbSignInState) {
+        if let Roster::Listed(listing) = &mut self.roster {
+            if let Some(account) = listing.accounts.get_mut(index) {
+                account.smb_sign_in = state;
             }
         }
     }
@@ -461,6 +473,55 @@ pub(crate) struct AccountSetting {
     /// Which of its fields.
     pub(crate) field: AccountField,
 }
+
+/// What applying a staged account change takes: the run itself, or a
+/// password's record to be derived before it can be spelled.
+pub(crate) enum AccountApply {
+    /// The run, ready to ask for.
+    Run(AccountRun),
+    /// A password whose record is still to be derived.
+    Derive(PasswordJob),
+}
+
+/// A password change waiting for its record: the account, the password read
+/// once out of its masked entry, and the salt drawn for it.
+///
+/// The record is derived on a worker, never on the window's thread: PBKDF2 at
+/// the interactive cost takes long enough to stall every frame meanwhile.
+pub struct PasswordJob {
+    username: String,
+    secret: WipedBuf,
+    salt: Salt,
+}
+
+impl PasswordJob {
+    /// Derive the record, erasing the password as soon as it has been hashed,
+    /// and answer the `passwd` run that sets it.
+    pub fn derive(&mut self) -> Derived {
+        let record = tairix_users::PasswordRecord::new(
+            &self.secret,
+            self.salt,
+            tairix_users::DEFAULT_ITERATIONS,
+        );
+        self.secret.wipe();
+        let encoded = record
+            .map_err(|_| Unappliable::Unspellable)
+            .and_then(|record| record.encode().map_err(|_| Unappliable::Unheld));
+        Derived(encoded.map(|record| AccountRun {
+            tool: AccountTool::Password,
+            argv: alloc::vec![
+                String::from("--record"),
+                record,
+                String::from("--"),
+                self.username.clone(),
+            ],
+        }))
+    }
+}
+
+/// What deriving a password's record came to: the run that sets it, or why
+/// there is none.
+pub struct Derived(pub(crate) Result<AccountRun, Unappliable>);
 
 /// The one system task a staged account change becomes.
 pub(crate) struct AccountRun {
@@ -732,27 +793,27 @@ pub(crate) fn differs(
     value != setting.field.held(account, groups)
 }
 
-/// The run `changes` to `account` imply, with `secret` the new password
+/// What applying `changes` to `account` takes, with `secret` the new password
 /// where one was typed, salted under `salt`.
 ///
 /// One program and one argv: `passwd` for a password on its own, `usermod`
 /// for any set of the other fields together. Both at once is two runs, so
 /// it is refused here rather than half applied.
 ///
-/// The password arrives as a **borrow** of the entry that holds it, never
-/// as an owned copy: a plaintext in a second buffer is one no erasure can
-/// reach, so it is read once, hashed, and never stored.
+/// The password arrives as a borrow of the entry that holds it and is copied
+/// once, into a buffer erased when it is dropped, for the worker that derives
+/// its record.
 pub(crate) fn run_of(
     account: &Account,
     changes: &[(AccountField, String)],
     secret: Option<&str>,
     salt: Option<Salt>,
-) -> Result<AccountRun, Unappliable> {
+) -> Result<AccountApply, Unappliable> {
     if let Some(secret) = secret {
         if !changes.is_empty() {
             return Err(Unappliable::TwoTools);
         }
-        return password_run(&account.username, secret, salt);
+        return password_job(&account.username, secret, salt).map(AccountApply::Derive);
     }
     let mut argv = Vec::with_capacity(changes.len().saturating_mul(2).saturating_add(2));
     for (field, value) in changes {
@@ -764,10 +825,10 @@ pub(crate) fn run_of(
     }
     argv.push(String::from("--"));
     argv.push(account.username.clone());
-    Ok(AccountRun {
+    Ok(AccountApply::Run(AccountRun {
         tool: AccountTool::Fields,
         argv,
-    })
+    }))
 }
 
 /// `value` as the tool that applies `field` spells it, or `None` where the
@@ -850,33 +911,23 @@ fn switch_of(field: AccountField, value: &str) -> Option<Switch> {
     }
 }
 
-/// The `passwd` run that replaces `username`'s password with a record
-/// derived from `secret`.
-///
-/// The record is built here and handed straight to the argv: the password
-/// itself is read once, out of the masked entry that is its only home, and
-/// no plaintext ever leaves this process. A draw that produced no salt
-/// refuses the run rather than reaching for a predictable one.
-fn password_run(
+/// The job that derives `username`'s new password record from `secret`. A
+/// draw that produced no salt refuses it rather than reaching for a
+/// predictable one; no plaintext ever leaves this process.
+fn password_job(
     username: &str,
     secret: &str,
     salt: Option<Salt>,
-) -> Result<AccountRun, Unappliable> {
+) -> Result<PasswordJob, Unappliable> {
     let salt = salt.ok_or(Unappliable::NoRandomness)?;
-    let record = tairix_users::PasswordRecord::new(
-        secret.as_bytes(),
+    let mut held = WipedBuf::with_capacity(secret.len()).map_err(|_| Unappliable::Unheld)?;
+    held.extend_zeroed(secret.len())
+        .ok_or(Unappliable::Unheld)?
+        .copy_from_slice(secret.as_bytes());
+    Ok(PasswordJob {
+        username: String::from(username),
+        secret: held,
         salt,
-        tairix_users::DEFAULT_ITERATIONS,
-    )
-    .map_err(|_| Unappliable::Unspellable)?;
-    Ok(AccountRun {
-        tool: AccountTool::Password,
-        argv: alloc::vec![
-            String::from("--record"),
-            record.encode().map_err(|_| Unappliable::Unheld)?,
-            String::from("--"),
-            String::from(username),
-        ],
     })
 }
 

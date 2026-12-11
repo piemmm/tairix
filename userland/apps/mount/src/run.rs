@@ -8,8 +8,8 @@
 //! password prompt — the shared `tairix_help::BundleHelp` for the short help,
 //! and the inherited standard streams. The kernel decides what may be mounted
 //! and who may answer, and audits it; the mount authority the manifest asks
-//! for serves the answers alone, since an image's target is bound under its
-//! owner's rules whoever attaches.
+//! for serves the answers and a share shown to others, since an image's
+//! target is bound under its owner's rules whoever attaches.
 //!
 //! On the host it is an inert stub, so the host tooling still covers the
 //! file.
@@ -27,7 +27,10 @@ mod program {
     use tairix_abi::imageattach::{ImageAttach, ImageAttachReply};
     use tairix_abi::netattach::{NetworkAttach, NetworkAttachReply, OfferId};
     use tairix_abi::netshare_ipc::Connect;
-    use tairix_abi::volume::{VolumeReplayRequest, VOLUME_REPLAY_LEN};
+    use tairix_abi::sysinfo::VOLUME_ID_LEN;
+    use tairix_abi::volume::{
+        DetachMode, VolumeDetachRequest, VolumeReplayRequest, VOLUME_REPLAY_LEN,
+    };
     use tairix_abi::{CapabilityId, Errno, RealpathMode};
     use tairix_help::BundleHelp;
     use tairix_mount::{parse, run, MountError, Mounter};
@@ -92,6 +95,14 @@ mod program {
             attach: &NetworkAttach<'_>,
         ) -> Result<NetworkAttachReply, Errno> {
             tairix_rt::fsserve_attach(offer, attach)
+        }
+
+        fn detach(&self, volume_id: [u8; VOLUME_ID_LEN]) -> Result<(), Errno> {
+            tairix_rt::volume_detach(&VolumeDetachRequest {
+                volume_id,
+                mode: DetachMode::Plain,
+            })
+            .map(drop)
         }
     }
 

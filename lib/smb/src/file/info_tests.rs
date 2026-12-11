@@ -8,7 +8,7 @@ use tairix_abi::time::Time64;
 use super::{
     BasicInfo, BasicUpdate, Class, DispositionInfo, EndOfFileInfo, FsAbilities, FsAttribute,
     FsFullSize, FsVolume, InternalInfo, NetworkOpenInfo, QueryInfoRequest, QueryInfoResponse,
-    RenameInfo, SetInfoRequest, SetInfoResponse, StandardInfo, MAX_INFO,
+    RenameInfo, SetInfoRequest, SetInfoResponse, StandardInfo, MAX_INFO, MAX_SET_INFO,
 };
 use crate::file::name::SharePath;
 use crate::file::{FileAttributes, FileTimes};
@@ -70,6 +70,7 @@ fn a_query_names_its_class_by_type_and_number() {
             class,
             output_length: 4096,
             file_id: [6; 16],
+            additional: 0,
         };
         let bytes = vectors::message(|enc| query.encode(enc));
         assert_eq!(bytes.len(), HEADER_LEN + 41);
@@ -79,11 +80,12 @@ fn a_query_names_its_class_by_type_and_number() {
 }
 
 #[test]
-fn a_query_of_a_class_this_client_never_asks_is_refused() {
+fn a_query_of_a_class_this_client_never_asks_is_read_as_another() {
     let query = QueryInfoRequest {
         class: Class::Basic,
         output_length: 40,
         file_id: [6; 16],
+        additional: 0,
     };
     let bytes = vectors::message(|enc| query.encode(enc));
     for (info_type, code) in [(1, 7), (2, 4), (3, 1), (0, 4)] {
@@ -91,11 +93,17 @@ fn a_query_of_a_class_this_client_never_asks_is_refused() {
         other[HEADER_LEN + 2] = info_type;
         other[HEADER_LEN + 3] = code;
         assert_eq!(
-            QueryInfoRequest::decode(&other),
-            Err(SmbError::Malformed),
+            QueryInfoRequest::decode(&other).map(|query| query.class),
+            Ok(Class::Other(info_type, code)),
             "{info_type}, {code}"
         );
     }
+    let mut security = bytes.clone();
+    security[HEADER_LEN + 16..HEADER_LEN + 20].copy_from_slice(&7u32.to_le_bytes());
+    assert_eq!(
+        QueryInfoRequest::decode(&security).map(|query| query.additional),
+        Ok(7)
+    );
     let greedy = QueryInfoRequest {
         output_length: u32::try_from(MAX_INFO + 1).expect("a length"),
         ..query
@@ -138,7 +146,7 @@ fn a_set_carries_its_class_s_bytes_after_the_fixed_part() {
     assert_eq!(BasicUpdate::decode(&decoded.buffer), Ok(update));
 
     let mut long = bytes;
-    let len = u32::try_from(MAX_INFO + 1).expect("a length");
+    let len = u32::try_from(MAX_SET_INFO + 1).expect("a length");
     long[HEADER_LEN + 4..HEADER_LEN + 8].copy_from_slice(&len.to_le_bytes());
     assert_eq!(SetInfoRequest::decode(&long), Err(SmbError::TooLarge));
 }

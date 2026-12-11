@@ -48,6 +48,7 @@ pub mod input;
 pub mod ipc;
 pub mod latency;
 pub(crate) mod le;
+pub mod lease;
 pub mod log;
 pub mod log_ingress;
 pub mod mailbox_ipc;
@@ -60,6 +61,7 @@ pub mod netshare_ipc;
 pub mod nospec;
 pub mod notice;
 pub mod notify_ipc;
+pub mod ntlm;
 pub mod origin;
 pub mod pinboard_ipc;
 pub mod power;
@@ -102,23 +104,24 @@ pub mod zone;
 #[cfg(feature = "test-util")]
 pub use appinfo::manifest_header;
 pub use appinfo::{
-    body_len as appinfo_body_len, browse_entry, browse_type_at, digest_bundle_contents,
-    in_user_saver_store, is_user_saver_bundle, mime_type_at, read_saver_options, resolve_library,
-    saver_option_at, user_saver_home, validate_bundle_id, validate_bundle_layout,
-    validate_saver_options, AppInfoHeader, BundleEntry, BundleFileDigest, BundleId,
-    BundleLayoutError, LibraryCategory, LibraryError, LibraryScope, ProgramKind, PublisherBinding,
-    PublisherId, APPINFO_FLAGS_SAVER, APPINFO_FLAGS_SAVER_FEEDS, APPINFO_FLAGS_SAVER_OWN,
-    APPINFO_FLAG_DOCUMENT_WRITE, APPINFO_FLAG_FEED_KEEP, APPINFO_FLAG_FEED_MACHINE,
-    APPINFO_FLAG_FEED_SLIDES, APPINFO_FLAG_HOSTS_DESKTOP, APPINFO_FLAG_MASK,
-    APPINFO_FLAG_MULTI_INSTANCE, APPINFO_FLAG_NO_ICON_BAR, APPINFO_FLAG_SAVER_LARGE_MEMORY,
-    APPINFO_FLAG_SAVER_PARALLEL, APPINFO_MAGIC, APPINFO_MAX_BROWSE, APPINFO_MAX_CAPABILITIES,
-    APPINFO_MAX_MIME, APPINFO_WIRE_MAX, BROWSE_ENTRY_LEN, BUNDLE_AUTHOR_MAX,
-    BUNDLE_CONTENT_DIGEST_MAGIC, BUNDLE_ID_MAX, BUNDLE_NAME_MAX, BUNDLE_PURPOSE_MAX, BUNDLE_SUFFIX,
-    BUNDLE_TITLE_MAX, BUNDLE_VERSION_MAX, DATETIME_RUN_PATH, DESKTOP_RUN_PATH,
-    DOCUMENTS_FOLDER_MAX, FILES_RUN_PATH, GREETER_RUN_PATH, HOME_APPLICATION_STORE_DIR,
-    HOME_COMMAND_STORE_DIR, HOME_SCREENSAVER_STORE_DIR, LIBRARY_ICON_MAX, MIME_ENTRY_LEN,
-    MIME_TYPE_MAX, PUBLISHER_CERT_CONTEXT, PUBLISHER_CERT_MESSAGE_LEN, PUBLISHER_ID_CONTEXT,
-    PUBLISHER_ID_LEN, PUBLISHER_ID_PREIMAGE_LEN, SETTINGS_RUN_PATH, SYSTEM_APPLICATION_STORE,
+    body_len as appinfo_body_len, browse_type_at, digest_bundle_contents, in_user_saver_store,
+    is_user_saver_bundle, mime_type_at, publish_type_at, read_saver_options, resolve_library,
+    saver_option_at, service_type_entry, user_saver_home, validate_bundle_id,
+    validate_bundle_layout, validate_saver_options, AppInfoHeader, BodyCounts as AppInfoBodyCounts,
+    BundleEntry, BundleFileDigest, BundleId, BundleLayoutError, LibraryCategory, LibraryError,
+    LibraryScope, ProgramKind, PublisherBinding, PublisherId, APPINFO_FLAGS_SAVER,
+    APPINFO_FLAGS_SAVER_FEEDS, APPINFO_FLAGS_SAVER_OWN, APPINFO_FLAG_DOCUMENT_WRITE,
+    APPINFO_FLAG_FEED_KEEP, APPINFO_FLAG_FEED_MACHINE, APPINFO_FLAG_FEED_SLIDES,
+    APPINFO_FLAG_HOSTS_DESKTOP, APPINFO_FLAG_MASK, APPINFO_FLAG_MULTI_INSTANCE,
+    APPINFO_FLAG_NO_ICON_BAR, APPINFO_FLAG_SAVER_LARGE_MEMORY, APPINFO_FLAG_SAVER_PARALLEL,
+    APPINFO_MAGIC, APPINFO_MAX_BROWSE, APPINFO_MAX_CAPABILITIES, APPINFO_MAX_MIME,
+    APPINFO_MAX_PUBLISH, APPINFO_WIRE_MAX, BUNDLE_AUTHOR_MAX, BUNDLE_CONTENT_DIGEST_MAGIC,
+    BUNDLE_ID_MAX, BUNDLE_NAME_MAX, BUNDLE_PURPOSE_MAX, BUNDLE_SUFFIX, BUNDLE_TITLE_MAX,
+    BUNDLE_VERSION_MAX, DATETIME_RUN_PATH, DESKTOP_RUN_PATH, DOCUMENTS_FOLDER_MAX, FILES_RUN_PATH,
+    GREETER_RUN_PATH, HOME_APPLICATION_STORE_DIR, HOME_COMMAND_STORE_DIR,
+    HOME_SCREENSAVER_STORE_DIR, LIBRARY_ICON_MAX, MIME_ENTRY_LEN, MIME_TYPE_MAX,
+    PUBLISHER_CERT_CONTEXT, PUBLISHER_CERT_MESSAGE_LEN, PUBLISHER_ID_CONTEXT, PUBLISHER_ID_LEN,
+    PUBLISHER_ID_PREIMAGE_LEN, SERVICE_TYPE_ENTRY_LEN, SETTINGS_RUN_PATH, SYSTEM_APPLICATION_STORE,
     SYSTEM_COMMAND_STORE, SYSTEM_COMPONENT_STORE, SYSTEM_LIBRARIES_DIR, SYSTEM_SCREENSAVER_STORE,
     SYSTEM_SERVICE_STORE,
 };
@@ -174,6 +177,7 @@ pub use input::{
 pub use ipc::{
     CallRecvFlags, IpcMessageHeader, PortName, IPC_MESSAGE_HEADER_MAGIC, PORT_NAME_MAX_LEN,
 };
+pub use lease::{LeaseBreakRecord, LeaseLevel, LeaseRoom, LeaseStatus, LEASE_BREAK_NS};
 pub use log::{
     decode_record as decode_log_record, encode_record as encode_log_record, LogFieldIter,
     LogRecordRef, LOG_FIELDS_MAX, LOG_FIELDS_PAYLOAD_MAX, LOG_FIELD_KEY_MAX, LOG_FIELD_VALUE_MAX,
@@ -231,11 +235,12 @@ pub use rxe::{
     SEG_FLAG_READ, SEG_FLAG_WRITE,
 };
 pub use service::{
-    ActivationMode, Conditions, Dependencies, LifecycleSignal, Limits, NoticeKind, ReadinessKind,
-    ReadyCondition, RestartPolicy, ServiceEnrolment, ServiceLimit, ServiceManifest, ServiceNotice,
-    ServiceState, ServiceUnit, SERVICE_MANIFEST_MAGIC, SERVICE_MANIFEST_MAX_CONDITIONS,
-    SERVICE_MANIFEST_MAX_DEPENDENCIES, SERVICE_MANIFEST_MAX_LIMITS, SERVICE_MANIFEST_MAX_NAME_LEN,
-    SERVICE_NOTICE_MAGIC, SERVICE_OVERRIDES_DIR, SERVICE_OVERRIDES_PATH, SERVICE_VERSION_V1,
+    ActivationMode, ClassMember, Conditions, Dependencies, LifecycleSignal, Limits, NoticeKind,
+    ReadinessKind, ReadyCondition, RestartPolicy, ServiceClass, ServiceEnrolment, ServiceLimit,
+    ServiceManifest, ServiceNotice, ServiceStanding, ServiceState, ServiceUnit, SERVICE_CLASS_MAX,
+    SERVICE_MANIFEST_MAGIC, SERVICE_MANIFEST_MAX_CONDITIONS, SERVICE_MANIFEST_MAX_DEPENDENCIES,
+    SERVICE_MANIFEST_MAX_LIMITS, SERVICE_MANIFEST_MAX_NAME_LEN, SERVICE_NOTICE_MAGIC,
+    SERVICE_OVERRIDES_DIR, SERVICE_OVERRIDES_PATH, SERVICE_VERSION_V1,
 };
 pub use service_control::{
     EnrolOutcome, ServiceControlOp, ServiceControlRequest, ServiceEnrolOp, ServiceEnrolRequest,

@@ -113,8 +113,8 @@ mod program {
         forget_ended_sessions, handle_elevate_request, handle_session_request, home_refusal,
         session_attach, session_environment, session_program, supervise, AttemptBudget,
         AuthenticatedUser, Authenticator, Authority, Caller, Captured, ConfigStore, ConsoleMode,
-        Credentials, CursesView, DbAccounts, DbLoad, ElevateDirectory, GuessMeter, InputWait,
-        InputWake, LiveSessions, Login, LoginConfig, LoginError, LoginStatus, LoginView,
+        Credentials, CursesView, DbAccounts, DbLoad, ElevateDirectory, GuessMeter, HashOffer,
+        InputWait, InputWake, LiveSessions, Login, LoginConfig, LoginError, LoginStatus, LoginView,
         ProgramRequests, SessionDirectory, SessionEnd, SessionKind, SessionLauncher,
         SessionOutcome, SessionWaker, StatusSource, Wired, ZoneStoreGrant,
         SESSION_FALLBACK_DIRECTORY,
@@ -1179,8 +1179,8 @@ mod program {
     /// Not [`spawn_elevated`]: a captured run is one nobody is watching, so
     /// its input is closed rather than left on the caller's console, where
     /// a program that prompted would silently steal the keyboard. Its
-    /// `stderr` stays login's console, which is where a program states why
-    /// it failed.
+    /// `stderr` joins its output, so the window that asked reads why it
+    /// failed in the program's own words.
     fn spawn_captured(
         program: &str,
         argv: ElevateArgv<'_>,
@@ -1192,7 +1192,7 @@ mod program {
             wires: [
                 FdWire::Closed,
                 FdWire::Handle(write_fd),
-                FdWire::Inherit,
+                FdWire::Handle(write_fd),
                 FdWire::Closed,
             ],
             ..elevated_attach(uid, requester)
@@ -2045,6 +2045,7 @@ mod program {
         let input = RtInputWait::new(sink);
         let view = CursesView::new(screen, RtStatusSource, RtConsoleMode, &input);
         supervise(
+            &RtHashOffer,
             load_users_db,
             || {
                 let _ = tairix_rt::users_db_wait(DB_WAIT_TIMEOUT_NS);
@@ -2114,6 +2115,49 @@ mod program {
     }
 
     /// Audit a rendezvous this process could not bind.
+    /// Offers each verified password's NT hash to the kernel through
+    /// `ntlm_capture`, which keeps it only for an account whose SMB sign-in
+    /// waits for one.
+    struct RtHashOffer;
+
+    impl HashOffer for RtHashOffer {
+        fn offer(
+            &self,
+            uid: tairix_users::Uid,
+            digest: &[u8; 32],
+            hash: &tairix_crypto::ntlm::NtHash,
+        ) {
+            if let Err(errno) = tairix_rt::ntlm_capture(uid.0, digest, hash.as_bytes()) {
+                let mut uid_buf = [0u8; 20];
+                let mut errno_buf = [0u8; 20];
+                log(
+                    &LogSink,
+                    &Event {
+                        level: Level::Warn,
+                        id: events::NT_HASH_OFFER_REFUSED,
+                        message: "the kernel refused a verified password's NT hash",
+                        fields: &[
+                            Field {
+                                key: "uid",
+                                value: FieldValue::Str(tairix_util::fmt::format_u64(
+                                    u64::from(uid.0),
+                                    &mut uid_buf,
+                                )),
+                            },
+                            Field {
+                                key: "errno",
+                                value: FieldValue::Str(tairix_util::fmt::format_u64(
+                                    errno.unsigned_abs(),
+                                    &mut errno_buf,
+                                )),
+                            },
+                        ],
+                    },
+                );
+            }
+        }
+    }
+
     fn unavailable(sink: LogSink, id: EventId, message: &str) {
         log(
             &sink,

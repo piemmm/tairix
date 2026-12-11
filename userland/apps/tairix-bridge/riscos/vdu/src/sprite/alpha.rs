@@ -22,7 +22,7 @@ use tairix_util::bitfield::{field_at, set_field_at};
 use super::create::Target;
 use super::edit::{bytes32, first_bytes, row_buffer, Block};
 use super::format::{Pixels, BAD_SPRITE_MODE};
-use super::header::{advanced, Extents, Sprite};
+use super::header::{advanced, rows_walked, Extents, Sprite};
 use super::{NO_MEMORY, RESERVED_FLAGS};
 
 /// The forms transparency takes.
@@ -296,7 +296,7 @@ fn read_alphas(
         return Ok(alphas);
     }
     let mut row = row_buffer(os, stride)?;
-    for y in 0..rows {
+    for y in rows_walked(rows, stride) {
         os.read_bytes(
             advanced(sprite.address(start), stride * u64::from(y)),
             &mut row,
@@ -305,6 +305,7 @@ fn read_alphas(
             let bit = u64::from(x) * u64::from(step) + u64::from(offset);
             alphas.push(widened(field_at(&row, bit, present.bits), present.bits));
         }
+        os.yield_point()?;
     }
     Ok(alphas)
 }
@@ -354,7 +355,7 @@ impl Conversion {
     /// Makes the transparency, the mask made, remade or removed and the
     /// pixels' top field written or cleared; "Not enough memory", R3 the
     /// bytes the area lacks, where the area cannot hold the result, and
-    /// nothing changed.
+    /// nothing changed. Only the host stopping it leaves it part made.
     fn apply(
         &self,
         os: &mut Os<'_>,
@@ -459,13 +460,14 @@ impl Conversion {
     ) -> Result<(), Fail> {
         let sprite = &target.sprite;
         let row = first_bytes(row, stride);
-        for y in 0..sprite.rows() {
+        for y in rows_walked(sprite.rows(), stride) {
             let at = advanced(sprite.address(sprite.mask), stride * u64::from(y));
             os.read_bytes(at, row)?;
             for (x, value) in (0u64..).zip(values.row(y)) {
                 set_field_at(row, x * u64::from(self.bits), self.bits, value);
             }
             os.write_bytes(at, row)?;
+            os.yield_point()?;
         }
         Ok(())
     }
@@ -489,7 +491,7 @@ impl Conversion {
         let stride = self.extents.stride;
         let width = sprite.width(&self.pixels);
         let row = first_bytes(row, stride);
-        for y in 0..sprite.rows() {
+        for y in rows_walked(sprite.rows(), stride) {
             let at = advanced(sprite.address(sprite.image), stride * u64::from(y));
             os.read_bytes(at, row)?;
             let mut row_values = values.map(|values| values.row(y));
@@ -498,6 +500,7 @@ impl Conversion {
                 set_field_at(row, x * u64::from(field) + offset, channel, value);
             }
             os.write_bytes(at, row)?;
+            os.yield_point()?;
         }
         Ok(())
     }

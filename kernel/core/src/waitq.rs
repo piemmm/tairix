@@ -1330,6 +1330,43 @@ pub fn file_lock_wake(key: WakeKey, tasks: &[TaskId]) {
     }
 }
 
+/// The wait-queue holding operations waiting for a lease in their way to be
+/// lowered (`plans/LEASES.md`) — an open, a truncation, an unlink or a rename
+/// — each under its node's key from the lease registry, so a holder lowering
+/// its lease wakes only that node's waiters. Timed: the kernel lowers the
+/// lease itself at the break's deadline, which the waiter wakes for.
+pub static LEASE_BREAK_WAITQ: WaitQueue = WaitQueue::new();
+
+/// Wake the operations waiting on the breaks of the node whose key is `key`,
+/// and every `LeaseRoom` watcher: a holder lowered or released a lease that
+/// was breaking. A fail-safe no-op before the arch hook is installed.
+pub fn lease_break_wake(key: WakeKey) {
+    if let Some(arch) = wait_arch() {
+        let _ = LEASE_BREAK_WAITQ.wake_key(arch, key);
+        LEASE_ROOM_WAITQ.wake_all(arch);
+    }
+}
+
+/// The wait-queue holding `waitset_wait` callers with a `LeaseRoom` member,
+/// woken whenever a breaking lease is lowered or released. One queue for every
+/// file: a woken waiter asks again whether its file has room, and parks again
+/// when not; a break ending is rare beside the opens no lease delays.
+pub static LEASE_ROOM_WAITQ: WaitQueue = WaitQueue::new();
+
+/// The wait-queue holding `waitset_wait` callers with a `LeaseBreak` member,
+/// woken whenever a break starts. One queue for every lease: a woken waiter
+/// asks its own leases whether they are breaking, and parks again when not;
+/// a break is rare beside the opens that pass no lease.
+pub static LEASE_HOLDER_WAITQ: WaitQueue = WaitQueue::new();
+
+/// Wake every `LeaseBreak` watcher because a break started. A fail-safe
+/// no-op before the arch hook is installed.
+pub fn lease_holder_wake() {
+    if let Some(arch) = wait_arch() {
+        LEASE_HOLDER_WAITQ.wake_all(arch);
+    }
+}
+
 /// The wait-queue holding `waitset_wait` callers whose set observes their
 /// own **signal intake** (`plans/STRESSTEST.md` ST3 — the
 /// `WaitSourceKind::Signal` member). A process that opted into signal
@@ -2188,6 +2225,21 @@ static ALL_QUEUES: &[GlobalQueue] = &[
     GlobalQueue {
         queue: &VOLUME_ATTACH_WAITQ,
         timed: true,
+        deferred: false,
+    },
+    GlobalQueue {
+        queue: &LEASE_BREAK_WAITQ,
+        timed: true,
+        deferred: false,
+    },
+    GlobalQueue {
+        queue: &LEASE_HOLDER_WAITQ,
+        timed: false,
+        deferred: false,
+    },
+    GlobalQueue {
+        queue: &LEASE_ROOM_WAITQ,
+        timed: false,
         deferred: false,
     },
 ];

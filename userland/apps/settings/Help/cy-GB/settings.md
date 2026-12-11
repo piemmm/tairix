@@ -71,16 +71,37 @@ rheolydd — gwaith y rheolwr ffeiliau a'r gorchymyn `mount` yw gosod a dad-osod
 ac mae cyfrol nad yw ei fformat yn cadw capasiti sefydlog yn dweud hynny yn
 hytrach na dangos bar. Mae `df` yn adrodd yr un ffigurau mewn cragen.
 
-Mae **Sharing** yn rhestru'r cyfrannau rhwydwaith cysylltiedig y gallwch eu
+Mae gan **Sharing** dri chwarel. Mae *Sharing* yn rhestru'r gwasanaethau y mae'r
+cyfrifiadur hwn yn eu cynnig i gyfrifiaduron eraill, pob un â blwch sy'n ei droi
+ymlaen neu i ffwrdd yn barhaol a gair sy'n dweud sut mae'n sefyll; mae troi un
+ymlaen neu i ffwrdd yn gofyn am gyfrif a gaiff wneud hynny. Mae *Options…* wrth
+ymyl gwasanaeth yn agor ei gwarel ei hun.
+
+Mae *File Sharing* yn rhestru'r ffolderi y mae'r cyfrifiadur hwn yn eu rhannu.
+Ar gyfer pob un, rydych yn dewis pa mor bell y caiff pob cyfrif a grŵp, a phawb
+arall, ei chyrraedd — *Read & Write*, *Read Only* neu *No Access* — ac nid yw
+neb yn cyrraedd ymhellach nag y mae caniatâd y ffolder ei hun yn ei ganiatáu.
+Mae *Add folder…* yn rhannu ffolder arall y tu mewn i /Users neu /Storage, ac
+mae *Remove share* yn rhoi'r gorau i rannu un. Mae *SMB SIGN-IN* yn gosod pa
+gyfrifon a gaiff fewngofnodi i'r cyfrannau hyn o gyfrifiadur arall: mae
+*Show Accounts…* yn eu darllen, a gall cyfrif a drowch ymlaen fewngofnodi
+unwaith y bydd yn mewngofnodi yma y tro nesaf, neu ar unwaith os teipiwch ei
+gyfrinair. Dim ond ar gyfer cyfrif gweithredol ar ddisg system wedi'i hamgryptio
+y gellir troi mewngofnodi ymlaen. Mae newidiadau'n aros am *Apply*, sy'n gofyn
+am gyfrif a gaiff eu gwneud ac sy'n newid naill ai'r cyfrannau neu fewngofnodi
+un cyfrif ar y tro. Mae'r cwarel yn dangos y cyfeiriad y mae cyfrifiaduron
+eraill yn cyrraedd y cyfrifiadur hwn arno.
+
+Mae *Network Shares* yn rhestru'r cyfrannau rhwydwaith cysylltiedig y gallwch eu
 gweld, yn y drefn y byddech yn chwilio amdanynt — enw pob un, y cyfrifiadur y
 mae arno, ble y'i dangosir, ai darllen yn unig yw hi neu'n
 *shared by an administrator*, ac a yw ei gweinydd yn *connected*,
-*reconnecting*, *unreachable* neu *degraded* — ac yn gosod y fersiwn hynaf o
-SMB y gellir cyrraedd cyfran â hi; mae newid yn aros am *Apply*, sy'n gofyn am
-gyfrif a gaiff ei newid. Mae pob cysylltiad wedi'i amgryptio, pa fersiwn
-bynnag a ddewisir. Cysylltwch gyfran ag `mount`, a'i
-datgysylltu ag `unmount`; nid yw'r cyfrifiadur hwn ei hun yn cynnig
-dim i beiriannau eraill eto.
+*reconnecting*, *unreachable* neu *degraded*, neu a yw'r gyfran yn
+*unavailable (lost)* ac yn gorfod cael ei chysylltu eto — ac yn gosod y fersiwn
+hynaf o SMB y gellir cyrraedd cyfran â hi; mae newid yn aros am *Apply*, sy'n
+gofyn am gyfrif a gaiff ei newid. Mae pob cysylltiad wedi'i amgryptio, pa
+fersiwn bynnag a ddewisir. Cysylltwch gyfran ag `mount`, a'i datgysylltu ag
+`unmount`.
 
 Mae **Files** yn gosod sut mae'r rheolwr ffeiliau'n gweithio: ble mae
 ffenestr newydd yn agor a sut mae'n dangos ac yn trefnu'r hyn y mae'n ei

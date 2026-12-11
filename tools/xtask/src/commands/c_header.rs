@@ -67,7 +67,7 @@ use tairix_abi::{
     Severity, Signal, SignalIntakeOp, StdInfoKind, StringSlot, SysinfoQueryId,
     SysinfoRequestHeader, SystemIdentity, Time64, UnlinkFlags, Uptime, UserDirectoryRecord,
     ViewBindingRecord, WaitFlags, WaitSetOp, WaitSourceKind, ABI_VERSION_V1, APPINFO_MAGIC,
-    APPINFO_MAX_BROWSE, APPINFO_MAX_CAPABILITIES, APPINFO_MAX_MIME, BROWSE_ENTRY_LEN,
+    APPINFO_MAX_BROWSE, APPINFO_MAX_CAPABILITIES, APPINFO_MAX_MIME, APPINFO_MAX_PUBLISH,
     BUNDLE_AUTHOR_MAX, BUNDLE_ID_MAX, BUNDLE_NAME_MAX, BUNDLE_PURPOSE_MAX, BUNDLE_TITLE_MAX,
     BUNDLE_VERSION_MAX, BUTTON_NONE, CALL_TICKET_NONE, CAPABILITY_ID_MAX,
     COARSE_CLOCK_GRANULARITY_NS, CONSOLE_INHERIT, DIR_WATCH_LATENCY_MAX_NS, DOCUMENTS_FOLDER_MAX,
@@ -90,11 +90,12 @@ use tairix_abi::{
     PROCESS_START_MAX_STRINGS, PROCESS_START_MAX_STRING_LEN, PROCESS_START_MAX_TOTAL_LEN,
     RANDOM_REQUEST_MAX_BYTES, RANDOM_RESERVE_DEFAULT_BYTES, READDIR_BATCH_MAX, RELEASE_EPOCH_SECS,
     RESOURCE_LIMITS_REPORT_LEN, RLIMIT_INFINITY, RXE_PAGE_SIZE, SEG_FLAG_EXEC, SEG_FLAG_READ,
-    SEG_FLAG_WRITE, SPAWN_UID_INHERIT, STDINFO_FD, STDINFO_VERSION_CURRENT, STDINFO_VERSION_V1,
-    SYSCALLS, SYSCALL_MAX_ARGS, SYSCALL_TABLE_HASH_LEN, SYSINFO_MAX_PAYLOAD_LEN,
-    SYSINFO_QUERY_NAME_MAX, SYSINFO_QUERY_RECORD_LEN, SYSINFO_REPLY_PAYLOAD_MAX,
-    SYSINFO_REPLY_STATUS_LEN, SYSINFO_REQUEST_MAGIC, SYSINFO_VERSION_CURRENT, SYSINFO_VERSION_V1,
-    SYSTEM_LIBRARIES_DIR, THREAD_STACK_DEFAULT, VOLUME_ID_LEN, WAITSET_CHILD_ANY,
+    SEG_FLAG_WRITE, SERVICE_TYPE_ENTRY_LEN, SPAWN_UID_INHERIT, STDINFO_FD, STDINFO_VERSION_CURRENT,
+    STDINFO_VERSION_V1, SYSCALLS, SYSCALL_MAX_ARGS, SYSCALL_TABLE_HASH_LEN,
+    SYSINFO_MAX_PAYLOAD_LEN, SYSINFO_QUERY_NAME_MAX, SYSINFO_QUERY_RECORD_LEN,
+    SYSINFO_REPLY_PAYLOAD_MAX, SYSINFO_REPLY_STATUS_LEN, SYSINFO_REQUEST_MAGIC,
+    SYSINFO_VERSION_CURRENT, SYSINFO_VERSION_V1, SYSTEM_LIBRARIES_DIR, THREAD_STACK_DEFAULT,
+    VOLUME_ID_LEN, WAITSET_CHILD_ANY,
 };
 
 /// Default on-disk location of the generated C ABI header set, relative to
@@ -1403,7 +1404,7 @@ fn emit_program_kinds(out: &mut String) {
 
 /// Each bound the `AppInfo` manifest is held to, as the header names it: what
 /// it bounds, its name after `TAIRIX_`, and its value.
-const APPINFO_LIMITS: [(&str, &str, &dyn core::fmt::Display); 15] = [
+const APPINFO_LIMITS: [(&str, &str, &dyn core::fmt::Display); 16] = [
     (
         "Maximum number of capability identifiers a manifest may request.",
         "APPINFO_MAX_CAPABILITIES",
@@ -1450,9 +1451,14 @@ const APPINFO_LIMITS: [(&str, &str, &dyn core::fmt::Display); 15] = [
         &APPINFO_MAX_BROWSE,
     ),
     (
-        "Encoded length of one browsed service type (transport, length, name buffer).",
-        "BROWSE_ENTRY_LEN",
-        &BROWSE_ENTRY_LEN,
+        "Maximum number of service types a bundle may declare it publishes.",
+        "APPINFO_MAX_PUBLISH",
+        &APPINFO_MAX_PUBLISH,
+    ),
+    (
+        "Encoded length of one browsed or published service type (transport, length, name buffer).",
+        "SERVICE_TYPE_ENTRY_LEN",
+        &SERVICE_TYPE_ENTRY_LEN,
     ),
     (
         "Maximum length, in bytes, of a bundle's library icon asset name.",
@@ -1576,7 +1582,8 @@ const APPINFO_HEADER_FIELDS: &[(&str, usize)] = &[
     ("uint8_t author_len", 1),
     ("uint8_t title_len", 1),
     ("uint8_t documents_folder_len", 1),
-    ("uint8_t padding[3]", 3),
+    ("uint8_t publish_count", 1),
+    ("uint8_t padding[2]", 2),
     ("uint8_t id[TAIRIX_BUNDLE_ID_MAX]", BUNDLE_ID_MAX),
     ("uint8_t name[TAIRIX_BUNDLE_NAME_MAX]", BUNDLE_NAME_MAX),
     (
@@ -3209,6 +3216,7 @@ fn generate_syscall() -> String {
     emit_grant_contract(&mut out);
     emit_call_contract(&mut out);
     emit_filelock_contract(&mut out);
+    emit_lease_contract(&mut out);
     emit_signal_contract(&mut out);
     emit_power_contract(&mut out);
     emit_waitset_contract(&mut out);
@@ -3300,6 +3308,90 @@ fn emit_filelock_contract(out: &mut String) {
          \tuint64_t len;       /* TAIRIX_LOCK_LEN_TO_END when unbounded */\n\
          \tuint64_t pid;\n\
          } tairix_lock_conflict_t;\n",
+    );
+    out.push('\n');
+}
+
+/// Emit the file-lease contract into `tairix_syscall.h`: the `fs_lease()`
+/// levels, the break bound, and the `tairix_lease_status_t` record
+/// `fs_lease_query()` writes — every value read from `lib/abi` and never
+/// re-typed.
+fn emit_lease_contract(out: &mut String) {
+    use std::fmt::Write as _;
+    use tairix_abi::lease::{LeaseLevel, LeaseStatus, LEASE_BREAK_NS};
+    out.push_str(
+        "/* fs_lease() / fs_lease_query() — leases on open files (plans/LEASES.md).\n\
+         * A lease is held by the OPEN FILE DESCRIPTION behind the descriptor, on a\n\
+         * regular file the identity it acts as owns. READ caches reads, WRITE (with\n\
+         * READ) writes too, HANDLE (with READ) the open itself. Another process's\n\
+         * open, a truncation, or an unlink or rename the lease leaves no room for\n\
+         * waits until the holder lowers it, at most TAIRIX_LEASE_BREAK_NS, after\n\
+         * which the kernel lowers it; the holder learns of the break through a wait\n\
+         * set's LeaseBreak member, and acknowledges it with fs_lease() even once\n\
+         * the kernel has lowered it (breaking_to then equals held). */\n",
+    );
+    let _ = writeln!(
+        out,
+        "#define TAIRIX_LEASE_READ {}u",
+        LeaseLevel::READ.bits()
+    );
+    let _ = writeln!(
+        out,
+        "#define TAIRIX_LEASE_WRITE {}u",
+        LeaseLevel::WRITE.bits()
+    );
+    let _ = writeln!(
+        out,
+        "#define TAIRIX_LEASE_HANDLE {}u",
+        LeaseLevel::HANDLE.bits()
+    );
+    let _ = writeln!(out, "#define TAIRIX_LEASE_BREAK_NS {LEASE_BREAK_NS}ull");
+    let breaking = LeaseStatus {
+        held: LeaseLevel::READ,
+        breaking_to: Some(LeaseLevel::NONE),
+    }
+    .to_le_bytes();
+    let flag = u32::from_le_bytes([breaking[4], breaking[5], breaking[6], breaking[7]]);
+    let _ = writeln!(out, "#define TAIRIX_LEASE_STATUS_BREAKING {flag}u");
+    let _ = writeln!(
+        out,
+        "#define TAIRIX_LEASE_STATUS_LEN {}u",
+        LeaseStatus::WIRE_LEN
+    );
+    out.push_str(
+        "typedef struct tairix_lease_status {\n\
+         \tuint32_t held;         /* TAIRIX_LEASE_* bits held */\n\
+         \tuint32_t flags;        /* TAIRIX_LEASE_STATUS_BREAKING while a break waits */\n\
+         \tuint32_t breaking_to;  /* the level the pending break asks for */\n\
+         } tairix_lease_status_t;\n",
+    );
+    let _ = writeln!(
+        out,
+        "/* One record of fs_lease_breaks(): a descriptor whose lease has a break pending. */\n\
+         #define TAIRIX_LEASE_BREAK_RECORD_LEN {}u",
+        tairix_abi::lease::LeaseBreakRecord::WIRE_LEN
+    );
+    out.push_str(
+        "typedef struct tairix_lease_break_record {\n\
+         \tuint32_t fd;\n\
+         \ttairix_lease_status_t status;\n\
+         } tairix_lease_break_record_t;\n",
+    );
+    let shift = tairix_abi::lease::LeaseRoom {
+        fd: 0,
+        within: LeaseLevel::READ,
+    }
+    .id()
+    .trailing_zeros();
+    let _ = writeln!(
+        out,
+        "/* The id of a LeaseRoom wait-set member: room on the regular file `fd` names,\n\
+         * every other process's lease on it within the TAIRIX_LEASE_* level `within`.\n\
+         * A caller refused TAIRIX_E_WOULD_BLOCK for a lease waits on it, then asks\n\
+         * again; at most TAIRIX_LEASE_BREAK_NS after the refusal the operation asked\n\
+         * again lowers whatever is still in its way. */\n\
+         #define TAIRIX_LEASE_ROOM_ID(fd, within) \\\n\
+         \t((uint64_t)(uint32_t)(fd) | ((uint64_t)(uint32_t)(within) << {shift}))"
     );
     out.push('\n');
 }
@@ -3577,6 +3669,8 @@ const fn wait_source_macro_suffix(kind: WaitSourceKind) -> &'static str {
         WaitSourceKind::Foreground => "FOREGROUND",
         WaitSourceKind::HardwareTree => "HARDWARE_TREE",
         WaitSourceKind::ConsoleDamage => "CONSOLE_DAMAGE",
+        WaitSourceKind::LeaseBreak => "LEASE_BREAK",
+        WaitSourceKind::LeaseRoom => "LEASE_ROOM",
     }
 }
 
@@ -3638,6 +3732,7 @@ const fn notice_topic_macro_suffix(topic: NoticeTopic) -> &'static str {
         NoticeTopic::DisplayOutput => "DISPLAY_OUTPUT",
         NoticeTopic::CueAuthority => "CUE_AUTHORITY",
         NoticeTopic::Configuration => "CONFIGURATION",
+        NoticeTopic::Services => "SERVICES",
     }
 }
 
@@ -3714,7 +3809,8 @@ fn emit_fs_call_flags(out: &mut String) {
          * CREATE|DIRECTORY without EXCLUSIVE or with READ). CREATE|DIRECTORY|EXCLUSIVE\n\
          * makes a directory and returns it open with neither READ nor WRITE, and an\n\
          * EXCLUSIVE create never follows a final symbolic link. An open with neither\n\
-         * READ nor WRITE is a resolve-only handle. */\n",
+         * READ nor WRITE is a resolve-only handle. NONBLOCK starts a break of a\n\
+         * lease in the open's way and fails TAIRIX_E_WOULD_BLOCK rather than wait. */\n",
     );
     for (name, flag) in [
         ("READ", OpenFlags::READ),
@@ -3725,6 +3821,7 @@ fn emit_fs_call_flags(out: &mut String) {
         ("DIRECTORY", OpenFlags::DIRECTORY),
         ("EXCLUSIVE", OpenFlags::EXCLUSIVE),
         ("NO_FOLLOW", OpenFlags::NO_FOLLOW),
+        ("NONBLOCK", OpenFlags::NONBLOCK),
     ] {
         let _ = writeln!(out, "#define TAIRIX_OPEN_FLAG_{name} {:#x}u", flag.bits());
     }
@@ -3744,12 +3841,14 @@ fn emit_fs_name_flags(out: &mut String) {
          * node the tairix_node_expect_t at `expect` names, and EXPECT_UNCHANGED only\n\
          * while that node is also unchanged; otherwise the call fails with\n\
          * TAIRIX_E_STALE and removes nothing. At most one of the two is set, and\n\
-         * `expect` is NULL exactly when neither is. */\n",
+         * `expect` is NULL exactly when neither is. NONBLOCK starts the break of a\n\
+         * lease in the way and fails TAIRIX_E_WOULD_BLOCK rather than wait. */\n",
     );
     for (name, flag) in [
         ("DIRECTORY", UnlinkFlags::DIRECTORY),
         ("EXPECT_NODE", UnlinkFlags::EXPECT_NODE),
         ("EXPECT_UNCHANGED", UnlinkFlags::EXPECT_UNCHANGED),
+        ("NONBLOCK", UnlinkFlags::NONBLOCK),
     ] {
         let _ = writeln!(out, "#define TAIRIX_UNLINK_FLAG_{name} {:#x}u", flag.bits());
     }
@@ -3778,11 +3877,14 @@ fn emit_fs_name_flags(out: &mut String) {
          * own, decided under the volume's lock (the renameat2(RENAME_NOREPLACE) posture).\n\
          * With EXPECT_NODE the source moves only while it names the node the\n\
          * tairix_node_expect_t at `expect` names, else the call fails with\n\
-         * TAIRIX_E_STALE; `expect` is NULL exactly when EXPECT_NODE is clear. */\n",
+         * TAIRIX_E_STALE; `expect` is NULL exactly when EXPECT_NODE is clear. NONBLOCK\n\
+         * starts the break of a lease in the way and fails TAIRIX_E_WOULD_BLOCK\n\
+         * rather than wait. */\n",
     );
     for (name, flag) in [
         ("NO_REPLACE", RenameFlags::NO_REPLACE),
         ("EXPECT_NODE", RenameFlags::EXPECT_NODE),
+        ("NONBLOCK", RenameFlags::NONBLOCK),
     ] {
         let _ = writeln!(out, "#define TAIRIX_RENAME_FLAG_{name} {:#x}u", flag.bits());
     }
@@ -3985,8 +4087,10 @@ fn emit_dir_watch_contract(out: &mut String) {
          * TAIRIX_DIR_CHANGE_BATCH_HEADER_LEN bytes - status, flags, two zero bytes, a\n\
          * little-endian uint32_t record count - then that many records: a PRESENT tag\n\
          * and one fs_readdir() record (TAIRIX_DIR_ENTRY_HEADER_LEN bytes and the name),\n\
-         * or an ABSENT tag, a little-endian uint16_t name length and the name. RESCAN\n\
-         * asks for an fs_readdir() of the whole directory; GONE ends the watch. */\n",
+         * an ARRIVED tag and one such record for a name made, linked or renamed into\n\
+         * the directory since the last drain, or an ABSENT tag, a little-endian\n\
+         * uint16_t name length and the name. RESCAN asks for an fs_readdir() of the\n\
+         * whole directory; GONE ends the watch. */\n",
     );
     let _ = writeln!(
         out,
@@ -4027,6 +4131,11 @@ fn emit_dir_watch_contract(out: &mut String) {
         out,
         "#define TAIRIX_DIR_CHANGE_ABSENT {}u",
         DirChange::ABSENT
+    );
+    let _ = writeln!(
+        out,
+        "#define TAIRIX_DIR_CHANGE_ARRIVED {}u",
+        DirChange::ARRIVED
     );
     let _ = writeln!(
         out,
@@ -5965,10 +6074,10 @@ mod tests {
     fn appinfo_header_pins_layout_constants_and_names() {
         use tairix_abi::{
             AppInfoHeader, BundleEntry, LibraryCategory, LibraryScope, APPINFO_MAGIC,
-            APPINFO_MAX_BROWSE, APPINFO_MAX_CAPABILITIES, APPINFO_MAX_MIME, BROWSE_ENTRY_LEN,
+            APPINFO_MAX_BROWSE, APPINFO_MAX_CAPABILITIES, APPINFO_MAX_MIME, APPINFO_MAX_PUBLISH,
             BUNDLE_ID_MAX, BUNDLE_NAME_MAX, BUNDLE_TITLE_MAX, BUNDLE_VERSION_MAX,
             DOCUMENTS_FOLDER_MAX, LIBRARY_ICON_MAX, MIME_ENTRY_LEN, MIME_TYPE_MAX,
-            SYSTEM_LIBRARIES_DIR,
+            SERVICE_TYPE_ENTRY_LEN, SYSTEM_LIBRARIES_DIR,
         };
         let h = body("tairix_appinfo.h");
         assert!(h.contains("#ifndef TAIRIX_APPINFO_H"), "guard present");
@@ -5989,7 +6098,8 @@ mod tests {
             format!("#define TAIRIX_MIME_TYPE_MAX {MIME_TYPE_MAX}u"),
             format!("#define TAIRIX_MIME_ENTRY_LEN {MIME_ENTRY_LEN}u"),
             format!("#define TAIRIX_APPINFO_MAX_BROWSE {APPINFO_MAX_BROWSE}u"),
-            format!("#define TAIRIX_BROWSE_ENTRY_LEN {BROWSE_ENTRY_LEN}u"),
+            format!("#define TAIRIX_APPINFO_MAX_PUBLISH {APPINFO_MAX_PUBLISH}u"),
+            format!("#define TAIRIX_SERVICE_TYPE_ENTRY_LEN {SERVICE_TYPE_ENTRY_LEN}u"),
             format!("#define TAIRIX_LIBRARY_ICON_MAX {LIBRARY_ICON_MAX}u"),
             format!("#define TAIRIX_DOCUMENTS_FOLDER_MAX {DOCUMENTS_FOLDER_MAX}u"),
             format!(

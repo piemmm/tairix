@@ -29,10 +29,10 @@ use tairix_abi::reply::STATUS_REPLY_LEN;
 use tairix_abi::window_ipc::HostedSlot;
 use tairix_abi::window_ipc::{
     decode_authorised_output_reply, decode_clipboard_reply, decode_connect_reply,
-    decode_cursor_sets_reply, decode_drag_spot_reply, decode_drop_target_reply,
-    decode_hand_over_reply, decode_handle_reply, decode_menu_text_reply,
-    decode_notify_sources_reply, decode_offered_file_reply, decode_offered_items_reply,
-    decode_open_target_reply, decode_picked_file_reply, decode_picked_name_reply,
+    decode_cursor_sets_reply, decode_drop_target_reply, decode_hand_over_reply,
+    decode_handle_reply, decode_menu_text_reply, decode_notify_sources_reply,
+    decode_offered_file_reply, decode_offered_items_reply, decode_open_target_reply,
+    decode_path_reply, decode_picked_file_reply, decode_picked_name_reply,
     decode_screensaver_reply, decode_terrain_reply, decode_wallpapers_reply, AlertSeverity,
     AlertSpec, AppBar, AppMenu, AppMenuItemId, BundleRunPath, ClipboardKind, CursorShape,
     DocumentName, DragItems, DropOperation, HandOverOutcome, HandOverTarget, KeyboardMode,
@@ -41,10 +41,10 @@ use tairix_abi::window_ipc::{
     WallpaperPage, WindowEvent, WindowFurniture, WindowRegion, WindowRequest, WindowTitle,
     WindowView, CLIPBOARD_MAX_BYTES, DESKTOP_LAYER_MAX_PLATES, DROP_LANDING_MAX_WIRE_LEN,
     WINDOW_AUTHORISED_OUTPUT_REPLY_MAX, WINDOW_CLIPBOARD_REPLY_LEN, WINDOW_CONNECT_REPLY_LEN,
-    WINDOW_CURSOR_SETS_REPLY_MAX, WINDOW_DRAG_SPOT_REPLY_MAX, WINDOW_DROP_TARGET_REPLY_MAX,
-    WINDOW_HANDLE_REPLY_LEN, WINDOW_HAND_OVER_REPLY_LEN, WINDOW_MENU_TEXT_REPLY_MAX,
-    WINDOW_NOTIFY_SOURCES_REPLY_MAX, WINDOW_OFFERED_FILE_REPLY_MAX, WINDOW_OFFERED_ITEMS_REPLY_MAX,
-    WINDOW_OPEN_TARGET_REPLY_MAX, WINDOW_PICKED_FILE_REPLY_MAX, WINDOW_PICKED_NAME_REPLY_MAX,
+    WINDOW_CURSOR_SETS_REPLY_MAX, WINDOW_DROP_TARGET_REPLY_MAX, WINDOW_HANDLE_REPLY_LEN,
+    WINDOW_HAND_OVER_REPLY_LEN, WINDOW_MENU_TEXT_REPLY_MAX, WINDOW_NOTIFY_SOURCES_REPLY_MAX,
+    WINDOW_OFFERED_FILE_REPLY_MAX, WINDOW_OFFERED_ITEMS_REPLY_MAX, WINDOW_OPEN_TARGET_REPLY_MAX,
+    WINDOW_PATH_REPLY_MAX, WINDOW_PICKED_FILE_REPLY_MAX, WINDOW_PICKED_NAME_REPLY_MAX,
     WINDOW_SCREENSAVER_REPLY_MAX, WINDOW_TERRAIN_REPLY_MAX, WINDOW_WALLPAPERS_REPLY_MAX,
 };
 use tairix_abi::window_ipc::{
@@ -151,7 +151,7 @@ const REPLY_MAX: usize = widest(&[
     WINDOW_PICKED_NAME_REPLY_MAX,
     WINDOW_PICKED_FILE_REPLY_MAX,
     WINDOW_DROP_TARGET_REPLY_MAX,
-    WINDOW_DRAG_SPOT_REPLY_MAX,
+    WINDOW_PATH_REPLY_MAX,
     WINDOW_OFFERED_ITEMS_REPLY_MAX,
     WINDOW_OFFERED_FILE_REPLY_MAX,
     WINDOW_TERRAIN_REPLY_MAX,
@@ -800,6 +800,8 @@ pub enum PostedRequest {
     DropTarget,
     /// [`WindowClient::ask_picked_name`].
     PickedName,
+    /// [`WindowClient::ask_picked_path`].
+    PickedPath,
     /// [`WindowClient::ask_picked_files`].
     PickedFile,
     /// [`WindowClient::ask_offered_items`], a page of the drag it reads.
@@ -909,6 +911,7 @@ impl PostedRequest {
             Self::DragSpot(_) => "a drag's place",
             Self::DropTarget => "a drop's target",
             Self::PickedName => "a picked name",
+            Self::PickedPath => "a picked folder's path",
             Self::PickedFile => "a picked file",
             Self::OfferedItems(_) => "a drag's items",
             Self::Clipboard => "a paste",
@@ -1001,6 +1004,14 @@ pub enum Answer {
         window_id: u64,
         /// The name.
         name: Result<String, Errno>,
+    },
+    /// The path of the folder a folder-path pick chose
+    /// ([`WindowClient::ask_picked_path`]).
+    PickedPath {
+        /// The window that picked.
+        window_id: u64,
+        /// The folder's absolute path.
+        path: Result<String, Errno>,
     },
     /// The next file a folder pick delegated
     /// ([`WindowClient::ask_picked_files`]).
@@ -2302,8 +2313,9 @@ impl<T: WindowTransport> WindowClient<T> {
     ///
     /// The pick concludes asynchronously with a [`WindowEvent::FilePicked`]
     /// (carrying the one-shot `fd_redeem` handle), a
-    /// [`WindowEvent::FolderPicked`] or [`WindowEvent::SubtreePicked`] for the
-    /// folder purposes, or a [`WindowEvent::PickCancelled`] on the app's event
+    /// [`WindowEvent::FolderPicked`], [`WindowEvent::SubtreePicked`] or
+    /// [`WindowEvent::PathPicked`] for the folder purposes, or a
+    /// [`WindowEvent::PickCancelled`] on the app's event
     /// endpoint. The session refuses [`Errno::AlreadyExists`] while a pick is
     /// already pending on the window.
     ///
@@ -2314,6 +2326,7 @@ impl<T: WindowTransport> WindowClient<T> {
     /// [`WindowEvent::FilePicked`]: tairix_abi::window_ipc::WindowEvent::FilePicked
     /// [`WindowEvent::FolderPicked`]: tairix_abi::window_ipc::WindowEvent::FolderPicked
     /// [`WindowEvent::SubtreePicked`]: tairix_abi::window_ipc::WindowEvent::SubtreePicked
+    /// [`WindowEvent::PathPicked`]: tairix_abi::window_ipc::WindowEvent::PathPicked
     /// [`WindowEvent::PickCancelled`]: tairix_abi::window_ipc::WindowEvent::PickCancelled
     pub fn pick_file(&mut self, window_id: u64, purpose: PickPurpose) -> Result<(), Errno> {
         self.post_own(
@@ -2591,6 +2604,24 @@ impl<T: WindowTransport> WindowClient<T> {
             window_id,
             PostedRequest::PickedName,
             &WindowRequest::TakePickedName { window_id },
+            Carried::Nothing,
+        )
+    }
+
+    /// Ask for the path of the folder window `window_id`'s last folder-path
+    /// pick chose, once its [`WindowEvent::PathPicked`] has arrived, landing
+    /// as [`Answer::PickedPath`]. One-shot.
+    ///
+    /// # Errors
+    ///
+    /// A transport failure.
+    ///
+    /// [`WindowEvent::PathPicked`]: tairix_abi::window_ipc::WindowEvent::PathPicked
+    pub fn ask_picked_path(&mut self, window_id: u64) -> Result<(), Errno> {
+        self.post_own(
+            window_id,
+            PostedRequest::PickedPath,
+            &WindowRequest::TakePickedPath { window_id },
             Carried::Nothing,
         )
     }
@@ -4437,7 +4468,7 @@ fn read_answer<T: WindowTransport>(
         PostedRequest::DragSpot(serial) => Outcome::landed(Answer::DragSpot {
             window_id,
             serial,
-            folder: answer.and_then(decode_drag_spot_reply).and_then(owned),
+            folder: answer.and_then(decode_path_reply).and_then(owned),
         }),
         PostedRequest::DropTarget => Outcome::landed(Answer::DropTarget {
             window_id,
@@ -4455,6 +4486,10 @@ fn read_answer<T: WindowTransport>(
             name: answer
                 .and_then(decode_picked_name_reply)
                 .and_then(|name| owned(name.as_str())),
+        }),
+        PostedRequest::PickedPath => Outcome::landed(Answer::PickedPath {
+            window_id,
+            path: answer.and_then(decode_path_reply).and_then(owned),
         }),
         PostedRequest::PickedFile => {
             let file = answer
@@ -4662,6 +4697,7 @@ impl Answer {
             Self::DragSpot { window_id, .. }
             | Self::DropTarget { window_id, .. }
             | Self::PickedName { window_id, .. }
+            | Self::PickedPath { window_id, .. }
             | Self::PickedFile { window_id, .. }
             | Self::OfferedItems { window_id, .. }
             | Self::Clipboard { window_id, .. }

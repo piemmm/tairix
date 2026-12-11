@@ -93,7 +93,7 @@ use tairix_abi::session_ipc::{
 };
 use tairix_abi::settings_ipc::{
     decode_reply as decode_settings_reply, encode_read, encode_reply as encode_settings_reply,
-    encode_set, SettingsRequest, DOCUMENT_MAX, MAX_SETTINGS, NAME_MAX, SETTINGS_REPLY_MAX,
+    encode_set, Setting, SettingsRequest, DOCUMENT_MAX, MAX_SETTINGS, NAME_MAX, SETTINGS_REPLY_MAX,
     SETTINGS_REQUEST_MAX,
 };
 use tairix_abi::sound_cue::{
@@ -129,12 +129,12 @@ use tairix_abi::window_ipc::{
     DocumentsRefusal, MenuAnchor, MenuOwner, SystemTask, WINDOW_AUTHORISED_OUTPUT_REPLY_MAX,
 };
 use tairix_abi::window_ipc::{
-    decode_clipboard_reply, decode_connect_reply, decode_cursor_sets_reply, decode_drag_spot_reply,
+    decode_clipboard_reply, decode_connect_reply, decode_cursor_sets_reply,
     decode_drop_target_reply, decode_hand_over_reply, decode_handle_reply, decode_menu_text_reply,
     decode_notify_sources_reply, decode_offered_file_reply, decode_offered_items_reply,
-    decode_open_target_reply, decode_picked_name_reply, decode_wallpapers_reply,
-    encode_drag_spot_reply, encode_drop_target_reply, encode_offered_file_reply,
-    encode_offered_items_reply, encode_open_target_reply, encode_picked_name_reply, AlertButton,
+    decode_open_target_reply, decode_path_reply, decode_picked_name_reply, decode_wallpapers_reply,
+    encode_drop_target_reply, encode_offered_file_reply, encode_offered_items_reply,
+    encode_open_target_reply, encode_path_reply, encode_picked_name_reply, AlertButton,
     AlertButtonRole, AlertOutcome, AlertSeverity, AlertSpec, AppBar, AppBarClick, AppMenu,
     AppMenuEntry, AppMenuEntryText, AppMenuItem, AppMenuItemId, AppMenuLabel, AppMenuMark,
     AppMenuReason, AppMenuRole, AppMenuRow, AppMenuShortcut, AppMenuSymbol, ApplicationName,
@@ -1129,9 +1129,6 @@ fn exercise_discovery(bytes: &[u8]) {
         assert_eq!(again, Some((grant.publisher, grant.service.name.len())));
         Ok(())
     });
-    for index in 0..4 {
-        let _ = tairix_abi::browse_type_at(bytes, 0, 0, index);
-    }
     if let Ok(SocketDelivery::Link(event)) = SocketDelivery::parse(bytes) {
         let encoded = event.encode().expect("an accepted link event re-encodes");
         assert_eq!(&encoded[..], bytes);
@@ -1342,9 +1339,9 @@ fn exercise_window_ipc(bytes: &[u8]) {
         assert_eq!(&frame[..len], bytes);
     }
     // So does a drag spot.
-    if let Ok(folder) = decode_drag_spot_reply(bytes) {
-        let mut frame = [0u8; tairix_abi::window_ipc::WINDOW_DRAG_SPOT_REPLY_MAX];
-        let len = encode_drag_spot_reply(&mut frame, Ok(folder));
+    if let Ok(folder) = decode_path_reply(bytes) {
+        let mut frame = [0u8; tairix_abi::window_ipc::WINDOW_PATH_REPLY_MAX];
+        let len = encode_path_reply(&mut frame, Ok(folder));
         assert_eq!(&frame[..len], bytes);
     }
     // And the media type of a file another application drags.
@@ -1447,18 +1444,25 @@ fn exercise_settings_ipc(bytes: &[u8]) {
             assert_eq!(&frame[..len], bytes, "a read has one spelling");
         }
         Ok(SettingsRequest::Set { document, settings }) => {
-            let settings: std::vec::Vec<(&str, &str)> = settings.iter().collect();
+            let settings: std::vec::Vec<Setting<'_>> = settings.iter().collect();
             assert!(!settings.is_empty() && settings.len() <= MAX_SETTINGS);
-            let mut values = 0;
-            for (name, value) in &settings {
+            let (mut values, mut expected) = (0, 0);
+            for setting in &settings {
+                let (name, value) = (setting.name, setting.value);
+                let held = setting.expected.unwrap_or_default();
                 assert!(!name.is_empty() && name.len() <= NAME_MAX, "{name:?}");
                 assert!(
-                    !name.chars().chain(value.chars()).any(char::is_control),
-                    "{name:?} = {value:?}"
+                    !name
+                        .chars()
+                        .chain(value.chars())
+                        .chain(held.chars())
+                        .any(char::is_control),
+                    "{setting:?}"
                 );
                 values += value.len();
+                expected += held.len();
             }
-            assert!(values <= DOCUMENT_MAX);
+            assert!(values <= DOCUMENT_MAX && expected <= DOCUMENT_MAX);
             let mut frame = std::vec![0u8; SETTINGS_REQUEST_MAX];
             let len =
                 encode_set(document, &settings, &mut frame).expect("an accepted change re-encodes");
@@ -1606,6 +1610,41 @@ fn exercise_recorder_ipc(bytes: &[u8]) {
             .encode(&mut out)
             .expect("an accepted session message re-encodes");
         assert_eq!(&out[..len], bytes, "a session message is its own encoding");
+    }
+}
+
+/// Drive a manifest's browsed and published service-type tables on `bytes`
+/// (one arm of [`exercise`]): a third-party bundle authors its own, so every
+/// entry an accepted header names must decode or refuse, and one that
+/// decodes must be exactly the entry its type encodes to.
+fn exercise_service_types(bytes: &[u8]) {
+    use tairix_abi::appinfo::{service_type_entry, SERVICE_TYPE_ENTRY_LEN};
+    let Ok(header) = AppInfoHeader::from_bytes(bytes) else {
+        return;
+    };
+    let body = bytes.get(AppInfoHeader::WIRE_LEN..).unwrap_or(&[]);
+    let tables: [(usize, &dyn Fn(usize) -> Result<_, _>); 2] = [
+        (usize::from(header.browse_count), &|index| {
+            tairix_abi::browse_type_at(body, &header, index)
+        }),
+        (usize::from(header.publish_count), &|index| {
+            tairix_abi::publish_type_at(body, &header, index)
+        }),
+    ];
+    for (count, entry_at) in tables {
+        for index in 0..=count {
+            let Ok(service) = entry_at(index) else {
+                continue;
+            };
+            assert!(index < count, "no entry past the count");
+            let entry = service_type_entry(&service).expect("a decoded type re-encodes");
+            let at = service.name.as_ptr().addr() - body.as_ptr().addr() - 2;
+            assert_eq!(
+                &body[at..at + SERVICE_TYPE_ENTRY_LEN],
+                entry,
+                "an entry is its type's own encoding"
+            );
+        }
     }
 }
 
@@ -1822,6 +1861,7 @@ fn exercise(bytes: &[u8]) {
     exercise_net_socket(bytes);
     exercise_net_channel(bytes);
     exercise_discovery(bytes);
+    exercise_service_types(bytes);
     exercise_netshare(bytes);
     exercise_netattach(bytes);
     exercise_imageattach(bytes);
@@ -2933,7 +2973,10 @@ fn structured_settings_frames_with_corrupted_fields_never_panic() {
     let mut change = std::vec![0u8; SETTINGS_REQUEST_MAX];
     let len = encode_set(
         network,
-        &[("wan.ipv4.method", "static"), ("wan.ipv4.gateway", "")],
+        &[
+            Setting::new("wan.ipv4.method", "static").expecting("dhcp"),
+            Setting::new("wan.ipv4.gateway", ""),
+        ],
         &mut change,
     )
     .expect("the change encodes");
@@ -2952,9 +2995,26 @@ fn structured_settings_frames_with_corrupted_fields_never_panic() {
 
 #[test]
 fn structured_discovery_inputs_with_corrupted_fields_never_panic() {
+    let mut seeds = discovery_request_seeds();
+    seeds.push(discovery_reply_seed());
+    for verb in ["browse", "publish"] {
+        seeds.push(
+            format!(
+                "{verb} os.tairix.dns-sd 0101010101010101010101010101010101010101010101010101010101010101 _ipp._tcp\n"
+            )
+            .into_bytes(),
+        );
+    }
+    for mut seed in seeds {
+        exercise(&seed);
+        each_bit_flipped(&mut seed, exercise);
+    }
+}
+
+/// One discovery request of each kind, encoded.
+fn discovery_request_seeds() -> Vec<Vec<u8>> {
     use tairix_abi::discovery_ipc::{
-        Answer, Change, CollectWriter, DiscoveryRequest, Entry, Families, Membership, Query,
-        ServiceTypeField, Transport,
+        DiscoveryRequest, Families, Query, ServiceTypeField, Transport,
     };
     let mut seeds: Vec<Vec<u8>> = Vec::new();
     for request in [
@@ -2983,12 +3043,28 @@ fn structured_discovery_inputs_with_corrupted_fields_never_panic() {
             session: 1,
             capacity: 8192,
         },
+        DiscoveryRequest::Publish {
+            session: 1,
+            instance: b"Hall Printer",
+            service: ServiceTypeField {
+                name: b"ipp",
+                transport: Transport::Tcp,
+            },
+            port: 631,
+            txt: b"\x06rp=ipp",
+        },
     ] {
         let mut buf = vec![0u8; 512];
         let len = request.encode(&mut buf).expect("encodes");
         buf.truncate(len);
         seeds.push(buf);
     }
+    seeds
+}
+
+/// A collect reply holding one entry of each kind.
+fn discovery_reply_seed() -> Vec<u8> {
+    use tairix_abi::discovery_ipc::{Answer, Change, CollectWriter, Entry, Membership, Standing};
     let mut reply = vec![0u8; 512];
     let mut writer = CollectWriter::new(&mut reply).expect("room");
     let mut interface = [0u8; 16];
@@ -3022,17 +3098,26 @@ fn structured_discovery_inputs_with_corrupted_fields_never_panic() {
             },
         })
         .expect("fits");
+    for standing in [
+        Standing::Live {
+            label: b"Hall",
+            host: b"alpha-2",
+        },
+        Standing::Lapsed,
+        Standing::Conflicted,
+    ] {
+        writer
+            .push(&Entry::Publication {
+                request: 5,
+                interface,
+                standing,
+            })
+            .expect("fits");
+    }
+    writer.push(&Entry::Released { request: 5 }).expect("fits");
     let len = writer.finish(true);
     reply.truncate(len);
-    seeds.push(reply);
-    seeds.push(
-        b"browse os.tairix.dns-sd 0101010101010101010101010101010101010101010101010101010101010101 _ipp._tcp\n"
-            .to_vec(),
-    );
-    for mut seed in seeds {
-        exercise(&seed);
-        each_bit_flipped(&mut seed, exercise);
-    }
+    reply
 }
 
 /// Every bit of every canonical `netshare-v1` frame, flipped: random bytes
@@ -3424,6 +3509,10 @@ fn structured_elevate_requests_with_corrupted_fields_never_panic() {
             program: tairix_abi::recorder_ipc::RECORDER_RUN_PATH,
         },
         ElevateRequest::Verify {
+            password: Secret::new("hunter2"),
+        },
+        ElevateRequest::VerifyAccount {
+            username: "ada",
             password: Secret::new("hunter2"),
         },
         ElevateRequest::Authorisers {
@@ -5076,9 +5165,11 @@ fn structured_network_reports_with_corrupted_fields_never_panic() {
         slots[..addrs.len()].copy_from_slice(addrs);
         NetInterfaceStateRecord {
             name: bytes,
+            kind: tairix_abi::net_ipc::NetIfKind::Ethernet,
             link_up,
             addr_count: u8::try_from(addrs.len()).expect("a few"),
             addrs: slots,
+            discovery: tairix_abi::net_ipc::DiscoveryPosture::Browse,
         }
     };
     let v4 = NetIfAddr {
@@ -5086,6 +5177,7 @@ fn structured_network_reports_with_corrupted_fields_never_panic() {
         prefix: 24,
         state: NetAddrState::Preferred,
         addr: [10, 0, 2, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        temporary: false,
     };
     let v6 = NetIfAddr {
         family: NetAddrFamily::V6,
@@ -5094,6 +5186,7 @@ fn structured_network_reports_with_corrupted_fields_never_panic() {
         addr: [
             0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x50, 0x54, 0, 0xff, 0xfe, 0x12, 0x34, 0x56,
         ],
+        temporary: false,
     };
     let report = NetworkReport::measured(&[
         interface(b"eth0", true, &[v4, v6]),
@@ -5278,10 +5371,14 @@ fn dir_change_batches_with_flipped_bits_round_trip_or_are_refused() {
         name: b"report.txt",
         content_gen: 0,
     };
-    let changes = [DirChange::Present(entry), DirChange::Absent(b"old.log")];
+    let changes = [
+        DirChange::Present(entry),
+        DirChange::Absent(b"old.log"),
+        DirChange::Arrived(entry),
+    ];
     let mut canonical = vec![0u8; 512];
     let mut at =
-        DirChangeBatch::encode_header(&mut canonical, tairix_abi::DirWatchStatus::Changes, true, 2)
+        DirChangeBatch::encode_header(&mut canonical, tairix_abi::DirWatchStatus::Changes, true, 3)
             .expect("header");
     for change in &changes {
         at += change.encode_into(&mut canonical[at..]).expect("record");

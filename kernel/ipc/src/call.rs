@@ -133,6 +133,9 @@ enum BindAuthority {
     SeatLease,
     /// A serve the kernel accepted, for an id in the served range.
     ServedVolume,
+    /// The handler attested the creator a driver loaded from this service's
+    /// class of the driver store.
+    Driver(tairix_abi::ipc::DriverService),
 }
 
 impl BindAuthority {
@@ -142,6 +145,7 @@ impl BindAuthority {
             Self::Capability => "capability",
             Self::SeatLease => "seat-lease",
             Self::ServedVolume => "served-volume",
+            Self::Driver(_) => "driver",
         }
     }
 }
@@ -950,7 +954,9 @@ impl CallEndpoint {
     /// creator must hold every required receive capability, and a
     /// restricted-**sender** endpoint still demands
     /// `CAP_IPC_BIND_PRIVILEGED` — the attestation substitutes only for
-    /// the reserved-id half of the gate.
+    /// the reserved-id half of the gate, and only for an id the seat owns
+    /// (`tairix_abi::ipc::EndpointOwner::Seat`): any other is refused
+    /// [`Errno::PermissionDenied`].
     ///
     /// # Errors
     ///
@@ -972,6 +978,42 @@ impl CallEndpoint {
             limits,
             queue_limit,
             BindAuthority::SeatLease,
+            audit,
+        )
+    }
+
+    /// Create a call endpoint on a rendezvous a class of drivers serves,
+    /// for a creator the *syscall handler* kernel-attested to be a driver the
+    /// kernel loaded from `service`'s class of the driver store. The
+    /// attestation stands only for an id `service` owns
+    /// (`tairix_abi::ipc::EndpointOwner::Driver`); everything else is
+    /// [`Self::create`], the privilege included.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create`].
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the public constructors' inputs plus the service the handler attested"
+    )]
+    pub fn create_driver_attested<S: Sink + ?Sized>(
+        id: EndpointId,
+        creator: &TaskCapabilities,
+        required_send_caps: CapabilitySet,
+        required_recv_caps: CapabilitySet,
+        limits: CallEndpointLimits,
+        queue_limit: u64,
+        service: tairix_abi::ipc::DriverService,
+        audit: &S,
+    ) -> Result<Self, Errno> {
+        Self::create_gated(
+            id,
+            creator,
+            required_send_caps,
+            required_recv_caps,
+            limits,
+            queue_limit,
+            BindAuthority::Driver(service),
             audit,
         )
     }
@@ -1034,6 +1076,49 @@ impl CallEndpoint {
         );
     }
 
+    /// Whether `authority` entitles `creator` to bind `id` with senders
+    /// required to hold `required_send_caps`.
+    ///
+    /// A reserved id is bound only for its owner. A restricted-sender
+    /// endpoint is privileged unless the kernel made it for a serve it
+    /// accepted, and so is a reserved id unless the handler kernel-attested
+    /// the live seat lease that owns it. An attestation stands only for an id
+    /// the owner it attests holds.
+    fn may_bind(
+        id: EndpointId,
+        creator: &TaskCapabilities,
+        required_send_caps: CapabilitySet,
+        authority: BindAuthority,
+    ) -> bool {
+        let seat_attested = matches!(authority, BindAuthority::SeatLease);
+        let driver = match authority {
+            BindAuthority::Driver(service) => Some(service),
+            _ => None,
+        };
+        let owner = tairix_abi::ipc::reserved_owner(id.0);
+        let attested_owner = match authority {
+            BindAuthority::SeatLease => Some(tairix_abi::ipc::EndpointOwner::Seat),
+            BindAuthority::Driver(service) => Some(tairix_abi::ipc::EndpointOwner::Driver(service)),
+            BindAuthority::Capability | BindAuthority::ServedVolume => None,
+        };
+        if attested_owner.is_some() && owner != attested_owner {
+            return false;
+        }
+        let binder = tairix_abi::ipc::Binder {
+            pid: creator.process().0,
+            uid: creator.owner().0,
+            seat: seat_attested,
+            driver,
+        };
+        let not_owner = owner.is_some_and(|owner| !owner.admits(binder));
+        let sender_unauthorized =
+            !required_send_caps.is_empty() && !matches!(authority, BindAuthority::ServedVolume);
+        let reserved_unauthorized = owner.is_some() && !seat_attested;
+        !not_owner
+            && (!(sender_unauthorized || reserved_unauthorized)
+                || creator.has(tairix_abi::CapabilityId::IPC_BIND_PRIVILEGED))
+    }
+
     /// The one create path the public constructors share, `authority` saying
     /// what entitles the creator to bind `id`.
     #[allow(
@@ -1090,24 +1175,8 @@ impl CallEndpoint {
             return Err(Errno::OutOfRange);
         }
 
-        if !required_recv_caps.is_subset_of(creator.effective()) {
-            record(audit, AuditEvent::CallEndpointCreateDenied, &[id_field]);
-            return Err(Errno::PermissionDenied);
-        }
-
-        // A reserved id is bound only for its owner. A restricted-sender
-        // endpoint is privileged unless the kernel made it for a serve it
-        // accepted, and so is a reserved id unless the handler
-        // kernel-attested the live seat lease that owns it.
-        let seat_attested = matches!(authority, BindAuthority::SeatLease);
-        let owner = tairix_abi::ipc::reserved_owner(id.0);
-        let not_owner = owner.is_some_and(|owner| !owner.admits(creator.owner().0, seat_attested));
-        let sender_unauthorized =
-            !required_send_caps.is_empty() && !matches!(authority, BindAuthority::ServedVolume);
-        let reserved_unauthorized = owner.is_some() && !seat_attested;
-        if not_owner
-            || ((sender_unauthorized || reserved_unauthorized)
-                && !creator.has(tairix_abi::CapabilityId::IPC_BIND_PRIVILEGED))
+        if !required_recv_caps.is_subset_of(creator.effective())
+            || !Self::may_bind(id, creator, required_send_caps, authority)
         {
             record(audit, AuditEvent::CallEndpointCreateDenied, &[id_field]);
             return Err(Errno::PermissionDenied);
@@ -1174,18 +1243,20 @@ impl CallEndpoint {
                 AuditEvent::CallEndpointCreated,
                 &[id_field, server_field],
             ),
-            BindAuthority::SeatLease | BindAuthority::ServedVolume => record(
-                audit,
-                AuditEvent::CallEndpointCreated,
-                &[
-                    id_field,
-                    server_field,
-                    Field {
-                        key: "bind",
-                        value: tairix_log::FieldValue::Str(authority.as_str()),
-                    },
-                ],
-            ),
+            BindAuthority::SeatLease | BindAuthority::ServedVolume | BindAuthority::Driver(_) => {
+                record(
+                    audit,
+                    AuditEvent::CallEndpointCreated,
+                    &[
+                        id_field,
+                        server_field,
+                        Field {
+                            key: "bind",
+                            value: tairix_log::FieldValue::Str(authority.as_str()),
+                        },
+                    ],
+                )
+            }
         };
     }
 
@@ -2998,13 +3069,12 @@ mod tests {
                 Some(Errno::PermissionDenied)
             );
         }
-        let system = task_as(2, SYSTEM_UID, &privileged);
+        let system = task_as(0x2000, SYSTEM_UID, &privileged);
         assert_eq!(
             bind(tairix_abi::settings_ipc::SETTINGS_ENDPOINT, &system, &sink).err(),
             Some(Errno::PermissionDenied),
             "the system account is no service's"
         );
-        assert!(bind(tairix_abi::rtc_ipc::RTC_ENDPOINT, &system, &sink).is_ok());
         let settingsd = task_as(3, SETTINGSD_UID, &[]);
         assert_eq!(
             bind(
@@ -3018,10 +3088,121 @@ mod tests {
         );
     }
 
-    /// A rendezvous whose service has no account is bound by nobody, and a
-    /// seat's channel by nobody but the lease holder.
+    fn bind_as_driver(
+        id: u64,
+        creator: &TaskCapabilities,
+        service: tairix_abi::ipc::DriverService,
+        sink: &RecordingSink,
+    ) -> Result<CallEndpoint, Errno> {
+        CallEndpoint::create_driver_attested(
+            EndpointId(id),
+            creator,
+            CapabilitySet::empty(),
+            CapabilitySet::empty(),
+            CallEndpointLimits {
+                max_request: 64,
+                max_reply: 64,
+                per_sender: 1,
+            },
+            tairix_abi::RLIMIT_INFINITY,
+            service,
+            sink,
+        )
+    }
+
+    /// Every driver runs as the system account, so the account proves no
+    /// driver-served rendezvous, init's, or the kernel's: each is bound only
+    /// by the holder the kernel proves.
+    ///
+    /// Regression: any process running as the system account with the
+    /// privilege could take the clock, display, mailbox and RAID rendezvous,
+    /// and init's service-control endpoints.
     #[test]
-    fn an_unowned_or_seat_rendezvous_refuses_the_privilege_alone() {
+    fn the_system_account_alone_binds_no_driver_init_or_kernel_rendezvous() {
+        use tairix_abi::ipc::DriverService;
+        use tairix_abi::process::{FIRST_DRAWN_PID, INIT_PID};
+        use tairix_abi::system_account::{SYSTEM_UID, THERMALD_UID};
+        let sink = RecordingSink::new();
+        let privileged = [CapabilityId::IPC_BIND_PRIVILEGED];
+        let driver = task_as(FIRST_DRAWN_PID + 9, SYSTEM_UID, &privileged);
+        for id in [
+            tairix_abi::rtc_ipc::RTC_ENDPOINT,
+            tairix_abi::display_ipc::DISPLAY_ENDPOINT,
+            tairix_abi::mailbox_ipc::MAILBOX_ENDPOINT,
+            tairix_abi::raid_ipc::RAID_REGISTRY_ENDPOINT,
+            tairix_abi::raid_admin::RAID_CONTROL_ENDPOINT,
+            tairix_abi::service_control::SERVICE_CONTROL_ENDPOINT,
+            tairix_abi::driver_store::DRIVER_STORE_ENDPOINT,
+        ] {
+            assert_eq!(
+                bind(id, &driver, &sink).err(),
+                Some(Errno::PermissionDenied),
+                "{id:#x}"
+            );
+        }
+        let rtc = tairix_abi::rtc_ipc::RTC_ENDPOINT;
+        assert_eq!(
+            bind_as_driver(rtc, &driver, DriverService::Display, &sink).err(),
+            Some(Errno::PermissionDenied),
+            "a display driver is no clock's"
+        );
+        assert!(bind_as_driver(rtc, &driver, DriverService::Rtc, &sink).is_ok());
+        let unprivileged = task_as(FIRST_DRAWN_PID + 10, SYSTEM_UID, &[]);
+        assert_eq!(
+            bind_as_driver(
+                tairix_abi::display_ipc::DISPLAY_ENDPOINT,
+                &unprivileged,
+                DriverService::Display,
+                &sink
+            )
+            .err(),
+            Some(Errno::PermissionDenied),
+            "the class does not waive the privilege"
+        );
+        let service = task_as(FIRST_DRAWN_PID + 11, THERMALD_UID, &privileged);
+        assert_eq!(
+            bind_as_driver(
+                tairix_abi::display_ipc::DISPLAY_ENDPOINT,
+                &service,
+                DriverService::Display,
+                &sink
+            )
+            .err(),
+            Some(Errno::PermissionDenied)
+        );
+        assert_eq!(
+            bind_as_driver(
+                tairix_abi::settings_ipc::SETTINGS_ENDPOINT,
+                &driver,
+                DriverService::Display,
+                &sink
+            )
+            .err(),
+            Some(Errno::PermissionDenied),
+            "an attestation stands only for its own class's rendezvous"
+        );
+
+        let init = task_as(INIT_PID, SYSTEM_UID, &privileged);
+        assert!(bind(
+            tairix_abi::service_control::SERVICE_CONTROL_ENDPOINT,
+            &init,
+            &sink
+        )
+        .is_ok());
+        let kernel = task_as(FIRST_DRAWN_PID - 0x10, SYSTEM_UID, &privileged);
+        assert!(bind(
+            tairix_abi::driver_store::DRIVER_STORE_ENDPOINT,
+            &kernel,
+            &sink
+        )
+        .is_ok());
+    }
+
+    /// A rendezvous another account owns is not the system account's however
+    /// privileged, and a seat's channel is bound by nobody but the lease
+    /// holder.
+    #[test]
+    fn another_account_s_or_a_seat_s_rendezvous_refuses_the_privilege_alone() {
         let sink = RecordingSink::new();
         let system = task_as(
             1,
@@ -3037,6 +3218,49 @@ mod tests {
                 Some(Errno::PermissionDenied)
             );
         }
+    }
+
+    /// A seat lease attests only the seat's own channels: an account's
+    /// rendezvous asked for under one still needs the privilege.
+    ///
+    /// Regression: the lease waived the privilege for any reserved id the
+    /// creator's account owned.
+    #[test]
+    fn a_seat_lease_waives_nothing_for_an_account_s_rendezvous() {
+        use tairix_abi::system_account::{JOURNALD_UID, SETTINGSD_UID};
+        let sink = RecordingSink::new();
+        let limits = CallEndpointLimits {
+            max_request: 64,
+            max_reply: 64,
+            per_sender: 8,
+        };
+        let attested = |id, creator: &TaskCapabilities| {
+            CallEndpoint::create_seat_attested(
+                EndpointId(id),
+                creator,
+                CapabilitySet::empty(),
+                CapabilitySet::empty(),
+                limits,
+                tairix_abi::RLIMIT_INFINITY,
+                &sink,
+            )
+            .err()
+        };
+        let settingsd = task_as(1, SETTINGSD_UID, &[]);
+        assert_eq!(
+            attested(tairix_abi::settings_ipc::SETTINGS_ENDPOINT, &settingsd),
+            Some(Errno::PermissionDenied)
+        );
+        let journald = task_as(2, JOURNALD_UID, &[]);
+        assert_eq!(
+            attested(tairix_abi::log_ingress::LOG_INGRESS_ENDPOINT, &journald),
+            Some(Errno::PermissionDenied)
+        );
+        assert_eq!(
+            attested(tairix_abi::window_ipc::WINDOW_ENDPOINT, &settingsd),
+            None,
+            "the seat's own channel is the lease's to bind"
+        );
     }
 
     #[test]

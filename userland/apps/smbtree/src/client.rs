@@ -230,6 +230,15 @@ fn list_shares(
             };
             match lister.shares(connect, ask.special) {
                 Ok(shares) => write_shares(&shown, &shares, ask, out)?,
+                // True of every host, so no other is asked a password for.
+                Err(
+                    why @ (tairix_netshare::Error::Unavailable
+                    | tairix_netshare::Error::NotPermitted),
+                ) => {
+                    report_failure(err, OWN_WORD, format_args!("{why}."))
+                        .map_err(SmbtreeError::Output)?;
+                    return Ok(1);
+                }
                 Err(why) => {
                     status = 1;
                     report_failure(err, OWN_WORD, format_args!("{shown}: {why}."))

@@ -87,8 +87,8 @@ pub enum Category {
     Accessibility,
     /// Language, region and civil time.
     Language,
-    /// Network shares, the security they are reached with, and what this
-    /// machine offers others.
+    /// What this computer offers other computers, and the network shares it
+    /// reaches.
     Sharing,
     /// Accounts and groups.
     Users,
@@ -158,9 +158,14 @@ pub enum Pane {
     Accessibility,
     /// Language, region and time zone.
     Language,
-    /// The network shares connected, the oldest SMB version they are reached
-    /// with, and what this computer offers others.
+    /// The services other computers reach, each turned on or off.
     Sharing,
+    /// The folders this computer shares, who reaches each, and each account's
+    /// SMB sign-in.
+    FileSharing,
+    /// The network shares connected and the oldest SMB version they are
+    /// reached with.
+    NetworkShares,
     /// Accounts, groups and their grants.
     Users,
     /// Each mounted volume and how full it is.
@@ -707,14 +712,12 @@ const WALLPAPER_SETTINGS: &[&str] = &[
     Chooser::Wallpaper.label(),
 ];
 
-/// The Sharing pane's searchable settings: the floor it stages, then what its
-/// discovered plates draw.
-const SHARING_SETTINGS: &[&str] = &[
+/// The Network Shares pane's searchable settings: the floor it stages, then
+/// what its discovered plate draws.
+const NETWORK_SHARES_SETTINGS: &[&str] = &[
     MachineSetting::SmbFloor.label(),
     crate::sharing::SHARING_FACTS[0],
     crate::sharing::SHARING_FACTS[1],
-    crate::sharing::SHARING_FACTS[2],
-    crate::sharing::SHARING_FACTS[3],
 ];
 
 /// The Files pane's settings, as its rows label them.
@@ -998,14 +1001,32 @@ pub const CATEGORIES: &[CategoryRow] = &[
         label: "Sharing",
         icon: IconKind::Sharing,
         group: Group::Connections,
-        panes: &[PaneRow {
-            pane: Pane::Sharing,
-            name: "sharing",
-            title: "Sharing",
-            icon: None,
-            backing: PaneBacking::Composed(PaneContent::Form(Composition::Sharing)),
-            settings: SHARING_SETTINGS,
-        }],
+        panes: &[
+            PaneRow {
+                pane: Pane::Sharing,
+                name: "sharing",
+                title: "Sharing",
+                icon: Some(IconKind::SharingServices),
+                backing: PaneBacking::Composed(PaneContent::Form(Composition::SharingServices)),
+                settings: crate::services::SERVICES_FACTS,
+            },
+            PaneRow {
+                pane: Pane::FileSharing,
+                name: "file-sharing",
+                title: "File Sharing",
+                icon: Some(IconKind::FileSharing),
+                backing: PaneBacking::Composed(PaneContent::Form(Composition::FileSharing)),
+                settings: crate::fileshare::FILE_SHARING_FACTS,
+            },
+            PaneRow {
+                pane: Pane::NetworkShares,
+                name: "network-shares",
+                title: "Network Shares",
+                icon: Some(IconKind::NetworkShares),
+                backing: PaneBacking::Composed(PaneContent::Form(Composition::NetworkShares)),
+                settings: NETWORK_SHARES_SETTINGS,
+            },
+        ],
     },
     CategoryRow {
         category: Category::Keyboard,

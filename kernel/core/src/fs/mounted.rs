@@ -98,7 +98,7 @@ use super::node::{
 };
 use super::path::{parse_link_target, spell, Path};
 use super::perm::{Access, CreateMode, Credentials, Judged, Metadata};
-use super::service::{FilesystemService, LookedUp, Opened, ReaddirEntry};
+use super::service::{FilesystemService, LookedUp, NameGate, Opened, ReaddirEntry};
 use super::vfs::{
     canonical_answer, canonicalising, spell_canonical, vacancy, CatalogEnd, Drivers, Kept, Landing,
     MountUse, Posture, Resolution, Serve, Spelling,
@@ -837,6 +837,11 @@ impl<F: FilesystemWrite + Send + 'static> LateFilesystem<F> {
             .lock()
             .by_instance(instance)
             .map(|e| (Arc::clone(&e.driver), e.volume_id))
+    }
+
+    /// The class of the volume registered as `instance`, while it is.
+    fn class_of(&self, instance: u64) -> Option<VolumeClass> {
+        self.drivers.lock().by_instance(instance).map(|e| e.class)
     }
 
     /// The watch table the registration numbered `instance` claimed, while it
@@ -2295,6 +2300,10 @@ where
     fn volume(served: &Self::Facts) -> [u8; 16] {
         served.volume_id
     }
+
+    fn leases(served: &Self::Facts) -> Option<&Arc<VolumeNodes>> {
+        Some(&served.nodes)
+    }
 }
 
 /// Pin `node`, of `kind`, which `fs` serves under the registration `nodes`.
@@ -2961,6 +2970,7 @@ where
         at: At<'_>,
         flags: UnlinkFlags,
         expect: Option<&NodeExpect>,
+        gate: NameGate<'_>,
     ) -> Result<(), Errno> {
         let expect = unlink_expecting(flags, expect)?;
         self.resolved(
@@ -2969,11 +2979,13 @@ where
             Way::to(at, FinalLink::Keep),
             MountUse::Write,
             |_, fs, served, cred, landing| {
+                let gated = |node: NodeId| gate(&served.nodes, node);
                 DelegatedFs::bind(fs, &landing.projection).remove_at(
                     cred,
                     landing.walk,
                     flags.is_directory_only(),
                     expect.map(|expect| expect.on(served.volume_id)),
+                    &gated,
                 )
             },
             |_, _, _| Err(VfsError::ReadOnly),
@@ -3059,6 +3071,7 @@ where
         dst: At<'_>,
         flags: RenameFlags,
         expect: Option<&NodeExpect>,
+        gate: NameGate<'_>,
     ) -> Result<(), Errno> {
         let expect = rename_expecting(flags, expect)?;
         let (vfs, groups) = self.acting_in(uid)?;
@@ -3067,7 +3080,7 @@ where
         let from = Resolution::new(vfs, src, keep, Spelling::Unkept).map_err(VfsError::to_errno)?;
         let to = Resolution::new(vfs, dst, keep, Spelling::Unkept).map_err(VfsError::to_errno)?;
         let mut drivers = Registry { mount: self.mount };
-        vfs.rename_between(&cred, &mut drivers, from, to, flags, expect, None)
+        vfs.rename_between(&cred, &mut drivers, from, to, flags, expect, None, gate)
             .map_err(VfsError::to_errno)
     }
 
@@ -3079,6 +3092,7 @@ where
         dst: At<'_>,
         moving: &NodeExpect,
         replacing: &NodeExpect,
+        gate: NameGate<'_>,
     ) -> Result<(), Errno> {
         let moving = node_alone(moving)?;
         let replacing = node_alone(replacing)?;
@@ -3096,6 +3110,7 @@ where
             RenameFlags::empty(),
             Some(moving),
             Some(replacing),
+            gate,
         )
         .map_err(VfsError::to_errno)
     }
@@ -3355,6 +3370,18 @@ where
     fn stat_node(&self, node: &NodeHandle, who: &Acting<'_>) -> Result<FileStat, Errno> {
         self.with_node(node, who, |held, _, volume| {
             Ok(file_stat(&held.into_info(), volume))
+        })
+    }
+
+    fn lease_node(&self, node: &NodeHandle, raise: &mut dyn FnMut(&FileStat)) -> Result<(), Errno> {
+        if self.mount.class_of(node.node.instance()) == Some(VolumeClass::Network) {
+            return Err(Errno::NotSupported);
+        }
+        self.with_live(node, |fs, volume| {
+            let held = HeldNode::of(fs, node.node.pinned(), &node.projection)
+                .map_err(VfsError::to_errno)?;
+            raise(&file_stat(&held.into_info(), volume));
+            Ok(())
         })
     }
 

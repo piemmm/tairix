@@ -27,7 +27,10 @@ const FIRST_SEED: u32 = 1;
 /// `clock`, the C locale, every signal's handler the default, the random
 /// number generator seeded with one, the heap's first region, which the
 /// library kernel's stack chunks are claimed from from now on, and the
-/// streams.
+/// streams. A module's library, as RISC OS 5.30's, begins no heap, though
+/// its stack chunks are claimed through it too, and lays its streams only
+/// where called in a privileged mode, leaving them as they are where called
+/// from its application.
 pub(super) fn clib_initialise(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     let statics = context::statics_at(os, regs.r[10])?;
     let lists = [AT_EXIT, AT_QUICK_EXIT].map(|list| [list.count, list.more]);
@@ -46,13 +49,22 @@ pub(super) fn clib_initialise(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fa
     locale::start_in_c(os, statics)?;
     signal::start(os, statics)?;
     stdlib::seed(os, statics, FIRST_SEED)?;
-    if alloc::begin(os, statics)? {
+    let module = statics.read(os, kernel_at::MODULE)? != 0;
+    let heaped = if module {
+        alloc::leave_unbegun(os, statics)?;
+        true
+    } else {
+        alloc::begin(os, statics)?
+    };
+    if heaped {
         let claim = context::routine(os, Routine::HeapAlloc)?;
         let free = context::routine(os, Routine::HeapFree)?;
         statics.write(os, kernel_at::ALLOC, claim)?;
         statics.write(os, kernel_at::FREE, free)?;
     }
-    stream::start(os, statics)?;
+    if !module || os.caller_privileged() {
+        stream::start(os, statics)?;
+    }
     regs.r[0] = 0;
     Ok(())
 }
@@ -327,15 +339,15 @@ pub(super) fn finalise(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
 }
 
 /// `_clib_finalisemodule(pw)`: a module's library finalised — the functions
-/// `atexit` registered called, its streams closed, its heap given back to
-/// the RMA — and the workspace its private word points to freed, the word
-/// cleared so the kernel, which frees what a dead module's private word
+/// `atexit` registered called, its streams closed and their extra blocks
+/// given back — and the workspace its private word points to freed, the
+/// word cleared so the kernel, which frees what a dead module's private word
 /// points to, frees nothing twice.
 pub(super) fn clib_finalisemodule(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     let statics = context::statics_at(os, regs.r[10])?;
     call_atexit(os, statics, regs)?;
     stream::close_all(os, statics)?;
-    alloc::release(os, statics)?;
+    stream::give_back_extras(os, statics)?;
     let private = regs.r[0];
     let workspace = os.as_caller().read_word(private)?;
     if workspace != 0 {

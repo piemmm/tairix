@@ -41,6 +41,11 @@ use crate::{Errno, DRIVER_MANIFEST_MAX_BIND_KEYS};
 /// bundle lives beneath it, at `<class>[_<subtype>]/<leaf>/Run`.
 pub const DRIVER_STORE_PATH: &str = "/System/Drivers";
 
+/// [`DRIVER_STORE_PATH`] relative to the root of a dedicated `/System`
+/// volume, whose own root *is* `/System`: where a scan of that volume finds
+/// the store, and so where the drivers it loads are named from.
+pub const SYSTEM_VOLUME_STORE_PATH: &str = DRIVER_STORE_PATH.split_at(SYSTEM_VIEW.len()).1;
+
 /// Well-known kernel-owned call-endpoint id of the read-only `/System`
 /// driver-store service (Design D D2b).
 ///
@@ -86,9 +91,15 @@ pub enum SystemConfigFile {
     /// `network.conf` — the per-interface network configuration (`match.*`
     /// binding, static addressing, bonds).
     Network = 1,
+    /// `shares.conf` — the folders this computer shares over SMB, and who
+    /// reaches each (`plans/SHARING.md` §4).
+    Sharing = 2,
 }
 
 impl SystemConfigFile {
+    /// Every document.
+    pub const ALL: [Self; 3] = [Self::System, Self::Network, Self::Sharing];
+
     /// The wire discriminant.
     #[must_use]
     pub const fn as_u8(self) -> u8 {
@@ -102,6 +113,7 @@ impl SystemConfigFile {
         match value {
             0 => Some(Self::System),
             1 => Some(Self::Network),
+            2 => Some(Self::Sharing),
             _ => None,
         }
     }
@@ -112,6 +124,7 @@ impl SystemConfigFile {
         match self {
             Self::System => "/System/Settings/Configuration/system.conf",
             Self::Network => "/System/Settings/Network/network.conf",
+            Self::Sharing => "/System/Settings/Sharing/shares.conf",
         }
     }
 
@@ -121,6 +134,7 @@ impl SystemConfigFile {
         match self {
             Self::System => "/System/Settings/Configuration",
             Self::Network => "/System/Settings/Network",
+            Self::Sharing => "/System/Settings/Sharing",
         }
     }
 
@@ -130,6 +144,18 @@ impl SystemConfigFile {
         match self {
             Self::System => "/System/Defaults/Configuration/system.conf",
             Self::Network => "/System/Defaults/Network/network.conf",
+            Self::Sharing => "/System/Defaults/Sharing/shares.conf",
+        }
+    }
+
+    /// The longest the document may be: what its engine's parser admits, and
+    /// so what a reader of it needs room for. A validation bound, not a
+    /// capacity.
+    #[must_use]
+    pub const fn max_len(self) -> usize {
+        match self {
+            Self::System => 4096,
+            Self::Network | Self::Sharing => 16 * 1024,
         }
     }
 
@@ -182,6 +208,21 @@ impl SystemConfigFile {
         self.default_path().split_at(SYSTEM_VIEW.len()).1
     }
 }
+
+/// The longest settings document of any kind: room for whichever a reader
+/// asks for.
+pub const SYSTEM_CONFIG_DOCUMENT_MAX: usize = {
+    let mut max = 0;
+    let mut i = 0;
+    while i < SystemConfigFile::ALL.len() {
+        let len = SystemConfigFile::ALL[i].max_len();
+        if len > max {
+            max = len;
+        }
+        i += 1;
+    }
+    max
+};
 
 /// Encoded length of a [`StoreRequest::Load`]: opcode + `bundle_id` (u32) +
 /// `node_id` (u32).
@@ -860,7 +901,7 @@ mod tests {
 
     #[test]
     fn read_config_request_round_trips_each_file() {
-        for which in [SystemConfigFile::System, SystemConfigFile::Network] {
+        for which in SystemConfigFile::ALL {
             let req = StoreRequest::ReadConfig { which };
             let mut buf = [0u8; READ_CONFIG_REQUEST_LEN];
             let n = req.encode(&mut buf).expect("encodes");
@@ -900,7 +941,14 @@ mod tests {
             SystemConfigFile::from_u8(1),
             Some(SystemConfigFile::Network)
         );
-        assert_eq!(SystemConfigFile::from_u8(2), None);
+        assert_eq!(
+            SystemConfigFile::from_u8(2),
+            Some(SystemConfigFile::Sharing)
+        );
+        assert_eq!(SystemConfigFile::from_u8(3), None);
+        for (at, which) in SystemConfigFile::ALL.into_iter().enumerate() {
+            assert_eq!(usize::from(which.as_u8()), at, "{which:?}");
+        }
         assert_eq!(
             SystemConfigFile::System.path(),
             "/System/Settings/Configuration/system.conf"
@@ -917,11 +965,31 @@ mod tests {
             SystemConfigFile::Network.default_path(),
             "/System/Defaults/Network/network.conf"
         );
+        assert_eq!(
+            SystemConfigFile::Sharing.path(),
+            "/System/Settings/Sharing/shares.conf"
+        );
+        assert_eq!(
+            SystemConfigFile::Sharing.default_path(),
+            "/System/Defaults/Sharing/shares.conf"
+        );
+    }
+
+    #[test]
+    fn every_document_fits_the_settings_protocol_and_the_widest_bound() {
+        for which in SystemConfigFile::ALL {
+            assert!(
+                which.max_len() <= crate::settings_ipc::DOCUMENT_MAX,
+                "{which:?}"
+            );
+            assert!(which.max_len() <= SYSTEM_CONFIG_DOCUMENT_MAX, "{which:?}");
+        }
+        assert_eq!(SYSTEM_CONFIG_DOCUMENT_MAX, 16 * 1024);
     }
 
     #[test]
     fn each_document_is_directly_inside_its_directory() {
-        for which in [SystemConfigFile::System, SystemConfigFile::Network] {
+        for which in SystemConfigFile::ALL {
             let name = which
                 .path()
                 .strip_prefix(which.dir())
@@ -939,7 +1007,7 @@ mod tests {
         // volume while a VFS reader resolves `default_path`; if the two ever
         // named different files, an image would plant its default where one
         // of them never looks.
-        for which in [SystemConfigFile::System, SystemConfigFile::Network] {
+        for which in SystemConfigFile::ALL {
             assert_eq!(
                 which.default_path().strip_prefix("/System/"),
                 Some(which.volume_path()),
@@ -983,7 +1051,7 @@ mod tests {
 
     #[test]
     fn each_volume_form_is_the_default_seen_from_the_volume_root() {
-        for which in [SystemConfigFile::System, SystemConfigFile::Network] {
+        for which in SystemConfigFile::ALL {
             assert_eq!(
                 which.on_volume_path().strip_prefix('/'),
                 Some(which.volume_path()),
@@ -1006,7 +1074,7 @@ mod tests {
         // `/System/Logs` and `/System/Settings` are the root volume grafted
         // over the read-only one, so a default planted beneath either would
         // be hidden from every reader once the root is mounted.
-        for which in [SystemConfigFile::System, SystemConfigFile::Network] {
+        for which in SystemConfigFile::ALL {
             let default = which.default_path();
             assert!(
                 !default.starts_with("/System/Settings/") && !default.starts_with("/System/Logs/"),

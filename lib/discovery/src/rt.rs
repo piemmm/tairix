@@ -72,8 +72,31 @@ impl RtDiscovery {
         &mut self.session
     }
 
-    /// Park until the service rings this session or the monotonic instant
-    /// `until` passes, then take everything waiting, handing each entry to
+    /// Also end [`Self::wait`] when `kind`'s `source` becomes ready, as
+    /// [`Waited::Woken`] carrying `token`: so one park covers the session and
+    /// whatever else its owner follows.
+    ///
+    /// # Errors
+    ///
+    /// [`DiscoveryError::Transport`] carrying [`Errno::AlreadyExists`] for the
+    /// doorbell's own token, or the wait-set's refusal.
+    pub fn follow(
+        &self,
+        kind: WaitSourceKind,
+        source: u64,
+        token: u64,
+    ) -> Result<(), DiscoveryError> {
+        if token == DOORBELL_TOKEN {
+            return Err(DiscoveryError::Transport(Errno::AlreadyExists));
+        }
+        self.set
+            .add(kind, source, token)
+            .map_err(DiscoveryError::Transport)
+    }
+
+    /// Park until the service rings this session, a source it
+    /// [follows](Self::follow) is ready, or the monotonic instant `until`
+    /// passes; once rung, take everything waiting, handing each entry to
     /// `each`.
     ///
     /// # Errors
@@ -85,12 +108,14 @@ impl RtDiscovery {
         each: &mut dyn FnMut(&Entry<'_>),
     ) -> Result<Waited, DiscoveryError> {
         loop {
-            let rang = self
+            let token = self
                 .set
                 .wait_until(until.unwrap_or(u64::MAX))
                 .map_err(DiscoveryError::Transport)?;
-            if rang.is_none() {
-                return Ok(Waited::TimedOut);
+            match token {
+                None => return Ok(Waited::TimedOut),
+                Some(DOORBELL_TOKEN) => {}
+                Some(other) => return Ok(Waited::Woken(other)),
             }
             if self.drain_doorbells() {
                 while self.session.collect(each)? {}

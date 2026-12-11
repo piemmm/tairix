@@ -900,8 +900,9 @@ platform floor).
   floor: `cat` `-A -b -e -E -n -s -t -T -u -v` (bundled short flags, GNU
   `^`/`M-` notation); `ls` `-a -A -b -B -C -d -F -f -g -G -h -i -I -k -l -m -N -n -o -p -Q -q -r -R -s -S -t -T -u -U -v -w -x -X -1 --sort --group-directories-first --quoting-style --show-control-chars --ignore --hide --si --author --file-type --block-size --format --indicator-style --time --time-style --full-time --inode --no-group --kibibytes --tabsize --zero`
   (`-h` takes the GNU human-readable meaning — short help is `-?`/`--help` —
-  and the invented `--long` synonym is retired; long format shows numeric
-  owner/group, the GNU numeric fallback, beside the link count the
+  and the invented `--long` synonym is retired; long format shows owner and
+  group by name, by number under `-n` or for an id no directory names, beside
+  the link count the
   filesystem records, and marks with GNU's `+` an entry an access-control
   list decides; the sort
   key is name by default, `-S` size, `-t` time, `-X` extension, `-v` natural

@@ -70,6 +70,9 @@ tairix-appstore = { path = "../../../lib/appstore", version = "=0.0.0" }
 # The load gate's own reading of what a manifest requests, so who may allow
 # a program is decided on exactly the request the kernel grants from.
 tairix-appload = { path = "../../../lib/appload", version = "=0.0.0" }
+# The NT hash a verified password is offered to the kernel as, derived where
+# every password reaches (`plans/SHARING.md` §2.3).
+tairix-crypto = { path = "../../../lib/crypto", version = "=0.0.0" }
 
 # The pure-Rust userland runtime: `tairix-rt` provides the
 # `Run` binary's `_start`, stack canary, panic handler, allocator, and

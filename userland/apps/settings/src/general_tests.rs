@@ -21,7 +21,7 @@ use tairix_wallpaper::DesktopSettings;
 use crate::facts::MachineFacts;
 use crate::registry::Board;
 use crate::shell::{Authorised, Shell, ShellOutcome};
-use crate::test_support::{band_line, damage, opaque, stated, task_words, theme, WIDE};
+use crate::test_support::{band_line, damage, opaque, stated, task_words, theme, writes, WIDE};
 use tairix_abi::window_ipc::SystemTask;
 
 /// A shell showing `pane`, with the machine's store already read.
@@ -105,7 +105,7 @@ fn a_staged_row_edits_a_working_copy_and_asks_for_nothing() {
     assert!(!shell.authorising(), "a choice asks for nothing");
     let form = shell.form_for_test().expect("a composed pane");
     assert_eq!(
-        form.pending(),
+        writes(form),
         alloc::vec![(
             tairix_sysconfig::Key::LoginType.name().to_string(),
             "text".to_string()
@@ -136,10 +136,19 @@ fn applying_asks_the_desktop_to_configure_every_staged_key_at_once() {
     assert!(shell.authorising(), "the desktop is asked");
     assert!(matches!(task, SystemTask::Configure(_)));
     // One invocation carrying every changed key, so the document is
-    // rendered once and cannot be left half written.
+    // rendered once and cannot be left half written, each against what it
+    // was staged on.
     assert_eq!(
         task_words(&task),
-        ["cache.all", "off", "cache.filesystem", "off"]
+        [
+            "--expect=cache.all=on",
+            "--expect=cache.filesystem=auto",
+            "--",
+            "cache.all",
+            "off",
+            "cache.filesystem",
+            "off"
+        ]
     );
 }
 
@@ -191,7 +200,39 @@ fn a_run_that_did_not_take_the_change_is_not_reported_as_applied() {
     assert!(!shell.authorising(), "the task is over");
     assert!(band_line(&shell).contains("did not accept the change"));
     assert_eq!(shell.form_for_test().expect("a form").pending().len(), 1);
-    assert!(!shell.config_wanted(), "nothing was written to re-read");
+    // Another change may have landed first, so the store is read again; one
+    // that did not move keeps the staged change.
+    assert!(shell.config_wanted());
+    shell.adopt_config(Some(SystemConfig::default()));
+    assert_eq!(shell.form_for_test().expect("a form").pending().len(), 1);
+}
+
+/// A refused Apply re-reads the store, so a change another landed first on a
+/// staged setting is shown, and the staged change it overtook is said on its
+/// row rather than lost unseen.
+#[test]
+fn a_change_landed_first_by_another_overtakes_the_staged_one_visibly() {
+    let mut shell = showing_with("network-shares", SystemConfig::default());
+    assert!(shell.choose_for_test(1, 0, 2), "3.1.1 staged over 3.0");
+    let _ = apply(&mut shell);
+    shell.adopt_authorisation(Authorised::Ran(1));
+    assert!(shell.config_wanted());
+    let landed = SystemConfig {
+        smb_dialect_floor: tairix_abi::netshare_ipc::DialectFloor::Smb302,
+        ..SystemConfig::default()
+    };
+    shell.adopt_config(Some(landed));
+    assert!(
+        shell.form_for_test().expect("a form").pending().is_empty(),
+        "the store's own value moved, so the staged change goes"
+    );
+    let row = &shell.form_for_test().expect("a form").groups()[1].rows()[0];
+    assert!(
+        row.description()
+            .is_some_and(|text| text.contains(crate::form::DISCARDED_NOTE)),
+        "{:?}",
+        row.description()
+    );
 }
 
 #[test]
@@ -297,6 +338,35 @@ fn pane_text(shell: &Shell) -> String {
         }
     }
     text
+}
+
+/// The machine facts are asked for as a pane stating them comes on show — not
+/// on the rebuild their landing causes, nor on a move between two panes that
+/// both state them — so the uptime and the clock are as of the reader's
+/// looking.
+#[test]
+fn the_machine_facts_are_asked_for_as_a_pane_stating_them_comes_on_show() {
+    let mut shell = Shell::new(DesktopSettings::default(), Board::default()).expect("a registry");
+    assert!(shell.facts_wanted(), "the window opens on About");
+    let mut sink = damage();
+    assert!(shell.go_to_pane("caching", WIDE, Scale::ONE, &theme(), &mut sink));
+    shell.adopt_machine(MachineFacts::default());
+    assert!(!shell.facts_wanted(), "answered, and no pane states them");
+    assert!(shell.go_to_pane("about", WIDE, Scale::ONE, &theme(), &mut sink));
+    assert!(shell.facts_wanted());
+    shell.adopt_machine(MachineFacts {
+        memory_bytes: Some(1 << 30),
+        ..MachineFacts::default()
+    });
+    assert!(
+        !shell.facts_wanted(),
+        "the rebuild a landing causes asks nothing"
+    );
+    assert!(shell.go_to_pane("date-time", WIDE, Scale::ONE, &theme(), &mut sink));
+    assert!(!shell.facts_wanted(), "the facts held serve this pane too");
+    assert!(shell.go_to_pane("caching", WIDE, Scale::ONE, &theme(), &mut sink));
+    assert!(shell.go_to_pane("about", WIDE, Scale::ONE, &theme(), &mut sink));
+    assert!(shell.facts_wanted(), "asked again as it comes back on show");
 }
 
 #[test]

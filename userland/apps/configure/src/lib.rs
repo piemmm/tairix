@@ -15,30 +15,36 @@
 //! stands; the kernel admits only a caller holding `CAP_SETTINGS_WRITE`, so
 //! only an elevated administrator changes a setting.
 //!
-//! # Two registries, one command line
+//! # Three registries, one command line
 //!
-//! A key name resolves against the flat `lib/sysconfig` registry first and,
-//! failing that, against the per-interface `<iface>.<suffix>` registry of
-//! the network configuration (`network.conf`, `lib/netconfig`). The flat
-//! registry always wins, so no interface alias can ever shadow a machine
-//! setting — and the two name sets are pinned disjoint by a test over both
-//! registries rather than left to the accident that none collides today.
+//! A key name resolves against the flat `lib/sysconfig` registry first, then
+//! the per-interface `<iface>.<suffix>` registry of the network configuration
+//! (`network.conf`, `lib/netconfig`), then the `share.<id>.<key>` registry of
+//! the shares document (`shares.conf`, `lib/shareconfig`). The flat registry
+//! always wins, so no interface alias can ever shadow a machine setting — and
+//! the name sets are pinned disjoint by tests over the registries rather than
+//! left to the accident that none collides today.
 //!
-//! Both registries are settable. An invocation names keys from either; every
+//! Every registry is settable. An invocation names keys from any; every
 //! pair is checked against the documents as they stand before the service is
 //! asked for anything, and only a document the invocation actually names is
-//! changed. The per-interface registry has no defaults to fall back to, so
-//! it needs a spelling for **unset**: the empty value. No key in that
-//! registry accepts an empty value — the engine pins that — which is what
+//! changed. The per-interface and share registries have no defaults to fall
+//! back to, so they need a spelling for **unset**: the empty value. No key in
+//! either accepts an empty value — the engines pin that — which is what
 //! makes the spelling unambiguous, and it is what lets one invocation move an
 //! interface from a static address to DHCP (`configure wan.ipv4.method dhcp
 //! wan.ipv4.address "" wan.ipv4.gateway ""`), a change neither half of which
 //! is a consistent document on its own.
 //!
+//! `--expect <key>=<value>` makes a change against a reading: the change is
+//! refused whole, naming what moved, if the document no longer holds that
+//! value for the key, so a surface that staged it never overwrites a change
+//! it did not see.
+//!
 //! The network configuration names the machine's hardware and its
 //! addresses, so it is read through the service too, and only by an elevated
 //! administrator; any other caller's listing shows the machine settings and
-//! says why the network ones are missing.
+//! the shares and says why the network ones are missing.
 //!
 //! # What this crate is
 //!
@@ -47,8 +53,8 @@
 //! against injected seams:
 //!
 //! * [`Documents`] — read a document, or ask the settings service to change
-//!   one (the `Run` binary wires the VFS and the service; tests wire the
-//!   service's own engine over an in-memory volume).
+//!   one (the `Run` binary wires the kernel's `system_config_read` and the
+//!   service; tests wire the service's own engine over an in-memory volume).
 //! * [`NetPolicy`] — hand a saved change to the running network stack.
 //! * [`Output`] — write listings and values to the terminal.
 //! * `HelpSource` (from `lib/help`) — the tool's own bundle `Help/` tree,
@@ -68,7 +74,7 @@
 //! # Layering & safety
 //!
 //! `no_std` (with `alloc`); the dependencies are the audited `lib/abi` crate,
-//! the shared `lib/help` engine, and the two configuration engines, so this
+//! the shared `lib/help` engine, and the three configuration engines, so this
 //! userland tool never links a kernel or driver crate. No `unsafe`, and no
 //! `unwrap`/`expect`/`panic!` in production paths; nothing writes to fd 3
 //! (`stdinfo`).
@@ -86,25 +92,30 @@ use core::fmt;
 
 use tairix_abi::driver_store::SystemConfigFile;
 use tairix_abi::net_ipc::{if_name_str, NetBondConfigMsg, NetInterfaceConfigMsg, NetworkSettings};
+use tairix_abi::settings_ipc::Setting;
 use tairix_abi::Errno;
 use tairix_help::{own_short_help, HelpSource};
 use tairix_netconfig::{IfaceKey, InterfaceConfigPlan, NetworkConfig};
+use tairix_shareconfig::{ShareKey, SharesConfig};
 use tairix_sysconfig::{Key, SystemConfig};
 use tairix_util::conf::ValueShape;
 use tairix_util::getopt::{Arg, Opt, Order, Refusal, Scan, Takes};
 
 /// The usage banner the short-help switches print when `configure`'s own
 /// Help tree is unavailable.
-pub const USAGE: &str = "usage: configure [<key> [<value> [<key> <value>]...]] [-h | -?]";
+pub const USAGE: &str =
+    "usage: configure [<key> [<value> [<key> <value>]...] [--expect <key>=<value>]...] [-h | -?]";
 
-/// Most `<key> <value>` pairs one invocation may set.
-///
-/// Both registries are closed, so every key of both at once is the widest an
-/// invocation can meaningfully be; a longer command line names a key twice
-/// and is refused rather than applied in some order. Derived from the two
-/// registries rather than picked, so neither can outgrow it.
-pub const MAX_PAIRS: usize =
-    tairix_sysconfig::Key::ALL.len() + tairix_netconfig::MAX_INTERFACES * IfaceKey::ALL.len();
+/// Most `<key> <value>` pairs one invocation may set: what one settings
+/// change carries, so the pairs any one document is given always fit its one
+/// request.
+pub const MAX_PAIRS: usize = tairix_abi::settings_ipc::MAX_SETTINGS;
+
+// Every key of the closed registries at once fits one invocation.
+const _: () = assert!(
+    tairix_sysconfig::Key::ALL.len() + tairix_netconfig::MAX_INTERFACES * IfaceKey::ALL.len()
+        <= MAX_PAIRS
+);
 
 /// One thing the `configure` tool can do.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -113,12 +124,14 @@ pub enum Command<'a> {
     List,
     /// Show one setting's current value.
     Show(&'a str),
-    /// Set each named setting to the value beside it, together.
+    /// Set each named setting to the value beside it, together, each
+    /// carrying the value it is expected to hold first where `--expect`
+    /// named one.
     ///
     /// Several pairs rather than one, because each document is changed all
     /// or none: applying a group of changes one invocation at a time could
     /// leave it holding half of them if a later one were refused.
-    Set(Vec<(&'a str, &'a str)>),
+    Set(Vec<Setting<'a>>),
     /// Render `configure`'s own short help (`-h`/`-?`/`--help`) through
     /// the same engine as any other command's short help (plans/APPS.md).
     Help,
@@ -148,22 +161,31 @@ pub enum ConfigureError {
     /// with no address, a bond with too few members, a document that would
     /// outgrow the store bound). Nothing was written.
     NetworkInconsistent(tairix_netconfig::ConfigError),
+    /// A share setting was refused: the value is outside the key's set, the
+    /// share id is malformed, or the document already declares as many shares
+    /// as it may.
+    ShareRefused(ShareKey, tairix_shareconfig::ConfigError),
+    /// The edited shares document does not hold together (a share without a
+    /// name or a folder, two shares with one name, a document that would
+    /// outgrow its bound). Nothing was written.
+    SharesInconsistent(tairix_shareconfig::ConfigError),
     /// The machine configuration could not be fully parsed by the shared
     /// engine; a set refuses rather than guess at a merge.
     Malformed(tairix_sysconfig::ParseError),
-    /// The machine configuration could not be read.
-    Read(Errno),
-    /// The network configuration could not be read.
-    NetworkRead(Errno),
     /// The network configuration could not be fully parsed by the shared
     /// engine; a listing reports the malformation rather than showing a
     /// document it did not understand.
     NetworkMalformed(tairix_netconfig::ParseError),
-    /// The settings service did not change the machine configuration (e.g.
-    /// the caller may not change the machine's settings).
-    Write(Errno),
-    /// The settings service did not change the network configuration.
-    NetworkWrite(Errno),
+    /// The shares document could not be fully parsed by the shared engine.
+    SharesMalformed(tairix_shareconfig::ParseError),
+    /// A document could not be read.
+    Read(SystemConfigFile, Errno),
+    /// The settings service did not change a document (e.g. the caller may
+    /// not change the machine's settings).
+    Write(SystemConfigFile, Errno),
+    /// The document no longer held a value the change expected, so nothing
+    /// was written: each setting that moved, and the value it now holds.
+    Moved(SystemConfigFile, Vec<(String, String)>),
     /// The terminal output could not be delivered.
     Output(Errno),
 }
@@ -199,6 +221,22 @@ impl fmt::Display for ConfigureError {
                 }
                 _ => write!(f, "{}: {err}", key.name()),
             },
+            Self::ShareRefused(key, err) => match (err, key.shape()) {
+                (tairix_shareconfig::ConfigError::InvalidValue, ValueShape::Closed(values)) => {
+                    write!(f, "invalid value for share {}; valid:", key.kind())?;
+                    for value in values {
+                        write!(f, " {value}")?;
+                    }
+                    Ok(())
+                }
+                (tairix_shareconfig::ConfigError::InvalidValue, ValueShape::Free(form)) => {
+                    write!(f, "invalid value for share {}; expected {form}", key.kind())
+                }
+                _ => write!(f, "share {}: {err}", key.kind()),
+            },
+            Self::SharesInconsistent(err) => {
+                write!(f, "the shared folders would not hold together: {err}")
+            }
             Self::NetworkInconsistent(err) => {
                 write!(
                     f,
@@ -206,21 +244,43 @@ impl fmt::Display for ConfigureError {
                 )
             }
             Self::Malformed(err) => write!(f, "the machine settings are not understood: {err}"),
-            Self::Read(err) => write!(f, "cannot read the machine settings: {err}"),
-            Self::NetworkRead(err) => write!(f, "cannot read the network settings: {err}"),
             Self::NetworkMalformed(err) => {
                 write!(f, "the network settings are not understood: {err}")
             }
-            Self::Write(err) => write!(f, "the machine settings were not changed: {err}"),
-            Self::NetworkWrite(err) => write!(f, "the network settings were not changed: {err}"),
+            Self::SharesMalformed(err) => {
+                write!(f, "the shared folders are not understood: {err}")
+            }
+            Self::Read(which, err) => write!(f, "cannot read {}: {err}", document(*which)),
+            Self::Write(which, err) => write!(f, "{} were not changed: {err}", document(*which)),
+            Self::Moved(which, moved) => {
+                write!(
+                    f,
+                    "{} were not changed: another change landed first",
+                    document(*which)
+                )?;
+                for (at, (name, now)) in moved.iter().enumerate() {
+                    let joined = if at == 0 { ':' } else { ',' };
+                    write!(f, "{joined} {name} is now {now:?}")?;
+                }
+                Ok(())
+            }
             Self::Output(err) => write!(f, "cannot write output: {err}"),
         }
     }
 }
 
-/// The machine's two settings documents, as `configure` reaches them.
+/// How a message names the document `which`.
+const fn document(which: SystemConfigFile) -> &'static str {
+    match which {
+        SystemConfigFile::System => "the machine settings",
+        SystemConfigFile::Network => "the network settings",
+        SystemConfigFile::Sharing => "the shared folders",
+    }
+}
+
+/// The machine's settings documents, as `configure` reaches them.
 ///
-/// The `Run` binary reads the machine configuration's layers itself and asks
+/// The `Run` binary has the kernel read the world-readable documents and asks
 /// the settings service for the network one and for every change; tests wire
 /// the service's own engine over an in-memory volume.
 pub trait Documents {
@@ -239,8 +299,10 @@ pub trait Documents {
     /// # Errors
     ///
     /// The service's refusal — notably [`Errno::PermissionDenied`] when the
-    /// caller may not change the machine's settings. Nothing was written.
-    fn change(&self, which: SystemConfigFile, settings: &[(&str, &str)]) -> Result<String, Errno>;
+    /// caller may not change the machine's settings, and [`Errno::Stale`]
+    /// when the document no longer holds a value a setting expected. Nothing
+    /// was written.
+    fn change(&self, which: SystemConfigFile, settings: &[Setting<'_>]) -> Result<String, Errno>;
 }
 
 /// Applies the stack-wide `net.*` policy to the running network stack.
@@ -298,57 +360,76 @@ pub use tairix_util::output::Output;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Flag {
     Help,
+    Expect,
 }
 
-/// `configure`'s options: the reserved help switches alone.
+/// `configure`'s options: the reserved help switches, and the expectation a
+/// change is made against.
 const OPTIONS: &[Opt<Flag>] = &[
     Opt::flag('h', &["help"], Flag::Help),
     Opt::letter('?', Takes::Nothing, Flag::Help),
+    Opt::long(&["expect"], Takes::Value, Flag::Expect),
 ];
 
 /// Parse `args` (the tool's arguments, excluding the program name) into a
 /// [`Command`].
 ///
-/// The grammar is `configure [<key> [<value> [<key> <value>]...]] [-h | -?]`,
-/// read as GNU's `getopt_long` reads it ([`Scan`]): options anywhere among
-/// the operands, `--` ending them, so a value that begins with a dash can
-/// still be given.
+/// The grammar is `configure [<key> [<value> [<key> <value>]...]
+/// [--expect <key>=<value>]...] [-h | -?]`, read as GNU's `getopt_long` reads
+/// it ([`Scan`]): options anywhere among the operands, `--` ending them, so a
+/// value that begins with a dash can still be given.
 ///
 /// * `-h` / `-?` / `--help` — the reserved short-help switches
 ///   (plans/APPS.md; they win immediately).
 /// * no operand — list every setting.
 /// * one operand — show that setting.
 /// * pairs of operands — set each setting to the value beside it.
+/// * `--expect <key>=<value>` — set `<key>` only while the document holds
+///   `<value>` for it.
 ///
 /// # Errors
 ///
-/// * [`ConfigureError::Option`] — an option `getopt` refuses, in its words:
-///   the tool defines no other options.
-/// * [`ConfigureError::Usage`] — a key left without its value, or more pairs
-///   than [`MAX_PAIRS`].
+/// * [`ConfigureError::Option`] — an option `getopt` refuses, in its words.
+/// * [`ConfigureError::Usage`] — a key left without its value, more pairs
+///   than [`MAX_PAIRS`], or an expectation that is not `<key>=<value>`, names
+///   a key the command line does not set, or names one twice.
 pub fn parse<'a>(args: &'a [&'a str]) -> Result<Command<'a>, ConfigureError> {
     let mut operands: Vec<&'a str> = Vec::new();
+    let mut expected: Vec<(&'a str, &'a str)> = Vec::new();
     for arg in Scan::new(OPTIONS, args, Order::Permute) {
         match arg.map_err(ConfigureError::Option)? {
             Arg::Operand(operand) => operands.push(operand),
             Arg::Opt(Flag::Help, _) => return Ok(Command::Help),
+            Arg::Opt(Flag::Expect, value) => {
+                let pair = value.and_then(|value| value.split_once('='));
+                expected.push(pair.ok_or(ConfigureError::Usage)?);
+            }
         }
     }
     match operands.len() {
+        0 | 1 if !expected.is_empty() => Err(ConfigureError::Usage),
         0 => Ok(Command::List),
         1 => Ok(Command::Show(operands[0])),
         // An odd count past the first leaves a key with no value, which is
         // a command line that says nothing rather than one to guess at.
         len if len % 2 == 1 => Err(ConfigureError::Usage),
         len if len / 2 > MAX_PAIRS => Err(ConfigureError::Usage),
-        _ => Ok(Command::Set(
-            operands
+        _ => {
+            let mut settings: Vec<Setting<'a>> = operands
                 .as_chunks::<2>()
                 .0
                 .iter()
-                .map(|pair| (pair[0], pair[1]))
-                .collect(),
-        )),
+                .map(|pair| Setting::new(pair[0], pair[1]))
+                .collect();
+            for (name, held) in expected {
+                let setting = settings
+                    .iter_mut()
+                    .find(|setting| setting.name == name && setting.expected.is_none())
+                    .ok_or(ConfigureError::Usage)?;
+                *setting = setting.expecting(held);
+            }
+            Ok(Command::Set(settings))
+        }
     }
 }
 
@@ -378,20 +459,8 @@ pub fn run(
         }
         Command::List => list(documents, output, diagnostics),
         Command::Show(name) => {
-            let text = match resolve(name)? {
-                Named::System(key) => format!("{}\n", load(documents)?.render_value(key)),
-                // An unset per-interface key has no value to show: the
-                // document holds only what was written, so the answer is
-                // the empty one rather than a default this registry does
-                // not have.
-                Named::Interface(iface, key) => format!(
-                    "{}\n",
-                    load_network(documents)?
-                        .interface(iface)
-                        .and_then(|found| found.render_value(key))
-                        .unwrap_or_default()
-                ),
-            };
+            let mut text = held_value(resolve(name)?, documents)?;
+            text.push('\n');
             output
                 .write_all(text.as_bytes())
                 .map_err(ConfigureError::Output)
@@ -406,10 +475,10 @@ const NETWORK_NOT_SHOWN: &str =
     "the network settings are not shown: only an elevated administrator reads them\n";
 
 /// List every flat-registry setting, then every per-interface one the network
-/// configuration holds.
+/// configuration holds, then every share setting.
 ///
 /// A caller that may not read the network configuration still gets the
-/// machine's settings, and is told why the rest are missing.
+/// machine's settings and the shares, and is told why the rest are missing.
 fn list(
     documents: &dyn Documents,
     output: &dyn Output,
@@ -441,9 +510,18 @@ fn list(
             }
             false
         }
-        Err(ConfigureError::NetworkRead(Errno::PermissionDenied)) => true,
+        Err(ConfigureError::Read(SystemConfigFile::Network, Errno::PermissionDenied)) => true,
         Err(err) => return Err(err),
     };
+    for share in load_shares(documents)?.shares() {
+        for (key, value) in share.settings() {
+            let mut spelled = [0u8; tairix_shareconfig::MAX_KEY_LEN];
+            text.push_str(key.setting_name(share.id(), &mut spelled));
+            text.push(' ');
+            text.push_str(&value);
+            text.push('\n');
+        }
+    }
     output
         .write_all(text.as_bytes())
         .map_err(ConfigureError::Output)?;
@@ -457,7 +535,7 @@ fn list(
 
 /// Change each named setting, then hand what was saved to the running stack.
 fn set(
-    pairs: &[(&str, &str)],
+    pairs: &[Setting<'_>],
     documents: &dyn Documents,
     policy: &dyn NetPolicy,
     diagnostics: &dyn Output,
@@ -467,14 +545,17 @@ fn set(
     // unknown key or an invalid value changes nothing at all, and the refusal
     // says exactly which.
     let named = resolve_all(pairs)?;
-    let (machine_pairs, network_pairs): (Vec<_>, Vec<_>) = pairs
-        .iter()
-        .zip(&named)
-        .partition(|(_, (key, _))| matches!(key, Named::System(_)));
-    let machine_pairs: Vec<(&str, &str)> =
-        machine_pairs.into_iter().map(|(pair, _)| *pair).collect();
-    let network_pairs: Vec<(&str, &str)> =
-        network_pairs.into_iter().map(|(pair, _)| *pair).collect();
+    let pairs_of = |which: SystemConfigFile| -> Vec<Setting<'_>> {
+        pairs
+            .iter()
+            .zip(&named)
+            .filter(|(_, (key, _))| key.document() == which)
+            .map(|(pair, _)| *pair)
+            .collect()
+    };
+    let machine_pairs = pairs_of(SystemConfigFile::System);
+    let network_pairs = pairs_of(SystemConfigFile::Network);
+    let share_pairs = pairs_of(SystemConfigFile::Sharing);
     if !machine_pairs.is_empty() {
         check_machine(&named, documents)?;
     }
@@ -483,34 +564,39 @@ fn set(
     } else {
         Some(check_network(&named, documents)?)
     };
+    if !share_pairs.is_empty() {
+        check_shares(&named, documents)?;
+    }
 
-    // The two documents are changed by two requests with no transaction
-    // between them, so a command naming both changes them in order and
-    // reports the first refusal — both having been checked, a refusal here
-    // is the service's answer and not a half-understood intent.
-    let machine = if machine_pairs.is_empty() {
-        None
-    } else {
-        Some(
-            documents
-                .change(SystemConfigFile::System, &machine_pairs)
-                .map_err(ConfigureError::Write)?,
-        )
-    };
-    let network = match current {
-        None => None,
-        Some(current) => match documents.change(SystemConfigFile::Network, &network_pairs) {
-            Ok(written) => Some((current, written)),
-            Err(err) => {
-                // Saying only that the network half failed would leave the
-                // reader believing nothing was written.
-                if machine.is_some() {
-                    let _ = diagnostics.write_all(SAVED_MACHINE_ONLY.as_bytes());
-                }
-                return Err(ConfigureError::NetworkWrite(err));
+    // The documents are changed by one request each with no transaction
+    // between them, so a command naming several changes them in order and
+    // reports the first refusal — every one having been checked, a refusal
+    // here is the service's answer and not a half-understood intent.
+    let mut saved = Vec::new();
+    let mut change = |which: SystemConfigFile, settings: &[Setting<'_>]| {
+        if settings.is_empty() {
+            return Ok(None);
+        }
+        match documents.change(which, settings) {
+            Ok(written) => {
+                saved.push(which);
+                Ok(Some(written))
             }
-        },
+            Err(err) => {
+                // Saying only that this document failed would leave the
+                // reader believing nothing was written.
+                if !saved.is_empty() {
+                    let _ = diagnostics.write_all(saved_only(&saved, which).as_bytes());
+                }
+                Err(refused(err, which, settings, documents))
+            }
+        }
     };
+    let machine = change(SystemConfigFile::System, &machine_pairs)?;
+    let network = change(SystemConfigFile::Network, &network_pairs)?
+        .zip(current)
+        .map(|(written, current)| (current, written));
+    change(SystemConfigFile::Sharing, &share_pairs)?;
 
     // Saving a change is half of it: the running stack learns of it over its
     // own admin surface, from the document the service wrote. Applying is a
@@ -553,11 +639,9 @@ fn set(
 /// One pass before anything is loaded, so a command line that says two
 /// things about one setting — there is no order in which both are honoured —
 /// changes nothing.
-fn resolve_all<'a>(
-    pairs: &[(&'a str, &'a str)],
-) -> Result<Vec<(Named<'a>, &'a str)>, ConfigureError> {
+fn resolve_all<'a>(pairs: &[Setting<'a>]) -> Result<Vec<(Named<'a>, &'a str)>, ConfigureError> {
     let mut named: Vec<(Named<'a>, &'a str)> = Vec::with_capacity(pairs.len());
-    for (name, value) in pairs {
+    for &Setting { name, value, .. } in pairs {
         let key = resolve(name)?;
         if named.iter().any(|(seen, _)| *seen == key) {
             return Err(ConfigureError::Usage);
@@ -582,6 +666,26 @@ fn check_machine(
             .set(*key, value)
             .map_err(|_| ConfigureError::InvalidValue(*key))?;
     }
+    Ok(())
+}
+
+/// Check every share pair against the shares document as it stands, the
+/// edits accumulating on one draft checked whole, as a share's name and folder
+/// are added together.
+fn check_shares(
+    named: &[(Named<'_>, &str)],
+    documents: &dyn Documents,
+) -> Result<(), ConfigureError> {
+    let mut draft = load_shares(documents)?.edit();
+    for (key, value) in named {
+        let Named::Share(id, key) = key else {
+            continue;
+        };
+        draft
+            .apply(id, *key, value)
+            .map_err(|err| ConfigureError::ShareRefused(*key, err))?;
+    }
+    draft.commit().map_err(ConfigureError::SharesInconsistent)?;
     Ok(())
 }
 
@@ -619,7 +723,7 @@ fn machine_network_keys(named: &[(Named<'_>, &str)]) -> Vec<Key> {
         .iter()
         .filter_map(|(key, _)| match key {
             Named::System(key) if key.is_network() => Some(*key),
-            Named::System(_) | Named::Interface(..) => None,
+            Named::System(_) | Named::Interface(..) | Named::Share(..) => None,
         })
         .collect()
 }
@@ -702,10 +806,19 @@ fn rejected_notice(alias: &[u8; tairix_abi::net_ipc::IF_NAME_LEN]) -> String {
     )
 }
 
-/// What a run reports when the machine document was written and the network
-/// one was then refused: the two are separate documents with nothing spanning
-/// them, so which half stands has to be said rather than inferred.
-const SAVED_MACHINE_ONLY: &str = "the machine settings were saved; the network settings were not\n";
+/// What a run reports when the documents in `saved` were written and `refused`
+/// was then refused: they are separate documents with nothing spanning them,
+/// so which part stands has to be said rather than inferred.
+fn saved_only(saved: &[SystemConfigFile], refused: SystemConfigFile) -> String {
+    let mut text = String::new();
+    for (at, which) in saved.iter().enumerate() {
+        if at > 0 {
+            text.push_str(" and ");
+        }
+        text.push_str(document(*which));
+    }
+    format!("{text} were saved; {} were not\n", document(refused))
+}
 
 /// What a run reports when the service's answer to a network change cannot be
 /// read back, so the running stack cannot be told what was saved.
@@ -757,25 +870,84 @@ enum Named<'a> {
     System(Key),
     /// An interface alias and a key of the per-interface registry.
     Interface(&'a str, IfaceKey),
+    /// A share id and a key of the share registry.
+    Share(&'a str, ShareKey),
 }
 
-/// Resolve a key name against the two registries, flat one first.
+impl Named<'_> {
+    /// The document the key belongs to.
+    const fn document(self) -> SystemConfigFile {
+        match self {
+            Self::System(_) => SystemConfigFile::System,
+            Self::Interface(..) => SystemConfigFile::Network,
+            Self::Share(..) => SystemConfigFile::Sharing,
+        }
+    }
+}
+
+/// Resolve a key name against the registries, flat one first.
 ///
 /// The order is what makes a machine setting unshadowable: an interface
 /// alias is operator-chosen text, so a store that named one `net` must
-/// still never take `net.ipv4.enabled` away from the machine registry.
+/// still never take `net.ipv4.enabled` away from the machine registry. The
+/// interface and share registries name nothing in common, which a test pins,
+/// so an interface aliased `share` keeps every key of its own.
 ///
 /// # Errors
 ///
-/// [`ConfigureError::UnknownKey`] when the name is in neither registry.
+/// [`ConfigureError::UnknownKey`] when the name is in no registry.
 fn resolve(name: &str) -> Result<Named<'_>, ConfigureError> {
     if let Some(key) = Key::from_name(name) {
         return Ok(Named::System(key));
     }
-    // The key grammar is the engine's, not a second copy of it here.
-    let (iface, key) =
-        tairix_netconfig::resolve_name(name).map_err(|_| ConfigureError::UnknownKey)?;
-    Ok(Named::Interface(iface, key))
+    // The key grammars are the engines', not second copies of them here.
+    if let Ok((iface, key)) = tairix_netconfig::resolve_name(name) {
+        return Ok(Named::Interface(iface, key));
+    }
+    let (id, key) =
+        tairix_shareconfig::resolve_name(name).map_err(|_| ConfigureError::UnknownKey)?;
+    Ok(Named::Share(id, key))
+}
+
+/// What the document holding `named` holds for it, as its registry spells it.
+/// An unset per-interface key has none to show: the document holds only what
+/// was written, so the answer is the empty one rather than a default this
+/// registry does not have.
+fn held_value(named: Named<'_>, documents: &dyn Documents) -> Result<String, ConfigureError> {
+    Ok(match named {
+        Named::System(key) => load(documents)?.render_value(key),
+        Named::Interface(iface, key) => load_network(documents)?
+            .interface(iface)
+            .and_then(|found| found.render_value(key))
+            .unwrap_or_default(),
+        Named::Share(id, key) => load_shares(documents)?.value(id, key).unwrap_or_default(),
+    })
+}
+
+/// The refusal the service answered a change of `which` with: where another
+/// change landed first, each of `settings` whose expectation the document no
+/// longer meets, with what it holds now — none named where that cannot be
+/// read.
+fn refused(
+    err: Errno,
+    which: SystemConfigFile,
+    settings: &[Setting<'_>],
+    documents: &dyn Documents,
+) -> ConfigureError {
+    match (err, which) {
+        (Errno::Stale, _) => ConfigureError::Moved(
+            which,
+            settings
+                .iter()
+                .filter_map(|setting| {
+                    let held = setting.expected?;
+                    let now = held_value(resolve(setting.name).ok()?, documents).ok()?;
+                    (now != held).then(|| (String::from(setting.name), now))
+                })
+                .collect(),
+        ),
+        (err, which) => ConfigureError::Write(which, err),
+    }
 }
 
 /// The network configuration as it stands.
@@ -786,8 +958,17 @@ fn resolve(name: &str) -> Result<Named<'_>, ConfigureError> {
 fn load_network(documents: &dyn Documents) -> Result<NetworkConfig, ConfigureError> {
     let text = documents
         .read(SystemConfigFile::Network)
-        .map_err(ConfigureError::NetworkRead)?;
+        .map_err(|err| ConfigureError::Read(SystemConfigFile::Network, err))?;
     NetworkConfig::parse(&text).map_err(ConfigureError::NetworkMalformed)
+}
+
+/// The shares document as it stands, refused whole where the shared engine
+/// cannot fully parse it.
+fn load_shares(documents: &dyn Documents) -> Result<SharesConfig, ConfigureError> {
+    let text = documents
+        .read(SystemConfigFile::Sharing)
+        .map_err(|err| ConfigureError::Read(SystemConfigFile::Sharing, err))?;
+    SharesConfig::parse(&text).map_err(ConfigureError::SharesMalformed)
 }
 
 /// The machine configuration as it stands.
@@ -799,1096 +980,10 @@ fn load_network(documents: &dyn Documents) -> Result<NetworkConfig, ConfigureErr
 fn load(documents: &dyn Documents) -> Result<SystemConfig, ConfigureError> {
     let text = documents
         .read(SystemConfigFile::System)
-        .map_err(ConfigureError::Read)?;
+        .map_err(|err| ConfigureError::Read(SystemConfigFile::System, err))?;
     SystemConfig::parse(&text).map_err(ConfigureError::Malformed)
 }
 
 #[cfg(test)]
-mod tests {
-    extern crate std;
-
-    use alloc::format;
-    use alloc::string::{String, ToString};
-    use alloc::vec;
-    use alloc::vec::Vec;
-    use core::cell::RefCell;
-
-    use tairix_abi::driver_store::SystemConfigFile;
-    use tairix_abi::net_ipc::{
-        if_name_str, NetBondConfigMsg, NetInterfaceConfigMsg, NetworkSettings,
-    };
-    use tairix_abi::origin::{CapabilitySummary, Origin, ProcId, TrustDomain};
-    use tairix_abi::settings_ipc::{
-        decode_reply, encode_set, SETTINGS_REPLY_MAX, SETTINGS_REQUEST_MAX,
-    };
-    use tairix_abi::{CapabilityId, Errno};
-    use tairix_help::HelpSource;
-    use tairix_netconfig::IfaceKey;
-    use tairix_settingsd::{DocumentStore, SettingsService};
-    use tairix_sysconfig::{Key, SystemConfig};
-
-    use super::{parse, run, Command, ConfigureError, Documents, NetPolicy, Output, USAGE};
-
-    const fn slot(which: SystemConfigFile) -> usize {
-        which.as_u8() as usize
-    }
-
-    /// Both layers of both documents.
-    #[derive(Default)]
-    struct Layers {
-        administrator: [Option<String>; 2],
-        image: [Option<String>; 2],
-    }
-
-    impl Layers {
-        fn effective(&self, which: SystemConfigFile) -> Option<String> {
-            self.administrator[slot(which)]
-                .clone()
-                .or_else(|| self.image[slot(which)].clone())
-        }
-    }
-
-    /// The layers as the settings service reaches them.
-    struct Volume<'a>(&'a RefCell<Layers>);
-
-    impl DocumentStore for Volume<'_> {
-        fn read(&mut self, which: SystemConfigFile) -> Result<Option<String>, Errno> {
-            Ok(self.0.borrow().effective(which))
-        }
-
-        fn replace(&mut self, which: SystemConfigFile, text: &str) -> Result<(), Errno> {
-            self.0.borrow_mut().administrator[slot(which)] = Some(text.to_string());
-            Ok(())
-        }
-    }
-
-    /// The machine: its documents, and the real settings service changing
-    /// them for an elevated administrator. `None` models the fresh
-    /// installation.
-    #[derive(Default)]
-    struct Machine {
-        layers: RefCell<Layers>,
-        read_refusal: [Option<Errno>; 2],
-        change_refusal: [Option<Errno>; 2],
-    }
-
-    impl Machine {
-        fn holding(machine: Option<&str>, network: Option<&str>) -> Self {
-            let fresh = Self::default();
-            {
-                let mut layers = fresh.layers.borrow_mut();
-                layers.administrator[slot(SystemConfigFile::System)] = machine.map(String::from);
-                layers.administrator[slot(SystemConfigFile::Network)] = network.map(String::from);
-            }
-            fresh
-        }
-
-        fn network(text: &str) -> Self {
-            Self::holding(None, Some(text))
-        }
-
-        /// The administrator's layer of `which`.
-        fn stored(&self, which: SystemConfigFile) -> Option<String> {
-            self.layers.borrow().administrator[slot(which)].clone()
-        }
-
-        fn stored_network(&self) -> String {
-            self.stored(SystemConfigFile::Network).unwrap_or_default()
-        }
-    }
-
-    fn administrator() -> Origin {
-        let mut capabilities = CapabilitySummary::EMPTY;
-        capabilities.insert(CapabilityId::SETTINGS_WRITE);
-        Origin::new(
-            TrustDomain::User,
-            1000,
-            1000,
-            7,
-            ProcId::from_raw([7; 16]),
-            capabilities,
-            0,
-        )
-    }
-
-    impl Documents for Machine {
-        fn read(&self, which: SystemConfigFile) -> Result<String, Errno> {
-            match self.read_refusal[slot(which)] {
-                Some(err) => Err(err),
-                None => Ok(self.layers.borrow().effective(which).unwrap_or_default()),
-            }
-        }
-
-        fn change(
-            &self,
-            which: SystemConfigFile,
-            settings: &[(&str, &str)],
-        ) -> Result<String, Errno> {
-            if let Some(err) = self.change_refusal[slot(which)] {
-                return Err(err);
-            }
-            let mut request = vec![0u8; SETTINGS_REQUEST_MAX];
-            let len = encode_set(which, settings, &mut request)?;
-            let mut reply = vec![0u8; SETTINGS_REPLY_MAX];
-            let len = SettingsService::new(Volume(&self.layers), tairix_log::DiscardSink).serve(
-                &administrator(),
-                &request[..len],
-                &mut reply,
-            );
-            decode_reply(&reply[..len]).map(String::from)
-        }
-    }
-
-    /// A capturing output fixture.
-    #[derive(Default)]
-    struct MemOutput {
-        bytes: RefCell<Vec<u8>>,
-    }
-
-    impl Output for MemOutput {
-        fn write_all(&self, bytes: &[u8]) -> Result<(), Errno> {
-            self.bytes.borrow_mut().extend_from_slice(bytes);
-            Ok(())
-        }
-    }
-
-    impl MemOutput {
-        fn text(&self) -> String {
-            String::from_utf8(self.bytes.borrow().clone()).expect("utf-8 output")
-        }
-    }
-
-    /// A recording [`NetPolicy`]: captures each delivered policy and
-    /// answers with a scripted result.
-    struct MemPolicy {
-        applied: RefCell<Vec<NetworkSettings>>,
-        interfaces: RefCell<Vec<NetInterfaceConfigMsg>>,
-        bonds: RefCell<Vec<NetBondConfigMsg>>,
-        result: Result<(), Errno>,
-    }
-
-    impl MemPolicy {
-        fn accepting() -> Self {
-            Self {
-                applied: RefCell::new(Vec::new()),
-                interfaces: RefCell::new(Vec::new()),
-                bonds: RefCell::new(Vec::new()),
-                result: Ok(()),
-            }
-        }
-
-        fn refusing(err: Errno) -> Self {
-            Self {
-                result: Err(err),
-                ..Self::accepting()
-            }
-        }
-
-        /// The aliases of every interface the run pushed, in order.
-        fn pushed(&self) -> Vec<String> {
-            self.interfaces
-                .borrow()
-                .iter()
-                .map(|msg| String::from(if_name_str(&msg.alias)))
-                .collect()
-        }
-    }
-
-    impl NetPolicy for MemPolicy {
-        fn apply(&self, settings: NetworkSettings) -> Result<(), Errno> {
-            self.applied.borrow_mut().push(settings);
-            self.result
-        }
-
-        fn machine_ram_bytes(&self) -> u64 {
-            // A 1 GiB machine, so a derived capacity in an asserted
-            // policy is a fixed figure rather than the host's own RAM.
-            1024 * 1024 * 1024
-        }
-
-        fn apply_interface(&self, config: &NetInterfaceConfigMsg) -> Result<(), Errno> {
-            self.interfaces.borrow_mut().push(*config);
-            self.result
-        }
-
-        fn apply_bond(&self, config: &NetBondConfigMsg) -> Result<(), Errno> {
-            self.bonds.borrow_mut().push(*config);
-            self.result
-        }
-    }
-
-    /// A help source with no documents, so the usage banner stands in.
-    struct NoHelp;
-
-    impl HelpSource for NoHelp {
-        fn locale_dirs(&self) -> Result<Vec<String>, tairix_help::SourceError> {
-            Ok(Vec::new())
-        }
-        fn read(
-            &self,
-            _locale_dir: &str,
-            _file_name: &str,
-        ) -> Result<Option<Vec<u8>>, tairix_help::SourceError> {
-            Ok(None)
-        }
-    }
-
-    /// Run `command` on `machine`, giving back the outcome, stdout and the
-    /// diagnostic stream.
-    fn run_on(
-        command: Command<'_>,
-        machine: &Machine,
-        policy: &MemPolicy,
-    ) -> (Result<(), ConfigureError>, String, String) {
-        let output = MemOutput::default();
-        let diagnostics = MemOutput::default();
-        let outcome = run(
-            command,
-            None,
-            machine,
-            policy,
-            &NoHelp,
-            &output,
-            &diagnostics,
-        );
-        (outcome, output.text(), diagnostics.text())
-    }
-
-    /// Run a set of `<key> <value>` pairs on `machine`, giving back the
-    /// run's outcome and the diagnostic stream it wrote.
-    fn set_pairs(
-        pairs: &[(&str, &str)],
-        machine: &Machine,
-        policy: &MemPolicy,
-    ) -> (Result<(), ConfigureError>, String) {
-        let (outcome, _, diagnostics) = run_on(Command::Set(pairs.to_vec()), machine, policy);
-        (outcome, diagnostics)
-    }
-
-    #[test]
-    fn parse_maps_the_grammar() {
-        assert_eq!(parse(&[]), Ok(Command::List));
-        assert_eq!(parse(&["os.loginType"]), Ok(Command::Show("os.loginType")));
-        assert_eq!(
-            parse(&["os.loginType", "graphical"]),
-            Ok(Command::Set(alloc::vec![("os.loginType", "graphical")])),
-        );
-        assert_eq!(parse(&["-h"]), Ok(Command::Help));
-        assert_eq!(parse(&["-?"]), Ok(Command::Help));
-        assert_eq!(parse(&["--help"]), Ok(Command::Help));
-        // Help wins wherever it appears.
-        assert_eq!(parse(&["os.loginType", "-h"]), Ok(Command::Help));
-    }
-
-    #[test]
-    fn parse_refuses_extra_operands() {
-        assert_eq!(parse(&["a", "b", "c"]), Err(ConfigureError::Usage));
-    }
-
-    /// GNU 9.4's words for each refusal.
-    fn refused(args: &[&str]) -> String {
-        parse(args).expect_err("refused").to_string()
-    }
-
-    #[test]
-    fn a_refused_option_is_worded_as_getopt_words_it() {
-        assert_eq!(refused(&["-x"]), "invalid option -- 'x'");
-        assert_eq!(refused(&["--frob"]), "unrecognized option '--frob'");
-        assert_eq!(
-            refused(&["--help=x"]),
-            "option '--help' doesn't allow an argument"
-        );
-    }
-
-    /// GNU 9.4 reads `configure os.loginType --he` as
-    /// `configure os.loginType --help`.
-    #[test]
-    fn a_long_option_may_be_abbreviated() {
-        assert_eq!(parse(&["os.loginType", "--he"]), Ok(Command::Help));
-    }
-
-    #[test]
-    fn list_shows_defaults_for_a_fresh_installation() {
-        let (outcome, output, _) =
-            run_on(Command::List, &Machine::default(), &MemPolicy::accepting());
-        outcome.expect("lists");
-        assert_eq!(
-            output,
-            "os.loginType graphical\n\
-             cache.all on\n\
-             cache.filesystem auto\n\
-             cache.block auto\n\
-             cache.transform auto\n\
-             cache.semantic auto\n\
-             net.ipv4.enabled true\n\
-             net.ipv6.enabled true\n\
-             net.ipv6.privacy false\n\
-             net.tcp.syncookies auto\n\
-             net.tcp.keepalive false\n\
-             net.tcp.ecn false\n\
-             net.sockets.mem auto\n\
-             smb.dialect.floor 3.0\n\
-             time.servers none\n\
-             time.refresh 1d\n\
-             time.network on\n\
-             time.zone default\n\
-             input.mouse.debounce 25\n\
-             audio.output auto\n\
-             audio.input auto\n\
-             audio.level 0dB\n\
-             cooling.fan.mode off\n\
-             cooling.fan.line none\n\
-             cooling.fan.signal active-high\n\
-             cooling.fan.start 65\n\
-             cooling.fan.hysteresis 10\n",
-        );
-    }
-
-    #[test]
-    fn show_reports_the_stored_value() {
-        let machine = Machine::holding(Some("os.loginType graphical\n"), None);
-        let (outcome, output, _) = run_on(
-            Command::Show("os.loginType"),
-            &machine,
-            &MemPolicy::accepting(),
-        );
-        outcome.expect("shows");
-        assert_eq!(output, "graphical\n");
-    }
-
-    #[test]
-    fn the_image_s_settings_stand_until_the_administrator_s_replace_them() {
-        let machine = Machine::default();
-        machine.layers.borrow_mut().image[slot(SystemConfigFile::System)] =
-            Some(String::from("os.loginType text\n"));
-        let (outcome, output, _) = run_on(
-            Command::Show("os.loginType"),
-            &machine,
-            &MemPolicy::accepting(),
-        );
-        outcome.expect("shows");
-        assert_eq!(output, "text\n");
-    }
-
-    #[test]
-    fn set_asks_the_service_and_its_canonical_render_is_what_stands() {
-        let machine = Machine::default();
-        let (outcome, output, _) = run_on(
-            Command::Set(alloc::vec![("os.loginType", "graphical")]),
-            &machine,
-            &MemPolicy::accepting(),
-        );
-        outcome.expect("sets");
-        let text = machine
-            .stored(SystemConfigFile::System)
-            .expect("the administrator's layer was written");
-        let config = SystemConfig::parse(&text).expect("canonical render parses");
-        assert_eq!(config.render_value(Key::LoginType), "graphical");
-        assert_eq!(text, config.render(), "rendered by the engine, whole");
-        // Nothing goes to stdout on a successful set (the GNU quiet
-        // convention).
-        assert_eq!(output, "");
-    }
-
-    #[test]
-    fn setting_a_net_key_applies_it_to_the_running_stack() {
-        let policy = MemPolicy::accepting();
-        let (outcome, output, errors) = run_on(
-            Command::Set(alloc::vec![("net.tcp.ecn", "true")]),
-            &Machine::default(),
-            &policy,
-        );
-        outcome.expect("sets");
-        // Saving alone would only take effect at the next boot, and the stack
-        // holds no filesystem capability to read the document itself.
-        let applied = policy.applied.borrow();
-        assert_eq!(applied.len(), 1);
-        assert!(applied[0].tcp_ecn);
-        // The whole policy travels, not just the changed key, so the stack's
-        // view can never drift from the document.
-        assert!(applied[0].ipv4_enabled && applied[0].ipv6_enabled);
-        assert_eq!(output, "", "a delivered change says nothing");
-        assert_eq!(errors, "", "and reports no diagnostic");
-    }
-
-    #[test]
-    fn the_running_stack_is_told_the_document_the_service_wrote() {
-        // The image shipped ECN on; the administrator's first change starts
-        // from that document, so what reaches the stack carries it too.
-        let machine = Machine::default();
-        machine.layers.borrow_mut().image[slot(SystemConfigFile::System)] =
-            Some(String::from("net.tcp.ecn true\n"));
-        let policy = MemPolicy::accepting();
-        let (outcome, _) = set_pairs(&[("net.ipv6.privacy", "true")], &machine, &policy);
-        outcome.expect("sets");
-        let applied = policy.applied.borrow();
-        assert_eq!(applied.len(), 1);
-        assert!(
-            applied[0].tcp_ecn,
-            "the image's setting stands in what was written"
-        );
-        assert!(applied[0].ipv6_privacy);
-    }
-
-    #[test]
-    fn setting_a_non_net_key_leaves_the_stack_alone() {
-        let policy = MemPolicy::accepting();
-        let (outcome, _) = set_pairs(&[("os.loginType", "text")], &Machine::default(), &policy);
-        outcome.expect("sets");
-        assert!(
-            policy.applied.borrow().is_empty(),
-            "an os.* key is no business of the network stack"
-        );
-    }
-
-    #[test]
-    fn a_refused_live_apply_keeps_the_saved_setting_and_says_so() {
-        let machine = Machine::default();
-        // No network stack running (or no CAP_NET_ADMIN): the refusal is an
-        // answer about one action, not a failure of the command.
-        let (outcome, output, errors) = run_on(
-            Command::Set(alloc::vec![("net.ipv6.privacy", "true")]),
-            &machine,
-            &MemPolicy::refusing(Errno::NotFound),
-        );
-        outcome.expect("the setting is still saved");
-        assert_eq!(
-            machine.stored(SystemConfigFile::System).as_deref(),
-            Some(
-                &*SystemConfig::parse("net.ipv6.privacy true\n")
-                    .expect("parses")
-                    .render()
-            )
-        );
-        // Loud, not silent: the operator is told the running stack did not
-        // take it and when it will — on the diagnostic stream, so a script
-        // parsing stdout is unaffected.
-        assert_eq!(output, "", "stdout carries no diagnostic");
-        assert!(errors.contains("net.ipv6.privacy"), "{errors}");
-        assert!(errors.contains("next boot"), "{errors}");
-    }
-
-    #[test]
-    fn unknown_key_fails_closed_without_touching_the_store() {
-        let machine = Machine::holding(Some("os.loginType text\n"), None);
-        let (outcome, _) = set_pairs(&[("os.frob", "on")], &machine, &MemPolicy::accepting());
-        assert_eq!(outcome, Err(ConfigureError::UnknownKey));
-        assert_eq!(
-            machine.stored(SystemConfigFile::System).as_deref(),
-            Some("os.loginType text\n"),
-            "a refused set changes nothing"
-        );
-    }
-
-    #[test]
-    fn invalid_value_names_the_valid_choices() {
-        let machine = Machine::default();
-        let (outcome, _) = set_pairs(
-            &[("os.loginType", "desktop")],
-            &machine,
-            &MemPolicy::accepting(),
-        );
-        let err = outcome.expect_err("refused");
-        assert_eq!(err, ConfigureError::InvalidValue(Key::LoginType));
-        assert_eq!(
-            format!("{err}"),
-            "invalid value for os.loginType; valid: text graphical",
-        );
-        assert!(
-            machine.stored(SystemConfigFile::System).is_none(),
-            "nothing was written"
-        );
-    }
-
-    #[test]
-    fn a_malformed_store_refuses_a_set_rather_than_merging() {
-        let machine = Machine::holding(Some("os.unknownKey what\n"), None);
-        let (outcome, _) = set_pairs(
-            &[("os.loginType", "text")],
-            &machine,
-            &MemPolicy::accepting(),
-        );
-        let err = outcome.expect_err("refused");
-        assert!(
-            matches!(err, ConfigureError::Malformed(refusal) if refusal.line == Some(1)),
-            "the refusal names the line it was raised at: {err:?}"
-        );
-        assert_eq!(
-            machine.stored(SystemConfigFile::System).as_deref(),
-            Some("os.unknownKey what\n"),
-            "the malformed document is left untouched"
-        );
-    }
-
-    #[test]
-    fn store_errors_surface_with_their_errno() {
-        let mut machine = Machine::default();
-        machine.read_refusal[slot(SystemConfigFile::System)] = Some(Errno::MediumError);
-        let (outcome, _, _) = run_on(Command::List, &machine, &MemPolicy::accepting());
-        assert_eq!(outcome, Err(ConfigureError::Read(Errno::MediumError)));
-
-        let mut machine = Machine::default();
-        machine.change_refusal[slot(SystemConfigFile::System)] = Some(Errno::PermissionDenied);
-        let (outcome, _) = set_pairs(
-            &[("os.loginType", "graphical")],
-            &machine,
-            &MemPolicy::accepting(),
-        );
-        assert_eq!(outcome, Err(ConfigureError::Write(Errno::PermissionDenied)));
-        assert_eq!(
-            format!("{}", ConfigureError::Write(Errno::PermissionDenied)),
-            "the machine settings were not changed: permission denied"
-        );
-    }
-
-    #[test]
-    fn help_falls_back_to_the_usage_banner_without_documents() {
-        let (outcome, output, _) =
-            run_on(Command::Help, &Machine::default(), &MemPolicy::accepting());
-        outcome.expect("help renders");
-        assert_eq!(output, format!("{USAGE}\n"));
-    }
-
-    /// Every locale's Help document names the settings this registry
-    /// defines and the reserved short-help switches (`plans/APPS.md`): the
-    /// key tokens are language-neutral, so each translated document must
-    /// carry the same keys as the canonical one. The documents are read
-    /// from the bundle's own on-disk `Help/` tree — the single source the
-    /// image builder plants — never a copy embedded in this crate.
-    #[test]
-    fn help_documents_the_registry_keys_and_switches() {
-        use std::fs;
-
-        let help_root = format!("{}/Help", env!("CARGO_MANIFEST_DIR"));
-        for locale in tairix_help::REQUIRED_LOCALES {
-            let path = format!("{help_root}/{locale}/configure.md");
-            let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
-            for token in ["`os.loginType`", "`-h, -?`"] {
-                assert!(
-                    text.contains(token),
-                    "{locale}/configure.md must document {token}"
-                );
-            }
-            for key in Key::ALL {
-                assert!(
-                    text.contains(key.name()),
-                    "{locale}/configure.md must document {}",
-                    key.name()
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn several_pairs_are_applied_to_one_rendered_document() {
-        // What makes a settings surface's Apply atomic: the whole change is
-        // one request, so the document is never left holding half of it.
-        let machine = Machine::default();
-        let (outcome, _) = set_pairs(
-            &[
-                ("os.loginType", "text"),
-                ("cache.all", "off"),
-                ("cache.block", "off"),
-            ],
-            &machine,
-            &MemPolicy::accepting(),
-        );
-        outcome.expect("sets");
-        let text = machine.stored(SystemConfigFile::System).expect("written");
-        let config = SystemConfig::parse(&text).expect("parses");
-        assert_eq!(config.login_type, tairix_sysconfig::LoginType::Text);
-        assert_eq!(config.cache_all, tairix_sysconfig::Switch::Off);
-        assert_eq!(config.cache_block, tairix_sysconfig::CacheMode::Off);
-    }
-
-    #[test]
-    fn a_refused_pair_changes_nothing_at_all() {
-        // Checked against the documents before the service is asked, so a
-        // later bad pair cannot leave the earlier ones standing.
-        let machine = Machine::holding(Some("os.loginType graphical\n"), None);
-        for pairs in [
-            [("cache.all", "off"), ("no.such.key", "x")],
-            [("cache.all", "off"), ("cache.block", "wat")],
-        ] {
-            let (refused, _) = set_pairs(&pairs, &machine, &MemPolicy::accepting());
-            assert!(refused.is_err());
-            assert_eq!(
-                machine.stored(SystemConfigFile::System).as_deref(),
-                Some("os.loginType graphical\n")
-            );
-        }
-    }
-
-    /// One managed interface, spelled the way the store holds it.
-    const ONE_INTERFACE: &str = "wan.kind ethernet\n\
-         wan.match.mac 02:00:00:00:00:01\n\
-         wan.ipv4.method static\n\
-         wan.ipv4.address 10.0.0.7/24\n\
-         wan.ipv4.gateway 10.0.0.1\n";
-
-    #[test]
-    fn list_states_both_registries_flat_first() {
-        let (outcome, text, _) = run_on(
-            Command::List,
-            &Machine::network(ONE_INTERFACE),
-            &MemPolicy::accepting(),
-        );
-        outcome.expect("lists");
-        let (flat, interfaces) = text
-            .split_once("wan.kind")
-            .expect("the per-interface lines follow the flat registry");
-        // Every flat key, defaults included, and no interface line among
-        // them.
-        for key in Key::ALL {
-            assert!(flat.contains(key.name()), "{} missing: {flat}", key.name());
-        }
-        assert!(!flat.contains("wan."), "an interface line came first");
-        // Then only the keys the document actually holds — that registry
-        // has no defaults to print.
-        assert!(
-            interfaces.contains("wan.ipv4.address 10.0.0.7/24"),
-            "{interfaces}"
-        );
-        assert!(!interfaces.contains("wan.mtu"), "an unset key was printed");
-    }
-
-    #[test]
-    fn a_listing_by_a_caller_who_may_not_read_the_addressing_says_what_is_missing() {
-        // An unelevated caller's listing: the machine settings, and the
-        // refusal stated rather than the run failing over it.
-        let mut machine = Machine::network(ONE_INTERFACE);
-        machine.read_refusal[slot(SystemConfigFile::Network)] = Some(Errno::PermissionDenied);
-        let (outcome, text, diagnostics) = run_on(Command::List, &machine, &MemPolicy::accepting());
-        outcome.expect("the machine settings still list");
-        assert!(text.contains("os.loginType graphical"), "{text}");
-        assert!(!text.contains("wan."), "{text}");
-        assert!(
-            diagnostics.contains("network settings are not shown"),
-            "{diagnostics}"
-        );
-
-        // Any other refusal is the listing's own failure.
-        machine.read_refusal[slot(SystemConfigFile::Network)] = Some(Errno::MediumError);
-        let (outcome, _, _) = run_on(Command::List, &machine, &MemPolicy::accepting());
-        assert_eq!(
-            outcome,
-            Err(ConfigureError::NetworkRead(Errno::MediumError))
-        );
-    }
-
-    #[test]
-    fn show_reads_a_per_interface_key_and_answers_nothing_for_an_unset_one() {
-        for (key, want) in [
-            ("wan.ipv4.address", "10.0.0.7/24\n"),
-            ("wan.kind", "ethernet\n"),
-            // Unset, and on a declared interface: the document holds only
-            // what was written, so there is no value and none is invented.
-            ("wan.mtu", "\n"),
-            // An interface the document never declared, likewise.
-            ("lan0.ipv4.address", "\n"),
-        ] {
-            let (outcome, output, _) = run_on(
-                Command::Show(key),
-                &Machine::network(ONE_INTERFACE),
-                &MemPolicy::accepting(),
-            );
-            outcome.expect("shows");
-            assert_eq!(output, want, "{key}");
-        }
-    }
-
-    #[test]
-    fn a_name_in_neither_registry_is_refused() {
-        for key in ["wan.nonsense", "nonsense", "wan..kind", ".kind"] {
-            let (outcome, _, _) = run_on(
-                Command::Show(key),
-                &Machine::network(ONE_INTERFACE),
-                &MemPolicy::accepting(),
-            );
-            assert_eq!(outcome, Err(ConfigureError::UnknownKey), "{key}");
-        }
-    }
-
-    #[test]
-    fn the_two_registries_name_nothing_in_common() {
-        // An interface alias is operator-chosen text, so `net` is a legal
-        // one and `net.<suffix>` could in principle collide with a machine
-        // key. Pinned here rather than left to the accident that none does
-        // today: a new key on either side that collided would be resolved
-        // by the flat registry and the interface key made unreachable.
-        for key in Key::ALL {
-            assert!(
-                tairix_netconfig::resolve_name(key.name()).is_err(),
-                "{} reads as an interface key too",
-                key.name()
-            );
-        }
-    }
-
-    #[test]
-    fn a_refused_or_malformed_network_store_fails_closed_and_says_which() {
-        let mut machine = Machine::network(ONE_INTERFACE);
-        machine.read_refusal[slot(SystemConfigFile::Network)] = Some(Errno::PermissionDenied);
-        let (refused, _, _) = run_on(Command::Show("wan.mtu"), &machine, &MemPolicy::accepting());
-        assert_eq!(
-            refused,
-            Err(ConfigureError::NetworkRead(Errno::PermissionDenied))
-        );
-        assert_eq!(
-            format!("{}", refused.expect_err("refused")),
-            "cannot read the network settings: permission denied"
-        );
-
-        let (malformed, _, _) = run_on(
-            Command::Show("wan.mtu"),
-            &Machine::network("wan.nonsense 1\n"),
-            &MemPolicy::accepting(),
-        );
-        assert!(matches!(
-            malformed,
-            Err(ConfigureError::NetworkMalformed(_))
-        ));
-    }
-
-    #[test]
-    fn setting_a_per_interface_key_writes_the_network_store_and_applies_it() {
-        let machine = Machine::network(ONE_INTERFACE);
-        let policy = MemPolicy::accepting();
-        let (outcome, notice) = set_pairs(&[("wan.mtu", "9000")], &machine, &policy);
-        outcome.expect("sets");
-        assert!(notice.is_empty(), "nothing was deferred: {notice}");
-
-        let stored = machine.stored_network();
-        assert!(stored.contains("wan.mtu 9000"), "{stored}");
-        // The document is rendered whole, so what was already there stays.
-        assert!(stored.contains("wan.ipv4.address 10.0.0.7/24"), "{stored}");
-        // The machine configuration names nothing this invocation set, so it
-        // is not changed at all.
-        assert!(
-            machine.stored(SystemConfigFile::System).is_none(),
-            "an untouched document was rewritten"
-        );
-        assert_eq!(policy.pushed(), alloc::vec![String::from("wan")]);
-        assert!(policy.applied.borrow().is_empty(), "no net.* policy pushed");
-    }
-
-    #[test]
-    fn the_first_change_keeps_every_interface_the_image_shipped() {
-        // The administrator's layer replaces the image's whole, so a change
-        // made to anything but the image's document would drop the rest.
-        let machine = Machine::default();
-        machine.layers.borrow_mut().image[slot(SystemConfigFile::Network)] = Some(String::from(
-            "wan.match.mac 02:00:00:00:00:01\nwan.ipv4.method dhcp\n\
-             vwan.match.mac 02:00:00:00:00:02\nvwan.ipv4.method dhcp\n",
-        ));
-        let policy = MemPolicy::accepting();
-        let (outcome, _) = set_pairs(&[("wan.mtu", "1400")], &machine, &policy);
-        outcome.expect("sets");
-        let stored = machine.stored_network();
-        assert!(stored.contains("wan.mtu 1400"), "{stored}");
-        assert!(stored.contains("vwan.ipv4.method dhcp"), "{stored}");
-        assert_eq!(policy.pushed(), alloc::vec![String::from("wan")]);
-    }
-
-    /// The audio service holds no filesystem capability, so a saved
-    /// `audio.*` change is the next boot's, and the operator is told where
-    /// the running machine is changed instead.
-    #[test]
-    fn a_saved_audio_key_says_when_it_applies() {
-        let machine = Machine::network(ONE_INTERFACE);
-        let (outcome, notice) = set_pairs(
-            &[("audio.level", "-6dB")],
-            &machine,
-            &MemPolicy::accepting(),
-        );
-        outcome.expect("sets");
-        assert!(
-            machine
-                .stored(SystemConfigFile::System)
-                .is_some_and(|text| text.contains("audio.level -6dB")),
-            "saved"
-        );
-        assert_eq!(
-            notice,
-            "audio.level: saved; it applies at next boot, and `audioctl` changes the running \
-             machine\n"
-        );
-        let (_, quiet) = set_pairs(
-            &[("cache.all", "off")],
-            &Machine::network(ONE_INTERFACE),
-            &MemPolicy::accepting(),
-        );
-        assert!(quiet.is_empty(), "{quiet}");
-    }
-
-    #[test]
-    fn the_empty_value_unsets_a_key_and_moves_an_interface_to_dhcp() {
-        let machine = Machine::network(ONE_INTERFACE);
-        let policy = MemPolicy::accepting();
-        // Neither half of this is a consistent document on its own, in
-        // either order, which is why the whole invocation is one change.
-        let (outcome, _) = set_pairs(
-            &[
-                ("wan.ipv4.method", "dhcp"),
-                ("wan.ipv4.address", ""),
-                ("wan.ipv4.gateway", ""),
-            ],
-            &machine,
-            &policy,
-        );
-        outcome.expect("sets");
-        let stored = machine.stored_network();
-        assert!(stored.contains("wan.ipv4.method dhcp"), "{stored}");
-        assert!(!stored.contains("wan.ipv4.address"), "{stored}");
-        assert!(!stored.contains("wan.ipv4.gateway"), "{stored}");
-        assert_eq!(policy.pushed(), alloc::vec![String::from("wan")]);
-    }
-
-    #[test]
-    fn a_set_that_would_leave_the_network_document_inconsistent_writes_nothing() {
-        let machine = Machine::network(ONE_INTERFACE);
-        // Static addressing with the address taken away is exactly what the
-        // parser refuses, so it is refused here rather than written.
-        let (outcome, _) = set_pairs(
-            &[("wan.ipv4.address", "")],
-            &machine,
-            &MemPolicy::accepting(),
-        );
-        assert_eq!(
-            outcome,
-            Err(ConfigureError::NetworkInconsistent(
-                tairix_netconfig::ConfigError::InconsistentInterface
-            ))
-        );
-        assert_eq!(
-            machine.stored_network(),
-            ONE_INTERFACE,
-            "the store is untouched"
-        );
-    }
-
-    #[test]
-    fn an_invalid_per_interface_value_names_the_choices_and_changes_nothing() {
-        let machine = Machine::network(ONE_INTERFACE);
-        let (outcome, _) = set_pairs(
-            &[("wan.ipv4.method", "sometimes")],
-            &machine,
-            &MemPolicy::accepting(),
-        );
-        let text = outcome.expect_err("refused").to_string();
-        for value in tairix_netconfig::Ipv4Method::VALUES {
-            assert!(text.contains(value), "{text}");
-        }
-        assert_eq!(
-            machine.stored_network(),
-            ONE_INTERFACE,
-            "the store is untouched"
-        );
-    }
-
-    #[test]
-    fn a_malformed_alias_states_the_engine_refusal_rather_than_a_value_one() {
-        let (outcome, _) = set_pairs(
-            &[("wan.bond.primary", "0bad")],
-            &Machine::default(),
-            &MemPolicy::accepting(),
-        );
-        assert_eq!(
-            outcome,
-            Err(ConfigureError::InterfaceRefused(
-                IfaceKey::BondPrimary,
-                tairix_netconfig::ConfigError::InvalidInterfaceName
-            ))
-        );
-    }
-
-    #[test]
-    fn one_invocation_may_set_both_registries() {
-        let machine = Machine::network(ONE_INTERFACE);
-        let policy = MemPolicy::accepting();
-        let (outcome, _) = set_pairs(
-            &[("net.ipv6.enabled", "false"), ("wan.mtu", "1400")],
-            &machine,
-            &policy,
-        );
-        outcome.expect("sets");
-        assert!(
-            machine
-                .stored(SystemConfigFile::System)
-                .unwrap_or_default()
-                .contains("net.ipv6.enabled false"),
-            "the machine configuration was not written"
-        );
-        assert!(machine.stored_network().contains("wan.mtu 1400"));
-        // Both halves reach the running stack, each over its own message.
-        assert_eq!(policy.applied.borrow().len(), 1);
-        assert_eq!(policy.pushed(), alloc::vec![String::from("wan")]);
-    }
-
-    #[test]
-    fn only_the_interfaces_the_edit_changed_are_pushed() {
-        let two = "wan.match.mac 02:00:00:00:00:01\n\
-                   wan.mtu 1500\n\
-                   lan.match.mac 02:00:00:00:00:02\n\
-                   lan.mtu 1500\n";
-        let policy = MemPolicy::accepting();
-        let (outcome, _) = set_pairs(&[("wan.mtu", "9000")], &Machine::network(two), &policy);
-        outcome.expect("sets");
-        assert_eq!(
-            policy.pushed(),
-            alloc::vec![String::from("wan")],
-            "an untouched interface was reconfigured"
-        );
-    }
-
-    #[test]
-    fn a_refused_interface_apply_keeps_the_saved_setting_and_says_so() {
-        let machine = Machine::network(ONE_INTERFACE);
-        let (outcome, notice) = set_pairs(
-            &[("wan.mtu", "9000")],
-            &machine,
-            &MemPolicy::refusing(Errno::PermissionDenied),
-        );
-        outcome.expect("the change was saved");
-        assert!(
-            machine.stored_network().contains("wan.mtu 9000"),
-            "still saved"
-        );
-        assert!(notice.contains("wan"), "{notice}");
-        assert!(notice.contains("next boot"), "{notice}");
-    }
-
-    #[test]
-    fn an_interface_the_edit_removed_is_reported_as_still_running() {
-        let machine = Machine::network(ONE_INTERFACE);
-        let policy = MemPolicy::accepting();
-        // Clearing every key drops the interface from the document. The
-        // stack's admin surface carries no message that retires one, so the
-        // tool says so rather than implying the machine is now unaddressed.
-        let (outcome, notice) = set_pairs(
-            &[
-                ("wan.kind", ""),
-                ("wan.match.mac", ""),
-                ("wan.ipv4.method", ""),
-                ("wan.ipv4.address", ""),
-                ("wan.ipv4.gateway", ""),
-            ],
-            &machine,
-            &policy,
-        );
-        outcome.expect("sets");
-        assert!(
-            !machine.stored_network().contains("wan."),
-            "{}",
-            machine.stored_network()
-        );
-        assert!(notice.contains("wan: removed"), "{notice}");
-        assert!(policy.pushed().is_empty(), "nothing to push");
-    }
-
-    #[test]
-    fn an_interface_with_no_hardware_identity_is_saved_and_the_refusal_stated() {
-        let machine = Machine::default();
-        let (outcome, notice) =
-            set_pairs(&[("lan.mtu", "1400")], &machine, &MemPolicy::accepting());
-        outcome.expect("sets");
-        assert!(machine.stored_network().contains("lan.mtu 1400"));
-        assert!(notice.contains("match.mac"), "{notice}");
-    }
-
-    #[test]
-    fn a_refused_network_write_surfaces_and_leaves_the_stack_alone() {
-        let mut machine = Machine::default();
-        machine.change_refusal[slot(SystemConfigFile::Network)] = Some(Errno::PermissionDenied);
-        let policy = MemPolicy::accepting();
-        let (outcome, _) = set_pairs(&[("lan.mtu", "1400")], &machine, &policy);
-        assert_eq!(
-            outcome,
-            Err(ConfigureError::NetworkWrite(Errno::PermissionDenied))
-        );
-        assert!(
-            policy.pushed().is_empty(),
-            "a change that was not saved must not be applied"
-        );
-    }
-
-    #[test]
-    fn an_interface_already_unbindable_is_not_reported_as_this_run_s_news() {
-        // `lan` was already saved without a hardware identity. An edit to a
-        // different interface has not touched it, so calling it "saved"
-        // would claim the run had.
-        let machine = Machine::network("lan.mtu 1400\nwan.match.mac 02:00:00:00:00:01\n");
-        let (outcome, notice) =
-            set_pairs(&[("wan.mtu", "9000")], &machine, &MemPolicy::accepting());
-        outcome.expect("sets");
-        assert!(!notice.contains("lan"), "{notice}");
-    }
-
-    #[test]
-    fn a_half_landed_cross_store_write_says_which_half_stands() {
-        let mut machine = Machine::default();
-        machine.change_refusal[slot(SystemConfigFile::Network)] = Some(Errno::PermissionDenied);
-        let (outcome, notice) = set_pairs(
-            &[
-                ("net.ipv6.enabled", "false"),
-                ("wan.match.mac", "02:00:00:00:00:01"),
-            ],
-            &machine,
-            &MemPolicy::accepting(),
-        );
-        assert_eq!(
-            outcome,
-            Err(ConfigureError::NetworkWrite(Errno::PermissionDenied))
-        );
-        assert!(
-            machine.stored(SystemConfigFile::System).is_some(),
-            "the machine half landed"
-        );
-        assert!(notice.contains("machine settings were saved"), "{notice}");
-    }
-
-    #[test]
-    fn the_same_interface_key_named_twice_is_a_usage_error() {
-        let machine = Machine::network(ONE_INTERFACE);
-        let (outcome, _) = set_pairs(
-            &[("wan.mtu", "1400"), ("wan.mtu", "9000")],
-            &machine,
-            &MemPolicy::accepting(),
-        );
-        assert_eq!(outcome, Err(ConfigureError::Usage));
-        assert_eq!(machine.stored_network(), ONE_INTERFACE);
-        // The same key on two interfaces is two settings, not a repeat.
-        let (outcome, _) = set_pairs(
-            &[("wan.mtu", "1400"), ("lan.mtu", "9000")],
-            &Machine::network(ONE_INTERFACE),
-            &MemPolicy::accepting(),
-        );
-        outcome.expect("two interfaces, two settings");
-    }
-
-    #[test]
-    fn the_command_line_grammar_admits_pairs_and_refuses_a_lone_key() {
-        assert_eq!(
-            parse(&["os.loginType", "text", "cache.all", "off"]),
-            Ok(Command::Set(alloc::vec![
-                ("os.loginType", "text"),
-                ("cache.all", "off")
-            ]))
-        );
-        // An odd operand past the first leaves a key with no value.
-        assert_eq!(
-            parse(&["os.loginType", "text", "cache.all"]),
-            Err(ConfigureError::Usage)
-        );
-        // And a key named twice has two intents for one setting.
-        assert_eq!(
-            parse(&["cache.all", "on", "cache.all", "off"]).map(|command| run_on(
-                command,
-                &Machine::default(),
-                &MemPolicy::accepting()
-            )
-            .0),
-            Ok(Err(ConfigureError::Usage))
-        );
-    }
-}
+#[path = "lib_tests.rs"]
+mod tests;

@@ -32,11 +32,9 @@ or `-A` is given; when entries are hidden, a note is emitted on the
 standard information stream (fd 3), never in the listing itself.
 
 The long format (`-l`) renders the type and permission bits, the
-owner and group, the size, a timestamp, then the name. Owner and
-group are numeric ids: resolving account names requires the
-capability-gated user database, which a listing must not demand, so
-the output matches the GNU tool's numeric fallback (`-n` renders
-identically). The timestamp is the modified time by default; `-c`,
+owner and group, the size, a timestamp, then the name. Owners and
+groups are shown by name, or by number where no account or group
+has that id. The timestamp is the modified time by default; `-c`,
 `-u`, and `--time` select which of the four timestamps is shown (and
 sorted by), and `--time-style` — or `--full-time` — sets its format.
 The link-count column reports how many directory entries name the file,
@@ -107,9 +105,8 @@ listing's style, and so is any `:` it holds.
 - `-l` — long format: permission bits, owner, group, size, then
   name.
 - `-m` — comma-separated names, wrapped to the output width.
-- `-n, --numeric-uid-gid` — long format with numeric owner and
-  group; implies `-l`. Owner and group are always numeric here (see
-  above), so this matches `-l`.
+- `-n, --numeric-uid-gid` — long format with every owner and group
+  shown by number; implies `-l`.
 - `-o` — long format without the group column; implies `-l`.
 - `-p` — append `/` to directories.
 - `-N, --literal` — print names verbatim, without quoting

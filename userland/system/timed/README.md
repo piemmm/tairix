@@ -91,7 +91,8 @@ replacement asks no later than the half it replaces would have, never sooner
 after the last request that left than the poll floor allows, and never against
 what a server's Kiss-o'-Death codes asked this boot — retirement, a widened
 rate limit — so flipping the switch can neither flood a server nor postpone a
-query. A document that cannot be read or fully
+query. The standings of the last 32 servers heard are kept, a rate limit,
+which lapses on its own, giving way before any retirement. A document that cannot be read or fully
 understood changes nothing: the settings in use stand, and the refusal is
 recorded once for the run of them.
 
@@ -115,7 +116,7 @@ naming others replaces them, and one withdrawn leaves the built-in fallback.
 A change the lease alone asks for applies at most once per poll floor, so a
 network renaming its servers faster costs the service one change and one
 query a `MIN_POLL`, and what each server's Kiss-o'-Death codes asked holds
-across every change. Equal readings change nothing, so a notice that moved something
+across every change, within the 32 standings kept. Equal readings change nothing, so a notice that moved something
 else costs one bounded query.
 
 With nothing due, the service parks on its notices while one could still change

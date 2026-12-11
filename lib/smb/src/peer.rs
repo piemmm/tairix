@@ -12,8 +12,7 @@ use alloc::vec::Vec;
 use core::cell::{Ref, RefCell};
 
 use tairix_crypto::ct_eq;
-use tairix_crypto::ntlm::{ntlm_checksum, ntlm_hmac, ntlm_signing_key, NtlmDirection, NtlmKey};
-use tairix_der::{DerError, Reader as DerReader, Tag, Writer};
+use tairix_crypto::ntlm::{ntlm_hmac, ntlm_signing_key, NtlmDirection, NtlmKey};
 
 use crate::crypt::{
     KeyInputs, PreauthHash, SessionKeys, Transform, NONCE_SEED_LEN, TRANSFORM_HEADER_LEN,
@@ -28,6 +27,7 @@ use crate::negotiate::{
     NegotiateContext, NegotiateRequest, NegotiateResponse, SecurityMode, SigningAlgorithm,
     FSCTL_VALIDATE_NEGOTIATE_INFO, SHA512,
 };
+use crate::ntlm::acceptor::{challenge_message, signature, Authenticate, CHALLENGE_FLAGS};
 use crate::ntlm::{self, av, flag, NtlmCredential};
 use crate::session::{SessionFlags, SessionSetupRequest, SessionSetupResponse};
 use crate::simple::{encode_empty, ErrorResponse};
@@ -57,9 +57,6 @@ const KRB5: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02];
 /// An OID no client is offered.
 const OTHER_MECHANISM: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x1e];
 
-/// `NTLMSSP_TARGET_TYPE_SERVER`, which a standalone server's challenge names.
-const TARGET_TYPE_SERVER: u32 = 0x0002_0000;
-
 /// `MsvAvNbComputerName` and `MsvAvNbDomainName`.
 const AV_NB_COMPUTER: u16 = 0x0001;
 const AV_NB_DOMAIN: u16 = 0x0002;
@@ -69,9 +66,6 @@ const MAXIMAL_ACCESS: u32 = 0x001f_01ff;
 
 /// What a message about no tree is addressed by.
 const NO_TREE: Address = Address::Sync { tree_id: 0 };
-
-/// Where a `CHALLENGE_MESSAGE`'s payload starts.
-const CHALLENGE_FIXED: usize = 56;
 
 /// Which mechanisms the server's `NEGOTIATE` hints offer.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -531,7 +525,9 @@ impl Peer {
         if !renewal && header.session_id != 0 {
             return Err(SmbError::Protocol);
         }
-        let (mech_types, negotiate) = read_init(&request.security_buffer)?;
+        let init = spnego::Init::decode(&request.security_buffer)?;
+        let mech_types = owned(init.mech_types)?;
+        let negotiate = owned(init.token.ok_or(SmbError::Protocol)?)?;
         let mut r = Reader::new(&negotiate);
         if r.array::<8>()? != ntlm::SIGNATURE || r.u32()? != ntlm::NEGOTIATE {
             return Err(SmbError::Malformed);
@@ -542,7 +538,7 @@ impl Peer {
             None => 0x0000_4400_0000_0000 | self.challenges,
         };
         if self.config.fault == Fault::EarlySuccess && !renewal {
-            let token = neg_token_resp(Some(NegState::AcceptCompleted), None, None, None)?;
+            let token = spnego::accept(NegState::AcceptCompleted, None, None, None)?;
             return self.setup_answer(header, NtStatus::SUCCESS, session_id, token, false);
         }
         let mut preauth = self.preauth.clone();
@@ -560,8 +556,8 @@ impl Peer {
         };
         let response = SessionSetupResponse {
             session_flags: SessionFlags::default(),
-            security_buffer: neg_token_resp(
-                Some(NegState::AcceptIncomplete),
+            security_buffer: spnego::accept(
+                NegState::AcceptIncomplete,
                 Some(mechanism),
                 Some(&challenge),
                 None,
@@ -608,12 +604,12 @@ impl Peer {
             return self.fail_request(header, NtStatus::LOGON_FAILURE, 0, setup.renewal);
         };
         let server_signing = ntlm_signing_key(&session_key, NtlmDirection::ServerToClient);
-        let mut server_mic = signature(&server_signing, &setup.mech_types);
+        let mut server_mic = signature(&server_signing, 0, &setup.mech_types);
         if self.config.fault == Fault::ForgedMechListMic {
             server_mic[5] ^= 0x01;
         }
         let mic = (self.config.fault != Fault::NoMechListMic).then_some(&server_mic[..]);
-        let token = neg_token_resp(Some(NegState::AcceptCompleted), None, None, mic)?;
+        let token = spnego::accept(NegState::AcceptCompleted, None, None, mic)?;
         if setup.renewal {
             self.renewed = true;
             return self.setup_answer(header, NtStatus::SUCCESS, setup.session_id, token, true);
@@ -660,22 +656,21 @@ impl Peer {
     /// Check an `AUTHENTICATE_MESSAGE` as a server does, and the session key
     /// it proves the client holds.
     fn verify(&self, setup: &Setup, authenticate: &[u8], mic: &[u8]) -> Result<NtlmKey, SmbError> {
-        let message = read_authenticate(authenticate)?;
-        if !message.user.eq_ignore_ascii_case(self.config.user)
-            || !message.domain.eq_ignore_ascii_case(self.config.domain)
+        let message = Authenticate::read(authenticate)?;
+        let user = from_utf16le(message.user)?;
+        let domain = from_utf16le(message.domain)?;
+        if !user.eq_ignore_ascii_case(self.config.user)
+            || !domain.eq_ignore_ascii_case(self.config.domain)
         {
             return Err(SmbError::Integrity);
         }
-        let credential = NtlmCredential::new(&message.user, &message.domain, self.config.password)?;
+        let credential = NtlmCredential::new(&user, &domain, self.config.password)?;
         let key = credential.response_key();
-        let (proof, blob) = message.nt.split_at_checked(16).ok_or(SmbError::Malformed)?;
-        if blob.len() < 32 || blob[..2] != [1, 1] {
-            return Err(SmbError::Malformed);
-        }
-        if !ct_eq(&ntlm_hmac(key, &[&setup.server_challenge, blob]), proof) {
+        let (proof, blob) = (message.proof, message.blob);
+        if !ct_eq(&ntlm_hmac(key, &[&setup.server_challenge, blob]), &proof) {
             return Err(SmbError::Integrity);
         }
-        let session_key = ntlm_hmac(key, &[proof]);
+        let session_key = ntlm_hmac(key, &[&proof]);
         self.check_target_info(&blob[28..blob.len() - 4])?;
         let expected = ntlm::message_integrity(
             &session_key,
@@ -687,7 +682,7 @@ impl Peer {
             return Err(SmbError::Integrity);
         }
         let client_signing = ntlm_signing_key(&session_key, NtlmDirection::ClientToServer);
-        if !ct_eq(&signature(&client_signing, &setup.mech_types), mic) {
+        if !ct_eq(&signature(&client_signing, 0, &setup.mech_types), mic) {
             return Err(SmbError::Integrity);
         }
         Ok(session_key)
@@ -1031,159 +1026,11 @@ fn empty_error(enc: &mut Encoder) {
     .encode(enc);
 }
 
-/// What a standalone server's challenge agrees to: everything NTLMv2 needs.
-pub(crate) const CHALLENGE_FLAGS: u32 = flag::UNICODE
-    | flag::REQUEST_TARGET
-    | flag::SIGN
-    | flag::NTLM
-    | flag::ALWAYS_SIGN
-    | TARGET_TYPE_SERVER
-    | flag::EXTENDED_SESSION_SECURITY
-    | flag::TARGET_INFO
-    | flag::VERSION
-    | flag::KEY_128;
-
-/// A `CHALLENGE_MESSAGE` agreeing to `flags`, naming `domain` and carrying
-/// `target_info` as given.
-pub(crate) fn challenge_message(
-    flags: u32,
-    server_challenge: [u8; 8],
-    domain: &str,
-    target_info: &[u8],
-) -> Result<Vec<u8>, SmbError> {
-    let name_len = utf16le_len(domain);
-    let mut enc = Encoder::new();
-    enc.bytes(&ntlm::SIGNATURE);
-    enc.u32(ntlm::CHALLENGE);
-    let len = enc.u16_of(name_len);
-    enc.u16(len);
-    enc.u16(len);
-    let offset = enc.u32_of(CHALLENGE_FIXED);
-    enc.u32(offset);
-    enc.u32(flags);
-    enc.bytes(&server_challenge);
-    enc.zeros(8);
-    let len = enc.u16_of(target_info.len());
-    enc.u16(len);
-    enc.u16(len);
-    let offset = enc.u32_of(CHALLENGE_FIXED + name_len);
-    enc.u32(offset);
-    enc.bytes(&[10, 0, 0x4a, 0x61, 0, 0, 0, 0x0f]);
-    utf16le(domain, &mut enc);
-    enc.bytes(target_info);
-    enc.finish()
-}
-
-/// The NTLMSSP signature over `data` at sequence zero.
-fn signature(signing_key: &NtlmKey, data: &[u8]) -> [u8; ntlm::SIGNATURE_LEN] {
-    let mut out = [0u8; ntlm::SIGNATURE_LEN];
-    out[..4].copy_from_slice(&1u32.to_le_bytes());
-    out[4..12].copy_from_slice(&ntlm_checksum(signing_key, 0, data));
-    out
-}
-
-/// What the server reads of an `AUTHENTICATE_MESSAGE`.
-struct Authenticate<'a> {
-    nt: &'a [u8],
-    domain: String,
-    user: String,
-}
-
-fn read_authenticate(message: &[u8]) -> Result<Authenticate<'_>, SmbError> {
-    let mut r = Reader::new(message);
-    if r.array::<8>()? != ntlm::SIGNATURE || r.u32()? != ntlm::AUTHENTICATE {
-        return Err(SmbError::Malformed);
-    }
-    let lm = ntlm::payload_field(message, &mut r)?;
-    let nt = ntlm::payload_field(message, &mut r)?;
-    let domain = from_utf16le(ntlm::payload_field(message, &mut r)?)?;
-    let user = from_utf16le(ntlm::payload_field(message, &mut r)?)?;
-    ntlm::payload_field(message, &mut r)?;
-    let exchanged_key = ntlm::payload_field(message, &mut r)?;
-    let flags = r.u32()?;
-    let needed = flag::EXTENDED_SESSION_SECURITY | flag::UNICODE | flag::SIGN;
-    if lm != [0; 24] || !exchanged_key.is_empty() || flags & needed != needed {
-        return Err(SmbError::Malformed);
-    }
-    Ok(Authenticate { nt, domain, user })
-}
-
-/// The client's `negTokenInit`: its `MechTypeList` as encoded, and its
-/// mechanism's token.
-pub(crate) fn read_init(token: &[u8]) -> Result<(Vec<u8>, Vec<u8>), SmbError> {
-    let mut r = DerReader::new(token);
-    let (types, inner) = r.nested(Tag::application(0), |r| {
-        if r.oid()? != spnego::OID {
-            return Err(DerError::UnexpectedTag);
-        }
-        r.explicit(0, |r| {
-            r.sequence(|r| {
-                let types = r.explicit(0, DerReader::tlv)?;
-                let inner = r.explicit(2, DerReader::octet_string)?;
-                Ok((types.encoding, inner))
-            })
-        })
-    })?;
-    r.finish()?;
-    Ok((owned(types)?, owned(inner)?))
-}
-
-/// An acceptor's `negTokenResp`.
-fn neg_token_resp(
-    state: Option<NegState>,
-    mechanism: Option<&[u8]>,
-    token: Option<&[u8]>,
-    mic: Option<&[u8]>,
-) -> Result<Vec<u8>, SmbError> {
-    let mut w = Writer::new();
-    w.explicit(1, |w| {
-        w.sequence(|w| {
-            if let Some(state) = state {
-                w.explicit(0, |w| w.enumerated(state.code()));
-            }
-            if let Some(mechanism) = mechanism {
-                w.explicit(1, |w| w.oid(mechanism));
-            }
-            if let Some(token) = token {
-                w.explicit(2, |w| w.octet_string(token));
-            }
-            if let Some(mic) = mic {
-                w.explicit(3, |w| w.octet_string(mic));
-            }
-        });
-    });
-    Ok(w.finish()?)
-}
-
-/// The `NEGOTIATE` hints: a `negTokenInit2` listing the mechanisms, with
-/// Samba's placeholder hint name.
+/// The `NEGOTIATE` hints a test asks for.
 fn hints(hints: Hints) -> Result<Vec<u8>, SmbError> {
-    let mechanisms: &[&[u8]] = match hints {
-        Hints::Empty => return Ok(Vec::new()),
-        Hints::Ntlm => &[ntlm::OID],
-        Hints::Kerberos => &[MS_KRB5, KRB5],
-    };
-    let mut w = Writer::new();
-    w.constructed(Tag::application(0), |w| {
-        w.oid(spnego::OID);
-        w.explicit(0, |w| {
-            w.sequence(|w| {
-                w.explicit(0, |w| {
-                    w.sequence(|w| {
-                        for mechanism in mechanisms {
-                            w.oid(mechanism);
-                        }
-                    });
-                });
-                w.explicit(3, |w| {
-                    w.sequence(|w| {
-                        w.explicit(0, |w| {
-                            w.general_string(b"not_defined_in_RFC4178@please_ignore");
-                        });
-                    });
-                });
-            });
-        });
-    });
-    Ok(w.finish()?)
+    match hints {
+        Hints::Empty => Ok(Vec::new()),
+        Hints::Ntlm => spnego::hints(&[ntlm::OID]),
+        Hints::Kerberos => spnego::hints(&[MS_KRB5, KRB5]),
+    }
 }

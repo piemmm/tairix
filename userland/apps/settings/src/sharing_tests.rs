@@ -19,7 +19,7 @@ use crate::form::FormOutcome;
 use crate::registry::{Board, PaneBacking, PaneContent, CATEGORIES};
 use crate::sharing::{share_rows, ShareReading, SharesKnown};
 use crate::shell::Shell;
-use crate::test_support::{click, damage, theme, walked, WIDE};
+use crate::test_support::{click, damage, theme, value_of, walked, writes, WIDE};
 use crate::volumes::VolumeReading;
 
 /// A volume the mount table reports from `source` at `target`, of `class`,
@@ -71,23 +71,14 @@ fn share(source: &[u8], availability: MountAvailability) -> VolumeReading {
     )
 }
 
-/// A shell showing the Sharing pane, the store read as `config`.
+/// A shell showing the Network Shares pane, the store read as `config`.
 fn sharing(config: SystemConfig) -> Shell {
     let mut shell = Shell::new(DesktopSettings::default(), Board::default()).expect("a registry");
     shell.adopt_config(Some(config));
     let mut sink = damage();
-    assert!(shell.go_to_pane("sharing", WIDE, Scale::ONE, &theme(), &mut sink));
+    assert!(shell.go_to_pane("network-shares", WIDE, Scale::ONE, &theme(), &mut sink));
     shell.lay_out(WIDE, Scale::ONE, &theme());
     shell
-}
-
-/// What a reading or standing row states.
-fn reading_of(control: &FieldControl) -> Option<&str> {
-    match control {
-        FieldControl::Reading(text) | FieldControl::Unmeasured(text) => Some(text),
-        FieldControl::Status(pill) => Some(pill.label()),
-        _ => None,
-    }
 }
 
 /// The shares `readings` are, as a whole walk found them.
@@ -113,7 +104,7 @@ fn a_network_volume_is_read_as_its_share_on_its_host() {
     };
     assert_eq!(row.label(), "Photos");
     assert_eq!(row.description(), Some("on nas.local · /Storage/photos"));
-    assert_eq!(reading_of(row.control()), Some("Connected"));
+    assert_eq!(value_of(row), "Connected");
     assert_eq!(
         ShareReading::of(&mounted(
             b"/dev/disk0",
@@ -210,6 +201,19 @@ fn a_source_the_table_cut_is_never_read_as_the_whole() {
 }
 
 #[test]
+fn a_share_name_that_would_rewrite_its_row_is_shown_not_obeyed() {
+    let hostile = "//nas/report\u{202E}fdp.exe".as_bytes();
+    let reading = ShareReading::of(&share(hostile, MountAvailability::Available))
+        .expect("a share all the same");
+    let rows = share_rows(Some(&[reading]), None);
+    assert!(
+        rows[0].label().starts_with("report") && !rows[0].label().contains('\u{202E}'),
+        "{:?}",
+        rows[0].label()
+    );
+}
+
+#[test]
 fn an_administrators_share_for_everyone_is_marked_so() {
     let everyone = attached(
         b"//nas/Projects",
@@ -258,6 +262,21 @@ fn the_plate_wears_the_standing_of_the_worst_off_share() {
         "2 unreachable",
         "how many stand worst off, in their connection's words"
     );
+    // One band holds several standings; the worst of them is the word, and
+    // only the shares standing so are counted under it.
+    let lost = shares_badge(Some(&[
+        of(MountAvailability::Unreachable),
+        of(MountAvailability::UnavailableLost),
+    ]))
+    .expect("a pill");
+    assert_eq!(lost.label(), "1 unavailable (lost)");
+    let degraded = shares_badge(Some(&[
+        of(MountAvailability::Degraded),
+        of(MountAvailability::Recovering),
+        of(MountAvailability::Degraded),
+    ]))
+    .expect("a pill");
+    assert_eq!(degraded.label(), "1 reconnecting");
 }
 
 #[test]
@@ -395,10 +414,7 @@ fn a_share_moving_standing_restates_its_row_alone() {
         &mut drew,
     );
     assert!(!form.take_reshaped(), "nothing was built again");
-    assert_eq!(
-        reading_of(form.groups()[0].rows()[1].control()),
-        Some("Reconnecting")
-    );
+    assert_eq!(value_of(&form.groups()[0].rows()[1]), "Reconnecting");
     assert!(
         covers(&drew, moving_row),
         "the share that moved is repainted"
@@ -454,7 +470,7 @@ fn no_shares_and_an_unread_table_are_told_apart() {
         "a table not yet read is no list of none"
     );
     let none = share_rows(Some(&[]), None);
-    assert_eq!(reading_of(none[0].control()), Some("none"));
+    assert_eq!(value_of(&none[0]), "none");
 }
 
 #[test]
@@ -471,10 +487,7 @@ fn the_pane_is_composed_and_lists_the_readers_shares() {
         .iter()
         .map(|group| group.caption().to_string())
         .collect();
-    assert_eq!(
-        captions,
-        ["NETWORK SHARES", "CONNECTING TO SERVERS", "THIS COMPUTER"]
-    );
+    assert_eq!(captions, ["NETWORK SHARES", "CONNECTING TO SERVERS"]);
     walked(
         &mut shell,
         alloc::vec![
@@ -492,7 +505,7 @@ fn the_pane_is_composed_and_lists_the_readers_shares() {
     let rows = form.groups()[0].rows();
     assert_eq!(rows.len(), 1, "the root volume is no share");
     assert_eq!(rows[0].label(), "Photos");
-    assert_eq!(reading_of(rows[0].control()), Some("Reconnecting"));
+    assert_eq!(value_of(&rows[0]), "Reconnecting");
     assert_eq!(
         form.groups()[0].badge().map(StatusPill::label),
         Some("1 reconnecting"),
@@ -641,8 +654,8 @@ fn shares_landing_through_a_gesture_are_adopted_when_it_ends() {
     );
     let rows = shell.form_for_test().expect("a form").groups()[0].rows();
     assert_eq!(
-        reading_of(rows[0].control()),
-        Some("Looking…"),
+        value_of(&rows[0]),
+        "Looking…",
         "held while the list is open"
     );
     let _ = shell.on_key(
@@ -686,6 +699,49 @@ fn a_move_of_another_panes_setting_builds_nothing_again() {
     );
 }
 
+/// A volume whose standing moves on the Storage pane restates its own card:
+/// the damage is that card, and the pane is not laid out again.
+#[test]
+fn a_standing_moving_on_the_storage_pane_restates_its_card_alone() {
+    let mut shell = Shell::new(DesktopSettings::default(), Board::default()).expect("a registry");
+    let theme = theme();
+    let seat = (WIDE, Scale::ONE, &theme);
+    let mut sink = damage();
+    assert!(shell.go_to_pane("storage", WIDE, Scale::ONE, &theme, &mut sink));
+    let listed = alloc::vec![
+        share(b"//nas/a", MountAvailability::Available),
+        share(b"//nas/b", MountAvailability::Available),
+    ];
+    assert!(
+        shell.adopt_volumes(listed, true, seat, &mut damage()),
+        "the first listing lays the column out"
+    );
+    shell.lay_out(WIDE, Scale::ONE, &theme);
+    let moved = alloc::vec![
+        share(b"//nas/a", MountAvailability::Available),
+        share(b"//nas/b", MountAvailability::Recovering),
+    ];
+    let mut drew = damage();
+    assert!(
+        !shell.adopt_volumes(moved, true, seat, &mut drew),
+        "not laid out again"
+    );
+    let pane = shell.pane_region(WIDE, Scale::ONE, &theme);
+    let readings = shell.readings_for_test().expect("the Storage pane");
+    assert_eq!(
+        readings.pill(1).map(StatusPill::label),
+        Some("Degraded"),
+        "the card states the move"
+    );
+    let [card] = drew.rects() else {
+        panic!("one card drawn: {:?}", drew.rects());
+    };
+    assert!(
+        pane.intersection(card) == *card && card.height < pane.height,
+        "{card:?} within and short of {pane:?}"
+    );
+}
+
 /// A reading asked for before a move that lands after the reader left the
 /// pane is no answer to the move: the pane reads again when it is back.
 #[test]
@@ -697,7 +753,7 @@ fn a_reading_older_than_a_move_leaves_the_pane_to_read_again() {
     assert!(shell.go_to_pane("storage", WIDE, Scale::ONE, &theme(), &mut sink));
     shell.configuration_moved();
     shell.adopt_config(Some(SystemConfig::default()));
-    assert!(shell.go_to_pane("sharing", WIDE, Scale::ONE, &theme(), &mut sink));
+    assert!(shell.go_to_pane("network-shares", WIDE, Scale::ONE, &theme(), &mut sink));
     assert!(
         shell.config_wanted(),
         "what landed was asked for before the move"
@@ -712,7 +768,7 @@ fn a_refused_re_read_leaves_the_last_reading_to_be_read_again() {
     let mut sink = damage();
     assert!(!shell.adopt_config(None), "the pane stays as it was");
     assert!(shell.go_to_pane("storage", WIDE, Scale::ONE, &theme(), &mut sink));
-    assert!(shell.go_to_pane("sharing", WIDE, Scale::ONE, &theme(), &mut sink));
+    assert!(shell.go_to_pane("network-shares", WIDE, Scale::ONE, &theme(), &mut sink));
     assert!(shell.config_wanted(), "and it is read again");
 }
 
@@ -724,7 +780,7 @@ fn a_move_seen_away_from_the_pane_is_read_as_it_comes_on_show() {
     assert!(shell.go_to_pane("storage", WIDE, Scale::ONE, &theme(), &mut sink));
     shell.configuration_moved();
     assert!(!shell.config_wanted(), "no pane on show states it");
-    assert!(shell.go_to_pane("sharing", WIDE, Scale::ONE, &theme(), &mut sink));
+    assert!(shell.go_to_pane("network-shares", WIDE, Scale::ONE, &theme(), &mut sink));
     assert!(
         shell.config_wanted(),
         "the reading held may have moved since"
@@ -750,7 +806,7 @@ fn a_refused_reading_leaves_the_pane_as_it_was() {
 
 /// What the pane has staged, as the elevated run is handed it.
 fn shell_pending(shell: &Shell) -> Vec<(String, String)> {
-    shell.form_for_test().expect("a form").pending()
+    writes(shell.form_for_test().expect("a form"))
 }
 
 #[test]
@@ -758,11 +814,11 @@ fn the_registry_composes_the_pane_and_indexes_its_rows() {
     let pane = CATEGORIES
         .iter()
         .flat_map(|category| category.panes.iter())
-        .find(|pane| pane.name == "sharing")
+        .find(|pane| pane.name == "network-shares")
         .expect("the registry carries the pane");
     assert!(matches!(
         pane.backing,
-        PaneBacking::Composed(PaneContent::Form(crate::form::Composition::Sharing))
+        PaneBacking::Composed(PaneContent::Form(crate::form::Composition::NetworkShares))
     ));
     for term in ["Oldest SMB version", "NETWORK SHARES", "Connected shares"] {
         assert!(pane.settings.contains(&term), "{term}");

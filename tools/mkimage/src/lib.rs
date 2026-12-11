@@ -872,10 +872,16 @@ mod tests {
         // `an_installer_image_seeds_an_empty_users_database`).
         let system = rfs.lookup(arxfs_root, b"System").expect("/System");
         let security = rfs.lookup(system, b"Security").expect("Security");
-        rfs.lookup(security, rootfs::USERS_DB_NAME.as_bytes())
-            .expect("Users database exists");
-        rfs.lookup(security, rootfs::GROUPS_DB_NAME.as_bytes())
-            .expect("Groups registry exists");
+        rfs.lookup(
+            security,
+            tairix_users::SecurityFile::Users.name().as_bytes(),
+        )
+        .expect("Users database exists");
+        rfs.lookup(
+            security,
+            tairix_users::SecurityFile::Groups.name().as_bytes(),
+        )
+        .expect("Groups registry exists");
     }
 
     #[test]
@@ -926,7 +932,10 @@ mod tests {
         // The store carries no users database (that secret stays on the
         // root volume).
         assert!(sys
-            .lookup(security, rootfs::USERS_DB_NAME.as_bytes())
+            .lookup(
+                security,
+                tairix_users::SecurityFile::Users.name().as_bytes()
+            )
             .is_err());
 
         // A read-only mount refuses mutation fail-closed, as read-only.
@@ -1373,7 +1382,10 @@ mod tests {
         let security = rfs.lookup(system, b"Security").expect("Security");
 
         let users = rfs
-            .lookup(security, rootfs::USERS_DB_NAME.as_bytes())
+            .lookup(
+                security,
+                tairix_users::SecurityFile::Users.name().as_bytes(),
+            )
             .expect("Users database exists");
         let mut buf = vec![0u8; tairix_users::MAX_DB_LEN];
         let read = rfs
@@ -1438,7 +1450,10 @@ mod tests {
         let security = rfs.lookup(system, b"Security").expect("Security");
 
         let users = rfs
-            .lookup(security, rootfs::USERS_DB_NAME.as_bytes())
+            .lookup(
+                security,
+                tairix_users::SecurityFile::Users.name().as_bytes(),
+            )
             .expect("Users database exists");
         let mut buf = vec![0u8; tairix_users::MAX_DB_LEN];
         let read = rfs
@@ -1458,7 +1473,10 @@ mod tests {
         // removable-storage group — no debug group and no compiled system
         // group.
         let groups = rfs
-            .lookup(security, rootfs::GROUPS_DB_NAME.as_bytes())
+            .lookup(
+                security,
+                tairix_users::SecurityFile::Groups.name().as_bytes(),
+            )
             .expect("Groups registry exists");
         let mut buf = vec![0u8; tairix_users::MAX_GROUPS_DB_LEN];
         let read = rfs
@@ -1502,7 +1520,10 @@ mod tests {
         let security = rfs.lookup(system, b"Security").expect("Security");
 
         let groups = rfs
-            .lookup(security, rootfs::GROUPS_DB_NAME.as_bytes())
+            .lookup(
+                security,
+                tairix_users::SecurityFile::Groups.name().as_bytes(),
+            )
             .expect("Groups registry exists");
         let mut buf = vec![0u8; tairix_users::MAX_GROUPS_DB_LEN];
         let read = rfs

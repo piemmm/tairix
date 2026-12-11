@@ -225,9 +225,31 @@ const VOLUME_NAME_TAKEN: EventId = EventId(4181);
 /// `fs.root.twin_attached`). Carries the name it asked.
 const VOLUME_TWIN_ATTACHED: EventId = EventId(4219);
 
-/// The cause and refusal of a catalog name some other volume shows or asked
-/// for first.
-const NAME_IN_USE: (&str, Errno) = ("name_in_use", Errno::AlreadyExists);
+/// Why a volume was not shown in the catalog.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Refused {
+    /// The name asked for, or every name the policy gives, some other volume
+    /// shows or asked for first.
+    NameInUse,
+    /// Refused for the cause given.
+    Because(&'static str, Errno),
+}
+
+impl Refused {
+    /// The cause an audit records, and the refusal answered.
+    pub(super) const fn parts(self) -> (&'static str, Errno) {
+        match self {
+            Self::NameInUse => ("name_in_use", Errno::AlreadyExists),
+            Self::Because(cause, errno) => (cause, errno),
+        }
+    }
+}
+
+impl From<(&'static str, Errno)> for Refused {
+    fn from((cause, errno): (&'static str, Errno)) -> Self {
+        Self::Because(cause, errno)
+    }
+}
 
 /// The name an audit gives a volume it has no name of to copy.
 const UNKNOWN_VOLUME: &str = "unknown";
@@ -1243,16 +1265,16 @@ impl RuntimeVolumeService {
             None
         } else if holder.admits(Some(identity)) {
             let Some(twin) = free_twin(&state, &volume.name, twins_outside) else {
-                return Err(NAME_IN_USE);
+                return Err(Refused::NameInUse.parts());
             };
             let Ok(text) = core::str::from_utf8(twin.as_bytes()) else {
-                return Err(NAME_IN_USE);
+                return Err(Refused::NameInUse.parts());
             };
             volume.path = storage_path(text)?;
             volume.name = held_text(text)?;
             Some(held_text(text)?)
         } else {
-            return Err(NAME_IN_USE);
+            return Err(Refused::NameInUse.parts());
         };
         state
             .try_reserve(1)
@@ -1691,7 +1713,7 @@ impl RuntimeVolumeService {
         } else {
             vfs.mounts_write()
                 .attach_at(attachment, path, template)
-                .map_err(|_| NAME_IN_USE)?;
+                .map_err(|_| Refused::NameInUse.parts())?;
             let unmount = || {
                 let _ = vfs
                     .mounts_write()
@@ -2029,12 +2051,12 @@ pub(super) struct Naming<'a> {
 ///
 /// # Errors
 ///
-/// [`NAME_IN_USE`] when the name asked for, or every name the policy gives,
-/// is taken; `show`'s refusals.
+/// [`Refused::NameInUse`] when the name asked for, or every name the policy
+/// gives, is taken; `show`'s refusals.
 fn show_named(
     naming: Naming<'_>,
     mut show: impl FnMut(&str) -> Result<bool, (&'static str, Errno)>,
-) -> Result<ArrayString<VOLUME_NAME_MAX>, (&'static str, Errno)> {
+) -> Result<ArrayString<VOLUME_NAME_MAX>, Refused> {
     let held =
         |name: &str| ArrayString::try_from(name).map_err(|_| ("name_invalid", Errno::OutOfRange));
     if let Some(name) = naming.asked {
@@ -2042,7 +2064,7 @@ fn show_named(
         return if show(name)? {
             Ok(kept)
         } else {
-            Err(NAME_IN_USE)
+            Err(Refused::NameInUse)
         };
     }
     for candidate in candidates(naming.base, naming.identity) {
@@ -2053,7 +2075,7 @@ fn show_named(
             return Ok(kept);
         }
     }
-    Err(NAME_IN_USE)
+    Err(Refused::NameInUse)
 }
 
 /// Publish `id` as the volume the catalog shows as `name`, then `register`
@@ -2854,6 +2876,12 @@ impl VolumeService for RuntimeVolumeService {
     ) -> Result<(), Errno> {
         let wiring = self.wiring()?;
         self.network.offer(wiring, server, offer, id, channel)
+    }
+
+    fn process_ended(&self, process: ProcId) {
+        if let Ok(wiring) = self.wiring() {
+            self.network.process_ended(wiring, process);
+        }
     }
 
     fn attach_offered(

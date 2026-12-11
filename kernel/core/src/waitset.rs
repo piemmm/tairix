@@ -81,7 +81,8 @@ pub struct Member {
     pub table: Option<WatchTable>,
     /// For a `File` member: the pin on its node, held as an open descriptor
     /// holds it, so the pinned id names that node for the member's whole life
-    /// rather than whatever the driver next numbers so.
+    /// rather than whatever the driver next numbers so. For a `LeaseRoom`
+    /// member: the file whose room it waits for.
     pub pin: Option<crate::fs::NodeRef>,
 }
 
@@ -159,10 +160,12 @@ enum Pledged {
     Call,
     FsWatch,
     Port,
+    Lease,
+    LeaseRoom,
 }
 
 impl Pledged {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 19] = [
         Self::Serve,
         Self::Irq,
         Self::ProcWait,
@@ -180,6 +183,8 @@ impl Pledged {
         Self::Call,
         Self::FsWatch,
         Self::Port,
+        Self::Lease,
+        Self::LeaseRoom,
     ];
 
     fn queue(self) -> &'static crate::waitq::WaitQueue {
@@ -202,6 +207,8 @@ impl Pledged {
             Self::Call => &q::CALL_WAITQ,
             Self::FsWatch => &q::FSWATCH_WAITQ,
             Self::Port => &q::PORT_WAITQ,
+            Self::Lease => &q::LEASE_HOLDER_WAITQ,
+            Self::LeaseRoom => &q::LEASE_ROOM_WAITQ,
         }
     }
 }
@@ -234,6 +241,8 @@ fn rows_for<'a>(members: impl IntoIterator<Item = &'a Member>) -> [usize; Pledge
             WaitSourceKind::PortRoom => (&[Pledged::PortRoom, Pledged::Budget], None),
             WaitSourceKind::CallReply => (&[Pledged::Call], None),
             WaitSourceKind::File | WaitSourceKind::DirWatch => (&[], Some(Pledged::FsWatch)),
+            WaitSourceKind::LeaseBreak => (&[Pledged::Lease], None),
+            WaitSourceKind::LeaseRoom => (&[Pledged::LeaseRoom], None),
         };
         for &queue in share {
             shared[queue as usize] = true;

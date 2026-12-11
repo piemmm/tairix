@@ -43,6 +43,14 @@ struct Delivery<F> {
     writable: bool,
 }
 
+impl<F> Delivery<F> {
+    /// Its name, which `Transfer` never renames, so a stamp of a type that
+    /// name does not give cannot be kept.
+    fn fixed(&self) -> (&str, Refusal) {
+        (&self.name, Refusal::Unrepresentable)
+    }
+}
+
 /// What a path on the disc names.
 #[derive(Clone, Copy)]
 enum Spot {
@@ -236,7 +244,13 @@ impl<F: Node + Source + Target + WriteAt> Transfer<F> {
         };
         let attributes = self.writable_object(index)?.attributes;
         let delivery = &mut self.deliveries[index];
-        let stamping = keep_first(&delivery.file, load, exec, attributes, Some(&delivery.name))?;
+        let stamping = keep_first(
+            &delivery.file,
+            load,
+            exec,
+            attributes,
+            Some(delivery.fixed()),
+        )?;
         delivery.file.set_len(0).map_err(refusal)?;
         delivery.file.set_len(u64::from(length)).map_err(refusal)?;
         stamping.finish(&delivery.file)?;
@@ -286,9 +300,15 @@ impl<F: Node + Source + Target + WriteAt> Transfer<F> {
     /// fixed by its name.
     fn keep(&self, index: usize, load: u32, exec: u32, attributes: u8) -> Result<(), Refusal> {
         let delivery = &self.deliveries[index];
-        keep_first(&delivery.file, load, exec, attributes, Some(&delivery.name))?
-            .finish(&delivery.file)
-            .map(drop)
+        keep_first(
+            &delivery.file,
+            load,
+            exec,
+            attributes,
+            Some(delivery.fixed()),
+        )?
+        .finish(&delivery.file)
+        .map(drop)
     }
 
     /// A deletion at `path`: nothing where nothing is there, else refused, as

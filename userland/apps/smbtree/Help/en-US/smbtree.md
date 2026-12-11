@@ -28,7 +28,7 @@ link a link-local address is on: `[fe80::1%eth0]`. The account is the one
 password is asked for at the terminal for each host in turn, at a prompt
 naming it, with nothing shown as it is typed, unless the credentials file
 holds the password for that account; a password is never given on the
-command line, nor read from anything but a terminal.
+command line, and one typed is read only from a terminal.
 
 Every session is encrypted, with SMB 3.0 or newer: a server offering less, or
 only guest access, is not listed, and `smbtree` says why. The special shares a

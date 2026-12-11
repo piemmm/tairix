@@ -147,12 +147,22 @@ impl Drop for ActivityGuard<'_> {
 /// What a served volume reports of itself to whoever must know without
 /// taking its mount's lock: the unplug classification and the mount
 /// listing.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ServedState {
     unpublished: AtomicBool,
     /// How the mount table reads the volume, as [`Listing`] packs it: reached
-    /// and well-behaved until told otherwise.
+    /// and well-behaved until told otherwise, and listed unless made
+    /// [`unlisted`](Self::unlisted).
     listing: AtomicU8,
+}
+
+impl Default for ServedState {
+    fn default() -> Self {
+        Self {
+            unpublished: AtomicBool::new(false),
+            listing: AtomicU8::new(Listing::LISTED),
+        }
+    }
 }
 
 /// A served volume's standing, as its server last reported it, and the
@@ -162,13 +172,18 @@ pub struct ServedState {
 struct Listing(u8);
 
 impl Listing {
+    const LISTED: u8 = 0b1000;
     const DEGRADED: u8 = 0b100;
     const STANDING: u8 = 0b011;
+
+    const fn listed(self) -> bool {
+        self.0 & Self::LISTED != 0
+    }
 
     /// Only [`with_standing`](Self::with_standing) writes the bits, so a code
     /// naming none is unreachable; it would read as the worst standing.
     fn standing(self) -> Standing {
-        Standing::from_code(u32::from(self.0 & Self::STANDING)).unwrap_or(Standing::Unreachable)
+        Standing::from_code(self.0 & Self::STANDING).unwrap_or(Standing::Unreachable)
     }
 
     const fn degraded(self) -> bool {
@@ -207,6 +222,24 @@ impl ServedState {
         self.unpublished.load(Ordering::Relaxed)
     }
 
+    /// The state of a volume offered and not yet in the mount table: what its
+    /// listing moves through tells no one until it is
+    /// [`listed`](Self::list).
+    #[must_use]
+    pub fn unlisted() -> Self {
+        Self {
+            listing: AtomicU8::new(0),
+            ..Self::default()
+        }
+    }
+
+    /// The mount table lists the volume from now on. An exchange on the word
+    /// a move of the listing is judged in, so a move either sees it and tells
+    /// the followers, or comes before it and is read by them afterwards.
+    pub fn list(&self) {
+        self.listing.fetch_or(Listing::LISTED, Ordering::Relaxed);
+    }
+
     /// Record how the volume's server says its connection stands.
     pub fn set_standing(&self, standing: Standing) {
         let _ = self.relist(|listing| listing.with_standing(standing));
@@ -227,9 +260,9 @@ impl ServedState {
     }
 
     /// Apply `change`, telling the mount table's followers, and answering,
-    /// whether what the table reads of the volume moved: the exchange makes
-    /// each transition exact, so concurrent changes can neither lose that
-    /// word nor repeat it.
+    /// whether the table lists the volume and what it reads of it moved: the
+    /// exchange makes each transition exact, so concurrent changes can neither
+    /// lose that word nor repeat it.
     fn relist(&self, change: impl Fn(Listing) -> Listing) -> bool {
         let Ok(was) = self
             .listing
@@ -240,11 +273,11 @@ impl ServedState {
             return false;
         };
         let was = Listing(was);
-        let moved = change(was).availability() != was.availability();
-        if moved {
+        let told = was.listed() && change(was).availability() != was.availability();
+        if told {
             crate::notice::mounts_changed();
         }
-        moved
+        told
     }
 }
 

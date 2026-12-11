@@ -53,6 +53,9 @@ pub const APPINFO_MAX_MIME: u16 = 32;
 /// Maximum number of service types a bundle may declare it browses for.
 pub const APPINFO_MAX_BROWSE: u16 = 16;
 
+/// Maximum number of service types a bundle may declare it publishes.
+pub const APPINFO_MAX_PUBLISH: u8 = 16;
+
 /// Maximum length, in bytes, of a bundle identifier.
 pub const BUNDLE_ID_MAX: usize = 64;
 
@@ -92,10 +95,10 @@ pub const MIME_TYPE_MAX: usize = 64;
 /// fixed [`MIME_TYPE_MAX`] buffer.
 pub const MIME_ENTRY_LEN: usize = 1 + MIME_TYPE_MAX;
 
-/// Encoded length of one browsed service type in the body: the transport,
-/// the name's length, and a fixed
+/// Encoded length of one browsed or published service type in the body: the
+/// transport, the name's length, and a fixed
 /// [`SERVICE_NAME_MAX`](crate::discovery_ipc::SERVICE_NAME_MAX) buffer.
-pub const BROWSE_ENTRY_LEN: usize = 2 + crate::discovery_ipc::SERVICE_NAME_MAX;
+pub const SERVICE_TYPE_ENTRY_LEN: usize = 2 + crate::discovery_ipc::SERVICE_NAME_MAX;
 
 /// Largest possible encoded `AppInfo` manifest: the fixed header plus every
 /// body table at its bound. A longer file cannot be a valid manifest, so every
@@ -104,7 +107,7 @@ pub const BROWSE_ENTRY_LEN: usize = 2 + crate::discovery_ipc::SERVICE_NAME_MAX;
 pub const APPINFO_WIRE_MAX: usize = AppInfoHeader::WIRE_LEN
     + APPINFO_MAX_CAPABILITIES as usize * 2
     + APPINFO_MAX_MIME as usize * MIME_ENTRY_LEN
-    + APPINFO_MAX_BROWSE as usize * BROWSE_ENTRY_LEN
+    + (APPINFO_MAX_BROWSE as usize + APPINFO_MAX_PUBLISH as usize) * SERVICE_TYPE_ENTRY_LEN
     + SAVER_MAX_OPTIONS as usize * SAVER_OPTION_ENTRY_LEN;
 
 /// Maximum length, in bytes, of the library icon asset name a manifest may
@@ -1080,8 +1083,9 @@ fn is_within(path: &str, dir: &str) -> bool {
 /// `u16`s, decoded by [`crate::decode_capability_ids`]) immediately followed
 /// by the MIME-type table (`mime_count` entries of [`MIME_ENTRY_LEN`] bytes,
 /// read by [`mime_type_at`]), the browsed service types (`browse_count`
-/// entries of [`BROWSE_ENTRY_LEN`] bytes, read by [`browse_type_at`]) and a
-/// screensaver's options (`option_count` entries of
+/// entries of [`SERVICE_TYPE_ENTRY_LEN`] bytes, read by [`browse_type_at`]),
+/// the published ones (`publish_count` entries of the same shape, read by
+/// [`publish_type_at`]) and a screensaver's options (`option_count` entries of
 /// [`SAVER_OPTION_ENTRY_LEN`] bytes, read by [`saver_option_at`]). The
 /// Ed25519 signature covers the **whole
 /// manifest except the signature field itself**:
@@ -1146,9 +1150,14 @@ pub struct AppInfoHeader {
     /// Valid byte count of the inline `documents_folder` buffer
     /// (`<= DOCUMENTS_FOLDER_MAX`); zero when the bundle asks for none.
     pub documents_folder_len: u8,
+    /// Number of service types the bundle declares it publishes on the local
+    /// network — a request, never an authorisation: link-local discovery
+    /// grants the intersection of this with what an administrator granted.
+    /// Capped at [`APPINFO_MAX_PUBLISH`].
+    pub publish_count: u8,
     /// Zero: brings the length bytes to the arrays' four-byte boundary, so
     /// the in-memory and wire images stay one length.
-    pub padding: [u8; 3],
+    pub padding: [u8; 2],
     /// Bundle identifier bytes; the valid prefix is `id_len` long.
     pub id: [u8; BUNDLE_ID_MAX],
     /// Program-name bytes; the valid prefix is `name_len` long.
@@ -1218,7 +1227,8 @@ impl AppInfoHeader {
     const OFF_AUTHOR_LEN: usize = 26;
     const OFF_TITLE_LEN: usize = 27;
     const OFF_DOCUMENTS_FOLDER_LEN: usize = 28;
-    const OFF_PADDING: usize = 29;
+    const OFF_PUBLISH_COUNT: usize = 29;
+    const OFF_PADDING: usize = 30;
     const OFF_ID: usize = 32;
     const OFF_NAME: usize = Self::OFF_ID + BUNDLE_ID_MAX;
     const OFF_VERSION: usize = Self::OFF_NAME + BUNDLE_NAME_MAX;
@@ -1273,6 +1283,7 @@ impl AppInfoHeader {
         out[Self::OFF_AUTHOR_LEN] = self.author_len;
         out[Self::OFF_TITLE_LEN] = self.title_len;
         out[Self::OFF_DOCUMENTS_FOLDER_LEN] = self.documents_folder_len;
+        out[Self::OFF_PUBLISH_COUNT] = self.publish_count;
         out[Self::OFF_PADDING..Self::OFF_ID].copy_from_slice(&self.padding);
         out[Self::OFF_ID..Self::OFF_ID + BUNDLE_ID_MAX].copy_from_slice(&self.id);
         out[Self::OFF_NAME..Self::OFF_NAME + BUNDLE_NAME_MAX].copy_from_slice(&self.name);
@@ -1309,16 +1320,16 @@ impl AppInfoHeader {
     /// * [`Errno::AbiVersionUnsupported`] if `abi_version` is not
     ///   [`crate::ABI_VERSION_CURRENT`].
     /// * [`Errno::LengthOutOfRange`] if `capability_count`, `mime_count`,
-    ///   `browse_count`, `option_count`, or any inline string length exceeds
-    ///   its cap.
+    ///   `browse_count`, `publish_count`, `option_count`, or any inline string
+    ///   length exceeds its cap.
     /// * [`Errno::OutOfRange`] if a mandatory identity string (`id`, `name`,
     ///   `version`) is empty or is not valid UTF-8, if `id` is outside the
     ///   [`validate_bundle_id`] grammar, if the `library` byte is outside the
     ///   [`LibraryCategory::from_wire`] encoding, if the icon bytes are
     ///   not valid UTF-8, if a manifest of another kind declares options or a
     ///   screensaver flag, or if a screensaver requests a capability, claims a
-    ///   file type, browses a service, sets another flag or is listed by the
-    ///   program library.
+    ///   file type, browses or publishes a service, sets another flag or is
+    ///   listed by the program library.
     ///
     /// Authenticity is **not** judged here. Neither signature is verified and
     /// the publisher binding is not classified: that is the load gate's job,
@@ -1340,18 +1351,9 @@ impl AppInfoHeader {
         if flags & !APPINFO_FLAG_MASK != 0 {
             return Err(Errno::BadMagic);
         }
-        let capability_count = read_u16(bytes, Self::OFF_CAP_COUNT);
-        if capability_count > APPINFO_MAX_CAPABILITIES {
-            return Err(Errno::LengthOutOfRange);
-        }
-        let mime_count = read_u16(bytes, Self::OFF_MIME_COUNT);
-        if mime_count > APPINFO_MAX_MIME {
-            return Err(Errno::LengthOutOfRange);
-        }
-        let browse_count = read_u16(bytes, Self::OFF_BROWSE_COUNT);
-        if browse_count > APPINFO_MAX_BROWSE {
-            return Err(Errno::LengthOutOfRange);
-        }
+        let capability_count = bounded_count(bytes, Self::OFF_CAP_COUNT, APPINFO_MAX_CAPABILITIES)?;
+        let mime_count = bounded_count(bytes, Self::OFF_MIME_COUNT, APPINFO_MAX_MIME)?;
+        let browse_count = bounded_count(bytes, Self::OFF_BROWSE_COUNT, APPINFO_MAX_BROWSE)?;
         let kind = bytes[Self::OFF_KIND];
         let Some(program) = ProgramKind::from_wire(kind) else {
             return Err(Errno::BadMagic);
@@ -1369,12 +1371,21 @@ impl AppInfoHeader {
         let author_len = bytes[Self::OFF_AUTHOR_LEN];
         let title_len = bytes[Self::OFF_TITLE_LEN];
         let documents_folder_len = bytes[Self::OFF_DOCUMENTS_FOLDER_LEN];
-        let padding: [u8; 3] = inline_field(bytes, Self::OFF_PADDING);
-        if padding != [0; 3] {
+        let publish_count = bytes[Self::OFF_PUBLISH_COUNT];
+        if publish_count > APPINFO_MAX_PUBLISH {
+            return Err(Errno::LengthOutOfRange);
+        }
+        let padding: [u8; 2] = inline_field(bytes, Self::OFF_PADDING);
+        if padding != [0; 2] {
             return Err(Errno::BadMagic);
         }
         LibraryCategory::from_wire(library)?;
-        let requests = [capability_count, mime_count, browse_count];
+        let requests = [
+            capability_count,
+            mime_count,
+            browse_count,
+            u16::from(publish_count),
+        ];
         if !saver_shape_holds(program, flags, requests, option_count, library) {
             return Err(Errno::OutOfRange);
         }
@@ -1402,6 +1413,7 @@ impl AppInfoHeader {
             author_len,
             title_len,
             documents_folder_len,
+            publish_count,
             padding,
             id: inline_field(bytes, Self::OFF_ID),
             name: inline_field(bytes, Self::OFF_NAME),
@@ -1658,55 +1670,70 @@ impl AppInfoHeader {
     }
 
     /// Number of body bytes a manifest with these counts must carry: the
-    /// capability list, the MIME-type table, the browsed service types, then a
-    /// screensaver's options.
+    /// capability list, the MIME-type table, the browsed then the published
+    /// service types, then a screensaver's options.
     ///
     /// # Errors
     ///
     /// [`Errno::LengthOutOfRange`] if the computation overflows `usize`.
     pub fn body_len(&self) -> Result<usize, Errno> {
-        body_len(
-            usize::from(self.capability_count),
-            usize::from(self.mime_count),
-            usize::from(self.browse_count),
-            usize::from(self.option_count),
-        )
+        body_len(BodyCounts::of(self))
     }
 }
 
-/// Number of body bytes a manifest with `capability_count` capability ids,
-/// `mime_count` MIME entries, `browse_count` browsed types and `option_count`
-/// screensaver options carries.
+/// How many entries each body table of a manifest holds.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct BodyCounts {
+    /// Requested capability ids.
+    pub capabilities: usize,
+    /// MIME-type associations.
+    pub mimes: usize,
+    /// Browsed service types.
+    pub browses: usize,
+    /// Published service types.
+    pub publishes: usize,
+    /// A screensaver's options.
+    pub options: usize,
+}
+
+impl BodyCounts {
+    /// The counts `header` declares.
+    #[must_use]
+    pub fn of(header: &AppInfoHeader) -> Self {
+        Self {
+            capabilities: usize::from(header.capability_count),
+            mimes: usize::from(header.mime_count),
+            browses: usize::from(header.browse_count),
+            publishes: usize::from(header.publish_count),
+            options: usize::from(header.option_count),
+        }
+    }
+}
+
+/// Number of body bytes a manifest with `counts` entries carries; with a
+/// table's count cut short, where that table's next entry starts.
 ///
 /// # Errors
 ///
 /// [`Errno::LengthOutOfRange`] if the computation overflows `usize`.
-pub fn body_len(
-    capability_count: usize,
-    mime_count: usize,
-    browse_count: usize,
-    option_count: usize,
-) -> Result<usize, Errno> {
-    let caps = capability_count
-        .checked_mul(2)
-        .ok_or(Errno::LengthOutOfRange)?;
-    let mimes = mime_count
-        .checked_mul(MIME_ENTRY_LEN)
-        .ok_or(Errno::LengthOutOfRange)?;
-    let browses = browse_count
-        .checked_mul(BROWSE_ENTRY_LEN)
-        .ok_or(Errno::LengthOutOfRange)?;
-    let options = option_count
-        .checked_mul(SAVER_OPTION_ENTRY_LEN)
-        .ok_or(Errno::LengthOutOfRange)?;
-    caps.checked_add(mimes)
-        .and_then(|len| len.checked_add(browses))
-        .and_then(|len| len.checked_add(options))
-        .ok_or(Errno::LengthOutOfRange)
+pub fn body_len(counts: BodyCounts) -> Result<usize, Errno> {
+    let tables = [
+        (counts.capabilities, 2),
+        (counts.mimes, MIME_ENTRY_LEN),
+        (counts.browses, SERVICE_TYPE_ENTRY_LEN),
+        (counts.publishes, SERVICE_TYPE_ENTRY_LEN),
+        (counts.options, SAVER_OPTION_ENTRY_LEN),
+    ];
+    tables.into_iter().try_fold(0usize, |len, (count, entry)| {
+        count
+            .checked_mul(entry)
+            .and_then(|table| len.checked_add(table))
+            .ok_or(Errno::LengthOutOfRange)
+    })
 }
 
 /// Read the `index`-th option a screensaver's manifest `body` declares, which
-/// follows the browsed service types.
+/// follows the published service types.
 ///
 /// # Errors
 ///
@@ -1721,12 +1748,10 @@ pub fn saver_option_at(
     if index >= usize::from(header.option_count) {
         return Err(Errno::OutOfRange);
     }
-    let entry = body_len(
-        usize::from(header.capability_count),
-        usize::from(header.mime_count),
-        usize::from(header.browse_count),
-        index,
-    )?;
+    let entry = body_len(BodyCounts {
+        options: index,
+        ..BodyCounts::of(header)
+    })?;
     let end = entry
         .checked_add(SAVER_OPTION_ENTRY_LEN)
         .ok_or(Errno::LengthOutOfRange)?;
@@ -1780,20 +1805,59 @@ pub fn validate_saver_options(body: &[u8], header: &AppInfoHeader) -> Result<(),
 ///
 /// # Errors
 ///
+/// * [`Errno::OutOfRange`] for an index past `header.browse_count` or an
+///   unknown transport.
 /// * [`Errno::BufferTooSmall`] if `body` is too short to hold the entry.
 /// * [`Errno::LengthOutOfRange`] for a name length out of bounds, or an
 ///   offset computation that overflows.
-/// * [`Errno::OutOfRange`] for an unknown transport.
 /// * [`Errno::BadMagic`] for a non-zero byte past the name.
-pub fn browse_type_at(
-    body: &[u8],
-    capability_count: usize,
-    mime_count: usize,
+pub fn browse_type_at<'a>(
+    body: &'a [u8],
+    header: &AppInfoHeader,
     index: usize,
+) -> Result<crate::discovery_ipc::ServiceTypeField<'a>, Errno> {
+    if index >= usize::from(header.browse_count) {
+        return Err(Errno::OutOfRange);
+    }
+    let entry = body_len(BodyCounts {
+        browses: index,
+        publishes: 0,
+        options: 0,
+        ..BodyCounts::of(header)
+    })?;
+    service_type_entry_at(body, entry)
+}
+
+/// Read the `index`-th published service type from a manifest `body`, which
+/// follows the browsed ones, judged as [`browse_type_at`] judges an entry.
+///
+/// # Errors
+///
+/// As [`browse_type_at`], and [`Errno::OutOfRange`] for an index past
+/// `header.publish_count`.
+pub fn publish_type_at<'a>(
+    body: &'a [u8],
+    header: &AppInfoHeader,
+    index: usize,
+) -> Result<crate::discovery_ipc::ServiceTypeField<'a>, Errno> {
+    if index >= usize::from(header.publish_count) {
+        return Err(Errno::OutOfRange);
+    }
+    let entry = body_len(BodyCounts {
+        publishes: index,
+        options: 0,
+        ..BodyCounts::of(header)
+    })?;
+    service_type_entry_at(body, entry)
+}
+
+/// The service-type entry starting at `entry` in `body`.
+fn service_type_entry_at(
+    body: &[u8],
+    entry: usize,
 ) -> Result<crate::discovery_ipc::ServiceTypeField<'_>, Errno> {
-    let entry = body_len(capability_count, mime_count, index, 0)?;
     let end = entry
-        .checked_add(BROWSE_ENTRY_LEN)
+        .checked_add(SERVICE_TYPE_ENTRY_LEN)
         .ok_or(Errno::LengthOutOfRange)?;
     let bytes = body.get(entry..end).ok_or(Errno::BufferTooSmall)?;
     let transport = crate::discovery_ipc::Transport::from_u8(bytes[0])?;
@@ -1810,20 +1874,21 @@ pub fn browse_type_at(
     })
 }
 
-/// Encode one browsed service type as its [`BROWSE_ENTRY_LEN`] body entry.
+/// Encode one browsed or published service type as its
+/// [`SERVICE_TYPE_ENTRY_LEN`] body entry.
 ///
 /// # Errors
 ///
 /// [`Errno::LengthOutOfRange`] for a name of no octets or more than
 /// [`SERVICE_NAME_MAX`](crate::discovery_ipc::SERVICE_NAME_MAX).
-pub fn browse_entry(
+pub fn service_type_entry(
     service: &crate::discovery_ipc::ServiceTypeField<'_>,
-) -> Result<[u8; BROWSE_ENTRY_LEN], Errno> {
+) -> Result<[u8; SERVICE_TYPE_ENTRY_LEN], Errno> {
     let len = service.name.len();
     if len == 0 || len > crate::discovery_ipc::SERVICE_NAME_MAX {
         return Err(Errno::LengthOutOfRange);
     }
-    let mut entry = [0u8; BROWSE_ENTRY_LEN];
+    let mut entry = [0u8; SERVICE_TYPE_ENTRY_LEN];
     entry[0] = service.transport.as_u8();
     entry[1] = u8::try_from(len).map_err(|_| Errno::LengthOutOfRange)?;
     entry[2..2 + len].copy_from_slice(service.name);
@@ -1863,6 +1928,15 @@ pub fn mime_type_at(body: &[u8], capability_count: usize, index: usize) -> Resul
     core::str::from_utf8(&body[entry + 1..entry + 1 + len]).map_err(|_| Errno::OutOfRange)
 }
 
+/// The `u16` count at `at` in a wire image, refused past `max`.
+fn bounded_count(bytes: &[u8], at: usize, max: u16) -> Result<u16, Errno> {
+    let count = read_u16(bytes, at);
+    if count > max {
+        return Err(Errno::LengthOutOfRange);
+    }
+    Ok(count)
+}
+
 /// Copy one fixed-width inline field out of a wire image at `offset`.
 ///
 /// The caller has already bounds-checked the image against the header's wire
@@ -1875,18 +1949,19 @@ fn inline_field<const N: usize>(bytes: &[u8], offset: usize) -> [u8; N] {
 }
 
 /// Whether a manifest of kind `program` declares what its kind may and no
-/// more: a screensaver requests no capability, file type or browsed service
-/// (`requests`), sets no flag but a saver's and is not listed by the program
-/// library; any other kind declares no option and sets no saver flag.
+/// more: a screensaver requests no capability, file type, browsed or
+/// published service (`requests`), sets no flag but a saver's and is not
+/// listed by the program library; any other kind declares no option and sets
+/// no saver flag.
 fn saver_shape_holds(
     program: ProgramKind,
     flags: u32,
-    requests: [u16; 3],
+    requests: [u16; 4],
     option_count: u8,
     library: u8,
 ) -> bool {
     if program == ProgramKind::Screensaver {
-        requests == [0; 3]
+        requests == [0; 4]
             && flags & !APPINFO_FLAGS_SAVER == 0
             && library == LibraryCategory::to_wire(None)
     } else {
@@ -2050,7 +2125,8 @@ pub fn manifest_header(id: &str, name: &str) -> AppInfoHeader {
         library: LibraryCategory::to_wire(None),
         title_len: 0,
         documents_folder_len: 0,
-        padding: [0; 3],
+        publish_count: 0,
+        padding: [0; 2],
         id,
         name,
         version,
@@ -2071,18 +2147,19 @@ pub fn manifest_header(id: &str, name: &str) -> AppInfoHeader {
 #[cfg(test)]
 mod tests {
     use super::{
-        body_len, browse_entry, browse_type_at, digest_bundle_contents, mime_type_at,
-        resolve_library, validate_bundle_layout, AppInfoHeader, BundleEntry, BundleFileDigest,
-        BundleLayoutError, LibraryCategory, LibraryError, LibraryScope, ProgramKind,
-        PublisherBinding, PublisherId, APPINFO_FLAG_DOCUMENT_WRITE, APPINFO_FLAG_HOSTS_DESKTOP,
-        APPINFO_FLAG_MASK, APPINFO_FLAG_MULTI_INSTANCE, APPINFO_FLAG_NO_ICON_BAR, APPINFO_MAGIC,
-        APPINFO_MAX_BROWSE, APPINFO_MAX_CAPABILITIES, APPINFO_MAX_MIME, BROWSE_ENTRY_LEN,
-        BUNDLE_CONTENT_DIGEST_MAGIC, BUNDLE_ID_MAX, BUNDLE_SUFFIX, DATETIME_RUN_PATH,
-        DESKTOP_RUN_PATH, FILES_RUN_PATH, GREETER_RUN_PATH, HOME_APPLICATION_STORE_DIR,
-        HOME_COMMAND_STORE_DIR, MIME_ENTRY_LEN, MIME_TYPE_MAX, PUBLISHER_CERT_CONTEXT,
-        PUBLISHER_CERT_MESSAGE_LEN, PUBLISHER_ID_CONTEXT, PUBLISHER_ID_LEN,
-        PUBLISHER_ID_PREIMAGE_LEN, SETTINGS_RUN_PATH, SYSTEM_APPLICATION_STORE,
-        SYSTEM_COMMAND_STORE, SYSTEM_COMPONENT_STORE, SYSTEM_LIBRARIES_DIR, SYSTEM_SERVICE_STORE,
+        body_len, browse_type_at, digest_bundle_contents, mime_type_at, publish_type_at,
+        resolve_library, service_type_entry, validate_bundle_layout, AppInfoHeader, BodyCounts,
+        BundleEntry, BundleFileDigest, BundleLayoutError, LibraryCategory, LibraryError,
+        LibraryScope, ProgramKind, PublisherBinding, PublisherId, APPINFO_FLAG_DOCUMENT_WRITE,
+        APPINFO_FLAG_HOSTS_DESKTOP, APPINFO_FLAG_MASK, APPINFO_FLAG_MULTI_INSTANCE,
+        APPINFO_FLAG_NO_ICON_BAR, APPINFO_MAGIC, APPINFO_MAX_BROWSE, APPINFO_MAX_CAPABILITIES,
+        APPINFO_MAX_MIME, APPINFO_MAX_PUBLISH, BUNDLE_CONTENT_DIGEST_MAGIC, BUNDLE_ID_MAX,
+        BUNDLE_SUFFIX, DATETIME_RUN_PATH, DESKTOP_RUN_PATH, FILES_RUN_PATH, GREETER_RUN_PATH,
+        HOME_APPLICATION_STORE_DIR, HOME_COMMAND_STORE_DIR, MIME_ENTRY_LEN, MIME_TYPE_MAX,
+        PUBLISHER_CERT_CONTEXT, PUBLISHER_CERT_MESSAGE_LEN, PUBLISHER_ID_CONTEXT, PUBLISHER_ID_LEN,
+        PUBLISHER_ID_PREIMAGE_LEN, SERVICE_TYPE_ENTRY_LEN, SETTINGS_RUN_PATH,
+        SYSTEM_APPLICATION_STORE, SYSTEM_COMMAND_STORE, SYSTEM_COMPONENT_STORE,
+        SYSTEM_LIBRARIES_DIR, SYSTEM_SERVICE_STORE,
     };
     use super::{
         in_user_saver_store, is_user_saver_bundle, saver_option_at, user_saver_home,
@@ -2129,7 +2206,8 @@ mod tests {
             library: LibraryCategory::to_wire(Some(LibraryCategory::Office)),
             title_len,
             documents_folder_len,
-            padding: [0; 3],
+            publish_count: 0,
+            padding: [0; 2],
             id,
             name,
             version,
@@ -2553,10 +2631,16 @@ mod tests {
         );
         body[SAVER_OPTION_ENTRY_LEN..].copy_from_slice(&option("date").to_entry());
         assert_eq!(validate_saver_options(&body, &h), Err(Errno::OutOfRange));
-        let options_after_browse = body_len(0, 0, 1, 1).expect("fits");
+        let options_after_services = body_len(BodyCounts {
+            browses: 1,
+            publishes: 1,
+            options: 1,
+            ..BodyCounts::default()
+        })
+        .expect("fits");
         assert_eq!(
-            options_after_browse,
-            BROWSE_ENTRY_LEN + SAVER_OPTION_ENTRY_LEN
+            options_after_services,
+            2 * SERVICE_TYPE_ENTRY_LEN + SAVER_OPTION_ENTRY_LEN
         );
     }
 
@@ -2564,12 +2648,13 @@ mod tests {
     /// bound, which left the browsed types out.
     #[test]
     fn the_wire_bound_holds_every_table_at_its_ceiling() {
-        let tables = body_len(
-            usize::from(APPINFO_MAX_CAPABILITIES),
-            usize::from(APPINFO_MAX_MIME),
-            usize::from(APPINFO_MAX_BROWSE),
-            usize::from(SAVER_MAX_OPTIONS),
-        )
+        let tables = body_len(BodyCounts {
+            capabilities: usize::from(APPINFO_MAX_CAPABILITIES),
+            mimes: usize::from(APPINFO_MAX_MIME),
+            browses: usize::from(APPINFO_MAX_BROWSE),
+            publishes: usize::from(APPINFO_MAX_PUBLISH),
+            options: usize::from(SAVER_MAX_OPTIONS),
+        })
         .expect("fits");
         assert_eq!(APPINFO_WIRE_MAX, AppInfoHeader::WIRE_LEN + tables);
     }
@@ -2859,7 +2944,7 @@ mod tests {
             Err(Errno::OutOfRange)
         );
         let mut h = sample();
-        h.padding[2] = 1;
+        h.padding[1] = 1;
         assert_eq!(
             AppInfoHeader::from_bytes(&h.to_le_bytes()),
             Err(Errno::BadMagic)
@@ -2998,7 +3083,14 @@ mod tests {
     #[test]
     fn body_len_and_mime_read() {
         // 2 caps + 1 mime entry.
-        assert_eq!(body_len(2, 1, 0, 0), Ok(4 + MIME_ENTRY_LEN));
+        assert_eq!(
+            body_len(BodyCounts {
+                capabilities: 2,
+                mimes: 1,
+                ..BodyCounts::default()
+            }),
+            Ok(4 + MIME_ENTRY_LEN)
+        );
         // Build a body: two cap ids then one mime entry "text/plain".
         let mut body = [0u8; 4 + MIME_ENTRY_LEN];
         let mime = b"text/plain";
@@ -3017,28 +3109,139 @@ mod tests {
             transport: Transport::Tcp,
         };
         assert_eq!(
-            body_len(1, 1, 2, 0),
-            Ok(2 + MIME_ENTRY_LEN + 2 * BROWSE_ENTRY_LEN)
+            body_len(BodyCounts {
+                capabilities: 1,
+                mimes: 1,
+                browses: 2,
+                ..BodyCounts::default()
+            }),
+            Ok(2 + MIME_ENTRY_LEN + 2 * SERVICE_TYPE_ENTRY_LEN)
         );
-        let mut body = [0u8; 2 + MIME_ENTRY_LEN + 2 * BROWSE_ENTRY_LEN];
+        let mut body = [0u8; 2 + MIME_ENTRY_LEN + 2 * SERVICE_TYPE_ENTRY_LEN];
         let first = 2 + MIME_ENTRY_LEN;
-        body[first..first + BROWSE_ENTRY_LEN].copy_from_slice(&browse_entry(&ipp).unwrap());
-        assert_eq!(browse_type_at(&body, 1, 1, 0), Ok(ipp));
+        body[first..first + SERVICE_TYPE_ENTRY_LEN]
+            .copy_from_slice(&service_type_entry(&ipp).unwrap());
+        let mut h = sample();
+        h.capability_count = 1;
+        h.mime_count = 1;
+        h.browse_count = 2;
+        assert_eq!(browse_type_at(&body, &h, 0), Ok(ipp));
         // A zeroed entry names no transport.
-        assert_eq!(browse_type_at(&body, 1, 1, 1), Err(Errno::OutOfRange));
-        assert_eq!(browse_type_at(&body, 1, 1, 2), Err(Errno::BufferTooSmall));
+        assert_eq!(browse_type_at(&body, &h, 1), Err(Errno::OutOfRange));
+        assert_eq!(
+            browse_type_at(&body, &h, 2),
+            Err(Errno::OutOfRange),
+            "past the count"
+        );
+        assert_eq!(
+            browse_type_at(&body[..=first], &h, 0),
+            Err(Errno::BufferTooSmall)
+        );
         let mut dirty = body;
         dirty[first + 2 + 3] = b'x';
-        assert_eq!(browse_type_at(&dirty, 1, 1, 0), Err(Errno::BadMagic));
+        assert_eq!(browse_type_at(&dirty, &h, 0), Err(Errno::BadMagic));
         let mut long = body;
         long[first + 1] = 16;
-        assert_eq!(browse_type_at(&long, 1, 1, 0), Err(Errno::LengthOutOfRange));
+        assert_eq!(browse_type_at(&long, &h, 0), Err(Errno::LengthOutOfRange));
         assert_eq!(
-            browse_entry(&ServiceTypeField {
+            service_type_entry(&ServiceTypeField {
                 name: b"",
                 transport: Transport::Udp
             }),
             Err(Errno::LengthOutOfRange)
+        );
+    }
+
+    #[test]
+    fn a_published_type_follows_the_browsed_ones() {
+        use crate::discovery_ipc::{ServiceTypeField, Transport};
+        let smb = ServiceTypeField {
+            name: b"smb",
+            transport: Transport::Tcp,
+        };
+        let mut h = sample();
+        h.capability_count = 1;
+        h.mime_count = 1;
+        h.browse_count = 1;
+        h.publish_count = 1;
+        assert_eq!(
+            h.body_len(),
+            Ok(2 + MIME_ENTRY_LEN + 2 * SERVICE_TYPE_ENTRY_LEN)
+        );
+        let mut body = [0u8; 2 + MIME_ENTRY_LEN + 2 * SERVICE_TYPE_ENTRY_LEN];
+        let published = 2 + MIME_ENTRY_LEN + SERVICE_TYPE_ENTRY_LEN;
+        body[published..].copy_from_slice(&service_type_entry(&smb).expect("encodes"));
+        assert_eq!(publish_type_at(&body, &h, 0), Ok(smb));
+        assert_eq!(publish_type_at(&body, &h, 1), Err(Errno::OutOfRange));
+        assert_eq!(
+            publish_type_at(&body[..published], &h, 0),
+            Err(Errno::BufferTooSmall)
+        );
+    }
+
+    /// Every bit of a manifest's service-type tables flipped in turn: each
+    /// entry either decodes to exactly its type's own encoding or is refused.
+    #[test]
+    fn every_flipped_service_type_entry_is_its_own_encoding_or_refused() {
+        use crate::discovery_ipc::{ServiceTypeField, Transport};
+        let mut h = sample();
+        h.browse_count = 2;
+        h.publish_count = 2;
+        let tables = 2 * 2 + MIME_ENTRY_LEN;
+        let mut body = [0u8; 2 * 2 + MIME_ENTRY_LEN + 4 * SERVICE_TYPE_ENTRY_LEN];
+        assert_eq!(h.body_len(), Ok(body.len()));
+        for (index, name) in [&b"ipp"[..], b"http", b"smb", b"sftp-ssh"]
+            .into_iter()
+            .enumerate()
+        {
+            let entry = service_type_entry(&ServiceTypeField {
+                name,
+                transport: [Transport::Tcp, Transport::Udp][index % 2],
+            })
+            .unwrap();
+            let at = tables + index * SERVICE_TYPE_ENTRY_LEN;
+            body[at..at + SERVICE_TYPE_ENTRY_LEN].copy_from_slice(&entry);
+        }
+        let check = |body: &[u8]| {
+            for index in 0..3 {
+                for (decoded, table) in [
+                    (browse_type_at(body, &h, index), 0),
+                    (publish_type_at(body, &h, index), 2),
+                ] {
+                    let Ok(service) = decoded else {
+                        continue;
+                    };
+                    assert!(index < 2, "no entry past its table's count");
+                    let at = tables + (table + index) * SERVICE_TYPE_ENTRY_LEN;
+                    assert_eq!(
+                        body[at..at + SERVICE_TYPE_ENTRY_LEN],
+                        service_type_entry(&service).unwrap(),
+                        "an entry is its type's own encoding"
+                    );
+                }
+            }
+        };
+        check(&body);
+        for bit in tables * 8..body.len() * 8 {
+            let mut flipped = body;
+            flipped[bit / 8] ^= 1 << (bit % 8);
+            check(&flipped);
+        }
+    }
+
+    #[test]
+    fn a_manifest_declaring_too_many_published_types_or_a_saver_publishing_is_refused() {
+        let mut h = sample();
+        h.publish_count = APPINFO_MAX_PUBLISH + 1;
+        assert_eq!(
+            AppInfoHeader::from_bytes(&h.to_le_bytes()),
+            Err(Errno::LengthOutOfRange)
+        );
+        let mut saver = saver();
+        saver.publish_count = 1;
+        assert_eq!(
+            AppInfoHeader::from_bytes(&saver.to_le_bytes()),
+            Err(Errno::OutOfRange)
         );
     }
 
@@ -3248,6 +3451,7 @@ mod tests {
             author_len => AppInfoHeader::OFF_AUTHOR_LEN,
             title_len => AppInfoHeader::OFF_TITLE_LEN,
             documents_folder_len => AppInfoHeader::OFF_DOCUMENTS_FOLDER_LEN,
+            publish_count => AppInfoHeader::OFF_PUBLISH_COUNT,
             padding => AppInfoHeader::OFF_PADDING,
             id => AppInfoHeader::OFF_ID,
             name => AppInfoHeader::OFF_NAME,

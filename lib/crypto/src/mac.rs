@@ -37,12 +37,35 @@ use aes::Aes128;
 use aes_gcm::aead::AeadInOut;
 use aes_gcm::{Aes128Gcm, Nonce as GcmNonce};
 use cmac::Cmac;
-use hmac::{Hmac, KeyInit as HmacKeyInit, Mac};
+use hmac::Mac;
 use poly1305::Poly1305;
 use sha1::Sha1;
 use sha2::{Sha256, Sha384, Sha512};
 
 use crate::constant_time::ct_eq;
+
+/// An HMAC over `$digest` keyed with `$key`, a `[u8; $len]` that must fit the
+/// digest's block: RFC 2104 extends such a key with zeros to the block, which
+/// is the key `KeyInit::new` takes whole, so keying cannot fail. The padded
+/// copy is erased once the HMAC holds the pads derived from it.
+macro_rules! keyed_hmac {
+    ($digest:ty, $key:expr, $len:expr) => {{
+        const {
+            assert!(
+                $len <= <<hmac::Hmac<$digest> as hmac::digest::common::KeySizeUser>::KeySize as hmac::digest::typenum::Unsigned>::USIZE,
+                "an HMAC key must fit the digest's block"
+            );
+        }
+        let mut block = hmac::digest::Key::<hmac::Hmac<$digest>>::default();
+        for (slot, byte) in block.iter_mut().zip($key.iter()) {
+            *slot = *byte;
+        }
+        let mac = <hmac::Hmac<$digest> as hmac::KeyInit>::new(&block);
+        zeroize::Zeroize::zeroize(block.as_mut_slice());
+        mac
+    }};
+}
+pub(crate) use keyed_hmac;
 
 /// Emit the key/tag types, one-shot, multi-part, and verifying entry points
 /// for one HMAC instantiation.
@@ -95,12 +118,7 @@ macro_rules! hmac_variant {
         /// arbitrary fixed-size scratch bound.
         #[must_use]
         pub fn $parts(key: &$key_ty, parts: &[&[u8]]) -> $tag_ty {
-            // SAFETY-INVARIANT: HMAC accepts a key of any length, so
-            // construction from a fixed-size array can never return
-            // `InvalidLength`. The `expect` documents an invariant that is
-            // unreachable in practice.
-            let mut mac = <Hmac<$digest> as HmacKeyInit>::new_from_slice(key)
-                .expect("HMAC accepts any key length");
+            let mut mac = keyed_hmac!($digest, key, $key_len);
             for part in parts {
                 mac.update(part);
             }
@@ -202,7 +220,9 @@ pub type Poly1305Tag = [u8; POLY1305_TAG_LEN];
 /// around an authenticator that already does it.
 #[must_use]
 pub fn poly1305(key: &Poly1305Key, data: &[u8]) -> Poly1305Tag {
-    Poly1305::new(key.into()).compute_unpadded(data).into()
+    <Poly1305 as poly1305::universal_hash::KeyInit>::new(key.into())
+        .compute_unpadded(data)
+        .into()
 }
 
 /// Verify that `tag` is the Poly1305 of `data` under the one-time `key`, in

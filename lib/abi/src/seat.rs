@@ -25,10 +25,10 @@ use crate::Errno;
 
 /// Reserved well-known call-endpoint id of the seat-manager service
 /// (`"ST"` prefix, mirroring [`crate::sysinfo::SYSINFO_ENDPOINT`]'s
-/// convention). Binding it requires `CAP_IPC_BIND_PRIVILEGED`
-/// ([`crate::ipc::is_reserved_endpoint`]): a squatter claiming the
-/// rendezvous first would receive seat-administration requests meant for
-/// the service.
+/// convention). Only the seat manager's account binds it, holding
+/// `CAP_IPC_BIND_PRIVILEGED` ([`crate::ipc::reserved_owner`]): a squatter
+/// claiming the rendezvous first would receive seat-administration requests
+/// meant for the service.
 pub const SEATMGR_ENDPOINT: u64 = 0x5354_1001;
 
 /// Seat id of the **boot seat** every Tier-1 image hosts — the seat that

@@ -32,6 +32,8 @@ volume), `plans/ARXFS-METADATA.md` §6.3 (attributes through archives) and
 | AR13 | RISC OS Squash files (`&FCA`): `lib/compress::squash`'s stream and `SQSH` header, recognition, a volume of the one file typed and dated by its header, read through every clear of its table and written back as the Squash module writes it; activation mounting one; the vertical | done |
 | AR14 | Places in a deflate or bzip2 member, noted as a decoder first passes them and carrying the member's check so far, so a read anywhere in one — an ISO image in a zip — resumes from the nearest; bounded across the archive's members, the fullest thinned first | done |
 | AR15 | Places in an ARC-family member and in a solid RAR run, so a read deep in a long one need not decode it from its start: open is what a RAR place holds — its dictionary window and, for PPMd, its model — and so how many an archive can afford | planned |
+| AR16 | zip members PKZIP 1 imploded (method 6): `lib/compress::implode`, its trees checked as APPNOTE.TXT builds them, held to Info-ZIP's `unzip` and to real archives' CRCs; read, kept as they were | done |
+| AR17 | zip members PKZIP 1 shrank (method 1) or reduced (methods 2–5): read, kept as they were | blocked: shrinking's partial clear is read differently by Info-ZIP's `unzip` and 7-Zip, and no reducing decoder is at hand to hold one to; real PKZIP 1 archives of each would settle them |
 
 ## 1. What an archive is
 
@@ -171,10 +173,11 @@ no second consumer exists to put them in `lib/*`.
   unwritten, as do two members of one path (the later served, as extraction
   leaves it) and anything but zeros past the end marker. `./` is the root's
   record, which a change to the root writes from then on.
-- **zip** (AR6): local and central records, data descriptors, ZIP64, methods
-  stored (0), deflate (8) and bzip2 (12) read, deflate or stored written; an
-  encrypted or otherwise-compressed member is listed and refused on read with
-  its reason. Unix modes, links and the extended-time field read and written,
+- **zip** (AR6, AR16): local and central records, data descriptors, ZIP64,
+  methods stored (0), imploded (6), deflate (8) and bzip2 (12) read, deflate
+  or stored written, an unchanged imploded member kept under its own record;
+  an encrypted or otherwise-compressed member is listed and refused on read
+  with its reason. Unix modes, links and the extended-time field read and written,
   that field signed but unsigned where the MS-DOS stamp puts it past 2038; the
   central directory read by its own length, a count disagreeing that no
   16-bit wrap explains leaving the archive unwritten; split archives refused.

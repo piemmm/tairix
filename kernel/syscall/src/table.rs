@@ -13,8 +13,8 @@ use tairix_abi::netattach::FsserveCtl;
 use tairix_abi::seat::ReleaseSurface;
 use tairix_abi::{
     i32_from_register, i32_register_is_canonical, i64_from_register, spec_for, AbiType, AtFlags,
-    CallRecvFlags, CapabilityId, Errno, IrqHandle, LinkFlags, LockFlags, LockMode, LockRange,
-    MapFlags, OpenFlags, PeerWatchOp, PortWidth, PowerAction, RandomFlags, RealpathMode,
+    CallRecvFlags, CapabilityId, Errno, IrqHandle, LeaseLevel, LinkFlags, LockFlags, LockMode,
+    LockRange, MapFlags, OpenFlags, PeerWatchOp, PortWidth, PowerAction, RandomFlags, RealpathMode,
     RenameFlags, SchedPriority, SeekRegion, Signal, SignalIntakeOp, SyscallNumber, SyscallSpec,
     UnlinkFlags, WaitFlags, ENCODED_TABLE, FS_ATTR_KEY_MAX, FS_ATTR_VALUE_MAX, FS_MODE_MASK,
     FS_UMASK_BITS, FS_UMASK_QUERY, PROC_ID_HEX_LEN, SYSCALL_MAX_ARGS,
@@ -1505,6 +1505,51 @@ pub trait SyscallHandlers {
         &self,
         _caller: &CallerContext<'_>,
         _fd: u32,
+        _out: u64,
+        _out_len: usize,
+    ) -> SyscallResult {
+        Err(Errno::NotImplemented)
+    }
+
+    /// Write the settings document `which` names, as it stands, to the user
+    /// buffer `out`, returning the number of bytes written
+    /// ([`SyscallNumber::SYSTEM_CONFIG_READ`]).
+    ///
+    /// The default implementation fails closed with [`Errno::NotImplemented`].
+    fn system_config_read(
+        &self,
+        _caller: &CallerContext<'_>,
+        _which: u32,
+        _out: u64,
+        _out_len: usize,
+    ) -> SyscallResult {
+        Err(Errno::NotImplemented)
+    }
+
+    /// Take the NT hash at `hash` of a password just verified for `uid`
+    /// against the record `digest` names, if its SMB sign-in waits for one
+    /// ([`SyscallNumber::NTLM_CAPTURE`]).
+    ///
+    /// The default implementation fails closed with [`Errno::NotImplemented`].
+    fn ntlm_capture(
+        &self,
+        _caller: &CallerContext<'_>,
+        _uid: u32,
+        _digest: u64,
+        _hash: u64,
+    ) -> SyscallResult {
+        Err(Errno::NotImplemented)
+    }
+
+    /// Verify the NTLMv2 sign-in at `request`, writing the account it proved
+    /// to `out` ([`SyscallNumber::NTLM_VERIFY`]).
+    ///
+    /// The default implementation fails closed with [`Errno::NotImplemented`].
+    fn ntlm_verify(
+        &self,
+        _caller: &CallerContext<'_>,
+        _request: u64,
+        _request_len: usize,
         _out: u64,
         _out_len: usize,
     ) -> SyscallResult {
@@ -3189,6 +3234,45 @@ pub trait SyscallHandlers {
         Err(Errno::NotImplemented)
     }
 
+    /// Take, raise, lower or release the lease of the open file description
+    /// behind `fd` to `level`, or acknowledge a break of it
+    /// ([`SyscallNumber::FS_LEASE`]).
+    ///
+    /// The default implementation fails closed with
+    /// [`Errno::NotImplemented`].
+    fn fs_lease(&self, _caller: &CallerContext<'_>, _fd: u32, _level: LeaseLevel) -> SyscallResult {
+        Err(Errno::NotImplemented)
+    }
+
+    /// Write where the lease of the description behind `fd` stands into
+    /// `out` ([`SyscallNumber::FS_LEASE_QUERY`]).
+    ///
+    /// The default implementation fails closed with
+    /// [`Errno::NotImplemented`].
+    fn fs_lease_query(
+        &self,
+        _caller: &CallerContext<'_>,
+        _fd: u32,
+        _out: u64,
+        _out_cap: usize,
+    ) -> SyscallResult {
+        Err(Errno::NotImplemented)
+    }
+
+    /// Write the caller's descriptors whose lease has a break pending into
+    /// `out` ([`SyscallNumber::FS_LEASE_BREAKS`]).
+    ///
+    /// The default implementation fails closed with
+    /// [`Errno::NotImplemented`].
+    fn fs_lease_breaks(
+        &self,
+        _caller: &CallerContext<'_>,
+        _out: u64,
+        _out_cap: usize,
+    ) -> SyscallResult {
+        Err(Errno::NotImplemented)
+    }
+
     /// Set the permission bits of the file or directory at `path`
     /// (`path_len` bytes, relative to `dirfd` as [`Self::fs_open`] resolves
     /// it), or under [`AtFlags::EMPTY_PATH`] of the node `dirfd` holds, to
@@ -3674,7 +3758,7 @@ pub trait SyscallHandlers {
     }
 
     /// Attach the network volume `offer` names as the `NetworkAttach` at
-    /// `frame` asks, writing the `AttachReply` to `reply`. The handler judges
+    /// `frame` asks, writing the `NetworkAttachReply` to `reply`. The handler judges
     /// the caller against the offer and the presentation it asks for.
     ///
     /// The default implementation fails closed with [`Errno::NotImplemented`].
@@ -4766,6 +4850,25 @@ impl<'a, H: SyscallHandlers + ?Sized, S: Sink + ?Sized> Dispatcher<'a, H, S> {
                     out_cap,
                 )
             }
+            SyscallNumber::FS_LEASE => {
+                // args[0] fd; args[1] the `LeaseLevel`'s bits, validated here
+                // so a malformed level never reaches the manager.
+                let level = LeaseLevel::from_bits(decode_u32(args.0[1]))?;
+                self.handlers.fs_lease(caller, decode_u32(args.0[0]), level)
+            }
+            SyscallNumber::FS_LEASE_QUERY => {
+                // args[0] fd; args[1] the non-null `out` UserPtr
+                // (dispatcher-checked); args[2] its capacity.
+                let out_cap = decode_len(args.0[2])?;
+                self.handlers
+                    .fs_lease_query(caller, decode_u32(args.0[0]), args.0[1], out_cap)
+            }
+            SyscallNumber::FS_LEASE_BREAKS => {
+                // args[0] the non-null `out` UserPtr (dispatcher-checked);
+                // args[1] its capacity.
+                let out_cap = decode_len(args.0[1])?;
+                self.handlers.fs_lease_breaks(caller, args.0[0], out_cap)
+            }
             SyscallNumber::FS_CLOSE => self.handlers.fs_close(caller, decode_u32(args.0[0])),
             SyscallNumber::FS_READ => {
                 // args[0] fd; args[1] offset; args[2] non-null destination
@@ -5364,6 +5467,25 @@ impl<'a, H: SyscallHandlers + ?Sized, S: Sink + ?Sized> Dispatcher<'a, H, S> {
                 let out_len = decode_len(args.0[2])?;
                 self.handlers
                     .fs_volume_stats(caller, decode_u32(args.0[0]), args.0[1], out_len)
+            }
+            SyscallNumber::SYSTEM_CONFIG_READ => {
+                // Refused wide, never truncated onto another document.
+                let which = u32::try_from(args.0[0]).map_err(|_| Errno::OutOfRange)?;
+                let out_len = decode_len(args.0[2])?;
+                self.handlers
+                    .system_config_read(caller, which, args.0[1], out_len)
+            }
+            SyscallNumber::NTLM_CAPTURE => {
+                // Refused wide, never truncated onto another account.
+                let uid = u32::try_from(args.0[0]).map_err(|_| Errno::OutOfRange)?;
+                self.handlers
+                    .ntlm_capture(caller, uid, args.0[1], args.0[2])
+            }
+            SyscallNumber::NTLM_VERIFY => {
+                let request_len = decode_len(args.0[1])?;
+                let out_len = decode_len(args.0[3])?;
+                self.handlers
+                    .ntlm_verify(caller, args.0[0], request_len, args.0[2], out_len)
             }
             _ => Err(Errno::NotFound),
         }
@@ -6314,6 +6436,40 @@ mod tests {
             Ok(tairix_abi::driver::filesystem::VolumeStats::WIRE_LEN as u64)
         }
 
+        fn system_config_read(
+            &self,
+            _c: &CallerContext<'_>,
+            _which: u32,
+            _out: u64,
+            _out_len: usize,
+        ) -> SyscallResult {
+            self.record("system_config_read");
+            Ok(0)
+        }
+
+        fn ntlm_capture(
+            &self,
+            _c: &CallerContext<'_>,
+            _uid: u32,
+            _digest: u64,
+            _hash: u64,
+        ) -> SyscallResult {
+            self.record("ntlm_capture");
+            Ok(0)
+        }
+
+        fn ntlm_verify(
+            &self,
+            _c: &CallerContext<'_>,
+            _request: u64,
+            _request_len: usize,
+            _out: u64,
+            _out_len: usize,
+        ) -> SyscallResult {
+            self.record("ntlm_verify");
+            Ok(0)
+        }
+
         fn call_peer_holds(
             &self,
             _c: &CallerContext<'_>,
@@ -6998,6 +7154,29 @@ mod tests {
             _out_cap: usize,
         ) -> SyscallResult {
             self.record("fs_lock_query");
+            Ok(0)
+        }
+        fn fs_lease(&self, _c: &CallerContext<'_>, _fd: u32, _level: LeaseLevel) -> SyscallResult {
+            self.record("fs_lease");
+            Ok(0)
+        }
+        fn fs_lease_query(
+            &self,
+            _c: &CallerContext<'_>,
+            _fd: u32,
+            _out: u64,
+            _out_cap: usize,
+        ) -> SyscallResult {
+            self.record("fs_lease_query");
+            Ok(0)
+        }
+        fn fs_lease_breaks(
+            &self,
+            _c: &CallerContext<'_>,
+            _out: u64,
+            _out_cap: usize,
+        ) -> SyscallResult {
+            self.record("fs_lease_breaks");
             Ok(0)
         }
         fn fs_realpath(
@@ -7692,6 +7871,7 @@ mod tests {
                 CapabilityId::CPUFREQ,
                 CapabilityId::FS_SERVE,
                 CapabilityId::JIT_MAP_EXEC,
+                CapabilityId::SMB_SERVE,
             ],
             &sink,
         );

@@ -644,6 +644,12 @@ impl ServerStanding {
     pub const fn is_clear(&self) -> bool {
         !self.retired && self.rate_limit == 0
     }
+
+    /// Whether the server retired its clients: never to be asked again.
+    #[must_use]
+    pub const fn is_retired(&self) -> bool {
+        self.retired
+    }
 }
 
 /// What the engine is currently doing.
@@ -743,8 +749,9 @@ impl NtpClient {
     }
 
     /// Hold the next query back to monotonic `at` at the earliest, against
-    /// anything that would later bring it forward. A request in flight, or a
-    /// client every server has retired, is left alone.
+    /// anything that would later bring it forward. A request in flight keeps
+    /// its own deadline, and the query after it waits out the hold; a client
+    /// every server has retired stays so.
     pub fn hold_until(&mut self, at: Duration64) {
         self.held_until = self.held_until.max(nanos(at));
         if let Phase::Scheduled(due) = self.phase {
@@ -781,9 +788,11 @@ impl NtpClient {
         self.poll_interval = nanos(poll_interval).max(nanos(MIN_POLL));
         if let Phase::Scheduled(due) = self.phase {
             if self.failures == 0 {
+                let available = self.earliest_available().unwrap_or(due);
                 let within = nanos(now)
                     .saturating_add(self.poll_interval)
-                    .max(self.held_until);
+                    .max(self.held_until)
+                    .max(available);
                 self.phase = Phase::Scheduled(due.min(within));
             }
         }
@@ -1008,13 +1017,19 @@ impl NtpClient {
     ///
     /// The instant is held back to when a server actually becomes available,
     /// so a Kiss-o'-Death hold is waited out in one sleep instead of waking
-    /// only to discover every server is still held off.
+    /// only to discover every server is still held off, and to the caller's
+    /// own hold.
     fn schedule_next(&mut self, now_ns: u128, wait: u128) {
         let Some(available_at) = self.earliest_available() else {
             self.phase = Phase::Exhausted;
             return;
         };
-        self.phase = Phase::Scheduled(now_ns.saturating_add(wait).max(available_at));
+        self.phase = Phase::Scheduled(
+            now_ns
+                .saturating_add(wait)
+                .max(available_at)
+                .max(self.held_until),
+        );
     }
 
     /// The earliest instant any non-retired server may be queried, or `None`

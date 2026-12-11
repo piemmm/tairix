@@ -85,8 +85,9 @@ are published only on a sample's own cycle, so watching adds no wake-up.
 
 The **network report** (`NetworkReport`, magic `SWN1`) feeds the bar's
 network signal. It names at most eight of the interfaces the stack hosts,
-each as its interface-state record — link and addresses — and counts the rest
-as omitted; an instance whose authority does not reach the state query sends
+each as its interface-state record — kind, link and addresses — and counts
+the rest as omitted. The loopback interface is never among them: it is always
+up and reaches no other computer; an instance whose authority does not reach the state query sends
 it unmeasured, and the bar then shows no network signal rather than an offline
 one. It is published whenever it differs from the last one the session
 accepted: after each `Network` notice, and on a sample's cycle while the

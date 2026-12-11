@@ -62,15 +62,22 @@ owner (`tairix_abi::ipc::reserved_owner`), the single definition of the set:
 
 | Owner | Binds | Ids |
 |---|---|---|
-| A service account (`tairix_abi::system_account`) | That service alone, holding `CAP_IPC_BIND_PRIVILEGED` | sysinfo, settings, app data, audio, the seat manager, the network stack, discovery, network shares, fonts, cues, cooling, the login session and the per-console elevation range |
-| The system account | Init, a driver or a kernel thread, holding the capability | the driver store, the mailbox, the display, the clock chip, service control, RAID, every per-node block |
+| A service account (`tairix_abi::system_account`) | That service alone, holding `CAP_IPC_BIND_PRIVILEGED` | sysinfo, settings, app data, audio, the seat manager, the network stack, discovery, network shares, fonts, cues, cooling, log ingress, the login session and the per-console elevation range |
+| The kernel | One of its own services (`process::is_kernel_identity`) | the driver store |
+| Init | Process 1, holding the capability | service control, enrolment, activation, service notices, introspection |
+| A class of drivers (`ipc::DriverService`) | A driver the kernel loaded from that class's directory of the driver store, holding the capability | the clock chip (`rtc`), the display engine (`display`), the firmware mailbox (`bus_mailbox`), the RAID composer's registry and control (`storage_raid`) |
+| A node's duty | The driver holding the duty the id names, which `call_create` checks per id | every per-node block: link suppliers' roles and devices' channels |
 | The seat | The holder of a live seat lease, with no capability | windows, notifications, the tray summary, the pinboard |
-| Nobody | No process: the journal's service has no account | log ingress |
 
 `call_create` and `port_bind` refuse anyone else `PermissionDenied`, so the
 capability that binds one service's rendezvous never reaches another's: a
 service cannot take the sysinfo or settings rendezvous while their services
-restart and feed its followers forged configuration.
+restart and feed its followers forged configuration. Every driver runs as the
+system account, so the account proves nothing by itself: a driver's class is
+the directory of the read-only store the kernel loaded it from, which the
+kernel records and the driver cannot change, so a storage driver compromised
+by a hostile disk cannot take the clock or the RAID registry, nor an encoder
+the display engine's rendezvous (encoders are `display_encoder`).
 
 ## Per-sender lanes
 

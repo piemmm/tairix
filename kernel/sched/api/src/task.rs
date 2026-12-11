@@ -59,11 +59,9 @@ pub const NO_TASK: TaskId = tairix_abi::process::NO_PID;
 /// ([`crate::SchedulerPolicy::spawn_parked_as`]).
 pub const INIT_TASK_ID: TaskId = tairix_abi::process::INIT_PID;
 
-/// The first id a draw may yield. Everything below is reserved: PID 1's, and
-/// the identities the kernel's own services bind interrupts, endpoints and
-/// capability records under, which no process may ever be given — a process
-/// holding one would tear down the service's state when it exits.
-pub const FIRST_DRAWN_TASK_ID: TaskId = 0x1000;
+/// The first id a draw may yield: a process holding a reserved one would
+/// tear down a kernel service's state when it exits.
+pub const FIRST_DRAWN_TASK_ID: TaskId = tairix_abi::process::FIRST_DRAWN_PID;
 
 /// The largest id a draw may yield: the ABI's own bound on a pid.
 ///

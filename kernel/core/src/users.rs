@@ -35,15 +35,16 @@ use tairix_abi::driver::filesystem::{FilesystemRead, FilesystemSecurity};
 use tairix_abi::Errno;
 use tairix_log::{Field, Level, Sink};
 use tairix_sync::RwLock;
-use tairix_users::{LocatedError, UsersDb, MAX_DB_LEN};
+use tairix_users::{LocatedError, SecurityFile, UsersDb, MAX_DB_LEN};
 use tairix_util::fallible::copied;
 use tairix_util::fmt::format_usize;
+use tairix_util::secret::wipe;
 
 use crate::audit::{emit, AuditEvent};
 use crate::fs::{read_bootstrap_file, BootstrapFile, BoundedReadError, VfsError};
 
 /// Absolute path of the user database on the root volume.
-pub const USERS_DB_PATH: &str = "/System/Security/Users";
+pub const USERS_DB_PATH: &str = SecurityFile::Users.path();
 
 /// The user database as the boot reads it.
 pub const USERS_DB: BootstrapFile = BootstrapFile {
@@ -176,7 +177,7 @@ impl PartialEq<&[u8]> for UsersDbText {
 
 impl Drop for UsersDbText {
     fn drop(&mut self) {
-        self.0.fill(0);
+        wipe(&mut self.0);
     }
 }
 
@@ -257,10 +258,8 @@ impl core::fmt::Debug for HeldUsersDbSource {
 
 impl Drop for HeldUsersDbSource {
     fn drop(&mut self) {
-        // The database carries salted credential records; zero the held
-        // bytes before the backing allocation is released. Filling with zero keeps the buffer valid for the `Vec`'s
-        // own deallocation.
-        self.text.fill(0);
+        // Salted credential records, erased before the allocation is reused.
+        wipe(&mut self.text);
     }
 }
 
@@ -566,7 +565,7 @@ where
         // after the parse — it held credential records.
         Ok(mut buf) => {
             let parsed = parse_users_text(&buf);
-            buf.fill(0);
+            wipe(&mut buf);
             parsed
         }
         Err(err) => Err(err),
@@ -616,7 +615,7 @@ where
         }
         // A refused parse retains nothing; zero the buffer before release.
         Err(err) => {
-            buf.fill(0);
+            wipe(&mut buf);
             audit_load(audit, None, Some(err));
             Err(err)
         }

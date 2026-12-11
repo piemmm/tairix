@@ -93,7 +93,8 @@ L'account è quello indicato da `-o user=`, altrimenti quello di un file
 `-o credentials=`, altrimenti il vostro, e la password è chiesta al
 terminale, senza mostrare nulla durante la digitazione, a meno che il file
 di credenziali non contenga la password di quell'account: una password non
-si dà mai sulla riga di comando, né si legge da altro che un terminale. Una
+si dà mai sulla riga di comando, e quella digitata si legge solo da un
+terminale. Una
 condivisione è montata per voi soli, qualunque proprietario registri il
 server: le sue cartelle sono `rwx------` e i suoi file `rw-------`, così
 nessun altro la raggiunge attraverso il vostro accesso. Con l'autorità di

@@ -43,8 +43,9 @@ battery resets to a date that is often plausible in itself, and only the
 persisted record shows that time has apparently run backwards.
 
 The refresh cadence is measured in **uptime**, not wall time. That is what
-keeps a frequently-rebooting machine from re-querying on every boot while still
-refreshing about once a day.
+keeps a frequently-rebooting machine from re-querying on every boot: one that
+never stays up for a whole cadence queries once `STALE_BOOT_GAP` (5 days)
+separates it from the last instant it saw.
 
 `decide` is the start of a boot. Three later moments change the schedule without
 it, each one the engine's own politeness still bounds:

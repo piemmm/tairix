@@ -39,10 +39,11 @@
 //! a disk that discovery has already identified as a member — never an
 //! unrelated volume.
 //!
-//! The rendezvous is reserved to the system account ([`reserved_owner`]). That
-//! gate is load-bearing rather than cosmetic: a squatter that claimed the id
-//! first would be handed read/write authority over every array member on the
-//! machine as each agent delegated to it in turn. Posting to it requires
+//! The rendezvous is reserved to the drivers of the store's `storage_raid`
+//! class ([`reserved_owner`]). That gate is load-bearing rather than cosmetic:
+//! a squatter that claimed the id first would be handed read/write authority
+//! over every array member on the machine as each agent delegated to it in
+//! turn. Posting to it requires
 //! `CAP_SHM`, which delegating a window already needs.
 //!
 //! [`reserved_owner`]: crate::ipc::reserved_owner

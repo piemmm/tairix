@@ -53,6 +53,18 @@ pub const MAX_STUB: usize = 256 << 10;
 /// The `NetrShareEnum` operation's number.
 pub const SHARE_ENUM: u16 = 15;
 
+/// `NetrShareGetInfo`'s operation number.
+pub const SHARE_GET_INFO: u16 = 16;
+
+/// `NERR_NetNameNotFound`: no share has the name.
+pub const NET_NAME_NOT_FOUND: u32 = 2310;
+
+/// `ERROR_INVALID_LEVEL`: no answer at the level asked for.
+pub const INVALID_LEVEL: u32 = 124;
+
+/// `ERROR_ACCESS_DENIED`.
+pub const ACCESS_DENIED: u32 = 5;
+
 /// The share type's flag for a special share: `IPC$`, `ADMIN$`, a drive's.
 pub const SPECIAL: u32 = 0x8000_0000;
 
@@ -599,6 +611,93 @@ pub fn read_share_enum_request(stub: &[u8]) -> Result<String, SmbError> {
     }
     ndr.finish()?;
     Ok(server)
+}
+
+/// The share a `NetrShareGetInfo` request's stub names, and the level it is
+/// asked at.
+///
+/// # Errors
+///
+/// [`SmbError::Malformed`] for a stub that is not one such request.
+pub fn read_share_info_request(stub: &[u8]) -> Result<(String, u32), SmbError> {
+    let mut ndr = Ndr::new(stub);
+    if ndr.pointer()? {
+        ndr.string()?;
+    }
+    let name = from_utf16le(ndr.string()?)?;
+    let level = ndr.u32()?;
+    ndr.finish()?;
+    Ok((name, level))
+}
+
+/// Write the `NetrShareGetInfo` request's stub asking for `share` on `server`
+/// at `level`.
+pub fn write_share_info_request(enc: &mut Encoder, server: &str, share: &str, level: u32) {
+    enc.u32(referent(0));
+    write_string(enc, server);
+    write_string(enc, share);
+    enc.align(4);
+    enc.u32(level);
+}
+
+/// What a share's information is answered with at a level.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ShareInfo<'a> {
+    /// `SHARE_INFO_0`: the name.
+    Name(&'a str),
+    /// `SHARE_INFO_1`: the name, type and remark.
+    Summary(ShareRecord<'a>),
+    /// `SHARE_INFO_501`: the name, type, remark and flags.
+    Flagged(ShareRecord<'a>, u32),
+    /// `SHARE_INFO_1005`: the flags.
+    Flags(u32),
+}
+
+impl ShareInfo<'_> {
+    /// The level the information is answered at.
+    #[must_use]
+    pub const fn level(&self) -> u32 {
+        match self {
+            Self::Name(_) => 0,
+            Self::Summary(_) => 1,
+            Self::Flagged(..) => 501,
+            Self::Flags(_) => 1005,
+        }
+    }
+}
+
+/// Write a `NetrShareGetInfo` response's stub at `level`: the information
+/// and success, or no information and the failure's status.
+pub fn write_share_info(enc: &mut Encoder, level: u32, info: Result<&ShareInfo<'_>, u32>) {
+    enc.u32(level);
+    let info = match info {
+        Ok(info) => info,
+        Err(status) => {
+            enc.u32(0);
+            enc.u32(status);
+            return;
+        }
+    };
+    enc.u32(referent(0));
+    match info {
+        ShareInfo::Name(name) => {
+            enc.u32(referent(1));
+            write_string(enc, name);
+        }
+        ShareInfo::Summary(record) | ShareInfo::Flagged(record, _) => {
+            enc.u32(referent(1));
+            enc.u32(record.share_type);
+            enc.u32(referent(2));
+            if let ShareInfo::Flagged(_, flags) = info {
+                enc.u32(*flags);
+            }
+            write_string(enc, record.name);
+            write_string(enc, record.remark);
+        }
+        ShareInfo::Flags(flags) => enc.u32(*flags),
+    }
+    enc.align(4);
+    enc.u32(0);
 }
 
 /// What kind of resource a share is (MS-SRVS §2.2.2.4).

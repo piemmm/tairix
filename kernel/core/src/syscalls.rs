@@ -83,6 +83,7 @@ use tairix_abi::driver::filesystem::DirVisit;
 use tairix_abi::driver::filesystem::NodeKind;
 use tairix_abi::driver::filesystem::VolumeStats;
 use tairix_abi::driver::{DriverEnding, RegionCaching};
+use tairix_abi::driver_store::SystemConfigFile;
 use tairix_abi::gpu::GPU_CHANNEL_ENDPOINTS;
 use tairix_abi::hwlink::LinkRole;
 use tairix_abi::hwtree::{HwResource, HwResourceKind, NodeEndpointBlock};
@@ -101,17 +102,18 @@ use tairix_abi::time::NANOS_PER_MILLI;
 use tairix_abi::touch::TouchFrame;
 use tairix_abi::{
     decode_log_record, AtFlags, BootFacts, BootId, CallRecvFlags, CapabilityId, CapabilityQuery,
-    DescriptorTable, DirChange, DirChangeBatch, DirWatchStatus, Errno, FdWire, FileStat, InputMode,
-    IntrospectDomain, IrqHandle, LimitKind, LockConflict, LockFlags, LockMode, LockRange, MapFlags,
-    NodeExpect, OpenFlags, PathAt, PeerWatchOp, PortName, PortWidth, PowerAction, ProcId,
-    ProcessStart, RandomFlags, ReaddirFrom, RenameFlags, ResourceLimit, SchedPriority, Signal,
-    SignalIntakeOp, SpawnAttach, SpawnSession, StampChange, StreamMode, SyscallNumber,
-    TerminalSize, Time64, TimesChange, TimesKept, UnlinkFlags, WaitFlags, WaitSetOp,
-    WaitSourceKind, WallClockReading, WallTimeState, BOOT_ID_LEN, CONSOLE_INHERIT,
-    DIR_WATCH_LATENCY_MAX_NS, FD_CWD, FS_ATTR_KEY_MAX, FS_ATTR_VALUE_MAX, FS_IO_MAX, FS_PATH_MAX,
-    FS_SYMLINK_MAX, LOG_FIELDS_MAX, LOG_RECORD_MAX, PORT_NAME_MAX_LEN, PROCESS_START_MAX_TOTAL_LEN,
-    PROC_ID_HEX_LEN, PROC_ID_LEN, RANDOM_REQUEST_MAX_BYTES, READDIR_BATCH_MAX, RESOURCE_REF_MAX,
-    SPAWN_ATTACH_LEN, SPAWN_UID_INHERIT, TERMINAL_SIZE_WIRE_LEN, WAITSET_CHILD_ANY, WAIT_PID_ANY,
+    DescriptorTable, DirChange, DirChangeBatch, DirWatchStatus, Errno, FdWire, FileKind, FileStat,
+    InputMode, IntrospectDomain, IrqHandle, LeaseLevel, LeaseStatus, LimitKind, LockConflict,
+    LockFlags, LockMode, LockRange, MapFlags, NodeExpect, OpenFlags, PathAt, PeerWatchOp, PortName,
+    PortWidth, PowerAction, ProcId, ProcessStart, RandomFlags, ReaddirFrom, RenameFlags,
+    ResourceLimit, SchedPriority, Signal, SignalIntakeOp, SpawnAttach, SpawnSession, StampChange,
+    StreamMode, SyscallNumber, TerminalSize, Time64, TimesChange, TimesKept, UnlinkFlags,
+    WaitFlags, WaitSetOp, WaitSourceKind, WallClockReading, WallTimeState, BOOT_ID_LEN,
+    CONSOLE_INHERIT, DIR_WATCH_LATENCY_MAX_NS, FD_CWD, FS_ATTR_KEY_MAX, FS_ATTR_VALUE_MAX,
+    FS_IO_MAX, FS_PATH_MAX, FS_SYMLINK_MAX, LOG_FIELDS_MAX, LOG_RECORD_MAX, PORT_NAME_MAX_LEN,
+    PROCESS_START_MAX_TOTAL_LEN, PROC_ID_HEX_LEN, PROC_ID_LEN, RANDOM_REQUEST_MAX_BYTES,
+    READDIR_BATCH_MAX, RESOURCE_REF_MAX, SPAWN_ATTACH_LEN, SPAWN_UID_INHERIT,
+    TERMINAL_SIZE_WIRE_LEN, WAITSET_CHILD_ANY, WAIT_PID_ANY,
 };
 use tairix_arch_api::backtrace::{walk, StackBounds, UserRegisterFrame};
 use tairix_caps::CapabilitySet;
@@ -141,7 +143,7 @@ use tairix_seat::{ConsoleIndex, SeatOwner};
 use tairix_sync::RwLock;
 use tairix_util::fallible::{collected, concatenated, copied, filled};
 use tairix_util::fmt::{format_hex_u64, format_u64, format_usize};
-use tairix_util::secret::WipedBuf;
+use tairix_util::secret::{wipe, Wiped, WipedBuf};
 use zeroize::Zeroize;
 
 use alloc::borrow::Cow;
@@ -151,7 +153,7 @@ use alloc::vec::Vec;
 
 use crate::aspace::{
     fold_region_pages, pages_spanning, window_pages, AddressSpaceRegistry, FaultAccess,
-    FaultLocality, FileRegion, LoadedDriver, OpenBacking, SnapshotRetire,
+    FaultLocality, FileRegion, LoadedDriver, MappedFile, OpenBacking, SnapshotRetire,
 };
 use crate::audit::AuditEvent;
 use crate::backing::{Backing, Unbacked};
@@ -173,6 +175,7 @@ use crate::fs::{
 use crate::hwtree::{HwTreeSource, NULL_HW_TREE};
 use crate::introspect::{IntrospectSource, NULL_INTROSPECT};
 use crate::kthread::{reschedule_current, spawn_kthread_with_stack_parked, Yielder};
+use crate::lease::{Access as LeaseAccess, Counted, Need, Set as LeaseSet};
 use crate::memmap::{MemMap, NULL_MEM_MAP};
 use crate::peerwatch::PeerWatch;
 use crate::procsignal::{ProcessSignal, NULL_PROCESS_SIGNAL};
@@ -843,6 +846,18 @@ impl<'a> NodeAuthority<'a> {
         }
     }
 
+    /// Refuse a lease through a descriptor that cannot hold one: an identity
+    /// [`Self::admit`] refuses, or a grant of one file, a bounded byte access
+    /// rather than a role a lease serves. What a delegated folder reaches
+    /// qualifies, judged as its frozen identity.
+    fn may_lease(&self) -> Result<(), Errno> {
+        self.admit()?;
+        if self.granted && self.handle.subtree().is_none() {
+            return Err(Errno::NotSupported);
+        }
+        Ok(())
+    }
+
     /// Refuse a write of `len` bytes at `offset` that would leave the file
     /// longer than a delegation's extent ceiling allows.
     ///
@@ -1114,6 +1129,27 @@ fn admit_catalog(caller: &CallerContext<'_>, catalog: &crate::fs::Projection) ->
 }
 
 /// The caller acting as itself, as on a descriptor it opened.
+/// Who lists the directory `handle` holds: a directory capability as the
+/// identity frozen into it, admitted, or else the caller, which must then
+/// hold `CAP_FS_ACCESS` and list a directory it opened itself — `None`.
+fn listing_authority<'h>(
+    handle: &'h crate::aspace::OpenFile,
+    caller: &'h CallerContext<'_>,
+) -> Result<Option<NodeAuthority<'h>>, Errno> {
+    let capability = handle
+        .node()
+        .filter(|node| node.subtree().is_some())
+        .map(|node| NodeAuthority::acting_on(node, caller.caps.owner().0, caller.caps.effective()));
+    match &capability {
+        Some(capability) => capability.admit()?,
+        None if !caller.caps.effective().contains(CapabilityId::FS_ACCESS) => {
+            return Err(Errno::PermissionDenied);
+        }
+        None => {}
+    }
+    Ok(capability)
+}
+
 fn own_acting<'a>(caller: &'a CallerContext<'_>) -> Acting<'a> {
     Acting {
         uid: caller.caps.owner().0,
@@ -1137,21 +1173,27 @@ fn dir_watch_batch(
     status: DirWatchStatus,
     more: bool,
     names: &[&[u8]],
+    arrivals: impl Iterator<Item = bool>,
     records: &[Option<crate::fs::ReaddirEntry>],
 ) -> Result<WipedBuf, Errno> {
     let changes = collected(
         records.len(),
-        names.iter().zip(records).map(|(name, entry)| match entry {
-            Some(entry) => DirChange::Present(entry.wire()),
-            None => DirChange::Absent(name),
-        }),
+        names
+            .iter()
+            .zip(arrivals)
+            .zip(records)
+            .map(|((name, arrived), entry)| match entry {
+                Some(entry) if arrived => DirChange::Arrived(entry.wire()),
+                Some(entry) => DirChange::Present(entry.wire()),
+                None => DirChange::Absent(name),
+            }),
     )
     .ok_or(Errno::OutOfMemory)?;
     let total = changes
         .iter()
         .fold(DirChangeBatch::HEADER_LEN, |total, change| {
             total.saturating_add(DirChange::len_for(
-                matches!(change, DirChange::Present(_)),
+                change.entry().is_some(),
                 change.name().len(),
             ))
         });
@@ -1414,6 +1456,12 @@ where
         let observes_tree = members
             .iter()
             .any(|m| m.kind == WaitSourceKind::HardwareTree);
+        // `LEASE_HOLDER_WAITQ` is joined only by a set holding a `LeaseBreak`
+        // member, and woken whenever a break starts.
+        let observes_leases = members.iter().any(|m| m.kind == WaitSourceKind::LeaseBreak);
+        // `LEASE_ROOM_WAITQ` is joined only by a set holding a `LeaseRoom`
+        // member, and woken whenever a breaking lease is lowered or released.
+        let observes_lease_room = members.iter().any(|m| m.kind == WaitSourceKind::LeaseRoom);
         // `CONSOLE_DAMAGE_WAITQ` is joined only by the console's host, and
         // woken when rows become owed to it.
         let observes_hosted = members
@@ -1520,6 +1568,20 @@ where
         if observes_tree {
             hear(file(
                 &crate::waitq::HW_TREE_WAITQ,
+                WakeKey::NONE,
+                crate::waitq::NO_DEADLINE,
+            ));
+        }
+        if observes_leases {
+            hear(file(
+                &crate::waitq::LEASE_HOLDER_WAITQ,
+                WakeKey::NONE,
+                crate::waitq::NO_DEADLINE,
+            ));
+        }
+        if observes_lease_room {
+            hear(file(
+                &crate::waitq::LEASE_ROOM_WAITQ,
                 WakeKey::NONE,
                 crate::waitq::NO_DEADLINE,
             ));
@@ -1807,6 +1869,12 @@ where
         if observes_tree {
             crate::waitq::HW_TREE_WAITQ.deregister(sched_task);
         }
+        if observes_leases {
+            crate::waitq::LEASE_HOLDER_WAITQ.deregister(sched_task);
+        }
+        if observes_lease_room {
+            crate::waitq::LEASE_ROOM_WAITQ.deregister(sched_task);
+        }
         if observes_hosted {
             crate::waitq::CONSOLE_DAMAGE_WAITQ.deregister(sched_task);
         }
@@ -1964,6 +2032,17 @@ where
                     generation,
                 );
             }
+        }
+        // Consume a LeaseBreak winner's edge: the caller lists its breaks
+        // after this returns, so a move that raced in is already in the list.
+        if kind == WaitSourceKind::LeaseBreak {
+            let _ = crate::waitset::advance_observed(
+                caller.process().0,
+                set,
+                WaitSourceKind::LeaseBreak,
+                id,
+                crate::lease::break_generation(caller.process()),
+            );
         }
         // Consume a HardwareTree winner's edge: the caller reads the tree for
         // itself after this returns, so a bump that raced in is already in
@@ -4294,11 +4373,118 @@ where
         file: LockedNode,
         range: LockRange,
     ) -> SyscallResult {
-        let limit = self.soft_limit(caller, LimitKind::FileLocks);
+        let limit = self.file_lock_limit(caller, crate::lease::usage(caller.process()));
         let wakes = crate::filelock::release(file, owner, range, limit)
             .map_err(crate::filelock::Refusal::to_errno)?;
         wakes.wake();
         Ok(0)
+    }
+
+    /// The caller's `file-locks` soft bound less what its other kind of
+    /// record already uses: locks and leases are counted against one bound.
+    fn file_lock_limit(&self, caller: &CallerContext<'_>, others: u64) -> u64 {
+        self.soft_limit(caller, LimitKind::FileLocks)
+            .saturating_sub(others)
+    }
+
+    /// Count an open of the regular file `node`, made with `flags`, so every
+    /// lease condition sees it, then wait until every lease another process
+    /// holds on the file leaves it room (`plans/LEASES.md`). Counting first is
+    /// what orders the open against a lease being taken: the taker sees the
+    /// count, or the wait sees the lease.
+    fn counted_open(
+        &self,
+        caller: &CallerContext<'_>,
+        node: &crate::fs::NodeRef,
+        flags: OpenFlags,
+    ) -> Result<Option<Counted>, Errno> {
+        let access = LeaseAccess {
+            read: flags.is_read(),
+            write: flags.is_write(),
+        };
+        let counted = crate::lease::opened(
+            node,
+            crate::filelock::mint_owner(),
+            caller.process(),
+            access,
+        )?;
+        if counted.is_some() {
+            crate::lease::await_room(
+                node.volume(),
+                node.pinned(),
+                caller.process(),
+                Need::of_open(access),
+                flags.contains(OpenFlags::NONBLOCK),
+                self.audit,
+            )?;
+        }
+        Ok(counted)
+    }
+
+    /// Redeem the delegation `handle` minted to the caller, from `from` where
+    /// named: a regular file is counted and its leases broken as an open of it
+    /// is, since the redeemer is a process the grantor's open was not.
+    fn redeem(
+        &self,
+        caller: &CallerContext<'_>,
+        handle: u64,
+        from: Option<ProcId>,
+    ) -> SyscallResult {
+        let instance = caller.caps.proc_id();
+        let delegated =
+            self.aspaces
+                .read()
+                .delegated_file(caller.process(), instance, handle, from);
+        let counted = match delegated {
+            Some((node, flags)) => self.counted_open(caller, &node, flags)?,
+            None => None,
+        };
+        let fd = self.aspaces.write().redeem_fd_delegation(
+            caller.process(),
+            instance,
+            handle,
+            from,
+            counted,
+        )?;
+        Ok(u64::from(fd))
+    }
+
+    /// Take or raise the lease `counted` holds to `level`, the owner rule
+    /// judged and the raise made under the volume's lock, which every name
+    /// change also holds: no lease can be raised between a name change's
+    /// gate and the change.
+    fn raise_lease(
+        &self,
+        caller: &CallerContext<'_>,
+        handle: &crate::aspace::OpenFile,
+        counted: &Counted,
+        level: LeaseLevel,
+        limit: u64,
+    ) -> Result<LeaseSet, Errno> {
+        let authority = NodeAuthority::of(handle, caller).ok_or(Errno::NotSupported)?;
+        let rule = authority.may_lease();
+        let mut set = None;
+        let reached = self
+            .filesystem
+            .lease_node(authority.handle, &mut |stat: &FileStat| {
+                let verdict = rule.and_then(|()| {
+                    if stat.kind != FileKind::Regular {
+                        Err(Errno::NotSupported)
+                    } else if stat.uid != authority.uid {
+                        Err(Errno::PermissionDenied)
+                    } else {
+                        Ok(())
+                    }
+                });
+                set = Some(crate::lease::set(counted, level, limit, verdict));
+            });
+        match (set, reached) {
+            (Some(set), _) => set,
+            // A volume the kernel cannot hold a lease on still lets one held
+            // there be lowered.
+            (None, Err(refusal)) => crate::lease::set(counted, level, limit, Err(refusal)),
+            (None, Ok(())) => Err(Errno::NotSupported),
+        }
     }
 
     /// The blocking half of `futex_wait`: re-test the word the caller named and,
@@ -4530,22 +4716,25 @@ where
         })
     }
 
-    /// The precise spawn authority, once the attach block's mode is known and
-    /// still before any descriptor is resolved or any page table touched.
+    /// The precise spawn authority, once the attach block's mode and whether
+    /// the path names the caller's own program (`own`) are known, and still
+    /// before any descriptor is resolved or any page table touched.
     ///
     /// A canonical parser sandbox is admitted by the narrow
-    /// `CAP_SANDBOX_SPAWN` or by `CAP_PROC_SPAWN`; anything else needs
-    /// `CAP_PROC_SPAWN`, so a principal granted only the sandbox authority
-    /// cannot start a general process. A drawing sandbox is handed only a
-    /// region its spawner holds, live and not retired with a removed device;
-    /// admission delegates it again under the registry's lock, and this
-    /// answers the spawner before any child state exists.
+    /// `CAP_SANDBOX_SPAWN`, the caller's own program by `CAP_SPAWN_AS_USER`,
+    /// and either by `CAP_PROC_SPAWN`; anything else needs `CAP_PROC_SPAWN`,
+    /// so a principal granted only a narrow authority cannot start a general
+    /// process. A drawing sandbox is handed only a region its spawner holds,
+    /// live and not retired with a removed device; admission delegates it
+    /// again under the registry's lock, and this answers the spawner before
+    /// any child state exists.
     fn check_spawn_mode(
         &self,
         caller: &CallerContext<'_>,
         attach: &SpawnAttach,
+        own: bool,
     ) -> Result<(), Errno> {
-        if !SpawnMode::of_attach(attach.is_sandbox()).admits(caller.caps) {
+        if !SpawnMode::of_attach(attach.is_sandbox(), own).admits(caller.caps) {
             self.audit_spawn_denied("proc_spawn_required");
             return Err(Errno::PermissionDenied);
         }
@@ -5474,16 +5663,19 @@ where
         else {
             return Backing::Refused(Unbacked::Invalid);
         };
-        let authority = NodeAuthority::acting_on(&region.handle, uid, &caps);
+        let authority = NodeAuthority::acting_on(&region.file.handle, uid, &caps);
         if authority.admit().is_err() {
             return Backing::Refused(Unbacked::Invalid);
         }
         let Ok(mut page) = stage_buffer(PAGE_SIZE) else {
             return Backing::Refused(Unbacked::NoMemory);
         };
-        let read =
-            self.filesystem
-                .read_node(&region.handle, &authority.acting(), file_offset, &mut page);
+        let read = self.filesystem.read_node(
+            &region.file.handle,
+            &authority.acting(),
+            file_offset,
+            &mut page,
+        );
         let n = match read {
             // A short read is the page straddling end-of-file, zero-filled
             // past it by the producer; one wholly past it is never backed.
@@ -6009,14 +6201,19 @@ where
         // loading-child teardown also drives, so a fully-admitted task and
         // a child that failed to load release the same bookkeeping through
         // one definition.
-        reclaim_process_bookkeeping(
+        let departed = reclaim_process_bookkeeping(
             self.caps,
             self.aspaces,
             self.process_wait,
             self.peer_watch,
             process,
             ending,
-        )
+        );
+        // After its record is gone, so no offer for it can be held again.
+        if let Some(instance) = departed.instance {
+            self.volume_service.process_ended(instance);
+        }
+        departed
     }
 
     /// How one wait-set member stands, as a **non-consuming peek** re-checked
@@ -6190,6 +6387,26 @@ where
             WaitSourceKind::Foreground => u32::try_from(m.id).is_ok_and(|fd| {
                 self.with_terminal_ownership(caller, fd, |fg| fg.generation() != m.observed)
                     .unwrap_or(false)
+            }),
+            // A break of one of the caller's leases started, asked for less,
+            // or was forced since the member last reported: an edge, so a
+            // holder waiting on its own client for the answer does not spin.
+            WaitSourceKind::LeaseBreak => {
+                let generation = crate::lease::break_generation(caller.process());
+                m.id == 0 && generation != 0 && generation != m.observed
+            }
+            // Every other process's lease on the file is within the level,
+            // or past its break's bound.
+            WaitSourceKind::LeaseRoom => m.pin.as_ref().is_some_and(|pin| {
+                tairix_abi::LeaseRoom::from_id(m.id).is_ok_and(|room| {
+                    crate::lease::room(
+                        pin.volume(),
+                        pin.pinned(),
+                        caller.process(),
+                        room.within,
+                        now,
+                    )
+                })
             }),
             // Rows the hosted console owes, for the driver it is hosted for;
             // a driver that no longer hosts it sees nothing.
@@ -9419,6 +9636,13 @@ where
             self.audit_spawn_denied("no_spawn_capability");
             return Err(Errno::PermissionDenied);
         }
+        // The spawn subsystem must be fully wired before any state is
+        // touched: a build with no frame allocator threaded fails closed
+        // with `NotImplemented`, the spawn-equivalent of
+        // `stream_write`'s `NULL_CONSOLE`.
+        if self.frames.is_none() {
+            return Err(Errno::NotImplemented);
+        }
 
         // The dispatcher already checked that `path` is non-null
         // (`UserPtr`). Bound the staged path so a hostile
@@ -9432,7 +9656,12 @@ where
         // blocks *before* touching any further state (fail closed on a
         // malformed shape — a refused block wires nothing).
         let attach = self.stage_spawn_attach(caller, attach, attach_len)?;
-        self.check_spawn_mode(caller, &attach)?;
+        // Copied in through the validated `copy_from_user` boundary; a
+        // faulting pointer fails closed with `BadAddress`. Whether it is the
+        // reserved self token decides the authority the spawn needs.
+        let mut path_buf = self.copy_bytes_in(caller, path, path_len)?;
+        let own = path_buf == tairix_abi::SPAWN_SELF;
+        self.check_spawn_mode(caller, &attach, own)?;
         let foreground = if attach.hands_over_foreground() {
             Some(self.terminal_to_hand_over(caller)?)
         } else {
@@ -9460,21 +9689,6 @@ where
         // fail-closed resolution, run *now*, before any child state exists.
         let (child_streams, wired) = self.apply_attach_wires(caller, &attach)?;
 
-        // The spawn subsystem must be fully wired before any state is
-        // touched: a build with no frame allocator threaded fails closed
-        // with `NotImplemented`, the spawn-equivalent of
-        // `stream_write`'s `NULL_CONSOLE`.
-        if self.frames.is_none() {
-            return Err(Errno::NotImplemented);
-        }
-
-        // Copy the path in from the caller's address space through the
-        // validated `copy_from_user` boundary before
-        // touching the registry. A faulting pointer — or a caller with no
-        // registered address space — fails closed with `BadAddress`, never
-        // leaking which case occurred.
-        let mut path_buf = self.copy_bytes_in(caller, path, path_len)?;
-
         // The reserved self token (`@self`): a re-entered worker — a
         // parser-sandbox child or a load generator's worker mode — is by
         // definition the caller's own program, and `argv[0]` is data a
@@ -9486,7 +9700,7 @@ where
         // kernel thread) fails closed. The substituted path then runs the
         // ordinary resolution and load gate below — the token never
         // bypasses a check.
-        if path_buf == tairix_abi::SPAWN_SELF {
+        if own {
             let own = caller.caps.spawn_path();
             if own.is_empty() {
                 return Err(Errno::NotFound);
@@ -10743,6 +10957,27 @@ where
         }
         let authority = NodeAuthority::of(&handle, caller).ok_or(Errno::PermissionDenied)?;
         authority.admit()?;
+        // The mapping reads the file past the descriptor's close, so a lease
+        // taken later must see it as the reader it is. Like a read through
+        // the descriptor, it breaks nothing: the open did.
+        let counted = match handle.counted() {
+            Some(described) => crate::lease::counted_on(
+                described.volume(),
+                described.pinned(),
+                crate::filelock::mint_owner(),
+                caller.process(),
+                LeaseAccess {
+                    read: true,
+                    write: false,
+                },
+            )?,
+            None => None,
+        };
+        let file = alloc::sync::Arc::try_new(MappedFile {
+            handle: authority.handle.clone(),
+            counted,
+        })
+        .map_err(|_| Errno::OutOfMemory)?;
         // Charge the caller's growth bounds *before* reserving — the same
         // charge `mem_map` takes over the same shared accounting, so the
         // `ulimit -v`-style ceiling and the pinned-memory budget cover file
@@ -10766,10 +11001,7 @@ where
         // descriptor's own handle, so the node outlives a later `fs_close` of
         // `fd` and an unlink, and a fault reads as the descriptor would. Charge
         // the page-rounded extent, the figure `file_unmap` later credits.
-        let region = FileRegion {
-            handle: authority.handle.clone(),
-            offset,
-        };
+        let region = FileRegion { file, offset };
         let recorded = {
             let mut aspaces = self.aspaces.write();
             let recorded =
@@ -11079,6 +11311,9 @@ where
         // A network volume's identity is derived from its server's, so only a
         // server the kernel admitted from a signed bundle may offer one.
         let app = caller.caps.app_identity().ok_or(Errno::PermissionDenied)?;
+        if !offered_for_live_principal(&self.caps.read(), &offer) {
+            return Err(Errno::NotFound);
+        }
         let window_len = u32::try_from(offer.lanes.window_len()).map_err(|_| Errno::OutOfRange)?;
         let id = crate::fs::served::mint_offer().ok_or(Errno::NoSpace)?;
         let made = self.make_serve_channel(caller, offer.lanes.window_len())?;
@@ -11102,7 +11337,18 @@ where
             process: caller.process().0,
             app,
         };
-        if let Err(err) = self.volume_service.offer(&server, &offer, id, made.channel) {
+        // Held under the table's read lock, which a process's teardown takes
+        // as a writer before its offers are retired, so none is ever held for
+        // a process that ended since it was checked above.
+        let held = {
+            let caps = self.caps.read();
+            if offered_for_live_principal(&caps, &offer) {
+                self.volume_service.offer(&server, &offer, id, made.channel)
+            } else {
+                Err(Errno::NotFound)
+            }
+        };
+        if let Err(err) = held {
             self.unmake_serve_channel(caller, endpoint, base);
             return Err(err);
         }
@@ -11718,6 +11964,58 @@ where
         Ok(written)
     }
 
+    fn ntlm_capture(
+        &self,
+        caller: &CallerContext<'_>,
+        uid: u32,
+        digest: u64,
+        hash: u64,
+    ) -> SyscallResult {
+        // The dispatcher already checked `CAP_USERS_READ`, which only
+        // `login`'s ceiling carries, and that both pointers are non-null.
+        let mut held_digest = [0u8; tairix_abi::ntlm::PASSWORD_DIGEST_LEN];
+        self.copy_in_user(caller, digest, &mut held_digest)?;
+        let mut held_hash = Wiped::<{ tairix_abi::ntlm::NT_HASH_LEN }>::new();
+        self.copy_in_user(caller, hash, &mut *held_hash)?;
+        let kept = self.users_admin.ntlm_capture(
+            uid,
+            &held_digest,
+            tairix_crypto::ntlm::NtHash::from_bytes(*held_hash),
+        )?;
+        Ok(u64::from(kept))
+    }
+
+    fn ntlm_verify(
+        &self,
+        caller: &CallerContext<'_>,
+        request: u64,
+        request_len: usize,
+        out: u64,
+        out_len: usize,
+    ) -> SyscallResult {
+        // The dispatcher already checked `CAP_SMB_SERVE` and that both
+        // pointers are non-null. Bound the request before copying a byte.
+        if request_len > tairix_abi::ntlm::NTLM_VERIFY_REQUEST_MAX {
+            return Err(Errno::LengthOutOfRange);
+        }
+        let mut request_buf = stage_buffer(request_len)?;
+        self.copy_in_user(caller, request, &mut request_buf)?;
+        let request = tairix_abi::ntlm::NtlmVerifyRequest::decode(&request_buf)?;
+        let now_ns = self
+            .arch
+            .monotonic_ns(SchedulerArch::current_cpu(self.arch));
+        let mut verified = self.users_admin.ntlm_verify(&request, now_ns)?;
+        let mut answer = Wiped::<{ tairix_abi::ntlm::NTLM_VERIFIED_MAX }>::new();
+        let encoded = verified.encode(&mut *answer);
+        wipe(&mut verified.session_base_key);
+        let len = encoded?;
+        if len > out_len {
+            return Err(Errno::BufferTooSmall);
+        }
+        self.copy_out_user(caller, out, &answer[..len])
+            .map(|()| len as u64)
+    }
+
     fn hw_tree_read(&self, caller: &CallerContext<'_>, buf: u64, len: usize) -> SyscallResult {
         // The dispatcher already checked `CAP_SYSINFO_HW` and that `buf` is
         // a non-null `UserPtr`. Take one wire-encoded snapshot — header +
@@ -11817,7 +12115,6 @@ where
             IntrospectDomain::MemoryPressure => self.introspect.memory_pressure()?,
             IntrospectDomain::MemoryPressureBand => self.introspect.memory_pressure_band()?,
             IntrospectDomain::MemoryTotalBytes => self.introspect.memory_total_bytes()?,
-            IntrospectDomain::SystemConfig => self.introspect.system_config()?,
             IntrospectDomain::CacheLedgers => self
                 .introspect
                 .cache_ledgers(arg, records_that_fit(out_cap, CacheLedgerRecord::WIRE_LEN)?)?,
@@ -12163,6 +12460,10 @@ where
             ),
             NoticeTopic::Configuration => !crate::notice::binds(
                 tairix_abi::settings_ipc::SETTINGS_ENDPOINT,
+                caller.process().0,
+            ),
+            NoticeTopic::Services => !crate::notice::binds(
+                tairix_abi::service_control::SERVICE_CONTROL_ENDPOINT,
                 caller.process().0,
             ),
             NoticeTopic::Mounts | NoticeTopic::MemoryPressure | NoticeTopic::DisplayLease => false,
@@ -12563,6 +12864,14 @@ where
             }
         }
 
+        let driver_service = attested_driver_service(endpoint_id, caller.caps.spawn_path(), || {
+            self.aspaces
+                .read()
+                .loaded_driver(caller.process())
+                .is_some()
+        })
+        .inspect_err(|_| CallEndpoint::record_create_denied(EndpointId(endpoint_id), self.audit))?;
+
         // Build the endpoint owned by the calling task. `CallEndpoint::create`
         // runs the bind-time authority checks against the caller's effective
         // set *before* the endpoint exists: the
@@ -12588,6 +12897,17 @@ where
                 recv_set,
                 limits,
                 queue_limit,
+                self.audit,
+            )?
+        } else if let Some(service) = driver_service {
+            CallEndpoint::create_driver_attested(
+                EndpointId(endpoint_id),
+                caller.caps,
+                send_set,
+                recv_set,
+                limits,
+                queue_limit,
+                service,
                 self.audit,
             )?
         } else {
@@ -14145,6 +14465,31 @@ where
                         }
                         self.drives_console_host(caller)?;
                     }
+                    // The caller's own leases, as one member: `fs_lease_breaks`
+                    // names the descriptors.
+                    WaitSourceKind::LeaseBreak => {
+                        if id != 0 {
+                            return Err(Errno::NotFound);
+                        }
+                    }
+                    // Room on a regular file a descriptor of the caller's own
+                    // names, whatever authority it acts with: the member only
+                    // asks about leases on a file the caller already holds.
+                    // The pin keeps the node the member asks about.
+                    WaitSourceKind::LeaseRoom => {
+                        let room =
+                            tairix_abi::LeaseRoom::from_id(id).map_err(|_| Errno::NotFound)?;
+                        let handle = self
+                            .aspaces
+                            .read()
+                            .open_file_entry(caller.process(), room.fd)
+                            .ok_or(Errno::NotFound)?;
+                        let node = handle
+                            .node()
+                            .filter(|node| node.node.kind() == NodeKind::RegularFile)
+                            .ok_or(Errno::NotFound)?;
+                        member_pin = Some(node.node.clone());
+                    }
                     // The one tree, observed on the authority reading it
                     // demands; a build with no store wired has no tree to
                     // watch.
@@ -14276,10 +14621,42 @@ where
             crate::fs::CreateMode::NONE
         };
         let promise = crate::aspace::FdPromise::new(self.aspaces, caller.process())?;
-        let opened = self
-            .filesystem
-            .open(acting.uid, acting.caps, named.at(), flags, create)?;
-        let recorded = promise.keep(opened, flags, acting.authority());
+        // Truncation is made once the open is counted and the leases it
+        // breaks are lowered, so no holder caches bytes it took away.
+        let opened = self.filesystem.open(
+            acting.uid,
+            acting.caps,
+            named.at(),
+            flags.difference(OpenFlags::TRUNCATE),
+            create,
+        )?;
+        let authority = acting.authority();
+        let mut counted = None;
+        if let crate::fs::Opened::Node {
+            node,
+            projection,
+            kind,
+            opened_as,
+            at_floor,
+        } = &opened
+        {
+            if *kind == NodeKind::RegularFile {
+                counted = self.counted_open(caller, node, flags)?;
+            }
+            if flags.contains(OpenFlags::TRUNCATE) {
+                let handle = NodeHandle {
+                    node: node.clone(),
+                    projection: alloc::sync::Arc::clone(projection),
+                    authority: authority.clone(),
+                    opened_as: alloc::sync::Arc::clone(opened_as),
+                    at_floor: *at_floor,
+                };
+                let truncating = NodeAuthority::acting_on(&handle, acting.uid, acting.caps);
+                self.filesystem
+                    .truncate_node(&handle, &truncating.acting(), 0)?;
+            }
+        }
+        let recorded = promise.keep(opened, flags, authority, counted);
         Ok(u64::from(recorded?))
     }
 
@@ -14323,7 +14700,7 @@ where
         let Some(held) = Held::from_mode(mode) else {
             return self.release_file_lock(caller, owner, file, range);
         };
-        let limit = self.soft_limit(caller, LimitKind::FileLocks);
+        let limit = self.file_lock_limit(caller, crate::lease::usage(caller.process()));
         let pid = caller.process();
         let task = caller.task_id.0;
         let nonblock = flags.is_nonblock();
@@ -14441,6 +14818,109 @@ where
             return Ok(0);
         };
         let bytes = conflict.to_abi().to_le_bytes();
+        self.copy_out_user(caller, out, &bytes)
+            .map(|()| bytes.len() as u64)
+    }
+
+    fn fs_lease(&self, caller: &CallerContext<'_>, fd: u32, level: LeaseLevel) -> SyscallResult {
+        let handle = self
+            .aspaces
+            .read()
+            .open_file_entry(caller.process(), fd)
+            .ok_or(Errno::NotFound)?;
+        let counted = handle.counted().ok_or(Errno::NotSupported)?;
+        let limit = self.file_lock_limit(caller, crate::filelock::usage(caller.process()));
+        // A release or acknowledgement needs no authority: what is lowered
+        // delays no one.
+        let set = if level.is_none() {
+            crate::lease::set(counted, level, limit, Ok(()))?
+        } else {
+            self.raise_lease(caller, &handle, counted, level, limit)?
+        };
+        match set {
+            LeaseSet::Raised => {
+                crate::audit::emit(
+                    self.audit,
+                    Level::Info,
+                    AuditEvent::LeaseTaken,
+                    &[
+                        Field {
+                            key: "pid",
+                            value: tairix_log::FieldValue::UnsignedInt(caller.process().0),
+                        },
+                        Field {
+                            key: "level",
+                            value: tairix_log::FieldValue::UnsignedInt(u64::from(level.bits())),
+                        },
+                        Field {
+                            key: "volume",
+                            value: tairix_log::FieldValue::UnsignedInt(counted.volume().instance()),
+                        },
+                        Field {
+                            key: "node",
+                            value: tairix_log::FieldValue::UnsignedInt(counted.pinned().raw()),
+                        },
+                    ],
+                );
+            }
+            LeaseSet::Lowered => {}
+            LeaseSet::BreakEnded(key) => crate::waitq::lease_break_wake(key),
+        }
+        Ok(0)
+    }
+
+    fn fs_lease_breaks(
+        &self,
+        caller: &CallerContext<'_>,
+        out: u64,
+        out_cap: usize,
+    ) -> SyscallResult {
+        const LEN: usize = tairix_abi::LeaseBreakRecord::WIRE_LEN;
+        let room = out_cap / LEN;
+        if room == 0 {
+            return Err(Errno::BufferTooSmall);
+        }
+        let process = caller.process();
+        let pending = usize::try_from(crate::lease::breaks_pending(process)).unwrap_or(usize::MAX);
+        let wanted = room.min(pending);
+        if wanted == 0 {
+            return Ok(0);
+        }
+        let mut records = Vec::new();
+        records
+            .try_reserve_exact(wanted * LEN)
+            .map_err(|_| Errno::OutOfMemory)?;
+        self.aspaces
+            .read()
+            .for_each_counted(process, |fd, counted| {
+                let status = crate::lease::status(counted);
+                if status.breaking_to.is_none() || records.len() == wanted * LEN {
+                    return;
+                }
+                records
+                    .extend_from_slice(&tairix_abi::LeaseBreakRecord { fd, status }.to_le_bytes());
+            });
+        self.copy_out_user(caller, out, &records)
+            .map(|()| (records.len() / LEN) as u64)
+    }
+
+    fn fs_lease_query(
+        &self,
+        caller: &CallerContext<'_>,
+        fd: u32,
+        out: u64,
+        out_cap: usize,
+    ) -> SyscallResult {
+        if out_cap < LeaseStatus::WIRE_LEN {
+            return Err(Errno::BufferTooSmall);
+        }
+        let handle = self
+            .aspaces
+            .read()
+            .open_file_entry(caller.process(), fd)
+            .ok_or(Errno::NotFound)?;
+        let counted = handle.counted().ok_or(Errno::NotSupported)?;
+        let bytes = crate::lease::status(counted).to_le_bytes();
         self.copy_out_user(caller, out, &bytes)
             .map(|()| bytes.len() as u64)
     }
@@ -14593,13 +15073,7 @@ where
         // so it costs no lock and cannot be forged; it is what makes the
         // redemption land on the process the grantor chose rather than on
         // whoever drew its number next.
-        let fd = self.aspaces.write().redeem_fd_delegation(
-            caller.process(),
-            caller.caps.proc_id(),
-            handle,
-            None,
-        )?;
-        Ok(u64::from(fd))
+        self.redeem(caller, handle, None)
     }
 
     fn fd_dup(&self, caller: &CallerContext<'_>, fd: u32) -> SyscallResult {
@@ -14623,13 +15097,7 @@ where
         }
         let mut bytes = [0u8; PROC_ID_LEN];
         self.copy_in_user(caller, grantor, &mut bytes)?;
-        let fd = self.aspaces.write().redeem_fd_delegation(
-            caller.process(),
-            caller.caps.proc_id(),
-            handle,
-            Some(ProcId::from_raw(bytes)),
-        )?;
-        Ok(u64::from(fd))
+        self.redeem(caller, handle, Some(ProcId::from_raw(bytes)))
     }
 
     fn fd_grant_location(
@@ -14778,23 +15246,9 @@ where
             .read()
             .open_file_entry(caller.process(), fd)
             .ok_or(Errno::NotFound)?;
-        // A directory capability lists as the identity frozen into it; any
-        // other listing is the caller's own and needs its filesystem
-        // capability. A resource, a pipe and a delegated file have nothing to
-        // list, so each fails closed as an invalid operation for its kind.
-        let capability = handle
-            .node()
-            .filter(|node| node.subtree().is_some())
-            .map(|node| {
-                NodeAuthority::acting_on(node, caller.caps.owner().0, caller.caps.effective())
-            });
-        match &capability {
-            Some(capability) => capability.admit()?,
-            None if !caller.caps.effective().contains(CapabilityId::FS_ACCESS) => {
-                return Err(Errno::PermissionDenied);
-            }
-            None => {}
-        }
+        // A resource, a pipe and a delegated file have nothing to list, so
+        // each fails closed as an invalid operation for its kind.
+        let capability = listing_authority(&handle, caller)?;
         let listed = match &handle.backing {
             OpenBacking::Catalog(projection) => Listed::Catalog(projection),
             _ => Listed::Node(match &capability {
@@ -14886,21 +15340,24 @@ where
         if matches!(handle.backing, OpenBacking::Catalog(_)) {
             return Err(Errno::NotImplemented);
         }
-        // Only a directory the caller opened itself: a resource or stream has
-        // no listing, and `fd_grant` never delegates a directory.
-        let node = handle.own_node().ok_or(Errno::OutOfRange)?;
+        // A watch observes what `fs_readdir` on the descriptor lists, as the
+        // same identity: a resource or stream has no listing, and a delegated
+        // file is no directory.
+        let capability = listing_authority(&handle, caller)?;
+        let node = match &capability {
+            Some(capability) => capability.handle,
+            None => handle.own_node().ok_or(Errno::OutOfRange)?,
+        };
         if handle.armed_watch().is_some() {
             return Err(Errno::AlreadyExists);
         }
         // Read before the directory is looked up, so a mount moving while it
         // is readies the watch at once rather than hiding in its baseline.
         let mounts = self.filesystem.mount_epoch();
-        // The listing's own authorisation, and the volume the directory is
-        // on: a watch observes no more than `fs_readdir` on the descriptor
-        // shows.
-        let found = self
-            .filesystem
-            .lookup_entries_node(node, &own_acting(caller), &[])?;
+        let acting = capability
+            .as_ref()
+            .map_or_else(|| own_acting(caller), NodeAuthority::acting);
+        let found = self.filesystem.lookup_entries_node(node, &acting, &[])?;
         if found.dir.is_none() {
             return Err(Errno::NotImplemented);
         }
@@ -14941,7 +15398,11 @@ where
             .read()
             .open_file_entry(caller.process(), fd)
             .ok_or(Errno::NotFound)?;
-        let node = handle.own_node().ok_or(Errno::OutOfRange)?;
+        let capability = listing_authority(&handle, caller)?;
+        let node = match &capability {
+            Some(capability) => capability.handle,
+            None => handle.own_node().ok_or(Errno::OutOfRange)?,
+        };
         let watch = handle.armed_watch().ok_or(Errno::NotFound)?;
         let table = watch.table();
         // Read before the directory is looked up, so a move after it is the
@@ -14955,14 +15416,15 @@ where
             }
             _ => Vec::new(),
         };
-        // Every drain re-checks only the watched directory, as the caller and
-        // exactly as `fs_readdir` would: what it reports is what a listing
-        // would show now, and a directory removed, no longer the caller's to
-        // list, or no longer reached ends the watch. A rename of it or of any
-        // directory above it changes none of that.
-        let looked = self
-            .filesystem
-            .lookup_entries_node(node, &own_acting(caller), &names);
+        // Every drain re-checks only the watched directory, exactly as
+        // `fs_readdir` would: what it reports is what a listing would show
+        // now, and a directory removed, no longer listable, or no longer
+        // reached ends the watch. A rename of it or of any directory above it
+        // changes none of that.
+        let acting = capability
+            .as_ref()
+            .map_or_else(|| own_acting(caller), NodeAuthority::acting);
+        let looked = self.filesystem.lookup_entries_node(node, &acting, &names);
         let found = match looked {
             Ok(found) if !table.retired() => Ok(found),
             Ok(_)
@@ -15014,7 +15476,17 @@ where
                 }
             }
         };
-        let out = dir_watch_batch(status, more, &names, &records)?;
+        let arrivals = match &drain {
+            Some(crate::fswatch::Drain::Names { names, .. }) => Some(names.arrivals()),
+            _ => None,
+        };
+        let out = dir_watch_batch(
+            status,
+            more,
+            &names,
+            arrivals.into_iter().flatten(),
+            &records,
+        )?;
         self.copy_out_user(caller, buf, &out)?;
         // Only what reached the caller is consumed: a refused copy leaves the
         // changes recorded for the next drain.
@@ -15097,6 +15569,30 @@ where
         let stats = self.filesystem.volume_stats_node(authority.handle)?;
         self.copy_out_user(caller, out, &stats.to_le_bytes())
             .map(|()| VolumeStats::WIRE_LEN as u64)
+    }
+
+    fn system_config_read(
+        &self,
+        caller: &CallerContext<'_>,
+        which: u32,
+        out: u64,
+        out_len: usize,
+    ) -> SyscallResult {
+        let which = u8::try_from(which)
+            .ok()
+            .and_then(SystemConfigFile::from_u8)
+            .ok_or(Errno::OutOfRange)?;
+        // The network document is the settings service's alone to read; it is
+        // refused here by name rather than left to its directory's mode.
+        if which == SystemConfigFile::Network {
+            return Err(Errno::PermissionDenied);
+        }
+        let document = self.introspect.system_config(which)?;
+        if document.len() > out_len {
+            return Err(Errno::BufferTooSmall);
+        }
+        self.copy_out_user(caller, out, &document)
+            .map(|()| document.len() as u64)
     }
 
     fn fs_truncate(&self, caller: &CallerContext<'_>, fd: u32, size: u64) -> SyscallResult {
@@ -15276,9 +15772,15 @@ where
         } else {
             "unlink"
         };
-        let outcome =
-            self.filesystem
-                .unlink(uid, acting.caps, named.at(), flags, expected.as_ref());
+        let outcome = crate::lease::changing_names(
+            caller.process(),
+            self.audit,
+            flags.is_nonblock(),
+            |gate| {
+                self.filesystem
+                    .unlink(uid, acting.caps, named.at(), flags, expected.as_ref(), gate)
+            },
+        );
         emit_fs_mutation(
             self.audit,
             op,
@@ -15308,13 +15810,21 @@ where
         acting.may_change()?;
         let expected = self.copy_expect_in(caller, flags.expects(), true, expect)?;
         let uid = acting.uid;
-        let outcome = self.filesystem.rename(
-            uid,
-            acting.caps,
-            src.at(),
-            dst.at(),
-            flags,
-            expected.as_ref(),
+        let outcome = crate::lease::changing_names(
+            caller.process(),
+            self.audit,
+            flags.is_nonblock(),
+            |gate| {
+                self.filesystem.rename(
+                    uid,
+                    acting.caps,
+                    src.at(),
+                    dst.at(),
+                    flags,
+                    expected.as_ref(),
+                    gate,
+                )
+            },
         );
         let to = dst.audit_place();
         emit_fs_mutation(
@@ -16089,6 +16599,16 @@ fn reclaim_process_bookkeeping(
         },
         None => Departed::default(),
     }
+}
+
+/// Whether the process `offer` is for is live and the principal's it names.
+fn offered_for_live_principal(
+    caps: &CapTable,
+    offer: &tairix_abi::netattach::NetworkOffer<'_>,
+) -> bool {
+    caps.process_of_instance(offer.for_process)
+        .and_then(|process| caps.caps_of_process(process))
+        .is_some_and(|record| record.owner().0 == offer.for_uid)
 }
 
 /// What a process's departure leaves its death path to finish.
@@ -17423,6 +17943,34 @@ fn audit_stranded(audit: &(dyn Sink + Sync), node: u32, unit: Option<u32>) {
             },
         ],
     );
+}
+
+/// The class of drivers whose rendezvous `endpoint` is, when it is one, once
+/// the caller is proven a driver the kernel loaded — `loaded` says so — from
+/// that class of the store, by `spawn_path`, the path the signed load gate
+/// verified on the read-only `/System` volume.
+///
+/// # Errors
+///
+/// [`Errno::PermissionDenied`] for a class's rendezvous the caller does not
+/// serve.
+fn attested_driver_service(
+    endpoint: u64,
+    spawn_path: &[u8],
+    loaded: impl FnOnce() -> bool,
+) -> Result<Option<tairix_abi::ipc::DriverService>, Errno> {
+    let Some(tairix_abi::ipc::EndpointOwner::Driver(service)) =
+        tairix_abi::ipc::reserved_owner(endpoint)
+    else {
+        return Ok(None);
+    };
+    let serves =
+        loaded() && tairix_abi::ipc::DriverService::of_store_path(spawn_path) == Some(service);
+    if serves {
+        Ok(Some(service))
+    } else {
+        Err(Errno::PermissionDenied)
+    }
 }
 
 /// Record that the driver loaded for `node`, whose DMA takes `dma`, was
@@ -24665,6 +25213,14 @@ mod tests {
             self.inner.stat_node(node, who)
         }
 
+        fn lease_node(
+            &self,
+            node: &crate::fs::NodeHandle,
+            raise: &mut dyn FnMut(&FileStat),
+        ) -> Result<(), Errno> {
+            self.inner.lease_node(node, raise)
+        }
+
         fn seek_region_node(
             &self,
             node: &crate::fs::NodeHandle,
@@ -24773,8 +25329,9 @@ mod tests {
             at: At<'_>,
             flags: UnlinkFlags,
             expect: Option<&NodeExpect>,
+            gate: crate::fs::NameGate<'_>,
         ) -> Result<(), Errno> {
-            self.inner.unlink(uid, caps, at, flags, expect)
+            self.inner.unlink(uid, caps, at, flags, expect, gate)
         }
 
         fn rename(
@@ -24785,8 +25342,9 @@ mod tests {
             dst: At<'_>,
             flags: RenameFlags,
             expect: Option<&NodeExpect>,
+            gate: crate::fs::NameGate<'_>,
         ) -> Result<(), Errno> {
-            self.inner.rename(uid, caps, src, dst, flags, expect)
+            self.inner.rename(uid, caps, src, dst, flags, expect, gate)
         }
 
         fn set_mode(
@@ -29947,6 +30505,83 @@ mod tests {
             before,
             "no child was admitted on the denied path"
         );
+        assert!(sink
+            .event_ids()
+            .contains(&AuditEvent::ProcessSpawnDenied.id().0));
+    }
+
+    /// `CAP_SPAWN_AS_USER` alone starts the caller's own program — a service
+    /// running its own code in another role — and nothing else: the same
+    /// program named by its path is a general spawn, refused before any
+    /// child exists.
+    #[test]
+    fn a_spawn_as_user_holder_may_start_only_its_own_program() {
+        install_trace_filter();
+        let sink = make_sink();
+        let arch = Arc::new(TestArch::with_cpus(1));
+        let sched = make_sched(arch.clone());
+        let table = RwLock::new(CapTable::new());
+        let ipc = RwLock::new(PortRegistry::new());
+        let (space, physmap) = send_aspace_with_attach(tairix_abi::SPAWN_SELF, &[]);
+        let aspaces = RwLock::new(AddressSpaceRegistry::new());
+        let rng = unseeded_rng();
+        aspaces
+            .write()
+            .register(ProcessId(2), space, physmap)
+            .expect("caller registration");
+        let irq = IrqTable::new(31);
+        let ctl = UnsupportedController;
+        let frames = spawn_test_frames();
+        let caps = make_caps_record(2, &[CapabilityId::SPAWN_AS_USER], sink)
+            .with_spawn_path(SPAWN_PATH.to_vec())
+            .with_proc_id(ProcId::from_raw([0x22; PROC_ID_LEN]));
+        table.write().insert(caps.clone()).expect("inserted");
+        let ctx = CallerContext {
+            task_id: SecTaskId(2),
+            caps: &caps,
+        };
+        let programs: &'static ProgramRegistry =
+            crate::forever(Box::new(ProgramRegistry::new(crate::forever(Box::new([
+                EmbeddedProgram {
+                    path: SPAWN_PATH,
+                    rxe: SPAWN_RXE,
+                    caps: &[],
+                    args: &[],
+                },
+            ])))));
+        let h = spawn_handler(
+            &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng, &frames, programs,
+        );
+
+        let pid = h
+            .spawn(&ctx, 0x1000, tairix_abi::SPAWN_SELF.len(), 0, 0, 0, 0)
+            .expect("its own program starts");
+        let guard = table.read();
+        let record = guard.caps_for(SecTaskId(pid)).expect("child record");
+        assert!(!record.is_sandboxed());
+        assert_eq!(record.spawn_path(), SPAWN_PATH);
+        drop(guard);
+
+        let (space, physmap) = send_aspace(MapFlags::READ | MapFlags::USER, SPAWN_PATH);
+        aspaces
+            .write()
+            .register(ProcessId(3), space, physmap)
+            .expect("caller registration");
+        let named = make_caps_record(3, &[CapabilityId::SPAWN_AS_USER], sink)
+            .with_spawn_path(SPAWN_PATH.to_vec())
+            .with_proc_id(ProcId::from_raw([0x33; PROC_ID_LEN]));
+        table.write().insert(named.clone()).expect("inserted");
+        let named_ctx = CallerContext {
+            task_id: SecTaskId(3),
+            caps: &named,
+        };
+        let before = sched.live_task_count();
+        assert_eq!(
+            h.spawn(&named_ctx, 0x1000, SPAWN_PATH.len(), 0, 0, 0, 0),
+            Err(Errno::PermissionDenied),
+            "named by its path it is a general spawn"
+        );
+        assert_eq!(sched.live_task_count(), before);
         assert!(sink
             .event_ids()
             .contains(&AuditEvent::ProcessSpawnDenied.id().0));
@@ -35288,6 +35923,702 @@ mod tests {
         assert_eq!(h.fs_close(&ctx, holder), Ok(0));
     }
 
+    // --- leases on open files (plans/LEASES.md) ------------------------------
+
+    /// Open `path` for `ctx` with `flags`.
+    fn lease_open(
+        h: &KernelSyscallHandlers<'_, TestArch>,
+        ctx: &CallerContext<'_>,
+        path: &str,
+        flags: OpenFlags,
+    ) -> Result<u32, Errno> {
+        h.copy_out_user(ctx, 0x1000, path.as_bytes())
+            .expect("staged");
+        h.fs_open(ctx, FD_CWD, 0x1000, path.len(), flags, 0)
+            .map(|fd| u32::try_from(fd).expect("a descriptor"))
+    }
+
+    /// Where the lease of `ctx`'s descriptor `fd` stands, as
+    /// `fs_lease_query` answers.
+    fn lease_status(
+        h: &KernelSyscallHandlers<'_, TestArch>,
+        ctx: &CallerContext<'_>,
+        fd: u32,
+    ) -> LeaseStatus {
+        let out = 0x1100;
+        assert_eq!(
+            h.fs_lease_query(ctx, fd, out, LeaseStatus::WIRE_LEN),
+            Ok(LeaseStatus::WIRE_LEN as u64)
+        );
+        let raw = h
+            .with_caller_aspace(ctx, |space, physmap| {
+                let mut buf = [0u8; LeaseStatus::WIRE_LEN];
+                copy_in(space, physmap, VirtAddr::new(out), &mut buf).expect("readable");
+                buf
+            })
+            .expect("caller has a registered space");
+        LeaseStatus::from_le_bytes(&raw).expect("a well-formed status")
+    }
+
+    /// The lease breaks `ctx` is owed, as `fs_lease_breaks` lists them into
+    /// `cap` bytes.
+    fn lease_breaks(
+        h: &KernelSyscallHandlers<'_, TestArch>,
+        ctx: &CallerContext<'_>,
+        cap: usize,
+    ) -> Vec<tairix_abi::LeaseBreakRecord> {
+        let out = 0x1400;
+        let n = h.fs_lease_breaks(ctx, out, cap).expect("listed");
+        let raw = h
+            .with_caller_aspace(ctx, |space, physmap| {
+                let mut buf = std::vec![0u8; cap];
+                copy_in(space, physmap, VirtAddr::new(out), &mut buf).expect("readable");
+                buf
+            })
+            .expect("caller has a registered space");
+        raw.as_chunks::<{ tairix_abi::LeaseBreakRecord::WIRE_LEN }>()
+            .0
+            .iter()
+            .take(usize::try_from(n).expect("a count"))
+            .map(|bytes| tairix_abi::LeaseBreakRecord::from_le_bytes(bytes).expect("a record"))
+            .collect()
+    }
+
+    /// Another process of this test beside the fixture's owner, as `uid`.
+    fn lease_peer(
+        fx: &WatchFixture,
+        uid: u32,
+        sink: &'static (dyn Sink + Sync),
+    ) -> (u64, TaskCapabilities) {
+        let task = crate::test_boot::claim_peer_task();
+        let (space, physmap) = send_aspace(MapFlags::READ | MapFlags::WRITE | MapFlags::USER, b"/");
+        fx.aspaces
+            .write()
+            .register(ProcessId(task), space, physmap)
+            .expect("registration succeeds");
+        (
+            task,
+            make_owned_caps_record(task, uid, &[CapabilityId::FS_ACCESS], sink),
+        )
+    }
+
+    fn lease_rwh() -> LeaseLevel {
+        LeaseLevel::from_bits(7).expect("a level")
+    }
+
+    #[test]
+    fn a_lease_holds_another_processs_open_off_until_its_holder_lowers_it() {
+        let _ = crate::test_boot::claim_scheduler();
+        install_trace_filter();
+        let sink = make_sink();
+        let arch = Arc::new(TestArch::with_cpus(1));
+        let sched = make_sched(arch.clone());
+        let fx = WatchFixture::new([0xE1; 16], sink);
+        let h = fx.handlers(&sched, &arch, sink);
+        let path = "/Storage/vol/leased";
+        fx.create(path);
+        let ctx = fx.context();
+        let (other_task, other_caps) = lease_peer(&fx, crate::fs::test_volume::TEST_UID, sink);
+        let other = CallerContext {
+            task_id: SecTaskId(other_task),
+            caps: &other_caps,
+        };
+        let rw = OpenFlags::READ.union(OpenFlags::WRITE);
+        let at_once = |flags: OpenFlags| flags.union(OpenFlags::NONBLOCK);
+
+        let held = lease_open(&h, &ctx, path, rw).expect("the owner opens it");
+        assert_eq!(h.fs_lease(&ctx, held, lease_rwh()), Ok(0));
+        assert!(sink.event_ids().contains(&AuditEvent::LeaseTaken.id().0));
+        assert_eq!(
+            lease_status(&h, &ctx, held),
+            LeaseStatus {
+                held: lease_rwh(),
+                breaking_to: None,
+            }
+        );
+        assert_eq!(
+            lease_open(&h, &other, path, at_once(OpenFlags::READ)),
+            Err(Errno::WouldBlock),
+            "a reader waits for the write caching to go"
+        );
+        assert_eq!(
+            lease_status(&h, &ctx, held).breaking_to,
+            Some(LeaseLevel::READ_HANDLE)
+        );
+        assert_eq!(
+            h.fs_lease(&ctx, held, LeaseLevel::READ_HANDLE),
+            Ok(0),
+            "the acknowledgement"
+        );
+        let reader = lease_open(&h, &other, path, at_once(OpenFlags::READ)).expect("let in");
+        assert_eq!(
+            lease_open(&h, &other, path, at_once(rw)),
+            Err(Errno::WouldBlock),
+            "a writer needs every caching gone"
+        );
+        assert_eq!(
+            lease_open(&h, &ctx, path, at_once(rw)).map(|_| ()),
+            Ok(()),
+            "never the holder's own process"
+        );
+        assert_eq!(h.fs_close(&other, reader), Ok(0));
+        assert_eq!(h.fs_close(&ctx, held), Ok(0));
+        assert_eq!(
+            lease_open(&h, &other, path, at_once(rw)).map(|_| ()),
+            Ok(()),
+            "a close releases the lease"
+        );
+    }
+
+    #[test]
+    fn only_the_files_owner_takes_a_lease_and_only_on_a_regular_file() {
+        let _ = crate::test_boot::claim_scheduler();
+        install_trace_filter();
+        let sink = make_sink();
+        let arch = Arc::new(TestArch::with_cpus(1));
+        let sched = make_sched(arch.clone());
+        let fx = WatchFixture::new([0xE2; 16], sink);
+        let h = fx.handlers(&sched, &arch, sink);
+        let path = "/Storage/vol/owned";
+        fx.create(path);
+        fx.svc
+            .set_mode(
+                crate::fs::test_volume::TEST_UID,
+                &crate::fs::test_volume::caps(),
+                at(path),
+                0o644,
+                crate::fs::FinalLink::Follow,
+            )
+            .expect("its owner lets everyone read it");
+        // The system user owns nothing here, so it reaches the file as "other".
+        let (stranger_task, stranger_caps) = lease_peer(&fx, 0, sink);
+        let stranger = CallerContext {
+            task_id: SecTaskId(stranger_task),
+            caps: &stranger_caps,
+        };
+        let read = lease_open(&h, &stranger, path, OpenFlags::READ).expect("the mode lets it read");
+        assert_eq!(
+            h.fs_lease(&stranger, read, LeaseLevel::READ),
+            Err(Errno::PermissionDenied)
+        );
+        assert_eq!(
+            h.fs_lease(&stranger, read, LeaseLevel::NONE),
+            Ok(0),
+            "releasing asks nothing"
+        );
+        assert_eq!(lease_status(&h, &stranger, read), LeaseStatus::default());
+
+        let ctx = fx.context();
+        let dir = open_watch_dir(&h, &ctx, "/Storage/vol");
+        assert_eq!(
+            h.fs_lease(&ctx, dir, LeaseLevel::READ),
+            Err(Errno::NotSupported)
+        );
+        let (pipe, _) = fx
+            .aspaces
+            .write()
+            .open_pipe(ProcessId(fx.owner))
+            .expect("pipe minted");
+        assert_eq!(
+            h.fs_lease(&ctx, pipe, LeaseLevel::READ),
+            Err(Errno::NotSupported)
+        );
+        assert_eq!(
+            h.fs_lease(&ctx, 999, LeaseLevel::READ),
+            Err(Errno::NotFound)
+        );
+        let owned = lease_open(&h, &ctx, path, OpenFlags::READ).expect("opened");
+        assert_eq!(
+            h.fs_lease_query(&ctx, owned, 0x1100, LeaseStatus::WIRE_LEN - 1),
+            Err(Errno::BufferTooSmall)
+        );
+        assert_eq!(
+            h.fs_lease(&ctx, owned, LeaseLevel::READ_WRITE),
+            Err(Errno::PermissionDenied),
+            "a reader caches no writes"
+        );
+        assert_eq!(h.fs_lease(&ctx, owned, LeaseLevel::READ), Ok(0));
+    }
+
+    #[test]
+    fn a_name_change_waits_out_the_handle_and_then_the_kernel_lowers_it() {
+        let _ = crate::test_boot::claim_scheduler();
+        install_trace_filter();
+        let sink = make_sink();
+        let arch = Arc::new(TestArch::with_cpus(1));
+        let sched = make_sched(arch.clone());
+        let fx = WatchFixture::new([0xE3; 16], sink);
+        let h = fx.handlers(&sched, &arch, sink);
+        let path = "/Storage/vol/named";
+        fx.create(path);
+        let ctx = fx.context();
+        let (other_task, other_caps) = lease_peer(&fx, crate::fs::test_volume::TEST_UID, sink);
+        let other = CallerContext {
+            task_id: SecTaskId(other_task),
+            caps: &other_caps,
+        };
+        let held =
+            lease_open(&h, &ctx, path, OpenFlags::READ.union(OpenFlags::WRITE)).expect("opened");
+        assert_eq!(h.fs_lease(&ctx, held, lease_rwh()), Ok(0));
+        // A reader starts the break; its time then runs out unanswered.
+        assert_eq!(
+            lease_open(&h, &other, path, OpenFlags::READ.union(OpenFlags::NONBLOCK)),
+            Err(Errno::WouldBlock)
+        );
+        crate::test_boot::advance_clock(tairix_abi::LEASE_BREAK_NS);
+        h.copy_out_user(&other, 0x1000, path.as_bytes())
+            .expect("staged");
+        assert_eq!(
+            h.fs_unlink(&other, FD_CWD, 0x1000, path.len(), UnlinkFlags::empty(), 0),
+            Ok(0),
+            "the kernel lowered what the holder let run out"
+        );
+        assert!(sink
+            .event_ids()
+            .contains(&AuditEvent::LeaseBreakForced.id().0));
+        assert_eq!(
+            lease_status(&h, &ctx, held),
+            LeaseStatus {
+                held: LeaseLevel::READ,
+                breaking_to: Some(LeaseLevel::READ),
+            },
+            "the handle and the write caching went; the acknowledgement is owed"
+        );
+        assert_eq!(
+            h.fs_lease(&ctx, held, lease_rwh()),
+            Err(Errno::Busy),
+            "nothing is raised first"
+        );
+        assert_eq!(h.fs_lease(&ctx, held, LeaseLevel::READ), Ok(0));
+        assert_eq!(lease_status(&h, &ctx, held).breaking_to, None);
+    }
+
+    #[test]
+    fn a_truncating_open_cuts_the_file_only_once_the_leases_it_breaks_are_down() {
+        let _ = crate::test_boot::claim_scheduler();
+        install_trace_filter();
+        let sink = make_sink();
+        let arch = Arc::new(TestArch::with_cpus(1));
+        let sched = make_sched(arch.clone());
+        let fx = WatchFixture::new([0xE4; 16], sink);
+        let h = fx.handlers(&sched, &arch, sink);
+        let path = "/Storage/vol/kept";
+        fx.create(path);
+        let ctx = fx.context();
+        let (other_task, other_caps) = lease_peer(&fx, crate::fs::test_volume::TEST_UID, sink);
+        let other = CallerContext {
+            task_id: SecTaskId(other_task),
+            caps: &other_caps,
+        };
+        let rw = OpenFlags::READ.union(OpenFlags::WRITE);
+        let held = lease_open(&h, &ctx, path, rw).expect("opened");
+        h.copy_out_user(&ctx, 0x1200, b"cached").expect("staged");
+        assert_eq!(h.fs_write(&ctx, held, 0, 0x1200, 6), Ok(6));
+        assert_eq!(h.fs_lease(&ctx, held, LeaseLevel::READ), Ok(0));
+        assert_eq!(
+            lease_open(
+                &h,
+                &other,
+                path,
+                rw.union(OpenFlags::TRUNCATE).union(OpenFlags::NONBLOCK)
+            ),
+            Err(Errno::WouldBlock)
+        );
+        let size = |fd| {
+            let entry = fx
+                .aspaces
+                .read()
+                .open_file_entry(ProcessId(fx.owner), fd)
+                .expect("open");
+            fx.svc
+                .stat_node(entry.node().expect("a node"), &own_acting(&ctx))
+                .expect("stat")
+                .size
+        };
+        assert_eq!(size(held), 6, "refused before it cut anything");
+        assert_eq!(h.fs_lease(&ctx, held, LeaseLevel::NONE), Ok(0));
+        let cut = lease_open(&h, &other, path, rw.union(OpenFlags::TRUNCATE)).expect("let in");
+        assert_eq!(size(held), 0);
+        assert_eq!(h.fs_close(&other, cut), Ok(0));
+    }
+
+    #[test]
+    fn a_lease_break_readies_the_holders_wait_set_member_once_for_each_move() {
+        let _ = crate::test_boot::claim_scheduler();
+        install_trace_filter();
+        let sink = make_sink();
+        let arch = Arc::new(TestArch::with_cpus(1));
+        let sched = make_sched(arch.clone());
+        let fx = WatchFixture::new([0xE5; 16], sink);
+        let h = fx.handlers(&sched, &arch, sink);
+        let path = "/Storage/vol/watched";
+        fx.create(path);
+        let ctx = fx.context();
+        let (other_task, other_caps) = lease_peer(&fx, crate::fs::test_volume::TEST_UID, sink);
+        let other = CallerContext {
+            task_id: SecTaskId(other_task),
+            caps: &other_caps,
+        };
+        let held =
+            lease_open(&h, &ctx, path, OpenFlags::READ.union(OpenFlags::WRITE)).expect("opened");
+        let bystander = lease_open(&h, &ctx, path, OpenFlags::READ).expect("opened");
+        assert_eq!(h.fs_lease(&ctx, held, LeaseLevel::READ_WRITE), Ok(0));
+        let set = h.waitset_create(&ctx).expect("create");
+        let kind = WaitSourceKind::LeaseBreak as u32;
+        assert_eq!(
+            h.waitset_ctl(&ctx, set, WaitSetOp::Add as u32, kind, u64::from(held), 7),
+            Err(Errno::NotFound),
+            "one member stands for every lease of the process"
+        );
+        assert_eq!(
+            h.waitset_ctl(&ctx, set, WaitSetOp::Add as u32, kind, 0, 7),
+            Ok(0)
+        );
+        assert_eq!(
+            h.waitset_wait(&ctx, set, 0, 0x1300),
+            Err(Errno::TimedOut),
+            "nothing pending"
+        );
+        let breaks =
+            |h: &KernelSyscallHandlers<'_, TestArch>, cap: usize| lease_breaks(h, &ctx, cap);
+        let room = tairix_abi::LeaseBreakRecord::WIRE_LEN * 4;
+        assert!(breaks(&h, room).is_empty(), "no break, no record");
+        assert_eq!(
+            h.fs_lease_breaks(&ctx, 0x1400, tairix_abi::LeaseBreakRecord::WIRE_LEN - 1),
+            Err(Errno::BufferTooSmall)
+        );
+        let _ = lease_open(&h, &other, path, OpenFlags::READ.union(OpenFlags::NONBLOCK));
+        assert_eq!(
+            h.waitset_wait(&ctx, set, 0, 0x1300),
+            Ok(0),
+            "the break is heard"
+        );
+        assert_eq!(
+            h.waitset_wait(&ctx, set, 0, 0x1300),
+            Err(Errno::TimedOut),
+            "once: a holder waiting on its own client for the answer must not spin"
+        );
+        assert_eq!(
+            breaks(&h, room),
+            [tairix_abi::LeaseBreakRecord {
+                fd: held,
+                status: LeaseStatus {
+                    held: LeaseLevel::READ_WRITE,
+                    breaking_to: Some(LeaseLevel::READ),
+                },
+            }],
+            "only the descriptor whose lease breaks, never the bystander"
+        );
+        assert_ne!(bystander, held);
+        let _ = lease_open(
+            &h,
+            &other,
+            path,
+            OpenFlags::READ
+                .union(OpenFlags::WRITE)
+                .union(OpenFlags::NONBLOCK),
+        );
+        assert_eq!(
+            h.waitset_wait(&ctx, set, 0, 0x1300),
+            Ok(0),
+            "a break asking for less is heard"
+        );
+        assert_eq!(
+            breaks(&h, room)[0].status.breaking_to,
+            Some(LeaseLevel::NONE)
+        );
+        assert_eq!(h.fs_lease(&ctx, held, LeaseLevel::NONE), Ok(0));
+        assert_eq!(h.waitset_wait(&ctx, set, 0, 0x1300), Err(Errno::TimedOut));
+        assert!(breaks(&h, room).is_empty());
+    }
+
+    #[test]
+    fn a_nonblocking_unlink_starts_the_break_and_removes_nothing() {
+        let _ = crate::test_boot::claim_scheduler();
+        install_trace_filter();
+        let sink = make_sink();
+        let arch = Arc::new(TestArch::with_cpus(1));
+        let sched = make_sched(arch.clone());
+        let fx = WatchFixture::new([0xE7; 16], sink);
+        let h = fx.handlers(&sched, &arch, sink);
+        let path = "/Storage/vol/kept";
+        fx.create(path);
+        let ctx = fx.context();
+        let (other_task, other_caps) = lease_peer(&fx, crate::fs::test_volume::TEST_UID, sink);
+        let other = CallerContext {
+            task_id: SecTaskId(other_task),
+            caps: &other_caps,
+        };
+        let held =
+            lease_open(&h, &ctx, path, OpenFlags::READ.union(OpenFlags::WRITE)).expect("opened");
+        assert_eq!(h.fs_lease(&ctx, held, lease_rwh()), Ok(0));
+        h.copy_out_user(&other, 0x1000, path.as_bytes())
+            .expect("staged");
+        assert_eq!(
+            h.fs_unlink(&other, FD_CWD, 0x1000, path.len(), UnlinkFlags::NONBLOCK, 0),
+            Err(Errno::WouldBlock)
+        );
+        assert_eq!(
+            lease_status(&h, &ctx, held).breaking_to,
+            Some(LeaseLevel::READ_WRITE),
+            "the handle's break began"
+        );
+        assert!(
+            lease_open(&h, &ctx, path, OpenFlags::READ).is_ok(),
+            "the name is still there"
+        );
+        assert_eq!(h.fs_lease(&ctx, held, LeaseLevel::READ_WRITE), Ok(0));
+        assert_eq!(
+            h.fs_unlink(&other, FD_CWD, 0x1000, path.len(), UnlinkFlags::NONBLOCK, 0),
+            Ok(0),
+            "nothing left in the way"
+        );
+    }
+
+    #[test]
+    fn a_lease_room_member_names_an_open_file_and_a_level_a_lease_can_be() {
+        let _ = crate::test_boot::claim_scheduler();
+        install_trace_filter();
+        let sink = make_sink();
+        let arch = Arc::new(TestArch::with_cpus(1));
+        let sched = make_sched(arch.clone());
+        let fx = WatchFixture::new([0xEA; 16], sink);
+        let h = fx.handlers(&sched, &arch, sink);
+        let path = "/Storage/vol/named";
+        fx.create(path);
+        let ctx = fx.context();
+        let probe = lease_open(&h, &ctx, path, OpenFlags::empty()).expect("resolved");
+        let folder = open_watch_dir(&h, &ctx, "/Storage/vol");
+        let set = h.waitset_create(&ctx).expect("create");
+        let kind = WaitSourceKind::LeaseRoom as u32;
+        let room = |fd: u32, within: LeaseLevel| tairix_abi::LeaseRoom { fd, within }.id();
+        let add = |id: u64| h.waitset_ctl(&ctx, set, WaitSetOp::Add as u32, kind, id, 1);
+        assert_eq!(
+            add(room(folder, LeaseLevel::READ_HANDLE)),
+            Err(Errno::NotFound),
+            "a file only"
+        );
+        assert_eq!(
+            add(room(9_999, LeaseLevel::READ_HANDLE)),
+            Err(Errno::NotFound),
+            "an open descriptor only"
+        );
+        assert_eq!(
+            add(u64::from(probe) | (2 << 32)),
+            Err(Errno::NotFound),
+            "no lease is W alone"
+        );
+        assert_eq!(add(room(probe, LeaseLevel::READ_HANDLE)), Ok(0));
+    }
+
+    #[test]
+    fn a_lease_room_member_is_ready_once_the_lease_in_the_way_is_lowered_or_runs_out() {
+        let _ = crate::test_boot::claim_scheduler();
+        install_trace_filter();
+        let sink = make_sink();
+        let arch = Arc::new(TestArch::with_cpus(1));
+        let sched = make_sched(arch.clone());
+        let fx = WatchFixture::new([0xE8; 16], sink);
+        let h = fx.handlers(&sched, &arch, sink);
+        let path = "/Storage/vol/roomy";
+        fx.create(path);
+        let ctx = fx.context();
+        let (other_task, other_caps) = lease_peer(&fx, crate::fs::test_volume::TEST_UID, sink);
+        let other = CallerContext {
+            task_id: SecTaskId(other_task),
+            caps: &other_caps,
+        };
+        let rw = OpenFlags::READ.union(OpenFlags::WRITE);
+        let at_once = |flags: OpenFlags| flags.union(OpenFlags::NONBLOCK);
+        let held = lease_open(&h, &ctx, path, rw).expect("opened");
+        assert_eq!(h.fs_lease(&ctx, held, lease_rwh()), Ok(0));
+        assert_eq!(
+            lease_open(&h, &other, path, at_once(OpenFlags::READ)),
+            Err(Errno::WouldBlock)
+        );
+
+        let probe = lease_open(&h, &other, path, OpenFlags::empty()).expect("resolved");
+        let set = h.waitset_create(&other).expect("create");
+        let kind = WaitSourceKind::LeaseRoom as u32;
+        let room = |fd: u32, within: LeaseLevel| tairix_abi::LeaseRoom { fd, within }.id();
+        let add = |id: u64, token: u64| {
+            h.waitset_ctl(&other, set, WaitSetOp::Add as u32, kind, id, token)
+        };
+        let for_reader = room(probe, LeaseLevel::READ_HANDLE);
+        assert_eq!(add(for_reader, 1), Ok(0));
+        assert_eq!(
+            h.waitset_wait(&other, set, 0, 0x1300),
+            Err(Errno::TimedOut),
+            "write caching held"
+        );
+        assert_eq!(
+            h.fs_lease(&ctx, held, LeaseLevel::READ_HANDLE),
+            Ok(0),
+            "the acknowledgement"
+        );
+        assert_eq!(
+            h.waitset_wait(&other, set, 0, 0x1300),
+            Ok(0),
+            "room for a reader now"
+        );
+        let reader = lease_open(&h, &other, path, at_once(OpenFlags::READ)).expect("let in");
+        assert_eq!(
+            h.waitset_ctl(&other, set, WaitSetOp::Del as u32, kind, for_reader, 0),
+            Ok(0)
+        );
+
+        assert_eq!(
+            lease_open(&h, &other, path, at_once(rw)),
+            Err(Errno::WouldBlock)
+        );
+        let asked_at = crate::waitq::wait_arch().map_or(0, crate::waitq::WaitQueueArch::now_ns);
+        assert_eq!(add(room(probe, LeaseLevel::NONE), 2), Ok(0));
+        assert_eq!(
+            h.waitset_wait(&other, set, 0, 0x1300),
+            Err(Errno::TimedOut),
+            "handle caching held"
+        );
+        crate::test_boot::advance_clock(tairix_abi::LEASE_BREAK_NS);
+        arch.set_monotonic_ns(asked_at + tairix_abi::LEASE_BREAK_NS);
+        assert_eq!(
+            h.waitset_wait(&other, set, 0, 0x1300),
+            Ok(0),
+            "a break past its bound is room"
+        );
+        let writer =
+            lease_open(&h, &other, path, at_once(rw)).expect("the next ask lowers it itself");
+        assert!(sink
+            .event_ids()
+            .contains(&AuditEvent::LeaseBreakForced.id().0));
+        assert_eq!(
+            lease_status(&h, &ctx, held),
+            LeaseStatus {
+                held: LeaseLevel::NONE,
+                breaking_to: Some(LeaseLevel::NONE),
+            },
+            "an acknowledgement still owed"
+        );
+
+        assert_eq!(h.fs_lease(&ctx, held, LeaseLevel::NONE), Ok(0));
+        for fd in [reader, writer] {
+            assert_eq!(h.fs_close(&other, fd), Ok(0));
+        }
+        assert_eq!(h.fs_lease(&ctx, held, LeaseLevel::READ_HANDLE), Ok(0));
+        h.copy_out_user(&other, 0x1000, path.as_bytes())
+            .expect("staged");
+        let unlink = || h.fs_unlink(&other, FD_CWD, 0x1000, path.len(), UnlinkFlags::NONBLOCK, 0);
+        assert_eq!(unlink(), Err(Errno::WouldBlock));
+        crate::test_boot::advance_clock(tairix_abi::LEASE_BREAK_NS);
+        assert_eq!(
+            unlink(),
+            Ok(0),
+            "an unlink asked past the bound lowers the handle itself"
+        );
+    }
+
+    #[test]
+    fn a_wait_for_lease_room_is_woken_by_the_holders_acknowledgement() {
+        install_trace_filter();
+        let sink = make_sink();
+        let boot = HostBoot::claim();
+        let arch: &'static Arc<TestArch> =
+            crate::forever(Box::new(Arc::new(TestArch::on_cpu(boot.cpu()))));
+        let sched = crate::forever(Box::new(make_sched(arch.clone())));
+        let fx: &'static WatchFixture =
+            crate::forever(Box::new(WatchFixture::new([0xE9; 16], sink)));
+        let h: &'static KernelSyscallHandlers<'static, TestArch> =
+            crate::forever(Box::new(fx.handlers(sched, arch, sink)));
+        let path = "/Storage/vol/awaited";
+        fx.create(path);
+        let (holder_task, holder_caps) = lease_peer(fx, crate::fs::test_volume::TEST_UID, sink);
+        let holder_caps: &'static TaskCapabilities = crate::forever(Box::new(holder_caps));
+        let holding = CallerContext {
+            task_id: SecTaskId(holder_task),
+            caps: holder_caps,
+        };
+        let held =
+            lease_open(h, &holding, path, OpenFlags::READ.union(OpenFlags::WRITE)).expect("opened");
+        assert_eq!(h.fs_lease(&holding, held, LeaseLevel::READ_WRITE), Ok(0));
+        let ctx = fx.context();
+        let reading = OpenFlags::READ.union(OpenFlags::NONBLOCK);
+        assert_eq!(lease_open(h, &ctx, path, reading), Err(Errno::WouldBlock));
+        let probe = lease_open(h, &ctx, path, OpenFlags::empty()).expect("resolved");
+        let set = h.waitset_create(&ctx).expect("create");
+        let id = tairix_abi::LeaseRoom {
+            fd: probe,
+            within: LeaseLevel::READ_HANDLE,
+        }
+        .id();
+        assert_eq!(
+            h.waitset_ctl(
+                &ctx,
+                set,
+                WaitSetOp::Add as u32,
+                WaitSourceKind::LeaseRoom as u32,
+                id,
+                4
+            ),
+            Ok(0)
+        );
+        let waiter = crate::test_boot::claim_task();
+        let lowering = boot.spawn(move || {
+            HostBoot::current().until_blocked(waiter);
+            let holding = CallerContext {
+                task_id: SecTaskId(holder_task),
+                caps: holder_caps,
+            };
+            assert_eq!(h.fs_lease(&holding, held, LeaseLevel::READ), Ok(0));
+        });
+        let woken = h.waitset_wait(&ctx, set, crate::waitq::NO_DEADLINE, 0x1300);
+        lowering.join();
+        assert_eq!(woken, Ok(0), "parked until the write caching went");
+        assert!(lease_open(h, &ctx, path, reading).is_ok());
+    }
+
+    #[test]
+    fn a_blocked_open_resumes_once_the_holder_answers_the_break() {
+        install_trace_filter();
+        let sink = make_sink();
+        let boot = HostBoot::claim();
+        let arch: &'static Arc<TestArch> =
+            crate::forever(Box::new(Arc::new(TestArch::on_cpu(boot.cpu()))));
+        let sched = crate::forever(Box::new(make_sched(arch.clone())));
+        let fx: &'static WatchFixture =
+            crate::forever(Box::new(WatchFixture::new([0xE6; 16], sink)));
+        let h: &'static KernelSyscallHandlers<'static, TestArch> =
+            crate::forever(Box::new(fx.handlers(sched, arch, sink)));
+        let path = "/Storage/vol/answered";
+        fx.create(path);
+        let ctx = fx.context();
+        let held =
+            lease_open(h, &ctx, path, OpenFlags::READ.union(OpenFlags::WRITE)).expect("opened");
+        assert_eq!(h.fs_lease(&ctx, held, LeaseLevel::READ_WRITE), Ok(0));
+        let (other_task, other_caps) = lease_peer(fx, crate::fs::test_volume::TEST_UID, sink);
+        let other = CallerContext {
+            task_id: SecTaskId(other_task),
+            caps: &other_caps,
+        };
+        let opener = crate::test_boot::claim_task();
+        let holder = boot.spawn(move || {
+            HostBoot::current().until_blocked(opener);
+            let ctx = fx.context();
+            assert_eq!(
+                lease_status(h, &ctx, held).breaking_to,
+                Some(LeaseLevel::READ)
+            );
+            assert_eq!(h.fs_lease(&ctx, held, LeaseLevel::READ), Ok(0));
+        });
+        let reader = lease_open(h, &other, path, OpenFlags::READ);
+        holder.join();
+        assert!(reader.is_ok(), "let in once the write caching was down");
+        assert!(
+            !sink
+                .event_ids()
+                .contains(&AuditEvent::LeaseBreakForced.id().0),
+            "answered in time, so nothing was forced"
+        );
+    }
+
     fn file_map_fixture(
         read_data: Vec<u8>,
     ) -> (
@@ -35493,8 +36824,30 @@ mod tests {
             .read()
             .file_page_source(ProcessId(2), base)
             .expect("the first page reads from the mapping's own offset");
-        assert_eq!(&*region.handle.opened_as, "/big");
+        assert_eq!(&*region.file.handle.opened_as, "/big");
         assert_eq!(offset, 0x3000);
+    }
+
+    /// A mapping is counted as a reader of its file for as long as it is
+    /// mapped, past the close of the descriptor it was mapped from, so a
+    /// lease taken later sees it.
+    #[test]
+    fn a_file_mapping_is_counted_as_a_reader_past_its_descriptors_close() {
+        let (fs, _fm, _aspaces, h, ctx, _sink) = file_map_fixture(Vec::new());
+        let pinned = tairix_abi::driver::filesystem::NodeId::from_raw(fs.pinned);
+        let counted = || crate::lease::counted_on_node(&fs.volume, pinned).0;
+        let fd = u32::try_from(
+            h.fs_open(&ctx, FD_CWD, 0x1000, "/big".len(), OpenFlags::READ, 0)
+                .expect("open"),
+        )
+        .expect("a descriptor");
+        assert_eq!(counted(), 1);
+        let base = h.file_map(&ctx, fd, 0, 0x1000).expect("maps");
+        assert_eq!(counted(), 2, "the mapping reads too");
+        assert_eq!(h.fs_close(&ctx, fd), Ok(0));
+        assert_eq!(counted(), 1, "it reads past the close");
+        assert_eq!(h.file_unmap(&ctx, base, 0x1000), Ok(0));
+        assert_eq!(counted(), 0);
     }
 
     /// Only a readable, filesystem-backed descriptor can be mapped: a
@@ -36483,18 +37836,21 @@ mod tests {
                 region_base,
                 1,
                 crate::aspace::FileRegion {
-                    handle: node_entry(
-                        "/big",
-                        crate::fs::Authority::Frozen(crate::fs::FrozenAuthority {
-                            uid: 1000,
-                            caps: tairix_caps::CapabilitySet::empty(),
-                            grant: None,
-                        }),
-                        OpenFlags::READ,
-                    )
-                    .node()
-                    .cloned()
-                    .expect("a node"),
+                    file: Arc::new(MappedFile {
+                        handle: node_entry(
+                            "/big",
+                            crate::fs::Authority::Frozen(crate::fs::FrozenAuthority {
+                                uid: 1000,
+                                caps: tairix_caps::CapabilitySet::empty(),
+                                grant: None,
+                            }),
+                            OpenFlags::READ,
+                        )
+                        .node()
+                        .cloned()
+                        .expect("a node"),
+                        counted: None,
+                    }),
                     offset: 0,
                 },
             )
@@ -42630,12 +43986,39 @@ mod tests {
     static USERS_DB_TEXT: &[u8] =
         b"users-v1\nroot:0:0::root:/Users/root:/System/Commands/elsh.app/Run\n";
 
+    /// A capture as the handler forwarded it: the uid, the digest and the hash.
+    type Capture = (u32, [u8; 32], [u8; 16]);
+
     /// A recording [`crate::useradmin::UsersAdmin`] double: captures the
     /// forwarded identity and decoded request, and answers a fixed
     /// response payload.
     struct RecordingUsersAdmin {
         calls: tairix_sync::SpinLock<Vec<(u32, bool, &'static str)>>,
         response: &'static [u8],
+        captures: tairix_sync::SpinLock<Vec<Capture>>,
+        /// Each verification's user name and domain.
+        verifies: tairix_sync::SpinLock<Vec<(Vec<u8>, Vec<u8>)>>,
+    }
+
+    impl RecordingUsersAdmin {
+        fn answering(response: &'static [u8]) -> Self {
+            Self {
+                calls: tairix_sync::SpinLock::new(Vec::new()),
+                response,
+                captures: tairix_sync::SpinLock::new(Vec::new()),
+                verifies: tairix_sync::SpinLock::new(Vec::new()),
+            }
+        }
+    }
+
+    /// The account the double answers every verification with.
+    fn verified_ada() -> tairix_abi::ntlm::NtlmVerified {
+        tairix_abi::ntlm::NtlmVerified::new(
+            (1001, 1000, &[1002]),
+            [0x5b; 16],
+            Some(b"c\0i\0f\0s\0"),
+        )
+        .expect("within bounds")
     }
 
     impl crate::useradmin::UsersAdmin for RecordingUsersAdmin {
@@ -42662,6 +44045,27 @@ mod tests {
             }
             out[..self.response.len()].copy_from_slice(self.response);
             Ok(self.response.len() as u64)
+        }
+
+        fn ntlm_capture(
+            &self,
+            uid: u32,
+            digest: &[u8; 32],
+            hash: tairix_crypto::ntlm::NtHash,
+        ) -> Result<bool, Errno> {
+            self.captures.lock().push((uid, *digest, *hash.as_bytes()));
+            Ok(true)
+        }
+
+        fn ntlm_verify(
+            &self,
+            request: &tairix_abi::ntlm::NtlmVerifyRequest<'_>,
+            _now_ns: u64,
+        ) -> Result<tairix_abi::ntlm::NtlmVerified, Errno> {
+            self.verifies
+                .lock()
+                .push((request.user.to_vec(), request.domain.to_vec()));
+            Ok(verified_ada())
         }
     }
 
@@ -42765,10 +44169,8 @@ mod tests {
             task_id: SecTaskId(2),
             caps: &caps,
         };
-        let engine: &'static RecordingUsersAdmin = crate::forever(Box::new(RecordingUsersAdmin {
-            calls: tairix_sync::SpinLock::new(Vec::new()),
-            response: RESPONSE,
-        }));
+        let engine: &'static RecordingUsersAdmin =
+            crate::forever(Box::new(RecordingUsersAdmin::answering(RESPONSE)));
         let h = KernelSyscallHandlers::new(
             &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng,
         )
@@ -42788,6 +44190,145 @@ mod tests {
             Err(Errno::LengthOutOfRange)
         );
         assert_eq!(engine.calls.lock().len(), 1);
+    }
+
+    /// `ntlm_capture` copies the digest and the hash in and forwards them
+    /// with the uid; with no engine wired it fails closed.
+    #[test]
+    fn ntlm_capture_copies_its_digest_and_hash_in_and_answers_whether_kept() {
+        install_trace_filter();
+        let sink = make_sink();
+        let arch = Arc::new(TestArch::with_cpus(1));
+        let sched = make_sched(arch.clone());
+        let table = RwLock::new(CapTable::new());
+        let ipc = RwLock::new(PortRegistry::new());
+        let mut window = [0x11u8; 48];
+        window[32..].fill(0x22);
+        let (space, physmap) =
+            send_aspace(MapFlags::READ | MapFlags::WRITE | MapFlags::USER, &window);
+        let aspaces = RwLock::new(AddressSpaceRegistry::new());
+        let rng = unseeded_rng();
+        aspaces
+            .write()
+            .register(ProcessId(2), space, physmap)
+            .expect("registration succeeds");
+        let irq = IrqTable::new(31);
+        let ctl = UnsupportedController;
+        let caps = make_caps_record(2, &[CapabilityId::USERS_READ], sink);
+        let ctx = CallerContext {
+            task_id: SecTaskId(2),
+            caps: &caps,
+        };
+        let unwired = KernelSyscallHandlers::new(
+            &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng,
+        );
+        assert_eq!(
+            unwired.ntlm_capture(&ctx, 1001, 0x1000, 0x1020),
+            Err(Errno::NotImplemented)
+        );
+        let engine: &'static RecordingUsersAdmin =
+            crate::forever(Box::new(RecordingUsersAdmin::answering(&[])));
+        let h = KernelSyscallHandlers::new(
+            &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng,
+        )
+        .with_users_admin(engine);
+        assert_eq!(h.ntlm_capture(&ctx, 1001, 0x1000, 0x1020), Ok(1));
+        assert_eq!(
+            engine.captures.lock().as_slice(),
+            &[(1001, [0x11; 32], [0x22; 16])]
+        );
+        assert_eq!(
+            h.ntlm_capture(&ctx, 1001, 0x1000, 0xdead_0000),
+            Err(Errno::BadAddress)
+        );
+    }
+
+    /// `ntlm_verify` bounds and decodes the request, forwards it, and copies
+    /// the encoded answer out whole, refusing a buffer it does not fit.
+    #[test]
+    fn ntlm_verify_decodes_dispatches_and_copies_the_answer_out() {
+        install_trace_filter();
+        let sink = make_sink();
+        let arch = Arc::new(TestArch::with_cpus(1));
+        let sched = make_sched(arch.clone());
+        let table = RwLock::new(CapTable::new());
+        let ipc = RwLock::new(PortRegistry::new());
+        let (user, domain) = (b"a\0d\0a\0", b"H\0");
+        let blob = [
+            1u8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let request = tairix_abi::ntlm::NtlmVerifyRequest {
+            user,
+            domain,
+            server_challenge: [7; 8],
+            proof: [9; 16],
+            blob: &blob,
+        };
+        let mut window = [0u8; 256];
+        let len = request.encode(&mut window).expect("fits");
+        let (space, physmap) =
+            send_aspace(MapFlags::READ | MapFlags::WRITE | MapFlags::USER, &window);
+        let aspaces = RwLock::new(AddressSpaceRegistry::new());
+        let rng = unseeded_rng();
+        aspaces
+            .write()
+            .register(ProcessId(2), space, physmap)
+            .expect("registration succeeds");
+        let irq = IrqTable::new(31);
+        let ctl = UnsupportedController;
+        let caps = make_caps_record(2, &[CapabilityId::SMB_SERVE], sink);
+        let ctx = CallerContext {
+            task_id: SecTaskId(2),
+            caps: &caps,
+        };
+        let engine: &'static RecordingUsersAdmin =
+            crate::forever(Box::new(RecordingUsersAdmin::answering(&[])));
+        let h = KernelSyscallHandlers::new(
+            &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng,
+        )
+        .with_users_admin(engine);
+
+        assert_eq!(
+            h.ntlm_verify(
+                &ctx,
+                0x1000,
+                tairix_abi::ntlm::NTLM_VERIFY_REQUEST_MAX + 1,
+                0x1000,
+                1024
+            ),
+            Err(Errno::LengthOutOfRange)
+        );
+        assert_eq!(
+            h.ntlm_verify(&ctx, 0x1000, len - 1, 0x1000, 1024),
+            Err(Errno::LengthOutOfRange)
+        );
+        assert!(
+            engine.verifies.lock().is_empty(),
+            "nothing malformed reaches the engine"
+        );
+
+        let mut expected = [0u8; tairix_abi::ntlm::NTLM_VERIFIED_MAX];
+        let answer_len = verified_ada().encode(&mut expected).expect("fits");
+        assert_eq!(
+            h.ntlm_verify(&ctx, 0x1000, len, 0x1800, answer_len - 1),
+            Err(Errno::BufferTooSmall)
+        );
+        assert_eq!(
+            h.ntlm_verify(&ctx, 0x1000, len, 0x1800, answer_len),
+            Ok(answer_len as u64)
+        );
+        assert_eq!(
+            engine.verifies.lock().last(),
+            Some(&(user.to_vec(), domain.to_vec()))
+        );
+        let delivered = h
+            .with_caller_aspace(&ctx, |space, physmap| {
+                let mut buf = alloc::vec![0u8; answer_len];
+                copy_in(space, physmap, VirtAddr::new(0x1800), &mut buf).expect("readable");
+                buf
+            })
+            .expect("caller has a registered space");
+        assert_eq!(delivered.as_slice(), &expected[..answer_len]);
     }
 
     /// `users_db_read` copies the held database text out to the caller
@@ -43387,6 +44928,9 @@ mod tests {
         /// Records the `(offset, max_records)` the handler passed for the
         /// per-cache ledger domain, whose stride differs from the others'.
         cache_ledgers_call: RwLock<Option<(u64, usize)>>,
+        system_config: Result<alloc::vec::Vec<u8>, Errno>,
+        /// Every document the handler asked for, in order.
+        system_config_asked: RwLock<alloc::vec::Vec<SystemConfigFile>>,
     }
 
     impl crate::introspect::IntrospectSource for StaticIntrospect {
@@ -43471,8 +45015,9 @@ mod tests {
         fn memory_total_bytes(&self) -> Result<alloc::vec::Vec<u8>, Errno> {
             Err(Errno::NotImplemented)
         }
-        fn system_config(&self) -> Result<alloc::vec::Vec<u8>, Errno> {
-            Err(Errno::NotImplemented)
+        fn system_config(&self, which: SystemConfigFile) -> Result<alloc::vec::Vec<u8>, Errno> {
+            self.system_config_asked.write().push(which);
+            self.system_config.clone()
         }
         fn cache_ledgers(
             &self,
@@ -43553,6 +45098,8 @@ mod tests {
             processes_call: RwLock::new(None),
             limits_call: RwLock::new(None),
             cache_ledgers_call: RwLock::new(None),
+            system_config: Err(Errno::NotImplemented),
+            system_config_asked: RwLock::new(alloc::vec::Vec::new()),
         }));
         let h = KernelSyscallHandlers::new(
             &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng,
@@ -43607,6 +45154,8 @@ mod tests {
             processes_call: RwLock::new(None),
             limits_call: RwLock::new(None),
             cache_ledgers_call: RwLock::new(None),
+            system_config: Err(Errno::NotImplemented),
+            system_config_asked: RwLock::new(alloc::vec::Vec::new()),
         }));
         let h = KernelSyscallHandlers::new(
             &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng,
@@ -43618,6 +45167,108 @@ mod tests {
         );
         // The source was never consulted (fail closed before touching state).
         assert_eq!(*source.processes_call.read(), None);
+    }
+
+    /// `system_config_read` copies the whole document out to a caller holding
+    /// no capability, answers an absent one as nothing, and refuses a buffer
+    /// that cannot hold it or a store not served rather than truncating.
+    #[test]
+    fn system_config_read_copies_the_whole_document_or_refuses() {
+        install_trace_filter();
+        let sink = make_sink();
+        let arch = Arc::new(TestArch::with_cpus(1));
+        let sched = make_sched(arch.clone());
+        let table = RwLock::new(CapTable::new());
+        let ipc = RwLock::new(PortRegistry::new());
+        let (space, physmap) = send_aspace(MapFlags::READ | MapFlags::WRITE | MapFlags::USER, &[]);
+        let aspaces = RwLock::new(AddressSpaceRegistry::new());
+        let rng = unseeded_rng();
+        aspaces
+            .write()
+            .register(ProcessId(2), space, physmap)
+            .expect("registration succeeds");
+        let irq = IrqTable::new(31);
+        let ctl = UnsupportedController;
+        let caps = make_caps_record(2, &[], sink);
+        let ctx = CallerContext {
+            task_id: SecTaskId(2),
+            caps: &caps,
+        };
+        let document = b"os.loginType text\ncache.block off\n";
+        let source_of = |system_config| -> &'static StaticIntrospect {
+            crate::forever(Box::new(StaticIntrospect {
+                processes: alloc::vec::Vec::new(),
+                kernel_memory: alloc::vec::Vec::new(),
+                limits: Ok(alloc::vec::Vec::new()),
+                cache_ledgers: alloc::vec::Vec::new(),
+                processes_call: RwLock::new(None),
+                limits_call: RwLock::new(None),
+                cache_ledgers_call: RwLock::new(None),
+                system_config,
+                system_config_asked: RwLock::new(alloc::vec::Vec::new()),
+            }))
+        };
+        let handlers = |source| {
+            KernelSyscallHandlers::new(
+                &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng,
+            )
+            .with_introspect(source)
+        };
+
+        let system = u32::from(SystemConfigFile::System.as_u8());
+        let sharing = u32::from(SystemConfigFile::Sharing.as_u8());
+        let source = source_of(Ok(document.to_vec()));
+        let h = handlers(source);
+        assert_eq!(
+            h.system_config_read(&ctx, system, 0x1000, document.len()),
+            Ok(document.len() as u64)
+        );
+        let delivered = h
+            .with_caller_aspace(&ctx, |space, physmap| {
+                let mut buf = alloc::vec![0u8; document.len()];
+                copy_in(space, physmap, VirtAddr::new(0x1000), &mut buf).expect("readable");
+                buf
+            })
+            .expect("caller has a registered space");
+        assert_eq!(delivered, document);
+        assert_eq!(
+            h.system_config_read(&ctx, system, 0x1000, document.len() - 1),
+            Err(Errno::BufferTooSmall)
+        );
+        assert_eq!(
+            h.system_config_read(&ctx, sharing, 0x1000, document.len()),
+            Ok(document.len() as u64)
+        );
+        // The network document and an unknown one are refused before anything
+        // is read.
+        let network = u32::from(SystemConfigFile::Network.as_u8());
+        assert_eq!(
+            h.system_config_read(&ctx, network, 0x1000, 4096),
+            Err(Errno::PermissionDenied)
+        );
+        for unknown in [3, 0x100 + system] {
+            assert_eq!(
+                h.system_config_read(&ctx, unknown, 0x1000, 4096),
+                Err(Errno::OutOfRange)
+            );
+        }
+        assert_eq!(
+            source.system_config_asked.read().as_slice(),
+            &[
+                SystemConfigFile::System,
+                SystemConfigFile::System,
+                SystemConfigFile::Sharing
+            ]
+        );
+
+        let h = handlers(source_of(Ok(alloc::vec::Vec::new())));
+        assert_eq!(h.system_config_read(&ctx, system, 0x1000, 0), Ok(0));
+
+        let h = handlers(source_of(Err(Errno::NotImplemented)));
+        assert_eq!(
+            h.system_config_read(&ctx, system, 0x1000, 4096),
+            Err(Errno::NotImplemented)
+        );
     }
 
     /// The per-cache ledger domain pages by *its own* record stride and
@@ -43663,6 +45314,8 @@ mod tests {
             processes_call: RwLock::new(None),
             limits_call: RwLock::new(None),
             cache_ledgers_call: RwLock::new(None),
+            system_config: Err(Errno::NotImplemented),
+            system_config_asked: RwLock::new(alloc::vec::Vec::new()),
         }));
         let h = KernelSyscallHandlers::new(
             &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng,
@@ -43725,6 +45378,8 @@ mod tests {
             processes_call: RwLock::new(None),
             limits_call: RwLock::new(None),
             cache_ledgers_call: RwLock::new(None),
+            system_config: Err(Errno::NotImplemented),
+            system_config_asked: RwLock::new(alloc::vec::Vec::new()),
         }));
         let h = KernelSyscallHandlers::new(
             &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng,
@@ -43837,6 +45492,8 @@ mod tests {
             processes_call: RwLock::new(None),
             limits_call: RwLock::new(None),
             cache_ledgers_call: RwLock::new(None),
+            system_config: Err(Errno::NotImplemented),
+            system_config_asked: RwLock::new(alloc::vec::Vec::new()),
         }));
         let h = KernelSyscallHandlers::new(
             &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng,
@@ -53335,6 +54992,7 @@ mod tests {
                 ProcessId(3),
                 GRANT_RECIPIENT.instance,
                 second,
+                None,
                 None
             ),
             Err(Errno::NotFound),
@@ -54053,9 +55711,9 @@ mod tests {
             .read()
             .file_page_source(ProcessId(3), base)
             .expect("region recorded");
-        assert_eq!(&*region.handle.opened_as, "/blob");
+        assert_eq!(&*region.file.handle.opened_as, "/blob");
         assert!(matches!(
-            &region.handle.authority,
+            &region.file.handle.authority,
             Authority::Frozen(frozen)
                 if frozen.uid == 1000 && frozen.caps.contains(CapabilityId::FS_ACCESS)
         ));
@@ -56416,14 +58074,33 @@ mod tests {
         caps: [TaskCapabilities; 3],
     }
 
+    /// Who a [`LeaseTopicWorld`]'s service is.
+    #[derive(Copy, Clone)]
+    enum ServiceIs {
+        /// The service running as this account.
+        Account(u32),
+        /// A driver the kernel loaded from this service's class of the store.
+        Driver(tairix_abi::ipc::DriverService),
+        /// A process carrying that class's store path that the kernel never
+        /// loaded as a driver.
+        Unloaded(tairix_abi::ipc::DriverService),
+        /// Init.
+        Init,
+    }
+
     impl LeaseTopicWorld {
-        /// A world whose service runs as the account `service` serves under.
-        fn serving(service: u32) -> Self {
+        /// A world whose service is `service`.
+        fn serving(service: ServiceIs) -> Self {
             install_trace_filter();
             let sink = make_sink();
             let arch = Arc::new(TestArch::with_cpus(1));
             let tasks = [
-                crate::test_boot::claim_task(),
+                match service {
+                    ServiceIs::Init => tairix_abi::process::INIT_PID,
+                    ServiceIs::Account(_) | ServiceIs::Driver(_) | ServiceIs::Unloaded(_) => {
+                        crate::test_boot::claim_task()
+                    }
+                },
                 crate::test_boot::claim_peer_task(),
                 crate::test_boot::claim_peer_task(),
             ];
@@ -56434,6 +58111,32 @@ mod tests {
                     .write()
                     .register(ProcessId(task), space, physmap)
                     .expect("registration succeeds");
+            }
+            if let ServiceIs::Driver(_) = service {
+                aspaces
+                    .write()
+                    .admit_driver(
+                        ProcessId(tasks[0]),
+                        0x51,
+                        crate::iommu::DmaPath::Untranslated,
+                    )
+                    .expect("loaded");
+            }
+            let uid = match service {
+                ServiceIs::Account(uid) => uid,
+                ServiceIs::Driver(_) | ServiceIs::Unloaded(_) | ServiceIs::Init => {
+                    tairix_abi::system_account::SYSTEM_UID
+                }
+            };
+            let mut service_caps =
+                make_owned_caps_record(tasks[0], uid, &[CapabilityId::IPC_BIND_PRIVILEGED], sink);
+            if let ServiceIs::Driver(class) | ServiceIs::Unloaded(class) = service {
+                let path = alloc::format!(
+                    "{}/{}/service/Run",
+                    tairix_abi::driver_store::DRIVER_STORE_PATH,
+                    class.store_class()
+                );
+                service_caps = service_caps.with_spawn_path(path.into_bytes());
             }
             let queue: &'static crate::console::ConsoleInputQueue =
                 crate::forever(Box::new(crate::console::ConsoleInputQueue::new()));
@@ -56449,12 +58152,7 @@ mod tests {
                 rng: unseeded_rng(),
                 seats: crate::forever(Box::new(SeatRegistry::new(queue))),
                 caps: [
-                    make_owned_caps_record(
-                        tasks[0],
-                        service,
-                        &[CapabilityId::IPC_BIND_PRIVILEGED],
-                        sink,
-                    ),
+                    service_caps,
                     make_caps_record(tasks[1], &[CapabilityId::DISPLAY], sink),
                     make_caps_record(tasks[2], &[], sink),
                 ],
@@ -56491,6 +58189,39 @@ mod tests {
     const LEASE_SESSION: usize = 1;
     const LEASE_BYSTANDER: usize = 2;
 
+    /// A rendezvous a class of drivers serves is bound only by a driver the
+    /// kernel loaded from that class of the store: neither the system account
+    /// alone, nor another class's driver, nor a process merely carrying the
+    /// class's path.
+    ///
+    /// Regression: any process running as the system account with the
+    /// privilege bound the clock, display, mailbox and RAID rendezvous.
+    #[test]
+    fn a_class_of_drivers_rendezvous_is_bound_only_by_a_driver_loaded_from_it() {
+        use tairix_abi::ipc::DriverService;
+        let _calls = crate::callreg::registry_guard();
+        let rtc = tairix_abi::rtc_ipc::RTC_ENDPOINT;
+        for refused in [
+            ServiceIs::Account(tairix_abi::system_account::SYSTEM_UID),
+            ServiceIs::Driver(DriverService::Display),
+            ServiceIs::Unloaded(DriverService::Rtc),
+        ] {
+            let world = LeaseTopicWorld::serving(refused);
+            let h = world.handlers();
+            assert_eq!(
+                h.call_create(&world.ctx(LEASE_SERVICE), rtc, 0x1000, 0x2000, 64, 64, 4),
+                Err(Errno::PermissionDenied)
+            );
+        }
+        let clock = LeaseTopicWorld::serving(ServiceIs::Driver(DriverService::Rtc));
+        let h = clock.handlers();
+        assert_eq!(
+            h.call_create(&clock.ctx(LEASE_SERVICE), rtc, 0x1000, 0x2000, 64, 64, 4),
+            Ok(0)
+        );
+        crate::callreg::unregister(EndpointId(rtc));
+    }
+
     /// The display lease is the display service's to read and nobody else's:
     /// when a console lease is taken and given up is what the gated seat
     /// inventory reports. Binding the reserved display rendezvous is what
@@ -56498,7 +58229,8 @@ mod tests {
     #[test]
     fn the_display_lease_topic_is_read_only_by_the_display_service() {
         let _calls = crate::callreg::registry_guard();
-        let world = LeaseTopicWorld::serving(tairix_abi::system_account::SYSTEM_UID);
+        let world =
+            LeaseTopicWorld::serving(ServiceIs::Driver(tairix_abi::ipc::DriverService::Display));
         let h = world.handlers();
         let (service, bystander) = (world.ctx(LEASE_SERVICE), world.ctx(LEASE_BYSTANDER));
         let topic = tairix_abi::NoticeTopic::DisplayLease;
@@ -56547,7 +58279,8 @@ mod tests {
     fn the_audio_service_follows_the_lease_and_alone_states_the_capture_count() {
         let _calls = crate::callreg::registry_guard();
         let _registry = crate::notice::registry_guard();
-        let world = LeaseTopicWorld::serving(tairix_abi::system_account::AUDIOD_UID);
+        let world =
+            LeaseTopicWorld::serving(ServiceIs::Account(tairix_abi::system_account::AUDIOD_UID));
         let h = world.handlers();
         let (service, bystander) = (world.ctx(LEASE_SERVICE), world.ctx(LEASE_BYSTANDER));
         let lease = tairix_abi::NoticeTopic::DisplayLease;
@@ -56670,7 +58403,8 @@ mod tests {
     fn the_network_stack_alone_states_that_the_interfaces_moved() {
         let _calls = crate::callreg::registry_guard();
         let _registry = crate::notice::registry_guard();
-        let world = LeaseTopicWorld::serving(tairix_abi::system_account::NETSTACK_UID);
+        let world =
+            LeaseTopicWorld::serving(ServiceIs::Account(tairix_abi::system_account::NETSTACK_UID));
         let h = world.handlers();
         let (stack, bystander) = (world.ctx(LEASE_SERVICE), world.ctx(LEASE_BYSTANDER));
         let network = tairix_abi::NoticeTopic::Network;
@@ -56706,7 +58440,8 @@ mod tests {
     fn the_display_service_alone_states_that_the_output_moved() {
         let _calls = crate::callreg::registry_guard();
         let _registry = crate::notice::registry_guard();
-        let world = LeaseTopicWorld::serving(tairix_abi::system_account::SYSTEM_UID);
+        let world =
+            LeaseTopicWorld::serving(ServiceIs::Driver(tairix_abi::ipc::DriverService::Display));
         let h = world.handlers();
         let (service, bystander) = (world.ctx(LEASE_SERVICE), world.ctx(LEASE_BYSTANDER));
         let output = tairix_abi::NoticeTopic::DisplayOutput;
@@ -56743,7 +58478,9 @@ mod tests {
     fn the_settings_service_alone_states_that_the_configuration_moved() {
         let _calls = crate::callreg::registry_guard();
         let _registry = crate::notice::registry_guard();
-        let world = LeaseTopicWorld::serving(tairix_abi::system_account::SETTINGSD_UID);
+        let world = LeaseTopicWorld::serving(ServiceIs::Account(
+            tairix_abi::system_account::SETTINGSD_UID,
+        ));
         let h = world.handlers();
         let (service, bystander) = (world.ctx(LEASE_SERVICE), world.ctx(LEASE_BYSTANDER));
         let configuration = tairix_abi::NoticeTopic::Configuration;
@@ -56773,12 +58510,49 @@ mod tests {
         crate::callreg::unregister(EndpointId(endpoint));
     }
 
+    /// Only the service manager, by its reserved control rendezvous, may state
+    /// that the services moved; anybody may read that they did.
+    #[test]
+    fn the_service_manager_alone_states_that_the_services_moved() {
+        let _calls = crate::callreg::registry_guard();
+        let _registry = crate::notice::registry_guard();
+        let world = LeaseTopicWorld::serving(ServiceIs::Init);
+        let h = world.handlers();
+        let (service, bystander) = (world.ctx(LEASE_SERVICE), world.ctx(LEASE_BYSTANDER));
+        let configuration = tairix_abi::NoticeTopic::Services;
+        let len = configuration.payload_len();
+        assert_eq!(
+            h.notice_publish(&service, configuration.as_u32(), 0x2000, len),
+            Err(Errno::PermissionDenied),
+            "not before it binds the rendezvous"
+        );
+        let endpoint = tairix_abi::service_control::SERVICE_CONTROL_ENDPOINT;
+        assert_eq!(
+            h.call_create(&service, endpoint, 0x1000, 0x2000, 64, 64, 4),
+            Ok(0)
+        );
+        assert_eq!(
+            h.notice_publish(&service, configuration.as_u32(), 0x2000, len),
+            Ok(0)
+        );
+        assert_eq!(
+            h.notice_publish(&bystander, configuration.as_u32(), 0x2000, len),
+            Err(Errno::PermissionDenied)
+        );
+        assert_eq!(
+            h.notice_read(&bystander, configuration.as_u32(), 0x2000, len),
+            Ok(len as u64)
+        );
+        crate::callreg::unregister(EndpointId(endpoint));
+    }
+
     /// The display service is woken once by each lease edge, and a member
     /// whose owner has given the rendezvous up is told nothing more.
     #[test]
     fn the_display_service_follows_each_lease_edge_until_it_gives_up() {
         let _calls = crate::callreg::registry_guard();
-        let world = LeaseTopicWorld::serving(tairix_abi::system_account::SYSTEM_UID);
+        let world =
+            LeaseTopicWorld::serving(ServiceIs::Driver(tairix_abi::ipc::DriverService::Display));
         let h = world.handlers();
         let (service, session) = (world.ctx(LEASE_SERVICE), world.ctx(LEASE_SESSION));
         let display = tairix_abi::display_ipc::DISPLAY_ENDPOINT;
@@ -59663,6 +61437,7 @@ mod tests {
                 ),
                 OpenFlags::READ,
                 crate::fs::Authority::Holder,
+                None,
             )
             .expect("file opened");
         assert_eq!(
@@ -60186,6 +61961,7 @@ mod tests {
                 ),
                 OpenFlags::WRITE,
                 crate::fs::Authority::Holder,
+                None,
             )
             .expect("file opened");
         let (read_fd, write_fd) = aspaces
@@ -62594,10 +64370,15 @@ mod tests {
 
         fn lookup_entries_node(
             &self,
-            _node: &crate::fs::NodeHandle,
-            _who: &crate::fs::Acting<'_>,
+            node: &crate::fs::NodeHandle,
+            who: &crate::fs::Acting<'_>,
             _names: &[&[u8]],
         ) -> Result<crate::fs::LookedUp, Errno> {
+            self.record(alloc::format!(
+                "lookup uid={} path={}",
+                who.uid,
+                node.opened_as
+            ));
             Err(Errno::NotImplemented)
         }
 
@@ -62783,6 +64564,7 @@ mod tests {
             at: At<'_>,
             flags: UnlinkFlags,
             expect: Option<&NodeExpect>,
+            _gate: crate::fs::NameGate<'_>,
         ) -> Result<(), Errno> {
             self.record(alloc::format!(
                 "unlink uid={uid} path={} flags={} expect={:?}",
@@ -62801,6 +64583,7 @@ mod tests {
             dst: At<'_>,
             flags: RenameFlags,
             expect: Option<&NodeExpect>,
+            _gate: crate::fs::NameGate<'_>,
         ) -> Result<(), Errno> {
             self.record(alloc::format!(
                 "rename uid={uid} src={} dst={} flags={} expect={:?}",
@@ -65017,6 +66800,7 @@ mod tests {
                 at("/Storage/vol/b"),
                 RenameFlags::empty(),
                 None,
+                &|_, _| Ok(()),
             )
             .expect("rename");
         fx.create("/Storage/vol/a");
@@ -65069,6 +66853,7 @@ mod tests {
                 at("/Storage/vol/away"),
                 RenameFlags::empty(),
                 None,
+                &|_, _| Ok(()),
             )
             .expect("rename away");
         fx.svc
@@ -65109,6 +66894,7 @@ mod tests {
                 at("/Storage/vol/gone"),
                 UnlinkFlags::empty(),
                 None,
+                &|_, _| Ok(()),
             )
             .expect("unlink");
         assert_eq!(read_fd(&h, &ctx, fd, 0, 4), Ok(b"kept".to_vec()));
@@ -65163,6 +66949,7 @@ mod tests {
             at("/Storage/vol/held"),
             UnlinkFlags::empty(),
             None,
+            &|_, _| Ok(()),
         )
         .expect("unlink");
         let next =
@@ -65432,6 +67219,7 @@ mod tests {
                 at("/Storage/vol/db.old"),
                 RenameFlags::empty(),
                 None,
+                &|_, _| Ok(()),
             )
             .expect("rename");
         let other = open_path(&h, &ctx, "/Storage/vol/db.old", rw).expect("the new name");
@@ -65562,13 +67350,27 @@ mod tests {
         let changes: Vec<_> = batch.changes().collect();
         assert!(matches!(
             changes.as_slice(),
-            [DirChange::Present(entry)] if entry.name == b"new.txt" && entry.kind == FileKind::Regular
+            [DirChange::Arrived(entry)] if entry.name == b"new.txt" && entry.kind == FileKind::Regular
         ));
         assert_eq!(
             h.waitset_wait(&ctx, set, 0, 0x1080),
             Err(Errno::TimedOut),
             "the report consumed the edge"
         );
+        let writer =
+            lease_open(&h, &ctx, "/Storage/vol/new.txt", OpenFlags::WRITE).expect("opened");
+        assert_eq!(h.fs_write(&ctx, writer, 0, 0x1000, 3), Ok(3));
+        assert_eq!(h.waitset_wait(&ctx, set, 0, 0x1080), Ok(0));
+        let bytes = read_watch_batch(&h, &ctx, fd);
+        let batch = DirChangeBatch::decode(&bytes).expect("a valid batch");
+        assert!(
+            matches!(
+                batch.changes().collect::<Vec<_>>().as_slice(),
+                [DirChange::Present(entry)] if entry.name == b"new.txt" && entry.size == 3
+            ),
+            "a name the watcher saw arrive, written, has only changed"
+        );
+        assert_eq!(h.fs_close(&ctx, writer), Ok(0));
         assert_eq!(crate::waitset::release_owned_by(fx.owner), 1);
         assert_eq!(h.fs_close(&ctx, fd), Ok(0));
     }
@@ -65800,6 +67602,7 @@ mod tests {
                 at("/Storage/vol/moved"),
                 RenameFlags::empty(),
                 None,
+                &|_, _| Ok(()),
             )
             .expect("rename");
         fx.create("/Storage/vol/moved/after.txt");
@@ -65809,7 +67612,7 @@ mod tests {
         assert_eq!(batch.status, DirWatchStatus::Changes);
         assert!(matches!(
             batch.changes().collect::<Vec<_>>().as_slice(),
-            [DirChange::Present(entry)] if entry.name == b"after.txt"
+            [DirChange::Arrived(entry)] if entry.name == b"after.txt"
         ));
         assert_eq!(crate::waitset::release_owned_by(fx.owner), 1);
         assert_eq!(h.fs_close(&ctx, sub), Ok(0));
@@ -65845,6 +67648,7 @@ mod tests {
                 at("/Storage/vol/sub"),
                 UnlinkFlags::DIRECTORY,
                 None,
+                &|_, _| Ok(()),
             )
             .expect("rmdir");
         assert_eq!(h.waitset_wait(&ctx, set, 0, 0x1080), Ok(0));
@@ -65915,6 +67719,7 @@ mod tests {
                 at("/Storage/vol/x"),
                 RenameFlags::empty(),
                 None,
+                &|_, _| Ok(()),
             )
             .expect("rename");
         assert_eq!(
@@ -65929,7 +67734,7 @@ mod tests {
         assert_eq!(batch.status, DirWatchStatus::Changes);
         assert!(matches!(
             batch.changes().collect::<Vec<_>>().as_slice(),
-            [DirChange::Present(entry)] if entry.name == b"later.txt"
+            [DirChange::Arrived(entry)] if entry.name == b"later.txt"
         ));
         assert_eq!(crate::waitset::release_owned_by(fx.owner), 1);
         assert_eq!(h.fs_close(&ctx, b), Ok(0));
@@ -66030,7 +67835,7 @@ mod tests {
         assert_eq!(batch.status, DirWatchStatus::Changes);
         assert!(matches!(
             batch.changes().collect::<Vec<_>>().as_slice(),
-            [DirChange::Present(entry)] if entry.name == b"made"
+            [DirChange::Arrived(entry)] if entry.name == b"made"
         ));
         assert_eq!(crate::waitset::release_owned_by(fx.owner), 2);
         assert_eq!(h.fs_close(&ctx, root), Ok(0));
@@ -66076,6 +67881,7 @@ mod tests {
                 at("/Storage/vol/b"),
                 RenameFlags::empty(),
                 None,
+                &|_, _| Ok(()),
             )
             .expect("rename");
         assert_eq!(
@@ -66090,7 +67896,7 @@ mod tests {
         assert_eq!(batch.status, DirWatchStatus::Changes);
         assert!(matches!(
             batch.changes().collect::<Vec<_>>().as_slice(),
-            [DirChange::Present(entry)] if entry.name == b"later.txt"
+            [DirChange::Arrived(entry)] if entry.name == b"later.txt"
         ));
         assert_eq!(crate::waitset::release_owned_by(fx.owner), 1);
         assert_eq!(h.fs_close(&ctx, fd), Ok(0));
@@ -66115,7 +67921,7 @@ mod tests {
         let batch = DirChangeBatch::decode(&batch).expect("a valid batch");
         assert!(matches!(
             batch.changes().collect::<Vec<_>>().as_slice(),
-            [DirChange::Present(entry)] if entry.name == b"kept.txt"
+            [DirChange::Arrived(entry)] if entry.name == b"kept.txt"
         ));
         assert_eq!(h.fs_close(&ctx, fd), Ok(0));
     }
@@ -66153,7 +67959,7 @@ mod tests {
             let batch = DirChangeBatch::decode(&bytes).expect("a valid batch");
             assert_eq!(batch.status, DirWatchStatus::Changes);
             for change in batch.changes() {
-                if let DirChange::Present(entry) = change {
+                if let DirChange::Arrived(entry) = change {
                     seen.push(alloc::string::String::from_utf8(entry.name.to_vec()).unwrap());
                 }
             }
@@ -67231,6 +69037,68 @@ mod tests {
         assert_eq!(calls.len(), 4);
     }
 
+    /// A directory capability is watched as its grantor, so its holder needs
+    /// no filesystem capability, while a directory of the caller's own needs
+    /// the caller's.
+    #[test]
+    fn a_directory_capability_is_watched_as_its_grantor() {
+        install_trace_filter();
+        let sink = make_sink();
+        let arch = Arc::new(TestArch::with_cpus(1));
+        let sched = make_sched(arch.clone());
+        let fx = RecordingFixture::new(RecordingFs::new(), sink);
+        let h = fx.handlers(&sched, &arch, sink);
+        let bare = make_caps_record(2, &[], sink);
+        let ctx = CallerContext {
+            task_id: SecTaskId(2),
+            caps: &bare,
+        };
+        let cap = hand_over_capability(&fx, GRANTOR, 0);
+        assert_eq!(
+            h.fs_watch(&ctx, cap, 0),
+            Err(Errno::NotImplemented),
+            "the fixture's volume keeps no change table"
+        );
+        assert_eq!(
+            fx.fs.calls(),
+            [String::from("lookup uid=4242 path=/Users/bob/dos")],
+            "listed as its grantor"
+        );
+        assert_eq!(
+            h.fs_watch_read(&ctx, cap, 0x1000, DirChangeBatch::MIN_BUFFER),
+            Err(Errno::NotFound),
+            "nothing armed"
+        );
+        let lent_nothing = hand_over_capability(&fx, &[CapabilityId::FS_CHOWN], 0);
+        assert_eq!(
+            h.fs_watch(&ctx, lent_nothing, 0),
+            Err(Errno::PermissionDenied)
+        );
+        assert_eq!(h.fs_close(&ctx, lent_nothing), Ok(0));
+        let own = fx.hand_over(
+            crate::aspace::OpenFile::new(
+                OpenBacking::opened(crate::test_bundle::opened_node(
+                    &fx.fs.volume,
+                    8,
+                    NodeKind::Directory,
+                    "/Users/bob/own",
+                )),
+                OpenFlags::READ.union(OpenFlags::DIRECTORY),
+            )
+            .expect("a description"),
+        );
+        assert_eq!(
+            h.fs_watch(&ctx, own, 0),
+            Err(Errno::PermissionDenied),
+            "a directory of its own is watched only with the filesystem capability"
+        );
+        assert_eq!(
+            fx.fs.calls().len(),
+            1,
+            "neither refusal reached the filesystem"
+        );
+    }
+
     /// A directory capability frozen without `CAP_FS_ACCESS` reaches nothing,
     /// as a descriptor acting as such an identity does nothing.
     #[test]
@@ -67813,6 +69681,7 @@ mod tests {
                 at("/Storage/vol/e"),
                 RenameFlags::empty(),
                 None,
+                &|_, _| Ok(()),
             )
             .expect("rename");
         let f = open_path(&h, &ctx, "f", OpenFlags::READ).expect("the held directory's f");
@@ -67862,6 +69731,7 @@ mod tests {
                 at("/Storage/vol/gone"),
                 UnlinkFlags::DIRECTORY,
                 None,
+                &|_, _| Ok(()),
             )
             .expect("rmdir");
         assert_eq!(h.fs_getcwd(&ctx, 0x1100, 64), Err(Errno::NotFound));
@@ -67897,6 +69767,7 @@ mod tests {
                 at("/Storage/vol/e"),
                 RenameFlags::empty(),
                 None,
+                &|_, _| Ok(()),
             )
             .expect("rename");
         h.copy_out_user(&ctx, 0x1000, b"x").expect("staged");
@@ -68020,6 +69891,7 @@ mod tests {
                 at("/Storage/vol/b"),
                 RenameFlags::empty(),
                 None,
+                &|_, _| Ok(()),
             )
             .expect("rename");
         assert_eq!(
@@ -68176,6 +70048,8 @@ mod tests {
             processes_call: RwLock::new(None),
             limits_call: RwLock::new(None),
             cache_ledgers_call: RwLock::new(None),
+            system_config: Err(Errno::NotImplemented),
+            system_config_asked: RwLock::new(alloc::vec::Vec::new()),
         }));
 
         let h = KernelSyscallHandlers::new(
@@ -68442,6 +70316,8 @@ mod tests {
             Ok(())
         }
 
+        fn process_ended(&self, _process: ProcId) {}
+
         fn attach_offered(
             &self,
             caller: &crate::fs::Principal<'_>,
@@ -68700,6 +70576,57 @@ mod tests {
             "a volume's identity is its server's, so only an attested server offers one"
         );
         assert_eq!(recorder.0.lock().offer, None);
+    }
+
+    /// An attested server's offer is held only for a process that is live and
+    /// the principal's it names: never one gone, nor another account's.
+    ///
+    /// Regression: the process and principal came from the server's frame
+    /// unchecked, so an offer for a process gone stayed held, never to be
+    /// attached.
+    #[test]
+    fn an_offer_is_held_only_for_a_live_process_of_its_principal() {
+        use tairix_abi::netattach::OFFER_GRANT_LEN;
+        install_trace_filter();
+        let sink = make_sink();
+        let arch = Arc::new(TestArch::with_cpus(1));
+        let sched = make_sched(arch.clone());
+        let publisher = tairix_abi::PublisherId::from_raw([0x53; 32]);
+        let app = tairix_abi::AppIdentity::new("os.tairix.smbfs", publisher).expect("an identity");
+        let frame = network_offer();
+        let offer_for = |owner: Option<u32>| {
+            let recorder: &'static Recording = crate::forever(Box::new(Recording::default()));
+            let caller = VolumeCaller::new(&[CapabilityId::FS_SERVE], Some(app), sink);
+            if let Some(uid) = owner {
+                let asker = crate::test_boot::claim_task();
+                let record = make_owned_caps_record(asker, uid, &[], sink)
+                    .with_proc_id(tairix_abi::ProcId::from_raw([0x11; 16]));
+                caller.table.write().insert(record).expect("inserted");
+            }
+            let h = caller.handlers(&sched, &arch, sink, recorder);
+            let ctx = caller.context();
+            h.copy_out_user(&ctx, 0x1000, &frame).expect("staged");
+            let answer = h.fsserve_offer(&ctx, 0x1000, frame.len(), 0x1800, OFFER_GRANT_LEN);
+            (answer, recorder.0.lock().offer)
+        };
+        assert_eq!(
+            offer_for(None),
+            (Err(Errno::NotFound), None),
+            "no such process"
+        );
+        assert_eq!(
+            offer_for(Some(1001)),
+            (Err(Errno::NotFound), None),
+            "another account's process"
+        );
+        // Past the check, it goes on to make its channel, which this harness
+        // has no window facility for.
+        let (answer, _) = offer_for(Some(1000));
+        assert_eq!(
+            answer,
+            Err(Errno::NotImplemented),
+            "the principal's live process passes"
+        );
     }
 
     /// An attach naming its volume `share`, shown privately.

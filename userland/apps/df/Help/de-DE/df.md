@@ -45,7 +45,9 @@ nicht verfügbar.
   Voreinstellung verbirgt.
 - `-T, --print-type` — die Dateisystemtyp-Spalte hinzufügen.
 - `-t, --type <type>` — nur Dateisysteme des Typs `type` melden
-  (wiederholbar).
+  (wiederholbar). Ein Typ wird so benannt, wie `mount` ihn
+  auflistet, oder mit einem seiner anderen Namen: `smb` und `cifs`
+  bezeichnen `smb3`.
 - `-x, --exclude-type <type>` — Dateisysteme des Typs `type`
   auslassen (wiederholbar).
 - `-i, --inodes` — Inode-Zahlen statt Blockbelegung melden.

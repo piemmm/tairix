@@ -116,6 +116,7 @@ pub mod kthread_irq;
 #[cfg(feature = "watchdog-diagnostics")]
 pub mod latency;
 pub mod launch_cache;
+pub mod lease;
 pub mod live_producer;
 pub mod loadavg;
 pub mod memmap;
@@ -123,6 +124,7 @@ pub mod memstats;
 pub mod memtest;
 pub mod msimux;
 pub mod notice;
+pub mod ntlm;
 pub mod panic;
 pub mod peerwatch;
 pub mod pipe;
@@ -197,6 +199,8 @@ pub mod test_heap;
 pub(crate) mod test_pressure;
 #[cfg(any(test, feature = "test-arch"))]
 pub mod test_sink;
+#[cfg(test)]
+pub(crate) mod test_store;
 
 // Cross-cache integration tests for the reclaimable-memory services
 // (`plans/SMARTRAM.md` SMART10): one shared pressure gauge driving the
@@ -271,6 +275,7 @@ pub use launch_cache::LaunchCache;
 pub use live_producer::{LiveDmaAlloc, LiveMemMap, LiveMmioMap, LiveSharedMem};
 pub use memmap::{MemMap, NullMemMap, NULL_MEM_MAP};
 pub use msimux::{MsiMuxLines, MsiMuxLinesError};
+pub use ntlm::{load_ntlm_store, LoadedNtlm, NtlmVerifier, NTLM_STORE};
 pub use panic::{
     fault_dump, handle_panic, panic_dump, set_stack_corruption_report, stack_corruption_dump,
     PanicContext,
@@ -330,7 +335,7 @@ pub use traps::{
     note_reschedule_ipi_sent, on_reschedule_ipi, on_timer_tick, on_user_preempt_point,
 };
 pub use useradmin::{
-    LateUsersAdmin, NullUsersAdmin, UserAdminBacking, UserAdminEngine, UsersAdmin,
+    BootAccounts, LateUsersAdmin, NullUsersAdmin, UserAdminBacking, UserAdminEngine, UsersAdmin,
     UsersAdminAlreadyInstalled, NULL_USERS_ADMIN,
 };
 pub use users::{

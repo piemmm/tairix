@@ -19,6 +19,7 @@ use tairix_abi::volume::ARCHIVE_REGION;
 use tairix_abi::DriverError;
 use tairix_bytedev::ByteDevice;
 use tairix_compress::deflate::{Deflate, Flush};
+use tairix_compress::implode;
 use tairix_fsmeta::preset::acorn;
 use tairix_fsprobe::archive::{
     ZipEnd, ZIP64_END_LEN, ZIP64_END_SIG, ZIP64_LOCATOR_SIG, ZIP_CENTRAL_SIG, ZIP_END_SIG,
@@ -42,6 +43,10 @@ const CENTRAL_LEN: usize = 46;
 
 /// General-purpose flag: the member is encrypted.
 const FLAG_ENCRYPTED: u16 = 1 << 0;
+/// General-purpose flags of an imploded member: an 8 KiB dictionary, and
+/// three trees.
+const FLAG_IMPLODE_LARGE_WINDOW: u16 = 1 << 1;
+const FLAG_IMPLODE_LITERAL_TREE: u16 = 1 << 2;
 /// General-purpose flag: a data descriptor follows the member's bytes.
 const FLAG_DESCRIPTOR: u16 = 1 << 3;
 /// A data descriptor's signature.
@@ -55,6 +60,8 @@ const FLAG_UTF8: u16 = 1 << 11;
 const METHOD_STORED: u16 = 0;
 /// Compression method: deflate.
 const METHOD_DEFLATE: u16 = 8;
+/// Compression method: PKZIP 1's imploding.
+const METHOD_IMPLODED: u16 = 6;
 /// Compression method: bzip2.
 const METHOD_BZIP2: u16 = 12;
 
@@ -488,6 +495,13 @@ impl Record {
             },
             METHOD_BZIP2 => Coding::Bzip2 {
                 packed: self.packed,
+            },
+            METHOD_IMPLODED => Coding::Imploded {
+                packed: self.packed,
+                flags: implode::Flags {
+                    large_window: self.flags & FLAG_IMPLODE_LARGE_WINDOW != 0,
+                    literal_tree: self.flags & FLAG_IMPLODE_LITERAL_TREE != 0,
+                },
             },
             _ => refused(DriverError::Unsupported),
         }
@@ -969,9 +983,10 @@ impl Zip {
                 Coding::Stored => Some((METHOD_STORED, VERSION)),
                 Coding::Deflate { .. } => Some((METHOD_DEFLATE, VERSION)),
                 Coding::Bzip2 { .. } => Some((METHOD_BZIP2, VERSION_BZIP2)),
-                // A member this driver cannot read keeps its record's own
-                // method, flags, stamp and version over the same coded bytes.
-                Coding::Refused { .. } => {
+                // A member this driver cannot read, or does not write, keeps
+                // its record's own method, flags, stamp and version over the
+                // same coded bytes.
+                Coding::Refused { .. } | Coding::Imploded { .. } => {
                     // Its name is written as the tree spells it, in UTF-8.
                     central.flags = central.notes.flags | FLAG_UTF8;
                     central.dos_time = central.notes.dos_time;

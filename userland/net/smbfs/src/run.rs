@@ -46,7 +46,7 @@ mod program {
     use tairix_hash::{BuildFastHash, BuildSipHash13};
     use tairix_inline::ArrayString;
     use tairix_log::{Event, EventId, Field, Level};
-    use tairix_procinfo::{BoundedTransport, ConfigReading, IpcTransport, ANSWER_WITHIN_NS};
+    use tairix_procinfo::{ConfigReading, IpcTransport};
     use tairix_reclaim::PinnedShare;
     use tairix_resolver::RtDnsTransport;
     use tairix_rt::shm::ServeWindow;
@@ -172,9 +172,9 @@ mod program {
         floor: Arc<FloorDesk>,
     }
 
-    /// Reads the machine's SMB floor off the loop: the configuration query
-    /// waits on the information service and the volume holding the store,
-    /// neither of which the shares' traffic may wait on.
+    /// Reads the machine's SMB floor off the loop: the configuration read
+    /// waits on the volume holding the store, which the shares' traffic may
+    /// not wait on.
     type FloorDesk = Worker<bool, (), ConfigReading>;
 
     /// The floor desk's body over whether the last read was refused: the
@@ -182,10 +182,7 @@ mod program {
     /// before the root holding it is served, or, recorded once a run of them,
     /// where it cannot be read or understood.
     fn read_floor(refusing: &mut bool, (): &mut ()) -> ConfigReading {
-        let transport = BoundedTransport {
-            within_ns: ANSWER_WITHIN_NS,
-        };
-        let reading = tairix_procinfo::config_reading(&transport);
+        let reading = tairix_procinfo::config_reading();
         if tairix_procinfo::refusal_began(refusing, &reading) {
             record(
                 CONFIG_REFUSED,
@@ -597,8 +594,8 @@ mod program {
                     .is_ok()
             });
         if !threaded {
-            // Unthreaded, it reads on the loop within its bound: slower, never
-            // wrong. A worker whose answers no wake would bring is let go.
+            // Unthreaded, it reads on the loop: slower, never wrong. A worker
+            // whose answers no wake would bring is let go.
             floor.stop();
             record(
                 FLOOR_UNTHREADED,

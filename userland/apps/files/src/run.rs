@@ -2065,6 +2065,7 @@ mod program {
                 // Asked by no file manager.
                 WindowAnswer::OfferedFile(_)
                 | WindowAnswer::PickedName { .. }
+                | WindowAnswer::PickedPath { .. }
                 | WindowAnswer::PickedFile { .. }
                 | WindowAnswer::Clipboard { .. }
                 | WindowAnswer::Terrain { .. }
@@ -10837,6 +10838,7 @@ mod program {
             | WindowEvent::PickCancelled { .. }
             | WindowEvent::FolderPicked { .. }
             | WindowEvent::SubtreePicked { .. }
+            | WindowEvent::PathPicked { .. }
             | WindowEvent::DocumentsFolder { .. }
             | WindowEvent::DocumentsFolderRefused { .. }
             // A drag's reports, and a save's offers, are answered where every

@@ -4,7 +4,7 @@ configure — lire et régler les paramètres de la machine
 
 ## SYNOPSIS
 
-`configure [<key> [<value> [<key> <value>]...]]`
+`configure [<key> [<value> [<key> <value>]...] [--expect <key>=<value>]...]`
 
 ## DESCRIPTION
 
@@ -40,6 +40,11 @@ change rien.
   bureau après l'authentification, et se replie sur la connexion texte
   sur une machine qui ne peut en exécuter aucune ; `text` lance le shell
   du compte — le bureau ne s'exécute que depuis une connexion graphique.
+- `os.hostname` — un nom d'hôte, tel que `desk` ou `desk.example.org` :
+  le nom de cet ordinateur, `tairix` par défaut. Les réseaux réglés pour
+  publier annoncent l'ordinateur sous la première étiquette du nom, et
+  son serveur de fichiers répond à cette étiquette ; tous deux suivent
+  un changement aussitôt.
 - `cache.all` — `on` ou `off` : le commutateur de cache principal. `on`
   (la valeur par défaut) laisse chaque classe de cache ci-dessous
   suivre son propre réglage ; `off` est un plafond qui désactive tout
@@ -209,8 +214,45 @@ car la pile n'a aucun message qui retire une interface. Une interface
 enregistrée sans `match.mac` ni `match.node` ne peut jamais être liée à
 un périphérique ; elle est donc enregistrée, et le refus est énoncé.
 
+Une clé absente des deux listes est cherchée dans un troisième registre :
+les dossiers que cet ordinateur partage sur le réseau, conservés dans
+`/System/Settings/Sharing/shares.conf`. Ses clés s'écrivent
+`share.<id>.<setting>`, où `<id>` est un nom court que vous choisissez
+pour le partage — au plus 16 lettres minuscules, chiffres et `-` — et
+`<setting>` l'un des noms suivants :
+
+- `name` — le nom par lequel les autres ordinateurs atteignent le partage :
+  au plus 80 caractères, aucun de `\ / : * ? " < > |`, sans `$` final, et
+  distinct du nom de tout autre partage, quelle que soit la casse de l'un
+  ou de l'autre.
+- `path` — le dossier partagé, sous `/Users` ou `/Storage`.
+- `user.<uid>` — `rw`, `ro` ou `none` : jusqu'où s'étend l'accès au partage
+  du compte ayant cet identifiant d'utilisateur.
+- `group.<gid>` — de même pour les membres de ce groupe.
+- `others` — de même pour tout autre compte.
+
+L'entrée propre à un compte décide jusqu'où s'étend son accès à un
+partage ; à défaut, l'entrée la plus généreuse parmi celles de ses
+groupes ; à défaut encore, `others` ; et à défaut de celle-ci, il n'a
+aucun accès. Un partage ne fait jamais que restreindre ce qu'un compte
+peut faire : un fichier que le compte ne peut pas modifier reste inchangé
+dans un partage où il peut écrire.
+
+Tout compte peut lire les partages ; seul un administrateur peut les
+modifier. Comme les paramètres réseau, ils n'ont pas de valeur par défaut :
+une valeur vide supprime donc un paramètre, et un partage dont tous les
+paramètres sont supprimés n'est plus partagé. Chaque partage exige un nom
+et un dossier : une modification qui laisserait un partage sans nom ou
+sans dossier est refusée et rien n'est enregistré.
+
 ## OPTIONS
 
+- `--expect <key>=<value>` — ne modifier `<key>` que tant que sa valeur
+  est encore `<value>`. Si une autre modification l'a changée depuis,
+  absolument rien n'est modifié, et `configure` indique quels paramètres
+  ont changé et ce qu'ils valent maintenant. Donnez-en une pour chaque
+  clé dont la valeur actuelle a servi à décider la modification ; la clé
+  doit être l'une de celles que règle la ligne de commande.
 - `-h, -?` — afficher l'aide courte de cette commande.
 
 ## EXAMPLES
@@ -237,6 +279,12 @@ un périphérique ; elle est donc enregistrée, et le refus est énoncé.
   — faire passer `wan` de l'adressage statique à DHCP.
 - `configure wan.dns.servers 9.9.9.9,2001:db8::53` — définir les
   serveurs DNS récursifs à utiliser sur `wan`.
+- `configure --expect smb.dialect.floor=3.0 smb.dialect.floor 3.1.1` —
+  relever le plancher SMB, sauf si quelqu'un d'autre l'a modifié avant.
+- `configure share.photos.name 'Family Photos' share.photos.path /Users/ada/Pictures share.photos.others ro`
+  — partager un dossier que tout compte peut lire.
+- `configure share.photos.user.1001 rw` — permettre au compte ayant
+  l'identifiant d'utilisateur 1001 de modifier les fichiers de ce partage.
 
 ## EXIT STATUS
 
@@ -246,8 +294,9 @@ un périphérique ; elle est donc enregistrée, et le refus est énoncé.
   l'appelant ne peut pas modifier les paramètres de la machine, ou ne
   peut pas lire ses paramètres réseau), la clé est inconnue, la valeur est
   hors de l'ensemble de la clé, la modification laisserait la
-  configuration réseau incohérente, ou la sortie n'a pas pu être délivrée.
-  Une ligne de commande non comprise sort aussi avec `1`.
+  configuration réseau ou les partages incohérents, un paramètre n'avait
+  plus la valeur que nommait un `--expect`, ou la sortie n'a pas pu être
+  délivrée. Une ligne de commande non comprise sort aussi avec `1`.
 
 ## ENVIRONMENT
 

@@ -945,7 +945,9 @@ catalog (a `none` pseudo filesystem) included, and a withheld volume with `-`
 for every figure, as GNU writes one it does not know. Each hidden count is
 noted on fd 3 (`fs.mounts_omitted`, `fs.private_mounts_omitted`,
 `AGENTS.md` §20.1).
-`-T`/`-t`/`-x` add and filter by filesystem type, `-i` reports inode
+`-T`/`-t`/`-x` add and filter by filesystem type — a type named exactly as
+listed or by another of its spellings (`FormatName::aliases`: `smb` and
+`cifs` for `smb3`, as `mount.cifs` writes them) — `-i` reports inode
 counts (a dynamic-inode volume reports the honest zeros), `-P` selects
 the POSIX portable wording, `--total` appends a summed row, `-l` leaves
 out the network shares, and
@@ -1144,8 +1146,8 @@ every locale's `OPTIONS` section documents exactly the parser's switches
 ## `configure` — read and set the machine's settings (`userland/apps/configure`)
 
 The `sysctl`-shaped settings command over the machine configuration,
-`system.conf`, and each interface's network configuration, `network.conf`.
-With no operand it lists every setting of the closed registry with its
+`system.conf`, each interface's network configuration, `network.conf`, and
+the folders this computer shares, `shares.conf`. With no operand it lists every setting of the closed registry with its
 current value; with a key it shows that setting; with a key and a value it
 changes it:
 
@@ -1156,14 +1158,18 @@ configure os.loginType graphical   # set it (boot to the graphical login)
 configure cache.all off            # disable every memory cache system-wide
 configure cache.filesystem off     # disable only the filesystem cache
 configure wan.ipv4.address         # show an interface's configured address
+configure share.photos.name 'Family Photos' share.photos.path /Users/ada/Pictures \
+          share.photos.group.100 ro       # share a folder, read-only to group 100
+configure --expect cache.all=on cache.all off   # only if still on
 ```
 
 The document's grammar, closed key registry, fail-closed parse, and canonical
 render are the shared `lib/sysconfig` engine (`docs/src/lib/sysconfig.md`) —
 the same engine every consumer reads through, so the tool and those readers
 can never diverge. Each document has the image's default and the
-administrator's layer, which replaces it whole once it exists; the tool reads
-the machine configuration's layers itself, and the settings service
+administrator's layer, which replaces it whole once it exists; the kernel
+answers the machine configuration and the shares as they stand
+(`system_config_read`), and the settings service
 (`docs/src/userland/settingsd.md`) reads the network configuration and makes
 every change, to the document as it stands, for a caller holding
 `CAP_SETTINGS_WRITE`. An unknown key, a value outside its key's closed set, or
@@ -1189,18 +1195,39 @@ listing shows only the settings that are set and showing one that is not
 answers with an empty line rather than inventing a value; reading or changing
 it needs an elevated administrator, since it names each interface's hardware
 and this machine's addresses, and anyone else's listing shows the machine
-settings and says the network ones are not shown.
+settings and the shares and says the network ones are not shown.
 
-Both registries are settable. Every pair is checked against each document as
+A key in neither is read against a third: the `share.<id>.<key>` keys of the
+shares document, whose grammar is the shared `lib/shareconfig` engine
+(`docs/src/lib/shareconfig.md`). A share is keyed by a short id, so its name,
+which may hold spaces, is the value of `share.<id>.name`; its folder is
+`share.<id>.path`, and `share.<id>.user.<uid>`, `share.<id>.group.<gid>` and
+`share.<id>.others` say how far an account, a group and everyone else reach it
+(`rw`, `ro` or `none`). Anyone may read the shares; only an elevated
+administrator changes them.
+
+Every registry is settable. Every pair is checked against each document as
 it stands before anything is changed, and only a document the invocation
-actually names is changed. Because the per-interface registry
-has no defaults, a setting is *removed* rather than reset, and the **empty
-value** is that spelling (`configure wan.ipv4.address ""`): no key in that
-registry accepts an empty value, so it cannot be mistaken for setting one.
+actually names is changed. Because the per-interface and share registries
+have no defaults, a setting is *removed* rather than reset, and the **empty
+value** is that spelling (`configure wan.ipv4.address ""`): no key in either
+registry accepts an empty value, so it cannot be mistaken for setting one. A
+share left with no key is removed.
 That is what lets one invocation move an interface from a static address to
 DHCP — a change neither half of which is a document the parser would accept
 on its own — and the whole edited document is checked at the commit, so a
 change that would leave it inconsistent is refused rather than written.
+
+`--expect <key>=<value>` makes a change against a reading: each expected
+value travels with its setting to the settings service, which compares it
+with the document as it stands under the same lock that writes it and
+refuses the whole change, `Errno::Stale`, if any no longer holds — so a
+surface that staged a change (the Settings application's Apply passes one
+for every changed key) never overwrites one another landed meanwhile.
+`configure` then reads the document again and names each setting that
+moved with the value it now holds. An expectation must name a key the
+command line sets, once; an unset per-interface key is expected as the
+empty value.
 
 A saved change is then handed to the running network stack over its
 capability-gated admin surface, from the document the service wrote, so it
@@ -1218,13 +1245,13 @@ to a device.
 
 The pure grammar/engine core is host-tested with the settings service's own
 engine driven in-process over an in-memory volume; the `Run` binary wires the
-VFS, the service, the shared own-bundle help source, and the inherited
-standard output. Manifest: `CAP_CONSOLE_WRITE` (the listing and short help),
-`CAP_FS_ACCESS` (the machine configuration and the bundle's own `Help/` tree),
+kernel's `system_config_read`, the service, the shared own-bundle help
+source, and the inherited standard output. Manifest: `CAP_CONSOLE_WRITE` (the
+listing and short help), `CAP_FS_ACCESS` (the bundle's own `Help/` tree),
 `CAP_SETTINGS_WRITE` (the settings service) and `CAP_NET_ADMIN` (the running
-stack) — so an ordinary account lists the machine settings, and a change from
-anyone but an elevated administrator is refused with its reason (fail closed,
-nothing applied). Exit status: `0` success, `1` a read, change or output
+stack) — so an ordinary account lists the machine settings and the shares,
+and a change from anyone but an elevated administrator is refused with its
+reason (fail closed, nothing applied). Exit status: `0` success, `1` a read, change or output
 failure or a usage error (unknown key / out-of-set value included).
 
 ## `blendcheck` — the display engine's blend beside the desktop's own (`userland/apps/blendcheck`)
@@ -2193,12 +2220,17 @@ never guessed). Cell widths are measured through the shared
 `tairix_vt::str_width` table, so a double-width glyph never shifts a
 column. The long format
 prints the ten-character mode string (`d` for a directory, `-`
-otherwise, followed by the nine `rwx` permission bits), the numeric
-owner and group (omitted under `-g` / `-o`; account-name resolution
-would demand the capability-gated user database, so the GNU numeric
-fallback is the output), an optional `--author` column (the owning user
+otherwise, followed by the nine `rwx` permission bits), the owner and
+group (omitted under `-g` / `-o`) by name — names left-aligned, an id
+no account or group names shown right-aligned as its number, and every
+id by number under `-n` — an optional `--author` column (the owning user
 repeated, since there is no separate author), the size right-aligned
-across the block, a timestamp, then the name. `-G` / `--no-group` drops
+across the block, a timestamp, then the name. The names come from the
+ungated user and group directories (`tairix_procinfo::user_names` /
+`group_names`), asked only for the columns shown and only for ids the
+listing has not yet met, so a recursive listing reads each directory
+once per new owner rather than once per folder; a listing that cannot
+reach the directories shows numbers. `-G` / `--no-group` drops
 the group column without selecting the long format (unlike `-o`). The
 timestamp is the
 modified time by default; `-c`, `-u`, and `--time` choose which of the

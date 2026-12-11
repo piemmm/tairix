@@ -44,7 +44,8 @@ estão disponíveis.
 - `-T, --print-type` — acrescentar a coluna do tipo de sistema de
   ficheiros.
 - `-t, --type <type>` — reportar apenas sistemas de ficheiros do tipo
-  `type` (repetível).
+  `type` (repetível). Um tipo indica-se tal como o `mount` o lista ou
+  por outro dos seus nomes: `smb` e `cifs` designam `smb3`.
 - `-x, --exclude-type <type>` — omitir sistemas de ficheiros do tipo
   `type` (repetível).
 - `-i, --inodes` — reportar contagens de inodes em vez do uso de

@@ -5598,6 +5598,51 @@ fn a_subtree_pick_shares_the_folder_shown_but_never_the_top_level() {
     assert_eq!(picker.window_of(pick), None);
 }
 
+/// A folder-path pick names the folder shown and opens nothing, never names
+/// the top level, and is cancelled like any other.
+#[test]
+fn a_folder_path_pick_names_the_folder_shown_and_opens_nothing() {
+    let (mut shell, mut comp) = headless_desktop();
+    let mut picker = SessionPicker::new(TreeSource::fixture);
+    let (pick, wm) = picker
+        .begin(&ask(7, &PickPurpose::FolderPath), &mut shell, &mut comp)
+        .expect("accepted");
+    assert_eq!(task_title(&shell, wm), "view \u{2014} Choose a folder: /");
+    let down = pressed(KeyValue::Named(NamedKeyCode::Down));
+    let enter = pressed(KeyValue::Named(NamedKeyCode::Enter));
+    assert_eq!(
+        key(&mut picker, pick, &enter, &mut shell, &mut comp),
+        None,
+        "the top level is not named"
+    );
+    assert!(picker.window_of(pick).is_some(), "and the picker stays up");
+    key(&mut picker, pick, &down, &mut shell, &mut comp);
+    key(&mut picker, pick, &enter, &mut shell, &mut comp);
+    key(&mut picker, pick, &down, &mut shell, &mut comp);
+    assert_eq!(
+        key(&mut picker, pick, &enter, &mut shell, &mut comp),
+        Some(PickStep::Path {
+            pick,
+            for_window: 7,
+            path: String::from("/Docs"),
+        }),
+        "the folder shown is named, with nothing opened"
+    );
+    assert_eq!(picker.window_of(pick), None);
+
+    let (pick, _) = picker
+        .begin(&ask(7, &PickPurpose::FolderPath), &mut shell, &mut comp)
+        .expect("asked again");
+    let escape = pressed(KeyValue::Named(NamedKeyCode::Escape));
+    assert_eq!(
+        key(&mut picker, pick, &escape, &mut shell, &mut comp),
+        Some(PickStep::Cancelled {
+            pick,
+            for_window: 7,
+        })
+    );
+}
+
 /// A folder handed over is writable only for a requester that edits
 /// documents, and none is opened as a save is.
 #[test]
@@ -12314,12 +12359,15 @@ fn connected_network() -> tairix_abi::switchboard_ipc::NetworkReport {
         prefix: 24,
         state: NetAddrState::Preferred,
         addr,
+        temporary: false,
     };
     NetworkReport::measured(&[NetInterfaceStateRecord {
         name,
+        kind: tairix_abi::net_ipc::NetIfKind::Ethernet,
         link_up: true,
         addr_count: 1,
         addrs,
+        discovery: tairix_abi::net_ipc::DiscoveryPosture::Browse,
     }])
 }
 

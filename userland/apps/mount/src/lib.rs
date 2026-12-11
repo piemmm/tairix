@@ -1,5 +1,5 @@
-//! TAIRiX `mount` — list the mounted filesystems, mount a disk image, and
-//! answer for the writes a volume holds.
+//! TAIRiX `mount` — list the mounted filesystems, mount a disk image or a
+//! network share, and answer for the writes a volume holds.
 //!
 //! With no operands `mount` lists the mount table through the System
 //! Information API's ungated `MOUNT_LIST` and `VIEW_LIST` queries, one
@@ -7,7 +7,10 @@
 //! `--list-held` only those of volumes holding writes awaiting an answer.
 //! With an `IMAGE` operand it mounts the volume that disk-image file holds,
 //! privately, for the user who runs it — at `/Storage/NAME`, and at a
-//! `TARGET` directory too when one is given (`plans/DISK-IMAGES.md`).
+//! `TARGET` directory too when one is given (`plans/DISK-IMAGES.md`). With a
+//! `//HOST/SHARE` operand it has the network-share service serve that share
+//! and attaches the volume it offers, signed in as the user names or as the
+//! user who runs it (`plans/SMB.md`).
 //! `--replay-held NAME` and `--discard-held NAME` answer for the writes a
 //! re-inserted volume holds while nothing proves its medium the one they were
 //! made on (`docs/src/filesystem/drives.md` §8). The kernel recognises the
@@ -19,7 +22,8 @@
 //!
 //! * [`Transport`](tairix_procinfo::Transport) — the list queries, shared
 //!   with the other `sysinfo` clients.
-//! * [`Mounter`] — the image mount and the answers, and how a name is read.
+//! * [`Mounter`] — the image mount, the share's serving, attach and detach,
+//!   the answers, and how a name is read; and the sign-in the share asks.
 //! * [`HelpSource`](tairix_help::HelpSource) — the bundle's own `Help/` tree,
 //!   for the short help.
 //!

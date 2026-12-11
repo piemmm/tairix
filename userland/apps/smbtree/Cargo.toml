@@ -24,18 +24,16 @@ path = "src/run.rs"
 [dependencies]
 # The share and discovery vocabularies, and the advisory records on fd 3.
 tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
-# The `Output` streams, the getopt scanner, the one rule for showing a
-# stranger's text, and the erased buffer a password is held in.
+# The `Output` streams, the getopt scanner, and the one rule for showing a
+# stranger's text.
 tairix-util = { path = "../../../lib/util", version = "=0.0.0" }
 # The catalogue of storage the network offers, and the session it browses in.
 tairix-discovery = { path = "../../../lib/discovery", version = "=0.0.0" }
-# The network-share service's client, the host a command line names, and the
-# credentials file.
+# The network-share service's client, the sign-in and the credentials file.
 tairix-netshare = { path = "../../../lib/netshare", version = "=0.0.0" }
 # The one help engine behind `-?`/`--help`.
 tairix-help = { path = "../../../lib/help", version = "=0.0.0" }
-# The caller's own account name, read from the account directory, and the
-# one way a line is written.
+# The one way a line is written.
 tairix-procinfo = { path = "../../../lib/procinfo", version = "=0.0.0" }
 
 # For the freestanding `Run` binary only: the runtime, and each client's
@@ -43,7 +41,6 @@ tairix-procinfo = { path = "../../../lib/procinfo", version = "=0.0.0" }
 [target.'cfg(target_os = "none")'.dependencies]
 tairix-rt = { path = "../../../lib/rt", version = "=0.0.0", optional = true }
 tairix-help = { path = "../../../lib/help", version = "=0.0.0", features = ["rt"] }
-tairix-procinfo = { path = "../../../lib/procinfo", version = "=0.0.0", features = ["program"] }
 tairix-discovery = { path = "../../../lib/discovery", version = "=0.0.0", features = ["program"] }
 tairix-netshare = { path = "../../../lib/netshare", version = "=0.0.0", features = ["program"] }
 

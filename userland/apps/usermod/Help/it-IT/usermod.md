@@ -5,12 +5,13 @@ usermod — modificare un account utente
 ## SYNOPSIS
 
 `usermod [-c COMMENT] [-d HOME] [-s SHELL] [-g GID] [-G LIST] [-L | -U]
-[--grants LIST] [--] NAME`
+[--grants LIST] [--smb-sign-in on|off] [--] NAME`
 
 ## DESCRIPTION
 
-Cambia i campi d'identità di un account, il suo stato di blocco o il suo
-tetto di capacità. Modificare un account è un'operazione amministrativa: il
+Cambia i campi d'identità di un account, il suo stato di blocco, il suo
+tetto di capacità o il permesso di accedere alle cartelle condivise di
+questo computer. Modificare un account è un'operazione amministrativa: il
 database rifiuta un chiamante privo della capacità di amministrazione degli
 utenti.
 
@@ -21,15 +22,21 @@ elenca è rifiutato prima di inviare alcunché.
 
 Ogni opzione è una propria operazione del database, applicata una per volta
 e per intero o per nulla. Una riga che ne chiede diverse ne emette diverse,
-in un ordine fisso — campi, poi capacità, poi blocco — e si ferma al primo
-rifiuto, nominando il passo e avvertendo che una modifica precedente può già
-essere in vigore.
+in un ordine fisso — campi, capacità, blocco, poi accesso SMB — e si ferma
+al primo rifiuto, nominando il passo e avvertendo che una modifica
+precedente può già essere in vigore.
 
 `-G` sostituisce l'intero insieme supplementare invece di aggiungervisi: il
 database prende insiemi interi, e un'aggiunta fondata su una lettura vecchia
 sarebbe peggio di una sostituzione esplicita. `--grants` è un concetto
 proprio di TAIRiX, scritto solo in forma lunga; il database rifiuta ogni
 capacità che l'account chiamante non possiede.
+
+`--smb-sign-in on` permette all'account di accedere alle cartelle condivise
+di questo computer. Richiede un account attivo su un disco di sistema
+cifrato. L'account potrà accedere solo dopo la prossima digitazione della
+sua password — durante un accesso, uno sblocco o un'elevazione dei
+privilegi. `--smb-sign-in off` revoca il permesso.
 
 `--` termina l'analisi delle opzioni: ogni argomento successivo è un operando.
 
@@ -46,6 +53,8 @@ capacità che l'account chiamante non possiede.
 - `-U, --unlock` — consentirlo di nuovo.
 - `--grants LIST` — i nomi di capacità separati da virgole che formano
   l'intero tetto. Un elenco vuoto lo azzera.
+- `--smb-sign-in on|off` — se l'account può accedere alle cartelle
+  condivise di questo computer.
 - `-h, -?, --help` — mostrare l'aiuto breve proprio di questo comando.
 
 ## EXAMPLES
@@ -53,6 +62,8 @@ capacità che l'account chiamante non possiede.
 - `usermod -c 'Ada Lovelace' ada` — impostare il nome completo dell'account.
 - `usermod -L ada` — bloccare l'account.
 - `usermod --grants LIST` — sostituire il tetto di capacità.
+- `usermod --smb-sign-in on ada` — consentire all'account di accedere alle
+  cartelle condivise.
 
 ## EXIT STATUS
 

@@ -216,7 +216,7 @@ impl FrameRing {
 
     /// Present `damage` as window `window`'s next frame, which `draw` brings
     /// up to date given its index in the region and the ring's record,
-    /// answering whether it was drawn.
+    /// answering the present's serial, or `None` where nothing was drawn.
     ///
     /// The session reads the frame a present names until a later present
     /// replaces it, so while the window's last present is unanswered both
@@ -234,16 +234,15 @@ impl FrameRing {
         window: u64,
         damage: DamageList,
         draw: impl FnOnce(usize, Owed<'_>) -> Result<(), Errno>,
-    ) -> Result<bool, Errno> {
+    ) -> Result<Option<u64>, Errno> {
         let Some(index) = Self::reserve(client, window, self.back)? else {
-            return Ok(false);
+            return Ok(None);
         };
         draw(
             index,
             (&mut self.stale, &mut self.view_stale, &mut self.changed),
         )?;
-        self.commit(client, window, index, damage)?;
-        Ok(true)
+        self.commit(client, window, index, damage).map(Some)
     }
 
     /// The frame window `window`'s next present is drawn into, the ring's
