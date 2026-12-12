@@ -20,6 +20,13 @@ pub const VOLUME: [u8; 16] = [7; 16];
 /// The folder delegated.
 pub const ROOT: u64 = 1;
 
+/// The volume's allocation unit, in bytes.
+const UNIT: u32 = 4096;
+/// The units the volume leaves the caller.
+const AVAILABLE_UNITS: u64 = 400;
+/// The longest any file grows: the room the volume leaves the caller.
+pub const ROOM: u64 = AVAILABLE_UNITS * UNIT as u64;
+
 #[derive(Clone, Debug)]
 pub struct MemNode {
     kind: FileKind,
@@ -91,6 +98,20 @@ fn times(secs: i64) -> NodeTimes {
         modified: Time64::from_secs(secs + 1),
         accessed: Time64::from_secs(secs + 2),
         changed: Time64::from_secs(secs + 3),
+    }
+}
+
+/// Lengthen `data` with zeros to `end` bytes, refusing a file longer than the
+/// room the volume leaves the caller as a full volume refuses it.
+fn lengthen(data: &mut Vec<u8>, end: u64) -> Result<(), Errno> {
+    if end > ROOM {
+        return Err(Errno::NoSpace);
+    }
+    let end = usize::try_from(end).map_err(|_| Errno::NoSpace)?;
+    if tairix_util::fallible::grow_to(data, end, 0) {
+        Ok(())
+    } else {
+        Err(Errno::OutOfMemory)
     }
 }
 
@@ -404,17 +425,17 @@ impl Fs for MemoryFs {
         let mut nodes = self.nodes.borrow_mut();
         let data = &mut nodes.get_mut(&node.id).ok_or(Errno::Stale)?.data;
         let start = usize::try_from(offset).map_err(|_| Errno::NoSpace)?;
-        if data.len() < start + bytes.len() {
-            data.resize(start + bytes.len(), 0);
-        }
-        data[start..start + bytes.len()].copy_from_slice(bytes);
+        let end = start.checked_add(bytes.len()).ok_or(Errno::NoSpace)?;
+        lengthen(data, end as u64)?;
+        data[start..end].copy_from_slice(bytes);
         Ok(bytes.len())
     }
 
     fn truncate(&self, node: &MemRef, size: u64) -> Result<(), Errno> {
         let mut nodes = self.nodes.borrow_mut();
         let data = &mut nodes.get_mut(&node.id).ok_or(Errno::Stale)?.data;
-        data.resize(usize::try_from(size).map_err(|_| Errno::NoSpace)?, 0);
+        lengthen(data, size)?;
+        data.truncate(usize::try_from(size).map_err(|_| Errno::NoSpace)?);
         Ok(())
     }
 
@@ -440,7 +461,7 @@ impl Fs for MemoryFs {
     }
 
     fn volume(&self, _node: &MemRef) -> Result<(u32, u64, u64, u64), Errno> {
-        Ok((4096, 1000, 500, 400))
+        Ok((UNIT, 1000, 500, AVAILABLE_UNITS))
     }
 
     fn list(&self, dir: &MemRef, restart: bool, out: &mut Vec<Listed>) -> Result<(), Errno> {

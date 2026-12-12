@@ -70,8 +70,9 @@ tairix-procinfo = { path = "../../../lib/procinfo", version = "=0.0.0", optional
 tairix-caps = { path = "../../../lib/caps", version = "=0.0.0" }
 
 [dev-dependencies]
-# The fuzz harness draws its inputs through the shared seed/budget seam.
-# Test scaffolding only; never in a TAIRiX build.
+# The fuzz harness draws its inputs through the shared seed/budget seam, and
+# the unit tests refuse the front's allocations through its meter. Test
+# scaffolding only; never in a TAIRiX build.
 tairix-fuzzseed = { path = "../../../tests/fuzzseed", version = "=0.0.0" }
 # This crate with its consistency oracle switched on, for the fuzz harness.
 tairix-discoveryd = { path = ".", version = "=0.0.0", default-features = false, features = ["test-support"] }

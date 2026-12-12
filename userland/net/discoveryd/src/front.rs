@@ -49,6 +49,7 @@ use tairix_abi::discovery_ipc::{
     encode_doorbell, encode_id_reply, Change, DiscoveryRequest, Entry, Query, ServiceTypeField,
     Standing, Transport, PUBLISH_ACCOUNT_BURST, PUBLISH_ACCOUNT_RATE, REQUESTS_PER_ACCOUNT,
 };
+use tairix_abi::ipc::IPC_MEMORY_RETRY_NS;
 use tairix_abi::net::{
     SocketAddr, SocketDatagram, SocketDelivery, SocketId, SocketLinkEvent, SocketStreamEvent,
     SocketType, StreamCloseReason, WatchedEndpoint,
@@ -634,6 +635,9 @@ pub struct Front<L: SessionLauncher, S: Sink + Clone, H: Host> {
     /// The last reading of the interfaces failed: when they are read again,
     /// and how long the wait was. Nothing is announced until one succeeds.
     interfaces_retry: Option<(u64, u64)>,
+    /// A publication had no room to record what it was asked as, so was not
+    /// asked: when a sync asks it again, if none has by then.
+    publish_retry: Option<u64>,
     /// The claim the next host or publish frame is sent under: never reused,
     /// so a report on an older one is known for what it is.
     next_claim: u64,
@@ -719,6 +723,7 @@ impl<L: SessionLauncher, S: Sink + Clone, H: Host> Front<L, S, H> {
             hostname: None,
             interfaces: Vec::new(),
             interfaces_retry: None,
+            publish_retry: None,
             next_claim: 1,
             retiring: None,
             retired: false,
@@ -757,6 +762,7 @@ impl<L: SessionLauncher, S: Sink + Clone, H: Host> Front<L, S, H> {
             self.sessions.retry_at(),
             retire,
             self.interfaces_retry.map(|(at, _)| at),
+            self.publish_retry,
         ]
         .into_iter()
         .flatten()
@@ -764,9 +770,10 @@ impl<L: SessionLauncher, S: Sink + Clone, H: Host> Front<L, S, H> {
     }
 
     /// Do whatever `now` has reached: start and key a decoder that is due,
-    /// give a live one the tick its deadline asks for, offer again the
-    /// doorbells the kernel had no memory for once their pause has run, and
-    /// record the doorbells given up on.
+    /// give a live one the tick its deadline asks for, ask again for a
+    /// publication that had no room to be recorded, offer again the doorbells
+    /// the kernel had no memory for once their pause has run, and record the
+    /// doorbells given up on.
     ///
     /// # Errors
     ///
@@ -799,7 +806,11 @@ impl<L: SessionLauncher, S: Sink + Clone, H: Host> Front<L, S, H> {
         if due && self.may_tick() {
             self.tick(now);
         }
-        if expired {
+        let publish_due = self.publish_retry.is_some_and(|at| now >= at);
+        if publish_due {
+            self.publish_retry = None;
+        }
+        if expired || publish_due {
             self.sync(now);
         }
         if self.interfaces_retry.is_some_and(|(at, _)| now >= at) {
@@ -1711,7 +1722,7 @@ impl<L: SessionLauncher, S: Sink + Clone, H: Host> Front<L, S, H> {
     /// `interface`, under the record host frame `host` claimed there; `false`
     /// when its queue filled. It is recorded first, so the decoder's report
     /// on it always finds it; with no room to record it, it is asked at the
-    /// next sync instead.
+    /// next sync instead, which a memory retry brings about at the latest.
     fn send_publish(
         &mut self,
         now: u64,
@@ -1749,6 +1760,8 @@ impl<L: SessionLauncher, S: Sink + Clone, H: Host> Front<L, S, H> {
             label: ArrayVec::new(),
         };
         if publication.set(asked).is_err() {
+            self.publish_retry
+                .get_or_insert(now.saturating_add(IPC_MEMORY_RETRY_NS));
             return true;
         }
         if self.send_encoded(&bytes[..len]) {

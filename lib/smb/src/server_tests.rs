@@ -781,6 +781,92 @@ fn a_read_or_write_reaching_past_any_files_end_is_refused() {
     assert_eq!(rig.system.share.file("big"), Some(&b"four"[..]));
 }
 
+/// Regression: a size no file reaches went to the file program, and the test
+/// system's share grew a file to whatever it was asked, aborting the process.
+#[test]
+fn a_size_past_any_files_end_is_refused_and_a_file_past_the_room_is_full() {
+    use super::files::{FSCTL_SRV_COPYCHUNK_WRITE, FSCTL_SRV_REQUEST_RESUME_KEY};
+    use super::memory::ROOM;
+    use crate::file::info::SetInfoRequest;
+    use crate::ioctl::{IoctlRequest, IoctlResponse, IS_FSCTL};
+    let mut rig = Rig::signed_in();
+    let tree = rig.tree(SHARE).expect("connects").id;
+    let open = |rig: &mut Rig, name| {
+        let request = create(&[name], Disposition::OpenIf, read_write());
+        opened(&rig.one(tree, Command::Create, &|enc| request.encode(enc))).file_id
+    };
+    let big = open(&mut rig, "big");
+    let set = |rig: &mut Rig, class: Class, size: u64| {
+        let request = SetInfoRequest::new(class, big, |enc| enc.u64(size)).expect("encodes");
+        status(&rig.one(tree, Command::SetInfo, &|enc| request.encode(enc)))
+    };
+    let furthest = i64::MAX as u64;
+    for size in [furthest + 1, u64::MAX] {
+        assert_eq!(
+            set(&mut rig, Class::EndOfFile, size),
+            NtStatus::INVALID_PARAMETER
+        );
+        assert_eq!(
+            set(&mut rig, Class::Other(1, 19), size),
+            NtStatus::INVALID_PARAMETER,
+            "an allocation"
+        );
+    }
+    assert_eq!(
+        set(&mut rig, Class::EndOfFile, furthest),
+        NtStatus::DISK_FULL
+    );
+    assert_eq!(
+        set(&mut rig, Class::EndOfFile, ROOM + 1),
+        NtStatus::DISK_FULL
+    );
+    assert_eq!(set(&mut rig, Class::EndOfFile, ROOM), NtStatus::SUCCESS);
+    assert_eq!(
+        rig.system.share.file("big").map(<[u8]>::len),
+        usize::try_from(ROOM).ok()
+    );
+    assert_eq!(set(&mut rig, Class::EndOfFile, 4), NtStatus::SUCCESS);
+
+    let write = WriteRequest {
+        offset: furthest - 4,
+        file_id: big,
+        write_through: false,
+        data: b"four",
+    };
+    let message = rig.one(tree, Command::Write, &|enc| write.encode(enc));
+    assert_eq!(status(&message), NtStatus::DISK_FULL);
+
+    let resume = IoctlRequest {
+        ctl_code: FSCTL_SRV_REQUEST_RESUME_KEY,
+        file_id: big,
+        input: Vec::new(),
+        max_output_response: 32,
+        flags: IS_FSCTL,
+    };
+    let message = rig.one(tree, Command::Ioctl, &|enc| resume.encode(enc));
+    let key = IoctlResponse::decode(&message).expect("a key").output;
+    let far = open(&mut rig, "far");
+    let mut chunks = Encoder::new();
+    chunks.bytes(&key[..24]);
+    chunks.u32(1);
+    chunks.u32(0);
+    chunks.u64(0);
+    chunks.u64(furthest - 4);
+    chunks.u32(4);
+    chunks.u32(0);
+    let copy = IoctlRequest {
+        ctl_code: FSCTL_SRV_COPYCHUNK_WRITE,
+        file_id: far,
+        input: chunks.finish().expect("encodes"),
+        max_output_response: 12,
+        flags: IS_FSCTL,
+    };
+    let message = rig.one(tree, Command::Ioctl, &|enc| copy.encode(enc));
+    assert_eq!(status(&message), NtStatus::DISK_FULL);
+    assert_eq!(rig.system.share.file("big"), Some(&[0u8; 4][..]));
+    assert_eq!(rig.system.share.file("far"), Some(&b""[..]));
+}
+
 /// A client spoken by hand, one unsealed message at a time until it holds
 /// keys, for what the crate's client never sends.
 struct Raw {

@@ -5628,6 +5628,7 @@ dependencies = [
  "tairix-smb",
  "tairix-unicode",
  "tairix-users",
+ "tairix-util",
  "zeroize",
 ]
 

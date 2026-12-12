@@ -170,6 +170,11 @@ Ending a publication never fails: it is kept, answering nothing, until the
 decoder has been told to withdraw it from every interface it stood on, so no
 withdrawal is lost to a full pipe or a refused allocation.
 
+What a publication is asked as on an interface is recorded before the decoder
+is told, so the decoder's report always finds it and it is not asked there
+again while that stands; one with no room to record it is asked at the next
+sync, `IPC_MEMORY_RETRY_NS` later at the latest.
+
 ### What an interface announces
 
 An interface announces anything only while its posture is `publish`, this

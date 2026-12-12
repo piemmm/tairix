@@ -3199,6 +3199,93 @@ fn a_publication_given_up_is_asked_again_only_under_a_new_claim() {
     );
 }
 
+/// The publish request served with its first `granted` allocations let
+/// through, or all of them, then only the front's own wakes, with room: the
+/// harness, the answer, and the allocations the request made.
+fn publish_refusing_after(granted: Option<usize>) -> (Harness, Result<u32, Errno>, usize) {
+    let mut h = publishing_scripted(Script::Claim, DiscoveryPosture::Publish);
+    let who = server();
+    let session = decode_id_reply(&call(
+        &mut h.front,
+        0,
+        &who,
+        &DiscoveryRequest::Open { deliver_port: PORT },
+    ))
+    .unwrap();
+    let mut request = [0u8; 512];
+    let len = DiscoveryRequest::Publish {
+        session,
+        instance: b"Hall",
+        service: ipp(),
+        port: 631,
+        txt: b"",
+    }
+    .encode(&mut request)
+    .unwrap();
+    let mut reply = vec![0u8; DISCOVERY_MAX_REPLY];
+    // Only the front meets the refusal: what the world and sink record has room.
+    h.sink.ids.borrow_mut().reserve(16);
+    {
+        let mut world = h.world.0.borrow_mut();
+        world.watches.reserve(4);
+        world.unwatched.reserve(4);
+        world.rings.reserve(4);
+    }
+    let caller = Owning {
+        origin: &who,
+        ports: &[PORT],
+    };
+    let mut serve = || h.front.serve(0, &caller, &request[..len], &mut reply);
+    let (replied, taken) = tairix_fuzzseed::meter::metered(|| match granted {
+        Some(granted) => tairix_fuzzseed::meter::refusing_after(granted, &mut serve),
+        None => serve(),
+    });
+    let answer = decode_id_reply(&reply[..replied]);
+    // No turn: a turn reads the decoder as though it had spoken, which syncs.
+    let mut wakes = 0;
+    while let Some(at) = h.front.wake_at().filter(|&at| at <= SEC) {
+        h.front.on_wake(at).expect("no start due");
+        wakes += 1;
+        assert!(wakes < 100, "the front kept asking to be woken");
+    }
+    (h, answer, taken.allocations)
+}
+
+/// Regression: a publication was asked for before its standing was
+/// recorded, so with no room to record it the next sync asked for it again,
+/// and a decoder asked twice for one publication on one link ends its
+/// session; and one left unasked for want of room waited for an unrelated
+/// event to be asked at all.
+#[test]
+fn a_publication_with_no_room_to_record_it_is_asked_for_once_there_is() {
+    let (mut whole, answer, requests) = publish_refusing_after(None);
+    assert!(answer.is_ok(), "made with room to spare");
+    turn(&mut whole.front, SEC);
+    assert_eq!(told(&whole.log), ["configure", "up", "host", "publish"]);
+    assert!(requests > 0, "no request to refuse");
+    let eth0 = iface(b"eth0");
+    for granted in 0..requests {
+        let (mut h, answer, _) = publish_refusing_after(Some(granted));
+        let recorded = (0..h.front.publications.len())
+            .filter_map(|index| h.front.publications.get(index))
+            .filter(|publication| publication.on(&eth0).is_some())
+            .count();
+        assert_eq!(
+            recorded,
+            usize::from(answer.is_ok()),
+            "{answer:?}, recorded {recorded} times by its own wakes, at request {granted}"
+        );
+        turn(&mut h.front, SEC);
+        let asked = told(&h.log)
+            .into_iter()
+            .filter(|&kind| kind == "publish")
+            .count();
+        assert_eq!(asked, recorded, "asked {asked} times, at request {granted}");
+        assert_eq!(*h.launches.borrow(), 1, "a decoder replaced at {granted}");
+        assert_eq!(h.sink.count(EVENT_WORKER_CRASHED), 0);
+    }
+}
+
 /// `eth0` holding `addrs`, under `posture`.
 fn eth0_holding(posture: DiscoveryPosture, addrs: &[NetIfAddr]) -> NetInterfaceStateRecord {
     let mut record = eth0(posture);

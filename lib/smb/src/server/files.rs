@@ -88,9 +88,9 @@ const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00a8;
 const FSCTL_SET_SPARSE: u32 = 0x0009_00c4;
 const FSCTL_SET_ZERO_DATA: u32 = 0x0009_80c8;
 const FSCTL_QUERY_ALLOCATED_RANGES: u32 = 0x0009_40cf;
-const FSCTL_SRV_REQUEST_RESUME_KEY: u32 = 0x0014_0078;
+pub(super) const FSCTL_SRV_REQUEST_RESUME_KEY: u32 = 0x0014_0078;
 const FSCTL_SRV_COPYCHUNK: u32 = 0x0014_40f2;
-const FSCTL_SRV_COPYCHUNK_WRITE: u32 = 0x0014_80f2;
+pub(super) const FSCTL_SRV_COPYCHUNK_WRITE: u32 = 0x0014_80f2;
 
 /// A server-side copy's bounds, answered to a copy past them.
 const COPY_CHUNKS_MAX: u32 = 256;
@@ -116,6 +116,15 @@ const fn within_files(offset: u64, length: u64) -> bool {
     match offset.checked_add(length) {
         Some(end) => end <= MAX_OFFSET,
         None => false,
+    }
+}
+
+/// `size` as a length a file may be set to.
+fn file_size(size: u64) -> Result<u64, NtStatus> {
+    if within_files(0, size) {
+        Ok(size)
+    } else {
+        Err(NtStatus::INVALID_PARAMETER)
     }
 }
 
@@ -1584,11 +1593,15 @@ fn change_of(class: u8, buffer: &[u8], granted: Access) -> Result<Change, NtStat
         }
         19 => {
             needs(Access::WRITE_DATA)?;
-            Change::Allocation(le_u64(buffer).ok_or(NtStatus::INVALID_PARAMETER)?)
+            Change::Allocation(file_size(
+                le_u64(buffer).ok_or(NtStatus::INVALID_PARAMETER)?,
+            )?)
         }
         20 => {
             needs(Access::WRITE_DATA)?;
-            Change::EndOfFile(EndOfFileInfo::decode(buffer).map_err(decoded)?.end_of_file)
+            Change::EndOfFile(file_size(
+                EndOfFileInfo::decode(buffer).map_err(decoded)?.end_of_file,
+            )?)
         }
         _ => return Err(NtStatus::INVALID_INFO_CLASS),
     })

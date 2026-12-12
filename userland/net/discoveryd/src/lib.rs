@@ -41,3 +41,8 @@ pub mod wire;
 
 #[cfg(test)]
 mod wsd_fixtures;
+
+/// Metered, so a test can refuse the front's requests one at a time.
+#[cfg(test)]
+#[global_allocator]
+static ALLOC: tairix_fuzzseed::meter::Metered = tairix_fuzzseed::meter::Metered;

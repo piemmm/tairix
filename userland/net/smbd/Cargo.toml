@@ -74,6 +74,8 @@ tairix-rt = { path = "../../../lib/rt", version = "=0.0.0", optional = true }
 tairix-smb = { path = "../../../lib/smb", version = "=0.0.0", features = ["test-support"] }
 # The fuzz harness draws its inputs through the shared seed/budget seam.
 tairix-fuzzseed = { path = "../../../tests/fuzzseed", version = "=0.0.0" }
+# The fallible lengthen the in-memory filesystem grows a file with.
+tairix-util = { path = "../../../lib/util", version = "=0.0.0" }
 
 [build-dependencies]
 tairix-buildcfg = { path = "../../../lib/buildcfg", version = "=0.0.0", features = ["std"] }

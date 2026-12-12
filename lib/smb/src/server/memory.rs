@@ -11,6 +11,7 @@ use tairix_abi::time::Time64;
 
 use tairix_crypto::ct_eq;
 use tairix_crypto::ntlm::ntlm_hmac;
+use tairix_util::fallible::grow_to;
 
 use super::leases::Leases;
 use super::op::{
@@ -44,6 +45,15 @@ pub const READ_ONLY_SHARE: &str = "readonly";
 /// The rights that change an object, none of which a read-only tree's open
 /// may be asked for.
 const CHANGING: u32 = 0x0001_0156;
+
+/// The share's allocation unit, in bytes.
+const UNIT: u32 = 4096;
+
+/// The units the share leaves the account.
+const AVAILABLE_UNITS: u64 = 1 << 12;
+
+/// The longest any file grows: the room the share leaves the account.
+pub const ROOM: u64 = AVAILABLE_UNITS * UNIT as u64;
 
 /// The time every test system states.
 #[must_use]
@@ -598,11 +608,11 @@ impl MemoryShare {
             serial: 0x1234_5678,
             created: self.now,
             filesystem: String::from("ARXFS"),
-            unit: 4096,
+            unit: UNIT,
             sector: 512,
-            total_units: 1 << 20,
-            free_units: 1 << 19,
-            available_units: 1 << 18,
+            total_units: 1 << 14,
+            free_units: 1 << 13,
+            available_units: AVAILABLE_UNITS,
             max_name: 255,
             case_sensitive: true,
             sparse: true,
@@ -763,9 +773,7 @@ impl MemoryShare {
             At::End => node.data.len(),
         };
         let end = start.checked_add(data.len()).ok_or(NtStatus::DISK_FULL)?;
-        if node.data.len() < end {
-            node.data.resize(end, 0);
-        }
+        lengthen(&mut node.data, end as u64)?;
         node.data[start..end].copy_from_slice(data);
         node.written = now;
         Ok(FileAnswer::Written(
@@ -874,8 +882,9 @@ impl MemoryShare {
             }
             Change::EndOfFile(size) => {
                 let node = self.nodes.get_mut(&path).ok_or(NtStatus::FILE_CLOSED)?;
+                lengthen(&mut node.data, size)?;
                 node.data
-                    .resize(usize::try_from(size).map_err(|_| NtStatus::DISK_FULL)?, 0);
+                    .truncate(usize::try_from(size).map_err(|_| NtStatus::DISK_FULL)?);
             }
             Change::Allocation(_) => {}
         }
@@ -924,15 +933,14 @@ impl MemoryShare {
         let offset = |at: u64| usize::try_from(at).map_err(|_| NtStatus::INVALID_PARAMETER);
         for chunk in chunks {
             let start = offset(chunk.source)?;
-            let end = start + chunk.length as usize;
-            let bytes = source_data
-                .get(start..end)
+            let bytes = start
+                .checked_add(chunk.length as usize)
+                .and_then(|end| source_data.get(start..end))
                 .ok_or(NtStatus::INVALID_PARAMETER)?;
             let at = offset(chunk.target)?;
-            if node.data.len() < at + bytes.len() {
-                node.data.resize(at + bytes.len(), 0);
-            }
-            node.data[at..at + bytes.len()].copy_from_slice(bytes);
+            let end = at.checked_add(bytes.len()).ok_or(NtStatus::DISK_FULL)?;
+            lengthen(&mut node.data, end as u64)?;
+            node.data[at..end].copy_from_slice(bytes);
             total += u64::from(chunk.length);
         }
         Ok(FileAnswer::Copied(Copied {
@@ -940,5 +948,19 @@ impl MemoryShare {
             partial: 0,
             total,
         }))
+    }
+}
+
+/// Lengthen `data` with zeros to `end` bytes, refusing a file longer than the
+/// room the share leaves the account as a full volume refuses it.
+fn lengthen(data: &mut Vec<u8>, end: u64) -> Result<(), NtStatus> {
+    if end > ROOM {
+        return Err(NtStatus::DISK_FULL);
+    }
+    let end = usize::try_from(end).map_err(|_| NtStatus::DISK_FULL)?;
+    if grow_to(data, end, 0) {
+        Ok(())
+    } else {
+        Err(NtStatus::INSUFFICIENT_RESOURCES)
     }
 }

@@ -22,7 +22,7 @@ use tairix_smb::status::NtStatus;
 
 use super::{data, Became, Files, Route};
 use crate::frames::{FileKey, FromFiles, ToFiles, VolumeName};
-use crate::testing::{MemRef, MemoryFs, ROOT, VOLUME};
+use crate::testing::{MemRef, MemoryFs, ROOM, ROOT, VOLUME};
 
 fn volume() -> VolumeName {
     VolumeName {
@@ -186,6 +186,34 @@ fn a_file_is_made_written_read_and_closed() {
     ));
     assert_eq!(close(&mut files, 1, false), Err(NtStatus::FILE_CLOSED));
     assert_eq!(files.fs().file("notes.txt"), Some(b"hello world".to_vec()));
+}
+
+/// Regression: the filesystem standing for the kernel grew a file to any size
+/// asked, aborting the process, where the kernel refuses what has no room.
+#[test]
+fn a_file_past_the_volumes_room_is_refused_as_disk_full() {
+    let mut files = session(MemoryFs::new(true));
+    opened(&mut files, &open(1, "big", Disposition::Create)).expect("made");
+    for size in [ROOM + 1, i64::MAX as u64, u64::MAX] {
+        assert_eq!(
+            set(&mut files, 1, &Change::EndOfFile(size)),
+            Err(NtStatus::DISK_FULL)
+        );
+        let write = FileOp::Write {
+            handle: 1,
+            at: At::Offset(size - 4),
+            data: b"four".to_vec(),
+        };
+        assert_eq!(
+            data(files.fs(), &route(&files, 1), &write),
+            Err(NtStatus::DISK_FULL)
+        );
+    }
+    set(&mut files, 1, &Change::EndOfFile(ROOM)).expect("as long as the room");
+    assert_eq!(
+        files.fs().file("big").as_deref().map(<[u8]>::len),
+        usize::try_from(ROOM).ok()
+    );
 }
 
 #[test]

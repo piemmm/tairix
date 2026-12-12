@@ -292,12 +292,12 @@ compound that made it.
   matched by `file::pattern` (`*`, `?` and the DOS wildcards, ignoring case);
   the information classes and a security descriptor (owner and group as Unix
   SIDs, a DACL from the permission bits) are made from the object's metadata;
-  a byte range reaching past any file's end is refused. A lone lock that may
-  wait is answered pending and completes, or is cancelled, later; so is any
-  request the file program reports will be a while (`Server::going_async`),
-  where nothing after it in its frame waits on it. At most
-  `Limits::async_requests` (512) wait so at once; past it a request waits
-  unannounced.
+  a byte range reaching past any file's end, or an end-of-file or allocation
+  set past it, is refused. A lone lock that may wait is answered pending and
+  completes, or is cancelled, later; so is any request the file program
+  reports will be a while (`Server::going_async`), where nothing after it in
+  its frame waits on it. At most `Limits::async_requests` (512) wait so at
+  once; past it a request waits unannounced.
 - **Leases and change notification.** `LEASING` is offered, never directory
   leasing. A create naming a lease (v1 or v2, only with a lease oplock level)
   asks it of the file program as a `LeaseAsk` and answers whatever the program
@@ -398,8 +398,9 @@ response bound to another server refused as relayed, files written and read
 back, a read-only share refusing every change, the share listing, listings by
 pattern, a related compound inheriting its create's open, a waiting lock
 granted and cancelled, a tree withdrawn, logoff, a security descriptor too
-large for its buffer, the sign-in grace, an SMB1 frame, a replayed message,
-and an unsealed request after sign-in.
+large for its buffer, sizes past any file's end refused and a file past the
+test system's room answered as a full disk, the sign-in grace, an SMB1 frame,
+a replayed message, and an unsealed request after sign-in.
 
 `tests/fuzz_server.rs` feeds the server noise before and after sign-in, sends
 drawn requests on a signed-in session — the test system panicking if one ever
