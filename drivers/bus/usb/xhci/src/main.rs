@@ -1277,33 +1277,31 @@ mod program {
             .flatten()
             .min()
             .unwrap_or(NO_TIMEOUT_NS);
-            let mut token = 0u64;
-            let wait_ret = tairix_rt::waitset_wait(live.set, timeout, &mut token);
-            if wait_ret >= 0 {
-                match token {
-                    TOKEN_IRQ => service_controller_interrupt(live, interfaces, health),
-                    // The next pass offers the port what it is owed.
-                    TOKEN_ROOM => {}
-                    // Registered as `TOKEN_URB_BASE + slot`.
-                    token => {
-                        let slot = token
-                            .checked_sub(TOKEN_URB_BASE)
-                            .and_then(|slot| usize::try_from(slot).ok());
-                        if let Some(slot) = slot {
-                            interfaces.serve_submit(slot, health, live);
-                        }
+            match tairix_rt::waitset_wait(live.set, timeout) {
+                Ok(Some(TOKEN_IRQ)) => service_controller_interrupt(live, interfaces, health),
+                // The next pass offers the port what it is owed, and serves
+                // whatever fell due.
+                Ok(Some(TOKEN_ROOM) | None) => {}
+                // Registered as `TOKEN_URB_BASE + slot`.
+                Ok(Some(token)) => {
+                    let slot = token
+                        .checked_sub(TOKEN_URB_BASE)
+                        .and_then(|slot| usize::try_from(slot).ok());
+                    if let Some(slot) = slot {
+                        interfaces.serve_submit(slot, health, live);
                     }
                 }
-            } else if Errno::from_syscall(wait_ret) != Errno::TimedOut {
-                log_hex_event(
-                    HCD_WAIT_ERROR,
-                    Level::Error,
-                    "usb-hcd: wait-set wait failed; stopping",
-                    "ret_hex",
-                    wait_ret.unsigned_abs(),
-                );
-                interfaces.retract_all(live);
-                return end(DriverExit::ServeFailed, &[]);
+                Err(refused) => {
+                    log_hex_event(
+                        HCD_WAIT_ERROR,
+                        Level::Error,
+                        "usb-hcd: wait-set wait failed; stopping",
+                        "ret_hex",
+                        u64::from(refused.as_i32().unsigned_abs()),
+                    );
+                    interfaces.retract_all(live);
+                    return end(DriverExit::ServeFailed, &[]);
+                }
             }
         }
     }

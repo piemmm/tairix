@@ -11,16 +11,19 @@ use std::collections::HashMap;
 use std::sync::{Condvar, Mutex};
 
 use tairix_abi::gpu::{
-    decode_reply, GpuError, GpuOp, GpuRequest, GpuStatus, GPU_REGION_MIN, MAX_CLIENT_CONTEXTS,
+    decode_reply, GpuError, GpuOp, GpuRequest, GpuStatus, GPU_REGION_MAX, GPU_REGION_MIN,
+    MAX_CLIENT_CONTEXTS,
 };
 use tairix_abi::time::MonotonicClock;
 use tairix_abi::{Duration64, Errno, ProcId};
 
 use super::{Channel, Region, Server};
 use crate::device_tests::{buffer, contents, context, memory, over, queue, region, submit};
+use crate::host::Object;
+use crate::model::TimelineKey;
 use crate::pipeline::tests::{doubles, rig, run, words};
 use crate::remote::{Empty, Link, Remote};
-use crate::testing::{Bytes, Loopback};
+use crate::testing::{process, Bytes, Loopback};
 use crate::wire::ops::{self, ExportToken};
 use crate::wire::{Reader, Wire, Writer};
 use crate::{
@@ -47,8 +50,26 @@ struct TestChannel {
     grants: Mutex<HashMap<u64, (ProcId, Arc<Bytes>)>>,
     watched: Mutex<Vec<ProcId>>,
     tokens: AtomicU64,
-    woken: Mutex<bool>,
+    turn: Mutex<Turn>,
     rouse: Condvar,
+}
+
+/// Why the test's loop is owed another turn.
+#[derive(Default)]
+struct Turn {
+    /// The device changed something a wait may be owed for.
+    moved: bool,
+    /// The test asked for one: after a call it served off the loop's thread,
+    /// where the runtime serves each on its loop's own turn, or to have the
+    /// loop see it is stopped.
+    asked: bool,
+}
+
+impl TestChannel {
+    fn ask_turn(&self) {
+        self.turn.lock().expect("unpoisoned").asked = true;
+        self.rouse.notify_all();
+    }
 }
 
 impl Channel for TestChannel {
@@ -60,15 +81,19 @@ impl Channel for TestChannel {
         self.answered.notify_all();
     }
 
-    fn map(&self, client: ProcId, grant: u64, min_len: usize) -> Result<Arc<dyn Region>, Errno> {
+    fn map(
+        &self,
+        client: ProcId,
+        grant: u64,
+        least: usize,
+        most: usize,
+    ) -> Result<Arc<dyn Region>, Errno> {
         let grants = self.grants.lock().expect("unpoisoned");
         let (owner, bytes) = grants.get(&grant).ok_or(Errno::NotFound)?;
         if *owner != client {
             return Err(Errno::PermissionDenied);
         }
-        if bytes.len() < min_len {
-            return Err(Errno::LengthOutOfRange);
-        }
+        crate::testing::within(bytes.len(), least, most)?;
         Ok(Arc::clone(bytes) as Arc<dyn Region>)
     }
 
@@ -93,7 +118,7 @@ impl Channel for TestChannel {
     }
 
     fn wake(&self) {
-        *self.woken.lock().expect("unpoisoned") = true;
+        self.turn.lock().expect("unpoisoned").moved = true;
         self.rouse.notify_all();
     }
 }
@@ -144,27 +169,26 @@ impl Served {
                 (Arc::clone(&server), Arc::clone(&channel), Arc::clone(&stop));
             std::thread::spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
-                    let deadline = server.deadline();
-                    let mut woken = channel.woken.lock().expect("unpoisoned");
-                    if !*woken {
-                        woken = match deadline {
-                            Some(at) => {
-                                let left = at.saturating_sub(local.now());
+                    let left = server.before_wait();
+                    let mut turn = channel.turn.lock().expect("unpoisoned");
+                    if !turn.moved && !turn.asked {
+                        turn = match left {
+                            Some(left) => {
                                 channel
                                     .rouse
-                                    .wait_timeout(woken, std::time::Duration::from_nanos(left))
+                                    .wait_timeout(turn, std::time::Duration::from_nanos(left))
                                     .expect("unpoisoned")
                                     .0
                             }
-                            None => channel.rouse.wait(woken).expect("unpoisoned"),
+                            None => channel.rouse.wait(turn).expect("unpoisoned"),
                         };
                     }
-                    let moved = core::mem::take(&mut *woken);
-                    drop(woken);
+                    let moved = core::mem::take(&mut turn.moved);
+                    turn.asked = false;
+                    drop(turn);
                     if moved {
                         server.moved();
                     }
-                    server.expire(local.now());
                 }
             })
         });
@@ -186,17 +210,10 @@ impl Served {
     /// The device as process `proc` reaches it, through a region of
     /// `region` bytes.
     fn connect(self: &Arc<Self>, proc: u8, region: usize) -> Result<Device, Errno> {
-        let proc = ProcId::from_raw([proc; tairix_abi::PROC_ID_LEN]);
-        let bytes = Arc::new(Bytes::zeroed(region));
-        let grant = self.grants.fetch_add(1, Ordering::SeqCst) + 1;
-        self.channel
-            .grants
-            .lock()
-            .expect("unpoisoned")
-            .insert(grant, (proc, Arc::clone(&bytes)));
+        let (grant, bytes) = self.grant(proc, region);
         let link = TestLink {
             served: Arc::clone(self),
-            proc,
+            proc: process(proc),
             bytes,
         };
         let remote = Remote::open(Box::new(link), grant)?;
@@ -206,10 +223,51 @@ impl Served {
         })
     }
 
+    /// A region of `region` bytes granted by process `proc`: its grant, and
+    /// the bytes it names.
+    fn grant(&self, proc: u8, region: usize) -> (u64, Arc<Bytes>) {
+        let bytes = Arc::new(Bytes::zeroed(region));
+        let grant = self.grants.fetch_add(1, Ordering::SeqCst) + 1;
+        self.channel
+            .grants
+            .lock()
+            .expect("unpoisoned")
+            .insert(grant, (process(proc), Arc::clone(&bytes)));
+        (grant, bytes)
+    }
+
+    /// Serve `frame` from `proc`, its reply left among the channel's: its
+    /// ticket.
+    fn send(&self, proc: ProcId, frame: &[u8]) -> u64 {
+        let ticket = self.tickets.fetch_add(1, Ordering::SeqCst) + 1;
+        self.server.serve(ticket, proc, frame, self.workers);
+        ticket
+    }
+
+    /// The status of the reply to `ticket`, a call of `op`, once answered.
+    fn status(&self, ticket: u64, op: GpuOp) -> Option<GpuStatus> {
+        let replies = self.channel.replies.lock().expect("unpoisoned");
+        let reply = replies.get(&ticket)?;
+        Some(decode_reply(reply, op).expect("a reply").0)
+    }
+
+    /// Stop the workers, so a request queued from now on waits for
+    /// [`Self::drain`].
+    fn hold(&self) {
+        self.server.close();
+        self.threads.join();
+    }
+
+    /// Run every request [`Self::hold`] left queued, on a worker that stops
+    /// once none is left.
+    fn drain(&self) {
+        self.server.start_workers(&self.threads, 1);
+        self.threads.join();
+    }
+
     /// Process `proc` exits.
     fn exit(&self, proc: u8) {
-        self.server
-            .client_exited(ProcId::from_raw([proc; tairix_abi::PROC_ID_LEN]));
+        self.server.client_exited(process(proc), None, self.workers);
     }
 
     /// The host memory the device's heap has charged.
@@ -224,7 +282,7 @@ impl Served {
 impl Drop for Served {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        self.channel.wake();
+        self.channel.ask_turn();
         if let Some(looping) = self.looping.lock().expect("unpoisoned").take() {
             looping.join().expect("the loop ran to its stop");
         }
@@ -242,11 +300,9 @@ struct TestLink {
 
 impl Link for TestLink {
     fn call(&self, request: &[u8], reply: &mut [u8]) -> Result<usize, Errno> {
-        let ticket = self.served.tickets.fetch_add(1, Ordering::SeqCst) + 1;
-        self.served
-            .server
-            .serve(ticket, self.proc, request, self.served.workers);
+        let ticket = self.served.send(self.proc, request);
         let channel = &self.served.channel;
+        channel.ask_turn();
         let mut replies = channel.replies.lock().expect("unpoisoned");
         loop {
             if let Some(frame) = replies.remove(&ticket) {
@@ -274,7 +330,8 @@ impl Link for TestLink {
     }
 }
 
-const MEMORY: u64 = 8 << 20;
+/// The memory of the machine a served test's device states.
+pub(crate) const MEMORY: u64 = 8 << 20;
 const REGION: usize = 1 << 20;
 
 /// What `scenario` answers of the software device directly and of the same
@@ -524,18 +581,8 @@ fn an_upload_copying_out_of_an_image_its_context_lacks_is_refused_as_it_arrives(
     );
     let image = theirs.create_image(&placement, 0, &desc).expect("placed");
     let (_memory, target) = buffer(&theirs, 64);
-    let grant = loopback.grant(1, GPU_REGION_MIN);
-    let open = loopback.serve(1, &frame(GpuOp::Open, &ops::Open { grant }));
-    assert!(answer::<Empty>(&open.replies, open.ticket, GpuOp::Open).is_ok());
-    let made = loopback.serve(
-        1,
-        &frame(
-            GpuOp::CreateContext,
-            &ops::CreateContext { memory_limit: None },
-        ),
-    );
-    let ops::OfContext { context } =
-        answer(&made.replies, made.ticket, GpuOp::CreateContext).expect("a context");
+    let grant = open_by_frames(&loopback);
+    let context = context_by_frames(&loopback);
     let whole = BufferImageCopy {
         buffer_offset: 0,
         bytes_per_row: 16,
@@ -709,8 +756,128 @@ fn a_wait_on_work_an_overrun_lost_is_answered_lost_however_late_the_loop_looks()
     );
 }
 
+/// Each turn of the loop answers what fell due before it waits, so a
+/// channel never quiet long enough for a wait to time out still answers an
+/// overrun job and a timed-out wait, and the turn waits only until the next
+/// falls due.
+#[test]
+fn a_turn_answers_what_fell_due_before_it_waits() {
+    let clock = Arc::new(crate::device_tests::Clock::default());
+    let (device, _log) = crate::hardware::tests::device(&clock);
+    let served = Served::serving(device, 0, false);
+    let client = served.connect(1, REGION).expect("connected");
+    let overrunning = context(&client);
+    let (_target_memory, target) = buffer(&overrunning, 16);
+    let mut commands = overrunning.command_buffer();
+    commands.fill_buffer(&target, 0, 16, 1).expect("recorded");
+    let fence = submit(&queue(&overrunning), &commands).expect("admitted");
+    let waiter = context(&client);
+    let timeline = Arc::new(waiter.create_timeline(0).expect("a timeline"));
+    let timeout = Duration64::from_secs(2);
+    let waiting = {
+        let timeline = Arc::clone(&timeline);
+        std::thread::spawn(move || timeline.wait(1, timeout))
+    };
+    assert!(
+        crate::device_tests::until(|| served.server.waiting() == 1),
+        "the wait is held"
+    );
+    let (second, late) = (
+        crate::device_tests::SECOND.saturating_total_nanos(),
+        timeout.saturating_total_nanos(),
+    );
+    assert_eq!(
+        served.server.before_wait(),
+        Some(second),
+        "until the job's deadline"
+    );
+    assert_eq!(overrunning.status(), Ok(()));
+    clock.now.store(second, Ordering::SeqCst);
+    assert_eq!(
+        served.server.before_wait(),
+        Some(late - second),
+        "until the wait's timeout"
+    );
+    assert_eq!(fence.is_signalled(), Err(Error::Lost(Loss::Overran)));
+    assert_eq!(served.server.waiting(), 1, "the wait not yet due");
+    clock.now.store(late, Ordering::SeqCst);
+    assert_eq!(
+        served.server.before_wait(),
+        None,
+        "nothing more to fall due"
+    );
+    assert_eq!(served.server.waiting(), 0, "the wait answered");
+    assert_eq!(waiting.join().expect("the waiter"), Err(Error::TimedOut));
+}
+
+/// A job a worker starts bounds the loop's wait by its deadline: the loop,
+/// parked before the job began, is roused to bound its wait again, but not for
+/// a job due after one already running.
+#[test]
+fn a_job_a_worker_starts_rouses_the_loop_to_its_deadline() {
+    let clock = Arc::new(crate::device_tests::Clock::default());
+    // Room for the second job to start while the first runs.
+    let (device, log) = crate::hardware::tests::device_of_depth(&clock, 2);
+    let served = Served::serving(device, 1, false);
+    let client = served.connect(1, REGION).expect("connected");
+    let running = context(&client);
+    let (_target_memory, target) = buffer(&running, 16);
+    let mut commands = running.command_buffer();
+    commands.fill_buffer(&target, 0, 16, 1).expect("recorded");
+    assert_eq!(served.server.before_wait(), None, "nothing to fall due");
+    served.channel.turn.lock().expect("unpoisoned").moved = false;
+    let _first = submit(&queue(&running), &commands).expect("admitted");
+    assert!(
+        core::mem::take(&mut served.channel.turn.lock().expect("unpoisoned").moved),
+        "the loop was told of the deadline"
+    );
+    let second = crate::device_tests::SECOND.saturating_total_nanos();
+    assert_eq!(served.server.before_wait(), Some(second));
+
+    let later = context(&client);
+    let (_later_memory, later_target) = buffer(&later, 16);
+    let mut later_commands = later.command_buffer();
+    later_commands
+        .fill_buffer(&later_target, 0, 16, 1)
+        .expect("recorded");
+    let _later = submit(&queue(&later), &later_commands).expect("admitted");
+    assert_eq!(log.started(), 2, "both running");
+    assert!(
+        !served.channel.turn.lock().expect("unpoisoned").moved,
+        "a job due no sooner rouses nothing"
+    );
+}
+
+/// A wait is held on the loop's own turn, whose next look at the clock bounds
+/// its park by the timeout, so holding one rouses nothing.
+#[test]
+fn holding_a_wait_rouses_nothing() {
+    let clock = Arc::new(crate::device_tests::Clock::default());
+    let (device, _log) = crate::hardware::tests::device(&clock);
+    let served = Served::serving(device, 0, false);
+    let client = served.connect(1, REGION).expect("connected");
+    let waiter = context(&client);
+    let timeline = Arc::new(waiter.create_timeline(0).expect("a timeline"));
+    served.channel.turn.lock().expect("unpoisoned").moved = false;
+    let waiting = {
+        let timeline = Arc::clone(&timeline);
+        std::thread::spawn(move || timeline.wait(1, Duration64::from_secs(2)))
+    };
+    assert!(
+        crate::device_tests::until(|| served.server.waiting() == 1),
+        "the wait is held"
+    );
+    assert!(
+        !served.channel.turn.lock().expect("unpoisoned").moved,
+        "holding a wait woke the loop"
+    );
+    timeline.signal(1).expect("signalled");
+    served.server.moved();
+    assert_eq!(waiting.join().expect("the waiter"), Ok(()));
+}
+
 /// `body` framed as a request for `op`.
-fn frame(op: GpuOp, body: &impl Wire) -> Vec<u8> {
+pub(crate) fn frame(op: GpuOp, body: &impl Wire) -> Vec<u8> {
     let mut bytes = Vec::new();
     body.put(&mut Writer::new(&mut bytes)).expect("encoded");
     let mut frame = alloc::vec![0; tairix_abi::gpu::GPU_MAX_REQUEST];
@@ -719,6 +886,49 @@ fn frame(op: GpuOp, body: &impl Wire) -> Vec<u8> {
         .expect("framed");
     frame.truncate(len);
     frame
+}
+
+/// Process 1's region opened on `loopback` by a frame, as its client sends
+/// it: its grant.
+fn open_by_frames(loopback: &Loopback) -> u64 {
+    let grant = loopback.grant(1, GPU_REGION_MIN);
+    let open = loopback.serve(1, &frame(GpuOp::Open, &ops::Open { grant }));
+    assert!(answer::<Empty>(&open.replies, open.ticket, GpuOp::Open).is_ok());
+    grant
+}
+
+/// The frame asking for a context with no limit of its own.
+fn create_context() -> Vec<u8> {
+    frame(
+        GpuOp::CreateContext,
+        &ops::CreateContext { memory_limit: None },
+    )
+}
+
+/// A context made for process 1 by a frame.
+fn context_by_frames(loopback: &Loopback) -> ops::ContextId {
+    let made = loopback.serve(1, &create_context());
+    let ops::OfContext { context } =
+        answer(&made.replies, made.ticket, GpuOp::CreateContext).expect("a context");
+    context
+}
+
+/// A context made for process 1 by frames, and a timeline in it at 0.
+fn timeline_by_frames(loopback: &Loopback) -> (ops::ContextId, TimelineKey) {
+    let context = context_by_frames(loopback);
+    let made = loopback.serve(
+        1,
+        &frame(
+            GpuOp::CreateTimeline,
+            &ops::CreateTimeline {
+                context,
+                initial: 0,
+            },
+        ),
+    );
+    let made: ops::Made =
+        answer(&made.replies, made.ticket, GpuOp::CreateTimeline).expect("a timeline");
+    (context, made.key().expect("its key"))
 }
 
 /// The body `answered` replied to `ticket` with, read as `T`, or the error
@@ -739,36 +949,83 @@ fn answer<T: Wire>(answered: &[(u64, Vec<u8>)], ticket: u64, op: GpuOp) -> Resul
     }
 }
 
+/// However a wait is let go — timed out, settled, its context destroyed, its
+/// client gone — the runtime counts exactly the waits it holds, and keeps
+/// room for an answer to each.
+#[test]
+fn every_wait_held_keeps_room_for_its_answer() {
+    let loopback = Loopback::new(MEMORY, Arc::new(tairix_parallel::Serial), None).expect("served");
+    let held = || {
+        let (counted, room) = loopback.server().answer_room();
+        assert_eq!(counted, loopback.server().waiting(), "every wait counted");
+        assert!(room >= counted, "room for every answer");
+        counted
+    };
+    open_by_frames(&loopback);
+    let timeline = || timeline_by_frames(&loopback);
+    let wait = |(context, timeline), value, secs| {
+        let wait = ops::Wait {
+            context,
+            timeline,
+            value,
+            timeout: Duration64::from_secs(secs),
+        };
+        let waiting = loopback.serve(1, &frame(GpuOp::Wait, &wait));
+        assert!(waiting.replies.is_empty(), "the wait is held");
+        waiting.ticket
+    };
+    let (first, second, third) = (timeline(), timeline(), timeline());
+    let timing_out = wait(first, 1, 1);
+    let settling = wait(first, 2, 60);
+    let destroyed = [wait(second, 1, 60), wait(second, 1, 60)];
+    let orphaned = wait(third, 1, 60);
+    assert_eq!(held(), 5);
+
+    let due = loopback.advance().expect("a wait due");
+    assert_eq!(
+        answer::<Empty>(&due, timing_out, GpuOp::Wait).err(),
+        Some(GpuError::TimedOut)
+    );
+    assert_eq!(held(), 4);
+
+    let (context, timeline) = first;
+    let signal = ops::AtValue {
+        context,
+        timeline,
+        value: 2,
+    };
+    let signalled = loopback.serve(1, &frame(GpuOp::Signal, &signal));
+    assert!(answer::<Empty>(&signalled.replies, settling, GpuOp::Wait).is_ok());
+    assert_eq!(held(), 3);
+
+    let gone = loopback.serve(
+        1,
+        &frame(GpuOp::DestroyContext, &ops::OfContext { context: second.0 }),
+    );
+    for ticket in destroyed {
+        assert_eq!(
+            answer::<Empty>(&gone.replies, ticket, GpuOp::Wait).err(),
+            Some(GpuError::Destroyed)
+        );
+    }
+    assert_eq!(held(), 1);
+
+    let left = loopback.exit(1);
+    assert_eq!(
+        answer::<Empty>(&left, orphaned, GpuOp::Wait).err(),
+        Some(GpuError::Destroyed)
+    );
+    assert_eq!(held(), 0);
+}
+
 #[test]
 fn a_client_that_closes_has_its_held_waits_answered_as_destroyed() {
     let loopback = Loopback::new(MEMORY, Arc::new(tairix_parallel::Serial), None).expect("served");
-    let grant = loopback.grant(1, GPU_REGION_MIN);
-    let open = loopback.serve(1, &frame(GpuOp::Open, &ops::Open { grant }));
-    assert!(answer::<Empty>(&open.replies, open.ticket, GpuOp::Open).is_ok());
-    let made = loopback.serve(
-        1,
-        &frame(
-            GpuOp::CreateContext,
-            &ops::CreateContext { memory_limit: None },
-        ),
-    );
-    let ops::OfContext { context } =
-        answer(&made.replies, made.ticket, GpuOp::CreateContext).expect("a context");
-    let made = loopback.serve(
-        1,
-        &frame(
-            GpuOp::CreateTimeline,
-            &ops::CreateTimeline {
-                context,
-                initial: 0,
-            },
-        ),
-    );
-    let made: ops::Made =
-        answer(&made.replies, made.ticket, GpuOp::CreateTimeline).expect("a timeline");
+    open_by_frames(&loopback);
+    let (context, timeline) = timeline_by_frames(&loopback);
     let wait = ops::Wait {
         context,
-        timeline: made.key().expect("its key"),
+        timeline,
         value: 1,
         timeout: Duration64::from_secs(60),
     };
@@ -784,8 +1041,97 @@ fn a_client_that_closes_has_its_held_waits_answered_as_destroyed() {
 }
 
 #[test]
+fn a_held_wait_on_a_timeline_its_client_lets_go_is_answered_at_once() {
+    let loopback = Loopback::new(MEMORY, Arc::new(tairix_parallel::Serial), None).expect("served");
+    open_by_frames(&loopback);
+    let (context, timeline) = timeline_by_frames(&loopback);
+    let wait = ops::Wait {
+        context,
+        timeline,
+        value: 1,
+        timeout: Duration64::from_secs(60),
+    };
+    let waiting = loopback.serve(1, &frame(GpuOp::Wait, &wait));
+    assert!(waiting.replies.is_empty(), "the wait is held");
+    let release = ops::Release {
+        context,
+        object: Object::Timeline(timeline),
+    };
+    let released = loopback.serve(1, &frame(GpuOp::Release, &release));
+    assert!(answer::<Empty>(&released.replies, released.ticket, GpuOp::Release).is_ok());
+    assert_eq!(
+        answer::<Empty>(&released.replies, waiting.ticket, GpuOp::Wait).err(),
+        Some(GpuError::Stale),
+        "answered as the timeline goes, not at its timeout"
+    );
+    assert_eq!(loopback.server().waiting(), 0);
+}
+
+/// Each context's soonest timeout is kept exact as its waits come and go, so
+/// the loop looks when a wait falls due and at no other time.
+#[test]
+fn the_loop_looks_only_when_a_held_wait_falls_due() {
+    let loopback = Loopback::new(MEMORY, Arc::new(tairix_parallel::Serial), None).expect("served");
+    open_by_frames(&loopback);
+    let wait = |(context, timeline), value, secs| {
+        let wait = ops::Wait {
+            context,
+            timeline,
+            value,
+            timeout: Duration64::from_secs(secs),
+        };
+        let waiting = loopback.serve(1, &frame(GpuOp::Wait, &wait));
+        assert!(waiting.replies.is_empty(), "the wait is held");
+        waiting.ticket
+    };
+    let timeline = timeline_by_frames(&loopback);
+    let first = wait(timeline, 1, 1);
+    let second = wait(timeline, 1, 2);
+    for ticket in [first, second] {
+        let due = loopback.advance().expect("a wait falls due");
+        assert_eq!(due.len(), 1, "one wait at each of its timeouts");
+        assert_eq!(
+            answer::<Empty>(&due, ticket, GpuOp::Wait).err(),
+            Some(GpuError::TimedOut)
+        );
+    }
+    assert!(loopback.advance().is_none(), "no wait is held");
+
+    let settling = wait(timeline, 1, 60);
+    let (context, timeline) = timeline;
+    let signal = ops::AtValue {
+        context,
+        timeline,
+        value: 1,
+    };
+    let signalled = loopback.serve(1, &frame(GpuOp::Signal, &signal));
+    assert!(answer::<Empty>(&signalled.replies, settling, GpuOp::Wait).is_ok());
+    assert!(
+        loopback.advance().is_none(),
+        "a settled wait's timeout goes"
+    );
+
+    let doomed = timeline_by_frames(&loopback);
+    let destroyed = wait(doomed, 1, 60);
+    let gone = loopback.serve(
+        1,
+        &frame(GpuOp::DestroyContext, &ops::OfContext { context: doomed.0 }),
+    );
+    assert_eq!(
+        answer::<Empty>(&gone.replies, destroyed, GpuOp::Wait).err(),
+        Some(GpuError::Destroyed)
+    );
+    assert!(loopback.advance().is_none(), "its context's end takes it");
+
+    let _exiting = wait(timeline_by_frames(&loopback), 1, 60);
+    let _ = loopback.exit(1);
+    assert!(loopback.advance().is_none(), "its client's exit takes it");
+}
+
+#[test]
 fn a_clients_exit_lets_go_of_everything_it_held() {
-    let served = Served::new(MEMORY);
+    // One worker, so a request sent after the exit runs after its teardown.
+    let served = Served::with_workers(MEMORY, 1);
     // The device's room for a context stays once made, as the model keeps
     // it: what the client takes is measured past it.
     drop(context(&served.device));
@@ -795,9 +1141,119 @@ fn a_clients_exit_lets_go_of_everything_it_held() {
     let _held = memory(&context, 1 << 20);
     assert!(served.heap_taken() > idle);
     served.exit(1);
+    let _next = served.connect(2, REGION).expect("connected");
     assert_eq!(served.heap_taken(), idle, "its contexts and memory went");
     // What it still holds names nothing now.
     assert_eq!(context.status(), Err(Error::Lost(crate::Loss::Fault)));
+}
+
+/// A client leaving leaves the destroying of its contexts to a worker, so the
+/// loop never waits on the device for it, and its `Close` is answered once
+/// all it held is gone.
+#[test]
+fn a_closing_client_s_contexts_are_destroyed_by_a_worker_before_its_answer() {
+    let served = Served::with_workers(MEMORY, 1);
+    drop(context(&served.device));
+    let idle = served.heap_taken();
+    let client = served.connect(1, REGION).expect("connected");
+    let context = context(&client);
+    let held = memory(&context, 1 << 20);
+    served.hold();
+    let close = served.send(process(1), &frame(GpuOp::Close, &Empty));
+    assert_eq!(
+        served.status(close, GpuOp::Close),
+        None,
+        "no worker has run it yet"
+    );
+    assert!(served.heap_taken() > idle, "left to a worker");
+    served.drain();
+    assert_eq!(served.status(close, GpuOp::Close), Some(GpuStatus::Ok));
+    assert_eq!(served.heap_taken(), idle, "gone by the answer");
+    // Refused as they are sent, with no worker left to run anything.
+    drop(held);
+    drop(context);
+    drop(client);
+}
+
+/// A request in service as its client closes is served, and the `Close` is
+/// answered only once it is and all the client held, what it made among it,
+/// is gone; meanwhile the client's calls, an `Open` and a second `Close` are
+/// refused.
+#[test]
+fn a_close_waits_for_the_requests_its_client_has_in_service() {
+    let served = Served::with_workers(MEMORY, 1);
+    drop(context(&served.device));
+    let idle = served.heap_taken();
+    // Frames, not a client: one dropped as an assertion fails would call into
+    // a queue no worker runs.
+    served.hold();
+    let proc = process(1);
+    let (grant, _) = served.grant(1, REGION);
+    let open = served.send(proc, &frame(GpuOp::Open, &ops::Open { grant }));
+    assert_eq!(served.status(open, GpuOp::Open), Some(GpuStatus::Ok));
+    let held = served.send(proc, &create_context());
+    served.drain();
+    assert_eq!(
+        served.status(held, GpuOp::CreateContext),
+        Some(GpuStatus::Ok)
+    );
+    let in_service = served.send(proc, &create_context());
+    let close = served.send(proc, &frame(GpuOp::Close, &Empty));
+    assert_eq!(
+        served.status(close, GpuOp::Close),
+        None,
+        "a request is in service"
+    );
+    let reopen = served.send(proc, &frame(GpuOp::Open, &ops::Open { grant }));
+    assert_eq!(
+        served.status(reopen, GpuOp::Open),
+        Some(GpuStatus::Refused(Errno::Busy))
+    );
+    let again = served.send(proc, &frame(GpuOp::Close, &Empty));
+    assert_eq!(
+        served.status(again, GpuOp::Close),
+        Some(GpuStatus::Refused(Errno::Busy))
+    );
+    let late = served.send(proc, &create_context());
+    assert_eq!(
+        served.status(late, GpuOp::CreateContext),
+        Some(GpuStatus::Refused(Errno::NotFound))
+    );
+    served.drain();
+    assert_eq!(
+        served.status(in_service, GpuOp::CreateContext),
+        Some(GpuStatus::Ok),
+        "served as sent, before the session ended"
+    );
+    assert_eq!(served.status(close, GpuOp::Close), Some(GpuStatus::Ok));
+    assert_eq!(served.heap_taken(), idle, "what it made went with the rest");
+}
+
+/// A client that exits with a request in service lets go of what that
+/// request made with everything else it held.
+#[test]
+fn an_exit_lets_go_of_what_its_requests_in_service_made() {
+    let served = Served::with_workers(MEMORY, 1);
+    drop(context(&served.device));
+    let idle = served.heap_taken();
+    served.hold();
+    let proc = process(1);
+    let (grant, _) = served.grant(1, REGION);
+    served.send(proc, &frame(GpuOp::Open, &ops::Open { grant }));
+    let held = served.send(proc, &create_context());
+    served.drain();
+    assert_eq!(
+        served.status(held, GpuOp::CreateContext),
+        Some(GpuStatus::Ok)
+    );
+    let in_service = served.send(proc, &create_context());
+    served.exit(1);
+    served.drain();
+    assert_eq!(
+        served.status(in_service, GpuOp::CreateContext),
+        Some(GpuStatus::Ok)
+    );
+    assert_eq!(served.heap_taken(), idle, "its contexts and memory went");
 }
 
 #[test]
@@ -820,6 +1276,13 @@ fn a_region_outside_the_channels_bounds_is_refused() {
         served.connect(1, GPU_REGION_MIN - 1).err(),
         Some(Errno::LengthOutOfRange)
     );
+    assert_eq!(
+        served
+            .connect(2, GPU_REGION_MAX + tairix_abi::memory::PAGE_SIZE)
+            .err(),
+        Some(Errno::LengthOutOfRange)
+    );
+    assert!(served.connect(3, GPU_REGION_MAX).is_ok());
 }
 
 #[test]

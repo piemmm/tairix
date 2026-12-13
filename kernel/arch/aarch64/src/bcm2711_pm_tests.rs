@@ -333,9 +333,9 @@ fn the_block_is_the_kernel_s_so_no_driver_is_given_it() {
 }
 
 /// The pinned Pi 4 tree where one is staged, the node the block's V3D reset
-/// resets enabled as GP9.5 is to enable it: the firmware's own tree leaves the
-/// V3D disabled, so the walk would not reach it.
-fn pinned_tree_with_its_v3d_enabled() -> Option<Vec<u8>> {
+/// resets enabled as the image's overlay enables it: the firmware's own tree
+/// leaves the V3D disabled, so the walk would not reach it.
+pub(crate) fn pinned_tree_with_its_v3d_enabled() -> Option<Vec<u8>> {
     let workspace = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.."));
     let mut blob = tairix_fuzzseed::firmware::pi4_dtb(workspace)?;
     let status = {

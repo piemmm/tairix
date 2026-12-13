@@ -136,10 +136,10 @@ fn read_keys(port: u64, room: &WaitSet, hands: &WaitSet, pause: &WaitSet) {
                 }
             }
             Err(err) if err.errno() == Some(Errno::NotForeground) => {
-                let mut token = 0;
-                if crate::waitset_wait(hands.handle(), tairix_abi::NO_TIMEOUT_NS, &mut token) != 0 {
+                let Ok(Some(_)) = crate::waitset_wait(hands.handle(), tairix_abi::NO_TIMEOUT_NS)
+                else {
                     break;
-                }
+                };
             }
             Err(_) => break,
         }
@@ -176,9 +176,7 @@ fn post(room: u64, pause: u64, port: u64, message: &[u8]) -> bool {
                 return false;
             }
         };
-        let mut token = 0;
-        let waited = crate::waitset_wait(wait_on, timeout, &mut token);
-        if waited != 0 && Errno::from_syscall(waited) != Errno::TimedOut {
+        if crate::waitset_wait(wait_on, timeout).is_err() {
             return false;
         }
     }

@@ -262,6 +262,23 @@ impl<'u> Domain<'u> {
         moved
     }
 
+    /// Whether the unit still translates `stream`, which this domain holds,
+    /// through it: asked of a unit inside its master as a move to where the
+    /// stream is.
+    ///
+    /// # Errors
+    ///
+    /// [`IommuError::OutOfRange`] where this domain does not hold `stream` or
+    /// the unit is not inside its master, and the unit's refusal: a stream
+    /// the kernel silenced, or one whose traffic a failed drain left stopped.
+    pub fn confirm(&self, stream: u32) -> Result<(), IommuError> {
+        if !self.streams.contains(&stream) {
+            return Err(IommuError::OutOfRange);
+        }
+        let integrated = self.unit.integrated().ok_or(IommuError::OutOfRange)?;
+        integrated.switch(stream, self.id)
+    }
+
     /// Map `runs`, largest first, back to back at one IOVA ending at most at
     /// `limit` (`0` for the domain's whole reach), returning the IOVA. Each
     /// run lands aligned to its own size, so the unit maps it with the
@@ -433,14 +450,22 @@ impl<'u> Domain<'u> {
     /// # Errors
     ///
     /// [`IommuError::Unconfirmed`] when a stream could not be blocked or the
-    /// domain released: its tables are then kept, and nothing it mapped may
-    /// be reused.
-    pub fn destroy(mut self) -> Result<(), IommuError> {
-        self.teardown()
+    /// domain released, the domain handed back whole: nothing it mapped may
+    /// be reused until a later call releases it, and one dropped instead
+    /// keeps its tables where that last attempt fails too.
+    #[allow(
+        clippy::result_large_err,
+        reason = "handed back whole, so a refusal allocates nothing and loses no table"
+    )]
+    pub fn destroy(mut self) -> Result<(), (Self, IommuError)> {
+        match self.teardown() {
+            Ok(()) => Ok(()),
+            Err(err) => Err((self, err)),
+        }
     }
 
     fn teardown(&mut self) -> Result<(), IommuError> {
-        if core::mem::replace(&mut self.torn_down, true) {
+        if self.torn_down {
             return Ok(());
         }
         let mut blocked = true;
@@ -454,7 +479,18 @@ impl<'u> Domain<'u> {
         self.streams.clear();
         self.unit
             .destroy_domain(self.id)
-            .map_err(|_| IommuError::Unconfirmed)
+            .map_err(|_| IommuError::Unconfirmed)?;
+        self.torn_down = true;
+        Ok(())
+    }
+}
+
+impl core::fmt::Debug for Domain<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Domain")
+            .field("id", &self.id)
+            .field("mapped", &self.mappings.len())
+            .finish_non_exhaustive()
     }
 }
 

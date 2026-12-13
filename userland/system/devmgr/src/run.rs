@@ -165,8 +165,8 @@ mod program {
         fn wait_for_change(&mut self, timeout_ns: u64) -> Result<Woken, Errno> {
             // Park until the tree or the mount table moves, or `timeout_ns`
             // elapses; the caller picks the deadline (unbounded once nothing
-            // is outstanding). A negative return is a `-errno` the loop
-            // fails closed on, `TimedOut` included — the loop reads that as
+            // is outstanding). The kernel's refusal is answered as it is,
+            // and the deadline as `TimedOut`, which the loop reads as
             // "re-react". A cue's answer is collected and the park resumed,
             // since it moves nothing the loop reacts to.
             let deadline = (timeout_ns != NO_TIMEOUT_NS)
@@ -175,11 +175,7 @@ mod program {
                 let left = deadline.map_or(NO_TIMEOUT_NS, |at| {
                     at.saturating_sub(tairix_rt::clock_get())
                 });
-                let mut token = 0u64;
-                let waited = tairix_rt::waitset_wait(self.set, left, &mut token);
-                if waited < 0 {
-                    return Err(Errno::from_syscall(waited));
-                }
+                let token = tairix_rt::waitset_wait(self.set, left)?.ok_or(Errno::TimedOut)?;
                 if token == TOKEN_CUE {
                     self.cues.collect(&mut self.cue_post, |_, _| {});
                     continue;

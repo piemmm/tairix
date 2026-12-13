@@ -7,10 +7,12 @@ use core::fmt::Debug;
 use tairix_spirv::enumerant::{Dim, ImageFormat};
 use tairix_spirv::{Access, Component, Disagreement, ImageShape, SpecError, Stages};
 
-use super::{put_error, take_error, Reader, Wire, Writer};
+use super::{
+    put_error, put_submit_error, take_error, take_submit_error, Body, Reader, Wire, Writer,
+};
 use crate::{
     DescriptorType, Error, Granularity, LayoutBinding, Loss, QueueCapabilities, QueueFamily,
-    SampleType, SamplerType,
+    SampleType, SamplerType, SubmitError,
 };
 
 /// `value` written, read back whole, and refused from every shorter prefix.
@@ -97,8 +99,11 @@ fn every_descriptor_type_round_trips_and_an_unknown_one_is_refused() {
     );
 }
 
+/// Each refusal and its detail are framed in a reply's body, in place, so the
+/// runtime answers one however short of memory it is: a submission's too,
+/// naming the furthest command it can.
 #[test]
-fn every_refusal_crosses_with_its_detail() {
+fn every_refusal_crosses_with_its_detail_within_a_body() {
     let losses = [Loss::Overran, Loss::Reset, Loss::Fault, Loss::OutOfMemory];
     let disagreements = [
         Disagreement::Unordered,
@@ -155,11 +160,22 @@ fn every_refusal_crosses_with_its_detail() {
         .chain(specializations.map(Error::Specialization))
         .chain(plain);
     for error in every {
-        let mut detail = Vec::new();
-        let code = put_error(&mut Writer::new(&mut detail), error).expect("written");
+        let mut detail = Body::new();
+        let code = put_error(&mut Writer::body(&mut detail), error).expect("within a body");
         let mut reader = Reader::new(&detail);
         assert_eq!(take_error(code, &mut reader), Ok(error), "{error:?}");
         reader.finish().expect("nothing left");
+        for command in [None, Some(7), Some(usize::MAX)] {
+            let refused = SubmitError { command, error };
+            let mut detail = Body::new();
+            let code =
+                put_submit_error(&mut Writer::body(&mut detail), refused).expect("within a body");
+            let mut reader = Reader::new(&detail);
+            let taken = take_submit_error(code, &mut reader).expect("taken");
+            reader.finish().expect("nothing left");
+            assert_eq!(taken.error, error);
+            assert_eq!(taken.command.is_some(), command.is_some());
+        }
     }
 }
 

@@ -162,8 +162,7 @@ mod program {
             announce(&mut notice);
         }
         loop {
-            let mut token = 0;
-            if tairix_rt::waitset_wait(set.handle(), u64::MAX, &mut token) != 0 {
+            let Ok(woken) = tairix_rt::waitset_wait(set.handle(), u64::MAX) else {
                 // A dead wait set would degrade the loop into a busy poll.
                 note(
                     &LogSink,
@@ -172,10 +171,10 @@ mod program {
                     "settingsd: the wait set failed",
                 );
                 return 1;
-            }
-            let wake = match token {
-                TOKEN_CALL => Wake::Calls,
-                TOKEN_MOUNTS => Wake::Mounts,
+            };
+            let wake = match woken {
+                Some(TOKEN_CALL) => Wake::Calls,
+                Some(TOKEN_MOUNTS) => Wake::Mounts,
                 _ => continue,
             };
             match service.woken(wake, &mut KernelRendezvous, &mut request, &mut reply) {

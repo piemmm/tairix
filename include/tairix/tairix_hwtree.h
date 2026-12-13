@@ -120,6 +120,7 @@
 #define TAIRIX_HW_PROPERTY_THERMAL_ZONE ((uint32_t)12u)
 #define TAIRIX_HW_PROPERTY_IO_RAIL ((uint32_t)13u)
 #define TAIRIX_HW_PROPERTY_POWER_RAIL ((uint32_t)14u)
+#define TAIRIX_HW_PROPERTY_PHYSICAL_ADDRESS_BITS ((uint32_t)15u)
 
 /* One match key on a node. Mirrors the #[repr(C)] layout; the packed
 * little-endian wire size is TAIRIX_HW_MATCH_KEY_WIRE_LEN. */

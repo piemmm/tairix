@@ -4,8 +4,9 @@
 the V3D 4.2, driven natively: its compiler, command builder and memory model
 are TAIRiX's own (`plans/GPU.md` GP9). It holds the shader processors'
 instruction set, the compiler from the shared IR to it, the admission of what
-the compiler answers, and the compile sandbox's service; binding the device
-and serving it are GP9.5's. The GPU's own MMU, and the reset that turns it
+the compiler answers and the compile sandbox's service, and it binds the GPU
+and serves its transfers through [`lib/gpu`](../lib/gpu.md); the GPU running
+programs is GP9.6's. The GPU's own MMU, and the reset that turns it
 off, are the kernel's (`kernel/iommu/v3d`, GP9.4): the driver is granted the
 hub window but the MMU's page, and reaches what the kernel mapped for it
 ([DMA translation](../security/iommu.md#a-unit-inside-its-master)). The
@@ -14,7 +15,169 @@ call is `device_reset`, with no window mapped; it maps its windows once that
 answers. The MMU raises no interrupt: the kernel records its faults at each
 `dma_context_select`, each removal, each reset and the driver's end, and a
 stream that storms is left with no context current, `dma_context_select`
-refused with `DeviceFault`, until the driver resets the device.
+refused with `DeviceFault`, until the driver resets the device. An access a
+context's domain does not map reaches that domain's fault page alone; every
+address a transfer uses is a carve of its own context, so a fault is the
+driver's or the GPU's defect, surfaced in the kernel's record, and a job is
+answered by the interrupts that end it.
+
+## Binding
+
+The pinned firmware tree leaves the V3D's node disabled; the image's
+`tairix-gpu` overlay enables it ([boot configuration](../platform/aarch64.md)).
+`devmgr` loads the driver's signed bundle,
+`/System/Drivers/display_gpu/v3d/Run`, against the node's `compatible`
+(`tairix_partids::bcm2711::V3D_COMPATIBLE`, the identity the platform's
+discovery and the kernel's unit name too) once the firmware's clocks serve,
+with the capabilities `REQUIRED_CAPABILITIES` names. Of the node's grants it
+takes:
+
+- the first page of its `hub` and `core0` windows, where every register it
+  drives lies — the hub's second page is the MMU's, and the kernel's;
+- the GPU's one interrupt, which the hub and the core share;
+- its `Dma` grant, whose domain holds no memory and from which every context
+  is made — the port grants it only where the V3D's bus passes the MMU's
+  physical addresses through unchanged;
+- the `Clock` link to the firmware's V3D clock.
+
+A node lacking one ends the driver (`NoResources`), and an interrupt that
+cannot be bound ends it at bring-up, each with its reason. The GPU then comes
+out of the reset the kernel holds it in; one
+that is not a V3D 4.2 of one core ends the driver there, refused as
+unsupported. The
+device is published as an `Accelerator` node (`GPU_NODE_COMPATIBLE`) on its
+[`gpu-v1`](../abi/gpu.md) channel, gated on `CAP_GPU`, a client holding at
+most eight calls at once, and served by `lib/gpu`'s host.
+
+The device states one heap, half the machine's memory
+(`shared_memory_heap_bytes`), of one type that is device-local, host-visible
+and host-coherent — the CPU maps the GPU's memory uncached, so neither cache
+owes the other anything — and one family of one queue that transfers, each
+job running at most 10 s (`info::MAX_JOB_SECS`). An allocation is at most
+`info::MAX_ALLOCATION_BYTES`, 1 GiB: a context reaches three blocks of its
+largest (below), and three of the next power of two pass the 4 GiB the GPU
+addresses. It states no image,
+binding, pipeline or capability, so `lib/gpu` refuses those before the driver
+sees them.
+
+## Contexts
+
+A context is a DMA context of its own (`dma_context_create`), so no context's
+job reaches another's memory: the GPU reaches only what the context current
+maps. It asks to reach three blocks of the largest carve within what its
+limit leaves past the arena, or of the arena where that is larger: each carve
+takes a naturally aligned power of two above the block holding address 0, so
+two of the three are whole and the largest allocation the limit allows always
+has one beside the arena. The kernel's domain reaches all the table that
+reach needs holds, which is at least as far, so the driver states only what
+it needs. The table is not taken from the limit first, as the reach shapes
+it: near a power of two the block may be one too large. It never passes the
+GPU's 32-bit addresses. The table the
+kernel holds for it and the arena carved into it (`transfer::ARENA_BYTES`,
+176 KiB) are answered as the bytes the device keeps for the context, which
+`lib/gpu` charges to the context's limit: a limit short of the arena is
+refused before the kernel makes anything, and one short of the table and
+the arena before the arena is carved. Memory is
+carved into the context's domain (`shm_create_dma`), each carve's CPU view a
+region of the driver's process; a carve takes whole pages, and the rest of its
+last page is charged with it.
+
+A context gone is retired by the engine: if its domain is current the caches
+are cleaned and the `Dma` grant's domain made current in its place, then its
+arena goes and its domain ends. A domain the kernel will not end yet — one a
+switch that went unconfirmed may still walk, or one its unit could not let go
+— ends at the next reset. The
+charge for the context's table and arena stays with its domain until the
+domain ends, and a carve's goes with the carve. Room for every live context's
+retirement is reserved as the context is made, so a context's drop never
+allocates.
+
+## Transfers through the tile buffer
+
+A copy, fill or update runs as frames through the tile buffer, each a
+rectangle of 32-bit texels raster in memory: as wide as a frame is, up to
+4096, and as many whole rows as 256 tiles of 64 by 64 reach, so at most a
+transfer's last frame is a row of its own. Texels move as `rgba8ui`, so every
+word lands bit for bit. A frame is a binning job and a rendering job:
+
+- the **binning list** bins nothing, which writes every tile's list empty;
+- the **rendering list** configures one target, clears it to a fill's word,
+  stores nothing from its first two tiles (Broadcom's GFXH-1742, as Mesa's
+  driver opens every frame), and runs one generic tile list per tile — a
+  copy's source loaded, the tile's binned list branched to, and the tile
+  stored — over every supertile.
+
+An update's bytes, at most 64 KiB, are staged in the context's arena and
+landed as a copy. The arena holds, at offsets fixed and page-aligned at
+compile time, the frame's lists, the binner's tile allocation memory and tile
+state for 256 tiles, a 4 KiB overflow pool, and the staging.
+
+## The engine
+
+One thread alone drives the GPU (`engine::Engine`, run by `rt::drive`). It
+parks on a wait set (`rt::Watch`), made before the device is served, holding
+a nudge that `run`, a context's loss and a context's drop send, and the GPU's
+interrupt while its windows are mapped — the kernel unmasks a watched line
+before each wait, and a GPU whose windows went back for a reset that failed
+clears nothing it raises — and steps on each wake. An engine that can wait no
+more ends the driver (`ServeFailed`), since without it every job would only
+wait out its deadline. It runs one job at a time — `lib/gpu` hands one at a time, so a job's deadline starts
+about when the GPU does — first making its context's domain current, then
+each frame's binning job and rendering job, each started by writing its
+list's end address and answered by its interrupt.
+
+- **Caches.** The V3D's caches sit ahead of its MMU, indexed by device
+  address. Every binning and rendering job begins with the L2T and every
+  slice cache invalidated, so none reads what another job or context left;
+  a context is switched away from only once the TMU's write combiner and the
+  L2T's dirty lines are written back, within 100 ms
+  (`engine::CLEAN_BUDGET_NS`), so nothing it dirtied lands through another's
+  table.
+- **Ordering.** The lists and an update's staged bytes reach memory before
+  the doorbell (`dma_wmb`), and what a frame stored is read only after its
+  answer (`dma_rmb`).
+- **The binner's memory.** A binning job asking for more than its tile
+  memory is given the arena's overflow pool once; a frame binning nothing
+  never asks, so a second ask is a fault.
+- **Loss and reset.** A job past its deadline is answered by `lib/gpu`'s
+  watchdog; the engine then resets the GPU, which stops it, before the job
+  and the memory it holds go, and answers the context's queued jobs lost. A
+  job lost between its frames goes with no reset, as the GPU then runs
+  nothing. An interrupt the running job does not ask for, a register that
+  cannot be reached, a switch the kernel refuses twice, or a list that cannot
+  be written loses the job's context as a fault, the GPU reset wherever it
+  may still be running it; one raised while no job runs is cleared, so the
+  line cannot storm. A switch the kernel refuses with the GPU's traffic
+  stopped, or overtaken, resets the GPU and is made once more; one it cannot
+  record loses the job's context as out of memory, the GPU untouched, and one
+  to a domain it has let go with the GPU's grant loses it as a fault, nothing
+  reset. A switch away from a context gone that the kernel will not make
+  resets the GPU, which leaves no domain current. A cache that will not clean
+  resets the GPU before the switch.
+  A job the GPU may still be running when it fails is answered at once, so
+  the jobs behind it are not held to its deadline, but it and the memory it
+  reaches are kept until a reset has stopped the GPU. A reset the kernel
+  refuses leaves the GPU as it was, its domain current: each later job asks
+  for the reset again and is answered lost while it is refused — never
+  answered done unrun.
+
+Each reset, failed reset, deferred end and clock refusal is recorded through
+`lib/log`, as is the GPU being served (events 24950–24954, listed in the
+crate's README). A domain the kernel refuses to end until a reset is kept and
+asked again after the next one; one it has let go with the GPU's grant is
+asked no more.
+
+## The clock
+
+The GPU's clock is held at its most (`ClockClient::floor` at the rate the
+link describes as its most, asked at the first raise and at each one after
+until the clock says) when a job starts with the clock at rest, and released
+once the GPU has idled 1 s (`engine::REST_AFTER_NS`), longer than any
+display's frame interval, so work arriving at a frame's cadence never waits
+on a raise. The engine's wait is bounded by that moment. A clock that will
+not say its rate or change is recorded and leaves the GPU running at the rate
+it has; the GPU runs at any rate, so neither the jobs nor the reset wait on
+it.
 
 ## The QPU instruction set
 
@@ -157,15 +320,15 @@ stages' operations.
 V3D defines and one the compiler emits; every branch landing within the
 program and outside every delay slot; the sequence rules; the TMU's data and
 addresses and a sync written whole, so every lane issues each access and
-reads back what it asked for; every register,
-accumulator, flag and the multiplier's rtop written on every path before it
-is read — the payload alone written at entry, a thread switch losing the
-accumulators, flags and rtop — so no context reads another's leftovers; the uniform stream read at one
-position on every path and never past its end, each entry one the dispatch
-supplies; the TMU's queues within their depth; every path reaching the
-program's end; and the bindings, workgroup size, workgroup memory and scratch
-within the layout. A refusal names the first instruction found wrong, where
-it is one instruction's.
+reads back what it asked for; every register, accumulator, flag and the
+multiplier's rtop written on every path before it is read — the payload alone
+written at entry, a thread switch losing the accumulators, flags and rtop — so
+no context reads another's leftovers; the uniform stream read at one position
+on every path and never past its end, each entry one the dispatch supplies;
+the TMU's queues within their depth; every path reaching the program's end;
+and the bindings, workgroup size, workgroup memory and scratch within the
+layout. A refusal names the first instruction found wrong, where it is one
+instruction's.
 
 ## The compile sandbox
 
@@ -197,8 +360,27 @@ V3D's arithmetic does. It faults on what admission rules out — a read of
 what nothing wrote, a register past the thread's part, a uniform past the
 stream, the TMU's queue overflowed or read empty, a workgroup of no
 invocations or past `program::MAX_WORKGROUP_INVOCATIONS` — and on a memory
-access past its memory, a runaway and a deadlock. Its reading of the 4.2 is Mesa's (MIT), so
-the Pi, not the model, is the oracle (`plans/GPU.md` GP9.6).
+access past its memory, a runaway and a deadlock. Its reading of the 4.2 is
+Mesa's (MIT), so the Pi, not the model, is the oracle (`plans/GPU.md` GP9.6).
+
+## The GPU model
+
+`gpu_model` (feature `test-support`) stands in for the GPU and the kernel
+behind the `platform::Platform` seam: domains, carves, the switch and the
+reset; the registers the engine drives; and the control list executor running
+a transfer's frames — the binner writing every tile's list, the renderer
+loading, clearing and storing raster tiles through a tile buffer, and the
+interrupts each raises. It holds the driver to the rules the hardware and the
+kernel set, recording a `Breach` rather than hanging: the caches invalidated
+before every job and cleaned before a switch away, a rendering list only over
+the frame its binning wrote, the binner given the tile memory its frame needs,
+no access outside the current domain's carves, no register touched while the
+GPU is held, no domain ended while current or holding memory, and no job
+started without a domain current or the clock asked to work. Its `Knobs` make
+it misbehave as a healthy GPU never does: a job that never ends, a binner
+asking for its pool, switches and resets refused, a cache that never cleans
+and a clock that will not change. Its reading of the 4.2 is Mesa's and the
+GPL-2.0+ `v3d` driver's, so the Pi, not the model, is the oracle.
 
 ## Verification
 
@@ -269,8 +451,55 @@ the Pi, not the model, is the oracle (`plans/GPU.md` GP9.6).
   module of neither floats nor shared writes, whose output every device
   computes alike, leaves it as the software device does, to the bit.
 
-The crate carries no `unsafe` and shares no state. The `unsafe` its
-dependencies hold — `lib/util`, `lib/collections`, `lib/sync`, and `lib/rt`
-through the software device — is interpreted by each one's own miri
-enrolment, so neither the miri nor the loom oracle has anything of the
-driver's to look at.
+- Every control-list packet the driver writes encodes as Mesa's
+  `v3d_packet.xml` (MIT) places its fields — vectors packed from the XML by a
+  script reading nothing of the crate's — and decodes back; a bit no packet
+  here models, bytes no packet has and a value past its field are refused.
+- A transfer's frames move each texel once, a frame's tiling covers every
+  tile once within the executor's supertile count, and the binner is given
+  each tile's first block and its first chunks; the largest frame's lists fit
+  their part of the arena, a copy's frame bins nothing and loads and stores
+  each tile, and a fill's stores tiles its first tile cleared to its word.
+- Against the model, an update, a fill and copies of sizes a frame, a row and
+  a run of frames cut land every byte where the software device's would and
+  nowhere else; contexts take turns, cleaned between; a context gone has its
+  domain ended, never while current; the binner's pool is given once and a
+  second ask is a fault; a hung job's lost context resets the GPU before the
+  job goes and the next runs; a switch refused with the GPU stopped resets it
+  and is made again, one the kernel cannot record or one to a domain let go
+  resets nothing, and one away from a context gone that the kernel will not
+  make resets the GPU; a stuck cache resets it before a switch; a refused
+  reset fails jobs
+  until one answers, and a job the held GPU never ran is never answered done;
+  the clock works from a job and rests once the GPU idles, and one that will
+  not change leaves the GPU running. Each runs with no `Breach` recorded.
+- `tests/fuzz_transfer.rs` runs the model beside the software device, giving
+  both the same contexts, memory and work: copies, fills and updates sized
+  about where frames are cut, fitting their buffers or drawn within, at and
+  past their ends, from contexts in turn, some dropped with work queued, on a
+  GPU now and then asking for its pool, refusing a switch, sticking a cache,
+  refusing its clock or faulting a binning. Every submission is recorded and
+  answered alike and every byte is alike; a fault loses its own context
+  alone; no `Breach` is recorded; and once a round's contexts are gone, every
+  domain and carve is given back.
+- A context asks to reach two whole blocks of its largest carve, or of the
+  arena where that is larger, and places the largest allocation its limit
+  allows at limits on and either side of a power of two past the arena and
+  below the arena's own block, in a model domain reaching only what it asked;
+  a limit short of what the device keeps for it is refused before the kernel
+  makes what it cannot hold; a job lost between its frames goes with no
+  reset; a domain whose end faulted is ended at the next reset; each refusal
+  of the kernel's is answered as `lib/gpu` names it; and memory is reached
+  only within its carve.
+- `gpucheck` holds a device serving transfers alone to its transfers, as it
+  holds the V3D on the Pi. QEMU has no V3D, so the Pi run is the driver's
+  acceptance (`plans/GPU.md` GP9.6).
+
+The crate carries no `unsafe`. Its engine and backend share their work under
+`lib/rt`'s lock, and a context's loss is a flag the engine reads on the wake
+the nudge after its store sends through the kernel's wait set: no ordering of
+the driver's own for the loom oracle to check. The `unsafe` its dependencies
+hold — `lib/abi`, `lib/inline`, `lib/collections`, `lib/sync`, `lib/util`,
+`lib/drvrt` and `lib/rt` — is interpreted by each one's own miri enrolment,
+and `lib/dma-barrier`'s barriers are the silicon's instructions, compiled out
+on the host.

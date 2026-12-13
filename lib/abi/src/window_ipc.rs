@@ -2860,6 +2860,11 @@ const CLIPBOARD_PNG: u8 = 3;
 /// file manager.
 pub const CLIPBOARD_MAX_BYTES: usize = 16 * 1024 * 1024;
 
+/// The region a client first offers for a paste: most payloads fit it, and a
+/// longer one is offered again at the length the session states. The session
+/// maps no paste region longer than this or the payload, whichever is longer.
+pub const CLIPBOARD_FIRST_OFFER: usize = 64 * 1024;
+
 /// What the clipboard holds, as [`WindowRequest::GetClipboard`] answers it.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct ClipboardHeld {

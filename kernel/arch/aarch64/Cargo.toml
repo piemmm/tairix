@@ -72,6 +72,8 @@ tairix-sync = { path = "../../../lib/sync", version = "=0.0.0" }
 # console's display probe and surface allocation — and the display engine's
 # wiring the walk states.
 tairix-vcmailbox = { path = "../../../lib/vcmailbox", version = "=0.0.0" }
+# The identities of the parts the walk describes, which their drivers bind by.
+tairix-partids = { path = "../../../lib/partids", version = "=0.0.0" }
 # The shared QEMU fw_cfg DMA client: the framebuffer
 # boot console's `virt`-board ramfb fallback programs the scan-out
 # through it, the same protocol definition the display verticals use.

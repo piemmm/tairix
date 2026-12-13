@@ -69,7 +69,7 @@ fn clients() -> [HwNode; 5] {
 
 /// Each driver's working set: the index of its driver in [`clients`], and one
 /// request of it.
-fn working_sets() -> [(usize, [u32; PROPERTY_WORDS]); 27] {
+fn working_sets() -> [(usize, [u32; PROPERTY_WORDS]); 29] {
     [
         (
             4,
@@ -146,6 +146,11 @@ fn working_sets() -> [(usize, [u32; PROPERTY_WORDS]); 27] {
             2,
             encode_clock_rate_write(FirmwareClock::PixelBvb, 150_000_000),
         ),
+        (
+            2,
+            encode_clock_rate_query(FirmwareClock::V3d, ClockRateQuery::Max),
+        ),
+        (2, encode_clock_rate_write(FirmwareClock::V3d, 500_000_000)),
     ]
 }
 
@@ -292,8 +297,8 @@ fn a_tag_in_a_shape_its_driver_never_sends_is_refused() {
     let turbo = request(&[(TAG_SET_CLOCK_RATE, &[arm, 600_000_000, 0])]);
     let peripheral_clock = encode_clock_rate_write(FirmwareClock::Emmc2, 200_000_000);
     let peripheral_query = encode_clock_rate_query(FirmwareClock::Emmc2, ClockRateQuery::Current);
-    // The 3D engine's clock feeds a device another driver owns.
-    let v3d = request(&[(TAG_SET_CLOCK_RATE, &[5, 500_000_000, SKIP_SETTING_TURBO])]);
+    // The H.264 block's clock feeds a device no link names.
+    let h264 = request(&[(TAG_SET_CLOCK_RATE, &[6, 500_000_000, SKIP_SETTING_TURBO])]);
     let mut stray_slot = encode_clock_rate_query(FirmwareClock::Arm, ClockRateQuery::Max);
     stray_slot[6] = 1;
     for message in [
@@ -301,7 +306,7 @@ fn a_tag_in_a_shape_its_driver_never_sends_is_refused() {
         turbo,
         peripheral_clock,
         peripheral_query,
-        v3d,
+        h264,
         stray_slot,
     ] {
         assert_eq!(

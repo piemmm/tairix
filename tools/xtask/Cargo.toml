@@ -332,6 +332,7 @@ tairix-drv-display-framebuffer = { path = "../../drivers/display/framebuffer", v
 tairix-drv-display-gpu-virtio = { path = "../../drivers/display/gpu_virtio", version = "=0.0.0" }
 tairix-drv-display-bcm2711-hvs = { path = "../../drivers/display/bcm2711_hvs", version = "=0.0.0" }
 tairix-drv-display-bcm2711-hdmi = { path = "../../drivers/display/bcm2711_hdmi", version = "=0.0.0" }
+tairix-drv-display-v3d = { path = "../../drivers/display/v3d", version = "=0.0.0" }
 tairix-drv-storage-usb-msd = { path = "../../drivers/storage/usb_msd", version = "=0.0.0" }
 tairix-drv-storage-volmgr = { path = "../../drivers/storage/volmgr", version = "=0.0.0" }
 # The served filesystem drivers' bind tables and their shared capability set,
@@ -637,6 +638,8 @@ libc = "0.2"
 tairix-drvhost = { path = "../../userland/system/drvhost", version = "=0.0.0" }
 tairix-devmatch = { path = "../../lib/devmatch", version = "=0.0.0" }
 tairix-virtio-input = { path = "../../lib/virtio_input", version = "=0.0.0" }
+# The parts' identities the resolution tests build discovered nodes from.
+tairix-partids = { path = "../../lib/partids", version = "=0.0.0" }
 # The wallpaper renderer's largest destination, which the shipped-master check
 # holds every wallpaper master to: the renderer's own bound, never a copy.
 tairix-sandbox = { path = "../../lib/sandbox", version = "=0.0.0" }

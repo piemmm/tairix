@@ -118,3 +118,44 @@ fn routes_stop_at_the_identities_left_and_a_refused_one_is_offered_again() {
         "no identity left"
     );
 }
+
+#[test]
+fn the_files_lie_where_every_function_s_unit_can_name_them() {
+    use tairix_kernel_core::iommu::DmaPath;
+    use tairix_kernel_iommu_api::hostmem::HostFrames;
+
+    const REACH: u64 = 1 << 39;
+    let reaching = |output_limit| DmaPath::Translated {
+        output_limit,
+        inside: false,
+    };
+    let past = HostFrames::new(REACH);
+    assert_eq!(
+        draw_files(&past, &[21, 22], |_| reaching(REACH)),
+        None,
+        "nothing past the units' reach is drawn"
+    );
+    let narrower = |node| reaching(if node == 21 { REACH << 1 } else { REACH });
+    assert_eq!(
+        draw_files(&past, &[21, 22], narrower),
+        None,
+        "the narrowest unit bounds the block"
+    );
+    let one_untranslated = |node| {
+        if node == 21 {
+            reaching(REACH << 1)
+        } else {
+            DmaPath::Untranslated
+        }
+    };
+    assert_eq!(
+        draw_files(&past, &[21, 22], one_untranslated),
+        Some((REACH, 0))
+    );
+    let nine: std::vec::Vec<u32> = (0..9).collect();
+    assert_eq!(
+        draw_files(&HostFrames::new(0), &nine, |_| reaching(REACH)),
+        Some((0, 1)),
+        "nine files span two pages"
+    );
+}

@@ -51,5 +51,8 @@ tairix-buildcfg = { path = "../buildcfg", version = "=0.0.0", features = ["std"]
 [dev-dependencies]
 # The glyph transport the window's text is measured through in tests.
 tairix-font = { path = "../font", version = "=0.0.0", features = ["test-util"] }
+# What a window owes the screen, which `paint` is tested against without the
+# runtime.
+tairix-window = { path = "../window", version = "=0.0.0", default-features = false }
 # The fuzz harness draws its inputs through the shared seed and budget seam.
 tairix-fuzzseed = { path = "../../tests/fuzzseed", version = "=0.0.0" }

@@ -99,16 +99,18 @@ serves two roles:
 - **The ARM clock** is the machine's frequency mechanism
   ([CPU frequency](../architecture/cpu-frequency.md)): on a thread of its own
   the driver applies the kernel governor's targets.
-- **The display's clocks** — the core clock (binding id 4) the display engine
-  runs from, and the HDMI blocks' state-machine (13) and pixel-path (14)
-  clocks — are served over `clock-v1`, each floored. A clock runs at the rate
-  the firmware makes for the highest floor its holders state, never below the
-  least the firmware accepts — nor, for the state-machine clock, below the
-  120 MHz the HDMI blocks' registers need, which the firmware does not state —
-  and returns to the rate it ran at before once its last holder leaves; one
-  the firmware had not started rests at that least, or where it runs when the
-  least is zero, since the interface cannot stop a clock and answers a zero
-  rate as no such clock. The firmware rounds, so
-  every reply carries its own answer. A clock the firmware reports no range
-  for is not served, and the ARM clock is never reachable through a link.
+- **The display's and the GPU's clocks** — the core clock (binding id 4) the
+  display engine runs from, the HDMI blocks' state-machine (13) and
+  pixel-path (14) clocks, and the V3D's (5), which its [driver](v3d.md) holds
+  at its most while it works — are served over `clock-v1`, each floored. A
+  clock runs at the rate the firmware makes for the highest floor its holders
+  state, never below the least the firmware accepts — nor, for the
+  state-machine clock, below the 120 MHz the HDMI blocks' registers need,
+  which the firmware does not state — and returns to the rate it ran at
+  before once its last holder leaves; one the firmware had not started rests
+  at that least, or where it runs when the least is zero, since the interface
+  cannot stop a clock and answers a zero rate as no such clock. The firmware
+  rounds, so every reply carries its own answer. A clock the firmware reports
+  no range for is not served, and the ARM clock is never reachable through a
+  link.
 

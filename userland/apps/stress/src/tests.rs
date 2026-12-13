@@ -597,6 +597,57 @@ fn a_second_signal_never_regresses_the_kill_phase() {
     assert_eq!(machine.exit_code(), 130);
 }
 
+#[test]
+fn a_lost_watch_kills_every_child_and_fails_the_run() {
+    let mut machine = Controller::new();
+    machine.add_worker(10, WorkerKind::Cpu);
+    machine.add_monitor(99);
+    let actions = machine.on_event(Event::WatchLost);
+    assert_eq!(
+        actions,
+        alloc::vec![
+            Action::Signal {
+                pid: 10,
+                signal: Signal::Kill
+            },
+            Action::Signal {
+                pid: 99,
+                signal: Signal::Kill
+            }
+        ],
+        "no grace can be timed without the watch"
+    );
+    reap_all(&mut machine, &[10, 99], 137);
+    assert!(machine.is_done());
+    assert_eq!(machine.exit_code(), 1);
+
+    // Mid-drain the stragglers are killed at once; already killing, nothing
+    // is sent twice, and the run still fails.
+    let mut machine = Controller::new();
+    machine.add_worker(10, WorkerKind::Cpu);
+    let _ = machine.on_event(Event::TimeoutElapsed);
+    let actions = machine.on_event(Event::WatchLost);
+    assert_eq!(
+        actions,
+        alloc::vec![Action::Signal {
+            pid: 10,
+            signal: Signal::Kill
+        }]
+    );
+    assert!(machine.on_event(Event::WatchLost).is_empty());
+    assert!(machine.on_event(Event::GraceElapsed).is_empty());
+    reap_all(&mut machine, &[10], 137);
+    assert_eq!(machine.exit_code(), 1);
+
+    // A signal that already ended the run keeps its status.
+    let mut machine = Controller::new();
+    machine.add_worker(10, WorkerKind::Cpu);
+    let _ = machine.on_event(Event::Signalled(Signal::Interrupt));
+    let _ = machine.on_event(Event::WatchLost);
+    reap_all(&mut machine, &[10], 137);
+    assert_eq!(machine.exit_code(), 130);
+}
+
 // ---------------------------------------------------------------- report
 
 #[test]

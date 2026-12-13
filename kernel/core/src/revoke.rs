@@ -387,14 +387,10 @@ mod tests {
 
     impl SharedMemFacility for IntoSpace {
         fn alloc_region(&self, pages: u64) -> Result<Vec<SharedChunk>, Errno> {
-            let phys_base = self
-                .next_phys
-                .fetch_add(pages * PAGE_SIZE as u64, Ordering::Relaxed);
-            Ok(alloc::vec![SharedChunk {
-                phys_base,
-                order: 0,
-                pages
-            }])
+            Ok(SharedChunk::whole_blocks(pages, |order| {
+                self.next_phys
+                    .fetch_add((PAGE_SIZE as u64) << order, Ordering::Relaxed)
+            }))
         }
         fn map_region(&self, chunks: &[SharedChunk], memory: SharedMemory) -> Result<u64, Errno> {
             let chunks: Vec<(u64, u64)> = chunks.iter().map(|c| (c.phys_base, c.pages)).collect();
@@ -633,7 +629,8 @@ mod tests {
         let holder_space = fx.with_space(holder, crate::procspace::host_test_space!(Some(&REMOTE)));
         let (owner_fac, holder_fac) = (IntoSpace::new(&owner_space), IntoSpace::new(&holder_space));
         let (owner_va, region) = crate::sharedreg::create(&owner_fac, owner, 1).expect("created");
-        let (holder_va, _) = crate::sharedreg::map(&holder_fac, holder, region).expect("mapped");
+        let (holder_va, _) =
+            crate::sharedreg::map(&holder_fac, holder, region, usize::MAX).expect("mapped");
         fx.aspaces
             .write()
             .mint_node_grant(holder, HwResource::shared(region), 7)
@@ -672,7 +669,7 @@ mod tests {
         assert!(fx.snapshot_maps(m.holder, m.holder_va));
         assert!(crate::sharedreg::is_retired(m.region));
         assert_eq!(
-            crate::sharedreg::map(&m.holder_fac, m.holder, m.region).err(),
+            crate::sharedreg::map(&m.holder_fac, m.holder, m.region, usize::MAX).err(),
             Some(Errno::PermissionDenied),
             "nothing new reaches it"
         );

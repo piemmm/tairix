@@ -72,3 +72,5 @@ tairix-appconf = { path = "../../lib/appconf", version = "=0.0.0" }
 # The one rule for where the pinned Raspberry Pi firmware is staged, which the
 # overlay's labels are checked against.
 tairix-fuzzseed = { path = "../../tests/fuzzseed", version = "=0.0.0" }
+# The GPU's identity, which the pinned tree's labelled node must carry.
+tairix-partids = { path = "../../lib/partids", version = "=0.0.0" }

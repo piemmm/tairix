@@ -1,6 +1,6 @@
 [package]
 name = "tairix-drv-display-v3d"
-description = "TAIRiX Raspberry Pi 4 GPU driver: the V3D 4.2's QPU instruction set, modelled, encoded and decoded totally and shown in Mesa's notation, and the compiler from the shared shader IR to it, run in a compile sandbox and admitted by the driver."
+description = "TAIRiX Raspberry Pi 4 GPU driver: the V3D 4.2's QPU instruction set, modelled, encoded and decoded totally and shown in Mesa's notation; the compiler from the shared shader IR to it, run in a compile sandbox and admitted by the driver; and the GPU served through lib/gpu, its transfers run through the tile buffer."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,6 +17,19 @@ workspace = true
 test-support = ["dep:tairix-util", "dep:tairix-mix"]
 
 [dependencies]
+# The driver ABI: its errors, capabilities, bind keys and clock.
+tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
+# The GPU seam the device is served through.
+tairix-gpu = { path = "../../../lib/gpu", version = "=0.0.0" }
+# The lock the engine and the backend share their work under.
+tairix-rt = { path = "../../../lib/rt", version = "=0.0.0" }
+# The barriers between the CPU's writes the GPU reads and its doorbell.
+tairix-dma-barrier = { path = "../../../lib/dma-barrier", version = "=0.0.0" }
+# The recorder the engine's decisions go to.
+tairix-drvrt = { path = "../../../lib/drvrt", version = "=0.0.0" }
+# The GPU's identity, which the platform's discovery and the kernel's unit
+# name too.
+tairix-partids = { path = "../../../lib/partids", version = "=0.0.0" }
 # The one sequencer an edge's copies are ordered by.
 tairix-codegen = { path = "../../../lib/codegen", version = "=0.0.0" }
 # The lowered shader the compiler selects from.
@@ -26,8 +39,9 @@ tairix-shaderir = { path = "../../../lib/shaderir", version = "=0.0.0" }
 tairix-inline = { path = "../../../lib/inline", version = "=0.0.0" }
 # The uniforms a machine block has loaded, found again without a scan.
 tairix-collections = { path = "../../../lib/collections", version = "=0.0.0" }
-# The compile sandbox's seam and wire, the log its containment is recorded
-# in, and the validator the worker admits its module through.
+# The compile sandbox's seam and wire, the log its containment and the
+# engine's decisions are recorded in, and the validator the worker admits its
+# module through.
 tairix-sandbox = { path = "../../../lib/sandbox", version = "=0.0.0" }
 tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
 tairix-spirv = { path = "../../../lib/spirv", version = "=0.0.0" }
@@ -35,6 +49,16 @@ tairix-spirv = { path = "../../../lib/spirv", version = "=0.0.0" }
 # finaliser its coarse estimates are drawn through.
 tairix-util = { path = "../../../lib/util", version = "=0.0.0", optional = true }
 tairix-mix = { path = "../../../lib/mix", version = "=0.0.0", optional = true }
+
+# `src/main.rs` is the `Run` binary the signed bundle installs; it links the
+# userland runtime, so its own dependencies are pulled in only for the
+# bare-metal targets it is built for.
+[target.'cfg(target_os = "none")'.dependencies]
+# The GPU's clock, held at its most while it works.
+tairix-linkclient = { path = "../../../lib/linkclient", version = "=0.0.0" }
+
+[build-dependencies]
+tairix-buildcfg = { path = "../../../lib/buildcfg", version = "=0.0.0", features = ["std"] }
 
 [dev-dependencies]
 # The model, for the crate's own tests.
@@ -47,3 +71,6 @@ tairix-shaders = { path = "../../../lib/shaders", version = "=0.0.0" }
 tairix-spirv = { path = "../../../lib/spirv", version = "=0.0.0", features = ["test-support"] }
 # The logged, replayable seed the instruction-set fuzz harness draws from.
 tairix-fuzzseed = { path = "../../../tests/fuzzseed", version = "=0.0.0" }
+# The runner the software device the transfer harness compares against runs
+# its work on.
+tairix-parallel = { path = "../../../lib/parallel", version = "=0.0.0", default-features = false }

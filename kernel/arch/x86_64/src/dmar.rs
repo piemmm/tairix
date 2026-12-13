@@ -11,7 +11,7 @@
 
 use crate::acpi::unit_dma;
 use tairix_abi::{
-    HwDeviceClass, HwMatchKey, HwNode, HwResource, IommuReservedWindow, ReservedAccess,
+    HwDeviceClass, HwMatchKey, HwNode, HwProperty, HwResource, IommuReservedWindow, ReservedAccess,
     HW_NODE_ROOT_ID,
 };
 use tairix_arch_api::{DiscoveryError, HwNodeSink};
@@ -575,14 +575,14 @@ pub trait Fabric: BridgeBuses + DmaAliases {
 }
 
 /// Emit one [`HwDeviceClass::Iommu`] node per unit, numbered from `first_id`
-/// in table order and keyed `compatible`, carrying its register window and
-/// each firmware reserved window of a function it translates — kept for the
-/// function's own stream and for every alias of it, since firmware's DMA
-/// arrives under whichever the fabric tags it with, and never for a function
-/// below an external-facing port. `fabric` answers each segment's walk; a
-/// segment it has none for, a hierarchy that formed no tree, keeps no window,
-/// so its units come up blocking every stream. A full sink ends the emission:
-/// the units before it keep their nodes.
+/// in table order and keyed `compatible`, carrying its register window, the
+/// platform's DMA width and each firmware reserved window of a function it
+/// translates — kept for the function's own stream and for every alias of it,
+/// since firmware's DMA arrives under whichever the fabric tags it with, and
+/// never for a function below an external-facing port. `fabric` answers each
+/// segment's walk; a segment it has none for, a hierarchy that formed no tree,
+/// keeps no window, so its units come up blocking every stream. A full sink
+/// ends the emission: the units before it keep their nodes.
 ///
 /// # Errors
 ///
@@ -619,6 +619,12 @@ pub fn emit_unit_nodes<'w>(
                 node.push_resource(HwResource::mmio(unit.register_base(), unit.register_len()))
             })
             .and_then(|()| node.push_resource(unit_dma()))
+            .and_then(|()| {
+                node.push_resource(HwResource::property(
+                    HwProperty::PhysicalAddressBits,
+                    u64::from(dmar.host_address_bits()),
+                ))
+            })
             .map_err(|_| DiscoveryError::MalformedSource)?;
         if let Some(fabric) = fabric(unit.segment()) {
             keep_windows(

@@ -55,12 +55,17 @@ call is refused, and a region shorter than `least` too.
 driver's `register()` and a device driver's bring-up consume:
 
 - **`MmioMapper`** — `map_window(phys_base, len)` finds the grant whose window
-  covers the request, maps just that sub-region with `mmio_map` (caching the
-  base per offset so a window is never mapped twice, §2.16), and returns a
-  `RegisterWindow` over it. For an outbound
+  covers the request, maps just that sub-region with `mmio_map`, afresh for
+  every request so no two windows reach one mapping and none is shorter than
+  asked, and returns a `RegisterWindow` over it. For an outbound
   `HwResourceKind::BusWindow` grant it translates the BAR's PCIe-bus address to
   the mapped CPU window — the bridge's bus→CPU translation (§18.1), performed
   here rather than in the architecture-neutral PCI walk.
+- **`WindowGrant`** — `window_grant(name, syscalls)` hands the thread driving
+  a device its named register window's grant, to `map` parts of and `unmap`
+  them: a device whose reset the kernel holds is reset only with every window
+  of it given back, so its driver gives them back around each reset and maps
+  them again after, which `MmioMapper`, never giving a window back, cannot.
 - **`VirtioHost`** — `alloc_dma_zeroed(size)` carves the device-shared DMA
   region with `dma_alloc` against the DMA grant and returns a `DmaSlab` whose
   `phys()` is the device-visible base the controller programs; every carve
@@ -76,9 +81,7 @@ driver's `register()` and a device driver's bring-up consume:
   queue-completion wait: the host serves a polling / `irq_wait`-driven driver.
 - **`MemoryMapper`** — `map_memory(region, offset, len, caching)` maps a part
   of a granted `HwResourceKind::MemoryRegion` with `mmio_map`, with the
-  `RegionCaching` its device states and afresh rather than through the
-  register windows' cache, since a part is its caller's to hand back, and
-  returns a `MemoryWindow` over it;
+  `RegionCaching` its device states, and returns a `MemoryWindow` over it;
   `unmap_memory` hands it back with `mmio_unmap`. A part the kernel will not
   unmap comes back still mapped, so its bytes are never reused while a
   mapping reaches them.

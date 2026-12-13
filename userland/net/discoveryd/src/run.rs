@@ -629,14 +629,15 @@ mod program {
             let timeout = front
                 .wake_at()
                 .map_or(u64::MAX, |at| at.saturating_sub(now));
-            let mut token = 0u64;
-            let waited = tairix_rt::waitset_wait(set, timeout, &mut token);
+            let waited = tairix_rt::waitset_wait(set, timeout);
             let now = tairix_rt::clock_get();
-            if waited == 0 {
-                on_token(front, token, now, (deliver, stream_port), &mut buffers);
-            } else if Errno::from_syscall(waited) != Errno::TimedOut {
+            match waited {
+                Ok(Some(token)) => {
+                    on_token(front, token, now, (deliver, stream_port), &mut buffers);
+                }
+                Ok(None) => {}
                 // A dead wait-set would degrade the loop into a busy poll.
-                return unavailable("the reactor wait-set failed");
+                Err(_) => return unavailable("the reactor wait-set failed"),
             }
             if front.retired(tairix_rt::clock_get()) {
                 return 0;

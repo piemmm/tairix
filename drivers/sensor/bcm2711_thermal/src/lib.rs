@@ -20,6 +20,7 @@ use tairix_abi::{
     compatible_key, CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost, Errno,
     RegisterBlock,
 };
+use tairix_partids::bcm2711::THERMAL_COMPATIBLE;
 
 /// The capabilities the driver runs with, which its signed manifest requests:
 /// the monitor's window, the sensor's channel and its node, and the log.
@@ -31,10 +32,8 @@ pub const REQUIRED_CAPABILITIES: &[CapabilityId] = &[
 ];
 
 /// The driver's canonical bind table: an exact `compatible` match.
-pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(
-    10,
-    compatible_key!(b"brcm,bcm2711-thermal"),
-)];
+pub const BIND_KEYS: &[DriverBindKey] =
+    &[DriverBindKey::new(10, compatible_key!(THERMAL_COMPATIBLE))];
 
 /// The temperature status register within the monitor's window.
 const TEMP_STATUS: usize = 0x200;

@@ -5,6 +5,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 
 use super::*;
 use crate::hostmem::HostFrames;
+use crate::model::REACH;
 use crate::testunit::{completion, Clock0, Leaping};
 
 /// A unit that consumes the ring up to the tail the moment it is set and
@@ -85,7 +86,7 @@ fn rig<'m>(frames: &'m HostFrames, queue: &CommandQueue, reject: u64) -> Unit<'m
 #[test]
 fn a_batch_returns_once_its_completion_is_stored_and_wraps_the_ring() {
     let frames = HostFrames::new(0x1_0000_0000);
-    let memory = TableMemory::new(&frames, None);
+    let memory = TableMemory::new(&frames, None, REACH);
     let queue = CommandQueue::new(&memory).unwrap();
     let unit = rig(&frames, &queue, u64::MAX);
     let clock = Clock0::new();
@@ -106,7 +107,7 @@ fn a_batch_returns_once_its_completion_is_stored_and_wraps_the_ring() {
 #[test]
 fn a_stream_longer_than_the_ring_is_handed_over_as_room_frees() {
     let frames = HostFrames::new(0x1_0000_0000);
-    let memory = TableMemory::new(&frames, None);
+    let memory = TableMemory::new(&frames, None, REACH);
     let queue = CommandQueue::new(&memory).unwrap();
     let unit = rig(&frames, &queue, u64::MAX);
     let clock = Clock0::new();
@@ -130,7 +131,7 @@ fn a_stream_longer_than_the_ring_is_handed_over_as_room_frees() {
 #[test]
 fn a_rejected_command_fails_its_batch_and_the_queue_runs_on() {
     let frames = HostFrames::new(0x1_0000_0000);
-    let memory = TableMemory::new(&frames, None);
+    let memory = TableMemory::new(&frames, None, REACH);
     let queue = CommandQueue::new(&memory).unwrap();
     let unit = rig(&frames, &queue, 0xBAD);
     let clock = Clock0::new();
@@ -153,7 +154,7 @@ fn a_rejected_command_fails_its_batch_and_the_queue_runs_on() {
 fn a_rejection_is_charged_to_the_batch_holding_it_alone() {
     for rejected_first in [false, true] {
         let frames = HostFrames::new(0x1_0000_0000);
-        let memory = TableMemory::new(&frames, None);
+        let memory = TableMemory::new(&frames, None, REACH);
         let queue = CommandQueue::new(&memory).unwrap();
         let unit = rig(&frames, &queue, 0xBAD);
         let clock = Clock0::new();
@@ -225,7 +226,7 @@ impl QueueRegisters for Consuming {
 #[test]
 fn a_unit_confirming_by_consumption_is_done_once_its_head_passes_the_batch() {
     let frames = HostFrames::new(0x1_0000_0000);
-    let memory = TableMemory::new(&frames, None);
+    let memory = TableMemory::new(&frames, None, REACH);
     let queue = CommandQueue::new(&memory).unwrap();
     let clock = Clock0::new();
     let unit = Consuming {
@@ -274,7 +275,7 @@ fn a_unit_that_never_completes_is_unconfirmed() {
         }
     }
     let frames = HostFrames::new(0x1_0000_0000);
-    let memory = TableMemory::new(&frames, None);
+    let memory = TableMemory::new(&frames, None, REACH);
     let queue = CommandQueue::new(&memory).unwrap();
     assert_eq!(
         queue.run(&memory, &Leaping::new(), &Silent, [[1, 0]], completion),
@@ -465,7 +466,7 @@ fn concurrent_batches_each_wait_for_their_own_completion() {
     // Miri interprets every spin, so it proves the protocol over fewer.
     const ROUNDS: u64 = if cfg!(miri) { 24 } else { 20_000 };
     let frames = HostFrames::new(0x1_0000_0000);
-    let memory = TableMemory::new(&frames, None);
+    let memory = TableMemory::new(&frames, None, REACH);
     let queue = CommandQueue::new(&memory).unwrap();
     let unit = live(&frames, &queue);
     let clock = UnitTime::of(&unit);
@@ -516,7 +517,7 @@ fn concurrent_batches_each_wait_for_their_own_completion() {
 #[test]
 fn a_waiting_batch_holds_no_lock_another_needs() {
     let frames = HostFrames::new(0x1_0000_0000);
-    let memory = TableMemory::new(&frames, None);
+    let memory = TableMemory::new(&frames, None, REACH);
     let queue = CommandQueue::new(&memory).unwrap();
     let unit = live(&frames, &queue);
     unit.paused.store(true, Ordering::Release);

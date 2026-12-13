@@ -74,13 +74,17 @@ fn special_ioapic(id: u8, device: u16) -> Vec<u8> {
 /// every device on the segment, and the I/O APIC at `00:14.0`'s id.
 fn qemu_like() -> Vec<u8> {
     let entries = [entry4(ENTRY_ALL, 0), special_ioapic(0, 0x00A0)].concat();
-    table(
+    let mut bytes = table(
         &[
             ivhd(IVHD_LEGACY, 0x0010, 0xFED8_0000, 0, &entries),
             ivhd(IVHD_EFR, 0x0010, 0xFED8_0000, 0, &entries),
         ]
         .concat(),
-    )
+    );
+    // QEMU's IVinfo: a 40-bit physical address size, and EFR support.
+    bytes[36..40].copy_from_slice(&0x2801_u32.to_le_bytes());
+    reseal(&mut bytes);
+    bytes
 }
 
 #[test]
@@ -404,6 +408,23 @@ fn a_unit_keeps_firmware_windows_for_the_functions_present() {
         None,
         "a unit with no node translates nothing"
     );
+}
+
+/// Every unit's node states the physical address size `IVinfo` gives, and
+/// none where it gives none.
+#[test]
+fn a_unit_s_node_states_the_physical_address_size_ivinfo_gives() {
+    let stated = |bytes: &[u8]| {
+        let ivrs = Ivrs::parse(bytes).unwrap();
+        let mut sink = Collect(Vec::new());
+        emit_unit_nodes(&ivrs, 0x800A_0000, b"amd,iommu", &|_| None, &mut sink).unwrap();
+        sink.0[0].property(HwProperty::PhysicalAddressBits)
+    };
+    let mut bytes = qemu_like();
+    assert_eq!(stated(&bytes), Some(40));
+    bytes[36..40].fill(0);
+    reseal(&mut bytes);
+    assert_eq!(stated(&bytes), None);
 }
 
 /// With no walk of its segment a unit still comes up, keeping no window.

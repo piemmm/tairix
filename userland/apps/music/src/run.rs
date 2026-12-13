@@ -324,26 +324,26 @@ mod program {
             let timeout = engine
                 .deadline()
                 .map_or(u64::MAX, |at| at.saturating_sub(now));
-            let mut token = 0;
-            let waited = tairix_rt::waitset_wait(set, timeout, &mut token);
+            let waited = tairix_rt::waitset_wait(set, timeout);
             let now = tairix_rt::clock_get();
-            if waited != 0 {
-                match Errno::from_syscall(waited) {
-                    Errno::TimedOut => engine.on_timer(now),
-                    errno => {
-                        engine.abandon(Failure::Wait {
-                            what: "wait for playback",
-                            errno,
-                        });
-                        link.post(&mut engine);
-                        return link.post_gone(Failure::Wait {
-                            what: "wait for playback",
-                            errno,
-                        });
-                    }
+            let token = match waited {
+                Ok(Some(token)) => token,
+                Ok(None) => {
+                    engine.on_timer(now);
+                    continue;
                 }
-                continue;
-            }
+                Err(errno) => {
+                    engine.abandon(Failure::Wait {
+                        what: "wait for playback",
+                        errno,
+                    });
+                    link.post(&mut engine);
+                    return link.post_gone(Failure::Wait {
+                        what: "wait for playback",
+                        errno,
+                    });
+                }
+            };
             if waits.deliver(&mut engine, token, now) || token != ORDERS {
                 continue;
             }

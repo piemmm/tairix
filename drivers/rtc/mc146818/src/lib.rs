@@ -53,6 +53,7 @@ use tairix_abi::time::{CivilTime, Duration64, Time64};
 use tairix_abi::{
     compatible_key, CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost,
 };
+use tairix_partids::pc::CMOS_RTC_COMPATIBLE;
 
 #[cfg(test)]
 mod tests;
@@ -62,11 +63,6 @@ mod tests;
 /// handle when binding the driver, and this constant is the on-the-wire
 /// signal that the load-time gate cleared. The bytes spell `"CMOS"`.
 const REGISTER_HANDLE_MARKER: u64 = 0x434D_4F53_0000_0001;
-
-/// Device-tree `compatible` string this driver binds to — the name device
-/// trees give the part, so a discovery source that already speaks that
-/// vocabulary needs no translation.
-pub const MC146818_COMPATIBLE: &[u8] = b"motorola,mc146818";
 
 /// The bind priority [`BIND_KEYS`] carries. An exact `compatible`-string
 /// match ranks above a generic class-wildcard driver.
@@ -86,12 +82,8 @@ pub const REQUIRED_CAPABILITIES: &[CapabilityId] = &[
 /// match data can never drift from the driver.
 pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(
     BIND_PRIORITY,
-    compatible_key!(MC146818_COMPATIBLE),
+    compatible_key!(CMOS_RTC_COMPATIBLE),
 )];
-
-/// Ports of I/O space the chip's index/data pair occupies. A granted range
-/// shorter than this cannot address the chip at all.
-pub const PORT_RANGE_LEN: u16 = 2;
 
 /// Offset of the index port within the granted range: a write here selects
 /// the register the data port then addresses.

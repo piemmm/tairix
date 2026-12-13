@@ -163,7 +163,7 @@ mod program {
         }
 
         fn adopt(&mut self, grantor: ProcId, grant: u64, len: usize) -> Result<RegionId, Errno> {
-            let mapped = tairix_rt::shm::MappedGrant::map(grantor, grant, len)?;
+            let mapped = tairix_rt::shm::MappedGrant::map(grantor, grant, len, len)?;
             Ok(self.record(Backing::Adopted(mapped), len))
         }
 
@@ -337,7 +337,6 @@ mod program {
         let mut reply = [0u8; AUDIO_MAX_REPLY];
         let mut notify = [0u8; NOTIFY_BUF];
         let mut published = None;
-        let timed_out = Errno::TimedOut.to_syscall();
         let mut member = |op: WaitSetOp, mailbox: u64| {
             tairix_rt::waitset_ctl(set, op, WaitSourceKind::PortRoom, mailbox, ROOM_TOKEN) == 0
         };
@@ -355,18 +354,11 @@ mod program {
             let watched = service.wakes().watch(&mut member);
             pause.keep(!watched || service.wakes().starved(), tairix_rt::clock_get);
             let timeout = pause.bound(u64::MAX, tairix_rt::clock_get);
-            let mut token = 0u64;
-            let woke = tairix_rt::waitset_wait(set, timeout, &mut token);
-            if woke == timed_out {
-                continue;
-            }
-            if woke < 0 {
-                return exit::NO_SERVICE;
-            }
-            if woke != 0 {
-                // A lapsed wake with no ready source; re-park.
-                continue;
-            }
+            let token = match tairix_rt::waitset_wait(set, timeout) {
+                Ok(Some(token)) => token,
+                Ok(None) => continue,
+                Err(_) => return exit::NO_SERVICE,
+            };
             match token {
                 CONTROL_TOKEN => serve_control(&mut service, set, pid, &mut request, &mut reply),
                 LEASE_TOKEN => follow_seat(&mut service),

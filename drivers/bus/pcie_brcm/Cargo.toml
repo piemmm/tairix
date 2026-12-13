@@ -42,6 +42,8 @@ tairix-pci = { path = "../../../lib/pci", version = "=0.0.0" }
 # `XHCI_BAR_INDEX` (the controller's register BAR), one definition shared
 # with the xHCI driver.
 tairix-usb = { path = "../../../lib/usb", version = "=0.0.0" }
+# The root complex's identity, which the platform's discovery names to describe it.
+tairix-partids = { path = "../../../lib/partids", version = "=0.0.0" }
 
 # Everything the freestanding program links beyond the device logic is pulled
 # in only for the bare-metal targets the binary is actually built for; on the

@@ -82,13 +82,25 @@ pub struct TableFrame {
 /// Every implementor (each port's `PageTablePool`, the kernel
 /// `FrameTableSource`) is already `Sync`.
 pub trait PageTableFrames: Sync {
-    /// Allocate one zeroed, naturally-aligned 4 KiB page-table frame.
+    /// Allocate one zeroed, naturally-aligned 4 KiB page-table frame for
+    /// the CPU's own walker, which reaches every frame a source holds.
     ///
     /// Returns [`None`] when the source is exhausted. Every returned
     /// frame must be distinct (its bytes alias no other live frame) and
     /// its `entries` view must be zero-initialised, so a port can build
     /// a table without clearing it first.
     fn alloc_table(&self) -> Option<TableFrame>;
+
+    /// [`Self::alloc_table`] for a walker narrower than the CPU's, a DMA
+    /// translation unit's: the frame lies wholly below `ceiling`, the
+    /// exclusive physical address that walker can name up to.
+    ///
+    /// [`None`] when no such frame can be had, or, by default, for a source
+    /// that cannot place its frames.
+    fn alloc_table_under(&self, ceiling: u64) -> Option<TableFrame> {
+        let _ = ceiling;
+        None
+    }
 
     /// Recover the CPU-dereferenceable view of the table frame at
     /// physical address `phys`, or [`None`] when this source cannot
@@ -115,7 +127,8 @@ pub trait PageTableFrames: Sync {
     /// Return the table frame at physical address `phys` to this source.
     ///
     /// `phys` **must** be the `phys` of a [`TableFrame`] this source
-    /// handed out through [`Self::alloc_table`] and that the caller will
+    /// handed out through [`Self::alloc_table`] or
+    /// [`Self::alloc_table_under`] and that the caller will
     /// never touch again — the port calls this from its address-space
     /// teardown once the frame holds no live translation, and the
     /// teardown walk only yields frames the hierarchy itself drew, which
@@ -134,12 +147,14 @@ pub trait PageTableFrames: Sync {
     /// Allocate a zeroed block of `2^order` physically contiguous table
     /// frames aligned to its own size, for a structure hardware reads as one
     /// (a DMA translation unit's device table, command queue or interrupt
-    /// remapping table), and answer its physical address.
+    /// remapping table), and answer its physical address. The block lies
+    /// wholly below `ceiling`, the exclusive physical address that hardware
+    /// can name up to.
     ///
-    /// [`None`] when the source is exhausted, or, by default, for a source
+    /// [`None`] when no such block can be had, or, by default, for a source
     /// that hands out single frames only.
-    fn alloc_block(&self, order: u32) -> Option<u64> {
-        let _ = order;
+    fn alloc_block(&self, order: u32, ceiling: u64) -> Option<u64> {
+        let _ = (order, ceiling);
         None
     }
 
@@ -484,6 +499,48 @@ pub mod conformance {
             frames.alloc_table().is_none(),
             "an exhausted source fails closed with None"
         );
+    }
+
+    /// Hold a source that places its frames to the ceilings it is given:
+    /// asked under `ceiling`, below and above which it holds free frames, it
+    /// answers a frame and a block of two wholly below it; asked under
+    /// `lowest`, the lowest physical address it holds, nothing.
+    ///
+    /// # Panics
+    ///
+    /// Panics (test-only) on a frame or block reaching past its ceiling, a
+    /// placed frame not zeroed, or a block not aligned to its size.
+    pub fn run_placement<F: PageTableFrames + ?Sized>(frames: &F, lowest: u64, ceiling: u64) {
+        let frame = (super::PAGE_TABLE_ENTRIES * core::mem::size_of::<u64>()) as u64;
+        assert!(
+            frames.alloc_table_under(lowest).is_none(),
+            "no frame lies below every frame the source holds"
+        );
+        assert!(
+            frames.alloc_block(0, lowest).is_none(),
+            "no block lies below every frame the source holds"
+        );
+        let table = frames
+            .alloc_table_under(ceiling)
+            .expect("a frame below the ceiling");
+        assert!(
+            table.phys + frame <= ceiling,
+            "the frame lies wholly below its ceiling"
+        );
+        assert!(
+            table.entries.iter().all(|&e| e == 0),
+            "a placed frame is zero-initialised"
+        );
+        let block = frames
+            .alloc_block(1, ceiling)
+            .expect("a block below the ceiling");
+        assert!(
+            block + 2 * frame <= ceiling,
+            "the block lies wholly below its ceiling"
+        );
+        assert_eq!(block % (2 * frame), 0, "a block is aligned to its size");
+        frames.free_block(block, 1);
+        frames.free_table(table.phys);
     }
 
     #[cfg(test)]

@@ -279,14 +279,11 @@ mod program {
                     timeout = timeout.min(due - now);
                 }
             }
-            let mut token = 0;
-            let parked = tairix_rt::waitset_wait(set, timeout, &mut token);
-            if parked != 0 {
-                match Errno::from_syscall(parked) {
-                    Errno::TimedOut => continue,
-                    errno => break Some(errno),
-                }
-            }
+            let token = match tairix_rt::waitset_wait(set, timeout) {
+                Ok(Some(token)) => token,
+                Ok(None) => continue,
+                Err(errno) => break Some(errno),
+            };
             let now = tairix_rt::clock_get();
             match token {
                 KEYS => {
@@ -602,18 +599,20 @@ mod program {
                     .engine
                     .deadline()
                     .map_or(u64::MAX, |at| at.saturating_sub(now));
-                let mut token = 0;
-                let waited = tairix_rt::waitset_wait(self.set, timeout, &mut token);
-                if waited != 0 {
-                    match Errno::from_syscall(waited) {
-                        Errno::TimedOut => self.engine.on_timer(tairix_rt::clock_get()),
-                        errno => self.engine.abandon(Failure::Wait {
+                let token = match tairix_rt::waitset_wait(self.set, timeout) {
+                    Ok(Some(token)) => token,
+                    Ok(None) => {
+                        self.engine.on_timer(tairix_rt::clock_get());
+                        continue;
+                    }
+                    Err(errno) => {
+                        self.engine.abandon(Failure::Wait {
                             what: "wait",
                             errno,
-                        }),
+                        });
+                        continue;
                     }
-                    continue;
-                }
+                };
                 let now = tairix_rt::clock_get();
                 if self.waits.deliver(&mut self.engine, token, now) {
                     continue;

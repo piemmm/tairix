@@ -856,6 +856,7 @@ fn property_name(key: HwProperty) -> &'static str {
         HwProperty::ThermalZone => "THERMAL_ZONE",
         HwProperty::IoRail => "IO_RAIL",
         HwProperty::PowerRail => "POWER_RAIL",
+        HwProperty::PhysicalAddressBits => "PHYSICAL_ADDRESS_BITS",
     }
 }
 

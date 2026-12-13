@@ -48,7 +48,8 @@ machine's memory, a clock, the process's `JobRunner`, what starts its worker
 (`RuntimeThreads`, `lib/rt`'s threads, or `NoThreads`) and the subgroup size
 it runs at, `DEFAULT_SUBGROUP_SIZE` unless the reference is being run at the
 width of a device it is compared with. It has one heap of half the machine's
-memory, one memory type that is every kind at once, and one queue family
+memory (`shared_memory_heap_bytes`, which a GPU on a board of one memory
+states too), one memory type that is every kind at once, and one queue family
 running transfers, dispatches and passes one job at a time; it states no copy
 engine, as its one worker would run that family too. It states every
 capability a module may declare, every feature, and every use of each format
@@ -91,13 +92,19 @@ An allocation is made in one memory type and charged to two budgets: its
 context's limit (`ContextDesc::memory_limit`, by default as much as the heaps
 hold) and its heap's size. It is refused past the context's limit
 (`Error::OverLimit`), then past the heap (`Error::HeapFull`), and only then
-attempted, refused if the memory cannot be had (`Error::OutOfMemory`). A
-refused attempt takes nothing from either budget but the room its context's
-table of allocations made ahead of it. Memory is zeroed when made.
+attempted, refused if the memory cannot be had (`Error::OutOfMemory`). Once
+made it is charged as well whatever of the device's memory it took past its
+size — the rest of its last page, where the device hands memory out in pages —
+and is refused, and let go, where that passes either budget. A refused attempt
+takes nothing from either budget but the room its context's table of
+allocations made ahead of it. Memory is zeroed when made.
 
 A charge is given back when the memory is finally released, which may be after
 its handle: a buffer, an image, an importer, a bind set or queued work can
-still hold it.
+still hold it. On a hardware device that is when the device has let the memory
+go: a free the device carries out later holds the charge until it has, and
+memory a device lets go only as its context ends stays charged, to the
+context's limit and its heap, until nothing of the context remains.
 
 **Host memory a context makes the device hold is charged to the same limit.**
 Every object — a buffer, image, view, sampler, timeline, layout, bind set,
@@ -571,12 +578,25 @@ hardware backend is its driver's own.
 
 A driver implements `Hardware` for its own device and makes a `Device` of it
 with `Device::hardware`, stating its `DeviceInfo`, each queue family's engine
-depth and the clock its deadlines are read from. The model checks, charges,
-files and orders everything; the backend makes a context's form on the
-device and memory in a context, reads and writes host-visible memory, and
-runs each ready job. `run` is handed a `Job` — its context, its queue, its
-deadline and its commands, every range proved within the memories they name
-— and answers it with `Job::finish`, run to its end or lost. A job dropped
+depth and the clock its deadlines are read from, and is refused in its own
+terms: `DriverError::Unsupported` for a description no context could be
+served by, `OutOfMemory` where the model cannot be held. The model checks,
+charges, files and orders everything; the backend makes a context's form on
+the device — told the bytes the context may hold, and answering the bytes of
+memory the device keeps for it besides, which are charged to the context as
+its own state is — and memory in a context, answering the bytes of the
+device's memory it took past those asked for, which are charged as those are;
+it reads and writes host-visible memory, and runs each ready job. The charges
+for what the device keeps are handed to the backend as an `Upkeep`, a
+context's through `keep` and a memory's through `pay`, and the backend holds
+each until its device has let that memory go, or `owe`s it where the device
+lets it go only as the context ends. `run` is
+handed a `Job` — its context, its queue, its deadline and its commands, every
+range proved within the memories they name, reached in order or by index
+(`Commands::get`) by a backend running a job a piece at a time — and answers
+it with `Job::finish`, run to its end or lost. `Job::answer` answers it the
+same way before the device has stopped it, the memory its commands reach held
+until the job is dropped; only the first answer counts. A job dropped
 unanswered loses its context as a fault, so none goes unaccounted. `run` is
 called without the model's lock and never waits; what the backend makes it
 may wait on its device for.
@@ -619,17 +639,31 @@ holds it.
 `serve` runs a device on its node's device channel for the life of the
 driver's process, speaking [`gpu-v1`](../abi/gpu.md) to every process holding
 `CAP_GPU`. Requests run on up to `MAX_SERVE_WORKERS` workers, so one client's
-slow request holds back no other; waits, client exits and the watchdog stay
-on the loop, whose wait is bounded by the soonest wait's timeout and the
-device's soonest job deadline. When the loop looks, jobs past their deadline
-are lost first; a wait whose timeout has passed is then answered as its
+slow request holds back no other; waits, client exits — their contexts
+destroyed by a worker — and the watchdog stay on the loop, whose wait is
+bounded by the soonest wait's timeout and the device's soonest job deadline;
+a job a worker starts due before every other running job's rouses the loop to
+bound its wait again. Each context's soonest timeout is kept in a
+heap, exact as its waits come and go, so what falls due is found among the
+contexts it is due in alone. The loop looks at what fell due on every turn,
+before it waits, so a channel never quiet long enough for its wait to time
+out still answers it, and takes one call a turn, its wait handing out the
+ready sources in turn, so no stream of calls holds back an exit, a wake or
+the watchdog. A call whose caller the kernel cannot attest is refused unread.
+When the loop looks, jobs past their deadline are lost
+first; a wait whose timeout has passed is then answered as its
 value landing or its context ending wherever either already has, and as
 timed out only where neither has — so a loss an overrun made is never
-reported as a timeout, however late the loop looks. A client is its
-kernel-attested process: a
-context is found among its own before anything else is read, its exit lets go
-of everything it held, and its contexts, export tokens and memory are bounded
-as the channel's page states.
+reported as a timeout, however late the loop looks. A wait keeps the room
+for its answer from when it is held, and every reply — its body, or a
+refusal's detail — is framed in place, so a loop short of memory still
+answers every wait that settles, times out or finds its context lost, naming
+the loss rather than a want of memory, and one with no room to keep is
+refused as it is sent. A client is its kernel-attested process: a
+context is found among its own before anything else is read, its `Close` or
+exit refuses its calls from then on and, once the requests it has in service
+are answered, lets go of everything it held, and its contexts, export tokens
+and memory are bounded as the channel's page states.
 
 `Device::connect` reaches a served device through a region the client grants:
 the same `Device`, each handle forwarding to the driver, so a program tells a
@@ -846,6 +880,9 @@ fill of the whole heap runs far past a deadline.
 module's compute entry point on the software device over buffers of words,
 each bound at its place, and answers each buffer's words: what the pinned
 set's conformance cases and a hardware backend's tests hold a device to.
+`Device::expire` (the same feature) answers every job past its deadline at a
+moment the test names as overran, as the runtime serving a device does, so a
+hardware backend's tests drive the watchdog with no channel served.
 
 - The model's tests drive engines of any depth through dispatch, completion and
   reset: a reset losing the overrunning and begun contexts and running the rest
@@ -879,7 +916,10 @@ set's conformance cases and a hardware backend's tests hold a device to.
   submitted, give back a timeline's room once its signals land and a lost
   context's holds on its timelines, give back a pipeline's working memory as
   the work that last held it ends, and keep a released context's budget
-  charged to the heap while memory charged to it is held. Memory whose last
+  charged to the heap while memory charged to it is held; a charge owed by a
+  context stays on its limit and its heap until nothing names the context,
+  a charge owed with none given back at once, and a context's budget has room
+  to owe every heap from the moment it is made. Memory whose last
   holder is a buffer, a bind set, a job, a lost context's queued work or an
   import refused for its table's room goes without the device's lock, and so
   does a pipeline's program, handed out by a release only as its last holder;
@@ -1029,31 +1069,44 @@ set's conformance cases and a hardware backend's tests hold a device to.
   reached past every object — and their admitted mutants, and holds the
   lowering and the interpreter total, never faulting, writing nothing outside
   its range, and giving the same bytes on one participant and several.
-- The hardware tests hold a probe backend to the model: a job reaching the
-  device whole and its fence landing once answered, an engine starting no
+- The hardware tests hold a probe backend to the model: a description or
+  depths no context could be served by refused as unsupported, a job reaching
+  the device whole and its fence landing once answered, an engine starting no
   more jobs than its depth, a job answered with a loss or dropped unanswered
-  losing its context, the watchdog answering an overrun as overran and telling
-  the backend, a context going with the last of its memory and work, an image
-  made, placed where the device's requirements say and seen through the
-  device in its own context, a description stating draws served whole, a
-  render pipeline and its pass reaching the backend as the model checked
-  them, a set and a pipeline reaching it as checked and their dispatches as
-  recorded, a set binding samplers, images and texel buffers each as the
-  device made it, and a job carrying every image command, each naming where
-  its memory and images lie.
+  losing its context, the watchdog answering an overrun as overran and
+  telling the backend, a context going with the last of its memory and work,
+  what the device takes past an allocation's size and the host memory holding
+  it charged to the context and refused past its limit, an image made, placed
+  where the device's requirements say and seen through the device in its own
+  context, a description stating draws served whole, a render pipeline and
+  its pass reaching the backend as the model checked them, a set and a
+  pipeline reaching it as checked and their dispatches as recorded, a set
+  binding samplers, images and texel buffers each as the device made it, and
+  a job carrying every image command, each naming where its memory and images
+  lie.
 - The served tests serve the software device in this process and compare
   what a client sees with what the device answers directly — transfers,
   refusals (bits no usage names among them), timelines and fences, imports,
   image copies and a dispatch — and hold the runtime to a command buffer
   longer than the region crossing in parts, no context of another client
   named however its id is forged, a refused request changing nothing, waits
-  answered as their value lands, their context ends or their timeout passes,
-  a wait on work its overrun lost answered as lost though the loop looks only
-  once both its deadline and the wait's timeout are past, and a closing
-  client's as destroyed, a client's exit letting go of
-  everything, its bound of contexts, regions outside the channel's bounds
-  refused, clients served at once seeing only their own work, and every
-  command but a pass fitting the smallest region.
+  answered as their value lands, their context ends, their timeline goes or
+  their timeout passes, the loop looking only when a wait falls due, a wait
+  on work its overrun lost answered as lost though the loop looks only once
+  both its deadline and the wait's timeout are past, a turn answering an
+  overrun job and a timed-out wait before it waits, a closing client's as
+  destroyed and its contexts destroyed by a worker before its `Close` is
+  answered, a `Close` or an exit waiting for the requests in service, which
+  are served and what they made let go, with calls, an `Open` and a second
+  `Close` refused meanwhile, the waits held counted exactly with room kept for each answer
+  however each is let go, a client's exit letting go of everything, its bound
+  of contexts, regions outside the channel's bounds refused, clients served
+  at once seeing only their own work, and every command but a pass fitting
+  the smallest region.
+- The loop tests run the serve loop over a scripted kernel that hands out its
+  ready sources in turn: a client's exit and the runtime's wake each have
+  their turn between one queued call and the next, and a call whose caller
+  cannot be attested is refused in the shared status frame.
 - `tests/fuzz_served.rs` (in `cargo xtask fuzz`) runs the submission sweeps
   over a served device against the same references, a copy engine stated where
   a round asks for one, and sends what a served round's client sent again,
@@ -1064,6 +1117,12 @@ set's conformance cases and a hardware backend's tests hold a device to.
   answer — held, refused, foreign and unframed — whatever it draws. Its
   loopback runs every request on the caller's thread and adds no `unsafe`, so
   it is left to the ordinary matrix.
+- `tests/served_memory.rs` replays a client's session onto a fresh served
+  device and, with every allocation refused, has the runtime answer waits a
+  timeout passed, a signal settled or a lost context ended, and refuse a wait
+  whose answer has no room as it is sent, never holding it. An export refused
+  at each of its requests for memory in turn leaves its client every export
+  its bound allows.
 - `cargo xtask miri` interprets the crate's tests and the submission fuzz
   harness for the contention its threads put `lib/rt`'s lock and condition
   variable to, and for a dispatch's pieces and a pass's bins sharing memory as
@@ -1072,7 +1131,8 @@ set's conformance cases and a hardware backend's tests hold a device to.
   exbibyte, which the interpreter cannot represent, and the deadline,
   lowering- and specialization-budget, instruction-case — guarded and not —
   and many-draw pass tests whose extent is their assertion, and leaves out the
-  `lowering_memory` binary, built to the lowering bound, and the
+  `lowering_memory` binary, built to the lowering bound, the `served_memory`
+  binary, whose one thread reaches no lock under contention, and the
   `fuzz_shader` harness, whose runners deal their pieces on one thread; those
   run in full in the ordinary matrix. The crate forbids `unsafe`.
 - Loom has nothing to model. Every hand-off is made under a lock — the

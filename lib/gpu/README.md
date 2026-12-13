@@ -20,8 +20,9 @@ and render pipelines and `lib/raster`'s stages rasterising its passes.
   keep on the device is charged to its limit too, and `Context::memory_used`
   reports both as a `MemoryUse`.
 - `Allocation` — typed memory, charged to its context's limit and its heap's
-  size, refused past the limit, then past the heap, and then if the memory
-  cannot be had. The CPU reads and writes host-visible memory through it.
+  size for all the device takes for it, refused past the limit, then past the
+  heap, and then if the memory cannot be had. The CPU reads and writes
+  host-visible memory through it.
 - `Buffer` — a span of an allocation made for stated uses.
 - `Format`, `Image`, `ImageView`, `BufferView`, `Sampler` — typed texels in a
   layout of the device's own, seen through views of a dimension, levels, layers

@@ -73,6 +73,8 @@ tairix-fuzzseed = { path = "../../../tests/fuzzseed", version = "=0.0.0" }
 tairix-drv-display-gpu-virtio = { path = ".", version = "=0.0.0", features = ["test-support"] }
 # The runner the test host's software device runs its dispatches on.
 tairix-parallel = { path = "../../../lib/parallel", version = "=0.0.0" }
+# What the device's heap has charged, read back as memory is let go.
+tairix-gpu = { path = "../../../lib/gpu", version = "=0.0.0", features = ["test-support"] }
 # The assembler the image dispatch tests write their modules in.
 tairix-spirv = { path = "../../../lib/spirv", version = "=0.0.0", features = ["test-support"] }
 

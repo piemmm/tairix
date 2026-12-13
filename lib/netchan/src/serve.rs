@@ -115,15 +115,12 @@ const SERVICE_ROUNDS: u32 = 16;
 
 /// One mapping of the shared frame region the stack granted in `Attach`.
 struct Region {
-    /// Base virtual address of the [`shm_map`](tairix_rt::shm_map)ping.
+    /// Base virtual address of the [`shm_map_from`](tairix_rt::shm_map_from)
+    /// mapping.
     base: u64,
-    /// Full mapped byte length — page-rounded by the kernel, so possibly
-    /// larger than the ring geometry — released verbatim by the matching
-    /// `shm_unmap`.
-    len: usize,
     /// The exclusive ring view: the first `geometry.region_len()` bytes of
-    /// the mapping (a subset of `len`), which the `Service` doorbell binds
-    /// the frame rings across.
+    /// the mapping, which the `Service` doorbell binds the frame rings
+    /// across.
     bytes: &'static mut [u8],
 }
 
@@ -238,19 +235,17 @@ fn serve_loop<N: Net>(mut server: NetChannelServer<N>, set: u64, endpoint: u64) 
             continue;
         }
         report_lost(&mut notifier);
-        let mut token = 0u64;
-        let woke = tairix_rt::waitset_wait(set, timeout, &mut token);
-        if woke < 0 && Errno::from_syscall(woke) != Errno::TimedOut {
-            return end(
-                DriverExit::ServeFailed,
-                &[step("netchan: the serve wait set faulted")],
-            );
-        }
-        if woke != 0 {
-            // A memory retry fell due, offered on the next turn, or a
-            // spurious wake with no ready source.
-            continue;
-        }
+        let token = match tairix_rt::waitset_wait(set, timeout) {
+            Ok(Some(token)) => token,
+            // A memory retry fell due, offered on the next turn.
+            Ok(None) => continue,
+            Err(_) => {
+                return end(
+                    DriverExit::ServeFailed,
+                    &[step("netchan: the serve wait set faulted")],
+                );
+            }
+        };
         match token {
             IRQ_TOKEN => on_interrupt(&mut server, &mut region, &mut notifier),
             CALL_TOKEN => serve_call(
@@ -492,7 +487,7 @@ fn serve_call<N: Net>(
             let reply = server.detach();
             notifier.forget();
             if let Some(region) = region.take() {
-                let _ = tairix_rt::shm_unmap(region.base, region.len);
+                let _ = tairix_rt::shm_unmap(region.base);
             }
             let _ = tairix_rt::call_reply(endpoint, ticket, &reply);
         }
@@ -504,11 +499,12 @@ fn refuse(endpoint: u64, ticket: u64, reason: Errno) {
     let _ = tairix_rt::call_reply(endpoint, ticket, &encode_status_reply(Err(reason)));
 }
 
-/// Map the frame region `stack` — the attested caller — granted, validate its
-/// length against the agreed geometry, and attach the pure server. An attach
-/// replaces any before it, accepted or not, so the old region and attachment
-/// go first; on any refusal the new region is unmapped and the channel is
-/// left detached (fail closed — a rejected attach never half-binds).
+/// Map the frame region `stack` — the attested caller — granted, no larger
+/// than the agreed geometry, validate that it holds it, and attach the pure
+/// server. An attach replaces any before it, accepted or not, so the old
+/// region and attachment go first; on any refusal the new region is unmapped
+/// and the channel is left detached (fail closed — a rejected attach never
+/// half-binds).
 fn attach<N: Net>(
     server: &mut NetChannelServer<N>,
     params: AttachParams,
@@ -520,19 +516,17 @@ fn attach<N: Net>(
         // would storm this driver.
         let _ = server.net_mut().set_completion_interrupts(false);
         let _ = server.detach();
-        let _ = tairix_rt::shm_unmap(previous.base, previous.len);
+        let _ = tairix_rt::shm_unmap(previous.base);
     }
+    let expected = params.geometry.region_len();
     let mut len_out = 0u64;
-    let mapped = tairix_rt::shm_map_from(params.region_grant, stack, &mut len_out);
+    let mapped = tairix_rt::shm_map_from(params.region_grant, stack, expected, &mut len_out);
     if mapped < 0 {
         return encode_status_reply(Err(Errno::from_syscall(mapped)));
     }
     // A non-negative result is the base virtual address of the mapping;
-    // `len_out` is the kernel's own record of the mapped byte length.
-    // The kernel maps whole pages, so a region whose agreed geometry is
-    // not a page multiple is mapped rounded *up* — `map_len` is that
-    // actual mapped length (used for the exact `shm_unmap`), which must
-    // be at least the geometry needs.
+    // `len_out` is the kernel's own record of the mapped byte length, whole
+    // pages, which must hold at least what the geometry needs.
     let (Ok(base), Ok(addr), Ok(map_len)) = (
         u64::try_from(mapped),
         usize::try_from(mapped),
@@ -540,37 +534,32 @@ fn attach<N: Net>(
     ) else {
         return encode_status_reply(Err(Errno::DeviceFault));
     };
-    let expected = params.geometry.region_len();
     if map_len < expected {
-        let _ = tairix_rt::shm_unmap(base, map_len);
+        let _ = tairix_rt::shm_unmap(base);
         return encode_status_reply(Err(Errno::BufferTooSmall));
     }
-    // SAFETY: `shm_map` mapped `map_len` bytes (>= `expected`, verified
+    // SAFETY: `shm_map_from` mapped `map_len` bytes (>= `expected`, verified
     // above) of zeroed, cacheable, RW (non-executable) memory into this
     // process at `addr`. The ring view binds only the first `expected`
     // bytes — exactly the agreed geometry — so the exclusive `&mut [u8]`
     // over `expected` bytes is a sound subset of the mapping (any
     // page-rounding tail beyond it is left untouched). The region is
     // owned by this process until the matching `shm_unmap` (on detach, a
-    // re-attach, or a rejected attach below) releases the full `map_len`,
-    // and nothing else in this address space aliases it. The stack maps
+    // re-attach, or a rejected attach below) releases it, and nothing else
+    // in this address space aliases it. The stack maps
     // the same frames through its own grant and never touches ring bytes
     // across a `Service` doorbell.
     let bytes = unsafe { core::slice::from_raw_parts_mut(addr as *mut u8, expected) };
     let status = server.attach(params, stack);
     if server.is_attached() {
-        *region = Some(Region {
-            base,
-            len: map_len,
-            bytes,
-        });
+        *region = Some(Region { base, bytes });
         // There is somewhere to put frames again, so the completion sources
         // — masked whenever the channel is detached — are re-enabled.
         let _ = server.net_mut().set_completion_interrupts(true);
     } else {
         // The server refused (geometry too small for the device); drop the
         // mapping it will never use.
-        let _ = tairix_rt::shm_unmap(base, map_len);
+        let _ = tairix_rt::shm_unmap(base);
     }
     status
 }

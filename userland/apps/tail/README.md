@@ -22,7 +22,9 @@ parking off-CPU on the kernel's file-change wait source (the `Watcher`
 seam, a wait-set of file members) between emissions — never a busy poll.
 `-f` follows the open node by descriptor; `-F` follows the *name*, watching
 its directory so a rotation reopens the new file, and retries a name not yet
-present; `--pid` ends the follow once that process dies.
+present; `--pid` ends the follow once that process dies. A file whose watch
+the kernel refused is re-checked every `--sleep-interval`, and a follow that
+can no longer wait ends, saying why.
 
 The streaming engine is constant-memory per source: the last-N modes retain
 only the window the format requires (a circular byte ring for `-c N`, a

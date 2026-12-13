@@ -93,6 +93,11 @@ pub const BCM2711_HVS_STORE_PATH: &[&[u8]] = &[b"Drivers", DISPLAY, b"bcm2711_hv
 pub const BCM2711_HDMI_STORE_PATH: &[&[u8]] =
     &[b"Drivers", b"display_encoder", b"bcm2711_hdmi", b"Run"];
 
+/// Store path of the Raspberry Pi 4 GPU bundle: class `display`, subtype
+/// `gpu` — the GPU is not the display engine, so it may not bind the engine's
+/// rendezvous — the part leaf `v3d`.
+pub const V3D_STORE_PATH: &[&[u8]] = &[b"Drivers", b"display_gpu", b"v3d", b"Run"];
+
 /// Store path of the virtio-net link-layer driver bundle: class `network`,
 /// the `virtio_net` leaf naming the (vendor-neutral) driver — the path the
 /// `-M virt` two-process netstack autoload vertical's disk plants it at.
@@ -804,6 +809,34 @@ pub fn build_bcm2711_hdmi_bundle(
         "tairix-drv-display-bcm2711-hdmi",
         tairix_drv_display_bcm2711_hdmi::REQUIRED_CAPABILITIES,
         tairix_drv_display_bcm2711_hdmi::BIND_KEYS,
+        profile,
+    )
+}
+
+/// Build and sign the Raspberry Pi 4 GPU bundle.
+///
+/// It maps its hub's and core's windows (`CAP_MMIO_MAP`), makes each client's
+/// DMA context, carves its memories into it and resets the GPU off a hang
+/// (`CAP_MEM_DMA`, `CAP_SHM`), waits on its interrupt (`CAP_IRQ_BIND`), calls
+/// its clock (`CAP_IPC_ENDPOINT`), binds the GPU channel
+/// (`CAP_IPC_BIND_PRIVILEGED`), publishes the GPU it serves (`CAP_HW_EMIT`)
+/// and logs its decisions (`CAP_LOG_EMIT`). Carries
+/// `tairix_drv_display_v3d::BIND_KEYS`.
+///
+/// # Errors
+///
+/// As [`build_vcmailbox_bundle`].
+pub fn build_v3d_bundle(
+    ctx: &Context,
+    arch: PieArch,
+    profile: ImageProfile,
+) -> Result<Vec<u8>, String> {
+    build_bundle(
+        ctx,
+        arch,
+        "tairix-drv-display-v3d",
+        tairix_drv_display_v3d::REQUIRED_CAPABILITIES,
+        tairix_drv_display_v3d::BIND_KEYS,
         profile,
     )
 }
@@ -2274,7 +2307,7 @@ mod tests {
         }
 
         let genet_keys =
-            [HwMatchKey::compatible(tairix_drv_network_genet::GENET_COMPATIBLE).expect("fits")];
+            [HwMatchKey::compatible(tairix_partids::bcm2711::GENET_COMPATIBLE).expect("fits")];
         match resolve(&genet_keys, &candidates) {
             MatchResolution::Winner { candidate, .. } => assert_eq!(candidate, 3),
             other => panic!("a GENET node must bind the GENET bundle, got {other:?}"),

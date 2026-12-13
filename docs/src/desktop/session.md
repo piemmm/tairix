@@ -2006,6 +2006,21 @@ nothing is announced for a window the displayed frame does not carry, such as
 one beneath a promoted fullscreen surface. The `WinterSun` client QEMU vertical
 gates each size-state dump on it and holds the pixels to the path it names.
 
+### And its leaving: the window let go
+
+`WINDOW_CLOSED` ("served window closed") is emitted once the window manager
+has let a served window go — closed by its application, torn down with its
+parent, or ended with its process — naming the `window` and, where the
+session has read it, the `caller` its manifest attests. From then on the
+window takes no input and no frame composed draws it.
+
+An application forgets a window as it asks for the close, but the session
+serves the close in turn, and until then the window is still on the stack: a
+press where it lies lands on it, and the application drops the press as one
+for a window it no longer has. The Open Micro QEMU vertical presses a card its
+machine's window covered until it closed, so it gates that press on this
+record rather than on the application's word that it asked.
+
 ### And the desktop's new look: the restyle on screen
 
 `DESKTOP_RESTYLED` ("desktop restyled on screen") is emitted, naming the

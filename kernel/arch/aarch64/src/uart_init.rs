@@ -18,14 +18,10 @@
 //! by the metal path and the unit tests).
 
 use tairix_fdt::Fdt;
+use tairix_partids::bcm2711::GPIO_COMPATIBLE;
 
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 use crate::console;
-
-// --- BCM2711 GPIO block (BCM2711 ARM Peripherals) ---------------------
-
-/// Device-tree `compatible` string of the BCM2711 GPIO controller.
-pub(crate) const GPIO_COMPATIBLE: &[u8] = b"brcm,bcm2711-gpio";
 
 /// Byte length of the BCM2711 GPIO register block the mux needs:
 /// `GPIO_PUP_PDN_CNTRL_REG3` at `0xF0` is the last register (datasheet

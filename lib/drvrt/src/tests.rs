@@ -163,6 +163,9 @@ struct MockSyscalls {
     unmaps: Rc<RefCell<Vec<u64>>>,
     /// When `Some`, `mmio_unmap` returns this `-errno`.
     unmap_error: Cell<Option<Errno>>,
+    /// When `Some`, `mmio_map` returns this `-errno`. Shared so a test can
+    /// set it after the mock moves into its holder.
+    map_error: Rc<Cell<Option<Errno>>>,
     /// When `Some`, the length `shm_map` reports instead of its backing's.
     shm_len: Cell<Option<u64>>,
 }
@@ -192,6 +195,7 @@ impl MockSyscalls {
             emit_result: Cell::new(0),
             unmaps: Rc::new(RefCell::new(Vec::new())),
             unmap_error: Cell::new(None),
+            map_error: Rc::new(Cell::new(None)),
             shm_len: Cell::new(None),
         }
     }
@@ -300,6 +304,9 @@ unsafe impl GrantSyscalls for MockSyscalls {
     ) -> Result<NonNull<u8>, i64> {
         self.mmio_calls.set(self.mmio_calls.get() + 1);
         self.last_mmio.set((offset, len, caching));
+        if let Some(errno) = self.map_error.get() {
+            return Err(errno.to_syscall());
+        }
         let backings = self.backings.borrow();
         match backings.iter().find(|b| b.handle == handle) {
             // Mirror the kernel: the `[offset, offset + len)` sub-region must
@@ -579,32 +586,27 @@ fn translates_a_bar_inside_the_outbound_bus_window() {
     assert_eq!(last_mmio.get(), (0x1_0000, 0x1000, None));
 }
 
+/// Every window is a mapping of its own: none reaches past what was mapped
+/// for it, and no two share one.
 #[test]
-fn maps_each_sub_region_offset_only_once() {
+fn every_window_is_a_mapping_of_its_own() {
     let mock = MockSyscalls::new();
     mock.back(REGS_HANDLE, REGS_LEN as usize, 0);
     let calls = mock.mmio_counter();
+    let last = mock.last_mmio();
     let host =
         RtDriverHost::new(caps(&[CapabilityId::MMIO_MAP]), mock, &[regs_grant()], None).unwrap();
 
-    // Repeated requests for the *same* sub-region offset reuse the cached VA
-    // — exactly one syscall. A different length at the
-    // same offset still hits the cache (the offset keys it).
     let _ = host.map_window(REGS_BASE, 0x10).expect("first");
-    let _ = host.map_window(REGS_BASE, 0x20).expect("same offset again");
-    assert_eq!(calls.get(), 1, "the same sub-region offset is mapped once");
-
-    // A request at a *different* offset is a distinct sub-region (e.g. a
-    // second BAR), so it maps afresh rather than aliasing the first
-    // (sub-region mapping, not whole-window).
+    let longer = host.map_window(REGS_BASE, 0x20).expect("the same offset");
+    assert_eq!(calls.get(), 2, "the same offset maps again");
+    assert_eq!(last.get(), (0, 0x20, None), "as long as asked");
+    assert_eq!(longer.len(), 0x20);
     let _ = host
         .map_window(REGS_BASE + 0x40, 0x10)
-        .expect("second offset");
-    assert_eq!(
-        calls.get(),
-        2,
-        "a distinct sub-region offset maps separately"
-    );
+        .expect("another offset");
+    assert_eq!(calls.get(), 3);
+    assert_eq!(last.get(), (0x40, 0x10, None));
 }
 
 #[test]
@@ -631,6 +633,95 @@ fn map_window_rejects_zero_length() {
         host.map_window(REGS_BASE, 0).unwrap_err(),
         MmioMapError::InvalidRegion
     );
+}
+
+/// A window grant maps a part of its window through the syscalls it was
+/// given and gives it back by the address it was mapped at, as often as a
+/// reset of its device asks; a part past the window maps nothing.
+#[test]
+fn a_window_grant_maps_and_gives_back_its_window() {
+    let named = GrantedResource::new(
+        REGS_HANDLE,
+        HwResource::mmio_named(REGS_BASE, REGS_LEN, b"hub").expect("a name"),
+    );
+    let host = RtDriverHost::new(
+        caps(&[CapabilityId::MMIO_MAP]),
+        MockSyscalls::new(),
+        &[named],
+        None,
+    )
+    .expect("a host");
+    let mapper = MockSyscalls::new();
+    let base = mapper.back(REGS_HANDLE, REGS_LEN as usize, 0);
+    let unmaps = Rc::clone(&mapper.unmaps);
+    let grant = host.window_grant(b"hub", mapper).expect("the window");
+    assert!(host.window_grant(b"core0", MockSyscalls::new()).is_none());
+    for _ in 0..2 {
+        let window = grant.map(0x100, 0x100).expect("mapped");
+        assert_eq!(window.phys_base(), REGS_BASE + 0x100);
+        assert_eq!(window.mapped_at() as u64, va(base) + 0x100);
+        let mapped_at = window.mapped_at() as u64;
+        assert!(grant.unmap(window).is_ok());
+        assert_eq!(unmaps.borrow().last(), Some(&mapped_at));
+    }
+    assert_eq!(grant.map(REGS_LEN, 4).err(), Some(DriverError::OutOfRange));
+    assert_eq!(grant.map(0, 0).err(), Some(DriverError::OutOfRange));
+    let plain = RtDriverHost::new(caps(&[]), MockSyscalls::new(), &[named], None).expect("a host");
+    assert!(
+        plain.window_grant(b"hub", MockSyscalls::new()).is_none(),
+        "no window without the capability to map it"
+    );
+}
+
+/// A window the kernel will not take back is handed back to its holder.
+#[test]
+fn a_window_the_kernel_keeps_is_handed_back() {
+    let named = GrantedResource::new(
+        REGS_HANDLE,
+        HwResource::mmio_named(REGS_BASE, REGS_LEN, b"hub").expect("a name"),
+    );
+    let host = RtDriverHost::new(
+        caps(&[CapabilityId::MMIO_MAP]),
+        MockSyscalls::new(),
+        &[named],
+        None,
+    )
+    .expect("a host");
+    let mapper = MockSyscalls::new();
+    let _ = mapper.back(REGS_HANDLE, REGS_LEN as usize, 0);
+    mapper.unmap_error.set(Some(Errno::NotFound));
+    let grant = host.window_grant(b"hub", mapper).expect("the window");
+    let window = grant.map(0, 0x40).expect("mapped");
+    let (kept, why) = grant.unmap(window).expect_err("refused");
+    assert_eq!(why, DriverError::NotFound);
+    assert_eq!(kept.len(), 0x40);
+}
+
+/// A window whose device the kernel is resetting is refused busy, both
+/// ways, so its holder knows to ask again once the reset is done.
+#[test]
+fn a_window_whose_device_resets_is_refused_busy() {
+    let named = GrantedResource::new(
+        REGS_HANDLE,
+        HwResource::mmio_named(REGS_BASE, REGS_LEN, b"hub").expect("a name"),
+    );
+    let host = RtDriverHost::new(
+        caps(&[CapabilityId::MMIO_MAP]),
+        MockSyscalls::new(),
+        &[named],
+        None,
+    )
+    .expect("a host");
+    let mapper = MockSyscalls::new();
+    let _ = mapper.back(REGS_HANDLE, REGS_LEN as usize, 0);
+    mapper.unmap_error.set(Some(Errno::Busy));
+    let refuse_maps = Rc::clone(&mapper.map_error);
+    let grant = host.window_grant(b"hub", mapper).expect("the window");
+    let window = grant.map(0, 0x40).expect("mapped");
+    refuse_maps.set(Some(Errno::Busy));
+    assert_eq!(grant.map(0, 0x40).err(), Some(DriverError::Busy));
+    let (_, why) = grant.unmap(window).expect_err("refused");
+    assert_eq!(why, DriverError::Busy);
 }
 
 #[test]
@@ -661,7 +752,7 @@ fn map_window_overrunning_the_grant_is_refused() {
 }
 
 #[test]
-fn map_window_surfaces_a_kernel_refusal_and_does_not_cache_it() {
+fn map_window_surfaces_a_kernel_refusal() {
     // The grant covers the request, but the (mock) kernel has no backing for
     // the handle, so `mmio_map` returns `-NotFound`.
     let mock = MockSyscalls::new();
@@ -672,9 +763,7 @@ fn map_window_surfaces_a_kernel_refusal_and_does_not_cache_it() {
         host.map_window(REGS_BASE, 0x10).unwrap_err(),
         MmioMapError::InvalidRegion
     );
-    // A failed map is not cached, so a retry re-issues the syscall.
-    let _ = host.map_window(REGS_BASE, 0x10);
-    assert_eq!(calls.get(), 2);
+    assert_eq!(calls.get(), 1, "the kernel was asked");
 }
 
 #[test]

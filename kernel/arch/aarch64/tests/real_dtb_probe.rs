@@ -22,6 +22,7 @@ use tairix_abi::{DmaCoherence, HwNode, HwResourceKind};
 use tairix_arch_aarch64::{console, firmware, platform, uart_init};
 use tairix_arch_api::platform::{DiscoveryError, HwNodeSink, PlatformDiscovery};
 use tairix_fdt::Fdt;
+use tairix_partids::bcm2711::{GENET_COMPATIBLE, PCIE_COMPATIBLE};
 use tairix_vcmailbox::SD_HOST_COMPATIBLE;
 
 #[test]
@@ -98,8 +99,8 @@ fn real_pi4_dtb_discovery() {
     // snoops: every DMA grant the board's masters carry says so.
     for compatible in [
         SD_HOST_COMPATIBLE,
-        platform::GENET_COMPATIBLE,
-        platform::PCIE_COMPATIBLE,
+        GENET_COMPATIBLE,
+        PCIE_COMPATIBLE,
         tairix_vcmailbox::MAILBOX_COMPATIBLE,
     ] {
         let node = sink

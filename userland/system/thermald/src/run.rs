@@ -116,7 +116,6 @@ mod program {
         let mut config = ConfigFollower::new(|config: &SystemConfig| config.cooling_fan);
         ask_policy(&desk, &mut config, &mut service, &mut machine, &mut journal);
         record(EVENT_READY, Level::Info, "thermald: serving", &[]);
-        let mut token = 0u64;
         loop {
             let now = machine.now_us();
             let service_ns = service
@@ -130,8 +129,7 @@ mod program {
                 .chain(retry_ns)
                 .min()
                 .unwrap_or(NO_TIMEOUT_NS);
-            let waited = tairix_rt::waitset_wait(set.handle(), timeout, &mut token);
-            if waited < 0 && Errno::from_syscall(waited) != Errno::TimedOut {
+            let Ok(woken) = tairix_rt::waitset_wait(set.handle(), timeout) else {
                 // A dead wait set would degrade the loop into a busy poll.
                 record(
                     EVENT_UNAVAILABLE,
@@ -140,8 +138,8 @@ mod program {
                     &[],
                 );
                 return EXIT_UNAVAILABLE;
-            }
-            if waited == 0 {
+            };
+            if let Some(token) = woken {
                 match token {
                     ENDPOINT_TOKEN => answer(&mut service, &mut machine),
                     CONFIG_TOKEN => {

@@ -14,9 +14,9 @@ use tairix_abi::{
 
 use super::{
     register, two_digit_year, CmosPorts, Mc146818, AGREEMENT_ATTEMPTS, BIND_KEYS,
-    MC146818_COMPATIBLE, PORT_RANGE_LEN, REG_DAY, REG_HOUR, REG_MINUTE, REG_MONTH, REG_SECOND,
-    REG_STATUS_A, REG_STATUS_B, REG_STATUS_D, REG_YEAR, STATUS_A_UIP, STATUS_B_24_HOUR,
-    STATUS_B_BINARY, STATUS_B_SET, STATUS_D_VALID_RAM, UIP_PROBES,
+    CMOS_RTC_COMPATIBLE, REG_DAY, REG_HOUR, REG_MINUTE, REG_MONTH, REG_SECOND, REG_STATUS_A,
+    REG_STATUS_B, REG_STATUS_D, REG_YEAR, STATUS_A_UIP, STATUS_B_24_HOUR, STATUS_B_BINARY,
+    STATUS_B_SET, STATUS_D_VALID_RAM, UIP_PROBES,
 };
 
 /// Registers the chip presents through the index port.
@@ -244,12 +244,12 @@ fn register_requires_the_load_capability() {
 #[test]
 fn the_bind_table_names_the_device_tree_identity() {
     assert_eq!(BIND_KEYS.len(), 1);
-    let expected = HwMatchKey::compatible(MC146818_COMPATIBLE).expect("fits");
+    let expected = HwMatchKey::compatible(CMOS_RTC_COMPATIBLE).expect("fits");
     assert_eq!(BIND_KEYS[0].key, expected);
-    assert!(MC146818_COMPATIBLE.len() <= HW_COMPATIBLE_MAX);
+    assert!(CMOS_RTC_COMPATIBLE.len() <= HW_COMPATIBLE_MAX);
     // The index/data pair, and no more: a wider claim would ask the kernel
     // for ports the chip does not own.
-    assert_eq!(PORT_RANGE_LEN, 2);
+    assert_eq!(tairix_partids::pc::CMOS_RTC_PORTS, 2);
 }
 
 #[test]

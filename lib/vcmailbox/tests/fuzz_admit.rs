@@ -47,12 +47,12 @@ const DEVICES: [(HwMatchKey, &[u32]); 4] = [
 /// firmware answers into.
 const DISPLAY_SIZE: u32 = 0x0004_0003;
 
-/// The clocks the firmware-clocks node's driver may name — the ARM, core, HDMI
-/// state-machine and HDMI pixel-path clocks — pinned by the firmware's own
-/// selectors.
-const FIRMWARE_CLOCKS_DRIVEN: [u32; 4] = [3, 4, 13, 14];
+/// The clocks the firmware-clocks node's driver may name — the ARM, core, GPU,
+/// HDMI state-machine and HDMI pixel-path clocks — pinned by the firmware's
+/// own selectors.
+const FIRMWARE_CLOCKS_DRIVEN: [u32; 5] = [3, 4, 5, 13, 14];
 
-fn seeds() -> [[u32; PROPERTY_WORDS]; 10] {
+fn seeds() -> [[u32; PROPERTY_WORDS]; 11] {
     [
         encode_display_done(),
         encode_display_size_query(),
@@ -64,6 +64,7 @@ fn seeds() -> [[u32; PROPERTY_WORDS]; 10] {
         encode_clock_rate_query(FirmwareClock::Emmc2, ClockRateQuery::Current),
         encode_clock_rate_query(FirmwareClock::M2mc, ClockRateQuery::Min),
         encode_clock_rate_write(FirmwareClock::Core, 500_000_000),
+        encode_clock_rate_query(FirmwareClock::V3d, ClockRateQuery::Min),
     ]
 }
 
@@ -126,6 +127,10 @@ fn judging_any_property_buffer_never_admits_beyond_each_driver_s_working_set() {
         "judging_any_property_buffer_never_admits_beyond_each_driver_s_working_set",
         tairix_fuzzseed::FUZZ_SEED_ENV,
     ));
+    // Each seed whole first, so every driver's real request is judged on every run.
+    for seed in &seeds {
+        judge(seed, &drivers);
+    }
     let mut iteration: u64 = 0;
     loop {
         let mut mutated = *rng.pick(&seeds);

@@ -45,8 +45,8 @@ mod program {
 
     /// The manager reported no watchdog, so there is nothing to renew.
     const FAIL_UNWATCHED: i32 = 11;
-    /// The kernel refused the pipe or the wait-set the wedge parks on, so
-    /// the fixture cannot wedge and must not pretend it did.
+    /// The kernel refused the pipe or the wait-set the fixture parks on, or
+    /// a park on it, so the fixture cannot wedge and must not pretend it did.
     const FAIL_NO_PARK: i32 = 12;
 
     /// The wedge park's member token. One member means one possible answer.
@@ -106,12 +106,13 @@ mod program {
             "watchdog fixture: renewals stopped; parking for good",
             Some(RENEWALS_BEFORE_WEDGE),
         );
-        let mut token = 0u64;
         loop {
             // Nothing can make the member ready, so this never returns. The
             // loop is here only so a spurious wake cannot turn the wedge
             // back into a running service and silently pass the run.
-            let _ = tairix_rt::waitset_wait(set, NO_TIMEOUT_NS, &mut token);
+            if tairix_rt::waitset_wait(set, NO_TIMEOUT_NS).is_err() {
+                return FAIL_NO_PARK;
+            }
         }
     }
 
@@ -141,8 +142,9 @@ mod program {
         };
         let mut renewals = 0u32;
         while renewals < RENEWALS_BEFORE_WEDGE {
-            let mut token = 0u64;
-            let _ = tairix_rt::waitset_wait(set, watchdog.timeout_ns(now_ns()), &mut token);
+            if tairix_rt::waitset_wait(set, watchdog.timeout_ns(now_ns())).is_err() {
+                return FAIL_NO_PARK;
+            }
             let before = watchdog;
             watchdog.renew_if_due(now_ns());
             if watchdog == before {

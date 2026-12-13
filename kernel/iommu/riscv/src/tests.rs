@@ -835,7 +835,7 @@ fn records_drain_as_faults_in_batches_and_an_overflow_is_acknowledged() {
 /// so no domain maps one: the device could never use it.
 #[test]
 fn a_first_stage_domain_maps_only_the_half_below_the_sign_bit() {
-    let frames = HostFrames::new(0x1_0000_0000);
+    let frames = HostFrames::new(0xC000_0000);
     let model = Model::new(
         &frames,
         Features {
@@ -1180,6 +1180,39 @@ fn a_confinement_the_tables_cannot_name_is_refused() {
         Err(IommuError::OutOfRange),
         "confined once"
     );
+}
+
+/// A file or a notice's page past the physical addresses the unit names is
+/// one it could never write: refused, though the entry's field holds it.
+#[test]
+fn a_file_or_notice_past_the_unit_s_physical_reach_is_refused() {
+    let frames = HostFrames::new(0x1_0000_0000);
+    let model = Model::new(
+        &frames,
+        Features {
+            physical_bits: 40,
+            ..QEMU
+        },
+    );
+    let clock = clock();
+    let unit = driven(&model, &frames, &clock);
+    let files = unit.message_files().unwrap();
+    let (file, notice) = message_file(&frames);
+    let past = Notice {
+        address: 1 << 40,
+        ..notice
+    };
+    assert_eq!(
+        files.confine_messages(STREAMS[0], DOORBELL, 1 << 40, notice),
+        Err(IommuError::OutOfRange)
+    );
+    assert_eq!(
+        files.confine_messages(STREAMS[0], DOORBELL, file, past),
+        Err(IommuError::OutOfRange)
+    );
+    files
+        .confine_messages(STREAMS[0], DOORBELL, file, notice)
+        .unwrap();
 }
 
 /// Only a unit that translates through a second stage, with extended

@@ -77,7 +77,6 @@ mod program {
 
     use tairix_abi::latency::DEFAULT_FRAME_BUDGET_NS;
 
-    use tairix_abi::driver::display::DamageRect;
     use tairix_abi::window_ipc::MenuAnchor;
     use tairix_abi::window_ipc::{
         AppMenuItemId, DialogModality, MenuOutcome, PointerAction, WindowEvent, WindowRegion,
@@ -107,9 +106,9 @@ mod program {
     use tairix_users::DEFAULT_SHELL;
     use tairix_window::app::{self, Wake, WindowPane};
     use tairix_window::{
-        damage_in, key_input_event, pointer_input_events, pointer_point, present_damage_list,
-        scroll_input_events, Desktop, EventError, EventMailbox, PostedRequest, PresentState,
-        Repaint, WindowClient, WindowEvents, WindowTransport,
+        damage_in, key_input_event, pointer_input_events, pointer_point, scroll_input_events,
+        Desktop, EventError, EventMailbox, PostedRequest, PresentState, WindowClient, WindowEvents,
+        WindowTransport,
     };
 
     /// The wait-set token of the settings worker's wake pipe: readable exactly
@@ -922,17 +921,8 @@ mod program {
     /// The headline of an alert saying a terminal window could not be opened.
     const NO_WINDOW: &str = "No terminal window could be opened";
 
-    /// Bring the retained screen up to date, copy what changed into `frame`,
-    /// and present it.
-    ///
-    /// **Only what changed is drawn, copied, and presented.** A keystroke
-    /// costs the cell it wrote and the two the cursor moved between, plus the
-    /// glow's reach around them when one is on; a step of a moving effect
-    /// costs what that step moved. A wake that changed nothing presents
-    /// nothing at all, so it costs the session no composite either. The
-    /// passes draw into the pipeline's own stages, never the retained screen,
-    /// so the next frame's diff still describes the text rather than the
-    /// effect's own churn.
+    /// Bring the retained screen up to date and present what changed, nothing
+    /// when nothing did ([`tairix_terminal::Look::frame`]).
     ///
     /// The Settings window is *not* drawn here: it is a window of its own, so
     /// the screen effects can never wobble a settings control.
@@ -952,45 +942,11 @@ mod program {
         // changes it: a surface and a frame region of different shapes cannot
         // arise.
         let mode = *pane.mode();
-        let shaped = screen.surface().width() == mode.width_px
-            && screen.surface().height() == mode.height_px;
-        if !shaped && !screen.resize(mode.width_px, mode.height_px) {
-            return Err(Errno::LengthOutOfRange);
+        let pool = look.pool;
+        match look.frame(terminal.grid(), screen, &mode, pool.runner())? {
+            Some(shown) => pane.present_list(client, shown.picture, &shown.parts),
+            None => Ok(()),
         }
-        let damage = screen.paint(terminal.grid(), &look.painted, look.font);
-        let (_, passes) = look.effects.tube.passes(look.scale.percent());
-        if passes == 0 {
-            if look.pipeline.retire() {
-                return pane.present(client, screen.surface(), DamageRect::full(&mode));
-            }
-            if damage.is_empty() {
-                return Ok(());
-            }
-            let Some(rect) = damage_in(&mode, damage) else {
-                // The damage lies outside the window the session knows about,
-                // so these pixels were never shown: repaint whole next frame
-                // rather than leave the surface silently ahead of the screen.
-                screen.invalidate();
-                return Ok(());
-            };
-            return pane.present(client, screen.surface(), rect);
-        }
-        let Some(frame) = look.pipeline.render(
-            screen.surface(),
-            damage,
-            look.effects.tube,
-            look.scale.percent(),
-            look.phase,
-            look.pool.runner(),
-        ) else {
-            // A refused buffer costs the effect, never the terminal: present
-            // the plain screen rather than exiting over decoration.
-            return pane.present(client, screen.surface(), DamageRect::full(&mode));
-        };
-        let Some(changed) = present_damage_list(&mode, Repaint::Reported, frame.changed) else {
-            return Ok(());
-        };
-        pane.present_list(client, frame.picture, &changed)
     }
 
     /// Tell the session how far to blur what is behind this window.

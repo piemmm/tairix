@@ -1,0 +1,147 @@
+//! What the driver reaches the GPU through: the kernel's DMA contexts and the
+//! memory carved into them, the context switch and the reset the kernel
+//! holds, the GPU's clock, and its register windows. The process's own
+//! implementation makes the system calls; the test model stands in for the
+//! GPU.
+
+use tairix_abi::DriverError;
+
+use crate::regs::Reg;
+
+/// The GPU as the driver reaches it.
+pub trait Platform: Send + Sync + 'static {
+    /// A DMA context: a domain of the GPU's addresses.
+    type Domain: Send + Sync;
+    /// Memory carved into a domain.
+    type Carve: Carve;
+    /// The GPU's register windows, mapped.
+    type Windows: Windows;
+
+    /// A domain of device addresses reaching at least `reach` bytes, and the
+    /// bytes the kernel holds for it.
+    ///
+    /// # Errors
+    ///
+    /// The kernel's refusal.
+    fn domain(&self, reach: u64) -> Result<(Self::Domain, u64), DriverError>;
+
+    /// End `domain`, which holds no carve.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError::Busy`] for the current domain, or one a switch that went
+    /// unconfirmed may still walk, until a reset; [`DriverError::DeviceFault`]
+    /// for one its unit could not let go, kept for a later end;
+    /// [`DriverError::NotFound`] and [`DriverError::DeviceOffline`] for one
+    /// the kernel has let go with the GPU's grant; the kernel's other
+    /// refusals.
+    fn end_domain(&self, domain: &Self::Domain) -> Result<(), DriverError>;
+
+    /// `len` zeroed bytes carved into `domain`.
+    ///
+    /// # Errors
+    ///
+    /// The kernel's refusal: [`DriverError::OutOfMemory`] where none can be
+    /// had.
+    fn carve(&self, domain: &Self::Domain, len: usize) -> Result<Self::Carve, DriverError>;
+
+    /// Make `domain` the one the GPU reaches memory through, or with none the
+    /// node's own grant's, which no context holds memory in.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError::DeviceFault`] where the kernel silenced the GPU's stream
+    /// or a drain left its traffic stopped, until a reset;
+    /// [`DriverError::Busy`] where another call switched or reset the GPU
+    /// before this switch was confirmed; [`DriverError::OutOfMemory`] where
+    /// the kernel could not record the switch, the GPU untouched;
+    /// [`DriverError::NotFound`] and [`DriverError::DeviceOffline`] once the
+    /// kernel has let the domain or the GPU's grant go; the kernel's other
+    /// refusals.
+    fn select(&self, domain: Option<&Self::Domain>) -> Result<(), DriverError>;
+
+    /// Cycle the GPU's reset, giving `windows` back first and answering them
+    /// mapped again; it comes back with no domain current.
+    ///
+    /// # Errors
+    ///
+    /// The [`Refused`] reset, with whether the GPU was reset.
+    fn reset(
+        &self,
+        windows: Option<Self::Windows>,
+    ) -> Result<Self::Windows, Refused<Self::Windows>>;
+
+    /// Hold the GPU's clock at its most while it works, or let it rest at
+    /// the rate it had. A rested clock still runs, which a reset needs.
+    ///
+    /// # Errors
+    ///
+    /// The clock's refusal, which leaves the GPU running at the rate it has.
+    fn pace(&self, working: bool) -> Result<(), DriverError>;
+
+    /// Sleep `ns` between a bounded hardware wait's polls.
+    fn pause(&self, ns: u64);
+
+    /// Wake the engine to look at its work.
+    fn nudge(&self);
+
+    /// The monotonic clock, in nanoseconds, a hardware wait is bounded by.
+    fn now_ns(&self) -> u64;
+}
+
+/// A reset that left the GPU without its windows.
+#[derive(Debug)]
+pub struct Refused<W> {
+    /// The refusal.
+    pub reason: DriverError,
+    /// Whether the GPU was reset, running nothing with no domain current,
+    /// before its windows would not map: otherwise it may run on as it was.
+    pub reset: bool,
+    /// Windows the kernel would not take back, given back by the next reset.
+    pub kept: Option<W>,
+}
+
+/// Memory carved into a domain: where the GPU reaches it and the CPU's view.
+pub trait Carve: Send + Sync {
+    /// The device address of its first byte.
+    fn address(&self) -> u32;
+
+    /// Its bytes.
+    fn len(&self) -> usize;
+
+    /// Whether it has none.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Write `bytes` at `offset`.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError::OutOfRange`] past its end.
+    fn write(&self, offset: usize, bytes: &[u8]) -> Result<(), DriverError>;
+
+    /// Read `out.len()` bytes at `offset`.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError::OutOfRange`] past its end.
+    fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), DriverError>;
+}
+
+/// The GPU's register windows, held by the engine alone.
+pub trait Windows: Send {
+    /// Read `reg`.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError::DeviceFault`] where the window cannot be read.
+    fn read(&self, reg: Reg) -> Result<u32, DriverError>;
+
+    /// Write `value` to `reg`.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError::DeviceFault`] where the window cannot be written.
+    fn write(&mut self, reg: Reg, value: u32) -> Result<(), DriverError>;
+}

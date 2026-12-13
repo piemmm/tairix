@@ -18,6 +18,7 @@
 //! | [`SeqLock<T>`] | Read-mostly data; readers must never block (e.g. `gettimeofday`). |
 //! | [`OnceCell<T>`] / [`Once<T>`] | Set-once / lazy initialisation, no panic on poison. |
 //! | [`claims`] | A bitmap allocator's lowest-free claim and release, lock-free. |
+//! | [`Doorbell`] | A wake coalesced to one delivery per answer, so its carrier never fills. |
 //!
 //! Each module's documentation states:
 //! - exact use cases,
@@ -60,6 +61,7 @@ mod loom_compat;
 pub use loom::lazy_static as __lazy_static;
 
 pub mod claims;
+pub mod doorbell;
 pub mod fnptr;
 pub mod irq;
 #[cfg(feature = "lock-diagnostics")]
@@ -71,6 +73,7 @@ pub mod seqlock;
 pub mod spinlock;
 pub mod spinwait;
 
+pub use doorbell::Doorbell;
 pub use fnptr::FnCell;
 pub use irq::{InterruptControl, InterruptPark, IrqState, NopInterruptControl, NopIrqState};
 pub use mcs::{McsGuard, McsLock, McsNode};

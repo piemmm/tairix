@@ -1091,6 +1091,8 @@ pub enum FirmwareClock {
     Arm = 3,
     /// The core clock the display engine and the `VideoCore` run from.
     Core = 4,
+    /// The V3D GPU's clock, which its reset needs running.
+    V3d = 5,
     /// The base clock of the BCM2711's second SD host (EMMC2), which the
     /// firmware programs and the host's SD clock is divided from.
     Emmc2 = 12,
@@ -1102,12 +1104,13 @@ pub enum FirmwareClock {
 
 /// The clocks the firmware-clocks node's driver serves to the nodes that link
 /// to them, by the selector their links carry: the display engine's core
-/// clock and the HDMI blocks' two. The ARM clock is the frequency
+/// clock, the HDMI blocks' two and the GPU's. The ARM clock is the frequency
 /// mechanism's, and no link reaches it.
-pub const LINKED_CLOCKS: [FirmwareClock; 3] = [
+pub const LINKED_CLOCKS: [FirmwareClock; 4] = [
     FirmwareClock::Core,
     FirmwareClock::M2mc,
     FirmwareClock::PixelBvb,
+    FirmwareClock::V3d,
 ];
 
 impl FirmwareClock {
@@ -1126,7 +1129,7 @@ impl FirmwareClock {
     pub const fn least_hz(self) -> u64 {
         match self {
             Self::M2mc => 120_000_000,
-            Self::Arm | Self::Core | Self::Emmc2 | Self::PixelBvb => 0,
+            Self::Arm | Self::Core | Self::V3d | Self::Emmc2 | Self::PixelBvb => 0,
         }
     }
 }

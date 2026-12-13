@@ -27,6 +27,7 @@ mod controller_tests;
 use tairix_abi::{
     compatible_key, CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost,
 };
+use tairix_partids::bcm2711::GPIO_COMPATIBLE;
 
 /// The capabilities the driver runs with, which its signed manifest requests:
 /// the register window, the bank interrupts, the node's two endpoints, the
@@ -46,7 +47,7 @@ const BIND_PRIORITY: u16 = 10;
 /// bundle's signed manifest and the autoload match are built from.
 pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(
     BIND_PRIORITY,
-    compatible_key!(b"brcm,bcm2711-gpio"),
+    compatible_key!(GPIO_COMPATIBLE),
 )];
 
 /// Handle marker [`register`] returns; the host re-issues its own. `"GPIO"`.

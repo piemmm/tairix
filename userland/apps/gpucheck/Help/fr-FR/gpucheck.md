@@ -21,21 +21,21 @@ Le travail écrit un motif connu dans une mémoire que la commande peut
 lire, remplit la mémoire voisine, copie les deux à travers une mémoire
 que le GPU garde pour lui seul puis les recopie en retour, et demande
 ensuite un remplissage au-delà de la fin d'un tampon, que tout
-périphérique doit refuser. Après cela, le travail exécute chacun des
-programmes graphiques propres au système sur une image connue. Si le
-GPU peut contenir tous les types d'image qu'utilise l'étape
-suivante, le travail copie des images vers la mémoire, depuis
-celle-ci et d'une image à l'autre, les efface et exécute un
-programme qui lit, écrit et échantillonne des images. Si le GPU peut
+périphérique doit refuser. Après cela, si le GPU exécute des programmes,
+le travail exécute chacun des programmes graphiques propres au système
+sur une image connue. Si le GPU peut contenir tous les types d'image
+qu'utilise l'étape suivante, le travail copie des images vers la
+mémoire, depuis celle-ci et d'une image à l'autre, les efface et exécute
+un programme qui lit, écrit et échantillonne des images. Si le GPU peut
 dessiner, le travail dessine dans des images des formes, des points et
 une ligne de couleurs connues, en masquant ce qui se trouve derrière, en
 omettant les formes vues de dos, en fusionnant des couleurs et en
 laissant certaines intactes, et réunit quatre échantillons de chaque
 pixel en un seul. Il dessine aussi à partir d'une liste en mémoire qui
 nomme la première copie d'une forme à dessiner, ce à quoi un GPU qui ne
-peut pas le faire doit répondre en abandonnant le dessin. Ensuite, il
-demande au GPU d'exécuter un programme sur plus de groupes de travail
-qu'il n'en autorise, ce à quoi tout périphérique doit répondre en
+peut pas le faire doit répondre en abandonnant le dessin. Ensuite, on
+demande à un GPU qui exécute des programmes d'en exécuter un sur plus de
+groupes de travail qu'il n'en autorise, ce à quoi il doit répondre en
 abandonnant ce travail. Enfin, il exécute de petits programmes qui,
 ensemble, utilisent toutes les instructions permises à un programme GPU,
 chaque réponse devant correspondre à celle du périphérique logiciel avec
@@ -43,7 +43,9 @@ la précision que garantit la définition de son instruction ; un GPU qui
 ne peut pas exécuter l'un d'eux n'y est pas tenu. Un GPU concorde
 lorsqu'il laisse les mêmes octets que le périphérique logiciel, refuse
 ce remplissage pour la même raison, abandonne le même travail et répond
-de la même façon à chacun de ces programmes.
+de la même façon à chacun de ces programmes. Un GPU n'est tenu qu'aux
+étapes qu'il dit pouvoir exécuter, si bien que celui qui n'exécute aucun
+programme n'est vérifié que sur ses copies et ses remplissages.
 
 La commande affiche une ligne par GPU, qui nomme son nœud matériel :
 soit le GPU concorde, soit la première différence trouvée est indiquée

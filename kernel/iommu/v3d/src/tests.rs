@@ -55,12 +55,16 @@ impl PageTableFrames for Inspected<'_> {
         self.frames.table_at(phys)
     }
 
+    fn alloc_table_under(&self, ceiling: u64) -> Option<TableFrame> {
+        self.frames.alloc_table_under(ceiling)
+    }
+
     fn free_table(&self, phys: u64) {
         self.frames.free_table(phys);
     }
 
-    fn alloc_block(&self, order: u32) -> Option<u64> {
-        self.frames.alloc_block(order)
+    fn alloc_block(&self, order: u32, ceiling: u64) -> Option<u64> {
+        self.frames.alloc_block(order, ceiling)
     }
 
     fn block_at(&self, phys: u64, order: u32) -> Option<*mut u64> {
@@ -73,6 +77,54 @@ impl PageTableFrames for Inspected<'_> {
             self.dirty.fetch_add(1, Ordering::Relaxed);
         }
         self.frames.free_block(phys, order);
+    }
+}
+
+/// Frames as a machine with memory past the unit's reach hands them out:
+/// from `top` first, from `below` only for what must lie below a ceiling
+/// `top`'s frames all pass.
+struct TopFirst<'f> {
+    top: HostFrames,
+    below: &'f HostFrames,
+}
+
+impl PageTableFrames for TopFirst<'_> {
+    fn alloc_table(&self) -> Option<TableFrame> {
+        self.top.alloc_table()
+    }
+
+    fn alloc_table_under(&self, ceiling: u64) -> Option<TableFrame> {
+        self.top
+            .alloc_table_under(ceiling)
+            .or_else(|| self.below.alloc_table_under(ceiling))
+    }
+
+    fn table_at(&self, phys: u64) -> Option<*mut [u64; PAGE_TABLE_ENTRIES]> {
+        self.top
+            .table_at(phys)
+            .or_else(|| self.below.table_at(phys))
+    }
+
+    fn free_table(&self, phys: u64) {
+        self.top.free_table(phys);
+        self.below.free_table(phys);
+    }
+
+    fn alloc_block(&self, order: u32, ceiling: u64) -> Option<u64> {
+        self.top
+            .alloc_block(order, ceiling)
+            .or_else(|| self.below.alloc_block(order, ceiling))
+    }
+
+    fn block_at(&self, phys: u64, order: u32) -> Option<*mut u64> {
+        self.top
+            .block_at(phys, order)
+            .or_else(|| self.below.block_at(phys, order))
+    }
+
+    fn free_block(&self, phys: u64, order: u32) {
+        self.top.free_block(phys, order);
+        self.below.free_block(phys, order);
     }
 }
 
@@ -693,6 +745,11 @@ fn a_sync_whose_drain_never_completes_stops_the_gpu_unconfirmed_until_one_does()
         Err(IommuError::Hardware),
         "a stopped GPU moves nowhere until reset"
     );
+    assert_eq!(
+        unit.switch(STREAM, domain),
+        Err(IommuError::Hardware),
+        "nor stays where it was, as though its traffic ran"
+    );
     model.state().stalled = false;
     assert_eq!(unit.sync(domain), Ok(()), "a later drain confirms it");
     unit.destroy_domain(domain)
@@ -991,7 +1048,29 @@ fn tables_past_the_unit_s_reach_are_refused() {
         V3dUnit::new(&model, &frames, &model, &clock, &model, LINE).err(),
         Some(IommuError::Exhausted)
     );
-    assert_eq!(frames.live_blocks(), 0, "what was taken went back");
+    assert_eq!(frames.live_blocks(), 0, "nothing was taken past the reach");
+}
+
+/// On a machine whose memory past the unit's reach is handed out first, the
+/// unit is still taken over, its tables, and its domains', from below.
+#[test]
+fn tables_come_from_below_the_reach_where_memory_past_it_is_handed_out_first() {
+    let below = HostFrames::new(FRAMES_AT);
+    let frames = TopFirst {
+        top: HostFrames::new(1 << OUTPUT_BITS),
+        below: &below,
+    };
+    let model = Model::new(&below);
+    let clock = Ticks(AtomicU64::new(0));
+    let unit = V3dUnit::new(&model, &frames, &model, &clock, &model, LINE).unwrap();
+    let domain = unit.create_domain(DOMAIN).unwrap();
+    assert!(table_of(&unit, domain) < 1 << OUTPUT_BITS);
+    assert_eq!(frames.top.live_blocks(), 0, "nothing past the reach");
+    assert_eq!(
+        below.live_blocks(),
+        4,
+        "the blocked context and the domain's"
+    );
 }
 
 /// A domain whose page cannot be had is refused whole, its table given back.
@@ -1050,13 +1129,41 @@ fn what_a_domain_charges_is_what_it_holds() {
                 Ok((PAGE << context.table.order()) + (PAGE << context.fault.order()))
             })
             .unwrap();
-        assert_eq!(
-            unit.domain_bytes(Domain::unit_aperture(&unit, reach)),
-            Ok(held),
-            "{reach:#x}"
-        );
+        let shape = unit.domain_shape(Domain::unit_aperture(&unit, reach));
+        assert_eq!(shape.map(|shape| shape.bytes), Ok(held), "{reach:#x}");
         domain.destroy().unwrap();
     }
+}
+
+/// A domain's shape reaches every MiB under its cap: at least its aperture
+/// short of the space's last MiB, and asked for again, the same shape.
+#[test]
+fn a_domain_s_shape_reaches_all_its_table_holds() {
+    let frames = HostFrames::new(FRAMES_AT);
+    let model = Model::new(&frames);
+    let clock = Ticks(AtomicU64::new(0));
+    let unit = unit(&model, &clock);
+    // A prime stride of pages, so the sweep meets every offset into a MiB.
+    let stride = 997 * PAGE;
+    let swept = (1..=(1 << 32) / stride).map(|step| step * stride);
+    let edges = [2 * PAGE, 3 * MIB, 3 * MIB + PAGE, 4095 * MIB, 1 << 32];
+    for aperture in swept.chain(edges) {
+        let made = unit.domain_shape(aperture).expect("a shape");
+        let (order, cap) = shape(aperture).unwrap();
+        assert_eq!(made.reach, u64::from(cap) * MIB, "{aperture:#x}");
+        assert_eq!(made.bytes, (PAGE << order) + PAGE, "{aperture:#x}");
+        assert!(made.reach >= aperture.min(4095 * MIB), "{aperture:#x}");
+        assert_eq!(unit.domain_shape(made.reach), Ok(made), "{aperture:#x}");
+    }
+    assert_eq!(
+        unit.domain_shape(3 * MIB + PAGE).map(|made| made.reach),
+        Ok(7 * MIB)
+    );
+    assert_eq!(
+        unit.domain_shape(3 << 30).map(|made| made.reach),
+        Ok(4095 * MIB)
+    );
+    assert_eq!(unit.domain_shape(PAGE), Err(IommuError::OutOfRange));
 }
 
 #[test]
@@ -1076,7 +1183,7 @@ fn the_unit_raises_no_interrupt_and_offers_its_master_s_reset() {
 fn the_model_s_walker_sees_only_what_was_written_back() {
     let frames = HostFrames::new(FRAMES_AT);
     let model = Model::new(&frames);
-    let memory = TableMemory::new(&frames, None);
+    let memory = TableMemory::new(&frames, None, REACH);
     let block = memory.alloc_block32(1).unwrap();
     let entries = memory.entries32(&block).unwrap();
     let last_of_first_page = block.entries() / 2 - 1;

@@ -937,21 +937,22 @@ impl SyscallNumber {
     pub const SHM_MAP: Self = Self(41);
 
     /// Release a shared-memory mapping the calling task established with
-    /// [`SyscallNumber::SHM_CREATE`] or [`SyscallNumber::SHM_MAP`]
+    /// [`SyscallNumber::SHM_CREATE`], [`SyscallNumber::SHM_CREATE_DMA`],
+    /// [`SyscallNumber::SHM_MAP`] or [`SyscallNumber::SHM_MAP_FROM`]
     /// (`plans/USB.md` — a per-device buffer released on hot-removal).
     ///
     /// Arguments: `base: u64` — the base user virtual address the map
-    /// returned; `len: usize` — its length in bytes. Returns `0`, or
-    /// `-errno`.
+    /// returned. A shared mapping is released whole, so it takes no length.
+    /// Returns `0`, or `-errno`.
     ///
-    /// The kernel validates the `(base, len)` names a shared mapping of the
+    /// The kernel validates that `base` is a shared mapping of the
     /// **calling task**, tears down only that mapping's page-table entries,
     /// and drops the caller's reference to the underlying region; when the
     /// owner and every grantee have released the region its frames are zeroed
     /// (zero-on-free) and returned to the allocator. Needs **no capability**:
     /// it only releases the caller's own mapping (the
-    /// [`SyscallNumber::MEM_UNMAP`] posture). A `(base, len)` that does not
-    /// name a live shared mapping of the caller fails closed with
+    /// [`SyscallNumber::MEM_UNMAP`] posture). A `base` that does not name a
+    /// live shared mapping of the caller fails closed with
     /// [`crate::Errno::NotFound`]; a build with no shared-memory facility
     /// wired fails closed with [`crate::Errno::NotImplemented`].
     pub const SHM_UNMAP: Self = Self(42);
@@ -1706,8 +1707,9 @@ impl SyscallNumber {
     /// caller-supplied (recyclable) PID, so a grant cannot land on a reused
     /// task id. Returns the minted unforgeable grant handle, which the
     /// caller forwards in-band for the recipient's
-    /// [`SyscallNumber::SHM_MAP`] — the handle is owner-checked there, so
-    /// the number is useless to a bystander. The caller must be allowed to
+    /// [`SyscallNumber::SHM_MAP_FROM`] naming the caller — the handle is
+    /// owner- and grantor-checked there, so the number is useless to a
+    /// bystander. The caller must be allowed to
     /// post to the endpoint, so no bystander can grow its server's grant
     /// table; one that may not, and a region retired by the removal of the
     /// node it was conferred through, are refused with `PermissionDenied`.
@@ -2731,7 +2733,8 @@ impl SyscallNumber {
     /// receive capability; the recipient is the task the kernel recorded as
     /// posting that call, never a caller-supplied id, and a recipient that has
     /// already ended receives nothing. Returns the minted grant handle, which
-    /// the caller forwards in its reply; it resolves only for the recipient.
+    /// the caller forwards in its reply; it resolves only for the recipient's
+    /// [`SyscallNumber::SHM_MAP_FROM`] naming the caller.
     /// Fails closed with [`Errno::NotFound`] (no such region held, endpoint,
     /// in-service ticket, or live recipient) or
     /// [`Errno::PermissionDenied`] (not the endpoint's server, or a region
@@ -2808,15 +2811,18 @@ impl SyscallNumber {
     /// process instance the caller names delegated it.
     ///
     /// Arguments: `handle`, a user pointer to and the length of the expected
-    /// grantor's 16-byte attested `ProcId`, then the `len_out` pointer
+    /// grantor's 16-byte attested `ProcId`, `most`, then the `len_out` pointer
     /// [`Self::SHM_MAP`] writes the region's byte length to. What a server
     /// maps a region a client named with: every client's delegations land in
     /// the server's one grant table, so the handle alone cannot say whose
     /// region it is, and binding the map to the client a request came from
     /// keeps one client from naming another's. A handle the named instance did
     /// not delegate answers [`Errno::NotFound`], exactly like one that does not
-    /// exist. Otherwise as [`Self::SHM_MAP`]: gated by
-    /// [`crate::CapabilityId::SHM`] and audited.
+    /// exist. A region spanning more pages than `most` bytes answers
+    /// [`Errno::LengthOutOfRange`] before anything is mapped, so a client
+    /// cannot have the server map, and pin, more than the request needs.
+    /// Otherwise as [`Self::SHM_MAP`]: gated by [`crate::CapabilityId::SHM`]
+    /// and audited.
     pub const SHM_MAP_FROM: Self = Self(133);
 
     /// Inject one touch frame into a seat (`plans/POINTING.md`; the touch
@@ -3475,8 +3481,9 @@ impl SyscallNumber {
     /// [`crate::Errno::OutOfMemory`].
     pub const FD_DUP: Self = Self(177);
     /// Make a context of the calling driver's device's DMA from its `Dma`
-    /// grant: a domain of device addresses below `reach` bytes the driver
-    /// makes current in turn (`plans/GPU.md` GP9.4).
+    /// grant: a domain the driver makes current in turn, of device addresses
+    /// reaching all its table holds — at least `reach` bytes, short of it
+    /// only past what the unit reaches (`plans/GPU.md` GP9.4).
     ///
     /// Arguments: `dma: u64`, the grant's handle, and `reach: u64`. Returns
     /// the context's handle, which [`SyscallNumber::DMA_ALLOC`] and
@@ -3499,9 +3506,10 @@ impl SyscallNumber {
     /// switch, or the kernel silenced the device's stream for a fault storm:
     /// the device's memory traffic then reaches nothing, and every select
     /// answers so, until [`SyscallNumber::DEVICE_RESET`], its registers still
-    /// reachable; [`crate::Errno::OutOfMemory`] where the
-    /// switch could not be recorded, the device untouched; and
-    /// [`crate::Errno::OutOfRange`] past the address-space limit where it
+    /// reachable; [`crate::Errno::OutOfMemory`] where the switch could not be
+    /// recorded, the device untouched; [`crate::Errno::Busy`] where another
+    /// call switched past it, or reset the device, before it was confirmed;
+    /// and [`crate::Errno::OutOfRange`] past the address-space limit where it
     /// would make the first context.
     pub const DMA_CONTEXT_SELECT: Self = Self(179);
     /// End the context `context` names, crediting back what its making
@@ -3510,8 +3518,10 @@ impl SyscallNumber {
     /// Arguments: `context: u64`. Returns `0`, or `-errno`. Needs
     /// `CAP_MEM_DMA`. [`crate::Errno::Busy`] while it is current, maps a
     /// carve, or may still be walked after a switch that failed, until a
-    /// reset; [`crate::Errno::PermissionDenied`] for the first context,
-    /// which ends with the driver.
+    /// reset; [`crate::Errno::DeviceFault`] where its unit cannot confirm it,
+    /// or what was freed from it, gone, the context kept for a later call to
+    /// end; [`crate::Errno::PermissionDenied`] for the first context, which
+    /// ends with the driver.
     pub const DMA_CONTEXT_END: Self = Self(180);
     /// Cycle the reset the kernel holds for the calling driver's device — the
     /// first powers it — bringing it back with no context current.

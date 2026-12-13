@@ -23,8 +23,8 @@ use super::super::info::{host_format, HostFormat, Statement};
 use super::super::reply::{HostFormatFeatures, HostImageLimits, Reader};
 use super::super::{aspect, format_feature, image, Command};
 use super::{
-    device_error, lose, queue_commands, succeeded, utility, VenusContext, VenusMemory, DEVICE,
-    MADE_REPLY, PHYSICAL, SHORT_REPLY, UTILITY,
+    device_error, lose, queue_commands, succeeded, utility, Owing, VenusContext, VenusMemory,
+    DEVICE, MADE_REPLY, PHYSICAL, SHORT_REPLY, UTILITY,
 };
 
 /// An image made in a context: its id and how it was made.
@@ -132,15 +132,15 @@ impl Drop for VenusSampler {
     }
 }
 
-/// Let go of each object `gone` names behind the context's work; a context
-/// that cannot say so is lost, its end letting go of everything.
+/// Let go of each object `gone` names; a context that cannot say so is
+/// lost, its end letting go of everything.
 fn release(context: &Arc<VenusContext>, gone: &[(Command, u64)]) {
     let mut encoder = Encoder::default();
     let said = gone
         .iter()
         .try_for_each(|&(command, id)| encoder.destroy(command, DEVICE, id));
     match said {
-        Ok(()) => queue_commands(context, encoder.as_bytes()),
+        Ok(()) => queue_commands(context, encoder.as_bytes(), Owing::default()),
         Err(_) => lose(context),
     }
 }

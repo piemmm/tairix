@@ -511,5 +511,5 @@ ROMs' own code as data runs only with images of those fitted; and the rest
   blobs.
 - `openmicro_qemu_aarch64` launches the emulator on the desktop, starts the
   Model B its first run makes from its card's menu, reads its BASIC prompt off
-  the screen, suspends it by closing its window, resumes it from its card, and
-  quits it from the icon bar.
+  the screen, suspends it by closing its window, resumes it from its card once
+  the desktop records the window gone, and quits it from the icon bar.

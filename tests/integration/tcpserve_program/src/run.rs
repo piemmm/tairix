@@ -145,9 +145,9 @@ mod program {
         if tairix_rt::clock_get() >= deadline_ns {
             return Err(timeout_msg);
         }
-        let mut token = 0u64;
-        let _ = tairix_rt::waitset_wait(set, EVENT_PARK_NANOS, &mut token);
-        Ok(())
+        tairix_rt::waitset_wait(set, EVENT_PARK_NANOS)
+            .map(drop)
+            .map_err(|_| "tcpserve: the event wait failed")
     }
 
     /// Open the listener socket, bind the privileged port, and start

@@ -1,0 +1,16 @@
+[package]
+name = "tairix-partids"
+description = "TAIRiX part identities: the device-tree compatible string of each part that an architecture port finds to describe and the part's own driver binds by, with the resource names and extents both read, defined once so the two cannot drift. no_std, no dependencies."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+# The match key every identity must fit.
+tairix-abi = { path = "../abi", version = "=0.0.0" }

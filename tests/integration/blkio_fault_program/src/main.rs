@@ -333,8 +333,7 @@ mod program {
                     // reply lands or the deadline elapses, never a busy poll.
                     // Every other outcome fails closed.
                     Err(Errno::WouldBlock) => {
-                        let mut token = 0u64;
-                        let _ = tairix_rt::waitset_wait(set, deadline_ns, &mut token);
+                        tairix_rt::waitset_wait(set, deadline_ns)?;
                     }
                     Err(err) => return Err(err),
                 }
@@ -481,12 +480,10 @@ mod program {
         }
 
         // Park until the wedged deadline makes the reply member ready.
-        let mut token = 0u64;
-        if tairix_rt::waitset_wait(set, WEDGE_WAKE_BUDGET_NS, &mut token) < 0 {
-            return 45;
-        }
-        if token != WEDGE_TOKEN {
-            return 46;
+        match tairix_rt::waitset_wait(set, WEDGE_WAKE_BUDGET_NS) {
+            Ok(Some(WEDGE_TOKEN)) => {}
+            Ok(Some(_)) => return 46,
+            Ok(None) | Err(_) => return 45,
         }
         if tairix_rt::clock_get().saturating_sub(posted_ns) < WEDGE_DEADLINE_NS {
             return 47;

@@ -331,9 +331,9 @@ impl Default for Condvar {
     }
 }
 
-/// Bytes drained per wake. A worker writes one byte per delivered answer, and
-/// the member is a level-triggered peek, so anything a short drain leaves
-/// re-reports on the very next wait rather than being lost.
+/// Bytes taken per drain. The bell leaves at most one on the pipe; the rest is
+/// room to catch up on any a refused read left, which the level-triggered
+/// member re-reports on the next wait rather than losing.
 const NUDGE_DRAIN: usize = 8;
 
 /// The one way a worker thread wakes the interactive loop it works for: a byte
@@ -345,6 +345,11 @@ const NUDGE_DRAIN: usize = 8;
 /// nothing. The loop therefore learns that work landed through the very wait it
 /// already parks in: no new ABI, no second wake mechanism, and no polling.
 ///
+/// Nudges between two drains coalesce into one byte, so however many answers
+/// land while the loop is busy the pipe never fills and a worker never blocks
+/// on it. A wake therefore means "look", never "one answer": the loop takes
+/// everything waiting after each drain.
+///
 /// A pipe the kernel refuses leaves the wake unarmed
 /// ([`is_armed`](Self::is_armed) answers `false`), which is the embedder's cue
 /// to do the work on its own thread instead: slower under load, never wrong.
@@ -353,33 +358,32 @@ pub struct WorkerWake {
     write: Option<u32>,
     /// Read end, added to the loop's wait-set and drained by it.
     read: Option<u32>,
+    bell: tairix_sync::Doorbell,
 }
 
 impl WorkerWake {
     /// Create the wake pipe, unarmed if the kernel refuses it.
     #[must_use]
     pub fn create() -> Self {
-        match crate::pipe_create() {
-            Ok((read, write)) => Self {
-                write: Some(write),
-                read: Some(read),
-            },
-            Err(_) => Self {
-                write: None,
-                read: None,
-            },
+        let (read, write) =
+            crate::pipe_create().map_or((None, None), |(read, write)| (Some(read), Some(write)));
+        Self {
+            write,
+            read,
+            bell: tairix_sync::Doorbell::new(),
         }
     }
 
-    /// Nudge the loop, from a worker.
+    /// Nudge the loop, from a worker, after publishing what it should look at.
     ///
-    /// A refused write is dropped rather than retried: the only thing it can
-    /// mean is that the loop is not draining, and a worker that spun on it
-    /// would be a busy-wait. The answer stays on its desk, so the next wake for
-    /// any reason still delivers it.
+    /// Writes only when no earlier nudge is still undrained. A write the
+    /// kernel refuses is not retried but withdrawn, so the next nudge writes
+    /// afresh and what this one published is seen when that one lands.
     pub fn nudge(&self) {
         if let Some(fd) = self.write {
-            let _ = crate::fs_write(fd, 0, &[1u8]);
+            if self.bell.ring() && crate::fs_write(fd, 0, &[1u8]) != Ok(1) {
+                self.bell.withdraw();
+            }
         }
     }
 
@@ -395,11 +399,13 @@ impl WorkerWake {
         self.read.is_some()
     }
 
-    /// Consume the nudge bytes after the loop's wait reported them.
+    /// Consume the nudge after the loop's wait reported it — the read blocks
+    /// on an empty pipe — and let the next nudge write afresh. What every
+    /// nudge so far published is visible once it returns.
     pub fn drain(&self) {
         if let Some(fd) = self.read {
             let mut nudge = [0u8; NUDGE_DRAIN];
-            let _ = crate::fs_read(fd, 0, &mut nudge);
+            let _ = self.bell.answer(|| crate::fs_read(fd, 0, &mut nudge));
         }
     }
 }
@@ -542,5 +548,63 @@ mod tests {
         notice.notify_one();
         assert_eq!(heard.recv_timeout(Duration::from_secs(60)), Ok(NOTIFIED));
         waiter.join().expect("the waiter ends");
+    }
+
+    /// However many answers land while the loop is busy, the pipe gets one
+    /// byte until the loop drains, and the next nudge writes again: a pipe that
+    /// filled would block the worker, or the loop nudging itself.
+    #[test]
+    fn nudges_between_drains_write_one_byte() {
+        const READ: u32 = 4;
+        const WRITE: u32 = 5;
+        let wake = WorkerWake {
+            write: Some(WRITE),
+            read: Some(READ),
+            bell: tairix_sync::Doorbell::new(),
+        };
+        tairix_abi_trap::seam::arm(1);
+        for _ in 0..3 {
+            wake.nudge();
+        }
+        wake.drain();
+        for _ in 0..2 {
+            wake.nudge();
+        }
+        let traps: alloc::vec::Vec<_> = tairix_abi_trap::seam::calls()
+            .iter()
+            .map(|(number, args)| (*number, args[0]))
+            .collect();
+        assert_eq!(
+            traps,
+            [
+                (crate::NUM_FS_WRITE, u64::from(WRITE)),
+                (crate::NUM_FS_READ, u64::from(READ)),
+                (crate::NUM_FS_WRITE, u64::from(WRITE)),
+            ]
+        );
+    }
+
+    /// A nudge whose write the kernel refuses leaves the next nudge to write,
+    /// rather than the bell rung with no byte on its way and every later nudge
+    /// lost.
+    #[test]
+    fn a_refused_nudge_leaves_the_next_to_write() {
+        const READ: u32 = 4;
+        const WRITE: u32 = 5;
+        let wake = WorkerWake {
+            write: Some(WRITE),
+            read: Some(READ),
+            bell: tairix_sync::Doorbell::new(),
+        };
+        let refused = tairix_abi_trap::seam::refusal(tairix_abi::Errno::OutOfMemory);
+        tairix_abi_trap::seam::arm_script(&[refused], 1);
+        wake.nudge();
+        wake.nudge();
+        wake.nudge();
+        let writes = tairix_abi_trap::seam::calls()
+            .iter()
+            .filter(|(number, _)| *number == crate::NUM_FS_WRITE)
+            .count();
+        assert_eq!(writes, 2, "the refused write and the one after it");
     }
 }

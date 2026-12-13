@@ -154,8 +154,9 @@ impl Engine {
 ///
 /// # Errors
 ///
-/// [`TailError::Output`] — writing `out` or `err` failed. Nothing else is
-/// fatal; an fd-3 advisory write never fails the run.
+/// [`TailError::Output`] — writing `out` or `err` failed — and
+/// [`TailError::Wait`] — a follow could not wait for changes. Nothing else
+/// is fatal; an fd-3 advisory write never fails the run.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     command: Command,
@@ -493,7 +494,9 @@ mod tests {
             Err(Errno::NotImplemented)
         }
         fn unwatch(&self, _handle: u64) {}
-        fn block(&self, _timeout_ns: u64) {}
+        fn block(&self, _timeout_ns: u64) -> Result<(), Errno> {
+            Ok(())
+        }
         fn pid_alive(&self, _pid: u64) -> bool {
             false
         }

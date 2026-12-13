@@ -1,6 +1,7 @@
 //! What memory is charged to.
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::ops::Range;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -20,11 +21,43 @@ use crate::Error;
 pub(crate) struct Budget {
     limit: u64,
     refusal: Error,
-    allocations: AtomicU64,
-    host: AtomicU64,
+    taken: Taken,
     /// A context's budget is host memory of its own, charged to the heap
     /// for as long as any charge names it.
-    _itself: Option<Charge>,
+    itself: Option<Charge>,
+    /// What the context's owed charges keep of each heap, given back once
+    /// nothing names the context.
+    owed: Vec<Owed>,
+}
+
+/// What allocations and host memory take.
+#[derive(Debug, Default)]
+struct Taken {
+    allocations: AtomicU64,
+    host: AtomicU64,
+}
+
+impl Taken {
+    const fn counter(&self, held: Held) -> &AtomicU64 {
+        match held {
+            Held::Allocation => &self.allocations,
+            Held::Host => &self.host,
+        }
+    }
+
+    fn counter_mut(&mut self, held: Held) -> &mut u64 {
+        match held {
+            Held::Allocation => self.allocations.get_mut(),
+            Held::Host => self.host.get_mut(),
+        }
+    }
+}
+
+/// What a context's owed charges keep of one heap.
+#[derive(Debug)]
+struct Owed {
+    heap: Arc<Budget>,
+    taken: Taken,
 }
 
 /// What a charge holds memory for.
@@ -38,29 +71,48 @@ pub(crate) enum Held {
 
 impl Budget {
     pub(crate) const fn new(limit: u64, refusal: Error) -> Self {
-        Self::with(limit, refusal, None)
-    }
-
-    /// A context's budget, whose own memory `itself` charges to the heap.
-    pub(crate) const fn of_context(limit: u64, itself: Charge) -> Self {
-        Self::with(limit, Error::OverLimit, Some(itself))
-    }
-
-    const fn with(limit: u64, refusal: Error, itself: Option<Charge>) -> Self {
         Self {
             limit,
             refusal,
-            allocations: AtomicU64::new(0),
-            host: AtomicU64::new(0),
-            _itself: itself,
+            taken: Taken {
+                allocations: AtomicU64::new(0),
+                host: AtomicU64::new(0),
+            },
+            itself: None,
+            owed: Vec::new(),
         }
     }
 
+    /// A context's budget, whose own memory `itself` charges to the heap,
+    /// with room to owe each of `heaps`: [`Self::owed_bytes`] of them.
+    pub(crate) fn of_context(
+        limit: u64,
+        itself: Charge,
+        heaps: &[Arc<Budget>],
+    ) -> Result<Self, Error> {
+        let mut owed = Vec::new();
+        owed.try_reserve_exact(heaps.len())
+            .map_err(|_| Error::OutOfMemory)?;
+        owed.extend(heaps.iter().map(|heap| Owed {
+            heap: Arc::clone(heap),
+            taken: Taken::default(),
+        }));
+        Ok(Self {
+            limit,
+            refusal: Error::OverLimit,
+            taken: Taken::default(),
+            itself: Some(itself),
+            owed,
+        })
+    }
+
+    /// The host memory a context's budget keeps to owe `heaps` heaps.
+    pub(crate) const fn owed_bytes(heaps: usize) -> u64 {
+        (heaps * size_of::<Owed>()) as u64
+    }
+
     const fn counter(&self, held: Held) -> &AtomicU64 {
-        match held {
-            Held::Allocation => &self.allocations,
-            Held::Host => &self.host,
-        }
+        self.taken.counter(held)
     }
 
     /// What `held` takes of the budget.
@@ -80,6 +132,17 @@ impl Budget {
             Ok(())
         } else {
             Err(self.refusal)
+        }
+    }
+}
+
+impl Drop for Budget {
+    fn drop(&mut self) {
+        for owed in &mut self.owed {
+            for held in [Held::Allocation, Held::Host] {
+                let bytes = *owed.taken.counter_mut(held);
+                owed.heap.counter(held).fetch_sub(bytes, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -165,6 +228,38 @@ impl Charge {
         Ok(())
     }
 
+    /// Keep this charged until nothing names its first budget, a context's:
+    /// for memory a device lets go only with its context. Charged to no
+    /// context, or to a heap the context was not made with, it is given back
+    /// now.
+    pub(crate) fn owe(mut self) {
+        let Some((context, rest)) = self.budgets.split_first() else {
+            return;
+        };
+        if context.itself.is_none() {
+            return;
+        }
+        let owed = match rest {
+            [] => None,
+            [heap] => match context
+                .owed
+                .iter()
+                .find(|owed| Arc::ptr_eq(&owed.heap, heap))
+            {
+                Some(owed) => Some(owed),
+                None => return,
+            },
+            _ => return,
+        };
+        if let Some(owed) = owed {
+            owed.taken
+                .counter(self.held)
+                .fetch_add(self.bytes, Ordering::Relaxed);
+        }
+        // The context's own count keeps it until the budget goes with it.
+        self.bytes = 0;
+    }
+
     /// Give back `bytes` of the charge, at most all of it.
     pub(crate) fn release(&mut self, bytes: u64) {
         let given = bytes.min(self.bytes);
@@ -180,6 +275,28 @@ impl Charge {
 impl Drop for Charge {
     fn drop(&mut self) {
         self.release(self.bytes);
+    }
+}
+
+/// The charges paying for memory a device keeps, given back as it is
+/// dropped. The default pays for nothing: what a holder leaves behind once it
+/// hands its upkeep on.
+#[derive(Debug, Default)]
+pub struct Upkeep {
+    charges: [Option<Charge>; 2],
+}
+
+impl Upkeep {
+    pub(crate) const fn of(charges: [Option<Charge>; 2]) -> Self {
+        Self { charges }
+    }
+
+    /// Keep it charged until nothing of its context remains: for memory the
+    /// device lets go only with its context, as it ends.
+    pub fn owe(self) {
+        for charge in self.charges.into_iter().flatten() {
+            charge.owe();
+        }
     }
 }
 

@@ -124,7 +124,6 @@ pub fn serve(display: &mut dyn Display, wakes: &[DeviceWake]) -> i32 {
     let mut serving = Serving::new(DisplayServer::new(ClockDelay), RtRendezvous { output });
     let mut peer = RtPeerFacts;
     let mut delivery = RtDelivery { grantor };
-    let mut token = 0u64;
     let mut room = RoomMember::new(wait_set, ROOM_TOKEN);
     loop {
         serving.report_undelivered();
@@ -138,15 +137,13 @@ pub fn serve(display: &mut dyn Display, wakes: &[DeviceWake]) -> i32 {
         let timeout = serving.server.deadline_ns().map_or(u64::MAX, |deadline| {
             deadline.saturating_sub(tairix_rt::clock_get())
         });
-        let woke = match tairix_rt::waitset_wait(wait_set, timeout, &mut token) {
-            0 => match token {
-                ROOM_TOKEN => Woke::Room,
-                LEASE_TOKEN => Woke::Lease,
-                EVENT_TOKEN => Woke::Events,
-                _ => Woke::Request,
-            },
-            ret if Errno::from_syscall(ret) == Errno::TimedOut => Woke::Due,
-            _ => {
+        let woke = match tairix_rt::waitset_wait(wait_set, timeout) {
+            Ok(Some(ROOM_TOKEN)) => Woke::Room,
+            Ok(Some(LEASE_TOKEN)) => Woke::Lease,
+            Ok(Some(EVENT_TOKEN)) => Woke::Events,
+            Ok(Some(_)) => Woke::Request,
+            Ok(None) => Woke::Due,
+            Err(_) => {
                 return end(
                     DriverExit::ServeFailed,
                     &[step("display: the serve wait set faulted")],

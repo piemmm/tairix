@@ -40,7 +40,7 @@ fn a_coherent_unit_passes_the_conformance_suite() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = coherent_model(&frames);
     let clock = clock();
-    let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     unit.enable().unwrap();
     conformance::run_all(
         &unit,
@@ -58,7 +58,7 @@ fn a_caching_mode_unit_invalidates_every_new_entry_and_passes() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = Model::new(&frames, model::cap(2, 1 << 7), model::ecap(true));
     let clock = clock();
-    let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     unit.enable().unwrap();
     // Cache a miss for the stream and the page before either is mapped: only
     // an invalidation after each new entry lets the access through.
@@ -81,7 +81,7 @@ fn a_caching_mode_unit_publishes_a_carve_of_many_runs_once() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = Model::new(&frames, model::cap(2, 1 << 7), model::ecap(true));
     let clock = clock();
-    let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     unit.enable().unwrap();
     let mut domain = Domain::new(&unit, &[], &[], u64::MAX).unwrap();
     domain.attach(STREAMS[0]).unwrap();
@@ -117,7 +117,7 @@ fn a_caching_mode_map_flushes_only_its_own_pages() {
     let page_selective = (1 << 7) | (1 << 39) | (9 << 48);
     let model = Model::new(&frames, model::cap(2, page_selective), model::ecap(true));
     let clock = clock();
-    let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     unit.enable().unwrap();
     let domain = unit.create_domain(u64::MAX).unwrap();
     unit.attach(STREAMS[0], domain).unwrap();
@@ -154,7 +154,7 @@ fn bring_up_blocks_every_stream_once_translation_is_enabled() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = coherent_model(&frames);
     let clock = clock();
-    let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     assert!(
         !model.translating(),
         "translation waits for the reserved windows"
@@ -179,7 +179,7 @@ fn a_unit_firmware_left_running_is_taken_over() {
     let model = Model::new(&frames, model::cap(2, 1 << 5), model::ecap(true));
     model.firmware_left_running();
     let clock = clock();
-    let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     assert!(
         !model.translating(),
         "firmware's translation is stopped first"
@@ -210,26 +210,55 @@ fn a_unit_this_family_cannot_drive_is_refused() {
     let clock = clock();
     let no_queue = Model::new(&frames, model::cap(2, 0), model::ecap(true) & !(1 << 1));
     assert_eq!(
-        VtdUnit::new(&no_queue, &frames, None, &clock).err(),
+        VtdUnit::new(&no_queue, &frames, None, &clock, ENTRY_ADDRESS_BITS).err(),
         Some(IommuError::OutOfRange)
     );
     let no_width = Model::new(&frames, model::cap(2, 0) & !(0x1F << 8), model::ecap(true));
     assert_eq!(
-        VtdUnit::new(&no_width, &frames, None, &clock).err(),
+        VtdUnit::new(&no_width, &frames, None, &clock, ENTRY_ADDRESS_BITS).err(),
         Some(IommuError::OutOfRange)
     );
     let non_snooping = Model::new(&frames, model::cap(2, 0), model::ecap(false));
     assert_eq!(
-        VtdUnit::new(&non_snooping, &frames, None, &clock).err(),
+        VtdUnit::new(&non_snooping, &frames, None, &clock, ENTRY_ADDRESS_BITS).err(),
         Some(IommuError::OutOfRange),
         "a walker that does not snoop needs a way to write tables back"
     );
     let records_past_window =
         Model::new(&frames, model::cap(2, 0) | (0xFF << 40), model::ecap(true));
     assert_eq!(
-        VtdUnit::new(&records_past_window, &frames, None, &clock).err(),
+        VtdUnit::new(
+            &records_past_window,
+            &frames,
+            None,
+            &clock,
+            ENTRY_ADDRESS_BITS
+        )
+        .err(),
         Some(IommuError::OutOfRange)
     );
+}
+
+/// The platform's DMA width bounds what the unit names: none of its tables
+/// lies past it, however much memory there is free, nor past what an entry
+/// holds however wide the platform.
+#[test]
+fn nothing_the_unit_names_lies_past_the_platform_s_width() {
+    const WIDTH: u32 = 39;
+    let clock = clock();
+    let past = HostFrames::new(1 << WIDTH);
+    let model = coherent_model(&past);
+    assert_eq!(
+        VtdUnit::new(&model, &past, None, &clock, WIDTH).err(),
+        Some(IommuError::Exhausted)
+    );
+    assert_eq!(past.live(), 0);
+    for (stated, named) in [(WIDTH, WIDTH), (u64::BITS, ENTRY_ADDRESS_BITS)] {
+        let frames = HostFrames::new(0x1_0000_0000);
+        let model = coherent_model(&frames);
+        let unit = VtdUnit::new(&model, &frames, None, &clock, stated).unwrap();
+        assert_eq!(unit.profile().reach.output_bits, named);
+    }
 }
 
 /// What the constructor took is given back when it fails before the unit
@@ -242,7 +271,7 @@ fn a_constructor_that_fails_gives_back_what_it_took() {
         let model = coherent_model(&frames);
         let clock = clock();
         assert_eq!(
-            VtdUnit::new(&model, &frames, None, &clock).err(),
+            VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).err(),
             Some(IommuError::Exhausted)
         );
         assert_eq!(frames.live(), 0, "a budget of {budget} frames leaked");
@@ -262,7 +291,7 @@ fn a_non_snooping_walker_gets_every_table_written_back() {
     let model = Model::new(&frames, model::cap(2, 0), model::ecap(false));
     let clock = clock();
     let recorder = Recorder(SpinLock::new(Vec::new()));
-    let unit = VtdUnit::new(&model, &frames, Some(&recorder), &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, Some(&recorder), &clock, ENTRY_ADDRESS_BITS).unwrap();
     unit.enable().unwrap();
     let mut domain = Domain::new(&unit, &[], &[], u64::MAX).unwrap();
     domain.attach(STREAMS[0]).unwrap();
@@ -292,7 +321,7 @@ fn a_rejected_descriptor_is_reported_and_the_queue_runs_on() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = coherent_model(&frames);
     let clock = clock();
-    let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     unit.enable().unwrap();
     let domain = unit.create_domain(u64::MAX).unwrap();
     model.quirk(Quirks {
@@ -314,11 +343,11 @@ fn a_rejected_descriptor_is_reported_and_the_queue_runs_on() {
 }
 
 #[test]
-fn a_unit_that_never_confirms_leaves_the_removal_unconfirmed() {
+fn a_domain_its_unit_never_confirmed_destroying_is_kept_until_it_does() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = coherent_model(&frames);
     let clock = clock();
-    let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     unit.enable().unwrap();
     let mut domain = Domain::new(&unit, &[], &[], u64::MAX).unwrap();
     domain.attach(STREAMS[0]).unwrap();
@@ -336,7 +365,10 @@ fn a_unit_that_never_confirms_leaves_the_removal_unconfirmed() {
         ..Quirks::default()
     });
     assert_eq!(domain.unmap(iova), Err(IommuError::Unconfirmed));
-    assert_eq!(domain.destroy(), Err(IommuError::Unconfirmed));
+    let (domain, err) = domain.destroy().expect_err("kept");
+    assert_eq!(err, IommuError::Unconfirmed);
+    model.quirk(Quirks::default());
+    domain.destroy().unwrap();
 }
 
 #[test]
@@ -344,7 +376,7 @@ fn a_refused_access_is_decoded_cleared_and_reported_once() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = coherent_model(&frames);
     let clock = clock();
-    let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     unit.enable().unwrap();
     assert_eq!(model.access(0x00A8, 0x1234_5678, true), None);
     assert_eq!(model.access(0x00B0, 0x9000, false), None);
@@ -368,7 +400,7 @@ fn an_overflow_of_the_fault_records_is_cleared_by_the_drain() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = coherent_model(&frames);
     let clock = clock();
-    let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     unit.enable().unwrap();
     for page in 0..6u64 {
         assert_eq!(model.access(0x0040, page << 12, false), None);
@@ -399,7 +431,7 @@ fn more_faults_than_one_batch_are_all_drained() {
         model::ecap(true),
     );
     let clock = clock();
-    let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     unit.enable().unwrap();
     for page in 0..RECORDS {
         assert_eq!(model.access(0x0040, page << 12, false), None);
@@ -427,7 +459,7 @@ fn a_drain_stopping_short_says_so_and_the_next_resumes() {
         model::ecap(true),
     );
     let clock = clock();
-    let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     unit.enable().unwrap();
     for page in 0..RECORDS {
         assert_eq!(model.access(0x0040, page << 12, false), None);
@@ -465,7 +497,7 @@ fn records_firmware_left_are_drained_beside_new_ones() {
     );
     model.firmware_left_faults(5, &[0x00A0, 0x00A8, 0x00B0]);
     let clock = clock();
-    let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     unit.enable().unwrap();
     assert_eq!(model.access(0x0040, 0x1000, false), None);
     assert_eq!(model.access(0x0048, 0x2000, false), None);
@@ -480,7 +512,7 @@ fn the_fault_event_is_routed_unmasked_and_masked_again() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = coherent_model(&frames);
     let clock = clock();
-    let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     unit.route_faults(FaultRoute::Message {
         address: 0xFEE0_1000,
         data: 0x41,
@@ -508,7 +540,7 @@ fn domain_ids_start_above_zero_rotate_and_run_out() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = Model::new(&frames, model::cap(0, 0), model::ecap(true));
     let clock = clock();
-    let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     let ids: Vec<_> = (0..15)
         .map(|_| unit.create_domain(u64::MAX).unwrap())
         .collect();
@@ -527,7 +559,7 @@ fn a_domain_with_a_stream_attached_is_not_destroyed() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = coherent_model(&frames);
     let clock = clock();
-    let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     let domain = unit.create_domain(u64::MAX).unwrap();
     unit.attach(STREAMS[0], domain).unwrap();
     assert_eq!(unit.destroy_domain(domain), Err(IommuError::DomainBusy));
@@ -548,7 +580,7 @@ fn a_frame_past_the_entry_format_s_reach_is_refused() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = coherent_model(&frames);
     let clock = clock();
-    let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     let domain = unit.create_domain(u64::MAX).unwrap();
     assert_eq!(
         unit.map(domain, 0x1000, 1 << 52, 0x1000, Access::READ_WRITE),
@@ -588,7 +620,7 @@ fn a_range_sync_keeps_the_domain_s_other_translations_where_the_unit_selects_pag
     let clock = clock();
     for (extra, kept) in [(PAGE_SELECTIVE | (9 << 48), true), (0, false)] {
         let model = Model::new(&frames, model::cap(2, extra), model::ecap(true));
-        let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+        let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
         unit.enable().unwrap();
         let domain = unit.create_domain(u64::MAX).unwrap();
         unit.attach(STREAMS[0], domain).unwrap();
@@ -624,7 +656,7 @@ fn a_straddling_range_is_flushed_by_the_block_that_covers_it() {
             model::cap(2, PAGE_SELECTIVE | (mamv << 48)),
             model::ecap(true),
         );
-        let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+        let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
         unit.enable().unwrap();
         let domain = unit.create_domain(u64::MAX).unwrap();
         unit.attach(STREAMS[0], domain).unwrap();
@@ -664,7 +696,7 @@ fn a_range_sync_names_every_iova_bit_on_a_five_level_unit() {
     let five_levels_57_bits = (0b1000 << 8) | (56 << 16);
     let cap = model::cap(2, PAGE_SELECTIVE | (9 << 48)) & !four_levels_48_bits;
     let model = Model::new(&frames, cap | five_levels_57_bits, model::ecap(true));
-    let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     assert_eq!(unit.profile().reach.input_bits, 57);
     unit.enable().unwrap();
     let domain = unit.create_domain(u64::MAX).unwrap();
@@ -708,7 +740,7 @@ fn errors_firmware_left_are_cleared_before_the_first_batch() {
     let model = coherent_model(&frames);
     model.firmware_left_errors();
     let clock = clock();
-    let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     assert_eq!(
         regs::low32(model.register(regs::FSTS)) & regs::FSTS_ERRORS,
         0
@@ -726,7 +758,7 @@ fn a_map_whose_flush_is_refused_leaves_no_leaf_behind() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = caching_model(&frames);
     let clock = clock();
-    let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     unit.enable().unwrap();
     let domain = unit.create_domain(u64::MAX).unwrap();
     unit.attach(STREAMS[0], domain).unwrap();
@@ -751,7 +783,7 @@ fn an_attach_whose_flush_is_refused_takes_its_entry_back() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = caching_model(&frames);
     let clock = clock();
-    let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     unit.enable().unwrap();
     let domain = unit.create_domain(u64::MAX).unwrap();
     unit.map(domain, IOVA, PAGES[0], IO_PAGE_SIZE, Access::READ_WRITE)
@@ -774,7 +806,7 @@ fn an_unconfirmed_detach_keeps_the_domain_until_a_later_block_confirms_it() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = coherent_model(&frames);
     let clock = clock();
-    let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     unit.enable().unwrap();
     let domain = unit.create_domain(u64::MAX).unwrap();
     unit.attach(STREAMS[0], domain).unwrap();
@@ -801,7 +833,7 @@ fn an_attach_that_cannot_be_confirmed_either_way_holds_its_domain() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = caching_model(&frames);
     let clock = clock();
-    let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     unit.enable().unwrap();
     let domain = unit.create_domain(u64::MAX).unwrap();
     model.quirk(Quirks {
@@ -825,7 +857,7 @@ fn silenced_streams_carry_an_id_of_their_own_never_zero() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = caching_model(&frames);
     let clock = clock();
-    let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     unit.enable().unwrap();
     let domain = unit.create_domain(u64::MAX).unwrap();
     unit.attach(STREAMS[0], domain).unwrap();
@@ -846,7 +878,7 @@ fn freed_domain_ids_are_reused_last_and_in_order() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = Model::new(&frames, model::cap(0, 0), model::ecap(true));
     let clock = clock();
-    let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     let first = unit.create_domain(u64::MAX).unwrap();
     let second = unit.create_domain(u64::MAX).unwrap();
     unit.destroy_domain(second).unwrap();
@@ -878,7 +910,7 @@ fn a_remapping_unit_passes_the_interrupt_suite() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = remapping_model(&frames, 0);
     let clock = clock();
-    let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     unit.enable().unwrap();
     conformance::run_interrupts(&unit, &model, [0x0010, 0x0208]);
 }
@@ -888,7 +920,7 @@ fn a_unit_without_remapping_offers_none() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = coherent_model(&frames);
     let clock = clock();
-    let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     assert!(unit.interrupt_remapping().is_none());
     assert_eq!(
         InterruptRemapping::prepare_remapping(&unit, false, 16),
@@ -904,7 +936,7 @@ fn the_table_is_sized_to_the_machine_and_its_destinations_to_the_unit() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = remapping_model(&frames, 0);
     let clock = clock();
-    let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     assert!(!InterruptRemapping::supports_extended(&unit));
     assert_eq!(
         InterruptRemapping::prepare_remapping(&unit, true, 16),
@@ -921,7 +953,7 @@ fn the_table_is_sized_to_the_machine_and_its_destinations_to_the_unit() {
 
     let frames = HostFrames::new(0x1_0000_0000);
     let model = remapping_model(&frames, model::ECAP_EIM);
-    let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     assert!(InterruptRemapping::supports_extended(&unit));
     InterruptRemapping::prepare_remapping(&unit, true, 1).unwrap();
     assert_eq!(
@@ -947,7 +979,7 @@ fn a_table_never_outgrows_what_the_unit_can_point_at() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = remapping_model(&frames, 0);
     let clock = clock();
-    let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     InterruptRemapping::prepare_remapping(&unit, false, u32::MAX).unwrap();
     assert_eq!(
         model.register(regs::IRTA) & 0xF,
@@ -962,7 +994,7 @@ fn remapping_firmware_left_on_is_turned_off_at_take_over() {
     let model = remapping_model(&frames, 0);
     model.firmware_left_running();
     let clock = clock();
-    let _unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let _unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     assert_eq!(
         regs::low32(model.register(regs::GSTS)) & regs::GSTS_IRES,
         0,
@@ -979,7 +1011,7 @@ fn a_refused_interrupt_is_reported_with_its_source_and_entry() {
     let model = remapping_model(&frames, 0);
     model.firmware_left_running();
     let clock = clock();
-    let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     InterruptRemapping::prepare_remapping(&unit, false, 16).unwrap();
     let target = InterruptTarget {
         vector: 0x44,
@@ -1025,7 +1057,7 @@ fn an_entry_the_unit_cannot_confirm_is_never_handed_out() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = remapping_model(&frames, 0);
     let clock = clock();
-    let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     InterruptRemapping::prepare_remapping(&unit, false, 16).unwrap();
     let target = InterruptTarget {
         vector: 0x44,
@@ -1056,7 +1088,7 @@ fn a_context_change_left_unconfirmed_is_flushed_before_the_next_is_trusted() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = coherent_model(&frames);
     let clock = clock();
-    let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     unit.enable().unwrap();
     let first = unit.create_domain(u64::MAX).unwrap();
     let second = unit.create_domain(u64::MAX).unwrap();
@@ -1080,7 +1112,7 @@ fn a_silenced_stream_whose_attach_failed_can_be_silenced_again() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = caching_model(&frames);
     let clock = clock();
-    let unit = VtdUnit::new(&model, &frames, None, &clock).unwrap();
+    let unit = VtdUnit::new(&model, &frames, None, &clock, ENTRY_ADDRESS_BITS).unwrap();
     unit.enable().unwrap();
     let domain = unit.create_domain(u64::MAX).unwrap();
     unit.silence(STREAMS[0]).unwrap();

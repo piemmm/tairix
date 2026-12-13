@@ -7,8 +7,8 @@
 //! `crate::devreset`. The sequencing is host-tested through the [`PmMmio`]
 //! seam. The register facts — `PM_GRAFX`'s V3D reset bit, the password
 //! every write carries, each bridge's stop request and its acknowledgement —
-//! are Linux's `bcm2835-power` (GPL-2.0+) reading, verified on the Pi with
-//! GP9.5. A bridge acknowledges only with the V3D's clock running, so a
+//! are read from the GPL-2.0+ `bcm2835-power` driver, verified on the Pi with
+//! GP9.6. A bridge acknowledges only with the V3D's clock running, so a
 //! release waits to see its register bridge acknowledge before touching
 //! anything behind it.
 
@@ -324,4 +324,4 @@ pub fn configured() -> Option<&'static dyn DeviceReset> {
 
 #[cfg(test)]
 #[path = "bcm2711_pm_tests.rs"]
-mod tests;
+pub(crate) mod tests;

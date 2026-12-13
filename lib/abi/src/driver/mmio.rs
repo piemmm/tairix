@@ -61,15 +61,17 @@ impl WindowError {
 ///
 /// # Invariants (established by [`RegisterWindow::from_mapping`])
 ///
-/// * `base` is a non-null pointer to a caching-disabled mapping of
-///   exactly `len` bytes that remains valid for the lifetime of the
-///   window.
+/// * `base` is a non-null pointer to a mapping of exactly `len` bytes,
+///   of the memory type the kernel gives what it maps — registers
+///   caching-disabled, a scan-out surface as its backing says — that
+///   remains valid for the lifetime of the window.
 /// * `phys` is the device-visible physical base of `base[0]`, kept
 ///   so a driver can program the address back into a sibling
 ///   register (for example a virtio queue's descriptor-table
 ///   address) without a second round-trip to the mapper.
-/// * The window has unique access to its byte range: the kernel maps
-///   one device's register block into exactly one window.
+/// * The window has unique access to its byte range: every mapping is
+///   made afresh, so nothing else reaches those bytes, though another
+///   window may map the same device registers.
 #[derive(Debug)]
 pub struct RegisterWindow {
     base: NonNull<u8>,
@@ -98,10 +100,10 @@ impl RegisterWindow {
     /// [`CapabilityId::MMIO_MAP`](crate::CapabilityId::MMIO_MAP)
     /// check) must guarantee:
     ///
-    /// * `base` points at a readable + writable, caching-disabled
-    ///   mapping of exactly `len` bytes that stays valid for the
-    ///   whole lifetime of the returned window;
-    /// * no other live reference aliases that byte range;
+    /// * `base` points at a readable + writable mapping of exactly
+    ///   `len` bytes, of the memory type what it maps calls for, that
+    ///   stays valid for the whole lifetime of the returned window;
+    /// * no other live reference or window reaches that byte range;
     /// * `phys` is the device-visible physical base of `base[0]`.
     #[must_use]
     pub unsafe fn from_mapping(phys: u64, base: NonNull<u8>, len: usize) -> Self {
@@ -124,6 +126,13 @@ impl RegisterWindow {
     #[must_use]
     pub fn phys_base(&self) -> u64 {
         self.phys
+    }
+
+    /// Where in the owning process the window is mapped, by which it is
+    /// unmapped.
+    #[must_use]
+    pub fn mapped_at(&self) -> usize {
+        self.base.as_ptr().addr()
     }
 
     /// Validate `offset` for an access of `width` bytes, returning the

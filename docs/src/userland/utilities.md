@@ -1318,10 +1318,12 @@ answer to that draw; a different answer to the dispatch past the counts; or a
 corpus word past what it is held to, named by family and instruction
 (`plans/GPU.md` GP11.2, GP5.4–GP5.6, GP8). A device stating less than the
 image or render work uses of its formats, or no family that draws, is not
-held to that step, one stating no four samples of the render work's colour
-to its resolve, one whose counts no count is past to the dispatch past them,
-nor one stating less than a corpus kernel's capabilities, formats or
-features to that kernel.
+held to that step, one stating no family that computes to the pinned passes
+or the dispatch past the counts, one stating no four samples of the render
+work's colour to its resolve, one whose counts no count is past to the
+dispatch past them, nor one stating less than a corpus kernel's capabilities,
+formats or features to that kernel: a device serving transfers alone is held
+to its transfers.
 
 `gpucheck --present` shows a stated scene instead (`tairix_gpucheck::Scene`):
 an opaque blue ground, a band of colours, a row of checked tiles and the first
@@ -1355,8 +1357,9 @@ time is a kernel the device never answered.
 The work and the comparison are the library, so `cargo test -p
 tairix-gpucheck` holds two software devices to agreement, the image work to
 the values it computes and the render work to a model of Vulkan's rules, a
-device running transfers alone refused at the first pass by name, a device
-whose first family runs transfers alone running its dispatches on the next,
+device running transfers alone held to its transfers, the pinned set's
+context refused named for the set, a device whose first family runs
+transfers alone running its dispatches on the next,
 the transfers run on a copy engine beside a family running everything and
 each held to the software device's, each kind of difference found where it
 first is, a family's named, every corpus family run on
@@ -1810,8 +1813,9 @@ appended data, parking off-CPU on the kernel's file-change wait source (the
 by descriptor, `-F` (`--follow=name --retry`) follows the name, watching its
 directory so a rotation reopens the new file, `--pid` ends the follow once
 that process dies, and `--sleep-interval`/`--max-unchanged-stats` pace the
-re-checks only those need. A file that cannot be read is diagnosed and the
-run continues, exiting 1. At an attested terminal a header's name is escaped
+re-checks only those need, a file whose watch the kernel refused among them.
+A follow that can no longer wait ends, saying why. A file that cannot be
+read is diagnosed and the run continues, exiting 1. At an attested terminal a header's name is escaped
 (`quote::output_style`, through the `banner::Banners` `head` shares); see
 the top of this page. The manifest requests `CAP_CONSOLE_WRITE`,
 `CAP_CONSOLE_READ` and `CAP_FS_ACCESS`. `cargo test -p tairix-tail` drives

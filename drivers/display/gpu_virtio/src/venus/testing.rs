@@ -14,6 +14,7 @@ use tairix_abi::DriverError;
 use tairix_gpu::{
     BufferViewDesc, Commands, Device, Error, Format, Hardware, ImageDesc, ImageViewDesc, Job,
     LayoutBinding, MemoryRequirements, PipelineStage, RenderStages, SamplerDesc, SetResource,
+    Upkeep,
 };
 
 use super::info::{feature_chain, narrow, HostDevice};
@@ -305,8 +306,8 @@ pub(crate) fn every_use(format: tairix_gpu::Format) -> tairix_gpu::FormatFeature
 pub(crate) struct Idle;
 
 impl Hardware for Idle {
-    type Context = ();
-    type Memory = ();
+    type Context = Upkeep;
+    type Memory = Upkeep;
     type Image = Infallible;
     type View = Infallible;
     type BufferView = Infallible;
@@ -315,27 +316,39 @@ impl Hardware for Idle {
     type Compute = Infallible;
     type Render = Infallible;
 
-    fn create_context(&self) -> Result<(), Error> {
+    fn create_context(&self, _: u64) -> Result<(Upkeep, u64), Error> {
+        Ok((Upkeep::default(), 0))
+    }
+
+    fn keep(context: &mut Upkeep, upkeep: Upkeep) {
+        *context = upkeep;
+    }
+
+    fn allocate(&self, _: &Arc<Upkeep>, _: u32, _: u64) -> Result<(Upkeep, u64), Error> {
+        Ok((Upkeep::default(), 0))
+    }
+
+    fn pay(memory: &mut Upkeep, upkeep: Upkeep) {
+        *memory = upkeep;
+    }
+
+    fn write(&self, _: &Upkeep, _: u64, _: &[u8]) -> Result<(), Error> {
         Ok(())
     }
 
-    fn allocate(&self, _: &Arc<()>, _: u32, _: u64) -> Result<(), Error> {
+    fn read(&self, _: &Upkeep, _: u64, _: &mut [u8]) -> Result<(), Error> {
         Ok(())
     }
 
-    fn write(&self, (): &(), _: u64, _: &[u8]) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn read(&self, (): &(), _: u64, _: &mut [u8]) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn image(&self, _: &Arc<()>, _: &ImageDesc) -> Result<(Infallible, MemoryRequirements), Error> {
+    fn image(
+        &self,
+        _: &Arc<Upkeep>,
+        _: &ImageDesc,
+    ) -> Result<(Infallible, MemoryRequirements), Error> {
         Err(Error::Unsupported)
     }
 
-    fn place(&self, image: &Infallible, (): &(), _: u64) -> Result<(), Error> {
+    fn place(&self, image: &Infallible, _: &Upkeep, _: u64) -> Result<(), Error> {
         match *image {}
     }
 
@@ -348,28 +361,28 @@ impl Hardware for Idle {
         match *image {}
     }
 
-    fn buffer_view(&self, (): &(), _: u64, _: &BufferViewDesc) -> Result<Infallible, Error> {
+    fn buffer_view(&self, _: &Upkeep, _: u64, _: &BufferViewDesc) -> Result<Infallible, Error> {
         Err(Error::Unsupported)
     }
 
-    fn sampler(&self, _: &Arc<()>, _: &SamplerDesc) -> Result<Infallible, Error> {
+    fn sampler(&self, _: &Arc<Upkeep>, _: &SamplerDesc) -> Result<Infallible, Error> {
         Err(Error::Unsupported)
     }
 
     fn set(
         &self,
-        _: &Arc<()>,
+        _: &Arc<Upkeep>,
         _: &[LayoutBinding],
         _: &[SetResource<'_, Self>],
     ) -> Result<Infallible, Error> {
         Err(Error::Unsupported)
     }
 
-    fn compute(&self, _: &Arc<()>, _: PipelineStage<'_>) -> Result<Infallible, Error> {
+    fn compute(&self, _: &Arc<Upkeep>, _: PipelineStage<'_>) -> Result<Infallible, Error> {
         Err(Error::Unsupported)
     }
 
-    fn render(&self, _: &Arc<()>, _: RenderStages<'_>) -> Result<Infallible, Error> {
+    fn render(&self, _: &Arc<Upkeep>, _: RenderStages<'_>) -> Result<Infallible, Error> {
         Err(Error::Unsupported)
     }
 
@@ -381,7 +394,7 @@ impl Hardware for Idle {
         0
     }
 
-    fn lost(&self, _: &Arc<()>) {}
+    fn lost(&self, _: &Arc<Upkeep>) {}
 }
 
 /// A reply of [`Command::GetPhysicalDeviceFormatProperties2`], asked with

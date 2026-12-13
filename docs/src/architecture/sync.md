@@ -24,6 +24,7 @@ allocate does not belong in this crate.
 | `OnceCell<T>` / `Once<T>` | Set-once or lazy-init data. **No panic on poison** — the API returns `Result`. | Inside interrupt context against the same cell as the initialiser (busy loop). | `Release` publication; `Acquire` observation. | Process / kernel-thread only. |
 | `FnCell<F>` | A callback slot a port fills at boot and a trap path reads — timer tick, syscall dispatcher, fault handler, spin service. | Anything that is not a thin function pointer (the `FnPtr` bound rejects it), or a slot needing a captured environment. | `Release` publication; `Acquire` observation. | Any IRQ level: the load is one atomic read and never spins. |
 | `claims` | A vector or slot allocator's map over `AtomicU64` words: claim the lowest free bit, give one back. | A slot needing more state than one bit, or a release while something may still use the slot. | `AcqRel` claim; `Release` release. | Any IRQ level: lock-free, holding nothing between calls. |
+| `Doorbell` | A wake that means "look", rung by many and answered by one, over a carrier that must never fill — a byte on a pipe. | Counting events: a ring folded into an earlier one is announced by that one's delivery. | `Release` ring; `Acquire` answer; a refused delivery withdrawn by a swap. | Any IRQ level: one atomic each, never spinning. |
 
 ### When a critical section may *sleep* — `SleepLock` (kernel-side)
 
@@ -268,6 +269,16 @@ cannot race.
   `write` replaces the whole value rather than lending out a `&mut T`.
 - **`OnceCell` / `Once`** — initial publication is a `Release` store on
   the state word; every observer pairs it with an `Acquire` load.
+- **`Doorbell`** — a ring is a `Release` swap and an answer an `Acquire`
+  swap, so an answer reads the latest ring and sees the work of every ring
+  since the last answer. Only the ring that finds the bell unrung delivers.
+  `answer` runs the answerer's take of the carrier before its swap — a
+  delivery taken after would leave the bell rung with nothing on its way,
+  and every later ring undelivered — and an answerer that answers only on
+  taking a delivery keeps its carrier to a single one. A delivery the
+  carrier refuses is withdrawn, a swap so the rings folded into it stay in
+  the release sequence the next delivery's answer reads, and the next ring
+  delivers.
 
 ## Guards are bound to the CPU that took the lock
 
@@ -299,7 +310,7 @@ The bounds are pinned by
   invariant live in
   [`lib/sync/tests/rwlock_fairness.rs`](../../../lib/sync/tests/rwlock_fairness.rs).
 - **Loom-based concurrency tests** for `SpinLock`, `RwLock`, `McsLock`,
-  `SeqLock`, `OnceCell` and `claims` live in
+  `SeqLock`, `OnceCell`, `claims` and `Doorbell` live in
   [`lib/sync/tests/loom.rs`](../../../lib/sync/tests/loom.rs). They are
   gated behind `#[cfg(loom)]` and driven by `cargo xtask loom`, which is
   a `ci` stage: `loom` substitutes its own atomics for `core`'s, so it

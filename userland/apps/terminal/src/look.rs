@@ -8,16 +8,22 @@
 //! ([`Look::refresh`]): every colour is the profile's, so a light/dark switch
 //! leaves a terminal window as it was.
 
+use tairix_abi::driver::display::{DamageList, DamageRect, DisplayMode};
+use tairix_abi::Errno;
 use tairix_font::BitmapFont;
 use tairix_geometry::Scale;
+use tairix_parallel::JobRunner;
+use tairix_raster::Surface;
 use tairix_theme::Theme;
-use tairix_window::Desktop;
+use tairix_window::{damage_in, present_damage_list, Desktop, Repaint};
 
 use tairix_crt::{Phase, Pipeline};
 
 use crate::effects::Effects;
+use crate::grid::Grid;
 use crate::layout::{cell_font, fit_font_size};
 use crate::profile::{Invalidation, Profile};
+use crate::render::Screen;
 use crate::scheme::Painted;
 
 /// Everything a terminal window holds about how its screen currently looks.
@@ -113,6 +119,89 @@ impl<P> Look<P> {
         if changed.metrics() || changed.painted() {
             self.pipeline.clear();
         }
+    }
+
+    /// Bring `screen` up to date with `grid` in a window shaped as `mode`,
+    /// run the passes over what changed on `runner`, and answer what to
+    /// present: `None` when nothing changed.
+    ///
+    /// Only what changed is drawn and presented: a keystroke costs the cell it
+    /// wrote and the two the cursor moved between, plus the glow's reach
+    /// around them when one is on, and a step of a moving effect what that
+    /// step moved. The passes draw into the pipeline's own stages, never
+    /// `screen`, so the next frame's diff still describes the text rather
+    /// than the effect's own churn. A refused effect buffer costs the effect,
+    /// never the frame: the plain screen is presented whole.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::LengthOutOfRange`] when `screen` cannot take `mode`'s shape;
+    /// it keeps the one it had.
+    pub fn frame<'a>(
+        &'a mut self,
+        grid: &Grid,
+        screen: &'a mut Screen,
+        mode: &DisplayMode,
+        runner: &dyn JobRunner,
+    ) -> Result<Option<Shown<'a>>, Errno> {
+        let shaped = screen.surface().width() == mode.width_px
+            && screen.surface().height() == mode.height_px;
+        if !shaped && !screen.resize(mode.width_px, mode.height_px) {
+            return Err(Errno::LengthOutOfRange);
+        }
+        let damage = screen.paint(grid, &self.painted, self.font);
+        let (_, passes) = self.effects.tube.passes(self.scale.percent());
+        if passes == 0 {
+            if self.pipeline.retire() {
+                return Ok(Shown::whole(screen.surface(), mode));
+            }
+            if damage.is_empty() {
+                return Ok(None);
+            }
+            let Some(rect) = damage_in(mode, damage) else {
+                // Pixels outside the window were never shown: paint whole next
+                // frame rather than leave the surface silently ahead of the
+                // screen.
+                screen.invalidate();
+                return Ok(None);
+            };
+            let picture = screen.surface();
+            return Ok(DamageList::fitted([rect]).map(|parts| Shown { picture, parts }));
+        }
+        let Some(frame) = self.pipeline.render(
+            screen.surface(),
+            damage,
+            self.effects.tube,
+            self.scale.percent(),
+            self.phase,
+            runner,
+        ) else {
+            return Ok(Shown::whole(screen.surface(), mode));
+        };
+        let changed = Repaint::reported_if(!frame.changed.is_empty());
+        Ok(
+            present_damage_list(mode, changed, frame.changed).map(|parts| Shown {
+                picture: frame.picture,
+                parts,
+            }),
+        )
+    }
+}
+
+/// What one frame of a window presents ([`Look::frame`]).
+#[derive(Debug)]
+pub struct Shown<'a> {
+    /// The picture the parts are copied from: the plain screen, or the
+    /// effected picture the passes drew over it.
+    pub picture: &'a Surface,
+    /// The parts of `picture` that changed since the window last presented.
+    pub parts: DamageList,
+}
+
+impl<'a> Shown<'a> {
+    /// The whole of `picture`, a window shaped as `mode`.
+    fn whole(picture: &'a Surface, mode: &DisplayMode) -> Option<Self> {
+        DamageList::fitted([DamageRect::full(mode)]).map(|parts| Self { picture, parts })
     }
 }
 

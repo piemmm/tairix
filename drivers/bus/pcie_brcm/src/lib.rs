@@ -53,6 +53,7 @@ use tairix_abi::{
     compatible_key, CapabilityId, DmaCoherence, DriverBindKey, DriverError, DriverHandle,
     DriverHost, RegisterBlock,
 };
+use tairix_partids::bcm2711::PCIE_COMPATIBLE;
 
 mod config_window;
 pub mod regs;
@@ -88,13 +89,12 @@ pub const REQUIRED_CAPABILITIES: &[CapabilityId] = &[
     CapabilityId::LOG_EMIT,
 ];
 
-/// This driver's hardware bind table: the BCM2711 PCIe
-/// root complex, matched by its device-tree `compatible` string
-/// `brcm,bcm2711-pcie`. The single source of truth the signed-manifest
-/// bind table is authored from and `devmgr` resolves a node against.
+/// This driver's hardware bind table: the BCM2711 PCIe root complex,
+/// matched by its `compatible`. The single source the signed-manifest bind
+/// table is authored from and `devmgr` resolves a node against.
 pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(
     BIND_PRIORITY,
-    compatible_key!(b"brcm,bcm2711-pcie"),
+    compatible_key!(PCIE_COMPATIBLE),
 )];
 
 /// Low 32 bits of a 64-bit address, as a `u32`.

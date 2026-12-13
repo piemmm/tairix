@@ -104,9 +104,10 @@ a-time regardless.
 | `gpio` | `40,41=a0` | route the headphone jack's two pins to PWM1's channels, their first alternate function |
 | `dtoverlay` | `tairix-pwm-audio` | the first-party overlay below: the jack's PWM block enabled for its driver |
 | `dtoverlay` | `tairix-display` | the first-party overlay below: the nodes the native display engine binds enabled, the firmware's own display devices disabled |
+| `dtoverlay` | `tairix-gpu` | the first-party overlay below: the GPU's node enabled for its driver |
 | `armstub` | `armstub8.bin` | optional PSCI-providing secondary-core stub (enables the `smc`-conduit PSCI `CPU_ON` path of P5) |
 
-The image builder writes two overlays of its own with the tree writer of
+The image builder writes three overlays of its own with the tree writer of
 [`tairix-fdt`](../lib/fdt.md), each label left for the firmware's loader to
 resolve under `__fixups__`, as `dtc` writes an overlay:
 
@@ -124,8 +125,11 @@ resolve under `__fixups__`, as `dtc` writes an overlay:
   base tree omits, by which the walk reads a node as a bus. It disables the
   firmware's own display devices, `fb` (its framebuffer) and `firmwarekms`:
   only then does the firmware hand the display
-  to the ARM and stop driving it when the engine says so. A test checks every
-  label against the pinned base tree's `__symbols__`.
+  to the ARM and stop driving it when the engine says so.
+- `overlays/tairix-gpu.dtbo` enables the base tree's `v3d` label, the V3D
+  GPU's node, for its [driver](../drivers/v3d.md).
+
+A test checks every label against the pinned base tree's `__symbols__`.
 
 An I²S HAT is the user's own configuration: its overlay enables the `i2s`
 block and describes the card as a `simple-audio-card` linking it to the
@@ -1374,7 +1378,7 @@ channel mask in `brcm,dma-channel-mask`, numbering channels across the
 whole DMA block, so the port converts it to the generic node-relative
 numbering: a node's first channel is its window's offset into the 4 KiB
 DMA page over the `0x100` channel stride (0 for the legacy block, 11 for
-DMA4). Three nodes carry a per-device augmentation only the platform's tree
+DMA4). Four nodes carry a per-device augmentation only the platform's tree
 can size:
 
 - the VideoCore firmware mailbox (`brcm,bcm2835-mbox`, PI Stage P7) — a
@@ -1391,7 +1395,14 @@ can size:
   and the settling time) and the power rail (`HwResource::power_rail`, the
   line, its active level and the start-up and off-on delays). A card power
   supply the board keeps always on, or a delay the record cannot hold, states
-  neither, and the card stays at 3.3 V; and
+  neither, and the card stays at 3.3 V;
+- the BCM2711's V3D GPU (`brcm,2711-v3d`, `plans/GPU.md` GP9.5) — the `Dma`
+  grant its driver makes its contexts of. The GPU issues the addresses its own
+  MMU outputs, which are physical, so only a bus passing them through
+  unchanged carries them: such a bus grants its one window (the Pi 4's
+  `/v3dbus` grants the low 16 GiB), a tree bounding none grants no bound, and
+  a bus rebasing them grants nothing, so the driver ends for want of a grant
+  rather than reach memory at the wrong address; and
 - the BCM2711 PCIe host bridge (`brcm,bcm2711-pcie`, PI Stage P10) —
   the host bridge the VL805 xHCI (the USB-A ports) sits behind. It
   carries two windows the VL805 wiring needs, read from the device
@@ -2543,8 +2554,9 @@ and holds it for a microsecond to propagate; a release waits to see the
 register bridge acknowledge a stop and then a restart, which a bridge whose
 V3D clock is stopped never does, so the kernel touches no register no clock
 drives. An open whose memory bridge never restarts asks it to stop again and
-leaves the V3D released, its register bridge untouched. The bridge-identity word Linux checks lies past the window the tree
-states, so the block is known by its tree alone. The `devreset` conformance
+leaves the V3D released, its register bridge untouched. The block's
+bridge-identity word lies past the window the tree states, so the block is
+known by its tree alone. The `devreset` conformance
 vertical runs over a model of the block, and a host test checks that the
 pinned Pi 4 tree's V3D names the block's line; QEMU models no V3D, so the path
 is proven only on metal.

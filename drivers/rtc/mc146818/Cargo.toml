@@ -24,6 +24,8 @@ workspace = true
 # two-digit-year window, the RTC service wire contract, the port-range grant
 # resolver, and the capability ids.
 tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
+# The clock's identity, which the platform's discovery names to describe it.
+tairix-partids = { path = "../../../lib/partids", version = "=0.0.0" }
 
 # The `Run` binary's freestanding-only dependencies; on the host it is an inert
 # stub, so nothing here reaches the host build.

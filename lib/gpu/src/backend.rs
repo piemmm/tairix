@@ -13,7 +13,7 @@ use crate::device::Shared;
 use crate::fair::FairGuard;
 use crate::image::{BufferViewDesc, ImageDesc, ImageViewDesc};
 use crate::info::DeviceInfo;
-use crate::memory::{Budget, Charge};
+use crate::memory::{Budget, Charge, Upkeep};
 use crate::model::Model;
 use crate::pipeline::StagePlan;
 use crate::render::RenderPlan;
@@ -24,7 +24,8 @@ use crate::Error;
 /// What a device's work runs on.
 pub(crate) trait Backend: Sized + Send + Sync + 'static {
     /// A context as the device holds it, let go once the model's context and
-    /// the last of its memory and work are.
+    /// the last of its memory and work are, holding the charge for what the
+    /// device keeps for it until the device has let that go.
     type Context: Send + Sync;
     /// A memory as the device holds it, standing for the charges paying for
     /// it until its last holder lets it go.
@@ -53,18 +54,27 @@ pub(crate) trait Backend: Sized + Send + Sync + 'static {
     /// The host bytes a memory of `size` keeps beside the bytes asked for.
     fn overhead(size: u64) -> u64;
 
-    /// A context's form on the device, made without the device's lock: a
-    /// device may be waited on for it.
-    fn create_context(&self) -> Result<Self::Context, Error>;
+    /// A context's form on the device, for a context that may allocate
+    /// `limit` bytes, and the bytes of memory the device keeps for it, which
+    /// its limit pays for. Made without the device's lock: a device may be
+    /// waited on for it.
+    fn create_context(&self, limit: u64) -> Result<(Self::Context, u64), Error>;
+
+    /// Hold `upkeep`, the charge for what the device keeps for `context` and
+    /// the host memory sharing it, until the device has let that go: handed
+    /// over once, as the model files the context.
+    fn keep(context: &mut Self::Context, upkeep: Upkeep);
 
     /// `size` zeroed bytes of memory type `memory_type` in `context`,
-    /// standing for `charges`: its bytes, then what it keeps besides. Made
-    /// without the device's lock.
+    /// standing for `charges`: its bytes, then what it keeps besides, and for
+    /// what `beyond` charges for any of the device's memory it takes past
+    /// `size`. Made without the device's lock, which `beyond` takes.
     fn allocate(
         &self,
         context: &Arc<Self::Context>,
         memory: (u32, u64),
         charges: [Charge; 2],
+        beyond: impl FnOnce(u64) -> Result<Charge, Error>,
     ) -> Result<Self::Memory, Error>;
 
     /// `context` was lost: a device running work it cannot stop lets the

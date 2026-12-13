@@ -47,7 +47,8 @@ impl DmaPort for LinkDma {
             .prepare(&params)
             .map_err(DriverError::from_errno)?;
         self.buffer = Some(
-            MappedGrant::map(grant.grantor, grant.grant, least).map_err(DriverError::from_errno)?,
+            MappedGrant::map(grant.grantor, grant.grant, least, least)
+                .map_err(DriverError::from_errno)?,
         );
         Ok(())
     }

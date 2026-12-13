@@ -374,12 +374,9 @@ fn classify(token: u64) -> Wake {
 /// The kernel's refusal, which for a live set handle means the set was torn
 /// down under the caller. Never a timeout: this park has no deadline.
 pub fn park(set: u64) -> Result<Wake, Errno> {
-    let mut token = 0u64;
-    let rc = tairix_rt::waitset_wait(set, u64::MAX, &mut token);
-    if rc == 0 {
-        return Ok(classify(token));
-    }
-    Err(Errno::from_syscall(rc))
+    tairix_rt::waitset_wait(set, u64::MAX)?
+        .map(classify)
+        .ok_or(Errno::TimedOut)
 }
 
 /// Park on `set` until a member is ready or `budget_ns` **elapses from now**,
@@ -399,15 +396,7 @@ pub fn park(set: u64) -> Result<Wake, Errno> {
 ///
 /// The kernel's refusal. An exhausted budget is `Ok(None)`, not an error.
 pub fn park_for(set: u64, budget_ns: u64) -> Result<Option<Wake>, Errno> {
-    let mut token = 0u64;
-    let rc = tairix_rt::waitset_wait(set, budget_ns, &mut token);
-    if rc == 0 {
-        return Ok(Some(classify(token)));
-    }
-    match Errno::from_syscall(rc) {
-        Errno::TimedOut => Ok(None),
-        err => Err(err),
-    }
+    Ok(tairix_rt::waitset_wait(set, budget_ns)?.map(classify))
 }
 
 /// Park on `set` until a member is ready or the monotonic clock reaches

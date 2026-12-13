@@ -152,6 +152,36 @@ pub fn discover(
     )
 }
 
+/// A zeroed block of `tables` holding a file for each of `nodes`, lying where
+/// the unit translating each one, as `path` states, can name it: its address
+/// and order.
+#[cfg(any(freestanding, test))]
+fn draw_files(
+    tables: &impl tairix_arch_api::PageTableFrames,
+    nodes: &[u32],
+    path: impl Fn(u32) -> tairix_kernel_core::iommu::DmaPath,
+) -> Option<(u64, u32)> {
+    use tairix_kernel_core::iommu::DmaPath;
+
+    let bytes = nodes
+        .len()
+        .checked_mul(core::mem::size_of::<crate::riscv64_aia_irq::Mrif>())?;
+    let order = bytes
+        .div_ceil(tairix_abi::PAGE_SIZE)
+        .checked_next_power_of_two()?
+        .trailing_zeros();
+    // The unit translating a function writes its file; a function no unit
+    // translates has its file confined by none.
+    let ceiling = nodes
+        .iter()
+        .filter_map(|&node| match path(node) {
+            DmaPath::Translated { output_limit, .. } => Some(output_limit),
+            DmaPath::Untranslated | DmaPath::Stranded { .. } => None,
+        })
+        .fold(u64::MAX, u64::min);
+    Some((tables.alloc_block(order, ceiling)?, order))
+}
+
 /// Give every published function its file: the files drawn from `frames`,
 /// taken by the AIA controller, and each function's streams confined to its
 /// own through `translation`. Run once, after the units translate and the
@@ -188,9 +218,7 @@ pub fn route(
     let Ok(tables) = crate::riscv64::spawn_producer::page_table_source(frames) else {
         return refused("no_frame_source");
     };
-    let pages = (nodes.len() * core::mem::size_of::<Mrif>()).div_ceil(tairix_abi::PAGE_SIZE);
-    let order = pages.next_power_of_two().trailing_zeros();
-    let Some(phys) = tables.alloc_block(order) else {
+    let Some((phys, order)) = draw_files(tables, nodes, |node| translation.dma_path(node)) else {
         return refused("no_memory");
     };
     let Some(base) = tables.block_at(phys, order) else {

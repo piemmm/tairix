@@ -5,6 +5,7 @@ use alloc::sync::{Arc, Weak};
 use core::fmt;
 
 use tairix_abi::time::MonotonicClock;
+use tairix_abi::DriverError;
 use tairix_rt::sync::Mutex;
 
 use tairix_spirv::{Admitted, Specialized};
@@ -19,7 +20,7 @@ use crate::image::{
     BufferImageCopy, BufferViewDesc, ClearValue, ImageCopy, ImageDesc, ImageRange, ImageViewDesc,
 };
 use crate::info::DeviceInfo;
-use crate::memory::Charge;
+use crate::memory::{Charge, Upkeep};
 use crate::model::{Dispatch, Model};
 use crate::pass::{
     Counted, DepthTarget, DrawCounts, DrawWork, IndexFormat, Load, Rect, Source, Target, Viewport,
@@ -68,14 +69,24 @@ pub trait Hardware: Send + Sync + Sized + 'static {
     /// A render pipeline as the device runs it, let go as a compute one is.
     type Render: fmt::Debug + Send + Sync + 'static;
 
-    /// A context, as the model makes one.
+    /// A context, as the model makes one, that may allocate `limit` bytes,
+    /// and the bytes of memory the device keeps for it besides, which are
+    /// charged to that limit as its own state is.
     ///
     /// # Errors
     ///
     /// [`Error::OutOfMemory`] where the device cannot hold another.
-    fn create_context(&self) -> Result<Self::Context, Error>;
+    fn create_context(&self, limit: u64) -> Result<(Self::Context, u64), Error>;
 
-    /// `size` zeroed bytes of memory type `memory_type` in `context`.
+    /// Hold `upkeep`, the charge for what the device keeps for `context`,
+    /// until the device has let that memory go, past the context itself where
+    /// the device ends it later: handed over once, as the model files the
+    /// context.
+    fn keep(context: &mut Self::Context, upkeep: Upkeep);
+
+    /// `size` zeroed bytes of memory type `memory_type` in `context`, and the
+    /// bytes of the device's memory it takes past `size`, which the context's
+    /// limit pays for as it pays for `size`.
     ///
     /// # Errors
     ///
@@ -85,7 +96,12 @@ pub trait Hardware: Send + Sync + Sized + 'static {
         context: &Arc<Self::Context>,
         memory_type: u32,
         size: u64,
-    ) -> Result<Self::Memory, Error>;
+    ) -> Result<(Self::Memory, u64), Error>;
+
+    /// Hold `upkeep`, the charge for `memory`, until the device has let that
+    /// memory go, or [`Upkeep::owe`] it where the device lets it go only as
+    /// its context ends: handed over once, as the memory is made.
+    fn pay(memory: &mut Self::Memory, upkeep: Upkeep);
 
     /// Write `data` at `offset` of host-visible memory, the range proved
     /// within it.
@@ -220,16 +236,20 @@ impl Device {
     ///
     /// # Errors
     ///
-    /// [`Error::Malformed`] for a description past the seam's bounds or a
-    /// depth for no family or of none, and [`Error::OutOfMemory`] where the
-    /// model cannot be held.
+    /// [`DriverError::Unsupported`] for a description past the seam's bounds
+    /// or a depth for no family or of none, and [`DriverError::OutOfMemory`]
+    /// where the model cannot be held.
     pub fn hardware<H: Hardware>(
         hardware: H,
         info: DeviceInfo,
         depths: &[usize],
         clock: Arc<dyn MonotonicClock + Send + Sync>,
-    ) -> Result<Self, Error> {
-        let model = Model::new(info.clone(), depths, NoPool)?;
+    ) -> Result<Self, DriverError> {
+        let held = |refused| match refused {
+            Error::OutOfMemory => DriverError::OutOfMemory,
+            _ => DriverError::Unsupported,
+        };
+        let model = Model::new(info.clone(), depths, NoPool).map_err(held)?;
         let shared = crate::shared(Shared {
             model: Fair::new(model),
             info,
@@ -238,7 +258,8 @@ impl Device {
                 hardware,
                 device: Mutex::new(Weak::new()),
             },
-        })?;
+        })
+        .map_err(held)?;
         *shared.backend.device.lock() = Arc::downgrade(&shared);
         Ok(Self::local(shared))
     }
@@ -251,21 +272,9 @@ pub(crate) struct Driven<H: Hardware> {
     device: Mutex<Weak<Shared<Self>>>,
 }
 
-/// Memory a hardware backend made, and the charges paying for it.
-pub(crate) struct Held<M> {
-    memory: M,
-    _charges: [Charge; 2],
-}
-
-impl<M: fmt::Debug> fmt::Debug for Held<M> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.memory.fmt(f)
-    }
-}
-
 impl<H: Hardware> Backend for Driven<H> {
     type Context = H::Context;
-    type Memory = Held<H::Memory>;
+    type Memory = H::Memory;
     type Image = H::Image;
     type View = H::View;
     type BufferView = H::BufferView;
@@ -278,36 +287,42 @@ impl<H: Hardware> Backend for Driven<H> {
     const WATCHED: bool = true;
 
     fn overhead(_: u64) -> u64 {
-        0
+        crate::model::shared_bytes::<H::Memory>()
     }
 
-    fn create_context(&self) -> Result<H::Context, Error> {
-        self.hardware.create_context()
+    fn create_context(&self, limit: u64) -> Result<(H::Context, u64), Error> {
+        self.hardware.create_context(limit)
+    }
+
+    fn keep(context: &mut H::Context, upkeep: Upkeep) {
+        H::keep(context, upkeep);
     }
 
     fn allocate(
         &self,
         context: &Arc<H::Context>,
         (memory_type, size): (u32, u64),
-        charges: [Charge; 2],
-    ) -> Result<Held<H::Memory>, Error> {
-        let memory = self.hardware.allocate(context, memory_type, size)?;
-        Ok(Held {
-            memory,
-            _charges: charges,
-        })
+        [mut bytes, besides]: [Charge; 2],
+        beyond: impl FnOnce(u64) -> Result<Charge, Error>,
+    ) -> Result<H::Memory, Error> {
+        let (mut memory, past) = self.hardware.allocate(context, memory_type, size)?;
+        if past > 0 {
+            bytes.absorb(beyond(past)?)?;
+        }
+        H::pay(&mut memory, Upkeep::of([Some(bytes), Some(besides)]));
+        Ok(memory)
     }
 
     fn lost(&self, context: &Arc<H::Context>) {
         self.hardware.lost(context);
     }
 
-    fn write(&self, memory: &Held<H::Memory>, offset: u64, data: &[u8]) -> Result<(), Error> {
-        self.hardware.write(&memory.memory, offset, data)
+    fn write(&self, memory: &H::Memory, offset: u64, data: &[u8]) -> Result<(), Error> {
+        self.hardware.write(memory, offset, data)
     }
 
-    fn read(&self, memory: &Held<H::Memory>, offset: u64, out: &mut [u8]) -> Result<(), Error> {
-        self.hardware.read(&memory.memory, offset, out)
+    fn read(&self, memory: &H::Memory, offset: u64, out: &mut [u8]) -> Result<(), Error> {
+        self.hardware.read(memory, offset, out)
     }
 
     fn image(
@@ -322,11 +337,11 @@ impl<H: Hardware> Backend for Driven<H> {
     fn place(
         &self,
         image: &H::Image,
-        memory: &Held<H::Memory>,
+        memory: &H::Memory,
         offset: u64,
         _: u64,
     ) -> Result<(), Error> {
-        self.hardware.place(image, &memory.memory, offset)
+        self.hardware.place(image, memory, offset)
     }
 
     fn view(
@@ -340,11 +355,11 @@ impl<H: Hardware> Backend for Driven<H> {
 
     fn buffer_view(
         &self,
-        memory: &Held<H::Memory>,
+        memory: &H::Memory,
         offset: u64,
         desc: &BufferViewDesc,
     ) -> Result<H::BufferView, Error> {
-        self.hardware.buffer_view(&memory.memory, offset, desc)
+        self.hardware.buffer_view(memory, offset, desc)
     }
 
     fn sampler(&self, context: &Arc<H::Context>, desc: &SamplerDesc) -> Result<H::Sampler, Error> {
@@ -357,7 +372,7 @@ impl<H: Hardware> Backend for Driven<H> {
         layout: &BindSetLayoutState,
         resources: &[Bound<Self>],
     ) -> Result<(H::Set, u64), Error> {
-        let mut held = alloc::vec::Vec::new();
+        let mut held: alloc::vec::Vec<SetResource<'_, H>> = alloc::vec::Vec::new();
         held.try_reserve_exact(resources.len())
             .map_err(|_| Error::OutOfMemory)?;
         for resource in resources {
@@ -367,7 +382,7 @@ impl<H: Hardware> Backend for Driven<H> {
                     offset,
                     size,
                 } => SetResource::Buffer {
-                    memory: &buffer.memory.memory,
+                    memory: &buffer.memory,
                     offset: buffer.offset + offset,
                     size: *size,
                 },
@@ -472,10 +487,13 @@ impl<H: Hardware> Job<H> {
     /// Answer it: run to its end, or ended losing its context for a loss.
     /// The work it readies may start from within this call.
     pub fn finish(mut self, outcome: Result<(), Loss>) {
-        self.answer(outcome.err());
+        self.answer(outcome);
     }
 
-    fn answer(&mut self, lost: Option<Loss>) {
+    /// Answer it as [`Self::finish`] does, before the device has stopped it:
+    /// what its commands reach is held until it is dropped. Only its first
+    /// answer counts.
+    pub fn answer(&mut self, outcome: Result<(), Loss>) {
         if core::mem::replace(&mut self.answered, true) {
             return;
         }
@@ -483,7 +501,7 @@ impl<H: Hardware> Job<H> {
             return;
         };
         let mut model = shared.model.lock();
-        let mut woken = model.complete(self.dispatch.engine, self.dispatch.job, lost);
+        let mut woken = model.complete(self.dispatch.engine, self.dispatch.job, outcome.err());
         let given = model.give_back(());
         let discarded = model.take_discarded();
         shared.drive(model);
@@ -496,7 +514,7 @@ impl<H: Hardware> Job<H> {
 
 impl<H: Hardware> Drop for Job<H> {
     fn drop(&mut self) {
-        self.answer(Some(Loss::Fault));
+        self.answer(Err(Loss::Fault));
     }
 }
 
@@ -526,6 +544,13 @@ impl<'a, H: Hardware> Commands<'a, H> {
     /// Each in turn.
     pub fn iter(&self) -> impl Iterator<Item = JobCommand<'a, H>> + 'a {
         self.ops.iter().map(command)
+    }
+
+    /// The one at `index`, in order: a backend running a job a piece at a
+    /// time resumes where it left off.
+    #[must_use]
+    pub fn get(&self, index: usize) -> Option<JobCommand<'a, H>> {
+        self.ops.get(index).map(command)
     }
 }
 
@@ -1109,7 +1134,7 @@ impl<'a, H: Hardware> Draws<'a, H> {
             count: match &work.count {
                 Counted::Direct(counts) => DrawCount::Direct(*counts),
                 Counted::Indirect(records) => DrawCount::Indirect {
-                    memory: &records.memory.memory,
+                    memory: &records.memory,
                     offset: records.start,
                     count: records.count,
                     stride: records.stride,
@@ -1230,7 +1255,7 @@ impl<M> Copy for DrawCount<'_, M> {}
 /// `source` as the backend binds it.
 fn range<H: Hardware>(source: &Source<Driven<H>>) -> BufferRange<'_, H::Memory> {
     BufferRange {
-        memory: &source.memory.memory,
+        memory: &source.memory,
         offset: source.start,
         size: source.size,
     }
@@ -1239,24 +1264,20 @@ fn range<H: Hardware>(source: &Source<Driven<H>>) -> BufferRange<'_, H::Memory> 
 /// `op` as the backend runs it.
 fn command<H: Hardware>(op: &Op<Driven<H>>) -> JobCommand<'_, H> {
     match op {
-        Op::Copy { src, dst, spans } => JobCommand::Copy {
-            src: &src.memory,
-            dst: &dst.memory,
-            spans,
-        },
+        Op::Copy { src, dst, spans } => JobCommand::Copy { src, dst, spans },
         &Op::Fill {
             ref dst,
             offset,
             len,
             word,
         } => JobCommand::Fill {
-            dst: &dst.memory,
+            dst,
             offset,
             size: len,
             word,
         },
         Op::Update { dst, offset, data } => JobCommand::Update {
-            dst: &dst.memory,
+            dst,
             offset: *offset,
             data: &data.bytes,
         },
@@ -1266,7 +1287,7 @@ fn command<H: Hardware>(op: &Op<Driven<H>>) -> JobCommand<'_, H> {
             regions,
             direction,
         } => JobCommand::BufferImage {
-            memory: &buffer.memory.memory,
+            memory: &buffer.memory,
             offset: buffer.offset,
             image: &image.form,
             regions,
@@ -1293,7 +1314,7 @@ fn command<H: Hardware>(op: &Op<Driven<H>>) -> JobCommand<'_, H> {
             counts: match &work.groups {
                 Groups::Direct(groups) => Counts::Direct(*groups),
                 Groups::Indirect { memory, offset } => Counts::Indirect {
-                    memory: &memory.memory,
+                    memory,
                     offset: *offset,
                 },
             },

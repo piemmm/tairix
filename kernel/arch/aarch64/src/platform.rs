@@ -45,14 +45,14 @@ use tairix_abi::{
 use tairix_arch_api::fdtwalk::push_dma_windows;
 use tairix_arch_api::fdtwalk::{emitted, FdtPlatform};
 use tairix_fdt::{
-    bus_level, dma_ranges_aperture, dma_ranges_aperture_of, outbound_mmio_window, read_cells,
-    scan_translated, translated_reg, BusLevel, Node, MAX_WALK_DEPTH,
+    bus_level, dma_ranges_aperture, dma_ranges_aperture_of, dma_reach, outbound_mmio_window,
+    read_cells, scan_translated, translated_reg, BusLevel, Node, MAX_WALK_DEPTH,
 };
-// The single source of the mailbox `compatible` match identity lives in the
-// device's own client crate (`lib/vcmailbox`) so the discovery key here and
-// the `vcmailbox` service driver's `BIND_KEYS` can never diverge. The
-// firmware's aperture is that crate's too: the mailbox node's DMA resource
-// declares it as the limit the property buffer is carved below.
+use tairix_partids::bcm2711::{
+    GENET_COMPATIBLE, GPIO_COMPATIBLE, PCIE_COMPATIBLE, THERMAL_COMPATIBLE, V3D_COMPATIBLE,
+};
+// The mailbox's identity and the firmware's aperture are its client crate's,
+// so the node described here and the service driver's bind table agree.
 use tairix_vcmailbox::{
     APERTURE_LIMIT, DISPLAY_ENGINE_COMPATIBLE, ENGINE_OUTPUTS, MAILBOX_COMPATIBLE,
     SD_HOST_COMPATIBLE,
@@ -68,37 +68,9 @@ const MAILBOX_DMA_BUFFER_LEN: u64 = 4096;
 /// registers, which are that controller's grant.
 const HDMI_INTERRUPT_WINDOW: &[u8] = b"intr2";
 
-/// `compatible` string of the BCM2711 `PCIe` root complex — the host
-/// bridge the Pi 4's USB-A ports sit behind (the VL805 xHCI controller,
-/// `plans/PI.md` P10). Its emission is augmented with the **inbound-DMA
-/// aperture** the bridge grants devices behind it, so a matched bus
-/// driver knows the CPU-physical window its DMA carves must lie within
-/// (a capability-grant request, never an ambient
-/// handle); the aperture is read from the node's `dma-ranges`, never a
-/// board constant.
-///
-/// Public because it is the **discovery-contract identity** of the bridge
-/// node: the in-kernel driver-candidate catalogue
-/// (`kernel/tairix-kernel::driver_catalog`, PLAN Stage 4.HW item 5)
-/// reconstructs the discovered node's `compatible` match key from this same
-/// constant — the string the device tree advertised and [`pcie_bringup`]
-/// verified — so the USB bring-up is gated by a match against the discovered
-/// identity, never a fabricated key.
-pub const PCIE_COMPATIBLE: &[u8] = b"brcm,bcm2711-pcie";
-
 /// `compatible` string of the BCM2711's power-management block, whose V3D
 /// reset and AXI bridges the kernel holds (`plans/GPU.md` GP9.4).
 pub const PM_COMPATIBLE: &[u8] = b"brcm,bcm2711-pm";
-
-/// `compatible` string of the BCM2711's GENET v5 Ethernet MAC — the Pi 4's
-/// on-board gigabit NIC.
-///
-/// Its emission is augmented with the **DMA aperture** its parent bus grants
-/// (a capability-grant request, never an ambient handle), because only the
-/// platform's tree knows that window and the MAC's own node declares none.
-/// The autoloaded `drivers/network/genet` driver states the same identity in
-/// its bind table; this is the discovery side of that contract.
-pub const GENET_COMPATIBLE: &[u8] = b"brcm,bcm2711-genet-v5";
 
 /// The `compatible` vendor prefix of every Raspberry Pi board's root.
 const RASPBERRY_PI_VENDOR: &[u8] = b"raspberrypi,";
@@ -112,10 +84,6 @@ const PI_HEADER_LAST: u8 = 27;
 /// The BCM2711 AVS monitor, whose register block holds the temperature
 /// sensor's.
 const AVS_MONITOR_COMPATIBLE: &[u8] = b"brcm,bcm2711-avs-monitor";
-
-/// The temperature sensor inside the AVS monitor, a node with no window of
-/// its own.
-const AVS_THERMAL_COMPATIBLE: &[u8] = b"brcm,bcm2711-thermal";
 
 /// The Broadcom DMA binding's channel mask, which numbers channels across the
 /// whole DMA block rather than from the node's own first channel.
@@ -208,7 +176,7 @@ struct AvsSensor {
 fn avs_sensor(fdt: &Fdt<'_>) -> Option<AvsSensor> {
     let mut monitors = [None; MAX_WALK_DEPTH];
     scan_translated(fdt, |node, levels, depth| {
-        if node.is_compatible(AVS_THERMAL_COMPATIBLE) && node.is_operational() {
+        if node.is_compatible(THERMAL_COMPATIBLE) && node.is_operational() {
             return depth
                 .checked_sub(1)
                 .and_then(|parent| monitors.get(parent).copied().flatten())
@@ -416,13 +384,20 @@ impl FdtPlatform for Aarch64Fdt {
                 let _ = hw.push_resource(HwResource::dma(aperture_top, aperture_len, coherence));
             }
         }
+        // The GPU masters DMA through the MMU inside it, and its node declares
+        // no reach.
+        if names_compatible(V3D_COMPATIBLE) {
+            if let Some(window) = translated_master_window(depth, levels, coherence) {
+                let _ = hw.push_resource(window);
+            }
+        }
         // The SD host masters DMA through its bus's `dma-ranges`, rewritten per
         // `SoC` stepping, and its card's supplies are lines the firmware switches.
         if names_compatible(SD_HOST_COMPATIBLE) {
             push_dma_windows(depth, levels, coherence, hw);
             push_sd_rails(fdt, node, hw);
         }
-        if self.raspberry_pi && names_compatible(crate::uart_init::GPIO_COMPATIBLE) {
+        if self.raspberry_pi && names_compatible(GPIO_COMPATIBLE) {
             let lines = HeaderLines::span(PI_HEADER_FIRST, PI_HEADER_LAST);
             let _ = hw.push_resource(HwResource::property(
                 HwProperty::GpioHeaderLines,
@@ -633,9 +608,31 @@ fn parent_dma_aperture(depth: usize, levels: &[BusLevel<'_>]) -> Option<(u64, u6
     Some((top, len))
 }
 
+/// The DMA grant of a master whose addresses the MMU inside it outputs: they
+/// are physical, so only a bus passing them through unchanged carries them.
+/// The grant states that bus's one window, or no bound where no bus between
+/// the master and the root has one. A grant bounds addresses only from above,
+/// so a window not starting at zero, like a bus rebasing them, grants nothing.
+fn translated_master_window(
+    depth: usize,
+    levels: &[BusLevel<'_>],
+    coherence: DmaCoherence,
+) -> Option<HwResource> {
+    match dma_reach(levels, depth)?.windows() {
+        None => Some(HwResource::dma(0, 0, coherence)),
+        Some(&[window]) if window.bus == 0 && window.cpu == 0 => {
+            let top = window.cpu.checked_add(window.size)?;
+            Some(HwResource::dma(top, window.size, coherence))
+        }
+        Some(_) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{display_engine, pcie_bringup, pcie_msi_intid, FdtDiscovery, PCIE_COMPATIBLE};
+    use super::{
+        display_engine, pcie_bringup, pcie_msi_intid, FdtDiscovery, PCIE_COMPATIBLE, V3D_COMPATIBLE,
+    };
     use crate::fdt::{gic_intid_from_cells, Fdt, GIC_PPI_INTID_BASE};
     use crate::gic::MIN_SPI_INTID;
     use crate::raspi_fixture as fixture;
@@ -1052,6 +1049,84 @@ mod tests {
             .iter()
             .flat_map(HwNode::resources)
             .all(|r| r.kind() != Some(HwResourceKind::Dma)));
+    }
+
+    /// A tree holding a V3D on a bus whose `dma-ranges` is `dma_ranges`.
+    fn gpu_on_a_bus(dma_ranges: &[u32]) -> Vec<u8> {
+        let cells = |values: &[u32]| -> Vec<u8> {
+            values.iter().flat_map(|cell| cell.to_be_bytes()).collect()
+        };
+        let mut b = FdtWriter::new();
+        b.begin_node("");
+        b.prop_u32("#address-cells", 2);
+        b.prop_u32("#size-cells", 2);
+        b.begin_node("v3dbus");
+        b.prop_str("compatible", "simple-bus");
+        b.prop_u32("#address-cells", 1);
+        b.prop_u32("#size-cells", 2);
+        b.prop(
+            "ranges",
+            &cells(&[0x7c50_0000, 0, 0xfc50_0000, 0, 0x0330_0000]),
+        );
+        b.prop("dma-ranges", &cells(dma_ranges));
+        b.begin_node("v3d@7ec04000");
+        b.prop("compatible", b"brcm,2711-v3d\0");
+        b.prop(
+            "reg",
+            &cells(&[0x7ec0_0000, 0, 0x4000, 0x7ec0_4000, 0, 0x4000]),
+        );
+        b.end_node();
+        b.end_node();
+        b.end_node();
+        b.build()
+    }
+
+    fn dma_grants(node: &HwNode) -> Vec<(u64, u64, u64)> {
+        node.resources()
+            .iter()
+            .filter(|r| r.kind() == Some(HwResourceKind::Dma))
+            .map(|r| (r.base(), r.length(), r.translated_base()))
+            .collect()
+    }
+
+    /// The GPU's addresses are what the MMU inside it outputs: a bus passing
+    /// them through grants its one window, or no bound where it bounds none,
+    /// and a bus rebasing them, or passing them through above zero, grants
+    /// nothing.
+    #[test]
+    fn the_gpu_is_granted_the_window_a_bus_passes_its_addresses_through() {
+        let identity = discover_all(&gpu_on_a_bus(&[0, 0, 0, 4, 0]));
+        assert_eq!(
+            dma_grants(by_key(&identity, V3D_COMPATIBLE)),
+            [(0x4_0000_0000, 0x4_0000_0000, 0)]
+        );
+        let unbounded = discover_all(&gpu_on_a_bus(&[]));
+        assert_eq!(dma_grants(by_key(&unbounded, V3D_COMPATIBLE)), [(0, 0, 0)]);
+        let rebased = discover_all(&gpu_on_a_bus(&[0xc000_0000, 0, 0, 0, 0x4000_0000]));
+        assert_eq!(dma_grants(by_key(&rebased, V3D_COMPATIBLE)), []);
+        let raised = discover_all(&gpu_on_a_bus(&[
+            0x1000_0000,
+            0,
+            0x1000_0000,
+            0,
+            0x1000_0000,
+        ]));
+        assert_eq!(dma_grants(by_key(&raised, V3D_COMPATIBLE)), []);
+    }
+
+    /// Over the pinned Pi 4 tree with its V3D enabled, as the image's overlay
+    /// enables it: the window its `/v3dbus` passes addresses through.
+    #[test]
+    fn the_pinned_tree_s_gpu_is_granted_its_bus_window() {
+        let Some(blob) = crate::bcm2711_pm::tests::pinned_tree_with_its_v3d_enabled() else {
+            std::eprintln!("SKIP: no pinned Pi 4 firmware tree is staged");
+            return;
+        };
+        let nodes = discover_all(&blob);
+        assert_eq!(
+            dma_grants(by_key(&nodes, V3D_COMPATIBLE)),
+            [(0x4_0000_0000, 0x4_0000_0000, 0)]
+        );
     }
 
     #[test]

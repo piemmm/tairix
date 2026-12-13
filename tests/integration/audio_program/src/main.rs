@@ -204,10 +204,9 @@ mod program {
                     }
                 }
             }
-            let mut token = 0u64;
-            if tairix_rt::waitset_wait(set, DRAIN_WAIT_NS, &mut token) != 0 {
+            let Ok(Some(_)) = tairix_rt::waitset_wait(set, DRAIN_WAIT_NS) else {
                 break;
-            }
+            };
         }
         Err(fail(
             "the service never reported the state awaited",

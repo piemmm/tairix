@@ -376,6 +376,10 @@ pub const OWNERS: &[Owner] = &[
         crates: &["drivers/storage/emmc2"],
     },
     Owner {
+        range: EventRange::new(24_950, 24_960),
+        crates: &["drivers/display/v3d"],
+    },
+    Owner {
         range: THERMALD,
         crates: &["userland/system/thermald"],
     },

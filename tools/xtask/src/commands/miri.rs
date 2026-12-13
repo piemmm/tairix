@@ -409,14 +409,17 @@ pub const TARGETS: &[Target] = &[
                      indirect tests read records on the same path. None \
                      carries `unsafe`, the dispatch, locks and threads they reach are the kept \
                      tests' too, every one that finished passed interpreted, and all run in full \
-                     under the ordinary test matrix. Two integration tests are excluded as \
+                     under the ordinary test matrix. Three integration tests are excluded as \
                      well: `lowering_memory` builds a program to the lowering bound, its extent \
                      its assertion, and was unfinished after thirteen minutes interpreted; \
                      `fuzz_shader`'s forty rounds of modules, each lowered and run on a serial \
                      device and one dealing its pieces in reverse on the same thread, were \
-                     unfinished after ten. Neither reaches `unsafe`, a lock under contention \
-                     or a thread the kept tests do not, and the metered allocator and the \
-                     reversed runner are interpreted under their own crates' enrolments",
+                     unfinished after ten; `served_memory` answers held waits and refuses \
+                     exports on one thread with allocations refused, through the serving the \
+                     library's served tests interpret. None reaches `unsafe`, a lock under \
+                     contention or a thread the kept tests do not, and the metered allocator \
+                     and the reversed runner are interpreted under their own crates' \
+                     enrolments",
         },
         spread: Spread::Sharded(
             "interpreted, the library's tests cost over an hour in one process, most of it \
@@ -668,8 +671,8 @@ pub const TARGETS: &[Target] = &[
         description: "the kernel threads' control blocks a context switch reaches through raw \
                       pointers, the per-CPU resume and address-space publications, the live \
                       mapping producers, the kernel stacks and heap source, the panic \
-                      backtrace's stack reader, the block client's shared window, and the \
-                      wall clock's sequence-lock writer",
+                      backtrace's stack reader, the copies through a held shared region, and \
+                      the wall clock's sequence-lock writer",
         features: &[],
         scope: Scope::LibExcept {
             skip: &[
@@ -856,6 +859,7 @@ pub const TARGETS: &[Target] = &[
                 "sidechannel::sidechannel_tests::",
                 "barrier_tests::every_block_moving_the_interrupt_mask_is_a_compiler_barrier",
                 "bcm2711_pm::tests::the_pinned_tree_s_v3d_names_the_line_the_block_holds",
+                "platform::tests::the_pinned_tree_s_gpu_is_granted_its_bus_window",
             ],
             reason: "the first two spin a whole million-poll wait out through the model's locked \
                      register file — the redistributor wake, then the ITS quiesce — at half an \
@@ -866,10 +870,11 @@ pub const TARGETS: &[Target] = &[
                      reach no `unsafe` at all. The barrier pin reads the port's sources from \
                      disk, which the isolated stage refuses; it is a text search reaching no \
                      `unsafe`, and its recogniser stays interpreted through its synthetic \
-                     test. The crate's `real_dtb_probe` integration test and the PM block's \
-                     pinned-tree test are excluded too: each reads the downloaded Pi 4 firmware \
-                     blob from disk, which the interpreter refuses under isolation before the \
-                     test's own absent-file skip can run; the block's model tests stay \
+                     test. The crate's `real_dtb_probe` integration test and the pinned-tree tests \
+                     of the PM block and the GPU's DMA window are excluded too: each reads the \
+                     downloaded Pi 4 firmware blob from disk, which the interpreter refuses \
+                     under isolation before the test's own absent-file skip can run; the \
+                     block's model tests and the window's synthetic-tree tests stay \
                      interpreted",
         },
         spread: Spread::Sharded(

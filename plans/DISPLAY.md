@@ -675,11 +675,10 @@ is the only difference).
 - **A full-screen frame ring exceeds the single buddy block.** A shared
   region is backed by a *list* of buddy chunks (`SharedChunk`) mapped into
   one guard-bracketed contiguous virtual window, so the double buffer is
-  bounded by RAM, not the 8 MiB single-block ceiling (`MAX_ORDER`). A small
-  region stays a single chunk (the USB path is unaffected); `kernel_hold`
-  refuses a multi-chunk region (fail closed — no kernel consumer maps one).
-  This is what makes `desktop` come up on a real display rather than failing
-  with `shared frame region refused`.
+  bounded by RAM, not by the largest single block (`MAX_ORDER`). A kernel
+  hold (`kernel_hold`) reaches such a region a chunk at a time through the
+  direct map. This is what makes `desktop` come up on a real display rather
+  than failing with `shared frame region refused`.
 
 **Staged next — driver-owned, exported frame buffer (DMA-BUF).** The frame
 ring is still *client-allocated* (`shm_create` + `shm_grant` up to the

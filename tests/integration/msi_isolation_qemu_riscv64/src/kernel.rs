@@ -149,7 +149,7 @@ fn run(boot: Boot) -> Result<(), Refusal> {
         return Err(discovery("streams in the host's iommu-map"));
     };
     let block = tables
-        .alloc_block(0)
+        .alloc_block(0, unit.profile().reach.output_limit())
         .ok_or_else(|| bring_up("file memory"))?;
     let (a_file, b_file) = (block, block + SECOND_FILE as u64);
     let page = aia.imsic.page;

@@ -1303,6 +1303,12 @@ const WINDOW_SHOWN_MARKER: &str = tairix_desktop_session::WINDOW_SHOWN_MESSAGE;
 /// the title carries everything it presented before asking for it.
 const WINDOW_RETITLED_MARKER: &str = tairix_desktop_session::WINDOW_RETITLED_MESSAGE;
 
+/// Serial marker a vertical gates a press on what a closed window covered: the
+/// session's own record that the window manager let the window go, so the
+/// press lands beneath it. An application records asking for a close before
+/// the session has served it.
+const WINDOW_CLOSED_MARKER: &str = tairix_desktop_session::WINDOW_CLOSED_MESSAGE;
+
 /// Serial marker the Settings vertical's Storage dump waits on: Settings' own
 /// record that the Storage pane reached the screen holding its mount table,
 /// which lands after the pane's title does. Its `pane` field alone, since the
@@ -1325,7 +1331,7 @@ const OPENMICRO_RUNNING_MARKER: &str = tairix_openmicro::front::events::MACHINE_
 const OPENMICRO_LIBRARY_MARKER: &str = tairix_openmicro::front::events::LIBRARY_READ_MESSAGE;
 
 /// The Open Micro Emulator's record of a machine's suspended state kept and
-/// its window gone.
+/// its window's close asked of the desktop.
 const OPENMICRO_SUSPENDED_MARKER: &str = tairix_openmicro::front::events::MACHINE_SUSPENDED_MESSAGE;
 
 /// The Open Micro Emulator's record of a resumed machine's state restored.
@@ -16935,8 +16941,8 @@ const RISCOS_COMMAND_LINE: &str = tairix_test_riscos_qemu_aarch64::COMMAND_LINE;
 /// The Open Micro vertical's script: the emulator launched from the program
 /// library; the first run's machine started from its card's menu once the
 /// library is read; once it has run, its window closed, which suspends it;
-/// once that is kept, the machine resumed from its card's menu; and once its
-/// state is restored, Quit chosen from the icon-bar menu.
+/// once that is kept and the window gone, the machine resumed from its card's
+/// menu; and once its state is restored, Quit chosen from the icon-bar menu.
 fn openmicro_pointer_script() -> Result<Vec<tairix_qemu::PointerStep>, String> {
     use tairix_input::PointerButton;
     use tairix_qemu::MouseButton;
@@ -17024,7 +17030,10 @@ fn openmicro_pointer_script() -> Result<Vec<tairix_qemu::PointerStep>, String> {
     pen.click(OPENMICRO_LIBRARY_MARKER, 1, MouseButton::Secondary, card);
     pen.click(MENU_SHOWN_MARKER, 1, MouseButton::Primary, start_row);
     pen.click(OPENMICRO_RUNNING_MARKER, 1, MouseButton::Primary, close);
-    pen.click(OPENMICRO_SUSPENDED_MARKER, 1, MouseButton::Secondary, card);
+    // The machine's window covered the card, and takes the press until the
+    // session has served its close.
+    pen.aim(OPENMICRO_SUSPENDED_MARKER, 1, card);
+    pen.click(WINDOW_CLOSED_MARKER, 1, MouseButton::Secondary, card);
     pen.click(MENU_SHOWN_MARKER, 2, MouseButton::Primary, resume_row);
     pen.click(OPENMICRO_RESUMED_MARKER, 1, MouseButton::Secondary, slot);
     pen.click(MENU_SHOWN_MARKER, 3, MouseButton::Primary, quit_row);
@@ -21107,12 +21116,23 @@ mod tests {
                 (secondary, super::OPENMICRO_LIBRARY_MARKER, 1),
                 (primary, super::MENU_SHOWN_MARKER, 1),
                 (primary, super::OPENMICRO_RUNNING_MARKER, 1),
-                (secondary, super::OPENMICRO_SUSPENDED_MARKER, 1),
+                (secondary, super::WINDOW_CLOSED_MARKER, 1),
                 (primary, super::MENU_SHOWN_MARKER, 2),
                 (secondary, super::OPENMICRO_RESUMED_MARKER, 1),
                 (primary, super::MENU_SHOWN_MARKER, 3),
             ],
             "start from the card, close, resume from the card, then quit from the icon bar"
+        );
+        let first_gated_on = |marker: &str| {
+            steps
+                .iter()
+                .position(|step| step.ready_marker == marker)
+                .expect("a step waits on it")
+        };
+        assert!(
+            first_gated_on(super::OPENMICRO_SUSPENDED_MARKER)
+                < first_gated_on(super::WINDOW_CLOSED_MARKER),
+            "the card is pressed once the machine's state is kept and its window gone"
         );
         let theme = super::booted_theme();
         let (card, start) =
@@ -21141,6 +21161,12 @@ mod tests {
             machine.title_bar.contains(close),
             "{close:?} in {:?}",
             machine.title_bar
+        );
+        assert!(
+            machine.outer.contains(card),
+            "the machine's window covers the card, so the press waits for its close: \
+             {card:?} in {:?}",
+            machine.outer
         );
     }
 

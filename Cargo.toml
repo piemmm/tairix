@@ -139,6 +139,7 @@ members = [
     "lib/noise",
     "lib/pagezero",
     "lib/parallel",
+    "lib/partids",
     "lib/partition",
     "lib/path",
     "lib/pci",

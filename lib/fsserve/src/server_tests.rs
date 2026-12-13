@@ -19,7 +19,8 @@ use super::Server;
 use crate::host::{Clock, ServedHost};
 use crate::testfs::{TestFs, ROOT};
 
-struct Fixed;
+/// A clock that reads zero and keeps no wall time.
+pub(crate) struct Fixed;
 
 /// The record the kernel hands every node these tests create.
 const RECORD: NodeSecurity = NodeSecurity::new(0o640, 1000, 100);
@@ -73,7 +74,8 @@ fn result<'a>(answered: &'a Answered, request: &Request<'_>) -> Result<Answer<'a
     answered.reply(request).result
 }
 
-fn window() -> Vec<u8> {
+/// A data window as long as the kernel's.
+pub(crate) fn window() -> Vec<u8> {
     vec![0u8; FSSERVE_WINDOW_LEN]
 }
 

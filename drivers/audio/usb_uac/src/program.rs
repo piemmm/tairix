@@ -39,13 +39,12 @@ impl UrbCall for IpcUrbCall {
 /// This process's mapping of one stream's region.
 struct Region {
     base: u64,
-    len: usize,
     bytes: &'static mut [u8],
 }
 
 impl Drop for Region {
     fn drop(&mut self) {
-        let _ = tairix_rt::shm_unmap(self.base, self.len);
+        let _ = tairix_rt::shm_unmap(self.base);
     }
 }
 
@@ -61,14 +60,15 @@ impl Live {
     /// Map the region `grant` delegated for a stream of `len` bytes.
     fn map(grant: &IsoGrant, len: usize) -> Result<Region, Errno> {
         let mut mapped_len = 0u64;
-        let mapped = tairix_rt::shm_map_from(grant.region_grant, grant.grantor, &mut mapped_len);
+        let mapped =
+            tairix_rt::shm_map_from(grant.region_grant, grant.grantor, len, &mut mapped_len);
         let base = Errno::syscall_result(mapped)?;
         let (Ok(address), Ok(mapped_len)) = (usize::try_from(base), usize::try_from(mapped_len))
         else {
             return Err(Errno::DeviceFault);
         };
         if address == 0 || mapped_len < len || address.checked_add(mapped_len).is_none() {
-            let _ = tairix_rt::shm_unmap(base, mapped_len);
+            let _ = tairix_rt::shm_unmap(base);
             return Err(Errno::BufferTooSmall);
         }
         // SAFETY: the kernel mapped `mapped_len` bytes read-write at `address`
@@ -86,11 +86,7 @@ impl Live {
                 len,
             )
         };
-        Ok(Region {
-            base,
-            len: mapped_len,
-            bytes,
-        })
+        Ok(Region { base, bytes })
     }
 }
 

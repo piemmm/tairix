@@ -851,6 +851,11 @@ fn lpi_tables_enable_the_lpis_routed_and_give_a_zeroed_aligned_pending_table() {
     );
     assert_eq!(frames.read(tables.pending), 0);
     assert_eq!(frames.live(), 2);
+    assert_eq!(
+        frames.ceilings(),
+        [PHYS_REACH; 2],
+        "each where the redistributor's field names it"
+    );
 }
 
 #[test]

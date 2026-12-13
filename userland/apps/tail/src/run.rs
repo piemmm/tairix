@@ -200,14 +200,14 @@ mod program {
             }
         }
 
-        fn block(&self, timeout_ns: u64) {
+        fn block(&self, timeout_ns: u64) -> Result<(), Errno> {
+            // With no set every watch was refused, so the follow re-checks on
+            // its bounded timeout.
             let Some(set) = self.set else {
-                return;
+                tairix_rt::park_ns(timeout_ns);
+                return Ok(());
             };
-            let mut token = 0u64;
-            // A spurious or timed return is fine — the follow loop re-reads
-            // every source and re-parks.
-            let _ = waitset_wait(set, timeout_ns, &mut token);
+            waitset_wait(set, timeout_ns).map(drop)
         }
 
         fn pid_alive(&self, pid: u64) -> bool {
@@ -246,9 +246,10 @@ mod program {
     /// is set up and routes its return value through the `exit` syscall.
     ///
     /// Exit codes: `0` when every source was served (or the short help was
-    /// written), `1` when a source failed, output could not be delivered, or
-    /// the command line was not understood (a malformed argument vector, an
-    /// unrecognised option, or an invalid count).
+    /// written), `1` when a source failed, output could not be delivered, a
+    /// follow could not wait for changes, or the command line was not
+    /// understood (a malformed argument vector, an unrecognised option, or an
+    /// invalid count).
     fn main() -> i32 {
         let Some(arguments) = tairix_help::arguments("tail") else {
             return tairix_help::MISUSE;

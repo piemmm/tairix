@@ -596,20 +596,49 @@ pub enum DmaBacking {
 
 /// One physically-contiguous block of a shared region's backing.
 ///
-/// A small region is a single chunk; a region larger than the frame
-/// allocator's single-block ceiling (`tairix_kernel_mem::MAX_ORDER`) is a
-/// *list* of chunks that
-/// [`SharedMemFacility::map_region`] maps into one contiguous virtual window,
-/// so the region size is bounded by available RAM rather than a fixed buddy
-/// order. The registry stores the list to free it at the last reference.
+/// A region is a *list* of chunks, as many as its size and the frame
+/// allocator's fragmentation make it, that [`SharedMemFacility::map_region`]
+/// maps into one contiguous virtual window, so the region size is bounded by
+/// available RAM rather than a buddy order. The registry stores the list to
+/// free it at the last reference.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct SharedChunk {
     /// Physical base of this contiguous block.
     pub phys_base: u64,
     /// Buddy order of the block (handed back to free it).
     pub order: u32,
-    /// Block size in whole pages (`1 << order`).
+    /// Pages of the block the region holds, from its base: all of them but in
+    /// a contiguous carve, whose request need not fill its block. The rest is
+    /// mapped nowhere.
     pub pages: u64,
+}
+
+impl SharedChunk {
+    /// The whole block's size in pages, all of which are zeroed before the
+    /// block is freed.
+    #[must_use]
+    pub const fn block_pages(&self) -> u64 {
+        1 << self.order
+    }
+}
+
+#[cfg(test)]
+impl SharedChunk {
+    /// `pages` as whole blocks, one per set bit, largest first, each at the
+    /// base `base` names for its order: how the frame allocator draws a
+    /// region under its single-block ceiling that fragmentation splits no
+    /// further.
+    pub(crate) fn whole_blocks(pages: u64, mut base: impl FnMut(u32) -> u64) -> Vec<Self> {
+        (0..u64::BITS)
+            .rev()
+            .filter(|order| pages & (1 << order) != 0)
+            .map(|order| Self {
+                phys_base: base(order),
+                order,
+                pages: 1 << order,
+            })
+            .collect()
+    }
 }
 
 /// The kernel-side producer that backs the cross-process shared-memory
@@ -660,17 +689,16 @@ pub trait SharedMemFacility: Sync {
     }
 
     /// Allocate a **zeroed** backing of `pages` frames the kernel owns as a
-    /// set of one or more physically-contiguous chunks (each of order
-    /// `≤ MAX_ORDER`), returning the [`SharedChunk`] list the caller must hand
-    /// back to [`Self::free_region`].
+    /// set of one or more physically-contiguous chunks, each a whole block of
+    /// order `≤ MAX_ORDER`, returning the [`SharedChunk`] list the caller must
+    /// hand back to [`Self::free_region`].
     ///
-    /// A region that fits one buddy block is a single chunk (the common small
-    /// case — e.g. a USB request buffer); a region larger than the
-    /// single-block ceiling spans several chunks, which [`Self::map_region`]
-    /// maps into one contiguous virtual window. The region size is therefore
-    /// bounded by what the machine can spare, not a fixed buddy order: a
-    /// region is admitted against the kernel's reserve and every page already
-    /// promised before a frame is drawn.
+    /// The chunks are as many as the size and the allocator's fragmentation
+    /// make them — always several for a size that is not a power of two —
+    /// and [`Self::map_region`] maps them into one contiguous virtual window.
+    /// The region size is therefore bounded by what the machine can spare,
+    /// not a fixed buddy order: a region is admitted against the kernel's
+    /// reserve and every page already promised before a frame is drawn.
     ///
     /// # Errors
     ///
@@ -682,8 +710,9 @@ pub trait SharedMemFacility: Sync {
 
     /// Allocate a **zeroed** backing of `pages` frames laid out as `backing`
     /// says, cleaned to memory so a coherent mapping and the device read the
-    /// zeros. A contiguous backing is one block, the request rounded up to a
-    /// buddy order. Admitted as [`Self::alloc_region`] is.
+    /// zeros. A contiguous backing is one block, of the least buddy order that
+    /// holds the request, whose chunk holds the request's pages alone.
+    /// Admitted as [`Self::alloc_region`] is.
     ///
     /// # Errors
     ///
@@ -699,9 +728,8 @@ pub trait SharedMemFacility: Sync {
 
     /// Map the existing region backed by `chunks` into the calling task's own
     /// live space as one contiguous window with the region's `memory`
-    /// attribute, returning its base user virtual address. A single-chunk
-    /// region maps one block; a multi-chunk region maps every block
-    /// back-to-back so the caller sees one flat buffer.
+    /// attribute, returning its base user virtual address: each chunk's
+    /// pages, back to back, so the caller sees one flat buffer.
     ///
     /// # Errors
     ///
@@ -735,20 +763,13 @@ pub trait SharedMemFacility: Sync {
         let _ = (chunks, custodian);
     }
 
-    /// Translate the `len` bytes of a region backed by `chunks` into a
-    /// kernel-reachable pointer (the kernel direct map), for a **kernel**
-    /// consumer of a shared region — the runtime volume attach path's block
-    /// client, which drives a user-space block service through the region
-    /// without a user mapping of its own.
-    ///
-    /// Only a **single-chunk** region is physically contiguous and thus
-    /// reachable as one window; a multi-chunk region (a large display frame
-    /// ring) returns `None` — no kernel consumer maps one, so the kernel hold
-    /// fails closed rather than fabricating a contiguous view of
-    /// discontiguous frames. Also returns `None` when the kernel cannot reach
-    /// the frames (the inert default); the caller fails closed.
-    fn kernel_window(&self, chunks: &[SharedChunk], len: usize) -> Option<core::ptr::NonNull<u8>> {
-        let _ = (chunks, len);
+    /// `chunk`'s pages as the kernel reaches them (its direct map), for a
+    /// **kernel** consumer of a shared region — a block client or a served
+    /// filesystem's proxy, which move data through the region with no user
+    /// mapping of their own. `None` where the kernel cannot reach them (the
+    /// inert default); the caller fails closed.
+    fn kernel_window(&self, chunk: &SharedChunk) -> Option<core::ptr::NonNull<u8>> {
+        let _ = chunk;
         None
     }
 }

@@ -92,7 +92,12 @@ pub trait Watcher {
     /// Park until a watched handle may have changed, or `timeout_ns`
     /// nanoseconds elapse (`u64::MAX` for no timeout). A spurious return is
     /// harmless — the caller re-reads every source and re-parks.
-    fn block(&self, timeout_ns: u64);
+    ///
+    /// # Errors
+    ///
+    /// The park itself failing, which ends the follow rather than leave it
+    /// to spin.
+    fn block(&self, timeout_ns: u64) -> Result<(), Errno>;
 
     /// Whether process `pid` is still observably alive. A process the caller
     /// cannot observe reads as not alive (fail closed), which ends a

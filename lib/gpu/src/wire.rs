@@ -6,9 +6,10 @@
 
 use alloc::vec::Vec;
 
-use tairix_abi::gpu::GpuError;
+use tairix_abi::gpu::{GpuError, GPU_MAX_BODY};
 use tairix_abi::Duration64;
 use tairix_collections::{Key, SlotKey};
+use tairix_inline::ArrayVec;
 use tairix_spirv::{Disagreement, SpecError};
 
 use crate::{Error, Loss, SubmitError};
@@ -20,23 +21,51 @@ pub(crate) mod ops;
 pub(crate) use commands::{put_command, put_first_draws, put_more_draws, take_commands, Arrival};
 pub(crate) use desc::{put_info, take_info};
 
+/// A frame's body, written in place: as long as any request or reply carries,
+/// and taking no memory to write.
+pub(crate) type Body = ArrayVec<u8, GPU_MAX_BODY>;
+
+/// Where a [`Writer`] puts its bytes.
+enum Out<'a> {
+    /// Grown as written: what a region carries.
+    Grown(&'a mut Vec<u8>),
+    /// A frame's body, refused past its bound.
+    Body(&'a mut Body),
+}
+
 /// Bytes a value is written into: fallible, so an encoding past what can be
 /// had is refused rather than aborting.
 pub(crate) struct Writer<'a> {
-    out: &'a mut Vec<u8>,
+    out: Out<'a>,
 }
 
 impl<'a> Writer<'a> {
     pub(crate) fn new(out: &'a mut Vec<u8>) -> Self {
-        Self { out }
+        Self {
+            out: Out::Grown(out),
+        }
+    }
+
+    /// A writer of a frame's body, which takes no memory and refuses what
+    /// runs past [`GPU_MAX_BODY`] as [`Error::TooLarge`].
+    pub(crate) fn body(out: &'a mut Body) -> Self {
+        Self {
+            out: Out::Body(out),
+        }
     }
 
     pub(crate) fn bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        self.out
-            .try_reserve(bytes.len())
-            .map_err(|_| Error::OutOfMemory)?;
-        self.out.extend_from_slice(bytes);
-        Ok(())
+        match &mut self.out {
+            Out::Grown(out) => {
+                out.try_reserve(bytes.len())
+                    .map_err(|_| Error::OutOfMemory)?;
+                out.extend_from_slice(bytes);
+                Ok(())
+            }
+            Out::Body(out) => out
+                .try_extend_from_slice(bytes)
+                .map_err(|_| Error::TooLarge),
+        }
     }
 
     /// `bytes`, after their count, which a reader bounds.

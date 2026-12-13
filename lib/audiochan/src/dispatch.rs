@@ -53,12 +53,13 @@ pub trait ChannelIo {
     /// The kernel's refusal to name it.
     fn caller(&mut self, ticket: u64) -> Result<ProcId, Errno>;
 
-    /// Map the region `grant` names, which `owner` granted.
+    /// Map the region `grant` names, which `owner` granted, if it spans no
+    /// more pages than `most` bytes do.
     ///
     /// # Errors
     ///
     /// The kernel's refusal of the mapping.
-    fn map(&mut self, grant: u64, owner: ProcId) -> Result<Self::Region, Errno>;
+    fn map(&mut self, grant: u64, owner: ProcId, most: usize) -> Result<Self::Region, Errno>;
 
     /// Give a mapping back.
     fn unmap(&mut self, region: Self::Region);
@@ -412,10 +413,11 @@ impl<A: Audio, I: ChannelIo> Dispatcher<A, I> {
         }
     }
 
-    /// Map the region `mixer` granted, check it holds the agreed ring, and
-    /// attach the server; on any refusal the mapping goes and no attach state
-    /// is kept. An attach replaces the one before it on `params.endpoint`,
-    /// accepted or not, so that attachment and its region go first.
+    /// Attach the server, then map the region `mixer` granted, no larger than
+    /// the agreed ring, and check it holds that ring; on any refusal the
+    /// mapping goes and no attach state is kept. An attach replaces the one
+    /// before it on `params.endpoint`, accepted or not, so that attachment and
+    /// its region go first.
     fn attach(&mut self, params: &AttachParams, mixer: ProcId) -> [u8; STATUS_REPLY_LEN] {
         if usize::from(params.endpoint) >= ENDPOINT_SLOTS {
             return encode_status_reply(Err(Errno::NotFound));
@@ -430,16 +432,18 @@ impl<A: Audio, I: ChannelIo> Dispatcher<A, I> {
     }
 
     fn attach_region(&mut self, params: &AttachParams, mixer: ProcId) -> [u8; STATUS_REPLY_LEN] {
-        let mut region = match self.io.map(params.region_grant, mixer) {
-            Ok(region) => region,
-            Err(err) => return encode_status_reply(Err(err)),
-        };
         let status = self.server.attach(params);
         let Some(geometry) = self.server.geometry(params.endpoint) else {
-            self.io.unmap(region);
             return status;
         };
         let expected = geometry.region_len();
+        let mut region = match self.io.map(params.region_grant, mixer, expected) {
+            Ok(region) => region,
+            Err(err) => {
+                self.server.unattach(params.endpoint);
+                return encode_status_reply(Err(err));
+            }
+        };
         let mapped = region.bytes().len();
         if mapped < expected {
             let _ = self.server.detach(params.endpoint);

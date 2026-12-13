@@ -399,8 +399,14 @@ page-table frames it draws through the Arch HAL `PageTableFrames` seam
 [`FrameTableSource`], which draws a physical frame from the
 `FrameAllocator`, maps it to a CPU view through the direct
 [`PhysMap`] (§3b), zeroes it, and hands the port a `TableFrame`
-(physical address + `'static` entry view). A frame outside the direct
-map is returned to the allocator and the request fails closed
+(physical address + `'static` entry view). Hardware that walks memory
+itself — a DMA translation unit, the GIC's redistributors and ITS — names
+less than the CPU, so its tables and blocks are placed draws
+(`PageTableFrames::alloc_table_under`, and the ceiling every
+`alloc_block` takes), each lying wholly below the ceiling it names, found by
+`FrameAllocator::alloc_order_under` as a carve below its ceiling is. A frame
+outside the direct map is returned to the allocator and the request fails
+closed
 (`AGENTS.md` §2.9), never synthesising a pointer. The seam owns the
 *recovery* as well: a walk turns a parent entry's output address back
 into a table through `PageTableFrames::table_at`, never by
@@ -742,7 +748,9 @@ a concurrent commit counts the request once.
 
 **A region several processes map can be DMA memory too.** `shm_create_dma`
 carves one contiguous, power-of-two block below a `Dma` grant's limit through
-the same `alloc_order_under_user` — or, translated, the region's pages through
+the same `alloc_order_under_user`, the region holding only the request's pages
+of it, so a consumer bounding its map by what it asked for maps the region and
+the rest of the block is mapped nowhere — or, translated, the region's pages through
 the same `alloc_chunks_user`, mapped end to end — once the creator's window is
 seen to have room for it, zeroes it and cleans it to memory, and records
 it in the shared-region registry (`kernel/core::sharedreg`) like any other

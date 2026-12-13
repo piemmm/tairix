@@ -117,9 +117,12 @@ impl ChannelBuffer for Buffer {
 }
 
 /// A mapping of the grant the controller made; the kernel finds no other.
-fn map(grantor: ProcId, grant: u64, least: usize) -> Result<Buffer, Errno> {
+fn map(grantor: ProcId, grant: u64, least: usize, most: usize) -> Result<Buffer, Errno> {
     if (grantor, grant) != (GRANT.grantor, GRANT.grant) {
         return Err(Errno::NotFound);
+    }
+    if least > most {
+        return Err(Errno::LengthOutOfRange);
     }
     Ok(Buffer(vec![0; least]))
 }
@@ -167,15 +170,34 @@ fn a_bus_that_cannot_follow_a_write_with_a_read_is_refused_and_its_channel_close
     );
 }
 
+/// A controller handing over a larger region than the buffer cannot have the
+/// driver map, and keep resident, the excess.
+#[test]
+fn a_channel_maps_no_more_than_its_buffer() {
+    let controller = Controller::new(RepeatedStart::Any);
+    let mut asked = None;
+    let client = I2cClient::open(
+        controller.clone(),
+        bus_link(),
+        |grantor, grant, least, most| {
+            asked = Some((least, most));
+            map(grantor, grant, least, most)
+        },
+    )
+    .expect("opened");
+    assert_eq!(asked, Some((I2C_BUFFER_LEN, I2C_BUFFER_LEN)));
+    client.close().expect("closed");
+}
+
 #[test]
 fn a_buffer_that_cannot_be_mapped_closes_its_channel() {
     let controller = Controller::new(RepeatedStart::Any);
-    let refused = |_, _, _| Err::<Buffer, _>(Errno::PermissionDenied);
+    let refused = |_, _, _, _| Err::<Buffer, _>(Errno::PermissionDenied);
     assert!(matches!(
         I2cClient::open(controller.clone(), target_link(), refused),
         Err(Errno::PermissionDenied)
     ));
-    let short = |_, _, least: usize| Ok(Buffer(vec![0; least - 1]));
+    let short = |_, _, least: usize, _| Ok(Buffer(vec![0; least - 1]));
     assert!(matches!(
         I2cClient::open(controller.clone(), target_link(), short),
         Err(Errno::LengthOutOfRange)

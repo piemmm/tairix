@@ -560,16 +560,23 @@ pub extern "C" fn sys_port_unbind(endpoint: u64) -> i32 {
 }
 
 /// `dma_context_create`: make a context of the calling driver's device's DMA
-/// from its `Dma` grant `dma`, of device addresses below `reach` bytes
-/// (`SyscallNumber::DMA_CONTEXT_CREATE`). Returns the context's handle, which
-/// a carve takes in the grant's place, or a `TAIRIX_E_*` code reinterpreted
-/// into the result.
+/// from its `Dma` grant `dma`, of device addresses reaching at least `reach`
+/// bytes where the unit reaches that far
+/// (`SyscallNumber::DMA_CONTEXT_CREATE`). The bytes its domain holds, which
+/// the caller is charged, are written to `charged_out`. Returns the context's
+/// handle, which a carve takes in the grant's place, or a `TAIRIX_E_*` code
+/// reinterpreted into the result.
 #[must_use]
 #[export_name = "tairix_sys_dma_context_create"]
-pub extern "C" fn sys_dma_context_create(dma: u64, reach: u64) -> u64 {
-    // SAFETY: see `sys_yield`; both arguments are scalars the kernel
-    // validates.
-    unsafe { raw_syscall(NUM_DMA_CONTEXT_CREATE, [dma, reach, 0, 0, 0, 0]) }
+pub extern "C" fn sys_dma_context_create(dma: u64, reach: u64, charged_out: *mut c_void) -> u64 {
+    // SAFETY: see `sys_dma_alloc`; the kernel validates the out pointer
+    // against the caller's address space before writing to it.
+    unsafe {
+        raw_syscall(
+            NUM_DMA_CONTEXT_CREATE,
+            [dma, reach, ptr_arg(charged_out), 0, 0, 0],
+        )
+    }
 }
 
 /// `dma_context_select`: make the context `context` names the one the
@@ -3180,12 +3187,15 @@ pub extern "C" fn sys_share_map(len_out: *mut c_void) -> u64 {
 
 /// `shm_map_from`: [`sys_shm_map`] for a region another process delegated the
 /// calling task, only if the process instance at `(grantor, grantor_len)` — an
-/// attested `tairix_proc_id_t` — delegated it (`SyscallNumber::SHM_MAP_FROM`).
+/// attested `tairix_proc_id_t` — delegated it and it spans no more pages than
+/// `most` bytes (`SyscallNumber::SHM_MAP_FROM`).
 ///
 /// What a server maps a region a client named with, bound to the client the
-/// request came from, so one client cannot have it map another's. A handle the
-/// instance did not delegate fails closed with `TAIRIX_E_NOT_FOUND`; a short
-/// buffer answers `TAIRIX_E_BUFFER_TOO_SMALL`. Gated kernel-side on
+/// request came from, so one client cannot have it map another's, nor more
+/// than the request needs. A handle the instance did not delegate fails closed
+/// with `TAIRIX_E_NOT_FOUND`; a short buffer answers
+/// `TAIRIX_E_BUFFER_TOO_SMALL`; a region past `most` answers
+/// `TAIRIX_E_LENGTH_OUT_OF_RANGE`, unmapped. Gated kernel-side on
 /// `TAIRIX_CAP_SHM`; audited.
 #[must_use]
 #[export_name = "tairix_sys_shm_map_from"]
@@ -3193,6 +3203,7 @@ pub extern "C" fn sys_shm_map_from(
     handle: u64,
     grantor: *mut c_void,
     grantor_len: usize,
+    most: usize,
     len_out: *mut c_void,
 ) -> u64 {
     // SAFETY: see `sys_ipc_send`; the kernel validates `(grantor,
@@ -3205,30 +3216,31 @@ pub extern "C" fn sys_shm_map_from(
                 handle,
                 ptr_arg(grantor),
                 grantor_len as u64,
+                most as u64,
                 ptr_arg(len_out),
-                0,
                 0,
             ],
         )
     }
 }
 
-/// `shm_unmap`: release the shared-memory mapping of `len` bytes based at
-/// `base` the calling task established with [`sys_shm_create`] or
-/// [`sys_shm_map`] (`SyscallNumber::SHM_UNMAP`). Returns a `TAIRIX_E_*` code.
+/// `shm_unmap`: release, whole, the shared-memory mapping based at `base`
+/// the calling task established with [`sys_shm_create`], [`sys_shm_map`] or
+/// [`sys_shm_map_from`] (`SyscallNumber::SHM_UNMAP`). Returns a `TAIRIX_E_*`
+/// code.
 ///
-/// The kernel validates the `(base, len)` names a shared mapping of the
-/// calling task, tears down only that mapping's page-table entries, and drops
-/// the caller's reference to the region; the region's frames are zeroed and
-/// freed when the owner and every grantee have released it. Needs no
-/// capability (the `mem_unmap` posture). A `(base, len)` that does not name a
-/// live shared mapping of the caller fails closed.
+/// The kernel validates that `base` is a shared mapping of the calling task,
+/// tears down only that mapping's page-table entries, and drops the caller's
+/// reference to the region; the region's frames are zeroed and freed when the
+/// owner and every grantee have released it. Needs no capability (the
+/// `mem_unmap` posture). A `base` that does not name a live shared mapping of
+/// the caller fails closed.
 #[must_use]
 #[export_name = "tairix_sys_shm_unmap"]
-pub extern "C" fn sys_shm_unmap(base: u64, len: usize) -> i32 {
-    // SAFETY: see `sys_yield`. The kernel validates the `(base, len)` range
-    // against the caller's address space before unmapping it.
-    unsafe { ret_i32(raw_syscall(NUM_SHM_UNMAP, [base, len as u64, 0, 0, 0, 0])) }
+pub extern "C" fn sys_shm_unmap(base: u64) -> i32 {
+    // SAFETY: see `sys_yield`. The kernel resolves `base` against the
+    // caller's own mappings before unmapping anything.
+    unsafe { ret_i32(raw_syscall(NUM_SHM_UNMAP, [base, 0, 0, 0, 0, 0])) }
 }
 
 /// `shm_grant`: grant the serving task of call endpoint `endpoint` the right
@@ -3241,7 +3253,8 @@ pub extern "C" fn sys_shm_unmap(base: u64, len: usize) -> i32 {
 /// resolves the recipient as the endpoint's live serving task at grant
 /// time — never a caller-supplied PID. The caller forwards the handle
 /// in-band; it resolves only through the recipient's own
-/// [`sys_shm_map`], so the number is useless to a bystander. Audited.
+/// [`sys_shm_map_from`] naming the caller, so the number is useless to a
+/// bystander. Audited.
 #[must_use]
 #[export_name = "tairix_sys_shm_grant"]
 pub extern "C" fn sys_shm_grant(region: u64, endpoint: u64) -> u64 {
@@ -3355,8 +3368,8 @@ pub extern "C" fn sys_shm_create_dma(
 /// caller is serving the right to map shared region `region`
 /// (`SyscallNumber::SHM_GRANT_PEER`). Returns the minted handle, or a
 /// `TAIRIX_E_*` code reinterpreted into the result; the handle resolves only
-/// for the recipient's `tairix_sys_shm_map`. Gated kernel-side on
-/// `TAIRIX_CAP_SHM`.
+/// for the recipient's `tairix_sys_shm_map_from` naming the caller. Gated
+/// kernel-side on `TAIRIX_CAP_SHM`.
 #[must_use]
 #[export_name = "tairix_sys_shm_grant_peer"]
 pub extern "C" fn sys_shm_grant_peer(region: u64, endpoint: u64, ticket: u64) -> u64 {
@@ -4760,7 +4773,7 @@ mod tests {
         (NUM_MSI_ALLOC, "msi_alloc", 2),
         (NUM_SHM_CREATE, "shm_create", 2),
         (NUM_SHM_MAP, "shm_map", 2),
-        (NUM_SHM_UNMAP, "shm_unmap", 2),
+        (NUM_SHM_UNMAP, "shm_unmap", 1),
         (NUM_SHM_GRANT, "shm_grant", 2),
         (NUM_CALL_GRANT, "call_grant", 2),
         (NUM_CALL_PEER_SEAT, "call_peer_seat", 3),
@@ -4813,7 +4826,7 @@ mod tests {
         (NUM_PORT_ADMIT, "port_admit", 2),
         (NUM_PORT_UNBIND, "port_unbind", 1),
         (NUM_CALL_DESTROY, "call_destroy", 1),
-        (NUM_DMA_CONTEXT_CREATE, "dma_context_create", 2),
+        (NUM_DMA_CONTEXT_CREATE, "dma_context_create", 3),
         (NUM_DMA_CONTEXT_SELECT, "dma_context_select", 1),
         (NUM_DMA_CONTEXT_END, "dma_context_end", 1),
         (NUM_DEVICE_RESET, "device_reset", 0),
@@ -4837,7 +4850,7 @@ mod tests {
         (NUM_CONSOLE_DAMAGE, "console_damage", 2),
         (NUM_CONSOLE_RELINQUISH, "console_relinquish", 0),
         (NUM_SHARE_MAP, "share_map", 1),
-        (NUM_SHM_MAP_FROM, "shm_map_from", 4),
+        (NUM_SHM_MAP_FROM, "shm_map_from", 5),
         (NUM_TOUCH_INJECT, "touch_inject", 3),
         (NUM_TOUCH_READ, "touch_read", 3),
         (NUM_MEM_PIN, "mem_pin", 0),
@@ -5875,14 +5888,13 @@ mod tests {
     }
 
     #[test]
-    fn shm_unmap_marshals_base_and_len() {
+    fn shm_unmap_marshals_the_base_alone() {
         let (number, args) = capture(0, || {
-            assert_eq!(sys_shm_unmap(0x9000_4000, 0x2000), 0);
+            assert_eq!(sys_shm_unmap(0x9000_4000), 0);
         });
         assert_eq!(number, NUM_SHM_UNMAP);
         assert_eq!(args[0], 0x9000_4000);
-        assert_eq!(args[1], 0x2000);
-        assert_eq!(&args[2..], &[0, 0, 0, 0]);
+        assert_eq!(&args[1..], &[0, 0, 0, 0, 0]);
     }
 
     #[test]
@@ -5962,20 +5974,24 @@ mod tests {
     }
 
     #[test]
-    fn shm_map_from_marshals_the_handle_the_grantor_and_len_out() {
+    fn shm_map_from_marshals_the_handle_the_grantor_the_bound_and_len_out() {
         let mut instance = [0x5Cu8; tairix_abi::PROC_ID_LEN];
         let mut len = 0u64;
         let ptr = instance.as_mut_ptr().cast::<c_void>();
         let len_ptr = core::ptr::addr_of_mut!(len).cast::<c_void>();
         let (number, args) = capture(0x7000, || {
-            assert_eq!(sys_shm_map_from(3, ptr, instance.len(), len_ptr), 0x7000);
+            assert_eq!(
+                sys_shm_map_from(3, ptr, instance.len(), 0x1_2000, len_ptr),
+                0x7000
+            );
         });
         assert_eq!(number, NUM_SHM_MAP_FROM);
         assert_eq!(args[0], 3);
         assert_eq!(args[1], ptr as usize as u64);
         assert_eq!(args[2], tairix_abi::PROC_ID_LEN as u64);
-        assert_eq!(args[3], len_ptr as usize as u64);
-        assert_eq!(&args[4..], &[0, 0]);
+        assert_eq!(args[3], 0x1_2000);
+        assert_eq!(args[4], len_ptr as usize as u64);
+        assert_eq!(args[5], 0);
     }
 
     #[test]

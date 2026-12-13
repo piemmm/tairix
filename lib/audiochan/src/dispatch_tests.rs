@@ -120,10 +120,14 @@ impl ChannelIo for MockIo {
         Ok(MIXER)
     }
 
-    fn map(&mut self, _grant: u64, owner: ProcId) -> Result<MockRegion, Errno> {
+    fn map(&mut self, _grant: u64, owner: ProcId, most: usize) -> Result<MockRegion, Errno> {
         assert_eq!(owner, MIXER, "only the attested caller's grant is mapped");
         if let Some(err) = self.refuse_map.take() {
             return Err(err);
+        }
+        let pages = |len: usize| len.div_ceil(tairix_abi::memory::PAGE_SIZE);
+        if pages(self.region_len) > pages(most) {
+            return Err(Errno::LengthOutOfRange);
         }
         self.live += 1;
         Ok(MockRegion {
@@ -324,6 +328,25 @@ fn a_region_short_of_the_agreed_ring_is_refused_unmapped_and_recorded() {
         dispatcher.io.short,
         vec![(ring_len() - 1, ring_len(), RING_FRAMES)]
     );
+}
+
+/// A region larger than the agreed ring is refused before it is mapped, so a
+/// mixer cannot have the driver map, and keep resident, more than its ring.
+#[test]
+fn a_region_past_the_agreed_ring_is_refused_unmapped() {
+    let mut dispatcher = dispatcher();
+    dispatcher.io.region_len = ring_len() + tairix_abi::memory::PAGE_SIZE;
+    dispatcher.io.call(&configure(SINK));
+    dispatcher.on_call();
+    let attached = dispatcher.io.call(&attach(SINK, RING_FRAMES));
+    dispatcher.on_call();
+    assert_eq!(
+        decode_status_reply(dispatcher.io.reply(attached)),
+        Err(Errno::LengthOutOfRange)
+    );
+    assert_eq!(dispatcher.io.live, 0);
+    assert!(!dispatcher.server.is_attached(SINK));
+    assert!(dispatcher.io.short.is_empty(), "refused, not mapped short");
 }
 
 #[test]

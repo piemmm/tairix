@@ -24,6 +24,8 @@ extern crate alloc;
 mod format;
 mod host;
 mod server;
+#[cfg(any(test, all(freestanding, feature = "program")))]
+mod serving;
 mod volume;
 
 pub use format::{

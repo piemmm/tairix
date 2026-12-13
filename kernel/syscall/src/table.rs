@@ -1203,7 +1203,9 @@ pub trait SyscallHandlers {
     }
 
     /// Make a context of the calling driver's device's DMA under its `Dma`
-    /// grant `dma`, of device addresses below `reach`, and return its handle
+    /// grant `dma`, of device addresses reaching at least `reach` where the
+    /// unit reaches that far, write the bytes its domain holds, which the
+    /// caller is charged, at `charged_out`, and return its handle
     /// ([`SyscallNumber::DMA_CONTEXT_CREATE`]).
     ///
     /// The dispatcher has already checked [`CapabilityId::MEM_DMA`].
@@ -1215,6 +1217,7 @@ pub trait SyscallHandlers {
         _caller: &CallerContext<'_>,
         _dma: u64,
         _reach: u64,
+        _charged_out: u64,
     ) -> SyscallResult {
         Err(Errno::NotImplemented)
     }
@@ -2419,14 +2422,17 @@ pub trait SyscallHandlers {
     /// [`Self::shm_map`] for a region another process delegated the calling
     /// task, **only if** the process instance whose attested `ProcId` is at
     /// `grantor` (`grantor_len` bytes, at least
-    /// [`PROC_ID_LEN`](tairix_abi::PROC_ID_LEN)) delegated it.
+    /// [`PROC_ID_LEN`](tairix_abi::PROC_ID_LEN)) delegated it, and it spans no
+    /// more pages than `most` bytes do.
     ///
     /// What a server maps a region a client named with: every client's grant
     /// lands in the one table the server's handles index, so binding the map
     /// to the client the request came from is what keeps one client from
-    /// naming another's region. A handle the named instance did not delegate
-    /// fails closed with [`Errno::NotFound`], exactly like one that does not
-    /// exist; a short buffer answers [`Errno::BufferTooSmall`].
+    /// naming another's region, and the bound is what keeps it from having the
+    /// server map more than the request needs. A handle the named instance did
+    /// not delegate fails closed with [`Errno::NotFound`], exactly like one
+    /// that does not exist; a short buffer answers [`Errno::BufferTooSmall`];
+    /// a region past `most` answers [`Errno::LengthOutOfRange`], unmapped.
     ///
     /// The default implementation fails closed with
     /// [`Errno::NotImplemented`]; the real handler is installed in
@@ -2437,6 +2443,7 @@ pub trait SyscallHandlers {
         _handle: u64,
         _grantor: u64,
         _grantor_len: usize,
+        _most: usize,
         _len_out: u64,
     ) -> SyscallResult {
         Err(Errno::NotImplemented)
@@ -2447,16 +2454,16 @@ pub trait SyscallHandlers {
     ///
     /// The call needs no capability (it releases only the caller's own
     /// mapping, the [`SyscallNumber::MEM_UNMAP`] posture). The implementation
-    /// validates `(base, len)` names a live shared mapping of the caller,
-    /// tears down only that mapping's page-table entries, and drops the
-    /// caller's reference to the region; the region's frames are zeroed and
-    /// freed at its last reference. A `(base, len)` that does not name a live
-    /// shared mapping fails closed with [`Errno::NotFound`].
+    /// validates that `base` names a live shared mapping of the caller, tears
+    /// down only that mapping's page-table entries, and drops the caller's
+    /// reference to the region; the region's frames are zeroed and freed at
+    /// its last reference. A `base` that does not name a live shared mapping
+    /// fails closed with [`Errno::NotFound`].
     ///
     /// The default implementation fails closed with
     /// [`Errno::NotImplemented`]; the real handler is installed in
     /// `kernel/core`.
-    fn shm_unmap(&self, _caller: &CallerContext<'_>, _base: u64, _len: usize) -> SyscallResult {
+    fn shm_unmap(&self, _caller: &CallerContext<'_>, _base: u64) -> SyscallResult {
         Err(Errno::NotImplemented)
     }
 
@@ -4461,7 +4468,7 @@ impl<'a, H: SyscallHandlers + ?Sized, S: Sink + ?Sized> Dispatcher<'a, H, S> {
             SyscallNumber::MMIO_UNMAP => self.handlers.mmio_unmap(caller, args.0[0]),
             SyscallNumber::DMA_CONTEXT_CREATE => self
                 .handlers
-                .dma_context_create(caller, args.0[0], args.0[1]),
+                .dma_context_create(caller, args.0[0], args.0[1], args.0[2]),
             SyscallNumber::DMA_CONTEXT_SELECT => {
                 self.handlers.dma_context_select(caller, args.0[0])
             }
@@ -4747,16 +4754,22 @@ impl<'a, H: SyscallHandlers + ?Sized, S: Sink + ?Sized> Dispatcher<'a, H, S> {
                 // args[0] is the grant handle; args[1] is the non-null
                 // attested-`ProcId` `UserPtr` (dispatcher-checked) naming the
                 // grantor it must come from, and args[2] its length; args[3]
-                // is the non-null `len_out` `UserPtr`.
+                // is the most bytes the caller will map; args[4] is the
+                // non-null `len_out` `UserPtr`.
                 let grantor_len = decode_len(args.0[2])?;
-                self.handlers
-                    .shm_map_from(caller, args.0[0], args.0[1], grantor_len, args.0[3])
+                let most = decode_len(args.0[3])?;
+                self.handlers.shm_map_from(
+                    caller,
+                    args.0[0],
+                    args.0[1],
+                    grantor_len,
+                    most,
+                    args.0[4],
+                )
             }
             SyscallNumber::SHM_UNMAP => {
-                // args[0] is the base virtual address the map returned; args[1]
-                // is its length in bytes.
-                let len = decode_len(args.0[1])?;
-                self.handlers.shm_unmap(caller, args.0[0], len)
+                // args[0] is the base virtual address the map returned.
+                self.handlers.shm_unmap(caller, args.0[0])
             }
             SyscallNumber::SHM_GRANT => {
                 // args[0] is the shared-region id the caller owns; args[1] is
@@ -6886,13 +6899,14 @@ mod tests {
             handle: u64,
             _grantor: u64,
             _grantor_len: usize,
+            _most: usize,
             _len_out: u64,
         ) -> SyscallResult {
             self.record("shm_map_from");
             Ok(handle)
         }
 
-        fn shm_unmap(&self, _c: &CallerContext<'_>, _base: u64, _len: usize) -> SyscallResult {
+        fn shm_unmap(&self, _c: &CallerContext<'_>, _base: u64) -> SyscallResult {
             self.record("shm_unmap");
             Ok(0)
         }
@@ -7346,6 +7360,7 @@ mod tests {
             _c: &CallerContext<'_>,
             _dma: u64,
             _reach: u64,
+            _charged_out: u64,
         ) -> SyscallResult {
             self.record("dma_context_create");
             Ok(0)

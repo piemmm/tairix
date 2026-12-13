@@ -279,7 +279,7 @@ mod program {
         }
 
         fn map_slot(&mut self, handle: u64, len: usize) -> Result<Slot, Errno> {
-            MappedGrant::map(self.session, handle, len).map(Slot)
+            MappedGrant::map(self.session, handle, len, len).map(Slot)
         }
 
         fn open_sound(

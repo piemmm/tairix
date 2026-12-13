@@ -39,11 +39,13 @@ impl FrameBacking {
     }
 
     /// `pages` frames of usable RAM based at `base`, addressed by a
-    /// direct map over exactly those bytes.
+    /// direct map over exactly those bytes, the allocator zoned at the
+    /// devices' `reaches`.
     pub(crate) fn build(
         &'static self,
         base: u64,
         pages: usize,
+        reaches: &[core::ops::Range<u64>],
     ) -> (&'static FrameAllocator, &'static SimPhysMap) {
         let mut map = BootMemoryMap::new();
         map.push(MemoryRegion {
@@ -53,7 +55,9 @@ impl FrameBacking {
         });
         let frames = self
             .frames
-            .call_once_infallible(|| FrameAllocator::new(&map).expect("allocator over the window"))
+            .call_once_infallible(|| {
+                FrameAllocator::with_dma_reaches(&map, reaches).expect("allocator over the window")
+            })
             .expect("a fresh cell");
         let sim = self
             .sim
@@ -65,9 +69,12 @@ impl FrameBacking {
 
 /// Build a [`FrameBacking`] in a cell of this expansion's own.
 macro_rules! frame_backing {
-    ($base:expr, $pages:expr) => {{
+    ($base:expr, $pages:expr) => {
+        crate::test_fixture::frame_backing!($base, $pages, &[])
+    };
+    ($base:expr, $pages:expr, $reaches:expr) => {{
         static CELL: crate::test_fixture::FrameBacking = crate::test_fixture::FrameBacking::new();
-        CELL.build($base, $pages)
+        CELL.build($base, $pages, $reaches)
     }};
 }
 

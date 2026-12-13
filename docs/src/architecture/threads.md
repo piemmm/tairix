@@ -316,10 +316,12 @@ them spins.
   wait-set. One per program rather than one per desk — the loop's wake arm
   offers every consumer the chance to adopt whatever arrived, and a consumer
   with nothing waiting costs a branch — so the loop learns work landed through
-  the very wait it already parks in, with no new ABI and no polling. A refused
-  nudge is dropped rather than retried (a worker that spun on it would be the
-  busy-wait the charter forbids); the answer stays on its desk and the next wake
-  for any reason delivers it. Dropping the wake closes its pipe, which takes the
+  the very wait it already parks in, with no new ABI and no polling. Nudges
+  between two drains coalesce into one byte through a `tairix_sync::Doorbell`,
+  so however many answers land while the loop is busy the pipe never fills and
+  neither a worker nor the loop itself blocks on it; a wake therefore means
+  "look", and the loop takes everything waiting after each drain. Dropping the
+  wake closes its pipe, which takes the
   read end out of every wait-set watching it, so a program that makes workers as
   it runs holds nothing for one it let go. A pipe the kernel refuses leaves the
   wake unarmed,

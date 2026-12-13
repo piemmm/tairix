@@ -21,16 +21,20 @@ use crate::{Clock, IO_PAGE_SHIFT};
 pub struct FrameRings<'f> {
     frames: &'f dyn PageTableFrames,
     clock: &'f dyn Clock,
+    /// The exclusive physical address the unit's own DMA names up to, which
+    /// every ring lies below.
+    ceiling: u64,
     pool: PoolId,
 }
 
 impl<'f> FrameRings<'f> {
-    /// Rings drawn from `frames`, waits measured on `clock`.
+    /// Rings drawn from `frames` below `ceiling`, waits measured on `clock`.
     #[must_use]
-    pub fn new(frames: &'f dyn PageTableFrames, clock: &'f dyn Clock) -> Self {
+    pub fn new(frames: &'f dyn PageTableFrames, clock: &'f dyn Clock, ceiling: u64) -> Self {
         Self {
             frames,
             clock,
+            ceiling,
             pool: PoolId::fresh(),
         }
     }
@@ -48,7 +52,7 @@ impl DmaHost for FrameRings<'_> {
             .trailing_zeros();
         let phys = self
             .frames
-            .alloc_block(order)
+            .alloc_block(order, self.ceiling)
             .ok_or(DriverError::OutOfMemory)?;
         let Some(words) = self.frames.block_at(phys, order).and_then(NonNull::new) else {
             // Never handed to the unit, so it goes straight back.
@@ -94,7 +98,7 @@ mod tests {
     #[test]
     fn a_ring_is_zeroed_contiguous_and_at_its_physical_address() {
         let frames = HostFrames::new(0x8000_0000);
-        let rings = FrameRings::new(&frames, &Stopped);
+        let rings = FrameRings::new(&frames, &Stopped, u64::MAX);
         let mut slab = rings.alloc_dma_zeroed(5000).unwrap();
         assert_eq!(slab.as_bytes().len(), 5000);
         assert!(slab.as_bytes().iter().all(|&byte| byte == 0));
@@ -115,7 +119,7 @@ mod tests {
     fn a_ring_whose_memory_cannot_be_seen_gives_it_back() {
         let frames = HostFrames::new(0x8000_0000);
         let unreachable = Unreachable::new(&frames);
-        let rings = FrameRings::new(&unreachable, &Stopped);
+        let rings = FrameRings::new(&unreachable, &Stopped, u64::MAX);
         assert!(matches!(
             rings.alloc_dma_zeroed(4096),
             Err(DriverError::DeviceFault)
@@ -124,9 +128,22 @@ mod tests {
     }
 
     #[test]
+    fn a_ring_lies_below_its_ceiling_or_is_not_had() {
+        let frames = HostFrames::new(0x8000_0000);
+        let rings = FrameRings::new(&frames, &Stopped, 0x8000_2000);
+        let slab = rings.alloc_dma_zeroed(8192).unwrap();
+        assert_eq!(slab.device_addr(), 0x8000_0000);
+        assert!(matches!(
+            rings.alloc_dma_zeroed(4096),
+            Err(DriverError::OutOfMemory)
+        ));
+        assert_eq!(frames.live_blocks(), 1, "nothing was taken past it");
+    }
+
+    #[test]
     fn an_empty_or_unobtainable_ring_is_refused() {
         let frames = HostFrames::new(0x8000_0000);
-        let rings = FrameRings::new(&frames, &Stopped);
+        let rings = FrameRings::new(&frames, &Stopped, u64::MAX);
         assert!(matches!(
             rings.alloc_dma_zeroed(0),
             Err(DriverError::BufferTooSmall)

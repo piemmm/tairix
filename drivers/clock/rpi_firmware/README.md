@@ -12,9 +12,10 @@ roles over its clocks, which touch different clocks and share nothing:
   `cpufreq_bind` and, on a thread of its own, parks in `cpufreq_wait` applying
   the kernel governor's targets. Without it the firmware leaves the cores at
   `arm_freq_min` — 600 MHz on a Pi 4B whose parts are rated at 1.5 GHz.
-- **The display's clocks** (`plans/SOUND.md` SND19g). The core clock the
-  display engine runs from and the HDMI blocks' state-machine and pixel-path
-  clocks are served over `clock-v1` to the nodes that link to them, each a
+- **The display's and the GPU's clocks** (`plans/SOUND.md` SND19g,
+  `plans/GPU.md` GP9.5). The core clock the display engine runs from, the
+  HDMI blocks' state-machine and pixel-path clocks, and the V3D GPU's are
+  served over `clock-v1` to the nodes that link to them, each a
   floored clock: it runs at the rate the firmware makes for the highest floor
   its holders state, never below the least the firmware accepts, and returns
   to the rate it ran at before once its last holder leaves.

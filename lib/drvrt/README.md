@@ -15,8 +15,8 @@ When the device manager autoloads a driver for a hardware-tree node
 grants and:
 
 - implements `MmioMapper` — it resolves a bus driver's requested
-  `(phys_base, len)` register window to the grant that covers it, maps that
-  grant's window once with the `mmio_map` syscall, and hands back a
+  `(phys_base, len)` register window to the grant that covers it, maps just
+  that part of the grant's window with the `mmio_map` syscall, and hands back a
   `RegisterWindow` at the right offset (translating an outbound PCIe-bus BAR
   address to the mapped CPU window, `AGENTS.md` §18.1);
 - implements `VirtioHost` — it carves the device-shared DMA region with the
@@ -61,10 +61,10 @@ grants and:
   an error — never a fabricated pointer or a panic.
 - **Platform-neutral** (§2.20): the non-coherent cache-maintenance shim is
   supplied by the (architecture-aware) driver process, never synthesised here.
-- **One mapping per register window**: a sub-region is mapped at most once,
-  later requests for it reusing the cached base (§2.16). A memory region's
-  parts are mapped afresh and handed back (`MemoryMapper`), since each is its
-  caller's to unmap.
+- **Every window its own mapping**: each request maps afresh, so no two
+  windows reach one mapping and none is shorter than asked; a driver maps each
+  register window once, at bring-up. A memory region's parts are handed back
+  by their callers (`MemoryMapper`).
 - **Testable** (§7): the syscalls live behind `GrantSyscalls` and a carve's
   free behind `DmaRelease`, so the resolution and translation logic is
   unit-tested on the host without a kernel.

@@ -348,7 +348,7 @@ fn a_released_context_s_budget_stays_charged_to_the_heap_while_its_memory_is_hel
     assert_eq!(
         pinned - heap(),
         64 + crate::software::memory::Memory::overhead(64)
-            + crate::model::shared_bytes::<crate::memory::Budget>(),
+            + crate::model::context_budget_bytes(device.info().heaps.len()),
         "the memory, and the budget it is charged to"
     );
 }
@@ -592,7 +592,7 @@ fn memory_past_a_context_s_limit_or_its_heap_is_refused() {
     drop(again);
     drop(small);
 
-    let heap = crate::software::heap_bytes(RAM);
+    let heap = crate::software::shared_memory_heap_bytes(RAM);
     let first = context(&device);
     let second = context(&device);
     // All of the heap but 64 bytes, past what the device and both contexts
@@ -652,7 +652,7 @@ pub(crate) fn fill_heap(device: &Device) -> (Context, Allocation) {
     let taken = as_software(&hog.host).model.lock().work_heap_taken();
     let most = memory(
         &hog,
-        (crate::software::heap_bytes(RAM) - taken - extra - 8) / 4 * 4,
+        (crate::software::shared_memory_heap_bytes(RAM) - taken - extra - 8) / 4 * 4,
     );
     (hog, most)
 }

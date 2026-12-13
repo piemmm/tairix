@@ -63,8 +63,8 @@ pub const TARGETS: &[Target] = &[
         dir: "lib/sync",
         harness: "loom",
         build: Build::SwappedAtomics,
-        description: "the spin/MCS/RW locks, the seqlock, the set-once cell, and \
-                      the bit claims",
+        description: "the spin/MCS/RW locks, the seqlock, the set-once cell, the \
+                      bit claims, and the doorbell",
     },
     Target {
         package: "tairix-abi",

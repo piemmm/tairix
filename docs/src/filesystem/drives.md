@@ -596,8 +596,10 @@ permissions, never a policy bypass, and an unpublished identity fails closed
 `NotFound`. **Runtime attach and unpublish are landed** (`plans/DEVICES.md`
 D3b): the `CAP_FS_MOUNT`-gated, audited `volume_attach` / `volume_detach`
 syscalls attach a hot-pluggable block source (the kernel blkio client over a
-served block-service endpoint + shared window), and the volume's format is
-served by its user-space driver ([Volumes served from user space](./served.md)),
+served block-service endpoint + shared window, which the kernel holds for one
+device at a time: a window it already holds is refused `Busy`), and the
+volume's format is served by its user-space driver
+([Volumes served from user space](./served.md)),
 whose root is mounted at `/Storage/<name>` with the removable-media flags and
 published/withdrawn as an `id::` root through the same forest — a detach
 flushes first and fails closed rather than discarding uncommitted data. A

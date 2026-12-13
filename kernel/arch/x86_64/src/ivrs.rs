@@ -11,7 +11,7 @@
 
 use crate::acpi::unit_dma;
 use tairix_abi::{
-    HwDeviceClass, HwMatchKey, HwNode, HwResource, IommuReservedWindow, ReservedAccess,
+    HwDeviceClass, HwMatchKey, HwNode, HwProperty, HwResource, IommuReservedWindow, ReservedAccess,
     HW_NODE_ROOT_ID,
 };
 use tairix_arch_api::{DiscoveryError, HwNodeSink};
@@ -25,6 +25,10 @@ pub const IVRS_SIGNATURE: [u8; 4] = *b"IVRS";
 /// Offset of the first block: the SDT header, `IVinfo` and eight reserved
 /// bytes.
 const BLOCKS_OFFSET: usize = 48;
+
+/// `IVinfo`'s physical address size: bits 14:8 of its word at offset 36.
+const PA_SIZE_BYTE: usize = 37;
+const PA_SIZE_MASK: u8 = 0x7F;
 
 const BLOCK_HEADER_LEN: usize = 4;
 const PAGE: u64 = 0x1000;
@@ -71,6 +75,7 @@ pub const UNIT_REGISTER_LEN: u64 = 0x4000;
 /// A validated IVRS.
 #[derive(Copy, Clone, Debug)]
 pub struct Ivrs<'a> {
+    physical_address_bits: Option<u8>,
     blocks: &'a [u8],
 }
 
@@ -91,11 +96,20 @@ impl<'a> Ivrs<'a> {
         if len < BLOCKS_OFFSET {
             return Err(AcpiError::BadLength);
         }
+        let pa_size = bytes[PA_SIZE_BYTE] & PA_SIZE_MASK;
         let ivrs = Self {
+            physical_address_bits: (pa_size != 0).then_some(pa_size),
             blocks: &bytes[BLOCKS_OFFSET..len],
         };
         ivrs.validate()?;
         Ok(ivrs)
+    }
+
+    /// The physical address size, in bits, `IVinfo` states for every unit;
+    /// [`None`] where it states none.
+    #[must_use]
+    pub const fn physical_address_bits(&self) -> Option<u8> {
+        self.physical_address_bits
     }
 
     /// Every translation unit, in table order: for a unit firmware describes
@@ -596,7 +610,8 @@ pub trait Walk: Fabric {
 
 /// Emit one [`HwDeviceClass::Iommu`] node per unit, numbered from `first_id`
 /// in table order and keyed `compatible`, carrying its register window, its
-/// own function as its address, and each memory definition's window for
+/// own function as its address, the physical address size `IVinfo` states
+/// where it states one, and each memory definition's window for
 /// every function the unit translates that the definition names: kept for
 /// the function's own id, the id firmware says it arrives as, and every
 /// alias the walk finds, never for a function below an external-facing port.
@@ -624,6 +639,13 @@ pub fn emit_unit_nodes<'w>(
                 node.push_resource(HwResource::mmio(unit.register_base(), UNIT_REGISTER_LEN))
             })
             .and_then(|()| node.push_resource(unit_dma()))
+            .and_then(|()| match ivrs.physical_address_bits() {
+                Some(bits) => node.push_resource(HwResource::property(
+                    HwProperty::PhysicalAddressBits,
+                    u64::from(bits),
+                )),
+                None => Ok(()),
+            })
             .map_err(|_| DiscoveryError::MalformedSource)?;
         match walk(unit.segment()) {
             Some(walk) => keep_windows(ivrs, (index, &unit), walk, &mut node, &mut placed),

@@ -26,23 +26,58 @@ scratch at two threads, and each straight run scheduled for the two ALUs.
 `admit` checks a program whole before the driver runs it — every word one the
 V3D defines and the compiler emits, every branch within it, every TMU access
 issued by every lane, and every register read written first on every path —
-so admission, not the compiler, is the trust boundary. `service` is the compile sandbox: the compiler runs in
-a worker, and its answer is believed only once admitted. `model` (feature
-`test-support`) runs programs in the driver's tests, held there to the
-software device.
+so admission, not the compiler, is the trust boundary. `service` is the
+compile sandbox: the compiler runs in a worker, and its answer is believed only
+once admitted. `model` (feature `test-support`) runs programs in the driver's
+tests, held there to the software device.
+
+The driver binds the V3D's node and serves the GPU through `lib/gpu`: each
+context a DMA context of its own, the kernel's, its memory carved into it;
+buffer copies, fills and updates run as frames through the tile buffer by an
+engine thread that alone drives the GPU, woken by its interrupt, its caches
+kept between jobs and contexts, a hung or faulting GPU reset, and its clock
+held at its most only while it works. `gpu_model` (feature `test-support`)
+stands in for the GPU and the kernel in the driver's tests, and
+`tests/fuzz_transfer.rs` holds random transfers on it to the software
+device's, byte for byte.
 
 ## Supported hardware
 
-The V3D 4.2 of the BCM2711. The Pi 5's V3D 7.1 encodes its instructions and
-its register file differently and is not supported.
+The V3D 4.2 of the BCM2711, one core, enabled by the image's `tairix-gpu`
+overlay. The Pi 5's V3D 7.1 encodes its instructions and its register file
+differently and is not supported: the driver refuses any GPU not a V3D 4.2 of
+one core.
 
 ## Limitations
 
-The crate compiles and admits compute programs but binds no device and ships
-no bundle: the driver that does is `plans/GPU.md` GP9.5. Images, drawing,
-16-bit arithmetic and subgroup operations are refused by name until GP9.7–
-GP9.10 bring them.
+The GPU serves transfers alone — copies, fills and updates of memory — and
+states no image, binding, pipeline or shader capability: running compiled
+programs on it is `plans/GPU.md` GP9.6. Images, drawing, 16-bit arithmetic and
+subgroup operations are refused by name until GP9.7–GP9.10 bring them. QEMU
+has no V3D, so the driver runs only on the Pi; its tests run it against the
+model.
 
 ## Required capabilities
 
-None: it binds no device.
+- `CAP_MMIO_MAP` — the hub's and the core's register windows.
+- `CAP_MEM_DMA` — its DMA contexts, the memory carved into them, the switch
+  between them and the GPU's reset.
+- `CAP_SHM` — the carves, each a region mapped into the driver.
+- `CAP_IRQ_BIND` — the GPU's interrupt, which answers each binning and
+  rendering job.
+- `CAP_IPC_ENDPOINT` — the calls to its clock.
+- `CAP_IPC_BIND_PRIVILEGED` — the GPU channel's endpoint.
+- `CAP_HW_EMIT` — publishing the GPU's channel as a child of its node.
+- `CAP_LOG_EMIT` — the decisions it records.
+
+It runs in user space and never requests `CAP_DRV_KERNEL`.
+
+## Events
+
+| Event | Id |
+|---|---|
+| The GPU was reset, and why | 24950 |
+| A reset failed: the GPU is touched no more until one answers | 24951 |
+| A context's end waits for the next reset | 24952 |
+| The GPU is served | 24953 |
+| The GPU's clock would not say its rate or change | 24954 |

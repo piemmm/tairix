@@ -533,7 +533,7 @@ impl ServedFs {
     fn ask<T>(
         &mut self,
         request: &Request<'_>,
-        take: impl FnOnce(&Self, Answer<'_>) -> Result<T, DriverError>,
+        take: impl FnOnce(&mut Self, Answer<'_>) -> Result<T, DriverError>,
     ) -> Result<T, DriverError> {
         if request.span().is_some() && self.quarantined {
             self.release()?;
@@ -548,7 +548,7 @@ impl ServedFs {
         &mut self,
         request: &Request<'_>,
         bytes: &[u8],
-        take: impl FnOnce(&Self, Answer<'_>) -> Result<T, DriverError>,
+        take: impl FnOnce(&mut Self, Answer<'_>) -> Result<T, DriverError>,
     ) -> Result<T, DriverError> {
         let Ok(reply) = decode_reply(bytes, request) else {
             self.misbehaved(AuditEvent::ServedReplyMalformed, request.op());
@@ -819,36 +819,27 @@ impl ServedFs {
         );
     }
 
-    /// Copy `data` into this lane's span.
-    fn stage(&self, data: &[u8]) {
-        debug_assert!(data.len() <= self.span.size());
-        // SAFETY: `lanes` held the window to what its lanes divide, so the
-        // span lies inside it, and every caller bounds `data` by the span.
-        // The copy goes through raw pointers, so no reference is formed over
-        // memory the driver shares; the source is a live kernel slice.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                data.as_ptr(),
-                self.window.as_ptr().add(self.span.offset()),
-                data.len(),
-            );
+    /// Copy `data` into this lane's span, refusing what outruns it.
+    fn stage(&mut self, data: &[u8]) -> Result<(), DriverError> {
+        if data.len() > self.span.size() {
+            return Err(DriverError::OutOfRange);
         }
+        // SAFETY: the lanes divide the window end to end, one set of them at
+        // a time, and this one is held mutably, so no other kernel copy
+        // reaches its span.
+        unsafe { self.window.copy_in(self.span.offset(), data) }
+            .map_err(|_| DriverError::OutOfRange)
     }
 
-    /// Copy the first `out.len()` bytes of this lane's span out.
-    fn unstage(&self, out: &mut [u8]) {
-        debug_assert!(out.len() <= self.span.size());
-        // SAFETY: as `stage`, inside the span, raw-pointer copy only, into a
-        // live kernel slice. The bytes are file data the driver vouches for;
-        // a torn write by a hostile driver yields wrong data, never
-        // unsafety.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                self.window.as_ptr().add(self.span.offset()),
-                out.as_mut_ptr(),
-                out.len(),
-            );
+    /// Copy the first `out.len()` bytes of this lane's span out, refusing
+    /// more than it holds.
+    fn unstage(&mut self, out: &mut [u8]) -> Result<(), DriverError> {
+        if out.len() > self.span.size() {
+            return Err(DriverError::OutOfRange);
         }
+        // SAFETY: as `stage`. The bytes are file data the driver vouches for.
+        unsafe { self.window.copy_out(self.span.offset(), out) }
+            .map_err(|_| DriverError::OutOfRange)
     }
 }
 
@@ -951,7 +942,7 @@ impl FilesystemRead for ServedFs {
             let out = &mut buf[done..done + want];
             let got = self.ask(&Request::ReadAt { file, offset, span }, |fs, answer| {
                 let got = count_of(answer)?;
-                fs.unstage(&mut out[..got]);
+                fs.unstage(&mut out[..got])?;
                 Ok(got)
             })?;
             done += got;
@@ -1133,7 +1124,7 @@ impl FilesystemWrite for ServedFs {
             if self.quarantined {
                 self.release()?;
             }
-            self.stage(chunk);
+            self.stage(chunk)?;
             let request = Request::WriteAt { file, offset, span };
             let stored = self.ask(&request, |_, answer| count_of(answer))?;
             written += stored;

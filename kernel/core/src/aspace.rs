@@ -3853,6 +3853,15 @@ impl AddressSpaceRegistry {
             .is_some_and(|span| span.reserve_base < extent.end && extent.start < span.top)
     }
 
+    /// Spend every handle `task`'s grant table has left, so its next fresh
+    /// grant is refused.
+    #[cfg(test)]
+    pub(crate) fn spend_grant_handles(&mut self, task: ProcessId) {
+        if let Some(grants) = self.grants.get_mut(&task) {
+            grants.next_handle = u64::MAX;
+        }
+    }
+
     /// Whether every page of `[base, base + page_count · PAGE_SIZE)` is one
     /// `task` holds anonymously: the containment
     /// [`Self::begin_anon_release`] demands.
@@ -9266,9 +9275,7 @@ mod tests {
         let t = ProcessId(28);
         let mut reg = AddressSpaceRegistry::over_test_memory();
         reg.mint_grant(t, window()).unwrap();
-        if let Some(grants) = reg.grants.get_mut(&t) {
-            grants.next_handle = u64::MAX;
-        }
+        reg.spend_grant_handles(t);
         assert_eq!(
             reg.mint_grant(t, HwResource::shared(0x60)),
             Err(Errno::OutOfRange)

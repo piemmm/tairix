@@ -109,6 +109,7 @@ mod tests;
 
 use tairix_net::txoffload::{transport_protocol, TcpSegmenter};
 use tairix_net::udp::PROTOCOL_UDP;
+use tairix_partids::bcm2711::GENET_COMPATIBLE;
 
 use mdio::{Link, PHY_ADDRESS};
 
@@ -123,10 +124,6 @@ const REGISTER_HANDLE_MARKER: u64 = 0x474E_5400_0000_0001;
 /// An exact `compatible`-string match: it ranks at the exact-match tier
 /// (higher matched priority binds; an unbroken tie is a packaging defect).
 const BIND_PRIORITY: u16 = 10;
-
-/// Device-tree `compatible` string of the BCM2711's GENET v5 MAC — the
-/// identity a discovered node must advertise for this driver to bind it.
-pub const GENET_COMPATIBLE: &[u8] = b"brcm,bcm2711-genet-v5";
 
 /// CPU-physical base of the BCM2711's GENET register aperture.
 ///

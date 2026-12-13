@@ -873,6 +873,12 @@ pub const TARGETS: &[Target] = &[
             "V3D QPU instruction decoding and encoding: every word one instruction or refused, every decoded word and mutated model held to the round trip (hostile compile-sandbox output)",
     },
     Target {
+        package: "tairix-drv-display-v3d",
+        test: "fuzz_transfer",
+        description:
+            "V3D transfers on the GPU model beside the software device: copies, fills and updates sized about where frames are cut, fitting their buffers or drawn within, at and past their ends, from contexts in turn, some dropped with their work queued, on a GPU now and then asking for its overflow pool, refusing a switch, sticking a cache, refusing its clock or faulting a binning: every submission recorded and answered alike, every byte alike, a fault losing its own context alone, no rule the model holds broken, and every domain and carve given back (hostile client transfers)",
+    },
+    Target {
         package: "tairix-usb",
         test: "fuzz_descriptors",
         description:

@@ -169,6 +169,7 @@ desktop uses the layers and the plane is [the window manager's](../desktop/wm.md
 | gpu_virtio   | `tairix-drv-display-gpu-virtio`      | a virtio GPU on virtio-mmio or virtio-PCI: frames are resource backings, the pointer its cursor, the console hosted on it; where the device offers Venus, its contexts, host blobs in the host-visible region and command streams, and the GPU served on its node's channel | host-side tests against a model device and a model renderer, fuzz harnesses over its reading of the device's answers and the renderer's Venus replies, aarch64, riscv64 and x86_64 QEMU verticals, and the x86_64 Venus verticals — with no unit, behind VT-d, and beside a unit its PCI host bypasses |
 | bcm2711_hvs  | `tairix-drv-display-bcm2711-hvs`     | the Pi 4's HVS and HDMI pixel valves, driven natively, its encoders over `encoder-v1` | host-side tests against a register-level model |
 | bcm2711_hdmi | `tairix-drv-display-bcm2711-hdmi`    | not a surface: each Pi 4 HDMI block, an `encoder-v1` encoder of the display engine and an `audiochan-v1` audio device | host-side tests against a register-level model |
+| v3d          | `tairix-drv-display-v3d`             | not a surface: the Pi 4's V3D 4.2 GPU, served on its node's channel, its transfers run through the tile buffer; its QPU compiler and admission | host-side tests against a model of the GPU and the kernel, and a QPU model; Mesa's disassembler and packet vectors |
 
 The two linear-surface drivers are deliberate siblings, not duplicates:
 `vesa` owns the VBE-specific decode, while the framebuffer path consumes an
@@ -490,8 +491,8 @@ the first marked `ConsoleHost`.
   context is a virtio-gpu context of its own holding a Vulkan instance, a
   device and a queue for each the device states, each on a ring of its own,
   and a command pool for each family, a job's command buffer from its queue's;
-  a 256 KiB shared blob holding its reply stream, an exchange area and its
-  job stream; and a feedback page. No context reaches another's memory, so
+  a 256 KiB shared blob holding its reply stream, an exchange area, a
+  release area and its job stream; and a feedback page. No context reaches another's memory, so
   the device states no `Features::SHARED_MEMORY` and refuses every export.
   Every object is made in an exchange of
   its own, answered before anything names it, because a failed creation
@@ -512,13 +513,17 @@ the first marked `ConsoleHost`.
   device-local zero-fill writes into a slot of its own, one fill at a time.
   A context lost — a part refused, a number that never landed, its watchdog
   — sends nothing more, answers the work and the exchange it still holds at
-  once, refused, and ends once nothing of it is with the device. A part of the region is handed out
+  once, refused, and ends once nothing of it is with the device. Commands
+  letting objects go cross the release area on ring `0`, never behind the
+  context's jobs, since whatever used those objects has finished; a memory's
+  charge is given back once the device has carried out its free, and memory
+  a lost context lets go stays charged until the context goes, its end being
+  what frees it on the host. A part of the region is handed out
   again only once the device is known to map nothing into it, and memory a
   blob may still name is never freed: a map or unmap refused or answered
   unreadably leaves both kept. Control orders and waited exchanges wait for
-  the device's answer untimed, as Linux's virtio-gpu driver waits for its
-  control queue; only jobs, whose length a client chooses, carry the
-  watchdog. An exchange whose commands or replies outrun the shared blob's
+  the device's answer untimed; only jobs, whose length a client chooses,
+  carry the watchdog. An exchange whose commands or replies outrun the shared blob's
   16 KiB areas crosses a blob made for it, its stream ending by pointing the
   renderer back at the context's reply area. Every refusal of an exchange
   but the device's comes before anything is sent, so what was made before it

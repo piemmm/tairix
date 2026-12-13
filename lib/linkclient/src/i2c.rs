@@ -48,8 +48,8 @@ pub struct I2cClient<C: LinkCall, B: ChannelBuffer> {
 impl<C: LinkCall, B: ChannelBuffer> I2cClient<C, B> {
     /// Open the channel `link` names, the I²C link the caller's node holds,
     /// and map the buffer it is granted with `map`, given the grantor, the
-    /// grant and the least length the mapping must have: [`MappedGrant::map`]
-    /// in a driver.
+    /// grant and the least and most lengths the mapping may have:
+    /// [`MappedGrant::map`] in a driver.
     ///
     /// # Errors
     ///
@@ -60,10 +60,11 @@ impl<C: LinkCall, B: ChannelBuffer> I2cClient<C, B> {
     pub fn open(
         mut call: C,
         link: LinkRequest,
-        map: impl FnOnce(ProcId, u64, usize) -> Result<B, Errno>,
+        map: impl FnOnce(ProcId, u64, usize, usize) -> Result<B, Errno>,
     ) -> Result<Self, Errno> {
         let channel = request(&mut call, &I2cRequest::Open(link), decode_open_reply)?;
-        let mapped = map(channel.buffer.grantor, channel.buffer.grant, I2C_BUFFER_LEN).and_then(
+        let buffer = channel.buffer;
+        let mapped = map(buffer.grantor, buffer.grant, I2C_BUFFER_LEN, I2C_BUFFER_LEN).and_then(
             |mut buffer| {
                 if buffer.bytes_mut().len() < I2C_BUFFER_LEN {
                     return Err(Errno::LengthOutOfRange);
@@ -146,7 +147,7 @@ impl<C: LinkCall, B: ChannelBuffer> I2cTarget<C, B> {
     pub fn open(
         call: C,
         link: LinkRequest,
-        map: impl FnOnce(ProcId, u64, usize) -> Result<B, Errno>,
+        map: impl FnOnce(ProcId, u64, usize, usize) -> Result<B, Errno>,
     ) -> Result<Self, Errno> {
         let I2cReach::Target(address) = I2cReach::of(&link)? else {
             return Err(Errno::OutOfRange);

@@ -12,8 +12,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use tairix_abi::gpu::{
-    decode_reply, GpuOp, GpuRequest, GpuStatus, RegionSpan, GPU_MAX_BODY, GPU_MAX_REPLY,
-    GPU_MAX_REQUEST,
+    decode_reply, GpuOp, GpuRequest, GpuStatus, RegionSpan, GPU_MAX_REPLY, GPU_MAX_REQUEST,
 };
 use tairix_abi::{Duration64, Errno};
 use tairix_collections::Key;
@@ -38,7 +37,7 @@ use crate::sampler::SamplerDesc;
 use crate::wire::ops::{self, ContextId};
 use crate::wire::{
     put_command, put_first_draws, put_more_draws, put_name, take_error, take_info,
-    take_submit_error, Reader, Wire, Writer,
+    take_submit_error, Body, Reader, Wire, Writer,
 };
 use crate::{Error, Loss, SubmitError};
 
@@ -151,8 +150,9 @@ impl Channel {
 
     /// Send `op` with `body`, reading its reply's body as `T`.
     fn exchange<T: Wire>(&self, op: GpuOp, body: &impl Wire) -> Result<T, Fault> {
-        let reply = self.send(op, body)?;
-        let (status, detail) = decode_reply(&reply, op).map_err(Fault::Channel)?;
+        let mut reply = [0u8; GPU_MAX_REPLY];
+        let reply = self.send(op, body, &mut reply)?;
+        let (status, detail) = decode_reply(reply, op).map_err(Fault::Channel)?;
         let mut reader = Reader::new(detail);
         match status {
             GpuStatus::Ok => {
@@ -169,25 +169,25 @@ impl Channel {
         }
     }
 
-    fn send(&self, op: GpuOp, body: &impl Wire) -> Result<Vec<u8>, Fault> {
-        let mut bytes = Vec::new();
-        body.put(&mut Writer::new(&mut bytes))?;
-        if bytes.len() > GPU_MAX_BODY {
-            return Err(Fault::Device(Error::TooLarge));
-        }
+    /// Send `op` with `body`, framed in place, its reply into `reply`: the
+    /// reply's frame.
+    fn send<'r>(
+        &self,
+        op: GpuOp,
+        body: &impl Wire,
+        reply: &'r mut [u8; GPU_MAX_REPLY],
+    ) -> Result<&'r [u8], Fault> {
+        let mut bytes = Body::new();
+        body.put(&mut Writer::body(&mut bytes))?;
         let mut frame = [0u8; GPU_MAX_REQUEST];
         let len = GpuRequest { op, body: &bytes }
             .encode(&mut frame)
             .map_err(Fault::Channel)?;
-        let mut reply = [0u8; GPU_MAX_REPLY];
         let answered = self
             .link
-            .call(&frame[..len], &mut reply)
+            .call(&frame[..len], reply)
             .map_err(Fault::Channel)?;
-        reply
-            .get(..answered)
-            .map(<[u8]>::to_vec)
-            .ok_or(Fault::Channel(Errno::BadMagic))
+        reply.get(..answered).ok_or(Fault::Channel(Errno::BadMagic))
     }
 
     fn call<T: Wire>(&self, op: GpuOp, body: &impl Wire) -> Result<T, Error> {
@@ -690,11 +690,12 @@ impl Host for Remote {
             deadline,
             span: RegionSpan { offset: 0, len },
         };
+        let mut reply = [0u8; GPU_MAX_REPLY];
         let reply = self
             .channel
-            .send(GpuOp::Submit, &body)
+            .send(GpuOp::Submit, &body, &mut reply)
             .map_err(Fault::error)?;
-        let (status, detail) = decode_reply(&reply, GpuOp::Submit).map_err(|_| UNREACHABLE)?;
+        let (status, detail) = decode_reply(reply, GpuOp::Submit).map_err(|_| UNREACHABLE)?;
         let mut reader = Reader::new(detail);
         match status {
             GpuStatus::Ok => {

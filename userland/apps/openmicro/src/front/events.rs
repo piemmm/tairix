@@ -15,7 +15,8 @@ pub const WORKER_REPLACED_MESSAGE: &str = "OpenMicro: the machine's worker was r
 pub const LIBRARY_READ: EventId = EventId(37_003);
 /// [`LIBRARY_READ`]'s message.
 pub const LIBRARY_READ_MESSAGE: &str = "OpenMicro: the machine library is read";
-/// A machine's suspended state is on the store and its window gone.
+/// A machine's suspended state is on the store and its window's close asked
+/// of the desktop, which records when the window has gone.
 pub const MACHINE_SUSPENDED: EventId = EventId(37_004);
 /// [`MACHINE_SUSPENDED`]'s message.
 pub const MACHINE_SUSPENDED_MESSAGE: &str = "OpenMicro: a machine is suspended";

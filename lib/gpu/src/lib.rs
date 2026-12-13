@@ -136,7 +136,7 @@ pub use info::{
     MAX_CAPABILITIES, MAX_GRANULARITY_LOG2, MAX_MEMORY_HEAPS, MAX_MEMORY_TYPES,
     MAX_QUEUES_PER_FAMILY, MAX_QUEUE_FAMILIES, MAX_SUBGROUP_SIZE,
 };
-pub use memory::MemoryUse;
+pub use memory::{MemoryUse, Upkeep};
 pub use objects::{BufferView, Image, ImageView, Sampler};
 pub use pass::{
     ColourAttachment, DepthStencilAttachment, Draw, DrawCounts, Drawer, IndexFormat, Indices,
@@ -153,7 +153,9 @@ pub use render::{
 pub use resource::MemoryRequirements;
 pub use rt::{serve, MAX_SERVE_WORKERS};
 pub use sampler::{AddressMode, BorderColor, CompareOp, Filter, SamplerDesc, MAX_LOD_BIAS};
-pub use software::{NoThreads, RuntimeThreads, SoftwareDesc, Spawn, DEFAULT_SUBGROUP_SIZE};
+pub use software::{
+    shared_memory_heap_bytes, NoThreads, RuntimeThreads, SoftwareDesc, Spawn, DEFAULT_SUBGROUP_SIZE,
+};
 pub use transfer::Direction;
 
 /// The most command buffers one submission carries.

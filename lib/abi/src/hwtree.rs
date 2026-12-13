@@ -766,6 +766,10 @@ pub enum HwProperty {
     /// [`HwResource::power_rail`] and [`HwNode::power_rail`]. Only discovery
     /// states it, for the reason [`Self::IoRail`] is.
     PowerRail = 14,
+    /// The node is a translation unit whose platform, not its registers,
+    /// states how many bits of physical address its tables and pointers may
+    /// name: the DMAR's host address width, the IVRS's physical address size.
+    PhysicalAddressBits = 15,
 }
 
 impl HwProperty {
@@ -786,6 +790,7 @@ impl HwProperty {
         Self::ThermalZone,
         Self::IoRail,
         Self::PowerRail,
+        Self::PhysicalAddressBits,
     ];
 
     /// Raw on-wire key.
@@ -828,6 +833,7 @@ impl HwProperty {
             12 => Some(Self::ThermalZone),
             13 => Some(Self::IoRail),
             14 => Some(Self::PowerRail),
+            15 => Some(Self::PhysicalAddressBits),
             _ => None,
         }
     }

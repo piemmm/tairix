@@ -3,15 +3,17 @@
 //!
 //! Pure bookkeeping, host-testable end to end: the program half feeds it
 //! the events its one wait-set observes — a child exit, an observed
-//! signal, the run timeout, the teardown grace deadline — and executes
-//! the typed [`Action`]s it returns. The machine itself performs no
-//! syscall, so every teardown path (`^C`, `Terminate`, timeout, monitor
-//! quit, worker failure, external kill) is provable on the host.
+//! signal, the run timeout, the teardown grace deadline, the wait-set's own
+//! failure — and executes the typed [`Action`]s it returns. The machine
+//! itself performs no syscall, so every teardown path (`^C`, `Terminate`,
+//! timeout, monitor quit, worker failure, external kill, a lost watch) is
+//! provable on the host.
 //!
 //! Lifecycle: `Running` → (`signal` / timeout / monitor quit / workers
 //! done) → `Draining` (every live worker asked to `Terminate`, the grace
 //! clock armed) → on grace expiry `Killing` (`Kill` the stragglers) →
-//! `Done` once every child is reaped. The run's own completion tears down
+//! `Done` once every child is reaped. A wait-set failure goes straight to
+//! `Killing` from any phase, since no grace can be timed without it. The run's own completion tears down
 //! **workers only** — a `--monitor` session stays up until the user quits
 //! it, and the summary is reported when it exits — while a signal end
 //! tears the monitor down too.
@@ -57,7 +59,8 @@ enum Phase {
     /// Teardown requested: every live worker (and, on a signal end, the
     /// monitor) has been sent `Terminate`; the grace clock is armed.
     Draining,
-    /// The grace deadline passed: stragglers have been sent `Kill`.
+    /// Every child has been sent `Kill`: the grace deadline passed, or the
+    /// run can no longer be watched.
     Killing,
 }
 
@@ -93,6 +96,9 @@ pub enum Event {
     TimeoutElapsed,
     /// The teardown grace deadline elapsed with children still live.
     GraceElapsed,
+    /// The wait-set failed: no child exit, signal or deadline can be seen
+    /// any more, so every child is killed and the run fails.
+    WatchLost,
 }
 
 /// How the reaped workers fared, for the summary line.
@@ -119,10 +125,10 @@ pub struct Controller {
     /// The first observed termination request, deciding the exit status
     /// (130 for `Interrupt`, 143 for `Terminate`).
     signalled: Option<Signal>,
-    /// Set once the run's end has been decided (signal, timeout, monitor
-    /// quit, or all workers gone) — the summary is reported when the
-    /// machine completes.
+    /// Whether the `--monitor` child ended the run by quitting.
     monitor_quit: bool,
+    /// Whether the wait-set failed before the run ended, which fails it.
+    watch_lost: bool,
 }
 
 impl Controller {
@@ -139,6 +145,7 @@ impl Controller {
             },
             signalled: None,
             monitor_quit: false,
+            watch_lost: false,
         }
     }
 
@@ -165,6 +172,7 @@ impl Controller {
             Event::Signalled(signal) => self.on_signalled(signal),
             Event::TimeoutElapsed => self.begin_drain(false),
             Event::GraceElapsed => self.on_grace_elapsed(),
+            Event::WatchLost => self.on_watch_lost(),
         }
     }
 
@@ -193,15 +201,15 @@ impl Controller {
 
     /// The process exit status of the whole run: the observed signal's
     /// `128 + n` status (`^C` → 130, `Terminate` → 143) when one ended
-    /// the run, otherwise 1 if any worker failed outright, otherwise 0 —
-    /// typed refusals are expected outcomes and do not fail the run (the
-    /// GNU `stress` convention).
+    /// the run, otherwise 1 if any worker failed outright or the run could
+    /// not be watched to its end, otherwise 0 — typed refusals are expected
+    /// outcomes and do not fail the run (the GNU `stress` convention).
     #[must_use]
     pub fn exit_code(&self) -> i32 {
         if let Some(signal) = self.signalled {
             return signal.termination_status().unwrap_or(1);
         }
-        i32::from(self.tally.failed > 0)
+        i32::from(self.watch_lost || self.tally.failed > 0)
     }
 
     /// Whether the `--monitor` child ended the run by quitting.
@@ -298,6 +306,20 @@ impl Controller {
         if self.phase != Phase::Draining {
             return Vec::new();
         }
+        self.kill_all()
+    }
+
+    fn on_watch_lost(&mut self) -> Vec<Action> {
+        self.watch_lost = true;
+        if self.phase == Phase::Killing {
+            return Vec::new();
+        }
+        self.kill_all()
+    }
+
+    /// `Kill` every child, monitor included: nothing it does any more can
+    /// end the run another way.
+    fn kill_all(&mut self) -> Vec<Action> {
         self.phase = Phase::Killing;
         self.children
             .iter()

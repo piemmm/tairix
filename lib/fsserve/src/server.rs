@@ -324,4 +324,4 @@ fn counted(count: usize, span: Span) -> Result<u32, DriverError> {
 
 #[cfg(test)]
 #[path = "server_tests.rs"]
-mod tests;
+pub(crate) mod tests;

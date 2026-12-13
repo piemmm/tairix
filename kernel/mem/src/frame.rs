@@ -279,6 +279,12 @@ impl Zone {
     }
 }
 
+/// The frame index `ceiling` falls at; one past the index space constrains
+/// nothing.
+fn frame_ceiling(ceiling: PhysAddr) -> usize {
+    usize::try_from(ceiling.frame_index()).unwrap_or(usize::MAX)
+}
+
 /// The zone holding `frame`; the lowest for a frame below every zone.
 fn zone_of(zones: &[Zone], frame: usize) -> usize {
     zones
@@ -1445,6 +1451,23 @@ impl FrameAllocator {
     /// - [`AllocError::OutOfMemory`] if `class` may not take `2^order` more
     ///   frames, or no block of any order ≥ `order` is available.
     pub fn alloc_order(&self, class: MemoryClass, order: u32) -> Result<Frame, AllocError> {
+        self.alloc_order_under(class, order, None)
+    }
+
+    /// [`Self::alloc_order`] for hardware that reaches only part of RAM:
+    /// every frame of the block lies below `ceiling` when one is given, found
+    /// as [`Self::alloc_order_under_user`] finds one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::alloc_order`], and [`AllocError::OutOfRange`] if no usable
+    /// frame lies below the ceiling.
+    pub fn alloc_order_under(
+        &self,
+        class: MemoryClass,
+        order: u32,
+        ceiling: Option<PhysAddr>,
+    ) -> Result<Frame, AllocError> {
         if order > MAX_ORDER {
             return Err(AllocError::SizeUnsupported);
         }
@@ -1452,7 +1475,11 @@ impl FrameAllocator {
         if (1usize << order) > g.kernel_headroom(class) {
             return Err(AllocError::OutOfMemory);
         }
-        g.alloc_order(class, order).map(Frame)
+        match ceiling {
+            Some(ceiling) => g.alloc_order_under(class, order, frame_ceiling(ceiling)),
+            None => g.alloc_order(class, order),
+        }
+        .map(Frame)
     }
 
     /// Allocate a single frame on behalf of **userland** (reserve-gated),
@@ -1520,11 +1547,7 @@ impl FrameAllocator {
             return Err(AllocError::OutOfMemory);
         }
         match ceiling {
-            // A ceiling past the frame index space constrains nothing.
-            Some(ceiling) => {
-                let ceiling = usize::try_from(ceiling.frame_index()).unwrap_or(usize::MAX);
-                g.alloc_order_under(class, order, ceiling)
-            }
+            Some(ceiling) => g.alloc_order_under(class, order, frame_ceiling(ceiling)),
             None => g.alloc_order(class, order),
         }
         .map(Frame)
@@ -1736,8 +1759,7 @@ impl FrameAllocator {
             return Err(AllocError::SizeUnsupported);
         }
         self.commit(pages)?;
-        let ceiling =
-            ceiling.map(|ceiling| usize::try_from(ceiling.frame_index()).unwrap_or(usize::MAX));
+        let ceiling = ceiling.map(frame_ceiling);
         Self::draw_chunks(
             pages,
             |order| self.alloc_order_committed(class, order, ceiling),

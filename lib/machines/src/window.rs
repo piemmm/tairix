@@ -20,60 +20,18 @@ use tairix_theme::Theme;
 use tairix_window::app::{self, refused_create, Fitted, WindowPane};
 use tairix_window::{
     key_input_event, pointer_input_events, pointer_point, scroll_input_events, Desktop, Owed,
-    Refused, Repaint, WindowClient, WindowSizing,
+    Refused, WindowClient, WindowSizing,
 };
 
 use crate::assistant::{Answer, Assistant};
 use crate::debugger::adding::{Adding, Asked, Kind, TITLE as ADDING};
 use crate::debugger::{Ask, Debugger, Machine, Reply, Shape};
 use crate::menu::{bar_rows, BAR_CLICK, LIBRARY_ROW};
+use crate::paint::{owe_painted, repaint, repaint_once};
 use crate::shelf::{Entry, LibraryLook, Pictures, Request, Shelf};
 
 /// The window channel the library's windows are served over.
 pub type Client = WindowClient<app::RtWindowTransport>;
-
-/// Paint `damage` of a window through `render`, once under each of its
-/// rects, and owe it: for a renderer whose parts withhold themselves where
-/// they meet no rect, so what was damaged is painted and nothing else.
-pub fn repaint(
-    pane: &WindowPane,
-    surface: &mut Surface,
-    owed: &mut Owed,
-    damage: &Region,
-    mut render: impl FnMut(&mut Surface),
-) {
-    for rect in damage.rects() {
-        if let Some((x, y, width, height)) = clip_of(surface, rect) {
-            surface.with_clip(x, y, width, height, &mut render);
-        }
-    }
-    owed.owe(pane.mode(), Repaint::Reported, damage);
-}
-
-/// Paint `damage` of a window through `render` once, under its bounds, and
-/// owe it: for a renderer that lays its ground and composes all it holds
-/// under any clip, which painted under each rect would be laid out once a
-/// rect. What it paints beside the damage is what was there.
-pub fn repaint_once(
-    pane: &WindowPane,
-    surface: &mut Surface,
-    owed: &mut Owed,
-    damage: &Region,
-    render: impl FnOnce(&mut Surface),
-) {
-    if let Some((x, y, width, height)) = clip_of(surface, &damage.bounds()) {
-        surface.with_clip(x, y, width, height, render);
-    }
-    owed.owe(pane.mode(), Repaint::Reported, damage);
-}
-
-/// The part of `rect` on `surface`, as the clip it is painted under: none
-/// where it has none.
-fn clip_of(surface: &Surface, rect: &Rect) -> Option<(u32, u32, u32, u32)> {
-    let on = rect.intersection(&Rect::new(0, 0, surface.width(), surface.height()));
-    let (x, y) = on.surface_origin()?;
-    Some((x, y, on.width, on.height))
-}
 
 /// The whole of a window, as damage.
 #[must_use]
@@ -380,7 +338,7 @@ impl LibraryWindow {
         }
         let view = &self.shelf;
         repaint(
-            &self.pane,
+            self.pane.mode(),
             &mut self.surface,
             &mut self.owed,
             &self.damage,
@@ -613,7 +571,7 @@ impl<S: Sheet> SheetWindow<S> {
         }
         let ((scale, theme), sheet) = (looks, &self.sheet);
         repaint_once(
-            &self.pane,
+            self.pane.mode(),
             &mut self.surface,
             &mut self.owed,
             &self.damage,
@@ -938,8 +896,7 @@ impl<M: Machine, const LOWER: usize> DebugWindow<M, LOWER> {
         if !self.damage.is_empty() {
             self.debugger
                 .paint(&mut self.surface, &mut self.damage, looks);
-            self.owed
-                .owe(self.pane.mode(), Repaint::Reported, &self.damage);
+            owe_painted(&mut self.owed, self.pane.mode(), &self.damage);
             self.damage.clear();
         }
         present(&mut self.pane, &self.surface, &mut self.owed, client)

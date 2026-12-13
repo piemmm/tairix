@@ -483,11 +483,8 @@ mod program {
         let mut client = DisplayClient::new(RtDisplayTransport, SEAT_PRIMARY);
         let mut wait = false;
         loop {
-            if wait {
-                let mut token = 0u64;
-                if tairix_rt::waitset_wait(set, NO_TIMEOUT_NS, &mut token) < 0 {
-                    return Err(fail(EXIT_NO_WAITSET, "the display output's wait failed"));
-                }
+            if wait && tairix_rt::waitset_wait(set, NO_TIMEOUT_NS).is_err() {
+                return Err(fail(EXIT_NO_WAITSET, "the display output's wait failed"));
             }
             let Ok(output) = client.query() else {
                 return Err(fail(
@@ -793,14 +790,13 @@ mod program {
                 Some(SwitchedOff::Blanked) | None => {}
             }
             let timeout = screen.park_timeout(tairix_rt::clock_get(), wall);
-            token = SEAT_TOKEN;
-            let woken = tairix_rt::waitset_wait(set, timeout, &mut token);
             // Ready and the armed deadline are the two ways round the loop;
             // any other answer would leave nothing to park on, so exit rather
             // than spin.
-            if woken < 0 && Errno::from_syscall(woken) != Errno::TimedOut {
+            let Ok(woken) = tairix_rt::waitset_wait(set, timeout) else {
                 return fail(EXIT_NO_WAITSET, "the seat's input wait failed");
-            }
+            };
+            token = woken.unwrap_or(SEAT_TOKEN);
         }
     }
 
@@ -832,12 +828,10 @@ mod program {
             {
                 return;
             }
-            let mut token = 0u64;
-            let woken = tairix_rt::waitset_wait(set, due, &mut token);
-            if woken < 0 && Errno::from_syscall(woken) != Errno::TimedOut {
+            let Ok(woken) = tairix_rt::waitset_wait(set, due) else {
                 return;
-            }
-            if token == DISPLAY_EVENT_TOKEN {
+            };
+            if woken == Some(DISPLAY_EVENT_TOKEN) {
                 if let Some(ring) = display.as_mut() {
                     ring.take_events();
                 }

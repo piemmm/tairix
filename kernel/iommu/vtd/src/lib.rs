@@ -146,8 +146,9 @@ impl<'f, R: Registers> VtdUnit<'f, R> {
     /// installed, queued invalidation running, its fault interrupt masked.
     ///
     /// `coherence` writes tables back for a unit whose walker does not
-    /// snoop. Tables name frames up to the entry format's reach: every frame
-    /// is RAM, which the platform's DMA width covers by definition.
+    /// snoop. `address_bits` is the platform's DMA width: an entry's or
+    /// register's bits past it are reserved, so the unit names no frame past
+    /// it, nor past what an entry holds.
     ///
     /// # Errors
     ///
@@ -161,6 +162,7 @@ impl<'f, R: Registers> VtdUnit<'f, R> {
         frames: &'f dyn PageTableFrames,
         coherence: Option<&'f dyn TableCoherence>,
         clock: &'f dyn Clock,
+        address_bits: u32,
     ) -> Result<Self, IommuError> {
         let cap = Cap(regs.read64(regs::CAP)?);
         let ecap = Ecap(regs.read64(regs::ECAP)?);
@@ -179,16 +181,17 @@ impl<'f, R: Registers> VtdUnit<'f, R> {
             .find(|&(bit, _)| cap.sagaw() & bit != 0)
             .map(|(_, levels)| levels)
             .ok_or(IommuError::OutOfRange)?;
-        let memory = TableMemory::new(frames, if ecap.coherent() { None } else { coherence });
         let profile = UnitProfile {
             tables: tairix_kernel_iommu_api::Tables::Walked(tairix_kernel_iommu_api::Stage::Second),
             reach: Reach {
                 input_bits: reach_bits(levels).min(cap.mgaw()),
-                output_bits: ENTRY_ADDRESS_BITS,
+                output_bits: ENTRY_ADDRESS_BITS.min(address_bits),
             },
             reserved: &RESERVED,
             write_only: true,
         };
+        let coherence = if ecap.coherent() { None } else { coherence };
+        let memory = TableMemory::new(frames, coherence, profile.reach);
         // No unit holds these yet, so a failure gives them back.
         let ids = Ids::new(FIRST_DOMAIN, cap.domains());
         let root = memory.alloc()?;
@@ -558,7 +561,6 @@ impl<'f, R: Registers> VtdUnit<'f, R> {
             },
             self.levels,
             self.memory,
-            self.profile.reach,
         )?;
         let id = life.ids.take_sixteen_bits()?;
         let root = table.root();
@@ -830,7 +832,6 @@ impl<R: Registers> IommuUnit for VtdUnit<'_, R> {
             },
             self.levels,
             self.memory,
-            self.profile.reach,
         )?;
         let mut life = self.lifecycle.lock();
         let id = life.ids.take_sixteen_bits()?;

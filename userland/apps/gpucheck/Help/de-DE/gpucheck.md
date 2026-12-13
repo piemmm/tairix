@@ -21,8 +21,9 @@ Die Arbeit schreibt ein bekanntes Muster in Speicher, den der Befehl
 lesen kann, füllt den Speicher daneben, kopiert beides durch Speicher,
 den die GPU für sich selbst behält, und wieder zurück, und verlangt
 dann eine Füllung über das Ende eines Puffers hinaus, die jedes Gerät
-ablehnen muss. Danach führt sie jedes der eigenen Grafikprogramme des
-Systems auf einem bekannten Bild aus. Kann die GPU jede Art von Bild
+ablehnen muss. Führt die GPU Programme aus, so führt die Arbeit danach
+jedes der eigenen Grafikprogramme des Systems auf einem bekannten Bild
+aus. Kann die GPU jede Art von Bild
 aufnehmen, die der nächste Schritt verwendet, so kopiert die Arbeit
 Bilder in den Speicher und aus ihm heraus sowie untereinander, löscht
 sie und führt ein Programm aus, das Bilder liest, schreibt und
@@ -33,16 +34,19 @@ unberührt lässt, und fasst vier Abtastwerte jedes Pixels zu einem
 zusammen. Außerdem zeichnet sie anhand einer Liste im Speicher, die die
 erste zu zeichnende Kopie einer Form nennt, worauf eine GPU, die das
 nicht kann, antworten muss, indem sie das Zeichnen aufgibt. Anschließend
-verlangt sie von der GPU, ein Programm über mehr Gruppen von Arbeit
-auszuführen, als sie zulässt, worauf jedes Gerät antworten muss, indem
-es diese Arbeit aufgibt. Zuletzt führt sie kleine Programme aus, die
+soll eine GPU, die Programme ausführt, eines über mehr Gruppen von
+Arbeit ausführen, als sie zulässt, worauf sie antworten muss, indem sie
+diese Arbeit aufgibt. Zuletzt führt sie kleine Programme aus, die
 zusammen jede Instruktion verwenden, die einem GPU-Programm erlaubt ist,
 wobei jede Antwort so genau mit der des Software-Geräts übereinstimmen
 muss, wie es die Definition ihrer Instruktion verlangt; eine GPU, die
 eines davon nicht ausführen kann, wird daran nicht gemessen. Eine GPU
 stimmt überein, wenn sie dieselben Bytes hinterlässt wie das
 Software-Gerät, diese Füllung aus demselben Grund ablehnt, dieselbe
-Arbeit aufgibt und auf jedes dieser Programme gleich antwortet.
+Arbeit aufgibt und auf jedes dieser Programme gleich antwortet. Eine GPU
+wird nur an den Schritten gemessen, die sie nach eigener Angabe
+ausführen kann, sodass bei einer, die keine Programme ausführt, allein
+ihr Kopieren und Füllen geprüft wird.
 
 Der Befehl gibt für jede GPU eine Zeile aus, die ihren Hardwareknoten
 nennt: entweder dass die GPU übereinstimmt, oder den ersten gefundenen

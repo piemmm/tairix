@@ -1100,6 +1100,7 @@ dependencies = [
  "tairix-fwcfg",
  "tairix-log",
  "tairix-memguard",
+ "tairix-partids",
  "tairix-rng",
  "tairix-sync",
  "tairix-vcmailbox",
@@ -1161,6 +1162,7 @@ dependencies = [
  "tairix-log",
  "tairix-memguard",
  "tairix-multiboot2",
+ "tairix-partids",
  "tairix-rng",
  "tairix-sync",
 ]
@@ -2140,6 +2142,7 @@ dependencies = [
  "tairix-abi",
  "tairix-buildcfg",
  "tairix-drvrt",
+ "tairix-partids",
  "tairix-pci",
  "tairix-rt",
  "tairix-usb",
@@ -2288,14 +2291,22 @@ dependencies = [
 name = "tairix-drv-display-v3d"
 version = "0.0.0"
 dependencies = [
+ "tairix-abi",
+ "tairix-buildcfg",
  "tairix-codegen",
  "tairix-collections",
+ "tairix-dma-barrier",
  "tairix-drv-display-v3d",
+ "tairix-drvrt",
  "tairix-fuzzseed",
  "tairix-gpu",
  "tairix-inline",
+ "tairix-linkclient",
  "tairix-log",
  "tairix-mix",
+ "tairix-parallel",
+ "tairix-partids",
+ "tairix-rt",
  "tairix-sandbox",
  "tairix-shaderir",
  "tairix-shaders",
@@ -2494,6 +2505,7 @@ dependencies = [
  "tairix-buildcfg",
  "tairix-drvrt",
  "tairix-log",
+ "tairix-partids",
  "tairix-rt",
 ]
 
@@ -2560,6 +2572,7 @@ dependencies = [
  "tairix-drvrt",
  "tairix-net",
  "tairix-netchan",
+ "tairix-partids",
  "tairix-rt",
 ]
 
@@ -2613,6 +2626,7 @@ dependencies = [
  "tairix-abi",
  "tairix-buildcfg",
  "tairix-drvrt",
+ "tairix-partids",
  "tairix-rt",
 ]
 
@@ -2668,6 +2682,7 @@ dependencies = [
  "tairix-abi",
  "tairix-buildcfg",
  "tairix-drvrt",
+ "tairix-partids",
  "tairix-rt",
 ]
 
@@ -3767,6 +3782,7 @@ dependencies = [
  "tairix-dma-barrier",
  "tairix-inline",
  "tairix-kernel-iommu-api",
+ "tairix-partids",
  "tairix-sync",
 ]
 
@@ -4197,6 +4213,7 @@ dependencies = [
  "tairix-fuzzseed",
  "tairix-log",
  "tairix-netconfig",
+ "tairix-partids",
  "tairix-partition",
  "tairix-proglib",
  "tairix-syshelp",
@@ -4476,6 +4493,13 @@ dependencies = [
  "tairix-abi",
  "tairix-inline",
  "tairix-rt",
+]
+
+[[package]]
+name = "tairix-partids"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
 ]
 
 [[package]]
@@ -10543,6 +10567,7 @@ dependencies = [
  "tairix-drv-display-bcm2711-hvs",
  "tairix-drv-display-framebuffer",
  "tairix-drv-display-gpu-virtio",
+ "tairix-drv-display-v3d",
  "tairix-drv-dma-bcm2835",
  "tairix-drv-fs-adfs",
  "tairix-drv-fs-affs",
@@ -10603,6 +10628,7 @@ dependencies = [
  "tairix-openbasic",
  "tairix-openmicro",
  "tairix-parallel",
+ "tairix-partids",
  "tairix-pcemu",
  "tairix-procinfo",
  "tairix-proglib",

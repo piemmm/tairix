@@ -2279,7 +2279,7 @@ fn connect_device(
     let hold = kernel_hold(installed_shared_mem_facility(), request.window)
         .map_err(|err| ("window_unreachable", err))?;
     // Connect the kernel blkio client and validate the device geometry.
-    let client =
+    let mut client =
         BlkClient::connect(request.endpoint, hold, wiring.audit).map_err(client_refusal)?;
     let read_only = client.read_only();
     let medium = client.medium();

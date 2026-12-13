@@ -26,6 +26,16 @@ pub const DISPLAY_OVERLAY: &str = "tairix-display";
 /// The display overlay's path on the boot partition.
 pub const DISPLAY_OVERLAY_PATH: &str = "overlays/tairix-display.dtbo";
 
+/// The GPU overlay's name, as `config.txt`'s `dtoverlay=` names it.
+pub const GPU_OVERLAY: &str = "tairix-gpu";
+
+/// The GPU overlay's path on the boot partition.
+pub const GPU_OVERLAY_PATH: &str = "overlays/tairix-gpu.dtbo";
+
+/// The base tree's label for the GPU, which it leaves disabled for the
+/// firmware's own display stack to enable.
+const GPU: &str = "v3d";
+
 /// The base tree's labels for the nodes the native display engine binds,
 /// which it leaves disabled: the engine, both HDMI blocks, their DDC buses,
 /// the gates their audio is clocked through, and the interrupt controller
@@ -40,7 +50,7 @@ const FIRMWARE_DISPLAYS: [&str; 2] = ["fb", "firmwarekms"];
 
 /// Each display overlay fragment: the label it targets and the status it
 /// gives that node.
-fn display_fragments() -> impl Iterator<Item = (&'static str, &'static str)> {
+fn display_fragments() -> impl Iterator<Item = (&'static str, &'static str)> + Clone {
     DISPLAY_NODES
         .into_iter()
         .map(|label| (label, "okay"))
@@ -115,41 +125,70 @@ pub fn pwm_audio_overlay() -> Result<Vec<u8>, MkimageError> {
 pub fn display_overlay() -> Result<Vec<u8>, MkimageError> {
     let engine_window = core::str::from_utf8(HVS_WINDOW)
         .map_err(|_| MkimageError::Overlay("the engine's window name is not text"))?;
+    status_overlay(
+        display_fragments(),
+        |tree, label| {
+            if label == ENGINE {
+                tree.prop_str("reg-names", engine_window);
+            }
+            if DDC_BUSES.contains(&label) {
+                tree.prop_u32("#address-cells", 1);
+                tree.prop_u32("#size-cells", 0);
+            }
+        },
+        "the display overlay is not a well-formed tree",
+    )
+}
+
+/// The overlay that enables the GPU.
+///
+/// # Errors
+///
+/// [`MkimageError::Overlay`] if the tree could not be written.
+pub fn gpu_overlay() -> Result<Vec<u8>, MkimageError> {
+    status_overlay(
+        [(GPU, "okay")].into_iter(),
+        |_, _| {},
+        "the GPU overlay is not a well-formed tree",
+    )
+}
+
+/// An overlay of one fragment per `(label, status)` of `fragments`, each
+/// giving the node its label names that status and what `extra` writes.
+fn status_overlay<'a>(
+    fragments: impl Iterator<Item = (&'a str, &'a str)> + Clone,
+    extra: impl Fn(&mut FdtWriter, &str),
+    malformed: &'static str,
+) -> Result<Vec<u8>, MkimageError> {
     let mut tree = FdtWriter::new();
     tree.begin_node("");
     tree.prop_str("compatible", "brcm,bcm2711");
-    for (index, (label, status)) in display_fragments().enumerate() {
+    for (index, (label, status)) in fragments.clone().enumerate() {
         tree.begin_node(&format!("fragment@{index}"));
         tree.prop_u32("target", UNRESOLVED);
         tree.begin_node("__overlay__");
-        if label == ENGINE {
-            tree.prop_str("reg-names", engine_window);
-        }
-        if DDC_BUSES.contains(&label) {
-            tree.prop_u32("#address-cells", 1);
-            tree.prop_u32("#size-cells", 0);
-        }
+        extra(&mut tree, label);
         tree.prop_str("status", status);
         tree.end_node();
         tree.end_node();
     }
     tree.begin_node("__fixups__");
-    for (index, (label, _)) in display_fragments().enumerate() {
+    for (index, (label, _)) in fragments.enumerate() {
         tree.prop_str(label, &format!("/fragment@{index}:target:0"));
     }
     tree.end_node();
     tree.end_node();
-    tree.finish()
-        .map_err(|_| MkimageError::Overlay("the display overlay is not a well-formed tree"))
+    tree.finish().map_err(|_| MkimageError::Overlay(malformed))
 }
 
 #[cfg(test)]
 mod tests {
     use tairix_fdt::Fdt;
+    use tairix_partids::bcm2711::V3D_COMPATIBLE;
 
     use super::{
-        display_overlay, pwm_audio_overlay, DDC_BUSES, DISPLAY_NODES, ENGINE, FIRMWARE_DISPLAYS,
-        PWM1_DREQ, UNRESOLVED,
+        display_overlay, gpu_overlay, pwm_audio_overlay, DDC_BUSES, DISPLAY_NODES, DMA, ENGINE,
+        FIRMWARE_DISPLAYS, GPU, JACK_PWM, PWM1_DREQ, PWM_COMPATIBLE, UNRESOLVED,
     };
 
     fn cells(values: &[u32]) -> Vec<u8> {
@@ -252,23 +291,114 @@ mod tests {
         );
     }
 
-    /// Every label the overlay names is one the pinned base tree exports, on
-    /// the node it means: a label the tree lacks would leave the loader
-    /// refusing the whole overlay on the card. Skipped only where nothing
-    /// stages the firmware, as in an offline `cargo test`.
     #[test]
-    fn the_display_overlay_names_labels_the_pinned_tree_exports() {
-        let workspace = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
-        let Some(base) = tairix_fuzzseed::firmware::pi4_dtb(workspace) else {
-            eprintln!("SKIP: no pinned Pi 4 firmware tree is staged");
-            return;
+    fn the_gpu_overlay_enables_the_gpu_alone() {
+        let blob = gpu_overlay().expect("the overlay");
+        let fdt = Fdt::new(&blob).expect("a valid blob");
+        let nodes: Vec<_> = fdt.nodes().filter_map(Result::ok).collect();
+        let value = |node: &tairix_fdt::Node<'_>, name: &str| {
+            node.property(name)
+                .map(|property| property.value().to_vec())
         };
+        let fragment = nodes
+            .iter()
+            .position(|node| node.name() == b"fragment@0")
+            .expect("the fragment");
+        assert_eq!(
+            value(&nodes[fragment], "target"),
+            Some(cells(&[UNRESOLVED]))
+        );
+        let overlay = &nodes[fragment + 1];
+        assert_eq!(overlay.name(), b"__overlay__");
+        assert_eq!(value(overlay, "status"), Some(b"okay\0".to_vec()));
+        let fixups = nodes
+            .iter()
+            .find(|node| node.name() == b"__fixups__")
+            .expect("the fixups");
+        assert_eq!(value(fixups, GPU), Some(b"/fragment@0:target:0\0".to_vec()));
+        assert_eq!(
+            nodes
+                .iter()
+                .filter(|node| node.name().starts_with(b"fragment@"))
+                .count(),
+            1
+        );
+    }
+
+    /// The pinned base tree's labels, by name, with the node each names; `None`
+    /// only where nothing stages the firmware, as in an offline `cargo test`.
+    fn pinned_labels(wanted: &[(&str, &str)]) -> Option<Vec<bool>> {
+        let workspace = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+        let base = tairix_fuzzseed::firmware::pi4_dtb(workspace)?;
         let fdt = Fdt::new(&base).expect("the pinned tree");
         let symbols = fdt
             .nodes()
             .filter_map(Result::ok)
             .find(|node| node.name() == b"__symbols__")
             .expect("the tree exports its labels");
+        Some(
+            wanted
+                .iter()
+                .map(|&(label, compatible)| {
+                    let path = symbols
+                        .property(label)
+                        .map(|property| property.value().to_vec())
+                        .expect("the label is exported");
+                    let path = &path[..path.len() - 1];
+                    let mut ancestors: Vec<&[u8]> = Vec::new();
+                    let node = fdt.nodes().filter_map(Result::ok).find(|node| {
+                        let depth = node.depth() as usize;
+                        if depth == 0 {
+                            return false;
+                        }
+                        ancestors.truncate(depth - 1);
+                        ancestors.push(node.name());
+                        let at: Vec<u8> = ancestors
+                            .iter()
+                            .flat_map(|name| core::iter::once(&b'/').chain(name.iter()))
+                            .copied()
+                            .collect();
+                        at == path
+                    });
+                    node.is_some_and(|node| node.is_compatible(compatible.as_bytes()))
+                })
+                .collect(),
+        )
+    }
+
+    /// The jack's block and the controller its request line reaches are
+    /// labels the pinned base tree exports, on the nodes they mean.
+    #[test]
+    fn the_pwm_audio_overlay_names_labels_the_pinned_tree_exports() {
+        let wanted = [(JACK_PWM, PWM_COMPATIBLE), (DMA, "brcm,bcm2835-dma")];
+        let Some(found) = pinned_labels(&wanted) else {
+            eprintln!("SKIP: no pinned Pi 4 firmware tree is staged");
+            return;
+        };
+        assert_eq!(
+            found,
+            [true, true],
+            "pwm1 names the block, dma its controller"
+        );
+    }
+
+    /// The GPU's label is one the pinned base tree exports, on the node the
+    /// GPU's driver binds.
+    #[test]
+    fn the_gpu_overlay_names_a_label_the_pinned_tree_exports() {
+        let v3d = core::str::from_utf8(V3D_COMPATIBLE).expect("an identity is text");
+        let Some(found) = pinned_labels(&[(GPU, v3d)]) else {
+            eprintln!("SKIP: no pinned Pi 4 firmware tree is staged");
+            return;
+        };
+        assert_eq!(found, [true], "v3d names the GPU");
+    }
+
+    /// Every label the overlay names is one the pinned base tree exports, on
+    /// the node it means: a label the tree lacks would leave the loader
+    /// refusing the whole overlay on the card.
+    #[test]
+    fn the_display_overlay_names_labels_the_pinned_tree_exports() {
         let enabled = [
             ("hvs", "brcm,bcm2711-hvs"),
             ("hdmi0", "brcm,bcm2711-hdmi0"),
@@ -284,31 +414,13 @@ mod tests {
         ];
         assert_eq!(enabled.map(|(label, _)| label), DISPLAY_NODES);
         assert_eq!(disabled.map(|(label, _)| label), FIRMWARE_DISPLAYS);
-        for (label, compatible) in enabled.into_iter().chain(disabled) {
-            let path = symbols
-                .property(label)
-                .map(|property| property.value().to_vec())
-                .expect("the label is exported");
-            let path = &path[..path.len() - 1];
-            let mut ancestors: Vec<&[u8]> = Vec::new();
-            let node = fdt.nodes().filter_map(Result::ok).find(|node| {
-                let depth = node.depth() as usize;
-                if depth == 0 {
-                    return false;
-                }
-                ancestors.truncate(depth - 1);
-                ancestors.push(node.name());
-                let at: Vec<u8> = ancestors
-                    .iter()
-                    .flat_map(|name| core::iter::once(&b'/').chain(name.iter()))
-                    .copied()
-                    .collect();
-                at == path
-            });
-            assert!(
-                node.is_some_and(|node| node.is_compatible(compatible.as_bytes())),
-                "{label} names a {compatible}"
-            );
+        let wanted: Vec<_> = enabled.into_iter().chain(disabled).collect();
+        let Some(found) = pinned_labels(&wanted) else {
+            eprintln!("SKIP: no pinned Pi 4 firmware tree is staged");
+            return;
+        };
+        for ((label, compatible), found) in wanted.iter().zip(found) {
+            assert!(found, "{label} names a {compatible}");
         }
     }
 }

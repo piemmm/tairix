@@ -18,16 +18,16 @@ pub trait ShmMapper {
     /// The region type a successful map yields.
     type Region: FrameRegion + 'static;
 
-    /// Map the region `grantor` delegated as `handle`, requiring at least
-    /// `min_len` bytes.
+    /// Map the region `grantor` delegated as `handle`, which must hold at
+    /// least `len` bytes and span no more pages than `len` does.
     ///
     /// # Errors
     ///
     /// * [`Errno::NotFound`] — the handle names no grant `grantor`
     ///   delegated this task.
-    /// * [`Errno::LengthOutOfRange`] — the region is smaller than
-    ///   `min_len`.
-    fn map(&mut self, grantor: ProcId, handle: u64, min_len: usize) -> Result<Self::Region, Errno>;
+    /// * [`Errno::LengthOutOfRange`] — the region is smaller than `len`, or
+    ///   spans more pages.
+    fn map(&mut self, grantor: ProcId, handle: u64, len: usize) -> Result<Self::Region, Errno>;
 }
 
 /// One frame of a mapped region, held for as long as anything still reads it:

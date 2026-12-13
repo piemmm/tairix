@@ -259,6 +259,15 @@ fn snoops(node: &HwNode) -> bool {
     stated.next() == Some(DmaCoherence::Snooped) && stated.all(|c| c == DmaCoherence::Snooped)
 }
 
+/// The width its platform states for the physical addresses `node`'s unit
+/// names, without which a family whose registers state none cannot take it
+/// over.
+fn stated_width(node: &HwNode) -> Result<u32, Refusal> {
+    node.property(HwProperty::PhysicalAddressBits)
+        .and_then(|bits| u32::try_from(bits).ok())
+        .ok_or(Refusal::Unit(IommuError::OutOfRange))
+}
+
 /// Whether `node` is a device a unit inside it translates: what discovery
 /// finds a family for although it is no unit's node.
 #[must_use]
@@ -388,20 +397,26 @@ pub fn take_over(node: &HwNode, env: &UnitEnv<'_>) -> Result<Unit, Refusal> {
     };
     let unit = match family {
         DmaUnitFamily::Unmatched | DmaUnitFamily::V3d => return Err(Refusal::Unmatched),
-        DmaUnitFamily::Vtd => tairix_kernel_iommu_vtd::VtdUnit::new(
-            first_window(node, env)?,
-            env.frames,
-            env.coherence,
-            env.clock,
-        )
-        .and_then(kept),
+        DmaUnitFamily::Vtd => {
+            let width = stated_width(node)?;
+            tairix_kernel_iommu_vtd::VtdUnit::new(
+                first_window(node, env)?,
+                env.frames,
+                env.coherence,
+                env.clock,
+                width,
+            )
+            .and_then(kept)
+        }
         DmaUnitFamily::AmdVi => {
+            let width = stated_width(node)?;
             let function = env.function.map(|function| (function, node.address()));
             tairix_kernel_iommu_amdvi::AmdViUnit::new(
                 first_window(node, env)?,
                 env.frames,
                 env.clock,
                 function,
+                width,
             )
             .and_then(kept)
         }
@@ -944,6 +959,8 @@ struct Contexts {
     /// By id, ascending; the first's is `0`.
     domains: Vec<(u32, Domain<'static>)>,
     next: u32,
+    /// Places `domains` holds for contexts being made.
+    reserved: usize,
     /// Whose domain the owner's streams are attached to.
     current: Option<u32>,
     /// A switch failed, leaving the device's memory traffic stopped until a
@@ -968,6 +985,7 @@ impl Contexts {
         Self {
             domains: room,
             next: 1,
+            reserved: 0,
             current: Some(0),
             stopped: false,
         }
@@ -984,21 +1002,38 @@ impl Contexts {
         self.domains.get_mut(at).map(|(_, domain)| domain)
     }
 
-    fn add(&mut self, domain: Domain<'static>) -> Result<u32, Errno> {
+    /// Hold a place and an id for a context about to be made, so its domain
+    /// is never refused one once made.
+    fn reserve(&mut self) -> Result<u32, Errno> {
         let id = self.next;
         let next = id.checked_add(1).ok_or(Errno::OutOfMemory)?;
+        let reserved = self.reserved.checked_add(1).ok_or(Errno::OutOfMemory)?;
         self.domains
-            .try_reserve(1)
+            .try_reserve(reserved)
             .map_err(|_| Errno::OutOfMemory)?;
-        self.domains.push((id, domain));
+        self.reserved = reserved;
         self.next = next;
         Ok(id)
     }
 
-    /// Take context `context` — one the owner made, never its first — out,
-    /// what was freed from it confirmed gone first, unless it is current,
-    /// still maps a carve, or may still be walked for a stream a switch left.
-    fn take(&mut self, context: u32) -> Result<Domain<'static>, Errno> {
+    /// Give context `id` the place [`Self::reserve`] held for it.
+    fn add(&mut self, id: u32, domain: Domain<'static>) {
+        self.reserved = self.reserved.saturating_sub(1);
+        // Contexts made at once may arrive out of their ids' order.
+        let at = self.domains.partition_point(|&(other, _)| other < id);
+        self.domains.insert(at, (id, domain));
+    }
+
+    /// Give back a place [`Self::reserve`] held for a context not made.
+    fn unreserve(&mut self) {
+        self.reserved = self.reserved.saturating_sub(1);
+    }
+
+    /// End context `context` — one the owner made, never its first — what
+    /// was freed from it confirmed gone first, unless it is current, still
+    /// maps a carve, or may still be walked for a stream a switch left. One
+    /// its unit could not let go of stays, to be ended again.
+    fn end(&mut self, context: u32) -> Result<(), Errno> {
         let at = self.at(context)?;
         let current = self.current == Some(context);
         let (_, domain) = self.domains.get_mut(at).ok_or(Errno::NotFound)?;
@@ -1010,7 +1045,12 @@ impl Contexts {
         if domain.mapped() > 0 {
             return Err(Errno::Busy);
         }
-        Ok(self.domains.remove(at).1)
+        let (id, domain) = self.domains.remove(at);
+        domain.destroy().map_err(|(kept, _)| {
+            // Back where it was, in the room its removal left.
+            self.domains.insert(at, (id, kept));
+            Errno::DeviceFault
+        })
     }
 
     /// The domains at `from` and `to`, two places in the list.
@@ -1057,6 +1097,29 @@ impl Contexts {
             }
         }
         self.current = Some(context);
+        Ok(())
+    }
+
+    /// Confirm the unit still translates `streams` through `context`'s
+    /// domain, which it may have silenced or stopped since it was made
+    /// current: one it does not refuses every switch until a reset. One
+    /// another call made no longer current is answered busy.
+    fn confirm_current(&mut self, context: u32, streams: &[u32]) -> Result<(), Errno> {
+        if self.stopped {
+            return Err(Errno::DeviceFault);
+        }
+        if self.current != Some(context) {
+            return Err(Errno::Busy);
+        }
+        let at = self.at(context)?;
+        let (_, domain) = self.domains.get(at).ok_or(Errno::NotFound)?;
+        if streams
+            .iter()
+            .any(|&stream| domain.confirm(stream).is_err())
+        {
+            self.stopped = true;
+            return Err(Errno::DeviceFault);
+        }
         Ok(())
     }
 
@@ -1379,7 +1442,7 @@ impl Translation {
         Ok((owner, integrated))
     }
 
-    /// What a context of IOVAs below `aperture` on `node`'s unit holds while
+    /// What a context asked to reach `aperture` on `node`'s unit holds while
     /// it lives: what making one charges its owner, figured from the aperture
     /// in whole pages, as its domain is made.
     ///
@@ -1400,7 +1463,8 @@ impl Translation {
             .unit;
         unit.integrated()
             .ok_or(Errno::NotSupported)?
-            .domain_bytes(Domain::unit_aperture(unit, aperture))
+            .domain_shape(Domain::unit_aperture(unit, aperture))
+            .map(|shape| shape.bytes)
             .map_err(|_| Errno::OutOfRange)
     }
 
@@ -1415,34 +1479,58 @@ impl Translation {
         self.context_bytes(node, FIRST_APERTURE)
     }
 
-    /// Make a context of `node`'s owner admitted as `generation`: a domain of
-    /// IOVAs below `aperture` it makes current in turn, and answer its id.
+    /// Make a context of `node`'s owner admitted as `generation`, asked to
+    /// reach `aperture`: a domain of IOVAs below all the table it needs
+    /// reaches, which the owner makes current in turn, and answer its id.
+    /// Its place among the owner's is held before it is made, so a live
+    /// owner's ends reach every domain made for it.
     ///
     /// # Errors
     ///
     /// [`Errno::NotSupported`] on a unit that is not inside its master; the
     /// owner's refusal as a carve's, and [`Errno::DeviceOffline`] once it has
     /// ended; [`Errno::OutOfRange`] for an aperture holding no page;
-    /// [`Errno::OutOfMemory`]; and [`Errno::DeviceFault`] where the unit
+    /// [`Errno::OutOfMemory`] where no place or id can be held for it, or the
+    /// unit has no memory for it; and [`Errno::DeviceFault`] where the unit
     /// refused the domain.
     pub fn create_context(&self, node: u32, generation: u64, aperture: u64) -> Result<u32, Errno> {
-        let (owner, _) = self.context_owner(node, generation)?;
+        let (owner, integrated) = self.context_owner(node, generation)?;
         let unit = self
             .units
             .get(owner.identity.unit)
             .ok_or(Errno::DeviceOffline)?
             .unit;
-        let domain = Domain::new(unit, &[], &[], aperture).map_err(|err| match err {
+        let refused = |err| match err {
             IommuError::Exhausted => Errno::OutOfMemory,
             IommuError::OutOfRange => Errno::OutOfRange,
             _ => Errno::DeviceFault,
-        })?;
-        let made = match &mut *owner.state.lock() {
-            OwnerState::Live(contexts) => contexts.add(domain),
+        };
+        let shape = integrated
+            .domain_shape(Domain::unit_aperture(unit, aperture))
+            .map_err(refused)?;
+        let reserved = match &mut *owner.state.lock() {
+            OwnerState::Live(contexts) => contexts.reserve(),
             OwnerState::Unadopted(err) => Err(crate::live_producer::dma_errno(*err)),
             OwnerState::Adopting | OwnerState::Revoked { .. } => Err(Errno::DeviceOffline),
         };
-        made
+        let id = reserved?;
+        let made = Domain::new(unit, &[], &[], shape.reach).map_err(refused);
+        let mut state = owner.state.lock();
+        let OwnerState::Live(contexts) = &mut *state else {
+            // Its owner ended while it was made: let go once the lock is.
+            drop(state);
+            return Err(Errno::DeviceOffline);
+        };
+        match made {
+            Ok(domain) => {
+                contexts.add(id, domain);
+                Ok(id)
+            }
+            Err(errno) => {
+                contexts.unreserve();
+                Err(errno)
+            }
+        }
     }
 
     /// End context `context` of `node`'s owner admitted as `generation`.
@@ -1456,17 +1544,16 @@ impl Translation {
     /// such context; [`Errno::Busy`] for one current, mapping a carve, or
     /// perhaps walked after a switch that went unconfirmed; and
     /// [`Errno::DeviceFault`] where its unit could not confirm it, or what was
-    /// freed from it, gone.
+    /// freed from it, gone: it then stays, and a later call ends it.
     pub fn destroy_context(&self, node: u32, generation: u64, context: u32) -> Result<(), Errno> {
         if context == 0 {
             return Err(Errno::PermissionDenied);
         }
         let (owner, _) = self.context_owner(node, generation)?;
-        let taken = match &mut *owner.state.lock() {
-            OwnerState::Live(contexts) => contexts.take(context),
+        let ended = match &mut *owner.state.lock() {
+            OwnerState::Live(contexts) => contexts.end(context),
             _ => Err(Errno::DeviceOffline),
         };
-        let ended = taken.and_then(|domain| domain.destroy().map_err(|_| Errno::DeviceFault));
         self.drain_requested(owner.identity.unit);
         ended
     }
@@ -1480,10 +1567,14 @@ impl Translation {
     /// [`Errno::NotSupported`] on a unit that is not inside its master; the
     /// owner's refusal as a carve's, and [`Errno::DeviceOffline`] once it has
     /// ended; [`Errno::NotFound`] for no such context; [`Errno::OutOfMemory`]
-    /// where the switch could not be recorded, the device untouched; and
-    /// [`Errno::DeviceFault`] where the unit could not switch: the device's
-    /// memory traffic then stays stopped, and every switch is refused, until a
-    /// reset.
+    /// where the switch could not be recorded, the device untouched;
+    /// [`Errno::Busy`] where another call switched again, or reset the
+    /// device, before this switch was confirmed; and
+    /// [`Errno::DeviceFault`] where the unit could not switch, or once the
+    /// drain is done no longer translates the stream through the context —
+    /// silenced by a storm among the faults that drain or another found: the
+    /// device's memory traffic then stays stopped, and every switch is
+    /// refused, until a reset.
     pub fn make_current(&self, node: u32, generation: u64, context: u32) -> Result<(), Errno> {
         let (owner, _) = self.context_owner(node, generation)?;
         let switched = match &mut *owner.state.lock() {
@@ -1491,7 +1582,14 @@ impl Translation {
             _ => Err(Errno::DeviceOffline),
         };
         self.drain_requested(owner.identity.unit);
-        switched
+        switched?;
+        // Confirmed whatever this drain found: one on another call may have
+        // silenced the stream since it was switched.
+        let confirmed = match &mut *owner.state.lock() {
+            OwnerState::Live(contexts) => contexts.confirm_current(context, &owner.streams),
+            _ => Err(Errno::DeviceOffline),
+        };
+        confirmed
     }
 
     /// Cycle the reset of `node`'s device, which its owner admitted as
@@ -1890,7 +1988,7 @@ impl Translation {
             for &stream in streams {
                 let firmware = self.firmware.lock().remove(&(unit, stream));
                 if let Some(domain) = firmware {
-                    domain.destroy()?;
+                    domain.destroy().map_err(|(_, err)| err)?;
                 }
             }
             let mut domain =

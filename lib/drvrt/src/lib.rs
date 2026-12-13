@@ -16,7 +16,8 @@
 //! [`MmioMapper`](tairix_abi::MmioMapper),
 //! and [`VirtioHost`](tairix_abi::driver::virtio::VirtioHost) over a small
 //! table of kernel-issued grants, resolving a driver's requested
-//! `(phys_base, len)` window to the grant that covers it and mapping it once.
+//! `(phys_base, len)` window to the grant that covers it and mapping just that
+//! part of it, afresh for each window.
 //!
 //! # Not a privileged path
 //!
@@ -64,7 +65,7 @@ pub mod irqline;
 mod supplier;
 mod syscalls;
 
-pub use host::{GrantedResource, RtDriverHost, MAX_GRANTS};
+pub use host::{GrantedResource, RtDriverHost, WindowGrant, MAX_GRANTS};
 pub use supplier::{refusal, Recorder, RtSupplier, Supplier, SupplierHost};
 pub use syscalls::{DmaRelease, GrantSyscalls, RtDmaRelease, RtGrantSyscalls};
 

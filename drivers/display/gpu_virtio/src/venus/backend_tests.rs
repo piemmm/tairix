@@ -3716,9 +3716,9 @@ fn a_zero_fill_answered_late_holds_its_slot_until_its_number_is_read() {
         &rig.threads,
     )
     .expect("the host served");
-    let context = Arc::new(super::make_context(&core).expect("a context"));
-    let first = super::allocate(&context, 0, 4096).expect("device-local memory");
-    let second = super::allocate(&context, 0, 4096).expect("device-local memory");
+    let context = Arc::new(super::make_context(&core).expect("a context").0);
+    let (first, _) = super::allocate(&context, 0, 4096).expect("device-local memory");
+    let (second, _) = super::allocate(&context, 0, 4096).expect("device-local memory");
     let zero = |memory: &super::VenusMemory| {
         let (context, buffer) = (Arc::clone(&context), memory.buffer);
         std::thread::spawn(move || super::zero_device(&context, buffer))
@@ -3796,18 +3796,235 @@ fn nothing_joins_the_queue_of_a_context_lost_or_ended() {
         spans: tairix_collections::RangeMap::new(),
         free_commands: Default::default(),
         pending: VecDeque::new(),
+        releases: VecDeque::new(),
         in_flight: 0,
         next_seq: 0,
         lost: false,
         ended: false,
         waiting: None,
     };
-    assert_eq!(state.admits(), Admits::Room);
+    let jobs: fn(&mut ContextState) -> &mut VecDeque<_> = |state| &mut state.pending;
+    let releases: fn(&mut ContextState) -> &mut VecDeque<_> = |state| &mut state.releases;
+    assert_eq!(
+        (state.admits(jobs), state.admits(releases)),
+        (Admits::Room, Admits::Room)
+    );
     state.lost = true;
-    assert_eq!(state.admits(), Admits::Gone);
+    assert_eq!(
+        (state.admits(jobs), state.admits(releases)),
+        (Admits::Gone, Admits::Gone)
+    );
     state.lost = false;
     state.ended = true;
-    assert_eq!(state.admits(), Admits::Gone);
+    assert_eq!(
+        (state.admits(jobs), state.admits(releases)),
+        (Admits::Gone, Admits::Gone)
+    );
+}
+
+/// The memory objects the host holds, across every context.
+fn host_memories(state: &HostState) -> usize {
+    state
+        .contexts
+        .iter()
+        .flat_map(|(_, host)| host.objects.values())
+        .filter(|object| matches!(object, Object::Memory { .. }))
+        .count()
+}
+
+/// `size` bytes of memory type `memory_type` in `context`.
+fn memory_of(context: &tairix_gpu::Context, memory_type: u32, size: u64) -> tairix_gpu::Allocation {
+    context
+        .allocate(&AllocationDesc { size, memory_type })
+        .expect("memory")
+}
+
+#[test]
+fn memory_stays_charged_until_the_host_has_freed_it() {
+    let rig = Rig::new();
+    let device = rig.device();
+    let context = context(&device);
+    let size = 4096;
+    let memory = memory_of(&context, 0, size);
+    let made = host_memories(&rig.host.state.lock().expect("unpoisoned"));
+    rig.pause();
+    drop(memory);
+    rig.wait_for(|state| state.held == 1);
+    assert_eq!(
+        context.memory_used().allocations,
+        size,
+        "charged while its free waits on the host"
+    );
+    rig.resume();
+    // Answered after the free on the one thread answering both, in order.
+    let next = memory_of(&context, 0, size);
+    assert_eq!(
+        context.memory_used().allocations,
+        size,
+        "given back as the host freed it"
+    );
+    assert_eq!(
+        host_memories(&rig.host.state.lock().expect("unpoisoned")),
+        made
+    );
+    drop((next, context, device));
+    let_go(&rig.finish());
+}
+
+#[test]
+fn a_free_is_carried_out_while_a_job_waits_for_room_in_the_job_area() {
+    let rig = Rig::new();
+    let device = rig.device();
+    let context = context(&device);
+    let size = 4096;
+    // Device-local memory is zeroed on the first queue, so it is made before
+    // that queue's answers are withheld.
+    let freed = memory_of(&context, 0, size);
+    let (written, target) = buffer(&context, 1, MAX_UPDATE_BYTES as u64);
+    let mut commands = context.command_buffer();
+    commands
+        .update_buffer(&target, 0, &vec![7; MAX_UPDATE_BYTES])
+        .expect("recorded");
+    rig.withhold(ring(0).expect("a ring"));
+    // Each job is one part, held with the host until its ring is let go: the
+    // job area holds three, so the fourth waits for room.
+    let fences: Vec<_> = (0..4)
+        .map(|_| queued(&context, (0, 0), &commands, SECOND).expect("submitted"))
+        .collect();
+    let (used, held) = (
+        context.memory_used().allocations,
+        host_memories(&rig.host.state.lock().expect("unpoisoned")),
+    );
+    drop(freed);
+    // Host-visible memory is made by exchanges alone, answered after the free.
+    let next = memory_of(&context, 1, size);
+    let (kept, memories) = {
+        let state = rig.host.state.lock().expect("unpoisoned");
+        (state.kept, host_memories(&state))
+    };
+    assert_eq!(kept, 3, "the fourth job still waits for room");
+    assert_eq!(memories, held, "freed, and the next made");
+    assert_eq!(context.memory_used().allocations, used);
+    rig.let_ring_go();
+    for fence in fences {
+        fence.wait(SECOND).expect("ran");
+    }
+    let mut seen = [0u8; 1];
+    written.read(0, &mut seen).expect("read");
+    assert_eq!(seen, [7]);
+    drop((next, commands, written, target, context, device));
+    let_go(&rig.finish());
+}
+
+#[test]
+fn a_release_is_sent_however_full_the_job_area_is() {
+    let rig = Rig::new();
+    let core = bring_up(
+        Arc::clone(&rig.desk),
+        Arc::clone(&rig.host.shared),
+        &rig.threads,
+    )
+    .expect("brought up");
+    let context = Arc::new(make_context(&core).expect("a context").0);
+    let sent = {
+        let mut state = context.state.lock();
+        let jobs = super::JOBS_AT as u64..super::SHARED_BYTES as u64;
+        let whole = jobs.end - jobs.start;
+        assert!(matches!(state.spans.place(jobs, whole, ()), Ok(Some(_))));
+        state.releases.push_back(super::Freeing {
+            commands: vec![0; 64],
+            upkeep: super::Owing::default(),
+        });
+        super::next_part(&context, &mut state)
+    };
+    let (_, span, on, then) = sent.expect("sent");
+    drop(then);
+    assert!(span.start >= super::RELEASES_AT as u64 && span.end <= super::JOBS_AT as u64);
+    assert_eq!(on, 0, "on the ring answered as it is decoded");
+    drop((context, core));
+    let_go(&rig.finish());
+}
+
+#[test]
+fn memory_a_lost_context_lets_go_stays_charged_until_the_context_goes() {
+    // What the heap holds once the context and its memory are gone.
+    let left = |lost: bool| {
+        let rig = Rig::new();
+        let device = rig.device();
+        let context = context(&device);
+        let (memory, target) = buffer(&context, 0, 4096);
+        let mut commands = context.command_buffer();
+        commands.fill_buffer(&target, 0, 64, 1).expect("recorded");
+        if lost {
+            rig.misbehave(Misbehaviour::RefuseSubmits);
+        }
+        let ran = submit(&context, &commands);
+        rig.misbehave(Misbehaviour::Nothing);
+        assert_eq!(matches!(ran, Err(Error::Lost(_))), lost, "{ran:?}");
+        if lost {
+            // The model hears of the loss before the backend acts on it.
+            rig.wait_for(|state| state.contexts.iter().count() == 0);
+        }
+        drop((commands, target));
+        let (used, held) = (context.memory_used(), device.heap_taken());
+        drop(memory);
+        if lost {
+            // The device lets it go only as the context ends.
+            assert_eq!(context.memory_used(), used, "kept to the context's limit");
+            assert_eq!(device.heap_taken(), held, "and to the heap");
+        }
+        drop(context);
+        let_go(&rig.finish());
+        device.heap_taken()
+    };
+    assert_eq!(left(true), left(false), "given back as the context went");
+}
+
+#[test]
+fn a_lost_context_is_held_until_the_host_has_ended_it() {
+    let rig = Rig::new();
+    let core = bring_up(
+        Arc::clone(&rig.desk),
+        Arc::clone(&rig.host.shared),
+        &rig.threads,
+    )
+    .expect("brought up");
+    let context = Arc::new(make_context(&core).expect("a context").0);
+    rig.pause();
+    lose(&context);
+    rig.wait_for(|state| state.held == 1);
+    let held = Arc::downgrade(&context);
+    drop(context);
+    assert!(
+        held.upgrade().is_some(),
+        "what pays for it is not let go while the host holds it"
+    );
+    rig.resume();
+    drop(core);
+    let host = rig.finish();
+    assert!(held.upgrade().is_none(), "let go once ended");
+    let_go(&host);
+}
+
+#[test]
+fn a_pipeline_refused_before_anything_is_made_holds_up_no_release() {
+    let rig = Rig::new();
+    let device = rig.device();
+    let context = context(&device);
+    rig.host.state.lock().expect("unpoisoned").refuse_submit_in = Some(0);
+    assert!(matches!(
+        pass(&context, fill::SPIRV),
+        Err(Error::OutOfMemory)
+    ));
+    let (pipeline, layout) = pass(&context, fill::SPIRV).expect("the context goes on");
+    // Made by exchanges alone, answered after the module's release.
+    let next = memory_of(&context, 1, 64);
+    assert!(
+        pipeline_settled(&rig.host.state.lock().expect("unpoisoned")),
+        "the module let go once the pipeline is made"
+    );
+    drop((next, pipeline, layout, context, device));
+    let_go(&rig.finish());
 }
 
 #[test]
@@ -3921,7 +4138,7 @@ fn a_waited_exchange_is_released_by_its_context_s_loss_and_a_lost_one_asks_nothi
         &rig.threads,
     )
     .expect("brought up");
-    let context = Arc::new(make_context(&core).expect("a context"));
+    let context = Arc::new(make_context(&core).expect("a context").0);
     // Queue 0's ring answers nothing, as a queue behind a dispatch the host
     // cannot stop.
     rig.withhold(ring(0).expect("a ring"));
@@ -3961,7 +4178,7 @@ fn an_exchange_is_ordered_under_the_lock_its_context_s_loss_is_marked_under() {
         &rig.threads,
     )
     .expect("brought up");
-    let context = Arc::new(make_context(&core).expect("a context"));
+    let context = Arc::new(make_context(&core).expect("a context").0);
     let held = Arc::new(StdMutex::new(Vec::new()));
     {
         let (context, held) = (Arc::downgrade(&context), Arc::clone(&held));

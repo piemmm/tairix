@@ -34,6 +34,9 @@ struct FollowSource {
     /// The watched parent-directory handle (name follow only), so a create
     /// or rename in the directory wakes the engine at once.
     dir: Option<u64>,
+    /// Whether a change to `handle` wakes the engine; a refused watch leaves
+    /// the source to the bounded re-check.
+    watched: bool,
     /// Identity of the currently open node, for rotation detection.
     id: FileId,
     /// Bytes already emitted (the next read offset).
@@ -146,7 +149,9 @@ fn follow_loop(
     active: &mut Option<usize>,
 ) -> Result<(), TailError> {
     loop {
-        watcher.block(follow_timeout(job, mode, sources));
+        watcher
+            .block(follow_timeout(job, mode, sources))
+            .map_err(TailError::Wait)?;
         for i in 0..sources.len() {
             poll_source(
                 job,
@@ -186,12 +191,13 @@ fn follow_loop(
 }
 
 /// The wait timeout for one follow cycle: the `--sleep-interval` when a
-/// bounded re-check is needed (a `--pid` to poll, a currently-missing name
-/// to retry, or a name follow with no directory-watch wake source),
-/// otherwise no timeout — the change wait source alone wakes the loop.
+/// bounded re-check is needed (a `--pid` to poll, a currently-missing or
+/// unwatched name to re-check, or a name follow with no directory-watch wake
+/// source), otherwise no timeout — the change wait source alone wakes the
+/// loop.
 fn follow_timeout(job: &Job, mode: Follow, sources: &[FollowSource]) -> u64 {
     let needs_poll = job.pid.is_some()
-        || sources.iter().any(|s| s.handle.is_none())
+        || sources.iter().any(|s| s.handle.is_none() || !s.watched)
         || (mode == Follow::Name && sources.iter().any(|s| s.dir.is_none()));
     if needs_poll {
         job.sleep_ns
@@ -224,7 +230,7 @@ fn poll_source(
         match watcher.open(&sources[i].path) {
             Ok(handle) => {
                 let id = watcher.meta(handle).map_or(FileId::NONE, |m| m.id);
-                let _ = watcher.watch(handle);
+                sources[i].watched = watcher.watch(handle).is_ok();
                 sources[i].handle = Some(handle);
                 sources[i].id = id;
                 sources[i].offset = 0;
@@ -325,7 +331,7 @@ fn reopen_rotated(
                 watcher.close(old);
             }
             let id = watcher.meta(handle).map_or(FileId::NONE, |m| m.id);
-            let _ = watcher.watch(handle);
+            sources[i].watched = watcher.watch(handle).is_ok();
             sources[i].handle = Some(handle);
             sources[i].id = id;
             sources[i].offset = 0;
@@ -396,16 +402,17 @@ fn open_and_emit_initial(
     sources: &mut Vec<FollowSource>,
 ) -> Result<(bool, u64), TailError> {
     // The parent-directory watch (name follow) makes a rotation wake the
-    // engine immediately; a failure to open it is non-fatal (the loop still
-    // re-checks on its bounded timeout).
+    // engine immediately; a failure to open or watch it is non-fatal (the
+    // loop still re-checks on its bounded timeout).
     let dir = if mode == Follow::Name {
-        match watcher.open_dir(dir_name(path)) {
-            Ok(d) => {
-                let _ = watcher.watch(d);
+        watcher.open_dir(dir_name(path)).ok().and_then(|d| {
+            if watcher.watch(d).is_ok() {
                 Some(d)
+            } else {
+                watcher.close(d);
+                None
             }
-            Err(_) => None,
-        }
+        })
     } else {
         None
     };
@@ -437,11 +444,11 @@ fn open_and_emit_initial(
             }
             engine.finish(out).map_err(TailError::Output)?;
             let id = watcher.meta(handle).map_or(FileId::NONE, |m| m.id);
-            let _ = watcher.watch(handle);
             sources.push(FollowSource {
                 path: String::from(path),
                 handle: Some(handle),
                 dir,
+                watched: watcher.watch(handle).is_ok(),
                 id,
                 offset,
                 unchanged: 0,
@@ -460,6 +467,7 @@ fn open_and_emit_initial(
                 path: String::from(path),
                 handle: None,
                 dir,
+                watched: false,
                 id: FileId::NONE,
                 offset: 0,
                 unchanged: 0,
@@ -482,6 +490,7 @@ mod tests {
 
     use super::run_follow;
     use crate::command::{parse, Command, Follow, Job};
+    use crate::error::TailError;
     use crate::io::{Input, Meta, Output, Watcher};
 
     fn fid(node: u64) -> FileId {
@@ -514,6 +523,11 @@ mod tests {
         next_handle: RefCell<u64>,
         script: RefCell<Vec<Mutation>>,
         step: RefCell<usize>,
+        refuse_watches: bool,
+        /// What a `block()` past the script answers, which ends a follow
+        /// with no `--pid`.
+        end_with: Option<Errno>,
+        timeouts: RefCell<Vec<u64>>,
     }
 
     impl FakeWatcher {
@@ -531,6 +545,9 @@ mod tests {
                 next_handle: RefCell::new(1),
                 script: RefCell::new(script),
                 step: RefCell::new(0),
+                refuse_watches: false,
+                end_with: None,
+                timeouts: RefCell::new(Vec::new()),
             }
         }
 
@@ -615,17 +632,27 @@ mod tests {
         }
 
         fn watch(&self, _handle: u64) -> Result<(), Errno> {
+            if self.refuse_watches {
+                return Err(Errno::LimitExceeded);
+            }
             Ok(())
         }
 
         fn unwatch(&self, _handle: u64) {}
 
-        fn block(&self, _timeout_ns: u64) {
+        fn block(&self, timeout_ns: u64) -> Result<(), Errno> {
+            self.timeouts.borrow_mut().push(timeout_ns);
             let step = *self.step.borrow();
-            if let Some(m) = self.script.borrow().get(step) {
-                self.apply(m);
+            match self.script.borrow().get(step) {
+                Some(m) => self.apply(m),
+                None => {
+                    if let Some(refused) = self.end_with {
+                        return Err(refused);
+                    }
+                }
             }
             *self.step.borrow_mut() = step + 1;
+            Ok(())
         }
 
         fn pid_alive(&self, _pid: u64) -> bool {
@@ -683,6 +710,50 @@ mod tests {
             out_bytes,
             String::from_utf8(err_bytes).expect("stderr utf8"),
         )
+    }
+
+    #[test]
+    fn a_source_whose_watch_is_refused_is_re_checked_on_the_sleep_interval() {
+        let (job, mode) = job(&["-f", "-n", "1", "f"]);
+        let watcher = FakeWatcher {
+            refuse_watches: true,
+            end_with: Some(Errno::Interrupted),
+            ..FakeWatcher::new(
+                &[("f", 10, b"a\n")],
+                std::vec![Mutation::Append("f", b"b\n")],
+            )
+        };
+        let (out, err) = (Sink::default(), Sink::default());
+        assert_eq!(
+            run_follow(&job, mode, &watcher, &NoStdin, &out, &err),
+            Err(TailError::Wait(Errno::Interrupted))
+        );
+        assert_eq!(*out.0.borrow(), b"a\nb\n");
+        assert_eq!(*watcher.timeouts.borrow(), [job.sleep_ns, job.sleep_ns]);
+    }
+
+    #[test]
+    fn a_failed_wait_ends_the_follow_with_its_reason() {
+        let (job, mode) = job(&["-f", "f"]);
+        let watcher = FakeWatcher {
+            end_with: Some(Errno::NotFound),
+            ..FakeWatcher::new(&[("f", 10, b"x\n")], std::vec![])
+        };
+        let (out, err) = (Sink::default(), Sink::default());
+        let failed = run_follow(&job, mode, &watcher, &NoStdin, &out, &err);
+        assert_eq!(failed, Err(TailError::Wait(Errno::NotFound)));
+        assert_eq!(
+            *watcher.timeouts.borrow(),
+            [u64::MAX],
+            "a watched file is waited on for its change alone"
+        );
+        assert_eq!(
+            failed.map_err(|reason| reason.to_string()),
+            Err(alloc::format!(
+                "error waiting for changes: {}",
+                Errno::NotFound
+            ))
+        );
     }
 
     #[test]

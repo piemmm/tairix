@@ -598,7 +598,6 @@ mod program {
         let mut service = unstarted.start(stored, network);
 
         let mut scratch = vec![0u8; SocketDatagram::MAX_WIRE_LEN];
-        let mut token = 0u64;
         loop {
             let now = tairix_rt::clock_get();
             let due = service
@@ -616,8 +615,7 @@ mod program {
                 // PID 1 audits the exit.
                 None => return 0,
             };
-            let waited = tairix_rt::waitset_wait(set.handle(), timeout, &mut token);
-            if waited != 0 && Errno::from_syscall(waited) != Errno::TimedOut {
+            let Ok(woken) = tairix_rt::waitset_wait(set.handle(), timeout) else {
                 // A dead wait-set would degrade the loop into a busy poll;
                 // exit fail-loud instead and let PID 1 relaunch the service.
                 record(
@@ -626,11 +624,11 @@ mod program {
                     "timed: the reactor wait-set failed",
                 );
                 return EXIT_UNAVAILABLE;
-            }
-            reactor.woken(match (waited, token) {
-                (0, CONFIG_TOKEN) => Woken::Configuration,
-                (0, MOUNTS_TOKEN) => Woken::Mounts,
-                (0, NETWORK_TOKEN) => Woken::Network,
+            };
+            reactor.woken(match woken {
+                Some(CONFIG_TOKEN) => Woken::Configuration,
+                Some(MOUNTS_TOKEN) => Woken::Mounts,
+                Some(NETWORK_TOKEN) => Woken::Network,
                 _ => Woken::Other,
             });
             let stored = take_readings(&mut reactor, &set);

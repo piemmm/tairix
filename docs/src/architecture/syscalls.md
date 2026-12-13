@@ -95,7 +95,7 @@ release onward the table is frozen and new behaviour ships as `abi-v2`.
 |  39 | `msi_alloc`    | `user_ptr` (vector out), `len`          | `u64` (handle) | `CAP_IRQ_BIND`  | yes     |
 |  40 | `shm_create`   | `len`, `user_ptr` (base out)            | `u64` (handle) | `CAP_SHM`       | yes     |
 |  41 | `shm_map`      | `Handle` (region), `user_ptr` (len out) | `u64` (base)   | `CAP_SHM`       | yes     |
-|  42 | `shm_unmap`    | `u64 base`, `len`                       | `errno`        | —               | no      |
+|  42 | `shm_unmap`    | `u64 base`                              | `errno`        | —               | no      |
 |  43 | `waitset_create` | —                                     | `Handle` (set) | —               | no      |
 |  44 | `waitset_ctl`  | `Handle` (set), `u32 op`, `u32 kind`, `u64 id`, `u64 token` | `errno` | —     | no      |
 |  45 | `waitset_wait` | `Handle` (set), `u64 timeout_ns`, `user_ptr` (token out) | `errno` | —        | no      |
@@ -185,7 +185,7 @@ release onward the table is frozen and new behaviour ships as `abi-v2`.
 | 130 | `peer_watch`   | `u32 op`, `user_ptr` (instance), `len`  | `errno`       | —                       | no      |
 | 131 | `call_peer_node` | `IpcEndpoint`, `Handle` (ticket), `user_ptr` (node out), `len` | `u64` (bytes) | —            | no      |
 | 132 | `fd_redeem_from` | `Handle` (grant), `*const ProcId grantor`, `usize len` | `u64` (fd) | —                 | yes     |
-| 133 | `shm_map_from` | `Handle` (grant), `*const ProcId grantor`, `usize len`, `user_ptr` (len out) | `u64` (base) | `CAP_SHM` | yes |
+| 133 | `shm_map_from` | `Handle` (grant), `*const ProcId grantor`, `usize len`, `usize most`, `user_ptr` (len out) | `u64` (base) | `CAP_SHM` | yes |
 | 134 | `touch_inject` | `u64 seat`, `user_ptr` (frame), `len`   | `u64` (bytes) | `CAP_INPUT_INJECT` | no |
 | 135 | `touch_read`   | `u64 seat`, `user_ptr` (buf), `len`     | `u64` (bytes) | `CAP_INPUT_READ` | no    |
 | 136 | `fs_watch`     | `u32 fd`, `u64 latency_ns`              | `errno`       | — (as `fs_readdir`) | no |
@@ -230,7 +230,7 @@ release onward the table is frozen and new behaviour ships as `abi-v2`.
 | 175 | `mmio_unmap` | `u64 base` | `errno` | — (the caller's own window) | no |
 | 176 | `call_destroy` | `IpcEndpoint` (own endpoint) | `errno` | — (the caller's own endpoint) | yes |
 | 177 | `fd_dup` | `u32 fd` (own descriptor) | `u64` (fd) | — (the caller's own table) | no |
-| 178 | `dma_context_create` | `Handle` (`Dma` grant), `u64 reach` | `u64` (context handle) | `CAP_MEM_DMA` | yes |
+| 178 | `dma_context_create` | `Handle` (`Dma` grant), `u64 reach`, `*mut u64 charged` | `u64` (context handle) | `CAP_MEM_DMA` | yes |
 | 179 | `dma_context_select` | `Handle` (context) | `errno` | `CAP_MEM_DMA` | no |
 | 180 | `dma_context_end` | `Handle` (context) | `errno` | `CAP_MEM_DMA` | yes |
 | 181 | `device_reset` | — | `errno` | `CAP_MEM_DMA` | yes |
@@ -907,34 +907,41 @@ no window at all.
 
 A device whose own translation unit makes its owner's domains current in
 turn — the Raspberry Pi 4's GPU (`plans/GPU.md` GP9.4) — is driven through
-four more calls, each on the caller's own node. `dma_context_create`
-(no. 178) makes a context from the driver's `Dma` grant: a domain of device
-addresses below a stated reach, its table charged against the driver's
-address-space limit until its grant leaves the table — ended, or revoked
-with the node — answered as a `DmaContext` grant that `dma_alloc`,
-`shm_create_dma` and `dma_free` take in the `Dma` grant's place, a carve
-mapping into that domain under the grant it was made from. The first domain
-is charged likewise, once, at the driver's first carve, select or reset,
-until the driver ends or its node leaves the tree; a call that cannot be
-charged is refused with `OutOfRange` and makes nothing. `dma_context_select`
-(no. 179) makes one current, the `Dma` grant naming the first, the device's
-traffic drained once and the faults the last one raised recorded; a switch
-that fails, or one asked of a device whose stream the kernel silenced for a
-fault storm, leaves its memory traffic reaching nothing, every select
-answering `DeviceFault`, until a reset, and one the heap cannot record
-answers `OutOfMemory`, the device untouched. `dma_context_end` (no. 180) ends
-one neither current, still mapping a carve, nor perhaps walked after a switch
-that failed, what was freed from it confirmed gone first, crediting its
-charge back, and every context ends with its driver. `device_reset`
-(no. 181) cycles the reset the kernel holds for the device — the first
-powers it — and brings it back with no context current. The kernel holds
-such a device in reset from its driver's load, so the driver maps no device
-window until a reset answers (`mmio_map` answers `DeviceOffline`), none
-while one runs (`Busy`), and none again after one that did not; the reset
-is refused while the caller maps any. No access of the driver's meets a
-stopped bridge, and no thread of it drives the device before its unit is
-back. A node whose unit does not make its domains current in turn is
-refused each with `NotSupported`.
+four more calls, each on the caller's own node. `dma_context_create` (no.
+178) makes a context from the driver's `Dma` grant: a domain of device
+addresses below all the table a stated reach needs holds — at least that
+reach, short of it only past what the unit reaches — its table charged
+against the driver's address-space limit until its grant leaves the table —
+ended, or revoked with the node — and the bytes it costs written to
+`charged` before anything is charged or made, so a driver can charge them to
+the client it makes the context for, answered as a `DmaContext` grant that
+`dma_alloc`, `shm_create_dma` and `dma_free` take in the `Dma` grant's
+place, a carve mapping into that domain under the grant it was made from.
+The first domain is charged likewise, once, at the driver's first carve,
+context, select or reset, until the driver ends or its node leaves the tree;
+a call that cannot be charged is refused with `OutOfRange` and makes
+nothing. `dma_context_select` (no. 179) makes one current, the `Dma` grant
+naming the first, the device's traffic drained once and the faults the last
+one raised recorded; a switch that fails, or one whose stream the kernel
+silenced for a fault storm before it is answered, found by its own drain or
+another's, leaves its memory traffic reaching nothing, every select
+answering `DeviceFault`, until a reset; one the heap cannot record answers
+`OutOfMemory`, the device untouched; and one another call switched past, or
+reset, before it was confirmed answers `Busy`. `dma_context_end` (no. 180)
+ends one neither current, still mapping a carve, nor perhaps walked after a
+switch that failed (`Busy`), what was freed from it confirmed gone first,
+crediting its charge back; one whose unit cannot confirm it, or what was
+freed from it, gone answers `DeviceFault` and stays, for a later call to
+end, and every context ends with its driver. `device_reset` (no.
+181) cycles the reset the kernel holds for the device — the first powers it
+— and brings it back with no context current. The kernel holds such a device
+in reset from its driver's load, so the driver maps no device window until a
+reset answers (`mmio_map` answers `DeviceOffline`), none while one runs
+(`Busy`), and none again after one that did not; the reset is refused while
+the caller maps any. No access of the driver's meets a stopped bridge, and
+no thread of it drives the device before its unit is back. A node whose unit
+does not make its domains current in turn is refused each with
+`NotSupported`.
 
 `mmio_unmap` (no. 175) takes back a window `mmio_map` mapped, so a
 device's memory region larger than the driver's device window is used a
@@ -1116,8 +1123,9 @@ answered — no driver can publish that mark — and it holds `CAP_MEM_DMA`, sin
 its device reads the console. The kernel carves a zeroed, physically
 contiguous block for `width` × `height` under the caller's `Dma` grant, below
 the device's `reach`: below the grant's window, which must start at the
-bottom of memory, for an untranslated device, and mapped into its domain for
-a translated one. It moves the console onto the block, re-cut to that size,
+bottom of memory, for an untranslated device, and for a translated one with
+the console's pages, and none of the block past them, mapped into its domain.
+It moves the console onto the block, re-cut to that size,
 and writes one `HostedConsole` — the block's device address and stride — into
 `(buf, len)`. A console still on a screen the firmware lit moves only once
 the boot has handed it to `login`, and the call waits until then: the
@@ -1127,7 +1135,7 @@ The block outlives the driver: another call at the same size — a restarted
 driver's — answers the same block, mapped for its own instance, and another
 size is `Busy` until the block is relinquished, since the device may still
 read it. `NotFound` with no console to host, `LengthOutOfRange` for a size no
-glyph fits, `OutOfRange` for a block the device cannot reach, and
+glyph fits, `OutOfRange` for a console the device cannot reach, and
 `OutOfMemory` with none to be had leave the console where it was.
 
 From then on the rows the console paints are owed to the driver instance it
@@ -1596,7 +1604,11 @@ the kernel minted the caller itself — its node's region, or one it made — an
 `shm_map_from` (no. 133) maps a delegated one only when the caller names the
 instance that delegated it: the attested client the request came from. A handle
 that instance did not delegate answers `NotFound`, exactly like one that does
-not exist. Two grantors of one region hold two handles. Both take a `len_out`
+not exist. The caller also names `most`, the bytes its request needs: a region
+spanning more pages than that answers `LengthOutOfRange` before anything is
+mapped or held, so no client can have a server map, and keep resident, more
+than the request it made. Two grantors of one region hold two handles. Both
+take a `len_out`
 user pointer and, alongside the mapped base they return, write the region's
 byte length — the kernel's own record of the region, never the granting task's
 claim — so a server sizes its view of the shared bytes from the kernel's answer
@@ -1655,7 +1667,9 @@ without the client ever naming an address.
 `shm_create_dma(handle, len, reach, id_out, device_out)` is `shm_create` for
 memory a DMA master reaches. The caller presents one of its own `Dma` grants;
 the kernel carves one physically contiguous, power-of-two block below the
-grant's addressing limit narrowed to `reach`, as `dma_alloc` does — or, on a
+grant's addressing limit narrowed to `reach`, as `dma_alloc` does, whose
+region is the request's pages from its base, the rest of the block mapped
+nowhere and zeroed again when the block is freed — or, on a
 translated node, the request's pages wherever frames are free, mapped end to
 end at one IOVA — zeroes it and cleans it to memory, maps it as `dma_alloc`
 maps a carve for the same device (`SharedMemory::dma`: marked `DMA`, and

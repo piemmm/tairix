@@ -234,9 +234,12 @@ unit whose stream the tree does not name has its DMA blocked — the failure is
 closed, never an untranslated escape.
 
 **x86_64 (DMAR).** `kernel/arch/x86_64` locates and validates the DMAR, decodes
-every remapping structure, and emits one `Iommu` node per DRHD. A DRHD's
-register window is sized from its `Size` field. Device scopes are resolved to
-source ids by walking each scope's path through the bridges' secondary bus
+every remapping structure, and emits one `Iommu` node per DRHD, stating the
+DMAR's host address width: an entry's or register's bits past it are
+reserved, so the family names no frame past it, and a node stating none is
+not taken over. A DRHD's register window is sized from its `Size` field.
+Device scopes are resolved to source ids by walking each scope's path
+through the bridges' secondary bus
 numbers; an `INCLUDE_PCI_ALL` unit covers every function of its segment no
 other unit claims. Each RMRR becomes an `IommuReserved` per scoped endpoint on
 the unit that covers it. Each kernel-probed PCI function gains the
@@ -286,7 +289,9 @@ decode, or names no describable unit, leaves its segment undescribed.
   alignments allow, unmaps exactly what was mapped (a split is refused, never
   improvised), and returns the tables an unmap emptied so they are freed only
   after the next confirmed sync. Table frames come from the HAL's
-  `PageTableFrames`; a non-coherent walker is served by writing each touched
+  `PageTableFrames`, each drawn below the unit's reach (`TableMemory`), so
+  the unit names every table it walks; a non-coherent walker is served by
+  writing each touched
   line back through the shared DMA-visibility primitive.
 - **The IOVA space.** A buddy allocator over naturally aligned power-of-two
   blocks, top-down below the device's reach, with the page at IOVA 0, the x86
@@ -327,8 +332,9 @@ Scalable mode (for units that lack legacy mode, and for PASID) is IOM10's.
   domain of its owner's generation. `kernel/mem`'s carve calls it after the
   frames are scrubbed and mapped for the CPU, and before anything is returned;
   `dma_free` and a space's teardown call it before any frame is freed.
-- **Reach.** On a translated node the frame allocation takes no physical
-  ceiling: the device's reach constrains the IOVA, not the frame. A translated
+- **Reach.** On a translated node the frame allocation's ceiling is what the
+  units it crosses name; the device's own reach constrains the IOVA, not the
+  frame. A translated
   `dma-ranges` window composed with a unit is refused until an item defines
   the composition.
 - **Kernel floor pools.** The in-kernel floor drivers carve through the same
@@ -369,7 +375,9 @@ Scalable mode (for units that lack legacy mode, and for PASID) is IOM10's.
   address the node's units can name (`DmaPath::Translated`'s `output_limit`,
   the least `Reach::output_limit` among them), so a carve is never refused
   for a frame its unit cannot name while one it can is free; a translated
-  pool carve is drawn below it too. They are mapped end to end into one IOVA block of
+  pool carve is drawn below it too. The hosted console's one contiguous
+  block is mapped as the console's pages alone, tiled by aligned blocks
+  largest first. They are mapped end to end into one IOVA block of
   the total's rounded-up order (`Domain::map` over `FrameRun`s). The order
   keeps every block at a multiple of its own size, so its leaves are as large
   as an aligned buddy carve's; a run that is not naturally aligned, out of
@@ -593,6 +601,8 @@ holds a group at a time.
 ## 8. IOM12–IOM18 — the other families
 
 - **AMD-Vi.** The unit is a PCI function whose register base IVRS names; its
+  node states the physical address size `IVinfo` gives, past which the family
+  names no frame, and one stating none is not taken over. Its
   faults are that function's own MSI, never remapped. The device table covers
   all 65536 ids, each entry blocking until a domain is attached: a request
   from an id past a shorter table is not one the format promises to refuse,

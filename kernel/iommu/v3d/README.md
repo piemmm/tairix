@@ -33,10 +33,11 @@ translation unit whose one master is that GPU (`plans/GPU.md` GP9.4):
   and any past them counted lost; a stream the kernel silences stays so, no
   domain made current, until the GPU is next held.
 
-Bound to the master keyed `compatible "brcm,2711-v3d"` (`COMPATIBLE`), its
-registers the page at `0x1000` of the window named `hub`. The register and
-entry facts are Linux's `v3d` (GPL-2.0+) reading; the Pi verifies them with
-GP9.5.
+Bound to the master keyed `compatible "brcm,2711-v3d"` (`COMPATIBLE`, the
+identity `lib/partids` defines for the port and the driver too), its registers
+the page at `0x1000` of the window named `hub`. The register and entry facts
+are read from the GPL-2.0+ `v3d` driver; the Pi verifies them with GP9.6's
+run.
 
 ## Stability tier
 

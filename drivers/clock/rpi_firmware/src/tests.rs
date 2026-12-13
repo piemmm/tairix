@@ -264,6 +264,7 @@ const fn instance(byte: u8) -> ProcId {
 const HDMI0: ProcId = instance(1);
 const HDMI1: ProcId = instance(2);
 const HVS: ProcId = instance(3);
+const GPU: ProcId = instance(4);
 
 fn endpoint() -> u64 {
     CLOCK_CONTROLLER_ENDPOINTS.endpoint(6)
@@ -298,6 +299,7 @@ fn the_linked_clocks_are_floored_and_each_link_reaches_only_its_own() {
     assert_eq!(clocks.served(&[FirmwareClock::Core.as_u32()]), Some(0));
     assert_eq!(clocks.served(&[FirmwareClock::M2mc.as_u32()]), Some(1));
     assert_eq!(clocks.served(&[FirmwareClock::PixelBvb.as_u32()]), Some(2));
+    assert_eq!(clocks.served(&[FirmwareClock::V3d.as_u32()]), Some(3));
     for unserved in [
         &[FirmwareClock::Arm.as_u32()][..],
         &[FirmwareClock::Emmc2.as_u32()],
@@ -315,6 +317,23 @@ fn the_linked_clocks_are_floored_and_each_link_reaches_only_its_own() {
         "the ARM clock is the frequency mechanism's"
     );
     assert_eq!(channel.firmware().arm.hz, 600_000_000);
+}
+
+/// The GPU's driver holds its clock at a floor while it works, and its
+/// release lets the clock back to the rate it had.
+#[test]
+fn the_gpu_clock_is_held_at_its_floor_and_rests_where_it_was() {
+    let channel = MockChannel::new(MockFirmware::healthy());
+    let mut rig = Rig::new(
+        LinkedClocks::new(&channel).expect("the firmware reports the ranges"),
+        endpoint(),
+        &[(GPU, link(FirmwareClock::V3d, 0))],
+    );
+    let v3d = link(FirmwareClock::V3d, 0);
+    assert_eq!(rig.floor(GPU, v3d, 500_000_000), Ok(500_000_000));
+    assert_eq!(channel.firmware().v3d.hz, 500_000_000);
+    assert_eq!(rig.release(GPU, v3d), Ok(()));
+    assert_eq!(channel.firmware().v3d.hz, 250_000_000);
 }
 
 #[test]

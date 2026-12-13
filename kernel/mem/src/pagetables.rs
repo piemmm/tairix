@@ -37,7 +37,9 @@ use crate::phys::PhysMap;
 /// Each [`PageTableFrames::alloc_table`] draws one physical frame from
 /// the allocator, maps it through the direct [`PhysMap`], zeroes it, and
 /// hands the port both the physical address (for the parent PTE / root
-/// register) and a `'static` mutable view of its entries.
+/// register) and a `'static` mutable view of its entries. A placed draw,
+/// [`PageTableFrames::alloc_table_under`] or a block, comes from below its
+/// ceiling.
 ///
 /// Both references are `'static`: in production the [`FrameAllocator`]
 /// and the direct map are kernel globals that live for the lifetime of
@@ -68,9 +70,16 @@ impl FrameTableSource {
 
 impl PageTableFrames for FrameTableSource {
     fn alloc_table(&self) -> Option<TableFrame> {
+        self.alloc_table_under(u64::MAX)
+    }
+
+    fn alloc_table_under(&self, ceiling: u64) -> Option<TableFrame> {
         // Deterministic OOM: a full allocator returns `None`, never a
         // panic.
-        let frame = self.frames.alloc(MemoryClass::PageTable).ok()?;
+        let frame = self
+            .frames
+            .alloc_order_under(MemoryClass::PageTable, 0, Some(PhysAddr::new(ceiling)))
+            .ok()?;
         let phys = frame.start().as_u64();
 
         let Some(ptr) = self.phys.translate(PhysAddr::new(phys), PAGE_SIZE) else {
@@ -141,10 +150,10 @@ impl PageTableFrames for FrameTableSource {
         let _ = self.frames.free(Frame::containing(PhysAddr::new(phys)));
     }
 
-    fn alloc_block(&self, order: u32) -> Option<u64> {
+    fn alloc_block(&self, order: u32, ceiling: u64) -> Option<u64> {
         let frame = self
             .frames
-            .alloc_order(MemoryClass::PageTable, order)
+            .alloc_order_under(MemoryClass::PageTable, order, Some(PhysAddr::new(ceiling)))
             .ok()?;
         let phys = frame.start().as_u64();
         let Some(base) = self.block_at(phys, order) else {
@@ -205,9 +214,12 @@ mod tests {
     /// these are in production. One cell per expansion, so no two
     /// concurrently-running tests share a pool.
     macro_rules! fresh_source {
-        () => {{
+        () => {
+            fresh_source!(RAM_BASE, USABLE_PAGES, &[])
+        };
+        ($base:expr, $pages:expr, $reaches:expr) => {{
             static SOURCE: Once<FrameTableSource> = Once::new();
-            let (frames, sim) = frame_backing!(RAM_BASE, USABLE_PAGES);
+            let (frames, sim) = frame_backing!($base, $pages, $reaches);
             let source = SOURCE
                 .call_once_infallible(|| {
                     FrameTableSource::new(frames, sim as &'static (dyn PhysMap + Sync))
@@ -270,7 +282,7 @@ mod tests {
     fn a_block_is_contiguous_aligned_zeroed_and_freed_whole() {
         let (source, frames) = fresh_source!();
         let before = frames.free_frames();
-        let phys = source.alloc_block(2).expect("four frames");
+        let phys = source.alloc_block(2, u64::MAX).expect("four frames");
         assert_eq!(phys % (4 * PAGE_SIZE as u64), 0, "aligned to its size");
         assert_eq!(frames.free_frames(), before - 4);
         let base = source.block_at(phys, 2).expect("mapped");
@@ -281,7 +293,7 @@ mod tests {
         block.fill(0x5A5A);
         source.free_block(phys, 2);
         assert_eq!(frames.free_frames(), before);
-        let again = source.alloc_block(2).expect("the freed block");
+        let again = source.alloc_block(2, u64::MAX).expect("the freed block");
         let base = source.block_at(again, 2).expect("mapped");
         // SAFETY: as above.
         let block = unsafe { core::slice::from_raw_parts(base, words) };
@@ -291,7 +303,28 @@ mod tests {
             None,
             "an address its order does not align names no block"
         );
-        assert_eq!(source.alloc_block(8), None, "more than RAM holds");
+        assert_eq!(source.alloc_block(8, u64::MAX), None, "more than RAM holds");
+    }
+
+    /// A frame placed for a walker narrower than the CPU's lies below its
+    /// ceiling, though ordinary draws take the zone above it first.
+    ///
+    /// Regression: a translation unit's blocks were drawn with no ceiling, so
+    /// a unit naming only 32 bits on a machine with RAM above 4 GiB was given
+    /// tables it cannot name, and refused to take over.
+    #[test]
+    fn a_placed_frame_lies_below_its_ceiling_though_ordinary_draws_go_above() {
+        const LIMIT: u64 = 64 << 20;
+        const SIDE: usize = 16;
+        let base = LIMIT - (SIDE * PAGE_SIZE) as u64;
+        let (source, _frames) = fresh_source!(base, 2 * SIDE, core::slice::from_ref(&(0..LIMIT)));
+        let ordinary = source.alloc_block(0, u64::MAX).expect("a frame");
+        assert!(
+            ordinary >= LIMIT,
+            "an ordinary draw takes the zone above first"
+        );
+        source.free_block(ordinary, 0);
+        conformance::run_placement(source, base, LIMIT);
     }
 
     #[test]

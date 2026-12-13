@@ -315,6 +315,26 @@ fn a_device_raises_only_the_lpis_mapped_for_its_own_events() {
 }
 
 #[test]
+fn each_table_is_drawn_below_what_the_field_naming_it_reaches() {
+    let frames = HostBlocks::default();
+    let model = Model::new(QEMU, &frames);
+    let mut its = taken_over(&model, &frames);
+    let taken = frames.ceilings();
+    assert_eq!(taken[0], PHYS_REACH, "the command queue");
+    assert!(
+        taken.len() > 1 && taken[1..].iter().all(|&ceiling| ceiling == BASER_REACH),
+        "the tables: {taken:x?}"
+    );
+    its.map(0, TARGET, 14, &mut [route(0x08, 0, 8192)])
+        .expect("maps");
+    assert_eq!(
+        frames.ceilings()[taken.len()..],
+        [BASER_REACH, PHYS_REACH],
+        "the device's leaf, then its ITT"
+    );
+}
+
+#[test]
 fn a_two_level_device_table_draws_the_leaf_a_device_s_entry_lives_in() {
     let frames = HostBlocks::default();
     let model = Model::new(QEMU, &frames);

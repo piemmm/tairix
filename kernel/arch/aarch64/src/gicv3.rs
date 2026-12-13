@@ -50,6 +50,10 @@ const GICR_PENDBASER: usize = 0x0078;
 /// set; reads as zero.
 const GICR_PENDBASER_PTZ: u64 = 1 << 62;
 
+/// The exclusive physical address the GIC's table address fields name up
+/// to: the architecture's 52 bits.
+pub(crate) const PHYS_REACH: u64 = 1 << 52;
+
 /// `GICR_PROPBASER` and `GICR_PENDBASER` inner cacheability: Normal memory,
 /// write-back, read- and write-allocate.
 const TABLE_INNER_WRITE_BACK: u64 = 0b111 << 7;
@@ -151,7 +155,7 @@ impl LpiTables {
             return None;
         }
         let property_order = crate::its::order_of(lpis);
-        let properties = frames.alloc_block(property_order)?;
+        let properties = frames.alloc_block(property_order, PHYS_REACH)?;
         let Some(entries) = frames.block_at(properties, property_order) else {
             frames.free_block(properties, property_order);
             return None;
@@ -165,7 +169,7 @@ impl LpiTables {
         }
         crate::paging::clean_range_to_poc(entries as u64, lpis);
         let pending_order = crate::its::order_of(intids / 8).max(PENDING_TABLE_MIN_ORDER);
-        let Some(pending) = frames.alloc_block(pending_order) else {
+        let Some(pending) = frames.alloc_block(pending_order, PHYS_REACH) else {
             frames.free_block(properties, property_order);
             return None;
         };

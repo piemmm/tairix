@@ -80,10 +80,6 @@ fn usable_bits(stage: Stage, mode: usize) -> u32 {
     }
 }
 
-/// Physical address bits an MSI page-table entry can name a file or a
-/// notice's page by.
-const MESSAGE_ADDRESS_BITS: u32 = 56;
-
 /// One RISC-V IOMMU.
 ///
 /// Its directory and queues are never freed: nothing proves the unit stopped
@@ -219,13 +215,8 @@ impl<'f, R: Registers> RiscvUnit<'f, R> {
             // either stage.
             write_only: false,
         };
-        let memory = TableMemory::new(frames, coherence);
-        let silent = IoPageTable::new(
-            RiscvTables { stage },
-            MODE_LEVELS[mode],
-            memory,
-            profile.reach,
-        )?;
+        let memory = TableMemory::new(frames, coherence, profile.reach);
+        let silent = IoPageTable::new(RiscvTables { stage }, MODE_LEVELS[mode], memory)?;
         let directory = Directory::new(&memory, caps.extended_contexts())?;
         let queue = match CommandQueue::new(&memory) {
             Ok(queue) => queue,
@@ -738,7 +729,6 @@ impl<R: Registers> IommuUnit for RiscvUnit<'_, R> {
             RiscvTables { stage: self.stage },
             MODE_LEVELS[self.mode],
             self.memory,
-            self.profile.reach,
         )
         .and_then(|table| self.domains.insert(id, table).map_err(|(err, _table)| err));
         if let Err(err) = made {
@@ -937,8 +927,11 @@ impl<R: Registers> MessageFiles for RiscvUnit<'_, R> {
         file: u64,
         notice: Notice,
     ) -> Result<(), IommuError> {
-        let named =
-            |at: u64, align: u64| at.is_multiple_of(align) && at >> MESSAGE_ADDRESS_BITS == 0;
+        // No wider than `ADDRESS_BITS`, all an MSI entry's address fields hold.
+        let limit = self.profile.reach.output_limit();
+        let named = |at: u64, len: u64| {
+            at.is_multiple_of(len) && at.checked_add(len).is_some_and(|end| end <= limit)
+        };
         if !named(file, MESSAGE_FILE_BYTES)
             || !named(notice.address, IO_PAGE_SIZE)
             || !doorbell.is_multiple_of(IO_PAGE_SIZE)

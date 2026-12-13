@@ -206,6 +206,9 @@ pub(crate) trait Served: Host {
     fn charge(&self, context: ContextKey, bytes: u64) -> Result<Charge, Error>;
     /// The description of the context's image `image`, where it has one.
     fn image_desc(&self, context: ContextKey, image: ImageKey) -> Option<ImageDesc>;
+    /// What the heap working memory is drawn from has given.
+    #[cfg(any(test, feature = "test-support"))]
+    fn heap_taken(&self) -> u64;
 }
 
 /// Whether a handle of `host`'s device and `context` belongs where it is
@@ -236,8 +239,9 @@ impl<B: Backend> Host for Shared<B> {
     fn create_context(&self, memory_limit: Option<u64>) -> Result<ContextKey, Error> {
         // Made before the model files it, as a device may be waited on for
         // it; a refusal lets it go.
-        let device = self.backend.create_context()?;
-        self.model.lock().create_context(memory_limit, device)
+        let limit = crate::model::context_limit(&self.info, memory_limit);
+        let (device, held) = self.backend.create_context(limit)?;
+        self.model.lock().create_context(Some(limit), device, held)
     }
 
     fn destroy_context(&self, context: ContextKey) {
@@ -300,7 +304,16 @@ impl<B: Backend> Host for Shared<B> {
         crate::fair::held::note_making();
         let made = self
             .backend
-            .allocate(&device, (desc.memory_type, desc.size), charges.into())
+            .allocate(
+                &device,
+                (desc.memory_type, desc.size),
+                charges.into(),
+                |bytes| {
+                    self.model
+                        .lock()
+                        .charge_beyond(context, desc.memory_type, bytes)
+                },
+            )
             .and_then(crate::shared);
         let memory = match made {
             Ok(memory) => memory,
@@ -566,6 +579,11 @@ impl<B: Backend> Host for Shared<B> {
 impl<B: Backend> Served for Shared<B> {
     fn now(&self) -> u64 {
         self.clock.now_ns()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn heap_taken(&self) -> u64 {
+        self.model.lock().work_heap_taken()
     }
 
     fn earliest_deadline(&self) -> Option<u64> {

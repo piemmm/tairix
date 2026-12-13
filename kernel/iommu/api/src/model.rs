@@ -107,11 +107,25 @@ pub enum Behaviour {
     Inside,
     /// [`Self::Inside`], its master's traffic never stopping for a switch.
     InsideStalled,
+    /// [`Self::Inside`], a stream it moves to another domain silenced as it
+    /// lands: a storm another caller's drain found before the switch was
+    /// answered.
+    InsideSilencedAsMoved,
+    /// [`Self::Inside`], `destroy_domain` answering that the unit did not
+    /// confirm and keeping the domain, as a scrub it could not write back
+    /// leaves one.
+    InsideUnconfirmedDestroy,
 }
 
 impl Behaviour {
     const fn inside(self) -> bool {
-        matches!(self, Self::Inside | Self::InsideStalled)
+        matches!(
+            self,
+            Self::Inside
+                | Self::InsideStalled
+                | Self::InsideSilencedAsMoved
+                | Self::InsideUnconfirmedDestroy
+        )
     }
 }
 
@@ -285,7 +299,7 @@ impl IommuUnit for ModelUnit<'_> {
     }
 
     fn create_domain(&self, _aperture: u64) -> Result<DomainId, IommuError> {
-        let table = IoPageTable::new(ModelFormat, 3, TableMemory::new(self.frames, None), REACH)?;
+        let table = IoPageTable::new(ModelFormat, 3, TableMemory::new(self.frames, None, REACH))?;
         let mut state = self.state.lock();
         let id = state.next_domain;
         state.next_domain += 1;
@@ -297,6 +311,9 @@ impl IommuUnit for ModelUnit<'_> {
         let mut state = self.state.lock();
         if state.streams.values().any(|&d| d == domain.0) {
             return Err(IommuError::DomainBusy);
+        }
+        if state.behaviour == Behaviour::InsideUnconfirmedDestroy {
+            return Err(IommuError::Unconfirmed);
         }
         state
             .domains
@@ -473,19 +490,33 @@ impl crate::IntegratedUnit for ModelUnit<'_> {
         if state.silenced.contains(&stream) {
             return Err(IommuError::Hardware);
         }
-        state.switches += 1;
+        let moved = state.streams.get(&stream) != Some(&domain.0);
+        if moved {
+            state.switches += 1;
+        }
         if state.behaviour == Behaviour::InsideStalled {
             return Err(IommuError::Unconfirmed);
         }
         state.streams.insert(stream, domain.0);
+        if moved && state.behaviour == Behaviour::InsideSilencedAsMoved {
+            state.streams.remove(&stream);
+            state.silenced.insert(stream);
+        }
         Ok(())
     }
 
-    fn domain_bytes(&self, aperture: u64) -> Result<u64, IommuError> {
+    /// A KiB of table a MiB of reach, every MiB it pays for reached, and a
+    /// page.
+    fn domain_shape(&self, aperture: u64) -> Result<crate::DomainShape, IommuError> {
+        const MIB: u64 = 1 << 20;
         if aperture < 2 * IO_PAGE_SIZE {
             return Err(IommuError::OutOfRange);
         }
-        Ok(aperture.div_ceil(1 << 20) * 1024 + IO_PAGE_SIZE)
+        let mib = aperture.div_ceil(MIB);
+        Ok(crate::DomainShape {
+            reach: mib * MIB,
+            bytes: mib * 1024 + IO_PAGE_SIZE,
+        })
     }
 }
 

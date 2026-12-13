@@ -378,10 +378,7 @@ mod program {
             let timeout = authority
                 .deadline()
                 .map_or(u64::MAX, |at| at.saturating_sub(now));
-            let mut token = 0;
-            let waited = tairix_rt::waitset_wait(set, timeout, &mut token);
-            let now = tairix_rt::clock_get();
-            if waited != 0 && Errno::from_syscall(waited) != Errno::TimedOut {
+            let Ok(woken) = tairix_rt::waitset_wait(set, timeout) else {
                 // A dead wait-set would turn the loop into a busy poll: exit
                 // and let init restart the service.
                 record(
@@ -390,8 +387,9 @@ mod program {
                     "soundd: the serve wait-set failed",
                 );
                 return 1;
-            }
-            match (waited == 0).then_some(token) {
+            };
+            let now = tairix_rt::clock_get();
+            match woken {
                 Some(PRESSURE_TOKEN) => {
                     if tairix_procinfo::pressure::refresh() {
                         authority.trim();

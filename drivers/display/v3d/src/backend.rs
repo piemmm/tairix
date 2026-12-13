@@ -1,0 +1,388 @@
+//! The V3D served through `lib/gpu`: a context is a DMA context of its own,
+//! its memory carved into it, and its jobs run one at a time by the
+//! [`Engine`](crate::engine::Engine), which alone drives the GPU.
+
+use alloc::collections::VecDeque;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use core::convert::Infallible;
+use core::fmt;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use tairix_abi::memory::PAGE_SIZE;
+use tairix_abi::DriverError;
+use tairix_gpu::{
+    BufferViewDesc, Commands, Error, Hardware, ImageDesc, ImageViewDesc, Job, LayoutBinding, Loss,
+    MemoryRequirements, PipelineStage, RenderStages, SamplerDesc, SetResource, Upkeep,
+};
+use tairix_rt::sync::Mutex;
+
+use crate::info::MAX_ALLOCATION_BYTES;
+use crate::platform::{Carve, Platform};
+use crate::transfer::ARENA_BYTES;
+
+/// The V3D as `lib/gpu` drives it.
+pub struct V3d<P: Platform> {
+    pub(crate) shared: Arc<Shared<P>>,
+}
+
+/// What the backend and the engine share.
+pub(crate) struct Shared<P: Platform> {
+    pub(crate) platform: P,
+    pub(crate) work: Mutex<Work<P>>,
+    next_context: AtomicU64,
+}
+
+/// The engine's work: jobs to run in order, and contexts gone whose domains
+/// it ends.
+pub(crate) struct Work<P: Platform> {
+    pub(crate) jobs: VecDeque<Job<V3d<P>>>,
+    /// Never grows as a context retires: room for every live one is had as
+    /// it is made.
+    pub(crate) retiring: Vec<Retiring<P>>,
+    live: usize,
+}
+
+/// A context gone: its domain, the arena in it, which goes first, and what
+/// pays for both until the domain is ended.
+pub(crate) struct Retiring<P: Platform> {
+    pub(crate) id: u64,
+    pub(crate) domain: P::Domain,
+    pub(crate) arena: P::Carve,
+    pub(crate) upkeep: Upkeep,
+}
+
+/// A context: a DMA context of its own, and the arena in it its frames' lists
+/// and the binner's memory lie in.
+pub struct V3dContext<P: Platform> {
+    pub(crate) id: u64,
+    own: Option<Own<P>>,
+    pub(crate) lost: AtomicBool,
+    shared: Weak<Shared<P>>,
+}
+
+/// What a live context holds, and what pays for it.
+pub(crate) struct Own<P: Platform> {
+    pub(crate) domain: P::Domain,
+    pub(crate) arena: P::Carve,
+    upkeep: Upkeep,
+}
+
+impl<P: Platform> V3dContext<P> {
+    /// Its domain and arena, which it holds until it is let go.
+    pub(crate) const fn own(&self) -> Option<&Own<P>> {
+        self.own.as_ref()
+    }
+}
+
+/// Its domain goes to the engine, which ends it once no job runs in it.
+impl<P: Platform> Drop for V3dContext<P> {
+    fn drop(&mut self) {
+        let (
+            Some(Own {
+                domain,
+                arena,
+                upkeep,
+            }),
+            Some(shared),
+        ) = (self.own.take(), self.shared.upgrade())
+        else {
+            return;
+        };
+        let mut work = shared.work.lock();
+        work.live = work.live.saturating_sub(1);
+        // Room had as the context was made.
+        work.retiring.push(Retiring {
+            id: self.id,
+            domain,
+            arena,
+            upkeep,
+        });
+        drop(work);
+        shared.platform.nudge();
+    }
+}
+
+/// Memory of a context: a carve into its domain, and what pays for it,
+/// given back once the carve is.
+pub struct V3dMemory<P: Platform> {
+    pub(crate) carve: P::Carve,
+    _context: Arc<V3dContext<P>>,
+    upkeep: Upkeep,
+}
+
+impl<P: Platform> fmt::Debug for V3dMemory<P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("V3dMemory")
+            .field("address", &self.carve.address())
+            .field("bytes", &self.carve.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<P: Platform> V3d<P> {
+    /// The backend over `platform`, and what the engine shares with it.
+    pub(crate) fn new(platform: P) -> (Self, Arc<Shared<P>>) {
+        let shared = Arc::new(Shared {
+            platform,
+            work: Mutex::new(Work {
+                jobs: VecDeque::new(),
+                retiring: Vec::new(),
+                live: 0,
+            }),
+            next_context: AtomicU64::new(1),
+        });
+        (
+            Self {
+                shared: Arc::clone(&shared),
+            },
+            shared,
+        )
+    }
+}
+
+/// The address bits the GPU drives.
+pub(crate) const ADDRESS_BITS: u32 = u32::BITS;
+
+/// Every device address the GPU issues.
+pub(crate) const DEVICE_ADDRESSES: u64 = 1 << ADDRESS_BITS;
+
+/// How many blocks of its largest carve a context asks to reach: above the
+/// block holding address 0, which no carve takes, two whole ones, so one
+/// stays whole beside the arena.
+pub(crate) const LARGEST_BLOCK_SLOTS: u64 = 3;
+
+const _: () = assert!(ARENA_BYTES as u64 <= MAX_ALLOCATION_BYTES);
+
+/// The device addresses a context of `limit` bytes asks for:
+/// [`LARGEST_BLOCK_SLOTS`] blocks of the largest carve within what the limit
+/// leaves past the arena, or of the arena where that is larger.
+fn reach(limit: u64) -> u64 {
+    let arena = u64::from(ARENA_BYTES);
+    // The domain's table, which the reach shapes, is left in: at worst the
+    // block is one too large, the table twice what it need be.
+    let largest = limit
+        .saturating_sub(arena)
+        .clamp(arena, MAX_ALLOCATION_BYTES)
+        .next_power_of_two();
+    largest * LARGEST_BLOCK_SLOTS
+}
+
+/// The seam's error for the platform's refusal to make a domain or a carve.
+fn error(refused: DriverError) -> Error {
+    match refused {
+        // Past the memory the driver's process may hold: the host refused it.
+        DriverError::OutOfMemory | DriverError::NoSpace | DriverError::OutOfRange => {
+            Error::OutOfMemory
+        }
+        DriverError::LengthOutOfRange => Error::TooLarge,
+        DriverError::NotFound | DriverError::DeviceFault | DriverError::DeviceOffline => {
+            Error::Lost(Loss::Fault)
+        }
+        _ => Error::Unsupported,
+    }
+}
+
+impl<P: Platform> Hardware for V3d<P> {
+    type Context = V3dContext<P>;
+    type Memory = V3dMemory<P>;
+    type Image = Infallible;
+    type View = Infallible;
+    type BufferView = Infallible;
+    type Sampler = Infallible;
+    type Set = Infallible;
+    type Compute = Infallible;
+    type Render = Infallible;
+
+    /// Its domain's table and its arena are what the device keeps for it: a
+    /// limit short of the arena is refused before the kernel makes anything,
+    /// and one short of both before the arena is carved.
+    fn create_context(&self, limit: u64) -> Result<(V3dContext<P>, u64), Error> {
+        let arena_bytes = u64::from(ARENA_BYTES);
+        if limit < arena_bytes {
+            return Err(Error::OverLimit);
+        }
+        let platform = &self.shared.platform;
+        {
+            let mut work = self.shared.work.lock();
+            // Beyond those already retiring, as none may have been stepped.
+            let room = work.live + 1;
+            work.retiring
+                .try_reserve(room)
+                .map_err(|_| Error::OutOfMemory)?;
+            work.live += 1;
+        }
+        let made = platform
+            .domain(reach(limit))
+            .map_err(error)
+            .and_then(|(domain, table)| {
+                let arena = if table.saturating_add(arena_bytes) > limit {
+                    Err(Error::OverLimit)
+                } else {
+                    platform.carve(&domain, ARENA_BYTES as usize).map_err(error)
+                };
+                match arena {
+                    Ok(arena) => Ok((domain, arena, table)),
+                    Err(refused) => {
+                        // Never current and holding nothing, its end is
+                        // refused only once the kernel has let it go, with the
+                        // GPU's grant or a fault.
+                        let _ = platform.end_domain(&domain);
+                        Err(refused)
+                    }
+                }
+            });
+        let (domain, arena, table) = match made {
+            Ok(made) => made,
+            Err(refused) => {
+                let mut work = self.shared.work.lock();
+                work.live = work.live.saturating_sub(1);
+                return Err(refused);
+            }
+        };
+        let held = table.saturating_add(arena.len() as u64);
+        let context = V3dContext {
+            id: self.shared.next_context.fetch_add(1, Ordering::Relaxed),
+            own: Some(Own {
+                domain,
+                arena,
+                upkeep: Upkeep::default(),
+            }),
+            lost: AtomicBool::new(false),
+            shared: Arc::downgrade(&self.shared),
+        };
+        Ok((context, held))
+    }
+
+    fn keep(context: &mut V3dContext<P>, upkeep: Upkeep) {
+        if let Some(own) = context.own.as_mut() {
+            own.upkeep = upkeep;
+        }
+    }
+
+    fn allocate(
+        &self,
+        context: &Arc<V3dContext<P>>,
+        _memory_type: u32,
+        size: u64,
+    ) -> Result<(V3dMemory<P>, u64), Error> {
+        let own = context.own().ok_or(Error::Lost(Loss::Fault))?;
+        let len = usize::try_from(size).map_err(|_| Error::TooLarge)?;
+        // A carve takes whole pages.
+        let past = size
+            .checked_next_multiple_of(PAGE_SIZE as u64)
+            .ok_or(Error::TooLarge)?
+            - size;
+        let carve = self
+            .shared
+            .platform
+            .carve(&own.domain, len)
+            .map_err(error)?;
+        Ok((
+            V3dMemory {
+                carve,
+                _context: Arc::clone(context),
+                upkeep: Upkeep::default(),
+            },
+            past,
+        ))
+    }
+
+    fn pay(memory: &mut V3dMemory<P>, upkeep: Upkeep) {
+        memory.upkeep = upkeep;
+    }
+
+    fn write(&self, memory: &V3dMemory<P>, offset: u64, data: &[u8]) -> Result<(), Error> {
+        let offset = usize::try_from(offset).map_err(|_| Error::OutOfRange)?;
+        memory
+            .carve
+            .write(offset, data)
+            .map_err(|_| Error::OutOfRange)
+    }
+
+    fn read(&self, memory: &V3dMemory<P>, offset: u64, out: &mut [u8]) -> Result<(), Error> {
+        let offset = usize::try_from(offset).map_err(|_| Error::OutOfRange)?;
+        memory
+            .carve
+            .read(offset, out)
+            .map_err(|_| Error::OutOfRange)
+    }
+
+    fn image(
+        &self,
+        _: &Arc<V3dContext<P>>,
+        _: &ImageDesc,
+    ) -> Result<(Infallible, MemoryRequirements), Error> {
+        Err(Error::Unsupported)
+    }
+
+    fn place(&self, image: &Infallible, _: &V3dMemory<P>, _: u64) -> Result<(), Error> {
+        match *image {}
+    }
+
+    fn view(
+        &self,
+        image: &Infallible,
+        _: &ImageDesc,
+        _: &ImageViewDesc,
+    ) -> Result<Infallible, Error> {
+        match *image {}
+    }
+
+    fn buffer_view(
+        &self,
+        _: &V3dMemory<P>,
+        _: u64,
+        _: &BufferViewDesc,
+    ) -> Result<Infallible, Error> {
+        Err(Error::Unsupported)
+    }
+
+    fn sampler(&self, _: &Arc<V3dContext<P>>, _: &SamplerDesc) -> Result<Infallible, Error> {
+        Err(Error::Unsupported)
+    }
+
+    fn set(
+        &self,
+        _: &Arc<V3dContext<P>>,
+        _: &[LayoutBinding],
+        _: &[SetResource<'_, Self>],
+    ) -> Result<Infallible, Error> {
+        Err(Error::Unsupported)
+    }
+
+    fn compute(&self, _: &Arc<V3dContext<P>>, _: PipelineStage<'_>) -> Result<Infallible, Error> {
+        Err(Error::Unsupported)
+    }
+
+    fn render(&self, _: &Arc<V3dContext<P>>, _: RenderStages<'_>) -> Result<Infallible, Error> {
+        Err(Error::Unsupported)
+    }
+
+    fn run(&self, job: Job<Self>) {
+        let mut work = self.shared.work.lock();
+        if work.jobs.try_reserve(1).is_err() {
+            drop(work);
+            job.finish(Err(Loss::OutOfMemory));
+            return;
+        }
+        work.jobs.push_back(job);
+        drop(work);
+        self.shared.platform.nudge();
+    }
+
+    /// A frame's lists are written into its context's arena: a job makes
+    /// nothing of the host's.
+    fn run_bytes(_: Commands<'_, Self>) -> u64 {
+        0
+    }
+
+    fn lost(&self, context: &Arc<V3dContext<P>>) {
+        context.lost.store(true, Ordering::Release);
+        self.shared.platform.nudge();
+    }
+}
+
+#[cfg(test)]
+#[path = "backend_tests.rs"]
+mod tests;

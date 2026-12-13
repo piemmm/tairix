@@ -391,6 +391,14 @@ These are absolute. They override any local convenience.
       that device's own driver crate (or, only when a charter-legal non-driver
       consumer shares it, a `lib/*` device-support crate, §2.22), never inside
       a core framework.
+    - **Carve-out — `lib/partids`, the identities a port and a driver share.**
+      A part's identity that a port, or a translation unit's family crate,
+      and that part's driver must agree on — its `compatible` strings, its
+      `reg-names`, a resource extent its binding fixes — is defined once in
+      `lib/partids`, since layering lets the port depend on no driver. It is
+      data only: no logic, address, register layout or quirk. Every identity
+      there has such a consumer and a driver; a value one crate alone reads
+      stays in that crate.
     - This makes §17.2 / §17.4 absolute for generated code: platform
       neutrality is not "preferred", it is mandatory. If a clean generic
       solution seems impossible without naming a platform, the HAL (§17.2) is
@@ -586,7 +594,7 @@ tairix/
 │   │   ├── gpu_virtio/
 │   │   ├── bcm2711_hvs/  # Raspberry Pi 4 display engine: the HVS and its HDMI pixel valves.
 │   │   ├── bcm2711_hdmi/ # Raspberry Pi 4 HDMI transmitters, each an encoder-v1 encoder.
-│   │   └── v3d/          # Raspberry Pi 4 GPU, the V3D 4.2: its QPU instruction set and compiler.
+│   │   └── v3d/          # Raspberry Pi 4 GPU, the V3D 4.2: its QPU instruction set, compiler and driver.
 │   ├── dma/             # DMA engines: bcm2835 (the Broadcom legacy and DMA4 engines).
 │   ├── filesystem/
 │   │   ├── adfs/        # Acorn ADFS / RISC OS FileCore, read/write.
@@ -719,6 +727,7 @@ tairix/
 │   ├── pagezero/        # Page/region zeroing.
 │   ├── parallel/        # Bounded data-parallel work engine (JobRunner, pool,
 │   │                    #   ordered dispatch).
+│   ├── partids/         # Part identities a port describes and its driver binds.
 │   ├── partition/       # Shared, scheme-neutral partition-table layer (MBR/GPT).
 │   ├── path/            # Shared filesystem path-spelling parser.
 │   ├── pci/             # PCI/PCIe configuration access and the topology walk.

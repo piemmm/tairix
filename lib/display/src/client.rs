@@ -55,13 +55,14 @@ pub trait BufferMapper {
     /// A mapped buffer, unmapped when dropped.
     type Mapping: AsMut<[u8]>;
 
-    /// Map the region `grantor` granted as `grant`, at least `least` bytes.
+    /// Map the region `grantor` granted as `grant`, which must hold at least
+    /// `len` bytes and span no more pages than `len` does.
     ///
     /// # Errors
     ///
     /// The kernel's refusal, or [`Errno::LengthOutOfRange`] for a region
-    /// smaller than `least`.
-    fn map(&mut self, grantor: ProcId, grant: u64, least: usize) -> Result<Self::Mapping, Errno>;
+    /// smaller than `len`, or one spanning more pages.
+    fn map(&mut self, grantor: ProcId, grant: u64, len: usize) -> Result<Self::Mapping, Errno>;
 }
 
 /// The request half: one seat's requests and their decoded replies.
@@ -517,14 +518,14 @@ impl<M: BufferMapper, T: DisplayTransport> RemoteDisplay<M, T> {
         width_px: u32,
         height_px: u32,
     ) -> Result<Extra<M::Mapping>, Errno> {
-        let least = usize::try_from(u64::from(granted.stride_bytes) * u64::from(height_px))
+        let len = usize::try_from(u64::from(granted.stride_bytes) * u64::from(height_px))
             .map_err(|_| Errno::LengthOutOfRange)?;
         let scanline = u64::from(width_px) * u64::from(self.mode.format.bytes_per_pixel());
         if u64::from(granted.stride_bytes) < scanline || granted.grantor != self.grantor {
             let _ = self.client.free_buffer(granted.grant.buffer);
             return Err(Errno::LengthOutOfRange);
         }
-        match self.mapper.map(granted.grantor, granted.grant.grant, least) {
+        match self.mapper.map(granted.grantor, granted.grant.grant, len) {
             Ok(memory) => Ok(Extra {
                 id: granted.grant.buffer,
                 memory,

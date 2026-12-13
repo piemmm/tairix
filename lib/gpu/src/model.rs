@@ -23,7 +23,7 @@ use crate::info::{
     BufferUsage, DeviceInfo, Features, MemoryProperties, QueueFamily, MAX_MEMORY_HEAPS,
     MAX_QUEUE_FAMILIES,
 };
-use crate::memory::{Budget, Charge, Held, MemoryUse};
+use crate::memory::{Budget, Charge, Held, MemoryUse, Upkeep};
 use crate::pipeline::ComputePipelineState;
 use crate::render::RenderPipelineState;
 use crate::resource::{BufferViewState, ImageState, SamplerState, ViewState};
@@ -83,12 +83,18 @@ pub(crate) struct Imported {
     pub(crate) desc: AllocationDesc,
 }
 
-/// What is told each time a timeline advances or a context ends: a server
-/// answering waits it holds for its clients.
+/// What is told each time a timeline advances or goes, a context ends, or a
+/// watched job starts due before every other: a server answering waits it
+/// holds for its clients, and watching their jobs.
 pub(crate) trait Watch: Send + Sync {
-    /// `timeline` of `context` advanced, or, for `None`, the context was lost
-    /// or destroyed. Told under the device's lock: it must only note it.
+    /// `timeline` of `context` advanced or went, or, for `None`, the context
+    /// was lost or destroyed. Told under the device's lock: it must only note
+    /// it.
     fn moved(&self, context: ContextKey, timeline: Option<TimelineKey>);
+    /// A job started whose deadline falls before any other running job's, so
+    /// a wait bounded by the soonest deadline must be bounded again. Told
+    /// under the device's lock: it must only note it.
+    fn sooner(&self);
 }
 
 /// The condition variables of the timelines one completion advanced: its
@@ -97,6 +103,16 @@ pub(crate) type Woken = ArrayVec<Arc<Condvar>, { MAX_SUBMISSION_POINTS + 1 }>;
 
 pub(crate) fn exhausted<E>(_: E) -> Error {
     Error::OutOfMemory
+}
+
+/// The bytes a context of a device of `info` may hold: `limit`, or with none
+/// every heap's.
+pub(crate) fn context_limit(info: &DeviceInfo, limit: Option<u64>) -> u64 {
+    limit.unwrap_or_else(|| {
+        info.heaps
+            .iter()
+            .fold(0, |total, heap| total.saturating_add(heap.size))
+    })
 }
 
 /// The bytes a table's growth takes, none for none.
@@ -126,6 +142,12 @@ impl ContextRoom {
 /// apart.
 pub(crate) const fn shared_bytes<T>() -> u64 {
     (size_of::<T>() + 2 * size_of::<usize>()) as u64
+}
+
+/// The host memory a context's budget keeps, made with room to owe each of
+/// `heaps` heaps.
+pub(crate) const fn context_budget_bytes(heaps: usize) -> u64 {
+    shared_bytes::<Budget>().saturating_add(Budget::owed_bytes(heaps))
 }
 
 pub(crate) struct AllocationState<B: Backend> {
@@ -191,6 +213,13 @@ impl TimelineState {
     /// parks, so one held only here has none to wake.
     fn waited(&self) -> Option<&Arc<Condvar>> {
         (Arc::strong_count(&self.wake) > 1).then_some(&self.wake)
+    }
+
+    /// Rouse whoever parks on it, to find what became of it.
+    fn rouse_waiters(&self) {
+        if let Some(wake) = self.waited() {
+            wake.notify_all();
+        }
     }
 
     /// The value the timeline reaches once every queued signal has landed.
@@ -312,21 +341,29 @@ impl<B: Backend> ContextState<B> {
         self.lost.map_or(Ok(()), |loss| Err(Error::Lost(loss)))
     }
 
-    fn release(&mut self, points: &[(TimelineKey, u64)]) {
-        release(&mut self.timelines, points);
+    fn release(&mut self, points: &[(TimelineKey, u64)], gone: impl FnMut(TimelineKey)) {
+        release(&mut self.timelines, points, gone);
     }
 }
 
 /// Let go of one hold on each timeline `points` names, removing an orphaned
-/// one no work holds any longer.
-fn release(timelines: &mut Table<TimelineKey, TimelineState>, points: &[(TimelineKey, u64)]) {
+/// one no work holds any longer: its waiters are roused to find it gone, and
+/// `gone` is told it.
+fn release(
+    timelines: &mut Table<TimelineKey, TimelineState>,
+    points: &[(TimelineKey, u64)],
+    mut gone: impl FnMut(TimelineKey),
+) {
     for &(key, _) in points {
         let Some(timeline) = timelines.get_mut(key) else {
             continue;
         };
         timeline.holds = timeline.holds.saturating_sub(1);
         if timeline.orphaned && timeline.holds == 0 {
-            let _ = timelines.remove(key);
+            if let Some(removed) = timelines.remove(key) {
+                removed.rouse_waiters();
+                gone(key);
+            }
         }
     }
 }
@@ -490,7 +527,9 @@ impl<B: Backend> Model<B> {
         })
     }
 
-    /// Tell `watch` of every timeline that advances and context that ends.
+    /// Tell `watch` of every timeline that advances or goes, every context
+    /// that ends — told once, for its timelines too — and every watched job
+    /// that starts due before every other.
     pub(crate) fn watch(&mut self, watch: Arc<dyn Watch>) {
         self.watch = Some(watch);
     }
@@ -812,22 +851,19 @@ impl<B: Backend> Model<B> {
 
     /// A context whose memory may take `limit` bytes, or as much as the
     /// heaps hold: its allocations and the host memory its objects, its own
-    /// state and its queued work keep on the device. The device's room for
-    /// it — its slot, and a place on each engine's list for each of its
-    /// queues — is charged to the heap, and stays as long as the device
-    /// does, shrinking as the contexts it was made for go; its budget is
-    /// charged to the heap for as long as anything charged to it is held.
+    /// state and its queued work keep on the device, and the `held` bytes the
+    /// device keeps for it, whose charge `device` is handed to hold. The
+    /// device's room for it — its slot, and a place on each engine's list for
+    /// each of its queues — is charged to the heap, and stays as long as the
+    /// device does, shrinking as the contexts it was made for go; its budget
+    /// is charged to the heap for as long as anything charged to it is held.
     pub(crate) fn create_context(
         &mut self,
         limit: Option<u64>,
-        device: B::Context,
+        mut device: B::Context,
+        held: u64,
     ) -> Result<ContextKey, Error> {
-        let limit = limit.unwrap_or_else(|| {
-            self.info
-                .heaps
-                .iter()
-                .fold(0, |total, heap| total.saturating_add(heap.size))
-        });
+        let limit = context_limit(&self.info, limit);
         let count = self
             .info
             .queue_families
@@ -841,14 +877,14 @@ impl<B: Backend> Model<B> {
         fences.try_reserve_exact(count).map_err(exhausted)?;
         let mut queues = Vec::new();
         queues.try_reserve_exact(count).map_err(exhausted)?;
+        let kept = held.saturating_add(shared_bytes::<B::Context>());
         let own = (fences.held_bytes() as u64)
+            .saturating_add(kept)
             .saturating_add(fallible::held(&queues))
-            .saturating_add(size_of::<ContextState<B>>() as u64)
-            .saturating_add(shared_bytes::<B::Context>());
+            .saturating_add(size_of::<ContextState<B>>() as u64);
         let wakes = (count as u64).saturating_mul(shared_bytes::<Condvar>());
-        let state_bytes = shared_bytes::<Budget>()
-            .saturating_add(wakes)
-            .saturating_add(own);
+        let budget_bytes = context_budget_bytes(self.heaps.len());
+        let state_bytes = budget_bytes.saturating_add(wakes).saturating_add(own);
         // Its own state asked of its limit, then that and the device's room
         // for it of the heap, before any is taken.
         if state_bytes > limit {
@@ -857,9 +893,9 @@ impl<B: Backend> Model<B> {
         let heaped = room.bytes().saturating_add(state_bytes);
         self.after_a_look(&[&heap], || heap.admit(heaped))?;
         self.make_context_room(&heap, room)?;
-        let itself = self.take(&[&heap], shared_bytes::<Budget>(), Held::Host)?;
-        let budget = crate::shared(Budget::of_context(limit, itself))?;
-        let counted = self.take(&[&budget], shared_bytes::<Budget>(), Held::Host)?;
+        let itself = self.take(&[&heap], budget_bytes, Held::Host)?;
+        let budget = crate::shared(Budget::of_context(limit, itself, &self.heaps)?)?;
+        let counted = self.take(&[&budget], budget_bytes, Held::Host)?;
         let none = || Charge::take(&[&budget, &heap], 0, Held::Host);
         for engine in 0..self.info.queue_families.len() {
             let serves = self
@@ -883,6 +919,8 @@ impl<B: Backend> Model<B> {
         }
         let mut state = self.take(&[&budget, &heap], own, Held::Host)?;
         let fences_room = state.split(fences.held_bytes() as u64);
+        // Held by the device's own form, as long as it keeps that memory.
+        B::keep(&mut device, Upkeep::of([Some(state.split(kept)), None]));
         let device = crate::shared(device)?;
         let context = Box::try_new(ContextState {
             device,
@@ -935,9 +973,10 @@ impl<B: Backend> Model<B> {
         for engine in &mut self.engines {
             engine.runnable.settle_to(engine.queues);
         }
-        for wake in context.timelines.values().filter_map(TimelineState::waited) {
-            wake.notify_all();
-        }
+        context
+            .timelines
+            .values()
+            .for_each(TimelineState::rouse_waiters);
         Some(context)
     }
 
@@ -999,18 +1038,13 @@ impl<B: Backend> Model<B> {
         size: u64,
         memory_type: u32,
     ) -> Result<(Charge, Charge), Error> {
-        let kind = self.info.memory_type(memory_type)?;
+        let heap = self.heap_of(memory_type)?;
         if size == 0 {
             return Err(Error::Empty);
         }
         if size > self.info.limits.max_allocation_size {
             return Err(Error::TooLarge);
         }
-        let heap = usize::try_from(kind.heap)
-            .ok()
-            .and_then(|heap| self.heaps.get(heap))
-            .cloned()
-            .ok_or(Error::Malformed)?;
         let overhead = B::overhead(size);
         let growth = self.allocation_growth(key)?;
         let host = overhead.saturating_add(grown_bytes(growth));
@@ -1028,6 +1062,28 @@ impl<B: Backend> Model<B> {
         let context = self.live_mut(key)?;
         context.allocating = context.allocating.saturating_add(1);
         Ok((charge, overhead))
+    }
+
+    /// `bytes` more charged to an allocation of memory type `memory_type` the
+    /// context is making: the device's memory it takes past its size.
+    pub(crate) fn charge_beyond(
+        &mut self,
+        key: ContextKey,
+        memory_type: u32,
+        bytes: u64,
+    ) -> Result<Charge, Error> {
+        let heap = self.heap_of(memory_type)?;
+        self.charge(key, &heap, bytes, Held::Allocation)
+    }
+
+    /// The heap memory of type `memory_type` is drawn from.
+    fn heap_of(&self, memory_type: u32) -> Result<Arc<Budget>, Error> {
+        let kind = self.info.memory_type(memory_type)?;
+        usize::try_from(kind.heap)
+            .ok()
+            .and_then(|heap| self.heaps.get(heap))
+            .cloned()
+            .ok_or(Error::Malformed)
     }
 
     /// Give back the room kept for an allocation [`Self::charge_allocation`]
@@ -1239,9 +1295,10 @@ impl<B: Backend> Model<B> {
         )
     }
 
-    /// Let the timeline go: at once, answering it for the caller to let go
-    /// without the device's lock, or, while queued work still waits on or
-    /// signals it, once that work is done.
+    /// Let the timeline go: at once, rousing its waiters to find it gone and
+    /// answering it for the caller to let go without the device's lock, or,
+    /// while queued work still waits on or signals it, once that work is
+    /// done.
     pub(crate) fn destroy_timeline(
         &mut self,
         key: ContextKey,
@@ -1249,12 +1306,14 @@ impl<B: Backend> Model<B> {
     ) -> Option<TimelineState> {
         let context = self.existing_mut(key).ok()?;
         let held = context.timelines.get_mut(timeline)?;
-        if held.holds == 0 {
-            context.timelines.remove(timeline)
-        } else {
+        if held.holds > 0 {
             held.orphaned = true;
-            None
+            return None;
         }
+        let removed = context.timelines.remove(timeline)?;
+        removed.rouse_waiters();
+        self.tell(key, Some(timeline));
+        Some(removed)
     }
 
     pub(crate) fn timeline_value(
@@ -1487,6 +1546,7 @@ impl<B: Backend> Model<B> {
     }
 
     fn dispatch_on(&mut self, engine_index: usize, clock: &dyn Fn() -> u64) -> Option<Dispatch<B>> {
+        let soonest = self.earliest_deadline();
         loop {
             let Self {
                 contexts,
@@ -1544,6 +1604,11 @@ impl<B: Backend> Model<B> {
                 deadline,
                 lease,
             };
+            if B::WATCHED && soonest.is_none_or(|at| deadline < at) {
+                if let Some(watch) = &self.watch {
+                    watch.sooner();
+                }
+            }
             self.list_ready(key);
             return Some(dispatch);
         }
@@ -1593,8 +1658,8 @@ impl<B: Backend> Model<B> {
                 }
             }
         }
-        context.release(&job.waits);
-        context.release(&job.signals);
+        context.release(&job.waits, |gone| tell(Some(gone)));
+        context.release(&job.signals, |gone| tell(Some(gone)));
         self.list_ready(id.context);
         woken
     }
@@ -1673,11 +1738,12 @@ impl<B: Backend> Model<B> {
             let Some(context) = contexts.get_mut(id.context).map(Box::as_mut) else {
                 continue;
             };
+            // Its loss already told of every timeline it held.
             if context.lost.is_some() {
                 if let Some(job) = context.jobs.remove(id.job) {
                     leave_queue(context, &job, id.job);
-                    context.release(&job.waits);
-                    context.release(&job.signals);
+                    context.release(&job.waits, |_| ());
+                    context.release(&job.signals, |_| ());
                 }
                 continue;
             }
@@ -1851,8 +1917,8 @@ fn lose<B: Backend>(
     for queue in queues.iter_mut() {
         for &queued in queue.jobs.iter().skip(queue.dispatched) {
             if let Some(job) = jobs.remove(queued) {
-                release(timelines, &job.waits);
-                release(timelines, &job.signals);
+                release(timelines, &job.waits, |_| ());
+                release(timelines, &job.signals, |_| ());
                 // Let go here only where no room can be had for it.
                 if discarded.try_reserve(1).is_ok() {
                     discarded.push(job);
@@ -1867,9 +1933,7 @@ fn lose<B: Backend>(
         engine.runnable.retain(|&(owner, _)| owner != key);
         engine.spared.retain(|&(owner, _)| owner != key);
     }
-    for wake in timelines.values().filter_map(TimelineState::waited) {
-        wake.notify_all();
-    }
+    timelines.values().for_each(TimelineState::rouse_waiters);
 }
 
 /// Resolve every command of `buffers` against `context`, each run by a

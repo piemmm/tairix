@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use tairix_arch_api::{PageTableFrames, PAGE_TABLE_ENTRIES};
 
-use crate::{IommuError, TableCoherence};
+use crate::{IommuError, Reach, TableCoherence};
 
 /// A table frame its [`TableMemory`] allocated: 4 KiB of
 /// [`PAGE_TABLE_ENTRIES`] entries, named by its physical address.
@@ -95,17 +95,31 @@ impl Block32 {
 pub struct TableMemory<'f> {
     frames: &'f dyn PageTableFrames,
     coherence: Option<&'f dyn TableCoherence>,
+    /// The unit's reach: every table and block lies below its output limit.
+    reach: Reach,
 }
 
 impl<'f> TableMemory<'f> {
-    /// Tables drawn from `frames`, written back through `coherence` for a
-    /// walker that does not snoop the CPU's caches.
+    /// Tables drawn from `frames` where a unit of `reach` names them, written
+    /// back through `coherence` for a walker that does not snoop the CPU's
+    /// caches.
     #[must_use]
     pub const fn new(
         frames: &'f dyn PageTableFrames,
         coherence: Option<&'f dyn TableCoherence>,
+        reach: Reach,
     ) -> Self {
-        Self { frames, coherence }
+        Self {
+            frames,
+            coherence,
+            reach,
+        }
+    }
+
+    /// The reach of the unit the tables are for.
+    #[must_use]
+    pub const fn reach(&self) -> Reach {
+        self.reach
     }
 
     /// A zeroed table whose zeroes reach the walker before any later store
@@ -113,10 +127,14 @@ impl<'f> TableMemory<'f> {
     ///
     /// # Errors
     ///
-    /// [`IommuError::Exhausted`] when no frame can be had, and the
-    /// write-back's refusal, the frame given back.
+    /// [`IommuError::Exhausted`] when no frame can be had where the unit names
+    /// it, and the write-back's refusal, the frame given back.
     pub fn alloc(&self) -> Result<Table, IommuError> {
-        let phys = self.frames.alloc_table().ok_or(IommuError::Exhausted)?.phys;
+        let phys = self
+            .frames
+            .alloc_table_under(self.reach.output_limit())
+            .ok_or(IommuError::Exhausted)?
+            .phys;
         if let Err(err) = self.publish_at(phys, 0, PAGE_TABLE_ENTRIES) {
             self.frames.free_table(phys);
             return Err(err);
@@ -172,12 +190,12 @@ impl<'f> TableMemory<'f> {
     ///
     /// # Errors
     ///
-    /// [`IommuError::Exhausted`] when no such block can be had, and the
-    /// write-back's refusal, the block given back.
+    /// [`IommuError::Exhausted`] when no such block can be had where the unit
+    /// names it, and the write-back's refusal, the block given back.
     pub fn alloc_block(&self, order: u32) -> Result<Block, IommuError> {
         let phys = self
             .frames
-            .alloc_block(order)
+            .alloc_block(order, self.reach.output_limit())
             .ok_or(IommuError::Exhausted)?;
         let block = Block { phys, order };
         if let Err(err) = self.publish_block(&block, 0, block.words()) {
@@ -431,6 +449,7 @@ mod tests {
 
     use super::*;
     use crate::hostmem::HostFrames;
+    use crate::model::REACH;
     use crate::testunit::Unreachable;
 
     /// Writers of one word on two CPUs race benignly: every access is
@@ -438,7 +457,7 @@ mod tests {
     #[test]
     fn writers_of_one_word_on_two_cpus_race_benignly() {
         let frames = HostFrames::new(0x1_0000_0000);
-        let memory = TableMemory::new(&frames, None);
+        let memory = TableMemory::new(&frames, None, REACH);
         let block = memory.alloc_block(0).unwrap();
         let values = [0x1111_1111_1111_1111_u64, 0x2222_2222_2222_2222];
         std::thread::scope(|scope| {
@@ -457,7 +476,7 @@ mod tests {
     #[test]
     fn a_block_is_zeroed_bounded_and_read_where_the_unit_reads_it() {
         let frames = HostFrames::new(0x1_0000_0000);
-        let memory = TableMemory::new(&frames, None);
+        let memory = TableMemory::new(&frames, None, REACH);
         let _ = memory.alloc().unwrap();
         let block = memory.alloc_block(1).unwrap();
         assert_eq!(
@@ -485,7 +504,7 @@ mod tests {
     #[test]
     fn a_block_of_32_bit_entries_is_read_where_the_unit_reads_each() {
         let frames = HostFrames::new(0x1_0000_0000);
-        let memory = TableMemory::new(&frames, None);
+        let memory = TableMemory::new(&frames, None, REACH);
         let block = memory.alloc_block32(1).unwrap();
         assert_eq!(block.entries(), 4 * PAGE_TABLE_ENTRIES);
         let entries = memory.entries32(&block).unwrap();
@@ -513,7 +532,7 @@ mod tests {
     fn a_block_its_source_no_longer_reaches_is_refused_as_entries() {
         let frames = HostFrames::new(0x1_0000_0000);
         let unreachable = Unreachable::new(&frames);
-        let memory = TableMemory::new(&unreachable, None);
+        let memory = TableMemory::new(&unreachable, None, REACH);
         let block = memory.alloc_block32(0).unwrap();
         assert_eq!(memory.entries32(&block).err(), Some(IommuError::Hardware));
         memory.free_block32(block);
@@ -535,7 +554,7 @@ mod tests {
     #[test]
     fn memory_whose_zeroes_cannot_be_written_back_is_refused_and_given_back() {
         let frames = HostFrames::new(0x1_0000_0000);
-        let memory = TableMemory::new(&frames, Some(&Refusing));
+        let memory = TableMemory::new(&frames, Some(&Refusing), REACH);
         assert_eq!(memory.alloc().err(), Some(IommuError::Hardware));
         assert_eq!(memory.alloc_block32(1).err(), Some(IommuError::Hardware));
         assert_eq!(
@@ -545,11 +564,40 @@ mod tests {
         );
     }
 
+    /// Every table and block lies where the unit's walker names it, below
+    /// its reach's output limit, and none is made where the frames hold
+    /// nothing there.
+    #[test]
+    fn tables_and_blocks_lie_below_the_unit_s_output_limit() {
+        let reach = Reach {
+            input_bits: 32,
+            output_bits: 33,
+        };
+        let limit = reach.output_limit();
+        let frames = HostFrames::new(limit - 2 * crate::IO_PAGE_SIZE);
+        let memory = TableMemory::new(&frames, None, reach);
+        let table = memory.alloc().unwrap();
+        let block = memory.alloc_block(0).unwrap();
+        for phys in [table.phys(), block.phys()] {
+            assert!(
+                phys + crate::IO_PAGE_SIZE <= limit,
+                "{phys:#x} past the limit"
+            );
+        }
+        assert_eq!(memory.alloc().err(), Some(IommuError::Exhausted));
+        assert_eq!(memory.alloc_block(0).err(), Some(IommuError::Exhausted));
+        assert_eq!(
+            (frames.live(), frames.live_blocks()),
+            (1, 1),
+            "nothing was handed out past the limit"
+        );
+    }
+
     #[test]
     fn a_block_the_frames_cannot_hold_is_exhaustion() {
         let frames = HostFrames::new(0x1_0000_0000);
         frames.limit(3);
-        let memory = TableMemory::new(&frames, None);
+        let memory = TableMemory::new(&frames, None, REACH);
         assert_eq!(memory.alloc_block(2).err(), Some(IommuError::Exhausted));
         assert!(memory.alloc_block(1).is_ok());
     }

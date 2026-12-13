@@ -260,46 +260,90 @@ mod program {
         Ok(set)
     }
 
+    /// The per-boot secrets. They come first and fail closed: sequence
+    /// numbers, SYN cookies, ephemeral ports, and identifiers drawn from a
+    /// source that could not be keyed would be predictable to an off-path
+    /// peer.
+    struct Keys {
+        secret: CryptoCookieSecret,
+        rng: FastRng,
+        /// One key for every hash over input a remote peer chooses: a bond's
+        /// transmit flow hash, each interface's neighbour-cache index, and
+        /// the socket table's demux.
+        hash_key: tairix_hash::HashSeed,
+    }
+
+    /// Draw the [`Keys`] from the kernel random source; `Err` is the exit
+    /// status, the failure logged.
+    fn draw_keys() -> Result<Keys, i32> {
+        let secret = CryptoCookieSecret::keyed_by(tairix_rt::random_fill).map_err(|errno| {
+            unavailable(
+                "the kernel random source cannot key the SYN cookies",
+                Some(errno),
+            )
+        })?;
+        let rng = FastRng::keyed_by(tairix_rt::random_fill).map_err(|errno| {
+            unavailable(
+                "the kernel random source cannot key the stack's generator",
+                Some(errno),
+            )
+        })?;
+        let hash_key = tairix_rt::hash_seed().ok_or_else(|| {
+            unavailable(
+                "the kernel random source cannot key peer-input hashing",
+                None,
+            )
+        })?;
+        Ok(Keys {
+            secret,
+            rng,
+            hash_key,
+        })
+    }
+
+    /// The stack, with its loopback interface. Each managed interface's stack
+    /// draws its RFC 8981 privacy identifiers through a factory forked from
+    /// `rng`; the engine consults it only while net.ipv6.privacy is enabled.
+    fn make_stack(rng: &mut FastRng, hash_key: tairix_hash::HashSeed) -> Result<Netstack, Errno> {
+        let mut temp_parent = rng.fork();
+        let temp_factory =
+            Box::new(move || Box::new(TempSource(temp_parent.fork())) as Box<dyn TempAddrSource>);
+        let mut stack = Netstack::new(temp_factory, dhcp_rng_factory(rng.fork()), hash_key);
+        stack.add_loopback(now())?;
+        Ok(stack)
+    }
+
     /// Bind the endpoints and serve requests for the life of the service.
     fn main() -> i32 {
-        // The per-boot secrets come first and fail closed: sequence numbers,
-        // SYN cookies, ephemeral ports, and identifiers drawn from a source
-        // that could not be keyed would be predictable to an off-path peer.
-        let Ok(secret) = CryptoCookieSecret::keyed_by(tairix_rt::random_fill) else {
-            return unavailable("the kernel random source cannot key the SYN cookies");
-        };
-        let Ok(mut rng) = FastRng::keyed_by(tairix_rt::random_fill) else {
-            return unavailable("the kernel random source cannot key the stack's generator");
-        };
-        // One key for every hash over input a remote peer chooses: a bond's
-        // transmit flow hash, each interface's neighbour-cache index, and the
-        // socket table's demux.
-        let Some(hash_key) = tairix_rt::hash_seed() else {
-            return unavailable("the kernel random source cannot key peer-input hashing");
+        let Keys {
+            secret,
+            mut rng,
+            hash_key,
+        } = match draw_keys() {
+            Ok(keys) => keys,
+            Err(status) => return status,
         };
         let set = match bind_endpoints() {
             Ok(set) => set,
-            Err(reason) => return unavailable(reason),
+            Err(reason) => return unavailable(reason, None),
         };
 
         // This task's own never-reused id, used to name its per-channel
         // notify ports (the `notify_endpoint_for` naming rule). Without it
         // the notify-port id space cannot be formed, so fail closed.
-        let Ok(origin) = tairix_rt::self_origin() else {
-            return unavailable("the service's own origin could not be read");
+        let pid = match tairix_rt::self_origin() {
+            Ok(origin) => origin.pid(),
+            Err(ret) => {
+                let errno = Some(Errno::from_syscall(ret));
+                return unavailable("the service's own origin could not be read", errno);
+            }
         };
-        let pid = origin.pid();
-
-        // Each managed interface's Stack draws its RFC 8981 privacy
-        // identifiers through this factory; the engine consults it only while
-        // net.ipv6.privacy is enabled.
-        let mut temp_parent = rng.fork();
-        let temp_factory =
-            Box::new(move || Box::new(TempSource(temp_parent.fork())) as Box<dyn TempAddrSource>);
-        let mut stack = Netstack::new(temp_factory, dhcp_rng_factory(rng.fork()), hash_key);
-        if stack.add_loopback(now()).is_err() {
-            return unavailable("the loopback interface could not be made");
-        }
+        let mut stack = match make_stack(&mut rng, hash_key) {
+            Ok(stack) => stack,
+            Err(errno) => {
+                return unavailable("the loopback interface could not be made", Some(errno));
+            }
+        };
         let (mut state_notice, from) = ChangeNotice::resume(NoticeTopic::Network);
         stack.resume_state_changes(from);
         // The socket table's demux indices hash under the same process key
@@ -348,11 +392,9 @@ mod program {
             // Park until a request arrives, a driver rings a notify port,
             // the engines' one-shot deadline lapses, the next liveness
             // renewal falls due, or a delivery the kernel had no memory for
-            // is due again; a lapsed deadline (a non-zero wake) pumps
-            // every channel so the engines emit their timer-due frames
-            // (DAD, SLAAC RS, IGMP, retransmits), then re-arms below
-            // against the new `now`.
-            let mut token = 0u64;
+            // is due again; a lapsed deadline pumps every channel so the
+            // engines emit their timer-due frames (DAD, SLAAC RS, IGMP,
+            // retransmits), then re-arms below against the new `now`.
             // Frames still on the loopback interface are work in hand: look
             // for any other event without parking, then come back to them.
             let loopback_pending = stack.loopback_pending();
@@ -364,13 +406,17 @@ mod program {
             if starved {
                 timeout = timeout.min(tairix_abi::ipc::IPC_MEMORY_RETRY_NS);
             }
-            let woke = tairix_rt::waitset_wait(set, timeout, &mut token);
-            if woke != 0 {
-                if !loopback_pending {
-                    pump_all(&mut stack, &mut sockets, &mut channels, &secret, now());
+            let token = match tairix_rt::waitset_wait(set, timeout) {
+                Ok(Some(token)) => token,
+                Ok(None) => {
+                    if !loopback_pending {
+                        pump_all(&mut stack, &mut sockets, &mut channels, &secret, now());
+                    }
+                    continue;
                 }
-                continue;
-            }
+                // A dead wait set would degrade the loop into a busy poll.
+                Err(errno) => return unavailable("the serve wait set failed", Some(errno)),
+            };
             match token {
                 ENDPOINT_TOKEN => {
                     serve_admin(
@@ -1044,7 +1090,7 @@ mod program {
         // A base the pointer width cannot hold is refused and the mapping
         // released, never truncated into a wild pointer.
         let Ok(base_addr) = usize::try_from(base) else {
-            let _ = tairix_rt::shm_unmap(base, region_len);
+            let _ = tairix_rt::shm_unmap(base);
             return Err(Errno::OutOfRange);
         };
         // SAFETY: `shm_create` mapped exactly `region_len` bytes of zeroed,
@@ -1063,7 +1109,7 @@ mod program {
         // A negative return is the `-errno` encoding; a non-negative one is
         // the minted grant handle.
         let Ok(grant) = u64::try_from(granted) else {
-            let _ = tairix_rt::shm_unmap(base, region_len);
+            let _ = tairix_rt::shm_unmap(base);
             return Err(Errno::from_syscall(granted));
         };
 
@@ -1071,7 +1117,7 @@ mod program {
         // the non-reserved, per-(pid, slot) `notify_endpoint_for` name, so
         // the bind needs no privilege and cannot collide.
         if tairix_rt::port_bind(notify, NET_CHANNEL_NOTIFY_LEN, NOTIFY_DEPTH) != 0 {
-            let _ = tairix_rt::shm_unmap(base, region_len);
+            let _ = tairix_rt::shm_unmap(base);
             return Err(Errno::AlreadyExists);
         }
         // The port's id is derived from this service's pid, so only the
@@ -1079,7 +1125,7 @@ mod program {
         // link change or a back-pressure claim into it, and the admission
         // discards whatever another sent before it.
         if let Err(err) = tairix_rt::port_admit(notify, endpoint_id) {
-            let _ = tairix_rt::shm_unmap(base, region_len);
+            let _ = tairix_rt::shm_unmap(base);
             return Err(err);
         }
 
@@ -1090,7 +1136,7 @@ mod program {
             {
                 Ok(client) => client,
                 Err(err) => {
-                    let _ = tairix_rt::shm_unmap(base, region_len);
+                    let _ = tairix_rt::shm_unmap(base);
                     return Err(err);
                 }
             };
@@ -1100,7 +1146,7 @@ mod program {
         let token = CHANNEL_TOKEN_BASE + index as u64;
         if tairix_rt::waitset_ctl(set, WaitSetOp::Add, WaitSourceKind::Port, notify, token) != 0 {
             let _ = client.detach();
-            let _ = tairix_rt::shm_unmap(base, region_len);
+            let _ = tairix_rt::shm_unmap(base);
             return Err(Errno::DeviceFault);
         }
 
@@ -1123,7 +1169,7 @@ mod program {
             let _ =
                 tairix_rt::waitset_ctl(set, WaitSetOp::Del, WaitSourceKind::Port, notify, token);
             let _ = client.detach();
-            let _ = tairix_rt::shm_unmap(base, region_len);
+            let _ = tairix_rt::shm_unmap(base);
             return Err(err);
         }
 
@@ -1147,17 +1193,24 @@ mod program {
     }
 
     /// Record why the service cannot serve, and the exit code that says so.
-    fn unavailable(reason: &'static str) -> i32 {
+    fn unavailable(reason: &'static str, errno: Option<Errno>) -> i32 {
+        let fields = [
+            Field {
+                key: "reason",
+                value: FieldValue::Str(reason),
+            },
+            Field {
+                key: "errno",
+                value: errno.map_or(FieldValue::Null, FieldValue::Error),
+            },
+        ];
         log(
             &LogSink,
             &Event {
                 level: Level::Error,
                 id: events::SERVICE_UNAVAILABLE,
                 message: "netstack: cannot serve",
-                fields: &[Field {
-                    key: "reason",
-                    value: FieldValue::Str(reason),
-                }],
+                fields: &fields,
             },
         );
         EXIT_UNAVAILABLE

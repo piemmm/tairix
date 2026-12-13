@@ -3245,7 +3245,8 @@ The passes run in three retained stages (`tairix_crt::Pipeline`): the displaced
 and dimmed picture (wobble, phosphor, scan lines), its glow, and its fuzz. A
 frame redraws only what changed — the cells the text diff reports, widened by
 the glow's reach, and what a moving pass moves — and presents exactly that, so
-a keystroke under glow costs its cell and its halo rather than the window.
+a keystroke under glow costs its cell and its halo rather than the window, and
+a wake that changed nothing presents nothing (`Look::frame`).
 Fuzz moves every pixel at every step and so redraws the window; wobble redraws
 the rows whose displacement changed, and phosphor its fading trail until it
 settles. The retained screen itself stays clean, so

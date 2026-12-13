@@ -299,7 +299,11 @@ impl<'f, R: Registers> Smmuv3Unit<'f, R> {
             Stage::First if idr0.asid16() => 16,
             _ => 8,
         };
-        let memory = TableMemory::new(frames, None);
+        let reach = Reach {
+            input_bits,
+            output_bits,
+        };
+        let memory = TableMemory::new(frames, None, reach);
         let ids = Ids::new(FIRST_DOMAIN, 1 << id_bits);
         let streams = StreamTable::new(&memory, two_level, stream_bits)?;
         let queue = match CommandQueue::new(&memory) {
@@ -331,10 +335,7 @@ impl<'f, R: Registers> Smmuv3Unit<'f, R> {
             msi: idr0.msi(),
             profile: UnitProfile {
                 tables: Tables::Walked(stage),
-                reach: Reach {
-                    input_bits,
-                    output_bits,
-                },
+                reach,
                 reserved: &[],
                 // Only stage 2's access permissions name a write without a
                 // read.
@@ -776,7 +777,6 @@ impl<R: Registers> IommuUnit for Smmuv3Unit<'_, R> {
             },
             self.levels,
             self.memory,
-            self.profile.reach,
         )
         .and_then(|table| {
             let descriptor = match self.stage {

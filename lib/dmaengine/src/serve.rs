@@ -310,7 +310,7 @@ impl ControllerHost for Kernel {
     fn release(&mut self, buffer: &Buffer) {
         // A mapping the kernel will not drop is held until this process
         // ends, when the node's quarantine takes it.
-        let _ = tairix_rt::shm_unmap(buffer.base, buffer.len);
+        let _ = tairix_rt::shm_unmap(buffer.base);
     }
 
     fn grant(&mut self, buffer: &Buffer, ticket: u64) -> Result<u64, Errno> {

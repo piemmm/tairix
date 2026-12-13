@@ -174,11 +174,7 @@ impl AudioTransport for RtAudio {
                 return Ok(len);
             }
             let set = self.wait_set(port)?;
-            let mut token = 0;
-            let parked = tairix_rt::waitset_wait(set, u64::MAX, &mut token);
-            if parked != 0 {
-                return Err(Errno::from_syscall(parked));
-            }
+            tairix_rt::waitset_wait(set, u64::MAX)?.ok_or(Errno::TimedOut)?;
         }
     }
 

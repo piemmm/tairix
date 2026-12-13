@@ -41,6 +41,9 @@ pub enum TailError {
     /// Writing to standard output (or the diagnostic stream) failed.
     /// Carries the underlying [`Errno`].
     Output(Errno),
+    /// A follow could not wait for its sources to change. Carries the
+    /// underlying [`Errno`].
+    Wait(Errno),
 }
 
 impl fmt::Display for TailError {
@@ -80,6 +83,7 @@ impl fmt::Display for TailError {
                 )
             }
             Self::Output(errno) => write!(f, "write error: {errno}"),
+            Self::Wait(errno) => write!(f, "error waiting for changes: {errno}"),
         }
     }
 }

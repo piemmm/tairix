@@ -248,7 +248,6 @@ pub fn serve<A: Audio>(audio: A, wakes: &[DeviceWake]) -> i32 {
 /// room for what the mixer is owed for the life of the driver. Never returns
 /// on the success path; a wait-set fault exits fail-closed.
 fn serve_loop<A: Audio>(mut channel: Channel<A>, set: u64) -> i32 {
-    let timed_out = Errno::TimedOut.to_syscall();
     let mut member = |op: WaitSetOp, port: u64| {
         tairix_rt::waitset_ctl(set, op, WaitSourceKind::PortRoom, port, ROOM_TOKEN) == 0
     };
@@ -259,22 +258,18 @@ fn serve_loop<A: Audio>(mut channel: Channel<A>, set: u64) -> i32 {
         }
         pause.keep(channel.rooms(&mut member), tairix_rt::clock_get);
         let timeout = pause.bound(NO_TIMEOUT_NS, tairix_rt::clock_get);
-        let mut token = 0u64;
-        let woke = tairix_rt::waitset_wait(set, timeout, &mut token);
-        if woke == timed_out {
-            continue;
-        }
-        if woke < 0 {
-            return end(
-                DriverExit::NoService,
-                &[step(
-                    "audiochan: the serve wait set faulted; the device is no longer being served",
-                )],
-            );
-        }
-        if woke != 0 {
-            continue;
-        }
+        let token = match tairix_rt::waitset_wait(set, timeout) {
+            Ok(Some(token)) => token,
+            Ok(None) => continue,
+            Err(_) => {
+                return end(
+                    DriverExit::NoService,
+                    &[step(
+                        "audiochan: the serve wait set faulted; the device is no longer being served",
+                    )],
+                );
+            }
+        };
         match token {
             EVENT_TOKEN => channel.on_event(),
             CALL_TOKEN => channel.on_call(),
@@ -294,8 +289,7 @@ struct RtChannelIo {
 struct RtRegion {
     /// Base address of the mapping.
     base: usize,
-    /// Its full length, page-rounded by the kernel, released verbatim by the
-    /// matching `shm_unmap`.
+    /// Its full length, page-rounded by the kernel.
     len: usize,
 }
 
@@ -334,16 +328,16 @@ impl ChannelIo for RtChannelIo {
         tairix_rt::peer_origin(self.endpoint, ticket).map(|origin| origin.proc_id())
     }
 
-    fn map(&mut self, grant: u64, owner: ProcId) -> Result<RtRegion, Errno> {
+    fn map(&mut self, grant: u64, owner: ProcId, most: usize) -> Result<RtRegion, Errno> {
         let mut len_out = 0u64;
-        let mapped = tairix_rt::shm_map_from(grant, owner, &mut len_out);
+        let mapped = tairix_rt::shm_map_from(grant, owner, most, &mut len_out);
         let base = usize::try_from(mapped).map_err(|_| Errno::from_syscall(mapped))?;
         let len = usize::try_from(len_out).map_err(|_| Errno::DeviceFault)?;
         Ok(RtRegion { base, len })
     }
 
     fn unmap(&mut self, region: RtRegion) {
-        let _ = tairix_rt::shm_unmap(region.base as u64, region.len);
+        let _ = tairix_rt::shm_unmap(region.base as u64);
     }
 
     fn notify(&mut self, port: u64, frame: &[u8]) -> Result<(), Errno> {

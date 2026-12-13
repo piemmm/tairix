@@ -1,6 +1,6 @@
 //! The work held to two software devices, which agree, and the software
 //! device's render work held to what Vulkan defines for its draws; a device
-//! that runs transfers alone, refused at the first pass, and one whose first
+//! that runs transfers alone, held to its transfers alone, and one whose first
 //! queue family runs transfers alone, whose dispatches run on its second; and
 //! each kind of difference found where it first is.
 
@@ -8,6 +8,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::convert::Infallible;
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use tairix_abi::time::MonotonicClock;
@@ -15,12 +16,13 @@ use tairix_gpu::{
     BufferViewDesc, Commands, Device, DeviceInfo, Error, Features, FormatFeatures, FormatTable,
     Hardware, ImageDesc, ImageViewDesc, Job, JobCommand, LayoutBinding, Loss, MemoryProperties,
     MemoryRequirements, PipelineStage, QueueCapabilities, RenderStages, SamplerDesc, SetResource,
+    Upkeep,
 };
 use tairix_shaders::SET;
 
 use super::{
     clearing, command, compare, family, reference, work, Answer, Command, CommandError, Difference,
-    Refusal, Rendered, DEFAULT_WORDS, MAX_WORDS, PAST_COUNTS, TRANSFERS,
+    Refusal, Rendered, DEFAULT_WORDS, MAX_WORDS, PAST_COUNTS, PINNED_SET, TRANSFERS,
 };
 
 struct Still;
@@ -39,20 +41,37 @@ fn expected() -> Answer {
     work(&software()).expect("the reference ran")
 }
 
-/// Memory of the test's own device.
+/// Memory of the test's own device, and what pays for it.
 #[derive(Debug)]
-struct Bytes(Mutex<Vec<u8>>);
+struct Bytes(Mutex<Vec<u8>>, Upkeep);
 
 /// A device running transfers on the CPU, whose sets and compute pipelines
-/// are made and whose dispatches do nothing.
-struct Transfers;
+/// are made and whose dispatches do nothing, making as many contexts as it
+/// has left.
+struct Transfers {
+    contexts: AtomicU64,
+}
+
+impl Transfers {
+    /// One making every context asked of it.
+    const fn new() -> Self {
+        Self::making(u64::MAX)
+    }
+
+    /// One making `contexts` contexts, then refusing for want of memory.
+    const fn making(contexts: u64) -> Self {
+        Self {
+            contexts: AtomicU64::new(contexts),
+        }
+    }
+}
 
 fn index(at: u64) -> usize {
     usize::try_from(at).expect("small")
 }
 
 impl Hardware for Transfers {
-    type Context = ();
+    type Context = Upkeep;
     type Memory = Bytes;
     type Image = Infallible;
     type View = Infallible;
@@ -62,12 +81,28 @@ impl Hardware for Transfers {
     type Compute = ();
     type Render = Infallible;
 
-    fn create_context(&self) -> Result<(), Error> {
-        Ok(())
+    fn create_context(&self, _: u64) -> Result<(Upkeep, u64), Error> {
+        self.contexts
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            })
+            .map(|_| (Upkeep::default(), 0))
+            .map_err(|_| Error::OutOfMemory)
     }
 
-    fn allocate(&self, _: &Arc<()>, _: u32, size: u64) -> Result<Bytes, Error> {
-        Ok(Bytes(Mutex::new(vec![0; index(size)])))
+    fn keep(context: &mut Upkeep, upkeep: Upkeep) {
+        *context = upkeep;
+    }
+
+    fn allocate(&self, _: &Arc<Upkeep>, _: u32, size: u64) -> Result<(Bytes, u64), Error> {
+        Ok((
+            Bytes(Mutex::new(vec![0; index(size)]), Upkeep::default()),
+            0,
+        ))
+    }
+
+    fn pay(memory: &mut Bytes, upkeep: Upkeep) {
+        memory.1 = upkeep;
     }
 
     fn write(&self, memory: &Bytes, offset: u64, data: &[u8]) -> Result<(), Error> {
@@ -82,7 +117,11 @@ impl Hardware for Transfers {
         Ok(())
     }
 
-    fn image(&self, _: &Arc<()>, _: &ImageDesc) -> Result<(Infallible, MemoryRequirements), Error> {
+    fn image(
+        &self,
+        _: &Arc<Upkeep>,
+        _: &ImageDesc,
+    ) -> Result<(Infallible, MemoryRequirements), Error> {
         Err(Error::Unsupported)
     }
 
@@ -103,24 +142,24 @@ impl Hardware for Transfers {
         Err(Error::Unsupported)
     }
 
-    fn sampler(&self, _: &Arc<()>, _: &SamplerDesc) -> Result<Infallible, Error> {
+    fn sampler(&self, _: &Arc<Upkeep>, _: &SamplerDesc) -> Result<Infallible, Error> {
         Err(Error::Unsupported)
     }
 
     fn set(
         &self,
-        _: &Arc<()>,
+        _: &Arc<Upkeep>,
         _: &[LayoutBinding],
         _: &[SetResource<'_, Self>],
     ) -> Result<(), Error> {
         Ok(())
     }
 
-    fn compute(&self, _: &Arc<()>, _: PipelineStage<'_>) -> Result<(), Error> {
+    fn compute(&self, _: &Arc<Upkeep>, _: PipelineStage<'_>) -> Result<(), Error> {
         Ok(())
     }
 
-    fn render(&self, _: &Arc<()>, _: RenderStages<'_>) -> Result<Infallible, Error> {
+    fn render(&self, _: &Arc<Upkeep>, _: RenderStages<'_>) -> Result<Infallible, Error> {
         Err(Error::Unsupported)
     }
 
@@ -171,7 +210,7 @@ impl Hardware for Transfers {
         0
     }
 
-    fn lost(&self, _: &Arc<()>) {}
+    fn lost(&self, _: &Arc<Upkeep>) {}
 }
 
 /// The test's device: the software device's description narrowed to
@@ -188,12 +227,17 @@ fn transfers() -> Device {
     assert!(info.memory_types[0]
         .properties
         .contains(MemoryProperties::HOST_VISIBLE));
-    Device::hardware(Transfers, info, &[1], Arc::new(Still)).expect("a device")
+    Device::hardware(Transfers::new(), info, &[1], Arc::new(Still)).expect("a device")
 }
 
 /// A device whose first queue family runs transfers alone and whose second
 /// runs every kind of work, stating no format's use beside copying it.
 fn transferring_first() -> Device {
+    transferring_first_on(Transfers::new())
+}
+
+/// [`transferring_first`] over `hardware`.
+fn transferring_first_on(hardware: Transfers) -> Device {
     let mut info: DeviceInfo = software().info().clone();
     info.formats = FormatTable::from_fn(|_| FormatFeatures::NONE);
     let every = info.queue_families[0];
@@ -205,7 +249,7 @@ fn transferring_first() -> Device {
             .try_push(family)
             .expect("room for two families");
     }
-    Device::hardware(Transfers, info, &[1, 1], Arc::new(Still)).expect("a device")
+    Device::hardware(hardware, info, &[1, 1], Arc::new(Still)).expect("a device")
 }
 
 #[test]
@@ -220,7 +264,8 @@ fn a_clear_is_never_given_a_family_that_transfers_nothing() {
             .try_push(family)
             .expect("room for two families");
     }
-    let device = Device::hardware(Transfers, info, &[1, 1], Arc::new(Still)).expect("a device");
+    let device =
+        Device::hardware(Transfers::new(), info, &[1, 1], Arc::new(Still)).expect("a device");
     assert_eq!(clearing(&device), Ok(1));
 }
 
@@ -241,7 +286,8 @@ fn each_step_runs_on_the_first_queue_family_stating_its_work() {
         [0, 1],
         "the transfers run on every family stating them"
     );
-    for (pinned, left) in SET.iter().zip(&answer.passes) {
+    let passes = answer.passes.as_ref().expect("the second family computes");
+    for (pinned, left) in SET.iter().zip(passes) {
         let sample = (pinned.sample)().expect("a sample");
         assert_eq!(*left, sample.buffers, "{} ran, doing nothing", pinned.name);
     }
@@ -466,7 +512,7 @@ fn copying_beside() -> Device {
     info.queue_families
         .try_push(engine)
         .expect("room for a copy engine");
-    Device::hardware(Transfers, info, &[1, 1], Arc::new(Still)).expect("a device")
+    Device::hardware(Transfers::new(), info, &[1, 1], Arc::new(Still)).expect("a device")
 }
 
 #[test]
@@ -504,8 +550,9 @@ fn the_transfers_run_on_every_family_stating_them_each_held_to_the_reference() {
 #[test]
 fn the_work_runs_every_pinned_pass_and_loses_a_context_past_the_device_s_counts() {
     let answer = expected();
-    assert_eq!(answer.passes.len(), SET.len());
-    for (pinned, left) in SET.iter().zip(&answer.passes) {
+    let passes = answer.passes.as_ref().expect("the reference computes");
+    assert_eq!(passes.len(), SET.len());
+    for (pinned, left) in SET.iter().zip(passes) {
         let sample = (pinned.sample)().expect("a sample");
         let lengths: Vec<usize> = left.iter().map(Vec::len).collect();
         let given: Vec<usize> = sample.buffers.iter().map(Vec::len).collect();
@@ -645,12 +692,38 @@ fn two_devices_running_the_work_alike_agree() {
     assert_eq!(compare(&answered, &expected()), Ok(()));
 }
 
+/// A device serving transfers alone is held to them and to nothing it
+/// cannot run.
 #[test]
-fn a_device_running_transfers_alone_is_refused_at_the_first_pass() {
-    let Err(Refusal { step, .. }) = work(&transfers()) else {
-        panic!("refused");
-    };
-    assert_eq!(step, SET[0].name);
+fn a_device_running_transfers_alone_is_held_to_its_transfers() {
+    let answer = work(&transfers()).expect("its transfers ran");
+    assert_eq!(answer.passes, None);
+    assert_eq!(answer.images, None);
+    assert_eq!(answer.render, None);
+    assert_eq!(answer.past_counts, None);
+    let expected = expected();
+    assert_eq!(compare(&answer, &expected), Ok(()));
+    let mut wrong = answer;
+    wrong.transfers[0].bytes[8] ^= 1;
+    assert!(matches!(
+        compare(&wrong, &expected),
+        Err(Difference::Byte { at: 8, .. })
+    ));
+}
+
+/// The pinned set's context refused is the set's refusal, not its first
+/// pass's: one context for each family's transfers is made, and none more.
+#[test]
+fn a_context_the_pinned_set_is_refused_is_named_for_the_set() {
+    let device = transferring_first_on(Transfers::making(2));
+    assert_eq!(
+        work(&device).err(),
+        Some(Refusal {
+            step: PINNED_SET,
+            family: None,
+            why: Error::OutOfMemory,
+        })
+    );
 }
 
 #[test]
@@ -658,7 +731,7 @@ fn every_difference_is_found_where_it_first_is() {
     let expected = expected();
     let mut byte = expected.clone();
     byte.transfers[0].bytes[16 << 10] ^= 1;
-    byte.passes[3][0][5] ^= 1;
+    byte.passes.as_mut().expect("passes")[3][0][5] ^= 1;
     let Err(Difference::Byte {
         family,
         at,
@@ -683,7 +756,7 @@ fn every_difference_is_found_where_it_first_is() {
 
     let mut word = expected.clone();
     let last = SET.len() - 1;
-    word.passes[last][1][1] ^= 0x100;
+    word.passes.as_mut().expect("passes")[last][1][1] ^= 0x100;
     word.past_counts = Some(Ok(()));
     let Err(Difference::Pass {
         name,

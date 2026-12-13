@@ -45,6 +45,8 @@ tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
 # accessor its transmit-checksum engine's UDP rule reads. Never a second copy
 # of the header arithmetic.
 tairix-net = { path = "../../../lib/net", version = "=0.0.0" }
+# The MAC's identity, which the platform's discovery names to describe it.
+tairix-partids = { path = "../../../lib/partids", version = "=0.0.0" }
 
 # Everything the freestanding program links beyond the device logic is pulled
 # in only for the bare-metal targets the binary is actually built for; on the

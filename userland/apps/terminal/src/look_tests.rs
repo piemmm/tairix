@@ -1,7 +1,11 @@
 //! Unit tests for a window's look: what a desktop change and a profile change
 //! each make of it.
 
+use alloc::vec::Vec;
+
 use tairix_abi::desktop::DesktopInfo;
+use tairix_abi::driver::display::{DamageRect, DisplayFormat, DisplayMode};
+use tairix_abi::Errno;
 use tairix_parallel::SERIAL;
 use tairix_raster::{Color, Pixel};
 use tairix_theme::{Palette, Theme};
@@ -50,18 +54,29 @@ fn blank_row(look: &Look<()>) -> (Grid, Screen) {
     (grid, Screen::new(width, height).expect("surface"))
 }
 
+/// The mode of a window shaped as `screen`.
+fn mode_of(screen: &Screen) -> DisplayMode {
+    let (width_px, height_px) = (screen.surface().width(), screen.surface().height());
+    let format = DisplayFormat::Rgba8888;
+    DisplayMode {
+        width_px,
+        height_px,
+        stride_bytes: width_px * format.bytes_per_pixel(),
+        format,
+    }
+}
+
+/// The parts the next frame of `grid` presents, `None` when it presents
+/// nothing.
+fn presented(look: &mut Look<()>, grid: &Grid, screen: &mut Screen) -> Option<Vec<DamageRect>> {
+    let mode = mode_of(screen);
+    let shown = look.frame(grid, screen, &mode, &SERIAL).expect("shaped");
+    shown.map(|shown| shown.parts.rects().to_vec())
+}
+
 /// Paint `grid` and run the passes over it, as a present does.
 fn draw(look: &mut Look<()>, grid: &Grid, screen: &mut Screen) {
-    let damage = screen.paint(grid, &look.painted, look.font);
-    let frame = look.pipeline.render(
-        screen.surface(),
-        damage,
-        look.effects.tube,
-        look.scale.percent(),
-        look.phase,
-        &SERIAL,
-    );
-    assert!(frame.is_some(), "a pass is on");
+    assert!(presented(look, grid, screen).is_some(), "a frame was drawn");
 }
 
 /// The defect: a terminal on the System scheme followed a light desktop onto
@@ -173,4 +188,88 @@ fn an_effect_turned_up_keeps_the_stages_and_new_colours_forget_them() {
         Scheme::Paper.palette().expect("a fixed palette")
     );
     assert!(!look.pipeline.retire(), "new colours forget them");
+}
+
+/// The defect: with an effect on, a frame that changed nothing presented the
+/// whole window. A frame presents nothing when nothing changed, with the
+/// effects off or on.
+#[test]
+fn a_frame_that_changed_nothing_presents_nothing() {
+    let dark = Theme::dark();
+    for scanlines in [0, FULL] {
+        let mut look = Look::resolve(&opaque_profile(scanlines), &dark, &desktop(&dark, 100), ());
+        let (grid, mut screen) = blank_row(&look);
+        let mode = mode_of(&screen);
+        assert_eq!(
+            presented(&mut look, &grid, &mut screen),
+            Some(Vec::from([DamageRect::full(&mode)])),
+            "a first frame presents the window whole"
+        );
+        assert_eq!(
+            presented(&mut look, &grid, &mut screen),
+            None,
+            "scan lines {scanlines}: a frame that changed nothing presents nothing"
+        );
+    }
+}
+
+/// A frame presents what changed and not the rest of the window, with the
+/// effects off or on.
+#[test]
+fn a_frame_presents_only_what_changed() {
+    let dark = Theme::dark();
+    for scanlines in [0, FULL] {
+        let mut look = Look::resolve(&opaque_profile(scanlines), &dark, &desktop(&dark, 100), ());
+        let (mut grid, mut screen) = blank_row(&look);
+        let mode = mode_of(&screen);
+        draw(&mut look, &grid, &mut screen);
+        grid.set_cursor_visible(true);
+        let parts = presented(&mut look, &grid, &mut screen).expect("the cursor appeared");
+        let covered: u64 = parts
+            .iter()
+            .map(|part| u64::from(part.width_px) * u64::from(part.height_px))
+            .sum();
+        assert!(
+            covered < u64::from(mode.width_px) * u64::from(mode.height_px),
+            "scan lines {scanlines}: {parts:?} covers the whole window"
+        );
+    }
+}
+
+/// Turning the effects off presents the plain screen whole, so no effected
+/// pixel outlives them.
+#[test]
+fn turning_the_effects_off_presents_the_plain_screen_whole() {
+    let dark = Theme::dark();
+    let on_dark = desktop(&dark, 100);
+    let (on, off) = (opaque_profile(FULL), opaque_profile(0));
+    let mut look = Look::resolve(&on, &dark, &on_dark, ());
+    let (grid, mut screen) = blank_row(&look);
+    let mode = mode_of(&screen);
+    draw(&mut look, &grid, &mut screen);
+    look.adopt(Invalidation::between(&on, &off), &off, &dark, &on_dark);
+    assert_eq!(
+        presented(&mut look, &grid, &mut screen),
+        Some(Vec::from([DamageRect::full(&mode)]))
+    );
+    assert_eq!(presented(&mut look, &grid, &mut screen), None);
+}
+
+/// A shape the screen cannot take is refused, and the screen keeps its own.
+#[test]
+fn a_shape_the_screen_cannot_take_is_refused() {
+    let dark = Theme::dark();
+    let mut look = Look::resolve(&opaque_profile(0), &dark, &desktop(&dark, 100), ());
+    let (grid, mut screen) = blank_row(&look);
+    let kept = mode_of(&screen);
+    let vast = DisplayMode {
+        width_px: u32::MAX,
+        height_px: u32::MAX,
+        ..kept
+    };
+    assert_eq!(
+        look.frame(&grid, &mut screen, &vast, &SERIAL).err(),
+        Some(Errno::LengthOutOfRange)
+    );
+    assert_eq!(mode_of(&screen), kept);
 }

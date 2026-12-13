@@ -33,7 +33,7 @@ use tairix_gpu::{
     BufferViewDesc, Commands, Counts, DescriptorType, Device, Direction, DrawCount, Error,
     Features, Format, Hardware, ImageDesc, ImageViewDesc, Job, JobCommand, LayoutBinding, Loss,
     MemoryProperties, MemoryRequirements, PipelineStage, RenderStages, SampleType, SamplerDesc,
-    SamplerType, SetResource, Spawn, INDEXED_DRAW_RECORD_BYTES, MAX_COPY_REGIONS,
+    SamplerType, SetResource, Spawn, Upkeep, INDEXED_DRAW_RECORD_BYTES, MAX_COPY_REGIONS,
     MAX_DISPATCH_SETS, MAX_UPDATE_BYTES,
 };
 use tairix_inline::ArrayVec;
@@ -65,12 +65,15 @@ mod render;
 use images::{VenusImage, VenusSampler, VenusTexels, VenusView};
 
 /// A context's shared memory: its reply area, the area its waited
-/// exchanges travel through, then the area its jobs travel through.
+/// exchanges travel through, the area what it lets go travels through, then
+/// the area its jobs travel through.
 const SHARED_BYTES: usize = 256 << 10;
 const REPLY_LEN: usize = 16 << 10;
 const EXCHANGE_AT: usize = REPLY_LEN;
 const EXCHANGE_LEN: usize = 16 << 10;
-const JOBS_AT: usize = EXCHANGE_AT + EXCHANGE_LEN;
+const RELEASES_AT: usize = EXCHANGE_AT + EXCHANGE_LEN;
+const RELEASES_LEN: usize = 16 << 10;
+const JOBS_AT: usize = RELEASES_AT + RELEASES_LEN;
 
 /// The longest part of a job's stream: as much of the job area as leaves
 /// room for another part beside it.
@@ -272,11 +275,15 @@ pub(crate) enum Then {
     Wake(Arc<Waiter>),
     /// A part of `context`'s stream was decoded: its span is free.
     Part(Arc<VenusContext>, Range<u64>),
+    /// Commands letting host objects go were decoded: their span is free,
+    /// and what paid for the objects is given back.
+    Freed(Arc<VenusContext>, Range<u64>, Owing),
     /// A job's last part was answered: its span is free, and the job is done
     /// once its feedback reads back.
     Finish(Arc<VenusContext>, Range<u64>, Finishing),
-    /// A context ended, its submissions all answered.
-    Ended,
+    /// A lost context ended, its submissions all answered: held until the
+    /// device has let it go.
+    Ended(Arc<VenusContext>),
     /// A step of letting objects go, the next taken once it is answered.
     Release(Release),
 }
@@ -335,17 +342,22 @@ pub(crate) struct VenusContext {
     /// Held across a zero-fill, which alone writes and reads its slot.
     utility: Mutex<()>,
     state: Mutex<ContextState>,
+    /// What pays for what the device keeps for it, handed to its release.
+    upkeep: Owing,
 }
 
 struct ContextState {
     next_id: u64,
-    /// The job area's spans with the device.
+    /// The spans with the device, of the release and job areas.
     spans: RangeMap<u64, ()>,
     /// Each stated family's command buffers that ran, to be recorded again:
     /// no more than its engine's jobs, each holding one at most.
     free_commands: [ArrayVec<u64, ENGINE_DEPTH>; STATED_FAMILIES],
     /// Work waiting for room in the job area, in the order it came.
     pending: VecDeque<Item>,
+    /// What is let go, waiting for room in the release area, in the order
+    /// it came.
+    releases: VecDeque<Freeing>,
     in_flight: usize,
     next_seq: u32,
     lost: bool,
@@ -367,13 +379,14 @@ enum Admits {
 }
 
 impl ContextState {
-    /// Whether the queue takes one more item, its room reserved where it
-    /// does. Every push is decided here, under the lock the push is made
-    /// under, so nothing joins a context lost while the item was being made.
-    fn admits(&mut self) -> Admits {
+    /// Whether the queue `pick` names takes one more item, its room reserved
+    /// where it does. Every push is decided here, under the lock the push is
+    /// made under, so nothing joins a context lost while the item was being
+    /// made.
+    fn admits<T>(&mut self, pick: fn(&mut Self) -> &mut VecDeque<T>) -> Admits {
         if self.lost || self.ended {
             Admits::Gone
-        } else if self.pending.try_reserve(1).is_err() {
+        } else if pick(self).try_reserve(1).is_err() {
             Admits::Full
         } else {
             Admits::Room
@@ -394,22 +407,43 @@ impl ContextState {
     }
 }
 
-/// Work waiting for room in the job area.
-enum Item {
-    Job {
-        job: Job<VenusDevice>,
-        /// The part sent next.
-        next: Vec<u8>,
-        /// The parts after it, in order.
-        rest: VecDeque<Vec<u8>>,
-        /// The ring its last part is submitted on.
-        ring: u8,
-        seq: u32,
-        slot: u32,
-        commands: u64,
-    },
-    /// Commands that answer nothing, letting host objects go.
-    Commands(Vec<u8>),
+/// A job waiting for room in the job area.
+struct Item {
+    job: Job<VenusDevice>,
+    /// The part sent next.
+    next: Vec<u8>,
+    /// The parts after it, in order.
+    rest: VecDeque<Vec<u8>>,
+    /// The ring its last part is submitted on.
+    ring: u8,
+    seq: u32,
+    slot: u32,
+    commands: u64,
+}
+
+/// Commands that answer nothing, letting host objects go, and what pays for
+/// those objects until the device has.
+struct Freeing {
+    commands: Vec<u8>,
+    upkeep: Owing,
+}
+
+/// An upkeep owed until its context goes, unless the device is seen to let
+/// what it pays for go first.
+#[derive(Default)]
+pub(crate) struct Owing(Upkeep);
+
+impl Owing {
+    /// The device let it go: given back now.
+    fn paid(mut self) {
+        drop(core::mem::take(&mut self.0));
+    }
+}
+
+impl Drop for Owing {
+    fn drop(&mut self) {
+        core::mem::take(&mut self.0).owe();
+    }
 }
 
 /// Memory made in a context: one buffer over all of it.
@@ -419,6 +453,8 @@ pub(crate) struct VenusMemory {
     memory: u64,
     /// Where it is host-visible: its blob, mapped into the driver.
     host: Option<Mutex<Mapped>>,
+    /// What pays for it, handed to its release.
+    upkeep: Owing,
 }
 
 impl core::fmt::Debug for VenusMemory {
@@ -449,7 +485,7 @@ impl Drop for VenusSet {
     fn drop(&mut self) {
         let mut release = Encoder::default();
         match release.destroy(Command::DestroyDescriptorPool, DEVICE, self.pool) {
-            Ok(()) => queue_commands(&self.context, release.as_bytes()),
+            Ok(()) => queue_commands(&self.context, release.as_bytes(), Owing::default()),
             Err(_) => lose(&self.context),
         }
     }
@@ -480,7 +516,7 @@ impl Drop for VenusPipeline {
             .destroy(Command::DestroyPipeline, DEVICE, self.pipeline)
             .and_then(|()| release.destroy(Command::DestroyPipelineLayout, DEVICE, self.layout));
         match encoded {
-            Ok(()) => queue_commands(&self.context, release.as_bytes()),
+            Ok(()) => queue_commands(&self.context, release.as_bytes(), Owing::default()),
             Err(_) => lose(&self.context),
         }
     }
@@ -983,8 +1019,8 @@ fn feedback_type(statement: &Statement) -> Result<u32, DriverError> {
 /// # Errors
 ///
 /// [`DriverError::Unsupported`] for a host the backend cannot serve or a
-/// thread that could not be started, else the device's refusal while it was
-/// read.
+/// thread that could not be started, [`DriverError::OutOfMemory`] where the
+/// device cannot be held, else the device's refusal while it was read.
 pub(crate) fn device(
     desk: Arc<Desk<Then>>,
     shared: Arc<Mutex<SharedMemory>>,
@@ -994,7 +1030,7 @@ pub(crate) fn device(
     let core = bring_up(desk, shared, threads)?;
     let info = core.statement.info.clone();
     let engines = info.engines(ENGINE_DEPTH);
-    Device::hardware(VenusDevice(core), info, &engines, clock).map_err(|_| DriverError::DeviceFault)
+    Device::hardware(VenusDevice(core), info, &engines, clock)
 }
 
 /// The host probed and its statement narrowed, the pinned check folded, and
@@ -1210,8 +1246,9 @@ fn ring(queue: usize) -> Result<u8, DriverError> {
 
 /// Make a context on the device: its virtio-gpu context, shared memory,
 /// instance, device and queues, command pool, feedback memory, and the check
-/// an indirect dispatch's counts are held to.
-fn make_context(core: &Arc<Core>) -> Result<VenusContext, DriverError> {
+/// an indirect dispatch's counts are held to; and the bytes of its shared and
+/// feedback memory, which its limit pays for.
+fn make_context(core: &Arc<Core>) -> Result<(VenusContext, u64), DriverError> {
     let mut making = Making::new(&core.desk, &core.shared);
     let context = making.context()?;
     let mapped = making.mapped(context, SHARED_SPEC)?;
@@ -1243,7 +1280,8 @@ fn make_context(core: &Arc<Core>) -> Result<VenusContext, DriverError> {
     };
     making.mapped(context, spec)?;
     let mut mapped = making.keep().into_iter();
-    Ok(VenusContext {
+    let held = SHARED_SPEC.size.saturating_add(size);
+    let made = VenusContext {
         core: Arc::clone(core),
         context,
         resource,
@@ -1259,13 +1297,16 @@ fn make_context(core: &Arc<Core>) -> Result<VenusContext, DriverError> {
             spans: RangeMap::new(),
             free_commands: Default::default(),
             pending: VecDeque::new(),
+            releases: VecDeque::new(),
             in_flight: 0,
             next_seq: 1,
             lost: false,
             ended: false,
             waiting: None,
         }),
-    })
+        upkeep: Owing::default(),
+    };
+    Ok((made, held))
 }
 
 /// A context's queues, in the device's order, each with the stated family it
@@ -1675,8 +1716,12 @@ impl Hardware for VenusDevice {
     type Compute = VenusPipeline;
     type Render = VenusPipeline;
 
-    fn create_context(&self) -> Result<VenusContext, Error> {
+    fn create_context(&self, _: u64) -> Result<(VenusContext, u64), Error> {
         make_context(&self.0).map_err(device_error)
+    }
+
+    fn keep(context: &mut VenusContext, upkeep: Upkeep) {
+        context.upkeep = Owing(upkeep);
     }
 
     fn allocate(
@@ -1684,8 +1729,12 @@ impl Hardware for VenusDevice {
         context: &Arc<VenusContext>,
         memory_type: u32,
         size: u64,
-    ) -> Result<VenusMemory, Error> {
+    ) -> Result<(VenusMemory, u64), Error> {
         allocate(context, memory_type, size).map_err(device_error)
+    }
+
+    fn pay(memory: &mut VenusMemory, upkeep: Upkeep) {
+        memory.upkeep = Owing(upkeep);
     }
 
     fn write(&self, memory: &VenusMemory, offset: u64, data: &[u8]) -> Result<(), Error> {
@@ -1913,10 +1962,10 @@ fn make_set(
     })();
     if let Err(refused) = filled {
         if made_layout == VkResult::Success {
-            queue_commands(context, layout_gone.as_bytes());
+            queue_commands(context, layout_gone.as_bytes(), Owing::default());
         }
         if made_pool == VkResult::Success {
-            queue_commands(context, pool_gone.as_bytes());
+            queue_commands(context, pool_gone.as_bytes(), Owing::default());
         }
         return Err(refused);
     }
@@ -2005,7 +2054,7 @@ fn make_in(
     );
     match made {
         Ok(release) => {
-            queue_commands(context, release.as_bytes());
+            queue_commands(context, release.as_bytes(), Owing::default());
             Ok(VenusPipeline {
                 context: Arc::clone(context),
                 pipeline: ids.pipeline,
@@ -2014,7 +2063,7 @@ fn make_in(
             })
         }
         Err((refused, release)) => {
-            queue_commands(context, release.as_bytes());
+            queue_commands(context, release.as_bytes(), Owing::default());
             if refused == DriverError::DeviceFault {
                 lose(context);
             }
@@ -2024,12 +2073,12 @@ fn make_in(
 }
 
 /// Make memory of the stated type `memory_type` and `size` bytes in
-/// `context`, zeroed.
+/// `context`, zeroed, and the bytes the host allocated for it past `size`.
 fn allocate(
     context: &Arc<VenusContext>,
     memory_type: u32,
     size: u64,
-) -> Result<VenusMemory, DriverError> {
+) -> Result<(VenusMemory, u64), DriverError> {
     let core = &context.core;
     let index = usize::try_from(memory_type).map_err(|_| DriverError::OutOfRange)?;
     let (Some(kind), Some(&host_type)) = (
@@ -2088,7 +2137,7 @@ fn allocate(
     let alloc_size = match made {
         Ok(alloc_size) => alloc_size,
         Err(refused) => {
-            queue_commands(context, release.as_bytes());
+            queue_commands(context, release.as_bytes(), Owing::default());
             return Err(refused);
         }
     };
@@ -2105,24 +2154,28 @@ fn allocate(
             .and_then(|mapped| zero_window(mapped.window()?, alloc_size));
         if let Err(refused) = zeroed {
             if making.let_go() {
-                queue_commands(context, release.as_bytes());
+                queue_commands(context, release.as_bytes(), Owing::default());
             }
             return Err(refused);
         }
         making.keep().into_iter().next().map(Mutex::new)
     } else {
         if let Err(refused) = zero_device(context, buffer) {
-            queue_commands(context, release.as_bytes());
+            queue_commands(context, release.as_bytes(), Owing::default());
             return Err(refused);
         }
         None
     };
-    Ok(VenusMemory {
-        context: Arc::clone(context),
-        buffer,
-        memory,
-        host,
-    })
+    Ok((
+        VenusMemory {
+            context: Arc::clone(context),
+            buffer,
+            memory,
+            host,
+            upkeep: Owing::default(),
+        },
+        alloc_size.saturating_sub(size),
+    ))
 }
 
 /// Zero `len` bytes through the driver's window.
@@ -2170,20 +2223,34 @@ fn utility(
     }
 }
 
-/// Queue commands answering nothing, letting host objects go, behind the
-/// context's work. A context lost or ended has let them go already; one that
-/// cannot hold them is lost, its virtio-gpu context ending with everything
-/// it holds on the host, rather than leave them made.
-fn queue_commands(context: &Arc<VenusContext>, commands: &[u8]) {
-    let Ok(bytes) = owned(commands) else {
-        lose(context);
+/// Queue commands answering nothing, letting host objects go, with what
+/// pays for them until the device has. They travel the release area, never
+/// behind the context's jobs: whatever used those objects has finished. A
+/// context lost or ended lets them go as it ends, and is owed until then;
+/// one that cannot hold them is lost, its virtio-gpu context ending with
+/// everything it holds on the host, rather than leave them made.
+fn queue_commands(context: &Arc<VenusContext>, commands: &[u8], upkeep: Owing) {
+    if commands.is_empty() {
+        // Nothing was made, so nothing is let go; an empty part would wait
+        // for room forever, holding up everything queued behind it.
+        upkeep.paid();
         return;
+    }
+    let bytes = match owned(commands) {
+        Ok(bytes) if bytes.len() <= RELEASES_LEN => bytes,
+        _ => {
+            lose(context);
+            return;
+        }
     };
     let admits = {
         let mut state = context.state.lock();
-        let admits = state.admits();
+        let admits = state.admits(|state| &mut state.releases);
         if admits == Admits::Room {
-            state.pending.push_back(Item::Commands(bytes));
+            state.releases.push_back(Freeing {
+                commands: bytes,
+                upkeep,
+            });
         }
         admits
     };
@@ -2232,9 +2299,9 @@ fn queue_job(
     let mut state = context.state.lock();
     let refused = match encoded {
         Err(why) => why,
-        Ok((slot, next, rest, ring)) => match state.admits() {
+        Ok((slot, next, rest, ring)) => match state.admits(|state| &mut state.pending) {
             Admits::Room => {
-                state.pending.push_back(Item::Job {
+                state.pending.push_back(Item {
                     job,
                     next,
                     rest,
@@ -2521,79 +2588,89 @@ fn take_part(
     state: &mut ContextState,
     span: &Range<u64>,
 ) -> Option<(Vec<u8>, u8, Then)> {
-    let part = || Then::Part(Arc::clone(context), span.clone());
-    match state.pending.pop_front()? {
-        Item::Job {
-            job,
-            next,
-            mut rest,
-            ring,
-            seq,
-            slot,
-            commands,
-        } => match rest.pop_front() {
-            None => {
-                let finishing = Finishing {
-                    job,
-                    seq,
-                    slot,
-                    commands,
-                };
-                Some((
-                    next,
-                    ring,
-                    Then::Finish(Arc::clone(context), span.clone(), finishing),
-                ))
-            }
-            Some(following) => {
-                // The slot just taken is free for it again.
-                state.pending.push_front(Item::Job {
-                    job,
-                    next: following,
-                    rest,
-                    ring,
-                    seq,
-                    slot,
-                    commands,
-                });
-                Some((next, 0, part()))
-            }
-        },
-        Item::Commands(bytes) => Some((bytes, 0, part())),
+    let Item {
+        job,
+        next,
+        mut rest,
+        ring,
+        seq,
+        slot,
+        commands,
+    } = state.pending.pop_front()?;
+    match rest.pop_front() {
+        None => {
+            let finishing = Finishing {
+                job,
+                seq,
+                slot,
+                commands,
+            };
+            Some((
+                next,
+                ring,
+                Then::Finish(Arc::clone(context), span.clone(), finishing),
+            ))
+        }
+        Some(following) => {
+            // The slot just taken is free for it again.
+            state.pending.push_front(Item {
+                job,
+                next: following,
+                rest,
+                ring,
+                seq,
+                slot,
+                commands,
+            });
+            Some((next, 0, Then::Part(Arc::clone(context), span.clone())))
+        }
     }
 }
 
-/// The bytes of the part at the front of the context's work.
-fn front_len(state: &ContextState) -> Option<u64> {
-    let len = match state.pending.front()? {
-        Item::Job { next, .. } => next.len(),
-        Item::Commands(bytes) => bytes.len(),
+/// The next part to send, taken from its queue with a span placed for it
+/// in its area: what is let go first, then the context's work. None where
+/// neither has room until a part with the device is answered.
+fn next_part(
+    context: &Arc<VenusContext>,
+    state: &mut ContextState,
+) -> Option<(Vec<u8>, Range<u64>, u8, Then)> {
+    if let Some(len) = state
+        .releases
+        .front()
+        .map(|freeing| freeing.commands.len() as u64)
+    {
+        let area = RELEASES_AT as u64..JOBS_AT as u64;
+        if let Ok(Some(span)) = state.spans.place(area, len, ()) {
+            let Freeing { commands, upkeep } = state.releases.pop_front()?;
+            let then = Then::Freed(Arc::clone(context), span.clone(), upkeep);
+            return Some((commands, span, 0, then));
+        }
+    }
+    let len = state.pending.front()?.next.len() as u64;
+    let span = state
+        .spans
+        .place(JOBS_AT as u64..SHARED_BYTES as u64, len, ())
+        .ok()
+        .flatten()?;
+    let Some((bytes, ring, then)) = take_part(context, state, &span) else {
+        state.spans.remove(span.start);
+        return None;
     };
-    Some(len as u64)
+    Some((bytes, span, ring, then))
 }
 
-/// Send what waits in the context's job area as far as its room allows, in
-/// the order it came. A part that cannot be sent loses the context.
+/// Send what waits as far as each area's room allows, each queue in the
+/// order it came. A part that cannot be sent loses the context.
 fn pump(context: &Arc<VenusContext>) {
     loop {
         let mut state = context.state.lock();
         if state.lost {
             return;
         }
-        let Some(len) = front_len(&state) else {
+        let Some((bytes, span, ring, then)) = next_part(context, &mut state) else {
             return;
         };
-        let Ok(Some(span)) = state
-            .spans
-            .place(JOBS_AT as u64..SHARED_BYTES as u64, len, ())
-        else {
-            // No room until a part with the device is answered.
-            return;
-        };
-        let Some((bytes, ring, then)) = take_part(context, &mut state, &span) else {
-            state.spans.remove(span.start);
-            return;
-        };
+        let len = bytes.len() as u64;
         let written = {
             let shared_memory = context.shared_memory.lock();
             shared_memory
@@ -2644,13 +2721,18 @@ fn pump(context: &Arc<VenusContext>) {
 /// device. The model counts a job it handed over until it is answered, so
 /// work held for a lost context would keep its engine from every other.
 fn lose(context: &Arc<VenusContext>) {
-    let (dropped, waiting) = {
+    let (dropped, releases, waiting) = {
         let mut state = context.state.lock();
         state.lost = true;
-        (core::mem::take(&mut state.pending), state.waiting.take())
+        (
+            core::mem::take(&mut state.pending),
+            core::mem::take(&mut state.releases),
+            state.waiting.take(),
+        )
     };
-    // Without the context's lock: a job dropped answers the model.
-    drop(dropped);
+    // Without the context's lock: a job dropped answers the model. What
+    // they would have let go goes as the context ends, owed until then.
+    drop((dropped, releases));
     if let Some(waiter) = waiting {
         waiter.give(Answer::Refused(DriverError::DeviceOffline, None));
     }
@@ -2669,10 +2751,10 @@ fn end_if_idle(context: &Arc<VenusContext>) {
         idle
     };
     if end {
-        let _ = context
-            .core
-            .desk
-            .order(Order::EndContext(context.context), Then::Ended);
+        let _ = context.core.desk.order(
+            Order::EndContext(context.context),
+            Then::Ended(Arc::clone(context)),
+        );
     }
 }
 
@@ -2682,11 +2764,11 @@ impl Then {
         match self {
             Self::Wake(waiter) => waiter.give(answer),
             Self::Part(context, span) => {
-                if part_answered(&context, &span, &answer) {
-                    pump(&context);
-                    end_if_idle(&context);
-                } else {
-                    lose(&context);
+                settle(&context, &span, &answer);
+            }
+            Self::Freed(context, span, upkeep) => {
+                if settle(&context, &span, &answer) {
+                    upkeep.paid();
                 }
             }
             Self::Finish(context, span, finishing) => {
@@ -2713,10 +2795,23 @@ impl Then {
                     lose(&context);
                 }
             }
-            Self::Ended => {}
+            Self::Ended(context) => drop(context),
             Self::Release(release) => release.next(answer),
         }
     }
+}
+
+/// Free a part's span and send what waits, or lose the context where the
+/// device did not take the part: answering whether it did.
+fn settle(context: &Arc<VenusContext>, span: &Range<u64>, answer: &Answer) -> bool {
+    let taken = part_answered(context, span, answer);
+    if taken {
+        pump(context);
+        end_if_idle(context);
+    } else {
+        lose(context);
+    }
+    taken
 }
 
 /// Free a part's span, answering whether the device took the part.
@@ -2737,6 +2832,9 @@ pub(crate) struct Release {
     ending: Option<Blob>,
     afterwards: Afterwards,
     context: Option<Context>,
+    /// What pays for what it lets go: handed on with the commands freeing
+    /// it, else owed until its context goes.
+    upkeep: Owing,
 }
 
 /// What follows once a release's blobs are gone.
@@ -2764,7 +2862,9 @@ impl Release {
         }
         match core::mem::replace(&mut self.afterwards, Afterwards::Nothing) {
             Afterwards::Nothing => {}
-            Afterwards::Free(context, commands) => queue_commands(&context, &commands),
+            Afterwards::Free(context, commands) => {
+                queue_commands(&context, &commands, core::mem::take(&mut self.upkeep));
+            }
             Afterwards::Lose(context) => lose(&context),
         }
         if let Some(context) = self.context.take() {
@@ -2815,6 +2915,7 @@ impl Drop for VenusMemory {
             ending: None,
             afterwards,
             context: None,
+            upkeep: core::mem::take(&mut self.upkeep),
         }
         .start();
     }
@@ -2839,6 +2940,7 @@ impl Drop for VenusContext {
             ending: None,
             afterwards: Afterwards::Nothing,
             context: (!ended).then_some(self.context),
+            upkeep: core::mem::take(&mut self.upkeep),
         }
         .start();
     }

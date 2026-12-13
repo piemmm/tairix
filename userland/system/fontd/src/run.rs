@@ -257,16 +257,21 @@ mod program {
     fn serve(service: &mut FontService<'_>, set: u64) -> i32 {
         let mut request = [0u8; FontRequest::WIRE_LEN];
         let mut reply = alloc::vec![0u8; FONT_MAX_GLYPH_REPLY];
-        let mut token = 0u64;
         loop {
             // The wait stays indefinite: a cache-report change the rate
             // limiter is holding back only ever *tightens* it to the moment
             // it may be sent, and folds back to indefinite once it has gone
             // out. The service never polls for either of its two sources.
             let timeout_ns = tairix_rt::cachereport::fold_wait_deadline_ns(u64::MAX);
-            let waited = tairix_rt::waitset_wait(set, timeout_ns, &mut token);
-            if waited != 0 {
-                if Errno::from_syscall(waited) != Errno::TimedOut {
+            let token = match tairix_rt::waitset_wait(set, timeout_ns) {
+                Ok(Some(token)) => token,
+                // The held-back report is the only bounded wait this loop
+                // arms: send it and park again.
+                Ok(None) => {
+                    tairix_rt::cachereport::publish_if_due();
+                    continue;
+                }
+                Err(_) => {
                     // A dead wait-set would degrade the loop into a busy poll;
                     // exit fail-loud instead and let PID 1 relaunch the service.
                     record(
@@ -276,13 +281,7 @@ mod program {
                     );
                     return 1;
                 }
-                // No member woke, so `token` still names the *previous* wake's
-                // source and receiving on it would block with nothing queued.
-                // The held-back report is the only bounded wait this loop
-                // arms: send it and park again.
-                tairix_rt::cachereport::publish_if_due();
-                continue;
-            }
+            };
             if token == PRESSURE_TOKEN {
                 if tairix_procinfo::pressure::refresh() {
                     service.trim_cache();

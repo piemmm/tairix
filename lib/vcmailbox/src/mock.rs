@@ -77,6 +77,8 @@ pub struct MockFirmware {
     pub arm: MockClock,
     /// The core clock the display engine runs from.
     pub core: MockClock,
+    /// The GPU's clock.
+    pub v3d: MockClock,
     /// The HDMI blocks' state-machine clock.
     pub m2mc: MockClock,
     /// The HDMI blocks' pixel-path clock.
@@ -106,9 +108,10 @@ impl MockFirmware {
     /// physical under the `0xC000_0000` L2-cached alias (pitch 2560),
     /// with a 1920×1080 display attached, an RTC holding
     /// 2026-01-01T00:00:00Z on a fitted backup cell, the ARM clock at its
-    /// floor, the core clock at its boot rate, the HDMI state-machine clock
-    /// unset (as a board booted with no monitor leaves it), the EMMC2 base
-    /// clock at 100 MHz, and eight expander lines, all low.
+    /// floor, the core clock at its boot rate, the GPU's clock at its floor,
+    /// the HDMI state-machine clock unset (as a board booted with no monitor
+    /// leaves it), the EMMC2 base clock at 100 MHz, and eight expander lines,
+    /// all low.
     #[must_use]
     pub const fn healthy() -> Self {
         Self {
@@ -122,6 +125,7 @@ impl MockFirmware {
             rtc_backup_mv: 3000,
             arm: MockClock::new(600_000_000, 600_000_000, 1_500_000_000, 2_000_000),
             core: MockClock::new(500_000_000, 250_000_000, 550_000_000, 1_000_000),
+            v3d: MockClock::new(250_000_000, 250_000_000, 500_000_000, 1_000_000),
             m2mc: MockClock::new(0, 25_000_000, 600_000_000, 1_000_000),
             pixel_bvb: MockClock::new(75_000_000, 75_000_000, 300_000_000, 75_000_000),
             emmc2: MockClock::new(100_000_000, 0, 0, 1),
@@ -263,6 +267,7 @@ impl MockFirmware {
         [
             (FirmwareClock::Arm, &mut self.arm),
             (FirmwareClock::Core, &mut self.core),
+            (FirmwareClock::V3d, &mut self.v3d),
             (FirmwareClock::M2mc, &mut self.m2mc),
             (FirmwareClock::PixelBvb, &mut self.pixel_bvb),
             (FirmwareClock::Emmc2, &mut self.emmc2),

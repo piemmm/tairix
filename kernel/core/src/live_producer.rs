@@ -427,6 +427,13 @@ where
         }
     }
 
+    /// `pages` frames from `phys_base` as the kernel direct map reaches them,
+    /// with their length in bytes.
+    fn reach(&self, phys_base: u64, pages: u64) -> Option<(core::ptr::NonNull<u8>, usize)> {
+        let len = usize::try_from(pages).ok()?.checked_mul(PAGE_SIZE)?;
+        Some((self.physmap.translate(PhysAddr::new(phys_base), len)?, len))
+    }
+
     /// Scrub `pages` frames beginning at `phys_base` through the kernel
     /// direct map, cleaning a coherent region's zeros to memory so neither the
     /// device nor a coherent mapping reads past them and no dirty line is
@@ -434,13 +441,7 @@ where
     /// cannot reach keep what they held, so no one may be let read them.
     #[must_use]
     fn scrub(&self, phys_base: u64, pages: u64, memory: SharedMemory) -> bool {
-        let Some(len) = usize::try_from(pages)
-            .ok()
-            .and_then(|p| p.checked_mul(PAGE_SIZE))
-        else {
-            return false;
-        };
-        let Some(ptr) = self.physmap.translate(PhysAddr::new(phys_base), len) else {
+        let Some((ptr, len)) = self.reach(phys_base, pages) else {
             return false;
         };
         // SAFETY: `translate` returned a pointer valid for `len` bytes of the
@@ -491,7 +492,7 @@ where
         // Before any mapping can show the frames' previous contents.
         if !chunks
             .iter()
-            .all(|chunk| self.scrub(chunk.phys_base, chunk.pages, memory))
+            .all(|chunk| self.scrub(chunk.phys_base, chunk.block_pages(), memory))
         {
             self.frames.free_chunks(&blocks);
             return Err(Errno::BadAddress);
@@ -540,17 +541,20 @@ where
             .frames
             .alloc_order_under_user(MemoryClass::Dma, order, ceiling)
             .map_err(AllocError::as_errno)?;
-        let phys_base = frame.start().as_u64();
-        let pages = 1u64 << order;
-        if !self.scrub(phys_base, pages, SharedMemory::DmaCoherent) {
+        let chunk = SharedChunk {
+            phys_base: frame.start().as_u64(),
+            order,
+            pages,
+        };
+        if !self.scrub(
+            chunk.phys_base,
+            chunk.block_pages(),
+            SharedMemory::DmaCoherent,
+        ) {
             let _ = self.frames.free_order(frame, order);
             return Err(Errno::BadAddress);
         }
-        chunks.push(SharedChunk {
-            phys_base,
-            order,
-            pages,
-        });
+        chunks.push(chunk);
         Ok(chunks)
     }
 
@@ -582,7 +586,7 @@ where
         // no live address space frees nothing that still holds the region's
         // bytes: a block the map cannot reach stays allocated.
         for c in chunks {
-            if self.scrub(c.phys_base, c.pages, memory) {
+            if self.scrub(c.phys_base, c.block_pages(), memory) {
                 let frame = Frame::containing(PhysAddr::new(c.phys_base));
                 let _ = self.frames.free_order(frame, c.order);
             }
@@ -593,7 +597,7 @@ where
         for c in chunks {
             // Custody keeps the block allocated and scrubs it again before any
             // free, so what this zeroing buys is a device fetching zeros.
-            let _ = self.scrub(c.phys_base, c.pages, SharedMemory::DmaCoherent);
+            let _ = self.scrub(c.phys_base, c.block_pages(), SharedMemory::DmaCoherent);
             let block = FrameBlock {
                 frame: Frame::containing(PhysAddr::new(c.phys_base)),
                 order: c.order,
@@ -604,15 +608,9 @@ where
         }
     }
 
-    fn kernel_window(&self, chunks: &[SharedChunk], len: usize) -> Option<core::ptr::NonNull<u8>> {
-        // Only a single-chunk region is physically contiguous, so one direct-
-        // map translation covers the whole window; a multi-chunk region is
-        // not contiguous and fails closed (no kernel consumer maps one).
-        if let [chunk] = chunks {
-            self.physmap.translate(PhysAddr::new(chunk.phys_base), len)
-        } else {
-            None
-        }
+    fn kernel_window(&self, chunk: &SharedChunk) -> Option<core::ptr::NonNull<u8>> {
+        self.reach(chunk.phys_base, chunk.pages)
+            .map(|(base, _)| base)
     }
 }
 
@@ -711,6 +709,31 @@ mod tests {
     }
 
     const PAGE: usize = 4096;
+
+    /// Where simulated RAM begins.
+    const SIM_BASE: u64 = 16 * PAGE as u64;
+
+    /// A frame allocator over `pages` pages of simulated RAM from
+    /// [`SIM_BASE`], and a direct map reaching them.
+    fn simulated_ram(
+        pages: usize,
+    ) -> (
+        &'static FrameAllocator,
+        &'static tairix_kernel_mem::SimPhysMap,
+    ) {
+        use tairix_kernel_mem::{BootMemoryMap, MemoryRegion, RegionKind, SimPhysMap};
+        let base = PhysAddr::new(SIM_BASE);
+        let mut map = BootMemoryMap::new();
+        map.push(MemoryRegion {
+            kind: RegionKind::Usable,
+            start: base,
+            length: (pages * PAGE) as u64,
+        });
+        (
+            crate::forever(Box::new(FrameAllocator::new(&map).expect("allocator"))),
+            crate::forever(Box::new(SimPhysMap::new(base, pages * PAGE))),
+        )
+    }
 
     #[test]
     fn mem_map_routes_a_fixed_request_to_the_current_live_space() {
@@ -1013,10 +1036,6 @@ mod tests {
 
     #[test]
     fn a_carve_for_a_device_that_is_gone_is_refused_as_offline() {
-        use tairix_kernel_mem::{
-            BootMemoryMap, FrameAllocator, MemoryRegion, PhysAddr, RegionKind, SimPhysMap,
-        };
-
         /// A tree that still holds only [`LIVE_NODE`].
         struct OneNodeTree;
         impl crate::hwtree::HwNodeLiveness for OneNodeTree {
@@ -1026,18 +1045,7 @@ mod tests {
         }
         const LIVE_NODE: u32 = TEST_NODE + 1;
         let cpu = crate::test_boot::claim_cpu();
-
-        let base = PhysAddr::new(16 * PAGE as u64);
-        let mut map = BootMemoryMap::new();
-        map.push(MemoryRegion {
-            kind: RegionKind::Usable,
-            start: base,
-            length: (16 * PAGE) as u64,
-        });
-        let frames: &'static FrameAllocator =
-            crate::forever(Box::new(FrameAllocator::new(&map).expect("allocator")));
-        let physmap: &'static SimPhysMap =
-            crate::forever(Box::new(SimPhysMap::new(base, 16 * PAGE)));
+        let (frames, physmap) = simulated_ram(16);
         let quarantine: &'static crate::dmaquarantine::DmaQuarantine = crate::forever(Box::new(
             crate::dmaquarantine::DmaQuarantine::new(frames, physmap, &OneNodeTree),
         ));
@@ -1070,25 +1078,11 @@ mod tests {
     /// and a block of one is never freed still holding what it held.
     #[test]
     fn a_region_the_direct_map_cannot_scrub_is_refused_and_never_freed() {
-        use tairix_kernel_mem::{
-            BootMemoryMap, FrameAllocator, MemoryRegion, PhysAddr, RegionKind, SimPhysMap,
-        };
-        let base = PhysAddr::new(16 * PAGE as u64);
-        let mut map = BootMemoryMap::new();
-        map.push(MemoryRegion {
-            kind: RegionKind::Usable,
-            start: base,
-            length: (16 * PAGE) as u64,
-        });
-        let frames: &'static FrameAllocator =
-            crate::forever(Box::new(FrameAllocator::new(&map).expect("allocator")));
+        let (frames, reachable) = simulated_ram(16);
         // A direct map over other memory: none of these frames is in it.
-        let elsewhere: &'static SimPhysMap = crate::forever(Box::new(SimPhysMap::new(
-            PhysAddr::new(64 * PAGE as u64),
-            PAGE,
-        )));
-        let reachable: &'static SimPhysMap =
-            crate::forever(Box::new(SimPhysMap::new(base, 16 * PAGE)));
+        let elsewhere: &'static tairix_kernel_mem::SimPhysMap = crate::forever(Box::new(
+            tairix_kernel_mem::SimPhysMap::new(PhysAddr::new(64 * PAGE as u64), PAGE),
+        ));
         let cpu = crate::test_boot::claim_cpu();
         let blind = LiveSharedMem::new(arch_at(cpu), frames, elsewhere);
         let free = frames.free_frames();
@@ -1124,21 +1118,8 @@ mod tests {
     /// before a frame is drawn, so no request can take what the kernel keeps.
     #[test]
     fn a_region_is_refused_before_it_could_take_the_kernel_s_reserve() {
-        use tairix_kernel_mem::{
-            BootMemoryMap, FrameAllocator, MemoryRegion, PhysAddr, RegionKind, SimPhysMap,
-        };
         const RAM_PAGES: usize = 256;
-        let base = PhysAddr::new(16 * PAGE as u64);
-        let mut map = BootMemoryMap::new();
-        map.push(MemoryRegion {
-            kind: RegionKind::Usable,
-            start: base,
-            length: (RAM_PAGES * PAGE) as u64,
-        });
-        let frames: &'static FrameAllocator =
-            crate::forever(Box::new(FrameAllocator::new(&map).expect("allocator")));
-        let physmap: &'static SimPhysMap =
-            crate::forever(Box::new(SimPhysMap::new(base, RAM_PAGES * PAGE)));
+        let (frames, physmap) = simulated_ram(RAM_PAGES);
         let shared = LiveSharedMem::new(arch_at(crate::test_boot::claim_cpu()), frames, physmap);
         let reserve = frames.reserve_frames();
         assert!(reserve > 0);
@@ -1172,21 +1153,9 @@ mod tests {
     /// and freed back whole.
     #[test]
     fn a_device_region_is_charged_to_dma_and_freed_back() {
-        use tairix_kernel_mem::{
-            BootMemoryMap, FrameAllocator, MemoryClass, MemoryRegion, PhysAddr, RegionKind,
-            SimPhysMap,
-        };
-        let base = PhysAddr::new(16 * PAGE as u64);
-        let mut map = BootMemoryMap::new();
-        map.push(MemoryRegion {
-            kind: RegionKind::Usable,
-            start: base,
-            length: (64 * PAGE) as u64,
-        });
-        let frames: &'static FrameAllocator =
-            crate::forever(Box::new(FrameAllocator::new(&map).expect("allocator")));
-        let physmap: &'static SimPhysMap =
-            crate::forever(Box::new(SimPhysMap::new(base, 64 * PAGE)));
+        use tairix_kernel_mem::MemoryClass;
+        let base = PhysAddr::new(SIM_BASE);
+        let (frames, physmap) = simulated_ram(64);
         let shared = LiveSharedMem::new(arch_at(crate::test_boot::claim_cpu()), frames, physmap);
         let dma = || frames.snapshot().class[MemoryClass::Dma as usize];
         let free = frames.free_frames();
@@ -1209,14 +1178,93 @@ mod tests {
         let contiguous = shared
             .alloc_dma_region(3, DmaBacking::Contiguous { limit })
             .expect("contiguous");
-        assert_eq!(contiguous.len(), 1, "one block, rounded to a buddy order");
-        assert_eq!(contiguous[0].pages, 4);
+        assert_eq!(contiguous.len(), 1, "one block");
+        assert_eq!(
+            (contiguous[0].pages, contiguous[0].block_pages()),
+            (3, 4),
+            "the region is what was asked, in the buddy block holding it"
+        );
         assert!(contiguous[0].phys_base + 4 * PAGE as u64 <= limit);
-        assert_eq!(dma(), 7);
+        assert_eq!(dma(), 7, "the whole block is charged");
         shared.free_region(&scattered, SharedMemory::DmaCoherent);
         shared.free_region(&contiguous, SharedMemory::DmaCoherent);
         assert_eq!(dma(), 0);
         assert_eq!(frames.free_frames(), free);
+    }
+
+    /// A contiguous carve's block may outsize its region, and all of it is
+    /// zeroed when drawn and again when freed or surrendered, so neither what
+    /// the block held nor what a device left past the region reaches anyone.
+    #[test]
+    fn a_contiguous_carve_s_whole_block_is_zeroed_however_little_it_holds() {
+        const RAM_PAGES: usize = 64;
+        let base = PhysAddr::new(SIM_BASE);
+        let (frames, physmap) = simulated_ram(RAM_PAGES);
+        let shared = LiveSharedMem::new(arch_at(crate::test_boot::claim_cpu()), frames, physmap);
+        let ram = physmap
+            .translate(base, RAM_PAGES * PAGE)
+            .expect("the window");
+        // SAFETY: the simulator owns the window for the test's life, and no
+        // block of it is drawn yet.
+        unsafe { core::ptr::write_bytes(ram.as_ptr(), 0xA5, RAM_PAGES * PAGE) };
+        let past_region = |chunks: &[SharedChunk]| {
+            let [chunk] = chunks else {
+                panic!("a contiguous carve is one block");
+            };
+            assert_eq!((chunk.pages, chunk.block_pages()), (3, 4));
+            physmap
+                .translate(PhysAddr::new(chunk.phys_base + 3 * PAGE as u64), PAGE)
+                .expect("the block's last page")
+                .as_ptr()
+        };
+        let carve = || {
+            shared
+                .alloc_dma_region(3, DmaBacking::Contiguous { limit: 0 })
+                .expect("carves")
+        };
+        let (freed, surrendered) = (carve(), carve());
+        for chunks in [freed.as_slice(), surrendered.as_slice()] {
+            // SAFETY: the page is the simulator's for the test's life, and its
+            // block is this test's alone.
+            let drawn = unsafe { past_region(chunks).replace(0x5A) };
+            assert_eq!(drawn, 0, "zeroed when drawn, though no region holds it");
+        }
+        shared.free_region(&freed, SharedMemory::DmaCoherent);
+        shared.surrender_region(&surrendered, &test_custodian());
+        for chunks in [freed.as_slice(), surrendered.as_slice()] {
+            // SAFETY: as above; neither call left a reference to the page.
+            let left = unsafe { past_region(chunks).read() };
+            assert_eq!(left, 0, "zeroed before the block went");
+        }
+    }
+
+    /// A region the allocator drew in several blocks is reached a block at a
+    /// time, each wholly where the direct map has it, and a block the map
+    /// holds only in part is not reached at all.
+    #[test]
+    fn a_region_is_reached_a_block_at_a_time() {
+        // A page past a whole block, so a block may begin inside the map and
+        // end past it.
+        const RAM_PAGES: usize = 17;
+        let (frames, physmap) = simulated_ram(RAM_PAGES);
+        let shared = LiveSharedMem::new(arch_at(crate::test_boot::claim_cpu()), frames, physmap);
+        let chunks = shared.alloc_region(3).expect("drawn");
+        assert_eq!(chunks.len(), 2, "three pages are never one block");
+        for chunk in &chunks {
+            let len = usize::try_from(chunk.pages).unwrap() * PAGE;
+            assert_eq!(
+                shared.kernel_window(chunk),
+                physmap.translate(PhysAddr::new(chunk.phys_base), len)
+            );
+        }
+        let straddling = SharedChunk {
+            phys_base: SIM_BASE + ((RAM_PAGES - 1) * PAGE) as u64,
+            order: 1,
+            pages: 2,
+        };
+        assert_eq!(straddling.phys_base % (2 * PAGE as u64), 0, "a whole block");
+        assert_eq!(shared.kernel_window(&straddling), None);
+        shared.free_region(&chunks, SharedMemory::Cacheable);
     }
 
     #[test]

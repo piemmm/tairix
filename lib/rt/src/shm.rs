@@ -79,26 +79,34 @@ impl Mapping {
 
 /// What a map call established, when the kernel did not refuse it.
 enum Answer {
-    /// A mapping a slice may be built over.
+    /// A mapping of at least the bytes asked for, which a slice may be built
+    /// over.
     Mapped(Mapping),
-    /// A mapping at this base that this target cannot build a slice over.
-    Unreachable(u64),
+    /// A mapping at this base too small for its use, or one this target cannot
+    /// build a slice over. It is released by its base alone, so no pointer is
+    /// made of it.
+    Unusable(u64),
 }
 
 /// Read a map call's answer: `ret` is the base or `-errno`, and `raw_len` the
-/// length the kernel wrote back, its own record of the region.
-fn answer(ret: i64, raw_len: u64) -> Result<Answer, tairix_abi::Errno> {
+/// length the kernel wrote back, its own record of the region, which must be
+/// at least `least` bytes.
+fn answer(ret: i64, raw_len: u64, least: usize) -> Result<Answer, tairix_abi::Errno> {
     if ret < 0 {
         return Err(tairix_abi::Errno::from_syscall(ret));
     }
     #[allow(clippy::cast_sign_loss)] // `ret >= 0` checked above; it is a user VA.
     let base = ret as u64;
-    Ok(
-        match (mapped_at(base).and_then(mapping), usize::try_from(raw_len)) {
-            (Some(addr), Ok(len)) => Answer::Mapped(Mapping { base: addr, len }),
-            _ => Answer::Unreachable(base),
-        },
-    )
+    let usable = usize::try_from(raw_len)
+        .ok()
+        .filter(|len| *len >= least)
+        .and_then(|len| {
+            Some(Mapping {
+                base: mapped_at(base).and_then(mapping)?,
+                len,
+            })
+        });
+    Ok(usable.map_or(Answer::Unusable(base), Answer::Mapped))
 }
 
 /// A shared-memory region this task created and mapped, unmapped on drop.
@@ -111,8 +119,8 @@ impl SharedRegion {
     /// Create and map a `len`-byte region.
     ///
     /// `None` if the kernel refused it, or if the base it returned is not
-    /// one this target can build a slice over — never a partially-
-    /// established region.
+    /// one this target can build a slice over, which is released again —
+    /// never a partially-established region.
     #[must_use]
     pub fn create(len: usize) -> Option<Self> {
         let mut id: u64 = 0;
@@ -121,7 +129,10 @@ impl SharedRegion {
             return None;
         }
         #[allow(clippy::cast_sign_loss)] // `base >= 0` checked above; it is a user VA.
-        let addr = mapping(mapped_at(base as u64)?)?;
+        let Some(addr) = mapped_at(base as u64).and_then(mapping) else {
+            let _ = crate::shm_unmap(base as u64);
+            return None;
+        };
         Some(Self {
             mapping: Mapping { base: addr, len },
             id,
@@ -154,7 +165,7 @@ impl SharedRegion {
         }
         #[allow(clippy::cast_sign_loss)] // `base >= 0` checked above; it is a user VA.
         let Some(addr) = mapped_at(base as u64).and_then(mapping) else {
-            let _ = crate::shm_unmap(base as u64, len);
+            let _ = crate::shm_unmap(base as u64);
             return Err(tairix_abi::Errno::LengthOutOfRange);
         };
         Ok((
@@ -206,7 +217,7 @@ impl AsMut<[u8]> for SharedRegion {
 
 impl Drop for SharedRegion {
     fn drop(&mut self) {
-        let _ = crate::shm_unmap(self.mapping.base(), self.mapping.len);
+        let _ = crate::shm_unmap(self.mapping.base());
     }
 }
 
@@ -223,7 +234,7 @@ unsafe impl Sync for SharedRegion {}
 /// read/write and unmapped on drop.
 ///
 /// The length is the **kernel's** own record of the region, reported by
-/// `shm_map` — never the granting task's claim about it — so a server
+/// `shm_map_from` — never the granting task's claim about it — so a server
 /// writing into a client's region writes inside what the kernel actually
 /// mapped.
 pub struct MappedGrant {
@@ -232,15 +243,18 @@ pub struct MappedGrant {
 
 impl MappedGrant {
     /// Map the region `grantor` delegated this task as `handle`, requiring at
-    /// least `least` bytes.
+    /// least `least` bytes and spanning no more pages than `most` bytes.
     ///
     /// `grantor` is the attested process a request naming `handle` came from,
-    /// so one client can never have this task map a region another delegated.
+    /// so one client can never have this task map a region another delegated,
+    /// and `most` is what the request needs, so it can never have this task
+    /// map, and keep resident, more than that.
     ///
     /// # Errors
     ///
     /// * The kernel's own refusal — [`tairix_abi::Errno::NotFound`] for a
-    ///   handle naming no grant `grantor` delegated this task.
+    ///   handle naming no grant `grantor` delegated this task, and
+    ///   [`tairix_abi::Errno::LengthOutOfRange`] for a region past `most`.
     /// * [`tairix_abi::Errno::LengthOutOfRange`] for a region smaller than
     ///   `least`, or one whose base is not an address a slice may be built
     ///   over.
@@ -251,22 +265,17 @@ impl MappedGrant {
         grantor: tairix_abi::ProcId,
         handle: u64,
         least: usize,
+        most: usize,
     ) -> Result<Self, tairix_abi::Errno> {
         let mut raw_len: u64 = 0;
-        let ret = crate::shm_map_from(handle, grantor, &mut raw_len);
-        let mapping = match answer(ret, raw_len)? {
-            Answer::Mapped(mapping) => mapping,
-            Answer::Unreachable(base) => {
-                let _ = crate::shm_unmap(base, 0);
-                return Err(tairix_abi::Errno::LengthOutOfRange);
+        let ret = crate::shm_map_from(handle, grantor, most, &mut raw_len);
+        match answer(ret, raw_len, least)? {
+            Answer::Mapped(mapping) => Ok(Self { mapping }),
+            Answer::Unusable(base) => {
+                let _ = crate::shm_unmap(base);
+                Err(tairix_abi::Errno::LengthOutOfRange)
             }
-        };
-        // Owned before the size check, so the refusal releases it.
-        let grant = Self { mapping };
-        if grant.len() < least {
-            return Err(tairix_abi::Errno::LengthOutOfRange);
         }
-        Ok(grant)
     }
 
     /// The mapping's byte length, as the kernel recorded it.
@@ -295,7 +304,7 @@ impl MappedGrant {
 
 impl Drop for MappedGrant {
     fn drop(&mut self) {
-        let _ = crate::shm_unmap(self.mapping.base(), self.mapping.len);
+        let _ = crate::shm_unmap(self.mapping.base());
     }
 }
 
@@ -329,12 +338,9 @@ impl SpawnShare {
     pub fn map(least: usize) -> Result<Self, tairix_abi::Errno> {
         let mut raw_len: u64 = 0;
         let ret = crate::share_map(&mut raw_len);
-        let Answer::Mapped(mapping) = answer(ret, raw_len)? else {
+        let Answer::Mapped(mapping) = answer(ret, raw_len, least)? else {
             return Err(tairix_abi::Errno::LengthOutOfRange);
         };
-        if mapping.len < least {
-            return Err(tairix_abi::Errno::LengthOutOfRange);
-        }
         Ok(Self { mapping })
     }
 
@@ -487,7 +493,7 @@ mod tests {
     #[test]
     fn no_mapping_is_established_without_a_kernel() {
         let grantor = tairix_abi::ProcId::from_raw([1; tairix_abi::PROC_ID_LEN]);
-        assert!(MappedGrant::map(grantor, 1, 0).is_err());
+        assert!(MappedGrant::map(grantor, 1, 0, usize::MAX).is_err());
         assert!(SpawnShare::map(0).is_err());
         assert!(SharedRegion::create(4096).is_none());
         assert!(
@@ -520,6 +526,84 @@ mod tests {
         assert_eq!(region.as_mut().len(), 64);
         drop(region);
         assert_eq!(memory[3], 9, "written where it lies");
+    }
+
+    /// The bound reaches the kernel, whose refusal maps nothing, and a region
+    /// the kernel mapped that falls short of `least` is released again.
+    #[test]
+    fn a_granted_region_is_mapped_within_its_bounds_or_released() {
+        use tairix_abi::syscall::SyscallNumber;
+        use tairix_abi::Errno;
+        use tairix_abi_trap::seam;
+
+        let grantor = tairix_abi::ProcId::from_raw([2; tairix_abi::PROC_ID_LEN]);
+        let map_from = u64::from(SyscallNumber::SHM_MAP_FROM.as_u16());
+        let unmap = u64::from(SyscallNumber::SHM_UNMAP.as_u16());
+
+        let (number, args) = seam::capture(seam::refusal(Errno::LengthOutOfRange), || {
+            assert_eq!(
+                MappedGrant::map(grantor, 7, 1, 0x2000).err(),
+                Some(Errno::LengthOutOfRange)
+            );
+        });
+        assert_eq!((number, args[0], args[3]), (map_from, 7, 0x2000));
+        assert_eq!(
+            seam::calls().len(),
+            1,
+            "a refused map has nothing to release"
+        );
+
+        // The host kernel writes no length back, so the mapping reads as empty.
+        seam::arm(0x9000);
+        assert_eq!(
+            MappedGrant::map(grantor, 7, 1, 0x2000).err(),
+            Some(Errno::LengthOutOfRange)
+        );
+        let calls = seam::calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!((calls[1].0, calls[1].1[0]), (unmap, 0x9000));
+    }
+
+    /// A region created at a base no slice may be built over is released by
+    /// that base, never left mapped.
+    #[test]
+    fn a_created_region_at_an_unusable_base_is_released() {
+        use tairix_abi::syscall::SyscallNumber;
+        use tairix_abi_trap::seam;
+
+        seam::arm(0);
+        assert!(SharedRegion::create(4096).is_none());
+        let calls = seam::calls();
+        let shm_create = u64::from(SyscallNumber::SHM_CREATE.as_u16());
+        let unmap = u64::from(SyscallNumber::SHM_UNMAP.as_u16());
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, shm_create);
+        assert_eq!((calls[1].0, calls[1].1[0]), (unmap, 0));
+    }
+
+    /// A share short of its use is refused and left mapped, since a drawing
+    /// sandbox may not make the unmap call.
+    #[test]
+    fn a_spawn_share_short_of_its_use_is_refused_and_left_mapped() {
+        use tairix_abi::syscall::SyscallNumber;
+        use tairix_abi_trap::seam;
+
+        // The host kernel writes no length back, so the share reads as empty.
+        seam::arm(0x9000);
+        assert_eq!(
+            SpawnShare::map(1).err(),
+            Some(tairix_abi::Errno::LengthOutOfRange)
+        );
+        let calls = seam::calls();
+        let share_map = u64::from(SyscallNumber::SHARE_MAP.as_u16());
+        assert_eq!(
+            calls
+                .iter()
+                .map(|call| call.0)
+                .collect::<std::vec::Vec<_>>(),
+            [share_map],
+            "no unmap follows"
+        );
     }
 
     #[test]

@@ -6,10 +6,12 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use tairix_abi::gpu::GPU_MAX_REPLY;
 use tairix_abi::time::MonotonicClock;
 use tairix_abi::{Errno, ProcId, PROC_ID_LEN};
+use tairix_inline::ArrayVec;
 use tairix_parallel::JobRunner;
 use tairix_rt::sync::Mutex;
 
@@ -77,6 +79,24 @@ pub fn software(
     software_shared(stating(memory, second)?, clock, runner, &NoThreads).map(Device::local)
 }
 
+impl Device {
+    /// Answer every running job past its deadline at `now` as overran, as the
+    /// runtime serving the device does; a device in another process is left
+    /// to its own.
+    pub fn expire(&self, now: u64) {
+        if let Some(served) = &self.served {
+            served.expire(now);
+        }
+    }
+
+    /// What the device's heap has charged, where the device is in this
+    /// process; nothing for one in another.
+    #[must_use]
+    pub fn heap_taken(&self) -> u64 {
+        self.served.as_ref().map_or(0, |served| served.heap_taken())
+    }
+}
+
 /// One request as a client sent it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Step {
@@ -91,28 +111,48 @@ pub struct Step {
     pub reply: Vec<u8>,
 }
 
-/// A region's bytes, shared by its client and the runtime.
-pub(crate) struct Bytes(Mutex<Vec<u8>>);
+/// A region's bytes, shared by its client and the runtime, its length kept
+/// beside them as the runtime keeps it.
+pub(crate) struct Bytes {
+    len: usize,
+    contents: Mutex<Vec<u8>>,
+    /// How many times the server read the length.
+    lengths_read: AtomicUsize,
+}
 
 impl Bytes {
     pub(crate) fn zeroed(len: usize) -> Self {
-        Self(Mutex::new(alloc::vec![0; len]))
+        Self {
+            len,
+            contents: Mutex::new(alloc::vec![0; len]),
+            lengths_read: AtomicUsize::new(0),
+        }
+    }
+
+    /// How many times the server read the length.
+    pub(crate) fn lengths_read(&self) -> usize {
+        self.lengths_read.load(Ordering::Relaxed)
     }
 }
 
 impl Region for Bytes {
     fn len(&self) -> usize {
-        self.0.lock().len()
+        self.lengths_read.fetch_add(1, Ordering::Relaxed);
+        self.len
     }
 
     fn read(&self, at: usize, out: &mut [u8]) {
-        if let Some(bytes) = self.0.lock().get(at..at.saturating_add(out.len())) {
+        if let Some(bytes) = self.contents.lock().get(at..at.saturating_add(out.len())) {
             out.copy_from_slice(bytes);
         }
     }
 
     fn write(&self, at: usize, data: &[u8]) {
-        if let Some(bytes) = self.0.lock().get_mut(at..at.saturating_add(data.len())) {
+        if let Some(bytes) = self
+            .contents
+            .lock()
+            .get_mut(at..at.saturating_add(data.len()))
+        {
             bytes.copy_from_slice(data);
         }
     }
@@ -123,7 +163,7 @@ impl Region for Bytes {
         len: usize,
         copy: &mut dyn FnMut(&[u8]) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let bytes = self.0.lock();
+        let bytes = self.contents.lock();
         let end = at.checked_add(len).ok_or(Error::OutOfRange)?;
         copy(bytes.get(at..end).ok_or(Error::OutOfRange)?)
     }
@@ -134,17 +174,21 @@ impl Region for Bytes {
         len: usize,
         copy: &mut dyn FnMut(&mut [u8]) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let mut bytes = self.0.lock();
+        let mut bytes = self.contents.lock();
         let end = at.checked_add(len).ok_or(Error::OutOfRange)?;
         copy(bytes.get_mut(at..end).ok_or(Error::OutOfRange)?)
     }
 }
 
+/// A reply as the runtime framed it, held in place: within the room kept for
+/// replies, sending one takes no memory.
+type Reply = ArrayVec<u8, GPU_MAX_REPLY>;
+
 /// The loopback channel: replies collected for the sender to take, regions
 /// kept by grant for the process that granted each.
 #[derive(Default)]
 struct Line {
-    replies: Mutex<Vec<(u64, Vec<u8>)>>,
+    replies: Mutex<Vec<(u64, Reply)>>,
     /// Grant `n` is entry `n - 1`.
     regions: Mutex<Vec<(ProcId, Arc<Bytes>)>>,
     tokens: AtomicU64,
@@ -161,19 +205,38 @@ impl Line {
     }
 }
 
+/// The kernel's bounds on mapping a granted region, as a channel double keeps
+/// them: one shorter than `least`, or spanning more pages than `most` does,
+/// maps nothing.
+pub(crate) fn within(len: usize, least: usize, most: usize) -> Result<(), Errno> {
+    let pages = |bytes: usize| bytes.div_ceil(tairix_abi::memory::PAGE_SIZE);
+    if len < least || pages(len) > pages(most) {
+        return Err(Errno::LengthOutOfRange);
+    }
+    Ok(())
+}
+
 impl Channel for Line {
     fn reply(&self, ticket: u64, frame: &[u8]) {
-        self.replies.lock().push((ticket, frame.to_vec()));
+        let mut reply = Reply::new();
+        // The runtime frames no reply past its bound.
+        if reply.try_extend_from_slice(frame).is_ok() {
+            self.replies.lock().push((ticket, reply));
+        }
     }
 
-    fn map(&self, client: ProcId, grant: u64, min_len: usize) -> Result<Arc<dyn Region>, Errno> {
+    fn map(
+        &self,
+        client: ProcId,
+        grant: u64,
+        least: usize,
+        most: usize,
+    ) -> Result<Arc<dyn Region>, Errno> {
         let (owner, bytes) = self.region(grant).ok_or(Errno::NotFound)?;
         if owner != client {
             return Err(Errno::PermissionDenied);
         }
-        if bytes.len() < min_len {
-            return Err(Errno::LengthOutOfRange);
-        }
+        within(bytes.len(), least, most)?;
         Ok(bytes as Arc<dyn Region>)
     }
 
@@ -283,6 +346,15 @@ impl Loopback {
         }
     }
 
+    /// How many times the server read the length of the region granted as
+    /// `grant`.
+    #[must_use]
+    pub fn region_lengths_read(&self, grant: u64) -> usize {
+        self.line
+            .region(grant)
+            .map_or(0, |(_, bytes)| bytes.lengths_read())
+    }
+
     /// How many mappings the server keeps of the region granted as `grant`.
     #[must_use]
     pub fn region_holders(&self, grant: u64) -> usize {
@@ -316,22 +388,68 @@ impl Loopback {
 
     /// Serve `frame` from process `proc`.
     pub fn serve(&self, proc: u8, frame: &[u8]) -> Answered {
-        let ticket = self.tickets.fetch_add(1, Ordering::SeqCst) + 1;
-        self.server.serve(ticket, process(proc), frame, 0);
+        let ticket = self.send(proc, frame);
         Answered {
             ticket,
             replies: self.settle(),
         }
     }
 
+    /// Serve `frame` from process `proc`, leaving what it sends and settles
+    /// to [`Self::look`] and [`Self::take_replies`]: its ticket.
+    pub fn send(&self, proc: u8, frame: &[u8]) -> u64 {
+        let ticket = self.tickets.fetch_add(1, Ordering::SeqCst) + 1;
+        self.server.serve(ticket, process(proc), frame, 0);
+        ticket
+    }
+
     /// Move the clock to the soonest a wait times out or a job overruns, and
     /// answer what fell due: the replies sent, or `None` where nothing is
     /// due at all.
     pub fn advance(&self) -> Option<Vec<(u64, Vec<u8>)>> {
-        let due = self.server.deadline()?;
+        self.fall_due().then(|| self.settle())
+    }
+
+    /// [`Self::advance`], its replies left to [`Self::take_replies`]: whether
+    /// anything was due.
+    pub fn fall_due(&self) -> bool {
+        let Some(due) = self.server.deadline() else {
+            return false;
+        };
         self.clock.now.fetch_max(due, Ordering::SeqCst);
         self.server.expire(self.clock.now_ns());
-        Some(self.settle())
+        true
+    }
+
+    /// Answer the waits what the device did meanwhile settled, the replies
+    /// left to [`Self::take_replies`].
+    pub fn look(&self) {
+        if self.line.woken.swap(false, Ordering::SeqCst) {
+            self.server.moved();
+        }
+    }
+
+    /// Every reply sent and not yet taken, taken; the room they held is kept.
+    pub fn take_replies(&self) -> Vec<(u64, Vec<u8>)> {
+        self.line
+            .replies
+            .lock()
+            .drain(..)
+            .map(|(ticket, reply)| (ticket, reply.to_vec()))
+            .collect()
+    }
+
+    /// Keep room for `count` more replies than are waiting to be taken.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfMemory`] where the room cannot be had.
+    pub fn hold_replies(&self, count: usize) -> Result<(), Error> {
+        self.line
+            .replies
+            .lock()
+            .try_reserve(count)
+            .map_err(|_| Error::OutOfMemory)
     }
 
     /// Move the clock on by `step` nanoseconds at every reading from now on,
@@ -342,7 +460,7 @@ impl Loopback {
 
     /// Process `proc` exits.
     pub fn exit(&self, proc: u8) -> Vec<(u64, Vec<u8>)> {
-        self.server.client_exited(process(proc));
+        self.server.client_exited(process(proc), None, 0);
         self.settle()
     }
 
@@ -368,17 +486,22 @@ impl Loopback {
         self.shared.model.lock().work_heap_taken()
     }
 
+    /// The runtime serving the device.
+    #[cfg(test)]
+    pub(crate) fn server(&self) -> &Server {
+        &self.server
+    }
+
     /// Answer the waits what the device did meanwhile settled, and take
     /// every reply sent.
     fn settle(&self) -> Vec<(u64, Vec<u8>)> {
-        if self.line.woken.swap(false, Ordering::SeqCst) {
-            self.server.moved();
-        }
-        core::mem::take(&mut *self.line.replies.lock())
+        self.look();
+        self.take_replies()
     }
 }
 
-fn process(proc: u8) -> ProcId {
+/// Process `proc`, as the tests name processes.
+pub(crate) fn process(proc: u8) -> ProcId {
     ProcId::from_raw([proc; PROC_ID_LEN])
 }
 

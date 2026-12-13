@@ -103,6 +103,19 @@ pub const WINDOW_SHOWN: EventId = EventId(20_003);
 /// matches on this constant rather than on a copy of its text.
 pub const WINDOW_SHOWN_MESSAGE: &str = "served window first frame on screen";
 
+/// Event id of the record that a served window has left the desktop, in the
+/// desktop session's reserved range: the window manager has let it go, so it
+/// takes no more input and no frame composed from then on draws it.
+///
+/// The counterpart of [`WINDOW_SHOWN`]. An application that closes a window
+/// forgets it at once, but input keeps landing on the window until the
+/// session serves the close, so only the session can say it has gone.
+pub const WINDOW_CLOSED: EventId = EventId(20_053);
+
+/// The exact message [`WINDOW_CLOSED`] is emitted with. A log consumer
+/// matches on this constant rather than on a copy of its text.
+pub const WINDOW_CLOSED_MESSAGE: &str = "served window closed";
+
 /// Event id of the announcement that a served window, already on screen, is
 /// on screen wearing the new title its application gave it, in the desktop
 /// session's reserved range.
@@ -2435,6 +2448,34 @@ impl ShellWindowHost<'_> {
         }
     }
 
+    /// Record `(id, message)` for window `window_id`, naming the application
+    /// `owner` as its manifest attests.
+    fn note_window(
+        &self,
+        (id, message): (EventId, &'static str),
+        (owner, window_id): (Option<ProcId>, u64),
+    ) {
+        let name = owner.and_then(|owner| self.apps.attested_identity(owner));
+        tairix_log::log(
+            self.shell.audit(),
+            &tairix_log::Event {
+                level: tairix_log::Level::Info,
+                id,
+                message,
+                fields: &[
+                    Field {
+                        key: "caller",
+                        value: FieldValue::Str(name.as_ref().map_or("", |app| app.name.as_str())),
+                    },
+                    Field {
+                        key: "window",
+                        value: FieldValue::UnsignedInt(window_id),
+                    },
+                ],
+            },
+        );
+    }
+
     /// Record a refused window request, naming the caller by the process and
     /// bundle the kernel attests as well as by the name its bar slot shows,
     /// which another application may share.
@@ -3448,6 +3489,10 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
             } else {
                 self.shell.close_window(self.compositor, record.wm)
             };
+            self.note_window(
+                (WINDOW_CLOSED, WINDOW_CLOSED_MESSAGE),
+                (Some(record.owner), window_id),
+            );
         }
     }
 
@@ -3694,27 +3739,9 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
         if !self.shell.raise_window(self.compositor, wm) {
             return Err(Errno::NotFound);
         }
-        let owner = self
-            .windows
-            .owner_of(window_id)
-            .and_then(|owner| self.apps.attested_identity(owner));
-        tairix_log::log(
-            self.shell.audit(),
-            &tairix_log::Event {
-                level: tairix_log::Level::Info,
-                id: WINDOW_RAISED,
-                message: WINDOW_RAISED_MESSAGE,
-                fields: &[
-                    Field {
-                        key: "caller",
-                        value: FieldValue::Str(owner.as_ref().map_or("", |app| app.name.as_str())),
-                    },
-                    Field {
-                        key: "window",
-                        value: FieldValue::UnsignedInt(window_id),
-                    },
-                ],
-            },
+        self.note_window(
+            (WINDOW_RAISED, WINDOW_RAISED_MESSAGE),
+            (self.windows.owner_of(window_id), window_id),
         );
         Ok(())
     }
@@ -8236,6 +8263,78 @@ mod tests {
         assert!(host.compositor.window(wm).is_none());
         host.window_closed(1);
         assert!(host.windows.is_empty());
+    }
+
+    /// Counts the [`WINDOW_CLOSED`] records naming the application its
+    /// manifest attests, keeping the last one's window.
+    struct ClosedAudit {
+        closed: core::sync::atomic::AtomicUsize,
+        last: core::sync::atomic::AtomicU64,
+    }
+
+    impl tairix_log::Sink for ClosedAudit {
+        fn write_event(&self, event: &tairix_log::Event<'_>) {
+            let field = |key: &str| {
+                event
+                    .fields
+                    .iter()
+                    .find(|field| field.key == key)
+                    .map(|field| field.value)
+            };
+            let Some(FieldValue::UnsignedInt(window)) = field("window") else {
+                return;
+            };
+            if event.id == WINDOW_CLOSED
+                && event.message == WINDOW_CLOSED_MESSAGE
+                && field("caller") == Some(FieldValue::Str("TextEdit"))
+            {
+                self.last
+                    .store(window, core::sync::atomic::Ordering::Relaxed);
+                self.closed
+                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// A served window the window manager let go is recorded once, against
+    /// the window and its attested application, whether it was a transient or
+    /// a top-level window; a window already gone records nothing.
+    #[test]
+    fn a_served_close_is_recorded_once_the_window_has_left_the_desktop() {
+        static AUDIT: ClosedAudit = ClosedAudit {
+            closed: core::sync::atomic::AtomicUsize::new(0),
+            last: core::sync::atomic::AtomicU64::new(0),
+        };
+        let closed = || {
+            (
+                AUDIT.closed.load(core::sync::atomic::Ordering::Relaxed),
+                AUDIT.last.load(core::sync::atomic::Ordering::Relaxed),
+            )
+        };
+        let mut shell = crate::tests::shell_audited(TaskbarConfig::bottom_bar(640, 480), &AUDIT);
+        let (_, mut comp) = desktop();
+        let mut windows = SessionWindows::new();
+        with_owner((&mut shell, &mut comp, &mut windows), false, |host| {
+            let m = mode(4, 4, DisplayFormat::Rgba8888);
+            host.popup_opened(3, 1, 0, 0, &m).expect("the popup opens");
+            let (popup, owner) = (
+                host.windows.wm_id(3).expect("served"),
+                host.windows.wm_id(1).expect("served"),
+            );
+            assert_eq!(closed(), (0, 0), "opening closes nothing");
+            host.window_closed(3);
+            assert!(host.compositor.window(popup).is_none());
+            assert_eq!(closed(), (1, 3));
+            host.window_closed(1);
+            assert!(host.compositor.window(owner).is_none());
+            assert_eq!(closed(), (2, 1));
+            host.window_closed(1);
+            assert_eq!(
+                closed(),
+                (2, 1),
+                "a window already gone is not closed again"
+            );
+        });
     }
 
     /// A teardown bridge cannot reach the preview desk, so every close is

@@ -19,10 +19,11 @@ An application implements
 `record::Kept` for its own machine and gives its models and bounds.
 
 The `rt` feature adds the freestanding halves: `store` (the library and each
-machine's state read and written over the application's own store) and
-`window` (the library window and its dialogs, and an emulator's debugger
-window and the dialog it adds a breakpoint through, over the window channel,
-and the icon-bar presence).
+machine's state read and written over the application's own store), `paint`
+(a window's paint, owing the screen what it moved and nothing for a turn that
+moved nothing) and `window` (the library window and its dialogs, and an
+emulator's debugger window and the dialog it adds a breakpoint through, over
+the window channel, and the icon-bar presence).
 
 Stability: `experimental`. Consumers: `PCEmulator.app`, `OpenMicro.app`, and TAIRiX
 Bridge's session (`input`) and front end (`debugger`, `window`).

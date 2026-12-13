@@ -16,7 +16,7 @@ use tairix_hash::BuildFastHash;
 
 use crate::domain::FrameRun;
 use crate::memory::{Block, Table, TableMemory};
-use crate::{Access, IommuError, Reach, IO_PAGE_SHIFT, IO_PAGE_SIZE};
+use crate::{Access, IommuError, IO_PAGE_SHIFT, IO_PAGE_SIZE};
 
 /// Bits of IOVA one level resolves.
 const LEVEL_BITS: u32 = PAGE_TABLE_ENTRIES.trailing_zeros();
@@ -153,7 +153,7 @@ struct Retired {
 
 impl<'f, F: PteFormat> IoPageTable<'f, F> {
     /// An empty tree of `levels` levels drawing its tables from `memory`,
-    /// mapping only within `reach`.
+    /// mapping only within the reach of the unit it is for.
     ///
     /// # Errors
     ///
@@ -161,12 +161,8 @@ impl<'f, F: PteFormat> IoPageTable<'f, F> {
     /// root wider than 64 KiB, a format without 4 KiB leaves, or a reach
     /// translating more IOVA than the tree resolves, and
     /// [`IommuError::Exhausted`] when no root can be had.
-    pub fn new(
-        format: F,
-        levels: u32,
-        memory: TableMemory<'f>,
-        reach: Reach,
-    ) -> Result<Self, IommuError> {
+    pub fn new(format: F, levels: u32, memory: TableMemory<'f>) -> Result<Self, IommuError> {
+        let reach = memory.reach();
         let order = format.root_order();
         if !(1..=MAX_LEVELS).contains(&levels)
             || order > MAX_ROOT_ORDER

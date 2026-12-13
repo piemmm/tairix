@@ -356,8 +356,8 @@ impl<'f, T: Transport + Send> VirtioIommuUnit<'f, T> {
             output_bits: u64::BITS,
         };
         let outside = outside_of(first, last, input_bits);
-        let memory = TableMemory::new(frames, None);
-        let rings = FrameRings::new(frames, clock);
+        let memory = TableMemory::new(frames, None, reach);
+        let rings = FrameRings::new(frames, clock, reach.output_limit());
         let queues = build_queues(&mut transport, &rings, negotiated.probe_size);
         let (requests, events, request, probe, reports) = match queues {
             Ok(queues) => queues,
@@ -891,8 +891,7 @@ impl<T: Transport + Send> IommuUnit for VirtioIommuUnit<'_, T> {
     fn create_domain(&self, _aperture: u64) -> Result<DomainId, IommuError> {
         let mut life = self.lifecycle.lock();
         let id = life.ids.take().ok_or(IommuError::Exhausted)?;
-        let reach = self.profile.reach;
-        let made = IoPageTable::new(Shadow, self.levels, self.memory, reach).and_then(|shadow| {
+        let made = IoPageTable::new(Shadow, self.levels, self.memory).and_then(|shadow| {
             self.domains
                 .insert(
                     id,

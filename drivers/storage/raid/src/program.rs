@@ -418,12 +418,12 @@ fn probe_member(window: &MemberWindow, endpoint: u64, window_base: usize) -> Pro
 
 /// Map the data window `agent` offered by the composer's own grant handle for
 /// it, returning its mapped base address, or [`None`] when it cannot be mapped
-/// as that agent's or is too small for the block data protocol. A window that
-/// maps but is too short is released again, so a stream of undersized offers
-/// cannot fill the composer's address space.
+/// as that agent's or is not the block data protocol's size. A window that
+/// maps but is too short is released again, and one too long is never mapped,
+/// so a stream of offers cannot fill the composer's address space.
 fn map_offer_window(agent: ProcId, window_grant: u64) -> Option<usize> {
     let mut len = 0u64;
-    let base = tairix_rt::shm_map_from(window_grant, agent, &mut len);
+    let base = tairix_rt::shm_map_from(window_grant, agent, BLK_DATA_LEN, &mut len);
     let base = usize::try_from(base).ok()?;
     if len < BLK_DATA_LEN as u64 {
         unmap_window(base);
@@ -435,7 +435,7 @@ fn map_offer_window(agent: ProcId, window_grant: u64) -> Option<usize> {
 /// Release a window this process mapped, used on every path that maps one and
 /// then refuses the membership it belonged to.
 fn unmap_window(base: usize) {
-    let _ = tairix_rt::shm_unmap(base as u64, BLK_DATA_LEN);
+    let _ = tairix_rt::shm_unmap(base as u64);
 }
 
 /// Bind the reserved rendezvous the member agents offer to. The id is
@@ -1570,8 +1570,14 @@ fn main() -> i32 {
         }
 
         let timeout_ns = composer.park_timeout(wait_deadline_ns, now_ns);
-        let mut token = 0u64;
-        let _ = tairix_rt::waitset_wait(set, timeout_ns, &mut token);
+        // A dead wait set would degrade the loop into a busy poll.
+        if let Err(errno) = tairix_rt::waitset_wait(set, timeout_ns) {
+            let detail = Field {
+                key: "errno",
+                value: FieldValue::Error(errno),
+            };
+            return end(DriverExit::ServeFailed, &[detail]);
+        }
     }
 }
 

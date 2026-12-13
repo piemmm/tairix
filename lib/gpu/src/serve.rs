@@ -4,10 +4,12 @@
 //! A request is received on the serve loop and run on one of the runtime's
 //! workers, which answers it, so no client's slow request — a context made,
 //! memory made, a pipeline lowered — holds back another's. A wait is held on
-//! the loop and answered when its value lands, its context ends, or its
-//! timeout passes. A client's exit, watched from its `Open`, lets go of
-//! everything it held. The loop's own wait is bounded by the soonest of
-//! those timeouts and the device's soonest job deadline: the watchdog.
+//! the loop with room kept for its answer, so answering it never needs
+//! memory, and answered when its value lands, its context ends, its timeline
+//! goes, or its timeout passes. A client's exit, watched from its `Open`,
+//! lets go of everything it held, its contexts destroyed by a worker. The
+//! loop's own wait is bounded by the soonest of those timeouts and the
+//! device's soonest job deadline: the watchdog.
 //!
 //! A client names a context by the id the runtime answered it, found among
 //! the caller's own — the caller its kernel-attested process — before
@@ -20,13 +22,13 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use tairix_abi::gpu::{
-    encode_reply, GpuError, GpuOp, GpuRequest, GpuStatus, RegionSpan, GPU_ATTACHED_MAX,
-    GPU_MAX_BODY, GPU_MAX_REPLY, GPU_REGION_MAX, GPU_REGION_MIN, MAX_CLIENT_ATTACHMENTS,
-    MAX_CLIENT_CONTEXTS, MAX_CLIENT_EXPORTS,
+    encode_reply, GpuOp, GpuRequest, GpuStatus, RegionSpan, GPU_ATTACHED_MAX, GPU_MAX_REPLY,
+    GPU_REGION_MAX, GPU_REGION_MIN, MAX_CLIENT_ATTACHMENTS, MAX_CLIENT_CONTEXTS,
+    MAX_CLIENT_EXPORTS,
 };
 use tairix_abi::reply::encode_status_reply;
 use tairix_abi::{Errno, ProcId};
-use tairix_collections::Key;
+use tairix_collections::{IndexedHeap, Key};
 use tairix_inline::ArrayVec;
 use tairix_rt::sync::{Condvar, Mutex};
 use tairix_spirv::{Admitted, Module, SpecValue, MAX_BINDINGS, MAX_SPECIALIZED};
@@ -35,12 +37,15 @@ use crate::binding::{Named, SetRequest};
 use crate::command::{Command, Recorded};
 use crate::host::{ExportId, Served};
 use crate::memory::Charge;
-use crate::model::{BindSetLayoutKey, ContextKey, ImageKey, Request, TimelineKey, Watch};
+use crate::model::{
+    context_limit, BindSetLayoutKey, ContextKey, ImageKey, Request, TimelineKey, Watch,
+};
 use crate::render::OwnedRender;
 use crate::software::Spawn;
 use crate::wire::ops::{self, ContextId, ExportToken};
 use crate::wire::{
-    put_error, put_info, put_submit_error, take_commands, take_name, Arrival, Reader, Wire, Writer,
+    put_error, put_info, put_submit_error, take_commands, take_name, Arrival, Body, Reader, Wire,
+    Writer,
 };
 use crate::{
     Error, ImageDesc, LayoutBinding, SubmitError, MAX_SUBMISSION_BUFFERS, MAX_SUBMISSION_COMMANDS,
@@ -52,9 +57,15 @@ use crate::{
 pub(crate) trait Channel: Send + Sync {
     /// Answer the call `ticket`; a caller gone meanwhile is no one to answer.
     fn reply(&self, ticket: u64, frame: &[u8]);
-    /// Map the region `client` granted as `grant`, refused where it is
-    /// shorter than `min_len`.
-    fn map(&self, client: ProcId, grant: u64, min_len: usize) -> Result<Arc<dyn Region>, Errno>;
+    /// Map the region `client` granted as `grant`, refused unmapped where it
+    /// is shorter than `least` or spans more pages than `most` does.
+    fn map(
+        &self,
+        client: ProcId,
+        grant: u64,
+        least: usize,
+        most: usize,
+    ) -> Result<Arc<dyn Region>, Errno>;
     /// Be told when `client` exits.
     fn watch(&self, client: ProcId) -> Result<(), Errno>;
     /// Be told no longer.
@@ -70,6 +81,8 @@ pub(crate) trait Channel: Send + Sync {
 /// may change it at any time, so the runtime copies out what it reads as a
 /// description, and lends bytes only to a copy into or out of memory.
 pub(crate) trait Region: Send + Sync {
+    /// The region's byte length, fixed once it is mapped. Read without
+    /// waiting on a copy holding the region.
     fn len(&self) -> usize;
     /// Copy `out.len()` bytes at `at` out of the region.
     fn read(&self, at: usize, out: &mut [u8]);
@@ -109,14 +122,29 @@ struct Client {
     attachments: Vec<Attached>,
     /// The id its next attachment takes.
     next_attachment: u32,
+    /// Its requests admitted and not yet answered; its waits are not among
+    /// them, as they are answered when its session ends.
+    in_service: usize,
+    session: Session,
+}
+
+/// Whether a client's calls are served.
+#[derive(Clone, Copy)]
+enum Session {
+    Open,
+    /// It exited, or closed with this `Close` to answer: its calls are
+    /// refused, and the session ends once its last request in service is
+    /// answered.
+    Ending(Option<u64>),
 }
 
 impl Client {
-    /// The bytes its attachments make the server map.
+    /// What its attachments make the server map: each whole grant, whatever
+    /// extent it names.
     fn attached_bytes(&self) -> u64 {
         self.attachments
             .iter()
-            .map(|attached| attached.len as u64)
+            .map(|attached| attached.charged)
             .sum()
     }
 }
@@ -126,6 +154,9 @@ struct Attached {
     id: u32,
     region: Arc<dyn Region>,
     len: usize,
+    /// The bytes mapped for it, as charged when it was mapped: accounting
+    /// under the server's lock never reaches into a region.
+    charged: u64,
 }
 
 /// A wait the runtime holds for a client.
@@ -153,6 +184,28 @@ struct Held {
     waits: Vec<Waiter>,
 }
 
+impl Held {
+    /// Move each wait `settled` answers into `answers`, keeping the rest: the
+    /// soonest timeout among those kept.
+    fn settle(
+        &mut self,
+        answers: &mut Vec<(u64, Result<(), Error>)>,
+        mut settled: impl FnMut(&Waiter) -> Option<Result<(), Error>>,
+    ) -> Option<u64> {
+        let mut soonest = None::<u64>;
+        self.waits.retain(|waiter| {
+            let Some(answer) = settled(waiter) else {
+                soonest = Some(soonest.map_or(waiter.deadline, |at| at.min(waiter.deadline)));
+                return true;
+            };
+            // Within the room the wait kept when it was taken.
+            answers.push((waiter.ticket, answer));
+            false
+        });
+        soonest
+    }
+}
+
 /// An export token, the export it names, and whose it is.
 struct Exported {
     token: ExportToken,
@@ -168,10 +221,13 @@ struct State {
     held: Vec<Option<Held>>,
     /// By token, ascending.
     exports: Vec<Exported>,
-    /// No later than the soonest wait's timeout: found again only once one
-    /// times out, so a wait answered first costs one early look, not a
-    /// search on every pass of the loop.
-    earliest: Option<u64>,
+    /// By the slot a context's key names, the soonest timeout among the waits
+    /// it holds: held from its first wait to its last, so what falls due is
+    /// found among the contexts it is due in alone.
+    timeouts: IndexedHeap<u64>,
+    /// The waits the contexts hold, each with room for its answer in
+    /// [`Server::answers`].
+    waiting: usize,
 }
 
 /// A request a worker runs.
@@ -179,12 +235,27 @@ struct Job {
     ticket: u64,
     caller: ProcId,
     op: GpuOp,
-    body: ArrayVec<u8, GPU_MAX_BODY>,
+    body: Body,
+}
+
+/// What a worker runs.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a request carries its body inline, so queuing one allocates nothing, and requests are what the queue holds"
+)]
+enum Task {
+    Request(Job),
+    /// The contexts a client left as it exited or closed, destroyed off the
+    /// loop, and the `Close` to answer once they are, where it closed.
+    Teardown {
+        contexts: Vec<ContextKey>,
+        closed: Option<u64>,
+    },
 }
 
 #[derive(Default)]
 struct Work {
-    jobs: VecDeque<Job>,
+    tasks: VecDeque<Task>,
     closed: bool,
 }
 
@@ -196,7 +267,8 @@ struct Moved {
     overflowed: bool,
 }
 
-/// The model's watcher: notes each change and rouses the loop.
+/// The model's watcher: notes each change and rouses the loop, as it does for
+/// a job due sooner than the deadline its wait is bounded by.
 struct Watcher {
     moved: Mutex<Moved>,
     channel: Arc<dyn Channel>,
@@ -214,6 +286,10 @@ impl Watch for Watcher {
         }
         self.channel.wake();
     }
+
+    fn sooner(&self) {
+        self.channel.wake();
+    }
 }
 
 /// The runtime: a device, the channel it is served on, and every client's
@@ -223,15 +299,25 @@ pub(crate) struct Server {
     channel: Arc<dyn Channel>,
     watcher: Arc<Watcher>,
     state: Mutex<State>,
+    /// Empty but while answers go out, with room for one to every wait held,
+    /// kept as each wait is taken: answering what settles never needs memory,
+    /// so a loop short of it neither spins on a timeout nor loses an answer.
+    /// Locked before `state`.
+    answers: Mutex<Vec<(u64, Result<(), Error>)>>,
     work: Mutex<Work>,
-    jobs: Condvar,
+    /// Rings a worker for each task queued.
+    queued: Condvar,
     /// The most memory one context may be given: half the device's.
     ceiling: u64,
 }
 
 /// What an op answers: its body, or why it refused.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the body is framed in place, and most ops answer one"
+)]
 enum Outcome {
-    Done(Vec<u8>),
+    Done(Body),
     Refused(Error),
     SubmitRefused(SubmitError),
 }
@@ -246,11 +332,7 @@ impl Outcome {
 impl Server {
     /// The runtime for the device `host`, served on `channel`.
     pub(crate) fn new(host: Arc<dyn Served>, channel: Arc<dyn Channel>) -> Arc<Self> {
-        let total = host
-            .info()
-            .heaps
-            .iter()
-            .fold(0u64, |total, heap| total.saturating_add(heap.size));
+        let ceiling = context_limit(host.info(), None) / 2;
         let watcher = Arc::new(Watcher {
             moved: Mutex::new(Moved::default()),
             channel: Arc::clone(&channel),
@@ -261,9 +343,10 @@ impl Server {
             channel,
             watcher,
             state: Mutex::new(State::default()),
+            answers: Mutex::new(Vec::new()),
             work: Mutex::new(Work::default()),
-            jobs: Condvar::new(),
-            ceiling: total / 2,
+            queued: Condvar::new(),
+            ceiling,
         })
     }
 
@@ -282,56 +365,80 @@ impl Server {
     #[cfg(test)]
     pub(crate) fn close(&self) {
         self.work.lock().closed = true;
-        self.jobs.notify_all();
+        self.queued.notify_all();
     }
 
     fn work_loop(&self) {
         loop {
-            let job = {
+            let task = {
                 let mut work = self.work.lock();
                 loop {
-                    if let Some(job) = work.jobs.pop_front() {
-                        break job;
+                    if let Some(task) = work.tasks.pop_front() {
+                        break task;
                     }
                     if work.closed {
                         return;
                     }
-                    work = self.jobs.wait(work);
+                    work = self.queued.wait(work);
                 }
             };
-            self.execute(&job);
+            self.run_task(task);
         }
+    }
+
+    fn run_task(&self, task: Task) {
+        match task {
+            Task::Request(job) => self.execute(&job),
+            Task::Teardown { contexts, closed } => self.tear_down(contexts, closed),
+        }
+    }
+
+    /// Queue `task` for the workers: handed back where the queue has no room
+    /// for it.
+    #[allow(
+        clippy::result_large_err,
+        reason = "handed back only where the queue has no room, where a box would cost every call"
+    )]
+    fn queue(&self, task: Task) -> Result<(), Task> {
+        let mut work = self.work.lock();
+        if work.tasks.try_reserve(1).is_err() {
+            return Err(task);
+        }
+        work.tasks.push_back(task);
+        drop(work);
+        self.queued.notify_one();
+        Ok(())
     }
 
     /// Serve the call `ticket` from `caller`, whose frame is `frame`; with
     /// `workers` started, a request is queued for them.
+    ///
+    /// On the serve loop's own turn: a wait it holds is bounded by the
+    /// timeout the loop's next [`Self::before_wait`] asks for.
     pub(crate) fn serve(&self, ticket: u64, caller: ProcId, frame: &[u8], workers: usize) {
         let request = match GpuRequest::decode(frame) {
             Ok(request) => request,
-            // No op to name: the shared status frame says why.
-            Err(errno) => {
-                self.channel.reply(ticket, &encode_status_reply(Err(errno)));
-                return;
-            }
+            Err(errno) => return self.refuse_call(ticket, errno),
         };
         match request.op {
             GpuOp::Open => return self.open(ticket, caller, request.body),
             GpuOp::Close => {
-                self.client_exited(caller);
                 self.channel.unwatch(caller);
-                return self.answer(ticket, GpuOp::Close, Outcome::Done(Vec::new()));
+                return self.client_exited(caller, Some(ticket), workers);
             }
             _ => {}
         }
-        if self.client_region(caller).is_none() {
+        let waits = request.op == GpuOp::Wait;
+        if !self.admit(caller, !waits) {
             return self.refuse(ticket, request.op, Errno::NotFound);
         }
-        if request.op == GpuOp::Wait {
+        if waits {
             return self.wait(ticket, caller, request.body);
         }
-        let mut body = ArrayVec::new();
+        let mut body = Body::new();
         if body.try_extend_from_slice(request.body).is_err() {
-            return self.refuse(ticket, request.op, Errno::LengthOutOfRange);
+            self.refuse(ticket, request.op, Errno::LengthOutOfRange);
+            return self.finished(caller);
         }
         let job = Job {
             ticket,
@@ -342,14 +449,54 @@ impl Server {
         if workers == 0 {
             return self.execute(&job);
         }
-        let mut work = self.work.lock();
-        if work.jobs.try_reserve(1).is_err() {
-            drop(work);
-            return self.refuse(job.ticket, job.op, Errno::OutOfMemory);
+        // Never run here instead: the loop never waits on the device.
+        if self.queue(Task::Request(job)).is_err() {
+            self.refuse(ticket, request.op, Errno::OutOfMemory);
+            self.finished(caller);
         }
-        work.jobs.push_back(job);
-        drop(work);
-        self.jobs.notify_one();
+    }
+
+    /// Whether `caller`'s session is open to a call; a request admitted, as
+    /// `counted`, is in service until [`Self::finished`].
+    fn admit(&self, caller: ProcId, counted: bool) -> bool {
+        let mut state = self.state.lock();
+        let Some(client) = client_of_mut(&mut state, caller) else {
+            return false;
+        };
+        if matches!(client.session, Session::Ending(_)) {
+            return false;
+        }
+        if counted {
+            client.in_service += 1;
+        }
+        true
+    }
+
+    /// A request of `caller`'s was answered: the last in service of an
+    /// ending session ends it, here.
+    fn finished(&self, caller: ProcId) {
+        let ended = {
+            let mut state = self.state.lock();
+            let Ok(at) = state
+                .clients
+                .binary_search_by_key(&caller, |client| client.proc)
+            else {
+                return;
+            };
+            let Some(client) = state.clients.get_mut(at) else {
+                return;
+            };
+            client.in_service -= 1;
+            match client.session {
+                Session::Ending(closed) if client.in_service == 0 => {
+                    (end_session(&mut state, at), closed)
+                }
+                _ => return,
+            }
+        };
+        let (client, closed) = ended;
+        let contexts = self.let_waits_go(client);
+        self.tear_down(contexts, closed);
     }
 
     fn open(&self, ticket: u64, caller: ProcId, body: &[u8]) {
@@ -360,13 +507,13 @@ impl Server {
         if self.client_region(caller).is_some() {
             return refuse(Errno::Busy);
         }
-        let region = match self.channel.map(caller, open.grant, GPU_REGION_MIN) {
+        let region = match self
+            .channel
+            .map(caller, open.grant, GPU_REGION_MIN, GPU_REGION_MAX)
+        {
             Ok(region) => region,
             Err(errno) => return refuse(errno),
         };
-        if !(GPU_REGION_MIN..=GPU_REGION_MAX).contains(&region.len()) {
-            return refuse(Errno::LengthOutOfRange);
-        }
         // Answered only once its exit is watched: one already gone, or one
         // that cannot be watched, holds nothing.
         if let Err(errno) = self.channel.watch(caller) {
@@ -394,36 +541,81 @@ impl Server {
                 exports: 0,
                 attachments: Vec::new(),
                 next_attachment: 1,
+                in_service: 0,
+                session: Session::Open,
             },
         );
         drop(state);
-        self.answer(ticket, GpuOp::Open, Outcome::Done(Vec::new()));
+        self.answer(ticket, GpuOp::Open, none());
     }
 
-    /// Let go of everything `client` held: it exited, or closed. A client
-    /// that closed lives on, so its waits are answered as destroyed.
-    pub(crate) fn client_exited(&self, client: ProcId) {
-        let contexts = {
+    /// End `client`'s session: it exited, or closed with the `Close` sent as
+    /// `closed`. Its calls are refused from now on; once those in service are
+    /// answered, its waits are answered as destroyed, its export tokens
+    /// dropped and its contexts destroyed — by a worker, with `workers`
+    /// started — and then its `Close`, so all it held is gone by the answer.
+    /// A `Close` while it ends is refused `Busy`.
+    pub(crate) fn client_exited(&self, client: ProcId, closed: Option<u64>, workers: usize) {
+        let ended = {
             let mut state = self.state.lock();
             let Ok(at) = state
                 .clients
                 .binary_search_by_key(&client, |held| held.proc)
             else {
+                drop(state);
+                return self.tear_down(Vec::new(), closed);
+            };
+            let Some(record) = state.clients.get_mut(at) else {
                 return;
             };
-            // Its tokens name memory of its own contexts, let go with them.
-            state.exports.retain(|exported| exported.client != client);
-            state.clients.remove(at).contexts
+            if let Session::Ending(_) = record.session {
+                drop(state);
+                if let Some(ticket) = closed {
+                    self.refuse(ticket, GpuOp::Close, Errno::Busy);
+                }
+                return;
+            }
+            record.session = Session::Ending(closed);
+            if record.in_service > 0 {
+                return;
+            }
+            end_session(&mut state, at)
         };
-        for context in contexts {
+        let contexts = self.let_waits_go(ended);
+        // Nothing to destroy is run here, and an exit is never refused: with
+        // no room to queue it, it runs here too.
+        let ours = workers == 0 || contexts.is_empty();
+        let teardown = Task::Teardown { contexts, closed };
+        let unqueued = if ours {
+            Err(teardown)
+        } else {
+            self.queue(teardown)
+        };
+        if let Err(teardown) = unqueued {
+            self.run_task(teardown);
+        }
+    }
+
+    /// Answer the waits held on the contexts of `client`, whose session
+    /// ended, as destroyed, their records gone with them: its contexts, to
+    /// destroy. What else it held goes here, without the runtime's lock.
+    fn let_waits_go(&self, client: Client) -> Vec<ContextKey> {
+        let Client { contexts, .. } = client;
+        for &context in &contexts {
             // A context destroyed meanwhile may have left its slot to another.
             let held = {
                 let mut state = self.state.lock();
-                let slot = state.held.get_mut(context.slot().index());
-                slot.filter(|slot| slot.as_ref().is_some_and(|held| held.key == context))
-                    .and_then(Option::take)
+                let index = context.slot().index();
+                let slot = state.held.get_mut(index);
+                let held = slot
+                    .filter(|slot| slot.as_ref().is_some_and(|held| held.key == context))
+                    .and_then(Option::take);
+                if let Some(held) = &held {
+                    state.waiting -= held.waits.len();
+                    state.timeouts.remove(index);
+                }
+                held
             };
-            self.host.destroy_context(context);
             for waiter in held.into_iter().flat_map(|held| held.waits) {
                 self.answer(
                     waiter.ticket,
@@ -431,6 +623,18 @@ impl Server {
                     Outcome::Refused(Error::Destroyed),
                 );
             }
+        }
+        contexts
+    }
+
+    /// Destroy the contexts a client left, then answer its `Close`, where it
+    /// closed: all it held is gone by the answer.
+    fn tear_down(&self, contexts: Vec<ContextKey>, closed: Option<u64>) {
+        for context in contexts {
+            self.host.destroy_context(context);
+        }
+        if let Some(ticket) = closed {
+            self.answer(ticket, GpuOp::Close, none());
         }
     }
 
@@ -446,10 +650,22 @@ impl Server {
             .sum()
     }
 
+    /// The waits the runtime counts, and how many answers its room holds.
+    #[cfg(test)]
+    pub(crate) fn answer_room(&self) -> (usize, usize) {
+        let answers = self.answers.lock();
+        (self.state.lock().waiting, answers.capacity())
+    }
+
     /// When the loop must next look: the soonest wait's timeout or job's
     /// deadline, on the device's clock.
     pub(crate) fn deadline(&self) -> Option<u64> {
-        let waits = self.state.lock().earliest;
+        let waits = self
+            .state
+            .lock()
+            .timeouts
+            .peek()
+            .map(|(_, soonest)| soonest);
         match (waits, self.host.earliest_deadline()) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (one, other) => one.or(other),
@@ -462,35 +678,54 @@ impl Server {
     /// still to be looked at: the loss an overrun makes lands first.
     pub(crate) fn expire(&self, now: u64) {
         self.host.expire(now);
-        let mut due = Vec::new();
+        let mut answers = self.answers.lock();
         {
             let mut state = self.state.lock();
-            if state.earliest.is_none_or(|earliest| earliest > now) {
-                return;
-            }
-            let mut earliest = None::<u64>;
-            for held in state.held.iter_mut().flatten() {
-                let context = held.key;
-                held.waits.retain(|waiter| {
-                    // Without room to note it, it is answered next time.
-                    if waiter.deadline > now || due.try_reserve(1).is_err() {
-                        earliest =
-                            Some(earliest.map_or(waiter.deadline, |e| e.min(waiter.deadline)));
-                        return true;
-                    }
-                    let answer = match self.host.reached(context, waiter.timeline, waiter.value) {
-                        Ok(false) => Err(Error::TimedOut),
-                        reached => reached.map(drop),
-                    };
-                    due.push((waiter.ticket, answer));
-                    false
+            let State {
+                held,
+                timeouts,
+                waiting,
+                ..
+            } = &mut *state;
+            while let Some((slot, soonest)) = timeouts.peek() {
+                if soonest > now {
+                    break;
+                }
+                let Some(context) = held.get_mut(slot).and_then(Option::as_mut) else {
+                    timeouts.remove(slot);
+                    continue;
+                };
+                let key = context.key;
+                let kept = context.settle(&mut answers, |waiter| {
+                    (waiter.deadline <= now).then(|| {
+                        match self.host.reached(key, waiter.timeline, waiter.value) {
+                            Ok(false) => Err(Error::TimedOut),
+                            reached => reached.map(drop),
+                        }
+                    })
                 });
+                keep_soonest(timeouts, slot, kept);
             }
-            state.earliest = earliest;
+            *waiting -= answers.len();
         }
-        for (ticket, answer) in due {
+        for (ticket, answer) in answers.drain(..) {
             self.answer(ticket, GpuOp::Wait, Outcome::waited(answer));
         }
+    }
+
+    /// Answer what has fallen due, then how long the loop may wait before
+    /// more falls due, where any is to: asked every turn, so a channel that
+    /// is never quiet long enough for a wait to time out still answers what
+    /// falls due.
+    pub(crate) fn before_wait(&self) -> Option<u64> {
+        let now = self.host.now();
+        let due = self.deadline()?;
+        if due > now {
+            return Some(due - now);
+        }
+        self.expire(now);
+        let next = self.deadline()?;
+        Some(next.saturating_sub(self.host.now()))
     }
 
     /// Answer every wait the model's changes since the last look settled.
@@ -499,40 +734,44 @@ impl Server {
             changes,
             overflowed,
         } = core::mem::take(&mut *self.watcher.moved.lock());
-        let mut settled = Vec::new();
+        let mut answers = self.answers.lock();
         {
             let mut state = self.state.lock();
-            let mut look = |held: &mut Held, timeline: Option<TimelineKey>| {
-                held.waits.retain(|waiter| {
+            let State {
+                held,
+                timeouts,
+                waiting,
+                ..
+            } = &mut *state;
+            let mut look = |context: &mut Held, timeline: Option<TimelineKey>| {
+                let key = context.key;
+                let kept = context.settle(&mut answers, |waiter| {
                     if timeline.is_some_and(|moved| moved != waiter.timeline) {
-                        return true;
+                        return None;
                     }
-                    let answer = match self.host.reached(held.key, waiter.timeline, waiter.value) {
-                        Ok(false) => return true,
-                        Ok(true) => Ok(()),
-                        Err(error) => Err(error),
-                    };
-                    if settled.try_reserve(1).is_err() {
-                        return true;
+                    match self.host.reached(key, waiter.timeline, waiter.value) {
+                        Ok(false) => None,
+                        Ok(true) => Some(Ok(())),
+                        Err(error) => Some(Err(error)),
                     }
-                    settled.push((waiter.ticket, answer));
-                    false
                 });
+                keep_soonest(timeouts, key.slot().index(), kept);
             };
             if overflowed {
-                for held in state.held.iter_mut().flatten() {
-                    look(held, None);
+                for context in held.iter_mut().flatten() {
+                    look(context, None);
                 }
             }
-            for (context, timeline) in changes {
-                if let Some(Some(held)) = state.held.get_mut(context.slot().index()) {
-                    if held.key == context {
-                        look(held, timeline);
+            for (key, timeline) in changes {
+                if let Some(Some(context)) = held.get_mut(key.slot().index()) {
+                    if context.key == key {
+                        look(context, timeline);
                     }
                 }
             }
+            *waiting -= answers.len();
         }
-        for (ticket, answer) in settled {
+        for (ticket, answer) in answers.drain(..) {
             self.answer(ticket, GpuOp::Wait, Outcome::waited(answer));
         }
     }
@@ -545,38 +784,46 @@ impl Server {
             .host
             .now()
             .saturating_add(wait.timeout.saturating_total_nanos());
+        let mut answers = self.answers.lock();
         let mut state = self.state.lock();
-        let Some(held) = held_mut(&mut state, caller, wait.context) else {
+        let State {
+            held,
+            timeouts,
+            waiting,
+            ..
+        } = &mut *state;
+        let Some(context) = held_in(held, caller, wait.context) else {
             drop(state);
+            drop(answers);
             return self.answer(ticket, GpuOp::Wait, Outcome::Refused(Error::Stale));
         };
+        let slot = context.key.slot().index();
+        let soonest = timeouts.get(slot).map_or(deadline, |at| at.min(deadline));
         // Looked at under the runtime's lock, so a change landing after it is
         // seen by the next look at the waits it now joins.
-        match self.host.reached(held.key, wait.timeline, wait.value) {
-            Ok(false) if held.waits.try_reserve(1).is_ok() => {
-                held.waits.push(Waiter {
+        let outcome = match self.host.reached(context.key, wait.timeline, wait.value) {
+            Ok(false)
+                if answers.try_reserve(waiting.saturating_add(1)).is_ok()
+                    && context.waits.try_reserve(1).is_ok()
+                    && timeouts.try_insert(slot, soonest).is_ok() =>
+            {
+                context.waits.push(Waiter {
                     ticket,
                     timeline: wait.timeline,
                     value: wait.value,
                     deadline,
                 });
-                state.earliest = Some(state.earliest.map_or(deadline, |e| e.min(deadline)));
-                drop(state);
-                // The loop's wait is bounded by the soonest timeout.
-                self.channel.wake();
+                *waiting += 1;
+                None
             }
-            Ok(false) => {
-                drop(state);
-                self.answer(ticket, GpuOp::Wait, Outcome::Refused(Error::OutOfMemory));
-            }
-            Ok(true) => {
-                drop(state);
-                self.answer(ticket, GpuOp::Wait, Outcome::Done(Vec::new()));
-            }
-            Err(error) => {
-                drop(state);
-                self.answer(ticket, GpuOp::Wait, Outcome::Refused(error));
-            }
+            Ok(false) => Some(Outcome::Refused(Error::OutOfMemory)),
+            Ok(true) => Some(none()),
+            Err(error) => Some(Outcome::Refused(error)),
+        };
+        drop(state);
+        drop(answers);
+        if let Some(outcome) = outcome {
+            self.answer(ticket, GpuOp::Wait, outcome);
         }
     }
 
@@ -586,6 +833,7 @@ impl Server {
             Err(error) => Outcome::Refused(error),
         };
         self.answer(job.ticket, job.op, outcome);
+        self.finished(job.caller);
     }
 
     fn run(&self, job: &Job) -> Result<Outcome, Error> {
@@ -960,29 +1208,37 @@ impl Server {
     }
 
     /// Answer `ticket`'s op with `outcome`.
+    /// Framed in place, so answering takes no memory, whatever the outcome.
     fn answer(&self, ticket: u64, op: GpuOp, outcome: Outcome) {
-        let mut detail = Vec::new();
+        let mut detail = Body::new();
         let status = match outcome {
             Outcome::Done(body) => {
                 detail = body;
                 Ok(GpuStatus::Ok)
             }
             Outcome::Refused(error) => {
-                put_error(&mut Writer::new(&mut detail), error).map(GpuStatus::Device)
+                put_error(&mut Writer::body(&mut detail), error).map(GpuStatus::Device)
             }
             Outcome::SubmitRefused(refused) => {
-                put_submit_error(&mut Writer::new(&mut detail), refused).map(GpuStatus::Device)
+                put_submit_error(&mut Writer::body(&mut detail), refused).map(GpuStatus::Device)
             }
         };
-        // A detail that cannot be had is answered without it.
-        let status = status.unwrap_or_else(|_| {
-            detail.clear();
-            GpuStatus::Device(GpuError::OutOfMemory)
-        });
+        // Every refusal's detail fits a body; a reply never names a detail it
+        // does not carry.
+        let Ok(status) = status else {
+            return self.refuse(ticket, op, Errno::LengthOutOfRange);
+        };
         let mut frame = [0u8; GPU_MAX_REPLY];
         if let Ok(len) = encode_reply(op, status, &detail, &mut frame) {
             self.channel.reply(ticket, &frame[..len]);
         }
+    }
+
+    /// Refuse the call `ticket` in the shared status frame, having no op to
+    /// name: a frame that does not decode, or a caller the kernel could not
+    /// attest.
+    pub(crate) fn refuse_call(&self, ticket: u64, errno: Errno) {
+        self.channel.reply(ticket, &encode_status_reply(Err(errno)));
     }
 
     fn refuse(&self, ticket: u64, op: GpuOp, errno: Errno) {
@@ -1041,27 +1297,29 @@ impl Server {
             return Err(Error::Empty);
         }
         let extent = usize::try_from(len).map_err(|_| Error::TooLarge)?;
-        let fits = |client: &Client| {
+        let fits = |client: &Client, mapped: u64| {
             if client.attachments.len() >= MAX_CLIENT_ATTACHMENTS {
                 return Err(Error::TooMany);
             }
-            match client.attached_bytes().checked_add(len) {
+            match client.attached_bytes().checked_add(mapped) {
                 Some(total) if total <= GPU_ATTACHED_MAX => Ok(()),
                 _ => Err(Error::TooLarge),
             }
         };
         {
             let state = self.state.lock();
-            fits(client_of(&state, caller).ok_or(Error::Stale)?)?;
+            fits(client_of(&state, caller).ok_or(Error::Stale)?, len)?;
         }
         let region = self
             .channel
-            .map(caller, grant, extent)
+            .map(caller, grant, extent, extent)
             .map_err(attach_refusal)?;
+        let mapped = region.len() as u64;
         let mut state = self.state.lock();
         let client = client_of_mut(&mut state, caller).ok_or(Error::Stale)?;
-        // Another worker may have attached for it while the grant was mapped.
-        fits(client)?;
+        // Charged the whole pages it maps; and another worker may have
+        // attached for it while the grant was mapped.
+        fits(client, mapped)?;
         client
             .attachments
             .try_reserve(1)
@@ -1075,6 +1333,7 @@ impl Server {
             id,
             region,
             len: extent,
+            charged: mapped,
         });
         Ok(id)
     }
@@ -1104,12 +1363,7 @@ impl Server {
 
     fn client_region(&self, caller: ProcId) -> Option<Arc<dyn Region>> {
         let state = self.state.lock();
-        state
-            .clients
-            .binary_search_by_key(&caller, |client| client.proc)
-            .ok()
-            .and_then(|at| state.clients.get(at))
-            .map(|client| Arc::clone(&client.region))
+        client_of(&state, caller).map(|client| Arc::clone(&client.region))
     }
 
     /// The context `id` names among `caller`'s own.
@@ -1142,11 +1396,7 @@ impl Server {
     fn create_context(&self, caller: ProcId, limit: Option<u64>) -> Result<ContextId, Error> {
         {
             let state = self.state.lock();
-            let client = state
-                .clients
-                .iter()
-                .find(|client| client.proc == caller)
-                .ok_or(Error::Stale)?;
+            let client = client_of(&state, caller).ok_or(Error::Stale)?;
             if client.contexts.len() >= MAX_CLIENT_CONTEXTS {
                 return Err(Error::TooMany);
             }
@@ -1156,19 +1406,20 @@ impl Server {
         let filed = (|| {
             let mut state = self.state.lock();
             let index = key.slot().index();
+            let more = (index + 1).saturating_sub(state.held.len());
+            state
+                .held
+                .try_reserve(more)
+                .map_err(|_| Error::OutOfMemory)?;
+            // So holding its waits' timeout never needs memory.
+            state
+                .timeouts
+                .try_reserve_slot(index)
+                .map_err(|_| Error::OutOfMemory)?;
             if state.held.len() <= index {
-                let more = index + 1 - state.held.len();
-                state
-                    .held
-                    .try_reserve(more)
-                    .map_err(|_| Error::OutOfMemory)?;
                 state.held.resize_with(index + 1, || None);
             }
-            let client = state
-                .clients
-                .iter_mut()
-                .find(|client| client.proc == caller)
-                .ok_or(Error::Stale)?;
+            let client = client_of_mut(&mut state, caller).ok_or(Error::Stale)?;
             // Two requests at once may both have passed the look above.
             if client.contexts.len() >= MAX_CLIENT_CONTEXTS {
                 return Err(Error::TooMany);
@@ -1203,14 +1454,12 @@ impl Server {
             let held = held_mut(&mut state, caller, id).ok_or(Error::Stale)?;
             let key = held.key;
             let waits = core::mem::take(&mut held.waits);
+            state.waiting -= waits.len();
             if let Some(slot) = state.held.get_mut(key.slot().index()) {
                 *slot = None;
             }
-            if let Some(client) = state
-                .clients
-                .iter_mut()
-                .find(|client| client.proc == caller)
-            {
+            state.timeouts.remove(key.slot().index());
+            if let Some(client) = client_of_mut(&mut state, caller) {
                 client.contexts.retain(|&context| context != key);
             }
             (key, waits)
@@ -1237,11 +1486,12 @@ impl Server {
         let export = self.host.export(key, allocation)?;
         let filed = (|| {
             let mut state = self.state.lock();
-            let client = state
-                .clients
-                .iter_mut()
-                .find(|client| client.proc == caller)
-                .ok_or(Error::Stale)?;
+            // Room first, so a refusal leaves the count as it found it.
+            state
+                .exports
+                .try_reserve(1)
+                .map_err(|_| Error::OutOfMemory)?;
+            let client = client_of_mut(&mut state, caller).ok_or(Error::Stale)?;
             if client.exports >= MAX_CLIENT_EXPORTS {
                 return Err(Error::TooMany);
             }
@@ -1250,10 +1500,6 @@ impl Server {
                 .exports
                 .binary_search_by_key(&token, |exported| exported.token)
                 .unwrap_or_else(|at| at);
-            state
-                .exports
-                .try_reserve(1)
-                .map_err(|_| Error::OutOfMemory)?;
             state.exports.insert(
                 at,
                 Exported {
@@ -1281,11 +1527,7 @@ impl Server {
             .binary_search_by_key(&token, |exported| exported.token)
             .ok()?;
         let exported = state.exports.remove(at);
-        if let Some(client) = state
-            .clients
-            .iter_mut()
-            .find(|client| client.proc == exported.client)
-        {
+        if let Some(client) = client_of_mut(&mut state, exported.client) {
             client.exports = client.exports.saturating_sub(1);
         }
         Some(exported.export)
@@ -1438,9 +1680,39 @@ impl Arrival for Arriving<'_> {
 
 /// The context `id` names among `caller`'s own.
 fn held_mut(state: &mut State, caller: ProcId, id: ContextId) -> Option<&mut Held> {
+    held_in(&mut state.held, caller, id)
+}
+
+/// The context `id` names among `caller`'s own in `held`.
+fn held_in(held: &mut [Option<Held>], caller: ProcId, id: ContextId) -> Option<&mut Held> {
     let slot = tairix_collections::SlotKey::from_bits(id)?;
-    let held = state.held.get_mut(slot.index())?.as_mut()?;
-    (held.key.slot() == slot && held.client == caller).then_some(held)
+    let context = held.get_mut(slot.index())?.as_mut()?;
+    (context.key.slot() == slot && context.client == caller).then_some(context)
+}
+
+/// Hold `slot` at `soonest`, the soonest timeout among the waits its context
+/// keeps, or withdraw it where it keeps none.
+fn keep_soonest(timeouts: &mut IndexedHeap<u64>, slot: usize, soonest: Option<u64>) {
+    match soonest {
+        // A context keeping a wait has been held since its first.
+        Some(at) => {
+            timeouts.set(slot, at);
+        }
+        None => {
+            timeouts.remove(slot);
+        }
+    }
+}
+
+/// End the session of the client at `at`: its record, and the tokens naming
+/// memory of its contexts, gone. Answered for the caller to let go of without
+/// the runtime's lock.
+fn end_session(state: &mut State, at: usize) -> Client {
+    let client = state.clients.remove(at);
+    state
+        .exports
+        .retain(|exported| exported.client != client.proc);
+    client
 }
 
 /// `caller`'s record, if its region is open.
@@ -1483,18 +1755,15 @@ fn decode<T: Wire>(body: &[u8]) -> Result<T, Error> {
 
 /// `value`'s body.
 fn done<T: Wire>(value: &T) -> Result<Outcome, Error> {
-    let mut body = Vec::new();
-    value.put(&mut Writer::new(&mut body))?;
-    if body.len() > GPU_MAX_BODY {
-        return Err(Error::TooLarge);
-    }
+    let mut body = Body::new();
+    value.put(&mut Writer::body(&mut body))?;
     Ok(Outcome::Done(body))
 }
 
 const fn none() -> Outcome {
-    Outcome::Done(Vec::new())
+    Outcome::Done(Body::new())
 }
 
 #[cfg(test)]
 #[path = "serve_tests.rs"]
-mod tests;
+pub(crate) mod tests;

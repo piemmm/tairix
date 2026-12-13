@@ -131,8 +131,9 @@ pub struct MemberOffer {
     /// needs, not the handle `call_grant` returned.
     pub endpoint: u64,
     /// The composer's own grant handle for the device's shared data window:
-    /// the value `shm_grant` returned when the agent delegated it. `shm_map`
-    /// resolves a handle against its caller's grants, and handles and region
+    /// the value `shm_grant` returned when the agent delegated it.
+    /// `shm_map_from` resolves a handle against its caller's grants from the
+    /// grantor it names, and handles and region
     /// ids are separate namespaces, so the region id would name nothing, or
     /// another region, to the composer.
     pub window_grant: u64,

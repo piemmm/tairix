@@ -439,8 +439,8 @@ fn send(
     if own.is_some() || !block {
         return own;
     }
-    // The soonest timeout may be found again first: two looks a wait at most.
-    for _ in 0..=2 * ledger.held.len() {
+    // Each look answers at least the wait timing out soonest.
+    for _ in 0..ledger.held.len() {
         let replies = loopback.advance().expect("a held wait has a timeout");
         let mine = replies
             .iter()
@@ -541,7 +541,7 @@ fn replay(rng: &mut Prng, journal: &Journal, tally: &mut Tally, misuse: bool) {
         }
     }
     assert!(misused, "a journal misused holds a wait");
-    for _ in 0..=2 * ledger.held.len() {
+    for _ in 0..ledger.held.len() {
         let Some(replies) = loopback.advance() else {
             break;
         };

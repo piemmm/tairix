@@ -143,6 +143,76 @@ fn a_served_device_copies_straight_into_and_out_of_the_region_it_maps() {
     );
 }
 
+/// A server maps no more of a grant than the bytes an attachment names, so a
+/// large grant cannot be attached past the bound a few bytes at a time; and a
+/// grant refused keeps nothing mapped.
+#[test]
+fn an_attachment_maps_only_the_bytes_it_names() {
+    let loopback = Loopback::new(MEMORY, Arc::new(tairix_parallel::Serial), None).expect("served");
+    let device = loopback.connect(1, REGION).expect("connected");
+    let larger = loopback.grant(1, 2 * tairix_abi::memory::PAGE_SIZE);
+    assert_eq!(
+        device
+            .attach(Granted {
+                grant: larger,
+                bytes: vec![0; 8],
+            })
+            .err(),
+        Some(Error::OutOfRange),
+        "a grant spanning more pages than the bytes it names"
+    );
+    assert_eq!(loopback.region_holders(larger), 0, "refused unmapped");
+    let half = usize::try_from(GPU_ATTACHED_MAX / 2 + 1).expect("a 64-bit host");
+    let first = loopback.grant(1, half);
+    let _held = device
+        .attach(Granted {
+            grant: first,
+            bytes: vec![0; half],
+        })
+        .expect("within the bound");
+    let second = loopback.grant(1, half);
+    assert_eq!(
+        device
+            .attach(Granted {
+                grant: second,
+                bytes: vec![0; half],
+            })
+            .err(),
+        Some(Error::TooLarge),
+        "two grants past the bound"
+    );
+    assert_eq!(loopback.region_holders(second), 0, "nothing kept mapped");
+}
+
+/// An attachment's charge is the one taken when it was mapped: accounting
+/// under the server's lock never reads a region, where a copy holding that
+/// region would stall every other call.
+#[test]
+fn an_attachment_is_charged_once_when_mapped() {
+    let loopback = Loopback::new(MEMORY, Arc::new(tairix_parallel::Serial), None).expect("served");
+    let device = loopback.connect(1, REGION).expect("connected");
+    let first = loopback.grant(1, 64);
+    let _first = device
+        .attach(Granted {
+            grant: first,
+            bytes: vec![0; 64],
+        })
+        .expect("attached");
+    let read_mapping_it = loopback.region_lengths_read(first);
+    let second = loopback.grant(1, 64);
+    let _second = device
+        .attach(Granted {
+            grant: second,
+            bytes: vec![0; 64],
+        })
+        .expect("attached");
+    assert_eq!(
+        loopback.region_lengths_read(first),
+        read_mapping_it,
+        "the second attachment's bound counted the first by its charge"
+    );
+}
+
 #[test]
 fn served_attachments_are_bounded_their_own_and_let_go() {
     let loopback = Loopback::new(MEMORY, Arc::new(tairix_parallel::Serial), None).expect("served");

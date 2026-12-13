@@ -12,7 +12,7 @@
 
 use tairix_arch_api::PageTableFrames;
 
-use crate::gicv3::{FIRST_LPI, TABLE_INNER_SHAREABLE, TABLE_SHAREABILITY};
+use crate::gicv3::{FIRST_LPI, PHYS_REACH, TABLE_INNER_SHAREABLE, TABLE_SHAREABILITY};
 
 const GITS_CTLR: usize = 0x0000;
 const GITS_TYPER: usize = 0x0008;
@@ -49,10 +49,16 @@ const BASER_TYPE_SHIFT: u32 = 56;
 const BASER_ENTRY_SHIFT: u32 = 48;
 const BASER_PAGE_SIZE_SHIFT: u32 = 8;
 const BASER_PAGE_SIZE: u64 = 0b11 << BASER_PAGE_SIZE_SHIFT;
+/// The exclusive physical address a table's address field names up to.
+const BASER_REACH: u64 = 1 << 48;
 /// A table's physical address, its bits `[47:12]`.
-const BASER_PHYS: u64 = 0x0000_FFFF_FFFF_F000;
+const BASER_PHYS: u64 = (BASER_REACH - 1) & !(FRAME_BYTES - 1);
 /// The command queue's physical address, its bits `[51:12]`.
-const CBASER_PHYS: u64 = 0x000F_FFFF_FFFF_F000;
+const CBASER_PHYS: u64 = (PHYS_REACH - 1) & !(FRAME_BYTES - 1);
+/// An ITT's physical address in `MAPD`, its bits `[51:8]`.
+const ITT_PHYS: u64 = (PHYS_REACH - 1) & !(ITT_ALIGN - 1);
+/// A redistributor's physical address in a command, its bits `[51:16]`.
+const RDBASE_PHYS: u64 = (PHYS_REACH - 1) & !0xFFFF;
 const TYPE_DEVICES: u64 = 1;
 const TYPE_COLLECTIONS: u64 = 4;
 /// A table's size field: pages, less one.
@@ -170,7 +176,7 @@ impl Command {
         Self([
             CMD_MAPD | ((device as u64) << 32),
             (event_bits.saturating_sub(1) as u64) & 0x1F,
-            BASER_VALID | (itt & 0x000F_FFFF_FFFF_FF00),
+            BASER_VALID | (itt & ITT_PHYS),
             0,
         ])
     }
@@ -182,7 +188,7 @@ impl Command {
         Self([
             CMD_MAPC,
             0,
-            BASER_VALID | (target & 0x000F_FFFF_FFFF_0000) | icid as u64,
+            BASER_VALID | (target & RDBASE_PHYS) | icid as u64,
             0,
         ])
     }
@@ -201,7 +207,7 @@ impl Command {
     /// `SYNC`: every earlier command's effect at `target` is visible.
     #[must_use]
     pub const fn sync(target: u64) -> Self {
-        Self([CMD_SYNC, 0, target & 0x000F_FFFF_FFFF_0000, 0])
+        Self([CMD_SYNC, 0, target & RDBASE_PHYS, 0])
     }
 
     /// The command's words, as the service reads them.
@@ -261,8 +267,9 @@ impl<M: ItsMmio> Its<M> {
     /// # Errors
     ///
     /// [`ItsError::NotAnIts`], [`ItsError::Unresponsive`] for one that never
-    /// quiesces, [`ItsError::NoTable`], [`ItsError::Exhausted`], or
-    /// [`ItsError::OutOfRange`] for memory it cannot reach.
+    /// quiesces, [`ItsError::NoTable`], [`ItsError::Exhausted`] where memory
+    /// the service can name cannot be had, or [`ItsError::OutOfRange`] for
+    /// memory the kernel cannot reach.
     pub fn take_over(
         self,
         frames: &dyn PageTableFrames,
@@ -318,7 +325,7 @@ impl<M: ItsMmio> Its<M> {
 
     /// Give the service its command queue, empty.
     fn queue(&self, owned: &mut Owned<'_>) -> Result<Queue, ItsError> {
-        let phys = owned.block(QUEUE_ORDER, CBASER_PHYS)?;
+        let phys = owned.block(QUEUE_ORDER, PHYS_REACH)?;
         let pages = (1u64 << QUEUE_ORDER) - 1;
         let base = BASER_VALID | (phys & CBASER_PHYS) | pages;
         let coherent = self.program(GITS_CBASER, base);
@@ -363,7 +370,7 @@ impl<M: ItsMmio> Its<M> {
         let pages = ids.div_ceil(per_unit).clamp(1, MAX_TABLE_PAGES);
         let capacity = (pages * per_unit).min(ids);
         let order = order_of(pages * page_bytes);
-        let phys = owned.block(order, BASER_PHYS)?;
+        let phys = owned.block(order, BASER_REACH)?;
         let value = fixed
             | BASER_VALID
             | if indirect { BASER_INDIRECT } else { 0 }
@@ -456,17 +463,18 @@ struct Owned<'f> {
 }
 
 impl Owned<'_> {
-    /// A zeroed block of `2^order` frames whose physical address `reach`
-    /// covers, its zeroes cleaned to the point of coherency so a service
-    /// that does not snoop reads them.
-    fn block(&mut self, order: u32, reach: u64) -> Result<u64, ItsError> {
+    /// A zeroed block of `2^order` frames wholly below `ceiling`, the
+    /// exclusive physical address the field naming it reaches up to, its
+    /// zeroes cleaned to the point of coherency so a service that does not
+    /// snoop reads them.
+    fn block(&mut self, order: u32, ceiling: u64) -> Result<u64, ItsError> {
         let slot = self.blocks.get_mut(self.count).ok_or(ItsError::Exhausted)?;
-        let phys = self.frames.alloc_block(order).ok_or(ItsError::Exhausted)?;
+        let phys = self
+            .frames
+            .alloc_block(order, ceiling)
+            .ok_or(ItsError::Exhausted)?;
         *slot = (phys, order);
         self.count += 1;
-        if phys & !reach != 0 {
-            return Err(ItsError::OutOfRange);
-        }
         let base = self
             .frames
             .block_at(phys, order)
@@ -583,7 +591,7 @@ impl<M: ItsMmio> ItsUnit<'_, M> {
         let mut itt = if itt_bytes == 0 {
             0
         } else {
-            self.block(order_of(itt_bytes))?
+            self.block(order_of(itt_bytes), PHYS_REACH)?
         };
         self.mapped = true;
         self.emit(Command::map_collection(icid, target))?;
@@ -631,21 +639,22 @@ impl<M: ItsMmio> ItsUnit<'_, M> {
         if unsafe { entry.read_volatile() } & BASER_VALID != 0 {
             return Ok(());
         }
-        let leaf = self.block(self.devices.page_order)?;
-        if leaf & !BASER_PHYS != 0 {
-            self.frames.free_block(leaf, self.devices.page_order);
-            return Err(ItsError::OutOfRange);
-        }
+        let leaf = self.block(self.devices.page_order, BASER_REACH)?;
         // SAFETY: as above.
         unsafe { entry.write_volatile(BASER_VALID | leaf) };
         Self::publish(entry as u64, 8, self.devices.coherent);
         Ok(())
     }
 
-    /// A zeroed block of `2^order` frames the service may read, its zeroes
-    /// at the point of coherency, kept for the kernel's life.
-    fn block(&mut self, order: u32) -> Result<u64, ItsError> {
-        let phys = self.frames.alloc_block(order).ok_or(ItsError::Exhausted)?;
+    /// A zeroed block of `2^order` frames the service may read wholly below
+    /// `ceiling`, the exclusive physical address the field naming it reaches
+    /// up to, its zeroes at the point of coherency, kept for the kernel's
+    /// life.
+    fn block(&mut self, order: u32, ceiling: u64) -> Result<u64, ItsError> {
+        let phys = self
+            .frames
+            .alloc_block(order, ceiling)
+            .ok_or(ItsError::Exhausted)?;
         let Some(base) = self.frames.block_at(phys, order) else {
             self.frames.free_block(phys, order);
             return Err(ItsError::OutOfRange);

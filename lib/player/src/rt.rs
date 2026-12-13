@@ -405,18 +405,12 @@ impl RtTags {
             .reader
             .deadline()
             .map_or(u64::MAX, |at| at.saturating_sub(now));
-        let mut token = 0;
-        let waited = tairix_rt::waitset_wait(self.set, timeout, &mut token);
-        if waited == 0 {
+        if let Some(token) = tairix_rt::waitset_wait(self.set, timeout)? {
             let now = tairix_rt::clock_get();
             let (readable, writable) = (token == TAGS_READABLE, token == TAGS_WRITABLE);
             self.reader.on_ready(now, readable, writable);
-            return Ok(());
         }
-        match Errno::from_syscall(waited) {
-            Errno::TimedOut => Ok(()),
-            errno => Err(errno),
-        }
+        Ok(())
     }
 }
 

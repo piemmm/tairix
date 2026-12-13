@@ -383,6 +383,10 @@ sprite's numbered mode, and which TAIRiX Bridge's VDU drivers use,
 alphanumerics and mosaics, character rounding and a row's serial attributes —
 which OpenMicro's SAA5050 and TAIRiX Bridge's mode 7 draw from,
 `plans/RISCOS-EMULATOR.md` RO21),
+`lib/partids` (the one definition of each part's identity that an
+architecture port finds to describe the part and the part's driver binds by:
+the BCM2711's root complex, GENET, temperature sensor, GPIO and V3D, and the
+PC's CMOS clock),
 and `lib/util`.
 
 `lib/util` admits only an item with two or more independent callers, and its
@@ -1090,6 +1094,11 @@ plan's own text is corrected when it is next touched, or sooner.
 
 Why each `AGENTS.md` rule was added or changed, newest first; the rule itself
 lives in the charter.
+
+- **2026-12-12 — §2.20: the `lib/partids` carve-out.** A port and a driver
+  must agree on a part's identity, layering lets the port depend on no
+  driver, and two copies are the duplication the charter forbids, so the
+  identities live once in `lib/*` as data alone (`plans/GPU.md` GP9.5).
 
 - **2026-12-04 — §3, §17.2: `kernel/iommu/v3d` and the optional `DeviceReset`
   Arch HAL slice.** The Pi 4's GPU reaches memory through an MMU of its own,

@@ -17,6 +17,8 @@ workspace = true
 tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
 # The supplier seam the server asks the kernel about its callers through.
 tairix-drvrt = { path = "../../../lib/drvrt", version = "=0.0.0" }
+# The controller's identity, which the platform's discovery names to describe it.
+tairix-partids = { path = "../../../lib/partids", version = "=0.0.0" }
 
 [dev-dependencies]
 # The fake kernel the server's tests are answered through.

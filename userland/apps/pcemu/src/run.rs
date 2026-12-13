@@ -67,14 +67,15 @@ mod program {
     use tairix_machines::debugger::{self as machine_debugger, Ask};
     use tairix_machines::keeping::{Ended, Suspends};
     use tairix_machines::menu::{card_command, card_menu, CardCommand, Followed};
+    use tairix_machines::paint::{owe_painted, repaint_once};
     use tairix_machines::record::Kept;
     use tairix_machines::shelf::{Entry, LibraryLook, Pictures, Request, Shelf};
     use tairix_machines::state::{LastScreen, Suspended};
     use tairix_machines::store::{self as kept, Resumable, Shelved};
     use tairix_machines::title::held_title;
     use tairix_machines::window::{
-        self as library_window, present, repaint_once, BarAsk, DebugEvent, DebugWindow as Hosted,
-        LibraryEvent, LibraryWindow, Refusal, SheetEvent, SheetWindow,
+        self as library_window, present, BarAsk, DebugEvent, DebugWindow as Hosted, LibraryEvent,
+        LibraryWindow, Refusal, SheetEvent, SheetWindow,
     };
     use tairix_machines::{Found, Library, Record, Standing, Writes};
     use tairix_pcemu::app::assistant;
@@ -121,7 +122,7 @@ mod program {
     use tairix_window::app::{self, Fitted, LazyPool, Wake, WindowPane};
     use tairix_window::{
         pointer_input_events, pointer_point, Answer as Landed, Desktop, EventDrain, EventError,
-        EventMailbox, EventSource, Owed, Parked, PresentState, Repaint, WindowClient, WindowEvents,
+        EventMailbox, EventSource, Owed, Parked, PresentState, WindowClient, WindowEvents,
         WindowSizing, EVENT_MAILBOX_CAPACITY,
     };
 
@@ -1197,7 +1198,7 @@ mod program {
             }
             let bar = &self.bar;
             repaint_once(
-                &self.pane,
+                self.pane.mode(),
                 &mut self.surface,
                 &mut self.owed,
                 &self.bar_damage,
@@ -1216,10 +1217,7 @@ mod program {
             };
             match self.picture.draw(&mut self.surface, target, drawing) {
                 Ok(drawn) => {
-                    if !drawn.is_empty() {
-                        let mode = *self.pane.mode();
-                        self.owed.owe(&mode, Repaint::Reported, &drawn);
-                    }
+                    owe_painted(&mut self.owed, self.pane.mode(), &drawn);
                     self.failing = false;
                 }
                 Err(why) => {

@@ -5,7 +5,7 @@ use std::vec::Vec;
 
 use super::*;
 use crate::hostmem::HostFrames;
-use crate::TableCoherence;
+use crate::{Reach, TableCoherence};
 
 const PAGE: u64 = IO_PAGE_SIZE;
 
@@ -92,7 +92,7 @@ impl PteFormat for WideRoot {
 fn a_wide_root_resolves_two_more_bits_and_is_freed_whole() {
     let frames = HostFrames::new(0x1000_0000);
     let mut table =
-        IoPageTable::new(WideRoot, 3, TableMemory::new(&frames, None), reach(3, 2)).unwrap();
+        IoPageTable::new(WideRoot, 3, TableMemory::new(&frames, None, reach(3, 2))).unwrap();
     assert_eq!(table.input_bits(), 41);
     assert_eq!(table.root() % (4 * PAGE), 0, "aligned to its size");
     assert_eq!(frames.live_blocks(), 1);
@@ -145,7 +145,7 @@ fn a_root_wider_than_sixty_four_kib_is_refused() {
     }
     let frames = HostFrames::new(0x1000_0000);
     assert!(matches!(
-        IoPageTable::new(Wider, 3, TableMemory::new(&frames, None), reach(3, 5)),
+        IoPageTable::new(Wider, 3, TableMemory::new(&frames, None, reach(3, 5))),
         Err(IommuError::OutOfRange)
     ));
     assert_eq!(frames.live_blocks(), 0);
@@ -155,8 +155,7 @@ fn tree(frames: &HostFrames, levels: u32, large_leaves: bool) -> IoPageTable<'_,
     IoPageTable::new(
         TestFormat { large_leaves },
         levels,
-        TableMemory::new(frames, None),
-        reach(levels, 0),
+        TableMemory::new(frames, None, reach(levels, 0)),
     )
     .unwrap()
 }
@@ -355,11 +354,14 @@ fn a_tree_reaching_the_top_of_the_address_space_maps_its_last_pages() {
     let mut table = IoPageTable::new(
         TestFormat { large_leaves: true },
         6,
-        TableMemory::new(&frames, None),
-        Reach {
-            input_bits: 64,
-            output_bits: 52,
-        },
+        TableMemory::new(
+            &frames,
+            None,
+            Reach {
+                input_bits: 64,
+                output_bits: 52,
+            },
+        ),
     )
     .unwrap();
     let high = 0u64.wrapping_sub(2 * PAGE);
@@ -555,8 +557,7 @@ fn a_bad_range_is_refused_before_anything_changes() {
         IoPageTable::new(
             TestFormat { large_leaves: true },
             0,
-            TableMemory::new(&frames, None),
-            reach(0, 0)
+            TableMemory::new(&frames, None, reach(0, 0)),
         )
         .err(),
         Some(IommuError::OutOfRange)
@@ -565,8 +566,7 @@ fn a_bad_range_is_refused_before_anything_changes() {
         IoPageTable::new(
             TestFormat { large_leaves: true },
             7,
-            TableMemory::new(&frames, None),
-            reach(6, 0)
+            TableMemory::new(&frames, None, reach(6, 0)),
         )
         .err(),
         Some(IommuError::OutOfRange)
@@ -582,11 +582,14 @@ fn nothing_past_the_unit_s_reach_is_mapped_at_either_end() {
     let mut table = IoPageTable::new(
         TestFormat { large_leaves: true },
         3,
-        TableMemory::new(&frames, None),
-        Reach {
-            input_bits: 38,
-            output_bits: 40,
-        },
+        TableMemory::new(
+            &frames,
+            None,
+            Reach {
+                input_bits: 38,
+                output_bits: 40,
+            },
+        ),
     )
     .unwrap();
     assert_eq!(table.input_bits(), 38);
@@ -604,8 +607,7 @@ fn nothing_past_the_unit_s_reach_is_mapped_at_either_end() {
         IoPageTable::new(
             TestFormat { large_leaves: true },
             3,
-            TableMemory::new(&frames, None),
-            reach(4, 0)
+            TableMemory::new(&frames, None, reach(4, 0)),
         )
         .err(),
         Some(IommuError::OutOfRange),
@@ -663,8 +665,7 @@ fn a_non_snooping_walker_has_every_touched_line_written_back() {
     let mut table = IoPageTable::new(
         TestFormat { large_leaves: true },
         2,
-        TableMemory::new(&frames, Some(&recorder)),
-        reach(2, 0),
+        TableMemory::new(&frames, Some(&recorder), reach(2, 0)),
     )
     .unwrap();
     let root = table.root();
@@ -710,8 +711,7 @@ fn a_leaf_whose_write_back_is_refused_is_taken_back() {
     let mut table = IoPageTable::new(
         TestFormat { large_leaves: true },
         2,
-        TableMemory::new(&frames, Some(&allowing)),
-        reach(2, 0),
+        TableMemory::new(&frames, Some(&allowing), reach(2, 0)),
     )
     .unwrap();
     table.map(0x3000, 0x7000, PAGE, Access::READ_WRITE).unwrap();

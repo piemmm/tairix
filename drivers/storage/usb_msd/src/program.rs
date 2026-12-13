@@ -453,7 +453,7 @@ impl Drop for Window {
     fn drop(&mut self) {
         // A refused unmap leaves the region mapped until the driver exits;
         // nothing else can be done with it.
-        let _ = tairix_rt::shm_unmap(self.base as u64, BLK_DATA_LEN);
+        let _ = tairix_rt::shm_unmap(self.base as u64);
     }
 }
 
@@ -1063,17 +1063,16 @@ where
             shared.domain_owner,
         );
         let timeout = wait_timeout(luns, &shared.domain, now_ns);
-        let mut token = 0u64;
-        let ret = tairix_rt::waitset_wait(shared.set, timeout, &mut token);
-        if ret < 0 {
-            // A timed-out wait is a unit's timer or a grace window coming
-            // due, handled at the top of the loop. Any other error is fatal.
-            if Errno::from_syscall(ret) == Errno::TimedOut {
-                continue;
+        let token = match tairix_rt::waitset_wait(shared.set, timeout) {
+            Ok(Some(token)) => token,
+            // A unit's timer or a grace window came due, handled at the top
+            // of the loop.
+            Ok(None) => continue,
+            Err(_) => {
+                retract_all(luns);
+                return end(DriverExit::NoService, &[]);
             }
-            retract_all(luns);
-            return end(DriverExit::NoService, &[]);
-        }
+        };
         let Some((number, lun)) = u8::try_from(token)
             .ok()
             .and_then(|number| Some((number, luns.get_mut(usize::from(number))?)))

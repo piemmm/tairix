@@ -475,6 +475,13 @@ const SERVED_WINDOW_PHYS: u64 = 0x1_0000_0000;
 /// The pages a served filesystem's data window spans.
 const SERVED_WINDOW_PAGES: u64 = (FSSERVE_WINDOW_LEN / PAGE_SIZE) as u64;
 
+/// The pages a block service's data window spans.
+const BLOCK_WINDOW_PAGES: u64 = (BLK_DATA_LEN / PAGE_SIZE) as u64;
+
+/// Where the facility double maps a region for its owner: here plus the
+/// region's first frame.
+const MAPPING_BASE: u64 = 0x9000_0000;
+
 /// A leaked test window, carried with its provenance to the thread that
 /// serves it rather than as an address an interpreter cannot follow.
 #[derive(Clone, Copy)]
@@ -493,10 +500,12 @@ impl Window {
 /// The shared-memory facility double behind the kernel's windows: every
 /// block-service region resolves to the one leaked `BLK_DATA_LEN` window the
 /// scenarios' block servers write through, and each served filesystem's
-/// window to a buffer of its own.
+/// window to a buffer of its own. A region comes in several chunks, as a
+/// fragmented allocator hands it out, at frames that never abut.
 struct TestFacility {
     window: *mut u8,
-    served: Mutex<Vec<(u64, Window)>>,
+    /// Every chunk handed out, with where the kernel reaches it.
+    chunks: Mutex<Vec<(SharedChunk, Window)>>,
     next_served: AtomicU64,
     /// The heap requests each driver's serve is granted before the rest are
     /// refused, as a heap running out partway does; `usize::MAX` refuses none.
@@ -508,51 +517,91 @@ struct TestFacility {
 // hands their raw pointers out and frees nothing.
 unsafe impl Sync for TestFacility {}
 
+impl TestFacility {
+    /// The window of the region mapped at `va`, as its driver reaches it.
+    fn mapped(&self, va: u64) -> Window {
+        let first = va - MAPPING_BASE;
+        self.chunks
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(chunk, _)| chunk.phys_base == first)
+            .map(|&(_, at)| at)
+            .expect("a region this facility mapped")
+    }
+}
+
+/// The chunks a fragmented allocator hands `pages` out in: each the largest
+/// power of two short of what is left, the last page alone.
+fn fragments(pages: u64) -> impl Iterator<Item = u64> {
+    let mut left = pages;
+    core::iter::from_fn(move || {
+        let take = match left {
+            0 => return None,
+            1 => 1,
+            _ => 1 << (left - 1).ilog2(),
+        };
+        left -= take;
+        Some(take)
+    })
+}
+
 impl SharedMemFacility for TestFacility {
     fn alloc_region(&self, pages: u64) -> Result<Vec<SharedChunk>, Errno> {
-        let phys_base = if pages == SERVED_WINDOW_PAGES {
-            let phys = SERVED_WINDOW_PHYS
-                + self.next_served.fetch_add(1, Ordering::Relaxed) * FSSERVE_WINDOW_LEN as u64;
-            let window: &'static mut [u8] =
-                tairix_kernel_core::forever(vec![0u8; FSSERVE_WINDOW_LEN].into_boxed_slice());
-            self.served
-                .lock()
-                .unwrap()
-                .push((phys, Window(window.as_mut_ptr())));
-            phys
-        } else {
-            BLOCK_WINDOW_PHYS
+        let (first, buffer) = match pages {
+            SERVED_WINDOW_PAGES => {
+                let window: &'static mut [u8] =
+                    tairix_kernel_core::forever(vec![0u8; FSSERVE_WINDOW_LEN].into_boxed_slice());
+                // Two windows apart, as each window's frames are spread twice
+                // as wide as its bytes.
+                let first = SERVED_WINDOW_PHYS
+                    + self.next_served.fetch_add(1, Ordering::Relaxed)
+                        * 2
+                        * FSSERVE_WINDOW_LEN as u64;
+                (first, window.as_mut_ptr())
+            }
+            BLOCK_WINDOW_PAGES => (BLOCK_WINDOW_PHYS, self.window),
+            _ => return Err(Errno::OutOfMemory),
         };
-        Ok(vec![SharedChunk {
-            phys_base,
-            order: 0,
-            pages,
-        }])
+        let mut known = self.chunks.lock().unwrap();
+        let mut chunks = Vec::new();
+        let mut offset = 0;
+        for pages in fragments(pages) {
+            let chunk = SharedChunk {
+                phys_base: first + 2 * offset * PAGE_SIZE as u64,
+                order: pages.trailing_zeros(),
+                pages,
+            };
+            // Every block region is the one window, already known after the
+            // first.
+            if !known.iter().any(|(held, _)| *held == chunk) {
+                let at = buffer.wrapping_add(usize::try_from(offset).unwrap() * PAGE_SIZE);
+                known.push((chunk, Window(at)));
+            }
+            chunks.push(chunk);
+            offset += pages;
+        }
+        Ok(chunks)
     }
     fn map_region(
         &self,
         chunks: &[SharedChunk],
         _memory: tairix_kernel_mem::SharedMemory,
     ) -> Result<u64, Errno> {
-        Ok(0x9000_0000 + chunks[0].phys_base)
+        Ok(MAPPING_BASE + chunks[0].phys_base)
     }
     fn unmap_region(&self, _base: u64, _len: usize) -> Result<(), Errno> {
         Ok(())
     }
     fn free_region(&self, _chunks: &[SharedChunk], _memory: tairix_kernel_mem::SharedMemory) {}
-    fn kernel_window(&self, chunks: &[SharedChunk], _len: usize) -> Option<core::ptr::NonNull<u8>> {
-        let [chunk] = chunks else {
-            return None;
-        };
-        if chunk.phys_base == BLOCK_WINDOW_PHYS {
-            return core::ptr::NonNull::new(self.window);
-        }
-        self.served
+    fn kernel_window(&self, chunk: &SharedChunk) -> Option<core::ptr::NonNull<u8>> {
+        // Only a chunk handed out, whole, is one the kernel reaches.
+        self.chunks
             .lock()
             .unwrap()
             .iter()
-            .find(|(phys, _)| *phys == chunk.phys_base)
-            .and_then(|&(_, window)| core::ptr::NonNull::new(window.ptr()))
+            .find(|(held, _)| held == chunk)
+            .and_then(|&(_, at)| core::ptr::NonNull::new(at.ptr()))
     }
 }
 
@@ -1127,12 +1176,14 @@ impl Driver {
         );
         tairix_kernel_core::callreg::register(StdArc::clone(&endpoint), &SINK)
             .expect("register the served endpoint");
-        let (_va, region) =
+        let (va, region) =
             sharedreg::create(self.facility, ProcessId(self.owner), SERVED_WINDOW_PAGES)
                 .expect("a data window");
         let window = sharedreg::kernel_hold(self.facility, region).expect("held");
-        let bytes = window.as_ptr();
-        (ServeChannel { endpoint, window }, bytes)
+        (
+            ServeChannel { endpoint, window },
+            self.facility.mapped(va).ptr(),
+        )
     }
 }
 
@@ -1648,7 +1699,7 @@ fn boot() -> Booted {
     let window = window.as_mut_ptr();
     let facility: &'static TestFacility = tairix_kernel_core::forever(Box::new(TestFacility {
         window,
-        served: Mutex::new(Vec::new()),
+        chunks: Mutex::new(Vec::new()),
         next_served: AtomicU64::new(0),
         serve_grants: AtomicUsize::new(usize::MAX),
         serve_requests: AtomicUsize::new(0),
@@ -5223,10 +5274,10 @@ impl NetServer {
         );
         tairix_kernel_core::callreg::register(StdArc::clone(&endpoint), &SINK)
             .expect("register the served endpoint");
-        let (_va, region) = sharedreg::create(facility, ProcessId(owner), SERVED_WINDOW_PAGES)
+        let (va, region) = sharedreg::create(facility, ProcessId(owner), SERVED_WINDOW_PAGES)
             .expect("a data window");
         let window = sharedreg::kernel_hold(facility, region).expect("held");
-        let bytes = Window(window.as_ptr());
+        let bytes = facility.mapped(va);
         let id = tairix_kernel_core::fs::served::mint_offer().expect("an offer id");
         let app = smbfs();
         let offer = tairix_abi::netattach::NetworkOffer {

@@ -62,7 +62,7 @@ the reply as a `DeviceWake::CallReply` naming the link's endpoint.
 An `I2cClient` holds a channel on an [I²C controller](./i2cbus.md), opened
 over the I²C link its node holds: the bus's facts, and the buffer the
 controller made for the channel, mapped through `MappedGrant` and refused if
-shorter than the protocol's. A transaction names its messages by offset and
+shorter than the protocol's, or unmapped if it spans more pages. A transaction names its messages by offset and
 length into that buffer: write bytes are staged in it before, read bytes
 found in it after. A bus link reaches every address of a bus wired to its
 consumer alone, as a display port's DDC bus is.

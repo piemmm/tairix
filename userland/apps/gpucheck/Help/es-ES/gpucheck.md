@@ -21,8 +21,9 @@ El trabajo escribe un patrón conocido en memoria que la orden puede
 leer, rellena la memoria contigua, copia ambas cosas a través de memoria
 que la GPU reserva para sí misma y de vuelta, y luego pide un relleno
 más allá del final de un búfer, que todo dispositivo debe rechazar.
-Después ejecuta cada uno de los programas gráficos propios del sistema
-sobre una imagen conocida. Si la GPU puede albergar todos los tipos de
+Si la GPU ejecuta programas, el trabajo ejecuta después cada uno de los
+programas gráficos propios del sistema sobre una imagen conocida. Si la
+GPU puede albergar todos los tipos de
 imagen que usa el paso siguiente, el trabajo copia imágenes a la
 memoria, desde ella y de una imagen a otra, las borra y ejecuta un
 programa que lee, escribe y muestrea imágenes. Si la GPU puede dibujar,
@@ -32,9 +33,9 @@ de espaldas, mezclando colores y dejando algunos intactos, y reúne
 cuatro muestras de cada píxel en una. También dibuja a partir de una
 lista en memoria que nombra la primera copia de una forma que se va a
 dibujar, a lo que una GPU que no pueda hacerlo debe responder
-abandonando el dibujo. A continuación, pide a la GPU que ejecute un
-programa sobre más grupos de trabajo de los que admite, a lo que todo
-dispositivo debe responder abandonando ese trabajo. Por último, ejecuta
+abandonando el dibujo. A continuación, se pide a una GPU que ejecuta
+programas que ejecute uno sobre más grupos de trabajo de los que admite,
+a lo que debe responder abandonando ese trabajo. Por último, ejecuta
 pequeños programas que entre todos usan cada una de las instrucciones
 que puede emplear un programa de GPU, y cada respuesta debe ajustarse a
 la del dispositivo de software con la precisión que garantiza la
@@ -42,7 +43,9 @@ definición de su instrucción; una GPU que no pueda ejecutar alguno de
 ellos no queda sujeta a él. Una GPU coincide cuando deja los mismos
 bytes que el dispositivo de software, rechaza ese relleno por el mismo
 motivo, abandona el mismo trabajo y da la misma respuesta a cada uno de
-esos programas.
+esos programas. Una GPU solo queda sujeta a los pasos que dice poder
+ejecutar, por lo que de una que no ejecuta programas se comprueban
+únicamente la copia y el relleno.
 
 La orden imprime una línea por cada GPU, que nombra su nodo de hardware:
 o bien que la GPU coincide, o bien la primera diferencia encontrada: el

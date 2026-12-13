@@ -23,6 +23,8 @@ tairix-dma-barrier = { path = "../../../lib/dma-barrier", version = "=0.0.0" }
 tairix-inline = { path = "../../../lib/inline", version = "=0.0.0" }
 tairix-kernel-iommu-api = { path = "../api", version = "=0.0.0" }
 tairix-sync = { path = "../../../lib/sync", version = "=0.0.0" }
+# The master's identity, which its driver's bind table names too.
+tairix-partids = { path = "../../../lib/partids", version = "=0.0.0" }
 
 [dev-dependencies]
 tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }

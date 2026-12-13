@@ -1030,15 +1030,12 @@ mod program {
         }
 
         fn wait_next(&mut self, timeout_ns: u64, status: &mut i32) -> Woke {
-            let mut token = 0u64;
-            let woke = tairix_rt::waitset_wait(self.set, timeout_ns, &mut token);
-            if woke < 0 {
-                return match Errno::from_syscall(woke) {
-                    Errno::TimedOut => Woke::Deadline,
-                    refused if short_of_memory(refused) => Woke::Short,
-                    _ => Woke::Failed,
-                };
-            }
+            let token = match tairix_rt::waitset_wait(self.set, timeout_ns) {
+                Ok(Some(token)) => token,
+                Ok(None) => return Woke::Deadline,
+                Err(refused) if short_of_memory(refused) => return Woke::Short,
+                Err(_) => return Woke::Failed,
+            };
             match token {
                 TOKEN_CONTROL => Woke::Control,
                 TOKEN_ENROL => Woke::Enrol,

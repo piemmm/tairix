@@ -16,6 +16,7 @@ use tairix_drvrt::{RtDriverHost, RtGrantSyscalls};
 
 use tairix_rt::shm::ServeWindow;
 
+use crate::serving::{Ended, Kernel, ENDPOINT_TOKEN, PRESSURE_TOKEN};
 use crate::{
     Clock, GrantedVolume, Opened, ServedArchive, ServedFilesystem, ServedFormat, ServedHost,
     Server, VolumeAccess, Window, WritebackBudget, REQUIRED_CAPABILITIES,
@@ -70,8 +71,35 @@ impl Clock for RtClock {
     }
 }
 
-const ENDPOINT_TOKEN: u64 = 0;
-const PRESSURE_TOKEN: u64 = 1;
+/// The kernel's wait set and serving endpoint.
+struct RtKernel {
+    set: u64,
+    endpoint: u64,
+}
+
+impl Kernel for RtKernel {
+    fn now(&self) -> u64 {
+        tairix_rt::clock_get()
+    }
+
+    fn wait(&mut self, timeout: u64) -> Result<Option<u64>, Errno> {
+        tairix_rt::waitset_wait(self.set, timeout)
+    }
+
+    fn receive(&mut self, request: &mut [u8]) -> Result<Option<(u64, usize)>, Errno> {
+        let call = tairix_rt::call_recv_ready(self.endpoint, request)?;
+        Ok(call.map(|call| (call.ticket, call.len)))
+    }
+
+    fn reply(&mut self, ticket: u64, reply: &[u8]) {
+        // A caller the kernel withdrew is answered by nobody.
+        let _ = tairix_rt::call_reply(self.endpoint, ticket, reply);
+    }
+
+    fn pressure_moved(&mut self) -> bool {
+        tairix_procinfo::pressure::refresh()
+    }
+}
 
 /// Serve the volume this driver's grant names in format `F`, answering the
 /// status the driver ends with.
@@ -220,48 +248,23 @@ fn serve<F: ServedFilesystem>(
             &[step("the call buffers could not be allocated")],
         );
     };
-    let timed_out = Errno::TimedOut.to_syscall();
-    loop {
-        let now = tairix_rt::clock_get();
-        if reports.take_due(now) {
-            // A publish that fails leaves its transaction for the next
-            // operation, exactly as an in-kernel volume's does.
-            let _ = server.publish();
-            continue;
-        }
-        let timeout_ns = reports.due().map_or(u64::MAX, |at| at.saturating_sub(now));
-        let mut token = 0u64;
-        let status = tairix_rt::waitset_wait(set, timeout_ns, &mut token);
-        if status == timed_out {
-            continue;
-        }
-        if status < 0 {
-            return end(
-                DriverExit::ServeFailed,
-                &[step("the serve wait set faulted")],
-            );
-        }
-        match token {
-            ENDPOINT_TOKEN => loop {
-                match tairix_rt::call_recv_ready(endpoint, &mut request) {
-                    Ok(Some(call)) => {
-                        let len = server.answer(&request[..call.len], window, &mut reply);
-                        // A caller the kernel withdrew is answered by nobody.
-                        let _ = tairix_rt::call_reply(endpoint, call.ticket, &reply[..len]);
-                    }
-                    Ok(None) => break,
-                    // The kernel withdrew the volume, and its endpoint with it.
-                    Err(Errno::NotFound) => return end(DriverExit::Removed, &[]),
-                    Err(_) => {
-                        return end(
-                            DriverExit::ServeFailed,
-                            &[step("a call could not be received")],
-                        )
-                    }
-                }
-            },
-            PRESSURE_TOKEN if tairix_procinfo::pressure::refresh() => server.relieve(),
-            _ => {}
-        }
+    let mut kernel = RtKernel { set, endpoint };
+    match crate::serving::serve(
+        &mut server,
+        reports,
+        &mut kernel,
+        window,
+        &mut request,
+        &mut reply,
+    ) {
+        Ended::Removed => end(DriverExit::Removed, &[]),
+        Ended::WaitFaulted => end(
+            DriverExit::ServeFailed,
+            &[step("the serve wait set faulted")],
+        ),
+        Ended::ReceiveFailed => end(
+            DriverExit::ServeFailed,
+            &[step("a call could not be received")],
+        ),
     }
 }

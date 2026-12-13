@@ -844,12 +844,13 @@ impl SyscallHandlers for CountingHandlers {
         _handle: u64,
         _grantor: u64,
         _grantor_len: usize,
+        _most: usize,
         _len_out: u64,
     ) -> SyscallResult {
         self.bump();
         Ok(0)
     }
-    fn shm_unmap(&self, _c: &CallerContext<'_>, _base: u64, _len: usize) -> SyscallResult {
+    fn shm_unmap(&self, _c: &CallerContext<'_>, _base: u64) -> SyscallResult {
         self.bump();
         Ok(0)
     }
@@ -1266,7 +1267,13 @@ impl SyscallHandlers for CountingHandlers {
         self.bump();
         Ok(0)
     }
-    fn dma_context_create(&self, _c: &CallerContext<'_>, _dma: u64, _reach: u64) -> SyscallResult {
+    fn dma_context_create(
+        &self,
+        _c: &CallerContext<'_>,
+        _dma: u64,
+        _reach: u64,
+        _charged_out: u64,
+    ) -> SyscallResult {
         self.bump();
         Ok(0)
     }

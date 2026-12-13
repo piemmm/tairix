@@ -3,10 +3,10 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use tairix_abi::time::MonotonicClock;
-use tairix_abi::Duration64;
+use tairix_abi::{DriverError, Duration64};
 use tairix_rt::sync::Mutex;
 
 use super::{
@@ -20,14 +20,15 @@ use crate::{
     Device, Direction, Error, Extent3d, Features, Format, FormatFeatures, Image, ImageCopy,
     ImageDesc, ImageDimension, ImageRange, ImageSubresource, ImageUsage, ImageViewDesc,
     LayoutBinding, Loss, MemoryRequirements, Origin3d, PushConstants, QueueCapabilities, Resource,
-    SamplerDesc, Submission, ViewDimension,
+    SamplerDesc, Submission, Upkeep, ViewDimension,
 };
 
-/// A context as the probe holds it: its number, and the count of the
-/// probe's contexts alive, lowered as it goes.
+/// A context as the probe holds it: its number, the count of the probe's
+/// contexts alive, lowered as it goes, and what pays for what it keeps.
 struct Tag {
     number: u32,
     alive: Arc<AtomicU32>,
+    upkeep: Upkeep,
 }
 
 impl Drop for Tag {
@@ -36,10 +37,12 @@ impl Drop for Tag {
     }
 }
 
-/// Memory as the probe holds it, and the context it was made in.
+/// Memory as the probe holds it, the context it was made in, and what pays
+/// for it.
 struct Bytes {
-    bytes: Mutex<Vec<u8>>,
+    contents: Mutex<Vec<u8>>,
     context: u32,
+    upkeep: Upkeep,
 }
 
 impl core::fmt::Debug for Bytes {
@@ -164,6 +167,12 @@ type SetSeen = (u32, Vec<u32>, Vec<(u64, u64)>);
 pub(crate) struct Log {
     made: AtomicU32,
     alive: Arc<AtomicU32>,
+    /// What each context the device makes keeps of it.
+    holds: AtomicU64,
+    /// What each allocation takes whole multiples of, where not zero.
+    granule: AtomicU64,
+    /// The limit each context was made for, in turn.
+    limits: Mutex<Vec<u64>>,
     started: Mutex<Vec<Job<Probe>>>,
     lost: Mutex<Vec<u32>>,
     dispatched: Mutex<Vec<Dispatched>>,
@@ -185,31 +194,47 @@ impl Hardware for Probe {
     type Compute = ProbePipeline;
     type Render = ProbeRender;
 
-    fn create_context(&self) -> Result<Tag, Error> {
+    fn create_context(&self, limit: u64) -> Result<(Tag, u64), Error> {
         self.0.alive.fetch_add(1, Ordering::SeqCst);
-        Ok(Tag {
+        self.0.limits.lock().push(limit);
+        let tag = Tag {
             number: self.0.made.fetch_add(1, Ordering::SeqCst),
             alive: Arc::clone(&self.0.alive),
-        })
+            upkeep: Upkeep::default(),
+        };
+        Ok((tag, self.0.holds.load(Ordering::SeqCst)))
     }
 
-    fn allocate(&self, context: &Arc<Tag>, _: u32, size: u64) -> Result<Bytes, Error> {
+    fn keep(context: &mut Tag, upkeep: Upkeep) {
+        context.upkeep = upkeep;
+    }
+
+    fn allocate(&self, context: &Arc<Tag>, _: u32, size: u64) -> Result<(Bytes, u64), Error> {
         let len = usize::try_from(size).map_err(|_| Error::OutOfMemory)?;
-        Ok(Bytes {
-            bytes: Mutex::new(alloc::vec![0; len]),
-            context: context.number,
-        })
+        let granule = self.0.granule.load(Ordering::SeqCst).max(1);
+        Ok((
+            Bytes {
+                contents: Mutex::new(alloc::vec![0; len]),
+                context: context.number,
+                upkeep: Upkeep::default(),
+            },
+            size.next_multiple_of(granule) - size,
+        ))
+    }
+
+    fn pay(memory: &mut Bytes, upkeep: Upkeep) {
+        memory.upkeep = upkeep;
     }
 
     fn write(&self, memory: &Bytes, offset: u64, data: &[u8]) -> Result<(), Error> {
         let at = usize::try_from(offset).map_err(|_| Error::OutOfRange)?;
-        memory.bytes.lock()[at..at + data.len()].copy_from_slice(data);
+        memory.contents.lock()[at..at + data.len()].copy_from_slice(data);
         Ok(())
     }
 
     fn read(&self, memory: &Bytes, offset: u64, out: &mut [u8]) -> Result<(), Error> {
         let at = usize::try_from(offset).map_err(|_| Error::OutOfRange)?;
-        out.copy_from_slice(&memory.bytes.lock()[at..at + out.len()]);
+        out.copy_from_slice(&memory.contents.lock()[at..at + out.len()]);
         Ok(())
     }
 
@@ -337,6 +362,11 @@ impl Log {
     fn take(&self) -> Vec<Job<Probe>> {
         core::mem::take(&mut *self.started.lock())
     }
+
+    /// How many jobs started and are not yet taken.
+    pub(crate) fn started(&self) -> usize {
+        self.started.lock().len()
+    }
 }
 
 /// `at` as an index into the probe's bytes.
@@ -350,8 +380,8 @@ fn execute(job: &Job<Probe>, log: &Log) {
     for command in job.commands().iter() {
         match command {
             JobCommand::Copy { src, dst, spans } => {
-                let read = src.bytes.lock().clone();
-                let mut written = dst.bytes.lock();
+                let read = src.contents.lock().clone();
+                let mut written = dst.contents.lock();
                 for span in spans {
                     let (from, to, len) = (index(span.src), index(span.dst), index(span.len));
                     written[to..to + len].copy_from_slice(&read[from..from + len]);
@@ -363,7 +393,7 @@ fn execute(job: &Job<Probe>, log: &Log) {
                 size,
                 word,
             } => {
-                let mut written = dst.bytes.lock();
+                let mut written = dst.contents.lock();
                 for chunk in written[index(offset)..index(offset + size)]
                     .as_chunks_mut::<4>()
                     .0
@@ -372,7 +402,8 @@ fn execute(job: &Job<Probe>, log: &Log) {
                 }
             }
             JobCommand::Update { dst, offset, data } => {
-                dst.bytes.lock()[index(offset)..index(offset) + data.len()].copy_from_slice(data);
+                dst.contents.lock()[index(offset)..index(offset) + data.len()]
+                    .copy_from_slice(data);
             }
             // The probe lays out no texels; what an image command names is
             // read where a test needs it.
@@ -469,15 +500,130 @@ fn passed(
 /// A device over the probe, its deadlines read from `clock`, and the log of
 /// what reaches it.
 pub(crate) fn device(clock: &Arc<Clock>) -> (Device, Arc<Log>) {
+    device_of_depth(clock, 1)
+}
+
+/// [`device`], its engine running up to `depth` jobs at once.
+pub(crate) fn device_of_depth(clock: &Arc<Clock>, depth: usize) -> (Device, Arc<Log>) {
     let log = Arc::new(Log::default());
     let device = Device::hardware(
         Probe(Arc::clone(&log)),
         crate::software::info(RAM).expect("a description"),
-        &[1],
+        &[depth],
         Arc::clone(clock) as Arc<dyn MonotonicClock + Send + Sync>,
     )
     .expect("a device");
     (device, log)
+}
+
+/// A driver is told in its own terms why its device cannot be served: a
+/// description or depths no context could be served by is unsupported.
+#[test]
+fn a_device_no_context_could_be_served_by_is_unsupported() {
+    let clock = Arc::new(Clock::default()) as Arc<dyn MonotonicClock + Send + Sync>;
+    let log = Arc::new(Log::default());
+    let info = crate::software::info(RAM).expect("a description");
+    for depths in [&[][..], &[0], &[1, 1]] {
+        assert_eq!(
+            Device::hardware(
+                Probe(Arc::clone(&log)),
+                info.clone(),
+                depths,
+                Arc::clone(&clock)
+            )
+            .err(),
+            Some(DriverError::Unsupported),
+            "{depths:?}"
+        );
+    }
+    let mut unsized_heap = info;
+    if let Some(heap) = unsized_heap.heaps.first_mut() {
+        heap.size = 0;
+    }
+    assert_eq!(
+        Device::hardware(Probe(log), unsized_heap, &[1], clock).err(),
+        Some(DriverError::Unsupported)
+    );
+}
+
+/// A context is made for the limit it may allocate, every heap's where it
+/// names none, and what the device keeps for it is charged to that limit as
+/// its own state is: a context whose limit cannot pay for it is refused.
+#[test]
+fn what_a_device_keeps_for_a_context_is_charged_to_its_limit() {
+    let clock = Arc::new(Clock::default());
+    let (device, log) = device(&clock);
+    let heaps = device
+        .info()
+        .heaps
+        .iter()
+        .fold(0u64, |total, heap| total + heap.size);
+    let bare = context(&device);
+    let own = bare.memory_used().objects;
+    log.holds.store(1 << 20, Ordering::SeqCst);
+    let keeping = device
+        .create_context(&ContextDesc {
+            memory_limit: Some(8 << 20),
+        })
+        .expect("a context");
+    assert_eq!(keeping.memory_used().objects, own + (1 << 20));
+    assert_eq!(
+        device
+            .create_context(&ContextDesc {
+                memory_limit: Some(own + (1 << 19)),
+            })
+            .err(),
+        Some(Error::OverLimit)
+    );
+    assert_eq!(
+        *log.limits.lock(),
+        [heaps, 8 << 20, own + (1 << 19)],
+        "each made for its limit"
+    );
+}
+
+/// What a device takes past an allocation's size is charged to the
+/// context's limit as its size is, and given back with it: a context whose
+/// limit cannot pay for the whole granule a byte takes is refused it.
+#[test]
+fn what_a_device_takes_past_an_allocation_is_charged_to_its_limit() {
+    const GRANULE: u64 = 4096;
+    let clock = Arc::new(Clock::default());
+    let (device, log) = device(&clock);
+    log.granule.store(GRANULE, Ordering::SeqCst);
+    let byte = AllocationDesc {
+        size: 1,
+        memory_type: 0,
+    };
+    let first = context(&device);
+    let own = first.memory_used();
+    let memory = first.allocate(&byte).expect("a byte");
+    let used = first.memory_used();
+    assert_eq!(used.allocations, GRANULE, "the whole granule");
+    drop(memory);
+    let after = first.memory_used();
+    assert_eq!(after.allocations, 0, "given back with it");
+    let again = first.allocate(&byte).expect("a byte");
+    assert_eq!(
+        first.memory_used().objects - after.objects,
+        crate::model::shared_bytes::<Bytes>(),
+        "and the host memory holding it"
+    );
+    drop(again);
+
+    let kept = used.objects - own.objects;
+    let limited = |limit| {
+        device
+            .create_context(&ContextDesc {
+                memory_limit: Some(limit),
+            })
+            .expect("a context")
+    };
+    let short = limited(own.total() + kept + GRANULE - 1);
+    assert_eq!(short.allocate(&byte).err(), Some(Error::OverLimit));
+    assert_eq!(short.memory_used().allocations, 0, "nothing kept");
+    let enough = limited(own.total() + kept + GRANULE);
+    assert!(enough.allocate(&byte).is_ok(), "the granule paid for");
 }
 
 /// The probe's device behind `device`, to look into what it holds.
@@ -675,6 +821,54 @@ fn a_job_answered_with_a_loss_or_dropped_unanswered_loses_its_context() {
     }
 }
 
+/// A job answered before its device stopped it frees its engine for the next
+/// at once, while what it reaches, and its context, last until it goes; its
+/// later answers change nothing.
+#[test]
+fn a_job_answered_early_holds_what_it_reaches_until_it_goes() {
+    let clock = Arc::new(Clock::default());
+    let (device, log) = device(&clock);
+    let doomed = context(&device);
+    let target = buffer(&doomed, 16);
+    let mut commands = doomed.command_buffer();
+    commands.fill_buffer(&target, 0, 16, 1).expect("recorded");
+    let fence = submit(&doomed, &commands);
+    let mut job = log.take().pop().expect("the job");
+
+    let next = context(&device);
+    let next_target = buffer(&next, 16);
+    let mut next_commands = next.command_buffer();
+    next_commands
+        .fill_buffer(&next_target, 0, 16, 2)
+        .expect("recorded");
+    let next_fence = submit(&next, &next_commands);
+    assert!(log.take().is_empty(), "behind the first");
+
+    job.answer(Err(Loss::Fault));
+    assert_eq!(fence.wait(Duration64::ZERO), Err(Error::Lost(Loss::Fault)));
+    job.answer(Ok(()));
+    assert_eq!(
+        fence.wait(Duration64::ZERO),
+        Err(Error::Lost(Loss::Fault)),
+        "answered once"
+    );
+    let started = log.take();
+    assert_eq!(started.len(), 1, "the engine free for the next");
+    drop((commands, target, doomed));
+    assert_eq!(
+        log.alive.load(Ordering::SeqCst),
+        2,
+        "the answered job holds its context"
+    );
+
+    job.finish(Ok(()));
+    assert_eq!(log.alive.load(Ordering::SeqCst), 1, "gone with the job");
+    for job in started {
+        job.finish(Ok(()));
+    }
+    assert_eq!(next_fence.wait(Duration64::ZERO), Ok(()));
+}
+
 #[test]
 fn the_watchdog_answers_an_overrun_job_as_overran_and_tells_the_backend() {
     let clock = Arc::new(Clock::default());
@@ -741,6 +935,31 @@ fn a_context_on_the_device_goes_with_the_last_of_its_memory_and_work() {
     );
     job.finish(Ok(()));
     assert_eq!(log.alive.load(Ordering::SeqCst), 0);
+}
+
+/// What the device keeps for a context stays charged to the heap until the
+/// device lets it go: past the model's context, while a running job holds it.
+#[test]
+fn what_a_device_keeps_for_a_context_is_charged_until_it_is_let_go() {
+    let clock = Arc::new(Clock::default());
+    let (device, log) = device(&clock);
+    let heap = || shared(&device).model.lock().work_heap_taken();
+    let before = heap();
+    log.holds.store(1 << 20, Ordering::SeqCst);
+    let context = context(&device);
+    let target = buffer(&context, 16);
+    let mut commands = context.command_buffer();
+    commands.fill_buffer(&target, 0, 16, 1).expect("recorded");
+    let _fence = submit(&context, &commands);
+    let job = log.take().pop().expect("the job");
+    drop((commands, target, context));
+    let running = heap();
+    assert!(
+        running - before >= 1 << 20,
+        "its running job holds what the device keeps for it"
+    );
+    job.finish(Ok(()));
+    assert!(running - heap() >= 1 << 20, "given back once it goes");
 }
 
 /// A four-texel square of `format`, made for `usage`.

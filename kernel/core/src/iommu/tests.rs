@@ -128,14 +128,19 @@ impl HwTreeSource for Tree {
 }
 
 /// A reference unit, its frames and a tree, in statics of this expansion's
-/// own: the facility holds all three for the kernel's life.
+/// own: the facility holds all three for the kernel's life. `frames` hands
+/// the frames back too.
 macro_rules! rig {
     ($behaviour:expr) => {{
+        let (unit, tree, _) = rig!(frames $behaviour);
+        (unit, tree)
+    }};
+    (frames $behaviour:expr) => {{
         static FRAMES: tairix_kernel_iommu_api::hostmem::HostFrames =
             tairix_kernel_iommu_api::hostmem::HostFrames::new(0x1_0000_0000);
         static UNIT: ModelUnit<'static> = ModelUnit::new(&FRAMES, $behaviour);
         static TREE: Tree = Tree::new();
-        (&UNIT, &TREE)
+        (&UNIT, &TREE, &FRAMES)
     }};
 }
 
@@ -1080,6 +1085,15 @@ fn snooping_unit(compatible: &[u8]) -> HwNode {
     unit
 }
 
+/// A snooping unit's node stating the width of the physical addresses its
+/// platform lets it name.
+fn stated_unit(compatible: &[u8], bits: u64) -> HwNode {
+    let mut unit = snooping_unit(compatible);
+    unit.push_resource(HwResource::property(HwProperty::PhysicalAddressBits, bits))
+        .unwrap();
+    unit
+}
+
 /// Every family keeps a unit's tables, queues and records through the CPU's
 /// caches, so a unit that does not snoop them, or whose node does not say it
 /// does, is never taken over: the devices behind it master nothing.
@@ -1144,7 +1158,7 @@ fn a_unit_no_family_drives_or_whose_registers_are_unreachable_is_refused() {
         .unwrap();
     assert_eq!(take_over(&other, &env).err(), Some(Refusal::Unmatched));
 
-    let mut vtd = snooping_unit(tairix_kernel_iommu_vtd::COMPATIBLE);
+    let mut vtd = stated_unit(tairix_kernel_iommu_vtd::COMPATIBLE, 48);
     assert_eq!(take_over(&vtd, &env).err(), Some(Refusal::NoRegisters));
     vtd.push_resource(HwResource::mmio(0xFED9_0000, PAGE))
         .unwrap();
@@ -1153,6 +1167,34 @@ fn a_unit_no_family_drives_or_whose_registers_are_unreachable_is_refused() {
         Some(Refusal::NoRegisters),
         "a port that cannot map the registers"
     );
+}
+
+/// VT-d and AMD-Vi take the width of the physical addresses a unit names from
+/// its platform, so a node stating none is refused before its registers are
+/// reached.
+#[test]
+fn a_unit_whose_platform_states_no_width_is_refused() {
+    let env = UnitEnv {
+        mmio: &|_, _| panic!("no register is reached"),
+        frames: &NO_FRAMES,
+        coherence: None,
+        clock: &NoClock,
+        function: None,
+        reset: None,
+        node: &|_| None,
+    };
+    for compatible in [
+        tairix_kernel_iommu_vtd::COMPATIBLE,
+        tairix_kernel_iommu_amdvi::COMPATIBLE,
+    ] {
+        let mut unit = snooping_unit(compatible);
+        unit.push_resource(HwResource::mmio(0xFED9_0000, PAGE))
+            .unwrap();
+        assert_eq!(
+            take_over(&unit, &env).err(),
+            Some(Refusal::Unit(IommuError::OutOfRange))
+        );
+    }
 }
 
 /// The register window is built over the port's mapping and the family reads
@@ -1176,7 +1218,7 @@ fn a_mapped_unit_its_family_cannot_drive_is_refused() {
         reset: None,
         node: &|_| None,
     };
-    let mut vtd = snooping_unit(tairix_kernel_iommu_vtd::COMPATIBLE);
+    let mut vtd = stated_unit(tairix_kernel_iommu_vtd::COMPATIBLE, 48);
     vtd.push_resource(HwResource::mmio(0xFED9_0000, PAGE))
         .unwrap();
     assert_eq!(
@@ -1245,7 +1287,7 @@ fn an_amd_vi_unit_is_taken_over_by_its_own_family() {
     // Leaked: a unit taken over keeps reaching its registers.
     let registers = crate::forever(Box::new(Registers([0; 0x800])));
     let window = NonNull::from(&mut registers.0).cast::<u8>();
-    let mut amdvi = snooping_unit(tairix_kernel_iommu_amdvi::COMPATIBLE);
+    let mut amdvi = stated_unit(tairix_kernel_iommu_amdvi::COMPATIBLE, 40);
     amdvi
         .push_resource(HwResource::mmio(0xFED8_0000, LEN))
         .unwrap();
@@ -1277,6 +1319,7 @@ fn an_amd_vi_unit_is_taken_over_by_its_own_family() {
                 assert_eq!(refusal, None);
                 assert_eq!(unit.node, UNIT_NODE);
                 assert_eq!(unit.unit.profile().reach.input_bits, 48);
+                assert_eq!(unit.unit.profile().reach.output_bits, 40);
             }
             Err(refused) => assert_eq!(Some(refused), refusal.map(Refusal::Unit)),
         }
@@ -3393,7 +3436,10 @@ fn gpu_master() -> HwNode {
     let mut gpu = HwNode::new(GPU_NODE, HW_NODE_ROOT_ID, HwDeviceClass::Display);
     gpu.push_match_key(HwMatchKey::compatible(tairix_kernel_iommu_v3d::COMPATIBLE).unwrap())
         .unwrap();
-    for (base, name) in [(HUB, b"hub".as_slice()), (HUB + 0x4000, b"core0")] {
+    for (base, name) in [
+        (HUB, tairix_kernel_iommu_v3d::WINDOW),
+        (HUB + 0x4000, b"core0"),
+    ] {
         gpu.push_resource(HwResource::mmio_named(base, 0x4000, name).unwrap())
             .unwrap();
     }
@@ -3532,7 +3578,9 @@ fn a_unit_inside_its_master_is_refused_unless_its_reset_is_held() {
         .push_match_key(HwMatchKey::compatible(tairix_kernel_iommu_v3d::COMPATIBLE).unwrap())
         .unwrap();
     elsewhere
-        .push_resource(HwResource::mmio_named(HUB, 0x4000, b"hub").unwrap())
+        .push_resource(
+            HwResource::mmio_named(HUB, 0x4000, tairix_kernel_iommu_v3d::WINDOW).unwrap(),
+        )
         .unwrap();
     elsewhere
         .push_resource(HwResource::reset(PM_NODE + 7, 0))
@@ -3667,6 +3715,98 @@ fn a_context_current_or_still_mapping_a_carve_is_not_ended() {
         Err(Errno::PermissionDenied),
         "the first ends with its owner"
     );
+}
+
+/// A context its unit could not let go of stays, whole, and a later end lets
+/// it go.
+#[test]
+fn a_context_its_unit_could_not_let_go_of_is_ended_again() {
+    let (model, translation, _) = carved(rig!(Behaviour::Inside));
+    let context = translation
+        .create_context(DEVICE, GENERATION, 16 << 20)
+        .unwrap();
+    let domains = model.domains();
+    model.behave(Behaviour::InsideUnconfirmedDestroy);
+    assert_eq!(
+        translation.destroy_context(DEVICE, GENERATION, context),
+        Err(Errno::DeviceFault)
+    );
+    assert_eq!(model.domains(), domains, "the unit keeps it");
+    model.behave(Behaviour::Inside);
+    assert_eq!(
+        translation.destroy_context(DEVICE, GENERATION, context),
+        Ok(())
+    );
+    assert_eq!(model.domains(), domains - 1);
+    assert_eq!(
+        translation.destroy_context(DEVICE, GENERATION, context),
+        Err(Errno::NotFound)
+    );
+}
+
+/// A context with no place to be had among its owner's is refused before
+/// its domain is made, so none its unit cannot let go of outlives the
+/// refusal uncharged.
+#[test]
+fn a_context_with_no_place_is_refused_before_its_domain_is_made() {
+    let (model, translation, _) = carved(rig!(Behaviour::Inside));
+    match &mut *owner_of(&translation).state.lock() {
+        OwnerState::Live(contexts) => contexts.next = u32::MAX,
+        _ => panic!("a live owner"),
+    }
+    let domains = model.domains();
+    model.behave(Behaviour::InsideUnconfirmedDestroy);
+    assert_eq!(
+        translation.create_context(DEVICE, GENERATION, 16 << 20),
+        Err(Errno::OutOfMemory)
+    );
+    assert_eq!(model.domains(), domains, "none made");
+}
+
+/// A place held for a context the unit could not make is given back, so
+/// refusals never grow the room its owner holds.
+#[test]
+fn a_place_held_for_a_context_not_made_is_given_back() {
+    let (model, tree, frames) = rig!(frames Behaviour::Inside);
+    let (_, translation, _) = carved((model, tree));
+    frames.limit(0);
+    assert_eq!(
+        translation.create_context(DEVICE, GENERATION, 16 << 20),
+        Err(Errno::OutOfMemory)
+    );
+    match &*owner_of(&translation).state.lock() {
+        OwnerState::Live(contexts) => assert_eq!(contexts.reserved, 0),
+        _ => panic!("a live owner"),
+    }
+}
+
+/// Contexts made at once take the places held for them in their ids' order,
+/// whichever is made first, and each is found by its id.
+#[test]
+fn contexts_made_at_once_keep_their_ids_in_order() {
+    let (model, translation, _) = carved(rig!(Behaviour::Inside));
+    let made = || Domain::new(model, &[], &[], 16 << 20).expect("a domain");
+    let (earlier, later) = (made(), made());
+    let owner = owner_of(&translation);
+    let (first, second) = {
+        let mut state = owner.state.lock();
+        let OwnerState::Live(contexts) = &mut *state else {
+            panic!("a live owner");
+        };
+        let first = contexts.reserve().expect("a place");
+        let second = contexts.reserve().expect("another");
+        contexts.add(second, later);
+        contexts.add(first, earlier);
+        let ids: Vec<u32> = contexts.domains.iter().map(|&(id, _)| id).collect();
+        assert_eq!(ids, [0, first, second]);
+        assert_eq!(contexts.reserved, 0);
+        (first, second)
+    };
+    for context in [first, second, 0] {
+        translation
+            .make_current(DEVICE, GENERATION, context)
+            .expect("found by its id");
+    }
 }
 
 #[test]
@@ -3971,6 +4111,116 @@ fn faults_drained_at_requests_are_recorded_at_each_switch_and_reset() {
     assert_eq!(faults(), 2, "and at the reset");
 }
 
+/// A context made current answers its owner's select only while the unit
+/// still translates the stream through it: one the kernel silenced since, or
+/// whose traffic stopped, is refused until a reset, as every other select is.
+#[test]
+fn a_current_context_whose_stream_was_silenced_is_refused_until_a_reset() {
+    let (model, tree) = rig!(Behaviour::Inside);
+    let sink = audit_sink();
+    let translation = requested(model, tree, sink);
+    translation
+        .map(DEVICE, GENERATION, 0, &[block(0x8000_0000)], 0)
+        .unwrap();
+    let context = translation
+        .create_context(DEVICE, GENERATION, 16 << 20)
+        .unwrap();
+    translation
+        .make_current(DEVICE, GENERATION, context)
+        .unwrap();
+    model.silence(STREAM).unwrap();
+    assert_eq!(
+        translation.make_current(DEVICE, GENERATION, context),
+        Err(Errno::DeviceFault),
+        "the stream is translated through no context"
+    );
+    assert_eq!(
+        translation.make_current(DEVICE, GENERATION, 0),
+        Err(Errno::DeviceFault),
+        "nor may another take it"
+    );
+    translation.reset_master(DEVICE, GENERATION).unwrap();
+    assert_eq!(
+        translation.make_current(DEVICE, GENERATION, context),
+        Ok(())
+    );
+    assert!(!model.silenced(STREAM));
+}
+
+/// A storm the switch's own drain finds silences the stream it just made
+/// current, so the switch is refused, and every switch after it until a
+/// reset, rather than answered on a stream no context translates.
+#[test]
+fn a_switch_whose_drain_storms_its_stream_is_refused() {
+    let (model, tree) = rig!(Behaviour::Inside);
+    let sink = audit_sink();
+    let translation = requested(model, tree, sink);
+    translation
+        .map(DEVICE, GENERATION, 0, &[block(0x8000_0000)], 0)
+        .unwrap();
+    let context = translation
+        .create_context(DEVICE, GENERATION, 16 << 20)
+        .unwrap();
+    translation
+        .make_current(DEVICE, GENERATION, context)
+        .unwrap();
+    for _ in 0..FAULT_LIMITS.storm {
+        assert_eq!(model.access(STREAM, PAGE, true), None);
+    }
+    assert_eq!(
+        translation.make_current(DEVICE, GENERATION, context),
+        Err(Errno::DeviceFault)
+    );
+    assert!(model.silenced(STREAM));
+    assert_eq!(recorded(sink, AuditEvent::DmaTranslationStorm).len(), 1);
+    assert_eq!(
+        translation.make_current(DEVICE, GENERATION, context),
+        Err(Errno::DeviceFault),
+        "until a reset"
+    );
+    translation.reset_master(DEVICE, GENERATION).unwrap();
+    assert_eq!(
+        translation.make_current(DEVICE, GENERATION, context),
+        Ok(())
+    );
+}
+
+/// A stream silenced once the switch moved it — by a storm another call's
+/// drain found — is found by the switch's own confirmation though its drain
+/// found nothing, so the switch is refused rather than answered on a stream
+/// no context translates.
+#[test]
+fn a_switch_whose_stream_another_drain_silenced_is_refused() {
+    let (model, tree) = rig!(Behaviour::InsideSilencedAsMoved);
+    let sink = audit_sink();
+    let translation = requested(model, tree, sink);
+    translation
+        .map(DEVICE, GENERATION, 0, &[block(0x8000_0000)], 0)
+        .unwrap();
+    let context = translation
+        .create_context(DEVICE, GENERATION, 16 << 20)
+        .unwrap();
+    assert_eq!(
+        translation.make_current(DEVICE, GENERATION, context),
+        Err(Errno::DeviceFault)
+    );
+    assert!(model.silenced(STREAM));
+    assert!(
+        recorded(sink, AuditEvent::DmaTranslationFault).is_empty(),
+        "its own drain found nothing"
+    );
+    assert_eq!(
+        translation.make_current(DEVICE, GENERATION, context),
+        Err(Errno::DeviceFault),
+        "until a reset"
+    );
+    translation.reset_master(DEVICE, GENERATION).unwrap();
+    assert_eq!(
+        translation.make_current(DEVICE, GENERATION, context),
+        Ok(())
+    );
+}
+
 /// An adoption the heap fails once its unit attached the owner's streams
 /// leaves every stream its firmware windows: the room its contexts needed was
 /// had before any firmware domain was given up.
@@ -4010,15 +4260,50 @@ fn a_context_whose_carves_went_to_the_batch_ends_at_once() {
     assert_eq!(released.carves(), 1, "confirmed gone as its context ended");
 }
 
-/// The unit's handle for context `context` of [`DEVICE`]'s owner.
-fn domain_of(translation: &Translation, context: u32) -> DomainId {
-    let owner = translation
+/// A switch is confirmed only while it stands: one another call's switch, or
+/// a reset, overtook before it was confirmed is answered busy.
+#[test]
+fn a_switch_another_call_overtook_is_not_confirmed() {
+    let (_, translation, _) = carved(rig!(Behaviour::Inside));
+    let context = translation
+        .create_context(DEVICE, GENERATION, 16 << 20)
+        .unwrap();
+    translation
+        .make_current(DEVICE, GENERATION, context)
+        .unwrap();
+    let owner = owner_of(&translation);
+    let mut state = owner.state.lock();
+    let OwnerState::Live(contexts) = &mut *state else {
+        panic!("a live owner");
+    };
+    assert_eq!(contexts.confirm_current(context, &owner.streams), Ok(()));
+    assert_eq!(
+        contexts.confirm_current(0, &owner.streams),
+        Err(Errno::Busy),
+        "another's switch stands"
+    );
+    contexts.release(&owner.streams).unwrap();
+    assert_eq!(
+        contexts.confirm_current(context, &owner.streams),
+        Err(Errno::Busy),
+        "a reset left none current"
+    );
+}
+
+/// [`DEVICE`]'s owner.
+fn owner_of(translation: &Translation) -> Arc<Owner> {
+    translation
         .owners
         .lock()
         .nodes
         .get(&DEVICE)
         .cloned()
-        .expect("an owner");
+        .expect("an owner")
+}
+
+/// The unit's handle for context `context` of [`DEVICE`]'s owner.
+fn domain_of(translation: &Translation, context: u32) -> DomainId {
+    let owner = owner_of(translation);
     let state = owner.state.lock();
     let OwnerState::Live(contexts) = &*state else {
         panic!("a live owner");
@@ -4174,6 +4459,20 @@ fn a_unit_drained_at_requests_is_heard_with_no_room_for_a_task_s_budget() {
     translation.serve_faults(&env, |_body| None);
     crate::test_alloc::refuse_allocations_from_on_current_thread(usize::MAX);
     assert_eq!(units(translation)[0].faults, DmaFaultSignal::Requests);
+}
+
+/// A context reaches all its unit's shape for its aperture holds, not just
+/// the aperture: its first carve lands at the top of the shape's reach.
+#[test]
+fn a_context_reaches_all_its_unit_s_shape_holds() {
+    let (_, translation, _) = carved(rig!(Behaviour::Inside));
+    let context = translation
+        .create_context(DEVICE, GENERATION, (16 << 20) + PAGE)
+        .expect("a context");
+    let top = translation
+        .map(DEVICE, GENERATION, context, &[block(0x8000_1000)], 0)
+        .expect("a carve into the context");
+    assert_eq!(top, (17 << 20) - PAGE, "the model's shape fills its MiB");
 }
 
 /// What a context is charged is its unit's account of the aperture its

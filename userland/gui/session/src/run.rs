@@ -2867,10 +2867,9 @@ mod program {
                 told = true;
                 io::write_stderr_line("desktop: no display output is connected; waiting for one");
             }
-            let mut token = 0u64;
-            if tairix_rt::waitset_wait(set, NO_TIMEOUT_NS, &mut token) != 0 {
+            let Ok(Some(_)) = tairix_rt::waitset_wait(set, NO_TIMEOUT_NS) else {
                 return Err((EXIT_WAIT_FAILED, "display output wait failed"));
-            }
+            };
         }
     }
 
@@ -2937,10 +2936,9 @@ mod program {
         let mut moved = false;
         let (ring, OutputMode { mode, refresh }) = loop {
             if moved {
-                let mut token = 0u64;
-                if tairix_rt::waitset_wait(set, NO_TIMEOUT_NS, &mut token) != 0 {
+                let Ok(Some(_)) = tairix_rt::waitset_wait(set, NO_TIMEOUT_NS) else {
                     return app::fail(APP_NAME, EXIT_WAIT_FAILED, "display output wait failed");
-                }
+                };
             }
             let output = match first_output(set) {
                 Ok(output) => output,
@@ -4727,33 +4725,37 @@ mod program {
             if owed_wake.is_none() && sink.retry_due() {
                 owed_wake = Some(HOLDBACK_TOKEN);
             }
-            let waited = if let Some(owed) = owed_wake.take() {
-                token = owed;
-                0
+            let waited = match owed_wake.take() {
+                Some(owed) => Ok(Some(owed)),
+                None => tairix_rt::waitset_wait(set, timeout_ns),
+            };
+            let woken = if let Ok(Some(ready)) = waited {
+                token = ready;
+                true
             } else {
-                tairix_rt::waitset_wait(set, timeout_ns, &mut token)
+                false
             };
             // A held key's repeat, and a touch acting at its deadline, are
             // seat input the device never sent, so a wait that ended for one
             // is served exactly as the seat's input is.
-            let repeat_due = waited != 0 && Errno::from_syscall(waited) == Errno::TimedOut && {
+            let repeat_due = waited == Ok(None) && {
                 let now_ns = tairix_rt::clock_get();
                 keyboard.repeat_due(now_ns) || pointer.touch_due(now_ns)
             };
             if repeat_due {
                 token = SEAT_TOKEN;
-            } else if waited != 0 || idle.is_due(tairix_rt::clock_get()) {
+            } else if !woken || idle.is_due(tairix_rt::clock_get()) {
                 // An idle deadline is served on whatever wake finds it passed,
                 // so a client that keeps the loop busy cannot hold the lock
                 // off. The member that woke re-reports on the next wait, or,
                 // where the wait consumed its report, is served next without
                 // one.
-                if waited != 0 && Errno::from_syscall(waited) != Errno::TimedOut {
+                if waited.is_err() {
                     // A dead wait-set would degrade the loop into a busy poll;
                     // exit fail-loud instead and let the supervisor decide.
                     return app::fail(APP_NAME, EXIT_WAIT_FAILED, "seat wait failed");
                 }
-                if waited == 0 && reports_once(token) {
+                if woken && reports_once(token) {
                     owed_wake = Some(token);
                 }
                 // Nothing is dispatched on `token` here: after a timeout it
@@ -7385,7 +7387,8 @@ mod program {
             };
             let least = request.pixel_bytes().ok_or(Errno::LengthOutOfRange)?;
             self.desk.admits(&request)?;
-            let mapped = tairix_rt::shm::MappedGrant::map(region.grantor, region.handle, least)?;
+            let mapped =
+                tairix_rt::shm::MappedGrant::map(region.grantor, region.handle, least, least)?;
             // A refusal drops the job, and with it the mapping, so nothing is
             // held and no conclusion is owed.
             self.desk.want_preview(PreviewJob {
@@ -16448,14 +16451,21 @@ mod program {
             len: usize,
             into: &mut Vec<u8>,
         ) -> Result<(), Errno> {
-            let mapped = tairix_rt::shm::MappedGrant::map(region.grantor, region.handle, len)?;
+            // No region is empty, so an empty payload's holds a byte.
+            let most = len.max(1);
+            let mapped =
+                tairix_rt::shm::MappedGrant::map(region.grantor, region.handle, len, most)?;
             let bytes = mapped.bytes().get(..len).ok_or(Errno::LengthOutOfRange)?;
             into.extend_from_slice(bytes);
             Ok(())
         }
 
         fn write(&mut self, region: ClientRegion, from: &[u8]) -> Result<bool, Errno> {
-            let mut mapped = tairix_rt::shm::MappedGrant::map(region.grantor, region.handle, 0)?;
+            let most = from
+                .len()
+                .max(tairix_abi::window_ipc::CLIPBOARD_FIRST_OFFER);
+            let mut mapped =
+                tairix_rt::shm::MappedGrant::map(region.grantor, region.handle, 0, most)?;
             let Some(to) = mapped.bytes_mut().get_mut(..from.len()) else {
                 return Ok(false);
             };

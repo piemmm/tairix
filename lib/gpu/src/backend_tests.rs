@@ -15,9 +15,10 @@ use crate::binding::{BindSetLayoutState, Bound};
 use crate::command::Op;
 use crate::device::Shared;
 use crate::fair::FairGuard;
+use crate::host::Host;
 use crate::image::ImageDesc;
 use crate::info::DeviceInfo;
-use crate::memory::Charge;
+use crate::memory::{Charge, Upkeep};
 use crate::model::Model;
 use crate::pipeline::StagePlan;
 use crate::render::RenderPlan;
@@ -50,7 +51,7 @@ impl core::fmt::Debug for Bytes {
 pub(crate) struct Paged;
 
 impl Backend for Test {
-    type Context = ();
+    type Context = Upkeep;
     type Memory = Bytes;
     type Image = Paged;
     type View = ();
@@ -67,17 +68,22 @@ impl Backend for Test {
         crate::model::shared_bytes::<Bytes>()
     }
 
-    fn create_context(&self) -> Result<(), Error> {
-        Ok(())
+    fn create_context(&self, _: u64) -> Result<(Upkeep, u64), Error> {
+        Ok((Upkeep::default(), 0))
     }
 
-    fn lost(&self, _: &Arc<()>) {}
+    fn keep(context: &mut Upkeep, upkeep: Upkeep) {
+        *context = upkeep;
+    }
+
+    fn lost(&self, _: &Arc<Upkeep>) {}
 
     fn allocate(
         &self,
-        _: &Arc<()>,
+        _: &Arc<Upkeep>,
         (_, size): (u32, u64),
         charges: [Charge; 2],
+        _: impl FnOnce(u64) -> Result<Charge, Error>,
     ) -> Result<Bytes, Error> {
         let len = usize::try_from(size).map_err(|_| Error::OutOfMemory)?;
         let bytes = tairix_util::fallible::filled(len, 0u8).ok_or(Error::OutOfMemory)?;
@@ -110,7 +116,7 @@ impl Backend for Test {
 
     fn image(
         &self,
-        _: &Arc<()>,
+        _: &Arc<Upkeep>,
         _: &DeviceInfo,
         desc: &ImageDesc,
     ) -> Result<(Paged, MemoryRequirements), Error> {
@@ -144,13 +150,13 @@ impl Backend for Test {
         Ok(())
     }
 
-    fn sampler(&self, _: &Arc<()>, _: &crate::SamplerDesc) -> Result<(), Error> {
+    fn sampler(&self, _: &Arc<Upkeep>, _: &crate::SamplerDesc) -> Result<(), Error> {
         Ok(())
     }
 
     fn set(
         &self,
-        _: &Arc<()>,
+        _: &Arc<Upkeep>,
         _: &BindSetLayoutState,
         _: &[Bound<Self>],
     ) -> Result<((), u64), Error> {
@@ -159,7 +165,7 @@ impl Backend for Test {
 
     fn compute(
         &self,
-        _: &Arc<()>,
+        _: &Arc<Upkeep>,
         _: &DeviceInfo,
         _: &StagePlan<'_>,
     ) -> Result<Prepared<Self, ()>, Error> {
@@ -172,7 +178,7 @@ impl Backend for Test {
 
     fn render(
         &self,
-        _: &Arc<()>,
+        _: &Arc<Upkeep>,
         _: &DeviceInfo,
         _: &RenderPlan<'_>,
     ) -> Result<Prepared<Self, ()>, Error> {
@@ -241,7 +247,12 @@ fn allocation<B: Backend>(
     let device = shared.model.lock().device(context).expect("live");
     let memory = shared
         .backend
-        .allocate(&device, (memory_type, size), [charge, overhead])
+        .allocate(&device, (memory_type, size), [charge, overhead], |bytes| {
+            shared
+                .model
+                .lock()
+                .charge_beyond(context, memory_type, bytes)
+        })
         .and_then(crate::shared)
         .expect("made");
     shared
@@ -272,12 +283,7 @@ const fn layered() -> ImageDesc {
 /// Where an image may be placed on `shared`: in the second memory type, off
 /// its alignment, and holding just less than it needs.
 fn placements<B: Backend>(shared: &Shared<B>) -> [Option<Error>; 3] {
-    let device = shared.backend.create_context().expect("a device context");
-    let context = shared
-        .model
-        .lock()
-        .create_context(None, device)
-        .expect("a context");
+    let context = shared.create_context(None).expect("a context");
     let needs = shared
         .image_requirements(context, &layered())
         .expect("requirements");
@@ -320,12 +326,7 @@ fn an_image_is_placed_as_its_backend_requires() {
 /// reaches the first image's level 0, layer 1.
 fn reaches<B: Backend>(shared: &Shared<B>) -> Vec<bool> {
     use crate::binding::{Named, SetRequest};
-    let device = shared.backend.create_context().expect("a device context");
-    let context = shared
-        .model
-        .lock()
-        .create_context(None, device)
-        .expect("a context");
+    let context = shared.create_context(None).expect("a context");
     let needs = shared
         .image_requirements(context, &layered())
         .expect("requirements");

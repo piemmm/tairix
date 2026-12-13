@@ -25,7 +25,7 @@ use crate::info::{
     DeviceInfo, Features, FormatTable, Granularity, Limits, MemoryHeap, MemoryProperties,
     MemoryType, QueueCapabilities, QueueFamily,
 };
-use crate::memory::Charge;
+use crate::memory::{Charge, Upkeep};
 use crate::model::{Model, Woken};
 use crate::pipeline::StagePlan;
 use crate::render::RenderPlan;
@@ -93,10 +93,12 @@ const MAX_JOB_SECS: i64 = 60;
 /// kernel, and this much work a thousand times that.
 pub(crate) const WORK_PER_CHECK: u64 = 1 << 20;
 
-/// How many bytes the software device's one heap offers: half the machine's
-/// memory, leaving the rest to the system and to what its clients keep
-/// outside the device.
-pub(crate) const fn heap_bytes(total_ram_bytes: u64) -> u64 {
+/// How many bytes the heap of a device whose memory is the machine's own
+/// offers, the software device's or a GPU's on a board with one memory: half
+/// of `total_ram_bytes`, leaving the rest to the system and to what its
+/// clients keep outside the device.
+#[must_use]
+pub const fn shared_memory_heap_bytes(total_ram_bytes: u64) -> u64 {
     total_ram_bytes / 2
 }
 
@@ -232,7 +234,7 @@ impl Drop for Software {
 }
 
 impl Backend for Software {
-    type Context = ();
+    type Context = Upkeep;
     type Memory = Memory;
     type Image = ImageLayout;
     // The device reads a view's, a texel buffer's and a sampler's state where
@@ -251,20 +253,28 @@ impl Backend for Software {
         Memory::overhead(size)
     }
 
-    fn create_context(&self) -> Result<(), Error> {
-        Ok(())
+    // The CPU keeps nothing for a context past the host memory sharing it.
+    fn create_context(&self, _: u64) -> Result<(Upkeep, u64), Error> {
+        Ok((Upkeep::default(), 0))
     }
 
+    fn keep(context: &mut Upkeep, upkeep: Upkeep) {
+        *context = upkeep;
+    }
+
+    // What it takes past `size` is word rounding, host memory its overhead
+    // charges.
     fn allocate(
         &self,
-        _: &Arc<()>,
+        _: &Arc<Upkeep>,
         (_, size): (u32, u64),
         [bytes, besides]: [Charge; 2],
+        _: impl FnOnce(u64) -> Result<Charge, Error>,
     ) -> Result<Memory, Error> {
         Memory::zeroed(size, bytes, besides)
     }
 
-    fn lost(&self, _: &Arc<()>) {}
+    fn lost(&self, _: &Arc<Upkeep>) {}
 
     fn write(&self, memory: &Memory, offset: u64, data: &[u8]) -> Result<(), Error> {
         let start = usize::try_from(offset).map_err(|_| Error::OutOfRange)?;
@@ -280,7 +290,7 @@ impl Backend for Software {
 
     fn image(
         &self,
-        _: &Arc<()>,
+        _: &Arc<Upkeep>,
         info: &DeviceInfo,
         desc: &ImageDesc,
     ) -> Result<(ImageLayout, MemoryRequirements), Error> {
@@ -318,13 +328,13 @@ impl Backend for Software {
         Ok(())
     }
 
-    fn sampler(&self, _: &Arc<()>, _: &SamplerDesc) -> Result<(), Error> {
+    fn sampler(&self, _: &Arc<Upkeep>, _: &SamplerDesc) -> Result<(), Error> {
         Ok(())
     }
 
     fn set(
         &self,
-        _: &Arc<()>,
+        _: &Arc<Upkeep>,
         _: &BindSetLayoutState,
         resources: &[Bound<Self>],
     ) -> Result<(dispatch::SetMemories, u64), Error> {
@@ -335,7 +345,7 @@ impl Backend for Software {
 
     fn compute(
         &self,
-        _: &Arc<()>,
+        _: &Arc<Upkeep>,
         info: &DeviceInfo,
         stage: &StagePlan<'_>,
     ) -> Result<Prepared<Self, shader::ir::Program>, Error> {
@@ -344,7 +354,7 @@ impl Backend for Software {
 
     fn render(
         &self,
-        _: &Arc<()>,
+        _: &Arc<Upkeep>,
         info: &DeviceInfo,
         plan: &RenderPlan<'_>,
     ) -> Result<Prepared<Self, pipeline::Render>, Error> {
@@ -489,7 +499,7 @@ fn run_ready<'a>(shared: &'a Shared<Software>, mut model: FairGuard<'a, Model<So
 
 /// What the software device is on a machine of `total_ram_bytes`.
 pub(crate) fn info(total_ram_bytes: u64) -> Result<DeviceInfo, Error> {
-    let heap = heap_bytes(total_ram_bytes);
+    let heap = shared_memory_heap_bytes(total_ram_bytes);
     let mut info = DeviceInfo {
         heaps: ArrayVec::new(),
         memory_types: ArrayVec::new(),

@@ -127,7 +127,7 @@ mod tests {
         }
 
         fn build(&'static self, pages: usize) -> (&'static FramePages, &'static FrameAllocator) {
-            let (frames, sim) = self.backing.build(RAM_BASE, pages);
+            let (frames, sim) = self.backing.build(RAM_BASE, pages, &[]);
             let supply = self
                 .supply
                 .call_once_infallible(|| {
@@ -199,7 +199,7 @@ mod tests {
     fn a_map_that_cannot_invert_is_refused_rather_than_leaked() {
         static BACKING: FrameBacking = FrameBacking::new();
         static ONE_WAY: Once<OneWayMap> = Once::new();
-        let (frames, _sim) = BACKING.build(RAM_BASE, USABLE_PAGES);
+        let (frames, _sim) = BACKING.build(RAM_BASE, USABLE_PAGES, &[]);
         let one_way = ONE_WAY
             .call_once_infallible(|| {
                 OneWayMap(SimPhysMap::new(

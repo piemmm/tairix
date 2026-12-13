@@ -14,6 +14,8 @@ workspace = true
 [dependencies]
 # The thermal-sensor-v1 protocol, the calibration fact and the register seam.
 tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
+# The sensor's identity, which the platform's discovery names to describe it.
+tairix-partids = { path = "../../../lib/partids", version = "=0.0.0" }
 
 [target.'cfg(target_os = "none")'.dependencies]
 # The grant-backed host and the sensor channel's serve loop.

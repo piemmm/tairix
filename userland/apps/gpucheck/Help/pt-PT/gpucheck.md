@@ -21,27 +21,31 @@ O trabalho escreve um padrão conhecido em memória que o comando consegue
 ler, preenche a memória ao lado, copia ambos através de memória que a
 GPU guarda para si própria e de volta, e depois pede um preenchimento
 para além do fim de um buffer, que todo o dispositivo tem de recusar.
-Em seguida, executa cada um dos programas gráficos do próprio sistema
-sobre uma imagem conhecida. Quando a GPU consegue guardar todos os
-tipos de imagem que o passo seguinte usa, copia imagens de e para a
-memória e de umas para as outras, limpa-as e executa um programa que
-lê, escreve e amostra imagens. Quando a GPU consegue desenhar, desenha
-em imagens formas, pontos e uma linha de cores conhecidas, ocultando o
-que fica atrás, omitindo as formas viradas para o lado oposto,
-misturando cores e deixando algumas intactas, e junta quatro amostras de
-cada píxel numa só. Também desenha a partir de uma lista em memória que
-nomeia a primeira cópia de uma forma a desenhar, ao que uma GPU que não
-consiga fazê-lo tem de responder abandonando o desenho. A seguir, pede à
-GPU que execute um programa sobre mais grupos de trabalho do que
-permite, ao que todo o dispositivo tem de responder abandonando esse
-trabalho. Por fim, executa pequenos programas que, no seu conjunto, usam
-todas as instruções admitidas num programa de GPU, e cada resposta tem
-de corresponder à do dispositivo de software com a precisão que a
-definição da sua instrução garante; uma GPU que não consiga executar
-algum deles não fica sujeita a ele. Uma GPU concorda quando deixa os
-mesmos bytes que o dispositivo de software, recusa esse preenchimento
-pelo mesmo motivo, abandona o mesmo trabalho e dá a mesma resposta a
-cada um desses programas.
+Quando a GPU executa programas, executa em seguida cada um dos
+programas gráficos do próprio sistema sobre uma imagem conhecida.
+Quando a GPU consegue guardar todos os tipos de imagem que o passo
+seguinte usa, copia imagens de e para a memória e de umas para as
+outras, limpa-as e executa um programa que lê, escreve e amostra
+imagens. Quando a GPU consegue desenhar, desenha em imagens formas,
+pontos e uma linha de cores conhecidas, ocultando o que fica atrás,
+omitindo as formas viradas para o lado oposto, misturando cores e
+deixando algumas intactas, e junta quatro amostras de cada píxel
+numa só. Também desenha a partir de uma lista em memória que nomeia
+a primeira cópia de uma forma a desenhar, ao que uma GPU que não
+consiga fazê-lo tem de responder abandonando o desenho. A seguir,
+uma GPU que execute programas recebe o pedido de executar um
+deles sobre mais grupos de trabalho do que permite, ao que tem
+de responder abandonando esse trabalho. Por fim, executa pequenos
+programas que, no seu conjunto, usam todas as instruções admitidas
+num programa de GPU, e cada resposta tem de corresponder à do
+dispositivo de software com a precisão que a definição da sua
+instrução garante; uma GPU que não consiga executar algum deles
+não fica sujeita a ele. Uma GPU concorda quando deixa os mesmos
+bytes que o dispositivo de software, recusa esse preenchimento pelo
+mesmo motivo, abandona o mesmo trabalho e dá a mesma resposta a
+cada um desses programas. Uma GPU só fica sujeita aos passos que declara
+conseguir executar, pelo que uma GPU que não execute programas é
+verificada apenas quanto à cópia e ao preenchimento.
 
 O comando imprime uma linha por cada GPU, que nomeia o seu nó de
 hardware: ou que a GPU concorda, ou a primeira diferença encontrada — o

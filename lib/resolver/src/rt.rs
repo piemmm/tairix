@@ -275,9 +275,8 @@ impl Sockets {
 
     /// Park on the delivery port for up to `nanos`, giving the CPU up until
     /// the stack posts a datagram or the one-shot timer elapses.
-    fn park(&self, nanos: u64) {
-        let mut token = 0u64;
-        let _ = tairix_rt::waitset_wait(self.set.handle(), nanos, &mut token);
+    fn park(&self, nanos: u64) -> Result<(), Errno> {
+        tairix_rt::waitset_wait(self.set.handle(), nanos).map(drop)
     }
 }
 
@@ -325,7 +324,7 @@ impl DnsTransport for Sockets {
                 Ok(SocketDelivery::Link(_)) => {}
                 // The mailbox is momentarily empty: park until the stack posts
                 // a datagram or the remaining budget elapses, then re-check.
-                Err(Errno::WouldBlock) => self.park(deadline_ns - now),
+                Err(Errno::WouldBlock) => self.park(deadline_ns - now)?,
                 Err(other) => return Err(other),
             }
         }

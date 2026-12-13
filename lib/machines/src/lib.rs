@@ -8,8 +8,8 @@
 //! An application gives what is its own: a machine's fields beyond its
 //! number and name, its blob names, its models and the bounds of its store.
 //! With the `rt` feature, `store` carries out the library's blob work on a
-//! worker and `window` puts the library window and its dialogs on the
-//! desktop.
+//! worker, `window` puts the library window and its dialogs on the desktop,
+//! and `paint` owes a window what each paint of it drew.
 #![no_std]
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -21,6 +21,8 @@ pub mod debugger;
 pub mod input;
 pub mod keeping;
 pub mod menu;
+#[cfg(any(test, feature = "rt"))]
+pub mod paint;
 pub mod record;
 pub mod shelf;
 pub mod standing;

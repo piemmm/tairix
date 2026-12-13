@@ -38,7 +38,9 @@ every segment the ACPI MCFG describes through ECAM, over every region it
 gives that segment, else segment 0 through mechanism #1. It parses the DMAR,
 or on an AMD platform the IVRS, or under a hypervisor offering a virtio-iommu
 the VIOT, emits one `Iommu` node per DRHD, IVHD or VIOT unit (carrying its
-RMRR or IVMD windows), and gives each PCI function it publishes the stream its
+RMRR or IVMD windows, and the physical address width the DMAR's host address
+width or the IVRS's `IVinfo` states), and gives each PCI function it
+publishes the stream its
 unit knows it by — its requester id, resolved through the DRHD device scopes,
 the IVHD device entries and the walk's bridge paths, or the endpoint id a
 VIOT range numbers it as — with its aliases, those an IVHD names included,
@@ -293,8 +295,12 @@ A node is **translated** when its stream names a unit the kernel brought up.
 Its driver instance, admitted with a generation, gets a domain at its first
 carve: an I/O page table holding the node's streams and the firmware windows
 they keep. Every carve maps there, at an IOVA below the grant's addressing
-limit narrowed to the reach the driver states for its device; the frames
-themselves may lie anywhere. A carve is its pages, drawn as the largest free
+limit narrowed to the reach the driver states for its device; its frames
+lie anywhere every unit it crosses names. A unit's own tables, queues and
+records lie below the reach its family states — for VT-d and AMD-Vi no wider
+than the width its node states, without which neither is taken over — drawn
+below that limit (`TableMemory`), so a unit naming less memory than the
+machine has is still brought up. A carve is its pages, drawn as the largest free
 blocks first and mapped end to end in one naturally aligned IOVA block, so
 each block's leaves are as large as its alignment allows and a carve is
 bounded by RAM and the DMA window rather than by the largest buddy block.
@@ -328,7 +334,9 @@ the GPU is its one stream, and its domains take that stream in turn.
   address, physically contiguous below the unit's 32-bit reach and sized from
   the domain's aperture (`IommuUnit::create_domain`) under the MMU's address
   cap: the cap fills a power-of-two table short of a MiB, so a cap read either
-  way reaches no entry past the table. A run aligned to 1 MiB or 64 KiB in
+  way reaches no entry past the table. A context's domain reaches every MiB
+  under its cap (`IntegratedUnit::domain_shape`), at least the reach asked.
+  A run aligned to 1 MiB or 64 KiB in
   both spaces is marked a superpage or a big page, each entry still naming its
   own page; removing part of one is refused (`Split`). Each domain has a page
   of its own that an access it does not map is sent to, so no domain reads
@@ -382,17 +390,23 @@ the GPU is its one stream, and its domains take that stream in turn.
   coherency, since the MMU's walks do not snoop the CPU's caches: a port
   without a table write-back leaves the unit untaken, and table memory its
   write-back refuses is given back, never handed to the unit.
-- **Its owner's domains take the stream in turn.** The owner's first domain
-  is current when it is adopted, and charged against the driver's
-  address-space limit once, from its first carve, select or reset, until it
-  ends or its node leaves the tree; `dma_context_create` adds a context, a
-  domain of the reach the driver states, charged likewise until its grant
-  leaves the table, ended or revoked; and
-  `dma_context_select` hands the stream from the current domain to the next
-  in one switch (`Domain::hand_over`), the `Dma` grant naming the first. A
-  switch that went unconfirmed counts the stream as both domains', and a
-  context counting it is not ended until a reset, which runs first and then
-  releases every domain's count. The owner's end holds the GPU before its
+- **Its owner's domains take the stream in turn.** The owner's first domain is
+  current when it is adopted, and charged against the driver's address-space
+  limit once, from its first carve, context, select or reset, until it ends or
+  its node leaves the tree; `dma_context_create` adds a context, a domain of
+  at least the reach the driver states, charged likewise until its grant
+  leaves the table, ended or revoked; and `dma_context_select` hands the
+  stream from the current domain to the next in one switch
+  (`Domain::hand_over`), the `Dma` grant naming the first. Every select ends,
+  once the unit's faults are drained, by asking it to confirm the stream is
+  translated through the context selected (`Domain::confirm`), so one
+  silenced since — by a storm its own drain or another's found — or whose
+  traffic a failed drain or restart stopped, answers `DeviceFault` rather than
+  a switch the GPU never made, and one another call switched past answers
+  `Busy`. A switch that went unconfirmed counts the stream as both domains',
+  and a context counting it is not ended until a reset, which runs first and
+  then releases every domain's count. A context whose unit cannot confirm it
+  gone is kept, for a later end. The owner's end holds the GPU before its
   domains go ([syscalls](../architecture/syscalls.md)).
 
 ## Revocation replaces the quarantine

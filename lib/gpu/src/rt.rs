@@ -5,9 +5,11 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 
 use tairix_abi::gpu::{GPU_MAX_REQUEST, GPU_REGION_MAX, GPU_REGION_MIN};
+use tairix_abi::time::NO_TIMEOUT_NS;
 use tairix_abi::{Errno, ProcId, WaitSetOp, WaitSourceKind};
 use tairix_rt::shm::{MappedGrant, SharedRegion};
 use tairix_rt::sync::{Mutex, WorkerWake};
+use tairix_rt::ServedCall;
 
 use crate::device::Device;
 use crate::remote::{Link, Remote};
@@ -33,23 +35,27 @@ struct RtChannel {
     wake: WorkerWake,
 }
 
-/// A client's region, mapped from its grant.
-struct RtRegion(Mutex<MappedGrant>);
+/// A client's region, mapped from its grant, its length kept beside the
+/// mapping a copy holds.
+struct RtRegion {
+    len: usize,
+    grant: Mutex<MappedGrant>,
+}
 
 impl Region for RtRegion {
     fn len(&self) -> usize {
-        self.0.lock().bytes().len()
+        self.len
     }
 
     fn read(&self, at: usize, out: &mut [u8]) {
-        let grant = self.0.lock();
+        let grant = self.grant.lock();
         if let Some(bytes) = grant.bytes().get(at..at.saturating_add(out.len())) {
             out.copy_from_slice(bytes);
         }
     }
 
     fn write(&self, at: usize, data: &[u8]) {
-        let mut grant = self.0.lock();
+        let mut grant = self.grant.lock();
         if let Some(bytes) = grant.bytes_mut().get_mut(at..at.saturating_add(data.len())) {
             bytes.copy_from_slice(data);
         }
@@ -61,7 +67,7 @@ impl Region for RtRegion {
         len: usize,
         copy: &mut dyn FnMut(&[u8]) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let grant = self.0.lock();
+        let grant = self.grant.lock();
         let end = at.checked_add(len).ok_or(Error::OutOfRange)?;
         copy(grant.bytes().get(at..end).ok_or(Error::OutOfRange)?)
     }
@@ -72,7 +78,7 @@ impl Region for RtRegion {
         len: usize,
         copy: &mut dyn FnMut(&mut [u8]) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let mut grant = self.0.lock();
+        let mut grant = self.grant.lock();
         let end = at.checked_add(len).ok_or(Error::OutOfRange)?;
         copy(
             grant
@@ -89,11 +95,20 @@ impl Channel for RtChannel {
         let _ = tairix_rt::call_reply(self.endpoint, ticket, frame);
     }
 
-    fn map(&self, client: ProcId, grant: u64, min_len: usize) -> Result<Arc<dyn Region>, Errno> {
-        let mapped = MappedGrant::map(client, grant, min_len)?;
-        crate::shared(RtRegion(Mutex::new(mapped)))
-            .map(|region| region as Arc<dyn Region>)
-            .map_err(|_| Errno::OutOfMemory)
+    fn map(
+        &self,
+        client: ProcId,
+        grant: u64,
+        least: usize,
+        most: usize,
+    ) -> Result<Arc<dyn Region>, Errno> {
+        let mapped = MappedGrant::map(client, grant, least, most)?;
+        crate::shared(RtRegion {
+            len: mapped.len(),
+            grant: Mutex::new(mapped),
+        })
+        .map(|region| region as Arc<dyn Region>)
+        .map_err(|_| Errno::OutOfMemory)
     }
 
     fn watch(&self, client: ProcId) -> Result<(), Errno> {
@@ -148,41 +163,95 @@ pub fn serve(device: &Device, endpoint: u64, threads: &dyn Spawn, workers: usize
     let channel = Arc::new(RtChannel { endpoint, wake });
     let server = Server::new(Arc::clone(&local), Arc::clone(&channel) as Arc<dyn Channel>);
     let workers = server.start_workers(threads, workers.min(MAX_SERVE_WORKERS));
+    run(
+        &server,
+        &mut RtKernel {
+            set,
+            endpoint,
+            channel,
+        },
+        workers,
+    )
+}
+
+/// What the serve loop takes from the kernel.
+trait Kernel {
+    /// The token of the source ready next in turn, waiting as long as
+    /// `timeout` for one: `None` once it passes.
+    fn wait(&mut self, timeout: u64) -> Result<Option<u64>, Errno>;
+    /// One call queued on the channel, its request read into `request`.
+    fn receive(&mut self, request: &mut [u8]) -> Result<Option<ServedCall>, Errno>;
+    /// Who made the call `ticket`, attested while it is in service.
+    fn caller(&mut self, ticket: u64) -> Result<ProcId, Errno>;
+    /// The oldest exit of a client watched.
+    fn exited(&mut self) -> Option<ProcId>;
+    /// Take the runtime's wake.
+    fn woken(&mut self);
+}
+
+/// The kernel's own wait set and channel.
+struct RtKernel {
+    set: u64,
+    endpoint: u64,
+    channel: Arc<RtChannel>,
+}
+
+impl Kernel for RtKernel {
+    fn wait(&mut self, timeout: u64) -> Result<Option<u64>, Errno> {
+        tairix_rt::waitset_wait(self.set, timeout)
+    }
+
+    fn receive(&mut self, request: &mut [u8]) -> Result<Option<ServedCall>, Errno> {
+        tairix_rt::call_recv_ready(self.endpoint, request)
+    }
+
+    fn caller(&mut self, ticket: u64) -> Result<ProcId, Errno> {
+        tairix_rt::peer_origin(self.endpoint, ticket).map(|origin| origin.proc_id())
+    }
+
+    fn exited(&mut self) -> Option<ProcId> {
+        tairix_rt::peer_exit_take().ok()
+    }
+
+    fn woken(&mut self) {
+        self.channel.wake.drain();
+    }
+}
+
+/// Serve on `kernel` until its channel is lost, one source a turn: the wait
+/// hands its ready sources out in turn, and the soonest deadline is looked at
+/// before each wait, so no stream of calls holds back an exit, a wake or the
+/// watchdog.
+fn run(server: &Server, kernel: &mut impl Kernel, workers: usize) -> Errno {
     let mut request = [0u8; GPU_MAX_REQUEST];
-    let mut token = 0u64;
     loop {
-        let timeout = server
-            .deadline()
-            .map_or(u64::MAX, |deadline| deadline.saturating_sub(local.now()));
-        match tairix_rt::waitset_wait(set, timeout, &mut token) {
-            0 => {}
-            ret if Errno::from_syscall(ret) == Errno::TimedOut => {
-                server.expire(local.now());
-                continue;
-            }
-            ret => return Errno::from_syscall(ret),
-        }
+        let timeout = server.before_wait().unwrap_or(NO_TIMEOUT_NS);
+        let token = match kernel.wait(timeout) {
+            Ok(Some(token)) => token,
+            Ok(None) => continue,
+            Err(errno) => return errno,
+        };
         match token {
-            ENDPOINT_TOKEN => loop {
-                let call = match tairix_rt::call_recv_ready(endpoint, &mut request) {
+            ENDPOINT_TOKEN => {
+                let call = match kernel.receive(&mut request) {
                     Ok(Some(call)) => call,
-                    Ok(None) => break,
+                    Ok(None) => continue,
                     Err(errno) => return errno,
                 };
-                // Read while the call is in service, before anything else.
-                let Ok(origin) = tairix_rt::peer_origin(endpoint, call.ticket) else {
-                    continue;
-                };
                 let frame = request.get(..call.len).unwrap_or(&[]);
-                server.serve(call.ticket, origin.proc_id(), frame, workers);
-            },
+                // Read while the call is in service, before anything else.
+                match kernel.caller(call.ticket) {
+                    Ok(caller) => server.serve(call.ticket, caller, frame, workers),
+                    Err(errno) => server.refuse_call(call.ticket, errno),
+                }
+            }
             PEER_EXIT_TOKEN => {
-                while let Ok(peer) = tairix_rt::peer_exit_take() {
-                    server.client_exited(peer);
+                while let Some(peer) = kernel.exited() {
+                    server.client_exited(peer, None, workers);
                 }
             }
             _ => {
-                channel.wake.drain();
+                kernel.woken();
                 server.moved();
             }
         }
@@ -263,3 +332,7 @@ impl Device {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "rt_tests.rs"]
+mod tests;

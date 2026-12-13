@@ -455,8 +455,12 @@ fn without_a_hierarchy_every_unit_comes_up_keeping_no_window() {
         assert_eq!(node.class(), Some(HwDeviceClass::Iommu));
         assert_eq!(
             node.resources(),
-            [registers, crate::acpi::unit_dma()],
-            "its registers and its own DMA alone"
+            [
+                registers,
+                crate::acpi::unit_dma(),
+                HwResource::property(HwProperty::PhysicalAddressBits, 46),
+            ],
+            "its registers, its own DMA and its platform's width alone"
         );
     }
 }
@@ -491,10 +495,11 @@ fn reserved_windows_past_a_node_s_room_are_counted_not_forced() {
         sink.0[0].resources().len(),
         tairix_abi::HW_NODE_MAX_RESOURCES
     );
-    // The registers and the unit's own DMA take two of the node's places.
+    // The registers, the unit's own DMA and its platform's width take three
+    // of the node's places.
     assert_eq!(
         placed.dropped,
-        windows - (tairix_abi::HW_NODE_MAX_RESOURCES - 2)
+        windows - (tairix_abi::HW_NODE_MAX_RESOURCES - 3)
     );
 }
 

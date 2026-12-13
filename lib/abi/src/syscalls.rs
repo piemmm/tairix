@@ -1191,10 +1191,10 @@ pub const SYSCALLS: &[SyscallSpec] = &[
     SyscallSpec {
         number: SyscallNumber::SHM_UNMAP,
         name: "shm_unmap",
-        arg_count: 2,
+        arg_count: 1,
         args: [
             AbiType::U64,
-            AbiType::Len,
+            AbiType::Unit,
             AbiType::Unit,
             AbiType::Unit,
             AbiType::Unit,
@@ -3346,16 +3346,16 @@ pub const SYSCALLS: &[SyscallSpec] = &[
     SyscallSpec {
         number: SyscallNumber::SHM_MAP_FROM,
         name: "shm_map_from",
-        arg_count: 4,
+        arg_count: 5,
         args: [
             // The grant handle, the expected grantor's attested `ProcId` and
-            // its length, then the out pointer the region's byte length is
-            // written to.
+            // its length, the most bytes the caller will map, then the out
+            // pointer the region's byte length is written to.
             AbiType::Handle,
             AbiType::UserPtr,
             AbiType::Len,
+            AbiType::Len,
             AbiType::UserPtr,
-            AbiType::Unit,
             AbiType::Unit,
         ],
         // The mapped base, or a negated errno, as `shm_map`.
@@ -4254,12 +4254,13 @@ pub const SYSCALLS: &[SyscallSpec] = &[
     SyscallSpec {
         number: SyscallNumber::DMA_CONTEXT_CREATE,
         name: "dma_context_create",
-        arg_count: 2,
+        arg_count: 3,
         args: [
-            // The `Dma` grant handle, then the context's reach in bytes.
+            // The `Dma` grant handle, the context's reach in bytes, and where
+            // the bytes its domain holds, which the caller is charged, go.
             AbiType::Handle,
             AbiType::U64,
-            AbiType::Unit,
+            AbiType::UserPtr,
             AbiType::Unit,
             AbiType::Unit,
             AbiType::Unit,

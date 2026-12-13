@@ -1621,21 +1621,20 @@ mod program {
                 .panel_mut()
                 .repeat_deadline(now)
                 .map_or(sample, |due| due.saturating_sub(now).min(sample));
-            let mut token = 0u64;
-            let wait_ret = tairix_rt::waitset_wait(set, timeout, &mut token);
-            if wait_ret != 0 {
-                if Errno::from_syscall(wait_ret) == Errno::TimedOut {
-                    continue;
-                }
+            let token = match tairix_rt::waitset_wait(set, timeout) {
+                Ok(Some(token)) => token,
+                Ok(None) => continue,
                 // Any other wait failure means the loop is no longer
                 // actually parking: continuing would spin rather than wait,
                 // so exit fail-loud instead.
-                return app::fail(
-                    APP_NAME,
-                    EXIT_WAIT_FAILED,
-                    "the wait-set failed unexpectedly",
-                );
-            }
+                Err(_) => {
+                    return app::fail(
+                        APP_NAME,
+                        EXIT_WAIT_FAILED,
+                        "the wait-set failed unexpectedly",
+                    );
+                }
+            };
             if WaitToken::from_u64(token) == Some(WaitToken::Network) {
                 service.network_moved(&mut host, &transport, &authority);
                 continue;

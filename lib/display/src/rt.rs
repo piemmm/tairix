@@ -43,8 +43,8 @@ pub struct RtShmMapper;
 impl ShmMapper for RtShmMapper {
     type Region = RtShmRegion;
 
-    fn map(&mut self, grantor: ProcId, handle: u64, min_len: usize) -> Result<RtShmRegion, Errno> {
-        MappedGrant::map(grantor, handle, min_len).map(RtShmRegion)
+    fn map(&mut self, grantor: ProcId, handle: u64, len: usize) -> Result<RtShmRegion, Errno> {
+        MappedGrant::map(grantor, handle, len, len).map(RtShmRegion)
     }
 }
 
@@ -63,8 +63,8 @@ pub struct RtBufferMapper;
 impl BufferMapper for RtBufferMapper {
     type Mapping = RtMapping;
 
-    fn map(&mut self, grantor: ProcId, grant: u64, least: usize) -> Result<RtMapping, Errno> {
-        MappedGrant::map(grantor, grant, least).map(RtMapping)
+    fn map(&mut self, grantor: ProcId, grant: u64, len: usize) -> Result<RtMapping, Errno> {
+        MappedGrant::map(grantor, grant, len, len).map(RtMapping)
     }
 }
 

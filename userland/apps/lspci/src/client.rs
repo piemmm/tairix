@@ -546,6 +546,9 @@ fn describe_property(resource: &HwResource, line: &mut String) {
             }
             None => line.push_str("Power rail (malformed)"),
         },
+        Ok((HwProperty::PhysicalAddressBits, bits)) => {
+            let _ = write!(line, "Names {bits}-bit physical addresses");
+        }
         Ok((HwProperty::BlockMedium, value)) => {
             match tairix_abi::blkio::BlkMedium::decode(&value.to_le_bytes()) {
                 Some(medium) => {
@@ -1119,11 +1122,13 @@ C 02  Network controller
     }
 
     #[test]
-    fn verbose_names_the_interrupt_a_unit_raises_its_faults_on() {
+    fn verbose_names_a_unit_s_fault_interrupt_and_address_width() {
         let mut unit = HwNode::new(2, HW_NODE_ROOT, HwDeviceClass::Iommu);
         unit.push_match_key(HwMatchKey::pci(0x1022, 0x1419, 0x08_06_00))
             .expect("key fits");
         unit.push_resource(HwResource::property(HwProperty::FaultInterrupt, 1))
+            .expect("resource fits");
+        unit.push_resource(HwResource::property(HwProperty::PhysicalAddressBits, 48))
             .expect("resource fits");
         let mut blob = HwTreeHeader::new(1, 1).to_le_bytes().to_vec();
         blob.extend_from_slice(&unit.to_le_bytes());
@@ -1131,7 +1136,10 @@ C 02  Network controller
         result.expect("listing succeeds");
         assert_eq!(
             out.lines()[1..],
-            ["  Faults raised on interrupt 1 of the node"]
+            [
+                "  Faults raised on interrupt 1 of the node",
+                "  Names 48-bit physical addresses",
+            ]
         );
     }
 

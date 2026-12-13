@@ -398,12 +398,13 @@ fn region_byte(handle: u64, i: usize) -> u8 {
 impl ShmMapper for MockMapper {
     type Region = MockRegion;
 
-    fn map(&mut self, grantor: ProcId, handle: u64, min_len: usize) -> Result<MockRegion, Errno> {
+    fn map(&mut self, grantor: ProcId, handle: u64, want: usize) -> Result<MockRegion, Errno> {
         let &(len, granted_by) = self.regions.get(&handle).ok_or(Errno::NotFound)?;
         if granted_by.is_some_and(|granted_by| granted_by != grantor) {
             return Err(Errno::NotFound);
         }
-        if len < min_len {
+        let pages = |len: usize| len.div_ceil(tairix_abi::memory::PAGE_SIZE);
+        if len < want || pages(len) > pages(want) {
             return Err(Errno::LengthOutOfRange);
         }
         Ok(MockRegion(
@@ -3121,7 +3122,11 @@ fn an_owner_retitles_its_window_and_a_refusal_changes_nothing() {
 
 #[test]
 fn create_is_refused_fail_closed() {
-    let loopback = Loopback::with_regions(&[(7, 2 * FRAME_LEN), (8, FRAME_LEN - 1)]);
+    let loopback = Loopback::with_regions(&[
+        (7, 2 * FRAME_LEN),
+        (8, FRAME_LEN - 1),
+        (9, FRAME_LEN + tairix_abi::memory::PAGE_SIZE),
+    ]);
     let mut client = connected(&loopback);
 
     // An unknown grant handle.
@@ -3136,6 +3141,11 @@ fn create_is_refused_fail_closed() {
     );
     assert_eq!(
         create_id(&mut client, 7, EVENTS_A, 3, "x"),
+        Err(Errno::LengthOutOfRange)
+    );
+    // Nor one spanning more pages than its frames, which would be mapped whole.
+    assert_eq!(
+        create_id(&mut client, 9, EVENTS_A, 1, "x"),
         Err(Errno::LengthOutOfRange)
     );
     // A kernel-domain caller is not a window client.
@@ -13094,7 +13104,7 @@ fn a_paste_past_the_first_offer_is_asked_again_at_its_length() {
     let loopback = Loopback::with_regions(&[(7, FRAME_LEN)]);
     let mut client = connected(&loopback);
     let window = create_id(&mut client, 7, EVENTS_A, 1, "a").expect("a");
-    let len = crate::clipboard::FIRST_OFFER * 2;
+    let len = tairix_abi::window_ipc::CLIPBOARD_FIRST_OFFER * 2;
     let long = u64::try_from(len).expect("a length");
     loopback.borrow_mut().host.clipboard_held.extend([
         ClipboardHeld {

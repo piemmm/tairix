@@ -233,11 +233,18 @@ impl Drop for HostFrames {
 
 impl PageTableFrames for HostFrames {
     fn alloc_table(&self) -> Option<TableFrame> {
+        self.alloc_table_under(u64::MAX)
+    }
+
+    fn alloc_table_under(&self, ceiling: u64) -> Option<TableFrame> {
         let mut state = self.state.lock();
+        let phys = state.base + state.next * IO_PAGE_SIZE;
+        if phys.checked_add(IO_PAGE_SIZE)? > ceiling {
+            return None;
+        }
         if let Some(budget) = state.budget.as_mut() {
             *budget = budget.checked_sub(1)?;
         }
-        let phys = state.base + state.next * IO_PAGE_SIZE;
         state.next += 1;
         let table = Box::into_raw(Box::new([0u64; PAGE_TABLE_ENTRIES]));
         state.live.insert(phys, table);
@@ -261,18 +268,21 @@ impl PageTableFrames for HostFrames {
         }
     }
 
-    fn alloc_block(&self, order: u32) -> Option<u64> {
+    fn alloc_block(&self, order: u32, ceiling: u64) -> Option<u64> {
         let frames = 1u64.checked_shl(order)?;
         let words = usize::try_from(frames)
             .ok()?
             .checked_mul(PAGE_TABLE_ENTRIES)?;
         let mut state = self.state.lock();
-        if let Some(budget) = state.budget.as_mut() {
-            *budget = budget.checked_sub(usize::try_from(frames).ok()?)?;
-        }
         // Aligned to its own size, as a buddy block is.
         let next = state.next.next_multiple_of(frames);
         let phys = state.base + next * IO_PAGE_SIZE;
+        if phys.checked_add(frames.checked_mul(IO_PAGE_SIZE)?)? > ceiling {
+            return None;
+        }
+        if let Some(budget) = state.budget.as_mut() {
+            *budget = budget.checked_sub(usize::try_from(frames).ok()?)?;
+        }
         state.next = next + frames;
         let block = Box::into_raw(alloc::vec![0u64; words].into_boxed_slice());
         state.blocks.insert(phys, (order, block));

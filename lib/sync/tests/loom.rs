@@ -13,16 +13,16 @@
 //! default `cargo test` workflow stays fast.
 //!
 //! Each test below exercises a small N-way interleaving (two or three
-//! threads, two or three operations each) — enough to catch missed
+//! threads, a handful of operations each) — enough to catch missed
 //! `Acquire`/`Release` pairings without blowing up the state space.
 
 #![cfg(loom)]
 
-use loom::sync::atomic::AtomicU64;
+use loom::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use loom::sync::Arc;
 use loom::thread;
 
-use tairix_sync::{claims, McsLock, McsNode, OnceCell, RwLock, SeqLock, SpinLock};
+use tairix_sync::{claims, Doorbell, McsLock, McsNode, OnceCell, RwLock, SeqLock, SpinLock};
 
 #[test]
 fn loom_spinlock_mutual_exclusion() {
@@ -157,6 +157,114 @@ fn loom_one_bit_has_exactly_one_winner() {
             usize::from(mine.is_some()) + usize::from(theirs.is_some()),
             1,
             "one bit must have exactly one winner"
+        );
+    });
+}
+
+/// A doorbell, the work its rings announce, and the carrier its deliveries
+/// cross: a pipe, whose read takes every byte written before it.
+struct Bell {
+    bell: Doorbell,
+    work: AtomicUsize,
+    carrier: AtomicUsize,
+}
+
+impl Bell {
+    fn ring(&self) {
+        self.work.fetch_add(1, Ordering::Relaxed);
+        if self.bell.ring() {
+            self.carrier.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// A ring whose delivery, if it owed one, the carrier refused.
+    fn ring_refused(&self) {
+        self.work.fetch_add(1, Ordering::Relaxed);
+        if self.bell.ring() {
+            self.bell.withdraw();
+        }
+    }
+}
+
+/// Once the rings stop, either a delivery is on its way to wake the answerer
+/// or it has seen every ring's work, and the carrier never holds more than one.
+/// The second ring from one thread is what catches an answer made before its
+/// take: the bell is left rung with nothing on its way, and that ring is lost.
+#[test]
+fn loom_a_doorbell_strands_no_ring() {
+    loom::model(|| {
+        let shared = Arc::new(Bell {
+            bell: Doorbell::new(),
+            work: AtomicUsize::new(0),
+            carrier: AtomicUsize::new(0),
+        });
+        let twice = {
+            let shared = shared.clone();
+            thread::spawn(move || {
+                shared.ring();
+                shared.ring();
+            })
+        };
+        let once = {
+            let shared = shared.clone();
+            thread::spawn(move || shared.ring())
+        };
+        // One turn of the answerer, racing the rings: a wait that returned on
+        // a delivery takes it, answers, and only then looks at the work.
+        let mut seen = 0;
+        if shared.carrier.load(Ordering::Relaxed) > 0 {
+            shared
+                .bell
+                .answer(|| shared.carrier.swap(0, Ordering::Acquire));
+            seen = shared.work.load(Ordering::Relaxed);
+        }
+        twice.join().unwrap();
+        once.join().unwrap();
+        let on_its_way = shared.carrier.load(Ordering::Relaxed);
+        assert!(
+            on_its_way > 0 || seen == 3,
+            "a ring's work was stranded with no delivery on its way"
+        );
+        assert!(on_its_way <= 1, "the carrier held {on_its_way} deliveries");
+    });
+}
+
+/// A delivery refused and withdrawn leaves the bell to the next ring: once the
+/// rings stop, the work of every ring — the refused one's, and any folded into
+/// it — is seen or has a delivery on its way, as long as one ring follows the
+/// refusal. Left rung, the bell would ask no later ring to deliver.
+#[test]
+fn loom_a_refused_delivery_strands_no_later_ring() {
+    loom::model(|| {
+        let shared = Arc::new(Bell {
+            bell: Doorbell::new(),
+            work: AtomicUsize::new(0),
+            carrier: AtomicUsize::new(0),
+        });
+        let refused_then_rung = {
+            let shared = shared.clone();
+            thread::spawn(move || {
+                shared.ring_refused();
+                shared.ring();
+            })
+        };
+        let once = {
+            let shared = shared.clone();
+            thread::spawn(move || shared.ring())
+        };
+        let mut seen = 0;
+        if shared.carrier.load(Ordering::Relaxed) > 0 {
+            shared
+                .bell
+                .answer(|| shared.carrier.swap(0, Ordering::Acquire));
+            seen = shared.work.load(Ordering::Relaxed);
+        }
+        refused_then_rung.join().unwrap();
+        once.join().unwrap();
+        let on_its_way = shared.carrier.load(Ordering::Relaxed);
+        assert!(
+            on_its_way > 0 || seen == 3,
+            "a ring's work was stranded with no delivery on its way"
         );
     });
 }

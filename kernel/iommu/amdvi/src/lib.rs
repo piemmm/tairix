@@ -96,13 +96,6 @@ const ENTRY_ADDRESS_BITS: u32 = 52;
 /// within a bus transaction of its tail, where an erratum lets it land late.
 const RECORD_LANDING_NS: u64 = 1_000_000;
 
-/// What a domain translates between: its four levels' reach, onto every
-/// address an entry names.
-const REACH: Reach = Reach {
-    input_bits: reach_bits(LEVELS),
-    output_bits: ENTRY_ADDRESS_BITS,
-};
-
 /// One AMD-Vi unit.
 ///
 /// Its device table, command buffer, event log and remapping tables are
@@ -220,6 +213,8 @@ impl<'f, R: Registers> AmdViUnit<'f, R> {
     /// device's DMA passes untranslated until [`IommuUnit::enable`] turns it
     /// on (`plans/OPEN-DEFECTS.md`). `function` is the PCI function the
     /// unit is and its node address, through which it raises its faults.
+    /// `address_bits` is the physical address size its platform states, past
+    /// which the unit names no frame, nor past what an entry holds.
     ///
     /// The unit is told to snoop the CPU's caches, as every AMD-Vi unit can,
     /// so its tables are never written back.
@@ -235,6 +230,7 @@ impl<'f, R: Registers> AmdViUnit<'f, R> {
         frames: &'f dyn PageTableFrames,
         clock: &'f dyn Clock,
         function: Option<(&'f dyn UnitFunction, u32)>,
+        address_bits: u32,
     ) -> Result<Self, IommuError> {
         if regs.window_len() < regs::WINDOW {
             return Err(IommuError::OutOfRange);
@@ -243,7 +239,11 @@ impl<'f, R: Registers> AmdViUnit<'f, R> {
         if !features.host_translation() {
             return Err(IommuError::OutOfRange);
         }
-        let memory = TableMemory::new(frames, None);
+        let reach = Reach {
+            input_bits: reach_bits(LEVELS),
+            output_bits: ENTRY_ADDRESS_BITS.min(address_bits),
+        };
+        let memory = TableMemory::new(frames, None, reach);
         let ids = Ids::new(FIRST_DOMAIN, DOMAIN_IDS);
         let (devices, queue, events) = Self::tables(&memory)?;
         let unit = Self {
@@ -630,7 +630,7 @@ impl<R: Registers> IommuUnit for AmdViUnit<'_, R> {
     fn profile(&self) -> UnitProfile {
         UnitProfile {
             tables: tairix_kernel_iommu_api::Tables::Walked(tairix_kernel_iommu_api::Stage::Second),
-            reach: REACH,
+            reach: self.memory.reach(),
             reserved: &RESERVED,
             write_only: true,
         }
@@ -650,7 +650,7 @@ impl<R: Registers> IommuUnit for AmdViUnit<'_, R> {
     }
 
     fn create_domain(&self, _aperture: u64) -> Result<DomainId, IommuError> {
-        let table = IoPageTable::new(HostTables, LEVELS, self.memory, REACH)?;
+        let table = IoPageTable::new(HostTables, LEVELS, self.memory)?;
         let mut life = self.lifecycle.lock();
         let id = life.ids.take_sixteen_bits()?;
         if let Err((err, _table)) = self.domains.insert(u32::from(id), table) {

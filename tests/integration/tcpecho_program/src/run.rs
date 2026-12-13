@@ -153,8 +153,9 @@ mod program {
     /// the stack posts one, never spinning.
     fn park_for_event(set: u64, deadline_ns: u64) -> Result<(), &'static str> {
         let now = tairix_rt::clock_get();
-        let mut token = 0u64;
-        if now >= deadline_ns || tairix_rt::waitset_wait(set, deadline_ns - now, &mut token) != 0 {
+        if now >= deadline_ns
+            || !matches!(tairix_rt::waitset_wait(set, deadline_ns - now), Ok(Some(_)))
+        {
             return Err("tcpecho: timed out waiting for a stream event");
         }
         Ok(())

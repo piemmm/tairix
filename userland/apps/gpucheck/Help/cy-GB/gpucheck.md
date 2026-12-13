@@ -20,8 +20,9 @@ a yw'r ddau'n cytuno.
 Mae'r gwaith yn ysgrifennu patrwm hysbys i gof y gall y gorchymyn ei
 ddarllen, yn llenwi'r cof wrth ei ochr, yn copïo'r ddau drwy gof y mae'r
 GPU yn ei gadw iddo'i hun ac yn ôl, ac yna'n gofyn am lenwad heibio i
-ddiwedd byffer, y mae'n rhaid i bob dyfais ei wrthod. Yna mae'n rhedeg
-pob un o raglenni graffeg y system ei hun ar lun hysbys. Os gall y GPU
+ddiwedd byffer, y mae'n rhaid i bob dyfais ei wrthod. Os yw'r GPU yn
+rhedeg rhaglenni, yna mae'r gwaith yn rhedeg pob un o raglenni graffeg y
+system ei hun ar lun hysbys. Os gall y GPU
 ddal pob math o lun y mae'r cam nesaf yn ei ddefnyddio, mae'r gwaith yn
 copïo lluniau i mewn i'r cof ac allan ohono ac o un llun i'r llall, yn
 eu clirio, ac yn rhedeg rhaglen sy'n darllen, yn ysgrifennu ac yn samplu
@@ -31,16 +32,18 @@ sydd y tu ôl, gan hepgor siapiau sy'n wynebu i ffwrdd, gan gymysgu
 lliwiau a chadw rhai heb eu cyffwrdd, ac yn casglu pedwar sampl o bob
 picsel yn un. Mae hefyd yn lluniadu o restr yn y cof sy'n enwi'r copi
 cyntaf o siâp i'w luniadu, y mae'n rhaid i GPU na all wneud hynny ei
-ateb drwy roi'r gorau i'r lluniadu. Wedyn, mae'n gofyn i'r GPU redeg
-rhaglen dros fwy o grwpiau o waith nag y mae'n eu caniatáu, y mae'n
-rhaid i bob dyfais ei ateb drwy roi'r gorau i'r gwaith hwnnw. Yn olaf,
+ateb drwy roi'r gorau i'r lluniadu. Wedyn, gofynnir i GPU sy'n rhedeg
+rhaglenni redeg un dros fwy o grwpiau o waith nag y mae'n eu caniatáu, y
+mae'n rhaid iddo ei ateb drwy roi'r gorau i'r gwaith hwnnw. Yn olaf,
 mae'n rhedeg rhaglenni bach sydd rhyngddynt yn defnyddio pob cyfarwyddyd
 y caiff rhaglen GPU ei ddefnyddio, a rhaid i bob ateb gyfateb i ateb y
 ddyfais feddalwedd mor fanwl ag y mae diffiniad ei gyfarwyddyd yn ei
 warantu; ni chaiff GPU na all redeg un ohonynt ei farnu arni. Mae GPU yn
 cytuno pan fydd yn gadael yr un beitiau â'r ddyfais feddalwedd, yn
 gwrthod y llenwad hwnnw am yr un rheswm, yn rhoi'r gorau i'r un gwaith,
-ac yn ateb pob un o'r rhaglenni hynny yn yr un modd.
+ac yn ateb pob un o'r rhaglenni hynny yn yr un modd. Ni chaiff GPU ei
+farnu ond ar y camau y mae'n dweud y gall eu rhedeg, felly caiff GPU nad
+yw'n rhedeg rhaglenni ei wirio o ran copïo a llenwi yn unig.
 
 Mae'r gorchymyn yn argraffu un llinell ar gyfer pob GPU, gan enwi ei
 nod caledwedd: naill ai bod y GPU yn cytuno, neu'r gwahaniaeth cyntaf a

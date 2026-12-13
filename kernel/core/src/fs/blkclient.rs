@@ -220,10 +220,10 @@ impl BlkClient {
     /// medium: `None` for a device that states none or refuses the question,
     /// which proves nothing.
     #[must_use]
-    pub fn identify(&self) -> Option<BlkDeviceIdentity> {
+    pub fn identify(&mut self) -> Option<BlkDeviceIdentity> {
         // Cleared first, so a driver answering without writing the window
         // states none rather than an earlier transfer's bytes.
-        self.window_write(&[0; BLK_DEVICE_IDENTITY_LEN]);
+        self.window_write(&[0; BLK_DEVICE_IDENTITY_LEN]).ok()?;
         self.transfer(BlkRequest {
             op: BlkOp::Identity,
             lba: 0,
@@ -232,7 +232,7 @@ impl BlkClient {
         })
         .ok()?;
         let mut stated = [0u8; BLK_DEVICE_IDENTITY_LEN];
-        self.window_read(&mut stated);
+        self.window_read(&mut stated).ok()?;
         BlkDeviceIdentity::new(stated)
     }
 
@@ -460,30 +460,20 @@ impl BlkClient {
         u64::from(request.blocks) * u64::from(self.geometry.block_size)
     }
 
-    /// Copy `data` into the shared window (a write's payload).
-    fn window_write(&self, data: &[u8]) {
-        debug_assert!(data.len() <= self.window.len());
-        // SAFETY: `connect` verified the window holds at least
-        // `BLK_DATA_LEN` bytes and every caller bounds `data` by
-        // `BLK_DATA_LEN`; the copy goes through raw pointers so no
-        // reference over memory the serving driver may concurrently touch
-        // is ever formed, and the source is a live kernel slice.
-        unsafe {
-            core::ptr::copy_nonoverlapping(data.as_ptr(), self.window.as_ptr(), data.len());
-        }
+    /// Copy `data` into the shared window (a write's payload), refusing what
+    /// outruns it.
+    fn window_write(&mut self, data: &[u8]) -> Result<(), DriverError> {
+        // SAFETY: the client is held mutably, so no other kernel copy
+        // reaches the window.
+        unsafe { self.window.copy_in(0, data) }.map_err(|_| DriverError::LengthOutOfRange)
     }
 
-    /// Copy a completed read's payload out of the shared window.
-    fn window_read(&self, data: &mut [u8]) {
-        debug_assert!(data.len() <= self.window.len());
-        // SAFETY: as for `window_write` — bounded by the connect-time
-        // window check, raw-pointer copy only, destination is a live
-        // kernel slice. The bytes are device data the filesystem layer
-        // validates; a torn concurrent write by a hostile driver yields
-        // wrong *data*, never memory unsafety.
-        unsafe {
-            core::ptr::copy_nonoverlapping(self.window.as_ptr(), data.as_mut_ptr(), data.len());
-        }
+    /// Copy a completed read's payload out of the shared window, refusing
+    /// more than it holds.
+    fn window_read(&mut self, data: &mut [u8]) -> Result<(), DriverError> {
+        // SAFETY: as for `window_write`. The bytes are device data the
+        // filesystem layer validates.
+        unsafe { self.window.copy_out(0, data) }.map_err(|_| DriverError::LengthOutOfRange)
     }
 
     /// Validate a transfer's shape against the connect-time geometry,
@@ -565,7 +555,7 @@ impl Block for BlkClient {
                 binding: self.binding,
             })
             .map_err(DriverError::from_errno)?;
-            self.window_read(&mut buf[off..off + chunk]);
+            self.window_read(&mut buf[off..off + chunk])?;
             off += chunk;
             lba += u64::from(blocks);
         }
@@ -585,7 +575,7 @@ impl Block for BlkClient {
             let chunk = (buf.len() - off).min(BLK_DATA_LEN);
             let blocks =
                 u32::try_from(chunk / block_size).map_err(|_| DriverError::LengthOutOfRange)?;
-            self.window_write(&buf[off..off + chunk]);
+            self.window_write(&buf[off..off + chunk])?;
             self.transfer(BlkRequest {
                 op: BlkOp::Write,
                 lba,
@@ -959,8 +949,10 @@ mod tests {
             // The geometry, then the identity.
             let server = serve(endpoint, Window(window), StdArc::clone(&device), 2);
             let hold = KernelHold::for_test(window, BLK_DATA_LEN);
-            let client = BlkClient::connect(id, hold, &SINK).expect("connect");
-            client.window_write(&[0xEE; BLK_DEVICE_IDENTITY_LEN]);
+            let mut client = BlkClient::connect(id, hold, &SINK).expect("connect");
+            client
+                .window_write(&[0xEE; BLK_DEVICE_IDENTITY_LEN])
+                .expect("fits the window");
             assert_eq!(client.identify(), identity);
             server.join().unwrap();
         }

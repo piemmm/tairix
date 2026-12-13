@@ -17,6 +17,7 @@ use tairix_crt::screen::{fit, Drawing, Picture, Scaling, DOT};
 use tairix_crt::Tube;
 use tairix_geometry::{Rect, Region, Scale};
 use tairix_machines::menu::{Effect, Followed};
+use tairix_machines::paint::owe_painted;
 use tairix_openmicro::front::keys::{self, Edges, Keyboard, MachineKey, Mapping, Press, Stick};
 use tairix_openmicro::front::library::Joystick;
 use tairix_openmicro::front::media::{Disc, FileWork, Handover, Holding, Rack, Saving, Tape};
@@ -45,7 +46,7 @@ use tairix_sandbox::{SupervisedSession, WorkerMemory};
 use tairix_theme::Theme;
 use tairix_window::app::{self, Fitted, LazyPool, WindowPane};
 use tairix_window::{
-    pointer_input_events, pointer_point, Desktop, Owed, PresentState, Repaint, WindowSizing,
+    pointer_input_events, pointer_point, Desktop, Owed, PresentState, WindowSizing,
 };
 
 use crate::program::{Client, APP_NAME, LATENCY_FRAMES, LEAST_RING_PER_SECOND};
@@ -1619,7 +1620,7 @@ impl MachineWindow {
     /// Present what the paint drew into the window, shaped as `mode`, and
     /// where it carries a view, the canvas rows that changed.
     fn present(&mut self, client: &mut Client, mode: &DisplayMode, viewed: bool) {
-        self.owed.owe(mode, Repaint::Reported, &self.damage);
+        owe_painted(&mut self.owed, mode, &self.damage);
         let parts = self.owed.take(mode);
         let view_damage = if viewed { self.take_view_rows() } else { None };
         let presented = match (parts, view_damage) {

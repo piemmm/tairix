@@ -290,9 +290,8 @@ impl<S, Req, Ans, D: Desk<Req, Ans>> Worker<S, Req, Ans, D> {
     /// Carry out one job taken from the desk, leave its answer, and `nudge`
     /// the loop if it is owed a wake.
     ///
-    /// The nudge is a pipe write, which blocks while the pipe is full, so it
-    /// runs with the desk released: holding it there would leave the loop
-    /// unable to reach the desk and so never draining the pipe.
+    /// The nudge can be a syscall, so it runs with the desk released rather
+    /// than keeping the loop off the desk across it.
     fn carry_out(&self, job: &mut Req, ticket: D::Ticket, nudge: impl FnOnce()) {
         // The wait itself, with the desk unlocked: this is the call that
         // would otherwise have frozen the window.
@@ -759,8 +758,8 @@ mod tests {
         );
     }
 
-    /// A worker leaves its answer and only then nudges the loop, so a nudge
-    /// held up by a full pipe never keeps the loop from the desk it drains.
+    /// A worker leaves its answer and only then nudges the loop, so the
+    /// nudge's syscall never keeps the loop from the desk.
     #[test]
     fn a_worker_nudges_the_loop_with_the_desk_released() {
         let (job, done) = job();

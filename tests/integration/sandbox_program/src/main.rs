@@ -354,14 +354,11 @@ mod program {
                 // without reporting.
                 return 48;
             }
-            let mut token = 0u64;
-            if tairix_rt::waitset_wait(set, SESSION_TIMEOUT_NS, &mut token) < 0 {
-                return 49;
-            }
-            let stepped = match token {
-                TOKEN_WRITE => session.on_writable(),
-                TOKEN_READ => session.on_readable(),
-                _ => return 50,
+            let stepped = match tairix_rt::waitset_wait(set, SESSION_TIMEOUT_NS) {
+                Ok(Some(TOKEN_WRITE)) => session.on_writable(),
+                Ok(Some(TOKEN_READ)) => session.on_readable(),
+                Ok(Some(_)) => return 50,
+                Ok(None) | Err(_) => return 49,
             };
             if stepped.is_err() {
                 return 51;
@@ -407,10 +404,9 @@ mod program {
                 session.wants_write(),
             )
             .map_err(|_| SessionError::WorkerFailed)?;
-        let mut token = 0u64;
-        if tairix_rt::waitset_wait(set, SESSION_TIMEOUT_NS, &mut token) != 0 {
+        let Ok(Some(token)) = tairix_rt::waitset_wait(set, SESSION_TIMEOUT_NS) else {
             return Err(SessionError::WorkerFailed);
-        }
+        };
         let now = tairix_rt::clock_get();
         match token {
             TOKEN_WRITE => session.on_writable(now)?,
@@ -501,9 +497,7 @@ mod program {
         if members.sync(None, false, false).is_err() {
             return 68;
         }
-        let mut token = 0u64;
-        let waited = tairix_rt::waitset_wait(set, due.saturating_sub(now), &mut token);
-        if waited != 0 && Errno::try_from_syscall(waited) != Some(Errno::TimedOut) {
+        if tairix_rt::waitset_wait(set, due.saturating_sub(now)).is_err() {
             return 69;
         }
         if session.start(tairix_rt::clock_get()) != Some(2) {

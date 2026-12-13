@@ -126,6 +126,7 @@
   - [`tairix-obey`](./lib/obey.md)
   - [`tairix-openbasic`](./lib/openbasic.md)
   - [`tairix-parallel`](./lib/parallel.md)
+  - [`tairix-partids`](./lib/partids.md)
   - [`tairix-path`](./lib/path.md)
   - [`tairix-pdf`](./lib/pdf.md)
   - [`tairix-player`](./lib/player.md)

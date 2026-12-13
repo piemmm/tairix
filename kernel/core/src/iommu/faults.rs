@@ -259,7 +259,7 @@ impl Translation {
             if budget.drain(clock.now_ns()).is_err()
                 || !self.drain_pass(index, budget, self.audit, clock)
             {
-                return;
+                break;
             }
         }
     }

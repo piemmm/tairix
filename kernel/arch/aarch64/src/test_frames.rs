@@ -10,7 +10,11 @@ use tairix_arch_api::{PageTableFrames, TableFrame, PAGE_TABLE_ENTRIES};
 /// Zeroed, size-aligned blocks from the host heap; a block's address is its
 /// "physical" one.
 #[derive(Default)]
-pub(crate) struct HostBlocks(Mutex<Vec<(usize, u32, *mut u8)>>);
+pub(crate) struct HostBlocks {
+    blocks: Mutex<Vec<(usize, u32, *mut u8)>>,
+    /// The ceiling each block was asked for below, in the order asked.
+    ceilings: Mutex<Vec<u64>>,
+}
 
 // SAFETY: every pointer is a live heap block only the mutex hands out, and
 // the tests touch a block's memory through one owner at a time.
@@ -26,12 +30,17 @@ fn layout(order: u32) -> Layout {
 impl HostBlocks {
     /// Blocks handed out and not yet freed.
     pub(crate) fn live(&self) -> usize {
-        self.0.lock().unwrap().len()
+        self.blocks.lock().unwrap().len()
+    }
+
+    /// The ceiling each block was asked for below, in the order asked.
+    pub(crate) fn ceilings(&self) -> Vec<u64> {
+        self.ceilings.lock().unwrap().clone()
     }
 
     /// The word at `phys`, which a live block holds.
     pub(crate) fn read(&self, phys: u64) -> u64 {
-        let blocks = self.0.lock().unwrap();
+        let blocks = self.blocks.lock().unwrap();
         let address = usize::try_from(phys).unwrap();
         let &(base, _, ptr) = blocks
             .iter()
@@ -45,7 +54,7 @@ impl HostBlocks {
 
 impl PageTableFrames for HostBlocks {
     fn alloc_table(&self) -> Option<TableFrame> {
-        let phys = self.alloc_block(0)?;
+        let phys = self.alloc_block(0, u64::MAX)?;
         let ptr = self.block_at(phys, 0)?;
         // SAFETY: a fresh, zeroed, frame-aligned block of 512 words that only
         // this frame names.
@@ -58,24 +67,30 @@ impl PageTableFrames for HostBlocks {
     fn free_table(&self, phys: u64) {
         self.free_block(phys, 0);
     }
-    fn alloc_block(&self, order: u32) -> Option<u64> {
+    fn alloc_block(&self, order: u32, ceiling: u64) -> Option<u64> {
+        self.ceilings.lock().unwrap().push(ceiling);
         // SAFETY: a non-zero size, power-of-two alignment layout.
         let ptr = unsafe { alloc_zeroed(layout(order)) };
         if ptr.is_null() {
             return None;
         }
-        self.0.lock().unwrap().push((ptr as usize, order, ptr));
+        if ptr as u64 + (4096 << order) > ceiling {
+            // SAFETY: as `free_block`, for the block just drawn.
+            unsafe { dealloc(ptr, layout(order)) };
+            return None;
+        }
+        self.blocks.lock().unwrap().push((ptr as usize, order, ptr));
         Some(ptr as u64)
     }
     fn block_at(&self, phys: u64, order: u32) -> Option<*mut u64> {
-        let blocks = self.0.lock().unwrap();
+        let blocks = self.blocks.lock().unwrap();
         blocks
             .iter()
             .find(|&&(base, size, _)| base as u64 == phys && size == order)
             .map(|&(_, _, ptr)| ptr.cast())
     }
     fn free_block(&self, phys: u64, order: u32) {
-        let mut blocks = self.0.lock().unwrap();
+        let mut blocks = self.blocks.lock().unwrap();
         let index = blocks
             .iter()
             .position(|&(base, size, _)| base as u64 == phys && size == order)
@@ -89,7 +104,7 @@ impl PageTableFrames for HostBlocks {
 
 impl Drop for HostBlocks {
     fn drop(&mut self) {
-        for &(_, order, ptr) in self.0.get_mut().unwrap().iter() {
+        for &(_, order, ptr) in self.blocks.get_mut().unwrap().iter() {
             // SAFETY: as `free_block`, at the end of the test that drew it.
             unsafe { dealloc(ptr, layout(order)) };
         }

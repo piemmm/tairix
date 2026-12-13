@@ -251,7 +251,6 @@ impl<'b> Service<'b> {
     /// Serve `supplier` until the service ends, answering why it did.
     pub fn run<S: Supplier + ?Sized>(self, supplier: &mut S) -> Ended {
         let clock = tairix_rt::ClockDelay::new();
-        let timed_out = Errno::TimedOut.to_syscall();
         let set = self.set;
         let mut member = |op: WaitSetOp, port: u64| {
             tairix_rt::waitset_ctl(set, op, WaitSourceKind::PortRoom, port, ROOM_TOKEN) == 0
@@ -273,17 +272,11 @@ impl<'b> Service<'b> {
                 Timer::Wait(ns) => ns,
             };
             let timeout_ns = pause.bound(timeout_ns, tairix_rt::clock_get);
-            let mut token = 0u64;
-            let status = tairix_rt::waitset_wait(self.set, timeout_ns, &mut token);
-            if status == timed_out {
-                continue;
-            }
-            if status < 0 {
-                return Ended::WaitFaulted;
-            }
-            if status != 0 {
-                continue;
-            }
+            let token = match tairix_rt::waitset_wait(self.set, timeout_ns) {
+                Ok(Some(token)) => token,
+                Ok(None) => continue,
+                Err(_) => return Ended::WaitFaulted,
+            };
             match token {
                 ENDPOINT_TOKEN => match tairix_rt::call_recv_ready(self.id, self.request) {
                     Ok(Some(call)) => supplier.serve(call.ticket, &self.request[..call.len]),

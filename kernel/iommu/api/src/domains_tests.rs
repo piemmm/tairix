@@ -8,7 +8,7 @@ use crate::testunit::{completion, Clock0, Gated, Leaping};
 use crate::{Access, TableMemory, IO_PAGE_SIZE};
 
 fn table(frames: &HostFrames) -> IoPageTable<'_, ModelFormat> {
-    IoPageTable::new(ModelFormat, 3, TableMemory::new(frames, None), REACH).unwrap()
+    IoPageTable::new(ModelFormat, 3, TableMemory::new(frames, None, REACH)).unwrap()
 }
 
 /// A domain whose one page was mapped and unmapped, so its walk's tables
@@ -56,7 +56,7 @@ fn a_refused_domain_comes_back_to_its_caller() {
 #[test]
 fn a_confirmation_frees_the_tables_only_once_its_batch_is_done() {
     let frames = HostFrames::new(0x1_0000_0000);
-    let memory = TableMemory::new(&frames, None);
+    let memory = TableMemory::new(&frames, None, REACH);
     let queue = CommandQueue::new(&memory).unwrap();
     let live = frames.live();
     let domains = DomainMap::new();
@@ -99,7 +99,7 @@ fn unheld<V>(domains: &DomainMap<V>, id: u32) -> bool {
 /// neither the map nor the domain.
 fn confirm_while_held(commands: usize) {
     let frames = HostFrames::new(0x1_0000_0000);
-    let memory = TableMemory::new(&frames, None);
+    let memory = TableMemory::new(&frames, None, REACH);
     let queue = CommandQueue::new(&memory).unwrap();
     let domains = DomainMap::new();
     assert!(domains.insert(1, retiring(&frames)).is_ok());

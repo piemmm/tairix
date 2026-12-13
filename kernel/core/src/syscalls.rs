@@ -2757,13 +2757,15 @@ where
     }
 
     /// Map the shared region behind the caller's grant `handle` when
-    /// `grantor` delegated it (`None`: the kernel minted it the caller),
-    /// writing its byte length to `len_out`.
+    /// `grantor` delegated it (`None`: the kernel minted it the caller), if it
+    /// spans no more pages than `most` bytes, writing its byte length to
+    /// `len_out`.
     fn map_granted_region(
         &self,
         caller: &CallerContext<'_>,
         handle: u64,
         grantor: Option<ProcId>,
+        most: usize,
         len_out: u64,
     ) -> SyscallResult {
         // Resolve `handle` **for the calling task** (`caller.task_id` is
@@ -2787,8 +2789,12 @@ where
         // live space and account the mapping so the region's frames are not
         // freed while the caller still maps them. A region torn down between
         // grant and map fails closed `NotFound`.
-        let (base_va, len) =
-            crate::sharedreg::map(self.shared_mem_facility, caller.process(), resource.base())?;
+        let (base_va, len) = crate::sharedreg::map(
+            self.shared_mem_facility,
+            caller.process(),
+            resource.base(),
+            most,
+        )?;
         // The map grew the caller's live space; publish the region's own
         // pages so the `len_out` copy sees current memory, exactly as
         // `shm_create`. A desktop session takes this path for every frame
@@ -2963,7 +2969,7 @@ where
     /// Answer a driver adopting the console hosted as `current` at `mode`:
     /// the instance it is hosted for, or its node's next instance, mapped the
     /// same memory. The next instance is recorded only once its device is
-    /// known to reach the whole block.
+    /// known to reach the console's pages.
     fn rehost_console(
         &self,
         hosted: &mut Option<crate::console_host::Hosted>,
@@ -3003,8 +3009,8 @@ where
                 Ok(device_addr)
             }
             Err(err) => {
-                // A window that does not hold the whole block is never named
-                // to the device, and its mapping, if any, is undone.
+                // A window that does not hold the console is never named to
+                // the device, and its mapping, if any, is undone.
                 let undone = custodian.translation().map_or(Ok(()), |translation| {
                     translation.unmap(
                         custodian.node,
@@ -8251,8 +8257,8 @@ impl<'a> AuditRecord<'a> {
 }
 
 /// Where a new instance of the hosting node's driver, holding `custodian`,
-/// reaches the console's `block`: mapped into its domain below `limit`, or
-/// untranslated where the block lies below `limit`.
+/// reaches the console's pages of `block`: mapped into its domain below
+/// `limit`, or untranslated where they lie below `limit`.
 fn rehost(block: SharedChunk, custodian: &DmaCustodian, limit: u64) -> Result<u64, DmaError> {
     let beyond = DmaError::Alloc(AllocError::OutOfRange);
     let end = block
@@ -10679,6 +10685,7 @@ where
         caller: &CallerContext<'_>,
         dma: u64,
         reach: u64,
+        charged_out: u64,
     ) -> SyscallResult {
         // The dispatcher enforced `CAP_MEM_DMA`; the node and generation are
         // the kernel's record of the caller's own load.
@@ -10692,29 +10699,37 @@ where
         };
         dma_constraint(&resource)?;
         let (translation, _) = self.translation_of(&driver).ok_or(Errno::NotSupported)?;
-        self.charge_first_domain(process, &driver, translation)?;
         let bytes = translation.context_bytes(driver.node, reach)?;
+        // Told before anything is charged or made, so a refused write leaves
+        // nothing to undo.
+        self.copy_out_user(caller, charged_out, &bytes.to_le_bytes())?;
+        self.charge_first_domain(process, &driver, translation)?;
         self.aspaces
             .write()
             .try_charge_aspace_bytes(process, bytes)?;
-        let minted = translation
-            .create_context(driver.node, driver.generation, reach)
-            .and_then(|context| {
-                let grant = HwResource::dma_context_grant(context, dma, bytes);
-                let minted = self
-                    .aspaces
-                    .write()
-                    .mint_node_grant(process, grant, driver.node);
-                if minted.is_err() {
-                    // No grant names it, so only its owner's retirement, which
-                    // ended it already, can refuse this.
-                    let _ = translation.destroy_context(driver.node, driver.generation, context);
+        let context = match translation.create_context(driver.node, driver.generation, reach) {
+            Ok(context) => context,
+            Err(errno) => {
+                self.aspaces.write().credit_aspace_bytes(process, bytes);
+                return Err(errno);
+            }
+        };
+        let grant = HwResource::dma_context_grant(context, dma, bytes);
+        let minted = self
+            .aspaces
+            .write()
+            .mint_node_grant(process, grant, driver.node);
+        let handle = match minted {
+            Ok(handle) => handle,
+            Err(errno) => {
+                // One its unit could not let go of keeps its tables, and their
+                // charge, until its owner's retirement ends it.
+                let ended = translation.destroy_context(driver.node, driver.generation, context);
+                if ended != Err(Errno::DeviceFault) {
+                    self.aspaces.write().credit_aspace_bytes(process, bytes);
                 }
-                minted
-            });
-        let Ok(handle) = minted else {
-            self.aspaces.write().credit_aspace_bytes(process, bytes);
-            return minted;
+                return Err(errno);
+            }
         };
         // The grant carries the charge from here, so its revocation credits it.
         self.keep_unless_removed(driver.node)?;
@@ -13898,8 +13913,9 @@ where
     fn shm_map(&self, caller: &CallerContext<'_>, handle: u64, len_out: u64) -> SyscallResult {
         // Step 2 (capability) was enforced by the dispatcher: the `shm_map`
         // spec carries `CAP_SHM`. A region another process delegated is
-        // mapped only through `shm_map_from`, naming that process.
-        self.map_granted_region(caller, handle, None, len_out)
+        // mapped only through `shm_map_from`, naming that process and bounding
+        // its length; one the kernel minted the caller is its own to size.
+        self.map_granted_region(caller, handle, None, usize::MAX, len_out)
     }
 
     fn share_map(&self, caller: &CallerContext<'_>, len_out: u64) -> SyscallResult {
@@ -13907,7 +13923,9 @@ where
         // spends the claim whatever it answers, so an unwind that could not take
         // its mapping back never lets a second call map the region again.
         let (handle, grantor) = self.aspaces.write().claim_spawn_share(caller.process())?;
-        self.map_granted_region(caller, handle, Some(grantor), len_out)
+        // The spawner that shared it sized it, as it chose everything else the
+        // child starts with.
+        self.map_granted_region(caller, handle, Some(grantor), usize::MAX, len_out)
     }
 
     fn shm_map_from(
@@ -13916,6 +13934,7 @@ where
         handle: u64,
         grantor: u64,
         grantor_len: usize,
+        most: usize,
         len_out: u64,
     ) -> SyscallResult {
         // `CAP_SHM` was enforced by the dispatcher. A short identity buffer
@@ -13925,7 +13944,7 @@ where
         }
         let mut bytes = [0u8; PROC_ID_LEN];
         self.copy_in_user(caller, grantor, &mut bytes)?;
-        self.map_granted_region(caller, handle, Some(ProcId::from_raw(bytes)), len_out)
+        self.map_granted_region(caller, handle, Some(ProcId::from_raw(bytes)), most, len_out)
     }
 
     fn shm_grant(&self, caller: &CallerContext<'_>, region: u64, endpoint: u64) -> SyscallResult {
@@ -14123,7 +14142,7 @@ where
         self.delegate_to_instance(caller, ep.owner_instance(), wanted)
     }
 
-    fn shm_unmap(&self, caller: &CallerContext<'_>, base: u64, _len: usize) -> SyscallResult {
+    fn shm_unmap(&self, caller: &CallerContext<'_>, base: u64) -> SyscallResult {
         // No capability: this releases only the caller's own mapping (the
         // `mem_unmap` posture). Resolve `(caller, base)` against the
         // per-task mapping records, tear down only that mapping's page-table
@@ -40028,16 +40047,22 @@ mod tests {
         }
     }
 
+    /// `pages` as whole blocks laid end to end from `base`.
+    fn end_to_end(base: u64, pages: u64) -> alloc::vec::Vec<crate::devres::SharedChunk> {
+        let mut next = base;
+        crate::devres::SharedChunk::whole_blocks(pages, |order| {
+            let at = next;
+            next += (tairix_kernel_mem::PAGE_SIZE as u64) << order;
+            at
+        })
+    }
+
     impl crate::devres::SharedMemFacility for RevokedMidMap {
         fn alloc_region(
             &self,
             pages: u64,
         ) -> Result<alloc::vec::Vec<crate::devres::SharedChunk>, Errno> {
-            Ok(alloc::vec![crate::devres::SharedChunk {
-                phys_base: 0x2100_0000,
-                order: 0,
-                pages
-            }])
+            Ok(end_to_end(0x2100_0000, pages))
         }
         fn map_region(
             &self,
@@ -47002,16 +47027,16 @@ mod tests {
                 return Err(Errno::NotSupported);
             };
             self.requested.write().push((pages, limit));
-            let pages = pages.next_power_of_two();
-            let end = CONSOLE_BLOCK_PHYS + pages * tairix_kernel_mem::PAGE_SIZE as u64;
+            let chunk = crate::devres::SharedChunk {
+                phys_base: CONSOLE_BLOCK_PHYS,
+                order: pages.next_power_of_two().trailing_zeros(),
+                pages,
+            };
+            let end = chunk.phys_base + chunk.block_pages() * tairix_kernel_mem::PAGE_SIZE as u64;
             if limit != 0 && end > limit {
                 return Err(Errno::OutOfMemory);
             }
-            Ok(alloc::vec![crate::devres::SharedChunk {
-                phys_base: CONSOLE_BLOCK_PHYS,
-                order: pages.trailing_zeros(),
-                pages,
-            }])
+            Ok(alloc::vec![chunk])
         }
 
         fn map_region(
@@ -47889,9 +47914,9 @@ mod tests {
         assert!(blocks.freed.read().is_empty());
     }
 
-    /// A successor whose window does not hold the whole block is never told
-    /// of it, and the hosting stays the instance's that its device was told
-    /// of: the successor's later word frees nothing.
+    /// A successor whose window does not hold the console is never told of
+    /// it, and the hosting stays the instance's that its device was told of:
+    /// the successor's later word frees nothing.
     #[test]
     fn a_successor_whose_window_misses_the_block_is_refused_and_records_nothing() {
         static QUARANTINE: RecordingQuarantine = RecordingQuarantine::new();
@@ -47917,6 +47942,42 @@ mod tests {
             alloc::vec![(CONSOLE_BLOCK_PHYS, host)]
         );
         assert!(blocks.freed.read().is_empty());
+    }
+
+    /// A successor whose window holds the console's pages hosts them, though
+    /// the block they lie in runs past it: its device is told the pages alone.
+    #[test]
+    fn a_successor_whose_window_holds_the_console_but_not_its_block_hosts_it() {
+        static QUARANTINE: RecordingQuarantine = RecordingQuarantine::new();
+        let scene = ConsoleScene::new();
+        let engine = scene.engine();
+        let console = HostableConsole::leaked(None, false, 0);
+        let blocks = ConsoleBlocks::leaked();
+        let h = scene.handlers(display_tree(&[(0x44, true)]), console, blocks, &QUARANTINE);
+        assert_eq!(adopt(&h, &engine, 1280, 800), Ok(16));
+        let _ = h.reclaim_process_resources(ProcessId(engine.task), DriverEnding::Clean);
+
+        // 1280 x 800 pixels of four bytes are 1000 pages of a 1024-page block.
+        let console_end = CONSOLE_BLOCK_PHYS + 1000 * PAGE_SIZE as u64;
+        let window = HwResource::dma_translated(
+            console_end,
+            console_end,
+            0xC000_0000,
+            tairix_abi::DmaCoherence::Snooped,
+        );
+        let successor = scene.driver(
+            0x44,
+            crate::iommu::DmaPath::Untranslated,
+            window,
+            &[CapabilityId::MEM_DMA],
+        );
+        assert_eq!(adopt(&h, &successor, 1280, 800), Ok(16));
+        assert_eq!(
+            scene.hosted(&successor).device_addr,
+            0xC000_0000 + CONSOLE_BLOCK_PHYS
+        );
+        assert_eq!(blocks.requested.read().len(), 1, "the block it left");
+        assert!(blocks.surrendered.read().is_empty());
     }
 
     /// The instance the console is hosted for, asking again under other
@@ -49639,8 +49700,21 @@ mod tests {
             .write()
             .admit_driver(ProcessId(2), admitted.0, admitted.1)
             .expect("the node has no live driver");
+        // The page a context's charge is written to.
+        let (space, physmap) = call_aspace(b"");
+        aspaces
+            .write()
+            .register(ProcessId(2), space, physmap)
+            .expect("registration succeeds");
         (h, aspaces, dma, model)
     }
+
+    /// Where a context's charge is written: the caller's reply page.
+    const CHARGED_OUT: u64 = 0x2000;
+
+    /// An address no page of the caller's holds, so nothing is written
+    /// through it.
+    const UNWRITABLE: u64 = 0x7fff_0000_0000;
 
     /// The window gate a driver's reset passes: `begin` answers each reset
     /// begun, and how each ended is recorded.
@@ -49702,8 +49776,17 @@ mod tests {
             caps: task_two(sink),
         };
         let context = h
-            .dma_context_create(&ctx, dma, CONTEXT_REACH)
+            .dma_context_create(&ctx, dma, CONTEXT_REACH, CHARGED_OUT)
             .expect("a context");
+        let charged = read_reply_page(
+            aspaces.read().resolve(ProcessId(2)).expect("registered").1,
+            8,
+        );
+        assert_eq!(
+            u64::from_le_bytes(charged.try_into().expect("8 bytes")),
+            CONTEXT_BYTES,
+            "the caller told what it is charged"
+        );
         let first = first_domain_bytes(&h);
         assert_eq!(
             aspaces.read().mapped_aspace_bytes(ProcessId(2)),
@@ -49752,6 +49835,105 @@ mod tests {
         );
     }
 
+    /// A context whose end its unit could not confirm keeps its handle and
+    /// its charge, and a later end once the unit can lets both go.
+    #[test]
+    fn a_context_its_unit_could_not_let_go_of_keeps_its_handle_and_charge() {
+        let sink = make_sink();
+        let (h, aspaces, dma, model) = context_rig(sink, reset_gate(Ok(())), None, (0x44, INSIDE));
+        let ctx = CallerContext {
+            task_id: SecTaskId(2),
+            caps: task_two(sink),
+        };
+        let context = h
+            .dma_context_create(&ctx, dma, CONTEXT_REACH, CHARGED_OUT)
+            .expect("a context");
+        let first = first_domain_bytes(&h);
+        model.behave(tairix_kernel_iommu_api::model::Behaviour::InsideUnconfirmedDestroy);
+        assert_eq!(h.dma_context_end(&ctx, context), Err(Errno::DeviceFault));
+        assert!(aspaces.read().grant(ProcessId(2), context).is_some());
+        assert_eq!(
+            aspaces.read().mapped_aspace_bytes(ProcessId(2)),
+            first + CONTEXT_BYTES,
+            "charged while the unit keeps it"
+        );
+        model.behave(tairix_kernel_iommu_api::model::Behaviour::Inside);
+        assert_eq!(h.dma_context_end(&ctx, context), Ok(0));
+        assert!(aspaces.read().grant(ProcessId(2), context).is_none());
+        assert_eq!(
+            aspaces.read().mapped_aspace_bytes(ProcessId(2)),
+            first,
+            "credited once let go"
+        );
+    }
+
+    /// A context made but refused its handle is ended and credited; one its
+    /// unit could not let go of keeps the charge for the tables it holds.
+    #[test]
+    fn a_context_refused_its_handle_is_credited_only_once_let_go() {
+        let sink = make_sink();
+        let (h, aspaces, dma, model) = context_rig(sink, reset_gate(Ok(())), None, (0x44, INSIDE));
+        let ctx = CallerContext {
+            task_id: SecTaskId(2),
+            caps: task_two(sink),
+        };
+        // The owner's first domain, made with its first context, stays.
+        let made = h
+            .dma_context_create(&ctx, dma, CONTEXT_REACH, CHARGED_OUT)
+            .expect("a context");
+        assert_eq!(h.dma_context_end(&ctx, made), Ok(0));
+        let first = first_domain_bytes(&h);
+        aspaces.write().spend_grant_handles(ProcessId(2));
+        let domains = model.domains();
+        assert_eq!(
+            h.dma_context_create(&ctx, dma, CONTEXT_REACH, CHARGED_OUT),
+            Err(Errno::OutOfRange)
+        );
+        assert_eq!(model.domains(), domains, "ended");
+        assert_eq!(aspaces.read().mapped_aspace_bytes(ProcessId(2)), first);
+        model.behave(tairix_kernel_iommu_api::model::Behaviour::InsideUnconfirmedDestroy);
+        assert_eq!(
+            h.dma_context_create(&ctx, dma, CONTEXT_REACH, CHARGED_OUT),
+            Err(Errno::OutOfRange)
+        );
+        assert_eq!(model.domains(), domains + 1, "the unit keeps it");
+        assert_eq!(
+            aspaces.read().mapped_aspace_bytes(ProcessId(2)),
+            first + CONTEXT_BYTES,
+            "charged while it does"
+        );
+    }
+
+    /// The charge is told before anything is charged or made: a pointer the
+    /// caller cannot be written through, or a reach holding no page, makes no
+    /// context and charges nothing, the first domain included.
+    #[test]
+    fn a_context_whose_charge_cannot_be_told_is_made_nowhere() {
+        let sink = make_sink();
+        let (h, aspaces, dma, model) = context_rig(sink, reset_gate(Ok(())), None, (0x44, INSIDE));
+        let ctx = CallerContext {
+            task_id: SecTaskId(2),
+            caps: task_two(sink),
+        };
+        let domains = model.domains();
+        assert_eq!(
+            h.dma_context_create(&ctx, dma, CONTEXT_REACH, UNWRITABLE),
+            Err(Errno::BadAddress)
+        );
+        assert_eq!(
+            h.dma_context_create(&ctx, dma, 0, CHARGED_OUT),
+            Err(Errno::OutOfRange)
+        );
+        assert_eq!(model.domains(), domains, "no domain was made");
+        assert_eq!(aspaces.read().mapped_aspace_bytes(ProcessId(2)), 0);
+        assert_eq!(
+            h.dma_context_create(&ctx, dma, CONTEXT_REACH, CHARGED_OUT)
+                .map(|_| aspaces.read().mapped_aspace_bytes(ProcessId(2))),
+            Ok(first_domain_bytes(&h) + CONTEXT_BYTES),
+            "the first domain is still to be charged"
+        );
+    }
+
     #[test]
     fn a_context_past_the_address_space_limit_is_refused_and_made_nowhere() {
         let sink = make_sink();
@@ -49769,7 +49951,7 @@ mod tests {
             .unwrap();
         let domains = model.domains();
         assert_eq!(
-            h.dma_context_create(&ctx, dma, CONTEXT_REACH),
+            h.dma_context_create(&ctx, dma, CONTEXT_REACH, CHARGED_OUT),
             Err(Errno::OutOfRange)
         );
         assert_eq!(model.domains(), domains, "no domain was made");
@@ -49835,7 +50017,7 @@ mod tests {
             caps: task_two(sink),
         };
         let context = h
-            .dma_context_create(&ctx, dma, CONTEXT_REACH)
+            .dma_context_create(&ctx, dma, CONTEXT_REACH, CHARGED_OUT)
             .expect("a context");
         let (id, _, _) = aspaces
             .read()
@@ -49849,7 +50031,7 @@ mod tests {
                 context,
                 0x1000,
                 tairix_abi::driver::DmaReach::FULL,
-                0x1234
+                UNWRITABLE
             ),
             Err(Errno::BadAddress),
             "the carve ran; only the copy-out found no space"
@@ -49946,13 +50128,13 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            h.dma_context_create(&ctx, window, CONTEXT_REACH),
+            h.dma_context_create(&ctx, window, CONTEXT_REACH, CHARGED_OUT),
             Err(Errno::OutOfRange),
             "not a DMA grant"
         );
         assert_eq!(h.dma_context_select(&ctx, window), Err(Errno::OutOfRange));
         assert_eq!(
-            h.dma_context_create(&ctx, dma + 99, CONTEXT_REACH),
+            h.dma_context_create(&ctx, dma + 99, CONTEXT_REACH, CHARGED_OUT),
             Err(Errno::NotFound)
         );
 
@@ -49991,7 +50173,7 @@ mod tests {
             caps: &caps,
         };
         assert_eq!(
-            h.dma_context_create(&ctx, dma, CONTEXT_REACH),
+            h.dma_context_create(&ctx, dma, CONTEXT_REACH, CHARGED_OUT),
             Err(Errno::NotSupported)
         );
         assert_eq!(aspaces.read().mapped_aspace_bytes(ProcessId(2)), 0);
@@ -50017,7 +50199,7 @@ mod tests {
             caps: task_two(sink),
         };
         assert_eq!(
-            h.dma_context_create(&ctx, dma, CONTEXT_REACH),
+            h.dma_context_create(&ctx, dma, CONTEXT_REACH, CHARGED_OUT),
             Err(Errno::DeviceOffline)
         );
         assert_eq!(aspaces.read().mapped_aspace_bytes(ProcessId(2)), 0);
@@ -50037,7 +50219,9 @@ mod tests {
             task_id: SecTaskId(2),
             caps: task_two(sink),
         };
-        let context = h.dma_context_create(&ctx, dma, CONTEXT_REACH).unwrap();
+        let context = h
+            .dma_context_create(&ctx, dma, CONTEXT_REACH, CHARGED_OUT)
+            .unwrap();
         aspaces.write().revoke_node_grants(&[0x44]);
         aspaces.write().drop_grant(ProcessId(2), context);
         assert_eq!(aspaces.read().mapped_aspace_bytes(ProcessId(2)), 0);
@@ -50054,7 +50238,8 @@ mod tests {
             task_id: SecTaskId(2),
             caps: task_two(sink),
         };
-        h.dma_context_create(&ctx, dma, CONTEXT_REACH).unwrap();
+        h.dma_context_create(&ctx, dma, CONTEXT_REACH, CHARGED_OUT)
+            .unwrap();
         aspaces.write().revoke_node_grants(&[0x44]);
         assert_eq!(aspaces.write().retire_revoked(ProcessId(2)), 1);
         assert_eq!(aspaces.read().mapped_aspace_bytes(ProcessId(2)), 0);
@@ -52897,11 +53082,7 @@ mod tests {
             &self,
             pages: u64,
         ) -> Result<alloc::vec::Vec<crate::devres::SharedChunk>, Errno> {
-            Ok(alloc::vec![crate::devres::SharedChunk {
-                phys_base: 0xAB00_0000,
-                order: 0,
-                pages,
-            }])
+            Ok(end_to_end(0xAB00_0000, pages))
         }
         fn alloc_dma_region(
             &self,
@@ -52915,9 +53096,9 @@ mod tests {
             let chunk = crate::devres::SharedChunk {
                 phys_base: RECORDING_DMA_REGION_PHYS,
                 order: pages.next_power_of_two().trailing_zeros(),
-                pages: pages.next_power_of_two(),
+                pages,
             };
-            let end = chunk.phys_base + chunk.pages * tairix_kernel_mem::PAGE_SIZE as u64;
+            let end = chunk.phys_base + chunk.block_pages() * tairix_kernel_mem::PAGE_SIZE as u64;
             if limit != 0 && end > limit {
                 return Err(Errno::OutOfRange);
             }
@@ -53098,7 +53279,7 @@ mod tests {
              — a whole-space rebuild would have imported the resident set too"
         );
 
-        assert_eq!(h.shm_unmap(&ctx, REGION_VA, 0), Ok(0));
+        assert_eq!(h.shm_unmap(&ctx, REGION_VA), Ok(0));
         assert_eq!(
             snapshot(),
             (false, 2),
@@ -53321,7 +53502,9 @@ mod tests {
     /// A region another process delegated maps only through `shm_map_from`
     /// naming that process. Plain `shm_map`, and naming any other grantor,
     /// answer it exactly as a handle that does not exist, so a server mapping
-    /// a handle one client named can never be handed another client's region.
+    /// a handle one client named can never be handed another client's region;
+    /// and one longer than the mapper's bound maps nothing, so no client can
+    /// have a server map more than it asked for.
     #[test]
     fn a_delegated_region_maps_only_as_its_own_grantors() {
         install_trace_filter();
@@ -53358,7 +53541,7 @@ mod tests {
         .with_shared_mem_facility(facility);
 
         let (owner_va, id) =
-            crate::sharedreg::create(facility, ProcessId(region_owner), 1).expect("region created");
+            crate::sharedreg::create(facility, ProcessId(region_owner), 2).expect("region created");
         let region = tairix_abi::HwResource::shared(id);
         let (from_stranger, from_grantor) = {
             let mut held = aspaces.write();
@@ -53378,16 +53561,41 @@ mod tests {
             "a delegated region is not the caller's own"
         );
         assert_eq!(
-            h.shm_map_from(&ctx, from_stranger, 0x1000, PROC_ID_LEN, 0x2000),
+            h.shm_map_from(&ctx, from_stranger, 0x1000, PROC_ID_LEN, usize::MAX, 0x2000),
             Err(Errno::NotFound),
             "another grantor's delegation of the very same region"
         );
         assert_eq!(
-            h.shm_map_from(&ctx, from_grantor, 0x1000, PROC_ID_LEN - 1, 0x2000),
+            h.shm_map_from(
+                &ctx,
+                from_grantor,
+                0x1000,
+                PROC_ID_LEN - 1,
+                usize::MAX,
+                0x2000
+            ),
             Err(Errno::BufferTooSmall)
         );
+        assert_eq!(
+            h.shm_map_from(&ctx, from_grantor, 0x1000, PROC_ID_LEN, PAGE_SIZE, 0x2000),
+            Err(Errno::LengthOutOfRange),
+            "two pages past a bound of one"
+        );
+        assert_eq!(
+            crate::sharedreg::mapping_of(ProcessId(mapper), id),
+            None,
+            "a refused region is not mapped at all"
+        );
+        // A bound is rounded up to the whole pages a region is made of.
         let va = h
-            .shm_map_from(&ctx, from_grantor, 0x1000, PROC_ID_LEN, 0x2000)
+            .shm_map_from(
+                &ctx,
+                from_grantor,
+                0x1000,
+                PROC_ID_LEN,
+                PAGE_SIZE + 1,
+                0x2000,
+            )
             .expect("its own grantor's delegation maps");
         assert_eq!(va, 0x2_0000_5000);
         let len_bytes = read_reply_page(
@@ -53400,7 +53608,7 @@ mod tests {
         );
         assert_eq!(
             u64::from_le_bytes(len_bytes.try_into().expect("8 bytes")),
-            PAGE_SIZE as u64
+            2 * PAGE_SIZE as u64
         );
         let _ = crate::sharedreg::unmap(facility, ProcessId(mapper), va);
         let _ = crate::sharedreg::unmap(facility, ProcessId(region_owner), owner_va);
@@ -56757,12 +56965,12 @@ mod tests {
             "a delegated region maps only as its grantor's"
         );
         assert_eq!(
-            h.shm_map_from(&recipient, handle, 0x1000, PROC_ID_LEN, 0x2000),
+            h.shm_map_from(&recipient, handle, 0x1000, PROC_ID_LEN, usize::MAX, 0x2000),
             Ok(rig.facility.va)
         );
         let stranger = NamedGrantRig::ctx(&rig.stranger);
         assert_eq!(
-            h.shm_map_from(&stranger, handle, 0x1000, PROC_ID_LEN, 0x2000),
+            h.shm_map_from(&stranger, handle, 0x1000, PROC_ID_LEN, usize::MAX, 0x2000),
             Err(Errno::NotFound),
             "the number is useless to anyone else"
         );
@@ -57291,7 +57499,7 @@ mod tests {
             .into_iter()
             .find(|ev| ev.id == AuditEvent::DmaQuarantined.id())
             .expect("the orphaned region is recorded");
-        // Three pages round up to the four-page block the region holds.
+        // The quarantine holds the whole four-page block the three pages lie in.
         assert!(record
             .fields
             .iter()

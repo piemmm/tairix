@@ -22,22 +22,16 @@ use tairix_abi::{
     HwDeviceClass, HwMatchKey, HwNode, HwProperty, HwResource, HW_NODE_ROOT, HW_NODE_ROOT_ID,
 };
 use tairix_arch_api::{DiscoveryError, HwNodeSink, PlatformDiscovery};
+use tairix_partids::pc::{CMOS_RTC_COMPATIBLE, CMOS_RTC_PORTS};
 
 /// The MMIO window size of an I/O APIC register block (one 4 KiB page:
 /// the index/data register pair lives in the first few bytes, but the
 /// whole page is reserved to the controller).
 const IOAPIC_WINDOW_LEN: u64 = 0x1000;
 
-/// Devicetree binding name of the PC CMOS real-time clock, the identity its
-/// driver's bind table matches on (`drivers/rtc/mc146818`).
-const CMOS_RTC_COMPATIBLE: &[u8] = b"motorola,mc146818";
-
 /// First I/O port of the CMOS clock's register pair: `0x70` selects a
 /// register index, `0x71` reads or writes it.
 const CMOS_RTC_PORT_BASE: u64 = 0x70;
-
-/// Ports of I/O space the index/data pair occupies.
-const CMOS_RTC_PORT_COUNT: u64 = 2;
 
 /// Builds the hardware tree from a located ACPI MADT.
 pub struct AcpiDiscovery<'a> {
@@ -99,8 +93,11 @@ impl PlatformDiscovery for AcpiDiscovery<'_> {
                 .map_err(|_| DiscoveryError::MalformedSource)?,
         )
         .map_err(|_| DiscoveryError::MalformedSource)?;
-        rtc.push_resource(HwResource::port(CMOS_RTC_PORT_BASE, CMOS_RTC_PORT_COUNT))
-            .map_err(|_| DiscoveryError::MalformedSource)?;
+        rtc.push_resource(HwResource::port(
+            CMOS_RTC_PORT_BASE,
+            u64::from(CMOS_RTC_PORTS),
+        ))
+        .map_err(|_| DiscoveryError::MalformedSource)?;
         sink.emit(rtc)?;
         Ok(())
     }

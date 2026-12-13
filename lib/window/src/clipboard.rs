@@ -11,10 +11,6 @@ use alloc::vec::Vec;
 use tairix_abi::window_ipc::{ClipboardHeld, ClipboardKind, CLIPBOARD_MAX_BYTES};
 use tairix_abi::Errno;
 
-/// The region first offered for a paste: most payloads fit it, and a longer
-/// one is asked for again at the length the session stated.
-pub(crate) const FIRST_OFFER: usize = 64 * 1024;
-
 /// What a paste's answer comes to.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum Landing {
@@ -58,10 +54,13 @@ pub(crate) fn landed(held: ClipboardHeld, region: &[u8], second: bool) -> Result
 
 #[cfg(test)]
 mod tests {
-    use super::{landed, Landing, FIRST_OFFER};
     use alloc::vec;
-    use tairix_abi::window_ipc::{ClipboardHeld, ClipboardKind, CLIPBOARD_MAX_BYTES};
+    use tairix_abi::window_ipc::{
+        ClipboardHeld, ClipboardKind, CLIPBOARD_FIRST_OFFER as FIRST_OFFER, CLIPBOARD_MAX_BYTES,
+    };
     use tairix_abi::Errno;
+
+    use super::{landed, Landing};
 
     /// The session's answer: a text payload of `len` bytes, copied or not.
     const fn text(len: u64, copied: bool) -> ClipboardHeld {

@@ -18,9 +18,10 @@
 //! client. The stack sizes a [`RingGeometry`]
 //! from the device MTU, `shm_create`s the region, `shm_grant`s it to the
 //! driver's endpoint, and forwards the unforgeable grant handle in the
-//! [`NetChannelRequest::Attach`] message; the driver `shm_map`s exactly that
-//! one region (`SHM_MAP` is owner-checked, so the handle is useless to a
-//! bystander — no ambient authority).
+//! [`NetChannelRequest::Attach`] message; the driver `shm_map_from`s exactly
+//! that one region, naming the stack it attests sent the request (owner- and
+//! grantor-checked, so the handle is useless to a bystander — no ambient
+//! authority).
 //!
 //! # Operations
 //!
@@ -507,7 +508,7 @@ pub struct AttachParams {
     /// [`RingGeometry::region_len`]).
     pub geometry: RingGeometry,
     /// The unforgeable `shm_grant` handle the stack minted for the
-    /// driver's endpoint; the driver `shm_map`s exactly this region.
+    /// driver's endpoint; the driver `shm_map_from`s exactly this region.
     pub region_grant: u64,
     /// Sensitivity class the driver honours for its internal staging.
     pub class: BufferClass,

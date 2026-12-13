@@ -407,26 +407,37 @@ pub trait IntegratedUnit: Sync {
 
     /// Move the master's `stream` from the domain translating it to `domain`
     /// in one step, as [`IommuUnit::attach`] gives a stream no domain
-    /// translates one.
+    /// translates one; a stream `domain` translates already stays.
     ///
     /// # Errors
     ///
     /// As [`IommuUnit::attach`], the stream left where it was, but for
     /// [`IommuError::Unconfirmed`]: the master's traffic did not stop, and
     /// either domain's tables may still be walked. [`IommuError::Hardware`]
-    /// for a stream the kernel silenced, until the master is cycled.
+    /// for a stream the kernel silenced, or whose traffic a failed drain or
+    /// restart left stopped, until the master is cycled — even where
+    /// `domain` is the one it was in.
     fn switch(&self, stream: u32, domain: DomainId) -> Result<(), IommuError>;
 
-    /// The memory a domain of IOVAs below `aperture` holds while it lives:
-    /// what making one charges its owner. `aperture` is the one
-    /// [`IommuUnit::create_domain`] will be given, which for a
-    /// [`Domain`](crate::Domain) is its
-    /// [`Domain::unit_aperture`](crate::Domain::unit_aperture).
+    /// What a domain asked to reach `aperture`, a
+    /// [`Domain::unit_aperture`](crate::Domain::unit_aperture), is made as:
+    /// all the table it needs reaches, and what it holds while it lives.
+    /// A domain asked for its shape's reach has that shape.
     ///
     /// # Errors
     ///
     /// As [`IommuUnit::create_domain`] for the same aperture.
-    fn domain_bytes(&self, aperture: u64) -> Result<u64, IommuError>;
+    fn domain_shape(&self, aperture: u64) -> Result<DomainShape, IommuError>;
+}
+
+/// A domain as a unit inside its master makes it for an aperture.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct DomainShape {
+    /// The end of its IOVAs: the aperture or more, short of it only past
+    /// what the unit reaches.
+    pub reach: u64,
+    /// What it holds while it lives: what making one charges its owner.
+    pub bytes: u64,
 }
 
 /// How a unit signals its interrupts, for a family that must be told as the

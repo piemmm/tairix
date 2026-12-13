@@ -20,9 +20,10 @@
 mod program {
     use tairix_abi::driver::sole_port_range;
     use tairix_abi::{DriverError, PortWidth};
-    use tairix_drv_rtc_mc146818::{CmosPorts, Mc146818, PORT_RANGE_LEN};
+    use tairix_drv_rtc_mc146818::{CmosPorts, Mc146818};
     use tairix_drvrt::exit::{end, DriverExit};
     use tairix_drvrt::{RtDriverHost, RtGrantSyscalls};
+    use tairix_partids::pc::CMOS_RTC_PORTS;
 
     /// The chip's granted port range, addressed through the capability-gated
     /// byte-wide port traps.
@@ -87,7 +88,8 @@ mod program {
         let Some(handle) = host.port_grant() else {
             return end(DriverExit::NoResources, &[]);
         };
-        if count < PORT_RANGE_LEN {
+        // A shorter range cannot address the chip at all.
+        if count < CMOS_RTC_PORTS {
             return end(DriverExit::BringupFailed, &[]);
         }
         let mut rtc = Mc146818::new(GrantedPorts {

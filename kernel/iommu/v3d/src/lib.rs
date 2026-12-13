@@ -14,7 +14,7 @@
 //! and at its owner's end, when no driver maps its registers. The MMU raises
 //! no interrupt — the GPU's line is its driver's — so its sticky fault state
 //! is read at every switch, sync, hold and drain. Its register and entry facts
-//! are Linux's `v3d` (GPL-2.0+) reading; the bypass window is left as reset
+//! are read from the GPL-2.0+ `v3d` driver; the bypass window is left as reset
 //! leaves it, as that driver leaves it, and only the kernel reaches the page
 //! it lies in.
 
@@ -33,16 +33,17 @@ use core::ops::Range;
 use tairix_arch_api::{DeviceReset, PageTableFrames, ResetError, ResetLine};
 use tairix_inline::ArrayVec;
 use tairix_kernel_iommu_api::{
-    drain_in_batches, wait_within, Access, Block32, Clock, Direction, DomainId, DomainMap, Fault,
-    FaultReason, FaultRoute, FrameRun, Ids, IntegratedUnit, IommuError, IommuUnit, LostFaults,
-    Reach, Registers, Stage, TableCoherence, TableMemory, Tables, UnitProfile, IO_PAGE_SIZE,
+    drain_in_batches, wait_within, Access, Block32, Clock, Direction, DomainId, DomainMap,
+    DomainShape, Fault, FaultReason, FaultRoute, FrameRun, Ids, IntegratedUnit, IommuError,
+    IommuUnit, LostFaults, Reach, Registers, Stage, TableCoherence, TableMemory, Tables,
+    UnitProfile, IO_PAGE_SIZE,
 };
 use tairix_sync::SpinLock;
 
 /// The master's `compatible`: the BCM2711's V3D 4.2.
-pub const COMPATIBLE: &[u8] = b"brcm,2711-v3d";
+pub const COMPATIBLE: &[u8] = tairix_partids::bcm2711::V3D_COMPATIBLE;
 /// The master's window the unit's registers fill a page of.
-pub const WINDOW: &[u8] = b"hub";
+pub const WINDOW: &[u8] = tairix_partids::bcm2711::V3D_HUB_WINDOW;
 /// Where in that window.
 pub const WINDOW_OFFSET: u64 = 0x1000;
 /// How much of it.
@@ -57,6 +58,11 @@ const INPUT_BITS: u32 = 32;
 /// its GPU is clocked, after domains may have been mapped, so the unit
 /// promises this and checks the width at each release.
 const OUTPUT_BITS: u32 = 32;
+/// The reach the unit promises, which its tables are placed within.
+const REACH: Reach = Reach {
+    input_bits: INPUT_BITS,
+    output_bits: OUTPUT_BITS,
+};
 /// The cap's field: no domain reaches past 4095 MiB, so the space's last MiB
 /// is no domain's.
 const MAX_CAP_MIB: u32 = 4095;
@@ -213,7 +219,7 @@ impl<'f, R: Registers> V3dUnit<'f, R> {
         line: ResetLine,
     ) -> Result<Self, IommuError> {
         reset.hold(line);
-        let memory = TableMemory::new(frames, Some(coherence));
+        let memory = TableMemory::new(frames, Some(coherence), REACH);
         let (order, cap_mib) = shape(2 * IO_PAGE_SIZE)?;
         let blocked = Self::context(&memory, order, cap_mib)?;
         Ok(Self {
@@ -237,22 +243,9 @@ impl<'f, R: Registers> V3dUnit<'f, R> {
         })
     }
 
-    fn within_reach(memory: &TableMemory<'_>, block: Block32) -> Result<Block32, IommuError> {
-        let end = (IO_PAGE_SIZE << block.order()).checked_add(block.phys());
-        if end.is_some_and(|end| end <= 1 << OUTPUT_BITS) {
-            Ok(block)
-        } else {
-            memory.free_block32(block);
-            Err(IommuError::Exhausted)
-        }
-    }
-
     fn context(memory: &TableMemory<'_>, order: u32, cap_mib: u32) -> Result<Context, IommuError> {
-        let table = Self::within_reach(memory, memory.alloc_block32(order)?)?;
-        let fault = match memory
-            .alloc_block32(0)
-            .and_then(|block| Self::within_reach(memory, block))
-        {
+        let table = memory.alloc_block32(order)?;
+        let fault = match memory.alloc_block32(0) {
             Ok(fault) => fault,
             Err(err) => {
                 memory.free_block32(table);
@@ -428,24 +421,25 @@ impl<'f, R: Registers> V3dUnit<'f, R> {
         let geometry = self
             .domains
             .with(domain.0, |context| Ok(context.geometry()))?;
+        // A silenced stream, or traffic a failed drain or restart stopped,
+        // moves nowhere until a reset, not even to where it already was.
+        let running = match life.power {
+            _ if life.silenced => return Err(IommuError::Hardware),
+            Power::Stopped { .. } => return Err(IommuError::Hardware),
+            Power::Held => false,
+            Power::Running => true,
+        };
         match life.current {
             Some((id, _)) if id == domain.0 => return Ok(()),
             Some(_) if from_none => return Err(IommuError::StreamBusy),
             _ => {}
         }
-        // The kernel silenced the stream, so its owner does not move it.
-        if life.silenced {
-            return Err(IommuError::Hardware);
-        }
-        match life.power {
-            Power::Held => {
-                life.current = Some((domain.0, geometry));
-                Ok(())
-            }
-            Power::Running => self
-                .switch_to(&mut life, Some((domain.0, geometry)))
-                .map_err(Shortfall::answer),
-            Power::Stopped { .. } => Err(IommuError::Hardware),
+        if running {
+            self.switch_to(&mut life, Some((domain.0, geometry)))
+                .map_err(Shortfall::answer)
+        } else {
+            life.current = Some((domain.0, geometry));
+            Ok(())
         }
     }
 
@@ -487,7 +481,7 @@ impl<'f, R: Registers> V3dUnit<'f, R> {
         let mut len: u64 = 0;
         for (phys, bytes) in runs.clone() {
             match phys.checked_add(bytes) {
-                Some(end) if end <= 1 << OUTPUT_BITS => {}
+                Some(end) if end <= REACH.output_limit() => {}
                 _ => return Err(IommuError::OutOfRange),
             }
             len = len.checked_add(bytes).ok_or(IommuError::OutOfRange)?;
@@ -549,10 +543,7 @@ impl<R: Registers> IommuUnit for V3dUnit<'_, R> {
     fn profile(&self) -> UnitProfile {
         UnitProfile {
             tables: Tables::Walked(Stage::First),
-            reach: Reach {
-                input_bits: INPUT_BITS,
-                output_bits: OUTPUT_BITS,
-            },
+            reach: REACH,
             reserved: &TOP_MIB,
             write_only: false,
         }
@@ -778,10 +769,14 @@ impl<R: Registers> IntegratedUnit for V3dUnit<'_, R> {
         self.move_to(domain, false)
     }
 
-    /// Its table and the page its unmapped accesses reach: what
-    /// [`IommuUnit::create_domain`] makes for the same aperture.
-    fn domain_bytes(&self, aperture: u64) -> Result<u64, IommuError> {
-        let (order, _) = shape(aperture)?;
-        Ok((IO_PAGE_SIZE << order) + IO_PAGE_SIZE)
+    /// Every MiB under its cap, and its table and the page its unmapped
+    /// accesses reach: what [`IommuUnit::create_domain`] makes for the same
+    /// aperture.
+    fn domain_shape(&self, aperture: u64) -> Result<DomainShape, IommuError> {
+        let (order, cap_mib) = shape(aperture)?;
+        Ok(DomainShape {
+            reach: u64::from(cap_mib) * MIB,
+            bytes: (IO_PAGE_SIZE << order) + IO_PAGE_SIZE,
+        })
     }
 }

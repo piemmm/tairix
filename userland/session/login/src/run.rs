@@ -259,17 +259,13 @@ mod program {
                 if left == 0 {
                     return InputWake::Elapsed;
                 }
-                let mut token = 0u64;
-                let ret = tairix_rt::waitset_wait(set, left, &mut token);
-                if ret != 0 {
-                    // Anything but the bound elapsing hands the wait to the
-                    // view's own read, which fails closed on a dead console.
-                    return if Errno::from_syscall(ret) == Errno::TimedOut {
-                        InputWake::Elapsed
-                    } else {
-                        InputWake::Input
-                    };
-                }
+                let token = match tairix_rt::waitset_wait(set, left) {
+                    Ok(Some(token)) => token,
+                    Ok(None) => return InputWake::Elapsed,
+                    // Any other answer hands the wait to the view's own read,
+                    // which fails closed on a dead console.
+                    Err(_) => return InputWake::Input,
+                };
                 if token == PROMPT_INPUT {
                     return InputWake::Input;
                 }
@@ -763,25 +759,22 @@ mod program {
                 UNWATCHED_CHILD_POLL_NS
             };
             let status = loop {
-                let mut token = 0u64;
-                let ret = tairix_rt::waitset_wait(self.waitset, timeout, &mut token);
-                if ret == 0 {
-                    if token == TOKEN_CHILD {
-                        break plain_wait(pid).map(Watched::Exited);
-                    }
-                    if token == TOKEN_LAUNCHED {
-                        self.reap_launched();
-                    } else if token == TOKEN_CUE {
+                match tairix_rt::waitset_wait(self.waitset, timeout) {
+                    // An unexpected wait failure must not wedge the round:
+                    // reap directly rather than loop on a broken wait.
+                    Ok(Some(TOKEN_CHILD)) | Err(_) => break plain_wait(pid).map(Watched::Exited),
+                    Ok(Some(TOKEN_LAUNCHED)) => self.reap_launched(),
+                    Ok(Some(TOKEN_CUE)) => {
                         self.cues
                             .borrow_mut()
                             .collect(&mut RtCuePost::new(self.waitset, TOKEN_CUE), |_, _| {});
-                    } else if matches!(serve(token), Watch::Release) {
-                        break Ok(Watched::Released);
                     }
-                } else if Errno::from_syscall(ret) != Errno::TimedOut {
-                    // An unexpected wait failure must not wedge the round:
-                    // reap directly rather than loop on a broken wait.
-                    break plain_wait(pid).map(Watched::Exited);
+                    Ok(Some(token)) => {
+                        if matches!(serve(token), Watch::Release) {
+                            break Ok(Watched::Released);
+                        }
+                    }
+                    Ok(None) => {}
                 }
                 if let Some(status) = reap_if_exited(pid) {
                     break Ok(Watched::Exited(status));
@@ -2099,10 +2092,9 @@ mod program {
             if now >= deadline {
                 break;
             }
-            let mut token = 0u64;
-            if tairix_rt::waitset_wait(set, deadline - now, &mut token) != 0 {
+            let Ok(Some(_)) = tairix_rt::waitset_wait(set, deadline - now) else {
                 break;
-            }
+            };
             left.retain(|&pid| {
                 if !session_gone(pid) {
                     return true;

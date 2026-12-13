@@ -165,8 +165,7 @@ mod program {
     /// the seat is lost.
     fn wait_for_dismissal(set: u64) -> bool {
         loop {
-            let mut token = 0u64;
-            if tairix_rt::waitset_wait(set, NO_TIMEOUT_NS, &mut token) < 0 {
+            if tairix_rt::waitset_wait(set, NO_TIMEOUT_NS).is_err() {
                 return false;
             }
             let keyboard = drain::<{ KeyInput::WIRE_LEN }>(tairix_rt::keyboard_read, |wire| {

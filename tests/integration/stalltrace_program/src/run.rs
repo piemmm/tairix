@@ -114,11 +114,10 @@ mod program {
             say("stalltrace: pipe feed refused");
             return FAIL_FEED;
         }
-        let mut token = 0u64;
-        if tairix_rt::waitset_wait(set, u64::MAX, &mut token) != 0 {
+        let Ok(Some(_)) = tairix_rt::waitset_wait(set, u64::MAX) else {
             say("stalltrace: event wait refused");
             return FAIL_WAIT;
-        }
+        };
 
         // 3. Stall. A memberless finite park does not close the span, so the
         //    whole wait is charged to the frame it delayed and the kernel

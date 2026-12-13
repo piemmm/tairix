@@ -3167,17 +3167,22 @@ pub fn dma_quiesced() -> i64 {
 }
 
 /// Make a context of the calling driver's device's DMA from its `Dma` grant
-/// `dma`: a domain of device addresses below `reach` bytes the driver makes
-/// current in turn (`SyscallNumber::DMA_CONTEXT_CREATE`).
+/// `dma`: a domain the driver makes current in turn, of device addresses
+/// reaching at least `reach` bytes where the unit reaches that far
+/// (`SyscallNumber::DMA_CONTEXT_CREATE`). The bytes its domain holds, which
+/// the driver is charged until it ends, are written to `charged`.
 ///
 /// Returns the context's handle, which [`dma_alloc`] takes in the grant's
 /// place to carve into it, or `-errno`.
 #[must_use]
 #[allow(clippy::cast_possible_wrap)] // A handle or -errno, which fits an i64.
-pub fn dma_context_create(dma: u64, reach: u64) -> i64 {
+pub fn dma_context_create(dma: u64, reach: u64, charged: &mut u64) -> i64 {
+    let out = core::ptr::from_mut::<u64>(charged) as usize as u64;
     // SAFETY: `raw_syscall` is always safe to invoke — the kernel validates
-    // the call on the far side of the trap; both arguments are scalars.
-    let ret = unsafe { raw_syscall(NUM_DMA_CONTEXT_CREATE, [dma, reach, 0, 0, 0, 0]) };
+    // the call on the far side of the trap. `charged` is a live exclusive
+    // `&mut u64` for the duration of the call, which the kernel validates
+    // against the caller's address space before writing it.
+    let ret = unsafe { raw_syscall(NUM_DMA_CONTEXT_CREATE, [dma, reach, out, 0, 0, 0]) };
     ret as i64
 }
 
@@ -5459,14 +5464,16 @@ pub fn shm_map(handle: u64, len_out: &mut u64) -> i64 {
 }
 
 /// [`shm_map`] for a region another process delegated this task, only if
-/// `grantor` delegated it (`SyscallNumber::SHM_MAP_FROM`).
+/// `grantor` delegated it and it spans no more pages than `most` bytes
+/// (`SyscallNumber::SHM_MAP_FROM`).
 ///
 /// What a server maps a region a client named with, binding the map to the
 /// client the request came from: a handle `grantor` did not delegate fails
-/// closed with `-errno` (`NotFound`), like one that never existed.
+/// closed with `-errno` (`NotFound`), like one that never existed, and a
+/// region past `most` with `LengthOutOfRange`, unmapped.
 #[must_use]
 #[allow(clippy::cast_possible_wrap)] // The kernel guarantees the i64 shm_map-result encoding (base ≥ 0, else -errno).
-pub fn shm_map_from(handle: u64, grantor: ProcId, len_out: &mut u64) -> i64 {
+pub fn shm_map_from(handle: u64, grantor: ProcId, most: usize, len_out: &mut u64) -> i64 {
     let instance = grantor.to_le_bytes();
     let len_ptr = core::ptr::from_mut::<u64>(len_out) as usize as u64;
     // SAFETY: `raw_syscall` is always safe to invoke. `instance` is this
@@ -5480,8 +5487,8 @@ pub fn shm_map_from(handle: u64, grantor: ProcId, len_out: &mut u64) -> i64 {
                 handle,
                 instance.as_ptr() as u64,
                 instance.len() as u64,
+                most as u64,
                 len_ptr,
-                0,
                 0,
             ],
         )
@@ -5508,19 +5515,19 @@ pub fn share_map(len_out: &mut u64) -> i64 {
 /// Release the calling task's mapping of a shared-memory region
 /// (`SyscallNumber::SHM_UNMAP`; `plans/USB.md` U3a2).
 ///
-/// `(base, len)` is the mapping a prior [`shm_create`] or [`shm_map`]
-/// returned; the kernel validates the range against the caller's own address
-/// space, unmaps it, and drops the caller's reference to the region — the
-/// region's frames are scrubbed and freed only when the last reference is
-/// dropped. Returns `0` on success, or the raw negative kernel result
-/// (`-errno`). The wrapper hides no error.
+/// `base` is the mapping a prior [`shm_create`], [`shm_create_dma`],
+/// [`shm_map`] or [`shm_map_from`] returned, released whole; the kernel
+/// resolves it against the caller's own mappings, unmaps it, and drops the
+/// caller's reference to the region — the region's frames are scrubbed and
+/// freed only when the last reference is dropped. Returns `0` on success, or
+/// the raw negative kernel result (`-errno`). The wrapper hides no error.
 #[must_use]
 #[allow(clippy::cast_possible_wrap)] // The kernel guarantees the i64 errno-result encoding (0, else -errno).
-pub fn shm_unmap(base: u64, len: usize) -> i64 {
-    // SAFETY: `raw_syscall` is always safe to invoke; the kernel validates the
-    // `(base, len)` range against the caller's own address space before
-    // unmapping it. No user pointer is dereferenced.
-    let ret = unsafe { raw_syscall(NUM_SHM_UNMAP, [base, len as u64, 0, 0, 0, 0]) };
+pub fn shm_unmap(base: u64) -> i64 {
+    // SAFETY: `raw_syscall` is always safe to invoke; the kernel resolves
+    // `base` against the caller's own mappings before unmapping anything. No
+    // user pointer is dereferenced.
+    let ret = unsafe { raw_syscall(NUM_SHM_UNMAP, [base, 0, 0, 0, 0, 0]) };
     ret as i64
 }
 
@@ -5536,8 +5543,8 @@ pub fn shm_unmap(base: u64, len: usize) -> i64 {
 /// caller-supplied (recyclable) PID — and mints that task its own
 /// unforgeable handle for the region; the mint is audited. The caller
 /// forwards the returned handle in-band (an IPC request field); it resolves
-/// only when presented by the recipient task's own [`shm_map`], so the
-/// number is useless to a bystander. An unknown region, a region the caller
+/// only when presented by the recipient task's own [`shm_map_from`] naming
+/// the caller, so the number is useless to a bystander. An unknown region, a region the caller
 /// cannot map, or an unknown endpoint fails closed with `-errno`
 /// (`NotFound`).
 #[must_use]
@@ -5894,7 +5901,8 @@ pub fn shm_create_dma(
 /// returning the minted handle (≥ 1) or `-errno`.
 ///
 /// The reply-side counterpart of [`shm_grant`]: the caller forwards the handle
-/// in its reply, and it resolves only for the recipient's [`shm_map`]. The
+/// in its reply, and it resolves only for the recipient's [`shm_map_from`]
+/// naming the caller. The
 /// kernel demands `CAP_SHM`, the caller's own grant for the region, and that
 /// the caller serves `endpoint`; a recipient that has ended receives nothing.
 #[must_use]
@@ -6105,14 +6113,7 @@ impl WaitSet {
             }
             deadline_ns - now
         };
-        let mut token = 0u64;
-        match waitset_wait(self.0, timeout_ns, &mut token) {
-            0 => Ok(Some(token)),
-            failed => match Errno::from_syscall(failed) {
-                Errno::TimedOut => Ok(None),
-                other => Err(other),
-            },
-        }
+        waitset_wait(self.0, timeout_ns)
     }
 }
 
@@ -6178,29 +6179,37 @@ pub fn waitset_ctl(set: u64, op: WaitSetOp, kind: WaitSourceKind, id: u64, token
 }
 
 /// Block until a member of a wait-set is ready (`SyscallNumber::WAITSET_WAIT`;
-/// `plans/USB.md` U3a3).
+/// `plans/USB.md` U3a3), answering that member's token, or [`None`] once
+/// `timeout_ns` passes ([`NO_TIMEOUT_NS`](tairix_abi::NO_TIMEOUT_NS) for never).
 ///
-/// `set` is the handle [`waitset_create`] minted; `timeout_ns` is the relative
-/// deadline in nanoseconds ([`NO_TIMEOUT_NS`](tairix_abi::NO_TIMEOUT_NS) for
-/// none). The kernel parks the caller off the run queue (never busy-spinning),
-/// re-arms each IRQ member's line, and — on the first ready member — writes
-/// that member's `token` to `token_out` and returns. An IRQ member's fired edge is consumed exactly
-/// like [`irq_wait`]; an endpoint member's readiness is a non-consuming peek
-/// drained by [`call_recv`].
+/// `set` is the handle [`waitset_create`] minted. The kernel parks the caller
+/// off the run queue and re-arms each IRQ member's line. An IRQ member's fired
+/// edge is consumed exactly like [`irq_wait`]; an endpoint member's readiness is
+/// a non-consuming peek drained by [`call_recv`].
 ///
-/// Returns `0` when a member became ready (its token is in `token_out`), or the
-/// raw negative kernel result (`-errno`): `TimedOut` on the deadline, or
-/// `NotFound` for a forged set handle. The wrapper hides no error.
-#[must_use]
+/// # Errors
+///
+/// The kernel's refusal: [`Errno::NotFound`] for a forged set handle or a
+/// revoked IRQ member, [`Errno::DeviceFault`] for a quarantined one,
+/// [`Errno::OutOfMemory`] when the wait's buffers are not on hand (another
+/// thread's wait on the set holds them) and the heap cannot supply more, and
+/// [`Errno::NotImplemented`] for a result the kernel never gives.
 #[allow(clippy::cast_possible_wrap)] // The kernel guarantees the i64 errno-result encoding (0, else -errno).
-pub fn waitset_wait(set: u64, timeout_ns: u64, token_out: &mut u64) -> i64 {
-    let token_ptr = core::ptr::from_mut::<u64>(token_out) as usize as u64;
-    // SAFETY: `raw_syscall` is always safe to invoke; `token_out` is a live
-    // exclusive `&mut u64` for the duration of the call, so the pointer denotes
-    // writable memory the kernel may fill with the ready member's token; the
-    // kernel validates it against the caller's own address space before writing.
+pub fn waitset_wait(set: u64, timeout_ns: u64) -> Result<Option<u64>, Errno> {
+    let mut token = 0u64;
+    let token_ptr = core::ptr::from_mut::<u64>(&mut token) as usize as u64;
+    // SAFETY: `raw_syscall` is always safe to invoke; `token` is a live local
+    // for the duration of the call, so the pointer denotes writable memory the
+    // kernel may fill with the ready member's token; the kernel validates it
+    // against the caller's own address space before writing.
     let ret = unsafe { raw_syscall(NUM_WAITSET_WAIT, [set, timeout_ns, token_ptr, 0, 0, 0]) };
-    ret as i64
+    match ret as i64 {
+        0 => Ok(Some(token)),
+        refused => match Errno::from_syscall(refused) {
+            Errno::TimedOut => Ok(None),
+            other => Err(other),
+        },
+    }
 }
 
 /// Park the calling task off the run queue for the life of the process.
@@ -11216,9 +11225,13 @@ mod tests {
 
     #[test]
     fn the_dma_context_calls_marshal_their_handles_and_reach() {
-        let (number, args) = capture(7, || assert_eq!(dma_context_create(3, 1 << 28), 7));
+        let mut charged = 0u64;
+        let out = core::ptr::from_mut(&mut charged) as usize as u64;
+        let (number, args) = capture(7, || {
+            assert_eq!(dma_context_create(3, 1 << 28, &mut charged), 7);
+        });
         assert_eq!(number, NUM_DMA_CONTEXT_CREATE);
-        assert_eq!(args, [3, 1 << 28, 0, 0, 0, 0]);
+        assert_eq!(args, [3, 1 << 28, out, 0, 0, 0]);
         for (call, expected) in [
             (dma_context_select as fn(u64) -> i64, NUM_DMA_CONTEXT_SELECT),
             (dma_context_end, NUM_DMA_CONTEXT_END),
@@ -11687,12 +11700,12 @@ mod tests {
     }
 
     #[test]
-    fn shm_map_from_names_the_grantor_as_a_whole_instance() {
+    fn shm_map_from_names_the_grantor_as_a_whole_instance_and_the_bound() {
         let grantor = ProcId::from_raw([0x5A; tairix_abi::PROC_ID_LEN]);
         let mut len = 0u64;
         let len_ptr = core::ptr::addr_of_mut!(len) as usize as u64;
         let (number, args) = capture(0x9000, || {
-            assert_eq!(shm_map_from(0xBEEF, grantor, &mut len), 0x9000);
+            assert_eq!(shm_map_from(0xBEEF, grantor, 0x3000, &mut len), 0x9000);
         });
         assert_eq!(number, NUM_SHM_MAP_FROM);
         assert_eq!(args[0], 0xBEEF);
@@ -11702,19 +11715,19 @@ mod tests {
             u64::try_from(tairix_abi::PROC_ID_LEN).expect("fits"),
             "the whole instance, never a prefix"
         );
-        assert_eq!(args[3], len_ptr);
-        assert_eq!(&args[4..], &[0, 0]);
+        assert_eq!(args[3], 0x3000);
+        assert_eq!(args[4], len_ptr);
+        assert_eq!(args[5], 0);
     }
 
     #[test]
-    fn shm_unmap_marshals_base_and_len() {
+    fn shm_unmap_marshals_the_base_alone() {
         let (number, args) = capture(0, || {
-            assert_eq!(shm_unmap(0x9000, 0x2000), 0);
+            assert_eq!(shm_unmap(0x9000), 0);
         });
         assert_eq!(number, NUM_SHM_UNMAP);
         assert_eq!(args[0], 0x9000);
-        assert_eq!(args[1], 0x2000);
-        assert_eq!(&args[2..], &[0, 0, 0, 0]);
+        assert_eq!(&args[1..], &[0, 0, 0, 0, 0]);
     }
 
     #[test]
@@ -11744,25 +11757,30 @@ mod tests {
     }
 
     #[test]
-    fn waitset_wait_marshals_set_timeout_and_the_token_out_pointer() {
-        let mut token = 0u64;
+    fn a_wait_marshals_its_set_timeout_and_a_token_out_pointer() {
         let (number, args) = capture(0, || {
-            assert_eq!(waitset_wait(5, u64::MAX, &mut token), 0);
+            assert_eq!(waitset_wait(5, u64::MAX), Ok(Some(0)));
         });
         assert_eq!(number, NUM_WAITSET_WAIT);
-        assert_eq!(args[0], 5); // set handle
-        assert_eq!(args[1], u64::MAX); // timeout
-        assert_eq!(args[2], core::ptr::addr_of_mut!(token) as usize as u64); // token_out
+        assert_eq!(&args[..2], &[5, u64::MAX]);
+        assert_ne!(args[2], 0, "the token's out-pointer");
         assert_eq!(&args[3..], &[0, 0, 0]);
     }
 
     #[test]
-    fn waitset_wait_surfaces_negative_errno_encoding() {
-        let mut token = 0u64;
-        let want = tairix_abi::Errno::TimedOut.to_syscall();
-        let neg = u64::from_ne_bytes(want.to_ne_bytes());
-        let (_, _) = capture(neg, || {
-            assert_eq!(waitset_wait(5, 0, &mut token), want);
+    fn a_wait_answers_none_once_its_timeout_passes_and_any_other_refusal_as_itself() {
+        capture(refusal(Errno::TimedOut), || {
+            assert_eq!(waitset_wait(5, 7), Ok(None));
+        });
+        capture(refusal(Errno::NotFound), || {
+            assert_eq!(waitset_wait(5, 7), Err(Errno::NotFound));
+        });
+        capture(1, || {
+            assert_eq!(
+                waitset_wait(5, 7),
+                Err(Errno::NotImplemented),
+                "an answer outside the contract is no wake"
+            );
         });
     }
 

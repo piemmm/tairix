@@ -66,7 +66,8 @@ Anything longer than a body — the device's description, a module's words,
 bytes written to or read from host-visible memory, commands, a submission's
 waits and signals — crosses in one region the client creates and grants to
 the channel, between `GPU_REGION_MIN` (128 KiB) and `GPU_REGION_MAX`
-(16 MiB), named at `Open`. A body names its bytes there by a `RegionSpan`.
+(16 MiB), named at `Open` and refused unmapped outside them. A body names its
+bytes there by a `RegionSpan`.
 The client may change the region at any time, so the server copies a span out
 before it decodes it, and checks every span against the region's length. Bytes
 written to or read from host-visible memory are no description, so `Write` and
@@ -89,8 +90,12 @@ a buffer of its own and another out of it.
 ## Clients, contexts and bounds
 
 A client is the kernel-attested process calling. `Open` maps its region and
-watches its exit; `Close`, or the exit, destroys every context it holds and
-drops every export token it made. A context is named by the id the server
+watches its exit; `Close`, or the exit, ends its session. Its calls are refused
+`NotFound` from then on, and an `Open` or a second `Close` `Busy`; the requests
+it already has in service are served, and once the last is answered every
+context it holds is destroyed, its waits answered `Destroyed` and every export
+token it made dropped. `Close` is answered once all of it, what those requests
+made among it, is gone. A context is named by the id the server
 answered and is found among the caller's own before anything else is read, so
 another client's id reads as one that never was (`Stale`). Each client holds:
 
@@ -104,7 +109,8 @@ another client's id reads as one that never was (`Stale`). Each client holds:
 ## Waits
 
 A `Wait` is held by the serve loop, not a worker, and answered when its
-timeline reaches its value, when its context is lost or destroyed, or when its
+timeline reaches its value, when its context is lost or destroyed, when its
+timeline goes — released, and held by no queued work — (`Stale`), or when its
 timeout passes. The loop's own wait is bounded by the soonest timeout and the
 device's soonest job deadline.
 
@@ -118,9 +124,11 @@ into an attachment and `WriteFrom` an attachment's bytes into host-visible
 memory, each range checked against the allocation and the attachment and
 refused past either, never clamped. A client holds at most
 `MAX_CLIENT_ATTACHMENTS` (8) attachments and `GPU_ATTACHED_MAX` (1 GiB) of
-them in all, each a containment bound on what it makes its server map; a grant
-that is not there is refused `Stale`, another process's `Foreign`, and one
-shorter than what is attached `OutOfRange`. `Detach`, `Close` and the client's
+them in all, each a containment bound on what it makes its server map; the
+server maps no more of a grant than the whole pages the attachment names, and
+is charged those pages. A grant that is not there is refused `Stale`, another
+process's `Foreign`, and one shorter or longer than what is attached
+`OutOfRange`, unmapped. `Detach`, `Close` and the client's
 exit let them go, a mapping going once no copy holds it.
 
 ## Exports
@@ -135,6 +143,10 @@ chooses, and it cannot be guessed.
 
 Requests run on up to `MAX_SERVE_WORKERS` (8) workers, so a slow request — a
 context made, memory made, a pipeline lowered — holds back no other client.
-Waits, exits, completions and the watchdog stay on the loop. A device that
+Waits, completions and the watchdog stay on the loop, and so does noting a
+client's exit or `Close`, whose contexts a worker destroys. The loop takes
+one call a turn, so no stream of calls holds back an exit, a completion or
+the watchdog, and refuses a call whose caller the kernel cannot attest in the
+shared status frame, unread. A device that
 cannot stop a job once started has one past its deadline answered as overran:
 its context is lost and its driver told.

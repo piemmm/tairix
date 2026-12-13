@@ -78,12 +78,16 @@ impl PageTableFrames for Unreachable<'_> {
         self.frames.table_at(phys)
     }
 
+    fn alloc_table_under(&self, ceiling: u64) -> Option<TableFrame> {
+        self.frames.alloc_table_under(ceiling)
+    }
+
     fn free_table(&self, phys: u64) {
         self.frames.free_table(phys);
     }
 
-    fn alloc_block(&self, order: u32) -> Option<u64> {
-        self.frames.alloc_block(order)
+    fn alloc_block(&self, order: u32, ceiling: u64) -> Option<u64> {
+        self.frames.alloc_block(order, ceiling)
     }
 
     fn free_block(&self, phys: u64, order: u32) {

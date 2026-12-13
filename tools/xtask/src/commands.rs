@@ -2248,7 +2248,8 @@ type DriverBundleBuilder =
 /// surface, and drives each HDMI block through the transmitter driver bound
 /// to it, over `encoder-v1`; an emulated boot's display binds the generic
 /// framebuffer service on a `ramfb` surface, or the virtio-gpu driver on a
-/// virtio GPU. The Broadcom DMA
+/// virtio GPU. The GPU driver binds the V3D's node, which the image's overlay
+/// enables, and serves the GPU's transfers over `gpu-v1`. The Broadcom DMA
 /// driver binds the discovered `brcm,bcm2835-dma` and `brcm,bcm2711-dma` nodes
 /// and serves their
 /// channels to the peripheral drivers whose nodes name request lines on it,
@@ -2310,6 +2311,10 @@ const PLATFORM_IMAGE_DRIVER_STORE: &[(&[&[u8]], DriverBundleBuilder)] = &[
     (
         image_drivers::BCM2711_HDMI_STORE_PATH,
         image_drivers::build_bcm2711_hdmi_bundle,
+    ),
+    (
+        image_drivers::V3D_STORE_PATH,
+        image_drivers::build_v3d_bundle,
     ),
     (
         image_drivers::RPI_RTC_STORE_PATH,

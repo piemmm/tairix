@@ -39,13 +39,14 @@ use tairix_abi::window_ipc::{
     LandingStep, LayerDepth, NameList, ObjectIds, OpenTarget, PickPurpose, PointerAction,
     PreviewSubject, ScreensaverEntry, ScrollBars, SystemTask, TerrainPlate, TooltipText,
     WallpaperPage, WindowEvent, WindowFurniture, WindowRegion, WindowRequest, WindowTitle,
-    WindowView, CLIPBOARD_MAX_BYTES, DESKTOP_LAYER_MAX_PLATES, DROP_LANDING_MAX_WIRE_LEN,
-    WINDOW_AUTHORISED_OUTPUT_REPLY_MAX, WINDOW_CLIPBOARD_REPLY_LEN, WINDOW_CONNECT_REPLY_LEN,
-    WINDOW_CURSOR_SETS_REPLY_MAX, WINDOW_DROP_TARGET_REPLY_MAX, WINDOW_HANDLE_REPLY_LEN,
-    WINDOW_HAND_OVER_REPLY_LEN, WINDOW_MENU_TEXT_REPLY_MAX, WINDOW_NOTIFY_SOURCES_REPLY_MAX,
-    WINDOW_OFFERED_FILE_REPLY_MAX, WINDOW_OFFERED_ITEMS_REPLY_MAX, WINDOW_OPEN_TARGET_REPLY_MAX,
-    WINDOW_PATH_REPLY_MAX, WINDOW_PICKED_FILE_REPLY_MAX, WINDOW_PICKED_NAME_REPLY_MAX,
-    WINDOW_SCREENSAVER_REPLY_MAX, WINDOW_TERRAIN_REPLY_MAX, WINDOW_WALLPAPERS_REPLY_MAX,
+    WindowView, CLIPBOARD_FIRST_OFFER, CLIPBOARD_MAX_BYTES, DESKTOP_LAYER_MAX_PLATES,
+    DROP_LANDING_MAX_WIRE_LEN, WINDOW_AUTHORISED_OUTPUT_REPLY_MAX, WINDOW_CLIPBOARD_REPLY_LEN,
+    WINDOW_CONNECT_REPLY_LEN, WINDOW_CURSOR_SETS_REPLY_MAX, WINDOW_DROP_TARGET_REPLY_MAX,
+    WINDOW_HANDLE_REPLY_LEN, WINDOW_HAND_OVER_REPLY_LEN, WINDOW_MENU_TEXT_REPLY_MAX,
+    WINDOW_NOTIFY_SOURCES_REPLY_MAX, WINDOW_OFFERED_FILE_REPLY_MAX, WINDOW_OFFERED_ITEMS_REPLY_MAX,
+    WINDOW_OPEN_TARGET_REPLY_MAX, WINDOW_PATH_REPLY_MAX, WINDOW_PICKED_FILE_REPLY_MAX,
+    WINDOW_PICKED_NAME_REPLY_MAX, WINDOW_SCREENSAVER_REPLY_MAX, WINDOW_TERRAIN_REPLY_MAX,
+    WINDOW_WALLPAPERS_REPLY_MAX,
 };
 use tairix_abi::window_ipc::{
     decode_riscos_applications_reply, decode_riscos_seen_reply, RegisteredApplication,
@@ -3438,7 +3439,7 @@ impl<T: WindowTransport> WindowClient<T> {
     /// [`Errno::OutOfMemory`] when the region cannot be made, or a transport
     /// failure.
     pub fn ask_clipboard(&mut self, window_id: u64) -> Result<(), Errno> {
-        let (region, shm_handle) = self.transport.grant_region(clipboard::FIRST_OFFER)?;
+        let (region, shm_handle) = self.transport.grant_region(CLIPBOARD_FIRST_OFFER)?;
         self.post_or_hold(
             window_id,
             Asked::Clipboard(shm_handle),

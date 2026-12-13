@@ -9,7 +9,7 @@ use tairix_abi::driver::mailbox::{MailboxChannel, MAILBOX_PROPERTY_WORDS};
 use tairix_abi::driver::net::MAC_ADDRESS_LEN;
 use tairix_abi::driver::virtio::VirtioHost;
 use tairix_abi::driver::CompletionSignal;
-use tairix_abi::driver::{MemoryMapper, MemoryWindow, RegionCaching};
+use tairix_abi::driver::{named_register_window, MemoryMapper, MemoryWindow, RegionCaching};
 use tairix_abi::hwtree::{HwProperty, HwResource, HwResourceKind};
 use tairix_abi::mailbox_ipc;
 use tairix_abi::{
@@ -39,20 +39,6 @@ pub const MAX_GRANTS: usize = tairix_abi::HW_NODE_MAX_RESOURCES;
 /// its host crate.
 pub use tairix_abi::hwtree::GrantedResource;
 
-/// A grant the host can map, plus the lazily-cached `(offset, base_va)` of
-/// the sub-region last mapped from it.
-struct GrantSlot {
-    handle: u64,
-    resource: HwResource,
-    /// The `(offset, base)` of the most recently mapped sub-region of this
-    /// grant, or `None` while none has been mapped. A driver maps a bounded
-    /// `[offset, offset + len)` sub-region of its grant (not the whole
-    /// window), so the cache is keyed by `offset`: a repeat request for the
-    /// same sub-region reuses the cached base, while a request at a different
-    /// offset (a second BAR in the same outbound window) maps afresh.
-    mapped: Cell<Option<(u64, NonNull<u8>)>>,
-}
-
 /// The user-space driver host: maps kernel-issued device-resource grants over
 /// the `mmio_map` / `dma_alloc` syscalls.
 ///
@@ -64,7 +50,7 @@ struct GrantSlot {
 pub struct RtDriverHost<S: GrantSyscalls> {
     caps: CapabilitySet,
     syscalls: S,
-    grants: [Option<GrantSlot>; MAX_GRANTS],
+    grants: [Option<GrantedResource>; MAX_GRANTS],
     dma_pool: PoolId,
     next_slot: Cell<usize>,
     coherency: Option<SlabCoherencyFn>,
@@ -116,15 +102,11 @@ impl<S: GrantSyscalls> RtDriverHost<S> {
         if grants.len() > MAX_GRANTS {
             return Err(DriverError::LengthOutOfRange);
         }
-        let mut slots: [Option<GrantSlot>; MAX_GRANTS] = core::array::from_fn(|_| None);
-        for (slot, granted) in slots.iter_mut().zip(grants.iter()) {
-            *slot = Some(GrantSlot {
-                handle: granted.handle,
-                resource: granted.resource,
-                mapped: Cell::new(None),
-            });
+        let mut host = Self::empty(caps, syscalls, coherency);
+        for (slot, granted) in host.grants.iter_mut().zip(grants) {
+            *slot = Some(*granted);
         }
-        Ok(Self::from_slots(caps, syscalls, slots, coherency))
+        Ok(host)
     }
 
     /// Build a host by querying the kernel for the grants it minted for this
@@ -144,7 +126,7 @@ impl<S: GrantSyscalls> RtDriverHost<S> {
     ///
     /// # Errors
     ///
-    /// Fails closed without partially constructing a host:
+    /// Fails closed, answering no host:
     /// [`DriverError::LengthOutOfRange`] if the kernel minted more grants than
     /// [`MAX_GRANTS`] (a packaging defect — the delivery would not fit), and
     /// [`DriverError::Unsupported`] for any other kernel refusal or an
@@ -158,7 +140,8 @@ impl<S: GrantSyscalls> RtDriverHost<S> {
         // Read the kernel-minted grant set into a fixed buffer sized for the
         // host's `MAX_GRANTS` cap — allocation-free.
         let mut buf = [0u8; MAX_GRANTS * GrantedResource::WIRE_LEN];
-        let ret = syscalls.resource_grants(&mut buf);
+        let mut host = Self::empty(caps, syscalls, coherency);
+        let ret = host.syscalls.resource_grants(&mut buf);
         if ret < 0 {
             // -errno: a `BufferTooSmall` means the kernel minted more than
             // `MAX_GRANTS` grants (a packaging defect); any other code is a
@@ -178,19 +161,12 @@ impl<S: GrantSyscalls> RtDriverHost<S> {
         if written > buf.len() || written % GrantedResource::WIRE_LEN != 0 {
             return Err(DriverError::Unsupported);
         }
-        let count = written / GrantedResource::WIRE_LEN;
-        let mut slots: [Option<GrantSlot>; MAX_GRANTS] = core::array::from_fn(|_| None);
-        for (i, slot) in slots.iter_mut().take(count).enumerate() {
-            let off = i * GrantedResource::WIRE_LEN;
-            let granted = GrantedResource::from_bytes(&buf[off..off + GrantedResource::WIRE_LEN])
-                .map_err(|_| DriverError::Unsupported)?;
-            *slot = Some(GrantSlot {
-                handle: granted.handle,
-                resource: granted.resource,
-                mapped: Cell::new(None),
-            });
+        let (records, _) = buf[..written].as_chunks::<{ GrantedResource::WIRE_LEN }>();
+        for (slot, record) in host.grants.iter_mut().zip(records) {
+            *slot =
+                Some(GrantedResource::from_bytes(record).map_err(|_| DriverError::Unsupported)?);
         }
-        Ok(Self::from_slots(caps, syscalls, slots, coherency))
+        Ok(host)
     }
 
     /// The [`HwResource`]s the kernel granted this driver, in delivery order.
@@ -206,18 +182,13 @@ impl<S: GrantSyscalls> RtDriverHost<S> {
         self.grants.iter().flatten().map(|slot| &slot.resource)
     }
 
-    /// Assemble a host from an already-built grant-slot array (the shared
-    /// tail of [`Self::new`] and [`Self::from_grants_query`]).
-    fn from_slots(
-        caps: CapabilitySet,
-        syscalls: S,
-        grants: [Option<GrantSlot>; MAX_GRANTS],
-        coherency: Option<SlabCoherencyFn>,
-    ) -> Self {
+    /// A host holding no grants yet, which [`Self::new`] and
+    /// [`Self::from_grants_query`] fill.
+    fn empty(caps: CapabilitySet, syscalls: S, coherency: Option<SlabCoherencyFn>) -> Self {
         Self {
             caps,
             syscalls,
-            grants,
+            grants: [None; MAX_GRANTS],
             dma_pool: PoolId::fresh(),
             next_slot: Cell::new(0),
             coherency,
@@ -284,7 +255,7 @@ impl<S: GrantSyscalls> RtDriverHost<S> {
     /// if no grant covers the whole request (fail closed).
     ///
     /// [`translated_base`]: HwResource::translated_base
-    fn resolve(&self, req_base: u64, len: usize) -> Option<(&GrantSlot, u64)> {
+    fn resolve(&self, req_base: u64, len: usize) -> Option<(&GrantedResource, u64)> {
         let req_end = req_base.checked_add(len as u64)?;
         for slot in self.grants.iter().flatten() {
             // A DMA constraint, IRQ line, port range or memory region is no
@@ -298,34 +269,6 @@ impl<S: GrantSyscalls> RtDriverHost<S> {
             }
         }
         None
-    }
-
-    /// Map the `[offset, offset + len)` sub-region of `slot`'s granted window
-    /// through the `mmio_map` syscall, returning its base; reuse the cached
-    /// base on a repeat request for the **same** sub-region offset.
-    ///
-    /// Mapping a bounded sub-region rather than the whole grant is what lets a
-    /// driver granted a large outbound bus aperture map just the single BAR it
-    /// enumerated, instead of the entire window — which would exhaust the
-    /// per-task MMIO virtual window and fail closed with `OutOfMemory`. The kernel re-validates the sub-region against the
-    /// grant on the far side of the trap.
-    fn ensure_mapped(
-        &self,
-        slot: &GrantSlot,
-        offset: u64,
-        len: usize,
-    ) -> Result<NonNull<u8>, MmioMapError> {
-        if let Some((cached_offset, cached)) = slot.mapped.get() {
-            if cached_offset == offset {
-                return Ok(cached);
-            }
-        }
-        let base = self
-            .syscalls
-            .mmio_map(slot.handle, offset, len, None)
-            .map_err(mmio_error)?;
-        slot.mapped.set(Some((offset, base)));
-        Ok(base)
     }
 
     /// The record a carve under grant `handle` is freed through, made once and
@@ -349,7 +292,7 @@ impl<S: GrantSyscalls> RtDriverHost<S> {
 
     /// The DMA-constraint grant carves go under: the selected window, else the
     /// first the driver was granted.
-    fn dma_grant(&self) -> Option<&GrantSlot> {
+    fn dma_grant(&self) -> Option<&GrantedResource> {
         match self.dma_window {
             Some(index) => self.grants.get(index)?.as_ref(),
             None => self
@@ -593,6 +536,82 @@ impl<S: GrantSyscalls> RtDriverHost<S> {
     }
 }
 
+/// A register window grant a driver maps and gives back: a device whose
+/// reset the kernel holds is reset only with every window of it given back,
+/// and mapped again after. It holds nothing of the host's, so the thread
+/// driving the device owns it.
+pub struct WindowGrant<S: GrantSyscalls> {
+    syscalls: S,
+    handle: u64,
+    phys: u64,
+    len: u64,
+}
+
+impl<S: GrantSyscalls> RtDriverHost<S> {
+    /// The register window grant named `name`, mapped through `syscalls`, or
+    /// `None` for none, or without [`CapabilityId::MMIO_MAP`] to map it.
+    pub fn window_grant<T: GrantSyscalls>(
+        &self,
+        name: &[u8],
+        syscalls: T,
+    ) -> Option<WindowGrant<T>> {
+        if !self.caps.contains(CapabilityId::MMIO_MAP) {
+            return None;
+        }
+        let (phys, len) = named_register_window(self.resources(), name).ok()?;
+        let (slot, 0) = self.resolve(phys, len)? else {
+            return None;
+        };
+        Some(WindowGrant {
+            syscalls,
+            handle: slot.handle,
+            phys,
+            len: len as u64,
+        })
+    }
+}
+
+impl<S: GrantSyscalls> WindowGrant<S> {
+    /// Map `len` bytes at `offset` into the window.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError::OutOfRange`] past the window or for no bytes, and the
+    /// kernel's refusal: [`DriverError::DeviceOffline`] while the kernel
+    /// holds the device, [`DriverError::Busy`] while it resets it.
+    pub fn map(&self, offset: u64, len: usize) -> Result<RegisterWindow, DriverError> {
+        let within = offset
+            .checked_add(len as u64)
+            .is_some_and(|end| len > 0 && end <= self.len);
+        let phys = self.phys.checked_add(offset).filter(|_| within);
+        let Some(phys) = phys else {
+            return Err(DriverError::OutOfRange);
+        };
+        let base = self
+            .syscalls
+            .mmio_map(self.handle, offset, len, None)
+            .map_err(memory_error)?;
+        // SAFETY: `mmio_map` mapped exactly `[offset, offset + len)` of the
+        // granted window, caching-disabled and never executable, into this
+        // process alone, and it stays mapped until `unmap` hands this window
+        // back (`GrantSyscalls`' contract); the window is moved into `unmap`,
+        // so nothing reaches the mapping after.
+        Ok(unsafe { RegisterWindow::from_mapping(phys, base, len) })
+    }
+
+    /// Give `window`, which [`Self::map`] mapped, back.
+    ///
+    /// # Errors
+    ///
+    /// The kernel's refusal, the window kept.
+    pub fn unmap(&self, window: RegisterWindow) -> Result<(), (RegisterWindow, DriverError)> {
+        match self.syscalls.mmio_unmap(window.mapped_at() as u64) {
+            0 => Ok(()),
+            ret => Err((window, memory_error(ret))),
+        }
+    }
+}
+
 impl<S: GrantSyscalls> MmioMapper for RtDriverHost<S> {
     fn map_window(&self, phys_base: u64, len: usize) -> Result<RegisterWindow, MmioMapError> {
         // Capability before state; the kernel re-checks.
@@ -602,27 +621,21 @@ impl<S: GrantSyscalls> MmioMapper for RtDriverHost<S> {
         if len == 0 {
             return Err(MmioMapError::InvalidRegion);
         }
-        let (slot, offset) = self
+        let (grant, offset) = self
             .resolve(phys_base, len)
             .ok_or(MmioMapError::InvalidRegion)?;
-        // Map only the resolved `[offset, offset + len)` sub-region of the
-        // grant — never the whole window — so a BAR inside a large outbound
-        // bus aperture costs `len` bytes of mapping, not the aperture's full
-        // extent. The kernel returns the base VA of that
-        // sub-region directly.
-        let base = self.ensure_mapped(slot, offset, len)?;
-        // SAFETY: `ensure_mapped` obtained `base` from the `mmio_map`
-        // syscall, which mapped exactly the `[offset, offset + len)`
-        // sub-region of `slot`'s granted window (caching-disabled,
-        // user-accessible, never executable) into this process's own
-        // address space and kept it valid for the process's lifetime (longer
-        // than the returned window). `resolve` proved `[phys_base, phys_base +
-        // len)` lies wholly inside that window at `offset`, so the `len` bytes
-        // from `base` are in-bounds, ≥ 4-byte aligned (the kernel maps
-        // page-aligned and a real device offset is register-aligned), and
-        // exclusively owned by this window. `phys_base` is the device-visible
-        // base the window records (the kernel validated the
-        // grant and the sub-region bounds).
+        // Just the sub-region: a BAR inside a large outbound aperture costs its
+        // own length of the process's device window, not the aperture's.
+        let base = self
+            .syscalls
+            .mmio_map(grant.handle, offset, len, None)
+            .map_err(mmio_error)?;
+        // SAFETY: `mmio_map` mapped exactly `[offset, offset + len)` of
+        // `grant`'s window (never executable) afresh, into this process alone,
+        // and it stays mapped until this window is handed back
+        // (`GrantSyscalls`' contract), so no other window reaches those `len`
+        // bytes. `resolve` placed `[phys_base, phys_base + len)` at `offset`
+        // in that window, so `phys_base` is the device address of `base[0]`.
         Ok(unsafe { RegisterWindow::from_mapping(phys_base, base, len) })
     }
 }
@@ -648,8 +661,6 @@ impl<S: GrantSyscalls> MemoryMapper for RtDriverHost<S> {
                     && slot.resource.kind() == Some(HwResourceKind::MemoryRegion)
             })
             .ok_or(DriverError::NotFound)?;
-        // A part is the caller's to hand back, so it is mapped afresh rather
-        // than through the cache register windows share.
         let base = self
             .syscalls
             .mmio_map(slot.handle, offset, len, Some(caching))
@@ -902,10 +913,12 @@ fn mmio_error(ret: i64) -> MmioMapError {
 
 /// Map a refused `mmio_map` or `mmio_unmap` result on a memory part to a
 /// [`DriverError`]: a grant the kernel no longer holds for the driver
-/// stays [`DriverError::NotFound`], whatever revoked it.
+/// stays [`DriverError::NotFound`], whatever revoked it, and one whose device
+/// the kernel is resetting is [`DriverError::Busy`] until the reset is done.
 fn memory_error(ret: i64) -> DriverError {
     match Errno::try_from_syscall(ret) {
         Some(Errno::NotFound) => DriverError::NotFound,
+        Some(Errno::Busy) => DriverError::Busy,
         Some(errno) => DriverError::from_errno(errno),
         None => DriverError::Unsupported,
     }

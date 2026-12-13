@@ -12,9 +12,10 @@
 //! The network device channel established the pattern and audio follows it:
 //! the driver serves, the client `shm_create`s the region, `shm_grant`s it to
 //! the driver's endpoint, and forwards the unforgeable grant handle in
-//! [`AudioChannelRequest::Attach`]. The driver `shm_map`s exactly that one
-//! region (`SHM_MAP` is owner-checked, so the handle is useless to a
-//! bystander — no ambient authority).
+//! [`AudioChannelRequest::Attach`]. The driver `shm_map_from`s exactly that
+//! one region, naming the client it attests sent the request (owner- and
+//! grantor-checked, so the handle is useless to a bystander — no ambient
+//! authority).
 //!
 //! Configuration comes *before* attachment, which is the one deliberate
 //! difference: a device answers [`AudioChannelRequest::Configure`] with what
@@ -401,7 +402,7 @@ pub struct AttachParams {
     /// Frames the ring holds, agreed through [`ConfigureGrant::geometry`].
     pub ring_frames: u32,
     /// The unforgeable `shm_grant` handle the mixer minted for the driver's
-    /// endpoint; the driver `shm_map`s exactly this region.
+    /// endpoint; the driver `shm_map_from`s exactly this region.
     pub region_grant: u64,
     /// The numeric IPC endpoint the driver `ipc_send`s an
     /// [`AudioChannelNotify`] to when a period elapses. The mixer chose it,

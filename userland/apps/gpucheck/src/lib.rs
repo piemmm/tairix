@@ -6,12 +6,14 @@
 //! host-visible memory, a fill beside them, both copied through memory the
 //! device keeps for itself and back, and a command each device must refuse,
 //! all run on every queue family stating transfers, a copy engine among them.
-//! Then every pass of the pinned set run on its sample; then, on a device
-//! stating the uses it makes of its formats, the image work (`images`) and,
-//! on one that draws, the render work (`render`); and last an indirect
-//! dispatch whose counts are past the device's own, which must lose its
-//! context; and last the differential corpus (`corpus`), every instruction
-//! the validator admits run and held to the software device's answer. Every
+//! Then, on a device that computes, every pass of the pinned set run on its
+//! sample; then, on a device stating the uses it makes of its formats, the
+//! image work (`images`) and, on one that draws, the render work (`render`);
+//! then, on one that computes, an indirect dispatch whose counts are past the
+//! device's own, which must lose its context; and last the differential
+//! corpus (`corpus`), every instruction the validator admits run and held to
+//! the software device's answer. A device is held to no step it states it
+//! cannot run, so one serving transfers alone is held to its transfers. Every
 //! other step runs on the first queue family running each command it
 //! records: one that draws for transfers reaching depth or stencil, one that
 //! computes or draws for a colour clear. What each
@@ -219,8 +221,8 @@ pub struct Answer {
     /// What the transfers left on each family stating them, in order.
     pub transfers: Vec<Transferred>,
     /// What each pass of the pinned set left in each of its bindings, in the
-    /// set's order.
-    pub passes: Vec<Vec<Vec<u32>>>,
+    /// set's order; `None` where no family computes.
+    pub passes: Option<Vec<Vec<Vec<u32>>>>,
     /// What the image work left; `None` where the device states not every
     /// use it makes of its formats.
     pub images: Option<Vec<u8>>,
@@ -228,7 +230,7 @@ pub struct Answer {
     /// states not every use it makes of its formats.
     pub render: Option<Rendered>,
     /// How a dispatch past the device's counts was answered; `None` where no
-    /// count is past them.
+    /// count is past them or no family computes.
     pub past_counts: Option<Result<(), Error>>,
     /// What each kernel of the differential corpus left, in its order.
     pub corpus: Vec<Ran>,
@@ -258,8 +260,8 @@ const LOST: Result<Vec<u8>, Error> = Err(Error::Lost(Loss::Fault));
 /// A step of the work a device refused, and why.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Refusal {
-    /// The transfers, a pass of the pinned set by name, the image work, the
-    /// render work, or the dispatch past the device's counts.
+    /// The transfers, the pinned set or a pass of it by name, the image
+    /// work, the render work, or the dispatch past the device's counts.
     pub step: &'static str,
     /// The queue family the step ran on, where it runs on each.
     pub family: Option<u32>,
@@ -279,6 +281,7 @@ impl fmt::Display for Refusal {
 
 /// The steps a refusal names, besides the pinned passes.
 const TRANSFERS: &str = "the transfers";
+const PINNED_SET: &str = "the pinned set";
 const IMAGES: &str = "the image work";
 const RENDER: &str = "the render work";
 const PAST_COUNTS: &str = "a dispatch past the device's counts";
@@ -674,16 +677,10 @@ pub fn work(device: &Device) -> Result<Answer, Refusal> {
     if transferred.is_empty() {
         return Err(at(TRANSFERS)(Error::Unsupported));
     }
-    let context = device
-        .create_context(&ContextDesc::default())
-        .map_err(at(TRANSFERS))?;
-    let limits = &device.info().limits;
-    let compute = family(device, QueueCapabilities::COMPUTE);
-    let mut passes = Vec::new();
-    for pinned in &SET {
-        let left = compute.and_then(|compute| pass(&context, (near, compute, limits), pinned));
-        passes.push(left.map_err(at(pinned.name))?);
-    }
+    let passes = match family(device, QueueCapabilities::COMPUTE) {
+        Ok(compute) => Some(passes(device, (near, compute))?),
+        Err(_) => None,
+    };
     let images = images::work(device, near).map_err(at(IMAGES))?;
     let render = render::work(device, near).map_err(at(RENDER))?;
     let past_counts = past_counts(device, near).map_err(at(PAST_COUNTS))?;
@@ -696,6 +693,18 @@ pub fn work(device: &Device) -> Result<Answer, Refusal> {
         past_counts,
         corpus,
     })
+}
+
+/// What every pass of the pinned set leaves, each run on a queue of family
+/// `compute` through host-visible memory of type `near`.
+fn passes(device: &Device, (near, compute): (u32, u32)) -> Result<Vec<Vec<Vec<u32>>>, Refusal> {
+    let context = device
+        .create_context(&ContextDesc::default())
+        .map_err(at(PINNED_SET))?;
+    let limits = &device.info().limits;
+    SET.iter()
+        .map(|pinned| pass(&context, (near, compute, limits), pinned).map_err(at(pinned.name)))
+        .collect()
 }
 
 /// The transfers on a queue of `family`, through host-visible memory of type
@@ -867,8 +876,11 @@ fn pass(
 
 /// How a fill dispatched indirectly with counts one past `device`'s along
 /// its narrowest axis is answered, in a context of its own since it must be
-/// lost; `None` where every axis takes any count.
+/// lost; `None` where every axis takes any count or no family computes.
 fn past_counts(device: &Device, near: u32) -> Result<Option<Result<(), Error>>, Error> {
+    let Ok(compute) = family(device, QueueCapabilities::COMPUTE) else {
+        return Ok(None);
+    };
     let most = device.info().limits.max_workgroup_count;
     let Some((axis, &narrowest)) = most.iter().enumerate().min_by_key(|&(_, count)| *count) else {
         return Ok(None);
@@ -878,7 +890,6 @@ fn past_counts(device: &Device, near: u32) -> Result<Option<Result<(), Error>>, 
     };
     let mut counts = [1; 3];
     counts[axis] = past;
-    let compute = family(device, QueueCapabilities::COMPUTE)?;
     let context = device.create_context(&ContextDesc::default())?;
     let push = u32::try_from(fill::WORDS * 4).map_err(|_| Error::TooLarge)?;
     let (pipeline, layout, _) = pipeline(&context, (fill::SPIRV, "main"), push)?;
@@ -937,16 +948,13 @@ fn compare_transfers(answered: &[Transferred], expected: &[Transferred]) -> Resu
     Ok(())
 }
 
-/// Where `answered`, a device's answer to the work, differs from
-/// `expected`, the reference's: the first difference, in the order the work
-/// ran.
-///
-/// # Errors
-///
-/// [`Difference`] where they differ.
-pub fn compare(answered: &Answer, expected: &Answer) -> Result<(), Difference> {
-    compare_transfers(&answered.transfers, &expected.transfers)?;
-    for ((pinned, left), held) in SET.iter().zip(&answered.passes).zip(&expected.passes) {
+/// Where the pinned passes' words a device left, `answered`, differ from the
+/// reference's, `expected`: the first, in the set's order.
+fn compare_passes(
+    answered: &[Vec<Vec<u32>>],
+    expected: &[Vec<Vec<u32>>],
+) -> Result<(), Difference> {
+    for ((pinned, left), held) in SET.iter().zip(answered).zip(expected) {
         let mut words = left
             .iter()
             .zip(held)
@@ -969,7 +977,22 @@ pub fn compare(answered: &Answer, expected: &Answer) -> Result<(), Difference> {
             });
         }
     }
+    Ok(())
+}
+
+/// Where `answered`, a device's answer to the work, differs from
+/// `expected`, the reference's: the first difference, in the order the work
+/// ran.
+///
+/// # Errors
+///
+/// [`Difference`] where they differ.
+pub fn compare(answered: &Answer, expected: &Answer) -> Result<(), Difference> {
+    compare_transfers(&answered.transfers, &expected.transfers)?;
     // A device stating less than a step uses is not held to it.
+    if let (Some(left), Some(held)) = (&answered.passes, &expected.passes) {
+        compare_passes(left, held)?;
+    }
     if let (Some(left), Some(held)) = (&answered.images, &expected.images) {
         if let Some((at, device, reference)) = first_difference(left, held) {
             return Err(Difference::Image {

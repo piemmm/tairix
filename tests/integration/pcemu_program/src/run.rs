@@ -25,7 +25,7 @@ mod program {
     use core::cell::RefCell;
     use core::num::NonZeroUsize;
 
-    use tairix_abi::{Errno, PAGE_SIZE, SPAWN_SELF};
+    use tairix_abi::{PAGE_SIZE, SPAWN_SELF};
     use tairix_codegen::Target;
     use tairix_hash::HashSeed;
     use tairix_pcemu::cpu::jit::cache::Key;
@@ -536,20 +536,16 @@ mod program {
                     format!("pcemucheck: the wait set refused the session ({errno})")
                 })?;
             let timeout = until.saturating_sub(tairix_rt::clock_get());
-            let mut token = 0;
-            match tairix_rt::waitset_wait(self.set.0, timeout, &mut token) {
-                0 if token == READABLE => self.host.on_readable(),
-                0 if token == WRITABLE => self.host.on_writable(),
-                0 if token == PRESSURE => {
+            match tairix_rt::waitset_wait(self.set.0, timeout) {
+                Ok(Some(READABLE)) => self.host.on_readable(),
+                Ok(Some(WRITABLE)) => self.host.on_writable(),
+                Ok(Some(PRESSURE)) => {
                     if tairix_procinfo::pressure::refresh() {
                         self.host.pressure(tairix_rt::pressure::gauge().band());
                     }
                 }
-                0 => {}
-                waited => match Errno::from_syscall(waited) {
-                    Errno::TimedOut => {}
-                    errno => return Err(format!("pcemucheck: the wait failed ({errno})")),
-                },
+                Ok(_) => {}
+                Err(errno) => return Err(format!("pcemucheck: the wait failed ({errno})")),
             }
             Ok(())
         }

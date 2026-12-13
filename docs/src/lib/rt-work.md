@@ -81,7 +81,8 @@ moment of the logout.
 its wait-set — `tairix_window::app::watch_wake` for a windowed app. When that
 token fires the loop **must drain it** — a wait-set
 stream member reports buffered bytes, not an edge, so an undrained wake reports
-ready for ever and the park degrades into a spin.
+ready for ever and the park degrades into a spin. Nudges coalesce until the
+drain, so the loop then collects everything landed, never one answer per wake.
 
 For an app built on `tairix_window::WindowEvents`, that is what
 `Parked::Interrupted` is for: the app's `EventSource::park` drains the wake and

@@ -8,9 +8,11 @@
 //! worker through the kernel's attested `@self` token, and then parks on
 //! **one wait-set** — child exits, the signal intake, and the
 //! timeout/grace deadline as the bounded wait — executing the machine's
-//! actions until every child is reaped. Scratch files are removed on
-//! every exit path, and the summary (stdout + the fd-3 record) is
-//! reported unless `--quiet`.
+//! actions until every child is reaped. The wait-set is built before the
+//! first worker is spawned, so a run that could not be watched never starts;
+//! one whose wait-set fails mid-run is killed, reaped and failed with its
+//! reason. Scratch files are removed on every exit path, and the summary
+//! (stdout + the fd-3 record) is reported unless `--quiet`.
 
 use alloc::format;
 use alloc::string::String;
@@ -62,6 +64,14 @@ pub fn run(spec: &RunSpec) -> i32 {
     if !intake {
         write_stderr_line("stress: notice: signal observation unavailable; ^C will not tear down");
     }
+
+    let watch = match open_watch(intake) {
+        Ok(watch) => watch,
+        Err(reason) => {
+            write_stderr_line(format_args!("stress: cannot watch the workers: {reason}"));
+            return 1;
+        }
+    };
 
     // The scratch directory, only when a disk-touching worker needs one.
     let needs_scratch = spec.workers.io + spec.workers.hdd + spec.workers.cache > 0;
@@ -122,8 +132,8 @@ pub fn run(spec: &RunSpec) -> i32 {
                     write_stderr_line(format_args!("stress: {reason}"));
                     let actions = machine.on_event(Event::Signalled(Signal::Terminate));
                     let mut grace = None;
-                    execute(&actions, started_ns, &mut grace);
-                    drive(&mut machine, intake, None, grace, started_ns);
+                    execute(&actions, &mut grace);
+                    drive(&mut machine, watch, None, grace);
                     cleanup_scratch(spec, &scratch);
                     return 1;
                 }
@@ -150,10 +160,15 @@ pub fn run(spec: &RunSpec) -> i32 {
     let deadline_ns = spec
         .timeout_secs
         .map(|secs| started_ns.saturating_add(secs.saturating_mul(NANOS_PER_SEC_U64)));
-    drive(&mut machine, intake, deadline_ns, None, started_ns);
+    drive(&mut machine, watch, deadline_ns, None);
 
     cleanup_scratch(spec, &scratch);
+    report(spec, own_pid, &machine, started_ns)
+}
 
+/// Report the finished run — the summary lines unless `--quiet`, then the
+/// fd-3 record — returning its exit status.
+fn report(spec: &RunSpec, own_pid: u64, machine: &Controller, started_ns: u64) -> i32 {
     let elapsed_secs = tairix_rt::clock_get().saturating_sub(started_ns) / NANOS_PER_SEC_U64;
     let code = machine.exit_code();
     if !spec.quiet {
@@ -173,40 +188,35 @@ pub fn run(spec: &RunSpec) -> i32 {
     code
 }
 
+/// The one wait-set the run parks on.
+#[derive(Clone, Copy)]
+struct Watch {
+    set: u64,
+    /// Whether the set also holds the signal intake's termination requests.
+    intake: bool,
+}
+
+/// Build the run's [`Watch`]: child exits and, with the intake, the
+/// termination requests it observes.
+fn open_watch(intake: bool) -> Result<Watch, Errno> {
+    let set = Errno::syscall_result(tairix_rt::waitset_create())?;
+    let add = |kind, id, token| {
+        Errno::syscall_result(tairix_rt::waitset_ctl(set, WaitSetOp::Add, kind, id, token))
+    };
+    add(WaitSourceKind::Child, WAITSET_CHILD_ANY, TOKEN_CHILD)?;
+    if intake {
+        add(WaitSourceKind::Signal, 0, TOKEN_SIGNAL)?;
+    }
+    Ok(Watch { set, intake })
+}
+
 /// Drive the machine to completion off the one wait-set.
 fn drive(
     machine: &mut Controller,
-    intake: bool,
+    watch: Watch,
     mut deadline_ns: Option<u64>,
     mut grace_deadline_ns: Option<u64>,
-    started_ns: u64,
 ) {
-    let set = tairix_rt::waitset_create();
-    let set = if set >= 0 {
-        #[allow(clippy::cast_sign_loss)] // A non-negative create result is the handle.
-        Some(set as u64)
-    } else {
-        None
-    };
-    if let Some(set) = set {
-        let _ = tairix_rt::waitset_ctl(
-            set,
-            WaitSetOp::Add,
-            WaitSourceKind::Child,
-            WAITSET_CHILD_ANY,
-            TOKEN_CHILD,
-        );
-        if intake {
-            let _ = tairix_rt::waitset_ctl(
-                set,
-                WaitSetOp::Add,
-                WaitSourceKind::Signal,
-                0,
-                TOKEN_SIGNAL,
-            );
-        }
-    }
-
     while !machine.is_done() {
         // Reap everything already waiting, then drain the intake, then
         // check the clocks — each drain feeds the machine and executes
@@ -223,9 +233,9 @@ fn drive(
                 WaitStatus::Stopped(_) => continue,
             };
             let actions = machine.on_event(Event::ChildExited { pid, code });
-            execute(&actions, started_ns, &mut grace_deadline_ns);
+            execute(&actions, &mut grace_deadline_ns);
         }
-        if intake {
+        if watch.intake {
             loop {
                 let ret = tairix_rt::signal_intake(SignalIntakeOp::Take);
                 if ret < 0 {
@@ -237,7 +247,7 @@ fn drive(
                     break;
                 };
                 let actions = machine.on_event(Event::Signalled(signal));
-                execute(&actions, started_ns, &mut grace_deadline_ns);
+                execute(&actions, &mut grace_deadline_ns);
             }
         }
         let now = tairix_rt::clock_get();
@@ -245,49 +255,57 @@ fn drive(
             if now >= deadline {
                 deadline_ns = None;
                 let actions = machine.on_event(Event::TimeoutElapsed);
-                execute(&actions, started_ns, &mut grace_deadline_ns);
+                execute(&actions, &mut grace_deadline_ns);
             }
         }
         if let Some(grace) = grace_deadline_ns {
             if now >= grace {
                 grace_deadline_ns = None;
                 let actions = machine.on_event(Event::GraceElapsed);
-                execute(&actions, started_ns, &mut grace_deadline_ns);
+                execute(&actions, &mut grace_deadline_ns);
             }
         }
         if machine.is_done() {
             break;
         }
 
-        // Park until the next event or the nearest armed deadline — the
-        // controller never spins; the wait-set (or, if it could not be
-        // built, a blocking reap) is the wake source.
+        // Park until the next event or the nearest armed deadline.
         let timeout = next_timeout(tairix_rt::clock_get(), deadline_ns, grace_deadline_ns);
-        if let Some(set) = set {
-            let mut token = 0u64;
-            let _ = tairix_rt::waitset_wait(set, timeout, &mut token);
-        } else {
-            // Fail-safe path without a wait-set: block on the next child
-            // exit (the only other event source that can complete the
-            // run).
-            let mut status = WaitStatus::Exited(0);
-            let ret = tairix_rt::wait(WAIT_PID_ANY, &mut status, WaitFlags::empty());
-            if ret < 0 {
-                // No children left to wait for and no set to park on:
-                // nothing further can happen.
-                break;
-            }
-            let pid = ret;
-            if let WaitStatus::Exited(code) = status {
-                let actions = machine.on_event(Event::ChildExited { pid, code });
-                execute(&actions, started_ns, &mut grace_deadline_ns);
-            }
+        if let Err(reason) = tairix_rt::waitset_wait(watch.set, timeout) {
+            write_stderr_line(format_args!(
+                "stress: cannot watch the workers: {reason}; killing them"
+            ));
+            let actions = machine.on_event(Event::WatchLost);
+            execute(&actions, &mut grace_deadline_ns);
+            reap_killed(machine);
+            return;
+        }
+    }
+}
+
+/// Reap, blocking, the children a lost watch killed: a `Kill` cannot be
+/// ignored, so each wait ends.
+fn reap_killed(machine: &mut Controller) {
+    let mut grace_deadline_ns = None;
+    while !machine.is_done() {
+        let mut status = WaitStatus::Exited(0);
+        let pid = tairix_rt::wait(WAIT_PID_ANY, &mut status, WaitFlags::empty());
+        if pid < 0 {
+            write_stderr_line(format_args!(
+                "stress: cannot reap the workers: {}",
+                Errno::from_syscall(pid)
+            ));
+            return;
+        }
+        if let WaitStatus::Exited(code) = status {
+            let actions = machine.on_event(Event::ChildExited { pid, code });
+            execute(&actions, &mut grace_deadline_ns);
         }
     }
 }
 
 /// Execute the machine's actions: send the signals, arm the grace clock.
-fn execute(actions: &[Action], _started_ns: u64, grace_deadline_ns: &mut Option<u64>) {
+fn execute(actions: &[Action], grace_deadline_ns: &mut Option<u64>) {
     for action in actions {
         match action {
             Action::Signal { pid, signal } => {
