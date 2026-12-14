@@ -1181,8 +1181,9 @@ DTB-embedding device verticals had grown.
   `virt`-tree node API, and the W11 device verticals
   (`virtio_blk/net_mmio_aarch64`, `framebuffer_display`, `input_virtio_mmio`)
   parse the full ARM `virt` tree at runtime through `tairix_fdt::Fdt` (e.g.
-  `device_spi_number` walks `virtio,mmio` `reg`/`interrupts`; the display
-  vertical reads the `fw_cfg` base).
+  `iommu_fdt::slot` finds a slot by its translated `reg` base and the
+  board's `slot_line` reads its interrupt; the display vertical reads the
+  `fw_cfg` base).
 - **The PSCI conduit.** The SMP verticals (`tests/integration/smp_vertical`)
   read it from their embedded tree with `fdt::psci_method` and refuse one
   other than the board's `hvc`, and take every core's MPIDR and the boot

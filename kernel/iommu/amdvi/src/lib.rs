@@ -214,7 +214,8 @@ impl<'f, R: Registers> AmdViUnit<'f, R> {
     /// on (`plans/OPEN-DEFECTS.md`). `function` is the PCI function the
     /// unit is and its node address, through which it raises its faults.
     /// `address_bits` is the physical address size its platform states, past
-    /// which the unit names no frame, nor past what an entry holds.
+    /// which the unit names no frame, nor past what an entry holds, and
+    /// `bus_limit` its [`Reach::bus_limit`].
     ///
     /// The unit is told to snoop the CPU's caches, as every AMD-Vi unit can,
     /// so its tables are never written back.
@@ -231,6 +232,7 @@ impl<'f, R: Registers> AmdViUnit<'f, R> {
         clock: &'f dyn Clock,
         function: Option<(&'f dyn UnitFunction, u32)>,
         address_bits: u32,
+        bus_limit: u64,
     ) -> Result<Self, IommuError> {
         if regs.window_len() < regs::WINDOW {
             return Err(IommuError::OutOfRange);
@@ -242,6 +244,7 @@ impl<'f, R: Registers> AmdViUnit<'f, R> {
         let reach = Reach {
             input_bits: reach_bits(LEVELS),
             output_bits: ENTRY_ADDRESS_BITS.min(address_bits),
+            bus_limit,
         };
         let memory = TableMemory::new(frames, None, reach);
         let ids = Ids::new(FIRST_DOMAIN, DOMAIN_IDS);

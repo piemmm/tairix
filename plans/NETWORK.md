@@ -2139,12 +2139,12 @@ device-support crate (§2.22). Key facts for the next worker:
   GENET would have bound INTID 157 instead of 189 and never woken. Now mapped
   through the one shared decoder; an unrepresentable
   specifier is dropped, never guessed.
-- **The DMA constraint** is read from the GENET's **parent bus** `dma-ranges`
-  (`/scb`, `0..0xfc00_0000` on the Pi 4), because Devicetree Spec v0.4 §2.3.9
-  puts the property on the bus, not on the mastering device — a discovered
-  value, never a board constant. `BusLevel` gained `dma_ranges` and
-  `dma_ranges_aperture` was split into a byte-slice decoder plus its node
-  wrapper (one decode, no behaviour change for the PCIe caller).
+- **The DMA windows** are the `dma-ranges` of the GENET's buses composed to
+  the root (`tairix_fdt::dma_reach`; on the Pi 4, `/scb`'s peripheral window
+  and its identity window over the low 16 GiB), because Devicetree Spec v0.4
+  §2.3.9 puts the property on the bus, not on the mastering device —
+  discovered values, never a board constant. The driver carves from the
+  window reaching memory from address zero (`lib/drvrt`'s default window).
 - **The link address** is read from the standard ethernet-controller binding
   for *any* node that carries it (`mac-address` first, then
   `local-mac-address`), never a board special case; an all-zero or

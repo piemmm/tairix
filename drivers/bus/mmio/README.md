@@ -28,10 +28,11 @@ requested (`AGENTS.md` §4).
 
 ## Limitations
 
-- Targets the `virt`-style `#address-cells = 2 / #size-cells = 2`
-  device-tree layout. The walker fails closed
-  (`DriverError::DeviceFault`) on a malformed `reg` property — a
-  hostile blob cannot silently under-enumerate.
+- A slot's registers are its first `reg` window, decoded with its bus's
+  cell counts and translated through every bus above it. The walker fails
+  closed (`DriverError::DeviceFault`) on a window that cannot be read or
+  translated whole, ends past the address space, or cannot hold the
+  identifier registers — a hostile blob cannot silently under-enumerate.
 - The volatile reader is bounds-checked against the mapped window
   passed at construction; reads outside it return the "empty slot"
   sentinel rather than dereferencing out of range.

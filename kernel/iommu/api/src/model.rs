@@ -16,13 +16,14 @@ use crate::pagetable::{IoPageTable, Pte, PteFormat};
 use crate::{
     Access, Direction, DomainId, Fault, FaultReason, FaultRoute, InterruptRemapping,
     InterruptSource, InterruptTarget, IommuError, IommuUnit, MessageFiles, Notice, Reach, Remapped,
-    TableMemory, UnitProfile, IO_PAGE_SIZE,
+    TableMemory, UnitProfile, IO_PAGE_SIZE, UNBOUNDED_BUS,
 };
 
 const ADDRESS: u64 = 0x000F_FFFF_FFFF_F000;
 pub(crate) const REACH: Reach = Reach {
     input_bits: 39,
     output_bits: 46,
+    bus_limit: UNBOUNDED_BUS,
 };
 const LARGE: u64 = 1 << 7;
 const READ_WRITE: u64 = 0b11;

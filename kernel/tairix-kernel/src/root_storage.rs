@@ -211,7 +211,7 @@ pub fn resolve_root_block_driver(tree: &[HwNode], audit: &dyn Sink) -> Option<Ro
 mod tests {
     use super::*;
     use core::cell::RefCell;
-    use tairix_abi::{DriverError, HwDeviceClass, HwMatchKey, HwNode, HwResource};
+    use tairix_abi::{DmaCoherence, DriverError, HwDeviceClass, HwMatchKey, HwNode, HwResource};
     use tairix_arch_api::{DiscoveryError, HwNodeSink};
     use tairix_drv_storage_virtio_blk::VIRTIO_BLK_DEVICE_ID;
     use tairix_kernel_virtio::MAX_SLOTS;
@@ -220,7 +220,6 @@ mod tests {
     use crate::driver_catalog::{FloorBringUp, IN_KERNEL_DRIVERS};
     use crate::hwdiscovery::observe_virtio_mmio_block_devices;
     use crate::hwtree_node_ids::VIRTIO_BLOCK_PROBE_NODE_BASE_ID;
-    use crate::iommu_fdt::SlotDma;
 
     /// Captures every audited event so a test can assert the bind decision
     /// was logged with the right id and level. Host
@@ -417,7 +416,7 @@ mod tests {
         let bus = FakeBus::with(&[VIRTIO_BLK_DEVICE_ID]);
         observe_virtio_mmio_block_devices(
             &bus,
-            &SlotDma::UNTRANSLATED,
+            &bus.untranslated_dma(DmaCoherence::Snooped),
             &mut SelectionSink(&mut selection),
         )
         .expect("enumerate");
@@ -437,7 +436,7 @@ mod tests {
         let bus = FakeBus::with(&[1]);
         observe_virtio_mmio_block_devices(
             &bus,
-            &SlotDma::UNTRANSLATED,
+            &bus.untranslated_dma(DmaCoherence::Snooped),
             &mut SelectionSink(&mut selection),
         )
         .expect("enumerate");
@@ -454,7 +453,7 @@ mod tests {
         let bus = FakeBus::with(&[1, VIRTIO_BLK_DEVICE_ID]);
         observe_virtio_mmio_block_devices(
             &bus,
-            &SlotDma::UNTRANSLATED,
+            &bus.untranslated_dma(DmaCoherence::Snooped),
             &mut SelectionSink(&mut selection),
         )
         .expect("enumerate");
@@ -471,7 +470,7 @@ mod tests {
         let bus = FakeBus::with(&[VIRTIO_BLK_DEVICE_ID, VIRTIO_BLK_DEVICE_ID]);
         observe_virtio_mmio_block_devices(
             &bus,
-            &SlotDma::UNTRANSLATED,
+            &bus.untranslated_dma(DmaCoherence::Snooped),
             &mut SelectionSink(&mut selection),
         )
         .expect("enumerate");
@@ -490,7 +489,7 @@ mod tests {
         assert_eq!(
             observe_virtio_mmio_block_devices(
                 &bus,
-                &SlotDma::UNTRANSLATED,
+                &bus.untranslated_dma(DmaCoherence::Snooped),
                 &mut SelectionSink(&mut selection)
             ),
             Err(DriverError::BufferTooSmall)
@@ -509,7 +508,7 @@ mod tests {
         let bus = FakeBus::with(&[VIRTIO_BLK_DEVICE_ID]);
         observe_virtio_mmio_block_devices(
             &bus,
-            &SlotDma::UNTRANSLATED,
+            &bus.untranslated_dma(DmaCoherence::Snooped),
             &mut SelectionSink(&mut selection),
         )
         .expect("enumerate");

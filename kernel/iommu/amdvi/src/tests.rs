@@ -8,7 +8,7 @@ use tairix_kernel_iommu_api::conformance::{self, Fixture, InterruptProbe, Transl
 use tairix_kernel_iommu_api::hostmem::HostFrames;
 use tairix_kernel_iommu_api::{
     Clock, Direction, Fault, FaultReason, InterruptSource, InterruptTarget, IommuError, IommuUnit,
-    FAULT_BATCH,
+    FAULT_BATCH, UNBOUNDED_BUS,
 };
 
 use super::*;
@@ -41,7 +41,15 @@ fn enabled<'f>(
     frames: &'f HostFrames,
     clock: &'f Ticking,
 ) -> AmdViUnit<'f, &'f Model<'f>> {
-    let unit = AmdViUnit::new(model, frames, clock, None, ENTRY_ADDRESS_BITS).unwrap();
+    let unit = AmdViUnit::new(
+        model,
+        frames,
+        clock,
+        None,
+        ENTRY_ADDRESS_BITS,
+        UNBOUNDED_BUS,
+    )
+    .unwrap();
     unit.enable().unwrap();
     unit
 }
@@ -115,6 +123,7 @@ fn a_map_is_flushed_only_on_a_unit_that_may_cache_absent_entries() {
             &clock,
             Some((&function, 2)),
             ENTRY_ADDRESS_BITS,
+            UNBOUNDED_BUS,
         )
         .unwrap();
         unit.enable().unwrap();
@@ -195,7 +204,15 @@ fn a_unit_running_commands_only_once_translating_passes() {
         },
     );
     let clock = clock();
-    let unit = AmdViUnit::new(&model, &frames, &clock, None, ENTRY_ADDRESS_BITS).unwrap();
+    let unit = AmdViUnit::new(
+        &model,
+        &frames,
+        &clock,
+        None,
+        ENTRY_ADDRESS_BITS,
+        UNBOUNDED_BUS,
+    )
+    .unwrap();
     let domain = unit.create_domain(u64::MAX).unwrap();
     unit.attach(STREAMS[1], domain).unwrap();
     assert_eq!(
@@ -216,7 +233,15 @@ fn bring_up_blocks_every_device_once_translation_is_enabled() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = Model::new(&frames, model::FEATURE_INVALIDATE_ALL);
     let clock = clock();
-    let unit = AmdViUnit::new(&model, &frames, &clock, None, ENTRY_ADDRESS_BITS).unwrap();
+    let unit = AmdViUnit::new(
+        &model,
+        &frames,
+        &clock,
+        None,
+        ENTRY_ADDRESS_BITS,
+        UNBOUNDED_BUS,
+    )
+    .unwrap();
     assert!(!model.translating());
     for device in [0, 0x0010, 0xFFFF] {
         assert_eq!(
@@ -246,7 +271,15 @@ fn a_unit_firmware_left_running_is_taken_over() {
     let model = Model::new(&frames, model::FEATURE_INVALIDATE_ALL);
     model.firmware_left_running();
     let clock = clock();
-    let unit = AmdViUnit::new(&model, &frames, &clock, None, ENTRY_ADDRESS_BITS).unwrap();
+    let unit = AmdViUnit::new(
+        &model,
+        &frames,
+        &clock,
+        None,
+        ENTRY_ADDRESS_BITS,
+        UNBOUNDED_BUS,
+    )
+    .unwrap();
     assert!(!model.translating(), "translation stops at take-over");
     assert_eq!(
         model.register(regs::EXCLUSION_BASE),
@@ -269,30 +302,54 @@ fn a_unit_without_host_translation_is_refused() {
     let model = Model::new(&frames, model::FEATURE_NO_HOST);
     let clock = clock();
     assert!(matches!(
-        AmdViUnit::new(&model, &frames, &clock, None, ENTRY_ADDRESS_BITS),
+        AmdViUnit::new(
+            &model,
+            &frames,
+            &clock,
+            None,
+            ENTRY_ADDRESS_BITS,
+            UNBOUNDED_BUS
+        ),
         Err(IommuError::OutOfRange)
     ));
 }
 
-/// The platform's physical address size bounds what the unit names: none of
-/// its tables lies past it, however much memory there is free, nor past what
-/// an entry holds however wide the platform.
+/// The platform's physical address size bounds what the unit names, as does
+/// a bus carrying less: none of its tables lies past either, however much
+/// memory there is free, nor past what an entry holds however wide the
+/// platform.
 #[test]
 fn nothing_the_unit_names_lies_past_the_platform_s_width() {
     const WIDTH: u32 = 40;
+    const BUS: u64 = 1 << 36;
     let clock = clock();
-    let past = HostFrames::new(1 << WIDTH);
-    let model = Model::new(&past, model::FEATURE_INVALIDATE_ALL);
-    assert!(matches!(
-        AmdViUnit::new(&model, &past, &clock, None, WIDTH),
-        Err(IommuError::Exhausted)
-    ));
-    assert_eq!(past.live(), 0);
-    for (stated, named) in [(WIDTH, WIDTH), (u64::BITS, ENTRY_ADDRESS_BITS)] {
+    for (stated, bus_limit, past) in [
+        (WIDTH, UNBOUNDED_BUS, 1 << WIDTH),
+        (ENTRY_ADDRESS_BITS, BUS, BUS),
+    ] {
+        let past = HostFrames::new(past);
+        let model = Model::new(&past, model::FEATURE_INVALIDATE_ALL);
+        assert!(matches!(
+            AmdViUnit::new(&model, &past, &clock, None, stated, bus_limit),
+            Err(IommuError::Exhausted)
+        ));
+        assert_eq!(past.live(), 0);
+    }
+    for (stated, bus_limit, named, limit) in [
+        (WIDTH, UNBOUNDED_BUS, WIDTH, 1 << WIDTH),
+        (
+            u64::BITS,
+            UNBOUNDED_BUS,
+            ENTRY_ADDRESS_BITS,
+            1 << ENTRY_ADDRESS_BITS,
+        ),
+        (u64::BITS, BUS, ENTRY_ADDRESS_BITS, BUS),
+    ] {
         let frames = HostFrames::new(0x1_0000_0000);
         let model = Model::new(&frames, model::FEATURE_INVALIDATE_ALL);
-        let unit = AmdViUnit::new(&model, &frames, &clock, None, stated).unwrap();
-        assert_eq!(unit.profile().reach.output_bits, named);
+        let unit = AmdViUnit::new(&model, &frames, &clock, None, stated, bus_limit).unwrap();
+        let reach = unit.profile().reach;
+        assert_eq!((reach.output_bits, reach.output_limit()), (named, limit));
     }
 }
 
@@ -306,7 +363,14 @@ fn a_constructor_that_fails_gives_back_what_it_took() {
         let model = Model::new(&frames, model::FEATURE_INVALIDATE_ALL);
         let clock = clock();
         assert!(matches!(
-            AmdViUnit::new(&model, &frames, &clock, None, ENTRY_ADDRESS_BITS),
+            AmdViUnit::new(
+                &model,
+                &frames,
+                &clock,
+                None,
+                ENTRY_ADDRESS_BITS,
+                UNBOUNDED_BUS
+            ),
             Err(IommuError::Exhausted)
         ));
         assert_eq!(frames.live(), 0, "a budget of {budget} frames leaked");
@@ -558,6 +622,7 @@ fn the_fault_interrupt_is_raised_through_the_unit_s_own_function() {
         &clock,
         Some((&function, 0x0000_0002)),
         ENTRY_ADDRESS_BITS,
+        UNBOUNDED_BUS,
     )
     .unwrap();
     let message = FaultRoute::Message {
@@ -584,7 +649,15 @@ fn the_fault_interrupt_is_raised_through_the_unit_s_own_function() {
         control & !regs::CONTROL_EVENT_INTERRUPT,
         "only the event interrupt is turned off"
     );
-    let orphan = AmdViUnit::new(&model, &frames, &clock, None, ENTRY_ADDRESS_BITS).unwrap();
+    let orphan = AmdViUnit::new(
+        &model,
+        &frames,
+        &clock,
+        None,
+        ENTRY_ADDRESS_BITS,
+        UNBOUNDED_BUS,
+    )
+    .unwrap();
     assert_eq!(orphan.route_faults(message), Err(IommuError::Hardware));
 }
 

@@ -21,6 +21,9 @@ tairix-abi = { path = "../abi", version = "=0.0.0" }
 # The free runs of a shared-memory region are the gaps between its held parts.
 tairix-collections = { path = "../collections", version = "=0.0.0" }
 tairix-dma-barrier = { path = "../dma-barrier", version = "=0.0.0" }
+# A virtio-MMIO slot is found, and its registers placed, by its device-tree
+# node: the one rule its bus driver and the kernel's slot probes share.
+tairix-fdt = { path = "../fdt", version = "=0.0.0" }
 
 [features]
 # The in-process MockHost / MockTransport doubles, for the tests of the crates
@@ -31,6 +34,8 @@ mock = []
 [dev-dependencies]
 # Its own integration tests drive the doubles too.
 tairix-virtio = { path = ".", features = ["mock"] }
+# The slot rule's tests build their trees with the reader's own writer.
+tairix-fdt = { path = "../fdt", version = "=0.0.0", features = ["writer"] }
 # The fuzz harness draws its inputs through the shared seed/budget
 # seam (`tairix_fuzzseed`): one place picks the per-run seed, logs it at
 # the start of the test, and bounds the smoke/soak loop. Test scaffolding only;

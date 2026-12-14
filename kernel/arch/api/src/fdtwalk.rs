@@ -33,7 +33,12 @@
 //! `#iommu-cells` is a translation unit, and a master's `iommus` names the
 //! streams it masters DMA through, which also makes it a DMA master carrying
 //! its bus's windows. A master whose translation the tree cannot describe is
-//! given no DMA authority at all, never an untranslated one.
+//! given no DMA authority at all, never an untranslated one. A unit itself is
+//! granted only memory its bus passes its physical addresses to unchanged
+//! ([`physical_master_window`]).
+//!
+//! A bus without `dma-ranges` passes addresses through, as one with an empty
+//! property does ([`tairix_fdt::dma_reach`]).
 //!
 //! Only nodes a consumer may use are walked ([`Fdt::operational_nodes`]): a
 //! disabled, reserved or failed node, and everything below it, is spliced out
@@ -53,8 +58,9 @@ use tairix_abi::{
 };
 use tairix_fdt::iommu::{iommu_cells, stream_id};
 use tairix_fdt::{
-    bus_level, dma_reach, name_stem, phandle_args, phandle_ref, read_cells, reg_entry_count,
-    translated_reg, BusLevel, Fdt, Node, OperationalNodes, Property, MAX_WALK_DEPTH,
+    bus_level, dma_reach, name_stem, phandle_args, phandle_ref, placed_nodes, read_cells,
+    reg_entry_count, translated_reg, BusLevel, DmaReach, DmaWindow, Fdt, Node, PlacedNodes,
+    Property, MAX_WALK_DEPTH,
 };
 
 use crate::platform::{DiscoveryError, HwNodeSink, PlatformDiscovery};
@@ -238,32 +244,21 @@ impl<P: FdtPlatform> PlatformDiscovery for FdtDiscovery<'_, P> {
         }
         sink.emit(root)?;
         let mut next_id = FIRST_EMITTED_ID;
-        // The shared per-depth bus state plus this walk's own per-depth
-        // facts: the hardware-tree id of the nearest *emitted* ancestor,
-        // which is the parent a child at depth + 1 names, and the id of the
-        // node at that depth when it is an I²C controller its children link
-        // to. A tree nested beyond the tracked depth is refused as malformed
-        // rather than silently under-enumerated.
-        let mut levels = [BusLevel::DEFAULT; MAX_WALK_DEPTH];
+        // Per depth, the id of the nearest emitted ancestor, which its
+        // children name as their parent, and of the I²C controller there.
         let mut ancestors = [0u32; MAX_WALK_DEPTH];
         let mut i2c_buses = [None; MAX_WALK_DEPTH];
         // The interrupt parent the children of the node at each depth inherit.
         let mut interrupt_parents = [None; MAX_WALK_DEPTH];
         let mut stated = StatedCoherence::new();
 
-        for node in self.fdt.operational_nodes() {
+        // A tree nested beyond the tracked depth is refused as malformed
+        // rather than silently under-enumerated.
+        let mut walk = placed_nodes(&self.fdt);
+        while let Some(node) = walk.next() {
             let node = node.map_err(|_| DiscoveryError::MalformedSource)?;
-            let depth = node.depth() as usize;
-            if depth >= MAX_WALK_DEPTH {
-                return Err(DiscoveryError::MalformedSource);
-            }
-
-            // This node's own cell counts and `ranges` govern its
-            // *children*; record them whether or not the node is emitted.
-            let mut level = bus_level(&node);
+            let depth = walk.depth();
             if depth == 0 {
-                level.ranges = None;
-                levels[0] = level;
                 ancestors[0] = HW_NODE_ROOT_ID;
                 i2c_buses[0] = None;
                 interrupt_parents[0] =
@@ -285,7 +280,8 @@ impl<P: FdtPlatform> PlatformDiscovery for FdtDiscovery<'_, P> {
                 interrupt_parent,
                 coherence,
             };
-            if let Some(mut emitted) = self.build_node(&node, &levels, placed) {
+            let levels = walk.levels();
+            if let Some(mut emitted) = self.build_node(&node, levels, placed) {
                 if let Some(controller) = i2c_buses[depth - 1] {
                     push_i2c_target_link(&node, controller, &mut emitted);
                 }
@@ -293,7 +289,10 @@ impl<P: FdtPlatform> PlatformDiscovery for FdtDiscovery<'_, P> {
                     let _ = emitted
                         .push_resource(HwResource::property(HwProperty::RadioCoexistence, 1));
                 }
-                if is_i2c_controller(&node, &level) {
+                if levels
+                    .last()
+                    .is_some_and(|own| is_i2c_controller(&node, own))
+                {
                     if let Some(hz) = declared_bus_speed(&node) {
                         let _ =
                             emitted.push_resource(HwResource::property(HwProperty::BusSpeed, hz));
@@ -310,7 +309,6 @@ impl<P: FdtPlatform> PlatformDiscovery for FdtDiscovery<'_, P> {
                     .checked_add(1)
                     .ok_or(DiscoveryError::MalformedSource)?;
             }
-            levels[depth] = level;
             ancestors[depth] = ancestor;
             i2c_buses[depth] = i2c_bus;
             interrupt_parents[depth] = children_interrupt_parent(&node, interrupt_parent);
@@ -403,9 +401,9 @@ impl<P: FdtPlatform> FdtDiscovery<'_, P> {
         };
         let mut masters = translation.names_a_master();
         if class == HwDeviceClass::Iommu {
-            // A unit masters memory itself, for its tables, queues and
-            // records, which the kernel places with no regard to its bus.
-            let _ = hw.push_resource(HwResource::dma(0, 0, coherence));
+            if let Some(grant) = physical_master_window(depth, levels, coherence) {
+                let _ = hw.push_resource(grant);
+            }
         }
         if class == HwDeviceClass::Dma {
             let channels = self.platform.dma_channel_mask(node, depth, levels);
@@ -512,12 +510,39 @@ fn children_interrupt_parent(node: &Node<'_>, own: Option<u32>) -> Option<u32> {
     }
 }
 
-/// Push the windows a bus master at `depth` — a DMA controller, a unit, or a
-/// device its port knows masters DMA itself — reaches memory through, each
-/// composed through every bus between it and the root, carrying the bus
-/// address it starts at and the master's `coherence`. With nothing on the
-/// way that translates, it reaches memory untranslated: one unconstrained
-/// window. A bus that maps nothing leaves it no window.
+/// The DMA grants of a master reaching memory through `reach`, each carrying
+/// its `coherence`: one unbounded grant when nothing on the way translates or
+/// bounds an address; else the memory from zero its windows reach unchanged as
+/// one plain bound, which a device behind a translation unit can also carve
+/// under, and every other window as a translated grant carrying the bus address
+/// it starts at. A bus that maps nothing (`None`) grants nothing.
+pub fn reach_grants(
+    reach: Option<&DmaReach>,
+    coherence: DmaCoherence,
+) -> impl Iterator<Item = HwResource> + '_ {
+    let windows = reach.map(DmaReach::windows);
+    let unbounded = matches!(windows, Some(None)).then(|| HwResource::dma(0, 0, coherence));
+    let windows = windows.flatten().unwrap_or_default();
+    let run = identity_run(windows);
+    let from_zero = (run != 0).then(|| HwResource::dma(run, run, coherence));
+    let elsewhere = windows
+        .iter()
+        .filter(move |window| !(window.bus == window.cpu && window.bus < run))
+        .filter_map(move |window| {
+            let top = window.cpu.checked_add(window.size)?;
+            Some(HwResource::dma_translated(
+                top,
+                window.size,
+                window.bus,
+                coherence,
+            ))
+        });
+    unbounded.into_iter().chain(from_zero).chain(elsewhere)
+}
+
+/// Push the grants of a bus master at `depth` — a DMA controller, a master
+/// naming its units, or a device its port knows masters DMA itself — for the
+/// windows every bus between it and the root composes ([`reach_grants`]).
 pub fn push_dma_windows(
     depth: usize,
     levels: &[BusLevel<'_>],
@@ -527,30 +552,43 @@ pub fn push_dma_windows(
     if depth == 0 {
         return;
     }
-    let Some(reach) = dma_reach(levels, depth) else {
-        return;
-    };
-    match reach.windows() {
-        None => {
-            let _ = hw.push_resource(HwResource::dma(0, 0, coherence));
+    for grant in reach_grants(dma_reach(levels, depth).as_ref(), coherence) {
+        if hw.push_resource(grant).is_err() {
+            return;
         }
-        Some(windows) => {
-            for window in windows {
-                let Some(top) = window.cpu.checked_add(window.size) else {
-                    continue;
-                };
-                if hw
-                    .push_resource(HwResource::dma_translated(
-                        top,
-                        window.size,
-                        window.bus,
-                        coherence,
-                    ))
-                    .is_err()
-                {
-                    return;
-                }
-            }
+    }
+}
+
+/// The DMA grant of a master at `depth` whose addresses are physical — a
+/// translation unit's own, or a device's the MMU inside it outputs — so only
+/// memory its buses pass those addresses to unchanged is reachable: the run
+/// from zero they do, or no bound where no bus translates.
+/// A grant bounds addresses only from above, so memory reached only through
+/// a window elsewhere, like a bus rebasing them, grants nothing.
+#[must_use]
+pub fn physical_master_window(
+    depth: usize,
+    levels: &[BusLevel<'_>],
+    coherence: DmaCoherence,
+) -> Option<HwResource> {
+    reach_grants(dma_reach(levels, depth).as_ref(), coherence)
+        .find(|grant| !grant.is_translated_dma_window())
+}
+
+/// The end of the memory from address zero that `windows` reach unchanged,
+/// however they overlap or abut.
+fn identity_run(windows: &[DmaWindow]) -> u64 {
+    let mut top = 0u64;
+    loop {
+        let further = windows
+            .iter()
+            .filter(|window| window.bus == window.cpu && window.bus <= top)
+            .filter_map(|window| window.bus.checked_add(window.size))
+            .filter(|&end| end > top)
+            .max();
+        match further {
+            Some(end) => top = end,
+            None => return top,
         }
     }
 }
@@ -1210,7 +1248,7 @@ fn remembered<T: Copy>(mut resolve: impl FnMut(u32) -> Option<T>) -> impl FnMut(
 #[must_use]
 pub fn emitted<'a>(fdt: &Fdt<'a>) -> Emitted<'a> {
     Emitted {
-        nodes: fdt.operational_nodes(),
+        nodes: placed_nodes(fdt),
         next_id: Some(FIRST_EMITTED_ID),
         stated: StatedCoherence::new(),
     }
@@ -1220,9 +1258,17 @@ pub fn emitted<'a>(fdt: &Fdt<'a>) -> Emitted<'a> {
 /// where the walk would refuse the tree.
 #[derive(Clone)]
 pub struct Emitted<'a> {
-    nodes: OperationalNodes<'a>,
+    nodes: PlacedNodes<'a>,
     next_id: Option<u32>,
     stated: StatedCoherence,
+}
+
+impl<'a> Emitted<'a> {
+    /// Where the node last yielded sits: the buses above it.
+    #[must_use]
+    pub fn placed(&self) -> &PlacedNodes<'a> {
+        &self.nodes
+    }
 }
 
 impl<'a> Iterator for Emitted<'a> {
@@ -1235,11 +1281,7 @@ impl<'a> Iterator for Emitted<'a> {
                 self.next_id = None;
                 return None;
             };
-            let depth = node.depth() as usize;
-            if depth >= MAX_WALK_DEPTH {
-                self.next_id = None;
-                return None;
-            }
+            let depth = self.nodes.depth();
             let coherence = self.stated.reach(&node, depth);
             if depth > 0 && is_emitted(&node) {
                 self.next_id = id.checked_add(1);
@@ -1716,7 +1758,7 @@ mod tests {
         HW_NODE_MAX_RESOURCES,
     };
     use tairix_fdt::write::FdtWriter;
-    use tairix_fdt::{BusLevel, Fdt, Node};
+    use tairix_fdt::{BusLevel, DmaReach, DmaWindow, Fdt, Node};
 
     /// The phandle every fixture gives its root interrupt controller.
     const ROOT_INTC: u32 = 1;
@@ -3489,6 +3531,142 @@ mod tests {
     }
 
     #[test]
+    fn a_pass_after_the_walk_reads_where_each_node_reaches_memory() {
+        let mut b = FdtWriter::new();
+        b.begin_node("");
+        b.prop_u32("#address-cells", 1);
+        b.prop_u32("#size-cells", 1);
+        b.begin_node("bounding");
+        b.prop_str("compatible", "simple-bus");
+        b.prop_u32("#address-cells", 1);
+        b.prop_u32("#size-cells", 1);
+        b.prop("ranges", &[]);
+        let dma_ranges: Vec<u8> = [0x8000_0000u32, 0, 0x4000_0000]
+            .iter()
+            .flat_map(|cell| cell.to_be_bytes())
+            .collect();
+        b.prop("dma-ranges", &dma_ranges);
+        b.begin_node("inside");
+        b.prop_str("compatible", "test,inside");
+        b.end_node();
+        b.end_node();
+        b.begin_node("outside");
+        b.prop_str("compatible", "test,outside");
+        b.end_node();
+        b.end_node();
+        let blob = b.build();
+        let fdt = Fdt::new(&blob).expect("valid fdt");
+        let reach_of = |wanted: &str| {
+            let mut walk = super::emitted(&fdt);
+            while let Some((_, node, _)) = walk.next() {
+                if node.name() == wanted.as_bytes() {
+                    return walk.placed().reach();
+                }
+            }
+            panic!("{wanted} is emitted");
+        };
+        assert_eq!(reach_of("outside"), Some(DmaReach::IDENTITY));
+        assert_eq!(
+            reach_of("bounding"),
+            Some(DmaReach::IDENTITY),
+            "a bus's own dma-ranges is its children's"
+        );
+        assert_eq!(
+            reach_of("inside").as_ref().and_then(DmaReach::windows),
+            Some(
+                &[DmaWindow {
+                    bus: 0x8000_0000,
+                    cpu: 0,
+                    size: 0x4000_0000,
+                }][..]
+            )
+        );
+    }
+
+    #[test]
+    fn a_reach_grants_each_window_it_can_address() {
+        let snooped = DmaCoherence::Snooped;
+        let grants = |reach: Option<&DmaReach>| -> Vec<HwResource> {
+            super::reach_grants(reach, snooped).collect()
+        };
+        assert_eq!(
+            grants(Some(&DmaReach::IDENTITY)),
+            std::vec![HwResource::dma(0, 0, snooped)]
+        );
+        assert!(
+            grants(None).is_empty(),
+            "a bus mapping nothing grants nothing"
+        );
+        let dma_ranges: Vec<u8> = [0u32, 0, 0x1000_0000, 0x1000]
+            .into_iter()
+            .chain([0x2000_0000, 0xffff_ffff, 0xffff_f000, 0x2000])
+            .flat_map(u32::to_be_bytes)
+            .collect();
+        let levels = [
+            BusLevel {
+                addr_cells: 2,
+                ..BusLevel::DEFAULT
+            },
+            BusLevel {
+                addr_cells: 1,
+                size_cells: 1,
+                ranges: Some(&[]),
+                dma_ranges: Some(&dma_ranges),
+            },
+        ];
+        let reach = tairix_fdt::dma_reach(&levels, 2).expect("a reach");
+        assert_eq!(
+            grants(Some(&reach)),
+            std::vec![HwResource::dma_translated(0x1000_1000, 0x1000, 0, snooped)],
+            "a window running past the address space is no grant"
+        );
+    }
+
+    /// The memory from zero a master's windows pass unchanged is one plain
+    /// bound, which a device behind a translation unit can carve under too;
+    /// every other window is a translated grant.
+    #[test]
+    fn a_reach_grants_the_memory_from_zero_it_passes_unchanged_as_a_plain_bound() {
+        let snooped = DmaCoherence::Snooped;
+        let dma_ranges: Vec<u8> = [
+            (0x0, 0x0, 0x4000_0000),
+            (0x1_0000_0000, 0x8000_0000, 0x1000),
+            (0x4000_0000, 0x4000_0000, 0x4000_0000),
+            (0x2_0000_0000, 0x2_0000_0000, 0x1000),
+        ]
+        .into_iter()
+        .flat_map(|(child, parent, size): (u64, u64, u64)| [child, parent, size])
+        .flat_map(u64::to_be_bytes)
+        .collect();
+        let levels = [
+            BusLevel {
+                addr_cells: 2,
+                ..BusLevel::DEFAULT
+            },
+            BusLevel {
+                addr_cells: 2,
+                size_cells: 2,
+                ranges: Some(&[]),
+                dma_ranges: Some(&dma_ranges),
+            },
+        ];
+        let reach = tairix_fdt::dma_reach(&levels, 2).expect("a reach");
+        let grants: Vec<HwResource> = super::reach_grants(Some(&reach), snooped).collect();
+        assert_eq!(
+            grants,
+            std::vec![
+                HwResource::dma(0x8000_0000, 0x8000_0000, snooped),
+                HwResource::dma_translated(0x8000_1000, 0x1000, 0x1_0000_0000, snooped),
+                HwResource::dma_translated(0x2_0000_1000, 0x1000, 0x2_0000_0000, snooped),
+            ]
+        );
+        assert_eq!(
+            super::physical_master_window(2, &levels, snooped),
+            Some(HwResource::dma(0x8000_0000, 0x8000_0000, snooped))
+        );
+    }
+
+    #[test]
     fn where_no_node_states_it_the_architecture_s_convention_holds() {
         let unsnooped = discover_on::<UnsnoopedPlatform>(&coherence_tree(&[]));
         assert_eq!(
@@ -3526,14 +3704,19 @@ mod tests {
         b.prop_u32("#dma-cells", 1);
         b.end_node();
         b.end_node();
-        b.begin_node("opaque-bus");
-        b.prop_str("compatible", "simple-bus");
-        b.prop("ranges", &[]);
-        b.begin_node("opaque-dma");
-        b.prop_str("compatible", "test,opaque-dma");
-        b.prop_u32("#dma-cells", 1);
-        b.end_node();
-        b.end_node();
+        for (bus, dma_ranges) in [("plain", None), ("ragged", Some(&[0u8, 0, 0, 1][..]))] {
+            b.begin_node(&std::format!("{bus}-bus"));
+            b.prop_str("compatible", "simple-bus");
+            b.prop("ranges", &[]);
+            if let Some(value) = dma_ranges {
+                b.prop("dma-ranges", value);
+            }
+            b.begin_node(&std::format!("{bus}-dma"));
+            b.prop_str("compatible", &std::format!("test,{bus}-dma"));
+            b.prop_u32("#dma-cells", 1);
+            b.end_node();
+            b.end_node();
+        }
         b.end_node();
         let nodes = discover(&b.build());
         let windows = |compatible: &[u8]| -> Vec<HwResource> {
@@ -3552,8 +3735,15 @@ mod tests {
             windows(b"test,identity-dma"),
             std::vec![HwResource::dma(0, 0, tairix_abi::DmaCoherence::Snooped)]
         );
-        // A bus with no `dma-ranges` maps nothing for its children.
-        assert!(windows(b"test,opaque-dma").is_empty());
+        assert_eq!(
+            windows(b"test,plain-dma"),
+            std::vec![HwResource::dma(0, 0, tairix_abi::DmaCoherence::Snooped)],
+            "a bus without dma-ranges passes addresses through"
+        );
+        assert!(
+            windows(b"test,ragged-dma").is_empty(),
+            "a bus whose dma-ranges cannot be read maps nothing"
+        );
         // No mask stated, so the duty says so.
         let duty = by_key(&nodes, b"test,top-dma")
             .resources()
@@ -3722,6 +3912,106 @@ mod tests {
             })
             .count();
         assert_eq!(smmus, 1, "the disabled unit is spliced out");
+    }
+
+    #[test]
+    fn a_unit_is_granted_only_memory_its_buses_pass_its_addresses_to_unchanged() {
+        let unit = |b: &mut FdtWriter, compatible: &str| {
+            b.begin_node("iommu");
+            b.prop_str("compatible", compatible);
+            b.prop_u32("#iommu-cells", 1);
+            b.end_node();
+        };
+        let open_bus = |b: &mut FdtWriter, name: &str, dma_ranges: Option<&[u32]>| {
+            b.begin_node(name);
+            b.prop_str("compatible", "simple-bus");
+            b.prop_u32("#address-cells", 1);
+            b.prop_u32("#size-cells", 1);
+            b.prop("ranges", &[]);
+            if let Some(value) = dma_ranges {
+                b.prop_cells("dma-ranges", value);
+            }
+        };
+        let bus = |b: &mut FdtWriter, name: &str, dma_ranges: Option<&[u32]>, compatible: &str| {
+            open_bus(b, name, dma_ranges);
+            unit(b, compatible);
+            b.end_node();
+        };
+        let bounding = [0, 0, 0x4000_0000];
+        let peripherals = [0, 0, 0x4000_0000, 0x7c00_0000, 0xfc00_0000, 0x0380_0000];
+        let mut b = FdtWriter::new();
+        b.begin_node("");
+        b.prop_u32("#address-cells", 1);
+        b.prop_u32("#size-cells", 1);
+        unit(&mut b, "test,at-the-root");
+        bus(&mut b, "identity", Some(&[]), "test,identity");
+        bus(&mut b, "undeclared", None, "test,undeclared");
+        bus(&mut b, "bounded", Some(&bounding), "test,bounded");
+        open_bus(&mut b, "outer", Some(&bounding));
+        bus(&mut b, "inner", None, "test,bounded-above");
+        b.end_node();
+        bus(
+            &mut b,
+            "rebasing",
+            Some(&[0xc000_0000, 0, 0x4000_0000]),
+            "test,rebased",
+        );
+        bus(
+            &mut b,
+            "raised",
+            Some(&[0x1000_0000, 0x1000_0000, 0x1000]),
+            "test,raised",
+        );
+        bus(
+            &mut b,
+            "split",
+            Some(&[0, 0, 0x1000, 0x2000, 0x2000, 0x1000]),
+            "test,split",
+        );
+        bus(
+            &mut b,
+            "peripherals",
+            Some(&peripherals),
+            "test,peripherals",
+        );
+        bus(
+            &mut b,
+            "abutting",
+            Some(&[0x1000, 0x1000, 0x1000, 0, 0, 0x1000]),
+            "test,abutting",
+        );
+        bus(
+            &mut b,
+            "overlapping",
+            Some(&[0, 0, 0x1000, 0, 0, 0x3000]),
+            "test,overlapping",
+        );
+        bus(&mut b, "ragged", Some(&[0, 0]), "test,ragged");
+        b.end_node();
+        let nodes = discover(&b.build());
+        let grants = |key: &[u8]| -> Vec<HwResource> {
+            let node = by_key(&nodes, key);
+            assert_eq!(node.class(), Some(HwDeviceClass::Iommu));
+            node.resources()
+                .iter()
+                .copied()
+                .filter(|r| r.kind() == Some(HwResourceKind::Dma))
+                .collect()
+        };
+        let below = |top| HwResource::dma(top, top, tairix_abi::DmaCoherence::Snooped);
+        let unbounded = below(0);
+        assert_eq!(grants(b"test,at-the-root"), std::vec![unbounded]);
+        assert_eq!(grants(b"test,identity"), std::vec![unbounded]);
+        assert_eq!(grants(b"test,undeclared"), std::vec![unbounded]);
+        assert_eq!(grants(b"test,bounded"), std::vec![below(0x4000_0000)]);
+        assert_eq!(grants(b"test,bounded-above"), std::vec![below(0x4000_0000)]);
+        assert_eq!(grants(b"test,peripherals"), std::vec![below(0x4000_0000)]);
+        assert_eq!(grants(b"test,split"), std::vec![below(0x1000)]);
+        assert_eq!(grants(b"test,abutting"), std::vec![below(0x2000)]);
+        assert_eq!(grants(b"test,overlapping"), std::vec![below(0x3000)]);
+        for refused in [&b"test,rebased"[..], b"test,raised", b"test,ragged"] {
+            assert!(grants(refused).is_empty(), "{refused:?} is granted nothing");
+        }
     }
 
     #[test]

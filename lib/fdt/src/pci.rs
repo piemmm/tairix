@@ -7,7 +7,7 @@
 //! Layouts are the IEEE 1275 PCI bus binding's and those of the Devicetree
 //! spec v0.4 §2.4.
 
-use crate::bus::{translate, translated_reg, BusLevel, MAX_WALK_DEPTH};
+use crate::bus::{dma_reach, placed_nodes, translate, translated_reg, BusLevel, DmaReach};
 use crate::idmap::IdMap;
 use crate::{bus_level, read_cells, read_int_cells, Fdt, FdtError, Node};
 
@@ -22,7 +22,7 @@ pub const MAX_PCI_WINDOWS: usize = 8;
 pub const MAX_INTERRUPT_CELLS: usize = 4;
 
 /// A PCI address's three cells.
-const PCI_ADDRESS_CELLS: u32 = 3;
+pub(crate) const PCI_ADDRESS_CELLS: u32 = 3;
 const SPACE_SHIFT: u32 = 24;
 const PREFETCHABLE: u32 = 1 << 30;
 
@@ -85,6 +85,10 @@ pub struct PciHost<'a> {
     /// Firmware set its resources out and they are to be kept: what a
     /// nonzero `/chosen/linux,pci-probe-only` says of every host.
     pub probe_only: bool,
+    /// Where its functions reach memory by DMA, its own `dma-ranges` composed
+    /// through every bus above ([`dma_reach`]); [`None`] where they map
+    /// nothing.
+    pub dma: Option<DmaReach>,
     windows: [Option<PciWindow>; MAX_PCI_WINDOWS],
     /// Where its node sits, and how deep, so its ports are found in its
     /// subtree when asked rather than held in a list of fixed length.
@@ -283,33 +287,20 @@ fn cells_of(node: &Node<'_>, name: &str) -> Option<u32> {
 /// bounds allow, is skipped: it is never half-described.
 pub fn each_pci_host<'a>(fdt: &Fdt<'a>, mut visit: impl FnMut(PciHost<'a>)) {
     let probe_only = probe_only(fdt);
-    let mut levels = [BusLevel::DEFAULT; MAX_WALK_DEPTH];
     // The depth of the host being walked, whose subtree holds no other.
     let mut inside: Option<usize> = None;
-    for node in fdt.operational_nodes() {
-        let Ok(node) = node else { break };
-        let depth = node.depth() as usize;
-        if depth >= MAX_WALK_DEPTH {
-            break;
-        }
+    let mut walk = placed_nodes(fdt);
+    while let Some(Ok(node)) = walk.next() {
+        let depth = walk.depth();
         if inside.is_some_and(|host| depth <= host) {
             inside = None;
         }
-        let level = bus_level(&node);
-        if depth == 0 {
-            levels[0] = BusLevel {
-                ranges: None,
-                ..level
-            };
-            continue;
-        }
-        if inside.is_none() && node.is_compatible(ECAM_HOST) {
+        if depth > 0 && inside.is_none() && node.is_compatible(ECAM_HOST) {
             inside = Some(depth);
-            if let Some(host) = host_of(&node, &levels, depth, probe_only) {
+            if let Some(host) = host_of(&node, walk.levels(), depth, probe_only) {
                 visit(host);
             }
         }
-        levels[depth] = level;
     }
 }
 
@@ -344,12 +335,7 @@ fn host_of<'a>(
         Some(domain) => u16::try_from(domain.read_be_u32(0).ok()?).ok()?,
         None => 0,
     };
-    let own = bus_level(node);
-    if own.addr_cells != PCI_ADDRESS_CELLS {
-        return None;
-    }
-    let parent_cells = levels.get(depth - 1)?.addr_cells;
-    let windows = windows_of(own, parent_cells, levels, depth)?;
+    let windows = bridge_windows(node, depth, levels)?;
     let interrupt_map = match (
         node.property("interrupt-map"),
         node.property("interrupt-map-mask"),
@@ -371,6 +357,7 @@ fn host_of<'a>(
         buses,
         segment,
         probe_only,
+        dma: dma_reach(levels, depth + 1),
         windows,
         node: (node.offset(), node.depth()),
         interrupt_map,
@@ -394,18 +381,27 @@ fn msi_parent_of(node: &Node<'_>) -> Result<Option<u32>, FdtError> {
         .ok_or(FdtError::BadProperty)
 }
 
-/// The windows the host's `ranges` names, each CPU address translated to
-/// the root; a configuration-space entry names none.
-fn windows_of(
-    own: BusLevel<'_>,
-    parent_cells: u32,
-    levels: &[BusLevel<'_>],
+/// The windows the PCI host bridge `node` at `depth` forwards, from its
+/// `ranges`, each CPU address translated through the buses above it; an entry
+/// for configuration space, or forwarding nothing, names none. [`None`] for a
+/// bridge that is no three-cell PCI bus, or whose `ranges` is absent, not a
+/// whole number of entries, or names more than [`MAX_PCI_WINDOWS`] windows or
+/// one its buses cannot carry whole.
+#[must_use]
+pub fn bridge_windows(
+    node: &Node<'_>,
     depth: usize,
+    levels: &[BusLevel<'_>],
 ) -> Option<[Option<PciWindow>; MAX_PCI_WINDOWS]> {
+    let own = bus_level(node);
+    if own.addr_cells != PCI_ADDRESS_CELLS {
+        return None;
+    }
+    let parent_cells = levels.get(depth.checked_sub(1)?)?.addr_cells;
     let ranges = own.ranges?;
     let child_cells = PCI_ADDRESS_CELLS as usize;
     let entry = 4 * (child_cells + parent_cells as usize + own.size_cells as usize);
-    if entry == 0 || ranges.len() % entry != 0 {
+    if !ranges.len().is_multiple_of(entry) {
         return None;
     }
     let mut windows = [None; MAX_PCI_WINDOWS];
@@ -425,7 +421,10 @@ fn windows_of(
             off + 4 * (child_cells + parent_cells as usize),
             own.size_cells,
         )?;
-        let cpu = translate(levels, depth, parent)?;
+        if size == 0 {
+            continue;
+        }
+        let cpu = translate(levels, depth, parent, size)?;
         *slots.next()? = Some(PciWindow {
             space,
             prefetchable: high & PREFETCHABLE != 0,

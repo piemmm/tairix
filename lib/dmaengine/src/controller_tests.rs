@@ -875,9 +875,11 @@ fn the_window_covering_the_registers_reaches_peripherals_and_another_memory() {
 
 /// Beside a peripheral aperture, a bus may map all memory one to one, a window
 /// that spans the registers too: the aperture, the narrower, is how the
-/// engines reach a FIFO, and the wide window still reaches memory. The shape
-/// is a firmware tree's on-chip bus whose wide-address engines name
-/// peripherals at `0x4_7c000000`.
+/// engines reach a FIFO, and the wide window still reaches memory, whether it
+/// is granted as the plain bound discovery makes of memory from zero, with a
+/// cap on each carve, or unbounded, or as a translated window. The shape is a
+/// firmware tree's on-chip bus whose wide-address engines name peripherals at
+/// `0x4_7c000000`.
 #[test]
 fn a_memory_window_spanning_the_registers_beside_an_aperture_still_reaches_memory() {
     let aperture = HwResource::dma_translated(
@@ -886,24 +888,34 @@ fn a_memory_window_spanning_the_registers_beside_an_aperture_still_reaches_memor
         0x4_7C00_0000,
         DmaCoherence::Snooped,
     );
-    let one_to_one =
-        HwResource::dma_translated(0x4_0000_0000, 0x4_0000_0000, 0, DmaCoherence::Snooped);
     let registers = PERIPHERALS + 0x7B00;
-    for order in [[aperture, one_to_one], [one_to_one, aperture]] {
+    let register_window = HwResource::mmio(registers, 0x400);
+    for one_to_one in [
+        HwResource::dma(0x4_0000_0000, 0x4_0000_0000, DmaCoherence::Snooped),
+        HwResource::dma(0x4_0000_0000, 0x1000, DmaCoherence::Snooped),
+        HwResource::dma(0, 0, DmaCoherence::Snooped),
+        HwResource::dma_translated(0x4_0000_0000, 0x4_0000_0000, 0, DmaCoherence::Snooped),
+    ] {
+        for order in [
+            [register_window, aperture, one_to_one],
+            [one_to_one, register_window, aperture],
+        ] {
+            assert_eq!(
+                split_windows(|| order.iter(), registers, 0x400),
+                (Some(aperture), Some(one_to_one)),
+                "{one_to_one:?}"
+            );
+        }
+        let alone = [register_window, one_to_one];
         assert_eq!(
-            split_windows(|| order.iter(), registers, 0x400),
-            (Some(aperture), Some(one_to_one))
+            split_windows(|| alone.iter(), registers, 0x400),
+            (Some(one_to_one), None),
+            "a window alone names no separate way to memory, so the engines are refused"
         );
     }
     assert_eq!(
         aperture.dma_bus_address(FIFO, 4),
         Some(0x4_7C00_0000 + (FIFO - (PERIPHERALS - 0x0200_0000))),
         "a FIFO is reached through the aperture"
-    );
-    let alone = [one_to_one];
-    assert_eq!(
-        split_windows(|| alone.iter(), registers, 0x400),
-        (Some(one_to_one), None),
-        "a window alone names no separate way to memory, so the engines are refused"
     );
 }

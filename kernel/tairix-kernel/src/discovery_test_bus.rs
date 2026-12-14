@@ -10,7 +10,9 @@
 
 use tairix_abi::driver::bus::{Bus, BusDevice};
 use tairix_abi::driver::virtio_mmio::VirtioMmioBus;
-use tairix_abi::DriverError;
+use tairix_abi::{DmaCoherence, DriverError, HwResource};
+
+use crate::iommu_fdt::SlotDma;
 
 /// Window extent the fake reports for every populated slot — the `virt`
 /// board's per-slot virtio-MMIO register-block size, matching the live
@@ -41,6 +43,18 @@ impl FakeBus {
             })
             .collect();
         Self { slots }
+    }
+
+    /// What a tree holding this bus's slots, none naming a unit, gives each
+    /// slot's device: one untranslated grant, meeting the caches as
+    /// `coherence` says.
+    pub(crate) fn untranslated_dma(&self, coherence: DmaCoherence) -> SlotDma {
+        SlotDma::granting(
+            self.slots
+                .iter()
+                .map(|slot| (slot.address, HwResource::dma(0, 0, coherence)))
+                .collect(),
+        )
     }
 }
 

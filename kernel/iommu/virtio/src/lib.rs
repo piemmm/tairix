@@ -310,7 +310,8 @@ impl<'f, T: Transport + Send> VirtioIommuUnit<'f, T> {
     /// with every endpoint blocked, its event queue's interrupt quiet until
     /// [`IommuUnit::route_faults`]. `function` is the unit's own PCI
     /// function, by node address, where it is one; `signalling` says how it
-    /// raises its interrupt, which the transport was built for.
+    /// raises its interrupt, which the transport was built for; `bus_limit`
+    /// is its [`Reach::bus_limit`].
     ///
     /// # Errors
     ///
@@ -326,8 +327,9 @@ impl<'f, T: Transport + Send> VirtioIommuUnit<'f, T> {
         clock: &'f dyn Clock,
         function: Option<(&'f dyn UnitFunction, u32)>,
         signalling: Signalling,
+        bus_limit: u64,
     ) -> Result<Self, IommuError> {
-        Self::bring_up(transport, frames, clock, function, signalling).map_err(
+        Self::bring_up(transport, frames, clock, function, signalling, bus_limit).map_err(
             |(err, transport)| {
                 fail(transport);
                 err
@@ -341,6 +343,7 @@ impl<'f, T: Transport + Send> VirtioIommuUnit<'f, T> {
         clock: &'f dyn Clock,
         function: Option<(&'f dyn UnitFunction, u32)>,
         signalling: Signalling,
+        bus_limit: u64,
     ) -> Result<Self, (IommuError, T)> {
         let negotiated = match negotiate(&mut transport) {
             Ok(negotiated) => negotiated,
@@ -354,6 +357,7 @@ impl<'f, T: Transport + Send> VirtioIommuUnit<'f, T> {
         let reach = Reach {
             input_bits,
             output_bits: u64::BITS,
+            bus_limit,
         };
         let outside = outside_of(first, last, input_bits);
         let memory = TableMemory::new(frames, None, reach);

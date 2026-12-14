@@ -7,6 +7,7 @@ use tairix_kernel_iommu_api::conformance::{self, Fixture, TranslationProbe};
 use tairix_kernel_iommu_api::hostmem::HostFrames;
 use tairix_kernel_iommu_api::{
     Clock, Direction, Domain, Fault, FaultReason, FaultRoute, IommuError, IommuUnit, IO_PAGE_SIZE,
+    UNBOUNDED_BUS,
 };
 
 use super::*;
@@ -53,10 +54,29 @@ fn a_stage_2_unit_confirming_by_consumption_passes_the_conformance_suite() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = Model::new(&frames, QEMU);
     let clock = clock();
-    let unit = Smmuv3Unit::new(&model, &frames, &clock).unwrap();
+    let unit = Smmuv3Unit::new(&model, &frames, &clock, UNBOUNDED_BUS).unwrap();
     unit.enable().unwrap();
     conformance::run_all(&unit, &model, &fixture());
     assert!(model.processed(op::TLBI_S12_VMALL) > 0);
+}
+
+/// A bus carrying less than the unit's output bounds what it names: none of
+/// its tables lies past the bus, however much memory there is free.
+#[test]
+fn nothing_the_unit_names_lies_past_what_its_bus_carries() {
+    const BUS: u64 = 1 << 36;
+    let clock = clock();
+    let past = HostFrames::new(BUS);
+    let model = Model::new(&past, QEMU);
+    assert_eq!(
+        Smmuv3Unit::new(&model, &past, &clock, BUS).err(),
+        Some(IommuError::Exhausted)
+    );
+    assert_eq!(past.live(), 0);
+    let frames = HostFrames::new(0x1_0000_0000);
+    let model = Model::new(&frames, QEMU);
+    let unit = Smmuv3Unit::new(&model, &frames, &clock, BUS).unwrap();
+    assert_eq!(unit.profile().reach.output_limit(), BUS);
 }
 
 /// A short range is forgotten a page at a time at either stage, so what the
@@ -74,7 +94,7 @@ fn a_range_sync_keeps_the_domain_s_other_translations_at_either_stage() {
                 ..QEMU
             },
         );
-        let unit = Smmuv3Unit::new(&model, &frames, &clock).unwrap();
+        let unit = Smmuv3Unit::new(&model, &frames, &clock, UNBOUNDED_BUS).unwrap();
         unit.enable().unwrap();
         let domain = unit.create_domain(u64::MAX).unwrap();
         unit.attach(STREAMS[0], domain).unwrap();
@@ -180,7 +200,7 @@ fn a_stage_1_unit_with_a_linear_table_and_stored_syncs_passes_the_conformance_su
         },
     );
     let clock = clock();
-    let unit = Smmuv3Unit::new(&model, &frames, &clock).unwrap();
+    let unit = Smmuv3Unit::new(&model, &frames, &clock, UNBOUNDED_BUS).unwrap();
     unit.enable().unwrap();
     conformance::run_all(&unit, &model, &fixture());
     assert!(model.processed(op::TLBI_NH_ASID) > 0);
@@ -196,7 +216,7 @@ fn bring_up_aborts_everything_until_translation_is_ours_and_then_blocks_every_st
     let model = Model::new(&frames, QEMU);
     model.firmware_left_running();
     let clock = clock();
-    let unit = Smmuv3Unit::new(&model, &frames, &clock).unwrap();
+    let unit = Smmuv3Unit::new(&model, &frames, &clock, UNBOUNDED_BUS).unwrap();
     assert!(!model.translating());
     assert!(model.aborting());
     assert_eq!(model.interrupts(), 0);
@@ -238,7 +258,7 @@ fn a_translating_entry_s_words_are_confirmed_before_word_0_makes_them_live() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = Model::new(&frames, QEMU);
     let clock = clock();
-    let unit = Smmuv3Unit::new(&model, &frames, &clock).unwrap();
+    let unit = Smmuv3Unit::new(&model, &frames, &clock, UNBOUNDED_BUS).unwrap();
     unit.enable().unwrap();
     let domain = unit.create_domain(u64::MAX).unwrap();
     let before = model.processed(op::CFGI_STE);
@@ -264,7 +284,7 @@ fn a_silenced_stream_is_quiet_and_one_past_the_table_is_refused() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = Model::new(&frames, QEMU);
     let clock = clock();
-    let unit = Smmuv3Unit::new(&model, &frames, &clock).unwrap();
+    let unit = Smmuv3Unit::new(&model, &frames, &clock, UNBOUNDED_BUS).unwrap();
     unit.enable().unwrap();
     unit.silence(STREAMS[0]).unwrap();
     assert_eq!(model.access(STREAMS[0], 0x1000, true), None);
@@ -288,7 +308,7 @@ fn streams_far_apart_each_link_their_own_second_level_table() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = Model::new(&frames, QEMU);
     let clock = clock();
-    let unit = Smmuv3Unit::new(&model, &frames, &clock).unwrap();
+    let unit = Smmuv3Unit::new(&model, &frames, &clock, UNBOUNDED_BUS).unwrap();
     unit.enable().unwrap();
     let mut domain = Domain::new(&unit, &[], &[], u64::MAX).unwrap();
     for stream in [0x0001, 0x0002, 0xFF40] {
@@ -318,7 +338,7 @@ fn a_rejected_command_is_reported_and_the_queue_runs_on() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = Model::new(&frames, QEMU);
     let clock = clock();
-    let unit = Smmuv3Unit::new(&model, &frames, &clock).unwrap();
+    let unit = Smmuv3Unit::new(&model, &frames, &clock, UNBOUNDED_BUS).unwrap();
     unit.enable().unwrap();
     let domain = unit.create_domain(u64::MAX).unwrap();
     model.quirk(Quirks {
@@ -339,7 +359,7 @@ fn a_unit_that_never_completes_a_sync_confirms_nothing() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = Model::new(&frames, QEMU);
     let clock = clock();
-    let unit = Smmuv3Unit::new(&model, &frames, &clock).unwrap();
+    let unit = Smmuv3Unit::new(&model, &frames, &clock, UNBOUNDED_BUS).unwrap();
     unit.enable().unwrap();
     let domain = unit.create_domain(u64::MAX).unwrap();
     model.quirk(Quirks {
@@ -419,7 +439,7 @@ fn a_unit_this_family_cannot_drive_is_refused() {
             window,
         };
         assert_eq!(
-            Smmuv3Unit::new(altered, &frames, &clock).err(),
+            Smmuv3Unit::new(altered, &frames, &clock, UNBOUNDED_BUS).err(),
             Some(IommuError::OutOfRange),
             "{offset:#x} = {value:#x}, window {window:#x}"
         );
@@ -431,7 +451,7 @@ fn a_wired_route_raises_the_interrupts_and_a_message_needs_a_unit_that_sends_one
     let frames = HostFrames::new(0x1_0000_0000);
     let model = Model::new(&frames, QEMU);
     let clock = clock();
-    let unit = Smmuv3Unit::new(&model, &frames, &clock).unwrap();
+    let unit = Smmuv3Unit::new(&model, &frames, &clock, UNBOUNDED_BUS).unwrap();
     let message = FaultRoute::Message {
         address: 0x0802_0040,
         data: 0x41,
@@ -444,7 +464,7 @@ fn a_wired_route_raises_the_interrupts_and_a_message_needs_a_unit_that_sends_one
 
     let frames = HostFrames::new(0x1_0000_0000);
     let sending = Model::new(&frames, Features { msi: true, ..QEMU });
-    let unit = Smmuv3Unit::new(&sending, &frames, &clock).unwrap();
+    let unit = Smmuv3Unit::new(&sending, &frames, &clock, UNBOUNDED_BUS).unwrap();
     unit.route_faults(message).unwrap();
     assert_eq!(sending.word(regs::EVENTQ_IRQ_CFG0), 0x0802_0040);
     assert_eq!(sending.word(regs::EVENTQ_IRQ_CFG1), 0x41);
@@ -480,7 +500,7 @@ fn an_unsupported_transaction_is_recorded_against_its_address() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = Model::new(&frames, QEMU);
     let clock = clock();
-    let unit = Smmuv3Unit::new(&model, &frames, &clock).unwrap();
+    let unit = Smmuv3Unit::new(&model, &frames, &clock, UNBOUNDED_BUS).unwrap();
     model.raise(1, event::UNSUPPORTED, 5, 0x7000_0042);
     let mut faults = Vec::new();
     unit.drain_faults(&mut |fault| faults.push(fault));
@@ -501,7 +521,7 @@ fn blocking_a_silenced_stream_keeps_it_silent() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = Model::new(&frames, QEMU);
     let clock = clock();
-    let unit = Smmuv3Unit::new(&model, &frames, &clock).unwrap();
+    let unit = Smmuv3Unit::new(&model, &frames, &clock, UNBOUNDED_BUS).unwrap();
     unit.enable().unwrap();
     unit.silence(STREAMS[0]).unwrap();
     unit.block(STREAMS[0]).unwrap();
@@ -518,7 +538,7 @@ fn a_record_landing_as_the_drain_hands_slots_back_is_drained_too() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = Model::new(&frames, QEMU);
     let clock = clock();
-    let unit = Smmuv3Unit::new(&model, &frames, &clock).unwrap();
+    let unit = Smmuv3Unit::new(&model, &frames, &clock, UNBOUNDED_BUS).unwrap();
     model.raise(1, event::TRANSLATION, 7, 0x1000);
     model.raise_when_consumed(event::TRANSLATION, 8, 0x2000);
     let mut streams = Vec::new();
@@ -533,7 +553,7 @@ fn events_drain_as_faults_in_batches_and_an_overflow_is_acknowledged() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = Model::new(&frames, QEMU);
     let clock = clock();
-    let unit = Smmuv3Unit::new(&model, &frames, &clock).unwrap();
+    let unit = Smmuv3Unit::new(&model, &frames, &clock, UNBOUNDED_BUS).unwrap();
     model.raise(1, event::TRANSLATION, 7, 0x4000_1234);
     model.raise(1, event::PERMISSION, 8, 0x4000_5678);
     model.raise(1, event::TRANSL_FORBIDDEN, 9, 0x9000);
@@ -593,7 +613,7 @@ fn a_stage_1_unit_refuses_a_mapping_a_device_could_write_but_not_read() {
         },
     );
     let clock = clock();
-    let unit = Smmuv3Unit::new(&model, &frames, &clock).unwrap();
+    let unit = Smmuv3Unit::new(&model, &frames, &clock, UNBOUNDED_BUS).unwrap();
     let domain = unit.create_domain(u64::MAX).unwrap();
     assert_eq!(
         unit.map(domain, 0x1000, PAGES[0], 0x1000, Access::WRITE),
@@ -667,7 +687,7 @@ fn a_narrow_output_s_domains_start_at_level_1_over_concatenated_tables() {
         let frames = HostFrames::new(0x1_0000_0000);
         let model = Model::new(&frames, Features { output, ..QEMU });
         let clock = clock();
-        let unit = Smmuv3Unit::new(&model, &frames, &clock).unwrap();
+        let unit = Smmuv3Unit::new(&model, &frames, &clock, UNBOUNDED_BUS).unwrap();
         assert_eq!(
             unit.profile().reach.input_bits,
             bits,
@@ -704,7 +724,7 @@ fn the_hand_off_waits_out_an_update_firmware_left_under_way() {
     let model = Model::new(&frames, QEMU);
     model.firmware_left_running();
     let clock = clock();
-    let _unit = Smmuv3Unit::new(&model, &frames, &clock).unwrap();
+    let _unit = Smmuv3Unit::new(&model, &frames, &clock, UNBOUNDED_BUS).unwrap();
     assert!(model.aborting());
 }
 
@@ -717,7 +737,7 @@ fn a_unit_in_service_failure_mode_is_refused() {
     model.fail_service();
     let clock = clock();
     assert_eq!(
-        Smmuv3Unit::new(&model, &frames, &clock).err(),
+        Smmuv3Unit::new(&model, &frames, &clock, UNBOUNDED_BUS).err(),
         Some(IommuError::Hardware)
     );
 }
@@ -748,7 +768,7 @@ fn a_stream_silenced_unconfirmed_is_translated_again_when_attached_back() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = Model::new(&frames, QEMU);
     let clock = clock();
-    let unit = Smmuv3Unit::new(&model, &frames, &clock).unwrap();
+    let unit = Smmuv3Unit::new(&model, &frames, &clock, UNBOUNDED_BUS).unwrap();
     unit.enable().unwrap();
     let domain = unit.create_domain(u64::MAX).unwrap();
     unit.map(domain, 0x1000, PAGES[0], 0x1000, Access::READ_WRITE)
@@ -771,7 +791,7 @@ fn an_attach_the_unit_cannot_confirm_is_taken_back() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = Model::new(&frames, QEMU);
     let clock = clock();
-    let unit = Smmuv3Unit::new(&model, &frames, &clock).unwrap();
+    let unit = Smmuv3Unit::new(&model, &frames, &clock, UNBOUNDED_BUS).unwrap();
     unit.enable().unwrap();
     let domain = unit.create_domain(u64::MAX).unwrap();
     unit.map(domain, 0x1000, PAGES[0], 0x1000, Access::READ_WRITE)
@@ -798,7 +818,7 @@ fn an_aborted_completion_message_fails_its_sync_at_once() {
     let frames = HostFrames::new(0x1_0000_0000);
     let model = Model::new(&frames, Features { msi: true, ..QEMU });
     let clock = clock();
-    let unit = Smmuv3Unit::new(&model, &frames, &clock).unwrap();
+    let unit = Smmuv3Unit::new(&model, &frames, &clock, UNBOUNDED_BUS).unwrap();
     unit.enable().unwrap();
     let domain = unit.create_domain(u64::MAX).unwrap();
     model.quirk(Quirks {

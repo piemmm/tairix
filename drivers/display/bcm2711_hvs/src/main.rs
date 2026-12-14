@@ -20,7 +20,7 @@ mod program {
     use tairix_abi::driver::{named_register_window, DeviceWake, DmaReach};
     use tairix_abi::hwlink::{LinkRequest, LinkRole};
     use tairix_abi::hwtree::HwResource;
-    use tairix_abi::hwtree::HwResourceKind;
+    use tairix_abi::hwtree::{dma_carve_window, HwResourceKind};
     use tairix_abi::MmioMapper;
     use tairix_abi::{DriverError, Errno, HwProperty, HW_NODE_MAX_RESOURCES};
     use tairix_display::service::serve;
@@ -277,17 +277,13 @@ mod program {
         host: &RtDriverHost<RtGrantSyscalls>,
         granted: &[HwResource],
     ) -> Option<(RtDeviceMemory, usize)> {
-        granted
-            .iter()
-            .filter(|resource| resource.kind() == Some(HwResourceKind::Dma))
-            .find_map(|window| {
-                host.grant_handle(window).map(|handle| {
-                    (
-                        RtDeviceMemory::new(handle, DmaReach::of::<32>()),
-                        usize::try_from(window.length() / BUDGET_SHARE).unwrap_or(usize::MAX),
-                    )
-                })
-            })
+        let window = dma_carve_window(granted)?;
+        host.grant_handle(window).map(|handle| {
+            (
+                RtDeviceMemory::new(handle, DmaReach::of::<32>()),
+                usize::try_from(window.length() / BUDGET_SHARE).unwrap_or(usize::MAX),
+            )
+        })
     }
 
     /// The HVS's interrupt, bound to wake the engine at a frame's end; `None`,

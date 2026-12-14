@@ -148,7 +148,7 @@ impl<'f, R: Registers> VtdUnit<'f, R> {
     /// `coherence` writes tables back for a unit whose walker does not
     /// snoop. `address_bits` is the platform's DMA width: an entry's or
     /// register's bits past it are reserved, so the unit names no frame past
-    /// it, nor past what an entry holds.
+    /// it, nor past what an entry holds. `bus_limit` is its [`Reach::bus_limit`].
     ///
     /// # Errors
     ///
@@ -163,6 +163,7 @@ impl<'f, R: Registers> VtdUnit<'f, R> {
         coherence: Option<&'f dyn TableCoherence>,
         clock: &'f dyn Clock,
         address_bits: u32,
+        bus_limit: u64,
     ) -> Result<Self, IommuError> {
         let cap = Cap(regs.read64(regs::CAP)?);
         let ecap = Ecap(regs.read64(regs::ECAP)?);
@@ -186,6 +187,7 @@ impl<'f, R: Registers> VtdUnit<'f, R> {
             reach: Reach {
                 input_bits: reach_bits(levels).min(cap.mgaw()),
                 output_bits: ENTRY_ADDRESS_BITS.min(address_bits),
+                bus_limit,
             },
             reserved: &RESERVED,
             write_only: true,

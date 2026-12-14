@@ -160,12 +160,12 @@ pub use fs::{
     READDIR_BATCH_MAX, ROOT_VIEW, STORAGE_CATALOG,
 };
 pub use hwtree::{
-    snapshot_nodes, DmaCoherence, HwDeviceClass, HwMatchKey, HwMatchKind, HwNode, HwProperty,
-    HwRemoveFlags, HwResource, HwResourceKind, HwSelfNode, HwTreeHeader, HwTreeNodes, IommuGroup,
-    IommuReservedWindow, IommuStreams, MsiAllocation, ReservedAccess, HWTREE_VERSION_V1,
-    HW_COMPATIBLE_MAX, HW_NODE_HEADER_LEN, HW_NODE_MAX_MATCH_KEYS, HW_NODE_MAX_RESOURCES,
-    HW_NODE_ROOT, HW_NODE_ROOT_ID, HW_VIRTUAL_BUS_COMPATIBLE, SIMPLE_FRAMEBUFFER_COMPATIBLE,
-    WINDOW_NAME_MAX,
+    dma_carve_window, snapshot_nodes, DmaCoherence, HwDeviceClass, HwMatchKey, HwMatchKind, HwNode,
+    HwProperty, HwRemoveFlags, HwResource, HwResourceKind, HwSelfNode, HwTreeHeader, HwTreeNodes,
+    IommuGroup, IommuReservedWindow, IommuStreams, MsiAllocation, ReservedAccess,
+    HWTREE_VERSION_V1, HW_COMPATIBLE_MAX, HW_NODE_HEADER_LEN, HW_NODE_MAX_MATCH_KEYS,
+    HW_NODE_MAX_RESOURCES, HW_NODE_ROOT, HW_NODE_ROOT_ID, HW_VIRTUAL_BUS_COMPATIBLE,
+    SIMPLE_FRAMEBUFFER_COMPATIBLE, WINDOW_NAME_MAX,
 };
 pub use input::{
     KeyEdge, KeyInput, KeyValue, Modifiers, NamedKeyCode, PhysicalKey, PointerButtonCode,

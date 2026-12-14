@@ -34,7 +34,7 @@
 use core::ptr;
 use core::sync::atomic::{compiler_fence, Ordering};
 
-use tairix_fdt::Fdt;
+use tairix_fdt::{placed_nodes, Fdt};
 
 /// `FW_CFG_SIGNATURE` selector key; reading four bytes yields `QEMU`.
 pub const KEY_SIGNATURE: u16 = 0x0000;
@@ -391,26 +391,22 @@ pub enum MmioDmaError {
 }
 
 impl MmioDma {
-    /// The CPU-physical base of the `fw_cfg` register block `dtb` names.
+    /// The CPU-physical base of the `fw_cfg` register block `dtb` names: the
+    /// first `reg` window, translated through the buses above it, of the
+    /// first operational compatible node whose window holds the block
+    /// ([`MMIO_REGISTERS_LEN`]).
     ///
     /// # Errors
     ///
-    /// [`MmioDmaError::NotFound`] if no compatible node is present.
+    /// [`MmioDmaError::NotFound`] if no such node is present.
     pub fn find(dtb: &Fdt<'_>) -> Result<u64, MmioDmaError> {
-        for node in dtb.nodes() {
-            let Ok(node) = node else {
-                continue;
-            };
-            if !node.is_compatible(FW_CFG_MMIO_COMPATIBLE) {
-                continue;
+        let mut walk = placed_nodes(dtb);
+        while let Some(Ok(node)) = walk.next() {
+            if node.is_compatible(FW_CFG_MMIO_COMPATIBLE) {
+                if let Some((base, _)) = walk.reg(0).filter(|&(_, len)| len >= MMIO_REGISTERS_LEN) {
+                    return Ok(base);
+                }
             }
-            let Some(reg) = node.property("reg") else {
-                continue;
-            };
-            let Ok(base) = reg.read_be_u64(0) else {
-                continue;
-            };
-            return Ok(base);
         }
         Err(MmioDmaError::NotFound)
     }
@@ -509,6 +505,67 @@ mod tests {
         let bytes = name.as_bytes();
         e[DIR_NAME_OFFSET..DIR_NAME_OFFSET + bytes.len()].copy_from_slice(bytes);
         e
+    }
+
+    /// The register block is found where the CPU reaches it through the
+    /// buses above it, on the first operational node whose window holds it.
+    #[test]
+    fn the_register_block_is_where_the_cpu_reaches_it() {
+        let mut b = tairix_fdt::write::FdtWriter::new();
+        b.begin_node("");
+        b.prop_u32("#address-cells", 2);
+        b.prop_u32("#size-cells", 2);
+        b.begin_node("fw-cfg@9020000");
+        b.prop_str("compatible", FW_CFG_MMIO_COMPATIBLE);
+        b.prop_str("status", "disabled");
+        b.prop_cells("reg", &[0, 0x0902_0000, 0, 0x18]);
+        b.end_node();
+        b.begin_node("soc");
+        b.prop_u32("#address-cells", 1);
+        b.prop_u32("#size-cells", 1);
+        b.prop_cells("ranges", &[0, 0, 0x1000_0000, 0x10_0000]);
+        b.begin_node("fw-cfg@100");
+        b.prop_str("compatible", FW_CFG_MMIO_COMPATIBLE);
+        b.prop_cells("reg", &[0x100]);
+        b.end_node();
+        b.begin_node("fw-cfg@1000");
+        b.prop_str("compatible", FW_CFG_MMIO_COMPATIBLE);
+        b.prop_cells("reg", &[0x1000, 0x10]);
+        b.end_node();
+        b.begin_node("fw-cfg@2000");
+        b.prop_str("compatible", FW_CFG_MMIO_COMPATIBLE);
+        b.prop_cells("reg", &[0x2000, 0x18]);
+        b.end_node();
+        b.end_node();
+        b.end_node();
+        let blob = b.build();
+        let tree = Fdt::new(&blob).expect("a tree");
+        assert_eq!(MmioDma::find(&tree), Ok(0x1000_2000));
+
+        let mut b = tairix_fdt::write::FdtWriter::new();
+        b.begin_node("");
+        b.end_node();
+        let blob = b.build();
+        let tree = Fdt::new(&blob).expect("a tree");
+        assert_eq!(MmioDma::find(&tree), Err(MmioDmaError::NotFound));
+    }
+
+    /// A block running past the end of the address space is no block: its
+    /// registers' addresses would wrap.
+    #[test]
+    fn a_register_block_running_past_the_address_space_is_not_found() {
+        let mut b = tairix_fdt::write::FdtWriter::new();
+        b.begin_node("");
+        b.prop_u32("#address-cells", 2);
+        b.prop_u32("#size-cells", 2);
+        b.begin_node("fw-cfg@fffffffffffffff0");
+        b.prop_str("compatible", FW_CFG_MMIO_COMPATIBLE);
+        b.prop_cells("reg", &[0xffff_ffff, 0xffff_fff0, 0, 0x18]);
+        b.end_node();
+        b.end_node();
+        let blob = b.build();
+        let tree = Fdt::new(&blob).expect("a tree");
+        assert_eq!(MmioDma::find(&tree), Err(MmioDmaError::NotFound));
     }
 
     #[test]

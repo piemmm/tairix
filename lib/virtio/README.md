@@ -12,6 +12,9 @@ carries its own queue code.
   run against, shared with the host playing it through `into_shared`. The
   mocks are built only with the `mock` feature, which consumers enable in
   `[dev-dependencies]` alone, so no production build carries them.
+  `transport_mmio::slot_window` places a virtio-MMIO slot from its
+  device-tree node, the one rule the MMIO bus driver and the kernel's slot
+  probes share.
 - `SplitQueue` — the split virtqueue. Its free list and chain links live in
   driver memory, and a completion is accepted only for the head of a chain the
   device holds, so a device writing over the descriptor table or naming a

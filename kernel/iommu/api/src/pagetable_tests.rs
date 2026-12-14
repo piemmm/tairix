@@ -5,7 +5,7 @@ use std::vec::Vec;
 
 use super::*;
 use crate::hostmem::HostFrames;
-use crate::{Reach, TableCoherence};
+use crate::{Reach, TableCoherence, UNBOUNDED_BUS};
 
 const PAGE: u64 = IO_PAGE_SIZE;
 
@@ -15,6 +15,7 @@ const fn reach(levels: u32, order: u32) -> Reach {
     Reach {
         input_bits: reach_bits(levels) + order,
         output_bits: 52,
+        bus_limit: UNBOUNDED_BUS,
     }
 }
 const MIB2: u64 = 2 << 20;
@@ -360,6 +361,7 @@ fn a_tree_reaching_the_top_of_the_address_space_maps_its_last_pages() {
             Reach {
                 input_bits: 64,
                 output_bits: 52,
+                bus_limit: UNBOUNDED_BUS,
             },
         ),
     )
@@ -575,21 +577,20 @@ fn a_bad_range_is_refused_before_anything_changes() {
 
 /// The unit's reach bounds the tree at both ends: an IOVA the tree could
 /// resolve but the unit does not translate is refused, and so is a frame its
-/// entries cannot name rather than mapped as whatever the format's mask leaves.
+/// entries cannot name, or its bus does not carry, rather than mapped as
+/// whatever the format's mask or the bus leaves.
 #[test]
 fn nothing_past_the_unit_s_reach_is_mapped_at_either_end() {
     let frames = HostFrames::new(0x1000_0000);
+    let named = Reach {
+        input_bits: 38,
+        output_bits: 40,
+        bus_limit: UNBOUNDED_BUS,
+    };
     let mut table = IoPageTable::new(
         TestFormat { large_leaves: true },
         3,
-        TableMemory::new(
-            &frames,
-            None,
-            Reach {
-                input_bits: 38,
-                output_bits: 40,
-            },
-        ),
+        TableMemory::new(&frames, None, named),
     )
     .unwrap();
     assert_eq!(table.input_bits(), 38);
@@ -602,6 +603,28 @@ fn nothing_past_the_unit_s_reach_is_mapped_at_either_end() {
     }
     table
         .map((1 << 38) - PAGE, (1 << 40) - PAGE, PAGE, Access::READ)
+        .unwrap();
+    let carried = 0x1_8000_0000;
+    let mut bused = IoPageTable::new(
+        TestFormat { large_leaves: true },
+        3,
+        TableMemory::new(
+            &frames,
+            None,
+            Reach {
+                bus_limit: carried,
+                ..named
+            },
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        bused.map(0x1000, carried, PAGE, Access::READ),
+        Err(IommuError::OutOfRange),
+        "a frame its bus does not carry"
+    );
+    bused
+        .map(0x1000, carried - PAGE, PAGE, Access::READ)
         .unwrap();
     assert_eq!(
         IoPageTable::new(

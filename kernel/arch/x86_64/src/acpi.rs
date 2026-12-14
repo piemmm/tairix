@@ -60,12 +60,6 @@ pub struct UnitNodes {
     pub untrusted: usize,
 }
 
-/// The DMA a translation unit's node states: its tables, queues and records,
-/// placed with no regard to its bus.
-pub(crate) fn unit_dma() -> tairix_abi::HwResource {
-    tairix_abi::HwResource::dma(0, 0, crate::DMA_COHERENCE)
-}
-
 /// The hardware-tree id of the unit at `index` among a table's units, ids
 /// numbered from `first_id`.
 pub(crate) fn unit_node_id(first_id: u32, index: usize) -> Option<u32> {

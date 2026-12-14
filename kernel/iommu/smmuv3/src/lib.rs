@@ -244,7 +244,7 @@ impl<'f, R: Registers> Smmuv3Unit<'f, R> {
     /// Take over the unit behind `regs`, leaving it disabled and aborting
     /// every transaction, its stream table of invalid entries installed and
     /// its queues running, its interrupts masked. [`IommuUnit::enable`]
-    /// starts translating.
+    /// starts translating. `bus_limit` is its [`Reach::bus_limit`].
     ///
     /// # Errors
     ///
@@ -261,6 +261,7 @@ impl<'f, R: Registers> Smmuv3Unit<'f, R> {
         regs: R,
         frames: &'f dyn PageTableFrames,
         clock: &'f dyn Clock,
+        bus_limit: u64,
     ) -> Result<Self, IommuError> {
         if regs.window_len() < regs::WINDOW {
             return Err(IommuError::OutOfRange);
@@ -302,6 +303,7 @@ impl<'f, R: Registers> Smmuv3Unit<'f, R> {
         let reach = Reach {
             input_bits,
             output_bits,
+            bus_limit,
         };
         let memory = TableMemory::new(frames, None, reach);
         let ids = Ids::new(FIRST_DOMAIN, 1 << id_bits);

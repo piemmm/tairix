@@ -10,7 +10,7 @@ use tairix_abi::driver::net::MAC_ADDRESS_LEN;
 use tairix_abi::driver::virtio::VirtioHost;
 use tairix_abi::driver::CompletionSignal;
 use tairix_abi::driver::{named_register_window, MemoryMapper, MemoryWindow, RegionCaching};
-use tairix_abi::hwtree::{HwProperty, HwResource, HwResourceKind};
+use tairix_abi::hwtree::{dma_carve_window, HwProperty, HwResource, HwResourceKind};
 use tairix_abi::mailbox_ipc;
 use tairix_abi::{
     CapabilityId, DriverError, DriverHost, DriverKind, Errno, MmioMapError, MmioMapper,
@@ -178,7 +178,7 @@ impl<S: GrantSyscalls> RtDriverHost<S> {
     /// driver's start-up reads them without a second `resource_grants`
     /// syscall. The grants are exactly the resources the
     /// matched node requested — no more.
-    pub fn resources(&self) -> impl Iterator<Item = &HwResource> {
+    pub fn resources(&self) -> impl Iterator<Item = &HwResource> + Clone {
         self.grants.iter().flatten().map(|slot| &slot.resource)
     }
 
@@ -200,10 +200,10 @@ impl<S: GrantSyscalls> RtDriverHost<S> {
         }
     }
 
-    /// Carve every DMA buffer under `window` rather than the node's first
-    /// `Dma` grant: a node reaching memory and peripherals through separate
-    /// translated windows carries several, and only the device knows which
-    /// one reaches memory.
+    /// Carve every DMA buffer under `window` rather than the one
+    /// [`dma_carve_window`] picks: a node reaching memory and peripherals
+    /// through separate windows carries several, and only the device knows
+    /// which one reaches memory.
     ///
     /// # Errors
     ///
@@ -290,17 +290,17 @@ impl<S: GrantSyscalls> RtDriverHost<S> {
         Ok(release)
     }
 
-    /// The DMA-constraint grant carves go under: the selected window, else the
-    /// first the driver was granted.
+    /// The DMA-constraint grant carves go under: the selected window, else
+    /// [`dma_carve_window`]'s.
     fn dma_grant(&self) -> Option<&GrantedResource> {
-        match self.dma_window {
-            Some(index) => self.grants.get(index)?.as_ref(),
-            None => self
-                .grants
-                .iter()
-                .flatten()
-                .find(|slot| slot.resource.kind() == Some(HwResourceKind::Dma)),
+        if let Some(index) = self.dma_window {
+            return self.grants.get(index)?.as_ref();
         }
+        let window = dma_carve_window(self.resources())?;
+        self.grants
+            .iter()
+            .flatten()
+            .find(|slot| slot.resource == *window)
     }
 
     /// The interrupt line of the driver's [`HwResourceKind::Irq`] grant, if it

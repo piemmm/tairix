@@ -457,7 +457,7 @@ fn without_a_hierarchy_every_unit_comes_up_keeping_no_window() {
             node.resources(),
             [
                 registers,
-                crate::acpi::unit_dma(),
+                crate::dma_grant(),
                 HwResource::property(HwProperty::PhysicalAddressBits, 46),
             ],
             "its registers, its own DMA and its platform's width alone"

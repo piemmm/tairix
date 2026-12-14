@@ -324,3 +324,76 @@ fn messages_from_behind_a_bridge_to_conventional_pci_carry_its_secondary_bus() {
         "not walked"
     );
 }
+
+/// A tree holding one ECAM host, its `dma-ranges` `dma` where given, and the
+/// empty property `coherence` names where given.
+fn host_reaching(dma: Option<&[u32]>, coherence: Option<&str>) -> std::vec::Vec<u8> {
+    let mut b = tairix_fdt::write::FdtWriter::new();
+    b.begin_node("");
+    b.prop_u32("#address-cells", 2);
+    b.prop_u32("#size-cells", 2);
+    b.begin_node("pcie@10000000");
+    b.prop_str("compatible", "pci-host-ecam-generic");
+    b.prop_str("device_type", "pci");
+    b.prop_u32("#address-cells", 3);
+    b.prop_u32("#size-cells", 2);
+    b.prop_cells("reg", &[0x40, 0x1000_0000, 0, 0x1000_0000]);
+    b.prop_cells(
+        "ranges",
+        &[0x0200_0000, 0, 0x1000_0000, 0, 0x1000_0000, 0, 0x2EFF_0000],
+    );
+    if let Some(dma) = dma {
+        b.prop_cells("dma-ranges", dma);
+    }
+    if let Some(coherence) = coherence {
+        b.prop(coherence, &[]);
+    }
+    b.end_node();
+    b.end_node();
+    b.build()
+}
+
+/// A host's functions are granted DMA where its buses reach memory, as
+/// coherent as its node states, else as the port's convention says.
+#[test]
+fn a_host_s_functions_are_granted_where_its_buses_reach_memory() {
+    let grants = |blob: &[u8]| {
+        let fdt = Fdt::new(blob).unwrap();
+        function_grants(&fdt, &host(blob), &Gic, &crate::test_support::NullSink)
+    };
+    let (snooped, unsnooped) = (DmaCoherence::Snooped, DmaCoherence::Unsnooped);
+    assert_eq!(
+        grants(&host_reaching(None, None)),
+        Some(std::vec![HwResource::dma(0, 0, snooped)])
+    );
+    assert_eq!(
+        grants(&host_reaching(None, Some("dma-noncoherent"))),
+        Some(std::vec![HwResource::dma(0, 0, unsnooped)])
+    );
+    // PCI 0 is CPU 0x8000_0000, for 1 GiB.
+    let mapped = [0x0200_0000, 0, 0, 0, 0x8000_0000, 0, 0x4000_0000];
+    assert_eq!(
+        grants(&host_reaching(Some(&mapped), None)),
+        Some(std::vec![HwResource::dma_translated(
+            0xC000_0000,
+            0x4000_0000,
+            0,
+            snooped
+        )])
+    );
+    assert_eq!(
+        grants(&host_reaching(Some(&[0, 0]), None)),
+        None,
+        "a map that cannot be read publishes no function"
+    );
+    // PCI 0 is CPU 0, for 1 GiB: memory from zero is a plain bound.
+    let identity = [0x0200_0000, 0, 0, 0, 0, 0, 0x4000_0000];
+    assert_eq!(
+        grants(&host_reaching(Some(&identity), None)),
+        Some(std::vec![HwResource::dma(
+            0x4000_0000,
+            0x4000_0000,
+            snooped
+        )])
+    );
+}

@@ -58,11 +58,15 @@ const INPUT_BITS: u32 = 32;
 /// its GPU is clocked, after domains may have been mapped, so the unit
 /// promises this and checks the width at each release.
 const OUTPUT_BITS: u32 = 32;
-/// The reach the unit promises, which its tables are placed within.
-const REACH: Reach = Reach {
-    input_bits: INPUT_BITS,
-    output_bits: OUTPUT_BITS,
-};
+/// The reach the unit promises over a bus carrying it up to `bus_limit`,
+/// which its tables are placed within.
+const fn reach(bus_limit: u64) -> Reach {
+    Reach {
+        input_bits: INPUT_BITS,
+        output_bits: OUTPUT_BITS,
+        bus_limit,
+    }
+}
 /// The cap's field: no domain reaches past 4095 MiB, so the space's last MiB
 /// is no domain's.
 const MAX_CAP_MIB: u32 = 4095;
@@ -204,6 +208,7 @@ impl<'f, R: Registers> V3dUnit<'f, R> {
     /// Take the unit over behind `regs`, the MMU's page, holding its GPU in
     /// reset through `reset`'s `line`. Its tables come from `frames`, written
     /// back through `coherence`, since the MMU's walks do not snoop.
+    /// `bus_limit` is its [`Reach::bus_limit`].
     ///
     /// # Errors
     ///
@@ -217,9 +222,10 @@ impl<'f, R: Registers> V3dUnit<'f, R> {
         clock: &'f dyn Clock,
         reset: &'f dyn DeviceReset,
         line: ResetLine,
+        bus_limit: u64,
     ) -> Result<Self, IommuError> {
         reset.hold(line);
-        let memory = TableMemory::new(frames, Some(coherence), REACH);
+        let memory = TableMemory::new(frames, Some(coherence), reach(bus_limit));
         let (order, cap_mib) = shape(2 * IO_PAGE_SIZE)?;
         let blocked = Self::context(&memory, order, cap_mib)?;
         Ok(Self {
@@ -481,7 +487,7 @@ impl<'f, R: Registers> V3dUnit<'f, R> {
         let mut len: u64 = 0;
         for (phys, bytes) in runs.clone() {
             match phys.checked_add(bytes) {
-                Some(end) if end <= REACH.output_limit() => {}
+                Some(end) if end <= self.memory.reach().output_limit() => {}
                 _ => return Err(IommuError::OutOfRange),
             }
             len = len.checked_add(bytes).ok_or(IommuError::OutOfRange)?;
@@ -543,7 +549,7 @@ impl<R: Registers> IommuUnit for V3dUnit<'_, R> {
     fn profile(&self) -> UnitProfile {
         UnitProfile {
             tables: Tables::Walked(Stage::First),
-            reach: REACH,
+            reach: self.memory.reach(),
             reserved: &TOP_MIB,
             write_only: false,
         }

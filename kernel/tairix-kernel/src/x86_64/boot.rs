@@ -1180,13 +1180,14 @@ unsafe fn seed_pci(
              functions: &[tairix_abi::driver::bus::BusDevice],
              dma: crate::hwdiscovery::DmaIdentity<'_>,
              sink: &mut crate::boot_hwtree::CollectingHwNodeSink| {
+                let grants = [tairix_arch_x86_64::dma_grant()];
                 let walk = crate::hwdiscovery::PciWalk {
                     segment,
                     functions,
                     bus,
                     registers: &crate::x86_64::registers::KernelRegisters,
                     dma,
-                    coherence: tairix_arch_x86_64::DMA_COHERENCE,
+                    grants: &grants,
                 };
                 // The virtio-blk node is match-key-only: the in-kernel floor
                 // bring-up re-resolves its transport from configuration space and

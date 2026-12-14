@@ -5,7 +5,7 @@ use std::vec::Vec;
 
 use tairix_kernel_iommu_api::conformance::{self, Fixture, TranslationProbe};
 use tairix_kernel_iommu_api::hostmem::HostFrames;
-use tairix_kernel_iommu_api::{Direction, FAULT_BATCH, IO_PAGE_SIZE};
+use tairix_kernel_iommu_api::{Direction, FAULT_BATCH, IO_PAGE_SIZE, UNBOUNDED_BUS};
 
 use super::*;
 use crate::model::{Behaviour, Device, ModelTransport, Reserved};
@@ -36,7 +36,15 @@ fn unit<'d, 'f>(
     frames: &'f HostFrames,
     clock: &'f Ticking,
 ) -> Unit<'d, 'f> {
-    VirtioIommuUnit::new(device.transport(), frames, clock, None, Signalling::Wired).unwrap()
+    VirtioIommuUnit::new(
+        device.transport(),
+        frames,
+        clock,
+        None,
+        Signalling::Wired,
+        UNBOUNDED_BUS,
+    )
+    .unwrap()
 }
 
 fn fixture() -> Fixture {
@@ -51,6 +59,39 @@ fn drained(unit: &dyn IommuUnit) -> Vec<Fault> {
     let mut faults = Vec::new();
     while unit.drain_faults(&mut |fault| faults.push(fault)) {}
     faults
+}
+
+/// A bus carrying less than the device's addresses bounds what the unit
+/// hands it: no ring or buffer lies past the bus, however much memory there
+/// is free.
+#[test]
+fn nothing_the_unit_hands_the_device_lies_past_what_its_bus_carries() {
+    const BUS: u64 = 1 << 36;
+    let clock = clock();
+    let past = HostFrames::new(BUS);
+    let device = Device::new(&past, &ENDPOINTS, INPUT, Behaviour::Correct);
+    let refused = VirtioIommuUnit::new(
+        device.transport(),
+        &past,
+        &clock,
+        None,
+        Signalling::Wired,
+        BUS,
+    );
+    assert!(matches!(refused, Err(IommuError::Exhausted)));
+    assert_eq!(past.live(), 0);
+    let frames = HostFrames::new(0x1_0000_0000);
+    let device = Device::new(&frames, &ENDPOINTS, INPUT, Behaviour::Correct);
+    let unit = VirtioIommuUnit::new(
+        device.transport(),
+        &frames,
+        &clock,
+        None,
+        Signalling::Wired,
+        BUS,
+    )
+    .unwrap();
+    assert_eq!(unit.profile().reach.output_limit(), BUS);
 }
 
 #[test]
@@ -205,8 +246,14 @@ fn a_device_that_keeps_bypassing_is_refused() {
     let frames = HostFrames::new(0x1_0000_0000);
     let clock = clock();
     let device = Device::new(&frames, &ENDPOINTS, INPUT, Behaviour::BypassStuck);
-    let refused =
-        VirtioIommuUnit::new(device.transport(), &frames, &clock, None, Signalling::Wired);
+    let refused = VirtioIommuUnit::new(
+        device.transport(),
+        &frames,
+        &clock,
+        None,
+        Signalling::Wired,
+        UNBOUNDED_BUS,
+    );
     assert_eq!(refused.err(), Some(IommuError::Hardware));
     assert_ne!(
         device.status() & DeviceStatus::FAILED,
@@ -223,8 +270,14 @@ fn a_device_whose_configuration_window_is_short_is_refused() {
     let clock = clock();
     let device = Device::new(&frames, &ENDPOINTS, INPUT, Behaviour::Correct);
     device.expose_config(config::BYPASS);
-    let refused =
-        VirtioIommuUnit::new(device.transport(), &frames, &clock, None, Signalling::Wired);
+    let refused = VirtioIommuUnit::new(
+        device.transport(),
+        &frames,
+        &clock,
+        None,
+        Signalling::Wired,
+        UNBOUNDED_BUS,
+    );
     assert_eq!(refused.err(), Some(IommuError::OutOfRange));
 }
 
@@ -255,7 +308,15 @@ fn an_input_range_holding_no_whole_page_is_refused() {
     let clock = clock();
     let attempt = |input: (u64, u64)| {
         let device = Device::new(&frames, &ENDPOINTS, input, Behaviour::Correct);
-        VirtioIommuUnit::new(device.transport(), &frames, &clock, None, Signalling::Wired).err()
+        VirtioIommuUnit::new(
+            device.transport(),
+            &frames,
+            &clock,
+            None,
+            Signalling::Wired,
+            UNBOUNDED_BUS,
+        )
+        .err()
     };
     assert_eq!(attempt((0x1800, 0x27FF)), Some(IommuError::OutOfRange));
     assert_eq!(
@@ -281,7 +342,15 @@ fn a_device_this_family_cannot_drive_is_refused() {
     let frames = HostFrames::new(0x1_0000_0000);
     let clock = clock();
     let attempt = |device: &Device<'_>| {
-        VirtioIommuUnit::new(device.transport(), &frames, &clock, None, Signalling::Wired).err()
+        VirtioIommuUnit::new(
+            device.transport(),
+            &frames,
+            &clock,
+            None,
+            Signalling::Wired,
+            UNBOUNDED_BUS,
+        )
+        .err()
     };
     let without = |features: u64| {
         let device = Device::new(&frames, &ENDPOINTS, INPUT, Behaviour::Correct);
@@ -665,6 +734,7 @@ fn faults_are_routed_as_the_unit_was_taken_over_to_raise_them() {
             &clock,
             Some((&function, 0x0001_0010)),
             signalling,
+            UNBOUNDED_BUS,
         )
         .unwrap();
         assert_eq!(unit.route_faults(refused), Err(IommuError::OutOfRange));

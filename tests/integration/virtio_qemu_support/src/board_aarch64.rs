@@ -10,6 +10,9 @@ use tairix_kernel_mem::PhysMap;
 
 use crate::scenario::park;
 
+/// The board's device-tree platform.
+pub(crate) type Platform = tairix_arch_aarch64::platform::Aarch64Fdt;
+
 /// The map the kernel reaches device registers through: the direct map's
 /// register gigabytes.
 pub(crate) fn registers() -> &'static dyn PhysMap {

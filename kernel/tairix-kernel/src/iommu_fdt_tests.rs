@@ -652,10 +652,145 @@ fn unrecorded_slots_describe_no_device() {
     let dma = SlotDma {
         streams: Vec::new(),
         undescribed: None,
-        coherence: SlotCoherence::Listed(Vec::new()),
+        grants: Vec::new(),
     };
     assert_eq!(dma.streams(0x0A00_0400).err(), Some(Undescribed));
-    assert_eq!(dma.coherence(0x0A00_0400), None, "nor states its coherence");
+    assert_eq!(dma.grants(0x0A00_0400).count(), 0, "nor granted any DMA");
+}
+
+/// A slot's device is granted DMA where its buses reach memory, as coherent
+/// as its slot: unbounded where they pass addresses through, a grant per
+/// window where they map them, and none where one's map cannot be read.
+#[test]
+fn a_slots_device_is_granted_dma_where_its_buses_reach_memory() {
+    let blob = tree(|b| {
+        slot(b, 0x0A00_0000, None);
+        b.begin_node("mapped@1");
+        b.prop_u32("#address-cells", 2);
+        b.prop_u32("#size-cells", 2);
+        b.prop("ranges", &[]);
+        b.prop_cells(
+            "dma-ranges",
+            &[
+                [0, 0, 0, 0x8000_0000, 0, 0x4000_0000],
+                [0, 0x4000_0000, 2, 0x4000_0000, 0, 0x4000_0000],
+            ]
+            .concat(),
+        );
+        b.prop("dma-coherent", &[]);
+        slot(b, 0x0A00_0200, None);
+        b.end_node();
+        b.begin_node("ragged@2");
+        b.prop_u32("#address-cells", 2);
+        b.prop_u32("#size-cells", 2);
+        b.prop("ranges", &[]);
+        b.prop_cells("dma-ranges", &[0, 0, 0]);
+        slot(b, 0x0A00_0400, None);
+        b.end_node();
+    });
+    let fdt = Fdt::new(&blob).unwrap();
+    let mut sink = CollectingHwNodeSink::new();
+    FdtDiscovery::<Bare>::new(Fdt::new(&blob).unwrap())
+        .discover(&mut sink)
+        .unwrap();
+    let dma = SlotDma::read(&fdt, sink.nodes(), DmaCoherence::Unsnooped);
+    let granted = |base| dma.grants(base).collect::<Vec<_>>();
+    assert_eq!(
+        granted(0x0A00_0000),
+        [HwResource::dma(0, 0, DmaCoherence::Unsnooped)]
+    );
+    assert_eq!(
+        granted(0x0A00_0200),
+        [
+            HwResource::dma_translated(0xC000_0000, 0x4000_0000, 0, DmaCoherence::Snooped),
+            HwResource::dma_translated(
+                0x2_8000_0000,
+                0x4000_0000,
+                0x4000_0000,
+                DmaCoherence::Snooped
+            ),
+        ]
+    );
+    assert_eq!(
+        granted(0x0A00_0400),
+        [],
+        "a map that cannot be read grants nothing"
+    );
+    assert_eq!(granted(0x0B00_0000), [], "no slot");
+}
+
+/// Two slots naming one register window describe no one device: the probe
+/// finds neither by that base, and the device it meets there masters no DMA.
+#[test]
+fn slots_sharing_a_register_window_describe_no_device() {
+    let blob = tree(|b| {
+        smmu(b, "smmuv3@9050000", SMMU, None);
+        slot(b, 0x0A00_0000, Some(&[SMMU, 0x20]));
+        b.begin_node("soc");
+        b.prop_u32("#address-cells", 2);
+        b.prop_u32("#size-cells", 2);
+        b.prop("ranges", &[]);
+        slot(b, 0x0A00_0000, Some(&[SMMU, 0x21]));
+        b.end_node();
+        slot(b, 0x0A00_0200, Some(&[SMMU, 0x22]));
+    });
+    let fdt = Fdt::new(&blob).unwrap();
+    let mut sink = CollectingHwNodeSink::new();
+    FdtDiscovery::<Bare>::new(Fdt::new(&blob).unwrap())
+        .discover(&mut sink)
+        .unwrap();
+    let unit = by_compatible(sink.nodes(), b"arm,smmu-v3").id();
+    let dma = SlotDma::read(&fdt, sink.nodes(), DmaCoherence::Snooped);
+    assert_eq!(dma.streams(0x0A00_0000).err(), Some(Undescribed));
+    assert_eq!(dma.grants(0x0A00_0000).count(), 0);
+    assert!(super::slot(&fdt, 0x0A00_0000, DmaCoherence::Snooped).is_none());
+
+    assert_eq!(
+        dma.streams(0x0A00_0200).unwrap().collect::<Vec<_>>(),
+        [IommuStreams::new(unit, 0x22, 1).unwrap()],
+        "a slot of its own keeps its streams"
+    );
+    assert_eq!(
+        dma.grants(0x0A00_0200).collect::<Vec<_>>(),
+        [HwResource::dma(0, 0, DmaCoherence::Snooped)]
+    );
+    assert!(super::slot(&fdt, 0x0A00_0200, DmaCoherence::Snooped).is_some());
+}
+
+/// A slot is found by its registers' base, as the CPU reaches them through
+/// the buses above it, among the operational `virtio,mmio` nodes alone.
+#[test]
+fn a_slot_is_found_by_its_base_while_it_is_operational() {
+    let blob = tree(|b| {
+        for (base, compatible, status) in [
+            (0x0A00_0000u32, "virtio,mmio", "okay"),
+            (0x0A00_0200, "virtio,mmio", "disabled"),
+            (0x0A00_0400, "arm,pl011", "okay"),
+        ] {
+            b.begin_node(&format!("dev@{base:x}"));
+            b.prop_str("compatible", compatible);
+            b.prop_str("status", status);
+            b.prop_cells("reg", &[0, base, 0, 0x200]);
+            b.end_node();
+        }
+        b.begin_node("soc");
+        b.prop_u32("#address-cells", 1);
+        b.prop_u32("#size-cells", 1);
+        b.prop_cells("ranges", &[0, 0, 0x1000_0000, 0x10_0000]);
+        b.begin_node("translated@2000");
+        b.prop_str("compatible", "virtio,mmio");
+        b.prop_cells("reg", &[0x2000, 0x200]);
+        b.end_node();
+        b.end_node();
+    });
+    let fdt = Fdt::new(&blob).unwrap();
+    let name = |base| super::slot(&fdt, base, DmaCoherence::Snooped).map(|slot| slot.node.name());
+    assert_eq!(name(0x0A00_0000), Some(&b"dev@a000000"[..]));
+    assert_eq!(name(0x1000_2000), Some(&b"translated@2000"[..]));
+    assert_eq!(name(0x0A00_0200), None, "disabled");
+    assert_eq!(name(0x0A00_0400), None, "no slot");
+    assert_eq!(name(0x2000), None, "a bus address");
+    assert_eq!(name(0x0B00_0000), None, "nothing there");
 }
 
 /// A virtio-iommu in a slot raises its faults on the slot's one line.

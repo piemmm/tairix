@@ -279,10 +279,14 @@ process can construct it without a `drivers/* → drivers/*` edge
 precedent). Unlike the four capability-selected PCI windows, a
 virtio-MMIO device exposes a **single** contiguous register block, so
 the transport owns one `RegisterWindow`. A consumer resolves the
-block's `(base, length)` from the boot device tree and maps it through
-the same `CAP_MMIO_MAP`-gated MMIO-map facility; the transport
-therefore holds **no** ambient authority and performs **no** pointer
-arithmetic (`AGENTS.md` §4).
+block's window from the boot device tree by the one rule the MMIO bus
+driver and the kernel's slot probes share (`transport_mmio::slot_window`:
+a `virtio,mmio` node's first `reg` as the CPU reaches it, a window that
+cannot be read or translated, or cannot hold the identifier registers,
+making the tree malformed) and maps it through the same
+`CAP_MMIO_MAP`-gated MMIO-map facility; the transport therefore holds
+**no** ambient authority and performs **no** pointer arithmetic
+(`AGENTS.md` §4).
 
 `MmioTransport::new` validates the `MagicValue` (`"virt"`), a modern
 `Version` of `2`, a non-zero `DeviceID`, and a window that spans the

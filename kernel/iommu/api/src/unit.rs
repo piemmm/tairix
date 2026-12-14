@@ -120,6 +120,9 @@ impl Tables {
     }
 }
 
+/// The [`Reach::bus_limit`] of a unit whose bus bounds nothing it emits.
+pub const UNBOUNDED_BUS: u64 = u64::MAX;
+
 /// What a unit's domains translate between.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct Reach {
@@ -127,16 +130,25 @@ pub struct Reach {
     pub input_bits: u32,
     /// Bits of physical address its tables can name.
     pub output_bits: u32,
+    /// The exclusive physical address the bus between it and memory carries
+    /// what it emits up to, which its platform states.
+    pub bus_limit: u64,
 }
 
 impl Reach {
-    /// The exclusive physical address its tables can name up to.
+    /// The exclusive physical address it can name and reach memory at up to:
+    /// what it walks, writes and translates to lies below it.
     #[must_use]
     pub const fn output_limit(self) -> u64 {
-        if self.output_bits >= 64 {
+        let named = if self.output_bits >= 64 {
             u64::MAX
         } else {
             1 << self.output_bits
+        };
+        if named < self.bus_limit {
+            named
+        } else {
+            self.bus_limit
         }
     }
 }
@@ -565,4 +577,30 @@ pub trait UnitFunction: Sync {
 pub trait Clock: Sync {
     /// Nanoseconds since an arbitrary fixed point.
     fn now_ns(&self) -> u64;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Reach, UNBOUNDED_BUS};
+
+    #[test]
+    fn the_output_limit_is_the_nearer_of_what_the_tables_name_and_the_bus_carries() {
+        let reach = |output_bits, bus_limit| {
+            Reach {
+                input_bits: 48,
+                output_bits,
+                bus_limit,
+            }
+            .output_limit()
+        };
+        assert_eq!(reach(40, UNBOUNDED_BUS), 1 << 40);
+        assert_eq!(reach(64, UNBOUNDED_BUS), u64::MAX);
+        assert_eq!(
+            reach(40, 0x1_8000_0000),
+            0x1_8000_0000,
+            "exact, not rounded"
+        );
+        assert_eq!(reach(32, 0x1_8000_0000), 1 << 32);
+        assert_eq!(reach(64, 0x4000_0000), 0x4000_0000);
+    }
 }

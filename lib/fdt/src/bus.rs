@@ -7,15 +7,17 @@
 //! a driver may map. Decoding it needs per-depth state the plain node
 //! iterator does not carry, which is what this module adds: [`BusLevel`]
 //! tracking, the ancestor-chain [`translate`] step, the per-entry
-//! [`translated_reg`] reader, the `dma-ranges` and PCI outbound-window
-//! decoders, and the early-returning [`scan_translated`] walk.
+//! [`translated_reg`] reader, the `dma-ranges` decoder, the [`placed_nodes`]
+//! walk over the nodes a consumer may use, and the early-returning
+//! [`scan_translated`] walk over every node.
 //!
 //! It is pure Devicetree spec v0.4 §2.3 address translation, so it lives
 //! beside the parser rather than in any one architecture port: every
 //! FDT-based port decodes `reg` the same way, and only the interrupt
 //! specifier differs.
 
-use crate::{read_cells, Fdt, Node};
+use crate::pci::PCI_ADDRESS_CELLS;
+use crate::{read_cells, Fdt, FdtError, Node, OperationalNodes};
 
 /// Deepest device-tree nesting the shared walks track per-level state
 /// for.
@@ -37,11 +39,8 @@ pub struct BusLevel<'a> {
     /// This node's raw `ranges` value, mapping its children's address
     /// space into its parent's (`None` when absent — untranslatable).
     pub ranges: Option<&'a [u8]>,
-    /// This node's raw `dma-ranges` value: the window a device *on this bus*
-    /// may reach by DMA (`None` when absent — the bus declares no reach).
-    /// Devicetree Spec v0.4 §2.3.9 puts the property on the bus, not on the
-    /// mastering device, so a node's DMA constraint is read from its parent
-    /// level rather than from itself.
+    /// This node's raw `dma-ranges` value: how its children reach memory by
+    /// DMA (`None` when absent, which [`dma_reach`] reads as the identity).
     pub dma_ranges: Option<&'a [u8]>,
 }
 
@@ -74,21 +73,19 @@ fn cells_property(node: &Node<'_>, name: &str) -> Option<u32> {
     node.property(name)?.read_be_u32(0).ok()
 }
 
-/// Translate `addr` from the address space of the node at `depth` into a
-/// CPU-physical address by applying each ancestor bus's `ranges`, child
-/// to root.
+/// Translate the window of `len` bytes at `addr` from the address space of
+/// the node at `depth` into a CPU-physical base by applying each ancestor
+/// bus's `ranges`, child to root.
 ///
 /// An ancestor with an *empty* `ranges` is an identity mapping; an
 /// ancestor with *no* `ranges` cannot translate (the devicetree spec
-/// forbids crossing it), and an address no range entry covers is
-/// likewise refused — `None`, never a guess. Nodes
-/// directly under the root need no translation.
+/// forbids crossing it). A window no one range entry holds whole is refused,
+/// as whichever entry holds its tail need not continue its head, and so is
+/// one ending past the address space on either side of a bus — `None`, never
+/// a guess. Nodes directly under the root need no translation.
 #[must_use]
-pub fn translate(levels: &[BusLevel<'_>], depth: usize, addr: u64) -> Option<u64> {
-    translate_through(levels, depth, addr)
-}
-
-fn translate_through(levels: &[BusLevel<'_>], depth: usize, addr: u64) -> Option<u64> {
+pub fn translate(levels: &[BusLevel<'_>], depth: usize, addr: u64, len: u64) -> Option<u64> {
+    addr.checked_add(len)?;
     let mut translated = addr;
     for bus in (1..depth).rev() {
         let level = levels.get(bus)?;
@@ -104,6 +101,7 @@ fn translate_through(levels: &[BusLevel<'_>], depth: usize, addr: u64) -> Option
                 child_size: level.size_cells,
             },
             translated,
+            len,
         )?;
     }
     Some(translated)
@@ -119,9 +117,11 @@ struct RangeCells {
     child_size: u32,
 }
 
-/// Map `addr` through one `ranges` value: find the `(child, parent,
-/// size)` entry containing it and rebase it into the parent space.
-fn apply_ranges(ranges: &[u8], cells: RangeCells, addr: u64) -> Option<u64> {
+/// Map the window of `len` bytes at `addr` through one `ranges` value: find
+/// the first `(child, parent, size)` entry holding its base and rebase it
+/// into the parent space, provided the window ends inside that entry, and
+/// inside the parent space, too.
+fn apply_ranges(ranges: &[u8], cells: RangeCells, addr: u64, len: u64) -> Option<u64> {
     let RangeCells {
         child_address,
         parent_address,
@@ -151,7 +151,10 @@ fn apply_ranges(ranges: &[u8], cells: RangeCells, addr: u64) -> Option<u64> {
         )?;
         if let Some(delta) = addr.checked_sub(child_base) {
             if delta < size {
-                return parent_base.checked_add(delta);
+                return (len <= size - delta)
+                    .then(|| parent_base.checked_add(delta))
+                    .flatten()
+                    .filter(|base| base.checked_add(len).is_some());
             }
         }
         off += entry;
@@ -202,7 +205,7 @@ impl Iterator for DmaRanges<'_> {
         }
         self.off += self.entry_len();
         // A three-cell child is a PCI address: its low two cells are the base.
-        let child = if child_address == 3 {
+        let child = if child_address == PCI_ADDRESS_CELLS {
             read_cells(self.value, off + 4, 2)?
         } else {
             read_cells(self.value, off, child_address)?
@@ -223,9 +226,11 @@ impl Iterator for DmaRanges<'_> {
 /// The entries of a `dma-ranges` `value`, decoded with the child bus's own
 /// `#address-cells` and `#size-cells` and its parent's `#address-cells`.
 ///
-/// Returns `None` — so every entry yielded is whole — when a cell count is
-/// outside `1..=2` (`1..=3` for the child address, the PCI triple) or the
-/// value is not a whole, non-empty number of entries.
+/// Returns `None` — so every entry yielded is whole, and no two disagree —
+/// when a cell count is outside `1..=2` (`1..=3` for the child address, the
+/// PCI triple), the value is not a whole, non-empty number of at most
+/// [`MAX_DMA_WINDOWS`] entries, or two entries send one bus address to
+/// different places, which no grant could honour.
 #[must_use]
 pub fn dma_ranges(
     value: &[u8],
@@ -234,7 +239,7 @@ pub fn dma_ranges(
     child_size: u32,
 ) -> Option<DmaRanges<'_>> {
     if child_address == 0
-        || child_address > 3
+        || child_address > PCI_ADDRESS_CELLS
         || parent_address == 0
         || parent_address > 2
         || child_size == 0
@@ -251,14 +256,33 @@ pub fn dma_ranges(
         },
         off: 0,
     };
-    if value.is_empty() || !value.len().is_multiple_of(ranges.entry_len()) {
+    let entry_len = ranges.entry_len();
+    if value.is_empty()
+        || !value.len().is_multiple_of(entry_len)
+        || value.len() / entry_len > MAX_DMA_WINDOWS
+    {
         return None;
+    }
+    let mut rest = ranges.clone();
+    while let Some(entry) = rest.next() {
+        if rest.clone().any(|other| contradicts(entry, other)) {
+            return None;
+        }
     }
     Some(ranges)
 }
 
-/// The most windows [`dma_reach`] composes. A bound on untrusted input, since
-/// each bus's entries multiply the windows of the buses below it.
+/// Whether two `dma-ranges` entries overlap on the child bus at different
+/// offsets.
+fn contradicts(a: DmaRange, b: DmaRange) -> bool {
+    let ((a_start, a_end), (b_start, b_end)) = (span(a.child, a.size), span(b.child, b.size));
+    let offset = |entry: DmaRange| i128::from(entry.parent) - i128::from(entry.child);
+    a_start < b_end && b_start < a_end && offset(a) != offset(b)
+}
+
+/// The most windows [`dma_reach`] composes, and the most entries one
+/// `dma-ranges` may list. A bound on untrusted input: each bus's entries
+/// multiply the windows of the buses below it, and are checked pairwise.
 pub const MAX_DMA_WINDOWS: usize = 16;
 
 /// One window a device reaches memory through: `size` bytes from bus address
@@ -370,7 +394,8 @@ pub struct DmaReach {
 }
 
 impl DmaReach {
-    const IDENTITY: Self = Self {
+    /// Memory reached untranslated and unbounded.
+    pub const IDENTITY: Self = Self {
         windows: DmaWindows::EMPTY,
         translated: false,
     };
@@ -384,21 +409,25 @@ impl DmaReach {
     }
 }
 
-/// Compose the `dma-ranges` of every bus between the node at `depth` and the
-/// root into the windows it reaches memory through (Devicetree Spec v0.4
-/// §2.3.9). An empty property is the identity at its bus and the buses above
-/// it still apply; an absent or malformed one anywhere on the way maps
-/// nothing, so `None`.
+/// Compose the `dma-ranges` of every bus above the node at `depth`, the root
+/// included, into the windows it reaches memory through (Devicetree Spec
+/// v0.4 §2.3.9). The root, having no parent, maps into its own address space,
+/// the CPU's. An empty or absent property is the identity at its bus and the
+/// buses above it still apply: trees leave it out on a bus that passes
+/// addresses through, though the spec reads that as mapping nothing. A
+/// malformed one anywhere on the way maps nothing, so `None`.
 #[must_use]
 pub fn dma_reach(levels: &[BusLevel<'_>], depth: usize) -> Option<DmaReach> {
     let mut reach = DmaReach::IDENTITY;
-    for bus in (1..depth).rev() {
+    for bus in (0..depth).rev() {
         let level = levels.get(bus)?;
-        let value = level.dma_ranges?;
-        if value.is_empty() {
+        let Some(value) = level.dma_ranges.filter(|value| !value.is_empty()) else {
             continue;
-        }
-        let parent = levels.get(bus - 1)?;
+        };
+        let parent = match bus.checked_sub(1) {
+            Some(above) => levels.get(above)?,
+            None => level,
+        };
         let entries = dma_ranges(value, level.addr_cells, parent.addr_cells, level.size_cells)?;
         let windows = if reach.translated {
             reach.windows.through(&entries)
@@ -413,144 +442,62 @@ pub fn dma_reach(levels: &[BusLevel<'_>], depth: usize) -> Option<DmaReach> {
     Some(reach)
 }
 
-/// Decode a PCI host bridge's `dma-ranges` into the inbound DMA aperture
-/// it grants devices behind it (Devicetree Spec v0.4 §2.3.9): the
-/// CPU-physical window `[base, base + len)` a device on the bus may DMA
-/// through, returned as `(top, len)` where `top = base + len` is the
-/// *exclusive* upper bound — the same form a hardware-tree walk hands
-/// `HwResource::dma` for a firmware mailbox carve, so a consumer
-/// reads `top` as "every DMA address must lie below this".
-///
-/// `child_address` is the bridge's own `#address-cells` — `3` for a PCI
-/// bus, the `phys.hi`/`phys.mid`/`phys.lo` triple. Only its *width* is
-/// used to step over the child PCI address; that address is not part of
-/// the CPU-physical aperture and is never read into a `u64` (so the
-/// 3-cell width [`read_cells`] would reject is fine here). `parent_address`
-/// is the parent bus's `#address-cells` and `child_size` the bridge's own
-/// `#size-cells`; both must decode to a `u64` (`1..=2`).
-///
-/// Returns `(top, len, bus_base)` — never an invented aperture — where `top` is the *exclusive* upper bound of the
-/// CPU-physical window a device behind the bridge may reach, `len` its
-/// extent, and `bus_base` the bus-space address the lowest entry's viewport
-/// starts at (the inbound translation, the counterpart of
-/// [`outbound_mmio_window`]'s `pcie_base`; a [`DmaRange::child`]). Returns
-/// [`None`] when the node carries no `dma-ranges`, a cell count is out of
-/// range, the value is not a whole number of entries, or a `base + len`
-/// overflows. With multiple entries the aperture spans the lowest base to the
-/// highest top; [`dma_ranges`] yields the entries themselves.
-#[must_use]
-pub fn dma_ranges_aperture(
-    node: &Node<'_>,
-    child_address: u32,
-    parent_address: u32,
-    child_size: u32,
-) -> Option<(u64, u64, u64)> {
-    dma_ranges_aperture_of(
-        node.property("dma-ranges")?.value(),
-        child_address,
-        parent_address,
-        child_size,
-    )
+/// A node's raw `reg`, read with its parent bus's cell counts.
+struct Reg<'a> {
+    value: &'a [u8],
+    address_cells: u32,
+    size_cells: u32,
 }
 
-/// [`dma_ranges_aperture`] over an already-read `dma-ranges` `value`, so a
-/// node's own property and an ancestor [`BusLevel`]'s share one decode.
-#[must_use]
-pub fn dma_ranges_aperture_of(
-    value: &[u8],
-    child_address: u32,
-    parent_address: u32,
-    child_size: u32,
-) -> Option<(u64, u64, u64)> {
-    let mut lowest: Option<DmaRange> = None;
-    let mut max_top: u64 = 0;
-    for range in dma_ranges(value, child_address, parent_address, child_size)? {
-        max_top = max_top.max(range.parent.checked_add(range.size)?);
-        if lowest.is_none_or(|l| range.parent < l.parent) {
-            lowest = Some(range);
-        }
+impl<'a> Reg<'a> {
+    /// The `reg` of the node at `depth`, or `None` when it carries none, the
+    /// parent's cell counts are outside `1..=2`, or the value is not a whole,
+    /// non-empty number of entries.
+    fn of(node: &Node<'a>, depth: usize, levels: &[BusLevel<'_>]) -> Option<Self> {
+        let parent = levels.get(depth.checked_sub(1)?)?;
+        let reg = Self {
+            value: node.property("reg")?.value(),
+            address_cells: parent.addr_cells,
+            size_cells: parent.size_cells,
+        };
+        let decodable = (1..=2).contains(&reg.address_cells) && (1..=2).contains(&reg.size_cells);
+        (decodable && !reg.value.is_empty() && reg.value.len().is_multiple_of(reg.entry_len()))
+            .then_some(reg)
     }
-    let lowest = lowest?;
-    Some((max_top, max_top.checked_sub(lowest.parent)?, lowest.child))
-}
 
-/// Decode a PCI host bridge's outbound `ranges` memory window
-/// (Devicetree Spec v0.4 §2.3.8): the CPU-physical aperture the bridge
-/// forwards to PCIe memory space, returned as
-/// `(cpu_base, pcie_base, size)` — the three values a root-complex driver's
-/// `PcieWindows` outbound fields need, and the
-/// `(base, len, translated_base)` an `HwResource::bus_window` carries.
-///
-/// A PCI `ranges` entry is `<child-PCI-address> <parent-address> <size>`.
-/// The child address is the 3-cell PCI triple `phys.hi`/`phys.mid`/
-/// `phys.lo`: `phys.hi` bit 24..=25 is the space code (`0b10` = 32-bit
-/// memory, `0b11` = 64-bit memory), and `phys.mid`/`phys.lo` are the
-/// 64-bit PCIe-space base. The parent address is the CPU-physical base
-/// (`parent_address` cells) and `size` the window length (`child_size`
-/// cells). The first memory-space entry is returned; an I/O-space entry
-/// (space code `0b01`) is skipped.
-///
-/// `child_address` must be `3` (a PCI bus); `parent_address` and
-/// `child_size` must each decode to a `u64` (`1..=2`). Returns `None` —
-/// never an invented window — when the node carries no
-/// `ranges`, a cell count is out of range, the value is not a whole
-/// number of entries, or no entry describes a memory window.
-#[must_use]
-pub fn outbound_mmio_window(
-    node: &Node<'_>,
-    child_address: u32,
-    parent_address: u32,
-    child_size: u32,
-) -> Option<(u64, u64, u64)> {
-    if child_address != 3
-        || parent_address == 0
-        || parent_address > 2
-        || child_size == 0
-        || child_size > 2
-    {
-        return None;
+    fn entry_len(&self) -> usize {
+        ((self.address_cells + self.size_cells) * 4) as usize
     }
-    let value = node.property("ranges")?.value();
-    let entry = ((child_address + parent_address + child_size) * 4) as usize;
-    if value.is_empty() || value.len() % entry != 0 {
-        return None;
+
+    fn count(&self) -> usize {
+        self.value.len() / self.entry_len()
     }
-    let mut off = 0;
-    while off + entry <= value.len() {
-        // `phys.hi` is the first cell; its bits 24..=25 are the space
-        // code. Only memory-space windows (`0b10`/`0b11`) are outbound
-        // MMIO apertures; an I/O-space window is not what the xHCI BAR
-        // lives in, so it is skipped rather than mis-mapped.
-        let phys_hi = read_cells(value, off, 1)?;
-        let space = (phys_hi >> 24) & 0b11;
-        if space == 0b10 || space == 0b11 {
-            // PCIe-space base is the low 64 bits of the PCI triple
-            // (`phys.mid`/`phys.lo`), the two cells after `phys.hi`.
-            let pcie_base = read_cells(value, off + 4, 2)?;
-            let cpu_base = read_cells(value, off + (child_address as usize) * 4, parent_address)?;
-            let size = read_cells(
-                value,
-                off + ((child_address + parent_address) as usize) * 4,
-                child_size,
-            )?;
-            if size == 0 {
-                return None;
-            }
-            return Some((cpu_base, pcie_base, size));
+
+    /// Entry `index` as its raw `(address, size)`.
+    fn entry(&self, index: usize) -> Option<(u64, u64)> {
+        if index >= self.count() {
+            return None;
         }
-        off += entry;
+        let off = index * self.entry_len();
+        let address = read_cells(self.value, off, self.address_cells)?;
+        let size = read_cells(
+            self.value,
+            off + (self.address_cells as usize) * 4,
+            self.size_cells,
+        )?;
+        Some((address, size))
     }
-    None
 }
 
 /// Decode `reg` entry `index` of the node at `depth` with its parent
-/// bus's cell counts and translate the base through the ancestor buses'
-/// `ranges`, yielding the CPU-physical `(base, length)` window.
+/// bus's cell counts and translate it through the ancestor buses'
+/// `ranges` ([`translate`]), yielding the CPU-physical `(base, length)`
+/// window, which ends inside the address space.
 ///
-/// Returns `None` — never an invented or untranslated window — when the node carries no `reg`, the parent's
-/// cell counts are outside the decodable `1..=2` range, the value is not
-/// a whole number of entries, `index` is past the last entry, or an
-/// ancestor bus cannot translate the base.
+/// Returns `None` when the node carries no `reg`, the parent's cell counts
+/// are outside the decodable `1..=2` range, the value is not a whole number
+/// of entries, `index` is past the last entry, or the window cannot be
+/// translated.
 #[must_use]
 pub fn translated_reg(
     node: &Node<'_>,
@@ -558,56 +505,28 @@ pub fn translated_reg(
     levels: &[BusLevel<'_>],
     index: usize,
 ) -> Option<(u64, u64)> {
-    let reg = node.property("reg")?;
-    let parent = levels.get(depth.checked_sub(1)?)?;
-    let (ac, sc) = (parent.addr_cells, parent.size_cells);
-    if ac == 0 || ac > 2 || sc == 0 || sc > 2 {
-        return None;
-    }
-    let value = reg.value();
-    let entry = ((ac + sc) * 4) as usize;
-    if value.is_empty() || value.len() % entry != 0 {
-        return None;
-    }
-    let off = index.checked_mul(entry)?;
-    if off + entry > value.len() {
-        return None;
-    }
-    let base = read_cells(value, off, ac)?;
-    let len = read_cells(value, off + (ac as usize) * 4, sc)?;
-    let base = translate(levels, depth, base)?;
-    Some((base, len))
+    let (base, len) = Reg::of(node, depth, levels)?.entry(index)?;
+    Some((translate(levels, depth, base, len)?, len))
 }
 
 /// Number of whole `reg` entries the node at `depth` carries under its
 /// parent bus's cell counts, so a caller can iterate [`translated_reg`]
 /// over every window while still *skipping* the entries an ancestor
-/// cannot translate (a skipped entry is dropped, never invented ).
+/// cannot translate (a skipped entry is dropped, never invented).
 ///
 /// Returns `None` when the node carries no `reg`, the parent's cell
 /// counts are outside the decodable `1..=2` range, or the value is not
 /// a whole number of entries.
 #[must_use]
 pub fn reg_entry_count(node: &Node<'_>, depth: usize, levels: &[BusLevel<'_>]) -> Option<usize> {
-    let reg = node.property("reg")?;
-    let parent = levels.get(depth.checked_sub(1)?)?;
-    let (ac, sc) = (parent.addr_cells, parent.size_cells);
-    if ac == 0 || ac > 2 || sc == 0 || sc > 2 {
-        return None;
-    }
-    let value = reg.value();
-    let entry = ((ac + sc) * 4) as usize;
-    if value.is_empty() || value.len() % entry != 0 {
-        return None;
-    }
-    Some(value.len() / entry)
+    Reg::of(node, depth, levels).map(|reg| reg.count())
 }
 
 /// Walk `fdt` in document order, tracking each ancestor bus's cell
 /// counts and `ranges`, handing every non-root node to `visit` together
-/// with the per-depth [`BusLevel`] state and the node's depth (so
-/// `visit` can decode windows via [`translated_reg`]). The walk returns
-/// at the first `Some` `visit` yields.
+/// with the [`BusLevel`] of every depth down to its own, whose entry governs
+/// its children, and its depth (so `visit` can decode windows via
+/// [`translated_reg`]). The walk returns at the first `Some` `visit` yields.
 ///
 /// Like a port's own early boot-path queries, this is an early-returning
 /// `Fdt::nodes` traversal that reads only the visited nodes' own properties, so a caller that returns at its matched node
@@ -623,32 +542,124 @@ pub fn scan_translated<'a, T>(
     for node in fdt.nodes() {
         let Ok(node) = node else { break };
         let depth = node.depth() as usize;
-        if depth >= MAX_WALK_DEPTH {
+        let Some(level) = levels.get_mut(depth) else {
             break;
-        }
-        // This node's own cell counts and `ranges` govern its *children*;
-        // record them after the visit so the visited node itself decodes
-        // against its ancestors only.
-        let mut level = bus_level(&node);
+        };
+        *level = bus_level(&node);
         if depth == 0 {
-            // The root has no parent bus to translate into.
-            level.ranges = None;
-            levels[0] = level;
             continue;
         }
-        if let Some(found) = visit(&node, &levels, depth) {
+        if let Some(found) = visit(&node, &levels[..=depth], depth) {
             return Some(found);
         }
-        levels[depth] = level;
     }
     None
 }
 
+/// Walk every node a consumer may use ([`Fdt::operational_nodes`]) in
+/// document order, tracking the buses above each, so the node last yielded
+/// can have its `reg` translated ([`PlacedNodes::reg`]) and its DMA reach
+/// composed ([`PlacedNodes::reach`]). A malformed token, or a node nested
+/// past [`MAX_WALK_DEPTH`], is yielded as an error and ends the walk.
+#[must_use]
+pub fn placed_nodes<'a>(fdt: &Fdt<'a>) -> PlacedNodes<'a> {
+    PlacedNodes {
+        nodes: Some(fdt.operational_nodes()),
+        levels: [BusLevel::DEFAULT; MAX_WALK_DEPTH],
+        last: None,
+    }
+}
+
+/// Iterator produced by [`placed_nodes`].
+#[derive(Clone)]
+pub struct PlacedNodes<'a> {
+    /// [`None`] once the walk has ended.
+    nodes: Option<OperationalNodes<'a>>,
+    levels: [BusLevel<'a>; MAX_WALK_DEPTH],
+    last: Option<(Node<'a>, usize)>,
+}
+
+impl<'a> PlacedNodes<'a> {
+    /// The bus state of every depth down to the node last yielded, whose own
+    /// entry governs its children; the default root entry alone where there
+    /// is none.
+    #[must_use]
+    pub fn levels(&self) -> &[BusLevel<'a>] {
+        &self.levels[..=self.depth()]
+    }
+
+    /// The node last yielded; [`None`] before the first and once the walk
+    /// has ended.
+    #[must_use]
+    pub fn node(&self) -> Option<Node<'a>> {
+        self.last.map(|(node, _)| node)
+    }
+
+    /// The depth of the node last yielded; `0` where there is none.
+    #[must_use]
+    pub fn depth(&self) -> usize {
+        self.last.map_or(0, |(_, depth)| depth)
+    }
+
+    /// `reg` entry `index` of the node last yielded, as the CPU reaches it
+    /// ([`translated_reg`]).
+    #[must_use]
+    pub fn reg(&self, index: usize) -> Option<(u64, u64)> {
+        let (node, depth) = self.last?;
+        translated_reg(&node, depth, self.levels(), index)
+    }
+
+    /// Where the node last yielded reaches memory by DMA ([`dma_reach`]).
+    #[must_use]
+    pub fn reach(&self) -> Option<DmaReach> {
+        let (_, depth) = self.last?;
+        dma_reach(self.levels(), depth)
+    }
+}
+
+impl<'a> Iterator for PlacedNodes<'a> {
+    type Item = Result<Node<'a>, FdtError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let node = match self.nodes.as_mut()?.next() {
+            Some(Ok(node)) => node,
+            ended => {
+                self.end();
+                return ended;
+            }
+        };
+        let depth = node.depth() as usize;
+        let Some(level) = self.levels.get_mut(depth) else {
+            self.end();
+            return Some(Err(FdtError::Malformed));
+        };
+        *level = bus_level(&node);
+        self.last = Some((node, depth));
+        Some(Ok(node))
+    }
+}
+
+impl PlacedNodes<'_> {
+    /// Nothing stays placed once the walk ends, so no reader describes a node
+    /// it did not just yield.
+    fn end(&mut self) {
+        self.nodes = None;
+        self.last = None;
+    }
+}
+
+impl core::iter::FusedIterator for PlacedNodes<'_> {}
+
 #[cfg(test)]
 mod tests {
-    use super::{dma_ranges, dma_ranges_aperture, dma_ranges_aperture_of, outbound_mmio_window};
-    use super::{dma_reach, BusLevel, DmaRange, DmaReach, DmaWindow, Fdt, MAX_DMA_WINDOWS};
+    use super::{dma_ranges, dma_reach, scan_translated};
+    use super::{placed_nodes, translate, BusLevel, DmaRange, DmaReach, DmaWindow, Fdt, Node};
+    use super::{MAX_DMA_WINDOWS, MAX_WALK_DEPTH};
+    use crate::pci::{bridge_windows, PciSpace, PciWindow};
     use crate::write::FdtWriter;
+    use crate::FdtError;
+    use alloc::format;
+    use alloc::vec;
     use alloc::vec::Vec;
 
     /// A one-cell child, two-cell parent, one-cell size `dma-ranges`, the
@@ -685,12 +696,6 @@ mod tests {
                 },
             ]
         );
-        // The fold spans both windows and reports the lowest one's real child
-        // base, where a non-PCI bus once reported none.
-        assert_eq!(
-            dma_ranges_aperture_of(&value, 1, 2, 1),
-            Some((0xff80_0000, 0xff80_0000, 0xc000_0000))
-        );
     }
 
     /// A one-cell child, one-cell parent, one-cell size `dma-ranges`: a
@@ -703,9 +708,9 @@ mod tests {
             .collect()
     }
 
-    /// Root, a Pi-style soc bus, and a sub-bus carrying `sub`, so a device on
-    /// the sub-bus sits at depth 3.
-    fn pi_levels<'a>(soc: &'a [u8], sub: Option<&'a [u8]>) -> [BusLevel<'a>; 3] {
+    /// Root, an on-chip bus carrying `soc`, and a sub-bus carrying `sub`, so a
+    /// device on the sub-bus sits at depth 3.
+    fn soc_levels<'a>(soc: Option<&'a [u8]>, sub: Option<&'a [u8]>) -> [BusLevel<'a>; 3] {
         let level = |dma_ranges| BusLevel {
             addr_cells: 1,
             size_cells: 1,
@@ -716,28 +721,46 @@ mod tests {
             addr_cells: 2,
             ..BusLevel::DEFAULT
         };
-        [root, level(Some(soc)), level(sub)]
+        [root, level(soc), level(sub)]
     }
 
-    fn windows(levels: &[BusLevel<'_>], depth: usize) -> Vec<DmaWindow> {
-        dma_reach(levels, depth)
-            .as_ref()
+    fn translated(reach: Option<&DmaReach>) -> Vec<DmaWindow> {
+        reach
             .and_then(DmaReach::windows)
             .map(<[DmaWindow]>::to_vec)
             .expect("translated windows")
     }
 
+    fn windows(levels: &[BusLevel<'_>], depth: usize) -> Vec<DmaWindow> {
+        translated(dma_reach(levels, depth).as_ref())
+    }
+
     #[test]
     fn an_identity_bus_keeps_the_translation_of_the_buses_above_it() {
         let soc = soc_dma_ranges(&[(0xc000_0000, 0x0, 0x4000_0000)]);
+        let expected = [DmaWindow {
+            bus: 0xc000_0000,
+            cpu: 0x0,
+            size: 0x4000_0000,
+        }];
+        assert_eq!(windows(&soc_levels(Some(&soc), Some(&[])), 3), expected);
         assert_eq!(
-            windows(&pi_levels(&soc, Some(&[])), 3),
-            [DmaWindow {
-                bus: 0xc000_0000,
-                cpu: 0x0,
-                size: 0x4000_0000,
-            }]
+            windows(&soc_levels(Some(&soc), None), 3),
+            expected,
+            "an absent property is the identity too"
         );
+    }
+
+    #[test]
+    fn a_window_under_an_identity_bus_lands_where_its_bus_maps_it() {
+        let sub = sub_dma_ranges(&[(0x0, 0x8000_0000, 0x1000_0000)]);
+        let expected = [DmaWindow {
+            bus: 0x0,
+            cpu: 0x8000_0000,
+            size: 0x1000_0000,
+        }];
+        assert_eq!(windows(&soc_levels(None, Some(&sub)), 3), expected);
+        assert_eq!(windows(&soc_levels(Some(&[]), Some(&sub)), 3), expected);
     }
 
     #[test]
@@ -747,7 +770,7 @@ mod tests {
         // lower half lies in the soc's window to memory.
         let sub = sub_dma_ranges(&[(0x0, 0xf000_0000, 0x2000_0000)]);
         assert_eq!(
-            windows(&pi_levels(&soc, Some(&sub)), 3),
+            windows(&soc_levels(Some(&soc), Some(&sub)), 3),
             [DmaWindow {
                 bus: 0x0,
                 cpu: 0x3000_0000,
@@ -764,7 +787,7 @@ mod tests {
         ]);
         let sub = sub_dma_ranges(&[(0x0, 0xc800_0000, 0x1000_0000)]);
         assert_eq!(
-            windows(&pi_levels(&soc, Some(&sub)), 3),
+            windows(&soc_levels(Some(&soc), Some(&sub)), 3),
             [
                 DmaWindow {
                     bus: 0x0,
@@ -781,23 +804,45 @@ mod tests {
     }
 
     #[test]
-    fn a_bus_that_maps_nothing_leaves_no_reach_and_all_identity_leaves_no_bound() {
+    fn a_window_outside_every_outer_entry_is_dropped() {
         let soc = soc_dma_ranges(&[(0xc000_0000, 0x0, 0x4000_0000)]);
-        assert_eq!(dma_reach(&pi_levels(&soc, None), 3), None);
-        // A window wholly outside every outer entry is dropped.
         let sub = sub_dma_ranges(&[(0x0, 0x1000, 0x1000)]);
-        assert_eq!(windows(&pi_levels(&soc, Some(&sub)), 3), []);
-        let identity = [
-            BusLevel::DEFAULT,
-            BusLevel {
-                dma_ranges: Some(&[]),
-                ..BusLevel::DEFAULT
-            },
-        ];
-        for depth in [1, 2] {
-            let reach = dma_reach(&identity, depth).expect("an identity reach");
-            assert_eq!(reach.windows(), None);
+        assert_eq!(windows(&soc_levels(Some(&soc), Some(&sub)), 3), []);
+    }
+
+    #[test]
+    fn buses_that_translate_nothing_bound_nothing() {
+        for (soc, sub) in [(None, None), (Some(&[][..]), Some(&[][..]))] {
+            for depth in 1..=3 {
+                let reach = dma_reach(&soc_levels(soc, sub), depth).expect("an identity reach");
+                assert_eq!(reach, DmaReach::IDENTITY);
+                assert_eq!(reach.windows(), None);
+            }
         }
+    }
+
+    #[test]
+    fn a_malformed_dma_ranges_anywhere_maps_nothing() {
+        let soc = soc_dma_ranges(&[(0xc000_0000, 0x0, 0x4000_0000)]);
+        let sub = sub_dma_ranges(&[(0x0, 0x8000_0000, 0x1000_0000)]);
+        let (ragged_soc, ragged_sub) = (&soc[..soc.len() - 4], &sub[..sub.len() - 4]);
+        for (soc, sub) in [
+            (Some(ragged_soc), None),
+            (Some(ragged_soc), Some(&sub[..])),
+            (None, Some(ragged_sub)),
+            (Some(&soc[..]), Some(ragged_sub)),
+        ] {
+            assert_eq!(dma_reach(&soc_levels(soc, sub), 3), None);
+        }
+        assert_eq!(
+            dma_reach(&soc_levels(Some(ragged_soc), None), 2),
+            None,
+            "the soc's own devices reach through it too"
+        );
+        assert!(
+            dma_reach(&soc_levels(Some(ragged_soc), None), 1).is_some(),
+            "a bus's property does not govern its siblings"
+        );
     }
 
     #[test]
@@ -816,7 +861,7 @@ mod tests {
             .map(|i| (i * 0x1000_0000, 0xc000_0000, 0x0800_0000))
             .collect();
         let sub = sub_dma_ranges(&sub_entries);
-        let composed = windows(&pi_levels(&soc, Some(&sub)), 3);
+        let composed = windows(&soc_levels(Some(&soc), Some(&sub)), 3);
         assert_eq!(composed.len(), MAX_DMA_WINDOWS);
     }
 
@@ -840,246 +885,690 @@ mod tests {
         }
     }
 
-    /// Build a single-node tree whose `pcie` node carries `dma-ranges`,
-    /// then hand that node to `f`. The `PCIe` binding's cells are fixed:
-    /// `#address-cells = 3` (the `phys.hi`/`phys.mid`/`phys.lo` triple),
-    /// `#size-cells = 2`, with the parent root at `2`/`2`.
-    fn with_pcie_dma_ranges(dma_ranges: &[u8], f: impl FnOnce(Option<(u64, u64, u64)>)) {
+    /// One bus in [`pci_host_tree`]: its cells and the properties it carries,
+    /// a `None` one left out.
+    #[derive(Clone, Copy)]
+    struct Bus<'a> {
+        address_cells: u32,
+        size_cells: u32,
+        ranges: Option<&'a [u8]>,
+        dma_ranges: Option<&'a [u8]>,
+    }
+
+    /// A two-cell bus passing CPU addresses through.
+    const SCB: Bus<'static> = Bus {
+        address_cells: 2,
+        size_cells: 2,
+        ranges: Some(&[]),
+        dma_ranges: None,
+    };
+
+    /// A PCI host bridge declaring no windows.
+    const HOST: Bus<'static> = Bus {
+        address_cells: 3,
+        size_cells: 2,
+        ranges: None,
+        dma_ranges: None,
+    };
+
+    const HOST_NAME: &str = "pcie@7d500000";
+
+    /// `phys.hi` of a 32-bit memory-space entry.
+    const MEMORY_32: u32 = 0x0200_0000;
+
+    /// `phys.hi` of an I/O-space entry.
+    const IO_SPACE: u32 = 0x0100_0000;
+
+    /// A two-cell root holding `bus`, which holds the host bridge `host`.
+    fn pci_host_tree(bus: Bus<'_>, host: Bus<'_>) -> Vec<u8> {
         let mut b = FdtWriter::new();
         b.begin_node("");
         b.prop_u32("#address-cells", 2);
         b.prop_u32("#size-cells", 2);
-        b.begin_node("pcie@7d500000");
-        b.prop_str("compatible", "vendor,pcie");
-        b.prop_u32("#address-cells", 3);
-        b.prop_u32("#size-cells", 2);
-        if !dma_ranges.is_empty() {
-            b.prop("dma-ranges", dma_ranges);
+        for (name, level) in [("scb", bus), (HOST_NAME, host)] {
+            b.begin_node(name);
+            b.prop_u32("#address-cells", level.address_cells);
+            b.prop_u32("#size-cells", level.size_cells);
+            if let Some(ranges) = level.ranges {
+                b.prop("ranges", ranges);
+            }
+            if let Some(dma_ranges) = level.dma_ranges {
+                b.prop("dma-ranges", dma_ranges);
+            }
         }
         b.end_node();
         b.end_node();
-        let blob = b.build();
-        let fdt = Fdt::new(&blob).expect("valid fdt");
-        let pcie = fdt
-            .nodes()
-            .filter_map(Result::ok)
-            .find(|n| n.name() == b"pcie@7d500000")
-            .expect("pcie node");
-        f(dma_ranges_aperture(&pcie, 3, 2, 2));
+        b.end_node();
+        b.build()
     }
 
-    /// One PCI host's `dma-ranges` entry: 3-cell child PCI address,
-    /// 2-cell parent CPU base, 2-cell size. The child PCI base
-    /// (`phys.mid`/`phys.lo`, the inbound viewport's far side) is `0`.
-    fn dma_ranges_entry(pci_hi: u32, parent_base: u64, size: u64) -> Vec<u8> {
-        dma_ranges_entry_at(pci_hi, 0, parent_base, size)
+    /// `f` applied to the host bridge in `tree` as the walk reaches it.
+    fn at_host<T>(tree: &[u8], f: impl Fn(&Node<'_>, usize, &[BusLevel<'_>]) -> T) -> T {
+        let fdt = Fdt::new(tree).expect("valid fdt");
+        scan_translated(&fdt, |node, levels, depth| {
+            (node.name() == HOST_NAME.as_bytes()).then(|| f(node, depth, levels))
+        })
+        .expect("the host bridge")
     }
 
-    /// As [`dma_ranges_entry`] but with an explicit child PCI base
-    /// `pci_base` in `phys.mid`/`phys.lo`.
-    fn dma_ranges_entry_at(pci_hi: u32, pci_base: u64, parent_base: u64, size: u64) -> Vec<u8> {
-        let mut v = Vec::new();
-        v.extend_from_slice(&pci_hi.to_be_bytes()); // phys.hi
-        v.extend_from_slice(&pci_base.to_be_bytes()); // phys.mid:phys.lo
-        v.extend_from_slice(&parent_base.to_be_bytes());
-        v.extend_from_slice(&size.to_be_bytes());
+    /// Where the children of the bridge the walk reached reach memory.
+    fn children_reach(_: &Node<'_>, depth: usize, levels: &[BusLevel<'_>]) -> Option<DmaReach> {
+        dma_reach(levels, depth + 1)
+    }
+
+    /// The windows the bridge the walk reached forwards, in order.
+    fn forwarded(node: &Node<'_>, depth: usize, levels: &[BusLevel<'_>]) -> Option<Vec<PciWindow>> {
+        bridge_windows(node, depth, levels).map(|windows| windows.into_iter().flatten().collect())
+    }
+
+    fn memory_32(pci: u64, cpu: u64, size: u64) -> PciWindow {
+        PciWindow {
+            space: PciSpace::Memory32,
+            prefetchable: false,
+            pci,
+            cpu,
+            size,
+        }
+    }
+
+    /// One three-cell PCI `ranges` or `dma-ranges` entry: `phys.hi`, the
+    /// 64-bit PCI address, a two-cell parent address and a two-cell size.
+    fn pci_entry(phys_hi: u32, pci: u64, parent: u64, size: u64) -> Vec<u8> {
+        let mut v = phys_hi.to_be_bytes().to_vec();
+        for cells in [pci, parent, size] {
+            v.extend_from_slice(&cells.to_be_bytes());
+        }
         v
     }
 
-    #[test]
-    fn reads_a_pcie_hosts_inbound_aperture() {
-        // PCI 0x0 → CPU 0x0 for 3 GiB, so devices
-        // behind the bridge DMA only the low 3 GiB of SDRAM. The top is
-        // the exclusive upper bound, the len the aperture extent.
-        let dr = dma_ranges_entry(0x0200_0000, 0x0, 0xc000_0000);
-        with_pcie_dma_ranges(&dr, |aperture| {
-            // (top, len, inbound PCIe base) — memory is viewed at
-            // PCIe address 0.
-            assert_eq!(aperture, Some((0xc000_0000, 0xc000_0000, 0)));
-        });
+    /// One `ranges` or `dma-ranges` entry of [`SCB`]: two cells each.
+    fn scb_entry(child: u64, parent: u64, size: u64) -> Vec<u8> {
+        [child, parent, size]
+            .iter()
+            .flat_map(|cells| cells.to_be_bytes())
+            .collect()
     }
 
     #[test]
-    fn pcie_inbound_viewport_carries_a_nonzero_pcie_base() {
-        // A viewport not anchored at PCIe address 0: the child PCI base
-        // (`phys.mid`/`phys.lo`) is captured as the inbound translation,
-        // distinct from the CPU base.
-        let dr = dma_ranges_entry_at(0x0200_0000, 0x4000_0000, 0x0, 0xc000_0000);
-        with_pcie_dma_ranges(&dr, |aperture| {
-            assert_eq!(aperture, Some((0xc000_0000, 0xc000_0000, 0x4000_0000)));
-        });
+    fn a_host_bridges_dma_ranges_are_its_childrens_windows() {
+        for pci in [0x0, 0x4000_0000] {
+            let dma = pci_entry(MEMORY_32, pci, 0x0, 0xc000_0000);
+            let host = Bus {
+                dma_ranges: Some(&dma),
+                ..HOST
+            };
+            assert_eq!(
+                translated(at_host(&pci_host_tree(SCB, host), children_reach).as_ref()),
+                [DmaWindow {
+                    bus: pci,
+                    cpu: 0x0,
+                    size: 0xc000_0000,
+                }]
+            );
+        }
     }
 
     #[test]
-    fn pcie_aperture_spans_multiple_entries() {
-        // Two windows: their union runs from the lowest base to the
-        // highest top.
-        let mut dr = dma_ranges_entry_at(0x0200_0000, 0x1000, 0x1_0000_0000, 0x4000_0000);
-        dr.extend_from_slice(&dma_ranges_entry_at(
-            0x0200_0000,
-            0x2000,
-            0x8000_0000,
-            0x4000_0000,
-        ));
-        with_pcie_dma_ranges(&dr, |aperture| {
-            // base = min(0x8000_0000, 0x1_0000_0000), top = max tops, and
-            // the inbound PCIe base is the lowest-CPU-base entry's
-            // (`0x8000_0000` → `0x2000`).
-            assert_eq!(aperture, Some((0x1_4000_0000, 0xc000_0000, 0x2000)));
-        });
-    }
-
-    #[test]
-    fn pcie_aperture_absent_without_dma_ranges() {
-        with_pcie_dma_ranges(&[], |aperture| assert_eq!(aperture, None));
-    }
-
-    #[test]
-    fn pcie_aperture_rejects_a_partial_entry() {
-        // A `dma-ranges` value that is not a whole number of 7-cell
-        // entries is refused, never read past its end.
-        let mut dr = dma_ranges_entry(0x0200_0000, 0x0, 0xc000_0000);
-        dr.truncate(dr.len() - 4);
-        with_pcie_dma_ranges(&dr, |aperture| assert_eq!(aperture, None));
-    }
-
-    #[test]
-    fn pcie_aperture_rejects_out_of_range_cells() {
-        let dr = dma_ranges_entry(0x0200_0000, 0x0, 0xc000_0000);
-        let blob = {
-            let mut b = FdtWriter::new();
-            b.begin_node("");
-            b.prop_u32("#address-cells", 2);
-            b.prop_u32("#size-cells", 2);
-            b.begin_node("pcie@7d500000");
-            b.prop_str("compatible", "vendor,pcie");
-            b.prop("dma-ranges", &dr);
-            b.end_node();
-            b.end_node();
-            b.build()
+    fn each_host_bridge_entry_stays_a_window_of_its_own() {
+        let mut dma = pci_entry(MEMORY_32, 0x0, 0x1_0000_0000, 0x4000_0000);
+        dma.extend_from_slice(&pci_entry(MEMORY_32, 0x4000_0000, 0x8000_0000, 0x4000_0000));
+        let host = Bus {
+            dma_ranges: Some(&dma),
+            ..HOST
         };
-        let fdt = Fdt::new(&blob).expect("valid fdt");
-        let pcie = fdt
-            .nodes()
-            .filter_map(Result::ok)
-            .find(|n| n.name() == b"pcie@7d500000")
-            .expect("pcie node");
-        // A zero or over-wide cell count fails closed.
-        assert_eq!(dma_ranges_aperture(&pcie, 0, 2, 2), None);
-        assert_eq!(dma_ranges_aperture(&pcie, 4, 2, 2), None);
-        assert_eq!(dma_ranges_aperture(&pcie, 3, 3, 2), None);
-        assert_eq!(dma_ranges_aperture(&pcie, 3, 2, 0), None);
+        assert_eq!(
+            translated(at_host(&pci_host_tree(SCB, host), children_reach).as_ref()),
+            [
+                DmaWindow {
+                    bus: 0x0,
+                    cpu: 0x1_0000_0000,
+                    size: 0x4000_0000,
+                },
+                DmaWindow {
+                    bus: 0x4000_0000,
+                    cpu: 0x8000_0000,
+                    size: 0x4000_0000,
+                },
+            ],
+            "never one span across the seam between them"
+        );
     }
 
-    /// Build a single-node tree whose `pcie` node carries an outbound
-    /// `ranges`, then hand that node to `f`. Same cells as the
-    /// `dma-ranges` helper: child `3`, parent `2`, size `2`.
-    fn with_pcie_ranges(ranges: &[u8], f: impl FnOnce(Option<(u64, u64, u64)>)) {
+    #[test]
+    fn a_host_bridges_windows_are_carried_through_the_buses_above_it() {
+        // The scb reaches 2 GiB of memory, from 0x1_0000_0000.
+        let scb_dma = scb_entry(0x0, 0x1_0000_0000, 0x8000_0000);
+        let scb = Bus {
+            dma_ranges: Some(&scb_dma),
+            ..SCB
+        };
+        let dma = pci_entry(MEMORY_32, 0x4000_0000, 0x0, 0xc000_0000);
+        let host = Bus {
+            dma_ranges: Some(&dma),
+            ..HOST
+        };
+        assert_eq!(
+            translated(at_host(&pci_host_tree(scb, host), children_reach).as_ref()),
+            [DmaWindow {
+                bus: 0x4000_0000,
+                cpu: 0x1_0000_0000,
+                size: 0x8000_0000,
+            }]
+        );
+        assert_eq!(
+            translated(at_host(&pci_host_tree(scb, HOST), children_reach).as_ref()),
+            [DmaWindow {
+                bus: 0x0,
+                cpu: 0x1_0000_0000,
+                size: 0x8000_0000,
+            }],
+            "a host bridge declaring nothing passes the scb's windows on"
+        );
+    }
+
+    #[test]
+    fn a_host_bridge_declaring_no_dma_ranges_passes_addresses_through() {
+        assert_eq!(
+            at_host(&pci_host_tree(SCB, HOST), children_reach),
+            Some(DmaReach::IDENTITY)
+        );
+    }
+
+    #[test]
+    fn a_host_bridge_dma_ranges_that_cannot_be_decoded_maps_nothing() {
+        let mut partial = pci_entry(MEMORY_32, 0x0, 0x0, 0xc000_0000);
+        partial.truncate(partial.len() - 4);
+        let host = Bus {
+            dma_ranges: Some(&partial),
+            ..HOST
+        };
+        assert_eq!(at_host(&pci_host_tree(SCB, host), children_reach), None);
+        let dma = pci_entry(MEMORY_32, 0x0, 0x0, 0xc000_0000);
+        for (bus, host) in [
+            (
+                SCB,
+                Bus {
+                    address_cells: 4,
+                    ..HOST
+                },
+            ),
+            (
+                SCB,
+                Bus {
+                    size_cells: 0,
+                    ..HOST
+                },
+            ),
+            (
+                Bus {
+                    address_cells: 3,
+                    ..SCB
+                },
+                HOST,
+            ),
+        ] {
+            let host = Bus {
+                dma_ranges: Some(&dma),
+                ..host
+            };
+            assert_eq!(at_host(&pci_host_tree(bus, host), children_reach), None);
+        }
+    }
+
+    #[test]
+    fn reads_the_windows_a_host_bridge_forwards() {
+        let memory = pci_entry(MEMORY_32, 0xc000_0000, 0x6_0000_0000, 0x4000_0000);
+        let mut after_io = pci_entry(IO_SPACE, 0x0, 0x6_f000_0000, 0x1000);
+        after_io.extend_from_slice(&memory);
+        let window = memory_32(0xc000_0000, 0x6_0000_0000, 0x4000_0000);
+        let io = PciWindow {
+            space: PciSpace::Io,
+            pci: 0x0,
+            cpu: 0x6_f000_0000,
+            size: 0x1000,
+            ..window
+        };
+        for (ranges, expected) in [
+            (&memory[..], vec![window]),
+            (&after_io[..], vec![io, window]),
+        ] {
+            let host = Bus {
+                ranges: Some(ranges),
+                ..HOST
+            };
+            assert_eq!(
+                at_host(&pci_host_tree(SCB, host), forwarded),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn a_forwarded_window_is_translated_through_the_buses_above_the_host_bridge() {
+        let ranges = pci_entry(MEMORY_32, 0xc000_0000, 0x6_0000_0000, 0x4000_0000);
+        let host = Bus {
+            ranges: Some(&ranges),
+            ..HOST
+        };
+        let moved = scb_entry(0x6_0000_0000, 0x7_0000_0000, 0x1_0000_0000);
+        let scb = Bus {
+            ranges: Some(&moved),
+            ..SCB
+        };
+        assert_eq!(
+            at_host(&pci_host_tree(scb, host), forwarded),
+            Some(vec![memory_32(0xc000_0000, 0x7_0000_0000, 0x4000_0000)])
+        );
+        let elsewhere = scb_entry(0x0, 0x0, 0x1_0000_0000);
+        let short = scb_entry(0x6_0000_0000, 0x7_0000_0000, 0x2000_0000);
+        for ranges in [None, Some(&elsewhere[..]), Some(&short[..])] {
+            let scb = Bus { ranges, ..SCB };
+            assert_eq!(
+                at_host(&pci_host_tree(scb, host), forwarded),
+                None,
+                "a bus that cannot carry the window refuses it"
+            );
+        }
+    }
+
+    #[test]
+    fn a_host_bridge_forwards_whole_entries_and_nothing_for_an_empty_one() {
+        let mut partial = pci_entry(MEMORY_32, 0xc000_0000, 0x6_0000_0000, 0x4000_0000);
+        partial.truncate(partial.len() - 4);
+        for (case, ranges) in [("absent", None), ("partial", Some(&partial[..]))] {
+            let host = Bus { ranges, ..HOST };
+            assert_eq!(
+                at_host(&pci_host_tree(SCB, host), forwarded),
+                None,
+                "{case}"
+            );
+        }
+        let empty = pci_entry(MEMORY_32, 0xc000_0000, 0x6_0000_0000, 0x0);
+        let host = Bus {
+            ranges: Some(&empty),
+            ..HOST
+        };
+        assert_eq!(
+            at_host(&pci_host_tree(SCB, host), forwarded),
+            Some(vec![]),
+            "an entry forwarding nothing names no window"
+        );
+    }
+
+    #[test]
+    fn a_host_bridge_s_windows_need_decodable_cells() {
+        let ranges = pci_entry(MEMORY_32, 0xc000_0000, 0x6_0000_0000, 0x4000_0000);
+        for (bus, host) in [
+            (
+                SCB,
+                Bus {
+                    address_cells: 2,
+                    ..HOST
+                },
+            ),
+            (
+                SCB,
+                Bus {
+                    size_cells: 0,
+                    ..HOST
+                },
+            ),
+            (
+                SCB,
+                Bus {
+                    size_cells: 3,
+                    ..HOST
+                },
+            ),
+            (
+                Bus {
+                    address_cells: 3,
+                    ..SCB
+                },
+                HOST,
+            ),
+        ] {
+            let host = Bus {
+                ranges: Some(&ranges),
+                ..host
+            };
+            assert_eq!(at_host(&pci_host_tree(bus, host), forwarded), None);
+        }
+    }
+
+    /// A window crosses a bus only whole: one running past the range entry
+    /// holding its base would land wherever the bus maps the next entry.
+    #[test]
+    fn a_window_crosses_a_bus_only_whole() {
+        let ranges = scb_entry(0x7e00_0000, 0xfe00_0000, 0x0180_0000);
+        let levels = [
+            BusLevel {
+                addr_cells: 2,
+                size_cells: 2,
+                ranges: None,
+                dma_ranges: None,
+            },
+            BusLevel {
+                addr_cells: 2,
+                size_cells: 2,
+                ranges: Some(&ranges),
+                dma_ranges: None,
+            },
+        ];
+        let at = |addr, len| translate(&levels, 2, addr, len);
+        assert_eq!(at(0x7e20_0000, 0x1000), Some(0xfe20_0000));
+        assert_eq!(
+            at(0x7f7f_f000, 0x1000),
+            Some(0xff7f_f000),
+            "to the last byte"
+        );
+        assert_eq!(at(0x7f7f_f000, 0x1001), None, "a byte past it");
+        assert_eq!(at(0x7f80_0000, 0x1000), None, "no entry holds it");
+    }
+
+    /// The walk yields the nodes a consumer may use, each where its buses put
+    /// it: a disabled bus's subtree is passed over, and the node last yielded
+    /// has its `reg` translated and its DMA reach composed through the buses
+    /// the walk tracked.
+    #[test]
+    fn the_placed_walk_yields_each_usable_node_where_its_buses_put_it() {
         let mut b = FdtWriter::new();
         b.begin_node("");
         b.prop_u32("#address-cells", 2);
         b.prop_u32("#size-cells", 2);
-        b.begin_node("pcie@7d500000");
-        b.prop_str("compatible", "vendor,pcie");
-        b.prop_u32("#address-cells", 3);
-        b.prop_u32("#size-cells", 2);
-        if !ranges.is_empty() {
-            b.prop("ranges", ranges);
-        }
+        b.begin_node("off");
+        b.prop_str("status", "disabled");
+        b.prop_u32("#address-cells", 1);
+        b.prop_u32("#size-cells", 1);
+        b.prop("ranges", &[]);
+        b.begin_node("hidden@0");
+        b.prop_cells("reg", &[0, 0x100]);
+        b.end_node();
+        b.end_node();
+        b.begin_node("soc");
+        b.prop_u32("#address-cells", 1);
+        b.prop_u32("#size-cells", 1);
+        b.prop_cells("ranges", &[0, 1, 0, 0x4000_0000]);
+        b.prop_cells("dma-ranges", &[0x8000_0000, 0, 0, 0x4000_0000]);
+        b.begin_node("dev@1000");
+        b.prop_cells("reg", &[0x1000, 0x100]);
+        b.end_node();
         b.end_node();
         b.end_node();
         let blob = b.build();
         let fdt = Fdt::new(&blob).expect("valid fdt");
-        let pcie = fdt
-            .nodes()
-            .filter_map(Result::ok)
-            .find(|n| n.name() == b"pcie@7d500000")
-            .expect("pcie node");
-        f(outbound_mmio_window(&pcie, 3, 2, 2));
+        let mut walk = placed_nodes(&fdt);
+        assert!(
+            walk.node().is_none() && walk.reg(0).is_none() && walk.reach().is_none(),
+            "nothing is placed before the first node"
+        );
+        let mut seen = Vec::new();
+        while let Some(node) = walk.next() {
+            let node = node.expect("well formed");
+            assert_eq!(walk.node().map(|last| last.name()), Some(node.name()));
+            seen.push((node.name(), walk.depth(), walk.reg(0), walk.reach()));
+        }
+        let window = [DmaWindow {
+            bus: 0x8000_0000,
+            cpu: 0,
+            size: 0x4000_0000,
+        }];
+        assert_eq!(
+            seen.iter()
+                .map(|(name, depth, reg, _)| (*name, *depth, *reg))
+                .collect::<Vec<_>>(),
+            [
+                (&b""[..], 0, None),
+                (b"soc", 1, None),
+                (b"dev@1000", 2, Some((0x1_0000_1000, 0x100))),
+            ]
+        );
+        assert_eq!(seen[1].3, Some(DmaReach::IDENTITY));
+        assert_eq!(
+            seen[2].3.as_ref().and_then(DmaReach::windows),
+            Some(&window[..])
+        );
     }
 
-    /// One PCI `ranges` entry: 3-cell child (phys.hi + 64-bit PCIe base),
-    /// 2-cell parent CPU base, 2-cell size.
-    fn ranges_entry(pci_hi: u32, pcie_base: u64, cpu_base: u64, size: u64) -> Vec<u8> {
-        let mut v = Vec::new();
-        v.extend_from_slice(&pci_hi.to_be_bytes()); // phys.hi (space code)
-        v.extend_from_slice(&pcie_base.to_be_bytes()); // phys.mid + phys.lo
-        v.extend_from_slice(&cpu_base.to_be_bytes());
-        v.extend_from_slice(&size.to_be_bytes());
-        v
-    }
-
+    /// A node nested past what the walk tracks ends it with an error, never a
+    /// node read against bus state the walk did not keep.
     #[test]
-    fn reads_a_pcie_hosts_outbound_window() {
-        // 32-bit memory space (phys.hi 0x02…),
-        // CPU 0x6_0000_0000 -> PCIe 0xc000_0000, 1 GiB.
-        let r = ranges_entry(0x0200_0000, 0xc000_0000, 0x6_0000_0000, 0x4000_0000);
-        with_pcie_ranges(&r, |win| {
-            assert_eq!(win, Some((0x6_0000_0000, 0xc000_0000, 0x4000_0000)));
-        });
-    }
-
-    #[test]
-    fn outbound_window_skips_an_io_space_entry() {
-        // An I/O-space entry (space code 0b01) precedes the memory
-        // window; the decoder skips it and returns the memory aperture.
-        let mut r = ranges_entry(0x0100_0000, 0x0, 0x6_f000_0000, 0x1000);
-        r.extend_from_slice(&ranges_entry(
-            0x0200_0000,
-            0xc000_0000,
-            0x6_0000_0000,
-            0x4000_0000,
-        ));
-        with_pcie_ranges(&r, |win| {
-            assert_eq!(win, Some((0x6_0000_0000, 0xc000_0000, 0x4000_0000)));
-        });
-    }
-
-    #[test]
-    fn outbound_window_absent_without_ranges() {
-        with_pcie_ranges(&[], |win| assert_eq!(win, None));
-    }
-
-    #[test]
-    fn outbound_window_rejects_a_partial_entry() {
-        // Not a whole number of 7-cell entries: refused, never read past
-        // its end.
-        let mut r = ranges_entry(0x0200_0000, 0xc000_0000, 0x6_0000_0000, 0x4000_0000);
-        r.truncate(r.len() - 4);
-        with_pcie_ranges(&r, |win| assert_eq!(win, None));
-    }
-
-    #[test]
-    fn outbound_window_none_when_only_io_space() {
-        // An all-I/O-space `ranges` has no memory window to return.
-        let r = ranges_entry(0x0100_0000, 0x0, 0x6_f000_0000, 0x1000);
-        with_pcie_ranges(&r, |win| assert_eq!(win, None));
-    }
-
-    #[test]
-    fn outbound_window_rejects_out_of_range_cells() {
-        let r = ranges_entry(0x0200_0000, 0xc000_0000, 0x6_0000_0000, 0x4000_0000);
-        let blob = {
-            let mut b = FdtWriter::new();
-            b.begin_node("");
-            b.prop_u32("#address-cells", 2);
-            b.prop_u32("#size-cells", 2);
-            b.begin_node("pcie@7d500000");
-            b.prop_str("compatible", "vendor,pcie");
-            b.prop("ranges", &r);
+    fn the_placed_walk_ends_at_a_node_nested_past_its_depth() {
+        let mut b = FdtWriter::new();
+        b.begin_node("");
+        for depth in 1..=MAX_WALK_DEPTH + 1 {
+            b.begin_node(&format!("n{depth}"));
+        }
+        for _ in 0..=MAX_WALK_DEPTH {
             b.end_node();
-            b.end_node();
-            b.build()
-        };
+        }
+        b.begin_node("after");
+        b.end_node();
+        b.end_node();
+        let blob = b.build();
         let fdt = Fdt::new(&blob).expect("valid fdt");
-        let pcie = fdt
-            .nodes()
-            .filter_map(Result::ok)
-            .find(|n| n.name() == b"pcie@7d500000")
-            .expect("pcie node");
-        // A non-PCI child width, or an over-wide parent/size, fails closed.
-        assert_eq!(outbound_mmio_window(&pcie, 2, 2, 2), None);
-        assert_eq!(outbound_mmio_window(&pcie, 3, 3, 2), None);
-        assert_eq!(outbound_mmio_window(&pcie, 3, 2, 0), None);
+        let walked: Vec<_> = placed_nodes(&fdt).collect();
+        assert_eq!(walked.len(), MAX_WALK_DEPTH + 1);
+        assert!(walked[..MAX_WALK_DEPTH].iter().all(Result::is_ok));
+        assert_eq!(walked[MAX_WALK_DEPTH].err(), Some(FdtError::Malformed));
+
+        let mut walk = placed_nodes(&fdt);
+        for _ in 0..MAX_WALK_DEPTH {
+            assert!(walk.next().is_some_and(|node| node.is_ok()));
+        }
+        assert_eq!(walk.depth(), MAX_WALK_DEPTH - 1);
+        assert!(walk.next().is_some_and(|node| node.is_err()));
+        assert!(walk.node().is_none(), "nothing is placed past the error");
+        assert_eq!(walk.depth(), 0);
+    }
+
+    #[test]
+    fn nothing_is_placed_once_the_walk_has_ended() {
+        let mut b = FdtWriter::new();
+        b.begin_node("");
+        b.begin_node("dev");
+        b.end_node();
+        b.end_node();
+        let blob = b.build();
+        let fdt = Fdt::new(&blob).expect("valid fdt");
+        let mut walk = placed_nodes(&fdt);
+        assert!(walk.node().is_none());
+        while walk.next().is_some() {
+            assert!(walk.node().is_some());
+        }
+        assert!(walk.node().is_none());
+        assert_eq!(walk.levels().len(), 1);
+    }
+
+    /// A root `dma-ranges` governs the devices on the root bus and every bus
+    /// below it.
+    #[test]
+    fn a_root_dma_ranges_bounds_every_device_below_it() {
+        let mut b = FdtWriter::new();
+        b.begin_node("");
+        b.prop_u32("#address-cells", 2);
+        b.prop_u32("#size-cells", 2);
+        b.prop_cells("dma-ranges", &[0, 0, 0, 0x8000_0000, 0, 0x4000_0000]);
+        b.begin_node("dev@1000");
+        b.end_node();
+        b.begin_node("soc");
+        b.prop_u32("#address-cells", 1);
+        b.prop_u32("#size-cells", 1);
+        b.prop("ranges", &[]);
+        b.prop_cells("dma-ranges", &[0x1000_0000, 0, 0, 0x1000_0000]);
+        b.begin_node("dev@2000");
+        b.end_node();
+        b.end_node();
+        b.end_node();
+        let blob = b.build();
+        let fdt = Fdt::new(&blob).expect("valid fdt");
+        let mut walk = placed_nodes(&fdt);
+        let mut reached = Vec::new();
+        while let Some(node) = walk.next() {
+            let windows = walk.reach().expect("decodable");
+            reached.push((
+                node.expect("well formed").name(),
+                windows.windows().map(<[DmaWindow]>::to_vec),
+            ));
+        }
+        let root_bus = vec![DmaWindow {
+            bus: 0x0,
+            cpu: 0x8000_0000,
+            size: 0x4000_0000,
+        }];
+        let soc_bus = vec![DmaWindow {
+            bus: 0x1000_0000,
+            cpu: 0x8000_0000,
+            size: 0x1000_0000,
+        }];
+        assert_eq!(
+            reached,
+            [
+                (&b""[..], None),
+                (b"dev@1000", Some(root_bus.clone())),
+                (b"soc", Some(root_bus)),
+                (b"dev@2000", Some(soc_bus)),
+            ]
+        );
+    }
+
+    #[test]
+    fn entries_sending_one_bus_address_to_two_places_are_refused() {
+        let decoded = |entries: &[(u32, u64, u32)]| {
+            dma_ranges(&soc_dma_ranges(entries), 1, 2, 1).map(Iterator::count)
+        };
+        for (entries, case) in [
+            (
+                &[(0x0, 0x0, 0x2000), (0x1000, 0x8000, 0x2000)][..],
+                "overlapping",
+            ),
+            (
+                &[
+                    (0x0, 0x0, 0x1000),
+                    (0x2000, 0x8000, 0x1000),
+                    (0x2800, 0x100, 0x100),
+                ],
+                "any two",
+            ),
+        ] {
+            assert_eq!(decoded(entries), None, "{case}");
+        }
+        for (entries, case) in [
+            (
+                &[(0x0, 0x8000, 0x2000), (0x1000, 0x9000, 0x2000)],
+                "at one offset",
+            ),
+            (&[(0x0, 0x0, 0x1000), (0x1000, 0x8000, 0x1000)], "abutting"),
+            (
+                &[(0x0, 0x8000, 0x1000), (0x4000, 0x8000, 0x1000)],
+                "aliasing memory",
+            ),
+        ] {
+            assert_eq!(decoded(entries), Some(2), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_dma_ranges_listing_more_entries_than_windows_is_refused() {
+        let entries: Vec<(u32, u64, u32)> = (0..=MAX_DMA_WINDOWS)
+            .map(|i| u32::try_from(i).expect("small"))
+            .map(|i| (i * 0x1000, u64::from(i) * 0x1_0000, 0x1000))
+            .collect();
+        let value = soc_dma_ranges(&entries);
+        let entry_len = value.len() / entries.len();
+        assert_eq!(
+            dma_ranges(&value[..MAX_DMA_WINDOWS * entry_len], 1, 2, 1).map(Iterator::count),
+            Some(MAX_DMA_WINDOWS)
+        );
+        assert!(dma_ranges(&value, 1, 2, 1).is_none());
+    }
+
+    /// A window ending past the address space, on the device's own bus or
+    /// once a bus has rebased it, is refused rather than wrapped.
+    #[test]
+    fn a_window_ending_past_the_address_space_is_refused() {
+        let ranges = scb_entry(0x0, 0xffff_ffff_ffff_f000, 0x2000);
+        let level = |ranges| BusLevel {
+            addr_cells: 2,
+            size_cells: 2,
+            ranges,
+            dma_ranges: None,
+        };
+        let levels = [level(None), level(Some(&ranges[..]))];
+        assert_eq!(
+            translate(&levels, 1, u64::MAX - 0x1fff, 0x1000),
+            Some(u64::MAX - 0x1fff)
+        );
+        assert_eq!(translate(&levels, 1, u64::MAX - 0xfff, 0x1000), None);
+        assert_eq!(
+            translate(&levels, 2, 0x0, 0x800),
+            Some(0xffff_ffff_ffff_f000)
+        );
+        assert_eq!(
+            translate(&levels, 2, 0x0, 0x1000),
+            None,
+            "rebased past the end"
+        );
+    }
+
+    #[test]
+    fn a_reg_index_past_the_last_entry_is_refused() {
+        let mut b = FdtWriter::new();
+        b.begin_node("");
+        b.prop_u32("#address-cells", 1);
+        b.prop_u32("#size-cells", 1);
+        b.begin_node("dev@1000");
+        b.prop_cells("reg", &[0x1000, 0x100]);
+        b.end_node();
+        b.end_node();
+        let blob = b.build();
+        let fdt = Fdt::new(&blob).expect("valid fdt");
+        let mut walk = placed_nodes(&fdt);
+        assert!(walk.nth(1).is_some_and(|dev| dev.is_ok()));
+        assert_eq!(walk.reg(0), Some((0x1000, 0x100)));
+        for index in [1, usize::MAX / 4, usize::MAX] {
+            assert_eq!(walk.reg(index), None, "{index}");
+        }
+    }
+
+    /// Both walks hand a node the bus state of every depth down to its own.
+    #[test]
+    fn the_walks_hand_a_node_the_bus_state_down_to_its_own() {
+        let mut b = FdtWriter::new();
+        b.begin_node("");
+        b.prop_u32("#address-cells", 2);
+        b.begin_node("bus");
+        b.prop_u32("#address-cells", 1);
+        b.begin_node("dev");
+        b.prop_u32("#address-cells", 3);
+        b.end_node();
+        b.end_node();
+        b.end_node();
+        let blob = b.build();
+        let fdt = Fdt::new(&blob).expect("valid fdt");
+        let own = |levels: &[BusLevel<'_>]| (levels.len(), levels.last().map(|own| own.addr_cells));
+        let mut scanned = Vec::new();
+        scan_translated(&fdt, |node, levels, _| {
+            scanned.push((node.name(), own(levels)));
+            None::<()>
+        });
+        assert_eq!(
+            scanned,
+            [(&b"bus"[..], (2, Some(1))), (b"dev", (3, Some(3)))]
+        );
+        let mut walk = placed_nodes(&fdt);
+        let mut placed = vec![(&b"-"[..], own(walk.levels()))];
+        while let Some(node) = walk.next() {
+            placed.push((node.expect("well formed").name(), own(walk.levels())));
+        }
+        assert_eq!(
+            placed,
+            [
+                (&b"-"[..], (1, Some(2))),
+                (b"", (1, Some(2))),
+                (b"bus", (2, Some(1))),
+                (b"dev", (3, Some(3))),
+            ]
+        );
     }
 }

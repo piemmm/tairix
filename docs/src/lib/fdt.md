@@ -23,7 +23,16 @@ provider's cell count, an id map (`iommu-map`, `msi-map`), a translation
 unit's specifier and the windows it keeps, a consumer's regulator supply, a
 linear calibration the thermal zones reading a single-channel sensor alone
 agree on (`thermal::sensor_coefficients`), and address translation through `ranges`
-and `dma-ranges`.
+and `dma-ranges`. A `reg` window crosses a bus only whole, since its tail
+would otherwise land wherever the bus maps its next entry, and never ends
+past the address space. An absent `dma-ranges` passes addresses through and
+a declared one is always honoured, the root's included; one listing more
+than `MAX_DMA_WINDOWS` entries, or two sending one bus address to different
+places, maps nothing. A PCI host bridge's forwarded windows
+(`pci::bridge_windows`) are translated the same way. `placed_nodes` walks
+the operational nodes with the buses above each, so a consumer reads the
+node last yielded's registers and DMA reach the one way discovery does, and
+nothing stays placed once the walk ends.
 
 ## Writing
 

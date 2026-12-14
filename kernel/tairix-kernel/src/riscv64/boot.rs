@@ -1517,18 +1517,16 @@ fn seed_hardware_tree(
         tairix_drv_bus_mmio::virtio_mmio_bus_from_dtb(dtb_bytes, |at, _| Some(at as *const u32))
     };
     if let (Ok(bus), Ok(slots)) = (probe, Fdt::new(dtb_bytes)) {
+        let convention =
+            <tairix_arch_riscv64::platform::Riscv64Fdt as FdtPlatform>::DEFAULT_DMA_COHERENCE;
         // Read before the probes add nodes of their own.
-        let dma = crate::iommu_fdt::SlotDma::read(
-            &slots,
-            sink.nodes(),
-            <tairix_arch_riscv64::platform::Riscv64Fdt as FdtPlatform>::DEFAULT_DMA_COHERENCE,
-        );
+        let dma = crate::iommu_fdt::SlotDma::read(&slots, sink.nodes(), convention);
         // A slot whose line cannot be resolved is left undiscovered.
         let platform =
             <tairix_arch_riscv64::platform::Riscv64Fdt as FdtPlatform>::from_tree(&slots);
         let slot_irq = |slot_base: u64| {
-            let slot = crate::hwdiscovery::virtio_mmio_slot(&slots, slot_base)?;
-            platform.node_line(&slot).map(|line| line.line)
+            let slot = crate::iommu_fdt::slot(&slots, slot_base, convention)?;
+            platform.node_line(&slot.node).map(|line| line.line)
         };
         // An enumeration error leaves the affected nodes undiscovered rather
         // than aborting the boot.

@@ -9,7 +9,7 @@
 //! Reference: Intel Virtualization Technology for Directed I/O, Architecture
 //! Specification, rev. 4.1, chapter 8.
 
-use crate::acpi::unit_dma;
+use crate::dma_grant;
 use tairix_abi::{
     HwDeviceClass, HwMatchKey, HwNode, HwProperty, HwResource, IommuReservedWindow, ReservedAccess,
     HW_NODE_ROOT_ID,
@@ -618,7 +618,7 @@ pub fn emit_unit_nodes<'w>(
             .and_then(|()| {
                 node.push_resource(HwResource::mmio(unit.register_base(), unit.register_len()))
             })
-            .and_then(|()| node.push_resource(unit_dma()))
+            .and_then(|()| node.push_resource(dma_grant()))
             .and_then(|()| {
                 node.push_resource(HwResource::property(
                     HwProperty::PhysicalAddressBits,

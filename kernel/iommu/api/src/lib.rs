@@ -74,7 +74,7 @@ pub use rings::FrameRings;
 pub use tairix_abi::driver::virtio_pci::VirtioPciWindows;
 pub use unit::{
     Access, Clock, DomainId, DomainShape, FaultRoute, IntegratedUnit, IommuError, IommuUnit, Reach,
-    Signalling, Stage, TableCoherence, Tables, UnitFunction, UnitProfile,
+    Signalling, Stage, TableCoherence, Tables, UnitFunction, UnitProfile, UNBOUNDED_BUS,
 };
 
 /// Bytes in one table frame of the HAL's entries.

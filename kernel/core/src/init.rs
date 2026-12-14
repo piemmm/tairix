@@ -3153,7 +3153,9 @@ fn refusal_outcome(refusal: crate::iommu::Refusal) -> &'static str {
     match refusal {
         crate::iommu::Refusal::Unmatched => "unmatched",
         crate::iommu::Refusal::NoRegisters => "no_registers",
+        crate::iommu::Refusal::NoDmaWindow => "no_dma_window",
         crate::iommu::Refusal::Unsnooped => "unsnooped",
+        crate::iommu::Refusal::NoWidth => "no_width",
         crate::iommu::Refusal::Unheld => "unheld",
         crate::iommu::Refusal::Unit(err) => unit_refusal(err),
     }
@@ -3492,6 +3494,28 @@ mod tests {
     use alloc::sync::Arc;
     use tairix_kernel_mem::{BootMemoryMap, MemoryRegion, PhysAddr, RegionKind, PAGE_SIZE};
     use tairix_log::Level;
+
+    /// A stranded unit is audited with the outcome its record documents for
+    /// its refusal, each cause its own.
+    #[test]
+    fn a_stranded_unit_is_audited_with_the_outcome_naming_its_refusal() {
+        use crate::iommu::Refusal;
+        use tairix_kernel_iommu_api::IommuError;
+        for (refusal, outcome) in [
+            (Refusal::Unmatched, "unmatched"),
+            (Refusal::NoRegisters, "no_registers"),
+            (Refusal::NoDmaWindow, "no_dma_window"),
+            (Refusal::Unsnooped, "unsnooped"),
+            (Refusal::NoWidth, "no_width"),
+            (Refusal::Unheld, "unheld"),
+            (Refusal::Unit(IommuError::Exhausted), "exhausted"),
+            (Refusal::Unit(IommuError::Unconfirmed), "unconfirmed"),
+            (Refusal::Unit(IommuError::Hardware), "hardware"),
+            (Refusal::Unit(IommuError::OutOfRange), "refused"),
+        ] {
+            assert_eq!(refusal_outcome(refusal), outcome, "{refusal:?}");
+        }
+    }
 
     /// A refusal keeps the raw status the port's start mechanism gave, which
     /// the HAL promises the audit log, and names none where it gave none.

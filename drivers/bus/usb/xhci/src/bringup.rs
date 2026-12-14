@@ -32,7 +32,7 @@
 //! [`DriverError::DeviceFault`], which is exactly the on-metal boundary. The
 //! live controller bring-up is the on-metal acceptance item.
 
-use tairix_abi::hwtree::{HwResource, HwResourceKind};
+use tairix_abi::hwtree::{dma_carve_window, HwResource};
 use tairix_abi::{CapabilityId, DriverError, DriverHost, MmioMapper, RegisterWindow};
 use tairix_usb::device::UsbHost;
 use tairix_usb::{SlabBank, Xhci, XhciOpenStage, DEFAULT_POLL_BUDGET};
@@ -73,14 +73,15 @@ pub struct ControllerResources {
 /// Derive the [`ControllerResources`] from the [`HwResource`] grants the
 /// kernel minted for this HCD process.
 ///
-/// Exactly one mappable register window — an [`HwResourceKind::Mmio`] window
-/// (CPU/identity space) or an [`HwResourceKind::BusWindow`] (outbound
+/// Exactly one mappable register window — an
+/// [`Mmio`](tairix_abi::HwResourceKind::Mmio) window (CPU/identity space) or a
+/// [`BusWindow`](tairix_abi::HwResourceKind::BusWindow) (outbound
 /// PCIe-bus space, addressed by its far-side `translated_base`) — supplies the
-/// BAR `bar_base`/`bar_len`. Exactly one [`HwResourceKind::Dma`] constraint
-/// supplies the aperture bound: its device-visible exclusive top is the
-/// far-side base plus extent for a translated inbound viewport, or its
-/// `addr_limit` for an untranslated constraint, where a zero `addr_limit`
-/// declares none. Any other resource (an IRQ
+/// BAR `bar_base`/`bar_len`. The window its DMA buffers are carved under
+/// ([`dma_carve_window`]) supplies the aperture bound: its device-visible
+/// exclusive top is the far-side base plus extent for a translated inbound
+/// viewport, or its `addr_limit` for an untranslated constraint, where a zero
+/// `addr_limit` declares none. Any other resource (an IRQ
 /// line, the URB endpoint/shared-region grants the HCD itself mints later) is
 /// ignored here — this derive maps only the BAR and carves only the DMA
 /// region.
@@ -91,61 +92,47 @@ pub struct ControllerResources {
 ///
 /// * [`DriverError::NotFound`] if no register-window grant or no DMA grant is
 ///   present.
-/// * [`DriverError::Unsupported`] if more than one register-window grant or
-///   more than one DMA grant is present (an ambiguous delivery — a packaging
-///   defect the HCD refuses rather than picking one).
+/// * [`DriverError::Unsupported`] if more than one register-window grant is
+///   present (an ambiguous delivery — a packaging defect the HCD refuses
+///   rather than picking one).
 /// * [`DriverError::OutOfRange`] for a zero-length BAR, a BAR length past
 ///   `usize`, or a translated DMA aperture whose far-side top overflows.
 pub fn derive_controller_resources<'a, I>(resources: I) -> Result<ControllerResources, DriverError>
 where
     I: IntoIterator<Item = &'a HwResource>,
+    I::IntoIter: Clone,
 {
+    let resources = resources.into_iter();
     let mut bar: Option<(u64, u64)> = None;
-    let mut aperture: Option<Option<u64>> = None;
-    for resource in resources {
-        // The register-window base (CPU `base` for an `Mmio` window, far-side
-        // `translated_base` for a `BusWindow`) is the one definition in
-        // `HwResource::register_window_base`, so this driver does not
-        // re-decide it.
+    // The register-window base (CPU `base` for an `Mmio` window, far-side
+    // `translated_base` for a `BusWindow`) is the one definition in
+    // `HwResource::register_window_base`, so this driver does not re-decide it.
+    for resource in resources.clone() {
         if let Some(base) = resource.register_window_base() {
             if bar.is_some() {
                 return Err(DriverError::Unsupported);
             }
             bar = Some((base, resource.length()));
-            continue;
         }
-        if resource.kind() == Some(HwResourceKind::Dma) {
-            if aperture.is_some() {
-                return Err(DriverError::Unsupported);
-            }
-            // A translated inbound viewport's device-visible window is
-            // `[translated_base, translated_base + len)`, so its exclusive top
-            // is the far-side base plus extent; an untranslated constraint's
-            // `addr_limit` (stored as `base`) is already the device-visible
-            // exclusive top.
-            let top = if resource.is_translated_dma_window() {
-                Some(
-                    resource
-                        .translated_base()
-                        .checked_add(resource.length())
-                        .ok_or(DriverError::OutOfRange)?,
-                )
-            } else {
-                // `HwResource::dma(0, 0, ..)` is "no constraint declared", not
-                // an aperture ending at address zero.
-                (resource.base() != 0).then_some(resource.base())
-            };
-            aperture = Some(top);
-        }
-        // An IRQ line, an endpoint/shared grant, or an unknown kind is not part
-        // of this derive (validate the kind).
     }
     let (bar_base, bar_len) = bar.ok_or(DriverError::NotFound)?;
     let bar_len = usize::try_from(bar_len).map_err(|_| DriverError::OutOfRange)?;
     if bar_len == 0 {
         return Err(DriverError::OutOfRange);
     }
-    let dma_aperture_top = aperture.ok_or(DriverError::NotFound)?;
+    let window = dma_carve_window(resources).ok_or(DriverError::NotFound)?;
+    let dma_aperture_top = if window.is_translated_dma_window() {
+        Some(
+            window
+                .translated_base()
+                .checked_add(window.length())
+                .ok_or(DriverError::OutOfRange)?,
+        )
+    } else {
+        // `HwResource::dma(0, 0, ..)` is "no constraint declared", not an
+        // aperture ending at address zero.
+        (window.base() != 0).then_some(window.base())
+    };
     Ok(ControllerResources {
         bar_base,
         bar_len,

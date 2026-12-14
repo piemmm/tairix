@@ -23,7 +23,7 @@ use tairix_abi::driver::dmaengine::{
 };
 use tairix_abi::hwlink::LinkRequest;
 use tairix_abi::hwlink::RegionGrant;
-use tairix_abi::hwtree::HwResource;
+use tairix_abi::hwtree::{HwResource, HwResourceKind};
 use tairix_abi::time::Duration64;
 use tairix_abi::{DriverError, Errno, ProcId};
 use tairix_drvrt::{refusal, SupplierHost};
@@ -232,9 +232,9 @@ impl<E: DmaEngine, S: SupplierHost, H: ControllerHost> Controller<E, S, H> {
     /// The endpoint `endpoint` for `engine`, asking about its callers through
     /// `supplier`, resetting every channel set in
     /// `owned` and serving those set in `usable`, and translating FIFOs only
-    /// through `peripheral_window`, the translated window covering the
-    /// controller's own registers: a held region some other window reaches is
-    /// memory, not a FIFO.
+    /// through `peripheral_window`, the window reaching the controller's own
+    /// registers: a held region some other window reaches is memory, not a
+    /// FIFO.
     ///
     /// Every owned channel is reset first, served or not, so a chain an
     /// earlier instance left running is stopped before any memory it could
@@ -742,10 +742,10 @@ impl<E: DmaEngine, S: SupplierHost, H: ControllerHost> Controller<E, S, H> {
     }
 }
 
-/// The node's translated windows, each walk of them what `windows` answers,
-/// as the engines use them: the narrowest covering the controller's own
-/// registers at `[base, base + len)`, through which they reach peripherals,
-/// and the first other, through which they reach memory.
+/// The node's DMA windows among `resources`, each walk of them what
+/// `resources` answers, as the engines use them: the narrowest reaching the
+/// controller's own registers at `[base, base + len)`, through which they
+/// reach peripherals, and the first other, through which they reach memory.
 ///
 /// A memory window may span the registers too — a bus mapping all memory one
 /// to one beside a separate peripheral aperture — so covering them is not
@@ -753,16 +753,28 @@ impl<E: DmaEngine, S: SupplierHost, H: ControllerHost> Controller<E, S, H> {
 /// narrower.
 #[must_use]
 pub fn split_windows<'r, I: Iterator<Item = &'r HwResource>>(
-    windows: impl Fn() -> I,
+    resources: impl Fn() -> I,
     base: u64,
     len: u64,
 ) -> (Option<HwResource>, Option<HwResource>) {
+    let windows = || resources().filter(|r| r.kind() == Some(HwResourceKind::Dma));
     let peripheral = windows()
         .filter(|window| window.dma_bus_address(base, len).is_some())
-        .min_by_key(|window| window.length())
+        .min_by_key(|window| cpu_span(window))
         .copied();
     let memory = windows()
         .find(|window| Some(**window) != peripheral)
         .copied();
     (peripheral, memory)
+}
+
+/// How much of the CPU's address space the DMA `window` reaches: a translated
+/// window its extent, an untranslated one everything below its limit, or
+/// everything where it states none.
+fn cpu_span(window: &HwResource) -> u64 {
+    match (window.is_translated_dma_window(), window.base()) {
+        (true, _) => window.length(),
+        (false, 0) => u64::MAX,
+        (false, limit) => limit,
+    }
 }

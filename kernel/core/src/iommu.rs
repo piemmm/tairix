@@ -47,8 +47,8 @@ use tairix_abi::sysinfo::{
     DmaUnitRecord, DmaUnitState,
 };
 use tairix_abi::{
-    DmaCoherence, Errno, HwMatchKey, HwNode, HwProperty, HwResource, HwResourceKind,
-    IommuReservedWindow, IommuStreams, RegisterWindow, ReservedAccess, HW_NODE_MAX_RESOURCES,
+    DmaCoherence, Errno, HwMatchKey, HwNode, HwProperty, HwResourceKind, IommuReservedWindow,
+    IommuStreams, RegisterWindow, ReservedAccess, HW_NODE_MAX_RESOURCES,
 };
 use tairix_arch_api::{DeviceReset, PageTableFrames};
 use tairix_collections::{HashMap, SmallVec};
@@ -57,13 +57,14 @@ use tairix_hash::BuildFastHash;
 use tairix_inline::ArrayVec;
 use tairix_kernel_iommu_api::{
     Access, Clock, Domain, FaultBudget, FrameRun, IdentityWindow, IntegratedUnit, IommuError,
-    IommuUnit, Signalling, Stage, TableCoherence, Tables, IO_PAGE_SIZE,
+    IommuUnit, Signalling, Stage, TableCoherence, Tables, IO_PAGE_SIZE, UNBOUNDED_BUS,
 };
 use tairix_kernel_mem::{AllocError, Chunks, DeviceTranslation, DmaCustody, DmaError, FrameBlock};
 use tairix_log::{Field, FieldValue, Level, Sink};
 use tairix_sync::SpinLock;
 
 use crate::audit::{emit, AuditEvent};
+use crate::devres::node_window;
 use crate::hwtree::HwTreeSource;
 
 mod deferred;
@@ -239,9 +240,16 @@ pub enum Refusal {
     Unmatched,
     /// Its node names no register window, or one the port cannot map.
     NoRegisters,
+    /// Its node grants it no one window it masters memory through
+    /// untranslated: what it walks and writes is named by physical address,
+    /// which a bus that moves or splits its window would misdirect.
+    NoDmaWindow,
     /// Its node does not say it snoops the CPU's caches, through which every
     /// family writes its tables and reads its queues and records.
     Unsnooped,
+    /// Its platform states no width for the physical addresses it names, and
+    /// its registers state none either.
+    NoWidth,
     /// Its family could not take it over or enable it.
     Unit(IommuError),
     /// It is part of its master, whose reset — which turns it off — no
@@ -249,14 +257,17 @@ pub enum Refusal {
     Unheld,
 }
 
-/// Whether a unit's node states that its own DMA snoops the CPU's caches, and
-/// states nothing else.
-fn snoops(node: &HwNode) -> bool {
-    let mut stated = node
-        .resources()
-        .iter()
-        .filter_map(HwResource::dma_coherence);
-    stated.next() == Some(DmaCoherence::Snooped) && stated.all(|c| c == DmaCoherence::Snooped)
+/// The limit its bus carries `node`'s unit's DMA up to, and that DMA's
+/// coherence: those of the one window its node grants it untranslated.
+fn bus_grant(node: &HwNode) -> Result<(u64, DmaCoherence), Refusal> {
+    let grant = node_window(node)
+        .filter(|grant| !grant.translated)
+        .ok_or(Refusal::NoDmaWindow)?;
+    let limit = match grant.addr_limit {
+        0 => UNBOUNDED_BUS,
+        limit => limit,
+    };
+    Ok((limit, grant.coherence))
 }
 
 /// The width its platform states for the physical addresses `node`'s unit
@@ -265,7 +276,7 @@ fn snoops(node: &HwNode) -> bool {
 fn stated_width(node: &HwNode) -> Result<u32, Refusal> {
     node.property(HwProperty::PhysicalAddressBits)
         .and_then(|bits| u32::try_from(bits).ok())
-        .ok_or(Refusal::Unit(IommuError::OutOfRange))
+        .ok_or(Refusal::NoWidth)
 }
 
 /// Whether `node` is a device a unit inside it translates: what discovery
@@ -339,17 +350,18 @@ fn held_line(
     )
 }
 
-/// Take over the unit inside master `node`: the page of its window the
-/// family names, mapped for the kernel; the master held through the reset
-/// the kernel holds for it; its tables written back, its walks not snooping.
-fn integrated_unit(node: &HwNode, env: &UnitEnv<'_>) -> Result<Unit, Refusal> {
+/// Take over the unit inside master `node`, whose walks cross the master's
+/// bus up to `bus_limit`: the page of its window the family names, mapped
+/// for the kernel; the master held through the reset the kernel holds for
+/// it; its tables written back, its walks not snooping.
+fn integrated_unit(node: &HwNode, env: &UnitEnv<'_>, bus_limit: u64) -> Result<Unit, Refusal> {
     let window = integrated_window(node).ok_or(Refusal::NoRegisters)?;
     let coherence = env.coherence.ok_or(Refusal::Unsnooped)?;
     let reset = env.reset.ok_or(Refusal::Unheld)?;
     let line = held_line(node, env, reset).ok_or(Refusal::Unheld)?;
     let registers = map_registers(env, window.start, window.end - window.start)?;
     let unit = tairix_kernel_iommu_v3d::V3dUnit::new(
-        registers, env.frames, coherence, env.clock, reset, line,
+        registers, env.frames, coherence, env.clock, reset, line, bus_limit,
     )
     .and_then(kept)
     .map_err(Refusal::Unit)?;
@@ -371,10 +383,11 @@ fn integrated_unit(node: &HwNode, env: &UnitEnv<'_>) -> Result<Unit, Refusal> {
 /// The [`Refusal`] saying why the unit stays untranslated.
 pub fn take_over(node: &HwNode, env: &UnitEnv<'_>) -> Result<Unit, Refusal> {
     let family = family_of(node)?;
+    let (bus_limit, coherence) = bus_grant(node)?;
     if family == DmaUnitFamily::V3d {
-        return integrated_unit(node, env);
+        return integrated_unit(node, env, bus_limit);
     }
-    if !snoops(node) {
+    if coherence != DmaCoherence::Snooped {
         return Err(Refusal::Unsnooped);
     }
     let mut reserved = Vec::new();
@@ -405,6 +418,7 @@ pub fn take_over(node: &HwNode, env: &UnitEnv<'_>) -> Result<Unit, Refusal> {
                 env.coherence,
                 env.clock,
                 width,
+                bus_limit,
             )
             .and_then(kept)
         }
@@ -417,6 +431,7 @@ pub fn take_over(node: &HwNode, env: &UnitEnv<'_>) -> Result<Unit, Refusal> {
                 env.clock,
                 function,
                 width,
+                bus_limit,
             )
             .and_then(kept)
         }
@@ -424,6 +439,7 @@ pub fn take_over(node: &HwNode, env: &UnitEnv<'_>) -> Result<Unit, Refusal> {
             first_window(node, env)?,
             env.frames,
             env.clock,
+            bus_limit,
         )
         .and_then(kept),
         DmaUnitFamily::Riscv => tairix_kernel_iommu_riscv::RiscvUnit::new(
@@ -432,9 +448,10 @@ pub fn take_over(node: &HwNode, env: &UnitEnv<'_>) -> Result<Unit, Refusal> {
             env.coherence,
             env.clock,
             signalling,
+            bus_limit,
         )
         .and_then(kept),
-        DmaUnitFamily::VirtioPci => return virtio_function(node, env, reserved, faults),
+        DmaUnitFamily::VirtioPci => return virtio_function(node, env, reserved, faults, bus_limit),
         DmaUnitFamily::VirtioMmio => {
             let window = first_window(node, env)?;
             let transport = tairix_virtio::MmioTransport::new(window)
@@ -453,6 +470,7 @@ pub fn take_over(node: &HwNode, env: &UnitEnv<'_>) -> Result<Unit, Refusal> {
                 env.clock,
                 None,
                 Signalling::Wired,
+                bus_limit,
             )
             .and_then(kept)
         }
@@ -541,12 +559,13 @@ fn map_registers(env: &UnitEnv<'_>, base: u64, length: u64) -> Result<RegisterWi
 /// guards from every process, mapped for the kernel; its own bus mastering
 /// on, its queues being its DMA; and its interrupt raised on the line
 /// `faults` names, else through its MSI-X entry where it has one, else on its
-/// pin, which nothing hears.
+/// pin, which nothing hears. Its queues cross its bus up to `bus_limit`.
 fn virtio_function(
     node: &HwNode,
     env: &UnitEnv<'_>,
     reserved: Vec<IommuReservedWindow>,
     faults: Option<WiredFaults>,
+    bus_limit: u64,
 ) -> Result<Unit, Refusal> {
     let function = env.function.ok_or(Refusal::NoRegisters)?;
     let address = node.address();
@@ -591,6 +610,7 @@ fn virtio_function(
         env.clock,
         Some((function, address)),
         signalling,
+        bus_limit,
     )
     .and_then(kept)
     .map_err(|err| {
@@ -673,9 +693,12 @@ impl Stranded {
     pub fn of(node: &HwNode, refusal: Refusal) -> Self {
         let family = match refusal {
             Refusal::Unmatched => Err(refusal),
-            Refusal::NoRegisters | Refusal::Unsnooped | Refusal::Unit(_) | Refusal::Unheld => {
-                family_of(node)
-            }
+            Refusal::NoRegisters
+            | Refusal::NoDmaWindow
+            | Refusal::Unsnooped
+            | Refusal::NoWidth
+            | Refusal::Unit(_)
+            | Refusal::Unheld => family_of(node),
         };
         Self {
             node: node.id(),
@@ -2236,7 +2259,9 @@ impl Translation {
                     state: match stranded.refusal {
                         Refusal::Unmatched => DmaUnitState::Unmatched,
                         Refusal::NoRegisters => DmaUnitState::NoRegisters,
+                        Refusal::NoDmaWindow => DmaUnitState::NoDmaWindow,
                         Refusal::Unsnooped => DmaUnitState::Unsnooped,
+                        Refusal::NoWidth => DmaUnitState::NoWidth,
                         Refusal::Unit(_) => DmaUnitState::Failed,
                         Refusal::Unheld => DmaUnitState::Unheld,
                     },

@@ -11,9 +11,10 @@ use tairix_arch_api::PageTableFrames;
 use tairix_arch_riscv64::fdt::supervisor_aia;
 use tairix_arch_riscv64::imsic::{HartFile, Imsic, InterruptFile};
 use tairix_arch_riscv64::trap;
+use tairix_fdt::{placed_nodes, DmaReach};
 use tairix_itest_heap_frames::heap_pool;
 use tairix_itest_port_kernel::Boot;
-use tairix_kernel_iommu_api::{Clock, IommuUnit, Notice, Signalling};
+use tairix_kernel_iommu_api::{Clock, IommuUnit, Notice, Signalling, UNBOUNDED_BUS};
 use tairix_kernel_iommu_riscv::RiscvUnit;
 use tairix_kernel_mem::FrameTableSource;
 use tairix_test_msi_vertical::{
@@ -115,14 +116,18 @@ fn run(boot: Boot) -> Result<(), Refusal> {
     // source is armed.
     unsafe { trap::init_traps() };
 
-    let unit = fdt
-        .operational_nodes()
-        .map_while(Result::ok)
-        .find(|node| node.is_compatible("riscv,iommu"))
-        .and_then(|node| {
-            let reg = node.property("reg")?;
-            Some((reg.read_be_u64(0).ok()?, reg.read_be_u64(8).ok()?))
-        });
+    let mut walk = placed_nodes(&fdt);
+    let mut unit = None;
+    while let Some(Ok(node)) = walk.next() {
+        // The kernel bounds a unit's bus by its node's untranslated window, so
+        // `UNBOUNDED_BUS` holds only where the tree passes addresses through.
+        if node.is_compatible("riscv,iommu") {
+            unit = walk
+                .reg(0)
+                .filter(|_| walk.reach() == Some(DmaReach::IDENTITY));
+            break;
+        }
+    }
     let regs = unit
         .and_then(|(base, len)| Physical.map_window(base, usize::try_from(len).ok()?).ok())
         .ok_or_else(|| discovery("iommu"))?;
@@ -134,7 +139,7 @@ fn run(boot: Boot) -> Result<(), Refusal> {
     let pool = heap_pool(TABLE_FRAMES).ok_or_else(|| bring_up("table frames"))?;
     let tables: &'static FrameTableSource =
         Box::leak(Box::new(FrameTableSource::new(pool.frames(), pool)));
-    let unit = RiscvUnit::new(regs, tables, None, clock, Signalling::Wired)
+    let unit = RiscvUnit::new(regs, tables, None, clock, Signalling::Wired, UNBOUNDED_BUS)
         .map_err(|_| bring_up("iommu"))?;
     let files = unit
         .message_files()

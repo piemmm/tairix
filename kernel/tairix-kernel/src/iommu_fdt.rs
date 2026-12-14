@@ -10,11 +10,11 @@ use tairix_abi::{
     DmaCoherence, HwNode, HwProperty, HwResource, HwResourceKind, IommuGroup, IommuReservedWindow,
     IommuStreams, ReservedAccess, HW_NODE_MAX_RESOURCES,
 };
-use tairix_arch_api::fdtwalk::{emitted, provider, Provider};
+use tairix_arch_api::fdtwalk::{emitted, provider, reach_grants, Provider};
 use tairix_arch_api::HwNodeSink;
 use tairix_fdt::iommu::{each_iommu_address, iommu_cells};
 use tairix_fdt::pci::each_pci_host;
-use tairix_fdt::{Fdt, IdMap, IdMapEntry, Node};
+use tairix_fdt::{DmaReach, Fdt, IdMap, IdMapEntry, Node};
 use tairix_log::{Event, Field, FieldValue, Level, Sink};
 use tairix_pci::topology::Topology;
 
@@ -710,14 +710,51 @@ fn described(entry: &HwNode) -> bool {
     })
 }
 
-/// How the DMA of the device in the operational slot at `base` meets the
-/// CPU's caches, on an architecture whose masters are `convention` where no
-/// node says; [`None`] for no such slot.
+/// One operational virtio-mmio slot, as the walk reads it.
+pub struct Slot<'a> {
+    id: u32,
+    /// Its node.
+    pub node: Node<'a>,
+    /// Its register base.
+    pub base: u64,
+    /// Where its device reaches memory by DMA; [`None`] where its buses map
+    /// nothing.
+    pub reach: Option<DmaReach>,
+    /// How that DMA meets the CPU's caches.
+    pub coherence: DmaCoherence,
+}
+
+/// Every operational virtio-mmio slot of `fdt` whose register base is
+/// `wanted`, on an architecture whose masters are `convention` where no node
+/// says.
+fn slots<'a>(
+    fdt: &Fdt<'a>,
+    convention: DmaCoherence,
+    wanted: impl Fn(u64) -> bool,
+) -> impl Iterator<Item = Slot<'a>> {
+    let mut walk = emitted(fdt);
+    core::iter::from_fn(move || loop {
+        let (id, node, stated) = walk.next()?;
+        if let Some(base) = virtio_mmio_slot_base(walk.placed()).filter(|&base| wanted(base)) {
+            return Some(Slot {
+                id,
+                node,
+                base,
+                reach: walk.placed().reach(),
+                coherence: stated.unwrap_or(convention),
+            });
+        }
+    })
+}
+
+/// The operational slot at `base` in `fdt`, on an architecture whose masters
+/// are `convention` where no node says; [`None`] where no one slot is, as two
+/// slots naming one register window describe no one device.
 #[must_use]
-pub fn slot_coherence(fdt: &Fdt<'_>, base: u64, convention: DmaCoherence) -> Option<DmaCoherence> {
-    emitted(fdt)
-        .find(|(_, node, _)| virtio_mmio_slot_base(node) == Some(base))
-        .map(|(_, _, stated)| stated.unwrap_or(convention))
+pub fn slot<'a>(fdt: &Fdt<'a>, base: u64, convention: DmaCoherence) -> Option<Slot<'a>> {
+    let mut at_base = slots(fdt, convention, |at| at == base);
+    let slot = at_base.next()?;
+    at_base.next().is_none().then_some(slot)
 }
 
 /// What the device the virtio-mmio probe finds in each slot masters DMA as:
@@ -726,19 +763,11 @@ pub fn slot_coherence(fdt: &Fdt<'_>, base: u64, convention: DmaCoherence) -> Opt
 pub struct SlotDma {
     /// Each translated slot's streams, by its register base.
     streams: Vec<(u64, IommuStreams)>,
-    /// The slots naming units whose DMA the walk could not describe; [`None`]
-    /// when the slots could not be recorded, which leaves every slot so.
+    /// The slots whose DMA the walk could not describe; [`None`] when the
+    /// slots could not be recorded, which leaves every slot so.
     undescribed: Option<Vec<u64>>,
-    coherence: SlotCoherence,
-}
-
-/// How the slots' DMA meets the CPU's caches.
-enum SlotCoherence {
-    /// Each operational slot's, by its register base.
-    Listed(Vec<(u64, DmaCoherence)>),
-    /// Every slot's alike.
-    #[cfg(test)]
-    Every(DmaCoherence),
+    /// Each slot's DMA grants, by its register base.
+    grants: Vec<(u64, HwResource)>,
 }
 
 /// A slot whose DMA the tree cannot describe: its device masters none.
@@ -754,53 +783,62 @@ impl SlotDma {
         Self::record(fdt, nodes, convention).unwrap_or(Self {
             streams: Vec::new(),
             undescribed: None,
-            coherence: SlotCoherence::Listed(Vec::new()),
+            grants: Vec::new(),
         })
     }
 
     fn record(fdt: &Fdt<'_>, nodes: &[HwNode], convention: DmaCoherence) -> Option<Self> {
         let mut streams = Vec::new();
         let mut undescribed = Vec::new();
-        let mut coherence = Vec::new();
-        for (id, node, stated) in emitted(fdt) {
-            let Some(base) = virtio_mmio_slot_base(&node) else {
-                continue;
-            };
-            coherence.try_reserve(1).ok()?;
-            coherence.push((base, stated.unwrap_or(convention)));
-            if !names_units(&node) {
+        let mut grants = Vec::new();
+        let mut bases = Vec::new();
+        for slot in slots(fdt, convention, |_| true) {
+            bases.try_reserve(1).ok()?;
+            bases.push(slot.base);
+            for grant in reach_grants(slot.reach.as_ref(), slot.coherence) {
+                grants.try_reserve(1).ok()?;
+                grants.push((slot.base, grant));
+            }
+            if !names_units(&slot.node) {
                 continue;
             }
-            let entry = walked(nodes, id).map(|at| &nodes[at]);
+            let entry = walked(nodes, slot.id).map(|at| &nodes[at]);
             let translated = streams.len();
             for range in entry.into_iter().flat_map(streams_of) {
                 streams.try_reserve(1).ok()?;
-                streams.push((base, range));
+                streams.push((slot.base, range));
             }
             if streams.len() == translated && !entry.is_some_and(described) {
                 undescribed.try_reserve(1).ok()?;
-                undescribed.push(base);
+                undescribed.push(slot.base);
             }
         }
+        // Two slots naming one register window describe no one device.
+        bases.sort_unstable();
+        let mut doubled = Vec::new();
+        for run in bases.chunk_by(|a, b| a == b).filter(|run| run.len() > 1) {
+            doubled.try_reserve(1).ok()?;
+            doubled.push(run[0]);
+        }
+        let single = |base: u64| doubled.binary_search(&base).is_err();
+        grants.retain(|&(base, _)| single(base));
+        undescribed.try_reserve(doubled.len()).ok()?;
+        undescribed.extend_from_slice(&doubled);
         Some(Self {
             streams,
             undescribed: Some(undescribed),
-            coherence: SlotCoherence::Listed(coherence),
+            grants,
         })
     }
 
-    /// How the DMA of the device in the slot at `base` meets the CPU's
-    /// caches, or [`None`] for a slot the tree does not list.
-    #[must_use]
-    pub fn coherence(&self, base: u64) -> Option<DmaCoherence> {
-        match &self.coherence {
-            SlotCoherence::Listed(slots) => slots
-                .iter()
-                .find(|&&(at, _)| at == base)
-                .map(|&(_, coherence)| coherence),
-            #[cfg(test)]
-            SlotCoherence::Every(coherence) => Some(*coherence),
-        }
+    /// The DMA grants of the device in the slot at `base`, as its buses reach
+    /// memory ([`reach_grants`]): none for a slot the tree does not list, one
+    /// whose buses map nothing, or one whose base another slot names too.
+    pub fn grants(&self, base: u64) -> impl Iterator<Item = HwResource> + '_ {
+        self.grants
+            .iter()
+            .filter(move |&&(at, _)| at == base)
+            .map(|&(_, grant)| grant)
     }
 
     /// The streams the device in the slot at `base` masters DMA as: none for
@@ -830,29 +868,27 @@ impl SlotDma {
 
 #[cfg(test)]
 impl SlotDma {
-    /// A tree none of whose slots names a unit, every slot snooping.
-    pub(crate) const UNTRANSLATED: Self = Self {
-        streams: Vec::new(),
-        undescribed: Some(Vec::new()),
-        coherence: SlotCoherence::Every(DmaCoherence::Snooped),
-    };
-
-    /// A tree whose slots at `streams`' bases master DMA as those streams,
-    /// whose slots at `undescribed` cannot be described, and every slot of
-    /// which snoops.
-    pub(crate) fn of(streams: Vec<(u64, IommuStreams)>, undescribed: Vec<u64>) -> Self {
+    /// A tree none of whose slots names a unit, the slot at each base of
+    /// `grants` granted those grants and every other slot none.
+    pub(crate) fn granting(grants: Vec<(u64, HwResource)>) -> Self {
         Self {
-            streams,
-            undescribed: Some(undescribed),
-            coherence: SlotCoherence::Every(DmaCoherence::Snooped),
+            streams: Vec::new(),
+            undescribed: Some(Vec::new()),
+            grants,
         }
     }
 
-    /// [`Self::UNTRANSLATED`] with every slot `coherence`.
-    pub(crate) fn every(coherence: DmaCoherence) -> Self {
+    /// This tree with its slots at `streams`' bases mastering DMA as those
+    /// streams, and its slots at `undescribed` undescribed.
+    pub(crate) fn naming_units(
+        self,
+        streams: Vec<(u64, IommuStreams)>,
+        undescribed: Vec<u64>,
+    ) -> Self {
         Self {
-            coherence: SlotCoherence::Every(coherence),
-            ..Self::UNTRANSLATED
+            streams,
+            undescribed: Some(undescribed),
+            ..self
         }
     }
 }

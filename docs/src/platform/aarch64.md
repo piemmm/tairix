@@ -516,7 +516,9 @@ the `fw_cfg`/`ramfb` fallback on the QEMU `virt` board. On the Pi:
   exactly that size. The doorbell base joins the Device-gigapage mask
   inputs, and the boot audit line records `video_console=true/false`.
 - **QEMU `virt` fallback (`ramfb`).** A tree with no mailbox is probed
-  for a `qemu,fw-cfg-mmio` node instead. When QEMU was started with
+  for an operational `qemu,fw-cfg-mmio` node instead, its registers the
+  first `reg` window, translated through the buses above it, that holds the
+  register block (`MmioDma::find`). When QEMU was started with
   `-device ramfb`, `video::configure_ramfb` programs the device's
   scan-out — over the shared `tairix-fwcfg` DMA client (`AGENTS.md`
   §2.2), the same protocol definition the display verticals use — to a
@@ -1397,28 +1399,33 @@ can size:
   supply the board keeps always on, or a delay the record cannot hold, states
   neither, and the card stays at 3.3 V;
 - the BCM2711's V3D GPU (`brcm,2711-v3d`, `plans/GPU.md` GP9.5) — the `Dma`
-  grant its driver makes its contexts of. The GPU issues the addresses its own
-  MMU outputs, which are physical, so only a bus passing them through
-  unchanged carries them: such a bus grants its one window (the Pi 4's
-  `/v3dbus` grants the low 16 GiB), a tree bounding none grants no bound, and
-  a bus rebasing them grants nothing, so the driver ends for want of a grant
-  rather than reach memory at the wrong address; and
+  grant its driver makes its contexts of, which also bounds where its MMU's
+  tables lie (`fdtwalk::physical_master_window`). The GPU issues the
+  addresses its own MMU outputs, which are physical, so only memory its buses
+  pass them to unchanged is reachable: the run from zero they do is its one
+  grant (the Pi 4's `/v3dbus` grants the low 16 GiB), a tree no bus of which
+  translates or bounds an address grants no bound, and buses that pass no
+  memory from zero through unchanged grant nothing, so the unit is not taken
+  over and the driver ends rather than reach memory at the wrong address; and
 - the BCM2711 PCIe host bridge (`brcm,bcm2711-pcie`, PI Stage P10) —
   the host bridge the VL805 xHCI (the USB-A ports) sits behind. It
   carries two windows the VL805 wiring needs, read from the device
   tree, never a board constant (§18.5):
-  - the **inbound-DMA aperture** it grants devices behind it, from the
-    node's `dma-ranges` (`fdt::dma_ranges_aperture`: the 2-cell parent
-    CPU base and size decoded, and the low 64 bits of the 3-cell child
-    PCI address kept as the inbound viewport's far-side base). It is
-    emitted as `HwResource::dma_translated(top, len, pcie_base)` where
-    `top` is the *exclusive* upper bound of the reachable CPU-physical
-    window, `len` its extent, and `pcie_base` the PCIe-space address the
-    inbound viewport is programmed at, carried in the resource's
-    translation field. On a real Pi 4 this viewport is **translating**
-    (`IB MEM 0x0..0x1ffffffff -> 0x4_0000_0000`: a non-zero `pcie_base`),
-    not anchored at PCIe address 0 — so the inbound DMA path is the
-    translated case, not a special one. The `pcie_brcm` wiring forwards
+  - the **inbound-DMA aperture** it grants devices behind it: of the
+    windows its functions reach memory through — the node's own
+    `dma-ranges` composed through every bus above it
+    (`tairix_fdt::dma_reach` one level below the node) — the one from the
+    bottom of memory, where their buffers are placed, else the first, with
+    the low 64 bits of the 3-cell child PCI address as the inbound
+    viewport's far-side base. It is emitted as
+    `HwResource::dma_translated(top, len, pcie_base)` where `top` is the
+    *exclusive* upper bound of the reachable CPU-physical window, `len` its
+    extent, and `pcie_base` the PCIe-space address the inbound viewport is
+    programmed at, carried in the resource's translation field. The Pi 4's
+    firmware tree maps PCIe 0 to CPU 0 for 3 GiB, inside the `/scb` bus's
+    identity window; a tree placing the viewport elsewhere gives a nonzero
+    `pcie_base`, the same translated case, not a special one. The
+    `pcie_brcm` wiring forwards
     this aperture **verbatim** onto the published VL805 node so the
     kernel's grant-coverage check admits it (the `Dma`→`Dma` rule requires
     the identical translation) and the matched driver's `dma_alloc`
@@ -1426,10 +1433,11 @@ can size:
     (`kernel/core::devres::translate_device_addr`); bring-up programs the
     inbound BAR from `pcie_base`/`len`.
   - the **outbound MMIO window** it forwards to PCIe memory space, from
-    the node's `ranges` (`fdt::outbound_mmio_window`: the first
-    memory-space entry's `phys.hi` space code is checked, the 64-bit
-    PCIe base read from `phys.mid`/`phys.lo`, the CPU base and size
-    from the parent cells). It is emitted as
+    the node's `ranges` (`tairix_fdt::pci::bridge_windows`: each entry's
+    `phys.hi` space code is read, its 64-bit PCIe base from
+    `phys.mid`/`phys.lo`, and its CPU window translated whole through every
+    bus above the bridge; the first memory-space window is the one taken).
+    It is emitted as
     `HwResource::bus_window(cpu_base, size, pcie_base)` (CPU
     `0x6_0000_0000` → PCIe `0xC000_0000`, 1 GiB on the Pi 4) — a
     capability-grant request distinct from the controller's own `reg`

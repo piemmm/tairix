@@ -16,6 +16,7 @@ use tairix_arch_aarch64::kernel_arch::clean_invalidate_dcache_range;
 use tairix_arch_aarch64::paging::{AddressSpace as ArchAddressSpace, PageTablePool};
 use tairix_arch_aarch64::platform::Aarch64Fdt;
 use tairix_arch_aarch64::SERIAL_SINK;
+use tairix_arch_api::fdtwalk::FdtPlatform;
 use tairix_fdt::{Fdt, Node};
 use tairix_kernel_core::{CooperativeYield, InitSpawnCtx};
 use tairix_kernel_irq::IrqTable;
@@ -116,10 +117,12 @@ fn wfi_fallback_park(table: &IrqTable, handle: IrqHandle) {
 }
 
 /// The GIC INTID the operational `virtio,mmio` slot at `slot_base` raises,
-/// as [`gic_device_intid`] decodes it; [`None`] when no slot is there or its
-/// `interrupts` specifier is unrepresentable.
+/// as [`gic_device_intid`] decodes it; [`None`] when no one slot is there
+/// ([`crate::iommu_fdt::slot`]) or its `interrupts` specifier is
+/// unrepresentable.
 pub(crate) fn device_spi(fdt: &Fdt<'_>, slot_base: u64) -> Option<u32> {
-    gic_device_intid(&crate::hwdiscovery::virtio_mmio_slot(fdt, slot_base)?)
+    let slot = crate::iommu_fdt::slot(fdt, slot_base, Aarch64Fdt::DEFAULT_DMA_COHERENCE)?;
+    gic_device_intid(&slot.node)
 }
 
 /// Release console 0 to `login` and mark the users-database source

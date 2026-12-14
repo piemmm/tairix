@@ -296,15 +296,17 @@ VL805. The crate performs only the PCIe link bring-up and so never depends
 on another driver crate (`AGENTS.md` §17.4); the VL805 firmware reload is
 the separate `drivers/bus/usb/vl805` device crate's job and the xHCI
 bring-up the separate `drivers/bus/usb/xhci` crate's. Both windows the
-`PcieWindows` carries are device-tree-discovered: the inbound aperture
-from the node's `dma-ranges` (an `HwResource::dma_translated` carrying
-the CPU-reachability top, extent, the inbound PCIe-space base, and whether
-the functions behind it snoop, which the published function's grant carries
-on unchanged) and
-the outbound MMIO window from its `ranges` (an `HwResource::bus_window`
-carrying the CPU base, size, and far-side PCIe base —
-`kernel/arch/aarch64::fdt::{dma_ranges_aperture,outbound_mmio_window}`,
-`AGENTS.md` §18.1).
+`PcieWindows` carries are device-tree-discovered (`AGENTS.md` §18.1): the
+inbound aperture from the node's `dma-ranges` composed through every bus
+above it (`tairix_fdt::dma_reach`), the window from the bottom of memory
+where the functions' buffers are placed, else the first (an
+`HwResource::dma_translated` carrying the CPU-reachability top, extent, the
+inbound PCIe-space base, and whether the functions behind it snoop, which
+the published function's grant carries on unchanged), and the outbound MMIO
+window from its `ranges`, the first memory window
+`tairix_fdt::pci::bridge_windows` translates through every bus above the
+bridge (an `HwResource::bus_window` carrying the CPU base, size, and
+far-side PCIe base).
 
 The whole chain runs in **user space**, decoupled by the hardware tree —
 no driver names another (`AGENTS.md` §17.4 / §4). The kernel boot walk
@@ -340,11 +342,18 @@ single shared device-tree parser in the workspace (`AGENTS.md`
 §2.2): the architecture ports' platform discovery, the QEMU
 verticals, and this driver all walk the `virt` tree through it. It
 validates the FDT header, bounds-checks every read, and never
-panics. The MMIO driver walks every node with `Fdt::nodes`, filters
-on `compatible = "virtio,mmio"` (`Node::is_compatible`), reads
-`reg = <base length>` (`Node::property` + `Property::read_be_u64`),
-then probes the four-register identifier window through the volatile
-reader.
+panics. The MMIO driver walks the operational nodes with
+`tairix_fdt::placed_nodes` and places each slot by the one rule its kernel
+probes share, `tairix_virtio::transport_mmio::slot_window`: a node
+compatible with `virtio,mmio` is a slot, its window is its first `reg` as
+the CPU reaches it (`PlacedNodes::reg`: its bus's cell counts, translated
+whole through every bus above), and a window that cannot be read or
+translated, or is too small for the identifier registers, makes the tree
+malformed. The driver then probes those four registers through the volatile
+reader. The kernel places a slot by the same rule
+(`hwdiscovery::virtio_mmio_slot_base`) and looks its node up by its base
+(`iommu_fdt::slot`), a base two slots name naming none, so the base the
+driver enumerates is the base the kernel looks up.
 
 ### Volatile read seam
 
@@ -982,9 +991,9 @@ and every refusal are recorded in the audit log (events `1040`
 
 The PCI hand-off resolves the requested memory BAR (refusing I/O-port
 BARs, which are reached through port I/O, and unused BARs); the MMIO
-hand-off reads the `<base, length>` pair from the matching
-`virtio,mmio` device-tree node. Neither path can run without the
-caller holding `CAP_MMIO_MAP`.
+hand-off maps the window of the matching `virtio,mmio` device-tree node as
+the CPU reaches it (`tairix_virtio::transport_mmio::slot_window`). Neither
+path can run without the caller holding `CAP_MMIO_MAP`.
 
 ### virtio-1.x configuration windows
 
@@ -1044,9 +1053,10 @@ uses them directly rather than through an alias of its own.
 ### Ring-0 virtio-MMIO walk
 
 The `virt`-platform path mirrors the PCI walk one level down. A
-virtio-MMIO device is a single register block whose `<base, length>`
-pair the MMIO bus driver reads from its `virtio,mmio` device-tree node;
-`Mmio::map_slot_window(base, mapper)` maps exactly that block through
+virtio-MMIO device is a single register block whose window the MMIO bus
+driver reads from its `virtio,mmio` device-tree node as the CPU reaches it
+(`slot_window`); `Mmio::map_slot_window(base, mapper)` maps exactly that
+block through
 the `CAP_MMIO_MAP`-gated `MmioMapper`. As with PCI, this hand-off is
 `pub(crate)` on the concrete `Mmio` type, so ring 0 reaches it through
 a frozen ABI seam: `Mmio<'_, T>` implements

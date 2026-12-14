@@ -870,14 +870,17 @@ The slot whose `DeviceID` is virtio-input (`18`) is emitted as a discovered
 `HwDeviceClass::Input` node keyed by the probed `HwMatchKey::virtio(18)` and
 carrying `HwResource::mmio(base, len)` over the slot's discovered base and the
 extent the device tree's `reg` pair declares (`VirtioMmioBus::slot_window`,
-§18.1 — a discovered value, never a literal) **plus** a coherent
-`HwResource::dma` (the QEMU `virt` virtio interconnect is cache-coherent with
-no IOMMU, so the device addresses all of RAM — no address limit, never a board
-constant, §18.5). The privileged driver-spawn path mints exactly one
+§18.1 — a discovered value, never a literal) **plus** the DMA grants its
+slot's buses give it (`iommu_fdt::SlotDma::grants`, as
+`fdtwalk::reach_grants` composes them): one unbounded grant where nothing on
+the way translates or bounds an address, else the memory from zero its buses
+pass through unchanged as one plain bound and every other window as a
+translated grant. A slot granted none, or whose base another slot names too,
+is not emitted. The privileged driver-spawn path mints exactly one
 device-resource grant per resource the matched node requested, so the
 user-space driver the `devmgr` autoload binds to that node is handed a window
-grant of precisely the slot it owns and a DMA grant for its virtqueues — and
-nothing more (§18.3 / §4 — no ambient authority). The discovered node is also
+grant of precisely the slot it owns and the DMA grants for its virtqueues —
+and nothing more (§18.3 / §4 — no ambient authority). The discovered node is also
 parented to the tree root id (`HW_NODE_ROOT_ID`), never the `HW_NODE_ROOT`
 parent sentinel, so the autoload walk treats it as a device rather than
 skipping it as a root (`HwNode::is_root`). A slot whose window extent cannot

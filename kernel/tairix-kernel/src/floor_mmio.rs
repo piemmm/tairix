@@ -19,7 +19,7 @@ use tairix_drv_bus_mmio::virtio_mmio_bus_from_dtb;
 use tairix_drv_bus_virtio::MmioTransport;
 use tairix_drv_storage_virtio_blk::VIRTIO_BLK_DEVICE_ID;
 use tairix_fdt::{Fdt, Node};
-use tairix_kernel_core::{InitSpawnCtx, IrqParkWaiter};
+use tairix_kernel_core::{node_window, InitSpawnCtx, IrqParkWaiter};
 use tairix_kernel_irq::Trigger;
 use tairix_kernel_mem::{
     window_slots, AddressSpace, DmaPool, FrameAllocator, MmioMap, PageTable, PhysAddr, PhysMap,
@@ -31,7 +31,7 @@ use tairix_kernel_virtio::{provision_virtio_mmio, KernelMmioMapper, KernelVirtio
 use tairix_log::Sink;
 
 use crate::driver_catalog::HostFloor;
-use crate::floor_dma::{node_window, translator, Confinement, WindowDmaHost, WINDOW_PAGES};
+use crate::floor_dma::{translator, virtio_host_serves, Confinement, WindowDmaHost, WINDOW_PAGES};
 use crate::floor_host::{claim_and_bind, FloorDriverHost};
 use crate::floor_irq::{FloorCompletion, LineHost};
 
@@ -162,9 +162,8 @@ pub fn dma_window<P: MmioFloorPort>(
 /// capabilities, over frames from `frames`, confined as `confinement` says.
 ///
 /// The node is claimed for the kernel first, so no process admitted as its
-/// driver can reach the device. A slot that does not snoop the caches is
-/// refused before its interrupt is bound: the host reaches its buffers through
-/// the cached direct map, so the device would read stale rings.
+/// driver can reach the device. A slot the host cannot serve
+/// ([`virtio_host_serves`]) is refused before its interrupt is bound.
 ///
 /// # Errors
 ///
@@ -207,15 +206,10 @@ pub fn bring_up_virtio_mmio<P: MmioFloorPort>(
     )
     .map_err(|_| "floor: virtio provisioning")?;
 
-    let base = provision.base;
-    if crate::iommu_fdt::slot_coherence(&fdt, base, P::Platform::DEFAULT_DMA_COHERENCE)
-        != Some(DmaCoherence::Snooped)
-    {
-        return Err("floor: the virtio device does not snoop the caches");
-    }
-    let line = crate::hwdiscovery::virtio_mmio_slot(&fdt, base)
-        .and_then(|slot| P::slot_line(&fdt, &slot))
-        .ok_or("floor: no device interrupt in the tree")?;
+    let slot = crate::iommu_fdt::slot(&fdt, provision.base, P::Platform::DEFAULT_DMA_COHERENCE)
+        .ok_or("floor: no one slot of the tree is there")?;
+    virtio_host_serves(&slot)?;
+    let line = P::slot_line(&fdt, &slot.node).ok_or("floor: no device interrupt in the tree")?;
     // A virtio-MMIO transport signals by level until its status is acknowledged.
     let armed = P::lines().ok_or("floor: no published IRQ table")?.bind(
         line,

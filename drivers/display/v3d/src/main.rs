@@ -21,7 +21,7 @@ mod program {
         GPU_CHANNEL_ENDPOINTS, GPU_MAX_REPLY, GPU_MAX_REQUEST, GPU_NODE_COMPATIBLE,
     };
     use tairix_abi::hwlink::LinkRole;
-    use tairix_abi::hwtree::{HwDeviceClass, HwResourceKind};
+    use tairix_abi::hwtree::{dma_carve_window, HwDeviceClass};
     use tairix_abi::{CapabilityId, DriverError, Errno};
     use tairix_drv_display_v3d::engine::{Engine, Record, ResetCause};
     use tairix_drv_display_v3d::rt::{drive, RtClock, RtPlatform, Watch};
@@ -115,10 +115,8 @@ mod program {
                 &[step("gpu: the node names no hub and core windows")],
             ));
         };
-        let Some(dma) = host
-            .resources()
-            .find(|resource| resource.kind() == Some(HwResourceKind::Dma))
-            .and_then(|resource| host.grant_handle(resource))
+        let Some(dma) =
+            dma_carve_window(host.resources()).and_then(|window| host.grant_handle(window))
         else {
             return Err(end(
                 DriverExit::NoResources,

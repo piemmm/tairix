@@ -18,3 +18,6 @@ path = "src/lib.rs"
 # `MmioDma::from_dtb` discovers the `virt`-board `qemu,fw-cfg-mmio` node
 # through the one shared device-tree parser.
 tairix-fdt = { path = "../fdt", version = "=0.0.0" }
+
+[dev-dependencies]
+tairix-fdt = { path = "../fdt", version = "=0.0.0", features = ["test-fixtures"] }

@@ -10,7 +10,7 @@ use tairix_abi::driver::{sole_register_window, DeviceWake, DmaReach};
 use tairix_abi::gpu::{
     desk_endpoint_for, GPU_CHANNEL_ENDPOINTS, GPU_MAX_REPLY, GPU_MAX_REQUEST, GPU_NODE_COMPATIBLE,
 };
-use tairix_abi::hwtree::{HwDeviceClass, HwResource, HwResourceKind};
+use tairix_abi::hwtree::{dma_carve_window, HwDeviceClass, HwResource};
 use tairix_abi::{CapabilityId, DriverError, Errno, HwProperty, MmioMapper};
 use tairix_display::RtDeviceMemory;
 use tairix_drvrt::exit::{end, error, step, DriverExit};
@@ -394,10 +394,8 @@ pub fn run(drive: impl Drive) -> i32 {
         Err(status) => return status,
     };
     let host_visible = record_host_visible(&host);
-    let Some(grant) = host
-        .resources()
-        .find(|resource| resource.kind() == Some(HwResourceKind::Dma))
-        .and_then(|resource| host.grant_handle(resource))
+    let Some(grant) =
+        dma_carve_window(host.resources()).and_then(|window| host.grant_handle(window))
     else {
         return end(
             DriverExit::NoResources,

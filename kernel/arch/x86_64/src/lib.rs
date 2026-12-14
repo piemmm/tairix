@@ -295,3 +295,11 @@ pub const MULTIBOOT2_BOOTLOADER_MAGIC: u32 = 0x36D7_6289;
 /// function masters only once it may not ask for No Snoop requests
 /// (`tairix_pci::Pci::set_bus_master`).
 pub const DMA_COHERENCE: tairix_abi::DmaCoherence = tairix_abi::DmaCoherence::Snooped;
+
+/// The DMA grant of every x86 master, a function or a translation unit's own
+/// tables and queues alike: nothing between a master and memory moves or
+/// bounds its addresses.
+#[must_use]
+pub fn dma_grant() -> tairix_abi::HwResource {
+    tairix_abi::HwResource::dma(0, 0, DMA_COHERENCE)
+}

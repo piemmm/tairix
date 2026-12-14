@@ -15,8 +15,9 @@ use core::ptr::NonNull;
 use tairix_abi::driver::bus::BusDevice;
 use tairix_abi::driver::msix::MsiMessage;
 use tairix_abi::{DmaCoherence, HwResource, MmioMapError, MmioMapper, RegisterWindow};
+use tairix_arch_api::fdtwalk::reach_grants;
 use tairix_fdt::pci::{each_pci_host, InterruptSpec, PciHost, PciSpace};
-use tairix_fdt::Fdt;
+use tairix_fdt::{Fdt, MAX_DMA_WINDOWS};
 use tairix_kernel_core::iommu::{InterruptRouting, InterruptSource, RemapError};
 use tairix_kernel_core::sysmem::SystemMemory;
 use tairix_log::{Level, Sink};
@@ -235,13 +236,16 @@ pub fn seed(
                 _ => pin_line(bdf).map(DeviceInterrupt::line),
             }
         };
+        let Some(grants) = function_grants(fdt, host, port, log) else {
+            return;
+        };
         let walk = PciWalk {
             segment,
             functions,
             bus,
             registers: &PortRegisters(port),
             dma,
-            coherence: host_coherence(fdt, host).unwrap_or_else(|| port.dma_convention()),
+            grants: &grants,
         };
         // An enumeration error leaves that class undiscovered; whatever was
         // collected is seeded regardless.
@@ -327,6 +331,38 @@ fn segment_of(
         number: host.segment,
         bus: Box::new(bus),
     })
+}
+
+/// The DMA grants of `host`'s functions: where its buses reach memory, as
+/// coherent as its node states or inherits, else as `port`'s convention says.
+/// [`None`], logged on `log`, where they cannot be recorded or its buses map no
+/// memory, when none of its functions is published.
+fn function_grants(
+    fdt: &Fdt<'_>,
+    host: &PciHost<'_>,
+    port: &dyn FdtPort,
+    log: &dyn Sink,
+) -> Option<Vec<HwResource>> {
+    let coherence = host_coherence(fdt, host).unwrap_or_else(|| port.dma_convention());
+    let mut grants = Vec::new();
+    if grants.try_reserve_exact(MAX_DMA_WINDOWS).is_err() {
+        log_discovery(
+            log,
+            Level::Error,
+            "pci dma unrecorded; functions unpublished",
+        );
+        return None;
+    }
+    grants.extend(reach_grants(host.dma.as_ref(), coherence));
+    if grants.is_empty() {
+        log_discovery(
+            log,
+            Level::Error,
+            "pci dma-ranges maps no memory; functions unpublished",
+        );
+        return None;
+    }
+    Some(grants)
 }
 
 /// How the DMA of `host`'s functions meets the CPU's caches, as its node

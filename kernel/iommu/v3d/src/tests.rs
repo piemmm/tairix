@@ -6,7 +6,7 @@ use std::vec::Vec;
 use tairix_arch_api::{TableFrame, PAGE_TABLE_ENTRIES};
 use tairix_kernel_iommu_api::conformance::{self, Fixture, TranslationProbe};
 use tairix_kernel_iommu_api::hostmem::HostFrames;
-use tairix_kernel_iommu_api::{Domain, TABLE_BYTES};
+use tairix_kernel_iommu_api::{Domain, TABLE_BYTES, UNBOUNDED_BUS};
 
 use super::*;
 use crate::model::{CapReading, Event, Model, Phase, STRAY};
@@ -136,7 +136,16 @@ const PAGE: u64 = IO_PAGE_SIZE;
 const DOMAIN: u64 = 8 * MIB;
 
 fn unit<'f>(model: &'f Model<'f>, clock: &'f Ticks) -> V3dUnit<'f, &'f Model<'f>> {
-    V3dUnit::new(model, model.frames(), model, clock, model, LINE).expect("take the unit over")
+    V3dUnit::new(
+        model,
+        model.frames(),
+        model,
+        clock,
+        model,
+        LINE,
+        UNBOUNDED_BUS,
+    )
+    .expect("take the unit over")
 }
 
 fn faults(unit: &dyn IommuUnit) -> Vec<Fault> {
@@ -304,7 +313,16 @@ fn a_domain_s_page_is_scrubbed_before_it_is_freed() {
     };
     let model = Model::new(&frames);
     let clock = Ticks(AtomicU64::new(0));
-    let unit = V3dUnit::new(&model, &inspected, &model, &clock, &model, LINE).unwrap();
+    let unit = V3dUnit::new(
+        &model,
+        &inspected,
+        &model,
+        &clock,
+        &model,
+        LINE,
+        UNBOUNDED_BUS,
+    )
+    .unwrap();
     unit.reset_master().unwrap();
     let domain = unit.create_domain(DOMAIN).unwrap();
     unit.attach(STREAM, domain).unwrap();
@@ -378,7 +396,7 @@ fn a_clean_that_lost_the_cpu_past_its_bound_polls_once_more() {
         model: &model,
         at: AtomicUsize::new(usize::MAX),
     };
-    let unit = V3dUnit::new(&model, &frames, &model, &clock, &model, LINE).unwrap();
+    let unit = V3dUnit::new(&model, &frames, &model, &clock, &model, LINE, UNBOUNDED_BUS).unwrap();
     unit.reset_master().unwrap();
     let domain = unit.create_domain(DOMAIN).unwrap();
     unit.attach(STREAM, domain).unwrap();
@@ -1045,7 +1063,7 @@ fn tables_past_the_unit_s_reach_are_refused() {
     let model = Model::new(&frames);
     let clock = Ticks(AtomicU64::new(0));
     assert_eq!(
-        V3dUnit::new(&model, &frames, &model, &clock, &model, LINE).err(),
+        V3dUnit::new(&model, &frames, &model, &clock, &model, LINE, UNBOUNDED_BUS).err(),
         Some(IommuError::Exhausted)
     );
     assert_eq!(frames.live_blocks(), 0, "nothing was taken past the reach");
@@ -1062,7 +1080,7 @@ fn tables_come_from_below_the_reach_where_memory_past_it_is_handed_out_first() {
     };
     let model = Model::new(&below);
     let clock = Ticks(AtomicU64::new(0));
-    let unit = V3dUnit::new(&model, &frames, &model, &clock, &model, LINE).unwrap();
+    let unit = V3dUnit::new(&model, &frames, &model, &clock, &model, LINE, UNBOUNDED_BUS).unwrap();
     let domain = unit.create_domain(DOMAIN).unwrap();
     assert!(table_of(&unit, domain) < 1 << OUTPUT_BITS);
     assert_eq!(frames.top.live_blocks(), 0, "nothing past the reach");
@@ -1071,6 +1089,31 @@ fn tables_come_from_below_the_reach_where_memory_past_it_is_handed_out_first() {
         4,
         "the blocked context and the domain's"
     );
+}
+
+/// A bus carrying less than the unit names bounds it as its own width does:
+/// its tables come from below the bus's limit, and a map past it is refused.
+#[test]
+fn a_bus_carrying_less_than_the_unit_names_bounds_its_tables_and_maps() {
+    let carried = 0x4000_0000;
+    let below = HostFrames::new(FRAMES_AT);
+    let frames = TopFirst {
+        top: HostFrames::new(carried),
+        below: &below,
+    };
+    let model = Model::new(&below);
+    let clock = Ticks(AtomicU64::new(0));
+    let unit = V3dUnit::new(&model, &frames, &model, &clock, &model, LINE, carried).unwrap();
+    assert_eq!(unit.profile().reach.output_limit(), carried);
+    let domain = unit.create_domain(DOMAIN).unwrap();
+    assert!(table_of(&unit, domain) < carried);
+    assert_eq!(frames.top.live_blocks(), 0, "nothing past the bus");
+    assert_eq!(
+        unit.map(domain, PAGE, carried - PAGE, 2 * PAGE, Access::READ_WRITE),
+        Err(IommuError::OutOfRange)
+    );
+    unit.map(domain, PAGE, carried - PAGE, PAGE, Access::READ_WRITE)
+        .expect("the last page the bus carries");
 }
 
 /// A domain whose page cannot be had is refused whole, its table given back.
@@ -1183,7 +1226,7 @@ fn the_unit_raises_no_interrupt_and_offers_its_master_s_reset() {
 fn the_model_s_walker_sees_only_what_was_written_back() {
     let frames = HostFrames::new(FRAMES_AT);
     let model = Model::new(&frames);
-    let memory = TableMemory::new(&frames, None, REACH);
+    let memory = TableMemory::new(&frames, None, reach(UNBOUNDED_BUS));
     let block = memory.alloc_block32(1).unwrap();
     let entries = memory.entries32(&block).unwrap();
     let last_of_first_page = block.entries() / 2 - 1;

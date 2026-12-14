@@ -53,9 +53,9 @@ use crate::{reload_firmware, FirmwareResetOutcome};
 /// `tairix_drvrt::RtDriverHost::resources`, the grants the kernel minted for
 /// the matched VL805 PCI node). The first
 /// [`Mmio`](HwResourceKind::Mmio) grant is the controller's already-assigned
-/// register BAR at its CPU-physical address, and the
-/// [`Dma`](HwResourceKind::Dma) grant the inbound-DMA constraint; both are
-/// copied verbatim onto the published node as grant *requests*. The kernel's
+/// register BAR at its CPU-physical address, and its
+/// [`Dma`](HwResourceKind::Dma) grants the windows it reaches memory through;
+/// all are copied verbatim onto the published node as grant *requests*. The kernel's
 /// `hw_emit_node` coverage check then admits node B exactly because every
 /// resource it requests is covered by one of this driver's own grants — no
 /// ambient authority is created: the controller driver that
@@ -73,36 +73,43 @@ use crate::{reload_firmware, FirmwareResetOutcome};
 /// # Errors
 ///
 /// Fail-closed: [`DriverError::NotFound`] if the grant
-/// set is missing the register BAR or the DMA constraint (an unbound or
+/// set is missing the register BAR or any DMA window (an unbound or
 /// mis-provisioned node, never a fabricated resource); [`DriverError::DeviceFault`]
 /// if the `compatible` match key cannot be pushed; [`DriverError::NoSpace`]
-/// if the node cannot carry both forwarded grants.
+/// if the node cannot carry every forwarded grant.
 pub fn build_xhci_node<'a, I>(resources: I) -> Result<HwNode, DriverError>
 where
     I: IntoIterator<Item = &'a HwResource>,
+    I::IntoIter: Clone,
 {
+    let resources = resources.into_iter();
     let mut bar: Option<&HwResource> = None;
-    let mut dma: Option<&HwResource> = None;
     let mut irq: Option<&HwResource> = None;
-    // One pass: a grant iterator is consumed once, and the grant order is not
-    // guaranteed, so latch the first of each kind.
-    for resource in resources {
+    // The grant order is not guaranteed, so latch the first of each kind.
+    for resource in resources.clone() {
         match resource.kind() {
             Some(HwResourceKind::Mmio) if bar.is_none() => bar = Some(resource),
-            Some(HwResourceKind::Dma) if dma.is_none() => dma = Some(resource),
             Some(HwResourceKind::Irq) if irq.is_none() => irq = Some(resource),
             _ => {}
         }
     }
     let bar = bar.ok_or(DriverError::NotFound)?;
-    let dma = dma.ok_or(DriverError::NotFound)?;
+    let mut dma = resources
+        .filter(|resource| resource.kind() == Some(HwResourceKind::Dma))
+        .peekable();
+    if dma.peek().is_none() {
+        return Err(DriverError::NotFound);
+    }
 
     let key = HwMatchKey::compatible(XHCI_COMPATIBLE).map_err(|_| DriverError::DeviceFault)?;
     let mut node = HwNode::new(0, HW_NODE_ROOT, HwDeviceClass::Bus);
     node.push_match_key(key)
         .map_err(|_| DriverError::DeviceFault)?;
     node.push_resource(*bar).map_err(|_| DriverError::NoSpace)?;
-    node.push_resource(*dma).map_err(|_| DriverError::NoSpace)?;
+    for window in dma {
+        node.push_resource(*window)
+            .map_err(|_| DriverError::NoSpace)?;
+    }
     // Forward the MSI interrupt line the PCIe bus driver allocated and routed
     // for the controller (when present), so the matched xHCI driver receives
     // an `irq_bind`-able grant and services completions on its interrupt

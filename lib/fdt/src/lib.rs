@@ -46,9 +46,9 @@ pub mod supply;
 pub mod thermal;
 
 pub use bus::{
-    bus_level, dma_ranges, dma_ranges_aperture, dma_ranges_aperture_of, dma_reach,
-    outbound_mmio_window, reg_entry_count, scan_translated, translate, translated_reg, BusLevel,
-    DmaRange, DmaRanges, DmaReach, DmaWindow, MAX_DMA_WINDOWS, MAX_WALK_DEPTH,
+    bus_level, dma_ranges, dma_reach, placed_nodes, reg_entry_count, scan_translated, translate,
+    translated_reg, BusLevel, DmaRange, DmaRanges, DmaReach, DmaWindow, PlacedNodes,
+    MAX_DMA_WINDOWS, MAX_WALK_DEPTH,
 };
 pub use idmap::{IdMap, IdMapEntry};
 pub use specifier::{phandle_args, PhandleArgs, PhandleArgsIter};
@@ -1231,8 +1231,10 @@ fn each_reg_pair<F: FnMut(u64, u64)>(value: &[u8], addr_cells: u32, size_cells: 
     }
 }
 
-/// Read an integer property whose value is one `u32` cell or two (`u64`).
-pub(crate) fn read_int_cells(value: &[u8]) -> Option<u64> {
+/// Read an integer property whose value is one `u32` cell or two (`u64`):
+/// [`None`] for any other length.
+#[must_use]
+pub fn read_int_cells(value: &[u8]) -> Option<u64> {
     match value.len() {
         4 => be_u32(value, 0).map(u64::from),
         8 => read_cells(value, 0, 2),

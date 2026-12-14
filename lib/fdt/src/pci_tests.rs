@@ -3,6 +3,7 @@ use alloc::vec::Vec;
 use super::*;
 use crate::fixture::ecam_host_arm as arm_virt;
 use crate::write::FdtWriter;
+use crate::DmaWindow;
 
 fn cells(values: &[u32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_be_bytes()).collect()
@@ -432,6 +433,59 @@ fn a_unit_that_is_a_root_bus_function_is_found_by_its_requester_id() {
         found.push((requester, node.name()));
     });
     assert_eq!(found, [(0x1010, &b"virtio_iommu@2,0"[..])]);
+}
+
+/// A host's functions reach memory through its own `dma-ranges` composed
+/// through every bus above it, through no translation where none says, and
+/// nowhere where one cannot be read.
+#[test]
+fn a_host_names_where_its_functions_reach_memory() {
+    let tree = |soc: Option<&[u32]>, host: Option<&[u32]>| {
+        let mut b = FdtWriter::new();
+        b.begin_node("");
+        b.prop_u32("#address-cells", 2);
+        b.prop_u32("#size-cells", 2);
+        b.begin_node("soc");
+        b.prop_u32("#address-cells", 2);
+        b.prop_u32("#size-cells", 2);
+        b.prop("ranges", &[]);
+        if let Some(value) = soc {
+            b.prop_cells("dma-ranges", value);
+        }
+        b.begin_node("pci@30000000");
+        b.prop_str("compatible", "pci-host-ecam-generic");
+        b.prop_u32("#address-cells", 3);
+        b.prop_u32("#size-cells", 2);
+        b.prop_cells("reg", &[0, 0x3000_0000, 0, 0x1000_0000]);
+        b.prop_cells(
+            "ranges",
+            &[0x0200_0000, 0, 0x4000_0000, 0, 0x4000_0000, 0, 0x4000_0000],
+        );
+        if let Some(value) = host {
+            b.prop_cells("dma-ranges", value);
+        }
+        b.end_node();
+        b.end_node();
+        b.end_node();
+        b.build()
+    };
+    let reach = |soc, host| hosts(&tree(soc, host))[0].dma;
+    // PCI 0 lands at 4 GiB on the bus above, which moves it to 0.
+    let pci = [0x0200_0000, 0, 0, 1, 0, 0, 0xC000_0000];
+    let soc = [1, 0, 0, 0, 1, 0];
+    let window = DmaWindow {
+        bus: 0,
+        cpu: 0,
+        size: 0xC000_0000,
+    };
+    assert_eq!(reach(None, None), Some(DmaReach::IDENTITY));
+    assert_eq!(
+        reach(Some(&soc), Some(&pci))
+            .as_ref()
+            .and_then(DmaReach::windows),
+        Some(&[window][..])
+    );
+    assert_eq!(reach(None, Some(&[0, 0])), None);
 }
 
 #[test]

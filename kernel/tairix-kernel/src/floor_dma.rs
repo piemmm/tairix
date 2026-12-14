@@ -7,14 +7,17 @@
 use core::ptr::NonNull;
 
 use tairix_abi::driver::dma::{DmaHost, DmaSlab, PoolId, SlabCoherencyFn};
-use tairix_abi::{DmaCoherence, DriverError, HwNode, HwResourceKind};
+use tairix_abi::{DmaCoherence, DriverError, HwNode};
+use tairix_fdt::DmaReach;
 use tairix_kernel_core::iommu::{DmaPath, KERNEL_OWNER};
-use tairix_kernel_core::{dma_constraint, translate_device_addr, DmaConstraint, InitSpawnCtx};
+use tairix_kernel_core::{translate_device_addr, DmaConstraint, InitSpawnCtx};
 use tairix_kernel_mem::{DmaPool, DmaTranslator, PageTable};
 use tairix_kernel_sec::captable::TaskCapabilities;
 use tairix_kernel_sec::dma::{alloc_dma, DmaGateError};
 use tairix_log::Sink;
 use tairix_sync::SpinLock;
+
+use crate::iommu_fdt::Slot;
 
 /// Pages of the DMA window a floor virtio driver carves its rings and request
 /// buffers from.
@@ -60,19 +63,22 @@ pub fn translator(
     }
 }
 
-/// The window `node`'s device reaches memory through: its one declared DMA
-/// window, or [`None`] — so no DMA — when it declares none or several.
-#[must_use]
-pub fn node_window(node: &HwNode) -> Option<DmaConstraint> {
-    let mut windows = node
-        .resources()
-        .iter()
-        .filter(|resource| resource.kind() == Some(HwResourceKind::Dma));
-    let window = windows.next()?;
-    if windows.next().is_some() {
-        return None;
+/// Whether the kernel's virtio host can serve the device in `slot`: it places
+/// buffers anywhere in memory and hands their addresses over unchanged, so no
+/// bus may move or bound them, and reaches them through the cached direct map,
+/// so the device must snoop the caches or it would read stale rings.
+///
+/// # Errors
+///
+/// Why it cannot.
+pub fn virtio_host_serves(slot: &Slot<'_>) -> Result<(), &'static str> {
+    if slot.reach != Some(DmaReach::IDENTITY) {
+        return Err("floor: the slot's buses move or bound its DMA");
     }
-    dma_constraint(window).ok()
+    if slot.coherence != DmaCoherence::Snooped {
+        return Err("floor: the virtio device does not snoop the caches");
+    }
+    Ok(())
 }
 
 /// The DMA host a host-opened floor driver carves through: frames of its own
@@ -163,11 +169,14 @@ impl<P: PageTable, S: Sink + ?Sized> DmaHost for WindowDmaHost<'_, P, S> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::vec::Vec;
     use std::cell::Cell;
 
     use tairix_abi::driver::dma::{DmaHost, PoolId};
     use tairix_abi::{CapabilityId, DmaCoherence, DriverError, HwDeviceClass, HwNode, HwResource};
     use tairix_caps::CapabilitySet;
+    use tairix_kernel_core::node_window;
     use tairix_kernel_mem::bootinfo::{BootMemoryMap, MemoryRegion, RegionKind};
     use tairix_kernel_mem::{
         AddressSpace, DmaPool, FrameAllocator, HostPageTable, PhysAddr, SimPhysMap, VirtAddr,
@@ -176,7 +185,11 @@ mod tests {
     use tairix_kernel_sec::captable::{ProcessId, TaskCapabilities};
     use tairix_kernel_sec::identity::UserId;
 
-    use super::{node_window, WindowDmaHost};
+    use tairix_fdt::write::FdtWriter;
+    use tairix_fdt::Fdt;
+
+    use super::{virtio_host_serves, WindowDmaHost};
+    use crate::iommu_fdt::slot;
     use crate::test_support::NullSink;
 
     /// Where the simulated RAM the pool carves from starts, and its pages.
@@ -238,23 +251,6 @@ mod tests {
         ))
         .expect("room");
         node
-    }
-
-    #[test]
-    fn a_node_declaring_one_window_is_carved_in_it_and_no_other_is() {
-        assert!(node_window(&windowed(DmaCoherence::Snooped)).is_some());
-        let mut two = windowed(DmaCoherence::Snooped);
-        two.push_resource(HwResource::dma(
-            RAM,
-            PAGE_SIZE as u64,
-            DmaCoherence::Snooped,
-        ))
-        .expect("room");
-        assert_eq!(node_window(&two), None, "two windows are ambiguous");
-        assert_eq!(
-            node_window(&HwNode::new(4, 0, HwDeviceClass::Storage)),
-            None
-        );
     }
 
     #[test]
@@ -321,5 +317,52 @@ mod tests {
             host.alloc_dma_zeroed(PAGE_SIZE).err(),
             Some(DriverError::Unsupported)
         );
+    }
+
+    fn virtio_slot(b: &mut FdtWriter, base: u32, coherence: Option<&str>) {
+        b.begin_node(&format!("virtio_mmio@{base:x}"));
+        b.prop_str("compatible", "virtio,mmio");
+        b.prop_cells("reg", &[0, base, 0, 0x200]);
+        if let Some(coherence) = coherence {
+            b.prop(coherence, &[]);
+        }
+        b.end_node();
+    }
+
+    /// A slot at the root, one stating its DMA does not snoop, and one on a
+    /// bus bounding the addresses it passes through.
+    fn slots() -> Vec<u8> {
+        let mut b = FdtWriter::new();
+        b.begin_node("");
+        b.prop_u32("#address-cells", 2);
+        b.prop_u32("#size-cells", 2);
+        virtio_slot(&mut b, 0x0A00_0000, None);
+        virtio_slot(&mut b, 0x0A00_0400, Some("dma-noncoherent"));
+        b.begin_node("bounded@1");
+        b.prop_u32("#address-cells", 2);
+        b.prop_u32("#size-cells", 2);
+        b.prop("ranges", &[]);
+        b.prop_cells("dma-ranges", &[0, 0, 0, 0, 0, 0x4000_0000]);
+        virtio_slot(&mut b, 0x0A00_0200, Some("dma-coherent"));
+        b.end_node();
+        b.end_node();
+        b.build()
+    }
+
+    #[test]
+    fn the_virtio_host_serves_only_a_snooping_slot_whose_buses_pass_addresses_through() {
+        let blob = slots();
+        let fdt = Fdt::new(&blob).unwrap();
+        let served = |base| virtio_host_serves(&slot(&fdt, base, DmaCoherence::Snooped).unwrap());
+        assert_eq!(served(0x0A00_0000), Ok(()));
+        assert_eq!(
+            served(0x0A00_0200),
+            Err("floor: the slot's buses move or bound its DMA")
+        );
+        assert_eq!(
+            served(0x0A00_0400),
+            Err("floor: the virtio device does not snoop the caches")
+        );
+        assert!(slot(&fdt, 0x0B00_0000, DmaCoherence::Snooped).is_none());
     }
 }

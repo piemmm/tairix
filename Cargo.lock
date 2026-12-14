@@ -7811,6 +7811,7 @@ dependencies = [
  "tairix-abi",
  "tairix-arch-api",
  "tairix-arch-riscv64",
+ "tairix-fdt",
  "tairix-itest-harness",
  "tairix-itest-heap-frames",
  "tairix-itest-port-kernel",
@@ -10235,6 +10236,7 @@ dependencies = [
  "tairix-abi",
  "tairix-collections",
  "tairix-dma-barrier",
+ "tairix-fdt",
  "tairix-fuzzseed",
  "tairix-virtio",
 ]

@@ -613,9 +613,10 @@ pub enum AuditEvent {
     /// translating nothing.
     ///
     /// `node` is the unit's node and `outcome` is `translating`, or why it
-    /// translates nothing — `unmatched`, `no_registers`, or the family's
-    /// refusal — which strands its devices: each function behind it is told
-    /// to stop, and none masters DMA; `faults_unrouted`, with a `reason`,
+    /// translates nothing — `unmatched`, `no_registers`, `no_dma_window`,
+    /// `unsnooped`, `no_width`, `unheld`, or the family's refusal — which
+    /// strands its devices: each function behind it is told to stop, and none
+    /// masters DMA; `faults_unrouted`, with a `reason`,
     /// when its fault interrupt could not be served. Every record but
     /// `faults_unrouted` carries `stopped` and `refused`: the functions behind
     /// the unit found mastering DMA that were stopped and that would not stop

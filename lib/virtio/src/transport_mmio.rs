@@ -37,13 +37,30 @@
 //! in-bounds and fall back to a safe default on the (then impossible)
 //! error rather than panicking.
 
-use tairix_abi::RegisterWindow;
+use tairix_abi::{DriverError, RegisterWindow};
+use tairix_fdt::PlacedNodes;
 
 use crate::transport::{await_reset, le_halves, u64_from_le_halves, write_u64_halves};
 use crate::{Status, Transport, VirtioError};
 
 /// The devicetree `compatible` of a virtio-MMIO slot.
 pub const COMPATIBLE: &str = "virtio,mmio";
+
+/// The register window `(base, length)` of the `virtio,mmio` slot `placed`
+/// last yielded: its first `reg` window as the CPU reaches it, which ends
+/// inside the address space. [`None`] for a node that is no slot.
+/// [`DriverError::DeviceFault`] for a slot whose window cannot be read or
+/// translated, or cannot hold the registers that identify its device: such a
+/// tree is malformed, not empty there.
+#[must_use]
+pub fn slot_window(placed: &PlacedNodes<'_>) -> Option<Result<(u64, u64), DriverError>> {
+    placed.node()?.is_compatible(COMPATIBLE).then(|| {
+        placed
+            .reg(0)
+            .filter(|&(_, len)| len >= (regs::VENDOR_ID + 4) as u64)
+            .ok_or(DriverError::DeviceFault)
+    })
+}
 
 /// Byte offsets within the virtio-MMIO register block (virtio 1.1
 /// §4.2.2, `MMIO Device Register Layout`). All registers are 32 bits
@@ -315,6 +332,73 @@ mod tests {
     use super::*;
     use crate::register_region::Region;
     use crate::{MockHost, SplitQueue};
+    use alloc::vec::Vec;
+    use tairix_fdt::write::FdtWriter;
+    use tairix_fdt::{placed_nodes, Fdt};
+
+    /// The slot window [`slot_window`] reads off each node of a tree holding
+    /// one node of `compatible` whose `reg` is `reg`, behind a bus moving its
+    /// address 0 to the CPU's `0x1000_0000` for 1 MiB.
+    fn windows_of(compatible: &str, reg: &[u32]) -> Vec<Option<Result<(u64, u64), DriverError>>> {
+        let mut b = FdtWriter::new();
+        b.begin_node("");
+        b.prop_u32("#address-cells", 2);
+        b.prop_u32("#size-cells", 2);
+        b.begin_node("soc");
+        b.prop_u32("#address-cells", 1);
+        b.prop_u32("#size-cells", 1);
+        b.prop_cells("ranges", &[0, 0, 0x1000_0000, 0x10_0000]);
+        b.begin_node("slot");
+        b.prop_str("compatible", compatible);
+        b.prop_cells("reg", reg);
+        b.end_node();
+        b.end_node();
+        b.end_node();
+        let blob = b.finish().expect("balanced tree");
+        let fdt = Fdt::new(&blob).expect("valid fdt");
+        let mut walk = placed_nodes(&fdt);
+        let mut windows = Vec::new();
+        while walk.next().is_some() {
+            windows.push(slot_window(&walk));
+        }
+        windows
+    }
+
+    #[test]
+    fn a_slot_s_window_is_its_first_reg_where_the_cpu_reaches_it() {
+        assert_eq!(
+            windows_of(COMPATIBLE, &[0x2000, 0x200, 0x4000, 0x200]),
+            [None, None, Some(Ok((0x1000_2000, 0x200)))]
+        );
+        assert_eq!(
+            windows_of("arm,pl011", &[0x2000, 0x200]),
+            [None, None, None],
+            "no slot"
+        );
+    }
+
+    /// A slot whose window cannot be read, crosses no bus whole, or cannot
+    /// hold the identity registers leaves the tree malformed.
+    #[test]
+    fn a_slot_window_that_cannot_identify_its_device_is_malformed() {
+        let identity = u32::try_from(regs::VENDOR_ID + 4).expect("a register offset");
+        assert_eq!(
+            windows_of(COMPATIBLE, &[0x2000, identity])[2],
+            Some(Ok((0x1000_2000, u64::from(identity))))
+        );
+        for reg in [
+            &[0x2000, identity - 1][..],
+            &[0xF_FF00, 0x200],
+            &[0x2000],
+            &[],
+        ] {
+            assert_eq!(
+                windows_of(COMPATIBLE, reg)[2],
+                Some(Err(DriverError::DeviceFault)),
+                "{reg:x?}"
+            );
+        }
+    }
 
     /// A buffer-backed stand-in for a modern virtio-MMIO device: its register
     /// block, which the transport's window and the test's `dev` window alias

@@ -48,7 +48,6 @@ pub(crate) mod transport;
 mod tests;
 
 use enumerate::Mmio;
-use tairix_virtio::transport_mmio::COMPATIBLE;
 use transport::{MmioRead, VolatileMmioRead};
 
 /// Per-driver `DriverHandle` marker returned by [`register`].
@@ -116,20 +115,13 @@ impl<T: MmioRead> VirtioMmioBus for Mmio<'_, T> {
 ///
 /// # Errors
 ///
-/// [`DriverError::DeviceFault`] if a `virtio,mmio` node carries a
-/// malformed `reg` property — failing closed exactly as
-/// [`enumerate::Mmio::enumerate_into`] does.
+/// [`DriverError::DeviceFault`] if a slot's window cannot be read — failing
+/// closed exactly as [`enumerate::Mmio::enumerate_into`] does.
 fn virtio_mmio_aperture(dtb: &Fdt<'_>) -> Result<Option<(u64, u64)>, DriverError> {
     let mut lo: Option<u64> = None;
     let mut hi: Option<u64> = None;
-    for node in dtb.operational_nodes() {
-        let node = node.map_err(|_| DriverError::DeviceFault)?;
-        if !node.is_compatible(COMPATIBLE) {
-            continue;
-        }
-        let reg = node.property("reg").ok_or(DriverError::DeviceFault)?;
-        let base = reg.read_be_u64(0).map_err(|_| DriverError::DeviceFault)?;
-        let length = reg.read_be_u64(8).map_err(|_| DriverError::DeviceFault)?;
+    for window in enumerate::slot_windows(dtb) {
+        let (base, length) = window?;
         let end = base.checked_add(length).ok_or(DriverError::DeviceFault)?;
         lo = Some(lo.map_or(base, |l| l.min(base)));
         hi = Some(hi.map_or(end, |h| h.max(end)));
@@ -158,7 +150,8 @@ fn virtio_mmio_aperture(dtb: &Fdt<'_>) -> Result<Option<(u64, u64)>, DriverError
 /// # Errors
 ///
 /// * [`DriverError::DeviceFault`] — the blob is not a valid device tree
-///   or a `virtio,mmio` node has a malformed `reg`.
+///   or a slot's window cannot be read
+///   ([`slot_window`](tairix_virtio::transport_mmio::slot_window)).
 /// * [`DriverError::NotFound`] — the tree advertises no `virtio,mmio`
 ///   transport slot.
 ///

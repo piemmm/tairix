@@ -640,8 +640,8 @@ discovered and *nothing* could ever autoload on that port. The charter forbids
 a second copy, so the walk was hoisted rather than duplicated:
 
 - **`lib/fdt::bus`** now holds the bus-aware `reg` decoder — `BusLevel`,
-  `translate`, `translated_reg`, `reg_entry_count`, `dma_ranges_aperture`,
-  `outbound_mmio_window`, `scan_translated`, `MAX_WALK_DEPTH`. It is pure
+  `translate`, `translated_reg`, `reg_entry_count`, `dma_reach`,
+  `placed_nodes`, `scan_translated`, `MAX_WALK_DEPTH`. It is pure
   Devicetree address translation with no hardware-tree dependency, so it
   belongs beside the parser.
 - **`kernel/arch/api::fdtwalk`** holds the walk itself: the root emission, the

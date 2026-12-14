@@ -352,16 +352,33 @@ fn rejects_an_ambiguous_double_register_window() {
     );
 }
 
+/// A node reaching memory through several windows bounds the controller by
+/// the one its buffers are carved under, never refusing the node.
 #[test]
-fn rejects_an_ambiguous_double_dma_constraint() {
-    let resources = [
-        HwResource::mmio(0xA00_0000, 0x1000),
-        HwResource::dma(0x4000_0000, 0x10_0000, tairix_abi::DmaCoherence::Snooped),
-        HwResource::dma(0x8000_0000, 0x10_0000, tairix_abi::DmaCoherence::Snooped),
-    ];
+fn the_aperture_is_the_window_its_buffers_are_carved_under() {
+    let snooped = tairix_abi::DmaCoherence::Snooped;
+    let peripherals = HwResource::dma_translated(0xFF80_0000, 0x0380_0000, 0x7C00_0000, snooped);
+    let aperture = |dma: &[HwResource]| {
+        let resources: alloc::vec::Vec<_> = core::iter::once(HwResource::mmio(0xA00_0000, 0x1000))
+            .chain(dma.iter().copied())
+            .collect();
+        derive_controller_resources(resources.iter()).map(|r| r.dma_aperture_top)
+    };
     assert_eq!(
-        derive_controller_resources(resources.iter()).err(),
-        Some(DriverError::Unsupported)
+        aperture(&[
+            peripherals,
+            HwResource::dma(0x4000_0000, 0x4000_0000, snooped)
+        ]),
+        Ok(Some(0x4000_0000)),
+        "the window from the bottom of memory"
+    );
+    assert_eq!(
+        aperture(&[
+            peripherals,
+            HwResource::dma_translated(0x2_4000_0000, 0x4000_0000, 0, snooped)
+        ]),
+        Ok(Some(0x7C00_0000 + 0x0380_0000)),
+        "else the first"
     );
 }
 

@@ -451,6 +451,7 @@ mod tests {
     use crate::hostmem::HostFrames;
     use crate::model::REACH;
     use crate::testunit::Unreachable;
+    use crate::UNBOUNDED_BUS;
 
     /// Writers of one word on two CPUs race benignly: every access is
     /// atomic, so the word holds one of their values whole, never a tear.
@@ -564,33 +565,41 @@ mod tests {
         );
     }
 
-    /// Every table and block lies where the unit's walker names it, below
-    /// its reach's output limit, and none is made where the frames hold
-    /// nothing there.
+    /// Every table and block lies where the unit's walker names it and its
+    /// bus carries it, below its reach's output limit, and none is made where
+    /// the frames hold nothing there.
     #[test]
     fn tables_and_blocks_lie_below_the_unit_s_output_limit() {
-        let reach = Reach {
+        let named = Reach {
             input_bits: 32,
             output_bits: 33,
+            bus_limit: UNBOUNDED_BUS,
         };
-        let limit = reach.output_limit();
-        let frames = HostFrames::new(limit - 2 * crate::IO_PAGE_SIZE);
-        let memory = TableMemory::new(&frames, None, reach);
-        let table = memory.alloc().unwrap();
-        let block = memory.alloc_block(0).unwrap();
-        for phys in [table.phys(), block.phys()] {
-            assert!(
-                phys + crate::IO_PAGE_SIZE <= limit,
-                "{phys:#x} past the limit"
+        let carried = Reach {
+            output_bits: 40,
+            bus_limit: 0x1_8000_0000,
+            ..named
+        };
+        for reach in [named, carried] {
+            let limit = reach.output_limit();
+            let frames = HostFrames::new(limit - 2 * crate::IO_PAGE_SIZE);
+            let memory = TableMemory::new(&frames, None, reach);
+            let table = memory.alloc().unwrap();
+            let block = memory.alloc_block(0).unwrap();
+            for phys in [table.phys(), block.phys()] {
+                assert!(
+                    phys + crate::IO_PAGE_SIZE <= limit,
+                    "{phys:#x} past the limit"
+                );
+            }
+            assert_eq!(memory.alloc().err(), Some(IommuError::Exhausted));
+            assert_eq!(memory.alloc_block(0).err(), Some(IommuError::Exhausted));
+            assert_eq!(
+                (frames.live(), frames.live_blocks()),
+                (1, 1),
+                "nothing was handed out past the limit"
             );
         }
-        assert_eq!(memory.alloc().err(), Some(IommuError::Exhausted));
-        assert_eq!(memory.alloc_block(0).err(), Some(IommuError::Exhausted));
-        assert_eq!(
-            (frames.live(), frames.live_blocks()),
-            (1, 1),
-            "nothing was handed out past the limit"
-        );
     }
 
     #[test]

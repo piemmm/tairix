@@ -411,8 +411,15 @@ states whether its master snoops the CPU's caches
 above it, else the architecture's convention (Arm's that a master does not,
 RISC-V's that it does), and on x86 that every master does. A child a bus
 driver publishes inherits it, because its `Dma` grant must carry its
-parent's flags to be covered. A translation unit states its own as a
-`Dma` resource declaring no reach. Each entry of a consumer's `dmas`
+parent's flags to be covered. A bus declaring no `dma-ranges` passes
+addresses through, as one declaring an empty property does. A translation
+unit is granted at most one unflagged `Dma` window, since what it walks and
+writes is named by physical address: unbounded where no bus on the way moves
+or bounds an address, else bounded at the end of the memory from address `0`
+its buses pass unchanged, however their windows abut or overlap, and none
+where they pass none of it — a bus moving or raising address `0` — or one
+states a malformed property, so the unit is not taken over. Each entry
+of a consumer's `dmas`
 becomes a DMA `LinkRequest` naming its controller's endpoint, the specifier
 (up to two cells), the entry's position, and its `dma-names` string. The
 [DMA-engine class](dma.md) page covers both.
@@ -456,13 +463,15 @@ vanishes takes its bound consumers down before itself (`NODE_HELD`,
 `13022`).
 
 Further facts ride on a node when its tree declares them, so a user-space
-driver learns them from discovery rather than a board constant. A **DMA
-constraint** is read from the node's *parent bus* `dma-ranges` —
-Devicetree Spec v0.4 §2.3.9 puts the property on the bus, not on the
-mastering device — and a network node's **link-layer address** from the
-standard `mac-address` / `local-mac-address` ethernet-controller binding, the
-only place a SoC MAC like the BCM2711's GENET publishes its factory
-address. An I²C controller's `clock-frequency` becomes its **bus speed**, and
+driver learns them from discovery rather than a board constant. A master's
+**DMA windows** are read from the `dma-ranges` of its buses composed to the
+root (Devicetree Spec v0.4 §2.3.9 puts the property on the bus, not on the
+mastering device): the memory from zero they pass through unchanged is one
+plain bound, which a device a translation unit confines can carve under, and
+every other window is a translated grant (`fdtwalk::reach_grants`). A network
+node's **link-layer address** is read from the standard `mac-address` /
+`local-mac-address` ethernet-controller binding, the only place a SoC MAC
+like the BCM2711's GENET publishes its factory address. An I²C controller's `clock-frequency` becomes its **bus speed**, and
 a node carrying `wifi-2.4ghz-coexistence` states **radio coexistence**: an
 HDMI transmitter on that board keeps its TMDS clock clear of the 2.4 GHz
 band its harmonics would otherwise land in. An SD host whose `vqmmc-supply`

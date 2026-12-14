@@ -18,7 +18,8 @@ timer interrupts) stay in each port.
   entry framed by its provider's cell count.
 - `IdMap` reads an id map (`iommu-map` or `msi-map`, with its mask), refused
   whole when it does not decode; `pci` gives each generic host its
-  `iommu_map`.
+  `iommu_map`, and `pci::bridge_windows` reads the windows a PCI host bridge
+  forwards, each translated through the buses above it.
 - `iommu` marks a translation unit (`iommu_cells`), reads a one-cell
   specifier's stream id, and the `iommu-addresses` windows a master's
   `memory-region` regions ask its translation to keep.
@@ -27,8 +28,16 @@ timer interrupts) stay in each port.
   (`gpio_selected_regulator`) and a `regulator-fixed` with an enable line
   (`gpio_enabled_regulator`).
 - `bus` translates addresses through the tree's `ranges` and `dma-ranges`:
-  `translate`, `translated_reg`, `dma_ranges`, `dma_reach`,
-  `outbound_mmio_window`.
+  `translate` carries a window across a bus only whole, and refuses one
+  whose end passes the address space on either side; `translated_reg`;
+  `dma_ranges` refuses more than `MAX_DMA_WINDOWS` entries, or two sending
+  one bus address to different places; `dma_reach` composes every bus above
+  a node, the root included, an absent `dma-ranges` passing addresses
+  through. `placed_nodes` walks the nodes a consumer may use with the buses
+  above each, so the node last yielded has its `reg` translated and its DMA
+  reach composed, and nothing stays placed once the walk ends;
+  `scan_translated` is the early-returning walk over every node.
+- `read_int_cells` reads a one- or two-cell integer property.
 - `write` (feature `writer`) writes a tree, for a build tool emitting one for
   firmware: `FdtWriter` lays out the header, an empty reservation map, the
   structure and the strings, each name stored once, and `finish` refuses a

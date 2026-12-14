@@ -127,6 +127,22 @@ fn build_xhci_node_forwards_the_bar_and_dma_under_the_xhci_compatible_key() {
     assert_eq!(dma.length(), DMA_GRANT_LEN);
 }
 
+/// The controller's driver is offered every window the VL805 reaches memory
+/// through, as the VL805 was, to carve under the one its rule picks.
+#[test]
+fn build_xhci_node_forwards_every_dma_window() {
+    let snooped = tairix_abi::DmaCoherence::Snooped;
+    let peripherals = HwResource::dma_translated(0xFF80_0000, 0x0380_0000, 0x7C00_0000, snooped);
+    let memory = HwResource::dma(DMA_APERTURE_TOP, DMA_GRANT_LEN, snooped);
+    let grants = [peripherals, HwResource::mmio(BAR_CPU_PHYS, BAR_LEN), memory];
+    let node = build_xhci_node(grants.iter()).expect("node B builds");
+    let mut forwarded = node
+        .resources()
+        .iter()
+        .filter(|r| r.kind() == Some(HwResourceKind::Dma));
+    assert!(forwarded.by_ref().eq([&peripherals, &memory]));
+}
+
 #[test]
 fn build_xhci_node_fails_closed_without_the_bar_grant() {
     // Only the DMA grant: the controller's register window is missing, so no

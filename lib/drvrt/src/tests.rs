@@ -1041,6 +1041,38 @@ fn a_slab_outlives_whatever_becomes_of_its_host() {
 }
 
 #[test]
+fn carves_go_under_the_window_from_the_bottom_of_memory_unless_one_is_selected() {
+    let mock = MockSyscalls::new();
+    mock.back(DMA_HANDLE, 0x4000, 0x7C00_0000);
+    let base = mock.back(MEMORY_WINDOW_HANDLE, 0x4000, MEMORY_WINDOW_DEVICE_BASE);
+    let frees = mock.dma_frees();
+    let host = RtDriverHost::new(
+        caps(&[CapabilityId::MEM_DMA]),
+        mock,
+        &[peripheral_window(), memory_window()],
+        None,
+    )
+    .unwrap();
+    {
+        let slab = host.alloc_dma_zeroed(0x1000).expect("carve");
+        assert_eq!(slab.device_addr(), MEMORY_WINDOW_DEVICE_BASE);
+    }
+    assert_eq!(*frees.lock().unwrap(), [(MEMORY_WINDOW_HANDLE, va(base))]);
+
+    let mock = MockSyscalls::new();
+    mock.back(DMA_HANDLE, 0x4000, 0x7C00_0000);
+    let host = RtDriverHost::new(
+        caps(&[CapabilityId::MEM_DMA]),
+        mock,
+        &[peripheral_window()],
+        None,
+    )
+    .unwrap();
+    let slab = host.alloc_dma_zeroed(0x1000).expect("carve");
+    assert_eq!(slab.device_addr(), 0x7C00_0000, "else the first granted");
+}
+
+#[test]
 fn only_a_delivered_dma_window_can_be_selected() {
     let mock = MockSyscalls::new();
     let mut host = RtDriverHost::new(

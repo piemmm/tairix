@@ -4,7 +4,7 @@
 //! which id an `iommus` specifier names its master by, and the windows a
 //! master's reserved-memory regions ask its translation to keep.
 
-use crate::bus::{bus_level, translated_reg, BusLevel, MAX_WALK_DEPTH};
+use crate::bus::{scan_translated, translated_reg, BusLevel, MAX_WALK_DEPTH};
 use crate::specifier::PhandleArgs;
 use crate::{be_u32, phandle_ref, read_cells, Fdt, FdtError, Node};
 
@@ -126,26 +126,18 @@ struct Located<'a> {
 }
 
 fn locate<'a>(fdt: &Fdt<'a>, phandle: u32) -> Option<Located<'a>> {
-    let mut levels = [BusLevel::DEFAULT; MAX_WALK_DEPTH];
-    for node in fdt.nodes() {
-        let node = node.ok()?;
-        let depth = node.depth() as usize;
-        if depth >= MAX_WALK_DEPTH {
+    scan_translated(fdt, |node, above, depth| {
+        if node.phandle() != Some(phandle) {
             return None;
         }
-        if node.phandle() == Some(phandle) {
-            return Some(Located {
-                node,
-                depth,
-                levels,
-            });
-        }
-        levels[depth] = bus_level(&node);
-        if depth == 0 {
-            levels[0].ranges = None;
-        }
-    }
-    None
+        let mut levels = [BusLevel::DEFAULT; MAX_WALK_DEPTH];
+        levels.get_mut(..above.len())?.copy_from_slice(above);
+        Some(Located {
+            node: *node,
+            depth,
+            levels,
+        })
+    })
 }
 
 /// The `#address-cells` and `#size-cells` governing the `reg` of the node

@@ -35,15 +35,18 @@ The shared device-tree walk reads the generic DMA binding for every FDT port.
   channels the tree leaves to this system (`dma-channel-mask`, numbered from
   the node's own first channel, or a port's vendor spelling converted to
   that numbering). The duty records whether the tree stated a mask at all.
-- **Its windows**: one `Dma` resource per window its buses compose to
-  (`tairix_fdt::dma_reach`): each bus's `dma-ranges` clips and rebases the
-  windows of the buses below it, splitting where an entry boundary changes the
-  offset, and an empty property is the identity at its own bus only. Each
-  window carries the bus address it starts at and is flagged `DMA_TRANSLATED`,
-  so one starting at bus `0` is never read as an untranslated limit. A
-  controller with nothing on the way that translates reaches memory
-  untranslated and gets one unconstrained window; a bus with no property maps
-  nothing.
+- **Its windows**: the `Dma` resources of the windows its buses compose to
+  (`tairix_fdt::dma_reach`, granted by `fdtwalk::reach_grants`): each bus's
+  `dma-ranges` clips and rebases the windows of the buses below it, splitting
+  where an entry boundary changes the offset, and an empty or absent property
+  is the identity at its own bus, the buses above it still applying. The
+  memory from zero the windows pass through unchanged is one plain bound;
+  every other window carries the bus address it starts at and is flagged
+  `DMA_TRANSLATED`. A controller with nothing on the way that translates or
+  bounds an address reaches memory untranslated and gets one unconstrained
+  window; a property that cannot be decoded maps nothing, so its driver is
+  withheld DMA the tree does not describe
+  ([hardware detection](hardware-detection.md)).
 - **A consumer's request lines**: each `dmas` entry becomes a DMA `LinkRequest`
   naming its controller's endpoint, the specifier in the controller's own
   binding (up to two cells — a wider entry is dropped, never truncated), the
@@ -111,9 +114,11 @@ makes:
   FIFO.
 - The engines reach memory through the first window other than that
   aperture, even one spanning the registers too: the Pi 4's `/scb` maps all 16
-  GiB one to one beside the aperture DMA4 reaches peripherals through, at
-  `0x4_7c000000`. A node whose only window covers the registers names no
-  separate way to memory, and its driver ends saying so.
+  GiB one to one, its plain bound, beside the aperture DMA4 reaches
+  peripherals through, at `0x4_7c000000`. A plain window passes the
+  addresses below its limit through unchanged, and its width for that choice
+  is everything below its limit. A node whose only window covers the
+  registers names no separate way to memory, and its driver ends saying so.
 - Every buffer is carved by the endpoint, after every check has passed.
 - A posted `Wait` is answered at the first boundary past the position it
   names. Boundaries are counted by which period the channel has reached, so
@@ -155,8 +160,8 @@ Channel `n`'s interrupt is the node's `n`-th, so lines a binding shares
 At bring-up the driver resets every channel the mask leaves it, served or not,
 before it declares the device quiesced, so a chain a dead instance left
 running — even on a channel whose interrupt line no longer binds — is stopped
-before its memory leaves quarantine. It reaches peripherals through the translated
-window covering its own registers and carves from the others.
+before its memory leaves quarantine. It reaches peripherals through the narrowest
+window covering its own registers and carves from the first other.
 
 The specifier is the downstream binding's one cell. Bits 4:0 are the DREQ,
 which must be non-zero; AXI priority (19:16), panic priority (23:20),

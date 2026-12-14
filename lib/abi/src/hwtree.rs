@@ -1589,14 +1589,21 @@ impl HwResource {
     }
 
     /// The bus address the CPU-physical range `[cpu, cpu + len)` has through
-    /// this translated [`Dma`](HwResourceKind::Dma) window, or [`None`] when
-    /// this is not such a window or the range does not lie wholly inside it.
+    /// this [`Dma`](HwResourceKind::Dma) window: through a translated one,
+    /// where the window rebases it; through an untranslated one, which passes
+    /// addresses through, the range's own where it ends below the window's
+    /// limit or the window states none. [`None`] for any other kind, or a
+    /// range the window does not wholly reach.
     #[must_use]
     pub fn dma_bus_address(&self, cpu: u64, len: u64) -> Option<u64> {
-        if !self.is_translated_dma_window() {
+        if self.kind() != Some(HwResourceKind::Dma) {
             return None;
         }
-        translate_dma_window(self.base, self.len, self.xlate, cpu, len)
+        if self.is_translated_dma_window() {
+            return translate_dma_window(self.base, self.len, self.xlate, cpu, len);
+        }
+        let end = cpu.checked_add(len)?;
+        (self.base == 0 || end <= self.base).then_some(cpu)
     }
 
     /// An outbound bus address window: `cpu_base`..`cpu_base+len` on the
@@ -2556,6 +2563,29 @@ impl HwResource {
         len: 0,
         xlate: 0,
     };
+}
+
+/// The [`Dma`](HwResourceKind::Dma) grant among `resources` a driver's
+/// buffers are carved under unless it selects another: the first holding
+/// every block placed below its top
+/// ([`HwResource::dma_from_bottom_of_memory`]), else the first. One rule, so
+/// a driver bounding its device's DMA by a window bounds it by the one its
+/// buffers come from.
+#[must_use]
+pub fn dma_carve_window<'a>(
+    resources: impl IntoIterator<Item = &'a HwResource>,
+) -> Option<&'a HwResource> {
+    let mut first = None;
+    for resource in resources {
+        if resource.kind() != Some(HwResourceKind::Dma) {
+            continue;
+        }
+        if resource.dma_from_bottom_of_memory() {
+            return Some(resource);
+        }
+        first.get_or_insert(resource);
+    }
+    first
 }
 
 /// A kernel-issued device-resource grant delivered to a driver process:
@@ -5376,6 +5406,31 @@ mod tests {
     }
 
     #[test]
+    fn buffers_are_carved_under_the_first_window_from_the_bottom_of_memory_else_the_first() {
+        let coherence = crate::DmaCoherence::Snooped;
+        let low = HwResource::dma_translated(0x4000_0000, 0x4000_0000, 0xC000_0000, coherence);
+        let peripherals =
+            HwResource::dma_translated(0xFF80_0000, 0x0380_0000, 0x7C00_0000, coherence);
+        let high = HwResource::dma_translated(0x2_4000_0000, 0x4000_0000, 0, coherence);
+        let plain = HwResource::dma(0x8000_0000, 0, coherence);
+        let mmio = HwResource::mmio(0, 0x1000);
+        assert_eq!(
+            super::dma_carve_window([&mmio, &peripherals, &low]),
+            Some(&low)
+        );
+        assert_eq!(
+            super::dma_carve_window([&peripherals, &plain, &low]),
+            Some(&plain)
+        );
+        assert_eq!(
+            super::dma_carve_window([&mmio, &peripherals, &high]),
+            Some(&peripherals)
+        );
+        assert_eq!(super::dma_carve_window([&mmio]), None);
+        assert_eq!(super::dma_carve_window([]), None);
+    }
+
+    #[test]
     fn a_translated_dma_window_covers_only_a_sub_window_with_its_own_offset() {
         // CPU 0x8000_0000..0xC000_0000, reached at bus 0..0x4000_0000.
         let parent =
@@ -5420,6 +5475,17 @@ mod tests {
     }
 
     #[test]
+    fn an_untranslated_window_passes_through_a_range_ending_below_its_limit() {
+        let low = HwResource::dma(0x4000_0000, 0x4000_0000, crate::DmaCoherence::Snooped);
+        assert_eq!(low.dma_bus_address(0, 4), Some(0));
+        assert_eq!(low.dma_bus_address(0x3fff_fffc, 4), Some(0x3fff_fffc));
+        assert_eq!(low.dma_bus_address(0x3fff_fffc, 8), None, "past its limit");
+        let unbounded = HwResource::dma(0, 0, crate::DmaCoherence::Unsnooped);
+        assert_eq!(unbounded.dma_bus_address(0xfe20_3004, 4), Some(0xfe20_3004));
+        assert_eq!(unbounded.dma_bus_address(u64::MAX - 1, 4), None);
+    }
+
+    #[test]
     fn a_translated_window_rebases_only_a_range_wholly_inside_its_cpu_side() {
         // A peripheral window: CPU 0xfc00_0000 up to
         // 0xff80_0000, reached at bus 0x7c00_0000.
@@ -5449,12 +5515,6 @@ mod tests {
         let at_zero =
             HwResource::dma_translated(0xC000_0000, 0x4000_0000, 0, crate::DmaCoherence::Snooped);
         assert_eq!(at_zero.dma_bus_address(0x8000_0010, 4), Some(0x10));
-        // Only a translated window translates.
-        assert_eq!(
-            HwResource::dma(0x4000_0000, 0x4000_0000, crate::DmaCoherence::Snooped)
-                .dma_bus_address(0, 4),
-            None
-        );
         assert_eq!(HwResource::mmio(0, 0x1000).dma_bus_address(0, 4), None);
         assert_eq!(translate_dma_window(0x1000, 0x2000, 0, 0, 4), None);
         assert_eq!(

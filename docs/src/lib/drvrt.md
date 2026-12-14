@@ -35,8 +35,12 @@ grant slice instead, for tests and verticals.)
 exactly `resource`, for a syscall that takes one. A node reaching memory and
 peripherals through separate translated `Dma` windows names which one reaches
 memory with `select_dma_window` before its first carve, and every carve and
-free then goes through it; without a selection the node's first `Dma` grant is
-used.
+free then goes through it. Without a selection a carve goes under the window
+`tairix_abi::dma_carve_window` picks: the node's first `Dma` grant reaching up
+from the bottom of memory, since the allocator places a block below a ceiling
+and above no floor; failing that, its first. A driver carving under a grant
+handle it names itself — the xHCI aperture, a GPU's buffers — takes the same
+window.
 
 `RtDriverHost::resources()` exposes the granted `HwResource`s read-only, so a
 driver derives its concrete bring-up inputs — its register BAR window and DMA

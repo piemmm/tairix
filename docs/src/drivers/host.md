@@ -289,8 +289,8 @@ store (the shared encrypted-root image fixture, planted with the autoload
 driver bundles the `image_drivers` pipeline cross-compiles and signs) and
 attaches a
 `virtio-keyboard` device. The discovered virtio-input node carries its
-register window, a coherent DMA constraint, and its discovered GICv2
-interrupt line as grant requests (§18.3); `devmgr` matches the signed bundle
+register window, the DMA grants its slot's buses give it, and its
+discovered GICv2 interrupt line as grant requests (§18.3); `devmgr` matches the signed bundle
 to it and requests the load, the kernel signature-verifies and spawns it into
 its own user-space process, and the autoloaded driver maps its window, brings
 the device up, **binds its granted interrupt line and parks on `irq_wait`**

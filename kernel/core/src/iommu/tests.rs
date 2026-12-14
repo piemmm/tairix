@@ -1074,15 +1074,21 @@ fn a_unit_s_registers_are_guarded() {
     assert!(!translation.guards(0xFED8_F000, PAGE));
 }
 
-/// A unit node keyed `compatible`, stating that its DMA snoops, as discovery
-/// states every unit's.
-fn snooping_unit(compatible: &[u8]) -> HwNode {
+/// A unit node keyed `compatible`, granted `windows`.
+fn granted_unit(compatible: &[u8], windows: &[HwResource]) -> HwNode {
     let mut unit = HwNode::new(UNIT_NODE, HW_NODE_ROOT_ID, HwDeviceClass::Iommu);
     unit.push_match_key(HwMatchKey::compatible(compatible).unwrap())
         .unwrap();
-    unit.push_resource(HwResource::dma(0, 0, DmaCoherence::Snooped))
-        .unwrap();
+    for &window in windows {
+        unit.push_resource(window).unwrap();
+    }
     unit
+}
+
+/// A unit node keyed `compatible`, granted a window its bus bounds nothing
+/// in, through which its DMA snoops.
+fn snooping_unit(compatible: &[u8]) -> HwNode {
+    granted_unit(compatible, &[HwResource::dma(0, 0, DmaCoherence::Snooped)])
 }
 
 /// A snooping unit's node stating the width of the physical addresses its
@@ -1095,8 +1101,8 @@ fn stated_unit(compatible: &[u8], bits: u64) -> HwNode {
 }
 
 /// Every family keeps a unit's tables, queues and records through the CPU's
-/// caches, so a unit that does not snoop them, or whose node does not say it
-/// does, is never taken over: the devices behind it master nothing.
+/// caches, so a unit whose window does not snoop them is never taken over:
+/// the devices behind it master nothing.
 #[test]
 fn a_unit_that_does_not_say_it_snoops_is_refused() {
     use tairix_abi::sysinfo::DmaUnitState;
@@ -1109,25 +1115,11 @@ fn a_unit_that_does_not_say_it_snoops_is_refused() {
         reset: None,
         node: &|_| None,
     };
-    let silent = {
-        let mut unit = HwNode::new(UNIT_NODE, HW_NODE_ROOT_ID, HwDeviceClass::Iommu);
-        unit.push_match_key(
-            HwMatchKey::compatible(tairix_kernel_iommu_smmuv3::COMPATIBLE).unwrap(),
-        )
-        .unwrap();
-        unit
-    };
-    let mut unsnooped = silent;
-    unsnooped
-        .push_resource(HwResource::dma(0, 0, DmaCoherence::Unsnooped))
-        .unwrap();
-    let mut mixed = snooping_unit(tairix_kernel_iommu_smmuv3::COMPATIBLE);
-    mixed
-        .push_resource(HwResource::dma(0, 0, DmaCoherence::Unsnooped))
-        .unwrap();
-    for unit in [silent, unsnooped, mixed] {
-        assert_eq!(take_over(&unit, &env).err(), Some(Refusal::Unsnooped));
-    }
+    let unsnooped = granted_unit(
+        tairix_kernel_iommu_smmuv3::COMPATIBLE,
+        &[HwResource::dma(0, 0, DmaCoherence::Unsnooped)],
+    );
+    assert_eq!(take_over(&unsnooped, &env).err(), Some(Refusal::Unsnooped));
     let (_, tree) = rig!(Behaviour::Correct);
     let translation = Translation::start(
         Vec::new(),
@@ -1139,6 +1131,55 @@ fn a_unit_that_does_not_say_it_snoops_is_refused() {
         &mut |_, _| {},
     );
     assert_eq!(units(&translation)[0].state, DmaUnitState::Unsnooped);
+}
+
+/// What a unit walks and writes is named by physical address, so a unit, or
+/// the master it is inside, granted no one window it masters memory through
+/// untranslated — none, several, or a viewport moving its addresses — is
+/// never taken over: the devices behind it master nothing.
+#[test]
+fn a_unit_granted_no_one_untranslated_window_is_refused() {
+    use tairix_abi::sysinfo::{DmaUnitFamily, DmaUnitState};
+    let env = UnitEnv {
+        mmio: &|_, _| panic!("no register is reached"),
+        frames: &NO_FRAMES,
+        coherence: Some(&EVERY_LINE),
+        clock: &NoClock,
+        function: None,
+        reset: Some(&ONE_RESET),
+        node: &pm_block,
+    };
+    let snooped = HwResource::dma(0, 0, DmaCoherence::Snooped);
+    let moved = HwResource::dma_translated(
+        0x1_0000_0000,
+        0x1_0000_0000,
+        0x4_0000_0000,
+        DmaCoherence::Snooped,
+    );
+    let smmu =
+        |windows: &[HwResource]| granted_unit(tairix_kernel_iommu_smmuv3::COMPATIBLE, windows);
+    let silent = smmu(&[]);
+    for unit in [
+        silent,
+        smmu(&[snooped, snooped]),
+        smmu(&[moved]),
+        gpu_bare(),
+    ] {
+        assert_eq!(take_over(&unit, &env).err(), Some(Refusal::NoDmaWindow));
+    }
+    let (_, tree) = rig!(Behaviour::Correct);
+    let translation = Translation::start(
+        Vec::new(),
+        vec![Stranded::of(&silent, Refusal::NoDmaWindow)],
+        Vec::new(),
+        tree,
+        audit_sink(),
+        None,
+        &mut |_, _| {},
+    );
+    let listed = units(&translation);
+    assert_eq!(listed[0].family, DmaUnitFamily::Smmuv3);
+    assert_eq!(listed[0].state, DmaUnitState::NoDmaWindow);
 }
 
 #[test]
@@ -1174,6 +1215,7 @@ fn a_unit_no_family_drives_or_whose_registers_are_unreachable_is_refused() {
 /// reached.
 #[test]
 fn a_unit_whose_platform_states_no_width_is_refused() {
+    use tairix_abi::sysinfo::DmaUnitState;
     let env = UnitEnv {
         mmio: &|_, _| panic!("no register is reached"),
         frames: &NO_FRAMES,
@@ -1190,10 +1232,18 @@ fn a_unit_whose_platform_states_no_width_is_refused() {
         let mut unit = snooping_unit(compatible);
         unit.push_resource(HwResource::mmio(0xFED9_0000, PAGE))
             .unwrap();
-        assert_eq!(
-            take_over(&unit, &env).err(),
-            Some(Refusal::Unit(IommuError::OutOfRange))
+        assert_eq!(take_over(&unit, &env).err(), Some(Refusal::NoWidth));
+        let (_, tree) = rig!(Behaviour::Correct);
+        let translation = Translation::start(
+            Vec::new(),
+            vec![Stranded::of(&unit, Refusal::NoWidth)],
+            Vec::new(),
+            tree,
+            audit_sink(),
+            None,
+            &mut |_, _| {},
         );
+        assert_eq!(units(&translation)[0].state, DmaUnitState::NoWidth);
     }
 }
 
@@ -1326,6 +1376,47 @@ fn an_amd_vi_unit_is_taken_over_by_its_own_family() {
     }
 }
 
+/// A unit's bus bounds what it walks and writes where its window says so:
+/// its tables come from below the window's top, and none can be had where no
+/// free memory lies below it.
+#[test]
+fn a_unit_granted_a_bounded_window_reaches_no_further_than_it() {
+    const LEN: u64 = 0x4000;
+    #[repr(C, align(4096))]
+    struct Registers([u64; 0x800]);
+    let registers = crate::forever(Box::new(Registers([0; 0x800])));
+    let window = NonNull::from(&mut registers.0).cast::<u8>();
+    let env = UnitEnv {
+        mmio: &move |base, len| {
+            (base == 0xFED8_0000 && usize::try_from(LEN) == Ok(len)).then_some(window)
+        },
+        frames: &NO_FRAMES,
+        coherence: None,
+        clock: &NoClock,
+        function: None,
+        reset: None,
+        node: &|_| None,
+    };
+    for (top, reached) in [
+        (4 * NO_FRAMES_AT, Ok(4 * NO_FRAMES_AT)),
+        (NO_FRAMES_AT, Err(IommuError::Exhausted)),
+    ] {
+        let amdvi = granted_unit(
+            tairix_kernel_iommu_amdvi::COMPATIBLE,
+            &[
+                HwResource::dma(top, top, DmaCoherence::Snooped),
+                HwResource::property(HwProperty::PhysicalAddressBits, 40),
+                HwResource::mmio(0xFED8_0000, LEN),
+            ],
+        );
+        let reach = take_over(&amdvi, &env).map(|unit| unit.unit.profile().reach);
+        assert_eq!(
+            reach.map(|reach| (reach.bus_limit, reach.output_limit())),
+            reached.map(|top| (top, top)).map_err(Refusal::Unit)
+        );
+    }
+}
+
 struct NoClock;
 
 impl Clock for NoClock {
@@ -1334,8 +1425,9 @@ impl Clock for NoClock {
     }
 }
 
+const NO_FRAMES_AT: u64 = 0x2_0000_0000;
 static NO_FRAMES: tairix_kernel_iommu_api::hostmem::HostFrames =
-    tairix_kernel_iommu_api::hostmem::HostFrames::new(0x2_0000_0000);
+    tairix_kernel_iommu_api::hostmem::HostFrames::new(NO_FRAMES_AT);
 
 fn audit_sink() -> &'static TestSink {
     crate::forever(Box::new(TestSink::new()))
@@ -3430,9 +3522,21 @@ const GPU_NODE: u32 = 200;
 const PM_NODE: u32 = 201;
 const HUB: u64 = 0xFEC0_0000;
 
+/// The top of the window the GPU's bus carries its DMA through untranslated.
+const GPU_BUS: u64 = 0x4_0000_0000;
+
 /// A GPU whose MMU is inside it, as discovery states one: its hub window
-/// named, its reset and power domain those of the block at [`PM_NODE`].
+/// named, its reset and power domain those of the block at [`PM_NODE`], and
+/// the window its bus carries its DMA through, which does not snoop.
 fn gpu_master() -> HwNode {
+    let mut gpu = gpu_bare();
+    gpu.push_resource(HwResource::dma(GPU_BUS, GPU_BUS, DmaCoherence::Unsnooped))
+        .unwrap();
+    gpu
+}
+
+/// [`gpu_master`] granted no window.
+fn gpu_bare() -> HwNode {
     let mut gpu = HwNode::new(GPU_NODE, HW_NODE_ROOT_ID, HwDeviceClass::Display);
     gpu.push_match_key(HwMatchKey::compatible(tairix_kernel_iommu_v3d::COMPATIBLE).unwrap())
         .unwrap();
@@ -3585,6 +3689,9 @@ fn a_unit_inside_its_master_is_refused_unless_its_reset_is_held() {
     elsewhere
         .push_resource(HwResource::reset(PM_NODE + 7, 0))
         .unwrap();
+    elsewhere
+        .push_resource(HwResource::dma(GPU_BUS, GPU_BUS, DmaCoherence::Unsnooped))
+        .unwrap();
     assert_eq!(
         take_over(&elsewhere, &env(held, written)).err(),
         Some(Refusal::Unheld),
@@ -3596,6 +3703,9 @@ fn a_unit_inside_its_master_is_refused_unless_its_reset_is_held() {
         .unwrap();
     unnamed
         .push_resource(HwResource::mmio(HUB, 0x4000))
+        .unwrap();
+    unnamed
+        .push_resource(HwResource::dma(GPU_BUS, GPU_BUS, DmaCoherence::Unsnooped))
         .unwrap();
     assert_eq!(
         take_over(&unnamed, &env(held, written)).err(),
@@ -3624,9 +3734,28 @@ fn a_unit_inside_its_master_is_taken_over_holding_it() {
     assert_eq!(unit.family, DmaUnitFamily::V3d);
     assert_eq!(unit.faults, FaultSignal::Requests);
     assert!(unit.unit.integrated().is_some());
+    assert_eq!(
+        unit.unit.profile().reach.output_limit(),
+        1 << 32,
+        "what the unit names, past which its bus carries more"
+    );
     assert!(
         ONE_RESET.holds.load(Ordering::Relaxed) > before,
         "the GPU is held from take-over"
+    );
+    let mut bounded = gpu_bare();
+    bounded
+        .push_resource(HwResource::dma(
+            0x8000_0000,
+            0x8000_0000,
+            DmaCoherence::Unsnooped,
+        ))
+        .unwrap();
+    let unit = take_over(&bounded, &env).expect("the GPU's unit is taken over");
+    assert_eq!(
+        unit.unit.profile().reach.output_limit(),
+        0x8000_0000,
+        "what its bus carries, short of what the unit names"
     );
 }
 
@@ -4025,6 +4154,7 @@ fn a_storm_drained_at_its_owner_s_requests_is_silenced_through_the_unit() {
         &NoClock,
         model,
         tairix_arch_api::ResetLine::new(0),
+        UNBOUNDED_BUS,
     )
     .expect("the GPU's unit is taken over");
     let unit = kept(gpu).expect("kept");

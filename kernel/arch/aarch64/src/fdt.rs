@@ -22,7 +22,7 @@
 //! port shares one definition; only the GIC interrupt specifier below is
 //! genuinely this architecture's.
 
-use tairix_fdt::{read_cells, scan_translated, translated_reg, BusLevel, Node};
+use tairix_fdt::{read_int_cells, scan_translated, translated_reg, BusLevel, Node};
 
 pub use tairix_fdt::{Fdt, FdtError};
 
@@ -90,25 +90,11 @@ fn debug_node_dense_base(
 /// Resolve a CPU-node phandle to that CPU's MPIDR affinity (its `reg`), or
 /// `None` when no node carries the phandle or it has no readable `reg`.
 ///
-/// Phandles are unique within a device tree, so the first node whose
-/// `phandle` (or the legacy `linux,phandle`) matches is the referenced CPU;
-/// its `reg` is the affinity, read in the `/cpus` `#address-cells` width
-/// (one cell on the common binding, two where the upper affinity bits are
-/// used — size cells are zero, so there is no window to translate).
+/// The affinity is one cell on the common binding, two where the upper
+/// affinity bits are used; size cells are zero, so there is no window to
+/// translate.
 fn cpu_affinity_for_phandle(fdt: &Fdt<'_>, phandle: u32) -> Option<u64> {
-    fdt.nodes().flatten().find_map(|node| {
-        let node_phandle = node
-            .property("phandle")
-            .or_else(|| node.property("linux,phandle"))?
-            .read_be_u32(0)
-            .ok()?;
-        if node_phandle != phandle {
-            return None;
-        }
-        let reg = node.property("reg")?.value();
-        let cells = if reg.len() >= 8 { 2 } else { 1 };
-        read_cells(reg, 0, cells)
-    })
+    read_int_cells(fdt.node_by_phandle(phandle)?.property("reg")?.value())
 }
 
 /// The PSCI conduit a platform uses to call firmware (
@@ -168,31 +154,18 @@ fn node_is_psci(node: &tairix_fdt::Node<'_>) -> bool {
     })
 }
 
-/// Read the generic-timer counter frequency (Hz) the `/timer` node
-/// declares through its `clock-frequency` property, if any.
-///
-/// `clock-frequency` is the standard `arm,armv?-timer` override the
-/// device tree carries when firmware leaves `CNTFRQ_EL0` mis-programmed
-/// (FreeBSD's BSD-3-Clause `generic_timer.c` likewise prefers it). The canonical
-/// source is still the `CNTFRQ_EL0` register (`kernel_arch::read_cntfrq`);
-/// this surfaces only the optional tree override so the boot path can
-/// prefer it. Returns `None` when the node omits the property or the
-/// value is not a single big-endian `u32`.
+/// The counter frequency (Hz) the generic timer's node declares in
+/// `clock-frequency`: the override a tree carries for firmware that leaves
+/// `CNTFRQ_EL0` mis-programmed. [`None`] when the property is absent or is
+/// not exactly one `u32` cell.
 #[must_use]
 pub fn timer_clock_frequency(fdt: &Fdt<'_>) -> Option<u32> {
-    // Match the generic-timer node by its `compatible` string and read
-    // `clock-frequency` from that node's own properties, via the shared
-    // `Fdt::nodes` walk — the same early-returning traversal
-    // [`crate::gic::configure_from_fdt`] uses. This
-    // stops at the first matching node and only ever reads that node's
-    // properties, never scanning the whole tree.
     let node = fdt
         .nodes()
         .flatten()
         .find(|node| node.is_compatible("arm,armv8-timer"))?;
-    let value = node.property("clock-frequency")?.value();
-    let bytes = value.get(0..4)?;
-    Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    let cell = node.property("clock-frequency")?.value().try_into().ok()?;
+    Some(u32::from_be_bytes(cell))
 }
 
 /// Select the generic-timer frequency (Hz) to drive preemption with,
@@ -371,6 +344,43 @@ mod tests {
         assert_eq!(out, [0, 0]);
     }
 
+    /// A CPU's affinity is its whole one- or two-cell `reg`; a `reg` of any
+    /// other length names no CPU, so a debug node naming it is skipped.
+    #[test]
+    fn a_debug_node_s_cpu_is_named_by_its_whole_affinity() {
+        let base = |cpu_reg: &[u32]| {
+            let mut b = FdtWriter::new();
+            b.begin_node("");
+            b.prop_u32("#address-cells", 2);
+            b.prop_u32("#size-cells", 2);
+            b.begin_node("cpus");
+            b.prop_u32("#address-cells", 2);
+            b.prop_u32("#size-cells", 0);
+            b.begin_node("cpu@100000100");
+            b.prop_str("device_type", "cpu");
+            b.prop_cells("reg", cpu_reg);
+            b.prop_u32("phandle", 1);
+            b.end_node();
+            b.end_node();
+            b.begin_node("debug@f6510000");
+            b.prop_str("compatible", "arm,coresight-cpu-debug");
+            b.prop_cells("reg", &[0, 0xf651_0000, 0, 0x1000]);
+            b.prop_u32("cpu", 1);
+            b.end_node();
+            b.end_node();
+            let blob = b.build();
+            let mut out = [0usize; 1];
+            debug_component_bases(
+                &Fdt::new(&blob).expect("valid fdt"),
+                &[0x1_0000_0100],
+                &mut out,
+            );
+            out[0]
+        };
+        assert_eq!(base(&[1, 0x100]), 0xf651_0000);
+        assert_eq!(base(&[1, 0x100, 0]), 0, "three cells name no CPU");
+    }
+
     #[test]
     fn a_tree_with_no_debug_nodes_installs_nothing() {
         // The QEMU `virt` / stock Pi 4 shape: no debug components described,
@@ -383,17 +393,15 @@ mod tests {
         assert_eq!(out, [0, 0]);
     }
 
-    /// Build a minimal tree carrying a `/timer` node with the given
-    /// `clock-frequency` (a single big-endian `u32`), used to exercise
-    /// the P4 counter-rate override reader.
-    fn tree_with_timer_clock(hz: u32) -> std::vec::Vec<u8> {
+    /// A tree whose `/timer` node's `clock-frequency` is `cells`.
+    fn tree_with_timer_clock(cells: &[u32]) -> std::vec::Vec<u8> {
         let mut b = FdtWriter::new();
         b.begin_node("");
         b.prop_u32("#address-cells", 2);
         b.prop_u32("#size-cells", 2);
         b.begin_node("timer");
         b.prop_str("compatible", "arm,armv8-timer");
-        b.prop_u32("clock-frequency", hz);
+        b.prop_cells("clock-frequency", cells);
         b.end_node();
         b.end_node();
         b.build()
@@ -446,9 +454,18 @@ mod tests {
     #[test]
     fn reads_timer_clock_frequency_when_the_node_declares_it() {
         // The Pi 4's 54 MHz crystal is the evocative value here.
-        let blob = tree_with_timer_clock(54_000_000);
+        let blob = tree_with_timer_clock(&[54_000_000]);
         let fdt = Fdt::new(&blob).expect("valid fdt");
         assert_eq!(timer_clock_frequency(&fdt), Some(54_000_000));
+    }
+
+    #[test]
+    fn a_timer_clock_frequency_of_any_other_width_is_no_override() {
+        for cells in [&[0, 54_000_000][..], &[]] {
+            let blob = tree_with_timer_clock(cells);
+            let fdt = Fdt::new(&blob).expect("valid fdt");
+            assert_eq!(timer_clock_frequency(&fdt), None, "{cells:?}");
+        }
     }
 
     #[test]

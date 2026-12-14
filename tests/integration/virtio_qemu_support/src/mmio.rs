@@ -1,12 +1,13 @@
 //! The `virt` boards: a `virtio,mmio` slot of the device tree the boot read.
 
+use tairix_arch_api::fdtwalk::FdtPlatform;
 use tairix_drv_bus_mmio::virtio_mmio_bus_from_dtb;
 use tairix_drv_bus_virtio::MmioTransport;
 use tairix_fdt::Fdt;
 use tairix_itest_boot_chassis::boot_tree;
 use tairix_itest_port_kernel::{note, SERIAL_SINK};
 use tairix_kernel::floor_irq::ArmedLine;
-use tairix_kernel::hwdiscovery::virtio_mmio_slot;
+use tairix_kernel::iommu_fdt::slot;
 use tairix_kernel_irq::Trigger;
 use tairix_kernel_mem::{HostPageTable, MmioMap, PhysAddr};
 use tairix_kernel_sec::captable::TaskCapabilities;
@@ -47,8 +48,8 @@ pub(crate) fn bring_up(
             .map_err(|_| Step::MmioProvision)?
     };
     note("virtio-qemu: MMIO transport provisioned");
-    let line = virtio_mmio_slot(&fdt, provision.base)
-        .and_then(|slot| board::slot_line(&fdt, &slot))
+    let line = slot(&fdt, provision.base, board::Platform::DEFAULT_DMA_COHERENCE)
+        .and_then(|slot| board::slot_line(&fdt, &slot.node))
         .ok_or(Step::DeviceLine)?;
     // A virtio-MMIO transport signals by level until its status is acknowledged.
     let armed = board::lines()

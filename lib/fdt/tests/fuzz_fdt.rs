@@ -15,7 +15,8 @@
 //!   public reader ([`tairix_fdt::Fdt::first_memory_region`],
 //!   `timebase_frequency`, `each_cpu`, `property`, `property_u64`, the node
 //!   and property iterators, the phandle and compatible lookups, the
-//!   supply decoders and the PCI host decoder) never panics and never reads out of bounds — the
+//!   supply decoders, the PCI host decoder and the placed-node walk) never
+//!   panics and never reads out of bounds — the
 //!   reader either returns a well-formed view or an [`tairix_fdt::FdtError`]
 //!   (fail closed), and an iterator that has yielded an error yields nothing
 //!   more. The run aborting *is* the failure.
@@ -33,7 +34,8 @@ use tairix_fdt::iommu::{each_iommu_address, iommu_cells, stream_id};
 use tairix_fdt::pci::each_pci_host;
 use tairix_fdt::write::FdtWriter;
 use tairix_fdt::{
-    gpio_enabled_regulator, gpio_selected_regulator, phandle_args, supply, Fdt, IdMap, Node,
+    gpio_enabled_regulator, gpio_selected_regulator, phandle_args, placed_nodes, supply, Fdt,
+    IdMap, Node,
 };
 use tairix_fuzzseed::Prng;
 
@@ -212,6 +214,36 @@ fn exercise_iommu_readers(fdt: &Fdt<'_>, node: &Node<'_>) {
     let _ = windows;
 }
 
+/// Drain the operational and placed walks, reading each node they yield as
+/// their consumers do; each must end at its first error.
+fn exercise_walks(fdt: &Fdt<'_>) {
+    let mut operational = fdt.operational_nodes();
+    for node in operational.by_ref() {
+        let Ok(node) = node else {
+            assert!(
+                operational.next().is_none(),
+                "the operational walk ends at its error"
+            );
+            break;
+        };
+        let _ = node.is_operational();
+        exercise_iommu_readers(fdt, &node);
+    }
+
+    let mut placed = placed_nodes(fdt);
+    while let Some(node) = placed.next() {
+        if node.is_err() {
+            assert!(placed.node().is_none(), "nothing is placed past the error");
+            assert!(placed.next().is_none(), "the placed walk ends at its error");
+            break;
+        }
+        for index in [0, 1, usize::MAX] {
+            let _ = placed.reg(index);
+        }
+        let _ = placed.reach();
+    }
+}
+
 /// Parse `bytes` and drain every public reader: must never panic, whatever the
 /// blob, and any structural defect must surface as a returned `FdtError` or a
 /// `None`/empty iterator rather than an out-of-bounds read.
@@ -258,18 +290,7 @@ fn exercise_never_panics(bytes: &[u8]) {
         }
     });
 
-    let mut operational = fdt.operational_nodes();
-    for node in operational.by_ref() {
-        let Ok(node) = node else {
-            assert!(
-                operational.next().is_none(),
-                "the operational walk ends at its error"
-            );
-            break;
-        };
-        let _ = node.is_operational();
-        exercise_iommu_readers(&fdt, &node);
-    }
+    exercise_walks(&fdt);
 
     // Walk the whole tree, touching every node and property accessor, so a
     // corrupted token, name, or property length is forced through the

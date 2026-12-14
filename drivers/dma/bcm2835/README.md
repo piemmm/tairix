@@ -45,8 +45,8 @@ attested facts, and hands back a mapping. See `docs/src/drivers/dma.md`.
 - **A service late by a whole lap of the buffer is invisible** to the
   controller, whose count is by period. The consumer sees it in the service
   times its waits report.
-- **The peripheral side is reached only through the node's translated
-  window covering its own registers.** A tree describing no such window
+- **The peripheral side is reached only through the narrowest window
+  covering the node's own registers.** A tree describing no such window
   leaves the controller serving nothing a FIFO can be translated through.
 - **Runtime unload** stops every channel with its process; the node's
   quarantine holds their chains and buffers until the next instance resets the

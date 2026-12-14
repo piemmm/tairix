@@ -17,11 +17,11 @@
 //! * **the GIC's identity**, so a node wired to a second-level controller
 //!   keeps none of its specifiers rather than having them read as the GIC's;
 //! * **the board augmentation** the shared walk cannot know: the
-//!   `VideoCore` mailbox's DMA property-buffer carve, the GENET MAC's DMA
-//!   reach read from its parent bus, the EMMC2 SD host's translated DMA
-//!   windows and the firmware-switched rails its supplies name
-//!   (`sd_supply`), the BCM2711 PCIe host bridge's
-//!   inbound aperture and outbound window, the Broadcom DMA binding's
+//!   `VideoCore` mailbox's DMA property-buffer carve, the DMA windows the
+//!   GENET MAC and the EMMC2 SD host reach memory through, the
+//!   firmware-switched rails the SD host's supplies name (`sd_supply`), the
+//!   BCM2711 PCIe host bridge's inbound and outbound windows, the Broadcom
+//!   DMA binding's
 //!   channel mask, which counts channels across the whole DMA block, the
 //!   lines a Raspberry Pi's GPIO block lends its header, the AVS monitor's
 //!   window, which the one temperature sensor inside it takes, and the
@@ -42,11 +42,10 @@ use tairix_abi::hwlink::{LinkDuty, LinkRequest};
 use tairix_abi::{
     DmaCoherence, HwDeviceClass, HwNode, HwProperty, HwResource, HW_NODE_MAX_RESOURCES,
 };
-use tairix_arch_api::fdtwalk::push_dma_windows;
-use tairix_arch_api::fdtwalk::{emitted, FdtPlatform};
+use tairix_arch_api::fdtwalk::{emitted, physical_master_window, push_dma_windows, FdtPlatform};
+use tairix_fdt::pci::{bridge_windows, PciSpace, PciWindow};
 use tairix_fdt::{
-    bus_level, dma_ranges_aperture, dma_ranges_aperture_of, dma_reach, outbound_mmio_window,
-    read_cells, scan_translated, translated_reg, BusLevel, Node, MAX_WALK_DEPTH,
+    dma_reach, read_cells, scan_translated, translated_reg, BusLevel, Node, MAX_WALK_DEPTH,
 };
 use tairix_partids::bcm2711::{
     GENET_COMPATIBLE, GPIO_COMPATIBLE, PCIE_COMPATIBLE, THERMAL_COMPATIBLE, V3D_COMPATIBLE,
@@ -372,30 +371,21 @@ impl FdtPlatform for Aarch64Fdt {
             let _ = hw.push_resource(dma);
         }
 
-        // A BCM2711 GENET MAC masters DMA to ordinary system memory but its own
-        // node declares no reach: Devicetree Spec v0.4 §2.3.9 puts `dma-ranges`
-        // on the *bus*, so the constraint is read from the parent bus level (the
-        // Pi 4's `/scb`) — a discovered value, never a board constant. Declared
-        // here because only the platform's tree knows the aperture.
-        if names_compatible(GENET_COMPATIBLE) {
-            if let Some((aperture_top, aperture_len)) = parent_dma_aperture(depth, levels) {
-                // No room left simply carries no carve request; the capacity
-                // bound is the ABI's, never a panic.
-                let _ = hw.push_resource(HwResource::dma(aperture_top, aperture_len, coherence));
-            }
+        // The MAC and the SD host master DMA, though their nodes say so nowhere
+        // the generic walk reads; the SD host's bus window is rewritten per
+        // `SoC` stepping, and its card's supplies are lines the firmware switches.
+        if names_compatible(GENET_COMPATIBLE) || names_compatible(SD_HOST_COMPATIBLE) {
+            push_dma_windows(depth, levels, coherence, hw);
+        }
+        if names_compatible(SD_HOST_COMPATIBLE) {
+            push_sd_rails(fdt, node, hw);
         }
         // The GPU masters DMA through the MMU inside it, and its node declares
         // no reach.
         if names_compatible(V3D_COMPATIBLE) {
-            if let Some(window) = translated_master_window(depth, levels, coherence) {
+            if let Some(window) = physical_master_window(depth, levels, coherence) {
                 let _ = hw.push_resource(window);
             }
-        }
-        // The SD host masters DMA through its bus's `dma-ranges`, rewritten per
-        // `SoC` stepping, and its card's supplies are lines the firmware switches.
-        if names_compatible(SD_HOST_COMPATIBLE) {
-            push_dma_windows(depth, levels, coherence, hw);
-            push_sd_rails(fdt, node, hw);
         }
         if self.raspberry_pi && names_compatible(GPIO_COMPATIBLE) {
             let lines = HeaderLines::span(PI_HEADER_FIRST, PI_HEADER_LAST);
@@ -421,47 +411,20 @@ impl FdtPlatform for Aarch64Fdt {
                 let _ = hw.push_resource(HwResource::duty(&duty));
             }
         }
-        // The BCM2711 PCIe host bridge additionally *requests* the
-        // inbound-DMA aperture it grants devices behind it (`plans/PI.md`
-        // P10): the CPU-physical window read from its `dma-ranges`, with the
-        // node's own `#address`/`#size`-cells decoding the child PCI triple
-        // and its parent bus's `#address-cells` the CPU base. Declared here
-        // because only the platform's tree knows the aperture; the VL805 wiring carves its xHCI DMA region below the top.
+        // The BCM2711 PCIe host bridge requests the inbound window it grants
+        // the devices behind it and the outbound window it forwards to PCIe
+        // memory space (`plans/PI.md` P10), which only its own tree describes.
         if names_compatible(PCIE_COMPATIBLE) {
-            let level = bus_level(node);
-            let parent_addr_cells = depth
-                .checked_sub(1)
-                .and_then(|i| levels.get(i))
-                .map_or(2, |l| l.addr_cells);
-            if let Some((aperture_top, aperture_len, inbound_pcie_base)) =
-                dma_ranges_aperture(node, level.addr_cells, parent_addr_cells, level.size_cells)
-            {
-                // No room left simply carries no aperture request; the
-                // capacity bound is the ABI's, never a panic. An
-                // unreadable `dma-ranges` likewise omits it rather than
-                // inventing a window. The far-side PCIe base the inbound
-                // viewport starts at rides the resource's translation field
-                // so the VL805 wiring can program the inbound BAR from the
-                // tree, never a board constant.
-                let _ = hw.push_resource(HwResource::dma_translated(
-                    aperture_top,
-                    aperture_len,
-                    inbound_pcie_base,
-                    coherence,
-                ));
+            if let Some((top, size, pcie_base)) = inbound_window(depth, levels) {
+                let _ =
+                    hw.push_resource(HwResource::dma_translated(top, size, pcie_base, coherence));
             }
-            // …and the outbound memory window from its `ranges`: the
-            // CPU-physical aperture the bridge forwards to PCIe memory space
-            // and the PCIe-space base it maps to, so the VL805 wiring can
-            // both program the root complex's outbound window and translate
-            // the enumerated BAR back to a CPU-physical address. Carried as a
-            // single `BusWindow` (CPU base, size, far-side PCIe base) rather
-            // than conflated with the controller's own `reg` MMIO windows. An unreadable `ranges` omits it rather
-            // than inventing a window.
-            if let Some((cpu_base, pcie_base, size)) =
-                outbound_mmio_window(node, level.addr_cells, parent_addr_cells, level.size_cells)
-            {
-                let _ = hw.push_resource(HwResource::bus_window(cpu_base, size, pcie_base));
+            if let Some(outbound) = outbound_window(node, depth, levels) {
+                let _ = hw.push_resource(HwResource::bus_window(
+                    outbound.cpu,
+                    outbound.size,
+                    outbound.pci,
+                ));
             }
         }
     }
@@ -536,18 +499,18 @@ pub fn pcie_msi_intid(fdt: &Fdt<'_>) -> Option<u32> {
 }
 
 /// Discover the BCM2711 PCIe root complex's three address windows from the
-/// firmware device tree at `fdt` (`plans/PI.md` P10).
+/// firmware device tree at `fdt` (`plans/PI.md` P10): its registers, its
+/// inbound window and its outbound window, each where the CPU reaches it
+/// through the buses above the node.
 ///
-/// Uses the early-returning [`scan_translated`] walk, reading only the
-/// matched `brcm,bcm2711-pcie` node's own `reg`/`ranges`/`dma-ranges`
-/// against its ancestors' cell counts, so it is safe to call **with the
-/// MMU still off** (`plans/PI.md` P4/P5 watch-out — a whole-tree scan
-/// widens the byte loads and faults there).
+/// The early-returning [`scan_translated`] walk ends at the matched
+/// `brcm,bcm2711-pcie` node and reads only the nodes before it, so it is safe
+/// to call **with the MMU still off** (`plans/PI.md` P4/P5 watch-out — a
+/// whole-tree scan widens the byte loads and faults there).
 ///
-/// Returns `None` when the tree describes no `brcm,bcm2711-pcie` node, or
-/// when any of the three windows is absent or undecodable — fail closed, never a board constant. The QEMU `virt`
-/// tree carries no such node, so it simply yields `None` and the keyboard
-/// bring-up is skipped.
+/// [`None`] when the tree describes no such node, as QEMU's `virt` does not,
+/// or when any of the three windows is absent or undecodable: fail closed,
+/// never a board constant.
 #[must_use]
 pub fn pcie_bringup(fdt: &Fdt<'_>) -> Option<PcieDiscovery> {
     scan_translated(fdt, |node, levels, depth| {
@@ -556,76 +519,48 @@ pub fn pcie_bringup(fdt: &Fdt<'_>) -> Option<PcieDiscovery> {
             // Not the PCIe bridge: keep walking.
             return None;
         }
-        let level = bus_level(node);
-        let parent_addr_cells = depth
-            .checked_sub(1)
-            .and_then(|i| levels.get(i))
-            .map_or(2, |l| l.addr_cells);
-        // The controller register block (first `reg` entry), translated
-        // through the ancestor buses' `ranges` (untranslatable → `None`,
-        // never read raw — the real Pi tree is bus-nested under `/scb`).
         let (regs_phys, regs_len) = translated_reg(node, depth, levels, 0)?;
-        // The inbound-DMA aperture from `dma-ranges`.
-        let (dma_aperture_top, inbound_size, inbound_pcie_base) =
-            dma_ranges_aperture(node, level.addr_cells, parent_addr_cells, level.size_cells)?;
-        // The outbound MMIO window from `ranges`.
-        let (outbound_cpu_base, outbound_pcie_base, outbound_size) =
-            outbound_mmio_window(node, level.addr_cells, parent_addr_cells, level.size_cells)?;
+        let (dma_aperture_top, inbound_size, inbound_pcie_base) = inbound_window(depth, levels)?;
+        let outbound = outbound_window(node, depth, levels)?;
         Some(PcieDiscovery {
             regs_phys,
             regs_len,
             dma_aperture_top,
             inbound_size,
             inbound_pcie_base,
-            outbound_cpu_base,
-            outbound_pcie_base,
-            outbound_size,
+            outbound_cpu_base: outbound.cpu,
+            outbound_pcie_base: outbound.pci,
+            outbound_size: outbound.size,
         })
     })
 }
 
-/// The DMA aperture a node's **parent bus** grants the devices on it, as
-/// `(exclusive top, extent)`, or [`None`] when no ancestor level declares
-/// one.
-///
-/// A mastering device's reach is a property of the bus it sits on
-/// (Devicetree Spec v0.4 §2.3.9), so the window is decoded from the parent
-/// [`BusLevel`]'s `dma-ranges` against that bus's own cell counts and its
-/// parent's address width — exactly as [`dma_ranges_aperture`] decodes a
-/// bridge's own property.
-fn parent_dma_aperture(depth: usize, levels: &[BusLevel<'_>]) -> Option<(u64, u64)> {
-    let parent = levels.get(depth.checked_sub(1)?)?;
-    let grandparent_addr_cells = depth
-        .checked_sub(2)
-        .and_then(|i| levels.get(i))
-        .map_or(2, |l| l.addr_cells);
-    let (top, len, _) = dma_ranges_aperture_of(
-        parent.dma_ranges?,
-        parent.addr_cells,
-        grandparent_addr_cells,
-        parent.size_cells,
-    )?;
-    Some((top, len))
+/// The inbound window the root complex at `depth` programs, its one inbound
+/// BAR, as `(cpu_top, size, pcie_base)`: of the windows its devices reach
+/// memory through, the one from the bottom of memory, where their buffers are
+/// placed, else the first. [`None`] where nothing on the way translates or
+/// bounds an address, as no window is then described.
+fn inbound_window(depth: usize, levels: &[BusLevel<'_>]) -> Option<(u64, u64, u64)> {
+    let reach = dma_reach(levels, depth + 1)?;
+    let windows = reach.windows()?;
+    let window = windows
+        .iter()
+        .find(|window| window.cpu == 0)
+        .or_else(|| windows.first())?;
+    Some((
+        window.cpu.checked_add(window.size)?,
+        window.size,
+        window.bus,
+    ))
 }
 
-/// The DMA grant of a master whose addresses the MMU inside it outputs: they
-/// are physical, so only a bus passing them through unchanged carries them.
-/// The grant states that bus's one window, or no bound where no bus between
-/// the master and the root has one. A grant bounds addresses only from above,
-/// so a window not starting at zero, like a bus rebasing them, grants nothing.
-fn translated_master_window(
-    depth: usize,
-    levels: &[BusLevel<'_>],
-    coherence: DmaCoherence,
-) -> Option<HwResource> {
-    match dma_reach(levels, depth)?.windows() {
-        None => Some(HwResource::dma(0, 0, coherence)),
-        Some(&[window]) if window.bus == 0 && window.cpu == 0 => {
-            let top = window.cpu.checked_add(window.size)?;
-            Some(HwResource::dma(top, window.size, coherence))
-        }
-        Some(_) => None,
-    }
+/// The memory window the root complex `node` at `depth` forwards to PCIe: the
+/// first its `ranges` names.
+fn outbound_window(node: &Node<'_>, depth: usize, levels: &[BusLevel<'_>]) -> Option<PciWindow> {
+    bridge_windows(node, depth, levels)?
+        .into_iter()
+        .flatten()
+        .find(|window| window.space != PciSpace::Io)
 }
 
 #[cfg(test)]
@@ -1011,17 +946,10 @@ mod tests {
             ]
         );
 
-        // The MAC masters DMA but declares no reach of its own: the window
-        // comes from its `/scb` bus's `dma-ranges`, a discovered value.
-        let dma = genet
-            .resources()
-            .iter()
-            .find(|r| r.kind() == Some(HwResourceKind::Dma))
-            .expect("dma constraint request");
-        assert_eq!(dma.base(), u64::from(fixture::SCB_DMA_APERTURE_TOP));
-        assert_eq!(dma.length(), u64::from(fixture::SCB_DMA_APERTURE_TOP));
-        // Untranslated: a GENET buffer is reached at its CPU-physical base.
-        assert_eq!(dma.translated_base(), 0);
+        // The MAC reaches memory through its `/scb` bus's window, at the
+        // addresses the CPU reaches it at.
+        let top = u64::from(fixture::SCB_DMA_APERTURE_TOP);
+        assert_eq!(dma_grants(genet), [(top, top, None)]);
 
         // The firmware-published board MAC rides on the node as a fact that
         // confers no authority, so the driver programs the address printed
@@ -1039,11 +967,51 @@ mod tests {
         assert_eq!(mdio.parent(), genet.id());
     }
 
+    /// The real Pi 4 `/scb` reaches the peripherals through one window and
+    /// memory through another: the MAC is granted memory from zero as a plain
+    /// bound and the peripherals as a translated window, never one span across
+    /// the hole between them.
     #[test]
-    fn a_node_on_a_bus_without_dma_ranges_requests_no_dma() {
-        // The QEMU `virt` tree declares no `dma-ranges` anywhere, so nothing
-        // discovered from it carries a DMA constraint: a driver receives no
-        // reach it was not granted.
+    fn the_genet_node_carries_each_window_its_bus_reaches_memory_through() {
+        let mut b = FdtWriter::new();
+        b.begin_node("");
+        b.prop_u32("#address-cells", 2);
+        b.prop_u32("#size-cells", 2);
+        b.begin_node("scb");
+        b.prop_str("compatible", "simple-bus");
+        b.prop_u32("#address-cells", 2);
+        b.prop_u32("#size-cells", 2);
+        b.prop(
+            "ranges",
+            &scb_entries(&[(0x7c00_0000, 0xfc00_0000, 0x0380_0000)]),
+        );
+        b.prop(
+            "dma-ranges",
+            &scb_entries(&[
+                (0x4_7c00_0000, 0xfc00_0000, 0x0380_0000),
+                (0, 0, 0x4_0000_0000),
+            ]),
+        );
+        b.begin_node("ethernet@7d580000");
+        b.prop_str("compatible", "brcm,bcm2711-genet-v5");
+        b.end_node();
+        b.end_node();
+        b.end_node();
+        let nodes = discover_all(&b.build());
+        assert_eq!(
+            dma_grants(by_key(&nodes, b"brcm,bcm2711-genet-v5")),
+            [
+                (0x4_0000_0000, 0x4_0000_0000, None),
+                (0xff80_0000, 0x0380_0000, Some(0x4_7c00_0000)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tree_naming_no_master_grants_no_dma() {
+        // The walk grants DMA only to a node it knows masters it, and the QEMU
+        // `virt` tree names none: its virtio slots are granted theirs as the
+        // kernel probes them.
         let nodes = discover_all(&virt_like_arm(0x4000_0000, 0x2000_0000, "hvc", 30));
         assert!(nodes
             .iter()
@@ -1051,8 +1019,9 @@ mod tests {
             .all(|r| r.kind() != Some(HwResourceKind::Dma)));
     }
 
-    /// A tree holding a V3D on a bus whose `dma-ranges` is `dma_ranges`.
-    fn gpu_on_a_bus(dma_ranges: &[u32]) -> Vec<u8> {
+    /// A tree holding a V3D on a bus whose `dma-ranges` is `dma_ranges`, or
+    /// that has none.
+    fn gpu_on_a_bus(dma_ranges: Option<&[u32]>) -> Vec<u8> {
         let cells = |values: &[u32]| -> Vec<u8> {
             values.iter().flat_map(|cell| cell.to_be_bytes()).collect()
         };
@@ -1068,7 +1037,9 @@ mod tests {
             "ranges",
             &cells(&[0x7c50_0000, 0, 0xfc50_0000, 0, 0x0330_0000]),
         );
-        b.prop("dma-ranges", &cells(dma_ranges));
+        if let Some(dma_ranges) = dma_ranges {
+            b.prop("dma-ranges", &cells(dma_ranges));
+        }
         b.begin_node("v3d@7ec04000");
         b.prop("compatible", b"brcm,2711-v3d\0");
         b.prop(
@@ -1081,37 +1052,50 @@ mod tests {
         b.build()
     }
 
-    fn dma_grants(node: &HwNode) -> Vec<(u64, u64, u64)> {
+    /// Each DMA grant's top and extent, and the bus address a translated
+    /// window starts at.
+    fn dma_grants(node: &HwNode) -> Vec<(u64, u64, Option<u64>)> {
         node.resources()
             .iter()
             .filter(|r| r.kind() == Some(HwResourceKind::Dma))
-            .map(|r| (r.base(), r.length(), r.translated_base()))
+            .map(|r| {
+                let bus = r.is_translated_dma_window().then(|| r.translated_base());
+                (r.base(), r.length(), bus)
+            })
             .collect()
     }
 
     /// The GPU's addresses are what the MMU inside it outputs: a bus passing
-    /// them through grants its one window, or no bound where it bounds none,
-    /// and a bus rebasing them, or passing them through above zero, grants
+    /// them through grants its window, or no bound where it bounds none, and
+    /// a bus rebasing them, or passing them through only above zero, grants
     /// nothing.
     #[test]
     fn the_gpu_is_granted_the_window_a_bus_passes_its_addresses_through() {
-        let identity = discover_all(&gpu_on_a_bus(&[0, 0, 0, 4, 0]));
+        let identity = discover_all(&gpu_on_a_bus(Some(&[0, 0, 0, 4, 0])));
         assert_eq!(
             dma_grants(by_key(&identity, V3D_COMPATIBLE)),
-            [(0x4_0000_0000, 0x4_0000_0000, 0)]
+            [(0x4_0000_0000, 0x4_0000_0000, None)]
         );
-        let unbounded = discover_all(&gpu_on_a_bus(&[]));
-        assert_eq!(dma_grants(by_key(&unbounded, V3D_COMPATIBLE)), [(0, 0, 0)]);
-        let rebased = discover_all(&gpu_on_a_bus(&[0xc000_0000, 0, 0, 0, 0x4000_0000]));
+        let unbounded = discover_all(&gpu_on_a_bus(Some(&[])));
+        assert_eq!(
+            dma_grants(by_key(&unbounded, V3D_COMPATIBLE)),
+            [(0, 0, None)]
+        );
+        let rebased = discover_all(&gpu_on_a_bus(Some(&[0xc000_0000, 0, 0, 0, 0x4000_0000])));
         assert_eq!(dma_grants(by_key(&rebased, V3D_COMPATIBLE)), []);
-        let raised = discover_all(&gpu_on_a_bus(&[
+        let raised = discover_all(&gpu_on_a_bus(Some(&[
             0x1000_0000,
             0,
             0x1000_0000,
             0,
             0x1000_0000,
-        ]));
+        ])));
         assert_eq!(dma_grants(by_key(&raised, V3D_COMPATIBLE)), []);
+        let undeclared = discover_all(&gpu_on_a_bus(None));
+        assert_eq!(
+            dma_grants(by_key(&undeclared, V3D_COMPATIBLE)),
+            [(0, 0, None)]
+        );
     }
 
     /// Over the pinned Pi 4 tree with its V3D enabled, as the image's overlay
@@ -1125,7 +1109,7 @@ mod tests {
         let nodes = discover_all(&blob);
         assert_eq!(
             dma_grants(by_key(&nodes, V3D_COMPATIBLE)),
-            [(0x4_0000_0000, 0x4_0000_0000, 0)]
+            [(0x4_0000_0000, 0x4_0000_0000, None)]
         );
     }
 
@@ -1245,6 +1229,30 @@ mod tests {
     /// A Pi-4-shaped tree with a `PCIe` host bridge under `/scb`, carrying
     /// the real BCM2711 `reg`, `ranges`, and `dma-ranges` shapes.
     fn scb_pcie_tree() -> Vec<u8> {
+        scb_pcie_tree_reaching(None, Some(&pci_dma_entry(0, 0, 0xc000_0000)))
+    }
+
+    /// Two-cell `/scb` entries, `(child, parent, size)` each.
+    fn scb_entries(entries: &[(u64, u64, u64)]) -> Vec<u8> {
+        entries
+            .iter()
+            .flat_map(|&(child, parent, size)| [child, parent, size])
+            .flat_map(u64::to_be_bytes)
+            .collect()
+    }
+
+    /// One 32-bit memory-space `dma-ranges` entry of the bridge.
+    fn pci_dma_entry(pci: u64, parent: u64, size: u64) -> Vec<u8> {
+        let mut entry = 0x0200_0000u32.to_be_bytes().to_vec();
+        for cells in [pci, parent, size] {
+            entry.extend_from_slice(&cells.to_be_bytes());
+        }
+        entry
+    }
+
+    /// [`scb_pcie_tree`] with `/scb` reaching memory through `scb_dma` and the
+    /// bridge through `pcie_dma`, each left out where `None`.
+    fn scb_pcie_tree_reaching(scb_dma: Option<&[u8]>, pcie_dma: Option<&[u8]>) -> Vec<u8> {
         let mut b = FdtWriter::new();
         b.begin_node("");
         b.prop_u32("#address-cells", 2);
@@ -1253,13 +1261,18 @@ mod tests {
         b.prop_str("compatible", "simple-bus");
         b.prop_u32("#address-cells", 2);
         b.prop_u32("#size-cells", 2);
-        // <child=0x7c000000 parent=0xfc000000 size=0x03800000>: so
-        // 0x7d500000 translates to 0xfd500000.
-        let mut ranges = Vec::new();
-        ranges.extend_from_slice(&0x7c00_0000u64.to_be_bytes());
-        ranges.extend_from_slice(&0xfc00_0000u64.to_be_bytes());
-        ranges.extend_from_slice(&0x0380_0000u64.to_be_bytes());
-        b.prop("ranges", &ranges);
+        // So 0x7d500000 translates to 0xfd500000, and the outbound window
+        // reaches the CPU where the bridge's `ranges` says.
+        b.prop(
+            "ranges",
+            &scb_entries(&[
+                (0x7c00_0000, 0xfc00_0000, 0x0380_0000),
+                (0x6_0000_0000, 0x6_0000_0000, 0x4000_0000),
+            ]),
+        );
+        if let Some(scb_dma) = scb_dma {
+            b.prop("dma-ranges", scb_dma);
+        }
         b.begin_node("pcie@7d500000");
         b.prop_str("compatible", "brcm,bcm2711-pcie");
         b.prop_str("device_type", "pci");
@@ -1279,18 +1292,71 @@ mod tests {
         ranges.extend_from_slice(&0x6_0000_0000u64.to_be_bytes());
         ranges.extend_from_slice(&0x4000_0000u64.to_be_bytes());
         b.prop("ranges", &ranges);
-        // <pci.hi=0x02000000 pci.mid=0 pci.lo=0  cpu=0x0  size=0xc0000000>
-        let mut dma_ranges = Vec::new();
-        dma_ranges.extend_from_slice(&0x0200_0000u32.to_be_bytes());
-        dma_ranges.extend_from_slice(&0u32.to_be_bytes());
-        dma_ranges.extend_from_slice(&0u32.to_be_bytes());
-        dma_ranges.extend_from_slice(&0u64.to_be_bytes());
-        dma_ranges.extend_from_slice(&0xc000_0000u64.to_be_bytes());
-        b.prop("dma-ranges", &dma_ranges);
+        if let Some(pcie_dma) = pcie_dma {
+            b.prop("dma-ranges", pcie_dma);
+        }
         b.end_node();
         b.end_node();
         b.end_node();
         b.build()
+    }
+
+    /// The bridge programs one inbound window: of those its buses compose, the
+    /// one from the bottom of memory, never a span across them.
+    #[test]
+    fn the_pcie_inbound_window_is_the_one_from_the_bottom_of_memory() {
+        // The real Pi 4 `/scb`: the peripherals at 0x4_7c00_0000 first, then
+        // memory below 16 GiB passed through.
+        let scb = scb_entries(&[
+            (0x4_7c00_0000, 0xfc00_0000, 0x0380_0000),
+            (0, 0, 0x4_0000_0000),
+        ]);
+        let from_zero = pci_dma_entry(0x4_0000_0000, 0, 0x2_0000_0000);
+        let higher = pci_dma_entry(0x8_0000_0000, 0x3_0000_0000, 0x1000_0000);
+        for pcie in [
+            [&from_zero[..], &higher[..]].concat(),
+            [&higher[..], &from_zero[..]].concat(),
+        ] {
+            let tree = scb_pcie_tree_reaching(Some(&scb), Some(&pcie));
+            let early = pcie_bringup(&Fdt::new(&tree).expect("valid fdt")).expect("the bridge");
+            assert_eq!(
+                (
+                    early.dma_aperture_top,
+                    early.inbound_size,
+                    early.inbound_pcie_base
+                ),
+                (0x2_0000_0000, 0x2_0000_0000, 0x4_0000_0000)
+            );
+            let nodes = discover_all(&tree);
+            assert_eq!(
+                dma_resources(by_key(&nodes, b"brcm,bcm2711-pcie")),
+                [(0x2_0000_0000, 0x2_0000_0000, 0x4_0000_0000)]
+            );
+        }
+        // A bridge declaring none reaches memory as `/scb` does, peripherals
+        // listed first or not.
+        let tree = scb_pcie_tree_reaching(Some(&scb), None);
+        let early = pcie_bringup(&Fdt::new(&tree).expect("valid fdt")).expect("the bridge");
+        assert_eq!(
+            (
+                early.dma_aperture_top,
+                early.inbound_size,
+                early.inbound_pcie_base
+            ),
+            (0x4_0000_0000, 0x4_0000_0000, 0)
+        );
+        // A `/scb` reaching only 1 GiB of memory clips the window to it.
+        let scb = scb_entries(&[(0, 0, 0x4000_0000)]);
+        let tree = scb_pcie_tree_reaching(Some(&scb), Some(&pci_dma_entry(0, 0, 0xc000_0000)));
+        let early = pcie_bringup(&Fdt::new(&tree).expect("valid fdt")).expect("the bridge");
+        assert_eq!(
+            (
+                early.dma_aperture_top,
+                early.inbound_size,
+                early.inbound_pcie_base
+            ),
+            (0x4000_0000, 0x4000_0000, 0)
+        );
     }
 
     fn dma_resources(node: &HwNode) -> Vec<(u64, u64, u64)> {
@@ -1458,7 +1524,7 @@ mod tests {
         // window.
         let nodes = discover_all(&nested_soc_tree(false));
         let emmc2 = by_key(&nodes, b"brcm,bcm2711-emmc2");
-        assert!(emmc2.resources().is_empty());
+        assert!(mmio_windows(emmc2).is_empty());
     }
 
     #[test]

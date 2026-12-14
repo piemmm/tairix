@@ -8,6 +8,7 @@ use tairix_kernel_iommu_api::conformance::{self, Fixture, TranslationProbe};
 use tairix_kernel_iommu_api::hostmem::HostFrames;
 use tairix_kernel_iommu_api::{
     Clock, Direction, Domain, Fault, FaultReason, FaultRoute, IommuError, IommuUnit, Notice,
+    UNBOUNDED_BUS,
 };
 
 use super::*;
@@ -52,12 +53,22 @@ fn fixture() -> Fixture {
     }
 }
 
+/// The unit behind `regs` taken over to signal on its wire, its bus bounding
+/// nothing.
+fn taken_over<'m, R: Registers>(
+    regs: R,
+    frames: &'m HostFrames,
+    clock: &'m Ticking,
+) -> Result<RiscvUnit<'m, R>, IommuError> {
+    RiscvUnit::new(regs, frames, None, clock, Signalling::Wired, UNBOUNDED_BUS)
+}
+
 fn driven<'m>(
     model: &'m Model<'m>,
     frames: &'m HostFrames,
     clock: &'m Ticking,
 ) -> RiscvUnit<'m, &'m Model<'m>> {
-    RiscvUnit::new(model, frames, None, clock, Signalling::Wired).unwrap()
+    taken_over(model, frames, clock).unwrap()
 }
 
 #[test]
@@ -520,7 +531,7 @@ fn a_unit_this_family_cannot_drive_is_refused() {
             window,
         };
         assert_eq!(
-            RiscvUnit::new(altered, &frames, None, &clock, Signalling::Wired).err(),
+            taken_over(altered, &frames, &clock).err(),
             Some(IommuError::OutOfRange),
             "{capabilities:#x}, window {window:#x}"
         );
@@ -551,7 +562,7 @@ fn a_unit_this_family_cannot_drive_is_refused() {
         let fixed = Model::new(&frames, QEMU);
         fixed.quirk(quirks);
         assert_eq!(
-            RiscvUnit::new(&fixed, &frames, None, &clock, Signalling::Wired).err(),
+            taken_over(&fixed, &frames, &clock).err(),
             Some(IommuError::OutOfRange),
             "{what}"
         );
@@ -564,47 +575,37 @@ fn a_unit_this_family_cannot_drive_is_refused() {
         },
     );
     assert_eq!(
-        RiscvUnit::new(&depthless, &frames, None, &clock, Signalling::Wired).err(),
+        taken_over(&depthless, &frames, &clock).err(),
         Some(IommuError::OutOfRange),
         "a unit taking no directory"
     );
 }
 
 /// The mode a domain walks is the shallowest wide enough for an identity
-/// window anywhere the unit reaches: the second stage's root resolving two
-/// bits more, a first-stage address only the half below its sign bit. The
-/// highest IOVA a domain hands out reaches the device.
+/// window anywhere the unit reaches, which its bus may bound: the second
+/// stage's root resolving two bits more, a first-stage address only the half
+/// below its sign bit. The highest IOVA a domain hands out reaches the device.
 #[test]
 fn the_walk_is_as_shallow_as_the_physical_address_space_allows() {
     let clock = clock();
-    for (features, bits) in [
-        (
-            Features {
-                physical_bits: 40,
-                ..QEMU
-            },
-            41,
-        ),
-        (
-            Features {
-                physical_bits: 44,
-                ..QEMU
-            },
-            50,
-        ),
-        (
-            Features {
-                physical_bits: 56,
-                ..QEMU
-            },
-            59,
-        ),
+    let widest = |physical_bits| Features {
+        physical_bits,
+        ..QEMU
+    };
+    for (features, bus_limit, bits) in [
+        (widest(40), UNBOUNDED_BUS, 41),
+        (widest(44), UNBOUNDED_BUS, 50),
+        (widest(56), UNBOUNDED_BUS, 59),
+        (widest(56), 1 << 44, 50),
+        (widest(56), 1 << 41, 41),
+        (widest(56), 0x1_8000_0000, 41),
         (
             Features {
                 physical_bits: 56,
                 modes: [true, true, false],
                 ..QEMU
             },
+            UNBOUNDED_BUS,
             50,
         ),
         (
@@ -613,6 +614,7 @@ fn the_walk_is_as_shallow_as_the_physical_address_space_allows() {
                 physical_bits: 44,
                 ..QEMU
             },
+            UNBOUNDED_BUS,
             47,
         ),
         (
@@ -621,13 +623,25 @@ fn the_walk_is_as_shallow_as_the_physical_address_space_allows() {
                 physical_bits: 56,
                 ..QEMU
             },
+            UNBOUNDED_BUS,
             56,
+        ),
+        (
+            Features {
+                second_stage: false,
+                physical_bits: 56,
+                ..QEMU
+            },
+            1 << 39,
+            47,
         ),
     ] {
         let frames = HostFrames::new(0x1_0000_0000);
         let model = Model::new(&frames, features);
-        let unit = RiscvUnit::new(&model, &frames, None, &clock, Signalling::Wired).unwrap();
-        assert_eq!(unit.profile().reach.input_bits, bits);
+        let unit =
+            RiscvUnit::new(&model, &frames, None, &clock, Signalling::Wired, bus_limit).unwrap();
+        let reach = unit.profile().reach;
+        assert_eq!((reach.input_bits, reach.bus_limit), (bits, bus_limit));
         unit.enable().unwrap();
         let mut domain = Domain::new(&unit, &[], &[], u64::MAX).unwrap();
         domain.attach(STREAMS[0]).unwrap();
@@ -690,7 +704,15 @@ fn a_route_is_taken_only_as_the_unit_was_taken_over_to_signal() {
 
     let frames = HostFrames::new(0x1_0000_0000);
     let sending = Model::new(&frames, QEMU);
-    let unit = RiscvUnit::new(&sending, &frames, None, &clock, Signalling::Message).unwrap();
+    let unit = RiscvUnit::new(
+        &sending,
+        &frames,
+        None,
+        &clock,
+        Signalling::Message,
+        UNBOUNDED_BUS,
+    )
+    .unwrap();
     unit.enable().unwrap();
     assert_eq!(
         unit.route_faults(FaultRoute::Wired { place: 0 }),
@@ -1182,37 +1204,51 @@ fn a_confinement_the_tables_cannot_name_is_refused() {
     );
 }
 
-/// A file or a notice's page past the physical addresses the unit names is
-/// one it could never write: refused, though the entry's field holds it.
+/// A file or a notice's page past the physical addresses the unit names, or
+/// past where its bus carries a write, is one it could never write: refused,
+/// though the entry's field holds it.
 #[test]
-fn a_file_or_notice_past_the_unit_s_physical_reach_is_refused() {
-    let frames = HostFrames::new(0x1_0000_0000);
-    let model = Model::new(
-        &frames,
-        Features {
-            physical_bits: 40,
-            ..QEMU
-        },
-    );
+fn a_file_or_notice_past_the_unit_s_reach_is_refused() {
     let clock = clock();
-    let unit = driven(&model, &frames, &clock);
-    let files = unit.message_files().unwrap();
-    let (file, notice) = message_file(&frames);
-    let past = Notice {
-        address: 1 << 40,
-        ..notice
-    };
-    assert_eq!(
-        files.confine_messages(STREAMS[0], DOORBELL, 1 << 40, notice),
-        Err(IommuError::OutOfRange)
-    );
-    assert_eq!(
-        files.confine_messages(STREAMS[0], DOORBELL, file, past),
-        Err(IommuError::OutOfRange)
-    );
-    files
-        .confine_messages(STREAMS[0], DOORBELL, file, notice)
-        .unwrap();
+    for (physical_bits, bus_limit, limit) in [
+        (40, UNBOUNDED_BUS, 1 << 40),
+        (56, 0x2_0000_0000, 0x2_0000_0000),
+    ] {
+        let frames = HostFrames::new(0x1_0000_0000);
+        let model = Model::new(
+            &frames,
+            Features {
+                physical_bits,
+                ..QEMU
+            },
+        );
+        let unit =
+            RiscvUnit::new(&model, &frames, None, &clock, Signalling::Wired, bus_limit).unwrap();
+        let files = unit.message_files().unwrap();
+        let (file, notice) = message_file(&frames);
+        let past = Notice {
+            address: limit,
+            ..notice
+        };
+        assert_eq!(
+            files.confine_messages(STREAMS[0], DOORBELL, limit, notice),
+            Err(IommuError::OutOfRange)
+        );
+        assert_eq!(
+            files.confine_messages(STREAMS[0], DOORBELL, file, past),
+            Err(IommuError::OutOfRange)
+        );
+        files
+            .confine_messages(STREAMS[0], DOORBELL, file, notice)
+            .unwrap();
+        let last = Notice {
+            address: limit - IO_PAGE_SIZE,
+            ..notice
+        };
+        files
+            .confine_messages(STREAMS[1], DOORBELL, limit - MESSAGE_FILE_BYTES, last)
+            .unwrap();
+    }
 }
 
 /// Only a unit that translates through a second stage, with extended

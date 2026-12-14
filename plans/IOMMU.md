@@ -289,8 +289,11 @@ decode, or names no describable unit, leaves its segment undescribed.
   alignments allow, unmaps exactly what was mapped (a split is refused, never
   improvised), and returns the tables an unmap emptied so they are freed only
   after the next confirmed sync. Table frames come from the HAL's
-  `PageTableFrames`, each drawn below the unit's reach (`TableMemory`), so
-  the unit names every table it walks; a non-coherent walker is served by
+  `PageTableFrames`, each drawn below the unit's output limit
+  (`TableMemory`, `Reach::output_limit`): the nearer of what its tables name
+  and what its bus carries, which its one untranslated `Dma` grant states, a
+  unit granted none being refused (`no_dma_window`). So the unit names, and
+  its bus carries, every table it walks; a non-coherent walker is served by
   writing each touched
   line back through the shared DMA-visibility primitive.
 - **The IOVA space.** A buddy allocator over naturally aligned power-of-two
@@ -693,8 +696,8 @@ holds a group at a time.
   configuration windows its registers, its INTx its fault line); a
   `virtio,mmio` slot with `#iommu-cells` is one too (its one line); x86_64
   reads the ACPI VIOT, the hardware's own tables first. A device probed in a
-  `virtio,mmio` slot carries the streams the slot's `iommus` names, joins the
-  slot's group, and is not published at all for a slot the walk could not
+  `virtio,mmio` slot carries the streams the slot's `iommus` names and the DMA
+  windows its buses compose, joins the slot's group, and is not published at all for a slot the walk could not
   describe. A virtio-iommu remaps no interrupt. A function raises its event
   queue on the INTx line its host resolves, else through MSI-X; one with
   neither translates with its faults unrouted (`faults_unrouted`,

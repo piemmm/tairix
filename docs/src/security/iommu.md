@@ -22,7 +22,7 @@ Discovery states these facts, and only discovery states them:
 | `HwResourceKind::IommuAlias` | a DMA master | the fabric also delivers its DMA as these streams: a bridge re-tagged it |
 | `HwResourceKind::IommuGroup` | a DMA master | its DMA cannot be kept apart from that of every other node naming the same `(unit, id)`; `id` is the members' least stream, unique on the unit |
 | `HwResourceKind::IommuReserved` | a unit | stream `stream` keeps an identity window firmware still uses (a VT-d RMRR, an AMD-Vi IVMD), mapped only for the access firmware allows there |
-| `HwResourceKind::Dma` | a unit | how its own DMA — its tables, queues and records — meets the CPU's caches (`HwResource::dma_coherence`), from `dma-coherent` / `dma-noncoherent` and the architecture's convention, and snooped for every x86 unit; a unit whose node does not state that it snoops is never taken over (`unsnooped`), and the devices behind it master no DMA |
+| `HwResourceKind::Dma` | a unit, or the device a unit inside it translates | the one window the unit's own DMA — its tables, queues and records, named by physical address — crosses untranslated, whose top bounds its reach (`Reach::bus_limit`), and how that DMA meets the CPU's caches (`HwResource::dma_coherence`), from `dma-coherent` / `dma-noncoherent` and the architecture's convention, and snooped for every x86 unit. A unit granted none, several, or a viewport moving its addresses (`no_dma_window`), or a unit of its own node whose window does not snoop (`unsnooped`), is never taken over, and the devices behind it master no DMA |
 | `HwResourceKind::Reset`, `HwResourceKind::PowerDomain` | a device | its reset and power domain are index `index` of node `provider`, from its `resets` and `power-domains` (`HwNode::resets`, `power_domains`), recorded whole or not at all: a device naming a supply the walk cannot name, or more than its node has room for, states neither; facts the kernel alone acts on, holding a reset whose cycling would turn off a unit inside the device, and never published by a driver |
 
 A device a unit inside it translates — the Pi 4's GPU — is no `Iommu` node:
@@ -77,8 +77,13 @@ every FDT port shares and by the kernel's generic PCI host bring-up:
 - A device the boot probes in a `virtio,mmio` slot masters DMA as the slot's
   node says: through the slot's streams, joining the slot's group; around
   every unit; or, for a slot whose DMA the walk could not describe, not at all
-  — the device is not published. A slot whose node is not operational holds
-  no device.
+  — the device is not published. Either way it is granted the windows the
+  slot's buses reach memory through, as is a function of a host the tree
+  describes: the memory from zero they pass through unchanged as one plain
+  bound, which a translated device carves under, and every other window as a
+  translated grant, which only an untranslated one can. A slot whose node is
+  not operational, or whose register window another slot names too, holds no
+  device.
 - A host's `iommu-map`, under its `iommu-map-mask`, maps each requester id
   to a unit and stream. An id the map leaves out is untranslated, as QEMU's
   virtio-iommu and riscv-iommu-pci leave their own functions; a map that
@@ -295,12 +300,15 @@ A node is **translated** when its stream names a unit the kernel brought up.
 Its driver instance, admitted with a generation, gets a domain at its first
 carve: an I/O page table holding the node's streams and the firmware windows
 they keep. Every carve maps there, at an IOVA below the grant's addressing
-limit narrowed to the reach the driver states for its device; its frames
-lie anywhere every unit it crosses names. A unit's own tables, queues and
-records lie below the reach its family states — for VT-d and AMD-Vi no wider
-than the width its node states, without which neither is taken over — drawn
-below that limit (`TableMemory`), so a unit naming less memory than the
-machine has is still brought up. A carve is its pages, drawn as the largest free
+limit narrowed to the reach the driver states for its device and to the
+input addresses its unit takes; its frames lie below the output limit of
+every unit it crosses. A unit's output limit (`Reach::output_limit`) is the
+nearer of what its family names — for VT-d and AMD-Vi no wider than the
+width its node states, without which neither is taken over (`no_width`) —
+and what its bus carries. Its own tables, queues and records are drawn below
+that limit (`TableMemory`), so a unit naming less memory than the machine has
+is still brought up, and every identity window and interrupt file it is given
+lies below it too. A carve is its pages, drawn as the largest free
 blocks first and mapped end to end in one naturally aligned IOVA block, so
 each block's leaves are as large as its alignment allows and a carve is
 bounded by RAM and the DMA window rather than by the largest buddy block.
@@ -588,7 +596,7 @@ second, a load-dependent test.
 | `DmaTranslationBypass` | 4087 | discovery refused a function behind a unit that it would not use (`reason=bypasses_unit`) or that could not confine it (`reason=unconfinable`), with `address` and `unit`; or a platform master no group confines (`unconfinable`, `unkept_window`) or that was given no DMA authority (`undescribed`), with `node` and `unit` |
 | `DmaTranslationFault` | 4088 | a unit refused an access; `unit`, `stream`, `iova`, `access` (`read`, `write`, or `unstated` where the unit records no direction), `reason`, `suppressed`, and `node` where an owner holds the stream |
 | `DmaTranslationStorm` | 4089 | a stream stormed: silenced, its node `Offline`; the fault's fields and `outcome`, where the unit's share of the window holds a record |
-| `DmaTranslationUnit` | 4094 | boot brought a unit up (`outcome=translating`, with its `stage` — `second`, `first`, or `kept` for a unit keeping its domains' translations itself — and `stopped` and `refused`, the functions behind it found mastering as it took over without a firmware window that were stopped and that would not stop) or stranded it, translating nothing and every function behind it told to stop (`unmatched`, `no_registers`, `unsnooped`, `exhausted`, `unconfirmed`, `hardware`, `refused`, with `stopped` and `refused`); `faults_unrouted` with a `reason` when its faults cannot be served (`unactivated`: the interrupt controller has nothing to give its wired line; `untriggerable`: it cannot sense the line as the tree states; `no_line`: no line the platform describes and no message the unit can raise) |
+| `DmaTranslationUnit` | 4094 | boot brought a unit up (`outcome=translating`, with its `stage` — `second`, `first`, or `kept` for a unit keeping its domains' translations itself — and `stopped` and `refused`, the functions behind it found mastering as it took over without a firmware window that were stopped and that would not stop) or stranded it, translating nothing and every function behind it told to stop (`unmatched`, `no_registers`, `no_dma_window`, `unsnooped`, `no_width`, `unheld`, `exhausted`, `unconfirmed`, `hardware`, `refused`, with `stopped` and `refused`); `faults_unrouted` with a `reason` when its faults cannot be served (`unactivated`: the interrupt controller has nothing to give its wired line; `untriggerable`: it cannot sense the line as the tree states; `no_line`: no line the platform describes and no message the unit can raise) |
 | `DmaUnitsMalformed` | 4104 | the units' firmware table was malformed; `family` (`vt-d`, `amd-vi`, `virtio-iommu`) and `outcome`: `withheld` (no PCI function published) or `unconfined` (published untranslated, as `iommu.malformed=unconfined` asked) |
 | `DmaTranslationUnconfirmed` | 4095 | a unit could not confirm a translation ended — a driver's domain, a removed node's, or one carve's; `node`, `generation` |
 | `DmaBusMaster` | 4147 | the kernel turned a function's bus mastering on as its owner began or off as it ended, recorded in the order the changes landed; `node`, `generation`, `master` (`on`/`off`), `outcome` (`applied`, or `refused` where the function reads back otherwise) |

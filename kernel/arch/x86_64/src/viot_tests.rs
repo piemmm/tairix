@@ -136,7 +136,7 @@ fn qemus_table_names_one_function_unit_translating_its_segment() {
     );
     assert_eq!(
         node.resources(),
-        [crate::acpi::unit_dma()],
+        [crate::dma_grant()],
         "a function's windows are its configuration space's to name"
     );
     assert_eq!(
@@ -244,10 +244,7 @@ fn an_mmio_unit_is_keyed_and_windowed_and_its_devices_contest_their_endpoints() 
     );
     assert_eq!(
         node.resources(),
-        [
-            crate::acpi::unit_dma(),
-            HwResource::mmio(0xFEB0_0000, WINDOW)
-        ]
+        [crate::dma_grant(), HwResource::mmio(0xFEB0_0000, WINDOW)]
     );
     assert_eq!(endpoint(&viot, BASE, nodes, 0, 0x0007), Some((BASE, 7)));
     assert!(contested(&viot, BASE, 0, BASE, 7));

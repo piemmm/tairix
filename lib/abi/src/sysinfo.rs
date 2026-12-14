@@ -6407,6 +6407,13 @@ pub enum DmaUnitState {
     /// It is part of its master, whose reset — which turns it off — no reset
     /// the kernel holds names: the master masters no DMA.
     Unheld = 8,
+    /// Its node grants it no one window it masters memory through
+    /// untranslated, which what it walks and writes is named in: the devices
+    /// behind it master no DMA.
+    NoDmaWindow = 9,
+    /// Its platform states no width for the physical addresses it names,
+    /// which its registers do not state: the devices behind it master no DMA.
+    NoWidth = 10,
 }
 
 impl DmaUnitState {
@@ -6425,6 +6432,8 @@ impl DmaUnitState {
             6 => Ok(Self::Unconfined),
             7 => Ok(Self::Unsnooped),
             8 => Ok(Self::Unheld),
+            9 => Ok(Self::NoDmaWindow),
+            10 => Ok(Self::NoWidth),
             _ => Err(Errno::BadMagic),
         }
     }
@@ -6441,6 +6450,8 @@ impl DmaUnitState {
             Self::Unconfined => "unconfined",
             Self::Unsnooped => "unsnooped",
             Self::Unheld => "unheld",
+            Self::NoDmaWindow => "no-dma-window",
+            Self::NoWidth => "no-width",
         }
     }
 }
@@ -6595,10 +6606,13 @@ impl DmaUnitRecord {
     /// [`Errno::BufferTooSmall`] if short, [`Errno::BadMagic`] for an
     /// unknown family, state, signal or table kind, or for a record its own
     /// state contradicts: a translating unit no family drives or with no
-    /// signal or tables, an unmatched one naming a family, a withheld or
-    /// unconfined one naming no family or a node, a stranded one with a
-    /// signal, tables, owners or counts, or one unheld or drained at its
-    /// owner's requests whose family is not a unit inside its master.
+    /// signal or tables, an unmatched one naming a family, a failed,
+    /// unsnooped or [`NoDmaWindow`](DmaUnitState::NoDmaWindow) one naming
+    /// none, a [`NoWidth`](DmaUnitState::NoWidth) one whose family is neither
+    /// VT-d nor AMD-Vi, a withheld or unconfined one naming no family or a
+    /// node, a stranded one with a signal, tables, owners or counts, or one
+    /// unheld or drained at its owner's requests whose family is not a unit
+    /// inside its master.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Errno> {
         if bytes.len() < Self::WIRE_LEN {
             return Err(Errno::BufferTooSmall);
@@ -6627,7 +6641,12 @@ impl DmaUnitRecord {
             stranded => {
                 let named = match stranded {
                     DmaUnitState::Unmatched => !matched,
-                    DmaUnitState::Failed | DmaUnitState::Unsnooped => matched,
+                    DmaUnitState::Failed | DmaUnitState::Unsnooped | DmaUnitState::NoDmaWindow => {
+                        matched
+                    }
+                    DmaUnitState::NoWidth => {
+                        matches!(record.family, DmaUnitFamily::Vtd | DmaUnitFamily::AmdVi)
+                    }
                     DmaUnitState::Unheld => inside_its_master,
                     DmaUnitState::Withheld | DmaUnitState::Unconfined => {
                         matched && record.node == crate::hwtree::HW_NODE_ROOT_ID
@@ -10923,7 +10942,7 @@ mod tests {
             DmaUnitRecord::from_bytes(&bytes[..DmaUnitRecord::WIRE_LEN - 1]),
             Err(Errno::BufferTooSmall)
         );
-        for (at, bad) in [(4, 8), (5, 0), (5, 5), (5, 9), (6, 5), (7, 4)] {
+        for (at, bad) in [(4, 8), (5, 0), (5, 5), (5, 11), (6, 5), (7, 4)] {
             let mut broken = bytes;
             broken[at] = bad;
             assert_eq!(DmaUnitRecord::from_bytes(&broken), Err(Errno::BadMagic));
@@ -11077,6 +11096,53 @@ mod tests {
         }
         assert_eq!(DmaUnitState::Unheld.name(), "unheld");
         assert_eq!(DmaFaultSignal::Requests.name(), "requests");
+    }
+
+    /// A unit refused for want of a window, or of a width its platform does not
+    /// state, names the family that would have driven it; only VT-d and AMD-Vi
+    /// are told their width by their platform.
+    #[test]
+    fn a_unit_refused_a_window_or_a_width_names_the_family_that_would_drive_it() {
+        use super::{DmaUnitFamily, DmaUnitRecord, DmaUnitState};
+        let windowless = DmaUnitRecord {
+            family: DmaUnitFamily::Smmuv3,
+            state: DmaUnitState::NoDmaWindow,
+            ..stranded_unit()
+        };
+        let widthless = DmaUnitRecord {
+            family: DmaUnitFamily::Vtd,
+            state: DmaUnitState::NoWidth,
+            ..stranded_unit()
+        };
+        let amd = DmaUnitRecord {
+            family: DmaUnitFamily::AmdVi,
+            ..widthless
+        };
+        for record in [windowless, widthless, amd] {
+            assert_eq!(DmaUnitRecord::from_bytes(&record.to_le_bytes()), Ok(record));
+        }
+        for contradiction in [
+            DmaUnitRecord {
+                family: DmaUnitFamily::Unmatched,
+                ..windowless
+            },
+            DmaUnitRecord {
+                family: DmaUnitFamily::Smmuv3,
+                ..widthless
+            },
+            DmaUnitRecord {
+                family: DmaUnitFamily::Unmatched,
+                ..widthless
+            },
+        ] {
+            assert_eq!(
+                DmaUnitRecord::from_bytes(&contradiction.to_le_bytes()),
+                Err(Errno::BadMagic),
+                "{contradiction:?}"
+            );
+        }
+        assert_eq!(DmaUnitState::NoDmaWindow.name(), "no-dma-window");
+        assert_eq!(DmaUnitState::NoWidth.name(), "no-width");
     }
 
     /// The units a malformed table described are listed under the family the

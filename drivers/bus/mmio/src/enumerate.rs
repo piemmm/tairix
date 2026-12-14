@@ -1,8 +1,7 @@
 //! DTB-driven enumeration of virtio-MMIO transport slots.
 //!
-//! The walker visits every node whose `compatible` property contains
-//! the string `"virtio,mmio"`, reads the slot's `reg` property to
-//! obtain the physical base address (and window length), then probes
+//! The walker visits every operational `virtio,mmio` node, takes its
+//! register window where the CPU reaches it ([`slot_windows`]), then probes
 //! the four-register identifier window through [`MmioRead`]:
 //!
 //! ```text
@@ -18,10 +17,28 @@
 
 use tairix_abi::driver::bus::BusDevice;
 use tairix_abi::{DriverError, MmioMapError, MmioMapper, RegisterWindow};
-use tairix_fdt::Fdt;
-use tairix_virtio::transport_mmio::{regs, COMPATIBLE};
+use tairix_fdt::{placed_nodes, Fdt};
+use tairix_virtio::transport_mmio::{regs, slot_window};
 
 use crate::transport::MmioRead;
+
+/// The register window `(base, length)` of every operational `virtio,mmio`
+/// slot in `dtb`, in document order ([`slot_window`]). A slot it refuses, and
+/// a malformed tree, are [`DriverError::DeviceFault`]: a hostile blob never
+/// under-enumerates.
+pub(crate) fn slot_windows<'a>(
+    dtb: &Fdt<'a>,
+) -> impl Iterator<Item = Result<(u64, u64), DriverError>> + 'a {
+    let mut walk = placed_nodes(dtb);
+    core::iter::from_fn(move || loop {
+        if walk.next()?.is_err() {
+            return Some(Err(DriverError::DeviceFault));
+        }
+        if let Some(window) = slot_window(&walk) {
+            return Some(window);
+        }
+    })
+}
 
 /// Vendor field used in [`BusDevice::vendor`] for virtio-MMIO
 /// transports. Virtio over MMIO does not carry a PCI-style vendor
@@ -57,29 +74,14 @@ impl<'dtb, T: MmioRead> Mmio<'dtb, T> {
     ///
     /// * [`DriverError::BufferTooSmall`] if `out` cannot hold every
     ///   discovered slot.
-    /// * [`DriverError::DeviceFault`] if the DTB walk encounters a
-    ///   malformed `compatible` or `reg` property, or a slot whose identifier
-    ///   registers run past the address space; the walker fails closed so a
-    ///   hostile blob cannot cause silent under-enumeration.
+    /// * [`DriverError::DeviceFault`] if a slot's window cannot be read
+    ///   ([`slot_windows`]); the walker fails closed so a hostile blob cannot
+    ///   cause silent under-enumeration.
     pub fn enumerate_into(&self, out: &mut [BusDevice]) -> Result<usize, DriverError> {
         let mut count = 0usize;
         let mut overflow = false;
-        for node in self.dtb.operational_nodes() {
-            let node = node.map_err(|_| DriverError::DeviceFault)?;
-            if !node.is_compatible(COMPATIBLE) {
-                continue;
-            }
-            // `reg` carries one `<base, length>` pair for `virt`-style
-            // platforms (#address-cells = 2, #size-cells = 2).
-            let reg = node.property("reg").ok_or(DriverError::DeviceFault)?;
-            let base = reg.read_be_u64(0).map_err(|_| DriverError::DeviceFault)?;
-            // length is read but not currently propagated; the size
-            // field on `BusDevice` is the bus-defined `class` slot.
-            let _length = reg.read_be_u64(8).map_err(|_| DriverError::DeviceFault)?;
-            // A slot whose identifier registers run past the address space
-            // makes the tree malformed, not merely empty there.
-            base.checked_add((regs::VENDOR_ID + 4) as u64)
-                .ok_or(DriverError::DeviceFault)?;
+        for window in slot_windows(&self.dtb) {
+            let (base, _) = window?;
             let read = |offset: usize| self.reader.read32(base + offset as u64);
 
             if read(regs::MAGIC) != regs::MAGIC_VALUE {
@@ -125,23 +127,13 @@ impl<'dtb, T: MmioRead> Mmio<'dtb, T> {
 
     /// Resolve the virtio-MMIO transport slot at physical `base` and
     /// ask the kernel `mapper` to map its register window, returning
-    /// the resulting [`RegisterWindow`].
-    ///
-    /// This is the Stage 4.D Item 3 hand-off for the MMIO bus: the
-    /// driver reads the slot's `<base, length>` pair from the device
-    /// tree and asks the kernel's MMIO-map facility for a window over
-    /// it. The driver never synthesises a pointer — the kernel
-    /// allocates and validates the mapping. The
-    /// returned window is what the bus driver hands to the virtio
-    /// `MmioTransport`.
+    /// the resulting [`RegisterWindow`] for the virtio `MmioTransport`.
+    /// The driver never synthesises a pointer: the kernel allocates and
+    /// validates the mapping.
     ///
     /// # Errors
     ///
-    /// * [`DriverError::NotFound`] — no `virtio,mmio` slot whose `reg`
-    ///   base equals `base` exists in the device tree.
-    /// * [`DriverError::DeviceFault`] — the matching node's `reg`
-    ///   property is malformed (fails closed, like
-    ///   [`Self::enumerate_into`]).
+    /// * As [`Self::slot_window_len`].
     /// * [`DriverError::LengthOutOfRange`] — the slot length does not
     ///   fit in `usize` on this target.
     /// * [`DriverError::PermissionDenied`] — the caller does not hold
@@ -165,36 +157,27 @@ impl<'dtb, T: MmioRead> Mmio<'dtb, T> {
     }
 
     /// Return the length, in bytes, of the register window of the
-    /// `virtio,mmio` transport slot whose `reg` base equals `base`.
+    /// `virtio,mmio` transport slot whose registers the CPU reaches at
+    /// `base` ([`slot_windows`]).
     ///
-    /// This is the discovered slot extent the device tree `reg`
-    /// `<base, length>` pair declares (a discovered
-    /// value, never a literal). It is the unmapped half of
-    /// [`Self::map_slot_window`]: the bootstrap-floor discovery walk
-    /// records it as a discovered virtio device node's MMIO resource so a
-    /// user-space driver autoloaded against that node is granted a window
-    /// of exactly the slot's size. It reads no device
-    /// state and maps nothing, so it needs no [`MmioMapper`].
+    /// The unmapped half of [`Self::map_slot_window`]: the bootstrap-floor
+    /// discovery walk records it as a discovered virtio device node's MMIO
+    /// resource, so a driver autoloaded against that node is granted a window
+    /// of exactly the slot's size. It reads no device state and maps nothing,
+    /// so it needs no [`MmioMapper`].
     ///
     /// # Errors
     ///
-    /// * [`DriverError::NotFound`] — no `virtio,mmio` slot whose `reg`
-    ///   base equals `base` exists in the device tree.
-    /// * [`DriverError::DeviceFault`] — the matching node's `reg`
-    ///   property is malformed (fails closed, like
-    ///   [`Self::enumerate_into`]).
+    /// * [`DriverError::NotFound`] — no `virtio,mmio` slot's registers are
+    ///   at `base`.
+    /// * [`DriverError::DeviceFault`] — a slot's window met on the way cannot
+    ///   be read (fails closed, like [`Self::enumerate_into`]).
     pub fn slot_window_len(&self, base: u64) -> Result<u64, DriverError> {
-        for node in self.dtb.operational_nodes() {
-            let node = node.map_err(|_| DriverError::DeviceFault)?;
-            if !node.is_compatible(COMPATIBLE) {
-                continue;
+        for window in slot_windows(&self.dtb) {
+            let (slot_base, length) = window?;
+            if slot_base == base {
+                return Ok(length);
             }
-            let reg = node.property("reg").ok_or(DriverError::DeviceFault)?;
-            let slot_base = reg.read_be_u64(0).map_err(|_| DriverError::DeviceFault)?;
-            if slot_base != base {
-                continue;
-            }
-            return reg.read_be_u64(8).map_err(|_| DriverError::DeviceFault);
         }
         Err(DriverError::NotFound)
     }

@@ -28,16 +28,17 @@ use tairix_abi::driver::virtio_pci::{
 use tairix_abi::driver::MmioMapper;
 use tairix_abi::hwtree::HwResource;
 use tairix_abi::{
-    DmaCoherence, DriverError, HwDeviceClass, HwMatchKey, HwNode, IommuStreams,
-    HW_NODE_MAX_RESOURCES, HW_NODE_ROOT_ID,
+    DriverError, HwDeviceClass, HwMatchKey, HwNode, IommuStreams, HW_NODE_MAX_RESOURCES,
+    HW_NODE_ROOT_ID,
 };
 use tairix_arch_api::{DiscoveryError, HwNodeSink};
 use tairix_drv_audio_virtio_snd::VIRTIO_SND_DEVICE_ID;
 use tairix_drv_storage_virtio_blk::VIRTIO_BLK_DEVICE_ID;
-use tairix_fdt::{Fdt, Node};
+use tairix_fdt::PlacedNodes;
 use tairix_kernel_virtio::MAX_SLOTS;
 use tairix_log::{Event, EventId, Field, FieldValue, Level, Sink};
 use tairix_util::fmt::format_hex_u64;
+use tairix_virtio::transport_mmio::slot_window;
 use tairix_virtio_input::VIRTIO_INPUT_DEVICE_ID;
 use tairix_virtio_net::VIRTIO_NET_DEVICE_ID;
 
@@ -58,27 +59,12 @@ use crate::pci_probe::FunctionDma;
 /// MMIO probe does — one signed driver bundle binds on either bus.
 const VIRTIO_PCI_MODERN_DEVICE_ID_BASE: u32 = 0x1040;
 
-/// The base of the registers of the `virtio,mmio` slot `node` describes, as
-/// the MMIO bus enumerates it: the first address of its `reg`. [`None`] for
-/// a node that is no slot.
+/// The base of the registers of the `virtio,mmio` slot the walk last
+/// yielded, by the rule the MMIO bus enumerates it by ([`slot_window`]).
+/// [`None`] for a node that is no slot, or one the bus refuses.
 #[must_use]
-pub fn virtio_mmio_slot_base(node: &Node<'_>) -> Option<u64> {
-    if !node.is_compatible(tairix_virtio::transport_mmio::COMPATIBLE) {
-        return None;
-    }
-    node.property("reg")?.read_be_u64(0).ok()
-}
-
-/// The operational `virtio,mmio` slot whose registers are at `base`.
-#[must_use]
-pub fn virtio_mmio_slot<'a>(fdt: &Fdt<'a>, base: u64) -> Option<Node<'a>> {
-    for node in fdt.operational_nodes() {
-        let node = node.ok()?;
-        if virtio_mmio_slot_base(&node) == Some(base) {
-            return Some(node);
-        }
-    }
-    None
+pub fn virtio_mmio_slot_base(placed: &PlacedNodes<'_>) -> Option<u64> {
+    slot_window(placed)?.ok().map(|(base, _)| base)
 }
 
 /// The PCI device id a **modern** virtio function of virtio *type*
@@ -176,6 +162,42 @@ fn push_streams(node: &mut HwNode, mut streams: impl Iterator<Item = IommuStream
     streams.all(|range| node.push_resource(HwResource::iommu_stream(range)).is_ok())
 }
 
+/// Put every DMA grant of `grants` on `node`; `false` for none, which no
+/// device moving its work by DMA can be driven with, or when `node` cannot
+/// hold them all.
+fn push_grants(node: &mut HwNode, grants: impl Iterator<Item = HwResource>) -> bool {
+    let mut granted = false;
+    for grant in grants {
+        if node.push_resource(grant).is_err() {
+            return false;
+        }
+        granted = true;
+    }
+    granted
+}
+
+/// Route the interrupt of the function at `bdf` through `dev_irq` onto `node`
+/// once the node is otherwise whole, and only where it holds room for the line
+/// and its doorbell, so no route is spent on a function left unpublished.
+/// `false` where it does not, or the interrupt routed is no line.
+fn push_interrupt(
+    node: &mut HwNode,
+    dev_irq: &dyn Fn(u64) -> Option<DeviceInterrupt>,
+    bdf: u64,
+) -> bool {
+    if node.resources().len() + 2 > HW_NODE_MAX_RESOURCES {
+        return false;
+    }
+    let Some(interrupt) = dev_irq(bdf)
+        .filter(|interrupt| interrupt.line.kind() == Some(tairix_abi::HwResourceKind::Irq))
+    else {
+        return false;
+    };
+    core::iter::once(interrupt.line)
+        .chain(interrupt.doorbell)
+        .all(|resource| node.push_resource(resource).is_ok())
+}
+
 /// How a translation unit knows the DMA of the PCI function at a
 /// configuration address, or [`None`] where no unit translates it.
 pub type DmaIdentity<'a> = &'a dyn Fn(u64) -> Option<FunctionDma>;
@@ -212,8 +234,9 @@ pub struct PciWalk<'a> {
     pub registers: &'a dyn MmioMapper,
     /// How a unit knows each function's DMA.
     pub dma: DmaIdentity<'a>,
-    /// How its functions' DMA meets the CPU's caches: their host's.
-    pub coherence: DmaCoherence,
+    /// The DMA grants of each function: where its host's buses reach memory,
+    /// as coherent as the host.
+    pub grants: &'a [HwResource],
 }
 
 /// One discovered PCI function: where the machine names it and how a unit
@@ -402,7 +425,7 @@ pub fn observe_virtio_pci_block_devices(
 /// privileged driver-spawn path mints exactly one device-resource grant per
 /// resource the matched node requested ([`crate::driver_spawn_loader`]), so
 /// the autoloaded driver is handed a window grant of precisely the slot it
-/// owns plus a DMA grant for its virtqueues — and nothing more (no ambient
+/// owns plus the DMA grants for its virtqueues — and nothing more (no ambient
 /// authority).
 ///
 /// Each populated slot whose `DeviceID` register equals
@@ -411,9 +434,9 @@ pub fn observe_virtio_pci_block_devices(
 /// [`HwDeviceClass::Input`] node keyed by [`HwMatchKey::virtio`], carrying
 /// [`HwResource::mmio`] over the slot's discovered base and the extent
 /// [`VirtioMmioBus::slot_window`] reports from the device tree (a discovered
-/// value, never a literal) plus a coherent [`HwResource::dma`] (the QEMU
-/// `virt` virtio interconnect is cache-coherent with no IOMMU, so the device
-/// addresses all of RAM — no address limit, never a board constant). The
+/// value, never a literal) plus the DMA grants its slot's buses give it
+/// ([`SlotDma::grants`]); a slot granted none, or whose base another slot
+/// names too, is not emitted. The
 /// node is parented to the tree root id ([`HW_NODE_ROOT_ID`]), not the
 /// `HW_NODE_ROOT` parent sentinel, so the autoload walk treats it as a
 /// device rather than skipping it as the root ([`HwNode::is_root`]). It is
@@ -582,9 +605,9 @@ struct Probe {
 /// ([`observe_virtio_mmio_input_devices`],
 /// [`observe_virtio_mmio_network_devices`]): enumerate the bus, and for every
 /// populated slot whose `DeviceID` equals the probe's emit a node of its
-/// class (numbered from its base) carrying its register window, a coherent
-/// DMA constraint, its discovered interrupt line and, behind a unit, the
-/// streams `dma` says the slot masters DMA as. Input and network devices are
+/// class (numbered from its base) carrying its register window, the DMA
+/// grants and, behind a unit, the streams `dma` records for its slot, and its
+/// discovered interrupt line. Input and network devices are
 /// identical here — both are autoloaded into a user-space process that parks on
 /// the device interrupt — so the walk is written once; the block probe differs
 /// (a different resource shape) and stays separate.
@@ -667,9 +690,7 @@ fn observe_virtio_mmio_interrupt_devices(
         let Some(intid) = slot_irq(device.address) else {
             continue;
         };
-        let (Ok(streams), Some(coherence)) =
-            (dma.streams(device.address), dma.coherence(device.address))
-        else {
+        let Ok(streams) = dma.streams(device.address) else {
             continue;
         };
         // A top-level discovered device parents to the tree root
@@ -679,14 +700,14 @@ fn observe_virtio_mmio_interrupt_devices(
         let mut node = HwNode::new(next_id, HW_NODE_ROOT_ID, class);
         next_id = next_id.wrapping_add(1);
         // The driver is granted what the node requests: its registers, DMA
-        // for its virtqueues, unbounded and as coherent as its slot, and its
-        // line. A node that cannot hold all of it is dropped rather than
-        // emitted on a partial identity.
+        // for its virtqueues where its slot reaches memory, and its line. A
+        // node that cannot hold all of it is dropped rather than emitted on a
+        // partial identity.
         if node.push_match_key(HwMatchKey::virtio(device_id)).is_ok()
             && node
                 .push_resource(HwResource::mmio(device.address, len))
                 .is_ok()
-            && node.push_resource(HwResource::dma(0, 0, coherence)).is_ok()
+            && push_grants(&mut node, dma.grants(device.address))
             && node
                 .push_resource(HwResource::irq(u64::from(intid), 1))
                 .is_ok()
@@ -834,13 +855,14 @@ pub const HD_AUDIO_CONTROLLERS: PciClass = PciClass {
 
 /// Emit each function of `class` that `walk` found as a node keyed by its PCI
 /// identity and class code, carrying the part of its register BAR a driver
-/// may hold, an unconstrained DMA reach, the interrupt `dev_irq` routed for it
+/// may hold, the walk's DMA grants, the interrupt `dev_irq` routed for it
 /// and, behind a unit, its DMA identity.
 ///
 /// The register window stops short of the function's MSI-X table and
 /// pending-bit array, which only this kernel programs: a driver able to
 /// rewrite them could aim the function's messages at any address. A function
-/// whose window, line or node cannot be resolved is left undiscovered.
+/// whose window, line or node cannot be resolved, or on a walk granting no
+/// DMA, is left undiscovered.
 ///
 /// # Errors
 ///
@@ -874,24 +896,14 @@ pub fn observe_pci_class_functions(
         let Some(function) = PciFunction::admit(walk, device, log) else {
             continue;
         };
-        let Some(interrupt) = dev_irq(bdf)
-            .filter(|interrupt| interrupt.line.kind() == Some(tairix_abi::HwResourceKind::Irq))
-        else {
-            continue;
-        };
         let mut node = HwNode::new(id, HW_NODE_ROOT_ID, class.node);
         if node
             .push_match_key(HwMatchKey::pci(vendor, product, code))
             .is_ok()
-            && [
-                HwResource::mmio(base, len),
-                HwResource::dma(0, 0, walk.coherence),
-                interrupt.line,
-            ]
-            .into_iter()
-            .chain(interrupt.doorbell)
-            .all(|resource| node.push_resource(resource).is_ok())
+            && node.push_resource(HwResource::mmio(base, len)).is_ok()
+            && push_grants(&mut node, walk.grants.iter().copied())
             && function.describe(&mut node)
+            && push_interrupt(&mut node, dev_irq, bdf)
         {
             sink.emit(node)
                 .map_err(|_: DiscoveryError| DriverError::BufferTooSmall)?;
@@ -911,11 +923,12 @@ struct VirtioPciKind {
 /// The shared core of the interrupt-driven virtio-PCI class probes: each
 /// modern virtio function of `kind` `walk` found becomes a node keyed by
 /// its virtio type, carrying its four configuration windows (the notify
-/// window with its multiplier), an unconstrained DMA reach, the interrupt
-/// grant `dev_irq` routed for it and, behind a translation unit, how the unit
-/// knows its DMA. A user-space driver cannot reach configuration space, so the
+/// window with its multiplier), the walk's DMA grants, the interrupt grant
+/// `dev_irq` routed for it and, behind a translation unit, how the unit knows
+/// its DMA. A user-space driver cannot reach configuration space, so the
 /// kernel resolves the windows; a function whose windows or line cannot be
-/// resolved, or whose node cannot hold all of it, is left undiscovered.
+/// resolved, whose node cannot hold all of it, or on a walk granting no DMA,
+/// is left undiscovered.
 fn observe_virtio_pci_devices(
     walk: &PciWalk<'_>,
     dev_irq: &dyn Fn(u64) -> Option<DeviceInterrupt>,
@@ -950,11 +963,6 @@ fn observe_virtio_pci_devices(
         let Some(function) = PciFunction::admit(walk, device, log) else {
             continue;
         };
-        let Some(interrupt) = dev_irq(bdf)
-            .filter(|interrupt| interrupt.line.kind() == Some(tairix_abi::HwResourceKind::Irq))
-        else {
-            continue;
-        };
         let mut node = HwNode::new(id, HW_NODE_ROOT_ID, class);
         let window = |role, (base, len): (u64, usize), multiplier| {
             virtio_pci_window_resource(role, base, len as u64, multiplier)
@@ -965,13 +973,12 @@ fn observe_virtio_pci_devices(
                 window(VIRTIO_PCI_CFG_NOTIFY, notify, multiplier),
                 window(VIRTIO_PCI_CFG_ISR, isr, 0),
                 window(VIRTIO_PCI_CFG_DEVICE, devcfg, 0),
-                HwResource::dma(0, 0, walk.coherence),
-                interrupt.line,
             ]
             .into_iter()
-            .chain(interrupt.doorbell)
             .all(|resource| node.push_resource(resource).is_ok())
+            && push_grants(&mut node, walk.grants.iter().copied())
             && function.describe(&mut node)
+            && push_interrupt(&mut node, dev_irq, bdf)
         {
             grant_shared_memory(bus, bdf, &mut node, log);
             sink.emit(node)
@@ -1143,7 +1150,7 @@ fn log_virtio_pci_function(log: &dyn Sink, want_device_id: u32, device: &BusDevi
 mod tests {
     use super::*;
     use tairix_abi::driver::virtio_pci::common;
-    use tairix_abi::{HwDeviceClass, HwMatchKey, HwNode, HwResource};
+    use tairix_abi::{DmaCoherence, HwDeviceClass, HwMatchKey, HwNode, HwResource};
 
     use crate::discovery_test_bus::FakeBus;
     use crate::test_support::NullSink;
@@ -1207,7 +1214,7 @@ mod tests {
         observe_virtio_mmio_input_devices(
             &bus,
             &|_| Some(TEST_INPUT_INTID),
-            &SlotDma::UNTRANSLATED,
+            &bus.untranslated_dma(DmaCoherence::Snooped),
             &mut sink,
             &NullSink,
         )
@@ -1241,7 +1248,7 @@ mod tests {
         observe_virtio_mmio_input_devices(
             &bus,
             &|_| Some(TEST_INPUT_INTID),
-            &SlotDma::every(DmaCoherence::Unsnooped),
+            &bus.untranslated_dma(DmaCoherence::Unsnooped),
             &mut sink,
             &NullSink,
         )
@@ -1254,6 +1261,76 @@ mod tests {
         assert_eq!(dma, [DmaCoherence::Unsnooped]);
     }
 
+    /// Two windows a device's buses reach memory through.
+    fn windows() -> [HwResource; 2] {
+        [
+            HwResource::dma_translated(0xC000_0000, 0x4000_0000, 0, DmaCoherence::Snooped),
+            HwResource::dma_translated(
+                0x2_4000_0000,
+                0x4000_0000,
+                0x4000_0000,
+                DmaCoherence::Snooped,
+            ),
+        ]
+    }
+
+    /// A node is given every DMA window of a device, or refused when it has
+    /// room for only some, or there are none.
+    #[test]
+    fn a_node_takes_every_dma_window_or_is_refused() {
+        let windows = windows();
+        let node = || HwNode::new(1, HW_NODE_ROOT_ID, HwDeviceClass::Input);
+        let mut roomy = node();
+        assert!(push_grants(&mut roomy, windows.into_iter()));
+        assert_eq!(roomy.resources(), &windows);
+        let mut cramped = node();
+        for _ in 1..HW_NODE_MAX_RESOURCES {
+            cramped.push_resource(windows[0]).unwrap();
+        }
+        assert!(
+            !push_grants(&mut cramped, windows.into_iter()),
+            "room for one window of two"
+        );
+        assert!(!push_grants(&mut node(), core::iter::empty()), "none");
+    }
+
+    /// A slot's device carries every DMA window its slot is granted, and one
+    /// granted none, or more than its node can hold, is not published.
+    #[test]
+    fn a_slot_s_device_is_published_only_with_every_dma_grant_of_its_slot() {
+        let windows = windows();
+        let bus = FakeBus::with(&[VIRTIO_INPUT_DEVICE_ID; 3]);
+        let mut grants: alloc::vec::Vec<_> =
+            windows.iter().map(|&grant| (0x0A00_0000, grant)).collect();
+        grants.extend(core::iter::repeat_n(
+            (0x0A00_0400, windows[0]),
+            HW_NODE_MAX_RESOURCES,
+        ));
+        let mut sink = CollectingSink::default();
+        observe_virtio_mmio_input_devices(
+            &bus,
+            &|_| Some(TEST_INPUT_INTID),
+            &SlotDma::granting(grants),
+            &mut sink,
+            &NullSink,
+        )
+        .expect("enumerate");
+        assert_eq!(
+            sink.nodes.len(),
+            1,
+            "the slots granted none and too many are dropped"
+        );
+        assert_eq!(
+            sink.nodes[0].resources(),
+            &[
+                HwResource::mmio(0x0A00_0000, 0x200),
+                windows[0],
+                windows[1],
+                HwResource::irq(u64::from(TEST_INPUT_INTID), 1)
+            ]
+        );
+    }
+
     #[test]
     fn a_non_input_virtio_slot_emits_no_input_node() {
         // A virtio-blk slot (2) and a virtio-net slot (1) are not input
@@ -1263,7 +1340,7 @@ mod tests {
         observe_virtio_mmio_input_devices(
             &bus,
             &|_| Some(TEST_INPUT_INTID),
-            &SlotDma::UNTRANSLATED,
+            &bus.untranslated_dma(DmaCoherence::Snooped),
             &mut sink,
             &NullSink,
         )
@@ -1281,7 +1358,7 @@ mod tests {
         observe_virtio_mmio_input_devices(
             &bus,
             &|_| Some(TEST_INPUT_INTID),
-            &SlotDma::UNTRANSLATED,
+            &bus.untranslated_dma(DmaCoherence::Snooped),
             &mut sink,
             &NullSink,
         )
@@ -1311,7 +1388,7 @@ mod tests {
         observe_virtio_mmio_input_devices(
             &bus,
             &|_| Some(TEST_INPUT_INTID),
-            &SlotDma::UNTRANSLATED,
+            &bus.untranslated_dma(DmaCoherence::Snooped),
             &mut sink,
             &NullSink,
         )
@@ -1348,8 +1425,12 @@ mod tests {
         // block and the input probe.
         let blk_bus = FakeBus::with(&[VIRTIO_BLK_DEVICE_ID]);
         let mut blk = CollectingSink::default();
-        observe_virtio_mmio_block_devices(&blk_bus, &SlotDma::UNTRANSLATED, &mut blk)
-            .expect("enumerate");
+        observe_virtio_mmio_block_devices(
+            &blk_bus,
+            &blk_bus.untranslated_dma(DmaCoherence::Snooped),
+            &mut blk,
+        )
+        .expect("enumerate");
         assert_eq!(blk.nodes.len(), 1);
         assert_eq!(blk.nodes[0].parent(), HW_NODE_ROOT_ID);
         assert!(
@@ -1362,7 +1443,7 @@ mod tests {
         observe_virtio_mmio_input_devices(
             &kbd_bus,
             &|_| Some(TEST_INPUT_INTID),
-            &SlotDma::UNTRANSLATED,
+            &kbd_bus.untranslated_dma(DmaCoherence::Snooped),
             &mut kbd,
             &NullSink,
         )
@@ -1388,7 +1469,7 @@ mod tests {
         observe_virtio_mmio_network_devices(
             &bus,
             &|_| Some(TEST_INPUT_INTID),
-            &SlotDma::UNTRANSLATED,
+            &bus.untranslated_dma(DmaCoherence::Snooped),
             &mut sink,
             &NullSink,
         )
@@ -1426,7 +1507,7 @@ mod tests {
         observe_virtio_mmio_audio_devices(
             &bus,
             &|_| Some(TEST_INPUT_INTID),
-            &SlotDma::UNTRANSLATED,
+            &bus.untranslated_dma(DmaCoherence::Snooped),
             &mut sink,
             &NullSink,
         )
@@ -1457,7 +1538,7 @@ mod tests {
         observe_virtio_mmio_display_devices(
             &bus,
             &|_| Some(TEST_INPUT_INTID),
-            &SlotDma::UNTRANSLATED,
+            &bus.untranslated_dma(DmaCoherence::Snooped),
             &mut sink,
             &NullSink,
         )
@@ -1492,7 +1573,7 @@ mod tests {
         observe_virtio_mmio_audio_devices(
             &bus,
             &|_| Some(TEST_INPUT_INTID),
-            &SlotDma::UNTRANSLATED,
+            &bus.untranslated_dma(DmaCoherence::Snooped),
             &mut sink,
             &NullSink,
         )
@@ -1510,7 +1591,7 @@ mod tests {
         observe_virtio_mmio_network_devices(
             &bus,
             &|_| Some(TEST_INPUT_INTID),
-            &SlotDma::UNTRANSLATED,
+            &bus.untranslated_dma(DmaCoherence::Snooped),
             &mut sink,
             &NullSink,
         )
@@ -1530,7 +1611,7 @@ mod tests {
             observe_virtio_mmio_input_devices(
                 &bus,
                 &|_| Some(TEST_INPUT_INTID),
-                &SlotDma::UNTRANSLATED,
+                &bus.untranslated_dma(DmaCoherence::Snooped),
                 &mut sink,
                 &NullSink
             ),
@@ -1549,7 +1630,7 @@ mod tests {
         observe_virtio_mmio_input_devices(
             &bus,
             &|_| None,
-            &SlotDma::UNTRANSLATED,
+            &bus.untranslated_dma(DmaCoherence::Snooped),
             &mut sink,
             &NullSink,
         )
@@ -1563,11 +1644,11 @@ mod tests {
     #[test]
     fn a_probed_device_masters_dma_as_its_slot_is_described() {
         let streams = tairix_abi::IommuStreams::new(0x8000_0004, 0x20, 2).unwrap();
-        let dma = SlotDma::of(
+        let bus = FakeBus::with(&[VIRTIO_INPUT_DEVICE_ID, VIRTIO_INPUT_DEVICE_ID]);
+        let dma = bus.untranslated_dma(DmaCoherence::Snooped).naming_units(
             alloc::vec![(0x0A00_0000, streams)],
             alloc::vec![0x0A00_0200],
         );
-        let bus = FakeBus::with(&[VIRTIO_INPUT_DEVICE_ID, VIRTIO_INPUT_DEVICE_ID]);
         let mut sink = CollectingSink::default();
         observe_virtio_mmio_input_devices(
             &bus,
@@ -1606,47 +1687,16 @@ mod tests {
     /// slot, never the first on the bus when the first was withheld.
     #[test]
     fn a_block_node_names_the_slot_it_was_found_at() {
-        let dma = SlotDma::of(alloc::vec![], alloc::vec![0x0A00_0000]);
         let bus = FakeBus::with(&[VIRTIO_BLK_DEVICE_ID, VIRTIO_BLK_DEVICE_ID]);
+        let dma = bus
+            .untranslated_dma(DmaCoherence::Snooped)
+            .naming_units(alloc::vec![], alloc::vec![0x0A00_0000]);
         let mut sink = CollectingSink::default();
         observe_virtio_mmio_block_devices(&bus, &dma, &mut sink).expect("enumerate");
         assert_eq!(sink.nodes.len(), 1, "the first slot is withheld");
         assert_eq!(virtio_mmio_block_slot(&sink.nodes[0]), Some(1));
         let unplaced = HwNode::new(1, HW_NODE_ROOT_ID, HwDeviceClass::Storage);
         assert_eq!(virtio_mmio_block_slot(&unplaced), None);
-    }
-
-    /// A slot is found by its registers' base among the operational
-    /// `virtio,mmio` nodes alone.
-    #[test]
-    fn a_slot_is_found_by_its_base_while_it_is_operational() {
-        let mut b = tairix_fdt::write::FdtWriter::new();
-        b.begin_node("");
-        for (base, compatible, status) in [
-            (0x0A00_0000u64, "virtio,mmio", "okay"),
-            (0x0A00_0200, "virtio,mmio", "disabled"),
-            (0x0A00_0400, "arm,pl011", "okay"),
-        ] {
-            b.begin_node(&alloc::format!("dev@{base:x}"));
-            b.prop_str("compatible", compatible);
-            b.prop_str("status", status);
-            let mut reg = alloc::vec::Vec::new();
-            reg.extend_from_slice(&base.to_be_bytes());
-            reg.extend_from_slice(&0x200u64.to_be_bytes());
-            b.prop("reg", &reg);
-            b.end_node();
-        }
-        b.end_node();
-        let blob = b.build();
-        let fdt = Fdt::new(&blob).unwrap();
-        let found = virtio_mmio_slot(&fdt, 0x0A00_0000).unwrap();
-        assert_eq!(virtio_mmio_slot_base(&found), Some(0x0A00_0000));
-        assert!(virtio_mmio_slot(&fdt, 0x0A00_0200).is_none(), "disabled");
-        assert!(virtio_mmio_slot(&fdt, 0x0A00_0400).is_none(), "no slot");
-        assert!(
-            virtio_mmio_slot(&fdt, 0x0B00_0000).is_none(),
-            "nothing there"
-        );
     }
 
     // --- virtio-PCI probe ------------------------------------------------
@@ -1674,6 +1724,8 @@ mod tests {
         offered: u64,
         /// The shared-memory regions every function declares.
         shared_memory: alloc::vec::Vec<VirtioSharedMemory>,
+        /// The DMA grants a walk of it gives every function.
+        grants: alloc::vec::Vec<HwResource>,
     }
 
     impl FakePciBus {
@@ -1694,6 +1746,7 @@ mod tests {
                     .collect(),
                 offered: tairix_virtio::TRANSPORT_FEATURES,
                 shared_memory: alloc::vec::Vec::new(),
+                grants: alloc::vec![HwResource::dma(0, 0, DmaCoherence::Snooped)],
             }
         }
     }
@@ -1774,7 +1827,7 @@ mod tests {
             bus,
             registers: &NoRegisters,
             dma,
-            coherence: DmaCoherence::Snooped,
+            grants: &bus.grants,
         }
     }
 
@@ -1813,6 +1866,8 @@ mod tests {
     struct UsbHosts {
         functions: [BusDevice; 3],
         window: Result<(u64, u64), DriverError>,
+        /// The DMA grants a walk of them gives every function.
+        grants: alloc::vec::Vec<HwResource>,
     }
 
     impl UsbHosts {
@@ -1835,6 +1890,7 @@ mod tests {
                     function(Self::HDA, 0x2668, 0x0403),
                 ],
                 window,
+                grants: alloc::vec![HwResource::dma(0, 0, DmaCoherence::Snooped)],
             }
         }
     }
@@ -1955,7 +2011,7 @@ mod tests {
             bus: hosts,
             registers: &NoRegisters,
             dma: &|_| None,
-            coherence: DmaCoherence::Snooped,
+            grants: &hosts.grants,
         };
         let mut sink = CollectingSink::default();
         observe_pci_class_functions(&walk, hosts, class, dev_irq, &mut sink, &NullSink)
@@ -2027,6 +2083,66 @@ mod tests {
             observe_usb_hosts(&unrouted, &|_| Some(DeviceInterrupt::line(mmio_line))).is_empty(),
             "only an interrupt is a line"
         );
+    }
+
+    /// A function carries every DMA window its walk grants, and a walk
+    /// granting none publishes no function.
+    #[test]
+    fn a_function_is_published_only_with_the_dma_its_walk_grants() {
+        let windows = windows();
+        let line = HwResource::message_irq(u64::from(TEST_PCI_INTID), 0);
+        let lookups = core::cell::Cell::new(0);
+        let routed = |_: u64| {
+            lookups.set(lookups.get() + 1);
+            Some(DeviceInterrupt::line(line))
+        };
+        let unrouted = |publish: &dyn Fn() -> bool| {
+            let spent = lookups.get();
+            assert!(!publish(), "left unpublished");
+            assert_eq!(lookups.get(), spent, "with no route spent on it");
+        };
+        let mut hosts = UsbHosts::with(Ok((0xFE00_0000, 0x3000)));
+        hosts.grants = windows.to_vec();
+        let nodes = observe_usb_hosts(&hosts, &routed);
+        assert_eq!(
+            nodes[0].resources(),
+            &[
+                HwResource::mmio(0xFE00_0000, 0x3000),
+                windows[0],
+                windows[1],
+                line
+            ]
+        );
+        hosts.grants.clear();
+        unrouted(&|| !observe_usb_hosts(&hosts, &routed).is_empty());
+        // Room is kept for the line and a doorbell beside the window.
+        hosts.grants = alloc::vec![windows[0]; HW_NODE_MAX_RESOURCES - 3];
+        assert_eq!(observe_usb_hosts(&hosts, &routed).len(), 1);
+        hosts.grants.push(windows[0]);
+        unrouted(&|| !observe_usb_hosts(&hosts, &routed).is_empty());
+
+        let mut bus = FakePciBus::with(&[(VIRTIO_NET_PCI_DEVICE_ID, 0x0000_0800)]);
+        let virtio = |bus: &FakePciBus| {
+            let mut sink = CollectingSink::default();
+            observe_virtio_pci_network_devices(
+                &walk_of(bus, SEGMENT, &|_| None),
+                &routed,
+                &mut sink,
+                &NullSink,
+            )
+            .expect("enumerate");
+            sink.nodes
+        };
+        bus.grants = windows.to_vec();
+        let granted: alloc::vec::Vec<_> = virtio(&bus)[0]
+            .resources()
+            .iter()
+            .filter(|resource| resource.kind() == Some(tairix_abi::HwResourceKind::Dma))
+            .copied()
+            .collect();
+        assert_eq!(granted, windows);
+        bus.grants.clear();
+        unrouted(&|| !virtio(&bus).is_empty());
     }
 
     #[test]
@@ -2511,7 +2627,7 @@ mod tests {
                 bus: &bus,
                 registers: &bus,
                 dma: &translated,
-                coherence: DmaCoherence::Snooped,
+                grants: &[],
             };
             assert_eq!(
                 PciFunction::admit(&walk, &function, &NullSink).is_some(),
@@ -2625,6 +2741,7 @@ mod tests {
             }],
             offered: tairix_virtio::TRANSPORT_FEATURES,
             shared_memory: alloc::vec::Vec::new(),
+            grants: alloc::vec![HwResource::dma(0, 0, DmaCoherence::Snooped)],
         };
         let mut sink = CollectingSink::default();
         observe_virtio_pci_block_devices(&walk_of(&bus, SEGMENT, &|_| None), &mut sink, &NullSink)

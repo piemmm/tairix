@@ -386,8 +386,7 @@ pub fn emit_unit_nodes(
     for (index, unit) in viot.units().enumerate() {
         let id = unit_node_id(first_id, index).ok_or(DiscoveryError::MalformedSource)?;
         let mut node = HwNode::new(id, HW_NODE_ROOT_ID, HwDeviceClass::Iommu);
-        node.push_resource(crate::acpi::unit_dma())
-            .map_err(malformed)?;
+        node.push_resource(crate::dma_grant()).map_err(malformed)?;
         match unit {
             ViotUnit::Pci { segment, requester } => {
                 node.set_address((u32::from(segment) << 16) | u32::from(requester));

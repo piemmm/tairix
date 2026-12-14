@@ -9,7 +9,7 @@
 //! Reference: AMD I/O Virtualization Technology (IOMMU) Specification,
 //! rev. 3.08, chapter 5.
 
-use crate::acpi::unit_dma;
+use crate::dma_grant;
 use tairix_abi::{
     HwDeviceClass, HwMatchKey, HwNode, HwProperty, HwResource, IommuReservedWindow, ReservedAccess,
     HW_NODE_ROOT_ID,
@@ -638,7 +638,7 @@ pub fn emit_unit_nodes<'w>(
             .and_then(|()| {
                 node.push_resource(HwResource::mmio(unit.register_base(), UNIT_REGISTER_LEN))
             })
-            .and_then(|()| node.push_resource(unit_dma()))
+            .and_then(|()| node.push_resource(dma_grant()))
             .and_then(|()| match ivrs.physical_address_bits() {
                 Some(bits) => node.push_resource(HwResource::property(
                     HwProperty::PhysicalAddressBits,

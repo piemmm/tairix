@@ -73,11 +73,7 @@ impl Node {
                 &[step("dma: the tree states no channel mask")],
             ));
         };
-        let (peripheral, memory) = split_windows(
-            || node.resources().filter(|r| r.is_translated_dma_window()),
-            base,
-            len as u64,
-        );
+        let (peripheral, memory) = split_windows(|| node.resources(), base, len as u64);
         let Some(memory) = memory else {
             return Err(end(
                 DriverExit::NoResources,

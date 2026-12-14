@@ -156,7 +156,7 @@ impl<'f, R: Registers> RiscvUnit<'f, R> {
     /// transaction, its directory of invalid contexts built and its command
     /// and fault queues running, its interrupts masked and `signalling` as
     /// it raises them, where it can. [`IommuUnit::enable`] starts
-    /// translating.
+    /// translating. `bus_limit` is its [`Reach::bus_limit`].
     ///
     /// Tables are written back through `coherence` where the port offers it.
     /// What the unit writes, its records and completions, is read with no
@@ -177,6 +177,7 @@ impl<'f, R: Registers> RiscvUnit<'f, R> {
         coherence: Option<&'f dyn TableCoherence>,
         clock: &'f dyn Clock,
         signalling: Signalling,
+        bus_limit: u64,
     ) -> Result<Self, IommuError> {
         let caps = Capabilities(regs.read64(regs::CAPABILITIES)?);
         if caps.version() >> 4 != 1 || regs.window_len() < regs::WINDOW {
@@ -190,11 +191,18 @@ impl<'f, R: Registers> RiscvUnit<'f, R> {
             return Err(IommuError::OutOfRange);
         };
         let physical_bits = caps.physical_bits().min(ADDRESS_BITS);
+        let reached = Reach {
+            input_bits: 0,
+            output_bits: physical_bits,
+            bus_limit,
+        }
+        .output_limit();
+        let reached_bits = u64::BITS - reached.saturating_sub(1).leading_zeros();
         // Wide enough for an identity window anywhere the unit can reach,
         // and no wider: each mode deeper adds a level to every walk.
         let supported = || (0..MODE_LEVELS.len()).filter(|&mode| modes[mode]);
         let mode = supported()
-            .find(|&mode| usable_bits(stage, mode) >= physical_bits)
+            .find(|&mode| usable_bits(stage, mode) >= reached_bits)
             .or_else(|| supported().next_back())
             .ok_or(IommuError::OutOfRange)?;
         let ids = Ids::new(
@@ -209,6 +217,7 @@ impl<'f, R: Registers> RiscvUnit<'f, R> {
             reach: Reach {
                 input_bits: usable_bits(stage, mode),
                 output_bits: physical_bits,
+                bus_limit,
             },
             reserved: &[],
             // A writable entry that is not readable is a reserved encoding at

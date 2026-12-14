@@ -20,7 +20,9 @@
 //! parks on — a discovered value, never a board constant.
 
 use tairix_arch_api::CpuFeatureSet;
-use tairix_fdt::Node;
+use tairix_fdt::{
+    placed_nodes, read_int_cells, scan_translated, translated_reg, Node, PlacedNodes,
+};
 pub use tairix_fdt::{Fdt, FdtError};
 
 use crate::cpufeatures::{
@@ -87,18 +89,21 @@ fn plic_node<'a>(fdt: &Fdt<'a>) -> Option<Node<'a>> {
     None
 }
 
-/// The physical base and length of the PLIC register block, read from the
-/// first PLIC node the tree describes (`riscv,plic0` / `sifive,plic-1.0.0`).
+/// The physical base and length of the PLIC register block: the first
+/// `reg` window of the first PLIC node the tree describes (`riscv,plic0` /
+/// `sifive,plic-1.0.0`), translated through the buses above it.
 ///
 /// The `install_irq_dispatch` PLIC path maps the controller's registers at
 /// this discovered window — values read from the firmware tree, never a
-/// board constant. [`None`] when the tree describes no PLIC node or its node
-/// carries no readable `reg` (the caller then wires no external-IRQ
-/// dispatch and interrupt-driven bring-up fails closed).
+/// board constant. [`None`] when the tree describes no PLIC node or its
+/// window cannot be read (the caller then wires no external-IRQ dispatch and
+/// interrupt-driven bring-up fails closed).
 #[must_use]
 pub fn plic_window(fdt: &Fdt<'_>) -> Option<(u64, u64)> {
-    let reg = plic_node(fdt)?.property("reg")?;
-    Some((reg.read_be_u64(0).ok()?, reg.read_be_u64(8).ok()?))
+    scan_translated(fdt, |node, levels, depth| {
+        is_plic(node).then(|| translated_reg(node, depth, levels, 0))
+    })
+    .flatten()
 }
 
 /// The line PLIC source `source` raises on a controller of `ndev` sources:
@@ -183,28 +188,37 @@ pub struct Aia {
 /// when the tree describes one.
 #[must_use]
 pub fn supervisor_aplic(fdt: &Fdt<'_>) -> Option<AplicDomain> {
-    fdt.operational_nodes()
-        .map_while(Result::ok)
-        .find_map(|node| {
-            let parent = node.property("msi-parent")?.read_be_u32(0).ok()?;
-            if !is_aplic(&node)
-                || !fdt
-                    .node_by_phandle(parent)
-                    .is_some_and(|imsic| is_supervisor_imsic(&imsic))
-            {
-                return None;
-            }
-            let sources = node.property("riscv,num-sources")?.read_be_u32(0).ok()?;
-            let reg = node.property("reg")?;
-            Some(AplicDomain {
-                phandle: node.phandle()?,
-                base: reg.read_be_u64(0).ok()?,
-                len: reg.read_be_u64(8).ok()?,
-                sources: (1..=MAX_APLIC_SOURCES)
-                    .contains(&sources)
-                    .then_some(sources)?,
-            })
-        })
+    let mut walk = placed_nodes(fdt);
+    while let Some(Ok(_)) = walk.next() {
+        if let Some(domain) = supervisor_domain(fdt, &walk) {
+            return Some(domain);
+        }
+    }
+    None
+}
+
+/// The node `placed` last yielded as an APLIC domain delivering by MSI to
+/// supervisor-level IMSIC files, its registers where the CPU reaches them.
+fn supervisor_domain(fdt: &Fdt<'_>, placed: &PlacedNodes<'_>) -> Option<AplicDomain> {
+    let node = placed.node()?;
+    let parent = node.property("msi-parent")?.read_be_u32(0).ok()?;
+    if !is_aplic(&node)
+        || !fdt
+            .node_by_phandle(parent)
+            .is_some_and(|imsic| is_supervisor_imsic(&imsic))
+    {
+        return None;
+    }
+    let sources = node.property("riscv,num-sources")?.read_be_u32(0).ok()?;
+    let (base, len) = placed.reg(0)?;
+    Some(AplicDomain {
+        phandle: node.phandle()?,
+        base,
+        len,
+        sources: (1..=MAX_APLIC_SOURCES)
+            .contains(&sources)
+            .then_some(sources)?,
+    })
 }
 
 /// The supervisor-level AIA delivering to hart `hart`: the
@@ -218,11 +232,15 @@ pub fn supervisor_aia(fdt: &Fdt<'_>, hart: HartId) -> Option<Aia> {
         .property("msi-parent")?
         .read_be_u32(0)
         .ok()?;
-    let imsic = imsic_file(
-        &fdt.node_by_phandle(parent)?,
-        hart_intc(fdt, u64::from(hart.get()))?,
-    )?;
-    Some(Aia { aplic, imsic })
+    let intc = hart_intc(fdt, u64::from(hart.get()))?;
+    let mut walk = placed_nodes(fdt);
+    while let Some(Ok(node)) = walk.next() {
+        if node.phandle() == Some(parent) {
+            let imsic = imsic_file(&walk, intc)?;
+            return Some(Aia { aplic, imsic });
+        }
+    }
+    None
 }
 
 /// Whether `node` is an enabled IMSIC whose files are every hart's
@@ -241,8 +259,10 @@ fn is_supervisor_imsic(node: &Node<'_>) -> bool {
             .all(|&pair| be_cell(pair, 1) == SUPERVISOR_EXTERNAL)
 }
 
-/// The file in IMSIC `node` of the hart whose local controller is `intc`.
-fn imsic_file(node: &Node<'_>, intc: u32) -> Option<ImsicFile> {
+/// The file of the hart whose local controller is `intc` in the IMSIC
+/// `placed` last yielded, its page where the CPU reaches it.
+fn imsic_file(placed: &PlacedNodes<'_>, intc: u32) -> Option<ImsicFile> {
+    let node = &placed.node()?;
     if !is_supervisor_imsic(node) {
         return None;
     }
@@ -262,8 +282,7 @@ fn imsic_file(node: &Node<'_>, intc: u32) -> Option<ImsicFile> {
         read("riscv,guest-index-bits")?,
     );
     let ids = node.property("riscv,num-ids")?.read_be_u32(0).ok()?;
-    let reg = node.property("reg")?;
-    let (base, len) = (reg.read_be_u64(0).ok()?, reg.read_be_u64(8).ok()?);
+    let (base, len) = placed.reg(0)?;
     // Past the AIA's bound a shift would drop the page's bits, folding every
     // hart onto the first.
     if guests > MAX_GUEST_INDEX_BITS {
@@ -324,7 +343,7 @@ fn runnable_hart(node: &Node<'_>) -> Option<Hart> {
         return None;
     }
     let features = isa_features(node)?;
-    let id = u32::try_from(cell_value(node.property("reg")?.value())?).ok()?;
+    let id = u32::try_from(read_int_cells(node.property("reg")?.value())?).ok()?;
     Some(Hart {
         id: HartId::new(id),
         features,
@@ -401,7 +420,9 @@ pub fn hart_compatible<'a>(fdt: &Fdt<'a>, hart: HartId) -> Option<&'a str> {
             1 => in_cpus = tairix_fdt::name_stem(node.name()) == b"cpus",
             2 if in_cpus
                 && tairix_fdt::name_stem(node.name()) == b"cpu"
-                && node.property("reg").and_then(|reg| cell_value(reg.value()))
+                && node
+                    .property("reg")
+                    .and_then(|reg| read_int_cells(reg.value()))
                     == Some(u64::from(hart.get())) =>
             {
                 let first = node.property("compatible")?.iter_strings().next()?;
@@ -424,7 +445,10 @@ fn hart_intc(fdt: &Fdt<'_>, hart: u64) -> Option<u32> {
         match node.depth() {
             2 => {
                 in_hart = tairix_fdt::name_stem(node.name()) == b"cpu"
-                    && node.property("reg").and_then(|reg| cell_value(reg.value())) == Some(hart);
+                    && node
+                        .property("reg")
+                        .and_then(|reg| read_int_cells(reg.value()))
+                        == Some(hart);
             }
             3 if in_hart && node.is_compatible("riscv,cpu-intc") => return node.phandle(),
             _ => {}
@@ -466,15 +490,6 @@ pub fn kernel_register_windows(fdt: &Fdt<'_>, visit: &mut dyn FnMut(u64, u64)) {
 fn be_cell(cells: [u8; 8], index: usize) -> u32 {
     let at = index * 4;
     u32::from_be_bytes([cells[at], cells[at + 1], cells[at + 2], cells[at + 3]])
-}
-
-/// A one- or two-cell value.
-fn cell_value(value: &[u8]) -> Option<u64> {
-    match value.len() {
-        4 => Some(u64::from(u32::from_be_bytes(value.try_into().ok()?))),
-        8 => Some(u64::from_be_bytes(value.try_into().ok()?)),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -901,6 +916,62 @@ pub(crate) mod tests {
         let blob = tree_with(53, &[(0x1000_1000, 1)]);
         let fdt = Fdt::new(&blob).expect("valid fdt");
         assert_eq!(plic_window(&fdt), Some((0x0c00_0000, 0x60_0000)));
+    }
+
+    /// The interrupt controllers' registers are where the CPU reaches them
+    /// through the bus above them, decoded with that bus's own cell counts:
+    /// a one-cell `soc` mapping its address 0 to the CPU's 4 GiB.
+    #[test]
+    fn interrupt_controllers_are_where_the_cpu_reaches_them() {
+        const INTC: u32 = 1;
+        const IMSIC: u32 = 2;
+        const APLIC: u32 = 3;
+        let mut b = tairix_fdt::write::FdtWriter::new();
+        b.begin_node("");
+        b.prop_u32("#address-cells", 2);
+        b.prop_u32("#size-cells", 2);
+        b.begin_node("cpus");
+        b.prop_u32("#address-cells", 1);
+        b.prop_u32("#size-cells", 0);
+        b.begin_node("cpu@0");
+        b.prop("device_type", b"cpu\0");
+        b.prop_u32("reg", 0);
+        b.begin_node("interrupt-controller");
+        b.prop_str("compatible", "riscv,cpu-intc");
+        b.prop_u32("phandle", INTC);
+        b.end_node();
+        b.end_node();
+        b.end_node();
+        b.begin_node("soc");
+        b.prop_u32("#address-cells", 1);
+        b.prop_u32("#size-cells", 1);
+        b.prop_cells("ranges", &[0, 1, 0, 0x4000_0000]);
+        b.begin_node("plic@c000000");
+        b.prop_str("compatible", "riscv,plic0");
+        b.prop_cells("reg", &[0x0c00_0000, 0x60_0000]);
+        b.end_node();
+        b.begin_node("imsics@8000000");
+        b.prop_str("compatible", "riscv,imsics");
+        b.prop_u32("riscv,num-ids", 255);
+        b.prop_cells("reg", &[0x0800_0000, 0x1000]);
+        b.prop_cells("interrupts-extended", &[INTC, 9]);
+        b.prop_u32("phandle", IMSIC);
+        b.end_node();
+        b.begin_node("aplic@d000000");
+        b.prop_str("compatible", "riscv,aplic");
+        b.prop_u32("riscv,num-sources", 96);
+        b.prop_cells("reg", &[0x0d00_0000, 0x8000]);
+        b.prop_u32("msi-parent", IMSIC);
+        b.prop_u32("phandle", APLIC);
+        b.end_node();
+        b.end_node();
+        b.end_node();
+        let blob = b.build();
+        let fdt = Fdt::new(&blob).expect("valid fdt");
+        assert_eq!(plic_window(&fdt), Some((0x1_0c00_0000, 0x60_0000)));
+        let aia = super::supervisor_aia(&fdt, HartId::new(0)).expect("an AIA");
+        assert_eq!((aia.aplic.base, aia.aplic.len), (0x1_0d00_0000, 0x8000));
+        assert_eq!(aia.imsic.page, 0x1_0800_0000);
     }
 
     #[test]

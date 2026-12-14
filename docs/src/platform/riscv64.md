@@ -207,7 +207,9 @@ below — publishes it beside the `IrqTable`, installs its dispatcher and sets
 
 - **PLIC.** `plic::PlicController` wraps a `Plic<M>` register driver
   over the `PlicMmio` access seam (`VolatilePlicMmio` on the
-  freestanding target). It targets the boot hart's S-mode context, the
+  freestanding target), at the window `fdt::plic_window` reads: the node's
+  first `reg`, translated through the buses above it, as every controller
+  window here is. It targets the boot hart's S-mode context, the
   entry the PLIC's `interrupts-extended` lists for the boot hart's local
   controller with the supervisor cause (`fdt::plic_supervisor_context`;
   boards number contexts their own way), `arm`s a source (enable bit +

@@ -50,6 +50,7 @@ tairix-virtio-input = { path = "../../../lib/virtio_input", version = "=0.0.0" }
 
 [target.'cfg(all(target_arch = "aarch64", target_os = "none"))'.dependencies]
 tairix-arch-aarch64 = { path = "../../../kernel/arch/aarch64", version = "=0.0.0" }
+tairix-arch-api = { path = "../../../kernel/arch/api", version = "=0.0.0" }
 tairix-drv-bus-mmio = { path = "../../../drivers/bus/mmio", version = "=0.0.0" }
 tairix-fdt = { path = "../../../lib/fdt", version = "=0.0.0" }
 

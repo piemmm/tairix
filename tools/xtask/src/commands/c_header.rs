@@ -2155,6 +2155,8 @@ fn sysinfo_emit_dma_states(out: &mut String) {
             DmaUnitState::Unconfined => "UNCONFINED",
             DmaUnitState::Unsnooped => "UNSNOOPED",
             DmaUnitState::Unheld => "UNHELD",
+            DmaUnitState::NoDmaWindow => "NO_DMA_WINDOW",
+            DmaUnitState::NoWidth => "NO_WIDTH",
         })
     });
     emit_u8_discriminants(out, "TAIRIX_DMA_FAULT_SIGNAL", |raw| {
@@ -6612,6 +6614,14 @@ mod tests {
             format!(
                 "#define TAIRIX_DMA_UNIT_STATE_UNSNOOPED ((uint8_t){}u)",
                 tairix_abi::sysinfo::DmaUnitState::Unsnooped as u8
+            ),
+            format!(
+                "#define TAIRIX_DMA_UNIT_STATE_NO_DMA_WINDOW ((uint8_t){}u)",
+                tairix_abi::sysinfo::DmaUnitState::NoDmaWindow as u8
+            ),
+            format!(
+                "#define TAIRIX_DMA_UNIT_STATE_NO_WIDTH ((uint8_t){}u)",
+                tairix_abi::sysinfo::DmaUnitState::NoWidth as u8
             ),
         ] {
             assert!(h.contains(&line), "missing `{line}` in:\n{h}");
