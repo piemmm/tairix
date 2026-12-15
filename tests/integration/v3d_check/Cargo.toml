@@ -1,0 +1,25 @@
+[package]
+name = "tairix-test-v3d-check"
+description = "plans/GPU.md GP9.6.4: gpucheck's work run on the V3D over its GPU model and held to the software device — the comparison a Pi 4's run makes, with the model in the silicon's place, so a run on the board can differ only where the silicon and the model's reading of it do. Test scaffolding: nothing in TAIRiX links it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dev-dependencies]
+# The driver and the GPU model the work runs on.
+tairix-drv-display-v3d = { path = "../../../drivers/display/v3d", version = "=0.0.0", features = ["test-support"] }
+# The work, the software device it is held to, and the comparison.
+tairix-gpucheck = { path = "../../../userland/apps/gpucheck", version = "=0.0.0", default-features = false }
+# The clock both devices read their deadlines from.
+tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
+# The recorder the engine's decisions go to.
+tairix-drvrt = { path = "../../../lib/drvrt", version = "=0.0.0" }

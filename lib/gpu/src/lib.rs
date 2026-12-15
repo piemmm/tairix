@@ -122,7 +122,7 @@ pub use device::{
 pub use error::{Error, Loss, SubmitError};
 pub use format::{Aspects, Format, FormatFeatures};
 pub use hardware::{
-    BufferRange, Commands, Counts, DrawCommand, DrawCount, Draws, Hardware, Job, JobCommand,
+    BufferRange, Commands, Counts, DrawCommand, DrawCount, Draws, Hardware, Job, JobCommand, Keep,
     PassDepthStencil, PassTarget, PipelineStage, RenderStages, SetResource, Sets, Sources, Targets,
 };
 pub use image::{

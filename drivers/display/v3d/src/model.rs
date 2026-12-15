@@ -1,6 +1,7 @@
 //! A model of the V3D 4.2's QPUs running a compute [`Program`]: the test
 //! double compiled programs are held to the software device on
-//! (`plans/GPU.md` GP9.3). Feature `test-support`.
+//! (`plans/GPU.md` GP9.3), and the QPUs the GPU model's dispatcher runs a job
+//! on from memory ([`run_job`]). Feature `test-support`.
 //!
 //! What it holds of the hardware — the payload, the flags each operation
 //! sets, the latencies, the TMU's configuration words — is Mesa's reading of
@@ -18,7 +19,11 @@ use core::fmt::Write as _;
 
 use tairix_util::mathf;
 
-use crate::program::{invocations, Axis, Program, Uniform, LANES};
+use crate::csd::{Packing, Slabs, MAX_JOB_BATCHES, MAX_WORKGROUP_COUNT, RESIDENT_SUPERGROUPS};
+use crate::program::{
+    index_bits, invocations, Program, Threads, Uniform, LANES, MAX_INSTRUCTIONS, PAYLOAD,
+    THREAD_SLOTS,
+};
 use crate::qpu::{
     AddOp, Alu, Branch, BranchCond, Cond, CondField, Dest, Input, Instruction, Magic, MsfIgnore,
     MulOp, Mux, Pack, Push, ReadB, Signals, Target, UniformTarget, Unpack, Update,
@@ -29,6 +34,9 @@ const N: usize = LANES as usize;
 /// The most instructions one thread runs before it is held to have run
 /// away, unless a dispatch says otherwise.
 pub const MAX_STEPS: u64 = 1 << 26;
+
+/// The QPUs of the model's core: two slices of four, as a Pi 4's has.
+pub const QPUS: u32 = 8;
 
 /// Why a program stopped other than at its end.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -53,9 +61,9 @@ pub enum Fault {
     Bounds(usize),
     /// A thread ran past its step budget.
     Runaway,
-    /// Every thread of a workgroup waits and none can go.
-    Deadlock,
-    /// A workgroup of no invocations, or of more than the payload indexes.
+    /// A job the dispatcher cannot run: a workgroup of no invocations or of
+    /// more than the payload indexes, more workgroups along an axis than a
+    /// job counts, or a job too small for one workgroup.
     Workgroup,
 }
 
@@ -73,7 +81,7 @@ impl Fault {
             | Self::Memory(ip)
             | Self::Queue(ip)
             | Self::Bounds(ip) => Some(ip),
-            Self::Runaway | Self::Deadlock | Self::Workgroup => None,
+            Self::Runaway | Self::Workgroup => None,
         }
     }
 }
@@ -93,6 +101,16 @@ pub fn listing(program: &Program, at: usize, before: usize) -> String {
     out
 }
 
+/// What the QPUs reach, a word at a time: the TMU's accesses and, for a job
+/// run from memory, its instructions and uniforms.
+pub trait Reach {
+    /// The word at `address`, or `None` where nothing is reached there.
+    fn load(&mut self, address: u32) -> Option<u32>;
+
+    /// Write `word` at `address`, or `None` where nothing is reached there.
+    fn store(&mut self, address: u32, word: u32) -> Option<()>;
+}
+
 /// Memory the TMU reaches: bytes from address zero, a word at a time.
 #[derive(Clone, Debug)]
 pub struct Memory {
@@ -109,6 +127,17 @@ impl Memory {
     }
 }
 
+impl Reach for Memory {
+    fn load(&mut self, address: u32) -> Option<u32> {
+        self.word(address).copied()
+    }
+
+    fn store(&mut self, address: u32, word: u32) -> Option<()> {
+        *self.word(address)? = word;
+        Some(())
+    }
+}
+
 /// What the driver supplies a dispatch.
 #[derive(Clone, Debug, Default)]
 pub struct Supply {
@@ -120,6 +149,10 @@ pub struct Supply {
     pub descriptors: Vec<Vec<(u32, u32)>>,
     /// The workgroups along each axis.
     pub workgroups: [u32; 3],
+    /// The most batches one job runs, [`MAX_JOB_BATCHES`] where zero: a
+    /// dispatch of more runs as several, a slab of its grid each, as the
+    /// driver runs it.
+    pub job_batches: u64,
     /// Where workgroup memory starts.
     pub workgroup_memory: u32,
     /// Where scratch starts.
@@ -137,7 +170,8 @@ pub struct Supply {
 }
 
 impl Supply {
-    fn uniform(&self, uniform: Uniform, program: &Program) -> Option<u32> {
+    /// `uniform`'s value in the job whose first workgroup's ids are `bases`.
+    fn uniform(&self, uniform: Uniform, program: &Program, bases: [u32; 3]) -> Option<u32> {
         let descriptor = |binding: u32, element: u32| {
             self.descriptors
                 .get(binding as usize)
@@ -157,11 +191,8 @@ impl Supply {
             Uniform::PushRange => u32::try_from(self.push.len() * 4).ok()?,
             Uniform::Address { binding, element } => descriptor(binding, element)?.0,
             Uniform::Range { binding, element } => descriptor(binding, element)?.1,
-            Uniform::Workgroups(axis) => match axis {
-                Axis::X => self.workgroups[0],
-                Axis::Y => self.workgroups[1],
-                Axis::Z => self.workgroups[2],
-            },
+            Uniform::Workgroups(axis) => self.workgroups[axis as usize],
+            Uniform::WorkgroupBase(axis) => bases[axis as usize],
             Uniform::WorkgroupMemory => self.workgroup_memory,
             Uniform::Scratch => self.scratch,
             Uniform::ScratchStride => program.scratch_bytes,
@@ -515,27 +546,106 @@ impl Thread {
     }
 }
 
-/// One dispatch's state: the program decoded, its memory and its supply.
-struct Machine<'a> {
-    program: &'a Program,
-    code: Vec<Instruction>,
-    memory: &'a mut Memory,
-    supply: &'a Supply,
+/// Where a job's instructions and uniforms come from.
+enum Feed<'a> {
+    /// A program's instructions, decoded, and its uniform stream as a supply
+    /// resolves it for the job whose first workgroup's ids are `bases`.
+    Program {
+        program: &'a Program,
+        code: &'a [Instruction],
+        supply: &'a Supply,
+        bases: [u32; 3],
+    },
+    /// Words in memory: instructions from `code`, decoded as they are first
+    /// fetched, and uniforms from `stream`.
+    Words {
+        code: u32,
+        stream: u32,
+        decoded: Vec<Option<Instruction>>,
+    },
 }
 
-impl Machine<'_> {
-    fn next_uniform(&self, thread: &mut Thread, ip: usize) -> Result<(Uniform, u32), Fault> {
-        let uniform = *self
-            .program
-            .uniforms
-            .get(thread.uniform)
-            .ok_or(Fault::Uniforms(ip))?;
+/// One job's state: where its instructions and uniforms come from, what it
+/// reaches, and how it runs.
+struct Machine<'a, M: Reach> {
+    feed: Feed<'a>,
+    memory: &'a mut M,
+    threads: Threads,
+    single_segment: bool,
+    /// The most instructions a thread runs.
+    steps: u64,
+    sfu_skew: u32,
+}
+
+impl<M: Reach> Machine<'_, M> {
+    fn next_uniform(&mut self, thread: &mut Thread, ip: usize) -> Result<u32, Fault> {
+        let at = thread.uniform;
         thread.uniform += 1;
-        let value = self
-            .supply
-            .uniform(uniform, self.program)
-            .ok_or(Fault::Unsupplied(ip))?;
-        Ok((uniform, value))
+        match &self.feed {
+            Feed::Program {
+                program,
+                supply,
+                bases,
+                ..
+            } => {
+                let uniform = *program.uniforms.get(at).ok_or(Fault::Uniforms(ip))?;
+                supply
+                    .uniform(uniform, program, *bases)
+                    .ok_or(Fault::Unsupplied(ip))
+            }
+            Feed::Words { stream, .. } => u32::try_from(at)
+                .ok()
+                .and_then(|at| at.checked_mul(4))
+                .and_then(|offset| stream.checked_add(offset))
+                .and_then(|address| self.memory.load(address))
+                .ok_or(Fault::Uniforms(ip)),
+        }
+    }
+
+    /// A thread of the job, its lanes on as `msf` says, its thread index
+    /// `tidx` and its payload loaded.
+    fn thread(&self, msf: [bool; N], tidx: u32, payload: [Lanes; PAYLOAD.len()]) -> Thread {
+        let mut thread = Thread::new(self.threads.registers(), msf, tidx, self.single_segment);
+        for (&r, values) in PAYLOAD.iter().zip(payload) {
+            let r = usize::from(r);
+            if let (Some(slot), Some(set)) = (thread.rf.get_mut(r), thread.rf_set.get_mut(r)) {
+                *slot = values;
+                *set = true;
+            }
+        }
+        thread
+    }
+
+    /// The instruction at `ip`.
+    fn instruction(&mut self, ip: usize) -> Result<Instruction, Fault> {
+        match &mut self.feed {
+            Feed::Program { code, .. } => code.get(ip).copied().ok_or(Fault::Bounds(ip)),
+            Feed::Words { code, decoded, .. } => {
+                if ip >= MAX_INSTRUCTIONS {
+                    return Err(Fault::Bounds(ip));
+                }
+                if let Some(Some(instruction)) = decoded.get(ip) {
+                    return Ok(*instruction);
+                }
+                let address = u32::try_from(ip)
+                    .ok()
+                    .and_then(|ip| ip.checked_mul(8))
+                    .and_then(|offset| code.checked_add(offset))
+                    .ok_or(Fault::Bounds(ip))?;
+                let low = self.memory.load(address).ok_or(Fault::Bounds(ip))?;
+                let high = self
+                    .memory
+                    .load(address.wrapping_add(4))
+                    .ok_or(Fault::Bounds(ip))?;
+                let word = u64::from(high) << 32 | u64::from(low);
+                let instruction = Instruction::decode(word).map_err(|_| Fault::Decode(ip))?;
+                if decoded.len() <= ip {
+                    decoded.resize(ip + 1, None);
+                }
+                decoded[ip] = Some(instruction);
+                Ok(instruction)
+            }
+        }
     }
 
     /// One TMU access of each enabled lane: a load, a store or an atomic by
@@ -573,28 +683,24 @@ impl Machine<'_> {
             let at = address[lane];
             if op == 15 && data.is_empty() {
                 for (k, result) in results.iter_mut().enumerate() {
-                    let word = self
+                    result[lane] = self
                         .memory
-                        .word(at.wrapping_add(4 * u32::try_from(k).unwrap_or(0)))
+                        .load(at.wrapping_add(4 * u32::try_from(k).unwrap_or(0)))
                         .ok_or(Fault::Memory(ip))?;
-                    result[lane] = *word;
                 }
                 continue;
             }
             if op == 15 {
                 for (k, d) in data.iter().enumerate() {
-                    let word = self
-                        .memory
-                        .word(at.wrapping_add(4 * u32::try_from(k).unwrap_or(0)))
+                    self.memory
+                        .store(at.wrapping_add(4 * u32::try_from(k).unwrap_or(0)), d[lane])
                         .ok_or(Fault::Memory(ip))?;
-                    *word = d[lane];
                 }
                 continue;
             }
-            let word = self.memory.word(at).ok_or(Fault::Memory(ip))?;
-            let old = *word;
+            let old = self.memory.load(at).ok_or(Fault::Memory(ip))?;
             let value = data.first().map_or(0, |d| d[lane]);
-            *word = match op {
+            let new = match op {
                 0 => old.wrapping_add(value),
                 1 => old.wrapping_sub(value),
                 2 => value,
@@ -615,12 +721,13 @@ impl Machine<'_> {
                 10 => old ^ value,
                 _ => return Err(Fault::Unmodelled(ip)),
             };
+            self.memory.store(at, new).ok_or(Fault::Memory(ip))?;
             if let Some(result) = results.first_mut() {
                 result[lane] = old;
             }
         }
         for result in results {
-            if thread.out.len() >= self.program.threads.queue_words() as usize {
+            if thread.out.len() >= self.threads.queue_words() as usize {
                 return Err(Fault::Queue(ip));
             }
             thread.out.push_back(result);
@@ -631,14 +738,9 @@ impl Machine<'_> {
     /// One instruction of `thread`.
     fn step(&mut self, thread: &mut Thread) -> Result<(), Fault> {
         let ip = thread.pc;
-        let instruction = *self.code.get(ip).ok_or(Fault::Bounds(ip))?;
+        let instruction = self.instruction(ip)?;
         thread.steps += 1;
-        let most = if self.supply.steps == 0 {
-            MAX_STEPS
-        } else {
-            self.supply.steps
-        };
-        if thread.steps > most {
+        if thread.steps > self.steps {
             return Err(Fault::Runaway);
         }
         // Writes the SFU makes now.
@@ -702,7 +804,7 @@ impl Machine<'_> {
         let Some(UniformTarget::Relative) = branch.uniforms else {
             return Err(Fault::Unmodelled(ip));
         };
-        let (_, skip) = self.next_uniform(thread, ip)?;
+        let skip = self.next_uniform(thread, ip)?;
         let Target::Relative(offset) = branch.target else {
             return Err(Fault::Unmodelled(ip));
         };
@@ -878,7 +980,7 @@ impl Machine<'_> {
                 if is_sfu(alu.add.op) {
                     if matches!(alu.add.op, AddOp::Recip | AddOp::Rsqrt | AddOp::Rsqrt2) {
                         for (value, &operand) in values.iter_mut().zip(&operands) {
-                            *value = skewed(*value, operand, self.supply.sfu_skew);
+                            *value = skewed(*value, operand, self.sfu_skew);
                         }
                     }
                     thread.late.push(Late {
@@ -904,7 +1006,7 @@ impl Machine<'_> {
         // Signals.
         let signals = alu.signals;
         if signals.contains(Signals::LDUNIF) || signals.contains(Signals::LDUNIFRF) {
-            let (_, value) = self.next_uniform(thread, ip)?;
+            let value = self.next_uniform(thread, ip)?;
             let dest = match alu.cond {
                 CondField::SignalDest(dest) if signals.contains(Signals::LDUNIFRF) => dest,
                 _ => Dest::Magic(Magic::R5),
@@ -952,7 +1054,7 @@ impl Machine<'_> {
             }
             Dest::Magic(Magic::Tmua) => self.tmu(thread, values, enable, 0xffff_ffff, ip),
             Dest::Magic(Magic::Tmuau) => {
-                let (_, config) = self.next_uniform(thread, ip)?;
+                let config = self.next_uniform(thread, ip)?;
                 self.tmu(thread, values, enable, config, ip)
             }
             Dest::Magic(Magic::Syncb) => {
@@ -967,152 +1069,220 @@ impl Machine<'_> {
     }
 }
 
-/// `program` run over the dispatch `supply` describes, against `memory`.
+/// `program` run over the dispatch `supply` describes, against `memory`: as
+/// one job, or as several where it holds more batches than one job runs.
 ///
 /// # Errors
 ///
 /// A [`Fault`] where the program does what the model holds undefined.
 pub fn run(program: &Program, memory: &mut Memory, supply: &Supply) -> Result<(), Fault> {
-    let mut code = Vec::new();
+    let mut code = Vec::with_capacity(program.code.len());
     for (ip, &word) in program.code.iter().enumerate() {
         code.push(Instruction::decode(word).map_err(|_| Fault::Decode(ip))?);
     }
-    let mut machine = Machine {
-        program,
-        code,
-        memory,
-        supply,
-    };
-    let size = invocations(program.workgroup_size).ok_or(Fault::Workgroup)?;
-    let index_bits = size.max(64).next_power_of_two().trailing_zeros();
-    // A batch holds one workgroup where the size fills batches, else as many
-    // small ones as fit, else part of one.
-    let per_batch = if size % LANES == 0 || size > LANES {
-        1
-    } else {
-        LANES / size
-    };
-    let [gx, gy, gz] = supply.workgroups;
-    let mut groups: Vec<[u32; 3]> = Vec::new();
-    for z in 0..gz {
-        for y in 0..gy {
-            for x in 0..gx {
-                groups.push([x, y, z]);
-            }
-        }
+    let packing = invocations(program.workgroup_size)
+        .and_then(Packing::of)
+        .ok_or(Fault::Workgroup)?;
+    if supply.workgroups.contains(&0) {
+        return Ok(());
     }
-    for chunk in groups.chunks(per_batch as usize) {
-        // The batches of this chunk of workgroups, run together.
-        let mut threads = Vec::new();
-        let batches = if per_batch == 1 {
-            size.div_ceil(LANES)
-        } else {
-            1
+    let limit = match supply.job_batches {
+        0 => MAX_JOB_BATCHES,
+        limit => limit,
+    };
+    let most = packing.most(limit, packing.slots(program.workgroup_bytes));
+    let slabs = Slabs::new(supply.workgroups, most).ok_or(Fault::Workgroup)?;
+    for slab in slabs {
+        let mut machine = Machine {
+            feed: Feed::Program {
+                program,
+                code: &code,
+                supply,
+                bases: slab.first,
+            },
+            memory: &mut *memory,
+            threads: program.threads,
+            single_segment: program.single_segment,
+            steps: match supply.steps {
+                0 => MAX_STEPS,
+                steps => steps,
+            },
+            sfu_skew: supply.sfu_skew,
         };
-        for batch in 0..batches {
-            let mut msf = [false; N];
-            let mut rf0 = [0u32; N];
-            let mut rf2 = [0u32; N];
-            for lane in 0..N {
-                let (group, index) = if per_batch == 1 {
-                    (0usize, batch * LANES + u32::try_from(lane).unwrap_or(0))
-                } else {
-                    let lane = u32::try_from(lane).unwrap_or(0);
-                    ((lane / size) as usize, lane % size)
-                };
-                let Some(&[x, y, z]) = chunk.get(group) else {
-                    continue;
-                };
-                if index >= size {
-                    continue;
-                }
-                msf[lane] = true;
-                rf0[lane] = x | (y << 16);
-                let in_batch = u32::try_from(group).unwrap_or(0);
-                rf2[lane] = z | (in_batch << 16) | (index << (32 - index_bits));
-            }
-            let mut thread = Thread::new(
-                program.threads.registers(),
-                msf,
-                batch,
-                program.single_segment,
-            );
-            for (r, values) in [(0usize, rf0), (2, rf2)] {
-                if let (Some(slot), Some(set)) = (thread.rf.get_mut(r), thread.rf_set.get_mut(r)) {
-                    *slot = values;
-                    *set = true;
-                }
-            }
-            threads.push(thread);
-        }
-        run_together(&mut machine, &mut threads)?;
+        run_batches(&mut machine, packing, slab.counts)?;
     }
     Ok(())
 }
 
-/// Threads run in turn, each until its thread switch takes effect, a barrier
-/// releasing once every live thread has reached it.
-fn run_together(machine: &mut Machine<'_>, threads: &mut [Thread]) -> Result<(), Fault> {
-    loop {
-        let mut progressed = false;
-        let mut all_done = true;
-        for t in 0..threads.len() {
-            let Some(thread) = threads.get_mut(t) else {
-                continue;
-            };
-            if thread.done || thread.waiting {
-                all_done &= thread.done;
-                continue;
+/// A job as the dispatcher is handed it, its program and uniform stream in
+/// memory.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct Job {
+    /// The address of the program's first instruction.
+    pub code: u32,
+    /// The address of its uniform stream.
+    pub uniforms: u32,
+    /// The threads it runs as.
+    pub threads: Threads,
+    /// Whether its first thread switch ends it.
+    pub single_segment: bool,
+    /// How its workgroups are packed.
+    pub packing: Packing,
+    /// Its workgroups along each axis.
+    pub counts: [u32; 3],
+}
+
+/// `job` run against `memory`, which its instructions and uniforms are read
+/// from as each thread reaches them.
+///
+/// # Errors
+///
+/// A [`Fault`] where the program does what the model holds undefined.
+pub fn run_job<M: Reach>(memory: &mut M, job: &Job) -> Result<(), Fault> {
+    let mut machine = Machine {
+        feed: Feed::Words {
+            code: job.code,
+            stream: job.uniforms,
+            decoded: Vec::new(),
+        },
+        memory,
+        threads: job.threads,
+        single_segment: job.single_segment,
+        steps: MAX_STEPS,
+        sfu_skew: 0,
+    };
+    run_batches(&mut machine, job.packing, job.counts)
+}
+
+/// One job's workgroups, `counts` along each axis, laid by `packing` over
+/// batches, a lane of each per invocation, workgroup after workgroup, and run
+/// as many supergroups at once as the core holds, each batch on a thread of
+/// its own. The payload numbers each workgroup by its place in its
+/// supergroup, as the hardware does, so supergroups held at once number
+/// theirs alike.
+fn run_batches<M: Reach>(
+    machine: &mut Machine<'_, M>,
+    packing: Packing,
+    counts: [u32; 3],
+) -> Result<(), Fault> {
+    if counts.iter().any(|&n| n > MAX_WORKGROUP_COUNT) {
+        return Err(Fault::Workgroup);
+    }
+    let (size, groups) = (packing.size(), packing.groups());
+    let shift = 32 - index_bits(size);
+    let per_qpu = machine.threads.count();
+    let threads_held = QPUS * per_qpu;
+    let supergroup_batches = (groups * size).div_ceil(LANES);
+    let resident = (threads_held / supergroup_batches).clamp(1, RESIDENT_SUPERGROUPS);
+    let mut left: u64 = counts.iter().map(|&n| u64::from(n)).product();
+    let mut id = [0u32; 3];
+    let mut first_qpu = 0u32;
+    while left > 0 {
+        let mut threads = Vec::with_capacity(threads_held as usize);
+        let mut held_batches = 0u32;
+        for _ in 0..resident {
+            if left == 0 {
+                break;
             }
-            all_done = false;
-            progressed = true;
-            loop {
-                machine.step(thread)?;
-                if let Some(left) = thread.ended {
-                    if left == 0 {
-                        thread.done = true;
+            let held = groups.min(u32::try_from(left).unwrap_or(u32::MAX));
+            let mut ids = [[0u32; 3]; N];
+            for group in ids.iter_mut().take(held as usize) {
+                *group = id;
+                for (axis, &count) in id.iter_mut().zip(&counts) {
+                    *axis += 1;
+                    if *axis < count {
                         break;
                     }
-                    thread.ended = Some(left - 1);
+                    *axis = 0;
                 }
-                if let Some(left) = thread.switch {
-                    if left == 0 {
-                        thread.switch = None;
-                        // A switch loses the accumulators, the flags and rtop.
-                        thread.acc_set = [false; 6];
-                        thread.flags_set = false;
-                        thread.rtop = [0; N];
-                        thread.rtop_set = false;
-                        if core::mem::take(&mut thread.barrier_request) {
-                            thread.waiting = true;
-                        }
+            }
+            left -= u64::from(held);
+            for batch in 0..(held * size).div_ceil(LANES) {
+                let mut msf = [false; N];
+                let mut payload = [[0u32; N]; PAYLOAD.len()];
+                for lane in 0..LANES {
+                    let at = batch * LANES + lane;
+                    let place = at / size;
+                    if place >= held {
                         break;
                     }
-                    thread.switch = Some(left - 1);
+                    let [x, y, z] = ids[place as usize];
+                    let lane = lane as usize;
+                    msf[lane] = true;
+                    payload[0][lane] = x | y << 16;
+                    payload[1][lane] = z | place << 16 | (at % size) << shift;
+                }
+                // Consecutive batches on consecutive QPUs: a workgroup's
+                // batches run apart, as they may.
+                let qpu = (first_qpu + held_batches) % QPUS;
+                let tidx = qpu * THREAD_SLOTS + held_batches / QPUS;
+                threads.push(machine.thread(msf, tidx, payload));
+                held_batches += 1;
+            }
+        }
+        threads.sort_by_key(|thread| thread.tidx);
+        run_together(machine, &mut threads)?;
+        first_qpu = (first_qpu + 1) % QPUS;
+    }
+    Ok(())
+}
+
+/// The supergroups held at once run as their QPUs run them: a QPU's threads
+/// in turn, each until its thread switch takes effect, until every one has
+/// ended or waits at a barrier, before the next QPU's begin. QPUs run
+/// independently of one another, so a batch reading what a later QPU's batch
+/// writes reads it unwritten unless a barrier holds it, and one supergroup
+/// may write what another reads across its barrier. A supergroup's barrier
+/// releases once every live thread of it waits there, which each does by the
+/// time every QPU's threads have run.
+fn run_together<M: Reach>(
+    machine: &mut Machine<'_, M>,
+    threads: &mut [Thread],
+) -> Result<(), Fault> {
+    loop {
+        for qpu in threads.chunk_by_mut(|a, b| a.tidx / THREAD_SLOTS == b.tidx / THREAD_SLOTS) {
+            while qpu.iter().any(|thread| !thread.done && !thread.waiting) {
+                for thread in qpu
+                    .iter_mut()
+                    .filter(|thread| !thread.done && !thread.waiting)
+                {
+                    run_to_switch(machine, thread)?;
                 }
             }
         }
-        if all_done {
+        if threads.iter().all(|thread| thread.done) {
             return Ok(());
         }
-        // A barrier releases once every thread not done waits at it.
-        let live: Vec<usize> = (0..threads.len())
-            .filter(|&t| threads.get(t).is_some_and(|th| !th.done))
-            .collect();
-        if !live.is_empty()
-            && live
-                .iter()
-                .all(|&t| threads.get(t).is_some_and(|th| th.waiting))
-        {
-            for &t in &live {
-                if let Some(th) = threads.get_mut(t) {
-                    th.waiting = false;
-                }
-            }
-            continue;
+        for thread in threads.iter_mut() {
+            thread.waiting = false;
         }
-        if !progressed {
-            return Err(Fault::Deadlock);
+    }
+}
+
+/// `thread` run until it ends or its thread switch takes effect, waiting at
+/// the barrier where it asked for one before the switch.
+fn run_to_switch<M: Reach>(machine: &mut Machine<'_, M>, thread: &mut Thread) -> Result<(), Fault> {
+    loop {
+        machine.step(thread)?;
+        if let Some(left) = thread.ended {
+            if left == 0 {
+                thread.done = true;
+                return Ok(());
+            }
+            thread.ended = Some(left - 1);
+        }
+        if let Some(left) = thread.switch {
+            if left == 0 {
+                thread.switch = None;
+                // A switch loses the accumulators, the flags and rtop.
+                thread.acc_set = [false; 6];
+                thread.flags_set = false;
+                thread.rtop = [0; N];
+                thread.rtop_set = false;
+                thread.waiting = core::mem::take(&mut thread.barrier_request);
+                return Ok(());
+            }
+            thread.switch = Some(left - 1);
         }
     }
 }

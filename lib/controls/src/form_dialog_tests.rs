@@ -244,20 +244,33 @@ fn the_window_is_as_tall_as_what_it_holds() {
     assert!(height > content, "{height} holds {content} and the actions");
 }
 
+/// That `form` was measured `expected` times, and once more at most for each
+/// landing of text since `since`: other tests in this process land text, which
+/// rightly measures it again.
+fn assert_measured(form: &FormDialog, since: u64, expected: u32, why: &str) {
+    let measures = form.measures.get();
+    let landings = tairix_font::text_generation() - since;
+    assert!(
+        measures >= expected && u64::from(measures - expected) <= landings,
+        "{why}: measured {measures} times for {expected}, across {landings} landings"
+    );
+}
+
 #[test]
 fn the_dialog_is_measured_once_until_what_it_holds_or_its_looks_change() {
     let light = Theme::light();
     let mut form = form();
+    let since = tairix_font::text_generation();
     let first = form.extent(Scale::ONE, &light);
     for x in 0..64 {
         let to = Point::new(x, 20);
         pointer(&mut form, InputEvent::PointerMoved { to }, &light);
     }
     assert_eq!(form.extent(Scale::ONE, &light), first);
-    assert_eq!(form.measures.get(), 1, "every event laid out alike");
+    assert_measured(&form, since, 1, "every event laid out alike");
     assert!(!form.set_reason(None), "none said, and none now");
     assert_eq!(form.extent(Scale::ONE, &light), first);
-    assert_eq!(form.measures.get(), 1, "a reason unchanged changes nothing");
+    assert_measured(&form, since, 1, "a reason unchanged changes nothing");
     form.column_mut().groups_mut().push(FieldGroup::new(
         "MORE",
         vec![FieldRow::choice("More", &["A"], 0)],
@@ -266,13 +279,13 @@ fn the_dialog_is_measured_once_until_what_it_holds_or_its_looks_change() {
         form.extent(Scale::ONE, &light).1 > first.1,
         "a group taller"
     );
-    assert_eq!(form.measures.get(), 2);
+    assert_measured(&form, since, 2, "a group more");
     let dark = Theme::dark();
     let _ = form.extent(Scale::ONE, &dark);
-    assert_eq!(form.measures.get(), 2, "the palette moves nothing");
+    assert_measured(&form, since, 2, "the palette moves nothing");
     let doubled = Scale::from_percent(200).expect("a scale");
     let unsaid = form.extent(doubled, &dark);
-    assert_eq!(form.measures.get(), 3, "a scale its own");
+    assert_measured(&form, since, 3, "a scale its own");
     let heavy = Theme::dark().with_axes(Accessibility {
         contrast: Contrast::High,
         ..Accessibility::default()
@@ -282,17 +295,17 @@ fn the_dialog_is_measured_once_until_what_it_holds_or_its_looks_change() {
         form.extent(doubled, &heavy).1 > unsaid.1,
         "a heavier rim taller"
     );
-    assert_eq!(form.measures.get(), 4, "a rim's weight its own");
+    assert_measured(&form, since, 4, "a rim's weight its own");
     let compact = Theme::dark().with_axes(Accessibility {
         density: Density::Compact,
         ..Accessibility::default()
     });
     let _ = form.extent(doubled, &compact);
-    assert_eq!(form.measures.get(), 5, "metrics their own");
+    assert_measured(&form, since, 5, "metrics their own");
     assert!(form.set_reason(Some(String::from("Not that"))));
     assert!(
         form.extent(doubled, &dark).1 > unsaid.1,
         "the reason's band"
     );
-    assert_eq!(form.measures.get(), 6);
+    assert_measured(&form, since, 6, "the reason's band");
 }

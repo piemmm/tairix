@@ -394,11 +394,13 @@ These are absolute. They override any local convenience.
     - **Carve-out — `lib/partids`, the identities a port and a driver share.**
       A part's identity that a port, or a translation unit's family crate,
       and that part's driver must agree on — its `compatible` strings, its
-      `reg-names`, a resource extent its binding fixes — is defined once in
-      `lib/partids`, since layering lets the port depend on no driver. It is
-      data only: no logic, address, register layout or quirk. Every identity
-      there has such a consumer and a driver; a value one crate alone reads
-      stays in that crate.
+      `reg-names`, a resource extent its binding fixes, the place of a status
+      register a translation unit reads of its own master — is defined once
+      in `lib/partids`, since layering lets the port depend on no driver. It
+      is data only: no logic, address or quirk, and no register layout beyond
+      such a status register's place. Every identity there has such a
+      consumer and a driver; a value one crate alone reads stays in that
+      crate.
     - This makes §17.2 / §17.4 absolute for generated code: platform
       neutrality is not "preferred", it is mandatory. If a clean generic
       solution seems impossible without naming a platform, the HAL (§17.2) is

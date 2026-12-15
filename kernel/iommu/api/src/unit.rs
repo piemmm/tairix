@@ -16,7 +16,7 @@ impl Access {
     pub const READ: Self = Self(1 << 0);
     /// The device may write.
     pub const WRITE: Self = Self(1 << 1);
-    /// The device may read and write: every DMA carve.
+    /// The device may read and write.
     pub const READ_WRITE: Self = Self(Self::READ.0 | Self::WRITE.0);
 
     /// Whether the device may read.
@@ -29,6 +29,15 @@ impl Access {
     #[must_use]
     pub const fn write(self) -> bool {
         self.0 & Self::WRITE.0 != 0
+    }
+}
+
+impl From<tairix_abi::driver::DmaAccess> for Access {
+    fn from(access: tairix_abi::driver::DmaAccess) -> Self {
+        match access {
+            tairix_abi::driver::DmaAccess::Read => Self::READ,
+            tairix_abi::driver::DmaAccess::ReadWrite => Self::READ_WRITE,
+        }
     }
 }
 
@@ -426,9 +435,9 @@ pub trait IntegratedUnit: Sync {
     /// As [`IommuUnit::attach`], the stream left where it was, but for
     /// [`IommuError::Unconfirmed`]: the master's traffic did not stop, and
     /// either domain's tables may still be walked. [`IommuError::Hardware`]
-    /// for a stream the kernel silenced, or whose traffic a failed drain or
-    /// restart left stopped, until the master is cycled — even where
-    /// `domain` is the one it was in.
+    /// for a stream the kernel silenced, or whose traffic a switch or
+    /// removal that fell short left stopped, until the master is cycled —
+    /// even where `domain` is the one it was in.
     fn switch(&self, stream: u32, domain: DomainId) -> Result<(), IommuError>;
 
     /// What a domain asked to reach `aperture`, a

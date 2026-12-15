@@ -1,16 +1,17 @@
 //! How a device the kernel drives itself — a bootstrap-floor disk — reaches
 //! the memory it masters: through the kernel's own domain where a
 //! translation unit stands in front of it, physical otherwise, and for a
-//! device the kernel lends its driver a host, inside the one window its node
-//! declares.
+//! device the kernel lends its driver a host, inside the window a driver of
+//! its own would carve under.
 
 use core::ptr::NonNull;
 
 use tairix_abi::driver::dma::{DmaHost, DmaSlab, PoolId, SlabCoherencyFn};
+use tairix_abi::hwtree::dma_carve_window;
 use tairix_abi::{DmaCoherence, DriverError, HwNode};
 use tairix_fdt::DmaReach;
 use tairix_kernel_core::iommu::{DmaPath, KERNEL_OWNER};
-use tairix_kernel_core::{translate_device_addr, DmaConstraint, InitSpawnCtx};
+use tairix_kernel_core::{dma_constraint, translate_device_addr, DmaConstraint, InitSpawnCtx};
 use tairix_kernel_mem::{DmaPool, DmaTranslator, PageTable};
 use tairix_kernel_sec::captable::TaskCapabilities;
 use tairix_kernel_sec::dma::{alloc_dma, DmaGateError};
@@ -79,6 +80,14 @@ pub fn virtio_host_serves(slot: &Slot<'_>) -> Result<(), &'static str> {
         return Err("floor: the virtio device does not snoop the caches");
     }
     Ok(())
+}
+
+/// The window a host-opened floor driver carves inside: the one a driver of
+/// its own would ([`dma_carve_window`]); [`None`], so no DMA, where its node
+/// declares none.
+#[must_use]
+pub fn carve_window(node: &HwNode) -> Option<DmaConstraint> {
+    dma_constraint(dma_carve_window(node.resources())?).ok()
 }
 
 /// The DMA host a host-opened floor driver carves through: frames of its own
@@ -176,7 +185,6 @@ mod tests {
     use tairix_abi::driver::dma::{DmaHost, PoolId};
     use tairix_abi::{CapabilityId, DmaCoherence, DriverError, HwDeviceClass, HwNode, HwResource};
     use tairix_caps::CapabilitySet;
-    use tairix_kernel_core::node_window;
     use tairix_kernel_mem::bootinfo::{BootMemoryMap, MemoryRegion, RegionKind};
     use tairix_kernel_mem::{
         AddressSpace, DmaPool, FrameAllocator, HostPageTable, PhysAddr, SimPhysMap, VirtAddr,
@@ -188,7 +196,7 @@ mod tests {
     use tairix_fdt::write::FdtWriter;
     use tairix_fdt::Fdt;
 
-    use super::{virtio_host_serves, WindowDmaHost};
+    use super::{carve_window, virtio_host_serves, WindowDmaHost};
     use crate::iommu_fdt::slot;
     use crate::test_support::NullSink;
 
@@ -259,7 +267,7 @@ mod tests {
         let caller = caller(&sink);
         let host = WindowDmaHost::new(
             pool(&frames, &ram),
-            node_window(&windowed(DmaCoherence::Snooped)),
+            carve_window(&windowed(DmaCoherence::Snooped)),
             &caller,
             &sink,
             PoolId::fresh(),
@@ -290,7 +298,7 @@ mod tests {
         let caller = caller(&sink);
         let host = WindowDmaHost::new(
             pool(&frames, &ram),
-            node_window(&windowed(DmaCoherence::Unsnooped)),
+            carve_window(&windowed(DmaCoherence::Unsnooped)),
             &caller,
             &sink,
             PoolId::fresh(),
@@ -299,6 +307,41 @@ mod tests {
         let slab = host.alloc_dma_zeroed(PAGE_SIZE).expect("a carve");
         slab.sync_range(0, 512);
         assert_eq!(SYNCED.with(Cell::get), 512);
+    }
+
+    /// A node whose buses map a peripheral aperture beside the memory they
+    /// pass through is carved under the memory, as its own driver would be,
+    /// whichever its node names first.
+    #[test]
+    fn a_node_with_several_windows_is_carved_where_its_own_driver_would_be() {
+        let (frames, ram, sink) = (frames(), ram(), NullSink);
+        let caller = caller(&sink);
+        let mut node = HwNode::new(3, 0, HwDeviceClass::Storage);
+        node.push_resource(HwResource::dma_translated(
+            0xFF80_0000,
+            0x0380_0000,
+            0x7C00_0000,
+            DmaCoherence::Snooped,
+        ))
+        .expect("room");
+        node.push_resource(HwResource::dma(0, 0, DmaCoherence::Snooped))
+            .expect("room");
+        let host = WindowDmaHost::new(
+            pool(&frames, &ram),
+            carve_window(&node),
+            &caller,
+            &sink,
+            PoolId::fresh(),
+            record_sync,
+        );
+        let device = host
+            .alloc_dma_zeroed(PAGE_SIZE)
+            .expect("a carve")
+            .device_addr();
+        assert!(
+            (RAM..RAM + (PAGE_SIZE * RAM_PAGES) as u64).contains(&device),
+            "{device:#x} is the memory's own address"
+        );
     }
 
     #[test]

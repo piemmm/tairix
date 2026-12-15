@@ -387,8 +387,9 @@ Stability tier: **experimental**.
   thumbnail (`WorkerMemory::document_bytes`, `rt::document_room`, and the
   launcher's `document_room`): a document grows with the machine, and none is
   refused for a figure fixed below what the worker could hold. An
-  `RtLauncher` reads the machine's RAM once, so the ceiling its workers run
-  under and the document they are handed are always one share. A
+  `RtLauncher` reads the machine's installed RAM once, from the kernel's boot
+  facts rather than a service, so no launch waits on one and the ceiling its
+  workers run under and the document they are handed are always one share. A
   program pooling artwork decoders runs as many as fit in one document
   decoder's share and never fewer than one (`WorkerMemory::pooled`), so a pool
   of more than one leaves the machine what one decoder would; below 512 MiB of

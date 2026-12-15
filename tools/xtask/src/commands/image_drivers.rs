@@ -819,8 +819,9 @@ pub fn build_bcm2711_hdmi_bundle(
 /// DMA context, carves its memories into it and resets the GPU off a hang
 /// (`CAP_MEM_DMA`, `CAP_SHM`), waits on its interrupt (`CAP_IRQ_BIND`), calls
 /// its clock (`CAP_IPC_ENDPOINT`), binds the GPU channel
-/// (`CAP_IPC_BIND_PRIVILEGED`), publishes the GPU it serves (`CAP_HW_EMIT`)
-/// and logs its decisions (`CAP_LOG_EMIT`). Carries
+/// (`CAP_IPC_BIND_PRIVILEGED`), publishes the GPU it serves (`CAP_HW_EMIT`),
+/// compiles shaders in sandboxes of its own binary (`CAP_SANDBOX_SPAWN`) and
+/// logs its decisions (`CAP_LOG_EMIT`). Carries
 /// `tairix_drv_display_v3d::BIND_KEYS`.
 ///
 /// # Errors

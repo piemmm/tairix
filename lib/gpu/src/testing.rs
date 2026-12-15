@@ -20,7 +20,7 @@ use crate::remote::{Link, Remote};
 use crate::serve::{Channel, Region, Server};
 use crate::software::{info, software_shared, Software};
 use crate::wire::ops::ExportToken;
-use crate::{DeviceInfo, Error, NoThreads, QueueFamily};
+use crate::{DeviceInfo, Error, Limits, NoThreads, QueueFamily};
 
 pub mod compute;
 
@@ -76,7 +76,25 @@ pub fn software(
     second: Option<QueueFamily>,
 ) -> Result<Device, Error> {
     let clock = Arc::new(Manual::default());
-    software_shared(stating(memory, second)?, clock, runner, &NoThreads).map(Device::local)
+    Device::software_stating(stating(memory, second)?, clock, runner, &NoThreads)
+}
+
+/// The software device of a machine of `memory` bytes stating `limits` in
+/// place of its own, its work shared across `runner` and run on the thread
+/// that readies it: a device whose bounds a harness holds a client to.
+///
+/// # Errors
+///
+/// The software device's refusal.
+pub fn software_limited(
+    memory: u64,
+    runner: Arc<dyn JobRunner + Send>,
+    limits: Limits,
+) -> Result<Device, Error> {
+    let mut stated = info(memory)?;
+    stated.limits = limits;
+    let clock = Arc::new(Manual::default());
+    Device::software_stating(stated, clock, runner, &NoThreads)
 }
 
 impl Device {

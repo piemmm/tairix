@@ -229,8 +229,9 @@ impl Iterator for DmaRanges<'_> {
 /// Returns `None` — so every entry yielded is whole, and no two disagree —
 /// when a cell count is outside `1..=2` (`1..=3` for the child address, the
 /// PCI triple), the value is not a whole, non-empty number of at most
-/// [`MAX_DMA_WINDOWS`] entries, or two entries send one bus address to
-/// different places, which no grant could honour.
+/// [`MAX_DMA_WINDOWS`] entries, an entry ends past the 64-bit address space
+/// on either bus, or two entries send one bus address to different places,
+/// which no grant could honour.
 #[must_use]
 pub fn dma_ranges(
     value: &[u8],
@@ -265,11 +266,31 @@ pub fn dma_ranges(
     }
     let mut rest = ranges.clone();
     while let Some(entry) = rest.next() {
-        if rest.clone().any(|other| contradicts(entry, other)) {
+        if entry.child.checked_add(entry.size).is_none()
+            || entry.parent.checked_add(entry.size).is_none()
+            || rest.clone().any(|other| contradicts(entry, other))
+        {
             return None;
         }
     }
     Some(ranges)
+}
+
+/// The `dma-ranges` of the bus at `bus`, sending its children's addresses
+/// into its parent's (the root's into the CPU's): `Some(None)` where the
+/// property is absent or empty, the identity, and `None` where it is
+/// malformed ([`dma_ranges`]) or `bus` lies past `levels`.
+#[must_use]
+pub fn bus_dma_ranges<'a>(levels: &[BusLevel<'a>], bus: usize) -> Option<Option<DmaRanges<'a>>> {
+    let level = levels.get(bus)?;
+    let Some(value) = level.dma_ranges.filter(|value| !value.is_empty()) else {
+        return Some(None);
+    };
+    let parent = match bus.checked_sub(1) {
+        Some(above) => levels.get(above)?,
+        None => level,
+    };
+    dma_ranges(value, level.addr_cells, parent.addr_cells, level.size_cells).map(Some)
 }
 
 /// Whether two `dma-ranges` entries overlap on the child bus at different
@@ -282,7 +303,8 @@ fn contradicts(a: DmaRange, b: DmaRange) -> bool {
 
 /// The most windows [`dma_reach`] composes, and the most entries one
 /// `dma-ranges` may list. A bound on untrusted input: each bus's entries
-/// multiply the windows of the buses below it, and are checked pairwise.
+/// multiply the windows of the buses below it, and are checked pairwise. A
+/// composition past it maps nothing.
 pub const MAX_DMA_WINDOWS: usize = 16;
 
 /// One window a device reaches memory through: `size` bytes from bus address
@@ -318,36 +340,31 @@ impl DmaWindows {
         &self.windows[..self.len]
     }
 
-    /// Keep `window`, reporting whether there was room for it.
-    fn push(&mut self, window: DmaWindow) -> bool {
-        let Some(slot) = self.windows.get_mut(self.len) else {
-            return false;
-        };
-        *slot = window;
+    /// Keep `window`, or `None` where there is no room for it.
+    fn push(&mut self, window: DmaWindow) -> Option<()> {
+        *self.windows.get_mut(self.len)? = window;
         self.len += 1;
-        true
+        Some(())
     }
 
     /// The first bus's entries, each a window of its own.
-    fn of(entries: DmaRanges<'_>) -> Self {
+    fn of(entries: DmaRanges<'_>) -> Option<Self> {
         let mut out = Self::EMPTY;
         for entry in entries.filter(|entry| entry.size != 0) {
-            let window = DmaWindow {
+            out.push(DmaWindow {
                 bus: entry.child,
                 cpu: entry.parent,
                 size: entry.size,
-            };
-            if !out.push(window) {
-                break;
-            }
+            })?;
         }
-        out
+        Some(out)
     }
 
     /// These windows carried through one more bus: each clipped to that bus's
     /// entries, split where an entry boundary changes the offset, and rebased
-    /// into its parent's space. A part no entry covers is dropped.
-    fn through(&self, entries: &DmaRanges<'_>) -> Self {
+    /// into its parent's space. A part no entry covers is dropped; `None`
+    /// where the windows outnumber [`MAX_DMA_WINDOWS`].
+    fn through(&self, entries: &DmaRanges<'_>) -> Option<Self> {
         let mut out = Self::EMPTY;
         for window in self.as_slice() {
             let (start, end) = span(window.cpu, window.size);
@@ -357,27 +374,16 @@ impl DmaWindows {
                 if lo >= hi {
                     continue;
                 }
-                let into_window = lo - start;
-                let into_entry = lo - entry_start;
-                let (Ok(into_window), Ok(into_entry), Ok(size)) = (
-                    u64::try_from(into_window),
-                    u64::try_from(into_entry),
-                    u64::try_from(hi - lo),
-                ) else {
-                    continue;
-                };
-                let (Some(bus), Some(cpu)) = (
-                    window.bus.checked_add(into_window),
-                    entry.parent.checked_add(into_entry),
-                ) else {
-                    continue;
-                };
-                if !out.push(DmaWindow { bus, cpu, size }) {
-                    return out;
-                }
+                out.push(DmaWindow {
+                    bus: window.bus.checked_add(u64::try_from(lo - start).ok()?)?,
+                    cpu: entry
+                        .parent
+                        .checked_add(u64::try_from(lo - entry_start).ok()?)?,
+                    size: u64::try_from(hi - lo).ok()?,
+                })?;
             }
         }
-        out
+        Some(out)
     }
 }
 
@@ -415,24 +421,19 @@ impl DmaReach {
 /// the CPU's. An empty or absent property is the identity at its bus and the
 /// buses above it still apply: trees leave it out on a bus that passes
 /// addresses through, though the spec reads that as mapping nothing. A
-/// malformed one anywhere on the way maps nothing, so `None`.
+/// malformed one anywhere on the way, or a composition past
+/// [`MAX_DMA_WINDOWS`] windows, maps nothing, so `None`.
 #[must_use]
 pub fn dma_reach(levels: &[BusLevel<'_>], depth: usize) -> Option<DmaReach> {
     let mut reach = DmaReach::IDENTITY;
     for bus in (0..depth).rev() {
-        let level = levels.get(bus)?;
-        let Some(value) = level.dma_ranges.filter(|value| !value.is_empty()) else {
+        let Some(entries) = bus_dma_ranges(levels, bus)? else {
             continue;
         };
-        let parent = match bus.checked_sub(1) {
-            Some(above) => levels.get(above)?,
-            None => level,
-        };
-        let entries = dma_ranges(value, level.addr_cells, parent.addr_cells, level.size_cells)?;
         let windows = if reach.translated {
-            reach.windows.through(&entries)
+            reach.windows.through(&entries)?
         } else {
-            DmaWindows::of(entries)
+            DmaWindows::of(entries)?
         };
         reach = DmaReach {
             windows,
@@ -846,7 +847,7 @@ mod tests {
     }
 
     #[test]
-    fn composed_windows_are_bounded() {
+    fn a_composition_past_the_window_bound_maps_nothing() {
         let soc_entries: Vec<(u32, u64, u32)> = (0..8u32)
             .map(|i| {
                 (
@@ -857,12 +858,37 @@ mod tests {
             })
             .collect();
         let soc = soc_dma_ranges(&soc_entries);
-        let sub_entries: Vec<(u32, u32, u32)> = (0..8u32)
-            .map(|i| (i * 0x1000_0000, 0xc000_0000, 0x0800_0000))
-            .collect();
-        let sub = sub_dma_ranges(&sub_entries);
+        // Each sub-bus entry lands on all eight of the soc's.
+        let sub_entries = |count: u32| -> Vec<(u32, u32, u32)> {
+            (0..count)
+                .map(|i| (i * 0x1000_0000, 0xc000_0000, 0x0800_0000))
+                .collect()
+        };
+        let sub = sub_dma_ranges(&sub_entries(2));
         let composed = windows(&soc_levels(Some(&soc), Some(&sub)), 3);
         assert_eq!(composed.len(), MAX_DMA_WINDOWS);
+        let sub = sub_dma_ranges(&sub_entries(3));
+        assert_eq!(dma_reach(&soc_levels(Some(&soc), Some(&sub)), 3), None);
+    }
+
+    #[test]
+    fn a_dma_ranges_entry_ending_past_64_bits_decodes_to_nothing() {
+        let entry = |child: u64, parent: u64, size: u64| -> Vec<u8> {
+            [child, parent, size]
+                .into_iter()
+                .flat_map(u64::to_be_bytes)
+                .collect()
+        };
+        let top = 0xffff_ffff_ffff_e000;
+        assert!(
+            dma_ranges(&entry(top, 0, 0x2000), 2, 2, 2).is_none(),
+            "child"
+        );
+        assert!(
+            dma_ranges(&entry(0, top, 0x2000), 2, 2, 2).is_none(),
+            "parent"
+        );
+        assert!(dma_ranges(&entry(top, top - 0x1000, 0x1000), 2, 2, 2).is_some());
     }
 
     #[test]
@@ -1234,6 +1260,19 @@ mod tests {
             };
             assert_eq!(at_host(&pci_host_tree(bus, host), forwarded), None);
         }
+        let wide = Bus {
+            address_cells: 0x3FFF_FFFB,
+            ..SCB
+        };
+        let empty = Bus {
+            ranges: Some(&[][..]),
+            ..HOST
+        };
+        assert_eq!(
+            at_host(&pci_host_tree(wide, empty), forwarded),
+            None,
+            "an entry size past 32 bits frames nothing, even an empty ranges"
+        );
     }
 
     /// A window crosses a bus only whole: one running past the range entry

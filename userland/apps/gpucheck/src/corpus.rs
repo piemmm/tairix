@@ -11,8 +11,9 @@
 //! Every value is one whose result every conforming device defines alike:
 //! no NaN, infinity or subnormal, no integer past what its instruction
 //! defines, every index in range, one invocation where order would show. A
-//! device that does not state what a kernel needs — its capabilities, or the
-//! formats and features it uses — is not held to it.
+//! device that does not state what a kernel needs — its capabilities, the
+//! formats and features it uses, or limits holding its workgroups — is not
+//! held to it.
 
 mod fragment;
 mod images;
@@ -21,7 +22,9 @@ mod structure;
 
 use alloc::vec::Vec;
 
-use tairix_gpu::{Buffer, BufferUsage, Context, DescriptorType, Device, Error, LayoutBinding};
+use tairix_gpu::{
+    Buffer, BufferUsage, Context, DescriptorType, Device, Error, LayoutBinding, Limits,
+};
 use tairix_spirv::enumerant::{
     BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel, StorageClass,
 };
@@ -101,7 +104,8 @@ pub struct Ran {
     /// The words it writes, by place, and how each is held.
     pub outputs: Vec<(u32, Output)>,
     /// The words it left; `None` where the device does not state what it
-    /// needs: its capabilities, or the formats and features it uses.
+    /// needs: its capabilities, the formats and features it uses, or limits
+    /// holding its workgroups.
     pub left: Option<Vec<u32>>,
 }
 
@@ -114,19 +118,21 @@ fn families() -> impl Iterator<Item = &'static Family> {
 }
 
 /// One kernel of the corpus: how it runs, the bytes its buffer starts as,
-/// and the words it writes.
+/// the words it writes, and the bytes of workgroup memory it declares.
 #[derive(Debug)]
 struct Entry {
     run: Run,
     start: Vec<u8>,
     outputs: Vec<(At, Output)>,
+    workgroup_bytes: u32,
 }
 
 /// How a kernel of the corpus runs.
 #[derive(Debug)]
 enum Run {
-    /// Over its buffer alone, as `gpucheck --shader` runs a kernel.
-    Kernel(Kernel),
+    /// Over its buffer alone, as `gpucheck --shader` runs a kernel, as this
+    /// many workgroups.
+    Kernel(Kernel, u32),
     /// Binding the image work's images beside its buffer.
     Images(Admitted),
     /// As a draw's fragment stage.
@@ -136,7 +142,7 @@ enum Run {
 impl Run {
     fn module(&self) -> &Admitted {
         match self {
-            Self::Kernel(kernel) => kernel.module(),
+            Self::Kernel(kernel, _) => kernel.module(),
             Self::Images(module) | Self::Fragment(module) => module,
         }
     }
@@ -159,12 +165,17 @@ pub(crate) fn run(device: &Device) -> Result<Vec<Ran>, Refusal> {
             run,
             start,
             outputs,
+            workgroup_bytes,
         } = family.build().map_err(refusal)?;
-        let left = left_by(device, run, &start).map_err(|why| Refusal {
-            step: family.name,
-            family: None,
-            why,
-        })?;
+        let left = if family.fits(&device.info().limits, workgroup_bytes) {
+            left_by(device, run, &start).map_err(|why| Refusal {
+                step: family.name,
+                family: None,
+                why,
+            })?
+        } else {
+            None
+        };
         answers.push(Ran {
             family: family.name,
             capabilities: family.capabilities,
@@ -184,15 +195,16 @@ const fn refusal(why: Error) -> Refusal {
 }
 
 /// The words a kernel run as `run` left on `device`, its buffer starting as
-/// `start`, run as one workgroup or one draw; `None` where the device does
+/// `start`, run as its workgroups or one draw; `None` where the device does
 /// not state what it needs.
 fn left_by(device: &Device, run: Run, start: &[u8]) -> Result<Option<Vec<u32>>, Error> {
     if !device.info().runs_module(run.module()) {
         return Ok(None);
     }
     match run {
-        Run::Kernel(kernel) => {
-            let outcome = run_over(device, &kernel, (start, 1)).map_err(|refusal| refusal.why)?;
+        Run::Kernel(kernel, groups) => {
+            let outcome =
+                run_over(device, &kernel, (start, groups)).map_err(|refusal| refusal.why)?;
             match outcome {
                 Outcome::Ran(left) => Ok(Some(left)),
                 Outcome::Lost { loss, .. } => Err(Error::Lost(loss)),
@@ -313,13 +325,15 @@ pub(crate) fn compare(answered: &[Ran], expected: &[Ran]) -> Result<(), Differen
 
 /// A family of the corpus: its name as a step of the work, the capabilities
 /// and extensions its kernel declares past `Shader`, the version it is
-/// written in, its invocations, how it runs, and what writes its body.
+/// written in, its workgroup's invocations and the workgroups it runs as,
+/// how it runs, and what writes its body.
 pub(crate) struct Family {
     name: &'static str,
     capabilities: &'static [Capability],
     extensions: &'static [&'static str],
     version: Version,
     invocations: u32,
+    groups: u32,
     kind: Kind,
     body: fn(&mut Function<'_>, &mut Io) -> Result<(), BuildError>,
 }
@@ -336,8 +350,8 @@ enum Kind {
 }
 
 impl Family {
-    /// A family of one invocation over its buffer alone, written in
-    /// [`VERSION`].
+    /// A family of one workgroup of one invocation over its buffer alone,
+    /// written in [`VERSION`].
     pub(crate) const fn compute(
         name: &'static str,
         capabilities: &'static [Capability],
@@ -349,6 +363,7 @@ impl Family {
             extensions: &[],
             version: VERSION,
             invocations: 1,
+            groups: 1,
             kind: Kind::Kernel,
             body,
         }
@@ -386,19 +401,42 @@ impl Family {
         }
     }
 
+    /// The family run as `groups` workgroups.
+    pub(crate) const fn over(self, groups: u32) -> Self {
+        Self { groups, ..self }
+    }
+
+    /// Whether `limits` hold the family's workgroup, the `workgroup_bytes`
+    /// of workgroup memory it declares and the workgroups it runs as; a
+    /// draw's pixels are no workgroup.
+    const fn fits(&self, limits: &Limits, workgroup_bytes: u32) -> bool {
+        matches!(self.kind, Kind::Fragment)
+            || (self.invocations <= limits.max_workgroup_invocations
+                && self.invocations <= limits.max_workgroup_size[0]
+                && workgroup_bytes <= limits.max_workgroup_memory
+                && self.groups <= limits.max_workgroup_count[0])
+    }
+
     /// The family's kernel, built: a module the builder, the validator or
-    /// the kernel's interface refuses is the corpus's own defect,
-    /// [`Error::Malformed`].
+    /// the kernel's interface refuses, or image work or a draw asked to run
+    /// as many workgroups, is the corpus's own defect, [`Error::Malformed`].
     fn build(&self) -> Result<Entry, Error> {
+        // The image work and a draw each run as one.
+        if self.groups != 1 && self.kind != Kind::Kernel {
+            return Err(Error::Malformed);
+        }
         let (module, io) = self.write().map_err(|refused| match refused {
             BuildError::OutOfMemory => Error::OutOfMemory,
             _ => Error::Malformed,
         })?;
         let run = match self.kind {
-            Kind::Kernel => Run::Kernel(Kernel::new(module).map_err(|refused| match refused {
-                crate::KernelError::OutOfMemory => Error::OutOfMemory,
-                _ => Error::Malformed,
-            })?),
+            Kind::Kernel => Run::Kernel(
+                Kernel::new(module).map_err(|refused| match refused {
+                    crate::KernelError::OutOfMemory => Error::OutOfMemory,
+                    _ => Error::Malformed,
+                })?,
+                self.groups,
+            ),
             Kind::Images => Run::Images(module),
             Kind::Fragment => Run::Fragment(module),
         };
@@ -413,6 +451,7 @@ impl Family {
             run,
             start,
             outputs: io.outputs,
+            workgroup_bytes: io.workgroup_bytes,
         })
     }
 
@@ -428,7 +467,7 @@ impl Family {
             builder.extension(extension)?;
         }
         let kit = Kit::declare(&mut builder)?;
-        let mut io = Io::new(kit, self.invocations);
+        let mut io = Io::new(kit, (self.invocations, self.groups));
         let (void, main) = (builder.void()?, builder.id()?);
         builder.define(main, void, &[], |f, _| {
             (self.body)(f, &mut io)?;
@@ -545,24 +584,28 @@ impl Kit {
 
 /// A kernel's inputs and outputs as its body is written: each input a word
 /// its buffer starts as, read where it is asked for, and each output a word
-/// it writes after them, with how it is held; and the globals its entry
-/// point lists.
+/// it writes after them, with how it is held; the globals its entry point
+/// lists; and the bytes of workgroup memory it declares.
 pub(crate) struct Io {
     pub(crate) kit: Kit,
     lanes: u32,
+    groups: u32,
     start: Vec<u32>,
     outputs: Vec<(At, Output)>,
     globals: Vec<(Id, StorageClass)>,
+    workgroup_bytes: u32,
 }
 
 impl Io {
-    const fn new(kit: Kit, lanes: u32) -> Self {
+    const fn new(kit: Kit, (lanes, groups): (u32, u32)) -> Self {
         Self {
             kit,
             lanes,
+            groups,
             start: Vec::new(),
             outputs: Vec::new(),
             globals: Vec::new(),
+            workgroup_bytes: 0,
         }
     }
 
@@ -735,30 +778,35 @@ impl Io {
     }
 
     /// Write `value`, a scalar of the kit's type `ty`, as each invocation's
-    /// own word of `case`'s answer, the invocation `lane` among the
-    /// workgroup's.
+    /// own word of `case`'s answer, `invocation` its place among every
+    /// workgroup's invocations.
     pub(crate) fn out_lanes(
         &mut self,
         f: &mut Function<'_>,
         (case, held): (&'static str, Held),
         (value, ty): (Id, Id),
-        lane: Id,
+        invocation: Id,
     ) -> Result<(), BuildError> {
+        let invocations = self
+            .lanes
+            .checked_mul(self.groups)
+            .ok_or(BuildError::OutOfMemory)?;
         let first = self.next(0)?;
         self.record(first, Output { case, held })?;
-        for _ in 1..self.lanes {
+        for _ in 1..invocations {
             let at = self.next(0)?;
             self.record(at, Output { case, held })?;
         }
         let word = self.as_word(f, (value, ty))?;
         let base = f.module().uint(first)?;
-        let index = f.op(Op::I_ADD, self.kit.uint, &[base, lane])?;
+        let index = f.op(Op::I_ADD, self.kit.uint, &[base, invocation])?;
         let pointer = self.pointer_at(f, index)?;
         f.emit(Op::STORE, &[pointer, word])
     }
 
     /// A global variable of `ty` in `class`, listed by the entry point where
-    /// the kernel's version asks it be.
+    /// the kernel's version asks it be; workgroup memory is declared through
+    /// [`Self::shared`], which counts it.
     pub(crate) fn global(
         &mut self,
         f: &mut Function<'_>,
@@ -770,6 +818,20 @@ impl Io {
             .try_reserve(1)
             .map_err(|_| BuildError::OutOfMemory)?;
         self.globals.push((variable, class));
+        Ok(variable)
+    }
+
+    /// An array of `words` words of workgroup memory, counted against what a
+    /// device's workgroup holds.
+    pub(crate) fn shared(&mut self, f: &mut Function<'_>, words: u32) -> Result<Id, BuildError> {
+        let bytes = words
+            .checked_mul(4)
+            .and_then(|bytes| self.workgroup_bytes.checked_add(bytes))
+            .ok_or(BuildError::OutOfMemory)?;
+        let length = f.module().uint(words)?;
+        let ty = f.module().array(self.kit.uint, length)?;
+        let variable = self.global(f, (ty, StorageClass::WORKGROUP))?;
+        self.workgroup_bytes = bytes;
         Ok(variable)
     }
 

@@ -60,7 +60,7 @@ extern crate alloc;
 
 use core::sync::atomic::AtomicU32;
 use tairix_abi::cpufreq::{CpuFreqLimits, CpuFreqTarget};
-use tairix_abi::driver::{DmaReach, RegionCaching};
+use tairix_abi::driver::{DmaAccess, DmaReach, RegionCaching};
 use tairix_abi::elevate::{elevate_endpoint, ElevateReply, ElevateRequest, ELEVATE_MAX_REQUEST};
 use tairix_abi::fs::{
     Access, AtFlags, LinkFlags, NodeExpect, PathAt, RenameFlags, UnlinkFlags, FD_CWD,
@@ -5857,20 +5857,22 @@ pub fn call_peer_port(endpoint: u64, ticket: u64, port: u64) -> Result<(), Errno
 }
 
 /// Carve a shared region a DMA master driving `reach` address bits may reach
-/// under the caller's `Dma` grant `handle` (`SyscallNumber::SHM_CREATE_DMA`).
+/// with `access` under the caller's `Dma` grant `handle`
+/// (`SyscallNumber::SHM_CREATE_DMA`).
 ///
 /// Returns the base virtual address of the caller's coherent mapping, or
 /// `-errno`. On success the region id and the region's device address —
 /// translated through the grant's bus window — are written to `id_out` and
 /// `device_out`. The kernel demands `CAP_MEM_DMA`,
 /// `CAP_SHM`, and a caller loaded for a node, whose quarantine the region
-/// binds.
+/// binds, and refuses a read-only region to a device no unit translates.
 #[must_use]
 #[allow(clippy::cast_possible_wrap)] // The kernel guarantees the i64 base-or-errno encoding (base ≥ 0, else -errno).
 pub fn shm_create_dma(
     handle: u64,
     len: usize,
     reach: DmaReach,
+    access: DmaAccess,
     id_out: &mut u64,
     device_out: &mut u64,
 ) -> i64 {
@@ -5887,9 +5889,9 @@ pub fn shm_create_dma(
                 handle,
                 len as u64,
                 u64::from(reach.bits()),
+                u64::from(access.as_u32()),
                 id_ptr,
                 device_ptr,
-                0,
             ],
         )
     };
@@ -10453,20 +10455,26 @@ mod tests {
     }
 
     #[test]
-    fn shm_create_dma_marshals_the_grant_length_reach_and_both_out_pointers() {
+    fn shm_create_dma_marshals_the_grant_length_reach_access_and_both_out_pointers() {
         let mut id = 0u64;
         let mut device = 0u64;
         let (number, args) = capture(0x7000, || {
             assert_eq!(
-                shm_create_dma(3, 0x2000, DmaReach::of::<32>(), &mut id, &mut device),
+                shm_create_dma(
+                    3,
+                    0x2000,
+                    DmaReach::of::<32>(),
+                    DmaAccess::Read,
+                    &mut id,
+                    &mut device
+                ),
                 0x7000
             );
         });
         assert_eq!(number, NUM_SHM_CREATE_DMA);
-        assert_eq!(&args[..3], &[3, 0x2000, 32]);
-        assert_eq!(args[3], core::ptr::addr_of_mut!(id) as usize as u64);
-        assert_eq!(args[4], core::ptr::addr_of_mut!(device) as usize as u64);
-        assert_eq!(args[5], 0);
+        assert_eq!(&args[..4], &[3, 0x2000, 32, 1]);
+        assert_eq!(args[4], core::ptr::addr_of_mut!(id) as usize as u64);
+        assert_eq!(args[5], core::ptr::addr_of_mut!(device) as usize as u64);
     }
 
     #[test]

@@ -596,20 +596,32 @@ impl<B: Backend> Shared<B> {
             ),
             request.layout,
         )?;
-        let plan_of = |module, stage: Stage, request: &StageRequest<'_>| {
+        let plan_of = |module, stage, entry_point, specialization| {
             plan_stage(
                 &info.limits,
                 module,
-                (stage, request.entry_point, request.specialization),
+                (stage, entry_point, specialization),
                 &layout,
             )
         };
-        let vertex = plan_of(&vertex_module.admitted, Stage::Vertex, &request.vertex)?;
+        let vertex = plan_of(
+            &vertex_module.admitted,
+            Stage::Vertex,
+            request.vertex.entry_point,
+            request.vertex.specialization,
+        )?;
         let fragment = request
             .fragment
             .as_ref()
             .zip(fragment_module.as_ref())
-            .map(|(wanted, module)| plan_of(&module.admitted, Stage::Fragment, wanted))
+            .map(|(wanted, module)| {
+                plan_of(
+                    &module.admitted,
+                    Stage::Fragment,
+                    wanted.entry_point,
+                    wanted.specialization,
+                )
+            })
             .transpose()?;
         let (channels, second_channels) = check_interface(
             info,

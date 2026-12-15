@@ -56,7 +56,7 @@ tairix-audio = { path = "../../../lib/audio", version = "=0.0.0", features = ["r
 # The wait-set membership of the session's two pipes.
 tairix-sandbox = { path = "../../../lib/sandbox", version = "=0.0.0", features = ["program"] }
 # The online CPUs, which the encoding pool is sized to.
-tairix-procinfo = { path = "../../../lib/procinfo", version = "=0.0.0" }
+tairix-procinfo = { path = "../../../lib/procinfo", version = "=0.0.0", features = ["program"] }
 
 [build-dependencies]
 tairix-buildcfg = { path = "../../../lib/buildcfg", version = "=0.0.0", features = ["std"] }

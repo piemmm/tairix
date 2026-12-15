@@ -575,18 +575,20 @@ its samples hold. Venus states it where the host offers the feature.
   corpus is written with the builder and run by `gpucheck`; a host test holds
   its coverage to `admitted_body_ops` and `admitted_glsl`, so a newly admitted
   instruction the corpus does not run fails the build. It is families of
-  kernels — numbers, structure, atomics, barriers, subgroups, images, and a
-  draw's fragment stage — whose inputs are words of their buffer, never
-  constants, so a device computes each instruction rather than folding it.
+  kernels — numbers, structure, atomics, barriers across many workgroups at
+  once, subgroups, images, and a draw's fragment stage — whose inputs are
+  words of their buffer, never constants, so a device computes each
+  instruction rather than folding it.
   Each word a kernel leaves is held to the software device's bit for bit,
   within its units in the last place, or within an absolute error, as Vulkan
   states the instruction that computed it; every input is one every
   conforming device answers alike — no tie a rounding direction decides, no
   NaN or subnormal, no integer past its definition, every index in range — and
   a host test holds the chosen inputs to that. A device that does not state a
-  kernel's capabilities, formats or features is not held to it; the Venus
-  verticals require every family to run but those needing a subgroup
-  capability, which no Vulkan host offers the seam.
+  kernel's capabilities, formats or features, or whose limits cannot hold its
+  workgroups, is not held to it; the Venus verticals require every family to
+  run but those needing a subgroup capability, which no Vulkan host offers
+  the seam.
 - **The front end is tested by what it compiles and what it refuses**: each
   construct compiled and admitted, run on the software device against the value
   the specification gives; each shader-creation error the specification names

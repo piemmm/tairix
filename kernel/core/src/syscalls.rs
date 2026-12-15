@@ -174,7 +174,7 @@ use crate::fs::{
 };
 use crate::hwtree::{HwTreeSource, NULL_HW_TREE};
 use crate::introspect::{IntrospectSource, NULL_INTROSPECT};
-use crate::kthread::{reschedule_current, spawn_kthread_with_stack_parked, Yielder};
+use crate::kthread::{reschedule_current, spawn_kthread_with_stack_parked, BodyEnd, Yielder};
 use crate::lease::{Access as LeaseAccess, Counted, Need, Set as LeaseSet};
 use crate::memmap::{MemMap, NULL_MEM_MAP};
 use crate::peerwatch::PeerWatch;
@@ -2926,6 +2926,7 @@ where
                         custodian.context,
                         &blocks,
                         terms.limit,
+                        tairix_abi::driver::DmaAccess::Read,
                     )
                 }) {
                     Ok(iova) => iova,
@@ -7769,6 +7770,48 @@ where
         }
     }
 
+    /// What a spawn of `path` runs. `@self` (`own`) runs the caller's own
+    /// attested program, never a spelling it supplies: the verified image it
+    /// keeps, else the path it was admitted from, written into `path` to meet
+    /// the ordinary resolution and load gate. Any other path names a
+    /// compiled-in boot-floor program, else a store bundle's entry point,
+    /// read and verified on the child's own first slice so the spawner never
+    /// waits on the disk or the signature (`plans/FIX-DESKTOP.md` §2.6.5).
+    /// There is no prefix or alias resolution.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::NotFound`] for `@self` from a caller admitted from no path (a
+    /// kernel thread) or a path naming neither kind of program, and
+    /// [`Errno::OutOfMemory`] when the caller's path cannot be copied.
+    fn spawn_source<'p>(
+        &self,
+        caller: &CallerContext<'_>,
+        own: bool,
+        path: &'p mut Vec<u8>,
+    ) -> Result<SpawnSource<'p>, Errno> {
+        if own {
+            let own_path = caller.caps.spawn_path();
+            if own_path.is_empty() {
+                return Err(Errno::NotFound);
+            }
+            *path = copied(own_path).ok_or(Errno::OutOfMemory)?;
+            if let Some(image) = caller.caps.own_image() {
+                return Ok(SpawnSource::OwnImage {
+                    image: alloc::sync::Arc::clone(image),
+                    requested: *caller.caps.manifest_request(),
+                });
+            }
+        }
+        let path: &'p [u8] = path;
+        Ok(match self.programs.lookup(path) {
+            Some(program) => SpawnSource::Embedded(program),
+            None => {
+                SpawnSource::Bundle(crate::appspawn::bundle_run_path(path).ok_or(Errno::NotFound)?)
+            }
+        })
+    }
+
     /// The directory a spawn names for its child: `at`'s path, starting where
     /// it starts for `caller`, resolved and checked searchable as
     /// `credential`'s account with only the capabilities `caller` holds too,
@@ -8275,6 +8318,7 @@ fn rehost(block: SharedChunk, custodian: &DmaCustodian, limit: u64) -> Result<u6
                     custodian.context,
                     &blocks,
                     limit,
+                    tairix_abi::driver::DmaAccess::Read,
                 )
             })
         }
@@ -9695,90 +9739,27 @@ where
         // fail-closed resolution, run *now*, before any child state exists.
         let (child_streams, wired) = self.apply_attach_wires(caller, &attach)?;
 
-        // The reserved self token (`@self`): a re-entered worker — a
-        // parser-sandbox child or a load generator's worker mode — is by
-        // definition the caller's own program, and `argv[0]` is data a
-        // spawner chose, so the kernel substitutes the path it admitted
-        // the *caller* from — its own attested record, never a
-        // caller-supplied spelling. It serves any spawn of the caller's
-        // own binary (sandboxed or plain), and only when the caller
-        // carries a spawnable path; a caller with no attested path (a
-        // kernel thread) fails closed. The substituted path then runs the
-        // ordinary resolution and load gate below — the token never
-        // bypasses a check.
-        if own {
-            let own = caller.caps.spawn_path();
-            if own.is_empty() {
-                return Err(Errno::NotFound);
-            }
-            path_buf = copied(own).ok_or(Errno::OutOfMemory)?;
-        }
-
-        // Resolve the path: first against the compiled-in boot-floor
-        // registry, otherwise as an on-disk `<Name>.app` store bundle read
-        // through the mounted VFS and judged by the shared load gate. An
-        // unknown path — or one that is not a well-formed bundle entry
-        // point — fails closed with `NotFound`; there is no prefix or alias
-        // resolution.
-        let program = self.programs.lookup(&path_buf);
-        let bundle = crate::appspawn::bundle_run_path(&path_buf);
-        if program.is_none() && bundle.is_none() {
-            return Err(Errno::NotFound);
-        }
+        let source = self.spawn_source(caller, own, &mut path_buf)?;
         // Only the load gate a store bundle meets can tell a screensaver, and
         // the drawing sandbox runs nothing else.
-        if attach.is_drawing() && program.is_some() {
+        if attach.is_drawing() && !matches!(source, SpawnSource::Bundle(_)) {
             self.audit_spawn_denied("drawing_needs_bundle");
             return Err(Errno::PermissionDenied);
         }
-        // The bundle read + signature/hash verification is **not** done here:
-        // it moves onto the child's own first slice (`plans/FIX-DESKTOP.md`
-        // §2.6.5), so the spawning caller (a desktop, a shell) is never blocked
-        // on disk I/O + cryptography. The handler only resolves the *shape*
-        // synchronously; the heavy load is the child's `LoadPlan` below. An
-        // embedded boot-floor program's bytes are already `'static` and
-        // verified at build time, so it is a prebuilt plan with no deferred
-        // read.
 
-        // The child's effective startup strings, captured as **owned** bytes
-        // because the child materialises long after this handler returns and
-        // cannot borrow the caller's staged blocks: a present block carries
-        // the caller's chosen argument vector and environment verbatim (a
-        // shell passing the typed command words and its exported variables);
-        // with no block the child receives the program's registered default
-        // arguments and an empty environment — exactly what every
-        // pre-existing caller expressed.
-        let (args, env) = resolve_spawn_args(
-            strings_buf.as_deref(),
-            program.map(|program| program.args),
-            bundle.as_ref().map(|parsed| parsed.command),
-        )?;
+        let (args, env) = source.args(strings_buf.as_deref())?;
 
         // Resolve the child's kernel-attested credential (uid + group set +
         // capability ceiling), never a caller-supplied value.
         let credential = self.resolve_spawn_credential(caller, attach.target_uid)?;
 
-        // For an on-disk store bundle, confirm the bundle *exists* before
-        // admitting a loading child. The shape parse above proves only that
-        // the path spells a `<root>/<Name>.app/Run` entry point, not that any
-        // such bundle is on the volume — so a well-formed path to a bundle
-        // that does not exist would otherwise admit a child that immediately
-        // dies with the reserved load-failure status, and the caller's `spawn`
-        // would wrongly "succeed". That breaks an ordered command search: the
-        // shell resolves a bare word against the fixed store prefix then
-        // `PATH` and advances to the next candidate only on `NotFound`
-        // (`lib/cmdres`; `plans/APPS.md` §8), so a false success on a missing
-        // first candidate strands every later one. The probe restores the
-        // handler's documented contract — `NotFound` for an unknown path —
-        // by paying exactly one cheap metadata lookup per candidate, the same
-        // cost a POSIX `PATH` search pays; the megabyte read + Ed25519 verify
-        // stays deferred onto the child (`plans/FIX-DESKTOP.md` §2.1, §2.2).
-        // A boot-floor registry program is `'static` and build-verified, so it
-        // keeps its zero-I/O path untouched.
-        if program.is_none() {
-            if let Some(parsed) = &bundle {
-                self.probe_store_bundle(&credential, parsed.bundle)?;
-            }
+        // A well-formed entry point to a bundle that is not on the volume is
+        // `NotFound` now, not a child that dies loading: an ordered command
+        // search moves to its next candidate only on `NotFound`
+        // (`plans/APPS.md` §8). One metadata lookup; the read and the
+        // signature check stay the child's.
+        if let SpawnSource::Bundle(parsed) = &source {
+            self.probe_store_bundle(&credential, parsed.bundle)?;
         }
 
         // A named working directory is resolved as the child, so a spawner
@@ -9789,10 +9770,8 @@ where
             .map(|at| self.spawn_working_directory(caller, &credential, at))
             .transpose()?;
 
-        // A syntactically valid path always matches exactly one source (the
-        // resolve step above returned on every other shape). Made before the
-        // context takes the path the bundle's names borrow.
-        let plan = load_plan(program, bundle.as_ref(), attach.is_drawing())?;
+        // Made before the context takes the path a bundle's names borrow.
+        let plan = load_plan(source, attach.is_drawing())?;
 
         // Hand the validated `rxe` to the architecture spawn producer,
         // which builds a fresh hardware-isolated address space and admits
@@ -13987,6 +13966,7 @@ where
         handle: u64,
         len: usize,
         reach: tairix_abi::driver::DmaReach,
+        access: tairix_abi::driver::DmaAccess,
         id_out: u64,
         device_out: u64,
     ) -> SyscallResult {
@@ -14003,6 +13983,7 @@ where
             terms.custodian,
             pages,
             terms.limit,
+            access,
         )?;
         // A block the grant's bus window cannot name is released before the
         // caller learns anything about it.
@@ -16497,28 +16478,57 @@ where
     }
 }
 
-/// The child's load source (`plans/FIX-DESKTOP.md` §2.6.5): a boot-floor
-/// `program` is a prebuilt plan carrying its already-verified `'static` image
-/// and manifest request, so the child only builds an address space; a store
-/// `bundle` is a plan the child reads and verifies itself, on its own task,
-/// under its own credential.
+/// What a spawn runs, resolved from its path or its caller's own program.
+enum SpawnSource<'p> {
+    /// A compiled-in boot-floor program.
+    Embedded(&'static crate::spawn::EmbeddedProgram),
+    /// A store bundle's entry point, borrowing the spawn's path.
+    Bundle(crate::appspawn::BundleRunPath<'p>),
+    /// The verified image a caller keeps for its own spawns, and the request
+    /// it was admitted under.
+    OwnImage {
+        image: tairix_kernel_sec::ProgramImage,
+        requested: CapabilitySet,
+    },
+}
+
+impl SpawnSource<'_> {
+    /// The child's own copies of its arguments and environment: the startup
+    /// strings `block` gives, else what the program names.
+    fn args(&self, block: Option<&[u8]>) -> Result<ResolvedSpawnStrings, Errno> {
+        match self {
+            Self::Embedded(program) => resolve_spawn_args(block, Some(program.args), None),
+            Self::Bundle(parsed) => resolve_spawn_args(block, None, Some(parsed.command)),
+            Self::OwnImage { .. } => resolve_spawn_args(block, None, None),
+        }
+    }
+}
+
+/// The child's load source (`plans/FIX-DESKTOP.md` §2.6.5): a prebuilt plan
+/// for an image already verified, so the child only builds an address space;
+/// a store bundle the child reads and verifies itself, on its own task, under
+/// its own credential.
 ///
 /// # Errors
 ///
-/// [`Errno::NotFound`] for a path naming neither, and [`Errno::OutOfMemory`]
-/// when the heap has no room for a bundle plan's copy of its names.
-fn load_plan(
-    program: Option<&'static crate::spawn::EmbeddedProgram>,
-    bundle: Option<&crate::appspawn::BundleRunPath<'_>>,
-    drawing: bool,
-) -> Result<LoadPlan, Errno> {
-    if let Some(program) = program {
-        return Ok(LoadPlan::Prebuilt {
-            rxe: alloc::borrow::Cow::Borrowed(program.rxe),
-            requested: program.capability_set(),
-        });
-    }
-    let parsed = bundle.ok_or(Errno::NotFound)?;
+/// [`Errno::OutOfMemory`] when the heap has no room for a bundle plan's copy
+/// of its names.
+fn load_plan(source: SpawnSource<'_>, drawing: bool) -> Result<LoadPlan, Errno> {
+    let parsed = match source {
+        SpawnSource::Embedded(program) => {
+            return Ok(LoadPlan::Prebuilt {
+                rxe: PrebuiltImage::Embedded(program.rxe),
+                requested: program.capability_set(),
+            })
+        }
+        SpawnSource::OwnImage { image, requested } => {
+            return Ok(LoadPlan::Prebuilt {
+                rxe: PrebuiltImage::Verified(image),
+                requested,
+            })
+        }
+        SpawnSource::Bundle(parsed) => parsed,
+    };
     let owned = |name: &str| concatenated(&[name]).ok_or(Errno::OutOfMemory);
     Ok(LoadPlan::Bundle {
         bundle: owned(parsed.bundle)?,
@@ -17155,6 +17165,10 @@ pub struct VerifiedProgram {
     /// The app identity the load gate attested, or [`None`] for a program the
     /// kernel did not admit from a signed bundle.
     pub app: Option<tairix_abi::AppIdentity>,
+    /// The verified image the child keeps for its own spawns when its
+    /// authority admits one; [`None`] for a program a self-spawn resolves
+    /// again by path.
+    pub image: Option<tairix_kernel_sec::ProgramImage>,
 }
 
 /// Build a freshly spawned child's kernel-attested [`TaskCapabilities`]
@@ -17167,7 +17181,8 @@ pub struct VerifiedProgram {
 /// (`manifest_request` on both sides — the one legitimate
 /// manifest-as-ceiling shape) and the record is marked so its inherit-spawns
 /// stay manifest-bounded. A sandbox child's three capability sets are
-/// stripped structurally last, after every attestation is attached.
+/// stripped structurally after every attestation is attached, and a verified
+/// image is kept last, only for a record whose authority admits a spawn.
 ///
 /// Every argument is kernel-resolved, never caller-supplied. Both the
 /// *placeholder* record (empty request, installed synchronously at admit)
@@ -17226,10 +17241,16 @@ fn derive_task_record(
         Some(app) => record.with_app_identity(app),
         None => record,
     };
-    Ok(if sandbox {
+    let record = if sandbox {
         record.as_sandboxed()
     } else {
         record
+    };
+    Ok(match &program.image {
+        Some(image) if crate::spawn::may_spawn_any_mode(&record) => {
+            record.with_own_image(alloc::sync::Arc::clone(image))
+        }
+        _ => record,
     })
 }
 
@@ -17277,7 +17298,7 @@ fn resolve_spawn_args(
 ///
 /// [`Errno::OutOfRange`] where `strings` yields no string, and
 /// [`Errno::OutOfMemory`] when the heap refuses the list or a copy.
-fn owned_strings<'s>(
+pub(crate) fn owned_strings<'s>(
     strings: impl ExactSizeIterator<Item = Option<&'s [u8]>>,
 ) -> Result<Vec<Vec<u8>>, Errno> {
     let mut owned = Vec::new();
@@ -17297,14 +17318,12 @@ fn owned_strings<'s>(
 /// carried across the arbitrary delay before the child is dispatched.
 pub enum LoadPlan {
     /// A pre-verified in-memory image whose manifest capability request is
-    /// already known: a boot-floor embedded program (`'static` bytes) or a
-    /// driver image the signed `drvhost` load gate already verified (owned
-    /// bytes). The child only builds an isolated address space from it — no
-    /// disk read, no re-verification.
+    /// already known: a boot-floor embedded program or a driver image the
+    /// signed `drvhost` load gate already verified. The child only builds an
+    /// isolated address space from it — no disk read, no re-verification.
     Prebuilt {
-        /// The `rxe` image bytes (borrowed `'static` for an embedded program,
-        /// owned for a verified driver image the loader read from disk).
-        rxe: alloc::borrow::Cow<'static, [u8]>,
+        /// The `rxe` image bytes.
+        rxe: PrebuiltImage,
         /// The manifest capability request the child's effective set is
         /// derived from (`ceiling ∩ request`).
         requested: CapabilitySet,
@@ -17321,6 +17340,33 @@ pub enum LoadPlan {
         /// How the child is spawned, which a screensaver's admission turns on.
         mode: tairix_appload::LoadMode,
     },
+}
+
+/// The bytes a [`LoadPlan::Prebuilt`] builds from.
+pub enum PrebuiltImage {
+    /// A boot-floor program's build-verified image; a self-spawn finds it
+    /// again by its registry path.
+    Embedded(&'static [u8]),
+    /// An image a load gate verified, which the child keeps as its own when
+    /// its authority admits spawning itself.
+    Verified(tairix_kernel_sec::ProgramImage),
+}
+
+impl PrebuiltImage {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Embedded(bytes) => bytes,
+            Self::Verified(image) => image,
+        }
+    }
+
+    /// The image a child built from this keeps, if it may.
+    fn keepable(&self) -> Option<tairix_kernel_sec::ProgramImage> {
+        match self {
+            Self::Embedded(_) => None,
+            Self::Verified(image) => Some(alloc::sync::Arc::clone(image)),
+        }
+    }
 }
 
 impl LoadPlan {
@@ -17666,12 +17712,14 @@ fn build_child_image(
             services,
             sec_id,
             seed,
-            rxe.as_ref(),
-            // A boot-floor program carries no signed manifest, so there is no
-            // app identity to attest and it gets no per-app store.
+            rxe.bytes(),
+            // Neither a boot-floor program nor a driver carries an app's
+            // signed manifest, so there is no app identity to attest and no
+            // per-app store.
             &VerifiedProgram {
                 requested: *requested,
                 app: None,
+                image: rxe.keepable(),
             },
             &arg_views,
             &env_views,
@@ -17694,6 +17742,7 @@ fn build_child_image(
                 // yields no identity — so no per-app store — rather than a
                 // store named by something that could traverse out of one.
                 app: tairix_abi::AppIdentity::new(app.id(), app.publisher()).ok(),
+                image: None,
             };
             build_from_bytes(
                 services,
@@ -18276,13 +18325,8 @@ where
             let pending_kill = gate
                 .as_ref()
                 .and_then(|gate| crate::procsignal::leave_body(gate, built.is_ok()));
-            if let Some(entry) = dispose_finished_load(services, sec_id, pending_kill, built) {
-                // SAFETY: the upgrade installed this thread's switch-in hook
-                // and process address space, and the dispatch step that
-                // resumed us ran the hook, so the child's own root is active
-                // and the trap path installed.
-                unsafe { entry.enter(yielder) }
-            }
+            dispose_finished_load(services, sec_id, pending_kill, built)
+                .map_or(BodyEnd::Exit, BodyEnd::EnterUser)
         };
 
         let task_id =
@@ -24070,7 +24114,7 @@ mod tests {
         ensure_global_spawn_services();
         ctx.admit_loading(
             LoadPlan::Prebuilt {
-                rxe: alloc::borrow::Cow::Borrowed(program.rxe),
+                rxe: PrebuiltImage::Embedded(program.rxe),
                 requested: program.capability_set(),
             },
             program.args.iter().map(|arg| arg.to_vec()).collect(),
@@ -24887,7 +24931,7 @@ mod tests {
             builder,
         );
         let plan = LoadPlan::Prebuilt {
-            rxe: alloc::borrow::Cow::Borrowed(b"image".as_slice()),
+            rxe: PrebuiltImage::Embedded(b"image".as_slice()),
             requested: CapabilitySet::EMPTY,
         };
         build_admitted(services, ProcessId(11), 11, &plan, &body_seed(), &[], &[])
@@ -24934,7 +24978,7 @@ mod tests {
             );
             let seed = body_seed();
             let plan = LoadPlan::Prebuilt {
-                rxe: alloc::borrow::Cow::Borrowed(SPAWN_RXE),
+                rxe: PrebuiltImage::Embedded(SPAWN_RXE),
                 requested: CapabilitySet::empty(),
             };
             let err = expect_load_err(build_admitted(
@@ -25847,19 +25891,44 @@ mod tests {
     }
 
     /// A bundle plan whose names the heap has no room to copy is refused for
-    /// memory, and a path naming no source is `NotFound`. Regression: the
-    /// names were copied with an infallible `String::from`, so an exhausted
-    /// heap aborted the kernel resolving a store-bundle spawn.
+    /// memory. Regression: the names were copied with an infallible
+    /// `String::from`, so an exhausted heap aborted the kernel resolving a
+    /// store-bundle spawn.
     #[test]
     fn a_bundle_plan_the_heap_cannot_copy_is_refused() {
         let parsed = crate::appspawn::bundle_run_path(b"/System/Commands/ps.app/Run")
             .expect("a bundle entry point");
         crate::test_alloc::refuse_allocations_on_current_thread(true);
-        let plan = load_plan(None, Some(&parsed), false).map(drop);
+        let plan = load_plan(SpawnSource::Bundle(parsed), false).map(drop);
         crate::test_alloc::refuse_allocations_on_current_thread(false);
         assert_eq!(plan, Err(Errno::OutOfMemory));
-        let unnamed = load_plan(None, None, false).map(drop);
-        assert_eq!(unnamed, Err(Errno::NotFound));
+    }
+
+    /// A kept image is planned as itself, under the request it was admitted
+    /// with, and allocates nothing: the self-spawn of a driver runs the bytes
+    /// it was verified from.
+    #[test]
+    fn an_own_image_plans_its_own_bytes() {
+        let image = alloc::sync::Arc::new(SPAWN_RXE.to_vec());
+        let requested: CapabilitySet = [CapabilityId::SANDBOX_SPAWN].into_iter().collect();
+        crate::test_alloc::refuse_allocations_on_current_thread(true);
+        let plan = load_plan(
+            SpawnSource::OwnImage {
+                image: alloc::sync::Arc::clone(&image),
+                requested,
+            },
+            false,
+        );
+        crate::test_alloc::refuse_allocations_on_current_thread(false);
+        let Ok(LoadPlan::Prebuilt {
+            rxe: PrebuiltImage::Verified(planned),
+            requested: planned_request,
+        }) = plan
+        else {
+            panic!("an own image plans a prebuilt verified image");
+        };
+        assert!(alloc::sync::Arc::ptr_eq(&planned, &image));
+        assert_eq!(planned_request, requested);
     }
 
     /// A present block that does not parse as a `PSV1` startup vector is
@@ -27660,7 +27729,7 @@ mod tests {
             ..body_seed()
         };
         let plan = LoadPlan::Prebuilt {
-            rxe: alloc::borrow::Cow::Borrowed(SPAWN_RXE),
+            rxe: PrebuiltImage::Embedded(SPAWN_RXE),
             requested,
         };
         let frames: &'static FrameAllocator = crate::forever(Box::new(spawn_test_frames()));
@@ -27710,7 +27779,7 @@ mod tests {
             (crate::iommu::DmaPath::Untranslated, false),
         ] {
             let plan = LoadPlan::Prebuilt {
-                rxe: alloc::borrow::Cow::Borrowed(SPAWN_RXE),
+                rxe: PrebuiltImage::Embedded(SPAWN_RXE),
                 requested: CapabilitySet::empty(),
             };
             let frames: &'static FrameAllocator = crate::forever(Box::new(spawn_test_frames()));
@@ -27758,7 +27827,7 @@ mod tests {
         install_trace_filter();
         let seed = body_seed();
         let plan = LoadPlan::Prebuilt {
-            rxe: alloc::borrow::Cow::Borrowed(SPAWN_RXE),
+            rxe: PrebuiltImage::Embedded(SPAWN_RXE),
             requested: CapabilitySet::empty(),
         };
 
@@ -30854,6 +30923,112 @@ mod tests {
             ),
             Err(Errno::NotFound)
         );
+    }
+
+    /// A driver's `@self` runs the image it keeps, since no resolution can
+    /// judge a driver-store path: the sandboxed worker is named after the
+    /// driver and keeps no image itself, and the same caller without one is
+    /// `NotFound`.
+    #[test]
+    fn spawn_self_token_runs_the_image_a_driver_keeps() {
+        const DRIVER_PATH: &[u8] = b"/System/Drivers/display/v3d/Run";
+        install_trace_filter();
+        let sink = make_sink();
+        let arch = Arc::new(TestArch::with_cpus(1));
+        let sched = make_sched(arch.clone());
+        let table = RwLock::new(CapTable::new());
+        let ipc = RwLock::new(PortRegistry::new());
+        let attach = SpawnAttach::sandbox(
+            [FdWire::Closed; tairix_abi::STD_STREAM_COUNT],
+            SANDBOX_CEILING,
+        );
+        let (space, physmap) = send_aspace_with_attach(tairix_abi::SPAWN_SELF, &[attach]);
+        let aspaces = RwLock::new(AddressSpaceRegistry::new());
+        let rng = unseeded_rng();
+        aspaces
+            .write()
+            .register(ProcessId(2), space, physmap)
+            .expect("caller registration");
+        let irq = IrqTable::new(31);
+        let ctl = UnsupportedController;
+        let frames = spawn_test_frames();
+        let without_image = make_caps_record(2, &[CapabilityId::SANDBOX_SPAWN], sink)
+            .with_spawn_path(DRIVER_PATH.to_vec())
+            .with_proc_id(ProcId::from_raw([0x22; PROC_ID_LEN]));
+        let caps = without_image
+            .clone()
+            .with_own_image(Arc::new(SPAWN_RXE.to_vec()));
+        table.write().insert(caps.clone()).expect("inserted");
+        let programs: &'static ProgramRegistry =
+            crate::forever(Box::new(ProgramRegistry::new(crate::forever(Box::new([
+                EmbeddedProgram {
+                    path: SPAWN_PATH,
+                    rxe: SPAWN_RXE,
+                    caps: &[],
+                    args: &[],
+                },
+            ])))));
+        let h = spawn_handler(
+            &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng, &frames, programs,
+        );
+        let spawn_self = |caps: &TaskCapabilities| {
+            h.spawn(
+                &CallerContext {
+                    task_id: SecTaskId(2),
+                    caps,
+                },
+                0x1000,
+                tairix_abi::SPAWN_SELF.len(),
+                attach_addr(0),
+                SPAWN_ATTACH_LEN,
+                0,
+                0,
+            )
+        };
+
+        assert_eq!(spawn_self(&without_image), Err(Errno::NotFound));
+        let pid = spawn_self(&caps).expect("the kept image spawns");
+        let guard = table.read();
+        let record = guard.caps_for(SecTaskId(pid)).expect("child record");
+        assert!(record.is_sandboxed());
+        assert_eq!(record.name(), ProcName::from_path(DRIVER_PATH).as_str());
+        assert_eq!(record.spawn_path(), DRIVER_PATH);
+        assert!(record.own_image().is_none());
+    }
+
+    /// A verified image is kept by a record whose authority admits a spawn,
+    /// and by no other: not one that may spawn nothing, and not a sandbox.
+    #[test]
+    fn a_verified_image_is_kept_only_where_a_spawn_is_admitted() {
+        let sink = make_sink();
+        let image = Arc::new(SPAWN_RXE.to_vec());
+        let derived = |caps: &[CapabilityId], sandbox: bool| {
+            derive_task_record(
+                ProcessId(9),
+                &VerifiedProgram {
+                    requested: caps.iter().copied().collect(),
+                    app: None,
+                    image: Some(Arc::clone(&image)),
+                },
+                &SpawnCredential::system(),
+                ProcId::KERNEL,
+                ProcId::KERNEL,
+                &ProcName::EMPTY,
+                SPAWN_PATH,
+                0,
+                tairix_abi::ORIGIN_CONSOLE_NONE,
+                sandbox,
+                sink,
+            )
+            .expect("derived")
+        };
+        assert!(derived(&[CapabilityId::SANDBOX_SPAWN], false)
+            .own_image()
+            .is_some_and(|kept| Arc::ptr_eq(kept, &image)));
+        assert!(derived(&[CapabilityId::GPU], false).own_image().is_none());
+        assert!(derived(&[CapabilityId::SANDBOX_SPAWN], true)
+            .own_image()
+            .is_none());
     }
 
     /// Attach-block wiring is validated fail-closed before any child
@@ -41534,7 +41709,14 @@ mod tests {
             .expect("loaded")
             .generation;
         translation
-            .map(0x44, generation, 0, &[translated_block(0x8000_0000)], 0)
+            .map(
+                0x44,
+                generation,
+                0,
+                &[translated_block(0x8000_0000)],
+                0,
+                tairix_abi::driver::DmaAccess::ReadWrite,
+            )
             .expect("the first carve makes the domain");
         let _ = h.reclaim_process_resources(ProcessId(2), DriverEnding::Clean);
         let flips: Vec<bool> = port.calls().iter().map(|call| call.1).collect();
@@ -47781,6 +47963,15 @@ mod tests {
             "the device names the block by its address in the domain"
         );
         assert!(model.attached(FIRST_TRANSLATED_STREAM).is_some());
+        let scans_only = |iova: u64| {
+            use tairix_kernel_iommu_api::conformance::TranslationProbe;
+            model.access(FIRST_TRANSLATED_STREAM, iova, false) == Some(CONSOLE_BLOCK_PHYS)
+                && model.access(FIRST_TRANSLATED_STREAM, iova, true).is_none()
+        };
+        assert!(
+            scans_only(scene.hosted(&first).device_addr),
+            "a device that scans the console out never writes it"
+        );
 
         let _ = h.reclaim_process_resources(ProcessId(first.task), DriverEnding::Clean);
         assert_eq!(model.attached(FIRST_TRANSLATED_STREAM), None);
@@ -47793,6 +47984,10 @@ mod tests {
         let second = scene.driver(0x44, translated, anywhere, &[CapabilityId::MEM_DMA]);
         assert_eq!(adopt(&h, &second, 1280, 800), Ok(16));
         assert!(model.attached(FIRST_TRANSLATED_STREAM).is_some());
+        assert!(
+            scans_only(scene.hosted(&second).device_addr),
+            "rehosted alike"
+        );
         assert_eq!(blocks.requested.read().len(), 1, "the block it left");
         assert_eq!(console.adopted.read().len(), 1, "the console never moved");
         assert_eq!(adopt(&h, &second, 1024, 768), Err(Errno::Busy));
@@ -50445,7 +50640,14 @@ mod tests {
             .expect("loaded")
             .generation;
         translation
-            .map(0x51, generation, 0, &[translated_block(0x8000_0000)], 0)
+            .map(
+                0x51,
+                generation,
+                0,
+                &[translated_block(0x8000_0000)],
+                0,
+                tairix_abi::driver::DmaAccess::ReadWrite,
+            )
             .expect("the driver's first carve makes its domain");
         aspaces.write().note_dma_carved(ProcessId(6), 0x1000);
         assert!(model.attached(FIRST_TRANSLATED_STREAM).is_some());
@@ -50498,7 +50700,14 @@ mod tests {
             .expect("loaded")
             .generation;
         translation
-            .map(0x52, generation, 0, &[translated_block(0x8000_0000)], 0)
+            .map(
+                0x52,
+                generation,
+                0,
+                &[translated_block(0x8000_0000)],
+                0,
+                tairix_abi::driver::DmaAccess::ReadWrite,
+            )
             .expect("the driver's first carve makes its domain");
 
         let _ = h.reclaim_process_resources(ProcessId(7), DriverEnding::Clean);
@@ -50550,7 +50759,14 @@ mod tests {
         .with_hw_tree(tree)
         .with_dma_translation(translation);
         let iova = translation
-            .map(42, 5, 0, &[translated_block(0x8000_0000)], 0)
+            .map(
+                42,
+                5,
+                0,
+                &[translated_block(0x8000_0000)],
+                0,
+                tairix_abi::driver::DmaAccess::ReadWrite,
+            )
             .expect("the child's driver carved");
 
         assert_eq!(h.hw_remove_node(&ctx, 42, 0), Ok(0));
@@ -50562,7 +50778,14 @@ mod tests {
             "the carve is out of the device's reach"
         );
         assert_eq!(
-            translation.map(42, 5, 0, &[translated_block(0x9000_0000)], 0),
+            translation.map(
+                42,
+                5,
+                0,
+                &[translated_block(0x9000_0000)],
+                0,
+                tairix_abi::driver::DmaAccess::ReadWrite
+            ),
             Err(DmaError::DeviceGone)
         );
     }
@@ -57234,6 +57457,7 @@ mod tests {
                 handle,
                 3000,
                 tairix_abi::driver::DmaReach::FULL,
+                tairix_abi::driver::DmaAccess::ReadWrite,
                 0x2000,
                 0x2008,
             )
@@ -57297,6 +57521,7 @@ mod tests {
                 handle,
                 3000,
                 tairix_abi::driver::DmaReach::FULL,
+                tairix_abi::driver::DmaAccess::ReadWrite,
                 0x2000,
                 0x2008,
             )
@@ -57344,6 +57569,7 @@ mod tests {
                 grant,
                 len,
                 tairix_abi::driver::DmaReach::FULL,
+                tairix_abi::driver::DmaAccess::ReadWrite,
                 0x2000,
                 0x2008,
             )
@@ -57417,6 +57643,54 @@ mod tests {
         assert_eq!(create(&ctx, regrant, 4096), Err(Errno::PermissionDenied));
     }
 
+    /// Nothing holds a device no unit translates to reading, so its driver
+    /// is refused a region the device may only read.
+    #[test]
+    fn shm_create_dma_refuses_a_read_only_region_of_an_untranslated_device() {
+        static QUARANTINE: RecordingQuarantine = RecordingQuarantine::new();
+        let sink = make_sink();
+        let (scene, handle) = DmaRegionScene::new(legacy_dma_window());
+        let sched = make_sched(scene.arch.clone());
+        let ctl = UnsupportedController;
+        let facility: &'static RecordingSharedFacility =
+            crate::forever(Box::new(RecordingSharedFacility { va: 0x2_0000_4000 }));
+        let h = KernelSyscallHandlers::new(
+            &sched,
+            &scene.table,
+            &scene.arch,
+            sink,
+            &scene.irq,
+            &ctl,
+            &scene.ipc,
+            &scene.aspaces,
+            &scene.rng,
+        )
+        .with_shared_mem_facility(facility)
+        .with_dma_quarantine(&QUARANTINE);
+        let caps = make_caps_record(scene.task, &[CapabilityId::SHM], sink);
+        let ctx = CallerContext {
+            task_id: SecTaskId(scene.task),
+            caps: &caps,
+        };
+        let create = |access| {
+            h.shm_create_dma(
+                &ctx,
+                handle,
+                4096,
+                tairix_abi::driver::DmaReach::FULL,
+                access,
+                0x2000,
+                0x2008,
+            )
+        };
+        assert_eq!(
+            create(tairix_abi::driver::DmaAccess::Read),
+            Err(Errno::NotSupported)
+        );
+        let va = create(tairix_abi::driver::DmaAccess::ReadWrite).expect("a region it writes");
+        let _ = crate::sharedreg::unmap(facility, ProcessId(scene.task), va);
+    }
+
     #[test]
     fn shm_create_dma_without_a_quarantine_is_not_implemented() {
         let sink = make_sink();
@@ -57448,6 +57722,7 @@ mod tests {
                 handle,
                 4096,
                 tairix_abi::driver::DmaReach::FULL,
+                tairix_abi::driver::DmaAccess::ReadWrite,
                 0x2000,
                 0x2008
             ),
@@ -57489,6 +57764,7 @@ mod tests {
             handle,
             3 * 4096,
             tairix_abi::driver::DmaReach::FULL,
+            tairix_abi::driver::DmaAccess::ReadWrite,
             0x2000,
             0x2008,
         )

@@ -56,8 +56,9 @@ pub trait VirtioMmioBus: Bus {
     ///
     /// # Errors
     ///
-    /// * [`DriverError::NotFound`] — no virtio-MMIO slot whose
-    ///   register block begins at `base` exists on the bus.
+    /// * [`DriverError::NotFound`] — no one virtio-MMIO slot's register
+    ///   block begins at `base`: none does, or another slot names or
+    ///   overlaps it.
     /// * [`DriverError::DeviceFault`] — the slot descriptor is
     ///   malformed (fails closed, never under-maps).
     /// * [`DriverError::LengthOutOfRange`] — the slot length does not
@@ -88,8 +89,8 @@ pub trait VirtioMmioBus: Bus {
     ///
     /// # Errors
     ///
-    /// * [`DriverError::NotFound`] — no virtio-MMIO slot whose register
-    ///   block begins at `base` exists on the bus.
+    /// * [`DriverError::NotFound`] — no one virtio-MMIO slot's register
+    ///   block begins at `base`, as for [`Self::map_slot_window`].
     /// * [`DriverError::DeviceFault`] — the slot descriptor is malformed
     ///   (fails closed, never reports a guessed extent).
     fn slot_window(&self, base: u64) -> Result<u64, DriverError>;

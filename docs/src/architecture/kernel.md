@@ -875,8 +875,8 @@ slot's buses give it (`iommu_fdt::SlotDma::grants`, as
 `fdtwalk::reach_grants` composes them): one unbounded grant where nothing on
 the way translates or bounds an address, else the memory from zero its buses
 pass through unchanged as one plain bound and every other window as a
-translated grant. A slot granted none, or whose base another slot names too,
-is not emitted. The privileged driver-spawn path mints exactly one
+translated grant. A slot granted none, or whose register window another slot
+names or overlaps, is not emitted. The privileged driver-spawn path mints exactly one
 device-resource grant per resource the matched node requested, so the
 user-space driver the `devmgr` autoload binds to that node is handed a window
 grant of precisely the slot it owns and the DMA grants for its virtqueues —
@@ -995,8 +995,8 @@ translation unit stands in front of, and binds and arms its one wired line
 (`floor_host::claim_and_bind`), then lends the driver's
 `floor::open` a host (`floor_host::FloorDriverHost`) whose mapper maps only the
 node's own windows under `CAP_MMIO_MAP`, whose `CAP_MEM_DMA`-gated DMA host
-carves inside the node's DMA window and addresses it as the bus sees it
-(`floor_dma::WindowDmaHost`), and, for the bring-up alone, the port's channel
+carves inside the window a driver of its own would (`floor_dma::carve_window`)
+and addresses it as the bus sees it (`floor_dma::WindowDmaHost`), and, for the bring-up alone, the port's channel
 to its firmware (`HostFloorPort::with_firmware`), which forwards only what the
 firmware service would forward that node's driver. The driver parks on its line
 (`floor_irq::FloorCompletion`) and records its own outcome. Every floor

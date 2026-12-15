@@ -3331,19 +3331,20 @@ pub extern "C" fn sys_call_peer_port(endpoint: u64, ticket: u64, port: u64) -> i
 }
 
 /// `shm_create_dma`: carve a shared region a DMA master driving `reach`
-/// address bits may reach under the caller's `Dma` grant `handle`
-/// (`SyscallNumber::SHM_CREATE_DMA`). Returns the base **user virtual
-/// address** of the caller's coherent mapping, or a `TAIRIX_E_*` code
-/// reinterpreted into the result. The region id and the region's device
-/// address are written to `id_out` and `device_out`, both untouched on
-/// failure. Gated kernel-side on `TAIRIX_CAP_MEM_DMA` and `TAIRIX_CAP_SHM`,
-/// for a caller loaded for a node.
+/// address bits may reach with `access` (a `TAIRIX_DMA_ACCESS_*`) under the
+/// caller's `Dma` grant `handle` (`SyscallNumber::SHM_CREATE_DMA`). Returns
+/// the base **user virtual address** of the caller's coherent mapping, or a
+/// `TAIRIX_E_*` code reinterpreted into the result. The region id and the
+/// region's device address are written to `id_out` and `device_out`, both
+/// untouched on failure. Gated kernel-side on `TAIRIX_CAP_MEM_DMA` and
+/// `TAIRIX_CAP_SHM`, for a caller loaded for a node.
 #[must_use]
 #[export_name = "tairix_sys_shm_create_dma"]
 pub extern "C" fn sys_shm_create_dma(
     handle: u64,
     len: usize,
     reach: u32,
+    access: u32,
     id_out: *mut c_void,
     device_out: *mut c_void,
 ) -> u64 {
@@ -3356,9 +3357,9 @@ pub extern "C" fn sys_shm_create_dma(
                 handle,
                 len as u64,
                 u64::from(reach),
+                u64::from(access),
                 ptr_arg(id_out),
                 ptr_arg(device_out),
-                0,
             ],
         )
     }
@@ -4746,7 +4747,7 @@ mod tests {
         (NUM_DMA_ALLOC, "dma_alloc", 4),
         (NUM_DMA_FREE, "dma_free", 2),
         (NUM_DMA_QUIESCED, "dma_quiesced", 0),
-        (NUM_SHM_CREATE_DMA, "shm_create_dma", 5),
+        (NUM_SHM_CREATE_DMA, "shm_create_dma", 6),
         (NUM_SHM_GRANT_PEER, "shm_grant_peer", 3),
         (NUM_SHM_GRANT_TO, "shm_grant_to", 3),
         (NUM_CALL_PEER_HOLDS, "call_peer_holds", 3),
@@ -6036,22 +6037,21 @@ mod tests {
     }
 
     #[test]
-    fn shm_create_dma_marshals_the_grant_length_reach_and_both_out_pointers() {
+    fn shm_create_dma_marshals_the_grant_length_reach_access_and_both_out_pointers() {
         let mut id = 0u64;
         let mut device = 0u64;
         let id_ptr = core::ptr::addr_of_mut!(id).cast::<c_void>();
         let device_ptr = core::ptr::addr_of_mut!(device).cast::<c_void>();
         let (number, args) = capture(0x7000, || {
             assert_eq!(
-                sys_shm_create_dma(3, 0x2000, 32, id_ptr, device_ptr),
+                sys_shm_create_dma(3, 0x2000, 32, 1, id_ptr, device_ptr),
                 0x7000
             );
         });
         assert_eq!(number, NUM_SHM_CREATE_DMA);
-        assert_eq!(&args[..3], &[3, 0x2000, 32]);
-        assert_eq!(args[3], id_ptr as usize as u64);
-        assert_eq!(args[4], device_ptr as usize as u64);
-        assert_eq!(args[5], 0);
+        assert_eq!(&args[..4], &[3, 0x2000, 32, 1]);
+        assert_eq!(args[4], id_ptr as usize as u64);
+        assert_eq!(args[5], device_ptr as usize as u64);
     }
 
     #[test]

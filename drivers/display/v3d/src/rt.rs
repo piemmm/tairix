@@ -3,19 +3,22 @@
 //! its link, and the register windows it maps and gives back around each
 //! reset.
 
-use tairix_abi::driver::DmaReach;
+use tairix_abi::driver::{DmaAccess, DmaReach};
 use tairix_abi::waitset::WaitSourceKind;
 use tairix_abi::{DriverError, Errno, RegisterWindow};
 use tairix_drvrt::{Recorder, RtGrantSyscalls, WindowGrant};
 use tairix_linkclient::{ClockClient, RtLinkCall};
 use tairix_rt::shm::SharedRegion;
 use tairix_rt::sync::{Mutex, WorkerWake};
-use tairix_rt::WaitSet;
+use tairix_rt::{LogSink, WaitSet};
+use tairix_sandbox::rt::RtLauncher;
+use tairix_sandbox::ParserSandbox;
 
 use crate::backend::ADDRESS_BITS;
 use crate::engine::{Engine, Record};
 use crate::platform::{Carve, Platform, Refused, Windows};
 use crate::regs::{Reg, Window, WINDOW_BYTES};
+use crate::service::{SERVICE, WORKER_MEMORY};
 
 /// The engine's wait-set token for the GPU's interrupt.
 const INTERRUPT: u64 = 1;
@@ -227,6 +230,22 @@ impl Carve for RtCarve {
         Ok(())
     }
 
+    fn write_words(
+        &self,
+        words: impl IntoIterator<Item = (usize, u32)>,
+    ) -> Result<(), DriverError> {
+        let mut region = self.region.lock();
+        let bytes = region.bytes_mut();
+        for (offset, word) in words {
+            let end = offset.checked_add(4).ok_or(DriverError::OutOfRange)?;
+            bytes
+                .get_mut(offset..end)
+                .ok_or(DriverError::OutOfRange)?
+                .copy_from_slice(&word.to_le_bytes());
+        }
+        Ok(())
+    }
+
     fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), DriverError> {
         let end = offset
             .checked_add(out.len())
@@ -300,6 +319,8 @@ impl Platform for RtPlatform {
     type Domain = RtDomain;
     type Carve = RtCarve;
     type Windows = RtWindows;
+    type Launcher = RtLauncher;
+    type Sink = LogSink;
 
     fn domain(&self, reach: u64) -> Result<(RtDomain, u64), DriverError> {
         let mut charged = 0;
@@ -311,9 +332,14 @@ impl Platform for RtPlatform {
         context_done(tairix_rt::dma_context_end(domain.0))
     }
 
-    fn carve(&self, domain: &RtDomain, len: usize) -> Result<RtCarve, DriverError> {
-        let (region, device) =
-            SharedRegion::create_dma(domain.0, len, REACH).map_err(DriverError::from_errno)?;
+    fn carve(
+        &self,
+        domain: &RtDomain,
+        len: usize,
+        access: DmaAccess,
+    ) -> Result<RtCarve, DriverError> {
+        let (region, device) = SharedRegion::create_dma(domain.0, len, REACH, access)
+            .map_err(DriverError::from_errno)?;
         let address = u32::try_from(device).map_err(|_| DriverError::OutOfRange)?;
         Ok(RtCarve {
             len: region.bytes().len(),
@@ -387,5 +413,12 @@ impl Platform for RtPlatform {
 
     fn now_ns(&self) -> u64 {
         tairix_rt::clock_get()
+    }
+
+    fn compile_sandbox(&self) -> ParserSandbox<RtLauncher, LogSink> {
+        ParserSandbox::new(
+            RtLauncher::own_binary(WORKER_MEMORY).serving(SERVICE),
+            LogSink,
+        )
     }
 }

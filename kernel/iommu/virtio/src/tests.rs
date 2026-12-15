@@ -880,6 +880,7 @@ fn a_domain_over_every_address_maps_from_the_top() {
                 order: 0,
             }],
             0,
+            Access::READ_WRITE,
         )
         .unwrap();
     assert!(iova > 1 << 63, "{iova:#x}");

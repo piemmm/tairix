@@ -3156,6 +3156,11 @@ mod tests {
                 [0, 4, 4, 4, 0, 0],
                 "each mapped, offered for deferral and unmapped in its own"
             );
+            assert_eq!(
+                record.accesses,
+                [tairix_abi::driver::DmaAccess::ReadWrite; 2],
+                "a carve holds what the device writes"
+            );
         });
         assert_eq!(frames.free_frames(), before);
     }

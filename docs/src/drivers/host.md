@@ -110,7 +110,12 @@ parent/child wait link), as a loading task: the port's `ArchImageBuilder`
 builds the verified image on the driver's own first slice, so the
 autoloading service never waits on the build. The driver is given the
 closed descriptor table, the system credential, and a name attested from
-its store path rather than its arguments.
+its store path rather than its arguments. A driver that may spawn keeps the
+image the load verified on its capability record, so its `spawn` of `@self`
+runs those bytes again rather than whatever the store holds by then; the V3D
+starts its compile workers so, each a parser sandbox holding no capability
+(`docs/src/security/sandbox.md`). `CAP_SANDBOX_SPAWN` is in the autoload
+ceiling for such a driver to request.
 
 The `tests/integration/driver_stub_vertical` verticals prove the chain on
 every port. A signed stub is autoloaded for a discovered node (a virtio

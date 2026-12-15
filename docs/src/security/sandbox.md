@@ -58,12 +58,14 @@ spawn needs depends on the attach block that only the handler decodes
 (the same shape as `stream_write`'s console arm). The handler checks it in
 two steps, both before any address space exists:
 
-1. **Coarse, first statement.** A caller holding neither
-   `CAP_SANDBOX_SPAWN` nor `CAP_PROC_SPAWN` is refused before the path is
-   bounded, the attach block staged, or a descriptor resolved.
-2. **Precise, once the mode is known.** A canonical sandbox block is
-   admitted by **either** capability; every other spawn requires
-   `CAP_PROC_SPAWN`.
+1. **Coarse, first statement.** A caller holding none of
+   `CAP_PROC_SPAWN`, `CAP_SPAWN_AS_USER` and `CAP_SANDBOX_SPAWN` is refused
+   before the path is bounded, the attach block staged, or a descriptor
+   resolved.
+2. **Precise, once the mode is known.** `CAP_PROC_SPAWN` admits every
+   spawn. A canonical sandbox block is also admitted by
+   `CAP_SANDBOX_SPAWN`, and a plain spawn of the caller's own program
+   (`@self`) by `CAP_SPAWN_AS_USER`; nothing else is.
 
 `CAP_SANDBOX_SPAWN` exists so that a principal which must decode
 untrusted input away from its own address space does not also have to
@@ -267,7 +269,12 @@ sandboxes a parse imports it:
   spawner chose, not a spawnable spelling): the kernel substitutes the
   exact path it admitted the *caller* from — the `spawn_path` attested
   on its capability record — and runs the ordinary resolution and load
-  gate over it. The token serves any spawn of the caller's own binary
+  gate over it. A driver loaded from bytes the driver host verified, and
+  holding any of the three spawn capabilities, keeps them on its record
+  instead, and `@self` runs those bytes again
+  under the manifest request the load verified, so a driver's worker is
+  always the driver that was verified. The token serves any spawn of the
+  caller's own binary
   (sandboxed or plain — `plans/STRESSTEST.md`'s worker re-entry is the
   plain consumer) and only when the caller carries a spawnable path; a
   caller without one fails closed `NotFound`. `RtSessionLauncher` starts

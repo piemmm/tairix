@@ -140,7 +140,7 @@ impl SharedRegion {
     }
 
     /// Carve and map a `len`-byte region a DMA master driving `reach` address
-    /// bits may reach, under this driver's `Dma` grant `handle`
+    /// bits may reach with `access`, under this driver's `Dma` grant `handle`
     /// ([`shm_create_dma`](crate::shm_create_dma)), with the address the
     /// device reaches it at.
     ///
@@ -157,9 +157,10 @@ impl SharedRegion {
         handle: u64,
         len: usize,
         reach: tairix_abi::driver::DmaReach,
+        access: tairix_abi::driver::DmaAccess,
     ) -> Result<(Self, u64), tairix_abi::Errno> {
         let (mut id, mut device) = (0u64, 0u64);
-        let base = crate::shm_create_dma(handle, len, reach, &mut id, &mut device);
+        let base = crate::shm_create_dma(handle, len, reach, access, &mut id, &mut device);
         if base < 0 {
             return Err(tairix_abi::Errno::from_syscall(base));
         }
@@ -496,9 +497,13 @@ mod tests {
         assert!(MappedGrant::map(grantor, 1, 0, usize::MAX).is_err());
         assert!(SpawnShare::map(0).is_err());
         assert!(SharedRegion::create(4096).is_none());
-        assert!(
-            SharedRegion::create_dma(1, 4096, tairix_abi::driver::DmaReach::of::<32>()).is_err()
-        );
+        assert!(SharedRegion::create_dma(
+            1,
+            4096,
+            tairix_abi::driver::DmaReach::of::<32>(),
+            tairix_abi::driver::DmaAccess::ReadWrite
+        )
+        .is_err());
     }
 
     /// The test's own memory standing in for a kernel mapping, so the

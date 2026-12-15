@@ -871,7 +871,8 @@ right-aligned — so `CSD_STRUCTURE` is read at `RESP3[23:22]` and `C_SIZE` at
 The kernel opens the card through the driver's `floor::open`
 (`floor_mmio::bring_up_host_floor`). Having admitted the driver at the signed
 load gate, it claims the node, binds and arms the controller's one wired GIC
-line, carves the staging inside the node's DMA window from a
+line, carves the staging inside the window its own driver would carve under
+(`hwtree::dma_carve_window`) from a
 `CAP_MEM_DMA`-gated pool, and lends the driver a host that maps only the
 node's own register window under `CAP_MMIO_MAP`, with the firmware channel
 for the bring-up alone; the card then feeds the shared `finish_unlock` tail.

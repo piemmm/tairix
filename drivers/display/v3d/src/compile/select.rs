@@ -176,6 +176,9 @@ pub(super) struct Sel<'s> {
     block: u32,
     /// The payload's two registers, copied out at entry.
     pub(super) payload: [u32; 2],
+    /// Each lane's workgroup memory, found at entry where the shader takes
+    /// any.
+    pub(super) workgroup: Option<Src>,
     /// The workgroup's invocations.
     pub(super) invocations: u32,
     /// Uniforms already loaded in this machine block, each in its temporary.
@@ -219,10 +222,16 @@ impl Sel<'_> {
         Ok(first)
     }
 
-    /// `inst` appended to the block being built: two operands of different
-    /// small immediates, which one instruction cannot hold, the second moved
-    /// into a temporary first.
+    /// `inst` appended to the block being built, refused as malformed where
+    /// it reads or writes a word a queued load has yet to bring: two operands
+    /// of different small immediates, which one instruction cannot hold, the
+    /// second moved into a temporary first.
     pub(super) fn emit(&mut self, mut inst: MInst) -> Result<(), Refusal> {
+        // Refused rather than emitted: after allocation an earlier occupant's
+        // write can hide such a read from admission.
+        if self.pending.reached_by(&inst) {
+            return Err(Refusal::Malformed);
+        }
         if let (Some(Src::Imm(x)), Some(Src::Imm(y))) = (inst.a, inst.b) {
             if x != y {
                 let t = self.temp()?;
@@ -998,6 +1007,7 @@ pub(super) fn select(
         divergent: false,
         block: 0,
         payload: [0, 0],
+        workgroup: None,
         invocations,
         loaded: OrderedMap::new(),
         private,
@@ -1072,6 +1082,7 @@ impl Sel<'_> {
         }
         self.zero_scratch()?;
         self.give_builtins()?;
+        self.place_workgroup()?;
         self.zero_workgroup()?;
         // Its stores are collected before the first block, as every block's
         // accesses are before it ends.

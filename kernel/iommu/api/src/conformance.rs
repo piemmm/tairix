@@ -93,6 +93,56 @@ pub fn run_all(unit: &dyn IommuUnit, probe: &dyn TranslationProbe, fixture: &Fix
     a_translated_request_is_refused_and_reported(unit, probe, fixture);
     what_a_unit_claims_for_a_stream_is_a_range_a_domain_keeps_clear(unit, probe, fixture);
     a_write_only_mapping_is_made_exactly_where_the_unit_says_it_can_be(unit, probe, fixture);
+    a_read_only_mapping_is_read_and_never_written(unit, probe, fixture);
+    drain(unit);
+}
+
+/// Every unit maps a page a device may only read: it is read, and a write
+/// there is refused and reported, so code a device runs from cannot be
+/// rewritten by what it runs.
+fn a_read_only_mapping_is_read_and_never_written(
+    unit: &dyn IommuUnit,
+    probe: &dyn TranslationProbe,
+    fixture: &Fixture,
+) {
+    let [stream, _] = fixture.streams;
+    let mut claimed = Vec::new();
+    unit.reserved_iova(stream, &mut |range| claimed.push(range))
+        .expect("the unit names what it claims for a covered stream");
+    let mut domain =
+        Domain::new(unit, &[], &claimed, fixture.aperture).expect("a domain clear of the claims");
+    domain.attach(stream).expect("attach");
+    drain(unit);
+    let iova = domain
+        .map(
+            &[crate::FrameRun {
+                phys: fixture.pages[0],
+                order: 0,
+            }],
+            0,
+            Access::READ,
+        )
+        .expect("a read-only map");
+    assert_eq!(
+        probe.access(stream, iova, false),
+        Some(fixture.pages[0]),
+        "a read-only page refused a read"
+    );
+    assert_eq!(
+        probe.access(stream, iova, true),
+        None,
+        "a read-only page was written"
+    );
+    // A unit whose records cannot tell a missing entry from a denied one
+    // reports either reason, but every unit knows a refused write as one.
+    let faults = drain(unit);
+    assert!(
+        faults
+            .iter()
+            .any(|f| f.stream == stream && f.iova == iova && f.direction == Some(Direction::Write)),
+        "the refused write was not reported as one: {faults:?}"
+    );
+    domain.destroy().expect("destroy");
     drain(unit);
 }
 
@@ -173,6 +223,7 @@ fn what_a_unit_claims_for_a_stream_is_a_range_a_domain_keeps_clear(
                 order: 0,
             }],
             0,
+            Access::READ_WRITE,
         )
         .expect("map");
     assert!(
@@ -724,6 +775,7 @@ fn two_streams_reach_only_their_own_domains(
                 order: 0,
             }],
             0,
+            Access::READ_WRITE,
         )
         .expect("map into the first");
     let at_two = two
@@ -733,6 +785,7 @@ fn two_streams_reach_only_their_own_domains(
                 order: 0,
             }],
             0,
+            Access::READ_WRITE,
         )
         .expect("map into the second");
     assert_eq!(probe.access(first, at_one, true), Some(fixture.pages[0]));
@@ -878,6 +931,7 @@ fn a_destroyed_domain_reaches_nothing(
                 order: 0,
             }],
             0,
+            Access::READ_WRITE,
         )
         .expect("map");
     assert!(probe.access(stream, iova, false).is_some());

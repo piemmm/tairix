@@ -40,6 +40,7 @@ use tairix_abi::driver::bus::{Bus, BusDevice};
 use tairix_abi::driver::virtio_mmio::VirtioMmioBus;
 use tairix_abi::{CapabilityId, DriverError, DriverHandle, DriverHost, MmioMapper, RegisterWindow};
 use tairix_fdt::Fdt;
+use tairix_virtio::transport_mmio::SlotWindows;
 
 pub(crate) mod enumerate;
 pub(crate) mod transport;
@@ -101,57 +102,21 @@ impl<T: MmioRead> VirtioMmioBus for Mmio<'_, T> {
     }
 }
 
-// --- `virt`-board construction seam ---------------------------------------
-
-/// The smallest physical span covering every operational `virtio,mmio`
-/// slot the device tree describes: `(base, length)` from the lowest slot
-/// base to the highest slot end.
-///
-/// Returns `Ok(None)` when the tree advertises no `virtio,mmio` node.
-/// The bring-up scaffold uses the span to size one volatile reader that
-/// covers every slot's identifier window during enumeration (the
-/// per-slot driver-facing register window is mapped separately, through
-/// the capability-gated [`MmioMapper`], by [`Mmio::map_slot_window`]).
-///
-/// # Errors
-///
-/// [`DriverError::DeviceFault`] if a slot's window cannot be read — failing
-/// closed exactly as [`enumerate::Mmio::enumerate_into`] does.
-fn virtio_mmio_aperture(dtb: &Fdt<'_>) -> Result<Option<(u64, u64)>, DriverError> {
-    let mut lo: Option<u64> = None;
-    let mut hi: Option<u64> = None;
-    for window in enumerate::slot_windows(dtb) {
-        let (base, length) = window?;
-        let end = base.checked_add(length).ok_or(DriverError::DeviceFault)?;
-        lo = Some(lo.map_or(base, |l| l.min(base)));
-        hi = Some(hi.map_or(end, |h| h.max(end)));
-    }
-    match (lo, hi) {
-        (Some(base), Some(end)) => Ok(Some((base, end - base))),
-        _ => Ok(None),
-    }
-}
-
 /// Construct the `virt`-board virtio-MMIO bus over a flattened
-/// device-tree blob.
+/// device-tree blob: one that enumerates its `virtio,mmio` transport slots
+/// ([`SlotWindows::of`]) and resolves each one's register window, reached
+/// only through the [`VirtioMmioBus`] / [`Bus`] seams.
 ///
-/// Parses `dtb`, computes the aperture spanning every `virtio,mmio`
-/// transport slot, and returns a bus that
-/// enumerates those slots and resolves per-slot register windows. The
-/// returned value is reached only through the frozen `abi-v1`
-/// [`VirtioMmioBus`] / [`Bus`] seams — the concrete `Mmio` type stays
-/// crate-private — so the ring-0
-/// `provision_virtio_mmio` walk can drive it as `&dyn VirtioMmioBus`.
-///
-/// This is the MMIO analogue of `tairix_pci::mechanism_one`:
-/// it is the sanctioned way for a `virt`-board boot pipeline to obtain
-/// the bus without naming the driver's internals.
+/// The enumeration's identifier reads go through one volatile reader over
+/// the aperture spanning every slot ([`SlotWindows::span`]); each
+/// driver-facing register window is mapped separately, through the
+/// capability-gated [`MmioMapper`].
 ///
 /// # Errors
 ///
 /// * [`DriverError::DeviceFault`] — the blob is not a valid device tree
-///   or a slot's window cannot be read
-///   ([`slot_window`](tairix_virtio::transport_mmio::slot_window)).
+///   or a slot's window cannot be read ([`SlotWindows::of`]).
+/// * [`DriverError::OutOfMemory`] — the slots' windows cannot be held.
 /// * [`DriverError::NotFound`] — the tree advertises no `virtio,mmio`
 ///   transport slot.
 ///
@@ -171,12 +136,13 @@ pub unsafe fn virtio_mmio_bus_from_dtb(
     map: impl FnOnce(u64, u64) -> Option<*const u32>,
 ) -> Result<impl VirtioMmioBus + '_, DriverError> {
     let parsed = Fdt::new(dtb).map_err(|_| DriverError::DeviceFault)?;
-    let (base, len) = virtio_mmio_aperture(&parsed)?.ok_or(DriverError::NotFound)?;
+    let slots = SlotWindows::of(&parsed)?;
+    let (base, len) = slots.span().ok_or(DriverError::NotFound)?;
     let at = map(base, len).ok_or(DriverError::DeviceFault)?;
     // SAFETY: the function-level contract makes `at` the aperture the device
     // tree describes, mapped as device memory and owned by the bus, so it
     // is a valid `*const u32` for bounds-checked volatile reads for the
     // bus's lifetime.
     let reader = unsafe { VolatileMmioRead::new(at, base, len) };
-    Ok(Mmio::new(parsed, reader))
+    Ok(Mmio::new(parsed, slots, reader))
 }

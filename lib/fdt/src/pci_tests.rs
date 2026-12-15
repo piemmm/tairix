@@ -200,10 +200,9 @@ fn every_external_facing_port_a_host_marks_is_known() {
     assert!(!host.external_facing(&fdt, 10 << 11));
 }
 
-/// QEMU riscv64 `virt`'s host under `/soc`, its INTx on a PLIC taking one
-/// cell and no address.
-#[test]
-fn a_plic_parent_takes_one_cell_and_no_address() {
+/// QEMU riscv64 `virt`'s host under `/soc`, its INTx on a PLIC whose
+/// `#address-cells` and `#interrupt-cells` are those given.
+fn plic_host(address_cells: u32, interrupt_cells: u32) -> Vec<u8> {
     let mut b = FdtWriter::new();
     b.begin_node("");
     b.prop_u32("#address-cells", 2);
@@ -214,8 +213,8 @@ fn a_plic_parent_takes_one_cell_and_no_address() {
     b.prop("ranges", &[]);
     b.begin_node("plic@c000000");
     b.prop_u32("phandle", 9);
-    b.prop_u32("#address-cells", 0);
-    b.prop_u32("#interrupt-cells", 1);
+    b.prop_u32("#address-cells", address_cells);
+    b.prop_u32("#interrupt-cells", interrupt_cells);
     b.end_node();
     b.begin_node("pci@30000000");
     b.prop_str("compatible", "pci-host-ecam-generic");
@@ -238,12 +237,28 @@ fn a_plic_parent_takes_one_cell_and_no_address() {
     b.end_node();
     b.end_node();
     b.end_node();
-    let blob = b.build();
+    b.build()
+}
+
+#[test]
+fn a_plic_parent_takes_one_cell_and_no_address() {
+    let blob = plic_host(0, 1);
     let fdt = Fdt::new(&blob).unwrap();
     let host = hosts(&blob)[0];
     assert_eq!(host.segment, 0, "no domain named");
     let spec = host.intx(&fdt, 2, 3).unwrap();
     assert_eq!((spec.parent, spec.cells()), (9, &[32][..]), "(2 + 2) % 4");
+}
+
+/// Counts whose byte length wraps a 32-bit offset, back onto the entry being
+/// read or to a short step, refuse the map rather than loop or misread it.
+#[test]
+fn a_parent_address_count_past_the_map_answers_nothing() {
+    for address_cells in [0x3FFF_FFFB, 0x4000_0000, u32::MAX] {
+        let blob = plic_host(address_cells, 0);
+        let fdt = Fdt::new(&blob).unwrap();
+        assert_eq!(hosts(&blob)[0].intx(&fdt, 2, 3), None, "{address_cells:#x}");
+    }
 }
 
 #[test]

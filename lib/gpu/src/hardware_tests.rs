@@ -10,17 +10,18 @@ use tairix_abi::{DriverError, Duration64};
 use tairix_rt::sync::Mutex;
 
 use super::{
-    Commands, Counts, DrawCount, Hardware, Job, JobCommand, PipelineStage, RenderStages,
+    Commands, Counts, DrawCount, Hardware, Job, JobCommand, Keep, PipelineStage, RenderStages,
     SetResource,
 };
 use crate::device_tests::{Clock, RAM, SECOND};
 use crate::{
-    Allocation, AllocationDesc, Aspects, BindSetEntry, Buffer, BufferDesc, BufferImageCopy,
-    BufferUsage, BufferViewDesc, ClearValue, ComputePipelineDesc, Context, ContextDesc, CopyRegion,
-    Device, Direction, Error, Extent3d, Features, Format, FormatFeatures, Image, ImageCopy,
-    ImageDesc, ImageDimension, ImageRange, ImageSubresource, ImageUsage, ImageViewDesc,
-    LayoutBinding, Loss, MemoryRequirements, Origin3d, PushConstants, QueueCapabilities, Resource,
-    SamplerDesc, Submission, Upkeep, ViewDimension,
+    Allocation, AllocationDesc, Aspects, BindSetEntry, BindSetLayout, Buffer, BufferDesc,
+    BufferImageCopy, BufferUsage, BufferViewDesc, ClearValue, ComputePipelineDesc, Context,
+    ContextDesc, CopyRegion, Device, Direction, Error, Extent3d, Features, Format, FormatFeatures,
+    Image, ImageCopy, ImageDesc, ImageDimension, ImageRange, ImageSubresource, ImageUsage,
+    ImageViewDesc, LayoutBinding, Loss, MemoryRequirements, Origin3d, PipelineLayout,
+    PushConstants, QueueCapabilities, Resource, SamplerDesc, ShaderModule, Submission, Upkeep,
+    ViewDimension,
 };
 
 /// A context as the probe holds it: its number, the count of the probe's
@@ -96,13 +97,15 @@ struct ProbeSet {
 }
 
 /// A compute pipeline as the probe holds it: its context, its entry point,
-/// and its layout's sets and push constant bytes.
+/// its layout's sets and push constant bytes, and what pays for what it
+/// keeps.
 #[derive(Debug)]
 struct ProbePipeline {
     context: u32,
     entry: alloc::string::String,
     sets: usize,
     push_bytes: u32,
+    _upkeep: Upkeep,
 }
 
 /// A render pipeline as the probe holds it: its context, its stages' entry
@@ -145,11 +148,14 @@ struct Drew {
 
 /// A dispatch as it reached the probe: its pipeline's context, entry point,
 /// layout sets and push constant bytes; each set's context, binding numbers
-/// and spans; its push constants; and its counts or where they lie.
+/// and spans; the span of buffer the first set's first two descriptors and
+/// the second set's first are found to bind; its push constants; and its
+/// counts or where they lie.
 #[derive(Debug, PartialEq, Eq)]
 struct Dispatched {
     pipeline: PipelineSeen,
     sets: Vec<SetSeen>,
+    found: [Option<(u64, u64)>; 3],
     push: Vec<u32>,
     counts: Result<[u32; 3], u64>,
 }
@@ -171,6 +177,8 @@ pub(crate) struct Log {
     holds: AtomicU64,
     /// What each allocation takes whole multiples of, where not zero.
     granule: AtomicU64,
+    /// What each pipeline the device makes keeps of it.
+    kept: AtomicU64,
     /// The limit each context was made for, in turn.
     limits: Mutex<Vec<u64>>,
     started: Mutex<Vec<Job<Probe>>>,
@@ -178,6 +186,10 @@ pub(crate) struct Log {
     dispatched: Mutex<Vec<Dispatched>>,
     rendered: Mutex<Vec<ProbeRender>>,
     passed: Mutex<Vec<Passed>>,
+    /// Where each binding of the last compute pipeline made starts among its
+    /// set's descriptors, then the answers for a binding and a set its layout
+    /// lacks.
+    firsts: Mutex<Vec<Option<usize>>>,
 }
 
 /// The backend a device holds: a handle on the log the test reads.
@@ -319,12 +331,29 @@ impl Hardware for Probe {
         &self,
         context: &Arc<Tag>,
         stage: PipelineStage<'_>,
+        keep: Keep<'_>,
     ) -> Result<ProbePipeline, Error> {
+        let upkeep = keep.charge(self.0.kept.load(Ordering::SeqCst))?;
+        let mut firsts: Vec<Option<usize>> = stage
+            .sets()
+            .enumerate()
+            .flat_map(|(set, layout)| {
+                layout
+                    .iter()
+                    .map(move |held| stage.first_descriptor(set, held.binding))
+            })
+            .collect();
+        firsts.extend([
+            stage.first_descriptor(0, u32::MAX),
+            stage.first_descriptor(stage.sets().len(), 0),
+        ]);
+        *self.0.firsts.lock() = firsts;
         Ok(ProbePipeline {
             context: context.number,
             entry: stage.entry_point().into(),
             sets: stage.sets().len(),
             push_bytes: stage.push_constants().bytes,
+            _upkeep: upkeep,
         })
     }
 
@@ -426,6 +455,12 @@ fn execute(job: &Job<Probe>, log: &Log) {
                     .iter()
                     .map(|set| (set.context, set.bindings.clone(), set.spans.clone()))
                     .collect(),
+                found: [(0, 0), (0, 1), (1, 0)].map(|(set, descriptor)| {
+                    match sets.resource(set, descriptor) {
+                        Some(SetResource::Buffer { offset, size, .. }) => Some((offset, size)),
+                        _ => None,
+                    }
+                }),
                 push: push.to_vec(),
                 counts: match counts {
                     Counts::Direct(groups) => Ok(groups),
@@ -1316,10 +1351,6 @@ fn drain(log: &Log) {
 /// constants and its counts — given, or where they lie in their memory.
 #[test]
 fn a_set_a_pipeline_and_their_dispatches_reach_the_backend_as_checked() {
-    use crate::pipeline::tests::{doubles, storage};
-    use tairix_spirv::assemble::admit;
-    use tairix_spirv::Stages;
-
     let clock = Arc::new(Clock::default());
     let (device, log) = device(&clock);
     let context = context(&device);
@@ -1339,30 +1370,12 @@ fn a_set_a_pipeline_and_their_dispatches_reach_the_backend_as_checked() {
             },
         )
         .expect("a buffer");
-    let module = context
-        .create_shader_module(admit(&doubles(4)).expect("admitted"))
-        .expect("a module");
-    let set_layout = context
-        .create_bind_set_layout(&[storage(0)])
-        .expect("a set layout");
-    let push = PushConstants {
-        bytes: 8,
-        stages: Stages::COMPUTE,
-    };
-    let layout = context
-        .create_pipeline_layout(&[&set_layout], push)
-        .expect("a pipeline layout");
-    let pipeline = context
-        .create_compute_pipeline(&ComputePipelineDesc {
-            module: &module,
-            entry_point: "main",
-            layout: &layout,
-            specialization: &[],
-        })
-        .expect("a pipeline");
+    let program = probe_program(&context);
+    let set_layout = &program.1;
+    let pipeline = probe_compute(&context, &program).expect("a pipeline");
     let set = context
         .create_bind_set(
-            &set_layout,
+            set_layout,
             &[BindSetEntry {
                 binding: 0,
                 resources: &[Resource::Buffer {
@@ -1388,21 +1401,143 @@ fn a_set_a_pipeline_and_their_dispatches_reach_the_backend_as_checked() {
     let made_in = log.made.load(Ordering::SeqCst) - 1;
     let pipeline_made = (made_in, alloc::string::String::from("main"), 1, 8);
     let sets = alloc::vec![(made_in, alloc::vec![0], alloc::vec![(64 + 32, 64)])];
+    let found = [Some((64 + 32, 64)), None, None];
     let expected = [
         Dispatched {
             pipeline: pipeline_made.clone(),
             sets: sets.clone(),
+            found,
             push: words.to_vec(),
             counts: Ok([2, 3, 1]),
         },
         Dispatched {
             pipeline: pipeline_made,
             sets,
+            found,
             push: words.to_vec(),
             counts: Err(64 + 4),
         },
     ];
     assert_eq!(*log.dispatched.lock(), expected);
+}
+
+/// The probe's compute program in `context` — doubling a storage buffer's
+/// words, under 8 bytes of push constants — and its set's and pipeline's
+/// layouts.
+fn probe_program(context: &Context) -> (ShaderModule, BindSetLayout, PipelineLayout) {
+    use crate::pipeline::tests::{doubles, storage};
+    use tairix_spirv::assemble::admit;
+    use tairix_spirv::Stages;
+
+    let module = context
+        .create_shader_module(admit(&doubles(4)).expect("admitted"))
+        .expect("a module");
+    let set_layout = context
+        .create_bind_set_layout(&[storage(0)])
+        .expect("a set layout");
+    let push = PushConstants {
+        bytes: 8,
+        stages: Stages::COMPUTE,
+    };
+    let layout = context
+        .create_pipeline_layout(&[&set_layout], push)
+        .expect("a pipeline layout");
+    (module, set_layout, layout)
+}
+
+/// A compute pipeline in `context` of [`probe_program`]'s.
+fn probe_compute(
+    context: &Context,
+    (module, _, layout): &(ShaderModule, BindSetLayout, PipelineLayout),
+) -> Result<crate::ComputePipeline, Error> {
+    context.create_compute_pipeline(&ComputePipelineDesc {
+        module,
+        entry_point: "main",
+        layout,
+        specialization: &[],
+    })
+}
+
+/// A stage numbers each binding's descriptors as a dispatch's sets hold
+/// them: binding by binding, after every descriptor of the bindings before.
+#[test]
+fn a_stage_places_each_binding_where_its_sets_hold_its_descriptors() {
+    use crate::pipeline::tests::storage;
+    let clock = Arc::new(Clock::default());
+    let (device, log) = device(&clock);
+    let context = context(&device);
+    let (module, _, _) = probe_program(&context);
+    let counted = |binding, count| LayoutBinding {
+        count,
+        ..storage(binding)
+    };
+    let set_layout = context
+        .create_bind_set_layout(&[counted(0, 1), counted(2, 3), counted(7, 2)])
+        .expect("a set layout");
+    let push = PushConstants {
+        bytes: 8,
+        stages: tairix_spirv::Stages::COMPUTE,
+    };
+    let layout = context
+        .create_pipeline_layout(&[&set_layout], push)
+        .expect("a pipeline layout");
+    context
+        .create_compute_pipeline(&ComputePipelineDesc {
+            module: &module,
+            entry_point: "main",
+            layout: &layout,
+            specialization: &[],
+        })
+        .expect("a pipeline");
+    assert_eq!(*log.firsts.lock(), [Some(0), Some(1), Some(4), None, None]);
+}
+
+/// What a device keeps for a pipeline is charged to the pipeline's context
+/// before the pipeline is made, given back as it goes, and refused, keeping
+/// nothing, where the context's limit cannot pay for it.
+#[test]
+fn what_a_device_keeps_for_a_pipeline_is_charged_before_it_is_made() {
+    const KEPT: u64 = 1 << 20;
+    let clock = Arc::new(Clock::default());
+    let (device, log) = device(&clock);
+    let (plain, keeping) = (context(&device), context(&device));
+    let plain_program = probe_program(&plain);
+    let keeping_program = probe_program(&keeping);
+    let before = plain.memory_used();
+    assert_eq!(keeping.memory_used(), before, "both alike so far");
+
+    let unkept = probe_compute(&plain, &plain_program).expect("a pipeline");
+    log.kept.store(KEPT, Ordering::SeqCst);
+    let kept = probe_compute(&keeping, &keeping_program).expect("a pipeline");
+    let (plain_use, keeping_use) = (plain.memory_used(), keeping.memory_used());
+    assert_eq!(keeping_use.objects, plain_use.objects + KEPT);
+    assert_eq!(keeping_use.allocations, plain_use.allocations);
+    drop((unkept, kept));
+    assert_eq!(
+        keeping.memory_used(),
+        plain.memory_used(),
+        "given back as it goes"
+    );
+
+    let needs = plain_use.total() - before.total() + KEPT;
+    let limited = |limit| {
+        let context = device
+            .create_context(&ContextDesc {
+                memory_limit: Some(limit),
+            })
+            .expect("a context");
+        let program = probe_program(&context);
+        (context, program)
+    };
+    let (short, program) = limited(before.total() + KEPT - 1);
+    let unmade = short.memory_used();
+    assert_eq!(
+        probe_compute(&short, &program).err(),
+        Some(Error::OverLimit)
+    );
+    assert_eq!(short.memory_used(), unmade, "nothing kept");
+    let (enough, program) = limited(before.total() + needs);
+    assert!(probe_compute(&enough, &program).is_ok(), "paid for");
 }
 
 /// Two square colour images for every transfer and sampling, placed one

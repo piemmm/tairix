@@ -23,5 +23,16 @@ identities! {
 }
 
 /// The V3D's `reg-names` for the window its cores share: the driver drives
-/// the hub's registers, and the kernel's unit for its MMU fills a page of it.
+/// the hub's registers, and the kernel's unit for its MMU fills a page of it
+/// and reads the TFU's status in another.
 pub const V3D_HUB_WINDOW: &[u8] = b"hub";
+
+/// The V3D's `reg-names` for its first core's window: the driver drives the
+/// core's registers, and the kernel's unit for its MMU reads the core's GMP
+/// status there.
+pub const V3D_CORE_WINDOW: &[u8] = b"core0";
+
+/// Where in [`V3D_CORE_WINDOW`] the core's GMP states the memory accesses it
+/// has outstanding: the kernel's unit confirms a switch or a removal only once
+/// it states none, and the driver reads it in a hang report.
+pub const V3D_GMP_STATUS: usize = 0x800;

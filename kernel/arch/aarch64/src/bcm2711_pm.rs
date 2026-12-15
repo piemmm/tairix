@@ -50,8 +50,8 @@ const BRIDGE_WINDOW_LEN: u64 = ASB_V3D_MEMORY as u64 + 4;
 /// Each register is a 32-bit word, read and written whole.
 const REGISTER_ALIGN: u64 = core::mem::align_of::<u32>() as u64;
 
-/// How long a bridge has to acknowledge. Linux allows a microsecond; one
-/// whose clock is stopped never does.
+/// How long a bridge has to acknowledge, a hundredfold the microsecond the
+/// `bcm2835-power` driver allows; one whose clock is stopped never does.
 const ACK_BOUND_NS: u64 = 100_000;
 /// How long the reset is held for it to propagate: 32 cycles of the V3D's
 /// slowest clock.
@@ -83,8 +83,8 @@ pub struct Bcm2711Pm<M: PmMmio> {
 
 impl<M: PmMmio> Bcm2711Pm<M> {
     /// The block whose power-management window is at `pm_base`, behind
-    /// `mmio`. Linux checks an identity register its tree's bridge window
-    /// does not reach, so the block is known by its tree alone.
+    /// `mmio`. Its identity register lies past the bridge window its tree
+    /// gives, so the block is known by its tree alone.
     pub const fn new(mmio: M, pm_base: u64) -> Self {
         Self {
             mmio,

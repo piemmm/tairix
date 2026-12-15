@@ -314,9 +314,9 @@ pub fn emit_vl805_node(
 ///   the kernel's DMA-grant coverage check admits it exactly
 ///   (`HwResource::covers`, the `Dma`→`Dma` case requires the identical
 ///   translation) and the matched driver's `dma_alloc` resolves a
-///   device-visible bus address through the same viewport. On the Pi 4 this aperture is `IB MEM 0x0..0x1ffffffff ->
-///   0x4_0000_0000`, so a non-zero far-side base is the common case, not a
-///   special one; the buffer size the matched driver carves is its own
+///   device-visible bus address through the same viewport. The far-side
+///   base is whatever the tree names, zero or not; the buffer size the
+///   matched driver carves is its own
 ///   concern, bounded by the aperture, never re-encoded here; and
 /// * the MSI vector [`DriverHost::alloc_msi`] allocated, once the function's
 ///   MSI capability routes to it, exactly as its

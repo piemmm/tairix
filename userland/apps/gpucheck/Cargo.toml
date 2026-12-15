@@ -63,6 +63,10 @@ tairix-procinfo = { path = "../../../lib/procinfo", version = "=0.0.0", features
 tairix-help = { path = "../../../lib/help", version = "=0.0.0", features = ["rt"], optional = true }
 
 [dev-dependencies]
+# A software device stating smaller limits than its own.
+tairix-gpu = { path = "../../../lib/gpu", version = "=0.0.0", features = ["test-support"] }
+# The lowering every device measures a kernel's workgroup memory by.
+tairix-shaderir = { path = "../../../lib/shaderir", version = "=0.0.0" }
 # The kernels the MG3 vertical plants, each run here on the software device.
 tairix-test-shadercheck = { path = "../../../tests/integration/shadercheck_program", version = "=0.0.0" }
 # Modules the kernel tests write as assembly text.

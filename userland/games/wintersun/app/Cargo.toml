@@ -118,7 +118,7 @@ tairix-help = { path = "../../../../lib/help", version = "=0.0.0", features = [
 ], optional = true }
 # The `Run` binary asks the System Information API how many cores to size its
 # frame pool from, which is not the library's business.
-tairix-procinfo = { path = "../../../../lib/procinfo", version = "=0.0.0", optional = true }
+tairix-procinfo = { path = "../../../../lib/procinfo", version = "=0.0.0", features = ["program"], optional = true }
 
 # `run` is what the `Run` binary needs beyond the library, and is default so
 # the image build and every ordinary `cargo` invocation compose the program.

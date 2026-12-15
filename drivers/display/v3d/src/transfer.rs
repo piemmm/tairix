@@ -6,8 +6,8 @@
 //! rendering list's first two tiles store nothing, as Mesa's driver opens
 //! every frame.
 //!
-//! Every list a frame runs, and the binner's memory, lie in its context's
-//! arena, at offsets fixed here.
+//! Every list a frame runs, the binner's memory and a compute job's discard
+//! line lie in its context's arena, at offsets fixed here.
 
 use tairix_abi::memory::PAGE_SIZE;
 use tairix_gpu::MAX_UPDATE_BYTES;
@@ -20,13 +20,20 @@ use crate::frame::{
     tile_alloc_bytes, Tiling, CHUNK_BYTES, INITIAL_BLOCK, LIST_BLOCK, MAX_TRANSFER_TILES,
     TEXEL_BYTES, TILE_STATE_BYTES, TRANSFER_BPP,
 };
+use crate::info::LINE_BYTES;
+use crate::program::DISCARD_BYTES;
 
 /// Where a frame's lists are written in its arena.
 pub const LISTS_OFFSET: u32 = 0;
-/// The bytes a frame's lists may take.
-pub const LISTS_BYTES: u32 = 4096;
+/// The bytes a frame's lists may take: the arena's first page, but for the
+/// discard line closing it.
+#[allow(clippy::cast_possible_truncation)] // a page: asserted below
+pub const LISTS_BYTES: u32 = PAGE_SIZE as u32 - LINE_BYTES;
+/// Where a compute job's discarded accesses land: a line of its own, so none
+/// the GPU writes back holds a byte of the lists the CPU writes.
+pub const DISCARD_OFFSET: u32 = LISTS_OFFSET + LISTS_BYTES;
 /// Where the binner's tile allocation memory lies in the arena.
-pub const TILE_ALLOC_OFFSET: u32 = LISTS_OFFSET + LISTS_BYTES;
+pub const TILE_ALLOC_OFFSET: u32 = DISCARD_OFFSET + LINE_BYTES;
 /// The tile allocation memory: a transfer frame's.
 pub const TILE_ALLOC_BYTES: u32 = tile_alloc_bytes(MAX_TRANSFER_TILES);
 /// Where the binner's tile state lies.
@@ -47,13 +54,15 @@ pub const STAGING_BYTES: u32 = MAX_UPDATE_BYTES as u32;
 pub const ARENA_BYTES: u32 = STAGING_OFFSET + STAGING_BYTES;
 
 const _: () = assert!(
-    (TILE_ALLOC_OFFSET as usize).is_multiple_of(PAGE_SIZE)
+    DISCARD_OFFSET.is_multiple_of(LINE_BYTES)
+        && DISCARD_BYTES <= LINE_BYTES
+        && TILE_ALLOC_OFFSET as usize == PAGE_SIZE
         && (TILE_STATE_OFFSET as usize).is_multiple_of(PAGE_SIZE)
         && (OVERFLOW_OFFSET as usize).is_multiple_of(PAGE_SIZE)
         && (STAGING_OFFSET as usize).is_multiple_of(PAGE_SIZE)
         && (ARENA_BYTES as usize).is_multiple_of(PAGE_SIZE)
         && STAGING_BYTES as usize == MAX_UPDATE_BYTES,
-    "the binner's memories start on pages, and staging holds an update"
+    "the discard line is one, the binner's memories start on pages, and staging holds an update"
 );
 
 /// What each list's start is aligned to.

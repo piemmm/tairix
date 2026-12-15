@@ -16,7 +16,7 @@
 //! filters. A seeded stream then
 //! flips, cuts and overwrites their bytes; a plain `cargo test` runs a quick
 //! smoke sample, and the soak (`TAIRIX_FUZZ_BUDGET_SECS`) gives each base an
-//! equal share of the budget.
+//! equal share of the budget, a run stopping short of its end failing.
 
 use std::rc::Rc;
 
@@ -361,4 +361,8 @@ fn fuzz_archive_open() {
             }
         }
     }
+    assert!(
+        !tairix_fuzzseed::within_budget(deadline),
+        "a budgeted run spends its budget"
+    );
 }

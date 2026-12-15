@@ -67,14 +67,18 @@ sandboxing), §24 and §26 (scalability and the operating-conditions floor), §2
 | GP9.3 | The QPU compiler: selection, scheduling for the two ALUs and their latencies, register allocation over the accumulators and a register file divided among threads, the uniform stream; in the driver's compile sandbox, its output validated by the driver; a QPU model holding compiled programs to the software device | done |
 | GP9.4 | The V3D's MMU in the kernel: the unit inside the V3D's own window, `kernel/iommu/v3d`, a domain per context made current at the driver's request, and the V3D's power and reset held by the kernel | done |
 | GP9.4.1 | The Arch HAL's optional `DeviceReset` slice and its conformance vertical; the aarch64 port holding the BCM2711 PM block for the V3D's reset and AXI bridges, the block kernel-driven | done |
-| GP9.4.2 | `kernel/iommu/v3d`: flat tables under the address cap, superpage runs, a fault page per domain, the domain made current through a drain, the MMU cache's clean before the TLB's, faults from the sticky state; a register-level model, and the unit contract's conformance for a unit with one stream | done |
+| GP9.4.2 | `kernel/iommu/v3d`: flat tables under the address cap, superpage runs, a fault page per domain, the domain made current on an idle GPU and confirmed by a clean and a second idle wait, the memory bridge stopped only to contain, the MMU cache's clean before the TLB's, faults from the sticky state; a register-level model, and the unit contract's conformance for a unit with one stream | done |
 | GP9.4.3 | Discovery and take-over: `resets` and `power-domains` read by the shared walk; a master its integrated family claims, the unit's page guarded and its one stream and group stated; the unit taken over with its master held in reset, and a master whose unit is not refused a driver; the aarch64 tables' coherence | done |
 | GP9.4.4 | Contexts and the reset at the driver's request: `dma_context_create`, carves into a context, `dma_context_select`, `dma_context_end`, `device_reset` with the driver's windows held; the ABI, its C view and the unit's System Information record | done |
 | GP9.5 | The V3D bound: the node enabled and given its DMA window and clock, the driver's `Run` on its windows and interrupt, binning and render jobs, copies, fills and updates through the tile buffer, cache maintenance and the reset on a hang, its `Run` serving `gpu-v1` | done |
 | GP9.5.1 | The node bound: the `tairix-gpu` overlay, the port's `Dma` grant for a master its own MMU translates, the firmware's V3D clock served; a select of the context current confirmed with the unit | done |
 | GP9.5.2 | A context's device memory charged to it: `lib/gpu`'s context limit and the bytes a device keeps for it, `dma_context_create` answering its charge; `gpucheck` holding a device that only transfers to its transfers | done |
 | GP9.5.3 | The driver: contexts as DMA contexts, one engine running binning and rendering jobs on the interrupt, copies, fills and updates through the tile buffer, the caches kept, the binner's overflow pool, the reset on a hang or fault, the clock paced to work, the GPU model; its `Run` bundle serving `gpu-v1` | done |
-| GP9.6 | Compute on the CSD: the compile sandbox's worker role served by the driver's `Run`, with the driver's spawn of its own binary and the autoload ceiling's `CAP_SANDBOX_SPAWN` it needs; storage buffers through the TMU held to their ranges, push constants as uniforms, dispatches direct and indirect; `gpucheck`'s transfers and pinned set on a Pi 4 (MG4) | planned |
+| GP9.6 | Compute on the CSD: the compile sandbox's worker role served by the driver's `Run`, with the driver's spawn of its own binary and the autoload ceiling's `CAP_SANDBOX_SPAWN` it needs; storage buffers through the TMU held to their ranges, push constants as uniforms, dispatches direct and indirect; `gpucheck`'s transfers and pinned set on a Pi 4 (MG4) | done |
+| GP9.6.1 | Read-only device memory: `shm_create_dma`'s `DmaAccess`, a translated node's region mapped without write permission and every unit family's conformance holding it, an untranslated node refusing it | done |
+| GP9.6.2 | A driver's own worker: the verified image kept on a driver's record where it may spawn, `@self` running it under the verified request, `CAP_SANDBOX_SPAWN` in the autoload ceiling | done |
+| GP9.6.3 | The V3D's compute: pipelines compiled by a worker each and carved read-only and read-write, dispatches direct and indirect cut into CSD jobs, the TMU's atomics, the GPU model's CSD | done |
+| GP9.6.4 | The Pi 4 run: `gpucheck`'s transfers, dispatches and pinned set from TAIRiX's ISA, and the model's reading of the 4.2 the run confirms (MG4) | done |
 | GP9.7 | Images: the tiled layouts, the TFU, the TMU's texture and sampler state, image copies and clears, typed sampling | planned |
 | GP9.8 | Drawing: binning and render control lists, coordinate, vertex and fragment shaders, the tile buffer's depth, stencil and four samples, blending, indirect draws | planned |
 | GP9.9 | 16-bit arithmetic and storage on the QPU: modules declaring `Int16`, `Float16` and the 16-bit storage capabilities compiled, the halves' rounding through the ALUs' packs | planned |
@@ -1395,14 +1399,18 @@ sixteen, so a batch never holds two workgroups' lanes. Its settled decisions:
    passed is zeroed at the entry of the first block skipping there, but for a
    phi made whole before the loop, which lanes that left it still hold.
 4. **Memory.** Buffers and workgroup memory are reached through the TMU, a
-   workgroup's memory placed by the payload's workgroup-in-batch index and
-   zeroed by its invocations before they run. Push constants are uniforms at
+   workgroup's memory placed once at entry by its place in its job's slab
+   (GP9.6 decision 6) and zeroed by its invocations before they run. Push constants are uniforms at
    constant offsets and read through the TMU from their copy beside the
    stream at computed ones. A private variable every access of which is at a
    constant offset lives in registers, any other in its lane's scratch. A
    store writes its data before its guard is computed: the guard's flag
    lives to the address, and a value read while it does could not be
-   spilled.
+   spilled. Loads queue until a word is needed, the TMU's queues would
+   overflow or the block ends; a queued word is collected before anything
+   computes on it, and an instruction reading or writing one still queued is
+   refused, since allocation could hide that read from admission behind an
+   earlier occupant's write.
 5. **Registers** are allocated by linear scan over the program's own order,
    each interval widened over the loops it crosses: the order the predicated
    program runs in, so a value live into a block a skipping branch reaches is
@@ -1438,21 +1446,26 @@ sixteen, so a batch never holds two workgroups' lanes. Its settled decisions:
    on every path and never past its end, each entry one the driver supplies;
    and every path reaching the program's end. The compiler runs in the
    driver's compile sandbox (`lib/sandbox`), the driver's own binary in a
-   worker role, which GP9.6's `Run` serves; `admit`, not the process, is the
+   worker role its `Run` serves (GP9.6); `admit`, not the process, is the
    trust boundary. The request carries the module's bytes as the driver
    admitted them, its entry point's place and its specialization's values; the
    worker reads the module itself, so nothing past the validator reads a
    client's module in the driver. A program is believed only where it is of
    the workgroup those values give and admission passes it, and a reply that
-   is not retires its worker. A worker compiles for one context alone, so a
-   module that subverted one compiles nothing of another's, and GP9.6's `Run`
-   compiles off its serve loop.
+   is not retires its worker. Each pipeline has a worker of its own, started
+   with its request and retired after it, so a module that subverted one
+   compiles nothing of another's, and the compile runs on one of `lib/gpu`'s
+   serve workers, off the serve loop and apart from the engine.
 8. **A QPU model** (feature `test-support`) runs a program over a dispatch:
    batches of sixteen lanes, the register file divided among threads,
    accumulators and flags, the uniform stream, the TMU's general memory
    operations, the SFU's latency, a thread switch losing what it loses and a
-   barrier across a workgroup's batches. Compiled programs run on it agree
-   with the software device as point 2 states, the pinned set to the bit.
+   barrier across a workgroup's batches. Its QPUs run one after another, each
+   its threads in turn at their thread switches, so a batch reading what a
+   later QPU's batch writes, with no barrier between, reads it unwritten, a
+   thread switch after the stores notwithstanding. Compiled programs run on
+   it agree with the software device as point 2 states, the pinned set to the
+   bit.
 
 What the model holds of the 4.2 — the payload, flags, latencies and the TMU's
 configuration words — is Mesa's reading (MIT), so the Pi, not the model, is
@@ -1466,8 +1479,11 @@ settled decisions:
    master's compatible and names the page of the master's window its
    registers fill: the V3D's hub window at `0x1000`. The kernel guards that
    page from every process, takes the unit over and gives the master one
-   stream, its group of one; the rest of the window is the driver's. The
-   master is no `Iommu` node, so a driver loads for it as for any device.
+   stream, its group of one; the rest of the window is the driver's. The unit
+   reads the GPU's own status from the first page of the hub and core
+   windows, which the driver maps too, and the kernel maps a page of a unit's
+   registers once, refusing a window that overlaps one it made. The master is
+   no `Iommu` node, so a driver loads for it as for any device.
 2. **A context is a domain, and one is current.** A domain is a flat table of
    32-bit entries, one per 4 KiB page, physically contiguous, placed below
    the unit's 32-bit reach as every table a unit walks is placed below what
@@ -1481,10 +1497,12 @@ settled decisions:
    has a page of its own that an access it does not map is sent to, so no
    context reads what another's faults wrote: the page of no domain current
    is scrubbed at every reset while the GPU is held, and a domain's before
-   it is freed. Making a domain current drains the GPU's memory traffic,
-   points the MMU at the domain's table, cap and page, cleans the MMU's
+   it is freed. Making a domain current waits for the GPU's traffic to fall
+   idle (decision 8), points the MMU at the domain's table, cap and page — a
+   cap that shrinks written first and one that grows last, so no walk
+   between the writes reads past the table it is in — cleans the MMU's
    cache and then the TLB, which refills through it, each waited for, and
-   opens the traffic again — once, a switch from one context to the next
+   waits for idle again — once, a switch from one context to the next
    passing through no blocked table; no domain current is a table mapping
    nothing. The MMU is repointed only so; a map into the current domain
    writes its entries while the traffic flows and cleans the caches once,
@@ -1494,16 +1512,18 @@ settled decisions:
    V3D's own caches sit ahead of the MMU, indexed by device address, so
    whatever they write back is translated by the table current then; the
    driver cleans them between contexts (GP9.5).
-3. **A removal is confirmed by a drain.** An unmap from the current domain is
-   confirmed, and its frames freed, only once the GPU's memory traffic has
-   been stopped with every access it began complete; the caches are then
-   cleaned, and a clean or restart failing after leaves the traffic stopped,
-   reaching nothing, the removal confirmed no less. A domain not current is
-   in neither cache. A drain the GPU never completes confirms nothing: its
-   stop stays requested, so it begins no access, and what it removed is kept
-   until a later drain completes or a reset settles it. A context a switch
-   may have left walked counts the GPU's stream until then, and is not
-   ended.
+3. **A removal is confirmed by a clean and an idle GPU.** An unmap from the
+   current domain is confirmed, and its frames freed, only once the MMU's
+   cache and TLB are cleaned and the GPU's traffic then falls idle: no access
+   translated before the clean is outstanding. A clean that fails, or a GPU
+   busy past the bound, has its traffic stopped (decision 8), the removal
+   confirmed once that drain completes. A domain not current is in neither
+   cache. A drain the GPU never completes confirms nothing: its stop stays
+   requested, so it begins no access, and what it removed is kept until a
+   later drain completes or a reset settles it. A context a switch may have
+   left walked counts the GPU's stream until then, and is not ended. No
+   removal is batched: each is confirmed in its owner's own free, as only
+   the owner knows when its GPU runs nothing (`plans/IOMMU.md` IOM20.1).
 4. **Faults are drained at the driver's requests.** The GPU's interrupt and
    the hub's interrupt mask are its driver's — the hub and the cores share
    one line — so a drain resting on them would rest on the driver. The MMU
@@ -1532,9 +1552,9 @@ settled decisions:
    the MMU is on leaves it. A register bridge the GPU never acknowledges, its
    clock not running, leaves it held and refuses the reset: the kernel
    touches no register no clock drives. Only take-over, a reset and the
-   owner's end hold the GPU: a drain, clean or restart that fails stops its
-   memory traffic alone, its register bridge running, until its driver
-   resets it.
+   owner's end hold the GPU: a switch, removal or map whose clean or idle
+   wait fails stops its memory traffic alone, its register bridge running,
+   until its driver resets it.
 6. **The driver's windows are closed while its device is held.** A driver
    of a device the kernel holds in reset enters with its device windows
    held: it maps none until a reset of the device answers, none again after
@@ -1557,14 +1577,34 @@ settled decisions:
    the driver's first carve, context, select or reset, until it ends or its
    node leaves the tree; one minted after a removal's walk passed is revoked
    at once.
+8. **The memory bridge stops only to contain.** Stopping it with accesses
+   outstanding loses the next job's access to memory — the Pi 4's
+   `frost_reduce` hang, its TMU's write never landing (D2142) — and stopping
+   and restarting it once the GPU has worked corrupts the GMP's count of
+   outstanding accesses until a reset, reading below zero with its overflow
+   flag set under no traffic at all (D2143). So a switch and a removal never
+   cycle it: each waits up to 100 µs for the GMP to count no access
+   outstanding and the TFU to run nothing. The GMP counts every access of the
+   core from issue to completion ahead of the MMU, and the TFU is the only
+   other master the MMU translates for, so an idle GPU after a clean holds no
+   access translated before it. The driver maps those status registers but
+   cannot reset the GMP, which on the BCM2711 has no reset but the PM
+   block's, and a count the GPU corrupted reads busy, its overflow flag among
+   the busy bits. A GPU busy past the bound is running work: its traffic is
+   stopped there, a removal confirmed once that drain completes, and stays
+   stopped until its owner resets it. The driver gives memory back only while
+   its GPU runs nothing (GP9.6 decision 12), so a healthy one never meets the
+   bound.
 
 What the MMU, the PM block and the bridges do — the entry format, the address
-cap, the page for unmapped accesses, the sticky fault state, a bridge's stop
-and its acknowledgement — is read from the GPL-2.0+ `v3d` and `bcm2835-power`
-drivers. GP9.6's run on the Pi verifies it through GP9.5's `Run`, the first
-caller: an access past a context's reach faults and reaches nothing, a drain
-completes what the GPU began, and a reset without the clock refuses rather
-than hangs.
+cap, the page for unmapped accesses, the sticky fault state, the GMP's and the
+TFU's status, a bridge's stop and its acknowledgement — is read from the
+GPL-2.0+ `v3d` and `bcm2835-power` drivers; the GMP's status idle, after a
+stop under traffic and after a bridge cycled once the GPU has worked is as the
+Pi read it. GP9.6's run on the Pi verifies it through GP9.5's `Run`, the first
+caller: an access past a context's reach faults and reaches nothing, switches
+and removals leave the GMP's counts sound, and a reset without the clock
+refuses rather than hangs.
 
 **GP9.5 — the V3D bound.** `drivers/display/v3d` binds the V3D's node and
 serves its transfers through `lib/gpu`. Its settled decisions:
@@ -1654,7 +1694,9 @@ serves its transfers through `lib/gpu`. Its settled decisions:
    each frame's answer.
 10. **The binner's overflow pool is given once.** A frame binning nothing
     never asks past its tile memory; an ask is answered from the arena's
-    4 KiB pool, and a second is a fault that resets the GPU.
+    4 KiB pool, and a second is a fault that resets the GPU. The pool is
+    taken back before every binning, so none starts holding one another
+    frame was given, which the GPU model holds the driver to.
 11. **The GPU is reset before a lost job goes.** The watchdog answers an
     overrun and tells the backend through `lost`; the engine resets the GPU —
     its windows given back, `device_reset`, mapped again and settled — and
@@ -1678,33 +1720,144 @@ serves its transfers through `lib/gpu`. Its settled decisions:
     and its registers `lib/abi`'s windows, mapped through `lib/drvrt`'s
     `WindowGrant`, each mapping made afresh, and given back around each
     reset.
-14. **The compile worker is GP9.6's.** The driver runs no program before the
-    CSD does, so the compile sandbox's worker role — and the driver's spawn of
-    its own binary and the autoload ceiling's `CAP_SANDBOX_SPAWN` it needs —
-    lands with GP9.6.
-15. **`gpucheck` holds a device to what it states.** One stating no family
+14. **`gpucheck` holds a device to what it states.** One stating no family
     that computes is held to its transfers alone: no pinned pass and no
     dispatch past its counts.
-16. **The bundle is a GPU driver's**: `/System/Drivers/display_gpu/v3d/Run`,
+15. **The bundle is a GPU driver's**: `/System/Drivers/display_gpu/v3d/Run`,
     named by the class of device it is, apart from the display rendezvous.
-17. **A select of the context current is confirmed.** Selecting the context
+16. **A select of the context current is confirmed.** Selecting the context
     already current asks the unit whether the stream is still translated
-    there, so one silenced, or traffic a failed drain stopped, since it was
+    there, so one silenced, or traffic a failed switch stopped, since it was
     made current answers `DeviceFault`: the engine never runs a job over a
     blocked table believing its context current. A switch whose drain finds
     faults is confirmed the same way, since a storm among them may have
     silenced the stream it just switched.
-18. **A job is answered by its own interrupts.** An access its context's
+17. **A job is answered by its own interrupts.** An access its context's
     domain does not map reaches that domain's fault page alone and is the
     kernel's to record against the GPU's stream, a storm silencing it until
     a reset. Every address a transfer uses is a carve of the job's own
     context, which the GPU model holds the driver to, so a fault is the
     driver's or the GPU's defect, surfaced in the kernel's record and never
-    as another context's data.
+    as another context's data. The model's GPU running late runs each job,
+    and a binning's resumption with its overflow pool, only once delivered,
+    reading memory as it then stands; its binner,
+    renderer and dispatcher each hold one job, so a job queued over one not
+    yet run is a breach, as is a rendering kicked before its binning ran.
 
 What the control lists, the tile buffer, the binner's memory and the caches
 do is read from Mesa's `v3dv` (MIT) and the GPL-2.0+ `v3d` driver; the GPU
 model holds the driver to it, and the Pi holds the model.
+
+**GP9.6 — compute on the CSD.** The V3D serves compute pipelines and their
+dispatches through `lib/gpu`, each dispatch run as compute shader dispatcher
+(CSD) jobs. Its settled decisions:
+
+1. **What the GPU only reads, it cannot write.** `shm_create_dma` takes the
+   access its device needs, `DmaAccess::Read` or `ReadWrite`. A translated
+   node maps a `Read` region without write permission, which every unit
+   family's conformance holds; an untranslated node cannot hold its device to
+   that, so it refuses `Read` before anything is drawn. A pipeline's program,
+   the bytes the QPU fetches past it, its uniform stream and its push
+   constants' copy are one `Read` carve, which the V3D's MMU, its write
+   violations aborting, keeps any program from rewriting.
+2. **A driver's worker is the driver that was verified.** The kernel keeps
+   the image the driver host verified on a driver's capability record where
+   its authority admits a spawn in some mode, and a `spawn` of `@self` runs
+   those bytes under the manifest request the load verified: no program store
+   resolves a driver's path. `CAP_SANDBOX_SPAWN` is in the autoload ceiling
+   and the V3D's manifest requests it; the worker is a parser sandbox holding
+   no capability and none of the driver's grants.
+3. **A worker per pipeline** (GP9.3 decision 7), its spawn paid on a serve
+   worker, never on the serve loop or the engine. A compile answering no
+   program is told to `lib/gpu` as out of memory where the compiler or its
+   worker ran out, too large past a bound or where the worker was killed,
+   malformed, a missing entry point, and otherwise unsupported.
+4. **A pipeline's memory is charged before any is carved** — each carve's
+   whole pages and the tables the host keeps for it, through `Keep::charge`.
+   `Hardware::render` takes no `Keep` while no device keeps memory a
+   context's limit measures for a render pipeline; GP9.8 adds it with the
+   V3D's. Beside the `Read` carve, a program taking either has one `ReadWrite` carve:
+   workgroup memory for each of the slots a job's workgroups take
+   (decision 6), then a thread's scratch for each of the four thread indices
+   of every QPU. Each
+   part starts a cache line of its own, and a part the program does not take
+   is named by the context's discard line.
+5. **Packing.** A workgroup of fewer than sixteen invocations shares a batch
+   with the others of its supergroup, `16 / size` of them; a larger one takes
+   `⌈size / 16⌉` batches of its own. A workgroup holds at most what the QPUs
+   run at once at two threads, `min(256, 32 × QPUs)`, so a barrier never
+   waits on an invocation that cannot start.
+6. **Slabs, and a slot of workgroup memory each.** A job holds no more
+   workgroups than its pipeline's workgroup memory has slots — enough to
+   fill 1 MiB, never fewer than the core holds at once, 16 supergroups — nor
+   more than its batches allow. A grid past that runs as several jobs: whole
+   planes along z, else whole rows along y, else runs of a row along x, each
+   job writing its first workgroup's x, y and z into the stream, so the
+   program numbers its workgroups as one job would. A workgroup's memory is
+   the slot of its place in the job's slab, x fastest, found once at entry
+   from the payload's ids and the dispatch's counts, which serve every slab
+   since one spans the whole of each axis before the one it is cut along.
+   The payload numbers a workgroup only by its place in its supergroup,
+   which supergroups held at once share, so no slot follows from it (D2144).
+   A job starts only once the last is answered, so no two share a slot.
+7. **A dispatch's jobs.** Its push constants, each binding's address and
+   range — its descriptor found by `PipelineStage::first_descriptor`, the
+   numbering `Sets::resource` reads — and its workgroup counts are written
+   into the stream under one lock before its first job. A job writes the CSD's queued configuration from its
+   second word to its seventh, then its first, which queues it, and is
+   answered by its interrupt. What a job wrote is cleaned — the TMU's write
+   combiner, then the L2T — before anything runs after it or it is answered,
+   and read past a read barrier. An indirect dispatch's counts are read once
+   the jobs before it are cleaned: none runs no job, and one past 65535 loses
+   the context as a fault. Every job's floats propagate NaNs.
+8. **Atomics are the TMU's.** Each atomic on a buffer or workgroup word is
+   one TMU operation — add, exchange, compare-exchange, the signed and
+   unsigned minimum and maximum, and, or, xor — its comparand written before
+   its new value. A subtraction adds the negated operand, as Mesa's drivers
+   do, and an increment or decrement adds one or minus one, so the TMU's own
+   subtraction, which they never use, is not relied on.
+9. **The limits stated** are 16 KiB of workgroup memory a workgroup and of
+   registers and scratch an invocation, 65535 workgroups along each axis, 256
+   bytes of push constants, four bind sets, buffers at a multiple of a 64-byte
+   line and subgroups of sixteen lanes, in one family that transfers and
+   computes.
+10. **The GPU model runs the CSD**: a job's program on the QPU model over its
+    workgroups, holding the driver to the configuration it writes, no TMU
+    store to `Read` memory, no L2T dropped while it holds what the TMU wrote
+    and nothing reaching that memory before it is cleaned.
+11. **A reset stopping work reports it.** Before it resets the GPU the
+    engine records what the GPU's status registers read and what its activity
+    counters counted of the work (events 24955 and 24956): the CSD's state
+    and the job it runs, the control list executor's threads, the memory
+    protection unit, the QPUs', caches', TMU's and L2T's activity and the
+    core's memory traffic. The counters are zeroed as each frame or compute
+    job starts, so a report counts the work it stopped alone. It states where
+    work stalled on hardware no model reproduces. The GMP's own reads are not
+    counted, as they load a protection table the driver never gives it.
+12. **What is let go waits for a quiet GPU.** A memory or pipeline let go is
+    given back by the engine only while the GPU runs nothing — no job
+    running, and none a refused reset may have left running — since the
+    kernel confirms a carve of the current domain gone only once the GPU
+    falls idle, and stops the traffic of one busy past its bound, which would
+    stop a job mid-flight (GP9.4 decision 8). Its charge
+    stays until then, and room for each is had as it is made, so letting go
+    never allocates. The GPU model records a carve of the current domain let
+    go while the GPU runs as a breach.
+
+On the Pi 4 `gpucheck` agrees with the software device: the transfers, the
+dispatches, the pinned set and the corpus, from TAIRiX's own ISA (MG4).
+
+The CSD's configuration, the payload's ids and its workgroup number — a
+workgroup's place in its supergroup, as the Pi's workgroup memory showed —
+the 16 supergroups the core holds at once, a supergroup's residency across a
+barrier, the TMU's operations and the MMU's write violations are read from
+Mesa (MIT) and the GPL-2.0+ `v3d` driver; the GPU
+model holds the driver to them, and GP9.6.4's run on the Pi holds the model
+to all but the write violations. Those answer a store no compiled program
+makes, so no interface provokes one: the run would need a program built to
+fault, which the kernel records as a security event against the GPU's stream
+(`plans/IOMMU.md` decision 9), and GP9.6.1 already holds every unit family
+to mapping `Read` memory without write permission.
 
 ## 4. GP6 — presentation
 
@@ -2665,7 +2818,9 @@ Each needs sign-off before the item that depends on it; none is assumed.
     total over mutated programs and replies, all it admits reading nothing
     unwritten on the model, and `fuzz_qpu_compile` holds compiling total over
     generated modules — breaks, continues, returns, switches, bottom-tested
-    loops and uniform choices among them — and their mutants, all it compiles
+    loops and uniform choices among them, every atomic on an invocation's own
+    words, private arrays indexed only by constants and operands loaded just
+    before their use — and their mutants, all it compiles
     admitted and contained on the model, and a module of neither floats nor
     shared writes leaving its output as the software device does, to the
     bit.
@@ -2674,21 +2829,63 @@ Each needs sign-off before the item that depends on it; none is assumed.
     device's would and nowhere else; contexts take turns, cleaned between and
     each job's caches invalidated; a context's domain ends only when neither
     current nor holding memory, its table and arena charged until it does;
-    the binner's pool is given once; a hang, a
-    fault, a refused switch, a stuck cache and a refused reset each reset the
-    GPU or fail its jobs as decision 11 states, no job answered done unrun;
-    the clock works from a job and rests after an idle second, and one that
-    will not change leaves the GPU running. `fuzz_transfer` holds the model
-    to the software device over random transfers from contexts in turn, some
-    dropped with work queued, the GPU now and then asking for its pool,
-    refusing a switch, sticking a cache, refusing its clock or faulting a
-    binning: every answer and byte alike, a fault losing its own context
-    alone, every domain and carve given back. Every control-list packet
+    the binner's pool is given once and taken back before every binning; a
+    hang, a fault, a refused switch, a stuck cache and a refused reset each
+    reset the GPU or fail its jobs as decision 11 states, no job answered
+    done unrun; the clock works from a job and rests after an idle second,
+    and one that will not change leaves the GPU running. A GPU running late
+    writes nothing of a job before its delivery and reads its list, and a
+    resumed binning its pool, as they then stand, its binner, renderer and
+    dispatcher each holding one job, and a rendering kicked before its
+    binning ran is a breach. `fuzz_transfer` holds the model to the software
+    device over random transfers from contexts in turn, some dropped with
+    work queued, the GPU now and then running its jobs late, asking for its
+    pool, refusing a switch, refusing its clock, sticking a cache, faulting a
+    binning, hanging a job or refusing a reset: every answer and byte alike,
+    a fault, hang or refused reset losing its own context alone, every domain
+    and carve given back. Every control-list packet
     encodes as Mesa's packet table places it. The port grants the GPU its
     bus's window and nothing through a rebasing one, and each overlay's
     labels are the pinned tree's. On a Pi 4 the image's driver serves and
     `gpucheck` holds it to its transfers, GP9.6's run, the 4.2 answering the
     model's reading and GP9.4's.
+  - **GP9.6**: a translated node maps a read-only region that its device
+    reads and never writes, on every unit family, and an untranslated one
+    refuses it with nothing drawn; a driver's `@self` runs the image its load
+    verified. Against the GPU model every pinned pass is compiled by a worker
+    of its own and dispatched, leaving its buffers as the software device
+    does; a grid run as one job and as slabs of planes, rows and runs of a
+    row numbers its workgroups as one job would, on a GPU running each job at
+    once and on one running it late; every workgroup lands in one slab and a
+    slot of its own; workgroups the core holds at once each keep workgroup
+    memory of their own, the model numbering each by its place in its
+    supergroup as the payload does, and a dispatch past its workgroup
+    memory's slots runs as jobs that each fit; an indirect dispatch reads the
+    counts the dispatch before it wrote, one of no workgroups runs no job and
+    one past the counts loses its context with none run; every atomic on its
+    own word answers as the software device's; a pipeline's program and stream
+    lie in memory the GPU only reads, one its context's limit cannot hold is
+    refused before anything is carved, and one the kernel refuses memory
+    gives its charge back at once; memory let go while a job runs, or
+    while a refused reset may leave one running, is given back only once the
+    GPU runs nothing, charged until then; no `Breach` is recorded, and each
+    of the model's compute rules records its own, a carve of the current
+    domain let go while the GPU runs, queued, waiting or hung, among them. A workgroup spanning QPUs
+    shares its memory across a barrier, and a memory barrier alone leaves a
+    later QPU's words unwritten, so a barrier the compiler left out is
+    caught. `gpucheck`'s whole work runs on the V3D over the GPU model
+    (`tests/integration/v3d_check`), the engine stepped on a thread of its
+    own as its `Run` steps it, and agrees with the software device: every
+    family whose capabilities, formats, features and limits the V3D states
+    is held, nothing breaches the model and the engine records nothing. On a
+    Pi 4 (GP9.6.4) `gpucheck` holds the V3D to its transfers, its dispatches
+    and the pinned set, and so confirms what the model reads of the 4.2: the
+    CSD's configuration by every dispatch; each workgroup's memory its own,
+    in the slot of its place in the job's slab, and a supergroup's batches
+    resident together across a barrier, by the corpus's barrier families (workgroups
+    of one to 256 invocations, about a thousand invocations a dispatch, each
+    invocation's word its own); and compare-exchange's comparand written
+    first by the atomics family's equal and unequal comparands.
   - **GP9.2**: the software device's tests and `fuzz_shader` run every module
     through `lib/shaderir`; its own tests hold the front end — an edge's swap
     left one parallel move, a switch's cases sorted, the workgroup's id

@@ -27,16 +27,43 @@ pub fn invocations(size: [u32; 3]) -> Option<u32> {
         .filter(|n| (1..=MAX_WORKGROUP_INVOCATIONS).contains(n))
 }
 
+/// The bits of a compute payload's last word holding an invocation's index in
+/// its workgroup of `invocations`, at least six: the workgroup's place in its
+/// supergroup lies in the bits from sixteen up to them.
+#[must_use]
+pub const fn index_bits(invocations: u32) -> u32 {
+    let least = if invocations < 64 { 64 } else { invocations };
+    least.next_power_of_two().trailing_zeros()
+}
+
 /// The bytes one word of every lane of a batch takes in scratch: a slot.
 pub const SLOT_BYTES: u32 = LANES * 4;
+
+/// The most workgroup memory a workgroup takes.
+pub const MAX_WORKGROUP_BYTES: u32 = 16 << 10;
+
+/// The most bytes of registers and scratch one invocation holds.
+pub const MAX_INVOCATION_BYTES: u32 = 16 << 10;
+
+/// The most scratch a thread takes: its lanes', each what an invocation holds
+/// beside its lane of every register a thread of the fewest threads reaches.
+pub const MAX_SCRATCH_BYTES: u32 =
+    LANES * (MAX_INVOCATION_BYTES - Threads::Two.registers() as u32 * 4);
 
 /// The bytes of a context's discard region: the widest TMU access.
 pub const DISCARD_BYTES: u32 = 16;
 
+/// The bytes past a program's last instruction the QPU may fetch ahead.
+pub const PREFETCH_BYTES: u32 = 8;
+
 /// The register-file registers at entry holding a compute dispatch's payload:
-/// the workgroup's x and y, and its z, place in the batch and the
-/// invocation's index.
+/// the workgroup's x and y in the job's slab, and its z there, its place in
+/// its supergroup and the invocation's index.
 pub const PAYLOAD: [u8; 2] = [0, 2];
+
+/// The threads a QPU's thread index counts, the most it runs, whatever the
+/// program runs as: scratch holds a thread's for each of them on every QPU.
+pub const THREAD_SLOTS: u32 = Threads::Four.count();
 
 /// How many threads share a QPU while the program runs.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -114,8 +141,13 @@ pub enum Uniform {
     },
     /// The dispatch's workgroups along an axis.
     Workgroups(Axis),
-    /// The address of the workgroup memory of the first workgroup a batch's
-    /// lanes may hold; each further one is [`Program::workgroup_bytes`] on.
+    /// The id along an axis of the first workgroup of the job running: a
+    /// dispatch too large for one job runs as several, each a slab of its
+    /// grid whose ids the payload counts from zero.
+    WorkgroupBase(Axis),
+    /// The address of workgroup memory: each workgroup of the job running
+    /// takes [`Program::workgroup_bytes`] of it, in the order of its place in
+    /// the job's slab, x fastest.
     WorkgroupMemory,
     /// The address of thread 0's scratch; each further thread's is
     /// [`Program::scratch_bytes`] on.

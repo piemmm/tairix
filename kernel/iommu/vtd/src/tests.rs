@@ -124,7 +124,7 @@ fn a_caching_mode_unit_publishes_a_carve_of_many_runs_once() {
         },
     ];
     let before = model.processed(0x2);
-    let iova = domain.map(&runs, 0).unwrap();
+    let iova = domain.map(&runs, 0, Access::READ_WRITE).unwrap();
     assert_eq!(model.processed(0x2), before + 1, "one IOTLB invalidation");
     assert_eq!(model.access(STREAMS[0], iova, true), Some(0x8000_4000));
     assert_eq!(
@@ -247,6 +247,7 @@ fn a_unit_firmware_left_running_is_taken_over() {
                 order: 0,
             }],
             0,
+            Access::READ_WRITE,
         )
         .unwrap();
     assert_eq!(model.access(STREAMS[0], iova, true), Some(PAGES[0]));
@@ -412,6 +413,7 @@ fn a_non_snooping_walker_gets_every_table_written_back() {
                 order: 0,
             }],
             0,
+            Access::READ_WRITE,
         )
         .unwrap();
     assert!(
@@ -479,6 +481,7 @@ fn a_domain_its_unit_never_confirmed_destroying_is_kept_until_it_does() {
                 order: 0,
             }],
             0,
+            Access::READ_WRITE,
         )
         .unwrap();
     model.quirk(Quirks {

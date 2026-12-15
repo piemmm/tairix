@@ -37,8 +37,10 @@
 //! in-bounds and fall back to a safe default on the (then impossible)
 //! error rather than panicking.
 
+use alloc::vec::Vec;
+
 use tairix_abi::{DriverError, RegisterWindow};
-use tairix_fdt::PlacedNodes;
+use tairix_fdt::{placed_nodes, Fdt, PlacedNodes};
 
 use crate::transport::{await_reset, le_halves, u64_from_le_halves, write_u64_halves};
 use crate::{Status, Transport, VirtioError};
@@ -60,6 +62,100 @@ pub fn slot_window(placed: &PlacedNodes<'_>) -> Option<Result<(u64, u64), Driver
             .filter(|&(_, len)| len >= (regs::VENDOR_ID + 4) as u64)
             .ok_or(DriverError::DeviceFault)
     })
+}
+
+/// The register window of every operational `virtio,mmio` slot of `fdt`, in
+/// document order ([`slot_window`]). A slot it refuses, and a malformed tree,
+/// are [`DriverError::DeviceFault`]: a hostile blob never under-enumerates.
+pub fn slot_windows<'a>(
+    fdt: &Fdt<'a>,
+) -> impl Iterator<Item = Result<(u64, u64), DriverError>> + 'a {
+    let mut walk = placed_nodes(fdt);
+    core::iter::from_fn(move || loop {
+        if walk.next()?.is_err() {
+            return Some(Err(DriverError::DeviceFault));
+        }
+        if let Some(window) = slot_window(&walk) {
+            return Some(window);
+        }
+    })
+}
+
+/// The register windows of every slot of one tree. A window another slot
+/// names too, or overlaps, describes no one device, so it names none: the one
+/// rule the bus enumerates by and the kernel confines a slot's device by.
+pub struct SlotWindows {
+    /// Each window as `(base, end, furthest end of the windows before it)`,
+    /// sorted by base.
+    windows: Vec<(u64, u64, u64)>,
+}
+
+impl SlotWindows {
+    /// The windows of every slot of `fdt` ([`slot_windows`]).
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError::DeviceFault`] for a malformed tree or slot, as such a
+    /// tree describes no device reliably, or [`DriverError::OutOfMemory`]
+    /// where the windows cannot be held.
+    pub fn of(fdt: &Fdt<'_>) -> Result<Self, DriverError> {
+        Self::collect(slot_windows(fdt))
+    }
+
+    fn collect(
+        slots: impl Iterator<Item = Result<(u64, u64), DriverError>>,
+    ) -> Result<Self, DriverError> {
+        let mut windows = Vec::new();
+        for slot in slots {
+            let (base, len) = slot?;
+            let end = base.checked_add(len).ok_or(DriverError::DeviceFault)?;
+            windows
+                .try_reserve(1)
+                .map_err(|_| DriverError::OutOfMemory)?;
+            windows.push((base, end, 0));
+        }
+        windows.sort_unstable();
+        let mut reached = 0;
+        for window in &mut windows {
+            window.2 = reached;
+            reached = reached.max(window.1);
+        }
+        Ok(Self { windows })
+    }
+
+    /// Whether the slot whose window is `window` names a device: it is one of
+    /// these, and no other slot names or overlaps its registers.
+    #[must_use]
+    pub fn names_a_device(&self, window: (u64, u64)) -> bool {
+        let (base, len) = window;
+        base.checked_add(len)
+            .is_some_and(|end| self.sole(base).is_some_and(|found| found == end))
+    }
+
+    /// The length of the window at `base`, where it names a device.
+    #[must_use]
+    pub fn device_at(&self, base: u64) -> Option<u64> {
+        self.sole(base).map(|end| end - base)
+    }
+
+    /// The smallest span `(base, length)` covering every window; [`None`]
+    /// for a tree with no slot.
+    #[must_use]
+    pub fn span(&self) -> Option<(u64, u64)> {
+        let &(base, ..) = self.windows.first()?;
+        let &(_, end, reached) = self.windows.last()?;
+        Some((base, end.max(reached) - base))
+    }
+
+    /// The end of the one window at `base`, where no other names or overlaps
+    /// it.
+    fn sole(&self, base: u64) -> Option<u64> {
+        let at = self.windows.partition_point(|&(other, ..)| other < base);
+        let &(found, end, reached) = self.windows.get(at)?;
+        let next = self.windows.get(at + 1);
+        (found == base && reached <= base && next.is_none_or(|&(next, ..)| next >= end))
+            .then_some(end)
+    }
 }
 
 /// Byte offsets within the virtio-MMIO register block (virtio 1.1
@@ -362,6 +458,64 @@ mod tests {
             windows.push(slot_window(&walk));
         }
         windows
+    }
+
+    #[test]
+    fn a_window_another_slot_names_or_overlaps_names_no_device() {
+        let slots = SlotWindows::collect(
+            [
+                (0x3000, 0x200),
+                (0x1000, 0x200),
+                (0x1000, 0x200),
+                (0x5000, 0x200),
+                (0x5100, 0x200),
+                (0x7000, 0x1000),
+                (0x7200, 0x100),
+                (0x3200, 0x200),
+                (0x9000, 0x100),
+                (0x9000, 0x200),
+            ]
+            .into_iter()
+            .map(Ok),
+        )
+        .expect("every window reads");
+        for (window, names) in [
+            ((0x3000, 0x200), true),
+            ((0x3200, 0x200), true),
+            ((0x1000, 0x200), false),
+            ((0x5000, 0x200), false),
+            ((0x5100, 0x200), false),
+            ((0x7000, 0x1000), false),
+            ((0x7200, 0x100), false),
+            ((0x9000, 0x100), false),
+            ((0x9000, 0x200), false),
+            ((0x3000, 0x100), false),
+            ((0xb000, 0x200), false),
+            ((0x3000, u64::MAX), false),
+        ] {
+            assert_eq!(slots.names_a_device(window), names, "{window:x?}");
+        }
+        assert_eq!(slots.device_at(0x3200), Some(0x200));
+        for base in [0x1000, 0x5100, 0x7200, 0x9000, 0xb000] {
+            assert_eq!(slots.device_at(base), None, "{base:x}");
+        }
+        assert_eq!(slots.span(), Some((0x1000, 0x8200)));
+    }
+
+    #[test]
+    fn a_malformed_slot_leaves_no_window_naming_a_device() {
+        for slots in [
+            [Ok((0x1000, 0x200)), Err(DriverError::DeviceFault)],
+            [Ok((0x1000, 0x200)), Ok((u64::MAX - 0xff, 0x200))],
+        ] {
+            assert_eq!(
+                SlotWindows::collect(slots.into_iter()).err(),
+                Some(DriverError::DeviceFault)
+            );
+        }
+        let none = SlotWindows::collect(core::iter::empty()).expect("no slot reads");
+        assert_eq!(none.span(), None);
+        assert!(!none.names_a_device((0x1000, 0x200)));
     }
 
     #[test]

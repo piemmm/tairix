@@ -3183,6 +3183,7 @@ dependencies = [
  "tairix-procinfo",
  "tairix-rt",
  "tairix-sandbox",
+ "tairix-shaderir",
  "tairix-shaders",
  "tairix-spirv",
  "tairix-test-shadercheck",
@@ -5248,7 +5249,6 @@ dependencies = [
  "tairix-image",
  "tairix-log",
  "tairix-net",
- "tairix-procinfo",
  "tairix-raster",
  "tairix-rt",
  "tairix-sandbox",
@@ -9549,6 +9549,16 @@ dependencies = [
  "tairix-abi",
  "tairix-itest-harness",
  "tairix-test-virtio-qemu-support",
+]
+
+[[package]]
+name = "tairix-test-v3d-check"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-drv-display-v3d",
+ "tairix-drvrt",
+ "tairix-gpucheck",
 ]
 
 [[package]]

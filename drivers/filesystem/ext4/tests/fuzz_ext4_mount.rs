@@ -672,7 +672,7 @@ fn fuzz_ext4_mount() {
     let halves = u32::try_from(2 * bases.len()).expect("a handful of bases");
     let slices = tairix_fuzzseed::budget_slices(deadline, halves);
     for (at, base) in (0u32..).zip(bases.iter()) {
-        let (sweep_until, stream_until) = (slices(2 * at + 1), slices(2 * at + 2));
+        let (sweep_until, stream_until) = (slices(2 * at), slices(2 * at + 1));
         // A base that does not mount would make every input below vacuous,
         // and one whose log does not replay would never reach the replay.
         let mounts = if base.needs_replay {

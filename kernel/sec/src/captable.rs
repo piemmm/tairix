@@ -209,6 +209,10 @@ impl Default for ProcName {
     }
 }
 
+/// A verified program image, shared by the process loaded from it and every
+/// spawn that runs it again.
+pub type ProgramImage = Arc<Vec<u8>>;
+
 /// Per-task capability state.
 ///
 /// The fields are private so callers cannot bypass the intersection
@@ -327,6 +331,12 @@ pub struct TaskCapabilities {
     /// through [`Self::with_spawn_path`] from the kernel's own resolved
     /// path, never from caller-supplied bytes.
     spawn_path: Vec<u8>,
+    /// The verified image a self-spawn runs instead of resolving
+    /// `spawn_path` again: kept for a driver whose authority admits spawning
+    /// itself, since no store resolution can judge a driver's path and its
+    /// worker must be the same bytes. Set only through
+    /// [`Self::with_own_image`].
+    own_image: Option<ProgramImage>,
     /// Kernel-attested monotonic timestamp of the task's admission — the
     /// value the Arch HAL monotonic counter (`ticks_now`) read at the instant
     /// the process was admitted. Defaults to `0`, the sentinel for a task
@@ -442,6 +452,7 @@ impl TaskCapabilities {
             login_session: ROOT_SESSION,
             name: ProcName::EMPTY,
             spawn_path: Vec::new(),
+            own_image: None,
             app: None,
             start_time: 0,
             console: ORIGIN_CONSOLE_NONE,
@@ -490,6 +501,7 @@ impl TaskCapabilities {
             login_session: self.login_session,
             name: self.name.clone(),
             spawn_path,
+            own_image: self.own_image.clone(),
             app: self.app,
             start_time: self.start_time,
             console: self.console,
@@ -533,6 +545,7 @@ impl TaskCapabilities {
         self.user_grant = CapabilitySet::EMPTY;
         self.manifest_request = CapabilitySet::EMPTY;
         self.effective = CapabilitySet::EMPTY;
+        self.own_image = None;
         self
     }
 
@@ -688,6 +701,23 @@ impl TaskCapabilities {
     #[must_use]
     pub fn spawn_path(&self) -> &[u8] {
         &self.spawn_path
+    }
+
+    /// Keep `image`, the verified bytes this process was loaded from, as what
+    /// a self-spawn runs. Only the kernel's derivation calls it, for an image
+    /// a load gate verified and a record whose authority admits a spawn; a
+    /// sandbox brand drops it.
+    #[must_use]
+    pub fn with_own_image(mut self, image: ProgramImage) -> Self {
+        self.own_image = Some(image);
+        self
+    }
+
+    /// The verified image a self-spawn from this process runs, if it keeps
+    /// one; otherwise the spawn resolves [`Self::spawn_path`].
+    #[must_use]
+    pub fn own_image(&self) -> Option<&ProgramImage> {
+        self.own_image.as_ref()
     }
 
     /// Attach the kernel-verified identity of the application this task is
@@ -2799,6 +2829,23 @@ mod tests {
         assert!(t.user_grant().is_empty());
         assert!(t.manifest_request().is_empty());
         assert!(!t.has(CapabilityId::FS_MOUNT));
+    }
+
+    /// A kept image survives a copy of the record, which shares it, and a
+    /// sandbox brand drops it: a sandbox spawns nothing.
+    #[test]
+    fn an_own_image_is_shared_by_a_copy_and_dropped_by_a_sandbox() {
+        let grant = caps_of(&[CapabilityId::SANDBOX_SPAWN]);
+        let sink = RecordingSink::new();
+        let image: ProgramImage = Arc::new(b"image".to_vec());
+        let t = TaskCapabilities::derive(ProcessId(11), UserId(0), grant, grant, &sink)
+            .expect("derived")
+            .with_own_image(Arc::clone(&image));
+        let copy = t.try_clone().expect("cloned");
+        assert!(copy
+            .own_image()
+            .is_some_and(|kept| Arc::ptr_eq(kept, &image)));
+        assert!(t.as_sandboxed().own_image().is_none());
     }
 
     #[test]

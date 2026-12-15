@@ -11,6 +11,7 @@
 
 use alloc::vec::Vec;
 
+use tairix_abi::driver::DmaAccess;
 use tairix_sync::{Once, SpinLock};
 
 use crate::bootinfo::{BootMemoryMap, MemoryRegion, RegionKind};
@@ -169,6 +170,8 @@ pub(crate) struct TranslationRecord {
     pub(crate) deferred: Vec<(u64, Vec<FrameBlock>)>,
     /// The context each map, unmap and deferred free named, in order.
     pub(crate) contexts: Vec<u32>,
+    /// The device's access each map asked for, in order.
+    pub(crate) accesses: Vec<DmaAccess>,
 }
 
 /// A [`DeviceTranslation`] that hands out IOVAs from a fixed base and records
@@ -208,6 +211,7 @@ impl RecordingTranslation {
                 held: Vec::new(),
                 deferred: Vec::new(),
                 contexts: Vec::new(),
+                accesses: Vec::new(),
             }),
         }
     }
@@ -226,6 +230,7 @@ impl DeviceTranslation for RecordingTranslation {
         context: u32,
         blocks: &[FrameBlock],
         limit: u64,
+        access: DmaAccess,
     ) -> Result<u64, DmaError> {
         if let Some(err) = self.refuse_map {
             return Err(err);
@@ -234,6 +239,7 @@ impl DeviceTranslation for RecordingTranslation {
         let iova = IOVA_BASE + (record.mapped.len() as u64) * (1 << 40);
         record.mapped.push((iova, blocks.to_vec(), limit));
         record.contexts.push(context);
+        record.accesses.push(access);
         Ok(iova)
     }
 

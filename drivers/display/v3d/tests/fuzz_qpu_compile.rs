@@ -11,9 +11,9 @@
 //!    only for a bound passed.
 //! 2. Every program the compiler answers is admitted.
 //! 3. A generated module's program runs to its end on the model; a mutant's
-//!    ends, runs away or deadlocks, which the context's reset contains.
-//!    Either writes nothing but its buffers — a generated module its output
-//!    alone — its workgroup memory and its scratch.
+//!    ends, or runs away and the context's reset contains it. Either writes
+//!    nothing but its buffers — a generated module its output alone — its
+//!    workgroup memory and its scratch.
 //! 4. A generated module of neither floats nor shared writes, whose output
 //!    every device computes alike, leaves its output as the software device
 //!    does, to the bit.
@@ -25,8 +25,8 @@ use std::fmt::Write;
 
 use tairix_drv_display_v3d::admit::{admit, Layout, Refusal as AdmitRefusal};
 use tairix_drv_display_v3d::compile::{compile, lanes, Refusal};
-use tairix_drv_display_v3d::model::{listing, run, Fault, Memory, Supply};
-use tairix_drv_display_v3d::program::{Program, Uniform, DISCARD_BYTES};
+use tairix_drv_display_v3d::model::{listing, run, Fault, Memory, Supply, QPUS};
+use tairix_drv_display_v3d::program::{Program, Uniform, DISCARD_BYTES, THREAD_SLOTS};
 use tairix_fuzzseed::compute::{generate, mutant, Profile};
 use tairix_fuzzseed::Prng;
 use tairix_gpu::testing::compute::SoftwareGpu;
@@ -67,13 +67,21 @@ const DISCARD_AT: u32 = 0x1_8000;
 const SCRATCH_AT: u32 = 0x2_0000;
 const MEMORY_WORDS: usize = (SCRATCH_AT / 4) as usize;
 
-/// The most scratch a slot is given, as a driver bounds it: far past what a
-/// generated module's spills take, so only a mutant's private arrays reach it.
-const MAX_SCRATCH_BYTES: u32 = 0x1_0000;
+/// The most scratch a slot is given here: far past what a generated module's
+/// spills take, so only a mutant's private arrays reach it.
+const SCRATCH_BOUND: u32 = 0x1_0000;
 
-/// The most workgroups, and the most threads, a model's dispatch places in
-/// the regions at once: a batch's sixteen lanes.
-const SLOTS: u32 = 16;
+/// The most workgroups a round dispatches, one job holding them all.
+const MOST_GROUPS: u32 = 3;
+
+/// The slots the workgroup region is cut into, each a workgroup's memory at
+/// most: each workgroup of a round's one job takes the slot of its place.
+const WORKGROUP_SLOTS: u32 = 16;
+const _: () = assert!(MOST_GROUPS <= WORKGROUP_SLOTS);
+
+/// The threads scratch holds one each of: every thread index the model's
+/// QPUs run under.
+const SCRATCH_SLOTS: u32 = THREAD_SLOTS * QPUS;
 
 /// What every word no input sets holds.
 const SENTINEL: u32 = 0xa5a5_a5a5;
@@ -106,7 +114,7 @@ impl Inputs {
         Self {
             memory,
             push,
-            groups: 1 + rng.next_u32() % 3,
+            groups: 1 + rng.next_u32() % MOST_GROUPS,
         }
     }
 }
@@ -151,8 +159,8 @@ fn writable(program: &Program, byte: u32, generated: bool) -> bool {
     let within = |at: u32, bytes: u32| (at..at + bytes).contains(&byte);
     within(OUTPUT_AT, OUTPUT_WORDS * 4)
         || (!generated && within(INPUT_AT, INPUT_WORDS * 4))
-        || within(WORKGROUP_AT, SLOTS * program.workgroup_bytes)
-        || within(SCRATCH_AT, SLOTS * program.scratch_bytes)
+        || within(WORKGROUP_AT, WORKGROUP_SLOTS * program.workgroup_bytes)
+        || within(SCRATCH_AT, SCRATCH_SLOTS * program.scratch_bytes)
         || within(DISCARD_AT, DISCARD_BYTES)
 }
 
@@ -163,8 +171,8 @@ fn check(program: &Program, inputs: &Inputs, generated: bool) -> Option<Vec<u32>
     let bindings = program.bindings.clone();
     let layout = Layout {
         bindings: &bindings,
-        max_workgroup_bytes: REGION_BYTES / SLOTS,
-        max_scratch_bytes: MAX_SCRATCH_BYTES,
+        max_workgroup_bytes: REGION_BYTES / WORKGROUP_SLOTS,
+        max_scratch_bytes: SCRATCH_BOUND,
         push_bytes: 16,
     };
     if let Err(refusal) = admit(program, &layout) {
@@ -202,6 +210,7 @@ fn check(program: &Program, inputs: &Inputs, generated: bool) -> Option<Vec<u32>
         push_address: PUSH_AT,
         descriptors,
         workgroups: [inputs.groups, 1, 1],
+        job_batches: 0,
         workgroup_memory: WORKGROUP_AT,
         scratch: SCRATCH_AT,
         discard: DISCARD_AT,
@@ -211,11 +220,12 @@ fn check(program: &Program, inputs: &Inputs, generated: bool) -> Option<Vec<u32>
     let mut memory = Memory {
         words: inputs.memory.clone(),
     };
-    let scratch = usize::try_from(SLOTS * program.scratch_bytes / 4).expect("admitted scratch");
+    let scratch =
+        usize::try_from(SCRATCH_SLOTS * program.scratch_bytes / 4).expect("admitted scratch");
     memory.words.resize(MEMORY_WORDS + scratch, SENTINEL);
     match run(program, &mut memory, &supply) {
         Ok(()) => {}
-        Err(Fault::Runaway | Fault::Deadlock) if !generated => {}
+        Err(Fault::Runaway) if !generated => {}
         Err(fault) => panic!(
             "admitted, then {fault:?} on the model:\n{}",
             listing(program, fault.at().unwrap_or(0), 40)
@@ -365,7 +375,7 @@ fn a_program_given_the_scratch_it_declares_runs_its_spills_contained() {
         .expect("a compute entry point")
         .expect("compiled");
     assert!(
-        program.scratch_bytes > REGION_BYTES / SLOTS,
+        program.scratch_bytes > REGION_BYTES / WORKGROUP_SLOTS,
         "{} bytes of scratch a slot",
         program.scratch_bytes
     );

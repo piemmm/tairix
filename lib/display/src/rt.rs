@@ -13,7 +13,7 @@
 
 use tairix_abi::display_ipc::{DisplayEvent, DISPLAY_ENDPOINT};
 use tairix_abi::driver::display::DisplayMode;
-use tairix_abi::driver::DmaReach;
+use tairix_abi::driver::{DmaAccess, DmaReach};
 use tairix_abi::{DriverError, Errno, ProcId, ORIGIN_WIRE_LEN};
 use tairix_rt::shm::{MappedGrant, SharedRegion};
 use tairix_rt::PrivatePort;
@@ -115,8 +115,9 @@ impl BufferMemory for RtDeviceMemory {
     type Region = RtDeviceBuffer;
 
     fn create(&mut self, len: usize) -> Result<RtDeviceBuffer, DriverError> {
-        let (region, device) = SharedRegion::create_dma(self.grant, len, self.reach)
-            .map_err(DriverError::from_errno)?;
+        let (region, device) =
+            SharedRegion::create_dma(self.grant, len, self.reach, DmaAccess::ReadWrite)
+                .map_err(DriverError::from_errno)?;
         Ok(RtDeviceBuffer { region, device })
     }
 }

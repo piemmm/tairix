@@ -1,12 +1,15 @@
 //! Frees batched behind one invalidation (`plans/IOMMU.md` IOM20.1).
 //!
-//! A carve its live owner frees leaves its domain's tables at once, and its
-//! frames wait, beside the carves freed near it, for the one invalidation of
-//! each domain that confirms them all gone; only then are they scrubbed and
-//! freed. A batch is confirmed once it holds [`BATCH_CARVES`] carves or its
-//! first has waited [`BATCH_WINDOW_NS`], whichever comes first. A carve the
-//! batch has no room for, by count or by the memory a batch may hold back, is
-//! confirmed gone alone.
+//! A carve its live owner frees from its first domain leaves the tables at
+//! once, and its frames wait, beside the carves freed near it, for the one
+//! invalidation of each domain that confirms them all gone; only then are they
+//! scrubbed and freed. A batch is confirmed once it holds [`BATCH_CARVES`]
+//! carves or its first has waited [`BATCH_WINDOW_NS`], whichever comes first.
+//! A carve the batch has no room for, by count or by the memory a batch may
+//! hold back, is confirmed gone alone, as is every carve of a unit inside its
+//! master: that unit confirms a removal only once the master falls idle, and
+//! stops the traffic of one still busy, which only the master's owner can
+//! time.
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -17,7 +20,7 @@ use tairix_kernel_mem::{Chunks, DmaError, FrameBlock};
 use tairix_kernel_sched_api::TaskId;
 use tairix_log::{Field, FieldValue, Level, Sink};
 
-use super::{Owner, OwnerState, Translation};
+use super::{Owner, OwnerState, Translation, FIRST_CONTEXT};
 use crate::audit::{emit, AuditEvent};
 use crate::kthread::{KernelServiceBody, YieldHandle};
 use crate::waitq::{wait_now_ns, Parker, DEFERRED_FREE_WAITQ};
@@ -31,10 +34,9 @@ pub const BATCH_WINDOW_NS: u64 = 10_000_000;
 /// The share of memory, as a divisor of it, a batch may hold back.
 const HELD_SHARE: u64 = 256;
 
-/// One carve waiting: whose context it left, and its frames.
+/// One carve waiting: whose first domain it left, and its frames.
 struct Waiting {
     owner: Arc<Owner>,
-    context: u32,
     blocks: Chunks,
 }
 
@@ -155,6 +157,9 @@ impl Translation {
         iova: u64,
         blocks: &mut Chunks,
     ) -> Result<bool, DmaError> {
+        if context != FIRST_CONTEXT || self.integrated_unit(owner).is_some() {
+            return Ok(false);
+        }
         let Some(now) = wait_now_ns() else {
             return Ok(false);
         };
@@ -167,7 +172,7 @@ impl Translation {
         }
         let removed = match &mut *owner.state.lock() {
             OwnerState::Live(contexts) => contexts
-                .domain(context)
+                .domain(FIRST_CONTEXT)
                 .map_or(Err(IommuError::NotMapped), |domain| domain.remove(iova)),
             // Its end confirmed every carve gone, or kept them all.
             _ => Err(IommuError::NotMapped),
@@ -183,7 +188,6 @@ impl Translation {
         }
         let carve = Waiting {
             owner: Arc::clone(owner),
-            context,
             blocks: core::mem::take(blocks),
         };
         let wake = batch.commit(carve, bytes, now);
@@ -204,17 +208,15 @@ impl Translation {
             }
             batch.take()
         };
-        // One context's carves together, so each domain is invalidated once
-        // and one its unit cannot confirm keeps no other's.
-        taken.sort_unstable_by_key(|waiting| (Arc::as_ptr(&waiting.owner).addr(), waiting.context));
-        for carves in
-            taken.chunk_by(|a, b| Arc::ptr_eq(&a.owner, &b.owner) && a.context == b.context)
-        {
-            let Some(Waiting { owner, context, .. }) = carves.first() else {
+        // One owner's carves together, so each domain is invalidated once and
+        // one its unit cannot confirm keeps no other's.
+        taken.sort_unstable_by_key(|waiting| Arc::as_ptr(&waiting.owner).addr());
+        for carves in taken.chunk_by(|a, b| Arc::ptr_eq(&a.owner, &b.owner)) {
+            let Some(Waiting { owner, .. }) = carves.first() else {
                 continue;
             };
             let confirmed = match &mut *owner.state.lock() {
-                OwnerState::Live(contexts) => contexts.confirm_removed(*context),
+                OwnerState::Live(contexts) => contexts.confirm_removed(),
                 OwnerState::Revoked { confirmed } => *confirmed,
                 OwnerState::Adopting | OwnerState::Unadopted(_) => false,
             };

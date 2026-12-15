@@ -687,6 +687,12 @@ typedef struct tairix_attach_outcome {
 * written. Anything but a directory fails with TAIRIX_E_OUT_OF_RANGE. */
 #define TAIRIX_GRANT_SUBTREE ((uint64_t)0x2ull)
 
+/* shm_create_dma() access: what the device may do to the region. A region
+* the device may only read needs a unit translating it, and is refused
+* TAIRIX_E_NOT_SUPPORTED otherwise; any other value TAIRIX_E_OUT_OF_RANGE. */
+#define TAIRIX_DMA_ACCESS_READ 1u
+#define TAIRIX_DMA_ACCESS_READ_WRITE 3u
+
 /* call_reap() ticket that names no call: reaping it takes nothing and
 * answers whether the endpoint can still answer (-BrokenPipe once gone). */
 #define TAIRIX_CALL_TICKET_NONE ((uint64_t)0xffffffffffffffffull)
@@ -1028,7 +1034,7 @@ int32_t tairix_sys_cpufreq_wait(uint64_t a0, uint64_t a1, void * a2);
 uint64_t tairix_sys_notice_read(uint32_t a0, void * a1, uintptr_t a2);
 int32_t tairix_sys_notice_publish(uint32_t a0, void * a1, uintptr_t a2);
 uint64_t tairix_sys_dma_quiesced(void);
-uint64_t tairix_sys_shm_create_dma(uint64_t a0, uintptr_t a1, uint32_t a2, void * a3, void * a4);
+uint64_t tairix_sys_shm_create_dma(uint64_t a0, uintptr_t a1, uint32_t a2, uint32_t a3, void * a4, void * a5);
 uint64_t tairix_sys_shm_grant_peer(uint64_t a0, uint64_t a1, uint64_t a2);
 int32_t tairix_sys_call_peer_holds(uint64_t a0, uint64_t a1, void * a2);
 int32_t tairix_sys_peer_watch(uint32_t a0, void * a1, uintptr_t a2);

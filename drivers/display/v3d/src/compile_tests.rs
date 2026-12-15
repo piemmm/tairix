@@ -19,7 +19,7 @@ fn compiled(text: &str) -> Program {
 }
 
 /// The committed module `spirv` admitted.
-fn admitted(spirv: &[u8]) -> Admitted {
+pub(crate) fn admitted(spirv: &[u8]) -> Admitted {
     Admitted::new(Module::decode(spirv).expect("decoded")).expect("admitted")
 }
 
@@ -126,15 +126,24 @@ fn undefined_read(selected: &Selected) -> Option<(usize, usize)> {
 /// `program` run over `groups` workgroups with the buffer of `buffers` at
 /// each binding's number bound there: what each buffer holds afterwards.
 fn ran(program: &Program, buffers: &[Vec<u32>], push: &[u32], groups: [u32; 3]) -> Vec<Vec<u32>> {
-    ran_skewed(program, buffers, (push, groups), 0)
+    ran_on(program, buffers, (push, groups), Model::default())
 }
 
-/// [`ran`] on a model whose SFU estimates miss by up to `sfu_skew` ULPs.
-pub(super) fn ran_skewed(
+/// What a model [`ran_on`] differs in from the plainest.
+#[derive(Copy, Clone, Default)]
+pub(super) struct Model {
+    /// The most ULPs its SFU's estimates miss by.
+    pub(super) sfu_skew: u32,
+    /// The most batches one job runs, the driver's own limit where zero.
+    pub(super) job_batches: u64,
+}
+
+/// [`ran`] on `model`.
+pub(super) fn ran_on(
     program: &Program,
     buffers: &[Vec<u32>],
     (push, groups): (&[u32], [u32; 3]),
-    sfu_skew: u32,
+    model: Model,
 ) -> Vec<Vec<u32>> {
     let mut memory = Memory {
         words: vec![0; 1 << 20],
@@ -161,11 +170,12 @@ pub(super) fn ran_skewed(
         push_address,
         descriptors,
         workgroups: groups,
+        job_batches: model.job_batches,
         workgroup_memory: 0x30_0000,
         scratch: 0x38_0000,
         discard: 0x3f_0000,
         steps: 0,
-        sfu_skew,
+        sfu_skew: model.sfu_skew,
     };
     run(program, &mut memory, &supply).unwrap_or_else(|fault| panic!("{fault:?}"));
     let mut out = Vec::new();
@@ -234,6 +244,61 @@ fn each_invocation_stores_the_square_of_its_index() {
     let out = ran(&program, &[vec![7; 20]], &[], [1, 1, 1]);
     let expected: Vec<u32> = (0..20).map(|i| if i < 16 { i * i } else { 7 }).collect();
     assert_eq!(out[0], expected);
+}
+
+/// Workgroups of four invocations, each storing its number, counted from one
+/// across the whole dispatch, at its flat index of `%buf`.
+pub(crate) fn numbering() -> alloc::string::String {
+    let decls = "%num = OpVariable %pv3 Input\n%k4 = OpConstant %uint 4";
+    let body = "%n = OpLoad %v3 %num
+%y = OpCompositeExtract %uint %id 1
+%z = OpCompositeExtract %uint %id 2
+%nx = OpCompositeExtract %uint %n 0
+%ny = OpCompositeExtract %uint %n 1
+%w = OpIMul %uint %nx %k4
+%zy = OpIMul %uint %z %ny
+%row = OpIAdd %uint %zy %y
+%start = OpIMul %uint %row %w
+%flat = OpIAdd %uint %start %x
+%v = OpIAdd %uint %flat %one
+%p = OpAccessChain %puint %buf %zero %flat
+OpStore %p %v";
+    over_buffer(4, decls, body)
+        .replace(r#""main" %gid %buf"#, r#""main" %gid %num %buf"#)
+        .replace(
+            "OpDecorate %gid BuiltIn GlobalInvocationId",
+            "OpDecorate %gid BuiltIn GlobalInvocationId\nOpDecorate %num BuiltIn NumWorkgroups",
+        )
+}
+
+/// What [`numbering`] leaves over `groups` workgroups in a buffer of zeros
+/// holding `spare` words past them.
+pub(crate) fn numbered(groups: [u32; 3], spare: u32) -> Vec<u32> {
+    let invocations = groups.iter().product::<u32>() * 4;
+    (0..invocations + spare)
+        .map(|i| if i < invocations { i + 1 } else { 0 })
+        .collect()
+}
+
+#[test]
+fn a_dispatch_run_as_slabs_numbers_every_workgroup_as_one_job_would() {
+    let program = compiled(&numbering());
+    // From one job, through z planes, to y rows of one workgroup or more,
+    // and on a grid of longer rows, runs of a row.
+    for groups in [[3, 5, 4], [9, 2, 3]] {
+        let expected = numbered(groups, 8);
+        for job_batches in [0, 16, 8, 5, 4, 3, 2, 1] {
+            let model = Model {
+                job_batches,
+                ..Model::default()
+            };
+            let out = ran_on(&program, &[vec![0; expected.len()]], (&[], groups), model);
+            assert_eq!(
+                out[0], expected,
+                "{groups:?}, jobs of at most {job_batches} batches"
+            );
+        }
+    }
 }
 
 #[test]
@@ -532,6 +597,121 @@ OpStore %p %v";
     same_as_software(&text, &[vec![0; 128]], &[], [2, 1, 1]);
 }
 
+/// A workgroup of 256 whose invocations each store their index's square and
+/// one, then read their mirror's: its batches lie on several QPUs whatever
+/// threads it runs as.
+fn mirrored(barrier: &str) -> alloc::string::String {
+    let decls = "%k256 = OpConstant %uint 256
+%k255 = OpConstant %uint 255
+%arr = OpTypeArray %uint %k256
+%parr = OpTypePointer Workgroup %arr
+%pw = OpTypePointer Workgroup %uint
+%shared = OpVariable %parr Workgroup
+%k2 = OpConstant %uint 2
+%k264 = OpConstant %uint 264";
+    let body = alloc::format!(
+        "%lx = OpBitwiseAnd %uint %x %k255
+%sq = OpIMul %uint %lx %lx
+%held = OpIAdd %uint %sq %one
+%mine = OpAccessChain %pw %shared %lx
+OpStore %mine %held
+{barrier}
+%mirror = OpISub %uint %k255 %lx
+%theirs = OpAccessChain %pw %shared %mirror
+%v = OpLoad %uint %theirs
+%p = OpAccessChain %puint %buf %zero %x
+OpStore %p %v"
+    );
+    over_buffer(256, decls, &body).replace(r#""main" %gid %buf"#, r#""main" %gid %buf %shared"#)
+}
+
+#[test]
+fn workgroup_memory_is_shared_across_the_qpus_a_workgroup_spans_after_a_barrier() {
+    same_as_software(
+        &mirrored("OpControlBarrier %k2 %k2 %k264"),
+        &[vec![0; 512]],
+        &[],
+        [2, 1, 1],
+    );
+}
+
+/// A memory barrier orders only an invocation's own accesses, and the model
+/// runs one QPU's batches before the next's, so a barrier left out is caught
+/// even where a thread switch follows the stores: the first invocation reads
+/// its mirror unwritten, while the last reads its written.
+#[test]
+fn a_memory_barrier_alone_leaves_another_qpu_s_workgroup_memory_unwritten() {
+    let out = ran(
+        &compiled(&mirrored("OpMemoryBarrier %k2 %k264")),
+        &[vec![0; 256]],
+        &[],
+        [1, 1, 1],
+    );
+    assert_eq!((out[0][0], out[0][255]), (0, 1));
+}
+
+/// A workgroup of `size`, taking `words` of workgroup memory, whose
+/// invocations each store three times their index and one in their word of
+/// it, then read their neighbour's across a barrier: a workgroup reading
+/// another's memory reads a word no neighbour of it wrote.
+pub(crate) fn neighbours(size: u32, words: u32) -> alloc::string::String {
+    let decls = alloc::format!(
+        "%ks = OpConstant %uint {size}
+%kw = OpConstant %uint {words}
+%arr = OpTypeArray %uint %kw
+%parr = OpTypePointer Workgroup %arr
+%pw = OpTypePointer Workgroup %uint
+%shared = OpVariable %parr Workgroup
+%k2 = OpConstant %uint 2
+%k3 = OpConstant %uint 3
+%k264 = OpConstant %uint 264"
+    );
+    let body = "%lane = OpUMod %uint %x %ks
+%thrice = OpIMul %uint %x %k3
+%held = OpIAdd %uint %thrice %one
+%mine = OpAccessChain %pw %shared %lane
+OpStore %mine %held
+OpControlBarrier %k2 %k2 %k264
+%after = OpIAdd %uint %lane %one
+%next = OpUMod %uint %after %ks
+%theirs = OpAccessChain %pw %shared %next
+%v = OpLoad %uint %theirs
+%p = OpAccessChain %puint %buf %zero %x
+OpStore %p %v";
+    over_buffer(size, &decls, body).replace(r#""main" %gid %buf"#, r#""main" %gid %buf %shared"#)
+}
+
+/// What [`neighbours`] leaves over `groups` workgroups of `size`.
+pub(crate) fn neighboured(size: u32, groups: u32) -> Vec<u32> {
+    (0..size * groups)
+        .map(|i| 3 * (i - i % size + (i % size + 1) % size) + 1)
+        .collect()
+}
+
+/// The payload numbers a workgroup only by its place in its supergroup,
+/// which every supergroup the core holds at once shares; each workgroup of a
+/// job keeps memory of its own all the same, in one job, in runs of a row,
+/// and in a job of a single workgroup after another's.
+#[test]
+fn workgroups_held_at_once_each_keep_their_own_workgroup_memory() {
+    for (size, groups) in [(1u32, 1024u32), (5, 204), (24, 42), (64, 16)] {
+        let program = compiled(&neighbours(size, size));
+        let expected = neighboured(size, groups);
+        for job_batches in [0, 5, 4] {
+            let model = Model {
+                job_batches,
+                ..Model::default()
+            };
+            let zeros = vec![0; expected.len()];
+            let out = ran_on(&program, &[zeros], (&[], [groups, 1, 1]), model);
+            assert_eq!(
+                out[0], expected,
+                "workgroups of {size}, jobs of at most {job_batches} batches"
+            );
+        }
+    }
+}
+
 #[test]
 fn atomics_on_a_buffer_and_on_workgroup_memory_count_every_invocation() {
     let decls = "%arr1 = OpTypeArray %uint %one
@@ -563,6 +743,79 @@ OpStore %p %seen";
         got[0][1..33].iter().all(|&v| v == 31),
         "each workgroup's maximum seen by each of its invocations"
     );
+}
+
+/// A buffer of words, built up with the SPIR-V naming them.
+#[derive(Default)]
+struct Words {
+    start: Vec<u32>,
+    decls: alloc::string::String,
+    body: alloc::string::String,
+}
+
+impl Words {
+    /// The next word, starting as `value`: its number, with `%pN` pointing
+    /// at it.
+    fn next(&mut self, value: u32) -> usize {
+        let n = self.start.len();
+        self.start.push(value);
+        let _ = writeln!(self.decls, "%i{n} = OpConstant %uint {n}");
+        let _ = writeln!(self.body, "%p{n} = OpAccessChain %puint %buf %zero %i{n}");
+        n
+    }
+
+    /// The next word, starting as `value`, read as `%vN`.
+    fn read(&mut self, value: u32) -> usize {
+        let n = self.next(value);
+        let _ = writeln!(self.body, "%v{n} = OpLoad %uint %p{n}");
+        n
+    }
+}
+
+#[test]
+fn every_atomic_on_a_word_of_its_own_answers_and_leaves_what_the_software_device_does() {
+    let mut words = Words::default();
+    let five_below = (-5i32).cast_unsigned();
+    for (op, held, operand) in [
+        ("OpAtomicExchange", 40, 2),
+        ("OpAtomicIAdd", 40, 2),
+        ("OpAtomicISub", 40, 3),
+        ("OpAtomicSMin", five_below, 7),
+        ("OpAtomicUMin", five_below, 7),
+        ("OpAtomicSMax", five_below, 7),
+        ("OpAtomicUMax", five_below, 7),
+        ("OpAtomicAnd", 0b1100, 0b1010),
+        ("OpAtomicOr", 0b1100, 0b1010),
+        ("OpAtomicXor", 0b1100, 0b1010),
+    ] {
+        let (slot, value, out) = (words.next(held), words.read(operand), words.next(0));
+        let _ = writeln!(
+            words.body,
+            "%r{slot} = {op} %uint %p{slot} %one %zero %v{value}\nOpStore %p{out} %r{slot}"
+        );
+    }
+    for op in ["OpAtomicIIncrement", "OpAtomicIDecrement"] {
+        let (slot, out) = (words.next(9), words.next(0));
+        let _ = writeln!(
+            words.body,
+            "%r{slot} = {op} %uint %p{slot} %one %zero\nOpStore %p{out} %r{slot}"
+        );
+    }
+    for comparator in [17, 18] {
+        let (slot, value) = (words.next(17), words.read(23));
+        let (against, out) = (words.read(comparator), words.next(0));
+        let _ = writeln!(
+            words.body,
+            "%r{slot} = OpAtomicCompareExchange %uint %p{slot} %one %zero %zero %v{value} %v{against}\nOpStore %p{out} %r{slot}"
+        );
+    }
+    let (slot, value, out) = (words.next(0), words.read(31_337), words.next(0));
+    let _ = writeln!(
+        words.body,
+        "OpAtomicStore %p{slot} %one %zero %v{value}\n%r{slot} = OpAtomicLoad %uint %p{slot} %one %zero\nOpStore %p{out} %r{slot}"
+    );
+    let text = over_buffer(1, &words.decls, &words.body);
+    same_as_software(&text, &[words.start], &[], [1, 1, 1]);
 }
 
 #[test]
@@ -603,6 +856,43 @@ OpStore %p %sum";
             "OpBranch %fill",
         );
     same_as_software(&text, &[vec![0; 32]], &[], [1, 1, 1]);
+}
+
+#[test]
+fn a_word_is_gathered_through_an_index_a_load_brings() {
+    let decls = "%k16 = OpConstant %uint 16";
+    let body = "%at = OpIAdd %uint %x %k16
+%pi = OpAccessChain %puint %buf %zero %at
+%i = OpLoad %uint %pi
+%pv = OpAccessChain %puint %buf %zero %i
+%v = OpLoad %uint %pv
+%p = OpAccessChain %puint %buf %zero %x
+OpStore %p %v";
+    let mut words: Vec<u32> = (0..32).map(|k| 100 + k).collect();
+    for (lane, index) in words[16..].iter_mut().enumerate() {
+        *index = 31 - u32::try_from(lane).expect("small");
+    }
+    same_as_software(&over_buffer(16, decls, body), &[words], &[], [1, 1, 1]);
+}
+
+#[test]
+fn a_word_a_load_brings_is_collected_before_a_private_variable_keeps_it() {
+    let decls = "%k2 = OpConstant %uint 2
+%arr = OpTypeArray %uint %k2
+%parr = OpTypePointer Function %arr
+%pf = OpTypePointer Function %uint";
+    let body = "%in = OpAccessChain %puint %buf %zero %one
+%v = OpLoad %uint %in
+%slot = OpAccessChain %pf %a %one
+OpStore %slot %v
+%back = OpLoad %uint %slot
+%p = OpAccessChain %puint %buf %zero %zero
+OpStore %p %back";
+    let text = over_buffer(1, decls, body).replace(
+        "%entry = OpLabel\n",
+        "%entry = OpLabel\n%a = OpVariable %parr Function\n",
+    );
+    same_as_software(&text, &[vec![0, 77]], &[], [1, 1, 1]);
 }
 
 /// `over_buffer` with a push-constant block of two words, `%n` and `%m`.
@@ -800,6 +1090,7 @@ fn a_workgroup_past_what_the_payload_indexes_is_refused() {
             push_address: 0,
             descriptors: vec![vec![(0x1000, 4)]],
             workgroups: [1, 1, 1],
+            job_batches: 0,
             workgroup_memory: 0,
             scratch: 0,
             discard: 0,
@@ -814,5 +1105,67 @@ fn a_workgroup_past_what_the_payload_indexes_is_refused() {
             Err(crate::model::Fault::Workgroup),
             "{size:?}"
         );
+    }
+}
+
+/// Workgroup memory past what the V3D gives a workgroup is refused, and up
+/// to it is not.
+#[test]
+fn workgroup_memory_past_the_v3d_s_is_refused() {
+    let most = crate::program::MAX_WORKGROUP_BYTES / 4;
+    for (words, fits) in [(most, true), (most + 1, false)] {
+        let decls = alloc::format!(
+            "%kn = OpConstant %uint {words}
+%arr = OpTypeArray %uint %kn
+%parr = OpTypePointer Workgroup %arr
+%pw = OpTypePointer Workgroup %uint
+%shared = OpVariable %parr Workgroup"
+        );
+        let body = "%mine = OpAccessChain %pw %shared %x\nOpStore %mine %x";
+        let text = over_buffer(64, &decls, body)
+            .replace(r#""main" %gid %buf"#, r#""main" %gid %buf %shared"#);
+        let module = assemble::admit(&text).expect("admitted");
+        let compiled = try_compiled(&module).map(|program| program.workgroup_bytes);
+        let wanted = if fits {
+            Ok(words * 4)
+        } else {
+            Err(super::Refusal::Budget)
+        };
+        assert_eq!(compiled, wanted, "{words} words");
+    }
+}
+
+/// Scratch past what an invocation holds beside its registers is refused.
+#[test]
+fn scratch_past_what_an_invocation_holds_is_refused() {
+    for (words, fits) in [(2048, true), (4096, false)] {
+        let decls = alloc::format!(
+            "%kn = OpConstant %uint {words}
+%arr = OpTypeArray %uint %kn
+%parr = OpTypePointer Function %arr
+%pf = OpTypePointer Function %uint"
+        );
+        let body = "%slot = OpAccessChain %pf %a %x
+OpStore %slot %x
+%other = OpBitwiseXor %uint %x %one
+%there = OpAccessChain %pf %a %other
+%v = OpLoad %uint %there
+%p = OpAccessChain %puint %buf %zero %x
+OpStore %p %v";
+        let text = over_buffer(64, &decls, body).replace(
+            "%entry = OpLabel\n",
+            "%entry = OpLabel\n%a = OpVariable %parr Function\n",
+        );
+        let module = assemble::admit(&text).expect("admitted");
+        let compiled = try_compiled(&module).map(|program| program.scratch_bytes);
+        if fits {
+            let held = words * crate::program::SLOT_BYTES;
+            assert!(
+                matches!(compiled, Ok(bytes) if bytes >= held),
+                "{words} words: {compiled:?}"
+            );
+        } else {
+            assert_eq!(compiled, Err(super::Refusal::Budget), "{words} words");
+        }
     }
 }

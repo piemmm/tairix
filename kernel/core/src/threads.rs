@@ -44,6 +44,7 @@ use tairix_sync::RwLock;
 
 use crate::aspace::{AddressSpaceRegistry, OwnedThreadStack, SnapshotRetire, StackSpan};
 use crate::bootinfo::KernelArch;
+use crate::kthread::BodyEnd;
 use crate::peerwatch::PeerWatch;
 use crate::procspace::ProcessSpace;
 use crate::rlimit::DEFAULT_STACK_LIMIT_BYTES;
@@ -247,14 +248,7 @@ where
 
     // Born parked: the caller installs the thread's per-thread state under the
     // returned id and only then unparks it.
-    let work = move |yielder: &mut crate::kthread::Yielder<A::Cs>| {
-        // SAFETY: the thread is dispatched only after `unpark` below, by which
-        // point its switch-in hook has run on the dispatcher's context and
-        // activated the process's own root; the trap path was installed at
-        // boot. `entry` names the caller-validated entry address and the top of
-        // the stack reserved above.
-        unsafe { entry.enter(yielder) }
-    };
+    let work = move |_: &mut crate::kthread::Yielder<A::Cs>| BodyEnd::EnterUser(entry);
     let admitted = crate::kthread::spawn_user_kthread_with_stack_live(
         handlers.sched,
         handlers.arch.context_switch(),

@@ -343,11 +343,13 @@ impl Backend for Software {
         Ok((set, bytes))
     }
 
+    /// Its working memory is the pool's, reserved as the pipeline is filed.
     fn compute(
         &self,
         _: &Arc<Upkeep>,
         info: &DeviceInfo,
         stage: &StagePlan<'_>,
+        _: impl Fn(u64) -> Result<Charge, Error>,
     ) -> Result<Prepared<Self, shader::ir::Program>, Error> {
         Self::compute_form(info, stage)
     }

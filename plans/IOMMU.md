@@ -291,8 +291,9 @@ decode, or names no describable unit, leaves its segment undescribed.
   after the next confirmed sync. Table frames come from the HAL's
   `PageTableFrames`, each drawn below the unit's output limit
   (`TableMemory`, `Reach::output_limit`): the nearer of what its tables name
-  and what its bus carries, which its one untranslated `Dma` grant states, a
-  unit granted none being refused (`no_dma_window`). So the unit names, and
+  and what its bus carries, which its one untranslated `Dma` grant states
+  whatever translated windows sit beside it, a unit granted no untranslated
+  window, or several, being refused (`no_dma_window`). So the unit names, and
   its bus carries, every table it walks; a non-coherent walker is served by
   writing each touched
   line back through the shared DMA-visibility primitive.
@@ -369,6 +370,13 @@ Scalable mode (for units that lack legacy mode, and for PASID) is IOM10's.
 - **Reach and viewports.** A translated driver's carve takes no physical
   ceiling; the grant's limit bounds the IOVA. A translated driver granted a
   translating `Dma` window is refused (`NotSupported`).
+- **Read-only regions.** `shm_create_dma` takes the access its device needs,
+  `DmaAccess::Read` or `ReadWrite`, and a translated node maps a `Read` region
+  without write permission, so a device write there faults rather than
+  altering code or constants the device runs from. An untranslated node
+  cannot hold a device to that, so it refuses `Read` (`NotSupported`) before
+  anything is drawn. Every family proves a read-only mapping is read and
+  never written in the shared conformance suite.
 - **Scatter-gather (IOM19).** On a translated node a `dma_alloc` carve and a
   `shm_create_dma` region are exactly their pages, drawn by
   `FrameAllocator::alloc_chunks_user` — admitted against the kernel reserve
@@ -813,11 +821,15 @@ once no larger order can offer a higher one. A block goes back as the owned
 `IovaBlock` its allocation handed out, so freeing one twice, at another order,
 or in part does not compile.
 
-A carve its live owner frees waits in one machine-wide batch
-(`iommu::deferred`): it leaves its domain's tables at once and keeps its IOVA,
-and its frames wait with the carves freed near it until one invalidation of
-each domain holding them (`Domain::confirm_removed`) confirms them gone; only
-then are they scrubbed and freed. The batch is confirmed once it holds
+A carve its live owner frees from its first domain waits in one
+machine-wide batch (`iommu::deferred`): it leaves the tables at once and keeps
+its IOVA, and its frames wait with the carves freed near it until one
+invalidation of each domain holding them (`Domain::confirm_removed`) confirms
+them gone; only then are they scrubbed and freed. A unit inside its master
+confirms a removal only once the master falls idle, and stops the traffic of
+one still busy, which only the master's owner can time, so none of its carves
+waits: each is confirmed in its owner's
+own free, and only such a unit has contexts past the first. The batch is confirmed once it holds
 `BATCH_CARVES` (64) carves or its first carve has waited `BATCH_WINDOW_NS`
 (10 ms), and holds back at most 1/256 of memory. A carve is given room before
 it leaves its tables, so one that left them always waits in the batch: the
@@ -1109,7 +1121,10 @@ each one's state with no other lock held.
   its batch is confirmed, its frames released only by that one invalidation; a
   full batch due at once and a carve past it, past the budget, or before the
   flusher parks left mapped for its caller; the room of a carve the batch
-  could not take returned; an unconfirmed end or batch keeping its frames; the
+  could not take returned; a unit inside its master having each free
+  confirmed in its owner's own call, and a free naming a context its owner has
+  none of taking nothing; an owner's unconfirmed batch keeping no other
+  owner's carves; an unconfirmed end or batch keeping its frames; the
   flusher's own park loop sleeping out the window and confirming the batch
   then, and a flusher refused or unable to park audited.
 - **IOM20.2:** batches on four threads sharing one queue with a unit running

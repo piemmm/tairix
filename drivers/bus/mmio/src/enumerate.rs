@@ -1,8 +1,8 @@
 //! DTB-driven enumeration of virtio-MMIO transport slots.
 //!
-//! The walker visits every operational `virtio,mmio` node, takes its
-//! register window where the CPU reaches it ([`slot_windows`]), then probes
-//! the four-register identifier window through [`MmioRead`]:
+//! The walker visits every operational `virtio,mmio` node whose register
+//! window names a device ([`SlotWindows`]), then probes the four-register
+//! identifier window through [`MmioRead`]:
 //!
 //! ```text
 //!  offset 0x000 : MagicValue   (must equal `"virt"` LE = 0x74726976)
@@ -17,28 +17,10 @@
 
 use tairix_abi::driver::bus::BusDevice;
 use tairix_abi::{DriverError, MmioMapError, MmioMapper, RegisterWindow};
-use tairix_fdt::{placed_nodes, Fdt};
-use tairix_virtio::transport_mmio::{regs, slot_window};
+use tairix_fdt::Fdt;
+use tairix_virtio::transport_mmio::{regs, slot_windows, SlotWindows};
 
 use crate::transport::MmioRead;
-
-/// The register window `(base, length)` of every operational `virtio,mmio`
-/// slot in `dtb`, in document order ([`slot_window`]). A slot it refuses, and
-/// a malformed tree, are [`DriverError::DeviceFault`]: a hostile blob never
-/// under-enumerates.
-pub(crate) fn slot_windows<'a>(
-    dtb: &Fdt<'a>,
-) -> impl Iterator<Item = Result<(u64, u64), DriverError>> + 'a {
-    let mut walk = placed_nodes(dtb);
-    core::iter::from_fn(move || loop {
-        if walk.next()?.is_err() {
-            return Some(Err(DriverError::DeviceFault));
-        }
-        if let Some(window) = slot_window(&walk) {
-            return Some(window);
-        }
-    })
-}
 
 /// Vendor field used in [`BusDevice::vendor`] for virtio-MMIO
 /// transports. Virtio over MMIO does not carry a PCI-style vendor
@@ -51,24 +33,25 @@ pub const VIRTIO_MMIO_DEFAULT_VENDOR: u32 = 0x554D_4551; // "QEMU"
 
 /// The MMIO bus driver instance.
 ///
-/// Bound to a parsed [`Fdt`] (`'dtb`) and a [`MmioRead`] reader; the
-/// type is `pub(crate)` and reached from outside
-/// only via `dyn Bus`.
+/// Bound to a parsed [`Fdt`] (`'dtb`), the windows of its slots and a
+/// [`MmioRead`] reader; reached from outside the crate only via `dyn Bus`.
 pub struct Mmio<'dtb, T: MmioRead> {
     dtb: Fdt<'dtb>,
+    slots: SlotWindows,
     reader: T,
 }
 
 impl<'dtb, T: MmioRead> Mmio<'dtb, T> {
-    /// Construct an [`Mmio`] over a pre-parsed device-tree blob and
-    /// volatile reader.
-    pub const fn new(dtb: Fdt<'dtb>, reader: T) -> Self {
-        Self { dtb, reader }
+    /// Construct an [`Mmio`] over a pre-parsed device-tree blob, the windows
+    /// of its slots ([`SlotWindows::of`]) and a volatile reader.
+    pub const fn new(dtb: Fdt<'dtb>, slots: SlotWindows, reader: T) -> Self {
+        Self { dtb, slots, reader }
     }
 
-    /// Enumerate every populated virtio-MMIO slot into `out`: a slot whose
-    /// node, or an ancestor, is not operational holds no device a consumer
-    /// may use.
+    /// Enumerate every populated virtio-MMIO slot into `out`, in document
+    /// order: a slot whose node, or an ancestor, is not operational holds no
+    /// device a consumer may use, and nor does one whose registers another
+    /// slot names or overlaps.
     ///
     /// # Errors
     ///
@@ -81,7 +64,11 @@ impl<'dtb, T: MmioRead> Mmio<'dtb, T> {
         let mut count = 0usize;
         let mut overflow = false;
         for window in slot_windows(&self.dtb) {
-            let (base, _) = window?;
+            let window = window?;
+            if !self.slots.names_a_device(window) {
+                continue;
+            }
+            let (base, _) = window;
             let read = |offset: usize| self.reader.read32(base + offset as u64);
 
             if read(regs::MAGIC) != regs::MAGIC_VALUE {
@@ -158,7 +145,7 @@ impl<'dtb, T: MmioRead> Mmio<'dtb, T> {
 
     /// Return the length, in bytes, of the register window of the
     /// `virtio,mmio` transport slot whose registers the CPU reaches at
-    /// `base` ([`slot_windows`]).
+    /// `base`, where it names a device ([`SlotWindows::device_at`]).
     ///
     /// The unmapped half of [`Self::map_slot_window`]: the bootstrap-floor
     /// discovery walk records it as a discovered virtio device node's MMIO
@@ -168,17 +155,9 @@ impl<'dtb, T: MmioRead> Mmio<'dtb, T> {
     ///
     /// # Errors
     ///
-    /// * [`DriverError::NotFound`] — no `virtio,mmio` slot's registers are
-    ///   at `base`.
-    /// * [`DriverError::DeviceFault`] — a slot's window met on the way cannot
-    ///   be read (fails closed, like [`Self::enumerate_into`]).
+    /// [`DriverError::NotFound`] — no one `virtio,mmio` slot's registers
+    /// are at `base`.
     pub fn slot_window_len(&self, base: u64) -> Result<u64, DriverError> {
-        for window in slot_windows(&self.dtb) {
-            let (slot_base, length) = window?;
-            if slot_base == base {
-                return Ok(length);
-            }
-        }
-        Err(DriverError::NotFound)
+        self.slots.device_at(base).ok_or(DriverError::NotFound)
     }
 }

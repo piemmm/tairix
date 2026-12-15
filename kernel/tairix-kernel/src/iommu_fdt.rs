@@ -17,9 +17,9 @@ use tairix_fdt::pci::each_pci_host;
 use tairix_fdt::{DmaReach, Fdt, IdMap, IdMapEntry, Node};
 use tairix_log::{Event, Field, FieldValue, Level, Sink};
 use tairix_pci::topology::Topology;
+use tairix_virtio::transport_mmio::{slot_window, SlotWindows};
 
 use crate::boot_hwtree::CollectingHwNodeSink;
-use crate::hwdiscovery::virtio_mmio_slot_base;
 use crate::pci_probe::{log_discovery, Unconfined, UnitTopology};
 
 /// How one host's requester ids reach units.
@@ -717,6 +717,7 @@ pub struct Slot<'a> {
     pub node: Node<'a>,
     /// Its register base.
     pub base: u64,
+    len: u64,
     /// Where its device reaches memory by DMA; [`None`] where its buses map
     /// nothing.
     pub reach: Option<DmaReach>,
@@ -735,11 +736,15 @@ fn slots<'a>(
     let mut walk = emitted(fdt);
     core::iter::from_fn(move || loop {
         let (id, node, stated) = walk.next()?;
-        if let Some(base) = virtio_mmio_slot_base(walk.placed()).filter(|&base| wanted(base)) {
+        let Some(Ok((base, len))) = slot_window(walk.placed()) else {
+            continue;
+        };
+        if wanted(base) {
             return Some(Slot {
                 id,
                 node,
                 base,
+                len,
                 reach: walk.placed().reach(),
                 coherence: stated.unwrap_or(convention),
             });
@@ -748,13 +753,13 @@ fn slots<'a>(
 }
 
 /// The operational slot at `base` in `fdt`, on an architecture whose masters
-/// are `convention` where no node says; [`None`] where no one slot is, as two
-/// slots naming one register window describe no one device.
+/// are `convention` where no node says; [`None`] where no one slot is, as a
+/// slot whose registers another names or overlaps describes no one device
+/// ([`SlotWindows`]), and nor does any slot of a malformed tree.
 #[must_use]
 pub fn slot<'a>(fdt: &Fdt<'a>, base: u64, convention: DmaCoherence) -> Option<Slot<'a>> {
-    let mut at_base = slots(fdt, convention, |at| at == base);
-    let slot = at_base.next()?;
-    at_base.next().is_none().then_some(slot)
+    SlotWindows::of(fdt).ok()?.device_at(base)?;
+    slots(fdt, convention, |at| at == base).next()
 }
 
 /// What the device the virtio-mmio probe finds in each slot masters DMA as:
@@ -788,13 +793,16 @@ impl SlotDma {
     }
 
     fn record(fdt: &Fdt<'_>, nodes: &[HwNode], convention: DmaCoherence) -> Option<Self> {
+        let windows = SlotWindows::of(fdt).ok()?;
         let mut streams = Vec::new();
         let mut undescribed = Vec::new();
         let mut grants = Vec::new();
-        let mut bases = Vec::new();
         for slot in slots(fdt, convention, |_| true) {
-            bases.try_reserve(1).ok()?;
-            bases.push(slot.base);
+            if !windows.names_a_device((slot.base, slot.len)) {
+                undescribed.try_reserve(1).ok()?;
+                undescribed.push(slot.base);
+                continue;
+            }
             for grant in reach_grants(slot.reach.as_ref(), slot.coherence) {
                 grants.try_reserve(1).ok()?;
                 grants.push((slot.base, grant));
@@ -813,17 +821,6 @@ impl SlotDma {
                 undescribed.push(slot.base);
             }
         }
-        // Two slots naming one register window describe no one device.
-        bases.sort_unstable();
-        let mut doubled = Vec::new();
-        for run in bases.chunk_by(|a, b| a == b).filter(|run| run.len() > 1) {
-            doubled.try_reserve(1).ok()?;
-            doubled.push(run[0]);
-        }
-        let single = |base: u64| doubled.binary_search(&base).is_err();
-        grants.retain(|&(base, _)| single(base));
-        undescribed.try_reserve(doubled.len()).ok()?;
-        undescribed.extend_from_slice(&doubled);
         Some(Self {
             streams,
             undescribed: Some(undescribed),
@@ -833,7 +830,7 @@ impl SlotDma {
 
     /// The DMA grants of the device in the slot at `base`, as its buses reach
     /// memory ([`reach_grants`]): none for a slot the tree does not list, one
-    /// whose buses map nothing, or one whose base another slot names too.
+    /// whose buses map nothing, or one naming no device ([`SlotWindows`]).
     pub fn grants(&self, base: u64) -> impl Iterator<Item = HwResource> + '_ {
         self.grants
             .iter()

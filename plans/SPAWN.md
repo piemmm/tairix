@@ -218,8 +218,8 @@ next dispatch — **no separate EL0-frame save area and no new HAL trait**
   locked and never cross-CPU contended. `kthread` supplies the
   `C,S`-monomorphised `suspend_thunk` (reuses `Yielder::suspend`, §2.2),
   which brackets the port's cooperative-park convention only once the
-  thread has entered user mode (`ThreadControl::entered_user`, set by
-  `UserThreadEntry::enter` with interrupts masked just before the entry) —
+  thread has entered user mode (`ThreadControl::entered_user`, set by the
+  trampoline's user entry with interrupts masked just before the entry) —
   before that the thread runs body code with no convention to balance — and
   the public **`reschedule_current(cpu, action) -> bool`** the arch trap
   path and in-kernel blocking primitives call — it lifts the handle out
@@ -236,7 +236,10 @@ next dispatch — **no separate EL0-frame save area and no new HAL trait**
   Kernel kthreads being suspendable is load-bearing: a kthread contending
   on a `SleepLock` whose holder parked across a block-device completion
   wait parks too instead of spinning in-kernel and starving the dispatch
-  loop. New `spawn_user_kthread[_with_stack]` carry the hook.
+  loop. `spawn_user_kthread_with_stack_live` carries the hook. A user
+  kthread's body ends with its entry (`BodyEnd::EnterUser`), and the
+  trampoline drops the body before entering, so nothing it captured
+  outlives it.
 - Either kernel-stack check — a guard violation found as the task switches
   back, or a suspension point off its own stack found before the switch-in —
   stops the kernel with its fatal record, `4012` `kernel stack corrupt`
@@ -266,7 +269,8 @@ producer is wired arch-neutrally:
   wrappers (`Aarch64BinArch`, x86_64 `BinArch`, riscv64 `RiscvBinArch`) and
   the host `TestArch` (new `TestContextSwitch` double) implement it.
 - `InitSpawnCtx::admit_init` now takes a boxed `pre_resume` hook alongside
-  `enter` and admits PID 1 via `spawn_user_kthread` (own kernel stack);
+  `enter` and admits PID 1 via `spawn_user_kthread_with_stack_live` (own
+  kernel stack);
   `kernel_main` drains the boot CPU's run queue until no task is live, then
   halts. The aarch64 `init_spawn` seam builds the `pre_resume` hook over the
   captured `init_root_phys` (`activate_user_root`).
@@ -326,7 +330,7 @@ landed first; the real device/producer wired in a following increment).
   handler copies the path in through the validated `copy_from_user`
   boundary, resolves it, and delegates to the producer; `SpawnCtx`'s
   `HandlerSpawnCtx` impl admits the child **parked**
-  (`spawn_user_kthread*(…, parked = true)`), registers its caps + frozen
+  (`Admission::Parked`), registers its caps + frozen
   address space + streams + limits + grants under the returned id, and only
   then `unpark`s it — so on an SMP machine no core can dispatch the child
   and take its first syscall before that per-task state exists (a Ready

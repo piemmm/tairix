@@ -80,7 +80,7 @@ tairix-font = { path = "../../../lib/font", version = "=0.0.0", features = ["rt"
 tairix-tz = { path = "../../../lib/tz", version = "=0.0.0", features = ["rt"] }
 # The System Information API client the machine configuration is read
 # through, as every surface showing a setting reads it.
-tairix-procinfo = { path = "../../../lib/procinfo", version = "=0.0.0" }
+tairix-procinfo = { path = "../../../lib/procinfo", version = "=0.0.0", features = ["program"] }
 # The time service's record of when the network last set the clock, read
 # through the one codec that writes it.
 tairix-timesync = { path = "../../../lib/timesync", version = "=0.0.0" }

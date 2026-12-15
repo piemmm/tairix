@@ -1299,9 +1299,10 @@ a fill dispatched indirectly with counts one past the device's own, which
 must lose its context; and last the differential corpus (`plans/SHADER.md`
 SH7). The corpus is every instruction the validator admits in a body and
 every `GLSL.std.450` instruction, written with the builder into kernels of
-families — numbers, structure, atomics, barriers, subgroups, images, and a
-draw's fragment stage — whose inputs are words of their buffer, never
-constants, so a device computes each instruction rather than folding it.
+families — numbers, structure, atomics, barriers across many workgroups at
+once, subgroups, images, and a draw's fragment stage — whose inputs are
+words of their buffer, never constants, so a device computes each
+instruction rather than folding it.
 Each word a kernel leaves is held to the software device's within what
 Vulkan states its instruction to (`tairix_gpucheck::Held`: bit for bit, units
 in the last place, or an absolute error), and every input is one whose answer
@@ -1322,8 +1323,8 @@ held to that step, one stating no family that computes to the pinned passes
 or the dispatch past the counts, one stating no four samples of the render
 work's colour to its resolve, one whose counts no count is past to the
 dispatch past them, nor one stating less than a corpus kernel's capabilities,
-formats or features to that kernel: a device serving transfers alone is held
-to its transfers.
+formats, features or workgroup limits to that kernel: a device serving
+transfers alone is held to its transfers.
 
 `gpucheck --present` shows a stated scene instead (`tairix_gpucheck::Scene`):
 an opaque blue ground, a band of colours, a row of checked tiles and the first
@@ -1364,8 +1365,13 @@ the transfers run on a copy engine beside a family running everything and
 each held to the software device's, each kind of difference found where it
 first is, a family's named, every corpus family run on
 the software device alike each time with known answers among them held to
-the specification's values, the corpus to every admitted instruction, and
-each of its inputs to answering alike on every device; the Venus verticals hold the virtio-gpu driver's
+the specification's values, the corpus to every admitted instruction, each
+barrier family's invocations to reading their neighbour's word, each
+family's workgroup memory to what lowering measures, a device whose limits
+cannot hold a family's workgroups not held to it, and each of its inputs to
+answering alike on every device; `tests/integration/v3d_check`
+holds the V3D's driver, run over its GPU model, to the whole work; the Venus
+verticals hold the virtio-gpu driver's
 Venus backend to the same comparison, every step stated, with no translation
 unit and behind one translating the GPU, and the `gpucheck --shader` vertical
 hands it an honest kernel in WGSL and compiled, one reaching past every

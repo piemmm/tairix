@@ -1,19 +1,26 @@
 //! The engine: the one thread that drives the GPU. It runs one job at a time,
 //! making the job's context's domain current first; each of a job's
 //! transfers runs as frames, each a binning job then a rendering job, each
-//! started by its list's end address and answered by its interrupt.
+//! started by its list's end address and answered by its interrupt, and each
+//! dispatch as compute jobs, a slab of its workgroups apiece, each started by
+//! its configuration's first word and answered by its interrupt.
 //!
 //! The V3D's caches sit ahead of its MMU, indexed by device address: every
-//! binning and rendering job begins with them invalidated, so none reads what
-//! another job or context left, and a context is switched away from only
-//! once they are cleaned, so nothing it dirtied is written back through
-//! another's table.
+//! job begins with them invalidated, so none reads what another job or
+//! context left, and a context is switched away from only once they are
+//! cleaned, so nothing it dirtied is written back through another's table.
+//! What a compute job's TMU writes is cleaned back once it ends, before the
+//! CPU reads a count or writes a list and before its job is answered.
 //!
 //! A job the GPU may still be running when it fails is answered at once but
 //! held until a reset has stopped the GPU, so the memory it reaches outlives
-//! every access the GPU makes. A refused reset leaves the GPU untouched, its
-//! domain current: each later job asks for the reset again, losing its
-//! context while it is refused.
+//! every access the GPU makes. Memory and pipelines let go are given back
+//! only while the GPU runs nothing: the kernel confirms a carve gone from the
+//! domain current only once the GPU falls idle, and stops the traffic of one
+//! still busy, which would stop a job mid-flight. A reset stopping work records first what the
+//! GPU's registers and counters read of it. A refused reset leaves the GPU
+//! untouched, its domain current: each later job asks for the reset again,
+//! losing its context while it is refused.
 //!
 //! The GPU's clock is held at its most from a job's start and let rest once
 //! the GPU has idled [`REST_AFTER_NS`].
@@ -26,10 +33,12 @@ use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::DriverError;
 use tairix_dma_barrier::{dma_rmb, dma_wmb};
 use tairix_drvrt::Recorder;
-use tairix_gpu::{Job, JobCommand, Loss, Upkeep};
+use tairix_gpu::{Counts, Job, JobCommand, Loss, Upkeep};
 
-use crate::backend::{Retiring, Shared, V3d, V3dContext};
+use crate::backend::{Retiring, Shared, V3d, V3dContext, V3dMemory};
+use crate::csd::{Slabs, MAX_JOB_BATCHES, MAX_WORKGROUP_COUNT};
 use crate::frame::{transfer_frame, TEXEL_BYTES};
+use crate::hang;
 use crate::platform::{Carve, Platform, Refused, Windows};
 use crate::regs;
 use crate::transfer::{
@@ -79,6 +88,23 @@ pub enum Record {
         /// The clock's refusal.
         reason: DriverError,
     },
+    /// What the GPU's registers read as a reset stops the work it runs,
+    /// recorded ahead of that reset's own record.
+    Probed {
+        /// The work.
+        work: Phase,
+        /// Each of [`hang::PROBES`], `None` where its read was refused.
+        probes: [Option<u32>; hang::PROBES.len()],
+    },
+    /// What the GPU's counters counted of that work, recorded after
+    /// [`Record::Probed`].
+    Counted {
+        /// Each of [`hang::COUNTERS`], `None` where its read was refused.
+        counts: [Option<u32>; hang::COUNTERS.len()],
+        /// The counters that wrapped, a bit each in [`hang::COUNTERS`]'
+        /// order.
+        wrapped: Option<u32>,
+    },
 }
 
 /// Why the GPU was reset.
@@ -118,15 +144,19 @@ enum Pace {
     Idle { since: u64 },
 }
 
-/// What a frame in flight waits for.
+/// What the work in flight waits for.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum Phase {
+pub enum Phase {
+    /// A frame's binning.
     Binning,
+    /// A frame's rendering.
     Rendering,
+    /// A compute job.
+    Computing,
 }
 
 /// Where a job's commands have got to.
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct Cursor {
     command: usize,
     /// A copy's span.
@@ -135,6 +165,8 @@ struct Cursor {
     done: u64,
     /// Whether an update's bytes are in the arena.
     staged: bool,
+    /// A dispatch's slabs still to run, once its counts are read.
+    slabs: Option<Slabs>,
 }
 
 /// The job the GPU runs.
@@ -145,6 +177,16 @@ struct Running<P: Platform> {
     phase: Phase,
     /// Whether the binner's overflow pool went to the frame binning.
     overflowed: bool,
+    /// Whether a compute job ran since the caches were last cleaned.
+    dirty: bool,
+}
+
+/// What the running job puts on the GPU next.
+enum Work {
+    /// A transfer's frame.
+    Frame(TransferFrame),
+    /// A compute job: its configuration, the first word starting it.
+    Dispatch([u32; 7]),
 }
 
 /// How a job failed.
@@ -159,7 +201,7 @@ enum Failure {
 /// What the GPU's answer leaves to do.
 enum After {
     Wait,
-    NextFrame,
+    Advance,
     Fail(Failure),
 }
 
@@ -193,43 +235,66 @@ pub struct Engine<P: Platform, L: Recorder<Record>> {
     stalled: Vec<(P::Domain, Upkeep)>,
     pace: Pace,
     lists: [u8; LISTS_BYTES as usize],
+    /// The most batches a compute job runs.
+    job_batches: u64,
+}
+
+/// The GPU woken for its driver: its clock asked to work, as the bridges a
+/// reset cycles answer only with it running; reset from the hold the kernel
+/// keeps it in; checked a V3D 4.2 of one core; and settled. Its windows, and
+/// the QPUs its core holds.
+///
+/// # Errors
+///
+/// The step that refused: the reset's refusal, or
+/// [`DriverError::Unsupported`] for another GPU or a core stating no QPUs.
+pub(crate) fn wake<P: Platform, L: Recorder<Record>>(
+    platform: &P,
+    log: &mut L,
+) -> Result<(P::Windows, u32), OpenRefused> {
+    if let Err(reason) = platform.pace(true) {
+        log.record(Record::ClockRefused { reason });
+    }
+    let mut windows = platform.reset(None).map_err(|refused| OpenRefused {
+        step: if refused.reset {
+            "gpu: its windows would not map after its reset"
+        } else {
+            "gpu: the kernel would not reset it"
+        },
+        reason: refused.reason,
+    })?;
+    let ident = windows
+        .read(regs::HUB_IDENT1)
+        .map_err(OpenRefused::at("gpu: its identity could not be read"))?;
+    let (version, cores) = regs::ident(ident);
+    if version != regs::VERSION || cores != 1 {
+        return Err(OpenRefused {
+            step: "gpu: it is no V3D 4.2 of one core",
+            reason: DriverError::Unsupported,
+        });
+    }
+    let qpus = windows
+        .read(regs::CTL_IDENT1)
+        .map(regs::qpus)
+        .map_err(OpenRefused::at(
+            "gpu: its core's identity could not be read",
+        ))?;
+    if qpus == 0 {
+        return Err(OpenRefused {
+            step: "gpu: its core states no QPUs",
+            reason: DriverError::Unsupported,
+        });
+    }
+    settle(&mut windows).map_err(OpenRefused::at("gpu: its interrupts would not settle"))?;
+    Ok((windows, qpus))
 }
 
 impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
-    /// The engine for the backend sharing `shared`: the GPU reset, which the
-    /// kernel holds it in until its driver asks, and checked a V3D 4.2 of one
-    /// core. Its clock works from the reset, whose bridges answer only with it
-    /// running.
-    ///
-    /// # Errors
-    ///
-    /// The step that refused: the reset's refusal, or
-    /// [`DriverError::Unsupported`] for another GPU.
-    pub(crate) fn open(shared: Arc<Shared<P>>, mut log: L) -> Result<Self, OpenRefused> {
-        if let Err(reason) = shared.platform.pace(true) {
-            log.record(Record::ClockRefused { reason });
-        }
-        let mut windows = shared.platform.reset(None).map_err(|refused| OpenRefused {
-            step: if refused.reset {
-                "gpu: its windows would not map after its reset"
-            } else {
-                "gpu: the kernel would not reset it"
-            },
-            reason: refused.reason,
-        })?;
-        let ident = windows
-            .read(regs::HUB_IDENT1)
-            .map_err(OpenRefused::at("gpu: its identity could not be read"))?;
-        let (version, cores) = regs::ident(ident);
-        if version != regs::VERSION || cores != 1 {
-            return Err(OpenRefused {
-                step: "gpu: it is no V3D 4.2 of one core",
-                reason: DriverError::Unsupported,
-            });
-        }
-        settle(&mut windows).map_err(OpenRefused::at("gpu: its interrupts would not settle"))?;
+    /// The engine for the backend sharing `shared`, over the GPU [`wake`]
+    /// answered `windows` of.
+    pub(crate) fn new(shared: Arc<Shared<P>>, log: L, windows: P::Windows) -> Self {
         let since = shared.platform.now_ns();
-        Ok(Self {
+        Self {
             shared,
             gpu: Gpu::Up {
                 windows,
@@ -240,19 +305,32 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
             stalled: Vec::new(),
             pace: Pace::Idle { since },
             lists: [0; LISTS_BYTES as usize],
-        })
+            job_batches: MAX_JOB_BATCHES,
+        }
+    }
+
+    /// The same engine, each compute job running at most `batches`, so a
+    /// test's dispatch runs as several.
+    #[cfg(test)]
+    pub(crate) const fn with_job_batches(mut self, batches: u64) -> Self {
+        self.job_batches = batches;
+        self
     }
 
     /// Do what can be done now: take the GPU's answer, let a lost context's
-    /// job go, end the domains of contexts gone, start the next job, and let
-    /// the clock of a GPU long idle rest.
+    /// job go, give back what was let go while the GPU runs nothing, end the
+    /// domains of contexts gone, start the next job, and let the clock of a
+    /// GPU long idle rest.
     pub fn step(&mut self) {
         match self.answer() {
             After::Wait => {}
-            After::NextFrame => self.next_frame(),
+            After::Advance => self.advance(),
             After::Fail(failure) => self.fail(failure),
         }
         self.drop_lost();
+        if self.quiet() {
+            self.release();
+        }
         self.retire();
         if !self.busy() {
             self.start();
@@ -269,6 +347,21 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
             self.gpu,
             Gpu::Up {
                 running: Some(_),
+                ..
+            }
+        )
+    }
+
+    /// Whether the GPU runs nothing: no job, and none a refused reset left it
+    /// perhaps running.
+    const fn quiet(&self) -> bool {
+        !matches!(
+            self.gpu,
+            Gpu::Up {
+                running: Some(_),
+                ..
+            } | Gpu::Down {
+                doomed: Some(_),
                 ..
             }
         )
@@ -297,10 +390,11 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
         &self.shared.platform
     }
 
-    /// Reset the GPU for `why`, answering whether it came back. A job it runs
-    /// is doomed: answered, it is held while a refusal leaves the GPU as it
-    /// was. Once reset the GPU runs nothing, so a doomed job goes and no
-    /// domain is current however its windows then fare.
+    /// Reset the GPU for `why`, answering whether it came back. What the GPU
+    /// reads of a job it runs is recorded first, and the job is doomed:
+    /// answered, it is held while a refusal leaves the GPU as it was. Once
+    /// reset the GPU runs nothing, so a doomed job goes and no domain is
+    /// current however its windows then fare.
     fn reset(&mut self, why: ResetCause) -> bool {
         let down = Gpu::Down {
             why,
@@ -308,7 +402,17 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
             doomed: None,
         };
         let (windows, mut doomed) = match core::mem::replace(&mut self.gpu, down) {
-            Gpu::Up { windows, running } => (Some(windows), running.map(|running| running.job)),
+            Gpu::Up { windows, running } => {
+                if let Some(running) = &running {
+                    self.log.record(Record::Probed {
+                        work: running.phase,
+                        probes: hang::probe(&windows),
+                    });
+                    let (counts, wrapped) = hang::count(&windows);
+                    self.log.record(Record::Counted { counts, wrapped });
+                }
+                (Some(windows), running.map(|running| running.job))
+            }
             Gpu::Down { kept, doomed, .. } => (kept, doomed),
         };
         let reset = self.shared.platform.reset(windows).and_then(|mut windows| {
@@ -380,7 +484,7 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
         }
     }
 
-    /// Take the GPU's answer to the frame in flight. One raised while none
+    /// Take the GPU's answer to the work in flight. One raised while none
     /// is, which no job asks, is cleared so the line cannot storm.
     fn answer(&mut self) -> After {
         let Gpu::Up { windows, running } = &mut self.gpu else {
@@ -420,7 +524,7 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
         }
         match (
             running.phase,
-            served & (regs::INT_FLDONE | regs::INT_FRDONE),
+            served & (regs::INT_FLDONE | regs::INT_FRDONE | regs::INT_CSDDONE),
         ) {
             (_, 0) => After::Wait,
             (Phase::Binning, regs::INT_FLDONE) => {
@@ -437,8 +541,9 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
             (Phase::Rendering, regs::INT_FRDONE) => {
                 // What the frame stored is read only after its answer.
                 dma_rmb();
-                After::NextFrame
+                After::Advance
             }
+            (Phase::Computing, regs::INT_CSDDONE) => After::Advance,
             _ => fault,
         }
     }
@@ -465,6 +570,17 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
             if let Some(job) = job {
                 job.finish(Err(Loss::Overran));
             }
+        }
+    }
+
+    /// Give back what memories and pipelines let go, a context among them
+    /// retiring as its last goes.
+    fn release(&self) {
+        loop {
+            let Some(released) = self.shared.work.lock().released.pop() else {
+                return;
+            };
+            drop(released);
         }
     }
 
@@ -552,8 +668,9 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
             lists: Lists::default(),
             phase: Phase::Binning,
             overflowed: false,
+            dirty: false,
         });
-        self.next_frame();
+        self.advance();
     }
 
     /// Hold the clock at its most, unless it is already.
@@ -618,31 +735,17 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
         Ok(())
     }
 
-    /// Write the TMU's combined writes and the L2T's dirty lines back, each
-    /// waited for within its budget, or answer why the GPU must be reset
-    /// instead.
+    /// Clean the caches, or answer why the GPU must be reset instead.
     fn clean(&mut self) -> Result<(), ResetCause> {
-        let platform = &self.shared.platform;
-        let windows = match &mut self.gpu {
-            Gpu::Up { windows, .. } => windows,
-            Gpu::Down { why, .. } => return Err(*why),
-        };
-        let deadline = platform.now_ns().saturating_add(CLEAN_BUDGET_NS);
-        let write = |windows: &mut P::Windows, value| {
-            windows
-                .write(regs::CTL_L2TCACTL, value)
-                .map_err(|_| ResetCause::Fault)
-        };
-        settled(platform, windows, regs::L2TCACTL_L2TFLS, deadline)?;
-        write(windows, regs::L2TCACTL_TMUWCF)?;
-        settled(platform, windows, regs::L2TCACTL_TMUWCF, deadline)?;
-        write(windows, regs::L2TCACTL_L2TFLS | regs::L2TCACTL_CLEAN)?;
-        settled(platform, windows, regs::L2TCACTL_L2TFLS, deadline)
+        match &mut self.gpu {
+            Gpu::Up { windows, .. } => clean_caches(&self.shared.platform, windows),
+            Gpu::Down { why, .. } => Err(*why),
+        }
     }
 
-    /// Start the running job's next frame, or answer the job once it has
-    /// none left.
-    fn next_frame(&mut self) {
+    /// Start the running job's next work, or answer the job once it has none
+    /// left.
+    fn advance(&mut self) {
         match self.kick_next() {
             Ok(true) => {}
             Ok(false) => {
@@ -656,9 +759,9 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
         }
     }
 
-    /// Write the running job's next frame's lists and start its binning,
-    /// answering whether it had one. Between frames the GPU runs nothing, so
-    /// a job the watchdog lost goes with no reset.
+    /// Start the running job's next work — a frame's binning, its lists
+    /// written, or a compute job — answering whether it had any. Between them
+    /// the GPU runs nothing, so a job the watchdog lost goes with no reset.
     fn kick_next(&mut self) -> Result<bool, Failure> {
         let Gpu::Up {
             windows,
@@ -667,35 +770,59 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
         else {
             return Ok(false);
         };
+        if running.dirty {
+            clean_caches(&self.shared.platform, windows).map_err(Failure::Reset)?;
+            running.dirty = false;
+            // What the TMU wrote is read only once it is cleaned.
+            dma_rmb();
+        }
         if running.job.context().lost.load(Ordering::Acquire) {
             return Err(Failure::Lost(Loss::Overran));
         }
         let lost = Failure::Lost(Loss::Fault);
         let own = running.job.context().own().ok_or(lost)?;
         let arena = own.arena.address();
-        let Some(frame) =
-            next(&running.job, &mut running.cursor, &own.arena).map_err(Failure::Lost)?
+        let Some(work) = next(
+            &running.job,
+            &mut running.cursor,
+            &own.arena,
+            self.job_batches,
+        )
+        .map_err(Failure::Lost)?
         else {
             return Ok(false);
         };
-        let lists = write_lists(&frame, arena, &mut self.lists).map_err(|_| lost)?;
-        let written = self.lists.get(..lists.len).ok_or(lost)?;
-        own.arena
-            .write(LISTS_OFFSET as usize, written)
-            .map_err(|_| lost)?;
-        running.lists = lists;
-        running.phase = Phase::Binning;
-        running.overflowed = false;
-        // The lists, and what an update staged, reach memory before the GPU
-        // is told to read them.
-        dma_wmb();
-        kick_binning(windows, arena, lists).map_err(|_| Failure::Reset(ResetCause::Fault))?;
+        let kicked = match work {
+            Work::Frame(frame) => {
+                let lists = write_lists(&frame, arena, &mut self.lists).map_err(|_| lost)?;
+                let written = self.lists.get(..lists.len).ok_or(lost)?;
+                own.arena
+                    .write(LISTS_OFFSET as usize, written)
+                    .map_err(|_| lost)?;
+                running.lists = lists;
+                running.phase = Phase::Binning;
+                running.overflowed = false;
+                // The lists, and what an update staged, reach memory before
+                // the GPU is told to read them.
+                dma_wmb();
+                kick_binning(windows, arena, lists)
+            }
+            Work::Dispatch(config) => {
+                running.phase = Phase::Computing;
+                running.dirty = true;
+                // The stream's values and the push constants' copy reach
+                // memory before the GPU is told to read them.
+                dma_wmb();
+                kick_dispatch(windows, config)
+            }
+        };
+        kicked.map_err(|_| Failure::Reset(ResetCause::Fault))?;
         Ok(true)
     }
 }
 
 /// Set the GPU's invariant state after a reset: every L2T flush whole, the
-/// interrupts it serves alone open, none pending.
+/// interrupts it serves alone open, none pending, and its counters counting.
 fn settle<W: Windows>(windows: &mut W) -> Result<(), DriverError> {
     windows.write(regs::CTL_L2TFLSTA, 0)?;
     windows.write(regs::CTL_L2TFLEND, u32::MAX)?;
@@ -704,7 +831,8 @@ fn settle<W: Windows>(windows: &mut W) -> Result<(), DriverError> {
     windows.write(regs::CTL_INT_CLR, regs::INT_ALL)?;
     // The MMU's are the kernel's, and the TFU runs nothing yet.
     windows.write(regs::HUB_INT_MSK_SET, regs::HUB_INT_ALL)?;
-    windows.write(regs::HUB_INT_CLR, regs::HUB_INT_ALL)
+    windows.write(regs::HUB_INT_CLR, regs::HUB_INT_ALL)?;
+    hang::arm(windows)
 }
 
 /// Whether a refused switch is one a reset puts right: the GPU's traffic
@@ -732,6 +860,25 @@ fn end<P: Platform, L: Recorder<Record>>(platform: &P, log: &mut L, domain: &P::
             false
         }
     }
+}
+
+/// Write the TMU's combined writes and the L2T's dirty lines back, each
+/// waited for within its budget, or answer why the GPU must be reset instead.
+pub(crate) fn clean_caches<P: Platform>(
+    platform: &P,
+    windows: &mut P::Windows,
+) -> Result<(), ResetCause> {
+    let deadline = platform.now_ns().saturating_add(CLEAN_BUDGET_NS);
+    let write = |windows: &mut P::Windows, value| {
+        windows
+            .write(regs::CTL_L2TCACTL, value)
+            .map_err(|_| ResetCause::Fault)
+    };
+    settled(platform, windows, regs::L2TCACTL_L2TFLS, deadline)?;
+    write(windows, regs::L2TCACTL_TMUWCF)?;
+    settled(platform, windows, regs::L2TCACTL_TMUWCF, deadline)?;
+    write(windows, regs::L2TCACTL_L2TFLS | regs::L2TCACTL_CLEAN)?;
+    settled(platform, windows, regs::L2TCACTL_L2TFLS, deadline)
 }
 
 /// Wait for the L2T to drop `bit`, a bounded handshake: spun on for
@@ -772,7 +919,8 @@ pub(crate) fn invalidate<W: Windows>(windows: &mut W) -> Result<(), DriverError>
     windows.write(regs::CTL_SLCACTL, regs::SLCACTL_ALL)
 }
 
-/// Start binning `lists`' frame, its tile memory in the arena at `arena`.
+/// Start binning `lists`' frame, its tile memory in the arena at `arena`, the
+/// caches invalidated and the counters zeroed first.
 pub(crate) fn kick_binning<W: Windows>(
     windows: &mut W,
     arena: u32,
@@ -780,6 +928,7 @@ pub(crate) fn kick_binning<W: Windows>(
 ) -> Result<(), DriverError> {
     let at = |offset| arena_address(arena, offset).map_err(|_| DriverError::OutOfRange);
     invalidate(windows)?;
+    hang::zero(windows)?;
     // No overflow pool a previous frame was given.
     windows.write(regs::PTB_BPOS, 0)?;
     windows.write(regs::CLE_CT0QMA, at(TILE_ALLOC_OFFSET)?)?;
@@ -787,6 +936,20 @@ pub(crate) fn kick_binning<W: Windows>(
     windows.write(regs::CLE_CT0QTS, at(TILE_STATE_OFFSET)? | regs::QTS_ENABLE)?;
     windows.write(regs::CLE_CT0QBA, lists.bin.0)?;
     windows.write(regs::CLE_CT0QEA, lists.bin.1)
+}
+
+/// Start the compute job `config` states, the caches invalidated and the
+/// counters zeroed first: its first word, written last, starts it.
+pub(crate) fn kick_dispatch<W: Windows>(
+    windows: &mut W,
+    config: [u32; 7],
+) -> Result<(), DriverError> {
+    invalidate(windows)?;
+    hang::zero(windows)?;
+    for (&reg, &word) in regs::CSD_QUEUED_CFG.iter().zip(&config).skip(1) {
+        windows.write(reg, word)?;
+    }
+    windows.write(regs::CSD_QUEUED_CFG[0], config[0])
 }
 
 /// What a command's piece at a cursor moves: its bytes, where they land, and
@@ -797,14 +960,17 @@ struct Piece {
     source: Source,
 }
 
-/// The next frame of `job` from `cursor`, which it moves past the frame, an
-/// update's bytes staged into `arena` as its first frame is made; `None` once
+/// The next work of `job` from `cursor`, which it moves past the work: a
+/// transfer's frame, an update's bytes staged into `arena` as its first frame
+/// is made, or a compute job of at most `job_batches`, a dispatch's counts
+/// read and its stream's values written as its first job is made. `None` once
 /// every command is done.
 fn next<P: Platform>(
     job: &Job<V3d<P>>,
     cursor: &mut Cursor,
     arena: &P::Carve,
-) -> Result<Option<TransferFrame>, Loss> {
+    job_batches: u64,
+) -> Result<Option<Work>, Loss> {
     let commands = job.commands();
     loop {
         let Some(command) = commands.get(cursor.command) else {
@@ -814,8 +980,8 @@ fn next<P: Platform>(
             JobCommand::Copy { src, dst, spans } => match spans.get(cursor.span) {
                 Some(span) => Some(Piece {
                     len: span.len,
-                    dst: device(&dst.carve, span.dst)?,
-                    source: Source::Texels(device(&src.carve, span.src)?),
+                    dst: device(dst, span.dst)?,
+                    source: Source::Texels(device(src, span.src)?),
                 }),
                 None => None,
             },
@@ -826,7 +992,7 @@ fn next<P: Platform>(
                 word,
             } if cursor.span == 0 => Some(Piece {
                 len: size,
-                dst: device(&dst.carve, offset)?,
+                dst: device(dst, offset)?,
                 source: Source::Word(word),
             }),
             JobCommand::Update { dst, offset, data } if cursor.span == 0 => {
@@ -840,13 +1006,43 @@ fn next<P: Platform>(
                     arena_address(arena.address(), STAGING_OFFSET).map_err(|_| Loss::Fault)?;
                 Some(Piece {
                     len: data.len() as u64,
-                    dst: device(&dst.carve, offset)?,
+                    dst: device(dst, offset)?,
                     source: Source::Texels(staged),
                 })
             }
             JobCommand::Fill { .. } | JobCommand::Update { .. } => None,
-            // The device states no work but transfers.
-            _ => return Err(Loss::Fault),
+            JobCommand::Dispatch {
+                pipeline,
+                sets,
+                push,
+                counts,
+            } => {
+                if cursor.slabs.is_none() {
+                    let counts = match counts {
+                        Counts::Direct(counts) => counts,
+                        Counts::Indirect { memory, offset } => indirect(memory, offset)?,
+                    };
+                    if counts.iter().any(|&count| count > MAX_WORKGROUP_COUNT) {
+                        return Err(Loss::Fault);
+                    }
+                    // A dispatch of no workgroups runs no job.
+                    if !counts.contains(&0) {
+                        cursor.slabs = Some(
+                            Slabs::new(counts, pipeline.most(job_batches)).ok_or(Loss::Fault)?,
+                        );
+                        pipeline.supply(sets, push, counts)?;
+                    }
+                }
+                if let Some(slab) = cursor.slabs.as_mut().and_then(Iterator::next) {
+                    return Ok(Some(Work::Dispatch(pipeline.job(&slab)?)));
+                }
+                None
+            }
+            // The device states no images and no drawing.
+            JobCommand::BufferImage { .. }
+            | JobCommand::CopyImage { .. }
+            | JobCommand::ClearImage { .. }
+            | JobCommand::Pass { .. } => return Err(Loss::Fault),
         };
         let Some(Piece { len, dst, source }) = piece else {
             *cursor = Cursor {
@@ -857,11 +1053,8 @@ fn next<P: Platform>(
         };
         let remaining = len.saturating_sub(cursor.done);
         if remaining == 0 {
-            *cursor = Cursor {
-                span: cursor.span + 1,
-                done: 0,
-                ..*cursor
-            };
+            cursor.span += 1;
+            cursor.done = 0;
             continue;
         }
         let (width, height) =
@@ -874,12 +1067,29 @@ fn next<P: Platform>(
         };
         let frame = TransferFrame::new(width, height, advance(dst)?, source).ok_or(Loss::Fault)?;
         cursor.done += frame.bytes();
-        return Ok(Some(frame));
+        return Ok(Some(Work::Frame(frame)));
     }
 }
 
-/// The device address `offset` into `carve`.
-fn device<C: Carve>(carve: &C, offset: u64) -> Result<u32, Loss> {
+/// The workgroup counts at `offset` into `memory`: three little-endian words.
+fn indirect<P: Platform>(memory: &V3dMemory<P>, offset: u64) -> Result<[u32; 3], Loss> {
+    let mut bytes = [0u8; 12];
+    let offset = usize::try_from(offset).map_err(|_| Loss::Fault)?;
+    memory
+        .carve()
+        .ok_or(Loss::Fault)?
+        .read(offset, &mut bytes)
+        .map_err(|_| Loss::Fault)?;
+    let mut counts = [0u32; 3];
+    for (count, word) in counts.iter_mut().zip(bytes.as_chunks::<4>().0) {
+        *count = u32::from_le_bytes(*word);
+    }
+    Ok(counts)
+}
+
+/// The device address `offset` into `memory`.
+fn device<P: Platform>(memory: &V3dMemory<P>, offset: u64) -> Result<u32, Loss> {
+    let carve = memory.carve().ok_or(Loss::Fault)?;
     u32::try_from(offset)
         .ok()
         .and_then(|offset| carve.address().checked_add(offset))
@@ -889,3 +1099,7 @@ fn device<C: Carve>(carve: &C, offset: u64) -> Result<u32, Loss> {
 #[cfg(test)]
 #[path = "engine_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "engine_compute_tests.rs"]
+mod compute_tests;

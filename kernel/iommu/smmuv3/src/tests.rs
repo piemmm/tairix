@@ -321,6 +321,7 @@ fn streams_far_apart_each_link_their_own_second_level_table() {
                 order: 0,
             }],
             0,
+            Access::READ_WRITE,
         )
         .unwrap();
     for stream in [0x0001, 0x0002, 0xFF40] {
@@ -703,6 +704,7 @@ fn a_narrow_output_s_domains_start_at_level_1_over_concatenated_tables() {
                     order: 0,
                 }],
                 0,
+                Access::READ_WRITE,
             )
             .unwrap();
         assert!(

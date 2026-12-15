@@ -518,6 +518,7 @@ fn check_entries(program: &Program, layout: &Layout<'_>) -> Result<(), Refusal> 
             | Uniform::PushAddress
             | Uniform::PushRange
             | Uniform::Workgroups(_)
+            | Uniform::WorkgroupBase(_)
             | Uniform::WorkgroupMemory
             | Uniform::Scratch
             | Uniform::ScratchStride

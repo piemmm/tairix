@@ -5,6 +5,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use tairix_abi::blkio::FaultDomainState;
+use tairix_abi::driver::DmaAccess;
 use tairix_abi::{
     DmaCoherence, Errno, HwDeviceClass, HwResource, IommuGroup, MsiAllocation, HW_NODE_ROOT_ID,
 };
@@ -348,7 +349,7 @@ fn a_carve_is_reachable_through_its_owner_s_domain_alone() {
         "blocked until owned"
     );
     let iova = translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     assert_eq!(model.access(STREAM, iova + 8, true), Some(0x8000_0008));
     assert_eq!(model.access(0x0018, iova, true), None, "another stream");
@@ -356,6 +357,19 @@ fn a_carve_is_reachable_through_its_owner_s_domain_alone() {
         iova, 0x8000_0000,
         "the device is handed an IOVA, not the frame"
     );
+}
+
+/// A carve its device may only read is mapped so: what it runs from cannot
+/// be rewritten by what it runs.
+#[test]
+fn a_read_only_carve_is_read_and_never_written() {
+    let (model, tree) = rig!(Behaviour::Correct);
+    let translation = started(model, tree, Vec::new());
+    let iova = translation
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::Read)
+        .unwrap();
+    assert_eq!(model.access(STREAM, iova + 8, false), Some(0x8000_0008));
+    assert_eq!(model.access(STREAM, iova + 8, true), None, "written");
 }
 
 /// No carve is handed an IOVA a PCI segment decodes, where its device's DMA
@@ -367,7 +381,14 @@ fn no_carve_lands_where_a_pci_segment_decodes() {
     let (model, tree) = rig!(Behaviour::Correct);
     let free = started(model, tree, Vec::new());
     let iova = free
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 1 << 32)
+        .map(
+            DEVICE,
+            1,
+            0,
+            &[block(0x8000_0000)],
+            1 << 32,
+            DmaAccess::ReadWrite,
+        )
         .unwrap();
     assert!(
         window.contains(&iova),
@@ -380,7 +401,14 @@ fn no_carve_lands_where_a_pci_segment_decodes() {
         0xD000_0000..0xFFF1_0000,
     ]);
     let iova = avoiding
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 1 << 32)
+        .map(
+            DEVICE,
+            1,
+            0,
+            &[block(0x8000_0000)],
+            1 << 32,
+            DmaAccess::ReadWrite,
+        )
         .unwrap();
     assert!(iova + 0x1000 <= window.start, "{iova:#x}");
     assert_eq!(avoiding.peers, [window], "widened to pages and joined");
@@ -397,7 +425,14 @@ fn a_carve_of_several_blocks_is_one_run_of_its_domain() {
         order: 1,
     };
     let iova = translation
-        .map(DEVICE, 1, 0, &[large, block(0x9000_0000)], 0)
+        .map(
+            DEVICE,
+            1,
+            0,
+            &[large, block(0x9000_0000)],
+            0,
+            DmaAccess::ReadWrite,
+        )
         .unwrap();
     assert_eq!(model.access(STREAM, iova + 8, true), Some(0x8000_0008));
     assert_eq!(model.access(STREAM, iova + 0x1008, true), Some(0x8000_1008));
@@ -418,7 +453,7 @@ fn revocation_blocks_the_stream_and_leaves_every_carve_unreachable() {
     let (model, tree) = rig!(Behaviour::Correct);
     let translation = started(model, tree, Vec::new());
     let iova = translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     assert!(translation.revoke(DEVICE, 1));
     assert_eq!(model.access(STREAM, iova, true), None);
@@ -432,16 +467,16 @@ fn a_successor_gets_a_fresh_domain_and_its_predecessor_stays_unreachable() {
     let (model, tree) = rig!(Behaviour::Correct);
     let translation = started(model, tree, Vec::new());
     let first = translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     translation.revoke(DEVICE, 1);
     let second = translation
-        .map(DEVICE, 2, 0, &[block(0x9000_0000)], 0)
+        .map(DEVICE, 2, 0, &[block(0x9000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     assert_eq!(model.access(STREAM, second, false), Some(0x9000_0000));
     assert_eq!(translation.unmap(DEVICE, 1, 0, first), Ok(()));
     assert_eq!(
-        translation.map(DEVICE, 1, 0, &[block(0x8000_0000)], 0),
+        translation.map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite),
         Err(DmaError::DeviceGone),
         "a revoked generation carves nothing more"
     );
@@ -452,10 +487,10 @@ fn an_owner_never_revoked_is_retired_before_its_successor_carves() {
     let (model, tree) = rig!(Behaviour::Correct);
     let translation = started(model, tree, Vec::new());
     let first = translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     translation
-        .map(DEVICE, 2, 0, &[block(0x9000_0000)], 0)
+        .map(DEVICE, 2, 0, &[block(0x9000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     assert_eq!(model.domains(), 1);
     assert_eq!(
@@ -471,7 +506,7 @@ fn an_unmap_is_confirmed_and_a_second_is_harmless() {
     let (model, tree) = rig!(Behaviour::Correct);
     let translation = started(model, tree, Vec::new());
     let iova = translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     assert!(model.access(STREAM, iova, false).is_some());
     assert_eq!(translation.unmap(DEVICE, 1, 0, iova), Ok(()));
@@ -484,7 +519,7 @@ fn an_unconfirmed_revocation_keeps_its_generation_unconfirmed_for_good() {
     let (model, tree) = rig!(Behaviour::UnconfirmedBlock);
     let translation = started(model, tree, Vec::new());
     let iova = translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     assert!(!translation.revoke(DEVICE, 1));
     assert_eq!(
@@ -498,11 +533,11 @@ fn a_revoked_generation_carves_nothing_more() {
     let (model, tree) = rig!(Behaviour::Correct);
     let translation = started(model, tree, Vec::new());
     translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     translation.revoke(DEVICE, 1);
     assert_eq!(
-        translation.map(DEVICE, 1, 0, &[block(0x9000_0000)], 0),
+        translation.map(DEVICE, 1, 0, &[block(0x9000_0000)], 0, DmaAccess::ReadWrite),
         Err(DmaError::DeviceGone)
     );
     assert_eq!(model.attached(STREAM), None, "no domain was made for it");
@@ -513,11 +548,11 @@ fn an_unconfirmed_end_takes_no_successor() {
     let (model, tree) = rig!(Behaviour::UnconfirmedBlock);
     let translation = started(model, tree, Vec::new());
     let iova = translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     translation.revoke(DEVICE, 1);
     assert_eq!(
-        translation.map(DEVICE, 2, 0, &[block(0x9000_0000)], 0),
+        translation.map(DEVICE, 2, 0, &[block(0x9000_0000)], 0, DmaAccess::ReadWrite),
         Err(DmaError::Translation),
         "refused before it maps, so its block is free to go back"
     );
@@ -533,10 +568,17 @@ fn the_kernel_s_own_device_takes_no_driver() {
     let (model, tree) = rig!(Behaviour::Correct);
     let translation = started(model, tree, Vec::new());
     let iova = translation
-        .map(DEVICE, KERNEL_OWNER, 0, &[block(0x8000_0000)], 0)
+        .map(
+            DEVICE,
+            KERNEL_OWNER,
+            0,
+            &[block(0x8000_0000)],
+            0,
+            DmaAccess::ReadWrite,
+        )
         .unwrap();
     assert_eq!(
-        translation.map(DEVICE, 1, 0, &[block(0x9000_0000)], 0),
+        translation.map(DEVICE, 1, 0, &[block(0x9000_0000)], 0, DmaAccess::ReadWrite),
         Err(DmaError::KernelOwned)
     );
     assert!(translation.revoke(DEVICE, 1));
@@ -552,14 +594,14 @@ fn a_removed_node_is_forgotten_and_its_carves_are_unreachable() {
     let (model, tree) = rig!(Behaviour::Correct);
     let translation = started(model, tree, Vec::new());
     let iova = translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     tree.drop_node(DEVICE);
     assert!(translation.forget(DEVICE));
     assert_eq!(model.access(STREAM, iova, true), None);
     assert_eq!(translation.unmap(DEVICE, 1, 0, iova), Ok(()));
     assert_eq!(
-        translation.map(DEVICE, 1, 0, &[block(0x9000_0000)], 0),
+        translation.map(DEVICE, 1, 0, &[block(0x9000_0000)], 0, DmaAccess::ReadWrite),
         Err(DmaError::DeviceGone)
     );
     assert_eq!(translation.reserve(DEVICE), Err(DmaError::DeviceGone));
@@ -570,7 +612,7 @@ fn a_removed_node_whose_end_is_unconfirmed_stays_recorded() {
     let (model, tree) = rig!(Behaviour::UnconfirmedBlock);
     let translation = started(model, tree, Vec::new());
     let iova = translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     tree.drop_node(DEVICE);
     assert!(!translation.forget(DEVICE), "the unit could not confirm it");
@@ -607,10 +649,12 @@ fn a_failed_adoption_gives_every_stream_its_firmware_windows_back() {
     // A tree whose groups disagree on who shares a stream: the unit itself
     // still refuses the second owner the stream.
     tree.add(&grouped(9, shared, shared));
-    translation.map(9, 1, 0, &[block(0x9000_0000)], 0).unwrap();
+    translation
+        .map(9, 1, 0, &[block(0x9000_0000)], 0, DmaAccess::ReadWrite)
+        .unwrap();
 
     assert_eq!(
-        translation.map(8, 1, 0, &[block(0x8000_0000)], 0),
+        translation.map(8, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite),
         Err(DmaError::Translation),
         "a stream another owner holds"
     );
@@ -631,7 +675,7 @@ fn a_node_the_unit_has_no_endpoint_for_carves_nothing() {
     let translation = started(model, tree, Vec::new());
     tree.add(&grouped(8, ALIASED + 1, ALIASED + 1));
     assert_eq!(
-        translation.map(8, 1, 0, &[block(0x8000_0000)], 0),
+        translation.map(8, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite),
         Err(DmaError::Translation)
     );
     let mut aliased = HwNode::new(9, HW_NODE_ROOT_ID, HwDeviceClass::Storage);
@@ -647,7 +691,9 @@ fn a_node_the_unit_has_no_endpoint_for_carves_nothing() {
         )))
         .unwrap();
     tree.add(&aliased);
-    let iova = translation.map(9, 1, 0, &[block(0x9000_0000)], 0).unwrap();
+    let iova = translation
+        .map(9, 1, 0, &[block(0x9000_0000)], 0, DmaAccess::ReadWrite)
+        .unwrap();
     assert_eq!(model.access(ALIASED - 1, iova, true), Some(0x9000_0000));
 }
 
@@ -663,7 +709,7 @@ fn firmware_windows_stay_reachable_before_during_and_after_an_owner() {
         "before an owner"
     );
     let iova = translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     assert_eq!(
         model.access(STREAM, inside, true),
@@ -695,7 +741,7 @@ fn a_firmware_window_keeps_only_the_access_firmware_allows() {
     assert_eq!(model.access(STREAM, inside, false), Some(inside));
     assert_eq!(model.access(STREAM, inside, true), None, "before an owner");
     translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     assert_eq!(model.access(STREAM, inside, false), Some(inside));
     assert_eq!(model.access(STREAM, inside, true), None, "under the owner");
@@ -728,7 +774,14 @@ fn a_node_s_doorbell_takes_its_writes_in_its_domain_and_nothing_else() {
         "a node with no owner reaches no doorbell"
     );
     let iova = translation
-        .map(DOORBELLED, 1, 0, &[block(0x8000_0000)], 0)
+        .map(
+            DOORBELLED,
+            1,
+            0,
+            &[block(0x8000_0000)],
+            0,
+            DmaAccess::ReadWrite,
+        )
         .unwrap();
     assert_eq!(model.access(DOORBELLED_STREAM, inside, true), Some(inside));
     assert_eq!(
@@ -754,7 +807,14 @@ fn a_doorbell_is_readable_too_where_the_unit_grants_no_write_alone() {
     let translation = started(model, tree, Vec::new());
     tree.add(&doorbelled_node());
     translation
-        .map(DOORBELLED, 1, 0, &[block(0x8000_0000)], 0)
+        .map(
+            DOORBELLED,
+            1,
+            0,
+            &[block(0x8000_0000)],
+            0,
+            DmaAccess::ReadWrite,
+        )
         .unwrap();
     let inside = DOORBELL.start + 0x40;
     assert_eq!(model.access(DOORBELLED_STREAM, inside, true), Some(inside));
@@ -792,7 +852,14 @@ fn a_unit_intercepting_messages_keeps_the_doorbell_clear_and_confines_the_node()
         "a node naming no stream"
     );
     let iova = translation
-        .map(DOORBELLED, 1, 0, &[block(0x8000_0000)], 0)
+        .map(
+            DOORBELLED,
+            1,
+            0,
+            &[block(0x8000_0000)],
+            0,
+            DmaAccess::ReadWrite,
+        )
         .unwrap();
     assert!(!DOORBELL.contains(&iova), "the doorbell is no IOVA");
     let inside = DOORBELL.start + 0x40;
@@ -1013,7 +1080,7 @@ fn an_end_is_published_only_once_its_streams_are_back_with_firmware() {
         )]
     );
     translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     *watching.owner.lock() = translation.owners.lock().nodes.get(&DEVICE).cloned();
 
@@ -1108,6 +1175,7 @@ fn a_unit_that_does_not_say_it_snoops_is_refused() {
     use tairix_abi::sysinfo::DmaUnitState;
     let env = UnitEnv {
         mmio: &|_, _| panic!("no register is reached"),
+        mapped: &MappedRegisters::default(),
         frames: &NO_FRAMES,
         coherence: None,
         clock: &NoClock,
@@ -1142,6 +1210,7 @@ fn a_unit_granted_no_one_untranslated_window_is_refused() {
     use tairix_abi::sysinfo::{DmaUnitFamily, DmaUnitState};
     let env = UnitEnv {
         mmio: &|_, _| panic!("no register is reached"),
+        mapped: &MappedRegisters::default(),
         frames: &NO_FRAMES,
         coherence: Some(&EVERY_LINE),
         clock: &NoClock,
@@ -1163,7 +1232,7 @@ fn a_unit_granted_no_one_untranslated_window_is_refused() {
         silent,
         smmu(&[snooped, snooped]),
         smmu(&[moved]),
-        gpu_bare(),
+        gpu_bare(CORE),
     ] {
         assert_eq!(take_over(&unit, &env).err(), Some(Refusal::NoDmaWindow));
     }
@@ -1182,10 +1251,35 @@ fn a_unit_granted_no_one_untranslated_window_is_refused() {
     assert_eq!(listed[0].state, DmaUnitState::NoDmaWindow);
 }
 
+/// A unit reaches its tables through the one window its node grants it
+/// untranslated; a translated window beside it, such as a peripheral aperture
+/// its bus also maps, changes nothing.
+#[test]
+fn a_unit_reaches_its_tables_through_its_one_untranslated_window() {
+    let aperture =
+        HwResource::dma_translated(0xFF80_0000, 0x0380_0000, 0x7C00_0000, DmaCoherence::Snooped);
+    let smmu =
+        |windows: &[HwResource]| granted_unit(tairix_kernel_iommu_smmuv3::COMPATIBLE, windows);
+    assert_eq!(
+        bus_grant(&smmu(&[
+            aperture,
+            HwResource::dma(0, 0, DmaCoherence::Snooped)
+        ])),
+        Ok((UNBOUNDED_BUS, DmaCoherence::Snooped))
+    );
+    let bounded = HwResource::dma(0x1_0000_0000, 0x1_0000_0000, DmaCoherence::Unsnooped);
+    assert_eq!(
+        bus_grant(&smmu(&[bounded, aperture])),
+        Ok((0x1_0000_0000, DmaCoherence::Unsnooped))
+    );
+    assert_eq!(bus_grant(&smmu(&[aperture])), Err(Refusal::NoDmaWindow));
+}
+
 #[test]
 fn a_unit_no_family_drives_or_whose_registers_are_unreachable_is_refused() {
     let env = UnitEnv {
         mmio: &|_, _| None,
+        mapped: &MappedRegisters::default(),
         frames: &NO_FRAMES,
         coherence: None,
         clock: &NoClock,
@@ -1218,6 +1312,7 @@ fn a_unit_whose_platform_states_no_width_is_refused() {
     use tairix_abi::sysinfo::DmaUnitState;
     let env = UnitEnv {
         mmio: &|_, _| panic!("no register is reached"),
+        mapped: &MappedRegisters::default(),
         frames: &NO_FRAMES,
         coherence: None,
         clock: &NoClock,
@@ -1261,6 +1356,7 @@ fn a_mapped_unit_its_family_cannot_drive_is_refused() {
         mmio: &move |base, len| {
             (base == 0xFED9_0000 && usize::try_from(PAGE) == Ok(len)).then_some(window)
         },
+        mapped: &MappedRegisters::default(),
         frames: &NO_FRAMES,
         coherence: None,
         clock: &NoClock,
@@ -1291,6 +1387,7 @@ fn a_virtio_mmio_slot_holding_no_virtio_iommu_lists_as_failed() {
         mmio: &move |base, len| {
             (base == 0xFED9_0000 && usize::try_from(PAGE) == Ok(len)).then_some(window)
         },
+        mapped: &MappedRegisters::default(),
         frames: &NO_FRAMES,
         coherence: None,
         clock: &NoClock,
@@ -1357,6 +1454,7 @@ fn an_amd_vi_unit_is_taken_over_by_its_own_family() {
             mmio: &move |base, len| {
                 (base == 0xFED8_0000 && usize::try_from(LEN) == Ok(len)).then_some(window)
             },
+            mapped: &MappedRegisters::default(),
             frames,
             coherence: None,
             clock: &NoClock,
@@ -1384,23 +1482,25 @@ fn a_unit_granted_a_bounded_window_reaches_no_further_than_it() {
     const LEN: u64 = 0x4000;
     #[repr(C, align(4096))]
     struct Registers([u64; 0x800]);
-    let registers = crate::forever(Box::new(Registers([0; 0x800])));
-    let window = NonNull::from(&mut registers.0).cast::<u8>();
-    let env = UnitEnv {
-        mmio: &move |base, len| {
-            (base == 0xFED8_0000 && usize::try_from(LEN) == Ok(len)).then_some(window)
-        },
-        frames: &NO_FRAMES,
-        coherence: None,
-        clock: &NoClock,
-        function: None,
-        reset: None,
-        node: &|_| None,
-    };
     for (top, reached) in [
         (4 * NO_FRAMES_AT, Ok(4 * NO_FRAMES_AT)),
         (NO_FRAMES_AT, Err(IommuError::Exhausted)),
     ] {
+        // A unit kept goes on reaching its own registers.
+        let registers = crate::forever(Box::new(Registers([0; 0x800])));
+        let window = NonNull::from(&mut registers.0).cast::<u8>();
+        let env = UnitEnv {
+            mmio: &move |base, len| {
+                (base == 0xFED8_0000 && usize::try_from(LEN) == Ok(len)).then_some(window)
+            },
+            mapped: &MappedRegisters::default(),
+            frames: &NO_FRAMES,
+            coherence: None,
+            clock: &NoClock,
+            function: None,
+            reset: None,
+            node: &|_| None,
+        };
         let amdvi = granted_unit(
             tairix_kernel_iommu_amdvi::COMPATIBLE,
             &[
@@ -1415,6 +1515,55 @@ fn a_unit_granted_a_bounded_window_reaches_no_further_than_it() {
             reached.map(|top| (top, top)).map_err(Refusal::Unit)
         );
     }
+}
+
+/// No register is reached through two windows, whatever the tree states: a
+/// unit naming registers a window already reaches is refused, one beside
+/// them is not.
+#[test]
+fn registers_a_window_already_reaches_are_refused_a_second() {
+    const BASE: u64 = 0xFED8_0000;
+    const LEN: u64 = 0x4000;
+    #[repr(C, align(4096))]
+    struct Registers([u64; 0x800]);
+    let page = || {
+        let registers = crate::forever(Box::new(Registers([0; 0x800])));
+        NonNull::from(&mut registers.0).cast::<u8>()
+    };
+    let (first, beside) = (page(), page());
+    let env = UnitEnv {
+        mmio: &move |base, len| {
+            let page = if base == BASE + LEN { beside } else { first };
+            (usize::try_from(LEN) == Ok(len)).then_some(page)
+        },
+        mapped: &MappedRegisters::default(),
+        frames: &NO_FRAMES,
+        coherence: None,
+        clock: &NoClock,
+        function: None,
+        reset: None,
+        node: &|_| None,
+    };
+    let amdvi = |base| {
+        let mut unit = stated_unit(tairix_kernel_iommu_amdvi::COMPATIBLE, 40);
+        unit.push_resource(HwResource::mmio(base, LEN)).unwrap();
+        unit
+    };
+    assert!(take_over(&amdvi(BASE), &env).is_ok());
+    for (base, why) in [
+        (BASE, "the same registers"),
+        (BASE + LEN - 0x1000, "registers overlapping them"),
+    ] {
+        assert_eq!(
+            take_over(&amdvi(base), &env).err(),
+            Some(Refusal::NoRegisters),
+            "{why}"
+        );
+    }
+    assert!(
+        take_over(&amdvi(BASE + LEN), &env).is_ok(),
+        "registers beside them"
+    );
 }
 
 struct NoClock;
@@ -1462,7 +1611,7 @@ fn a_fault_on_an_owned_stream_is_recorded_against_its_device() {
     let (model, tree) = rig!(Behaviour::Correct);
     let translation = started(model, tree, Vec::new());
     translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     assert_eq!(model.access(STREAM, PAGE, true), None);
     let sink = audit_sink();
@@ -1488,7 +1637,7 @@ fn a_full_queue_of_one_stream_s_records_drained_at_once_storms_nothing() {
     let (model, tree) = rig!(Behaviour::Correct);
     let translation = started(model, tree, Vec::new());
     translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     for _ in 0..tairix_kernel_iommu_api::FAULT_QUEUE_RECORDS {
         assert_eq!(model.access(STREAM, PAGE, true), None);
@@ -1530,7 +1679,7 @@ fn an_administrator_reads_each_unit_its_owners_and_what_its_faults_came_to() {
     assert_eq!(unit.owners, 0);
 
     translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     let issued = 3;
     for _ in 0..issued {
@@ -1647,10 +1796,10 @@ fn a_node_s_translation_state_and_its_group_s_holder_are_read_from_its_owner() {
     let translation = started(model, tree, Vec::new());
     assert!(translation.node_records(0, 8).unwrap().is_empty());
     translation
-        .map(DEVICE, 4, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 4, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     translation
-        .map(DEVICE, 4, 0, &[block(0x9000_0000)], 0)
+        .map(DEVICE, 4, 0, &[block(0x9000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     let node = DmaNodeRecord::from_bytes(&translation.node_records(0, 8).unwrap()).unwrap();
     assert_eq!(node.node, DEVICE);
@@ -1692,7 +1841,7 @@ fn a_dead_driver_s_device_is_still_named_and_a_forgotten_node_s_is_not() {
     let (model, tree) = rig!(Behaviour::Correct);
     let translation = started(model, tree, Vec::new());
     translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     translation.revoke(DEVICE, 1);
     let sink = audit_sink();
@@ -1713,7 +1862,7 @@ fn a_storm_silences_the_stream_marks_its_node_offline_and_is_recorded_once() {
     let (model, tree) = rig!(Behaviour::Correct);
     let translation = started(model, tree, Vec::new());
     translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     assert_eq!(
         tree.health_of(DEVICE),
@@ -1743,7 +1892,7 @@ fn a_storm_silences_the_stream_marks_its_node_offline_and_is_recorded_once() {
     );
     assert!(translation.revoke(DEVICE, 1));
     translation
-        .map(DEVICE, 2, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 2, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     assert_eq!(
         tree.health_of(DEVICE),
@@ -1760,7 +1909,14 @@ fn a_reset_lifts_a_storm_s_offline_with_its_silence() {
     let sink = audit_sink();
     let translation = requested(model, tree, sink);
     translation
-        .map(DEVICE, GENERATION, 0, &[block(0x8000_0000)], 0)
+        .map(
+            DEVICE,
+            GENERATION,
+            0,
+            &[block(0x8000_0000)],
+            0,
+            DmaAccess::ReadWrite,
+        )
         .unwrap();
     for page in 0..FAULT_LIMITS.storm {
         let _ = model.access(STREAM, (1 + u64::from(page) % 64) * PAGE, true);
@@ -1779,7 +1935,7 @@ fn a_storm_left_uncontained_is_recorded_whatever_the_share() {
     let (model, tree) = rig!(Behaviour::RefusesSilence);
     let translation = started(model, tree, Vec::new());
     translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     for page in 1..=5 {
         let _ = model.access(STREAM, page * PAGE, true);
@@ -1810,17 +1966,19 @@ fn a_failed_adoption_puts_the_revoked_predecessor_back() {
     // Disagreeing groups on one stream, so only the unit can refuse it.
     tree.add(&grouped(9, STREAM, STREAM + 1));
     translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     assert!(translation.revoke(DEVICE, 1));
-    translation.map(9, 1, 0, &[block(0x9000_0000)], 0).unwrap();
+    translation
+        .map(9, 1, 0, &[block(0x9000_0000)], 0, DmaAccess::ReadWrite)
+        .unwrap();
     assert_eq!(
-        translation.map(DEVICE, 2, 0, &[block(0xA000_0000)], 0),
+        translation.map(DEVICE, 2, 0, &[block(0xA000_0000)], 0, DmaAccess::ReadWrite),
         Err(DmaError::Translation),
         "another node's owner holds the stream"
     );
     assert_eq!(
-        translation.map(DEVICE, 1, 0, &[block(0xA000_0000)], 0),
+        translation.map(DEVICE, 1, 0, &[block(0xA000_0000)], 0, DmaAccess::ReadWrite),
         Err(DmaError::DeviceGone),
         "the revoked generation is the record again"
     );
@@ -2342,7 +2500,7 @@ fn an_unconfirmed_free_is_audited_once_per_owner() {
         None,
     );
     let iova = translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     for _ in 0..3 {
         assert_eq!(
@@ -2370,10 +2528,10 @@ fn an_owner_s_function_masters_once_its_domain_is_attached() {
     assert!(port.calls().is_empty(), "nothing masters before an owner");
     with_log_level(Level::Info, || {
         translation
-            .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+            .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
             .unwrap();
         translation
-            .map(DEVICE, 1, 0, &[block(0x9000_0000)], 0)
+            .map(DEVICE, 1, 0, &[block(0x9000_0000)], 0, DmaAccess::ReadWrite)
             .unwrap();
     });
     let calls = port.calls();
@@ -2395,7 +2553,7 @@ fn an_owner_s_function_stops_mastering_before_its_domain_is_destroyed() {
     let translation = started_with(model, tree, Vec::new(), Some(port), audit);
     with_log_level(Level::Info, || {
         translation
-            .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+            .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
             .unwrap();
         assert!(translation.revoke(DEVICE, 1));
     });
@@ -2417,10 +2575,10 @@ fn a_predecessor_stops_mastering_before_its_successor_masters() {
     let port = Port::new(model, Vec::new());
     let translation = started_with(model, tree, Vec::new(), Some(port), audit_sink());
     translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     translation
-        .map(DEVICE, 2, 0, &[block(0x9000_0000)], 0)
+        .map(DEVICE, 2, 0, &[block(0x9000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     let calls = port.calls();
     let order: Vec<bool> = calls.iter().map(|call| call.1).collect();
@@ -2440,7 +2598,7 @@ fn a_removed_node_s_function_stops_mastering() {
     let port = Port::new(model, Vec::new());
     let translation = started_with(model, tree, Vec::new(), Some(port), audit_sink());
     translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     tree.drop_node(DEVICE);
     assert!(translation.forget(DEVICE));
@@ -2456,11 +2614,11 @@ fn an_unconfirmed_end_stops_mastering_and_no_successor_masters_again() {
     let audit = audit_sink();
     let translation = started_with(model, tree, Vec::new(), Some(port), audit);
     translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     assert!(!translation.revoke(DEVICE, 1));
     assert_eq!(
-        translation.map(DEVICE, 2, 0, &[block(0x9000_0000)], 0),
+        translation.map(DEVICE, 2, 0, &[block(0x9000_0000)], 0, DmaAccess::ReadWrite),
         Err(DmaError::Translation)
     );
     let order: Vec<bool> = port.calls().iter().map(|call| call.1).collect();
@@ -2484,7 +2642,7 @@ fn a_failed_adoption_never_masters() {
         audit_sink(),
     );
     assert!(translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .is_err());
     assert!(port.calls().is_empty());
 }
@@ -2501,7 +2659,7 @@ fn a_stream_firmware_keeps_a_window_for_keeps_mastering_past_its_owner() {
         audit_sink(),
     );
     translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     assert!(translation.revoke(DEVICE, 1));
     let order: Vec<bool> = port.calls().iter().map(|call| call.1).collect();
@@ -2516,7 +2674,7 @@ fn a_node_that_leaves_as_its_first_carve_is_made_is_never_attached() {
     tree.vanish
         .store(true, core::sync::atomic::Ordering::Relaxed);
     assert_eq!(
-        translation.map(DEVICE, 1, 0, &[block(0x8000_0000)], 0),
+        translation.map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite),
         Err(DmaError::DeviceGone)
     );
     assert_eq!(model.attached(STREAM), None);
@@ -2650,7 +2808,7 @@ fn an_alias_is_translated_through_its_owner_s_domain() {
     tree.drop_node(DEVICE);
     tree.add(&aliased(device_node(DEVICE, STREAM), ALIAS));
     let iova = translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     assert_eq!(model.access(ALIAS, iova, true), Some(0x8000_0000));
     assert_eq!(model.attached(ALIAS), model.attached(STREAM));
@@ -2665,7 +2823,7 @@ fn a_stream_named_twice_is_attached_once() {
     tree.drop_node(DEVICE);
     tree.add(&aliased(device_node(DEVICE, STREAM), STREAM));
     let iova = translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     assert_eq!(model.access(STREAM, iova, false), Some(0x8000_0000));
 }
@@ -2677,12 +2835,19 @@ fn a_group_takes_one_owner_at_a_time() {
     let translation = started_with(model, tree, Vec::new(), None, audit);
     tree.add(&grouped(SIBLING, SIBLING_STREAM, STREAM));
     translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     with_log_level(Level::Info, || {
         for _ in 0..3 {
             assert_eq!(
-                translation.map(SIBLING, 2, 0, &[block(0x9000_0000)], 0),
+                translation.map(
+                    SIBLING,
+                    2,
+                    0,
+                    &[block(0x9000_0000)],
+                    0,
+                    DmaAccess::ReadWrite
+                ),
                 Err(DmaError::GroupBusy)
             );
         }
@@ -2701,7 +2866,14 @@ fn a_group_takes_one_owner_at_a_time() {
 
     assert!(translation.revoke(DEVICE, 1));
     let iova = translation
-        .map(SIBLING, 2, 0, &[block(0x9000_0000)], 0)
+        .map(
+            SIBLING,
+            2,
+            0,
+            &[block(0x9000_0000)],
+            0,
+            DmaAccess::ReadWrite,
+        )
         .unwrap();
     assert_eq!(model.access(SIBLING_STREAM, iova, false), Some(0x9000_0000));
     assert_eq!(
@@ -2710,7 +2882,7 @@ fn a_group_takes_one_owner_at_a_time() {
         "a member the owner was not loaded for stays blocked"
     );
     assert_eq!(
-        translation.map(DEVICE, 3, 0, &[block(0xA000_0000)], 0),
+        translation.map(DEVICE, 3, 0, &[block(0xA000_0000)], 0, DmaAccess::ReadWrite),
         Err(DmaError::GroupBusy),
         "the first node's next driver waits its turn"
     );
@@ -2722,12 +2894,19 @@ fn a_forgotten_owner_frees_its_group_for_another_node() {
     let translation = started(model, tree, Vec::new());
     tree.add(&grouped(SIBLING, SIBLING_STREAM, STREAM));
     translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     tree.drop_node(DEVICE);
     assert!(translation.forget(DEVICE));
     translation
-        .map(SIBLING, 2, 0, &[block(0x9000_0000)], 0)
+        .map(
+            SIBLING,
+            2,
+            0,
+            &[block(0x9000_0000)],
+            0,
+            DmaAccess::ReadWrite,
+        )
         .unwrap();
 }
 
@@ -2737,10 +2916,24 @@ fn the_kernel_s_device_keeps_its_group_from_every_driver() {
     let translation = started(model, tree, Vec::new());
     tree.add(&grouped(SIBLING, SIBLING_STREAM, STREAM));
     translation
-        .map(DEVICE, KERNEL_OWNER, 0, &[block(0x8000_0000)], 0)
+        .map(
+            DEVICE,
+            KERNEL_OWNER,
+            0,
+            &[block(0x8000_0000)],
+            0,
+            DmaAccess::ReadWrite,
+        )
         .unwrap();
     assert_eq!(
-        translation.map(SIBLING, 1, 0, &[block(0x9000_0000)], 0),
+        translation.map(
+            SIBLING,
+            1,
+            0,
+            &[block(0x9000_0000)],
+            0,
+            DmaAccess::ReadWrite
+        ),
         Err(DmaError::KernelOwned)
     );
 }
@@ -2751,11 +2944,18 @@ fn an_unconfirmed_end_keeps_its_group_from_every_other_node() {
     let translation = started(model, tree, Vec::new());
     tree.add(&grouped(SIBLING, SIBLING_STREAM, STREAM));
     translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     assert!(!translation.revoke(DEVICE, 1));
     assert_eq!(
-        translation.map(SIBLING, 2, 0, &[block(0x9000_0000)], 0),
+        translation.map(
+            SIBLING,
+            2,
+            0,
+            &[block(0x9000_0000)],
+            0,
+            DmaAccess::ReadWrite
+        ),
         Err(DmaError::Translation)
     );
 }
@@ -2793,7 +2993,14 @@ fn a_node_without_exactly_one_group_on_its_unit_carves_nothing() {
             "behind the unit all the same"
         );
         assert_eq!(
-            translation.map(node.id(), 1, 0, &[block(0x8000_0000)], 0),
+            translation.map(
+                node.id(),
+                1,
+                0,
+                &[block(0x8000_0000)],
+                0,
+                DmaAccess::ReadWrite
+            ),
             Err(DmaError::Translation)
         );
     }
@@ -2807,7 +3014,7 @@ fn a_fault_on_an_alias_is_laid_against_the_owner_that_attached_it() {
     tree.drop_node(DEVICE);
     tree.add(&aliased(device_node(DEVICE, STREAM), ALIAS));
     translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     let sink = audit_sink();
     let mut budget = FaultBudget::new(FAULT_LIMITS, 0).unwrap();
@@ -2830,7 +3037,7 @@ fn an_owner_masters_its_own_functions_never_through_an_alias() {
     tree.drop_node(DEVICE);
     tree.add(&aliased(device_node(DEVICE, STREAM), ALIAS));
     translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     assert!(translation.revoke(DEVICE, 1));
     let named: Vec<Named> = port.calls().into_iter().map(|call| call.0).collect();
@@ -2848,11 +3055,18 @@ fn owners_change_a_shared_function_in_the_order_they_began() {
     let translation = started_with(model, tree, Vec::new(), Some(port), audit_sink());
     tree.add(&device_node(SIBLING, STREAM));
     translation
-        .map(SIBLING, 7, 0, &[block(0x8000_0000)], 0)
+        .map(
+            SIBLING,
+            7,
+            0,
+            &[block(0x8000_0000)],
+            0,
+            DmaAccess::ReadWrite,
+        )
         .unwrap();
     assert!(translation.revoke(SIBLING, 7));
     translation
-        .map(DEVICE, 5, 0, &[block(0x9000_0000)], 0)
+        .map(DEVICE, 5, 0, &[block(0x9000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     let calls = port.calls();
     let order: Vec<(bool, u64)> = calls.iter().map(|call| (call.1, call.3)).collect();
@@ -3180,17 +3394,19 @@ fn chunks(phys: u64) -> Chunks {
 /// Map a page carve for `node`'s owner at `phys` and free it into the batch,
 /// answering its IOVA.
 fn deferred_carve(translation: &Translation, node: u32, phys: u64) -> u64 {
-    deferred_carve_in(translation, node, 0, phys)
-}
-
-/// [`deferred_carve`] into the owner's context `context`.
-fn deferred_carve_in(translation: &Translation, node: u32, context: u32, phys: u64) -> u64 {
     let iova = translation
-        .map(node, 1, context, &[block(phys)], 0)
+        .map(
+            node,
+            1,
+            FIRST_CONTEXT,
+            &[block(phys)],
+            0,
+            DmaAccess::ReadWrite,
+        )
         .unwrap();
     let mut blocks = chunks(phys);
     assert_eq!(
-        translation.defer_free(node, 1, context, iova, &mut blocks),
+        translation.defer_free(node, 1, FIRST_CONTEXT, iova, &mut blocks),
         Ok(true)
     );
     assert!(blocks.is_empty(), "the batch took the blocks");
@@ -3215,7 +3431,7 @@ fn a_freed_carve_waits_for_its_batch_and_is_released_once_confirmed() {
         assert_eq!(model.access(STREAM, iova, true), None, "out of the tables");
     }
     let later = translation
-        .map(DEVICE, 1, 0, &[block(0x9000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x9000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     assert!(
         !carves.contains(&later),
@@ -3253,7 +3469,7 @@ fn a_full_batch_is_due_at_once_and_a_carve_past_it_is_declined() {
         deferred_carve(&translation, DEVICE, 0x8000_0000 + i * PAGE);
     }
     let past = translation
-        .map(DEVICE, 1, 0, &[block(0x9000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x9000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     let mut blocks = chunks(0x9000_0000);
     assert_eq!(
@@ -3281,7 +3497,7 @@ fn a_carve_past_the_budget_or_before_a_flusher_serves_is_declined() {
     let translation = started(model, tree, Vec::new());
     tree.add(&device_node(DEVICE, STREAM));
     let iova = translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     let mut blocks = chunks(0x8000_0000);
     assert_eq!(
@@ -3301,7 +3517,8 @@ fn a_carve_past_the_budget_or_before_a_flusher_serves_is_declined() {
 }
 
 /// A carve the batch could not take, because its owner no longer maps it,
-/// gives back the room it was lent.
+/// gives back the room it was lent; one named by a context its owner has none
+/// of is not taken from the first.
 #[test]
 fn a_carve_the_batch_cannot_take_returns_its_room() {
     let _ = crate::test_boot::claim_scheduler();
@@ -3312,11 +3529,19 @@ fn a_carve_the_batch_cannot_take_returns_its_room() {
     translation.open_batch(u64::MAX);
     let mut blocks = chunks(0x8000_0000);
     let iova = translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     assert_eq!(
         translation.defer_free(DEVICE, 1, 0, iova + PAGE, &mut blocks),
         Ok(false)
+    );
+    assert_eq!(
+        translation.defer_free(DEVICE, 1, FIRST_CONTEXT + 1, iova, &mut blocks),
+        Ok(false)
+    );
+    assert!(
+        model.access(STREAM, iova, true).is_some(),
+        "the first context's carve is still mapped"
     );
     assert!(translation.revoke(DEVICE, 1));
     assert_eq!(
@@ -3395,7 +3620,7 @@ fn the_flusher_parks_until_a_batch_is_due_and_confirms_it() {
     });
     let mut body = bodies.pop().expect("a flusher admitted");
     let iova = translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     let mut blocks = chunks(0x8000_0000);
     assert_eq!(
@@ -3464,7 +3689,7 @@ fn serving_frees(
 fn batched(translation: &Translation) -> bool {
     let _ = crate::test_boot::claim_scheduler();
     let iova = translation
-        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0)
+        .map(DEVICE, 1, 0, &[block(0x8000_0000)], 0, DmaAccess::ReadWrite)
         .unwrap();
     let mut blocks = chunks(0x8000_0000);
     translation
@@ -3521,35 +3746,53 @@ fn a_malformed_table_s_units_are_audited_with_what_was_done() {
 const GPU_NODE: u32 = 200;
 const PM_NODE: u32 = 201;
 const HUB: u64 = 0xFEC0_0000;
+/// The hub window's length.
+const GPU_WINDOW: u64 = 0x4000;
+const CORE: Range<u64> = HUB + GPU_WINDOW..HUB + 2 * GPU_WINDOW;
 
 /// The top of the window the GPU's bus carries its DMA through untranslated.
 const GPU_BUS: u64 = 0x4_0000_0000;
 
-/// A GPU whose MMU is inside it, as discovery states one: its hub window
-/// named, its reset and power domain those of the block at [`PM_NODE`], and
-/// the window its bus carries its DMA through, which does not snoop.
+/// A GPU whose MMU is inside it, as discovery states one: its hub and core
+/// windows named, its reset and power domain those of the block at
+/// [`PM_NODE`], and the window its bus carries its DMA through, which does
+/// not snoop.
 fn gpu_master() -> HwNode {
-    let mut gpu = gpu_bare();
+    gpu_master_at(CORE)
+}
+
+/// [`gpu_master`] with its core window at `core`.
+fn gpu_master_at(core: Range<u64>) -> HwNode {
+    let mut gpu = gpu_bare(core);
     gpu.push_resource(HwResource::dma(GPU_BUS, GPU_BUS, DmaCoherence::Unsnooped))
         .unwrap();
     gpu
 }
 
-/// [`gpu_master`] granted no window.
-fn gpu_bare() -> HwNode {
-    let mut gpu = HwNode::new(GPU_NODE, HW_NODE_ROOT_ID, HwDeviceClass::Display);
-    gpu.push_match_key(HwMatchKey::compatible(tairix_kernel_iommu_v3d::COMPATIBLE).unwrap())
-        .unwrap();
-    for (base, name) in [
-        (HUB, tairix_kernel_iommu_v3d::WINDOW),
-        (HUB + 0x4000, b"core0"),
-    ] {
-        gpu.push_resource(HwResource::mmio_named(base, 0x4000, name).unwrap())
-            .unwrap();
-    }
+/// [`gpu_master_at`] granted no window.
+fn gpu_bare(core: Range<u64>) -> HwNode {
+    let mut gpu = gpu_windows(core);
     gpu.push_resource(HwResource::reset(PM_NODE, 0)).unwrap();
     gpu.push_resource(HwResource::power_domain(PM_NODE, 1))
         .unwrap();
+    gpu
+}
+
+/// The GPU as its `compatible` and its hub and core windows name it.
+fn gpu_windows(core: Range<u64>) -> HwNode {
+    let mut gpu = HwNode::new(GPU_NODE, HW_NODE_ROOT_ID, HwDeviceClass::Display);
+    gpu.push_match_key(HwMatchKey::compatible(tairix_kernel_iommu_v3d::COMPATIBLE).unwrap())
+        .unwrap();
+    for (window, name) in [
+        (
+            HUB..HUB + GPU_WINDOW,
+            tairix_kernel_iommu_v3d::HUB_PAGE.window,
+        ),
+        (core, tairix_kernel_iommu_v3d::CORE_PAGE.window),
+    ] {
+        let resource = HwResource::mmio_named(window.start, window.end - window.start, name);
+        gpu.push_resource(resource.unwrap()).unwrap();
+    }
     gpu
 }
 
@@ -3637,11 +3880,13 @@ fn a_master_with_a_unit_inside_keeps_only_the_unit_s_page_back() {
 
 /// Taken over unless the kernel holds the reset that would turn the unit off,
 /// the GPU's power domain is the same block's, its tables can be written back
-/// and its window names the unit's page.
+/// and its windows hold the unit's pages.
 #[test]
 fn a_unit_inside_its_master_is_refused_unless_its_reset_is_held() {
+    let mapped = MappedRegisters::default();
     let env = |reset, coherence| UnitEnv {
         mmio: &|_, _| panic!("no register is mapped"),
+        mapped: &mapped,
         frames: &GPU_FRAMES,
         coherence,
         clock: &NoClock,
@@ -3677,15 +3922,7 @@ fn a_unit_inside_its_master_is_refused_unless_its_reset_is_held() {
             "{why}"
         );
     }
-    let mut elsewhere = HwNode::new(GPU_NODE, HW_NODE_ROOT_ID, HwDeviceClass::Display);
-    elsewhere
-        .push_match_key(HwMatchKey::compatible(tairix_kernel_iommu_v3d::COMPATIBLE).unwrap())
-        .unwrap();
-    elsewhere
-        .push_resource(
-            HwResource::mmio_named(HUB, 0x4000, tairix_kernel_iommu_v3d::WINDOW).unwrap(),
-        )
-        .unwrap();
+    let mut elsewhere = gpu_windows(CORE);
     elsewhere
         .push_resource(HwResource::reset(PM_NODE + 7, 0))
         .unwrap();
@@ -3702,35 +3939,73 @@ fn a_unit_inside_its_master_is_refused_unless_its_reset_is_held() {
         .push_match_key(HwMatchKey::compatible(tairix_kernel_iommu_v3d::COMPATIBLE).unwrap())
         .unwrap();
     unnamed
-        .push_resource(HwResource::mmio(HUB, 0x4000))
+        .push_resource(HwResource::mmio(HUB, GPU_WINDOW))
         .unwrap();
     unnamed
         .push_resource(HwResource::dma(GPU_BUS, GPU_BUS, DmaCoherence::Unsnooped))
         .unwrap();
-    assert_eq!(
-        take_over(&unnamed, &env(held, written)).err(),
-        Some(Refusal::NoRegisters),
-        "no window names the unit's page"
-    );
+    let mut coreless = HwNode::new(GPU_NODE, HW_NODE_ROOT_ID, HwDeviceClass::Display);
+    coreless
+        .push_match_key(HwMatchKey::compatible(tairix_kernel_iommu_v3d::COMPATIBLE).unwrap())
+        .unwrap();
+    coreless
+        .push_resource(
+            HwResource::mmio_named(HUB, GPU_WINDOW, tairix_kernel_iommu_v3d::HUB_PAGE.window)
+                .unwrap(),
+        )
+        .unwrap();
+    coreless
+        .push_resource(HwResource::reset(PM_NODE, 0))
+        .unwrap();
+    coreless
+        .push_resource(HwResource::power_domain(PM_NODE, 1))
+        .unwrap();
+    coreless
+        .push_resource(HwResource::dma(GPU_BUS, GPU_BUS, DmaCoherence::Unsnooped))
+        .unwrap();
+    let short = gpu_master_at(CORE.start..CORE.start + tairix_kernel_iommu_v3d::PAGE_LEN / 2);
+    for (gpu, why) in [
+        (&unnamed, "no window names the unit's pages"),
+        (&coreless, "no window names the core's"),
+        (&short, "the core's window ends inside its page"),
+    ] {
+        assert_eq!(
+            take_over(gpu, &env(held, written)).err(),
+            Some(Refusal::NoRegisters),
+            "{why}"
+        );
+    }
 }
 
-#[test]
-fn a_unit_inside_its_master_is_taken_over_holding_it() {
+/// What the GPU's unit is taken over with: registers of its own behind each
+/// page, which a unit kept reaches for good.
+fn gpu_env() -> UnitEnv<'static> {
     #[repr(C, align(4096))]
     struct Registers([u64; 512]);
-    let registers: &'static mut Registers = crate::forever(Box::new(Registers([0; 512])));
-    let window = NonNull::from(&mut registers.0).cast::<u8>();
-    let env = UnitEnv {
-        mmio: &move |base, len| (base == HUB + 0x1000 && len == 0x1000).then_some(window),
+    let page = || {
+        let registers: &'static mut Registers = crate::forever(Box::new(Registers([0; 512])));
+        NonNull::from(&mut registers.0).cast::<u8>()
+    };
+    let pages = [HUB + 0x1000, HUB, CORE.start].map(|base| (base, page()));
+    UnitEnv {
+        mmio: crate::forever(Box::new(move |base, len| {
+            let (_, page) = pages.iter().find(|(at, _)| *at == base)?;
+            (len == 0x1000).then_some(*page)
+        })),
+        mapped: crate::forever(Box::new(MappedRegisters::default())),
         frames: &GPU_FRAMES,
         coherence: Some(&EVERY_LINE),
         clock: &NoClock,
         function: None,
         reset: Some(&ONE_RESET),
         node: &pm_block,
-    };
+    }
+}
+
+#[test]
+fn a_unit_inside_its_master_is_taken_over_holding_it() {
     let before = ONE_RESET.holds.load(Ordering::Relaxed);
-    let unit = take_over(&gpu_master(), &env).expect("the GPU's unit is taken over");
+    let unit = take_over(&gpu_master(), &gpu_env()).expect("the GPU's unit is taken over");
     assert_eq!(unit.family, DmaUnitFamily::V3d);
     assert_eq!(unit.faults, FaultSignal::Requests);
     assert!(unit.unit.integrated().is_some());
@@ -3743,7 +4018,7 @@ fn a_unit_inside_its_master_is_taken_over_holding_it() {
         ONE_RESET.holds.load(Ordering::Relaxed) > before,
         "the GPU is held from take-over"
     );
-    let mut bounded = gpu_bare();
+    let mut bounded = gpu_bare(CORE);
     bounded
         .push_resource(HwResource::dma(
             0x8000_0000,
@@ -3751,11 +4026,22 @@ fn a_unit_inside_its_master_is_taken_over_holding_it() {
             DmaCoherence::Unsnooped,
         ))
         .unwrap();
-    let unit = take_over(&bounded, &env).expect("the GPU's unit is taken over");
+    let unit = take_over(&bounded, &gpu_env()).expect("the GPU's unit is taken over");
     assert_eq!(
         unit.unit.profile().reach.output_limit(),
         0x8000_0000,
         "what its bus carries, short of what the unit names"
+    );
+}
+
+/// A GPU whose core window lies over its MMU's page is refused rather than
+/// have its unit reach the MMU through two windows.
+#[test]
+fn a_gpu_whose_core_window_lies_over_its_mmu_s_page_is_refused() {
+    let over = gpu_master_at(HUB + 0x1000..HUB + 0x1000 + GPU_WINDOW);
+    assert_eq!(
+        take_over(&over, &gpu_env()).err(),
+        Some(Refusal::NoRegisters)
     );
 }
 
@@ -3769,7 +4055,14 @@ fn carved(
     model.enable().unwrap();
     let translation = started(model, tree, Vec::new());
     let first = translation
-        .map(DEVICE, GENERATION, 0, &[block(0x8000_0000)], 0)
+        .map(
+            DEVICE,
+            GENERATION,
+            0,
+            &[block(0x8000_0000)],
+            0,
+            DmaAccess::ReadWrite,
+        )
         .expect("a carve into the first domain");
     (model, translation, first)
 }
@@ -3783,7 +4076,14 @@ fn a_context_s_carves_reach_the_device_only_while_it_is_current() {
         .create_context(DEVICE, GENERATION, 16 << 20)
         .expect("a context");
     let own = translation
-        .map(DEVICE, GENERATION, context, &[block(0x8000_1000)], 0)
+        .map(
+            DEVICE,
+            GENERATION,
+            context,
+            &[block(0x8000_1000)],
+            0,
+            DmaAccess::ReadWrite,
+        )
         .expect("a carve into the context");
     assert!(own < 16 << 20, "within the context's reach");
     assert_eq!(model.access(STREAM, first, false), Some(0x8000_0000));
@@ -3812,7 +4112,14 @@ fn a_context_current_or_still_mapping_a_carve_is_not_ended() {
         .create_context(DEVICE, GENERATION, 16 << 20)
         .unwrap();
     let carve = translation
-        .map(DEVICE, GENERATION, context, &[block(0x8000_1000)], 0)
+        .map(
+            DEVICE,
+            GENERATION,
+            context,
+            &[block(0x8000_1000)],
+            0,
+            DmaAccess::ReadWrite,
+        )
         .unwrap();
     assert_eq!(
         translation.destroy_context(DEVICE, GENERATION, context),
@@ -4148,7 +4455,7 @@ fn a_storm_drained_at_its_owner_s_requests_is_silenced_through_the_unit() {
         tairix_kernel_iommu_v3d::model::Model::new(&GPU_FRAMES),
     ));
     let gpu = tairix_kernel_iommu_v3d::V3dUnit::new(
-        model,
+        model.pages(),
         model.frames(),
         model,
         &NoClock,
@@ -4199,7 +4506,14 @@ fn faults_drained_at_requests_are_recorded_at_each_removal_and_at_the_owner_s_en
     let sink = audit_sink();
     let translation = requested(model, tree, sink);
     let iova = translation
-        .map(DEVICE, GENERATION, 0, &[block(0x8000_0000)], 0)
+        .map(
+            DEVICE,
+            GENERATION,
+            0,
+            &[block(0x8000_0000)],
+            0,
+            DmaAccess::ReadWrite,
+        )
         .unwrap();
     assert_eq!(model.access(STREAM, PAGE, true), None);
     assert_eq!(translation.unmap(DEVICE, GENERATION, 0, iova), Ok(()));
@@ -4225,7 +4539,14 @@ fn faults_drained_at_requests_are_recorded_at_each_switch_and_reset() {
     let sink = audit_sink();
     let translation = requested(model, tree, sink);
     translation
-        .map(DEVICE, GENERATION, 0, &[block(0x8000_0000)], 0)
+        .map(
+            DEVICE,
+            GENERATION,
+            0,
+            &[block(0x8000_0000)],
+            0,
+            DmaAccess::ReadWrite,
+        )
         .unwrap();
     let context = translation
         .create_context(DEVICE, GENERATION, 16 << 20)
@@ -4250,7 +4571,14 @@ fn a_current_context_whose_stream_was_silenced_is_refused_until_a_reset() {
     let sink = audit_sink();
     let translation = requested(model, tree, sink);
     translation
-        .map(DEVICE, GENERATION, 0, &[block(0x8000_0000)], 0)
+        .map(
+            DEVICE,
+            GENERATION,
+            0,
+            &[block(0x8000_0000)],
+            0,
+            DmaAccess::ReadWrite,
+        )
         .unwrap();
     let context = translation
         .create_context(DEVICE, GENERATION, 16 << 20)
@@ -4286,7 +4614,14 @@ fn a_switch_whose_drain_storms_its_stream_is_refused() {
     let sink = audit_sink();
     let translation = requested(model, tree, sink);
     translation
-        .map(DEVICE, GENERATION, 0, &[block(0x8000_0000)], 0)
+        .map(
+            DEVICE,
+            GENERATION,
+            0,
+            &[block(0x8000_0000)],
+            0,
+            DmaAccess::ReadWrite,
+        )
         .unwrap();
     let context = translation
         .create_context(DEVICE, GENERATION, 16 << 20)
@@ -4325,7 +4660,14 @@ fn a_switch_whose_stream_another_drain_silenced_is_refused() {
     let sink = audit_sink();
     let translation = requested(model, tree, sink);
     translation
-        .map(DEVICE, GENERATION, 0, &[block(0x8000_0000)], 0)
+        .map(
+            DEVICE,
+            GENERATION,
+            0,
+            &[block(0x8000_0000)],
+            0,
+            DmaAccess::ReadWrite,
+        )
         .unwrap();
     let context = translation
         .create_context(DEVICE, GENERATION, 16 << 20)
@@ -4360,7 +4702,14 @@ fn an_adoption_starved_after_its_attach_leaves_every_stream_its_firmware_windows
     let watching = Watching::over(model);
     let translation = watched(watching, tree, vec![firmware_window(STREAM)]);
     watching.starve.store(true, Ordering::Relaxed);
-    let starved = translation.map(DEVICE, GENERATION, 0, &[block(0x8000_0000)], 0);
+    let starved = translation.map(
+        DEVICE,
+        GENERATION,
+        0,
+        &[block(0x8000_0000)],
+        0,
+        DmaAccess::ReadWrite,
+    );
     crate::test_alloc::refuse_allocations_on_current_thread(false);
     assert_eq!(starved, Err(DmaError::Alloc(AllocError::OutOfMemory)));
     assert_eq!(
@@ -4370,24 +4719,51 @@ fn an_adoption_starved_after_its_attach_leaves_every_stream_its_firmware_windows
     );
 }
 
-/// A context whose last carve went to the batch ends at once: what was freed
-/// from it is confirmed gone as it ends, and the batch releases the carve.
+/// A unit inside its master confirms a removal only once the master falls
+/// idle, stopping one still busy, which only its owner can time, so no free
+/// of that owner's waits in the batch: one from its first context or another
+/// is declined, still mapped, and confirmed in the owner's own unmap.
 #[test]
-fn a_context_whose_carves_went_to_the_batch_ends_at_once() {
+fn a_unit_inside_its_master_has_each_free_confirmed_in_its_owner_s_call() {
     let _ = crate::test_boot::claim_scheduler();
-    let (_, translation, _) = carved(rig!(Behaviour::Inside));
+    let (model, translation, first) = carved(rig!(Behaviour::Inside));
     let context = translation
         .create_context(DEVICE, GENERATION, 16 << 20)
         .unwrap();
+    let made = translation
+        .map(
+            DEVICE,
+            GENERATION,
+            context,
+            &[block(0x8000_1000)],
+            0,
+            DmaAccess::ReadWrite,
+        )
+        .unwrap();
     translation.open_batch(u64::MAX);
-    deferred_carve_in(&translation, DEVICE, context, 0x8000_1000);
-    assert_eq!(
-        translation.destroy_context(DEVICE, GENERATION, context),
-        Ok(())
-    );
+    for (context, iova, phys) in [
+        (FIRST_CONTEXT, first, 0x8000_0000),
+        (context, made, 0x8000_1000),
+    ] {
+        let mut blocks = chunks(phys);
+        assert_eq!(
+            translation.defer_free(DEVICE, GENERATION, context, iova, &mut blocks),
+            Ok(false)
+        );
+        assert_eq!(blocks.len(), 1, "a declined carve keeps its blocks");
+        if context == FIRST_CONTEXT {
+            assert!(
+                model.access(STREAM, iova, true).is_some(),
+                "and its mapping"
+            );
+        }
+        let syncs = model.syncs();
+        assert_eq!(translation.unmap(DEVICE, GENERATION, context, iova), Ok(()));
+        assert_eq!(model.syncs(), syncs + 1, "confirmed in the owner's call");
+    }
     let released = Released::new();
     assert_eq!(translation.flush_due(u64::MAX, &released.release()), None);
-    assert_eq!(released.carves(), 1, "confirmed gone as its context ended");
+    assert_eq!(released.carves(), 0, "nothing waited in the batch");
 }
 
 /// A switch is confirmed only while it stands: one another call's switch, or
@@ -4431,9 +4807,15 @@ fn owner_of(translation: &Translation) -> Arc<Owner> {
         .expect("an owner")
 }
 
-/// The unit's handle for context `context` of [`DEVICE`]'s owner.
-fn domain_of(translation: &Translation, context: u32) -> DomainId {
-    let owner = owner_of(translation);
+/// The unit's handle for the first domain of `node`'s owner.
+fn first_domain(translation: &Translation, node: u32) -> DomainId {
+    let owner = translation
+        .owners
+        .lock()
+        .nodes
+        .get(&node)
+        .cloned()
+        .expect("an owner");
     let state = owner.state.lock();
     let OwnerState::Live(contexts) = &*state else {
         panic!("a live owner");
@@ -4441,35 +4823,30 @@ fn domain_of(translation: &Translation, context: u32) -> DomainId {
     contexts
         .domains
         .iter()
-        .find(|(id, _)| *id == context)
+        .find(|(id, _)| *id == FIRST_CONTEXT)
         .map(|(_, domain)| domain.id())
-        .expect("the context")
+        .expect("the first domain")
 }
 
-/// A context whose unit could not confirm what was freed from it keeps its
-/// own freed carves alone; another context's, confirmed, are released.
+/// An owner whose unit could not confirm what was freed from it keeps its own
+/// freed carves alone; another owner's, confirmed, are released.
 #[test]
-fn a_context_s_unconfirmed_frees_keep_no_other_context_s_carves() {
+fn an_owner_s_unconfirmed_frees_keep_no_other_owner_s_carves() {
     let _ = crate::test_boot::claim_scheduler();
-    let (model, tree) = rig!(Behaviour::Inside);
+    let (model, tree) = rig!(Behaviour::Correct);
     let watching = Watching::over(model);
     let translation = watched(watching, tree, Vec::new());
-    translation
-        .map(DEVICE, GENERATION, 0, &[block(0x8000_0000)], 0)
-        .unwrap();
-    let context = translation
-        .create_context(DEVICE, GENERATION, 16 << 20)
-        .unwrap();
+    tree.add(&device_node(DEVICE + 1, STREAM + 1));
     translation.open_batch(u64::MAX);
-    deferred_carve_in(&translation, DEVICE, 0, 0x8000_1000);
-    deferred_carve_in(&translation, DEVICE, context, 0x8000_2000);
-    *watching.unconfirmed.lock() = Some(domain_of(&translation, context));
+    deferred_carve(&translation, DEVICE, 0x8000_1000);
+    deferred_carve(&translation, DEVICE + 1, 0x8000_2000);
+    *watching.unconfirmed.lock() = Some(first_domain(&translation, DEVICE + 1));
     let released = Released::new();
     assert_eq!(translation.flush_due(u64::MAX, &released.release()), None);
     assert_eq!(
         *released.0.lock().unwrap(),
         [vec![block(0x8000_1000)]],
-        "the first context's alone"
+        "the first owner's alone"
     );
 }
 
@@ -4600,7 +4977,14 @@ fn a_context_reaches_all_its_unit_s_shape_holds() {
         .create_context(DEVICE, GENERATION, (16 << 20) + PAGE)
         .expect("a context");
     let top = translation
-        .map(DEVICE, GENERATION, context, &[block(0x8000_1000)], 0)
+        .map(
+            DEVICE,
+            GENERATION,
+            context,
+            &[block(0x8000_1000)],
+            0,
+            DmaAccess::ReadWrite,
+        )
         .expect("a carve into the context");
     assert_eq!(top, (17 << 20) - PAGE, "the model's shape fills its MiB");
 }

@@ -1518,14 +1518,13 @@ fn a_remembered_measurement_is_taken_again_once_its_text_lands() {
         taken.set(taken.get() + 1);
         taken.get()
     };
+    let since = tairix_font::text_generation();
     let first = memo.get_or(7, measure);
-    let mut again = memo.get_or(7, measure);
-    // Another test in this process may land text too; only a landing
-    // between the two asks can make the second measure.
-    if again != first {
-        again = memo.get_or(7, measure);
-        assert_eq!(memo.get_or(7, measure), again);
-    }
+    let again = memo.get_or(7, measure);
+    assert!(
+        u64::from(again - first) <= tairix_font::text_generation() - since,
+        "remembered but for text another test landed meanwhile"
+    );
     tairix_font::note_text_landed();
     let landed = memo.get_or(7, measure);
     assert!(landed > again, "measured again after the landing");

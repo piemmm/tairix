@@ -110,6 +110,8 @@ pub(crate) struct StagePlan<'m> {
     pub(crate) module: &'m Admitted,
     pub(crate) entry: &'m EntryPoint,
     pub(crate) specialized: Specialized,
+    /// The values `specialized` was evaluated with, by `SpecId`.
+    pub(crate) values: &'m [SpecValue],
     /// Its workgroup's size along each axis: one invocation for a stage that
     /// has no workgroup.
     pub(crate) workgroup: [u32; 3],
@@ -121,7 +123,7 @@ pub(crate) struct StagePlan<'m> {
 pub(crate) fn plan_stage<'m>(
     limits: &Limits,
     module: &'m Admitted,
-    (stage, name, specialization): (Stage, &str, &[SpecValue]),
+    (stage, name, specialization): (Stage, &str, &'m [SpecValue]),
     layout: &'m PipelineLayoutState,
 ) -> Result<StagePlan<'m>, Error> {
     let index = module
@@ -162,6 +164,7 @@ pub(crate) fn plan_stage<'m>(
         module,
         entry,
         specialized,
+        values: specialization,
         workgroup,
         layout,
     })
@@ -246,7 +249,9 @@ impl<B: Backend> Shared<B> {
         )?;
         #[cfg(test)]
         crate::fair::held::note_making();
-        let prepared = self.backend.compute(&device, &self.info, &plan)?;
+        let prepared = self.backend.compute(&device, &self.info, &plan, |bytes| {
+            self.model.lock().host_charge(context, bytes)
+        })?;
         drop(plan);
         let held = shared_bytes::<ComputePipelineState<B>>().saturating_add(prepared.held);
         self.file_pipeline(

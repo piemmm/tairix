@@ -2699,18 +2699,21 @@ impl SyscallNumber {
     /// [`SyscallNumber::DMA_CONTEXT_CREATE`] made from it, which carves into
     /// that context, the byte length,
     /// the address bits its device drives (as [`SyscallNumber::DMA_ALLOC`]'s
-    /// `reach`), then the user pointers the region id and the region's
-    /// device address — translated through the grant's bus window — are
-    /// written to. Returns the base virtual address of the caller's mapping,
-    /// or `-errno`:
+    /// `reach`), what the device may do to the region
+    /// ([`crate::driver::DmaAccess`]), then the user pointers the region id
+    /// and the region's device address — translated through the grant's bus
+    /// window — are written to. Returns the base virtual address of the
+    /// caller's mapping, or `-errno`:
     /// [`Errno::NotFound`] for a handle the caller does not hold, which is
     /// what a grant revoked by its node's removal answers, or a context whose
     /// grant it no longer holds,
     /// [`Errno::OutOfRange`] for a grant that is neither `Dma` nor a context,
-    /// a reach of no bits or more than 64, a length past its extent, a block
-    /// the device could not reach, or an address-space limit that cannot hold
-    /// the first domain of a unit inside the device,
+    /// a reach of no bits or more than 64, an access that is neither, a length
+    /// past its extent, a block the device could not reach, or an
+    /// address-space limit that cannot hold the first domain of a unit inside
+    /// the device,
     /// [`Errno::NotSupported`] for a context of a device no unit translates,
+    /// or a read-only region for one, since nothing would hold it to that,
     /// and
     /// [`Errno::PermissionDenied`] for a caller not loaded for a node or
     /// lacking `CAP_SHM`, and [`Errno::DeviceOffline`] for a node that left the
@@ -3518,10 +3521,10 @@ impl SyscallNumber {
     /// Arguments: `context: u64`. Returns `0`, or `-errno`. Needs
     /// `CAP_MEM_DMA`. [`crate::Errno::Busy`] while it is current, maps a
     /// carve, or may still be walked after a switch that failed, until a
-    /// reset; [`crate::Errno::DeviceFault`] where its unit cannot confirm it,
-    /// or what was freed from it, gone, the context kept for a later call to
-    /// end; [`crate::Errno::PermissionDenied`] for the first context, which
-    /// ends with the driver.
+    /// reset; [`crate::Errno::DeviceFault`] where its unit cannot confirm it
+    /// gone, the context kept for a later call to end;
+    /// [`crate::Errno::PermissionDenied`] for the first context, which ends
+    /// with the driver.
     pub const DMA_CONTEXT_END: Self = Self(180);
     /// Cycle the reset the kernel holds for the calling driver's device — the
     /// first powers it — bringing it back with no context current.

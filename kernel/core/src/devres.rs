@@ -36,7 +36,7 @@
 use alloc::vec::Vec;
 
 use tairix_abi::driver::{DmaReach, RegionCaching};
-use tairix_abi::hwtree::{FramebufferMemory, HwNode, HwResource, HwResourceKind};
+use tairix_abi::hwtree::{FramebufferMemory, HwResource, HwResourceKind};
 use tairix_abi::{DmaCoherence, Errno, MsiAllocation, PortValue, PortWidth};
 use tairix_collections::HashMap;
 use tairix_hash::BuildFastHash;
@@ -911,19 +911,9 @@ pub struct DmaConstraint {
     pub coherence: DmaCoherence,
 }
 
-/// Validate that a granted [`HwResource`] is a DMA constraint `dma_alloc`
-/// can bound a carve by, returning its [`DmaConstraint`].
-///
-/// This is the input-validation half of the `dma_alloc` handler, kept here
-/// as a pure function so it is exercised directly by unit tests
-/// (validate every input):
-///
-/// * the resource must be a [`HwResourceKind::Dma`] constraint — any other
-///   kind (a register window, an IRQ line, a port range), or an unknown wire
-///   discriminant, is refused with [`Errno::OutOfRange`];
-/// * the `base`/`length` are the CPU-side exclusive addressing limit and the
-///   maximum buffer extent, and `translated_base` the far-side viewport base
-///   (`0` for an untranslated, coherent constraint).
+/// Validate that a granted [`HwResource`] is a [`HwResourceKind::Dma`]
+/// constraint `dma_alloc` can bound a carve by, returning its
+/// [`DmaConstraint`].
 ///
 /// # Errors
 ///
@@ -942,32 +932,15 @@ pub fn dma_constraint(resource: &HwResource) -> Result<DmaConstraint, Errno> {
     })
 }
 
-/// The window `node`'s device reaches memory through: its one declared DMA
-/// window, or [`None`] — so no DMA — when it declares none or several.
-#[must_use]
-pub fn node_window(node: &HwNode) -> Option<DmaConstraint> {
-    let mut windows = node
-        .resources()
-        .iter()
-        .filter(|resource| resource.kind() == Some(HwResourceKind::Dma));
-    let window = windows.next()?;
-    if windows.next().is_some() {
-        return None;
-    }
-    dma_constraint(window).ok()
-}
-
 /// Resolve the **device-visible** base address a driver programs into its
 /// hardware for the `len` bytes at CPU-physical `cpu_phys`, honouring the
 /// grant's inbound-viewport translation.
 ///
-/// * An **untranslated** (coherent) constraint (`translated_base == 0`) — a
-///   coherent bus, the QEMU `virt` stand-in, a firmware mailbox carve —
-///   names the device by the CPU-physical base itself, returned unchanged.
-/// * A **translating inbound viewport** (`translated_base != 0`) — a PCIe
-///   root complex's `dma-ranges` (`IB MEM 0x0..0x1ffffffff
-///   -> 0x4_0000_0000`, say) — maps the CPU window `[cpu_base, addr_limit)` onto
-///   the bus window `[translated_base, translated_base + max_len)`, where
+/// * An **untranslated** constraint passes addresses through: the device
+///   names a buffer by its CPU-physical base.
+/// * A **translated** window, whatever bus address it starts at, zero
+///   included, maps the CPU window `[cpu_base, addr_limit)` onto the bus
+///   window `[translated_base, translated_base + max_len)`, where
 ///   `cpu_base = addr_limit - max_len`. A buffer at `cpu_phys` is seen by
 ///   the device at `translated_base + (cpu_phys - cpu_base)`, and only a
 ///   buffer the window holds whole is named at all: memory carved under
@@ -1031,7 +1004,6 @@ pub fn carve_limit(constraint: &DmaConstraint, reach: DmaReach) -> Result<u64, E
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tairix_abi::HwDeviceClass;
 
     #[test]
     fn null_facility_fails_closed() {
@@ -1229,23 +1201,6 @@ mod tests {
                 translated: true,
                 coherence: DmaCoherence::Unsnooped,
             })
-        );
-    }
-
-    #[test]
-    fn a_node_declaring_one_window_reaches_memory_through_it_and_no_other_does() {
-        let window = HwResource::dma(0x4000_0000, 0x4000_0000, DmaCoherence::Snooped);
-        let mut one = HwNode::new(3, 0, HwDeviceClass::Storage);
-        one.push_resource(HwResource::mmio(0xFE00_0000, 0x1000))
-            .expect("room");
-        one.push_resource(window).expect("room");
-        assert_eq!(node_window(&one), dma_constraint(&window).ok());
-        let mut two = one;
-        two.push_resource(window).expect("room");
-        assert_eq!(node_window(&two), None, "two windows are ambiguous");
-        assert_eq!(
-            node_window(&HwNode::new(4, 0, HwDeviceClass::Storage)),
-            None
         );
     }
 

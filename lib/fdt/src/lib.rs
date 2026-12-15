@@ -46,9 +46,9 @@ pub mod supply;
 pub mod thermal;
 
 pub use bus::{
-    bus_level, dma_ranges, dma_reach, placed_nodes, reg_entry_count, scan_translated, translate,
-    translated_reg, BusLevel, DmaRange, DmaRanges, DmaReach, DmaWindow, PlacedNodes,
-    MAX_DMA_WINDOWS, MAX_WALK_DEPTH,
+    bus_dma_ranges, bus_level, dma_ranges, dma_reach, placed_nodes, reg_entry_count,
+    scan_translated, translate, translated_reg, BusLevel, DmaRange, DmaRanges, DmaReach, DmaWindow,
+    PlacedNodes, MAX_DMA_WINDOWS, MAX_WALK_DEPTH,
 };
 pub use idmap::{IdMap, IdMapEntry};
 pub use specifier::{phandle_args, PhandleArgs, PhandleArgsIter};
@@ -245,9 +245,9 @@ impl<'a> Fdt<'a> {
     /// `#size-cells` (defaulting to the Devicetree-spec values until the
     /// root overrides them). Pairs are reported exactly as encoded —
     /// including a zero `size` — so the caller applies its own usability
-    /// policy; a `reg` whose tail is truncated short of a whole pair, or
-    /// whose cell counts cannot be represented in a `u64`, yields only the
-    /// whole pairs before the defect (fail closed, never an invented
+    /// policy; a `reg` whose tail is truncated short of a whole pair yields
+    /// only the whole pairs before it, and one whose cell counts cannot be
+    /// represented in a `u64` yields none (fail closed, never an invented
     /// range).
     ///
     /// # Errors
@@ -1210,24 +1210,24 @@ pub fn read_cells(value: &[u8], off: usize, cells: u32) -> Option<u64> {
 }
 
 /// Invoke `f(address, size)` for every whole `(address, size)` pair in a
-/// `reg` property value. Out-of-range cell counts are rejected by
-/// [`read_cells`] (no pair is reported); a truncated trailing pair is
-/// ignored (fail closed, never an invented range).
+/// `reg` property value. Cell counts [`read_cells`] cannot decode report no
+/// pair; a truncated trailing pair is ignored (fail closed, never an
+/// invented range).
 fn each_reg_pair<F: FnMut(u64, u64)>(value: &[u8], addr_cells: u32, size_cells: u32, f: &mut F) {
-    let stride = (addr_cells as usize + size_cells as usize) * 4;
-    if stride == 0 {
+    // Refused before any arithmetic, so a hostile count cannot wrap the
+    // stride on a 32-bit target.
+    if !(1..=2).contains(&addr_cells) || !(1..=2).contains(&size_cells) {
         return;
     }
-    let mut off = 0;
-    while off + stride <= value.len() {
-        let Some(base) = read_cells(value, off, addr_cells) else {
-            return;
-        };
-        let Some(size) = read_cells(value, off + (addr_cells as usize) * 4, size_cells) else {
+    let size_at = addr_cells as usize * 4;
+    for pair in value.chunks_exact(size_at + size_cells as usize * 4) {
+        let (Some(base), Some(size)) = (
+            read_cells(pair, 0, addr_cells),
+            read_cells(pair, size_at, size_cells),
+        ) else {
             return;
         };
         f(base, size);
-        off += stride;
     }
 }
 
@@ -1664,6 +1664,30 @@ mod tests {
         let blob = b.build();
         let fdt = Fdt::new(&blob).expect("valid fdt");
         assert_eq!(all_regions(&fdt), alloc::vec![(0x0, 0x4000_0000)]);
+    }
+
+    /// Counts no `u64` holds, among them ones whose stride wraps a 32-bit
+    /// offset, report no pair.
+    #[test]
+    fn each_memory_region_reports_nothing_for_undecodable_cell_counts() {
+        for (address_cells, size_cells) in
+            [(3, 2), (2, 0), (u32::MAX, 1), (0x4000_0000, 0x4000_0000)]
+        {
+            let mut b = FdtWriter::new();
+            b.begin_node("");
+            b.prop_u32("#address-cells", address_cells);
+            b.prop_u32("#size-cells", size_cells);
+            b.begin_node("memory@0");
+            b.prop("reg", &[0u8; 64]);
+            b.end_node();
+            b.end_node();
+            let blob = b.build();
+            let fdt = Fdt::new(&blob).expect("valid fdt");
+            assert!(
+                all_regions(&fdt).is_empty(),
+                "{address_cells:#x}/{size_cells:#x}"
+            );
+        }
     }
 
     #[test]

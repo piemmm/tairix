@@ -80,6 +80,7 @@ use crate::dispatch_slot::RescheduleAction;
 use crate::procsignal::ThreadGate;
 use crate::procspace::ProcessSpace;
 use crate::sleeplock::LineRow;
+use crate::spawn::UserThreadEntry;
 
 /// Default per-kthread kernel-stack size, in bytes — a **release-tuned
 /// policy value**, not a single worst-case constant.
@@ -386,12 +387,21 @@ enum RunState {
     Finished,
 }
 
+/// How a kthread's body ends.
+pub enum BodyEnd {
+    /// The task is done.
+    Exit,
+    /// The task enters user mode at this entry once the body, and all it
+    /// owns, has been dropped: user mode never returns to drop it.
+    EnterUser(UserThreadEntry),
+}
+
 /// The work-closure type a kthread runs: a `Send` coroutine body that
-/// drives a [`Yielder`] to suspend cooperatively and returns when the task
-/// is done. Boxed and type-erased so [`ThreadControl`] does not carry the
+/// drives a [`Yielder`] to suspend cooperatively and returns how the task
+/// ends. Boxed and type-erased so [`ThreadControl`] does not carry the
 /// concrete closure type (which would otherwise leak into every consumer's
 /// generics).
-type Work<C> = Box<dyn FnMut(&mut Yielder<C>) + Send + 'static>;
+type Work<C> = Box<dyn FnMut(&mut Yielder<C>) -> BodyEnd + Send + 'static>;
 
 /// The suspension handle a kthread's work closure uses to cooperatively
 /// yield the CPU back to the scheduler.
@@ -838,10 +848,11 @@ struct UserUpgrade {
 ///
 /// Reached via [`ContextSwitch::switch`] into the frame
 /// [`ContextSwitch::prepare`] seeded with `arg` = the task's
-/// `*mut ThreadControl<C, S>`. It takes the work out of the control block,
-/// runs it to completion (the work drives its [`Yielder`] to suspend and
-/// resume in between), then marks the task terminal and switches back to
-/// the dispatcher, never to be resumed.
+/// `*mut ThreadControl<C, S>`. It takes the work out of the control block
+/// and runs it to completion (the work drives its [`Yielder`] to suspend and
+/// resume in between). It then enters user mode at the entry the work ended
+/// with, or marks the task terminal and switches back to the dispatcher,
+/// never to be resumed.
 ///
 /// # Safety
 ///
@@ -865,10 +876,20 @@ where
     // falls through to the terminal switch-back (fail closed).
     // SAFETY: `ctl` is the live control block per this function's contract.
     let work = unsafe { (*ctl).work.take() };
-    if let Some(mut work) = work {
+    if let Some(work) = work {
         // SAFETY: `ctl` is live, and the task's own control flow owns it.
         let mut yielder = unsafe { yielder_of(ctl) };
-        work(&mut yielder);
+        if let BodyEnd::EnterUser(entry) = run_body(work, &mut yielder) {
+            // Only a task whose switch-in hook reactivates its address space
+            // may enter user mode; any other fails closed to exit.
+            // SAFETY: `ctl` is live.
+            if unsafe { (*ctl).pre_resume.is_some() } {
+                // SAFETY: the dispatcher ran the task's switch-in hook before
+                // it last resumed it, so its address space is the active one,
+                // and the trap path is installed before any task is admitted.
+                unsafe { enter_user(entry, &mut yielder) }
+            }
+        }
     }
 
     // The work returned: the task is terminal. Record `Exit` so the shim
@@ -894,6 +915,34 @@ where
             );
         }
     }
+}
+
+/// Run `work` to its end and drop it, with all it owns, before returning how
+/// it ended: a task entering user mode never comes back to drop it.
+fn run_body<C: ContextSwitch + Copy>(mut work: Work<C>, yielder: &mut Yielder<C>) -> BodyEnd {
+    work(yielder)
+}
+
+/// Diverge into user mode at `entry`, from the task `yielder` drives.
+///
+/// # Safety
+///
+/// As [`tairix_arch_api::EnterUser::enter_user`]: the task's address space
+/// must be the active one on the calling CPU and the user→kernel trap path
+/// installed, so its first syscall is handled.
+unsafe fn enter_user<C: ContextSwitch + Copy>(
+    entry: UserThreadEntry,
+    yielder: &mut Yielder<C>,
+) -> ! {
+    // A reschedule latched before the thread's first entry is honoured now
+    // rather than at its first interrupt. It returns with interrupts masked,
+    // so nothing suspends the thread between the note and the entry.
+    crate::preempt::settle_before_user();
+    yielder.note_user_entry();
+    // SAFETY: forwarded contract. A suspension above resumes through the
+    // thread's switch-in hook, which makes its address space active on
+    // whichever CPU resumes it.
+    unsafe { entry.port.enter_user(entry.regs) }
 }
 
 /// Admit a resumable kthread onto `scheduler`, giving it a fresh
@@ -958,13 +1007,17 @@ where
     S: KernelStack + Send + 'static,
     W: FnMut(&mut Yielder<C>) + Send + 'static,
 {
+    let mut work = work;
     spawn_control(
         scheduler,
         home_cpu,
         priority,
         cs,
         stack,
-        work,
+        move |yielder: &mut Yielder<C>| {
+            work(yielder);
+            BodyEnd::Exit
+        },
         None,
         None,
         Admission::Runnable,
@@ -981,7 +1034,8 @@ where
 /// only then unparks it, so no CPU can dispatch — and take work from — the
 /// child before that state exists (the same born-parked discipline the user
 /// admit path uses). The child later upgrades itself into a user kthread
-/// through [`Yielder::become_user`] once it has built its image.
+/// through [`Yielder::become_user`] once it has built its image, and ends
+/// with the entry it built.
 ///
 /// # Errors
 ///
@@ -999,7 +1053,7 @@ where
     A: SchedulerArch,
     P: SchedulerPolicy<A>,
     S: KernelStack + Send + 'static,
-    W: FnMut(&mut Yielder<C>) + Send + 'static,
+    W: FnMut(&mut Yielder<C>) -> BodyEnd + Send + 'static,
 {
     spawn_control(
         scheduler,
@@ -1014,118 +1068,17 @@ where
     )
 }
 
-/// Admit a resumable **user** (EL0) kthread onto `scheduler`, giving it a
-/// fresh heap-backed kernel stack ([`BoxStack`]).
-///
-/// Identical to [`spawn_kthread`] but carries a `pre_resume` hook the
-/// dispatcher runs immediately before every switch into the task
-/// (`plans/SPAWN.md` SP2). The hook reactivates the task's user address
-/// space — its arch page-table root — so the task `eret`s back into EL0
-/// under the correct translation regime and stays isolated from its
-/// siblings.
-///
-/// `work` diverges into EL0 through
-/// [`UserThreadEntry::enter`](crate::UserThreadEntry::enter), the one entry
-/// that records it, so the task's trap-path suspensions balance the port's
-/// entry convention; the reschedule machinery brings control back to the
-/// dispatcher on each rescheduling syscall.
-///
-/// # Errors
-///
-/// As [`spawn_kthread`].
-pub fn spawn_user_kthread<C, A, P, R, W>(
-    scheduler: &P,
-    cs: C,
-    home_cpu: CpuId,
-    priority: Priority,
-    pre_resume: R,
-    work: W,
-) -> SchedResult<TaskId>
-where
-    C: ContextSwitch + Copy + Send + 'static,
-    A: SchedulerArch,
-    P: SchedulerPolicy<A>,
-    R: FnMut(u64, AddressTag) + Send + 'static,
-    W: FnMut(&mut Yielder<C>) + Send + 'static,
-{
-    let stack = BoxStack::new().ok_or(SchedError::OutOfMemory)?;
-    spawn_user_kthread_with_stack(
-        scheduler,
-        cs,
-        stack,
-        home_cpu,
-        priority,
-        pre_resume,
-        work,
-        Admission::Runnable,
-    )
-}
-
 /// Admit a resumable user (EL0) kthread onto `scheduler` over a
-/// caller-supplied kernel stack `stack`.
+/// caller-supplied kernel stack, sharing its process's live, mutable user
+/// address space.
 ///
-/// The stack-owning counterpart of [`spawn_user_kthread`], in the same
-/// relation [`spawn_kthread_with_stack`] holds to [`spawn_kthread`].
-///
-/// `parked` admits the task suspended (see
-/// [`SchedulerPolicy::spawn_parked`]): the caller installs the task's
-/// per-task state under the returned id and unparks it. `false` is the
-/// ordinary Ready admission.
-///
-/// # Errors
-///
-/// As [`spawn_kthread`].
-#[allow(clippy::too_many_arguments)]
-pub fn spawn_user_kthread_with_stack<C, A, P, S, R, W>(
-    scheduler: &P,
-    cs: C,
-    stack: S,
-    home_cpu: CpuId,
-    priority: Priority,
-    pre_resume: R,
-    work: W,
-    admission: Admission,
-) -> SchedResult<TaskId>
-where
-    C: ContextSwitch + Copy + Send + 'static,
-    A: SchedulerArch,
-    P: SchedulerPolicy<A>,
-    S: KernelStack + Send + 'static,
-    R: FnMut(u64, AddressTag) + Send + 'static,
-    W: FnMut(&mut Yielder<C>) + Send + 'static,
-{
-    let pre_resume: PreResume =
-        Box::try_new(pre_resume).map_err(|_| tairix_kernel_sched_api::SchedError::OutOfMemory)?;
-    spawn_control(
-        scheduler,
-        home_cpu,
-        priority,
-        cs,
-        stack,
-        work,
-        Some(pre_resume),
-        None,
-        admission,
-    )
-}
-
-/// Admit a resumable user (EL0) kthread that **shares its process's live,
-/// mutable user address space** onto `scheduler` over a caller-supplied
-/// kernel stack.
-///
-/// The production form of [`spawn_user_kthread_with_stack`] for a task whose
-/// `mem_map` / `mmio_map` syscalls must mutate its own address space
-/// (`plans/PI.md` 5d-0-ii (b′)): the [`ProcessSpace`] handle is cloned into
-/// the task's control block for its whole life, and the dispatcher publishes
-/// a pointer to it in the discovered per-CPU state while the task is
-/// switched in, so the syscall producers reach it through
-/// [`with_current_live_space`]. The space (and its page-table frames) is
-/// reclaimed when the last thread of the process exits and drops its
-/// control block.
-///
-/// `parked` admits the task suspended (see
-/// [`SchedulerPolicy::spawn_parked`]); `false` is the ordinary Ready
-/// admission.
+/// `pre_resume` runs immediately before every switch into the task and
+/// reactivates its address space (`plans/SPAWN.md` SP2). The task's
+/// `mem_map` / `mmio_map` syscalls mutate `live` through
+/// [`with_current_live_space`], which the dispatcher publishes while the task
+/// is switched in (`plans/PI.md` 5d-0-ii (b′)); the space is reclaimed when
+/// the process's last thread exits. `work` ends with the entry the task
+/// enters user mode at.
 ///
 /// # Errors
 ///
@@ -1148,7 +1101,7 @@ where
     P: SchedulerPolicy<A>,
     S: KernelStack + Send + 'static,
     R: FnMut(u64, AddressTag) + Send + 'static,
-    W: FnMut(&mut Yielder<C>) + Send + 'static,
+    W: FnMut(&mut Yielder<C>) -> BodyEnd + Send + 'static,
 {
     let pre_resume: PreResume =
         Box::try_new(pre_resume).map_err(|_| tairix_kernel_sched_api::SchedError::OutOfMemory)?;
@@ -1165,8 +1118,9 @@ where
     )
 }
 
-/// Shared admission path for [`spawn_kthread_with_stack`] and
-/// [`spawn_user_kthread_with_stack`]: build the boxed [`ThreadControl`]
+/// Shared admission path for [`spawn_kthread_with_stack`],
+/// [`spawn_kthread_with_stack_parked`] and
+/// [`spawn_user_kthread_with_stack_live`]: build the boxed [`ThreadControl`]
 /// (kernel or user, per `pre_resume`) and hand the scheduler the
 /// owning shim closure (one admission path).
 ///
@@ -1192,7 +1146,7 @@ where
     A: SchedulerArch,
     P: SchedulerPolicy<A>,
     S: KernelStack + Send + 'static,
-    W: FnMut(&mut Yielder<C>) + Send + 'static,
+    W: FnMut(&mut Yielder<C>) -> BodyEnd + Send + 'static,
 {
     if !cpu_state::ensure(scheduler.cpu_count(), home_cpu) {
         return Err(tairix_kernel_sched_api::SchedError::NoSuchCpu);
@@ -2165,7 +2119,7 @@ mod tests {
             action: TaskAction::Yield,
             state: RunState::NotStarted,
             stack,
-            work: Some(Box::new(|_y: &mut Yielder<C>| {})),
+            work: Some(Box::new(|_y: &mut Yielder<C>| BodyEnd::Exit)),
             pre_resume: None,
             live: None,
             pending_upgrade: None,
@@ -2191,7 +2145,7 @@ mod tests {
             action: TaskAction::Yield,
             state: RunState::NotStarted,
             stack,
-            work: Some(Box::new(|_y: &mut Yielder<C>| {})),
+            work: Some(Box::new(|_y: &mut Yielder<C>| BodyEnd::Exit)),
             pre_resume: Some(Box::new(move |_stack_top: u64, _tag: AddressTag| {
                 hits.fetch_add(1, Ordering::SeqCst);
             })),
@@ -2354,6 +2308,37 @@ mod tests {
         assert_eq!(rec.last_next.load(Ordering::SeqCst), unsafe {
             addr_of_mut!((*ctl).dispatch_ctx)
         } as u64);
+    }
+
+    #[test]
+    fn a_body_and_all_it_owns_are_dropped_before_its_user_entry_is_taken() {
+        let rec = recorder!();
+        let mut control = control_with(RecordingCs(rec), BoxStack::new().expect("stack allocates"));
+        let ctl: *mut ThreadControl<RecordingCs, BoxStack> = addr_of_mut!(*control);
+        let mut yielder = unsafe { yielder_of(ctl) };
+        let owned = Arc::new(());
+        let held = Arc::clone(&owned);
+        let entry = UserThreadEntry {
+            port: &crate::test_arch::NEVER_ENTER_USER,
+            regs: tairix_arch_api::UserEntry::new(0x1000, 0x2000, 0, 0),
+        };
+        let work: Work<RecordingCs> = Box::new(move |_| {
+            assert_eq!(
+                Arc::strong_count(&held),
+                2,
+                "the body runs holding its capture"
+            );
+            BodyEnd::EnterUser(entry)
+        });
+
+        let end = run_body(work, &mut yielder);
+
+        assert!(matches!(end, BodyEnd::EnterUser(_)));
+        assert_eq!(
+            Arc::strong_count(&owned),
+            1,
+            "the body's captures outlived it"
+        );
     }
 
     #[test]
@@ -2882,7 +2867,7 @@ mod tests {
             BoxStack::new().expect("stack allocates"),
             cpu,
             Priority::Normal,
-            |_y: &mut Yielder<RecordingCs>| {},
+            |_y: &mut Yielder<RecordingCs>| BodyEnd::Exit,
         )
         .expect("admitted parked");
         crate::procsignal::install_gate(id, tairix_kernel_sec::ProcessId(id))

@@ -11,8 +11,8 @@
 //!    accumulator or flag no path wrote, a register past the thread's part
 //!    of the file, a uniform past the stream, the TMU's queues past their
 //!    depth or empty, or leaving the program: what admission exists to rule
-//!    out. A memory fault, a runaway or a deadlock it does not rule out — the
-//!    context's own MMU and the reset contain those.
+//!    out. A memory fault or a runaway it does not rule out — the context's
+//!    own MMU and the reset contain those.
 //!
 //! Random words alone are held to the first.
 //!
@@ -168,6 +168,7 @@ fn supply(program: &Program) -> (Memory, Supply) {
         push_address: 0x8000,
         descriptors,
         workgroups: [1, 1, 1],
+        job_batches: 0,
         workgroup_memory: 0x20_0000,
         scratch: 0x30_0000,
         discard: 0x38_0000,
@@ -192,7 +193,7 @@ fn check(program: &Program) -> bool {
     }
     let (mut memory, supply) = supply(program);
     match run(program, &mut memory, &supply) {
-        Ok(()) | Err(Fault::Memory(_) | Fault::Runaway | Fault::Deadlock) => {}
+        Ok(()) | Err(Fault::Memory(_) | Fault::Runaway) => {}
         Err(fault) => panic!(
             "admitted, then {fault:?}:\n{}",
             listing(program, fault.at().unwrap_or(0), 12)

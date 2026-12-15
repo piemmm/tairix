@@ -890,8 +890,11 @@ pub const SPAWN_FLAGS_ALL: u64 = SPAWN_FLAG_SANDBOX | SPAWN_FLAG_FOREGROUND | SP
 /// `argv[0]` is data its spawner chose, not authority. Passing this token
 /// as the `spawn` path makes the kernel substitute the exact registry or
 /// store-bundle path it admitted the *caller* from (its own attested
-/// record), then run the ordinary resolution and load gate over it — the
-/// token never bypasses a check, it only supplies the path.
+/// record), then run the ordinary resolution and load gate over it. A
+/// driver allowed to spawn instead runs the image its load gate verified,
+/// which its record keeps, under the capability request verified with it.
+/// Either way the child is the program the kernel admitted the caller as,
+/// and its authority is no wider.
 ///
 /// The token serves **any** spawn of the caller's own binary — sandboxed
 /// ([`SPAWN_FLAG_SANDBOX`]) or plain — but only when the caller's record

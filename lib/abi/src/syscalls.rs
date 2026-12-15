@@ -3212,17 +3212,17 @@ pub const SYSCALLS: &[SyscallSpec] = &[
     SyscallSpec {
         number: SyscallNumber::SHM_CREATE_DMA,
         name: "shm_create_dma",
-        arg_count: 5,
+        arg_count: 6,
         args: [
             // The `Dma` grant handle, the byte length, the address bits the
-            // device drives, then the out pointers for the region id and the
-            // device address.
+            // device drives, the device's access (`DmaAccess`), then the out
+            // pointers for the region id and the device address.
             AbiType::Handle,
             AbiType::Len,
             AbiType::U32,
+            AbiType::U32,
             AbiType::UserPtr,
             AbiType::UserPtr,
-            AbiType::Unit,
         ],
         // The base virtual address of the caller's mapping, or `-errno`.
         ret: AbiType::U64,

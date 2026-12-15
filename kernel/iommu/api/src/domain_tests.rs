@@ -125,6 +125,7 @@ fn a_stream_detached_is_blocked_and_its_domain_s_no_more() {
                 order: 0,
             }],
             0,
+            Access::READ_WRITE,
         )
         .unwrap();
     assert_eq!(unit.access(9, iova, false), Some(0x4000_0000));
@@ -143,7 +144,9 @@ fn a_stream_detached_is_blocked_and_its_domain_s_no_more() {
 }
 
 fn mapped_page(domain: &mut Domain<'_>, phys: u64) -> u64 {
-    domain.map(&[FrameRun { phys, order: 0 }], 0).unwrap()
+    domain
+        .map(&[FrameRun { phys, order: 0 }], 0, Access::READ_WRITE)
+        .unwrap()
 }
 
 #[test]
@@ -229,6 +232,7 @@ fn a_domain_made_within_an_aperture_hands_out_nothing_past_it() {
             order: 0,
         }],
         0,
+        Access::READ_WRITE,
     ) {
         handed.push(iova);
     }
@@ -264,6 +268,7 @@ fn a_block_maps_top_down_at_its_own_alignment_below_the_reach() {
                 order: 9,
             }],
             0,
+            Access::READ_WRITE,
         )
         .unwrap();
     assert_eq!(iova, (1 << 39) - (PAGE << 9));
@@ -274,6 +279,7 @@ fn a_block_maps_top_down_at_its_own_alignment_below_the_reach() {
                 order: 0,
             }],
             1 << 32,
+            Access::READ_WRITE,
         )
         .unwrap();
     assert!(low + PAGE <= 1 << 32);
@@ -310,7 +316,7 @@ fn runs_map_back_to_back_at_one_iova() {
             order: 0,
         },
     ];
-    let iova = domain.map(&runs, 0).unwrap();
+    let iova = domain.map(&runs, 0, Access::READ_WRITE).unwrap();
     assert!(
         iova.is_multiple_of(PAGE << 10),
         "the block of the next power of two"
@@ -325,7 +331,11 @@ fn runs_map_back_to_back_at_one_iova() {
     assert_eq!(unit.access(9, last + PAGE, false), None, "past the runs");
     domain.unmap(iova).unwrap();
     assert_eq!(unit.access(9, iova, false), None);
-    assert_eq!(domain.map(&runs, 0), Ok(iova), "the block came back whole");
+    assert_eq!(
+        domain.map(&runs, 0, Access::READ_WRITE),
+        Ok(iova),
+        "the block came back whole"
+    );
     domain.destroy().unwrap();
     assert_eq!(frames.live(), 0);
 }
@@ -348,13 +358,22 @@ fn a_carve_of_runs_is_refused_whole() {
         phys: 0x4000_0000,
         order: 9,
     };
-    assert_eq!(domain.map(&[small, large], 0), Err(IommuError::OutOfRange));
+    assert_eq!(
+        domain.map(&[small, large], 0, Access::READ_WRITE),
+        Err(IommuError::OutOfRange)
+    );
     let misaligned = FrameRun {
         phys: 0x4000_1000,
         order: 1,
     };
-    assert_eq!(domain.map(&[misaligned], 0), Err(IommuError::OutOfRange));
-    assert_eq!(domain.map(&[], 0), Err(IommuError::OutOfRange));
+    assert_eq!(
+        domain.map(&[misaligned], 0, Access::READ_WRITE),
+        Err(IommuError::OutOfRange)
+    );
+    assert_eq!(
+        domain.map(&[], 0, Access::READ_WRITE),
+        Err(IommuError::OutOfRange)
+    );
     assert_eq!(domain.mapped(), 0);
 
     // The block above keeps the tables the large run lands in, so only the
@@ -366,11 +385,15 @@ fn a_carve_of_runs_is_refused_whole() {
                 order: 10,
             }],
             0,
+            Access::READ_WRITE,
         )
         .unwrap();
     let below = keeper - (PAGE << 10);
     frames.limit(0);
-    assert_eq!(domain.map(&[large, small], 0), Err(IommuError::Exhausted));
+    assert_eq!(
+        domain.map(&[large, small], 0, Access::READ_WRITE),
+        Err(IommuError::Exhausted)
+    );
     assert_eq!(
         unit.access(9, below, false),
         None,
@@ -379,7 +402,7 @@ fn a_carve_of_runs_is_refused_whole() {
     assert_eq!(domain.mapped(), 1);
     frames.limit(usize::MAX);
     assert_eq!(
-        domain.map(&[large, small], 0),
+        domain.map(&[large, small], 0, Access::READ_WRITE),
         Ok(below),
         "its block came back"
     );
@@ -405,6 +428,7 @@ fn a_streams_reserved_iova_is_never_handed_out() {
                     order: 8,
                 }],
                 0,
+                Access::READ_WRITE,
             )
             .unwrap();
         assert!(
@@ -439,6 +463,7 @@ fn an_unmap_is_confirmed_before_the_iova_comes_back() {
                 order: 0,
             }],
             0,
+            Access::READ_WRITE,
         )
         .unwrap();
     assert!(unit.access(3, first, true).is_some());
@@ -453,6 +478,7 @@ fn an_unmap_is_confirmed_before_the_iova_comes_back() {
                 order: 0,
             }],
             0,
+            Access::READ_WRITE,
         )
         .unwrap();
     assert_eq!(again, first, "a confirmed IOVA is reused");
@@ -473,6 +499,7 @@ fn an_unconfirmed_unmap_stays_recorded_until_a_later_sync_confirms_it() {
                 order: 0,
             }],
             0,
+            Access::READ_WRITE,
         )
         .unwrap();
     assert_eq!(domain.unmap(first), Err(IommuError::Unconfirmed));
@@ -489,6 +516,7 @@ fn an_unconfirmed_unmap_stays_recorded_until_a_later_sync_confirms_it() {
                 order: 0,
             }],
             0,
+            Access::READ_WRITE,
         )
         .unwrap();
     assert_ne!(next, first, "an unconfirmed IOVA is not reused");
@@ -503,7 +531,8 @@ fn an_unconfirmed_unmap_stays_recorded_until_a_later_sync_confirms_it() {
                     phys: 0x9000_2000,
                     order: 0
                 }],
-                0
+                0,
+                Access::READ_WRITE
             )
             .unwrap(),
         first,
@@ -593,6 +622,7 @@ fn identity_windows_are_kept_mapped_and_out_of_the_iova_space() {
                     order: 7,
                 }],
                 0x7C00_0000,
+                Access::READ_WRITE,
             )
             .unwrap();
         assert!(iova + (PAGE << 7) <= window.start || iova >= window.end);
@@ -611,7 +641,8 @@ fn a_block_the_unit_cannot_name_is_refused() {
                 phys: 1 << 46,
                 order: 0
             }],
-            0
+            0,
+            Access::READ_WRITE
         ),
         Err(IommuError::OutOfRange)
     );
@@ -621,7 +652,8 @@ fn a_block_the_unit_cannot_name_is_refused() {
                 phys: 0x1001,
                 order: 0
             }],
-            0
+            0,
+            Access::READ_WRITE
         ),
         Err(IommuError::OutOfRange)
     );
@@ -631,7 +663,8 @@ fn a_block_the_unit_cannot_name_is_refused() {
                 phys: 0x1000,
                 order: 60
             }],
-            0
+            0,
+            Access::READ_WRITE
         ),
         Err(IommuError::OutOfRange)
     );
@@ -641,7 +674,8 @@ fn a_block_the_unit_cannot_name_is_refused() {
                 phys: 0x1000,
                 order: 0
             }],
-            PAGE
+            PAGE,
+            Access::READ_WRITE
         ),
         Err(IommuError::Exhausted)
     );
@@ -667,6 +701,7 @@ fn a_dropped_domain_blocks_its_streams() {
                     order: 0,
                 }],
                 0,
+                Access::READ_WRITE,
             )
             .unwrap()
     };
@@ -706,7 +741,9 @@ fn the_model_keeps_a_blocked_stream_silent() {
 }
 
 fn page_carve(domain: &mut Domain<'_>, phys: u64) -> u64 {
-    domain.map(&[FrameRun { phys, order: 0 }], 0).unwrap()
+    domain
+        .map(&[FrameRun { phys, order: 0 }], 0, Access::READ_WRITE)
+        .unwrap()
 }
 
 /// Mappings taken out of the tables leave the device at once, keep their

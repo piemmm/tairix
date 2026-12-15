@@ -653,6 +653,7 @@ members = [
     "tests/integration/watchdog_qemu_aarch64",
     "tests/integration/framestats_program",
     "tests/integration/venus_check_program",
+    "tests/integration/v3d_check",
     "tests/integration/desktop_hover_qemu_aarch64",
     "tests/integration/shadercheck_program",
     "tests/integration/svgtext_program",

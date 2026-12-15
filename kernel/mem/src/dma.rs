@@ -69,6 +69,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::ptr::NonNull;
 
+use tairix_abi::driver::DmaAccess;
 use tairix_abi::DmaCoherence;
 use tairix_collections::HashMap;
 use tairix_hash::BuildFastHash;
@@ -317,8 +318,8 @@ pub trait DmaCustody: Sync {
 pub trait DeviceTranslation: Sync {
     /// Map `blocks`, largest first, back to back into `context`'s domain of
     /// `node`'s owner admitted as `generation` (`0` its first), at one IOVA
-    /// ending at most at `limit` (`0` for the domain's reach), and return the
-    /// IOVA.
+    /// ending at most at `limit` (`0` for the domain's reach), for the device
+    /// to use as `access` says, and return the IOVA.
     ///
     /// # Errors
     ///
@@ -339,6 +340,7 @@ pub trait DeviceTranslation: Sync {
         context: u32,
         blocks: &[FrameBlock],
         limit: u64,
+        access: DmaAccess,
     ) -> Result<u64, DmaError>;
 
     /// Take the device's reach to the carve mapped at `iova` in `context`'s
@@ -404,9 +406,16 @@ impl DmaTranslator {
         (self.output_limit != u64::MAX).then_some(PhysAddr::new(self.output_limit))
     }
 
+    /// A pool's carves hold rings and buffers the device writes.
     fn map(&self, blocks: &[FrameBlock], limit: u64) -> Result<u64, DmaError> {
-        self.domains
-            .map(self.node, self.generation, self.context, blocks, limit)
+        self.domains.map(
+            self.node,
+            self.generation,
+            self.context,
+            blocks,
+            limit,
+            DmaAccess::ReadWrite,
+        )
     }
 
     fn unmap(&self, iova: u64) -> Result<(), DmaError> {

@@ -6,11 +6,13 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use tairix_abi::time::MonotonicClock;
+use tairix_gpu::Limits;
+use tairix_shaderir::{lower, Lanes};
 use tairix_spirv::assemble::{admitted_body_ops, admitted_glsl};
 use tairix_spirv::{Op, Value};
 
-use super::{compare, families, run, Held, Output, Ran};
-use crate::Difference;
+use super::{compare, families, run, Family, Held, Output, Ran};
+use crate::{Difference, REFERENCE_MEMORY};
 
 /// A clock that never moves, so no deadline passes while the corpus runs.
 struct Still;
@@ -113,7 +115,6 @@ fn known_answers_are_what_the_specification_gives() {
         ("LoopMerge", 55),
         // The word the atomic left, written before what it answered.
         ("AtomicIAdd", 42),
-        ("ControlBarrier", 4),
         ("ArrayLength", memory_words),
         ("ImageQuerySamples", 4),
         ("DPdx", 3.0f32.to_bits()),
@@ -121,6 +122,173 @@ fn known_answers_are_what_the_specification_gives() {
     ] {
         let (_, _, word) = first_of(&answered, case);
         assert_eq!(word, expected, "{case}");
+    }
+}
+
+/// A device's limits made one short.
+type Shorten = fn(&mut Limits);
+
+/// The families running the barrier kernel, as many workgroups at once.
+fn barrier_families() -> impl Iterator<Item = &'static Family> {
+    families().filter(|family| family.name.starts_with("the corpus's barriers"))
+}
+
+#[test]
+fn every_invocation_of_every_workgroup_reads_its_neighbour_s_word_across_the_barrier() {
+    let expected = run(&reference()).expect("the corpus runs");
+    let mut shapes = Vec::new();
+    for family in barrier_families() {
+        let (lanes, groups) = (family.invocations, family.groups);
+        shapes.push((lanes, groups));
+        let place = expected
+            .iter()
+            .position(|ran| ran.family == family.name)
+            .expect("run");
+        let ran = &expected[place];
+        assert_eq!(
+            ran.outputs.len(),
+            (lanes * groups) as usize,
+            "{}",
+            ran.family
+        );
+        let left = ran.left.as_ref().expect("the software device holds it");
+        let first = ran.outputs[0].0;
+        for group in 0..groups {
+            for lane in 0..lanes {
+                let at = (first + group * lanes + lane) as usize;
+                let neighbour = group * lanes + (lane + 1) % lanes;
+                assert_eq!(
+                    left[at],
+                    3 * neighbour + 1,
+                    "{}: lane {lane} of workgroup {group}",
+                    ran.family
+                );
+            }
+        }
+        if groups > 1 {
+            // Lane 0's neighbour in the next workgroup, as a device whose
+            // workgroups shared their memory would leave it.
+            let mut answered = expected.clone();
+            let theirs = 3 * (lanes + (1 % lanes)) + 1;
+            answered[place].left.as_mut().expect("ran")[first as usize] = theirs;
+            assert_eq!(
+                compare(&answered, &expected),
+                Err(Difference::Corpus {
+                    family: ran.family,
+                    case: "ControlBarrier",
+                    device: theirs,
+                    reference: left[first as usize],
+                }),
+                "{}",
+                ran.family
+            );
+        }
+    }
+    assert_eq!(
+        shapes,
+        [(1, 1024), (5, 204), (16, 64), (24, 42), (64, 16), (256, 4)]
+    );
+}
+
+#[test]
+fn a_family_fits_limits_holding_each_of_its_bounds_exactly() {
+    let largest = barrier_families()
+        .find(|family| family.invocations == 256)
+        .expect("a workgroup of 256");
+    let bytes = largest.build().expect("built").workgroup_bytes;
+    assert_eq!(bytes, 256 * 4);
+    let exact = Limits {
+        max_workgroup_size: [256, 1, 1],
+        max_workgroup_invocations: 256,
+        max_workgroup_count: [4, 1, 1],
+        max_workgroup_memory: bytes,
+        ..reference().info().limits
+    };
+    assert!(largest.fits(&exact, bytes));
+    let short: [Shorten; 4] = [
+        |limits| limits.max_workgroup_size[0] = 255,
+        |limits| limits.max_workgroup_invocations = 255,
+        |limits| limits.max_workgroup_count[0] = 3,
+        |limits| limits.max_workgroup_memory -= 1,
+    ];
+    for (bound, shorten) in short.iter().enumerate() {
+        let mut limits = exact;
+        shorten(&mut limits);
+        assert!(!largest.fits(&limits, bytes), "bound {bound}");
+    }
+    let fragment = families()
+        .find(|family| family.name == "the corpus's fragment stage")
+        .expect("the draw");
+    let none = Limits {
+        max_workgroup_size: [0; 3],
+        max_workgroup_invocations: 0,
+        max_workgroup_count: [0; 3],
+        max_workgroup_memory: 0,
+        ..exact
+    };
+    assert!(fragment.fits(&none, 0), "a draw's pixels are no workgroup");
+}
+
+/// A device holds a kernel to the workgroup memory lowering measures, so a
+/// family counting other than that misjudges which devices hold it.
+#[test]
+fn each_family_counts_the_workgroup_memory_lowering_measures() {
+    for family in families() {
+        let entry = family.build().expect("built");
+        let module = entry.run.module();
+        let [main] = module.entry_points() else {
+            panic!("{}: one entry point", family.name);
+        };
+        let specialized = module.specialize(&[]).expect("no constants to set");
+        let size = specialized.workgroup_size(0).unwrap_or([1, 1, 1]);
+        let shader =
+            lower(module, main, &specialized, size, Lanes::ManyWorkgroups).expect("lowered");
+        assert_eq!(
+            entry.workgroup_bytes,
+            shader.workgroup_words * 4,
+            "{}",
+            family.name
+        );
+    }
+}
+
+#[test]
+fn image_work_or_a_draw_as_many_workgroups_is_the_corpus_s_own_defect() {
+    for family in [
+        super::images::FAMILY.over(2),
+        super::fragment::FAMILY.over(2),
+    ] {
+        assert!(
+            matches!(family.build(), Err(tairix_gpu::Error::Malformed)),
+            "{}",
+            family.name
+        );
+    }
+}
+
+#[test]
+fn a_device_whose_limits_cannot_hold_a_family_is_not_held_to_it() {
+    let own = reference().info().limits;
+    let short: [(Shorten, u32); 3] = [
+        (|limits| limits.max_workgroup_invocations = 255, 256),
+        (|limits| limits.max_workgroup_memory = 256 * 4 - 1, 256),
+        (|limits| limits.max_workgroup_count[0] = 1023, 1),
+    ];
+    for (shorten, unheld) in short {
+        let mut limits = own;
+        shorten(&mut limits);
+        let device = tairix_gpu::testing::software_limited(
+            REFERENCE_MEMORY,
+            Arc::new(tairix_parallel::Serial),
+            limits,
+        )
+        .expect("a software device");
+        let answered = run(&device).expect("a family the device cannot hold is no refusal");
+        for (family, ran) in families().zip(&answered) {
+            let held =
+                !family.name.starts_with("the corpus's barriers") || family.invocations != unheld;
+            assert_eq!(ran.left.is_some(), held, "{}", ran.family);
+        }
     }
 }
 

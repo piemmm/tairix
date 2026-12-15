@@ -2,7 +2,9 @@
 //! `devmgr` against the V3D's node once the firmware's clocks serve, it
 //! brings the GPU out of the reset the kernel holds it in and serves it on
 //! its node's channel for the life of the process, its jobs run by an engine
-//! thread woken by its interrupt that paces its clock to its work.
+//! thread woken by its interrupt that paces its clock to its work. Started
+//! again by itself as a sandbox worker, it compiles one client's shader and
+//! does nothing else.
 //!
 //! On the host it is an inert stub so the workspace build, clippy and fmt
 //! still cover the file.
@@ -23,8 +25,10 @@ mod program {
     use tairix_abi::hwlink::LinkRole;
     use tairix_abi::hwtree::{dma_carve_window, HwDeviceClass};
     use tairix_abi::{CapabilityId, DriverError, Errno};
-    use tairix_drv_display_v3d::engine::{Engine, Record, ResetCause};
+    use tairix_drv_display_v3d::engine::{Engine, Phase, Record, ResetCause};
+    use tairix_drv_display_v3d::hang;
     use tairix_drv_display_v3d::rt::{drive, RtClock, RtPlatform, Watch};
+    use tairix_drv_display_v3d::service::{CompileService, SERVICE};
     use tairix_drv_display_v3d::{open, CORE_WINDOW, HUB_WINDOW, REQUIRED_CAPABILITIES};
     use tairix_drvrt::exit::{end, error, step, DriverExit};
     use tairix_drvrt::serve::{log_event, publish_channel, DeviceChannel};
@@ -34,12 +38,16 @@ mod program {
     use tairix_log::{EventId, Field, FieldValue, Level};
     use tairix_rt::sync::WorkerWake;
     use tairix_rt::ClockDelay;
+    use tairix_sandbox::rt::{serve_stdio, serves, worker_role};
+    use tairix_sandbox::WorkerExit;
 
     const RESET: EventId = EventId(24_950);
     const RESET_FAILED: EventId = EventId(24_951);
     const END_DEFERRED: EventId = EventId(24_952);
     const SERVED: EventId = EventId(24_953);
     const CLOCK_REFUSED: EventId = EventId(24_954);
+    const PROBED: EventId = EventId(24_955);
+    const COUNTED: EventId = EventId(24_956);
 
     /// Calls one GPU client may hold at once: its threads each waiting on
     /// one.
@@ -90,8 +98,58 @@ mod program {
                     "gpu: its clock would not change; it runs at the rate it has",
                     &[reason(why)],
                 ),
+                Record::Probed { work, probes } => log_fields::<{ 1 + hang::PROBES.len() }>(
+                    PROBED,
+                    "gpu: its registers as a reset stops its work",
+                    core::iter::once(Field {
+                        key: "work",
+                        value: FieldValue::Str(match work {
+                            Phase::Binning => "binning",
+                            Phase::Rendering => "rendering",
+                            Phase::Computing => "computing",
+                        }),
+                    })
+                    .chain(readings(hang::PROBES.iter().map(|&(key, _)| key), probes)),
+                ),
+                Record::Counted { counts, wrapped } => {
+                    log_fields::<{ hang::COUNTERS.len() + 1 }>(
+                        COUNTED,
+                        "gpu: its counts of the work a reset stops",
+                        readings(hang::COUNTERS.iter().map(|&(key, _)| key), counts)
+                            .chain(readings(["wrapped"], [wrapped])),
+                    );
+                }
             }
         }
+    }
+
+    /// A field for each key of `keys`, holding what its register read: null
+    /// where the read was refused.
+    fn readings<'a>(
+        keys: impl IntoIterator<Item = &'a str>,
+        reads: impl IntoIterator<Item = Option<u32>>,
+    ) -> impl Iterator<Item = Field<'a>> {
+        keys.into_iter().zip(reads).map(|(key, read)| Field {
+            key,
+            value: read.map_or(FieldValue::Null, |word| {
+                FieldValue::UnsignedInt(u64::from(word))
+            }),
+        })
+    }
+
+    /// Log `fields`, at most `N` of them, as one warning.
+    fn log_fields<'a, const N: usize>(
+        id: EventId,
+        message: &'static str,
+        fields: impl Iterator<Item = Field<'a>>,
+    ) {
+        let mut slots = [Field::UNSET; N];
+        let mut filled = 0;
+        for (slot, field) in slots.iter_mut().zip(fields) {
+            *slot = field;
+            filled += 1;
+        }
+        log_event(Level::Warn, id, message, slots.get(..filled).unwrap_or(&[]));
     }
 
     /// What the node granted the driver: its windows, its `Dma` grant, its
@@ -238,6 +296,14 @@ mod program {
 
     /// Program entry point; on success it never returns.
     fn main() -> i32 {
+        // Ahead of anything a driver does: a worker holds none of its grants.
+        if worker_role() {
+            return if serves(SERVICE) {
+                serve_stdio(&mut CompileService).exit_code()
+            } else {
+                WorkerExit::Unserved.code()
+            };
+        }
         let caps = REQUIRED_CAPABILITIES.iter().copied().collect();
         let Ok(host) = RtDriverHost::from_grants_query(caps, RtGrantSyscalls, None) else {
             return end(

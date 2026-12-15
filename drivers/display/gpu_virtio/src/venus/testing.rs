@@ -12,7 +12,7 @@ use core::convert::Infallible;
 use tairix_abi::time::MonotonicClock;
 use tairix_abi::DriverError;
 use tairix_gpu::{
-    BufferViewDesc, Commands, Device, Error, Format, Hardware, ImageDesc, ImageViewDesc, Job,
+    BufferViewDesc, Commands, Device, Error, Format, Hardware, ImageDesc, ImageViewDesc, Job, Keep,
     LayoutBinding, MemoryRequirements, PipelineStage, RenderStages, SamplerDesc, SetResource,
     Upkeep,
 };
@@ -378,7 +378,12 @@ impl Hardware for Idle {
         Err(Error::Unsupported)
     }
 
-    fn compute(&self, _: &Arc<Upkeep>, _: PipelineStage<'_>) -> Result<Infallible, Error> {
+    fn compute(
+        &self,
+        _: &Arc<Upkeep>,
+        _: PipelineStage<'_>,
+        _: Keep<'_>,
+    ) -> Result<Infallible, Error> {
         Err(Error::Unsupported)
     }
 

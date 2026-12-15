@@ -515,12 +515,12 @@ fn fuzz_affs_mount() {
         pages.len() > BITMAP_PAGES && !extensions.is_empty(),
         "the extended volume chains bitmap extension blocks"
     );
-    sealed_round(&extended, SMOKE_SEALED_EXTENDED, slices(1), &mut rng);
+    sealed_round(&extended, SMOKE_SEALED_EXTENDED, slices(0), &mut rng);
     drop(extended);
     for (at, dos_type) in (0u32..).zip([0, 3]) {
         let base = formatted_image(dos_type, VOLUME_BYTES);
-        sealed_round(&base, SMOKE_SEALED, slices(2 + 3 * at), &mut rng);
-        if let Some(sweep_until) = slices(3 + 3 * at) {
+        sealed_round(&base, SMOKE_SEALED, slices(1 + 3 * at), &mut rng);
+        if let Some(sweep_until) = slices(2 + 3 * at) {
             tairix_fuzzseed::budgeted_sweep(base.len(), rng.next_u64(), sweep_until, |i| {
                 let mut image = base.clone();
                 image[i] ^= 0xFF;
@@ -550,7 +550,7 @@ fn fuzz_affs_mount() {
                 exercise(&noise);
             }
             iteration += 1;
-            if !tairix_fuzzseed::within_budget(slices(4 + 3 * at)) && iteration >= SMOKE_ITERATIONS
+            if !tairix_fuzzseed::within_budget(slices(3 + 3 * at)) && iteration >= SMOKE_ITERATIONS
             {
                 break;
             }

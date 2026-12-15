@@ -45,7 +45,8 @@ use tairix_abi::{
 use tairix_arch_api::fdtwalk::{emitted, physical_master_window, push_dma_windows, FdtPlatform};
 use tairix_fdt::pci::{bridge_windows, PciSpace, PciWindow};
 use tairix_fdt::{
-    dma_reach, read_cells, scan_translated, translated_reg, BusLevel, Node, MAX_WALK_DEPTH,
+    bus_dma_ranges, dma_reach, read_cells, scan_translated, translated_reg, BusLevel, Node,
+    MAX_WALK_DEPTH,
 };
 use tairix_partids::bcm2711::{
     GENET_COMPATIBLE, GPIO_COMPATIBLE, PCIE_COMPATIBLE, THERMAL_COMPATIBLE, V3D_COMPATIBLE,
@@ -536,22 +537,39 @@ pub fn pcie_bringup(fdt: &Fdt<'_>) -> Option<PcieDiscovery> {
 }
 
 /// The inbound window the root complex at `depth` programs, its one inbound
-/// BAR, as `(cpu_top, size, pcie_base)`: of the windows its devices reach
-/// memory through, the one from the bottom of memory, where their buffers are
-/// placed, else the first. [`None`] where nothing on the way translates or
-/// bounds an address, as no window is then described.
+/// BAR, as `(cpu_top, size, pcie_base)`. The BAR sends `size` bytes of PCIe
+/// from `pcie_base` to SCB address 0, so the window is the one entry of the
+/// bridge's own `dma-ranges` landing there, clipped to the memory the buses
+/// above send SCB address 0 to. [`None`] where the bridge names no such
+/// entry, or more than one, where nothing above reaches memory from SCB
+/// address 0, or where nothing on the way translates or bounds an address,
+/// so no window is described.
 fn inbound_window(depth: usize, levels: &[BusLevel<'_>]) -> Option<(u64, u64, u64)> {
-    let reach = dma_reach(levels, depth + 1)?;
-    let windows = reach.windows()?;
-    let window = windows
-        .iter()
-        .find(|window| window.cpu == 0)
-        .or_else(|| windows.first())?;
-    Some((
-        window.cpu.checked_add(window.size)?,
-        window.size,
-        window.bus,
-    ))
+    let own = match bus_dma_ranges(levels, depth)? {
+        Some(entries) => {
+            let mut at_zero = entries.filter(|entry| entry.parent == 0 && entry.size != 0);
+            let entry = at_zero.next()?;
+            if at_zero.next().is_some() {
+                return None;
+            }
+            Some((entry.child, entry.size))
+        }
+        None => None,
+    };
+    let above = match dma_reach(levels, depth)?.windows() {
+        Some(windows) => {
+            let window = windows.iter().find(|window| window.bus == 0)?;
+            Some((window.cpu, window.size))
+        }
+        None => None,
+    };
+    let (pcie_base, size, cpu) = match (own, above) {
+        (Some((pcie_base, size)), Some((cpu, reach))) => (pcie_base, size.min(reach), cpu),
+        (Some((pcie_base, size)), None) => (pcie_base, size, 0),
+        (None, Some((cpu, reach))) => (0, reach, cpu),
+        (None, None) => return None,
+    };
+    Some((cpu.checked_add(size)?, size, pcie_base))
 }
 
 /// The memory window the root complex `node` at `depth` forwards to PCIe: the
@@ -1356,6 +1374,48 @@ mod tests {
                 early.inbound_pcie_base
             ),
             (0x4000_0000, 0x4000_0000, 0)
+        );
+    }
+
+    /// The bridge's one inbound BAR lands on SCB address 0, so a window the
+    /// tree sends elsewhere, or one `/scb` takes nowhere, is nothing it can
+    /// program and the bridge is refused rather than programmed wrongly.
+    #[test]
+    fn a_pcie_inbound_window_not_landing_at_scb_zero_is_refused() {
+        let shifted_scb = scb_entries(&[(0x8000_0000, 0, 0x4000_0000)]);
+        for (scb, pcie) in [
+            (None, pci_dma_entry(0, 0x1_0000_0000, 0x4000_0000)),
+            (
+                Some(&shifted_scb[..]),
+                pci_dma_entry(0, 0x8000_0000, 0x4000_0000),
+            ),
+            (Some(&shifted_scb[..]), pci_dma_entry(0, 0, 0x4000_0000)),
+            (
+                None,
+                [
+                    pci_dma_entry(0, 0, 0x4000_0000),
+                    pci_dma_entry(0x4_0000_0000, 0, 0x4000_0000),
+                ]
+                .concat(),
+            ),
+        ] {
+            let tree = scb_pcie_tree_reaching(scb, Some(&pcie));
+            assert!(pcie_bringup(&Fdt::new(&tree).expect("valid fdt")).is_none());
+            let nodes = discover_all(&tree);
+            assert!(dma_resources(by_key(&nodes, b"brcm,bcm2711-pcie")).is_empty());
+        }
+        // A `/scb` sending SCB address 0 elsewhere takes the window with it.
+        let scb = scb_entries(&[(0, 0x1_0000_0000, 0x1_0000_0000)]);
+        let pcie = pci_dma_entry(0x4_0000_0000, 0, 0x8000_0000);
+        let tree = scb_pcie_tree_reaching(Some(&scb), Some(&pcie));
+        let early = pcie_bringup(&Fdt::new(&tree).expect("valid fdt")).expect("the bridge");
+        assert_eq!(
+            (
+                early.dma_aperture_top,
+                early.inbound_size,
+                early.inbound_pcie_base
+            ),
+            (0x1_8000_0000, 0x8000_0000, 0x4_0000_0000)
         );
     }
 

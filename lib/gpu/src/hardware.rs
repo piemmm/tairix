@@ -8,7 +8,7 @@ use tairix_abi::time::MonotonicClock;
 use tairix_abi::DriverError;
 use tairix_rt::sync::Mutex;
 
-use tairix_spirv::{Admitted, Specialized};
+use tairix_spirv::{Admitted, SpecValue, Specialized};
 
 use crate::backend::{Backend, NoPool, Prepared};
 use crate::binding::{BindSetLayoutState, BindSetState, Bound, LayoutBinding, PushConstants};
@@ -192,16 +192,19 @@ pub trait Hardware: Send + Sync + Sized + 'static {
     ) -> Result<Self::Set, Error>;
 
     /// A compute pipeline in `context` of the entry point `stage` names,
-    /// agreed with its layout and specialized.
+    /// agreed with its layout and specialized. Device memory it keeps is
+    /// charged through `keep` before it is made, and held with the pipeline.
     ///
     /// # Errors
     ///
-    /// [`Error::OutOfMemory`] where the device cannot hold it, and
-    /// [`Error::TooLarge`] for a program past what it can carry.
+    /// [`Error::OutOfMemory`] where the device cannot hold it,
+    /// [`Error::TooLarge`] for a program past what it can carry, and what
+    /// `keep` refuses.
     fn compute(
         &self,
         context: &Arc<Self::Context>,
         stage: PipelineStage<'_>,
+        keep: Keep<'_>,
     ) -> Result<Self::Compute, Error>;
 
     /// A render pipeline in `context` of `stages`, each agreed with its
@@ -209,7 +212,8 @@ pub trait Hardware: Send + Sync + Sized + 'static {
     ///
     /// # Errors
     ///
-    /// As [`Self::compute`].
+    /// [`Error::OutOfMemory`] where the device cannot hold it, and
+    /// [`Error::TooLarge`] for a program past what it can carry.
     fn render(
         &self,
         context: &Arc<Self::Context>,
@@ -375,25 +379,7 @@ impl<H: Hardware> Backend for Driven<H> {
         let mut held: alloc::vec::Vec<SetResource<'_, H>> = alloc::vec::Vec::new();
         held.try_reserve_exact(resources.len())
             .map_err(|_| Error::OutOfMemory)?;
-        for resource in resources {
-            held.push(match resource {
-                Bound::Buffer {
-                    buffer,
-                    offset,
-                    size,
-                } => SetResource::Buffer {
-                    memory: &buffer.memory,
-                    offset: buffer.offset + offset,
-                    size: *size,
-                },
-                Bound::Sampler(sampler) => SetResource::Sampler(&sampler.form),
-                Bound::Image(view) => SetResource::Image(&view.form),
-                Bound::ImageSampler(view, sampler) => {
-                    SetResource::ImageSampler(&view.form, &sampler.form)
-                }
-                Bound::TexelBuffer(texels) => SetResource::TexelBuffer(&texels.form),
-            });
-        }
+        held.extend(resources.iter().map(described));
         // Held inline in the set, whose own size is charged.
         Ok((self.hardware.set(context, &layout.bindings, &held)?, 0))
     }
@@ -403,11 +389,14 @@ impl<H: Hardware> Backend for Driven<H> {
         context: &Arc<H::Context>,
         _: &DeviceInfo,
         stage: &StagePlan<'_>,
+        keep: impl Fn(u64) -> Result<Charge, Error>,
     ) -> Result<Prepared<Self, H::Compute>, Error> {
         Ok(Prepared {
-            form: self
-                .hardware
-                .compute(context, PipelineStage { plan: stage })?,
+            form: self.hardware.compute(
+                context,
+                PipelineStage { plan: stage },
+                Keep { charge: &keep },
+            )?,
             need: (),
             held: 0,
         })
@@ -795,6 +784,32 @@ impl<'a, H: Hardware> Sets<'a, H> {
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &'a H::Set> + 'a {
         self.sets.iter().map(|set| &set.form)
     }
+
+    /// Descriptor `descriptor` of set `set`, its layout's descriptors counted
+    /// binding by binding in the layout's order.
+    #[must_use]
+    pub fn resource(&self, set: usize, descriptor: usize) -> Option<SetResource<'a, H>> {
+        self.sets.get(set)?.resources.get(descriptor).map(described)
+    }
+}
+
+/// What `bound` is to its device.
+fn described<H: Hardware>(bound: &Bound<Driven<H>>) -> SetResource<'_, H> {
+    match bound {
+        Bound::Buffer {
+            buffer,
+            offset,
+            size,
+        } => SetResource::Buffer {
+            memory: &buffer.memory,
+            offset: buffer.offset + offset,
+            size: *size,
+        },
+        Bound::Sampler(sampler) => SetResource::Sampler(&sampler.form),
+        Bound::Image(view) => SetResource::Image(&view.form),
+        Bound::ImageSampler(view, sampler) => SetResource::ImageSampler(&view.form, &sampler.form),
+        Bound::TexelBuffer(texels) => SetResource::TexelBuffer(&texels.form),
+    }
 }
 
 /// One descriptor a bind set is made of.
@@ -844,6 +859,32 @@ impl<H: Hardware> fmt::Debug for SetResource<'_, H> {
     }
 }
 
+/// What a pipeline being made charges its context for the device memory it
+/// keeps, asked before that memory is made so that no making passes the
+/// context's limit.
+pub struct Keep<'a> {
+    charge: &'a dyn Fn(u64) -> Result<Charge, Error>,
+}
+
+impl Keep<'_> {
+    /// `bytes` charged to the pipeline's context and its device's working
+    /// heap, given back as what it answers is dropped.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OverLimit`] or [`Error::HeapFull`] where the context's limit
+    /// or the heap would be passed.
+    pub fn charge(&self, bytes: u64) -> Result<Upkeep, Error> {
+        (self.charge)(bytes).map(|charge| Upkeep::of([Some(charge), None]))
+    }
+}
+
+impl fmt::Debug for Keep<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Keep").finish_non_exhaustive()
+    }
+}
+
 /// One stage of a pipeline: an entry point of an admitted module, agreed with
 /// its pipeline's layout, and specialized.
 #[derive(Copy, Clone)]
@@ -865,10 +906,23 @@ impl<'a> PipelineStage<'a> {
         &self.plan.specialized
     }
 
+    /// The values its module's specialization constants take, by `SpecId`.
+    #[must_use]
+    pub fn values(&self) -> &'a [SpecValue] {
+        self.plan.values
+    }
+
     /// Its name.
     #[must_use]
     pub fn entry_point(&self) -> &'a str {
         self.plan.entry.name()
+    }
+
+    /// Its workgroup's size along each axis, within the device's limits: one
+    /// invocation for a stage that has no workgroup.
+    #[must_use]
+    pub const fn workgroup(&self) -> [u32; 3] {
+        self.plan.workgroup
     }
 
     /// The bindings of each bind set layout of its pipeline's layout, set by
@@ -880,6 +934,15 @@ impl<'a> PipelineStage<'a> {
             .sets
             .iter()
             .map(|set| set.bindings.as_slice())
+    }
+
+    /// Where binding `binding` of bind set `set` starts among that set's
+    /// descriptors, as [`Sets::resource`] numbers them; [`None`] for one the
+    /// set's layout does not hold.
+    #[must_use]
+    pub fn first_descriptor(&self, set: usize, binding: u32) -> Option<usize> {
+        let (_, first) = self.plan.layout.sets.get(set)?.find(binding)?;
+        usize::try_from(first).ok()
     }
 
     /// Its pipeline layout's push constants.

@@ -865,7 +865,8 @@ fn the_window_covering_the_registers_reaches_peripherals_and_another_memory() {
     let (peripheral_alone, memory_alone) = ([peripheral_window()], [memory]);
     assert_eq!(
         split_windows(|| peripheral_alone.iter(), registers, 0x1000),
-        (Some(peripheral_window()), None)
+        (Some(peripheral_window()), Some(peripheral_window())),
+        "a lone window is the way to memory too; a carve finding none under it is refused"
     );
     assert_eq!(
         split_windows(|| memory_alone.iter(), registers, 0x1000),
@@ -909,8 +910,8 @@ fn a_memory_window_spanning_the_registers_beside_an_aperture_still_reaches_memor
         let alone = [register_window, one_to_one];
         assert_eq!(
             split_windows(|| alone.iter(), registers, 0x400),
-            (Some(one_to_one), None),
-            "a window alone names no separate way to memory, so the engines are refused"
+            (Some(one_to_one), Some(one_to_one)),
+            "a window alone reaches memory and the registers alike"
         );
     }
     assert_eq!(

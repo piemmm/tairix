@@ -3,13 +3,13 @@ extern crate std;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::vec::Vec;
 
-use tairix_arch_api::{TableFrame, PAGE_TABLE_ENTRIES};
+use tairix_arch_api::{ResetError, TableFrame, PAGE_TABLE_ENTRIES};
 use tairix_kernel_iommu_api::conformance::{self, Fixture, TranslationProbe};
 use tairix_kernel_iommu_api::hostmem::HostFrames;
 use tairix_kernel_iommu_api::{Domain, TABLE_BYTES, UNBOUNDED_BUS};
 
 use super::*;
-use crate::model::{CapReading, Event, Model, Phase, STRAY};
+use crate::model::{CapReading, Event, Gmp, Model, Phase, View, NEVER, STRAY};
 use crate::table::{BIGPAGE, SUPERPAGE};
 
 /// A clock a microsecond further on at each reading.
@@ -135,9 +135,9 @@ const PAGE: u64 = IO_PAGE_SIZE;
 /// A domain's aperture here: tables kept small enough to interpret.
 const DOMAIN: u64 = 8 * MIB;
 
-fn unit<'f>(model: &'f Model<'f>, clock: &'f Ticks) -> V3dUnit<'f, &'f Model<'f>> {
+fn unit<'f>(model: &'f Model<'f>, clock: &'f Ticks) -> V3dUnit<'f, View<'f>> {
     V3dUnit::new(
-        model,
+        model.pages(),
         model.frames(),
         model,
         clock,
@@ -154,7 +154,26 @@ fn faults(unit: &dyn IommuUnit) -> Vec<Fault> {
     seen
 }
 
-fn table_of(unit: &V3dUnit<'_, &Model<'_>>, domain: DomainId) -> u64 {
+/// The registers a repointing writes, where the cap shrinks or stays, and
+/// where it grows.
+const SHRINKS: [Event; 3] = [
+    Event::Point(MMU_ADDR_CAP),
+    Event::Point(MMU_PT_PA_BASE),
+    Event::Point(MMU_ILLEGAL_ADDR),
+];
+const GROWS: [Event; 3] = [
+    Event::Point(MMU_PT_PA_BASE),
+    Event::Point(MMU_ILLEGAL_ADDR),
+    Event::Point(MMU_ADDR_CAP),
+];
+const CLEAN: [Event; 2] = [Event::Flush, Event::Clear];
+
+/// What the model logged since last asked, cleared.
+fn taken(model: &Model<'_>) -> Vec<Event> {
+    core::mem::take(&mut model.state().log)
+}
+
+fn table_of(unit: &V3dUnit<'_, View<'_>>, domain: DomainId) -> u64 {
     unit.domains
         .with(domain.0, |context| Ok(context.table.phys()))
         .expect("a live domain")
@@ -216,10 +235,10 @@ fn a_reset_without_a_clock_refuses_and_leaves_the_gpu_held() {
     let model = Model::new(&frames);
     let clock = Ticks(AtomicU64::new(0));
     let unit = unit(&model, &clock);
-    model.state().clocked = false;
+    model.state().faults.unclocked = true;
     assert_eq!(unit.reset_master(), Err(IommuError::Hardware));
     assert_eq!(model.state().phase, Phase::Held);
-    model.state().clocked = true;
+    model.state().faults.unclocked = false;
     assert_eq!(unit.reset_master(), Ok(()), "a clock restored resets");
 }
 
@@ -248,16 +267,12 @@ fn a_reset_brings_the_gpu_up_translating_through_no_domain() {
         assert_eq!(
             state.log,
             [
-                Event::Hold,
-                Event::Hold,
-                Event::Release,
-                Event::Point,
-                Event::Point,
-                Event::Point,
-                Event::Flush,
-                Event::Clear,
-                Event::Open
-            ],
+                [Event::Hold, Event::Hold, Event::Release].as_slice(),
+                &SHRINKS,
+                &CLEAN,
+                &[Event::Open]
+            ]
+            .concat(),
             "pointed and cleaned before its traffic is opened"
         );
     }
@@ -314,7 +329,7 @@ fn a_domain_s_page_is_scrubbed_before_it_is_freed() {
     let model = Model::new(&frames);
     let clock = Ticks(AtomicU64::new(0));
     let unit = V3dUnit::new(
-        &model,
+        model.pages(),
         &inspected,
         &model,
         &clock,
@@ -336,28 +351,122 @@ fn a_domain_s_page_is_scrubbed_before_it_is_freed() {
     );
 }
 
+/// A switch repoints the MMU with the GPU's traffic flowing and cleans its
+/// cache before the TLB, which refills through it, never cycling the memory
+/// bridge: a cap that shrinks or stays is written before the table, one that
+/// grows after it.
 #[test]
-fn a_switch_drains_before_it_repoints_and_opens_after() {
+fn a_switch_repoints_and_cleans_without_cycling_the_bridge() {
     let frames = HostFrames::new(FRAMES_AT);
     let model = Model::new(&frames);
     let clock = Ticks(AtomicU64::new(0));
     let unit = unit(&model, &clock);
     unit.reset_master().unwrap();
-    let domain = unit.create_domain(DOMAIN).unwrap();
-    model.state().log.clear();
-    unit.attach(STREAM, domain).unwrap();
+    let (small, large) = (
+        unit.create_domain(2 * PAGE).unwrap(),
+        unit.create_domain(DOMAIN).unwrap(),
+    );
+    unit.map(large, PAGE, PAGES[1], PAGE, Access::READ_WRITE)
+        .unwrap();
+    taken(&model);
+    unit.attach(STREAM, large).unwrap();
     assert_eq!(
-        model.state().log,
-        [
-            Event::Drain,
-            Event::Point,
-            Event::Point,
-            Event::Point,
-            Event::Flush,
-            Event::Clear,
-            Event::Open
-        ],
-        "the MMU's cache flushed before the TLB, which refills through it"
+        taken(&model),
+        [GROWS.as_slice(), &CLEAN].concat(),
+        "from the blocked table's cap"
+    );
+    assert_eq!(model.access(STREAM, PAGE, false), Some(PAGES[1]));
+    assert_eq!(
+        unit.attach(STREAM, small),
+        Err(IommuError::StreamBusy),
+        "an attach takes a stream only from none"
+    );
+    unit.switch(STREAM, small).unwrap();
+    assert_eq!(taken(&model), [SHRINKS.as_slice(), &CLEAN].concat());
+    assert_eq!(model.access(STREAM, PAGE, false), None);
+    unit.block(STREAM).unwrap();
+    assert_eq!(
+        taken(&model),
+        [SHRINKS.as_slice(), &CLEAN].concat(),
+        "an equal cap first too"
+    );
+    assert_eq!(model.state().phase, Phase::Open, "the bridge never stopped");
+}
+
+/// A driver may start its GPU while a switch repoints the MMU: no walk
+/// between the writes reads past the table it is in, whichever way the cap
+/// moves, and a GPU still busy after the clean is stopped there.
+#[test]
+fn a_switch_its_gpu_races_walks_no_table_past_its_end() {
+    for grows in [false, true] {
+        let frames = HostFrames::new(FRAMES_AT);
+        let model = Model::new(&frames);
+        let clock = Ticks(AtomicU64::new(0));
+        let unit = unit(&model, &clock);
+        unit.reset_master().unwrap();
+        let (small, large) = (
+            unit.create_domain(2 * PAGE).unwrap(),
+            unit.create_domain(DOMAIN).unwrap(),
+        );
+        let (from, to) = if grows {
+            (small, large)
+        } else {
+            (large, small)
+        };
+        unit.attach(STREAM, from).unwrap();
+        // Past the small domain's table, inside the large one's cap.
+        model.state().race = Some(8 * MIB);
+        assert_eq!(
+            unit.switch(STREAM, to),
+            Err(IommuError::Hardware),
+            "busy past the clean, it is stopped and drained"
+        );
+        assert_eq!(model.state().phase, Phase::Released);
+        unit.destroy_domain(from)
+            .expect("drained, nothing reaches it");
+        unit.destroy_domain(to).expect("nor this");
+        assert_eq!(unit.reset_master(), Ok(()));
+    }
+}
+
+/// Stopping the bridge once the GPU has worked corrupts its counts until a
+/// reset, so neither a removal nor a switch cycles it: each after the GPU
+/// has worked still finds its counts sound and the GPU idle.
+#[test]
+fn removals_and_switches_after_work_leave_the_gpu_s_counts_sound() {
+    let frames = HostFrames::new(FRAMES_AT);
+    let model = Model::new(&frames);
+    let clock = Ticks(AtomicU64::new(0));
+    let unit = unit(&model, &clock);
+    unit.reset_master().unwrap();
+    let (one, two) = (
+        unit.create_domain(DOMAIN).unwrap(),
+        unit.create_domain(DOMAIN).unwrap(),
+    );
+    unit.map(two, PAGE, PAGES[1], PAGE, Access::READ_WRITE)
+        .unwrap();
+    unit.attach(STREAM, one).unwrap();
+    taken(&model);
+    for round in 0..3 {
+        unit.map(one, PAGE, PAGES[0], PAGE, Access::READ_WRITE)
+            .unwrap();
+        assert_eq!(model.access(STREAM, PAGE, true), Some(PAGES[0]));
+        unit.unmap(one, PAGE, PAGE).unwrap();
+        assert_eq!(unit.sync(one), Ok(()), "round {round}");
+        assert_eq!(model.access(STREAM, PAGE, false), None, "round {round}");
+        unit.switch(STREAM, two).unwrap();
+        assert_eq!(model.access(STREAM, PAGE, false), Some(PAGES[1]));
+        unit.switch(STREAM, one).unwrap();
+    }
+    let state = model.state();
+    assert_eq!(state.gmp, Gmp::Sound(0));
+    assert_eq!(state.phase, Phase::Open);
+    assert!(
+        !state
+            .log
+            .iter()
+            .any(|event| matches!(event, Event::Drain | Event::Open)),
+        "the bridge was never cycled"
     );
 }
 
@@ -396,7 +505,16 @@ fn a_clean_that_lost_the_cpu_past_its_bound_polls_once_more() {
         model: &model,
         at: AtomicUsize::new(usize::MAX),
     };
-    let unit = V3dUnit::new(&model, &frames, &model, &clock, &model, LINE, UNBOUNDED_BUS).unwrap();
+    let unit = V3dUnit::new(
+        model.pages(),
+        &frames,
+        &model,
+        &clock,
+        &model,
+        LINE,
+        UNBOUNDED_BUS,
+    )
+    .unwrap();
     unit.reset_master().unwrap();
     let domain = unit.create_domain(DOMAIN).unwrap();
     unit.attach(STREAM, domain).unwrap();
@@ -728,11 +846,12 @@ fn holds(model: &Model<'_>) -> usize {
         .count()
 }
 
-/// A GPU whose traffic does not drain stops beginning accesses but is not
-/// held, its registers still reachable: a driver's window onto them must not
-/// meet a stopped bridge. Its removals wait for a drain that completes.
+/// A GPU still busy after a removal's clean, whose traffic does not drain
+/// either, stops beginning accesses but is not held, its registers still
+/// reachable: a driver's window onto them must not meet a stopped bridge.
+/// Its removals wait for a drain that completes.
 #[test]
-fn a_sync_whose_drain_never_completes_stops_the_gpu_unconfirmed_until_one_does() {
+fn a_sync_whose_gpu_neither_falls_idle_nor_drains_is_unconfirmed_until_it_drains() {
     let frames = HostFrames::new(FRAMES_AT);
     let model = Model::new(&frames);
     let clock = Ticks(AtomicU64::new(0));
@@ -746,7 +865,11 @@ fn a_sync_whose_drain_never_completes_stops_the_gpu_unconfirmed_until_one_does()
     assert_eq!(model.access(STREAM, PAGE, false), Some(PAGES[0]));
     unit.unmap(domain, PAGE, PAGE).unwrap();
     let held = holds(&model);
-    model.state().stalled = true;
+    {
+        let mut state = model.state();
+        state.gmp = Gmp::Sound(NEVER);
+        state.faults.stalled = true;
+    }
     assert_eq!(unit.sync(domain), Err(IommuError::Unconfirmed));
     assert_eq!(model.state().phase, Phase::Released, "stopped, not held");
     assert_eq!(holds(&model), held);
@@ -768,7 +891,7 @@ fn a_sync_whose_drain_never_completes_stops_the_gpu_unconfirmed_until_one_does()
         Err(IommuError::Hardware),
         "nor stays where it was, as though its traffic ran"
     );
-    model.state().stalled = false;
+    model.state().faults.stalled = false;
     assert_eq!(unit.sync(domain), Ok(()), "a later drain confirms it");
     unit.destroy_domain(domain)
         .expect("drained, nothing reaches it");
@@ -785,7 +908,7 @@ fn a_cache_that_never_cleans_stops_the_gpu_drained_at_its_switch() {
     unit.reset_master().unwrap();
     let domain = unit.create_domain(DOMAIN).unwrap();
     let held = holds(&model);
-    model.state().stuck = true;
+    model.state().faults.stuck = true;
     assert_eq!(unit.attach(STREAM, domain), Err(IommuError::Hardware));
     assert_eq!(model.state().phase, Phase::Released, "stopped, not held");
     assert_eq!(holds(&model), held);
@@ -795,44 +918,11 @@ fn a_cache_that_never_cleans_stops_the_gpu_drained_at_its_switch() {
         .expect("a failed attach leaves it unattached");
 }
 
+/// A switch that falls short once it has begun repointing, its traffic not
+/// draining either, may still reach both domains: neither is freed, nor a
+/// removal from either confirmed, until a drain completes.
 #[test]
-fn a_memory_bridge_that_never_restarts_leaves_the_gpu_stopped() {
-    for (restart, answer) in [
-        (ResetError::NoAnswer, IommuError::Hardware),
-        (ResetError::Undrained, IommuError::Unconfirmed),
-    ] {
-        let frames = HostFrames::new(FRAMES_AT);
-        let model = Model::new(&frames);
-        let clock = Ticks(AtomicU64::new(0));
-        let unit = unit(&model, &clock);
-        unit.reset_master().unwrap();
-        let (one, two) = (
-            unit.create_domain(DOMAIN).unwrap(),
-            unit.create_domain(DOMAIN).unwrap(),
-        );
-        unit.attach(STREAM, one).unwrap();
-        let held = holds(&model);
-        model.state().restart = Err(restart);
-        assert_eq!(unit.switch(STREAM, two), Err(answer), "{restart:?}");
-        assert_eq!(model.state().phase, Phase::Released);
-        assert_eq!(holds(&model), held, "{restart:?}");
-        unit.destroy_domain(one)
-            .expect("what it left was drained and cleaned away");
-        let walked = unit.destroy_domain(two);
-        if answer == IommuError::Unconfirmed {
-            assert_eq!(
-                walked,
-                Err(IommuError::DomainBusy),
-                "its restart may have reached the domain arrived in"
-            );
-        } else {
-            assert_eq!(walked, Ok(()), "drained, it reaches nothing");
-        }
-    }
-}
-
-#[test]
-fn a_switch_between_domains_drains_once() {
+fn a_switch_short_of_a_drain_once_repointing_keeps_both_domains() {
     let frames = HostFrames::new(FRAMES_AT);
     let model = Model::new(&frames);
     let clock = Ticks(AtomicU64::new(0));
@@ -842,33 +932,54 @@ fn a_switch_between_domains_drains_once() {
         unit.create_domain(DOMAIN).unwrap(),
         unit.create_domain(DOMAIN).unwrap(),
     );
-    unit.map(two, PAGE, PAGES[1], PAGE, Access::READ_WRITE)
-        .unwrap();
     unit.attach(STREAM, one).unwrap();
-    model.state().log.clear();
-    unit.switch(STREAM, two).unwrap();
-    assert_eq!(
-        model.state().log,
-        [
-            Event::Drain,
-            Event::Point,
-            Event::Point,
-            Event::Point,
-            Event::Flush,
-            Event::Clear,
-            Event::Open
-        ]
-    );
-    assert_eq!(model.access(STREAM, PAGE, false), Some(PAGES[1]));
-    assert_eq!(
-        unit.attach(STREAM, one),
-        Err(IommuError::StreamBusy),
-        "an attach takes a stream only from none"
-    );
+    {
+        let mut state = model.state();
+        state.faults.stuck = true;
+        state.faults.stalled = true;
+    }
+    assert_eq!(unit.switch(STREAM, two), Err(IommuError::Unconfirmed));
+    for domain in [one, two] {
+        assert_eq!(
+            unit.destroy_domain(domain),
+            Err(IommuError::DomainBusy),
+            "{domain:?} may still be walked"
+        );
+        assert_eq!(unit.sync(domain), Err(IommuError::Unconfirmed));
+    }
+    assert_eq!(unit.block(STREAM), Err(IommuError::Unconfirmed));
+    model.state().faults.stalled = false;
+    assert_eq!(unit.sync(one), Ok(()), "a later drain confirms it");
+    unit.destroy_domain(one)
+        .expect("drained, nothing reaches it");
+    unit.destroy_domain(two).expect("nor this");
+    model.state().faults.stuck = false;
+    assert_eq!(unit.reset_master(), Ok(()));
+}
+
+/// The memory bridge is opened only by a reset, once the MMU is set up: one
+/// that never restarts refuses the reset and leaves the GPU held.
+#[test]
+fn a_memory_bridge_that_never_restarts_leaves_a_reset_gpu_held() {
+    for restart in [ResetError::NoAnswer, ResetError::Undrained] {
+        let frames = HostFrames::new(FRAMES_AT);
+        let model = Model::new(&frames);
+        let clock = Ticks(AtomicU64::new(0));
+        let unit = unit(&model, &clock);
+        model.state().faults.restart = Err(restart);
+        assert_eq!(
+            unit.reset_master(),
+            Err(IommuError::Hardware),
+            "{restart:?}"
+        );
+        assert_eq!(model.state().phase, Phase::Held, "{restart:?}");
+        model.state().faults.restart = Ok(());
+        assert_eq!(unit.reset_master(), Ok(()), "{restart:?}");
+    }
 }
 
 #[test]
-fn a_sync_of_the_current_domain_drains_and_cleans_without_repointing() {
+fn a_sync_of_the_current_domain_cleans_without_repointing() {
     let frames = HostFrames::new(FRAMES_AT);
     let model = Model::new(&frames);
     let clock = Ticks(AtomicU64::new(0));
@@ -880,17 +991,193 @@ fn a_sync_of_the_current_domain_drains_and_cleans_without_repointing() {
     unit.attach(STREAM, domain).unwrap();
     assert_eq!(model.access(STREAM, PAGE, false), Some(PAGES[0]));
     unit.unmap(domain, PAGE, PAGE).unwrap();
-    model.state().log.clear();
+    taken(&model);
     unit.sync(domain).unwrap();
-    assert_eq!(
-        model.state().log,
-        [Event::Drain, Event::Flush, Event::Clear, Event::Open]
-    );
+    assert_eq!(taken(&model), CLEAN);
     assert_eq!(
         model.access(STREAM, PAGE, false),
         None,
         "the removal was cleaned from the TLB"
     );
+}
+
+/// A job's last accesses may be outstanding when its driver releases what it
+/// used: the removal is confirmed once they complete, its bridge never
+/// stopped under them.
+#[test]
+fn a_sync_waits_for_the_gpu_s_last_accesses_to_complete() {
+    let frames = HostFrames::new(FRAMES_AT);
+    let model = Model::new(&frames);
+    let clock = Ticks(AtomicU64::new(0));
+    let unit = unit(&model, &clock);
+    unit.reset_master().unwrap();
+    let domain = unit.create_domain(DOMAIN).unwrap();
+    unit.map(domain, PAGE, PAGES[0], PAGE, Access::READ_WRITE)
+        .unwrap();
+    unit.attach(STREAM, domain).unwrap();
+    assert_eq!(model.access(STREAM, PAGE, false), Some(PAGES[0]));
+    unit.unmap(domain, PAGE, PAGE).unwrap();
+    {
+        let mut state = model.state();
+        state.gmp = Gmp::Sound(3);
+        state.log.clear();
+    }
+    unit.sync(domain).unwrap();
+    {
+        let state = model.state();
+        assert_eq!(state.gmp, Gmp::Sound(0), "waited out, not stopped under");
+        assert_eq!(state.phase, Phase::Open);
+        assert_eq!(state.log, CLEAN);
+    }
+    assert_eq!(
+        model.access(STREAM, PAGE, false),
+        None,
+        "the removal was cleaned"
+    );
+}
+
+#[test]
+fn a_switch_waits_for_the_gpu_s_core_and_tfu_to_fall_idle() {
+    for (outstanding, tfu_busy) in [(3, 0), (0, 3), (2, 2)] {
+        let frames = HostFrames::new(FRAMES_AT);
+        let model = Model::new(&frames);
+        let clock = Ticks(AtomicU64::new(0));
+        let unit = unit(&model, &clock);
+        unit.reset_master().unwrap();
+        let (one, two) = (
+            unit.create_domain(DOMAIN).unwrap(),
+            unit.create_domain(DOMAIN).unwrap(),
+        );
+        unit.attach(STREAM, one).unwrap();
+        {
+            let mut state = model.state();
+            state.gmp = Gmp::Sound(outstanding);
+            state.tfu_busy = tfu_busy;
+            state.log.clear();
+        }
+        unit.switch(STREAM, two).unwrap();
+        let state = model.state();
+        assert_eq!(
+            (state.gmp, state.tfu_busy),
+            (Gmp::Sound(0), 0),
+            "waited out, not stopped under: {outstanding} {tfu_busy}"
+        );
+        assert_eq!(state.log, [SHRINKS.as_slice(), &CLEAN].concat());
+    }
+}
+
+/// A GPU whose traffic does not fall idle after a removal's clean runs work
+/// its driver should have waited for: it is stopped where it is until its
+/// owner resets it, which also undoes what the stop did to its counts.
+#[test]
+fn a_gpu_that_does_not_fall_idle_is_stopped_until_its_owner_resets_it() {
+    for (outstanding, tfu_busy) in [(NEVER, 0), (0, NEVER)] {
+        let frames = HostFrames::new(FRAMES_AT);
+        let model = Model::new(&frames);
+        let clock = Ticks(AtomicU64::new(0));
+        let unit = unit(&model, &clock);
+        unit.reset_master().unwrap();
+        let (one, two) = (
+            unit.create_domain(DOMAIN).unwrap(),
+            unit.create_domain(DOMAIN).unwrap(),
+        );
+        unit.map(one, PAGE, PAGES[0], PAGE, Access::READ_WRITE)
+            .unwrap();
+        unit.attach(STREAM, one).unwrap();
+        unit.unmap(one, PAGE, PAGE).unwrap();
+        let held = holds(&model);
+        {
+            let mut state = model.state();
+            state.gmp = Gmp::Sound(outstanding);
+            state.tfu_busy = tfu_busy;
+        }
+        assert_eq!(
+            unit.sync(one),
+            Ok(()),
+            "drained, nothing it began reaches what was removed"
+        );
+        assert_eq!(model.state().phase, Phase::Released, "stopped, not held");
+        assert_eq!(holds(&model), held);
+        assert_eq!(model.access(STREAM, PAGE, false), None, "begins no access");
+        assert_eq!(
+            unit.switch(STREAM, two),
+            Err(IommuError::Hardware),
+            "a stopped GPU moves nowhere until reset"
+        );
+        unit.destroy_domain(one)
+            .expect("drained, nothing reaches it");
+        assert_eq!(unit.reset_master(), Ok(()));
+        let state = model.state();
+        assert_eq!(state.gmp, Gmp::Sound(0), "the reset restores its counts");
+        assert_eq!(state.phase, Phase::Open);
+    }
+}
+
+#[test]
+fn a_switch_whose_gpu_neither_falls_idle_nor_drains_is_unconfirmed() {
+    let frames = HostFrames::new(FRAMES_AT);
+    let model = Model::new(&frames);
+    let clock = Ticks(AtomicU64::new(0));
+    let unit = unit(&model, &clock);
+    unit.reset_master().unwrap();
+    let (one, two) = (
+        unit.create_domain(DOMAIN).unwrap(),
+        unit.create_domain(DOMAIN).unwrap(),
+    );
+    unit.attach(STREAM, one).unwrap();
+    {
+        let mut state = model.state();
+        state.gmp = Gmp::Sound(NEVER);
+        state.faults.stalled = true;
+    }
+    assert_eq!(unit.switch(STREAM, two), Err(IommuError::Unconfirmed));
+    assert_eq!(
+        unit.destroy_domain(one),
+        Err(IommuError::DomainBusy),
+        "what it began may still walk it"
+    );
+    model.state().faults.stalled = false;
+    assert_eq!(unit.block(STREAM), Ok(()), "a later drain confirms it");
+    unit.destroy_domain(one)
+        .expect("drained, nothing reaches it");
+}
+
+/// Corrupted counts never read idle again, so the GPU is stopped where it is,
+/// never repointed, until its owner resets it.
+#[test]
+fn a_gpu_whose_counts_are_corrupted_is_stopped_not_repointed() {
+    let frames = HostFrames::new(FRAMES_AT);
+    let model = Model::new(&frames);
+    let clock = Ticks(AtomicU64::new(0));
+    let unit = unit(&model, &clock);
+    unit.reset_master().unwrap();
+    let (one, two) = (
+        unit.create_domain(DOMAIN).unwrap(),
+        unit.create_domain(DOMAIN).unwrap(),
+    );
+    unit.attach(STREAM, one).unwrap();
+    {
+        let mut state = model.state();
+        state.gmp = Gmp::Corrupted;
+        state.log.clear();
+    }
+    assert_eq!(unit.switch(STREAM, two), Err(IommuError::Hardware));
+    assert_eq!(model.state().log, [Event::Drain], "never opened again");
+    assert_eq!(unit.reset_master(), Ok(()));
+    assert_eq!(model.state().gmp, Gmp::Sound(0));
+}
+
+/// The model fails a write to the pages the unit only reads, so a unit that
+/// drives a register the GPU's driver drives fails its tests.
+#[test]
+#[should_panic(expected = "the unit wrote a register the GPU's driver drives")]
+fn the_model_fails_a_write_to_a_register_the_driver_drives() {
+    let frames = HostFrames::new(FRAMES_AT);
+    let model = Model::new(&frames);
+    let clock = Ticks(AtomicU64::new(0));
+    let unit = unit(&model, &clock);
+    unit.reset_master().unwrap();
+    let _ = model.pages().core.write32(GMP_STATUS, 0);
 }
 
 #[test]
@@ -903,7 +1190,7 @@ fn a_map_whose_clean_fails_is_refused_whole_and_stops_the_gpu() {
     let domain = unit.create_domain(DOMAIN).unwrap();
     unit.attach(STREAM, domain).unwrap();
     let held = holds(&model);
-    model.state().stuck = true;
+    model.state().faults.stuck = true;
     assert_eq!(
         unit.map(domain, PAGE, PAGES[0], PAGE, Access::READ_WRITE),
         Err(IommuError::Hardware)
@@ -1063,7 +1350,16 @@ fn tables_past_the_unit_s_reach_are_refused() {
     let model = Model::new(&frames);
     let clock = Ticks(AtomicU64::new(0));
     assert_eq!(
-        V3dUnit::new(&model, &frames, &model, &clock, &model, LINE, UNBOUNDED_BUS).err(),
+        V3dUnit::new(
+            model.pages(),
+            &frames,
+            &model,
+            &clock,
+            &model,
+            LINE,
+            UNBOUNDED_BUS
+        )
+        .err(),
         Some(IommuError::Exhausted)
     );
     assert_eq!(frames.live_blocks(), 0, "nothing was taken past the reach");
@@ -1080,7 +1376,16 @@ fn tables_come_from_below_the_reach_where_memory_past_it_is_handed_out_first() {
     };
     let model = Model::new(&below);
     let clock = Ticks(AtomicU64::new(0));
-    let unit = V3dUnit::new(&model, &frames, &model, &clock, &model, LINE, UNBOUNDED_BUS).unwrap();
+    let unit = V3dUnit::new(
+        model.pages(),
+        &frames,
+        &model,
+        &clock,
+        &model,
+        LINE,
+        UNBOUNDED_BUS,
+    )
+    .unwrap();
     let domain = unit.create_domain(DOMAIN).unwrap();
     assert!(table_of(&unit, domain) < 1 << OUTPUT_BITS);
     assert_eq!(frames.top.live_blocks(), 0, "nothing past the reach");
@@ -1103,7 +1408,16 @@ fn a_bus_carrying_less_than_the_unit_names_bounds_its_tables_and_maps() {
     };
     let model = Model::new(&below);
     let clock = Ticks(AtomicU64::new(0));
-    let unit = V3dUnit::new(&model, &frames, &model, &clock, &model, LINE, carried).unwrap();
+    let unit = V3dUnit::new(
+        model.pages(),
+        &frames,
+        &model,
+        &clock,
+        &model,
+        LINE,
+        carried,
+    )
+    .unwrap();
     assert_eq!(unit.profile().reach.output_limit(), carried);
     let domain = unit.create_domain(DOMAIN).unwrap();
     assert!(table_of(&unit, domain) < carried);

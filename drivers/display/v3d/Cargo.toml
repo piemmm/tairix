@@ -1,6 +1,6 @@
 [package]
 name = "tairix-drv-display-v3d"
-description = "TAIRiX Raspberry Pi 4 GPU driver: the V3D 4.2's QPU instruction set, modelled, encoded and decoded totally and shown in Mesa's notation; the compiler from the shared shader IR to it, run in a compile sandbox and admitted by the driver; and the GPU served through lib/gpu, its transfers run through the tile buffer."
+description = "TAIRiX Raspberry Pi 4 GPU driver: the V3D 4.2's QPU instruction set, modelled, encoded and decoded totally and shown in Mesa's notation; the compiler from the shared shader IR to it, run in a compile sandbox and admitted by the driver; and the GPU served through lib/gpu, its transfers run through the tile buffer and its compute dispatches on the compute shader dispatcher."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -56,6 +56,9 @@ tairix-mix = { path = "../../../lib/mix", version = "=0.0.0", optional = true }
 [target.'cfg(target_os = "none")'.dependencies]
 # The GPU's clock, held at its most while it works.
 tairix-linkclient = { path = "../../../lib/linkclient", version = "=0.0.0" }
+# The launcher that starts the driver's own binary as a compile worker, and
+# the worker role's serve loop.
+tairix-sandbox = { path = "../../../lib/sandbox", version = "=0.0.0", features = ["program"] }
 
 [build-dependencies]
 tairix-buildcfg = { path = "../../../lib/buildcfg", version = "=0.0.0", features = ["std"] }

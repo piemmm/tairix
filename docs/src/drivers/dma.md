@@ -117,8 +117,9 @@ makes:
   GiB one to one, its plain bound, beside the aperture DMA4 reaches
   peripherals through, at `0x4_7c000000`. A plain window passes the
   addresses below its limit through unchanged, and its width for that choice
-  is everything below its limit. A node whose only window covers the
-  registers names no separate way to memory, and its driver ends saying so.
+  is everything below its limit. A node with one window reaches memory and
+  peripherals alike through it, as a tree describing no `dma-ranges` gives
+  every node; a carve finding no memory under it is refused.
 - Every buffer is carved by the endpoint, after every check has passed.
 - A posted `Wait` is answered at the first boundary past the position it
   names. Boundaries are counted by which period the channel has reached, so
@@ -161,7 +162,8 @@ At bring-up the driver resets every channel the mask leaves it, served or not,
 before it declares the device quiesced, so a chain a dead instance left
 running — even on a channel whose interrupt line no longer binds — is stopped
 before its memory leaves quarantine. It reaches peripherals through the narrowest
-window covering its own registers and carves from the first other.
+window covering its own registers and carves from the first other, or from that
+one where it is the node's only window.
 
 The specifier is the downstream binding's one cell. Bits 4:0 are the DREQ,
 which must be non-zero; AXI priority (19:16), panic priority (23:20),

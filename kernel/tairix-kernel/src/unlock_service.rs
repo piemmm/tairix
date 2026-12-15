@@ -329,8 +329,10 @@ pub fn service_caps() -> CapabilitySet {
 /// IRQ-woken report pump cannot be starved by CPU-bound work; and
 /// [`CapabilityId::FS_MOUNT`] for the
 /// `volmgr` storage-policy driver to request the audited kernel attach of
-/// each recognised volume; and [`CapabilityId::FS_SERVE`] for a served
-/// filesystem driver to serve the volume its node's grant names. A driver whose
+/// each recognised volume; [`CapabilityId::FS_SERVE`] for a served
+/// filesystem driver to serve the volume its node's grant names; and
+/// [`CapabilityId::SANDBOX_SPAWN`] for a driver that compiles untrusted input
+/// (a GPU's shaders) in a sandbox of its own binary. A driver whose
 /// manifest does not request them receives nothing extra (the per-driver
 /// intersection still binds — no ambient authority).
 /// The driver never receives `CAP_DRV_LOAD`: it is the *caller's* key to the
@@ -421,6 +423,9 @@ pub fn autoload_caps() -> CapabilitySet {
     caps.insert(CapabilityId::CPUFREQ);
     // A served filesystem driver serves the one volume its node's grant names.
     caps.insert(CapabilityId::FS_SERVE);
+    // A driver that compiles untrusted input (the GPU's shaders) does so in a
+    // capability-empty sandbox.
+    caps.insert(CapabilityId::SANDBOX_SPAWN);
     caps
 }
 
@@ -1249,6 +1254,9 @@ mod tests {
             // A served filesystem driver serves the volume its node's grant
             // names (`CAP_FS_SERVE`).
             CapabilityId::FS_SERVE,
+            // A driver compiling untrusted input spawns a sandbox of its own
+            // binary (`CAP_SANDBOX_SPAWN`).
+            CapabilityId::SANDBOX_SPAWN,
         ] {
             assert!(!service.contains(cap));
             assert!(autoload.contains(cap));

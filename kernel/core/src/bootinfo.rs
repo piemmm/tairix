@@ -74,9 +74,9 @@ pub trait KernelArch: SchedulerArch {
     ///
     /// `kernel/core` reaches it through [`Self::context_switch`] to run a
     /// user task as a *resumable kernel thread*: PID 1 (and every later
-    /// spawned process) is admitted with [`crate::spawn_user_kthread`],
-    /// whose work diverges into EL0 and whose syscall trap path suspends
-    /// it back to the scheduler through the same [`ContextSwitch::switch`]
+    /// spawned process) is admitted as a kthread that enters EL0 once its
+    /// work ends, and whose syscall trap path suspends it back to the
+    /// scheduler through the same [`ContextSwitch::switch`]
     /// (`plans/SPAWN.md` SP2). The handle is a zero-sized, `Copy` value on
     /// every port — the per-task state lives in the
     /// [`tairix_arch_api::TaskContext`] the runtime owns, not in the

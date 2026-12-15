@@ -281,10 +281,14 @@ The arch-neutral half lives in `kernel/core` and is host-proven:
   suspendable is load-bearing: a kthread contending on a `SleepLock` whose
   holder is parked across a device wait must park too — an in-kernel spin
   would monopolise the CPU and starve the dispatch loop. A `pre_resume`
-  hook (carried by `spawn_user_kthread`) runs on the dispatcher side
-  before every switch-in; its presence is what marks a task as a *user*
-  kthread and what reactivates the task's address space so it `eret`s
-  under the correct translation regime (§4). The dispatcher passes the
+  hook (carried by `spawn_user_kthread_with_stack_live`) runs on the
+  dispatcher side before every switch-in; its presence is what marks a task
+  as a *user* kthread and what reactivates the task's address space so it
+  `eret`s under the correct translation regime (§4). A user kthread's body
+  ends with the entry it enters user mode at (`BodyEnd::EnterUser`), and the
+  trampoline drops the body, with everything it captured, before entering:
+  user mode never returns to drop it. Only a task carrying a `pre_resume`
+  hook is entered; any other ends instead. The dispatcher passes the
   hook the task's **own kernel-stack top** (`KernelStack::top`): a port
   whose syscall entry does not implicitly resume on the running task's
   kernel stack uses it to repoint its per-CPU entry stack (see x86_64,
@@ -387,18 +391,20 @@ section is the source of truth for the task model.
 **Synchronous on the caller (fail-fast, fail-closed).** The `spawn`
 handler does only manifest-independent work whose cost is bounded and does
 not touch the program's bytes: the spawn-capability check (a coarse
-"holds one of the two" refusal first, then `CAP_SANDBOX_SPAWN` **or**
-`CAP_PROC_SPAWN` for a canonical parser-sandbox block and
-`CAP_PROC_SPAWN` for anything else, once the staged attach block reveals
-the mode), the path
+refusal of a caller that may spawn in no mode first, then, once the staged
+attach block reveals the mode, `CAP_SANDBOX_SPAWN` **or** `CAP_PROC_SPAWN`
+for a canonical parser-sandbox block, `CAP_SPAWN_AS_USER` **or**
+`CAP_PROC_SPAWN` for a plain spawn of the caller's own program, and
+`CAP_PROC_SPAWN` for anything else), the path
 copy-in and `@self` substitution, attach/standard-stream resolution, the
 kernel-attested credential (`resolve_spawn_credential`), the process
 identity (`proc_id`, name, spawn path), and the **syntactic** resolution
 of the path to either a boot-floor program or a well-formed
 `<Name>.app/Run` store bundle. An unresolvable path or a malformed
 attach/strings block fails closed here with an errno, admitting nothing.
-It then builds a `LoadPlan` — `Prebuilt` (an embedded/driver image whose
-`'static`/owned bytes and manifest request are already known) or `Bundle`
+It then builds a `LoadPlan` — `Prebuilt` (an embedded or driver image, or
+for `@self` the image a driver was verified from and keeps, whose bytes and
+manifest request are already known) or `Bundle`
 (a store bundle the child will read itself) — and calls
 `KernelSpawnCtx::admit_loading`, which returns the minted PID at once. The
 caller keeps running: no repaint, cursor, or input loop is stalled.

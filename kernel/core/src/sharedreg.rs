@@ -27,6 +27,7 @@
 use alloc::vec::Vec;
 use core::ptr::NonNull;
 
+use tairix_abi::driver::DmaAccess;
 use tairix_abi::Errno;
 use tairix_collections::{HashMap, SmallVec};
 use tairix_hash::BuildSipHash13;
@@ -267,12 +268,12 @@ pub struct DmaRegionCreated {
     pub pages: u64,
 }
 
-/// Create a region a DMA master may reach at contiguous addresses below
-/// `addr_limit`, of `pages` pages, carved for `custodian`'s device, owned by
-/// `owner` and mapped coherent into its live space. Untranslated, it lies in
-/// one physically contiguous block; a custodian naming a translation
-/// has its frames drawn wherever they are free and maps them end to end in
-/// its node's domain.
+/// Create a region a DMA master may reach with `access` at contiguous
+/// addresses below `addr_limit`, of `pages` pages, carved for `custodian`'s
+/// device, owned by `owner` and mapped coherent into its live space.
+/// Untranslated, it lies in one physically contiguous block; a custodian
+/// naming a translation has its frames drawn wherever they are free and maps
+/// them end to end in its node's domain.
 ///
 /// The region reserves its node's custody for its life. Untranslated,
 /// `owner`'s own unmap is its word that the device is done with the region;
@@ -282,8 +283,10 @@ pub struct DmaRegionCreated {
 ///
 /// # Errors
 ///
-/// [`Errno::OutOfMemory`] before anything is drawn when `owner`'s window has
-/// no room for the region, the custody's refusal to reserve room for it
+/// [`Errno::NotSupported`] for a read-only region of an untranslated device,
+/// which nothing would hold to it, and [`Errno::OutOfMemory`] when `owner`'s
+/// window has no room for the region, both before anything is drawn; the
+/// custody's refusal to reserve room for it
 /// ([`Errno::NotImplemented`] where none is wired, [`Errno::OutOfMemory`]
 /// where it cannot, [`Errno::DeviceOffline`] where the device is gone), the
 /// facility's carve or map error ([`Errno::BadAddress`] for an untranslated
@@ -296,7 +299,11 @@ pub fn create_dma(
     custodian: DmaCustodian,
     pages: u64,
     addr_limit: u64,
+    access: DmaAccess,
 ) -> Result<DmaRegionCreated, Errno> {
+    if custodian.translation().is_none() && !access.writes() {
+        return Err(Errno::NotSupported);
+    }
     facility.window_room(pages)?;
     let memory = SharedMemory::dma(custodian.coherence());
     custodian
@@ -335,6 +342,7 @@ pub fn create_dma(
                     custodian.context,
                     &blocks,
                     addr_limit,
+                    access,
                 )
             });
             match mapped {
@@ -1244,7 +1252,14 @@ mod tests {
         assert!(fac.inner.frees.lock().unwrap().is_empty());
 
         let custody = leaked_custody();
-        let made = create_dma(&fac, ProcessId(0x5_0202), custodian(custody), 1, 0);
+        let made = create_dma(
+            &fac,
+            ProcessId(0x5_0202),
+            custodian(custody),
+            1,
+            0,
+            DmaAccess::ReadWrite,
+        );
         assert_eq!(made.err(), Some(Errno::OutOfMemory));
         assert!(fac.inner.frees.lock().unwrap().is_empty());
         assert!(fac.inner.surrendered.lock().unwrap().is_empty());
@@ -1760,7 +1775,15 @@ mod tests {
             Err(Errno::OutOfMemory)
         );
         assert_eq!(
-            create_dma(&fac, ProcessId(0x5_0112), custodian(custody), 2, 0).err(),
+            create_dma(
+                &fac,
+                ProcessId(0x5_0112),
+                custodian(custody),
+                2,
+                0,
+                DmaAccess::ReadWrite
+            )
+            .err(),
             Some(Errno::OutOfMemory)
         );
         assert_eq!(drawn(), before, "no backing was drawn");
@@ -1781,8 +1804,15 @@ mod tests {
             let custody = leaked_custody();
             let creator = ProcessId(0x5_0101);
             let consumer = ProcessId(0x5_0102);
-            let made =
-                create_dma(&fac, creator, custodian_of(custody, coherence), 3, 0).expect("carves");
+            let made = create_dma(
+                &fac,
+                creator,
+                custodian_of(custody, coherence),
+                3,
+                0,
+                DmaAccess::ReadWrite,
+            )
+            .expect("carves");
             // The region is the three pages asked, though a four-page block
             // holds them, so a consumer bounding its map by them maps it.
             assert_eq!(fac.maps.lock().unwrap()[0], (made.device_addr, 3));
@@ -1811,7 +1841,15 @@ mod tests {
         let custody = leaked_custody();
         let creator = ProcessId(0x5_0103);
         let consumer = ProcessId(0x5_0104);
-        let made = create_dma(&fac, creator, custodian(custody), 3, 0).expect("carves");
+        let made = create_dma(
+            &fac,
+            creator,
+            custodian(custody),
+            3,
+            0,
+            DmaAccess::ReadWrite,
+        )
+        .expect("carves");
         let (consumer_va, _) = map(&fac, consumer, made.id, usize::MAX).expect("consumer maps");
 
         // The creator dies still mapping it: the device may still master the
@@ -1837,7 +1875,15 @@ mod tests {
         let fac = FakeFacility::new();
         let custody = leaked_custody();
         let creator = ProcessId(0x5_0105);
-        let made = create_dma(&fac, creator, custodian(custody), 1, 0).expect("carves");
+        let made = create_dma(
+            &fac,
+            creator,
+            custodian(custody),
+            1,
+            0,
+            DmaAccess::ReadWrite,
+        )
+        .expect("carves");
         assert_eq!(reclaim_process(&fac, creator), PAGE_SIZE as u64);
         assert_eq!(*custody.held.lock().unwrap(), [(7, 3, made.device_addr)]);
         assert!(custody.unreserves.lock().unwrap().is_empty());
@@ -1852,7 +1898,15 @@ mod tests {
     fn kernel_hold_refuses_a_dma_region() {
         let fac = WindowFacility::new();
         let creator = ProcessId(0x5_0108);
-        let made = create_dma(fac, creator, custodian(leaked_custody()), 1, 0).expect("carves");
+        let made = create_dma(
+            fac,
+            creator,
+            custodian(leaked_custody()),
+            1,
+            0,
+            DmaAccess::ReadWrite,
+        )
+        .expect("carves");
         assert_eq!(kernel_hold(fac, made.id).err(), Some(Errno::NotImplemented));
         // The refusal took no reference: the creator's unmap is the last.
         drop(unmap(fac, creator, made.base_va).expect("creator unmaps"));
@@ -1865,7 +1919,15 @@ mod tests {
         let custody = leaked_custody();
         let creator = ProcessId(0x5_0106);
         let consumer = ProcessId(0x5_0107);
-        let made = create_dma(&fac, creator, custodian(custody), 1, 0).expect("carves");
+        let made = create_dma(
+            &fac,
+            creator,
+            custodian(custody),
+            1,
+            0,
+            DmaAccess::ReadWrite,
+        )
+        .expect("carves");
         map(&fac, consumer, made.id, usize::MAX).expect("consumer maps");
         assert_eq!(reclaim_process(&fac, consumer), 0);
         drop(unmap(&fac, creator, made.base_va).expect("creator unmaps"));
@@ -1881,7 +1943,14 @@ mod tests {
         }));
         let fac = FakeFacility::new();
         assert_eq!(
-            create_dma(&fac, ProcessId(0x5_0108), custodian(refusing), 1, 0),
+            create_dma(
+                &fac,
+                ProcessId(0x5_0108),
+                custodian(refusing),
+                1,
+                0,
+                DmaAccess::ReadWrite
+            ),
             Err(Errno::OutOfMemory)
         );
         assert!(fac.maps.lock().unwrap().is_empty());
@@ -1897,7 +1966,8 @@ mod tests {
                 ProcessId(0x5_0109),
                 custodian(custody),
                 1,
-                0
+                0,
+                DmaAccess::ReadWrite
             ),
             Err(Errno::OutOfMemory)
         );
@@ -1906,14 +1976,28 @@ mod tests {
             ..FakeFacility::new()
         };
         assert_eq!(
-            create_dma(&failing_map, ProcessId(0x5_010A), custodian(custody), 1, 0),
+            create_dma(
+                &failing_map,
+                ProcessId(0x5_010A),
+                custodian(custody),
+                1,
+                0,
+                DmaAccess::ReadWrite
+            ),
             Err(Errno::OutOfMemory)
         );
         assert_eq!(failing_map.frees.lock().unwrap().len(), 1);
         // A block past the device's reach is refused, and reserves nothing.
         let fac = FakeFacility::new();
         assert_eq!(
-            create_dma(&fac, ProcessId(0x5_010B), custodian(custody), 1, 0x1000),
+            create_dma(
+                &fac,
+                ProcessId(0x5_010B),
+                custodian(custody),
+                1,
+                0x1000,
+                DmaAccess::ReadWrite
+            ),
             Err(Errno::OutOfRange)
         );
         assert_eq!(*custody.reserves.lock().unwrap(), [7, 7, 7]);
@@ -1922,8 +2006,9 @@ mod tests {
 
     const IOVA: u64 = 0x7F_FFF0_0000;
 
-    /// One recorded map: each block's `(physical base, order)`, and the limit.
-    type MapCall = (Vec<(u64, u32)>, u64);
+    /// One recorded map: each block's `(physical base, order)`, the limit, and
+    /// the device's access.
+    type MapCall = (Vec<(u64, u32)>, u64, DmaAccess);
 
     /// A translation recording each map's blocks and limit and each unmap,
     /// confirming unmaps unless told not to.
@@ -1957,6 +2042,7 @@ mod tests {
             _context: u32,
             blocks: &[FrameBlock],
             limit: u64,
+            access: DmaAccess,
         ) -> Result<u64, tairix_kernel_mem::DmaError> {
             if let Some(err) = self.refuse {
                 return Err(err);
@@ -1965,7 +2051,7 @@ mod tests {
                 .iter()
                 .map(|block| (block.frame.start().as_u64(), block.order))
                 .collect();
-            self.maps.lock().unwrap().push((blocks, limit));
+            self.maps.lock().unwrap().push((blocks, limit, access));
             Ok(IOVA)
         }
 
@@ -2005,13 +2091,20 @@ mod tests {
         let custody = &translation.custody;
         let creator = ProcessId(0x5_0111);
         let consumer = ProcessId(0x5_0112);
-        let made = create_dma(&fac, creator, translated(translation), 1, 0x1000)
-            .expect("the limit bounds the IOVA, not the frame");
+        let made = create_dma(
+            &fac,
+            creator,
+            translated(translation),
+            1,
+            0x1000,
+            DmaAccess::ReadWrite,
+        )
+        .expect("the limit bounds the IOVA, not the frame");
         assert_eq!(made.device_addr, IOVA);
         let phys = fac.maps.lock().unwrap()[0].0;
         assert_eq!(
             *translation.maps.lock().unwrap(),
-            [(std::vec![(phys, 0)], 0x1000)]
+            [(std::vec![(phys, 0)], 0x1000, DmaAccess::ReadWrite)]
         );
         let (consumer_va, _) = map(&fac, consumer, made.id, usize::MAX).expect("consumer maps");
 
@@ -2063,7 +2156,15 @@ mod tests {
         let translation: &'static FakeTranslation = crate::forever(Box::default());
         let custody = &translation.custody;
         let creator = ProcessId(0x5_0116);
-        let made = create_dma(&fac, creator, translated(translation), 3, 0).expect("carves");
+        let made = create_dma(
+            &fac,
+            creator,
+            translated(translation),
+            3,
+            0,
+            DmaAccess::ReadWrite,
+        )
+        .expect("carves");
         assert_eq!(made.pages, 3, "nothing rounded up to a buddy block");
         let (first, total) = fac.maps.lock().unwrap()[0];
         assert_eq!(total, 3);
@@ -2087,7 +2188,15 @@ mod tests {
         }));
         let custody = &translation.custody;
         let creator = ProcessId(0x5_0113);
-        let made = create_dma(&fac, creator, translated(translation), 1, 0).expect("carves");
+        let made = create_dma(
+            &fac,
+            creator,
+            translated(translation),
+            1,
+            0,
+            DmaAccess::ReadWrite,
+        )
+        .expect("carves");
         let phys = fac.maps.lock().unwrap()[0].0;
         drop(unmap(&fac, creator, made.base_va).expect("creator unmaps"));
         assert!(fac.frees.lock().unwrap().is_empty());
@@ -2101,7 +2210,14 @@ mod tests {
     fn a_translated_region_an_unmap_could_not_take_down_keeps_its_frames_and_reach() {
         let fac = unrecordable(true);
         let translation: &'static FakeTranslation = crate::forever(Box::default());
-        let made = create_dma(&fac, ProcessId(0x5_0115), translated(translation), 1, 0);
+        let made = create_dma(
+            &fac,
+            ProcessId(0x5_0115),
+            translated(translation),
+            1,
+            0,
+            DmaAccess::ReadWrite,
+        );
         assert_eq!(made.err(), Some(Errno::OutOfMemory));
         assert_eq!(translation.maps.lock().unwrap().len(), 1);
         assert!(translation.unmaps.lock().unwrap().is_empty());
@@ -2118,7 +2234,14 @@ mod tests {
         }));
         let fac = FakeFacility::new();
         assert_eq!(
-            create_dma(&fac, ProcessId(0x5_0114), translated(refusing), 1, 0),
+            create_dma(
+                &fac,
+                ProcessId(0x5_0114),
+                translated(refusing),
+                1,
+                0,
+                DmaAccess::ReadWrite
+            ),
             Err(Errno::DeviceFault)
         );
         assert_eq!(fac.frees.lock().unwrap().len(), 1);
@@ -2130,7 +2253,14 @@ mod tests {
         }));
         let fac = FakeFacility::new();
         assert_eq!(
-            create_dma(&fac, ProcessId(0x5_0115), translated(unconfirmed), 1, 0),
+            create_dma(
+                &fac,
+                ProcessId(0x5_0115),
+                translated(unconfirmed),
+                1,
+                0,
+                DmaAccess::ReadWrite
+            ),
             Err(Errno::DeviceFault)
         );
         assert!(fac.frees.lock().unwrap().is_empty());
@@ -2148,12 +2278,59 @@ mod tests {
         };
         let custody = leaked_custody();
         assert_eq!(
-            create_dma(&fac, ProcessId(0x5_0117), custodian(custody), 3, 0).err(),
+            create_dma(
+                &fac,
+                ProcessId(0x5_0117),
+                custodian(custody),
+                3,
+                0,
+                DmaAccess::ReadWrite
+            )
+            .err(),
             Some(Errno::BadAddress)
         );
         assert_eq!(fac.frees.lock().unwrap().len(), 2, "both blocks went back");
         assert!(fac.maps.lock().unwrap().is_empty(), "nothing was mapped");
         assert_eq!(*custody.unreserves.lock().unwrap(), [7]);
+    }
+
+    /// A device no unit translates reaches every frame it is told of, so a
+    /// region it may only read is refused before anything is reserved.
+    #[test]
+    fn a_read_only_region_of_an_untranslated_device_is_refused_before_anything_is_drawn() {
+        let fac = FakeFacility::new();
+        let custody = leaked_custody();
+        let made = create_dma(
+            &fac,
+            ProcessId(0x5_0118),
+            custodian(custody),
+            1,
+            0,
+            DmaAccess::Read,
+        );
+        assert_eq!(made.err(), Some(Errno::NotSupported));
+        assert!(custody.reserves.lock().unwrap().is_empty());
+        assert_eq!(fac.next_phys.load(Ordering::Relaxed), 0x1_0000_0000);
+        assert!(fac.maps.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_translated_read_only_region_is_mapped_for_reading_alone() {
+        let fac = FakeFacility::new();
+        let translation: &'static FakeTranslation = crate::forever(Box::default());
+        let creator = ProcessId(0x5_0119);
+        let made = create_dma(
+            &fac,
+            creator,
+            translated(translation),
+            1,
+            0,
+            DmaAccess::Read,
+        )
+        .expect("carves");
+        assert_eq!(translation.maps.lock().unwrap()[0].2, DmaAccess::Read);
+        drop(unmap(&fac, creator, made.base_va).expect("creator unmaps"));
+        assert_eq!(*translation.unmaps.lock().unwrap(), [IOVA]);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! The corpus's structure: composites and the copies between them, memory
-//! through variables, control flow, atomics, barriers across a workgroup,
-//! and the subgroup instructions over a subgroup of one.
+//! through variables, control flow, atomics, barriers across many workgroups
+//! at once, and the subgroup instructions over a subgroup of one.
 
 use tairix_spirv::enumerant::{
     BuiltIn, Capability, GroupOperation, MemorySemantics, Scope, StorageClass,
@@ -15,7 +15,27 @@ pub(super) const FAMILIES: &[Family] = &[
     Family::compute("the corpus's memory", &[], memory),
     Family::compute("the corpus's control flow", &[], control),
     Family::compute("the corpus's atomics", &[], atomics),
-    Family::compute("the corpus's barriers", &[], barriers).across(4),
+    // Workgroups packed several to a sixteen-lane subgroup, filling one and
+    // spanning several, up to 256: about a thousand invocations each, so that
+    // many workgroups are held at once.
+    Family::compute("the corpus's barriers in workgroups of 1", &[], barriers)
+        .across(1)
+        .over(1024),
+    Family::compute("the corpus's barriers in workgroups of 5", &[], barriers)
+        .across(5)
+        .over(204),
+    Family::compute("the corpus's barriers in workgroups of 16", &[], barriers)
+        .across(16)
+        .over(64),
+    Family::compute("the corpus's barriers in workgroups of 24", &[], barriers)
+        .across(24)
+        .over(42),
+    Family::compute("the corpus's barriers in workgroups of 64", &[], barriers)
+        .across(64)
+        .over(16),
+    Family::compute("the corpus's barriers in workgroups of 256", &[], barriers)
+        .across(256)
+        .over(4),
     Family::compute(
         "the corpus's subgroups",
         &[
@@ -331,16 +351,20 @@ fn atomics(f: &mut Function<'_>, io: &mut Io) -> Result<(), BuildError> {
 }
 
 /// Each invocation's word of workgroup memory, read by its neighbour across
-/// a barrier.
+/// a barrier; every invocation's word is its own, so a workgroup reading
+/// another's memory reads a word no neighbour wrote.
 fn barriers(f: &mut Function<'_>, io: &mut Io) -> Result<(), BuildError> {
     let kit = io.kit;
     let lane = io.built_in(f, (BuiltIn::LOCAL_INVOCATION_INDEX, kit.uint))?;
+    let groups = io.built_in(f, (BuiltIn::WORKGROUP_ID, kit.uvec(3)))?;
+    let group = member(f, groups, kit.uint, 0)?;
     let lanes = f.module().uint(io.lanes())?;
-    let shared_ty = f.module().array(kit.uint, lanes)?;
-    let shared = io.global(f, (shared_ty, StorageClass::WORKGROUP))?;
+    let first = f.op(Op::I_MUL, kit.uint, &[group, lanes])?;
+    let invocation = f.op(Op::I_ADD, kit.uint, &[first, lane])?;
+    let shared = io.shared(f, io.lanes())?;
     let element = f.module().pointer(StorageClass::WORKGROUP, kit.uint)?;
     let (scale, offset) = (io.word(f, 3)?, io.word(f, 1)?);
-    let scaled = f.op(Op::I_MUL, kit.uint, &[lane, scale])?;
+    let scaled = f.op(Op::I_MUL, kit.uint, &[invocation, scale])?;
     let value = f.op(Op::I_ADD, kit.uint, &[scaled, offset])?;
     let own = f.op(Op::ACCESS_CHAIN, element, &[shared, lane])?;
     f.emit(Op::STORE, &[own, value])?;
@@ -357,7 +381,7 @@ fn barriers(f: &mut Function<'_>, io: &mut Io) -> Result<(), BuildError> {
     let buffer_memory = MemorySemantics::ACQUIRE_RELEASE.0 | MemorySemantics::UNIFORM_MEMORY.0;
     let released = f.module().uint(buffer_memory)?;
     f.emit(Op::MEMORY_BARRIER, &[device, released])?;
-    io.out_lanes(f, exact("ControlBarrier"), (seen, kit.uint), lane)
+    io.out_lanes(f, exact("ControlBarrier"), (seen, kit.uint), invocation)
 }
 
 /// The subgroup instructions over the one invocation of the kernel's

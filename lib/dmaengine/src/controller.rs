@@ -745,7 +745,9 @@ impl<E: DmaEngine, S: SupplierHost, H: ControllerHost> Controller<E, S, H> {
 /// The node's DMA windows among `resources`, each walk of them what
 /// `resources` answers, as the engines use them: the narrowest reaching the
 /// controller's own registers at `[base, base + len)`, through which they
-/// reach peripherals, and the first other, through which they reach memory.
+/// reach peripherals, and the first other, through which they reach memory —
+/// or that one, where it is the node's only window, as a bus passing
+/// addresses through unchanged carries both alike.
 ///
 /// A memory window may span the registers too — a bus mapping all memory one
 /// to one beside a separate peripheral aperture — so covering them is not
@@ -764,7 +766,8 @@ pub fn split_windows<'r, I: Iterator<Item = &'r HwResource>>(
         .copied();
     let memory = windows()
         .find(|window| Some(**window) != peripheral)
-        .copied();
+        .copied()
+        .or(peripheral);
     (peripheral, memory)
 }
 

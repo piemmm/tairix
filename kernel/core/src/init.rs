@@ -1694,21 +1694,8 @@ impl<A: KernelArch + 'static> InitSpawnCtx for KernelInitSpawner<'_, A> {
     ) {
         let cpu: CpuId = SchedulerArch::current_cpu(self.arch);
 
-        // Admit PID 1 as a resumable **user kthread** (`plans/SPAWN.md`
-        // SP2): the work body performs the user-mode transition on the
-        // task's own kernel stack, and the switch-in hook reactivates
-        // PID 1's address-space root before every switch into it so it
-        // `eret`s back into EL0 under the correct translation regime.
-        // The transition diverges into EL0, so the work never returns through
-        // the trampoline's terminal `Exit` — PID 1 leaves EL0 only through a
-        // rescheduling syscall (`yield`/`exit`), whose trap path suspends
-        // it back to the scheduler.
-        let work = move |yielder: &mut crate::kthread::Yielder<A::Cs>| {
-            // SAFETY: this runs on PID 1's own first dispatch, so its
-            // switch-in hook has already activated its address space, and
-            // this method's contract has the trap path installed.
-            unsafe { entry.enter(yielder) }
-        };
+        let work =
+            move |_: &mut crate::kthread::Yielder<A::Cs>| crate::kthread::BodyEnd::EnterUser(entry);
         // PID 1's first thread carries the process hook bound to its own
         // thread pointer (`0` — thread-local storage is the layer above this
         // one).
@@ -1940,6 +1927,17 @@ impl<A: KernelArch + 'static> InitSpawnCtx for KernelInitSpawner<'_, A> {
         // inherits no console and reaches no stream backing rather than being
         // handed an ambient device; a driver's
         // diagnostics flow through `lib/log`, never `stdout`.
+        //
+        // The plan owns its copies, since the driver materialises on its own
+        // task after this returns. The image is shared: a driver whose
+        // authority admits spawning itself keeps it, and its worker runs the
+        // bytes the gate verified.
+        let spawn_path =
+            tairix_util::fallible::copied(path.as_bytes()).ok_or(Errno::OutOfMemory)?;
+        let image = tairix_util::fallible::copied(rxe)
+            .and_then(|bytes| alloc::sync::Arc::try_new(bytes).ok())
+            .ok_or(Errno::OutOfMemory)?;
+        let owned_args = crate::syscalls::owned_strings(args.iter().copied().map(Some))?;
         let ctx = KernelSpawnCtx::new(
             self.audit,
             self.scheduler,
@@ -1968,10 +1966,7 @@ impl<A: KernelArch + 'static> InitSpawnCtx for KernelInitSpawner<'_, A> {
             // component — so a process listing and the audit origin always
             // name the driver, never from the spawner's argv.
             ProcName::from_path(path.as_bytes()),
-            // Record the kernel-resolved driver-store path the signed load
-            // gate verified, so even a driver process could name its own
-            // program to a self-spawn without trusting argv.
-            path.as_bytes().to_vec(),
+            spawn_path,
             // A boot-autoloaded driver is a kernel-trusted system principal:
             // admit it under the fixed system credential (uid 0 / gid 0), the
             // spawn-as-user counterpart of the `SecTaskId(0)` supervisor
@@ -1986,17 +1981,12 @@ impl<A: KernelArch + 'static> InitSpawnCtx for KernelInitSpawner<'_, A> {
             Some(translation) => ctx.with_dma_translation(translation),
             None => ctx,
         };
-        // A boot-floor driver reads its configuration from its argument
-        // vector alone; it inherits no environment (there is no principal
-        // yet whose exported variables it could meaningfully receive). The
-        // verified image bytes and argument vector are copied into the
-        // prebuilt plan because the driver materialises on its own task,
-        // after this call returns, and cannot borrow the caller's buffers.
+        // A driver reads its configuration from its argument vector alone and
+        // inherits no environment.
         let plan = crate::syscalls::LoadPlan::Prebuilt {
-            rxe: alloc::borrow::Cow::Owned(rxe.to_vec()),
+            rxe: crate::syscalls::PrebuiltImage::Verified(image),
             requested: caps,
         };
-        let owned_args = args.iter().map(|a| a.to_vec()).collect();
         ctx.admit_loading(plan, owned_args, alloc::vec::Vec::new())
             .map_err(crate::spawn::admit_errno)
     }
@@ -2961,6 +2951,7 @@ fn build_dma_translation<A: KernelArch + 'static>(
             ));
             let clock: &'static ArchClock<A> =
                 crate::forever(Box::new(ArchClock(Arc::clone(arch))));
+            let mapped = crate::iommu::MappedRegisters::default();
             let env = crate::iommu::UnitEnv {
                 mmio: &|base, len| {
                     let end = base.checked_add(u64::try_from(len).ok()?)?;
@@ -2969,6 +2960,7 @@ fn build_dma_translation<A: KernelArch + 'static>(
                     }
                     arch.kernel_mmio(base, len)
                 },
+                mapped: &mapped,
                 frames: tables,
                 coherence: arch.table_coherence(),
                 clock,
@@ -4363,6 +4355,54 @@ mod tests {
             "usb_hid",
             "a bundle's `Run` entry point names its owning driver directory"
         );
+    }
+
+    /// A driver spawn the heap cannot serve is refused for memory, whichever
+    /// allocation fails, and leaves no child behind. Regression: the image,
+    /// path and argument copies were infallible, so an exhausted heap aborted
+    /// the kernel.
+    #[test]
+    fn spawn_driver_process_the_heap_cannot_serve_is_refused() {
+        let log_sink: &'static TestSink = crate::forever(Box::new(TestSink::new()));
+        let audit_sink: &'static TestSink = crate::forever(Box::new(TestSink::new()));
+        let boot = bootinfo_with(log_sink, audit_sink, make_memory_map());
+        let (state, process_wait) = run_phases(boot, log_sink, audit_sink).expect("phases succeed");
+        // The recording sink allocates per event and a production one does
+        // not, so the refusals reach only the spawn's own allocations.
+        let ctx = KernelInitSpawner::new(
+            state.frame_allocator,
+            &tairix_log::DiscardSink,
+            &state.scheduler,
+            &state.caps,
+            &state.peer_watch,
+            &state.aspaces,
+            state.arch.as_ref(),
+            process_wait,
+            &state.irq,
+            state.irq_controller,
+            &crate::devres::NULL_SHARED_MEM_FACILITY,
+            None,
+        );
+        let before = state.scheduler.live_task_count();
+        let args: [&[u8]; 1] = [b"reply-endpoint"];
+
+        let spawned = crate::test_alloc::past_each_refusal(&Err(Errno::OutOfMemory), || {
+            let answer = ctx.spawn_driver_process(
+                "/System/Drivers/display/v3d/Run",
+                b"driver-image-bytes",
+                CapabilitySet::empty(),
+                &[],
+                &args,
+                None,
+            );
+            if answer.is_err() {
+                assert_eq!(state.scheduler.live_task_count(), before);
+            }
+            answer
+        });
+
+        assert!(spawned.is_ok(), "{spawned:?}");
+        assert_eq!(state.scheduler.live_task_count(), before + 1);
     }
 
     #[test]

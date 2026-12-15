@@ -344,16 +344,18 @@ verticals, and this driver all walk the `virt` tree through it. It
 validates the FDT header, bounds-checks every read, and never
 panics. The MMIO driver walks the operational nodes with
 `tairix_fdt::placed_nodes` and places each slot by the one rule its kernel
-probes share, `tairix_virtio::transport_mmio::slot_window`: a node
-compatible with `virtio,mmio` is a slot, its window is its first `reg` as
-the CPU reaches it (`PlacedNodes::reg`: its bus's cell counts, translated
-whole through every bus above), and a window that cannot be read or
-translated, or is too small for the identifier registers, makes the tree
-malformed. The driver then probes those four registers through the volatile
-reader. The kernel places a slot by the same rule
-(`hwdiscovery::virtio_mmio_slot_base`) and looks its node up by its base
-(`iommu_fdt::slot`), a base two slots name naming none, so the base the
-driver enumerates is the base the kernel looks up.
+probes share, `tairix_virtio::transport_mmio`: a node compatible with
+`virtio,mmio` is a slot, its window is its first `reg` as the CPU reaches it
+(`PlacedNodes::reg`: its bus's cell counts, translated whole through every
+bus above), and a window that cannot be read or translated, or is too small
+for the identifier registers, makes the tree malformed (`slot_window`). A
+window another slot names too, or overlaps, describes no one device, so it
+names none (`SlotWindows`): the driver neither probes nor sizes it, and the
+kernel neither grants its device DMA nor finds its node by its base
+(`iommu_fdt::slot`), so the base the driver enumerates is the base the kernel
+looks up. The windows are read once, when the bus is made, which refuses a
+malformed tree; enumeration then probes the four identifier registers of each
+slot naming a device, in document order, through the volatile reader.
 
 ### Volatile read seam
 

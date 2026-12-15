@@ -211,11 +211,11 @@ impl RtLauncher {
     }
 
     /// Build a launcher over this program's own binary, via the kernel's
-    /// reserved self token ([`tairix_abi::SPAWN_SELF`]): the kernel
-    /// substitutes the exact path it admitted the calling process from and
-    /// runs the ordinary load gate over it. `argv[0]` is deliberately not
-    /// used — it is data the spawner chose (a shell passes the typed
-    /// word), never a spawnable spelling the worker launch could trust.
+    /// reserved self token ([`tairix_abi::SPAWN_SELF`]), which spawns the
+    /// program the kernel admitted the calling process as. `argv[0]` is
+    /// deliberately not used — it is data the spawner chose (a shell passes
+    /// the typed word), never a spawnable spelling the worker launch could
+    /// trust.
     #[must_use]
     pub const fn own_binary(memory: WorkerMemory) -> Self {
         Self::new(tairix_abi::SPAWN_SELF, memory)
@@ -238,13 +238,12 @@ pub fn document_room(memory: WorkerMemory) -> u64 {
 }
 
 /// The installed RAM a `memory` worker's share is taken of, read only for the
-/// kind whose share follows the machine.
+/// kind whose share follows the machine: a fact the kernel states, so no
+/// launch waits on a service.
 fn machine_ram(memory: WorkerMemory) -> u64 {
     match memory {
         WorkerMemory::Messages | WorkerMemory::Artwork | WorkerMemory::Machine { .. } => 0,
-        WorkerMemory::Documents => {
-            tairix_procinfo::memory_total_bytes(&tairix_procinfo::IpcTransport).unwrap_or(0)
-        }
+        WorkerMemory::Documents => tairix_rt::boot_facts().map_or(0, |facts| facts.memory_bytes),
     }
 }
 
@@ -399,9 +398,8 @@ impl RtSessionChannel {
     /// reads ([`SessionTransport::share`]), mapped in both, and let go with
     /// the channel.
     ///
-    /// Pass [`tairix_abi::SPAWN_SELF`] to run the caller's **own** binary:
-    /// the kernel substitutes the exact path it admitted the caller from
-    /// and runs the ordinary load gate over it, where `argv[0]` is data the
+    /// Pass [`tairix_abi::SPAWN_SELF`] to run the caller's **own** binary,
+    /// the program the kernel admitted it as, where `argv[0]` is data the
     /// spawner chose and never a spawnable spelling.
     ///
     /// # Errors

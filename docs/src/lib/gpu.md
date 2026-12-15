@@ -104,7 +104,10 @@ its handle: a buffer, an image, an importer, a bind set or queued work can
 still hold it. On a hardware device that is when the device has let the memory
 go: a free the device carries out later holds the charge until it has, and
 memory a device lets go only as its context ends stays charged, to the
-context's limit and its heap, until nothing of the context remains.
+context's limit and its heap, until nothing of the context remains. A
+pipeline's program and the working memory its dispatches use, where a device
+keeps them in memory a context's limit measures, are charged alike before
+they are made, and held with the pipeline.
 
 **Host memory a context makes the device hold is charged to the same limit.**
 Every object — a buffer, image, view, sampler, timeline, layout, bind set,
@@ -590,7 +593,11 @@ it reads and writes host-visible memory, and runs each ready job. The charges
 for what the device keeps are handed to the backend as an `Upkeep`, a
 context's through `keep` and a memory's through `pay`, and the backend holds
 each until its device has let that memory go, or `owe`s it where the device
-lets it go only as the context ends. `run` is
+lets it go only as the context ends. A compute pipeline is made with a
+`Keep`, whose `charge` charges its context and the device's working heap for
+the device memory it keeps before that memory is made, the pipeline holding
+the `Upkeep` it answers; a render pipeline is made with none, as no device
+keeps memory a context's limit measures for one. `run` is
 handed a `Job` — its context, its queue, its deadline and its commands, every
 range proved within the memories they name, reached in order or by index
 (`Commands::get`) by a backend running a job a piece at a time — and answers
@@ -611,19 +618,22 @@ images. A backend makes images (`image`, placed in memory by `place`), their
 views, texel buffers and samplers; the form of a bind set from its layout's
 bindings and what it binds (`SetResource`) — memory ranges, views, texel
 buffers and samplers; of a compute pipeline from its `PipelineStage`: the
-admitted module, its specialization as the model evaluated it, the entry
-point, its sets' layouts and its push constants; and of a render pipeline
+admitted module, its specialization as the model evaluated it and the values
+it was given, the entry point, its workgroup's size, its sets' layouts, where
+each binding starts among its set's descriptors (`first_descriptor`) and its
+push constants; and of a render pipeline
 from its `RenderStages`: a `PipelineStage` for its vertex stage and its
 fragment one, and the fixed-function state its description gave, checked
 against what the device states, each target's channels narrowed to those the
 fragment stage writes (`RenderStages::writes`). A job's commands
 (`JobCommand`) are copies, fills and updates of memory, copies between
 buffers and images and between images, clears of images, dispatches and
-passes. A dispatch names its pipeline's and sets' forms, its push constants
-and its workgroup counts — given, or three words at an offset of a memory
-(`Counts::Indirect`), which a backend holds to the device's counts on the
-device as the software device does: counts past them run nothing and lose
-the context. A pass (`JobCommand::Pass`) names its colour targets, each a
+passes. A dispatch names its pipeline's and sets' forms, each set's
+descriptors by the number `first_descriptor` gives (`Sets::resource`), its
+push constants and its workgroup counts — given, or three words at an
+offset of a memory (`Counts::Indirect`), which a backend holds to the
+device's counts on the device as the software device does: counts past them
+run nothing and lose the context. A pass (`JobCommand::Pass`) names its colour targets, each a
 view with its format, its resolve and its load; its depth-stencil target and
 each aspect's load; its area; and its draws (`DrawCommand`), each naming its
 pipeline's and sets' forms, its push constants, its vertex buffers and
@@ -880,6 +890,14 @@ fill of the whole heap runs far past a deadline.
 module's compute entry point on the software device over buffers of words,
 each bound at its place, and answers each buffer's words: what the pinned
 set's conformance cases and a hardware backend's tests hold a device to.
+`testing::compute::dispatch` submits the same dispatch on any device and
+answers its fence, so a backend whose test steps its own engine collects the
+words once it has, and `Layouts` makes one entry point's module and layouts
+for a test building its own pipelines and sets. `testing::software` makes
+the software device of a machine of the memory a test names, a second family
+stated beside its own where given, and `testing::software_limited` one
+stating the test's limits in place of its own, so a client is held to bounds
+smaller than the software device's.
 `Device::expire` (the same feature) answers every job past its deadline at a
 moment the test names as overran, as the runtime serving a device does, so a
 hardware backend's tests drive the watchdog with no channel served.
@@ -1080,7 +1098,11 @@ hardware backend's tests drive the watchdog with no channel served.
   where the device's requirements say and seen through the device in its own
   context, a description stating draws served whole, a render pipeline and
   its pass reaching the backend as the model checked them, a set and a
-  pipeline reaching it as checked and their dispatches as recorded, a set
+  pipeline reaching it as checked and their dispatches as recorded, the
+  device memory a compute pipeline keeps charged before it is made, refused
+  past its context's limit with nothing kept and given back as it goes, each
+  binding placed among its set's descriptors as `Sets::resource` numbers
+  them, a set
   binding samplers, images and texel buffers each as the device made it, and
   a job carrying every image command, each naming where its memory and images
   lie.

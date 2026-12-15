@@ -24,7 +24,7 @@ use tairix_codegen::moves;
 use tairix_shaderir::ir::Shader;
 use tairix_shaderir::{bounded, Fault, Lanes};
 
-use crate::program::{invocations, Program, Threads, LANES};
+use crate::program::{invocations, Program, Threads, LANES, MAX_WORKGROUP_BYTES};
 use crate::qpu::SmallImm;
 
 /// The most items any list the compiler builds holds.
@@ -33,7 +33,7 @@ const MAX_ITEMS: usize = 1 << 26;
 /// Why a shader was not compiled.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Refusal {
-    /// A guarantee of the front end's found broken.
+    /// A guarantee found broken: the front end's, or the compiler's own.
     Malformed,
     /// Past a fixed bound.
     Budget,
@@ -111,10 +111,14 @@ pub fn lanes(workgroup_size: [u32; 3]) -> Lanes {
 /// # Errors
 ///
 /// A [`Refusal`]: a broken front-end guarantee, a bound passed — a workgroup
-/// past [`MAX_WORKGROUP_INVOCATIONS`](crate::program::MAX_WORKGROUP_INVOCATIONS) among them — memory not had, or an
-/// operation the V3D does not run.
+/// past [`MAX_WORKGROUP_INVOCATIONS`](crate::program::MAX_WORKGROUP_INVOCATIONS),
+/// its memory past [`MAX_WORKGROUP_BYTES`] or a thread's scratch past
+/// [`MAX_SCRATCH_BYTES`](crate::program::MAX_SCRATCH_BYTES) among them —
+/// memory not had, or an operation the V3D does not run.
 pub fn compile(mut shader: Shader) -> Result<Program, Refusal> {
-    if invocations(shader.workgroup_size).is_none() {
+    if invocations(shader.workgroup_size).is_none()
+        || shader.workgroup_words > MAX_WORKGROUP_BYTES / 4
+    {
         return Err(Refusal::Budget);
     }
     let flow = flow::Flow::of(&shader)?;
@@ -133,7 +137,7 @@ pub fn compile(mut shader: Shader) -> Result<Program, Refusal> {
 
 #[cfg(test)]
 #[path = "compile_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 #[path = "compile_float_tests.rs"]

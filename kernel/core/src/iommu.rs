@@ -36,6 +36,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 use core::ops::Range;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -64,7 +65,7 @@ use tairix_log::{Field, FieldValue, Level, Sink};
 use tairix_sync::SpinLock;
 
 use crate::audit::{emit, AuditEvent};
-use crate::devres::node_window;
+use crate::devres::dma_constraint;
 use crate::hwtree::HwTreeSource;
 
 mod deferred;
@@ -211,10 +212,17 @@ impl WiredFaults {
     }
 }
 
+/// The register ranges windows have been made of in taking units over, so
+/// that no byte is reached through two whatever a tree or a device states.
+#[derive(Default)]
+pub struct MappedRegisters(RefCell<Vec<Range<u64>>>);
+
 /// What a family needs to take a unit over.
 pub struct UnitEnv<'a> {
     /// Maps a register window uncached for the kernel.
     pub mmio: &'a dyn Fn(u64, usize) -> Option<NonNull<u8>>,
+    /// The windows already made.
+    pub mapped: &'a MappedRegisters,
     /// Where the unit's tables come from.
     pub frames: &'static dyn PageTableFrames,
     /// Table write-back for a walker that does not snoop, where the port has
@@ -258,11 +266,17 @@ pub enum Refusal {
 }
 
 /// The limit its bus carries `node`'s unit's DMA up to, and that DMA's
-/// coherence: those of the one window its node grants it untranslated.
+/// coherence: those of the one window its node grants it untranslated, as
+/// every family names physical addresses to its unit. A translated window
+/// beside it is no way to its tables; two untranslated would be ambiguous.
 fn bus_grant(node: &HwNode) -> Result<(u64, DmaCoherence), Refusal> {
-    let grant = node_window(node)
-        .filter(|grant| !grant.translated)
-        .ok_or(Refusal::NoDmaWindow)?;
+    let mut untranslated = node.resources().iter().filter(|resource| {
+        resource.kind() == Some(HwResourceKind::Dma) && !resource.is_translated_dma_window()
+    });
+    let (Some(window), None) = (untranslated.next(), untranslated.next()) else {
+        return Err(Refusal::NoDmaWindow);
+    };
+    let grant = dma_constraint(window).map_err(|_| Refusal::NoDmaWindow)?;
     let limit = match grant.addr_limit {
         0 => UNBOUNDED_BUS,
         limit => limit,
@@ -296,16 +310,15 @@ pub fn integrated_stream(node: &HwNode) -> Option<IommuStreams> {
     IommuStreams::new(node.id(), tairix_kernel_iommu_v3d::STREAM, 1).ok()
 }
 
-/// The page of the window the unit inside master `node` fills, where its
-/// family names one the master has.
-fn integrated_window(node: &HwNode) -> Option<Range<u64>> {
-    use tairix_kernel_iommu_v3d::{WINDOW, WINDOW_LEN, WINDOW_OFFSET};
+/// The page `page` names of a window master `node` has, where it lies
+/// within the window.
+fn page_of(node: &HwNode, page: tairix_kernel_iommu_v3d::Page) -> Option<Range<u64>> {
     let window = node
         .resources()
         .iter()
-        .find(|r| r.is_window_named(WINDOW))?;
-    let start = window.base().checked_add(WINDOW_OFFSET)?;
-    let end = start.checked_add(WINDOW_LEN)?;
+        .find(|r| r.is_window_named(page.window))?;
+    let start = window.base().checked_add(page.offset)?;
+    let end = start.checked_add(tairix_kernel_iommu_v3d::PAGE_LEN)?;
     (end <= window.base().saturating_add(window.length())).then_some(start..end)
 }
 
@@ -318,7 +331,7 @@ pub fn register_windows(node: &HwNode) -> impl Iterator<Item = Range<u64>> + '_ 
         .iter()
         .filter(move |r| !inside && r.kind() == Some(HwResourceKind::Mmio))
         .map(|r| r.base()..r.base().saturating_add(r.length()))
-        .chain(integrated_window(node).filter(|_| inside))
+        .chain(page_of(node, tairix_kernel_iommu_v3d::MMU_PAGE).filter(|_| inside))
 }
 
 /// The reset line the kernel holds for master `node`: the one its reset fact
@@ -351,17 +364,27 @@ fn held_line(
 }
 
 /// Take over the unit inside master `node`, whose walks cross the master's
-/// bus up to `bus_limit`: the page of its window the family names, mapped
+/// bus up to `bus_limit`: the pages of its windows the family names, mapped
 /// for the kernel; the master held through the reset the kernel holds for
 /// it; its tables written back, its walks not snooping.
 fn integrated_unit(node: &HwNode, env: &UnitEnv<'_>, bus_limit: u64) -> Result<Unit, Refusal> {
-    let window = integrated_window(node).ok_or(Refusal::NoRegisters)?;
+    use tairix_kernel_iommu_v3d::{Pages, CORE_PAGE, HUB_PAGE, MMU_PAGE};
+    let [Some(mmu), Some(hub), Some(core)] =
+        [MMU_PAGE, HUB_PAGE, CORE_PAGE].map(|page| page_of(node, page))
+    else {
+        return Err(Refusal::NoRegisters);
+    };
     let coherence = env.coherence.ok_or(Refusal::Unsnooped)?;
     let reset = env.reset.ok_or(Refusal::Unheld)?;
     let line = held_line(node, env, reset).ok_or(Refusal::Unheld)?;
-    let registers = map_registers(env, window.start, window.end - window.start)?;
+    let map = |page: Range<u64>| map_registers(env, page.start, page.end - page.start);
+    let pages = Pages {
+        mmu: map(mmu)?,
+        hub: map(hub)?,
+        core: map(core)?,
+    };
     let unit = tairix_kernel_iommu_v3d::V3dUnit::new(
-        registers, env.frames, coherence, env.clock, reset, line, bus_limit,
+        pages, env.frames, coherence, env.clock, reset, line, bus_limit,
     )
     .and_then(kept)
     .map_err(Refusal::Unit)?;
@@ -541,16 +564,32 @@ fn first_window(node: &HwNode, env: &UnitEnv<'_>) -> Result<RegisterWindow, Refu
     map_registers(env, window.base(), window.length())
 }
 
-/// The unit's registers at `[base, base + length)`, mapped uncached for the
-/// kernel alone.
+/// The registers at `[base, base + length)`, mapped uncached for the kernel
+/// unless a window already made reaches any of them.
 fn map_registers(env: &UnitEnv<'_>, base: u64, length: u64) -> Result<RegisterWindow, Refusal> {
     let len = usize::try_from(length).map_err(|_| Refusal::NoRegisters)?;
-    base.checked_add(length).ok_or(Refusal::NoRegisters)?;
+    let end = base.checked_add(length).ok_or(Refusal::NoRegisters)?;
+    let mut mapped = env
+        .mapped
+        .0
+        .try_borrow_mut()
+        .map_err(|_| Refusal::NoRegisters)?;
+    if mapped
+        .iter()
+        .any(|made| made.start < end && base < made.end)
+    {
+        return Err(Refusal::NoRegisters);
+    }
+    mapped
+        .try_reserve(1)
+        .map_err(|_| Refusal::Unit(IommuError::Exhausted))?;
     let registers = (env.mmio)(base, len).ok_or(Refusal::NoRegisters)?;
-    // SAFETY: the port mapped exactly `len` bytes of the unit's register set
-    // uncached for the kernel's life, and the kernel maps a unit's registers
-    // nowhere else (no process may map them), so this window is their only
-    // owner.
+    mapped.push(base..end);
+    // SAFETY: the port mapped exactly `len` bytes of registers uncached for
+    // the kernel's life. No other window made here reaches them, and nothing
+    // else in the kernel maps a unit's registers, so this window is the only
+    // reference to the mapping; a process mapping the same registers does so
+    // through a mapping of its own.
     Ok(unsafe { RegisterWindow::from_mapping(base, registers, len) })
 }
 
@@ -975,11 +1014,14 @@ enum OwnerState {
     },
 }
 
+/// The context a carve naming none maps into: an owner's first domain.
+const FIRST_CONTEXT: u32 = 0;
+
 /// An owner's domains: its first, which a carve naming no context maps into,
 /// and on a unit inside its master each context the owner made, its streams
 /// attached to one at a time.
 struct Contexts {
-    /// By id, ascending; the first's is `0`.
+    /// By id, ascending; the first's is [`FIRST_CONTEXT`].
     domains: Vec<(u32, Domain<'static>)>,
     next: u32,
     /// Places `domains` holds for contexts being made.
@@ -1004,12 +1046,12 @@ impl Contexts {
     /// `room`.
     fn first(mut room: Vec<(u32, Domain<'static>)>, domain: Domain<'static>) -> Self {
         // `room` holds a place, so this never allocates.
-        room.push((0, domain));
+        room.push((FIRST_CONTEXT, domain));
         Self {
             domains: room,
-            next: 1,
+            next: FIRST_CONTEXT + 1,
             reserved: 0,
-            current: Some(0),
+            current: Some(FIRST_CONTEXT),
             stopped: false,
         }
     }
@@ -1052,20 +1094,15 @@ impl Contexts {
         self.reserved = self.reserved.saturating_sub(1);
     }
 
-    /// End context `context` — one the owner made, never its first — what
-    /// was freed from it confirmed gone first, unless it is current, still
-    /// maps a carve, or may still be walked for a stream a switch left. One
-    /// its unit could not let go of stays, to be ended again.
+    /// End context `context` — one the owner made, never its first — unless
+    /// it is current, still maps a carve, or may still be walked for a stream
+    /// a switch left. One its unit could not let go of stays, to be ended
+    /// again.
     fn end(&mut self, context: u32) -> Result<(), Errno> {
         let at = self.at(context)?;
         let current = self.current == Some(context);
-        let (_, domain) = self.domains.get_mut(at).ok_or(Errno::NotFound)?;
-        if current || !domain.streams().is_empty() {
-            return Err(Errno::Busy);
-        }
-        // A carve freed into the batch counts until it is confirmed gone.
-        domain.confirm_removed().map_err(|_| Errno::DeviceFault)?;
-        if domain.mapped() > 0 {
+        let (_, domain) = self.domains.get(at).ok_or(Errno::NotFound)?;
+        if current || !domain.streams().is_empty() || domain.mapped() > 0 {
             return Err(Errno::Busy);
         }
         let (id, domain) = self.domains.remove(at);
@@ -1171,10 +1208,9 @@ impl Contexts {
             })
     }
 
-    /// Confirm gone what was freed from context `context`: one that has
-    /// ended had it confirmed as it ended.
-    fn confirm_removed(&mut self, context: u32) -> bool {
-        self.domain(context)
+    /// Confirm gone what was freed from the first domain into the batch.
+    fn confirm_removed(&mut self) -> bool {
+        self.domain(FIRST_CONTEXT)
             .is_none_or(|domain| domain.confirm_removed().is_ok())
     }
 
@@ -1566,10 +1602,10 @@ impl Translation {
     /// [`Errno::DeviceOffline`] once it has ended; [`Errno::NotFound`] for no
     /// such context; [`Errno::Busy`] for one current, mapping a carve, or
     /// perhaps walked after a switch that went unconfirmed; and
-    /// [`Errno::DeviceFault`] where its unit could not confirm it, or what was
-    /// freed from it, gone: it then stays, and a later call ends it.
+    /// [`Errno::DeviceFault`] where its unit could not confirm it gone: it
+    /// then stays, and a later call ends it.
     pub fn destroy_context(&self, node: u32, generation: u64, context: u32) -> Result<(), Errno> {
-        if context == 0 {
+        if context == FIRST_CONTEXT {
             return Err(Errno::PermissionDenied);
         }
         let (owner, _) = self.context_owner(node, generation)?;
@@ -2412,6 +2448,7 @@ impl DeviceTranslation for Translation {
         context: u32,
         blocks: &[FrameBlock],
         limit: u64,
+        access: tairix_abi::driver::DmaAccess,
     ) -> Result<u64, DmaError> {
         let mut runs = SmallVec::<FrameRun, 1>::try_with_capacity(blocks.len())
             .map_err(|_| DmaError::Alloc(AllocError::OutOfMemory))?;
@@ -2428,7 +2465,7 @@ impl DeviceTranslation for Translation {
             OwnerState::Live(contexts) => contexts
                 .domain(context)
                 .ok_or(DmaError::DeviceGone)
-                .and_then(|domain| domain.map(&runs, limit).map_err(dma_error)),
+                .and_then(|domain| domain.map(&runs, limit, access.into()).map_err(dma_error)),
             OwnerState::Unadopted(err) => Err(*err),
             OwnerState::Adopting | OwnerState::Revoked { .. } => Err(DmaError::DeviceGone),
         };

@@ -524,6 +524,7 @@ impl SyscallHandlers for CountingHandlers {
         _handle: u64,
         _len: usize,
         _reach: tairix_abi::driver::DmaReach,
+        _access: tairix_abi::driver::DmaAccess,
         _id_out: u64,
         _device_out: u64,
     ) -> SyscallResult {

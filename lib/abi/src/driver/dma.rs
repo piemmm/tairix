@@ -130,6 +130,47 @@ impl DmaReach {
     }
 }
 
+/// What a device may do to a DMA region.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[repr(u32)]
+pub enum DmaAccess {
+    /// The device reads the region and every write it issues there faults:
+    /// code and constants it runs from stay what the driver wrote.
+    Read = 1,
+    /// The device reads and writes the region.
+    ReadWrite = 3,
+}
+
+impl DmaAccess {
+    /// Every access.
+    pub const ALL: [Self; 2] = [Self::Read, Self::ReadWrite];
+
+    /// The wire value.
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        self as u32
+    }
+
+    /// Decode a wire value, `None` for anything but an access in [`Self::ALL`].
+    #[must_use]
+    pub const fn from_u32(raw: u32) -> Option<Self> {
+        let mut at = 0;
+        while at < Self::ALL.len() {
+            if Self::ALL[at] as u32 == raw {
+                return Some(Self::ALL[at]);
+            }
+            at += 1;
+        }
+        None
+    }
+
+    /// Whether the device may write.
+    #[must_use]
+    pub const fn writes(self) -> bool {
+        matches!(self, Self::ReadWrite)
+    }
+}
+
 /// Stable identifier of a DMA pool.
 ///
 /// The driver code is opaque to pool internals; the identifier

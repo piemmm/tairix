@@ -64,7 +64,7 @@ pub mod session;
 
 pub use audit::AuditEvent;
 pub use captable::{
-    AdmitError, CapTable, JobGeneration, ProcName, ProcessId, Removed, ReplaceError,
+    AdmitError, CapTable, JobGeneration, ProcName, ProcessId, ProgramImage, Removed, ReplaceError,
     TaskCapabilities, TaskId, ThreadRegisterError, PROC_NAME_MAX,
 };
 pub use charge::{Charge, ResourceCharges};

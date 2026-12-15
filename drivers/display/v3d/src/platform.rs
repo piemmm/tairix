@@ -1,10 +1,13 @@
 //! What the driver reaches the GPU through: the kernel's DMA contexts and the
 //! memory carved into them, the context switch and the reset the kernel
-//! holds, the GPU's clock, and its register windows. The process's own
-//! implementation makes the system calls; the test model stands in for the
-//! GPU.
+//! holds, the GPU's clock, its register windows, and the compile workers it
+//! starts. The process's own implementation makes the system calls; the test
+//! model stands in for the GPU.
 
+use tairix_abi::driver::DmaAccess;
 use tairix_abi::DriverError;
+use tairix_log::Sink;
+use tairix_sandbox::{Launcher, ParserSandbox};
 
 use crate::regs::Reg;
 
@@ -16,6 +19,10 @@ pub trait Platform: Send + Sync + 'static {
     type Carve: Carve;
     /// The GPU's register windows, mapped.
     type Windows: Windows;
+    /// What starts a compile's worker.
+    type Launcher: Launcher;
+    /// Where a compile's sandbox records what it contains.
+    type Sink: Sink;
 
     /// A domain of device addresses reaching at least `reach` bytes, and the
     /// bytes the kernel holds for it.
@@ -37,13 +44,19 @@ pub trait Platform: Send + Sync + 'static {
     /// refusals.
     fn end_domain(&self, domain: &Self::Domain) -> Result<(), DriverError>;
 
-    /// `len` zeroed bytes carved into `domain`.
+    /// `len` zeroed bytes carved into `domain`, which the GPU only reads
+    /// where `access` is [`DmaAccess::Read`].
     ///
     /// # Errors
     ///
     /// The kernel's refusal: [`DriverError::OutOfMemory`] where none can be
     /// had.
-    fn carve(&self, domain: &Self::Domain, len: usize) -> Result<Self::Carve, DriverError>;
+    fn carve(
+        &self,
+        domain: &Self::Domain,
+        len: usize,
+        access: DmaAccess,
+    ) -> Result<Self::Carve, DriverError>;
 
     /// Make `domain` the one the GPU reaches memory through, or with none the
     /// node's own grant's, which no context holds memory in.
@@ -87,6 +100,11 @@ pub trait Platform: Send + Sync + 'static {
 
     /// The monotonic clock, in nanoseconds, a hardware wait is bounded by.
     fn now_ns(&self) -> u64;
+
+    /// A sandbox for one compile: no client's module reaches a worker that
+    /// compiled another's. Its worker starts with its request and ends as it
+    /// is dropped.
+    fn compile_sandbox(&self) -> ParserSandbox<Self::Launcher, Self::Sink>;
 }
 
 /// A reset that left the GPU without its windows.
@@ -120,6 +138,16 @@ pub trait Carve: Send + Sync {
     ///
     /// [`DriverError::OutOfRange`] past its end.
     fn write(&self, offset: usize, bytes: &[u8]) -> Result<(), DriverError>;
+
+    /// Write each of `words`, a little-endian word at its offset: a
+    /// dispatch's patches, made at once.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError::OutOfRange`] for one past its end, those before it
+    /// written.
+    fn write_words(&self, words: impl IntoIterator<Item = (usize, u32)>)
+        -> Result<(), DriverError>;
 
     /// Read `out.len()` bytes at `offset`.
     ///

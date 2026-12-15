@@ -18,7 +18,9 @@ use tairix_shaderir::ir::Shader;
 use super::mach::{Exit, Loc, MBlock, MInst, Op, Sig, Src};
 use super::regs::Allocated;
 use super::{filled, push, Refusal};
-use crate::program::{Program, Threads, Uniform, MAX_INSTRUCTIONS, MAX_UNIFORMS, SLOT_BYTES};
+use crate::program::{
+    Program, Threads, Uniform, MAX_INSTRUCTIONS, MAX_SCRATCH_BYTES, MAX_UNIFORMS, SLOT_BYTES,
+};
 use crate::qpu::{
     AddOp, Alu, Branch, BranchCond, CondField, Dest, Flags, Input, Instruction, Magic, MsfIgnore,
     MulOp, Mux, Pack, ReadB, Reg, Signals, Slot, Target, UniformTarget, Unpack,
@@ -810,6 +812,7 @@ pub(super) fn program(
             .ok_or(Refusal::Budget)?,
         scratch_bytes: scratch_slots
             .checked_mul(SLOT_BYTES)
+            .filter(|&bytes| bytes <= MAX_SCRATCH_BYTES)
             .ok_or(Refusal::Budget)?,
     })
 }

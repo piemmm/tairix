@@ -236,14 +236,23 @@ pub fn room_for_another_pass(deadline: Option<Instant>, pass: Duration) -> bool 
 }
 
 /// The budget `deadline` leaves cut into `parts` equal slices, all measured
-/// from one start: the answer for part `i` is when slice `i` (counting from 1)
-/// ends, the last ending at the deadline, so parts run in turn share the
-/// budget rather than the first taking all of it. With no deadline every
-/// part is `None`, the single smoke pass.
+/// from one start: the answer for slice `i`, counting from 0, is when it ends,
+/// the last and any past it ending at the deadline itself, so parts run in
+/// turn share the budget rather than the first taking all of it. With no
+/// deadline every slice is `None`, the single smoke pass.
 pub fn budget_slices(deadline: Option<Instant>, parts: u32) -> impl Fn(u32) -> Option<Instant> {
-    let start = Instant::now();
-    let share = deadline.map(|deadline| deadline.saturating_duration_since(start) / parts.max(1));
-    move |part| share.map(|share| start + share * part.min(parts))
+    let parts = parts.max(1);
+    let budget = deadline.map(|deadline| {
+        let start = Instant::now().min(deadline);
+        let share = deadline.saturating_duration_since(start) / parts;
+        (start, deadline, share)
+    });
+    move |slice| {
+        budget.map(|(start, deadline, share)| match slice.checked_add(1) {
+            Some(ended) if ended < parts => start + share * ended,
+            _ => deadline,
+        })
+    }
 }
 
 /// Visit every index in `0..len` exactly once, in a seeded pseudo-random
@@ -563,22 +572,34 @@ mod tests {
     const SEEDS: [u64; 5] = [0, 1, 42, 0xDEAD_BEEF, u64::MAX];
 
     #[test]
-    fn budget_slices_end_in_turn_and_the_last_at_the_deadline() {
-        let deadline = Instant::now() + Duration::from_secs(100);
+    fn budget_slices_count_from_zero_and_end_in_turn_at_the_deadline() {
+        let began = Instant::now();
+        let deadline = began + Duration::from_secs(100);
         let slices = budget_slices(Some(deadline), 4);
-        let ends: Vec<Instant> = (1..=4)
-            .map(|part| slices(part).expect("budgeted"))
+        let ends: Vec<Instant> = (0..4)
+            .map(|slice| slices(slice).expect("budgeted"))
             .collect();
-        assert!(ends.windows(2).all(|pair| pair[0] < pair[1]), "in turn");
-        assert!(ends[3] <= deadline);
         assert!(
-            deadline.duration_since(ends[3]) < Duration::from_millis(10),
-            "the last ends at the deadline"
+            ends[0] >= began + Duration::from_secs(25),
+            "the first holds its share"
         );
-        assert_eq!(slices(9), slices(4), "never past the deadline");
+        assert!(ends.windows(2).all(|pair| pair[0] < pair[1]), "in turn");
+        assert_eq!(ends[3], deadline, "the last ends at the deadline");
+        assert_eq!(slices(u32::MAX), Some(deadline), "never past the deadline");
+        let many = budget_slices(Some(deadline), u32::MAX);
+        assert_eq!(
+            many(u32::MAX - 1),
+            Some(deadline),
+            "the last is not short of the deadline by what shares lose to rounding"
+        );
+        let passed = budget_slices(Some(began), 4);
+        assert!(
+            (0..4).all(|slice| passed(slice) == Some(began)),
+            "a budget already spent ends every slice at its deadline"
+        );
         let smoke = budget_slices(None, 4);
         assert!(
-            (0..=4).all(|part| smoke(part).is_none()),
+            (0..4).all(|slice| smoke(slice).is_none()),
             "no budget, no slice"
         );
     }

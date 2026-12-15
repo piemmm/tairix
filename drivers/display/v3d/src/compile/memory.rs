@@ -15,7 +15,7 @@ use tairix_shaderir::ir::{Atomic, Order, Plan, Reg, Root, Step};
 use super::mach::{Loc, MInst, Op, Sig, Src};
 use super::select::{FlagA, Held, Sel};
 use super::{imm, push, Refusal, Unsupported};
-use crate::program::{Axis, Uniform, LANES};
+use crate::program::{index_bits, Axis, Uniform, LANES};
 use crate::qpu::{AddOp, Cond, Magic, MulOp, Push, Update};
 
 /// A pointer's offset once it is past its object.
@@ -54,8 +54,20 @@ pub(super) struct Pending {
 }
 
 impl Pending {
-    fn holds(&self, temp: u32) -> bool {
-        self.loads.iter().any(|load| load.dst == temp)
+    /// Whether `src` is a word a queued load has yet to bring.
+    fn brings(&self, src: Src) -> bool {
+        matches!(src, Src::Loc(Loc::Temp(t)) if self.loads.iter().any(|load| load.dst == t))
+    }
+
+    /// Whether `inst` reads or writes a word a queued load has yet to bring.
+    /// The register is the load's only once its word is collected, so either
+    /// would act on whatever the register last held.
+    pub(super) fn reached_by(&self, inst: &MInst) -> bool {
+        !self.loads.is_empty()
+            && inst
+                .reads()
+                .chain(inst.dst)
+                .any(|loc| self.brings(Src::Loc(loc)))
     }
 
     /// Whether any load waits to be collected.
@@ -110,18 +122,23 @@ impl Sel<'_> {
         Ok(())
     }
 
-    /// The queue flushed if one more access of `words` returned words would
-    /// overflow it, or if any of `reads` is a word it has yet to collect.
-    fn room(&mut self, words: u32, reads: &[Src]) -> Result<(), Refusal> {
-        let waiting = u32::try_from(self.pending.loads.len()).map_err(|_| Refusal::Budget)?;
-        let needed = reads.iter().any(|src| match src {
-            Src::Loc(Loc::Temp(t)) => self.pending.holds(*t),
-            _ => false,
-        });
-        if needed || waiting + words > self.threads.queue_words() || self.pending.ops >= MAX_OPS {
+    /// The queue flushed where any of `reads` is a word it has yet to bring:
+    /// what an access computes on has arrived first.
+    fn collect(&mut self, reads: &[Src]) -> Result<(), Refusal> {
+        if reads.iter().any(|&src| self.pending.brings(src)) {
             self.flush()?;
         }
         Ok(())
+    }
+
+    /// The queue flushed if one more access of `words` returned words would
+    /// overflow it, else [`Self::collect`]ed for `reads`.
+    fn room(&mut self, words: u32, reads: &[Src]) -> Result<(), Refusal> {
+        let waiting = u32::try_from(self.pending.loads.len()).map_err(|_| Refusal::Budget)?;
+        if waiting + words > self.threads.queue_words() || self.pending.ops >= MAX_OPS {
+            return self.flush();
+        }
+        self.collect(reads)
     }
 
     /// Flag A narrowed to the block's active lanes where it runs predicated.
@@ -287,14 +304,12 @@ impl Sel<'_> {
             .steps
             .get(steps.0 as usize..steps.1 as usize)
             .ok_or(Refusal::Malformed)?;
-        // A pointer walked from a word a queued load brings waits for it.
-        let mut reads = alloc::vec![self.src(base, 0)?, self.src(base, 1)?];
         for step in steps {
             if let Step::Index { index, .. } | Step::Element { index, .. } = *step {
-                reads.push(self.src(index, 0)?);
+                let index = self.src(index, 0)?;
+                self.collect(&[index])?;
             }
         }
-        self.room(0, &reads)?;
         let (mut element, mut offset) = self.pointer(base)?;
         for step in steps {
             match *step {
@@ -710,8 +725,8 @@ impl Sel<'_> {
         Ok(out)
     }
 
-    /// Push constants at a constant offset: each scalar a uniform, which the
-    /// driver gives as zero past what the dispatch gave.
+    /// Push constants at a constant offset: each scalar a uniform the driver
+    /// writes from the dispatch's push constants.
     fn load_push_constant(&mut self, dst: Reg, offset: u32, plan: &Plan) -> Result<(), Refusal> {
         for (word, byte) in self.scalars(plan)? {
             let d = Self::dst(dst, word)?;
@@ -808,9 +823,7 @@ impl Sel<'_> {
             .ok_or(Refusal::Malformed)?
             .clone();
         match root {
-            Root::Private { .. } | Root::Shared { .. } => {
-                self.store_held(src, root, ptr, plan.words())
-            }
+            Root::Private { .. } => self.store_held(src, root, ptr, plan.words()),
             Root::Workgroup { first, words } => {
                 let n = plan.words();
                 let (_, offset) = self.pointer(ptr)?;
@@ -841,18 +854,21 @@ impl Sel<'_> {
                 }
                 Ok(())
             }
-            // The push constants are read-only: a store to them writes nothing.
-            Root::PushConstants => Ok(()),
+            // Read-only: the front end admits no store to either.
+            Root::Shared { .. } | Root::PushConstants => Err(Refusal::Malformed),
         }
     }
 
-    /// A store of `n` words to a private or shared variable.
+    /// A store of `n` words to a private variable.
     fn store_held(&mut self, src: Reg, root: Root, ptr: Reg, n: u32) -> Result<(), Refusal> {
         if let (Some(_), Some(offset)) = (self.constant(ptr, 0), self.constant(ptr, 1)) {
             for k in 0..n {
                 let value = self.src(src, k)?;
                 match self.held_word(root, offset, k, n)? {
-                    Some(Held::Temp(t)) => self.mov(Loc::Temp(t), value, true)?,
+                    Some(Held::Temp(t)) => {
+                        self.collect(&[value])?;
+                        self.mov(Loc::Temp(t), value, true)?;
+                    }
                     Some(Held::Scratch(slot)) => {
                         self.room(0, &[value])?;
                         self.tmu_data(&[value])?;
@@ -869,51 +885,22 @@ impl Sel<'_> {
             return Ok(());
         }
         let (_, offset) = self.pointer(ptr)?;
-        match root {
-            Root::Private { first, words } => {
-                let Some(Held::Scratch(first_slot)) = self.private.get(first as usize).copied()
-                else {
-                    return Err(Refusal::Malformed);
-                };
-                for k in 0..n {
-                    let value = self.src(src, k)?;
-                    self.room(0, &[offset, value])?;
-                    self.tmu_data(&[value])?;
-                    let slot = self.held_slot(first_slot, offset, k)?;
-                    let address = self.slot_address(slot)?;
-                    self.held_valid(offset, words, n)?;
-                    self.access((address, Src::Imm(imm(0)?)), REGULAR, true, None)?;
-                }
-                Ok(())
-            }
-            Root::Shared { first, words } => {
-                for k in 0..n {
-                    let value = self.src(src, k)?;
-                    for start in 0..=words.saturating_sub(n) {
-                        let at = self.konst(start * 4)?;
-                        let mut test = MInst::alu(
-                            Op::Add(AddOp::Xor),
-                            Some(Loc::Magic(Magic::Nop)),
-                            Some(offset),
-                            Some(at),
-                        );
-                        test.push = Push::Z;
-                        self.emit(test)?;
-                        self.and_active()?;
-                        let t = *self
-                            .shared
-                            .get((first + start + k) as usize)
-                            .ok_or(Refusal::Malformed)?;
-                        let mut write =
-                            MInst::alu(Op::Mul(MulOp::Mov), Some(Loc::Temp(t)), Some(value), None);
-                        write.cond = Cond::IfA;
-                        self.emit(write)?;
-                    }
-                }
-                Ok(())
-            }
-            _ => Err(Refusal::Malformed),
+        let Root::Private { first, words } = root else {
+            return Err(Refusal::Malformed);
+        };
+        let Some(Held::Scratch(first_slot)) = self.private.get(first as usize).copied() else {
+            return Err(Refusal::Malformed);
+        };
+        for k in 0..n {
+            let value = self.src(src, k)?;
+            self.room(0, &[offset, value])?;
+            self.tmu_data(&[value])?;
+            let slot = self.held_slot(first_slot, offset, k)?;
+            let address = self.slot_address(slot)?;
+            self.held_valid(offset, words, n)?;
+            self.access((address, Src::Imm(imm(0)?)), REGULAR, true, None)?;
         }
+        Ok(())
     }
 
     pub(super) fn array_length(
@@ -994,46 +981,37 @@ impl Sel<'_> {
                 self.atomic_store(space, (element, known), offset, value)?;
             }
             _ => {
-                let value = self.src(a, 0)?;
-                let (code, data): (u32, Vec<Src>) = match op {
-                    Atomic::Exchange => (2, alloc::vec![value]),
-                    Atomic::CompareExchange => {
-                        let comparand = self.src(b, 0)?;
-                        (3, alloc::vec![comparand, value])
-                    }
-                    Atomic::Increment => (0, alloc::vec![Src::Imm(imm(1)?)]),
-                    Atomic::Decrement => (0, alloc::vec![Src::Imm(imm(-1)?)]),
-                    Atomic::Add => (0, alloc::vec![value]),
-                    Atomic::Sub => {
-                        let negated = self.add1(AddOp::Neg, value)?;
-                        (0, alloc::vec![negated])
-                    }
-                    Atomic::SMin => (6, alloc::vec![value]),
-                    Atomic::UMin => (4, alloc::vec![value]),
-                    Atomic::SMax => (7, alloc::vec![value]),
-                    Atomic::UMax => (5, alloc::vec![value]),
-                    Atomic::And => (8, alloc::vec![value]),
-                    Atomic::Or => (9, alloc::vec![value]),
-                    Atomic::Xor => (10, alloc::vec![value]),
+                let (value, comparand) = (self.src(a, 0)?, self.src(b, 0)?);
+                self.room(1, &[value, comparand, element, offset])?;
+                let code = match op {
+                    Atomic::Increment | Atomic::Decrement | Atomic::Add | Atomic::Sub => 0,
+                    Atomic::Exchange => 2,
+                    Atomic::CompareExchange => 3,
+                    Atomic::UMin => 4,
+                    Atomic::UMax => 5,
+                    Atomic::SMin => 6,
+                    Atomic::SMax => 7,
+                    Atomic::And => 8,
+                    Atomic::Or => 9,
+                    Atomic::Xor => 10,
                     Atomic::Load | Atomic::Store => return Err(Refusal::Malformed),
+                };
+                let operand = match op {
+                    Atomic::Increment => Src::Imm(imm(1)?),
+                    Atomic::Decrement => Src::Imm(imm(-1)?),
+                    Atomic::Sub => self.add1(AddOp::Neg, value)?,
+                    _ => value,
                 };
                 let d = Self::dst(dst, 0)?;
                 let Loc::Temp(t) = d else {
                     return Err(Refusal::Malformed);
                 };
-                let mut reads = data.clone();
-                reads.push(element);
-                reads.push(offset);
-                self.room(1, &reads)?;
-                self.tmu_data(&data)?;
+                let compare = op == Atomic::CompareExchange;
+                let data = [comparand, operand];
+                self.tmu_data(if compare { &data } else { &data[1..] })?;
                 let (base, range) = self.base(space, element, known)?;
                 let byte = self.within_space(space, offset, range)?;
-                self.access(
-                    (base, byte),
-                    config(code, op == Atomic::CompareExchange),
-                    true,
-                    Some(t),
-                )?;
+                self.access((base, byte), config(code, compare), true, Some(t))?;
             }
         }
         if matches!(
@@ -1108,32 +1086,38 @@ impl Sel<'_> {
 
     /// The local invocation index: the payload's top bits.
     fn local_index(&mut self) -> Result<Src, Refusal> {
-        let shift = 32 - self.index_bits();
+        let shift = 32 - index_bits(self.invocations);
         let s = self.konst(shift)?;
         let p = Src::Loc(Loc::Temp(self.payload[1]));
         self.add(AddOp::Shr, p, s)
     }
 
-    /// The bits the payload gives the local invocation index.
-    fn index_bits(&self) -> u32 {
-        self.invocations
-            .max(64)
-            .next_power_of_two()
-            .trailing_zeros()
+    /// Each lane's workgroup memory, found once at entry: the slot of its
+    /// workgroup's place in the job's slab, x fastest, which no other
+    /// workgroup of the job shares.
+    pub(super) fn place_workgroup(&mut self) -> Result<(), Refusal> {
+        if self.shader.workgroup_words == 0 {
+            return Ok(());
+        }
+        let [x, y, z] = self.slab_ids()?;
+        let across = self.uniform(Uniform::Workgroups(Axis::X))?;
+        let down = self.uniform(Uniform::Workgroups(Axis::Y))?;
+        // The grid's counts serve every slab: one spans the whole of each
+        // axis before the one it is cut along, and one id of each after.
+        let rows_before = self.imul(z, down)?;
+        let row = self.add(AddOp::Add, rows_before, y)?;
+        let row_start = self.imul(row, across)?;
+        let place = self.add(AddOp::Add, row_start, x)?;
+        let bytes = self.konst(self.shader.workgroup_words * 4)?;
+        let offset = self.imul(place, bytes)?;
+        let base = self.uniform(Uniform::WorkgroupMemory)?;
+        self.workgroup = Some(self.add(AddOp::Add, base, offset)?);
+        Ok(())
     }
 
-    /// Each lane's workgroup memory: the batch's first workgroup slot, past
-    /// the workgroups before the lane's own in the batch.
-    fn workgroup_base(&mut self) -> Result<Src, Refusal> {
-        let sixteen = self.konst(16)?;
-        let p = Src::Loc(Loc::Temp(self.payload[1]));
-        let shifted = self.add(AddOp::Shr, p, sixteen)?;
-        let mask = self.konst((1u32 << (16 - self.index_bits())) - 1)?;
-        let in_batch = self.add(AddOp::And, shifted, mask)?;
-        let bytes = self.konst(self.shader.workgroup_words * 4)?;
-        let offset = self.imul(in_batch, bytes)?;
-        let base = self.uniform(Uniform::WorkgroupMemory)?;
-        self.add(AddOp::Add, base, offset)
+    /// Each lane's workgroup memory, as [`Sel::place_workgroup`] found it.
+    fn workgroup_base(&self) -> Result<Src, Refusal> {
+        self.workgroup.ok_or(Refusal::Malformed)
     }
 
     /// Each lane's scratch: its thread's, then its lane's word in a slot.
@@ -1322,15 +1306,32 @@ impl Sel<'_> {
         Ok(())
     }
 
-    /// The lane's workgroup's id along each axis, from the payload.
-    fn workgroup_ids(&mut self) -> Result<[Src; 3], Refusal> {
+    /// The lane's workgroup's ids in the job's slab of the grid: the
+    /// payload's.
+    fn slab_ids(&mut self) -> Result<[Src; 3], Refusal> {
         let low = self.konst(0xffff)?;
         let sixteen = self.konst(16)?;
         let p0 = Src::Loc(Loc::Temp(self.payload[0]));
         let p1 = Src::Loc(Loc::Temp(self.payload[1]));
-        let x = self.add(AddOp::And, p0, low)?;
-        let y = self.add(AddOp::Shr, p0, sixteen)?;
-        let z = self.add(AddOp::And, p1, low)?;
-        Ok([x, y, z])
+        Ok([
+            self.add(AddOp::And, p0, low)?,
+            self.add(AddOp::Shr, p0, sixteen)?,
+            self.add(AddOp::And, p1, low)?,
+        ])
+    }
+
+    /// The lane's workgroup's id along each axis: its id in the job's slab,
+    /// counted from the slab's first.
+    fn workgroup_ids(&mut self) -> Result<[Src; 3], Refusal> {
+        let mut ids = self.slab_ids()?;
+        for (id, axis) in ids.iter_mut().zip([Axis::X, Axis::Y, Axis::Z]) {
+            let first = self.uniform(Uniform::WorkgroupBase(axis))?;
+            *id = self.add(AddOp::Add, *id, first)?;
+        }
+        Ok(ids)
     }
 }
+
+#[cfg(test)]
+#[path = "memory_tests.rs"]
+mod tests;

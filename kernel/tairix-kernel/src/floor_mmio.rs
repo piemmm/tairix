@@ -19,7 +19,7 @@ use tairix_drv_bus_mmio::virtio_mmio_bus_from_dtb;
 use tairix_drv_bus_virtio::MmioTransport;
 use tairix_drv_storage_virtio_blk::VIRTIO_BLK_DEVICE_ID;
 use tairix_fdt::{Fdt, Node};
-use tairix_kernel_core::{node_window, InitSpawnCtx, IrqParkWaiter};
+use tairix_kernel_core::{InitSpawnCtx, IrqParkWaiter};
 use tairix_kernel_irq::Trigger;
 use tairix_kernel_mem::{
     window_slots, AddressSpace, DmaPool, FrameAllocator, MmioMap, PageTable, PhysAddr, PhysMap,
@@ -31,7 +31,9 @@ use tairix_kernel_virtio::{provision_virtio_mmio, KernelMmioMapper, KernelVirtio
 use tairix_log::Sink;
 
 use crate::driver_catalog::HostFloor;
-use crate::floor_dma::{translator, virtio_host_serves, Confinement, WindowDmaHost, WINDOW_PAGES};
+use crate::floor_dma::{
+    carve_window, translator, virtio_host_serves, Confinement, WindowDmaHost, WINDOW_PAGES,
+};
 use crate::floor_host::{claim_and_bind, FloorDriverHost};
 use crate::floor_irq::{FloorCompletion, LineHost};
 
@@ -239,8 +241,9 @@ pub fn bring_up_virtio_mmio<P: MmioFloorPort>(
 ///
 /// The node is claimed and its line bound and armed before anything of the
 /// device is mapped. The driver then maps only the node's own windows,
-/// carves inside the node's DMA window, and borrows the port's firmware
-/// channel for its bring-up alone; it records its own outcome on `audit`.
+/// carves inside the window its own driver would ([`carve_window`]), and
+/// borrows the port's firmware channel for its bring-up alone; it records
+/// its own outcome on `audit`.
 ///
 /// # Errors
 ///
@@ -262,7 +265,7 @@ pub fn bring_up_host_floor<P: HostFloorPort>(
     )));
     let fdt = Fdt::new(dtb).map_err(|_| "floor: device tree unreadable")?;
     let mmio = register_map::<P>()?;
-    let window = node_window(node);
+    let window = carve_window(node);
     // A device with no window moves nothing by DMA, so its carves take no pages.
     let carves = window.map_or(0, |_| floor.dma_pages);
     let pages = window_slots(P::FIRMWARE_BUFFER)

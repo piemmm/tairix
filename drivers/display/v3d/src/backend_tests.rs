@@ -67,14 +67,14 @@ fn a_refusal_is_answered_as_the_seam_names_it() {
 /// answered as one.
 #[test]
 fn memory_is_reached_only_within_its_carve() {
-    let (backend, _) = V3d::new(crate::gpu_model::Model::new());
+    let (backend, _) = V3d::new(crate::gpu_model::Model::new(), crate::model::QPUS);
     let context = Arc::new(backend.create_context(4 << 20).expect("a context").0);
     let (memory, _) = backend.allocate(&context, 0, 100).expect("memory");
     backend.write(&memory, 96, &[7; 4]).expect("its last bytes");
     let mut out = [0; 4];
     backend.read(&memory, 96, &mut out).expect("read back");
     assert_eq!(out, [7; 4]);
-    let past = memory.carve.len() as u64;
+    let past = memory.carve().expect("its carve").len() as u64;
     assert_eq!(backend.write(&memory, past, &[1]), Err(Error::OutOfRange));
     assert_eq!(
         backend.read(&memory, past - 1, &mut out),

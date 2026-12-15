@@ -84,7 +84,7 @@ pub mod virtio;
 pub mod virtio_mmio;
 pub mod virtio_pci;
 
-pub use dma::{DmaHost, DmaReach, DmaSlab, PoolId, SlabEnd, SlabFreeFn};
+pub use dma::{DmaAccess, DmaHost, DmaReach, DmaSlab, PoolId, SlabEnd, SlabFreeFn};
 pub use exit::{DriverEnding, DriverExit};
 pub use i2c::{I2cAddress, I2cPort};
 pub use mailbox::MailboxChannel;
@@ -1974,6 +1974,19 @@ mod tests {
         let host = FacilityHost::new();
         assert_eq!(host.narrow_dma_reach(DmaReach::FULL), Ok(()));
         assert_eq!(host.narrow_dma_reach(narrow), Err(DriverError::Unsupported));
+    }
+
+    #[test]
+    fn a_dma_access_is_read_or_read_write_and_nothing_else_decodes() {
+        assert_eq!(DmaAccess::ALL.map(DmaAccess::as_u32), [1, 3]);
+        for access in DmaAccess::ALL {
+            assert_eq!(DmaAccess::from_u32(access.as_u32()), Some(access));
+        }
+        assert!(!DmaAccess::Read.writes());
+        assert!(DmaAccess::ReadWrite.writes());
+        for raw in [0, 2, 4, u32::MAX] {
+            assert_eq!(DmaAccess::from_u32(raw), None, "{raw}");
+        }
     }
 
     #[test]

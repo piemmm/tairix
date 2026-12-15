@@ -6,7 +6,7 @@
 //! the engine to [`serve`]. Every failure ends the driver with a stable exit
 //! code and its reason logged.
 
-use tairix_abi::driver::dma::{DmaHost, DmaReach};
+use tairix_abi::driver::dma::{DmaAccess, DmaHost, DmaReach};
 use tairix_abi::driver::dmaengine::{
     DmaEngine, DmaEngineOp, DMA_ENGINE_MAX_REPLY, DMA_ENGINE_MAX_REQUEST,
 };
@@ -292,6 +292,7 @@ impl ControllerHost for Kernel {
             self.memory,
             len,
             self.reach,
+            DmaAccess::ReadWrite,
             &mut region,
             &mut bus,
         ))?;

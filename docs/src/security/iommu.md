@@ -22,7 +22,7 @@ Discovery states these facts, and only discovery states them:
 | `HwResourceKind::IommuAlias` | a DMA master | the fabric also delivers its DMA as these streams: a bridge re-tagged it |
 | `HwResourceKind::IommuGroup` | a DMA master | its DMA cannot be kept apart from that of every other node naming the same `(unit, id)`; `id` is the members' least stream, unique on the unit |
 | `HwResourceKind::IommuReserved` | a unit | stream `stream` keeps an identity window firmware still uses (a VT-d RMRR, an AMD-Vi IVMD), mapped only for the access firmware allows there |
-| `HwResourceKind::Dma` | a unit, or the device a unit inside it translates | the one window the unit's own DMA — its tables, queues and records, named by physical address — crosses untranslated, whose top bounds its reach (`Reach::bus_limit`), and how that DMA meets the CPU's caches (`HwResource::dma_coherence`), from `dma-coherent` / `dma-noncoherent` and the architecture's convention, and snooped for every x86 unit. A unit granted none, several, or a viewport moving its addresses (`no_dma_window`), or a unit of its own node whose window does not snoop (`unsnooped`), is never taken over, and the devices behind it master no DMA |
+| `HwResourceKind::Dma` | a unit, or the device a unit inside it translates | the one window the unit's own DMA — its tables, queues and records, named by physical address — crosses untranslated, whose top bounds its reach (`Reach::bus_limit`), and how that DMA meets the CPU's caches (`HwResource::dma_coherence`), from `dma-coherent` / `dma-noncoherent` and the architecture's convention, and snooped for every x86 unit. A unit granted no untranslated window, or several (`no_dma_window`), or a unit of its own node whose window does not snoop (`unsnooped`), is never taken over, and the devices behind it master no DMA |
 | `HwResourceKind::Reset`, `HwResourceKind::PowerDomain` | a device | its reset and power domain are index `index` of node `provider`, from its `resets` and `power-domains` (`HwNode::resets`, `power_domains`), recorded whole or not at all: a device naming a supply the walk cannot name, or more than its node has room for, states neither; facts the kernel alone acts on, holding a reset whose cycling would turn off a unit inside the device, and never published by a driver |
 
 A device a unit inside it translates — the Pi 4's GPU — is no `Iommu` node:
@@ -82,8 +82,9 @@ every FDT port shares and by the kernel's generic PCI host bring-up:
   describes: the memory from zero they pass through unchanged as one plain
   bound, which a translated device carves under, and every other window as a
   translated grant, which only an untranslated one can. A slot whose node is
-  not operational, or whose register window another slot names too, holds no
-  device.
+  not operational, or whose register window another slot names or overlaps,
+  holds no device, and nor does any slot of a tree one of whose slots cannot
+  be read.
 - A host's `iommu-map`, under its `iommu-map-mask`, maps each requester id
   to a unit and stream. An id the map leaves out is untranslated, as QEMU's
   virtio-iommu and riscv-iommu-pci leave their own functions; a map that
@@ -313,7 +314,12 @@ blocks first and mapped end to end in one naturally aligned IOVA block, so
 each block's leaves are as large as its alignment allows and a carve is
 bounded by RAM and the DMA window rather than by the largest buddy block.
 `dma_alloc` and `shm_create_dma` hand the driver that IOVA, never a physical
-address. No IOVA lies where a PCI segment decodes memory: a root complex may
+address. A `shm_create_dma` region the driver asks for read-only
+(`DmaAccess::Read`) is mapped without write permission, so a device write
+there faults instead of altering what the device runs from; an untranslated
+node, which cannot hold its device to that, refuses the request. The kernel
+console a display hosts (`console_adopt`) is mapped read-only too, since its
+device only scans it out. No IOVA lies where a PCI segment decodes memory: a root complex may
 route a device's request there to a peer before its unit sees it. At boot the
 probe reads each segment's root-bus memory BARs and what its root-bus
 bridges forward (`PciTopology::decoded_windows`), and every domain keeps
@@ -336,7 +342,11 @@ segment itself, so no port needs firmware's description of them.
 The Raspberry Pi 4's V3D reaches memory only through an MMU of its own, whose
 registers fill the page at `0x1000` of the GPU's `hub` window and whose state
 the GPU's reset clears. `kernel/iommu/v3d` drives it (`plans/GPU.md` GP9.4):
-the GPU is its one stream, and its domains take that stream in turn.
+the GPU is its one stream, and its domains take that stream in turn. The
+kernel maps that page, guarded from every process, and reads the GPU's own
+status from the first page of its `hub` and `core0` windows, which the GPU's
+driver maps too; a register window the kernel maps for a unit overlapping one
+it already made is refused, so each is reached through one kernel mapping.
 
 - **A domain is a flat table**, one 32-bit entry per 4 KiB page of device
   address, physically contiguous below the unit's 32-bit reach and sized from
@@ -351,25 +361,40 @@ the GPU is its one stream, and its domains take that stream in turn.
   what another's faults wrote; no domain current is a table mapping nothing,
   with its own page, scrubbed at every reset while the GPU is held, as a
   domain's page is before it is freed.
-- **The MMU is never repointed under live traffic.** Making a domain current,
-  or confirming a removal from it, drains the GPU's memory traffic through the
-  AXI bridge the kernel holds (`DeviceReset`), points the MMU at the table,
-  cap and page, cleans the MMU's cache and then the TLB, which refills
-  through it, each waited for, and opens the traffic again — once per switch,
-  from one domain straight to the next (`IntegratedUnit::switch`). A domain
-  not current is in no cache. A map into the current domain writes its
-  entries while the traffic flows and cleans the caches after, once however
-  many runs the carve has, since they may hold the entries as they were,
-  absent; a map whose clean fails is refused and takes back what it wrote,
-  as is one whose entries cannot be written back.
+- **A domain is made current on an idle GPU and confirmed idle again.**
+  Making a domain current waits for the GPU's traffic to fall idle — its
+  core's GMP counting no access outstanding and its TFU running nothing —
+  collects its faults as the domain's it leaves, points the MMU at the table,
+  cap and page, a cap that shrinks written first and one that grows last so
+  no walk between the writes reads past the table it is in, cleans the MMU's
+  cache and then the TLB, which refills through it, each waited for, and
+  waits for idle again — once per switch, from one domain straight to the
+  next (`IntegratedUnit::switch`). A removal from the current domain is
+  confirmed by the same clean and idle wait. A domain not current is in no
+  cache. A map into the current domain writes its entries while the traffic
+  flows and cleans the caches after, once however many runs the carve has,
+  since they may hold the entries as they were, absent; a map whose clean
+  fails is refused and takes back what it wrote, as is one whose entries
+  cannot be written back.
+- **The memory bridge stops only to contain.** Stopping it under traffic
+  loses the next job's access to memory, and stopping and restarting it once
+  the GPU has worked corrupts the GPU's count of its outstanding accesses
+  until a reset, so a switch and a removal never cycle it. The GMP counts
+  every access of the core from issue to completion ahead of the MMU, and the
+  TFU is the only other master the MMU translates for, so an idle GPU after a
+  clean holds no access translated before it. The status is in pages the
+  driver maps, but the driver cannot reset the GMP — only the reset the
+  kernel holds does — and a corrupted count reads busy, its overflow flag
+  among the bits waited on. A GPU still busy after 100 µs is running work:
+  its traffic is stopped there through the AXI bridge the kernel holds
+  (`DeviceReset`), a removal confirmed once that drain completes.
 - **A failure stops the GPU's memory traffic, never its registers.** A drain
-  that never completes leaves the MMU as it was and its stop requested, so
-  the GPU begins no access, and confirms nothing until a later drain
-  completes. A clean or a restart that fails after a completed drain
-  confirms what was removed and leaves the traffic stopped, reaching nothing
-  — unless the restart did not stop again, when the domain arrived in may
-  still be walked and counts the stream. Either way the register bridge
-  keeps running and the GPU stays stopped until its owner resets it.
+  that never completes leaves its stop requested, so the GPU begins no
+  access, and confirms nothing until a later drain completes. A switch
+  failing after it pointed the MMU stops the traffic the same way, the domain
+  it left and the one it arrived in each possibly walked, and counting the
+  stream, until that drain completes. Either way the register bridge keeps
+  running and the GPU stays stopped until its owner resets it.
 - **The GPU is held in reset only at take-over, in a reset and at its
   owner's end**, its bridges stopped, and no register is touched while it is
   held. A reset (`IntegratedUnit::reset_master`) releases it with its register
@@ -409,7 +434,7 @@ the GPU is its one stream, and its domains take that stream in turn.
   once the unit's faults are drained, by asking it to confirm the stream is
   translated through the context selected (`Domain::confirm`), so one
   silenced since — by a storm its own drain or another's found — or whose
-  traffic a failed drain or restart stopped, answers `DeviceFault` rather than
+  traffic a failed switch stopped, answers `DeviceFault` rather than
   a switch the GPU never made, and one another call switched past answers
   `Busy`. A switch that went unconfirmed counts the stream as both domains',
   and a context counting it is not ended until a reset, which runs first and
@@ -443,16 +468,21 @@ carve, however many blocks it spans, and an AMD-Vi attach flushes the
 device's entry alone.
 
 Frees are batched behind one invalidation. A carve its live owner frees
-leaves its domain's tables at once, but keeps its IOVA, and its frames wait
-with the carves freed near it until one invalidation of each domain holding
-them confirms them all gone; only then are they scrubbed and freed. The batch
-is confirmed once it holds 64 carves or its first has waited 10 ms, and holds
-back at most 1/256 of memory. A carve is given room in the batch before it
-leaves its tables, so its caller never unmaps an IOVA another carve may hold
-by then; one with no room is confirmed alone. One kernel task confirms
-batches, asleep until the batch's window closes or the batch fills; until it
-has proved it can park, every free is confirmed alone, and a task the
-scheduler refused or that cannot park is audited (`DmaFreesUnbatched`).
+from its first domain leaves the tables at once, but keeps its IOVA, and its
+frames wait with the carves freed near it until one invalidation of each
+domain holding them confirms them all gone; only then are they scrubbed and
+freed. The batch is confirmed once it holds 64 carves or its first has waited
+10 ms, and holds back at most 1/256 of memory. A carve is given room in the
+batch before it leaves its tables, so its caller never unmaps an IOVA another
+carve may hold by then; one with no room is confirmed alone. So is every
+carve of a unit inside its master, from any of its owner's contexts: that unit
+confirms a removal only once the master falls idle, and stops the traffic of
+one still busy, which only the master's owner can time, so the kernel
+confirms it in the owner's own free rather than at a moment of its own. One
+kernel task confirms batches, asleep until the batch's window closes or the
+batch fills; until it has proved it can park, every free is confirmed alone,
+and a task the scheduler refused or that cannot park is audited
+(`DmaFreesUnbatched`).
 
 A unit's invalidations for different domains overlap. A batch is planned
 under its domain's lock, then handed to the unit's command queue and waited on

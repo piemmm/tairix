@@ -386,7 +386,7 @@ raw `u64` root rather than the owned (`!Send`) `AddressSpace`, so the
 per-task hook captures a plain word and stays `Send`; the `satp` write is
 otherwise identical, because Sv39 has a single translation regime.
 
-The kernel-stack top `spawn_user_kthread` hands the `pre_resume` hook
+The kernel-stack top the dispatcher hands a user kthread's `pre_resume` hook
 (`FnMut(u64)`, the X1 cross-port argument) is unused on riscv64, for
 concurrent tasks too: `sscratch` is per-task hardware state, not a per-CPU
 field, so no dispatcher-side repointing is required.

@@ -268,8 +268,7 @@ baseline plus this administrative set — the "administrative capability
 ceiling a bring-up session needs" its rustdoc already promises. Driver-class
 (`CAP_MEM_DMA`, `CAP_IRQ_BIND`, `CAP_MMIO_MAP`, `CAP_HW_EMIT`, …) and
 service-class (`CAP_SPAWN_AS_USER`, `CAP_USERS_READ`,
-`CAP_SYSINFO_INTROSPECT`, `CAP_INPUT_INJECT`, `CAP_SANDBOX_SPAWN`,
-`CAP_GPIO`, …)
+`CAP_SYSINFO_INTROSPECT`, `CAP_INPUT_INJECT`, `CAP_GPIO`, …)
 capabilities are **never**
 part of an *interactive* account ceiling: they belong to the specific system
 program whose manifest requests them — and, through that service's own

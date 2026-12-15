@@ -339,7 +339,7 @@ fn fuzz_adfs_mount() {
     let slices = tairix_fuzzseed::budget_slices(deadline, halves);
     for (at, (variant, bytes, record_at)) in (0u32..).zip(BASES) {
         let base = formatted_image(variant, bytes);
-        let (sweep_until, stream_until) = (slices(2 * at + 1), slices(2 * at + 2));
+        let (sweep_until, stream_until) = (slices(2 * at), slices(2 * at + 1));
         // Structured single-byte sweep over a valid image, probing the
         // checksum/structure rejection near genuinely valid data. The soak
         // visits positions in a seeded full-coverage order and stops at its

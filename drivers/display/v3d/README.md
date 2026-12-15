@@ -27,19 +27,22 @@ scratch at two threads, and each straight run scheduled for the two ALUs.
 V3D defines and the compiler emits, every branch within it, every TMU access
 issued by every lane, and every register read written first on every path —
 so admission, not the compiler, is the trust boundary. `service` is the
-compile sandbox: the compiler runs in a worker, and its answer is believed only
+compile sandbox: each pipeline is compiled by a worker of its own, the
+driver's own binary holding no capability, and its answer is believed only
 once admitted. `model` (feature `test-support`) runs programs in the driver's
 tests, held there to the software device.
 
 The driver binds the V3D's node and serves the GPU through `lib/gpu`: each
 context a DMA context of its own, the kernel's, its memory carved into it;
-buffer copies, fills and updates run as frames through the tile buffer by an
-engine thread that alone drives the GPU, woken by its interrupt, its caches
-kept between jobs and contexts, a hung or faulting GPU reset, and its clock
-held at its most only while it works. `gpu_model` (feature `test-support`)
-stands in for the GPU and the kernel in the driver's tests, and
-`tests/fuzz_transfer.rs` holds random transfers on it to the software
-device's, byte for byte.
+buffer copies, fills and updates run as frames through the tile buffer, and
+compute dispatches, direct and indirect, as jobs of the compute shader
+dispatcher, by an engine thread that alone drives the GPU, woken by its
+interrupt, its caches kept between jobs and contexts, a hung or faulting GPU
+reset, what is let go given back only while it runs nothing, and its clock
+held at its most only while it works. `gpu_model`
+(feature `test-support`) stands in for the GPU and the kernel in the driver's
+tests, running programs on the QPU model, and `tests/fuzz_transfer.rs` holds
+random transfers on it to the software device's, byte for byte.
 
 ## Supported hardware
 
@@ -50,12 +53,12 @@ one core.
 
 ## Limitations
 
-The GPU serves transfers alone — copies, fills and updates of memory — and
-states no image, binding, pipeline or shader capability: running compiled
-programs on it is `plans/GPU.md` GP9.6. Images, drawing, 16-bit arithmetic and
-subgroup operations are refused by name until GP9.7–GP9.10 bring them. QEMU
-has no V3D, so the driver runs only on the Pi; its tests run it against the
-model.
+The GPU serves transfers and compute — copies, fills and updates of memory,
+and compute pipelines over storage and uniform buffers and push constants —
+and states no image, sampler or drawing capability. Images, drawing, 16-bit
+arithmetic and subgroup operations are refused by name until GP9.7–GP9.10
+bring them; 64-bit arithmetic always. QEMU has no V3D, so the driver runs only
+on the Pi; its tests run it against the model.
 
 ## Required capabilities
 
@@ -68,6 +71,8 @@ model.
 - `CAP_IPC_ENDPOINT` — the calls to its clock.
 - `CAP_IPC_BIND_PRIVILEGED` — the GPU channel's endpoint.
 - `CAP_HW_EMIT` — publishing the GPU's channel as a child of its node.
+- `CAP_SANDBOX_SPAWN` — its compile workers, each its own binary holding no
+  capability.
 - `CAP_LOG_EMIT` — the decisions it records.
 
 It runs in user space and never requests `CAP_DRV_KERNEL`.
@@ -81,3 +86,8 @@ It runs in user space and never requests `CAP_DRV_KERNEL`.
 | A context's end waits for the next reset | 24952 |
 | The GPU is served | 24953 |
 | The GPU's clock would not say its rate or change | 24954 |
+| What the GPU's registers read as a reset stops its work | 24955 |
+| What its counters counted of that work | 24956 |
+
+A compile worker that crashes or cannot be started is recorded under
+`lib/sandbox`'s events.

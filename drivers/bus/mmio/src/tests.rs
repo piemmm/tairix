@@ -29,6 +29,7 @@ use tairix_abi::{
 use tairix_fdt::Fdt;
 
 use tairix_virtio::transport_mmio::regs::MAGIC_VALUE as VIRTIO_MMIO_MAGIC;
+use tairix_virtio::transport_mmio::SlotWindows;
 
 use crate::enumerate::{Mmio, VIRTIO_MMIO_DEFAULT_VENDOR};
 use crate::transport::MmioRead;
@@ -117,6 +118,20 @@ fn build_virt_dtb(slot_count: u32) -> Vec<u8> {
     build_virt_dtb_at(&bases, 0x200)
 }
 
+/// The bus over `dtb`, whose identifier registers answer as `regs` says.
+fn bus_over(dtb: Fdt<'_>, regs: Vec<(u64, u32)>) -> Result<Mmio<'_, FakeMmio>, DriverError> {
+    let slots = SlotWindows::of(&dtb)?;
+    Ok(Mmio::new(dtb, slots, FakeMmio { regs }))
+}
+
+/// The aperture spanning every slot of `blob`, which the bus's one reader
+/// covers.
+fn aperture(blob: &[u8]) -> Option<(u64, u64)> {
+    SlotWindows::of(&Fdt::new(blob).expect("DTB parses"))
+        .expect("slots read")
+        .span()
+}
+
 fn slot(base: u64, device_id: u32, vendor: u32, version: u32) -> [(u64, u32); 4] {
     [
         (base, VIRTIO_MMIO_MAGIC),
@@ -151,7 +166,7 @@ fn virt_enumeration_matches_exact_device_list() {
     regs.extend_from_slice(&slot(0x0A00_0400, 0, 0x554D_4551, 2));
     regs.extend_from_slice(&slot(0x0A00_0600, 0, 0x554D_4551, 2));
 
-    let bus = Mmio::new(dtb, FakeMmio { regs });
+    let bus = bus_over(dtb, regs).expect("slots read");
     let mut out = [BusDevice {
         vendor: 0,
         device: 0,
@@ -187,7 +202,7 @@ fn short_buffer_yields_buffer_too_small() {
     let mut regs: Vec<(u64, u32)> = Vec::new();
     regs.extend_from_slice(&slot(0x0A00_0000, 1, 0x554D_4551, 2));
     regs.extend_from_slice(&slot(0x0A00_0200, 2, 0x554D_4551, 2));
-    let bus = Mmio::new(dtb, FakeMmio { regs });
+    let bus = bus_over(dtb, regs).expect("slots read");
     let mut out = [BusDevice {
         vendor: 0,
         device: 0,
@@ -215,7 +230,7 @@ fn slot_without_magic_is_skipped() {
         (0x0A00_0200 + 0x008, 3), // DeviceID 3 = console.
         (0x0A00_0200 + 0x00C, 0), // VendorID = 0 -> driver substitutes fallback.
     ];
-    let bus = Mmio::new(dtb, FakeMmio { regs });
+    let bus = bus_over(dtb, regs).expect("slots read");
     let mut out = [BusDevice {
         vendor: 0,
         device: 0,
@@ -234,7 +249,7 @@ fn slot_without_magic_is_skipped() {
 fn empty_dtb_enumerates_to_zero() {
     let blob = build_virt_dtb(0);
     let dtb = Fdt::new(&blob).expect("DTB parses");
-    let bus = Mmio::new(dtb, FakeMmio { regs: vec![] });
+    let bus = bus_over(dtb, Vec::new()).expect("slots read");
     let mut out = [BusDevice {
         vendor: 0,
         device: 0,
@@ -250,7 +265,7 @@ fn map_slot_window_hands_off_to_kernel_mapper() {
     let blob = build_virt_dtb(4);
     let dtb = Fdt::new(&blob).expect("DTB parses");
     let regs: Vec<(u64, u32)> = slot(0x0A00_0200, 2, 0x554D_4551, 2).to_vec();
-    let bus = Mmio::new(dtb, FakeMmio { regs });
+    let bus = bus_over(dtb, regs).expect("slots read");
     let mapper = MockMapper::new(true);
     // Slot 1 sits at 0x0A00_0200 with a 0x200-byte window.
     let window = bus
@@ -266,7 +281,7 @@ fn map_slot_window_hands_off_to_kernel_mapper() {
 fn map_slot_window_reports_not_found_for_unknown_base() {
     let blob = build_virt_dtb(2);
     let dtb = Fdt::new(&blob).expect("DTB parses");
-    let bus = Mmio::new(dtb, FakeMmio { regs: vec![] });
+    let bus = bus_over(dtb, Vec::new()).expect("slots read");
     let mapper = MockMapper::new(true);
     // No slot is laid out at this address.
     assert_eq!(
@@ -279,7 +294,7 @@ fn map_slot_window_reports_not_found_for_unknown_base() {
 fn map_slot_window_propagates_capability_denial() {
     let blob = build_virt_dtb(2);
     let dtb = Fdt::new(&blob).expect("DTB parses");
-    let bus = Mmio::new(dtb, FakeMmio { regs: vec![] });
+    let bus = bus_over(dtb, Vec::new()).expect("slots read");
     // Mapper without CAP_MMIO_MAP: the hand-off surfaces the refusal.
     let mapper = MockMapper::new(false);
     assert_eq!(
@@ -292,7 +307,7 @@ fn map_slot_window_propagates_capability_denial() {
 fn slot_window_len_reports_the_dtb_declared_extent() {
     let blob = build_virt_dtb(4);
     let dtb = Fdt::new(&blob).expect("DTB parses");
-    let bus = Mmio::new(dtb, FakeMmio { regs: vec![] });
+    let bus = bus_over(dtb, Vec::new()).expect("slots read");
     // The extent comes from the tree alone: no device register is read.
     assert_eq!(bus.slot_window_len(0x0A00_0200), Ok(0x200));
 }
@@ -301,14 +316,12 @@ fn slot_window_len_reports_the_dtb_declared_extent() {
 fn slot_window_len_reports_not_found_for_unknown_base() {
     let blob = build_virt_dtb(2);
     let dtb = Fdt::new(&blob).expect("DTB parses");
-    let bus = Mmio::new(dtb, FakeMmio { regs: vec![] });
+    let bus = bus_over(dtb, Vec::new()).expect("slots read");
     assert_eq!(
         bus.slot_window_len(0x0B00_0000).unwrap_err(),
         DriverError::NotFound
     );
 }
-
-// ---- `virtio_mmio_bus_from_dtb` construction seam ------------------------
 
 /// A minimal `virt`-style tree whose `virtio,mmio` slots sit at the
 /// caller-supplied `bases`, each advertising a `length`-byte window. The
@@ -333,25 +346,9 @@ fn build_virt_dtb_at(bases: &[u64], length: u64) -> Vec<u8> {
 }
 
 #[test]
-fn virtio_mmio_aperture_spans_all_slots() {
-    // Four slots on the canonical 0x0200 grid, each 0x200 long, span
-    // [0x0A00_0000, 0x0A00_0800).
-    let blob = build_virt_dtb(4);
-    let dtb = Fdt::new(&blob).expect("DTB parses");
-    let span = crate::virtio_mmio_aperture(&dtb)
-        .expect("aperture ok")
-        .expect("some slots");
-    assert_eq!(span, (0x0A00_0000, 0x800));
-}
-
-#[test]
-fn virtio_mmio_aperture_none_without_slots() {
-    let blob = build_virt_dtb(0);
-    let dtb = Fdt::new(&blob).expect("DTB parses");
-    assert_eq!(
-        crate::virtio_mmio_aperture(&dtb).expect("aperture ok"),
-        None
-    );
+fn the_aperture_spans_every_slot() {
+    assert_eq!(aperture(&build_virt_dtb(4)), Some((0x0A00_0000, 0x800)));
+    assert_eq!(aperture(&build_virt_dtb(0)), None);
 }
 
 #[test]
@@ -479,7 +476,7 @@ fn a_disabled_slot_is_not_a_slot() {
     let mut regs: Vec<(u64, u32)> = Vec::new();
     regs.extend_from_slice(&slot(0x0A00_0000, 1, 0x554D_4551, 2));
     regs.extend_from_slice(&slot(0x0A00_0200, 2, 0x554D_4551, 2));
-    let bus = Mmio::new(dtb, FakeMmio { regs });
+    let bus = bus_over(dtb, regs).expect("slots read");
     let mut out = [BusDevice {
         vendor: 0,
         device: 0,
@@ -491,11 +488,7 @@ fn a_disabled_slot_is_not_a_slot() {
     assert_eq!(n, 1);
     assert_eq!(out[0].address, 0x0A00_0000);
     assert_eq!(bus.slot_window_len(0x0A00_0200), Err(DriverError::NotFound));
-    let dtb = Fdt::new(&blob).expect("DTB parses");
-    assert_eq!(
-        crate::virtio_mmio_aperture(&dtb).expect("aperture ok"),
-        Some((0x0A00_0000, 0x200))
-    );
+    assert_eq!(aperture(&blob), Some((0x0A00_0000, 0x200)));
 }
 
 /// A 64-bit root holding a one-cell `soc` bus that maps its address 0 to the
@@ -520,7 +513,7 @@ fn slot_on_a_translating_bus(base: u32, length: u32) -> Vec<u8> {
 }
 
 fn enumerated(blob: &[u8], regs: Vec<(u64, u32)>) -> Result<Vec<BusDevice>, DriverError> {
-    let bus = Mmio::new(Fdt::new(blob).expect("DTB parses"), FakeMmio { regs });
+    let bus = bus_over(Fdt::new(blob).expect("DTB parses"), regs)?;
     let mut out = [BusDevice {
         vendor: 0,
         device: 0,
@@ -545,22 +538,15 @@ fn a_slot_behind_a_translating_bus_is_where_the_cpu_reaches_it() {
             .collect::<Vec<_>>(),
         [(2, 0x1000_2000)]
     );
-    let bus = Mmio::new(
-        Fdt::new(&blob).expect("DTB parses"),
-        FakeMmio { regs: Vec::new() },
-    );
+    let bus = bus_over(Fdt::new(&blob).expect("DTB parses"), Vec::new()).expect("slots read");
     assert_eq!(bus.slot_window_len(0x1000_2000), Ok(0x200));
     assert_eq!(bus.slot_window_len(0x2000), Err(DriverError::NotFound));
-    let dtb = Fdt::new(&blob).expect("DTB parses");
-    assert_eq!(
-        crate::virtio_mmio_aperture(&dtb).expect("aperture ok"),
-        Some((0x1000_2000, 0x200))
-    );
+    assert_eq!(aperture(&blob), Some((0x1000_2000, 0x200)));
 }
 
 /// A slot whose window runs past what its bus maps, past the address space,
-/// or short of the identifier registers is malformed: never read, sized or
-/// covered.
+/// or short of the identifier registers is malformed, and so is the tree:
+/// no bus is made over it, so nothing is read, sized or covered.
 #[test]
 fn a_slot_window_its_buses_cannot_carry_whole_is_malformed() {
     let past_the_bus = slot_on_a_translating_bus(0xF_FF00, 0x200);
@@ -571,21 +557,41 @@ fn a_slot_window_its_buses_cannot_carry_whole_is_malformed() {
             enumerated(blob, Vec::new()).err(),
             Some(DriverError::DeviceFault)
         );
+        // SAFETY: the tree is refused before the map is asked, so no reader
+        // is minted.
+        let refused = unsafe { crate::virtio_mmio_bus_from_dtb(blob, |_, _| None) };
+        assert_eq!(refused.err(), Some(DriverError::DeviceFault));
     }
-    for (blob, base) in [
-        (&past_the_bus, 0x100F_FF00),
-        (&past_the_address_space, u64::MAX - 0xFF),
-        (&short, 0x0A00_0000),
-    ] {
-        let bus = Mmio::new(
-            Fdt::new(blob).expect("DTB parses"),
-            FakeMmio { regs: Vec::new() },
-        );
-        assert_eq!(bus.slot_window_len(base), Err(DriverError::DeviceFault));
-        let dtb = Fdt::new(blob).expect("DTB parses");
+}
+
+/// A slot whose registers another slot names or overlaps describes no one
+/// device: it is neither enumerated nor sized, while a slot clear of them is.
+#[test]
+fn a_slot_whose_registers_another_slot_names_or_overlaps_holds_no_device() {
+    let bases = [
+        0x0A00_0000,
+        0x0A00_0100,
+        0x0A00_0400,
+        0x0A00_0800,
+        0x0A00_0800,
+    ];
+    let blob = build_virt_dtb_at(&bases, 0x200);
+    let regs = bases
+        .iter()
+        .flat_map(|&base| slot(base, 2, 0x554D_4551, 2))
+        .collect();
+    let found = enumerated(&blob, regs).expect("enum ok");
+    assert_eq!(
+        found.iter().map(|d| d.address).collect::<Vec<_>>(),
+        [0x0A00_0400]
+    );
+    let bus = bus_over(Fdt::new(&blob).expect("DTB parses"), Vec::new()).expect("slots read");
+    assert_eq!(bus.slot_window_len(0x0A00_0400), Ok(0x200));
+    for base in [0x0A00_0000, 0x0A00_0100, 0x0A00_0800] {
         assert_eq!(
-            crate::virtio_mmio_aperture(&dtb),
-            Err(DriverError::DeviceFault)
+            bus.slot_window_len(base),
+            Err(DriverError::NotFound),
+            "{base:x}"
         );
     }
 }

@@ -7,12 +7,12 @@
 //! drawn about where a transfer is cut into frames — a few texels, a row, a
 //! frame, a run of frames — and ranges fitting their buffers or drawn within,
 //! at and past their ends. Now and then a context is dropped with its work
-//! queued, the GPU's clock is let rest, and a batch runs on a GPU forced down
-//! a path a healthy one never takes: its binner asking for the overflow pool,
-//! a switch refused, a cache that never cleans, a clock that will not change,
-//! interrupts raised late, a binning that faults, a job that never ends, or a
-//! reset refused. Every round forces one of the last four paths in turn, so a
-//! sweep reaches each. The invariants are:
+//! queued, the GPU's clock is let rest, and a batch runs on a GPU running its
+//! jobs late or forced down a path a healthy one never takes: its binner
+//! asking for the overflow pool, a switch refused, a clock that will not
+//! change, a cache that never cleans, a binning that faults, a job that never
+//! ends, or a reset refused. Every round forces one of the last four paths in
+//! turn, so a sweep reaches each. The invariants are:
 //!
 //! 1. Nothing panics, and the engine settles every batch.
 //! 2. Both devices record and answer every submission alike, but for each job
@@ -23,12 +23,12 @@
 //! 5. Once a round's contexts are gone, every domain and carve is given back.
 //! 6. A sweep resets the GPU for every cause and has a reset refused.
 //!
-//! Runs a fixed sweep under plain `cargo test`; keeps drawing from the logged
-//! seed until `TAIRIX_FUZZ_BUDGET_SECS` elapses under `cargo xtask fuzz`.
+//! Runs a fixed sweep under plain `cargo test`; under `cargo xtask fuzz` it
+//! keeps drawing rounds from the logged seed until `TAIRIX_FUZZ_BUDGET_SECS`
+//! has elapsed, and a run stopping short of that fails.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use tairix_abi::time::MonotonicClock;
 use tairix_abi::Duration64;
@@ -43,7 +43,8 @@ use tairix_gpu::{
     ContextDesc, CopyRegion, Device, Error, Fence, Loss, Submission, SubmitError, MAX_UPDATE_BYTES,
 };
 
-/// Rounds a plain `cargo test` runs: each forced path three times.
+/// Rounds every run makes, all a plain `cargo test` makes: each forced path
+/// three times.
 const SMOKE_ROUNDS: usize = 12;
 
 /// The paths a round forces one of, in turn: a fault, a hang, a refused
@@ -886,25 +887,26 @@ fn transfers_on_the_v3d_land_as_on_the_software_device() {
     ));
     let deadline = tairix_fuzzseed::budget_deadline(tairix_fuzzseed::FUZZ_BUDGET_ENV);
     let mut seen = Seen::default();
-    loop {
-        let began = Instant::now();
-        for number in 0..SMOKE_ROUNDS {
-            let mut round = Round::new(&mut rng, number % LARGE_EVERY == 0);
-            round.open(&mut rng, &mut seen);
-            let forced = rng.below(BATCHES);
-            for batch in 0..BATCHES {
-                if batch == forced {
-                    round.forced(number % FORCED_PATHS, &mut rng, &mut seen);
-                } else {
-                    round.batch(&mut rng, &mut seen);
-                }
-            }
-            round.finish(&mut seen);
-        }
-        if !tairix_fuzzseed::room_for_another_pass(deadline, began.elapsed()) {
+    for number in 0.. {
+        if number >= SMOKE_ROUNDS && !tairix_fuzzseed::within_budget(deadline) {
             break;
         }
+        let mut round = Round::new(&mut rng, number % LARGE_EVERY == 0);
+        round.open(&mut rng, &mut seen);
+        let forced = rng.below(BATCHES);
+        for batch in 0..BATCHES {
+            if batch == forced {
+                round.forced(number % FORCED_PATHS, &mut rng, &mut seen);
+            } else {
+                round.batch(&mut rng, &mut seen);
+            }
+        }
+        round.finish(&mut seen);
     }
+    assert!(
+        !tairix_fuzzseed::within_budget(deadline),
+        "a budgeted run spends its budget"
+    );
     assert!(
         seen.admitted > 0 && seen.refused > 0,
         "both verdicts reached"

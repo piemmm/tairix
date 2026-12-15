@@ -371,6 +371,7 @@ fn a_valid_context_is_replaced_only_through_an_invalid_one() {
                 order: 0,
             }],
             0,
+            Access::READ_WRITE,
         )
         .unwrap();
     assert_eq!(model.access(STREAMS[0], iova, true), Some(PAGES[0]));
@@ -418,6 +419,7 @@ fn devices_far_apart_each_link_their_own_tables() {
                 order: 0,
             }],
             0,
+            Access::READ_WRITE,
         )
         .unwrap();
     let tables = frames.live();
@@ -652,6 +654,7 @@ fn the_walk_is_as_shallow_as_the_physical_address_space_allows() {
                     order: 0,
                 }],
                 0,
+                Access::READ_WRITE,
             )
             .unwrap();
         assert_eq!(model.access(STREAMS[0], iova, false), Some(PAGES[0]));

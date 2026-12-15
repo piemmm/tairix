@@ -386,7 +386,8 @@ which OpenMicro's SAA5050 and TAIRiX Bridge's mode 7 draw from,
 `lib/partids` (the one definition of each part's identity that an
 architecture port finds to describe the part and the part's driver binds by:
 the BCM2711's root complex, GENET, temperature sensor, GPIO and V3D, and the
-PC's CMOS clock),
+PC's CMOS clock; and of the V3D's GMP status register, which the kernel's V3D
+unit and the GPU's driver both read),
 and `lib/util`.
 
 `lib/util` admits only an item with two or more independent callers, and its
@@ -1094,6 +1095,13 @@ plan's own text is corrected when it is next touched, or sooner.
 
 Why each `AGENTS.md` rule was added or changed, newest first; the rule itself
 lives in the charter.
+
+- **2026-12-15 — §2.20: a status register's place in `lib/partids`.** The
+  kernel's V3D unit confirms a switch or a removal only once the GPU's GMP
+  states no access outstanding, and the GPU's driver reads the same register
+  in a hang report; neither may depend on the other and two copies are the duplication
+  the charter forbids, so the register's place joins the part's identities
+  (`plans/GPU.md` GP9.4).
 
 - **2026-12-12 — §2.20: the `lib/partids` carve-out.** A port and a driver
   must agree on a part's identity, layering lets the port depend on no

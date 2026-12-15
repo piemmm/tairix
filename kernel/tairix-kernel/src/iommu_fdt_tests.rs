@@ -757,6 +757,71 @@ fn slots_sharing_a_register_window_describe_no_device() {
     assert!(super::slot(&fdt, 0x0A00_0200, DmaCoherence::Snooped).is_some());
 }
 
+/// Slots whose register windows overlap describe no one device either,
+/// whatever their bases: the probe finds neither by its own, and their
+/// devices master no DMA, while a slot clear of them keeps its own.
+#[test]
+fn slots_whose_register_windows_overlap_describe_no_device() {
+    let blob = tree(|b| {
+        smmu(b, "smmuv3@9050000", SMMU, None);
+        slot(b, 0x0A00_0000, Some(&[SMMU, 0x20]));
+        slot(b, 0x0A00_0100, Some(&[SMMU, 0x21]));
+        slot(b, 0x0A00_0400, Some(&[SMMU, 0x22]));
+    });
+    let fdt = Fdt::new(&blob).unwrap();
+    let mut sink = CollectingHwNodeSink::new();
+    FdtDiscovery::<Bare>::new(Fdt::new(&blob).unwrap())
+        .discover(&mut sink)
+        .unwrap();
+    let unit = by_compatible(sink.nodes(), b"arm,smmu-v3").id();
+    let dma = SlotDma::read(&fdt, sink.nodes(), DmaCoherence::Snooped);
+    for base in [0x0A00_0000, 0x0A00_0100] {
+        assert_eq!(dma.streams(base).err(), Some(Undescribed), "{base:x}");
+        assert_eq!(dma.grants(base).count(), 0, "{base:x}");
+        assert!(
+            super::slot(&fdt, base, DmaCoherence::Snooped).is_none(),
+            "{base:x}"
+        );
+    }
+    assert_eq!(
+        dma.streams(0x0A00_0400).unwrap().collect::<Vec<_>>(),
+        [IommuStreams::new(unit, 0x22, 1).unwrap()]
+    );
+    assert_eq!(
+        dma.grants(0x0A00_0400).collect::<Vec<_>>(),
+        [HwResource::dma(0, 0, DmaCoherence::Snooped)]
+    );
+    assert!(super::slot(&fdt, 0x0A00_0400, DmaCoherence::Snooped).is_some());
+}
+
+/// A slot whose window cannot hold its identity registers leaves the tree
+/// malformed, as the bus refuses to enumerate it, so no slot of it describes
+/// a device.
+#[test]
+fn a_malformed_slot_leaves_every_slot_undescribed() {
+    let blob = tree(|b| {
+        slot(b, 0x0A00_0000, None);
+        b.begin_node("virtio_mmio@a000400");
+        b.prop_str("compatible", "virtio,mmio");
+        b.prop("reg", &cells(&[0, 0x0A00_0400, 0, 0x8]));
+        b.end_node();
+    });
+    let fdt = Fdt::new(&blob).unwrap();
+    let mut sink = CollectingHwNodeSink::new();
+    FdtDiscovery::<Bare>::new(Fdt::new(&blob).unwrap())
+        .discover(&mut sink)
+        .unwrap();
+    let dma = SlotDma::read(&fdt, sink.nodes(), DmaCoherence::Snooped);
+    for base in [0x0A00_0000, 0x0A00_0400] {
+        assert_eq!(dma.streams(base).err(), Some(Undescribed), "{base:x}");
+        assert_eq!(dma.grants(base).count(), 0, "{base:x}");
+        assert!(
+            super::slot(&fdt, base, DmaCoherence::Snooped).is_none(),
+            "{base:x}"
+        );
+    }
+}
+
 /// A slot is found by its registers' base, as the CPU reaches them through
 /// the buses above it, among the operational `virtio,mmio` nodes alone.
 #[test]

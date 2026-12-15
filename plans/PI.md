@@ -756,7 +756,8 @@ on its own before the next.
   PID 1 reach EL0 as a resumable user kthread**: `KernelArch` exposes a
   `ContextSwitch` (`type Cs` + `context_switch()`), the aarch64 port gained
   `paging::activate_user_root` for the per-task `pre_resume` hook,
-  `InitSpawnCtx::admit_init` admits PID 1 via `spawn_user_kthread`, and the
+  `InitSpawnCtx::admit_init` admits PID 1 via
+  `spawn_user_kthread_with_stack_live`, and the
   `KernelDispatchHook` producer maps `yield`/`exit` to a `Reschedule`
   outcome (the handlers no longer drive the scheduler directly). The
   production `spawn_init_qemu_aarch64` vertical reaches EL0 through that

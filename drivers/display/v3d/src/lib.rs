@@ -9,9 +9,12 @@
 //!
 //! [`cl`] is the control lists its control list executor runs, [`transfer`]
 //! the frames a buffer copy, fill or update runs as through the tile buffer,
-//! and [`engine`] the thread that runs jobs on the GPU one at a time. The GPU
-//! is served through `lib/gpu` ([`backend`], [`info`]) over a [`platform`]:
-//! the kernel's DMA contexts and reset, and the GPU's register windows.
+//! [`csd`] the compute jobs a dispatch runs as, [`pipeline`] a compute
+//! pipeline's program and memory, [`engine`] the thread that runs jobs on the
+//! GPU one at a time, and [`hang`] what it reads of the GPU as a reset stops
+//! work. The GPU is served through `lib/gpu` ([`backend`], [`info`]) over a
+//! [`platform`]: the kernel's DMA contexts and reset, the GPU's register
+//! windows, and the compile sandbox.
 
 #![no_std]
 // Each table of every variant is sized by the compiler's own count of them,
@@ -25,14 +28,17 @@ pub mod admit;
 pub mod backend;
 pub mod cl;
 pub mod compile;
+pub mod csd;
 pub mod engine;
 mod field;
 pub mod frame;
 #[cfg(feature = "test-support")]
 pub mod gpu_model;
+pub mod hang;
 pub mod info;
 #[cfg(feature = "test-support")]
 pub mod model;
+pub mod pipeline;
 pub mod platform;
 pub mod program;
 pub mod qpu;
@@ -59,7 +65,7 @@ use crate::platform::Platform;
 /// The capabilities the driver runs with, which its signed manifest requests:
 /// its register windows, the memory it carves into its contexts and the
 /// contexts and reset themselves, its interrupt, the GPU channel it serves,
-/// the link to its clock, and the log.
+/// the link to its clock, its compile workers, and the log.
 pub const REQUIRED_CAPABILITIES: &[CapabilityId] = &[
     CapabilityId::MMIO_MAP,
     CapabilityId::MEM_DMA,
@@ -68,6 +74,7 @@ pub const REQUIRED_CAPABILITIES: &[CapabilityId] = &[
     CapabilityId::IPC_ENDPOINT,
     CapabilityId::IPC_BIND_PRIVILEGED,
     CapabilityId::HW_EMIT,
+    CapabilityId::SANDBOX_SPAWN,
     CapabilityId::LOG_EMIT,
 ];
 
@@ -85,7 +92,7 @@ pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(
 pub const HUB_WINDOW: &[u8] = tairix_partids::bcm2711::V3D_HUB_WINDOW;
 
 /// The node's first core's window's name.
-pub const CORE_WINDOW: &[u8] = b"core0";
+pub const CORE_WINDOW: &[u8] = tairix_partids::bcm2711::V3D_CORE_WINDOW;
 
 /// Handle marker [`register`] returns; the host re-issues its own. `"V3D4"`.
 const REGISTER_HANDLE_MARKER: u64 = 0x5633_4434_0000_0001;
@@ -127,25 +134,27 @@ impl OpenRefused {
 
 /// The GPU over `platform` on a machine of `total_ram_bytes`: the device
 /// `lib/gpu` serves, its deadlines read from `clock`, and the engine that
-/// alone drives the GPU, its first reset made.
+/// alone drives the GPU, its first reset made and its QPUs counted, which its
+/// limits are stated from.
 ///
 /// # Errors
 ///
 /// The step that refused: the reset's refusal, or
-/// [`DriverError::Unsupported`] for a GPU no V3D 4.2 of one core or a
-/// statement `lib/gpu` refuses, and [`DriverError::OutOfMemory`] where the
-/// device cannot be held.
+/// [`DriverError::Unsupported`] for a GPU no V3D 4.2 of one core holding
+/// QPUs or a statement `lib/gpu` refuses, and [`DriverError::OutOfMemory`]
+/// where the device cannot be held.
 pub fn open<P: Platform, L: Recorder<Record>>(
     platform: P,
-    log: L,
+    mut log: L,
     total_ram_bytes: u64,
     clock: Arc<dyn MonotonicClock + Send + Sync>,
 ) -> Result<(Device, Engine<P, L>), OpenRefused> {
-    let info = info::info(total_ram_bytes)
+    let (windows, qpus) = engine::wake(&platform, &mut log)?;
+    let info = info::info(total_ram_bytes, qpus)
         .map_err(OpenRefused::at("gpu: its statement could not be made"))?;
     let depths = info.engines(1);
-    let (backend, shared) = V3d::new(platform);
-    let engine = Engine::open(shared, log)?;
+    let (backend, shared) = V3d::new(platform, qpus);
+    let engine = Engine::new(shared, log, windows);
     let device = Device::hardware(backend, info, &depths, clock)
         .map_err(OpenRefused::at("gpu: its device could not be made"))?;
     Ok((device, engine))

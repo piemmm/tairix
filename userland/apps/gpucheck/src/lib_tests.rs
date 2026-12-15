@@ -14,9 +14,9 @@ use std::sync::Mutex;
 use tairix_abi::time::MonotonicClock;
 use tairix_gpu::{
     BufferViewDesc, Commands, Device, DeviceInfo, Error, Features, FormatFeatures, FormatTable,
-    Hardware, ImageDesc, ImageViewDesc, Job, JobCommand, LayoutBinding, Loss, MemoryProperties,
-    MemoryRequirements, PipelineStage, QueueCapabilities, RenderStages, SamplerDesc, SetResource,
-    Upkeep,
+    Hardware, ImageDesc, ImageViewDesc, Job, JobCommand, Keep, LayoutBinding, Loss,
+    MemoryProperties, MemoryRequirements, PipelineStage, QueueCapabilities, RenderStages,
+    SamplerDesc, SetResource, Upkeep,
 };
 use tairix_shaders::SET;
 
@@ -155,7 +155,7 @@ impl Hardware for Transfers {
         Ok(())
     }
 
-    fn compute(&self, _: &Arc<Upkeep>, _: PipelineStage<'_>) -> Result<(), Error> {
+    fn compute(&self, _: &Arc<Upkeep>, _: PipelineStage<'_>, _: Keep<'_>) -> Result<(), Error> {
         Ok(())
     }
 

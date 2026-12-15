@@ -6,7 +6,8 @@
 //! A module's interface: a storage buffer `out` at set 0 binding 0, read and
 //! written, each invocation's [`OWN_WORDS`] its global x times that many on;
 //! a storage buffer `in` at binding 1, read; sixteen bytes of push constants;
-//! 64 words of workgroup memory and sixteen of private memory. Its accesses
+//! 64 words of workgroup memory; sixteen words of private memory reached at
+//! any index, and four reached only at constant ones. Its accesses
 //! reach past each object's end as often as not, and it stores words a
 //! quarter of a gibibyte into `out`, so a device that does not hold an access
 //! to what its pointer reaches is caught writing elsewhere.
@@ -107,7 +108,7 @@ OpCapability GroupNonUniformBallot
 const HEADER: &str = r#"OpCapability Shader
 {subgroups}%glsl = OpExtInstImport "GLSL.std.450"
 OpMemoryModel Logical GLSL450
-OpEntryPoint GLCompute %main "main" %gid %lid %wid %out %in %push %shared %private
+OpEntryPoint GLCompute %main "main" %gid %lid %wid %out %in %push %shared %private %held
 OpExecutionMode %main LocalSize {size} 1 1
 OpDecorate %gid BuiltIn GlobalInvocationId
 OpDecorate %lid BuiltIn LocalInvocationIndex
@@ -159,6 +160,9 @@ OpDecorate %push_words ArrayStride 4
 %private_t = OpTypeArray %uint %c16
 %private_ptr = OpTypePointer Private %private_t
 %private_word = OpTypePointer Private %uint
+%held_t = OpTypeArray %uint %c4
+%held_ptr = OpTypePointer Private %held_t
+%held_zero = OpConstantNull %held_t
 %v3_in = OpTypePointer Input %v3uint
 %uint_in = OpTypePointer Input %uint
 %gid = OpVariable %v3_in Input
@@ -169,6 +173,7 @@ OpDecorate %push_words ArrayStride 4
 %push = OpVariable %push_ptr PushConstant
 %shared = OpVariable %shared_ptr Workgroup
 %private = OpVariable %private_ptr Private
+%held = OpVariable %held_ptr Private %held_zero
 %helper_fn = OpTypeFunction %uint %uint %uint
 %helper = OpFunction %uint None %helper_fn
 %ha = OpFunctionParameter %uint
@@ -248,6 +253,19 @@ const COMPARISONS: [(&str, Kind); 8] = [
     ("OpFUnordNotEqual", Kind::Float),
 ];
 const INTEGER_COMPARISONS: usize = 4;
+/// The atomics of one operand, by their spelling.
+const ATOMIC_BINARY: [&str; 10] = [
+    "OpAtomicExchange",
+    "OpAtomicIAdd",
+    "OpAtomicISub",
+    "OpAtomicSMin",
+    "OpAtomicUMin",
+    "OpAtomicSMax",
+    "OpAtomicUMax",
+    "OpAtomicAnd",
+    "OpAtomicOr",
+    "OpAtomicXor",
+];
 
 /// A module being generated: its text, a fresh name for each value, and the
 /// values in scope, by kind.
@@ -526,31 +544,54 @@ impl Generator<'_> {
         }
     }
 
-    /// Reads and writes of memory at indexes from the data, past each
-    /// object's end as often as not.
-    fn memory(&mut self) {
-        // A constant index past a fixed array is refused, so each is made a
-        // value of the run.
+    /// An index from the data: a value of the run, since a constant index
+    /// past a fixed array is refused.
+    fn index(&mut self) -> String {
         let constant = self.some(Kind::Uint);
         let index = self.fresh("index");
         self.line(&format!(
             "{index} = OpBitwiseXor %uint {constant} %dynamic_zero"
         ));
+        index
+    }
+
+    /// A word of `in`, past its end as often as not, loaded.
+    fn load_in(&mut self) -> String {
+        let index = self.index();
         let pointer = self.fresh("p");
-        match self.rng.below(4) {
+        self.line(&format!(
+            "{pointer} = OpAccessChain %word_ptr %in %c0 {index}"
+        ));
+        self.define(Kind::Uint, &format!("OpLoad %uint {pointer}"))
+    }
+
+    /// A value in scope, or a word loaded just before the use it is for,
+    /// which a device must have collected before computing on it.
+    fn operand(&mut self) -> String {
+        if self.rng.below(2) == 0 {
+            self.load_in()
+        } else {
+            self.some(Kind::Uint)
+        }
+    }
+
+    /// Reads and writes of memory at indexes from the data, past each
+    /// object's end as often as not, or at a constant one.
+    fn memory(&mut self) {
+        let pointer = self.fresh("p");
+        match self.rng.below(5) {
             0 => {
-                self.line(&format!(
-                    "{pointer} = OpAccessChain %word_ptr %in %c0 {index}"
-                ));
-                self.define(Kind::Uint, &format!("OpLoad %uint {pointer}"));
+                self.load_in();
             }
             1 => {
+                let index = self.index();
                 self.line(&format!(
                     "{pointer} = OpAccessChain %push_word %push %c0 {index}"
                 ));
                 self.define(Kind::Uint, &format!("OpLoad %uint {pointer}"));
             }
             2 => {
+                let index = self.index();
                 self.line(&format!(
                     "{pointer} = OpAccessChain %private_word %private {index}"
                 ));
@@ -558,7 +599,21 @@ impl Generator<'_> {
                 self.line(&format!("OpStore {pointer} {stored}"));
                 self.define(Kind::Uint, &format!("OpLoad %uint {pointer}"));
             }
+            3 => {
+                // Only ever a constant index, so a device may keep it in
+                // registers.
+                let word = *self.rng.pick(&["%c0", "%c1", "%c3"]);
+                self.line(&format!(
+                    "{pointer} = OpAccessChain %private_word %held {word}"
+                ));
+                if self.rng.below(2) == 0 {
+                    let stored = self.operand();
+                    self.line(&format!("OpStore {pointer} {stored}"));
+                }
+                self.define(Kind::Uint, &format!("OpLoad %uint {pointer}"));
+            }
             _ => {
+                let index = self.index();
                 self.line(&format!(
                     "{pointer} = OpAccessChain %shared_word %shared {index}"
                 ));
@@ -860,7 +915,7 @@ impl Generator<'_> {
                 let (a, b) = (self.some(Kind::Uint), self.some(Kind::Uint));
                 self.define(Kind::Uint, &format!("OpFunctionCall %uint %helper {a} {b}"));
             }
-            7 => self.add_own(),
+            7 => self.atomic_own(),
             _ => self.store_own(),
         }
     }
@@ -924,16 +979,31 @@ impl Generator<'_> {
         self.line(&format!("OpStore {at} {value}"));
     }
 
-    /// A sum added to one word of this invocation's own, or one past the
+    /// An atomic on one word of this invocation's own, or one past the
     /// output range, which no other invocation reaches: what it held is a
     /// value of the run.
-    fn add_own(&mut self) {
+    fn atomic_own(&mut self) {
         let at = self.own_word();
-        let value = self.some(Kind::Uint);
-        self.define(
-            Kind::Uint,
-            &format!("OpAtomicIAdd %uint {at} %c1 %c0 {value}"),
-        );
+        let value = self.operand();
+        let rest = match self.rng.below(5) {
+            0 => format!(
+                "{} %uint {at} %c1 %c0",
+                self.rng.pick(&["OpAtomicIIncrement", "OpAtomicIDecrement"])
+            ),
+            1 => format!(
+                "OpAtomicCompareExchange %uint {at} %c1 %c0 %c0 {value} {}",
+                self.some(Kind::Uint)
+            ),
+            2 => {
+                self.line(&format!("OpAtomicStore {at} %c1 %c0 {value}"));
+                format!("OpAtomicLoad %uint {at} %c1 %c0")
+            }
+            _ => format!(
+                "{} %uint {at} %c1 %c0 {value}",
+                self.rng.pick(&ATOMIC_BINARY)
+            ),
+        };
+        self.define(Kind::Uint, &rest);
     }
 
     /// A pointer to one word of this invocation's own, or one past the

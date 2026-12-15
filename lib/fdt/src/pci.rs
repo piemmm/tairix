@@ -249,7 +249,12 @@ impl<'a> PciHost<'a> {
             if interrupt_cells > MAX_INTERRUPT_CELLS {
                 return None;
             }
-            let specifier = off + 20 + 4 * address_cells;
+            // Checked, and held inside the map, so a hostile parent cell
+            // count cannot wrap the walk back onto the entry it is reading.
+            let specifier = address_cells
+                .checked_mul(4)
+                .and_then(|bytes| bytes.checked_add(off + 20))
+                .filter(|&at| at <= map.entries.len())?;
             let mut cells = [0; MAX_INTERRUPT_CELLS];
             for (index, slot) in cells.iter_mut().take(interrupt_cells).enumerate() {
                 *slot = cell(map.entries, specifier + 4 * index)?;
@@ -400,7 +405,13 @@ pub fn bridge_windows(
     let parent_cells = levels.get(depth.checked_sub(1)?)?.addr_cells;
     let ranges = own.ranges?;
     let child_cells = PCI_ADDRESS_CELLS as usize;
-    let entry = 4 * (child_cells + parent_cells as usize + own.size_cells as usize);
+    // Sized in 32 bits so a cell count past any real one fails alike on every
+    // target, never wrapping to a zero step.
+    let entry = PCI_ADDRESS_CELLS
+        .checked_add(parent_cells)?
+        .checked_add(own.size_cells)?
+        .checked_mul(4)
+        .and_then(|bytes| usize::try_from(bytes).ok())?;
     if !ranges.len().is_multiple_of(entry) {
         return None;
     }

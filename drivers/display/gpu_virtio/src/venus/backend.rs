@@ -31,10 +31,10 @@ use tairix_abi::{DriverError, PAGE_SIZE};
 use tairix_collections::RangeMap;
 use tairix_gpu::{
     BufferViewDesc, Commands, Counts, DescriptorType, Device, Direction, DrawCount, Error,
-    Features, Format, Hardware, ImageDesc, ImageViewDesc, Job, JobCommand, LayoutBinding, Loss,
-    MemoryProperties, MemoryRequirements, PipelineStage, RenderStages, SampleType, SamplerDesc,
-    SamplerType, SetResource, Spawn, Upkeep, INDEXED_DRAW_RECORD_BYTES, MAX_COPY_REGIONS,
-    MAX_DISPATCH_SETS, MAX_UPDATE_BYTES,
+    Features, Format, Hardware, ImageDesc, ImageViewDesc, Job, JobCommand, Keep, LayoutBinding,
+    Loss, MemoryProperties, MemoryRequirements, PipelineStage, RenderStages, SampleType,
+    SamplerDesc, SamplerType, SetResource, Spawn, Upkeep, INDEXED_DRAW_RECORD_BYTES,
+    MAX_COPY_REGIONS, MAX_DISPATCH_SETS, MAX_UPDATE_BYTES,
 };
 use tairix_inline::ArrayVec;
 use tairix_rt::sync::{Condvar, Mutex};
@@ -1805,10 +1805,13 @@ impl Hardware for VenusDevice {
         })
     }
 
+    /// What a pipeline keeps on the device is the host's, past the guest's
+    /// memory a context's limit measures.
     fn compute(
         &self,
         context: &Arc<VenusContext>,
         stage: PipelineStage<'_>,
+        _: Keep<'_>,
     ) -> Result<VenusPipeline, Error> {
         make_compute(context, stage)
     }

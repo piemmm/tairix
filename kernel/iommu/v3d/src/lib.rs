@@ -4,19 +4,24 @@
 //! A domain is a flat table of 32-bit entries, one per 4 KiB page, under the
 //! MMU's address cap, with a page of its own that an access it does not map
 //! is sent to. The GPU's one stream is translated through whichever domain is
-//! current; none current is a table mapping nothing. The MMU is repointed
-//! only with the GPU's memory traffic drained through the kernel's
-//! [`DeviceReset`] line; the current domain's entries are written while that
-//! traffic flows, a map then cleaning the MMU's cache and the TLB, a removal
-//! confirmed by a sync's drain. A drain, clean or restart that fails leaves
-//! the traffic stopped until the GPU's owner resets it, its register bridge
-//! running, so the unit holds the GPU in reset only at take-over, in a reset
-//! and at its owner's end, when no driver maps its registers. The MMU raises
-//! no interrupt — the GPU's line is its driver's — so its sticky fault state
-//! is read at every switch, sync, hold and drain. Its register and entry facts
-//! are read from the GPL-2.0+ `v3d` driver; the bypass window is left as reset
-//! leaves it, as that driver leaves it, and only the kernel reaches the page
-//! it lies in.
+//! current; none current is a table mapping nothing.
+//!
+//! The MMU is repointed while the GPU's traffic flows, each write leaving
+//! every walk inside a table, and a switch or a removal is confirmed once its
+//! cache and TLB are clean and the GPU's own status shows nothing outstanding:
+//! its core's GMP counting no access, which counts every access the core
+//! begins until it completes, translated or not, and its TFU, the one other
+//! master the MMU translates for, idle. The memory bridge the kernel's
+//! [`DeviceReset`] line stops is not cycled there: stopping it once the GPU
+//! has reached memory corrupts the GMP's counts until a reset. It stops a GPU
+//! still busy past a bound, until its owner resets it, and brackets a reset.
+//! A failure leaves the register bridge running, so the unit holds the GPU in
+//! reset only at take-over, in a reset and at its owner's end, when no driver
+//! maps its registers. The MMU raises no interrupt — the GPU's line is its
+//! driver's — so its sticky fault state is read at every switch, sync, hold
+//! and drain. Its register and entry facts are read from the GPL-2.0+ `v3d`
+//! driver; the bypass window is left as reset leaves it, as that driver leaves
+//! it, and only the kernel reaches the page it lies in.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -30,7 +35,7 @@ mod tests;
 
 use core::ops::Range;
 
-use tairix_arch_api::{DeviceReset, PageTableFrames, ResetError, ResetLine};
+use tairix_arch_api::{DeviceReset, PageTableFrames, ResetLine};
 use tairix_inline::ArrayVec;
 use tairix_kernel_iommu_api::{
     drain_in_batches, wait_within, Access, Block32, Clock, Direction, DomainId, DomainMap,
@@ -38,18 +43,51 @@ use tairix_kernel_iommu_api::{
     IommuUnit, LostFaults, Reach, Registers, Stage, TableCoherence, TableMemory, Tables,
     UnitProfile, IO_PAGE_SIZE,
 };
+use tairix_partids::bcm2711::{V3D_COMPATIBLE, V3D_CORE_WINDOW, V3D_GMP_STATUS, V3D_HUB_WINDOW};
 use tairix_sync::SpinLock;
 
 /// The master's `compatible`: the BCM2711's V3D 4.2.
-pub const COMPATIBLE: &[u8] = tairix_partids::bcm2711::V3D_COMPATIBLE;
-/// The master's window the unit's registers fill a page of.
-pub const WINDOW: &[u8] = tairix_partids::bcm2711::V3D_HUB_WINDOW;
-/// Where in that window.
-pub const WINDOW_OFFSET: u64 = 0x1000;
-/// How much of it.
-pub const WINDOW_LEN: u64 = 0x1000;
+pub const COMPATIBLE: &[u8] = V3D_COMPATIBLE;
 /// The GPU's one stream.
 pub const STREAM: u32 = 0;
+
+/// A page of one of the master's named register windows.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct Page {
+    /// The window's name among the master's `reg-names`.
+    pub window: &'static [u8],
+    /// Where in that window the page starts.
+    pub offset: u64,
+}
+
+/// The bytes of each page the unit maps.
+pub const PAGE_LEN: u64 = 0x1000;
+/// The MMU's registers: the unit's alone, mapped by no process.
+pub const MMU_PAGE: Page = Page {
+    window: V3D_HUB_WINDOW,
+    offset: 0x1000,
+};
+/// The hub's page holding the TFU's status, which the GPU's driver maps too.
+pub const HUB_PAGE: Page = Page {
+    window: V3D_HUB_WINDOW,
+    offset: 0,
+};
+/// The core's page holding the GMP's status, which the GPU's driver maps too.
+pub const CORE_PAGE: Page = Page {
+    window: V3D_CORE_WINDOW,
+    offset: 0,
+};
+
+/// The master's register pages the unit reaches: the MMU's, which it drives,
+/// and the two whose status it only reads.
+pub struct Pages<R> {
+    /// [`MMU_PAGE`].
+    pub mmu: R,
+    /// [`HUB_PAGE`].
+    pub hub: R,
+    /// [`CORE_PAGE`].
+    pub core: R,
+}
 
 const MIB: u64 = 1 << 20;
 /// Bits of device address the tables index.
@@ -78,6 +116,22 @@ static TOP_MIB: [Range<u64>; 1] = [Range {
 const PENDING: usize = 8;
 /// How long the TLB and the MMU's cache have to clean.
 const CLEAN_BOUND_NS: u64 = 10_000_000;
+/// How long the GPU's traffic has to fall idle: an access completes in well
+/// under a microsecond, so traffic past this is work still running.
+const QUIESCE_BOUND_NS: u64 = 100_000;
+
+// The GPU's status the unit reads, each from the start of its page.
+const GMP_STATUS: usize = V3D_GMP_STATUS;
+/// Reads or writes outstanding, its table loading, or counts it no longer
+/// trusts: the corrupted counts seen set bits 31 and 23 too. Bits 4 and 5
+/// read set on an idle GPU.
+const GMP_BUSY: u32 = 0xffff_0000 | 1 << 3 | 1 << 2;
+const TFU_CS: usize = 0x400;
+const TFU_BUSY: u32 = 1 << 0;
+const _: () = assert!(
+    CORE_PAGE.offset == 0 && HUB_PAGE.offset == 0,
+    "the status offsets are their windows' own"
+);
 
 // The MMU's registers, from the start of its page.
 const MMUC_CONTROL: usize = 0x000;
@@ -141,16 +195,19 @@ impl Context {
     }
 }
 
+/// The GPU's state as the unit drives it. Stopped, its memory traffic stays
+/// stopped and its registers reachable until its owner resets it.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum Power {
     /// In reset, reaching nothing: no register is touched.
     Held,
     /// Translating.
     Running,
-    /// Its memory traffic stopped, its registers reachable, where a drain,
-    /// a clean or a restart failed, until its owner resets it; `drained`
-    /// once every access it began is known complete.
-    Stopped { drained: bool },
+    /// Stopped with every access it began complete.
+    Drained,
+    /// Stopped short of that: the current domain may still be reached, and
+    /// `left`, one a switch was leaving.
+    Undrained { left: Option<u32> },
 }
 
 impl Power {
@@ -160,10 +217,11 @@ impl Power {
 }
 
 struct Life<R> {
-    regs: R,
+    regs: Pages<R>,
     power: Power,
     /// How far right the refused address is held: the MMU's width past 32.
     address_shift: u32,
+    /// The domain the MMU points at, none for the blocked table.
     current: Option<(u32, Geometry)>,
     /// The kernel silenced the stream: its faults go unrecorded, and its
     /// owner makes no domain current, until the GPU is next held.
@@ -205,10 +263,10 @@ fn shape(aperture: u64) -> Result<(u32, u32), IommuError> {
 }
 
 impl<'f, R: Registers> V3dUnit<'f, R> {
-    /// Take the unit over behind `regs`, the MMU's page, holding its GPU in
-    /// reset through `reset`'s `line`. Its tables come from `frames`, written
-    /// back through `coherence`, since the MMU's walks do not snoop.
-    /// `bus_limit` is its [`Reach::bus_limit`].
+    /// Take the unit over behind `regs`, holding its GPU in reset through
+    /// `reset`'s `line`. Its tables come from `frames`, written back through
+    /// `coherence`, since the MMU's walks do not snoop. `bus_limit` is its
+    /// [`Reach::bus_limit`].
     ///
     /// # Errors
     ///
@@ -216,7 +274,7 @@ impl<'f, R: Registers> V3dUnit<'f, R> {
     /// be had within the unit's reach, and [`IommuError::Hardware`] where
     /// they cannot be written back.
     pub fn new(
-        regs: R,
+        regs: Pages<R>,
         frames: &'f dyn PageTableFrames,
         coherence: &'f dyn TableCoherence,
         clock: &'f dyn Clock,
@@ -289,31 +347,58 @@ impl<'f, R: Registers> V3dUnit<'f, R> {
         idle(MMU_CTL, CTL_TLB_CLEARING)
     }
 
-    fn point(regs: &R, geometry: Geometry) -> Result<(), IommuError> {
+    /// Point the MMU from a domain capped at `from_mib` to `to`. Traffic may
+    /// walk between the writes, so a cap that shrinks is written first and
+    /// one that grows last: no walk reads past the table it is in.
+    fn point(regs: &R, from_mib: u32, to: Geometry) -> Result<(), IommuError> {
         let page = |phys: u64| u32::try_from(phys / IO_PAGE_SIZE).map_err(|_| IommuError::Hardware);
-        regs.write32(MMU_PT_PA_BASE, page(geometry.table)?)?;
-        regs.write32(MMU_ADDR_CAP, ADDR_CAP_ENABLE | geometry.cap_mib)?;
-        regs.write32(
-            MMU_ILLEGAL_ADDR,
-            ILLEGAL_ADDR_ENABLE | page(geometry.fault)?,
-        )
+        let (table, fault) = (page(to.table)?, page(to.fault)?);
+        let cap = || regs.write32(MMU_ADDR_CAP, ADDR_CAP_ENABLE | to.cap_mib);
+        if to.cap_mib <= from_mib {
+            cap()?;
+        }
+        regs.write32(MMU_PT_PA_BASE, table)?;
+        regs.write32(MMU_ILLEGAL_ADDR, ILLEGAL_ADDR_ENABLE | fault)?;
+        if to.cap_mib > from_mib {
+            cap()?;
+        }
+        Ok(())
     }
 
-    /// Record and clear what the MMU refused since the last drain: dropped
+    /// Where the MMU points: the current domain, or the blocked table.
+    fn pointed(&self, life: &Life<R>) -> Geometry {
+        life.current
+            .map_or(self.blocked.geometry(), |(_, geometry)| geometry)
+    }
+
+    /// Whether the GPU may reach `domain`: the current one, or one a switch
+    /// stopped short of a drain was leaving.
+    fn reached(life: &Life<R>, domain: u32) -> bool {
+        life.current.is_some_and(|(id, _)| id == domain)
+            || life.power == Power::Undrained { left: Some(domain) }
+    }
+
+    /// Whether the GPU may reach any domain at all.
+    fn reaches_any(life: &Life<R>) -> bool {
+        life.current.is_some() || matches!(life.power, Power::Undrained { left: Some(_) })
+    }
+
+    /// Record and clear what the MMU refused since it was last read: dropped
     /// while the stream is silenced, counted lost where `pending` is full.
     fn collect(life: &mut Life<R>, lost: &LostFaults) {
         if !life.power.registers_reachable() {
             return;
         }
-        let Ok(ctl) = life.regs.read32(MMU_CTL) else {
+        let mmu = &life.regs.mmu;
+        let Ok(ctl) = mmu.read32(MMU_CTL) else {
             return;
         };
         let sticky = ctl & CTL_STICKY;
         if sticky == 0 {
             return;
         }
-        let address = life.regs.read32(MMU_VIO_ADDR).unwrap_or(0);
-        let _ = life.regs.write32(MMU_CTL, CTL_ON | sticky);
+        let address = mmu.read32(MMU_VIO_ADDR).unwrap_or(0);
+        let _ = mmu.write32(MMU_CTL, CTL_ON | sticky);
         if life.silenced {
             return;
         }
@@ -356,66 +441,78 @@ impl<'f, R: Registers> V3dUnit<'f, R> {
         life.silenced = false;
     }
 
-    /// Leave the GPU's traffic stopped until its owner resets it; once
-    /// drained, nothing it began survives to reach any domain.
-    fn stop(life: &mut Life<R>, drained: bool) {
-        life.power = Power::Stopped { drained };
-        if drained {
-            life.current = None;
+    /// Nothing the GPU began survives to reach any domain.
+    fn drained(life: &mut Life<R>) {
+        life.power = Power::Drained;
+        life.current = None;
+    }
+
+    /// Stop the GPU's traffic until its owner resets it, `left` the domain
+    /// a switch was leaving, answering where that leaves the switch.
+    fn contain(&self, life: &mut Life<R>, left: Option<u32>) -> Shortfall {
+        if self.drain(life) {
+            Self::drained(life);
+            Shortfall::Drained
+        } else {
+            life.power = Power::Undrained { left };
+            Shortfall::Undrained
         }
     }
 
-    /// Point a running MMU at `target`, none for the blocked table, with the
-    /// GPU's traffic drained and the faults its drain completed collected,
-    /// and open it again. Where it falls short the GPU's traffic stays
-    /// stopped until its owner resets it, its register bridge running.
+    /// Wait for the GPU's traffic to fall idle: its core's GMP counting no
+    /// access outstanding and its TFU running nothing.
+    fn quiesce(&self, regs: &Pages<R>) -> Result<(), IommuError> {
+        wait_within(self.clock, QUIESCE_BOUND_NS, || {
+            Ok(regs.core.read32(GMP_STATUS)? & GMP_BUSY == 0
+                && regs.hub.read32(TFU_CS)? & TFU_BUSY == 0)
+        })
+    }
+
+    /// Clean the MMU, then wait for the GPU to fall idle: no access
+    /// translated before the clean is then outstanding, and the faults the
+    /// GPU raised are collected.
+    fn confirm(&self, life: &mut Life<R>) -> Result<(), IommuError> {
+        self.clean(&life.regs.mmu)?;
+        self.quiesce(&life.regs)?;
+        Self::collect(life, &self.lost);
+        Ok(())
+    }
+
+    /// Point a running MMU at `target`, none for the blocked table, from an
+    /// idle GPU whose faults are first collected as the domain's it leaves,
+    /// and confirm it. Where it falls short the GPU's traffic stays stopped
+    /// until its owner resets it, its register bridge running.
     fn switch_to(
         &self,
         life: &mut Life<R>,
         target: Option<(u32, Geometry)>,
     ) -> Result<(), Shortfall> {
-        if !self.drain(life) {
-            Self::stop(life, false);
-            return Err(Shortfall::Undrained);
+        if self.quiesce(&life.regs).is_err() {
+            return Err(self.contain(life, None));
         }
-        let geometry = target.map_or(self.blocked.geometry(), |(_, geometry)| geometry);
-        // A running MMU points at the domain current, so a sync only cleans.
-        let pointed = if life.current == target {
-            Ok(())
-        } else {
-            Self::point(&life.regs, geometry)
-        };
-        if pointed.and_then(|()| self.clean(&life.regs)).is_err() {
-            Self::stop(life, true);
-            return Err(Shortfall::Drained(IommuError::Hardware));
-        }
+        Self::collect(life, &self.lost);
+        let from = self.pointed(life);
+        let to = target.map_or(self.blocked.geometry(), |(_, geometry)| geometry);
+        let left = life.current.map(|(id, _)| id);
+        // From the first write the MMU may walk either domain's table.
         life.current = target;
-        match self.reset.open(self.line) {
-            Ok(()) => Ok(()),
-            Err(ResetError::Undrained) => {
-                Self::stop(life, false);
-                Err(Shortfall::Drained(IommuError::Unconfirmed))
-            }
-            Err(ResetError::NoAnswer) => {
-                Self::stop(life, true);
-                Err(Shortfall::Drained(IommuError::Hardware))
-            }
+        if Self::point(&life.regs.mmu, from.cap_mib, to)
+            .and_then(|()| self.confirm(life))
+            .is_err()
+        {
+            return Err(self.contain(life, left));
         }
+        Ok(())
     }
 
     /// Whether the GPU stopped short of a drain has completed one since,
     /// asking again.
     fn settled(&self, life: &mut Life<R>) -> bool {
-        match life.power {
-            Power::Stopped { drained: false } => {
-                let drained = self.drain(life);
-                if drained {
-                    Self::stop(life, true);
-                }
-                drained
-            }
-            _ => true,
+        let drained = self.drain(life);
+        if drained {
+            Self::drained(life);
         }
+        drained
     }
 
     /// Move the GPU's traffic to `domain` from whichever domain it is in, or
@@ -427,11 +524,11 @@ impl<'f, R: Registers> V3dUnit<'f, R> {
         let geometry = self
             .domains
             .with(domain.0, |context| Ok(context.geometry()))?;
-        // A silenced stream, or traffic a failed drain or restart stopped,
-        // moves nowhere until a reset, not even to where it already was.
+        // A silenced stream, or traffic a failed switch stopped, moves
+        // nowhere until a reset, not even to where it already was.
         let running = match life.power {
             _ if life.silenced => return Err(IommuError::Hardware),
-            Power::Stopped { .. } => return Err(IommuError::Hardware),
+            Power::Drained | Power::Undrained { .. } => return Err(IommuError::Hardware),
             Power::Held => false,
             Power::Running => true,
         };
@@ -453,23 +550,19 @@ impl<'f, R: Registers> V3dUnit<'f, R> {
     /// the GPU began can reach the domain it leaves, even where the switch
     /// then fails.
     fn move_to_blocked(&self, life: &mut Life<R>) -> Result<(), IommuError> {
-        if life.current.is_none() {
+        if !Self::reaches_any(life) {
             return Ok(());
         }
-        let power = life.power;
-        let blocked = match power {
-            Power::Held => Ok(()),
-            Power::Running => match self.switch_to(life, None) {
-                Err(Shortfall::Undrained) => Err(IommuError::Unconfirmed),
-                Ok(()) | Err(Shortfall::Drained(_)) => Ok(()),
-            },
-            Power::Stopped { .. } if self.settled(life) => Ok(()),
-            Power::Stopped { .. } => Err(IommuError::Unconfirmed),
+        let blocked = match life.power {
+            Power::Held | Power::Drained => true,
+            Power::Running => self.switch_to(life, None) != Err(Shortfall::Undrained),
+            Power::Undrained { .. } => self.settled(life),
         };
-        if blocked.is_ok() {
-            life.current = None;
+        if !blocked {
+            return Err(IommuError::Unconfirmed);
         }
-        blocked
+        life.current = None;
+        Ok(())
     }
 
     /// Install `runs`, each a physical address and a length, back to back
@@ -505,10 +598,9 @@ impl<'f, R: Registers> V3dUnit<'f, R> {
         let mut life = self.life.lock();
         if life.power == Power::Running
             && life.current.is_some_and(|(id, _)| id == domain.0)
-            && self.clean(&life.regs).is_err()
+            && self.clean(&life.regs.mmu).is_err()
         {
-            let drained = self.drain(&mut life);
-            Self::stop(&mut life, drained);
+            self.contain(&mut life, None);
             drop(life);
             let removed = self.domains.with(domain.0, |context| {
                 table::unmap(&self.memory, &context.table, context.cap_mib, iova, len)
@@ -523,24 +615,22 @@ impl<'f, R: Registers> V3dUnit<'f, R> {
     }
 }
 
-/// Where a switch fell short.
+/// Where a switch fell short, the GPU's traffic stopped.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum Shortfall {
-    /// Its drain did not complete: the MMU is as it was, and what the GPU
-    /// began may still reach the domain leaving.
+    /// Drained: nothing the GPU began reaches any domain.
+    Drained,
+    /// Not drained: what the GPU began may still reach the domain left and
+    /// the one arrived in.
     Undrained,
-    /// It failed once drained, so nothing the GPU began reaches the domain
-    /// left: [`IommuError::Hardware`] where the GPU is stopped and drained,
-    /// [`IommuError::Unconfirmed`] where its restart did not stop again.
-    Drained(IommuError),
 }
 
 impl Shortfall {
     /// The unit's answer for a move that fell short.
     const fn answer(self) -> IommuError {
         match self {
+            Self::Drained => IommuError::Hardware,
             Self::Undrained => IommuError::Unconfirmed,
-            Self::Drained(err) => err,
         }
     }
 }
@@ -582,7 +672,7 @@ impl<R: Registers> IommuUnit for V3dUnit<'_, R> {
     /// be is kept.
     fn destroy_domain(&self, domain: DomainId) -> Result<(), IommuError> {
         let mut life = self.life.lock();
-        if life.current.is_some_and(|(id, _)| id == domain.0) {
+        if Self::reached(&life, domain.0) {
             return Err(IommuError::DomainBusy);
         }
         self.domains
@@ -660,28 +750,30 @@ impl<R: Registers> IommuUnit for V3dUnit<'_, R> {
         })
     }
 
-    /// The current domain's removals are confirmed once the GPU's traffic is
-    /// drained: a clean or restart failing after leaves it stopped, reaching
-    /// nothing. Any other domain is in no cache.
+    /// The current domain's removals are confirmed once its caches are clean
+    /// and the GPU idle, or its traffic drained where it is not. Any other
+    /// domain is in no cache.
     fn sync(&self, domain: DomainId) -> Result<(), IommuError> {
         if !self.domains.contains(domain.0) {
             return Err(IommuError::OutOfRange);
         }
         let mut life = self.life.lock();
-        let current = life.current.filter(|&(id, _)| id == domain.0);
-        match (current, life.power) {
-            // Once drained, what failed after confirms no less.
-            (Some(target), Power::Running) => match self.switch_to(&mut life, Some(target)) {
-                Err(Shortfall::Undrained) => Err(IommuError::Unconfirmed),
-                Ok(()) | Err(Shortfall::Drained(_)) => Ok(()),
-            },
-            (Some(_), Power::Stopped { .. }) if !self.settled(&mut life) => {
-                Err(IommuError::Unconfirmed)
+        if !Self::reached(&life, domain.0) {
+            Self::collect(&mut life, &self.lost);
+            return Ok(());
+        }
+        let confirmed = match life.power {
+            Power::Held | Power::Drained => true,
+            Power::Running => {
+                self.confirm(&mut life).is_ok()
+                    || self.contain(&mut life, None) == Shortfall::Drained
             }
-            _ => {
-                Self::collect(&mut life, &self.lost);
-                Ok(())
-            }
+            Power::Undrained { .. } => self.settled(&mut life),
+        };
+        if confirmed {
+            Ok(())
+        } else {
+            Err(IommuError::Unconfirmed)
         }
     }
 
@@ -734,24 +826,27 @@ impl<R: Registers> IntegratedUnit for V3dUnit<'_, R> {
         self.reset
             .release(self.line)
             .map_err(|_| IommuError::Hardware)?;
-        let widths = life.regs.read32(MMU_DEBUG_INFO).and_then(|info| {
+        let mmu = &life.regs.mmu;
+        let brought_up = mmu.read32(MMU_DEBUG_INFO).and_then(|info| {
             let width = |shift: u32| WIDTH_BASE + ((info >> shift) & WIDTH_MASK);
             let (physical, device) = (width(PA_WIDTH_SHIFT), width(VA_WIDTH_SHIFT));
             if physical < OUTPUT_BITS || device < INPUT_BITS {
-                Err(IommuError::Hardware)
-            } else {
-                Ok(device - INPUT_BITS)
+                return Err(IommuError::Hardware);
             }
+            // Its traffic is stopped until the open, so no walk sees the order.
+            let blocked = self.blocked.geometry();
+            Self::point(mmu, blocked.cap_mib, blocked)?;
+            mmu.write32(MMU_CTL, CTL_ON | CTL_STICKY)?;
+            mmu.write32(MMUC_CONTROL, MMUC_ENABLE)?;
+            self.clean(mmu)?;
+            self.reset
+                .open(self.line)
+                .map_err(|_| IommuError::Hardware)?;
+            Ok(device - INPUT_BITS)
         });
-        let brought_up = widths
-            .map(|shift| life.address_shift = shift)
-            .and_then(|()| Self::point(&life.regs, self.blocked.geometry()))
-            .and_then(|()| life.regs.write32(MMU_CTL, CTL_ON | CTL_STICKY))
-            .and_then(|()| life.regs.write32(MMUC_CONTROL, MMUC_ENABLE))
-            .and_then(|()| self.clean(&life.regs))
-            .and_then(|()| self.reset.open(self.line).map_err(|_| IommuError::Hardware));
         match brought_up {
-            Ok(()) => {
+            Ok(shift) => {
+                life.address_shift = shift;
                 life.power = Power::Running;
                 Ok(())
             }

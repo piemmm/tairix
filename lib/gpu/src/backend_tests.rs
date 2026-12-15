@@ -168,6 +168,7 @@ impl Backend for Test {
         _: &Arc<Upkeep>,
         _: &DeviceInfo,
         _: &StagePlan<'_>,
+        _: impl Fn(u64) -> Result<Charge, Error>,
     ) -> Result<Prepared<Self, ()>, Error> {
         Ok(Prepared {
             form: (),

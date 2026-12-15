@@ -9,7 +9,7 @@ use tairix_fuzzseed::Prng;
 use tairix_gpu::testing::compute::SoftwareGpu;
 use tairix_spirv::assemble;
 
-use super::tests::{compiled_from, operation, ran_skewed};
+use super::tests::{compiled_from, operation, ran_on, Model};
 use crate::program::LANES;
 
 /// The workgroups of 64 each case runs.
@@ -621,7 +621,11 @@ fn misses(case: &Case, gpu: &SoftwareGpu, seed: u64) -> Vec<String> {
     };
     let mut misses = Vec::new();
     for skew in [0, COARSE] {
-        let got = ran_skewed(&program, &buffers, (&[], [GROUPS, 1, 1]), skew);
+        let model = Model {
+            sfu_skew: skew,
+            ..Model::default()
+        };
+        let got = ran_on(&program, &buffers, (&[], [GROUPS, 1, 1]), model);
         for lane in 0..RUN {
             let operands = [0, 1].map(|k| f32::from_bits(buffers[k][lane]));
             let flushed = [0, 1].map(|k| f32::from_bits(zeroed[k][lane]));

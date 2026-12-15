@@ -146,12 +146,14 @@ pub(crate) trait Backend: Sized + Send + Sync + 'static {
     ) -> Result<(Self::Set, u64), Error>;
 
     /// A compute pipeline's program in `context` from its checked entry
-    /// point, made without the device's lock.
+    /// point, made without the device's lock, which `keep` takes to charge
+    /// the context for device memory the pipeline keeps before it is made.
     fn compute(
         &self,
         context: &Arc<Self::Context>,
         info: &DeviceInfo,
         stage: &StagePlan<'_>,
+        keep: impl Fn(u64) -> Result<Charge, Error>,
     ) -> Result<Prepared<Self, Self::Compute>, Error>;
 
     /// A render pipeline's programs and tables in `context` from its checked

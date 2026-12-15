@@ -62,6 +62,9 @@ const UNIFORM_WORKGROUP_MEMORY: u8 = 9;
 const UNIFORM_SCRATCH: u8 = 10;
 const UNIFORM_SCRATCH_STRIDE: u8 = 11;
 const UNIFORM_DISCARD: u8 = 12;
+const UNIFORM_BASE_X: u8 = 13;
+const UNIFORM_BASE_Y: u8 = 14;
+const UNIFORM_BASE_Z: u8 = 15;
 
 /// A request's fixed fields: its operation, the entry point and the two
 /// counts.
@@ -261,6 +264,7 @@ const fn entry_bytes(uniform: Uniform) -> usize {
         Uniform::PushAddress
         | Uniform::PushRange
         | Uniform::Workgroups(_)
+        | Uniform::WorkgroupBase(_)
         | Uniform::WorkgroupMemory
         | Uniform::Scratch
         | Uniform::ScratchStride
@@ -330,6 +334,9 @@ fn put_uniform(w: &mut Writer, uniform: Uniform) {
         Uniform::Workgroups(Axis::X) => (UNIFORM_GROUPS_X, [None; 2]),
         Uniform::Workgroups(Axis::Y) => (UNIFORM_GROUPS_Y, [None; 2]),
         Uniform::Workgroups(Axis::Z) => (UNIFORM_GROUPS_Z, [None; 2]),
+        Uniform::WorkgroupBase(Axis::X) => (UNIFORM_BASE_X, [None; 2]),
+        Uniform::WorkgroupBase(Axis::Y) => (UNIFORM_BASE_Y, [None; 2]),
+        Uniform::WorkgroupBase(Axis::Z) => (UNIFORM_BASE_Z, [None; 2]),
         Uniform::WorkgroupMemory => (UNIFORM_WORKGROUP_MEMORY, [None; 2]),
         Uniform::Scratch => (UNIFORM_SCRATCH, [None; 2]),
         Uniform::ScratchStride => (UNIFORM_SCRATCH_STRIDE, [None; 2]),
@@ -358,6 +365,9 @@ fn take_uniform(r: &mut Reader<'_>) -> Result<Uniform, WireError> {
         UNIFORM_GROUPS_X => Uniform::Workgroups(Axis::X),
         UNIFORM_GROUPS_Y => Uniform::Workgroups(Axis::Y),
         UNIFORM_GROUPS_Z => Uniform::Workgroups(Axis::Z),
+        UNIFORM_BASE_X => Uniform::WorkgroupBase(Axis::X),
+        UNIFORM_BASE_Y => Uniform::WorkgroupBase(Axis::Y),
+        UNIFORM_BASE_Z => Uniform::WorkgroupBase(Axis::Z),
         UNIFORM_WORKGROUP_MEMORY => Uniform::WorkgroupMemory,
         UNIFORM_SCRATCH => Uniform::Scratch,
         UNIFORM_SCRATCH_STRIDE => Uniform::ScratchStride,

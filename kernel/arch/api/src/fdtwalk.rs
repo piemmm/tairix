@@ -3584,10 +3584,32 @@ mod tests {
     }
 
     #[test]
-    fn a_reach_grants_each_window_it_can_address() {
+    fn a_reach_grants_each_of_its_windows() {
+        fn under_a_wide_root(dma_ranges: &[u8]) -> [BusLevel<'_>; 2] {
+            [
+                BusLevel {
+                    addr_cells: 2,
+                    ..BusLevel::DEFAULT
+                },
+                BusLevel {
+                    addr_cells: 1,
+                    size_cells: 1,
+                    ranges: Some(&[]),
+                    dma_ranges: Some(dma_ranges),
+                },
+            ]
+        }
         let snooped = DmaCoherence::Snooped;
         let grants = |reach: Option<&DmaReach>| -> Vec<HwResource> {
             super::reach_grants(reach, snooped).collect()
+        };
+        let cells = |entries: &[[u32; 4]]| -> Vec<u8> {
+            entries
+                .iter()
+                .flatten()
+                .copied()
+                .flat_map(u32::to_be_bytes)
+                .collect()
         };
         assert_eq!(
             grants(Some(&DmaReach::IDENTITY)),
@@ -3597,28 +3619,23 @@ mod tests {
             grants(None).is_empty(),
             "a bus mapping nothing grants nothing"
         );
-        let dma_ranges: Vec<u8> = [0u32, 0, 0x1000_0000, 0x1000]
-            .into_iter()
-            .chain([0x2000_0000, 0xffff_ffff, 0xffff_f000, 0x2000])
-            .flat_map(u32::to_be_bytes)
-            .collect();
-        let levels = [
-            BusLevel {
-                addr_cells: 2,
-                ..BusLevel::DEFAULT
-            },
-            BusLevel {
-                addr_cells: 1,
-                size_cells: 1,
-                ranges: Some(&[]),
-                dma_ranges: Some(&dma_ranges),
-            },
-        ];
-        let reach = tairix_fdt::dma_reach(&levels, 2).expect("a reach");
+        let both = cells(&[[0, 0, 0x1000_0000, 0x1000], [0x2000_0000, 3, 0, 0x2000]]);
+        let reach = tairix_fdt::dma_reach(&under_a_wide_root(&both), 2).expect("a reach");
         assert_eq!(
             grants(Some(&reach)),
-            std::vec![HwResource::dma_translated(0x1000_1000, 0x1000, 0, snooped)],
-            "a window running past the address space is no grant"
+            std::vec![
+                HwResource::dma_translated(0x1000_1000, 0x1000, 0, snooped),
+                HwResource::dma_translated(0x3_0000_2000, 0x2000, 0x2000_0000, snooped),
+            ]
+        );
+        let past = cells(&[
+            [0, 0, 0x1000_0000, 0x1000],
+            [0x2000_0000, 0xffff_ffff, 0xffff_f000, 0x2000],
+        ]);
+        assert_eq!(
+            tairix_fdt::dma_reach(&under_a_wide_root(&past), 2),
+            None,
+            "a window running past the address space maps nothing, so grants nothing"
         );
     }
 

@@ -34,11 +34,9 @@ use tairix_abi::{
 use tairix_arch_api::{DiscoveryError, HwNodeSink};
 use tairix_drv_audio_virtio_snd::VIRTIO_SND_DEVICE_ID;
 use tairix_drv_storage_virtio_blk::VIRTIO_BLK_DEVICE_ID;
-use tairix_fdt::PlacedNodes;
 use tairix_kernel_virtio::MAX_SLOTS;
 use tairix_log::{Event, EventId, Field, FieldValue, Level, Sink};
 use tairix_util::fmt::format_hex_u64;
-use tairix_virtio::transport_mmio::slot_window;
 use tairix_virtio_input::VIRTIO_INPUT_DEVICE_ID;
 use tairix_virtio_net::VIRTIO_NET_DEVICE_ID;
 
@@ -58,14 +56,6 @@ use crate::pci_probe::FunctionDma;
 /// so it emits the *same* [`HwMatchKey::virtio`]`(type)` node the
 /// MMIO probe does — one signed driver bundle binds on either bus.
 const VIRTIO_PCI_MODERN_DEVICE_ID_BASE: u32 = 0x1040;
-
-/// The base of the registers of the `virtio,mmio` slot the walk last
-/// yielded, by the rule the MMIO bus enumerates it by ([`slot_window`]).
-/// [`None`] for a node that is no slot, or one the bus refuses.
-#[must_use]
-pub fn virtio_mmio_slot_base(placed: &PlacedNodes<'_>) -> Option<u64> {
-    slot_window(placed)?.ok().map(|(base, _)| base)
-}
 
 /// The PCI device id a **modern** virtio function of virtio *type*
 /// `virtio_type` reports: `0x1040 + virtio_type` (virtio 1.1 §4.1.2). The

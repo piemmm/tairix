@@ -8,7 +8,7 @@
 //! decoupled from `kernel/ipc`, `kernel/sched`, and friends
 //! (no bloat).
 
-use tairix_abi::driver::{DmaReach, RegionCaching};
+use tairix_abi::driver::{DmaAccess, DmaReach, RegionCaching};
 use tairix_abi::netattach::FsserveCtl;
 use tairix_abi::seat::ReleaseSurface;
 use tairix_abi::{
@@ -1385,9 +1385,9 @@ pub trait SyscallHandlers {
     }
 
     /// Carve a shared region a DMA master driving `reach` address bits may
-    /// reach under the caller's `Dma` grant `handle`, writing its id to
-    /// `id_out` and its device address to `device_out`, and return the base
-    /// of the caller's coherent mapping.
+    /// reach with `access` under the caller's `Dma` grant `handle`, writing
+    /// its id to `id_out` and its device address to `device_out`, and return
+    /// the base of the caller's coherent mapping.
     ///
     /// The dispatcher has already checked [`CapabilityId::MEM_DMA`] and that
     /// both out pointers are non-null; the implementation also demands
@@ -1395,12 +1395,14 @@ pub trait SyscallHandlers {
     /// region to the caller's node quarantine.
     ///
     /// The default implementation fails closed with [`Errno::NotImplemented`].
+    #[allow(clippy::too_many_arguments)] // The six ABI arguments, decoded.
     fn shm_create_dma(
         &self,
         _caller: &CallerContext<'_>,
         _handle: u64,
         _len: usize,
         _reach: DmaReach,
+        _access: DmaAccess,
         _id_out: u64,
         _device_out: u64,
     ) -> SyscallResult {
@@ -4514,12 +4516,13 @@ impl<'a, H: SyscallHandlers + ?Sized, S: Sink + ?Sized> Dispatcher<'a, H, S> {
             SyscallNumber::SHM_CREATE_DMA => {
                 // args[0] is an opaque `Handle` resolved against the caller's
                 // grants; args[1] the byte length; args[2] the device's
-                // address bits; args[3] and args[4] the non-null `id_out` and
-                // `device_out` pointers.
+                // address bits; args[3] its access; args[4] and args[5] the
+                // non-null `id_out` and `device_out` pointers.
                 let len = decode_len(args.0[1])?;
                 let reach = decode_reach(args.0[2])?;
+                let access = decode_access(args.0[3])?;
                 self.handlers
-                    .shm_create_dma(caller, args.0[0], len, reach, args.0[3], args.0[4])
+                    .shm_create_dma(caller, args.0[0], len, reach, access, args.0[4], args.0[5])
             }
             SyscallNumber::SHM_GRANT_PEER => {
                 // The region id, the endpoint id and the in-service ticket,
@@ -5691,6 +5694,15 @@ fn decode_reach(raw: u64) -> Result<DmaReach, Errno> {
         .ok_or(Errno::OutOfRange)
 }
 
+/// Decode what a device may do to a region, refusing anything but read and
+/// read-write at dispatch, so a malformed access costs no grant lookup.
+fn decode_access(raw: u64) -> Result<DmaAccess, Errno> {
+    u32::try_from(raw)
+        .ok()
+        .and_then(DmaAccess::from_u32)
+        .ok_or(Errno::OutOfRange)
+}
+
 /// Decode a port-transfer width, refusing anything that is not one of the
 /// three architectural widths.
 ///
@@ -6382,6 +6394,7 @@ mod tests {
             _handle: u64,
             _len: usize,
             _reach: DmaReach,
+            _access: DmaAccess,
             _id_out: u64,
             _device_out: u64,
         ) -> SyscallResult {
@@ -8815,7 +8828,9 @@ mod tests {
             args.0[2] = reach;
             args.0[3] = 0x1000;
             if number == SyscallNumber::SHM_CREATE_DMA {
-                args.0[4] = 0x2000;
+                args.0[3] = u64::from(DmaAccess::ReadWrite.as_u32());
+                args.0[4] = 0x1000;
+                args.0[5] = 0x2000;
             }
             d.dispatch(&ctx, u64::from(number.as_u16()), args)
         };
@@ -8826,6 +8841,43 @@ mod tests {
         assert_eq!(h.last(), None, "no handler ran");
         assert_eq!(call(SyscallNumber::DMA_ALLOC, 1), Ok(3));
         assert_eq!(call(SyscallNumber::DMA_ALLOC, 64), Ok(3));
+    }
+
+    /// A DMA region's access is read or read-write: anything else is refused
+    /// before the handler runs, so a write the caller never asked to forbid
+    /// cannot be granted by a malformed word.
+    #[test]
+    fn a_dma_access_other_than_read_or_read_write_is_refused_at_dispatch() {
+        let sink = RecordingSink::new();
+        let caps = build_caps(&[CapabilityId::MEM_DMA], &sink);
+        let ctx = CallerContext {
+            task_id: TaskId(7),
+            caps: &caps,
+        };
+        let h = MockHandlers::default();
+        let d = Dispatcher::new(&h, &sink);
+        let call = |access: u64| {
+            let mut args = RawArgs::ZERO;
+            args.0[0] = 3;
+            args.0[1] = 0x1000;
+            args.0[2] = 32;
+            args.0[3] = access;
+            args.0[4] = 0x1000;
+            args.0[5] = 0x2000;
+            d.dispatch(
+                &ctx,
+                u64::from(SyscallNumber::SHM_CREATE_DMA.as_u16()),
+                args,
+            )
+        };
+        for access in [0, 2, 4, u64::from(u32::MAX), 1 << 32 | 1] {
+            assert_eq!(call(access), Err(Errno::OutOfRange), "{access:#x}");
+        }
+        assert_eq!(h.last(), None, "no handler ran");
+        for access in [DmaAccess::Read, DmaAccess::ReadWrite] {
+            assert_eq!(call(u64::from(access.as_u32())), Ok(0));
+            assert_eq!(h.last(), Some("shm_create_dma"));
+        }
     }
 
     #[test]

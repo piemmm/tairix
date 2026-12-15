@@ -485,6 +485,7 @@ impl SyscallHandlers for AcceptingHandlers {
         _handle: u64,
         _len: usize,
         _reach: tairix_abi::driver::DmaReach,
+        _access: tairix_abi::driver::DmaAccess,
         _id_out: u64,
         _device_out: u64,
     ) -> SyscallResult {
@@ -1685,6 +1686,9 @@ const CLOSED_U32_ARGS: &[ClosedArg] = &[
     (SyscallNumber::SHM_CREATE_DMA, 2, |raw| {
         tairix_abi::driver::DmaReach::new(raw).is_some()
     }),
+    (SyscallNumber::SHM_CREATE_DMA, 3, |raw| {
+        tairix_abi::driver::DmaAccess::from_u32(raw).is_some()
+    }),
     (SyscallNumber::CONSOLE_ADOPT, 3, |raw| {
         tairix_abi::driver::DmaReach::new(raw).is_some()
     }),
@@ -2090,12 +2094,16 @@ fn pointer_shaped_user_ptr_inputs_are_handled_deterministically() {
                 }
             }
             // A carve's reach (arg 2, arg 3 for the console's) is one to
-            // 64 address bits.
+            // 64 address bits, and a shared region's access (arg 3) is read
+            // or read-write.
             if matches!(
                 spec.number,
                 SyscallNumber::DMA_ALLOC | SyscallNumber::SHM_CREATE_DMA
             ) {
                 args[2] = 64;
+            }
+            if spec.number == SyscallNumber::SHM_CREATE_DMA {
+                args[3] = u64::from(tairix_abi::driver::DmaAccess::ReadWrite.as_u32());
             }
             if spec.number == SyscallNumber::CONSOLE_ADOPT {
                 args[3] = 64;

@@ -270,7 +270,8 @@ impl<'u> Domain<'u> {
     ///
     /// [`IommuError::OutOfRange`] where this domain does not hold `stream` or
     /// the unit is not inside its master, and the unit's refusal: a stream
-    /// the kernel silenced, or one whose traffic a failed drain left stopped.
+    /// the kernel silenced, or one whose traffic a switch or removal that
+    /// fell short left stopped.
     pub fn confirm(&self, stream: u32) -> Result<(), IommuError> {
         if !self.streams.contains(&stream) {
             return Err(IommuError::OutOfRange);
@@ -280,9 +281,9 @@ impl<'u> Domain<'u> {
     }
 
     /// Map `runs`, largest first, back to back at one IOVA ending at most at
-    /// `limit` (`0` for the domain's whole reach), returning the IOVA. Each
-    /// run lands aligned to its own size, so the unit maps it with the
-    /// largest leaves it has.
+    /// `limit` (`0` for the domain's whole reach), for the device to use as
+    /// `access` says, returning the IOVA. Each run lands aligned to its own
+    /// size, so the unit maps it with the largest leaves it has.
     ///
     /// # Errors
     ///
@@ -290,7 +291,12 @@ impl<'u> Domain<'u> {
     /// unit cannot name, [`IommuError::Exhausted`] when no IOVA below `limit`
     /// is free, the unit's own refusal, or [`IommuError::Unconfirmed`] when a
     /// refused map could not be confirmed gone.
-    pub fn map(&mut self, runs: &[FrameRun], limit: u64) -> Result<u64, IommuError> {
+    pub fn map(
+        &mut self,
+        runs: &[FrameRun],
+        limit: u64,
+        access: Access,
+    ) -> Result<u64, IommuError> {
         let len = self.check_runs(runs)?;
         let order = len
             .div_ceil(IO_PAGE_SIZE)
@@ -304,7 +310,7 @@ impl<'u> Domain<'u> {
             .map_err(|_| IommuError::Exhausted)?;
         let block = self.iova.alloc(order, limit).ok_or(IommuError::Exhausted)?;
         let iova = block.base();
-        if let Err(err) = self.unit.map_runs(self.id, iova, runs, Access::READ_WRITE) {
+        if let Err(err) = self.unit.map_runs(self.id, iova, runs, access) {
             return Err(self.abandon(block, err));
         }
         // Room was reserved above, so the insert cannot allocate.
