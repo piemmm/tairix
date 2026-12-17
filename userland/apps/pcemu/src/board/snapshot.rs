@@ -223,8 +223,9 @@ const REACH: Nanos = NANOS_PER_SEC_U64;
 impl Board {
     /// Whether every device a restore set stands within [`REACH`] of the
     /// planar's time, as a running machine keeps them, and no more bus time
-    /// is owed than [`REACH`] of the processor's clock: a device far behind
-    /// would be caught up over all the time between.
+    /// is owed, DMA transfers not yet charged among it, than [`REACH`] of the
+    /// processor's clock: a device far behind would be caught up over all the
+    /// time between.
     fn within_reach(&self) -> bool {
         let planar = &self.planar;
         let now = planar.now;
@@ -241,6 +242,11 @@ impl Board {
             .as_ref()
             .zip(self.pcb_clock)
             .is_none_or(|(pcb, rate)| near(rate.time_of(pcb.clocks())) && pcb.stolen() <= owed);
+        let transfers = planar
+            .dma
+            .transfers()
+            .checked_mul(super::DMA_CYCLES)
+            .is_some_and(|cycles| cycles <= owed);
         let sound = &planar.sound;
         let fm = sound.fm.as_ref().is_none_or(|fm| mixed(fm.sampled()));
         let dsp = sound.blaster.as_ref().is_none_or(|blaster| {
@@ -251,6 +257,7 @@ impl Board {
         });
         self.stolen <= owed
             && self.held <= owed
+            && transfers
             && pcb
             && near(planar.rendered)
             && pit(planar.pit_tick)

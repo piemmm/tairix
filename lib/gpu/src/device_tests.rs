@@ -1025,6 +1025,24 @@ fn a_deadline_of_zero_or_past_the_device_s_longest_is_refused() {
 }
 
 #[test]
+fn a_submission_overruns_once_the_clock_reaches_its_deadline_even_at_its_end() {
+    let (device, clock) = device();
+    let runaway = context(&device);
+    let (_, slow) = buffer(&runaway, MEBIBYTE);
+    let (_, also) = buffer(&runaway, 64);
+    let mut commands = runaway.command_buffer();
+    commands
+        .fill_buffer(&slow, 0, MEBIBYTE, 1)
+        .expect("recorded");
+    commands.fill_buffer(&also, 0, 64, 1).expect("recorded");
+    // A deadline counted from the clock's last reading saturates at it.
+    clock.now.store(u64::MAX, Ordering::SeqCst);
+    let fence = submit(&queue(&runaway), &commands).expect("admitted");
+    assert_eq!(fence.wait(SECOND), Err(Error::Lost(Loss::Overran)));
+    assert_eq!(runaway.status(), Err(Error::Lost(Loss::Overran)));
+}
+
+#[test]
 fn an_overrunning_submission_loses_its_own_context_and_no_other() {
     let (device, clock) = device();
     let runaway = context(&device);

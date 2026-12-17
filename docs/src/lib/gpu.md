@@ -697,7 +697,7 @@ A job counts its work — the bytes its transfers move, the words over lanes its
 dispatches compute, what locking and resolving each dispatch costs, and the
 words of each record an indirect draw reads — and
 reads the clock each 2<sup>20</sup> of it, stopping before its next piece of
-work once its deadline has passed. Each piece of a dispatch starts from where
+work once the clock reaches its deadline, where the job is answered overran. Each piece of a dispatch starts from where
 the job stood, and the job goes on from the most any piece that claimed
 workgroups left — once one read the clock, which covers where the job stood,
 the others count only their own work — so a job of many small dispatches is

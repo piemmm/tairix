@@ -8,6 +8,15 @@
             "command": "cat \"${CLAUDE_PROJECT_DIR:-.}/.claude/hard-rules.md\""
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "jbcontext hook user-prompt-submit --mode prefetch",
+            "timeout": 180
+          }
+        ]
       }
     ],
     "SessionStart": [
@@ -18,6 +27,26 @@
             "command": "cat \"${CLAUDE_PROJECT_DIR:-.}/.claude/hard-rules.md\""
           }
         ]
+      },
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "jbcontext index --silent --only-incremental",
+            "async": true
+          }
+        ]
+      },
+      {
+        "matcher": "startup|resume",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "jbcontext hook session-start-auth",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "SubagentStart": [
@@ -26,6 +55,23 @@
           {
             "type": "command",
             "command": "python3 -I -c 'import json,sys; print(json.dumps({\"hookSpecificOutput\":{\"hookEventName\":\"SubagentStart\",\"additionalContext\":open(sys.argv[1], encoding=\"utf-8\").read()}}))' \"${CLAUDE_PROJECT_DIR:-.}/.claude/hard-rules.md\""
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "jbcontext index --silent --only-incremental",
+            "async": true
+          },
+          {
+            "type": "command",
+            "command": "jbcontext __session-end",
+            "async": true
           }
         ]
       }

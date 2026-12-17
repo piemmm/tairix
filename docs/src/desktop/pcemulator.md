@@ -718,6 +718,15 @@ behaviour is Rust, reaching DOS only through INT 21h as any program does, its
 state in its own memory, cleared as it starts, since a block holds what its
 last owner left.
 
+A handler such a program installs — the shell's INT 23h and 24h, a resident
+part's hooks — runs each call as a level of its own, three deep with the
+program's main routine while it runs. A level
+whose caller can no longer be waiting is given back as the next call comes:
+its process has ended, another call's registers lie where its caller's did,
+or its caller's stack has unwound past it, as a break leaves them. A call no
+level can take is passed on to the handler a hook took the vector from, and
+a critical error is failed, ignored or aborted as it allows; a break goes on.
+
 - **Starting.** `/P` makes the primary shell, which runs `AUTOEXEC.BAT` from
   the root of the drive DOS booted from, or asks for the date and time
   without one, and never ends; `/C` runs one command and ends with its code;

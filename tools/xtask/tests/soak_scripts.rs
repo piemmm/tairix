@@ -11,7 +11,7 @@ use tairix_fuzzseed::scratch::Scratch;
 /// Lists `STUB_TARGETS` targets for each registry (one by default), fails the
 /// registries `STUB_FAILS` names and lists none for those `STUB_EMPTY` names.
 /// Every other call drains its stdin, as a job reading it would, and is
-/// recorded.
+/// recorded with the build directory and niceness it ran with.
 const STUB_CARGO: &str = r#"#!/bin/sh
 if [ "$1" = xtask ] && [ "$3" = --list ]; then
     case " ${STUB_FAILS-} " in *" $2 "*) exit 3 ;; esac
@@ -24,7 +24,7 @@ if [ "$1" = xtask ] && [ "$3" = --list ]; then
     exit 0
 fi
 cat >/dev/null
-echo "$*" >>"$STUB_CALLS"
+echo "$* [target=${CARGO_TARGET_DIR-} nice=$(nice)]" >>"$STUB_CALLS"
 "#;
 
 /// A scratch checkout, log directory and `cargo` for one run of the script.
@@ -148,16 +148,22 @@ fn a_sequential_job_cannot_swallow_the_rest_of_the_listing() {
     assert!(stdout.contains("2 job(s), 0 failed"), "{stdout}");
 }
 
-/// The seconds of soak.sh's one definition of the scheduled window.
-fn scheduled_window() -> u64 {
+/// The value of soak.sh's one definition of `name`.
+fn defined<T: std::str::FromStr>(name: &str) -> T {
     let script =
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../ci/soak.sh"))
             .expect("soak.sh is readable");
+    let prefix = format!("{name}=");
     script
         .lines()
-        .find_map(|line| line.strip_prefix("scheduled_window="))
+        .find_map(|line| line.strip_prefix(prefix.as_str()))
         .and_then(|value| value.parse().ok())
-        .expect("soak.sh defines the scheduled window")
+        .unwrap_or_else(|| panic!("soak.sh defines {name}"))
+}
+
+/// The seconds of the scheduled window.
+fn scheduled_window() -> u64 {
+    defined("scheduled_window")
 }
 
 /// A scheduled soak runs the one scheduled window, or a shorter window a
@@ -187,4 +193,36 @@ fn a_scheduled_soak_runs_its_window_and_refuses_a_longer_one() {
     assert_eq!(out.status.code(), Some(2), "{stderr}");
     assert!(stderr.contains("scheduled window"), "{stderr}");
     assert_eq!(fixture.calls(), "");
+}
+
+/// The deadline-bound test matrix builds at the soak's own priority in a
+/// build directory of its own, never queued behind the throughput jobs, which
+/// share theirs at the lowest priority.
+#[test]
+fn the_test_matrix_builds_apart_from_the_lowered_throughput_jobs() {
+    let fixture = Fixture::new();
+    let out = fixture.soak(&["all", "--sequential", "--secs", "20"], &[]);
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{stdout}{}", text(&out.stderr));
+    let own = Command::new("nice").output().expect("nice runs");
+    let own: u8 = text(&own.stdout).trim().parse().expect("a niceness");
+    let shared = fixture.path("target");
+    let calls = fixture.calls();
+    let (matrix, throughput): (Vec<&str>, Vec<&str>) = calls
+        .lines()
+        .partition(|call| call.starts_with("xtask test "));
+    assert_eq!(
+        matrix,
+        [format!(
+            "xtask test --qemu --soak --secs 20 [target={}/soak-test nice={own}]",
+            shared.display()
+        )],
+        "{calls}"
+    );
+    assert_eq!(throughput.len(), 4, "{calls}");
+    let nice = (own + defined::<u8>("throughput_nice")).min(19);
+    let lowered = format!("[target={} nice={nice}]", shared.display());
+    for call in throughput {
+        assert!(call.ends_with(&lowered), "{call}");
+    }
 }

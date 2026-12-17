@@ -109,8 +109,8 @@ under the long build budget, so no pass compiles under its own deadline.
 
 The budget has two forms. By default (24 h) or with `--secs N`, each job gets
 the whole budget counted from its own start, so the soak lasts as long as the
-slowest job's build plus the budget — every job compiles behind one build
-lock. `--window N` opens a window as the script starts and hands every job its
+slowest job's build plus the budget — every throughput job compiles behind
+one build lock. `--window N` opens a window as the script starts and hands every job its
 close (`--until`). What a job spends building comes out of the window. Past
 the close no harness starts another iteration, nor a filesystem or generator
 soak another pass, and the test matrix starts another pass only while one as
@@ -151,9 +151,12 @@ licence to tolerate a timeout. Every job fans out to all cores, so running them
 together oversubscribes the host many-fold; the QEMU verticals in the test
 matrix are the ones with a hard wall-clock deadline. The fuzz, proptest,
 fssoak and rngsoak jobs therefore run at a lowered scheduling priority (`nice`)
-and the
-repeated-test matrix at normal priority, so the kernel hands the timed guests
-their cores whenever runnable. If a vertical still cannot make its deadline
+and the repeated-test matrix at normal priority, so the kernel hands the timed
+guests their cores whenever runnable. The matrix also builds in a build
+directory of its own (`soak-test` under `CARGO_TARGET_DIR`): cargo lets one
+build hold a directory at a time, and in the shared one the matrix's builds
+queued behind every throughput job's lowest-priority build until their budget
+ran out. If a vertical still cannot make its deadline
 under this arrangement, the deadline or the test is wrong and is fixed (§7) —
 the scheduling split is not the last word, correctness is.
 

@@ -50,13 +50,56 @@ impl Session {
                     || !(ran.drives[drive] || ran.turning[drive] || ran.loaded.discs[drive])
             })
     }
+
+    /// Whether `reply` is one the machine could give to what was `asked`.
+    fn answers(self, reply: &Reply<'_>, asked: Asked) -> bool {
+        match (reply, asked) {
+            (Reply::Done, Asked::Done(machines)) => machines.include(self.model),
+            (Reply::Snapshot(_), Asked::Snapshot) => true,
+            (Reply::Ran(ran), Asked::Run { cycles, sound }) => {
+                ran.cycles == cycles
+                    && (sound || ran.sound.is_empty())
+                    && ran.sound.len() <= most_samples(cycles, self.timing) * SAMPLE_BYTES
+                    && self.lamps_fit(ran)
+            }
+            (Reply::Media(media), Asked::Media { drives, tape }) => {
+                (tape || media.tape.is_none())
+                    && media.discs.iter().all(|written| {
+                        let drive = written.drive.index();
+                        drives[drive] && self.drives[drive] && written.format.model() == self.model
+                    })
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The machines a request answered by Done can be done to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Machines {
+    /// Whichever the session is.
+    Every,
+    /// The Acorns, whose cassette interface records.
+    Acorn,
+    /// The C64, with its datasette's keys, cartridge port and memory loads.
+    Commodore,
+}
+
+impl Machines {
+    fn include(self, model: Model) -> bool {
+        match self {
+            Self::Every => true,
+            Self::Acorn => model != Model::C64,
+            Self::Commodore => model == Model::C64,
+        }
+    }
 }
 
 /// What was asked, as far as its answer depends on it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Asked {
-    /// Answered by Done or a refusal.
-    Done,
+    /// Answered by Done or a refusal: Done only by these machines.
+    Done(Machines),
     /// A configure, whose Done makes its machine the session's.
     Configure(Session),
     /// A slice of `cycles`, with its sound or without.
@@ -100,13 +143,12 @@ impl Asked {
                 tape: true,
             },
             Request::Configure(configuration) => Self::Configure(Session::of(configuration)),
-            Request::RewindTape
-            | Request::RecordTape(_)
-            | Request::PowerOn
-            | Request::Deck(_)
+            Request::RewindTape | Request::PowerOn => Self::Done(Machines::Every),
+            Request::RecordTape(_) => Self::Done(Machines::Acorn),
+            Request::Deck(_)
             | Request::InsertCartridge(_)
             | Request::RemoveCartridge
-            | Request::LoadProgram(_) => Self::Done,
+            | Request::LoadProgram(_) => Self::Done(Machines::Commodore),
         }
     }
 }
@@ -166,33 +208,22 @@ impl MachineClient {
     pub fn answer<'f>(&mut self, frame: &'f [u8]) -> Result<Reply<'f>, &'static str> {
         let asked = self.asked.take().ok_or("a reply nothing asked for")?;
         let reply = Reply::decode(frame).map_err(|_| "a reply that does not decode")?;
+        // Until a configure is done every other request is refused, and once
+        // one is, a configure of another model is.
         let believed = match (&reply, asked) {
-            (Reply::Refused(_), _)
-            | (Reply::Done, Asked::Done)
-            | (Reply::Snapshot(_), Asked::Snapshot) => true,
+            (Reply::Refused(_), _) => true,
             (Reply::Done, Asked::Configure(session)) => {
-                self.configured = Some(session);
-                true
+                let taken = self
+                    .configured
+                    .is_none_or(|configured| configured.model == session.model);
+                if taken {
+                    self.configured = Some(session);
+                }
+                taken
             }
-            (Reply::Ran(ran), Asked::Run { cycles, sound }) => {
-                ran.cycles == cycles
-                    && (sound || ran.sound.is_empty())
-                    && self.configured.is_some_and(|session| {
-                        ran.sound.len() <= most_samples(cycles, session.timing) * SAMPLE_BYTES
-                            && session.lamps_fit(ran)
-                    })
-            }
-            (Reply::Media(media), Asked::Media { drives, tape }) => {
-                (tape || media.tape.is_none())
-                    && media.discs.iter().all(|written| {
-                        let drive = written.drive.index();
-                        drives[drive]
-                            && self.configured.is_some_and(|session| {
-                                session.drives[drive] && written.format.model() == session.model
-                            })
-                    })
-            }
-            _ => false,
+            _ => self
+                .configured
+                .is_some_and(|session| session.answers(&reply, asked)),
         };
         if believed {
             Ok(reply)

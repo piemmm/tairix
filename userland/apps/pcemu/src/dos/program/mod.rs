@@ -19,7 +19,11 @@ pub mod walk;
 pub use dos::{answer_key, hand_back, say, say_console, say_error, Int, Key, Line, ENDED};
 pub use table::Id;
 
+use super::data;
+use super::device::extended;
 use super::engine::Saved;
+use super::fs::critical;
+use super::memory::psp;
 use super::rom::entry;
 use crate::asm::{Asm, AsmError, Reg16};
 use crate::bios::guest::Guest;
@@ -38,6 +42,25 @@ const fn slot(reg: Saved) -> u16 {
         _ => reg as u16,
     };
     n * 2
+}
+
+/// A handler a program installs: the root each call begins, and how a call
+/// is answered when the program can hold no root for it.
+pub struct Handler {
+    pub root: Frame,
+    pub refused: Refused,
+}
+
+/// How a handler's call is answered with no root to be had for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// Returned to its caller as it came: a Ctrl+C goes on unbroken.
+    AsItCame,
+    /// As a critical error is by [`Program::fail_critical`].
+    FailCritical,
+    /// Passed on to the handler before the program's, whose address lies at
+    /// this offset of its memory.
+    PassOn(u16),
 }
 
 /// Frames a program holds.
@@ -72,9 +95,9 @@ pub mod at {
     /// Set by a handler abandoning the main root's work for it to resume.
     pub const ABANDON: u16 = 0x133;
     /// A record a root: where its caller's registers lie, the ROM entry it
-    /// returns through, the frame it is.
+    /// returns through, the process it serves, the frame it is.
     pub const RECORDS: u16 = 0x134;
-    pub const RECORD: u16 = 8;
+    pub const RECORD: u16 = 10;
     /// The registers each root's last DOS call returned, in
     /// [`super::Returned`] order.
     pub const RESULTS: u16 = RECORDS + LEVELS as u16 * RECORD;
@@ -83,7 +106,7 @@ pub mod at {
     /// handler of the program last failed a call for.
     pub const CRITICAL: u16 = RESULTS + LEVELS as u16 * RESULT;
     /// The frames.
-    pub const FRAMES: u16 = 0x180;
+    pub const FRAMES: u16 = (CRITICAL + 1).next_multiple_of(16);
     /// A stack a root.
     pub const STACKS: u16 = FRAMES + super::DEPTH as u16 * FRAME;
     pub const STACK: u16 = 0x200;
@@ -113,10 +136,13 @@ pub enum Returned {
 }
 
 /// A root's record's fields.
-mod record {
+pub(crate) mod record {
     pub const CALLER: u16 = 0;
     pub const EXIT: u16 = 4;
-    pub const ROOT: u16 = 6;
+    /// The process current as it began: DOS's current PSP.
+    pub const PROCESS: u16 = 6;
+    pub const ROOT: u16 = 8;
+    const _: () = assert!(ROOT < super::at::RECORD);
 }
 
 /// A program routine: a step the program host runs each time the routine
@@ -326,27 +352,60 @@ impl Program<'_, '_> {
     /// A register of the running handler's caller, as its stub saved it.
     pub fn caller(&mut self, reg: Saved) -> u16 {
         let frame = self.caller_frame();
-        self.g
-            .read16(frame.segment, frame.offset.wrapping_add(slot(reg)))
+        self.saved(frame, reg)
     }
 
     /// Sets a register the running handler's caller gets back.
     pub fn set_caller(&mut self, reg: Saved, value: u16) {
         let frame = self.caller_frame();
+        self.set_saved(frame, reg, value);
+    }
+
+    /// `reg` of the caller whose registers a handler's stub saved at `frame`.
+    fn saved(&mut self, frame: Far, reg: Saved) -> u16 {
+        self.g
+            .read16(frame.segment, frame.offset.wrapping_add(slot(reg)))
+    }
+
+    fn set_saved(&mut self, frame: Far, reg: Saved, value: u16) {
         self.g
             .write16(frame.segment, frame.offset.wrapping_add(slot(reg)), value);
     }
 
-    /// Begins `root`, returning to `caller`'s registers through `exit` once
-    /// it is done; with no level or frame left for it, it is refused at
-    /// once.
-    fn begin(&mut self, root: &Frame, caller: Option<(Far, u16)>) {
+    /// From an INT 24h handler: the critical error answered, the call
+    /// failed, or ignored where a failure may not be, or aborted where
+    /// neither may. The device's error is kept at [`at::CRITICAL`], since
+    /// the call's own reports only that the handler failed it.
+    pub fn fail_critical(&mut self) {
+        let frame = self.caller_frame();
+        self.fail_critical_at(frame);
+    }
+
+    /// The same for the critical error whose caller's registers lie at
+    /// `frame`.
+    fn fail_critical_at(&mut self, frame: Far) {
+        let flags = self.saved(frame, Saved::Ax).to_le_bytes()[1];
+        let failed = extended(self.saved(frame, Saved::Di)).to_le_bytes()[0];
+        self.set8(at::CRITICAL, failed);
+        let action = if flags & critical::FAIL != 0 {
+            critical::ACTION_FAIL
+        } else if flags & critical::IGNORE != 0 {
+            critical::ACTION_IGNORE
+        } else {
+            critical::ACTION_ABORT
+        };
+        self.set_saved(frame, Saved::Ax, u16::from_le_bytes([action, flags]));
+    }
+
+    /// Begins and runs `root`, returning to `caller`'s registers through
+    /// `exit` once it is done: whether a level and a frame were free for it.
+    fn begin(&mut self, root: &Frame, caller: Option<(Far, u16)>) -> bool {
         if let Some((frame, _)) = caller {
-            self.drop_unwound(root, frame);
+            self.drop_dead(root, frame);
         }
         let (roots, depth) = (self.get8(at::ROOTS), self.get8(at::DEPTH));
         if roots >= LEVELS || depth >= DEPTH {
-            return self.refuse(caller);
+            return false;
         }
         self.set8(at::ROOTS, roots + 1);
         self.set8(at::DEPTH, depth + 1);
@@ -355,22 +414,81 @@ impl Program<'_, '_> {
         self.set_far(at, frame);
         let at = self.record(record::EXIT);
         self.set16(at, exit);
+        let process = self.current_process();
+        let at = self.record(record::PROCESS);
+        self.set16(at, process);
         let at = self.record(record::ROOT);
         self.set8(at, depth);
         self.store(depth, root);
         frames::run(self);
+        true
     }
 
-    /// A root that cannot be held: a handler returns to its caller as it
-    /// came, and a program with no room to start says so and ends.
-    fn refuse(&mut self, caller: Option<(Far, u16)>) {
-        match caller {
-            Some((frame, exit)) => {
-                self.g.set_stack(frame.segment, frame.offset);
-                self.g.jump(ROM, exit);
+    /// A handler's call no root could be held for, its caller's registers at
+    /// `frame`, answered as `refused` says.
+    fn refuse(&mut self, frame: Far, refused: Refused) {
+        match refused {
+            Refused::PassOn(previous) => {
+                let to = self.get_far(previous);
+                if to != Far::default() {
+                    return self.pass_on(frame, to);
+                }
             }
-            None => self.g.jump(ROM, entry::PROGRAM_REFUSED),
+            Refused::FailCritical => self.fail_critical_at(frame),
+            Refused::AsItCame => {}
         }
+        self.g.set_stack(frame.segment, frame.offset);
+        self.g.jump(ROM, entry::PROGRAM_EXIT);
+    }
+
+    /// The call whose caller's registers lie at `frame` taken to the handler
+    /// at `to` as though the program had never hooked it: the registers as
+    /// they came, the stack down to the interrupt's return.
+    fn pass_on(&mut self, frame: Far, to: Far) {
+        for (reg, saved) in [
+            (Reg16::Ax, Saved::Ax),
+            (Reg16::Bx, Saved::Bx),
+            (Reg16::Cx, Saved::Cx),
+            (Reg16::Dx, Saved::Dx),
+            (Reg16::Si, Saved::Si),
+            (Reg16::Di, Saved::Di),
+            (Reg16::Bp, Saved::Bp),
+        ] {
+            let value = self.saved(frame, saved);
+            self.g.set_r16(reg, value);
+        }
+        for (seg, saved) in [(Seg::Ds, Saved::Ds), (Seg::Es, Saved::Es)] {
+            let value = self.saved(frame, saved);
+            self.g.regs_mut().set_sreg(seg, value);
+        }
+        self.g
+            .set_stack(frame.segment, frame.offset.wrapping_add(slot(Saved::Ip)));
+        self.g.jump(to.segment, to.offset);
+    }
+
+    /// DOS's current process.
+    fn current_process(&mut self) -> u16 {
+        self.g.read16(data::SEGMENT, data::SDA + data::sda::PSP)
+    }
+
+    /// Whether `process` is the current process or one of those it descends
+    /// from, which alone are still waiting on a call.
+    fn lives(&mut self, process: u16) -> bool {
+        let mut at = self.current_process();
+        // Each segment is visited at most once by a chain that does not loop,
+        // so this many steps end any chain; one that loops is taken to hold
+        // the process, so no root is dropped on garbage.
+        for _ in 0..=u16::MAX {
+            if at == process {
+                return true;
+            }
+            let parent = self.g.read16(at, psp::PARENT);
+            if parent == at || parent == 0 {
+                return false;
+            }
+            at = parent;
+        }
+        true
     }
 
     /// Drops the running root's frames.
@@ -413,21 +531,27 @@ impl Program<'_, '_> {
     }
 
     /// A handler about to begin `root` for a caller whose registers lie at
-    /// `caller`: an earlier call of the same handler whose caller lay on
-    /// that stack no deeper can no longer be waiting, for the stack has
-    /// unwound past it — its work was abandoned under it, as a break
-    /// abandons the program it interrupts. That root and every one above
-    /// it are dropped, so a resident program's levels are never used up by
-    /// calls that will not come back.
-    fn drop_unwound(&mut self, root: &Frame, caller: Far) {
+    /// `caller`: the first earlier handler's root that can no longer be
+    /// waiting is dropped, and every root above it, which began within its
+    /// call. A root's work is abandoned under it — as a break abandons the
+    /// program it interrupts — once the process it served has ended, once
+    /// another call's registers are saved where its caller's were, or, for
+    /// the same handler, once its caller's stack has unwound past it; so a
+    /// resident program's levels are never used up by calls that will not
+    /// come back.
+    fn drop_dead(&mut self, root: &Frame, caller: Far) {
         let roots = self.get8(at::ROOTS).min(LEVELS);
         for level in 0..roots {
+            if self.get16(Self::record_at(level, record::EXIT)) == 0 {
+                continue;
+            }
             let earlier = self.get_far(Self::record_at(level, record::CALLER));
-            let handled = self.get16(Self::record_at(level, record::EXIT)) != 0;
             let depth = self.get8(Self::record_at(level, record::ROOT)).min(DEPTH);
-            let unwound =
-                handled && earlier.segment == caller.segment && earlier.offset <= caller.offset;
-            if unwound && self.load(depth).is_some_and(|frame| frame.id == root.id) {
+            let unwound = earlier.segment == caller.segment
+                && earlier.offset <= caller.offset
+                && self.load(depth).is_some_and(|frame| frame.id == root.id);
+            let process = self.get16(Self::record_at(level, record::PROCESS));
+            if earlier == caller || unwound || !self.lives(process) {
                 self.set8(at::DEPTH, depth);
                 self.set8(at::ROOTS, level);
                 return;
@@ -543,13 +667,13 @@ fn needs(number: u16) -> Option<u16> {
 pub fn start(g: &mut Guest<'_>) {
     let own = g.seg(Seg::Ds);
     let number = g.r16(Reg16::Ax);
-    let top = g.read16(own, super::memory::psp::TOP);
+    let top = g.read16(own, psp::TOP);
     let fits =
         needs(number).is_some_and(|paragraphs| top.wrapping_sub(own) >= paragraphs && top > own);
     let root = table::main(number).filter(|_| fits);
     let mut p = Program { g, own };
     let (Some(root), Some(state)) = (root, table::state_len(number)) else {
-        return p.refuse(None);
+        return p.g.jump(ROM, entry::PROGRAM_REFUSED);
     };
     // A block holds what its last owner left: the state starts empty.
     let end = u32::from(at::STATE) + u32::from(state);
@@ -560,7 +684,9 @@ pub fn start(g: &mut Guest<'_>) {
     p.set8(at::DEPTH, 0);
     p.set8(at::ROOTS, 0);
     p.set8(at::ABANDON, 0);
-    p.begin(&root, None);
+    if !p.begin(&root, None) {
+        p.g.jump(ROM, entry::PROGRAM_REFUSED);
+    }
 }
 
 /// A guest call a routine made has returned: the registers it returned are
@@ -587,9 +713,11 @@ pub fn handler(g: &mut Guest<'_>, n: u16) {
     let caller = Far::new(g.seg(Seg::Ss), g.r16(Reg16::Sp));
     let mut p = Program { g, own };
     let number = p.get8(at::NUMBER);
-    match table::handler(number, n) {
-        Some(root) => p.begin(&root, Some((caller, entry::PROGRAM_EXIT))),
-        None => p.refuse(Some((caller, entry::PROGRAM_EXIT))),
+    let Some(handler) = table::handler(number, n) else {
+        return p.refuse(caller, Refused::AsItCame);
+    };
+    if !p.begin(&handler.root, Some((caller, entry::PROGRAM_EXIT))) {
+        p.refuse(caller, handler.refused);
     }
 }
 
@@ -629,3 +757,7 @@ pub fn image(number: u16) -> Result<Vec<u8>, AsmError> {
 pub const fn handler_entry(n: u16) -> u16 {
     at::HANDLERS + n * at::HANDLER_STRIDE
 }
+
+#[cfg(test)]
+#[path = "program_tests.rs"]
+mod tests;

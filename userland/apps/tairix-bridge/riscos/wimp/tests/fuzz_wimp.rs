@@ -15,6 +15,8 @@
 //!
 //! * nothing panics, and every refusal is a value, a pointer off memory
 //!   aborting as it does on RISC OS;
+//! * a mode change is refused only for the screen memory it cannot take
+//!   from a slot grown over the free pool;
 //! * `Wimp_SlotSize` still answers: the current slot the space below the
 //!   memory limit, the next a whole number of pages;
 //! * the module, re-initialised after a run, holds none of the RMA it took,
@@ -29,6 +31,7 @@ use tairix_fuzzseed::Prng;
 use tairix_riscos_filing::session::{command, session, Session, Setup, DISC, SLOT_BYTES};
 use tairix_riscos_kernel::input::InputEvent;
 use tairix_riscos_kernel::memory::layout::APPLICATION;
+use tairix_riscos_kernel::memory::AreaError;
 use tairix_riscos_kernel::os::{Fail, Regs, Unwind};
 use tairix_riscos_kernel::swi::os::{GET_ENV, WRITE_C};
 use tairix_riscos_kernel::swi::{chunk, wimp, X};
@@ -254,6 +257,24 @@ fn answering(session: &mut Session) {
     );
 }
 
+/// Whether the error at `block` is one the screen's growth meets: the memory
+/// it needs taken by the running application, or not to be moved.
+fn screen_memory_refused(session: &mut Session, block: u32) -> bool {
+    let number = session
+        .kernel
+        .os()
+        .read_word(block)
+        .expect("the error block");
+    [
+        AreaError::Application,
+        AreaError::NotAllMoved,
+        AreaError::ApplicationInUse,
+    ]
+    .iter()
+    .filter_map(|refusal| refusal.number_and_token())
+    .any(|(refused, _)| refused == number)
+}
+
 /// `*IconSprites`'s tail: one of [`FILES`], quoted or not, or hostile words.
 fn sprite_file_tail(rng: &mut Prng) -> String {
     match rng.below(4) {
@@ -289,8 +310,16 @@ fn run(rng: &mut Prng) {
             };
             let _ = command(&mut session.kernel.os(), &line);
         } else if draw < 5 {
-            for byte in [22, MODES[rng.below(MODES.len())]] {
-                call(&mut session, WRITE_C, &[byte]).expect("a mode");
+            let mode = MODES[rng.below(MODES.len())];
+            for byte in [22, mode] {
+                match call(&mut session, WRITE_C, &[byte]) {
+                    Ok(_) => {}
+                    Err(Fail::Error(block)) => assert!(
+                        screen_memory_refused(&mut session, block),
+                        "mode {mode} refused for another reason"
+                    ),
+                    Err(Fail::Unwind(unwind)) => panic!("mode {mode} unwound: {unwind:?}"),
+                }
             }
         } else {
             let swi = chunk::WIMP + rng.next_u32() % SWIS;

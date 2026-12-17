@@ -286,6 +286,12 @@ impl Dma {
         core::mem::take(&mut self.transfers)
     }
 
+    /// The device transfers made since last asked, left to be asked for.
+    #[must_use]
+    pub const fn transfers(&self) -> u64 {
+        self.transfers
+    }
+
     /// Advances channel `n` by up to `transfers` transfers, as many as come
     /// before a terminal count that masks the channel. Returns the transfers
     /// made and whether a terminal count was reached.

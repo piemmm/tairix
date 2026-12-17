@@ -13,7 +13,8 @@
 #
 # Each job's budget counts from its own start (24 h, or `--secs N`), so the
 # soak outlasts it by however long the slowest job waited to be built — every
-# job compiles behind one build lock. `--window N` instead hands every job the
+# throughput job compiles behind one build lock, the test matrix in a build
+# directory of its own. `--window N` instead hands every job the
 # close of a window opened as this script starts (`--until`): builds come out
 # of it, and no job starts soaking work past it. What is in flight at the close
 # still finishes; tools/ci/README.md says what that can be. `--scheduled` is
@@ -183,14 +184,16 @@ job_pids=()
 # possible yield.
 throughput_nice=19
 
-# launch_raw <niceness|-> <label> <xtask-args...>: start (or, when
-# --sequential, run) one `cargo xtask <args...>` job, logging to
+# launch_raw <niceness|-> <target-dir|-> <label> <xtask-args...>: start (or,
+# when --sequential, run) one `cargo xtask <args...>` job, logging to
 # "$soak_dir/<label>.log". A numeric <niceness> runs the job at that lowered
-# scheduling priority (via `nice`); `-` runs it at normal priority.
+# scheduling priority (via `nice`), a <target-dir> builds it there rather than
+# in the shared build directory, and `-` leaves either as it is.
 launch_raw() {
     local niceness="$1"
-    local label="$2"
-    shift 2
+    local target_dir="$2"
+    local label="$3"
+    shift 3
     local logf="$soak_dir/$label.log"
     echo "soak: $label -> $logf"
     job_labels+=("$label")
@@ -198,11 +201,12 @@ launch_raw() {
     if [ "$dry_run" -eq 1 ]; then
         return 0
     fi
-    # Prefix `nice -n <niceness>` for the deadline-free throughput soaks so
-    # they yield CPU to the hard-deadline QEMU test matrix (see the header).
     local run_prefix=()
+    if [ "$target_dir" != "-" ]; then
+        run_prefix+=(env "CARGO_TARGET_DIR=$target_dir")
+    fi
     if [ "$niceness" != "-" ]; then
-        run_prefix=(nice -n "$niceness")
+        run_prefix+=(nice -n "$niceness")
     fi
     # A job's stdin is /dev/null: a sequential job would otherwise read the
     # rest of the listing the launch loop is reading.
@@ -222,7 +226,7 @@ launch_raw() {
 # `$throughput_nice` priority.
 launch() {
     local label="$1" subcmd="$2" target="$3"
-    launch_raw "$throughput_nice" "$label" "$subcmd" --soak --target "$target" \
+    launch_raw "$throughput_nice" - "$label" "$subcmd" --soak --target "$target" \
         ${budget_args[@]+"${budget_args[@]}"}
 }
 
@@ -259,9 +263,13 @@ done
 # (host + the bare-metal QEMU verticals) for the soak's budget. `cargo xtask
 # test` owns the repeat loop, so the budget covers the matrix as a unit.
 # The test matrix runs at normal priority (`-`): it is the deadline-bound job
-# the throughput soaks above yield to.
+# the throughput soaks above yield to. It builds in a directory of its own, as
+# cargo lets one build at a time hold a build directory: in the shared one its
+# builds queued behind every throughput job's, each crawling at the lowest
+# priority, and ran out of their budget waiting.
 if [ "$kind" = "all" ] || [ "$kind" = "test" ]; then
-    launch_raw - "test" test --qemu --soak ${budget_args[@]+"${budget_args[@]}"}
+    matrix_target="${CARGO_TARGET_DIR:-$TAIRIX_CI_REPO/target}/soak-test"
+    launch_raw - "$matrix_target" "test" test --qemu --soak ${budget_args[@]+"${budget_args[@]}"}
 fi
 
 if [ "$dry_run" -eq 1 ]; then

@@ -106,10 +106,12 @@ the worker. A collect reaches only the drives it names, so a disc with no file
 to go back to stays unsaved until it is taken out.
 
 The owner's `MachineClient` asks one request at a time and believes a reply
-only when it answers what was asked within what that could produce — a slice's
-sound within the machine's own second, and lamps, a letter case and media only
-of the model and the drives it has; one that does not condemns the worker,
-which is replaced. Every message is decoded
+only when it answers what was asked within what that could produce — nothing
+but a refusal or its own configure's Done before the worker is configured, no
+other model's configure after, a Done only from a model that does what was
+asked, a slice's sound within the machine's own second, and lamps, a letter
+case and media only of the model and the drives it has; one that does not
+condemns the worker, which is replaced. Every message is decoded
 whole against fixed bounds and is the one encoding of what it decodes to.
 
 A window drives its worker over `tairix_openmicro::worker::Link`: the

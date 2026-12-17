@@ -10,10 +10,12 @@
 //!   exactly one reply that decodes, and the session goes on;
 //! * the owner's client believes the worker's answer to whatever it asked;
 //!   and
-//! * whatever frame reaches the client, it never panics, and believes a
-//!   slice only of the length asked, carrying sound only when asked and the
-//!   lamps and media only of the machine configured: its model's lights, and
-//!   discs only of the drives it has.
+//! * whatever frame reaches the client, it never panics, and believes
+//!   nothing but a refusal or its configure's Done before the worker is
+//!   configured, no other model's configure after, a Done only from a model
+//!   that does what was asked, a slice only of the length asked, carrying
+//!   sound only when asked and the lamps and media only of the machine
+//!   configured: its model's lights, and discs only of the drives it has.
 //!
 //! Inputs are drawn from a per-run-seeded `Prng`; the smoke sweep runs on a
 //! plain `cargo test` and `cargo xtask fuzz --soak` extends it to a
@@ -416,6 +418,28 @@ fn mutations(
                         marked[drive] && drives[drive] && written.format.model() == model
                     }),
                 "a collect believed only of the drives it marks and the machine has"
+            );
+        }
+        (Ok(Reply::Media(_) | Reply::Snapshot(_)), _) => {
+            session.expect("media and snapshots believed only once configured");
+        }
+        (Ok(Reply::Done), Request::Configure(configuration)) => assert!(
+            session.is_none_or(|(model, _)| model == configuration.model()),
+            "another model's configure never believed"
+        ),
+        (Ok(Reply::Done), request) => {
+            let (model, _) = session.expect("a Done believed only once configured");
+            let commodore = model == Model::C64;
+            assert!(
+                match request {
+                    Request::RecordTape(_) => !commodore,
+                    Request::Deck(_)
+                    | Request::InsertCartridge(_)
+                    | Request::RemoveCartridge
+                    | Request::LoadProgram(_) => commodore,
+                    _ => true,
+                },
+                "a Done believed only from a model that does {request:?}"
             );
         }
         _ => {}

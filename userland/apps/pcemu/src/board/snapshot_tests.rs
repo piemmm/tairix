@@ -103,6 +103,19 @@ fn a_board_owed_bus_time_past_a_second_or_its_devices_far_behind_is_refused() {
         Err(Torn::Malformed),
         "two seconds of bus"
     );
+    let mut transferred = Board::new(&config).unwrap();
+    transferred.settle(2 * NANOS_PER_SEC_U64);
+    let second = transferred.clock.rate().ticks_at(NANOS_PER_SEC_U64);
+    crate::chips::dma::testing::program(&mut transferred.planar.dma, 1, 0x58, 0x10, 1);
+    let mut memory = crate::chips::dma::testing::Flat::new();
+    for _ in 0..=second / crate::board::DMA_CYCLES {
+        transferred.planar.dma.serve(1, &mut memory, 0).unwrap();
+    }
+    assert_eq!(
+        takes(&transferred, &config),
+        Err(Torn::Malformed),
+        "a second of DMA transfers not yet charged"
+    );
     let mut ahead = Board::new(&config).unwrap();
     ahead.settle(2 * NANOS_PER_SEC_U64);
     ahead.planar.now = 4 * NANOS_PER_SEC_U64;

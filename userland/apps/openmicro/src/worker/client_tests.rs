@@ -6,7 +6,8 @@ use super::*;
 use crate::machine::c64::{sid, Standard};
 use crate::machine::LetterCase;
 use crate::worker::protocol::{
-    Configuration, DiscFormat, Lights, Loaded, Media, Ran, Refusal, Slot, Written, ROW_MAP, SLOTS,
+    Configuration, DeckKey, DiscFormat, Lights, Loaded, Media, Ran, Refusal, Slot, Written,
+    ROW_MAP, SLOTS,
 };
 use tairix_dfs::image::Layout;
 
@@ -86,7 +87,7 @@ const RUN: Request<'static> = Request::Run {
 
 #[test]
 fn one_request_waits_for_its_answer_at_a_time() {
-    let mut client = MachineClient::new();
+    let mut client = configured(Model::ModelB);
     assert!(client.is_idle());
     client.ask(&Request::PowerOn).expect("idle");
     assert_eq!(
@@ -177,6 +178,79 @@ fn a_reply_is_believed_only_if_it_answers_what_was_asked() {
     );
     sent(&mut client, &Request::PowerOn);
     assert!(client.answer(&[0xEE]).is_err(), "no such reply");
+}
+
+#[test]
+fn before_a_configure_only_a_refusal_is_believed_and_after_one_no_other_model() {
+    let unconfigured: [(Request<'_>, Vec<u8>); 5] = [
+        (Request::PowerOn, Reply::Done.encode()),
+        (Request::RewindTape, Reply::Done.encode()),
+        (Request::TakeSnapshot, Reply::Snapshot(&[]).encode()),
+        (
+            Request::CollectDiscs([true; 2]),
+            Reply::Media(Media::default()).encode(),
+        ),
+        (Request::EjectTape, Reply::Media(Media::default()).encode()),
+    ];
+    for (request, reply) in unconfigured {
+        let mut client = MachineClient::new();
+        sent(&mut client, &request);
+        assert!(client.answer(&reply).is_err(), "{request:?}");
+        sent(&mut client, &request);
+        assert!(client
+            .answer(&Reply::Refused(Refusal::Unconfigured).encode())
+            .is_ok());
+    }
+
+    let commodore_only = [
+        Request::Deck(DeckKey::Play),
+        Request::InsertCartridge(&[]),
+        Request::RemoveCartridge,
+        Request::LoadProgram(&[]),
+    ];
+    for (model, acorn) in [
+        (Model::ModelB, true),
+        (Model::Electron, true),
+        (Model::C64, false),
+    ] {
+        let mut client = configured(model);
+        for request in &commodore_only {
+            sent(&mut client, request);
+            assert_eq!(
+                client.answer(&Reply::Done.encode()).is_ok(),
+                !acorn,
+                "{model:?} {request:?}"
+            );
+        }
+        sent(&mut client, &Request::RecordTape(true));
+        assert_eq!(
+            client.answer(&Reply::Done.encode()).is_ok(),
+            acorn,
+            "{model:?} records"
+        );
+        sent(&mut client, &Request::PowerOn);
+        assert!(
+            client.answer(&Reply::Done.encode()).is_ok(),
+            "{model:?} powers on"
+        );
+    }
+
+    let mut client = configured(Model::ModelB);
+    sent(&mut client, &configure(Model::C64));
+    assert!(
+        client.answer(&Reply::Done.encode()).is_err(),
+        "another model"
+    );
+    sent(&mut client, &Request::LoadProgram(&[]));
+    assert!(
+        client.answer(&Reply::Done.encode()).is_err(),
+        "still a Model B"
+    );
+    sent(&mut client, &configure(Model::ModelB));
+    assert!(
+        client.answer(&Reply::Done.encode()).is_ok(),
+        "the same model again"
+    );
 }
 
 #[test]

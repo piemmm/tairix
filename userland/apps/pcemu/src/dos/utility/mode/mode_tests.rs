@@ -5,7 +5,7 @@ use super::parse::{baud_of, request, Adjust, Device, Display, Framing, Problem, 
 use super::{at, retry, text};
 use crate::asm::Reg16;
 use crate::cpu::Bus;
-use crate::dos::harness::{self, screen, settle, type_ahead};
+use crate::dos::harness::{self, peek16, screen, settle, type_ahead};
 use crate::dos::utility::tests::{run, with_utilities, with_utilities_on};
 use crate::machine::{Machine, Template};
 use alloc::vec::Vec;
@@ -233,10 +233,6 @@ fn mode_says_its_problems_as_dos_does() {
         Problem::Said(text::NEED_BAUD).text(),
         b"\r\nBaud rate required\r\n"
     );
-}
-
-fn peek16(m: &Machine, at: u32) -> u16 {
-    u16::from_le_bytes([m.board().peek(at), m.board().peek(at + 1)])
 }
 
 /// Interrupt `vector`'s handler: its segment and offset.

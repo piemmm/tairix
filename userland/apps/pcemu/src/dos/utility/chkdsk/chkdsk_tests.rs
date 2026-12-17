@@ -700,6 +700,51 @@ fn ctrl_c_at_a_question_ends_chkdsk_writing_nothing() {
 }
 
 #[test]
+fn ctrl_c_at_questions_doskey_edits_leaves_it_editing_the_shells_lines() {
+    let (disk, _) = with_lost_chains();
+    let mut m = disk.boot();
+    assert!(run(&mut m, "doskey").contains("DOSKey installed."));
+    // Each nested shell loads CHKDSK higher, so each break leaves DOSKEY's
+    // edit under a caller of its own, more of them than it has levels.
+    for line in [
+        "chkdsk b: /f",
+        "command /c chkdsk b: /f",
+        "command /c command /c chkdsk b: /f",
+        "command /c command /c command /c chkdsk b: /f",
+    ] {
+        typed(&mut m, "cls");
+        typed(&mut m, line);
+        assert!(
+            screen(&m).contains("Convert lost chains to files (Y/N)?"),
+            "{line}:\n{}",
+            screen(&m)
+        );
+        crate::dos::harness::control(&mut m, crate::dos::harness::C);
+        crate::dos::harness::settle(&mut m);
+        assert!(
+            screen(&m).trim_end().ends_with("A:\\>"),
+            "the prompt comes back, nothing run again:\n{}",
+            screen(&m)
+        );
+    }
+    let text = run(&mut m, "echo still editing");
+    assert!(text.contains("\nstill editing\n"), "{text}");
+    key(&mut m, 0x48);
+    assert!(
+        screen(&m).trim_end().ends_with("A:\\>echo still editing"),
+        "DOSKEY recalls the line:\n{}",
+        screen(&m)
+    );
+}
+
+/// Presses the key of scan code `code`.
+fn key(m: &mut Machine, code: u8) {
+    let scan = crate::chips::keyboard::Scan::plain(code);
+    crate::dos::harness::press(m, &[(scan, true), (scan, false)]);
+    crate::dos::harness::settle(m);
+}
+
+#[test]
 fn an_answer_the_input_cannot_give_ends_chkdsk() {
     let (disk, _) = with_lost_chains();
     let mut m = disk.boot();

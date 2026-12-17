@@ -618,7 +618,8 @@ pub(crate) enum Outcome {
 
 /// The work a job, or a piece of one of its dispatches, has done since it
 /// last read the clock, whether it has read it, and the flag that stops the
-/// job and every piece once the deadline has passed or a piece has faulted.
+/// job and every piece once the clock reaches the deadline, where the model
+/// answers a job overran, or a piece has faulted.
 /// Each piece starts from what the job had counted, and the job goes on from
 /// the most any piece that claimed workgroups left uncounted — where one read
 /// the clock, counting of the others only what they did after the job's
@@ -652,7 +653,7 @@ impl Meter<'_> {
         }
         self.unchecked = 0;
         self.read = true;
-        if self.clock.now_ns() > self.deadline {
+        if self.clock.now_ns() >= self.deadline {
             self.stop.store(true, Ordering::Relaxed);
         }
         !self.stop.load(Ordering::Relaxed)

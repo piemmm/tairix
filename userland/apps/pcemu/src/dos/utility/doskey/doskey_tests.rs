@@ -4,7 +4,8 @@
 
 use super::*;
 use crate::chips::keyboard::Scan;
-use crate::dos::harness::{control, press, screen, settle, type_ahead, typed, C};
+use crate::cpu::Bus;
+use crate::dos::harness::{control, peek16, press, screen, settle, type_ahead, typed, C};
 use crate::dos::utility::tests::{run, with_utilities};
 use crate::machine::Machine;
 use alloc::string::String;
@@ -258,5 +259,67 @@ fn breaks_never_use_up_the_resident_copys_levels() {
         last_line(&m).ends_with(">echo kept"),
         "each break's call dropped, DOSKEY still answering:\n{}",
         screen(&m)
+    );
+}
+
+#[test]
+fn breaks_at_nested_shells_prompts_leave_macros_expanding() {
+    let mut m = installed();
+    typed(&mut m, "doskey hi=echo macro ran");
+    // A break at a prompt leaves DOSKEY's read under that shell's caller,
+    // which only the shell's next line read reaches again, a macro's own.
+    for nested in ["command", "command"] {
+        control(&mut m, C);
+        settle(&mut m);
+        typed(&mut m, nested);
+    }
+    control(&mut m, C);
+    settle(&mut m);
+    typed(&mut m, "hi");
+    assert!(screen(&m).contains("\nmacro ran\n"), "{}", screen(&m));
+}
+
+#[test]
+fn a_call_no_level_can_take_is_passed_on_to_the_handler_before() {
+    use crate::dos::program::{at, record, LEVELS};
+    use crate::frames::Far;
+    let mut m = installed();
+    typed(&mut m, "echo before");
+    // A pause reads its key without DOSKEY, which then holds no call.
+    typed(&mut m, "pause");
+    assert!(last_line(&m).starts_with("Press any key"), "{}", screen(&m));
+    let doskey = u32::from(peek16(&m, 0x2F * 4 + 2)) * 16;
+    let shell =
+        crate::dos::harness::kernel16(&m, crate::dos::data::SDA + crate::dos::data::sda::PSP);
+    let mut poke = |at: u32, bytes: &[u8]| {
+        for (n, &byte) in (0..).zip(bytes) {
+            m.board_mut().write(at + n, byte, 0);
+        }
+    };
+    // Every level held for a live process, by callers no new call is made by.
+    for level in 0..LEVELS {
+        let held = doskey + u32::from(at::RECORDS + u16::from(level) * at::RECORD);
+        let caller = Far::new(1 + u16::from(level), 0x100);
+        poke(
+            held + u32::from(record::CALLER),
+            &caller.offset.to_le_bytes(),
+        );
+        poke(
+            held + u32::from(record::CALLER) + 2,
+            &caller.segment.to_le_bytes(),
+        );
+        let exit = crate::dos::rom::entry::PROGRAM_EXIT;
+        poke(held + u32::from(record::EXIT), &exit.to_le_bytes());
+        poke(held + u32::from(record::PROCESS), &shell.to_le_bytes());
+        poke(held + u32::from(record::ROOT), &[level]);
+    }
+    poke(doskey + u32::from(at::DEPTH), &[LEVELS]);
+    poke(doskey + u32::from(at::ROOTS), &[LEVELS]);
+    keyed(&mut m, " ");
+    typed(&mut m, "echo passed on");
+    let text = screen(&m);
+    assert!(
+        text.contains("\npassed on\n") && text.matches("\nbefore\n").count() == 1,
+        "DOS reads the line, nothing run again:\n{text}"
     );
 }

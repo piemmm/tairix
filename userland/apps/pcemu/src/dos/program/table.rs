@@ -1,7 +1,7 @@
 //! The programs' routines, by the number their frames record, and each
 //! program's main routine, handlers and state.
 
-use super::{Frame, Program, Routine};
+use super::{Frame, Handler, Program, Refused, Routine};
 use crate::dos::shell;
 use crate::dos::utility::{
     self, attrib, chkdsk, deltree, diskcopy, doskey, edit, fc, fdisk, find, format, label, mem,
@@ -244,35 +244,56 @@ pub fn main(number: u16) -> Option<Frame> {
     }
 }
 
-/// Handler `n` of program `number`, if it installs one.
-pub fn handler(number: u8, n: u16) -> Option<Frame> {
-    match (u16::from(number), n) {
-        (shell::NUMBER, shell::handler::BREAK) => {
-            Some(Frame::of(&shell::handlers::Breaker::default()))
-        }
-        (shell::NUMBER, shell::handler::CRITICAL) => {
-            Some(Frame::of(&shell::handlers::Critical::default()))
-        }
-        (number::MODE, mode::handler::PRINTER) => Some(Frame::of(&mode::Printer17::default())),
-        (number::MODE, mode::handler::SERIAL) => Some(Frame::of(&mode::Serial14::default())),
+/// Handler `n` of program `number`, if it installs one: a break goes on
+/// unbroken where none can run, a critical error fails, and a hook passes
+/// the call on to the handler it took the vector from.
+pub fn handler(number: u8, n: u16) -> Option<Handler> {
+    let (root, refused) = match (u16::from(number), n) {
+        (shell::NUMBER, shell::handler::BREAK) => (
+            Frame::of(&shell::handlers::Breaker::default()),
+            Refused::AsItCame,
+        ),
+        (shell::NUMBER, shell::handler::CRITICAL) => (
+            Frame::of(&shell::handlers::Critical::default()),
+            Refused::FailCritical,
+        ),
+        (number::MODE, mode::handler::PRINTER) => (
+            Frame::of(&mode::Printer17::default()),
+            Refused::PassOn(mode::at::OLD_17),
+        ),
+        (number::MODE, mode::handler::SERIAL) => (
+            Frame::of(&mode::Serial14::default()),
+            Refused::PassOn(mode::at::OLD_14),
+        ),
         (number::MODE, mode::handler::BREAK)
         | (number::XCOPY, xcopy::handler::BREAK)
         | (number::CHKDSK, chkdsk::handler::BREAK)
         | (number::DISKCOPY, diskcopy::handler::BREAK) => {
-            Some(Frame::of(&utility::AbandonOnBreak {}))
+            (Frame::of(&utility::AbandonOnBreak {}), Refused::AsItCame)
         }
-        (number::CHKDSK, chkdsk::handler::CRITICAL) => Some(Frame::of(&chkdsk::ChkdskCritical {})),
-        (number::FORMAT, format::handler::BREAK) => Some(Frame::of(&format::FormatBreak {})),
+        (number::CHKDSK, chkdsk::handler::CRITICAL) => {
+            (Frame::of(&chkdsk::ChkdskCritical {}), Refused::FailCritical)
+        }
+        (number::FORMAT, format::handler::BREAK) => {
+            (Frame::of(&format::FormatBreak {}), Refused::AsItCame)
+        }
         (number::FDISK, fdisk::handler::BREAK) | (number::EDIT, edit::handler::BREAK) => {
-            Some(Frame::of(&utility::IgnoreBreak {}))
+            (Frame::of(&utility::IgnoreBreak {}), Refused::AsItCame)
         }
         (number::FDISK, fdisk::handler::CRITICAL) | (number::EDIT, edit::handler::CRITICAL) => {
-            Some(Frame::of(&utility::FailCritical {}))
+            (Frame::of(&utility::FailCritical {}), Refused::FailCritical)
         }
-        (number::DOSKEY, doskey::handler::EDIT) => Some(Frame::of(&doskey::DosKey21 {})),
-        (number::DOSKEY, doskey::handler::MULTIPLEX) => Some(Frame::of(&doskey::DosKey2F {})),
-        _ => None,
-    }
+        (number::DOSKEY, doskey::handler::EDIT) => (
+            Frame::of(&doskey::DosKey21 {}),
+            Refused::PassOn(doskey::at::OLD_21),
+        ),
+        (number::DOSKEY, doskey::handler::MULTIPLEX) => (
+            Frame::of(&doskey::DosKey2F {}),
+            Refused::PassOn(doskey::at::OLD_2F),
+        ),
+        _ => return None,
+    };
+    Some(Handler { root, refused })
 }
 
 /// Bytes of program `number`'s own state.

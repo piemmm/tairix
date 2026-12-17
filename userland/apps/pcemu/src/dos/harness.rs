@@ -656,10 +656,14 @@ impl Dos {
     }
 }
 
+/// The word at linear address `at`.
+pub(crate) fn peek16(m: &Machine, at: u32) -> u16 {
+    u16::from_le_bytes([m.board().peek(at), m.board().peek(at + 1)])
+}
+
 /// A word of the kernel's data.
 pub(crate) fn kernel16(m: &Machine, offset: u16) -> u16 {
-    let at = u32::from(data::SEGMENT) * 16 + u32::from(offset);
-    u16::from_le_bytes([m.board().peek(at), m.board().peek(at + 1)])
+    peek16(m, u32::from(data::SEGMENT) * 16 + u32::from(offset))
 }
 
 pub(crate) fn carry(regs: &Regs) -> bool {
