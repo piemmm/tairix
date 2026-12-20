@@ -21,7 +21,7 @@ use crate::gpu_model::{Knobs, Model};
 static ALLOCATOR: tairix_fuzzseed::meter::Metered = tairix_fuzzseed::meter::Metered;
 
 /// The machine the device is stated for.
-const RAM: u64 = 1 << 30;
+pub(super) const RAM: u64 = 1 << 30;
 
 /// Every deadline the tests give a submission.
 pub(super) const DEADLINE: Duration64 = Duration64::from_secs(10);
@@ -378,20 +378,19 @@ fn room_to_retire_every_context_is_had_as_each_is_made() {
 }
 
 /// A context places the largest allocation its limit allows beside its
-/// arena, at limits on and either side of a power of two past the arena, and
-/// at limits leaving less than the arena takes, in a domain reaching only
+/// arena and moves, at limits on and either side of a power of two past what
+/// it keeps, and at limits leaving less than that, in a domain reaching only
 /// what the context asked.
 #[test]
 fn a_context_places_the_largest_allocation_its_limit_allows() {
     let rig = rig();
     let page = tairix_abi::memory::PAGE_SIZE as u64;
-    let arena = u64::from(crate::transfer::ARENA_BYTES);
+    let kept = crate::backend::kept_bytes(rig.engine.shared.moves.bytes());
     let mib = 1 << 20;
-    let arena_block = arena.next_power_of_two();
     let limits = [
         16 * page,
-        arena_block,
-        arena_block + page,
+        kept,
+        kept + page,
         mib - page,
         mib,
         mib + page,
@@ -399,7 +398,7 @@ fn a_context_places_the_largest_allocation_its_limit_allows() {
         40 * mib,
     ]
     .into_iter()
-    .map(|past| arena + past)
+    .map(|past| kept + past)
     .chain([1, 3, 5, 33, 40, 63, 64, 65].map(|limit_mib| limit_mib * mib));
     for limit in limits {
         let context = rig
@@ -419,13 +418,13 @@ fn a_context_places_the_largest_allocation_its_limit_allows() {
     }
 }
 
-/// A limit that cannot hold the arena is refused before the kernel makes a
-/// domain, and one that cannot hold the domain's table beside it before the
-/// arena is carved, the domain ended at once.
+/// A limit that cannot hold the arena and the moves is refused before the
+/// kernel makes a domain, and one that cannot hold the domain's table beside
+/// them before either is carved, the domain ended at once.
 #[test]
 fn a_limit_short_of_what_the_device_keeps_is_refused_before_it_is_made() {
     let rig = rig();
-    let arena = u64::from(crate::transfer::ARENA_BYTES);
+    let carved = u64::from(crate::transfer::ARENA_BYTES) + rig.engine.shared.moves.bytes() as u64;
     let refused = |limit| {
         rig.device
             .create_context(&ContextDesc {
@@ -434,12 +433,12 @@ fn a_limit_short_of_what_the_device_keeps_is_refused_before_it_is_made() {
             .err()
     };
     let (made, live) = (rig.model.counts().domains, rig.model.domains());
-    assert_eq!(refused(arena - 1), Some(Error::OverLimit));
+    assert_eq!(refused(carved - 1), Some(Error::OverLimit));
     assert_eq!(rig.model.counts().domains, made, "no domain made");
-    assert_eq!(refused(arena + 1), Some(Error::OverLimit));
+    assert_eq!(refused(carved + 1), Some(Error::OverLimit));
     assert_eq!(rig.model.counts().domains, made + 1);
     assert_eq!(rig.model.domains(), live, "ended at once");
-    assert_eq!(rig.model.carves(), 0, "no arena carved");
+    assert_eq!(rig.model.carves(), 0, "neither carved");
     assert!(rig.engine.shared.work.lock().retiring.is_empty());
 }
 
@@ -846,7 +845,11 @@ fn a_doomed_job_s_memory_is_held_until_a_reset_answers() {
     let (memory, buffer) = make_buffer(&next, 4096);
     fill(&mut rig, &next, &buffer, 2).expect("done");
     assert!(holds_only(&memory, 4096, 2));
-    assert_eq!(rig.model.carves(), 2, "the doomed job's context gone whole");
+    assert_eq!(
+        rig.model.carves(),
+        3,
+        "the doomed job's context gone whole: the next's arena, moves and memory"
+    );
     assert_eq!(rig.model.breaches(), []);
 }
 
@@ -884,8 +887,8 @@ fn a_reset_refused_before_the_hold_keeps_the_domain_current() {
     assert!(holds_only(&memory, 4096, 3));
     assert_eq!(
         rig.model.carves(),
-        carves + 2 - 1,
-        "the second's arena and memory carved, the spare given back"
+        carves + 3 - 1,
+        "the second's arena, moves and memory carved, the spare given back"
     );
     assert_eq!(rig.model.breaches(), []);
 }

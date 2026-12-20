@@ -1,15 +1,16 @@
 //! The corpus's images: samples and gathers at an explicit level, the image
-//! a sampled image holds, the size, level and sample queries, a storage
-//! image read and written, and atomics through a texel pointer; over the
-//! image work's sampled images, a storage image of known words, and a
-//! multisampled image only queried.
+//! a sampled image holds, the size and level queries, a storage image read
+//! and written, and atomics through a texel pointer, over the image work's
+//! sampled images and a storage image of known words; and, a family of its
+//! own so a device without them is held to the rest, a multisampled image's
+//! size and samples queried.
 
 use alloc::vec::Vec;
 
 use tairix_gpu::{
-    Aspects, BufferUsage, ComputePipelineDesc, ContextDesc, DescriptorType, Device, Error, Format,
-    FormatFeatures, ImageDesc, ImageUsage, PushConstants, QueueCapabilities, QueueFamily, Resource,
-    SampleType,
+    Aspects, BindSetLayout, BufferUsage, ComputePipeline, Context, ContextDesc, DescriptorType,
+    Device, Error, Format, FormatFeatures, ImageDesc, ImageUsage, QueueCapabilities, QueueFamily,
+    Resource, SampleType,
 };
 use tairix_spirv::enumerant::{
     Capability, Dim, ImageFormat, ImageOperands, MemorySemantics, Scope, StorageClass,
@@ -23,15 +24,33 @@ use crate::images::{image_type, packed, placed, square, whole_view, Sampled, Sam
 use crate::{buffer, family, family_where, in_binding_order, near, states_uses, submit};
 
 pub(super) const FAMILY: Family =
-    Family::compute("the corpus's images", &[Capability::IMAGE_QUERY], images).binding_images();
+    Family::compute("the corpus's images", &[Capability::IMAGE_QUERY], images)
+        .binding_images(Bound::Sampled);
 
-/// Where the storage image and the multisampled image are bound, past the
-/// sampled ones.
+pub(super) const MULTISAMPLED: Family = Family::compute(
+    "the corpus's multisampled images",
+    &[Capability::IMAGE_QUERY],
+    multisampled,
+)
+.binding_images(Bound::Multisampled);
+
+/// The images a family binds beside its buffer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Bound {
+    /// The image work's sampled images and a storage image.
+    Sampled,
+    /// A multisampled image.
+    Multisampled,
+}
+
+/// Where the storage image is bound, past the sampled ones.
 const STORAGE_AT: u32 = 4;
-const MULTISAMPLED_AT: u32 = 5;
+
+/// Where the multisampled image is bound, past the buffer.
+const MULTISAMPLED_AT: u32 = 1;
 
 /// How the multisampled image is bound: sampled, never filtered.
-const MULTISAMPLED: DescriptorType = DescriptorType::SampledImage(
+const MULTISAMPLED_KIND: DescriptorType = DescriptorType::SampledImage(
     ImageShape {
         dim: Dim::DIM_2D,
         arrayed: false,
@@ -45,20 +64,22 @@ const MULTISAMPLED: DescriptorType = DescriptorType::SampledImage(
 /// The samples each texel of the multisampled image holds.
 const SAMPLES: u32 = 4;
 
-/// What the family asks of each format it reads.
-const USES: [(Format, FormatFeatures); 3] = [
+/// What the sampling family asks of each format it reads.
+const USES: [(Format, FormatFeatures); 2] = [
     (
         Format::R32Uint,
         FormatFeatures::SAMPLED.with(FormatFeatures::STORAGE),
     ),
     (Format::Depth32Float, FormatFeatures::SAMPLED),
-    (
-        Format::Rgba8Unorm,
-        FormatFeatures::SAMPLED
-            .with(FormatFeatures::MULTISAMPLED)
-            .with(FormatFeatures::COLOR_ATTACHMENT),
-    ),
 ];
+
+/// What the multisampled family asks of the format it queries.
+const MULTISAMPLED_USES: [(Format, FormatFeatures); 1] = [(
+    Format::Rgba8Unorm,
+    FormatFeatures::SAMPLED
+        .with(FormatFeatures::MULTISAMPLED)
+        .with(FormatFeatures::COLOR_ATTACHMENT),
+)];
 
 /// The bytes of the words the storage image holds before the kernel runs:
 /// each texel's index times five plus two.
@@ -72,26 +93,26 @@ fn storage_start() -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 
-/// The images the family binds beside the sampled ones, each its type and
-/// its variable: the storage image and the multisampled one.
-struct Bound {
-    storage: (Id, Id),
-    multisampled: (Id, Id),
-}
-
 /// Each image instruction at a texel's centre or a whole texel, a depth
 /// reference that ties with none of the depths, and through the texel
 /// pointer an atomic and the word it left.
 fn images(f: &mut Function<'_>, io: &mut Io) -> Result<(), BuildError> {
-    let kit = io.kit;
     let (types, sampled_at) = declare_sampled(f, io)?;
     let storage_type = image_type(
         f.module(),
-        kit.uint,
+        io.kit.uint,
         (Dim::DIM_2D, false, true),
         ImageFormat::R32UI,
     )?;
-    let multisampled_type = f.module().image(&ImageType {
+    let storage = (storage_type, io.bound(f, (storage_type, STORAGE_AT))?);
+    sampled(f, io, (types, sampled_at))?;
+    stored(f, io, storage)
+}
+
+/// A multisampled image's samples and size queried.
+fn multisampled(f: &mut Function<'_>, io: &mut Io) -> Result<(), BuildError> {
+    let kit = io.kit;
+    let ty = f.module().image(&ImageType {
         sampled: kit.float,
         dim: Dim::DIM_2D,
         depth: 0,
@@ -100,16 +121,7 @@ fn images(f: &mut Function<'_>, io: &mut Io) -> Result<(), BuildError> {
         storage: false,
         format: ImageFormat::UNKNOWN,
     })?;
-    let bound = Bound {
-        storage: (storage_type, io.bound(f, (storage_type, STORAGE_AT))?),
-        multisampled: (
-            multisampled_type,
-            io.bound(f, (multisampled_type, MULTISAMPLED_AT))?,
-        ),
-    };
-    sampled(f, io, (types, sampled_at))?;
-    stored(f, io, bound.storage)?;
-    let (ty, variable) = bound.multisampled;
+    let variable = io.bound(f, (ty, MULTISAMPLED_AT))?;
     let multisampled = f.op(Op::LOAD, ty, &[variable])?;
     op(
         f,
@@ -280,14 +292,23 @@ fn stored(f: &mut Function<'_>, io: &mut Io, (ty, variable): (Id, Id)) -> Result
     )
 }
 
-/// The family's kernel `module` dispatched on `device` once over its buffer
-/// starting as `start`: the words it left; `None` where the device does not
-/// state the uses the family makes of its formats.
+/// A family's kernel `module`, binding the images `bound` names, dispatched
+/// on `device` once over its buffer starting as `start`: the words it left;
+/// `None` where the device does not state the uses the family makes of its
+/// formats.
 pub(super) fn dispatch(
     device: &Device,
-    module: Admitted,
+    (module, bound): (Admitted, Bound),
     start: &[u8],
 ) -> Result<Option<Vec<u32>>, Error> {
+    match bound {
+        Bound::Sampled => sampling(device, module, start),
+        Bound::Multisampled => querying(device, module, start),
+    }
+}
+
+/// The sampling family's kernel `module` run on `device` over its buffer.
+fn sampling(device: &Device, module: Admitted, start: &[u8]) -> Result<Option<Vec<u32>>, Error> {
     if !states_uses(device, &USES) {
         return Ok(None);
     }
@@ -318,6 +339,38 @@ pub(super) fn dispatch(
         &[packed(0, (Aspects::COLOR, 0, 1), (SIDE, 4))],
     )?;
     submit(&context, transfer, &filling)?;
+    let storage_view = whole_view(&context, &storage, (Format::R32Uint, Aspects::COLOR))?;
+    let dispatched = Dispatched::new(&context, module, &sampled_bindings())?;
+    through_buffer(&context, near, start, |words, size| {
+        let [combined, depth, comparing] = sampled.resources();
+        dispatched.run(
+            &context,
+            compute,
+            &[
+                Resource::Buffer {
+                    buffer: words,
+                    offset: 0,
+                    size,
+                },
+                combined,
+                depth,
+                comparing,
+                Resource::Image(&storage_view),
+            ],
+        )
+    })
+    .map(Some)
+}
+
+/// The multisampled family's kernel `module` run on `device` over its
+/// buffer.
+fn querying(device: &Device, module: Admitted, start: &[u8]) -> Result<Option<Vec<u32>>, Error> {
+    if !states_uses(device, &MULTISAMPLED_USES) {
+        return Ok(None);
+    }
+    let near = near(device)?;
+    let compute = family(device, QueueCapabilities::COMPUTE)?;
+    let context = device.create_context(&ContextDesc::default())?;
     let (_multisampled_memory, multisampled) = placed(
         &context,
         &ImageDesc {
@@ -329,46 +382,60 @@ pub(super) fn dispatch(
             )
         },
     )?;
-    let storage_view = whole_view(&context, &storage, (Format::R32Uint, Aspects::COLOR))?;
-    let multisampled_view = whole_view(
+    let view = whole_view(
         &context,
         &multisampled,
         (Format::Rgba8Unorm, Aspects::COLOR),
     )?;
-    let [first, second, third] = sampled_bindings();
-    let bindings = layout(
-        &module,
-        (Stage::Compute, Stages::COMPUTE),
-        &[first, second, third, (MULTISAMPLED_AT, MULTISAMPLED)],
-    )?;
-    let set_layout = context.create_bind_set_layout(&bindings)?;
-    let pipeline_layout = context.create_pipeline_layout(&[&set_layout], PushConstants::NONE)?;
-    let shader = context.create_shader_module(module)?;
-    let pipeline = context.create_compute_pipeline(&ComputePipelineDesc {
-        module: &shader,
-        entry_point: "main",
-        layout: &pipeline_layout,
-        specialization: &[],
-    })?;
+    let dispatched = Dispatched::new(&context, module, &[(MULTISAMPLED_AT, MULTISAMPLED_KIND)])?;
     through_buffer(&context, near, start, |words, size| {
-        let [combined, depth, comparing] = sampled.resources();
-        let resources = [
-            Resource::Buffer {
-                buffer: words,
-                offset: 0,
-                size,
-            },
-            combined,
-            depth,
-            comparing,
-            Resource::Image(&storage_view),
-            Resource::Image(&multisampled_view),
-        ];
-        let entries = in_binding_order(&resources);
-        let set = context.create_bind_set(&set_layout, &entries)?;
-        let mut commands = context.command_buffer();
-        commands.dispatch(&pipeline, &[&set], &[], [1, 1, 1])?;
-        submit(&context, compute, &commands)
+        dispatched.run(
+            &context,
+            compute,
+            &[
+                Resource::Buffer {
+                    buffer: words,
+                    offset: 0,
+                    size,
+                },
+                Resource::Image(&view),
+            ],
+        )
     })
     .map(Some)
+}
+
+/// A family's pipeline and its set's layout.
+struct Dispatched {
+    pipeline: ComputePipeline,
+    layout: BindSetLayout,
+}
+
+impl Dispatched {
+    /// The pipeline of `module` in `context`, each sampled binding of the
+    /// kind `sampled` names for its number.
+    fn new(
+        context: &Context,
+        module: Admitted,
+        sampled: &[(u32, DescriptorType)],
+    ) -> Result<Self, Error> {
+        let bindings = layout(&module, (Stage::Compute, Stages::COMPUTE), sampled)?;
+        let (pipeline, layout) =
+            crate::compute_pipeline(context, (module, "main"), (&bindings, 0))?;
+        Ok(Self { pipeline, layout })
+    }
+
+    /// One workgroup run on a queue of family `compute`, `resources` bound in
+    /// binding order.
+    fn run<'a, const N: usize>(
+        &self,
+        context: &Context,
+        compute: u32,
+        resources: &'a [Resource<'a>; N],
+    ) -> Result<(), Error> {
+        let set = context.create_bind_set(&self.layout, &in_binding_order(resources))?;
+        let mut commands = context.command_buffer();
+        commands.dispatch(&self.pipeline, &[&set], &[], [1, 1, 1])?;
+        submit(context, compute, &commands)
+    }
 }

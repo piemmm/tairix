@@ -2,8 +2,8 @@
 //! it is held to, bit for bit, over pictures drawn from the run's seed: the
 //! frost against `Surface::frost_halved_from` and `halved_reference`, the
 //! over against `blend_span`, the encode against `ChannelOrder::encode_run`,
-//! and the copy and fill against the rows they lay; and the compositor's
-//! chrome ([`chrome`]).
+//! the copy and fill against the rows they lay, the compositor's chrome
+//! ([`chrome`]), and every texel move ([`texels`]).
 
 #[path = "conformance/chrome.rs"]
 mod chrome;
@@ -11,6 +11,8 @@ mod chrome;
 mod device;
 #[path = "conformance/paint.rs"]
 mod paint;
+#[path = "conformance/texels.rs"]
+mod texels;
 
 use tairix_display::ChannelOrder;
 use tairix_fuzzseed::Prng;

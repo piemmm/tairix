@@ -6,11 +6,14 @@
 
 use tairix_colour::srgb_to_linear;
 use tairix_spirv::Component;
-use tairix_util::mathf::{from_half, single, to_half};
+use tairix_util::mathf::{
+    fmax, fmin, from_half, from_shared_exponent, from_small_float, round, single, to_half,
+    to_shared_exponent, to_small_float,
+};
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use crate::format::{Encoding, Format};
+use crate::format::{Encoding, Format, DEPTH24_PLUS_BITS};
 use crate::software::shader::ops::low32;
 
 /// One plane of a texel: its colour, or one aspect of depth and stencil.
@@ -33,7 +36,7 @@ impl Srgb {
     pub(crate) fn new() -> Self {
         Self {
             linear: core::array::from_fn(|code| single(srgb_to_linear(byte_share(code, 0.0)))),
-            thresholds: core::array::from_fn(|code| single(srgb_to_linear(byte_share(code, 0.5)))),
+            thresholds: core::array::from_fn(threshold),
         }
     }
 
@@ -43,12 +46,150 @@ impl Srgb {
             .copied()
             .unwrap_or(1.0)
     }
+}
 
+/// How the sRGB code a linear value encodes to is found.
+pub(crate) trait SrgbCode {
     /// The code `linear` encodes to, rounded to nearest: the count of
     /// thresholds it reaches. A `NaN` reaches none.
+    fn to_code(&self, linear: f32) -> u32;
+}
+
+impl SrgbCode for Srgb {
     fn to_code(&self, linear: f32) -> u32 {
         let reached = self.thresholds.partition_point(|&t| t <= linear);
         u32::try_from(reached).unwrap_or(255)
+    }
+}
+
+/// The thresholds [`Srgb`] tabulates, searched one at a time: for an encode
+/// too rare to build the table for.
+pub(crate) struct SrgbSearch;
+
+impl SrgbCode for SrgbSearch {
+    fn to_code(&self, linear: f32) -> u32 {
+        let (mut reached, mut past) = (0, 255);
+        while reached < past {
+            let mid = usize::midpoint(reached, past);
+            if threshold(mid) <= linear {
+                reached = mid + 1;
+            } else {
+                past = mid;
+            }
+        }
+        u32::try_from(reached).unwrap_or(255)
+    }
+}
+
+/// The linear value where the encoding of `code` gives way to the next.
+fn threshold(code: usize) -> f32 {
+    single(srgb_to_linear(byte_share(code, 0.5)))
+}
+
+/// What channel `channel` of plane `plane` of a texel of `format` holding
+/// `exact` may be read as: [`Format::read_bounds`].
+pub(crate) fn read_bounds(
+    format: Format,
+    plane: Plane,
+    channel: usize,
+    exact: f32,
+) -> Option<(f32, f32)> {
+    let encoding = format.encoding();
+    let fixed = match (encoding, plane) {
+        (Encoding::Depth16, Plane::Depth) if channel == 0 => Fixed::Unsigned(16),
+        (Encoding::Depth32Stencil8, Plane::Depth)
+            if channel == 0 && matches!(format, Format::Depth24PlusStencil8) =>
+        {
+            Fixed::Kept(DEPTH24_PLUS_BITS)
+        }
+        (Encoding::Unorm8 | Encoding::Unorm16, Plane::Colour) => {
+            Fixed::Unsigned(encoding.channel_bits())
+        }
+        (Encoding::Snorm8 | Encoding::Snorm16, Plane::Colour) => {
+            Fixed::Signed(encoding.channel_bits())
+        }
+        (Encoding::Rgb10A2Unorm, Plane::Colour) => {
+            Fixed::Unsigned(if channel == 3 { 2 } else { 10 })
+        }
+        (Encoding::Srgb8, Plane::Colour) if channel == 3 => Fixed::Unsigned(8),
+        (Encoding::Srgb8, Plane::Colour) => Fixed::Srgb,
+        _ => return None,
+    };
+    let held = usize::try_from(format.channels()).ok()?;
+    (plane == Plane::Depth || channel < held).then(|| fixed.bounds(exact))
+}
+
+/// How a channel of fixed point is coded.
+#[derive(Clone, Copy)]
+enum Fixed {
+    /// Codes nought to all ones of this many bits, read over all ones.
+    Unsigned(u32),
+    /// Two's complement codes of this many bits, read over the largest, the
+    /// least read as minus one.
+    Signed(u32),
+    /// An 8-bit sRGB code.
+    Srgb,
+    /// A depth of the device's choosing, of at least this many unsigned
+    /// bits, given as a float: kept as either code beside it, since Vulkan
+    /// states no rounding of the conversion.
+    Kept(u32),
+}
+
+impl Fixed {
+    /// The half steps either side of the code `exact` reads as, in the
+    /// code's own domain, held to the codes' range; a kept depth's, of either
+    /// code beside `exact`.
+    fn bounds(self, exact: f32) -> (f32, f32) {
+        match self {
+            Self::Kept(bits) => {
+                let (exact, step) = (f64::from(exact), 1.0 / f64::from(mask(bits)));
+                (
+                    at_most(fmax(exact - step, 0.0)),
+                    at_least(fmin(exact + step, 1.0)),
+                )
+            }
+            Self::Unsigned(bits) => steps(f64::from(exact), (0.0, f64::from(mask(bits)))),
+            Self::Signed(bits) => {
+                let largest = f64::from(mask(bits - 1));
+                steps(f64::from(exact), (-largest, largest))
+            }
+            Self::Srgb => {
+                let code = SrgbSearch.to_code(exact) as usize;
+                let low = code.checked_sub(1).map_or(0.0, threshold);
+                let high = if code >= 255 { 1.0 } else { threshold(code) };
+                (low, high)
+            }
+        }
+    }
+}
+
+/// Of codes `lowest` to `highest`, code `k` read as `k / highest`: the half
+/// steps either side of the code `exact` reads as, the extremes' own reads.
+fn steps(exact: f64, (lowest, highest): (f64, f64)) -> (f32, f32) {
+    let code = round(exact * highest).clamp(lowest, highest);
+    let read = |code: f64| single(code / highest);
+    let low = if code > lowest { code - 0.5 } else { code };
+    let high = if code < highest { code + 0.5 } else { code };
+    (read(low), read(high))
+}
+
+/// The greatest single no greater than `value`.
+fn at_most(value: f64) -> f32 {
+    let near = single(value);
+    if f64::from(near) > value {
+        near.next_down()
+    } else {
+        near
+    }
+}
+
+/// The least single no less than `value`.
+fn at_least(value: f64) -> f32 {
+    let near = single(value);
+    if f64::from(near) < value {
+        near.next_up()
+    } else {
+        near
     }
 }
 
@@ -114,7 +255,13 @@ fn read_channel(encoding: Encoding, bits: u32, stored: u32, srgb: &Srgb, alpha: 
 
 /// The stored bits of `value`, read as the shader holds it, in a
 /// `bits`-bit channel of `encoding`.
-fn write_channel(encoding: Encoding, bits: u32, value: u32, srgb: &Srgb, alpha: bool) -> u32 {
+fn write_channel(
+    encoding: Encoding,
+    bits: u32,
+    value: u32,
+    srgb: &impl SrgbCode,
+    alpha: bool,
+) -> u32 {
     let max = mask(bits);
     let float = f32::from_bits(value);
     match encoding {
@@ -162,14 +309,13 @@ pub(crate) fn decode(format: Format, plane: Plane, raw: [u32; 4], srgb: &Srgb) -
             out[3] = raw[0] >> 30;
         }
         (Encoding::Rg11B10Float, _) => {
-            out[0] = small_float(raw[0] & 0x7ff, 6).to_bits();
-            out[1] = small_float((raw[0] >> 11) & 0x7ff, 6).to_bits();
-            out[2] = small_float(raw[0] >> 22, 5).to_bits();
+            out[0] = from_small_float(raw[0] & 0x7ff, 6).to_bits();
+            out[1] = from_small_float((raw[0] >> 11) & 0x7ff, 6).to_bits();
+            out[2] = from_small_float(raw[0] >> 22, 5).to_bits();
         }
         (Encoding::Rgb9E5Float, _) => {
-            let scale = power_of_two(exponent_of(raw[0] >> 27) - 15 - 9);
-            for index in 0..3 {
-                out[index as usize] = (mantissa_of(channel(&raw, 9, index)) * scale).to_bits();
+            for (slot, channel) in out.iter_mut().zip(from_shared_exponent(raw[0])) {
+                *slot = channel.to_bits();
             }
         }
         _ => {
@@ -192,7 +338,12 @@ pub(crate) fn decode(format: Format, plane: Plane, raw: [u32; 4], srgb: &Srgb) -
 
 /// The texel of `format` that holds `value`, read as a shader holds it, in
 /// plane `plane`; a depth-stencil texel's other plane is left zero.
-pub(crate) fn encode(format: Format, plane: Plane, value: [u32; 4], srgb: &Srgb) -> [u32; 4] {
+pub(crate) fn encode(
+    format: Format,
+    plane: Plane,
+    value: [u32; 4],
+    srgb: &impl SrgbCode,
+) -> [u32; 4] {
     let encoding = format.encoding();
     let mut raw = [0; 4];
     match (encoding, plane) {
@@ -216,7 +367,9 @@ pub(crate) fn encode(format: Format, plane: Plane, value: [u32; 4], srgb: &Srgb)
                 | to_small_float(f32::from_bits(value[1]), 6) << 11
                 | to_small_float(f32::from_bits(value[2]), 5) << 22;
         }
-        (Encoding::Rgb9E5Float, _) => raw[0] = to_shared_exponent(value),
+        (Encoding::Rgb9E5Float, _) => {
+            raw[0] = to_shared_exponent([value[0], value[1], value[2]].map(f32::from_bits));
+        }
         _ => {
             let bits = encoding.channel_bits();
             let mut value = value;
@@ -305,124 +458,6 @@ fn float_to_snorm(value: f32, max: u32) -> u32 {
         (scaled - 0.5) as i32
     };
     rounded.cast_unsigned()
-}
-
-/// `2^exponent` for an exponent of a normal single.
-fn power_of_two(exponent: i32) -> f32 {
-    let biased = u32::try_from(exponent.saturating_add(127).clamp(1, 254)).unwrap_or(127);
-    f32::from_bits(biased << 23)
-}
-
-fn exponent_of(bits: u32) -> i32 {
-    i32::try_from(bits & 0x1f).unwrap_or(0)
-}
-
-fn mantissa_of(bits: u32) -> f32 {
-    small(bits & 0x1ff)
-}
-
-/// An unsigned float of a five-bit exponent biased by 15 and a
-/// `mantissa_bits`-bit mantissa, exactly.
-fn small_float(bits: u32, mantissa_bits: u32) -> f32 {
-    let exponent = (bits >> mantissa_bits) & 0x1f;
-    let mantissa = bits & mask(mantissa_bits);
-    let shift = 23 - mantissa_bits;
-    match exponent {
-        0x1f if mantissa == 0 => f32::INFINITY,
-        0x1f => f32::NAN,
-        0 => small(mantissa) * power_of_two(-14 - i32::try_from(mantissa_bits).unwrap_or(0)),
-        _ => f32::from_bits(((exponent + (127 - 15)) << 23) | (mantissa << shift)),
-    }
-}
-
-/// `value` as an unsigned float of a five-bit exponent and a
-/// `mantissa_bits`-bit mantissa, rounded to nearest even: a negative is zero,
-/// a finite value past the largest is the largest, and infinity and `NaN`
-/// keep.
-fn to_small_float(value: f32, mantissa_bits: u32) -> u32 {
-    let infinity = 0x1f << mantissa_bits;
-    if value.is_nan() {
-        return infinity | 1;
-    }
-    if value == f32::INFINITY {
-        return infinity;
-    }
-    if value <= 0.0 {
-        return 0;
-    }
-    let bits = value.to_bits();
-    let exponent = bits >> 23;
-    let largest = infinity - 1;
-    if exponent >= 127 + 16 {
-        return largest;
-    }
-    let lowest = 127 - 15 - mantissa_bits;
-    if exponent < lowest {
-        return 0;
-    }
-    let normal = exponent >= 127 - 14;
-    let drop = 23 - mantissa_bits;
-    let shift = if normal {
-        drop
-    } else {
-        drop + (127 - 14 - exponent)
-    };
-    let significand = (bits & 0x007f_ffff) | 0x0080_0000;
-    let kept = significand >> shift;
-    let rest = significand & mask(shift);
-    let halfway = 1 << (shift - 1);
-    let up = rest > halfway || (rest == halfway && kept & 1 == 1);
-    let rounded = kept + u32::from(up);
-    let encoded = if normal {
-        ((exponent - (127 - 15)) << mantissa_bits) + rounded - (1 << mantissa_bits)
-    } else {
-        rounded
-    };
-    encoded.min(largest)
-}
-
-/// Three channels as nine-bit mantissas sharing a five-bit exponent, the
-/// shared exponent the least that keeps the largest channel's mantissa in
-/// nine bits; a channel below zero or `NaN` is zero, and one past the
-/// largest representable is the largest.
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "each scaled channel is within 0..=511.5, which the exponent's choice guarantees"
-)]
-fn to_shared_exponent(value: [u32; 4]) -> u32 {
-    const LARGEST: f32 = 511.0 / 512.0 * 65536.0;
-    let clamp = |bits: u32| {
-        let channel = f32::from_bits(bits);
-        if channel > 0.0 {
-            if channel < LARGEST {
-                channel
-            } else {
-                LARGEST
-            }
-        } else {
-            0.0
-        }
-    };
-    let rgb = [clamp(value[0]), clamp(value[1]), clamp(value[2])];
-    let largest = rgb.iter().fold(0.0f32, |m, &c| if c > m { c } else { m });
-    let floor_log2 = if largest > 0.0 {
-        i32::try_from(largest.to_bits() >> 23).unwrap_or(0) - 127
-    } else {
-        -16
-    };
-    let mut exponent = floor_log2.max(-16) + 1 + 15;
-    let scaled_largest = (largest / power_of_two(exponent - 15 - 9) + 0.5) as u32;
-    if scaled_largest == 512 {
-        exponent += 1;
-    }
-    let scale = power_of_two(exponent - 15 - 9);
-    let mut packed = u32::try_from(exponent.clamp(0, 31)).unwrap_or(0) << 27;
-    for (index, channel) in rgb.iter().enumerate() {
-        let mantissa = ((channel / scale + 0.5) as u32).min(511);
-        packed |= mantissa << (9 * index);
-    }
-    packed
 }
 
 /// The `bytes` bytes at byte `byte` of `words`, as up to four words: each

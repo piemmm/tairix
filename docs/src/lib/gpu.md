@@ -22,11 +22,11 @@ A `Device` is described by a `DeviceInfo`:
 | `heaps` | pools of memory, each with its size and whether it is the device's own |
 | `memory_types` | the kinds of memory an allocation is made in, each over one heap, with its `MemoryProperties`: device-local, host-visible, host-coherent, host-cached |
 | `queue_families` | sets of queues running one kind of work — `QueueCapabilities::TRANSFER`, `COMPUTE`, `GRAPHICS`, and `DEPTH_STENCIL` for transfers an engine that draws makes of depth and stencil, whether or not the device states its draws — how many queues of each a context has, at most `MAX_QUEUES_PER_FAMILY`, and the least its image copies move (`Granularity`): single texels for any family but a copy engine — one running transfers alone — whose copies move blocks of a power of two along each axis or whole levels |
-| `limits` | the bounds it puts on what is asked of it: the largest allocation, the alignments a buffer and a binding's offset take and the granularity a binding's size takes, image sizes and layers, bind sets, push-constant bytes, binding ranges and texel-buffer elements, workgroup sizes, counts and memory, per-invocation memory, its subgroup size, the longest a submission may run, a render pipeline's vertex attributes, buffers, offsets, strides and stage components, its colour targets, viewports, point sizes and line widths, and the records an indirect draw reads |
+| `limits` | the bounds it puts on what is asked of it: the largest allocation, the alignments a buffer and a binding's offset take and the granularity a binding's size takes, image sizes and layers, the bits of a texel and of a level a filter's weights are taken to, bind sets, push-constant bytes, binding ranges and texel-buffer elements, workgroup sizes, counts and memory, per-invocation memory, its subgroup size, the longest a submission may run, a render pipeline's vertex attributes, buffers, offsets, strides and stage components, its colour targets, viewports, point sizes and line widths, and the records an indirect draw reads |
 | `capabilities` | the shader capabilities of `lib/spirv`'s allow-list it runs |
 | `spirv_version` | the newest SPIR-V version it takes, 1.3 to the newest `lib/spirv` admits |
 | `features` | what it offers past the portable core: anisotropic filtering, mirror-clamp-to-edge, dual-source blending, logic operations, depth clamping, wide lines, large points, storage writes and atomics from a vertex or fragment stage, indirect draw records naming a first instance, and bindings of more than one descriptor |
-| `formats` | what it states each `Format` can be used for (`FormatFeatures`): sampled (a format with depth, its depth compared or read), filtered, stored, read or written through a storage image or storage texel buffer whose binding names no format, a colour or depth-stencil attachment, blended, multisampled, resolved, a texel buffer, a vertex attribute |
+| `formats` | what it states each `Format` can be used for (`FormatFeatures`): sampled (a format with depth, its depth compared or read), filtered, stored, read or written through a storage image or storage texel buffer whose binding names no format, a colour or depth-stencil attachment, blended, multisampled, resolved, a texel buffer, a vertex attribute; a read of a channel of fixed point may lie anywhere its code reads as (`Format::read_bounds`), Vulkan stating no rounding of the conversion, and of `Depth24PlusStencil8`'s depth, given as a float, within a step of the 24 bits it keeps at least either side |
 
 The portable core is what Vulkan 1.1 requires of every device; anything past
 it is a feature a device states, and creation refuses what it has not stated.
@@ -56,7 +56,9 @@ capability a module may declare, every feature, and every use of each format
 its encoding can mean: a colour format of float or unsigned normalised
 channels renders, blends and resolves, but for the shared-exponent one, which
 is only sampled; an integer one renders without either; a signed normalised
-one is no attachment. Its buffers align to 16 bytes, the widest vector its copies move,
+one is no attachment. It weighs texels exactly from the `f32` coordinates it
+is given, so states the bits those keep across its widest image and its
+deepest level as its filter's precision. Its buffers align to 16 bytes, the widest vector its copies move,
 its submissions run for at most a minute, and an indirect draw reads as many
 records as its count names, each as its pass reaches it and none kept, so a
 count costs only the time the deadline bounds.
@@ -194,6 +196,13 @@ level of detail and compares as its `SamplerDesc` says — its `CompareOp` the
 one `lib/raster` defines for every depth and stencil test — anisotropy and
 mirror-clamp-to-edge need their features, and unnormalised coordinates take
 only their restricted form.
+
+`addressing` is which texels a sample reads: the texel a coordinate falls in,
+an address mode's wrap, an arrayed coordinate's layer rounded to even, the
+levels a level of detail reads with a tie going finer, and a cube's faces and
+the texels past their edges. The software device samples by these rules, and
+a hardware backend's model of its lookups reads them too, so the two pick the
+same texels.
 
 A view holds its image, and a texel buffer its buffer, as a buffer holds its
 memory.
@@ -389,8 +398,8 @@ A `CommandBuffer` records:
 | `fill_buffer` | fills a span with a 32-bit word, little-endian | offset and size whole words |
 | `update_buffer` | writes bytes recorded with the command | whole words, at most `MAX_UPDATE_BYTES` |
 | `copy_buffer_to_image`, `copy_image_to_buffer` | moves texels between a buffer laid out in rows and slices and one aspect of a single-sampled image's level and layers | each region within both; a row at least the region's width and whole texels, as many rows a slice as the region; a row's pitch at most `MAX_BYTES_PER_ROW`, 2<sup>31</sup> − 1 bytes (`Error::TooLarge`); the depth of `Depth24PlusStencil8` never copied; no texel or byte written twice; the buffer's range not meeting the image's placement |
-| `copy_image` | moves texels between images of one sample count, the same plane, and texels of one size, of one kind or a rectangle's and a volume's | each region within both; no texel written twice, and within one image none both read and written; two images whose placements meet refused |
-| `clear_image` | writes one value over ranges of an image, in each aspect a range names, an integer channel keeping the value's low bits — `ClearValue::held` answers the value as a format holds it | a float, signed or unsigned colour of the format's kind, or a depth within `0.0..=1.0` and a stencil value |
+| `copy_image` | moves texels between images of one sample count, the same plane — `Depth24PlusStencil8`'s depth too, between images of the format — and texels of one size, of one kind or a rectangle's and a volume's | each region within both; no texel written twice, and within one image none both read and written; two images whose placements meet refused |
+| `clear_image` | writes one value over ranges of an image, in each aspect a range names, an integer channel keeping the value's low bits — `ClearValue::held` answers the value as a format holds it, and `ClearValue::texel` the texel a clear writes in a plane, as a copy of the plane to a buffer holds it, which a hardware backend's clear writes — every plane but a depth whose bits the device chooses | a float, signed or unsigned colour of the format's kind, or a depth within `0.0..=1.0` and a stencil value |
 | `dispatch` | runs a compute pipeline's workgroups, so many along each axis, with its bind sets and push constants, read as words once as they are recorded and shared by every submission | one bind set for each set of the pipeline's layout, each laid out as that set (`Error::Bindings`); the push constants exactly the layout's bytes (`Error::Shape`); counts within `max_workgroup_count` (`Error::TooLarge`); at most `MAX_DISPATCH_SETS` sets and `MAX_PUSH_BYTES` bytes (`Error::TooMany`, when recorded) |
 | `dispatch_indirect` | `dispatch` with its counts three little-endian words read from a buffer when it runs | the buffer made `INDIRECT` (`Error::Usage`), the offset whole words (`Error::Misaligned`), and twelve bytes within the buffer (`Error::OutOfRange`) |
 | `render_pass` | loads its attachments — keeping what each held or clearing it within the pass's area — runs the draws its closure records in order, and resolves its four-sample targets | some attachment (`Error::Empty`); each a two-dimensional view of one level and layer of an image made for the attachment use (`Error::Usage`, `Error::Shape`), in a format the device states the use and sample count of (`Error::Unsupported`), a depth-stencil view of all its format's aspects (`Error::Aspect`); all of one extent (`Error::Shape`) and sample count (`Error::Samples`), none meeting another (`Error::Overlap`); a resolve from four samples to one (`Error::Samples`) of the same extent and format (`Error::Shape`) the device resolves (`Error::Unsupported`); a clear of the format's kind, its depth within `0.0..=1.0` (`Error::Shape`); an area not empty (`Error::Empty`) and within the attachments (`Error::OutOfRange`); at most `max_color_attachments` targets (`Error::TooMany`), and `MAX_PASS_ATTACHMENTS` when recorded |
@@ -890,6 +899,10 @@ fill of the whole heap runs far past a deadline.
 module's compute entry point on the software device over buffers of words,
 each bound at its place, and answers each buffer's words: what the pinned
 set's conformance cases and a hardware backend's tests hold a device to.
+`SoftwareGpu::run_given` runs one over images, samplers and texel buffers
+too (`testing::compute::Given`), each image's texels given and answered
+level by level, layer by layer, row by row (`texel_byte`), so a backend
+laying images out its own way is held to the same texels.
 `testing::compute::dispatch` submits the same dispatch on any device and
 answers its fence, so a backend whose test steps its own engine collects the
 words once it has, and `Layouts` makes one entry point's module and layouts

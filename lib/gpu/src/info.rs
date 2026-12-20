@@ -327,6 +327,13 @@ pub struct Limits {
     /// The furthest a sampler's level-of-detail bias moves the level sampled
     /// either way: at most [`MAX_LOD_BIAS`](crate::MAX_LOD_BIAS).
     pub max_sampler_lod_bias: u32,
+    /// The bits of a texel a filter's weights within a level are taken to:
+    /// each within `2^-bits` of exact. From [`MIN_FILTER_PRECISION_BITS`] to
+    /// [`MAX_FILTER_PRECISION_BITS`].
+    pub sub_texel_precision_bits: u32,
+    /// The bits of a level a filter between two levels weighs them to, held
+    /// as [`Self::sub_texel_precision_bits`] is.
+    pub mipmap_precision_bits: u32,
     /// The most bind sets a pipeline layout holds.
     pub max_bind_sets: u32,
     /// One past the highest binding number a bind set layout names: at most
@@ -401,6 +408,16 @@ pub struct Limits {
     pub max_draw_indirect_count: u32,
 }
 
+/// The fewest bits a filter's weights are taken to: Vulkan's floor.
+pub const MIN_FILTER_PRECISION_BITS: u32 = 4;
+
+/// The most bits a filter's weights are stated to: a weight's every bit in a
+/// word.
+pub const MAX_FILTER_PRECISION_BITS: u32 = 32;
+
+const FILTER_PRECISION: core::ops::RangeInclusive<u32> =
+    MIN_FILTER_PRECISION_BITS..=MAX_FILTER_PRECISION_BITS;
+
 /// The most shader capabilities a device states.
 pub const MAX_CAPABILITIES: usize = 64;
 
@@ -459,6 +476,8 @@ impl DeviceInfo {
             && limits.max_bind_sets > 0
             && limits.max_binding_number <= MAX_BINDING_NUMBER
             && limits.max_sampler_lod_bias <= crate::MAX_LOD_BIAS
+            && FILTER_PRECISION.contains(&limits.sub_texel_precision_bits)
+            && FILTER_PRECISION.contains(&limits.mipmap_precision_bits)
             && limits.max_draw_indirect_count > 0
             && limits.max_vertex_input_attributes <= MAX_VERTEX_ATTRIBUTES
             && limits.max_vertex_input_bindings as usize <= MAX_DRAW_VERTEX_BUFFERS

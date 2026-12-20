@@ -33,14 +33,18 @@ use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::DriverError;
 use tairix_dma_barrier::{dma_rmb, dma_wmb};
 use tairix_drvrt::Recorder;
-use tairix_gpu::{Counts, Job, JobCommand, Loss, Upkeep};
+use tairix_gpu::{Counts, Job, JobCommand, Loss, Sets, Upkeep};
+use tairix_shaders::texels::Move;
 
-use crate::backend::{Retiring, Shared, V3d, V3dContext, V3dMemory};
+use crate::backend::{Own, Retiring, Shared, V3d, V3dContext, V3dMemory};
 use crate::csd::{Slabs, MAX_JOB_BATCHES, MAX_WORKGROUP_COUNT};
 use crate::frame::{transfer_frame, TEXEL_BYTES};
 use crate::hang;
+use crate::moves::Moves;
+use crate::pipeline::V3dCompute;
 use crate::platform::{Carve, Platform, Refused, Windows};
 use crate::regs;
+use crate::texels::Transfer;
 use crate::transfer::{
     arena_address, write_lists, Lists, Source, TransferFrame, LISTS_BYTES, LISTS_OFFSET,
     OVERFLOW_BYTES, OVERFLOW_OFFSET, STAGING_OFFSET, TILE_ALLOC_BYTES, TILE_ALLOC_OFFSET,
@@ -159,14 +163,17 @@ pub enum Phase {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct Cursor {
     command: usize,
-    /// A copy's span.
+    /// A copy's span, or an image transfer's region or clear's level.
     span: usize,
-    /// Bytes of the command, or of its span, already moved.
+    /// Bytes of the command, or of its span, already moved; or the pieces of
+    /// an image transfer's region already run.
     done: u64,
     /// Whether an update's bytes are in the arena.
     staged: bool,
     /// A dispatch's slabs still to run, once its counts are read.
     slabs: Option<Slabs>,
+    /// The texel move those slabs are of, for an image transfer.
+    moving: Option<Move>,
 }
 
 /// The job the GPU runs.
@@ -594,6 +601,7 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
                 id,
                 domain,
                 arena,
+                moves,
                 upkeep,
             }) = self.shared.work.lock().retiring.pop()
             else {
@@ -602,7 +610,7 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
             if self.current == Some(id) {
                 self.leave_current();
             }
-            drop(arena);
+            drop((arena, moves));
             if !end(&self.shared.platform, &mut self.log, &domain) {
                 self.stalled.push((domain, upkeep));
             }
@@ -785,7 +793,7 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
         let Some(work) = next(
             &running.job,
             &mut running.cursor,
-            &own.arena,
+            (own, &self.shared.moves),
             self.job_batches,
         )
         .map_err(Failure::Lost)?
@@ -961,16 +969,18 @@ struct Piece {
 }
 
 /// The next work of `job` from `cursor`, which it moves past the work: a
-/// transfer's frame, an update's bytes staged into `arena` as its first frame
-/// is made, or a compute job of at most `job_batches`, a dispatch's counts
-/// read and its stream's values written as its first job is made. `None` once
-/// every command is done.
+/// transfer's frame, an update's bytes staged into its context's arena as its
+/// first frame is made, or a compute job of at most `job_batches` — of a
+/// dispatch, its counts read and its stream's values written as its first job
+/// is made, or of a texel move of an image transfer, one of `moves`. `None`
+/// once every command is done.
 fn next<P: Platform>(
     job: &Job<V3d<P>>,
     cursor: &mut Cursor,
-    arena: &P::Carve,
+    (own, moves): (&Own<P>, &Moves),
     job_batches: u64,
 ) -> Result<Option<Work>, Loss> {
+    let arena = &own.arena;
     let commands = job.commands();
     loop {
         let Some(command) = commands.get(cursor.command) else {
@@ -1017,32 +1027,23 @@ fn next<P: Platform>(
                 push,
                 counts,
             } => {
-                if cursor.slabs.is_none() {
-                    let counts = match counts {
-                        Counts::Direct(counts) => counts,
-                        Counts::Indirect { memory, offset } => indirect(memory, offset)?,
-                    };
-                    if counts.iter().any(|&count| count > MAX_WORKGROUP_COUNT) {
-                        return Err(Loss::Fault);
-                    }
-                    // A dispatch of no workgroups runs no job.
-                    if !counts.contains(&0) {
-                        cursor.slabs = Some(
-                            Slabs::new(counts, pipeline.most(job_batches)).ok_or(Loss::Fault)?,
-                        );
-                        pipeline.supply(sets, push, counts)?;
-                    }
-                }
-                if let Some(slab) = cursor.slabs.as_mut().and_then(Iterator::next) {
-                    return Ok(Some(Work::Dispatch(pipeline.job(&slab)?)));
+                if let Some(work) = dispatched(pipeline, (sets, push, counts), cursor, job_batches)?
+                {
+                    return Ok(Some(work));
                 }
                 None
             }
-            // The device states no images and no drawing.
             JobCommand::BufferImage { .. }
             | JobCommand::CopyImage { .. }
-            | JobCommand::ClearImage { .. }
-            | JobCommand::Pass { .. } => return Err(Loss::Fault),
+            | JobCommand::ClearImage { .. } => {
+                let transfer = image_transfer(command, arena)?;
+                if let Some(work) = moved(&transfer, cursor, (own, moves), job_batches)? {
+                    return Ok(Some(work));
+                }
+                None
+            }
+            // The device states no drawing.
+            JobCommand::Pass { .. } => return Err(Loss::Fault),
         };
         let Some(Piece { len, dst, source }) = piece else {
             *cursor = Cursor {
@@ -1068,6 +1069,116 @@ fn next<P: Platform>(
         let frame = TransferFrame::new(width, height, advance(dst)?, source).ok_or(Loss::Fault)?;
         cursor.done += frame.bytes();
         return Ok(Some(Work::Frame(frame)));
+    }
+}
+
+/// The next compute job of a dispatch of `pipeline` from `cursor`, which it
+/// moves past the job: its counts read and its stream's values written as
+/// its first job is made. `None` once every slab has run.
+fn dispatched<P: Platform>(
+    pipeline: &V3dCompute<P>,
+    (sets, push, counts): (Sets<'_, V3d<P>>, &[u32], Counts<'_, V3dMemory<P>>),
+    cursor: &mut Cursor,
+    job_batches: u64,
+) -> Result<Option<Work>, Loss> {
+    if cursor.slabs.is_none() {
+        let counts = match counts {
+            Counts::Direct(counts) => counts,
+            Counts::Indirect { memory, offset } => indirect(memory, offset)?,
+        };
+        if counts.iter().any(|&count| count > MAX_WORKGROUP_COUNT) {
+            return Err(Loss::Fault);
+        }
+        // A dispatch of no workgroups runs no job.
+        if !counts.contains(&0) {
+            cursor.slabs = Some(Slabs::new(counts, pipeline.most(job_batches)).ok_or(Loss::Fault)?);
+            pipeline.supply(sets, push, counts)?;
+        }
+    }
+    cursor
+        .slabs
+        .as_mut()
+        .and_then(Iterator::next)
+        .map(|slab| pipeline.job(&slab).map(Work::Dispatch))
+        .transpose()
+}
+
+/// The texel moves the image transfer `command` runs, a clear's texel staged
+/// in `arena`.
+fn image_transfer<'a, P: Platform>(
+    command: JobCommand<'a, V3d<P>>,
+    arena: &P::Carve,
+) -> Result<Transfer<'a>, Loss> {
+    Ok(match command {
+        JobCommand::BufferImage {
+            memory,
+            offset,
+            image,
+            regions,
+            direction,
+        } => Transfer::BufferImage {
+            buffer: device(memory, offset)?,
+            image,
+            regions,
+            direction,
+        },
+        JobCommand::CopyImage { src, dst, regions } => Transfer::Images { src, dst, regions },
+        JobCommand::ClearImage {
+            image,
+            value,
+            ranges,
+        } => Transfer::Clear {
+            image,
+            value,
+            ranges,
+            staged: arena_address(arena.address(), STAGING_OFFSET).map_err(|_| Loss::Fault)?,
+        },
+        _ => return Err(Loss::Fault),
+    })
+}
+
+/// The next compute job of `transfer`'s texel moves from `cursor`, which it
+/// moves past the job: each piece's stream, push constants and records
+/// written into its context's carve of `moves` — and a clear's texel staged
+/// in its arena — as its first job is made. `None` once every piece has run.
+fn moved<P: Platform>(
+    transfer: &Transfer<'_>,
+    cursor: &mut Cursor,
+    (own, moves): (&Own<P>, &Moves),
+    job_batches: u64,
+) -> Result<Option<Work>, Loss> {
+    loop {
+        if let (Some(slabs), Some(moving)) = (cursor.slabs.as_mut(), cursor.moving) {
+            if let Some(slab) = slabs.next() {
+                let laid = moves.laid(moving).ok_or(Loss::Fault)?;
+                return Ok(Some(Work::Dispatch(laid.job(&own.moves, &slab)?)));
+            }
+            cursor.slabs = None;
+            cursor.moving = None;
+            cursor.done += 1;
+        }
+        if !transfer.has(cursor.span) {
+            return Ok(None);
+        }
+        let piece = u32::try_from(cursor.done).map_err(|_| Loss::Fault)?;
+        let Some(planned) = transfer.plan(cursor.span, piece)? else {
+            cursor.span += 1;
+            cursor.done = 0;
+            continue;
+        };
+        if let Some(texel) = planned.staged {
+            let mut bytes = [0; 16];
+            for (at, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(texel) {
+                *at = word.to_le_bytes();
+            }
+            own.arena
+                .write(STAGING_OFFSET as usize, &bytes)
+                .map_err(|_| Loss::Fault)?;
+        }
+        let laid = moves.laid(planned.moves).ok_or(Loss::Fault)?;
+        laid.supply(&own.moves, &planned, &planned.push.words(), planned.counts)?;
+        cursor.slabs = Some(Slabs::new(planned.counts, laid.most(job_batches)).ok_or(Loss::Fault)?);
+        cursor.moving = Some(planned.moves);
     }
 }
 
@@ -1103,3 +1214,7 @@ mod tests;
 #[cfg(test)]
 #[path = "engine_compute_tests.rs"]
 mod compute_tests;
+
+#[cfg(test)]
+#[path = "engine_image_tests.rs"]
+mod image_tests;

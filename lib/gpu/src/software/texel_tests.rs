@@ -1,12 +1,11 @@
+use alloc::vec::Vec;
 use tairix_colour::{linear_to_srgb, srgb_to_linear};
 use tairix_spirv::Component;
 use tairix_util::mathf::single;
 
 use core::sync::atomic::AtomicU32;
 
-use super::{
-    decode, encode, put_raw, raw_at, small_float, to_shared_exponent, to_small_float, Plane, Srgb,
-};
+use super::{decode, encode, put_raw, raw_at, threshold, Plane, Srgb, SrgbCode, SrgbSearch};
 use crate::format::{Aspects, Format};
 
 fn float(value: f32) -> u32 {
@@ -202,51 +201,50 @@ fn the_srgb_tables_are_the_colour_crates_transfer() {
     assert_eq!(alpha[0] >> 24, 128, "alpha is linear");
 }
 
+/// A code searched for alone is the code the table finds: at every
+/// threshold, a step either side, past both ends, and between.
 #[test]
-fn small_floats_round_to_nearest_and_saturate_finite_values() {
-    assert_eq!(to_small_float(1.0, 6), 15 << 6);
-    assert_eq!(to_small_float(-1.0, 6), 0, "negative is zero");
-    assert_eq!(
-        to_small_float(1.0e9, 6),
-        (31 << 6) - 1,
-        "finite past the largest is the largest"
-    );
-    assert_eq!(to_small_float(f32::INFINITY, 5), 31 << 5);
-    assert_eq!(to_small_float(f32::NAN, 5) >> 5, 31);
-    assert_ne!(to_small_float(f32::NAN, 5) & 31, 0);
-    for bits in 0u32..(31 << 6) {
-        assert_eq!(to_small_float(small_float(bits, 6), 6), bits, "{bits:#x}");
-    }
-    for bits in 0u32..(31 << 5) {
-        assert_eq!(to_small_float(small_float(bits, 5), 5), bits, "{bits:#x}");
+fn a_searched_srgb_code_is_the_tables() {
+    let srgb = Srgb::new();
+    let mut linear: Vec<f32> = (0..255)
+        .map(threshold)
+        .flat_map(|at| [at.next_down(), at, at.next_up()])
+        .collect();
+    linear.extend((0u16..=1000).map(|step| f32::from(step) / 1000.0));
+    linear.extend([-1.0, -0.0, 2.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN]);
+    for value in linear {
+        assert_eq!(
+            SrgbSearch.to_code(value),
+            srgb.to_code(value),
+            "linear {value}"
+        );
     }
 }
 
 #[test]
-fn a_shared_exponent_keeps_the_largest_channel_in_nine_bits() {
+fn packed_floats_keep_each_channel_through_their_shared_codec() {
     let srgb = Srgb::new();
-    let packed = to_shared_exponent([float(1.0), float(0.5), float(0.25), 0]);
-    let read = decode(Format::Rgb9E5Float, Plane::Colour, [packed, 0, 0, 0], &srgb);
-    assert_eq!(read, bits([1.0, 0.5, 0.25, 1.0]));
-    let saturated = to_shared_exponent([float(1.0e9), float(-2.0), float(f32::NAN), 0]);
-    let read = decode(
-        Format::Rgb9E5Float,
-        Plane::Colour,
-        [saturated, 0, 0, 0],
-        &srgb,
-    );
-    assert_eq!(read, bits([65408.0, 0.0, 0.0, 1.0]));
-    let carried = to_shared_exponent([float(511.9), 0, 0, 0]);
-    let read = decode(
-        Format::Rgb9E5Float,
-        Plane::Colour,
-        [carried, 0, 0, 0],
-        &srgb,
+    let through = |format: Format, rgb: [f32; 3]| {
+        let raw = encode(
+            format,
+            Plane::Colour,
+            bits([rgb[0], rgb[1], rgb[2], 0.0]),
+            &srgb,
+        );
+        decode(format, Plane::Colour, raw, &srgb)
+    };
+    assert_eq!(
+        through(Format::Rgb9E5Float, [1.0, 0.5, 0.25]),
+        bits([1.0, 0.5, 0.25, 1.0])
     );
     assert_eq!(
-        read[0],
-        512.0f32.to_bits(),
-        "rounding into the tenth bit raises the exponent"
+        through(Format::Rgb9E5Float, [1.0e9, -2.0, f32::NAN]),
+        bits([65408.0, 0.0, 0.0, 1.0])
+    );
+    assert_eq!(
+        through(Format::Rg11B10Float, [1.5, 0.125, 2.0]),
+        bits([1.5, 0.125, 2.0, 1.0]),
+        "red and green in eleven bits, blue in ten"
     );
 }
 

@@ -70,6 +70,10 @@ pub const MAX_CALL_DEPTH: usize = 255;
 /// The most resource bindings one entry point may use.
 pub const MAX_BINDINGS: usize = 1024;
 
+/// The texel and gather offsets every device takes: a constant offset is
+/// refused outside them, and a device holds a gather's computed one to them.
+pub const TEXEL_OFFSETS: core::ops::RangeInclusive<i32> = -8..=7;
+
 /// The most pairs of an image and a sampler it is sampled through that one
 /// function makes, its callees' included: one for each binding an entry point
 /// may use.

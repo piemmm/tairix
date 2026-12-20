@@ -36,7 +36,9 @@
 //! work ready — the submission, the signal, or the completion before it. It
 //! states every capability, feature and format use the seam names; it is the
 //! reference the hardware backends are held to, and the device a program has
-//! when the machine offers no other.
+//! when the machine offers no other. It picks a sample's texels by
+//! [`addressing`]'s rules, which a backend's model of its hardware reads
+//! lookups by too.
 //!
 //! # Threads
 //!
@@ -81,6 +83,7 @@ macro_rules! handle {
     };
 }
 
+pub mod addressing;
 mod backend;
 mod binding;
 mod command;
@@ -133,8 +136,9 @@ pub use image::{
 pub use info::{
     BufferUsage, DeviceInfo, Features, FormatTable, Granularity, Limits, MemoryHeap,
     MemoryProperties, MemoryType, QueueCapabilities, QueueFamily, MAX_BINDING_NUMBER,
-    MAX_CAPABILITIES, MAX_GRANULARITY_LOG2, MAX_MEMORY_HEAPS, MAX_MEMORY_TYPES,
-    MAX_QUEUES_PER_FAMILY, MAX_QUEUE_FAMILIES, MAX_SUBGROUP_SIZE,
+    MAX_CAPABILITIES, MAX_FILTER_PRECISION_BITS, MAX_GRANULARITY_LOG2, MAX_MEMORY_HEAPS,
+    MAX_MEMORY_TYPES, MAX_QUEUES_PER_FAMILY, MAX_QUEUE_FAMILIES, MAX_SUBGROUP_SIZE,
+    MIN_FILTER_PRECISION_BITS,
 };
 pub use memory::{MemoryUse, Upkeep};
 pub use objects::{BufferView, Image, ImageView, Sampler};

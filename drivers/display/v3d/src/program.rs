@@ -5,12 +5,19 @@ use alloc::vec::Vec;
 
 pub use tairix_shaderir::ir::Binding;
 
+pub use crate::layout::UtileStep;
+
 /// The most instructions a program holds: with [`MAX_UNIFORMS`], what one
 /// compile sandbox's answer carries.
 pub const MAX_INSTRUCTIONS: usize = 1 << 19;
 
 /// The most uniform-stream entries a program holds.
 pub const MAX_UNIFORMS: usize = 1 << 18;
+
+/// The most state records a program's lookups read: with
+/// [`MAX_INSTRUCTIONS`] and [`MAX_UNIFORMS`], what one compile sandbox's
+/// answer carries.
+pub const MAX_RECORDS: usize = 1 << 16;
 
 /// The lanes a QPU thread runs together: a batch.
 pub const LANES: u32 = 16;
@@ -93,13 +100,27 @@ impl Threads {
         }
     }
 
-    /// The words a thread's TMU output queue holds: sixteen shared by the
+    /// The words a thread's TMU output queue holds: the queue's shared by the
     /// threads.
     #[must_use]
     pub const fn queue_words(self) -> u32 {
-        16 / self.count()
+        TMU_OUTPUT_WORDS / self.count()
+    }
+
+    /// The writes a thread may queue toward one TMU access before the write
+    /// that issues it, that included: the input queue's shared by the threads,
+    /// so no thread's unissued writes can fill it under another's.
+    #[must_use]
+    pub const fn access_writes(self) -> u32 {
+        TMU_INPUT_SLOTS / self.count()
     }
 }
+
+/// The words the TMU's output queue holds for a QPU's threads.
+const TMU_OUTPUT_WORDS: u32 = 16;
+
+/// The writes its input queue holds for them.
+const TMU_INPUT_SLOTS: u32 = 16;
 
 /// An axis of a dispatch's grid of workgroups.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -158,6 +179,102 @@ pub enum Uniform {
     /// where a lane that must not access memory sends its access: every lane
     /// issues one, so each reads back a word of its own context.
     Discard,
+    /// A lookup's first configuration word: the address of the state record
+    /// `record` of [`Program::records`] holds, and the mask of the four
+    /// channels the lookup returns.
+    Texture {
+        /// The record.
+        record: u32,
+        /// The channels returned.
+        channels: u8,
+    },
+    /// A lookup's second configuration word: the address of the sampler state
+    /// record `record` holds, the per-pixel mask and 32-bit returns asked
+    /// for, and whether the bound sampler's coordinates count texels.
+    Sampler {
+        /// The record.
+        record: u32,
+    },
+    /// A word of what a binding's view or texel buffer descriptor gives a
+    /// program: the binding by its place in [`Program::bindings`], then the
+    /// descriptor.
+    View {
+        /// The binding.
+        binding: u32,
+        /// The descriptor.
+        element: u32,
+        /// Which word.
+        field: ViewField,
+    },
+}
+
+/// A word a view or texel buffer gives a program (`plans/GPU.md` GP9.7
+/// decisions 7, 8 and 13): its sizes, what a texel past it reads as, where
+/// its first level's texels lie in its image, and what a comparison's
+/// reference becomes.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum ViewField {
+    /// Its first level's texels across: a texel buffer's elements.
+    Width,
+    /// Its first level's texels down.
+    Height,
+    /// Its first level's slices.
+    Depth,
+    /// Its layers: six for each cube of a cube array.
+    Layers,
+    /// Its levels.
+    Levels,
+    /// The samples each of its texels holds.
+    Samples,
+    /// The fourth channel of what a texel of zeros reads as through it,
+    /// whose first three are zero.
+    Alpha,
+    /// The byte of its first level's first texel, from its image's first.
+    Base,
+    /// The bytes from one of its image's layers to the next.
+    LayerBytes,
+    /// The bytes from one of its first level's slices to the next.
+    SliceBytes,
+    /// A step of the index of the utile holding a texel of its first level.
+    Utile(UtileStep),
+    /// What a comparison's reference is multiplied by
+    /// ([`Reference`](crate::texture::Reference)).
+    ReferenceScale,
+    /// The least a comparison's reference is then held to.
+    ReferenceFloor,
+    /// The most a comparison's reference is then held to.
+    ReferenceCeiling,
+}
+
+/// The bytes a state record takes beside the stream: a state's 24 bytes, on
+/// a boundary of 32 the configuration word's flags keep clear.
+pub const RECORD_BYTES: u32 = 32;
+
+/// A state a program's lookups read beside its stream: of a binding's
+/// descriptor, by the binding's place in [`Program::bindings`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct Record {
+    /// The binding.
+    pub binding: u32,
+    /// The descriptor.
+    pub element: u32,
+    /// Which state of it.
+    pub kind: RecordKind,
+}
+
+/// Which state of a descriptor a record holds.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum RecordKind {
+    /// A view's texture state as a sample or gather reads it.
+    Sampled,
+    /// A view's or texel buffer's texture state as a texel's fetch, read or
+    /// write reads it.
+    Texels,
+    /// A depth view's texture state as a sample or gather comparing a
+    /// reference reads it.
+    Compared,
+    /// A sampler's state.
+    Sampler,
 }
 
 /// A compiled compute program.
@@ -174,6 +291,9 @@ pub struct Program {
     pub single_segment: bool,
     /// The bindings its uniforms name, by set and number.
     pub bindings: Vec<Binding>,
+    /// The state records its lookups read, each [`RECORD_BYTES`] on from the
+    /// one before.
+    pub records: Vec<Record>,
     /// Its workgroup's size.
     pub workgroup_size: [u32; 3],
     /// The workgroup memory each workgroup takes, in bytes.

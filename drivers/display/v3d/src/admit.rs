@@ -15,12 +15,15 @@
 use alloc::vec::Vec;
 
 use crate::program::{
-    invocations, Binding, Program, Threads, Uniform, MAX_INSTRUCTIONS, MAX_UNIFORMS, PAYLOAD,
-    SLOT_BYTES,
+    invocations, Binding, Program, RecordKind, Threads, Uniform, MAX_INSTRUCTIONS, MAX_RECORDS,
+    MAX_UNIFORMS, PAYLOAD, SLOT_BYTES,
 };
 use crate::qpu::{
     AddOp, Alu, Branch, BranchCond, Cond, CondField, Dest, Flags, Input, Instruction, Magic,
     MsfIgnore, MulOp, Mux, Pack, ReadB, Signals, Target, UniformTarget, Unpack, Update,
+};
+use crate::texture::{
+    LOOKUP_OP, P1_FLAGS, P2_AUTOLOD_OFF, P2_COMPONENT, P2_GATHER, P2_OFFSETS, P2_OP,
 };
 
 /// What the pipeline the program is admitted for allows it.
@@ -78,6 +81,30 @@ const FLAGS: u8 = 1 << 6;
 /// [`State::held`]'s bit for rtop.
 const RTOP: u8 = 1 << 7;
 
+/// Where a lookup not yet issued stands toward a reference to compare: the
+/// TMU compares only through a depth's comparing state, and only with one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Reference {
+    /// Its state does not compare, and none was given.
+    Unowed,
+    /// Its state compares, and none was given yet.
+    Owed,
+    /// Its state compares, and one was given.
+    Given,
+    /// Its state does not compare, and one was given.
+    Stray,
+}
+
+impl Reference {
+    /// Where it stands once given a reference.
+    const fn given(self) -> Self {
+        match self {
+            Self::Owed | Self::Given => Self::Given,
+            Self::Unowed | Self::Stray => Self::Stray,
+        }
+    }
+}
+
 /// What a path has written when it reaches an instruction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct State {
@@ -89,6 +116,14 @@ struct State {
     uniform: u32,
     out: u8,
     data: u8,
+    /// The configuration words of a lookup not yet issued.
+    config: u8,
+    /// The channels its first configuration word asks returned.
+    channels: u8,
+    /// Its coordinates and parameters written.
+    params: u8,
+    /// Where it stands toward a reference to compare.
+    reference: Reference,
     /// Whether the thread is in its last segment, where a switch ends it.
     last: bool,
     /// Whether the instruction before ran a thread switch.
@@ -109,7 +144,8 @@ impl State {
         if (
             self.uniform,
             self.out,
-            self.data,
+            (self.data, self.config, self.channels, self.params),
+            self.reference,
             self.last,
             self.after_switch,
             self.switch,
@@ -118,7 +154,8 @@ impl State {
         ) != (
             other.uniform,
             other.out,
-            other.data,
+            (other.data, other.config, other.channels, other.params),
+            other.reference,
             other.last,
             other.after_switch,
             other.switch,
@@ -217,7 +254,51 @@ fn magic_allowed(magic: Magic) -> bool {
             | Magic::Tmua
             | Magic::Tmuau
             | Magic::Syncb
+    ) || lookup_parameter(magic)
+        || issues_lookup(magic)
+}
+
+/// Whether a write to `magic` gives a lookup a coordinate or parameter.
+const fn lookup_parameter(magic: Magic) -> bool {
+    matches!(
+        magic,
+        Magic::Tmut | Magic::Tmur | Magic::Tmui | Magic::Tmub | Magic::Tmudref | Magic::Tmuoff
     )
+}
+
+/// Whether a write to `magic` issues a lookup, its `s` coordinate.
+const fn issues_lookup(magic: Magic) -> bool {
+    matches!(
+        magic,
+        Magic::Tmus | Magic::Tmuscm | Magic::Tmusf | Magic::Tmuslod
+    )
+}
+
+/// The fields of a lookup's third configuration word the compiler sets:
+/// its level of detail off, a gather's component, a gather, and four-bit
+/// offsets, beside the operation of a lookup.
+const P2_FIELDS: u64 = P2_AUTOLOD_OFF.mask()
+    | P2_COMPONENT.mask()
+    | P2_GATHER.mask()
+    | P2_OFFSETS[0].mask()
+    | P2_OFFSETS[1].mask()
+    | P2_OFFSETS[2].mask();
+
+/// Whether `word` is a configuration word the compiler writes at place
+/// `place` of a lookup's: its texture state's, its sampler state's or none,
+/// and its third.
+fn config_allowed(place: u8, word: Uniform) -> Option<u8> {
+    match (place, word) {
+        (0, Uniform::Texture { channels, .. }) => Some(channels),
+        (1, Uniform::Sampler { .. }) => Some(0),
+        (1, Uniform::Constant(flags)) if flags & !P1_FLAGS == 0 => Some(0),
+        (2, Uniform::Constant(word)) => {
+            let word = u64::from(word);
+            let regular = P2_OP.get(word) == LOOKUP_OP;
+            (regular && word & !(P2_FIELDS | P2_OP.mask()) == 0).then_some(0)
+        }
+        _ => None,
+    }
 }
 
 fn acc_bit(mux: Mux) -> Option<u8> {
@@ -335,7 +416,8 @@ fn check_static(alu: &Alu, ip: usize, threads: Threads) -> Result<(), Refusal> {
     if !add_allowed(alu.add.op) || !mul_allowed(alu.mul.op) {
         return Err(Refusal::Operation(ip));
     }
-    let known = Signals::LDUNIF | Signals::LDUNIFRF | Signals::LDTMU | Signals::THRSW;
+    let known =
+        Signals::LDUNIF | Signals::LDUNIFRF | Signals::LDTMU | Signals::THRSW | Signals::WRTMUC;
     if !known.contains(alu.signals) {
         return Err(Refusal::Operation(ip));
     }
@@ -392,10 +474,7 @@ fn check_static(alu: &Alu, ip: usize, threads: Threads) -> Result<(), Refusal> {
 
 /// Whether a write to `magic` hands the TMU or the barrier work.
 const fn starts_work(magic: Magic) -> bool {
-    matches!(
-        magic,
-        Magic::Tmud | Magic::Tmua | Magic::Tmuau | Magic::Syncb
-    )
+    magic.reaches_tmu() || matches!(magic, Magic::Syncb)
 }
 
 /// Each destination one its operation writes as the compiler writes it: a
@@ -427,8 +506,12 @@ fn check_destinations(alu: &Alu, ip: usize) -> Result<(), Refusal> {
         CondField::Flags(flags) => (flags.add_cond, flags.mul_cond),
         CondField::SignalDest(_) => (Cond::Always, Cond::Always),
     };
+    // A lookup's issue alone may be predicated: a write issued only by the
+    // lanes it writes, which the walk holds to a write.
     for (dest, cond) in [(alu.add.dest, add_cond), (alu.mul.dest, mul_cond)] {
-        if matches!(dest, Some(Dest::Magic(magic)) if starts_work(magic)) && cond != Cond::Always {
+        let whole_only = matches!(dest, Some(Dest::Magic(magic))
+            if starts_work(magic) && !issues_lookup(magic));
+        if whole_only && cond != Cond::Always {
             return refused;
         }
     }
@@ -476,10 +559,11 @@ fn check_flags(alu: &Alu, flags: Flags, ip: usize) -> Result<(), Refusal> {
 fn check_sequence(alu: &Alu, ip: usize) -> Result<(), Refusal> {
     let magic =
         |dest: Option<Dest>, m: &[Magic]| matches!(dest, Some(Dest::Magic(x)) if m.contains(&x));
-    let tmu = [Magic::Tmud, Magic::Tmua, Magic::Tmuau];
+    let tmu = |dest: Option<Dest>| matches!(dest, Some(Dest::Magic(m)) if m.reaches_tmu());
     let peripherals = [
-        magic(alu.add.dest, &tmu),
-        magic(alu.mul.dest, &tmu),
+        tmu(alu.add.dest),
+        tmu(alu.mul.dest),
+        alu.signals.contains(Signals::WRTMUC),
         magic(alu.add.dest, &[Magic::Syncb]),
         magic(alu.mul.dest, &[Magic::Syncb]),
         is_sfu(alu.add.op),
@@ -498,16 +582,44 @@ fn check_sequence(alu: &Alu, ip: usize) -> Result<(), Refusal> {
 fn uniform_reads(alu: &Alu) -> u32 {
     let tmuau = |d: Option<Dest>| matches!(d, Some(Dest::Magic(Magic::Tmuau)));
     u32::from(alu.signals.contains(Signals::LDUNIF) || alu.signals.contains(Signals::LDUNIFRF))
+        + u32::from(alu.signals.contains(Signals::WRTMUC))
         + u32::from(tmuau(alu.add.dest) || tmuau(alu.mul.dest))
 }
 
 fn check_entries(program: &Program, layout: &Layout<'_>) -> Result<(), Refusal> {
+    let descriptor = |binding: u32, element: u32| {
+        program
+            .bindings
+            .get(binding as usize)
+            .is_some_and(|b| element < b.count)
+    };
+    if program.records.len() > MAX_RECORDS
+        || !program
+            .records
+            .iter()
+            .all(|record| descriptor(record.binding, record.element))
+    {
+        return Err(Refusal::Layout);
+    }
+    let record = |record: u32| program.records.get(record as usize).map(|r| r.kind);
     for (at, uniform) in program.uniforms.iter().enumerate() {
         let ok = match *uniform {
-            Uniform::Address { binding, element } | Uniform::Range { binding, element } => program
-                .bindings
-                .get(binding as usize)
-                .is_some_and(|b| element < b.count),
+            Uniform::Address { binding, element }
+            | Uniform::Range { binding, element }
+            | Uniform::View {
+                binding, element, ..
+            } => descriptor(binding, element),
+            Uniform::Texture {
+                record: r,
+                channels,
+            } => {
+                channels >> 4 == 0
+                    && matches!(
+                        record(r),
+                        Some(RecordKind::Sampled | RecordKind::Texels | RecordKind::Compared)
+                    )
+            }
+            Uniform::Sampler { record: r } => record(r) == Some(RecordKind::Sampler),
             Uniform::Push(byte) => {
                 byte % 4 == 0
                     && byte
@@ -653,6 +765,10 @@ pub fn admit(program: &Program, layout: &Layout<'_>) -> Result<(), Refusal> {
         uniform: 0,
         out: 0,
         data: 0,
+        config: 0,
+        channels: 0,
+        params: 0,
+        reference: Reference::Unowed,
         last: program.single_segment,
         after_switch: false,
         switch: 0,
@@ -801,8 +917,7 @@ pub fn admit(program: &Program, layout: &Layout<'_>) -> Result<(), Refusal> {
                 for (dest, cond) in [(alu.add.dest, conds.0), (alu.mul.dest, conds.1)] {
                     if let Some(dest) = dest {
                         write(&mut s, dest, cond == Cond::Always);
-                        let tmu =
-                            matches!(dest, Dest::Magic(Magic::Tmud | Magic::Tmua | Magic::Tmuau));
+                        let tmu = matches!(dest, Dest::Magic(m) if m.reaches_tmu());
                         if tmu && s.barrier {
                             // A barrier blocks at the switch with nothing in the TMU.
                             return Err(Refusal::Sequence(ip));
@@ -820,7 +935,50 @@ pub fn admit(program: &Program, layout: &Layout<'_>) -> Result<(), Refusal> {
                                     return Err(Refusal::Queue(ip));
                                 }
                             }
+                            Dest::Magic(magic) if lookup_parameter(magic) => {
+                                if s.config == 0 {
+                                    return Err(Refusal::Sequence(ip));
+                                }
+                                s.params += 1;
+                                if magic == Magic::Tmudref {
+                                    s.reference = s.reference.given();
+                                }
+                            }
+                            Dest::Magic(magic) if issues_lookup(magic) => {
+                                if s.config == 0 {
+                                    return Err(Refusal::Sequence(ip));
+                                }
+                                let writes = u32::from(s.data) + u32::from(s.params) + 1;
+                                if writes > program.threads.access_writes() {
+                                    return Err(Refusal::Queue(ip));
+                                }
+                                if matches!(s.reference, Reference::Owed | Reference::Stray) {
+                                    return Err(Refusal::Operation(ip));
+                                }
+                                // A write returns nothing; anything else every
+                                // lane issues, reading back what it asked for.
+                                let back = if s.data == 0 {
+                                    if cond != Cond::Always || s.channels == 0 {
+                                        return Err(Refusal::Operation(ip));
+                                    }
+                                    u8::try_from(s.channels.count_ones())
+                                        .map_err(|_| Refusal::Operation(ip))?
+                                } else if s.channels == 0 {
+                                    0
+                                } else {
+                                    return Err(Refusal::Operation(ip));
+                                };
+                                s.out += back;
+                                if s.out > queue {
+                                    return Err(Refusal::Queue(ip));
+                                }
+                                (s.config, s.channels, s.params, s.data) = (0, 0, 0, 0);
+                                s.reference = Reference::Unowed;
+                            }
                             Dest::Magic(Magic::Tmua | Magic::Tmuau) => {
+                                if s.config != 0 || s.params != 0 {
+                                    return Err(Refusal::Sequence(ip));
+                                }
                                 let config = if dest == Dest::Magic(Magic::Tmuau) {
                                     if s.uniform >= uniforms {
                                         return Err(Refusal::Uniforms(ip));
@@ -859,6 +1017,30 @@ pub fn admit(program: &Program, layout: &Layout<'_>) -> Result<(), Refusal> {
                 if alu.mul.op == MulOp::MultOp && conds.1 == Cond::Always {
                     s.held |= RTOP;
                 }
+                if alu.signals.contains(Signals::WRTMUC) {
+                    if s.uniform >= uniforms || s.data != 0 || s.params != 0 {
+                        return Err(Refusal::Sequence(ip));
+                    }
+                    let entry = program
+                        .uniforms
+                        .get(s.uniform as usize)
+                        .copied()
+                        .ok_or(Refusal::Uniforms(ip))?;
+                    let channels = config_allowed(s.config, entry).ok_or(Refusal::Uniforms(ip))?;
+                    if s.config == 0 {
+                        s.channels = channels;
+                        let compares = matches!(entry, Uniform::Texture { record, .. }
+                            if program.records.get(record as usize).map(|r| r.kind)
+                                == Some(RecordKind::Compared));
+                        s.reference = if compares {
+                            Reference::Owed
+                        } else {
+                            Reference::Unowed
+                        };
+                    }
+                    s.config += 1;
+                    s.uniform += 1;
+                }
                 if alu.signals.contains(Signals::LDUNIF) || alu.signals.contains(Signals::LDUNIFRF)
                 {
                     if s.uniform >= uniforms {
@@ -891,7 +1073,7 @@ pub fn admit(program: &Program, layout: &Layout<'_>) -> Result<(), Refusal> {
                     } else if s.switch != 0 {
                         return Err(Refusal::Sequence(ip));
                     } else if s.last {
-                        if s.out != 0 || s.data != 0 {
+                        if s.out != 0 || s.data != 0 || s.config != 0 || s.params != 0 {
                             return Err(Refusal::Queue(ip));
                         }
                         s.ending = 3;
@@ -908,8 +1090,9 @@ pub fn admit(program: &Program, layout: &Layout<'_>) -> Result<(), Refusal> {
         if s.switch != 0 {
             s.switch -= 1;
             if s.switch == 0 {
-                // A store's data never waits across a switch for its address.
-                if s.data != 0 {
+                // A store's data never waits across a switch for its address,
+                // nor a lookup's words for its issue.
+                if s.data != 0 || s.config != 0 || s.params != 0 {
                     return Err(Refusal::Queue(ip));
                 }
                 s.held = 0;
@@ -994,4 +1177,4 @@ fn write(s: &mut State, dest: Dest, whole: bool) {
 
 #[cfg(test)]
 #[path = "admit_tests.rs"]
-mod tests;
+pub(crate) mod tests;

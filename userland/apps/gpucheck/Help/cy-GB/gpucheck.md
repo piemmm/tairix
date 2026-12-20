@@ -26,7 +26,12 @@ system ei hun ar lun hysbys. Os gall y GPU
 ddal pob math o lun y mae'r cam nesaf yn ei ddefnyddio, mae'r gwaith yn
 copïo lluniau i mewn i'r cof ac allan ohono ac o un llun i'r llall, yn
 eu clirio, ac yn rhedeg rhaglen sy'n darllen, yn ysgrifennu ac yn samplu
-lluniau. Os gall y GPU luniadu, mae'r gwaith yn lluniadu siapiau,
+lluniau. Mae hefyd yn copïo drwy luniau o bob maint tecsel ac o
+lawer o siapiau, yn darllen llun bach yn ôl o bob math y gall y
+GPU ei samplu, ac yn samplu lluniau rhwng eu tecseli, a rhaid i
+bob sampl o'r fath gyfateb i sampl y ddyfais feddalwedd mor fanwl
+ag y mae'r GPU yn dweud ei fod yn pwyso tecseli. Os gall y GPU
+luniadu, mae'r gwaith yn lluniadu siapiau,
 pwyntiau a llinell o liwiau hysbys i mewn i luniau, gan guddio'r hyn
 sydd y tu ôl, gan hepgor siapiau sy'n wynebu i ffwrdd, gan gymysgu
 lliwiau a chadw rhai heb eu cyffwrdd, ac yn casglu pedwar sampl o bob
@@ -46,10 +51,13 @@ farnu ond ar y camau y mae'n dweud y gall eu rhedeg, felly caiff GPU nad
 yw'n rhedeg rhaglenni ei wirio o ran copïo a llenwi yn unig.
 
 Mae'r gorchymyn yn argraffu un llinell ar gyfer pob GPU, gan enwi ei
-nod caledwedd: naill ai bod y GPU yn cytuno, neu'r gwahaniaeth cyntaf a
-ganfuwyd — y gwaith wedi'i wrthod, ac ar ba gam; beit sy'n darllen yn
-wahanol; ateb gwahanol i'r llenwad; gwerth a adawodd rhaglen graffeg yn
-wahanol; beit o lun sy'n darllen yn wahanol; beit o luniad sy'n darllen
+nod caledwedd: naill ai bod y GPU yn cytuno, gan enwi unrhyw gam na
+chafodd ei farnu arno, neu'r gwahaniaeth cyntaf a ganfuwyd — y gwaith
+wedi'i wrthod, ac ar ba gam; beit sy'n darllen yn wahanol; ateb gwahanol
+i'r llenwad; gwerth a adawodd rhaglen graffeg yn wahanol; beit o lun
+sy'n darllen yn wahanol; gwerth a ddarllenwyd o lun yn wahanol; sampl
+rhwng tecseli ymhellach oddi wrth sampl y ddyfais feddalwedd nag y mae'r
+GPU yn dweud y gall fod; beit o luniad sy'n darllen
 yn wahanol; ateb gwahanol i'r lluniadu o restr; ateb gwahanol i'r gwaith
 heibio i derfynau'r GPU; neu gyfarwyddyd a roddodd, yn un o'r rhaglenni
 bach, ateb ymhellach oddi wrth ateb y ddyfais feddalwedd nag y mae ei

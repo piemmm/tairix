@@ -50,12 +50,12 @@ impl Sense {
 const SIGN: u32 = 0x8000_0000;
 const MAGNITUDE: u32 = 0x7fff_ffff;
 const INFINITY: u32 = 0x7f80_0000;
-const ONE: u32 = 0x3f80_0000;
+pub(super) const ONE: u32 = 0x3f80_0000;
 const HALF: u32 = 0x3f00_0000;
 const CANONICAL_NAN: u32 = 0x7fc0_0000;
 
 impl Sel<'_> {
-    fn f(&mut self, value: f32) -> Result<Src, Refusal> {
+    pub(super) fn f(&mut self, value: f32) -> Result<Src, Refusal> {
         self.konst(value.to_bits())
     }
 
@@ -74,14 +74,26 @@ impl Sel<'_> {
     }
 
     /// Flag A pushed from `op` of `a` and `b`, the result dropped.
-    fn flags(&mut self, op: Op, a: Src, b: Option<Src>, push: Push) -> Result<(), Refusal> {
+    pub(super) fn flags(
+        &mut self,
+        op: Op,
+        a: Src,
+        b: Option<Src>,
+        push: Push,
+    ) -> Result<(), Refusal> {
         let mut inst = MInst::alu(op, Some(Loc::Magic(Magic::Nop)), Some(a), b);
         inst.push = push;
         self.emit(inst)
     }
 
     /// Flag A updated by `op` of `a` and `b`.
-    fn update(&mut self, op: Op, a: Src, b: Option<Src>, update: Update) -> Result<(), Refusal> {
+    pub(super) fn update(
+        &mut self,
+        op: Op,
+        a: Src,
+        b: Option<Src>,
+        update: Update,
+    ) -> Result<(), Refusal> {
         let mut inst = MInst::alu(op, Some(Loc::Magic(Magic::Nop)), Some(a), b);
         inst.update = update;
         self.emit(inst)
@@ -199,7 +211,14 @@ impl Sel<'_> {
             Some(a),
             Some(b),
         ))?;
-        self.mul(MulOp::UMul24, a, b)
+        let t = self.temp()?;
+        self.emit(MInst::alu(
+            Op::Mul(MulOp::UMul24),
+            Some(Loc::Temp(t)),
+            Some(a),
+            Some(b),
+        ))?;
+        Ok(Src::Loc(Loc::Temp(t)))
     }
 
     /// The unsigned 64-bit product of `a` and `b`: its low then high word.
@@ -399,9 +418,9 @@ impl Sel<'_> {
     fn recip(&mut self, x: Src) -> Result<Src, Refusal> {
         let r = self.sfu(AddOp::Recip, x)?;
         let two = self.f(2.0)?;
-        let prod = self.mul(MulOp::FMul, x, r)?;
+        let prod = self.fmul(x, r)?;
         let step = self.add(AddOp::FSub, two, prod)?;
-        let sharp = self.mul(MulOp::FMul, r, step)?;
+        let sharp = self.fmul(r, step)?;
         self.nan_test(sharp)?;
         self.pick(r, sharp)
     }
@@ -412,18 +431,18 @@ impl Sel<'_> {
         let three_halves = self.f(1.5)?;
         // x * y first, a root no single overflows or underflows: x * y * y
         // squared first leaves the normal range at either end of it.
-        let xy = self.mul(MulOp::FMul, x, y)?;
-        let xyy = self.mul(MulOp::FMul, xy, y)?;
-        let t = self.mul(MulOp::FMul, half, xyy)?;
+        let xy = self.fmul(x, y)?;
+        let xyy = self.fmul(xy, y)?;
+        let t = self.fmul(half, xyy)?;
         let s = self.add(AddOp::FSub, three_halves, t)?;
-        let sharp = self.mul(MulOp::FMul, y, s)?;
+        let sharp = self.fmul(y, s)?;
         self.nan_test(sharp)?;
         self.pick(y, sharp)
     }
 
-    fn sqrt(&mut self, x: Src) -> Result<Src, Refusal> {
+    pub(super) fn sqrt(&mut self, x: Src) -> Result<Src, Refusal> {
         let r = self.rsqrt(x)?;
-        let s = self.mul(MulOp::FMul, x, r)?;
+        let s = self.fmul(x, r)?;
         // A zero, a subnormal the SFU reads as one, and infinity make the
         // product a NaN: the first two root to a zero of their sign, the last
         // to itself.
@@ -441,7 +460,7 @@ impl Sel<'_> {
         self.sfu(AddOp::Exp, x)
     }
 
-    fn log2(&mut self, x: Src) -> Result<Src, Refusal> {
+    pub(super) fn log2(&mut self, x: Src) -> Result<Src, Refusal> {
         self.sfu(AddOp::Log, x)
     }
 
@@ -459,7 +478,7 @@ impl Sel<'_> {
 
     fn sin(&mut self, x: Src, cos: bool) -> Result<Src, Refusal> {
         let inv_pi = self.f(core::f32::consts::FRAC_1_PI)?;
-        let mut t = self.mul(MulOp::FMul, x, inv_pi)?;
+        let mut t = self.fmul(x, inv_pi)?;
         if cos {
             let half = self.f(0.5)?;
             t = self.add(AddOp::FAdd, t, half)?;
@@ -467,9 +486,9 @@ impl Sel<'_> {
         self.sin_turns(t)
     }
 
-    fn div(&mut self, a: Src, b: Src) -> Result<Src, Refusal> {
+    pub(super) fn div(&mut self, a: Src, b: Src) -> Result<Src, Refusal> {
         let r = self.recip(b)?;
-        self.mul(MulOp::FMul, a, r)
+        self.fmul(a, r)
     }
 
     /// `atan(x)` over all reals: a polynomial on `[-1, 1]`, and
@@ -481,7 +500,7 @@ impl Sel<'_> {
         let inv = self.recip(ax)?;
         let beyond = self.fcmp(Relation::Greater, true, ax, one)?;
         let z = self.choose(beyond, inv, ax)?;
-        let zz = self.mul(MulOp::FMul, z, z)?;
+        let zz = self.fmul(z, z)?;
         // Hastings' odd polynomial for [-1, 1], within 1e-5 of atan: far
         // inside the 4096 ULP Vulkan allows.
         let coefficients = [
@@ -493,11 +512,11 @@ impl Sel<'_> {
         ];
         let mut acc = self.f(-0.011_721_2)?;
         for c in coefficients {
-            let p = self.mul(MulOp::FMul, acc, zz)?;
+            let p = self.fmul(acc, zz)?;
             let cv = self.f(c)?;
             acc = self.add(AddOp::FAdd, p, cv)?;
         }
-        let at = self.mul(MulOp::FMul, acc, z)?;
+        let at = self.fmul(acc, z)?;
         let half_pi = self.f(core::f32::consts::FRAC_PI_2)?;
         let reflected = self.add(AddOp::FSub, half_pi, at)?;
         let beyond = self.fcmp(Relation::Greater, true, ax, one)?;
@@ -528,14 +547,14 @@ impl Sel<'_> {
 
     fn exp(&mut self, x: Src) -> Result<Src, Refusal> {
         let k = self.f(core::f32::consts::LOG2_E)?;
-        let t = self.mul(MulOp::FMul, x, k)?;
+        let t = self.fmul(x, k)?;
         self.exp2(t)
     }
 
     fn ln(&mut self, x: Src) -> Result<Src, Refusal> {
         let l = self.log2(x)?;
         let k = self.f(core::f32::consts::LN_2)?;
-        self.mul(MulOp::FMul, l, k)
+        self.fmul(l, k)
     }
 
     /// The single-component float function `op`.
@@ -605,11 +624,11 @@ impl Sel<'_> {
             }
             Op1::Radians => {
                 let k = self.f(core::f32::consts::PI / 180.0)?;
-                self.mul(MulOp::FMul, x, k)?
+                self.fmul(x, k)?
             }
             Op1::Degrees => {
                 let k = self.f(180.0 / core::f32::consts::PI)?;
-                self.mul(MulOp::FMul, x, k)?
+                self.fmul(x, k)?
             }
             Op1::Sin => self.sin(x, false)?,
             Op1::Cos => self.sin(x, true)?,
@@ -621,7 +640,7 @@ impl Sel<'_> {
             Op1::Atan => self.atan(x)?,
             Op1::Asin | Op1::Acos => {
                 let one = self.f(1.0)?;
-                let xx = self.mul(MulOp::FMul, x, x)?;
+                let xx = self.fmul(x, x)?;
                 let rest = self.add(AddOp::FSub, one, xx)?;
                 let root = self.sqrt(rest)?;
                 if op == Op1::Asin {
@@ -638,11 +657,11 @@ impl Sel<'_> {
                 match op {
                     Op1::Sinh => {
                         let d = self.add(AddOp::FSub, e, inv)?;
-                        self.mul(MulOp::FMul, d, half)?
+                        self.fmul(d, half)?
                     }
                     Op1::Cosh => {
                         let s = self.add(AddOp::FAdd, e, inv)?;
-                        self.mul(MulOp::FMul, s, half)?
+                        self.fmul(s, half)?
                     }
                     _ => {
                         let d = self.add(AddOp::FSub, e, inv)?;
@@ -662,7 +681,7 @@ impl Sel<'_> {
             }
             Op1::Asinh | Op1::Acosh => {
                 let one = self.f(1.0)?;
-                let xx = self.mul(MulOp::FMul, x, x)?;
+                let xx = self.fmul(x, x)?;
                 let inner = if op == Op1::Asinh {
                     self.add(AddOp::FAdd, xx, one)?
                 } else {
@@ -679,7 +698,7 @@ impl Sel<'_> {
                 let q = self.div(up, down)?;
                 let l = self.ln(q)?;
                 let h = self.f(0.5)?;
-                self.mul(MulOp::FMul, l, h)?
+                self.fmul(l, h)?
             }
             Op1::Exp => self.exp(x)?,
             Op1::Log => self.ln(x)?,
@@ -811,13 +830,13 @@ impl Sel<'_> {
     /// its sign.
     fn flushed(&mut self, x: Src) -> Result<Src, Refusal> {
         let one = self.f(1.0)?;
-        self.mul(MulOp::FMul, x, one)
+        self.fmul(x, one)
     }
 
     /// GLSL's minimum or maximum of floats: `y` where it is the lesser
     /// (greater), else `x`. The comparison reads a subnormal as a zero, so a
     /// selection answered as a result is [`Self::flushed`] the same way.
-    fn fminmax(&mut self, x: Src, y: Src, max: bool) -> Result<Src, Refusal> {
+    pub(super) fn fminmax(&mut self, x: Src, y: Src, max: bool) -> Result<Src, Refusal> {
         let other = if max {
             self.fcmp(Relation::Less, true, x, y)?
         } else {
@@ -840,7 +859,7 @@ impl Sel<'_> {
         Ok(match op {
             Op2::FAdd => self.add(AddOp::FAdd, x, y)?,
             Op2::FSub => self.add(AddOp::FSub, x, y)?,
-            Op2::FMul => self.mul(MulOp::FMul, x, y)?,
+            Op2::FMul => self.fmul(x, y)?,
             Op2::FDiv => self.div(x, y)?,
             Op2::FRem | Op2::FMod => {
                 let q = self.div(x, y)?;
@@ -849,13 +868,13 @@ impl Sel<'_> {
                 } else {
                     self.add1(AddOp::FFloor, q)?
                 };
-                let back = self.mul(MulOp::FMul, whole, y)?;
+                let back = self.fmul(whole, y)?;
                 self.add(AddOp::FSub, x, back)?
             }
             Op2::Atan2 => self.atan2(x, y)?,
             Op2::Pow => {
                 let l = self.log2(x)?;
-                let p = self.mul(MulOp::FMul, y, l)?;
+                let p = self.fmul(y, l)?;
                 self.exp2(p)?
             }
             Op2::FMin | Op2::FMax | Op2::NMin | Op2::NMax => {
@@ -990,8 +1009,8 @@ impl Sel<'_> {
                 Op3::FMix => {
                     let one = self.f(1.0)?;
                     let inv = self.add(AddOp::FSub, one, z)?;
-                    let p = self.mul(MulOp::FMul, x, inv)?;
-                    let q = self.mul(MulOp::FMul, y, z)?;
+                    let p = self.fmul(x, inv)?;
+                    let q = self.fmul(y, z)?;
                     self.add(AddOp::FAdd, p, q)?
                 }
                 Op3::SmoothStep => {
@@ -1005,13 +1024,13 @@ impl Sel<'_> {
                     let t = self.nan_to_zero(t)?;
                     let two = self.f(2.0)?;
                     let three = self.f(3.0)?;
-                    let tt = self.mul(MulOp::FMul, t, t)?;
-                    let twice = self.mul(MulOp::FMul, two, t)?;
+                    let tt = self.fmul(t, t)?;
+                    let twice = self.fmul(two, t)?;
                     let rest = self.add(AddOp::FSub, three, twice)?;
-                    self.mul(MulOp::FMul, tt, rest)?
+                    self.fmul(tt, rest)?
                 }
                 Op3::Fma => {
-                    let p = self.mul(MulOp::FMul, x, y)?;
+                    let p = self.fmul(x, y)?;
                     self.add(AddOp::FAdd, p, z)?
                 }
             };
@@ -1253,7 +1272,7 @@ impl Sel<'_> {
         for k in 0..n {
             let x = self.src(a, oa + k * sa)?;
             let y = self.src(b, ob + k * sb)?;
-            let p = self.mul(MulOp::FMul, x, y)?;
+            let p = self.fmul(x, y)?;
             acc = Some(match acc {
                 None => p,
                 Some(s) => self.add(AddOp::FAdd, s, p)?,
@@ -1280,7 +1299,7 @@ impl Sel<'_> {
                 let s = self.src(b, 0)?;
                 for k in 0..count {
                     let x = self.src(a, k)?;
-                    let r = self.mul(MulOp::FMul, x, s)?;
+                    let r = self.fmul(x, s)?;
                     let d = Self::dst(dst, k)?;
                     self.mov(d, r, false)?;
                 }
@@ -1319,7 +1338,7 @@ impl Sel<'_> {
                     for r in 0..rows {
                         let x = self.src(a, r)?;
                         let y = self.src(b, col)?;
-                        let v = self.mul(MulOp::FMul, x, y)?;
+                        let v = self.fmul(x, y)?;
                         let d = Self::dst(dst, col * rows + r)?;
                         self.mov(d, v, false)?;
                     }
@@ -1352,7 +1371,7 @@ impl Sel<'_> {
                     let x = self.src(a, k)?;
                     let y = self.src(b, k)?;
                     let diff = self.add(AddOp::FSub, x, y)?;
-                    let sq = self.mul(MulOp::FMul, diff, diff)?;
+                    let sq = self.fmul(diff, diff)?;
                     acc = Some(match acc {
                         None => sq,
                         Some(s) => self.add(AddOp::FAdd, s, sq)?,
@@ -1367,7 +1386,7 @@ impl Sel<'_> {
                 let inv = self.rsqrt(s)?;
                 for k in 0..n {
                     let x = self.src(a, k)?;
-                    let r = self.mul(MulOp::FMul, x, inv)?;
+                    let r = self.fmul(x, inv)?;
                     let d = Self::dst(dst, k)?;
                     self.mov(d, r, false)?;
                 }
@@ -1376,8 +1395,8 @@ impl Sel<'_> {
                 for (k, (i, j)) in [(1u32, 2u32), (2, 0), (0, 1)].into_iter().enumerate() {
                     let (ai, aj) = (self.src(a, i)?, self.src(a, j)?);
                     let (bi, bj) = (self.src(b, i)?, self.src(b, j)?);
-                    let p = self.mul(MulOp::FMul, ai, bj)?;
-                    let q = self.mul(MulOp::FMul, aj, bi)?;
+                    let p = self.fmul(ai, bj)?;
+                    let q = self.fmul(aj, bi)?;
                     let r = self.add(AddOp::FSub, p, q)?;
                     let d = Self::dst(dst, u32::try_from(k).map_err(|_| Refusal::Malformed)?)?;
                     self.mov(d, r, false)?;
@@ -1401,10 +1420,10 @@ impl Sel<'_> {
             Linear::Reflect { n } => {
                 let dp = self.dot(b, a, n, (1, 1), (0, 0))?;
                 let two = self.f(2.0)?;
-                let s = self.mul(MulOp::FMul, two, dp)?;
+                let s = self.fmul(two, dp)?;
                 for k in 0..n {
                     let (i, nn) = (self.src(a, k)?, self.src(b, k)?);
-                    let p = self.mul(MulOp::FMul, s, nn)?;
+                    let p = self.fmul(s, nn)?;
                     let r = self.add(AddOp::FSub, i, p)?;
                     let d = Self::dst(dst, k)?;
                     self.mov(d, r, false)?;
@@ -1417,21 +1436,21 @@ impl Sel<'_> {
                 let e = self.src(c, 0)?;
                 let ni = self.dot(b, a, n, (1, 1), (0, 0))?;
                 let one = self.f(1.0)?;
-                let ni2 = self.mul(MulOp::FMul, ni, ni)?;
+                let ni2 = self.fmul(ni, ni)?;
                 let rest = self.add(AddOp::FSub, one, ni2)?;
-                let e2 = self.mul(MulOp::FMul, e, e)?;
-                let t = self.mul(MulOp::FMul, e2, rest)?;
+                let e2 = self.fmul(e, e)?;
+                let t = self.fmul(e2, rest)?;
                 let k = self.add(AddOp::FSub, one, t)?;
                 let root = self.sqrt(k)?;
-                let eni = self.mul(MulOp::FMul, e, ni)?;
+                let eni = self.fmul(e, ni)?;
                 let s = self.add(AddOp::FAdd, eni, root)?;
                 let zero = self.f(0.0)?;
                 let total = self.fcmp(Relation::Less, true, k, zero)?;
                 let total = self.truth(total)?;
                 for w in 0..n {
                     let (i, nn) = (self.src(a, w)?, self.src(b, w)?);
-                    let p = self.mul(MulOp::FMul, e, i)?;
-                    let q = self.mul(MulOp::FMul, s, nn)?;
+                    let p = self.fmul(e, i)?;
+                    let q = self.fmul(s, nn)?;
                     let r = self.add(AddOp::FSub, p, q)?;
                     self.zero_test(total)?;
                     let zero_f = self.f(0.0)?;
@@ -1463,8 +1482,8 @@ impl Sel<'_> {
         match n {
             1 => at(0, 0),
             2 => {
-                let p = self.mul(MulOp::FMul, at(0, 0)?, at(1, 1)?)?;
-                let q = self.mul(MulOp::FMul, at(0, 1)?, at(1, 0)?)?;
+                let p = self.fmul(at(0, 0)?, at(1, 1)?)?;
+                let q = self.fmul(at(0, 1)?, at(1, 0)?)?;
                 self.add(AddOp::FSub, p, q)
             }
             _ => {
@@ -1479,7 +1498,7 @@ impl Sel<'_> {
                         }
                     }
                     let sub = self.det_of(&minor, n - 1)?;
-                    let term = self.mul(MulOp::FMul, at(r, 0)?, sub)?;
+                    let term = self.fmul(at(r, 0)?, sub)?;
                     acc = Some(match acc {
                         None => term,
                         Some(s) if r % 2 == 1 => self.add(AddOp::FSub, s, term)?,
@@ -1528,7 +1547,7 @@ impl Sel<'_> {
                 } else {
                     cof
                 };
-                let v = self.mul(MulOp::FMul, cof, inv_det)?;
+                let v = self.fmul(cof, inv_det)?;
                 let d = Self::dst(dst, c * n + r)?;
                 self.mov(d, v, false)?;
             }
@@ -1547,14 +1566,19 @@ impl Sel<'_> {
 
     /// `round(clamp(x, lo, 1) * scale)` as an integer: a normalized packing's
     /// component.
-    fn norm_component(&mut self, x: Src, signed: bool, scale: f32) -> Result<Src, Refusal> {
+    pub(super) fn norm_component(
+        &mut self,
+        x: Src,
+        signed: bool,
+        scale: f32,
+    ) -> Result<Src, Refusal> {
         let lo = self.f(if signed { -1.0 } else { 0.0 })?;
         let one = self.f(1.0)?;
         let c = self.fminmax(x, lo, true)?;
         let c = self.fminmax(c, one, false)?;
         let c = self.nan_to_zero(c)?;
         let s = self.f(scale)?;
-        let v = self.mul(MulOp::FMul, c, s)?;
+        let v = self.fmul(c, s)?;
         // Round half away from zero, as the packing functions define.
         let half = self.i(HALF)?;
         let sign_mask = self.i(SIGN)?;
@@ -1646,7 +1670,7 @@ impl Sel<'_> {
 
     /// A single as a half's 16 bits, rounded to nearest, ties to even, a
     /// subnormal half kept: integer work on its fields.
-    fn quantize_bits(&mut self, x: Src) -> Result<Src, Refusal> {
+    pub(super) fn quantize_bits(&mut self, x: Src) -> Result<Src, Refusal> {
         let sixteen = self.i(16)?;
         let thirteen = self.i(13)?;
         let twenty_three = self.i(23)?;

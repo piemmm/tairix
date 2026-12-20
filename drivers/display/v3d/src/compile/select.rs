@@ -19,7 +19,7 @@ use super::flow::Flow;
 use super::mach::{Exit, MBlock, MInst, Op, Sig, Src};
 use super::{filled, push, Refusal, Unsupported};
 use crate::compile::mach::Loc;
-use crate::program::{invocations, Threads, Uniform, PAYLOAD};
+use crate::program::{invocations, Record, Threads, Uniform, PAYLOAD};
 use crate::qpu::{AddOp, BranchCond, Cond, Magic, MsfIgnore, MulOp, Push, SmallImm, Update};
 
 /// What the allocator needs to know of a temporary.
@@ -46,6 +46,11 @@ pub(super) struct Selected {
     pub switches: bool,
     /// The execute register, where any block runs predicated.
     pub exec: Option<u32>,
+    /// The state records its lookups read.
+    pub records: Vec<Record>,
+    /// The most writes any of its TMU accesses queues, the one issuing it
+    /// included: no more than a thread of the threads it runs as may.
+    pub access_writes: u32,
 }
 
 /// Where a word of a lane's private or shared memory is held.
@@ -203,6 +208,11 @@ pub(super) struct Sel<'s> {
     skipped: Vec<Vec<u32>>,
     /// TMU loads issued and not yet collected, and stores not yet waited for.
     pub(super) pending: super::memory::Pending,
+    /// The state records the lookups read, each once, and each's place.
+    pub(super) records: Vec<Record>,
+    pub(super) record_index: OrderedMap<Record, u32>,
+    /// The most writes any TMU access queues, the one issuing it included.
+    pub(super) access_writes: u32,
 }
 
 impl Sel<'_> {
@@ -424,11 +434,12 @@ impl Sel<'_> {
         Ok(Src::Loc(Loc::Temp(t)))
     }
 
-    /// `a op b` on the multiply ALU into a fresh temporary.
-    pub(super) fn mul(&mut self, op: MulOp, a: Src, b: Src) -> Result<Src, Refusal> {
+    /// `a * b` as singles, into a fresh temporary. An integer product is
+    /// [`Self::imul`]'s alone, since its `umul24` needs the `multop` before it.
+    pub(super) fn fmul(&mut self, a: Src, b: Src) -> Result<Src, Refusal> {
         let t = self.temp()?;
         self.emit(MInst::alu(
-            Op::Mul(op),
+            Op::Mul(MulOp::FMul),
             Some(Loc::Temp(t)),
             Some(a),
             Some(b),
@@ -1021,6 +1032,9 @@ pub(super) fn select(
         held_phis: held,
         skipped,
         pending: super::memory::Pending::default(),
+        records: Vec::new(),
+        record_index: OrderedMap::new(),
+        access_writes: 0,
     };
     sel.prologue()?;
     for at in 0..shader.blocks.len() {
@@ -1039,6 +1053,8 @@ pub(super) fn select(
         scratch_slots: sel.scratch_slots,
         switches: sel.switches,
         exec: sel.exec,
+        records: sel.records,
+        access_writes: sel.access_writes,
     })
 }
 
@@ -1621,8 +1637,22 @@ impl Sel<'_> {
                 b,
             } => self.atomic(op, order, root, ptr, dst, a, b),
             Inst::Fence(order) => self.fence(order),
-            Inst::TexelPointer { .. } | Inst::Image(_) => {
-                Err(Refusal::Unsupported(Unsupported::Image))
+            Inst::TexelPointer {
+                dst,
+                image,
+                shape,
+                handle,
+                coord,
+                coords,
+                sample,
+            } => self.texel_pointer(dst, (image, shape), handle, (coord, coords), sample),
+            Inst::Image(at) => {
+                let image = *self
+                    .shader
+                    .images
+                    .get(at as usize)
+                    .ok_or(Refusal::Malformed)?;
+                self.image(&image)
             }
             Inst::Group { .. } => Err(Refusal::Unsupported(Unsupported::Group)),
             Inst::Derivative { .. } => Err(Refusal::Unsupported(Unsupported::Fragment)),

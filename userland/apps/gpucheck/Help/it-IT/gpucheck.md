@@ -26,7 +26,12 @@ programmi grafici propri del sistema su un'immagine nota. Se la GPU
 può contenere ogni tipo di immagine che il passo successivo usa,
 copia immagini da e verso la memoria e da un'immagine all'altra,
 le cancella ed esegue un programma che legge, scrive e campiona
-immagini. Se la GPU può disegnare, disegna in alcune immagini forme,
+immagini. Inoltre copia dati attraverso immagini con texel di ogni
+dimensione e di molte forme, rilegge una piccola immagine di ogni tipo
+che la GPU può campionare e campiona immagini tra i loro texel; ognuno
+di questi campioni deve corrispondere a quello del dispositivo software
+con la precisione con cui la GPU dichiara di pesare i texel. Se la GPU
+può disegnare, disegna in alcune immagini forme,
 punti e una linea di colori noti, nascondendo ciò che sta dietro,
 tralasciando le forme rivolte dall'altra parte, fondendo i colori
 e lasciandone alcuni intatti, e riunisce quattro campioni di ogni
@@ -47,10 +52,14 @@ solo sui passi che dichiara di poter eseguire, quindi una che non esegue
 programmi viene verificata soltanto sulla copia e sul riempimento.
 
 Il comando stampa una riga per ogni GPU, che ne nomina il nodo hardware:
-o che la GPU concorda, o la prima differenza trovata — il lavoro
-rifiutato, e a quale passo; un byte letto diversamente; una risposta
-diversa al riempimento; un valore lasciato diversamente da un programma
-grafico; un byte di un'immagine letto diversamente; un byte di un
+o che la GPU concorda, indicando ogni passo su cui non è stata
+valutata, o la prima differenza trovata — il lavoro rifiutato, e a
+quale passo; un byte letto diversamente; una risposta diversa al
+riempimento; un valore lasciato diversamente da un programma grafico;
+un byte di un'immagine letto diversamente; un valore letto
+diversamente da un'immagine; un campione tra texel che si discosta da
+quello del dispositivo software più di quanto la GPU dichiari
+possibile; un byte di un
 disegno letto diversamente; una risposta diversa al disegno a partire da
 un elenco; una risposta diversa al lavoro oltre i limiti della GPU; o
 un'istruzione, in uno dei piccoli programmi, la cui risposta si discosta

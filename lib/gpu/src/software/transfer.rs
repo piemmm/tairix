@@ -99,11 +99,15 @@ fn index(value: u64) -> Option<usize> {
 }
 
 /// Where in a texel of `format` a copy of `aspect` reads and writes its
-/// bytes, and how many: the whole texel, or one plane of depth and stencil.
+/// bytes, and how many: the whole texel of a format of one plane, or one
+/// plane of depth and stencil as the software device holds them, a depth of
+/// its own choosing a single; `None` for none or more than one it holds.
 fn plane_of(format: Format, aspect: Aspects) -> Option<(usize, usize)> {
-    let copied = format.copy_bytes(aspect)? as usize;
+    if aspect.bits().count_ones() != 1 || !format.aspects().contains(aspect) {
+        return None;
+    }
     let whole = format.texel_bytes() as usize;
-    if copied == whole {
+    if format.aspects() == aspect {
         return Some((0, whole));
     }
     match aspect {

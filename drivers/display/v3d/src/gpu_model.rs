@@ -1128,16 +1128,22 @@ struct Qpus<'a> {
 }
 
 impl Qpus<'_> {
+    /// Where `len` bytes at `address` lie, recorded where no carve holds
+    /// them all.
+    fn reached(&mut self, address: u32, len: u64) -> Option<Reached> {
+        let reached = self.state.reach(address, len);
+        if reached.is_none() {
+            self.state.breach(Breach::Unreached);
+        }
+        reached
+    }
+
     /// Where the word at `address` lies, recorded where no carve holds it.
     fn word(&mut self, address: u32) -> Option<Reached> {
         if !address.is_multiple_of(4) {
             return None;
         }
-        let reached = self.state.reach(address, 4);
-        if reached.is_none() {
-            self.state.breach(Breach::Unreached);
-        }
-        reached
+        self.reached(address, 4)
     }
 }
 
@@ -1150,18 +1156,31 @@ impl Reach for Qpus<'_> {
     }
 
     fn store(&mut self, address: u32, word: u32) -> Option<()> {
-        let reached = self.word(address)?;
+        if !address.is_multiple_of(4) {
+            return None;
+        }
+        self.store_bytes(address, &word.to_le_bytes())
+    }
+
+    fn load_bytes(&mut self, address: u32, out: &mut [u8]) -> Option<()> {
+        let reached = self.reached(address, out.len() as u64)?;
+        let bytes = reached.bytes.lock();
+        out.copy_from_slice(bytes.get(reached.at..reached.at + out.len())?);
+        Some(())
+    }
+
+    fn store_bytes(&mut self, address: u32, written: &[u8]) -> Option<()> {
+        let reached = self.reached(address, written.len() as u64)?;
         if reached.access == DmaAccess::Read {
             // The MMU aborts the write, and the job runs on.
             self.state.breach(Breach::ReadOnly);
             return Some(());
         }
-        let mut bytes = reached.bytes.lock();
-        *bytes
-            .get_mut(reached.at..)?
-            .as_chunks_mut::<4>()
-            .0
-            .first_mut()? = word.to_le_bytes();
+        reached
+            .bytes
+            .lock()
+            .get_mut(reached.at..reached.at + written.len())?
+            .copy_from_slice(written);
         self.state.tmu_dirty.insert((reached.domain, reached.base));
         Some(())
     }
@@ -1213,6 +1232,16 @@ impl Carve for ModelCarve {
         held.get_mut(offset..end)
             .ok_or(DriverError::OutOfRange)?
             .copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn zero(&self, offset: usize, len: usize) -> Result<(), DriverError> {
+        self.touched();
+        let mut held = self.bytes.lock();
+        let end = offset.checked_add(len).ok_or(DriverError::OutOfRange)?;
+        held.get_mut(offset..end)
+            .ok_or(DriverError::OutOfRange)?
+            .fill(0);
         Ok(())
     }
 

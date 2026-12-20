@@ -9,11 +9,14 @@
 
 use core::sync::atomic::AtomicU32;
 
-use tairix_spirv::Component;
+use tairix_spirv::{Component, TEXEL_OFFSETS};
 use tairix_util::mathf;
 
 use super::memory::{ImageAt, Resolved, INVALID};
 use super::{each_lane, low32, Machine};
+use crate::addressing::{
+    cube_face, cube_texel, face_derivatives, layer, levels, texel_index, wrap, Levels,
+};
 use crate::format::{Aspects, Format};
 use crate::image::ViewDimension;
 use crate::sampler::{AddressMode, BorderColor, CompareOp, Filter, SamplerDesc, MAX_LOD_BIAS};
@@ -427,8 +430,6 @@ impl Machine<'_, '_, '_> {
         offset: Option<[u64; 3]>,
     ) -> Texel {
         let (_, lambda) = lambda(at, desc, lod);
-        let levels = at.view.range.levels.max(1);
-        let d = lambda.clamp(0.0, f64::from(levels - 1));
         let filter = if lambda <= 0.0 {
             desc.mag_filter
         } else {
@@ -436,22 +437,15 @@ impl Machine<'_, '_, '_> {
         };
         let compare = reference.map(|r| (r, desc.compare.unwrap_or(CompareOp::LessOrEqual)));
         let taps = |level: u32| self.filtered(at, desc, level, point, (filter, compare, offset));
-        if desc.mipmap_filter == Filter::Linear && !desc.unnormalized && levels > 1 {
-            let low = mathf::floor(d);
-            let low_level = to_u32(low);
-            let high_level = (low_level + 1).min(levels - 1);
-            // The last level is both taps, so it is filtered once.
-            let lower = taps(low_level);
-            let upper = if high_level == low_level {
-                lower
-            } else {
-                taps(high_level)
-            };
-            mix_texels(&lower, &upper, d - low)
-        } else if desc.unnormalized {
-            taps(0)
-        } else {
-            taps(to_u32(mathf::ceil(d + 0.5) - 1.0))
+        let linear = desc.mipmap_filter == Filter::Linear && !desc.unnormalized;
+        match levels(lambda, at.view.range.levels, linear) {
+            Levels::One(level) => taps(level),
+            Levels::Two { low, high, toward } => {
+                // The last level is both taps, so it is filtered once.
+                let lower = taps(low);
+                let upper = if high == low { lower } else { taps(high) };
+                mix_texels(&lower, &upper, toward)
+            }
         }
     }
 
@@ -525,12 +519,11 @@ impl Machine<'_, '_, '_> {
         for (axis, (low, part)) in base.iter_mut().zip(&mut fraction).enumerate().take(axes) {
             let shift = offset.get(axis).copied().unwrap_or(0);
             match filter {
-                Filter::Nearest => *low = floor_i64(scaled(axis)) + shift,
+                Filter::Nearest => *low = texel_index(scaled(axis)) + shift,
                 Filter::Linear => {
                     let centred = scaled(axis) - 0.5;
-                    let floor = mathf::floor(centred);
-                    *low = held_i64(floor) + shift;
-                    *part = centred - floor;
+                    *low = texel_index(centred) + shift;
+                    *part = centred - mathf::floor(centred);
                 }
             }
         }
@@ -606,14 +599,13 @@ impl Machine<'_, '_, '_> {
             // A nearest texel is clamped to its face, never carried past it.
             Filter::Nearest => {
                 let last = i64::from(on.side.max(1)) - 1;
-                let at = |coordinate: f64| floor_i64(coordinate).clamp(0, last);
+                let at = |coordinate: f64| texel_index(coordinate).clamp(0, last);
                 texel(at(on.across), at(on.down))
             }
             Filter::Linear => {
                 let (across, down) = (on.across - 0.5, on.down - 0.5);
-                let (left, top) = (mathf::floor(across), mathf::floor(down));
-                let (right, bottom) = (across - left, down - top);
-                let (i, j) = (held_i64(left), held_i64(top));
+                let (right, bottom) = (across - mathf::floor(across), down - mathf::floor(down));
+                let (i, j) = (texel_index(across), texel_index(down));
                 let mut sum = [0.0f64; 4];
                 accumulate(&mut sum, &texel(i, j), (1.0 - right) * (1.0 - bottom));
                 accumulate(&mut sum, &texel(i + 1, j), right * (1.0 - bottom));
@@ -648,7 +640,7 @@ impl Machine<'_, '_, '_> {
             ViewDimension::Cube | ViewDimension::CubeArray
         ) {
             let on = on_cube(at, 0, &point);
-            let (i, j) = (floor_i64(on.across - 0.5), floor_i64(on.down - 0.5));
+            let (i, j) = (texel_index(on.across - 0.5), texel_index(on.down - 0.5));
             let texel = |i: i64, j: i64| self.cube_texel_at(at, &on, (i, j), compare)[channel];
             return [
                 texel(i, j + 1),
@@ -693,14 +685,22 @@ impl Machine<'_, '_, '_> {
             compared(texel, compare)[channel]
         };
         let (i, j) = (
-            floor_i64(point[0] * f64::from(size[0]) - 0.5),
-            floor_i64(point[1] * f64::from(size[1]) - 0.5),
+            texel_index(point[0] * f64::from(size[0]) - 0.5),
+            texel_index(point[1] * f64::from(size[1]) - 0.5),
         );
         let footprint = |shift: [i64; 2]| [i + shift[0], j + shift[1]];
         if let Some(offsets) = four {
             return offsets.map(|shift| fetch(footprint(shift.map(|v| ops::signed(v, 32)))));
         }
-        let shift = offset.map_or([0; 2], |o| [ops::signed(o[0], 32), ops::signed(o[1], 32)]);
+        // Only a gather's offset may be computed: held to the offsets every
+        // device takes, as a constant one is.
+        let held = |word: u64| {
+            ops::signed(word, 32).clamp(
+                i64::from(*TEXEL_OFFSETS.start()),
+                i64::from(*TEXEL_OFFSETS.end()),
+            )
+        };
+        let shift = offset.map_or([0; 2], |o| [held(o[0]), held(o[1])]);
         let [i, j] = footprint(shift);
         [
             fetch([i, j + 1]),
@@ -799,9 +799,7 @@ fn on_cube(at: &ImageAt<'_>, level: u32, point: &[f64; 4]) -> OnCube {
     let absolute = view.range.base_level + level;
     let side = at.desc.level_extent(absolute).width.max(1);
     let cube = if view.dimension == ViewDimension::CubeArray {
-        to_u32(
-            mathf::round_even(point[3]).clamp(0.0, f64::from((view.range.layers / 6).max(1) - 1)),
-        )
+        layer(point[3], view.range.layers / 6)
     } else {
         0
     };
@@ -921,35 +919,13 @@ const fn spatial_axes(dimension: ViewDimension) -> usize {
     }
 }
 
-/// An arrayed view's layer, its coordinate rounded to even and held to its
-/// layers.
+/// An arrayed view's layer.
 fn layer_of(dimension: ViewDimension, point: &[f64; 4], layers: u32) -> u32 {
-    let coordinate = match dimension {
-        ViewDimension::D1Array => point[1],
-        ViewDimension::D2Array => point[2],
-        _ => return 0,
-    };
-    to_u32(mathf::round_even(coordinate).clamp(0.0, f64::from(layers.max(1) - 1)))
-}
-
-/// `i` wrapped into `0..n` as `mode` addresses it; `None` for the border.
-fn wrap(i: i64, n: u32, mode: AddressMode) -> Option<u32> {
-    let n = i64::from(n.max(1));
-    let mirror = |a: i64| if a >= 0 { a } else { -(1 + a) };
-    let wrapped = match mode {
-        AddressMode::Repeat => i.rem_euclid(n),
-        AddressMode::MirroredRepeat => (n - 1) - mirror(i.rem_euclid(2 * n) - n),
-        AddressMode::ClampToEdge => i.clamp(0, n - 1),
-        AddressMode::MirrorClampToEdge => mirror(i).clamp(0, n - 1),
-        AddressMode::ClampToBorder => {
-            if (0..n).contains(&i) {
-                i
-            } else {
-                return None;
-            }
-        }
-    };
-    u32::try_from(wrapped).ok()
+    match dimension {
+        ViewDimension::D1Array => layer(point[1], layers),
+        ViewDimension::D2Array => layer(point[2], layers),
+        _ => 0,
+    }
 }
 
 /// What unnormalised coordinates address with: clamped, to the edge or the
@@ -1020,137 +996,13 @@ fn mix_texels(low: &Texel, high: &Texel, toward: f64) -> Texel {
     })
 }
 
-/// The face of a cube the direction `(x, y, z)` meets: its major axis and
-/// that axis's sign.
-fn major_face(x: f64, y: f64, z: f64) -> u32 {
-    let (ax, ay, az) = (x.abs(), y.abs(), z.abs());
-    let (axis, value) = if ax >= ay && ax >= az {
-        (0, x)
-    } else if ay >= az {
-        (2, y)
-    } else {
-        (4, z)
-    };
-    if value >= 0.0 {
-        axis
-    } else {
-        axis + 1
-    }
-}
-
-/// A direction's components on cube face `face`: along the face's `s` and
-/// `t`, and along its major axis, signed so a direction meeting the face is
-/// positive there.
-fn on_face(face: u32, [x, y, z]: [f64; 3]) -> [f64; 3] {
-    match face {
-        0 => [-z, -y, x],
-        1 => [z, -y, -x],
-        2 => [x, z, y],
-        3 => [x, -z, -y],
-        4 => [x, -y, z],
-        _ => [-x, -y, -z],
-    }
-}
-
-/// A cube's face for the direction `(x, y, z)`, and the direction's place
-/// on it in `0..=1` along each of its axes.
-fn cube_face(x: f64, y: f64, z: f64) -> (u32, f64, f64) {
-    let face = major_face(x, y, z);
-    let [sc, tc, ma] = on_face(face, [x, y, z]);
-    let ma = if ma > 0.0 { ma } else { 1.0 };
-    (
-        face,
-        f64::midpoint(sc / ma, 1.0),
-        f64::midpoint(tc / ma, 1.0),
-    )
-}
-
-/// The derivatives `d` of the cube direction `r` carried onto the face `r`
-/// meets, along its `s` and `t`: the place on a face is a quotient of the
-/// direction's components, and changes as both of them do.
-fn face_derivatives(r: [f64; 3], d: [f64; 3]) -> [f64; 2] {
-    let face = major_face(r[0], r[1], r[2]);
-    let [sc, tc, ma] = on_face(face, r);
-    let [dsc, dtc, dma] = on_face(face, d);
-    if ma <= 0.0 || ma.is_nan() {
-        return [0.0; 2];
-    }
-    let along = |c: f64, dc: f64| 0.5 * (dc * ma - c * dma) / (ma * ma);
-    [along(sc, dsc), along(tc, dtc)]
-}
-
 /// Whether a view of `dimension` is a cube's, or an array of them.
 const fn is_cube(dimension: ViewDimension) -> bool {
     matches!(dimension, ViewDimension::Cube | ViewDimension::CubeArray)
 }
 
-/// The texel `(i, j)` of `face`, a face `side` square, carried onto the
-/// face its centre's direction meets where it lies past an edge.
-fn cube_texel(face: u32, i: i64, j: i64, side: u32) -> (u32, u32, u32) {
-    let last = i64::from(side.max(1)) - 1;
-    let within = |index: i64| u32::try_from(index.clamp(0, last)).unwrap_or(0);
-    if (0..=last).contains(&i) && (0..=last).contains(&j) {
-        return (face, within(i), within(j));
-    }
-    let width = f64::from(side.max(1));
-    // A footprint reaches one texel past the face at most.
-    let axis = |index: i64| {
-        let index = i32::try_from(index.clamp(-1, last + 1)).unwrap_or(0);
-        (2.0 * (f64::from(index) + 0.5)) / width - 1.0
-    };
-    let (sc, tc) = (axis(i), axis(j));
-    let direction = match face {
-        0 => [1.0, -tc, -sc],
-        1 => [-1.0, -tc, sc],
-        2 => [sc, 1.0, tc],
-        3 => [sc, -1.0, -tc],
-        4 => [sc, -tc, 1.0],
-        _ => [-sc, -tc, -1.0],
-    };
-    let (beside, across, down) = cube_face(direction[0], direction[1], direction[2]);
-    (
-        beside,
-        within(floor_i64(across * width)),
-        within(floor_i64(down * width)),
-    )
-}
-
 fn widen(texel: Texel) -> [u64; 4] {
     texel.map(u64::from)
-}
-
-fn floor_i64(x: f64) -> i64 {
-    held_i64(mathf::floor(x))
-}
-
-/// `floored`, already a whole number, held to an `i64` well within it.
-#[allow(
-    clippy::cast_possible_truncation,
-    reason = "the value is a whole number, held to an i64"
-)]
-fn held_i64(floored: f64) -> i64 {
-    if floored >= 9.0e18 {
-        i64::MAX / 4
-    } else if floored <= -9.0e18 {
-        i64::MIN / 4
-    } else {
-        floored as i64
-    }
-}
-
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "the value was held to a level or layer count"
-)]
-fn to_u32(x: f64) -> u32 {
-    if x.is_nan() || x <= 0.0 {
-        0
-    } else if x >= f64::from(u32::MAX) {
-        u32::MAX
-    } else {
-        x as u32
-    }
 }
 
 #[cfg(test)]

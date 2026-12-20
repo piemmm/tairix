@@ -198,6 +198,9 @@ pub enum Format {
     Depth24PlusStencil8,
 }
 
+/// The least bits [`Format::Depth24PlusStencil8`]'s depth keeps.
+pub(crate) const DEPTH24_PLUS_BITS: u32 = 24;
+
 // What the software device states of each format: everything the format's
 // encoding can mean.
 
@@ -448,6 +451,26 @@ impl Format {
     #[must_use]
     pub const fn is_srgb(self) -> bool {
         matches!(self.info().encoding, Encoding::Srgb8)
+    }
+
+    /// What a conforming device may read channel `channel` of plane `aspect`
+    /// of a texel of it as, the channel holding `exact`: for a channel of
+    /// fixed point, whose conversion Vulkan states no rounding of, from the
+    /// half step below its code to the half step above — in the sRGB domain
+    /// for an sRGB channel — and within the format's range, so read as its
+    /// own code; for [`Self::Depth24PlusStencil8`]'s depth, given the device
+    /// as a float, within a step of the 24 bits it keeps at least either
+    /// side, as it may keep either code beside it; `None` for any other
+    /// channel, read bit for bit.
+    #[must_use]
+    pub fn read_bounds(self, aspect: Aspects, channel: usize, exact: f32) -> Option<(f32, f32)> {
+        use crate::software::texel::{read_bounds, Plane};
+        let plane = match aspect {
+            Aspects::COLOR => Plane::Colour,
+            Aspects::DEPTH => Plane::Depth,
+            _ => return None,
+        };
+        read_bounds(self, plane, channel, exact)
     }
 
     /// The storage format a module declares for it, if one names it.

@@ -572,6 +572,8 @@ wire_struct!(Limits {
     max_image_array_layers,
     max_sampler_anisotropy,
     max_sampler_lod_bias,
+    sub_texel_precision_bits,
+    mipmap_precision_bits,
     max_bind_sets,
     max_binding_number,
     max_bind_set_descriptors,

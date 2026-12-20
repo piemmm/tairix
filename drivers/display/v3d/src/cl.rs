@@ -9,7 +9,7 @@
 //! here does not model is written zero, and a decoded one holding anything
 //! else is refused.
 
-use crate::field::Field;
+use crate::field::{coded, Field};
 
 /// A device address: what the V3D's MMU translates.
 pub type Address = u32;
@@ -661,27 +661,6 @@ fn fits<const WIDTH: u32>(_: Field<WIDTH>, value: u32) -> Result<u32, Unencodabl
     } else {
         Err(Unencodable::Range)
     }
-}
-
-/// The enums' field codes, one table per direction-free mapping.
-macro_rules! coded {
-    ($ty:ty { $($variant:ident = $code:expr),+ $(,)? }) => {
-        impl $ty {
-            const fn code(self) -> u32 {
-                match self {
-                    $(Self::$variant => $code,)+
-                }
-            }
-
-            #[cfg(any(test, feature = "test-support"))]
-            const fn from_code(code: u32) -> Option<Self> {
-                match code {
-                    $(c if c == $code => Some(Self::$variant),)+
-                    _ => None,
-                }
-            }
-        }
-    };
 }
 
 coded!(MemoryFormat {

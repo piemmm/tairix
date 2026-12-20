@@ -102,7 +102,11 @@ fn every_pinned_pass_runs_on_the_gpu_as_the_software_device_runs_it() {
     assert_eq!(rig.model.breaches(), []);
     let made = u32::try_from(tairix_shaders::SET.len()).expect("a count");
     let counts = rig.model.counts();
-    assert_eq!(counts.compiles, made, "a worker for each pipeline");
+    assert_eq!(
+        counts.compiles,
+        made + 1,
+        "a worker for each pipeline, and one for the moves"
+    );
     assert!(counts.dispatches >= made);
 }
 
@@ -354,12 +358,13 @@ fn each_pipeline_is_compiled_by_a_worker_of_its_own_into_memory_the_gpu_only_rea
     let pipelines: Vec<_> = (0..2)
         .map(|_| layouts.pipeline(&context).expect("a pipeline"))
         .collect();
-    assert_eq!(rig.model.counts().compiles, 2);
-    assert_eq!(rig.model.read_only_carves(), 2);
+    // Past the one the moves were compiled by, and the context's moves.
+    assert_eq!(rig.model.counts().compiles, 1 + 2);
+    assert_eq!(rig.model.read_only_carves(), 1 + 2);
     drop(pipelines);
-    assert_eq!(rig.model.read_only_carves(), 2, "not yet given back");
+    assert_eq!(rig.model.read_only_carves(), 1 + 2, "not yet given back");
     rig.settle();
-    assert_eq!(rig.model.read_only_carves(), 0);
+    assert_eq!(rig.model.read_only_carves(), 1, "the context's moves alone");
 }
 
 /// A pipeline's memory is charged to its context before any of it is carved:
@@ -434,5 +439,72 @@ fn a_pipeline_refused_its_memory_gives_its_charge_back_at_once() {
     rig.settle();
     fence.wait(Duration64::ZERO).expect("done");
     assert_eq!(words(&memory, 1024), [7; 1024]);
+    assert_eq!(rig.model.breaches(), []);
+}
+
+/// Each invocation's word of four push constants, the one its id names.
+const PUSHED_BY_LANE: &str = r#"OpCapability Shader
+OpExtension "SPV_KHR_storage_buffer_storage_class"
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %gid %buf %push
+OpExecutionMode %main LocalSize 16 1 1
+OpDecorate %gid BuiltIn GlobalInvocationId
+OpDecorate %rta ArrayStride 4
+OpMemberDecorate %block 0 Offset 0
+OpDecorate %block Block
+OpDecorate %buf DescriptorSet 0
+OpDecorate %buf Binding 0
+OpDecorate %words ArrayStride 4
+OpMemberDecorate %pc 0 Offset 0
+OpDecorate %pc Block
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%v3u = OpTypeVector %uint 3
+%pv3 = OpTypePointer Input %v3u
+%gid = OpVariable %pv3 Input
+%rta = OpTypeRuntimeArray %uint
+%block = OpTypeStruct %rta
+%pblock = OpTypePointer StorageBuffer %block
+%buf = OpVariable %pblock StorageBuffer
+%pu = OpTypePointer StorageBuffer %uint
+%u0 = OpConstant %uint 0
+%u4 = OpConstant %uint 4
+%words = OpTypeArray %uint %u4
+%pc = OpTypeStruct %words
+%ppc = OpTypePointer PushConstant %pc
+%push = OpVariable %ppc PushConstant
+%ppu = OpTypePointer PushConstant %uint
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%id = OpLoad %v3u %gid
+%x = OpCompositeExtract %uint %id 0
+%k = OpUMod %uint %x %u4
+%pk = OpAccessChain %ppu %push %u0 %k
+%v = OpLoad %uint %pk
+%po = OpAccessChain %pu %buf %u0 %x
+OpStore %po %v
+OpReturn
+OpFunctionEnd
+"#;
+
+/// Push constants a lane indexes are read from the copy each dispatch
+/// writes where the program reads it, each dispatch's own.
+#[test]
+fn push_constants_a_lane_indexes_are_read_from_the_copy_each_dispatch_writes() {
+    let mut rig = rig();
+    let context = rig.context();
+    for push in [[11, 22, 33, 44], [5, 6, 7, 8]] {
+        let module = assemble::admit(PUSHED_BY_LANE).expect("admitted");
+        let dispatched = dispatch(&context, module, &push, &[&[0; 16]], ([1, 1, 1], DEADLINE))
+            .expect("dispatched");
+        rig.settle();
+        dispatched
+            .fence()
+            .wait(Duration64::ZERO)
+            .expect("run to its end");
+        let expected: Vec<u32> = (0..16).map(|x| push[x % 4]).collect();
+        assert_eq!(dispatched.words().expect("read"), [expected]);
+    }
     assert_eq!(rig.model.breaches(), []);
 }

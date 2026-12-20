@@ -346,8 +346,10 @@ impl<'b> Reader<'b> {
         let workgroup_count = self.u32s::<3>()?;
         let workgroup_invocations = self.u32()?;
         let workgroup_size = self.u32s::<3>()?;
-        // Sub-pixel, sub-texel and mipmap precision, the largest index.
-        self.words(4)?;
+        let _sub_pixel_bits = self.u32()?;
+        let sub_texel_bits = self.u32()?;
+        let mipmap_bits = self.u32()?;
+        let _largest_index = self.u32()?;
         let draw_indirect_count = self.u32()?;
         let sampler_lod_bias = self.f32()?;
         let sampler_anisotropy = self.f32()?;
@@ -402,6 +404,8 @@ impl<'b> Reader<'b> {
             workgroup_count,
             workgroup_invocations,
             workgroup_size,
+            sub_texel_bits,
+            mipmap_bits,
             draw_indirect_count,
             sampler_lod_bias,
             sampler_anisotropy,
@@ -742,6 +746,8 @@ pub(crate) struct HostLimits {
     pub(crate) workgroup_count: [u32; 3],
     pub(crate) workgroup_invocations: u32,
     pub(crate) workgroup_size: [u32; 3],
+    pub(crate) sub_texel_bits: u32,
+    pub(crate) mipmap_bits: u32,
     pub(crate) draw_indirect_count: u32,
     pub(crate) sampler_lod_bias: f32,
     pub(crate) sampler_anisotropy: f32,

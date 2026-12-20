@@ -33,9 +33,16 @@ loads.
 - `indirect::counts`: the check a hardware backend runs on an indirect
   dispatch's counts before the dispatch reads them, zeroing counts past the
   device's and setting the slot's fault (`plans/GPU.md` GP5.4).
-- `SET`: every module's name, the source that builds it, its committed bytes,
-  for `cargo xtask shaders` to hold together, and a `Sample` of it run on a
-  known input, which `gpucheck` holds every device to.
+- `texels`: the moves a hardware backend copies and clears images with —
+  45 programs, each carrying texels of one size from a texel buffer, a 2D
+  level's layers or a 3D level's slices to one of them as the unsigned
+  integer format of that size, bit for bit, a 32-bit move keeping the bits
+  its push names (`plans/GPU.md` GP9.7) — in `texels::SET`, each at its
+  `Move::index`.
+- `SET`: every pass's name, the source that builds it, its committed bytes,
+  and a `Sample` of it run on a known input, which `gpucheck` holds every
+  device to; `committed`: every committed module, passes and moves, with the
+  module its source builds, for `cargo xtask shaders` to hold together.
 - `GROUP` and `groups`: the square workgroup every pass runs in, and the
   dispatch that covers a grid.
 
@@ -57,7 +64,8 @@ loads.
 
 Write its module with its source, enter it in `SET`, commit an empty
 `spv/<name>.spv` (the set compiles its committed bytes in), then run
-`cargo xtask shaders --write`.
+`cargo xtask shaders --write`. A move is entered in `texels::SET` the same
+way.
 
 ## Tests
 
@@ -76,4 +84,7 @@ equal to `resample_window_into`; plates, washes, rings, covered and washed
 shapes, strokes, tinted masks and rounded and toned pictures equal to the
 `Surface` calls they are; each description refused just past each bound;
 the indirect counts' check zeroing a slot past the device's and keeping one
-within; and every sample changing what it is given.
+within; every sample changing what it is given; every move at its index,
+admitted needing exactly what it states; and every move run over seeded
+regions between texel buffers, layers and slices, carrying its region bit
+for bit, keeping what a 32-bit move keeps and touching nothing else.

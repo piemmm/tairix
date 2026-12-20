@@ -9,6 +9,9 @@
 //!
 //! [`cl`] is the control lists its control list executor runs, [`transfer`]
 //! the frames a buffer copy, fill or update runs as through the tile buffer,
+//! [`layout`] where an image's texels lie as the TMU derives them,
+//! [`texture`] the texture and sampler states it reads them through,
+//! [`image`] the images, views, texel buffers and samplers `lib/gpu` makes,
 //! [`csd`] the compute jobs a dispatch runs as, [`pipeline`] a compute
 //! pipeline's program and memory, [`engine`] the thread that runs jobs on the
 //! GPU one at a time, and [`hang`] what it reads of the GPU as a reset stops
@@ -35,9 +38,12 @@ pub mod frame;
 #[cfg(feature = "test-support")]
 pub mod gpu_model;
 pub mod hang;
+pub mod image;
 pub mod info;
+pub mod layout;
 #[cfg(feature = "test-support")]
 pub mod model;
+mod moves;
 pub mod pipeline;
 pub mod platform;
 pub mod program;
@@ -46,6 +52,8 @@ pub mod regs;
 #[cfg(freestanding)]
 pub mod rt;
 pub mod service;
+mod texels;
+pub mod texture;
 pub mod transfer;
 
 use alloc::sync::Arc;
@@ -60,6 +68,7 @@ use tairix_partids::bcm2711::V3D_COMPATIBLE;
 
 use crate::backend::V3d;
 use crate::engine::{Engine, Record};
+use crate::moves::Moves;
 use crate::platform::Platform;
 
 /// The capabilities the driver runs with, which its signed manifest requests:
@@ -153,7 +162,15 @@ pub fn open<P: Platform, L: Recorder<Record>>(
     let info = info::info(total_ram_bytes, qpus)
         .map_err(OpenRefused::at("gpu: its statement could not be made"))?;
     let depths = info.engines(1);
-    let (backend, shared) = V3d::new(platform, qpus);
+    let moves = Moves::compile(&platform, qpus)
+        .map_err(OpenRefused::at("gpu: its texel moves would not compile"))?;
+    if backend::kept_bytes(moves.bytes()) > info::MAX_ALLOCATION_BYTES {
+        return Err(OpenRefused {
+            step: "gpu: its texel moves are past what a context may hold",
+            reason: DriverError::Unsupported,
+        });
+    }
+    let (backend, shared) = V3d::new(platform, qpus, moves);
     let engine = Engine::new(shared, log, windows);
     let device = Device::hardware(backend, info, &depths, clock)
         .map_err(OpenRefused::at("gpu: its device could not be made"))?;

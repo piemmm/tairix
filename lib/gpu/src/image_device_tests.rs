@@ -4,6 +4,8 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use tairix_spirv::Component;
+
 use crate::device_tests::{buffer, context, device, memory, over, queue, submit};
 use crate::{
     Aspects, BufferImageCopy, ClearValue, Context, Error, Extent3d, Format, Image, ImageCopy,
@@ -246,6 +248,41 @@ fn depth_and_stencil_are_copied_a_plane_at_a_time() {
         Err(Error::Aspect),
         "the device's own depth bits are never copied out"
     );
+    // Between two images of the format they stay the device's own, so its
+    // depth moves a plane at a time like any other, its stencil kept.
+    let (_, other) = image(&context, &chosen);
+    let origin = Origin3d { x: 0, y: 0, z: 0 };
+    let plane = |aspect| ImageCopy {
+        src: whole(aspect, 1),
+        src_origin: origin,
+        dst: whole(aspect, 1),
+        dst_origin: origin,
+        extent,
+    };
+    let stencil_of = |image: &Image| {
+        let (out, out_buffer) = buffer(&context, 16);
+        run(&context, |c| {
+            c.copy_image_to_buffer(image, &out_buffer, &[stencil_copy])
+                .expect("recorded");
+        })
+        .expect("admitted");
+        read(&out, 8)
+    };
+    run(&context, |c| {
+        c.copy_buffer_to_image(&stencil_buffer, &other, &[stencil_copy])
+            .expect("recorded");
+        c.copy_image(&device_chosen, &other, &[plane(Aspects::DEPTH)])
+            .expect("recorded");
+    })
+    .expect("a depth plane copied between images of its format");
+    assert_eq!(stencil_of(&other), [7, 8, 0, 0, 9, 10, 0, 0]);
+    assert_eq!(
+        run(&context, |c| c
+            .copy_image(&device_chosen, &other, &[plane(Aspects::DEPTH_STENCIL)])
+            .expect("recorded")),
+        Err(Error::Aspect),
+        "one plane at a time"
+    );
 }
 
 #[test]
@@ -291,6 +328,81 @@ fn a_clear_writes_every_texel_of_its_ranges_and_no_other() {
             "linear 0.214 encodes to sRGB 128"
         );
     }
+}
+
+/// A clear's texel, read back through a copy of its plane, is what
+/// [`ClearValue::texel`] says it writes: for every plane of every format,
+/// sRGB colours, wide integers and an unrepresentable float included.
+#[test]
+fn a_clear_value_s_texel_is_what_its_clear_leaves() {
+    let (device, _) = device();
+    let context = context(&device);
+    for format in Format::ALL {
+        for aspect in format.aspects().planes() {
+            let value = match (format.component(), aspect) {
+                (_, Aspects::DEPTH | Aspects::STENCIL) => ClearValue::DepthStencil {
+                    depth: 0.3,
+                    stencil: 0xa5,
+                },
+                (Component::Float, _) => ClearValue::Float([0.214_041_14, 1.5, -0.25, 0.5]),
+                (Component::Sint, _) => ClearValue::Sint([-70_000, 129, -1, i32::MIN]),
+                (Component::Uint, _) => ClearValue::Uint([70_000, 300, 1, u32::MAX]),
+            };
+            let Some(texel) = value.texel(format, aspect) else {
+                assert_eq!(
+                    (format, aspect),
+                    (Format::Depth24PlusStencil8, Aspects::DEPTH),
+                    "only a plane of the device's own bits has no texel"
+                );
+                continue;
+            };
+            let bytes = format.copy_bytes(aspect).expect("a plane") as usize;
+            let mut one = desc(format, 1, 1, 1);
+            one.usage = ImageUsage::TRANSFER_SRC.with(ImageUsage::TRANSFER_DST);
+            let (_, cleared) = image(&context, &one);
+            let (target, download) = buffer(&context, 16);
+            let point = Extent3d {
+                width: 1,
+                height: 1,
+                depth: 1,
+            };
+            let mut copy = region(point, 16, 1, 1);
+            copy.image.aspect = aspect;
+            run(&context, |c| {
+                let range = ImageRange {
+                    aspects: aspect,
+                    base_level: 0,
+                    levels: 1,
+                    base_layer: 0,
+                    layers: 1,
+                };
+                c.clear_image(&cleared, value, &[range]).expect("recorded");
+                c.copy_image_to_buffer(&cleared, &download, &[copy])
+                    .expect("recorded");
+            })
+            .expect("admitted");
+            let expected: Vec<u8> = texel.iter().flat_map(|w| w.to_le_bytes()).collect();
+            assert_eq!(
+                read(&target, bytes),
+                expected[..bytes],
+                "{format:?} {aspect:?}"
+            );
+        }
+    }
+    let both = ClearValue::DepthStencil {
+        depth: 0.5,
+        stencil: 1,
+    };
+    assert_eq!(
+        both.texel(Format::Depth32FloatStencil8, Aspects::DEPTH_STENCIL),
+        None
+    );
+    assert_eq!(both.texel(Format::Rgba8Unorm, Aspects::COLOR), None);
+    assert_eq!(both.texel(Format::Depth16Unorm, Aspects::STENCIL), None);
+    assert_eq!(
+        ClearValue::Uint([1; 4]).texel(Format::R32Float, Aspects::COLOR),
+        None
+    );
 }
 
 #[test]

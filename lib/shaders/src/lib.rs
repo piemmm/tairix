@@ -42,6 +42,7 @@ pub mod indirect;
 mod kit;
 pub mod paint;
 mod samples;
+pub mod texels;
 
 pub use kit::{groups, Refused, GROUP, MAX_PASS_COORDINATE, MAX_PASS_RADIUS};
 
@@ -77,7 +78,20 @@ pub struct Sample {
     pub groups: [u32; 3],
 }
 
-/// Every module of the set.
+/// Every module committed under `spv/`: its file's stem, its committed
+/// bytes, and the module its source builds.
+pub fn committed(
+) -> impl Iterator<Item = (&'static str, &'static [u8], Result<Admitted, BuildError>)> {
+    let passes = SET
+        .iter()
+        .map(|pinned| (pinned.name, pinned.spirv, (pinned.build)()));
+    let moves = texels::SET
+        .iter()
+        .map(|texels| (texels.name, texels.spirv, texels::build(texels.moves)));
+    passes.chain(moves)
+}
+
+/// Every pass of the set.
 pub const SET: [Pinned; 19] = [
     Pinned {
         name: "frost_reduce",

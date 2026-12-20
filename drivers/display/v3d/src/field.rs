@@ -1,4 +1,5 @@
-//! A field of a 64-bit word: an instruction, or a control-list packet's payload.
+//! A field of a 64-bit word — an instruction, a control-list packet's
+//! payload, a TMU state — and the codes an enum's fields hold.
 
 /// A field `WIDTH` bits wide.
 #[derive(Clone, Copy)]
@@ -40,3 +41,26 @@ impl<const WIDTH: u32> Field<WIDTH> {
         WIDTH >= u32::BITS || value >> WIDTH == 0
     }
 }
+
+/// An enum's field codes, one table both directions read.
+macro_rules! coded {
+    ($ty:ty { $($variant:ident = $code:expr),+ $(,)? }) => {
+        impl $ty {
+            const fn code(self) -> u32 {
+                match self {
+                    $(Self::$variant => $code,)+
+                }
+            }
+
+            #[cfg(any(test, feature = "test-support"))]
+            pub(crate) const fn from_code(code: u32) -> Option<Self> {
+                match code {
+                    $(c if c == $code => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+pub(crate) use coded;

@@ -1,5 +1,7 @@
-//! Bounded `f64` maths for `no_std` geometry, and the rounding to single
-//! precision and the single-precision smoothstep its `f32` callers need.
+//! Bounded `f64` maths for `no_std` geometry, the rounding to single
+//! precision and the single-precision smoothstep its `f32` callers need, and
+//! the narrow floats a texel packs: halves, unsigned 11- and 10-bit floats and
+//! shared exponents.
 //!
 //! `floor`, `sqrt`, `sin` and friends live in `std`, where they call the
 //! platform libm, so a `no_std` crate cannot reach them. One first-party copy
@@ -311,6 +313,123 @@ pub const fn quantized_to_half(bits: u32) -> u32 {
         half
     };
     from_half(flushed).to_bits()
+}
+
+/// The unsigned float of a five-bit exponent biased by 15 and a
+/// `mantissa_bits`-bit mantissa in the low bits of `bits`, as a single,
+/// exactly: a packed texel's 11-bit floats at 6 and its 10-bit one at 5.
+#[must_use]
+pub fn from_small_float(bits: u32, mantissa_bits: u32) -> f32 {
+    let exponent = (bits >> mantissa_bits) & 0x1f;
+    let mantissa = bits & ((1 << mantissa_bits) - 1);
+    match exponent {
+        0x1f if mantissa == 0 => f32::INFINITY,
+        0x1f => f32::NAN,
+        0 => {
+            let scale = single(power_of_two(-14 - mantissa_bits.cast_signed()));
+            f32::from(u16::try_from(mantissa).unwrap_or(u16::MAX)) * scale
+        }
+        _ => f32::from_bits(((exponent + (127 - 15)) << 23) | (mantissa << (23 - mantissa_bits))),
+    }
+}
+
+/// `x` as an unsigned float of a five-bit exponent and a `mantissa_bits`-bit
+/// mantissa, rounded to nearest even: a negative is zero, a finite value past
+/// the largest is the largest, and infinity and `NaN` keep.
+#[must_use]
+pub fn to_small_float(x: f32, mantissa_bits: u32) -> u32 {
+    let infinity = 0x1f << mantissa_bits;
+    if x.is_nan() {
+        return infinity | 1;
+    }
+    if x == f32::INFINITY {
+        return infinity;
+    }
+    if x <= 0.0 {
+        return 0;
+    }
+    let bits = x.to_bits();
+    let exponent = bits >> 23;
+    let largest = infinity - 1;
+    if exponent >= 127 + 16 {
+        return largest;
+    }
+    if exponent < 127 - 15 - mantissa_bits {
+        return 0;
+    }
+    let normal = exponent >= 127 - 14;
+    let drop = 23 - mantissa_bits;
+    let shift = if normal {
+        drop
+    } else {
+        drop + (127 - 14 - exponent)
+    };
+    let significand = (bits & 0x007f_ffff) | 0x0080_0000;
+    let kept = significand >> shift;
+    let rest = significand & ((1 << shift) - 1);
+    let halfway = 1 << (shift - 1);
+    let up = rest > halfway || (rest == halfway && kept & 1 == 1);
+    let rounded = kept + u32::from(up);
+    let encoded = if normal {
+        ((exponent - (127 - 15)) << mantissa_bits) + rounded - (1 << mantissa_bits)
+    } else {
+        rounded
+    };
+    encoded.min(largest)
+}
+
+/// The three channels of a shared-exponent word — nine-bit mantissas at bits
+/// 0, 9 and 18 sharing the five-bit exponent at 27, biased by 15 — as
+/// singles, exactly.
+#[must_use]
+pub fn from_shared_exponent(word: u32) -> [f32; 3] {
+    let scale = single(power_of_two((word >> 27).cast_signed() - 15 - 9));
+    core::array::from_fn(|channel| {
+        let mantissa = (word >> (9 * channel)) & 0x1ff;
+        f32::from(u16::try_from(mantissa).unwrap_or(u16::MAX)) * scale
+    })
+}
+
+/// `rgb` as a shared-exponent word, the exponent the least that keeps the
+/// largest channel's mantissa in nine bits once rounded to nearest: a channel
+/// below zero or `NaN` is zero, and one past the largest the word holds is
+/// the largest.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "each scaled channel is within 0..=511.5, which the exponent's choice guarantees"
+)]
+#[must_use]
+pub fn to_shared_exponent(rgb: [f32; 3]) -> u32 {
+    const LARGEST: f32 = 511.0 / 512.0 * 65536.0;
+    let held = rgb.map(|channel| {
+        if channel > 0.0 {
+            if channel < LARGEST {
+                channel
+            } else {
+                LARGEST
+            }
+        } else {
+            0.0
+        }
+    });
+    let largest = held.iter().fold(0.0f32, |m, &c| if c > m { c } else { m });
+    let floor_log2 = if largest > 0.0 {
+        (largest.to_bits() >> 23).cast_signed() - 127
+    } else {
+        -16
+    };
+    let mut exponent = floor_log2.max(-16) + 1 + 15;
+    if (largest / single(power_of_two(exponent - 15 - 9)) + 0.5) as u32 == 512 {
+        exponent += 1;
+    }
+    let scale = single(power_of_two(exponent - 15 - 9));
+    let mut packed = exponent.clamp(0, 31).cast_unsigned() << 27;
+    for (index, channel) in held.iter().enumerate() {
+        let mantissa = ((channel / scale + 0.5) as u32).min(511);
+        packed |= mantissa << (9 * index);
+    }
+    packed
 }
 
 /// The blend of a cell's corners `[c00, c10, c01, c11]` at `(across, down)`

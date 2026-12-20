@@ -12,7 +12,7 @@ use crate::admit;
 use crate::compile::Unsupported;
 use crate::gpu_model::Model;
 use crate::model::QPUS;
-use crate::program::Threads;
+use crate::program::{Record, RecordKind, Threads, UtileStep, RECORD_BYTES};
 
 /// A program of `instructions` reading `uniforms`, its workgroup of 64 taking
 /// `workgroup_bytes`, each of its threads `scratch_bytes`.
@@ -28,6 +28,7 @@ fn program(
         threads: Threads::Four,
         single_segment: false,
         bindings: Vec::new(),
+        records: Vec::new(),
         workgroup_size: [64, 1, 1],
         workgroup_bytes,
         scratch_bytes,
@@ -35,7 +36,7 @@ fn program(
 }
 
 /// One uniform of every kind a program reads.
-const EVERY: [Uniform; 12] = [
+const EVERY: [Uniform; 15] = [
     Uniform::Constant(7),
     Uniform::Push(4),
     Uniform::PushAddress,
@@ -54,6 +55,16 @@ const EVERY: [Uniform; 12] = [
     Uniform::Scratch,
     Uniform::ScratchStride,
     Uniform::Discard,
+    Uniform::Texture {
+        record: 1,
+        channels: 0b1001,
+    },
+    Uniform::Sampler { record: 0 },
+    Uniform::View {
+        binding: 2,
+        element: 3,
+        field: ViewField::Utile(UtileStep::Row),
+    },
 ];
 
 #[test]
@@ -122,6 +133,7 @@ fn each_entry_of_the_stream_has_one_writer() {
         scratch: 0x300,
         scratch_stride: 48,
         discard: 0x400,
+        records: (0x2000, 0x40),
     };
     for uniform in EVERY {
         let value = match uniform {
@@ -132,6 +144,8 @@ fn each_entry_of_the_stream_has_one_writer() {
             Uniform::Scratch => Some(0x300),
             Uniform::ScratchStride => Some(48),
             Uniform::Discard => Some(0x400),
+            // The second record past the first at 0x40 into code at 0x2000.
+            Uniform::Texture { .. } => Some(0x2060 | 0b1001),
             _ => None,
         };
         match Supplier::of(uniform) {
@@ -161,6 +175,12 @@ fn each_entry_of_the_stream_has_one_writer() {
             }),
             Supplier::Dispatch(Patch::Workgroups(Axis::Y)),
             Supplier::Job(Axis::Z),
+            Supplier::Dispatch(Patch::Sampler { record: 0 }),
+            Supplier::Dispatch(Patch::View {
+                binding: 2,
+                element: 3,
+                field: ViewField::Utile(UtileStep::Row),
+            }),
         ]
     );
 }
@@ -183,7 +203,20 @@ fn each_part_of_a_pipeline_s_memory_starts_a_line_of_its_own() {
     assert_eq!(parts.stream, code.next_multiple_of(line));
     let copy = (parts.stream + 3 * 4).next_multiple_of(line);
     assert_eq!(parts.push, Some(copy));
-    assert_eq!(parts.read, copy + 16);
+    assert_eq!(parts.read, copy + 16, "no records, no line for them");
+    let mut recorded = read.clone();
+    recorded.records = vec![
+        Record {
+            binding: 0,
+            element: 0,
+            kind: RecordKind::Sampled,
+        };
+        3
+    ];
+    let with_records = Parts::of(&recorded, slots, 16, QPUS);
+    let records = (copy + 16).next_multiple_of(line);
+    assert_eq!(with_records.records, records);
+    assert_eq!(with_records.read, records + 3 * u64::from(RECORD_BYTES));
     let slots = u64::from(slots.expect("slots"));
     assert_eq!(parts.scratch, (slots * 100).next_multiple_of(line));
     assert_eq!(
@@ -244,5 +277,89 @@ fn an_instruction_is_held_as_two_little_endian_words() {
             (8, 0xbbaa_9900),
             (12, 0xffee_ddcc),
         ]
+    );
+}
+
+/// Each record a dispatch writes is the state of its kind its descriptor
+/// packs, each sampler word its record's address and whether its sampler's
+/// coordinates count texels, and each view word its view's or texel
+/// buffer's; a
+/// descriptor of no such state, sampler or view answers none, which loses
+/// the context at the dispatch.
+#[test]
+fn a_dispatch_writes_the_states_and_words_its_descriptors_hold() {
+    use crate::image::{V3dBufferView, V3dSampler, V3dView, ViewWords};
+    use tairix_gpu::Format;
+    type Resource<'a> = SetResource<'a, V3d<Model>>;
+    let words = ViewWords::of_texels(0x4000, (12, 48), Format::R32Uint);
+    let view = V3dView {
+        sampled: [1, 2, 3, 4, 5, 6],
+        texels: [7, 8, 9, 10, 11, 12],
+        compared: Some([25, 26, 27, 28, 29, 30]),
+        words,
+    };
+    let colour = V3dView {
+        compared: None,
+        sampled: view.sampled,
+        texels: view.texels,
+        words,
+    };
+    let texels = V3dBufferView {
+        state: [13, 14, 15, 16, 17, 18],
+        words: ViewWords::of_texels(0x8000, (3, 12), Format::Rgba8Unorm),
+    };
+    let sampler = V3dSampler {
+        state: [19, 20, 21, 22, 23, 24],
+        unnormalized: true,
+    };
+    let image = || Resource::Image(&view);
+    let combined = || Resource::ImageSampler(&view, &sampler);
+    let buffer = || Resource::TexelBuffer(&texels);
+    let alone = || Resource::Sampler(&sampler);
+    assert_eq!(
+        record_state(RecordKind::Sampled, &image()),
+        Some(view.sampled)
+    );
+    assert_eq!(
+        record_state(RecordKind::Texels, &combined()),
+        Some(view.texels)
+    );
+    assert_eq!(
+        record_state(RecordKind::Texels, &buffer()),
+        Some(texels.state)
+    );
+    assert_eq!(
+        record_state(RecordKind::Sampler, &combined()),
+        Some(sampler.state)
+    );
+    assert_eq!(
+        record_state(RecordKind::Sampler, &alone()),
+        Some(sampler.state)
+    );
+    assert_eq!(
+        record_state(RecordKind::Compared, &combined()),
+        view.compared
+    );
+    assert_eq!(
+        record_state(RecordKind::Compared, &Resource::Image(&colour)),
+        None
+    );
+    assert_eq!(record_state(RecordKind::Compared, &buffer()), None);
+    assert_eq!(record_state(RecordKind::Sampled, &buffer()), None);
+    assert_eq!(record_state(RecordKind::Sampler, &image()), None);
+    assert_eq!(record_state(RecordKind::Texels, &alone()), None);
+    assert_eq!(sampler_unnormalized(&combined()), Some(true));
+    assert_eq!(sampler_unnormalized(&image()), None);
+    assert_eq!(view_words(&combined()), Some(words));
+    assert_eq!(
+        view_words(&buffer()).map(|w| (w.address, w.range)),
+        Some((0x8000, 12))
+    );
+    assert_eq!(view_words(&alone()), None);
+    assert_eq!(record_address(0x1000, 0x40, 2), Some(0x1080));
+    assert_eq!(
+        record_address(u32::MAX, 0x40, 0),
+        None,
+        "past the GPU's addresses"
     );
 }

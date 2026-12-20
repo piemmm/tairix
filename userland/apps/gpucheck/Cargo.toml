@@ -36,6 +36,8 @@ tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
 tairix-gpu = { path = "../../../lib/gpu", version = "=0.0.0" }
 # The runner the software device shares its work across: one thread.
 tairix-parallel = { path = "../../../lib/parallel", version = "=0.0.0", default-features = false }
+# The keys the image work's texels are drawn from.
+tairix-mix = { path = "../../../lib/mix", version = "=0.0.0" }
 # The pinned set, each pass run on its sample.
 tairix-shaders = { path = "../../../lib/shaders", version = "=0.0.0" }
 # The passes' modules, admitted to read the layout each states, and a

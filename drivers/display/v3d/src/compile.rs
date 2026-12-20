@@ -11,12 +11,15 @@
 //! admits it (`admit`).
 
 mod flow;
+mod image;
 mod mach;
 mod math;
 mod memory;
 mod regs;
 mod schedule;
 mod select;
+
+pub(crate) use image::writes;
 
 use alloc::vec::Vec;
 
@@ -46,7 +49,8 @@ pub enum Refusal {
 /// An operation the V3D does not run.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Unsupported {
-    /// An image operation, which GP9.7 brings.
+    /// An image operation the V3D runs none of: a write of a storage image
+    /// declaring no format, which its packing is chosen by.
     Image,
     /// A subgroup operation, which GP9.10 brings.
     Group,
@@ -124,6 +128,11 @@ pub fn compile(mut shader: Shader) -> Result<Program, Refusal> {
     let flow = flow::Flow::of(&shader)?;
     for threads in [Threads::Four, Threads::Two] {
         let selected = select::select(&mut shader, &flow, threads)?;
+        // A lookup queuing more writes than a thread's share of the TMU's
+        // input queue holds runs on fewer threads.
+        if selected.access_writes > threads.access_writes() {
+            continue;
+        }
         let spill = threads == Threads::Two;
         match regs::allocate(selected, threads, spill) {
             Ok(allocated) => return schedule::program(allocated, &shader, threads),
@@ -146,3 +155,7 @@ mod float_tests;
 #[cfg(test)]
 #[path = "compile_divergence_tests.rs"]
 mod divergence_tests;
+
+#[cfg(test)]
+#[path = "compile_image_tests.rs"]
+mod image_tests;

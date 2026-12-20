@@ -27,7 +27,12 @@ aus. Kann die GPU jede Art von Bild
 aufnehmen, die der nächste Schritt verwendet, so kopiert die Arbeit
 Bilder in den Speicher und aus ihm heraus sowie untereinander, löscht
 sie und führt ein Programm aus, das Bilder liest, schreibt und
-abtastet. Kann die GPU zeichnen, so zeichnet die Arbeit Formen, Punkte
+abtastet. Außerdem kopiert die Arbeit durch Bilder jeder Texelgröße
+und vieler Formen hindurch, liest ein kleines Bild jeder Art zurück,
+die die GPU abtasten kann, und tastet Bilder zwischen ihren Texeln
+ab, wobei jeder solche Abtastwert so genau mit dem des Software-Geräts
+übereinstimmen muss, wie die GPU nach eigener Angabe Texel gewichtet.
+Kann die GPU zeichnen, so zeichnet die Arbeit Formen, Punkte
 und eine Linie in bekannten Farben in Bilder, wobei sie verdeckt, was
 dahinter liegt, abgewandte Formen weglässt, Farben mischt und einige
 unberührt lässt, und fasst vier Abtastwerte jedes Pixels zu einem
@@ -49,11 +54,15 @@ ausführen kann, sodass bei einer, die keine Programme ausführt, allein
 ihr Kopieren und Füllen geprüft wird.
 
 Der Befehl gibt für jede GPU eine Zeile aus, die ihren Hardwareknoten
-nennt: entweder dass die GPU übereinstimmt, oder den ersten gefundenen
-Unterschied — die abgelehnte Arbeit, und bei welchem Schritt; ein Byte,
-das anders gelesen wird; eine andere Antwort auf die Füllung; einen
-Wert, den ein Grafikprogramm anders hinterlassen hat; ein Byte eines
-Bildes, das anders gelesen wird; ein Byte einer Zeichnung, das anders
+nennt: entweder dass die GPU übereinstimmt, unter Angabe jedes
+Schritts, an dem sie nicht gemessen wurde, oder den ersten gefundenen
+Unterschied — die abgelehnte Arbeit, und bei welchem Schritt; ein
+Byte, das anders gelesen wird; eine andere Antwort auf die Füllung;
+einen Wert, den ein Grafikprogramm anders hinterlassen hat; ein Byte
+eines Bildes, das anders gelesen wird; einen Wert, der anders aus einem
+Bild gelesen wird; einen Abtastwert zwischen Texeln, der weiter von
+dem des Software-Geräts abweicht, als es nach Angabe der GPU möglich
+ist; ein Byte einer Zeichnung, das anders
 gelesen wird; eine andere Antwort auf das Zeichnen anhand einer Liste;
 eine andere Antwort auf die Arbeit über die Grenzen der GPU hinaus; oder
 eine Instruktion, deren Antwort in einem der kleinen Programme weiter

@@ -21,8 +21,9 @@ use tairix_gpu::{
 use tairix_shaders::SET;
 
 use super::{
-    clearing, command, compare, family, reference, work, Answer, Command, CommandError, Difference,
-    Refusal, Rendered, DEFAULT_WORDS, MAX_WORDS, PAST_COUNTS, PINNED_SET, TRANSFERS,
+    agreement, clearing, command, compare, family, reference, work, Answer, Command, CommandError,
+    Difference, ImageDifference, Refusal, Rendered, DEFAULT_WORDS, MAX_WORDS, PAST_COUNTS,
+    PINNED_SET, TRANSFERS,
 };
 
 struct Still;
@@ -576,7 +577,7 @@ fn the_image_work_leaves_its_copies_clears_and_what_its_dispatch_wrote() {
         .expect("the software device states every use the work makes");
     // Two colour images of 160 bytes, a depth plane, two stencil layers, then
     // the dispatch's words, its stored texels and its marks.
-    let (colour, rest) = images.split_at(320);
+    let (colour, rest) = images.bytes.split_at(320);
     let (depth, rest) = rest.split_at(64);
     let (stencil, rest) = rest.split_at(32);
     let (written, rest) = rest.split_at(192);
@@ -617,14 +618,14 @@ fn a_device_stating_less_than_the_image_work_uses_is_not_held_to_it() {
     assert_eq!(compare(&stating_less, &expected), Ok(()));
     let mut differing = expected.clone();
     if let Some(images) = differing.images.as_mut() {
-        images[200] ^= 4;
+        images.bytes[200] ^= 4;
     }
     differing.past_counts = Some(Ok(()));
-    let Err(Difference::Image {
+    let Err(Difference::Image(ImageDifference::Byte {
         at,
         device,
         reference,
-    }) = compare(&differing, &expected)
+    })) = compare(&differing, &expected)
     else {
         panic!("an image byte, before the counts");
     };
@@ -675,12 +676,12 @@ fn a_device_drawing_less_than_the_render_work_uses_is_not_held_to_it() {
     };
     assert_eq!((at, device ^ reference), (700, 8));
     if let Some(images) = drawing.images.as_mut() {
-        images[0] ^= 1;
+        images.bytes[0] ^= 1;
     }
     assert!(
         matches!(
             compare(&drawing, &expected),
-            Err(Difference::Image { at: 0, .. })
+            Err(Difference::Image(ImageDifference::Byte { at: 0, .. }))
         ),
         "an image byte, before the render work"
     );
@@ -789,6 +790,196 @@ fn every_difference_is_found_where_it_first_is() {
     );
 }
 
+/// The image work `answer` holds, to change.
+fn images(answer: &mut Answer) -> &mut super::Images {
+    answer.images.as_mut().expect("the image work")
+}
+
+/// What the image work left of `format`'s fetched texels or filtered
+/// samples among `parts`, to change.
+fn words_of(
+    parts: &mut [(tairix_gpu::Format, Vec<u32>)],
+    format: tairix_gpu::Format,
+) -> &mut [u32] {
+    parts
+        .iter_mut()
+        .find(|(each, _)| *each == format)
+        .map(|(_, words)| words.as_mut_slice())
+        .expect("a format the software device samples and filters")
+}
+
+#[test]
+fn each_shape_fetched_texel_comparison_and_filtered_sample_is_held_where_it_first_differs() {
+    use tairix_gpu::Format::{Depth16Unorm, Depth32Float, R8Unorm, Rgba8Unorm};
+    let expected = expected();
+
+    // Shape 2's first level is two layers of 64 by 64 four-byte texels, and
+    // its second level's first layer 32 by 32.
+    let mut shape = expected.clone();
+    images(&mut shape).shapes[2][64 * 64 * 4 * 2 + 32 * 32 * 4 + 5] ^= 2;
+    assert!(
+        matches!(
+            compare(&shape, &expected),
+            Err(Difference::Image(ImageDifference::Shape {
+                shape: 2,
+                level: 1,
+                layer: 1,
+                at: 5,
+                ..
+            }))
+        ),
+        "{:?}",
+        compare(&shape, &expected)
+    );
+
+    let mut fetched = expected.clone();
+    words_of(&mut images(&mut fetched).fetched, R8Unorm)[3 * 4 + 1] ^= 1;
+    assert!(matches!(
+        compare(&fetched, &expected),
+        Err(Difference::Image(ImageDifference::Fetched {
+            format: R8Unorm,
+            texel: 3,
+            channel: 1,
+            ..
+        }))
+    ));
+    let mut depth = expected.clone();
+    words_of(&mut images(&mut depth).fetched, Depth32Float)[2 * 4 + 1] ^= 1;
+    assert_eq!(
+        compare(&depth, &expected),
+        Ok(()),
+        "a depth's other channels are the device's"
+    );
+    words_of(&mut images(&mut depth).fetched, Depth32Float)[2 * 4] ^= 1;
+    assert!(matches!(
+        compare(&depth, &expected),
+        Err(Difference::Image(ImageDifference::Fetched {
+            format: Depth32Float,
+            texel: 2,
+            channel: 0,
+            ..
+        }))
+    ));
+    let mut compared = expected.clone();
+    words_of(&mut images(&mut compared).compared, Depth16Unorm)[2 * 2 + 1] = 0;
+    assert!(matches!(
+        compare(&compared, &expected),
+        Err(Difference::Image(ImageDifference::Compared {
+            format: Depth16Unorm,
+            texel: 2,
+            above: true,
+            device: 0,
+            ..
+        }))
+    ));
+    let mut fewer = expected.clone();
+    images(&mut fewer)
+        .fetched
+        .retain(|(format, _)| *format != R8Unorm);
+    images(&mut fewer).filtered.clear();
+    assert_eq!(
+        compare(&fewer, &expected),
+        Ok(()),
+        "a device sampling fewer formats is held to those it samples"
+    );
+
+    let precision = images(&mut expected.clone()).precision;
+    let allowed = crate::images::filtered(Rgba8Unorm)
+        .expect("a filtered format")
+        .allowed(2, precision);
+    let sample = |nudge: f32| {
+        let mut answer = expected.clone();
+        let word = &mut words_of(&mut images(&mut answer).filtered, Rgba8Unorm)[5 * 4 + 2];
+        *word = (f32::from_bits(*word) + nudge).to_bits();
+        compare(&answer, &expected)
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "an allowance well within a single"
+    )]
+    let allowed = allowed as f32;
+    assert_eq!(sample(allowed / 2.0), Ok(()));
+    assert!(matches!(
+        sample(allowed * 2.0),
+        Err(Difference::Image(ImageDifference::Filtered {
+            format: Rgba8Unorm,
+            sample: 5,
+            channel: 2,
+            ..
+        }))
+    ));
+    assert!(matches!(
+        sample(f32::NAN),
+        Err(Difference::Image(ImageDifference::Filtered {
+            sample: 5,
+            ..
+        }))
+    ));
+}
+
+/// A channel of fixed point is held to reading as its own code, every other
+/// channel to the bit.
+#[test]
+fn a_fixed_point_channel_is_read_as_its_own_code_and_every_other_to_the_bit() {
+    use tairix_gpu::Format::{R8Uint, R8Unorm};
+    let expected = expected();
+    let nudged = |format, change: &dyn Fn(u32) -> u32| {
+        let mut answer = expected.clone();
+        let words = words_of(&mut images(&mut answer).fetched, format);
+        // A texel whose first channel reads more than a tenth as a single.
+        let at = words
+            .iter()
+            .step_by(4)
+            .position(|&word| f32::from_bits(word) > 0.1)
+            .unwrap_or(0)
+            * 4;
+        words[at] = change(words[at]);
+        compare(&answer, &expected)
+    };
+    assert_eq!(nudged(R8Unorm, &|word| word + 1), Ok(()), "a place apart");
+    let next_code = |word: u32| (f32::from_bits(word) + 1.0 / 255.0).to_bits();
+    assert!(matches!(
+        nudged(R8Unorm, &next_code),
+        Err(Difference::Image(ImageDifference::Fetched {
+            format: R8Unorm,
+            channel: 0,
+            ..
+        }))
+    ));
+    assert!(matches!(
+        nudged(R8Uint, &|word| word ^ 1),
+        Err(Difference::Image(ImageDifference::Fetched {
+            format: R8Uint,
+            ..
+        }))
+    ));
+}
+
+#[test]
+fn an_agreement_names_what_the_device_was_not_held_to() {
+    let expected = expected();
+    assert_eq!(agreement(&expected), "agrees with the software device");
+    let mut less = expected.clone();
+    less.images = None;
+    less.corpus[0].left = None;
+    assert_eq!(
+        agreement(&less),
+        alloc::format!(
+            "agrees with the software device; not held to the image work, {}",
+            less.corpus[0].family
+        )
+    );
+    let mut least = expected.clone();
+    least.passes = None;
+    least.images = None;
+    least.render = None;
+    least.past_counts = None;
+    assert_eq!(
+        super::unheld(&least),
+        [PINNED_SET, "the image work", "the render work", PAST_COUNTS]
+    );
+}
+
 #[test]
 fn a_refusal_names_its_step_and_a_transfer_difference_its_queue_family() {
     let refused = expected().transfers[0].refused;
@@ -859,15 +1050,6 @@ fn a_difference_reads_as_what_each_device_did() {
         ),
         "{counts}"
     );
-    let image = Difference::Image {
-        at: 3,
-        device: 0xff,
-        reference: 0,
-    };
-    assert_eq!(
-        alloc::format!("{image}"),
-        "byte 3 of the image work reads 0xff where the software device left 0x00"
-    );
     let render = Difference::Render {
         at: 12,
         device: 0x33,
@@ -903,6 +1085,61 @@ fn a_difference_reads_as_what_each_device_did() {
     assert!(
         text.starts_with("a draw naming its first instance was run where it must be answered ("),
         "{text}"
+    );
+}
+
+#[test]
+fn an_image_difference_reads_as_what_each_device_did() {
+    let said = |difference| alloc::format!("{}", Difference::Image(difference));
+    assert_eq!(
+        said(ImageDifference::Byte {
+            at: 3,
+            device: 0xff,
+            reference: 0,
+        }),
+        "byte 3 of the image work reads 0xff where the software device left 0x00"
+    );
+    assert_eq!(
+        said(ImageDifference::Shape {
+            shape: 2,
+            level: 1,
+            layer: 1,
+            at: 5,
+            device: 1,
+            reference: 3,
+        }),
+        "byte 5 of layer 1 of level 1 of the 64x64x1 R32Uint image reads 0x01 where the software device left 0x03"
+    );
+    assert_eq!(
+        said(ImageDifference::Fetched {
+            format: tairix_gpu::Format::R8Unorm,
+            texel: 3,
+            channel: 1,
+            device: 0x3f80_0000,
+            reference: 0,
+        }),
+        "channel 1 of texel 3 fetched from the R8Unorm image reads 0x3f800000 where the software device fetched 0x00000000"
+    );
+    assert_eq!(
+        said(ImageDifference::Compared {
+            format: tairix_gpu::Format::Depth16Unorm,
+            texel: 4,
+            above: false,
+            device: 0,
+            reference: 1.0f32.to_bits(),
+        }),
+        "texel 4 of the Depth16Unorm image compared with a reference just below its depth answers 0 where the software device answered 1"
+    );
+    assert_eq!(
+        said(ImageDifference::Filtered {
+            format: tairix_gpu::Format::Rgba8Unorm,
+            sample: 5,
+            channel: 2,
+            device: 0.5f32.to_bits(),
+            reference: 0.25f32.to_bits(),
+            allowed: 0.125f64.to_bits(),
+        }),
+        "channel 2 of filtered sample 5 of the Rgba8Unorm image reads 0.5 where the software device's 0.25 allows 0.125 either way"
     );
 }
 

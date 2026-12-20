@@ -2295,6 +2295,7 @@ dependencies = [
  "tairix-buildcfg",
  "tairix-codegen",
  "tairix-collections",
+ "tairix-colour",
  "tairix-dma-barrier",
  "tairix-drv-display-v3d",
  "tairix-drvrt",
@@ -3179,6 +3180,7 @@ dependencies = [
  "tairix-fuzzseed",
  "tairix-gpu",
  "tairix-help",
+ "tairix-mix",
  "tairix-parallel",
  "tairix-procinfo",
  "tairix-rt",
@@ -9558,6 +9560,7 @@ dependencies = [
  "tairix-abi",
  "tairix-drv-display-v3d",
  "tairix-drvrt",
+ "tairix-gpu",
  "tairix-gpucheck",
 ]
 

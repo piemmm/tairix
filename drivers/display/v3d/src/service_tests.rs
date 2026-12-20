@@ -8,13 +8,13 @@ use tairix_sandbox::{ParserSandbox, Service, MAX_FRAME};
 use tairix_spirv::{assemble, Admitted, Module, SpecValue, MAX_BINDINGS};
 
 use super::{
-    answer, believed, compile, encoded, entry_bytes, put_uniform, take_uniform, CompileFailure,
-    CompileService, Request, MAX_ENTRY_BYTES, REFUSED_BUDGET, REPLY_MALFORMED, REPLY_REFUSED,
-    VALUE_BYTES,
+    answer, believed, compile, encoded, entry_bytes, put_uniform, take_program, take_record,
+    take_uniform, CompileFailure, CompileService, Request, MAX_ENTRY_BYTES, REFUSED_BUDGET,
+    REPLY_MALFORMED, REPLY_PROGRAM, REPLY_REFUSED, VALUE_BYTES, VIEW_FIELDS,
 };
 use crate::admit::{self, Layout};
 use crate::compile::{Refusal, Unsupported};
-use crate::program::{Axis, Binding, Program, Uniform};
+use crate::program::{Axis, Binding, Program, Record, RecordKind, Uniform};
 use crate::qpu::Instruction;
 
 type Sandbox<S> = ParserSandbox<LoopbackLauncher<S>, DiscardSink>;
@@ -445,9 +445,19 @@ fn every_uniform_entry_is_answered_as_it_is() {
         Uniform::Scratch,
         Uniform::ScratchStride,
         Uniform::Discard,
+        Uniform::Texture {
+            record: u32::MAX,
+            channels: 0b1111,
+        },
+        Uniform::Sampler { record: 7 },
     ];
+    let views = VIEW_FIELDS.map(|field| Uniform::View {
+        binding: 2,
+        element: u32::MAX,
+        field,
+    });
     let mut last = 0;
-    for uniform in entries {
+    for uniform in entries.into_iter().chain(views) {
         let mut w = Writer::new();
         put_uniform(&mut w, uniform);
         let bytes = w.finish();
@@ -464,6 +474,33 @@ fn every_uniform_entry_is_answered_as_it_is() {
         take_uniform(&mut r).is_err(),
         "no entry is numbered past the last"
     );
+}
+
+/// A program's state records are answered as they are, and a record of no
+/// kind is malformed.
+#[test]
+fn every_state_record_is_answered_as_it_is() {
+    let (_, mut program) = honest();
+    program.records = [
+        RecordKind::Sampled,
+        RecordKind::Texels,
+        RecordKind::Compared,
+        RecordKind::Sampler,
+    ]
+    .into_iter()
+    .zip(0u32..)
+    .map(|(kind, k)| Record {
+        binding: k,
+        element: u32::MAX - k,
+        kind,
+    })
+    .collect();
+    let reply = answer(&program);
+    assert_eq!(reply[0], REPLY_PROGRAM);
+    let mut r = Reader::new(&reply[1..]);
+    assert_eq!(take_program(&mut r), Ok(program));
+    let unknown = [0, 0, 0, 0, 0, 0, 0, 0, 4];
+    assert!(take_record(&mut Reader::new(&unknown)).is_err());
 }
 
 /// Two entry points, each storing its own multiple of the invocation's index,

@@ -7,10 +7,12 @@
 //! sets, the latencies, the TMU's configuration words — is Mesa's reading of
 //! the 4.2 (MIT), so a Pi, not the model, is the oracle. It is strict where
 //! the hardware is undefined: a register read before it is written, a flag
-//! no operation defined, a TMU queue overflowed or read empty, a uniform read
-//! past the stream's end — each a [`Fault`], never a value; an SFU result
-//! read before it lands is read once it does, as the QPU stalls for it. Floats are IEEE singles rounded to nearest; the SFU's
-//! functions are correctly rounded, which the hardware's are not.
+//! no operation defined, a TMU queue overflowed or read empty, a lookup Mesa's
+//! reading does not describe, a uniform read past the stream's end — each a
+//! [`Fault`], never a value; an SFU result read before it lands is read once
+//! it does, as the QPU stalls for it. Floats are IEEE singles rounded to
+//! nearest; the SFU's functions are correctly rounded, which the hardware's
+//! are not. The TMU's lookups are [`tmu`]'s.
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -20,14 +22,19 @@ use core::fmt::Write as _;
 use tairix_util::mathf;
 
 use crate::csd::{Packing, Slabs, MAX_JOB_BATCHES, MAX_WORKGROUP_COUNT, RESIDENT_SUPERGROUPS};
+use crate::image::ViewWords;
 use crate::program::{
     index_bits, invocations, Program, Threads, Uniform, LANES, MAX_INSTRUCTIONS, PAYLOAD,
-    THREAD_SLOTS,
+    RECORD_BYTES, THREAD_SLOTS,
 };
 use crate::qpu::{
     AddOp, Alu, Branch, BranchCond, Cond, CondField, Dest, Input, Instruction, Magic, MsfIgnore,
     MulOp, Mux, Pack, Push, ReadB, Signals, Target, UniformTarget, Unpack, Update,
 };
+use crate::texture::{sampler_word, texture_word};
+use tmu::{Coordinate, Issue, Pending, Written};
+
+mod tmu;
 
 const N: usize = LANES as usize;
 
@@ -55,8 +62,15 @@ pub enum Fault {
     Unsupplied(usize),
     /// A TMU access outside the model's memory.
     Memory(usize),
-    /// The TMU's output queue overflowed or was read empty.
+    /// A TMU queue overflowed: more writes toward an access than a thread's
+    /// share of the input queue, or more words returned than its share of
+    /// the output queue; or the output queue was read empty.
     Queue(usize),
+    /// A TMU lookup the model holds undefined: a configuration or state no
+    /// lookup Mesa's reading describes sets, a coordinate written twice or
+    /// not by every lane issuing it, a fetch or write past its texture, or
+    /// writes toward an access left unissued across a thread switch.
+    Lookup(usize),
     /// Execution left the program.
     Bounds(usize),
     /// A thread ran past its step budget.
@@ -80,6 +94,7 @@ impl Fault {
             | Self::Unsupplied(ip)
             | Self::Memory(ip)
             | Self::Queue(ip)
+            | Self::Lookup(ip)
             | Self::Bounds(ip) => Some(ip),
             Self::Runaway | Self::Workgroup => None,
         }
@@ -109,6 +124,15 @@ pub trait Reach {
 
     /// Write `word` at `address`, or `None` where nothing is reached there.
     fn store(&mut self, address: u32, word: u32) -> Option<()>;
+
+    /// The bytes at `address` filling `out` — a texel narrower than a word,
+    /// which the TMU reaches alone — or `None` where not all are reached.
+    fn load_bytes(&mut self, address: u32, out: &mut [u8]) -> Option<()>;
+
+    /// Write `bytes` at `address`, as the TMU writes a texel narrower than a
+    /// word, its byte mask leaving the rest of the word; or `None` where not
+    /// all are reached.
+    fn store_bytes(&mut self, address: u32, bytes: &[u8]) -> Option<()>;
 }
 
 /// Memory the TMU reaches: bytes from address zero, a word at a time.
@@ -136,6 +160,24 @@ impl Reach for Memory {
         *self.word(address)? = word;
         Some(())
     }
+
+    fn load_bytes(&mut self, address: u32, out: &mut [u8]) -> Option<()> {
+        for (at, byte) in (address..).zip(out) {
+            let word = self.word(at & !3)?;
+            *byte = word.to_le_bytes()[(at & 3) as usize];
+        }
+        Some(())
+    }
+
+    fn store_bytes(&mut self, address: u32, bytes: &[u8]) -> Option<()> {
+        for (at, &byte) in (address..).zip(bytes) {
+            let word = self.word(at & !3)?;
+            let mut held = word.to_le_bytes();
+            held[(at & 3) as usize] = byte;
+            *word = u32::from_le_bytes(held);
+        }
+        Some(())
+    }
 }
 
 /// What the driver supplies a dispatch.
@@ -147,6 +189,15 @@ pub struct Supply {
     pub push_address: u32,
     /// Each of the program's bindings' descriptors: an address and a range.
     pub descriptors: Vec<Vec<(u32, u32)>>,
+    /// Each of the program's bindings' views' or texel buffers' words, by
+    /// descriptor.
+    pub views: Vec<Vec<ViewWords>>,
+    /// Whether each of the program's bindings' samplers counts texels, by
+    /// descriptor.
+    pub unnormalized: Vec<Vec<bool>>,
+    /// Where the program's first state record lies, each further one
+    /// [`RECORD_BYTES`] on.
+    pub records: u32,
     /// The workgroups along each axis.
     pub workgroups: [u32; 3],
     /// The most batches one job runs, [`MAX_JOB_BATCHES`] where zero: a
@@ -197,7 +248,32 @@ impl Supply {
             Uniform::Scratch => self.scratch,
             Uniform::ScratchStride => program.scratch_bytes,
             Uniform::Discard => self.discard,
+            Uniform::Texture { record, channels } => texture_word(self.record(record)?, channels),
+            Uniform::Sampler { record } => {
+                let named = program.records.get(record as usize)?;
+                let unnormalized = *self
+                    .unnormalized
+                    .get(named.binding as usize)?
+                    .get(named.element as usize)?;
+                sampler_word(self.record(record)?, unnormalized)
+            }
+            Uniform::View {
+                binding,
+                element,
+                field,
+            } => self
+                .views
+                .get(binding as usize)?
+                .get(element as usize)?
+                .get(field),
         })
+    }
+
+    /// The address of state record `record`.
+    fn record(&self, record: u32) -> Option<u32> {
+        record
+            .checked_mul(RECORD_BYTES)
+            .and_then(|offset| self.records.checked_add(offset))
     }
 }
 
@@ -237,7 +313,7 @@ struct Thread {
     last_thrsw_at: Option<usize>,
     ended: Option<u32>,
     late: Vec<Late>,
-    data: Vec<Lanes>,
+    tmu: Pending,
     out: VecDeque<Lanes>,
     rtop: Lanes,
     /// Whether an unconditional `multop` has set rtop since the thread began
@@ -438,7 +514,7 @@ impl Thread {
             last_thrsw_at: None,
             ended: None,
             late: Vec::new(),
-            data: Vec::new(),
+            tmu: Pending::default(),
             out: VecDeque::new(),
             rtop: [0; N],
             rtop_set: false,
@@ -661,8 +737,15 @@ impl<M: Reach> Machine<'_, M> {
         let op = (config >> 3) & 0xf;
         let ty = config & 7;
         let per_pixel = config & 0x80 != 0;
-        let data = core::mem::take(&mut thread.data);
+        self.room(thread, ip)?;
+        let written = core::mem::take(&mut thread.tmu)
+            .general()
+            .ok_or(Fault::Lookup(ip))?;
         let lane_on = |lane: usize| enable[lane] && (!per_pixel || thread.msf[lane]);
+        if (0..N).any(|lane| lane_on(lane) && written.iter().any(|word| !word.lanes[lane])) {
+            return Err(Fault::Undefined(ip));
+        }
+        let data: Vec<Lanes> = written.iter().map(|word| word.values).collect();
         let words_back = match (op, data.is_empty()) {
             (15, true) => match ty {
                 2 => 2,
@@ -726,13 +809,30 @@ impl<M: Reach> Machine<'_, M> {
                 result[lane] = old;
             }
         }
-        for result in results {
-            if thread.out.len() >= self.threads.queue_words() as usize {
-                return Err(Fault::Queue(ip));
-            }
-            thread.out.push_back(result);
+        returned(thread, self.threads, results, ip)
+    }
+
+    /// `Fault::Queue` where one more write, the one issuing the thread's
+    /// access, would pass its share of the TMU's input queue.
+    fn room(&self, thread: &Thread, ip: usize) -> Result<(), Fault> {
+        if thread.tmu.queued() + 1 > self.threads.access_writes() as usize {
+            return Err(Fault::Queue(ip));
         }
         Ok(())
+    }
+
+    /// The lookup the thread's TMU writes and the issuing write of `s`
+    /// describe, its words queued for the thread to collect.
+    fn lookup(
+        &mut self,
+        thread: &mut Thread,
+        (issue, s): (Issue, Written),
+        ip: usize,
+    ) -> Result<(), Fault> {
+        self.room(thread, ip)?;
+        let pending = core::mem::take(&mut thread.tmu);
+        let words = tmu::issue(self.memory, &pending, (issue, s), &thread.msf, ip)?;
+        returned(thread, self.threads, words, ip)
     }
 
     /// One instruction of `thread`.
@@ -1020,7 +1120,18 @@ impl<M: Reach> Machine<'_, M> {
             let word = thread.out.pop_front().ok_or(Fault::Queue(ip))?;
             thread.write(dest, word, [true; N], ip)?;
         }
-        let known = Signals::LDUNIF | Signals::LDUNIFRF | Signals::LDTMU | Signals::THRSW;
+        if signals.contains(Signals::WRTMUC) {
+            // One uniform an instruction: beside `tmuau`'s, a configuration
+            // word would be whichever the TMU reached first.
+            let tmuau = Some(Dest::Magic(Magic::Tmuau));
+            if alu.add.dest == tmuau || alu.mul.dest == tmuau {
+                return Err(Fault::Unmodelled(ip));
+            }
+            let word = self.next_uniform(thread, ip)?;
+            thread.tmu.configure(word).ok_or(Fault::Lookup(ip))?;
+        }
+        let known =
+            Signals::LDUNIF | Signals::LDUNIFRF | Signals::LDTMU | Signals::THRSW | Signals::WRTMUC;
         if !known.contains(signals) {
             return Err(Fault::Unmodelled(ip));
         }
@@ -1047,11 +1158,36 @@ impl<M: Reach> Machine<'_, M> {
         enable: [bool; N],
         ip: usize,
     ) -> Result<(), Fault> {
-        match dest {
-            Dest::Magic(Magic::Tmud) => {
-                thread.data.push(values);
-                Ok(())
+        let written = Written {
+            values,
+            lanes: enable,
+        };
+        let coordinate = |register| match register {
+            Magic::Tmut => Some(Coordinate::T),
+            Magic::Tmur => Some(Coordinate::R),
+            Magic::Tmui => Some(Coordinate::I),
+            Magic::Tmub => Some(Coordinate::B),
+            Magic::Tmudref => Some(Coordinate::Dref),
+            Magic::Tmuoff => Some(Coordinate::Offsets),
+            _ => None,
+        };
+        let issue = |register| match register {
+            Magic::Tmus => Some(Issue::Regular),
+            Magic::Tmuslod => Some(Issue::Level),
+            Magic::Tmuscm => Some(Issue::Cube),
+            Magic::Tmusf => Some(Issue::Fetch),
+            _ => None,
+        };
+        if let Dest::Magic(register) = dest {
+            if let Some(register) = coordinate(register) {
+                return thread.tmu.write(register, written).ok_or(Fault::Lookup(ip));
             }
+            if let Some(issue) = issue(register) {
+                return self.lookup(thread, (issue, written), ip);
+            }
+        }
+        match dest {
+            Dest::Magic(Magic::Tmud) => thread.tmu.datum(written).ok_or(Fault::Lookup(ip)),
             Dest::Magic(Magic::Tmua) => self.tmu(thread, values, enable, 0xffff_ffff, ip),
             Dest::Magic(Magic::Tmuau) => {
                 let config = self.next_uniform(thread, ip)?;
@@ -1259,13 +1395,34 @@ fn run_together<M: Reach>(
     }
 }
 
+/// `words` queued for `thread` to collect: `Fault::Queue` past its share of
+/// the TMU's output queue.
+fn returned(
+    thread: &mut Thread,
+    threads: Threads,
+    words: impl IntoIterator<Item = Lanes>,
+    ip: usize,
+) -> Result<(), Fault> {
+    for word in words {
+        if thread.out.len() >= threads.queue_words() as usize {
+            return Err(Fault::Queue(ip));
+        }
+        thread.out.push_back(word);
+    }
+    Ok(())
+}
+
 /// `thread` run until it ends or its thread switch takes effect, waiting at
-/// the barrier where it asked for one before the switch.
+/// the barrier where it asked for one before the switch. Writes toward a TMU
+/// access are issued before either: another thread's would queue among them.
 fn run_to_switch<M: Reach>(machine: &mut Machine<'_, M>, thread: &mut Thread) -> Result<(), Fault> {
     loop {
         machine.step(thread)?;
         if let Some(left) = thread.ended {
             if left == 0 {
+                if !thread.tmu.is_empty() {
+                    return Err(Fault::Lookup(thread.pc));
+                }
                 thread.done = true;
                 return Ok(());
             }
@@ -1273,6 +1430,9 @@ fn run_to_switch<M: Reach>(machine: &mut Machine<'_, M>, thread: &mut Thread) ->
         }
         if let Some(left) = thread.switch {
             if left == 0 {
+                if !thread.tmu.is_empty() {
+                    return Err(Fault::Lookup(thread.pc));
+                }
                 thread.switch = None;
                 // A switch loses the accumulators, the flags and rtop.
                 thread.acc_set = [false; 6];

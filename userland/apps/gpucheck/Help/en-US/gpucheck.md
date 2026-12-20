@@ -24,8 +24,12 @@ buffer, which every device must refuse. Where the GPU runs programs, it
 then runs each of the system's own graphics programs on a known picture.
 Where the GPU can hold every kind of picture the next step uses, it
 copies pictures in and out of memory and between one another, clears
-them, and runs a program that reads, writes and samples pictures. Where
-the GPU can draw, it draws shapes, points and a line of known colours
+them, and runs a program that reads, writes and samples pictures. It
+also copies through pictures of every size of texel and of many shapes,
+reads back a small picture of every kind the GPU can sample, and samples
+pictures between their texels, each such sample held to the software
+device's as closely as the GPU says it weighs texels. Where the GPU can
+draw, it draws shapes, points and a line of known colours
 into pictures, hiding what lies behind, leaving out shapes facing away,
 blending colours and keeping some untouched, and gathers four samples of
 each pixel into one. It also draws from a list in memory that names the
@@ -42,10 +46,13 @@ programs alike. A GPU is held only to the steps it says it can run, so
 one that runs no programs is checked on its copying and filling alone.
 
 It prints one line for each GPU, naming its hardware node: either that
-the GPU agrees, or the first difference found — the work refused, and
-at which step; a byte that reads differently; a different answer to the
-fill; a value a graphics program left differently; a byte of a picture
-that reads differently; a byte of a drawing that reads differently; a
+the GPU agrees, naming any step it was not held to, or the first
+difference found — the work refused, and at which step; a byte that
+reads differently; a different answer to the fill; a value a graphics
+program left differently; a byte of a picture that reads differently; a
+value read from a picture differently; a sample between texels further
+from the software device's than the GPU says it can be; a byte of a
+drawing that reads differently; a
 different answer to the drawing from a list; a different answer to the
 work past the GPU's limits; or an instruction of one of the small
 programs answered further from the software device's answer than it is

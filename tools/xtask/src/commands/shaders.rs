@@ -1,8 +1,9 @@
 //! `cargo xtask shaders` implementation.
 //!
 //! The pinned shader set (`lib/shaders`) is each module's Rust source and the
-//! SPIR-V it builds, committed under `lib/shaders/spv/` for the desktop to
-//! load. This command builds every module of the set from its source —
+//! SPIR-V it builds, committed under `lib/shaders/spv/`: the desktop's passes
+//! and the texel moves a hardware backend copies images with. This command
+//! builds every committed module from its source —
 //! through `lib/spirv`'s builder, which answers a module only once the
 //! validator admits it — and compares the bytes with the committed file.
 //!
@@ -36,10 +37,9 @@ pub fn run(ctx: &Context, args: &[std::ffi::OsString]) -> Result<(), String> {
     let dir = ctx.workspace_root.join(SPV);
     let mut named = BTreeSet::new();
     let mut drifted = Vec::new();
-    for pinned in tairix_shaders::SET {
-        let built = (pinned.build)()
-            .map_err(|error| format!("shaders: {} does not build: {error}", pinned.name))?;
-        let file = format!("{}.{EXTENSION}", pinned.name);
+    for (name, _, built) in tairix_shaders::committed() {
+        let built = built.map_err(|error| format!("shaders: {name} does not build: {error}"))?;
+        let file = format!("{name}.{EXTENSION}");
         let path = dir.join(&file);
         let bytes = built.module().bytes();
         if write {

@@ -36,9 +36,9 @@ use tairix_abi::{DriverError, Duration64};
 use tairix_gpu::{
     Aspects, DeviceInfo, Features, Format, FormatFeatures, FormatTable, Granularity, Limits,
     MemoryHeap, MemoryProperties, MemoryRequirements, MemoryType, QueueCapabilities, QueueFamily,
-    MAX_BINDING_NUMBER, MAX_CAPABILITIES, MAX_DRAW_VERTEX_BUFFERS, MAX_LOD_BIAS,
-    MAX_PASS_ATTACHMENTS, MAX_PUSH_BYTES, MAX_QUEUES_PER_FAMILY, MAX_SUBGROUP_SIZE,
-    MAX_VERTEX_ATTRIBUTES,
+    MAX_BINDING_NUMBER, MAX_CAPABILITIES, MAX_DRAW_VERTEX_BUFFERS, MAX_FILTER_PRECISION_BITS,
+    MAX_LOD_BIAS, MAX_PASS_ATTACHMENTS, MAX_PUSH_BYTES, MAX_QUEUES_PER_FAMILY, MAX_SUBGROUP_SIZE,
+    MAX_VERTEX_ATTRIBUTES, MIN_FILTER_PRECISION_BITS,
 };
 use tairix_inline::ArrayVec;
 use tairix_spirv::enumerant::Capability;
@@ -1228,7 +1228,10 @@ fn limits(
     // A texel buffer's offset keeps a storage binding's alignment.
     let storage = binding_alignment(host.storage_offset_alignment)?
         .max(binding_alignment(host.texel_offset_alignment)?);
-    if !properties.subgroup_size.is_power_of_two() {
+    if !properties.subgroup_size.is_power_of_two()
+        || host.sub_texel_bits < MIN_FILTER_PRECISION_BITS
+        || host.mipmap_bits < MIN_FILTER_PRECISION_BITS
+    {
         return Err(DriverError::DeviceFault);
     }
     let [low, high] = host.viewport_bounds;
@@ -1260,6 +1263,8 @@ fn limits(
         max_image_array_layers: host.array_layers,
         max_sampler_anisotropy: whole(host.sampler_anisotropy),
         max_sampler_lod_bias: floored(host.sampler_lod_bias).min(MAX_LOD_BIAS),
+        sub_texel_precision_bits: host.sub_texel_bits.min(MAX_FILTER_PRECISION_BITS),
+        mipmap_precision_bits: host.mipmap_bits.min(MAX_FILTER_PRECISION_BITS),
         max_bind_sets: host.bound_sets.max(1),
         max_binding_number: MAX_BINDING_NUMBER,
         max_bind_set_descriptors: set_descriptors,

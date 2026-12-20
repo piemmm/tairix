@@ -41,6 +41,7 @@ mod scene;
 mod shader;
 
 pub use corpus::{Held, Output, Ran};
+pub use images::shapes::{place as shape_place, SHAPES};
 pub use scene::{memory_for, rendered, Scene};
 pub use shader::{
     compare_kernel, lost, marked_at, run_kernel, Answered, Kernel, KernelDifference, KernelError,
@@ -225,7 +226,7 @@ pub struct Answer {
     pub passes: Option<Vec<Vec<Vec<u32>>>>,
     /// What the image work left; `None` where the device states not every
     /// use it makes of its formats.
-    pub images: Option<Vec<u8>>,
+    pub images: Option<Images>,
     /// What the render work left; `None` where the device draws nothing or
     /// states not every use it makes of its formats.
     pub render: Option<Rendered>,
@@ -234,6 +235,29 @@ pub struct Answer {
     pub past_counts: Option<Result<(), Error>>,
     /// What each kernel of the differential corpus left, in its order.
     pub corpus: Vec<Ran>,
+}
+
+/// What the image work left.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Images {
+    /// What its copies, clears and dispatch left, read back.
+    pub bytes: Vec<u8>,
+    /// Each of [`SHAPES`] read back whole once copied through: its levels in
+    /// turn, each level's layers in turn.
+    pub shapes: Vec<Vec<u8>>,
+    /// Each format the device samples, with the texels a dispatch fetched of
+    /// it: four words a texel, its channels' bits.
+    pub fetched: Vec<(Format, Vec<u32>)>,
+    /// Each depth the device samples, with its texels compared with a
+    /// reference just below their reads and one just above: two words a
+    /// texel, each answer's bits.
+    pub compared: Vec<(Format, Vec<u32>)>,
+    /// Each format the work filters that the device filters, with its
+    /// filtered samples: four words a sample, its channels' bits.
+    pub filtered: Vec<(Format, Vec<u32>)>,
+    /// The bits of a texel and of a level the device states its filter's
+    /// weights are taken to.
+    pub precision: [u32; 2],
 }
 
 /// What the render work left.
@@ -325,16 +349,8 @@ pub enum Difference {
         /// What the reference left there.
         reference: u32,
     },
-    /// A byte the image work left differs: its place among what the work
-    /// read back, the device's and the reference's.
-    Image {
-        /// Its place among the bytes the image work read back.
-        at: usize,
-        /// What the device left there.
-        device: u8,
-        /// What the reference left there.
-        reference: u8,
-    },
+    /// A value the image work left differs.
+    Image(ImageDifference),
     /// A byte the render work's first three passes left differs: its place
     /// among what they read back, the device's and the reference's.
     Render {
@@ -425,14 +441,7 @@ impl fmt::Display for Difference {
                 f,
                 "the {name} pass left {device:#010x} at word {at} of binding {binding} where the software device left {reference:#010x}"
             ),
-            Self::Image {
-                at,
-                device,
-                reference,
-            } => write!(
-                f,
-                "byte {at} of the image work reads {device:#04x} where the software device left {reference:#04x}"
-            ),
+            Self::Image(difference) => write!(f, "{difference}"),
             Self::Render {
                 at,
                 device,
@@ -477,6 +486,154 @@ impl fmt::Display for Difference {
             } => write!(
                 f,
                 "{family}: {case} left {device:#010x} where the software device left {reference:#010x}"
+            ),
+        }
+    }
+}
+
+/// Where the image work a device left differs from the reference's.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ImageDifference {
+    /// A byte its copies, clears and dispatch left: its place among what
+    /// they read back, the device's and the reference's.
+    Byte {
+        /// Its place among the bytes the image work read back.
+        at: usize,
+        /// What the device left there.
+        device: u8,
+        /// What the reference left there.
+        reference: u8,
+    },
+    /// A byte of one of [`SHAPES`] read back differs.
+    Shape {
+        /// The shape's place in [`SHAPES`].
+        shape: usize,
+        /// The level the byte lies in.
+        level: u32,
+        /// The layer it lies in.
+        layer: u32,
+        /// Its place in that layer of that level, read back packed.
+        at: u64,
+        /// What the device left there.
+        device: u8,
+        /// What the reference left there.
+        reference: u8,
+    },
+    /// A channel of a texel fetched of a format reads differently.
+    Fetched {
+        /// The format fetched.
+        format: Format,
+        /// The texel's place in its image's rows.
+        texel: usize,
+        /// Its channel.
+        channel: usize,
+        /// The channel's bits as the device fetched them.
+        device: u32,
+        /// As the reference fetched them.
+        reference: u32,
+    },
+    /// A texel of a depth compared with a reference just past its reads
+    /// answers differently.
+    Compared {
+        /// The depth's format.
+        format: Format,
+        /// The texel's place in its image's rows.
+        texel: usize,
+        /// Whether its reference lies just above its reads, not just below.
+        above: bool,
+        /// The device's answer, as a single's bits.
+        device: u32,
+        /// The reference's, likewise.
+        reference: u32,
+    },
+    /// A channel of a filtered sample lies past what the device's stated
+    /// precision allows of the reference's.
+    Filtered {
+        /// The format sampled.
+        format: Format,
+        /// The sample's place among the samples taken.
+        sample: usize,
+        /// Its channel.
+        channel: usize,
+        /// The device's sample, as a single's bits.
+        device: u32,
+        /// The reference's, likewise.
+        reference: u32,
+        /// How far apart they may lie, as a double's bits.
+        allowed: u64,
+    },
+}
+
+impl fmt::Display for ImageDifference {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Byte {
+                at,
+                device,
+                reference,
+            } => write!(
+                f,
+                "byte {at} of the image work reads {device:#04x} where the software device left {reference:#04x}"
+            ),
+            Self::Shape {
+                shape,
+                level,
+                layer,
+                at,
+                device,
+                reference,
+            } => {
+                let desc = SHAPES.get(*shape);
+                let (format, extent) = (desc.map(|d| d.format), desc.map(|d| d.extent));
+                write!(f, "byte {at} of layer {layer} of level {level} of the ")?;
+                if let (Some(format), Some(extent)) = (format, extent) {
+                    write!(
+                        f,
+                        "{}x{}x{} {format:?} image",
+                        extent.width, extent.height, extent.depth
+                    )?;
+                }
+                write!(
+                    f,
+                    " reads {device:#04x} where the software device left {reference:#04x}"
+                )
+            }
+            Self::Fetched {
+                format,
+                texel,
+                channel,
+                device,
+                reference,
+            } => write!(
+                f,
+                "channel {channel} of texel {texel} fetched from the {format:?} image reads {device:#010x} where the software device fetched {reference:#010x}"
+            ),
+            Self::Compared {
+                format,
+                texel,
+                above,
+                device,
+                reference,
+            } => write!(
+                f,
+                "texel {texel} of the {format:?} image compared with a reference just {} its depth answers {} where the software device answered {}",
+                if *above { "above" } else { "below" },
+                f32::from_bits(*device),
+                f32::from_bits(*reference),
+            ),
+            Self::Filtered {
+                format,
+                sample,
+                channel,
+                device,
+                reference,
+                allowed,
+            } => write!(
+                f,
+                "channel {channel} of filtered sample {sample} of the {format:?} image reads {} where the software device's {} allows {} either way",
+                f32::from_bits(*device),
+                f32::from_bits(*reference),
+                f64::from_bits(*allowed),
             ),
         }
     }
@@ -784,7 +941,19 @@ fn pipeline(
         .map(|binding| LayoutBinding::unsampled(binding, Stages::COMPUTE))
         .collect::<Option<Vec<LayoutBinding>>>()
         .ok_or(Error::Unsupported)?;
-    let layout = context.create_bind_set_layout(&bindings)?;
+    let (pipeline, layout) = compute_pipeline(context, (admitted, entry_point), (&bindings, push))?;
+    Ok((pipeline, layout, bindings))
+}
+
+/// The compute pipeline of `module`'s entry point `entry_point` in
+/// `context`, its one set laid out as `bindings`, with `push` bytes of push
+/// constants; and that set's layout.
+fn compute_pipeline(
+    context: &Context,
+    (module, entry_point): (Admitted, &str),
+    (bindings, push): (&[LayoutBinding], u32),
+) -> Result<(ComputePipeline, BindSetLayout), Error> {
+    let layout = context.create_bind_set_layout(bindings)?;
     let stages = if push == 0 {
         Stages::NONE
     } else {
@@ -797,14 +966,14 @@ fn pipeline(
             stages,
         },
     )?;
-    let shader = context.create_shader_module(admitted)?;
+    let shader = context.create_shader_module(module)?;
     let pipeline = context.create_compute_pipeline(&ComputePipelineDesc {
         module: &shader,
         entry_point,
         layout: &laid_out,
         specialization: &[],
     })?;
-    Ok((pipeline, layout, bindings))
+    Ok((pipeline, layout))
 }
 
 /// What the pinned pass `pinned` leaves of its sample in each binding, run
@@ -980,6 +1149,42 @@ fn compare_passes(
     Ok(())
 }
 
+/// The steps of the work and the corpus's families `answer`'s device was not
+/// held to, in the order the work runs them: those it states it cannot run.
+#[must_use]
+pub fn unheld(answer: &Answer) -> Vec<&'static str> {
+    let steps = [
+        (answer.passes.is_none(), PINNED_SET),
+        (answer.images.is_none(), IMAGES),
+        (answer.render.is_none(), RENDER),
+        (answer.past_counts.is_none(), PAST_COUNTS),
+    ];
+    steps
+        .into_iter()
+        .filter_map(|(unheld, step)| unheld.then_some(step))
+        .chain(
+            answer
+                .corpus
+                .iter()
+                .filter(|ran| ran.left.is_none())
+                .map(|ran| ran.family),
+        )
+        .collect()
+}
+
+/// How a device that answered `answer`, agreeing with the reference, is said
+/// to agree: naming what it was not held to, so a run shows what it checked.
+#[must_use]
+pub fn agreement(answer: &Answer) -> String {
+    let mut said = String::from("agrees with the software device");
+    let unheld = unheld(answer);
+    if !unheld.is_empty() {
+        said.push_str("; not held to ");
+        said.push_str(&unheld.join(", "));
+    }
+    said
+}
+
 /// Where `answered`, a device's answer to the work, differs from
 /// `expected`, the reference's: the first difference, in the order the work
 /// ran.
@@ -994,13 +1199,7 @@ pub fn compare(answered: &Answer, expected: &Answer) -> Result<(), Difference> {
         compare_passes(left, held)?;
     }
     if let (Some(left), Some(held)) = (&answered.images, &expected.images) {
-        if let Some((at, device, reference)) = first_difference(left, held) {
-            return Err(Difference::Image {
-                at,
-                device,
-                reference,
-            });
-        }
+        compare_images(left, held)?;
     }
     if let (Some(left), Some(held)) = (&answered.render, &expected.render) {
         if let Some((at, device, reference)) = first_difference(&left.passes, &held.passes) {
@@ -1055,6 +1254,110 @@ pub fn compare(answered: &Answer, expected: &Answer) -> Result<(), Difference> {
         });
     }
     corpus::compare(&answered.corpus, &expected.corpus)
+}
+
+/// Where the image work a device left, `answered`, differs from the
+/// reference's, `expected`: each format held where both sampled or filtered
+/// it, a filtered sample within what the device states of its precision.
+fn compare_images(answered: &Images, expected: &Images) -> Result<(), Difference> {
+    let differs = |difference| Err(Difference::Image(difference));
+    if let Some((at, device, reference)) = first_difference(&answered.bytes, &expected.bytes) {
+        return differs(ImageDifference::Byte {
+            at,
+            device,
+            reference,
+        });
+    }
+    for (shape, (left, held)) in answered.shapes.iter().zip(&expected.shapes).enumerate() {
+        if let Some((at, device, reference)) = first_difference(left, held) {
+            let (level, layer, at) = images::shapes::place(shape, at as u64).unwrap_or_default();
+            return differs(ImageDifference::Shape {
+                shape,
+                level,
+                layer,
+                at,
+                device,
+                reference,
+            });
+        }
+    }
+    let channels = images::CHANNELS as usize;
+    for (format, left) in &answered.fetched {
+        let Some((_, held)) = expected.fetched.iter().find(|(each, _)| each == format) else {
+            continue;
+        };
+        let held_channels = if images::depth_alone(*format) {
+            1
+        } else {
+            channels
+        };
+        let words = left.iter().zip(held).enumerate();
+        if let Some((at, (&device, &reference))) = words
+            .filter(|(at, _)| at % channels < held_channels)
+            .find(|&(at, (&device, &reference))| {
+                !images::read_alike(*format, at % channels, (device, reference))
+            })
+        {
+            return differs(ImageDifference::Fetched {
+                format: *format,
+                texel: at / channels,
+                channel: at % channels,
+                device,
+                reference,
+            });
+        }
+    }
+    let comparisons = images::COMPARISONS as usize;
+    for (format, left) in &answered.compared {
+        let Some((_, held)) = expected.compared.iter().find(|(each, _)| each == format) else {
+            continue;
+        };
+        if let Some((at, (&device, &reference))) = left
+            .iter()
+            .zip(held)
+            .enumerate()
+            .find(|&(_, (device, reference))| device != reference)
+        {
+            return differs(ImageDifference::Compared {
+                format: *format,
+                texel: at / comparisons,
+                above: at % comparisons == 1,
+                device,
+                reference,
+            });
+        }
+    }
+    for (format, left) in &answered.filtered {
+        let (Some(held), Some(filtered)) = (
+            expected
+                .filtered
+                .iter()
+                .find(|(each, _)| each == format)
+                .map(|(_, held)| held),
+            images::filtered(*format),
+        ) else {
+            continue;
+        };
+        let allowances: [f64; images::CHANNELS as usize] = core::array::from_fn(|channel| {
+            filtered.allowed(u32::try_from(channel).unwrap_or(0), answered.precision)
+        });
+        for (at, (&device, &reference)) in left.iter().zip(held).enumerate() {
+            let allowed = allowances[at % channels];
+            let apart =
+                (f64::from(f32::from_bits(device)) - f64::from(f32::from_bits(reference))).abs();
+            if apart.is_nan() || apart > allowed {
+                return differs(ImageDifference::Filtered {
+                    format: *format,
+                    sample: at / channels,
+                    channel: at % channels,
+                    device,
+                    reference,
+                    allowed: allowed.to_bits(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The first place `left` and `held` differ, and what each holds there.

@@ -476,7 +476,7 @@ impl ImageSubresource {
         extent: Extent3d,
     ) -> Result<(), Error> {
         self.range().check(desc)?;
-        if desc.format.copy_bytes(self.aspect).is_none() {
+        if self.aspect.bits().count_ones() != 1 {
             return Err(Error::Aspect);
         }
         if extent.width == 0 || extent.height == 0 || extent.depth == 0 {
@@ -635,6 +635,36 @@ impl ClearValue {
             })),
             value => value,
         }
+    }
+
+    /// The texel a clear of this value writes in plane `aspect` of `format`,
+    /// as a copy of that plane to a buffer holds it: bytes in order from each
+    /// word's low one, the plane's [`Format::copy_bytes`] meaningful. `None`
+    /// for a value of another kind, a plane the format lacks or more than one,
+    /// and the depth of [`Format::Depth24PlusStencil8`], whose bits are the
+    /// device's own.
+    #[must_use]
+    pub fn texel(self, format: Format, aspect: Aspects) -> Option<[u32; 4]> {
+        use crate::software::texel::{encode, Plane, SrgbSearch};
+        format.copy_bytes(aspect)?;
+        self.check(format).ok()?;
+        let plane = |value| {
+            let plane = match aspect {
+                Aspects::DEPTH => Plane::Depth,
+                Aspects::STENCIL => Plane::Stencil,
+                _ => Plane::Colour,
+            };
+            encode(format, plane, value, &SrgbSearch)
+        };
+        Some(match self {
+            Self::Float(rgba) => plane(rgba.map(f32::to_bits)),
+            Self::Sint(rgba) => plane(rgba.map(i32::cast_unsigned)),
+            Self::Uint(rgba) => plane(rgba),
+            Self::DepthStencil { stencil, .. } if aspect == Aspects::STENCIL => {
+                [u32::from(stencil), 0, 0, 0]
+            }
+            Self::DepthStencil { depth, .. } => [plane([depth.to_bits(), 0, 0, 0])[0], 0, 0, 0],
+        })
     }
 
     /// Refuse a value of another kind than `format` holds, or a depth outside

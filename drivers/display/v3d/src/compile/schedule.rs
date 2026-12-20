@@ -86,9 +86,8 @@ impl Word {
 fn peripheral(inst: &MInst) -> bool {
     let magic = matches!(
         inst.dst,
-        Some(Loc::Magic(
-            Magic::Tmud | Magic::Tmua | Magic::Tmuau | Magic::Syncb | Magic::Sync | Magic::Syncu
-        ))
+        Some(Loc::Magic(m)) if m.reaches_tmu()
+            || matches!(m, Magic::Syncb | Magic::Sync | Magic::Syncu)
     );
     let op = matches!(
         inst.op,
@@ -102,7 +101,7 @@ fn peripheral(inst: &MInst) -> bool {
                 | AddOp::TmuWt
         )
     );
-    magic || op || inst.sig == Sig::LdTmu
+    magic || op || matches!(inst.sig, Sig::LdTmu | Sig::WrTmuc(_))
 }
 
 fn sfu(inst: &MInst) -> bool {
@@ -115,7 +114,7 @@ fn sfu(inst: &MInst) -> bool {
 /// The uniform it reads, if any.
 fn reads_uniform(inst: &MInst) -> Option<Uniform> {
     match inst.sig {
-        Sig::LdUnif(uniform) => Some(uniform),
+        Sig::LdUnif(uniform) | Sig::WrTmuc(uniform) => Some(uniform),
         _ => inst.uniform,
     }
 }
@@ -256,6 +255,7 @@ fn build(word: &[MInst], thrsw: bool) -> Option<Alu> {
                         None => return None,
                     },
                     Sig::LdTmu => (Signals::LDTMU, Some(dest_of(inst.dst?)?)),
+                    Sig::WrTmuc(_) => (Signals::WRTMUC, None),
                     Sig::Thrsw | Sig::None => return None,
                 };
                 if signals.contains(sig) || (dest.is_some() && sig_dest.is_some()) {
@@ -786,6 +786,7 @@ pub(super) fn program(
         blocks,
         scratch_slots,
         switches,
+        records,
     } = allocated;
     let laid = lay_out(&blocks, switches)?;
     let starts = starts(&laid, switches)?;
@@ -805,6 +806,7 @@ pub(super) fn program(
         threads,
         single_segment: !switches,
         bindings,
+        records,
         workgroup_size: shader.workgroup_size,
         workgroup_bytes: shader
             .workgroup_words

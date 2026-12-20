@@ -169,7 +169,7 @@ desktop uses the layers and the plane is [the window manager's](../desktop/wm.md
 | gpu_virtio   | `tairix-drv-display-gpu-virtio`      | a virtio GPU on virtio-mmio or virtio-PCI: frames are resource backings, the pointer its cursor, the console hosted on it; where the device offers Venus, its contexts, host blobs in the host-visible region and command streams, and the GPU served on its node's channel | host-side tests against a model device and a model renderer, fuzz harnesses over its reading of the device's answers and the renderer's Venus replies, aarch64, riscv64 and x86_64 QEMU verticals, and the x86_64 Venus verticals — with no unit, behind VT-d, and beside a unit its PCI host bypasses |
 | bcm2711_hvs  | `tairix-drv-display-bcm2711-hvs`     | the Pi 4's HVS and HDMI pixel valves, driven natively, its encoders over `encoder-v1` | host-side tests against a register-level model |
 | bcm2711_hdmi | `tairix-drv-display-bcm2711-hdmi`    | not a surface: each Pi 4 HDMI block, an `encoder-v1` encoder of the display engine and an `audiochan-v1` audio device | host-side tests against a register-level model |
-| v3d          | `tairix-drv-display-v3d`             | not a surface: the Pi 4's V3D 4.2 GPU, served on its node's channel, its transfers run through the tile buffer; its QPU compiler and admission | host-side tests against a model of the GPU and the kernel, and a QPU model; Mesa's disassembler and packet vectors |
+| v3d          | `tairix-drv-display-v3d`             | not a surface: the Pi 4's V3D 4.2 GPU, served on its node's channel, its buffer transfers run through the tile buffer and its image copies and clears as texel moves; its QPU compiler and admission | host-side tests against a model of the GPU and the kernel, and a QPU model; Mesa's disassembler and packet vectors |
 
 The two linear-surface drivers are deliberate siblings, not duplicates:
 `vesa` owns the VBE-specific decode, while the framebuffer path consumes an
@@ -591,7 +591,9 @@ the first marked `ConsoleHost`.
   the one its texels read as; a texel buffer is a view of its memory's one
   buffer, made for both texel uses, so a format offering only one is stated
   for neither. Copies name the host's regions in texels, and a clear its
-  colour as the floats, signed or unsigned words its format reads.
+  colour as the floats, signed or unsigned words its format reads. A
+  filter's weights are stated at the host's sub-texel and mipmap precision,
+  a host stating fewer bits than Vulkan's floor of four refused.
 - **Drawing.** A host draws with the software device's meaning or the device
   states none: Vulkan 1.3, where rendering without render pass objects (with
   its feature) and binding vertex buffers at their sizes are core, so an older

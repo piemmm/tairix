@@ -230,6 +230,17 @@ impl Carve for RtCarve {
         Ok(())
     }
 
+    fn zero(&self, offset: usize, len: usize) -> Result<(), DriverError> {
+        let end = offset.checked_add(len).ok_or(DriverError::OutOfRange)?;
+        self.region
+            .lock()
+            .bytes_mut()
+            .get_mut(offset..end)
+            .ok_or(DriverError::OutOfRange)?
+            .fill(0);
+        Ok(())
+    }
+
     fn write_words(
         &self,
         words: impl IntoIterator<Item = (usize, u32)>,

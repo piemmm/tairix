@@ -12,7 +12,12 @@ fill past its buffer, which every device must refuse; then runs every pass
 of the pinned set on its sample; then, on a device stating the uses it
 makes of its formats, the image work: copies between buffers and images and
 between images, clears, and a dispatch reading and writing images, samplers
-and texel buffers; then, on one that draws, the render work: strips, a list,
+and texel buffers; images of every texel size and of shapes a tiled device
+lays out each its own way, copied through and read back whole; a texel of
+each format the device samples, fetched, and each depth compared just either
+side of what it may read as; and samples filtered between texels
+and levels, held within the precision the device states of its filter's
+weights; then, on one that draws, the render work: strips, a list,
 a fan, points and a line, depth-tested, stencilled, culled, blended and
 masked, into unsigned normalised, integer and float targets, four samples
 resolved, and a draw from a record naming its first instance, which a device
@@ -30,7 +35,7 @@ records. Two devices agree when they leave the
 same bytes and words, refuse that fill for the same reason, answer those
 draws and that dispatch alike, and leave every word of the corpus within
 what it is held to. A device stating less than a step or a kernel uses is not
-held to it.
+held to it, and its agreement names what it was not held to.
 
 `gpucheck --shader FILE [--words N]` runs a kernel of the caller's own
 instead: WGSL, compiled in `lib/sandbox`'s `wgsl` worker, or SPIR-V, told

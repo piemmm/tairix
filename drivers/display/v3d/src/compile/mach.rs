@@ -53,6 +53,8 @@ pub(crate) enum Sig {
     LdUnif(Uniform),
     /// The next word of the TMU's output loaded into the destination.
     LdTmu,
+    /// The next uniform written to the TMU as a lookup's configuration word.
+    WrTmuc(Uniform),
     /// A thread switch, taking effect after its two delay slots.
     Thrsw,
 }

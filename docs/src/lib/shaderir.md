@@ -70,7 +70,11 @@ word for each lane, or uniform, one word the lanes share. A lane holds a scalar
 in a word, a 64-bit one in two, the low word first; a 16-bit one in its word's
 low half, the high half clear; a Boolean as one or zero. A pointer is two
 words, its descriptor element and its byte offset; an image or a sampler
-handle is one, a sampled image two. Before a back end allocates them, each
+handle is one, a sampled image two. An image operation and a texel pointer
+carry the image's declared shape (`ir::ImageShape`) — its dimension,
+arrayedness, samples and storage format — which a back end may choose a
+lookup's registers and a store's packing by, since a view bound to it is of
+that shape and, where it names one, that format. Before a back end allocates them, each
 value's register is virtual (`ir::Virtual`, from `ir::VIRTUAL` on), and the
 uniform words below `VIRTUAL` hold the constants, where they stay.
 `Inst::visit` and `Term::visit` walk every register an instruction or a
@@ -100,7 +104,10 @@ machine, the run or another context's work:
   components than its view has writes zero to the rest;
 - a border colour fills only the channels a view's format holds, in what they
   read as, the rest as a texel lacking them; a depth reference is held to
-  `[0, 1]` only for a normalized format.
+  `[0, 1]` only for a normalized format;
+- a gather's computed offset is held to the offsets every device takes
+  (`tairix_spirv::TEXEL_OFFSETS`), which the validator holds a constant one
+  to.
 
 ## Bounds
 
@@ -137,7 +144,8 @@ they are inlined, and treat a call's result of no words as any other value;
 hold the operands each inlined instance walks to their budget; leave another
 entry point's variables alone; share a callee's private words between calls
 one after another; give a vertex and a fragment stage their ports and
-built-ins and read a level-of-detail query's coordinate; plan a type's
+built-ins and read a level-of-detail query's coordinate; carry an image's
+declared shape on its operations and its texel pointers; plan a type's
 explicit layout once however often it is loaded, and share one plan between
 loads of one type laid out alike; take no step of no bytes and one for bytes in
 a row, and share the constant of chains folding to one pointer; read

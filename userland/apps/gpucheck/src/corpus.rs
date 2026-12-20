@@ -111,10 +111,11 @@ pub struct Ran {
 
 /// The corpus's families, in the order each device runs them.
 fn families() -> impl Iterator<Item = &'static Family> {
-    numbers::FAMILIES
-        .iter()
-        .chain(structure::FAMILIES)
-        .chain([&images::FAMILY, &fragment::FAMILY])
+    numbers::FAMILIES.iter().chain(structure::FAMILIES).chain([
+        &images::FAMILY,
+        &images::MULTISAMPLED,
+        &fragment::FAMILY,
+    ])
 }
 
 /// One kernel of the corpus: how it runs, the bytes its buffer starts as,
@@ -133,8 +134,8 @@ enum Run {
     /// Over its buffer alone, as `gpucheck --shader` runs a kernel, as this
     /// many workgroups.
     Kernel(Kernel, u32),
-    /// Binding the image work's images beside its buffer.
-    Images(Admitted),
+    /// Binding the images it names beside its buffer.
+    Images(Admitted, images::Bound),
     /// As a draw's fragment stage.
     Fragment(Admitted),
 }
@@ -143,7 +144,7 @@ impl Run {
     fn module(&self) -> &Admitted {
         match self {
             Self::Kernel(kernel, _) => kernel.module(),
-            Self::Images(module) | Self::Fragment(module) => module,
+            Self::Images(module, _) | Self::Fragment(module) => module,
         }
     }
 }
@@ -212,7 +213,7 @@ fn left_by(device: &Device, run: Run, start: &[u8]) -> Result<Option<Vec<u32>>, 
                 Outcome::Unanswered => Err(Error::TimedOut),
             }
         }
-        Run::Images(module) => images::dispatch(device, module, start),
+        Run::Images(module, bound) => images::dispatch(device, (module, bound), start),
         Run::Fragment(module) => fragment::draw(device, module, start),
     }
 }
@@ -343,8 +344,8 @@ pub(crate) struct Family {
 enum Kind {
     /// A compute kernel over its buffer alone.
     Kernel,
-    /// A compute kernel binding the image work's images beside its buffer.
-    Images,
+    /// A compute kernel binding images beside its buffer.
+    Images(images::Bound),
     /// A draw's fragment stage, each of its pixels an invocation.
     Fragment,
 }
@@ -369,10 +370,10 @@ impl Family {
         }
     }
 
-    /// The family binding the image work's images beside its buffer.
-    const fn binding_images(self) -> Self {
+    /// The family binding the images `bound` names beside its buffer.
+    const fn binding_images(self, bound: images::Bound) -> Self {
         Self {
-            kind: Kind::Images,
+            kind: Kind::Images(bound),
             ..self
         }
     }
@@ -437,7 +438,7 @@ impl Family {
                 })?,
                 self.groups,
             ),
-            Kind::Images => Run::Images(module),
+            Kind::Images(bound) => Run::Images(module, bound),
             Kind::Fragment => Run::Fragment(module),
         };
         let mut start = Vec::new();

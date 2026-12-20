@@ -814,6 +814,7 @@ impl<'r, 'd, 'w> Machine<'r, 'd, 'w> {
                 coord,
                 coords,
                 sample,
+                ..
             } => self.texel_pointer(dst, image, handle, (coord, coords), sample),
             Inst::Image(at) => self.image(self.env.program.images.get(at as usize)?),
             Inst::Group { op, dst, a, b } => self.group(op, dst, (a, b)),

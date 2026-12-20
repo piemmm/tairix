@@ -7,7 +7,8 @@ use alloc::vec::Vec;
 use tairix_abi::DriverError;
 use tairix_gpu::{
     Aspects, Device, Features, Format, FormatFeatures, Granularity, MemoryProperties,
-    QueueCapabilities, QueueFamily, MAX_BINDING_NUMBER, MAX_LOD_BIAS, MAX_SUBGROUP_SIZE,
+    QueueCapabilities, QueueFamily, MAX_BINDING_NUMBER, MAX_FILTER_PRECISION_BITS, MAX_LOD_BIAS,
+    MAX_SUBGROUP_SIZE,
 };
 use tairix_inline::ArrayVec;
 use tairix_spirv::enumerant::Capability;
@@ -51,6 +52,8 @@ fn host_limits() -> HostLimits {
         workgroup_count: [65535; 3],
         workgroup_invocations: 1024,
         workgroup_size: [1024, 1024, 64],
+        sub_texel_bits: 8,
+        mipmap_bits: 8,
         draw_indirect_count: u32::MAX,
         sampler_lod_bias: 15.5,
         sampler_anisotropy: 16.0,
@@ -644,6 +647,31 @@ fn a_bias_and_a_texel_buffer_s_offset_are_the_host_s_held_to_the_seam_s() {
             stated(&|limits| limits.texel_offset_alignment = alignment).err(),
             Some(DriverError::DeviceFault),
             "a texel buffer's offset alignment of {alignment}"
+        );
+    }
+}
+
+#[test]
+fn a_filter_s_precision_is_the_host_s_from_vulkan_s_floor_to_the_seam_s_widest() {
+    let stated = |sub_texel, mipmap| {
+        let mut host = Host::every();
+        host.properties.limits.sub_texel_bits = sub_texel;
+        host.properties.limits.mipmap_bits = mipmap;
+        host.narrowed().map(|statement| {
+            let limits = statement.info.limits;
+            [
+                limits.sub_texel_precision_bits,
+                limits.mipmap_precision_bits,
+            ]
+        })
+    };
+    assert_eq!(stated(8, 6), Ok([8, 6]));
+    assert_eq!(stated(4, 40), Ok([4, MAX_FILTER_PRECISION_BITS]));
+    for (sub_texel, mipmap) in [(3, 8), (8, 3), (0, 0)] {
+        assert_eq!(
+            stated(sub_texel, mipmap).err(),
+            Some(DriverError::DeviceFault),
+            "a host weighing texels to {sub_texel} bits and levels to {mipmap}"
         );
     }
 }

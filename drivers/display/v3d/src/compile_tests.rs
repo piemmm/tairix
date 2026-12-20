@@ -18,6 +18,11 @@ fn compiled(text: &str) -> Program {
     compiled_from(&assemble::admit(text).unwrap_or_else(|refusal| panic!("{refusal:?} in\n{text}")))
 }
 
+/// The module `text` assembles to, admitted.
+pub(super) fn admitted_text(text: &str) -> Admitted {
+    assemble::admit(text).unwrap_or_else(|refusal| panic!("{refusal:?} in\n{text}"))
+}
+
 /// The committed module `spirv` admitted.
 pub(crate) fn admitted(spirv: &[u8]) -> Admitted {
     Admitted::new(Module::decode(spirv).expect("decoded")).expect("admitted")
@@ -169,6 +174,9 @@ pub(super) fn ran_on(
         push: push.to_vec(),
         push_address,
         descriptors,
+        views: Vec::new(),
+        unnormalized: Vec::new(),
+        records: 0,
         workgroups: groups,
         job_batches: model.job_batches,
         workgroup_memory: 0x30_0000,
@@ -1089,6 +1097,9 @@ fn a_workgroup_past_what_the_payload_indexes_is_refused() {
             push: Vec::new(),
             push_address: 0,
             descriptors: vec![vec![(0x1000, 4)]],
+            views: Vec::new(),
+            unnormalized: Vec::new(),
+            records: 0,
             workgroups: [1, 1, 1],
             job_batches: 0,
             workgroup_memory: 0,

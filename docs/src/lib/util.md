@@ -265,7 +265,10 @@ hidden character it needs is `lib/visible`'s (`docs/src/lib/visible.md`).
   every consumer ramps with; `smoothstepf` is its `f32` twin. `to_half` and
   `from_half` convert between a single and an IEEE 754 half, rounding to
   nearest even one way and exactly the other (`lib/gpu`'s 16-bit texels and
-  arithmetic). `float_of` reads a half, single or double from its bits as a
+  arithmetic); `to_small_float` and `from_small_float` do so for the unsigned
+  11- and 10-bit floats of a packed texel, and `to_shared_exponent` and
+  `from_shared_exponent` for three channels sharing an exponent (`lib/gpu`'s
+  texels and the V3D model's TMU). `float_of` reads a half, single or double from its bits as a
   double, exactly, and `float_bits` rounds a double once to any of the three
   as its bits, a half through a single rounded to odd, where rounding to
   nearest twice would land some values just past a tie on it, and a `NaN` as

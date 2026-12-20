@@ -296,6 +296,34 @@ pub enum Magic {
 }
 
 impl Magic {
+    /// Whether a write to it reaches the TMU: a general access's data or
+    /// address, or a lookup's coordinate, parameter or issue.
+    #[must_use]
+    pub const fn reaches_tmu(self) -> bool {
+        matches!(
+            self,
+            Self::Tmul
+                | Self::Tmud
+                | Self::Tmua
+                | Self::Tmuau
+                | Self::Tmuc
+                | Self::Tmus
+                | Self::Tmut
+                | Self::Tmur
+                | Self::Tmui
+                | Self::Tmub
+                | Self::Tmudref
+                | Self::Tmuoff
+                | Self::Tmuscm
+                | Self::Tmusf
+                | Self::Tmuslod
+                | Self::Tmuhs
+                | Self::Tmuhscm
+                | Self::Tmuhsf
+                | Self::Tmuhslod
+        )
+    }
+
     /// Every magic address.
     pub const ALL: [Self; core::mem::variant_count::<Self>()] = [
         Self::R0,

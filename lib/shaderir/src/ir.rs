@@ -12,6 +12,7 @@
 use alloc::vec::Vec;
 
 use tairix_codegen::moves::{Move, Place};
+use tairix_spirv::enumerant::ImageFormat;
 use tairix_spirv::Component;
 
 /// The first slot of the virtual registers a lowered shader names: every
@@ -889,6 +890,36 @@ pub struct Binding {
     pub count: u32,
 }
 
+/// An image's dimensionality, as its type declares it.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ImageDim {
+    /// A row of texels.
+    D1,
+    /// A rectangle.
+    D2,
+    /// A volume.
+    D3,
+    /// A cube's six square faces.
+    Cube,
+    /// A texel buffer.
+    Buffer,
+}
+
+/// What an image's type declares of it, which a back end may choose a
+/// lookup's registers and a store's packing by: a view bound to it is of its
+/// shape and, where it names one, its format.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ImageShape {
+    /// Its dimensionality.
+    pub dim: ImageDim,
+    /// Whether it is an array of layers.
+    pub arrayed: bool,
+    /// Whether it holds several samples a texel.
+    pub multisampled: bool,
+    /// Its storage format: `ImageFormat::UNKNOWN` where any will do.
+    pub format: ImageFormat,
+}
+
 /// An image operation.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct Image {
@@ -896,6 +927,8 @@ pub struct Image {
     pub op: ImageOp,
     /// The image's binding.
     pub binding: u32,
+    /// The image's declared shape.
+    pub shape: ImageShape,
     /// The sampler's binding, where one is used.
     pub sampler: Option<u32>,
     /// The descriptor element of each: one word, or two for a sampled image.
@@ -1298,6 +1331,8 @@ pub enum Inst {
         dst: Reg,
         /// The image's binding.
         image: u32,
+        /// Its declared shape.
+        shape: ImageShape,
         /// Its descriptor element.
         handle: Reg,
         /// The coordinate.

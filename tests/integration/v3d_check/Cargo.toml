@@ -19,6 +19,8 @@ path = "src/lib.rs"
 tairix-drv-display-v3d = { path = "../../../drivers/display/v3d", version = "=0.0.0", features = ["test-support"] }
 # The work, the software device it is held to, and the comparison.
 tairix-gpucheck = { path = "../../../userland/apps/gpucheck", version = "=0.0.0", default-features = false }
+# The planes a shape's texels are copied in.
+tairix-gpu = { path = "../../../lib/gpu", version = "=0.0.0" }
 # The clock both devices read their deadlines from.
 tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
 # The recorder the engine's decisions go to.

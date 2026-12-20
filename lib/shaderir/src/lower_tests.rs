@@ -7,7 +7,10 @@ use tairix_spirv::assemble::admit;
 use tairix_spirv::Stage;
 
 use super::{lower, Lanes, MAX_CONSTANT_WORDS};
-use crate::ir::{Builtin, Carries, Conv, Fixed, ImageOp, Inst, Port, Root, Shader, Step, Term};
+use crate::ir::{
+    Builtin, Carries, Conv, Fixed, ImageDim, ImageOp, ImageShape, Inst, Port, Root, Shader, Step,
+    Term,
+};
 use crate::Fault;
 
 /// The shader the entry point `name` of `text` lowers to, its lanes grouped
@@ -444,6 +447,57 @@ OpFunctionEnd
         .expect("the query");
     assert_ne!(query.coord, query.handle, "the coordinate, not the image");
     assert_eq!(query.coords, 2);
+}
+
+#[test]
+fn an_image_operation_and_a_texel_pointer_carry_the_image_s_declared_shape() {
+    let text = r#"OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %img
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %img DescriptorSet 0
+OpDecorate %img Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%v3uint = OpTypeVector %uint 3
+%v4uint = OpTypeVector %uint 4
+%zero = OpConstant %uint 0
+%one = OpConstant %uint 1
+%at = OpConstantComposite %v3uint %zero %zero %zero
+%image_t = OpTypeImage %uint 2D 0 1 0 2 R32ui
+%image_ptr = OpTypePointer UniformConstant %image_t
+%texel_ptr = OpTypePointer Image %uint
+%img = OpVariable %image_ptr UniformConstant
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%loaded = OpLoad %image_t %img
+%texel = OpImageRead %v4uint %loaded %at
+%tp = OpImageTexelPointer %texel_ptr %img %at %zero
+%old = OpAtomicIAdd %uint %tp %one %zero %one
+OpReturn
+OpFunctionEnd
+"#;
+    let shader = lowered(text, "main").expect("lowered");
+    let declared = ImageShape {
+        dim: ImageDim::D2,
+        arrayed: true,
+        multisampled: false,
+        format: tairix_spirv::enumerant::ImageFormat::R32UI,
+    };
+    let read = shader
+        .images
+        .iter()
+        .find(|image| image.op == ImageOp::Read)
+        .expect("the read");
+    assert_eq!(read.shape, declared);
+    let pointer = insts(&shader)
+        .find_map(|inst| match *inst {
+            Inst::TexelPointer { shape, .. } => Some(shape),
+            _ => None,
+        })
+        .expect("the texel pointer");
+    assert_eq!(pointer, declared);
 }
 
 #[test]

@@ -139,6 +139,13 @@ pub trait Carve: Send + Sync {
     /// [`DriverError::OutOfRange`] past its end.
     fn write(&self, offset: usize, bytes: &[u8]) -> Result<(), DriverError>;
 
+    /// Zero `len` bytes at `offset`.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError::OutOfRange`] past its end.
+    fn zero(&self, offset: usize, len: usize) -> Result<(), DriverError>;
+
     /// Write each of `words`, a little-endian word at its offset: a
     /// dispatch's patches, made at once.
     ///

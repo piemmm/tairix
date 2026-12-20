@@ -6,15 +6,16 @@
 use alloc::vec::Vec;
 use core::cell::Cell;
 
-use tairix_spirv::enumerant::{Decoration, FPRoundingMode, ImageOperands, MemorySemantics};
-use tairix_spirv::{Id, Instruction, Op, Type, TypeId};
+use tairix_spirv::enumerant::{Decoration, Dim, FPRoundingMode, ImageOperands, MemorySemantics};
+use tairix_spirv::{Id, ImageType, Instruction, Op, Type, TypeId};
 
 use super::layout::{Built, Instance};
 use super::{component, num, Count, Lowering, Part, Val, MAX_PROGRAM_INSTRUCTIONS};
 use crate::bounded::push;
 use crate::ir::{
-    self, Atomic, BitField, Cmp, Conv, Derivative, Fold, Group, Image, ImageOp, Inst, Linear, Num,
-    Op1, Op2, Op3, Order, Pack, Reg, Relation, Root, Scan, Shift, Wide,
+    self, Atomic, BitField, Cmp, Conv, Derivative, Fold, Group, Image, ImageDim, ImageOp,
+    ImageShape, Inst, Linear, Num, Op1, Op2, Op3, Order, Pack, Reg, Relation, Root, Scan, Shift,
+    Wide,
 };
 use crate::Fault;
 
@@ -646,12 +647,14 @@ impl Selection<'_, '_, '_> {
             Op::IMAGE_TEXEL_POINTER => {
                 let Val::Pointer {
                     root: Root::Binding(image),
+                    pointee: image_ty,
                     reg: handle,
                     ..
                 } = self.value(2)?
                 else {
                     return Err(Fault::Malformed);
                 };
+                let shape = image_shape(&self.image_type(image_ty)?)?;
                 let (coord, coord_ty) = self.data(3)?;
                 let (sample, _) = self.data(4)?;
                 let (_, coords) = self.l.components(coord_ty)?;
@@ -663,6 +666,7 @@ impl Selection<'_, '_, '_> {
                 self.emit(Inst::TexelPointer {
                     dst,
                     image,
+                    shape,
                     handle,
                     coord,
                     coords: u8::try_from(coords).map_err(|_| Fault::Malformed)?,
@@ -1263,7 +1267,9 @@ impl Selection<'_, '_, '_> {
         else {
             return Err(Fault::Malformed);
         };
-        let component = self.texel_component(handle_ty)?;
+        let image_ty = self.image_type(handle_ty)?;
+        let component = self.texel_component(&image_ty)?;
+        let shape = image_shape(&image_ty)?;
         let mut operands = ir::ImageOperands::default();
         // The queries of size, levels and samples name no coordinate; the
         // query of a level of detail names one, as a sample does.
@@ -1319,6 +1325,7 @@ impl Selection<'_, '_, '_> {
         let image = Image {
             op: kind,
             binding: image,
+            shape,
             sampler,
             handle,
             coord,
@@ -1371,15 +1378,21 @@ impl Selection<'_, '_, '_> {
         Ok(())
     }
 
-    /// What the texels of the image a handle of `ty` names read as.
-    fn texel_component(&self, ty: TypeId) -> Result<tairix_spirv::Component, Fault> {
+    /// The image type a handle or image of `ty` is of, a sampled image's
+    /// its image's.
+    fn image_type(&self, ty: TypeId) -> Result<ImageType, Fault> {
         let image = match self.l.ty(ty)? {
             Type::SampledImage { image } => image,
             _ => ty,
         };
-        let Type::Image(image) = self.l.ty(image)? else {
-            return Err(Fault::Malformed);
-        };
+        match self.l.ty(image)? {
+            Type::Image(image) => Ok(image),
+            _ => Err(Fault::Malformed),
+        }
+    }
+
+    /// What the texels of an image of `image` read as.
+    fn texel_component(&self, image: &ImageType) -> Result<tairix_spirv::Component, Fault> {
         let Type::Scalar(scalar) = self.l.ty(image.sampled)? else {
             return Err(Fault::Malformed);
         };
@@ -1754,5 +1767,24 @@ const fn glsl_ternary(number: u32) -> Option<Op3> {
         50 => Op3::Fma,
         81 => Op3::NClamp,
         _ => return None,
+    })
+}
+
+/// What `image` declares of an image: none of the dimensions a compute
+/// stage cannot reach.
+fn image_shape(image: &ImageType) -> Result<ImageShape, Fault> {
+    let dim = match image.dim {
+        Dim::DIM_1D => ImageDim::D1,
+        Dim::DIM_2D => ImageDim::D2,
+        Dim::DIM_3D => ImageDim::D3,
+        Dim::CUBE => ImageDim::Cube,
+        Dim::BUFFER => ImageDim::Buffer,
+        _ => return Err(Fault::Malformed),
+    };
+    Ok(ImageShape {
+        dim,
+        arrayed: image.arrayed,
+        multisampled: image.multisampled,
+        format: image.format,
     })
 }

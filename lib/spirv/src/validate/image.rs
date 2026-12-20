@@ -6,7 +6,7 @@
 use super::binding::SampleForms;
 use super::body::{Access, Args, Body, Needs, Root, Typing};
 use super::types::{Image, Scalar, Ty};
-use super::{push, Rule, Validator, What};
+use super::{push, Rule, Validator, What, TEXEL_OFFSETS};
 use crate::enumerant::{Capability, Dim, ImageFormat, ImageOperands};
 use crate::{Id, Op, Value};
 
@@ -560,8 +560,8 @@ impl Validator<'_> {
     }
 
     /// Whether `id` is a constant — not one a specialization may change —
-    /// whose every integer, through its constituents, is in -8..=7: the
-    /// texel and gather offsets every device takes.
+    /// whose every integer, through its constituents, is in
+    /// [`TEXEL_OFFSETS`].
     fn offsets_portable(&self, id: Id) -> bool {
         let Ok(instruction) = self.defining(id) else {
             return false;
@@ -570,7 +570,7 @@ impl Validator<'_> {
             Op::CONSTANT => self
                 .integer_constant(id)
                 .and_then(|(value, _)| u32::try_from(value).ok())
-                .is_some_and(|word| word <= 7 || word >= (-8i32).cast_unsigned()),
+                .is_some_and(|word| TEXEL_OFFSETS.contains(&word.cast_signed())),
             Op::CONSTANT_COMPOSITE => self.m.operands(instruction).iter().skip(2).all(|o| {
                 matches!(self.m.value(o), Value::Id(constituent) if self.offsets_portable(constituent))
             }),

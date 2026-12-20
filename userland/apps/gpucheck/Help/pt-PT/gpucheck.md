@@ -26,7 +26,12 @@ programas gráficos do próprio sistema sobre uma imagem conhecida.
 Quando a GPU consegue guardar todos os tipos de imagem que o passo
 seguinte usa, copia imagens de e para a memória e de umas para as
 outras, limpa-as e executa um programa que lê, escreve e amostra
-imagens. Quando a GPU consegue desenhar, desenha em imagens formas,
+imagens. Também copia dados através de imagens com texels de todos os
+tamanhos e de muitas formas, volta a ler uma pequena imagem de cada
+tipo que a GPU consegue amostrar e amostra imagens entre os seus
+texels; cada uma dessas amostras tem de corresponder à do dispositivo
+de software com a precisão com que a GPU declara ponderar os texels.
+Quando a GPU consegue desenhar, desenha em imagens formas,
 pontos e uma linha de cores conhecidas, ocultando o que fica atrás,
 omitindo as formas viradas para o lado oposto, misturando cores e
 deixando algumas intactas, e junta quatro amostras de cada píxel
@@ -48,11 +53,14 @@ conseguir executar, pelo que uma GPU que não execute programas é
 verificada apenas quanto à cópia e ao preenchimento.
 
 O comando imprime uma linha por cada GPU, que nomeia o seu nó de
-hardware: ou que a GPU concorda, ou a primeira diferença encontrada — o
-trabalho recusado, e em que passo; um byte que se lê de outra forma;
-uma resposta diferente ao preenchimento; um valor que um programa
-gráfico deixou diferente; um byte de uma imagem que se lê de outra
-forma; um byte de um desenho que se lê de outra forma; uma resposta
+hardware: ou que a GPU concorda, indicando qualquer passo a que não
+ficou sujeita, ou a primeira diferença encontrada — o trabalho
+recusado, e em que passo; um byte que se lê de outra forma; uma
+resposta diferente ao preenchimento; um valor que um programa gráfico
+deixou diferente; um byte de uma imagem que se lê de outra forma; um
+valor lido de uma imagem de outra forma; uma amostra entre texels que
+se afasta da do dispositivo de software mais do que a GPU declara ser
+possível; um byte de um desenho que se lê de outra forma; uma resposta
 diferente ao desenho a partir de uma lista; uma resposta diferente ao
 trabalho para além dos limites da GPU; ou uma instrução, num dos
 pequenos programas, cuja resposta se afasta da resposta do dispositivo

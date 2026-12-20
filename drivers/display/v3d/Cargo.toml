@@ -14,7 +14,7 @@ workspace = true
 [features]
 # The QPU model compiled programs run on in tests (`model`). Test
 # scaffolding; no TAIRiX build enables it.
-test-support = ["dep:tairix-util", "dep:tairix-mix"]
+test-support = ["dep:tairix-util", "dep:tairix-mix", "dep:tairix-colour"]
 
 [dependencies]
 # The driver ABI: its errors, capabilities, bind keys and clock.
@@ -45,10 +45,14 @@ tairix-collections = { path = "../../../lib/collections", version = "=0.0.0" }
 tairix-sandbox = { path = "../../../lib/sandbox", version = "=0.0.0" }
 tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
 tairix-spirv = { path = "../../../lib/spirv", version = "=0.0.0" }
+# The pinned texel moves every copy and clear of an image runs.
+tairix-shaders = { path = "../../../lib/shaders", version = "=0.0.0" }
 # The model's SFU: the functions it computes, correctly rounded, and the
-# finaliser its coarse estimates are drawn through.
+# finaliser its coarse estimates are drawn through; and its TMU's decoding of
+# narrow floats and sRGB.
 tairix-util = { path = "../../../lib/util", version = "=0.0.0", optional = true }
 tairix-mix = { path = "../../../lib/mix", version = "=0.0.0", optional = true }
+tairix-colour = { path = "../../../lib/colour", version = "=0.0.0", optional = true }
 
 # `src/main.rs` is the `Run` binary the signed bundle installs; it links the
 # userland runtime, so its own dependencies are pulled in only for the
@@ -68,8 +72,6 @@ tairix-buildcfg = { path = "../../../lib/buildcfg", version = "=0.0.0", features
 tairix-drv-display-v3d = { path = ".", version = "=0.0.0", features = ["test-support"] }
 # The software device compiled programs are held to.
 tairix-gpu = { path = "../../../lib/gpu", version = "=0.0.0", features = ["test-support"] }
-# The pinned set and its samples.
-tairix-shaders = { path = "../../../lib/shaders", version = "=0.0.0" }
 # The assembler the compiler's tests write modules in.
 tairix-spirv = { path = "../../../lib/spirv", version = "=0.0.0", features = ["test-support"] }
 # The logged, replayable seed the instruction-set fuzz harness draws from.

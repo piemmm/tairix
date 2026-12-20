@@ -1,50 +1,79 @@
 use super::*;
 
 /// A context asks for three blocks of the largest carve within what its
-/// limit leaves past the arena: two whole ones above the block holding
-/// address 0, within what the GPU addresses.
+/// limit leaves past what it keeps: two whole ones above the block holding
+/// address 0, within what the GPU addresses, one of them holding the arena
+/// and the moves together. What it keeps is subtracted as it is charged, its
+/// bytes, so the largest allocation the limit leaves has its block.
 #[test]
 fn a_context_reaches_two_whole_blocks_of_its_largest_carve() {
     const MIB: u64 = 1 << 20;
     let page = PAGE_SIZE as u64;
-    let arena = u64::from(ARENA_BYTES);
-    for limit in [
-        0,
-        1,
-        arena,
-        arena + 1,
-        arena + page,
-        MIB,
-        MIB + arena,
-        MIB + arena + 1,
-        40 * MIB,
-        64 * MIB + arena,
-        MAX_ALLOCATION_BYTES,
-        MAX_ALLOCATION_BYTES + arena,
-        u64::MAX,
-    ] {
-        let reach = reach(limit);
-        let largest = limit
-            .saturating_sub(arena)
-            .min(MAX_ALLOCATION_BYTES)
+    for moves in [0, 1, 70 << 10, 300 << 10] {
+        let kept = kept_bytes(moves);
+        let carved = u64::from(ARENA_BYTES) + moves as u64;
+        let arena = u64::from(ARENA_BYTES)
+            .next_multiple_of(page)
             .next_power_of_two();
-        let block = largest.max(arena.next_power_of_two());
-        let whole = (1..reach / block)
-            .filter(|slot| (slot + 1) * block <= reach)
-            .count();
-        assert!(whole >= 2, "{limit}: {reach} holds {whole} of {block}");
         assert!(
-            reach <= DEVICE_ADDRESSES,
-            "{limit}: past the GPU's addresses"
+            kept >= arena + (moves as u64),
+            "{moves}: each a block of its own"
+        );
+        for limit in [
+            0,
+            1,
+            kept,
+            kept + 1,
+            kept + page,
+            MIB,
+            MIB + kept,
+            MIB + kept + 1,
+            40 * MIB,
+            64 * MIB + kept,
+            MAX_ALLOCATION_BYTES,
+            MAX_ALLOCATION_BYTES + kept,
+            u64::MAX,
+        ] {
+            let reach = reach(limit, (carved, kept));
+            let largest = limit
+                .saturating_sub(carved)
+                .min(MAX_ALLOCATION_BYTES)
+                .next_power_of_two();
+            let block = largest.max(kept.next_power_of_two());
+            assert!(
+                block >= kept,
+                "{limit}: the arena and the moves share a block"
+            );
+            let whole = (1..reach / block)
+                .filter(|slot| (slot + 1) * block <= reach)
+                .count();
+            assert!(whole >= 2, "{limit}: {reach} holds {whole} of {block}");
+            assert!(
+                reach <= DEVICE_ADDRESSES,
+                "{limit}: past the GPU's addresses"
+            );
+        }
+        assert_eq!(
+            reach(0, (carved, kept)),
+            3 * kept.next_power_of_two(),
+            "what it keeps"
+        );
+        assert_eq!(
+            reach(u64::MAX, (carved, kept)),
+            LARGEST_BLOCK_SLOTS * MAX_ALLOCATION_BYTES,
+            "the largest allocation's"
         );
     }
-    assert_eq!(reach(0), 3 * arena.next_power_of_two(), "the arena's block");
-    assert_eq!(reach(MIB + arena), 3 * MIB, "the arena left out");
-    assert_eq!(reach(MIB + arena + 1), 6 * MIB, "a block more");
+    let (carved, kept) = (MIB + page, 2 * MIB);
     assert_eq!(
-        reach(u64::MAX),
-        LARGEST_BLOCK_SLOTS * MAX_ALLOCATION_BYTES,
-        "the largest allocation's"
+        reach(4 * MIB + carved, (carved, kept)),
+        12 * MIB,
+        "what it carves left out"
+    );
+    assert_eq!(
+        reach(4 * MIB + carved + 1, (carved, kept)),
+        24 * MIB,
+        "a block more"
     );
 }
 
@@ -67,7 +96,9 @@ fn a_refusal_is_answered_as_the_seam_names_it() {
 /// answered as one.
 #[test]
 fn memory_is_reached_only_within_its_carve() {
-    let (backend, _) = V3d::new(crate::gpu_model::Model::new(), crate::model::QPUS);
+    let model = crate::gpu_model::Model::new();
+    let moves = Moves::compile(&model, crate::model::QPUS).expect("the moves");
+    let (backend, _) = V3d::new(model, crate::model::QPUS, moves);
     let context = Arc::new(backend.create_context(4 << 20).expect("a context").0);
     let (memory, _) = backend.allocate(&context, 0, 100).expect("memory");
     backend.write(&memory, 96, &[7; 4]).expect("its last bytes");

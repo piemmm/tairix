@@ -11,9 +11,10 @@ use core::f64::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, PI, SQRT_2};
 
 use super::{
     acos, acosh, asin, asinh, atan, atan2, atanh, bilinear, byte, ceil, clamp, cos, cosh,
-    double_to_half, exp, exp2, fabs, float_bits, float_of, floor, fmax, fmin, from_half, hypot, ln,
-    log2, power, quantized_to_half, real, reduce, round, round_even, round_i32, share, sin, single,
-    sinh, smoothstep, smoothstepf, sqrt, tan, tanh, to_half, trunc, Phasor, Turn, EXP_MAX_ARG,
+    double_to_half, exp, exp2, fabs, float_bits, float_of, floor, fmax, fmin, from_half,
+    from_shared_exponent, from_small_float, hypot, ln, log2, power, quantized_to_half, real,
+    reduce, round, round_even, round_i32, share, sin, single, sinh, smoothstep, smoothstepf, sqrt,
+    tan, tanh, to_half, to_shared_exponent, to_small_float, trunc, Phasor, Turn, EXP_MAX_ARG,
     EXP_MIN_ARG, REDUCIBLE,
 };
 use super::{expm1, log1p};
@@ -1486,4 +1487,74 @@ fn a_single_quantized_to_a_half_flushes_what_no_normal_half_holds() {
     assert_eq!(quantized(-1e-6).to_bits(), (-0.0f32).to_bits());
     assert_eq!(quantized(1e6).to_bits(), f32::INFINITY.to_bits());
     assert!(quantized(f32::NAN).is_nan());
+}
+
+/// An unsigned small float rounds to nearest even, a negative is zero, a
+/// finite value past the largest is the largest, and every finite code reads
+/// back as itself.
+#[test]
+fn small_floats_round_to_nearest_and_saturate_finite_values() {
+    assert_eq!(to_small_float(1.0, 6), 15 << 6);
+    assert_eq!(to_small_float(-1.0, 6), 0, "negative is zero");
+    assert_eq!(
+        to_small_float(1.0e9, 6),
+        (31 << 6) - 1,
+        "finite past the largest is the largest"
+    );
+    assert_eq!(to_small_float(f32::INFINITY, 5), 31 << 5);
+    assert_eq!(to_small_float(f32::NAN, 5) >> 5, 31);
+    assert_ne!(to_small_float(f32::NAN, 5) & 31, 0);
+    assert_eq!(
+        from_small_float(1, 6).to_bits(),
+        (1.0f32 / 1_048_576.0).to_bits(),
+        "the least code is 2^-20"
+    );
+    assert_eq!(
+        from_small_float(31 << 5, 5).to_bits(),
+        f32::INFINITY.to_bits()
+    );
+    assert!(from_small_float((31 << 6) | 1, 6).is_nan());
+    for bits in 0u32..(31 << 6) {
+        assert_eq!(
+            to_small_float(from_small_float(bits, 6), 6),
+            bits,
+            "{bits:#x}"
+        );
+    }
+    for bits in 0u32..(31 << 5) {
+        assert_eq!(
+            to_small_float(from_small_float(bits, 5), 5),
+            bits,
+            "{bits:#x}"
+        );
+    }
+}
+
+/// A shared exponent keeps the largest channel in nine bits, carries into
+/// the next exponent where rounding fills the tenth, and saturates.
+#[test]
+fn a_shared_exponent_keeps_the_largest_channel_in_nine_bits() {
+    let round = |rgb: [f32; 3]| from_shared_exponent(to_shared_exponent(rgb)).map(f32::to_bits);
+    assert_eq!(
+        round([1.0, 0.5, 0.25]),
+        [1.0f32, 0.5, 0.25].map(f32::to_bits)
+    );
+    assert_eq!(
+        round([1.0e9, -2.0, f32::NAN]),
+        [65408.0f32, 0.0, 0.0].map(f32::to_bits)
+    );
+    assert_eq!(
+        round([511.9, 0.0, 0.0])[0],
+        512.0f32.to_bits(),
+        "rounding into the tenth bit raises the exponent"
+    );
+    assert_eq!(
+        from_shared_exponent(0x1ff | 31 << 27)[0].to_bits(),
+        65408.0f32.to_bits()
+    );
+    assert_eq!(
+        from_shared_exponent(1)[0].to_bits(),
+        (1.0f32 / 16_777_216.0).to_bits(),
+        "the least code is 2^-24"
+    );
 }

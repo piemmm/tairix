@@ -26,7 +26,11 @@ and render pipelines and `lib/raster`'s stages rasterising its passes.
 - `Buffer` — a span of an allocation made for stated uses.
 - `Format`, `Image`, `ImageView`, `BufferView`, `Sampler` — typed texels in a
   layout of the device's own, seen through views of a dimension, levels, layers
-  and aspect, texel buffers over buffers, and how an image is sampled.
+  and aspect, texel buffers over buffers, and how an image is sampled;
+  `ClearValue::texel`, the texel a clear writes in a plane, as a hardware
+  backend's clear writes it.
+- `addressing` — which texels a sample reads: wraps, layers, levels and a
+  cube's faces, the rules the software device and a backend's model share.
 - `BindSetLayout`, `BindSet`, `PipelineLayout`, `ShaderModule` — the bindings
   a set holds and the stages that see them, a set made whole against its layout
   and holding what it binds, the sets and push constants an entry point is
@@ -109,7 +113,9 @@ and reset over a test backend; the backend tests hold an image's placement to
 each backend's requirements and what a binding reaches to the same answer over
 the software backend and a test backend of another layout; the device's tests run the seam on the software device, threads and
 its worker included; the format, texel, image and sampler tests hold every
-encoding, refusal, copy and clear to what it should land; the binding tests
+encoding, refusal, copy and clear to what it should land, a clear's texel to
+what its clear leaves in every plane of every format, and an sRGB code found
+alone to the table's; the binding tests
 hold every bind set check and a pipeline layout's agreement; the interpreter's
 tests run every instruction a shader may use and pin its defined values,
 reconvergence, images, robustness, and its vertex and fragment stages' ports,

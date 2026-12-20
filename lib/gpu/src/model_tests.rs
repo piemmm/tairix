@@ -620,6 +620,25 @@ fn a_timeline_let_go_rouses_its_waiters_and_tells_its_watcher() {
     );
 }
 
+#[test]
+fn the_software_device_states_the_precision_its_coordinates_keep() {
+    let limits = crate::software::limits(1 << 20);
+    let widest = limits.max_image_dimension_2d;
+    // Powers of two, so held exactly.
+    let step = |below: f32, above: f32| f64::from(above - below);
+    let finest = |bits: u32| (1.0 / f64::from(1u32 << bits)).to_bits();
+    let last_texel = step(1.0f32.next_down(), 1.0) * f64::from(widest);
+    assert_eq!(
+        last_texel.to_bits(),
+        finest(limits.sub_texel_precision_bits)
+    );
+    let level = f32::from(u16::try_from(widest.ilog2()).expect("a level's index"));
+    assert_eq!(
+        step(level, level.next_up()).to_bits(),
+        finest(limits.mipmap_precision_bits)
+    );
+}
+
 /// What makes a valid description refused, and the change making it so.
 type Refused = (&'static str, fn(&mut DeviceInfo));
 
@@ -629,7 +648,7 @@ fn a_description_no_context_could_be_served_by_is_refused() {
         let model = model(1, 1);
         model.info().clone()
     };
-    let refused: [Refused; 15] = [
+    let refused: [Refused; 19] = [
         ("a memory type in no heap", |info| {
             if let Some(kind) = info.memory_types.as_mut_slice().first_mut() {
                 kind.heap = 4;
@@ -679,6 +698,18 @@ fn a_description_no_context_could_be_served_by_is_refused() {
         }),
         ("a sampler bias past any device's", |info| {
             info.limits.max_sampler_lod_bias = crate::MAX_LOD_BIAS + 1;
+        }),
+        ("filter weights coarser than Vulkan's floor", |info| {
+            info.limits.sub_texel_precision_bits = crate::MIN_FILTER_PRECISION_BITS - 1;
+        }),
+        ("levels weighed coarser than Vulkan's floor", |info| {
+            info.limits.mipmap_precision_bits = crate::MIN_FILTER_PRECISION_BITS - 1;
+        }),
+        ("filter weights finer than a word holds", |info| {
+            info.limits.sub_texel_precision_bits = crate::MAX_FILTER_PRECISION_BITS + 1;
+        }),
+        ("levels weighed finer than a word holds", |info| {
+            info.limits.mipmap_precision_bits = crate::MAX_FILTER_PRECISION_BITS + 1;
         }),
         ("a use a format's encoding cannot mean", |info| {
             info.formats = crate::FormatTable::from_fn(|format| {

@@ -9,6 +9,7 @@ use tairix_drv_display_v3d::engine::{Engine, Record};
 use tairix_drv_display_v3d::gpu_model::Model;
 use tairix_drv_display_v3d::platform::Platform;
 use tairix_drvrt::Recorder;
+use tairix_gpu::{Aspects, Format, FormatFeatures};
 
 /// The machine the V3D is opened on: a Pi 4's smallest.
 const RAM: u64 = 1 << 30;
@@ -99,25 +100,98 @@ fn gpucheck_s_work_on_the_v3d_s_model_agrees_with_the_software_device() {
         tairix_gpucheck::compare(&answered, &expected).map_err(|differs| differs.to_string()),
         Ok(())
     );
-    // What the V3D states nothing of: image formats, a family that draws,
-    // 64-bit and 16-bit numbers, and subgroups.
-    assert!(answered.images.is_none() && answered.render.is_none());
-    let unheld: Vec<&str> = answered
-        .corpus
-        .iter()
-        .filter(|ran| ran.left.is_none())
-        .map(|ran| ran.family)
-        .collect();
+    // What the V3D states nothing of: a family that draws, 64-bit and
+    // 16-bit numbers, subgroups and four samples.
     assert_eq!(
-        unheld,
+        tairix_gpucheck::unheld(&answered),
         [
+            "the render work",
             "the corpus's wide numbers",
             "the corpus's narrow numbers",
             "the corpus's subgroups",
-            "the corpus's images",
+            "the corpus's multisampled images",
             "the corpus's fragment stage",
         ]
     );
+    let images = answered.images.as_ref().expect("the image work held");
+    let formats = &v3d.info().formats;
+    let sampled: Vec<Format> = Format::ALL
+        .iter()
+        .copied()
+        .filter(|&format| formats.get(format).contains(FormatFeatures::SAMPLED))
+        .collect();
+    let fetched: Vec<Format> = images.fetched.iter().map(|&(format, _)| format).collect();
+    assert_eq!(fetched, sampled, "every format the V3D samples fetched");
+    let compared: Vec<Format> = images.compared.iter().map(|&(format, _)| format).collect();
+    let depths: Vec<Format> = sampled
+        .into_iter()
+        .filter(|format| format.aspects().contains(Aspects::DEPTH))
+        .collect();
+    assert_eq!(compared, depths, "every depth the V3D samples compared");
+    assert_eq!(
+        depths,
+        [
+            Format::Depth16Unorm,
+            Format::Depth32Float,
+            Format::Depth24PlusStencil8
+        ]
+    );
+    let filtered: Vec<Format> = images.filtered.iter().map(|&(format, _)| format).collect();
+    assert_eq!(filtered, [Format::Rgba8Unorm, Format::Rgba16Float]);
     assert_eq!(model.breaches(), []);
     assert_eq!(*kept.0.lock().expect("the records"), []);
+}
+
+#[test]
+fn gpucheck_s_shapes_reach_every_tiling_the_v3d_lays_out() {
+    use tairix_drv_display_v3d::cl::MemoryFormat::{
+        LinearTile, Raster, UbLinearOne, UbLinearTwo, Uif, UifXor,
+    };
+    use tairix_drv_display_v3d::layout::{ImageLayout, Shape, TexelBytes};
+    let mut seen = Vec::new();
+    for desc in tairix_gpucheck::SHAPES {
+        let bytes = desc
+            .format
+            .copy_bytes(Aspects::COLOR)
+            .expect("a colour texel");
+        let texel = TexelBytes::new(bytes).expect("a size the TMU tiles");
+        let layout = ImageLayout::new(Shape {
+            texel,
+            dimension: desc.dimension,
+            extent: desc.extent,
+            levels: desc.mip_levels,
+            layers: desc.array_layers,
+            multisampled: false,
+        })
+        .expect("laid out");
+        let (_, utile_height) = texel.utile();
+        for level in layout.levels() {
+            let one_utile_tall = level.height <= utile_height;
+            seen.push((bytes, level.tiling, level.column_pad > 0, one_utile_tall));
+        }
+    }
+    let reached = |wanted: &dyn Fn(&(u32, _, bool, bool)) -> bool| seen.iter().any(wanted);
+    for bytes in [1, 2, 4, 8, 16] {
+        for tiling in [LinearTile, UbLinearOne, UbLinearTwo, Uif] {
+            assert!(
+                reached(&|&(each, laid, _, _)| each == bytes && laid == tiling),
+                "{tiling:?} of {bytes}-byte texels"
+            );
+        }
+    }
+    assert!(
+        reached(&|&(_, laid, _, _)| laid == UifXor),
+        "UIF with the XOR swizzle"
+    );
+    assert!(
+        reached(&|&(_, laid, padded, _)| laid == Uif && padded),
+        "UIF with its columns padded"
+    );
+    assert!(reached(&|&(_, laid, _, _)| laid == Raster), "rows");
+    for tall in [true, false] {
+        assert!(
+            reached(&|&(_, laid, _, one)| laid == LinearTile && one == tall),
+            "linear tiles, one utile tall: {tall}"
+        );
+    }
 }

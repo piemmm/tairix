@@ -504,7 +504,8 @@ fn only_the_defined_magic_addresses_are_named() {
 fn the_small_immediates_are_the_v3d_table() {
     let mut expected: Vec<u32> = (0..16).collect();
     expected.extend((-16_i32..0).map(i32::cast_unsigned));
-    expected.extend((-8_i32..=7).map(|exponent| 2.0_f32.powi(exponent).to_bits()));
+    let power_of_two_bits = |exponent: i32| (127 + exponent).cast_unsigned() << 23;
+    expected.extend((-8_i32..=7).map(power_of_two_bits));
     let values: Vec<u32> = (0..SmallImm::COUNT)
         .map(|index| SmallImm::new(index).expect("in range").value())
         .collect();

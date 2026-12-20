@@ -1,21 +1,63 @@
 //! The image work: copies between buffers and images and between images,
 //! clears of colour, depth and stencil, and a dispatch that fetches a uniform
 //! texel buffer, writes a storage texel buffer and a storage image, samples an
-//! integer image and compares a depth image with a reference. Every value it
-//! leaves is exact on any conforming device: integers, depths, and colours of
-//! nought and one, the only ones every device converts to an unsigned
-//! normalised value alike.
+//! integer image and compares a depth image with a reference; images of every
+//! texel size and of shapes each laid out its own way, copied through
+//! (`shapes`); a texel of each format the device samples, fetched, and each
+//! depth compared just either side of its reads (`formats`, `compared`); and
+//! filtered samples (`filtered`). Every value but a filtered sample is exact
+//! on any conforming device: integers, depths, colours of nought and one, the
+//! only ones every device converts to an unsigned normalised value alike,
+//! texels decoded from the bits they hold, and comparisons no conforming read
+//! answers otherwise.
+
+mod compared;
+mod filtered;
+mod formats;
+pub(crate) mod shapes;
+
+pub(crate) use compared::COMPARISONS;
+pub(crate) use filtered::filtered;
+pub(crate) use formats::depth_alone;
+
+/// The words a fetched texel or a filtered sample leaves: its four channels'
+/// bits.
+pub(crate) const CHANNELS: u32 = 4;
+
+/// Whether channel `channel` of a texel of `format` a device fetched as
+/// `device` is held to the reference's `reference`: read as its own code for
+/// a channel of fixed point (`Format::read_bounds`), else bit for bit.
+pub(crate) fn read_alike(format: Format, channel: usize, (device, reference): (u32, u32)) -> bool {
+    let aspect = if depth_alone(format) {
+        Aspects::DEPTH
+    } else {
+        Aspects::COLOR
+    };
+    match format.read_bounds(aspect, channel, f32::from_bits(reference)) {
+        Some((low, high)) => (low..=high).contains(&f32::from_bits(device)),
+        None => device == reference,
+    }
+}
+
+/// `key`'s low word and its high word.
+fn key_words(key: u64) -> [u32; 2] {
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = key.to_le_bytes();
+    [
+        u32::from_le_bytes([b0, b1, b2, b3]),
+        u32::from_le_bytes([b4, b5, b6, b7]),
+    ]
+}
 
 use alloc::vec;
 use alloc::vec::Vec;
 
 use tairix_gpu::{
     Allocation, AllocationDesc, Aspects, BindSetLayout, Buffer, BufferImageCopy, BufferUsage,
-    BufferViewDesc, ClearValue, CompareOp, ComputePipeline, ComputePipelineDesc, Context,
-    ContextDesc, DescriptorType, Device, Error, Extent3d, Filter, Format, FormatFeatures, Image,
-    ImageCopy, ImageDesc, ImageDimension, ImageRange, ImageSubresource, ImageUsage, ImageView,
-    ImageViewDesc, LayoutBinding, Origin3d, PushConstants, QueueCapabilities, QueueFamily,
-    Resource, SampleType, Sampler, SamplerDesc, SamplerType, ViewDimension,
+    BufferViewDesc, ClearValue, CompareOp, ComputePipeline, Context, ContextDesc, DescriptorType,
+    Device, Error, Extent3d, Filter, Format, FormatFeatures, Image, ImageCopy, ImageDesc,
+    ImageDimension, ImageRange, ImageSubresource, ImageUsage, ImageView, ImageViewDesc,
+    LayoutBinding, Origin3d, QueueCapabilities, QueueFamily, Resource, SampleType, Sampler,
+    SamplerDesc, SamplerType, ViewDimension,
 };
 use tairix_spirv::enumerant::{
     BuiltIn, Capability, Decoration, Dim, ExecutionMode, ExecutionModel, ImageFormat,
@@ -26,7 +68,7 @@ use tairix_spirv::{
     Stages, Version,
 };
 
-use super::{buffer, family, family_where, in_binding_order, states_uses, submit};
+use super::{buffer, family, family_where, in_binding_order, states_uses, submit, Images};
 
 /// What the work asks of each format it uses, beside copying it.
 const USES: [(Format, FormatFeatures); 4] = [
@@ -45,8 +87,17 @@ const USES: [(Format, FormatFeatures); 4] = [
 /// The side of the square grid the dispatch runs over and its images hold.
 pub(crate) const SIDE: u32 = 4;
 
-/// The texels the dispatch's images and texel buffers hold.
-const TEXELS: u32 = SIDE * SIDE;
+/// The texels the dispatch's images and texel buffers hold, and each
+/// format's square.
+pub(crate) const TEXELS: u32 = SIDE * SIDE;
+
+/// A sampler taking the nearest texel of the nearest level.
+pub(crate) const NEAREST: SamplerDesc = SamplerDesc {
+    mag_filter: Filter::Nearest,
+    min_filter: Filter::Nearest,
+    mipmap_filter: Filter::Nearest,
+    ..SamplerDesc::LINEAR
+};
 
 /// The words the dispatch writes for each invocation.
 const WORDS: u32 = 3;
@@ -54,7 +105,7 @@ const WORDS: u32 = 3;
 /// What the image work leaves on `device`, through host-visible memory of
 /// type `near`; `None` where the device states not every use it makes of
 /// the formats it reads.
-pub(crate) fn work(device: &Device, near: u32) -> Result<Option<Vec<u8>>, Error> {
+pub(crate) fn work(device: &Device, near: u32) -> Result<Option<Images>, Error> {
     let Ok(transfer) = family_where(device, QueueFamily::transfers_depth_stencil) else {
         return Ok(None);
     };
@@ -63,9 +114,24 @@ pub(crate) fn work(device: &Device, near: u32) -> Result<Option<Vec<u8>>, Error>
     }
     let compute = family(device, QueueCapabilities::COMPUTE)?;
     let context = device.create_context(&ContextDesc::default())?;
-    let mut left = transfers(&context, (near, transfer))?;
-    left.extend(dispatch(&context, (near, transfer, compute))?);
-    Ok(Some(left))
+    let mut bytes = transfers(&context, (near, transfer))?;
+    bytes.extend(dispatch(&context, (near, transfer, compute))?);
+    let shapes = shapes::copied(&context, (near, transfer))?;
+    let formats::Fetched { fetched, compared } =
+        formats::fetched(&context, device, (near, transfer, compute))?;
+    let filtered = filtered::sampled(&context, device, (near, transfer, compute))?;
+    let limits = &device.info().limits;
+    Ok(Some(Images {
+        bytes,
+        shapes,
+        fetched,
+        compared,
+        filtered,
+        precision: [
+            limits.sub_texel_precision_bits,
+            limits.mipmap_precision_bits,
+        ],
+    }))
 }
 
 /// An image of `format` [`SIDE`] texels square of `levels` and `layers`.
@@ -338,6 +404,14 @@ fn bindings() -> [LayoutBinding; 7] {
         (comparing, Access::READ),
         (DescriptorType::StorageBuffer, Access::WRITE),
     ];
+    bound_in_order(kinds)
+}
+
+/// Each of `kinds` a compute binding of one descriptor, accessed as it says,
+/// numbered in order from nought.
+pub(crate) fn bound_in_order<const N: usize>(
+    kinds: [(DescriptorType, Access); N],
+) -> [LayoutBinding; N] {
     let mut next = 0;
     kinds.map(|(kind, access)| {
         next += 1;
@@ -349,6 +423,34 @@ fn bindings() -> [LayoutBinding; 7] {
             stages: Stages::COMPUTE,
         }
     })
+}
+
+/// The invocation's id in its dispatch: an input of `v3uint`.
+fn global_id(b: &mut Builder, v3uint: Id) -> Result<Id, BuildError> {
+    let input = b.pointer(StorageClass::INPUT, v3uint)?;
+    let global = b.variable(input, StorageClass::INPUT)?;
+    b.decorate(
+        global,
+        Decoration::BUILT_IN,
+        &[BuiltIn::GLOBAL_INVOCATION_ID.0],
+    )?;
+    Ok(global)
+}
+
+/// A storage buffer of `uint` words at set 0, `binding`: its variable, and
+/// the type of a pointer to one of its words.
+fn words_buffer(b: &mut Builder, uint: Id, binding: u32) -> Result<(Id, Id), BuildError> {
+    let words = b.runtime_array(uint)?;
+    b.decorate(words, Decoration::ARRAY_STRIDE, &[4])?;
+    let block = b.structure(&[words])?;
+    b.decorate(block, Decoration::BLOCK, &[])?;
+    b.member_decorate(block, 0, Decoration::OFFSET, &[0])?;
+    let block_ptr = b.pointer(StorageClass::STORAGE_BUFFER, block)?;
+    let variable = b.variable(block_ptr, StorageClass::STORAGE_BUFFER)?;
+    b.decorate(variable, Decoration::DESCRIPTOR_SET, &[0])?;
+    b.decorate(variable, Decoration::BINDING, &[binding])?;
+    let word = b.pointer(StorageClass::STORAGE_BUFFER, uint)?;
+    Ok((variable, word))
 }
 
 /// A uniform-constant variable of `ty` at set 0, `binding`.
@@ -435,27 +537,12 @@ fn declared(b: &mut Builder) -> Result<Kit, BuildError> {
     let (uint, int, float) = (b.int(32, false)?, b.int(32, true)?, b.float(32)?);
     let (v2int, v2float) = (b.vector(int, 2)?, b.vector(float, 2)?);
     let (v3uint, v4uint) = (b.vector(uint, 3)?, b.vector(uint, 4)?);
-    let input = b.pointer(StorageClass::INPUT, v3uint)?;
-    let global = b.variable(input, StorageClass::INPUT)?;
-    b.decorate(
-        global,
-        Decoration::BUILT_IN,
-        &[BuiltIn::GLOBAL_INVOCATION_ID.0],
-    )?;
+    let global = global_id(b, v3uint)?;
     let fetched_t = image_type(b, uint, (Dim::BUFFER, false, false), ImageFormat::UNKNOWN)?;
     let stored_t = image_type(b, uint, (Dim::BUFFER, false, true), ImageFormat::R32UI)?;
     let surface_t = image_type(b, uint, (Dim::DIM_2D, false, true), ImageFormat::R32UI)?;
     let sampled = sampled_types(b, (uint, float))?;
-    let words = b.runtime_array(uint)?;
-    b.decorate(words, Decoration::ARRAY_STRIDE, &[4])?;
-    let block = b.structure(&[words])?;
-    b.decorate(block, Decoration::BLOCK, &[])?;
-    b.member_decorate(block, 0, Decoration::OFFSET, &[0])?;
-    let block_ptr = b.pointer(StorageClass::STORAGE_BUFFER, block)?;
-    let out = b.variable(block_ptr, StorageClass::STORAGE_BUFFER)?;
-    b.decorate(out, Decoration::DESCRIPTOR_SET, &[0])?;
-    b.decorate(out, Decoration::BINDING, &[6])?;
-    let word = b.pointer(StorageClass::STORAGE_BUFFER, uint)?;
+    let (out, word) = words_buffer(b, uint, 6)?;
     Ok(Kit {
         uint,
         int,
@@ -475,6 +562,44 @@ fn declared(b: &mut Builder) -> Result<Kit, BuildError> {
         out,
         word,
     })
+}
+
+/// The place in the [`SIDE`]-square grid of the invocation whose id `global`
+/// holds, read as `uint`s of a `v3uint`: its column, its row, and its index
+/// in rows.
+pub(crate) fn grid_place(
+    f: &mut Function<'_>,
+    global: Id,
+    (uint, v3uint): (Id, Id),
+) -> Result<[Id; 3], BuildError> {
+    let id = f.op(Op::LOAD, v3uint, &[global])?;
+    let axis = |f: &mut Function<'_>, at: u32| {
+        f.op_args(Op::COMPOSITE_EXTRACT, uint, &[Arg::Id(id), Arg::Word(at)])
+    };
+    let (column, line) = (axis(f, 0)?, axis(f, 1)?);
+    let side = f.module().uint(SIDE)?;
+    let start = f.op(Op::I_MUL, uint, &[line, side])?;
+    let index = f.op(Op::I_ADD, uint, &[start, column])?;
+    Ok([column, line, index])
+}
+
+/// The centre of the texel at `column` and `line` of a [`SIDE`]-square
+/// image, in normalised coordinates: a `v2float` of `float`s.
+pub(crate) fn texel_centre(
+    f: &mut Function<'_>,
+    (column, line): (Id, Id),
+    (float, v2float): (Id, Id),
+) -> Result<Id, BuildError> {
+    let side = f.module().uint(SIDE)?;
+    let side_real = f.op(Op::CONVERT_U_TO_F, float, &[side])?;
+    let half = f.module().real(0.5)?;
+    let centre = |f: &mut Function<'_>, axis: Id| {
+        let real = f.op(Op::CONVERT_U_TO_F, float, &[axis])?;
+        let middle = f.op(Op::F_ADD, float, &[real, half])?;
+        f.op(Op::F_DIV, float, &[middle, side_real])
+    };
+    let (across, down) = (centre(f, column)?, centre(f, line)?);
+    f.op(Op::COMPOSITE_CONSTRUCT, v2float, &[across, down])
 }
 
 /// One invocation's place in the grid: its column and row, and its index
@@ -498,11 +623,7 @@ impl Kit {
 
     /// The invocation's place.
     fn place(&self, f: &mut Function<'_>) -> Result<Place, BuildError> {
-        let id = f.op(Op::LOAD, self.v3uint, &[self.global])?;
-        let (column, line) = (self.extract(f, id, 0)?, self.extract(f, id, 1)?);
-        let side = f.module().uint(SIDE)?;
-        let start = f.op(Op::I_MUL, self.uint, &[line, side])?;
-        let index = f.op(Op::I_ADD, self.uint, &[start, column])?;
+        let [column, line, index] = grid_place(f, self.global, (self.uint, self.v3uint))?;
         let at = f.op(Op::BITCAST, self.int, &[index])?;
         Ok(Place {
             column,
@@ -553,17 +674,9 @@ impl Kit {
         f: &mut Function<'_>,
         place: &Place,
     ) -> Result<(Id, Id), BuildError> {
+        let coordinate = texel_centre(f, (place.column, place.line), (self.float, self.v2float))?;
         let side = f.module().uint(SIDE)?;
         let side_real = f.op(Op::CONVERT_U_TO_F, self.float, &[side])?;
-        let half = f.module().real(0.5)?;
-        let centre = |f: &mut Function<'_>, axis: Id| {
-            let real = f.op(Op::CONVERT_U_TO_F, self.float, &[axis])?;
-            let middle = f.op(Op::F_ADD, self.float, &[real, half])?;
-            f.op(Op::F_DIV, self.float, &[middle, side_real])
-        };
-        let across = centre(f, place.column)?;
-        let down = centre(f, place.line)?;
-        let coordinate = f.op(Op::COMPOSITE_CONSTRUCT, self.v2float, &[across, down])?;
         let level = f.module().real(0.0)?;
         let explicit = |sampled: Id, reference: Option<Id>| {
             let mut args = vec![Arg::Id(sampled), Arg::Id(coordinate)];
@@ -659,16 +772,7 @@ pub(crate) fn whole_view(
 /// The dispatch's pipeline over [`program`], and its set's layout.
 fn dispatch_pipeline(context: &Context) -> Result<(ComputePipeline, BindSetLayout), Error> {
     let module = program().map_err(|_| Error::Malformed)?;
-    let layout = context.create_bind_set_layout(&bindings())?;
-    let laid_out = context.create_pipeline_layout(&[&layout], PushConstants::NONE)?;
-    let shader = context.create_shader_module(module)?;
-    let pipeline = context.create_compute_pipeline(&ComputePipelineDesc {
-        module: &shader,
-        entry_point: "main",
-        layout: &laid_out,
-        specialization: &[],
-    })?;
-    Ok((pipeline, layout))
+    super::compute_pipeline(context, (module, "main"), (&bindings(), 0))
 }
 
 /// The sampled images with their views, and the samplers they are read
@@ -735,17 +839,11 @@ fn sampled_images(
 /// The samplers the sampled images are read through: one taking the nearest
 /// texel, and one comparing a depth with a reference.
 fn samplers(context: &Context) -> Result<[Sampler; 2], Error> {
-    let nearest = SamplerDesc {
-        mag_filter: Filter::Nearest,
-        min_filter: Filter::Nearest,
-        mipmap_filter: Filter::Nearest,
-        ..SamplerDesc::LINEAR
-    };
     Ok([
-        context.create_sampler(&nearest)?,
+        context.create_sampler(&NEAREST)?,
         context.create_sampler(&SamplerDesc {
             compare: Some(CompareOp::LessOrEqual),
-            ..nearest
+            ..NEAREST
         })?,
     ])
 }

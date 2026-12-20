@@ -20,23 +20,33 @@ decoded one as well.
 
 `compile` turns a compute shader lowered by `lib/shaderir` into a `program`
 of those instructions and its uniform stream: values as the software device
-computes them, divergent branches predicated, registers allocated over the
+computes them, image operations as TMU lookups reading state records beside
+the stream, divergent branches predicated, registers allocated over the
 accumulators and the register file a thread count leaves, spilling to
 scratch at two threads, and each straight run scheduled for the two ALUs.
 `admit` checks a program whole before the driver runs it — every word one the
 V3D defines and the compiler emits, every branch within it, every TMU access
-issued by every lane, and every register read written first on every path —
+issued by every lane but a texel's write, each lookup configured from its
+records — a reference given exactly where its record's state compares — and
+issued whole, and every register read written first on every path —
 so admission, not the compiler, is the trust boundary. `service` is the
 compile sandbox: each pipeline is compiled by a worker of its own, the
 driver's own binary holding no capability, and its answer is believed only
 once admitted. `model` (feature `test-support`) runs programs in the driver's
-tests, held there to the software device.
+tests, held there to the software device, its TMU's lookups as Mesa reads
+them. `layout` lays images out as the
+TMU derives them from their first level, held to vectors Mesa's own layout
+code computed, and `texture` packs the texture and sampler states the TMU
+reads them through, held to Mesa's own packer; `image` is the images, views,
+texel buffers and samplers `lib/gpu` makes of them.
 
 The driver binds the V3D's node and serves the GPU through `lib/gpu`: each
 context a DMA context of its own, the kernel's, its memory carved into it;
-buffer copies, fills and updates run as frames through the tile buffer, and
-compute dispatches, direct and indirect, as jobs of the compute shader
-dispatcher, by an engine thread that alone drives the GPU, woken by its
+buffer copies, fills and updates run as frames through the tile buffer,
+copies and clears of images as texel moves — `lib/shaders`' pinned `texels`
+programs, compiled as the driver opens and carved into each context
+(`moves`), each region planned by `texels` — and compute dispatches, direct
+and indirect, as jobs of the compute shader dispatcher, by an engine thread that alone drives the GPU, woken by its
 interrupt, its caches kept between jobs and contexts, a hung or faulting GPU
 reset, what is let go given back only while it runs nothing, and its clock
 held at its most only while it works. `gpu_model`
@@ -53,11 +63,13 @@ one core.
 
 ## Limitations
 
-The GPU serves transfers and compute — copies, fills and updates of memory,
-and compute pipelines over storage and uniform buffers and push constants —
-and states no image, sampler or drawing capability. Images, drawing, 16-bit
-arithmetic and subgroup operations are refused by name until GP9.7–GP9.10
-bring them; 64-bit arithmetic always. QEMU has no V3D, so the driver runs only
+The GPU serves transfers and compute — copies, fills and updates of memory;
+copies between buffers and images and between images, and clears, as texel
+moves; and compute pipelines over buffers, images, texel buffers, samplers and
+push constants — and states no drawing capability. A sample of an implicit
+level waits for drawing; drawing, four-sample images, 16-bit arithmetic and
+subgroup operations are refused by name until GP9.8–GP9.10 bring them; 64-bit
+arithmetic always. QEMU has no V3D, so the driver runs only
 on the Pi; its tests run it against the model.
 
 ## Required capabilities

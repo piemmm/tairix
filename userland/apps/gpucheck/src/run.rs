@@ -26,7 +26,9 @@ mod program {
 
     use tairix_abi::gpu::GpuDeviceDescriptor;
     use tairix_gpu::Device;
-    use tairix_gpucheck::{command, compare, reference, work, Command, Difference, USAGE};
+    use tairix_gpucheck::{
+        agreement, command, compare, reference, work, Command, Difference, USAGE,
+    };
     use tairix_procinfo::{for_each_gpu_device, IpcTransport, WalkStep};
     use tairix_rt::io::{write_stderr_line, Stdout, Write};
 
@@ -106,16 +108,19 @@ mod program {
                     agreed = false;
                     format!("gpu {}: could not be reached: {why}", gpu.node)
                 }
-                Ok(device) => match work(&device)
-                    .map_err(Difference::Refused)
-                    .and_then(|answered| compare(&answered, &expected))
-                {
-                    Ok(()) => format!("gpu {}: agrees with the software device", gpu.node),
-                    Err(difference) => {
-                        agreed = false;
-                        format!("gpu {}: {difference}", gpu.node)
+                Ok(device) => {
+                    match work(&device)
+                        .map_err(Difference::Refused)
+                        .and_then(|answered| {
+                            compare(&answered, &expected).map(|()| agreement(&answered))
+                        }) {
+                        Ok(said) => format!("gpu {}: {said}", gpu.node),
+                        Err(difference) => {
+                            agreed = false;
+                            format!("gpu {}: {difference}", gpu.node)
+                        }
                     }
-                },
+                }
             };
             if !say(&line) {
                 return fail("standard output refused the answer");

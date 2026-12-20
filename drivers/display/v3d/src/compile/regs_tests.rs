@@ -68,6 +68,8 @@ fn selected(blocks: Vec<MBlock>, count: u32, exec: Option<u32>) -> Selected {
         scratch_slots: 0,
         switches: false,
         exec,
+        records: Vec::new(),
+        access_writes: 0,
     }
 }
 

@@ -69,6 +69,13 @@ const MAX_IMAGE_3D: u32 = 2048;
 /// The most layers of one image.
 const MAX_LAYERS: u32 = 2048;
 
+/// The bits of a texel an `f32` coordinate keeps across the widest image:
+/// the software device weighs texels exactly, at what it is given.
+const SUB_TEXEL_BITS: u32 = f32::MANTISSA_DIGITS - MAX_IMAGE_2D.ilog2();
+
+/// The bits of a level an `f32` level of detail keeps at the deepest level.
+const MIPMAP_BITS: u32 = f32::MANTISSA_DIGITS - 1 - MAX_IMAGE_2D.ilog2().ilog2();
+
 /// The most descriptors of one bind set: room for a set binding every texture
 /// a frame samples, and few enough that making one, which looks each up under
 /// the device's lock, keeps every other context waiting no more than moments.
@@ -561,6 +568,8 @@ pub(crate) const fn limits(heap: u64) -> Limits {
         max_image_array_layers: MAX_LAYERS,
         max_sampler_anisotropy: 16,
         max_sampler_lod_bias: crate::MAX_LOD_BIAS,
+        sub_texel_precision_bits: SUB_TEXEL_BITS,
+        mipmap_precision_bits: MIPMAP_BITS,
         max_bind_sets: 4,
         max_binding_number: crate::MAX_BINDING_NUMBER,
         max_bind_set_descriptors: MAX_BIND_SET_DESCRIPTORS,

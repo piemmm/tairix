@@ -16,7 +16,7 @@ use tairix_inline::ArrayVec;
 use super::mach::{Exit, Loc, MBlock, MInst, Op, Sig, Src};
 use super::select::{Selected, TempInfo};
 use super::{filled, imm, push, Refusal};
-use crate::program::{Threads, Uniform, PAYLOAD};
+use crate::program::{Record, Threads, Uniform, PAYLOAD};
 use crate::qpu::{AddOp, BranchCond, Magic, MulOp, Push};
 
 /// An interval this short prefers an accumulator: it frees a register-file
@@ -50,6 +50,8 @@ pub(super) struct Allocated {
     pub scratch_slots: u32,
     /// Whether any thread switch precedes the end.
     pub switches: bool,
+    /// The state records its lookups read.
+    pub records: Vec<Record>,
 }
 
 /// What the scan needs of a temporary.
@@ -81,10 +83,7 @@ fn temp_of(loc: Loc) -> Option<u32> {
 }
 
 fn is_tmu_write(inst: &MInst) -> bool {
-    matches!(
-        inst.dst,
-        Some(Loc::Magic(Magic::Tmud | Magic::Tmua | Magic::Tmuau))
-    )
+    matches!(inst.dst, Some(Loc::Magic(m)) if m.reaches_tmu()) || matches!(inst.sig, Sig::WrTmuc(_))
 }
 
 fn ends_window(inst: &MInst) -> bool {
@@ -531,6 +530,8 @@ pub(super) fn allocate(
         mut scratch_slots,
         mut switches,
         exec,
+        records,
+        access_writes: _,
     } = selected;
     // Spill code reads it to push each lane's activity again.
     if let Some(info) = exec.and_then(|exec| temps.get_mut(exec as usize)) {
@@ -569,6 +570,7 @@ pub(super) fn allocate(
                     blocks,
                     scratch_slots,
                     switches,
+                    records,
                 });
             }
             Scan::Spill(victims) => {

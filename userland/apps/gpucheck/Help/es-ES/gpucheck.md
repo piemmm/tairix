@@ -26,7 +26,12 @@ programas gráficos propios del sistema sobre una imagen conocida. Si la
 GPU puede albergar todos los tipos de
 imagen que usa el paso siguiente, el trabajo copia imágenes a la
 memoria, desde ella y de una imagen a otra, las borra y ejecuta un
-programa que lee, escribe y muestrea imágenes. Si la GPU puede dibujar,
+programa que lee, escribe y muestrea imágenes. También copia a través
+de imágenes de todos los tamaños de téxel y de muchas formas distintas,
+lee de vuelta una imagen pequeña de cada tipo que la GPU puede muestrear
+y muestrea imágenes entre sus téxeles, y cada una de esas muestras debe
+ajustarse a la del dispositivo de software con la precisión con la que
+la GPU dice ponderar los téxeles. Si la GPU puede dibujar,
 el trabajo dibuja en imágenes formas, puntos y una línea de colores
 conocidos, ocultando lo que queda detrás, omitiendo las formas que están
 de espaldas, mezclando colores y dejando algunos intactos, y reúne
@@ -48,10 +53,13 @@ ejecutar, por lo que de una que no ejecuta programas se comprueban
 únicamente la copia y el relleno.
 
 La orden imprime una línea por cada GPU, que nombra su nodo de hardware:
-o bien que la GPU coincide, o bien la primera diferencia encontrada: el
-trabajo rechazado, y en qué paso; un byte que se lee distinto; una
-respuesta distinta al relleno; un valor que un programa gráfico dejó
-distinto; un byte de una imagen que se lee distinto; un byte de un
+o bien que la GPU coincide, nombrando cualquier paso al que no haya
+quedado sujeta, o bien la primera diferencia encontrada: el trabajo
+rechazado, y en qué paso; un byte que se lee distinto; una respuesta
+distinta al relleno; un valor que un programa gráfico dejó distinto; un
+byte de una imagen que se lee distinto; un valor que se lee distinto de
+una imagen; una muestra entre téxeles más alejada de la del dispositivo
+de software de lo que la GPU dice que puede estar; un byte de un
 dibujo que se lee distinto; una respuesta distinta al dibujo a partir de
 una lista; una respuesta distinta al trabajo más allá de los límites de
 la GPU; o una instrucción, en uno de los pequeños programas, cuya

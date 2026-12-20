@@ -1,7 +1,8 @@
 use core::sync::atomic::AtomicBool;
 
 use tairix_abi::time::MonotonicClock;
-use tairix_shaderir::ir::ImageOperands;
+use tairix_shaderir::ir::{ImageDim, ImageOperands, ImageShape};
+use tairix_spirv::enumerant::ImageFormat;
 use tairix_spirv::Component;
 
 use crate::software::shader::exec::{Env, Machine, Placement, Space};
@@ -77,6 +78,12 @@ fn a_projective_coordinate_s_implicit_derivatives_are_of_the_projected_point() {
             dref: false,
         },
         binding: 0,
+        shape: ImageShape {
+            dim: ImageDim::D2,
+            arrayed: false,
+            multisampled: false,
+            format: ImageFormat::UNKNOWN,
+        },
         sampler: None,
         handle: Reg::varying(8),
         coord: Reg::varying(0),

@@ -68,7 +68,9 @@ nothing from here: the rule for a hidden character it needs is `lib/visible`'s.
   its `f32` twin), `Phasor`, a sine swept along a row a turn at a time, and
   `Turn`, the angle-addition rotation it turns by, the
   half-precision conversions `to_half`, `from_half` and `quantized_to_half`,
-  and `float_of` and `float_bits`, a half, single or double read from its bits
+  the packed texel's unsigned 11- and 10-bit floats and shared exponents
+  (`to_small_float`, `from_small_float`, `to_shared_exponent`,
+  `from_shared_exponent`), and `float_of` and `float_bits`, a half, single or double read from its bits
   and rounded once back to them, a `NaN` as its width's one quiet `NaN`. Its
   transcendentals are fdlibm's, under the Sun Microsystems
   notices `src/mathf.rs` preserves.

@@ -2,7 +2,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::{admit, Layout, Refusal};
-use crate::program::{Binding, Program, Threads, Uniform};
+use crate::program::{Binding, Program, Record, RecordKind, Threads, Uniform};
 use crate::qpu::{
     AddOp, Alu, Branch, BranchCond, Cond, CondField, Dest, Flags, Input, Instruction, Magic,
     MsfIgnore, MulOp, Mux, Push, ReadB, Reg, Signals, Slot, Target, UniformTarget,
@@ -19,13 +19,13 @@ fn layout(bindings: &[Binding]) -> Layout<'_> {
     }
 }
 
-fn rf(index: u8) -> Reg {
+pub(crate) fn rf(index: u8) -> Reg {
     Reg::new(index).expect("a register")
 }
 
 /// An instruction doing nothing but raise `signals`, loading into `dest`
 /// where one of them loads.
-fn sig(signals: Signals, dest: Option<Dest>) -> Instruction {
+pub(crate) fn sig(signals: Signals, dest: Option<Dest>) -> Instruction {
     Instruction::Alu(Alu {
         add: Slot::<AddOp>::NOP,
         mul: Slot::<MulOp>::NOP,
@@ -36,12 +36,12 @@ fn sig(signals: Signals, dest: Option<Dest>) -> Instruction {
     })
 }
 
-fn nop() -> Instruction {
+pub(crate) fn nop() -> Instruction {
     sig(Signals::NONE, None)
 }
 
 /// `mov dest, rf(a)` on the multiply ALU, under `cond`.
-fn mov(dest: Dest, a: u8, cond: Cond) -> Instruction {
+pub(crate) fn mov(dest: Dest, a: u8, cond: Cond) -> Instruction {
     Instruction::Alu(Alu {
         add: Slot::<AddOp>::NOP,
         mul: Slot {
@@ -62,7 +62,7 @@ fn mov(dest: Dest, a: u8, cond: Cond) -> Instruction {
 }
 
 /// `mov.pushz -, rf(a)`.
-fn test(a: u8) -> Instruction {
+pub(crate) fn test(a: u8) -> Instruction {
     Instruction::Alu(Alu {
         add: Slot::<AddOp>::NOP,
         mul: Slot {
@@ -83,7 +83,7 @@ fn test(a: u8) -> Instruction {
 }
 
 /// The end of a program with no switch before it.
-fn end() -> [Instruction; 3] {
+pub(crate) fn end() -> [Instruction; 3] {
     [sig(Signals::THRSW, None), nop(), nop()]
 }
 
@@ -100,13 +100,14 @@ fn branch(cond: BranchCond, by: i32) -> Instruction {
     })
 }
 
-fn program(code: &[Instruction], uniforms: Vec<Uniform>) -> Program {
+pub(crate) fn program(code: &[Instruction], uniforms: Vec<Uniform>) -> Program {
     Program {
         code: code.iter().map(|i| i.encode().expect("encodes")).collect(),
         uniforms,
         threads: Threads::Four,
         single_segment: true,
         bindings: Vec::new(),
+        records: Vec::new(),
         workgroup_size: [16, 1, 1],
         workgroup_bytes: 0,
         scratch_bytes: 0,
@@ -667,4 +668,291 @@ fn a_flag_no_operation_defines_or_one_set_by_an_idle_slot_is_refused() {
     let mut code = vec![test(0), idle];
     code.extend(end());
     assert_eq!(verdict(&code, Vec::new()), Err(Refusal::Operation(1)));
+}
+
+/// The bindings a lookup's records name: one descriptor.
+const ONE_BINDING: &[Binding] = &[Binding {
+    set: 0,
+    number: 0,
+    count: 1,
+}];
+
+/// A program running `run` then collecting `words` of the TMU's output
+/// after a switch, reading `uniforms`, its records a texel state and a
+/// sampler state of its one binding's descriptor, on `threads`.
+fn lookup(run: &[Instruction], uniforms: Vec<Uniform>, words: usize, threads: Threads) -> Program {
+    let mut code = run.to_vec();
+    code.extend([sig(Signals::THRSW, None), nop(), nop()]);
+    code.extend((0..words).map(|_| sig(Signals::LDTMU, Some(Dest::Reg(rf(5))))));
+    code.extend([sig(Signals::THRSW, None), sig(Signals::THRSW, None), nop()]);
+    code.extend(end());
+    let mut p = program(&code, uniforms);
+    p.single_segment = false;
+    p.threads = threads;
+    p.bindings = ONE_BINDING.to_vec();
+    p.records = vec![
+        Record {
+            binding: 0,
+            element: 0,
+            kind: RecordKind::Texels,
+        },
+        Record {
+            binding: 0,
+            element: 0,
+            kind: RecordKind::Sampler,
+        },
+    ];
+    p
+}
+
+fn lookup_verdict(
+    run: &[Instruction],
+    uniforms: Vec<Uniform>,
+    words: usize,
+) -> Result<(), Refusal> {
+    admit(
+        &lookup(run, uniforms, words, Threads::Four),
+        &layout(ONE_BINDING),
+    )
+}
+
+/// A fetch's first two configuration words.
+fn fetch_config(channels: u8) -> Vec<Uniform> {
+    vec![
+        Uniform::Texture {
+            record: 0,
+            channels,
+        },
+        Uniform::Constant(0b101),
+    ]
+}
+
+/// A lookup gives a reference exactly when its texture state is a depth's a
+/// comparison reads: the TMU compares through no other, and a depth's other
+/// states are colour types.
+#[test]
+fn a_lookup_gives_a_reference_exactly_when_its_state_compares() {
+    let verdict = |kind: RecordKind, referenced: bool| {
+        let mut run = vec![
+            sig(Signals::WRTMUC, None),
+            sig(Signals::WRTMUC, None),
+            mov(magic(Magic::Tmut), 0, Cond::Always),
+        ];
+        if referenced {
+            run.push(mov(magic(Magic::Tmudref), 0, Cond::Always));
+        }
+        run.push(mov(magic(Magic::Tmuslod), 0, Cond::Always));
+        let config = vec![
+            Uniform::Texture {
+                record: 0,
+                channels: 0b1,
+            },
+            Uniform::Sampler { record: 1 },
+        ];
+        let mut p = lookup(&run, config, 1, Threads::Four);
+        p.records[0].kind = kind;
+        admit(&p, &layout(ONE_BINDING))
+    };
+    assert_eq!(verdict(RecordKind::Compared, true), Ok(()));
+    assert_eq!(verdict(RecordKind::Sampled, false), Ok(()));
+    assert_eq!(
+        verdict(RecordKind::Sampled, true),
+        Err(Refusal::Operation(4))
+    );
+    assert_eq!(
+        verdict(RecordKind::Compared, false),
+        Err(Refusal::Operation(3))
+    );
+}
+
+/// A lookup's configuration words come from the stream as the compiler
+/// writes them — its texture state's, its sampler state's or flags alone,
+/// and a third of a lookup's fields — before its coordinates and issue.
+#[test]
+fn a_lookup_s_configuration_words_are_its_states_and_fields() {
+    let wrtmuc = || sig(Signals::WRTMUC, None);
+    let fetch = [
+        wrtmuc(),
+        wrtmuc(),
+        mov(magic(Magic::Tmut), 0, Cond::Always),
+        mov(magic(Magic::Tmusf), 0, Cond::Always),
+    ];
+    assert_eq!(lookup_verdict(&fetch, fetch_config(0b1), 1), Ok(()));
+    let mut sampler = fetch_config(0b1);
+    sampler[1] = Uniform::Sampler { record: 1 };
+    assert_eq!(lookup_verdict(&fetch, sampler, 1), Ok(()));
+    let mut swapped = fetch_config(0b1);
+    swapped.swap(0, 1);
+    assert_eq!(
+        lookup_verdict(&fetch, swapped, 1),
+        Err(Refusal::Uniforms(0))
+    );
+    let mut addressed = fetch_config(0b1);
+    addressed[1] = Uniform::Constant(0x1000 | 0b101);
+    assert_eq!(
+        lookup_verdict(&fetch, addressed, 1),
+        Err(Refusal::Uniforms(1)),
+        "a sampler address no state record holds"
+    );
+    let third = |word: u32| {
+        let mut config = fetch_config(0b1);
+        config.push(Uniform::Constant(word));
+        let run = [
+            wrtmuc(),
+            wrtmuc(),
+            wrtmuc(),
+            mov(magic(Magic::Tmut), 0, Cond::Always),
+            mov(magic(Magic::Tmus), 0, Cond::Always),
+        ];
+        lookup_verdict(&run, config, 1)
+    };
+    assert_eq!(third(15 << 20 | 1 << 7 | 1 << 1), Ok(()), "a gather");
+    assert_eq!(third(1 << 20), Err(Refusal::Uniforms(2)), "an atomic");
+    assert_eq!(
+        third(15 << 20 | 1),
+        Err(Refusal::Uniforms(2)),
+        "eight-bit offsets"
+    );
+    let mut four = fetch_config(0b1);
+    four.extend([Uniform::Constant(15 << 20), Uniform::Constant(15 << 20)]);
+    let run = [
+        wrtmuc(),
+        wrtmuc(),
+        wrtmuc(),
+        wrtmuc(),
+        mov(magic(Magic::Tmusf), 0, Cond::Always),
+    ];
+    assert_eq!(lookup_verdict(&run, four, 1), Err(Refusal::Uniforms(3)));
+}
+
+/// A lookup's coordinates follow its configuration, every lane issues a
+/// lookup it reads back but a write is issued by the lanes it writes, and
+/// nothing of it waits across a switch or beside a general access.
+#[test]
+fn a_lookup_is_configured_issued_whole_and_never_left_waiting() {
+    let wrtmuc = || sig(Signals::WRTMUC, None);
+    let bare = [
+        mov(magic(Magic::Tmut), 0, Cond::Always),
+        mov(magic(Magic::Tmusf), 0, Cond::Always),
+    ];
+    assert_eq!(
+        lookup_verdict(&bare, Vec::new(), 1),
+        Err(Refusal::Sequence(0))
+    );
+    let read = |cond| {
+        [
+            wrtmuc(),
+            wrtmuc(),
+            test(0),
+            mov(magic(Magic::Tmusf), 0, cond),
+        ]
+    };
+    assert_eq!(
+        lookup_verdict(&read(Cond::IfA), fetch_config(0b1), 1),
+        Err(Refusal::Operation(3))
+    );
+    let write = [
+        wrtmuc(),
+        wrtmuc(),
+        mov(magic(Magic::Tmud), 0, Cond::Always),
+        test(0),
+        mov(magic(Magic::Tmusf), 0, Cond::IfA),
+    ];
+    assert_eq!(lookup_verdict(&write, fetch_config(0), 0), Ok(()));
+    assert_eq!(
+        lookup_verdict(&write, fetch_config(0b1), 0),
+        Err(Refusal::Operation(4)),
+        "a write asking words back"
+    );
+    let mut switched = vec![wrtmuc(), wrtmuc(), sig(Signals::THRSW, None), nop(), nop()];
+    switched.extend(end());
+    let mut midway = lookup(&[], fetch_config(0b1), 0, Threads::Four);
+    midway.code = switched
+        .iter()
+        .map(|i| i.encode().expect("encodes"))
+        .collect();
+    assert_eq!(
+        admit(&midway, &layout(ONE_BINDING)),
+        Err(Refusal::Queue(4)),
+        "configuration left across a switch"
+    );
+    let mut left = vec![wrtmuc(), wrtmuc()];
+    left.extend(end());
+    let mut ended = lookup(&[], fetch_config(0b1), 0, Threads::Four);
+    ended.code = left.iter().map(|i| i.encode().expect("encodes")).collect();
+    ended.single_segment = true;
+    assert_eq!(admit(&ended, &layout(ONE_BINDING)), Err(Refusal::Queue(2)));
+    let beside = [wrtmuc(), mov(magic(Magic::Tmua), 0, Cond::Always)];
+    assert_eq!(
+        lookup_verdict(&beside, fetch_config(0b1), 1),
+        Err(Refusal::Sequence(1))
+    );
+}
+
+/// A lookup's writes, its issue included, fit a thread's share of the
+/// TMU's input queue, and what it returns its share of the output queue.
+#[test]
+fn a_lookup_fits_its_thread_s_share_of_the_tmu_s_queues() {
+    let wrtmuc = || sig(Signals::WRTMUC, None);
+    let five = [
+        wrtmuc(),
+        wrtmuc(),
+        mov(magic(Magic::Tmut), 0, Cond::Always),
+        mov(magic(Magic::Tmur), 0, Cond::Always),
+        mov(magic(Magic::Tmui), 0, Cond::Always),
+        mov(magic(Magic::Tmub), 0, Cond::Always),
+        mov(magic(Magic::Tmusf), 0, Cond::Always),
+    ];
+    let on = |threads| {
+        admit(
+            &lookup(&five, fetch_config(0b1), 1, threads),
+            &layout(ONE_BINDING),
+        )
+    };
+    assert_eq!(on(Threads::Four), Err(Refusal::Queue(6)));
+    assert_eq!(on(Threads::Two), Ok(()));
+    let twice = [
+        wrtmuc(),
+        wrtmuc(),
+        mov(magic(Magic::Tmusf), 0, Cond::Always),
+        wrtmuc(),
+        wrtmuc(),
+        mov(magic(Magic::Tmusf), 0, Cond::Always),
+    ];
+    let mut config = fetch_config(0b1111);
+    config.extend(fetch_config(0b1));
+    assert_eq!(lookup_verdict(&twice, config, 5), Err(Refusal::Queue(5)));
+}
+
+/// A configuration word names a record of its kind, and each record a
+/// descriptor the program's bindings hold.
+#[test]
+fn a_configuration_word_names_a_record_of_its_kind() {
+    let check = |uniforms: Vec<Uniform>| {
+        let p = lookup(&[], uniforms, 0, Threads::Four);
+        admit(&p, &layout(ONE_BINDING))
+    };
+    assert_eq!(
+        check(vec![Uniform::Texture {
+            record: 1,
+            channels: 1
+        }]),
+        Err(Refusal::Entry(0)),
+        "a texture word naming a sampler's record"
+    );
+    assert_eq!(
+        check(vec![Uniform::Sampler { record: 0 }]),
+        Err(Refusal::Entry(0))
+    );
+    assert_eq!(
+        check(vec![Uniform::Texture {
+            record: 0,
+            channels: 0x10
+        }]),
+        Err(Refusal::Entry(0)),
+        "a fifth channel"
+    );
+    let mut past = lookup(&[], Vec::new(), 0, Threads::Four);
+    past.records[0].element = 1;
+    assert_eq!(admit(&past, &layout(ONE_BINDING)), Err(Refusal::Layout));
 }

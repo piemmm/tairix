@@ -70,6 +70,22 @@ disagree about a constant. A device runs the frost as `frost_reduce`, then
 then `frost_spread` into a field and `frost_mix` over the surface; the
 desktop drawing through them on a device is `plans/GPU.md` GD11.
 
+## Texel moves
+
+`texels` is the set a hardware backend copies and clears images with
+(`plans/GPU.md` GP9.7 decisions 2 and 17): 45 programs, each moving texels
+of one size from the side it reads, bound at `texels::SOURCE` and fetched
+through a binding naming no format, to the side it writes, `texels::TARGET`,
+a storage texel buffer or image of the unsigned integer format of that size
+— so a move is bit for bit whatever format the texels hold. A side is a row
+(`texels::Side::Row`: a texel buffer, texel `(x, y, z)` at element `base +
+z·image + y·row + x·step`), a 2D level's layers, or a 3D level's slices; a
+clear is a move from the one texel a row of no step repeats. A 32-bit move
+keeps the bits of each target texel its push names, which a depth or stencil
+written alone keeps of the other. Its push is `texels::Push`, its workgroup a
+row of 64 where both sides are rows and a square of `GROUP` otherwise, and
+`Move::index` its place in `texels::SET`.
+
 ## Samples
 
 Each entry of `SET` carries `sample`: the pass run on a known input — every
@@ -80,16 +96,23 @@ device and holds the two to the bit.
 
 ## The drift guard
 
-`cargo xtask shaders`, among `ci`'s static gates, builds every module of
-`SET` from its source and fails closed where a committed file has drifted,
-is missing, or names no module. `--write` commits what the sources build. A
+`cargo xtask shaders`, among `ci`'s static gates, builds every committed
+module (`committed`: the passes of `SET` and the moves of `texels::SET`) from
+its source and fails closed where a committed file has drifted, is missing,
+or names no module. `--write` commits what the sources build. A
 new pass's file is committed empty first, since the set compiles its committed
 bytes in.
 
 ## Tests
 
 - Every committed module is admitted, its workgroup the square `GROUP`, its
-  push constants and bindings exactly what its pass states.
+  push constants and bindings exactly what its pass states; every move lies
+  at its index under its name, admitted needing exactly its workgroup, push
+  words and two bindings, its target read only by a 32-bit move.
+- Every move runs on `lib/gpu`'s software device over regions drawn from
+  the run's seed between texel buffers, 2D layers and 3D slices at a level
+  past the first, keeping what a 32-bit move keeps, and leaves its region
+  carried bit for bit and every other texel as it was.
 - The conformance cases run each committed module on `lib/gpu`'s software
   device over pictures drawn from the run's seed: the frost passes against
   `halved_reference` at sizes down to one pixel and radii from 1 to 43, and

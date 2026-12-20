@@ -11,20 +11,22 @@ use core::mem::size_of;
 
 use tairix_abi::driver::DmaAccess;
 use tairix_abi::memory::PAGE_SIZE;
-use tairix_gpu::{DescriptorType, Error, Keep, Loss, PipelineStage, SetResource, Sets};
+use tairix_gpu::{Error, Keep, Loss, PipelineStage, SetResource, Sets};
 use tairix_sandbox::{SandboxError, WorkerEnd};
 
 use crate::admit::Layout;
 use crate::backend::{error, Held, V3d, V3dContext};
 use crate::compile::Refusal;
 use crate::csd::{count_config, program_config, Packing, Slab};
+use crate::image::ViewWords;
 use crate::info::LINE_BYTES;
 use crate::platform::{Carve, Platform};
 use crate::program::{
-    invocations, Axis, Binding, Program, Uniform, MAX_SCRATCH_BYTES, MAX_WORKGROUP_BYTES,
-    PREFETCH_BYTES, THREAD_SLOTS,
+    invocations, Axis, Binding, Program, Record, RecordKind, Threads, Uniform, ViewField,
+    MAX_SCRATCH_BYTES, MAX_WORKGROUP_BYTES, PREFETCH_BYTES, RECORD_BYTES, THREAD_SLOTS,
 };
 use crate::service::{self, CompileFailure, Request};
+use crate::texture::{sampler_word, texture_word};
 use crate::transfer::{arena_address, DISCARD_OFFSET};
 
 /// A compute pipeline: its program, uniform stream and push constants' copy
@@ -35,31 +37,17 @@ pub struct V3dCompute<P: Platform> {
     /// constants' copy — and beside it workgroup memory, then scratch: none
     /// where it takes neither.
     held: Held<P>,
-    /// The stream's entries each dispatch supplies, by offset into `code`.
-    patches: Vec<(usize, Patch)>,
-    /// The stream's entries each job of a dispatch supplies, its first
-    /// workgroup's id along an axis, by offset into `code`.
-    bases: Vec<(usize, Axis)>,
-    /// Where the push constants' copy lies in `code`, where the program
-    /// reads them through its address.
-    push: Option<usize>,
+    laid: Laid,
     /// Each of the program's bindings: the bind set holding it, and the
     /// first of its descriptors there.
     slots: Vec<(usize, usize)>,
-    packing: Packing,
-    /// Its workgroup memory's slots, none where it takes none.
-    workgroup_slots: Option<u32>,
-    /// The job configuration word naming the program.
-    program: u32,
-    /// The uniform stream's device address.
-    stream: u32,
 }
 
 impl<P: Platform> fmt::Debug for V3dCompute<P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("V3dCompute")
             .field("code", &self.held.carve().map(Carve::address))
-            .field("packing", &self.packing)
+            .field("packing", &self.laid.packing)
             .finish_non_exhaustive()
     }
 }
@@ -71,7 +59,7 @@ impl<P: Platform> V3dCompute<P> {
 
     /// The most workgroups one job of at most `limit` batches holds.
     pub(crate) fn most(&self, limit: u64) -> u64 {
-        self.packing.most(limit, self.workgroup_slots)
+        self.laid.most(limit)
     }
 
     /// Write what a dispatch of `counts` workgroups with `sets` bound
@@ -84,41 +72,53 @@ impl<P: Platform> V3dCompute<P> {
         push: &[u32],
         counts: [u32; 3],
     ) -> Result<(), Loss> {
-        let mut unresolved = false;
-        let patched = self.patches.iter().map(|&(at, patch)| {
-            let word = match patch {
-                Patch::Push(byte) => push.get(byte as usize / 4).copied(),
-                Patch::Address { binding, element } => self
-                    .buffer(sets, binding, element)
-                    .map(|(address, _)| address),
-                Patch::Range { binding, element } => {
-                    self.buffer(sets, binding, element).map(|(_, range)| range)
-                }
-                Patch::Workgroups(axis) => counts.get(axis as usize).copied(),
-            };
-            unresolved |= word.is_none();
-            (at, word.unwrap_or(0))
-        });
-        let copied = self.push.into_iter().flat_map(|copy| {
-            push.iter()
-                .enumerate()
-                .map(move |(i, &word)| (copy + 4 * i, word))
-        });
-        self.code()?
-            .write_words(patched.chain(copied))
-            .map_err(|_| Loss::Fault)?;
-        if unresolved {
-            Err(Loss::Fault)
-        } else {
-            Ok(())
-        }
+        let bound = Bound {
+            sets,
+            slots: &self.slots,
+        };
+        self.laid.supply(self.code()?, &bound, push, counts)
     }
 
-    /// The device address and range of descriptor `element` of the program's
-    /// binding `binding` among `sets`.
-    fn buffer(&self, sets: Sets<'_, V3d<P>>, binding: u32, element: u32) -> Option<(u32, u32)> {
+    /// The configuration of the job running `slab` of a dispatch.
+    pub(crate) fn job(&self, slab: &Slab) -> Result<[u32; 7], Loss> {
+        self.laid.job(self.code()?, slab)
+    }
+}
+
+/// What a dispatch's descriptors give the program it runs, by the binding
+/// and element the program names.
+pub(crate) trait Descriptors {
+    /// The device address and range of the memory a descriptor reaches: a
+    /// buffer's range, or an image's or texel buffer's whole.
+    fn memory(&self, binding: u32, element: u32) -> Option<(u32, u32)>;
+
+    /// The words of a view or texel buffer descriptor.
+    fn view(&self, binding: u32, element: u32) -> Option<ViewWords>;
+
+    /// The state of `kind` a descriptor holds.
+    fn state(&self, kind: RecordKind, binding: u32, element: u32) -> Option<[u32; 6]>;
+
+    /// Whether a sampler descriptor's coordinates count texels.
+    fn unnormalized(&self, binding: u32, element: u32) -> Option<bool>;
+}
+
+/// A dispatch's bind sets, as the program's bindings find them.
+struct Bound<'s, P: Platform> {
+    sets: Sets<'s, V3d<P>>,
+    slots: &'s [(usize, usize)],
+}
+
+impl<'s, P: Platform> Bound<'s, P> {
+    fn resource(&self, binding: u32, element: u32) -> Option<SetResource<'s, V3d<P>>> {
         let &(set, first) = self.slots.get(binding as usize)?;
-        match sets.resource(set, first.checked_add(element as usize)?)? {
+        self.sets
+            .resource(set, first.checked_add(element as usize)?)
+    }
+}
+
+impl<P: Platform> Descriptors for Bound<'_, P> {
+    fn memory(&self, binding: u32, element: u32) -> Option<(u32, u32)> {
+        match self.resource(binding, element)? {
             SetResource::Buffer {
                 memory,
                 offset,
@@ -130,21 +130,224 @@ impl<P: Platform> V3dCompute<P> {
                     .checked_add(u32::try_from(offset).ok()?)?,
                 u32::try_from(size).ok()?,
             )),
-            _ => None,
+            resource => view_words(&resource).map(|words| (words.address, words.range)),
         }
     }
 
-    /// The configuration of the job running `slab` of a dispatch, its first
-    /// workgroup's ids written into the stream where the program reads them.
-    pub(crate) fn job(&self, slab: &Slab) -> Result<[u32; 7], Loss> {
+    fn view(&self, binding: u32, element: u32) -> Option<ViewWords> {
+        view_words(&self.resource(binding, element)?)
+    }
+
+    fn state(&self, kind: RecordKind, binding: u32, element: u32) -> Option<[u32; 6]> {
+        record_state(kind, &self.resource(binding, element)?)
+    }
+
+    fn unnormalized(&self, binding: u32, element: u32) -> Option<bool> {
+        sampler_unnormalized(&self.resource(binding, element)?)
+    }
+}
+
+/// A compiled program laid out from a place in a carve: where its code,
+/// stream, push constants' copy and records lie, and the entries of the
+/// stream each dispatch, and each job of one, writes. It holds no address,
+/// so one layout serves the carve of any context.
+pub(crate) struct Laid {
+    parts: Parts,
+    /// The stream's entries each dispatch supplies, by offset into the
+    /// carve.
+    patches: Vec<(usize, Patch)>,
+    /// The stream's entries each job of a dispatch supplies, its first
+    /// workgroup's id along an axis, by offset into the carve.
+    bases: Vec<(usize, Axis)>,
+    /// The state records the program's lookups read, each [`RECORD_BYTES`]
+    /// on from the first.
+    records: Vec<Record>,
+    packing: Packing,
+    /// Its workgroup memory's slots, none where it takes none.
+    workgroup_slots: Option<u32>,
+    threads: Threads,
+    single_segment: bool,
+    push_bytes: u32,
+}
+
+impl Laid {
+    /// `program` laid from byte `at` of a carve, given `push_bytes` of push
+    /// constants by each dispatch, on a GPU of `qpus`.
+    pub(crate) fn new(
+        program: &Program,
+        at: u64,
+        push_bytes: u32,
+        qpus: u32,
+    ) -> Result<Self, Error> {
+        let size = invocations(program.workgroup_size).ok_or(Error::Malformed)?;
+        let packing = Packing::of(size).ok_or(Error::Malformed)?;
+        let workgroup_slots = packing.slots(program.workgroup_bytes);
+        let parts = Parts::of(program, workgroup_slots, push_bytes, qpus).shifted(at);
+        let supplied = |by: fn(Supplier) -> bool| {
+            program
+                .uniforms
+                .iter()
+                .filter(|&&uniform| by(Supplier::of(uniform)))
+                .count()
+        };
+        let room = |_| Error::OutOfMemory;
+        let mut patches = Vec::new();
+        patches
+            .try_reserve_exact(supplied(|by| matches!(by, Supplier::Dispatch(_))))
+            .map_err(room)?;
+        let mut bases = Vec::new();
+        bases
+            .try_reserve_exact(supplied(|by| matches!(by, Supplier::Job(_))))
+            .map_err(room)?;
+        let mut records = Vec::new();
+        records
+            .try_reserve_exact(program.records.len())
+            .map_err(room)?;
+        records.extend_from_slice(&program.records);
+        let stream_at = usize::try_from(parts.stream).map_err(|_| Error::TooLarge)?;
+        for (i, &uniform) in program.uniforms.iter().enumerate() {
+            let at = stream_at + 4 * i;
+            match Supplier::of(uniform) {
+                Supplier::Pipeline => {}
+                Supplier::Dispatch(patch) => patches.push((at, patch)),
+                Supplier::Job(axis) => bases.push((at, axis)),
+            }
+        }
+        Ok(Self {
+            parts,
+            patches,
+            bases,
+            records,
+            packing,
+            workgroup_slots,
+            threads: program.threads,
+            single_segment: program.single_segment,
+            push_bytes,
+        })
+    }
+
+    /// The host bytes it holds past its own size.
+    pub(crate) const fn held_bytes(&self) -> usize {
+        self.patches.capacity() * size_of::<(usize, Patch)>()
+            + self.bases.capacity() * size_of::<(usize, Axis)>()
+            + self.records.capacity() * size_of::<Record>()
+    }
+
+    /// The bytes from the carve's start its memory the GPU only reads ends
+    /// at, and the bytes its memory the GPU writes takes.
+    pub(crate) const fn extent(&self) -> (u64, u64) {
+        (self.parts.read, self.parts.work)
+    }
+
+    /// Write `program`, which it lays out, into `code`, and the stream's
+    /// entries the pipeline writes: its parts the GPU writes in `work`, its
+    /// context's discard line at `discard`.
+    pub(crate) fn write<C: Carve>(
+        &self,
+        program: &Program,
+        (code, work): (&C, Option<&C>),
+        discard: u32,
+    ) -> Result<(), Error> {
+        let broken = Error::Lost(Loss::Fault);
+        let fixed = Fixed::of(program, &self.parts, self.push_bytes, (code, work), discard)?;
+        let start = usize::try_from(self.parts.code).map_err(|_| broken)?;
+        let stream_at = usize::try_from(self.parts.stream).map_err(|_| broken)?;
+        let instructions =
+            instruction_words(&program.code).map(move |(at, word)| (start + at, word));
+        let stream = program
+            .uniforms
+            .iter()
+            .enumerate()
+            .map(|(i, &uniform)| (stream_at + 4 * i, fixed.word(uniform)));
+        code.write_words(instructions.chain(stream))
+            .map_err(|_| broken)
+    }
+
+    /// The most workgroups one job of at most `limit` batches holds.
+    pub(crate) fn most(&self, limit: u64) -> u64 {
+        self.packing.most(limit, self.workgroup_slots)
+    }
+
+    /// Write what a dispatch of `counts` workgroups with `descriptors`
+    /// bound supplies into the stream in `code`, and `push` into the copy
+    /// the program reads whole. An entry `descriptors` or `push` cannot
+    /// resolve loses the context, the dispatch running no job.
+    pub(crate) fn supply<C: Carve>(
+        &self,
+        code: &C,
+        descriptors: &impl Descriptors,
+        push: &[u32],
+        counts: [u32; 3],
+    ) -> Result<(), Loss> {
+        let (mut unresolved, mut stateless) = (false, false);
+        let narrow = |offset: u64| usize::try_from(offset).map_err(|_| Loss::Fault);
+        let copy = self.parts.push.map(narrow).transpose()?;
+        let first = narrow(self.parts.records)?;
+        let patched = self.patches.iter().map(|&(at, patch)| {
+            let word = match patch {
+                Patch::Push(byte) => push.get(byte as usize / 4).copied(),
+                Patch::Address { binding, element } => descriptors
+                    .memory(binding, element)
+                    .map(|(address, _)| address),
+                Patch::Range { binding, element } => {
+                    descriptors.memory(binding, element).map(|(_, range)| range)
+                }
+                Patch::Workgroups(axis) => counts.get(axis as usize).copied(),
+                Patch::Sampler { record } => self.sampler(code.address(), descriptors, record),
+                Patch::View {
+                    binding,
+                    element,
+                    field,
+                } => descriptors
+                    .view(binding, element)
+                    .map(|words| words.get(field)),
+            };
+            unresolved |= word.is_none();
+            (at, word.unwrap_or(0))
+        });
+        let copied = copy.into_iter().flat_map(|copy| {
+            push.iter()
+                .enumerate()
+                .map(move |(i, &word)| (copy + 4 * i, word))
+        });
+        let states = self.records.iter().enumerate().flat_map(|(k, record)| {
+            let state = descriptors.state(record.kind, record.binding, record.element);
+            stateless |= state.is_none();
+            let at = first + k * RECORD_BYTES as usize;
+            (0..6).map(move |i| (at + 4 * i, state.map_or(0, |words| words[i])))
+        });
+        code.write_words(patched.chain(copied).chain(states))
+            .map_err(|_| Loss::Fault)?;
+        if unresolved || stateless {
+            Err(Loss::Fault)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The second configuration word of a lookup reading sampler record
+    /// `record`, the carve at `code`.
+    fn sampler(&self, code: u32, descriptors: &impl Descriptors, record: u32) -> Option<u32> {
+        let named = self.records.get(record as usize)?;
+        let unnormalized = descriptors.unnormalized(named.binding, named.element)?;
+        let first = usize::try_from(self.parts.records).ok()?;
+        Some(sampler_word(
+            record_address(code, first, record)?,
+            unnormalized,
+        ))
+    }
+
+    /// The configuration of the job running `slab` of a dispatch, the carve
+    /// at `code`, its first workgroup's ids written into the stream where the
+    /// program reads them.
+    pub(crate) fn job<C: Carve>(&self, code: &C, slab: &Slab) -> Result<[u32; 7], Loss> {
         if !self.bases.is_empty() {
-            self.code()?
-                .write_words(
-                    self.bases
-                        .iter()
-                        .map(|&(at, axis)| (at, slab.first[axis as usize])),
-                )
-                .map_err(|_| Loss::Fault)?;
+            code.write_words(
+                self.bases
+                    .iter()
+                    .map(|&(at, axis)| (at, slab.first[axis as usize])),
+            )
+            .map_err(|_| Loss::Fault)?;
         }
         let [x, y, z] = slab.counts;
         let workgroups = u64::from(x) * u64::from(y) * u64::from(z);
@@ -154,15 +357,65 @@ impl<P: Platform> V3dCompute<P> {
             .checked_sub(1)
             .and_then(|less_one| u32::try_from(less_one).ok())
             .ok_or(Loss::Fault)?;
+        let at = |offset: u64| {
+            u32::try_from(offset)
+                .ok()
+                .and_then(|offset| code.address().checked_add(offset))
+                .ok_or(Loss::Fault)
+        };
         Ok([
             count_config(x),
             count_config(y),
             count_config(z),
             self.packing.config(),
             batches,
-            self.program,
-            self.stream,
+            program_config(at(self.parts.code)?, self.threads, self.single_segment),
+            at(self.parts.stream)?,
         ])
+    }
+}
+
+/// The words a view or texel buffer `resource` gives a program; `None` for
+/// a descriptor of neither.
+fn view_words<P: Platform>(resource: &SetResource<'_, V3d<P>>) -> Option<ViewWords> {
+    match *resource {
+        SetResource::Image(view) | SetResource::ImageSampler(view, _) => Some(view.words),
+        SetResource::TexelBuffer(texels) => Some(texels.words),
+        SetResource::Buffer { .. } | SetResource::Sampler(_) => None,
+    }
+}
+
+/// Whether `resource`'s sampler's coordinates count texels; `None` for a
+/// descriptor of no sampler.
+fn sampler_unnormalized<P: Platform>(resource: &SetResource<'_, V3d<P>>) -> Option<bool> {
+    let (SetResource::Sampler(sampler) | SetResource::ImageSampler(_, sampler)) = *resource else {
+        return None;
+    };
+    Some(sampler.unnormalized)
+}
+
+/// The state of `kind` `resource` packs; `None` for a descriptor holding no
+/// state of the kind.
+fn record_state<P: Platform>(
+    kind: RecordKind,
+    resource: &SetResource<'_, V3d<P>>,
+) -> Option<[u32; 6]> {
+    match (kind, resource) {
+        (RecordKind::Sampled, SetResource::Image(view) | SetResource::ImageSampler(view, _)) => {
+            Some(view.sampled)
+        }
+        (RecordKind::Texels, SetResource::Image(view) | SetResource::ImageSampler(view, _)) => {
+            Some(view.texels)
+        }
+        (RecordKind::Compared, SetResource::Image(view) | SetResource::ImageSampler(view, _)) => {
+            view.compared
+        }
+        (RecordKind::Texels, SetResource::TexelBuffer(texels)) => Some(texels.state),
+        (
+            RecordKind::Sampler,
+            SetResource::Sampler(sampler) | SetResource::ImageSampler(_, sampler),
+        ) => Some(sampler.state),
+        _ => None,
     }
 }
 
@@ -182,9 +435,32 @@ enum Supplier {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum Patch {
     Push(u32),
-    Address { binding: u32, element: u32 },
-    Range { binding: u32, element: u32 },
+    Address {
+        binding: u32,
+        element: u32,
+    },
+    Range {
+        binding: u32,
+        element: u32,
+    },
     Workgroups(Axis),
+    Sampler {
+        record: u32,
+    },
+    View {
+        binding: u32,
+        element: u32,
+        field: ViewField,
+    },
+}
+
+/// The address of state record `record`, the records from byte `first` of
+/// code at `code`.
+fn record_address(code: u32, first: usize, record: u32) -> Option<u32> {
+    let offset = u32::try_from(first)
+        .ok()?
+        .checked_add(record.checked_mul(RECORD_BYTES)?)?;
+    code.checked_add(offset)
 }
 
 impl Supplier {
@@ -196,8 +472,19 @@ impl Supplier {
             | Uniform::WorkgroupMemory
             | Uniform::Scratch
             | Uniform::ScratchStride
-            | Uniform::Discard => Self::Pipeline,
+            | Uniform::Discard
+            | Uniform::Texture { .. } => Self::Pipeline,
             Uniform::Push(byte) => Self::Dispatch(Patch::Push(byte)),
+            Uniform::Sampler { record } => Self::Dispatch(Patch::Sampler { record }),
+            Uniform::View {
+                binding,
+                element,
+                field,
+            } => Self::Dispatch(Patch::View {
+                binding,
+                element,
+                field,
+            }),
             Uniform::Address { binding, element } => {
                 Self::Dispatch(Patch::Address { binding, element })
             }
@@ -218,6 +505,8 @@ struct Fixed {
     scratch: u32,
     scratch_stride: u32,
     discard: u32,
+    /// The program's code's address, and where in it its records start.
+    records: (u32, usize),
 }
 
 impl Fixed {
@@ -246,13 +535,22 @@ impl Fixed {
             scratch: part(work, taken(program.scratch_bytes, parts.scratch))?,
             scratch_stride: program.scratch_bytes,
             discard,
+            records: (
+                code.address(),
+                usize::try_from(parts.records).map_err(|_| Error::TooLarge)?,
+            ),
         })
     }
 
     /// What the pipeline writes for `uniform`: its value, or nought where
     /// each dispatch or job writes it.
-    const fn word(&self, uniform: Uniform) -> u32 {
+    fn word(&self, uniform: Uniform) -> u32 {
         match uniform {
+            Uniform::Texture { record, channels } => {
+                let (code, first) = self.records;
+                record_address(code, first, record)
+                    .map_or(0, |address| texture_word(address, channels))
+            }
             Uniform::Constant(word) => word,
             Uniform::PushAddress => self.push,
             Uniform::PushRange => self.push_bytes,
@@ -264,18 +562,25 @@ impl Fixed {
             | Uniform::Address { .. }
             | Uniform::Range { .. }
             | Uniform::Workgroups(_)
-            | Uniform::WorkgroupBase(_) => 0,
+            | Uniform::WorkgroupBase(_)
+            | Uniform::Sampler { .. }
+            | Uniform::View { .. } => 0,
         }
     }
 }
 
 /// Where each part of a pipeline's memory lies, in bytes from its carve's
 /// start, each part on a line of its own.
+#[derive(Copy, Clone, Debug)]
 struct Parts {
+    /// The program.
+    code: u64,
     /// The uniform stream, past the program and what the QPU fetches ahead.
     stream: u64,
     /// The push constants' copy, past the stream, where the program reads it.
     push: Option<u64>,
+    /// The state records, past the copy, on a line of their own.
+    records: u64,
     /// The memory the GPU only reads, whole.
     read: u64,
     /// Scratch, past every workgroup memory slot.
@@ -294,21 +599,46 @@ impl Parts {
             .uniforms
             .contains(&Uniform::PushAddress)
             .then(|| stream_end.next_multiple_of(line));
+        let copy_end = push.map_or(stream_end, |push| push + u64::from(push_bytes));
+        let records = copy_end.next_multiple_of(line);
+        let records_end = records + program.records.len() as u64 * u64::from(RECORD_BYTES);
         let workgroups = u64::from(slots.unwrap_or(0)) * u64::from(program.workgroup_bytes);
         let scratch = workgroups.next_multiple_of(line);
         // Each thread index of every QPU has a thread's scratch.
         let threads = u64::from(THREAD_SLOTS) * u64::from(qpus);
         let scratch_bytes = threads * u64::from(program.scratch_bytes);
         Self {
+            code: 0,
             stream,
             push,
-            read: push.map_or(stream_end, |push| push + u64::from(push_bytes)),
+            records,
+            read: if program.records.is_empty() {
+                copy_end
+            } else {
+                records_end
+            },
             scratch,
             work: if scratch_bytes == 0 {
                 workgroups
             } else {
                 scratch + scratch_bytes
             },
+        }
+    }
+
+    /// The same parts of memory the GPU only reads, laid from byte `at` of
+    /// it, a line's start.
+    const fn shifted(self, at: u64) -> Self {
+        Self {
+            code: self.code + at,
+            stream: self.stream + at,
+            push: match self.push {
+                Some(push) => Some(push + at),
+                None => None,
+            },
+            records: self.records + at,
+            read: self.read + at,
+            ..self
         }
     }
 }
@@ -326,36 +656,11 @@ pub(crate) fn create<P: Platform>(
     let platform = &backend.shared.platform;
     let push_bytes = stage.push_constants().bytes;
     let program = compile(platform, stage, push_bytes)?;
-    let size = invocations(program.workgroup_size).ok_or(Error::Malformed)?;
-    let packing = Packing::of(size).ok_or(Error::Malformed)?;
-    let workgroup_slots = packing.slots(program.workgroup_bytes);
-    let parts = Parts::of(&program, workgroup_slots, push_bytes, backend.qpus);
-
-    let supplied = |by: fn(Supplier) -> bool| {
-        program
-            .uniforms
-            .iter()
-            .filter(|&&uniform| by(Supplier::of(uniform)))
-            .count()
-    };
-    let per_dispatch = supplied(|by| matches!(by, Supplier::Dispatch(_)));
-    let per_job = supplied(|by| matches!(by, Supplier::Job(_)));
-    let host = per_dispatch * size_of::<(usize, Patch)>()
-        + per_job * size_of::<(usize, Axis)>()
-        + program.bindings.len() * size_of::<(usize, usize)>();
-    let page = PAGE_SIZE as u64;
-    let upkeep = keep.charge(
-        parts.read.next_multiple_of(page) + parts.work.next_multiple_of(page) + host as u64,
-    )?;
-    let mut patches = Vec::new();
-    let mut bases = Vec::new();
+    let laid = Laid::new(&program, 0, push_bytes, backend.qpus)?;
     let mut slots = Vec::new();
-    let room = |_| Error::OutOfMemory;
-    patches.try_reserve_exact(per_dispatch).map_err(room)?;
-    bases.try_reserve_exact(per_job).map_err(room)?;
     slots
         .try_reserve_exact(program.bindings.len())
-        .map_err(room)?;
+        .map_err(|_| Error::OutOfMemory)?;
     for binding in &program.bindings {
         let set = usize::try_from(binding.set).map_err(|_| Error::Malformed)?;
         let first = stage
@@ -363,67 +668,42 @@ pub(crate) fn create<P: Platform>(
             .ok_or(Error::Malformed)?;
         slots.push((set, first));
     }
-
+    let (read, work) = laid.extent();
+    let host = laid.held_bytes() + slots.capacity() * size_of::<(usize, usize)>();
+    let page = PAGE_SIZE as u64;
+    let upkeep =
+        keep.charge(read.next_multiple_of(page) + work.next_multiple_of(page) + host as u64)?;
     let mut held = Held::new(context)?;
     held.pay(upkeep);
     let length = |bytes: u64| usize::try_from(bytes).map_err(|_| Error::TooLarge);
     held.keep(
         platform
-            .carve(&own.domain, length(parts.read)?, DmaAccess::Read)
+            .carve(&own.domain, length(read)?, DmaAccess::Read)
             .map_err(error)?,
     );
-    if parts.work != 0 {
+    if work != 0 {
         held.keep_beside(
             platform
-                .carve(&own.domain, length(parts.work)?, DmaAccess::ReadWrite)
+                .carve(&own.domain, length(work)?, DmaAccess::ReadWrite)
                 .map_err(error)?,
         );
     }
     let broken = Error::Lost(Loss::Fault);
     let code = held.carve().ok_or(broken)?;
     let discard = arena_address(own.arena.address(), DISCARD_OFFSET).map_err(|_| broken)?;
-    let fixed = Fixed::of(&program, &parts, push_bytes, (code, held.beside()), discard)?;
-    let stream_at = length(parts.stream)?;
-    let stream = program
-        .uniforms
-        .iter()
-        .enumerate()
-        .map(|(i, &uniform)| (stream_at + 4 * i, uniform));
-    for (at, uniform) in stream.clone() {
-        match Supplier::of(uniform) {
-            Supplier::Pipeline => {}
-            Supplier::Dispatch(patch) => patches.push((at, patch)),
-            Supplier::Job(axis) => bases.push((at, axis)),
-        }
-    }
-    let written = stream.map(|(at, uniform)| (at, fixed.word(uniform)));
-    code.write_words(instruction_words(&program.code).chain(written))
-        .map_err(|_| broken)?;
-    Ok(V3dCompute {
-        program: program_config(code.address(), program.threads, program.single_segment),
-        stream: code
-            .address()
-            .checked_add(u32::try_from(parts.stream).map_err(|_| broken)?)
-            .ok_or(broken)?,
-        push: parts.push.map(length).transpose()?,
-        held,
-        patches,
-        bases,
-        slots,
-        packing,
-        workgroup_slots,
-    })
+    laid.write(&program, (code, held.beside()), discard)?;
+    Ok(V3dCompute { held, laid, slots })
 }
 
 /// `stage`'s entry point compiled by a worker of its own, which the program
-/// is admitted from only once it keeps to `stage`'s layout's buffer bindings
-/// and `push_bytes` of push constants.
+/// is admitted from only once it keeps to `stage`'s layout's bindings and
+/// `push_bytes` of push constants.
 fn compile<P: Platform>(
     platform: &P,
     stage: PipelineStage<'_>,
     push_bytes: u32,
 ) -> Result<Program, Error> {
-    let bindings = buffer_bindings(stage)?;
+    let bindings = bindings(stage)?;
     let layout = Layout {
         bindings: &bindings,
         max_workgroup_bytes: MAX_WORKGROUP_BYTES,
@@ -439,24 +719,21 @@ fn compile<P: Platform>(
     service::compile(&mut platform.compile_sandbox(), &request, &layout).map_err(failure)
 }
 
-/// The buffer bindings of `stage`'s layout, set by set: the only bindings a
-/// program reaches, so one naming any other is refused admission.
-fn buffer_bindings(stage: PipelineStage<'_>) -> Result<Vec<Binding>, Error> {
+/// The bindings of `stage`'s layout, set by set: the only bindings a program
+/// reaches, so one naming any other is refused admission. A descriptor a
+/// dispatch binds of a kind the program reads no word of loses the context
+/// at the dispatch, which runs no job.
+fn bindings(stage: PipelineStage<'_>) -> Result<Vec<Binding>, Error> {
     let mut bindings = Vec::new();
     for (set, layout) in stage.sets().enumerate() {
         let set = u32::try_from(set).map_err(|_| Error::TooLarge)?;
         for binding in layout {
-            if matches!(
-                binding.kind,
-                DescriptorType::UniformBuffer | DescriptorType::StorageBuffer
-            ) {
-                bindings.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
-                bindings.push(Binding {
-                    set,
-                    number: binding.binding,
-                    count: binding.count,
-                });
-            }
+            bindings.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
+            bindings.push(Binding {
+                set,
+                number: binding.binding,
+                count: binding.count,
+            });
         }
     }
     Ok(bindings)

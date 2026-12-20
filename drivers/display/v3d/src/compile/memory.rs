@@ -19,13 +19,13 @@ use crate::program::{index_bits, Axis, Uniform, LANES};
 use crate::qpu::{AddOp, Cond, Magic, MulOp, Push, Update};
 
 /// A pointer's offset once it is past its object.
-const INVALID: u32 = u32::MAX;
+pub(super) const INVALID: u32 = u32::MAX;
 
 /// The most TMU accesses outstanding at once.
 const MAX_OPS: u32 = 8;
 
 /// The most descriptors of one binding a varying element is chosen among.
-const MAX_LADDER: u32 = 64;
+pub(super) const MAX_LADDER: u32 = 64;
 
 /// The TMU's configuration word: all ones but the operation, per-pixel
 /// lanes and the data's type.
@@ -38,11 +38,11 @@ fn config(op: u32, vec2: bool) -> u32 {
 const REGULAR: u32 = 0xffff_ffff;
 
 /// A load issued and not yet collected: its destination, and the temporary
-/// set where the lane issued it.
+/// set where the lane issued it with what a lane that did not reads instead.
 #[derive(Copy, Clone, Debug)]
 struct Load {
     dst: u32,
-    issued: Option<u32>,
+    issued: Option<(u32, Src)>,
 }
 
 /// The TMU's outstanding work.
@@ -74,6 +74,18 @@ impl Pending {
     pub(super) fn has_loads(&self) -> bool {
         !self.loads.is_empty()
     }
+
+    /// A load into `dst` queued, each lane `issued` holds zero in reading
+    /// `instead`.
+    pub(super) fn queue(&mut self, dst: u32, issued: Option<(u32, Src)>) -> Result<(), Refusal> {
+        push(&mut self.loads, Load { dst, issued })
+    }
+
+    /// One more TMU access outstanding, a store where it returns nothing.
+    pub(super) fn issued(&mut self, stores: bool) {
+        self.ops += 1;
+        self.writes |= stores;
+    }
 }
 
 /// Where an access goes: a binding's descriptor, the push constants' copy or
@@ -97,16 +109,16 @@ impl Sel<'_> {
             self.emit(MInst::signal(Sig::LdTmu, Some(Loc::Temp(load.dst))))?;
         }
         for load in loads {
-            if let Some(issued) = load.issued {
+            if let Some((issued, instead)) = load.issued {
                 self.zero_test(Src::Loc(Loc::Temp(issued)))?;
-                let mut zero = MInst::alu(
+                let mut replaced = MInst::alu(
                     Op::Mul(MulOp::Mov),
                     Some(Loc::Temp(load.dst)),
-                    Some(Src::Imm(imm(0)?)),
+                    Some(instead),
                     None,
                 );
-                zero.cond = Cond::IfA;
-                self.emit(zero)?;
+                replaced.cond = Cond::IfA;
+                self.emit(replaced)?;
             }
         }
         if self.pending.writes {
@@ -124,7 +136,7 @@ impl Sel<'_> {
 
     /// The queue flushed where any of `reads` is a word it has yet to bring:
     /// what an access computes on has arrived first.
-    fn collect(&mut self, reads: &[Src]) -> Result<(), Refusal> {
+    pub(super) fn collect(&mut self, reads: &[Src]) -> Result<(), Refusal> {
         if reads.iter().any(|&src| self.pending.brings(src)) {
             self.flush()?;
         }
@@ -133,7 +145,7 @@ impl Sel<'_> {
 
     /// The queue flushed if one more access of `words` returned words would
     /// overflow it, else [`Self::collect`]ed for `reads`.
-    fn room(&mut self, words: u32, reads: &[Src]) -> Result<(), Refusal> {
+    pub(super) fn room(&mut self, words: u32, reads: &[Src]) -> Result<(), Refusal> {
         let waiting = u32::try_from(self.pending.loads.len()).map_err(|_| Refusal::Budget)?;
         if waiting + words > self.threads.queue_words() || self.pending.ops >= MAX_OPS {
             return self.flush();
@@ -142,7 +154,7 @@ impl Sel<'_> {
     }
 
     /// Flag A narrowed to the block's active lanes where it runs predicated.
-    fn and_active(&mut self) -> Result<(), Refusal> {
+    pub(super) fn and_active(&mut self) -> Result<(), Refusal> {
         if let (true, Some(exec)) = (self.divergent, self.exec_temp()) {
             let mut inst = MInst::alu(
                 Op::Mul(MulOp::Mov),
@@ -197,7 +209,7 @@ impl Sel<'_> {
             );
             set.cond = Cond::IfA;
             self.emit(set)?;
-            Some(t)
+            Some((t, Src::Imm(imm(0)?)))
         } else {
             None
         };
@@ -254,7 +266,7 @@ impl Sel<'_> {
     }
 
     /// The constant word `word` of `reg`, where it is a constant.
-    fn constant(&self, reg: Reg, word: u32) -> Option<u32> {
+    pub(super) fn constant(&self, reg: Reg, word: u32) -> Option<u32> {
         reg.is_constant()
             .then(|| {
                 self.shader

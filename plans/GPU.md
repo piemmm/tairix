@@ -79,8 +79,14 @@ sandboxing), §24 and §26 (scalability and the operating-conditions floor), §2
 | GP9.6.2 | A driver's own worker: the verified image kept on a driver's record where it may spawn, `@self` running it under the verified request, `CAP_SANDBOX_SPAWN` in the autoload ceiling | done |
 | GP9.6.3 | The V3D's compute: pipelines compiled by a worker each and carved read-only and read-write, dispatches direct and indirect cut into CSD jobs, the TMU's atomics, the GPU model's CSD | done |
 | GP9.6.4 | The Pi 4 run: `gpucheck`'s transfers, dispatches and pinned set from TAIRiX's ISA, and the model's reading of the 4.2 the run confirms (MG4) | done |
-| GP9.7 | Images: the tiled layouts, the TFU, the TMU's texture and sampler state, image copies and clears, typed sampling | planned |
-| GP9.8 | Drawing: binning and render control lists, coordinate, vertex and fragment shaders, the tile buffer's depth, stencil and four samples, blending, indirect draws | planned |
+| GP9.7 | Images: the TMU's layouts, its texture and sampler state, typed sampling and storage, image copies and clears as dispatches | in progress |
+| GP9.7.1 | Image memory: the layouts the TMU derives from an image's first level — each level's tiling, padding and place, a layer's mip chain, a 3D level's slices, an image's size and alignment, and a texel's place in each — held to vectors Mesa's own code computed | done |
+| GP9.7.2 | Texture state: each format's texture type, swizzle and texel size; the texture state of a view and of a texel buffer and the state of a sampler, packed as the 4.2 holds them and held to Mesa's packer; `image`, `place`, `view`, `buffer_view` and `sampler` behind no statement | done |
+| GP9.7.3 | The QPU model's TMU: the lookups its configuration words and coordinate writes describe — fetches, samples at a level, comparisons, gathers, offsets, cubes, texel writes, 32-bit returns — reading their states from memory and their texels where GP9.7.1 lays them, strict where Mesa's reading is silent, and the TMU's queues bounding a thread's writes and returns | done |
+| GP9.7.4 | The compiler's image operations: the IR carrying an image's declared shape; each operation a TMU sequence configured from the uniform stream, its state written beside the stream at dispatch; sizes from the stream; a texel pointer's atomic in general memory; reads, writes and atomics past a view answered as the software device answers them; admission of texture accesses; compiled programs on the QPU model held to the software device | done |
+| GP9.7.5 | Copies and clears: buffer–image and image–image copies and clears as dispatches of pinned programs through the TMU, any region of any layout, compiled as the driver starts and carved into each context with its arena; images, views, texel buffers and samplers stated; `gpucheck`'s image work held to the software device on the GPU model | done |
+| GP9.7.6 | The Pi 4 run: `gpucheck`'s image work on a Pi 4 — images through every tiling, every format sampled, every depth compared, samples filtered within the precision the V3D states, and the corpus's lookups — and the model's reading of the layouts and the TMU the run confirms | in progress: the work and its model run are in place, the Pi's run is outstanding |
+| GP9.8 | Drawing: binning and render control lists, coordinate, vertex and fragment shaders, the tile buffer's depth, stencil and four samples, blending, indirect draws; four-sample images stated, and moved by copies and clears over their doubled levels | planned |
 | GP9.9 | 16-bit arithmetic and storage on the QPU: modules declaring `Int16`, `Float16` and the 16-bit storage capabilities compiled, the halves' rounding through the ALUs' packs | planned |
 | GP9.10 | Subgroup operations on the QPU: the non-uniform group's elect, votes, broadcasts, ballots and folds over a batch's sixteen lanes, folds in lane order | planned |
 | GP10 | The application-facing GPU library and its generated C surface — what a ported game links | planned |
@@ -633,7 +639,8 @@ device has not stated.
     its rounding and the anisotropic footprint follow stated formulas; these,
     filter weights, transcendental precision and coverage patterns are the
     implementation-defined results a hardware backend is compared with at a
-    stated tolerance (§0b).
+    stated tolerance (§0b) — filter weights at the precision each device
+    states of them (GP9.7 decision 24).
 - **Isolation is of memory, not of time.** The software device is its
   process's own CPU, and one context's work can hold another's back until its
   deadline; a process serving mutually distrusting clients gives each a device
@@ -1063,7 +1070,7 @@ GP5's pieces, in the order they land:
     host's unrestricted depth range keeps a depth copied in outside
     `0.0..=1.0`, as the software device keeps it. `Depth24PlusStencil8` is
     the host's 24-bit depth where it renders one, else its float depth and
-    stencil, whose depth no copy reads. From Vulkan 1.3, or with its
+    stencil, whose depth no buffer copy reads. From Vulkan 1.3, or with its
     extension (enabled before 1.3), each format's own word: a depth sampled
     only where it is also compared, and storage reached through a binding
     naming no format only where the format offers it, a module then reaching
@@ -1363,7 +1370,9 @@ with `Lanes::OneWorkgroup` only where the workgroup's size is a multiple of
 sixteen, so a batch never holds two workgroups' lanes. Its settled decisions:
 
 1. **The V3D declares `Shader` alone** until GP9.9 and GP9.10 add theirs, and
-   until GP9.7 the compiler refuses an image operation by name.
+   the compiler refuses by name an image operation it does not run: a level
+   from a quad's derivatives, which waits for GP9.8, and a write of an image
+   declaring no format (GP9.7 decision 15).
 2. **Every value is the IR's.** Arithmetic wraps, division by zero gives
    zero, a shift past the width gives zero, GLSL's minimum, maximum and clamp
    are a comparison and a selection, a float converted to an integer
@@ -1858,6 +1867,256 @@ makes, so no interface provokes one: the run would need a program built to
 fault, which the kernel records as a security event against the GPU's stream
 (`plans/IOMMU.md` decision 9), and GP9.6.1 already holds every unit family
 to mapping `Read` memory without write permission.
+
+**GP9.7 — images.** The V3D serves images, views, texel buffers and samplers
+through `lib/gpu`, and the compiler compiles image operations. Its settled
+decisions:
+
+1. **An image's layout is the TMU's.** The TMU finds every level of an image
+   from its first level's address and size, so the driver lays each image out
+   as the TMU derives it (`layout`). A 1D image is raster, each row whole
+   64-byte lines; the TMU reads no other image raster. Every other image keeps
+   a layer's mip chain smallest level first, its first level on a page of the
+   memory's banks, each layer a whole chain on 64 bytes after the one before,
+   and a 3D level's slices back to back. A level no wider or taller than a
+   utile is a line of utiles, one at most two UIF blocks wide UB-linear, and
+   any other UIF: columns four blocks wide, padded so pages of one bank lie at
+   least half a page apart down a column, and swizzled on every other column
+   where a column is a whole page cache tall. Levels past the second take
+   their power-of-two padded sizes from the first's; the second starts a page
+   where it is more than a column wide and may be swizzled. A four-sample
+   image holds each level at twice its width and height, its first level UIF.
+2. **Copies and clears are dispatches.** The tile buffer stores each tile
+   where the frame's own tile grid puts it, so it copies a subresource only
+   whole and from its origin, which is all Mesa's driver uses it for; Mesa
+   draws every other region, and the V3D draws nothing until GP9.8. Each copy
+   and clear is a dispatch of a pinned program (`lib/shaders`) moving texels
+   through the TMU, which reads and writes every layout itself, so every
+   region of every layout takes one path. A texel moves as the unsigned
+   integer format of its size, so a copy is bit for bit, and a stencil written
+   beside a depth rewrites its texel with the depth's bits kept.
+3. **The pinned programs are compiled once**, as the driver starts,
+   through one worker of its compile sandbox, and admitted as any program
+   is; a driver whose moves will not compile does not open. Each is laid out
+   once, from its line of a carve no address is held of, so each context
+   only writes them into one carve the GPU reads alone, beside its arena,
+   and their bytes are charged with it. A context's reach counts the
+   arena's and the moves' blocks together, so a block of its largest carve
+   stays whole beside them.
+4. **The TFU is not used.** It converts whole levels between layouts and
+   builds mip chains. The seam asks for neither, and a dispatch makes every
+   move the TFU makes, so the TFU would be a second path to hold to the
+   software device. It stays idle, which the kernel's idle wait reads (GP9.4
+   decision 8).
+5. **State lies beside the stream.** The TMU reads a view's or a texel
+   buffer's texture state and a sampler's state, 24 bytes each, at the
+   address a configuration word names. A program lists the records it reads;
+   each takes a 32-byte slot of its pipeline's read-only carve after the push
+   constants' copy, written from the bound descriptor under the lock its
+   dispatch writes the stream under. A set holds no device memory, and a
+   record exists only where a program reads it. A cube array's view has two:
+   its cubes for sampling, its layers for a texel access.
+6. **Every return is 32 bits.** The TMU returns a channel a word where
+   asked, which holds each format's channels as the software device converts
+   them; its 16-bit return is a precision no module relaxes to.
+7. **Past a view, the shader answers.** Each texel access's coordinates,
+   level, layer and sample are checked against the view's sizes, which the
+   stream carries, before the TMU is asked. A read past the view reads a
+   clamped texel and answers a texel of zeros as its format decodes it —
+   zeros but a fourth channel the format may lack, one word the stream
+   carries for each view; a write past it is not issued, and returns
+   nothing, so no lane reads back what the TMU last held. Mesa's reading that the 4.2 answers a fetch past
+   its image with zeros is not relied on. A four-sample image's sample `s` of
+   texel `(x, y)` is texel `(2x + s mod 2, 2y + s div 2)` of its doubled
+   level.
+8. **A texel pointer is a byte of its image.** An atomic on a storage texel is
+   a general-memory atomic, as a buffer's is, at the address the shader
+   computes from the view's level as `layout` does — a row's texels for a 1D
+   image, and for every other tiling one index of its four-by-four utiles,
+   six steps the stream carries (`layout::UtileStep`), beside the level's
+   slice and layer strides — and a lane past the view sends it to the
+   discard region. The TMU's texture atomics return their word to
+   every lane that issues them, so one past the view could be kept neither
+   from writing nor, unissued, from reading back.
+9. **The IR carries an image's declared shape**: its dimension,
+   arrayedness, samples and storage format, which choose a lookup's registers
+   and a store's packing at compile time. The software device reads its view
+   as before.
+10. **A descriptor element that is not constant** — which no module the
+    validator admits names, indexing descriptors and choosing images
+    refused, but which the IR may carry — is answered by the
+    operation issued once for each of its binding's descriptors, up to the 64
+    a buffer's choice takes, each lane keeping the answer of its own: the
+    configuration word naming the state is a uniform. A write is issued only
+    by the lanes naming the descriptor it is issued for.
+11. **Compute samples at a level.** A sample without one, or a query of
+    one, reads derivatives across a quad no compute invocation has, so it
+    waits for GP9.8. A sample
+    given derivatives takes its level from them in the shader, isotropically,
+    as the software device does: the V3D states no anisotropy until GP9.8.
+12. **A texel buffer is a raster 1D texture** whose 28-bit width the state's
+    width and height fields split, read and written through the TMU as an
+    image is.
+13. **The model's TMU is Mesa's reading of a lookup.** One to three
+    configuration words come by `wrtmuc`: P0 the texture state's address and
+    a mask of the channels returned, P1 the sampler state's and the 32-bit
+    return, P2 offsets and a gather. The coordinate registers are written in
+    any order before the write that issues the lookup: `tmusf` a fetch, or a
+    texel written of exactly its own words of data before it, at integer
+    coordinates and a level past the first seen in `tmub`, reading no sampler;
+    `tmuslod` a sample at the level `tmub` holds; `tmuscm` a cube's, its level
+    off and in `tmub` or a gather; `tmus` a gather of the first level seen. A
+    sample's level of detail is its level and the sampler's bias, held to the
+    sampler's range, and a lookup whose coordinates count texels — of one
+    level, as `lib/gpu` binds one — at a level of zero; a texel's channels
+    decode as its type holds them, sRGB made linear and a depth type's as
+    the 4.2 reads it (decision 25), and a border replaces them before the
+    swizzle as a texel does; a comparison compares the reference with the
+    depth as its type reads it, as the Pi 4 compares (decision 25), and a
+    fixed-point depth's reference outside `0..=1`, which no run has
+    measured, faults; a
+    gather returns the swizzled channel of its footprint in raster order. The
+    TMU finds each level where `layout::Chain` lays it from the state's first,
+    and texels are picked by `tairix_gpu::addressing`, as the software device
+    picks them. Where Mesa's reading is silent the model faults: an implicit
+    level, a 16-bit return, a sampler for a fetch, a coordinate written twice
+    or not by every issuing lane, a fetch or write past its texture, a state
+    whose levels lie elsewhere, a lookup left unissued at a thread switch. A
+    thread's writes toward one access, the issuing write included, fit its
+    share of the TMU's sixteen input slots, which a compiled lookup's thread
+    count leaves room for. The model filters exactly; the V3D states Mesa's
+    eight bits of a texel and of a level for its filter's weights (decision
+    24), and GP9.7.6's run holds the hardware's filtering to them.
+
+14. **A computed gather offset is held to the offsets every device takes**,
+    `tairix_spirv::TEXEL_OFFSETS`, -8 to 7, which the validator holds a
+    constant one to: on the V3D in `tmuoff`, and on the software device too,
+    so an offset Vulkan leaves undefined answers alike on both.
+15. **A storage write is packed as its image's declared format**, in the
+    shader, exactly as the software device encodes it. A write to an image
+    declaring no format is refused, and the V3D states no format written
+    without one.
+16. **A lookup's writes choose its threads.** A program whose lookup queues
+    more writes than a thread's share of the TMU's input queue — four on four
+    threads — runs on two, whose share of eight holds every lookup the
+    compiler emits. Configuration words are read from the stream by
+    `wrtmuc`: a record's texture state with the channels returned, a
+    record's sampler state with the per-pixel mask, 32-bit returns and the
+    bound sampler's texel coordinates, or those flags alone for a texel's
+    access, and a constant third.
+
+17. **A move is a side read, a side written and a texel's size.**
+    `lib/shaders`' `texels` set is 45 programs, each reading a row, a 2D
+    level's layers or a 3D level's slices and writing one, its texels as
+    one of the five unsigned integer formats. A row is a texel buffer's
+    raster texels: a buffer's region, a 1D image's level — laid out as a
+    texel buffer is — or the one texel a clear's source repeats, staged in
+    the arena, so a clear is a copy from it. A source is fetched through a
+    binding naming no format; a target is written as its format, so a
+    stencil read with its depth lands in a buffer as the byte its format
+    holds, and a 32-bit one keeps the bits a push word names, the other
+    plane's of a depth or stencil written alone.
+18. **A row past a texel buffer's state is moved in pieces.** A row's
+    state holds 2<sup>28</sup> − 1 texels from a base on 64 bytes; a region
+    whose buffer rows lie further apart is cut into whole slices, else rows
+    of a slice, each piece a dispatch from a base of its own, so no state
+    reaches past the region it moves.
+19. **No four-sample image is moved before GP9.8**, which states them: a
+    move refuses one, and GP9.8 moves their doubled levels, where decision
+    7 places each sample.
+20. **The V3D states what the compiler and the TMU serve.** Every format
+    the TMU reads is sampled; filtered where Mesa's `v3dv` table filters
+    its type — a depth's read and compared types both — never an integer, a
+    32-bit float or a depth; read and written
+    by texel and through storage texel buffers, naming its format or none,
+    where the compiler writes its storage format; read through uniform
+    texel buffers but for sRGB and a shared exponent, as `v3dv` reads a
+    buffer; and drawn into by nothing. Images take 4096 texels an axis and
+    2048 layers, as `v3dv` states the 4.2's; texel buffers 2<sup>28</sup> − 1
+    texels, the state's; a storage image an allocation; samplers are
+    isotropic, biased up to 14 levels as `v3dv` states. Its family transfers
+    depth and stencil planes, which the moves reach.
+21. **A clear's texel is `lib/gpu`'s.** `ClearValue::texel` encodes a value
+    as a copy of its plane holds it, the software device's own encoding, so
+    a clear writes the texel the software device writes. The V3D's own
+    depth-stencil texel holds its depth above its stencil's byte, rounded
+    as `lib/gpu` rounds every unsigned normalised value, a half up.
+22. **The model's TMU reaches a narrow texel's bytes alone**, as the TMU
+    writes it through a byte mask and reads whole lines of mapped pages: a
+    texel buffer ending mid-word is reached to its last texel, and no
+    neighbour of a texel written is rewritten.
+23. **The Pi's run holds what a run can see.** A copy reads and writes a
+    level through one state, so a tiling misread alike both ways is
+    invisible; what shows is a level sized or strided apart from where the
+    TMU reaches it, which leaves a neighbour's texels. `gpucheck`'s image work
+    therefore copies through images whose levels fall in every tiling —
+    linear tiles one utile tall and taller, both micro-tile widths, UIF, UIF
+    with the XOR swizzle and with its columns padded, rows — each level of
+    each layer its own texels, cleared and copied in part between them and
+    read back whole (`tests/integration/v3d_check` holds its shapes to every
+    tiling `layout` lays out). Each format the device samples is fetched,
+    holding its texture type and swizzle to the software device's decode: a
+    channel of fixed point read as its own code — within the half steps
+    either side of it, in the sRGB domain for sRGB, and the format's range
+    (`Format::read_bounds`) — since Vulkan states no rounding of the
+    conversion and lavapipe reads 61/255 a place from the correctly rounded
+    quotient and sRGB 221 a sixth of a percent from the transfer; every
+    other channel to the bit. A depth is a code of as many bits as its texel
+    holds, to 24, so every device holds it as one code; `Depth24PlusStencil8`'s,
+    of the device's own bits, which no buffer copies into, is cleared into a
+    layer a texel and copied into place, and read within a step of the 24
+    bits it keeps at least either side, as a device may keep either code
+    beside a float it is given. Each depth is compared at every texel with a
+    reference just below what it may read as and one just above, which every
+    conforming device passes — its comparisons held as its reads are;
+    filtered samples hold the filter to decision 24; the corpus's lookups —
+    gathers, samples at a level, comparisons, queries, storage and texel
+    pointers — run as a family needing no four-sample image, which is a
+    family of its own. A device's agreement names each step and family it
+    was not held to, so a run shows on its face what it checked.
+24. **A filter's weights are stated.** A device states the bits of a texel
+    and of a level its filter's weights are taken to
+    (`Limits::sub_texel_precision_bits`, `mipmap_precision_bits`, Vulkan's
+    `subTexelPrecisionBits` and `mipmapPrecisionBits`): from Vulkan's floor
+    of four, which a description below is refused for, to a word's 32. The
+    V3D states Mesa's eight and eight, Venus the host's, and the software
+    device the bits its `f32` coordinates keep across its widest image and
+    its deepest level. A filtered sample is held to the software device's
+    within a step of each weight across the texels and levels it weighs, and
+    a step of its format.
+25. **A depth is read through the colour type of its bits.** The 4.2's
+    depth types read a depth as its bits at the top of 24 over 2<sup>24</sup>
+    — a 16-bit 59102 as 59102 / 65536, `0x3f66de00` — so a 16-bit code past
+    half reads nearer the code below and a shader copying a depth loses it.
+    A view's sampled and texel states read `Depth16Unorm` as `R16` and
+    `Depth32Float` as `R32F`, which read every code as its own; a sample or
+    gather comparing a reference names a record of its own
+    (`RecordKind::Compared`), the view's depth type, and admission takes a
+    reference exactly where a lookup's state compares, the TMU comparing
+    through no other. `Depth24PlusStencil8` has no colour twin and reads
+    through `Depth24X8`, its 24 bits over 2<sup>24</sup> within the step
+    decision 23 holds it to. The TMU compares a reference with a depth as
+    the depth type reads it too: a 16-bit 59102 compared with `0x3f66de66`,
+    just under the half code below its own depth, answers 0. So the compiler
+    gives the TMU each reference held to its format's range and carried into
+    that reading (`texture::Reference`): multiplied by what all ones reads
+    as, 1 − 2<sup>-16</sup> or 1 − 2<sup>-24</sup>, then held to nought and
+    that; a float depth's is given as it is. The three words are the view's
+    (`ViewField::ReferenceScale`, `ReferenceFloor`, `ReferenceCeiling`), so
+    one program serves every depth format. A reference equal to any code's
+    depth then meets that code exactly, at every code of both widths, and a
+    comparison answers as against the depth as its format defines it. The
+    model reads and compares through the depth types so — the 24-bit one by
+    the 16-bit one's rule — and faults on a fixed-point depth's reference
+    outside `0..=1`, which a program holds there itself; GP9.7.6's run holds
+    both.
+
+The layouts are read from Mesa's `v3dv` (MIT), whose slices the TMU agrees
+with, and `layout`'s tests hold the driver to vectors Mesa's own functions
+computed; the texture types, swizzles and the two states' fields are read
+from it too, and GP9.7.2's tests hold the packing to Mesa's own packer. A
+lookup's protocol is read from Mesa's compiler. GP9.7.6's run on the Pi holds
+each to the TMU as far as decision 23 lets a run see it.
 
 ## 4. GP6 — presentation
 
@@ -2886,6 +3145,93 @@ Each needs sign-off before the item that depends on it; none is assumed.
     of one to 256 invocations, about a thousand invocations a dispatch, each
     invocation's word its own); and compare-exchange's comparand written
     first by the atomics family's equal and unequal comparands.
+  - **GP9.7.1**: 130 images of every texel size and tiling, mip chains,
+    layers, 3D slices and four samples are laid out level for level as
+    Mesa's own slice setup and tiling functions lay them out, compiled
+    outside the tree, and every texel's offset agrees with theirs over grids
+    of up to 2<sup>20</sup> texels; no two texels share a byte, every texel
+    lies within its level and image, and a shape the TMU lays out no image of
+    is refused.
+  - **GP9.7.2**: 256 texture and 256 sampler states of seeded random fields
+    pack as Mesa's own generated 4.2 packers, compiled outside the tree, pack
+    them, its rounding of the fixed-point levels and bias included, and read
+    back from its bytes; a view's state names where its image was placed and
+    what it sees, and placing an image zeroes what it spans alone.
+  - **GP9.7.3**: the model's TMU decodes each format's texel as its channels
+    hold it; fetches seeded texels of views of every texel size, tiling,
+    level, layer, slice and four samples where `layout` lays them, and a
+    texel buffer's row past the width field; writes a texel's own bytes and
+    no others; wraps, filters, picks and blends levels, compares and gathers
+    as hand-derived tables say; holds a sample at a texel's centre and a
+    gather at a texel's corner, over seeded images and samplers, to the
+    fetches they read; and faults on each lookup Mesa's reading does not
+    describe, a state misplacing its levels, and a program overfilling the
+    TMU's queues or leaving a lookup unissued.
+  - **GP9.7.4**: compiled programs' storage reads and writes, fetches at a
+    level and offset, samples through every filter and address mode at a
+    level, cubes, arrays and volumes, comparisons projected and gathered,
+    gathers at constant, computed and four offsets, queries of sizes, levels,
+    samples, elements and cubes, texel-pointer atomics in every tiling,
+    texel buffers, rows and volumes, and a texel written in each storage
+    format the software device writes, run on the QPU model over images laid
+    out as the driver lays them and records written as a dispatch writes
+    them, answer as the software device answers them — a level from
+    derivatives to within the SFU's estimates; a descriptor each lane names,
+    which only the IR yields, answers each lane's own; a four-sample image's
+    samples are fetched from its doubled level; admission refuses a lookup's
+    configuration words out of their order or their fields, its parameters
+    unconfigured, a read issued by some lanes, a lookup past its thread's
+    share of the queues, or one left across a switch or beside a general
+    access; a texel pointer's address, after a thread switch has lost rtop,
+    sets its own for each product and is admitted; each view's words, each
+    texel's utile index and the program's records survive the compile
+    sandbox's wire and land where a dispatch writes them.
+  - **GP9.7.5**: every move, run on the software device over regions drawn
+    from the run's seed between rows, layers and slices, carries its region
+    bit for bit, keeps what a 32-bit move keeps and touches nothing else;
+    every move compiles through one worker into lines of a carve the GPU
+    only reads. On the GPU model every format the V3D makes is filled,
+    uploaded at offsets off a line through padded rows, cleared, and copied
+    into another of its size; every tiling, in full chains of 2D layers, 1D
+    layers and 3D slices of a texel of each size, takes random uploads,
+    clears and copies within it; 2D layers and 3D slices copy between them,
+    as 1D rows of two formats do; and depth and stencil move a plane at a
+    time, the V3D's own texels holding the other plane as it was — each
+    image read back whole and held to the software device, over twenty
+    seeds. A region whose rows lie past a texel buffer's state is moved in
+    pieces that find each texel once; reads naming no format read every
+    storage format as the software device reads it; and `gpucheck`'s whole
+    work, its image work held, runs on the V3D over the GPU model
+    (`tests/integration/v3d_check`) with no breach and nothing recorded.
+  - **GP9.7.6**: `gpucheck`'s image work, on the software device, leaves
+    each format's texels as their bits decode, a channel of fixed point held
+    to its own code's half steps and every other to the bit, no float
+    channel NaN, infinite or subnormal, its depth of its own choosing as the
+    keyed depths cleared and copied into place, every depth passing both its
+    comparisons, and each byte of a shape read back where its level and
+    layer lie; a shape's byte, a fetched channel, a comparison or a filtered
+    sample past what it is allowed is the difference named, a depth's other
+    channels and a format a device does not sample are held to nothing, and
+    an agreement names what a device was not held to. A depth of the
+    device's choosing is read within a step of 24 bits either side — as a
+    float, either code beside it, over all ones or 2<sup>24</sup> — and
+    never three off, nor as 16 bits. On the V3D over the GPU model the whole
+    work agrees with every format it samples fetched and every depth
+    compared, both filtered formats sampled, the corpus's images among the
+    families held, its shapes reaching every tiling `layout` lays out; a
+    depth's samples and fetches keep its code, a comparison through each
+    depth type answers as the software device's, a depth compared with its
+    own fetch answers as equal, sampled and gathered, from code nought to
+    all ones, a reference a whole one past either end of a normalised depth
+    is held to it, every 16- and 24-bit code's depth carried meets the code
+    exactly, the model's depth types read and compare a 16-bit 59102 as
+    `0x3f66de00` — its comparison with `0x3f66de66` answers 0, and without
+    the reference carried the work's difference is the Pi's own — and
+    admission refuses a reference given to a state that does not compare or
+    withheld from one that does. A description
+    stating filter weights below Vulkan's floor or past a word is refused,
+    Venus states the host's, and the software device's figure is the step
+    an `f32` coordinate takes at its widest image and deepest level.
   - **GP9.2**: the software device's tests and `fuzz_shader` run every module
     through `lib/shaderir`; its own tests hold the front end — an edge's swap
     left one parallel move, a switch's cases sorted, the workgroup's id

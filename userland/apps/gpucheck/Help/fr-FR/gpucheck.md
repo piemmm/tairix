@@ -26,7 +26,13 @@ le travail exécute chacun des programmes graphiques propres au système
 sur une image connue. Si le GPU peut contenir tous les types d'image
 qu'utilise l'étape suivante, le travail copie des images vers la
 mémoire, depuis celle-ci et d'une image à l'autre, les efface et exécute
-un programme qui lit, écrit et échantillonne des images. Si le GPU peut
+un programme qui lit, écrit et échantillonne des images. Il copie
+aussi à travers des images de toutes les tailles de texel et de
+nombreuses formes, relit une petite image de chaque type que le
+GPU peut échantillonner et échantillonne des images entre leurs
+texels, chacun de ces échantillons devant correspondre à celui
+du périphérique logiciel avec la précision avec laquelle le GPU
+dit pondérer les texels. Si le GPU peut
 dessiner, le travail dessine dans des images des formes, des points et
 une ligne de couleurs connues, en masquant ce qui se trouve derrière, en
 omettant les formes vues de dos, en fusionnant des couleurs et en
@@ -48,11 +54,14 @@ de la même façon à chacun de ces programmes. Un GPU n'est tenu qu'aux
 programme n'est vérifié que sur ses copies et ses remplissages.
 
 La commande affiche une ligne par GPU, qui nomme son nœud matériel :
-soit le GPU concorde, soit la première différence trouvée est indiquée
-— le travail refusé, et à quelle étape ; un octet qui se lit
-autrement ; une réponse différente au remplissage ; une valeur qu'un
-programme graphique a laissée différente ; un octet d'une image qui se
-lit autrement ; un octet d'un dessin qui se lit autrement ; une réponse
+soit le GPU concorde, et toute étape à laquelle il n'a pas été tenu est
+nommée, soit la première différence trouvée est indiquée — le travail
+refusé, et à quelle étape ; un octet qui se lit autrement ; une réponse
+différente au remplissage ; une valeur qu'un programme graphique a
+laissée différente ; un octet d'une image qui se lit autrement ; une
+valeur lue autrement dans une image ; un échantillon entre texels plus
+éloigné de celui du périphérique logiciel que le GPU ne dit qu'il peut
+l'être ; un octet d'un dessin qui se lit autrement ; une réponse
 différente au dessin à partir d'une liste ; une réponse différente au
 travail au-delà des limites du GPU ; ou une instruction, dans l'un des
 petits programmes, dont la réponse s'écarte de celle du périphérique

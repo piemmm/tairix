@@ -18,10 +18,12 @@ use tairix_gpu::{
 };
 use tairix_rt::sync::Mutex;
 
+use crate::image::{V3dBufferView, V3dImage, V3dSampler, V3dView};
 use crate::info::MAX_ALLOCATION_BYTES;
+use crate::moves::Moves;
 use crate::pipeline::{self, V3dCompute};
 use crate::platform::{Carve, Platform};
-use crate::transfer::ARENA_BYTES;
+use crate::transfer::{arena_address, ARENA_BYTES, DISCARD_OFFSET};
 
 /// The V3D as `lib/gpu` drives it.
 pub struct V3d<P: Platform> {
@@ -35,6 +37,8 @@ pub struct V3d<P: Platform> {
 pub(crate) struct Shared<P: Platform> {
     pub(crate) platform: P,
     pub(crate) work: Mutex<Work<P>>,
+    /// The texel moves each context carves.
+    pub(crate) moves: Moves,
     next_context: AtomicU64,
 }
 
@@ -52,17 +56,19 @@ pub(crate) struct Work<P: Platform> {
     live: usize,
 }
 
-/// A context gone: its domain, the arena in it, which goes first, and what
-/// pays for both until the domain is ended.
+/// A context gone: its domain, the arena and the moves in it, which go
+/// first, and what pays for them until the domain is ended.
 pub(crate) struct Retiring<P: Platform> {
     pub(crate) id: u64,
     pub(crate) domain: P::Domain,
     pub(crate) arena: P::Carve,
+    pub(crate) moves: P::Carve,
     pub(crate) upkeep: Upkeep,
 }
 
-/// A context: a DMA context of its own, and the arena in it its frames' lists
-/// and the binner's memory lie in.
+/// A context: a DMA context of its own, the arena in it its frames' lists
+/// and the binner's memory lie in, and the texel moves its copies and clears
+/// run.
 pub struct V3dContext<P: Platform> {
     pub(crate) id: u64,
     own: Option<Own<P>>,
@@ -74,6 +80,9 @@ pub struct V3dContext<P: Platform> {
 pub(crate) struct Own<P: Platform> {
     pub(crate) domain: P::Domain,
     pub(crate) arena: P::Carve,
+    /// The texel moves, laid as [`Moves`] lays them, where the GPU only
+    /// reads.
+    pub(crate) moves: P::Carve,
     upkeep: Upkeep,
 }
 
@@ -91,6 +100,7 @@ impl<P: Platform> Drop for V3dContext<P> {
             Some(Own {
                 domain,
                 arena,
+                moves,
                 upkeep,
             }),
             Some(shared),
@@ -105,6 +115,7 @@ impl<P: Platform> Drop for V3dContext<P> {
             id: self.id,
             domain,
             arena,
+            moves,
             upkeep,
         });
         drop(work);
@@ -224,9 +235,9 @@ impl<P: Platform> fmt::Debug for V3dMemory<P> {
 }
 
 impl<P: Platform> V3d<P> {
-    /// The backend over `platform`, its core holding `qpus`, and what the
-    /// engine shares with it.
-    pub(crate) fn new(platform: P, qpus: u32) -> (Self, Arc<Shared<P>>) {
+    /// The backend over `platform`, its core holding `qpus`, each context
+    /// carving `moves`, and what the engine shares with it.
+    pub(crate) fn new(platform: P, qpus: u32, moves: Moves) -> (Self, Arc<Shared<P>>) {
         let shared = Arc::new(Shared {
             platform,
             work: Mutex::new(Work {
@@ -236,6 +247,7 @@ impl<P: Platform> V3d<P> {
                 retiring: Vec::new(),
                 live: 0,
             }),
+            moves,
             next_context: AtomicU64::new(1),
         });
         (
@@ -256,23 +268,52 @@ pub(crate) const DEVICE_ADDRESSES: u64 = 1 << ADDRESS_BITS;
 
 /// How many blocks of its largest carve a context asks to reach: above the
 /// block holding address 0, which no carve takes, two whole ones, so one
-/// stays whole beside the arena.
+/// stays whole beside the arena and the moves.
 pub(crate) const LARGEST_BLOCK_SLOTS: u64 = 3;
 
-const _: () = assert!(ARENA_BYTES as u64 <= MAX_ALLOCATION_BYTES);
+/// The device memory a context keeps whatever it is asked, as the domain
+/// places it: the arena and `moves` bytes of moves, each in a naturally
+/// aligned block of the power of two of its pages.
+pub(crate) const fn kept_bytes(moves: usize) -> u64 {
+    block(ARENA_BYTES as u64) + block(moves as u64)
+}
 
-/// The device addresses a context of `limit` bytes asks for:
+/// The naturally aligned block a carve of `bytes` takes in its domain.
+const fn block(bytes: u64) -> u64 {
+    bytes.next_multiple_of(PAGE_SIZE as u64).next_power_of_two()
+}
+
+/// The device addresses a context of `limit` bytes asks for, `carved` bytes
+/// of which it keeps whatever it is asked, in blocks of `kept`:
 /// [`LARGEST_BLOCK_SLOTS`] blocks of the largest carve within what the limit
-/// leaves past the arena, or of the arena where that is larger.
-fn reach(limit: u64) -> u64 {
-    let arena = u64::from(ARENA_BYTES);
+/// leaves past `carved`, or of `kept` where that is larger, which
+/// [`crate::open`] holds within the largest allocation.
+fn reach(limit: u64, (carved, kept): (u64, u64)) -> u64 {
     // The domain's table, which the reach shapes, is left in: at worst the
     // block is one too large, the table twice what it need be.
     let largest = limit
-        .saturating_sub(arena)
-        .clamp(arena, MAX_ALLOCATION_BYTES)
+        .saturating_sub(carved)
+        .clamp(kept, MAX_ALLOCATION_BYTES)
         .next_power_of_two();
     largest * LARGEST_BLOCK_SLOTS
+}
+
+/// A context's arena and moves carved in `domain`, the moves laid.
+fn carve_kept<P: Platform>(
+    platform: &P,
+    domain: &P::Domain,
+    moves: &Moves,
+) -> Result<(P::Carve, P::Carve), Error> {
+    let arena = platform
+        .carve(domain, ARENA_BYTES as usize, DmaAccess::ReadWrite)
+        .map_err(error)?;
+    let laid = platform
+        .carve(domain, moves.bytes(), DmaAccess::Read)
+        .map_err(error)?;
+    let discard =
+        arena_address(arena.address(), DISCARD_OFFSET).map_err(|_| Error::Lost(Loss::Fault))?;
+    moves.lay(&laid, discard)?;
+    Ok((arena, laid))
 }
 
 /// The seam's error for the platform's refusal to make a domain or a carve.
@@ -293,20 +334,22 @@ pub(crate) fn error(refused: DriverError) -> Error {
 impl<P: Platform> Hardware for V3d<P> {
     type Context = V3dContext<P>;
     type Memory = V3dMemory<P>;
-    type Image = Infallible;
-    type View = Infallible;
-    type BufferView = Infallible;
-    type Sampler = Infallible;
+    type Image = V3dImage;
+    type View = V3dView;
+    type BufferView = V3dBufferView;
+    type Sampler = V3dSampler;
     type Set = ();
     type Compute = V3dCompute<P>;
     type Render = Infallible;
 
-    /// Its domain's table and its arena are what the device keeps for it: a
-    /// limit short of the arena is refused before the kernel makes anything,
-    /// and one short of both before the arena is carved.
+    /// Its domain's table, its arena and its moves are what the device
+    /// keeps for it: a limit short of the arena and the moves is refused
+    /// before the kernel makes anything, and one short of all three before
+    /// either is carved.
     fn create_context(&self, limit: u64) -> Result<(V3dContext<P>, u64), Error> {
-        let arena_bytes = u64::from(ARENA_BYTES);
-        if limit < arena_bytes {
+        let moves = &self.shared.moves;
+        let fixed = u64::from(ARENA_BYTES) + moves.bytes() as u64;
+        if limit < fixed {
             return Err(Error::OverLimit);
         }
         let platform = &self.shared.platform;
@@ -320,18 +363,16 @@ impl<P: Platform> Hardware for V3d<P> {
             work.live += 1;
         }
         let made = platform
-            .domain(reach(limit))
+            .domain(reach(limit, (fixed, kept_bytes(moves.bytes()))))
             .map_err(error)
             .and_then(|(domain, table)| {
-                let arena = if table.saturating_add(arena_bytes) > limit {
+                let carves = if table.saturating_add(fixed) > limit {
                     Err(Error::OverLimit)
                 } else {
-                    platform
-                        .carve(&domain, ARENA_BYTES as usize, DmaAccess::ReadWrite)
-                        .map_err(error)
+                    carve_kept(platform, &domain, moves)
                 };
-                match arena {
-                    Ok(arena) => Ok((domain, arena, table)),
+                match carves {
+                    Ok((arena, laid)) => Ok((domain, arena, laid, table)),
                     Err(refused) => {
                         // Never current and holding nothing, its end is
                         // refused only once the kernel has let it go, with the
@@ -341,7 +382,7 @@ impl<P: Platform> Hardware for V3d<P> {
                     }
                 }
             });
-        let (domain, arena, table) = match made {
+        let (domain, arena, laid, table) = match made {
             Ok(made) => made,
             Err(refused) => {
                 let mut work = self.shared.work.lock();
@@ -349,12 +390,13 @@ impl<P: Platform> Hardware for V3d<P> {
                 return Err(refused);
             }
         };
-        let held = table.saturating_add(arena.len() as u64);
+        let held = table.saturating_add((arena.len() + laid.len()) as u64);
         let context = V3dContext {
             id: self.shared.next_context.fetch_add(1, Ordering::Relaxed),
             own: Some(Own {
                 domain,
                 arena,
+                moves: laid,
                 upkeep: Upkeep::default(),
             }),
             lost: AtomicBool::new(false),
@@ -414,38 +456,40 @@ impl<P: Platform> Hardware for V3d<P> {
             .map_err(|_| Error::OutOfRange)
     }
 
+    /// An image holds no memory of its own: it lies in a memory it is placed
+    /// in.
     fn image(
         &self,
         _: &Arc<V3dContext<P>>,
-        _: &ImageDesc,
-    ) -> Result<(Infallible, MemoryRequirements), Error> {
-        Err(Error::Unsupported)
+        desc: &ImageDesc,
+    ) -> Result<(V3dImage, MemoryRequirements), Error> {
+        V3dImage::new(desc)
     }
 
-    fn place(&self, image: &Infallible, _: &V3dMemory<P>, _: u64) -> Result<(), Error> {
-        match *image {}
+    fn place(&self, image: &V3dImage, memory: &V3dMemory<P>, offset: u64) -> Result<(), Error> {
+        image.place(memory, offset)
     }
 
     fn view(
         &self,
-        image: &Infallible,
-        _: &ImageDesc,
-        _: &ImageViewDesc,
-    ) -> Result<Infallible, Error> {
-        match *image {}
+        image: &V3dImage,
+        of: &ImageDesc,
+        desc: &ImageViewDesc,
+    ) -> Result<V3dView, Error> {
+        V3dView::new(image, of, desc)
     }
 
     fn buffer_view(
         &self,
-        _: &V3dMemory<P>,
-        _: u64,
-        _: &BufferViewDesc,
-    ) -> Result<Infallible, Error> {
-        Err(Error::Unsupported)
+        memory: &V3dMemory<P>,
+        offset: u64,
+        desc: &BufferViewDesc,
+    ) -> Result<V3dBufferView, Error> {
+        V3dBufferView::new(memory, offset, desc)
     }
 
-    fn sampler(&self, _: &Arc<V3dContext<P>>, _: &SamplerDesc) -> Result<Infallible, Error> {
-        Err(Error::Unsupported)
+    fn sampler(&self, _: &Arc<V3dContext<P>>, desc: &SamplerDesc) -> Result<V3dSampler, Error> {
+        V3dSampler::new(desc)
     }
 
     /// Nothing of its own: a dispatch reads each descriptor's address and
