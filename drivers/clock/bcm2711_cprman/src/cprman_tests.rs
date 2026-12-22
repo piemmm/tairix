@@ -5,10 +5,11 @@ use tairix_fuzzseed::Prng;
 
 use crate::cprman::{Cprman, Halted, Source, MASH_MAX_HZ, MAX_DIVISOR, MIN_DIVISOR, PCM, PWM};
 use crate::model::{
-    pll_control, Model, Stopping, CHANNEL_DISABLED, CTL_ENABLE, CTL_KILL, MASH_FIRST_ORDER,
-    OSCILLATOR, PCM_CTL, PCM_DIV, PLLC_CORE0, PLLC_CTRL, PLLC_FRAC, PLLC_PER, PLLD_ANA1, PLLD_CTRL,
-    PLLD_FRAC, PLLD_PER, PLL_FEEDBACK_PREDIV, PLL_OUT_OF_RESET, PLL_POWER_DOWN, PWM_CTL, PWM_DIV,
-    SOURCE_OSCILLATOR, SOURCE_PLLC, SOURCE_PLLD, SOURCE_TEST, VPU_CTL, VPU_DIV,
+    pll_control, Model, Stopping, CHANNEL_DISABLED, CTL_ENABLE, CTL_KILL, EMMC_CTL, EMMC_DIV,
+    MASH_FIRST_ORDER, OSCILLATOR, PCM_CTL, PCM_DIV, PLLC_CORE0, PLLC_CTRL, PLLC_FRAC, PLLC_PER,
+    PLLD_ANA1, PLLD_CTRL, PLLD_FRAC, PLLD_PER, PLL_FEEDBACK_PREDIV, PLL_OUT_OF_RESET,
+    PLL_POWER_DOWN, PWM_CTL, PWM_DIV, SOURCE_OSCILLATOR, SOURCE_PLLC, SOURCE_PLLD, SOURCE_TEST,
+    VPU_CTL, VPU_DIV,
 };
 
 const PLLD_PER_HZ: u64 = 675_000_000;
@@ -222,6 +223,12 @@ fn the_vpu_clock_is_read_through_its_own_mux_and_its_eight_fraction_bits() {
         Err(DriverError::Unsupported),
         "no divisor"
     );
+    model.set(VPU_DIV, 0x800);
+    assert_eq!(
+        cprman.vpu_rate(),
+        Err(DriverError::Unsupported),
+        "half a divisor would state twice its source"
+    );
 }
 
 #[test]
@@ -249,6 +256,12 @@ fn a_generator_reports_its_rate_from_its_source_divisor_and_mash() {
         cprman.rate(PWM),
         Err(DriverError::Unsupported),
         "no whole divisor"
+    );
+    model.running(PWM_CTL, SOURCE_PLLD | MASH_FIRST_ORDER, 0x0800);
+    assert_eq!(
+        cprman.rate(PWM),
+        Err(DriverError::Unsupported),
+        "half a divisor would state twice its source"
     );
 }
 
@@ -345,4 +358,32 @@ fn a_window_short_of_the_pll_registers_or_an_oscillator_at_no_rate_is_refused() 
         Cprman::new(&model, 0),
         Err(DriverError::OutOfRange)
     ));
+}
+
+#[test]
+fn the_emmc_clock_is_read_through_the_peripheral_mux_and_its_narrow_divisor() {
+    let model = Model::new();
+    let cprman = Cprman::new(&model, OSCILLATOR).expect("valid");
+    assert_eq!(cprman.emmc_rate(), Ok(0), "stopped");
+    model.set(EMMC_CTL, SOURCE_PLLD | CTL_ENABLE);
+    model.set(EMMC_DIV, 3 << 12);
+    assert_eq!(cprman.emmc_rate(), Ok(PLLD_PER_HZ / 3));
+    // A quarter step is in its eight fraction bits; the four below and a
+    // whole part past four bits are not.
+    model.set(EMMC_DIV, (2 << 12) | 0x40F | (1 << 16));
+    assert_eq!(
+        cprman.emmc_rate(),
+        Ok(u64::try_from(u128::from(PLLD_PER_HZ) * 4096 / 0x2400).expect("fits"))
+    );
+    model.set(EMMC_DIV, 0);
+    assert_eq!(cprman.emmc_rate(), Err(DriverError::Unsupported));
+    model.set(EMMC_DIV, 0x800);
+    assert_eq!(
+        cprman.emmc_rate(),
+        Err(DriverError::Unsupported),
+        "half a divisor would state twice its source"
+    );
+    model.set(EMMC_CTL, SOURCE_TEST | CTL_ENABLE);
+    model.set(EMMC_DIV, 1 << 12);
+    assert_eq!(cprman.emmc_rate(), Err(DriverError::Unsupported));
 }

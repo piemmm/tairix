@@ -193,6 +193,8 @@ pub struct NeighborTable {
     entries: LruMap<IpAddr, Entry, BuildSipHash13>,
     capacity: usize,
     config: NeighborConfig,
+    /// The timing configured, which a router's advertised timing overrides.
+    configured: NeighborConfig,
 }
 
 impl NeighborTable {
@@ -208,6 +210,7 @@ impl NeighborTable {
             entries: LruMap::with_hasher(BuildSipHash13::with_seed(key)),
             capacity,
             config,
+            configured: config,
         }
     }
 
@@ -445,6 +448,13 @@ impl NeighborTable {
         }
     }
 
+    /// The spacing between solicitations in force (RFC 4861 `RetransTimer`):
+    /// as a router last advertised it, else as configured.
+    #[must_use]
+    pub fn retrans_timer(&self) -> Duration64 {
+        self.config.retrans_timer
+    }
+
     /// Drop `ip`'s entry (interface reconfiguration, admin flush).
     pub fn remove(&mut self, ip: IpAddr) {
         self.entries.remove(&ip);
@@ -453,6 +463,13 @@ impl NeighborTable {
     /// Drop every entry.
     pub fn clear(&mut self) {
         self.entries.clear();
+    }
+
+    /// Drop the timing a router advertised, back to the configured: the
+    /// network it came from is gone.
+    pub fn forget_timing(&mut self) {
+        self.config.reachable_time = self.configured.reachable_time;
+        self.config.retrans_timer = self.configured.retrans_timer;
     }
 
     /// When the earliest timed transition is due, for the caller's

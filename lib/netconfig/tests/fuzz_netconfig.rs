@@ -30,7 +30,7 @@ const SMOKE_ITERATIONS: u64 = 20_000;
 /// values mixed with malformed ones, so generated documents walk the
 /// accept/reject boundary rather than mostly failing at the first byte.
 const IFACES: &[&str] = &[
-    "wan", "lan0", "eth0", "eth1", "eth2", "bond0", "bond1", "0bad", "",
+    "wan", "lan0", "eth0", "eth1", "eth2", "bond0", "bond1", "-bad", "Wan", "",
 ];
 const SUFFIXES: &[&str] = &[
     "kind",
@@ -52,6 +52,7 @@ const SUFFIXES: &[&str] = &[
 ];
 const VALUES: &[&str] = &[
     "ethernet",
+    "wireless",
     "bond",
     "loopback",
     "static",

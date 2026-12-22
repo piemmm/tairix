@@ -201,12 +201,10 @@ fn axis<T: Transport>(transport: &mut T, code: u16) -> Option<(Range, u16)> {
     if usize::from(size[0]) < wire::ABS_INFO_LEN {
         return None;
     }
-    let mut info = [0u8; wire::ABS_INFO_LEN];
-    transport.read_config(wire::CFG_ANSWER, &mut info);
-    let field = |at: usize| [info[at], info[at + 1], info[at + 2], info[at + 3]];
-    let min = i64::from(i32::from_le_bytes(field(0)));
-    let max = i64::from(i32::from_le_bytes(field(4)));
-    let resolution = i64::from(u32::from_le_bytes(field(16)));
+    let field = |at: usize| transport.read_config_u32(wire::CFG_ANSWER + at);
+    let min = i64::from(field(wire::ABS_INFO_MIN).cast_signed());
+    let max = i64::from(field(wire::ABS_INFO_MAX).cast_signed());
+    let resolution = i64::from(field(wire::ABS_INFO_RES));
     if max <= min {
         return None;
     }

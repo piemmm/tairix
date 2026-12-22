@@ -362,7 +362,9 @@ reply carrying the resulting `ServiceState`). Persistent enablement
 (`status`, served through the System Information API) are separate concerns
 and are **not** carried on this endpoint.
 
-A service's standing — whether it is enabled and how it runs, naming no
+A service's standing — whether it is enabled, how it runs, and its
+incarnation (how many times this boot has started it, so a peer that hands it
+state can tell a relaunched instance from the one it handed to), naming no
 process and no principal — is answered on a second reserved endpoint,
 `SERVICE_INTROSPECT_ENDPOINT`, which PID 1 binds restricted to
 `CAP_SYSINFO_INTROSPECT` and serves from the same park: a

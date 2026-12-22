@@ -38,9 +38,8 @@ withdraws a mount, and lists its own, through the network-share service over
   `domain`, `password`; a line out of shape, a `username` holding a `%`, a
   password with space around it beyond the one that may follow `=`, or one
   longer than `MAX_PASSWORD_LEN`, refuses the whole file, named by number,
-  never by its text) and
-  `admissible`, a regular file of the caller's own no one else may read or
-  write. The prompt, on standard error, names the account and the place:
+  never by its text), read only where `tairix_util::secret::secret_file_admissible`
+  admits it. The prompt, on standard error, names the account and the place:
   `Password for ada on //nas/photos: `.
 - **`RtTransport`** and **`RtSignIn`** (the `program` feature) — the
   service's endpoint, called through the kernel, and the sign-in made on the

@@ -120,6 +120,15 @@ const VPU_DIVISOR: usize = 0x0C;
 /// The VPU divisor's fraction is 8 bits wide, the top of the 12.12 field's.
 const VPU_FRACTION_BITS: u32 = 8;
 
+/// The EMMC generator, whose clock the firmware sets and the chip's SDHCI host
+/// divides its SD clock from.
+const EMMC_CONTROL: usize = 0x1C0;
+const EMMC_DIVISOR: usize = 0x1C4;
+
+/// The EMMC divisor's fields within the 12.12 field: a 4-bit whole part and
+/// the top 8 bits of the fraction, which the generator applies without MASH.
+const EMMC_DIVISOR_FIELD: u32 = (0xF << FRACTION_BITS) | (0xFF << (FRACTION_BITS - 8));
+
 /// The PLL core channels the VPU's mux selects.
 const PLLA_CORE: usize = 0x1400;
 const PLLC_CORE0: usize = 0x1620;
@@ -242,6 +251,21 @@ fn divided(parent: u64, divisor: u32) -> u64 {
     let made = (u128::from(parent) << FRACTION_BITS) + divisor / 2;
     // At most `parent`: the divisor is at least one whole.
     u64::try_from(made / divisor).unwrap_or(parent)
+}
+
+/// The rate a source at `parent` runs a generator at whose register holds
+/// `divisor`.
+///
+/// # Errors
+///
+/// [`DriverError::Unsupported`] for a divisor below one whole, zero among
+/// them, on which no generator runs: the rate it would state is above its
+/// source's.
+fn read_rate(parent: u64, divisor: u32) -> Result<u64, DriverError> {
+    if divisor < 1 << FRACTION_BITS {
+        return Err(DriverError::Unsupported);
+    }
+    Ok(divided(parent, divisor))
 }
 
 /// A setting under consideration, with its source's rate and its distance
@@ -420,7 +444,7 @@ impl<'r, R: RegisterBlock + ?Sized> Cprman<'r, R> {
     /// # Errors
     ///
     /// [`DriverError::Unsupported`] for a source this part cannot state the
-    /// rate of or a zero divisor, or a register read's failure.
+    /// rate of or a divisor below one whole, or a register read's failure.
     pub fn vpu_rate(&self) -> Result<u64, DriverError> {
         let control = self.regs.read32(VPU_CONTROL)?;
         if control & CTL_ENABLE == 0 {
@@ -434,10 +458,24 @@ impl<'r, R: RegisterBlock + ?Sized> Cprman<'r, R> {
         };
         let unused = FRACTION_BITS - VPU_FRACTION_BITS;
         let divisor = (self.regs.read32(VPU_DIVISOR)? & DIVISOR) >> unused << unused;
-        if divisor == 0 {
-            return Err(DriverError::Unsupported);
+        read_rate(source_rate, divisor)
+    }
+
+    /// The rate the EMMC clock runs at now, the firmware's to set; zero while
+    /// it is stopped.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError::Unsupported`] for a source this part cannot state the
+    /// rate of or a divisor below one whole, or a register read's failure.
+    pub fn emmc_rate(&self) -> Result<u64, DriverError> {
+        let control = self.regs.read32(EMMC_CONTROL)?;
+        if control & CTL_ENABLE == 0 {
+            return Ok(0);
         }
-        Ok(divided(source_rate, divisor))
+        let source = Source::from_field(control & CTL_SOURCE).ok_or(DriverError::Unsupported)?;
+        let divisor = self.regs.read32(EMMC_DIVISOR)? & EMMC_DIVISOR_FIELD;
+        read_rate(self.source_rate(source)?, divisor)
     }
 
     /// The rate `generator` runs at now; zero while it is stopped.
@@ -445,8 +483,8 @@ impl<'r, R: RegisterBlock + ?Sized> Cprman<'r, R> {
     /// # Errors
     ///
     /// [`DriverError::Unsupported`] for a generator left on a source this part
-    /// cannot state the rate of or on a zero divisor, or a register read's
-    /// failure.
+    /// cannot state the rate of or on a divisor below one whole, or a register
+    /// read's failure.
     pub fn rate(&self, generator: Generator) -> Result<u64, DriverError> {
         let control = self.regs.read32(generator.control)?;
         if control & CTL_ENABLE == 0 {
@@ -458,10 +496,7 @@ impl<'r, R: RegisterBlock + ?Sized> Cprman<'r, R> {
         if control & CTL_MASH == 0 {
             divisor &= !FRACTION;
         }
-        if divisor == 0 {
-            return Err(DriverError::Unsupported);
-        }
-        Ok(divided(self.source_rate(source)?, divisor))
+        read_rate(self.source_rate(source)?, divisor)
     }
 
     /// Stop `generator`, then run it at `setting`.

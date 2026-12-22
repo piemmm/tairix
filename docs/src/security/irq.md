@@ -2,7 +2,7 @@
 
 This page documents the `abi-v1` user/kernel contract for delivering
 hardware interrupts to user-space drivers. The contract is exercised
-by the `irq_bind` / `irq_wait` syscall pair and gated by the
+by the `irq_bind`, `irq_wait` and `irq_rearm` syscalls and gated by the
 `CAP_IRQ_BIND` capability (`lib/abi/src/capability.rs`).
 
 Wake-up plumbing on the kernel side — the per-line wait queue and the
@@ -19,6 +19,12 @@ respect.
 | --------------- | ---------- | --------------------------------- | ------------- | ------------------- |
 | 8               | `irq_bind` | `line: u32`                       | `IrqHandle`   | `CAP_IRQ_BIND`      |
 | 9               | `irq_wait` | `handle: IrqHandle, timeout_ns: u64` | `Result<(), Errno>` | `CAP_IRQ_BIND` |
+| 188             | `irq_rearm` | `handle: IrqHandle`              | `Result<(), Errno>` | `CAP_IRQ_BIND` |
+
+* `irq_rearm` arms a binding for its line's next fire without waiting: a
+  driver that has serviced its device says so, so a line it shares is not
+  held while it goes on working. A fire it has not taken stays for its next
+  wait, and a forged handle is `NotFound`.
 
 * `line` is the architecture-defined IRQ identifier:
   * **x86_64** — Global System Interrupt (GSI) reported by ACPI MADT
@@ -81,8 +87,8 @@ configuration, or a controller with no such setting — is refused with
 
 The dispatcher emits a `SyscallInvoked` audit record on every
 successful `irq_bind` (the spec row sets `audit: true`); `irq_wait`
-is **not** audited on success, otherwise a busy driver would drown
-the audit log.
+and `irq_rearm` are **not** audited on success, otherwise a busy driver
+would drown the audit log.
 
 ## Wake-up contract
 
@@ -124,18 +130,20 @@ error in the IRQ subsystem (`lib/abi/src/error.rs`).
 | `PermissionDenied`  | `irq_bind` `line` is named by no live grant of the caller       | `SyscallHandlerRejected`   |
 | `OutOfRange`        | `line` exceeds the platform's allowable range                   | `SyscallBadArguments`      |
 | `OutOfRange`        | `irq_bind` `line` argument carries non-zero upper 32 bits       | `SyscallBadArguments`      |
-| `OutOfRange`        | the caller already binds `line`                                 | `SyscallHandlerRejected`   |
+| `OutOfRange`        | the caller already binds `line`, or a kernel service holds it and the caller's node may not share it | `SyscallHandlerRejected`   |
 | `OutOfRange`        | the controller has no vector left to give `line`                | `SyscallHandlerRejected`   |
 | `OutOfMemory`       | the binding could not be recorded                               | `SyscallHandlerRejected`   |
 | `NotSupported`      | nothing `line` raises could reach a CPU: no remapping entry could be made for it | `SyscallHandlerRejected`   |
 | `NotSupported`      | the controller cannot sense `line` with the trigger its grant states | `SyscallHandlerRejected`   |
 | `NotFound`          | `irq_wait` `handle` was not minted for the calling task, or was released when its device's node was removed | `SyscallHandlerRejected`   |
 | `TimedOut`          | `irq_wait` timeout expired before the line fired                | none (per the audit policy)|
+| `DeviceFault`       | `irq_wait`'s line, or a wait set's IRQ member's, was quarantined | `IrqLineQuarantined`      |
+| `Silenced`          | the kernel silenced `irq_wait`'s binding's device on a line it shares with a kernel service | `IrqSharerSilenced` |
+| `Silenced`          | a wait set holds an IRQ member whose device the kernel silenced  | none (the member's `irq_wait` records it) |
 | `NotImplemented`    | called from a WASM userland or before the IRQ subsystem is wired up | none                     |
 
-Every audit event listed above already exists in
-`kernel/sec::audit`; the IRQ subsystem reuses them rather than minting
-new event IDs.
+A quarantine and a silence are the IRQ subsystem's own decisions and carry
+events of their own; every other row reuses the dispatcher's.
 
 ## Why the kernel masks the line on wake-up
 
@@ -210,6 +218,63 @@ Disable) from take-over until an owner binds the line, and silenced
 again before that owner's bindings are released at its end or its
 node's removal. Only then does the release re-arm a line the departed
 sharer was holding masked.
+
+## Lines a kernel service shares
+
+A line a kernel service binds (`IrqTable::bind_kernel`, a bootstrap-floor
+driver in the kernel) is shared only with the drivers of the nodes that
+service names, and only because the kernel can silence each of their
+devices itself: the port states on the node, as an `IrqQuiesce` fact, the
+register write that stops its device asserting, and the service maps it
+when it binds. `irq_bind` admits a driver whose grant of the line comes
+from such a node; any other binding of the line is refused with
+`OutOfRange`, as is a service's binding over a driver it cannot silence.
+Without the write, nothing would bound how long a driver held the
+service's line masked.
+
+* **An idle service holds the line for no fire.** Between requests a
+  kernel service turns its device's interrupt sources off and says so
+  (`CompletionWait::idle`, `IrqTable::idle`): its device can then raise
+  nothing, so its binding counts as armed for every fire and a driver's
+  fires are never held behind it, however long the service rests. It takes
+  the line back before its next request turns the sources on
+  (`CompletionWait::active`); fires from then on are its own.
+* **The hold budget.** A driver may hold the line masked after a fire for
+  `SHARE_HOLD_NS` (20 ms), long enough to take the fire and turn its
+  device's interrupt off. The service settles the line before each park
+  (`IrqTable::settle_shared`): a driver past the budget has its device
+  silenced, and the park is bounded by when the next would be due.
+* **The quiesce is written again until the driver is told.** It sits in the
+  driver's own register window, so the driver can undo it; while a sharer
+  is silenced and not yet told, every fire of the line has the deferred
+  wake write it again (`IrqTable::attend_shared`).
+* **Storms are the sharers'.** While drivers share the line, silenced or
+  not, a storm is charged to them rather than quarantining it, since the
+  service's own device is serviced in the kernel, where nothing re-arms a
+  line still asserting; the deferred wake silences every sharer's device
+  and charges each a strike. A sharer struck `STRIKES` (3) times within
+  `STRIKE_WINDOW_NS` (10 s) has a device its driver keeps turning back on:
+  its binding is dropped, its device silenced, and its driver ended by its
+  never-reused instance. A storm with no sharer left quarantines the line
+  as above.
+* **Every silence is recorded as it happens**, as `IRQ_SHARER_QUIETED`
+  (4319) with the owner, the line and its cause (`hold` or `storm`), and an
+  ending as `IRQ_SHARER_ENDED` (4329).
+* **A silenced device holds the line for no fire.** Its binding counts as
+  armed, so the line unmasks once the service re-arms it.
+* **The driver is told once.** Its next `irq_wait` answers `Silenced`,
+  which stands for every fire since its device went quiet, and the decision
+  is recorded as `IRQ_SHARER_SILENCED` (4318), naming the line and the
+  task. A wait set holding the member fails `Silenced` without telling it;
+  `irq_wait` on the member does. The driver turns its device's interrupt on
+  again, services the device and waits; its binding stands.
+* **A release silences too.** A driver's binding released while its device
+  may still assert is silenced first.
+* **A driver re-arms once it has serviced its device** (`irq_rearm`), so
+  the delays between its commands hold no other device's interrupt.
+* **Only a line's first binder configures it.** `irq_bind` admits a binder
+  before it touches the controller, and a later binder never rewrites the
+  trigger of a line already in use.
 
 ## Observability (the IRQ table through the System Information API)
 
@@ -839,14 +904,32 @@ alongside the other freestanding integration crates.
   CPU-lockup watchdog uses to attribute a stuck controller line to the
   driver that bound it) is covered too: it names a bound line's owner,
   is `None` for an unbound line, and returns to `None` after the owner's
-  bindings are released.
+  bindings are released. Lines a kernel service shares are covered too: only
+  a node the service can silence joins, a driver past the hold budget is
+  silenced and told once, an idle service holds the line for no fire of
+  another, a silenced device turned back on is silenced again at the next
+  fire, a storm is charged to the sharers silenced or not, a driver whose
+  device keeps storming is ended while storms apart past the strike window
+  never end it, a release silences first, a silenced driver holds the line
+  for no later fire, and a wait set's take of a fire leaves the silence
+  standing.
+* `kernel/irq/tests/loom.rs` model-checks the sharing protocol under
+  `cargo xtask loom`: two sharers re-arming at once bring the line back, a
+  silence racing its driver's take is told once and keeps the silenced
+  count true, a fire landing as the service settles is judged by its own
+  instant, and a service going idle as its driver comes back brings the
+  line back.
 * `kernel/core::syscalls::tests` adds syscall-handler tests
   (mint / out-of-range / duplicate / forgery / timeout / pre-fired
   ready), an `exit_releases_every_irq_binding_owned_by_task` test
   asserting the `exit` ↔ `release_for` ordering, and
   `irq_wait_reports_a_quarantined_line_as_device_fault` proving a
   quarantined line fails the waiter closed with `DeviceFault` and
-  emits the `IRQ_LINE_QUARANTINED` audit record naming the line.
+  emits the `IRQ_LINE_QUARANTINED` audit record naming the line, with
+  `irq_wait_reports_a_silenced_sharer_and_audits_it` and
+  `waitset_wait_leaves_a_silenced_member_for_its_own_wait_to_tell` for a
+  silenced sharer; `kernel/core::waitq` proves the deferred wake silences
+  the sharers a storm was charged to before it wakes them.
 * `kernel/tairix-kernel::ioapic_controller` adds host tests for
   `program_pin`, `mask`, `unmask`, `read_pin_low`, multi-IO-APIC
   routing, the mask-before-wake ordering against a

@@ -615,14 +615,10 @@ pub(crate) fn verify_job(
     secret: &str,
 ) -> Result<VerifyJob, &'static str> {
     const UNHELD: &str = "The password could not be held.";
-    let mut held = WipedBuf::with_capacity(secret.len()).map_err(|_| UNHELD)?;
-    held.extend_zeroed(secret.len())
-        .ok_or(UNHELD)?
-        .copy_from_slice(secret.as_bytes());
     Ok(VerifyJob {
         account,
         username: String::from(username),
-        secret: held,
+        secret: WipedBuf::copied(secret.as_bytes()).ok_or(UNHELD)?,
     })
 }
 

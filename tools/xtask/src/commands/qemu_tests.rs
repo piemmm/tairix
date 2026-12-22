@@ -409,6 +409,18 @@ enum NetPeerMode {
     /// one, so a broken lease leaves the campaign unanswered and fails the
     /// run loud. The IPv4 analogue of [`Self::V6StaticEcho`].
     V4DhcpEcho,
+    /// The **Wi-Fi DHCPv4-server** peer (`plans/WIRELESS.md` W11): each
+    /// client hardware address is leased its own address, so the guest, which
+    /// joins two networks each from its own private address, takes a fresh
+    /// lease on the second. The guest pings the peer from each network; the
+    /// peer's verdict needs both clients acknowledged and each heard from at
+    /// the address it was leased.
+    V4WifiDhcpEcho,
+    /// [`Self::V4WifiDhcpEcho`] for the Wi-Fi desktop vertical
+    /// (`plans/WIRELESS.md` W13), whose guest joins one network through the
+    /// desktop and sends nothing of its own: the verdict needs one client
+    /// leased, which only a join that opened the radio's port can ask for.
+    V4WifiDhcpLease,
     /// A **DHCPv6-server** peer (the DHCP D4c vertical): the peer takes its
     /// own [`tairix_test_netstack_wire::DHCP6_SERVER_V6`] in the shared
     /// on-link `/64`, answers the guest's DHCPv6 `Solicit`/`Request` with an
@@ -796,6 +808,18 @@ enum FsDisk {
     /// pre-unlock, no console dialogue. The console stays the UART text
     /// console (no display/input driver).
     Dhcp6NetRootDisk,
+    /// The Wi-Fi vertical's encrypted-root layout (`plans/WIRELESS.md` W11):
+    /// the fixture radio in the virtio-net driver's place, and the standard
+    /// store plus a planted `network.conf`
+    /// ([`tairix_test_netstack_wire::WIFI_NETWORK_CONF_AARCH64`]) binding the
+    /// radio as a wireless interface addressed by DHCPv4. The console stays
+    /// the UART text console the script signs in on.
+    WifiNetRootDisk,
+    /// The Wi-Fi desktop vertical's layout (`plans/WIRELESS.md` W13): the
+    /// graphical world's keyboard and framebuffer drivers with the fixture
+    /// radio in the virtio-net driver's place, and the [`Self::WifiNetRootDisk`]
+    /// store, so the desktop's own Wi-Fi panel and join window join a network.
+    WifiDesktopRootDisk,
     /// The encrypted-root layout carrying the **standard** signed application
     /// store plus the signed **PL031 clock-chip** driver bundle and no other
     /// driver — the real-time-clock vertical's backing
@@ -1131,7 +1155,7 @@ const KEYBOARD_ONLY_ARMED_OCCURRENCES: u32 = 1;
 /// NIC: the virtio-net driver is a user-space driver and issues its own
 /// `irq_bind`, so keyboard, pointer and NIC raise the marker three times. The
 /// keyboard's own arming is among them, so waiting for the third never races it.
-const NETMAP_INPUT_ARMED_OCCURRENCES: u32 = AUTOLOAD_INPUT_ARMED_OCCURRENCES + 1;
+const NETWORKED_INPUT_ARMED_OCCURRENCES: u32 = AUTOLOAD_INPUT_ARMED_OCCURRENCES + 1;
 
 /// File-name suffix for the network map's single screendump — its window with
 /// the interface, subnet and gateway tiers drawn.
@@ -1806,6 +1830,50 @@ const TRACEROUTE_COMMAND_LINE: &str = "traceroute -n fe80::2\n";
 /// routers the peer plays, then the peer itself — up to whoever answered
 /// first there. Pinned to the shared wire identifiers by a unit test below.
 const TRACE_HOP_MARKERS: [&str; 3] = [" 1  fe80::a1", " 2  fe80::a2", " 3  fe80::2"];
+
+/// The Wi-Fi vertical's typed lines and the markers it waits for
+/// (`plans/WIRELESS.md` W11), pinned to the fixture radio's networks and the
+/// shared wire constants by a unit test below.
+const WIFI_SCAN_LINE: &str = "wifi scan\n";
+/// A row only a scan that heard the WPA3 network lists.
+const WIFI_SCAN_MARKER: &str = "wpa3-personal";
+const WIFI_CONNECT_WPA2_LINE: &str = "wifi connect home\n";
+const WIFI_WPA2_PROMPT: &str = "Passphrase for home: ";
+const WIFI_WPA2_PASSPHRASE_LINE: &str = "correct horse battery\n";
+const WIFI_WPA2_JOINED: &str = "wlan0: connected to home";
+const WIFI_CONNECT_WPA3_LINE: &str = "wifi connect office\n";
+const WIFI_WPA3_PROMPT: &str = "Passphrase for office: ";
+const WIFI_WPA3_PASSPHRASE_LINE: &str = "staple gun ink\n";
+const WIFI_WPA3_JOINED: &str = "wlan0: connected to office";
+/// The guest's ping of the DHCP server, typed once a network is joined: it
+/// waits for the network's lease, and its reply proves that lease both ways.
+const WIFI_PING_LINE: &str = "ping -n -c 1 -W 60 192.168.66.1\n";
+
+/// The Wi-Fi vertical's script: sign in, scan, join the WPA2 network and ping
+/// the peer from its lease, then the WPA3 network and the same from its own.
+/// Every step waits on the console's own output, which arrives in the order
+/// the shell ran what printed it.
+const WIFI_SERIAL: &[(&str, Duration, &str)] = &[
+    ("ARXFS passphrase: ", Duration::ZERO, UNLOCK_PASSPHRASE_LINE),
+    ("Username:", Duration::ZERO, SESSION_USERNAME_LINE),
+    ("Password", Duration::ZERO, SESSION_PASSWORD_LINE),
+    ("root@tairix ~% ", Duration::ZERO, WIFI_SCAN_LINE),
+    (WIFI_SCAN_MARKER, Duration::ZERO, ""),
+    ("root@tairix ~% ", Duration::ZERO, WIFI_CONNECT_WPA2_LINE),
+    (WIFI_WPA2_PROMPT, Duration::ZERO, WIFI_WPA2_PASSPHRASE_LINE),
+    (WIFI_WPA2_JOINED, Duration::ZERO, ""),
+    ("root@tairix ~% ", Duration::ZERO, WIFI_PING_LINE),
+    (PING_REPLY_MARKER, Duration::ZERO, ""),
+    ("root@tairix ~% ", Duration::ZERO, WIFI_CONNECT_WPA3_LINE),
+    (WIFI_WPA3_PROMPT, Duration::ZERO, WIFI_WPA3_PASSPHRASE_LINE),
+    (WIFI_WPA3_JOINED, Duration::ZERO, ""),
+    ("root@tairix ~% ", Duration::ZERO, WIFI_PING_LINE),
+    (PING_REPLY_MARKER, Duration::ZERO, ""),
+];
+
+/// The witness the Wi-Fi desktop vertical types its passphrase on: the join
+/// window on screen and taking its answers.
+const WIFI_JOIN_SHOWN_MARKER: &str = tairix_desktop_session::wifijoin::WIFI_JOIN_SHOWN_MESSAGE;
 
 /// The shell command line the `telnet` vertical types at the prompt: a session
 /// to the host peer's link-local address (`fe80::2`, formed from
@@ -6367,6 +6435,72 @@ static TESTS: &[QemuTest] = &[
         serial: &[],
         expect: Expect::Pass,
     },
+    // `plans/WIRELESS.md` W11: the Wi-Fi vertical. The `wifi-net-root` disk
+    // holds the fixture radio in the virtio-net driver's place, so devmgr
+    // hands its frames to netstack as `wlan0` and its control to wland; the
+    // script signs in, scans, joins the simulated WPA2 network and pings the
+    // DHCP peer from its lease, then joins the WPA3 one and does the same from
+    // a fresh lease. The peer's gate ends the run once it has leased both
+    // networks' private addresses and heard from each, and the script is done.
+    QemuTest {
+        package: "tairix-test-wifi-qemu-aarch64",
+        binary: "tairix-test-wifi-qemu-aarch64",
+        target: "aarch64-unknown-none",
+        cpus: 1,
+        timeout: Duration::from_secs(300),
+        ram_mib: None,
+        disk_sectors: None,
+        netstack_peer: NetPeerMode::V4WifiDhcpEcho,
+        display: Display::None,
+        crypto: false,
+        fs_disk: FsDisk::WifiNetRootDisk,
+        rtc_base: None,
+        keyboard: None,
+        typed_keys: &[],
+        screendumps: &[],
+        pointer_script: None,
+        bounded_pointer_script: false,
+        cpu: None,
+        serial: WIFI_SERIAL,
+        expect: Expect::Pass,
+    },
+    // `plans/WIRELESS.md` W13: the Wi-Fi desktop vertical. The graphical world
+    // with the fixture radio in the virtio-net driver's place: the pointer
+    // opens the Wi-Fi panel from the bar's network signal and chooses the WPA3
+    // network ([`wifi_desktop_pointer_script`]), and its passphrase is typed
+    // into the desktop's join window once it takes its answers. The peer's
+    // gate ends the run once it has leased that network's private address and
+    // the scripts are done.
+    QemuTest {
+        package: "tairix-test-wifi-desktop-qemu-aarch64",
+        binary: "tairix-test-wifi-desktop-qemu-aarch64",
+        target: "aarch64-unknown-none",
+        cpus: 1,
+        timeout: Duration::from_secs(300),
+        ram_mib: None,
+        disk_sectors: None,
+        netstack_peer: NetPeerMode::V4WifiDhcpLease,
+        display: Display::Ramfb,
+        crypto: false,
+        fs_disk: FsDisk::WifiDesktopRootDisk,
+        rtc_base: None,
+        keyboard: None,
+        typed_keys: &[
+            TypedStep::text(
+                AUTOLOAD_INPUT_KEY_MARKER,
+                NETWORKED_INPUT_ARMED_OCCURRENCES,
+                UNLOCK_PASSPHRASE_LINE,
+            ),
+            TypedStep::text(GREETER_READY_MARKER, 1, GREETER_LOGIN_DIALOGUE),
+            TypedStep::text(WIFI_JOIN_SHOWN_MARKER, 1, WIFI_WPA3_PASSPHRASE_LINE),
+        ],
+        screendumps: &[],
+        pointer_script: Some(wifi_desktop_pointer_script),
+        bounded_pointer_script: false,
+        cpu: None,
+        serial: &[],
+        expect: Expect::Pass,
+    },
     // `plans/TIMESYNC.md` TS-2: the live clock-establishment vertical.
     // `tairix-test-timed-qemu-aarch64` boots the *production* aarch64 pipeline
     // with the `time-net-root` disk: the net-only signed driver set, the
@@ -6979,6 +7113,35 @@ static TESTS: &[QemuTest] = &[
         serial: &[],
         expect: Expect::Pass,
     },
+    // `plans/WIRELESS.md` W11: the Wi-Fi vertical. The `wifi-net-root` disk
+    // holds the fixture radio in the virtio-net driver's place, so devmgr
+    // hands its frames to netstack as `wlan0` and its control to wland; the
+    // script signs in, scans, joins the simulated WPA2 network and pings the
+    // DHCP peer from its lease, then joins the WPA3 one and does the same from
+    // a fresh lease. The peer's gate ends the run once it has leased both
+    // networks' private addresses and heard from each, and the script is done.
+    QemuTest {
+        package: "tairix-test-wifi-qemu-x86-64",
+        binary: "tairix-test-wifi-qemu-x86-64",
+        target: X86_64_TARGET,
+        cpus: 1,
+        timeout: Duration::from_secs(300),
+        ram_mib: None,
+        disk_sectors: None,
+        netstack_peer: NetPeerMode::V4WifiDhcpEcho,
+        display: Display::None,
+        crypto: false,
+        fs_disk: FsDisk::WifiNetRootDisk,
+        rtc_base: None,
+        keyboard: None,
+        typed_keys: &[],
+        screendumps: &[],
+        pointer_script: None,
+        bounded_pointer_script: false,
+        cpu: None,
+        serial: WIFI_SERIAL,
+        expect: Expect::Pass,
+    },
     // `plans/NETWORK.md` N9b-3-2-β-2-ii-b-bond: the x86_64 bond-failover
     // live-config vertical — the virtio-**PCI** analogue of
     // `tairix-test-netstack-bond-qemu-aarch64`. It boots the *production*
@@ -7136,6 +7299,35 @@ static TESTS: &[QemuTest] = &[
         bounded_pointer_script: false,
         cpu: None,
         serial: &[],
+        expect: Expect::Pass,
+    },
+    // `plans/WIRELESS.md` W11: the Wi-Fi vertical. The `wifi-net-root` disk
+    // holds the fixture radio in the virtio-net driver's place, so devmgr
+    // hands its frames to netstack as `wlan0` and its control to wland; the
+    // script signs in, scans, joins the simulated WPA2 network and pings the
+    // DHCP peer from its lease, then joins the WPA3 one and does the same from
+    // a fresh lease. The peer's gate ends the run once it has leased both
+    // networks' private addresses and heard from each, and the script is done.
+    QemuTest {
+        package: "tairix-test-wifi-qemu-riscv64",
+        binary: "tairix-test-wifi-qemu-riscv64",
+        target: "riscv64gc-unknown-none-elf",
+        cpus: 1,
+        timeout: Duration::from_secs(420),
+        ram_mib: None,
+        disk_sectors: None,
+        netstack_peer: NetPeerMode::V4WifiDhcpEcho,
+        display: Display::None,
+        crypto: false,
+        fs_disk: FsDisk::WifiNetRootDisk,
+        rtc_base: None,
+        keyboard: None,
+        typed_keys: &[],
+        screendumps: &[],
+        pointer_script: None,
+        bounded_pointer_script: false,
+        cpu: None,
+        serial: WIFI_SERIAL,
         expect: Expect::Pass,
     },
     // `plans/DHCP.md` D4c: the live DHCPv6 vertical, one per Tier-1 arch — the
@@ -8253,7 +8445,7 @@ static TESTS: &[QemuTest] = &[
         typed_keys: &[
             TypedStep::text(
                 AUTOLOAD_INPUT_KEY_MARKER,
-                NETMAP_INPUT_ARMED_OCCURRENCES,
+                NETWORKED_INPUT_ARMED_OCCURRENCES,
                 UNLOCK_PASSPHRASE_LINE,
             ),
             TypedStep::text(GREETER_READY_MARKER, 1, GREETER_LOGIN_DIALOGUE),
@@ -10948,6 +11140,12 @@ pub(crate) struct StoreSet {
     /// The application/service bundles the DHCPv6 vertical plants: the shared
     /// set plus the planted DHCPv6 `network.conf` (no test-only bundle).
     dhcpv6_net_apps: &'static [AppStoreFile],
+    /// The Wi-Fi vertical's driver set: the fixture radio in the virtio-net
+    /// driver's place.
+    wifi_drivers: &'static [AppStoreFile],
+    /// The Wi-Fi vertical's application set: the shared set plus its planted
+    /// `network.conf`.
+    wifi_net_apps: &'static [AppStoreFile],
 }
 
 /// Resolve exactly the `/System`-store bundle sets `t` plants, cross-compiled
@@ -11029,7 +11227,9 @@ fn stores_for(ctx: &Context, t: &QemuTest) -> Result<StoreSet, String> {
         bond: bond_net_apps,
         dhcpv4: dhcp_net_apps,
         dhcpv6: dhcpv6_net_apps,
+        wifi: wifi_net_apps,
     } = net_config_stores(ctx, t, arch, profile)?;
+    let wifi_drivers = wifi_driver_store(ctx, t, arch, profile)?;
     let (device_apps, device_drivers) = device_stores(ctx, t, arch, profile)?;
     Ok(StoreSet {
         apps,
@@ -11054,6 +11254,8 @@ fn stores_for(ctx: &Context, t: &QemuTest) -> Result<StoreSet, String> {
         bond_net_apps,
         dhcp_net_apps,
         dhcpv6_net_apps,
+        wifi_drivers,
+        wifi_net_apps,
     })
 }
 
@@ -11069,6 +11271,8 @@ struct NetConfigStores {
     dhcpv4: &'static [AppStoreFile],
     /// The DHCPv6 set.
     dhcpv6: &'static [AppStoreFile],
+    /// The Wi-Fi set.
+    wifi: &'static [AppStoreFile],
 }
 
 /// The store sets that carry a **test-only fixture bundle**: the shared
@@ -11178,7 +11382,32 @@ fn net_config_stores(
             }
             _ => EMPTY,
         },
+        wifi: match t.fs_disk {
+            FsDisk::WifiNetRootDisk | FsDisk::WifiDesktopRootDisk => {
+                super::image_apps::wifi_net_store_files(ctx, arch, profile)?
+            }
+            _ => EMPTY,
+        },
     })
+}
+
+/// The Wi-Fi verticals' driver set: the simulated radio at virtio-net's store
+/// path, with the desktop's drivers beside it for the graphical vertical.
+fn wifi_driver_store(
+    ctx: &Context,
+    t: &QemuTest,
+    arch: PieArch,
+    profile: tairix_mkimage::ImageProfile,
+) -> Result<&'static [AppStoreFile], String> {
+    match t.fs_disk {
+        FsDisk::WifiNetRootDisk => {
+            super::image_drivers::wifi_driver_store_files(ctx, arch, profile)
+        }
+        FsDisk::WifiDesktopRootDisk => {
+            super::image_drivers::wifi_desktop_driver_store_files(ctx, arch, profile)
+        }
+        _ => Ok(&[]),
+    }
 }
 
 /// A device vertical's two extra store sets: the fixture bundle that drives
@@ -15773,6 +16002,108 @@ fn desktop_hover_pointer_script() -> Result<Vec<tairix_qemu::PointerStep>, Strin
     Ok(pen.steps())
 }
 
+/// The Wi-Fi desktop vertical's gestures (`plans/WIRELESS.md` W13): the bar's
+/// network signal once the bar speaks for the radio, then the WPA3 network's
+/// row once the panel it opens lists the networks around it.
+fn wifi_desktop_pointer_script() -> Result<Vec<tairix_qemu::PointerStep>, String> {
+    use tairix_desktop_session::wifi::{WIFI_PANEL_LISTED_MESSAGE, WIFI_RADIO_SHOWN_MESSAGE};
+    use tairix_qemu::MouseButton;
+
+    let scale = RECONSTRUCTION_SCALE;
+    let mut shell = reconstructed_shell(&[])?;
+    let taskbar = shell.session_mut().taskbar_mut();
+    let _ = taskbar.set_wifi(Some(modelled_radio()?), scale);
+    let signal = rect_centre(taskbar.layout(scale).notifications[0], "network signal")?;
+    // The panel the press opens, laid out by the bar's own router.
+    let mut input = tairix_taskbar::TaskbarInput::new();
+    let _ = input.handle(
+        tairix_input::InputEvent::PointerMoved { to: signal },
+        taskbar,
+        scale,
+        0,
+    );
+    let _ = input.handle(
+        tairix_input::InputEvent::PointerPressed {
+            button: tairix_input::PointerButton::Primary,
+        },
+        taskbar,
+        scale,
+        0,
+    );
+    let layout = taskbar
+        .wifi_layout(scale)
+        .ok_or("Wi-Fi desktop script: the panel did not open")?;
+    let wpa3 = tairix_test_wlansim_driver::WPA3_SSID.as_bytes();
+    let row = taskbar
+        .wifi()
+        .listed()
+        .iter()
+        .position(|network| network.ssid.as_bytes() == wpa3)
+        .and_then(|at| layout.rows.get(at))
+        .ok_or("Wi-Fi desktop script: the panel lists no WPA3 network")?;
+    let row = rect_centre(*row, "the WPA3 network's row")?;
+
+    let mut pen = PointerPen::pinned_at_origin(AUTOLOAD_DESKTOP_REVEALED_MARKER, ramfb_screen());
+    pen.click(WIFI_RADIO_SHOWN_MESSAGE, 1, MouseButton::Primary, signal);
+    pen.click(WIFI_PANEL_LISTED_MESSAGE, 1, MouseButton::Primary, row);
+    Ok(pen.steps())
+}
+
+/// The radio as the guest's bar shows it once the panel opens: on, joined to
+/// nothing, and hearing the fixture's access points as its radio does.
+fn modelled_radio() -> Result<tairix_taskbar::WifiState, String> {
+    use tairix_abi::wlan::{
+        signal_quality, BandSet, JoinFailure, JoinOutcome, SecurityClass, Ssid, WlanNetworkRecord,
+        WlanState, WlanStatus,
+    };
+    use tairix_test_wlanap::beacon::ApSecurity;
+
+    let mut iface = [0u8; tairix_abi::net_ipc::IF_NAME_LEN];
+    let alias = tairix_test_netstack_wire::WIFI_IFACE_ALIAS.as_bytes();
+    iface
+        .get_mut(..alias.len())
+        .ok_or("Wi-Fi desktop script: the interface alias is too long")?
+        .copy_from_slice(alias);
+    let networks = tairix_test_wlansim_driver::access_points()
+        .map_err(|errno| format!("Wi-Fi desktop script: the fixture's networks: {errno:?}"))?
+        .iter()
+        .map(|ap| {
+            Ok(WlanNetworkRecord {
+                ssid: Ssid::new(ap.ssid())
+                    .map_err(|errno| format!("Wi-Fi desktop script: a network name: {errno:?}"))?,
+                security: match ap.security {
+                    ApSecurity::Open => SecurityClass::Open,
+                    ApSecurity::Wpa2 | ApSecurity::Wpa2Protected => SecurityClass::Wpa2Personal,
+                    ApSecurity::Wpa3 { .. } => SecurityClass::Wpa3Personal,
+                    ApSecurity::Transition { .. } => SecurityClass::Wpa3Transition,
+                },
+                signal_dbm: ap.signal_dbm,
+                quality: signal_quality(ap.signal_dbm),
+                bands: BandSet::of(ap.channel.band()),
+                bss_count: 1,
+                known: false,
+                connected: false,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(tairix_taskbar::WifiState {
+        status: WlanStatus {
+            iface,
+            radio: true,
+            state: WlanState::Idle,
+            attempt: 0,
+            outcome: JoinOutcome::None,
+            failure: JoinFailure::None,
+            failure_code: 0,
+            link: None,
+            scans: 0,
+            asked: tairix_abi::wlan::AskedJoin::NONE,
+        },
+        networks: Ok(networks),
+        may_change: true,
+    })
+}
+
 /// A virtio GPU offering the ramfb console's mode, so one layout serves a
 /// desktop on either display.
 const VIRTIO_GPU: Display = Display::VirtioGpu {
@@ -18264,6 +18595,8 @@ fn fs_disk_image(t: &QemuTest, stores: &StoreSet) -> Result<Option<FsImage>, Str
         | FsDisk::BondNetRootDisk
         | FsDisk::DhcpNetRootDisk
         | FsDisk::Dhcp6NetRootDisk
+        | FsDisk::WifiNetRootDisk
+        | FsDisk::WifiDesktopRootDisk
         | FsDisk::AudioRootDisk
         | FsDisk::UsbAudioRootDisk
         | FsDisk::HdaAudioRootDisk
@@ -18301,6 +18634,8 @@ fn net_root_fs_disk_image(t: &QemuTest, stores: &StoreSet) -> Result<FsImage, St
         bond_net_apps,
         dhcp_net_apps,
         dhcpv6_net_apps,
+        wifi_drivers,
+        wifi_net_apps,
         ..
     } = stores;
     let (drivers, app_set, extension) = match t.fs_disk {
@@ -18330,6 +18665,8 @@ fn net_root_fs_disk_image(t: &QemuTest, stores: &StoreSet) -> Result<FsImage, St
         FsDisk::BondNetRootDisk => (net_only_drivers, bond_net_apps, "bond-net-root.img"),
         FsDisk::DhcpNetRootDisk => (net_only_drivers, dhcp_net_apps, "dhcp-net-root.img"),
         FsDisk::Dhcp6NetRootDisk => (net_only_drivers, dhcpv6_net_apps, "dhcp6-net-root.img"),
+        FsDisk::WifiNetRootDisk => (wifi_drivers, wifi_net_apps, "wifi-net-root.img"),
+        FsDisk::WifiDesktopRootDisk => (wifi_drivers, wifi_net_apps, "wifi-desktop-root.img"),
         FsDisk::RtcRootDisk => (rtc_drivers, apps, "rtc-root.img"),
         _ => unreachable!("net_root_fs_disk_image is called only for net-root disks"),
     };
@@ -18404,6 +18741,12 @@ fn spawn_net_peer(
         NetPeerMode::V6TelnetServer => super::netpeer::NetPeer::spawn_telnet(qemu_sock, peer_sock),
         NetPeerMode::V6StaticEcho => super::netpeer::NetPeer::spawn_static(qemu_sock, peer_sock),
         NetPeerMode::V4DhcpEcho => super::netpeer::NetPeer::spawn_dhcp(qemu_sock, peer_sock),
+        NetPeerMode::V4WifiDhcpEcho => {
+            super::netpeer::NetPeer::spawn_wifi_dhcp(qemu_sock, peer_sock)
+        }
+        NetPeerMode::V4WifiDhcpLease => {
+            super::netpeer::NetPeer::spawn_wifi_lease(qemu_sock, peer_sock)
+        }
         NetPeerMode::V6Dhcp6Echo => super::netpeer::NetPeer::spawn_dhcp6(qemu_sock, peer_sock),
         NetPeerMode::NtpServer => super::netpeer::NetPeer::spawn_ntp(qemu_sock, peer_sock),
         NetPeerMode::V4DhcpNtpServer => {
@@ -18863,6 +19206,8 @@ fn attach_net_peer(
                 NetPeerMode::V6LinkLocal
                     | NetPeerMode::V6StaticEcho
                     | NetPeerMode::V4DhcpEcho
+                    | NetPeerMode::V4WifiDhcpEcho
+                    | NetPeerMode::V4WifiDhcpLease
                     | NetPeerMode::V6Dhcp6Echo
             ) {
                 spec = spec.with_completion_gate(started.observer_gate());
@@ -19642,6 +19987,7 @@ mod tests {
             ("icon bar", appbar_pointer_script()),
             ("autoload desktop", autoload_desktop_pointer_script()),
             ("desktop hover", desktop_hover_pointer_script()),
+            ("Wi-Fi desktop", super::wifi_desktop_pointer_script()),
             ("picker delegation", filepick_pointer_script()),
             ("concurrent picks", super::filepicks_pointer_script()),
             ("hand-over", handover_pointer_script()),
@@ -21752,6 +22098,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The Wi-Fi vertical types the fixture radio's own networks and
+    /// passphrases, waits for `wifi`'s words for them, and pings the address
+    /// the peer serves from.
+    #[test]
+    fn the_wifi_script_names_the_fixture_networks() {
+        use tairix_test_wlansim_driver::{WPA2_PASSPHRASE, WPA2_SSID, WPA3_PASSPHRASE, WPA3_SSID};
+        let iface = tairix_test_netstack_wire::WIFI_IFACE_ALIAS;
+        for (connect, prompt, passphrase, joined, ssid, secret) in [
+            (
+                super::WIFI_CONNECT_WPA2_LINE,
+                super::WIFI_WPA2_PROMPT,
+                super::WIFI_WPA2_PASSPHRASE_LINE,
+                super::WIFI_WPA2_JOINED,
+                WPA2_SSID,
+                WPA2_PASSPHRASE,
+            ),
+            (
+                super::WIFI_CONNECT_WPA3_LINE,
+                super::WIFI_WPA3_PROMPT,
+                super::WIFI_WPA3_PASSPHRASE_LINE,
+                super::WIFI_WPA3_JOINED,
+                WPA3_SSID,
+                WPA3_PASSPHRASE,
+            ),
+        ] {
+            assert_eq!(connect, format!("wifi connect {ssid}\n"));
+            assert_eq!(prompt, format!("Passphrase for {ssid}: "));
+            assert_eq!(passphrase, format!("{secret}\n"));
+            assert_eq!(joined, format!("{iface}: connected to {ssid}"));
+        }
+        assert_eq!(
+            super::WIFI_SCAN_MARKER,
+            tairix_abi::wlan::SecurityClass::Wpa3Personal.as_str()
+        );
+        assert!(super::WIFI_PING_LINE
+            .contains(&format!(" {}\n", tairix_test_netstack_wire::DHCP_SERVER_V4)));
     }
 
     /// The `ping` vertical types the peer's own link-local address as its

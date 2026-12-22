@@ -46,6 +46,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use tairix_abi::driver::filesystem::{FilesystemRead, FilesystemSecurity};
+use tairix_abi::driver::firmware::{FIRMWARE_DIR, FIRMWARE_FILE_MAX};
 use tairix_abi::driver_store::SystemConfigFile;
 use tairix_abi::Errno;
 use tairix_drvhost::ImageSource;
@@ -152,6 +153,68 @@ where
     }
 }
 
+impl<F> SystemFileService<'_, F>
+where
+    F: FilesystemRead + FilesystemSecurity + ?Sized,
+{
+    /// Whether the bundle whose image is at `run` carries firmware: a
+    /// [`FIRMWARE_DIR`] directory beside it.
+    #[must_use]
+    pub fn has_firmware(&self, run: &str) -> bool {
+        let Some(dir) = firmware_dir(run) else {
+            return false;
+        };
+        let mut fs = self.fs.borrow_mut();
+        self.reader.is_directory(&mut **fs, self.store_root, &dir)
+    }
+
+    /// Append up to `len` bytes from `offset` of the firmware file `name` of
+    /// the bundle whose image is at `run`, answering the file's whole size.
+    /// `name` is one component the firmware protocol has already checked, so
+    /// the read stays inside that bundle's [`FIRMWARE_DIR`].
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::NotFound`] for a bundle path with no directory, or the
+    /// [`Errno`] the fail-closed read refused with.
+    pub fn read_firmware(
+        &self,
+        run: &str,
+        name: &str,
+        offset: u32,
+        len: u32,
+        buf: &mut Vec<u8>,
+    ) -> Result<u32, Errno> {
+        let mut path = firmware_dir(run).ok_or(Errno::NotFound)?;
+        path.push('/');
+        path.push_str(name);
+        let mut fs = self.fs.borrow_mut();
+        let size = self
+            .reader
+            .read_range(
+                &mut **fs,
+                self.store_root,
+                &path,
+                u64::from(FIRMWARE_FILE_MAX),
+                u64::from(offset),
+                len as usize,
+                buf,
+            )
+            .map_err(DriverImageError::to_errno)?;
+        u32::try_from(size).map_err(|_| Errno::LengthOutOfRange)
+    }
+}
+
+/// The firmware directory of the bundle whose image is at `run`.
+fn firmware_dir(run: &str) -> Option<String> {
+    let (dir, _) = run.rsplit_once('/')?;
+    let mut path = String::with_capacity(dir.len() + 1 + FIRMWARE_DIR.len());
+    path.push_str(dir);
+    path.push('/');
+    path.push_str(FIRMWARE_DIR);
+    Some(path)
+}
+
 impl<F> ImageSource for SystemFileService<'_, F>
 where
     F: FilesystemRead + FilesystemSecurity + ?Sized,
@@ -190,8 +253,8 @@ mod tests {
     #[test]
     fn list_store_walks_the_mounted_store_directory() {
         let mut fs = MockRootFs::new();
-        fs.add_file("/System/Drivers/input/kbd", b"K");
-        fs.add_file("/System/Drivers/storage/blk", b"B");
+        fs.add_file("/System/Drivers/input/kbd/Run", b"K");
+        fs.add_file("/System/Drivers/storage/blk/Run", b"B");
         let service =
             SystemFileService::open(&mut fs, "/System/Drivers").expect("root mount builds");
 
@@ -200,10 +263,54 @@ mod tests {
         assert_eq!(
             paths,
             vec![
-                String::from("/System/Drivers/input/kbd"),
-                String::from("/System/Drivers/storage/blk"),
+                String::from("/System/Drivers/input/kbd/Run"),
+                String::from("/System/Drivers/storage/blk/Run"),
             ],
             "every installed bundle path is discovered"
+        );
+    }
+
+    #[test]
+    fn a_bundles_firmware_is_read_in_ranges_from_beside_its_run_alone() {
+        let mut fs = MockRootFs::new();
+        fs.add_file("/System/Drivers/network/radio/Run", b"R");
+        fs.add_file(
+            "/System/Drivers/network/radio/Firmware/radio.bin",
+            b"0123456789",
+        );
+        fs.add_file("/System/Drivers/input/kbd/Run", b"K");
+        let service =
+            SystemFileService::open(&mut fs, "/System/Drivers").expect("root mount builds");
+        let radio = "/System/Drivers/network/radio/Run";
+        assert!(service.has_firmware(radio));
+        assert!(!service.has_firmware("/System/Drivers/input/kbd/Run"));
+
+        let mut buf = Vec::new();
+        assert_eq!(
+            service.read_firmware(radio, "radio.bin", 4, 3, &mut buf),
+            Ok(10)
+        );
+        assert_eq!(buf, b"456");
+        buf.clear();
+        assert_eq!(
+            service.read_firmware(radio, "radio.bin", 8, 100, &mut buf),
+            Ok(10)
+        );
+        assert_eq!(buf, b"89", "the end, not past it");
+        buf.clear();
+        assert_eq!(
+            service.read_firmware(radio, "radio.bin", 10, 1, &mut buf),
+            Ok(10)
+        );
+        assert!(buf.is_empty());
+        assert_eq!(
+            service.read_firmware(radio, "other.bin", 0, 1, &mut buf),
+            Err(Errno::NotFound)
+        );
+        assert_eq!(
+            service.read_firmware("/System/Drivers/input/kbd/Run", "radio.bin", 0, 1, &mut buf),
+            Err(Errno::NotFound),
+            "another bundle's firmware is not this one's"
         );
     }
 

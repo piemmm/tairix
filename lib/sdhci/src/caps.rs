@@ -12,6 +12,8 @@ const SPEC_3_00: u32 = 2;
 
 /// `CAPABILITIES[21]`: the host drives SD High Speed timing.
 const CAPS_HIGH_SPEED: u32 = 1 << 21;
+/// `CAPABILITIES[17:16]`: the longest block the host's buffer takes.
+const CAPS_MAX_BLOCK_SHIFT: u32 = 16;
 /// `CAPABILITIES[19]`: the host has an ADMA2 engine.
 const CAPS_ADMA2: u32 = 1 << 19;
 /// `CAPABILITIES_1[0]`: UHS-I SDR50.
@@ -31,6 +33,46 @@ const MAX_DIVIDER: u32 = 0x3FF;
 
 /// Widest power-of-two divisor a v2.00 host can select.
 const MAX_POWER_OF_TWO_DIVISOR: u32 = 256;
+
+/// What a controller's own registers misstate, which its driver states in
+/// their place.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct Quirks {
+    /// What the controller can do, in place of capability registers it does
+    /// not have or that misstate it.
+    pub capabilities: Option<StatedCaps>,
+    /// The High Speed enable stays clear: the controller runs the High Speed
+    /// clock without it and mis-samples with it set.
+    pub clear_high_speed_enable: bool,
+}
+
+/// What a driver states its controller can do; its base clock comes from the
+/// clock it is linked to.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct StatedCaps {
+    /// The longest block its buffer takes: 1024 or 2048, any other read as
+    /// the 512 every host takes.
+    pub max_block_len: u16,
+    /// It drives SD High Speed.
+    pub high_speed: bool,
+    /// It has an ADMA2 engine.
+    pub adma2: bool,
+}
+
+impl StatedCaps {
+    /// The capabilities word these state.
+    #[must_use]
+    pub const fn word(&self) -> u32 {
+        let block = match self.max_block_len {
+            2048 => 2,
+            1024 => 1,
+            _ => 0,
+        };
+        let high_speed = if self.high_speed { CAPS_HIGH_SPEED } else { 0 };
+        let adma2 = if self.adma2 { CAPS_ADMA2 } else { 0 };
+        block << CAPS_MAX_BLOCK_SHIFT | high_speed | adma2
+    }
+}
 
 /// What the controller's registers say it can do.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -88,6 +130,17 @@ impl HostCaps {
     #[must_use]
     pub const fn adma2(&self) -> bool {
         self.caps & CAPS_ADMA2 != 0
+    }
+
+    /// The longest block the host's buffer takes, in bytes: 512, 1024 or
+    /// 2048, the reserved encoding read as the 512 every host takes.
+    #[must_use]
+    pub const fn max_block_len(&self) -> u16 {
+        match (self.caps >> CAPS_MAX_BLOCK_SHIFT) & 0b11 {
+            1 => 1024,
+            2 => 2048,
+            _ => 512,
+        }
     }
 
     /// Whether the host signals UHS-I at 1.8 V; any UHS-I mode implies SDR12
@@ -171,21 +224,29 @@ pub fn sd_clock(base_hz: u32, target_hz: u32, divided: bool) -> Option<SdClock> 
 mod tests {
     use super::*;
 
-    /// The BCM2711 EMMC2 as a Raspberry Pi 4's registers read: SDHCI 3.00, a
-    /// 100 MHz base,
-    /// ADMA2, High Speed, DDR50, and SDR50 only with tuning.
-    fn bcm2711() -> HostCaps {
+    /// A controller reading SDHCI 3.00, a 100 MHz base, ADMA2, High Speed,
+    /// DDR50, and SDR50 only with tuning.
+    fn ddr50_host() -> HostCaps {
         HostCaps::decode(0x1002_0000, 0x45ee_6432, 0x0000_a525, 0x0008_0008)
     }
 
     #[test]
-    fn the_bcm2711_capabilities_decode_to_ddr50_without_tuning() {
-        let caps = bcm2711();
+    fn ddr50_capabilities_decode_without_tuning() {
+        let caps = ddr50_host();
         assert!(caps.divided_clock());
         assert_eq!(caps.base_clock_hz(), Some(100_000_000));
         assert!(caps.high_speed() && caps.adma2() && caps.uhs() && caps.ddr50());
         assert!(!caps.untuned_sdr50(), "its SDR50 needs tuning");
         assert_eq!(caps.max_current_330_ma(), 32);
+    }
+
+    #[test]
+    fn the_longest_block_is_read_from_its_field() {
+        let block = |field: u32| HostCaps::decode(0x0002_0000, field << 16, 0, 0).max_block_len();
+        assert_eq!(block(0), 512);
+        assert_eq!(block(1), 1024);
+        assert_eq!(block(2), 2048);
+        assert_eq!(block(3), 512, "reserved");
     }
 
     #[test]

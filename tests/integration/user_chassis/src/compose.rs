@@ -316,14 +316,15 @@ fn drive<V: Vertical>(board: Board) -> Result<(), Failure> {
     announce::<V>("the chassis is composing the production kernel");
     let frames = heap_pool(V::FRAMES).ok_or(Step::Frames)?.frames();
     let cpus = board.cpus;
-    let state = state(board)?;
     let audit = V::audit();
+    let sink: &'static Recorded = forever(Box::new(Recorded(audit)));
+    let state = state(board, sink)?;
     let watch = V::watch();
     let Services {
         kernel,
         wait,
         spawner,
-    } = services::<V>(&state, frames, forever(Box::new(Recorded(audit))), watch)?;
+    } = services::<V>(&state, frames, sink, watch)?;
     V::run(&Machine {
         sched: state.sched,
         arch: state.arch,
@@ -520,8 +521,8 @@ struct State {
 }
 
 /// [`State`] over `board`, in the order of `tairix_kernel_core::init`'s
-/// phases.
-fn state(board: Board) -> Result<State, Step> {
+/// phases, recording what it does to a line's sharers on `audit`.
+fn state(board: Board, audit: &'static (dyn Sink + Sync)) -> Result<State, Step> {
     let Board { arch, cpus, memory } = board;
     let arch = Arc::new(arch);
     let sched = Scheduler::new(SchedulerConfig::defaults_for(cpus), Arc::clone(&arch))
@@ -535,7 +536,7 @@ fn state(board: Board) -> Result<State, Step> {
     let irq: &'static IrqTable = forever(Box::new(IrqTable::new(routing.max_line)));
     arch.install_irq_dispatch(irq)
         .map_err(|_| Step::IrqDispatch)?;
-    tairix_kernel_core::waitq::install_irq_lines(irq);
+    tairix_kernel_core::waitq::install_irq_lines(irq, routing.controller, audit);
 
     let (reserve, _) = tairix_kernel_core::random::seeded_reserve(&arch).map_err(|_| Step::Seed)?;
     let rng: &'static RwLock<Box<dyn RandomReserve + Send + Sync>> = forever(Box::new(

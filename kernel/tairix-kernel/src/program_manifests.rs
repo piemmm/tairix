@@ -1735,6 +1735,16 @@ mod tests {
         CapabilityId::LOG_EMIT,
     ];
 
+    // The `wifi` command (plans/WIRELESS.md §7): the terminal, its Help/
+    // documents and a passphrase file, and `CAP_NET_ADMIN`, which only an
+    // administrator's run of it is granted.
+    const WIFI_TOOL_REQUEST: &[CapabilityId] = &[
+        CapabilityId::CONSOLE_WRITE,
+        CapabilityId::CONSOLE_READ,
+        CapabilityId::FS_ACCESS,
+        CapabilityId::NET_ADMIN,
+    ];
+
     /// Every store program's name, kind and embedded capability list, in the
     /// order discovery sorts them. PID 1 `init` is deliberately absent: it is
     /// the boot floor the boot path enters directly, never a store bundle.
@@ -1884,7 +1894,9 @@ mod tests {
         ("wc", ProgramKind::Command, FILE_TOOL_REQUEST),
         ("whoami", ProgramKind::Command, PURE_TOOL_REQUEST),
         ("widgets", ProgramKind::Application, WINDOWED_APP_REQUEST),
+        ("wifi", ProgramKind::Command, WIFI_TOOL_REQUEST),
         ("wintersun", ProgramKind::Application, WINTERSUN_REQUEST),
+        ("wland", ProgramKind::Service, tairix_users::WLAND_CEILING),
         ("yes", ProgramKind::Command, PURE_TOOL_REQUEST),
     ];
 

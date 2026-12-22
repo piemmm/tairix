@@ -175,6 +175,53 @@ pub(crate) fn choose_region(
     true
 }
 
+/// What the Wi-Fi country row offers first: no country's rules but those
+/// every country allows.
+const WORLDWIDE: &str = "Worldwide";
+
+/// The Wi-Fi country row's ladder over `civil`, holding `held`.
+fn country_ladder<'a>(
+    held: Option<&'a RegionCode>,
+    civil: Option<&'a CivilChoices>,
+) -> Ladder<'a, RegionCode> {
+    let offered = civil.map_or(&[][..], |civil| civil.regions.as_slice());
+    Ladder {
+        default: alloc::borrow::Cow::Borrowed(WORLDWIDE),
+        held: held.filter(|code| !offered.iter().any(|(_, offered)| offered == *code)),
+        offered,
+    }
+}
+
+/// The countries the Wi-Fi country row offers — *Worldwide*, then every
+/// region the zone store lists — and which the store's `held` code names.
+pub(crate) fn country_choices(
+    held: Option<[u8; 2]>,
+    civil: Option<&CivilChoices>,
+) -> (Vec<String>, usize) {
+    let held = held.and_then(region_code);
+    country_ladder(held.as_ref(), civil).choices(held.as_ref(), RegionCode::as_str)
+}
+
+/// The `wireless.country` spelling the country row's choice at `index`
+/// sets, or `None` for an index naming none.
+pub(crate) fn country_at(
+    index: usize,
+    held: Option<[u8; 2]>,
+    civil: Option<&CivilChoices>,
+) -> Option<String> {
+    let held = held.and_then(region_code);
+    country_ladder(held.as_ref(), civil)
+        .value(index)
+        .map(|choice| match choice {
+            Choice::Default => String::from(tairix_sysconfig::WORLD_COUNTRY),
+            Choice::Value(code) => String::from(code.as_str()),
+        })
+}
+
+fn region_code(code: [u8; 2]) -> Option<RegionCode> {
+    RegionCode::new(core::str::from_utf8(&code).ok()?)
+}
+
 /// The zone the account follows when it has chosen none: the `machine`'s
 /// own where the store holds it, else the store's default.
 fn machine_zone_label(civil: Option<&CivilChoices>, machine: Option<&ZoneName>) -> String {

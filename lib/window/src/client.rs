@@ -58,6 +58,7 @@ use tairix_abi::{Errno, ProcId};
 use tairix_geometry::{Point, Rect, Region};
 use tairix_input::wire::pointer_button_from_abi;
 use tairix_input::{InputEvent, PinchPhase};
+use tairix_util::sentence::sentence;
 
 use crate::clipboard::{self, Landing};
 use crate::server::{
@@ -455,24 +456,7 @@ pub(crate) fn notice_alert(
     headline: &str,
     reason: &str,
 ) -> Result<AlertSpec, Errno> {
-    AlertSpec::acknowledged(severity, headline, &alert_sentence(reason))
-}
-
-/// `reason` as the sentence an alert states it in: its first letter a capital
-/// and a full stop at its end. No reason stays none.
-#[must_use]
-pub fn alert_sentence(reason: &str) -> String {
-    let mut chars = reason.chars();
-    let Some(first) = chars.next() else {
-        return String::new();
-    };
-    let mut sentence = String::with_capacity(reason.len() + 1);
-    sentence.extend(first.to_uppercase());
-    sentence.push_str(chars.as_str());
-    if !sentence.ends_with(['.', '!', '?', '\u{2026}']) {
-        sentence.push('.');
-    }
-    sentence
+    AlertSpec::acknowledged(severity, headline, &sentence(reason))
 }
 
 /// The window-local [`Point`] a wire pointer event's `(x, y)` names.

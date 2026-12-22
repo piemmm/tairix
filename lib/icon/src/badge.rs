@@ -279,7 +279,7 @@ fn ink(kind: IconKind, placement: Placement, px_per_unit: f64) -> Option<VectorI
     let layers = symbol::layers(
         symbol::marks(kind)?,
         placement,
-        &Paint::Solid(INK),
+        INK,
         symbol::flatness_at(px_per_unit),
     )?;
     Some(VectorIcon::new(DESIGN, layers))

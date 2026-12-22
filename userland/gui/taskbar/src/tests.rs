@@ -90,7 +90,7 @@ fn pressured_renderer(gauge: &'static ReportedPressure) -> TaskbarRenderer {
 ///
 /// `None` for an extent no buffer can exist for, so a test asserting a surface
 /// draws is asserting the recipe reached it rather than that the heap obliged.
-fn painted(size: Rect, paint: impl FnOnce(&mut Surface, &[Rect])) -> Option<Surface> {
+pub(crate) fn painted(size: Rect, paint: impl FnOnce(&mut Surface, &[Rect])) -> Option<Surface> {
     let mut surface = Surface::new(size.width, size.height)?;
     paint(&mut surface, &[Rect::new(0, 0, size.width, size.height)]);
     Some(surface)
@@ -141,8 +141,9 @@ pub(crate) fn painted_library(
     if !bar.library().is_open() {
         return None;
     }
-    painted(bar.library_layout(scale).panel, |surface, rects| {
-        renderer.paint_library(bar, scale, surface, rects);
+    let layout = bar.library_layout(scale);
+    painted(layout.panel, |surface, rects| {
+        renderer.paint_library(bar, &layout, scale, surface, rects);
     })
 }
 
@@ -150,7 +151,7 @@ pub(crate) fn painted_library(
 fn painted_picker(renderer: &TaskbarRenderer, bar: &Taskbar, scale: Scale) -> Option<Surface> {
     let layout = bar.picker_layout(scale)?;
     painted(layout.panel, |surface, rects| {
-        renderer.paint_picker(bar, scale, surface, rects);
+        renderer.paint_picker(bar, &layout, scale, surface, rects);
     })
 }
 
@@ -162,7 +163,7 @@ fn painted_notifications(
 ) -> Option<Surface> {
     let layout = bar.notifications_layout(scale)?;
     painted(layout.panel, |surface, rects| {
-        renderer.paint_notifications(bar, scale, surface, rects);
+        renderer.paint_notifications(bar, &layout, scale, surface, rects);
     })
 }
 
@@ -170,7 +171,7 @@ fn painted_notifications(
 fn painted_readout(renderer: &TaskbarRenderer, bar: &Taskbar, scale: Scale) -> Option<Surface> {
     let layout = bar.tray_readout_layout(scale)?;
     painted(layout.panel, |surface, rects| {
-        renderer.paint_tray_readout(bar, scale, surface, rects);
+        renderer.paint_tray_readout(bar, &layout, scale, surface, rects);
     })
 }
 
@@ -182,7 +183,7 @@ fn painted_network_readout(
 ) -> Option<Surface> {
     let layout = bar.network_readout_layout(scale)?;
     painted(layout.panel, |surface, rects| {
-        renderer.paint_network_readout(bar, scale, surface, rects);
+        renderer.paint_network_readout(bar, &layout, scale, surface, rects);
     })
 }
 
@@ -7236,7 +7237,8 @@ fn taskbar_repaint_none_and_all_are_the_expected_extremes() {
             | TaskbarRepaint::NOTIFICATIONS
             | TaskbarRepaint::READOUT
             | TaskbarRepaint::SOUND
-            | TaskbarRepaint::NETWORK,
+            | TaskbarRepaint::NETWORK
+            | TaskbarRepaint::WIFI,
         TaskbarRepaint::ALL
     );
 }
@@ -7251,6 +7253,7 @@ fn taskbar_repaint_single_surface_constants_owe_only_that_surface() {
         TaskbarRepaint::READOUT,
         TaskbarRepaint::SOUND,
         TaskbarRepaint::NETWORK,
+        TaskbarRepaint::WIFI,
     ];
     for (index, named) in singles.iter().enumerate() {
         let surfaces = [
@@ -7261,6 +7264,7 @@ fn taskbar_repaint_single_surface_constants_owe_only_that_surface() {
             &named.readout,
             &named.sound,
             &named.network,
+            &named.wifi,
         ];
         for (at, surface) in surfaces.iter().enumerate() {
             assert_eq!(
@@ -7287,6 +7291,7 @@ fn taskbar_repaint_bit_or_composes_without_losing_either_side() {
             readout: Repaint::clean(),
             sound: Repaint::clean(),
             network: Repaint::clean(),
+            wifi: Repaint::clean(),
         }
     );
 
@@ -8057,7 +8062,7 @@ fn asking_for_the_system_menu_latches_nothing_the_bar_draws() {
 /// The bar only ever asks it for a *class* picture — a control carrying one of
 /// its own draws that instead and never reaches the lookup — so answering
 /// everything is answering the class tier.
-struct ClassArtwork(Surface);
+pub(crate) struct ClassArtwork(pub(crate) Surface);
 
 impl IconArtwork for ClassArtwork {
     fn artwork(&mut self, _request: IconRequest<'_>, _side: u32) -> Option<IconPicture<'_>> {
@@ -8068,7 +8073,7 @@ impl IconArtwork for ClassArtwork {
 /// A delivered batch naming each of `kinds`' shipped class masters at every
 /// side the bar could draw one at, built by driving a real desk so the test
 /// exercises the answer an embedder actually receives.
-fn landed_class_artwork(kinds: &[IconKind]) -> tairix_icon::Landed {
+pub(crate) fn landed_class_artwork(kinds: &[IconKind]) -> tairix_icon::Landed {
     let keys = tairix_hash::BuildSipHash13::with_seed(tairix_hash::HashSeed::from_words(7, 7));
     let mut desk = tairix_icon::ArtworkDesk::new(keys);
     for &kind in kinds {
@@ -8084,7 +8089,7 @@ fn landed_class_artwork(kinds: &[IconKind]) -> tairix_icon::Landed {
 
 /// The screen rectangles of every pixel that differs between two paints of
 /// the same bar, as one region — what a latch must cover.
-fn pixels_moved(before: &Surface, after: &Surface, frame: Rect) -> Vec<Point> {
+pub(crate) fn pixels_moved(before: &Surface, after: &Surface, frame: Rect) -> Vec<Point> {
     (frame.top()..frame.bottom())
         .flat_map(|y| (frame.left()..frame.right()).map(move |x| Point::new(x, y)))
         .filter(|p| pixel_at(before, frame, p.x, p.y) != pixel_at(after, frame, p.x, p.y))

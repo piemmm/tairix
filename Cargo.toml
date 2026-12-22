@@ -159,6 +159,7 @@ members = [
     "lib/sandbox",
     "lib/saver",
     "lib/scatter",
+    "lib/sdhci",
     "lib/seat",
     "lib/shaderir",
     "lib/shaders",
@@ -194,6 +195,9 @@ members = [
     "lib/wallpaper",
     "lib/wgsl",
     "lib/window",
+    "lib/wlan",
+    "lib/wlanchan",
+    "lib/wlanclient",
     "lib/writeback",
 
     # Drivers — display
@@ -226,6 +230,7 @@ members = [
     "drivers/bus/pcie_brcm",
     "drivers/bus/i2c/bcm2835",
     "drivers/bus/i2c/brcmstb",
+    "drivers/bus/sdio/sdhci",
     "drivers/bus/mailbox/vcmailbox",
     "drivers/bus/virtio",
     "drivers/bus/mmio",
@@ -273,6 +278,7 @@ members = [
     "drivers/sensor/bcm2711_thermal",
 
     # Drivers — network
+    "drivers/network/brcmfmac",
     "drivers/network/genet",
     "drivers/network/virtio_net",
     "drivers/network/virtio_net_driver",
@@ -395,6 +401,7 @@ members = [
     "userland/apps/wc",
     "userland/apps/whoami",
     "userland/apps/widgets",
+    "userland/apps/wifi",
     "userland/apps/yes",
     "userland/gui/wm",
     "userland/gui/taskbar",
@@ -414,6 +421,7 @@ members = [
     "userland/net/discoveryd",
     "userland/net/smbd",
     "userland/net/smbfs",
+    "userland/net/wland",
 
     # Userland — games. A leaf subtree: its crates compose each other and
     # `lib/*`, and nothing outside it may depend on them, so game code never
@@ -439,6 +447,7 @@ members = [
     # proptest, and filesystem-soak harnesses. A
     # dev-dependency of those harness crates only; never in a TAIRiX build.
     "tests/fuzzseed",
+    "tests/wlanap",
 
     # QEMU integration tests (Stage 2 deliverable; each is a freestanding
     # kernel binary built for `x86_64-tairix-none` and launched through
@@ -653,6 +662,11 @@ members = [
     "tests/integration/watchdog_qemu_aarch64",
     "tests/integration/framestats_program",
     "tests/integration/venus_check_program",
+    "tests/integration/wlansim_program",
+    "tests/integration/wifi_qemu_aarch64",
+    "tests/integration/wifi_desktop_qemu_aarch64",
+    "tests/integration/wifi_qemu_x86_64",
+    "tests/integration/wifi_qemu_riscv64",
     "tests/integration/v3d_check",
     "tests/integration/desktop_hover_qemu_aarch64",
     "tests/integration/shadercheck_program",

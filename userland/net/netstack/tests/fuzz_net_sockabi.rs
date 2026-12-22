@@ -21,11 +21,13 @@
 //! the same seeded stream until `TAIRIX_FUZZ_BUDGET_SECS` elapses under
 //! `cargo xtask fuzz`.
 
-use tairix_abi::driver::net::{DeviceFacts, LinkState, MacAddress, McastFilter, NetOffloads};
+use tairix_abi::driver::net::{
+    Attachment, DeviceFacts, LinkMedium, LinkState, MacAddress, McastFilter, NetOffloads,
+};
 use tairix_abi::net::{
     decode_socket_reply, SocketAddr, SocketLinkEvent, SocketRequest, SocketType,
 };
-use tairix_abi::net_ipc::{NetAddrFamily, NetIfKind, IF_NAME_LEN};
+use tairix_abi::net_ipc::{NetAddrFamily, IF_NAME_LEN};
 use tairix_abi::reply::decode_status_reply;
 use tairix_abi::Errno;
 use tairix_abi::{
@@ -33,15 +35,15 @@ use tairix_abi::{
 };
 use tairix_fuzzseed::Prng;
 use tairix_log::{Event, Sink};
-use tairix_net::iface::TempAddrSource;
+use tairix_net::iface::RandomSource;
 use tairix_netstack::{Caller, Netstack, ServedCall, SocketService};
 
-/// A fixed temporary-address source: this harness exercises the socket
-/// serve path, not privacy addresses, so the engine never consults it.
+/// A constant randomness source: this harness exercises the socket serve
+/// path, which needs nothing unpredictable.
 #[derive(Debug)]
-struct FixedTempSource;
+struct FixedRandom;
 
-impl TempAddrSource for FixedTempSource {
+impl RandomSource for FixedRandom {
     fn fill_random(&mut self, out: &mut [u8]) {
         out.fill(0xA5);
     }
@@ -60,11 +62,14 @@ impl Sink for NullSink {
 fn facts() -> DeviceFacts {
     DeviceFacts {
         mac: MacAddress([0x02, 0xAA, 0, 0, 0, 1]),
+        medium: LinkMedium::Ethernet,
+        permanent: MacAddress([0x02, 0xAA, 0, 0, 0, 1]),
+        attachment: Attachment::default(),
         mtu: 1500,
         link: LinkState::Up,
         offloads: NetOffloads::empty(),
         rx_queues: 1,
-        max_tx_frame: 1500 + tairix_abi::driver::net::ETHERNET_HEADER_LEN,
+        max_tx_frame: tairix_abi::driver::net::ETHERNET_FRAME_LEN,
         multicast_filter: McastFilter::Unfiltered,
     }
 }
@@ -102,13 +107,13 @@ fn caller(net: bool, proc_byte: u8) -> Caller {
 
 fn routed_stack() -> Netstack {
     let mut stack = Netstack::new(
-        Box::new(|| Box::new(FixedTempSource) as Box<dyn TempAddrSource>),
+        Box::new(|| Box::new(FixedRandom) as Box<dyn RandomSource>),
         Box::new(|| Box::new(|| 0u32) as Box<dyn FnMut() -> u32>),
         tairix_hash::HashSeed::from_words(0xF10E_5EED_0000_0001, 0xF10E_5EED_0000_0002),
     );
     let now = Duration64::from_secs(0);
     stack
-        .add_interface(if_name(), NetIfKind::Ethernet, facts(), [0; 8], 7, 0, now)
+        .add_interface(if_name(), facts(), 0, now)
         .expect("add interface");
     let mut addr = [0u8; 16];
     addr[..4].copy_from_slice(&[10, 0, 2, 15]);
@@ -225,7 +230,7 @@ fn flip(
     room: usize,
     now: Duration64,
 ) {
-    stack.on_member_link_change(if_name(), link, now);
+    stack.on_link_change(if_name(), link, now);
     stack.publish_links();
     let links = stack.links().to_vec();
     let mut landed = 0;

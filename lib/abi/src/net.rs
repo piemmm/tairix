@@ -1415,8 +1415,7 @@ impl<'a> SocketDelivery<'a> {
     /// [`Errno::BadMagic`] for one that is neither, or the chosen decoder's
     /// refusal.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, Errno> {
-        let magic = bytes.get(..4).ok_or(Errno::BufferTooSmall)?;
-        match read_u32(magic, 0) {
+        match crate::le::read_magic(bytes)? {
             SOCKET_DATAGRAM_MAGIC => SocketDatagram::parse(bytes).map(Self::Datagram),
             SOCKET_LINK_MAGIC => SocketLinkEvent::parse(bytes).map(Self::Link),
             _ => Err(Errno::BadMagic),

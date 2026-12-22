@@ -429,6 +429,22 @@ pub const SMBD_CEILING: &[CapabilityId] = &[
     CapabilityId::LOG_EMIT,
 ];
 
+/// The `wland` wireless service account's grant ceiling: serve the reserved
+/// wireless rendezvous, drive each radio's control channel, keep its own
+/// store of the networks the machine joins, and emit its audit records —
+/// nothing more.
+///
+/// It enforces `CAP_NET_ADMIN` against its callers and never holds it: it
+/// configures no interface and binds no socket, the network stack following
+/// the radio's link on its own. Compromising it yields the radios and the
+/// passphrases it keeps.
+pub const WLAND_CEILING: &[CapabilityId] = &[
+    CapabilityId::IPC_BIND_PRIVILEGED,
+    CapabilityId::NET_RAW,
+    CapabilityId::FS_ACCESS,
+    CapabilityId::LOG_EMIT,
+];
+
 /// The `journald` journal service account's grant ceiling: serve the reserved
 /// log ingress, write each stream's segments under `/System/Logs`, and read
 /// the installation identity they are sealed under — nothing more.
@@ -656,6 +672,16 @@ mod tests {
         assert_eq!(THERMALD_CEILING.len(), 4);
         assert_eq!(SMBFS_CEILING.len(), 5);
         assert_eq!(SMBD_CEILING.len(), 6);
+        assert_eq!(WLAND_CEILING.len(), 4);
+        let wland = capability_set(WLAND_CEILING);
+        for cap in [
+            CapabilityId::NET_ADMIN,
+            CapabilityId::NET,
+            CapabilityId::PROC_SPAWN,
+            CapabilityId::SANDBOX_SPAWN,
+        ] {
+            assert!(!wland.contains(cap), "{cap:?} must stay off wland");
+        }
         // The file server reaches a share only through its opener, as the
         // signed-in account: it opens no file and mounts nothing itself.
         let smbd = capability_set(SMBD_CEILING);

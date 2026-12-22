@@ -216,7 +216,16 @@ where
     };
     let path = Path::parse(file.path)?;
     let mut buf = alloc::vec::Vec::new();
-    vfs.read_bounded_via_secured(&cred, &path, fs, file.max_len as u64, usize::MAX, &mut buf)?;
+    vfs.read_bounded_via_secured(
+        &cred,
+        &path,
+        fs,
+        tairix_abi::fs::FinalLink::Follow,
+        file.max_len as u64,
+        0,
+        usize::MAX,
+        &mut buf,
+    )?;
     Ok(buf)
 }
 

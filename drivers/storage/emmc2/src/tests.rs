@@ -13,9 +13,12 @@ use crate::mock::{MockSdhci, ModelHost, STATE_STBY, STORE_BLOCKS};
 use tairix_abi::driver::block::Block;
 use tairix_abi::driver::dma::{DmaHost, DmaSlab};
 use tairix_abi::driver::timing::{CompletionWait, Delay};
+use tairix_abi::driver::CompletionSignal;
 use tairix_abi::driver::DriverKind;
 use tairix_abi::HwMatchKey;
 use tairix_abi::{CapabilityId, MmioMapError, MmioMapper, RegisterWindow};
+use tairix_sdhci::engine::Fault;
+use tairix_sdhci::host::WaitEnd;
 
 const BS: usize = BLOCK_SIZE as usize;
 
@@ -87,9 +90,76 @@ fn interrupt_driven_read_parks_until_the_controller_signals() {
 }
 
 #[test]
-fn bring_up_enables_the_completion_interrupt_signal() {
-    let dev = open(MockSdhci::healthy(7));
-    assert_eq!(dev.host().card().irpt_en, regs::INT_SIGNAL_ENABLE);
+fn a_wait_says_the_controller_stopped_asserting_once_it_cleared_what_it_waited_for() {
+    // A line the controller shares delivers another device's interrupt while
+    // it is idle only once the engine says so, which is after the clear.
+    let mut mock = MockSdhci::healthy_deferred(7);
+    mock.fill_block(5, 0x20);
+    let mut dev = open(mock);
+    let before = dev.host().card().serviced.0;
+    let mut buf = [0u8; BS];
+    dev.read_blocks(5, &mut buf).expect("read");
+    let (said, status) = dev.host().card().serviced;
+    assert!(said > before, "said for every wait");
+    assert_eq!(
+        status & regs::INT_DATA_DONE,
+        0,
+        "with the completion cleared"
+    );
+
+    // A controller that never signals is said to be done with as well: the
+    // engine fails the wait closed and holds the line from no one.
+    let mut silent = MockSdhci::healthy_deferred(7);
+    silent.fill_block(5, 0x20);
+    let mut dev = open(silent);
+    dev.host_mut().card_mut().silent = true;
+    let before = dev.host().card().serviced.0;
+    assert!(dev.read_blocks(5, &mut buf).is_err());
+    assert!(dev.host().card().serviced.0 > before);
+}
+
+/// Between requests the controller raises nothing and its host idles, so
+/// the line it shares holds up no other device's interrupt; each request
+/// turns the completion sources on for its commands and off again.
+#[test]
+fn between_requests_the_controller_raises_nothing_and_idles() {
+    let mut dev = open(MockSdhci::healthy(7));
+    {
+        let card = dev.host().card();
+        assert_eq!(card.irpt_en, 0, "bring-up leaves the sources off");
+        assert!(card.idle, "and the host idling");
+        assert!(
+            card.irpt_en_at_command
+                .iter()
+                .all(|&enables| enables == regs::INT_SIGNAL_ENABLE),
+            "every bring-up command signalled"
+        );
+    }
+
+    dev.host_mut().card_mut().irpt_en_at_command.clear();
+    let mut buf = [0u8; 512];
+    dev.read_blocks(0, &mut buf).unwrap();
+    {
+        let card = dev.host().card();
+        assert!(!card.irpt_en_at_command.is_empty());
+        assert!(
+            card.irpt_en_at_command
+                .iter()
+                .all(|&enables| enables == regs::INT_SIGNAL_ENABLE),
+            "a request's commands signal"
+        );
+        assert_eq!(card.irpt_en, 0, "and it idles again after");
+        assert!(card.idle);
+    }
+
+    // A failed request idles too.
+    let mut silent = MockSdhci::healthy_deferred(7);
+    silent.fill_block(5, 0x20);
+    let mut dev = open(silent);
+    dev.host_mut().card_mut().silent = true;
+    assert!(dev.read_blocks(5, &mut buf).is_err());
+    assert_eq!(dev.host().card().irpt_en, 0);
+    assert!(dev.host().card().idle);
 }
 
 #[test]
@@ -177,7 +247,7 @@ fn a_silent_controller_fails_closed_instead_of_hanging() {
 fn a_command_error_fails_the_transfer_closed() {
     for (index, write) in [(17, false), (24, true)] {
         let mut dev = open(MockSdhci::healthy(7));
-        dev.host.card_mut().error_on_index = Some(index);
+        dev.host_mut().card_mut().error_on_index = Some(index);
         let mut block = [0u8; BS];
         let result = if write {
             dev.write_blocks(0, &block)
@@ -223,13 +293,13 @@ fn every_write_is_confirmed_by_the_cards_status() {
             MockSdhci::healthy(7)
         };
         let mut dev = open(mock);
-        dev.host.card_mut().commands.clear();
+        dev.host_mut().card_mut().commands.clear();
         dev.write_blocks(0, &[0u8; BS]).expect("single write");
         dev.write_blocks(0, &[0u8; 2 * BS]).expect("multi write");
         let mut buf = [0u8; 2 * BS];
         dev.read_blocks(0, &mut buf).expect("read");
         assert_eq!(
-            dev.host.card_mut().command_indices(),
+            dev.host_mut().card_mut().command_indices(),
             [24, 13, 25, 13, 18],
             "dma {dma}: a write's status is collected, a read's is not"
         );
@@ -240,16 +310,16 @@ fn every_write_is_confirmed_by_the_cards_status() {
 fn a_write_the_card_could_not_program_fails_closed() {
     let mut dev = open(MockSdhci::healthy(7));
     // Write protection violated: the card says so in the status after it.
-    dev.host.card_mut().pending_status_errors = 1 << 26;
+    dev.host_mut().card_mut().pending_status_errors = 1 << 26;
     assert_eq!(
         dev.write_blocks(0, &[0u8; BS]),
         Err(DriverError::DeviceFault)
     );
-    dev.host.card_mut().commands.clear();
+    dev.host_mut().card_mut().commands.clear();
     dev.write_blocks(0, &[0u8; BS])
         .expect("the error was read and cleared");
     assert_eq!(
-        dev.host.card_mut().command_indices(),
+        dev.host_mut().card_mut().command_indices(),
         [13, 24, 13],
         "the card whose write failed is asked its state first"
     );
@@ -258,19 +328,22 @@ fn a_write_the_card_could_not_program_fails_closed() {
 #[test]
 fn a_programming_card_is_awaited_before_the_write_returns() {
     let mut dev = open(MockSdhci::healthy(7));
-    dev.host.card_mut().card_state = command::STATE_PRG;
-    dev.host.card_mut().commands.clear();
-    let parks = dev.host.card_mut().await_calls;
+    dev.host_mut().card_mut().card_state = command::STATE_PRG;
+    dev.host_mut().card_mut().commands.clear();
+    let parks = dev.host_mut().card_mut().await_calls;
     dev.write_blocks(0, &[0u8; BS]).expect("write");
-    assert_eq!(dev.host.card_mut().command_indices(), [24, 13, 13, 13]);
-    let busy = dev.host.card_mut().commands[2];
+    assert_eq!(
+        dev.host_mut().card_mut().command_indices(),
+        [24, 13, 13, 13]
+    );
+    let busy = dev.host_mut().card_mut().commands[2];
     assert_eq!(
         (busy >> regs::CMD_RESP_TYPE_SHIFT) & 0b11,
         regs::RESP_48_BUSY,
         "the second ask waits on the card's busy"
     );
     assert!(
-        dev.host.card_mut().await_calls > parks,
+        dev.host_mut().card_mut().await_calls > parks,
         "the busy ended on the interrupt"
     );
 }
@@ -279,10 +352,10 @@ fn a_programming_card_is_awaited_before_the_write_returns() {
 fn a_transfer_the_card_reports_failed_is_failed() {
     // Out of range, reported in the read command's own status.
     let mut dev = open(MockSdhci::healthy(7));
-    dev.host.card_mut().r1_errors_on = Some((18, 1 << 31));
+    dev.host_mut().card_mut().r1_errors_on = Some((18, 1 << 31));
     let mut buf = [0u8; 2 * BS];
     assert_eq!(dev.read_blocks(0, &mut buf), Err(DriverError::DeviceFault));
-    assert_aborted_after_the_line_reset(&dev.host.card());
+    assert_aborted_after_the_line_reset(&dev.host_mut().card());
 }
 
 #[test]
@@ -294,12 +367,12 @@ fn multi_block_transfers_announce_their_length_when_the_card_takes_cmd23() {
     dev.write_blocks(4, &buf[..2 * BS]).expect("write");
     dev.read_blocks(9, &mut buf[..BS]).expect("single read");
     assert_eq!(
-        dev.host.card_mut().counted,
+        dev.host_mut().card_mut().counted,
         [3, 2],
         "a single block needs no count"
     );
     assert!(
-        dev.host.card_mut().stops.is_empty(),
+        dev.host_mut().card_mut().stops.is_empty(),
         "nothing needed stopping"
     );
 }
@@ -310,12 +383,12 @@ fn a_card_without_cmd23_has_its_transfers_stopped() {
     mock.scr[3] &= !0x02;
     let mut dev = open(mock);
     assert!(!dev.link().counted_transfers);
-    dev.host.card_mut().commands.clear();
+    dev.host_mut().card_mut().commands.clear();
     let mut buf = [0u8; 2 * BS];
     dev.read_blocks(0, &mut buf).expect("read");
-    let read = dev.host.card_mut().commands[0];
+    let read = dev.host_mut().card_mut().commands[0];
     assert_eq!(read & (0b11 << 2), regs::TM_AUTO_CMD12);
-    assert!(dev.host.card_mut().counted.is_empty());
+    assert!(dev.host_mut().card_mut().counted.is_empty());
 }
 
 #[test]
@@ -326,7 +399,7 @@ fn a_transfer_longer_than_one_command_is_split_on_the_pio_path() {
     mock.fill_block(0, 0x11);
     mock.fill_block(blocks - 1, 0x77);
     let mut dev = open(mock);
-    dev.host.card_mut().commands.clear();
+    dev.host_mut().card_mut().commands.clear();
     let mut buf = vec![0u8; blocks * BS];
     dev.read_blocks(0, &mut buf).expect("read");
     assert_eq!(&buf[..BS], MockSdhci::expected_block(0x11).as_slice());
@@ -335,14 +408,14 @@ fn a_transfer_longer_than_one_command_is_split_on_the_pio_path() {
         MockSdhci::expected_block(0x77).as_slice()
     );
     let full = u32::try_from(MAX_BLOCKS_PER_COMMAND).expect("fits");
-    assert_eq!(dev.host.card_mut().counted, [full, 2]);
+    assert_eq!(dev.host_mut().card_mut().counted, [full, 2]);
 }
 
 #[test]
 fn a_failed_multi_block_pio_transfer_is_aborted_after_the_line_reset() {
     for (index, write) in [(18, false), (25, true)] {
         let mut dev = open(MockSdhci::healthy(7));
-        dev.host.card_mut().error_on_index = Some(index);
+        dev.host_mut().card_mut().error_on_index = Some(index);
         let mut buf = [0u8; 2 * BS];
         let result = if write {
             dev.write_blocks(0, &buf)
@@ -350,7 +423,7 @@ fn a_failed_multi_block_pio_transfer_is_aborted_after_the_line_reset() {
             dev.read_blocks(0, &mut buf)
         };
         assert_eq!(result, Err(DriverError::TimedOut));
-        assert_aborted_after_the_line_reset(&dev.host.card());
+        assert_aborted_after_the_line_reset(&dev.host_mut().card());
     }
 }
 
@@ -358,7 +431,7 @@ fn a_failed_multi_block_pio_transfer_is_aborted_after_the_line_reset() {
 fn a_failed_single_block_transfer_resets_the_lines_but_is_not_aborted() {
     for failing in [17, 24] {
         let mut dev = open(MockSdhci::healthy(7));
-        dev.host.card_mut().error_on_index = Some(failing);
+        dev.host_mut().card_mut().error_on_index = Some(failing);
         let mut block = [0u8; BS];
         let failed = if failing == 17 {
             dev.read_blocks(0, &mut block)
@@ -367,11 +440,14 @@ fn a_failed_single_block_transfer_resets_the_lines_but_is_not_aborted() {
         };
         assert_eq!(failed, Err(DriverError::TimedOut));
         assert_eq!(
-            dev.host.card_mut().line_resets,
+            dev.host_mut().card_mut().line_resets,
             1,
             "the failure reset the lines"
         );
-        assert!(dev.host.card_mut().stops.is_empty(), "no abort was sent");
+        assert!(
+            dev.host_mut().card_mut().stops.is_empty(),
+            "no abort was sent"
+        );
     }
 }
 
@@ -422,10 +498,10 @@ fn dma_that_lands_data_anywhere_but_the_staging_is_abandoned_at_bring_up() {
             "even a block of zeroes is told apart from staging that was never written"
         );
         assert_eq!(
-            dev.host.card_mut().control0 & regs::CONTROL0_DMA_SELECT_MASK,
+            dev.host_mut().card_mut().control0 & regs::CONTROL0_DMA_SELECT_MASK,
             0
         );
-        dev.host.card_mut().fill_block(2, 0x24);
+        dev.host_mut().card_mut().fill_block(2, 0x24);
         let mut buf = [0u8; BS];
         dev.read_blocks(2, &mut buf)
             .expect("reads over the data port");
@@ -460,7 +536,7 @@ fn dma_read_publishes_the_table_and_data_then_consumes_the_data() {
     let mut mock = MockSdhci::healthy_dma(7, STORE_BLOCKS);
     mock.fill_block(3, 0x40);
     let mut dev = open(mock);
-    dev.host.card_mut().dma_syncs.clear();
+    dev.host_mut().card_mut().dma_syncs.clear();
     let mut buf = [0u8; BS];
     dev.read_blocks(3, &mut buf).expect("dma read");
     assert_eq!(buf.as_slice(), MockSdhci::expected_block(0x40).as_slice());
@@ -480,7 +556,7 @@ fn a_dma_transfer_longer_than_the_staging_is_split_and_reassembled() {
     let mut mock = MockSdhci::healthy_dma(0, total + 8);
     mock.fill_blocks(0, total, 0x01);
     let mut dev = open(mock);
-    dev.host.card_mut().dma_syncs.clear();
+    dev.host_mut().card_mut().dma_syncs.clear();
     let mut buf = vec![0u8; total * BS];
     dev.read_blocks(0, &mut buf).expect("dma read");
     for n in 0..total {
@@ -531,7 +607,7 @@ fn a_sensitive_transfer_leaves_no_copy_in_the_staging() {
     dev.read_blocks_with_class(0, &mut buf, BufferClass::NonSensitive)
         .expect("ordinary read");
     assert!(
-        dev.host.card_mut().dma_data[..2 * BS]
+        dev.host_mut().card_mut().dma_data[..2 * BS]
             .iter()
             .any(|&b| b != 0),
         "an ordinary read's staging is left"
@@ -540,24 +616,28 @@ fn a_sensitive_transfer_leaves_no_copy_in_the_staging() {
     dev.read_blocks_with_class(0, &mut buf, BufferClass::Sensitive)
         .expect("sensitive read");
     assert_eq!(&buf[..BS], MockSdhci::expected_block(0x5A).as_slice());
-    assert!(dev.host.card_mut().dma_data[..2 * BS]
+    assert!(dev.host_mut().card_mut().dma_data[..2 * BS]
         .iter()
         .all(|&b| b == 0));
     assert_eq!(
-        dev.host.card_mut().dma_syncs.last(),
+        dev.host_mut().card_mut().dma_syncs.last(),
         Some(&(DmaArea::Data, 0, 2 * BS))
     );
 
     let secret = [0xC3u8; BS];
     dev.write_blocks_with_class(4, &secret, BufferClass::Sensitive)
         .expect("sensitive write");
-    assert!(dev.host.card_mut().dma_data[..BS].iter().all(|&b| b == 0));
-    dev.host.card_mut().error_on_index = Some(24);
+    assert!(dev.host_mut().card_mut().dma_data[..BS]
+        .iter()
+        .all(|&b| b == 0));
+    dev.host_mut().card_mut().error_on_index = Some(24);
     assert!(dev
         .write_blocks_with_class(4, &secret, BufferClass::Sensitive)
         .is_err());
     assert!(
-        dev.host.card_mut().dma_data[..BS].iter().all(|&b| b == 0),
+        dev.host_mut().card_mut().dma_data[..BS]
+            .iter()
+            .all(|&b| b == 0),
         "a failed one too"
     );
 }
@@ -567,15 +647,15 @@ fn a_failed_dma_transfer_resets_the_lines_before_the_staging_is_reused() {
     let mut mock = MockSdhci::healthy_dma(7, STORE_BLOCKS);
     mock.fill_blocks(0, 1, 0x30);
     let mut dev = open(mock);
-    dev.host.card_mut().error_on_index = Some(17);
+    dev.host_mut().card_mut().error_on_index = Some(17);
     let mut buf = [0u8; BS];
     assert_eq!(dev.read_blocks(0, &mut buf), Err(DriverError::TimedOut));
-    assert_eq!(dev.host.card_mut().line_resets, 1);
+    assert_eq!(dev.host_mut().card_mut().line_resets, 1);
     assert!(
-        dev.host.card_mut().stops.is_empty(),
+        dev.host_mut().card_mut().stops.is_empty(),
         "a single block is not aborted"
     );
-    dev.host.card_mut().error_on_index = None;
+    dev.host_mut().card_mut().error_on_index = None;
     dev.read_blocks(0, &mut buf)
         .expect("the controller recovered, so the staging is reused");
     assert_eq!(buf.as_slice(), MockSdhci::expected_block(0x30).as_slice());
@@ -584,17 +664,17 @@ fn a_failed_dma_transfer_resets_the_lines_before_the_staging_is_reused() {
 #[test]
 fn a_controller_that_will_not_recover_is_handed_the_staging_no_more() {
     let mut dev = open(MockSdhci::healthy_dma(7, STORE_BLOCKS));
-    let withheld = alloc::rc::Rc::clone(&dev.host.card_mut().withheld);
-    dev.host.card_mut().error_on_index = Some(17);
-    dev.host.card_mut().lines_stuck = true;
+    let withheld = alloc::rc::Rc::clone(&dev.host_mut().card_mut().withheld);
+    dev.host_mut().card_mut().error_on_index = Some(17);
+    dev.host_mut().card_mut().lines_stuck = true;
     let mut buf = [0u8; BS];
     assert_eq!(dev.read_blocks(0, &mut buf), Err(DriverError::TimedOut));
-    let programmed = dev.host.card_mut().adma_addr;
-    dev.host.card_mut().adma_addr = 0;
-    dev.host.card_mut().error_on_index = None;
+    let programmed = dev.host_mut().card_mut().adma_addr;
+    dev.host_mut().card_mut().adma_addr = 0;
+    dev.host_mut().card_mut().error_on_index = None;
     assert_eq!(dev.read_blocks(0, &mut buf), Err(DriverError::DeviceFault));
     assert_eq!(
-        dev.host.card_mut().adma_addr,
+        dev.host_mut().card_mut().adma_addr,
         0,
         "nothing was programmed over the held staging"
     );
@@ -609,7 +689,7 @@ fn a_failed_multi_block_dma_transfer_is_aborted_after_the_line_reset() {
         let mut mock = MockSdhci::healthy_dma(7, STORE_BLOCKS);
         mock.fill_blocks(0, 2, 0x30);
         let mut dev = open(mock);
-        dev.host.card_mut().error_on_index = Some(index);
+        dev.host_mut().card_mut().error_on_index = Some(index);
         let mut buf = [0u8; 2 * BS];
         let result = if write {
             dev.write_blocks(0, &buf)
@@ -617,13 +697,13 @@ fn a_failed_multi_block_dma_transfer_is_aborted_after_the_line_reset() {
             dev.read_blocks(0, &mut buf)
         };
         assert_eq!(result, Err(DriverError::TimedOut));
-        assert_aborted_after_the_line_reset(&dev.host.card());
+        assert_aborted_after_the_line_reset(&dev.host_mut().card());
         assert_eq!(
-            dev.host.card_mut().interrupt & regs::INT_DATA_DONE,
+            dev.host_mut().card_mut().interrupt & regs::INT_DATA_DONE,
             0,
             "the abort's busy was waited out"
         );
-        dev.host.card_mut().error_on_index = None;
+        dev.host_mut().card_mut().error_on_index = None;
         dev.read_blocks(0, &mut buf)
             .expect("a recovered controller is handed the staging again");
     }
@@ -634,14 +714,14 @@ fn an_unanswered_abort_leaves_the_transfer_error_standing_and_dma_usable() {
     let mut mock = MockSdhci::healthy_dma(7, STORE_BLOCKS);
     mock.fill_blocks(0, 2, 0x50);
     let mut dev = open(mock);
-    let withheld = alloc::rc::Rc::clone(&dev.host.card_mut().withheld);
-    dev.host.card_mut().error_on_index = Some(18);
-    dev.host.card_mut().stop_unanswered = true;
+    let withheld = alloc::rc::Rc::clone(&dev.host_mut().card_mut().withheld);
+    dev.host_mut().card_mut().error_on_index = Some(18);
+    dev.host_mut().card_mut().stop_unanswered = true;
     let mut buf = [0u8; 2 * BS];
     assert_eq!(dev.read_blocks(0, &mut buf), Err(DriverError::TimedOut));
-    assert_aborted_after_the_line_reset(&dev.host.card());
-    dev.host.card_mut().error_on_index = None;
-    dev.host.card_mut().stop_unanswered = false;
+    assert_aborted_after_the_line_reset(&dev.host_mut().card());
+    dev.host_mut().card_mut().error_on_index = None;
+    dev.host_mut().card_mut().stop_unanswered = false;
     dev.read_blocks(0, &mut buf)
         .expect("the line reset halted the engine, so the staging is reused");
     assert_eq!(&buf[..BS], MockSdhci::expected_block(0x50).as_slice());
@@ -652,13 +732,13 @@ fn an_unanswered_abort_leaves_the_transfer_error_standing_and_dma_usable() {
 #[test]
 fn a_controller_whose_line_reset_never_confirms_is_sent_no_abort() {
     let mut dev = open(MockSdhci::healthy_dma(7, STORE_BLOCKS));
-    let withheld = alloc::rc::Rc::clone(&dev.host.card_mut().withheld);
-    dev.host.card_mut().error_on_index = Some(18);
-    dev.host.card_mut().lines_stuck = true;
+    let withheld = alloc::rc::Rc::clone(&dev.host_mut().card_mut().withheld);
+    dev.host_mut().card_mut().error_on_index = Some(18);
+    dev.host_mut().card_mut().lines_stuck = true;
     let mut buf = [0u8; 2 * BS];
     assert_eq!(dev.read_blocks(0, &mut buf), Err(DriverError::TimedOut));
     assert!(
-        dev.host.card_mut().stops.is_empty(),
+        dev.host_mut().card_mut().stops.is_empty(),
         "a controller still in reset takes no command"
     );
     drop(dev);
@@ -671,11 +751,11 @@ fn a_controller_whose_line_reset_never_confirms_is_sent_no_abort() {
 /// cannot prove the card back in `tran`, and clear the command log.
 fn with_unknown_card_state(mock: MockSdhci) -> Emmc2<ModelHost> {
     let mut dev = open(mock);
-    dev.host.card_mut().error_on_index = Some(17);
+    dev.host_mut().card_mut().error_on_index = Some(17);
     let mut block = [0u8; BS];
     assert_eq!(dev.read_blocks(0, &mut block), Err(DriverError::TimedOut));
-    dev.host.card_mut().error_on_index = None;
-    dev.host.card_mut().commands.clear();
+    dev.host_mut().card_mut().error_on_index = None;
+    dev.host_mut().card_mut().commands.clear();
     dev
 }
 
@@ -689,16 +769,16 @@ fn assert_refused_then_asked_again(
     let mut block = [0u8; BS];
     assert_eq!(dev.read_blocks(0, &mut block), Err(refused));
     assert_eq!(
-        dev.host.card_mut().command_indices(),
+        dev.host_mut().card_mut().command_indices(),
         [13],
         "no data command reached the card"
     );
-    heal(dev.host.card_mut());
-    dev.host.card_mut().commands.clear();
+    heal(dev.host_mut().card_mut());
+    dev.host_mut().card_mut().commands.clear();
     dev.read_blocks(0, &mut block)
         .expect("the healed card reads");
     assert_eq!(
-        dev.host.card_mut().command_indices(),
+        dev.host_mut().card_mut().command_indices(),
         [13, 17],
         "the state was kept unknown"
     );
@@ -711,24 +791,24 @@ fn a_healthy_card_is_asked_its_state_only_after_a_write() {
         MockSdhci::healthy_dma(7, STORE_BLOCKS),
     ] {
         let mut dev = open(mock);
-        dev.host.card_mut().commands.clear();
+        dev.host_mut().card_mut().commands.clear();
         let mut buf = vec![0u8; 2 * BS];
         dev.read_blocks(0, &mut buf[..BS]).expect("single read");
         dev.read_blocks(2, &mut buf).expect("multi read");
-        assert_eq!(dev.host.card_mut().command_indices(), [17, 18]);
+        assert_eq!(dev.host_mut().card_mut().command_indices(), [17, 18]);
     }
 }
 
 #[test]
 fn an_answered_abort_proves_the_card_in_tran_so_the_next_command_asks_nothing() {
     let mut dev = open(MockSdhci::healthy(7));
-    dev.host.card_mut().error_on_index = Some(25);
+    dev.host_mut().card_mut().error_on_index = Some(25);
     let payload = [0u8; 2 * BS];
     assert_eq!(dev.write_blocks(0, &payload), Err(DriverError::TimedOut));
-    dev.host.card_mut().error_on_index = None;
-    dev.host.card_mut().commands.clear();
+    dev.host_mut().card_mut().error_on_index = None;
+    dev.host_mut().card_mut().commands.clear();
     dev.write_blocks(0, &payload).expect("write");
-    assert_eq!(dev.host.card_mut().command_indices(), [25, 13]);
+    assert_eq!(dev.host_mut().card_mut().command_indices(), [25, 13]);
 }
 
 #[test]
@@ -737,11 +817,11 @@ fn a_failed_single_block_transfer_checks_the_card_state_before_the_next_command(
     let mut block = [0u8; BS];
     dev.read_blocks(0, &mut block)
         .expect("the card answered tran");
-    assert_eq!(dev.host.card_mut().command_indices(), [13, 17]);
-    dev.host.card_mut().commands.clear();
+    assert_eq!(dev.host_mut().card_mut().command_indices(), [13, 17]);
+    dev.host_mut().card_mut().commands.clear();
     dev.read_blocks(0, &mut block).expect("read");
     assert_eq!(
-        dev.host.card_mut().command_indices(),
+        dev.host_mut().card_mut().command_indices(),
         [17],
         "a card proven in tran is not asked again"
     );
@@ -750,80 +830,92 @@ fn a_failed_single_block_transfer_checks_the_card_state_before_the_next_command(
 #[test]
 fn an_unanswered_abort_leaves_the_card_state_for_the_next_command_to_check() {
     let mut dev = open(MockSdhci::healthy(7));
-    dev.host.card_mut().error_on_index = Some(18);
-    dev.host.card_mut().stop_unanswered = true;
+    dev.host_mut().card_mut().error_on_index = Some(18);
+    dev.host_mut().card_mut().stop_unanswered = true;
     let mut buf = [0u8; 2 * BS];
     assert_eq!(dev.read_blocks(0, &mut buf), Err(DriverError::TimedOut));
-    dev.host.card_mut().error_on_index = None;
-    dev.host.card_mut().stop_unanswered = false;
-    dev.host.card_mut().commands.clear();
+    dev.host_mut().card_mut().error_on_index = None;
+    dev.host_mut().card_mut().stop_unanswered = false;
+    dev.host_mut().card_mut().commands.clear();
     dev.read_blocks(0, &mut buf)
         .expect("the card answered tran");
-    assert_eq!(dev.host.card_mut().command_indices(), [13, 18]);
+    assert_eq!(dev.host_mut().card_mut().command_indices(), [13, 18]);
 }
 
 #[test]
 fn a_recovery_whose_line_reset_never_confirms_leaves_the_card_state_unknown() {
     let mut dev = open(MockSdhci::healthy(7));
-    dev.host.card_mut().error_on_index = Some(18);
-    dev.host.card_mut().lines_stuck = true;
+    dev.host_mut().card_mut().error_on_index = Some(18);
+    dev.host_mut().card_mut().lines_stuck = true;
     let mut buf = [0u8; 2 * BS];
     assert_eq!(dev.read_blocks(0, &mut buf), Err(DriverError::TimedOut));
     assert!(
-        dev.host.card_mut().stops.is_empty(),
+        dev.host_mut().card_mut().stops.is_empty(),
         "no abort reached the card"
     );
-    dev.host.card_mut().error_on_index = None;
-    dev.host.card_mut().lines_stuck = false;
-    dev.host.card_mut().commands.clear();
+    dev.host_mut().card_mut().error_on_index = None;
+    dev.host_mut().card_mut().lines_stuck = false;
+    dev.host_mut().card_mut().commands.clear();
     dev.read_blocks(0, &mut buf)
         .expect("the lines reset, so the card can be asked");
-    assert_eq!(dev.host.card_mut().command_indices(), [13, 18]);
+    assert_eq!(dev.host_mut().card_mut().command_indices(), [13, 18]);
 }
 
 #[test]
 fn a_card_still_sending_or_receiving_is_aborted_and_asked_again() {
     let mut dev = with_unknown_card_state(MockSdhci::healthy(7));
-    dev.host.card_mut().card_state = command::STATE_DATA;
+    dev.host_mut().card_mut().card_state = command::STATE_DATA;
     let mut block = [0u8; BS];
     dev.read_blocks(0, &mut block)
         .expect("the aborted card reached tran");
-    assert_eq!(dev.host.card_mut().command_indices(), [13, 12, 13, 17]);
+    assert_eq!(
+        dev.host_mut().card_mut().command_indices(),
+        [13, 12, 13, 17]
+    );
 
     let mut dev = with_unknown_card_state(MockSdhci::healthy(7));
-    dev.host.card_mut().card_state = command::STATE_RCV;
+    dev.host_mut().card_mut().card_state = command::STATE_RCV;
     dev.write_blocks(0, &block)
         .expect("the aborted card reached tran");
-    assert_eq!(dev.host.card_mut().command_indices(), [13, 12, 13, 24, 13]);
+    assert_eq!(
+        dev.host_mut().card_mut().command_indices(),
+        [13, 12, 13, 24, 13]
+    );
 }
 
 #[test]
 fn a_programming_card_is_awaited_on_its_busy_interrupt_before_the_next_command() {
     let mut dev = with_unknown_card_state(MockSdhci::healthy(7));
-    dev.host.card_mut().card_state = command::STATE_PRG;
-    let parks = dev.host.card_mut().await_calls;
+    dev.host_mut().card_mut().card_state = command::STATE_PRG;
+    let parks = dev.host_mut().card_mut().await_calls;
     dev.write_blocks(0, &[0u8; BS])
         .expect("the card finished programming");
-    assert_eq!(dev.host.card_mut().command_indices(), [13, 13, 13, 24, 13]);
-    let response = |word: u32| (word >> regs::CMD_RESP_TYPE_SHIFT) & 0b11;
-    assert_eq!(response(dev.host.card_mut().commands[0]), regs::RESP_48);
     assert_eq!(
-        response(dev.host.card_mut().commands[1]),
+        dev.host_mut().card_mut().command_indices(),
+        [13, 13, 13, 24, 13]
+    );
+    let response = |word: u32| (word >> regs::CMD_RESP_TYPE_SHIFT) & 0b11;
+    assert_eq!(
+        response(dev.host_mut().card_mut().commands[0]),
+        regs::RESP_48
+    );
+    assert_eq!(
+        response(dev.host_mut().card_mut().commands[1]),
         regs::RESP_48_BUSY
     );
-    assert!(dev.host.card_mut().await_calls > parks);
+    assert!(dev.host_mut().card_mut().await_calls > parks);
 }
 
 #[test]
 fn a_card_in_an_unexpected_state_or_unanswering_is_asked_again_next_time() {
     let mut dev = with_unknown_card_state(MockSdhci::healthy(7));
-    dev.host.card_mut().card_state = STATE_STBY;
+    dev.host_mut().card_mut().card_state = STATE_STBY;
     assert_refused_then_asked_again(&mut dev, DriverError::DeviceFault, |host| {
         host.card_state = command::STATE_TRAN;
     });
 
     let mut dev = with_unknown_card_state(MockSdhci::healthy(7));
-    dev.host.card_mut().error_on_index = Some(13);
+    dev.host_mut().card_mut().error_on_index = Some(13);
     assert_refused_then_asked_again(&mut dev, DriverError::TimedOut, |host| {
         host.error_on_index = None;
     });
@@ -832,15 +924,15 @@ fn a_card_in_an_unexpected_state_or_unanswering_is_asked_again_next_time() {
 #[test]
 fn a_card_that_stays_sending_after_every_abort_fails_closed_after_the_bound() {
     let mut dev = with_unknown_card_state(MockSdhci::healthy(7));
-    dev.host.card_mut().card_state = command::STATE_DATA;
-    dev.host.card_mut().ignored_aborts = CARD_STATE_ROUNDS;
+    dev.host_mut().card_mut().card_state = command::STATE_DATA;
+    dev.host_mut().card_mut().ignored_aborts = CARD_STATE_ROUNDS;
     let mut block = [0u8; BS];
     assert_eq!(
         dev.read_blocks(0, &mut block),
         Err(DriverError::DeviceFault)
     );
     assert_eq!(
-        dev.host.card_mut().command_indices(),
+        dev.host_mut().card_mut().command_indices(),
         [13u8, 12].repeat(CARD_STATE_ROUNDS)
     );
 }
@@ -867,7 +959,11 @@ fn every_transfer_path_asks_a_card_of_unknown_state_before_its_command() {
                 dev.read_blocks(0, &mut buf)
             };
             moved.expect("the card answered tran");
-            assert_eq!(dev.host.card_mut().command_indices(), expected, "dma {dma}");
+            assert_eq!(
+                dev.host_mut().card_mut().command_indices(),
+                expected,
+                "dma {dma}"
+            );
         }
     }
 }
@@ -876,7 +972,7 @@ fn every_transfer_path_asks_a_card_of_unknown_state_before_its_command() {
 
 /// The transfer failures `dev`'s engine traced, in order.
 fn failed_transfers(dev: &Emmc2<ModelHost>) -> Vec<Trace> {
-    dev.host
+    dev.host()
         .card()
         .traces
         .borrow()
@@ -887,7 +983,7 @@ fn failed_transfers(dev: &Emmc2<ModelHost>) -> Vec<Trace> {
 }
 
 /// The fault the one traced transfer failure names.
-fn sole_fault(dev: &Emmc2<ModelHost>) -> TransferFault {
+fn sole_fault(dev: &Emmc2<ModelHost>) -> Fault {
     let failed = failed_transfers(dev);
     let [Trace::TransferFailed {
         fault: Some(fault), ..
@@ -902,7 +998,7 @@ fn sole_fault(dev: &Emmc2<ModelHost>) -> TransferFault {
 fn a_transfer_the_card_never_answers_times_out_and_is_reported_where_it_failed() {
     for (index, write) in [(18, false), (25, true)] {
         let mut dev = open(MockSdhci::healthy(7));
-        dev.host.card_mut().error_on_index = Some(index);
+        dev.host_mut().card_mut().error_on_index = Some(index);
         let mut buf = [0u8; 2 * BS];
         let result = if write {
             dev.write_blocks(4, &buf)
@@ -916,7 +1012,7 @@ fn a_transfer_the_card_never_answers_times_out_and_is_reported_where_it_failed()
             lba: 4,
             blocks: 2,
             fault:
-                Some(TransferFault {
+                Some(Fault {
                     command,
                     report:
                         FaultReport::Wait {
@@ -943,7 +1039,7 @@ fn a_transfer_the_card_never_answers_times_out_and_is_reported_where_it_failed()
 #[test]
 fn a_transfer_the_bus_corrupted_fails_as_such_not_as_a_dead_device() {
     let mut dev = open(MockSdhci::healthy(7));
-    dev.host.card_mut().corrupt_data_path();
+    dev.host_mut().card_mut().corrupt_data_path();
     let mut buf = [0u8; 2 * BS];
     assert_eq!(
         dev.read_blocks(0, &mut buf),
@@ -958,14 +1054,14 @@ fn a_transfer_the_bus_corrupted_fails_as_such_not_as_a_dead_device() {
 #[test]
 fn data_the_cards_ecc_could_not_correct_is_a_medium_error() {
     let mut dev = open(MockSdhci::healthy(7));
-    dev.host.card_mut().r1_errors_on = Some((18, 1 << 21));
+    dev.host_mut().card_mut().r1_errors_on = Some((18, 1 << 21));
     let mut buf = [0u8; 2 * BS];
     assert_eq!(dev.read_blocks(0, &mut buf), Err(DriverError::MediumError));
     assert_eq!(
         sole_fault(&dev),
-        TransferFault {
+        Fault {
             command: 18,
-            report: FaultReport::CardStatus(1 << 21),
+            report: FaultReport::Card(1 << 21),
         }
     );
 }
@@ -973,7 +1069,7 @@ fn data_the_cards_ecc_could_not_correct_is_a_medium_error() {
 #[test]
 fn a_dma_engine_that_cannot_follow_its_descriptors_is_a_fault() {
     let mut dev = open(MockSdhci::healthy_dma(7, STORE_BLOCKS));
-    dev.host.card_mut().dma_fails = true;
+    dev.host_mut().card_mut().dma_fails = true;
     let mut buf = [0u8; 2 * BS];
     assert_eq!(dev.read_blocks(0, &mut buf), Err(DriverError::DeviceFault));
     let FaultReport::Wait { value, .. } = sole_fault(&dev).report else {
@@ -985,8 +1081,8 @@ fn a_dma_engine_that_cannot_follow_its_descriptors_is_a_fault() {
 #[test]
 fn a_failed_recovery_leaves_the_transfers_own_fault_reported() {
     let mut dev = open(MockSdhci::healthy(7));
-    dev.host.card_mut().error_on_index = Some(18);
-    dev.host.card_mut().stop_unanswered = true;
+    dev.host_mut().card_mut().error_on_index = Some(18);
+    dev.host_mut().card_mut().stop_unanswered = true;
     let mut buf = [0u8; 2 * BS];
     assert_eq!(dev.read_blocks(0, &mut buf), Err(DriverError::TimedOut));
     assert_eq!(sole_fault(&dev).command, 18, "not the abort's");
@@ -1007,7 +1103,7 @@ fn a_refused_request_is_no_failed_transfer() {
 #[test]
 fn a_recovered_controller_vouches_for_one_reissue_at_once() {
     let mut dev = open(MockSdhci::healthy(7));
-    dev.host.card_mut().error_on_index = Some(18);
+    dev.host_mut().card_mut().error_on_index = Some(18);
     let mut buf = [0u8; 2 * BS];
     assert!(dev.read_blocks(0, &mut buf).is_err());
     assert_eq!(dev.reissue(), BlkReissue::Now);
@@ -1017,8 +1113,8 @@ fn a_recovered_controller_vouches_for_one_reissue_at_once() {
 #[test]
 fn a_controller_whose_reset_never_confirms_vouches_for_nothing() {
     let mut dev = open(MockSdhci::healthy(7));
-    dev.host.card_mut().error_on_index = Some(18);
-    dev.host.card_mut().lines_stuck = true;
+    dev.host_mut().card_mut().error_on_index = Some(18);
+    dev.host_mut().card_mut().lines_stuck = true;
     let mut buf = [0u8; 2 * BS];
     assert!(dev.read_blocks(0, &mut buf).is_err());
     assert_eq!(dev.reissue(), BlkReissue::Paced);
@@ -1027,7 +1123,7 @@ fn a_controller_whose_reset_never_confirms_vouches_for_nothing() {
 #[test]
 fn a_transfer_refused_at_the_state_check_vouches_for_nothing() {
     let mut dev = with_unknown_card_state(MockSdhci::healthy(7));
-    dev.host.card_mut().card_state = STATE_STBY;
+    dev.host_mut().card_mut().card_state = STATE_STBY;
     let mut block = [0u8; BS];
     assert_eq!(
         dev.read_blocks(0, &mut block),
@@ -1039,10 +1135,10 @@ fn a_transfer_refused_at_the_state_check_vouches_for_nothing() {
 #[test]
 fn a_later_transfer_never_carries_an_earlier_failures_word() {
     let mut dev = open(MockSdhci::healthy(7));
-    dev.host.card_mut().error_on_index = Some(18);
+    dev.host_mut().card_mut().error_on_index = Some(18);
     let mut buf = [0u8; 2 * BS];
     assert!(dev.read_blocks(0, &mut buf).is_err());
-    dev.host.card_mut().error_on_index = None;
+    dev.host_mut().card_mut().error_on_index = None;
     dev.read_blocks(0, &mut buf).expect("recovered");
     assert_eq!(dev.reissue(), BlkReissue::Paced);
 }
@@ -1054,9 +1150,15 @@ fn a_later_transfer_never_carries_an_earlier_failures_word() {
 struct NoIrq;
 
 impl CompletionWait for NoIrq {
-    fn await_irq(&self) -> CompletionSignal {
+    fn await_irq(&self, _budget_ns: u64) -> CompletionSignal {
         CompletionSignal::Fired
     }
+
+    fn serviced(&self) {}
+
+    fn idle(&self) {}
+
+    fn active(&self) {}
 }
 
 impl Delay for NoIrq {
@@ -1074,17 +1176,15 @@ impl tairix_log::Sink for Unheard {
     fn write_event(&self, _event: &tairix_log::Event<'_>) {}
 }
 
-static UNHEARD: Unheard = Unheard;
-
 /// The failure trail the `wiring` tests hand the host.
-fn unheard() -> floor::FailureLog {
-    floor::FailureLog::new(&UNHEARD)
+fn unheard() -> floor::FailureLog<'static> {
+    floor::FailureLog::new(&Unheard)
 }
 
 /// A RAM-backed mapper: plain memory, which models no controller.
 struct MockMapper {
     phys: u64,
-    backing: Vec<u32>,
+    backing: Vec<core::cell::Cell<u32>>,
     granted: bool,
 }
 
@@ -1096,10 +1196,11 @@ impl MmioMapper for MockMapper {
         if phys_base != self.phys || len == 0 || len > self.backing.len() * 4 {
             return Err(MmioMapError::Unsupported);
         }
-        let base = NonNull::new(self.backing.as_ptr() as *mut u8).expect("non-null heap buffer");
+        let base = NonNull::from(self.backing.as_slice()).cast::<u8>();
         // SAFETY: `base` covers `backing.len() * 4 >= len` bytes, 4-byte
-        // aligned as a `Vec<u32>` allocation is; the backing outlives the
-        // window within the test, which never reads it concurrently.
+        // aligned as a `u32` is; they are cells, so the window may write them
+        // through the mapper's shared borrow, and the backing outlives the
+        // window within the test.
         Ok(unsafe { RegisterWindow::from_mapping(phys_base, base, len) })
     }
 }
@@ -1152,7 +1253,7 @@ const EMMC2_PHYS: u64 = 0xFE34_0000;
 fn mapper() -> MockMapper {
     MockMapper {
         phys: EMMC2_PHYS,
-        backing: vec![0u32; regs::REGS_LEN_BYTES / 4],
+        backing: vec![core::cell::Cell::new(0); regs::REGS_LEN_BYTES / 4],
         granted: true,
     }
 }

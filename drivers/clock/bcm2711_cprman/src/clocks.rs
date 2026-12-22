@@ -1,10 +1,11 @@
 //! The clocks the endpoint serves, as `clock-v1` drives them.
 //!
-//! The audio blocks' PCM and PWM clocks are run. The VPU clock is described
-//! alone, for the peripherals whose dividers derive from it: the firmware
-//! sets it as the core clock. The rest are the firmware's: it retunes the
-//! cores', the memory's and the buses' as it pleases, and the board's own
-//! wiring may depend on the general-purpose ones.
+//! The audio blocks' PCM and PWM clocks are run. The VPU and EMMC clocks are
+//! described alone, for the peripherals whose dividers derive from them: the
+//! firmware sets the one as the core clock and the other for the SDHCI host.
+//! The rest are the firmware's: it retunes the cores', the memory's and the
+//! buses' as it pleases, and the board's own wiring may depend on the
+//! general-purpose ones.
 
 use tairix_abi::{DriverError, RegisterBlock};
 use tairix_clock::{Applied, ClockHardware, Halt, Policy};
@@ -20,6 +21,9 @@ pub const CLOCK_PCM: u32 = 31;
 /// The binding's id of the VPU clock.
 pub const CLOCK_VPU: u32 = 20;
 
+/// The binding's id of the EMMC clock.
+pub const CLOCK_EMMC: u32 = 28;
+
 /// A clock the endpoint serves.
 #[derive(Copy, Clone)]
 enum Served {
@@ -27,13 +31,16 @@ enum Served {
     Run(Generator),
     /// The VPU clock, which it describes and never changes.
     Vpu,
+    /// The EMMC clock, which it describes and never changes.
+    Emmc,
 }
 
 /// Every clock the endpoint serves, by its binding id.
-const SERVED: [(u32, Served); 3] = [
+const SERVED: [(u32, Served); 4] = [
     (CLOCK_PWM, Served::Run(PWM)),
     (CLOCK_PCM, Served::Run(PCM)),
     (CLOCK_VPU, Served::Vpu),
+    (CLOCK_EMMC, Served::Emmc),
 ];
 
 const fn halt(halted: Halted) -> Halt {
@@ -45,7 +52,7 @@ const fn halt(halted: Halted) -> Halt {
 
 /// The clock manager's served clocks: each generator run at an exact rate, so
 /// one consumer's stream is never retimed under it by another, and the VPU
-/// clock described.
+/// and EMMC clocks described.
 pub struct Clocks<'r, R: RegisterBlock + ?Sized>(pub Cprman<'r, R>);
 
 impl<R: RegisterBlock + ?Sized> Clocks<'_, R> {
@@ -53,7 +60,7 @@ impl<R: RegisterBlock + ?Sized> Clocks<'_, R> {
     fn generator(at: usize) -> Result<Generator, DriverError> {
         match SERVED[at].1 {
             Served::Run(generator) => Ok(generator),
-            Served::Vpu => Err(DriverError::Unsupported),
+            Served::Vpu | Served::Emmc => Err(DriverError::Unsupported),
         }
     }
 }
@@ -80,7 +87,7 @@ impl<R: RegisterBlock + ?Sized> ClockHardware for Clocks<'_, R> {
     fn policy(&self, at: usize) -> Policy {
         match SERVED[at].1 {
             Served::Run(_) => Policy::Exact,
-            Served::Vpu => Policy::Fixed,
+            Served::Vpu | Served::Emmc => Policy::Fixed,
         }
     }
 
@@ -88,6 +95,7 @@ impl<R: RegisterBlock + ?Sized> ClockHardware for Clocks<'_, R> {
         match SERVED[at].1 {
             Served::Run(generator) => self.0.rate(generator),
             Served::Vpu => self.0.vpu_rate(),
+            Served::Emmc => self.0.emmc_rate(),
         }
     }
 
@@ -95,6 +103,7 @@ impl<R: RegisterBlock + ?Sized> ClockHardware for Clocks<'_, R> {
         match SERVED[at].1 {
             Served::Run(_) => self.0.max_rate(),
             Served::Vpu => self.0.vpu_rate(),
+            Served::Emmc => self.0.emmc_rate(),
         }
     }
 

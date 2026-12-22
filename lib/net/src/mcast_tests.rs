@@ -88,6 +88,27 @@ fn general_query_schedules_a_response_per_member() {
     assert_eq!(reasons(&reports, v4_group()), [ReportReason::QueryResponse]);
 }
 
+/// Regression: a fresh start on another network kept the jitter generator
+/// seeded from the old address, so report timing there continued a sequence
+/// that address foretold.
+#[test]
+fn a_reseeded_membership_jitters_from_its_new_seed() {
+    let schedule = |m: &mut Membership<Igmp>| {
+        m.join(v4_group(), at(0)).expect("join");
+        settle(m);
+        m.on_query(None, Duration64::from_secs(10), at(100));
+        m.next_deadline()
+    };
+    let (mut kept, mut reseeded, mut fresh) = (
+        Membership::<Igmp>::new(8, SEED),
+        Membership::<Igmp>::new(8, SEED),
+        Membership::<Igmp>::new(8, 0x0BAD_5EED),
+    );
+    reseeded.reseed(0x0BAD_5EED);
+    assert_eq!(schedule(&mut reseeded), schedule(&mut fresh));
+    assert_ne!(schedule(&mut kept), schedule(&mut fresh));
+}
+
 #[test]
 fn group_specific_query_only_targets_that_group() {
     let mut m: Membership<Igmp> = Membership::new(8, SEED);
@@ -202,4 +223,109 @@ fn rejoin_while_leaving_restores_membership() {
     // A join state-change is queued again.
     let reports = m.advance(at(31));
     assert_eq!(reasons(&reports, v4_group()), [ReportReason::JoinGroup]);
+}
+
+/// Regression: leave reports still owed when the link moved to another
+/// network went out on it, telling the new network which groups the host had
+/// left on the old.
+#[test]
+fn leaves_owed_to_a_network_gone_are_dropped_unsent() {
+    let mut m: Membership<Igmp> = Membership::new(8, SEED);
+    let held = Ipv4Addr::new(239, 1, 2, 4);
+    m.join(v4_group(), at(0)).expect("join");
+    m.join(held, at(0)).expect("join");
+    settle(&mut m);
+    assert!(m.leave(v4_group(), at(50)));
+    m.drop_leaves();
+    m.rereport(at(60));
+    let mut reports = Vec::new();
+    for t in 6..12 {
+        reports.extend(m.advance(at(t * 10)));
+    }
+    assert!(reasons(&reports, v4_group()).is_empty(), "{reports:?}");
+    assert_eq!(
+        reasons(&reports, held),
+        [ReportReason::JoinGroup, ReportReason::JoinGroup]
+    );
+}
+
+#[test]
+fn a_new_attachment_reports_every_held_group_again() {
+    let mut m: Membership<Igmp> = Membership::new(8, SEED);
+    let all_systems = Ipv4Addr::new(224, 0, 0, 1);
+    let left = Ipv4Addr::new(239, 9, 9, 9);
+    m.join(v4_group(), at(0)).expect("join");
+    m.join(all_systems, at(0)).expect("join");
+    m.join(left, at(0)).expect("join");
+    settle(&mut m);
+    m.leave(left, at(50));
+    let _ = m.advance(at(50));
+    assert!(
+        m.advance(at(60)).iter().all(|r| r.group == left),
+        "only the leave drains"
+    );
+
+    m.rereport(at(100));
+    let first = m.advance(at(100));
+    assert_eq!(reasons(&first, v4_group()), [ReportReason::JoinGroup]);
+    assert!(reasons(&first, all_systems).is_empty(), "never reported");
+    assert!(reasons(&first, left).is_empty(), "no longer held");
+    let second = m.advance(at(110));
+    assert_eq!(
+        reasons(&second, v4_group()),
+        [ReportReason::JoinGroup],
+        "as robust as a join"
+    );
+    assert!(m.advance(at(130)).is_empty());
+}
+
+/// Regression: each attachment of a link that flapped restarted every
+/// group's announcement, so the link was reported to once a flap.
+#[test]
+fn a_flapping_link_is_reported_to_at_the_announcements_pace() {
+    let mut m: Membership<Igmp> = Membership::new(8, SEED);
+    m.join(v4_group(), at(0)).expect("join");
+    settle(&mut m);
+    let mut reported = Vec::new();
+    let mut last = 0;
+    for tick in 0..400u64 {
+        let now = Duration64::from_nanos(100_000_000_000 + tick * 100_000_000);
+        let count = reasons(&m.advance(now), v4_group()).len();
+        reported.extend(core::iter::repeat_n(nanos(now), count));
+        if tick < 200 && tick % 5 == 0 {
+            last = reported.len();
+            m.rereport(now);
+            let count = reasons(&m.advance(now), v4_group()).len();
+            reported.extend(core::iter::repeat_n(nanos(now), count));
+        }
+    }
+    let interval = nanos(Igmp::UNSOLICITED_INTERVAL);
+    assert!(
+        reported
+            .windows(2)
+            .all(|pair| pair[1] - pair[0] >= interval),
+        "{reported:?}"
+    );
+    assert_eq!(
+        reported.len() - last,
+        Igmp::ROBUSTNESS as usize,
+        "the last attachment hears as many as a join's"
+    );
+}
+
+#[test]
+fn a_forgotten_group_goes_without_a_word() {
+    let mut m: Membership<Igmp> = Membership::new(8, SEED);
+    m.join(v4_group(), at(0)).expect("join");
+    m.join(v4_group(), at(0)).expect("second ref");
+    settle(&mut m);
+    let revision = m.revision();
+    assert!(!m.forget(v4_group()), "one reference remains");
+    assert!(m.is_member(v4_group()));
+    assert!(m.forget(v4_group()));
+    assert!(!m.is_member(v4_group()));
+    assert_ne!(m.revision(), revision, "the member set moved");
+    assert!(m.advance(at(100)).is_empty(), "no leave is reported");
+    assert_eq!(m.next_deadline(), None);
+    assert!(!m.forget(v4_group()), "nothing left to forget");
 }

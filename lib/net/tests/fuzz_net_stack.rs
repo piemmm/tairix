@@ -14,11 +14,13 @@
 //! from the same seeded stream until `TAIRIX_FUZZ_BUDGET_SECS` elapses
 //! under `cargo xtask fuzz`.
 
-use tairix_abi::driver::net::{DeviceFacts, LinkState, MacAddress, McastFilter, NetOffloads};
+use tairix_abi::driver::net::{
+    Attachment, DeviceFacts, LinkMedium, LinkState, MacAddress, McastFilter, NetOffloads,
+};
 use tairix_abi::time::Duration64;
 use tairix_fuzzseed::Prng;
 use tairix_net::eth::{EthernetFrame, ETHERNET_HEADER_LEN};
-use tairix_net::iface::{TempAddrSource, MAX_IPV6_ADDRS};
+use tairix_net::iface::{RandomSource, MAX_IPV6_ADDRS};
 use tairix_net::stack::{EchoProbe, Stack, StackConfig, StackOutput};
 use tairix_net::{IpAddr, Ipv4Addr};
 
@@ -33,11 +35,11 @@ const SMOKE_ITERATIONS: u64 = 5_000;
 const OUR_MAC: MacAddress = MacAddress([0x02, 0xAA, 0, 0, 0, 0x01]);
 const PEER_MAC: MacAddress = MacAddress([0x02, 0xBB, 0, 0, 0, 0x02]);
 
-/// Temporary-address randomness drawn from the harness generator.
+/// The interface's randomness, drawn from the harness generator.
 #[derive(Debug)]
 struct TempRandom(Prng);
 
-impl TempAddrSource for TempRandom {
+impl RandomSource for TempRandom {
     fn fill_random(&mut self, out: &mut [u8]) {
         self.0.fill(out);
     }
@@ -46,14 +48,17 @@ impl TempAddrSource for TempRandom {
 fn fresh_stack() -> Stack {
     let facts = DeviceFacts {
         mac: OUR_MAC,
+        medium: LinkMedium::Ethernet,
+        permanent: OUR_MAC,
+        attachment: Attachment::default(),
         mtu: 1500,
         link: LinkState::Up,
         offloads: NetOffloads::empty(),
         rx_queues: 1,
-        max_tx_frame: 1500 + tairix_abi::driver::net::ETHERNET_HEADER_LEN,
+        max_tx_frame: tairix_abi::driver::net::ETHERNET_FRAME_LEN,
         multicast_filter: McastFilter::Unfiltered,
     };
-    let mut config = StackConfig::new(facts, [0, 0, 0, 0, 0, 0, 0, 0xA1], 0x4242, STACK_HASH_KEY);
+    let mut config = StackConfig::new(facts, [0, 0, 0, 0, 0, 0, 0, 0xA1], STACK_HASH_KEY);
     // Exercise the RFC 8981 privacy-address path against the hostile RAs
     // this harness crafts: temporary addresses must never breach the
     // address-table bound (invariant 2) no matter what the peer sends.

@@ -3011,6 +3011,7 @@ fn a_composed_panes_settings_are_the_labels_its_rows_actually_draw() {
         (Pane::Sharing, Composition::SharingServices),
         (Pane::FileSharing, Composition::FileSharing),
         (Pane::NetworkShares, Composition::NetworkShares),
+        (Pane::WiFi, Composition::WiFi),
     ] {
         let row = pane.locate().expect("a located pane").1;
         assert_eq!(row.settings, composition.labels().as_slice(), "{pane:?}");

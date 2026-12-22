@@ -591,7 +591,7 @@ fn listener_drive_once(rng: &mut Prng) {
                 }
             }
         }
-        listener.advance(now, |_, _| true);
+        listener.advance(now, |_, _, _| true);
         // Drain some accepted connections so the queue churns.
         while listener.accept().is_some() {}
         assert!(listener.half_open_len() <= max_half_open);

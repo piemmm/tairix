@@ -92,7 +92,7 @@ use tairix_abi::net_ipc::{
     IF_NAME_LEN,
 };
 use tairix_abi::origin::ProcId;
-use tairix_abi::reply::{encode_status_reply, STATUS_REPLY_LEN};
+use tairix_abi::reply::write_status_reply;
 use tairix_abi::{CapabilityId, Duration64, Errno};
 use tairix_collections::HashMap;
 use tairix_hash::{BuildSipHash13, HashSeed};
@@ -101,7 +101,7 @@ use tairix_net::addr::{zone_of, Ecn, IpAddr, Ipv4Addr};
 use tairix_net::checksum::ChecksumCheck;
 use tairix_net::checksum::Pseudo;
 use tairix_net::icmp::IcmpErrorKind;
-use tairix_net::stack::{EchoProbe, StackEvent};
+use tairix_net::stack::{EchoProbe, StackEvent, TxFrame};
 use tairix_net::tcp::conn::{ResetReason, State, Tcb, TcpConfig};
 use tairix_net::tcp::listen::{CookieSecret, ListenConfig, Listener, ListenerStats, Peer};
 use tairix_net::tcp::{TcpSegment, TcpSegmentMeta};
@@ -123,7 +123,7 @@ type OutSeg = (TcpSegmentMeta, Vec<u8>, Option<u16>, Ecn);
 /// An [`OutSeg`] tagged with the peer it must be routed to — the shape a
 /// listener's `advance` yields (each retransmitted SYN-ACK may be destined
 /// for a different peer).
-type PeerOutSeg = (Peer, TcpSegmentMeta, Vec<u8>, Option<u16>, Ecn);
+type PeerOutSeg = (Peer, IpAddr, TcpSegmentMeta, Vec<u8>, Option<u16>, Ecn);
 
 /// Largest number of multicast groups one socket may join at once.
 pub const MAX_GROUPS_PER_SOCKET: usize = 16;
@@ -1617,6 +1617,17 @@ impl SocketService {
         // The stack stays unconnected (the client may retry) when no
         // interface can reach the peer.
         let (iface, local_mss) = interfaces.egress_mss_for(dest, interface, now)?;
+        // The connection keeps the address it opens from for its life: a
+        // socket bound to one keeps that, any other takes the interface's
+        // choice for the peer now.
+        let (family, bound) = (self.sockets[index].family, self.sockets[index].local_addr);
+        let source = if bound == [0u8; 16] {
+            interfaces
+                .source_on(iface, dest)
+                .ok_or(Errno::NetworkUnreachable)?
+        } else {
+            ip_from_parts(family, bound)
+        };
         // Size the connection's buffers out of what is left of the owner's
         // share, so the ceilings handed out cannot sum past it. Too little
         // left to carry data is the point at which the stack refuses,
@@ -1626,9 +1637,11 @@ impl SocketService {
         let Some(buffer) = NetworkSettings::connection_buffer_bytes(remaining) else {
             return Err(Errno::LimitExceeded);
         };
-        // The ISN is a CSPRNG draw (the engine makes no randomness).
+        // The ISN and the timestamp offset are CSPRNG draws (the engine makes
+        // no randomness).
         let iss = entropy();
         let config = TcpConfig {
+            timestamp_offset: entropy(),
             local_mss,
             send_buffer: buffer,
             receive_buffer: buffer,
@@ -1647,6 +1660,7 @@ impl SocketService {
         // The socket becomes reachable by its four-tuple here, so it is
         // re-indexed rather than merely mutated.
         self.unindex_entry(index);
+        self.sockets[index].local_addr = address_parts(source).1;
         self.sockets[index].proto = Proto::Stream(Some(Box::new(StreamConn {
             tcb,
             peer,
@@ -1701,14 +1715,16 @@ impl SocketService {
     }
 
     /// Drain a connected stream's outbound segments through its bound
-    /// interface, returning the frames tagged by that interface's alias.
+    /// interface, returning the frames tagged by the channel they leave by.
     fn pump_stream(
         &mut self,
         interfaces: &mut Netstack,
         index: usize,
         now: Duration64,
     ) -> FrameBatch {
-        let (iface, dest) = match &self.sockets[index].proto {
+        let entry = &self.sockets[index];
+        let source = ip_from_parts(entry.family, entry.local_addr);
+        let (iface, dest) = match &entry.proto {
             Proto::Stream(Some(conn)) => (conn.iface, ip_of(conn.peer)),
             _ => return FrameBatch::new(),
         };
@@ -1716,19 +1732,24 @@ impl SocketService {
         if let Proto::Stream(Some(conn)) = &mut self.sockets[index].proto {
             segs = drain_segments(&mut conn.tcb, now);
         }
-        let mut frames = Vec::new();
+        let mut tx = FrameBatch::new();
+        let mut unheld = false;
         for (meta, payload, gso_size, ecn) in &segs {
-            if let Ok(more) =
-                interfaces.send_tcp_on(iface, dest, meta, payload, *gso_size, *ecn, now)
-            {
-                frames.extend(more);
+            match interfaces.send_tcp_on(iface, source, dest, meta, payload, *gso_size, *ecn, now) {
+                Ok((tag, sent)) => push_tagged(&mut tx, tag, sent),
+                Err(Errno::AddressUnavailable) => unheld = true,
+                Err(_) => {}
             }
         }
-        if frames.is_empty() {
-            FrameBatch::new()
-        } else {
-            alloc::vec![(iface, frames)]
+        // An address the interface let go is never held again by this
+        // connection: it ends now rather than when its retransmissions lapse.
+        if unheld {
+            if let Proto::Stream(Some(conn)) = &mut self.sockets[index].proto {
+                conn.tcb.abort(now);
+            }
+            self.settle_stream(index);
         }
+        tx
     }
 
     /// Feed one inbound TCP segment (already checksum-verified by the
@@ -1834,8 +1855,13 @@ impl SocketService {
             cookies_engaged,
             ..StreamIo::default()
         };
-        io.tx
-            .extend(route_segments_to(interfaces, peer, &emitted, now));
+        io.tx.extend(route_segments_to(
+            interfaces,
+            peer,
+            destination,
+            &emitted,
+            now,
+        ));
         self.drain_listener_accepts(interfaces, lindex, now);
         io
     }
@@ -1851,20 +1877,25 @@ impl SocketService {
     ) -> FrameBatch {
         let mut emitted: Vec<PeerOutSeg> = Vec::new();
         if let Proto::Listen(listening) = &mut self.sockets[lindex].proto {
-            listening.listener.advance(now, |peer, out| {
-                emitted.push((peer, out.meta, out.payload.to_vec(), out.gso_size, out.ecn));
+            listening.listener.advance(now, |peer, local, out| {
+                emitted.push((
+                    peer,
+                    local,
+                    out.meta,
+                    out.payload.to_vec(),
+                    out.gso_size,
+                    out.ecn,
+                ));
                 true
             });
         }
         let mut tx = FrameBatch::new();
-        for (peer, meta, payload, gso_size, ecn) in &emitted {
+        for (peer, local, meta, payload, gso_size, ecn) in &emitted {
             if let Ok((iface, _mss)) = interfaces.egress_mss_for(peer.addr, peer.link, now) {
-                if let Ok(frames) =
-                    interfaces.send_tcp_on(iface, peer.addr, meta, payload, *gso_size, *ecn, now)
-                {
-                    if !frames.is_empty() {
-                        tx.push((iface, frames));
-                    }
+                if let Ok((tag, sent)) = interfaces.send_tcp_on(
+                    iface, *local, peer.addr, meta, payload, *gso_size, *ecn, now,
+                ) {
+                    push_tagged(&mut tx, tag, sent);
                 }
             }
         }
@@ -2000,6 +2031,37 @@ impl SocketService {
                 // A datagram socket, an echo socket, an unconnected stream
                 // socket and a watch have no timers to advance.
                 Proto::Datagram(_) | Proto::Stream(None) | Proto::Echo(_) | Proto::Watch(_) => {}
+            }
+            i += 1;
+        }
+        #[cfg(test)]
+        self.assert_indices_agree();
+        io
+    }
+
+    /// End every connection from an address no interface holds now — the
+    /// link moved to another network, or a lease or an address's lifetime ran
+    /// out — so its client learns at once that it was reset rather than after
+    /// the retransmissions time out.
+    #[must_use]
+    pub fn abort_unheld(&mut self, interfaces: &mut Netstack, now: Duration64) -> StreamIo {
+        let mut io = StreamIo::default();
+        let mut i = 0;
+        while i < self.sockets.len() {
+            let entry = &self.sockets[i];
+            // One already ended waits only for its client to close it.
+            let unheld = matches!(&entry.proto, Proto::Stream(Some(conn)) if !matches!(conn.tcb.state(), State::Closed))
+                && !interfaces.has_local_address(entry.family, entry.local_addr);
+            if unheld {
+                if let Proto::Stream(Some(conn)) = &mut self.sockets[i].proto {
+                    conn.tcb.abort(now);
+                }
+                self.settle_stream(i);
+                io.tx.extend(self.pump_stream(interfaces, i, now));
+                if self.reap_if_done(i) {
+                    // A reap swap-removed this slot; re-examine it.
+                    continue;
+                }
             }
             i += 1;
         }
@@ -3301,6 +3363,7 @@ fn drain_segments(tcb: &mut Tcb, now: Duration64) -> Vec<OutSeg> {
 fn route_segments_to(
     interfaces: &mut Netstack,
     peer: Peer,
+    local: IpAddr,
     segs: &[OutSeg],
     now: Duration64,
 ) -> FrameBatch {
@@ -3310,18 +3373,26 @@ fn route_segments_to(
     let Ok((iface, _mss)) = interfaces.egress_mss_for(peer.addr, peer.link, now) else {
         return FrameBatch::new();
     };
-    let mut frames = Vec::new();
+    let mut tx = FrameBatch::new();
     for (meta, payload, gso_size, ecn) in segs {
-        if let Ok(more) =
-            interfaces.send_tcp_on(iface, peer.addr, meta, payload, *gso_size, *ecn, now)
+        if let Ok((tag, sent)) =
+            interfaces.send_tcp_on(iface, local, peer.addr, meta, payload, *gso_size, *ecn, now)
         {
-            frames.extend(more);
+            push_tagged(&mut tx, tag, sent);
         }
     }
-    if frames.is_empty() {
-        FrameBatch::new()
-    } else {
-        alloc::vec![(iface, frames)]
+    tx
+}
+
+/// Add `frames` to `tx` under `tag`, beside any already bound there.
+fn push_tagged(tx: &mut FrameBatch, tag: [u8; IF_NAME_LEN], frames: impl Iterator<Item = TxFrame>) {
+    if let Some((_, batch)) = tx.iter_mut().find(|(bound, _)| *bound == tag) {
+        batch.extend(frames);
+        return;
+    }
+    let batch: Vec<TxFrame> = frames.collect();
+    if !batch.is_empty() {
+        tx.push((tag, batch));
     }
 }
 
@@ -3576,12 +3647,12 @@ fn is_discovery(caller: &Caller) -> bool {
 }
 
 fn status_reply(response: &mut [u8]) -> Result<SocketReply, Errno> {
-    if response.len() < STATUS_REPLY_LEN {
+    let len = write_status_reply(Ok(()), response);
+    if len == 0 {
         return Err(Errno::BufferTooSmall);
     }
-    response[..STATUS_REPLY_LEN].copy_from_slice(&encode_status_reply(Ok(())));
     Ok(SocketReply {
-        len: STATUS_REPLY_LEN,
+        len,
         tx: Vec::new(),
         watch: None,
     })

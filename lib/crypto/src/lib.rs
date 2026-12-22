@@ -34,12 +34,14 @@ pub mod constant_time;
 pub mod ffdh;
 pub mod fingerprint;
 pub mod hash;
+pub mod ieee80211;
 pub mod kdf;
 pub mod kem;
 pub mod mac;
 pub mod nistp;
 pub mod ntlm;
 pub mod pdf;
+pub mod sae;
 pub mod sign;
 pub mod stream;
 #[cfg(test)]
@@ -86,15 +88,15 @@ pub use kem::{
     MLKEM768_SHARED_KEY_LEN,
 };
 pub use mac::{
-    aes128_cmac, aes128_cmac_verify, aes128_gmac, aes128_gmac_verify, hmac_sha1, hmac_sha1_parts,
-    hmac_sha1_verify, hmac_sha256, hmac_sha256_parts, hmac_sha256_verify, hmac_sha384,
-    hmac_sha384_parts, hmac_sha384_verify, hmac_sha512, hmac_sha512_parts, hmac_sha512_verify,
-    poly1305, poly1305_verify, Aes128MacKey, AesGmacNonce, AesMacTag, HmacSha1Key, HmacSha1Tag,
-    HmacSha256Key, HmacSha256Tag, HmacSha384Key, HmacSha384Tag, HmacSha512Key, HmacSha512Tag,
-    Poly1305Key, Poly1305Tag, AES128_MAC_KEY_LEN, AES_GMAC_NONCE_LEN, AES_MAC_TAG_LEN,
-    HMAC_SHA1_KEY_LEN, HMAC_SHA1_TAG_LEN, HMAC_SHA256_KEY_LEN, HMAC_SHA256_TAG_LEN,
-    HMAC_SHA384_KEY_LEN, HMAC_SHA384_TAG_LEN, HMAC_SHA512_KEY_LEN, HMAC_SHA512_TAG_LEN,
-    POLY1305_KEY_LEN, POLY1305_TAG_LEN,
+    aes128_cmac, aes128_cmac_parts, aes128_cmac_verify, aes128_gmac, aes128_gmac_verify, hmac_sha1,
+    hmac_sha1_parts, hmac_sha1_verify, hmac_sha256, hmac_sha256_parts, hmac_sha256_verify,
+    hmac_sha384, hmac_sha384_parts, hmac_sha384_verify, hmac_sha512, hmac_sha512_parts,
+    hmac_sha512_verify, poly1305, poly1305_verify, Aes128MacKey, AesGmacNonce, AesMacTag,
+    HmacSha1Key, HmacSha1Tag, HmacSha256Key, HmacSha256Tag, HmacSha384Key, HmacSha384Tag,
+    HmacSha512Key, HmacSha512Tag, Poly1305Key, Poly1305Tag, AES128_MAC_KEY_LEN, AES_GMAC_NONCE_LEN,
+    AES_MAC_TAG_LEN, HMAC_SHA1_KEY_LEN, HMAC_SHA1_TAG_LEN, HMAC_SHA256_KEY_LEN,
+    HMAC_SHA256_TAG_LEN, HMAC_SHA384_KEY_LEN, HMAC_SHA384_TAG_LEN, HMAC_SHA512_KEY_LEN,
+    HMAC_SHA512_TAG_LEN, POLY1305_KEY_LEN, POLY1305_TAG_LEN,
 };
 pub use nistp::{
     NistCurveError, P256Point, P256PublicKey, P256Scalar, P256SecretKey, P256SharedSecret,

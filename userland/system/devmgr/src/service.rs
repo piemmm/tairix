@@ -19,15 +19,18 @@
 //! outstanding. The exceptions are the milestones with no generation bump
 //! behind them — an unfetched catalogue, and a device channel a service was
 //! not yet up to accept — which wait under a bounded retry deadline
-//! (`DEFERRED_RETRY_NS`). A failure in a tree-seam
+//! (`DEFERRED_RETRY_NS`) that doubles while they keep failing, up to
+//! `DEFERRED_RETRY_MAX_NS`, and resets on any move. A failure in a tree-seam
 //! operation ends the loop fail-closed with the reported [`Errno`]; a catalogue that cannot be fetched is fail-soft —
 //! the service loads nothing but keeps observing.
 
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::iter;
 
 use tairix_abi::hwtree::snapshot_nodes;
 use tairix_abi::hwtree::HW_TREE_READ_START;
+use tairix_abi::net_ipc::IF_NAME_LEN;
 use tairix_abi::sound_cue::SoundEvent;
 use tairix_abi::waitset::WaitSourceKind;
 use tairix_abi::{Errno, HwNode, HwTreeHeader, NoticeTopic};
@@ -38,13 +41,16 @@ use tairix_util::fallible::read_snapshot;
 use crate::audiobind::{self, AudioBaselineSource, AudioBindState, AudiodBind};
 use crate::autoload::{match_and_load, unload_vanished, AutoloadState, NodeReport};
 use crate::events;
-use crate::netbind::{bind_new_channels, NetBindState, NetstackBind};
+use crate::netbind::{
+    bind_channels, live_channels, settled_ids, DeviceChannels, NetBindState, NetstackBind,
+};
 use crate::netcfg::{
     deliver_interface_configs, deliver_network_settings, NetConfigState, NetIfConfigState,
     NetworkConfigSource, NetworkInterfaceConfigSource,
 };
 use crate::presence::{BootSettle, Devices, Pending, Presence};
 use crate::store::{fetch_catalogue, CatalogueDriver, DriverStoreCall};
+use crate::wlanbind::{bind_radios, WlanBindState, WlandBind};
 
 /// The kernel-facing hardware-tree operations the reactive loop performs,
 /// abstracted so the loop is host-testable against a scripted double.
@@ -83,18 +89,44 @@ pub enum Woken {
     /// The mount table moved. A move of the tree fires its own source, so the
     /// tree as last read still stands.
     Mounts,
+    /// The system services moved: a service a channel or configuration was
+    /// handed to may have restarted holding none of it.
+    Services,
 }
 
-/// What the device manager's wait is woken by, as wait-set members: the
-/// hardware tree, and the mount table — the root volume being mounted is
-/// when the administrator's configuration on it becomes readable, and no
-/// tree move marks it.
-pub const WAKE_SOURCES: [(WaitSourceKind, u64); 2] = [
-    (WaitSourceKind::HardwareTree, 0),
-    (
-        WaitSourceKind::SystemNotice,
-        NoticeTopic::Mounts.as_u32() as u64,
-    ),
+/// One wait-set member the device manager's wait is woken by, and the wake
+/// it stands for.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct WakeSource {
+    /// The kind of source.
+    pub kind: WaitSourceKind,
+    /// The source's id within its kind.
+    pub id: u64,
+    /// The wake it stands for.
+    pub woken: Woken,
+}
+
+/// What the device manager's wait is woken by: the hardware tree; the mount
+/// table — the root volume being mounted is when the administrator's
+/// configuration on it becomes readable, and no tree move marks it; and the
+/// system services, since a restarted network or audio service holds nothing
+/// it was handed.
+pub const WAKE_SOURCES: [WakeSource; 3] = [
+    WakeSource {
+        kind: WaitSourceKind::HardwareTree,
+        id: 0,
+        woken: Woken::Tree,
+    },
+    WakeSource {
+        kind: WaitSourceKind::SystemNotice,
+        id: NoticeTopic::Mounts.as_u32() as u64,
+        woken: Woken::Mounts,
+    },
+    WakeSource {
+        kind: WaitSourceKind::SystemNotice,
+        id: NoticeTopic::Services.as_u32() as u64,
+        woken: Woken::Services,
+    },
 ];
 
 /// Deadline [`run`] waits under while any deferred milestone is outstanding.
@@ -118,6 +150,13 @@ pub const WAKE_SOURCES: [(WaitSourceKind, u64); 2] = [
 /// against wakes while it has not — the whole desktop and network bring-up
 /// queues behind these milestones, so it is short.
 const DEFERRED_RETRY_NS: u64 = 250_000_000;
+
+/// The longest wait between retries of a milestone that keeps failing. Each
+/// retry the deadline brings with the work still outstanding doubles the wait
+/// up to this; a move of the tree, the mounts or the services resets it. A
+/// service that is coming announces itself through the services notice, so
+/// past the first few the timer is only a guard against a missed one.
+const DEFERRED_RETRY_MAX_NS: u64 = 60_000_000_000;
 
 /// (Re)fetch the catalogue while it has not yet been obtained, then — reading
 /// the current tree through `tree` again (reporting and collecting its nodes)
@@ -149,50 +188,17 @@ const DEFERRED_RETRY_NS: u64 = 250_000_000;
 /// snapshot's working lists cannot be allocated; on any error no driver is
 /// loaded or unloaded. A catalogue-fetch failure is
 /// **not** propagated — it is fail-soft (logged, retried).
-#[allow(clippy::too_many_arguments)]
 fn react_once<T: HwTreeService + Presence, C: DriverStoreCall>(
     tree: &mut T,
     store: &mut C,
-    netstack: &mut dyn NetstackBind,
-    audiod: &mut dyn AudiodBind,
-    audiocfg: &mut dyn AudioBaselineSource,
-    netcfg: &mut dyn NetworkConfigSource,
-    netifcfg: &mut dyn NetworkInterfaceConfigSource,
-    netbind: &mut NetBindState,
-    audiobind: &mut AudioBindState,
-    netconfig: &mut NetConfigState,
-    netifconfig: &mut NetIfConfigState,
-    catalogue: &mut Option<Vec<CatalogueDriver>>,
-    state: &mut AutoloadState,
-    settle: &mut BootSettle,
-    devices: &mut Devices,
-    read: &mut TreeRead,
+    seams: &mut Seams<'_>,
+    memory: &mut Memory,
     reply_buf: &mut [u8],
     sink: &dyn Sink,
 ) -> Result<(), Errno> {
-    let mut catalogue_arrived = false;
-    if catalogue.is_none() {
-        match fetch_catalogue(store, reply_buf) {
-            Ok(fetched) => {
-                *catalogue = Some(fetched);
-                catalogue_arrived = true;
-            }
-            Err(_) => {
-                // Fail-soft: no store served yet (unbound endpoint) or an
-                // unreadable store loads nothing this cycle, but the service
-                // keeps observing and retries on the next generation bump.
-                log_event(
-                    sink,
-                    &Event {
-                        level: Level::Warn,
-                        id: events::DRIVER_STORE_UNAVAILABLE,
-                        message: "driver-store catalogue unavailable; retrying on re-evaluation",
-                        fields: &[],
-                    },
-                );
-            }
-        }
-    }
+    let catalogue_arrived = fetch_missing_catalogue(store, memory, reply_buf, sink);
+    let read = &mut memory.read;
+    let state = &mut memory.state;
     if read.stale {
         read.again(tree)?;
         state.generation = read.generation;
@@ -202,6 +208,7 @@ fn react_once<T: HwTreeService + Presence, C: DriverStoreCall>(
     state.now_ns = now_ns;
     let present = node_ids(nodes)?;
     let serving = serving_roles(nodes)?;
+    let settled = settled_ids(nodes)?;
     // A node id is never reissued, so a snapshot with the same ids and serving
     // roles, no driver ended, no restart due and nothing left over from the
     // last pass gives the tree passes nothing to do.
@@ -209,13 +216,18 @@ fn react_once<T: HwTreeService + Presence, C: DriverStoreCall>(
         || present != state.observed
         || serving != state.serving
         || state.any_ended(nodes)
-        || state.restart_due()
-        || netbind.has_deferred_work()
-        || audiobind.has_deferred_work();
+        || state.restart_due();
+    // A driver settling changes nothing the match acts on, but it is when the
+    // device's channels may be read.
+    let channels_moved = restructured
+        || settled != memory.settled
+        || memory.netbind.has_deferred_work()
+        || memory.wlanbind.has_deferred_work()
+        || memory.audiobind.has_deferred_work();
     if restructured {
         // Match against the obtained catalogue, or an empty set while it is
         // not yet available (every node left unbound until the store binds).
-        let drivers: &[CatalogueDriver] = catalogue.as_deref().unwrap_or(&[]);
+        let drivers: &[CatalogueDriver] = memory.catalogue.as_deref().unwrap_or(&[]);
         let mut candidates: Vec<DriverCandidate<'_>> = Vec::new();
         candidates
             .try_reserve_exact(drivers.len())
@@ -236,29 +248,56 @@ fn react_once<T: HwTreeService + Presence, C: DriverStoreCall>(
     // before binding any channel, so a freshly-bound interface adopts it at
     // construction. Fail-soft: an unreadable store (pre-unlock) or a stack
     // not yet up is retried on the next generation bump.
-    deliver_network_settings(netcfg, netconfig, netstack, sink);
-    audiobind::deliver_audio_baseline(audiocfg, audiobind, audiod, sink);
-    if restructured {
-        // Hand each newly-discovered NIC and sound device channel (a
-        // `netchan` / `audiochan` node a bound driver emitted) to its
-        // service, each endpoint once, fail-soft (a service not yet up is
-        // retried).
-        bind_new_channels(nodes, netbind, netstack, sink);
-        audiobind::bind_new_channels(nodes, audiobind, audiod, sink);
+    deliver_network_settings(seams.netcfg, &mut memory.netconfig, seams.netstack, sink);
+    audiobind::deliver_audio_baseline(seams.audiocfg, &mut memory.audiobind, seams.audiod, sink);
+    if channels_moved {
+        // Hand each device's channels to their services, fail-soft (a service
+        // not yet up is retried).
+        memory.live = live_channels(nodes, &settled);
+        bind_channels(
+            nodes,
+            &memory.live,
+            &mut memory.netbind,
+            seams.netstack,
+            sink,
+        );
+        audiobind::bind_new_channels(nodes, &mut memory.audiobind, seams.audiod, sink);
     }
     // After the hand-off, so an interface that bound this cycle is configured
     // in the same reaction.
-    deliver_interface_configs(netifcfg, netifconfig, netbind, netstack, sink);
-    let channels_owed = netbind.has_deferred_work() || audiobind.has_deferred_work();
-    if settle.observe(
+    deliver_interface_configs(
+        seams.netifcfg,
+        &mut memory.netifconfig,
+        &memory.netbind,
+        seams.netstack,
+        sink,
+    );
+    // After the configuration, so a radio is handed to the wireless service
+    // under the name the stack now has for it.
+    let names = radio_names(&memory.netbind, &memory.netifconfig);
+    if channels_moved || names != memory.radio_names || memory.wlanbind.has_deferred_work() {
+        memory.radio_names = names;
+        bind_radios(
+            &memory.live,
+            &memory.radio_names,
+            &mut memory.wlanbind,
+            seams.wland,
+            sink,
+        );
+    }
+    memory.settled = settled;
+    let channels_owed = memory.netbind.has_deferred_work()
+        || memory.wlanbind.has_deferred_work()
+        || memory.audiobind.has_deferred_work();
+    if memory.settle.observe(
         now_ns,
-        catalogue.is_some(),
+        memory.catalogue.is_some(),
         pending(nodes, state, channels_owed),
         sink,
     ) {
         tree.settled();
     }
-    let moves = devices.update(nodes, &state.observed, &present);
+    let moves = memory.devices.update(nodes, &state.observed, &present);
     for event in iter::repeat_n(SoundEvent::DeviceDetached, moves.left)
         .chain(iter::repeat_n(SoundEvent::DeviceAttached, moves.arrived))
     {
@@ -267,6 +306,50 @@ fn react_once<T: HwTreeService + Presence, C: DriverStoreCall>(
     state.observed = present;
     state.serving = serving;
     Ok(())
+}
+
+/// Fetch the driver-store catalogue while none is held, answering whether it
+/// arrived.
+///
+/// Fail-soft: no store served yet (an unbound endpoint) or an unreadable store
+/// loads nothing this cycle, and the service keeps observing and asks again on
+/// the next re-evaluation.
+fn fetch_missing_catalogue<C: DriverStoreCall>(
+    store: &mut C,
+    memory: &mut Memory,
+    reply_buf: &mut [u8],
+    sink: &dyn Sink,
+) -> bool {
+    if memory.catalogue.is_some() {
+        return false;
+    }
+    if let Ok(fetched) = fetch_catalogue(store, reply_buf) {
+        memory.catalogue = Some(fetched);
+        true
+    } else {
+        log_event(
+            sink,
+            &Event {
+                level: Level::Warn,
+                id: events::DRIVER_STORE_UNAVAILABLE,
+                message: "driver-store catalogue unavailable; retrying on re-evaluation",
+                fields: &[],
+            },
+        );
+        false
+    }
+}
+
+/// The name the stack has for each device's interface, which its radio is
+/// handed to the wireless service under.
+fn radio_names(
+    netbind: &NetBindState,
+    netifconfig: &NetIfConfigState,
+) -> BTreeMap<u32, [u8; IF_NAME_LEN]> {
+    netbind
+        .nics()
+        .map(|nic| (nic.device, netifconfig.name_of(nic)))
+        .collect()
 }
 
 /// The hardware tree as last read: the buffer a read fills, which grows to
@@ -406,66 +489,19 @@ fn serving_roles(nodes: &[HwNode]) -> Result<Vec<(u32, u8)>, Errno> {
 /// snapshot decode failure, or [`Errno::OutOfMemory`]; the loop is
 /// fail-closed and never silently continues past such an error. A
 /// catalogue-fetch failure is fail-soft, not propagated.
-#[allow(clippy::too_many_arguments)]
 pub fn run<T: HwTreeService + Presence, C: DriverStoreCall>(
     tree: &mut T,
     store: &mut C,
-    netstack: &mut dyn NetstackBind,
-    audiod: &mut dyn AudiodBind,
-    audiocfg: &mut dyn AudioBaselineSource,
-    netcfg: &mut dyn NetworkConfigSource,
-    netifcfg: &mut dyn NetworkInterfaceConfigSource,
+    mut seams: Seams<'_>,
     sink: &dyn Sink,
     reply_buf: &mut [u8],
     budget: Option<u32>,
 ) -> Result<(), Errno> {
-    let mut catalogue: Option<Vec<CatalogueDriver>> = None;
-    // The memory of whether the stack-wide `net.*` policy has been
-    // delivered to the network stack (once, `plans/NETWORK.md` N9b-2).
-    let mut netconfig = NetConfigState::new();
-    // The memory of which per-interface `network.conf` configurations have
-    // been delivered (each when its interface binds, `plans/NETWORK.md`
-    // N9b-3-1).
-    let mut netifconfig = NetIfConfigState::new();
-    // The memory of which NIC device channels have been handed to the
-    // network stack: each `netchan` endpoint is bound exactly once across
-    // every generation bump.
-    let mut netbind = NetBindState::new();
-    // The same memory for sound devices: each `audiochan` endpoint is handed
-    // to the audio service exactly once across every generation bump.
-    let mut audiobind_state = AudioBindState::new();
-    // The per-node bindings and decision memory: a re-match of a changed tree
-    // re-logs only the nodes whose decision changed, never every unbound one
-    // over the slow diagnostic serial line.
-    let mut state = AutoloadState::default();
-    let mut settle = BootSettle::default();
-    let mut devices = Devices::default();
-    // The snapshot the service keeps for its lifetime: its buffer starts
-    // empty and is sized to the discovered tree on the first read, growing
-    // later only if the tree ever grows past it (no caller-picked ceiling).
-    let mut read = TreeRead::new();
-
-    react_once(
-        tree,
-        store,
-        netstack,
-        audiod,
-        audiocfg,
-        netcfg,
-        netifcfg,
-        &mut netbind,
-        &mut audiobind_state,
-        &mut netconfig,
-        &mut netifconfig,
-        &mut catalogue,
-        &mut state,
-        &mut settle,
-        &mut devices,
-        &mut read,
-        reply_buf,
-        sink,
-    )?;
+    let mut memory = Memory::new();
+    memory.note_incarnations(seams.peers);
+    react_once(tree, store, &mut seams, &mut memory, reply_buf, sink)?;
     let mut reactions = 0u32;
+    let mut retry_ns = DEFERRED_RETRY_NS;
     loop {
         if budget.is_some_and(|max| reactions >= max) {
             return Ok(());
@@ -476,54 +512,196 @@ pub fn run<T: HwTreeService + Presence, C: DriverStoreCall>(
         // nothing for the life of the boot. Each deferral reports concrete
         // work in hand, so a machine with no such device still waits
         // indefinitely rather than polling.
-        let outstanding = catalogue.is_none()
-            || netbind.has_deferred_work()
-            || audiobind_state.has_deferred_work()
-            || netconfig.has_deferred_work();
-        let deferred_ns = if outstanding {
-            DEFERRED_RETRY_NS
-        } else {
-            u64::MAX
-        };
+        let outstanding = memory.catalogue.is_none()
+            || memory.channels_owed()
+            || memory.netconfig.has_deferred_work();
+        if !outstanding {
+            retry_ns = DEFERRED_RETRY_NS;
+        }
+        let deferred_ns = if outstanding { retry_ns } else { u64::MAX };
         // Neither a settle wait lapsing nor a restart falling due changes a
         // generation.
         let now_ns = tree.now_ns();
-        let settling_ns = settle
+        let settling_ns = memory
+            .settle
             .deadline()
             .map_or(u64::MAX, |at| at.saturating_sub(now_ns));
-        let restart_ns = state
+        let restart_ns = memory
+            .state
             .next_restart_ns()
             .map_or(u64::MAX, |at| at.saturating_sub(now_ns));
         let timeout_ns = deferred_ns.min(settling_ns).min(restart_ns);
         match tree.wait_for_change(timeout_ns) {
-            Ok(Woken::Tree) => read.stale = true,
-            // The mount table moved, or the deadline elapsed with work still
-            // outstanding: either way re-react, over the tree as last read, so
-            // the deferred milestone is retried.
-            Ok(Woken::Mounts) | Err(Errno::TimedOut) => {}
+            Ok(woken) => {
+                retry_ns = DEFERRED_RETRY_NS;
+                match woken {
+                    Woken::Tree => memory.read.stale = true,
+                    Woken::Services => memory.reoffer_restarted(seams.peers),
+                    // The mount table moved: re-react over the tree as last
+                    // read.
+                    Woken::Mounts => {}
+                }
+            }
+            // The deadline elapsed: re-react over the tree as last read, so the
+            // deferred milestone is retried, and wait longer before the next.
+            Err(Errno::TimedOut) => {
+                if timeout_ns == deferred_ns {
+                    retry_ns = retry_ns.saturating_mul(2).min(DEFERRED_RETRY_MAX_NS);
+                }
+            }
             Err(err) => return Err(err),
         }
-        react_once(
-            tree,
-            store,
-            netstack,
-            audiod,
-            audiocfg,
-            netcfg,
-            netifcfg,
-            &mut netbind,
-            &mut audiobind_state,
-            &mut netconfig,
-            &mut netifconfig,
-            &mut catalogue,
-            &mut state,
-            &mut settle,
-            &mut devices,
-            &mut read,
-            reply_buf,
-            sink,
-        )?;
+        react_once(tree, store, &mut seams, &mut memory, reply_buf, sink)?;
         reactions += 1;
+    }
+}
+
+/// What the device manager hands its findings to and reads its configuration
+/// from, each behind a seam so the loop is host-testable.
+pub struct Seams<'a> {
+    /// The network stack: NIC channels, the stack-wide policy, each
+    /// interface's configuration.
+    pub netstack: &'a mut dyn NetstackBind,
+    /// The wireless service: radios' control channels.
+    pub wland: &'a mut dyn WlandBind,
+    /// The audio service: sound devices' channels and their baseline.
+    pub audiod: &'a mut dyn AudiodBind,
+    /// Where the audio baseline is read.
+    pub audiocfg: &'a mut dyn AudioBaselineSource,
+    /// Where the stack-wide network policy is read.
+    pub netcfg: &'a mut dyn NetworkConfigSource,
+    /// Where each interface's configuration is read.
+    pub netifcfg: &'a mut dyn NetworkInterfaceConfigSource,
+    /// Which start of each service handed state is running.
+    pub peers: &'a mut dyn Peers,
+}
+
+/// Which start of each service the device manager hands state to is running,
+/// behind a seam so the policy is host-testable. The production
+/// implementation reads each service's standing through the System
+/// Information API's ungated service-state query.
+pub trait Peers {
+    /// How many times this boot has started the service named `service`.
+    ///
+    /// # Errors
+    ///
+    /// The query's failure: the information service is not up, or the
+    /// service manager knows no such service.
+    fn incarnation(&mut self, service: &str) -> Result<u32, Errno>;
+}
+
+/// A service the device manager hands state to.
+#[derive(Copy, Clone)]
+enum Peer {
+    Netstack,
+    Wland,
+    Audiod,
+}
+
+impl Peer {
+    const ALL: [Self; 3] = [Self::Netstack, Self::Wland, Self::Audiod];
+
+    /// Its name, as its bundle and the service manager have it.
+    const fn service(self) -> &'static str {
+        match self {
+            Self::Netstack => "netstack",
+            Self::Wland => "wland",
+            Self::Audiod => "audiod",
+        }
+    }
+}
+
+/// What the loop remembers from one reaction to the next.
+struct Memory {
+    /// The driver catalogue, once fetched.
+    catalogue: Option<Vec<CatalogueDriver>>,
+    /// Whether the stack-wide `net.*` policy has been delivered.
+    netconfig: NetConfigState,
+    /// Which per-interface configurations have been delivered.
+    netifconfig: NetIfConfigState,
+    /// Which NIC channels the network stack holds, and each device's name.
+    netbind: NetBindState,
+    /// Which radio control channels the wireless service holds.
+    wlanbind: WlanBindState,
+    /// Which sound channels the audio service holds.
+    audiobind: AudioBindState,
+    /// The per-node bindings and decisions, so a re-match of a changed tree
+    /// re-logs only the nodes whose decision changed.
+    state: AutoloadState,
+    settle: BootSettle,
+    devices: Devices,
+    /// The tree as last read, its buffer kept and grown to the tree.
+    read: TreeRead,
+    /// The settled nodes of the snapshot the channel passes last ran over.
+    settled: Vec<u32>,
+    /// Each device's live channels as the channel passes last read them.
+    live: BTreeMap<u32, DeviceChannels>,
+    /// The name each device's interface had when radios were last handed on.
+    radio_names: BTreeMap<u32, [u8; IF_NAME_LEN]>,
+    /// Which start of each [`Peer`] was last seen running, by its order in
+    /// [`Peer::ALL`]; `None` where it could not be read.
+    incarnations: [Option<u32>; Peer::ALL.len()],
+}
+
+impl Memory {
+    fn new() -> Self {
+        Self {
+            catalogue: None,
+            netconfig: NetConfigState::new(),
+            netifconfig: NetIfConfigState::new(),
+            netbind: NetBindState::new(),
+            wlanbind: WlanBindState::default(),
+            audiobind: AudioBindState::new(),
+            state: AutoloadState::default(),
+            settle: BootSettle::default(),
+            devices: Devices::default(),
+            read: TreeRead::new(),
+            settled: Vec::new(),
+            live: BTreeMap::new(),
+            radio_names: BTreeMap::new(),
+            incarnations: [None; Peer::ALL.len()],
+        }
+    }
+
+    /// Note which start of each peer runs.
+    fn note_incarnations(&mut self, peers: &mut dyn Peers) {
+        for peer in Peer::ALL {
+            self.incarnations[peer as usize] = peers.incarnation(peer.service()).ok();
+        }
+    }
+
+    /// Offer again to each peer that started afresh since it was last seen:
+    /// a restarted service holds nothing it was handed, and one that did not
+    /// restart is spared the repeats. A peer whose start cannot be read is
+    /// offered again, as a restart would be.
+    fn reoffer_restarted(&mut self, peers: &mut dyn Peers) {
+        for peer in Peer::ALL {
+            let running = peers.incarnation(peer.service()).ok();
+            let known = core::mem::replace(&mut self.incarnations[peer as usize], running);
+            if running.is_none() || running != known {
+                self.reoffer_to(peer);
+            }
+        }
+    }
+
+    /// Offer `peer` everything it is handed again.
+    fn reoffer_to(&mut self, peer: Peer) {
+        match peer {
+            Peer::Netstack => {
+                self.netbind.reoffer();
+                self.netconfig.redeliver();
+                self.netifconfig.redeliver();
+            }
+            Peer::Wland => self.wlanbind.reoffer(),
+            Peer::Audiod => self.audiobind.reoffer(),
+        }
+    }
+
+    /// Whether a channel hand-off is owed that no tree move will prompt.
+    fn channels_owed(&self) -> bool {
+        self.netbind.has_deferred_work()
+            || self.wlanbind.has_deferred_work()
+            || self.audiobind.has_deferred_work()
     }
 }
 
@@ -730,18 +908,44 @@ mod tests {
         }
     }
 
+    /// A no-op [`WlandBind`] for the loop tests, whose trees carry no radio.
+    /// The hand-off policy itself is tested in `crate::wlanbind`.
+    struct NoWland;
+    impl WlandBind for NoWland {
+        fn bind_device(
+            &mut self,
+            _endpoint: u64,
+            _iface: &[u8; tairix_abi::net_ipc::IF_NAME_LEN],
+            _channel: u32,
+        ) -> Result<(), Errno> {
+            Ok(())
+        }
+
+        fn unbind_device(&mut self, _channel: u32) -> Result<(), Errno> {
+            Ok(())
+        }
+    }
+
     /// A no-op [`NetstackBind`] for the loop tests, whose hardware trees
-    /// carry no `netchan` node — so `bind_new_channels` never calls it. The
+    /// carry no `netchan` node — so `bind_channels` never calls it. The
     /// netchan hand-off policy itself is tested directly in `crate::netbind`.
     struct NoNetstack;
     impl NetstackBind for NoNetstack {
+        fn unbind_driver(&mut self, _channel: u32) -> Result<(), Errno> {
+            Ok(())
+        }
+
         fn bind_driver(
             &mut self,
             _endpoint_id: u64,
-            _iface: &[u8; tairix_abi::net_ipc::IF_NAME_LEN],
+            iface: &[u8; tairix_abi::net_ipc::IF_NAME_LEN],
             _node_location: u64,
-        ) -> Result<[u8; 6], Errno> {
-            Ok([2, 0, 0, 0, 0, 1])
+            _channel: u32,
+        ) -> Result<tairix_abi::net_ipc::BoundDriver, Errno> {
+            Ok(tairix_abi::net_ipc::BoundDriver {
+                mac: [2, 0, 0, 0, 0, 1],
+                iface: *iface,
+            })
         }
 
         fn apply_settings(
@@ -816,6 +1020,14 @@ mod tests {
         }
     }
 
+    /// Peers that never restart.
+    struct SamePeers;
+    impl Peers for SamePeers {
+        fn incarnation(&mut self, _service: &str) -> Result<u32, Errno> {
+            Ok(1)
+        }
+    }
+
     fn bind(priority: u16, key: HwMatchKey) -> DriverBindKey {
         DriverBindKey::new(priority, key)
     }
@@ -838,11 +1050,15 @@ mod tests {
         run(
             &mut tree,
             &mut store,
-            &mut NoNetstack,
-            &mut NoAudiod,
-            &mut NoAudioBaseline,
-            &mut NoConfig,
-            &mut NoIfConfig,
+            Seams {
+                netstack: &mut NoNetstack,
+                wland: &mut NoWland,
+                audiod: &mut NoAudiod,
+                audiocfg: &mut NoAudioBaseline,
+                netcfg: &mut NoConfig,
+                netifcfg: &mut NoIfConfig,
+                peers: &mut SamePeers,
+            },
             &sink,
             &mut reply_buf,
             Some(0),
@@ -893,11 +1109,15 @@ mod tests {
         run(
             &mut tree,
             &mut store,
-            &mut NoNetstack,
-            &mut NoAudiod,
-            &mut NoAudioBaseline,
-            &mut NoConfig,
-            &mut NoIfConfig,
+            Seams {
+                netstack: &mut NoNetstack,
+                wland: &mut NoWland,
+                audiod: &mut NoAudiod,
+                audiocfg: &mut NoAudioBaseline,
+                netcfg: &mut NoConfig,
+                netifcfg: &mut NoIfConfig,
+                peers: &mut SamePeers,
+            },
             &sink,
             &mut reply_buf,
             Some(2),
@@ -927,11 +1147,15 @@ mod tests {
         run(
             &mut tree,
             &mut store,
-            &mut NoNetstack,
-            &mut NoAudiod,
-            &mut NoAudioBaseline,
-            &mut NoConfig,
-            &mut NoIfConfig,
+            Seams {
+                netstack: &mut NoNetstack,
+                wland: &mut NoWland,
+                audiod: &mut NoAudiod,
+                audiocfg: &mut NoAudioBaseline,
+                netcfg: &mut NoConfig,
+                netifcfg: &mut NoIfConfig,
+                peers: &mut SamePeers,
+            },
             &sink,
             &mut reply_buf,
             Some(1),
@@ -962,11 +1186,15 @@ mod tests {
         run(
             &mut tree,
             &mut store,
-            &mut NoNetstack,
-            &mut NoAudiod,
-            &mut NoAudioBaseline,
-            &mut NoConfig,
-            &mut NoIfConfig,
+            Seams {
+                netstack: &mut NoNetstack,
+                wland: &mut NoWland,
+                audiod: &mut NoAudiod,
+                audiocfg: &mut NoAudioBaseline,
+                netcfg: &mut NoConfig,
+                netifcfg: &mut NoIfConfig,
+                peers: &mut SamePeers,
+            },
             &sink,
             &mut reply_buf,
             Some(2),
@@ -998,11 +1226,15 @@ mod tests {
         run(
             &mut tree,
             &mut store,
-            &mut NoNetstack,
-            &mut NoAudiod,
-            &mut NoAudioBaseline,
-            &mut NoConfig,
-            &mut NoIfConfig,
+            Seams {
+                netstack: &mut NoNetstack,
+                wland: &mut NoWland,
+                audiod: &mut NoAudiod,
+                audiocfg: &mut NoAudioBaseline,
+                netcfg: &mut NoConfig,
+                netifcfg: &mut NoIfConfig,
+                peers: &mut SamePeers,
+            },
             &sink,
             &mut reply_buf,
             Some(1),
@@ -1035,11 +1267,15 @@ mod tests {
         run(
             &mut tree,
             &mut store,
-            &mut NoNetstack,
-            &mut NoAudiod,
-            &mut NoAudioBaseline,
-            &mut NoConfig,
-            &mut NoIfConfig,
+            Seams {
+                netstack: &mut NoNetstack,
+                wland: &mut NoWland,
+                audiod: &mut NoAudiod,
+                audiocfg: &mut NoAudioBaseline,
+                netcfg: &mut NoConfig,
+                netifcfg: &mut NoIfConfig,
+                peers: &mut SamePeers,
+            },
             &sink,
             &mut reply_buf,
             Some(0),
@@ -1077,11 +1313,15 @@ mod tests {
         run(
             &mut tree,
             &mut store,
-            &mut NoNetstack,
-            &mut NoAudiod,
-            &mut NoAudioBaseline,
-            &mut NoConfig,
-            &mut NoIfConfig,
+            Seams {
+                netstack: &mut NoNetstack,
+                wland: &mut NoWland,
+                audiod: &mut NoAudiod,
+                audiocfg: &mut NoAudioBaseline,
+                netcfg: &mut NoConfig,
+                netifcfg: &mut NoIfConfig,
+                peers: &mut SamePeers,
+            },
             &sink,
             &mut reply_buf,
             Some(0),
@@ -1133,11 +1373,15 @@ mod tests {
         run(
             &mut tree,
             &mut store,
-            &mut NoNetstack,
-            &mut NoAudiod,
-            &mut NoAudioBaseline,
-            &mut NoConfig,
-            &mut NoIfConfig,
+            Seams {
+                netstack: &mut NoNetstack,
+                wland: &mut NoWland,
+                audiod: &mut NoAudiod,
+                audiocfg: &mut NoAudioBaseline,
+                netcfg: &mut NoConfig,
+                netifcfg: &mut NoIfConfig,
+                peers: &mut SamePeers,
+            },
             &sink,
             &mut reply_buf,
             Some(1),
@@ -1173,11 +1417,15 @@ mod tests {
         run(
             &mut tree,
             &mut store,
-            &mut NoNetstack,
-            &mut NoAudiod,
-            &mut NoAudioBaseline,
-            &mut NoConfig,
-            &mut NoIfConfig,
+            Seams {
+                netstack: &mut NoNetstack,
+                wland: &mut NoWland,
+                audiod: &mut NoAudiod,
+                audiocfg: &mut NoAudioBaseline,
+                netcfg: &mut NoConfig,
+                netifcfg: &mut NoIfConfig,
+                peers: &mut SamePeers,
+            },
             &sink,
             &mut reply_buf,
             Some(1),
@@ -1215,11 +1463,15 @@ mod tests {
         run(
             &mut tree,
             &mut store,
-            &mut NoNetstack,
-            &mut NoAudiod,
-            &mut NoAudioBaseline,
-            &mut NoConfig,
-            &mut NoIfConfig,
+            Seams {
+                netstack: &mut NoNetstack,
+                wland: &mut NoWland,
+                audiod: &mut NoAudiod,
+                audiocfg: &mut NoAudioBaseline,
+                netcfg: &mut NoConfig,
+                netifcfg: &mut NoIfConfig,
+                peers: &mut SamePeers,
+            },
             &sink,
             &mut reply_buf,
             Some(1),
@@ -1254,11 +1506,15 @@ mod tests {
         run(
             &mut tree,
             &mut store,
-            &mut NoNetstack,
-            &mut NoAudiod,
-            &mut NoAudioBaseline,
-            &mut NoConfig,
-            &mut NoIfConfig,
+            Seams {
+                netstack: &mut NoNetstack,
+                wland: &mut NoWland,
+                audiod: &mut NoAudiod,
+                audiocfg: &mut NoAudioBaseline,
+                netcfg: &mut NoConfig,
+                netifcfg: &mut NoIfConfig,
+                peers: &mut SamePeers,
+            },
             &sink,
             &mut reply_buf,
             Some(1),
@@ -1301,11 +1557,15 @@ mod tests {
         run(
             &mut tree,
             &mut store,
-            &mut NoNetstack,
-            &mut NoAudiod,
-            &mut NoAudioBaseline,
-            &mut NoConfig,
-            &mut NoIfConfig,
+            Seams {
+                netstack: &mut NoNetstack,
+                wland: &mut NoWland,
+                audiod: &mut NoAudiod,
+                audiocfg: &mut NoAudioBaseline,
+                netcfg: &mut NoConfig,
+                netifcfg: &mut NoIfConfig,
+                peers: &mut SamePeers,
+            },
             &sink,
             &mut reply_buf,
             Some(2),
@@ -1335,11 +1595,15 @@ mod tests {
         run(
             &mut tree,
             &mut store,
-            &mut NoNetstack,
-            &mut NoAudiod,
-            &mut NoAudioBaseline,
-            &mut NoConfig,
-            &mut NoIfConfig,
+            Seams {
+                netstack: &mut NoNetstack,
+                wland: &mut NoWland,
+                audiod: &mut NoAudiod,
+                audiocfg: &mut NoAudioBaseline,
+                netcfg: &mut NoConfig,
+                netifcfg: &mut NoIfConfig,
+                peers: &mut SamePeers,
+            },
             &sink,
             &mut reply_buf,
             Some(1),
@@ -1385,11 +1649,15 @@ mod tests {
         run(
             &mut tree,
             &mut store,
-            &mut NoNetstack,
-            &mut NoAudiod,
-            &mut NoAudioBaseline,
-            &mut NoConfig,
-            &mut NoIfConfig,
+            Seams {
+                netstack: &mut NoNetstack,
+                wland: &mut NoWland,
+                audiod: &mut NoAudiod,
+                audiocfg: &mut NoAudioBaseline,
+                netcfg: &mut NoConfig,
+                netifcfg: &mut NoIfConfig,
+                peers: &mut SamePeers,
+            },
             &sink,
             &mut reply_buf,
             Some(1),
@@ -1432,11 +1700,15 @@ mod tests {
         run(
             &mut tree,
             &mut store,
-            &mut NoNetstack,
-            &mut NoAudiod,
-            &mut NoAudioBaseline,
-            &mut NoConfig,
-            &mut NoIfConfig,
+            Seams {
+                netstack: &mut NoNetstack,
+                wland: &mut NoWland,
+                audiod: &mut NoAudiod,
+                audiocfg: &mut NoAudioBaseline,
+                netcfg: &mut NoConfig,
+                netifcfg: &mut NoIfConfig,
+                peers: &mut SamePeers,
+            },
             &sink,
             &mut reply_buf,
             Some(2),
@@ -1488,11 +1760,15 @@ mod tests {
         run(
             &mut tree,
             &mut store,
-            &mut NoNetstack,
-            &mut NoAudiod,
-            &mut NoAudioBaseline,
-            &mut NoConfig,
-            &mut NoIfConfig,
+            Seams {
+                netstack: &mut NoNetstack,
+                wland: &mut NoWland,
+                audiod: &mut NoAudiod,
+                audiocfg: &mut NoAudioBaseline,
+                netcfg: &mut NoConfig,
+                netifcfg: &mut NoIfConfig,
+                peers: &mut SamePeers,
+            },
             &sink,
             &mut reply_buf,
             Some(1),
@@ -1532,11 +1808,15 @@ mod tests {
         run(
             &mut tree,
             &mut store,
-            &mut NoNetstack,
-            &mut NoAudiod,
-            &mut NoAudioBaseline,
-            &mut NoConfig,
-            &mut NoIfConfig,
+            Seams {
+                netstack: &mut NoNetstack,
+                wland: &mut NoWland,
+                audiod: &mut NoAudiod,
+                audiocfg: &mut NoAudioBaseline,
+                netcfg: &mut NoConfig,
+                netifcfg: &mut NoIfConfig,
+                peers: &mut SamePeers,
+            },
             &sink,
             &mut reply_buf,
             Some(0),
@@ -1560,11 +1840,15 @@ mod tests {
             run(
                 &mut tree,
                 &mut store,
-                &mut NoNetstack,
-                &mut NoAudiod,
-                &mut NoAudioBaseline,
-                &mut NoConfig,
-                &mut NoIfConfig,
+                Seams {
+                    netstack: &mut NoNetstack,
+                    wland: &mut NoWland,
+                    audiod: &mut NoAudiod,
+                    audiocfg: &mut NoAudioBaseline,
+                    netcfg: &mut NoConfig,
+                    netifcfg: &mut NoIfConfig,
+                    peers: &mut SamePeers,
+                },
                 &sink,
                 &mut reply_buf,
                 None
@@ -1586,11 +1870,15 @@ mod tests {
             run(
                 &mut tree,
                 &mut store,
-                &mut NoNetstack,
-                &mut NoAudiod,
-                &mut NoAudioBaseline,
-                &mut NoConfig,
-                &mut NoIfConfig,
+                Seams {
+                    netstack: &mut NoNetstack,
+                    wland: &mut NoWland,
+                    audiod: &mut NoAudiod,
+                    audiocfg: &mut NoAudioBaseline,
+                    netcfg: &mut NoConfig,
+                    netifcfg: &mut NoIfConfig,
+                    peers: &mut SamePeers,
+                },
                 &sink,
                 &mut reply_buf,
                 None
@@ -1683,11 +1971,15 @@ mod tests {
         run(
             &mut tree,
             &mut store,
-            &mut NoNetstack,
-            &mut NoAudiod,
-            &mut NoAudioBaseline,
-            &mut NoConfig,
-            &mut NoIfConfig,
+            Seams {
+                netstack: &mut NoNetstack,
+                wland: &mut NoWland,
+                audiod: &mut NoAudiod,
+                audiocfg: &mut NoAudioBaseline,
+                netcfg: &mut NoConfig,
+                netifcfg: &mut NoIfConfig,
+                peers: &mut SamePeers,
+            },
             &sink,
             &mut reply_buf,
             Some(0),
@@ -1725,11 +2017,15 @@ mod tests {
         run(
             &mut tree,
             &mut store,
-            &mut NoNetstack,
-            &mut NoAudiod,
-            &mut NoAudioBaseline,
-            &mut NoConfig,
-            &mut NoIfConfig,
+            Seams {
+                netstack: &mut NoNetstack,
+                wland: &mut NoWland,
+                audiod: &mut NoAudiod,
+                audiocfg: &mut NoAudioBaseline,
+                netcfg: &mut NoConfig,
+                netifcfg: &mut NoIfConfig,
+                peers: &mut SamePeers,
+            },
             &sink,
             &mut reply_buf,
             Some(3),
@@ -1740,6 +2036,353 @@ mod tests {
             "the first reaction's read, then the tree's move"
         );
         assert_eq!(store.loads().as_slice(), &[(7, 2)]);
+    }
+
+    /// A network stack counting the channels handed to it.
+    struct CountsBinds {
+        binds: RefCell<Vec<u32>>,
+    }
+
+    impl NetstackBind for CountsBinds {
+        fn unbind_driver(&mut self, _channel: u32) -> Result<(), Errno> {
+            Ok(())
+        }
+
+        fn bind_driver(
+            &mut self,
+            _endpoint_id: u64,
+            iface: &[u8; tairix_abi::net_ipc::IF_NAME_LEN],
+            _node_location: u64,
+            channel: u32,
+        ) -> Result<tairix_abi::net_ipc::BoundDriver, Errno> {
+            self.binds.borrow_mut().push(channel);
+            Ok(tairix_abi::net_ipc::BoundDriver {
+                mac: [2, 0, 0, 0, 0, 1],
+                iface: *iface,
+            })
+        }
+
+        fn apply_settings(
+            &mut self,
+            _settings: tairix_abi::net_ipc::NetworkSettings,
+        ) -> Result<(), Errno> {
+            Ok(())
+        }
+
+        fn apply_interface_config(
+            &mut self,
+            _config: &tairix_abi::net_ipc::NetInterfaceConfigMsg,
+        ) -> Result<(), Errno> {
+            Ok(())
+        }
+
+        fn apply_bond_config(
+            &mut self,
+            _config: &tairix_abi::net_ipc::NetBondConfigMsg,
+        ) -> Result<(), Errno> {
+            Ok(())
+        }
+    }
+
+    /// A NIC whose driver has settled: its device node `device` and the
+    /// channel `channel` it published, carrying `endpoint`.
+    fn settled_nic(device: u32, channel: u32, endpoint: u64) -> [HwNode; 2] {
+        let mut nic = HwNode::new(device, HW_NODE_ROOT, HwDeviceClass::Network);
+        nic.set_settled(true);
+        let mut published = crate::netbind::netchan_node(channel, endpoint);
+        published.set_identity(channel, device);
+        [nic, published]
+    }
+
+    /// A peer `restarted` starts afresh after the device manager first looks:
+    /// every later look sees its next start. Any other peer never restarts,
+    /// and one `unreadable` cannot be read after the first look.
+    struct Restarts {
+        restarted: &'static str,
+        unreadable: &'static str,
+        looked: alloc::collections::BTreeSet<&'static str>,
+    }
+
+    impl Restarts {
+        fn new(restarted: &'static str) -> Self {
+            Self {
+                restarted,
+                unreadable: "",
+                looked: alloc::collections::BTreeSet::new(),
+            }
+        }
+    }
+
+    impl Peers for Restarts {
+        fn incarnation(&mut self, service: &str) -> Result<u32, Errno> {
+            let name = Peer::ALL
+                .iter()
+                .map(|peer| peer.service())
+                .find(|&name| name == service)
+                .expect("a peer");
+            let again = !self.looked.insert(name);
+            if again && name == self.unreadable {
+                return Err(Errno::NotFound);
+            }
+            Ok(if again && name == self.restarted {
+                2
+            } else {
+                1
+            })
+        }
+    }
+
+    /// Regression: nothing offered a restarted network stack the channels it
+    /// had lost, so its NICs stayed attached to nothing for the boot. A move
+    /// of the services in which the stack started afresh offers every live
+    /// channel again; a mount does not.
+    #[test]
+    fn a_move_of_the_services_offers_every_channel_again() {
+        let [nic, channel] = settled_nic(3, 2, 0xABCD);
+        let nodes = vec![
+            HwNode::new(1, HW_NODE_ROOT, HwDeviceClass::Root),
+            nic,
+            channel,
+        ];
+        let mut tree = FixedSnapshotTree {
+            snapshot: encode(1, &nodes),
+            reads: 0,
+            woken: vec![Woken::Mounts, Woken::Services],
+        };
+        let mut store = ScriptedStore::new(Vec::new());
+        let mut netstack = CountsBinds {
+            binds: RefCell::new(Vec::new()),
+        };
+        let sink = RecordingSink::new();
+        let mut reply_buf = vec![0u8; 64 * 1024];
+        run(
+            &mut tree,
+            &mut store,
+            Seams {
+                netstack: &mut netstack,
+                wland: &mut NoWland,
+                audiod: &mut NoAudiod,
+                audiocfg: &mut NoAudioBaseline,
+                netcfg: &mut NoConfig,
+                netifcfg: &mut NoIfConfig,
+                peers: &mut Restarts::new("netstack"),
+            },
+            &sink,
+            &mut reply_buf,
+            Some(2),
+        )
+        .expect("every reaction runs");
+        assert_eq!(*netstack.binds.borrow(), vec![2, 2]);
+    }
+
+    /// The radio, its frames bound to the stack and its control to the
+    /// wireless service, as a settled driver publishes them.
+    fn settled_radio() -> Vec<u8> {
+        use tairix_abi::driver::wlan_channel::WLANCHAN_NODE_COMPATIBLE;
+        use tairix_abi::hwtree::{HwMatchKey, HwResource};
+
+        let root = HwNode::new(1, HW_NODE_ROOT, HwDeviceClass::Root);
+        let [radio, frames] = settled_nic(3, 4, 0xABCD);
+        let mut control = HwNode::new(5, 3, HwDeviceClass::Network);
+        control
+            .push_match_key(HwMatchKey::compatible(WLANCHAN_NODE_COMPATIBLE).expect("key"))
+            .expect("room");
+        control
+            .push_resource(HwResource::endpoint(0xABCE))
+            .expect("room");
+        encode(1, &[root, radio, frames, control])
+    }
+
+    /// Run the loop over [`settled_radio`] through one move of the services,
+    /// answering each peer's start from `peers`: what the stack was handed,
+    /// and what the wireless service was.
+    fn after_a_move_of_the_services(
+        peers: &mut dyn Peers,
+    ) -> (Vec<u32>, Vec<(u32, [u8; tairix_abi::net_ipc::IF_NAME_LEN])>) {
+        let mut tree = FixedSnapshotTree {
+            snapshot: settled_radio(),
+            reads: 0,
+            woken: vec![Woken::Services],
+        };
+        let mut store = ScriptedStore::new(Vec::new());
+        let mut netstack = CountsBinds {
+            binds: RefCell::new(Vec::new()),
+        };
+        let mut wland = CountsDevices::default();
+        let sink = RecordingSink::new();
+        let mut reply_buf = vec![0u8; 64 * 1024];
+        run(
+            &mut tree,
+            &mut store,
+            Seams {
+                netstack: &mut netstack,
+                wland: &mut wland,
+                audiod: &mut NoAudiod,
+                audiocfg: &mut NoAudioBaseline,
+                netcfg: &mut NoConfig,
+                netifcfg: &mut NoIfConfig,
+                peers,
+            },
+            &sink,
+            &mut reply_buf,
+            Some(1),
+        )
+        .expect("both reactions run");
+        (netstack.binds.into_inner(), wland.binds)
+    }
+
+    /// Regression: any move of the services offered every service everything
+    /// again, so a boot paid IPCs in proportion to its services times its
+    /// devices. Only the service that started afresh is offered again.
+    #[test]
+    fn a_move_of_the_services_offers_again_only_to_the_one_that_restarted() {
+        let (stack, radios) = after_a_move_of_the_services(&mut Restarts::new("wland"));
+        assert_eq!(stack, vec![4], "the stack did not restart");
+        assert_eq!(radios.len(), 2, "the wireless service did: {radios:?}");
+
+        let (stack, radios) = after_a_move_of_the_services(&mut Restarts::new(""));
+        assert_eq!((stack.len(), radios.len()), (1, 1), "nobody restarted");
+    }
+
+    /// A peer whose start cannot be read is offered everything again, as a
+    /// restart would be: the cost of a repeat it answers as before.
+    #[test]
+    fn a_peer_whose_start_cannot_be_read_is_offered_again() {
+        let mut peers = Restarts::new("");
+        peers.unreadable = "netstack";
+        let (stack, radios) = after_a_move_of_the_services(&mut peers);
+        assert_eq!(stack, vec![4, 4]);
+        assert_eq!(radios.len(), 1);
+    }
+
+    /// Records the radios handed to the wireless service.
+    #[derive(Default)]
+    struct CountsDevices {
+        binds: Vec<(u32, [u8; tairix_abi::net_ipc::IF_NAME_LEN])>,
+    }
+
+    impl WlandBind for CountsDevices {
+        fn bind_device(
+            &mut self,
+            _endpoint: u64,
+            iface: &[u8; tairix_abi::net_ipc::IF_NAME_LEN],
+            channel: u32,
+        ) -> Result<(), Errno> {
+            self.binds.push((channel, *iface));
+            Ok(())
+        }
+
+        fn unbind_device(&mut self, _channel: u32) -> Result<(), Errno> {
+            Ok(())
+        }
+    }
+
+    /// A driver settling adds no node, yet it is when a radio's channels may
+    /// be read: the reaction to it hands the frames to the stack as `wlan0`
+    /// and the control to the wireless service under the same name.
+    #[test]
+    fn a_radio_is_handed_over_once_its_driver_settles() {
+        use tairix_abi::driver::wlan_channel::WLANCHAN_NODE_COMPATIBLE;
+        use tairix_abi::hwtree::{HwMatchKey, HwResource};
+
+        let root = HwNode::new(1, HW_NODE_ROOT, HwDeviceClass::Root);
+        let [mut radio, frames] = settled_nic(3, 4, 0xABCD);
+        let mut control = HwNode::new(5, 3, HwDeviceClass::Network);
+        control
+            .push_match_key(HwMatchKey::compatible(WLANCHAN_NODE_COMPATIBLE).expect("key"))
+            .expect("room");
+        control
+            .push_resource(HwResource::endpoint(0xABCE))
+            .expect("room");
+        radio.set_settled(false);
+        let coming_up = encode(1, &[root, radio, frames, control]);
+        radio.set_settled(true);
+        let settled = encode(2, &[root, radio, frames, control]);
+        let mut tree = ScriptedTree::new(vec![coming_up, settled]);
+        let mut store = ScriptedStore::new(Vec::new());
+        let mut netstack = CountsBinds {
+            binds: RefCell::new(Vec::new()),
+        };
+        let mut wland = CountsDevices::default();
+        let sink = RecordingSink::new();
+        let mut reply_buf = vec![0u8; 64 * 1024];
+        run(
+            &mut tree,
+            &mut store,
+            Seams {
+                netstack: &mut netstack,
+                wland: &mut wland,
+                audiod: &mut NoAudiod,
+                audiocfg: &mut NoAudioBaseline,
+                netcfg: &mut NoConfig,
+                netifcfg: &mut NoIfConfig,
+                peers: &mut SamePeers,
+            },
+            &sink,
+            &mut reply_buf,
+            Some(1),
+        )
+        .expect("both reactions run");
+        assert_eq!(*netstack.binds.borrow(), vec![4]);
+        let mut first_radio = [0u8; tairix_abi::net_ipc::IF_NAME_LEN];
+        first_radio[..5].copy_from_slice(b"wlan0");
+        assert_eq!(wland.binds, vec![(5, first_radio)]);
+    }
+
+    /// Reads no configuration at first, then one naming the radio `home`.
+    struct RenamesTheRadio {
+        loads: u32,
+    }
+
+    impl NetworkInterfaceConfigSource for RenamesTheRadio {
+        fn load(&mut self) -> Option<tairix_netconfig::InterfaceConfigPlan> {
+            self.loads += 1;
+            let config =
+                tairix_netconfig::NetworkConfig::parse("home.match.mac 02:00:00:00:00:01\n")
+                    .expect("parses");
+            (self.loads > 1).then(|| tairix_netconfig::InterfaceConfigPlan::of(&config))
+        }
+    }
+
+    /// A configuration renaming a radio moves no channel, yet the wireless
+    /// service must hear of the radio under the name the stack now gives it.
+    #[test]
+    fn a_radio_renamed_by_its_configuration_is_handed_over_again() {
+        let mut tree = FixedSnapshotTree {
+            snapshot: settled_radio(),
+            reads: 0,
+            woken: vec![Woken::Mounts],
+        };
+        let mut store = ScriptedStore::new(Vec::new());
+        let mut netstack = CountsBinds {
+            binds: RefCell::new(Vec::new()),
+        };
+        let mut wland = CountsDevices::default();
+        let sink = RecordingSink::new();
+        let mut reply_buf = vec![0u8; 64 * 1024];
+        run(
+            &mut tree,
+            &mut store,
+            Seams {
+                netstack: &mut netstack,
+                wland: &mut wland,
+                audiod: &mut NoAudiod,
+                audiocfg: &mut NoAudioBaseline,
+                netcfg: &mut NoConfig,
+                netifcfg: &mut RenamesTheRadio { loads: 0 },
+                peers: &mut SamePeers,
+            },
+            &sink,
+            &mut reply_buf,
+            Some(1),
+        )
+        .expect("both reactions run");
+        let name = |text: &[u8]| {
+            let mut name = [0u8; tairix_abi::net_ipc::IF_NAME_LEN];
+            name[..text.len()].copy_from_slice(text);
+            name
+        };
+        assert_eq!(wland.binds, vec![(5, name(b"wlan0")), (5, name(b"home"))]);
     }
 
     /// A hardware tree enumerated once at boot that never changes again —
@@ -1853,11 +2496,15 @@ mod tests {
         run(
             &mut tree,
             &mut store,
-            &mut NoNetstack,
-            &mut NoAudiod,
-            &mut NoAudioBaseline,
-            &mut NoConfig,
-            &mut NoIfConfig,
+            Seams {
+                netstack: &mut NoNetstack,
+                wland: &mut NoWland,
+                audiod: &mut NoAudiod,
+                audiocfg: &mut NoAudioBaseline,
+                netcfg: &mut NoConfig,
+                netifcfg: &mut NoIfConfig,
+                peers: &mut SamePeers,
+            },
             &sink,
             &mut reply_buf,
             Some(1),
@@ -1909,11 +2556,15 @@ mod tests {
         run(
             &mut tree,
             &mut store,
-            &mut NoNetstack,
-            &mut NoAudiod,
-            &mut NoAudioBaseline,
-            &mut NoConfig,
-            &mut NoIfConfig,
+            Seams {
+                netstack: &mut NoNetstack,
+                wland: &mut NoWland,
+                audiod: &mut NoAudiod,
+                audiocfg: &mut NoAudioBaseline,
+                netcfg: &mut NoConfig,
+                netifcfg: &mut NoIfConfig,
+                peers: &mut SamePeers,
+            },
             &sink,
             &mut reply_buf,
             Some(3),
@@ -1938,17 +2589,25 @@ mod tests {
     }
 
     impl NetstackBind for RefusesFirstBind {
+        fn unbind_driver(&mut self, _channel: u32) -> Result<(), Errno> {
+            Ok(())
+        }
+
         fn bind_driver(
             &mut self,
             _endpoint_id: u64,
-            _iface: &[u8; tairix_abi::net_ipc::IF_NAME_LEN],
+            iface: &[u8; tairix_abi::net_ipc::IF_NAME_LEN],
             _node_location: u64,
-        ) -> Result<[u8; 6], Errno> {
+            _channel: u32,
+        ) -> Result<tairix_abi::net_ipc::BoundDriver, Errno> {
             if self.refusals > 0 {
                 self.refusals -= 1;
                 return Err(Errno::NotFound);
             }
-            Ok([2, 0, 0, 0, 0, 1])
+            Ok(tairix_abi::net_ipc::BoundDriver {
+                mac: [2, 0, 0, 0, 0, 1],
+                iface: *iface,
+            })
         }
 
         fn apply_settings(
@@ -1983,11 +2642,11 @@ mod tests {
     #[test]
     fn an_unbound_device_channel_keeps_the_wait_bounded_until_it_binds() {
         let root = HwNode::new(1, HW_NODE_ROOT, HwDeviceClass::Root);
-        let chan = crate::netbind::netchan_node(2, 0xABCD);
+        let [nic, chan] = settled_nic(3, 2, 0xABCD);
         let mut tree = ScriptedTree::new(vec![
-            encode(1, &[root, chan]),
-            encode(2, &[root, chan]),
-            encode(3, &[root, chan]),
+            encode(1, &[root, nic, chan]),
+            encode(2, &[root, nic, chan]),
+            encode(3, &[root, nic, chan]),
         ]);
         // The catalogue is in hand from the first fetch, so it is never the
         // reason the wait is bounded.
@@ -2003,11 +2662,15 @@ mod tests {
         run(
             &mut tree,
             &mut store,
-            &mut netstack,
-            &mut NoAudiod,
-            &mut NoAudioBaseline,
-            &mut NoConfig,
-            &mut NoIfConfig,
+            Seams {
+                netstack: &mut netstack,
+                wland: &mut NoWland,
+                audiod: &mut NoAudiod,
+                audiocfg: &mut NoAudioBaseline,
+                netcfg: &mut NoConfig,
+                netifcfg: &mut NoIfConfig,
+                peers: &mut SamePeers,
+            },
             &sink,
             &mut reply_buf,
             Some(2),
@@ -2021,14 +2684,105 @@ mod tests {
         );
     }
 
+    /// A tree that never moves: every bounded wait times out, and an unbounded
+    /// one would park forever.
+    struct StillTree {
+        snapshot: Vec<u8>,
+        waited_under: Vec<u64>,
+    }
+
+    quiet_presence!(StillTree);
+
+    impl HwTreeService for StillTree {
+        fn read_tree(&mut self, buf: &mut [u8]) -> Result<usize, Errno> {
+            let into = buf
+                .get_mut(..self.snapshot.len())
+                .ok_or(Errno::BufferTooSmall)?;
+            into.copy_from_slice(&self.snapshot);
+            Ok(self.snapshot.len())
+        }
+
+        fn wait_for_change(&mut self, timeout_ns: u64) -> Result<Woken, Errno> {
+            self.waited_under.push(timeout_ns);
+            if timeout_ns == u64::MAX {
+                return Err(Errno::WouldBlock);
+            }
+            Err(Errno::TimedOut)
+        }
+
+        fn on_header(&mut self, _header: &HwTreeHeader) {}
+
+        fn on_node(&mut self, _node: &HwNode) {}
+    }
+
+    /// Regression: a hand-off the stack kept refusing was retried, and warned
+    /// of, every quarter second for the life of the boot.
+    #[test]
+    fn a_hand_off_that_keeps_failing_is_retried_ever_less_often() {
+        let root = HwNode::new(1, HW_NODE_ROOT, HwDeviceClass::Root);
+        let [nic, chan] = settled_nic(3, 2, 0xABCD);
+        let mut tree = StillTree {
+            snapshot: encode(1, &[root, nic, chan]),
+            waited_under: Vec::new(),
+        };
+        let mut store = DeferredCatalogue {
+            refusals: 0,
+            catalogue: Vec::new(),
+            loads: RefCell::new(Vec::new()),
+        };
+        let mut netstack = RefusesFirstBind { refusals: u32::MAX };
+        let sink = RecordingSink::new();
+        let mut reply_buf = [0u8; 4096];
+        run(
+            &mut tree,
+            &mut store,
+            Seams {
+                netstack: &mut netstack,
+                wland: &mut NoWland,
+                audiod: &mut NoAudiod,
+                audiocfg: &mut NoAudioBaseline,
+                netcfg: &mut NoConfig,
+                netifcfg: &mut NoIfConfig,
+                peers: &mut SamePeers,
+            },
+            &sink,
+            &mut reply_buf,
+            Some(10),
+        )
+        .expect("every cycle runs");
+        let waits = &tree.waited_under;
+        let doubling: Vec<u64> = (0..5).map(|step| DEFERRED_RETRY_NS << step).collect();
+        assert_eq!(waits[..5], doubling[..], "{waits:?}");
+        assert!(
+            waits[5..].iter().all(|wait| *wait > DEFERRED_RETRY_NS << 4),
+            "never back to the quarter second while nothing moves: {waits:?}"
+        );
+    }
+
     /// Configuration on the root volume is read once that volume is mounted,
     /// which moves the mount table and no hardware-tree node (D246).
     #[test]
-    fn the_wait_wakes_on_the_mount_table_as_well_as_the_tree() {
-        assert!(WAKE_SOURCES.contains(&(WaitSourceKind::HardwareTree, 0)));
-        assert!(WAKE_SOURCES.contains(&(
-            WaitSourceKind::SystemNotice,
-            u64::from(NoticeTopic::Mounts.as_u32())
-        )));
+    fn the_wait_wakes_on_the_mount_table_and_the_services_as_well_as_the_tree() {
+        let wakes = |kind, id| {
+            WAKE_SOURCES
+                .iter()
+                .find(|source| source.kind == kind && source.id == id)
+                .map(|source| source.woken)
+        };
+        assert_eq!(wakes(WaitSourceKind::HardwareTree, 0), Some(Woken::Tree));
+        assert_eq!(
+            wakes(
+                WaitSourceKind::SystemNotice,
+                u64::from(NoticeTopic::Mounts.as_u32())
+            ),
+            Some(Woken::Mounts)
+        );
+        assert_eq!(
+            wakes(
+                WaitSourceKind::SystemNotice,
+                u64::from(NoticeTopic::Services.as_u32())
+            ),
+            Some(Woken::Services)
+        );
     }
 }

@@ -32,7 +32,7 @@ use alloc::vec::Vec;
 use tairix_colour::Rgba;
 use tairix_font::{BitmapFont, Cut, FontWeight, KeptShadow, TextShadow};
 use tairix_geometry::{Point, Rect, Region, Scale};
-use tairix_icon::{builtin_picture, IconKind, IconPicture};
+use tairix_icon::{builtin_picture, IconArtwork, IconKind, IconPicture, IconRequest};
 use tairix_input::{InputEvent, Key, NamedKey, PointerButton};
 use tairix_raster::{
     cast_shadow, div255, round_rect_coverage, BlurScratch, Color, ShadowCast, Surface,
@@ -104,6 +104,7 @@ pub struct ListRow {
     caption: Option<String>,
     emphasis: Vec<core::ops::Range<usize>>,
     icon: Option<IconKind>,
+    mark: Option<IconKind>,
     role: ControlRole,
     state: ControlState,
     /// The last pointer position — hit-testing input, never drawn.
@@ -122,6 +123,7 @@ impl ListRow {
             caption: None,
             emphasis: Vec::new(),
             icon: None,
+            mark: None,
             role: ControlRole::Neutral,
             state: ControlState::idle(),
             pointer: RenderInvariant::new(Point::ORIGIN),
@@ -173,6 +175,15 @@ impl ListRow {
         self
     }
 
+    /// This row with a muted glyph after its label, before any trailing
+    /// caption: a mark of what the row stands for, such as a network's
+    /// padlock.
+    #[must_use]
+    pub fn with_mark(mut self, mark: IconKind) -> Self {
+        self.mark = Some(mark);
+        self
+    }
+
     /// This row with a muted, right-aligned trailing caption (e.g. a size or
     /// timestamp).
     #[must_use]
@@ -193,6 +204,25 @@ impl ListRow {
     pub fn with_state(mut self, state: ControlState) -> Self {
         self.state = state;
         self
+    }
+
+    /// This row with the pointer resting at `at`: a row built while the
+    /// pointer is over its panel takes the first press made without a move.
+    #[must_use]
+    pub fn with_pointer(mut self, at: Point) -> Self {
+        *self.pointer = at;
+        self
+    }
+
+    /// Take `from`'s press, and the press or hover it shows, onto this row,
+    /// built afresh for the item `from` stood for, so a press made before
+    /// the rebuild activates on its release. A row that cannot be acted on
+    /// takes none of it.
+    pub fn carry_press(&mut self, from: &Self) {
+        if self.state.is_actionable() {
+            *self.armed = *from.armed;
+            self.state.pointer = from.state.pointer;
+        }
     }
 
     /// The row's label.
@@ -249,19 +279,40 @@ impl ListRow {
 
     /// The pixel side the row's leading icon paints at inside `bounds`.
     ///
-    /// This is the render geometry itself, exposed so an owner rasterising
-    /// per-entry artwork produces it at exactly the size [`Self::render`] will
-    /// place — the two can never disagree. The icon column is sized off the
-    /// text — one line, or both lines of a captioned row — so it lines up with
-    /// what it stands beside, and the side is the same whether or not the row
-    /// carries an icon (the reserved column is fixed), so a caller can size
-    /// artwork before deciding to supply it.
+    /// This is the render geometry itself, the side [`Self::render`] asks its
+    /// lookup for the leading icon at, exposed so an owner asking after what
+    /// it drew asks at the same side. The icon column is sized off the text —
+    /// one line, or both lines of a captioned row — so it lines up with what
+    /// it stands beside, and the side is the same whether or not the row
+    /// carries an icon (the reserved column is fixed).
     #[must_use]
     pub fn icon_side(&self, bounds: Rect, scale: Scale, theme: &Theme) -> u32 {
         let Some((_, _, _, h)) = surface_rect(bounds) else {
             return 0;
         };
         self.icon_slot(h, scale, theme)
+    }
+
+    /// The glyphs [`Self::render`] asks its lookup for at `bounds`, each by
+    /// kind and the side it is drawn at: the leading icon's, then the mark's.
+    /// An owner that hands its own picture for the leading icon asks for that
+    /// picture itself, at [`Self::icon_side`].
+    ///
+    /// For an owner told which pictures landed, so it repaints the rows they
+    /// moved.
+    pub fn glyphs(
+        &self,
+        bounds: Rect,
+        scale: Scale,
+        theme: &Theme,
+    ) -> impl Iterator<Item = (IconKind, u32)> {
+        let height = surface_rect(bounds).map_or(0, |(_, _, _, h)| h);
+        let icon = self
+            .icon
+            .map(|kind| (kind, self.icon_slot(height, scale, theme)));
+        let line = icon_slot_side(role_font(theme, scale, TextRole::Body), height);
+        let mark = self.mark.map(|kind| (kind, line));
+        icon.into_iter().chain(mark).filter(|&(_, side)| side > 0)
     }
 
     /// The icon column's side in a row whose content is `height` tall.
@@ -305,6 +356,10 @@ impl ListRow {
             Some(text) => font.text_width(text).saturating_add(pad),
             None => 0,
         };
+        let mark = match self.mark {
+            Some(_) => icon_slot_side(font, height).saturating_add(pad),
+            None => 0,
+        };
         let heavy = font.with_weight(FontWeight::BOLD);
         let strong = self.valid_emphasis();
         let label = self.label.char_indices().fold(0u32, |sum, (at, ch)| {
@@ -320,6 +375,7 @@ impl ListRow {
         });
         label
             .saturating_add(trailing)
+            .saturating_add(mark)
             .max(caption)
             .saturating_add(icon)
             .saturating_add(rail_thickness(theme, scale).saturating_mul(2))
@@ -329,12 +385,12 @@ impl ListRow {
 
     /// Paint the row into `surface` at `bounds` for the active theme.
     ///
-    /// `artwork` is the entry's own icon, pre-rasterised by the owner (at
-    /// [`Self::icon_side`], through its cache); `None` falls back to the row's
-    /// built-in class glyph. It is used only when the row carries an icon; a
-    /// row with no reserved icon ignores it. The artwork is decoded and
-    /// rasterised long before it reaches this call — a control never parses
-    /// image bytes.
+    /// `own` is the entry's own picture where its owner holds one, at
+    /// [`Self::icon_side`]. Otherwise the leading icon is asked of `artwork`
+    /// by the row's kind, as the mark always is, one after the other because
+    /// a cache serves one borrow at a time; what the lookup cannot answer
+    /// ([`tairix_icon::NoArtwork`] answers nothing) is drawn from the built-in
+    /// glyph. A control never parses image bytes: pictures reach it decoded.
     ///
     /// The trailing caption takes what it needs of the content and the label
     /// takes the rest; either one too long for its share ends with the shared
@@ -346,7 +402,8 @@ impl ListRow {
         bounds: Rect,
         scale: Scale,
         theme: &Theme,
-        artwork: Option<IconPicture<'_>>,
+        artwork: &mut dyn IconArtwork,
+        own: Option<IconPicture<'_>>,
     ) {
         if withheld(surface, bounds) {
             return;
@@ -377,12 +434,13 @@ impl ListRow {
         if let Some(kind) = self.icon {
             if icon_slot > 0 {
                 let iy = cy + (ch.saturating_sub(icon_slot)) / 2;
+                let picture = own.or_else(|| artwork.artwork(IconRequest::kind(kind), icon_slot));
                 paint_icon_slot(
                     surface,
                     (left, iy, icon_slot),
                     kind,
                     fg,
-                    artwork,
+                    picture,
                     ArtworkTone::FULL,
                 );
             }
@@ -404,6 +462,24 @@ impl ListRow {
                     None,
                 );
                 right = right.saturating_sub(tw).saturating_sub(pad);
+            }
+        }
+
+        // The mark, muted, between the label and the trailing caption.
+        if let Some(kind) = self.mark {
+            let side = icon_slot_side(font, ch);
+            if side > 0 && right >= left.saturating_add(side) {
+                let mx = right.saturating_sub(side);
+                let my = cy + (ch.saturating_sub(side)) / 2;
+                paint_icon_slot(
+                    surface,
+                    (mx, my, side),
+                    kind,
+                    muted,
+                    artwork.artwork(IconRequest::kind(kind), side),
+                    ArtworkTone::FULL,
+                );
+                right = mx.saturating_sub(pad);
             }
         }
 

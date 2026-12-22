@@ -49,16 +49,18 @@ filesystem's locks.
 
 | Topic | Payload | Publisher | Subscribers |
 |---|---|---|---|
-| `Desktop` | `DesktopInfo` (54 B) | the seat's **live display lease** holder | every windowed app, through `lib/window` |
+| `Desktop` | `DesktopInfo` (200 B) | the seat's **live display lease** holder | every windowed app, through `lib/window` |
 | `Mounts` | none — the generation *is* the news | the kernel, from every `MountTable` mutation and every volume crossing into or out of its reserve | `files.app`'s places rail |
 | `MemoryPressure` | the band depth (1 B) | the kernel, from `MEM_STATS` | `lib/procinfo::pressure`, for every process holding a cache |
-| `DisplayLease` | the boot seat's lease word and its holder's login session (24 B) | the kernel, from its seat registry and capability table | the display service (`lib/display::service`), to release a configuration whose lease ended and light the display it left dark; the audio service, to mix only the holder's session into the seat's speakers; the cue authority, to apply only the holder's sound choices (`plans/SOUND.md` SND23) |
+| `DisplayLease` | the boot seat's lease word and its holder's login session (24 B) | the kernel, from its seat registry and capability table | the display service (`lib/display::service`), to release a configuration whose lease ended and light the display it left dark; the audio service, to mix only the holder's session into the seat's speakers; the cue authority, to apply only the holder's sound choices (`plans/SOUND.md` SND23); the wireless service, to know whose session is at the machine (`plans/WIRELESS.md` §4) |
 | `AudioCapture` | the capture streams moving frames (4 B) | the audio service, by its reserved rendezvous | the session's recording indicator, the Settings Sound pane |
 | `AudioDevices` | how many times a device or its controls changed (8 B) | the audio service, by its reserved rendezvous | the session, which remembers its user's controls; the Settings Sound pane |
 | `Network` | how many times an interface's presence, link, addresses, address states or the servers its leases name changed (8 B) | the network stack, by its reserved rendezvous | the Switchboard, which re-reads the interfaces it reports to the bar's network signal; the clock service, which reads the time servers the network offers again; `ping`, `traceroute` and `telnet`, which wait on it for a route rather than a timer |
 | `DisplayOutput` | how many times the display's output arrived, left or ran another mode (8 B) | the display service, by its reserved rendezvous | the desktop session and the login screen, which re-read the output and follow it (`plans/DISPLAY.md` D12) |
 | `CueAuthority` | the cue authority's process instance (16 B) | the cue authority, by its reserved rendezvous, naming only itself | the desktop session, which delegates its user's chosen sound files to that instance and hands its choices over again when a new one starts (`plans/SOUND.md` SND23) |
 | `Configuration` | how many times what the machine's settings documents hold moved (8 B) | the settings service, by its reserved rendezvous | the clock, cooling and network-share services and the Settings application, which read the store again from the kernel (`system_config_read`) |
+| `Services` | how many times a service was enabled, disabled, started, stopped or failed (8 B) | the service manager, by its reserved service-control rendezvous | the device manager, which offers a relaunched service what its predecessor was handed; the SMB server's announcer, which waits for the discovery service; the Settings services list |
+| `Wireless` | how many times a radio was bound or lost, turned on or off, scanned, joined or left, its signal crossed an edge, or who may change it moved (8 B) | the wireless service, by its reserved rendezvous | the desktop session, whose bar and Wi-Fi panel read the radios again; the Settings *Wi-Fi* pane; the `wifi` command, whose `scan` and `connect` wait on it for their outcome (`plans/WIRELESS.md`) |
 
 Authority carries **no new capability**:
 
@@ -85,6 +87,13 @@ Authority carries **no new capability**:
 - `Configuration` admits only the process bound to `SETTINGS_ENDPOINT`, the
   settings documents' one writer, so no program can fake or hide a change to
   them; what they hold stays behind the store's own read.
+- `Services` admits only the process bound to `SERVICE_CONTROL_ENDPOINT`, the
+  service manager, so no program can fake or hide a service's change; what
+  each service is doing stays behind the service-state query.
+- `Wireless` admits only the process bound to `WLAN_ENDPOINT`, the one
+  principal that owns every radio. The edge says only that something moved;
+  nearby networks and where the machine is joined stay behind the wireless
+  service's own admission, since they locate the machine.
 - `Mounts`, `MemoryPressure` and `DisplayLease` are kernel-owned: a userland
   publish to any of them is refused outright.
 - Each rendezvous a topic is gated on is bound only by its owner
@@ -98,9 +107,9 @@ Authority carries **no new capability**:
   the read would only force applications to guess. The lease's history is what
   `SEAT_LIST` reports under `CAP_SYSINFO_HW`, so only the services that follow
   the seat — the processes bound to the reserved `DISPLAY_ENDPOINT`,
-  `AUDIO_ENDPOINT` and `SOUND_CUE_ENDPOINT` — may read it, subscribe to it, or
-  be woken by it (`notice::may_observe`, the one definition the read, the
-  subscription and the readiness scan share).
+  `AUDIO_ENDPOINT`, `SOUND_CUE_ENDPOINT` and `WLAN_ENDPOINT` — may read it,
+  subscribe to it, or be woken by it (`notice::may_observe`, the one
+  definition the read, the subscription and the readiness scan share).
 
 Topics carry no seat or subject dimension. With one lease-holder per seat and
 one seat in use (`SEAT_PRIMARY`), a subject field whose only value is `0` would

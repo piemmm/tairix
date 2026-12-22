@@ -142,6 +142,11 @@ pub struct TcpConfig {
     pub window_scale: u8,
     /// Offer RFC 7323 timestamps (enables PAWS when the peer agrees).
     pub enable_timestamps: bool,
+    /// Added to every timestamp the connection sends (RFC 7323 §5.4), so its
+    /// clock discloses neither how long the host has been up nor that two
+    /// connections, from one network or two, came from the same host. The
+    /// opener draws it unpredictably, as it draws the ISN.
+    pub timestamp_offset: u32,
     /// Offer RFC 2018 selective acknowledgement.
     pub enable_sack: bool,
     /// Send-buffer capacity in bytes (bounds unacked + unsent data).
@@ -222,6 +227,7 @@ impl Default for TcpConfig {
             local_mss: 1460,
             window_scale: 7,
             enable_timestamps: true,
+            timestamp_offset: 0,
             enable_sack: true,
             send_buffer: 64 * 1024,
             receive_buffer: 64 * 1024,
@@ -2201,7 +2207,7 @@ impl Tcb {
 
     /// Materialise the header metadata and payload bytes for `plan`.
     fn build_segment(&self, plan: &Plan, now_ns: u128) -> (TcpSegmentMeta, alloc::vec::Vec<u8>) {
-        let ts = Self::ts_now(now_ns);
+        let ts = Self::ts_now(now_ns).wrapping_add(self.config.timestamp_offset);
         match plan {
             Plan::Syn { with_ack } => {
                 let mut options = TcpOptions::new();

@@ -74,6 +74,9 @@ tairix-sync = { path = "../../../lib/sync", version = "=0.0.0" }
 tairix-vcmailbox = { path = "../../../lib/vcmailbox", version = "=0.0.0" }
 # The identities of the parts the walk describes, which their drivers bind by.
 tairix-partids = { path = "../../../lib/partids", version = "=0.0.0" }
+# Where the SDHCI register block holds its signal enables, which the port
+# names as the SDIO host's interrupt quiesce.
+tairix-sdhci = { path = "../../../lib/sdhci", version = "=0.0.0" }
 # The shared QEMU fw_cfg DMA client: the framebuffer
 # boot console's `virt`-board ramfb fallback programs the scan-out
 # through it, the same protocol definition the display verticals use.

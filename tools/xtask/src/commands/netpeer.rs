@@ -26,7 +26,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use tairix_abi::driver::net::{
-    DeviceFacts, LinkState, MacAddress, McastFilter, NetOffloads, MAC_ADDRESS_LEN,
+    Attachment, DeviceFacts, LinkMedium, LinkState, MacAddress, McastFilter, NetOffloads,
+    MAC_ADDRESS_LEN,
 };
 use tairix_abi::Duration64;
 use tairix_net::addr::{Ecn, IpAddr, Ipv4Addr, Ipv6Addr, ALL_NODES};
@@ -38,7 +39,7 @@ use tairix_net::eth::{
     self, ipv6_multicast_mac, ETHERNET_HEADER_LEN, ETHERTYPE_IPV4, ETHERTYPE_IPV6,
 };
 use tairix_net::icmp::{IcmpContext, IcmpError, IcmpErrorKind, TYPE_V6_ECHO_REQUEST};
-use tairix_net::iface::{eui64_interface_id, TempAddrSource};
+use tairix_net::iface::{eui64_interface_id, RandomSource};
 use tairix_net::ipv4::{Ipv4Header, IPV4_HEADER_LEN};
 use tairix_net::ipv6::{Ipv6Header, IPV6_HEADER_LEN, NEXT_HEADER_ICMPV6};
 use tairix_net::mdns::{
@@ -60,13 +61,12 @@ use tairix_test_netstack_wire as wire;
 const STACK_HASH_KEY: tairix_hash::HashSeed =
     tairix_hash::HashSeed::from_words(0x5354_4143_4B00_0001, 0x5354_4143_4B00_0002);
 
-/// A fixed temporary-address source for the harness peer stacks: they
-/// do not exercise RFC 8981 privacy addresses, so the engine never
-/// consults it.
+/// A constant randomness source for the harness peer stacks: the peer needs
+/// nothing unpredictable, and a fixed stream keeps its runs replayable.
 #[derive(Debug)]
-struct FixedTempSource;
+struct FixedRandom;
 
-impl TempAddrSource for FixedTempSource {
+impl RandomSource for FixedRandom {
     fn fill_random(&mut self, out: &mut [u8]) {
         out.fill(0xA5);
     }
@@ -95,11 +95,6 @@ const RESEND_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Largest Ethernet frame the wire carries (MTU + header, with slack).
 const MAX_FRAME: usize = 2048;
-
-/// Deterministic IPv4-identification seed for the peer's engine (the
-/// vertical needs no unpredictability; a fixed seed keeps runs
-/// replayable).
-const IPV4_IDENT_SEED: u16 = 0x7EE7;
 
 /// A running host-side peer thread bound to one vertical's wire.
 pub struct NetPeer {
@@ -246,6 +241,28 @@ impl NetPeer {
     /// reachability can pass alone.
     pub fn spawn_dhcp(qemu_sock: &Path, peer_sock: &Path) -> Result<Self, String> {
         Self::spawn_with(qemu_sock, peer_sock, run_dhcp_peer)
+    }
+
+    /// Bind `peer_sock` and start the **Wi-Fi DHCPv4-server** peer thread
+    /// (`plans/WIRELESS.md` W11): it leases each client hardware address its
+    /// own address ([`WIFI_LEASES`], a third client none) and answers the
+    /// echo requests the guest sends from them. The guest joins one network,
+    /// then another, each from its own private address, so the two are two
+    /// clients and the second lease a fresh one. Its verdict is `Ok` only
+    /// once both were acknowledged and each was heard from at the address it
+    /// was leased; a client asking from an address that is not private —
+    /// not locally administered, or the device's own — is leased nothing and
+    /// fails it.
+    pub fn spawn_wifi_dhcp(qemu_sock: &Path, peer_sock: &Path) -> Result<Self, String> {
+        Self::spawn_with(qemu_sock, peer_sock, run_wifi_dhcp_peer)
+    }
+
+    /// [`Self::spawn_wifi_dhcp`] for a guest that joins one network and
+    /// sends nothing of its own: the verdict is `Ok` once one private client
+    /// was acknowledged, which a frame can only reach the peer to ask for
+    /// once the network's handshake opened the radio's port.
+    pub fn spawn_wifi_lease(qemu_sock: &Path, peer_sock: &Path) -> Result<Self, String> {
+        Self::spawn_with(qemu_sock, peer_sock, run_wifi_lease_peer)
     }
 
     /// Bind `peer_sock` and start the **NTP-server** peer thread (the
@@ -537,29 +554,18 @@ fn run_bond_peer(
     stop: &AtomicBool,
     _succeeded: &ObserverGate,
 ) -> Result<(), String> {
-    let facts = DeviceFacts {
-        mac: MacAddress(wire::PEER_MAC),
-        mtu: 1500,
-        link: LinkState::Up,
-        offloads: NetOffloads::empty(),
-        rx_queues: 1,
-        max_tx_frame: 1500 + tairix_abi::driver::net::ETHERNET_HEADER_LEN,
-        multicast_filter: McastFilter::Unfiltered,
-    };
+    let facts = peer_facts();
     let start = Instant::now();
-    let now = |t0: Instant| {
-        Duration64::from_nanos(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX))
-    };
     let mut stack = Stack::new(
-        &StackConfig::new(facts, wire::PEER_IID, IPV4_IDENT_SEED, STACK_HASH_KEY),
-        Box::new(FixedTempSource),
-        now(start),
+        &StackConfig::new(facts, wire::PEER_IID, STACK_HASH_KEY),
+        Box::new(FixedRandom),
+        since(start),
     )
     .map_err(|e| format!("netstack peer: engine construction: {e:?}"))?;
     // The peer shares the guest bond's on-link `/64`, so it reaches the
     // bond's static address directly (no router).
     stack
-        .add_ipv6_static(wire::PEER_STATIC_V6, wire::STATIC_PREFIX_LEN, now(start))
+        .add_ipv6_static(wire::PEER_STATIC_V6, wire::STATIC_PREFIX_LEN, since(start))
         .map_err(|e| format!("netstack peer: static address assignment: {e:?}"))?;
 
     let guest_v6 = wire::GUEST_STATIC_V6;
@@ -572,7 +578,7 @@ fn run_bond_peer(
         // Timer-due engine output (DAD probes, NS retransmits) goes out both
         // wires — a member that is down drops it harmlessly.
         let mut out = StackOutput::default();
-        stack.advance(now(start), &mut out);
+        stack.advance(since(start), &mut out);
         note_reply(&out, IpAddr::V6(guest_v6), &mut reply_v6);
         send_frames_dual(primary, backup, &out.frames);
 
@@ -589,7 +595,7 @@ fn run_bond_peer(
             let mut out = StackOutput::default();
             let probe = peer_echo(IpAddr::V6(guest_v6), sequence);
             if stack
-                .send_echo_request(&probe, now(start), &mut out)
+                .send_echo_request(&probe, since(start), &mut out)
                 .is_ok()
             {
                 send_frames_dual(primary, backup, &out.frames);
@@ -603,7 +609,7 @@ fn run_bond_peer(
             match wire_end.socket.recv(&mut buf) {
                 Ok(len) => {
                     let mut out = StackOutput::default();
-                    stack.on_frame(&buf[..len], now(start), &mut out);
+                    stack.on_frame(&buf[..len], since(start), &mut out);
                     note_reply(&out, IpAddr::V6(guest_v6), &mut reply_v6);
                     send_frames(&wire_end.socket, &wire_end.qemu_sock, &out.frames);
                 }
@@ -688,23 +694,12 @@ fn run_v6_campaign(
     peer_static: Option<(core::net::Ipv6Addr, u8)>,
     guest_v6: core::net::Ipv6Addr,
 ) -> Result<(), String> {
-    let facts = DeviceFacts {
-        mac: MacAddress(wire::PEER_MAC),
-        mtu: 1500,
-        link: LinkState::Up,
-        offloads: NetOffloads::empty(),
-        rx_queues: 1,
-        max_tx_frame: 1500 + tairix_abi::driver::net::ETHERNET_HEADER_LEN,
-        multicast_filter: McastFilter::Unfiltered,
-    };
+    let facts = peer_facts();
     let start = Instant::now();
-    let now = |t0: Instant| {
-        Duration64::from_nanos(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX))
-    };
     let mut stack = Stack::new(
-        &StackConfig::new(facts, wire::PEER_IID, IPV4_IDENT_SEED, STACK_HASH_KEY),
-        Box::new(FixedTempSource),
-        now(start),
+        &StackConfig::new(facts, wire::PEER_IID, STACK_HASH_KEY),
+        Box::new(FixedRandom),
+        since(start),
     )
     .map_err(|e| format!("netstack peer: engine construction: {e:?}"))?;
 
@@ -712,7 +707,7 @@ fn run_v6_campaign(
     // on-link `/64` as the guest's static address, so it reaches it directly.
     if let Some((addr, prefix)) = peer_static {
         stack
-            .add_ipv6_static(addr, prefix, now(start))
+            .add_ipv6_static(addr, prefix, since(start))
             .map_err(|e| format!("netstack peer: static address assignment: {e:?}"))?;
     }
 
@@ -724,7 +719,7 @@ fn run_v6_campaign(
     while !stop.load(Ordering::Acquire) {
         // Timer-due engine output (DAD probes, NS retransmits).
         let mut out = StackOutput::default();
-        stack.advance(now(start), &mut out);
+        stack.advance(since(start), &mut out);
         note_reply(&out, IpAddr::V6(guest_v6), &mut reply_v6);
         send_frames(socket, qemu_sock, &out.frames);
 
@@ -740,7 +735,7 @@ fn run_v6_campaign(
                 qemu_sock,
                 IpAddr::V6(guest_v6),
                 sequence,
-                now(start),
+                since(start),
             );
         }
 
@@ -749,7 +744,7 @@ fn run_v6_campaign(
         match socket.recv(&mut buf) {
             Ok(len) => {
                 let mut out = StackOutput::default();
-                stack.on_frame(&buf[..len], now(start), &mut out);
+                stack.on_frame(&buf[..len], since(start), &mut out);
                 note_reply(&out, IpAddr::V6(guest_v6), &mut reply_v6);
                 send_frames(socket, qemu_sock, &out.frames);
             }
@@ -802,28 +797,8 @@ fn run_dhcp_peer(
     stop: &AtomicBool,
     succeeded: &ObserverGate,
 ) -> Result<(), String> {
-    let facts = DeviceFacts {
-        mac: MacAddress(wire::PEER_MAC),
-        mtu: 1500,
-        link: LinkState::Up,
-        offloads: NetOffloads::empty(),
-        rx_queues: 1,
-        max_tx_frame: 1500 + tairix_abi::driver::net::ETHERNET_HEADER_LEN,
-        multicast_filter: McastFilter::Unfiltered,
-    };
     let start = Instant::now();
-    let now = |t0: Instant| {
-        Duration64::from_nanos(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX))
-    };
-    let mut stack = Stack::new(
-        &StackConfig::new(facts, wire::PEER_IID, IPV4_IDENT_SEED, STACK_HASH_KEY),
-        Box::new(FixedTempSource),
-        now(start),
-    )
-    .map_err(|e| format!("netstack peer: engine construction: {e:?}"))?;
-    stack
-        .set_ipv4_config(wire::DHCP_SERVER_V4, wire::DHCP_PREFIX_LEN, None)
-        .map_err(|e| format!("netstack peer: server address assignment: {e:?}"))?;
+    let mut stack = dhcp_server_stack(start)?;
 
     let leased = IpAddr::V4(wire::DHCP_LEASED_V4);
     let mut offered = false;
@@ -838,7 +813,7 @@ fn run_dhcp_peer(
         // Timer-due engine output (ARP retransmits for the leased address the
         // campaign is resolving).
         let mut out = StackOutput::default();
-        stack.advance(now(start), &mut out);
+        stack.advance(since(start), &mut out);
         note_reply(&out, leased, &mut reply);
         send_frames(socket, qemu_sock, &out.frames);
 
@@ -848,7 +823,14 @@ fn run_dhcp_peer(
         if acked && !reply && Instant::now() >= next_send {
             next_send = Instant::now() + RESEND_INTERVAL;
             sequence = sequence.wrapping_add(1);
-            campaign_ping(&mut stack, socket, qemu_sock, leased, sequence, now(start));
+            campaign_ping(
+                &mut stack,
+                socket,
+                qemu_sock,
+                leased,
+                sequence,
+                since(start),
+            );
         }
 
         match socket.recv(&mut buf) {
@@ -863,7 +845,13 @@ fn run_dhcp_peer(
                     };
                     if let Some(kind) = reply_kind {
                         ident = ident.wrapping_add(1);
-                        let frame = dhcp_server::build_frame(kind, &request, None, ident);
+                        let frame = dhcp_server::build_frame(
+                            kind,
+                            &request,
+                            wire::DHCP_LEASED_V4,
+                            None,
+                            ident,
+                        );
                         let _ = socket.send_to(&frame, qemu_sock);
                         match kind {
                             MessageType::Offer => offered = true,
@@ -875,7 +863,7 @@ fn run_dhcp_peer(
                     // Not DHCP: the guest's ARP for the server, or its echo
                     // reply — let the engine resolve/answer it.
                     let mut out = StackOutput::default();
-                    stack.on_frame(&buf[..len], now(start), &mut out);
+                    stack.on_frame(&buf[..len], since(start), &mut out);
                     note_reply(&out, leased, &mut reply);
                     send_frames(socket, qemu_sock, &out.frames);
                 }
@@ -906,6 +894,216 @@ fn run_dhcp_peer(
     }
 }
 
+/// The addresses the Wi-Fi peer leases, one to each client in the order
+/// clients ask.
+const WIFI_LEASES: [Ipv4Addr; 2] = [wire::DHCP_LEASED_V4, wire::DHCP_SECOND_LEASED_V4];
+
+/// A client of the Wi-Fi peer: its hardware address, the address leased it,
+/// and how far it got.
+struct WifiClient {
+    chaddr: MacAddress,
+    address: Ipv4Addr,
+    acked: bool,
+    heard: bool,
+}
+
+/// Whether `chaddr` is an address the station chose for one network: locally
+/// administered, unicast, and not the device's own. A join from the device's
+/// address would let every network it joins link it.
+fn private_client(chaddr: MacAddress) -> bool {
+    chaddr.is_local() && !chaddr.is_group() && chaddr.0 != wire::GUEST_MAC
+}
+
+/// What a Wi-Fi peer's verdict needs: how many clients leased, and whether
+/// each must also have been heard from at its address.
+#[derive(Copy, Clone)]
+struct WifiVerdict {
+    clients: usize,
+    heard: bool,
+}
+
+impl WifiVerdict {
+    fn met(self, clients: &[WifiClient]) -> bool {
+        clients.len() == self.clients
+            && clients
+                .iter()
+                .all(|client| client.acked && (client.heard || !self.heard))
+    }
+}
+
+/// Two networks joined, each pinged from: the command's vertical.
+fn run_wifi_dhcp_peer(
+    socket: &UnixDatagram,
+    qemu_sock: &PathBuf,
+    stop: &AtomicBool,
+    succeeded: &ObserverGate,
+) -> Result<(), String> {
+    let verdict = WifiVerdict {
+        clients: WIFI_LEASES.len(),
+        heard: true,
+    };
+    serve_wifi_dhcp(socket, qemu_sock, (stop, succeeded), verdict)
+}
+
+/// One network joined: the desktop's vertical.
+fn run_wifi_lease_peer(
+    socket: &UnixDatagram,
+    qemu_sock: &PathBuf,
+    stop: &AtomicBool,
+    succeeded: &ObserverGate,
+) -> Result<(), String> {
+    let verdict = WifiVerdict {
+        clients: 1,
+        heard: false,
+    };
+    serve_wifi_dhcp(socket, qemu_sock, (stop, succeeded), verdict)
+}
+
+/// The Wi-Fi peer's loop: lease each client its own address and mark it
+/// heard once an echo request arrives from that address, until `verdict` is
+/// met.
+fn serve_wifi_dhcp(
+    socket: &UnixDatagram,
+    qemu_sock: &PathBuf,
+    (stop, succeeded): (&AtomicBool, &ObserverGate),
+    verdict: WifiVerdict,
+) -> Result<(), String> {
+    let start = Instant::now();
+    let mut stack = dhcp_server_stack(start)?;
+    let mut clients: Vec<WifiClient> = Vec::with_capacity(WIFI_LEASES.len());
+    let mut turned_away = 0_u32;
+    let mut exposed = 0_u32;
+    let mut ident: u16 = 0xD4C0;
+    let mut buf = [0u8; MAX_FRAME];
+    while !stop.load(Ordering::Acquire) {
+        let mut out = StackOutput::default();
+        stack.advance(since(start), &mut out);
+        note_heard(&out, &mut clients);
+        send_frames(socket, qemu_sock, &out.frames);
+        match socket.recv(&mut buf) {
+            Ok(len) => {
+                if let Some(request) = dhcp_server::parse_frame(&buf[..len]) {
+                    let known = clients
+                        .iter()
+                        .position(|client| client.chaddr == request.chaddr);
+                    let private = known.is_some() || private_client(request.chaddr);
+                    if !private {
+                        exposed += 1;
+                    }
+                    let at = known.or_else(|| {
+                        let address = WIFI_LEASES.get(clients.len()).copied().filter(|_| private);
+                        if private && address.is_none() {
+                            turned_away += 1;
+                        }
+                        address.map(|address| {
+                            clients.push(WifiClient {
+                                chaddr: request.chaddr,
+                                address,
+                                acked: false,
+                                heard: false,
+                            });
+                            clients.len() - 1
+                        })
+                    });
+                    let reply_kind = match request.message_type {
+                        MessageType::Discover => Some(MessageType::Offer),
+                        MessageType::Request => Some(MessageType::Ack),
+                        _ => None,
+                    };
+                    if let (Some(at), Some(kind)) = (at, reply_kind) {
+                        ident = ident.wrapping_add(1);
+                        let frame = dhcp_server::build_frame(
+                            kind,
+                            &request,
+                            clients[at].address,
+                            None,
+                            ident,
+                        );
+                        let _ = socket.send_to(&frame, qemu_sock);
+                        clients[at].acked |= kind == MessageType::Ack;
+                    }
+                } else {
+                    let mut out = StackOutput::default();
+                    stack.on_frame(&buf[..len], since(start), &mut out);
+                    note_heard(&out, &mut clients);
+                    send_frames(socket, qemu_sock, &out.frames);
+                }
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(e) => return Err(format!("netstack peer: socket receive: {e}")),
+        }
+        if verdict.met(&clients) {
+            succeeded.confirm();
+        }
+    }
+    if verdict.met(&clients) && turned_away == 0 && exposed == 0 {
+        Ok(())
+    } else {
+        let states: Vec<String> = clients
+            .iter()
+            .map(|client| {
+                format!(
+                    "{} acked={} heard={}",
+                    client.address, client.acked, client.heard
+                )
+            })
+            .collect();
+        Err(format!(
+            "netstack peer: Wi-Fi exchange incomplete ({} of {} clients: [{}]; {turned_away} turned away, {exposed} asked from no private address)",
+            clients.len(),
+            verdict.clients,
+            states.join(", ")
+        ))
+    }
+}
+
+#[cfg(test)]
+mod wifi_peer_tests {
+    use super::{private_client, wire, MacAddress};
+
+    /// Regression: the peer leased whatever address asked, so a station
+    /// joining from the device's own address passed the private-address
+    /// verticals.
+    #[test]
+    fn only_a_private_address_is_a_wifi_client() {
+        assert!(private_client(MacAddress([
+            0x02, 0x11, 0x22, 0x33, 0x44, 0x55
+        ])));
+        assert!(private_client(MacAddress([0xDA, 0, 0, 0, 0, 1])));
+        assert!(
+            !private_client(MacAddress(wire::GUEST_MAC)),
+            "the device's own"
+        );
+        assert!(!private_client(MacAddress([
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55
+        ])));
+        assert!(
+            !private_client(MacAddress([0x03, 0, 0, 0, 0, 1])),
+            "a group address"
+        );
+    }
+}
+
+/// Mark heard every acknowledged client an echo request in `out` came from.
+fn note_heard(out: &StackOutput, clients: &mut [WifiClient]) {
+    for event in &out.events {
+        if let StackEvent::EchoRequestServed {
+            source: IpAddr::V4(source),
+            ..
+        } = event
+        {
+            for client in clients
+                .iter_mut()
+                .filter(|client| client.acked && client.address == *source)
+            {
+                client.heard = true;
+            }
+        }
+    }
+}
+
 /// The DHCP-server-plus-NTP-server peer loop: lease the guest an address whose
 /// option 42 names *this peer*, then answer the time queries that follow.
 ///
@@ -926,28 +1124,8 @@ fn run_dhcp_time_peer(
     stop: &AtomicBool,
     succeeded: &ObserverGate,
 ) -> Result<(), String> {
-    let facts = DeviceFacts {
-        mac: MacAddress(wire::PEER_MAC),
-        mtu: 1500,
-        link: LinkState::Up,
-        offloads: NetOffloads::empty(),
-        rx_queues: 1,
-        max_tx_frame: 1500 + tairix_abi::driver::net::ETHERNET_HEADER_LEN,
-        multicast_filter: McastFilter::Unfiltered,
-    };
     let start = Instant::now();
-    let now = |t0: Instant| {
-        Duration64::from_nanos(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX))
-    };
-    let mut stack = Stack::new(
-        &StackConfig::new(facts, wire::PEER_IID, IPV4_IDENT_SEED, STACK_HASH_KEY),
-        Box::new(FixedTempSource),
-        now(start),
-    )
-    .map_err(|e| format!("netstack peer: engine construction: {e:?}"))?;
-    stack
-        .set_ipv4_config(wire::DHCP_SERVER_V4, wire::DHCP_PREFIX_LEN, None)
-        .map_err(|e| format!("netstack peer: server address assignment: {e:?}"))?;
+    let mut stack = dhcp_server_stack(start)?;
 
     let mut offered = false;
     let mut acked = false;
@@ -958,7 +1136,7 @@ fn run_dhcp_time_peer(
     while !stop.load(Ordering::Acquire) {
         // Timer-due engine output (the ARP the guest's queries provoke).
         let mut out = StackOutput::default();
-        stack.advance(now(start), &mut out);
+        stack.advance(since(start), &mut out);
         send_frames(socket, qemu_sock, &out.frames);
 
         match socket.recv(&mut buf) {
@@ -974,6 +1152,7 @@ fn run_dhcp_time_peer(
                         let frame = dhcp_server::build_frame(
                             kind,
                             &request,
+                            wire::DHCP_LEASED_V4,
                             Some(wire::DHCP_SERVER_V4),
                             ident,
                         );
@@ -990,7 +1169,7 @@ fn run_dhcp_time_peer(
                 } else {
                     // Neither DHCP nor NTP: the guest's ARP for the peer.
                     let mut out = StackOutput::default();
-                    stack.on_frame(&buf[..len], now(start), &mut out);
+                    stack.on_frame(&buf[..len], since(start), &mut out);
                     send_frames(socket, qemu_sock, &out.frames);
                 }
             }
@@ -1102,13 +1281,13 @@ mod dhcp_server {
     }
 
     /// The Ethernet frame carrying the server's `kind` reply to `request`,
-    /// link-layer broadcast (the client has no address yet), under IPv4
-    /// identification `ident`. The lease (address, mask, router, lease time)
-    /// comes from the shared wire constants, so the value the peer offers and
-    /// the value the guest is pinged at are one and the same.
+    /// leasing `your_addr`, link-layer broadcast (the client has no address
+    /// yet), under IPv4 identification `ident`. The rest of the lease (mask,
+    /// router, lease time) comes from the shared wire constants.
     pub fn build_frame(
         kind: MessageType,
         request: &Request,
+        your_addr: Ipv4Addr,
         time_server: Option<Ipv4Addr>,
         ident: u16,
     ) -> Vec<u8> {
@@ -1135,7 +1314,7 @@ mod dhcp_server {
         let reply = server::ServerReply {
             message_type: kind,
             xid: request.xid,
-            your_addr: wire::DHCP_LEASED_V4,
+            your_addr,
             chaddr: request.chaddr,
             options: &options,
         };
@@ -1199,7 +1378,7 @@ mod dhcp_server {
                 chaddr,
             };
             for kind in [MessageType::Offer, MessageType::Ack] {
-                let frame = build_frame(kind, &request, None, 0x4321);
+                let frame = build_frame(kind, &request, wire::DHCP_LEASED_V4, None, 0x4321);
                 // Peel the frame back to the DHCP payload with the same
                 // production decoders the guest uses.
                 let eth_frame = eth::EthernetFrame::parse(&frame).expect("valid Ethernet frame");
@@ -1245,6 +1424,7 @@ mod dhcp_server {
             let frame = build_frame(
                 MessageType::Ack,
                 &request,
+                wire::DHCP_LEASED_V4,
                 Some(wire::DHCP_SERVER_V4),
                 0x1111,
             );
@@ -1278,7 +1458,7 @@ mod dhcp_server {
                 xid: 1,
                 chaddr: MacAddress(wire::GUEST_MAC),
             };
-            let frame = build_frame(MessageType::Offer, &request, None, 7);
+            let frame = build_frame(MessageType::Offer, &request, wire::DHCP_LEASED_V4, None, 7);
             assert!(parse_frame(&frame).is_none());
         }
 
@@ -1330,30 +1510,19 @@ fn run_dhcp6_peer(
     stop: &AtomicBool,
     succeeded: &ObserverGate,
 ) -> Result<(), String> {
-    let facts = DeviceFacts {
-        mac: MacAddress(wire::PEER_MAC),
-        mtu: 1500,
-        link: LinkState::Up,
-        offloads: NetOffloads::empty(),
-        rx_queues: 1,
-        max_tx_frame: 1500 + tairix_abi::driver::net::ETHERNET_HEADER_LEN,
-        multicast_filter: McastFilter::Unfiltered,
-    };
+    let facts = peer_facts();
     let start = Instant::now();
-    let now = |t0: Instant| {
-        Duration64::from_nanos(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX))
-    };
     let mut stack = Stack::new(
-        &StackConfig::new(facts, wire::PEER_IID, IPV4_IDENT_SEED, STACK_HASH_KEY),
-        Box::new(FixedTempSource),
-        now(start),
+        &StackConfig::new(facts, wire::PEER_IID, STACK_HASH_KEY),
+        Box::new(FixedRandom),
+        since(start),
     )
     .map_err(|e| format!("netstack peer: engine construction: {e:?}"))?;
     // The peer's own global address in the shared /64: this both gives the
     // campaign an on-link global source for the leased address and installs
     // the connected route the peer resolves the guest over.
     stack
-        .add_ipv6_static(wire::DHCP6_SERVER_V6, wire::DHCP6_PREFIX_LEN, now(start))
+        .add_ipv6_static(wire::DHCP6_SERVER_V6, wire::DHCP6_PREFIX_LEN, since(start))
         .map_err(|e| format!("netstack peer: server address assignment: {e:?}"))?;
 
     let server_duid = Duid::ll_ethernet(MacAddress(wire::PEER_MAC));
@@ -1371,7 +1540,7 @@ fn run_dhcp6_peer(
         // Timer-due engine output (the peer's own DAD probes, NS retransmits
         // for the leased address the campaign is resolving).
         let mut out = StackOutput::default();
-        stack.advance(now(start), &mut out);
+        stack.advance(since(start), &mut out);
         note_reply(&out, leased, &mut reply);
         send_frames(socket, qemu_sock, &out.frames);
 
@@ -1395,7 +1564,14 @@ fn run_dhcp6_peer(
         if replied && !reply && Instant::now() >= next_send {
             next_send = Instant::now() + RESEND_INTERVAL;
             sequence = sequence.wrapping_add(1);
-            campaign_ping(&mut stack, socket, qemu_sock, leased, sequence, now(start));
+            campaign_ping(
+                &mut stack,
+                socket,
+                qemu_sock,
+                leased,
+                sequence,
+                since(start),
+            );
         }
 
         match socket.recv(&mut buf) {
@@ -1424,7 +1600,7 @@ fn run_dhcp6_peer(
                     // Not DHCPv6: the guest's neighbour queries, or its echo
                     // reply — let the engine resolve/answer it.
                     let mut out = StackOutput::default();
-                    stack.on_frame(&buf[..len], now(start), &mut out);
+                    stack.on_frame(&buf[..len], since(start), &mut out);
                     note_reply(&out, leased, &mut reply);
                     send_frames(socket, qemu_sock, &out.frames);
                 }
@@ -2020,23 +2196,12 @@ fn run_router_advert_peer(
     stop: &AtomicBool,
     _succeeded: &ObserverGate,
 ) -> Result<(), String> {
-    let facts = DeviceFacts {
-        mac: MacAddress(wire::PEER_MAC),
-        mtu: 1500,
-        link: LinkState::Up,
-        offloads: NetOffloads::empty(),
-        rx_queues: 1,
-        max_tx_frame: 1500 + tairix_abi::driver::net::ETHERNET_HEADER_LEN,
-        multicast_filter: McastFilter::Unfiltered,
-    };
+    let facts = peer_facts();
     let start = Instant::now();
-    let now = |t0: Instant| {
-        Duration64::from_nanos(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX))
-    };
     let mut stack = Stack::new(
-        &StackConfig::new(facts, wire::PEER_IID, IPV4_IDENT_SEED, STACK_HASH_KEY),
-        Box::new(FixedTempSource),
-        now(start),
+        &StackConfig::new(facts, wire::PEER_IID, STACK_HASH_KEY),
+        Box::new(FixedRandom),
+        since(start),
     )
     .map_err(|e| format!("netstack peer: engine construction: {e:?}"))?;
 
@@ -2048,7 +2213,7 @@ fn run_router_advert_peer(
 
     while !stop.load(Ordering::Acquire) {
         let mut out = StackOutput::default();
-        stack.advance(now(start), &mut out);
+        stack.advance(since(start), &mut out);
         send_frames(socket, qemu_sock, &out.frames);
 
         if Instant::now() >= next_ra {
@@ -2069,7 +2234,7 @@ fn run_router_advert_peer(
             Ok(len) => {
                 seen_guest = true;
                 let mut out = StackOutput::default();
-                stack.on_frame(&buf[..len], now(start), &mut out);
+                stack.on_frame(&buf[..len], since(start), &mut out);
                 send_frames(socket, qemu_sock, &out.frames);
             }
             Err(e)
@@ -2106,23 +2271,12 @@ fn run_echo_peer(
     stop: &AtomicBool,
     _succeeded: &ObserverGate,
 ) -> Result<(), String> {
-    let facts = DeviceFacts {
-        mac: MacAddress(wire::PEER_MAC),
-        mtu: 1500,
-        link: LinkState::Up,
-        offloads: NetOffloads::empty(),
-        rx_queues: 1,
-        max_tx_frame: 1500 + tairix_abi::driver::net::ETHERNET_HEADER_LEN,
-        multicast_filter: McastFilter::Unfiltered,
-    };
+    let facts = peer_facts();
     let start = Instant::now();
-    let now = |t0: Instant| {
-        Duration64::from_nanos(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX))
-    };
     let mut stack = Stack::new(
-        &StackConfig::new(facts, wire::PEER_IID, IPV4_IDENT_SEED, STACK_HASH_KEY),
-        Box::new(FixedTempSource),
-        now(start),
+        &StackConfig::new(facts, wire::PEER_IID, STACK_HASH_KEY),
+        Box::new(FixedRandom),
+        since(start),
     )
     .map_err(|e| format!("netstack peer: engine construction: {e:?}"))?;
 
@@ -2135,7 +2289,7 @@ fn run_echo_peer(
         // Timer-due engine output (the peer's own DAD probes, NS retransmits
         // for any neighbour resolution it initiated while replying).
         let mut out = StackOutput::default();
-        stack.advance(now(start), &mut out);
+        stack.advance(since(start), &mut out);
         note_served(&out, &mut served);
         send_frames(socket, qemu_sock, &out.frames);
 
@@ -2150,7 +2304,7 @@ fn run_echo_peer(
                     continue;
                 }
                 let mut out = StackOutput::default();
-                stack.on_frame(&buf[..len], now(start), &mut out);
+                stack.on_frame(&buf[..len], since(start), &mut out);
                 note_served(&out, &mut served);
                 send_frames(socket, qemu_sock, &out.frames);
             }
@@ -2641,12 +2795,9 @@ fn run_ntp_peer(
     succeeded: &ObserverGate,
 ) -> Result<(), String> {
     let start = Instant::now();
-    let now = |t0: Instant| {
-        Duration64::from_nanos(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX))
-    };
     let (mut stack, _guest_ll) = peer_stack(start)?;
     stack
-        .add_ipv6_static(wire::PEER_STATIC_V6, wire::STATIC_PREFIX_LEN, now(start))
+        .add_ipv6_static(wire::PEER_STATIC_V6, wire::STATIC_PREFIX_LEN, since(start))
         .map_err(|e| format!("netstack peer: static address assignment: {e:?}"))?;
 
     let mut served = 0u32;
@@ -2655,7 +2806,7 @@ fn run_ntp_peer(
     while !stop.load(Ordering::Acquire) {
         // Timer-due engine output (DAD probes, neighbour retransmits).
         let mut out = StackOutput::default();
-        stack.advance(now(start), &mut out);
+        stack.advance(since(start), &mut out);
         send_frames(socket, qemu_sock, &out.frames);
 
         match socket.recv(&mut buf) {
@@ -2666,7 +2817,7 @@ fn run_ntp_peer(
                     succeeded.confirm();
                 } else {
                     let mut out = StackOutput::default();
-                    stack.on_frame(&buf[..len], now(start), &mut out);
+                    stack.on_frame(&buf[..len], since(start), &mut out);
                     send_frames(socket, qemu_sock, &out.frames);
                 }
             }
@@ -2849,18 +3000,15 @@ fn run_mdns_peer(
     succeeded: &ObserverGate,
 ) -> Result<(), String> {
     let start = Instant::now();
-    let now = |t0: Instant| {
-        Duration64::from_nanos(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX))
-    };
     let (mut stack, _guest_ll) = peer_stack(start)?;
     let mut engine = MdnsEngine::new(STACK_HASH_KEY);
     let mut draws = fixture_draws();
-    let mut witness = publish_fixture(&mut engine, now(start), &mut draws)?;
+    let mut witness = publish_fixture(&mut engine, since(start), &mut draws)?;
     let mut message = vec![0u8; MDNS_MAX_MESSAGE_LEN];
     let mut buf = [0u8; MAX_FRAME];
     while !stop.load(Ordering::Acquire) {
-        flush_engine(&mut stack, socket, qemu_sock, now(start));
-        while let Some(emit) = engine.poll(now(start), &mut message, &mut |_| {}) {
+        flush_engine(&mut stack, socket, qemu_sock, since(start));
+        while let Some(emit) = engine.poll(since(start), &mut message, &mut |_| {}) {
             send_mdns(socket, qemu_sock, emit.to, &message[..emit.len]);
         }
 
@@ -2879,7 +3027,7 @@ fn run_mdns_peer(
                         to_group: true,
                     };
                     if let Some(emit) = engine.on_message(
-                        now(start),
+                        since(start),
                         datagram.payload,
                         sender,
                         &mut draws,
@@ -2891,7 +3039,7 @@ fn run_mdns_peer(
                 }
                 _ => {
                     let mut out = StackOutput::default();
-                    stack.on_frame(&buf[..len], now(start), &mut out);
+                    stack.on_frame(&buf[..len], since(start), &mut out);
                     send_frames(socket, qemu_sock, &out.frames);
                 }
             },
@@ -3033,6 +3181,42 @@ const LOSS_EVERY: u64 = 5;
 /// frame, and once the budget is spent every frame is delivered.
 const LOSS_DROPS: u32 = 8;
 
+/// The host peer's device: its own address on a wire that is always up.
+fn peer_facts() -> DeviceFacts {
+    DeviceFacts {
+        mac: MacAddress(wire::PEER_MAC),
+        medium: LinkMedium::Ethernet,
+        permanent: MacAddress(wire::PEER_MAC),
+        attachment: Attachment::default(),
+        mtu: 1500,
+        link: LinkState::Up,
+        offloads: NetOffloads::empty(),
+        rx_queues: 1,
+        max_tx_frame: tairix_abi::driver::net::ETHERNET_FRAME_LEN,
+        multicast_filter: McastFilter::Unfiltered,
+    }
+}
+
+/// The peer's clock: the time since `start`.
+fn since(start: Instant) -> Duration64 {
+    Duration64::from_nanos(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX))
+}
+
+/// The host DHCP server's stack: the peer at its server address in the leased
+/// `/24`.
+fn dhcp_server_stack(start: Instant) -> Result<Stack, String> {
+    let mut stack = Stack::new(
+        &StackConfig::new(peer_facts(), wire::PEER_IID, STACK_HASH_KEY),
+        Box::new(FixedRandom),
+        since(start),
+    )
+    .map_err(|e| format!("netstack peer: engine construction: {e:?}"))?;
+    stack
+        .set_ipv4_config(wire::DHCP_SERVER_V4, wire::DHCP_PREFIX_LEN, None)
+        .map_err(|e| format!("netstack peer: server address assignment: {e:?}"))?;
+    Ok(stack)
+}
+
 /// Build the host peer's `lib/net` stack (from the shared device facts and
 /// wire topology) and the guest's EUI-64 link-local address the TCP peers
 /// send toward, so the echo-server and the active-client loops share one
@@ -3040,21 +3224,11 @@ const LOSS_DROPS: u32 = 8;
 /// the shared-IID constant `deliver_inbound_frame` derives itself, so it is
 /// not returned here.)
 fn peer_stack(start: Instant) -> Result<(Stack, core::net::Ipv6Addr), String> {
-    let facts = DeviceFacts {
-        mac: MacAddress(wire::PEER_MAC),
-        mtu: 1500,
-        link: LinkState::Up,
-        offloads: NetOffloads::empty(),
-        rx_queues: 1,
-        max_tx_frame: 1500 + tairix_abi::driver::net::ETHERNET_HEADER_LEN,
-        multicast_filter: McastFilter::Unfiltered,
-    };
-    let now0 =
-        Duration64::from_nanos(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX));
+    let facts = peer_facts();
     let stack = Stack::new(
-        &StackConfig::new(facts, wire::PEER_IID, IPV4_IDENT_SEED, STACK_HASH_KEY),
-        Box::new(FixedTempSource),
-        now0,
+        &StackConfig::new(facts, wire::PEER_IID, STACK_HASH_KEY),
+        Box::new(FixedRandom),
+        since(start),
     )
     .map_err(|e| format!("netstack peer: engine construction: {e:?}"))?;
     let guest_v6 = wire::link_local(eui64_interface_id(wire::GUEST_MAC));
@@ -3099,9 +3273,6 @@ fn run_tcp_echo_peer(
     _succeeded: &ObserverGate,
 ) -> Result<(), String> {
     let start = Instant::now();
-    let now = |t0: Instant| {
-        Duration64::from_nanos(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX))
-    };
     let (mut stack, guest_v6) = peer_stack(start)?;
 
     // Passive open: the listener learns the guest's ephemeral port from the
@@ -3122,15 +3293,15 @@ fn run_tcp_echo_peer(
 
     while !stop.load(Ordering::Acquire) {
         // Timer-due engine + connection output (DAD, ND retransmits, RTO).
-        flush_engine(&mut stack, socket, qemu_sock, now(start));
-        tcb.advance(now(start));
+        flush_engine(&mut stack, socket, qemu_sock, since(start));
+        tcb.advance(since(start));
         drive_tcp_egress(
             &mut tcb,
             &mut stack,
             socket,
             qemu_sock,
             guest_v6,
-            now(start),
+            since(start),
         );
 
         match socket.recv(&mut buf) {
@@ -3150,7 +3321,7 @@ fn run_tcp_echo_peer(
                         &buf[..len],
                         socket,
                         qemu_sock,
-                        now(start),
+                        since(start),
                         // No ECN observation or injection on the plain
                         // echo/client wire: deliver the on-wire codepoint
                         // unchanged.
@@ -3183,7 +3354,7 @@ fn run_tcp_echo_peer(
         // queued, close our send side (FIN) so the connection tears down
         // cleanly after the client's own close.
         if !closed_send && received_total >= target && pending.is_empty() {
-            let _ = tcb.close(now(start));
+            let _ = tcb.close(since(start));
             closed_send = true;
         }
         drive_tcp_egress(
@@ -3192,7 +3363,7 @@ fn run_tcp_echo_peer(
             socket,
             qemu_sock,
             guest_v6,
-            now(start),
+            since(start),
         );
     }
 
@@ -3222,9 +3393,6 @@ fn run_telnet_peer(
     succeeded: &ObserverGate,
 ) -> Result<(), String> {
     let start = Instant::now();
-    let now = |t0: Instant| {
-        Duration64::from_nanos(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX))
-    };
     let (mut stack, guest_v6) = peer_stack(start)?;
     // A fixed initial sequence number: the vertical needs no unpredictability
     // and a fixed ISN keeps runs replayable (the live stack draws a real
@@ -3236,15 +3404,15 @@ fn run_telnet_peer(
     let mut opened = false;
 
     while !stop.load(Ordering::Acquire) {
-        flush_engine(&mut stack, socket, qemu_sock, now(start));
-        tcb.advance(now(start));
+        flush_engine(&mut stack, socket, qemu_sock, since(start));
+        tcb.advance(since(start));
         drive_tcp_egress(
             &mut tcb,
             &mut stack,
             socket,
             qemu_sock,
             guest_v6,
-            now(start),
+            since(start),
         );
 
         match socket.recv(&mut buf) {
@@ -3254,7 +3422,7 @@ fn run_telnet_peer(
                 &buf[..len],
                 socket,
                 qemu_sock,
-                now(start),
+                since(start),
                 |_, ecn| ecn,
             ),
             Err(e)
@@ -3300,7 +3468,7 @@ fn run_telnet_peer(
             socket,
             qemu_sock,
             guest_v6,
-            now(start),
+            since(start),
         );
     }
 
@@ -3867,9 +4035,6 @@ fn run_tcp_echo_ecn_peer(
     _succeeded: &ObserverGate,
 ) -> Result<(), String> {
     let start = Instant::now();
-    let now = |t0: Instant| {
-        Duration64::from_nanos(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX))
-    };
     let (mut stack, guest_v6) = peer_stack(start)?;
 
     // An ECN-capable passive open: the listener negotiates ECN in its
@@ -3898,15 +4063,15 @@ fn run_tcp_echo_ecn_peer(
     let mut ecn = EcnObservations::default();
 
     while !stop.load(Ordering::Acquire) {
-        flush_engine(&mut stack, socket, qemu_sock, now(start));
-        tcb.advance(now(start));
+        flush_engine(&mut stack, socket, qemu_sock, since(start));
+        tcb.advance(since(start));
         drive_tcp_egress(
             &mut tcb,
             &mut stack,
             socket,
             qemu_sock,
             guest_v6,
-            now(start),
+            since(start),
         );
 
         match socket.recv(&mut buf) {
@@ -3917,7 +4082,7 @@ fn run_tcp_echo_ecn_peer(
                     &buf[..len],
                     socket,
                     qemu_sock,
-                    now(start),
+                    since(start),
                     |seg, cp| ecn.observe_and_mark(seg, cp),
                 );
             }
@@ -3945,7 +4110,7 @@ fn run_tcp_echo_ecn_peer(
         // Once the whole transfer is received and echoed, close our send side
         // (FIN) so the connection tears down cleanly after the client's close.
         if !closed_send && received_total >= target && pending.is_empty() {
-            let _ = tcb.close(now(start));
+            let _ = tcb.close(since(start));
             closed_send = true;
         }
         drive_tcp_egress(
@@ -3954,7 +4119,7 @@ fn run_tcp_echo_ecn_peer(
             socket,
             qemu_sock,
             guest_v6,
-            now(start),
+            since(start),
         );
     }
 
@@ -4030,13 +4195,12 @@ fn run_tcp_flood_peer(
     _succeeded: &ObserverGate,
 ) -> Result<(), String> {
     let start = Instant::now();
-    let now = |t0: Instant| {
-        Duration64::from_nanos(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX))
-    };
     let (mut stack, guest_v6) = peer_stack(start)?;
     let dest = IpAddr::V6(guest_v6);
 
-    let local_mss = stack.tcp_local_mss(dest, now(start)).unwrap_or(V6_SAFE_MSS);
+    let local_mss = stack
+        .tcp_local_mss(dest, since(start))
+        .unwrap_or(V6_SAFE_MSS);
     let config = TcpConfig {
         local_mss,
         ..TcpConfig::default()
@@ -4054,10 +4218,17 @@ fn run_tcp_flood_peer(
     let mut chunk = [0u8; CLIENT_SEND_CHUNK];
 
     while !stop.load(Ordering::Acquire) {
-        flush_engine(&mut stack, socket, qemu_sock, now(start));
+        flush_engine(&mut stack, socket, qemu_sock, since(start));
 
         // Phase 1: fill the half-open backlog (see `emit_flood_pass`).
-        emit_flood_pass(&mut stack, socket, qemu_sock, dest, &mut flood, now(start));
+        emit_flood_pass(
+            &mut stack,
+            socket,
+            qemu_sock,
+            dest,
+            &mut flood,
+            since(start),
+        );
 
         // Phase 2: the real connection, opened only once the backlog is
         // provably full. Its SYN therefore meets a full backlog and can be
@@ -4068,14 +4239,14 @@ fn run_tcp_flood_peer(
                 CLIENT_LOCAL_PORT,
                 wire::GUEST_TCP_PORT,
                 CLIENT_ISS,
-                now(start),
+                since(start),
             ));
         }
 
         if let Some(tcb) = tcb.as_mut() {
-            tcb.advance(now(start));
+            tcb.advance(since(start));
             offer_transfer(tcb, target, &mut sent, &mut chunk);
-            drive_tcp_egress(tcb, &mut stack, socket, qemu_sock, guest_v6, now(start));
+            drive_tcp_egress(tcb, &mut stack, socket, qemu_sock, guest_v6, since(start));
         }
 
         match socket.recv(&mut buf) {
@@ -4092,7 +4263,7 @@ fn run_tcp_flood_peer(
                     &buf[..len],
                     socket,
                     qemu_sock,
-                    now(start),
+                    since(start),
                     |seg, ecn| {
                         flood.note_segment(seg);
                         ecn
@@ -4110,10 +4281,10 @@ fn run_tcp_flood_peer(
             verified = new_verified;
             mismatch |= any_mismatch;
             if !closed && sent >= target && verified >= target {
-                let _ = tcb.close(now(start));
+                let _ = tcb.close(since(start));
                 closed = true;
             }
-            drive_tcp_egress(tcb, &mut stack, socket, qemu_sock, guest_v6, now(start));
+            drive_tcp_egress(tcb, &mut stack, socket, qemu_sock, guest_v6, since(start));
         }
     }
 
@@ -4281,8 +4452,11 @@ fn emit_bare_syn(
         options: TcpOptions::default(),
     };
     let mut out = StackOutput::default();
+    let Some(source) = stack.source_for(dest) else {
+        return false;
+    };
     if stack
-        .send_tcp(dest, &meta, &[], None, Ecn::NotEct, now, &mut out)
+        .send_tcp(source, dest, &meta, &[], None, Ecn::NotEct, now, &mut out)
         .is_err()
     {
         return false;
@@ -4338,9 +4512,6 @@ fn run_tcp_connect_peer(
     _succeeded: &ObserverGate,
 ) -> Result<(), String> {
     let start = Instant::now();
-    let now = |t0: Instant| {
-        Duration64::from_nanos(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX))
-    };
     let (mut stack, guest_v6) = peer_stack(start)?;
 
     // Clamp the connection's local MSS to what the v6 link's MTU can carry
@@ -4353,7 +4524,7 @@ fn run_tcp_connect_peer(
     // so this one seeding makes both directions fit. A fallback covers the
     // (not-expected) case where no egress is resolvable yet.
     let local_mss = stack
-        .tcp_local_mss(IpAddr::V6(guest_v6), now(start))
+        .tcp_local_mss(IpAddr::V6(guest_v6), since(start))
         .unwrap_or(V6_SAFE_MSS);
     let config = TcpConfig {
         local_mss,
@@ -4369,7 +4540,7 @@ fn run_tcp_connect_peer(
         CLIENT_LOCAL_PORT,
         wire::GUEST_TCP_PORT,
         CLIENT_ISS,
-        now(start),
+        since(start),
     );
 
     let target = wire::STREAM_TRANSFER_BYTES;
@@ -4385,8 +4556,8 @@ fn run_tcp_connect_peer(
 
     while !stop.load(Ordering::Acquire) {
         // Timer-due engine + connection output (DAD, ND retransmits, RTO).
-        flush_engine(&mut stack, socket, qemu_sock, now(start));
-        tcb.advance(now(start));
+        flush_engine(&mut stack, socket, qemu_sock, since(start));
+        tcb.advance(since(start));
 
         // Feed more of the deterministic stream into the send buffer once the
         // connection is established (and there is still data to send).
@@ -4403,7 +4574,7 @@ fn run_tcp_connect_peer(
             socket,
             qemu_sock,
             guest_v6,
-            now(start),
+            since(start),
         );
 
         match socket.recv(&mut buf) {
@@ -4423,7 +4594,7 @@ fn run_tcp_connect_peer(
                         &buf[..len],
                         socket,
                         qemu_sock,
-                        now(start),
+                        since(start),
                         // No ECN observation or injection on the plain
                         // echo/client wire: deliver the on-wire codepoint
                         // unchanged.
@@ -4447,7 +4618,7 @@ fn run_tcp_connect_peer(
         // close our send side (FIN) so the guest server observes PeerClosed
         // and completes its own PASS.
         if !closed && sent >= target && verified >= target {
-            let _ = tcb.close(now(start));
+            let _ = tcb.close(since(start));
             closed = true;
         }
         drive_tcp_egress(
@@ -4456,7 +4627,7 @@ fn run_tcp_connect_peer(
             socket,
             qemu_sock,
             guest_v6,
-            now(start),
+            since(start),
         );
     }
 
@@ -4555,9 +4726,13 @@ fn drive_tcp_egress(
     now: Duration64,
 ) {
     let dest = IpAddr::V6(guest_v6);
+    let Some(source) = stack.source_for(dest) else {
+        return;
+    };
     tcb.poll_transmit(now, |seg| {
         let mut out = StackOutput::default();
         match stack.send_tcp(
+            source,
             dest,
             &seg.meta,
             seg.payload,

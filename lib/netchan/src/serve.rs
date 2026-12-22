@@ -4,11 +4,12 @@
 //! This is the I/O half of the contract's driver side: everything a NIC
 //! driver process must do *around* an opened [`Net`] device to serve the
 //! network stack, written once for every such driver rather than copied per
-//! device. It claims a
-//! reserved device-channel endpoint bound restricted-sender, publishes the
-//! [`NETCHAN_NODE_COMPATIBLE`] node so `devmgr` hands the endpoint to the
-//! stack, and then parks — never busy-polls — on a wait set over three
-//! sources:
+//! device. [`NetChannel`] claims a reserved device-channel endpoint bound
+//! restricted-sender, names the [`NETCHAN_NODE_COMPATIBLE`] node the driver
+//! publishes so `devmgr` hands the endpoint to the stack, and serves its wakes
+//! as one member of a driver's wait set — a plain NIC's whole loop
+//! ([`serve`]), or beside a radio's control channel, which borrows the device
+//! it holds. The loop parks — never busy-polls — on three sources:
 //!
 //! * a **call** wake decodes one request, admits its caller, and drives the
 //!   pure [`NetChannelServer`]; `Attach` maps the granted frame region,
@@ -61,7 +62,9 @@ use tairix_rt::{LogSink, ServedCall};
 
 use crate::{Drain, DrainAction, Drained, NetChannelServer, Notifier};
 use tairix_drvrt::exit::{end, error, step, DriverExit};
-use tairix_drvrt::serve::{instance_field, log_event, publish_channel, DeviceChannel};
+use tairix_drvrt::serve::{
+    instance_field, log_event, publish_channels, BoundChannel, ChannelNode, DeviceChannel,
+};
 
 /// Diagnostic event id: the one-shot "device channel published, serving"
 /// beacon a NIC driver emits once its device is live and its endpoint is
@@ -124,6 +127,284 @@ struct Region {
     bytes: &'static mut [u8],
 }
 
+/// A NIC's `netchan-v1` device channel as one member of its driver's serve
+/// loop: the device, the endpoint it claimed, the region the stack granted,
+/// and the notify owed the stack.
+pub struct NetChannel<N: Net> {
+    server: NetChannelServer<N>,
+    channel: BoundChannel,
+    region: Option<Region>,
+    request: [u8; NET_CHANNEL_MAX_REQUEST],
+    notifier: Notifier,
+    room: RoomMember,
+}
+
+impl<N: Net> NetChannel<N> {
+    /// Claim the node's device-channel endpoint over `net` and join the wait
+    /// set `set`: the call endpoint under `call`, room for a notify owed under
+    /// `room`. The driver publishes [`Self::node`] once all its channels are
+    /// open.
+    ///
+    /// # Errors
+    ///
+    /// The driver's exit status, its reason already recorded.
+    pub fn open(net: N, set: u64, call: u64, room: u64) -> Result<Self, i32> {
+        let channel = CHANNEL.bind().map_err(|errno| {
+            end(
+                DriverExit::NoService,
+                &[
+                    step("netchan: the node's device-channel endpoint could not be bound"),
+                    error(DriverError::from_errno(errno)),
+                ],
+            )
+        })?;
+        let endpoint = channel.endpoint();
+        if tairix_rt::waitset_ctl(
+            set,
+            WaitSetOp::Add,
+            WaitSourceKind::Endpoint,
+            endpoint,
+            call,
+        ) != 0
+        {
+            return Err(end(
+                DriverExit::NoService,
+                &[step(
+                    "netchan: the call endpoint could not join the wait set",
+                )],
+            ));
+        }
+        let mut server = NetChannelServer::new(net);
+        // The channel starts detached, so there is nowhere to harvest into
+        // yet. Bring-up left the device's completion sources enabled; mask
+        // them until an `Attach` gives this driver a region, or a device
+        // already receiving traffic would storm a driver that can only drop
+        // it.
+        let _ = server.net_mut().set_completion_interrupts(false);
+        Ok(Self {
+            server,
+            channel,
+            region: None,
+            request: [0u8; NET_CHANNEL_MAX_REQUEST],
+            notifier: Notifier::default(),
+            room: RoomMember::new(set, room),
+        })
+    }
+
+    /// The node the driver publishes for this channel.
+    #[must_use]
+    pub fn node(&self) -> ChannelNode<'static> {
+        ChannelNode {
+            class: HwDeviceClass::Network,
+            compatible: NETCHAN_NODE_COMPATIBLE,
+            endpoint: self.channel.endpoint(),
+            facts: &[],
+        }
+    }
+
+    /// The device, for the other protocol a radio serves over it.
+    pub fn device_mut(&mut self) -> &mut N {
+        self.server.net_mut()
+    }
+
+    /// How long the loop may park for this channel, the room member armed
+    /// while a notify waits on room and the losses recorded. Unbounded but
+    /// for a notify waiting on kernel memory, whose retry falls due.
+    pub fn timeout(&mut self) -> u64 {
+        loop {
+            // The clock is read only while a notify waits on kernel memory.
+            let timeout = if self.notifier.starved() {
+                self.notifier
+                    .retry_starved(
+                        tairix_rt::clock_get(),
+                        self.server.reported_filtered(),
+                        post,
+                    )
+                    .unwrap_or(NO_TIMEOUT_NS)
+            } else {
+                NO_TIMEOUT_NS
+            };
+            if self.room.keep_on(self.notifier.room()) {
+                report_lost(&mut self.notifier);
+                return timeout;
+            }
+            // It waits on the timed retry instead.
+            self.notifier.watch_refused();
+        }
+    }
+
+    /// Room in the stack's port: offer the notify owed again.
+    pub fn on_room(&mut self) {
+        self.notifier
+            .retry_room(self.server.reported_filtered(), post);
+    }
+
+    /// Serve one device interrupt: mask the completion sources, acknowledge
+    /// the device, harvest the rings into the shared region, and ring the
+    /// stack once if anything moved.
+    ///
+    /// The mask comes first because the acknowledgement below clears a latch
+    /// over a still-asserted level condition; leaving the source unmasked
+    /// across the drain is what makes the driver spin.
+    pub fn on_device(&mut self) {
+        let _ = self.server.net_mut().set_completion_interrupts(false);
+        self.server.net_mut().ack_interrupt();
+        self.harvest();
+    }
+
+    /// Tell the stack of a link the device moved with no interrupt to say so
+    /// — a radio's control opening or closing its port — draining as an
+    /// interrupt would. Reads the device's facts, so a device answers them
+    /// from its own state.
+    pub fn follow_link(&mut self) {
+        // Detached, the stack hears the link when it attaches.
+        if self.region.is_some() && self.server.link_moved() {
+            let _ = self.server.net_mut().set_completion_interrupts(false);
+            self.harvest();
+        }
+    }
+
+    /// Harvest the rings into the shared region, the completion sources
+    /// already masked, and ring the stack once if anything moved.
+    fn harvest(&mut self) {
+        let Some(region) = self.region.as_mut() else {
+            // Detached: there is no region to harvest into and no stack to
+            // wake. The sources stay masked until an `Attach` re-enables
+            // them, so a device left running cannot storm a driver with
+            // nowhere to put frames.
+            return;
+        };
+        let outcome = drain(&mut self.server, region.bytes);
+        // A link change must reach the stack even when no frame moved — an
+        // idle interface's cable pull is exactly that case, and a bond
+        // failover keys on the report. A masked source must too: the
+        // sources are masked and the stack's `Service` is the only thing
+        // that can release or diagnose it.
+        if outcome.moved || outcome.link_changed || outcome.masked.needs_release() {
+            if let Some(notify_endpoint) = self.server.notify_endpoint() {
+                let notify = NetChannelNotify {
+                    link_changed: outcome.link_changed,
+                    back_pressure: outcome.masked.needs_release(),
+                    // The stack reads the pre-filter's count from here: a
+                    // pure receive rings no doorbell, so this notify is the
+                    // only report of it the stack will ever see.
+                    filtered: outcome.filtered,
+                };
+                self.notifier.ring(notify_endpoint, notify, post);
+            }
+        }
+    }
+
+    /// Serve one device-channel doorbell on the claimed endpoint: receive
+    /// the request, admit its caller, drive the pure [`NetChannelServer`],
+    /// and reply. A transient recv error simply drops the doorbell (the
+    /// stack retries); a call the kernel cannot attribute, a frame that does
+    /// not decode, and a caller [`NetChannelServer::admit`] refuses are
+    /// answered with the typed refusal, the last recorded. An attach or a
+    /// detach forgets the notify owed, which reported on the region it ends.
+    pub fn on_call(&mut self) {
+        let endpoint = self.channel.endpoint();
+        let Ok(Some(ServedCall {
+            ticket,
+            len: request_len,
+        })) = tairix_rt::call_recv_ready(endpoint, &mut self.request)
+        else {
+            return;
+        };
+        let caller = match tairix_rt::peer_origin(endpoint, ticket) {
+            Ok(caller) => caller,
+            Err(err) => return refuse(endpoint, ticket, err),
+        };
+        let decoded = match NetChannelRequest::decode(&self.request[..request_len]) {
+            Ok(decoded) => decoded,
+            Err(err) => return refuse(endpoint, ticket, err),
+        };
+        if let Err(reason) = self.server.admit(&decoded, &caller) {
+            let mut hex = [0u8; PROC_ID_HEX_LEN];
+            log_event(
+                Level::Warn,
+                NETCHAN_REFUSED,
+                "netchan: a call from outside the attached network stack refused",
+                &[
+                    instance_field("caller", caller.proc_id(), &mut hex),
+                    Field {
+                        key: "uid",
+                        value: FieldValue::UnsignedInt(u64::from(caller.uid())),
+                    },
+                ],
+            );
+            return refuse(endpoint, ticket, reason);
+        }
+        match decoded {
+            NetChannelRequest::Facts => {
+                let reply = self.server.facts_reply();
+                let _ = tairix_rt::call_reply(endpoint, ticket, &reply);
+            }
+            NetChannelRequest::Attach(params) => {
+                self.notifier.forget();
+                let status = attach(&mut self.server, params, caller.proc_id(), &mut self.region);
+                let _ = tairix_rt::call_reply(endpoint, ticket, &status);
+            }
+            NetChannelRequest::Service => self.serve_doorbell(ticket),
+            NetChannelRequest::SetMulticast(groups) => {
+                let reply = self.server.set_multicast_reply(&groups);
+                let _ = tairix_rt::call_reply(endpoint, ticket, &reply);
+            }
+            NetChannelRequest::SetRxFilter(policy) => {
+                let reply = self.server.set_rx_filter_reply(policy);
+                let _ = tairix_rt::call_reply(endpoint, ticket, &reply);
+            }
+            NetChannelRequest::Detach => {
+                // Mask before releasing the region: a device left running
+                // with nowhere to harvest into would otherwise storm this
+                // driver.
+                let _ = self.server.net_mut().set_completion_interrupts(false);
+                let reply = self.server.detach();
+                self.notifier.forget();
+                if let Some(region) = self.region.take() {
+                    let _ = tairix_rt::shm_unmap(region.base);
+                }
+                let _ = tairix_rt::call_reply(endpoint, ticket, &reply);
+            }
+        }
+    }
+
+    /// Answer a `Service` doorbell `ticket`, then tell the stack of a link
+    /// change the drain after it saw.
+    fn serve_doorbell(&mut self, ticket: u64) {
+        let (reply, drained) = match self.region.as_mut() {
+            Some(region) => {
+                let reply = self.server.service_reply(region.bytes);
+                // The stack calls here after draining its ring, so this is
+                // where a source masked for back-pressure gets its chance to
+                // come back. Masked first because a doorbell rung for a
+                // *transmit* arrives with the sources still up, and `drain`
+                // reports whether it left them down.
+                let _ = self.server.net_mut().set_completion_interrupts(false);
+                (
+                    reply,
+                    Some(drain_and_release(&mut self.server, region.bytes)),
+                )
+            }
+            // Detached (or region lost): the server answers `NotConnected`
+            // before it ever touches the slice.
+            None => (self.server.service_reply(&mut []), None),
+        };
+        let _ = tairix_rt::call_reply(self.channel.endpoint(), ticket, &reply);
+        // The reply carried the link as it stood before this drain, so a
+        // change the drain saw is the stack's to learn as an interrupt's.
+        let changed = drained.filter(|outcome| outcome.link_changed);
+        if let (Some(outcome), Some(port)) = (changed, self.server.notify_endpoint()) {
+            let notify = NetChannelNotify {
+                link_changed: true,
+                back_pressure: false,
+                filtered: outcome.filtered,
+            };
+            self.notifier.ring(port, notify, post);
+        }
+    }
+}
+
 /// Serve the `netchan-v1` device channel over the opened device `net` for
 /// the life of the driver process.
 ///
@@ -133,25 +414,31 @@ struct Region {
 /// the driver fail-closed with its reason recorded rather than degrading
 /// into a busy re-poll.
 pub fn serve<N: Net>(net: N, irq_handle: u64) -> i32 {
-    let channel = match CHANNEL.bind() {
-        Ok(channel) => channel,
-        Err(errno) => {
-            return end(
-                DriverExit::NoService,
-                &[
-                    step("netchan: the node's device-channel endpoint could not be bound"),
-                    error(DriverError::from_errno(errno)),
-                ],
-            )
-        }
+    let set = tairix_rt::waitset_create();
+    let Ok(set) = u64::try_from(set) else {
+        return end(
+            DriverExit::NoService,
+            &[step("netchan: the serve wait set could not be created")],
+        );
     };
-    let endpoint = channel.endpoint();
-    if let Err(errno) = publish_channel(
-        HwDeviceClass::Network,
-        NETCHAN_NODE_COMPATIBLE,
-        endpoint,
-        &[],
-    ) {
+    let mut channel = match NetChannel::open(net, set, CALL_TOKEN, ROOM_TOKEN) {
+        Ok(channel) => channel,
+        Err(status) => return status,
+    };
+    if tairix_rt::waitset_ctl(
+        set,
+        WaitSetOp::Add,
+        WaitSourceKind::Irq,
+        irq_handle,
+        IRQ_TOKEN,
+    ) != 0
+    {
+        return end(
+            DriverExit::NoService,
+            &[step("netchan: the interrupt could not join the wait set")],
+        );
+    }
+    if let Err(errno) = publish_channels(&[channel.node()]) {
         return end(
             DriverExit::NoService,
             &[
@@ -160,39 +447,6 @@ pub fn serve<N: Net>(net: N, irq_handle: u64) -> i32 {
             ],
         );
     }
-
-    let set = tairix_rt::waitset_create();
-    if set < 0 {
-        return end(
-            DriverExit::NoService,
-            &[step("netchan: the serve wait set could not be created")],
-        );
-    }
-    #[allow(clippy::cast_sign_loss)] // `set >= 0` is the wait-set handle.
-    let set = set as u64;
-    if tairix_rt::waitset_ctl(
-        set,
-        WaitSetOp::Add,
-        WaitSourceKind::Endpoint,
-        endpoint,
-        CALL_TOKEN,
-    ) != 0
-        || tairix_rt::waitset_ctl(
-            set,
-            WaitSetOp::Add,
-            WaitSourceKind::Irq,
-            irq_handle,
-            IRQ_TOKEN,
-        ) != 0
-    {
-        return end(
-            DriverExit::NoService,
-            &[step(
-                "netchan: the call endpoint and the interrupt could not join the wait set",
-            )],
-        );
-    }
-
     log(
         &LogSink,
         &Event {
@@ -202,39 +456,8 @@ pub fn serve<N: Net>(net: N, irq_handle: u64) -> i32 {
             fields: &[],
         },
     );
-
-    let mut server = NetChannelServer::new(net);
-    // The channel starts detached, so there is nowhere to harvest into yet.
-    // Bring-up left the device's completion sources enabled; mask them until
-    // an `Attach` gives this driver a region, or a device already receiving
-    // traffic would storm a driver that can only drop it.
-    let _ = server.net_mut().set_completion_interrupts(false);
-    serve_loop(server, set, endpoint)
-}
-
-/// Park on the wait set and serve device-channel doorbells, device
-/// interrupts, and room for a notify owed, for the life of the driver. Never
-/// returns on the success path; a wait-set fault exits fail-closed.
-fn serve_loop<N: Net>(mut server: NetChannelServer<N>, set: u64, endpoint: u64) -> i32 {
-    let mut region: Option<Region> = None;
-    let mut request = [0u8; NET_CHANNEL_MAX_REQUEST];
-    let mut notifier = Notifier::default();
-    let mut room = RoomMember::new(set, ROOM_TOKEN);
     loop {
-        // The clock is read only while a notify waits on kernel memory.
-        let timeout = if notifier.starved() {
-            notifier
-                .retry_starved(tairix_rt::clock_get(), server.reported_filtered(), post)
-                .unwrap_or(NO_TIMEOUT_NS)
-        } else {
-            NO_TIMEOUT_NS
-        };
-        if !room.keep_on(notifier.room()) {
-            // It waits on the timed retry instead, timed on the next turn.
-            notifier.watch_refused();
-            continue;
-        }
-        report_lost(&mut notifier);
+        let timeout = channel.timeout();
         let token = match tairix_rt::waitset_wait(set, timeout) {
             Ok(Some(token)) => token,
             // A memory retry fell due, offered on the next turn.
@@ -247,15 +470,9 @@ fn serve_loop<N: Net>(mut server: NetChannelServer<N>, set: u64, endpoint: u64) 
             }
         };
         match token {
-            IRQ_TOKEN => on_interrupt(&mut server, &mut region, &mut notifier),
-            CALL_TOKEN => serve_call(
-                &mut server,
-                endpoint,
-                &mut request,
-                &mut region,
-                &mut notifier,
-            ),
-            ROOM_TOKEN => notifier.retry_room(server.reported_filtered(), post),
+            IRQ_TOKEN => channel.on_device(),
+            CALL_TOKEN => channel.on_call(),
+            ROOM_TOKEN => channel.on_room(),
             _ => {}
         }
     }
@@ -283,49 +500,6 @@ fn report_lost(notifier: &mut Notifier) {
     );
 }
 
-/// Serve one device interrupt: mask the completion sources, acknowledge the
-/// device, harvest the rings into the shared region, and ring the stack once
-/// through `notifier` if anything moved.
-///
-/// The mask comes first because the acknowledgement below clears a latch
-/// over a still-asserted level condition; leaving the source unmasked across
-/// the drain is what makes the driver spin.
-fn on_interrupt<N: Net>(
-    server: &mut NetChannelServer<N>,
-    region: &mut Option<Region>,
-    notifier: &mut Notifier,
-) {
-    let _ = server.net_mut().set_completion_interrupts(false);
-    server.net_mut().ack_interrupt();
-
-    let Some(region) = region.as_mut() else {
-        // Detached: there is no region to harvest into and no stack to wake.
-        // The sources stay masked until an `Attach` re-enables them, so a
-        // device left running cannot storm a driver with nowhere to put
-        // frames.
-        return;
-    };
-    let outcome = drain(server, region.bytes);
-    // A link change must reach the stack even when no frame moved — an
-    // idle interface's cable pull is exactly that case, and a bond failover
-    // keys on the report. A masked source must too: the sources are masked
-    // and the stack's `Service` is the only thing that can release or
-    // diagnose it.
-    if outcome.moved || outcome.link_changed || outcome.masked.needs_release() {
-        if let Some(notify_endpoint) = server.notify_endpoint() {
-            let notify = NetChannelNotify {
-                link_changed: outcome.link_changed,
-                back_pressure: outcome.masked.needs_release(),
-                // The stack reads the pre-filter's count from here: a pure
-                // receive rings no doorbell, so this notify is the only
-                // report of it the stack will ever see.
-                filtered: outcome.filtered,
-            };
-            notifier.ring(notify_endpoint, notify, post);
-        }
-    }
-}
-
 /// Drive device doorbells over `bytes` under the [`Drain`] policy until it
 /// says to stop, performing the mask-register writes it asks for.
 ///
@@ -336,7 +510,7 @@ fn on_interrupt<N: Net>(
 /// [`Drained::masked`] then states whether they were left that way, which is
 /// what the notify's back-pressure flag means.
 fn drain<N: Net>(server: &mut NetChannelServer<N>, bytes: &mut [u8]) -> Drained {
-    let mut policy = Drain::new(server.reported_link(), SERVICE_ROUNDS);
+    let mut policy = Drain::new(server.reported(), SERVICE_ROUNDS);
     loop {
         let Ok(report) = server.service(bytes) else {
             // A typed fault (a device error, a corrupt ring) cannot be
@@ -386,112 +560,6 @@ fn drain_and_release<N: Net>(server: &mut NetChannelServer<N>, bytes: &mut [u8])
         let _ = server.net_mut().set_completion_interrupts(true);
     }
     outcome
-}
-
-/// Serve one device-channel doorbell on the claimed endpoint: receive the
-/// request, admit its caller, drive the pure [`NetChannelServer`], and reply.
-/// A transient recv error simply drops the doorbell (the stack retries); a
-/// call the kernel cannot attribute, a frame that does not decode, and a
-/// caller [`NetChannelServer::admit`] refuses are answered with the typed
-/// refusal, the last recorded. An attach or a detach forgets the notify
-/// owed, which reported on the region it ends.
-fn serve_call<N: Net>(
-    server: &mut NetChannelServer<N>,
-    endpoint: u64,
-    request: &mut [u8; NET_CHANNEL_MAX_REQUEST],
-    region: &mut Option<Region>,
-    notifier: &mut Notifier,
-) {
-    let Ok(Some(ServedCall {
-        ticket,
-        len: request_len,
-    })) = tairix_rt::call_recv_ready(endpoint, request)
-    else {
-        return;
-    };
-    let caller = match tairix_rt::peer_origin(endpoint, ticket) {
-        Ok(caller) => caller,
-        Err(err) => return refuse(endpoint, ticket, err),
-    };
-    let decoded = match NetChannelRequest::decode(&request[..request_len]) {
-        Ok(decoded) => decoded,
-        Err(err) => return refuse(endpoint, ticket, err),
-    };
-    if let Err(reason) = server.admit(&decoded, &caller) {
-        let mut hex = [0u8; PROC_ID_HEX_LEN];
-        log_event(
-            Level::Warn,
-            NETCHAN_REFUSED,
-            "netchan: a call from outside the attached network stack refused",
-            &[
-                instance_field("caller", caller.proc_id(), &mut hex),
-                Field {
-                    key: "uid",
-                    value: FieldValue::UnsignedInt(u64::from(caller.uid())),
-                },
-            ],
-        );
-        return refuse(endpoint, ticket, reason);
-    }
-    match decoded {
-        NetChannelRequest::Facts => {
-            let reply = server.facts_reply();
-            let _ = tairix_rt::call_reply(endpoint, ticket, &reply);
-        }
-        NetChannelRequest::Attach(params) => {
-            notifier.forget();
-            let status = attach(server, params, caller.proc_id(), region);
-            let _ = tairix_rt::call_reply(endpoint, ticket, &status);
-        }
-        NetChannelRequest::Service => {
-            let (reply, drained) = match region.as_mut() {
-                Some(region) => {
-                    let reply = server.service_reply(region.bytes);
-                    // The stack calls here after draining its ring, so this
-                    // is where a source masked for back-pressure gets its
-                    // chance to come back. Masked first because a doorbell
-                    // rung for a *transmit* arrives with the sources still
-                    // up, and `drain` reports whether it left them down.
-                    let _ = server.net_mut().set_completion_interrupts(false);
-                    (reply, Some(drain_and_release(server, region.bytes)))
-                }
-                // Detached (or region lost): the server answers
-                // `NotConnected` before it ever touches the slice.
-                None => (server.service_reply(&mut []), None),
-            };
-            let _ = tairix_rt::call_reply(endpoint, ticket, &reply);
-            // The reply carried the link as it stood before this drain, so a
-            // change the drain saw is the stack's to learn as an interrupt's.
-            let changed = drained.filter(|outcome| outcome.link_changed);
-            if let (Some(outcome), Some(port)) = (changed, server.notify_endpoint()) {
-                let notify = NetChannelNotify {
-                    link_changed: true,
-                    back_pressure: false,
-                    filtered: outcome.filtered,
-                };
-                notifier.ring(port, notify, post);
-            }
-        }
-        NetChannelRequest::SetMulticast(groups) => {
-            let reply = server.set_multicast_reply(&groups);
-            let _ = tairix_rt::call_reply(endpoint, ticket, &reply);
-        }
-        NetChannelRequest::SetRxFilter(policy) => {
-            let reply = server.set_rx_filter_reply(policy);
-            let _ = tairix_rt::call_reply(endpoint, ticket, &reply);
-        }
-        NetChannelRequest::Detach => {
-            // Mask before releasing the region: a device left running with
-            // nowhere to harvest into would otherwise storm this driver.
-            let _ = server.net_mut().set_completion_interrupts(false);
-            let reply = server.detach();
-            notifier.forget();
-            if let Some(region) = region.take() {
-                let _ = tairix_rt::shm_unmap(region.base);
-            }
-            let _ = tairix_rt::call_reply(endpoint, ticket, &reply);
-        }
-    }
 }
 
 /// Answer the call `ticket` on `endpoint` with `reason`.

@@ -1,0 +1,20 @@
+[package]
+name = "tairix-test-wlanap"
+description = "Test support: the access-point side of IEEE 802.11 — beacons, the 4-way and group handshakes' authenticator, and SAE's responder — that the station engine, the wireless service and the simulated radio are tested against (`plans/WIRELESS.md` §10)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tairix-abi = { path = "../../lib/abi", version = "=0.0.0" }
+tairix-crypto = { path = "../../lib/crypto", version = "=0.0.0" }
+tairix-mix = { path = "../../lib/mix", version = "=0.0.0" }
+tairix-util = { path = "../../lib/util", version = "=0.0.0" }
+tairix-wlan = { path = "../../lib/wlan", version = "=0.0.0" }
+tairix-wlanchan = { path = "../../lib/wlanchan", version = "=0.0.0" }

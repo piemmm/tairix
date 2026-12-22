@@ -1,19 +1,20 @@
-//! BCM2711 EMMC2 (Arasan / SDHCI) register map and bit fields.
+//! The SD Host Controller's standard register block and its bit fields.
 //!
 //! Byte offsets and bit positions follow the SD Host Controller Simplified
-//! Specification (v3.00) standard register block, which the Pi 4 EMMC2
-//! controller implements. The BCM2711 takes 32-bit accesses only, so each
-//! 16- or 8-bit field is named by the 32-bit register holding it and its
-//! position there. Only the registers the driver drives are named.
+//! Specification (v3.00) standard register block. Every access is 32 bits
+//! wide, the one width every controller takes, so each 16- or 8-bit field is
+//! named by the 32-bit register holding it and its position there, and a
+//! command's transfer mode is written in the same access that issues it. Only
+//! the registers the engine drives are named.
 
-/// SDHCI standard register block length, in bytes: the Pi 4 device tree's
-/// `0x100`-byte window, up to and including the host version at `0xFC`.
+/// SDHCI standard register block length, in bytes: up to and including the
+/// host version at `0xFC`.
 pub const REGS_LEN_BYTES: usize = 0x100;
 
 // --- Register byte offsets (SDHCI standard block) -------------------------
 
 /// `ARG2`: the block count an Auto-`CMD23` sends (SDMA system address when
-/// SDMA is in use, which this driver never selects).
+/// SDMA is in use, which the engine never selects).
 pub const REG_ARG2: usize = 0x00;
 /// `BLKSIZECNT`: block size `[15:0]` and block count `[31:16]`.
 pub const REG_BLKSIZECNT: usize = 0x04;
@@ -128,6 +129,9 @@ pub const INT_DATA_DONE: u32 = 1 << 1;
 pub const INT_WRITE_RDY: u32 = 1 << 4;
 /// Buffer read ready: a block is available at the data port.
 pub const INT_READ_RDY: u32 = 1 << 5;
+/// An I/O card asserts its interrupt. Read-only: it clears only once the
+/// card stops asserting, so its signal is masked while the card is serviced.
+pub const INT_CARD: u32 = 1 << 8;
 /// An error interrupt is asserted; the error half `[31:16]` is set.
 pub const INT_ERROR: u32 = 1 << 15;
 

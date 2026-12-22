@@ -316,7 +316,8 @@ from the controls' own layout rather than a second copy of it. A combo box
 measures its *widest* choice, not the selected one, so choosing a different
 value never resizes the field or moves the column, and remembers that width
 for the face it measured it in, since a form resolves its column on every
-event. The group turns that back
+event; a button remembers its label's width the same way until its content
+changes. The group turns that back
 into a size: `FieldGroup::natural_width` is the narrowest plate that seats
 every measured control whole under the half-span ceiling, so an owner sizing a
 window from its content opens it with every control readable.
@@ -370,8 +371,9 @@ and Up or Down past a group's end carrying the cursor into its neighbour. A
 number or colour row the cursor leaves settles wherever it goes — to another
 plate, or out of the column (`FieldColumn::leave`) — and the settle is
 answered (`ColumnAction`). `FieldColumn::replace` puts rebuilt groups in with
-the cursor kept where it was, and `cursor_reveal` names what to scroll into
-view for it. The Settings panes, the settings frame below and every surface
+the cursor kept where it was, `place_cursor` puts it on a row an owner names —
+the row it was on before rows came in above it, or one the reader is to type
+in next — and `cursor_reveal` names what to scroll into view for it. The Settings panes, the settings frame below and every surface
 stacking groups route through it rather than a copy.
 
 A **`SettingsFrame`** is an application's settings window: its categories
@@ -993,13 +995,20 @@ same pair — one query and one parameter:
   icon fills about 83% of it and stays clear of the frame. The clearance has
   one definition, so no control can wear a picture out of scale with the
   others beside it.
-- `render(…, artwork: Option<&Surface>)` blits that artwork centred in the
-  slot when it is supplied and rasterises the control's built-in vector glyph
-  when it is not, so a missing, refused, or undecodable asset always degrades
-  to a meaningful icon instead of a blank slot (`AGENTS.md` §10).
+- `render(…, artwork: Option<IconPicture>)` blits that artwork centred in the
+  slot when it is supplied and draws the control's built-in vector glyph when
+  it is not, so a missing, refused, or undecodable asset always degrades to a
+  meaningful icon instead of a blank slot (`AGENTS.md` §10).
+
+A `ListRow` draws a second glyph, its mark, and a cache lends one picture at a
+time, so it takes the lookup itself (`render(…, artwork: &mut dyn IconArtwork,
+own: Option<IconPicture>)`): it asks for its icon by kind unless its owner
+hands its own, then for its mark. `ListRow::glyphs` names what it asks for, by
+kind and side, so an owner told which pictures landed repaints the rows they
+moved.
 
 The rule lives once, in the crate's shared paint recipe
-(`paint::paint_icon_slot`), so the six controls cannot drift apart
+(`paint::paint_icon_slot`), so the seven controls cannot drift apart
 (`AGENTS.md` §2.2). Artwork whose surface does not match the slot is centred
 on it rather than pinned to a corner, so a size mismatch reads as an even
 margin instead of a lopsided drawing; a control that reserves no icon slot
@@ -1193,7 +1202,9 @@ the user clicks directly.
 `ListRow::with_caption` gives a row a second line — a muted caption beneath the
 label, at `ListRow::captioned_height` — for a list where what each item *is* is
 worth a line of its own, such as the launcher's search results. A row's icon
-then spans both lines.
+then spans both lines. `ListRow::with_mark` sets a muted glyph after the label
+and before any trailing caption — a network's padlock — and the row's width
+for its content counts it.
 
 `ListRow::with_emphasis` sets the label's byte ranges a search matched in the
 heavier face, in the label's own ink: emphasis says *what matched*, never *what

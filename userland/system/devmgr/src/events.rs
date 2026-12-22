@@ -162,6 +162,23 @@ pub const NODE_DRIVER_RESTARTING: EventId = EventId(13_030);
 /// `path` and the `errno`. Recorded at `Warn`.
 pub const CONFIG_DOCUMENT_UNREADABLE: EventId = EventId(13_031);
 
+/// A NIC's device left the tree, and the network stack let its channel go;
+/// the interface waits for the device to return. Recorded at `Info`.
+pub const NETSTACK_UNBOUND: EventId = EventId(13_032);
+
+/// A radio's control channel was handed to the wireless service under its
+/// interface's name. Carries the `iface`. Recorded at `Info`.
+pub const WLAND_BOUND: EventId = EventId(13_033);
+
+/// The wireless service refused or could not be reached for a radio's
+/// hand-off or release; retried at the next reaction. Carries the `iface` and
+/// the `error`. Recorded at `Warn`.
+pub const WLAND_BIND_FAILED: EventId = EventId(13_034);
+
+/// A radio's device left the tree, and the wireless service let its control
+/// channel go. Carries the `iface`. Recorded at `Info`.
+pub const WLAND_UNBOUND: EventId = EventId(13_035);
+
 /// A decision about one node, so every one is recorded with its own id and
 /// message.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -262,7 +279,7 @@ mod tests {
     use super::*;
     use crate::testsink::RecordingSink;
 
-    const ALL: [EventId; 31] = [
+    const ALL: [EventId; 35] = [
         NODE_BOUND,
         NODE_UNBOUND,
         NODE_TIE_REJECTED,
@@ -294,6 +311,10 @@ mod tests {
         NODE_DRIVER_ENDED,
         NODE_DRIVER_RESTARTING,
         CONFIG_DOCUMENT_UNREADABLE,
+        NETSTACK_UNBOUND,
+        WLAND_BOUND,
+        WLAND_BIND_FAILED,
+        WLAND_UNBOUND,
     ];
 
     #[test]

@@ -81,6 +81,14 @@ fn reply_with(
 }
 
 /// Extract the single send action from a set of actions.
+/// Every send among `actions`.
+fn sends(actions: &[Action]) -> impl Iterator<Item = SendAction> + '_ {
+    actions.iter().filter_map(|a| match a {
+        Action::Send(s) => Some(*s),
+        _ => None,
+    })
+}
+
 fn one_send(actions: &[Action]) -> SendAction {
     actions
         .iter()
@@ -509,6 +517,49 @@ fn renewing_ack_returns_to_bound() {
     assert_eq!(client.next_deadline(), Some(secs(100)));
 }
 
+/// Regression: an ACK was committed whatever address it named, so a server
+/// answering an INIT-REBOOT, a renewal or a request with another address
+/// moved the client onto it.
+#[test]
+fn an_ack_for_an_address_not_asked_for_is_dropped() {
+    let elsewhere = Ipv4Addr::new(10, 9, 9, 9);
+    let (mut client, _) = acquire(3600, secs(0));
+    let mut rng = counter();
+    client.rejoin(secs(10), &mut rng);
+    assert_eq!(client.state(), State::Rebooting);
+    let xid = client.transaction_id();
+    let ack = server_reply(MessageType::Ack, xid, elsewhere, Some(SERVER), Some(3600));
+    let ack = DhcpReply::parse(&ack, xid, MAC).expect("parses");
+    assert!(client.on_reply(secs(10), &ack).is_empty());
+    assert_eq!(client.state(), State::Rebooting, "still asking for its own");
+
+    client.poll(secs(1800), &mut rng);
+    let renewal = server_reply(
+        MessageType::Ack,
+        client.transaction_id(),
+        elsewhere,
+        Some(SERVER),
+        Some(3600),
+    );
+    let renewal = DhcpReply::parse(&renewal, client.transaction_id(), MAC).expect("parses");
+    assert!(client.on_reply(secs(1800), &renewal).is_empty());
+    assert_eq!(client.lease().map(|lease| lease.addr), Some(LEASED));
+
+    let mut fresh = DhcpClient::new(MAC);
+    fresh.poll(secs(0), &mut rng);
+    let xid = fresh.transaction_id();
+    let offer = server_reply(MessageType::Offer, xid, LEASED, Some(SERVER), Some(3600));
+    fresh.on_reply(
+        secs(0),
+        &DhcpReply::parse(&offer, xid, MAC).expect("parses"),
+    );
+    let ack = server_reply(MessageType::Ack, xid, elsewhere, Some(SERVER), Some(3600));
+    assert!(fresh
+        .on_reply(secs(0), &DhcpReply::parse(&ack, xid, MAC).expect("parses"))
+        .is_empty());
+    assert_eq!(fresh.state(), State::Requesting);
+}
+
 #[test]
 fn renewing_to_rebinding_at_t2() {
     let (mut client, _) = acquire(100, secs(0));
@@ -521,6 +572,50 @@ fn renewing_to_rebinding_at_t2() {
     assert_eq!(send.spec.message_type, MessageType::Request);
     assert_eq!(send.destination, Destination::Broadcast);
     assert!(send.spec.broadcast);
+}
+
+/// Regression: an ACK naming no server was credited to the server first
+/// offered, however long ago another took the lease over.
+#[test]
+fn an_ack_naming_no_server_is_credited_only_to_a_server_its_request_named() {
+    let other = Ipv4Addr::new(192, 168, 1, 2);
+    let (mut client, _) = acquire(100, secs(0));
+    let leased_from = client.lease().and_then(|lease| lease.server_id);
+    assert!(leased_from.is_some());
+    let mut rng = counter();
+    let ack = |client: &mut DhcpClient, at, server| {
+        let xid = client.transaction_id();
+        let reply = server_reply(MessageType::Ack, xid, LEASED, server, Some(100));
+        client.on_reply(at, &DhcpReply::parse(&reply, xid, MAC).expect("parses"))
+    };
+    let server_of = |client: &DhcpClient| client.lease().and_then(|lease| lease.server_id);
+
+    client.poll(secs(50), &mut rng);
+    assert_eq!(client.state(), State::Renewing);
+    ack(&mut client, secs(50), None);
+    assert_eq!(
+        server_of(&client),
+        leased_from,
+        "a renewal asks the leasing server"
+    );
+
+    client.poll(secs(100), &mut rng);
+    client.poll(secs(138), &mut rng);
+    assert_eq!(client.state(), State::Rebinding);
+    ack(&mut client, secs(138), None);
+    assert_eq!(server_of(&client), None, "anyone may answer a rebinding");
+
+    client.poll(secs(188), &mut rng);
+    assert_eq!(client.state(), State::Renewing);
+    ack(&mut client, secs(188), Some(other));
+    assert_eq!(server_of(&client), Some(other));
+    client.rejoin(secs(190), &mut rng);
+    assert_eq!(client.state(), State::Rebooting);
+    let actions = ack(&mut client, secs(190), None);
+    assert!(
+        matches!(actions.as_slice(), [Action::Confirmed(lease)] if lease.server_id.is_none()),
+        "anyone may answer a reboot's request"
+    );
 }
 
 #[test]
@@ -616,4 +711,173 @@ fn stale_reply_for_a_past_transaction_is_ignored() {
     let acts = client.on_reply(secs(10), &stale);
     assert!(acts.is_empty());
     assert_eq!(client.state(), State::Bound);
+}
+
+#[test]
+fn a_new_attachment_reboots_a_held_lease_naming_its_address_and_no_server() {
+    let (mut client, _) = acquire(3600, secs(0));
+    let mut rng = counter();
+    let actions = client.rejoin(secs(100), &mut rng);
+    assert_eq!(client.state(), State::Rebooting);
+    let send = one_send(&actions);
+    assert_eq!(send.spec.message_type, MessageType::Request);
+    assert_eq!(send.spec.requested_addr, Some(LEASED));
+    assert_eq!(send.spec.server_id, None, "INIT-REBOOT names no server");
+    assert_eq!(send.spec.client_addr, Ipv4Addr::UNSPECIFIED);
+    assert_eq!(send.destination, Destination::Broadcast);
+    assert!(
+        !actions.iter().any(|a| matches!(a, Action::Deconfigured)),
+        "the lease stays in use while it is checked"
+    );
+}
+
+#[test]
+fn an_ack_to_a_reboot_confirms_the_lease_from_the_request() {
+    let (mut client, _) = acquire(100, secs(0));
+    let mut rng = counter();
+    client.rejoin(secs(30), &mut rng);
+    let xid = client.transaction_id();
+    let ack = server_reply(MessageType::Ack, xid, LEASED, Some(SERVER), Some(100));
+    let ack = DhcpReply::parse(&ack, xid, MAC).expect("parses");
+    let actions = client.on_reply(secs(31), &ack);
+    assert!(matches!(actions.as_slice(), [Action::Confirmed(lease)] if lease.addr == LEASED));
+    assert_eq!(client.state(), State::Bound);
+    assert_eq!(
+        client.next_deadline(),
+        Some(secs(80)),
+        "T1 from the request at 30 s"
+    );
+}
+
+#[test]
+fn a_nak_to_a_reboot_withdraws_the_lease_and_starts_over() {
+    let (mut client, _) = acquire(3600, secs(0));
+    let mut rng = counter();
+    client.rejoin(secs(10), &mut rng);
+    let xid = client.transaction_id();
+    let nak = server_reply(
+        MessageType::Nak,
+        xid,
+        Ipv4Addr::UNSPECIFIED,
+        Some(SERVER),
+        None,
+    );
+    let nak = DhcpReply::parse(&nak, xid, MAC).expect("parses");
+    let actions = client.on_reply(secs(10), &nak);
+    assert!(actions.iter().any(|a| matches!(a, Action::Deconfigured)));
+    assert!(client.lease().is_none());
+    assert_eq!(client.state(), State::Init);
+    let discover = client.poll(secs(10), &mut rng);
+    assert_eq!(one_send(&discover).spec.message_type, MessageType::Discover);
+}
+
+#[test]
+fn an_unanswered_reboot_keeps_the_unexpired_lease() {
+    let (mut client, _) = acquire(3600, secs(0));
+    let mut rng = counter();
+    client.rejoin(secs(10), &mut rng);
+    let mut requests = 1;
+    while client.state() == State::Rebooting {
+        let due = client.next_deadline().expect("armed");
+        requests += client.poll(due, &mut rng).len();
+        assert!(requests <= 1 + MAX_REQUEST_RETRIES as usize, "bounded");
+    }
+    assert_eq!(client.state(), State::Bound);
+    assert_eq!(client.lease().map(|lease| lease.addr), Some(LEASED));
+    assert_eq!(
+        client.next_deadline(),
+        Some(secs(1800)),
+        "renews at T1 as before"
+    );
+}
+
+#[test]
+fn a_new_attachment_past_the_lease_expiry_starts_over() {
+    let (mut client, _) = acquire(100, secs(0));
+    let mut rng = counter();
+    let actions = client.rejoin(secs(100), &mut rng);
+    assert!(actions.iter().any(|a| matches!(a, Action::Deconfigured)));
+    assert_eq!(one_send(&actions).spec.message_type, MessageType::Discover);
+    assert_eq!(client.state(), State::Selecting);
+}
+
+#[test]
+fn a_lease_expiring_while_rebooting_is_withdrawn() {
+    let (mut client, _) = acquire(100, secs(0));
+    let mut rng = counter();
+    client.rejoin(secs(98), &mut rng);
+    let actions = client.poll(secs(100), &mut rng);
+    assert!(actions.iter().any(|a| matches!(a, Action::Deconfigured)));
+    assert_eq!(client.state(), State::Selecting);
+}
+
+#[test]
+fn a_new_attachment_while_acquiring_starts_the_exchange_again() {
+    let mut rng = counter();
+    let mut client = DhcpClient::new(MAC);
+    client.poll(secs(0), &mut rng);
+    let old = client.transaction_id();
+    let actions = client.rejoin(secs(6), &mut rng);
+    assert_eq!(one_send(&actions).spec.message_type, MessageType::Discover);
+    assert_ne!(client.transaction_id(), old);
+}
+
+#[test]
+fn a_new_attachment_soon_after_a_discover_waits_for_its_pace() {
+    let mut rng = counter();
+    let mut client = DhcpClient::new(MAC);
+    client.poll(secs(0), &mut rng);
+    let old = client.transaction_id();
+    assert!(client.rejoin(secs(1), &mut rng).is_empty());
+    let xid = client.transaction_id();
+    assert_ne!(xid, old, "a reply meant for the old attachment is dropped");
+    let due = client
+        .next_deadline()
+        .expect("the opening DISCOVER is armed");
+    assert!(nanos(due) >= 3 * ONE_SEC_NANOS && nanos(due) <= 5 * ONE_SEC_NANOS);
+    let discover = one_send(&client.poll(due, &mut rng));
+    assert_eq!(discover.spec.message_type, MessageType::Discover);
+    assert_eq!(discover.spec.xid, xid);
+}
+
+/// Regression: each attachment of a link that flapped sent its INIT-REBOOT
+/// REQUEST at once, so the link was asked once a flap.
+#[test]
+fn a_link_flapping_through_a_reboot_is_asked_at_the_checks_pace() {
+    let (mut client, _) = acquire(3600, secs(0));
+    let mut rng = counter();
+    let mut requests: Vec<(u128, u32)> = Vec::new();
+    let mut last = 0;
+    for flap in 0..40u64 {
+        let now = Duration64::from_nanos(10_000_000_000 + flap * 500_000_000);
+        while let Some(due) = client.next_deadline().filter(|due| *due <= now) {
+            requests.extend(sends(&client.poll(due, &mut rng)).map(|s| (nanos(due), s.spec.xid)));
+        }
+        last = requests.len();
+        requests.extend(sends(&client.rejoin(now, &mut rng)).map(|s| (nanos(now), s.spec.xid)));
+    }
+    let floor = u128::from(INITIAL_BACKOFF_SECS - 1) * ONE_SEC_NANOS;
+    assert!(
+        requests
+            .windows(2)
+            .all(|pair| pair[1].0 - pair[0].0 >= floor),
+        "{requests:?}"
+    );
+    assert!(
+        requests.len() <= 7,
+        "twenty seconds of flapping: {requests:?}"
+    );
+
+    let xid = client.transaction_id();
+    while client.state() == State::Rebooting {
+        let due = client.next_deadline().expect("armed");
+        requests.extend(sends(&client.poll(due, &mut rng)).map(|s| (nanos(due), s.spec.xid)));
+    }
+    let after = &requests[last..];
+    assert!(
+        after.len() >= MAX_REQUEST_RETRIES as usize,
+        "the last attachment is asked as robustly as the first: {after:?}"
+    );
+    assert!(after.iter().all(|&(_, sent)| sent == xid));
+    assert_eq!(client.state(), State::Bound, "silence keeps the lease");
 }

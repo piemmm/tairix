@@ -96,12 +96,9 @@ pub const AUDIOCHAN_NODE_COMPATIBLE: &[u8] = b"tairix,audiochan";
 /// [`notify_endpoint_for`]).
 const AUDIO_NOTIFY_ENDPOINT_TAG: u64 = 0x4141_0000_0000_0000;
 
-/// The bits of a notify-port id the tag occupies.
-const AUDIO_NOTIFY_TAG_MASK: u64 = 0xFFFF_0000_0000_0000;
-
 /// The device-channel notify ports one mixer process can name: the slot
 /// field of [`notify_endpoint_for`]'s id is a byte.
-pub const AUDIO_NOTIFY_SLOTS: u64 = 1 << 8;
+pub const AUDIO_NOTIFY_SLOTS: u64 = crate::ipc::TAGGED_PORT_SLOTS;
 
 /// The notify-mailbox endpoint id the mixer binds for one attached device
 /// channel and passes to the driver in [`AttachParams::notify_endpoint`].
@@ -124,14 +121,25 @@ pub const fn notify_endpoint_for(pid: u64, index: u64) -> Option<u64> {
     if index >= AUDIO_NOTIFY_SLOTS {
         return None;
     }
-    Some(AUDIO_NOTIFY_ENDPOINT_TAG | ((pid & crate::PID_MAX) << 8) | index)
+    Some(crate::ipc::tagged_port(
+        AUDIO_NOTIFY_ENDPOINT_TAG,
+        pid,
+        index,
+    ))
 }
 
 /// Whether `id` is a device-channel notify-port id, as [`notify_endpoint_for`]
 /// makes them: the only ports a driver is told to send to.
 #[must_use]
 pub const fn is_audio_notify_endpoint(id: u64) -> bool {
-    id & AUDIO_NOTIFY_TAG_MASK == AUDIO_NOTIFY_ENDPOINT_TAG
+    id & crate::ipc::TAGGED_PORT_TAG_MASK == AUDIO_NOTIFY_ENDPOINT_TAG
+}
+
+/// Whether `id` is one of the notify ports [`notify_endpoint_for`] derives
+/// for `pid`: the only ports a device channel's driver is told to ring.
+#[must_use]
+pub const fn is_audio_notify_endpoint_of(pid: u64, id: u64) -> bool {
+    crate::ipc::is_tagged_port_of(AUDIO_NOTIFY_ENDPOINT_TAG, pid, id)
 }
 
 /// Operation discriminants (the request's seventh byte).

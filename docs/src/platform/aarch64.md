@@ -102,6 +102,7 @@ a-time regardless.
 | `init_uart_clock` | `48000000` | pin the PL011 reference clock to the 48 MHz the kernel's baud-divisor arithmetic assumes (`uart_init::UART_CLOCK_HZ`) |
 | `init_uart_baud` | `115200` | the image builder imports `uart_init::CONSOLE_BAUD`, so firmware output and the kernel-programmed 8N1 line share one definition for every image profile; logging is best-effort and never blocks on the UART |
 | `gpio` | `40,41=a0` | route the headphone jack's two pins to PWM1's channels, their first alternate function |
+| `gpio` | `34=a3,pn` and `35-39=a3,pu` | route the Wi-Fi radio's SDIO bus to the SDHCI host, their third alternate function: the clock unpulled, the command and data lines pulled up; the firmware leaves them inputs |
 | `dtoverlay` | `tairix-pwm-audio` | the first-party overlay below: the jack's PWM block enabled for its driver |
 | `dtoverlay` | `tairix-display` | the first-party overlay below: the nodes the native display engine binds enabled, the firmware's own display devices disabled |
 | `dtoverlay` | `tairix-gpu` | the first-party overlay below: the GPU's node enabled for its driver |

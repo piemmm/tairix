@@ -18,6 +18,13 @@ pub const MAC_ADDRESS_LEN: usize = 6;
 /// derived from an MTU (the ring geometry bounds, the channel attach check).
 pub const ETHERNET_HEADER_LEN: u32 = 14;
 
+/// The standard Ethernet payload (IEEE 802.3): the MTU of a link that
+/// negotiates no other.
+pub const ETHERNET_MTU: u32 = 1500;
+
+/// The longest frame a standard Ethernet MTU makes, its header included.
+pub const ETHERNET_FRAME_LEN: u32 = ETHERNET_MTU + ETHERNET_HEADER_LEN;
+
 /// A 48-bit IEEE 802 link-layer address.
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
@@ -27,9 +34,23 @@ impl MacAddress {
     /// The all-ones link-layer broadcast address.
     pub const BROADCAST: Self = Self([0xFF; MAC_ADDRESS_LEN]);
 
+    /// The first octet's I/G bit: set, the address is a group's (IEEE 802).
+    const GROUP_BIT: u8 = 0x01;
+
+    /// The first octet's U/L bit: set, the address is locally administered.
+    const LOCAL_BIT: u8 = 0x02;
+
     /// Construct a [`MacAddress`] from its six byte octets.
     #[must_use]
     pub const fn new(octets: [u8; MAC_ADDRESS_LEN]) -> Self {
+        Self(octets)
+    }
+
+    /// `octets` made a locally administered individual address: the shape
+    /// of an address a host picks for itself.
+    #[must_use]
+    pub const fn local_unicast(mut octets: [u8; MAC_ADDRESS_LEN]) -> Self {
+        octets[0] = (octets[0] & !Self::GROUP_BIT) | Self::LOCAL_BIT;
         Self(octets)
     }
 
@@ -37,6 +58,38 @@ impl MacAddress {
     #[must_use]
     pub const fn as_octets(&self) -> &[u8; MAC_ADDRESS_LEN] {
         &self.0
+    }
+
+    /// The address at `at` in `bytes`, or [`None`] for one that runs past
+    /// them.
+    #[must_use]
+    pub fn read(bytes: &[u8], at: usize) -> Option<Self> {
+        bytes
+            .get(at..)?
+            .first_chunk::<MAC_ADDRESS_LEN>()
+            .copied()
+            .map(Self)
+    }
+
+    /// Whether it is a group address, multicast or broadcast: the I/G bit
+    /// of its first octet is set (IEEE 802).
+    #[must_use]
+    pub const fn is_group(&self) -> bool {
+        self.0[0] & Self::GROUP_BIT != 0
+    }
+
+    /// Whether its owner chose it rather than its maker: the U/L bit of its
+    /// first octet is set (IEEE 802).
+    #[must_use]
+    pub const fn is_local(&self) -> bool {
+        self.0[0] & Self::LOCAL_BIT != 0
+    }
+
+    /// Whether it names one interface: neither a group address nor the
+    /// unspecified all-zero one.
+    #[must_use]
+    pub const fn is_individual(&self) -> bool {
+        !self.is_group() && !matches!(self.0, [0, 0, 0, 0, 0, 0])
     }
 }
 
@@ -57,6 +110,133 @@ pub enum LinkState {
     Up,
     /// The link is down; transmits will not reach a peer.
     Down,
+}
+
+/// The medium a network device's link runs over.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Default)]
+pub enum LinkMedium {
+    /// A wire.
+    #[default]
+    Ethernet = 0,
+    /// A Wi-Fi radio: its link moves between networks as it joins them.
+    Wireless = 1,
+}
+
+impl LinkMedium {
+    /// The medium a wire byte names.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::OutOfRange`] for any other byte.
+    pub const fn from_u8(byte: u8) -> Result<Self, Errno> {
+        match byte {
+            0 => Ok(Self::Ethernet),
+            1 => Ok(Self::Wireless),
+            _ => Err(Errno::OutOfRange),
+        }
+    }
+}
+
+/// What a link attachment is attached to, as far as the device knows.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub struct AttachedTo {
+    /// The network's identity, keyed per boot; zero when the device does
+    /// not know it. Equal identities are one network; a wired device knows
+    /// none.
+    pub network: u64,
+    /// A move within the network attached before — a roam between access
+    /// points — so the stack keeps its addresses.
+    pub roam: bool,
+}
+
+/// A device's link attachment: which one it is, and what it is to.
+///
+/// The device bumps the generation at every new attachment — a wired link
+/// coming up, a radio's join — so the stack can tell a link that came back
+/// from one that never went, and re-validate what it holds.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub struct Attachment {
+    /// Bumped at every new attachment.
+    pub generation: u32,
+    /// What it is to.
+    pub to: AttachedTo,
+}
+
+/// A wired link's attachment, followed across its link reports: every time
+/// the link comes up is a new attachment, to a network the device cannot
+/// name.
+///
+/// A link that went down and came back between two reports reads up both
+/// times, so a driver that learns of a loss some other way — the interrupt
+/// that announced it, a configuration change — [records](Self::lose) it.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct WiredAttachment {
+    generation: u32,
+    last: LinkState,
+    lost: bool,
+}
+
+/// What one link report did to a [`WiredAttachment`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct Observed {
+    /// The attachment the link is on after the report.
+    pub attachment: Attachment,
+    /// The attachment before the report is over: whatever is still in flight
+    /// was made for one that has ended.
+    pub ended: bool,
+    /// A new attachment began with the report: whatever the device holds
+    /// from before was heard on another.
+    pub began: bool,
+}
+
+impl Default for WiredAttachment {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            last: LinkState::Down,
+            lost: false,
+        }
+    }
+}
+
+impl WiredAttachment {
+    /// The link was lost since the last report, whatever the next one says.
+    pub fn lose(&mut self) {
+        self.lost = true;
+    }
+
+    /// The attachment a report of `link` makes, without recording it.
+    #[must_use]
+    pub const fn peek(&self, link: LinkState) -> Attachment {
+        Attachment {
+            generation: self.generation.wrapping_add(self.begins_with(link) as u32),
+            to: AttachedTo {
+                network: 0,
+                roam: false,
+            },
+        }
+    }
+
+    /// Record a report of `link`.
+    pub fn observe(&mut self, link: LinkState) -> Observed {
+        let was_up = matches!(self.last, LinkState::Up);
+        let ended = was_up && (self.lost || !matches!(link, LinkState::Up));
+        let began = self.begins_with(link);
+        let attachment = self.peek(link);
+        self.generation = attachment.generation;
+        self.last = link;
+        self.lost = false;
+        Observed {
+            attachment,
+            ended,
+            began,
+        }
+    }
+
+    const fn begins_with(self, link: LinkState) -> bool {
+        matches!(link, LinkState::Up) && (self.lost || matches!(self.last, LinkState::Down))
+    }
 }
 
 /// Closed set of hardware offload capabilities a network device has
@@ -161,11 +341,21 @@ pub const MAX_MCAST_GROUPS: usize = 32;
 /// is attacker-controlled, but the stack still validates it whole
 /// through [`DeviceFacts::validate`] before acting on it, because a
 /// buggy driver is inside the fault boundary the stack defends (fail
-/// closed, never "trusted driver").
+/// closed, never "trusted driver"). Only the link, its attachment and the
+/// address frames carry may change while a channel lives
+/// ([`DeviceFacts::same_device`]): the rings were sized from the rest.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct DeviceFacts {
-    /// The device's 48-bit IEEE 802 link-layer address.
+    /// The medium the link runs over.
+    pub medium: LinkMedium,
+    /// The address the device's frames carry now: its hardware address, or
+    /// the one a radio joined its network from.
     pub mac: MacAddress,
+    /// The device's own hardware address: what a configuration's address
+    /// match binds, whatever address its frames carry.
+    pub permanent: MacAddress,
+    /// The link's current attachment.
+    pub attachment: Attachment,
     /// Link MTU: the largest link-layer *payload* (IP packet) in
     /// bytes, excluding the Ethernet header — 1500 for standard
     /// Ethernet. The largest frame the device moves is therefore
@@ -233,7 +423,44 @@ impl DeviceFacts {
         frame_capacity(self.mtu)
     }
 
+    /// The link these facts state.
+    #[must_use]
+    pub const fn link_report(&self) -> super::net_ring::LinkReport {
+        super::net_ring::LinkReport {
+            link: self.link,
+            attachment: self.attachment.generation,
+        }
+    }
+
+    /// Whether `other` describes the same device as `self`: equal in all but
+    /// the link, its attachment and the address frames carry.
+    #[must_use]
+    pub fn same_device(&self, other: &Self) -> bool {
+        let moved = Self {
+            link: other.link,
+            attachment: other.attachment,
+            mac: other.mac,
+            ..*self
+        };
+        moved == *other
+    }
+
     /// Validate the whole report, fail-closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Errno::OutOfRange`] when either address names no one
+    /// interface (a group address or the unspecified all-zero one), or
+    /// [`Self::validate_sizes`] refuses.
+    pub const fn validate(&self) -> Result<(), Errno> {
+        if !self.mac.is_individual() || !self.permanent.is_individual() {
+            return Err(Errno::OutOfRange);
+        }
+        self.validate_sizes()
+    }
+
+    /// Validate everything but the addresses: all a loopback, which has
+    /// none, must satisfy.
     ///
     /// # Errors
     ///
@@ -241,7 +468,7 @@ impl DeviceFacts {
     /// [`Self::MIN_MTU`]..=[`Self::MAX_MTU`], `rx_queues` is zero, or
     /// `max_tx_frame` cannot even hold one link frame or exceeds the
     /// transport's slot ceiling.
-    pub const fn validate(&self) -> Result<(), Errno> {
+    pub const fn validate_sizes(&self) -> Result<(), Errno> {
         if self.mtu < Self::MIN_MTU || self.mtu > Self::MAX_MTU || self.rx_queues == 0 {
             return Err(Errno::OutOfRange);
         }
@@ -413,6 +640,80 @@ mod tests {
     use super::super::BufferClass;
     use super::*;
 
+    /// The attachment generation the tests' frames are made for.
+    const ATTACHED: u32 = 1;
+
+    #[test]
+    fn every_time_a_wire_comes_up_is_a_new_attachment() {
+        let mut wire = WiredAttachment::default();
+        assert_eq!(
+            wire.peek(LinkState::Up).generation,
+            1,
+            "the first link-up attaches"
+        );
+        let first = wire.observe(LinkState::Up);
+        assert_eq!(
+            wire.peek(LinkState::Up).generation,
+            first.attachment.generation
+        );
+        assert_eq!((first.began, first.ended), (true, false));
+        let steady = wire.observe(LinkState::Up);
+        assert_eq!(
+            (steady.attachment.generation, steady.began, steady.ended),
+            (1, false, false),
+            "a link that stays up stays attached"
+        );
+        let down = wire.observe(LinkState::Down);
+        assert_eq!(
+            (down.attachment.generation, down.began, down.ended),
+            (1, false, true)
+        );
+        let still = wire.observe(LinkState::Down);
+        assert_eq!((still.began, still.ended), (false, false));
+        let back = wire.observe(LinkState::Up);
+        assert_eq!((back.attachment.generation, back.began), (2, true));
+        assert_eq!(
+            back.attachment.to,
+            AttachedTo::default(),
+            "a wire knows no network"
+        );
+    }
+
+    #[test]
+    fn a_link_lost_between_two_reports_that_read_up_is_a_new_attachment() {
+        let mut wire = WiredAttachment::default();
+        wire.observe(LinkState::Up);
+        wire.lose();
+        assert_eq!(wire.peek(LinkState::Up).generation, 2);
+        let bounced = wire.observe(LinkState::Up);
+        assert_eq!(
+            (bounced.attachment.generation, bounced.ended, bounced.began),
+            (2, true, true)
+        );
+        let steady = wire.observe(LinkState::Up);
+        assert_eq!(
+            (steady.attachment.generation, steady.ended, steady.began),
+            (2, false, false),
+            "a loss is told once"
+        );
+    }
+
+    #[test]
+    fn a_loss_while_down_neither_ends_nor_begins_twice() {
+        let mut wire = WiredAttachment::default();
+        wire.observe(LinkState::Up);
+        wire.observe(LinkState::Down);
+        wire.lose();
+        let still = wire.observe(LinkState::Down);
+        assert_eq!((still.ended, still.began), (false, false));
+        wire.lose();
+        let back = wire.observe(LinkState::Up);
+        assert_eq!(
+            (back.attachment.generation, back.ended, back.began),
+            (2, false, true)
+        );
+    }
+
     #[test]
     fn mac_address_round_trip() {
         let mac = MacAddress::new([0x02, 0xCA, 0xFE, 0xBA, 0xBE, 0x01]);
@@ -446,6 +747,53 @@ mod tests {
         assert_eq!(no_queue.validate(), Err(Errno::OutOfRange));
     }
 
+    #[test]
+    fn device_facts_name_one_interface() {
+        let unspecified = MacAddress::new([0; 6]);
+        let good = facts(MacAddress::new([2, 0, 0, 0, 0, 1]));
+        let unaddressed = DeviceFacts {
+            mac: unspecified,
+            ..good
+        };
+        assert_eq!(unaddressed.validate(), Err(Errno::OutOfRange));
+        let unprogrammed = DeviceFacts {
+            permanent: unspecified,
+            ..good
+        };
+        assert_eq!(unprogrammed.validate(), Err(Errno::OutOfRange));
+        assert_eq!(facts(unspecified).validate_sizes(), Ok(()));
+    }
+
+    #[test]
+    fn a_device_is_the_same_device_on_another_attachment_and_address() {
+        let base = facts(MacAddress::new([2, 0, 0, 0, 0, 1]));
+        let mut moved = base;
+        moved.mac = MacAddress::new([0x06, 0, 0, 0, 0, 9]);
+        moved.link = LinkState::Down;
+        moved.attachment = Attachment {
+            generation: 7,
+            to: AttachedTo {
+                network: 3,
+                roam: true,
+            },
+        };
+        assert!(base.same_device(&moved));
+        let changes: [fn(&mut DeviceFacts); 7] = [
+            |f| f.medium = LinkMedium::Wireless,
+            |f| f.permanent = MacAddress::new([2, 0, 0, 0, 0, 2]),
+            |f| f.mtu = 1400,
+            |f| f.offloads = NetOffloads::TX_CSUM_TCP,
+            |f| f.rx_queues = 2,
+            |f| f.max_tx_frame += 1,
+            |f| f.multicast_filter = McastFilter::Slots(4),
+        ];
+        for change in changes {
+            let mut other = base;
+            change(&mut other);
+            assert!(!base.same_device(&other), "{other:?}");
+        }
+    }
+
     /// Test geometry: 4 slots of 128 bytes per ring (equal RX/TX), one
     /// receive queue.
     const GEOMETRY: RingGeometry = match RingGeometry::new(4, 4, 128, 128, 1) {
@@ -476,11 +824,14 @@ mod tests {
     fn facts(mac: MacAddress) -> DeviceFacts {
         DeviceFacts {
             mac,
+            medium: LinkMedium::Ethernet,
+            permanent: mac,
+            attachment: Attachment::default(),
             mtu: 1500,
             link: LinkState::Up,
             offloads: NetOffloads::empty(),
             rx_queues: 1,
-            max_tx_frame: 1500 + ETHERNET_HEADER_LEN,
+            max_tx_frame: ETHERNET_FRAME_LEN,
             multicast_filter: McastFilter::Unfiltered,
         }
     }
@@ -518,7 +869,7 @@ mod tests {
             self.scrubbed_after_last_call = false;
             // Drain the TX ring into the device's pending queue.
             loop {
-                match rings.tx.pop(&mut self.staging) {
+                match rings.tx.pop(ATTACHED, &mut self.staging) {
                     Ok(Some(len)) => {
                         // Device length policy: drop runts, count the rest.
                         if len >= 14 && self.pending_len < self.pending.len() {
@@ -540,7 +891,7 @@ mod tests {
             let rx0 = rings.rx_ring(0).map_err(|_| DriverError::BadMagic)?;
             for i in 0..self.pending_len {
                 let (frame, len) = &self.pending[i];
-                match rx0.push(&frame[..*len]) {
+                match rx0.push(ATTACHED, &frame[..*len]) {
                     Ok(()) => {
                         report.record_delivered();
                         delivered += 1;
@@ -568,15 +919,21 @@ mod tests {
         let mut region = Region::new();
         let mut rings =
             FrameRings::bind(region.bytes(), GEOMETRY, BufferClass::NonSensitive).expect("bind");
-        rings.tx.push(&[0xAA; 16]).expect("queue tx");
+        rings.tx.push(ATTACHED, &[0xAA; 16]).expect("queue tx");
         let report = n.service(&mut rings).expect("service");
         assert_eq!(report.transmitted, 1);
         assert_eq!(report.received, 1);
         assert!(!report.rx_ring_full);
         let mut buf = [0u8; 128];
-        assert_eq!(rings.rx_ring(0).expect("rx0").pop(&mut buf), Ok(Some(16)));
+        assert_eq!(
+            rings.rx_ring(0).expect("rx0").pop(ATTACHED, &mut buf),
+            Ok(Some(16))
+        );
         assert_eq!(&buf[..16], &[0xAA; 16]);
-        assert_eq!(rings.rx_ring(0).expect("rx0").pop(&mut buf), Ok(None));
+        assert_eq!(
+            rings.rx_ring(0).expect("rx0").pop(ATTACHED, &mut buf),
+            Ok(None)
+        );
     }
 
     #[test]
@@ -585,14 +942,17 @@ mod tests {
         let mut region = Region::new();
         let mut rings =
             FrameRings::bind(region.bytes(), GEOMETRY, BufferClass::NonSensitive).expect("bind");
-        rings.tx.push(&[0x01; 4]).expect("queue runt");
-        rings.tx.push(&[0x02; 20]).expect("queue good");
+        rings.tx.push(ATTACHED, &[0x01; 4]).expect("queue runt");
+        rings.tx.push(ATTACHED, &[0x02; 20]).expect("queue good");
         let report = n.service(&mut rings).expect("service");
         // The runt was consumed and dropped; the good frame flowed.
         assert_eq!(report.transmitted, 1);
         assert_eq!(report.received, 1);
         let mut buf = [0u8; 128];
-        assert_eq!(rings.rx_ring(0).expect("rx0").pop(&mut buf), Ok(Some(20)));
+        assert_eq!(
+            rings.rx_ring(0).expect("rx0").pop(ATTACHED, &mut buf),
+            Ok(Some(20))
+        );
         assert_eq!(buf[0], 0x02);
     }
 
@@ -604,11 +964,11 @@ mod tests {
             FrameRings::bind(region.bytes(), GEOMETRY, BufferClass::NonSensitive).expect("bind");
         // Five frames through a four-slot RX ring: two service passes.
         for _ in 0..4 {
-            rings.tx.push(&[0x33; 20]).expect("queue");
+            rings.tx.push(ATTACHED, &[0x33; 20]).expect("queue");
         }
         let report = n.service(&mut rings).expect("service");
         assert_eq!(report.received, 4);
-        rings.tx.push(&[0x44; 20]).expect("queue fifth");
+        rings.tx.push(ATTACHED, &[0x44; 20]).expect("queue fifth");
         let report = n.service(&mut rings).expect("service");
         assert_eq!(report.transmitted, 1);
         assert!(report.rx_ring_full);
@@ -616,11 +976,17 @@ mod tests {
         // Drain and pump again: the fifth frame arrives, nothing lost.
         let mut buf = [0u8; 128];
         for _ in 0..4 {
-            assert_eq!(rings.rx_ring(0).expect("rx0").pop(&mut buf), Ok(Some(20)));
+            assert_eq!(
+                rings.rx_ring(0).expect("rx0").pop(ATTACHED, &mut buf),
+                Ok(Some(20))
+            );
         }
         let report = n.service(&mut rings).expect("service");
         assert_eq!(report.received, 1);
-        assert_eq!(rings.rx_ring(0).expect("rx0").pop(&mut buf), Ok(Some(20)));
+        assert_eq!(
+            rings.rx_ring(0).expect("rx0").pop(ATTACHED, &mut buf),
+            Ok(Some(20))
+        );
         assert_eq!(buf[0], 0x44);
     }
 
@@ -630,7 +996,7 @@ mod tests {
         let mut region = Region::new();
         let mut rings =
             FrameRings::bind(region.bytes(), GEOMETRY, BufferClass::Sensitive).expect("bind");
-        rings.tx.push(&[0xC3; 24]).expect("queue");
+        rings.tx.push(ATTACHED, &[0xC3; 24]).expect("queue");
         n.service(&mut rings).expect("service");
         assert!(n.scrubbed_after_last_call);
         assert!(n.staging.iter().all(|&b| b == 0));
@@ -642,7 +1008,7 @@ mod tests {
         let mut region = Region::new();
         let mut rings =
             FrameRings::bind(region.bytes(), GEOMETRY, BufferClass::NonSensitive).expect("bind");
-        rings.tx.push(&[0xC3; 24]).expect("queue");
+        rings.tx.push(ATTACHED, &[0xC3; 24]).expect("queue");
         n.service(&mut rings).expect("service");
         assert!(!n.scrubbed_after_last_call);
         assert!(n.staging.contains(&0xC3));

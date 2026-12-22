@@ -73,6 +73,7 @@
 #define TAIRIX_HW_MATCH_PCI ((uint16_t)1u)
 #define TAIRIX_HW_MATCH_USB ((uint16_t)2u)
 #define TAIRIX_HW_MATCH_VIRTIO ((uint16_t)3u)
+#define TAIRIX_HW_MATCH_SDIO ((uint16_t)4u)
 
 /* Resource kinds (uint16_t). */
 #define TAIRIX_HW_RES_MMIO ((uint16_t)0u)
@@ -97,6 +98,7 @@
 #define TAIRIX_HW_RES_RESET ((uint16_t)19u)
 #define TAIRIX_HW_RES_POWER_DOMAIN ((uint16_t)20u)
 #define TAIRIX_HW_RES_DMA_CONTEXT ((uint16_t)21u)
+#define TAIRIX_HW_RES_IRQ_QUIESCE ((uint16_t)22u)
 
 /* mmio_map caching (uint32_t): AS_GRANTED for every grant but a memory
  * region, whose part takes the caching its device states. */

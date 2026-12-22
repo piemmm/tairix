@@ -33,7 +33,7 @@ use alloc::sync::Arc;
 use tairix_abi::driver::display::{
     DamageList, DamageRect, DisplayFormat, DisplayMode, MAX_DAMAGE_RECTS,
 };
-use tairix_abi::notice::{Notice, NoticeTopic, NOTICE_PAYLOAD_MAX};
+use tairix_abi::notice::{Notice, NoticeTopic};
 use tairix_abi::window_ipc::{
     AlertSeverity, DialogModality, LayerDepth, WindowEvent, WindowSizing, WindowTitle, WindowView,
     WINDOW_ENDPOINT,
@@ -681,16 +681,7 @@ fn follow(themes: &mut ThemeRegistry, desktop: &Desktop) {
 /// draw at. Both `desktop` and `themes` keep the state they had, so a refusal
 /// leaves the window drawing correctly and the application reports it.
 pub fn adopt_desktop(desktop: &mut Desktop, themes: &mut ThemeRegistry) -> Result<bool, Errno> {
-    let mut buf = [0u8; NOTICE_PAYLOAD_MAX];
-    let read = tairix_rt::notice_read(NoticeTopic::Desktop, &mut buf);
-    if read < 0 {
-        return Err(Errno::from_syscall(read));
-    }
-    // Narrowed rather than cast: `usize` is 32 bits on a wasm32 build, so a
-    // cast would truncate a length the kernel reported.
-    let read = usize::try_from(read).map_err(|_| Errno::OutOfRange)?;
-    let bytes = buf.get(..read).ok_or(Errno::OutOfRange)?;
-    let Notice::Desktop(info) = Notice::decode(NoticeTopic::Desktop, bytes)? else {
+    let Notice::Desktop(info) = tairix_rt::notice(NoticeTopic::Desktop)? else {
         // The topic's own decode answers its own variant; anything else
         // would be the kernel describing a different topic.
         return Err(Errno::BadMagic);

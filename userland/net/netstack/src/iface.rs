@@ -13,9 +13,11 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
-use tairix_abi::driver::net::{DeviceFacts, LinkState, MacAddress, McastFilter, NetOffloads};
+use tairix_abi::driver::net::{
+    Attachment, DeviceFacts, LinkMedium, LinkState, MacAddress, McastFilter, NetOffloads,
+};
 use tairix_abi::driver::net_channel::RxFilterPolicy;
-use tairix_abi::driver::net_ring::{FrameOffload, FrameRings, RingGeometry};
+use tairix_abi::driver::net_ring::{FrameOffload, FrameRing, FrameRings, LinkReport, RingGeometry};
 use tairix_abi::net_ipc::{
     address_parts, is_unicast, validate_if_name, DiscoveryPosture, NetAddrFamily, NetAddrState,
     NetBondConfigMsg, NetBondMemberRecord, NetBondMode, NetCounters, NetIfAddr, NetIfKind,
@@ -28,12 +30,15 @@ use tairix_abi::{Duration64, Errno, MAX_TIME_SERVERS};
 use tairix_hash::HashSeed;
 use tairix_net::addr::{needs_zone, Ecn, IpAddr, Ipv4Addr, Ipv6Addr};
 use tairix_net::bond::{flow_hash, Bond, BondConfig, BondEvent, BondMode, MemberId};
-use tairix_net::iface::{eui64_interface_id, AddrError, AddrOrigin, IfaceConfig, TempAddrSource};
+use tairix_net::iface::{
+    eui64_interface_id, AddrError, AddrOrigin, IfaceConfig, RandomSource,
+    MAX_RTR_SOLICITATION_DELAY,
+};
 use tairix_net::internet_checksum;
 use tairix_net::neigh::NeighborState;
 use tairix_net::rate::{RateCounters, RateMeter, RateSelector};
 use tairix_net::stack::{
-    EchoProbe, LeasedServers, RouteKind, RxMeta, SendError, Stack, StackConfig, StackEvent,
+    EchoProbe, LeasedServers, Rejoin, RouteKind, RxMeta, SendError, Stack, StackConfig, StackEvent,
     StackOutput, TxFrame, TxOffload, MULTICAST_GROUPS_AVAILABLE,
 };
 use tairix_net::tcp::TcpSegmentMeta;
@@ -124,8 +129,8 @@ impl LoopbackQueue {
     }
 }
 
-/// What a bond mutation did: the presence announcements to transmit and the
-/// transitions to audit.
+/// What a bond mutation did: the frames to transmit, what its stack reported,
+/// and the transitions to audit.
 ///
 /// The transitions are separate from the frames because they are not the
 /// same fact: a bond holding no announceable address (none yet, or an IPv6
@@ -138,6 +143,9 @@ impl LoopbackQueue {
 pub struct BondChange {
     /// Frames to transmit, each tagged by the member it egresses on.
     pub announcements: FrameBatch,
+    /// What a bond's stack reported while it rejoined, each tagged by the
+    /// bond.
+    pub events: Vec<([u8; IF_NAME_LEN], StackEvent)>,
     /// A bond acquired its first eligible member: a bring-up, not a
     /// failover.
     pub came_up: bool,
@@ -149,9 +157,10 @@ pub struct BondChange {
 }
 
 impl BondChange {
-    /// Fold another bond's change in, for the whole-table sweep.
-    fn merge(&mut self, mut other: Self) {
+    /// Fold another change in.
+    pub fn merge(&mut self, mut other: Self) {
         self.announcements.append(&mut other.announcements);
+        self.events.append(&mut other.events);
         self.came_up |= other.came_up;
         self.path_changed |= other.path_changed;
         self.went_down |= other.went_down;
@@ -164,19 +173,6 @@ impl BondChange {
 /// interface's bound driver channel (keyed by name).
 pub type IfaceRename = Option<([u8; IF_NAME_LEN], [u8; IF_NAME_LEN])>;
 
-/// Mirror `iface`'s engine group memberships into its device's group filter
-/// when they have changed since the last successful push.
-///
-/// A device that does no group filtering needs nothing (and is never called,
-/// so an unfiltered channel costs no IPC per pump). Otherwise the set is
-/// rebuilt and pushed only when the engine's multicast revision has moved,
-/// so a steady interface pays one integer comparison per pump.
-///
-/// Returns the number of addresses the device refused, when it refused: the
-/// caller audits that, because the groups that did not fit are genuinely no
-/// longer delivered. A refusal deliberately does **not** record the revision
-/// as pushed, so the next pump retries — a set that shrinks back within the
-/// device's slots recovers on its own.
 /// Publish `policy` to this channel's device, when it has changed.
 ///
 /// Compared against the last published value rather than tracked by a
@@ -199,7 +195,14 @@ fn push_rx_filter<F: FrameService>(channel: &mut Interface, policy: &RxFilterPol
 }
 
 /// Program `channel`'s device filter with the groups the `target` engine
-/// needs, returning the set's size when the device refused it.
+/// needs when they have changed since the last successful push, returning the
+/// set's size when the device refused it.
+///
+/// A device that does no group filtering is never called, so an unfiltered
+/// channel costs no IPC per pump; otherwise the set is pushed only when the
+/// engine's multicast revision has moved. A refusal is audited by the caller,
+/// since the groups that did not fit are no longer delivered, and leaves the
+/// revision unrecorded so the next pump retries.
 ///
 /// The groups are the stack target's and the record of what the device was
 /// last sent is the channel's: a bond's members share one engine, and a
@@ -261,27 +264,59 @@ struct PublishedState {
 
 /// What one [`Netstack::service_interface`] pump produced.
 ///
-/// The engine events the pump routes to the socket layer, plus the
-/// interface's live link state **if it changed** since the last pump.
-/// The driver reports its link on every doorbell (a virtio config-change
-/// interrupt woke the stack for exactly this), and a change is the sole
-/// live source of a bond failover: the service layer feeds it to
-/// [`Netstack::on_member_link_change`], which drives the bond and returns
-/// the transition to audit plus the presence re-announcement to transmit.
+/// The engine events the pump routes to the socket layer, and a bond member's
+/// new link state. The driver states its link and attachment on every report:
+/// a plain interface's pump follows them itself, while a member's link is its
+/// bond's to act on — a failover's announcement leaves by another member — so
+/// the service layer hands it to [`Netstack::on_link_change`].
+#[derive(Debug)]
 pub struct ServiceOutcome {
     /// The typed engine events the pump reported.
     pub events: Vec<StackEvent>,
     /// The logical interface whose stack raised `events`: the serviced
     /// channel itself, or the bond a member channel carries frames for.
     pub interface: [u8; IF_NAME_LEN],
-    /// The interface's new link state, `Some` only when it differs from
-    /// the state recorded before this pump.
-    pub link_change: Option<LinkState>,
+    /// What became of a bond member's link since the state recorded before
+    /// this pump, `Some` only when anything did.
+    pub member_link: Option<MemberLink>,
     /// How many group addresses the device refused to admit, `Some` only
     /// when this pump tried to reprogram its filter and it would not fit.
     /// The service audits it; reception of the groups that did not fit is
     /// genuinely lost, so it is never silent.
     pub multicast_refused: Option<usize>,
+}
+
+/// A pump that stopped short, and what it had gathered by then: the events an
+/// engine raised before the step that failed are the socket layer's however
+/// the doorbell ended.
+#[derive(Debug)]
+pub struct PumpError {
+    /// Why the pump stopped.
+    pub errno: Errno,
+    /// What it had gathered.
+    pub outcome: ServiceOutcome,
+}
+
+/// What a pump found of a bond member's link, for its bond to act on.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum MemberLink {
+    /// The link is now in this state.
+    Now(LinkState),
+    /// The link went down and came back, on a new attachment, between two
+    /// reports.
+    Bounced,
+}
+
+impl MemberLink {
+    /// The link states the bond is told, in order.
+    #[must_use]
+    pub const fn states(self) -> &'static [LinkState] {
+        match self {
+            Self::Now(LinkState::Up) => &[LinkState::Up],
+            Self::Now(LinkState::Down) => &[LinkState::Down],
+            Self::Bounced => &[LinkState::Down, LinkState::Up],
+        }
+    }
 }
 
 /// What the caller already knows about a device before a pump runs.
@@ -299,10 +334,11 @@ pub struct ServiceHint {
     /// stack asks for, so a notify that waited in the port never sets an
     /// older link over a newer one.
     pub link_changed: bool,
-    /// The driver masked its completion source. This pump must doorbell
-    /// after draining even with nothing to transmit, or the device stays
-    /// masked and receives nothing further.
-    pub back_pressure: bool,
+    /// This pump must doorbell after draining even with nothing to transmit:
+    /// the driver masked its completion source, which stays masked until a
+    /// doorbell releases it, or a pump before this one was turned away with
+    /// work left for the device.
+    pub doorbell: bool,
     /// The device's cumulative receive-pre-filter count the notify carried.
     /// A pure receive rings no doorbell, so this is the only report of it
     /// the stack ever sees on the interrupt path — without it
@@ -311,12 +347,176 @@ pub struct ServiceHint {
     pub filtered: Option<u64>,
 }
 
+impl ServiceHint {
+    /// What this hint and a `later` one demand together: either's doorbell,
+    /// and the larger count, since a count only grows.
+    #[must_use]
+    pub fn join(self, later: Self) -> Self {
+        Self {
+            link_changed: self.link_changed || later.link_changed,
+            doorbell: self.doorbell || later.doorbell,
+            filtered: match (self.filtered, later.filtered) {
+                (Some(earlier), Some(later)) => Some(earlier.max(later)),
+                (earlier, later) => later.or(earlier),
+            },
+        }
+    }
+
+    /// Whether a pump must doorbell for this hint.
+    #[must_use]
+    pub const fn demands_doorbell(&self) -> bool {
+        self.link_changed || self.doorbell
+    }
+
+    /// This hint for the first pump of a channel that answers again after it
+    /// stopped serving: nothing recorded the link while it was gone, so it is
+    /// learned afresh from the driver's reply.
+    #[must_use]
+    pub const fn after_loss(self) -> Self {
+        Self {
+            link_changed: true,
+            ..self
+        }
+    }
+
+    /// This hint for the pump that retries one a driver turned away, which
+    /// may have left frames in the transmit ring: it owes the doorbell.
+    #[must_use]
+    pub const fn after_refusal(self) -> Self {
+        Self {
+            doorbell: true,
+            ..self
+        }
+    }
+}
+
+/// Whether `error`, from pumping a channel, is a momentary refusal the next
+/// wake may not meet: the driver busy or slow, or the stack short of memory.
+/// Any other means no driver serves the channel as it was attached.
+#[must_use]
+pub const fn pump_retries(error: Errno) -> bool {
+    matches!(
+        error,
+        Errno::WouldBlock | Errno::Busy | Errno::TimedOut | Errno::OutOfMemory
+    )
+}
+
+/// When a serve loop next owes a sweep, in nanoseconds since boot: the
+/// earliest of the engines' and the streams' next `deadlines` and the
+/// `retries` owed to pumps a driver turned away. The loop sweeps on any wake
+/// at or past it, so a wait-set that never goes quiet starves none of them.
+#[must_use]
+pub fn sweep_due(
+    deadlines: [Option<Duration64>; 2],
+    retries: impl IntoIterator<Item = u64>,
+) -> Option<u64> {
+    deadlines
+        .into_iter()
+        .flatten()
+        .map(|deadline| deadline.saturating_total_nanos())
+        .chain(retries)
+        .min()
+}
+
+/// The interface identifier an interface's addresses form from while its
+/// frames carry `mac`.
+fn interface_identifier(mac: MacAddress) -> [u8; 8] {
+    eui64_interface_id(*mac.as_octets())
+}
+
+/// The attachment an interface's addresses, leases and learned state were
+/// built on.
+#[derive(Copy, Clone, Debug)]
+struct Joined {
+    attachment: Attachment,
+    mac: MacAddress,
+}
+
+impl Joined {
+    fn of(facts: &DeviceFacts) -> Self {
+        Self {
+            attachment: facts.attachment,
+            mac: facts.mac,
+        }
+    }
+
+    /// What moving onto the attachment `facts` report is to this one: a
+    /// roam straight on within the network, a fresh start on another
+    /// network or from another address, else a network to check again.
+    fn rejoin_to(&self, facts: &DeviceFacts) -> Rejoin {
+        let (was, now) = (self.attachment.to.network, facts.attachment.to.network);
+        if facts.mac != self.mac || (was != 0 && now != 0 && was != now) {
+            return fresh(facts.mac);
+        }
+        let next = facts.attachment.generation == self.attachment.generation.wrapping_add(1);
+        if facts.attachment.to.roam && next && now != 0 && now == was {
+            Rejoin::Roam
+        } else {
+            Rejoin::Revalidate
+        }
+    }
+}
+
+/// A fresh start with frames carrying `mac`.
+fn fresh(mac: MacAddress) -> Rejoin {
+    Rejoin::Fresh {
+        mac,
+        interface_id: interface_identifier(mac),
+    }
+}
+
+/// What a device reports across one pump: its cumulative pre-filter and
+/// missed counts, once anything has carried them, and its live link.
+struct Heard {
+    filtered: Option<u64>,
+    missed: Option<u64>,
+    link: LinkReport,
+}
+
+impl Heard {
+    /// Ring the doorbell and take what its reply reports: its link supersedes
+    /// whatever was heard before, and its counts, which only grow over a
+    /// channel's life, can raise what was heard but never lower it.
+    fn ring<F: FrameService>(&mut self, fs: &mut F) -> Result<(), Errno> {
+        let report = fs.service()?;
+        self.filtered = Some(
+            self.filtered
+                .map_or(report.filtered, |f| f.max(report.filtered)),
+        );
+        self.missed = Some(self.missed.map_or(report.missed, |m| m.max(report.missed)));
+        self.link = report.link_report();
+        Ok(())
+    }
+}
+
+/// Links one pump follows at most: a bound against a driver whose every reply
+/// reports another.
+const LINK_FOLLOWS_MAX: usize = 4;
+
+/// Whether both device addresses were chosen by drivers, as locally
+/// administered addresses are, rather than given the device: each names only
+/// its driver's life, so two such addresses can be one device's.
+fn chosen_by_drivers(one: MacAddress, other: MacAddress) -> bool {
+    one.is_local() && other.is_local()
+}
+
+/// Whether `link` is news to `channel`: not the link it recorded, or up while
+/// the stack has joined nothing on it.
+fn link_is_news(channel: &Interface, link: LinkReport) -> bool {
+    link != channel.facts.link_report() || (channel.joined.is_none() && link.link == LinkState::Up)
+}
+
 /// One managed interface: its admin-chosen alias, link kind, and the
 /// per-interface dual-stack protocol engine.
 pub struct Interface {
     name: [u8; IF_NAME_LEN],
     kind: NetIfKind,
+    /// The device's facts as last reported.
     facts: DeviceFacts,
+    /// The attachment [`Self::stack`]'s state was built on; a link up on any
+    /// other is followed by a rejoin. `None` once a device returned: nothing
+    /// the stack holds is known to belong to where it now is.
+    joined: Option<Joined>,
     stack: Stack,
     /// The tickless windowed-throughput meter (`stats:net/<iface>/…`).
     rates: RateMeter,
@@ -350,6 +550,14 @@ pub struct Interface {
     /// the stack target would be overwritten by whichever member was pumped
     /// last. A bond reports the sum of its members'.
     rx_filtered: u64,
+    /// What the interface's earlier channels' devices had shed, so its count
+    /// runs on across a driver that restarts from zero.
+    rx_filtered_earlier: u64,
+    /// The frames the channel's device dropped for want of room, kept as
+    /// [`Self::rx_filtered`] is.
+    rx_missed: u64,
+    /// What the interface's earlier channels' devices had dropped.
+    rx_missed_earlier: u64,
     /// Packets refused for claiming to come from this host, which only the
     /// loopback interface carries.
     forged: u64,
@@ -360,6 +568,28 @@ pub struct Interface {
 }
 
 impl Interface {
+    /// Record a bond member's newest link report, answering what its bond is
+    /// to be told: a link up on a new attachment went down and came back.
+    fn heard_as_member(&mut self, link: LinkReport) -> Option<MemberLink> {
+        let moved = link.attachment != self.facts.attachment.generation;
+        self.facts.attachment.generation = link.attachment;
+        match (self.facts.link, link.link) {
+            (LinkState::Up, LinkState::Up) if moved => Some(MemberLink::Bounced),
+            (was, now) if was != now => Some(MemberLink::Now(now)),
+            _ => None,
+        }
+    }
+
+    /// The frames its devices' receive pre-filters have shed.
+    fn filtered(&self) -> u64 {
+        self.rx_filtered_earlier.saturating_add(self.rx_filtered)
+    }
+
+    /// The frames its devices dropped for want of room.
+    fn missed(&self) -> u64 {
+        self.rx_missed_earlier.saturating_add(self.rx_missed)
+    }
+
     /// What link-local service discovery may do on it.
     #[must_use]
     pub fn discovery(&self) -> DiscoveryPosture {
@@ -370,6 +600,12 @@ impl Interface {
     #[must_use]
     pub fn name(&self) -> [u8; IF_NAME_LEN] {
         self.name
+    }
+
+    /// The device's facts as last reported.
+    #[must_use]
+    pub fn facts(&self) -> &DeviceFacts {
+        &self.facts
     }
 
     /// Borrow the protocol engine (read-only observers).
@@ -452,26 +688,35 @@ impl Interface {
     }
 }
 
-/// A factory for per-interface RFC 8981 temporary-address randomness
-/// sources (`net.ipv6.privacy`).
+/// A factory for each interface's randomness: its temporary addresses
+/// (`net.ipv6.privacy`) and its IP identification counters.
 ///
-/// Entropy lives at the service seam: the `Run` glue injects a factory
-/// backed by the kernel CSPRNG, host tests a deterministic one, and the
-/// pure `lib/net` engine consults the source it is handed only while
-/// privacy addresses are enabled. Each managed [`Stack`] is given a
-/// fresh source drawn from this factory at construction.
-pub type TempAddrFactory = Box<dyn FnMut() -> Box<dyn TempAddrSource>>;
+/// Entropy lives at the service seam: the `Run` glue injects a factory backed
+/// by the kernel CSPRNG and host tests a deterministic one. Each managed
+/// [`Stack`] is given a fresh source drawn from this factory at construction.
+pub type RandomFactory = Box<dyn FnMut() -> Box<dyn RandomSource>>;
 
 /// A factory for per-interface DHCPv4 client randomness sources
 /// (`<iface>.ipv4.method = dhcp`).
 ///
-/// Like [`TempAddrFactory`], entropy lives at the service seam: the `Run`
+/// Like [`RandomFactory`], entropy lives at the service seam: the `Run`
 /// glue injects a factory backed by the kernel CSPRNG, host tests a
 /// deterministic one, and the pure `lib/net` engine only *calls* the
 /// closure it is handed to draw the RFC 2131 transaction id and backoff
 /// jitter. A fresh source is drawn each time an interface is (re-)configured
 /// for DHCPv4 and handed to its [`Stack`] through [`Stack::enable_dhcp`].
 pub type DhcpRngFactory = Box<dyn FnMut() -> Box<dyn FnMut() -> u32>>;
+
+/// What [`Netstack::adopt_channel`] made of a new channel.
+#[derive(Debug)]
+pub struct Adopted {
+    /// The interface it serves.
+    pub name: [u8; IF_NAME_LEN],
+    /// The interface was built over its device before: the device returned.
+    pub returned: bool,
+    /// What a returning member's bond makes of it.
+    pub change: BondChange,
+}
 
 /// The service's interface table and the engine glue around it.
 ///
@@ -495,10 +740,13 @@ pub struct Netstack {
     /// of allocating a fresh output per call — the allocation-free hot
     /// path the engine's [`StackOutput`] contract provides.
     out: StackOutput,
+    /// The events vector the last dispatched pump handed back, emptied, for
+    /// the next pump to fill.
+    spare_events: Vec<StackEvent>,
     /// Injected source of RFC 8981 temporary-address randomness (see
-    /// [`TempAddrFactory`]). Each managed [`Stack`] draws a fresh
+    /// [`RandomFactory`]). Each managed [`Stack`] draws a fresh
     /// source from it at construction.
-    temp_factory: TempAddrFactory,
+    random_factory: RandomFactory,
     /// Injected source of DHCPv4 client randomness (see
     /// [`DhcpRngFactory`]). A fresh source is drawn each time an interface
     /// is configured for DHCPv4 and handed to its [`Stack`].
@@ -546,13 +794,13 @@ pub struct Netstack {
 
 impl Netstack {
     /// An empty table with the injected randomness factories (the service
-    /// layer owns entropy): `temp_factory` for RFC 8981 temporary
-    /// addresses (`net.ipv6.privacy`), `dhcp_rng_factory` for the RFC
-    /// 2131 DHCPv4 client (`<iface>.ipv4.method = dhcp`), and `peer_hash_key`
-    /// for every hash taken over input a remote peer chooses.
+    /// layer owns entropy): `random_factory` for each interface's own
+    /// randomness, `dhcp_rng_factory` for the RFC 2131 DHCPv4 client
+    /// (`<iface>.ipv4.method = dhcp`), and `peer_hash_key` for every hash
+    /// taken over input a remote peer chooses.
     #[must_use]
     pub fn new(
-        temp_factory: TempAddrFactory,
+        random_factory: RandomFactory,
         dhcp_rng_factory: DhcpRngFactory,
         peer_hash_key: HashSeed,
     ) -> Self {
@@ -561,7 +809,8 @@ impl Netstack {
             settings: NetworkSettings::default(),
             scratch: Vec::new(),
             out: StackOutput::default(),
-            temp_factory,
+            spare_events: Vec::new(),
+            random_factory,
             dhcp_rng_factory,
             mcast_scratch: Vec::new(),
             datagram_ports: Vec::new(),
@@ -590,37 +839,28 @@ impl Netstack {
         self.interfaces.is_empty()
     }
 
-    /// Add a managed interface.
-    ///
-    /// `interface_id` is the injected 64-bit interface identifier the
-    /// SLAAC engine forms addresses from and `ipv4_ident_seed` the
-    /// CSPRNG-drawn first IPv4 identification value — both drawn by
-    /// the caller (the service layer owns entropy, the engine stays
-    /// pure).
+    /// Add a managed interface over a device reporting `facts`, at hardware
+    /// location `node_location`. Its kind is the device's medium, and its
+    /// addresses form from the identifier of the address its frames carry.
     ///
     /// # Errors
     ///
     /// * [`Errno::OutOfRange`] — an invalid alias or device facts the
     ///   engine refuses.
     /// * [`Errno::AlreadyExists`] — the alias is already bound.
-    // Each parameter is an independent, caller-drawn fact about the new
-    // interface (name, kind, device facts, the two engine seeds, the
-    // hardware location, and the clock); bundling them into a throwaway
-    // struct would only obscure the call sites, so the argument list is
-    // deliberately flat.
-    #[allow(clippy::too_many_arguments)]
     pub fn add_interface(
         &mut self,
         name: [u8; IF_NAME_LEN],
-        kind: NetIfKind,
         facts: DeviceFacts,
-        interface_id: [u8; 8],
-        ipv4_ident_seed: u16,
         node_location: u64,
         now: Duration64,
     ) -> Result<(), Errno> {
-        let config = StackConfig::new(facts, interface_id, ipv4_ident_seed, self.peer_hash_key);
-        self.insert(name, kind, facts, config, node_location, now)
+        let kind = match facts.medium {
+            LinkMedium::Ethernet => NetIfKind::Ethernet,
+            LinkMedium::Wireless => NetIfKind::Wireless,
+        };
+        let config = StackConfig::new(facts, interface_identifier(facts.mac), self.peer_hash_key);
+        self.insert(name, kind, &config, node_location, now)
     }
 
     /// Add the loopback interface, [`LOOPBACK_NAME`]: the stack's own,
@@ -631,7 +871,10 @@ impl Netstack {
     /// [`Errno::AlreadyExists`] — it is already present.
     pub fn add_loopback(&mut self, now: Duration64) -> Result<(), Errno> {
         let facts = DeviceFacts {
+            medium: LinkMedium::Ethernet,
             mac: MacAddress([0; 6]),
+            permanent: MacAddress([0; 6]),
+            attachment: Attachment::default(),
             mtu: DeviceFacts::MAX_MTU,
             link: LinkState::Up,
             offloads: LOOPBACK_OFFLOADS,
@@ -641,17 +884,33 @@ impl Netstack {
         };
         // No packet on it leaves this host, so its identification needs no
         // secret start.
-        let mut config = StackConfig::new(facts, [0; 8], 0, self.peer_hash_key);
+        let mut config = StackConfig::new(facts, [0; 8], self.peer_hash_key);
         config.iface = IfaceConfig::loopback();
-        self.insert(LOOPBACK_NAME, NetIfKind::Loopback, facts, config, 0, now)
+        self.insert(LOOPBACK_NAME, NetIfKind::Loopback, &config, 0, now)
+    }
+
+    /// The engine for a new interface, under the current stack-wide policy:
+    /// a disabled family forms no address (no link-local for v6) and the
+    /// engine answers nothing for it, and each bring-up waits a random start
+    /// delay so hosts that start together do not probe together.
+    fn new_stack(&mut self, mut config: StackConfig, now: Duration64) -> Result<Stack, Errno> {
+        config.ipv4_enabled = self.settings.ipv4_enabled;
+        config.iface.ipv6_enabled = self.settings.ipv6_enabled;
+        config.iface.privacy = self.settings.ipv6_privacy;
+        if !config.iface.loopback {
+            config.iface.max_start_delay = MAX_RTR_SOLICITATION_DELAY;
+        }
+        let random = (self.random_factory)();
+        let mut stack = Stack::new(&config, random, now).map_err(|_| Errno::OutOfRange)?;
+        self.adopt_published(&mut stack, now)?;
+        Ok(stack)
     }
 
     fn insert(
         &mut self,
         name: [u8; IF_NAME_LEN],
         kind: NetIfKind,
-        facts: DeviceFacts,
-        mut config: StackConfig,
+        config: &StackConfig,
         node_location: u64,
         now: Duration64,
     ) -> Result<(), Errno> {
@@ -659,19 +918,12 @@ impl Netstack {
         if self.find(name).is_some() {
             return Err(Errno::AlreadyExists);
         }
-        // A new interface adopts the current stack-wide family policy at
-        // construction: a disabled family forms no address (no link-local
-        // for v6) and the engine answers nothing for it.
-        config.ipv4_enabled = self.settings.ipv4_enabled;
-        config.iface.ipv6_enabled = self.settings.ipv6_enabled;
-        config.iface.privacy = self.settings.ipv6_privacy;
-        let temp_source = (self.temp_factory)();
-        let mut stack = Stack::new(&config, temp_source, now).map_err(|_| Errno::OutOfRange)?;
-        self.adopt_published(&mut stack, now)?;
+        let stack = self.new_stack(*config, now)?;
         self.interfaces.push(Interface {
             name,
             kind,
-            facts,
+            facts: config.facts,
+            joined: Some(Joined::of(&config.facts)),
             stack,
             rates: RateMeter::new(),
             role: BondRole::None,
@@ -680,6 +932,9 @@ impl Netstack {
             pushed_multicast: None,
             pushed_rx_filter: None,
             rx_filtered: 0,
+            rx_filtered_earlier: 0,
+            rx_missed: 0,
+            rx_missed_earlier: 0,
             forged: 0,
             discovery: DiscoveryPosture::default(),
         });
@@ -773,9 +1028,9 @@ impl Netstack {
         // limit the fresh config never reaches, so a partial apply is not
         // possible (fail closed, leave the interface untouched).
         msg.validate()?;
-        // Locate the interface by its stable hardware identity — the one
-        // selector rule the device manager offers configurations by — else
-        // by the alias itself.
+        // Locate the interface by its stable hardware identity — the device's
+        // own address, never the one it sends from, which a radio changes per
+        // network — else by the alias itself.
         let index = self
             .interfaces
             .iter()
@@ -783,7 +1038,7 @@ impl Netstack {
                 if msg.names_by_alias() {
                     i.name == msg.alias
                 } else {
-                    msg.selects(i.facts.mac.as_octets(), i.node_location)
+                    msg.selects(i.facts.permanent.as_octets(), i.node_location)
                 }
             })
             .ok_or(Errno::NotFound)?;
@@ -1014,6 +1269,7 @@ impl Netstack {
                         rx_dropped: c
                             .rx_dropped
                             .saturating_add(self.queue_drops_of(i))
+                            .saturating_add(self.device_frames_of(i, Interface::missed))
                             .saturating_add(i.forged),
                         tx_frames: c.tx_frames,
                         tx_bytes: c.tx_bytes,
@@ -1023,7 +1279,7 @@ impl Netstack {
                         pending_dropped: c.pending_dropped,
                         // A driver statistic, not a stack one: the pre-filter
                         // shed these before the stack ever saw them.
-                        rx_filtered: self.filtered_frames_of(i),
+                        rx_filtered: self.device_frames_of(i, Interface::filtered),
                     },
                 }
             })
@@ -1040,23 +1296,23 @@ impl Netstack {
         }
     }
 
-    /// The pre-filter count to report for `iface`: its own device's, or for
-    /// a bond the sum over its members' devices.
+    /// A device's frame `count` to report for `iface`: its own device's, or
+    /// for a bond the sum over its members' devices.
     ///
     /// A bond has no device of its own, and every other counter on its
     /// record already aggregates its members (they feed one stack), so a
     /// bond reporting one member's figure would be inconsistent with its own
     /// `rx_frames`. A member whose name no longer resolves contributes
     /// nothing rather than poisoning the total.
-    fn filtered_frames_of(&self, iface: &Interface) -> u64 {
+    fn device_frames_of(&self, iface: &Interface, count: fn(&Interface) -> u64) -> u64 {
         let BondRole::Bond { members, .. } = &iface.role else {
-            return iface.rx_filtered;
+            return count(iface);
         };
         members
             .iter()
             .filter_map(|name| self.find(*name))
             .fold(0u64, |total, index| {
-                total.saturating_add(self.interfaces[index].rx_filtered)
+                total.saturating_add(count(&self.interfaces[index]))
             })
     }
 
@@ -1181,7 +1437,7 @@ impl Netstack {
                     // (so the caller routes it onto a real channel); a plain
                     // interface tags by its own alias. A bond with no
                     // eligible member drops the frames (fail closed).
-                    let flow = flow_of(peer_hash_key, dest, source_port, destination_port);
+                    let flow = || flow_of(peer_hash_key, dest, source_port, destination_port);
                     if let Some(tag) = egress_tag(&iface.role, iface.name, flow) {
                         batches.push((tag, frames));
                         if !multicast {
@@ -1242,7 +1498,8 @@ impl Netstack {
             match iface.stack.send_echo_request(probe, now, out) {
                 Ok(()) => {
                     let frames = core::mem::take(&mut out.frames);
-                    let flow = flow_of(peer_hash_key, probe.dest, probe.identifier, probe.sequence);
+                    let flow =
+                        || flow_of(peer_hash_key, probe.dest, probe.identifier, probe.sequence);
                     if let Some(tag) = egress_tag(&iface.role, iface.name, flow) {
                         return Ok(alloc::vec![(tag, frames)]);
                     }
@@ -1258,43 +1515,74 @@ impl Netstack {
         Err(deferred.unwrap_or(Errno::NetworkUnreachable))
     }
 
-    /// Originate one TCP segment out the interface named `name`.
+    /// Originate one TCP segment from `source` out the interface named
+    /// `name`, answering its frames tagged by the channel they leave by: the
+    /// interface itself, or the bond member the connection's flow selects.
     ///
-    /// A connected stream is bound to one egress interface for its life
-    /// (chosen by [`egress_mss_for`](Self::egress_mss_for) at connect), so
-    /// every later segment — data, ACKs, retransmits — is sent through this
-    /// fixed link.
+    /// A connected stream is bound to one egress interface and one local
+    /// address for its life (chosen by [`egress_mss_for`](Self::egress_mss_for)
+    /// and [`source_on`](Self::source_on) at connect), so every later
+    /// segment — data, ACKs, retransmits — leaves through that link from that
+    /// address, and through one bond member while it stays eligible.
     ///
     /// # Errors
     ///
     /// * [`Errno::NotFound`] — no interface bears `name` (its link is
     ///   gone; the caller drops the segment and the engine retransmits).
+    /// * [`Errno::AddressUnavailable`] — the interface no longer holds
+    ///   `source`: the connection can never send again.
     /// * [`Errno::NetworkUnreachable`] / [`Errno::MessageTooLarge`] — the
-    ///   engine refused the segment (no route/source, link down, or a
-    ///   segment past the path MTU).
+    ///   engine refused the segment (no route, link down, or a segment past
+    ///   the path MTU), or a bond has no member to carry it.
+    // Each argument is a field of the segment or of its emission; a carrier
+    // struct would only spell them twice.
     #[allow(clippy::too_many_arguments)]
     pub fn send_tcp_on(
         &mut self,
         name: [u8; IF_NAME_LEN],
+        source: IpAddr,
         dest: IpAddr,
         meta: &TcpSegmentMeta,
         payload: &[u8],
         gso_size: Option<u16>,
         ecn: Ecn,
         now: Duration64,
-    ) -> Result<Vec<TxFrame>, Errno> {
+    ) -> Result<([u8; IF_NAME_LEN], alloc::vec::Drain<'_, TxFrame>), Errno> {
         let index = self.find(name).ok_or(Errno::NotFound)?;
         let Self {
-            interfaces, out, ..
+            interfaces,
+            out,
+            peer_hash_key,
+            ..
         } = self;
-        match interfaces[index]
+        let iface = &mut interfaces[index];
+        let flow = || {
+            flow_of(
+                *peer_hash_key,
+                dest,
+                meta.source_port,
+                meta.destination_port,
+            )
+        };
+        let tag = egress_tag(&iface.role, iface.name, flow).ok_or(Errno::NetworkUnreachable)?;
+        match iface
             .stack
-            .send_tcp(dest, meta, payload, gso_size, ecn, now, out)
+            .send_tcp(source, dest, meta, payload, gso_size, ecn, now, out)
         {
-            Ok(()) => Ok(core::mem::take(&mut out.frames)),
+            Ok(()) => Ok((tag, out.frames.drain(..))),
             Err(SendError::TooLarge) => Err(Errno::MessageTooLarge),
+            Err(SendError::NoSourceAddress) => Err(Errno::AddressUnavailable),
+            Err(SendError::SourceTentative) => Err(Errno::WouldBlock),
             Err(_) => Err(Errno::NetworkUnreachable),
         }
+    }
+
+    /// The address a new connection out the interface named `name` to `dest`
+    /// is opened from, and keeps for its life.
+    #[must_use]
+    pub fn source_on(&self, name: [u8; IF_NAME_LEN], dest: IpAddr) -> Option<IpAddr> {
+        let index = self.find(name)?;
+        self.interfaces[index].stack.source_for(dest)
     }
 
     /// The largest TCP super-segment payload a connection out the interface
@@ -1471,10 +1759,11 @@ impl Netstack {
             interfaces,
             out,
             loopback,
+            spare_events,
             ..
         } = self;
         let iface = &mut interfaces[index];
-        let mut events = Vec::new();
+        let mut events = core::mem::take(spare_events);
         let due = iface
             .stack
             .next_deadline()
@@ -1494,6 +1783,7 @@ impl Netstack {
                 break;
             };
             iface.stack.on_frame_meta(&frame, delivered, now, out);
+            iface.stack.reclaim(frame);
             events.append(&mut out.events);
             for answer in out.frames.drain(..) {
                 loopback.push(answer.bytes);
@@ -1503,7 +1793,7 @@ impl Netstack {
         Some(ServiceOutcome {
             events,
             interface: LOOPBACK_NAME,
-            link_change: None,
+            member_link: None,
             multicast_refused: None,
         })
     }
@@ -1597,7 +1887,7 @@ impl Netstack {
             if frames.is_empty() {
                 continue;
             }
-            if let Some(tag) = egress_tag(&iface.role, iface.name, 0) {
+            if let Some(tag) = egress_tag(&iface.role, iface.name, || 0) {
                 batches.push((tag, frames));
             }
         }
@@ -1855,36 +2145,30 @@ impl Netstack {
         out
     }
 
-    /// Pump one interface's frames through the frame service `fs` once:
-    /// queue the engine's due output into the TX ring, drain every received
-    /// frame back through the engine (whose replies are queued and flushed
-    /// in the same pass), and doorbell the device when it has work only it
-    /// can do.
+    /// Pump one interface's frames through the frame service `fs` once: follow
+    /// a plain interface's link first if it moved, queue the engine's due
+    /// output into the TX ring, drain at most a ring's worth of received
+    /// frames back through the engine (whose replies are queued in the same
+    /// pass), and doorbell the device when it has work only it can do.
     ///
-    /// The pump is written once against the [`FrameService`] seam, so it
-    /// drives an in-process [`Net`](tairix_abi::driver::net::Net) device
-    /// ([`LocalFrameService`](crate::LocalFrameService)) and a cross-process
-    /// driver ([`NetChannelClient`](crate::NetChannelClient)) identically:
-    /// the service owns the frame region and each doorbell is either a direct
-    /// `Net::service` or an `ipc_call` to the driver process.
+    /// Written once against the [`FrameService`] seam, it drives an
+    /// in-process device ([`LocalFrameService`](crate::LocalFrameService)) and
+    /// a driver process ([`NetChannelClient`](crate::NetChannelClient)) alike.
     ///
     /// # The doorbell is not unconditional
     ///
-    /// A cross-process doorbell is two process switches, and a *received*
-    /// frame needs none of them: the driver harvested it into the shared ring
-    /// on its own device interrupt before waking this stack, and the ring's
-    /// atomic counters are what make reading it here safe. So the doorbell is
-    /// rung only when the device has work this side has created —
-    /// something in the transmit ring — or when `hint` says the driver
-    /// masked its completion source for back-pressure and needs releasing.
-    /// An idle interface receiving background traffic therefore costs one
-    /// wake and no calls.
+    /// A cross-process doorbell is two process switches, and a received frame
+    /// needs none: the driver harvested it into the shared ring on its own
+    /// interrupt. So the doorbell rings only for something in the transmit
+    /// ring, for a device run by nothing else, or for what `hint` says only a
+    /// reply answers — a masked completion source, a link that moved.
     ///
-    /// Returns the pump's [`ServiceOutcome`]: the typed [`StackEvent`]s the
-    /// engine reported, plus the interface's live link state if it changed
-    /// since the last pump.
+    /// Returns the engine's [`StackEvent`]s and, for a bond member, what
+    /// became of its link, for its bond.
     ///
     /// # Errors
+    ///
+    /// A [`PumpError`] carrying what the pump gathered before it stopped:
     ///
     /// * [`Errno::NotFound`] — no interface bears `name`.
     /// * [`Errno::DeviceFault`] — the driver failed.
@@ -1895,17 +2179,50 @@ impl Netstack {
         fs: &mut F,
         now: Duration64,
         hint: ServiceHint,
-    ) -> Result<ServiceOutcome, Errno> {
-        let channel_index = self.find(name).ok_or(Errno::NotFound)?;
-        // The link recorded before this pump: the value a no-doorbell pass
-        // reports, so an unchanged link stays unchanged.
-        let last_link = self.interfaces[channel_index].facts.link;
+    ) -> Result<ServiceOutcome, PumpError> {
+        let found = self.find(name);
+        let target = found.map(|channel| self.stack_target_index(channel));
+        let mut outcome = ServiceOutcome {
+            events: core::mem::take(&mut self.spare_events),
+            interface: target.map_or(name, |index| self.interfaces[index].name),
+            member_link: None,
+            multicast_refused: None,
+        };
+        let pumped = match found.zip(target) {
+            Some((channel, index)) => self.pump(channel, index, fs, now, hint, &mut outcome),
+            None => Err(Errno::NotFound),
+        };
+        match pumped {
+            Ok(()) => Ok(outcome),
+            Err(errno) => {
+                // An engine call whose result never reached the outcome left
+                // its events here, where the next call would drop them.
+                outcome.events.append(&mut self.out.events);
+                Err(PumpError { errno, outcome })
+            }
+        }
+    }
+
+    /// [`Self::service_interface`] for the channel at `channel_index`, whose
+    /// stack is the one at `index`, gathering into `outcome` as it goes.
+    fn pump<F: FrameService>(
+        &mut self,
+        channel_index: usize,
+        index: usize,
+        fs: &mut F,
+        now: Duration64,
+        hint: ServiceHint,
+        outcome: &mut ServiceOutcome,
+    ) -> Result<(), Errno> {
+        let mut heard = Heard {
+            filtered: hint.filtered,
+            missed: None,
+            link: self.interfaces[channel_index].facts.link_report(),
+        };
         // A member NIC has no stack of its own: its frames flow through the
-        // bond's stack (the bond owns the addresses/routes). Its replies
-        // are queued back onto this member's ring, which is correct for the
-        // transmit member — the member a peer reaches the bond on. A plain
+        // bond's stack (the bond owns the addresses/routes). A plain
         // interface targets its own stack.
-        let index = self.stack_target_index(channel_index);
+        let path = Path::of(&self.interfaces, index, channel_index);
         let geometry = fs.geometry();
         let class = fs.class();
         // Size the reusable scratch to the receive slot capacity once (the
@@ -1919,38 +2236,42 @@ impl Netstack {
         // interface's engine. `fs` is a distinct object, borrowed only
         // while a ring view is bound over its region (never across a
         // doorbell).
-        let Self {
-            interfaces,
-            scratch,
-            out,
-            settings: _,
-            temp_factory: _,
-            dhcp_rng_factory: _,
-            mcast_scratch,
-            datagram_ports: _,
-            datagram_ports_scratch: _,
-            published_links: _,
-            links_scratch: _,
-            link_epoch: _,
-            published_state: _,
-            state_scratch: _,
-            state_changes: _,
-            groups: _,
-            peer_hash_key: _,
-            loopback: _,
-        } = self;
+        let interfaces = &mut self.interfaces;
+        let scratch = &mut self.scratch;
+        let out = &mut self.out;
+        let mcast_scratch = &mut self.mcast_scratch;
+        let events = &mut outcome.events;
+        // A link that moved is followed before anything is built, so nothing
+        // is timed for the network it left.
+        let mut followed_refused = None;
+        let member = matches!(interfaces[channel_index].role, BondRole::Member { .. });
+        let learn_link_first =
+            !member && (hint.link_changed || link_is_news(&interfaces[channel_index], heard.link));
+        if learn_link_first {
+            if hint.link_changed {
+                heard.ring(fs)?;
+            }
+            if link_is_news(&interfaces[channel_index], heard.link) {
+                followed_refused =
+                    follow_link(interfaces, index, fs, &mut heard, now, out, mcast_scratch)?;
+                events.append(&mut out.events);
+            }
+        }
         let iface = &mut interfaces[index];
-        let mut events = Vec::new();
 
         // Timer-due engine output first (retransmits, DAD probes, RS),
         // queued into the TX ring bound over the service's own region.
-        iface.stack.advance(now, out);
-        events.append(&mut out.events);
+        if path.speaks {
+            iface.stack.advance(now, out);
+            events.append(&mut out.events);
+        }
         // Mirror the engine's group memberships into a filtering device
         // *before* the doorbell, so a group this advance joined (a fresh
         // address's solicited-node group, whose DAD probe the same advance
         // just queued) is admitted before any answer to it could arrive.
-        let multicast_refused = push_multicast(interfaces, index, channel_index, fs, mcast_scratch);
+        outcome.multicast_refused =
+            push_multicast(interfaces, index, channel_index, fs, mcast_scratch)
+                .or(followed_refused);
         // Keep the device's receive pre-filter in step with the addresses
         // this advance may have assigned, before any answer to them could
         // arrive. The addresses are the stack target's; the device is this
@@ -1958,17 +2279,18 @@ impl Netstack {
         let rx_policy = interfaces[index].stack.rx_filter_policy();
         push_rx_filter(&mut interfaces[channel_index], &rx_policy, fs);
         let iface = &mut interfaces[index];
-        // The device's cumulative pre-filter count: whatever the waking
-        // notify carried, superseded by any doorbell report this pump gets.
-        let mut filtered = hint.filtered;
         // A driver holding its completion source masked must be released
         // whatever else this pump finds, a link change is learned only from
         // a reply, and an in-process device is only ever run by the doorbell
         // itself.
-        let mut doorbell = hint.back_pressure || hint.link_changed || fs.receive_needs_doorbell();
+        let mut doorbell = hint.doorbell
+            || (hint.link_changed && !learn_link_first)
+            || fs.receive_needs_doorbell();
         {
             let mut rings = FrameRings::bind(fs.region_mut(), geometry, class)?;
-            queue_frames(&mut rings, &out.frames);
+            if path.speaks {
+                queue_frames(&mut rings.tx, &out.frames, Egress::of(member, heard.link));
+            }
             // Anything in the transmit ring is work only the device can do.
             // A ring whose counters will not read is reported as needing the
             // doorbell, so the driver surfaces the fault as a typed reply
@@ -1978,53 +2300,27 @@ impl Netstack {
         // The driver stamps its live link on every service report; keep the
         // latest across both doorbells of this pump. Without a doorbell the
         // link is the last recorded, since no notify reported a change.
-        let mut reported_link = if doorbell {
-            let report = fs.service()?;
-            filtered = Some(report.filtered);
-            report.link
-        } else {
-            last_link
-        };
-
-        // Feed delivered frames through the engine; its replies join
-        // the TX ring. A multiqueue device (`plans/NETWORK.md` N7c-2)
-        // steers received frames across several receive rings, so drain
-        // every one — the engine is a single stack, so all queues feed it
-        // and its replies share the one transmit ring. Bounded by each
-        // ring's slot count per pass, so a hostile flood cannot pin this
-        // loop.
-        let mut replied = false;
-        {
-            let mut rings = FrameRings::bind(fs.region_mut(), geometry, class)?;
-            for q in 0..rings.rx_queues() {
-                loop {
-                    let mut offload = FrameOffload::None;
-                    let popped = rings.rx_ring(q)?.pop_with(&mut offload, scratch);
-                    match popped {
-                        Ok(Some(len)) => {
-                            // Resolve the device's per-frame checksum offload:
-                            // complete a partial checksum in place, or report a
-                            // device-validated one so the engine can skip the
-                            // redundant fold. A bogus offset fails closed to the
-                            // software path (the engine then drops the frame).
-                            let rx = resolve_rx_offload(offload, &mut scratch[..len]);
-                            iface.stack.on_frame_meta(&scratch[..len], rx, now, out);
-                            events.append(&mut out.events);
-                            replied |= !out.frames.is_empty();
-                            queue_frames(&mut rings, &out.frames);
-                        }
-                        Ok(None) => break,
-                        // A corrupt slot was consumed; skip it and go on.
-                        Err(Errno::LengthOutOfRange) => {}
-                        Err(err) => return Err(err),
-                    }
-                }
-            }
+        if doorbell {
+            heard.ring(fs)?;
         }
+
+        let replied = {
+            let mut rings = FrameRings::bind(fs.region_mut(), geometry, class)?;
+            let egress = Egress::of(member, heard.link);
+            // A member hears for its bond on the member's attachment; a plain
+            // interface on the one its stack belongs to, and on none while
+            // detached.
+            let attachment = match egress {
+                Egress::Member(attachment) => Some(attachment),
+                Egress::Own => iface.stack.attachment(),
+            };
+            let hearer = attachment
+                .filter(|_| path.hears)
+                .map(|attachment| (&mut iface.stack, attachment));
+            take_received(&mut rings, hearer, egress, scratch, now, out, events)?
+        };
         if replied {
-            let report = fs.service()?;
-            filtered = Some(report.filtered);
-            reported_link = report.link;
+            heard.ring(fs)?;
         }
         // Snapshot the post-pump counters for the throughput meter. Cheap
         // and self-throttling: the meter drops a sample taken within its
@@ -2038,16 +2334,57 @@ impl Netstack {
         let channel = &mut interfaces[channel_index];
         // The count only grows over a channel's life, so a notify that waited
         // in the port behind a newer reply cannot take it back.
-        if let Some(filtered) = filtered {
+        if let Some(filtered) = heard.filtered {
             channel.rx_filtered = channel.rx_filtered.max(filtered);
         }
-        let link_change = (reported_link != channel.facts.link).then_some(reported_link);
-        Ok(ServiceOutcome {
-            events,
-            interface: interfaces[index].name,
-            link_change,
-            multicast_refused,
-        })
+        if let Some(missed) = heard.missed {
+            channel.rx_missed = channel.rx_missed.max(missed);
+        }
+        if matches!(channel.role, BondRole::Member { .. }) {
+            outcome.member_link = channel.heard_as_member(heard.link);
+        } else {
+            // Following a link rings for its frames, whose reply may report
+            // the link again.
+            for _ in 0..LINK_FOLLOWS_MAX {
+                if !link_is_news(&interfaces[channel_index], heard.link) {
+                    break;
+                }
+                let refused =
+                    follow_link(interfaces, index, fs, &mut heard, now, out, mcast_scratch)?;
+                outcome.events.append(&mut out.events);
+                outcome.multicast_refused = outcome.multicast_refused.or(refused);
+            }
+        }
+        Ok(())
+    }
+
+    /// Run every logical interface whose link is down through its due
+    /// timers: no pump speaks for it, and its addresses' lifetimes and its
+    /// leases run out whether or not the link is there. Answers what the
+    /// engines reported, tagged by interface; a link that is down sends
+    /// nothing.
+    pub fn advance_unlinked(&mut self, now: Duration64) -> Vec<([u8; IF_NAME_LEN], StackEvent)> {
+        let mut reported = Vec::new();
+        let Self {
+            interfaces, out, ..
+        } = self;
+        for iface in interfaces.iter_mut() {
+            let unlinked = iface.facts.link == LinkState::Down
+                && !matches!(iface.role, BondRole::Member { .. });
+            let due = iface
+                .stack
+                .next_deadline()
+                .is_some_and(|at| at.saturating_total_nanos() <= now.saturating_total_nanos());
+            if !unlinked || !due {
+                continue;
+            }
+            iface.stack.advance(now, out);
+            for frame in out.frames.drain(..) {
+                iface.stack.reclaim(frame.bytes);
+            }
+            reported.extend(out.events.drain(..).map(|event| (iface.name, event)));
+        }
+        reported
     }
 
     /// The earliest engine deadline across every interface, if any —
@@ -2147,6 +2484,9 @@ impl Netstack {
             match self.interfaces[idx].kind {
                 NetIfKind::Bond => return Err(Errno::AlreadyExists),
                 NetIfKind::Loopback => return Err(Errno::PermissionDenied),
+                // A station's frames carry the address it joined from, never
+                // a bond's, so a radio cannot stand in for a wire.
+                NetIfKind::Wireless => return Err(Errno::NotSupported),
                 NetIfKind::Ethernet => {}
             }
             match self.interfaces[idx].role {
@@ -2199,19 +2539,11 @@ impl Netstack {
         // hands a member are plain (the member checksums/segments in its
         // own right where its config negotiated it).
         facts.offloads = NetOffloads::empty();
-        let interface_id = eui64_interface_id(*facts.mac.as_octets());
-        let octets = *facts.mac.as_octets();
-        let ipv4_ident_seed = u16::from_le_bytes([octets[4], octets[5]]);
-        let mut config = StackConfig::new(facts, interface_id, ipv4_ident_seed, self.peer_hash_key);
-        config.ipv4_enabled = self.settings.ipv4_enabled;
-        config.iface.ipv6_enabled = self.settings.ipv6_enabled;
-        config.iface.privacy = self.settings.ipv6_privacy;
-        let temp_source = (self.temp_factory)();
-        let mut stack = Stack::new(&config, temp_source, now).map_err(|_| Errno::OutOfRange)?;
-        self.adopt_published(&mut stack, now)?;
-        // The bond has no admitted member yet, so its aggregate link is
-        // down until the failover monitor admits one.
-        stack.set_link(LinkState::Down);
+        // No member is admitted yet, so the bond's link is down until the
+        // failover monitor admits one.
+        facts.link = LinkState::Down;
+        let config = StackConfig::new(facts, interface_identifier(facts.mac), self.peer_hash_key);
+        let stack = self.new_stack(config, now)?;
         let engine = Bond::new(&BondConfig {
             mode,
             monitor_interval,
@@ -2221,6 +2553,7 @@ impl Netstack {
             name: alias,
             kind: NetIfKind::Bond,
             facts,
+            joined: Some(Joined::of(&facts)),
             stack,
             rates: RateMeter::new(),
             role: BondRole::Bond {
@@ -2235,6 +2568,9 @@ impl Netstack {
             pushed_multicast: None,
             pushed_rx_filter: None,
             rx_filtered: 0,
+            rx_filtered_earlier: 0,
+            rx_missed: 0,
+            rx_missed_earlier: 0,
             forged: 0,
             discovery: DiscoveryPosture::default(),
         });
@@ -2310,7 +2646,7 @@ impl Netstack {
         if let BondRole::Bond { members, .. } = &mut self.interfaces[bond_index].role {
             *members = declared.to_vec();
         }
-        self.sync_bond_link(bond_index);
+        self.sync_bond_link(bond_index, now);
     }
 
     /// Disable a member interface's own protocol stack so it forms and
@@ -2323,12 +2659,16 @@ impl Netstack {
 
     /// Restore a released member to a plain interface: re-adopt the
     /// stack-wide family policy so it can once again form its own
-    /// addresses.
+    /// addresses, on the link its device now reports. Its stack was not
+    /// driven while it was enrolled, so it holds nothing known to belong to
+    /// the attachment it is on: the next pump rejoins it there.
     fn reenable_member_stack(&mut self, index: usize, now: Duration64) {
         let settings = self.settings;
-        let stack = &mut self.interfaces[index].stack;
-        stack.set_ipv4_enabled(settings.ipv4_enabled);
-        stack.set_ipv6_enabled(settings.ipv6_enabled, now);
+        let iface = &mut self.interfaces[index];
+        iface.joined = None;
+        iface.stack.set_link(iface.facts.link, now);
+        iface.stack.set_ipv4_enabled(settings.ipv4_enabled);
+        iface.stack.set_ipv6_enabled(settings.ipv6_enabled, now);
     }
 
     /// Report a member NIC's link-state change to its bond and act on the
@@ -2360,21 +2700,18 @@ impl Netstack {
         self.apply_bond_event(bond_index, event, now)
     }
 
-    /// Apply a live link-state change the service pump observed on a NIC's
-    /// driver report (a virtio config-change interrupt: a member unplugged,
-    /// a carrier lost or regained), returning the bond transition it caused
-    /// and any gratuitous presence announcement that transition requires
-    /// (tagged by the newly-selected member) for the caller to transmit.
+    /// Apply a link state a NIC's driver reported on the attachment it had,
+    /// returning the bond transition it caused and what that sends (tagged by
+    /// the newly-selected member) for the caller to transmit.
     ///
     /// For a bond **member** this is the sole live source of a failover: it
     /// reports the member's new link to the bond engine (via
     /// [`set_member_link`](Self::set_member_link)), which fails the transmit
     /// path over immediately on a down link and readmits a recovered member
-    /// after its anti-flap up-delay. For a **plain** interface it records
-    /// the link on the interface's own stack so egress selection stops
-    /// choosing a down link (no announcement to transmit). An unknown
-    /// interface is ignored.
-    pub fn on_member_link_change(
+    /// after its anti-flap up-delay. For a **plain** interface it records the
+    /// link on the interface's own stack, which sends nothing while it is
+    /// down. An unknown interface is ignored.
+    pub fn on_link_change(
         &mut self,
         name: [u8; IF_NAME_LEN],
         link: LinkState,
@@ -2384,15 +2721,125 @@ impl Netstack {
             return BondChange::default();
         };
         if matches!(self.interfaces[index].role, BondRole::Member { .. }) {
-            // `set_member_link` records the member's link and drives the
-            // bond's failover, returning the announcement frames.
             return self.set_member_link(name, link, now);
         }
-        // A plain interface: record the link on its facts and its own stack
-        // so a down link is no longer chosen for egress.
-        self.interfaces[index].facts.link = link;
-        self.interfaces[index].stack.set_link(link);
+        let iface = &mut self.interfaces[index];
+        iface.facts.link = link;
+        iface.stack.set_link(link, now);
         BondChange::default()
+    }
+
+    /// The interface built over the device whose own hardware address is
+    /// `permanent`, at the hardware location `node_location`: what a device
+    /// returning on a new channel is recognised by, whatever its interface
+    /// has since been renamed. The location is the device manager's, never
+    /// the driver's, so a driver elsewhere claiming the address is another
+    /// device. A device whose driver chose its address names nothing by it
+    /// past that driver's life, so at a known location it is recognised by
+    /// the location alone.
+    fn interface_of_device(
+        &self,
+        permanent: MacAddress,
+        node_location: u64,
+    ) -> Option<[u8; IF_NAME_LEN]> {
+        self.interfaces
+            .iter()
+            .find(|i| {
+                matches!(i.kind, NetIfKind::Ethernet | NetIfKind::Wireless)
+                    && i.node_location == node_location
+                    && (i.facts.permanent == permanent
+                        || (node_location != 0 && chosen_by_drivers(i.facts.permanent, permanent)))
+            })
+            .map(|i| i.name)
+    }
+
+    /// Serve the device `facts` describes, at the hardware location
+    /// `node_location`, from a new channel: from the interface built over it,
+    /// once `served` says no channel serves that interface any longer, else
+    /// from a new interface `alias`. A channel never displaces one still
+    /// served.
+    ///
+    /// # Errors
+    ///
+    /// * [`Errno::AlreadyExists`] — the device's interface is still served,
+    ///   or `facts` describe a device of another shape at its address.
+    /// * As [`Self::add_interface`] for a new interface.
+    ///
+    /// Nothing changes on a refusal.
+    pub fn adopt_channel(
+        &mut self,
+        alias: [u8; IF_NAME_LEN],
+        facts: DeviceFacts,
+        node_location: u64,
+        served: impl Fn(&[u8; IF_NAME_LEN]) -> bool,
+        now: Duration64,
+    ) -> Result<Adopted, Errno> {
+        match self.interface_of_device(facts.permanent, node_location) {
+            Some(name) if served(&name) => Err(Errno::AlreadyExists),
+            Some(name) => self.readopt_device(name, facts, now).map(|change| Adopted {
+                name,
+                returned: true,
+                change,
+            }),
+            None => self
+                .add_interface(alias, facts, node_location, now)
+                .map(|()| Adopted {
+                    name: alias,
+                    returned: false,
+                    change: BondChange::default(),
+                }),
+        }
+    }
+
+    /// Serve `name` from its device returning on a new channel — a restarted
+    /// driver, or the device back where it was — reporting `facts`. The
+    /// interface keeps its addresses and leases; the device's filters are
+    /// programmed afresh, and the next pump to find its link up rejoins as on
+    /// any attachment the stack has not seen. A member's return is its bond's
+    /// to act on, which the change answers.
+    ///
+    /// # Errors
+    ///
+    /// * [`Errno::NotFound`] — no interface bears `name`.
+    /// * [`Errno::AlreadyExists`] — `facts` describe another device than the
+    ///   one the interface was built over, which needs an interface of its
+    ///   own.
+    pub(crate) fn readopt_device(
+        &mut self,
+        name: [u8; IF_NAME_LEN],
+        facts: DeviceFacts,
+        now: Duration64,
+    ) -> Result<BondChange, Errno> {
+        let index = self.find(name).ok_or(Errno::NotFound)?;
+        let iface = &mut self.interfaces[index];
+        let shape = if chosen_by_drivers(iface.facts.permanent, facts.permanent) {
+            DeviceFacts {
+                permanent: iface.facts.permanent,
+                ..facts
+            }
+        } else {
+            facts
+        };
+        if !iface.facts.same_device(&shape) {
+            return Err(Errno::AlreadyExists);
+        }
+        iface.facts = facts;
+        iface.joined = None;
+        iface.pushed_multicast = None;
+        iface.pushed_rx_filter = None;
+        iface.rx_filtered_earlier = iface.filtered();
+        iface.rx_filtered = 0;
+        iface.rx_missed_earlier = iface.missed();
+        iface.rx_missed = 0;
+        if matches!(iface.role, BondRole::Member { .. }) {
+            // It was gone: its bond sees it leave before it comes back.
+            let mut change = self.set_member_link(name, LinkState::Down, now);
+            change.merge(self.set_member_link(name, facts.link, now));
+            return Ok(change);
+        }
+        iface.stack.detach(now);
+        iface.stack.set_link(facts.link, now);
+        Ok(BondChange::default())
     }
 
     /// Advance every bond's failover health monitor (admitting members
@@ -2415,28 +2862,28 @@ impl Netstack {
         change
     }
 
-    /// Sync a bond's own stack link to the engine's aggregate up-state.
-    fn sync_bond_link(&mut self, bond_index: usize) {
-        let up = match &self.interfaces[bond_index].role {
+    /// Sync a bond's own link to the engine's aggregate up-state.
+    fn sync_bond_link(&mut self, bond_index: usize, now: Duration64) {
+        let bond = &mut self.interfaces[bond_index];
+        let up = match &bond.role {
             BondRole::Bond { engine, .. } => engine.is_up(),
             _ => return,
         };
-        self.interfaces[bond_index].stack.set_link(if up {
-            LinkState::Up
-        } else {
-            LinkState::Down
-        });
+        bond.facts.link = if up { LinkState::Up } else { LinkState::Down };
+        bond.stack.set_link(bond.facts.link, now);
     }
 
     /// Act on a bond's transmit-path transition: keep the bond stack's link
-    /// in sync, report the transition for the caller to audit, and — where
-    /// the bond can transmit — re-announce its presence (gratuitous ARP /
-    /// unsolicited NA) out the newly-selected member so peers learn the
-    /// path.
+    /// in sync, report the transition for the caller to audit, and send what
+    /// it calls for out the newly-selected member. A bond that comes up may
+    /// lead anywhere, since no member was left to hold the network, so its
+    /// stack rejoins as on any new attachment; a path that moves within a
+    /// bond still up re-announces its presence (gratuitous ARP / unsolicited
+    /// NA) so peers learn the path.
     ///
-    /// The transition is reported whether or not an announcement came of
-    /// it: a bond with no announceable address (IPv6 still in DAD, or no
-    /// address at all) still moved its path.
+    /// The transition is reported whether or not anything was sent for it: a
+    /// bond with no announceable address (IPv6 still in DAD, or no address at
+    /// all) still moved its path.
     fn apply_bond_event(
         &mut self,
         bond_index: usize,
@@ -2444,49 +2891,135 @@ impl Netstack {
         now: Duration64,
     ) -> BondChange {
         let mut change = BondChange::default();
-        self.sync_bond_link(bond_index);
+        self.sync_bond_link(bond_index, now);
         let Some(event) = event else {
             return change;
         };
         match event {
             BondEvent::CameUp => change.came_up = true,
             BondEvent::PathChanged => change.path_changed = true,
-            // Nothing is eligible, so there is no member to announce on.
+            // Nothing is eligible, so there is no member to send on.
             BondEvent::WentDown => {
                 change.went_down = true;
                 return change;
             }
         }
-        // Emit the presence announcement on the member the flow-agnostic
-        // selection now points at (the active member in active-backup).
-        let member = match &self.interfaces[bond_index].role {
-            BondRole::Bond { engine, .. } => engine.transmit_member(0),
-            _ => None,
-        };
-        let Some(member) = member else {
-            return change;
-        };
         let Self {
             interfaces, out, ..
         } = self;
-        interfaces[bond_index].stack.announce_presence(out, now);
+        let bond = &mut interfaces[bond_index];
+        let member = match &bond.role {
+            BondRole::Bond { engine, .. } => engine.transmit_member(0),
+            _ => None,
+        };
+        if change.came_up {
+            // Its members stamp what it sends with their own attachments.
+            let attachment = bond.facts.attachment.generation;
+            bond.stack.rejoin(Rejoin::Revalidate, attachment, out, now);
+            change
+                .events
+                .extend(out.events.drain(..).map(|event| (bond.name, event)));
+        } else {
+            bond.stack.announce_presence(out, now);
+        }
         let frames = core::mem::take(&mut out.frames);
-        if !frames.is_empty() {
+        if let Some(member) = member.filter(|_| !frames.is_empty()) {
             change.announcements.push((member, frames));
         }
         change
     }
 
-    /// Resolve the physical channel alias a logical interface transmits on
-    /// for the given flow: a bond selects its member (active member in
-    /// active-backup; flow-hashed in balance), a plain interface is itself,
-    /// and a member — never addressed directly — resolves to nothing.
+    /// The channel a frame batch tagged `tag` leaves by: a plain interface's
+    /// own; a bond's, the member its own output takes; a member's, its own
+    /// while it carries the bond's traffic, else the member that does now,
+    /// since the one chosen when the frames were built may have failed since.
     /// `None` when the interface is unknown or the bond has no eligible
     /// member (fail closed).
     #[must_use]
-    pub fn egress_member(&self, name: [u8; IF_NAME_LEN], flow: u64) -> Option<[u8; IF_NAME_LEN]> {
-        let index = self.find(name)?;
-        egress_tag(&self.interfaces[index].role, name, flow)
+    pub fn channel_for(&self, tag: [u8; IF_NAME_LEN]) -> Option<[u8; IF_NAME_LEN]> {
+        let index = self.find(tag)?;
+        let (bond, member) = match self.interfaces[index].role {
+            BondRole::None => return Some(tag),
+            BondRole::Bond { .. } => (index, None),
+            BondRole::Member { bond } => (self.find(bond)?, Some(member_id(tag))),
+        };
+        let BondRole::Bond { engine, .. } = &self.interfaces[bond].role else {
+            return None;
+        };
+        match member {
+            Some(member) if engine.carries(member) => Some(member),
+            _ => engine.transmit_member(0),
+        }
+    }
+
+    /// Queue as much of `frames` as the transmit ring of `channel`'s frame
+    /// service has room for, in order, handing the queued frames' buffers back
+    /// to the engine that built them. What found no room is left in `frames`,
+    /// for once the device has made some.
+    ///
+    /// A socket `send`, multicast `join`/`leave`, or `close` returns the
+    /// frames the engine produced for a named interface (a [`FrameBatch`]
+    /// entry); the service layer stages them here, on the channel
+    /// [`Self::channel_for`] named, so the next
+    /// [`service_interface`](Self::service_interface) doorbell transmits them
+    /// alongside the engine's timer-due output — one pump, one doorbell.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::NotFound`] when no interface bears `channel`, or
+    /// [`Errno::BadMagic`] if the service's region does not hold a valid ring
+    /// header for its declared geometry, when every frame is dropped.
+    pub fn queue_tx<F: FrameService>(
+        &mut self,
+        channel: [u8; IF_NAME_LEN],
+        fs: &mut F,
+        frames: &mut Vec<TxFrame>,
+    ) -> Result<(), Errno> {
+        let index = self.find(channel).ok_or(Errno::NotFound)?;
+        let iface = &self.interfaces[index];
+        let member = matches!(iface.role, BondRole::Member { .. });
+        let egress = Egress::of(member, iface.facts.link_report());
+        let (geometry, class) = (fs.geometry(), fs.class());
+        let (taken, queued) = match FrameRings::bind(fs.region_mut(), geometry, class) {
+            Ok(mut rings) => (queue_frames(&mut rings.tx, frames, egress), Ok(())),
+            Err(errno) => (frames.len(), Err(errno)),
+        };
+        let target = self.stack_target_index(index);
+        let builder = &mut self.interfaces[target].stack;
+        for frame in frames.drain(..taken) {
+            builder.reclaim(frame.bytes);
+        }
+        queued
+    }
+
+    /// Drop `frames`, made for `channel` and never queued, handing their
+    /// buffers back to the engine that built them.
+    pub fn drop_tx(&mut self, channel: [u8; IF_NAME_LEN], frames: &mut Vec<TxFrame>) {
+        let Some(index) = self.find(channel) else {
+            frames.clear();
+            return;
+        };
+        let target = self.stack_target_index(index);
+        let builder = &mut self.interfaces[target].stack;
+        for frame in frames.drain(..) {
+            builder.reclaim(frame.bytes);
+        }
+    }
+
+    /// Hand the buffers `events` carried back to the engine of `interface`,
+    /// which reported them, once they have been dispatched, and keep the
+    /// emptied vector for the next pump to fill.
+    pub fn reclaim_events(&mut self, interface: [u8; IF_NAME_LEN], mut events: Vec<StackEvent>) {
+        if let Some(index) = self.find(interface) {
+            let stack = &mut self.interfaces[index].stack;
+            for event in events.drain(..) {
+                stack.reclaim_event(event);
+            }
+        }
+        events.clear();
+        if events.capacity() > self.spare_events.capacity() {
+            self.spare_events = events;
+        }
     }
 
     /// The live per-member health of the bond named `bond`
@@ -2783,20 +3316,160 @@ pub(crate) fn frame_offload(offload: TxOffload) -> FrameOffload {
     }
 }
 
-/// Queue engine output frames, dropping (never wedging on) overflow:
-/// the engine's own retransmission machinery recovers a lost frame,
-/// and its counters account the drop when the peer never answers. Each
-/// frame carries its transmit offload across the ring to the driver.
-fn queue_frames(rings: &mut FrameRings<'_>, frames: &[TxFrame]) {
-    for frame in frames {
-        if rings
-            .tx
-            .push_with(frame_offload(frame.offload), &frame.bytes)
-            .is_err()
-        {
-            break;
+/// Follow a plain interface's device onto the link last `heard`: read the
+/// facts again on a new attachment, apply the link, and on a link up onto
+/// another attachment than the stack was built on, rejoin and transmit what
+/// that sends, the device's filters brought in step first. What the facts and
+/// the transmit's reply report is `heard` in turn, and the rejoin's events are
+/// left in `out`.
+///
+/// Returns the group set's size when the device refused it.
+///
+/// # Errors
+///
+/// [`Errno::DeviceFault`] when the facts no longer describe the device the
+/// channel was sized for, or the driver's failure to report them or to
+/// transmit.
+fn follow_link<F: FrameService>(
+    interfaces: &mut [Interface],
+    index: usize,
+    fs: &mut F,
+    heard: &mut Heard,
+    now: Duration64,
+    out: &mut StackOutput,
+    mcast_scratch: &mut Vec<MacAddress>,
+) -> Result<Option<usize>, Errno> {
+    let iface = &mut interfaces[index];
+    if heard.link.attachment == iface.facts.attachment.generation {
+        iface.facts.link = heard.link.link;
+    } else {
+        let facts = fs.facts()?;
+        if facts.validate().is_err() || !facts.same_device(&iface.facts) {
+            return Err(Errno::DeviceFault);
+        }
+        iface.facts = facts;
+        // The facts are the newest report of the link.
+        heard.link = iface.facts.link_report();
+    }
+    iface.stack.set_link(iface.facts.link, now);
+    let joined_here = iface
+        .joined
+        .is_some_and(|joined| joined.attachment.generation == iface.facts.attachment.generation);
+    if iface.facts.link == LinkState::Down || joined_here {
+        return Ok(None);
+    }
+    let rejoin = match iface.joined {
+        Some(joined) => joined.rejoin_to(&iface.facts),
+        None if iface.facts.mac != iface.stack.mac() => fresh(iface.facts.mac),
+        None => Rejoin::Revalidate,
+    };
+    iface
+        .stack
+        .rejoin(rejoin, iface.facts.attachment.generation, out, now);
+    iface.joined = Some(Joined::of(&iface.facts));
+    let refused = push_multicast(interfaces, index, index, fs, mcast_scratch);
+    let policy = interfaces[index].stack.rx_filter_policy();
+    push_rx_filter(&mut interfaces[index], &policy, fs);
+    if !out.frames.is_empty() {
+        let (geometry, class) = (fs.geometry(), fs.class());
+        let mut rings = FrameRings::bind(fs.region_mut(), geometry, class)?;
+        queue_frames(&mut rings.tx, &out.frames, Egress::Own);
+        heard.ring(fs)?;
+    }
+    Ok(refused)
+}
+
+/// Feed every frame received on the hearer's attachment through its stack,
+/// queueing the replies for `egress`, and answer whether it replied at all;
+/// with no hearer the frames are dropped unread, so a ring nobody hears
+/// cannot fill.
+///
+/// A multiqueue device (`plans/NETWORK.md` N7c-2) steers received frames
+/// across several receive rings, so every one is drained: the engine is a
+/// single stack, so all queues feed it and its replies share the one
+/// transmit ring. At most a ring's worth is taken from each per pass: the
+/// driver fills them concurrently, so a flood would otherwise pin the loop.
+fn take_received(
+    rings: &mut FrameRings<'_>,
+    hearer: Option<(&mut Stack, u32)>,
+    egress: Egress,
+    scratch: &mut [u8],
+    now: Duration64,
+    out: &mut StackOutput,
+    events: &mut Vec<StackEvent>,
+) -> Result<bool, Errno> {
+    let mut replied = false;
+    let Some((stack, attachment)) = hearer else {
+        for q in 0..rings.rx_queues() {
+            rings.rx_ring(q)?.discard_queued()?;
+        }
+        return Ok(replied);
+    };
+    for q in 0..rings.rx_queues() {
+        for _ in 0..rings.rx_ring(q)?.slots() {
+            let mut offload = FrameOffload::None;
+            match rings
+                .rx_ring(q)?
+                .pop_with(attachment, &mut offload, scratch)
+            {
+                Ok(Some(len)) => {
+                    // A bogus checksum offset fails closed to the software
+                    // path, where the engine drops the frame.
+                    let rx = resolve_rx_offload(offload, &mut scratch[..len]);
+                    stack.on_frame_meta(&scratch[..len], rx, now, out);
+                    events.append(&mut out.events);
+                    replied |= !out.frames.is_empty();
+                    queue_frames(&mut rings.tx, &out.frames, egress);
+                }
+                Ok(None) => break,
+                // A corrupt slot was consumed; skip it and go on.
+                Err(Errno::LengthOutOfRange) => {}
+                Err(err) => return Err(err),
+            }
         }
     }
+    Ok(replied)
+}
+
+/// The attachment the frames a channel queues are stamped for.
+#[derive(Copy, Clone)]
+enum Egress {
+    /// A plain interface's: each frame's own, the one its stack made it for.
+    Own,
+    /// A bond member's: the one last heard of the member, whatever the bond's
+    /// stack made the frame for.
+    Member(u32),
+}
+
+impl Egress {
+    /// How a channel last heard on `link` stamps what it queues, as a bond
+    /// `member` or not.
+    const fn of(member: bool, link: LinkReport) -> Self {
+        if member {
+            Self::Member(link.attachment)
+        } else {
+            Self::Own
+        }
+    }
+}
+
+/// Queue engine output frames for `egress` until the ring is full, answering
+/// how many it took: a caller that cannot wait for room drops the rest, and
+/// the engine's own retransmission machinery recovers a lost frame. Each frame
+/// carries its transmit offload, and the attachment it may leave on, across
+/// the ring to the driver.
+fn queue_frames(tx: &mut FrameRing<'_>, frames: &[TxFrame], egress: Egress) -> usize {
+    frames
+        .iter()
+        .take_while(|frame| {
+            let attachment = match egress {
+                Egress::Own => frame.attachment,
+                Egress::Member(attachment) => attachment,
+            };
+            tx.push_with(attachment, frame_offload(frame.offload), &frame.bytes)
+                .is_ok()
+        })
+        .count()
 }
 
 /// Whether a datagram may leave through `iface`: the one `egress` names, or,
@@ -2806,30 +3479,37 @@ fn reaches(iface: &Interface, egress: Option<[u8; IF_NAME_LEN]>) -> bool {
     egress.map_or(iface.kind != NetIfKind::Loopback, |name| iface.name == name)
 }
 
-/// Pre-queue an outbound frame batch onto a frame service's TX ring.
-///
-/// A socket `send`, multicast `join`/`leave`, or `close` returns the frames
-/// the engine produced for a named interface (a [`FrameBatch`] entry); the
-/// service layer stages them here so the next
-/// [`service_interface`](Netstack::service_interface) doorbell transmits
-/// them alongside the engine's timer-due output — one pump, one doorbell.
-/// Overflow is dropped (the engine retransmits); the ring is never
-/// wedged.
-///
-/// # Errors
-///
-/// [`Errno::BadMagic`] if the service's region does not hold a valid ring
-/// header for its declared geometry.
-pub fn queue_tx<F: FrameService>(fs: &mut F, frames: &[TxFrame]) -> Result<(), Errno> {
-    let geometry = fs.geometry();
-    let class = fs.class();
-    let mut rings = FrameRings::bind(fs.region_mut(), geometry, class)?;
-    queue_frames(&mut rings, frames);
-    Ok(())
-}
-
 fn v4_of(bytes: [u8; 16]) -> Ipv4Addr {
     Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3])
+}
+
+/// What a pumped channel does for the stack it serves.
+#[derive(Copy, Clone)]
+struct Path {
+    /// The stack's own output leaves by it.
+    speaks: bool,
+    /// It carries the stack's traffic: what it receives is the stack's.
+    hears: bool,
+}
+
+impl Path {
+    /// The part `interfaces[channel]` plays for `interfaces[target]`: a plain
+    /// interface is all of its own path; a member speaks for its bond only
+    /// as the path the bond's own output takes, and hears for it only while
+    /// it carries the bond's traffic.
+    fn of(interfaces: &[Interface], target: usize, channel: usize) -> Self {
+        let member = member_id(interfaces[channel].name);
+        match &interfaces[target].role {
+            BondRole::Bond { engine, .. } => Self {
+                speaks: engine.transmit_member(0) == Some(member),
+                hears: engine.carries(member),
+            },
+            BondRole::Member { .. } | BondRole::None => Self {
+                speaks: true,
+                hears: true,
+            },
+        }
+    }
 }
 
 /// An interface alias as a bond [`MemberId`]. The two are the same
@@ -2840,13 +3520,21 @@ fn member_id(name: [u8; IF_NAME_LEN]) -> MemberId {
 }
 
 /// Resolve the physical channel alias a logical interface transmits on for
-/// the given flow: a bond selects its member (the active member in
+/// the flow `flow` hashes: a bond selects its member (the active member in
 /// active-backup, flow-hashed in balance), a plain interface is itself,
 /// and a member — never addressed directly — resolves to nothing. `None`
-/// when a bond has no eligible member (fail closed).
-fn egress_tag(role: &BondRole, name: [u8; IF_NAME_LEN], flow: u64) -> Option<[u8; IF_NAME_LEN]> {
+/// when a bond has no eligible member (fail closed). Only a balancing bond
+/// spreads flows, so only it pays for the hash.
+fn egress_tag(
+    role: &BondRole,
+    name: [u8; IF_NAME_LEN],
+    flow: impl FnOnce() -> u64,
+) -> Option<[u8; IF_NAME_LEN]> {
     match role {
-        BondRole::Bond { engine, .. } => engine.transmit_member(flow),
+        BondRole::Bond { engine, .. } if engine.mode() == BondMode::Balance => {
+            engine.transmit_member(flow())
+        }
+        BondRole::Bond { engine, .. } => engine.transmit_member(0),
         BondRole::Member { .. } => None,
         BondRole::None => Some(name),
     }

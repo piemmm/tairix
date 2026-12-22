@@ -68,7 +68,12 @@ pub(crate) fn bring_up(
     };
     let routed = route_function(pci, &function).map_err(|why| Failure::With(Step::Route, why))?;
     // A message has no trigger to configure.
-    let armed = match lines.bind(routed.vector.line, None, caller.process()) {
+    let armed = match lines.bind(
+        routed.vector.line,
+        None,
+        caller.process(),
+        alloc::vec::Vec::new(),
+    ) {
         Ok(armed) => armed,
         Err(why) => {
             routed.release();

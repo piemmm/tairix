@@ -256,7 +256,7 @@ impl DemoWidget {
             DemoWidget::ComboBox(w) => w.render(surface, rect, scale, theme),
             DemoWidget::Menu(w) => w.render(surface, rect, scale, theme),
             DemoWidget::Sidebar(w) => w.render(surface, rect, scale, theme),
-            DemoWidget::ListRow(w) => w.render(surface, rect, scale, theme, None),
+            DemoWidget::ListRow(w) => w.render(surface, rect, scale, theme, &mut NoArtwork, None),
             DemoWidget::TableRow(w) => {
                 let columns = equal_columns(w.cells().len(), rect.width);
                 w.render(surface, rect, scale, theme, &columns, None);

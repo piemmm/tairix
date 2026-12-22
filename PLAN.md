@@ -158,6 +158,7 @@ plan's ledger. A `blocked` row names its blocker.
 |---|---|---|
 | NETWORK | The dual-stack network stack (`plans/NETWORK.md`) | done |
 | DHCP | The DHCPv4 and DHCPv6 clients (`plans/DHCP.md`) | done |
+| WIRELESS | First-class Wi-Fi: the 802.11 engine, the `wland` service, the `wifi` command, the desktop's Wi-Fi panel and the Settings pane, the stack following a moving link, and the Pi 4's CYW43455 behind its SDIO host (`plans/WIRELESS.md`); the on-metal run is `plans/PI.md` P18 | done |
 | DNS | The DNS stub resolver (`plans/DNS.md`) | in progress |
 | ZEROCONF | mDNS / DNS-SD and WS-Discovery: `discoveryd`, the `lib/discovery` client and catalogue, `dns-sd` (`plans/ZEROCONF.md`) | in progress |
 | SMB | SMB 3 network shares: `lib/smb`, the `smbfs` service, private and placed mounts, `mount -t smb`, `smbtree` (`plans/SMB.md`) | in progress |
@@ -388,6 +389,16 @@ architecture port finds to describe the part and the part's driver binds by:
 the BCM2711's root complex, GENET, temperature sensor, GPIO and V3D, and the
 PC's CMOS clock; and of the V3D's GMP status register, which the kernel's V3D
 unit and the GPU's driver both read),
+`lib/sdhci` (the one SD Host Controller standard layer, which the EMMC2
+floor and the SDIO host drive their controllers through,
+`plans/WIRELESS.md` W16),
+`lib/wlan` (the pure IEEE 802.11 engine — elements, RSN negotiation, the
+4-way and group handshakes, SAE, network selection and the station engine —
+which `wland` runs per radio, `plans/WIRELESS.md`),
+`lib/wlanchan` (the driver side of `wlanchan-v1` and a radio's whole serve
+loop, which every Wi-Fi driver links),
+`lib/wlanclient` (the one `wlan-v1` client and its wording, through which
+the `wifi` command, the desktop session and Settings reach `wland`),
 and `lib/util`.
 
 `lib/util` admits only an item with two or more independent callers, and its
@@ -421,7 +432,8 @@ README requires this file to name them:
 | `retry` | `timed`, `init` (`RetryLadder`); `init`, `devmgr`, the desktop session, `lib/sandbox` (`RestartPacer`) |
 | `utf8` | `lib/syntax`, `wc`, TextEdit (`sequence_len`); `lib/controls`, the taskbar (`fold`, `folded`); `lib/tz`, Settings, the taskbar (`reader_order`); `lib/browse`, `lib/procinfo`, `lib/window`, the file manager, Music, Settings, `view`, the desktop session, `elsh` (`shown`); `lib/browse`, `lib/window`, the file manager, Music, `view` (`refusal_headline`); `smbfs` (`cut`) |
 | `seconds` | `ping`, `traceroute` |
-| `secret` | `lib/rt`'s elevation client, `elsh`'s `elevate`, `login`'s elevation broker, the greeter, the desktop session's elevation prompt, lock and clipboard, `lib/controls`' masked field, the Supervisor's control commands, `signkeys`, `mkimage`, `discoveryd`'s and `netstack`'s keys, `lib/netshare`'s and `smbfs`'s share requests, `kernel/core`'s boot id, listed and cached names, syscall copies, file-watch records and kernel-thread stacks; the caches `lib/font`, `lib/raster`, the compositor and WinterSun erase (`wipe_with`) |
+| `secret` | `lib/rt`'s elevation client, `elsh`'s `elevate`, `login`'s elevation broker, the greeter, the desktop session's elevation prompt, lock and clipboard, `lib/controls`' masked field, the Supervisor's control commands, `signkeys`, `mkimage`, `discoveryd`'s and `netstack`'s keys, `lib/netshare`'s and `smbfs`'s share requests, `lib/wlan`'s keys and handshakes, `lib/wlanchan`'s and `brcmfmac`'s served requests, `lib/wlanclient`'s and `wland`'s passphrases, the `wifi` command, the session's join window and Settings' Wi-Fi pane, `kernel/core`'s boot id, listed and cached names, syscall copies, file-watch records and kernel-thread stacks; the caches `lib/font`, `lib/raster`, the compositor and WinterSun erase (`wipe_with`); `lib/wlanclient`, Draw (`WipedBuf::copied`); `lib/rt`, `lib/netshare` (`secret_file_admissible`) |
+| `sentence` | `lib/window`, `lib/wlanclient`, the desktop session, the taskbar, Settings |
 | `size` | `du`, `df` (the GNU spelling); `lib/procinfo`, Settings, the desktop session (`format_binary`); TAIRiX Bridge's BASIC (`format_u128`) |
 | `space` | `lib/noise`, `lib/raytrace`, the Retro Games screensaver |
 | `uuid` | `lib/net` (WS-Discovery message ids), `lib/path` (volume ids), TAIRiX Bridge (`OS_ConvertVariform`) |
@@ -1029,7 +1041,8 @@ its predecessor's quarantined DMA for `vcmailbox`, the VL805 and GENET
 (`plans/OPEN-DEFECTS.md` D167); the EMMC2 DMA path and the SD
 write-throughput figure (`plans/PI.md` P8, `plans/ARXFS-WRITEBACK.md` §8); the
 GENET NIC and its offloads (`plans/NETWORK.md`, `plans/PI.md` P12); the DHCP
-lease (`plans/DHCP.md` D5); USB attach, detach and mass storage
+lease (`plans/DHCP.md` D5); the Wi-Fi radio's bring-up, scan and joins
+(`plans/PI.md` P18); USB attach, detach and mass storage
 (`plans/USB.md`, `plans/DEVICES.md`); the RTC tiers (`plans/TIMESYNC.md` TS-4);
 and the watchdog's aarch64 delivery (`plans/WATCHDOG.md`). `plans/PI.md` is
 where each is checked off.

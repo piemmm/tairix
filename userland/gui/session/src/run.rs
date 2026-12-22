@@ -176,6 +176,8 @@ mod program {
     use tairix_desktop_session::switchuser::{
         SeatDeparture, SeatReturn, SessionAuthority, SwitchUser,
     };
+    use tairix_desktop_session::wifi::WifiSession;
+    use tairix_desktop_session::wifijoin::{JoinTarget, WIFI_JOIN_SHOWN, WIFI_JOIN_SHOWN_MESSAGE};
     use tairix_desktop_session::windows::window_menu_placement;
     use tairix_desktop_session::TapKey;
     use tairix_desktop_session::{
@@ -258,7 +260,7 @@ mod program {
     use tairix_sandbox::ParserSandbox;
     use tairix_soundtheme::{SoundSettings, UserChoices};
     use tairix_taskbar::{
-        MenuRequest, MenuSubject, SoundAction, TaskId, TaskbarConfig, TaskbarResponse,
+        MenuRequest, MenuSubject, SoundAction, TaskId, TaskbarConfig, TaskbarResponse, WifiAction,
     };
     use tairix_theme::Accessibility;
     use tairix_tz::{Decided, ZoneInfo};
@@ -269,6 +271,9 @@ mod program {
     use tairix_window::{
         app, Activation, AuthoriseFor, CallerIdentity, ClientRegion, DragConclusion, DragReport,
         EventSink, OpenEntry, PickedFile, WallpaperName, WindowServer, WINDOW_REPLY_MAX,
+    };
+    use tairix_wlanclient::trip::{
+        Answer as WifiAnswer, Command as WifiCommand, Job as WifiJob, JoinAsk,
     };
     use tairix_wm::{
         chrome_cache, frost_cache, Compositor, InputResponse, Point, Presentation, Rect, Region,
@@ -501,8 +506,9 @@ mod program {
     /// `n`'s is this plus `n`.
     const PICKER_WATCH_BASE: u64 = 1 << 32;
 
-    /// Every fixed wait-set token, which a pick's watch token stays clear of.
-    const FIXED_TOKENS: [u64; 31] = [
+    /// Every fixed wait-set token, which a pick's watch token stays clear of,
+    /// no two alike.
+    const FIXED_TOKENS: [u64; 37] = [
         SEAT_TOKEN,
         WINDOW_TOKEN,
         CHILD_TOKEN,
@@ -534,12 +540,23 @@ mod program {
         SAVER_STORE_TOKEN,
         REAPED_TOKEN,
         MOUNTS_TOKEN,
+        RECORDER_READ_TOKEN,
+        RECORDER_WRITE_TOKEN,
+        CAPTURE_FILE_TOKEN,
+        WIFI_TOKEN,
+        WIRELESS_TOKEN,
+        HELD_WRITES_TOKEN,
     ];
 
     const _: () = {
         let mut at = 0;
         while at < FIXED_TOKENS.len() {
             assert!(FIXED_TOKENS[at] < PICKER_WATCH_BASE);
+            let mut other = at + 1;
+            while other < FIXED_TOKENS.len() {
+                assert!(FIXED_TOKENS[at] != FIXED_TOKENS[other]);
+                other += 1;
+            }
             at += 1;
         }
     };
@@ -552,6 +569,14 @@ mod program {
     /// The wait-set token of the capture file worker's wake: a capture was
     /// kept, or a recording's file made or named.
     const CAPTURE_FILE_TOKEN: u64 = 35;
+
+    /// The wait-set token of the Wi-Fi worker's wake: a round trip to the
+    /// wireless service has come back.
+    const WIFI_TOKEN: u64 = 36;
+
+    /// The wait-set token of the `Wireless` notice: a radio, a network or who
+    /// may change them moved.
+    const WIRELESS_TOKEN: u64 = 37;
 
     /// The wait-set token of the held-writes worker's wake: it read which
     /// volumes await the seat's answer, or the kernel took an answer.
@@ -576,6 +601,7 @@ mod program {
                 | DISPLAY_OUTPUT_TOKEN
                 | CUE_AUTHORITY_TOKEN
                 | MOUNTS_TOKEN
+                | WIRELESS_TOKEN
         ) || token >= PICKER_WATCH_BASE
     }
 
@@ -1780,8 +1806,8 @@ mod program {
     /// Announce every surface this frame was the first to carry: each served
     /// window's first painted frame and each retitle of one already shown, a
     /// newly drawn icon-bar slot and the settled strip, the settled desktop
-    /// icons, a change of the desktop's look, the menu chain, the trusted
-    /// picker, and the program-library popup.
+    /// icons, a change of the desktop's look, the menu chain, and the prompts
+    /// and panels [`report_prompts_shown`] announces.
     ///
     /// Called only after a present reached the display, because until the frame
     /// lands nobody has seen any of them. Each witness is one-shot in its own
@@ -1890,6 +1916,17 @@ mod program {
             };
             log_info(MENU_SHOWN, MENU_SHOWN_MESSAGE, &[field]);
         });
+        report_prompts_shown(shell, windows, (picker, resolution));
+    }
+
+    /// Announce the prompts and panels a presented frame was the first to
+    /// carry armed or listed: the trusted picker, the resolution trial, the
+    /// join window, the program-library popup and the Wi-Fi panel's listing.
+    fn report_prompts_shown<S: tairix_browse::DirectorySource, F: PickSources<S>>(
+        shell: &mut DesktopShell,
+        windows: &mut SessionWindows,
+        (picker, resolution): (&mut SessionPicker<S, F>, &mut ResolutionPrompt),
+    ) {
         let now_ns = tairix_rt::clock_get();
         picker.report_newly_shown(now_ns, true, || {
             log_info(PICKER_SHOWN, PICKER_SHOWN_MESSAGE, &[]);
@@ -1897,10 +1934,22 @@ mod program {
         resolution.report_newly_shown(now_ns, true, || {
             log_info(TRIAL_SHOWN, TRIAL_SHOWN_MESSAGE, &[]);
         });
-        shell
-            .session_mut()
-            .taskbar_mut()
-            .report_library_shown(|| log_info(LIBRARY_SHOWN, LIBRARY_SHOWN_MESSAGE, &[]));
+        windows.wifi_join.report_newly_shown(now_ns, true, || {
+            log_info(WIFI_JOIN_SHOWN, WIFI_JOIN_SHOWN_MESSAGE, &[]);
+        });
+        let taskbar = shell.session_mut().taskbar_mut();
+        taskbar.report_library_shown(|| log_info(LIBRARY_SHOWN, LIBRARY_SHOWN_MESSAGE, &[]));
+        taskbar.report_wifi_listed(|listed| {
+            let field = LogField {
+                key: "networks",
+                value: LogFieldValue::UnsignedInt(u64::try_from(listed).unwrap_or(u64::MAX)),
+            };
+            log_info(
+                tairix_desktop_session::wifi::WIFI_PANEL_LISTED,
+                tairix_desktop_session::wifi::WIFI_PANEL_LISTED_MESSAGE,
+                &[field],
+            );
+        });
     }
 
     /// Attest the producer of a pending notification call, decode the request
@@ -2434,6 +2483,10 @@ mod program {
         elevate.repaint(parts.shell, parts.compositor);
         resolution.repaint(parts.shell, parts.compositor);
         parts.windows.alerts.repaint(parts.shell, parts.compositor);
+        parts
+            .windows
+            .wifi_join
+            .repaint(parts.shell, parts.compositor);
         if parts.saver.dismiss(parts.compositor, None) == Ok(true) {
             parts.wallpapers.forget_slides();
             parts.idle.saver_withdrawn();
@@ -3172,6 +3225,20 @@ mod program {
         }
         let _sound_guard = tairix_rt::work::WorkerGuard::new(&sound_worker);
         let mut sound = SoundSession::new();
+        // So do the wireless service's; with no thread they run here.
+        let wifi_worker = alloc::sync::Arc::new(Worker::new(
+            tairix_wlanclient::trip::run,
+            tairix_wlanclient::Client::new(tairix_wlanclient::RtTransport),
+            tairix_rt::sync::WorkerWake::create(),
+        ));
+        if let Err(reason) = Worker::start(&wifi_worker) {
+            app::report(
+                APP_NAME,
+                format_args!("no Wi-Fi thread ({reason:?}); that work runs on the serve loop"),
+            );
+        }
+        let _wifi_guard = tairix_rt::work::WorkerGuard::new(&wifi_worker);
+        let mut wifi = WifiSession::new();
         // The private scope's round trips leave the loop: the sound choices,
         // the files they name and the cue authority, the launcher's record and
         // where the desktop's icons were put. One worker carries all of them,
@@ -3809,6 +3876,18 @@ mod program {
                 return app::fail(APP_NAME, EXIT_WAIT_FAILED, "sound wake wait refused");
             }
         }
+        if let Some(read) = wifi_worker.wake().read_end() {
+            if tairix_rt::waitset_ctl(
+                set,
+                WaitSetOp::Add,
+                WaitSourceKind::Stream,
+                u64::from(read),
+                WIFI_TOKEN,
+            ) != 0
+            {
+                return app::fail(APP_NAME, EXIT_WAIT_FAILED, "Wi-Fi wake wait refused");
+            }
+        }
         if let Some(read) = private_worker.wake().read_end() {
             if tairix_rt::waitset_ctl(
                 set,
@@ -3931,6 +4010,16 @@ mod program {
             set,
             WaitSetOp::Add,
             WaitSourceKind::SystemNotice,
+            u64::from(NoticeTopic::Wireless.as_u32()),
+            WIRELESS_TOKEN,
+        ) != 0
+        {
+            return app::fail(APP_NAME, EXIT_WAIT_FAILED, "wireless notice wait refused");
+        }
+        if tairix_rt::waitset_ctl(
+            set,
+            WaitSetOp::Add,
+            WaitSourceKind::SystemNotice,
             u64::from(NoticeTopic::Mounts.as_u32()),
             MOUNTS_TOKEN,
         ) != 0
@@ -3969,6 +4058,16 @@ mod program {
             &mut pinboard,
             &wallpapers,
             &mut desktop,
+            &mut shell,
+            &mut compositor,
+        );
+        // Joined above, so a move from here on is seen: the radios are read
+        // now and again on every move.
+        wifi.refresh();
+        pump_wifi(
+            &mut wifi,
+            &wifi_worker,
+            &mut windows,
             &mut shell,
             &mut compositor,
         );
@@ -4543,6 +4642,7 @@ mod program {
             // Input only records what it changed in an alert or prompt; the
             // drained run is painted here, once.
             windows.alerts.paint_owed(&shell, &mut compositor);
+            windows.wifi_join.paint_owed(&shell, &mut compositor);
             confirm.paint_owed(&shell, &mut compositor);
             resolution.paint_owed(&shell, &mut compositor);
             picker.paint_owed(&mut shell, &mut compositor);
@@ -4677,13 +4777,18 @@ mod program {
                 resolution.report_newly_shown(now_ns, false, || {
                     log_info(TRIAL_SHOWN, TRIAL_SHOWN_MESSAGE, &[]);
                 });
+                windows.wifi_join.report_newly_shown(now_ns, false, || {
+                    log_info(WIFI_JOIN_SHOWN, WIFI_JOIN_SHOWN_MESSAGE, &[]);
+                });
                 let held = picker
                     .scroll_repeat_deadline(now_ns)
                     .into_iter()
                     .chain(windows.alerts.repeat_deadline(now_ns))
+                    .chain(windows.wifi_join.deadline_ns())
                     .chain(compositor.scroll_bar_deadline(now_ns))
                     .chain(picker.shown_deadline())
                     .chain(resolution.shown_deadline())
+                    .chain(windows.wifi_join.shown_deadline())
                     .min();
                 park = park_within(park, held.map(|due| due.saturating_sub(now_ns)));
                 park = shell.tooltip_park_deadline_ns(now_ns, park);
@@ -4778,6 +4883,7 @@ mod program {
                 shell.tick_taskbar(&mut compositor, now_ns);
                 picker.scroll_repeat(now_ns, &mut shell, &mut compositor);
                 windows.alerts.repeat(now_ns, &shell, &compositor);
+                windows.wifi_join.advance(now_ns, &shell, &compositor);
                 if let Some(event) = compositor
                     .scroll_bar_repeat(now_ns)
                     .and_then(|(window, axis, request)| windows.scroll_event(window, axis, request))
@@ -5709,6 +5815,19 @@ mod program {
                         &mut menu,
                     );
                 }
+            } else if token == WIFI_TOKEN || token == WIRELESS_TOKEN {
+                if token == WIFI_TOKEN {
+                    wifi_worker.wake().drain();
+                } else {
+                    wifi.moved(tairix_wlanclient::published_moves());
+                }
+                pump_wifi(
+                    &mut wifi,
+                    &wifi_worker,
+                    &mut windows,
+                    &mut shell,
+                    &mut compositor,
+                );
             } else if token == SOUND_TOKEN || token == AUDIO_DEVICES_TOKEN {
                 if token == SOUND_TOKEN {
                     sound_worker.wake().drain();
@@ -6286,6 +6405,8 @@ mod program {
                         set,
                         sound: &mut sound,
                         sound_worker: &sound_worker,
+                        wifi: &mut wifi,
+                        wifi_worker: &wifi_worker,
                         cue_posts: &mut cue_posts,
                         system: &system,
                         memory: &mut memory.launcher,
@@ -6447,6 +6568,7 @@ mod program {
                 elevate.repaint(&shell, &mut compositor);
                 resolution.repaint(&mut shell, &mut compositor);
                 windows.alerts.repaint(&shell, &mut compositor);
+                windows.wifi_join.repaint(&shell, &mut compositor);
                 picker.restyle(&mut shell, &mut compositor);
             }
             // One window thumbnail per wake, so a hover picker over a
@@ -6462,6 +6584,7 @@ mod program {
             // An alert, a dialog or a prompt first shows in this frame, so its
             // arm delay runs from now.
             windows.alerts.stamp(now_ns);
+            windows.wifi_join.stamp(now_ns);
             windows.stamp_dialogs(now_ns);
             picker.stamp(now_ns);
             confirm.stamp(now_ns);
@@ -11077,6 +11200,8 @@ mod program {
         set: u64,
         sound: &'a mut SoundSession,
         sound_worker: &'a SoundWorker,
+        wifi: &'a mut WifiSession,
+        wifi_worker: &'a WifiWorker,
         /// Every call the session posts to the cue authority, the volume's
         /// feedback among them.
         cue_posts: &'a mut tairix_soundtheme::PostedCues,
@@ -11086,6 +11211,100 @@ mod program {
     }
 
     impl<S: DirectorySource, F: PickSources<S>> SessionRoute<'_, S, F> {
+        /// Carry out what the volume panel asked of the default sink.
+        fn act_on_sound(&mut self, action: SoundAction, seat: &mut Seat<'_>) {
+            let (device_id, control, settled) = match action {
+                SoundAction::Level {
+                    device_id,
+                    level,
+                    settled,
+                } => (device_id, DeviceControl::Level(level), settled),
+                SoundAction::Mute { device_id, muted } => {
+                    (device_id, DeviceControl::Mute(muted), true)
+                }
+            };
+            self.sound.ask(device_id, control, settled);
+            pump_sound(
+                self.sound,
+                self.sound_worker,
+                self.cue_posts,
+                self.set,
+                self.publisher,
+                self.pinboard,
+                self.wallpapers,
+                self.desktop,
+                seat.shell,
+                seat.compositor,
+            );
+        }
+
+        /// Carry out what the Wi-Fi panel asked: a command for the wireless
+        /// service, a network to join — at once where nothing need be typed,
+        /// else through the join window — or Settings at its Wi-Fi pane.
+        fn act_on_wifi(&mut self, action: &WifiAction, seat: &mut Seat<'_>) {
+            let opened = match *action {
+                WifiAction::Scan { iface } => {
+                    self.wifi.ask(WifiCommand::Scan(iface));
+                    true
+                }
+                WifiAction::SetRadio { iface, on } => {
+                    self.wifi.ask(WifiCommand::SetRadio { iface, on });
+                    true
+                }
+                WifiAction::Disconnect { iface } => {
+                    self.wifi.ask(WifiCommand::Disconnect(iface));
+                    true
+                }
+                WifiAction::Join { iface, network } => {
+                    match JoinAsk::needing_nothing(iface, &network) {
+                        Some(ask) => {
+                            self.wifi.ask(WifiCommand::Join(ask));
+                            true
+                        }
+                        None => self.windows.wifi_join.open(
+                            JoinTarget::Seen { iface, network },
+                            seat.shell,
+                            seat.compositor,
+                        ),
+                    }
+                }
+                WifiAction::JoinOther { iface } => self.windows.wifi_join.open(
+                    JoinTarget::Other { iface },
+                    seat.shell,
+                    seat.compositor,
+                ),
+                WifiAction::OpenSettings => {
+                    open_settings(
+                        &mut LaunchCtx {
+                            launched: self.launched,
+                            apps: &self.apps.service,
+                            server: self.server,
+                            sink: self.sink,
+                            windows: self.windows,
+                            identity: self.identity,
+                        },
+                        seat.shell,
+                        seat.compositor,
+                        Some(tairix_abi::wlan::WIFI_SETTINGS_PANE),
+                    );
+                    true
+                }
+            };
+            if !opened {
+                app::report(
+                    APP_NAME,
+                    format_args!("no window to join a Wi-Fi network in"),
+                );
+            }
+            pump_wifi(
+                self.wifi,
+                self.wifi_worker,
+                self.windows,
+                seat.shell,
+                seat.compositor,
+            );
+        }
+
         /// Tell the window the event just routed took the pointer from, as
         /// that event is routed, so the leave reaches it before anything the
         /// pointer does next.
@@ -11114,32 +11333,14 @@ mod program {
             key: Option<KeyInput>,
             now_ns: u64,
         ) -> Routed {
-            if let tairix_desktop_session::ShellOutcome::Taskbar(TaskbarResponse::Sound(action)) =
-                &outcome.value
-            {
-                let (device_id, control, settled) = match *action {
-                    SoundAction::Level {
-                        device_id,
-                        level,
-                        settled,
-                    } => (device_id, DeviceControl::Level(level), settled),
-                    SoundAction::Mute { device_id, muted } => {
-                        (device_id, DeviceControl::Mute(muted), true)
-                    }
-                };
-                self.sound.ask(device_id, control, settled);
-                pump_sound(
-                    self.sound,
-                    self.sound_worker,
-                    self.cue_posts,
-                    self.set,
-                    self.publisher,
-                    self.pinboard,
-                    self.wallpapers,
-                    self.desktop,
-                    seat.shell,
-                    seat.compositor,
-                );
+            match &outcome.value {
+                tairix_desktop_session::ShellOutcome::Taskbar(TaskbarResponse::Sound(action)) => {
+                    self.act_on_sound(*action, seat);
+                }
+                tairix_desktop_session::ShellOutcome::Taskbar(TaskbarResponse::Wifi(action)) => {
+                    self.act_on_wifi(action, seat);
+                }
+                _ => {}
             }
             self.carry_desktop_over_window(seat);
             let refused = route_desktop(
@@ -11197,6 +11398,16 @@ mod program {
                 self.system,
                 self.memory,
             );
+            if let Some(ask) = self.windows.wifi_join.take_asked() {
+                self.wifi.ask(WifiCommand::Join(ask));
+                pump_wifi(
+                    self.wifi,
+                    self.wifi_worker,
+                    self.windows,
+                    seat.shell,
+                    seat.compositor,
+                );
+            }
             reconcile_focus(
                 self.focused,
                 self.server,
@@ -12653,6 +12864,28 @@ mod program {
         } = outcome;
         match outcome {
             ShellOutcome::WindowManager(response) => match response {
+                InputResponse::Activated { window, local } if windows.wifi_join.owns(window) => {
+                    windows.wifi_join.pointer(
+                        local,
+                        &tairix_wm::InputEvent::PointerPressed {
+                            button: tairix_wm::PointerButton::Primary,
+                        },
+                        at_ns,
+                        shell,
+                        compositor,
+                    );
+                    reconcile_focus(
+                        focused,
+                        server,
+                        sink,
+                        shell,
+                        compositor,
+                        windows,
+                        picker,
+                        &mut apps.service,
+                        menu,
+                    );
+                }
                 InputResponse::Activated { window, local }
                 | InputResponse::SecondaryActivated { window, local }
                     if windows.alerts.owns(window) || windows.holder_of(window).is_some() =>
@@ -12849,6 +13082,22 @@ mod program {
                         &mut apps.service,
                         menu,
                     );
+                }
+                InputResponse::Key { window, .. } if windows.wifi_join.owns(window) => {
+                    if let Some(record) = key {
+                        windows.wifi_join.key(&record, tairix_rt::clock_get(), shell, compositor);
+                        reconcile_focus(
+                            focused,
+                            server,
+                            sink,
+                            shell,
+                            compositor,
+                            windows,
+                            picker,
+                            &mut apps.service,
+                            menu,
+                        );
+                    }
                 }
                 InputResponse::Key { window, .. } if windows.alerts.owns(window) => {
                     if let Some(record) = key {
@@ -13136,6 +13385,9 @@ mod program {
                             let moved = tairix_wm::InputEvent::PointerMoved { to: local };
                             picker.handle_pointer(pick, local, &moved, shell, compositor);
                         }
+                    } else if windows.wifi_join.owns(window) {
+                        let moved = tairix_wm::InputEvent::PointerMoved { to: local };
+                        windows.wifi_join.pointer(local, &moved, at_ns, shell, compositor);
                     } else if windows.alerts.owns(window) {
                         // A motion answers nothing: it only lights, drags or
                         // carries a held press.
@@ -13183,10 +13435,25 @@ mod program {
                     button,
                 } => {
                     let released = tairix_wm::InputEvent::PointerReleased { button };
-                    let own = picker.shown_in(window).is_some() || windows.alerts.owns(window);
+                    let own = picker.shown_in(window).is_some()
+                        || windows.alerts.owns(window)
+                        || windows.wifi_join.owns(window);
                     if own && button != tairix_wm::PointerButton::Primary {
                     } else if let Some(pick) = picker.shown_in(window) {
                         picker.handle_pointer(pick, local, &released, shell, compositor);
+                    } else if windows.wifi_join.owns(window) {
+                        windows.wifi_join.pointer(local, &released, at_ns, shell, compositor);
+                        reconcile_focus(
+                            focused,
+                            server,
+                            sink,
+                            shell,
+                            compositor,
+                            windows,
+                            picker,
+                            &mut apps.service,
+                            menu,
+                        );
                     } else if windows.alerts.owns(window) {
                         let answer = windows.alerts.pointer(
                             window,
@@ -13667,41 +13934,33 @@ mod program {
                 }
             }
             ShellOutcome::Taskbar(TaskbarResponse::OpenSettings) => {
-                let _ = LaunchCtx {
-                    launched,
-                    apps: &apps.service,
-                    server,
-                    sink,
-                    windows,
-                    identity,
-                }
-                .launch(
+                open_settings(
+                    &mut LaunchCtx {
+                        launched,
+                        apps: &apps.service,
+                        server,
+                        sink,
+                        windows,
+                        identity,
+                    },
                     shell,
                     compositor,
-                    SETTINGS_RUN_PATH,
-                    SETTINGS_LABEL,
-                    &[],
                     None,
                 );
             }
             ShellOutcome::Taskbar(TaskbarResponse::OpenNetworkSettings) => {
-                // The network's settings are a section of Settings: a running
-                // Settings is handed the pane, a fresh one opens on it.
-                let _ = LaunchCtx {
-                    launched,
-                    apps: &apps.service,
-                    server,
-                    sink,
-                    windows,
-                    identity,
-                }
-                .launch(
+                open_settings(
+                    &mut LaunchCtx {
+                        launched,
+                        apps: &apps.service,
+                        server,
+                        sink,
+                        windows,
+                        identity,
+                    },
                     shell,
                     compositor,
-                    SETTINGS_RUN_PATH,
-                    SETTINGS_LABEL,
-                    &[tairix_netconfig::SETTINGS_PANE.as_bytes()],
-                    Some(LaunchTarget::Pane(tairix_netconfig::SETTINGS_PANE)),
+                    Some(tairix_netconfig::SETTINGS_PANE),
                 );
             }
             ShellOutcome::Taskbar(TaskbarResponse::SetDateTime) => {
@@ -13753,6 +14012,7 @@ mod program {
                 | TaskbarResponse::ShowWindowPicker { .. }
                 | TaskbarResponse::CreateDesktopShortcut { .. }
                 | TaskbarResponse::Sound(_)
+                | TaskbarResponse::Wifi(_)
                 | TaskbarResponse::StopScreenRecording,
             ) => {}
         }
@@ -14344,10 +14604,7 @@ mod program {
 
     /// The cue authority's instance, as its notice says now.
     fn cue_authority() -> Option<ProcId> {
-        let mut buf = [0u8; tairix_abi::NOTICE_PAYLOAD_MAX];
-        let read =
-            usize::try_from(tairix_rt::notice_read(NoticeTopic::CueAuthority, &mut buf)).ok()?;
-        match Notice::decode(NoticeTopic::CueAuthority, buf.get(..read)?) {
+        match tairix_rt::notice(NoticeTopic::CueAuthority) {
             Ok(Notice::CueAuthority { instance }) => Some(instance),
             _ => None,
         }
@@ -14364,6 +14621,74 @@ mod program {
         let mut frame = [0u8; PINBOARD_MAX_REPLY];
         if let Ok(len) = encode_sound_themes(&names, &mut frame) {
             reply_call(PINBOARD_ENDPOINT, ticket, &frame[..len]);
+        }
+    }
+
+    /// The session's round trips to the wireless service.
+    type WifiWorker =
+        Worker<tairix_wlanclient::Client<tairix_wlanclient::RtTransport>, WifiJob, WifiAnswer>;
+
+    /// Adopt every Wi-Fi round trip already back and start the next one owed:
+    /// the bar shows what came back, and what the user is to read is raised.
+    fn pump_wifi(
+        wifi: &mut WifiSession,
+        worker: &WifiWorker,
+        windows: &mut SessionWindows,
+        shell: &mut DesktopShell,
+        compositor: &mut Compositor,
+    ) {
+        loop {
+            while let Some(answer) = worker.collect() {
+                let landed = wifi.landed(answer);
+                shell.set_wifi(compositor, landed.shown);
+                if landed.appeared {
+                    log_info(
+                        tairix_desktop_session::wifi::WIFI_RADIO_SHOWN,
+                        tairix_desktop_session::wifi::WIFI_RADIO_SHOWN_MESSAGE,
+                        &[],
+                    );
+                }
+                for alert in landed.alerts {
+                    state_wifi(
+                        &alert.headline(),
+                        &alert.detail(),
+                        windows,
+                        shell,
+                        compositor,
+                    );
+                }
+            }
+            let Some(job) = wifi.next_job() else {
+                return;
+            };
+            // On a thread the answer wakes the loop; inline it is already
+            // back, and is adopted on the next turn round.
+            if !worker.submit(job) {
+                return;
+            }
+        }
+    }
+
+    /// State something about Wi-Fi the user is to read, in the desktop's name.
+    fn state_wifi(
+        headline: &str,
+        detail: &str,
+        windows: &mut SessionWindows,
+        shell: &mut DesktopShell,
+        compositor: &mut Compositor,
+    ) {
+        let Ok(spec) = AlertSpec::acknowledged(AlertSeverity::Error, headline, detail) else {
+            return;
+        };
+        let title = alert_title(AlertSeverity::Error, Speaker::Desktop);
+        if !windows
+            .alerts
+            .notify(&spec, &title, &mut windows.holds, shell, compositor)
+        {
+            app::report(
+                APP_NAME,
+                format_args!("no window to state a Wi-Fi refusal in"),
+            );
         }
     }
 
@@ -16334,15 +16659,30 @@ mod program {
         tairix_rt::spawn_attached(path, &attach, &launch_argv(path, args), &env)
     }
 
-    /// Everything a launch is *decided* with, bundled so it threads to each
-    /// launch site without four more parameters each: the table the running
-    /// instances are found in, and the manifest facts that say whether the
-    /// bundle runs one of itself.
-    ///
-    /// The routes a live instance is reached *by* are not here: they need the
-    /// shell and the compositor, which every launch site already holds, so
-    /// they are bound at the call ([`LaunchCtx::launch`]) rather than
-    /// borrowed for the life of this.
+    /// Open Settings, at `pane` where one is named: a running Settings is
+    /// handed the pane, a fresh one opens on it.
+    fn open_settings(
+        launch: &mut LaunchCtx<'_>,
+        shell: &mut DesktopShell,
+        compositor: &mut Compositor,
+        pane: Option<&'static str>,
+    ) {
+        let named = pane.map(str::as_bytes);
+        let _ = launch.launch(
+            shell,
+            compositor,
+            SETTINGS_RUN_PATH,
+            SETTINGS_LABEL,
+            named.as_slice(),
+            pane.map(LaunchTarget::Pane),
+        );
+    }
+
+    /// Everything a launch is decided with: the table the running instances
+    /// are found in, and the manifest facts that say whether the bundle runs
+    /// one of itself. The shell and the compositor a live instance is reached
+    /// by are bound at the call ([`LaunchCtx::launch`]), since every launch
+    /// site already holds them.
     struct LaunchCtx<'a> {
         launched: &'a mut LaunchTable,
         apps: &'a dyn AppBarBridge,

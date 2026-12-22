@@ -611,13 +611,14 @@ tairix/
 │   ├── gpio/            # GPIO controllers: bcm2835.
 │   ├── input/
 │   ├── irq/             # Second-level interrupt controllers: brcmstb_l2.
-│   ├── network/
+│   ├── network/         # NICs and Wi-Fi radios: virtio_net, genet, brcmfmac.
 │   ├── rtc/            # Real-time clocks: pl031, goldfish, mc146818, rpi,
 │   │                    #   and the I2C chips ds3231/pcf8523/pcf85063a.
 │   ├── sensor/          # Temperature sensors: bcm2711_thermal.
 │   ├── storage/
 │   └── bus/             # Bus drivers: virtio, mmio, usb/ (xhci, vl805),
-│                        #   pcie_brcm, i2c/ (bcm2835, brcmstb).
+│                        #   pcie_brcm, i2c/ (bcm2835, brcmstb), sdio/ (sdhci),
+│                        #   mailbox/ (vcmailbox).
 │
 ├── lib/                 # Shared no_std crates. The only place for common code.
 │   ├── abi/             # Stable user/kernel ABI types.
@@ -754,6 +755,7 @@ tairix/
 │   ├── sandbox/         # The parser-sandbox seam.
 │   ├── saver/           # The saver side of a screensaver: its loop, region, font relay.
 │   ├── scatter/         # Keyed scatter: places on a land-fixed lattice, thinned by rank.
+│   ├── sdhci/           # SD Host Controller standard layer every SDHCI host drives.
 │   ├── seat/            # Arch-neutral seat model.
 │   ├── shaderir/        # The shader IR every GPU back end lowers from, and its front end.
 │   ├── shaders/         # The pinned shader set: the desktop's passes as committed SPIR-V.
@@ -800,6 +802,10 @@ tairix/
 │   │                    #   two screensavers in `screensavers/`.
 │   ├── wgsl/            # WGSL shader front end: source to SPIR-V.
 │   ├── window/          # Window-channel protocol engine.
+│   ├── wlan/            # The pure IEEE 802.11 engine: elements, RSN, the handshakes,
+│   │                    #   SAE, network selection, the station engine.
+│   ├── wlanchan/        # Wi-Fi radio control-channel driver side (wlanchan-v1 server).
+│   ├── wlanclient/      # The wireless service's one client (wlan-v1) and its wording.
 │   ├── writeback/       # Shared filesystem write-back core: dirty set, bound, commit window.
 │   └── xml/             # Shared fail-closed XML element scanner.
 │
@@ -807,6 +813,11 @@ tairix/
 │   ├── system/          # Long-running system services.
 │   │   ├── init/        # PID 1.
 │   │   ├── devmgr/      # Device manager: hardware-tree match + driver autoload.
+│   │   ├── drvhost/     # Driver host: loads, verifies and lifecycles signed drivers.
+│   │   ├── sysinfod/    # System Information service: the sysinfo API's dispatcher.
+│   │   ├── journald/    # Journal service: admits system-log records and commits them.
+│   │   ├── seatmgr/     # Seat manager: sole CAP_SEAT_ADMIN holder, seat switch/revoke.
+│   │   ├── fontd/       # Font service: the sandboxed glyph rasteriser over FONT_ENDPOINT.
 │   │   ├── audiod/      # Audio mixer/router: sole holder of CAP_AUDIO_DEVICE.
 │   │   ├── soundd/      # Cue authority: plays the desktop's sounds.
 │   │   ├── confd/       # App-data service: the per-app settings store.
@@ -817,8 +828,12 @@ tairix/
 │   ├── session/         # Authentication and session bring-up.
 │   │   ├── login/       # Session authority: text login + the graphical round.
 │   │   └── greeter/     # Graphical login screen (falls back to the text login).
-│   ├── shell/           # Command-line shells.
-│   │   └── shell/       # Default POSIX-ish shell with job control.
+│   ├── shell/           # Command-line shells and the system's own terminal tools.
+│   │   ├── elsh/        # Default POSIX-ish shell with job control.
+│   │   ├── log/         # The system log's reader, renderer and verifier.
+│   │   ├── servicectl/  # Service runtime control over the service-control endpoint.
+│   │   ├── sysinfo/     # The System Information API's terminal client.
+│   │   └── users/       # Interactive account administration (users_admin).
 │   ├── gui/             # Graphical desktop components.
 │   │   ├── wm/          # Compositing window manager.
 │   │   ├── taskbar/     # Desktop icon bar: launchers + per-application slots.
@@ -829,6 +844,7 @@ tairix/
 │   ├── net/             # Userland networking services.
 │   │   ├── netstack/    # The dual-stack network service (IPv4/IPv6/TCP/UDP).
 │   │   ├── discoveryd/  # Link-local service discovery (mDNS / DNS-SD).
+│   │   ├── wland/       # Wireless service: station engines, known networks, Wi-Fi policy.
 │   │   ├── smbd/        # The SMB 3 file server: this computer's shared folders.
 │   │   └── smbfs/       # Network shares: SMB 3 listing, mounting and serving.
 │   ├── apps/            # Default apps. Each app is its own crate, but for:
@@ -884,6 +900,7 @@ tairix/
 ├── tests/               # Cross-crate / integration tests only.
 │   ├── fuzzseed/        #   Shared host test-support (PRNG seed, budgets).
 │   ├── integration/     #   Cross-crate / end-to-end (QEMU) test crates.
+│   ├── wlanap/          #   Simulated Wi-Fi access points and radio the tests join.
 │   └── SECURITY.md      #   Binding adversarial-test charter.
 │                        # Per-crate unit tests live in `src/` next to code.
 │
@@ -1768,6 +1785,7 @@ You are not exempt from any rule above. In addition:
     | I2C: the shared-memory transfer protocol, target channels, the BSC and DesignWare/LPSS controllers, HID over I2C | `plans/I2C.md` |
     | ACPI's namespace: the namespace node, region access, the AML interpreter bus driver, device publication from `_CRS`/`_DSM`/`_PRT`, power-off and events | `plans/ACPI.md` |
     | Networking: the IPv4/IPv6 stack, sockets, transports, multicast, NIC drivers, offloads | `plans/NETWORK.md` |
+    | Wi-Fi: the 802.11 engine (`lib/wlan`) and its RSNA and SAE cryptography, the `wlanchan-v1` radio channel, the `wland` service with its known-network store, policy and authority, `wlan-v1` and `lib/wlanclient`, the `wifi` command, the desktop's Wi-Fi panel and the Settings *Wi-Fi* pane, the stack following a link that moves between networks, private addresses, the SDIO host and `sdio-v1`, the CYW43455/43456 driver, and a driver bundle's firmware | `plans/WIRELESS.md` |
     | Network discovery/inventory/mapping: `netmap.app`, and the neighbour-cache, routing-table/gateway and traceroute ICMP-error read seams it adds to the stack | `plans/NETMAP.md` |
     | Dynamic address configuration: the DHCPv4 client (RFC 2131/2132) engine and its stack integration | `plans/DHCP.md` |
     | The interactive network terminal client: the `telnet` command, its Network Virtual Terminal option negotiation, and the terminal relay | `plans/TELNET.md` |
@@ -2006,6 +2024,11 @@ never by vendor (§8): the namespace is `/System/Drivers/<class>[_<subtype>]/`
 `/System/Drivers/bus_usb/broadcom_chip_1234/<driver>` is correct, while
 `/System/Drivers/broadcom_usb/broadusb1234` (vendor as a namespace segment) is a
 defect.
+
+A driver bundle that runs proprietary device firmware carries it in a
+`Firmware/` directory beside its `Run`. The store takes only `Run` for an image,
+and serves a driver the files of the bundle it was loaded from alone, each
+pinned by size and SHA-256 in the driver's own crate (`plans/WIRELESS.md` §9).
 
 ### 16.3 `/Users`, `/Storage`
 

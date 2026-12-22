@@ -212,6 +212,7 @@ extern "C" {
 #define TAIRIX_SYS_FS_LEASE 185u
 #define TAIRIX_SYS_FS_LEASE_QUERY 186u
 #define TAIRIX_SYS_FS_LEASE_BREAKS 187u
+#define TAIRIX_SYS_IRQ_REARM 188u
 
 /* The timeout_ns, or call_post() deadline_ns, that never elapses: the wait
 * lasts until it is answered. */
@@ -871,6 +872,8 @@ typedef struct tairix_lease_break_record {
 #define TAIRIX_NOTICE_PAYLOAD_LEN_CONFIGURATION 8u
 #define TAIRIX_NOTICE_TOPIC_SERVICES 10u
 #define TAIRIX_NOTICE_PAYLOAD_LEN_SERVICES 8u
+#define TAIRIX_NOTICE_TOPIC_WIRELESS 11u
+#define TAIRIX_NOTICE_PAYLOAD_LEN_WIRELESS 24u
 
 /* latency_watch() — declare the calling thread's interactive frame budget in
 * nanoseconds. Returns the budget actually armed: the value clamped up to
@@ -1095,6 +1098,7 @@ uint64_t tairix_sys_ntlm_verify(void * a0, uintptr_t a1, void * a2, uintptr_t a3
 int32_t tairix_sys_fs_lease(uint32_t a0, uint32_t a1);
 uint64_t tairix_sys_fs_lease_query(uint32_t a0, void * a1, uintptr_t a2);
 uint64_t tairix_sys_fs_lease_breaks(void * a0, uintptr_t a1);
+int32_t tairix_sys_irq_rearm(uint64_t a0);
 
 #ifdef __cplusplus
 } /* extern "C" */

@@ -36,6 +36,8 @@ in-place evolutions it makes are ordinary pre-release changes (§2.13).
 | N17 | Receive-path cost: interrupt masking, no per-frame RPC, an SPSC ring, the receive pre-filter | done |
 | N18 | GENET offloads; reverse (`PTR`) resolution | done |
 | N19 | The loopback interface: `127.0.0.0/8`, `::1` and every packet to the host's own addresses; loopback and own-address sources refused off the wire | done |
+| N20 | RFC 7217 stable-privacy interface identifiers: an opaque identifier per prefix and network, keyed by an installation secret, in place of the hardware address's EUI-64 | planned |
+| N21 | RFC 5227 address conflict detection: an IPv4 address probed before use and defended after, a DHCPv4 lease found in use declined | planned |
 
 ## 0. Scope and decisions (binding for this plan)
 
@@ -114,9 +116,10 @@ in-place evolutions it makes are ordinary pre-release changes (§2.13).
 - **Not in this plan:** DNS resolution, DHCP, address-management
   *policy* services beyond the stack's own RFC 4862 SLAAC and static
   configuration, the HTTP client library (§16.4 networking class — a
-  later consumer of the socket ABI), firewalling/NAT policy engines, and
-  Wi-Fi/802.11 drivers. Each is a future plan that consumes the seams
-  this plan fixes; none is speculated here (§2.3/§2.4).
+  later consumer of the socket ABI), and firewalling/NAT policy engines.
+  Each is a future plan that consumes the seams this plan fixes; none is
+  speculated here (§2.3/§2.4). Wi-Fi is `plans/WIRELESS.md`: its radios
+  serve this plan's `netchan-v1` unchanged in shape.
 
 ## 1. The gap this plan closes (and the bar it is held to)
 
@@ -130,7 +133,9 @@ architect:
 - **Correctness over shortcuts.** TCP is implemented to the modern RFC
   line (RFC 9293 core; RFC 6298 RTO; RFC 5681/6582 congestion control
   with CUBIC as the default policy behind a pluggable trait; RFC 7323
-  window scaling + timestamps; RFC 2018 SACK; RFC 6864 IPv4 ID rules;
+  window scaling + timestamps, counted from a per-connection offset;
+  RFC 2018 SACK; RFC 6864 and RFC 7739 identification, per-flow counters
+  under a key redrawn on each new attachment;
   RFC 8200/4443/4861/4862 for IPv6/ICMPv6/ND/SLAAC; RFC 3810/2236 for
   MLDv2/IGMPv2 group membership). Where an RFC's MUST conflicts with a
   charter rule, the charter wins and the divergence is documented (§16.7
@@ -1704,8 +1709,9 @@ but its QEMU verticals are β-2.
   reload path); `set_member_link`/`advance_bonds` drive `lib/net::bond`,
   sync the bond's aggregate link, and emit a gratuitous announcement on
   `PathChanged` tagged by the newly-selected member; egress is routed to
-  the flow-selected member (`egress_member`), fail-closed when no member is
-  eligible. Every transition is audited, on the transition itself rather
+  the flow-selected member, fail-closed when no member is eligible, and a
+  batch tagged by a member that has since stopped carrying the bond's traffic
+  leaves by the member that does (`channel_for`). Every transition is audited, on the transition itself rather
   than on whether an announcement came of it (`BOND_CONFIG_APPLIED`/
   `BOND_CONFIG_REFUSED` 16_017/16_018, `BOND_FAILOVER` 16_019, `BOND_UP`
   16_026, `BOND_DOWN` 16_027 at `Warn`): a bond holding no announceable
@@ -2659,6 +2665,45 @@ closed by N18 above.
   interface kind, so the switchboard's network report and `netmap` pass over
   `lo`, which is always up and reaches no other computer.
 
+### N20 — stable-privacy interface identifiers
+
+RFC 8064 retires the EUI-64 identifier for stable addresses: it carries the
+hardware address into every global address, so any server the host reaches
+can follow it from network to network. A Wi-Fi network joined from its own
+private address (`plans/WIRELESS.md` §0) already forms its EUI-64 from that
+per-network address; a wire, or a network joined from the hardware address,
+does not.
+
+- The identifier is RFC 7217's `F(Prefix, Net_Iface, Network_ID,
+  DAD_Counter, secret_key)`, computed by the service over `lib/crypto`
+  (HMAC-SHA256) and handed to the engine per prefix, so `lib/net` still
+  hashes no secret: the address engine asks an injected source for each
+  prefix's identifier, and a duplicate found advances `DAD_Counter` up to
+  `IDGEN_RETRIES` (RFC 7217 §6).
+- The secret is the installation's, persisted where the service alone reads
+  it, so an address is stable on one network across reboots; `Net_Iface` is
+  the device's own hardware address and `Network_ID` the attachment's network
+  identity where the device knows it.
+- The link-local address follows the same rule.
+
+### N21 — address conflict detection
+
+An IPv4 address is in use by the time its holder announces it, and nothing
+yet checks that no other host holds it. RFC 5227 closes that, and RFC 2131
+§4.4.1 asks a DHCP client to check its offer the same way.
+
+- **Probe before use.** A new address — static or leased — is probed with
+  `PROBE_NUM` ARP probes from `0.0.0.0` (RFC 5227 §2.1.1), `PROBE_WAIT` /
+  `PROBE_MIN`–`PROBE_MAX` apart, and used only once none drew an answer; a
+  conflict refuses it, and a leased one is declined (`DHCPDECLINE`) and
+  acquisition restarts after `RATE_LIMIT_INTERVAL` when conflicts recur.
+- **Announce, then defend.** `ANNOUNCE_NUM` announcements follow; a conflict
+  seen later is defended once within `DEFEND_INTERVAL` and the address given
+  up on a second (§2.4).
+- The probing is the engine's, timed by `advance` and held while the link is
+  down like every other counting engine; a rejoin re-probes before it
+  announces.
+
 ## 5. Observability: `info:` / `state:` / `stats:` for every interface
 
 Every network interface `netstack` manages is a first-class resource,
@@ -2936,8 +2981,8 @@ changes (§17.4 — the seam is the contract).
   router, until a dedicated plan says otherwise).
 - No TLS (already curated under `lib/crypto`/§16.4; it fronts sockets,
   it is not part of the stack).
-- No Wi-Fi/802.11, no non-Ethernet link layers — new drivers serve the
-  same seam later, as the Pi 4B's GENET MAC already does (N14).
+- No non-Ethernet link layers — a new driver serves the same seam, as the
+  Pi 4B's GENET MAC (N14) and the Wi-Fi radios (`plans/WIRELESS.md`) do.
 - No kernel-resident fast path: if profiling ever motivates one, that
   is a design conflict to raise (§15.7), not a quiet migration.
 - No DNS-over-TLS / DNS-over-HTTPS, no DNSSEC, and no EDNS0 — the stub

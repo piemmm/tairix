@@ -347,6 +347,22 @@ fn a_button_restating_its_content_says_whether_it_changed() {
     assert_eq!(button.content(), &ButtonContent::Label("Paused".into()));
 }
 
+#[test]
+fn a_remembered_width_follows_the_label_and_the_face() {
+    let theme = Theme::dark();
+    let mut button = Button::labelled("Go");
+    let short = button.measured_width(Scale::ONE, &theme);
+    assert_eq!(button.measured_width(Scale::ONE, &theme), short);
+    assert!(button.set_content(ButtonContent::Label("Go somewhere further".into())));
+    let long = button.measured_width(Scale::ONE, &theme);
+    assert!(long > short, "a new label is measured afresh");
+    let double = Scale::from_percent(200).expect("valid scale");
+    assert!(
+        button.measured_width(double, &theme) > long,
+        "a larger face is measured in its own size"
+    );
+}
+
 // --- Theme switching ----------------------------------------------------
 
 #[test]

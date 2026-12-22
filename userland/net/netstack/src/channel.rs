@@ -61,6 +61,14 @@ pub trait FrameService {
     /// A device fault or a corrupt ring state as a typed [`Errno`].
     fn service(&mut self) -> Result<ServiceReport, Errno>;
 
+    /// The device's facts as they stand, read again when a report shows a new
+    /// attachment, which can change the address frames carry.
+    ///
+    /// # Errors
+    ///
+    /// A device fault or a transport failure, or the driver's typed refusal.
+    fn facts(&mut self) -> Result<DeviceFacts, Errno>;
+
     /// Whether receive progress depends on the pump ringing the doorbell.
     ///
     /// A cross-process driver has its own device interrupt and harvests into
@@ -170,6 +178,12 @@ impl<N: Net> FrameService for LocalFrameService<'_, N> {
             FrameRings::bind(self.region, self.geometry, self.class)?.with_admit(&self.filter);
         self.net
             .service(&mut rings)
+            .map_err(tairix_abi::DriverError::as_errno)
+    }
+
+    fn facts(&mut self) -> Result<DeviceFacts, Errno> {
+        self.net
+            .device_facts()
             .map_err(tairix_abi::DriverError::as_errno)
     }
 
@@ -337,6 +351,10 @@ impl<T: NetChannelTransport> FrameService for NetChannelClient<'_, T> {
 
     fn service(&mut self) -> Result<ServiceReport, Errno> {
         self.doorbell()
+    }
+
+    fn facts(&mut self) -> Result<DeviceFacts, Errno> {
+        Self::query_facts(&mut self.transport)
     }
 
     fn receive_needs_doorbell(&self) -> bool {

@@ -54,7 +54,12 @@ pub(crate) fn bring_up(
     // A virtio-MMIO transport signals by level until its status is acknowledged.
     let armed = board::lines()
         .ok_or(Step::Lines)?
-        .bind(line, Some(Trigger::Level), caller.process())
+        .bind(
+            line,
+            Some(Trigger::Level),
+            caller.process(),
+            alloc::vec::Vec::new(),
+        )
         .map_err(|why| Failure::With(Step::LineArm, why))?;
     note("virtio-qemu: device line armed on the published table");
     Ok((provision.transport, armed))

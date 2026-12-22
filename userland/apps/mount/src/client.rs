@@ -478,7 +478,7 @@ mod tests {
     use tairix_netshare::{Error as ShareError, Mounted};
     use tairix_procinfo::{Caller, Transport};
     use tairix_util::output::Output;
-    use tairix_util::secret::{SecretRefusal, WipedBuf};
+    use tairix_util::secret::{SecretFileRefusal, SecretRefusal, WipedBuf};
 
     /// An in-memory `sysinfod` answering the mount and view lists from a
     /// fixture, decoding the request as the real service does.
@@ -678,7 +678,7 @@ mod tests {
         detached: RefCell<Vec<[u8; 16]>>,
         user: Option<u32>,
         may_mount: bool,
-        file: Result<Vec<u8>, CredentialsFileError>,
+        file: Result<Vec<u8>, SecretFileRefusal>,
         filed: RefCell<Vec<String>>,
         own: Result<Option<String>, Errno>,
         typed: Result<Vec<u8>, SecretRefusal>,
@@ -701,7 +701,7 @@ mod tests {
                 detached: RefCell::new(Vec::new()),
                 user: Some(1000),
                 may_mount: true,
-                file: Err(CredentialsFileError::Io(Errno::NotFound)),
+                file: Err(SecretFileRefusal::Io(Errno::NotFound)),
                 filed: RefCell::new(Vec::new()),
                 own: Ok(Some(String::from("ada"))),
                 typed: Ok(b"typed".to_vec()),
@@ -851,7 +851,7 @@ mod tests {
     /// The mounter's sign-in too: its credentials file, the caller's own
     /// account, and what its terminal answers.
     impl SignInSeam for MemMounter {
-        fn credentials_file(&self, path: &str) -> Result<WipedBuf, CredentialsFileError> {
+        fn credentials_file(&self, path: &str) -> Result<WipedBuf, SecretFileRefusal> {
             self.filed.borrow_mut().push(String::from(path));
             self.file.clone().map(WipedBuf::new)
         }
@@ -1656,16 +1656,16 @@ mod tests {
     fn a_refused_credentials_file_is_said_and_nothing_is_asked() {
         for (file, why) in [
             (
-                Err(CredentialsFileError::Refused(CredentialsError::Exposed)),
-                CredentialsFileError::Refused(CredentialsError::Exposed),
+                Err(SecretFileRefusal::Exposed),
+                CredentialsFileError::Read(SecretFileRefusal::Exposed),
             ),
             (
                 Ok(b"username=ada\npassword\n".to_vec()),
                 CredentialsFileError::Refused(CredentialsError::Line(2)),
             ),
             (
-                Err(CredentialsFileError::Io(Errno::PermissionDenied)),
-                CredentialsFileError::Io(Errno::PermissionDenied),
+                Err(SecretFileRefusal::Io(Errno::PermissionDenied)),
+                CredentialsFileError::Read(SecretFileRefusal::Io(Errno::PermissionDenied)),
             ),
         ] {
             let mounter = MemMounter {
@@ -1695,7 +1695,7 @@ mod tests {
     #[test]
     fn an_unattested_credentials_file_exits_as_a_failed_attestation() {
         let mounter = MemMounter {
-            file: Err(CredentialsFileError::Unattested(Errno::NotSupported)),
+            file: Err(SecretFileRefusal::Unattested(Errno::NotSupported)),
             ..MemMounter::attaching("x")
         };
         let (outcome, _, _) = ran(

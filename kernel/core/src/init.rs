@@ -2393,7 +2393,7 @@ fn run_phases<A: KernelArch>(
         .install_irq_dispatch(&state.irq)
         .map_err(InitError::InterruptController)?;
     // Before any line can fire: its fires name the waiters a wake reaches.
-    crate::waitq::install_irq_lines(&state.irq);
+    crate::waitq::install_irq_lines(&state.irq, state.irq_controller, audit_sink);
     let routing = state.arch.route_interrupts(
         state.dma_translation,
         scheduler_config.cpus,

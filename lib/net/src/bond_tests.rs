@@ -406,3 +406,29 @@ fn the_key_decides_which_member_a_chosen_flow_selects() {
         .count();
     assert_eq!(moved, 64, "a different key left a flow hash unchanged");
 }
+
+#[test]
+fn only_the_members_on_the_path_carry_the_bond_s_traffic() {
+    let mut b = bond(BondMode::ActiveBackup, None);
+    for name in ["eth0", "eth1", "eth2"] {
+        b.add_member(member(name)).unwrap();
+    }
+    bring_up(&mut b, "eth0", 0);
+    bring_up(&mut b, "eth1", 0);
+    assert!(b.carries(member("eth0")), "the active member");
+    assert!(!b.carries(member("eth1")), "a backup hears only floods");
+    assert!(!b.carries(member("eth2")), "a member with no link");
+    b.set_member_link(member("eth0"), LinkState::Down, ms(200));
+    assert!(b.carries(member("eth1")), "the path failed over");
+    assert!(!b.carries(member("eth0")));
+
+    let mut b = bond(BondMode::Balance, None);
+    for name in ["eth0", "eth1", "eth2"] {
+        b.add_member(member(name)).unwrap();
+    }
+    bring_up(&mut b, "eth0", 0);
+    bring_up(&mut b, "eth1", 0);
+    assert!(b.carries(member("eth0")) && b.carries(member("eth1")));
+    assert!(!b.carries(member("eth2")), "not yet eligible");
+    assert!(!b.carries(member("eth9")), "not enrolled");
+}

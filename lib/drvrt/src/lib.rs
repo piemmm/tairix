@@ -32,9 +32,10 @@
 //! # Fail-closed
 //!
 //! The crate is `no_std`, and the grant table is a fixed-capacity array sized
-//! by [`MAX_GRANTS`]. The one allocation is the record a DMA carve's free goes
+//! by [`MAX_GRANTS`]. It allocates the record a DMA carve's free goes
 //! through, shared by every slab the host carves, so a slab reaches nothing of
-//! the host however the host is moved, borrowed or dropped. Every error path
+//! the host however the host is moved, borrowed or dropped; and a firmware
+//! file a driver reads whole ([`RtDriverHost::read_firmware`]). Every error path
 //! denies — a missing capability, an unmappable request, a window no grant
 //! covers, a record the heap refuses, or a kernel refusal returns an error,
 //! never a fabricated pointer or a panic.
@@ -60,12 +61,13 @@
 extern crate alloc;
 
 pub mod exit;
+mod firmware;
 mod host;
 pub mod irqline;
 mod supplier;
 mod syscalls;
 
-pub use host::{GrantedResource, RtDriverHost, WindowGrant, MAX_GRANTS};
+pub use host::{local_link_address, GrantedResource, RtDriverHost, WindowGrant, MAX_GRANTS};
 pub use supplier::{refusal, Recorder, RtSupplier, Supplier, SupplierHost};
 pub use syscalls::{DmaRelease, GrantSyscalls, RtDmaRelease, RtGrantSyscalls};
 

@@ -562,3 +562,71 @@ fn builtin_set_matches_an_empty_source_and_is_the_default() {
         assert_eq!(builtin.icon(kind, FG), builtin_icon(kind, FG));
     }
 }
+
+#[test]
+fn a_wifi_signal_lights_the_fan_out_to_its_bars() {
+    use tairix_abi::wlan::signal_bars;
+
+    let shown: Vec<IconKind> = [0, 25, 50, 75, 100]
+        .map(|quality| IconKind::wifi_signal(signal_bars(quality)))
+        .to_vec();
+    assert_eq!(
+        shown,
+        [
+            IconKind::WifiSignalWeak,
+            IconKind::WifiSignalFair,
+            IconKind::WifiSignalGood,
+            IconKind::WiFi,
+            IconKind::WiFi,
+        ]
+    );
+}
+
+/// An unlit arc is the glyph's own colour at a fraction of its opacity, in
+/// the tinted glyph and in the coverage mask alike, so it reads as one hue.
+#[test]
+fn an_unlit_arc_is_faint_and_the_lit_parts_whole() {
+    let alphas: Vec<u8> = fills(&builtin_icon(IconKind::WifiSignalFair, FG))
+        .iter()
+        .map(|layer| solid(layer).a)
+        .collect();
+    assert_eq!(alphas.len(), 3, "the lit arc, the unlit arcs, the source");
+    assert_eq!(alphas[0], 255);
+    assert!(alphas[1] > 0 && alphas[1] < 128, "{}", alphas[1]);
+    assert_eq!(alphas[2], 255);
+
+    let side = 48;
+    let mask = crate::artwork::glyph_mask(IconKind::WifiSignalWeak, side).expect("mask");
+    let coverage = |y_from: u32, y_to: u32| {
+        (y_from..y_to)
+            .flat_map(|y| (0..side).map(move |x| (x, y)))
+            .filter_map(|(x, y)| mask.get(x, y))
+            .map(|pixel| pixel.a)
+            .max()
+            .unwrap_or(0)
+    };
+    // The far arc's band, above the source, is drawn faint.
+    let arcs = coverage(side / 6, side / 3);
+    assert!(arcs > 0 && arcs < 128, "{arcs}");
+    // The source's band holds it whole.
+    assert_eq!(coverage(side * 2 / 3, side * 4 / 5), 255);
+}
+
+/// A radio on and joined to nothing unlights its source too, so it is told
+/// from one joined at the weakest signal, whose source stays lit.
+#[test]
+fn a_radio_joined_to_nothing_lights_nothing() {
+    let alphas: Vec<u8> = fills(&builtin_icon(IconKind::WifiDisconnected, FG))
+        .iter()
+        .map(|layer| solid(layer).a)
+        .collect();
+    assert_eq!(alphas.len(), 2, "the arcs, the source");
+    assert!(
+        alphas.iter().all(|&alpha| alpha > 0 && alpha < 128),
+        "{alphas:?}"
+    );
+    assert_ne!(
+        builtin_icon(IconKind::WifiDisconnected, FG),
+        builtin_icon(IconKind::WifiSignalWeak, FG)
+    );
+}

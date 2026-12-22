@@ -59,6 +59,24 @@ désormais. Dans *Sound Effects*, *Play feedback when the volume changes* le
 coupe. Il ne suit pas les autres sons du bureau : il est joué au volume propre
 du périphérique, qu'ils soient activés ou non.
 
+**Wi-Fi** allume ou éteint la radio et montre à quoi elle est connectée : le
+réseau, sa sécurité, son signal et son canal, et l'adresse depuis laquelle cet
+ordinateur l'a rejoint. Il liste les réseaux à portée. Un réseau mémorisé ou
+ouvert est rejoint aussitôt ; un réseau qui demande une phrase secrète ouvre
+une ligne pour elle en dessous — saisissez-la et appuyez sur *Join* ou `Enter`,
+ou sur `Escape` pour la fermer. *Join Other Network…* rejoint un réseau qui ne
+montre pas son nom. *KNOWN NETWORKS* choisit l'un des réseaux que cet
+ordinateur mémorise et règle s'il est rejoint de lui-même et depuis une adresse
+créée pour lui seul ; *Forget This Network…* demande avant d'en oublier un. Ces
+changements valent aussitôt pour quiconque est devant cet ordinateur, sauf si
+un administrateur les a réservés aux administrateurs ; une commande que vous ne
+pouvez pas utiliser est affichée mais ne peut pas être modifiée.
+*THIS COMPUTER* réunit les réglages de l'administrateur — qui peut changer le
+Wi-Fi, le pays dont il suit les règles radio, et si un réseau nouveau pour la
+machine est rejoint depuis une adresse privée —, qui attendent *Apply* et
+demandent un compte autorisé à les changer. La commande `wifi` fait de même
+dans un shell.
+
 **Raspberry Pi** n'apparaît que si la machine en est un. On y règle le
 ventilateur du processeur, commuté par une ligne du connecteur à 40 broches :
 *Off*, *On* en permanence ou *Automatic*, qui met le ventilateur en marche dès

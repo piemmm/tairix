@@ -722,8 +722,9 @@ impl SysinfoQueryId {
     /// caller without `CAP_GPU`.
     pub const GPU_DEVICES: Self = Self(54);
 
-    /// One system service's standing: whether it is enabled and how it runs,
-    /// as one [`ServiceStanding`](crate::ServiceStanding). The request payload
+    /// One system service's standing: whether it is enabled, how it runs and
+    /// which start of it runs, as one
+    /// [`ServiceStanding`](crate::ServiceStanding). The request payload
     /// is the service's name; one the manager does not know answers
     /// [`Errno::NotFound`].
     ///
@@ -739,6 +740,17 @@ impl SysinfoQueryId {
     /// Ungated and unaudited, as [`Self::SERVICE_STATE`] is: it names services
     /// and nothing about who runs them.
     pub const SERVICE_CLASS: Self = Self(56);
+
+    /// Every Wi-Fi radio's state: one
+    /// [`WlanStatus`](crate::wlan::WlanStatus) record per radio (whether it
+    /// is on, where it stands, its latest join's outcome, and the network
+    /// it is joined to with that link's signal, channel and addresses),
+    /// paged by a [`PageRequest`].
+    ///
+    /// Requires `CAP_SYSINFO_GLOBAL` and is audited, as
+    /// [`Self::NET_INTERFACE_STATE`] is: the network a machine is joined to
+    /// and its access point's address locate it.
+    pub const NET_WIRELESS_STATE: Self = Self(57);
 
     /// Inclusive upper bound on the query identifier space in `sysinfo-v1`.
     ///
@@ -1347,6 +1359,12 @@ pub const SYSINFO_QUERIES: &[SysinfoQuerySpec] = &[
         name: "service_class",
         required_capability: None,
         audit: false,
+    },
+    SysinfoQuerySpec {
+        id: SysinfoQueryId::NET_WIRELESS_STATE,
+        name: "net_wireless_state",
+        required_capability: Some(CapabilityId::SYSINFO_GLOBAL),
+        audit: true,
     },
 ];
 

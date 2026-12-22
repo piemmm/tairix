@@ -88,6 +88,7 @@ mod program {
             );
         };
         let mut request = [0u8; IRQLINE_MAX_REQUEST];
+        let wakes = [DeviceWake::Irq(own_line)];
         // A consumer waits on each line at most once at a time, so one that
         // owns every line holds no more than a call per line.
         let service = Service::bind(
@@ -97,7 +98,7 @@ mod program {
                 max_reply: IRQLINE_MAX_REPLY,
                 per_sender: LINES,
             },
-            &[DeviceWake::Irq(own_line)],
+            &wakes,
         );
         let ended = match service {
             Ok(service) => {

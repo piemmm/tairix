@@ -37,35 +37,54 @@ use aes::Aes128;
 use aes_gcm::aead::AeadInOut;
 use aes_gcm::{Aes128Gcm, Nonce as GcmNonce};
 use cmac::Cmac;
-use hmac::Mac;
+use hmac::{EagerHash, Hmac, Mac};
 use poly1305::Poly1305;
 use sha1::Sha1;
 use sha2::{Sha256, Sha384, Sha512};
 
+use zeroize::Zeroize;
+
 use crate::constant_time::ct_eq;
 
-/// An HMAC over `$digest` keyed with `$key`, a `[u8; $len]` that must fit the
-/// digest's block: RFC 2104 extends such a key with zeros to the block, which
-/// is the key `KeyInit::new` takes whole, so keying cannot fail. The padded
-/// copy is erased once the HMAC holds the pads derived from it.
-macro_rules! keyed_hmac {
-    ($digest:ty, $key:expr, $len:expr) => {{
-        const {
-            assert!(
-                $len <= <<hmac::Hmac<$digest> as hmac::digest::common::KeySizeUser>::KeySize as hmac::digest::typenum::Unsigned>::USIZE,
-                "an HMAC key must fit the digest's block"
-            );
-        }
-        let mut block = hmac::digest::Key::<hmac::Hmac<$digest>>::default();
-        for (slot, byte) in block.iter_mut().zip($key.iter()) {
-            *slot = *byte;
-        }
-        let mac = <hmac::Hmac<$digest> as hmac::KeyInit>::new(&block);
-        zeroize::Zeroize::zeroize(block.as_mut_slice());
-        mac
-    }};
+/// An HMAC over `D` keyed with `key` of any length, as RFC 2104 keys it: a
+/// key longer than the digest's block is hashed down first, and the key is
+/// then extended with zeros to the block, which is the key `KeyInit::new`
+/// takes whole, so keying cannot fail. The block-sized copy is erased once
+/// the HMAC holds the pads derived from it.
+pub(crate) fn hmac_keyed<D: EagerHash>(key: &[u8]) -> Hmac<D> {
+    let mut block = hmac::digest::Key::<Hmac<D>>::default();
+    if key.len() <= block.len() {
+        block[..key.len()].copy_from_slice(key);
+    } else {
+        let mut hashed = D::digest(key);
+        let len = hashed.len().min(block.len());
+        block[..len].copy_from_slice(&hashed[..len]);
+        hashed.as_mut_slice().zeroize();
+    }
+    let mac = <Hmac<D> as hmac::KeyInit>::new(&block);
+    block.as_mut_slice().zeroize();
+    mac
 }
-pub(crate) use keyed_hmac;
+
+/// Fill `out` block by block from `keyed`: block `n`, numbered from `first`,
+/// is the HMAC of what `feed` absorbs for `n`, the last block cut to fit;
+/// each is erased once copied out. The counter-mode KDFs differ only in what
+/// they feed.
+pub(crate) fn hmac_blocks<D: EagerHash>(
+    keyed: &Hmac<D>,
+    out: &mut [u8],
+    first: u32,
+    mut feed: impl FnMut(&mut Hmac<D>, u32),
+) {
+    let width = <Hmac<D> as hmac::digest::OutputSizeUser>::output_size();
+    for (number, chunk) in (first..).zip(out.chunks_mut(width)) {
+        let mut mac = keyed.clone();
+        feed(&mut mac, number);
+        let mut block = mac.finalize().into_bytes();
+        chunk.copy_from_slice(&block[..chunk.len()]);
+        block.as_mut_slice().zeroize();
+    }
+}
 
 /// Emit the key/tag types, one-shot, multi-part, and verifying entry points
 /// for one HMAC instantiation.
@@ -118,7 +137,7 @@ macro_rules! hmac_variant {
         /// arbitrary fixed-size scratch bound.
         #[must_use]
         pub fn $parts(key: &$key_ty, parts: &[&[u8]]) -> $tag_ty {
-            let mut mac = keyed_hmac!($digest, key, $key_len);
+            let mut mac = hmac_keyed::<$digest>(key);
             for part in parts {
                 mac.update(part);
             }
@@ -253,8 +272,17 @@ pub type AesGmacNonce = [u8; AES_GMAC_NONCE_LEN];
 /// Compute the AES-128-CMAC (RFC 4493) of `data` under `key`.
 #[must_use]
 pub fn aes128_cmac(key: &Aes128MacKey, data: &[u8]) -> AesMacTag {
+    aes128_cmac_parts(key, &[data])
+}
+
+/// Compute the AES-128-CMAC of the concatenation of `parts` under `key`,
+/// feeding each part in turn rather than copying them into one buffer.
+#[must_use]
+pub fn aes128_cmac_parts(key: &Aes128MacKey, parts: &[&[u8]]) -> AesMacTag {
     let mut mac = <Cmac<Aes128> as cmac::KeyInit>::new(key.into());
-    mac.update(data);
+    for part in parts {
+        mac.update(part);
+    }
     mac.finalize().into_bytes().into()
 }
 

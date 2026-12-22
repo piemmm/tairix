@@ -1,21 +1,20 @@
 //! How a device the kernel drives itself — a bootstrap-floor disk — takes its
-//! interrupt: bound to the kernel's process, configured and armed, then
-//! waited on.
+//! interrupt: bound to the kernel's process with the drivers that may share
+//! its line, configured and armed, then waited on.
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
+use tairix_abi::driver::mmio::RegisterBlock;
 use tairix_abi::driver::timing::{CompletionWait, Delay};
 use tairix_abi::driver::CompletionSignal;
-use tairix_abi::{HwNode, HwResourceKind, IrqHandle};
+use tairix_abi::{HwNode, HwResourceKind, IrqHandle, IrqQuiesce, MmioMapper, RegisterWindow};
 use tairix_kernel_core::waitq::deadline_for;
 use tairix_kernel_core::{park_until, wait_now_ns, FallbackPark, IrqParkWaiter};
-use tairix_kernel_irq::{IrqController, IrqTable, LineWait, Trigger};
+use tairix_kernel_irq::{IrqController, IrqTable, LineWait, Quiesce, Sharer, Trigger};
 use tairix_kernel_sec::captable::ProcessId;
 use tairix_log::Sink;
-
-/// Longest silence a host-opened floor device's completion wait tolerates
-/// before failing the operation closed, in nanoseconds: a controller signals
-/// every operation it starts well inside it, so a wait that elapses with no
-/// interrupt at all means the controller or its routing is dead.
-const SILENCE_BUDGET_NS: u64 = 2_000_000_000;
+use tairix_sync::SpinLock;
 
 /// The one wired interrupt line `node` states, and how it signals.
 ///
@@ -44,6 +43,71 @@ pub fn node_line(node: &HwNode) -> Result<(u32, Trigger), &'static str> {
     Ok((number, trigger))
 }
 
+/// A device another node wires to the line `node_line` gave, which may share
+/// it with the kernel: its node, and the interrupt quiesce it states inside a
+/// register window of its own. `None` for a node not on the line, or one
+/// stating no quiesce inside its own windows, which may not.
+#[must_use]
+pub fn line_sharer(other: &HwNode, line: u32) -> Option<(u32, IrqQuiesce)> {
+    let resources = other.resources();
+    let wired = resources.iter().any(|resource| {
+        resource.kind() == Some(HwResourceKind::Irq)
+            && !resource.is_message()
+            && resource.spans(u64::from(line), 1)
+    });
+    if !wired {
+        return None;
+    }
+    let quiesce = resources
+        .iter()
+        .find_map(|resource| resource.quiesce().ok())?;
+    resources
+        .iter()
+        .any(|resource| {
+            resource.kind() == Some(HwResourceKind::Mmio) && resource.spans(quiesce.address, 4)
+        })
+        .then_some((other.id(), quiesce))
+}
+
+/// Map each of `candidates` ([`line_sharer`]) through `map`, as the drivers
+/// the kernel lets share its line: the one register each quiesce writes,
+/// whatever the size of its device's window. One whose register cannot be
+/// mapped cannot be silenced, and so does not share.
+#[must_use]
+pub fn map_sharers(candidates: &[(u32, IrqQuiesce)], map: &dyn MmioMapper) -> Vec<Sharer> {
+    candidates
+        .iter()
+        .filter_map(|&(node, quiesce)| {
+            let register = map.map_window(quiesce.address, 4).ok()?;
+            Some(Sharer {
+                node,
+                quiesce: Box::new(MappedQuiesce {
+                    register: SpinLock::new(register),
+                    value: quiesce.value,
+                }),
+            })
+        })
+        .collect()
+}
+
+/// A sharing driver's device, silenced through a kernel mapping of the
+/// register its node's quiesce names.
+struct MappedQuiesce {
+    register: SpinLock<RegisterWindow>,
+    value: u32,
+}
+
+impl Quiesce for MappedQuiesce {
+    fn apply(&self) {
+        let register = self.register.lock();
+        // Read back, so the device has taken the write before the line is
+        // unmasked; a register that refuses either is one the device left.
+        let _ = register
+            .write32(0, self.value)
+            .and_then(|()| register.read32(0));
+    }
+}
+
 /// A host-opened floor driver's completion wait: parked on its device's line,
 /// its timed waits parked until their deadlines and spun only where the
 /// scheduler cannot park the caller.
@@ -62,14 +126,26 @@ impl FloorCompletion {
 }
 
 impl CompletionWait for FloorCompletion {
-    fn await_irq(&self) -> CompletionSignal {
-        self.waiter.await_completion(SILENCE_BUDGET_NS).into()
+    fn await_irq(&self, budget_ns: u64) -> CompletionSignal {
+        self.waiter.await_completion(budget_ns).into()
+    }
+
+    fn serviced(&self) {
+        self.waiter.serviced();
+    }
+
+    fn idle(&self) {
+        self.waiter.idle();
+    }
+
+    fn active(&self) {
+        self.waiter.active();
     }
 }
 
 impl Delay for FloorCompletion {
     fn delay_us(&self, us: u32) {
-        let span_ns = u64::from(us) * 1_000;
+        let span_ns = u64::from(us) * tairix_abi::time::NANOS_PER_MICRO;
         let parked =
             wait_now_ns().is_some_and(|now| park_until(deadline_for(now, span_ns)).is_ok());
         if !parked {
@@ -78,7 +154,7 @@ impl Delay for FloorCompletion {
     }
 
     fn now_us(&self) -> u64 {
-        wait_now_ns().map_or(0, |ns| ns / 1_000)
+        wait_now_ns().map_or(0, |ns| ns / tairix_abi::time::NANOS_PER_MICRO)
     }
 }
 
@@ -94,9 +170,10 @@ pub struct LineHost {
 }
 
 impl LineHost {
-    /// Bind `line` to `owner` and arm it, first making it signal by `trigger`
-    /// where it is wired; a message-signalled line has none. A line that
-    /// cannot be armed is unbound again.
+    /// Bind `line` to `owner` with the drivers of `sharers` free to join it,
+    /// and arm it, first making it signal by `trigger` where it is wired; a
+    /// message-signalled line has none. A line that cannot be armed is
+    /// unbound again.
     ///
     /// # Errors
     ///
@@ -106,10 +183,11 @@ impl LineHost {
         line: u32,
         trigger: Option<Trigger>,
         owner: ProcessId,
+        sharers: Vec<Sharer>,
     ) -> Result<ArmedLine, &'static str> {
         let handle = self
             .table
-            .bind_exclusive(line, owner)
+            .bind_kernel(line, owner, sharers)
             .map_err(|_| "floor: bind the device line")?
             .handle;
         // The trigger is configured while the line is still masked.
@@ -175,8 +253,9 @@ mod tests {
     use tairix_kernel_irq::{IrqController, IrqTable, MaskError, Trigger};
     use tairix_kernel_sec::captable::ProcessId;
 
-    use super::{node_line, FloorCompletion, LineHost};
-    use crate::test_support::NullSink;
+    use super::{line_sharer, map_sharers, node_line, FloorCompletion, LineHost};
+    use crate::test_support::{NoRegisters, NullSink, RegisterFile};
+    use tairix_abi::IrqQuiesce;
 
     const OWNER: ProcessId = ProcessId(7);
     const LINE: u32 = 5;
@@ -228,7 +307,9 @@ mod tests {
     #[test]
     fn a_wired_line_is_configured_before_it_is_armed() {
         let (host, recorder) = host(false);
-        let armed = host.bind(LINE, Some(Trigger::Level), OWNER).unwrap();
+        let armed = host
+            .bind(LINE, Some(Trigger::Level), OWNER, Vec::new())
+            .unwrap();
         assert_eq!(*recorder.calls.lock().unwrap(), ["level", "rearm"]);
         assert_eq!(
             host.table.lookup(armed.handle()).map(|entry| entry.owner),
@@ -239,15 +320,17 @@ mod tests {
     #[test]
     fn a_message_signalled_line_is_armed_with_no_trigger() {
         let (host, recorder) = host(false);
-        host.bind(LINE, None, OWNER).unwrap();
+        host.bind(LINE, None, OWNER, Vec::new()).unwrap();
         assert_eq!(*recorder.calls.lock().unwrap(), ["rearm"]);
     }
 
     #[test]
     fn a_line_that_cannot_be_armed_is_unbound_again() {
         let (host, _) = host(true);
-        assert!(host.bind(LINE, Some(Trigger::Level), OWNER).is_err());
-        assert!(host.table.bind_exclusive(LINE, OWNER).is_ok());
+        assert!(host
+            .bind(LINE, Some(Trigger::Level), OWNER, Vec::new())
+            .is_err());
+        assert!(host.table.bind_kernel(LINE, OWNER, Vec::new()).is_ok());
     }
 
     fn node_with(resources: &[HwResource]) -> HwNode {
@@ -295,6 +378,77 @@ mod tests {
         }
     }
 
+    const SHARER: u32 = 4;
+    const SHARER_WINDOW: u64 = 0xFE30_0000;
+
+    /// The node of a device on `line` stating its quiesce at `address`.
+    fn sharer_on(line: u64, address: u64) -> HwNode {
+        let mut node = HwNode::new(SHARER, 0, HwDeviceClass::Bus);
+        for resource in [
+            HwResource::mmio(SHARER_WINDOW, 0x100),
+            HwResource::irq_at(line, 0),
+            HwResource::irq_quiesce(IrqQuiesce { address, value: 0 }),
+        ] {
+            node.push_resource(resource).expect("room");
+        }
+        node
+    }
+
+    #[test]
+    fn a_device_on_the_line_stating_a_quiesce_in_its_own_window_may_share_it() {
+        let shares = line_sharer(&sharer_on(126, SHARER_WINDOW + 0x38), 126);
+        assert_eq!(
+            shares,
+            Some((
+                SHARER,
+                IrqQuiesce {
+                    address: SHARER_WINDOW + 0x38,
+                    value: 0
+                }
+            ))
+        );
+        assert_eq!(
+            line_sharer(&sharer_on(127, SHARER_WINDOW + 0x38), 126),
+            None,
+            "another line"
+        );
+        assert_eq!(
+            line_sharer(&sharer_on(126, 0xFE40_0038), 126),
+            None,
+            "a quiesce outside its own windows is another device's register"
+        );
+        let mut silent = HwNode::new(SHARER, 0, HwDeviceClass::Bus);
+        silent
+            .push_resource(HwResource::irq_at(126, 0))
+            .expect("room");
+        assert_eq!(
+            line_sharer(&silent, 126),
+            None,
+            "nothing to silence it with"
+        );
+    }
+
+    #[test]
+    fn a_mapped_sharer_is_silenced_by_writing_its_quiesce_in_its_window() {
+        let candidate = line_sharer(&sharer_on(126, SHARER_WINDOW + 0x38), 126).unwrap();
+        let registers = RegisterFile::new(SHARER_WINDOW, 0x100, 0xFFFF_FFFF);
+        let sharers = map_sharers(&[candidate], &registers);
+        assert_eq!(sharers.len(), 1);
+        assert_eq!(sharers[0].node, SHARER);
+        assert_eq!(
+            registers.asked(),
+            [(SHARER_WINDOW + 0x38, 4)],
+            "its one register mapped, not its window"
+        );
+        sharers[0].quiesce.apply();
+        assert_eq!(registers.word(0x38), 0, "the signal enables cleared");
+        assert_eq!(registers.word(0x34), 0xFFFF_FFFF, "and nothing beside them");
+        assert!(
+            map_sharers(&[candidate], &NoRegisters).is_empty(),
+            "a window that cannot be mapped cannot be silenced, so does not share"
+        );
+    }
+
     std::thread_local! {
         static SPUN_US: Cell<u32> = const { Cell::new(0) };
     }
@@ -308,7 +462,9 @@ mod tests {
     #[test]
     fn a_wait_that_cannot_park_is_spun() {
         let (host, _) = host(false);
-        let armed = host.bind(LINE, Some(Trigger::Level), OWNER).unwrap();
+        let armed = host
+            .bind(LINE, Some(Trigger::Level), OWNER, Vec::new())
+            .unwrap();
         let audit: &'static NullSink = &NullSink;
         let wait = FloorCompletion::new(armed.waiter(audit), record_spin);
         wait.delay_us(250);

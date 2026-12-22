@@ -80,7 +80,7 @@ use tairix_abi::{
     TERMINAL_SIZE_WIRE_LEN,
 };
 use tairix_abi_trap::raw_syscall;
-use tairix_util::secret::Wiped;
+use tairix_util::secret::{secret_file_admissible, SecretFileRefusal, Wiped, WipedBuf};
 
 #[cfg(rt_native)]
 mod start;
@@ -371,6 +371,7 @@ const NUM_IRQ_BIND: u64 = SyscallNumber::IRQ_BIND.as_u16() as u64;
 
 /// `irq_wait` syscall number (as above).
 const NUM_IRQ_WAIT: u64 = SyscallNumber::IRQ_WAIT.as_u16() as u64;
+const NUM_IRQ_REARM: u64 = SyscallNumber::IRQ_REARM.as_u16() as u64;
 
 /// `call_create` syscall number (as above).
 const NUM_CALL_CREATE: u64 = SyscallNumber::CALL_CREATE.as_u16() as u64;
@@ -1508,9 +1509,6 @@ fn park_until_ns(
     }
 }
 
-/// Nanoseconds in one microsecond — the [`ClockDelay`] conversion factor.
-const NANOS_PER_MICRO: u64 = 1_000;
-
 /// Park, off the CPU, for at least `duration_ns` nanoseconds.
 ///
 /// The runtime's one timed park, and the timed counterpart of
@@ -1571,7 +1569,7 @@ impl tairix_abi::time::MonotonicClock for ClockDelay {
 
 impl tairix_abi::Delay for ClockDelay {
     fn delay_us(&self, us: u32) {
-        park_ns(u64::from(us).saturating_mul(NANOS_PER_MICRO));
+        park_ns(u64::from(us).saturating_mul(tairix_abi::time::NANOS_PER_MICRO));
     }
 
     fn now_us(&self) -> u64 {
@@ -1579,7 +1577,7 @@ impl tairix_abi::Delay for ClockDelay {
         // microsecond resolution the `Delay` contract specifies; integer
         // division never exceeds the true reading, so the sequence stays
         // monotonically non-decreasing.
-        clock_get() / NANOS_PER_MICRO
+        clock_get() / tairix_abi::time::NANOS_PER_MICRO
     }
 }
 
@@ -3264,8 +3262,10 @@ pub fn irq_bind(line: u32) -> i64 {
 /// The kernel encodes the result as a signed register following the standard
 /// `abi-v1` convention: `0` on a fire, and a negative value is `-errno`
 /// (`Errno::TimedOut` on the deadline, `Errno::NotFound` for a forged or
-/// released handle — recover the discriminant as `-ret`). The wrapper
-/// surfaces that raw signed value and hides no error.
+/// released handle, `Errno::DeviceFault` for a quarantined line, and
+/// `Errno::Silenced`, once, when the kernel silenced the device — recover the
+/// discriminant as `-ret`). The wrapper surfaces that raw signed value and
+/// hides no error.
 #[must_use]
 #[allow(clippy::cast_possible_wrap)] // The kernel guarantees the i64 irq_wait-result encoding (0, else -errno).
 pub fn irq_wait(handle: u64, timeout_ns: u64) -> i64 {
@@ -3273,6 +3273,19 @@ pub fn irq_wait(handle: u64, timeout_ns: u64) -> i64 {
     // the handle owner-side on the far side of the trap.
     // `irq_wait` dereferences no user pointer.
     let ret = unsafe { raw_syscall(NUM_IRQ_WAIT, [handle, timeout_ns, 0, 0, 0, 0]) };
+    ret as i64
+}
+
+/// Arm the IRQ binding `handle` for its line's next fire without waiting
+/// (`SyscallNumber::IRQ_REARM`): a driver that has serviced its device says so,
+/// so a line it shares delivers another device's interrupt meanwhile. A fire
+/// not yet taken stays for the next [`irq_wait`]. Returns `0`, or `-errno`.
+#[must_use]
+#[allow(clippy::cast_possible_wrap)] // The kernel guarantees the i64 result encoding (0, else -errno).
+pub fn irq_rearm(handle: u64) -> i64 {
+    // SAFETY: as `irq_wait`: the kernel validates the handle owner-side, and
+    // no user pointer is dereferenced.
+    let ret = unsafe { raw_syscall(NUM_IRQ_REARM, [handle, 0, 0, 0, 0, 0]) };
     ret as i64
 }
 
@@ -3347,6 +3360,23 @@ pub fn cpufreq_wait(handle: i64, last_seq: u64, target: &mut CpuFreqTarget) -> i
         }
     }
     ret
+}
+
+/// A system notice topic's current payload, decoded.
+///
+/// # Errors
+///
+/// The kernel's refusal — [`Errno::NotFound`] for a topic nothing has
+/// published yet — or the payload's own refusal of what it read.
+pub fn notice(topic: NoticeTopic) -> Result<Notice, Errno> {
+    let mut buf = [0u8; NOTICE_PAYLOAD_MAX];
+    let read = notice_read(topic, &mut buf);
+    if read < 0 {
+        return Err(Errno::from_syscall(read));
+    }
+    // Narrowed rather than cast: `usize` is 32 bits on a wasm32 build.
+    let read = usize::try_from(read).map_err(|_| Errno::OutOfRange)?;
+    Notice::decode(topic, buf.get(..read).ok_or(Errno::OutOfRange)?)
 }
 
 /// Read a system notice topic's current payload
@@ -6193,6 +6223,8 @@ pub fn waitset_ctl(set: u64, op: WaitSetOp, kind: WaitSourceKind, id: u64, token
 ///
 /// The kernel's refusal: [`Errno::NotFound`] for a forged set handle or a
 /// revoked IRQ member, [`Errno::DeviceFault`] for a quarantined one,
+/// [`Errno::Silenced`] while one's device is silenced, which [`irq_wait`] on
+/// that member reports and clears,
 /// [`Errno::OutOfMemory`] when the wait's buffers are not on hand (another
 /// thread's wait on the set holds them) and the heap cannot supply more, and
 /// [`Errno::NotImplemented`] for a result the kernel never gives.
@@ -8275,6 +8307,35 @@ impl File {
     pub fn access(&self, want: Access) -> Result<(), i64> {
         errno_result(fs_access_at(self.fd, &[], want, AtFlags::EMPTY_PATH))
     }
+}
+
+/// The secret the file `path` holds, at most `most` bytes, read for the caller
+/// the kernel attests into a buffer erased when it drops. The file is judged
+/// as it was opened ([`secret_file_admissible`]), so it cannot be swapped for
+/// another between the check and the read.
+///
+/// # Errors
+///
+/// [`SecretFileRefusal`].
+pub fn read_secret_file(path: &str, most: usize) -> Result<WipedBuf, SecretFileRefusal> {
+    let uid = self_origin()
+        .map_err(|raw| SecretFileRefusal::Unattested(Errno::from_syscall(raw)))?
+        .uid();
+    let io = |raw: i64| SecretFileRefusal::Io(Errno::from_syscall(raw));
+    let file = File::open(path.as_bytes(), OpenFlags::READ).map_err(io)?;
+    secret_file_admissible(&file.stat().map_err(io)?, uid)?;
+    // One byte past the bound tells a file that fills it from one that
+    // overruns it.
+    let room = most.saturating_add(1);
+    let out_of_memory = SecretFileRefusal::Io(Errno::OutOfMemory);
+    let mut secret = WipedBuf::with_capacity(room).map_err(|_| out_of_memory)?;
+    let slot = secret.extend_zeroed(room).ok_or(out_of_memory)?;
+    let read = file.read_at(0, slot).map_err(io)?;
+    if read > most {
+        return Err(SecretFileRefusal::TooLong(most));
+    }
+    secret.truncate(read);
+    Ok(secret)
 }
 
 impl Drop for File {
@@ -11188,6 +11249,24 @@ mod tests {
         let (_, _) = capture(neg, || {
             let ret = notice_read(NoticeTopic::Desktop, &mut buf);
             assert_eq!(Errno::from_syscall(ret), Errno::NotFound);
+        });
+    }
+
+    #[test]
+    fn a_notice_is_read_and_decoded_whole_or_refused() {
+        let (number, _) = capture(0, || {
+            assert_eq!(notice(NoticeTopic::Mounts), Ok(Notice::Mounts));
+        });
+        assert_eq!(number, NUM_NOTICE_READ);
+        let (_, _) = capture(refusal(Errno::NotFound), || {
+            assert_eq!(notice(NoticeTopic::Desktop), Err(Errno::NotFound));
+        });
+        let (_, _) = capture(3, || {
+            assert_eq!(
+                notice(NoticeTopic::Desktop),
+                Err(Errno::LengthOutOfRange),
+                "a payload not the topic's length"
+            );
         });
     }
 

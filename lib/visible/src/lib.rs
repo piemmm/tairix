@@ -99,6 +99,19 @@ impl<'a> Iterator for Runs<'a, '_> {
     }
 }
 
+/// Whether `text` mixes scripts the way an impersonation needs — Latin with
+/// Cyrillic or Greek, or any mixture no stricter UTS #39 restriction level
+/// admits — so a surface can say it may not be what it looks like.
+#[must_use]
+pub fn mixes_scripts(text: &str) -> bool {
+    tairix_unicode::restriction_level(text)
+        == tairix_unicode::RestrictionLevel::MinimallyRestrictive
+}
+
+/// What every surface says of a name that [`mixes_scripts`]: that it may not
+/// be the name it looks like.
+pub const MIXED_SCRIPTS: &str = "Name mixes scripts";
+
 /// The characters [`Shown`] shows of `text`, lazily, for a surface laying
 /// them out under a budget of its own.
 pub fn shown_chars(text: &str) -> impl Iterator<Item = char> + '_ {
@@ -151,10 +164,23 @@ impl core::fmt::Write for Replacing<'_, '_> {
 mod tests {
     use alloc::string::String;
 
-    use super::{shown_char, shown_chars, Shown};
+    use super::{mixes_scripts, shown_char, shown_chars, Shown};
 
     fn shown(text: &str) -> String {
         alloc::format!("{}", Shown(text))
+    }
+
+    #[test]
+    fn a_name_mixing_latin_with_a_look_alike_script_is_flagged() {
+        assert!(mixes_scripts("H\u{043e}me"), "a Cyrillic o in a Latin name");
+        assert!(mixes_scripts("\u{0391}rcade"), "a Greek A");
+        for plain in [
+            "Home",
+            "Caf\u{e9}",
+            "\u{041c}\u{043e}\u{0441}\u{043a}\u{0432}\u{0430}",
+        ] {
+            assert!(!mixes_scripts(plain), "{plain}");
+        }
     }
 
     #[test]

@@ -23,8 +23,10 @@ const HTYPE_ETHERNET: u16 = 1;
 /// `ptype` for IPv4 protocol addresses (matches the IPv4 `EtherType`).
 const PTYPE_IPV4: u16 = 0x0800;
 
-/// Hardware-address length for Ethernet (equals [`MAC_ADDRESS_LEN`]).
-const HARDWARE_LEN: u8 = 6;
+/// Hardware-address length for Ethernet: a MAC address's.
+// Six octets fit the field's `u8` with room to spare.
+#[allow(clippy::cast_possible_truncation)]
+const HARDWARE_LEN: u8 = MAC_ADDRESS_LEN as u8;
 
 /// Protocol-address length for IPv4.
 const PROTOCOL_LEN: u8 = 4;
@@ -72,9 +74,9 @@ impl ArpPacket {
         let operation = u16::from_be_bytes([body[6], body[7]]);
         Some(Self {
             operation,
-            sender_hardware: mac(&body[8..14]),
+            sender_hardware: MacAddress::read(body, 8)?,
             sender_protocol: ipv4(&body[14..18]),
-            target_hardware: mac(&body[18..24]),
+            target_hardware: MacAddress::read(body, 18)?,
             target_protocol: ipv4(&body[24..28]),
         })
     }
@@ -113,12 +115,6 @@ impl ArpPacket {
         body[24..28].copy_from_slice(&self.target_protocol.octets());
         Some(ARP_PACKET_LEN)
     }
-}
-
-fn mac(bytes: &[u8]) -> MacAddress {
-    let mut octets = [0u8; MAC_ADDRESS_LEN];
-    octets.copy_from_slice(bytes);
-    MacAddress(octets)
 }
 
 fn ipv4(bytes: &[u8]) -> Ipv4Addr {

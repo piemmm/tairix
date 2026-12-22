@@ -354,7 +354,7 @@ fn half_open_expires_and_frees_its_slot() {
 
     // The client never completes; past the half-open timeout the slot frees.
     let later = Duration64::from_secs(30);
-    listener.advance(later, |_, _| true);
+    listener.advance(later, |_, _, _| true);
     assert_eq!(listener.half_open_len(), 0);
     assert_eq!(listener.stats().half_open_expired, 1);
 }
@@ -550,7 +550,7 @@ fn the_committed_cost_is_the_configuration_not_what_is_held() {
         priced,
         "a backlog slot is priced in"
     );
-    listener.advance(Duration64::from_secs(30), |_, _| true);
+    listener.advance(Duration64::from_secs(30), |_, _, _| true);
     assert_eq!(listener.committed_bytes(), priced, "so is its expiry");
 }
 
@@ -679,4 +679,24 @@ fn a_link_local_peer_is_a_peer_of_its_own_link_only() {
     assert_eq!(cookies.stats().cookies_rejected, 1);
     cookies.on_segment(local6, on_a, &ack, now, &secret, |_, _| true);
     assert!(cookies.accept().is_some_and(|conn| conn.peer == on_a));
+}
+
+/// The timestamp a listener's SYN-ACK to `peer` carries, answering a SYN sent
+/// at `now`.
+fn syn_ack_tsval(listener: &mut Listener, peer: Peer, now: Duration64) -> u32 {
+    let mut client = Tcb::connect(TcpConfig::default(), peer.port, LOCAL_PORT, 0x1000, now);
+    let syn = drain(&mut client, peer, now);
+    let replies = to_listener(listener, peer, &syn[0], now, &secret());
+    let reply = TcpSegment::parse(pseudo(peer), &replies[0]).expect("a SYN-ACK");
+    reply.options.timestamps.expect("timestamps offered").value
+}
+
+#[test]
+fn each_passive_open_offsets_its_timestamps_its_own_way() {
+    let mut listener = Listener::new(LOCAL_PORT, listen_config(4, 4));
+    let now = ms(9_000);
+    let a = syn_ack_tsval(&mut listener, peer(10, 0, 0, 7, 40001), now);
+    let b = syn_ack_tsval(&mut listener, peer(10, 0, 0, 8, 40001), now);
+    assert_ne!(a, 9_000, "the clock since boot is not disclosed");
+    assert_ne!(a, b, "no two connections share a clock");
 }

@@ -1143,7 +1143,7 @@ mod tests {
     use tairix_abi::{DmaCoherence, HwDeviceClass, HwMatchKey, HwNode, HwResource};
 
     use crate::discovery_test_bus::FakeBus;
-    use crate::test_support::NullSink;
+    use crate::test_support::{NoRegisters, NullSink};
 
     /// A deterministic interrupt line the interrupt-probe tests hand the
     /// `slot_irq` closure for every slot, so the emitted node carries a
@@ -1792,19 +1792,6 @@ mod tests {
             _registers: &dyn MmioMapper,
         ) -> Result<u64, DriverError> {
             Ok(self.offered)
-        }
-    }
-
-    /// Reaches no registers: the fake answers its features itself.
-    struct NoRegisters;
-
-    impl MmioMapper for NoRegisters {
-        fn map_window(
-            &self,
-            _phys_base: u64,
-            _len: usize,
-        ) -> Result<tairix_abi::RegisterWindow, tairix_abi::MmioMapError> {
-            Err(tairix_abi::MmioMapError::InvalidRegion)
         }
     }
 

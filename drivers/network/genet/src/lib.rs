@@ -88,8 +88,8 @@
 use tairix_abi::driver::dma::{DmaHost, DmaSlab};
 use tairix_abi::driver::mmio::WindowError;
 use tairix_abi::driver::net::{
-    frame_capacity, DeviceFacts, LinkState, MacAddress, McastFilter, Net, NetOffloads,
-    ETHERNET_HEADER_LEN,
+    DeviceFacts, LinkMedium, LinkState, MacAddress, McastFilter, Net, NetOffloads, WiredAttachment,
+    ETHERNET_FRAME_LEN, ETHERNET_HEADER_LEN, ETHERNET_MTU,
 };
 use tairix_abi::driver::net_ring::{
     FrameOffload, FrameRings, RingBudget, RingGeometry, RxDelivery, ServiceReport,
@@ -185,12 +185,9 @@ impl DmaLayout {
     #[must_use]
     pub fn for_machine(machine: Option<&BootFacts>) -> Self {
         let budget = RingBudget::for_machine(machine);
-        // The link MTU is fixed for this controller, so the floor cannot
-        // overflow; a floor of one whole frame is the honest fallback.
-        let floor = frame_capacity(MTU).unwrap_or(ETHERNET_HEADER_LEN);
         Self {
             ring_slots: budget.slots(BUF_LEN as usize, regs::TOTAL_DESC),
-            tx_staging: budget.slot_capacity(floor, RingGeometry::MAX_SLOT_CAPACITY),
+            tx_staging: budget.slot_capacity(ETHERNET_FRAME_LEN, RingGeometry::MAX_SLOT_CAPACITY),
         }
     }
 
@@ -239,9 +236,6 @@ const MCAST_SLOTS: u16 = regs::MDF_SLOTS - RX_FILTER_ADDRESSES;
 
 const _: () = assert!(RX_FILTER_ADDRESSES < regs::MDF_SLOTS);
 
-/// The link MTU this driver reports: standard Ethernet.
-pub const MTU: u32 = 1500;
-
 /// Octets a VLAN tag adds to a frame the receiver must still accept.
 const VLAN_TAG_LEN: u32 = 4;
 
@@ -256,8 +250,7 @@ const FCS_LEN: u32 = 4;
 /// Longest frame the receiver accepts, programmed into
 /// [`regs::UMAC_MAX_FRAME_LEN`]: an MTU-sized payload plus every header the
 /// MAC may see, rounded up to the controller's 8-byte granularity.
-const MAX_FRAME_LEN: u32 =
-    (MTU + ETHERNET_HEADER_LEN + VLAN_TAG_LEN + BRCM_TAG_LEN + FCS_LEN + 7) & !7;
+const MAX_FRAME_LEN: u32 = (ETHERNET_FRAME_LEN + VLAN_TAG_LEN + BRCM_TAG_LEN + FCS_LEN + 7) & !7;
 
 /// A transmit buffer holds the status block the checksum engine reads and
 /// then the longest frame the MAC will send, so neither can ever be split
@@ -367,6 +360,8 @@ pub struct Genet<R: GenetRegs, D: Delay> {
     mac: MacAddress,
     /// The link last resolved from the PHY, or [`None`] while down.
     link: Option<Link>,
+    /// The link's attachments, a new one each time it comes up.
+    attachment: WiredAttachment,
     /// An `INTRL2_0` link event arrived and the link must be re-resolved on
     /// the next service doorbell (the interrupt acknowledgement cannot
     /// report an error, so the MDIO work happens where it can).
@@ -445,6 +440,7 @@ impl<R: GenetRegs, D: Delay> Genet<R, D> {
             layout,
             mac,
             link: None,
+            attachment: WiredAttachment::default(),
             link_event: false,
             rx_consumer: 0,
             tx_producer: 0,
@@ -481,10 +477,14 @@ impl<R: GenetRegs, D: Delay> Genet<R, D> {
 
     /// Start both DMA engines, bring the link up, and unmask the device's
     /// interrupts: the bring-up steps the running engines take part in.
+    ///
+    /// The link it comes up on is the first attachment, so what the device
+    /// hears before the first doorbell belongs to it.
     fn go_live(&mut self) -> Result<(), DriverError> {
         self.enable_dma()?;
         mdio::start_autoneg(&mut self.regs, &self.delay, PHY_ADDRESS)?;
         self.link = mdio::await_link(&mut self.regs, &self.delay, PHY_ADDRESS)?;
+        self.attachment.observe(self.link_state());
         self.apply_link()?;
         self.regs
             .write(regs::INTRL2_CPU_MASK_CLEAR, regs::IRQ_ENABLED)
@@ -607,6 +607,11 @@ impl<R: GenetRegs, D: Delay> Genet<R, D> {
         let tx = self.stop_dma_engine(regs::TDMA_DESC);
         let rx = self.stop_dma_engine(regs::RDMA_DESC);
         tx.and(rx)?;
+        self.flush_tx_fifo()
+    }
+
+    /// Drop whatever the stopped transmit engine had fetched into the MAC.
+    fn flush_tx_fifo(&mut self) -> Result<(), DriverError> {
         self.regs.write(regs::UMAC_TX_FLUSH, 1)?;
         self.delay.delay_us(RESET_HOLD_US);
         self.regs.write(regs::UMAC_TX_FLUSH, 0)
@@ -640,12 +645,16 @@ impl<R: GenetRegs, D: Delay> Genet<R, D> {
     /// Enable both DMA engines and the default ring's buffers.
     fn enable_dma(&mut self) -> Result<(), DriverError> {
         self.engines_started = true;
-        for desc_base in [regs::RDMA_DESC, regs::TDMA_DESC] {
-            let ctrl = regs::dma_regs(desc_base) + regs::DMA_CTRL;
-            let current = self.regs.read(ctrl)?;
-            self.regs.write(ctrl, current | DMA_ENABLES)?;
-        }
-        Ok(())
+        self.start_dma_engine(regs::RDMA_DESC)?;
+        self.start_dma_engine(regs::TDMA_DESC)
+    }
+
+    /// Set the enables of the DMA engine whose descriptors are at
+    /// `desc_base`.
+    fn start_dma_engine(&mut self, desc_base: usize) -> Result<(), DriverError> {
+        let ctrl = regs::dma_regs(desc_base) + regs::DMA_CTRL;
+        let current = self.regs.read(ctrl)?;
+        self.regs.write(ctrl, current | DMA_ENABLES)
     }
 
     /// Program the shared ring geometry both directions use, leaving only
@@ -780,12 +789,72 @@ impl<R: GenetRegs, D: Delay> Genet<R, D> {
         )
     }
 
-    /// Re-resolve the link after a PHY link event and re-apply it to the
-    /// MAC, so a cable change is followed without a driver restart.
-    fn refresh_link(&mut self) -> Result<(), DriverError> {
-        self.link_event = false;
-        self.link = mdio::resolve(&mut self.regs, &self.delay, PHY_ADDRESS)?;
-        self.apply_link()
+    /// Follow the link to what the PHY now reports, so a cable change is
+    /// followed without a driver restart, and settle the attachment every
+    /// frame this doorbell moves will belong to.
+    ///
+    /// The attachment is recorded only once the device holds nothing from the
+    /// one that ended, so a refused step is taken again by the next doorbell.
+    fn settle_link(&mut self, sensitive: bool) -> Result<u32, DriverError> {
+        if self.link_event {
+            self.link = mdio::resolve(&mut self.regs, &self.delay, PHY_ADDRESS)?;
+        }
+        let mut attachment = self.attachment;
+        let observed = attachment.observe(self.link_state());
+        if observed.ended {
+            self.discard_tx(sensitive)?;
+        }
+        if observed.began {
+            self.discard_rx(sensitive)?;
+        }
+        if self.link_event {
+            self.apply_link()?;
+            self.link_event = false;
+        }
+        self.attachment = attachment;
+        Ok(observed.attachment.generation)
+    }
+
+    /// Free every completed receive descriptor undelivered, scrubbing each
+    /// buffer when the ring carries sensitive traffic: at a new attachment
+    /// they were all heard on another.
+    fn discard_rx(&mut self, sensitive: bool) -> Result<(), DriverError> {
+        let pending = self.rx_pending()?;
+        self.release_rx(pending, sensitive)
+    }
+
+    /// Free the oldest `count` completed receive descriptors, scrubbing each
+    /// buffer when the ring carries sensitive traffic, and hand them back to
+    /// the device in one write.
+    fn release_rx(&mut self, count: u32, sensitive: bool) -> Result<(), DriverError> {
+        if count == 0 {
+            return Ok(());
+        }
+        for _ in 0..count {
+            if sensitive {
+                let (start, end) = Self::rx_buffer_range(self.layout.ring_index(self.rx_consumer));
+                self.frames.as_bytes_mut()[start..end].fill(0);
+            }
+            self.rx_consumer = self.rx_consumer.wrapping_add(1) & regs::RING_INDEX_MASK;
+        }
+        let ring = regs::ring_regs(regs::RDMA_DESC, regs::DEFAULT_RING);
+        self.regs
+            .write(ring + regs::RING_DRIVER_INDEX, self.rx_consumer)
+    }
+
+    /// Completed receive descriptors the driver has not yet taken.
+    ///
+    /// The device's producer report is validated against the ring's capacity:
+    /// a device claiming more than the ring holds cannot have produced them,
+    /// so the report is corrupt and acting on it would deliver whatever the
+    /// descriptor RAM happens to hold.
+    fn rx_pending(&mut self) -> Result<u32, DriverError> {
+        let producer = self.device_index(regs::RDMA_DESC)?;
+        let pending = producer.wrapping_sub(self.rx_consumer) & regs::RING_INDEX_MASK;
+        if pending > self.layout.ring_slots() {
+            return Err(DriverError::DeviceFault);
+        }
+        Ok(pending)
     }
 
     /// Device-visible address of receive buffer `slot`.
@@ -858,7 +927,14 @@ impl<R: GenetRegs, D: Delay> Genet<R, D> {
         if completed > self.tx_in_flight() {
             return Err(DriverError::DeviceFault);
         }
-        for _ in 0..completed {
+        self.release_tx(completed, sensitive);
+        Ok(())
+    }
+
+    /// Free the oldest `count` transmit descriptors in flight, scrubbing each
+    /// buffer when the ring carries sensitive traffic.
+    fn release_tx(&mut self, count: u32, sensitive: bool) {
+        for _ in 0..count {
             if sensitive {
                 let (start, end) =
                     Self::tx_buffer_range(self.layout, self.layout.ring_index(self.tx_consumer));
@@ -866,7 +942,24 @@ impl<R: GenetRegs, D: Delay> Genet<R, D> {
             }
             self.tx_consumer = self.tx_consumer.wrapping_add(1) & regs::RING_INDEX_MASK;
         }
-        Ok(())
+    }
+
+    /// Take back everything still owed to the wire once the attachment it was
+    /// made for has ended — the descriptors in flight, what the engine had
+    /// fetched, and the rest of a part-split super-frame — so none of it goes
+    /// out on the link the device joins next. The ring restarts empty.
+    fn discard_tx(&mut self, sensitive: bool) -> Result<(), DriverError> {
+        self.stop_dma_engine(regs::TDMA_DESC)?;
+        self.flush_tx_fifo()?;
+        self.release_tx(self.tx_in_flight(), sensitive);
+        if let Some(staged) = self.staged.take() {
+            let staging = &mut self.frames.as_bytes_mut()[self.layout.buffer_bytes()..];
+            Self::scrub_staging(staging, staged.length, sensitive);
+        }
+        self.tx_producer = 0;
+        self.tx_consumer = 0;
+        self.init_tx()?;
+        self.start_dma_engine(regs::TDMA_DESC)
     }
 
     /// Transmit descriptors the device still owns.
@@ -887,6 +980,7 @@ impl<R: GenetRegs, D: Delay> Genet<R, D> {
         rings: &mut FrameRings<'_>,
         report: &mut ServiceReport,
         sensitive: bool,
+        attachment: u32,
     ) -> Result<(), DriverError> {
         // A super-frame a full ring left part-split goes first: the wire
         // order of one TCP stream must not be disturbed by a later frame.
@@ -900,9 +994,11 @@ impl<R: GenetRegs, D: Delay> Genet<R, D> {
             let slot = self.layout.ring_index(self.tx_producer);
             let (start, end) = Self::tx_frame_range(self.layout, slot);
             let mut offload = FrameOffload::None;
-            let popped = rings
-                .tx
-                .pop_with(&mut offload, &mut self.frames.as_bytes_mut()[start..end]);
+            let popped = rings.tx.pop_with(
+                attachment,
+                &mut offload,
+                &mut self.frames.as_bytes_mut()[start..end],
+            );
             let length = match popped {
                 Ok(Some(length)) => length,
                 Ok(None) => return Ok(()),
@@ -914,7 +1010,7 @@ impl<R: GenetRegs, D: Delay> Genet<R, D> {
                 // legitimately is; a refused pop leaves the slot, so staging
                 // re-reads it and anything else is released and dropped.
                 Err(Errno::BufferTooSmall) => {
-                    self.stage_super_frame(rings)?;
+                    self.stage_super_frame(rings, attachment)?;
                     if !self.drain_staged(report, sensitive)? {
                         return Ok(());
                     }
@@ -962,12 +1058,18 @@ impl<R: GenetRegs, D: Delay> Genet<R, D> {
     /// segmentation descriptor, or one the frame does not bear out — is
     /// released and dropped: the device could not have transmitted it, and
     /// leaving it would wedge everything queued behind it.
-    fn stage_super_frame(&mut self, rings: &mut FrameRings<'_>) -> Result<(), DriverError> {
+    fn stage_super_frame(
+        &mut self,
+        rings: &mut FrameRings<'_>,
+        attachment: u32,
+    ) -> Result<(), DriverError> {
         let mut offload = FrameOffload::None;
         let staging = self.layout.buffer_bytes();
-        let popped = rings
-            .tx
-            .pop_with(&mut offload, &mut self.frames.as_bytes_mut()[staging..]);
+        let popped = rings.tx.pop_with(
+            attachment,
+            &mut offload,
+            &mut self.frames.as_bytes_mut()[staging..],
+        );
         // A pop that refuses leaves the slot occupied — longer than a whole
         // ring slot, or corrupt — so release it explicitly rather than let it
         // wedge the queue behind it.
@@ -1130,30 +1232,24 @@ impl<R: GenetRegs, D: Delay> Genet<R, D> {
     /// dropping the ones it marked bad and stopping — without loss — when
     /// the ring is full.
     ///
-    /// The device's producer report is validated against the ring's capacity
-    /// before it is walked, so a corrupt index cannot drive the driver
-    /// through descriptors the ring never produced.
+    /// The device's producer report is validated before it is walked
+    /// ([`Self::rx_pending`]).
     fn harvest_rx(
         &mut self,
         rings: &mut FrameRings<'_>,
         report: &mut ServiceReport,
         sensitive: bool,
+        attachment: u32,
     ) -> Result<(), DriverError> {
-        let ring = regs::ring_regs(regs::RDMA_DESC, regs::DEFAULT_RING);
-        let producer = self.device_index(regs::RDMA_DESC)?;
-        // A device that claims more completed descriptors than the ring holds
-        // is refused rather than walked: the ring cannot have produced them,
-        // so the report is corrupt and acting on it would deliver whatever
-        // the descriptor RAM happens to hold.
-        let pending = producer.wrapping_sub(self.rx_consumer) & regs::RING_INDEX_MASK;
-        if pending > self.layout.ring_slots() {
-            return Err(DriverError::DeviceFault);
-        }
-        for _ in 0..pending {
-            let slot = self.layout.ring_index(self.rx_consumer);
+        let pending = self.rx_pending()?;
+        let mut taken = 0;
+        while taken < pending {
+            let slot = self
+                .layout
+                .ring_index(self.rx_consumer.wrapping_add(taken) & regs::RING_INDEX_MASK);
             let desc = regs::desc(regs::RDMA_DESC, slot);
             let status = self.regs.read(desc + regs::DESC_LENGTH_STATUS)?;
-            match self.deliver_rx(rings, status, slot)? {
+            match self.deliver_rx(rings, status, slot, attachment)? {
                 RxOutcome::Delivered => report.record_delivered(),
                 RxOutcome::Filtered => {
                     self.filtered_frames += 1;
@@ -1165,18 +1261,12 @@ impl<R: GenetRegs, D: Delay> Genet<R, D> {
                 // advances, so the stack drains the ring and calls again.
                 RxOutcome::RingFull => {
                     report.rx_ring_full = true;
-                    return Ok(());
+                    break;
                 }
             }
-            if sensitive {
-                let (start, end) = Self::rx_buffer_range(slot);
-                self.frames.as_bytes_mut()[start..end].fill(0);
-            }
-            self.rx_consumer = self.rx_consumer.wrapping_add(1) & regs::RING_INDEX_MASK;
-            self.regs
-                .write(ring + regs::RING_DRIVER_INDEX, self.rx_consumer)?;
+            taken += 1;
         }
-        Ok(())
+        self.release_rx(taken, sensitive)
     }
 
     /// Copy one completed receive descriptor's frame into the ring, or
@@ -1186,6 +1276,7 @@ impl<R: GenetRegs, D: Delay> Genet<R, D> {
         rings: &mut FrameRings<'_>,
         status: u32,
         slot: u32,
+        attachment: u32,
     ) -> Result<RxOutcome, DriverError> {
         // A frame the device flagged, or one it split across descriptors
         // (this ring's buffers hold a whole frame, so a fragment is a
@@ -1219,7 +1310,7 @@ impl<R: GenetRegs, D: Delay> Genet<R, D> {
         // `deliver` applies the shared receive pre-filter, so a frame with
         // no possible local consumer is neither copied nor woken for.
         let frame = &self.frames.as_bytes()[from..from + length];
-        match rings.deliver(0, offload, frame) {
+        match rings.deliver(attachment, 0, offload, frame) {
             Ok(RxDelivery::Accepted) => Ok(RxOutcome::Delivered),
             Ok(RxDelivery::Filtered) => Ok(RxOutcome::Filtered),
             Ok(RxDelivery::RingFull) => Ok(RxOutcome::RingFull),
@@ -1256,15 +1347,19 @@ impl<R: GenetRegs, D: Delay> Drop for Genet<R, D> {
 
 impl<R: GenetRegs, D: Delay> Net for Genet<R, D> {
     fn device_facts(&self) -> Result<DeviceFacts, DriverError> {
+        // The link the driver last resolved. It is not read live here
+        // because the register seam needs exclusive access and this report
+        // does not: the PHY's link-change interrupt wakes the driver, which
+        // re-resolves on its next service doorbell, so the reported state
+        // tracks the wire.
+        let link = self.link_state();
         Ok(DeviceFacts {
+            medium: LinkMedium::Ethernet,
             mac: self.mac,
-            mtu: MTU,
-            // The link the driver last resolved. It is not read live here
-            // because the register seam needs exclusive access and this
-            // report does not: the PHY's link-change interrupt wakes the
-            // driver, which re-resolves on its next service doorbell, so the
-            // reported state tracks the wire.
-            link: self.link_state(),
+            permanent: self.mac,
+            attachment: self.attachment.peek(link),
+            mtu: ETHERNET_MTU,
+            link,
             offloads: OFFLOADS,
             rx_queues: 1,
             max_tx_frame: self.layout.tx_staging(),
@@ -1281,20 +1376,21 @@ impl<R: GenetRegs, D: Delay> Net for Genet<R, D> {
 
     fn service(&mut self, rings: &mut FrameRings<'_>) -> Result<ServiceReport, DriverError> {
         let sensitive = rings.class.is_sensitive();
-        if self.link_event {
-            self.refresh_link()?;
-        }
+        // Reported on every doorbell: nothing else on the frame path would
+        // carry a cable pull to the stack.
+        let attachment = self.settle_link(sensitive)?;
+        let link = self.link_state();
         let mut report = ServiceReport::default();
         self.reclaim_tx(sensitive)?;
-        self.drain_tx(rings, &mut report, sensitive)?;
-        self.harvest_rx(rings, &mut report, sensitive)?;
+        // The transmitter is off while the link is down: anything queued
+        // now would wait in the engine for whatever link comes next.
+        if link == LinkState::Up {
+            self.drain_tx(rings, &mut report, sensitive, attachment)?;
+        }
+        self.harvest_rx(rings, &mut report, sensitive, attachment)?;
         report.filtered = self.filtered_frames;
-        // The link as of this doorbell — re-resolved above when the PHY
-        // signalled a change. Without it here a cable pull would reach the
-        // stack only through a `DeviceFacts` query nothing on the frame path
-        // makes, so the interface would read up for ever and a bond would
-        // never fail over.
-        report.link = self.link_state();
+        report.link = link;
+        report.attachment = attachment;
         Ok(report)
     }
 
@@ -1316,6 +1412,11 @@ impl<R: GenetRegs, D: Delay> Net for Genet<R, D> {
         let _ = self.regs.write(regs::INTRL2_CPU_CLEAR, status);
         if status & (regs::IRQ_LINK_UP | regs::IRQ_LINK_DOWN) != 0 {
             self.link_event = true;
+        }
+        // Latched now: by the next service the link may be back, reading
+        // as though it never went.
+        if status & regs::IRQ_LINK_DOWN != 0 {
+            self.attachment.lose();
         }
     }
 

@@ -29,6 +29,8 @@ tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
 tairix-util = { path = "../../../lib/util", version = "=0.0.0" }
 # The catalogue of storage the network offers, and the session it browses in.
 tairix-discovery = { path = "../../../lib/discovery", version = "=0.0.0" }
+# What a name mixing scripts is marked with.
+tairix-visible = { path = "../../../lib/visible", version = "=0.0.0" }
 # The network-share service's client, the sign-in and the credentials file.
 tairix-netshare = { path = "../../../lib/netshare", version = "=0.0.0" }
 # The one help engine behind `-?`/`--help`.

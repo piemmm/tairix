@@ -1022,6 +1022,19 @@ pub fn end_session(caps: &RwLock<CapTable>, audit: &(dyn Sink + Sync), anchor: P
     }
 }
 
+/// End `process`, provided it is still the instance `instance`, as
+/// [`Signal::Kill`] does and with no authority check: the kernel's own
+/// containment of a process it may no longer trust, its instance keeping a
+/// reused process id from being ended in its place. Answers whether the death
+/// was recorded; a kernel with no lander installed ends nothing.
+pub(crate) fn end_instance(process: ProcessId, instance: ProcId) -> bool {
+    DEFERRED_KILL_LANDER
+        .get()
+        .ok()
+        .flatten()
+        .is_some_and(|lander| lander.kill_session_member(process, instance))
+}
+
 /// [`end_session`] walked on the calling task, which `pause` offers back to
 /// the scheduler after each member.
 pub(crate) fn end_session_now(

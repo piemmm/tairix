@@ -62,6 +62,7 @@ pub mod dmaengine;
 pub mod encoder;
 pub mod exit;
 pub mod filesystem;
+pub mod firmware;
 pub mod gpio;
 pub mod i2c;
 pub mod input;
@@ -77,12 +78,14 @@ pub mod pci;
 pub mod port_io;
 pub mod register;
 pub mod rtc;
+pub mod sdio;
 pub mod supply;
 pub mod thermal;
 pub mod timing;
 pub mod virtio;
 pub mod virtio_mmio;
 pub mod virtio_pci;
+pub mod wlan_channel;
 
 pub use dma::{DmaAccess, DmaHost, DmaReach, DmaSlab, PoolId, SlabEnd, SlabFreeFn};
 pub use exit::{DriverEnding, DriverExit};
@@ -410,7 +413,9 @@ pub enum DriverError {
     PermissionDenied = 6,
     /// The requested object (handle, device, mount) does not exist.
     NotFound = 7,
-    /// The driver manifest signature failed verification.
+    /// A signature or pinned digest failed verification: a driver
+    /// manifest's signature, or a firmware file that is not the one its
+    /// driver pins.
     SignatureInvalid = 8,
     /// The driver does not implement the requested operation.
     Unsupported = 9,

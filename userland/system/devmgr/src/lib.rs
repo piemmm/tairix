@@ -48,6 +48,7 @@ extern crate alloc;
 pub mod audiobind;
 pub mod autoload;
 pub mod events;
+pub mod handoff;
 pub mod manager;
 pub mod netbind;
 // The reactive service loop and the network-policy delivery it drives are
@@ -62,6 +63,8 @@ pub mod presence;
 #[cfg(feature = "program")]
 pub mod service;
 pub mod store;
+#[cfg(feature = "program")]
+pub mod wlanbind;
 
 #[cfg(test)]
 mod testsink;
@@ -71,7 +74,7 @@ pub use autoload::{
     NodeRestart, ReportedNodes,
 };
 pub use manager::{AutoloadReport, DeviceManager, DriverLoader, NodeBinding};
-pub use netbind::{bind_new_channels, NetBindState, NetstackBind};
+pub use netbind::{bind_channels, live_channels, DeviceChannels, NetBindState, NetstackBind};
 #[cfg(feature = "program")]
 pub use netcfg::{
     deliver_interface_configs, deliver_network_settings, NetConfigState, NetIfConfigState,
@@ -79,8 +82,10 @@ pub use netcfg::{
 };
 pub use presence::{BootSettle, Devices, Moves, Pending, Presence, SETTLE_BUDGET_NS};
 #[cfg(feature = "program")]
-pub use service::{run, HwTreeService, Woken, WAKE_SOURCES};
+pub use service::{run, HwTreeService, Peers, Seams, Woken, WAKE_SOURCES};
 pub use store::{fetch_catalogue, load_driver, unload_driver, CatalogueDriver, DriverStoreCall};
+#[cfg(feature = "program")]
+pub use wlanbind::{bind_radios, WlanBindState, WlandBind};
 // The deterministic match policy is the shared `lib/devmatch` definition: re-exported here so existing consumers and the
 // crate's public surface are unchanged.
 pub use tairix_devmatch::{best_bind_priority, resolve, DriverCandidate, MatchResolution};

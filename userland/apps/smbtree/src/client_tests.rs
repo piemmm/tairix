@@ -21,11 +21,9 @@ use tairix_discovery::catalogue::PACE_NS;
 use tairix_discovery::walk::Directory;
 use tairix_discovery::{DiscoveryError, Waited};
 use tairix_help::{HelpSource, SourceError};
-use tairix_netshare::credentials::{
-    CredentialsError, CredentialsFileError, SignInError, SignInSeam,
-};
+use tairix_netshare::credentials::{CredentialsFileError, SignInError, SignInSeam};
 use tairix_netshare::Error as ShareError;
-use tairix_util::secret::{SecretRefusal, WipedBuf};
+use tairix_util::secret::{SecretFileRefusal, SecretRefusal, WipedBuf};
 
 use super::{run, USAGE};
 use crate::command::{parse, Command};
@@ -235,7 +233,7 @@ impl Lister for Service {
 /// its terminal answers.
 struct Terminal {
     own: Result<Option<String>, Errno>,
-    file: Result<Vec<u8>, CredentialsFileError>,
+    file: Result<Vec<u8>, SecretFileRefusal>,
     typed: Result<Vec<u8>, SecretRefusal>,
     prompts: RefCell<Vec<String>>,
     filed: RefCell<Vec<String>>,
@@ -245,7 +243,7 @@ impl Terminal {
     fn typing() -> Self {
         Self {
             own: Ok(Some(String::from("ada"))),
-            file: Err(CredentialsFileError::Io(Errno::NotFound)),
+            file: Err(SecretFileRefusal::Io(Errno::NotFound)),
             typed: Ok(b"typed".to_vec()),
             prompts: RefCell::new(Vec::new()),
             filed: RefCell::new(Vec::new()),
@@ -254,7 +252,7 @@ impl Terminal {
 }
 
 impl SignInSeam for Terminal {
-    fn credentials_file(&self, path: &str) -> Result<WipedBuf, CredentialsFileError> {
+    fn credentials_file(&self, path: &str) -> Result<WipedBuf, SecretFileRefusal> {
         self.filed.borrow_mut().push(String::from(path));
         self.file.clone().map(WipedBuf::new)
     }
@@ -743,23 +741,25 @@ fn a_sign_in_that_cannot_be_settled_lists_nothing() {
         (
             vec!["-A", "/Users/ada/.smb", "office"],
             Terminal {
-                file: Err(CredentialsFileError::Refused(CredentialsError::Exposed)),
+                file: Err(SecretFileRefusal::Exposed),
                 ..Terminal::typing()
             },
             SignInError::File {
                 file: String::from("/Users/ada/.smb"),
-                why: CredentialsFileError::Refused(CredentialsError::Exposed),
+                why: CredentialsFileError::Read(SecretFileRefusal::Exposed),
             },
         ),
         (
             vec!["-A", "/Users/ada/.smb", "office"],
             Terminal {
-                file: Err(CredentialsFileError::Unattested(Errno::PermissionDenied)),
+                file: Err(SecretFileRefusal::Unattested(Errno::PermissionDenied)),
                 ..Terminal::typing()
             },
             SignInError::File {
                 file: String::from("/Users/ada/.smb"),
-                why: CredentialsFileError::Unattested(Errno::PermissionDenied),
+                why: CredentialsFileError::Read(SecretFileRefusal::Unattested(
+                    Errno::PermissionDenied,
+                )),
             },
         ),
     ];

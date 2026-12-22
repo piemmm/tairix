@@ -77,6 +77,7 @@ mod program {
         SYSINFO_ENDPOINT, SYSINFO_MAX_REPLY, SYSINFO_MAX_REQUEST, SYSINFO_REPLY_PAYLOAD_MAX,
     };
     use tairix_abi::time::Duration64;
+    use tairix_abi::wlan::WlanStatus;
     use tairix_abi::{Errno, LimitKind, PROC_ID_LEN};
     use tairix_audio::stream::{devices, streams};
     use tairix_caps::CapabilitySet;
@@ -87,6 +88,7 @@ mod program {
         SysinfoSource, Walks,
     };
     use tairix_util::fallible::read_snapshot;
+    use tairix_wlanclient::WlanError;
 
     /// Calls one caller may hold at the endpoint (a fail-closed memory bound,
     /// paid by that caller): one per calling thread.
@@ -418,6 +420,17 @@ mod program {
             page_netstack(&NetstackTimeServersPage, self.most_bytes)
         }
 
+        fn net_wireless_state(&self, _caller: &Caller) -> Result<Vec<WlanStatus>, Errno> {
+            let mut client = tairix_wlanclient::Client::new(ForwardedWlan);
+            let radios = client.interfaces().map_err(WlanError::errno)?;
+            let mut statuses = Vec::new();
+            statuses
+                .try_reserve_exact(radios.len())
+                .map_err(|_| Errno::OutOfMemory)?;
+            statuses.extend(radios.iter().map(|radio| radio.status));
+            Ok(statuses)
+        }
+
         fn irqs(&self, _caller: &Caller) -> Result<Vec<IrqRecord>, Errno> {
             decode_list(
                 IntrospectDomain::Irqs,
@@ -747,6 +760,16 @@ mod program {
 
         fn try_notify(&mut self, _mailbox: u64, _out: &mut [u8]) -> Result<Option<usize>, Errno> {
             Err(Errno::NotSupported)
+        }
+    }
+
+    /// The wireless service, reached by [`forward`]; it admits the broker to
+    /// read.
+    struct ForwardedWlan;
+
+    impl tairix_wlanclient::Transport for ForwardedWlan {
+        fn call(&mut self, request: &[u8], reply: &mut [u8]) -> Result<usize, Errno> {
+            forward(tairix_abi::wlan::WLAN_ENDPOINT, request, reply)
         }
     }
 

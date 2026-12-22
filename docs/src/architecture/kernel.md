@@ -322,6 +322,11 @@ compiled in only under the `watchdog-diagnostics` feature:
 | 4315 | Warn  | `DEVICE_WINDOW_OVER_MEMORY` | audit  |
 | 4316 | Info  | `LEASE_TAKEN`               | audit  |
 | 4317 | Warn  | `LEASE_BREAK_FORCED`        | audit  |
+| 4318 | Warn  | `IRQ_SHARER_SILENCED`       | audit  |
+| 4319 | Warn  | `IRQ_SHARER_QUIETED`        | audit  |
+| 4329 | Warn  | `IRQ_SHARER_ENDED`          | audit  |
+| 4330 | Info  | `DRIVER_FIRMWARE_READ`      | audit  |
+| 4331 | Warn  | `DRIVER_FIRMWARE_REFUSED`   | audit  |
 
 `SECONDARY_CPU_START_FAILED` is at Warn for a CPU that did not come up — a
 start the port refused (`cpu`, `cause`, and `status`, the port's raw
@@ -1027,7 +1032,8 @@ the users-database read, it walks a mounted volume's `FilesystemRead` +
 bypass), starting at a `store_root` taken relative to that volume's own root
 (`DRIVER_STORE_PATH` on a whole-root volume; `SYSTEM_VOLUME_STORE_PATH`,
 `/Drivers`, on the design-B read-only `/System` volume scanned before
-unlock), collecting the image path of every regular file beneath it — the
+unlock), collecting the `Run` image of every bundle beneath it — a bundle's
+other files, its `Firmware/` among them, are never taken for an image — the
 candidate paths the user-space scan
 (`tairix_drvhost::store::scan_store`) reads, bind-decodes, and hands to the
 `devmgr` autoloader. It only finds paths; it never reads, parses, or trusts

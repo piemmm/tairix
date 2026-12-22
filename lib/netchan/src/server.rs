@@ -44,12 +44,12 @@
 //! typed [`Errno`] carried in the reply's status word — never a panic, never
 //! a partially-applied action.
 
-use tairix_abi::driver::net::{LinkState, Net};
+use tairix_abi::driver::net::Net;
 use tairix_abi::driver::net_channel::{
     self, encode_facts_reply, encode_service_reply, AttachParams, McastGroups, RxFilterPolicy,
     NET_CHANNEL_FACTS_REPLY_LEN, NET_CHANNEL_SERVICE_REPLY_LEN,
 };
-use tairix_abi::driver::net_ring::{FrameRings, RingGeometry, ServiceReport};
+use tairix_abi::driver::net_ring::{FrameRings, LinkReport, RingGeometry, ServiceReport};
 use tairix_abi::driver::BufferClass;
 use tairix_abi::net::from_network_stack;
 use tairix_abi::reply::{encode_status_reply, STATUS_REPLY_LEN};
@@ -144,7 +144,8 @@ impl Masked {
 pub struct Drained {
     /// Any frame was received or transmitted.
     pub moved: bool,
-    /// The link at the end of the pass differs from the one it began from.
+    /// A pass reported the link, or its attachment, other than the drain began
+    /// from: the stack must learn it, even when a flap left it as it was.
     pub link_changed: bool,
     /// The device's cumulative receive-pre-filter count as last reported.
     pub filtered: u64,
@@ -187,7 +188,7 @@ enum Phase {
 /// saying so wedges the interface.
 pub struct Drain {
     outcome: Drained,
-    previous_link: LinkState,
+    previous: LinkReport,
     rounds_left: u32,
     phase: Phase,
 }
@@ -200,7 +201,7 @@ impl Drain {
     /// flood must not pin the driver process in the drain loop and starve
     /// its call endpoint.
     #[must_use]
-    pub const fn new(previous_link: LinkState, rounds: u32) -> Self {
+    pub const fn new(previous: LinkReport, rounds: u32) -> Self {
         Self {
             outcome: Drained {
                 moved: false,
@@ -208,7 +209,7 @@ impl Drain {
                 filtered: 0,
                 masked: Masked::No,
             },
-            previous_link,
+            previous,
             rounds_left: rounds,
             phase: Phase::Masked,
         }
@@ -217,7 +218,7 @@ impl Drain {
     /// Fold one service report in and decide the next step.
     pub fn observe(&mut self, report: &ServiceReport) -> DrainAction {
         self.outcome.moved |= report.received > 0 || report.transmitted > 0;
-        self.outcome.link_changed = report.link != self.previous_link;
+        self.outcome.link_changed |= report.link_report() != self.previous;
         self.outcome.filtered = report.filtered;
         match self.phase {
             Phase::Masked => match DrainStep::of(report) {
@@ -307,7 +308,7 @@ pub struct NetChannelServer<N: Net> {
     attached: Option<Attached>,
     /// Link state the last service reported, so the interrupt path can tell
     /// a change from a steady state.
-    reported_link: LinkState,
+    reported: LinkReport,
     /// The pre-filter count the last service reported.
     reported_filtered: u64,
     /// The receive pre-filter the harvest path applies. Until the stack
@@ -322,9 +323,9 @@ impl<N: Net> NetChannelServer<N> {
         Self {
             net,
             attached: None,
-            // Until a service reports otherwise, assume the operational
+            // Until attach seeds it from the facts, assume the operational
             // default: a device that cannot sense its link reports `Up`.
-            reported_link: LinkState::default(),
+            reported: LinkReport::default(),
             reported_filtered: 0,
             filter: RxClassifier::new(RxFilterPolicy::admit_all()),
         }
@@ -421,6 +422,9 @@ impl<N: Net> NetChannelServer<N> {
             notify_endpoint: params.notify_endpoint,
             stack,
         });
+        // The stack reads the facts once attached, so a change from here on
+        // is one it has not seen and must be told of.
+        self.reported = facts.link_report();
         Ok(())
     }
 
@@ -438,6 +442,12 @@ impl<N: Net> NetChannelServer<N> {
     ) -> Result<(), Errno> {
         if !from_network_stack(caller) {
             return Err(Errno::PermissionDenied);
+        }
+        // The driver rings no mailbox but its caller's own.
+        if let net_channel::NetChannelRequest::Attach(params) = request {
+            if !net_channel::is_notify_endpoint_of(caller.pid(), params.notify_endpoint) {
+                return Err(Errno::PermissionDenied);
+            }
         }
         let opening = matches!(
             request,
@@ -486,20 +496,31 @@ impl<N: Net> NetChannelServer<N> {
             .net
             .service(&mut rings)
             .map_err(tairix_abi::DriverError::as_errno)?;
-        self.reported_link = report.link;
+        self.reported = report.link_report();
         self.reported_filtered = report.filtered;
         Ok(report)
     }
 
-    /// The link state the last [`service`](Self::service) reported.
+    /// The link the last [`service`](Self::service) reported, or attach
+    /// found.
     ///
     /// Lets the driver's interrupt path tell a link *change* from a steady
     /// state, so a notify goes out for a cable pull on an interface with no
     /// traffic — the only thing that would otherwise surface it is an
     /// unrelated transmit.
     #[must_use]
-    pub fn reported_link(&self) -> LinkState {
-        self.reported_link
+    pub fn reported(&self) -> LinkReport {
+        self.reported
+    }
+
+    /// Whether the device's facts state a link other than the one the stack
+    /// last heard: a radio's control moves its port with no service to
+    /// report it.
+    #[must_use]
+    pub fn link_moved(&self) -> bool {
+        self.net
+            .device_facts()
+            .is_ok_and(|facts| facts.link_report() != self.reported)
     }
 
     /// The cumulative pre-filter count the last [`service`](Self::service)

@@ -50,11 +50,13 @@ the tool that asked for the change performs.
 
 An interface is named by a stable, admin-chosen **alias** (`wan`, `lan0`),
 never a discovery-order name, and bound to hardware by identity —
-`<iface>.match.mac` (the NIC's MAC) or `<iface>.match.node` (the NIC's
-stable location on the bus, written as the hex register-window base of its
-hardware-tree node) — so a NIC keeps its configuration across reboots and
-reprobes regardless of enumeration order. An interface carries at most one
-of the two selectors; the two are mutually exclusive.
+`<iface>.match.mac` (the device's own address, never the private one a radio
+joins a network from) or `<iface>.match.node` (the device's stable location
+on the bus, written as the hex register-window base of its hardware-tree
+node) — so a device keeps its configuration across reboots and reprobes
+regardless of enumeration order. An interface carries at most one of the two
+selectors; the two are mutually exclusive, and only a device (`ethernet`,
+`wireless`) is bound by node.
 
 ## The registry
 
@@ -63,9 +65,9 @@ Every key is `<iface>.<suffix>` where the suffix is drawn from the closed
 
 | Suffix                  | Values                                   | Meaning |
 |-------------------------|------------------------------------------|---------|
-| `kind`                  | `ethernet` \| `bond` \| `loopback`       | the link kind (default `ethernet`) |
-| `match.mac`             | `aa:bb:cc:dd:ee:ff`                       | bind the alias to this NIC by MAC |
-| `match.node`            | hex register base, e.g. `0xa003e00`      | bind the alias to the NIC at this bus location |
+| `kind`                  | `ethernet` \| `wireless` \| `bond` \| `loopback` | the link kind (default `ethernet`) |
+| `match.mac`             | `aa:bb:cc:dd:ee:ff`                       | bind the alias to the device with this address |
+| `match.node`            | hex register base, e.g. `0xa003e00`      | bind the alias to the device at this bus location |
 | `ipv4.method`           | `static` \| `dhcp` \| `disabled`          | IPv4 addressing (default `disabled`) |
 | `ipv4.address`          | `a.b.c.d/prefix`                         | the static IPv4 address (`static` only) |
 | `ipv4.gateway`          | `a.b.c.d`                                | the IPv4 default gateway (`static` only) |
@@ -96,7 +98,8 @@ invariants a per-line parse cannot, whole-document, fail-closed
 - a `bond.*` key may appear only on an interface of `kind bond`;
 - a bond has at least `MIN_BOND_MEMBERS` (2) members, and any `bond.primary`
   must be one of them;
-- every member must be a **declared** interface of `kind ethernet`, must
+- every member must be a **declared** interface of `kind ethernet` — a
+  radio's frames carry its own address, which a bond cannot lend it — must
   carry no addressing of its own (a member's addresses belong to the bond),
   and must be enrolled in at most one bond.
 

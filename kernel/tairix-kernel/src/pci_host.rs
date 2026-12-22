@@ -1171,15 +1171,6 @@ mod tests {
         assert_eq!((on(0), on(1)), (0, BUS_MASTER_ENABLE));
     }
 
-    /// A mapper that maps nothing: no routing here reaches a register window.
-    struct NoMapper;
-
-    impl MmioMapper for NoMapper {
-        fn map_window(&self, _: u64, _: usize) -> Result<RegisterWindow, tairix_abi::MmioMapError> {
-            Err(tairix_abi::MmioMapError::InvalidRegion)
-        }
-    }
-
     /// A function with MSI-X is routed through it; one with only MSI, as an
     /// HD Audio controller often is, through that; one with neither is left
     /// unrouted rather than handed a line that never fires.
@@ -1198,10 +1189,11 @@ mod tests {
             address: 0xFEE0_0000,
             data: 0x41,
         };
-        assert_eq!(route_message(&bus, WITH_MSIX, message, &NoMapper), Ok(()));
-        assert_eq!(route_message(&bus, MSI_ONLY, message, &NoMapper), Ok(()));
+        let registers = crate::test_support::NoRegisters;
+        assert_eq!(route_message(&bus, WITH_MSIX, message, &registers), Ok(()));
+        assert_eq!(route_message(&bus, MSI_ONLY, message, &registers), Ok(()));
         assert_eq!(
-            route_message(&bus, NEITHER, message, &NoMapper),
+            route_message(&bus, NEITHER, message, &registers),
             Err(DriverError::NotFound)
         );
         assert_eq!(*bus.routed.lock(), [(WITH_MSIX, true), (MSI_ONLY, false)]);

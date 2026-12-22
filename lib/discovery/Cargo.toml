@@ -27,7 +27,7 @@ tairix-util = { path = "../util", version = "=0.0.0" }
 # answers for.
 tairix-net = { path = "../net", version = "=0.0.0" }
 # The script-mixing test an endpoint's name is shown with a caution by.
-tairix-unicode = { path = "../unicode", version = "=0.0.0" }
+tairix-visible = { path = "../visible", version = "=0.0.0" }
 
 # For the `program` feature only: the IPC call, the private delivery port and
 # wait-set the doorbell parks on, and the clock.

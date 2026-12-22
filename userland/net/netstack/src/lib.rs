@@ -38,8 +38,9 @@ mod socket;
 pub use channel::{FrameService, LocalFrameService, NetChannelClient, NetChannelTransport};
 pub use cookie::CryptoCookieSecret;
 pub use iface::{
-    queue_tx, BondChange, BondMemberHealth, DhcpRngFactory, FrameBatch, Interface, Netstack,
-    PublishedLink, ServiceHint, ServiceOutcome, TempAddrFactory, LOOPBACK_NAME,
+    pump_retries, sweep_due, Adopted, BondChange, BondMemberHealth, DhcpRngFactory, FrameBatch,
+    Interface, MemberLink, Netstack, PublishedLink, PumpError, RandomFactory, ServiceHint,
+    ServiceOutcome, LOOPBACK_NAME,
 };
 pub use service::{serve, Caller, PortProbe, ServedCall};
 pub use socket::{Delivery, Post, SocketReply, SocketService, StreamIo, MAX_GROUPS_PER_SOCKET};

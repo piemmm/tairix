@@ -26,6 +26,7 @@ mod ci_long;
 mod deps_check;
 mod devids;
 mod driver_exits;
+mod driver_firmware;
 mod event_ids;
 mod feature_lane;
 mod font_atlas;
@@ -2121,18 +2122,13 @@ fn fetch_missing_firmware(
                 .map_err(|e| format!("{label}: cannot create {}: {e}", parent.display()))?;
         }
         let part = cache.join(format!("{}.part", entry.name));
-        let mut curl = std::process::Command::new("curl");
-        curl.args(["--fail", "--silent", "--show-error", "--location"])
-            .args(["--proto", "=https", "--max-redirs", "4"])
-            .arg("--output")
-            .arg(&part)
-            .arg(&url);
-        ctx.run(
+        fetch_https(
+            ctx,
             &format!("{label}: fetching pinned firmware blob {url}"),
-            curl,
+            &url,
+            &part,
         )
         .map_err(|why| {
-            let _ = std::fs::remove_file(&part);
             format!(
                 "{why}; to run without fetching, stage the blobs per \
                      tools/mkimage/firmware.lock and {}",
@@ -2155,6 +2151,20 @@ fn fetch_missing_firmware(
         ));
     }
     Ok(())
+}
+
+/// Download `url` to `part` over HTTPS alone, removing whatever a failed
+/// download left there.
+fn fetch_https(ctx: &Context, label: &str, url: &str, part: &Path) -> Result<(), String> {
+    let mut curl = std::process::Command::new("curl");
+    curl.args(["--fail", "--silent", "--show-error", "--location"])
+        .args(["--proto", "=https", "--max-redirs", "4"])
+        .arg("--output")
+        .arg(part)
+        .arg(url);
+    ctx.run(label, curl).inspect_err(|_| {
+        let _ = std::fs::remove_file(part);
+    })
 }
 
 /// The Cargo profile an image's kernel and user-space programs compile in.
@@ -2208,12 +2218,32 @@ fn run_image(ctx: &Context, args: &[OsString]) -> Result<(), String> {
     build_platform_image(ctx, parsed).map(|_| ())
 }
 
-/// Signed driver bundles paired with their `/System/Drivers/` store paths.
-type DriverBundles = Vec<(&'static [&'static [u8]], Vec<u8>)>;
+/// The files of the image's driver store, each at its path below the
+/// `/System` volume: every signed bundle's `Run` and the firmware beside it.
+type DriverBundles = Vec<(Vec<&'static [u8]>, Vec<u8>)>;
 
 /// Cross-compiles and signs one driver's bundle for an image profile.
 type DriverBundleBuilder =
     fn(&Context, PieArch, tairix_mkimage::ImageProfile) -> Result<Vec<u8>, String>;
+
+/// One driver the platform image ships: its `/System/Drivers/` store path,
+/// the builder of its signed bundle, and the firmware the bundle carries.
+struct ImageDriver {
+    path: &'static [&'static [u8]],
+    build: DriverBundleBuilder,
+    firmware: &'static [tairix_abi::driver::firmware::FirmwarePin],
+}
+
+impl ImageDriver {
+    /// A driver whose bundle carries no firmware.
+    const fn plain(path: &'static [&'static [u8]], build: DriverBundleBuilder) -> Self {
+        Self {
+            path,
+            build,
+            firmware: &[],
+        }
+    }
+}
 
 /// Every `/System/Drivers/` store path the platform image ships, paired with
 /// the builder that cross-compiles and signs its bundle.
@@ -2262,145 +2292,157 @@ type DriverBundleBuilder =
 /// Both codec drivers ship, so an I²S HAT carrying either part works with no
 /// rebuild. The GPIO controller's driver binds the discovered GPIO block and
 /// lends its header's lines to the cooling service, and the AVS sensor's
-/// driver serves the processor temperature it switches the fan by.
-const PLATFORM_IMAGE_DRIVER_STORE: &[(&[&[u8]], DriverBundleBuilder)] = &[
-    (
+/// driver serves the processor temperature it switches the fan by. The SDIO
+/// host binds the legacy SD host the Wi-Fi radio sits on and publishes the
+/// radio's card, which the radio's driver binds, its pinned firmware and
+/// their licences planted beside it.
+const PLATFORM_IMAGE_DRIVER_STORE: &[ImageDriver] = &[
+    ImageDriver::plain(
         image_drivers::VCMAILBOX_STORE_PATH,
         image_drivers::build_vcmailbox_bundle,
     ),
-    (
+    ImageDriver::plain(
         image_drivers::PCIE_BRCM_STORE_PATH,
         image_drivers::build_pcie_brcm_bundle,
     ),
-    (
+    ImageDriver::plain(
         image_drivers::VL805_STORE_PATH,
         image_drivers::build_vl805_bundle,
     ),
-    (
+    ImageDriver::plain(
         image_drivers::USB_XHCI_STORE_PATH,
         image_drivers::build_xhci_bundle,
     ),
-    (
+    ImageDriver::plain(
         image_drivers::USB_HID_STORE_PATH,
         image_drivers::build_usb_hid_bundle,
     ),
-    (
+    ImageDriver::plain(
         image_drivers::VIRTIO_KBD_STORE_PATH,
         image_drivers::build_virtio_kbd_bundle,
     ),
-    (
+    ImageDriver::plain(
         image_drivers::GENET_STORE_PATH,
         image_drivers::build_genet_bundle,
     ),
-    (
+    ImageDriver::plain(
         image_drivers::VIRTIO_NET_STORE_PATH,
         image_drivers::build_virtio_net_bundle,
     ),
-    (
+    ImageDriver::plain(
         image_drivers::FRAMEBUFFER_STORE_PATH,
         image_drivers::build_framebuffer_bundle,
     ),
-    (
+    ImageDriver::plain(
         image_drivers::VIRTIO_GPU_STORE_PATH,
         image_drivers::build_virtio_gpu_bundle,
     ),
-    (
+    ImageDriver::plain(
         image_drivers::BCM2711_HVS_STORE_PATH,
         image_drivers::build_bcm2711_hvs_bundle,
     ),
-    (
+    ImageDriver::plain(
         image_drivers::BCM2711_HDMI_STORE_PATH,
         image_drivers::build_bcm2711_hdmi_bundle,
     ),
-    (
+    ImageDriver::plain(
         image_drivers::V3D_STORE_PATH,
         image_drivers::build_v3d_bundle,
     ),
-    (
+    ImageDriver::plain(
         image_drivers::RPI_RTC_STORE_PATH,
         image_drivers::build_rpi_rtc_bundle,
     ),
-    (
+    ImageDriver::plain(
         image_drivers::RPI_FIRMWARE_CLOCKS_STORE_PATH,
         image_drivers::build_rpi_firmware_clocks_bundle,
     ),
-    (
+    ImageDriver::plain(
         image_drivers::I2C_BCM2835_STORE_PATH,
         image_drivers::build_i2c_bcm2835_bundle,
     ),
-    (
+    ImageDriver::plain(
         image_drivers::I2C_BRCMSTB_STORE_PATH,
         image_drivers::build_i2c_brcmstb_bundle,
     ),
-    (
+    ImageDriver::plain(
         image_drivers::DMA_BCM2835_STORE_PATH,
         image_drivers::build_dma_bcm2835_bundle,
     ),
-    (
+    ImageDriver::plain(
         image_drivers::IRQ_BRCMSTB_L2_STORE_PATH,
         image_drivers::build_irq_brcmstb_l2_bundle,
     ),
-    (
+    ImageDriver::plain(
         image_drivers::GPIO_BCM2835_STORE_PATH,
         image_drivers::build_gpio_bcm2835_bundle,
     ),
-    (
+    ImageDriver::plain(
+        image_drivers::SDIO_SDHCI_STORE_PATH,
+        image_drivers::build_sdio_sdhci_bundle,
+    ),
+    ImageDriver {
+        path: image_drivers::BRCMFMAC_STORE_PATH,
+        build: image_drivers::build_brcmfmac_bundle,
+        firmware: tairix_drv_network_brcmfmac::firmware::FIRMWARE,
+    },
+    ImageDriver::plain(
         image_drivers::SENSOR_BCM2711_THERMAL_STORE_PATH,
         image_drivers::build_sensor_bcm2711_thermal_bundle,
     ),
-    (
+    ImageDriver::plain(
         image_drivers::CPRMAN_BCM2711_STORE_PATH,
         image_drivers::build_cprman_bcm2711_bundle,
     ),
-    (
+    ImageDriver::plain(
         image_drivers::DVP_BCM2711_STORE_PATH,
         image_drivers::build_dvp_bcm2711_bundle,
     ),
-    (
+    ImageDriver::plain(
         image_drivers::PWM_AUDIO_STORE_PATH,
         image_drivers::build_pwm_audio_bundle,
     ),
-    (
+    ImageDriver::plain(
         image_drivers::I2S_AUDIO_STORE_PATH,
         image_drivers::build_i2s_audio_bundle,
     ),
-    (
+    ImageDriver::plain(
         image_drivers::USB_UAC_STORE_PATH,
         image_drivers::build_usb_uac_bundle,
     ),
-    (
+    ImageDriver::plain(
         image_drivers::PCM5102A_STORE_PATH,
         image_drivers::build_pcm5102a_bundle,
     ),
-    (
+    ImageDriver::plain(
         image_drivers::PCM5122_STORE_PATH,
         image_drivers::build_pcm5122_bundle,
     ),
-    (
+    ImageDriver::plain(
         image_drivers::DS3231_STORE_PATH,
         image_drivers::build_ds3231_bundle,
     ),
-    (
+    ImageDriver::plain(
         image_drivers::PCF8523_STORE_PATH,
         image_drivers::build_pcf8523_bundle,
     ),
-    (
+    ImageDriver::plain(
         image_drivers::PCF85063A_STORE_PATH,
         image_drivers::build_pcf85063a_bundle,
     ),
-    (
+    ImageDriver::plain(
         image_drivers::USB_MSD_STORE_PATH,
         image_drivers::build_usb_msd_bundle,
     ),
-    (
+    ImageDriver::plain(
         image_drivers::VOLMGR_STORE_PATH,
         image_drivers::build_volmgr_bundle,
     ),
-    (
+    ImageDriver::plain(
         image_drivers::RAID_MEMBER_STORE_PATH,
         image_drivers::build_raid_member_bundle,
     ),
-    (
+    ImageDriver::plain(
         image_drivers::RAID_STORE_PATH,
         image_drivers::build_raid_bundle,
     ),
@@ -2417,14 +2459,19 @@ fn build_image_driver_bundles(
     // The flashable Raspberry Pi image is an aarch64 target, so every bundle
     // is cross-compiled for that arch.
     let arch = PieArch::Aarch64;
-    PLATFORM_IMAGE_DRIVER_STORE
-        .iter()
-        .map(|(path, build)| build(ctx, arch, profile).map(|bytes| (*path, bytes)))
-        .chain(image_drivers::SERVED_FS_DRIVERS.iter().map(|driver| {
-            image_drivers::build_served_fs_bundle(ctx, arch, driver, profile)
-                .map(|bytes| (driver.store_path, bytes))
-        }))
-        .collect()
+    let mut files = DriverBundles::new();
+    for driver in PLATFORM_IMAGE_DRIVER_STORE {
+        files.push((driver.path.to_vec(), (driver.build)(ctx, arch, profile)?));
+        let firmware = driver_firmware::staged(ctx, driver.firmware)?;
+        for (pin, bytes) in driver.firmware.iter().zip(firmware) {
+            files.push((driver_firmware::store_path(driver.path, pin)?, bytes));
+        }
+    }
+    for driver in image_drivers::SERVED_FS_DRIVERS {
+        let bundle = image_drivers::build_served_fs_bundle(ctx, arch, driver, profile)?;
+        files.push((driver.store_path.to_vec(), bundle));
+    }
+    Ok(files)
 }
 
 /// Build the platform image and return the written whole-disk image's
@@ -2507,7 +2554,7 @@ fn build_platform_image(ctx: &Context, args: ImageArgs) -> Result<PathBuf, Strin
     let bundles = build_image_driver_bundles(ctx, profile)?;
     let drivers: Vec<(&[&[u8]], &[u8])> = bundles
         .iter()
-        .map(|(path, bytes)| (*path, bytes.as_slice()))
+        .map(|(path, bytes)| (path.as_slice(), bytes.as_slice()))
         .collect();
 
     // Compose the self-contained application bundles the read-only system
@@ -2791,8 +2838,8 @@ fn relative(base: &Path, path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        cargo_profile, cargo_subcommand_available, ci_long_plan, dir_size, host_build_command,
-        host_clippy, host_command, host_order_args, host_pass, image_drivers,
+        cargo_profile, cargo_subcommand_available, ci_long_plan, dir_size, driver_firmware,
+        host_build_command, host_clippy, host_command, host_order_args, host_pass, image_drivers,
         kernel_diag_feature_args, libtest, parse_image_args, parse_run_args, parse_test_options,
         run_session_spec, CiStage, Command, HostLane, HostRun, HostStep, LongStep, PassOrder, Path,
         RunBudget, RunMachine, CI_STAGES, CI_TEST_ARGS, DEFAULT_RUN_CPUS, DOCS_RUSTDOCFLAGS,
@@ -3282,9 +3329,52 @@ mod tests {
             image_drivers::VIRTIO_NET_STORE_PATH,
         ] {
             assert!(
-                PLATFORM_IMAGE_DRIVER_STORE.iter().any(|(p, _)| *p == path),
+                PLATFORM_IMAGE_DRIVER_STORE
+                    .iter()
+                    .any(|driver| driver.path == path),
                 "the image must ship the driver for every NIC it declares"
             );
+        }
+    }
+
+    /// The shipped driver store carries the Wi-Fi radio's path: the SDIO host
+    /// it sits behind, and its own driver with the firmware it runs.
+    #[test]
+    fn the_platform_driver_store_carries_the_pis_radio() {
+        assert!(PLATFORM_IMAGE_DRIVER_STORE
+            .iter()
+            .any(|driver| driver.path == image_drivers::SDIO_SDHCI_STORE_PATH));
+        let radio = PLATFORM_IMAGE_DRIVER_STORE
+            .iter()
+            .find(|driver| driver.path == image_drivers::BRCMFMAC_STORE_PATH)
+            .expect("the radio's driver ships");
+        for set in [
+            tairix_drv_network_brcmfmac::firmware::CYW43455,
+            tairix_drv_network_brcmfmac::firmware::CYW43456,
+        ] {
+            for pin in [set.image, set.nvram, set.clm] {
+                assert!(radio.firmware.contains(&pin), "{} ships", pin.name);
+            }
+        }
+    }
+
+    /// Every bundle the image ships keeps its firmware beside its `Run`, and
+    /// every file it pins is one a driver store can serve, under a name of
+    /// its own.
+    #[test]
+    fn the_platform_driver_stores_firmware_is_servable() {
+        for driver in PLATFORM_IMAGE_DRIVER_STORE {
+            for (index, pin) in driver.firmware.iter().enumerate() {
+                assert_eq!(driver_firmware::check_pin(pin), Ok(()));
+                assert!(driver_firmware::store_path(driver.path, pin).is_ok());
+                assert!(
+                    driver.firmware[..index]
+                        .iter()
+                        .all(|other| other.name != pin.name),
+                    "{} is pinned twice",
+                    pin.name
+                );
+            }
         }
     }
 
@@ -3301,7 +3391,9 @@ mod tests {
             image_drivers::USB_UAC_STORE_PATH,
         ] {
             assert!(
-                PLATFORM_IMAGE_DRIVER_STORE.iter().any(|(p, _)| *p == path),
+                PLATFORM_IMAGE_DRIVER_STORE
+                    .iter()
+                    .any(|driver| driver.path == path),
                 "the image must ship every audio driver the board can use"
             );
         }

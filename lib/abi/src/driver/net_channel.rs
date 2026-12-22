@@ -48,7 +48,8 @@
 //! over-length frame refuses with one typed [`Errno`] rather than guessing.
 
 use super::net::{
-    DeviceFacts, LinkState, MacAddress, McastFilter, NetOffloads, MAC_ADDRESS_LEN, MAX_MCAST_GROUPS,
+    AttachedTo, Attachment, DeviceFacts, LinkMedium, LinkState, MacAddress, McastFilter,
+    NetOffloads, MAC_ADDRESS_LEN, MAX_MCAST_GROUPS,
 };
 use super::net_ring::{RingGeometry, ServiceReport};
 use super::BufferClass;
@@ -97,7 +98,7 @@ const NET_NOTIFY_ENDPOINT_TAG: u64 = 0x4E4E_0000_0000_0000;
 /// The device-channel notify ports one stack process can name: the slot field
 /// of [`notify_endpoint_for`]'s id is a byte, so this is the most channels one
 /// stack serves at once.
-pub const NET_NOTIFY_SLOTS: u64 = 1 << 8;
+pub const NET_NOTIFY_SLOTS: u64 = crate::ipc::TAGGED_PORT_SLOTS;
 
 /// The notify-mailbox endpoint id the network stack binds for one managed
 /// channel-backed interface and passes to the driver in
@@ -123,7 +124,14 @@ pub const fn notify_endpoint_for(pid: u64, index: u64) -> Option<u64> {
     if index >= NET_NOTIFY_SLOTS {
         return None;
     }
-    Some(NET_NOTIFY_ENDPOINT_TAG | ((pid & crate::PID_MAX) << 8) | index)
+    Some(crate::ipc::tagged_port(NET_NOTIFY_ENDPOINT_TAG, pid, index))
+}
+
+/// Whether `id` is one of the notify ports [`notify_endpoint_for`] derives
+/// for `pid`: the only ports a NIC's driver is told to ring.
+#[must_use]
+pub const fn is_notify_endpoint_of(pid: u64, id: u64) -> bool {
+    crate::ipc::is_tagged_port_of(NET_NOTIFY_ENDPOINT_TAG, pid, id)
 }
 
 /// Operation discriminants (the request's fifth byte).
@@ -483,7 +491,7 @@ impl McastGroups {
         }
         let mut set = Self::empty();
         for (slot, group) in groups.iter().enumerate() {
-            if group.as_octets()[0] & 0x01 == 0 {
+            if !group.is_group() {
                 return Err(Errno::OutOfRange);
             }
             set.groups[slot] = *group;
@@ -750,9 +758,7 @@ impl NetChannelRequest {
         let mut groups = [MacAddress::BROADCAST; MAX_MCAST_GROUPS];
         for (slot, group) in groups.iter_mut().take(count).enumerate() {
             let at = HEADER_LEN + 2 + slot * MAC_ADDRESS_LEN;
-            let mut octets = [0u8; MAC_ADDRESS_LEN];
-            octets.copy_from_slice(&bytes[at..at + MAC_ADDRESS_LEN]);
-            *group = MacAddress::new(octets);
+            *group = MacAddress::read(bytes, at).ok_or(Errno::LengthOutOfRange)?;
         }
         // Re-validate through the constructor so a hostile frame cannot
         // smuggle a unicast address into the device's filter.
@@ -881,10 +887,29 @@ impl NetChannelNotify {
 
 // --- DeviceFacts wire codec (the Facts reply payload) -------------------
 
-/// Wire length of a [`DeviceFacts`] payload: mac (6) + mtu (4) + offloads
-/// (4) + `rx_queues` (2) + link (1) + multicast-filter kind (1) +
-/// multicast slots (2).
-const FACTS_PAYLOAD_LEN: usize = MAC_ADDRESS_LEN + 4 + 4 + 4 + 2 + 1 + 1 + 2;
+/// Byte offsets of each [`DeviceFacts`] field within the Facts reply's
+/// payload.
+mod facts {
+    use crate::driver::net::MAC_ADDRESS_LEN;
+
+    pub const MAC: usize = 0;
+    pub const MTU: usize = MAC + MAC_ADDRESS_LEN;
+    pub const MAX_TX_FRAME: usize = MTU + 4;
+    pub const OFFLOADS: usize = MAX_TX_FRAME + 4;
+    pub const RX_QUEUES: usize = OFFLOADS + 4;
+    pub const LINK: usize = RX_QUEUES + 2;
+    pub const MCAST_KIND: usize = LINK + 1;
+    pub const MCAST_SLOTS: usize = MCAST_KIND + 1;
+    pub const MEDIUM: usize = MCAST_SLOTS + 2;
+    pub const ROAM: usize = MEDIUM + 1;
+    pub const PERMANENT: usize = ROAM + 1;
+    pub const GENERATION: usize = PERMANENT + MAC_ADDRESS_LEN;
+    pub const NETWORK: usize = GENERATION + 4;
+    pub const LEN: usize = NETWORK + 8;
+}
+
+/// Wire length of a [`DeviceFacts`] payload.
+const FACTS_PAYLOAD_LEN: usize = facts::LEN;
 
 /// Wire byte for [`McastFilter::Unfiltered`].
 const MCAST_UNFILTERED: u8 = 0;
@@ -906,24 +931,29 @@ const LINK_DOWN: u8 = 0;
 pub fn encode_facts_reply(result: Result<DeviceFacts, Errno>) -> [u8; NET_CHANNEL_FACTS_REPLY_LEN] {
     let mut out = [0u8; NET_CHANNEL_FACTS_REPLY_LEN];
     match result {
-        Ok(facts) => {
+        Ok(device) => {
             // status stays 0.
             let body = &mut out[4..];
-            body[..MAC_ADDRESS_LEN].copy_from_slice(facts.mac.as_octets());
-            put_u32(body, MAC_ADDRESS_LEN, facts.mtu);
-            put_u32(body, MAC_ADDRESS_LEN + 4, facts.max_tx_frame);
-            put_u32(body, MAC_ADDRESS_LEN + 8, facts.offloads.bits());
-            put_u16(body, MAC_ADDRESS_LEN + 12, facts.rx_queues);
-            body[MAC_ADDRESS_LEN + 14] = match facts.link {
+            body[facts::MAC..facts::MTU].copy_from_slice(device.mac.as_octets());
+            put_u32(body, facts::MTU, device.mtu);
+            put_u32(body, facts::MAX_TX_FRAME, device.max_tx_frame);
+            put_u32(body, facts::OFFLOADS, device.offloads.bits());
+            put_u16(body, facts::RX_QUEUES, device.rx_queues);
+            body[facts::LINK] = match device.link {
                 LinkState::Up => LINK_UP,
                 LinkState::Down => LINK_DOWN,
             };
-            let (kind, slots) = match facts.multicast_filter {
+            let (kind, slots) = match device.multicast_filter {
                 McastFilter::Unfiltered => (MCAST_UNFILTERED, 0),
                 McastFilter::Slots(slots) => (MCAST_SLOTS, slots),
             };
-            body[MAC_ADDRESS_LEN + 15] = kind;
-            put_u16(body, MAC_ADDRESS_LEN + 16, slots);
+            body[facts::MCAST_KIND] = kind;
+            put_u16(body, facts::MCAST_SLOTS, slots);
+            body[facts::MEDIUM] = device.medium as u8;
+            body[facts::ROAM] = u8::from(device.attachment.to.roam);
+            body[facts::PERMANENT..facts::GENERATION].copy_from_slice(device.permanent.as_octets());
+            put_u32(body, facts::GENERATION, device.attachment.generation);
+            put_u64(body, facts::NETWORK, device.attachment.to.network);
         }
         Err(err) => crate::reply::put_refusal(&mut out, err),
     }
@@ -940,36 +970,40 @@ pub fn encode_facts_reply(result: Result<DeviceFacts, Errno>) -> [u8; NET_CHANNE
 ///   offload/facts value that fails validation.
 pub fn decode_facts_reply(bytes: &[u8]) -> Result<DeviceFacts, Errno> {
     let body = crate::reply::take_payload(bytes, NET_CHANNEL_FACTS_REPLY_LEN)?;
-    let mut mac = [0u8; MAC_ADDRESS_LEN];
-    mac.copy_from_slice(&body[..MAC_ADDRESS_LEN]);
-    let mtu = read_u32(body, MAC_ADDRESS_LEN);
-    let max_tx_frame = read_u32(body, MAC_ADDRESS_LEN + 4);
-    let offloads = NetOffloads::from_bits(read_u32(body, MAC_ADDRESS_LEN + 8))?;
-    let rx_queues = read_u16(body, MAC_ADDRESS_LEN + 12);
-    let link = match body[MAC_ADDRESS_LEN + 14] {
+    let address = |at: usize| MacAddress::read(body, at).ok_or(Errno::LengthOutOfRange);
+    let link = match body[facts::LINK] {
         LINK_UP => LinkState::Up,
         LINK_DOWN => LinkState::Down,
         _ => return Err(Errno::OutOfRange),
     };
-    let slots = read_u16(body, MAC_ADDRESS_LEN + 16);
-    let multicast_filter = match body[MAC_ADDRESS_LEN + 15] {
+    let slots = read_u16(body, facts::MCAST_SLOTS);
+    let multicast_filter = match body[facts::MCAST_KIND] {
         // An unfiltered device has no slot count; a dirty one is a corrupt
         // report, not a device that filters.
         MCAST_UNFILTERED if slots == 0 => McastFilter::Unfiltered,
         MCAST_SLOTS => McastFilter::Slots(slots),
         _ => return Err(Errno::OutOfRange),
     };
-    let facts = DeviceFacts {
-        mac: MacAddress::new(mac),
-        mtu,
+    let device = DeviceFacts {
+        medium: LinkMedium::from_u8(body[facts::MEDIUM])?,
+        mac: address(facts::MAC)?,
+        permanent: address(facts::PERMANENT)?,
+        attachment: Attachment {
+            generation: read_u32(body, facts::GENERATION),
+            to: AttachedTo {
+                network: read_u64(body, facts::NETWORK),
+                roam: crate::le::decode_bool(body[facts::ROAM])?,
+            },
+        },
+        mtu: read_u32(body, facts::MTU),
         link,
-        offloads,
-        rx_queues,
-        max_tx_frame,
+        offloads: NetOffloads::from_bits(read_u32(body, facts::OFFLOADS))?,
+        rx_queues: read_u16(body, facts::RX_QUEUES),
+        max_tx_frame: read_u32(body, facts::MAX_TX_FRAME),
         multicast_filter,
     };
-    facts.validate()?;
-    Ok(facts)
+    device.validate()?;
+    Ok(device)
 }
 
 // --- ServiceReport wire codec (the Service reply payload) ---------------
@@ -985,7 +1019,9 @@ mod service {
     pub const RX_RING_FULL: usize = 16;
     pub const LINK: usize = 17;
     pub const HARVESTED: usize = 18;
-    pub const LEN: usize = 22;
+    pub const ATTACHMENT: usize = 22;
+    pub const MISSED: usize = 26;
+    pub const LEN: usize = 34;
 }
 
 /// Wire length of a [`ServiceReport`] payload.
@@ -1053,6 +1089,8 @@ pub fn encode_service_reply(
                 LinkState::Down => LINK_DOWN,
             };
             put_u32(body, service::HARVESTED, report.harvested);
+            put_u32(body, service::ATTACHMENT, report.attachment);
+            put_u64(body, service::MISSED, report.missed);
         }
         Err(err) => crate::reply::put_refusal(&mut out, err),
     }
@@ -1087,8 +1125,10 @@ pub fn decode_service_reply(bytes: &[u8]) -> Result<ServiceReport, Errno> {
         received,
         harvested: read_u32(body, service::HARVESTED),
         filtered,
+        missed: read_u64(body, service::MISSED),
         rx_ring_full,
         link,
+        attachment: read_u32(body, service::ATTACHMENT),
     })
 }
 
@@ -1216,9 +1256,67 @@ mod tests {
         assert_eq!(decode_facts_reply(&short), Err(Errno::OutOfRange));
     }
 
+    /// A radio's facts carry its medium, the address it joined from beside
+    /// its own, and what its link is attached to; every byte survives.
+    #[test]
+    fn a_radios_attachment_and_addresses_survive_the_facts_round_trip() {
+        let radio = DeviceFacts {
+            medium: LinkMedium::Wireless,
+            mac: MacAddress::new([0x06, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]),
+            permanent: MacAddress::new([0xb8, 0x27, 0xeb, 1, 2, 3]),
+            attachment: Attachment {
+                generation: 7,
+                to: AttachedTo {
+                    network: 0x0123_4567_89ab_cdef,
+                    roam: true,
+                },
+            },
+            ..facts()
+        };
+        assert_eq!(
+            decode_facts_reply(&encode_facts_reply(Ok(radio))),
+            Ok(radio)
+        );
+        let mut bad = encode_facts_reply(Ok(radio));
+        bad[4 + facts::MEDIUM] = 2;
+        assert_eq!(decode_facts_reply(&bad), Err(Errno::OutOfRange));
+        let mut bad = encode_facts_reply(Ok(radio));
+        bad[4 + facts::ROAM] = 2;
+        assert_eq!(decode_facts_reply(&bad), Err(Errno::OutOfRange));
+        let group = DeviceFacts {
+            mac: MacAddress::new([0x01, 0, 0x5e, 0, 0, 1]),
+            ..radio
+        };
+        assert_eq!(
+            group.validate(),
+            Err(Errno::OutOfRange),
+            "a group address carries no unicast frames"
+        );
+        let group = DeviceFacts {
+            permanent: MacAddress::new([0x01, 0, 0x5e, 0, 0, 1]),
+            ..radio
+        };
+        assert_eq!(group.validate(), Err(Errno::OutOfRange));
+    }
+
+    #[test]
+    fn the_attachment_generation_survives_the_service_round_trip() {
+        let report = ServiceReport {
+            attachment: 0xfeed_beef,
+            ..ServiceReport::default()
+        };
+        assert_eq!(
+            decode_service_reply(&encode_service_reply(Ok(report))),
+            Ok(report)
+        );
+    }
+
     fn facts() -> DeviceFacts {
         DeviceFacts {
             mac: MacAddress::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]),
+            medium: LinkMedium::Ethernet,
+            permanent: MacAddress::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]),
+            attachment: Attachment::default(),
             mtu: 1500,
             link: LinkState::Up,
             offloads: NetOffloads::from_bits(NetOffloads::TX_CSUM_UDP.bits())
@@ -1492,8 +1590,10 @@ mod tests {
             received: 7,
             harvested: 9,
             filtered: 11,
+            missed: 13,
             rx_ring_full: true,
             link: LinkState::Down,
+            attachment: 0,
         };
         let ok = encode_service_reply(Ok(report));
         assert_eq!(decode_service_reply(&ok), Ok(report));

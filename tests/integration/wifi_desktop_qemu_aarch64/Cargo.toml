@@ -1,0 +1,24 @@
+[package]
+name = "tairix-test-wifi-desktop-qemu-aarch64"
+description = "plans/WIRELESS.md W13 QEMU integration test: boot the production aarch64 tairix-kernel pipeline into the graphical world against the wifi-desktop-root disk, whose driver store holds the keyboard and framebuffer drivers with the fixture radio in the virtio-net driver's place, and the harness's Wi-Fi DHCP-server peer on the QEMU dgram netdev. The pointer opens the Wi-Fi panel from the bar's network signal and chooses the WPA3 network; the passphrase is typed into the desktop's join window; the run passes once the scripts are done and the peer has leased that network's private address."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "tairix-test-wifi-desktop-qemu-aarch64"
+path = "src/main.rs"
+
+# The guest boots the production pipeline unchanged and never exits on its
+# own: the harness ends the run on the peer's verdict once the scripts are done.
+[target.'cfg(all(target_arch = "aarch64", target_os = "none"))'.dependencies]
+tairix-itest-boot-chassis = { path = "../boot_chassis", version = "=0.0.0" }
+
+[build-dependencies]
+tairix-itest-harness = { path = "../harness", version = "=0.0.0" }

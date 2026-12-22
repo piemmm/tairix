@@ -39,12 +39,27 @@ pub trait Delay {
 /// The host binds the device's interrupt line and parks the caller on it; a
 /// driver cannot name that machinery, so the host lends it through this.
 pub trait CompletionWait: Delay {
-    /// Block until the device signals or the host's bounded budget elapses.
+    /// Block until the device signals or `budget_ns` elapses.
     ///
     /// [`CompletionSignal::TimedOut`] is a silent device, which the caller
     /// fails closed on; a spurious wake is a [`CompletionSignal::Fired`] the
     /// caller's re-read of the device's status answers.
-    fn await_irq(&self) -> CompletionSignal;
+    fn await_irq(&self, budget_ns: u64) -> CompletionSignal;
+
+    /// The device has stopped asserting the interrupt the waits answered:
+    /// the line it may share with another device's driver delivers again
+    /// before this one waits again. The driver says so once it has cleared
+    /// what it was waiting for, however its wait ended.
+    fn serviced(&self);
+
+    /// No request is outstanding and the device's interrupt sources are off,
+    /// so it raises nothing: the line it may share holds up no other device's
+    /// interrupt until [`Self::active`].
+    fn idle(&self);
+
+    /// A request is about to start, before the device's interrupt sources go
+    /// back on: the line's interrupts are this device's to take again.
+    fn active(&self);
 }
 
 impl<T: Delay + ?Sized> Delay for &T {
@@ -58,8 +73,20 @@ impl<T: Delay + ?Sized> Delay for &T {
 }
 
 impl<T: CompletionWait + ?Sized> CompletionWait for &T {
-    fn await_irq(&self) -> CompletionSignal {
-        (**self).await_irq()
+    fn await_irq(&self, budget_ns: u64) -> CompletionSignal {
+        (**self).await_irq(budget_ns)
+    }
+
+    fn serviced(&self) {
+        (**self).serviced();
+    }
+
+    fn idle(&self) {
+        (**self).idle();
+    }
+
+    fn active(&self) {
+        (**self).active();
     }
 }
 
@@ -73,6 +100,8 @@ mod tests {
     struct Recorder {
         slept_us: Cell<u32>,
         waits: Cell<u32>,
+        serviced: Cell<u32>,
+        idle: Cell<bool>,
     }
 
     impl Delay for Recorder {
@@ -86,9 +115,22 @@ mod tests {
     }
 
     impl CompletionWait for Recorder {
-        fn await_irq(&self) -> CompletionSignal {
+        fn await_irq(&self, budget_ns: u64) -> CompletionSignal {
+            assert_eq!(budget_ns, 9, "the budget asked reaches the wait");
             self.waits.set(self.waits.get() + 1);
             CompletionSignal::TimedOut
+        }
+
+        fn serviced(&self) {
+            self.serviced.set(self.serviced.get() + 1);
+        }
+
+        fn idle(&self) {
+            self.idle.set(true);
+        }
+
+        fn active(&self) {
+            self.idle.set(false);
         }
     }
 
@@ -99,13 +141,21 @@ mod tests {
         let recorder = Recorder {
             slept_us: Cell::new(0),
             waits: Cell::new(0),
+            serviced: Cell::new(0),
+            idle: Cell::new(false),
         };
         let lent: &dyn CompletionWait = &recorder;
         let borrowed = &lent;
         borrowed.delay_us(7);
         assert_eq!(borrowed.now_us(), 42);
-        assert_eq!(borrowed.await_irq(), CompletionSignal::TimedOut);
+        assert_eq!(borrowed.await_irq(9), CompletionSignal::TimedOut);
+        borrowed.serviced();
+        borrowed.idle();
+        assert!(recorder.idle.get());
+        borrowed.active();
+        assert!(!recorder.idle.get());
         assert_eq!(recorder.slept_us.get(), 7);
         assert_eq!(recorder.waits.get(), 1);
+        assert_eq!(recorder.serviced.get(), 1);
     }
 }

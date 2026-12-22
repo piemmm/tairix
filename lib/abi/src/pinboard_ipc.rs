@@ -515,15 +515,11 @@ pub fn encode_sound_themes(names: &[&str], out: &mut [u8]) -> Result<usize, Errn
 ///
 /// # Errors
 ///
-/// What [`decode_page_reply`] refuses, [`Errno::LengthOutOfRange`] for a
-/// frame longer than its records, [`Errno::BadMagic`] for a dirty record
-/// tail, and [`Errno::OutOfRange`] for a name that is empty, too long, not
-/// UTF-8 or holds a control character.
+/// What [`decode_page_reply`] refuses, [`Errno::BadMagic`] for a dirty
+/// record tail, and [`Errno::OutOfRange`] for a name that is empty, too long,
+/// not UTF-8 or holds a control character.
 pub fn decode_sound_themes(bytes: &[u8]) -> Result<ThemePage<'_>, Errno> {
     let (count, records) = decode_page_reply(bytes, THEME_RECORD_LEN, SOUND_THEMES_PAGE)?;
-    if bytes.len() != STATUS_REPLY_LEN + PAGE_HEADER_LEN + records.len() {
-        return Err(Errno::LengthOutOfRange);
-    }
     for record in records.as_chunks::<THEME_RECORD_LEN>().0 {
         theme_name(record)?;
     }

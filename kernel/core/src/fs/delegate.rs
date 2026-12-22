@@ -1269,9 +1269,10 @@ impl<R: FilesystemRead + FilesystemSecurity + ?Sized> DelegatedFs<'_, R> {
         cred: &Credentials<'_>,
         walk: Walk,
         max: u64,
+        offset: u64,
         len: usize,
         buf: &mut Vec<u8>,
-    ) -> Result<(), BoundedReadError> {
+    ) -> Result<u64, BoundedReadError> {
         let reached = walk.reached()?;
         if reached.info.kind != NodeKind::RegularFile {
             return Err(BoundedReadError::NotAFile);
@@ -1280,15 +1281,15 @@ impl<R: FilesystemRead + FilesystemSecurity + ?Sized> DelegatedFs<'_, R> {
             return Err(BoundedReadError::TooLarge);
         }
         reached.meta.authorize(cred, Access::Read)?;
-        let size = usize::try_from(reached.info.size)
+        let size = usize::try_from(reached.info.size.saturating_sub(offset))
             .map_err(|_| BoundedReadError::TooLarge)?
             .min(len);
         let start = buf.len();
         buf.try_reserve_exact(size)
             .map_err(|_| BoundedReadError::OutOfMemory)?;
         buf.resize(start + size, 0);
-        let refusal = match self.fs.read_at(reached.node, 0, &mut buf[start..]) {
-            Ok(read) if read == size => return Ok(()),
+        let refusal = match self.fs.read_at(reached.node, offset, &mut buf[start..]) {
+            Ok(read) if read == size => return Ok(reached.info.size),
             Ok(_) => BoundedReadError::ShortRead,
             Err(err) => BoundedReadError::Vfs(map_driver_error(err)),
         };

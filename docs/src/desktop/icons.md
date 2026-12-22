@@ -46,9 +46,15 @@ panicking (`AGENTS.md` §2.9).
 
 `IconKind` is the closed set of built-in glyphs: the status kinds (`Network`
 — rising signal bars, and `NetworkOffline` — the same bars with a cross in the
-corner above the short one — `Volume` and `VolumeMuted` — the speaker cone,
-then struck through — `Microphone` for sound being recorded, `Battery`,
-`Bell`), the
+corner above the short one — the Wi-Fi fan in four strengths, its source lit
+out to as many arcs as `signal_bars` counts (`WifiSignalWeak`,
+`WifiSignalFair`, `WifiSignalGood`, then `WiFi` itself, chosen by
+`IconKind::wifi_signal`), `WifiOff` — the fan unlit and struck through —
+`WifiDisconnected` — the fan unlit, source and all: on and joined to nothing —
+`WifiJoining` — its outer arcs in dashes — and `Secured`, the small solid
+padlock beside a network that asks for a passphrase, `Volume` and
+`VolumeMuted` — the speaker cone, then struck through — `Microphone` for sound
+being recorded, `Battery`, `Bell`), the
 file-manager kinds
 (`Folder`/`FolderFilled`/`FolderOpen` — an empty folder, one that holds
 something, and an open one — the `FolderBack`/`FolderFront` halves a folder's
@@ -152,7 +158,10 @@ plate spans the whole slot, so its flat edges fall on pixel boundaries, and
 nothing is ever resampled, so no scale leaves one edge of a stroke solid and
 its mirror grey. The symbols are authored as SVG path data on a 24-unit grid
 and built through `lib/svg`'s one flattener and stroker, so a symbol and a
-decoded SVG asset are the same drawing to the rasteriser. The symbol is also
+decoded SVG asset are the same drawing to the rasteriser. A symbol is drawn in
+one colour; a mark may be faint, that colour at a fixed fraction of its
+opacity, so an unlit part — a signal's missing arcs — still reads as one hue in
+the tinted glyph and in the coverage mask alike. The symbol is also
 the kind's tintable glyph: `glyph_mask(kind, side)` — what a button or a
 menu row draws in its own colour — is the symbol alone, never a tinted plate,
 fitted to the pixel grid of its side ([lib/icon](../lib/icon.md)). The badge

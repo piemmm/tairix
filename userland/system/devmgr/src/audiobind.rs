@@ -23,7 +23,6 @@
 //! fatal to the observe loop.
 
 use alloc::collections::BTreeSet;
-use alloc::vec::Vec;
 use core::hash::Hasher;
 
 use tairix_abi::audio::AudioBaseline;
@@ -34,6 +33,7 @@ use tairix_hash::{HashSeed, SipHash13};
 use tairix_log::{log as log_event, Event, EventId, Field, FieldValue, Level, Sink};
 
 use crate::events;
+use crate::handoff::{self, Ledger};
 
 /// The device manager's call into the audio service to adopt one audio
 /// driver's device channel.
@@ -151,8 +151,7 @@ fn place(node: &HwNode) -> (u16, u32, u64) {
 /// over is skipped.
 #[derive(Default)]
 pub struct AudioBindState {
-    bound: BTreeSet<u64>,
-    deferred: bool,
+    bound: Ledger<u64, ()>,
     delivered: Option<AudioBaseline>,
     baseline_deferred: bool,
 }
@@ -164,10 +163,19 @@ impl AudioBindState {
         Self::default()
     }
 
+    /// Forget every hand-off and the baseline's delivery, so each live
+    /// channel is offered and the baseline delivered again: an audio service
+    /// that restarted holds none of them, and one that did not answers a
+    /// repeat as before.
+    pub fn reoffer(&mut self) {
+        self.bound.reoffer();
+        self.delivered = None;
+    }
+
     /// Whether the channel `endpoint_id` has already been handed over.
     #[must_use]
     pub fn is_bound(&self, endpoint_id: u64) -> bool {
-        self.bound.contains(&endpoint_id)
+        self.bound.get(endpoint_id).is_some()
     }
 
     /// Whether the last pass left a discovered channel unbound or retired
@@ -177,7 +185,7 @@ impl AudioBindState {
     /// so a caller that parks for one would never retry the hand-off.
     #[must_use]
     pub fn has_deferred_work(&self) -> bool {
-        self.deferred || self.baseline_deferred
+        self.bound.has_deferred_work() || self.baseline_deferred
     }
 }
 
@@ -243,44 +251,41 @@ pub fn bind_new_channels(
     audiod: &mut dyn AudiodBind,
     sink: &dyn Sink,
 ) {
-    state.deferred = false;
+    state.bound.begin();
     retire_vanished(nodes, state, audiod, sink);
     for node in nodes {
         let Some(endpoint) = node.channel_endpoint(AUDIOCHAN_NODE_COMPATIBLE) else {
             continue;
         };
-        if state.bound.contains(&endpoint) {
+        if state.is_bound(endpoint) {
             continue;
         }
         let Some(location) = device_location(nodes, node) else {
             // A channel the tree does not place has no device behind it to
             // name; a later generation may complete it.
-            state.deferred = true;
+            state.bound.defer();
             continue;
         };
-        match audiod.bind_driver(endpoint, location) {
-            Ok(()) => {
-                state.bound.insert(endpoint);
-                audit(
-                    sink,
-                    events::AUDIOD_BOUND,
-                    Level::Info,
-                    "audiochan device channel bound to audio service",
-                    endpoint,
-                    None,
-                );
-            }
-            Err(err) => {
-                state.deferred = true;
-                audit(
-                    sink,
-                    events::AUDIOD_BIND_FAILED,
-                    Level::Warn,
-                    "audiochan device-channel bind to audio service failed; will retry",
-                    endpoint,
-                    Some(err),
-                );
-            }
+        match state
+            .bound
+            .hand_over(endpoint, || audiod.bind_driver(endpoint, location))
+        {
+            Ok(()) => audit(
+                sink,
+                events::AUDIOD_BOUND,
+                Level::Info,
+                "audiochan device channel bound to audio service",
+                endpoint,
+                None,
+            ),
+            Err(err) => audit(
+                sink,
+                events::AUDIOD_BIND_FAILED,
+                Level::Warn,
+                "audiochan device-channel bind to audio service failed; will retry",
+                endpoint,
+                Some(err),
+            ),
         }
     }
 }
@@ -298,39 +303,30 @@ fn retire_vanished(
         .iter()
         .filter_map(|node| node.channel_endpoint(AUDIOCHAN_NODE_COMPATIBLE))
         .collect();
-    let gone: Vec<u64> = state
-        .bound
-        .iter()
-        .copied()
-        .filter(|endpoint| !present.contains(endpoint))
-        .collect();
-    for endpoint in gone {
-        match audiod.unbind_driver(endpoint) {
-            // A device the service already let go needs no word from here.
-            Ok(()) | Err(Errno::NotFound) => {
-                state.bound.remove(&endpoint);
-                audit(
-                    sink,
-                    events::AUDIOD_UNBOUND,
-                    Level::Info,
-                    "audiochan device channel left the tree; retired from the audio service",
-                    endpoint,
-                    None,
-                );
-            }
-            Err(err) => {
-                state.deferred = true;
-                audit(
-                    sink,
-                    events::AUDIOD_BIND_FAILED,
-                    Level::Warn,
-                    "audiochan device-channel retirement failed; will retry",
-                    endpoint,
-                    Some(err),
-                );
-            }
-        }
-    }
+    state.bound.release(
+        |endpoint, ()| !present.contains(&endpoint),
+        |endpoint, ()| audiod.unbind_driver(endpoint),
+        |endpoint, ()| {
+            audit(
+                sink,
+                events::AUDIOD_UNBOUND,
+                Level::Info,
+                "audiochan device channel left the tree; retired from the audio service",
+                endpoint,
+                None,
+            );
+        },
+        |endpoint, (), err| {
+            audit(
+                sink,
+                events::AUDIOD_BIND_FAILED,
+                Level::Warn,
+                "audiochan device-channel retirement failed; will retry",
+                endpoint,
+                Some(err),
+            );
+        },
+    );
 }
 
 /// Emit one audit record carrying the channel endpoint the decision was
@@ -349,25 +345,7 @@ fn audit(
         key: "endpoint",
         value: FieldValue::UnsignedInt(endpoint),
     };
-    let fields = match error {
-        Some(err) => &[
-            endpoint,
-            Field {
-                key: "error",
-                value: FieldValue::Error(err),
-            },
-        ][..],
-        None => &[endpoint][..],
-    };
-    log_event(
-        sink,
-        &Event {
-            level,
-            id,
-            message,
-            fields,
-        },
-    );
+    handoff::audit(sink, id, level, message, endpoint, None, error);
 }
 
 #[cfg(test)]

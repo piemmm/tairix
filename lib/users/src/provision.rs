@@ -50,7 +50,7 @@ use crate::grants::{
     capability_set, AUDIOD_CEILING, CONFD_CEILING, DEVMGR_CEILING, DISCOVERYD_CEILING,
     FONTD_CEILING, GREETER_CEILING, JOURNALD_CEILING, LOGIN_CEILING, NETSTACK_CEILING,
     SEATMGR_CEILING, SETTINGSD_CEILING, SMBD_CEILING, SMBFS_CEILING, SOUNDD_CEILING,
-    SYSINFOD_CEILING, THERMALD_CEILING, TIMED_CEILING,
+    SYSINFOD_CEILING, THERMALD_CEILING, TIMED_CEILING, WLAND_CEILING,
 };
 use crate::groups::GroupRecord;
 use crate::password::StoredPassword;
@@ -187,6 +187,13 @@ pub const SMBD_USERNAME: &str = "smbd";
 
 /// The [`Uid`] of [`SMBD_USERNAME`].
 pub const SMBD_UID: Uid = Uid(account::SMBD_UID);
+
+/// Name of the wireless service account — the one process that drives the
+/// radios' control channels.
+pub const WLAND_USERNAME: &str = "wland";
+
+/// The [`Uid`] of [`WLAND_USERNAME`].
+pub const WLAND_UID: Uid = Uid(account::WLAND_UID);
 
 /// One compiled-in account's specification: the single row both
 /// [`system_accounts`] and [`system_account_uid`] read, so the record
@@ -327,6 +334,13 @@ const SYSTEM_ACCOUNTS: &[SystemAccountSpec] = &[
         primary_gid: SERVICES_GID,
         display_name: "File Sharing Service",
         ceiling: SMBD_CEILING,
+    },
+    SystemAccountSpec {
+        username: WLAND_USERNAME,
+        uid: WLAND_UID,
+        primary_gid: SERVICES_GID,
+        display_name: "Wireless Service",
+        ceiling: WLAND_CEILING,
     },
 ];
 
@@ -499,6 +513,7 @@ mod tests {
                 ("smbfs", 24, 101),
                 ("journald", 25, 101),
                 ("smbd", 26, 101),
+                ("wland", 27, 101),
             ]
         );
         for record in &records {
@@ -582,6 +597,10 @@ mod tests {
             capability_set(JOURNALD_CEILING)
         );
         assert_eq!(by_name("smbd").capabilities(), capability_set(SMBD_CEILING));
+        assert_eq!(
+            by_name("wland").capabilities(),
+            capability_set(WLAND_CEILING)
+        );
     }
 
     #[test]

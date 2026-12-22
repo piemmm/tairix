@@ -1833,7 +1833,8 @@ mod tests {
                 "switchboard",
                 "sysinfod",
                 "thermald",
-                "timed"
+                "timed",
+                "wland"
             ]
         );
     }

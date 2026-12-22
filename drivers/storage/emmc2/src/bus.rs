@@ -1,8 +1,9 @@
 //! The SD bus timings the driver negotiates, how it picks one, and what it
 //! reports having picked.
 
-use crate::host::HostCaps;
 use crate::BringUpFault;
+use tairix_sdhci::caps::HostCaps;
+use tairix_sdhci::engine::{DEFAULT_SPEED_HZ, HIGH_SPEED_HZ};
 
 /// A bus timing the card and host both drive.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -27,8 +28,8 @@ impl BusMode {
     #[must_use]
     pub const fn max_clock_hz(self) -> u32 {
         match self {
-            Self::DefaultSpeed | Self::Sdr12 => 25_000_000,
-            Self::HighSpeed | Self::Sdr25 | Self::Ddr50 => 50_000_000,
+            Self::DefaultSpeed | Self::Sdr12 => DEFAULT_SPEED_HZ,
+            Self::HighSpeed | Self::Sdr25 | Self::Ddr50 => HIGH_SPEED_HZ,
             Self::Sdr50 => 100_000_000,
         }
     }
@@ -66,7 +67,7 @@ impl BusMode {
     /// every mode faster than 25 MHz does.
     #[must_use]
     pub(crate) const fn high_speed_timing(self) -> bool {
-        self.max_clock_hz() > 25_000_000
+        self.max_clock_hz() > DEFAULT_SPEED_HZ
     }
 
     /// A stable, terse name for the mode, for the operator-facing link record.

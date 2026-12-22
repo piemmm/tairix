@@ -350,6 +350,13 @@ pub const ICON_KINDS: [IconKind; core::mem::variant_count::<IconKind>()] = [
     IconKind::SharingServices,
     IconKind::FileSharing,
     IconKind::NetworkShares,
+    IconKind::WifiSignalWeak,
+    IconKind::WifiSignalFair,
+    IconKind::WifiSignalGood,
+    IconKind::WifiOff,
+    IconKind::WifiJoining,
+    IconKind::Secured,
+    IconKind::WifiDisconnected,
 ];
 
 /// A source of on-disk SVG icon assets, one per [`IconKind`].

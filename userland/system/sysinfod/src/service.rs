@@ -23,6 +23,7 @@ use tairix_abi::sysinfo::{
     ViewBindingRecord, VolumeIoHealthRecord, VolumeIoQueueRecord, VolumeIoStatsRecord,
     VolumeRemovalRecord,
 };
+use tairix_abi::wlan::WlanStatus;
 use tairix_abi::{Errno, LimitKind};
 use tairix_log::{log, Event, EventId, Field, Level, Sink};
 
@@ -521,6 +522,10 @@ fn net_list(source: &dyn SysinfoSource, page: &mut ListPage<'_>) -> Option<Resul
             || source.net_time_servers(caller),
             NetServerAddr::to_le_bytes,
         ),
+        SysinfoQueryId::NET_WIRELESS_STATE => page.of(
+            || source.net_wireless_state(caller),
+            WlanStatus::to_le_bytes,
+        ),
         _ => return None,
     })
 }
@@ -989,6 +994,7 @@ mod tests {
         VolumeRemovalRecord, MOUNT_NO_OWNER,
     };
     use tairix_abi::time::{Duration64, Time64};
+    use tairix_abi::wlan::WlanStatus;
     use tairix_abi::MEMORY_CLASS_COUNT;
     use tairix_abi::{
         CapabilityId, Errno, LimitKind, Origin, ProcId, ResourceLimit, SchedPriority, TrustDomain,
@@ -1371,6 +1377,7 @@ mod tests {
                 "smbd" => Ok(tairix_abi::ServiceStanding {
                     enrolment: tairix_abi::ServiceEnrolment::Disabled,
                     state: None,
+                    incarnation: 0,
                 }),
                 _ => Err(Errno::NotFound),
             }
@@ -1597,6 +1604,12 @@ mod tests {
         ) -> Result<alloc::vec::Vec<NetServerAddr>, Errno> {
             self.note_list_read();
             Ok(fixture_time_servers())
+        }
+        fn net_wireless_state(
+            &self,
+            _caller: &Caller,
+        ) -> Result<alloc::vec::Vec<WlanStatus>, Errno> {
+            Ok(alloc::vec![fixture_wireless()])
         }
         fn irqs(&self, _caller: &Caller) -> Result<alloc::vec::Vec<IrqRecord>, Errno> {
             Ok(alloc::vec![
@@ -2329,6 +2342,7 @@ mod tests {
             Ok(tairix_abi::ServiceStanding {
                 enrolment: tairix_abi::ServiceEnrolment::Disabled,
                 state: None,
+                incarnation: 0,
             })
         );
         assert!(sink.events.borrow().as_slice().is_empty(), "not audited");
@@ -3105,6 +3119,24 @@ mod tests {
         ]
     }
 
+    /// A radio scanning again after a join that found no network.
+    fn fixture_wireless() -> WlanStatus {
+        let mut iface = [0u8; tairix_abi::net_ipc::IF_NAME_LEN];
+        iface[..5].copy_from_slice(b"wlan0");
+        WlanStatus {
+            iface,
+            radio: true,
+            state: tairix_abi::wlan::WlanState::Scanning,
+            attempt: 3,
+            outcome: tairix_abi::wlan::JoinOutcome::Failed,
+            failure: tairix_abi::wlan::JoinFailure::NotFound,
+            failure_code: 0,
+            link: None,
+            scans: 5,
+            asked: tairix_abi::wlan::AskedJoin::NONE,
+        }
+    }
+
     /// The DHCP-learned time servers the fixture serves. Deliberately
     /// disjoint from the resolver set, so a test cannot pass by answering
     /// one query with the other's records.
@@ -3561,6 +3593,40 @@ mod tests {
         assert_eq!(n, NetInterfaceStateRecord::WIRE_LEN);
         let record = NetInterfaceStateRecord::from_bytes(&resp[..n]).unwrap();
         assert_eq!(record, fixture_net_state());
+        assert_eq!(
+            sink.events.borrow().as_slice(),
+            &[(Level::Debug, events::QUERY_SERVED)]
+        );
+    }
+
+    #[test]
+    fn net_wireless_state_is_gated_audited_and_round_trips() {
+        tairix_log::set_max_level(Level::Trace);
+        let source = FixtureSource::new();
+        let page = PageRequest {
+            offset: 0,
+            limit: 8,
+            flags: 0,
+            walk: PageRequest::FRESH,
+        };
+        let req = request_bytes(SysinfoQueryId::NET_WIRELESS_STATE, &page.to_le_bytes());
+        let mut resp = [0u8; 512];
+        let sink = RecordingSink::new();
+        let denied = Caps(&[CapabilityId::SYSINFO_HW]);
+        assert_eq!(
+            serve_once(&source, &caller(&denied), &sink, &req, &mut resp),
+            Err(Errno::PermissionDenied),
+            "where a machine is joined locates it"
+        );
+        assert_eq!(
+            sink.events.borrow().as_slice(),
+            &[(Level::Warn, events::QUERY_DENIED)]
+        );
+        let granted = Caps(&[CapabilityId::SYSINFO_GLOBAL]);
+        let sink = RecordingSink::new();
+        let n = serve_once(&source, &caller(&granted), &sink, &req, &mut resp).unwrap();
+        assert_eq!(n, tairix_abi::wlan::STATUS_RECORD_LEN);
+        assert_eq!(WlanStatus::from_bytes(&resp[..n]), Ok(fixture_wireless()));
         assert_eq!(
             sink.events.borrow().as_slice(),
             &[(Level::Debug, events::QUERY_SERVED)]

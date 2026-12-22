@@ -644,6 +644,9 @@ impl fmt::Display for MatchKey<'_> {
                 key.class()
             ),
             Some(HwMatchKind::Virtio) => write!(f, "virtio device {}", key.class()),
+            Some(HwMatchKind::Sdio) => {
+                write!(f, "SDIO {:04x}:{:04x}", key.vendor(), key.product())
+            }
             None => f.write_str("a key of no kind this system knows"),
         }
     }

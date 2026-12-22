@@ -467,8 +467,10 @@ fn a_secondary_press_on_the_signal_asks_for_the_network_menu() {
     );
 }
 
+/// With no radio to speak for there is no Wi-Fi panel to open, so the press
+/// is claimed and does nothing.
 #[test]
-fn a_primary_press_on_the_signal_is_claimed_and_inert() {
+fn a_primary_press_on_the_signal_with_no_radio_is_claimed_and_inert() {
     let mut bar = bar();
     assert!(bar.set_network(Some(connected()), Scale::ONE));
     let mut input = TaskbarInput::new();
@@ -484,8 +486,6 @@ fn a_primary_press_on_the_signal_is_claimed_and_inert() {
         ),
         TaskbarResponse::Ignored
     );
-    assert!(
-        !bar.sound().is_open(),
-        "only the volume signal opens a panel"
-    );
+    assert!(!bar.sound().is_open());
+    assert!(!bar.wifi().is_open());
 }

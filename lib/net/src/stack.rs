@@ -56,14 +56,15 @@ use crate::dhcpv6::{
     self, Action as Dhcp6Action, Dhcp6Client, Dhcp6Reply, Lease6, SendAction as Send6Action,
 };
 use crate::eth::{
-    ipv4_multicast_mac, ipv6_multicast_mac, is_group_mac, write_header, EthernetFrame, BROADCAST,
+    ipv4_multicast_mac, ipv6_multicast_mac, write_header, EthernetFrame, BROADCAST,
     ETHERNET_HEADER_LEN, ETHERTYPE_ARP, ETHERTYPE_IPV4, ETHERTYPE_IPV6,
 };
 use crate::frag::{FragKey, PushOutcome, Reassembler, ReassemblyConfig};
 use crate::icmp::{
     error_allowed, ErrorContext, IcmpContext, IcmpEcho, IcmpError, IcmpErrorKind, IcmpMessage,
 };
-use crate::iface::{Iface, IfaceAction, IfaceConfig, TempAddrSource, LOOPBACK_V4, LOOPBACK_V6};
+use crate::ident::Identification;
+use crate::iface::{Iface, IfaceAction, IfaceConfig, RandomSource, LOOPBACK_V4, LOOPBACK_V6};
 use crate::igmp::{IgmpMessage, PROTOCOL_IGMP};
 use crate::ipv4::{Ipv4Header, IPV4_HEADER_LEN, PROTOCOL_ICMP};
 use crate::ipv6::{
@@ -79,6 +80,7 @@ use crate::neigh::{LookupResult, NeighborAction, NeighborConfig, NeighborTable};
 use crate::rate::TokenBucket;
 use crate::route::{CandidateAddr, DefaultRouterList, PathMtuCache, Prefix, RoutingTable};
 use crate::tcp::{self, TcpSegmentMeta, MAX_HEADER_LEN, PROTOCOL_TCP};
+use crate::timeutil::{from_nanos, nanos};
 use crate::udp::{self, UdpDatagram, PROTOCOL_UDP};
 
 /// Bound on frames parked awaiting neighbour resolution, in total.
@@ -161,6 +163,23 @@ pub struct EchoProbe<'a> {
     pub payload: &'a [u8],
 }
 
+/// What a new link attachment is to the network the interface was on.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Rejoin {
+    /// A move within the same network — a roam between access points.
+    Roam,
+    /// Possibly another network: everything learned is checked again.
+    Revalidate,
+    /// Another network, its frames carrying `mac` and its addresses formed
+    /// from `interface_id`: everything learned and leased starts over.
+    Fresh {
+        /// The address frames now carry.
+        mac: MacAddress,
+        /// The interface identifier addresses now form from.
+        interface_id: [u8; 8],
+    },
+}
+
 /// Typed events the engine reports alongside its frames.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StackEvent {
@@ -195,7 +214,8 @@ pub enum StackEvent {
         /// The address.
         addr: Ipv6Addr,
     },
-    /// An IPv6 address's valid lifetime lapsed.
+    /// An IPv6 address is held no longer: its valid lifetime lapsed, or the
+    /// link moved to another network.
     AddressInvalidated {
         /// The removed address.
         addr: Ipv6Addr,
@@ -431,25 +451,35 @@ pub enum TxOffload {
     },
 }
 
+impl TxOffload {
+    /// The packets a frame of `frame_len` bytes becomes on the wire: the
+    /// segments a segmentation offload cuts it into, else one.
+    #[must_use]
+    pub fn packets(&self, frame_len: usize) -> u32 {
+        let count = match *self {
+            TxOffload::TcpSegment {
+                gso_size, hdr_len, ..
+            } => crate::txoffload::segment_count(
+                frame_len.saturating_sub(usize::from(hdr_len)),
+                usize::from(gso_size),
+            ),
+            TxOffload::None | TxOffload::PartialChecksum { .. } => 1,
+        };
+        u32::try_from(count).unwrap_or(u32::MAX)
+    }
+}
+
 /// One Ethernet frame the engine emits, with the transmit offload it
 /// requests of the egress device.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TxFrame {
+    /// The generation of the link attachment the frame was made for: the
+    /// device sends it on that attachment or not at all.
+    pub attachment: u32,
     /// The offload the device should perform on the frame.
     pub offload: TxOffload,
     /// The Ethernet frame bytes (header, IP packet, transport payload).
     pub bytes: Vec<u8>,
-}
-
-impl TxFrame {
-    /// A frame with no transmit offload (a complete software checksum).
-    #[must_use]
-    pub fn plain(bytes: Vec<u8>) -> Self {
-        Self {
-            offload: TxOffload::None,
-            bytes,
-        }
-    }
 }
 
 /// Frames to transmit and events to report from one engine call.
@@ -573,6 +603,10 @@ pub enum SendError {
     NoRoute,
     /// No usable source address for the destination.
     NoSourceAddress,
+    /// The source address is held but still proving itself unique, as every
+    /// IPv6 address does again when the link comes back: it may send once
+    /// that ends.
+    SourceTentative,
     /// The destination is not a unicast address.
     NotUnicast,
     /// The packet exceeds the path/link MTU and may not be fragmented.
@@ -629,10 +663,6 @@ pub struct StackConfig {
     pub error_burst: u32,
     /// ICMP error tokens replenished per second.
     pub error_rate: u32,
-    /// First IPv4 identification value; drawn from the platform
-    /// CSPRNG by the service so the sequence start is unpredictable
-    /// (RFC 6864 §5.1), then incremented per datagram.
-    pub ipv4_ident_seed: u16,
     /// Per-interface multicast-group membership bound (per family).
     pub multicast_capacity: usize,
     /// Whether IPv4 is administratively enabled (`net.ipv4.enabled`).
@@ -642,18 +672,11 @@ pub struct StackConfig {
 }
 
 impl StackConfig {
-    /// A configuration with production defaults for `facts`, an
-    /// interface identifier, an identification seed, and the neighbour
-    /// cache's hash key (all drawn by the caller — the RFC 7217 identifier,
-    /// the CSPRNG seed, and the per-boot hash key are the service layer's
-    /// job).
+    /// A configuration with production defaults for `facts`, an interface
+    /// identifier and the neighbour cache's hash key, both the service's to
+    /// choose.
     #[must_use]
-    pub fn new(
-        facts: DeviceFacts,
-        interface_id: [u8; 8],
-        ipv4_ident_seed: u16,
-        neighbor_key: HashSeed,
-    ) -> Self {
+    pub fn new(facts: DeviceFacts, interface_id: [u8; 8], neighbor_key: HashSeed) -> Self {
         Self {
             facts,
             iface: IfaceConfig::new(interface_id),
@@ -666,7 +689,6 @@ impl StackConfig {
             pmtu_lifetime: Duration64::from_secs(600),
             error_burst: 10,
             error_rate: 10,
-            ipv4_ident_seed,
             multicast_capacity: MULTICAST_CAPACITY,
             ipv4_enabled: true,
         }
@@ -758,11 +780,20 @@ struct Dhcp6Driver {
 #[allow(clippy::struct_excessive_bools)]
 pub struct Stack {
     mac: MacAddress,
+    /// The generation of the link attachment everything the engine holds
+    /// belongs to, which every frame it emits is made for; `None` once its
+    /// device returned, when it emits nothing until it rejoins.
+    attachment: Option<u32>,
     /// Link MTU (largest IP packet) from the device facts.
     link_mtu: usize,
     /// Effective IPv6 MTU: the link MTU, lowered by a router's RA MTU
     /// option (never below the RFC 8200 §5 floor of 1280).
     mtu_v6: usize,
+    /// The device reports its link up.
+    device_up: bool,
+    /// The engine may send: the device's link is up and the engine belongs
+    /// to an attachment. Everything that sends, or counts what it sent, reads
+    /// this rather than the device's link.
     link_up: bool,
     /// Hop limit for emitted IPv6 datagrams; adopted from a router's
     /// non-zero `Cur Hop Limit` (RFC 4861 §6.3.4).
@@ -778,15 +809,20 @@ pub struct Stack {
     pending: Vec<PendingPacket>,
     ra_routes: usize,
     redirect_routes: usize,
-    next_ident: u16,
-    /// IPv6 datagram identification for source fragmentation (RFC 8200
-    /// §4.5): a 32-bit counter, distinct from the 16-bit IPv4 one, tying
-    /// every fragment of one datagram together.
-    next_ipv6_ident: u32,
+    /// The identification every IPv4 datagram and every fragmented IPv6 one
+    /// carries.
+    ident: Identification,
     /// IPv4 (IGMPv2) group membership.
     membership_v4: Membership<Igmp>,
     /// IPv6 (MLDv2) group membership.
     membership_v6: Membership<Mld>,
+    /// The addresses whose solicited-node group [`Self::membership_v6`]
+    /// holds a reference for: every address the interface holds, tentative
+    /// ones included.
+    solicited: Vec<Ipv6Addr>,
+    /// The interface's address set as [`Self::solicited`] last held it in
+    /// full, so a pass over an unchanged set does no work.
+    solicited_for: Option<u64>,
     /// Whether the device advertised receive-checksum validation and
     /// the stack opted in: only then may a frame the driver marks
     /// checksum-validated skip the software fold.
@@ -831,6 +867,10 @@ pub struct Stack {
     /// sends on it, so it resolves no neighbour and takes every packet
     /// addressed to a local address.
     loopback: bool,
+    /// When the addresses were last announced.
+    announced_at: Option<Duration64>,
+    /// Whether an announcement asked for inside the spacing is still owed.
+    announcement_owed: bool,
 }
 
 /// Largest TCP super-segment payload the engine will hand the device for
@@ -854,27 +894,37 @@ impl Stack {
     /// # Errors
     ///
     /// [`StackError::BadDeviceFacts`] when `config.facts` fails
-    /// validation — a stack is never built over a report it cannot
-    /// trust the shape of.
+    /// [`DeviceFacts::validate`], or a loopback's, which has no address,
+    /// [`DeviceFacts::validate_sizes`] — a stack is never built over a
+    /// report it cannot trust the shape of.
     ///
-    /// `temp_source` is the injected CSPRNG seam RFC 8981 temporary
-    /// (privacy) addresses draw from; it is consulted only while the
-    /// `net.ipv6.privacy` policy is enabled.
+    /// `random` is the interface's randomness.
     pub fn new(
         config: &StackConfig,
-        temp_source: Box<dyn TempAddrSource>,
+        random: Box<dyn RandomSource>,
         now: Duration64,
     ) -> Result<Self, StackError> {
-        if config.facts.validate().is_err() {
+        let checked = if config.iface.loopback {
+            config.facts.validate_sizes()
+        } else {
+            config.facts.validate()
+        };
+        if checked.is_err() {
             return Err(StackError::BadDeviceFacts);
         }
+        let link_up = config.facts.link == LinkState::Up;
+        let mut iface = Iface::new(&config.iface, random, now);
+        iface.set_link(config.facts.link, now);
+        let ident = Identification::new(iface.random());
         Ok(Self {
             mac: config.facts.mac,
+            attachment: Some(config.facts.attachment.generation),
             link_mtu: config.facts.mtu as usize,
             mtu_v6: config.facts.mtu as usize,
-            link_up: config.facts.link == LinkState::Up,
+            device_up: link_up,
+            link_up,
             hop_limit: crate::ipv6::DEFAULT_HOP_LIMIT,
-            iface: Iface::new(&config.iface, temp_source, now),
+            iface,
             ipv4_enabled: config.ipv4_enabled,
             neighbors: NeighborTable::new(
                 config.neighbor_capacity,
@@ -891,10 +941,11 @@ impl Stack {
             pending: Vec::new(),
             ra_routes: 0,
             redirect_routes: 0,
-            next_ident: config.ipv4_ident_seed,
-            next_ipv6_ident: u32::from(config.ipv4_ident_seed),
+            ident,
             membership_v4: Membership::new(config.multicast_capacity, mac_seed(config.facts.mac)),
             membership_v6: Membership::new(config.multicast_capacity, mac_seed(config.facts.mac)),
+            solicited: Vec::new(),
+            solicited_for: None,
             datagram_ports: Vec::new(),
             rx_csum_offload: config
                 .facts
@@ -906,18 +957,222 @@ impl Stack {
             dhcp: None,
             dhcp6: None,
             loopback: config.iface.loopback,
+            announced_at: None,
+            announcement_owed: false,
         })
     }
 
-    /// Record a link-state change reported by the driver.
-    pub fn set_link(&mut self, link: LinkState) {
-        self.link_up = link == LinkState::Up;
+    /// The link went down or came back at `now` on the attachment it had.
+    ///
+    /// While it is down nothing is sent, and nothing that counts what it
+    /// sent — duplicate-address detection, router solicitation, membership
+    /// reports, the DHCP clients' retransmissions, neighbour probes — moves,
+    /// so none of them concludes anything from frames that reached nobody.
+    /// Lifetimes keep running — an address's, and a DHCP lease's, which ends on
+    /// time though nothing could renew it. Coming back, what was due goes at
+    /// once.
+    pub fn set_link(&mut self, link: LinkState, now: Duration64) {
+        self.device_up = link == LinkState::Up;
+        self.gate_link(now);
+    }
+
+    /// Open the engine to its link only while the device's link is up and
+    /// the engine belongs to an attachment; to everything that sends, any
+    /// other state is a link down.
+    fn gate_link(&mut self, now: Duration64) {
+        self.link_up = self.device_up && self.attachment.is_some();
+        let link = if self.link_up {
+            LinkState::Up
+        } else {
+            LinkState::Down
+        };
+        self.iface.set_link(link, now);
+    }
+
+    /// The link came up on the attachment of generation `attachment` at
+    /// `now`.
+    ///
+    /// A roam moved within the network already joined: everything stays,
+    /// the addresses are announced so the link learns where they now are,
+    /// and the groups are reported to its switches. Anything else may be
+    /// another network: what was learned from the old one — neighbours,
+    /// default routers, path MTUs — is dropped with the packets still waiting
+    /// on one of those neighbours, the identification counters are redrawn,
+    /// every address is checked for duplicates again, routers are solicited,
+    /// a held DHCPv4 lease is re-validated (INIT-REBOOT) and a DHCPv6 one
+    /// confirmed, and every group is reported afresh. Only an address held by
+    /// configuration is announced at once: a lease once it is confirmed, an
+    /// IPv6 address once duplicate detection clears it.
+    pub fn rejoin(
+        &mut self,
+        kind: Rejoin,
+        attachment: u32,
+        out: &mut StackOutput,
+        now: Duration64,
+    ) {
+        out.recycle_into(&mut self.bufs);
+        self.attachment = Some(attachment);
+        self.gate_link(now);
+        match kind {
+            Rejoin::Roam => self.announce_presence(out, now),
+            Rejoin::Revalidate => {
+                self.ident.redraw(self.iface.random());
+                self.forget_the_network();
+                self.iface.rejoin(now);
+                let actions = match self.dhcp.as_mut() {
+                    Some(driver) => driver.client.rejoin(now, &mut *driver.rng),
+                    None => Vec::new(),
+                };
+                self.apply_dhcp_actions(out, actions, now);
+                let actions = match self.dhcp6.as_mut() {
+                    Some(driver) => driver.client.rejoin(now, &mut *driver.rng),
+                    None => Vec::new(),
+                };
+                self.apply_dhcp6_actions(out, actions, now);
+            }
+            Rejoin::Fresh { mac, interface_id } => {
+                self.ident.redraw(self.iface.random());
+                self.forget_the_network();
+                self.mac = mac;
+                let (mut v4, mut v6) = ([0u8; 8], [0u8; 8]);
+                self.iface.random().fill_random(&mut v4);
+                self.iface.random().fill_random(&mut v6);
+                self.membership_v4.reseed(u64::from_le_bytes(v4));
+                self.membership_v6.reseed(u64::from_le_bytes(v6));
+                for addr in self.iface.reidentify(interface_id, now) {
+                    out.events.push(StackEvent::AddressInvalidated { addr });
+                }
+                self.forget_solicited_groups();
+                if let Some(driver) = self.dhcp.as_mut() {
+                    let leased = driver.client.lease().is_some();
+                    driver.client = DhcpClient::new(mac);
+                    if leased {
+                        self.withdraw_dhcp_lease(out);
+                    }
+                }
+                if let Some(driver) = self.dhcp6.as_mut() {
+                    let leased = driver.client.lease().is_some();
+                    driver.client = Dhcp6Client::new(mac, dhcp6_iaid(mac));
+                    if leased {
+                        self.withdraw_dhcp6_lease(out);
+                    }
+                }
+            }
+        }
+        if kind != Rejoin::Roam && self.dhcp.is_none() {
+            self.announce_presence(out, now);
+        }
+        self.membership_v4.rereport(now);
+        self.membership_v6.rereport(now);
+    }
+
+    /// Drop what the link taught about the network it led to: neighbours and
+    /// their timing, the packets parked for one of them, default routers, path
+    /// MTUs, the routes and MTU and hop limit its routers advertised, the
+    /// routes they redirected, and the leave reports still owed it.
+    fn forget_the_network(&mut self) {
+        self.membership_v4.drop_leaves();
+        self.membership_v6.drop_leaves();
+        self.drop_parked(|_| true);
+        self.neighbors.clear();
+        self.neighbors.forget_timing();
+        self.routers.clear();
+        self.pmtu.clear();
+        self.routes_v6
+            .retain(|route| !matches!(route.metadata, RouteKind::RaOnLink | RouteKind::Redirect));
+        self.ra_routes = 0;
+        self.redirect_routes = 0;
+        self.mtu_v6 = self.link_mtu;
+        self.hop_limit = crate::ipv6::DEFAULT_HOP_LIMIT;
+    }
+
+    /// Hold the solicited-node group of every address the interface holds,
+    /// and of no other: joined as an address arrives, left as it goes. A join
+    /// the table refused is tried again at the next pass.
+    fn hold_solicited_groups(&mut self, now: Duration64) {
+        let revision = self.iface.multicast_revision();
+        if self.solicited_for == Some(revision) {
+            return;
+        }
+        let Self {
+            iface,
+            membership_v6,
+            solicited,
+            ..
+        } = self;
+        solicited.retain(|addr| {
+            let held = iface.has_ipv6(*addr);
+            if !held {
+                membership_v6.leave(solicited_node_multicast(addr), now);
+            }
+            held
+        });
+        let mut whole = true;
+        for info in iface.ipv6_addresses() {
+            if solicited.contains(&info.addr) {
+                continue;
+            }
+            match membership_v6.join(solicited_node_multicast(&info.addr), now) {
+                Ok(_) => solicited.push(info.addr),
+                Err(JoinError::CapacityExhausted) => whole = false,
+            }
+        }
+        self.solicited_for = whole.then_some(revision);
+    }
+
+    /// Drop, unannounced, the groups of the addresses another network's
+    /// identity formed: a leave of each would tell this network part of
+    /// every one of them.
+    fn forget_solicited_groups(&mut self) {
+        let Self {
+            iface,
+            membership_v6,
+            solicited,
+            ..
+        } = self;
+        solicited.retain(|addr| {
+            let held = iface.has_ipv6(*addr);
+            if !held {
+                membership_v6.forget(solicited_node_multicast(addr));
+            }
+            held
+        });
+        self.solicited_for = None;
     }
 
     /// This host's link-layer address.
     #[must_use]
     pub fn mac(&self) -> MacAddress {
         self.mac
+    }
+
+    /// The generation of the link attachment the engine's state belongs to,
+    /// which a frame must have been heard on to be taken; `None` while
+    /// detached.
+    #[must_use]
+    pub const fn attachment(&self) -> Option<u32> {
+        self.attachment
+    }
+
+    /// Take back a byte buffer the engine handed out in a frame, so the next
+    /// frame is built in it rather than in one allocated and zeroed afresh.
+    pub fn reclaim(&mut self, bytes: Vec<u8>) {
+        self.bufs.give(bytes);
+    }
+
+    /// Take back the byte buffer a reported event carried, once it has been
+    /// handed on.
+    pub fn reclaim_event(&mut self, event: StackEvent) {
+        event.recycle_into(&mut self.bufs);
+    }
+
+    /// Its device returned on a new channel at `now`, whose attachments are
+    /// numbered afresh: nothing held is known to belong to where the device
+    /// now is, so until it [rejoins](Self::rejoin) the engine is as on a link
+    /// that is down.
+    pub fn detach(&mut self, now: Duration64) {
+        self.attachment = None;
+        self.gate_link(now);
     }
 
     /// Monotonic counters for observability.
@@ -1284,7 +1539,7 @@ impl Stack {
             self.counters.rx_dropped += 1;
             return;
         };
-        if frame.destination != self.mac && !is_group_mac(frame.destination) {
+        if frame.destination != self.mac && !frame.destination.is_group() {
             self.counters.rx_dropped += 1;
             return;
         }
@@ -1955,10 +2210,8 @@ impl Stack {
             NdMessage::NeighborSolicitation { target, .. } => {
                 if header.source.is_unspecified() {
                     // A DAD probe from another node (RFC 4862 §5.4.3).
-                    if let Some(IfaceAction::DadFailed { addr }) =
-                        self.iface.on_dad_evidence(*target)
-                    {
-                        out.events.push(StackEvent::DadFailed { addr });
+                    if let Some(addr) = self.iface.on_dad_evidence(*target) {
+                        self.dad_failed(out, addr, now);
                         return;
                     }
                     if self.iface.is_assigned(*target) {
@@ -1976,10 +2229,8 @@ impl Stack {
             }
             NdMessage::NeighborAdvertisement { target, .. } => {
                 if self.iface.is_tentative(*target) {
-                    if let Some(IfaceAction::DadFailed { addr }) =
-                        self.iface.on_dad_evidence(*target)
-                    {
-                        out.events.push(StackEvent::DadFailed { addr });
+                    if let Some(addr) = self.iface.on_dad_evidence(*target) {
+                        self.dad_failed(out, addr, now);
                     }
                     return;
                 }
@@ -2005,12 +2256,9 @@ impl Stack {
                     self.counters.rx_dropped += 1;
                     return;
                 }
-                if self.redirect_routes < MAX_REDIRECT_ROUTES {
-                    if let Some(prefix) = Prefix::new(*destination, 128) {
-                        let next_hop = (target != destination).then_some(*target);
-                        self.routes_v6.insert(prefix, next_hop, RouteKind::Redirect);
-                        self.redirect_routes += 1;
-                    }
+                if let Some(prefix) = Prefix::new(*destination, 128) {
+                    let next_hop = (target != destination).then_some(*target);
+                    self.learn_route_v6(prefix, next_hop, RouteKind::Redirect);
                 }
                 apply_redirect(message, &mut self.neighbors);
             }
@@ -2067,21 +2315,45 @@ impl Stack {
             }
         }
         for info in prefixes {
-            if !info.on_link
-                || info.prefix_len > 128
-                || is_unicast_link_local(&info.prefix)
-                || self.ra_routes >= MAX_RA_ROUTES
-            {
+            if !info.on_link || info.prefix_len > 128 || is_unicast_link_local(&info.prefix) {
                 continue;
             }
             let masked = ipv6_network(info.prefix, info.prefix_len);
             if let Some(prefix) = Prefix::new(masked, info.prefix_len) {
-                self.routes_v6.insert(prefix, None, RouteKind::RaOnLink);
-                self.ra_routes += 1;
+                self.learn_route_v6(prefix, None, RouteKind::RaOnLink);
             }
         }
         self.iface.on_router_advertisement(prefixes, now);
         self.drain_pending(out, IpAddr::V6(header.source), now);
+    }
+
+    /// Install a route a router taught (`kind` [`RouteKind::RaOnLink`] or
+    /// [`RouteKind::Redirect`]): one it taught before is refreshed, a new one
+    /// is held within its kind's bound, and a route held by configuration or
+    /// an address is never replaced by one learned off the wire.
+    fn learn_route_v6(
+        &mut self,
+        prefix: Prefix<Ipv6Addr>,
+        next_hop: Option<Ipv6Addr>,
+        kind: RouteKind,
+    ) {
+        let (held, bound) = match kind {
+            RouteKind::RaOnLink => (&mut self.ra_routes, MAX_RA_ROUTES),
+            RouteKind::Redirect => (&mut self.redirect_routes, MAX_REDIRECT_ROUTES),
+            RouteKind::Connected | RouteKind::Static => return,
+        };
+        match self.routes_v6.get(prefix).map(|route| route.metadata) {
+            Some(existing) if existing == kind => {
+                self.routes_v6.insert(prefix, next_hop, kind);
+            }
+            None if *held < bound => {
+                self.routes_v6.insert(prefix, next_hop, kind);
+                *held += 1;
+            }
+            // Another kind's route keeps the prefix, and a full table admits
+            // no more.
+            Some(_) | None => {}
+        }
     }
 
     /// The effective IPv6 MTU in the `u32` domain the path-MTU cache
@@ -2122,6 +2394,9 @@ impl Stack {
         packet: &[u8],
         offload: TxOffload,
     ) {
+        let (true, Some(attachment)) = (self.link_up, self.attachment) else {
+            return;
+        };
         let mut frame = self.bufs.take_zeroed(ETHERNET_HEADER_LEN + packet.len());
         if write_header(&mut frame, dst, self.mac, ethertype).is_none() {
             self.bufs.give(frame);
@@ -2131,6 +2406,7 @@ impl Stack {
         self.counters.tx_frames += 1;
         self.counters.tx_bytes += frame.len() as u64;
         out.frames.push(TxFrame {
+            attachment,
             offload,
             bytes: frame,
         });
@@ -2182,6 +2458,24 @@ impl Stack {
         }
     }
 
+    /// Drop, and count, the parked packets `doomed` picks.
+    fn drop_parked(&mut self, doomed: impl Fn(&PendingPacket) -> bool) {
+        let Self {
+            pending,
+            bufs,
+            counters,
+            ..
+        } = self;
+        pending.retain_mut(|parked| {
+            if !doomed(parked) {
+                return true;
+            }
+            bufs.give(core::mem::take(&mut parked.packet));
+            counters.pending_dropped += 1;
+            false
+        });
+    }
+
     /// Release parked packets whose next hop just resolved.
     fn drain_pending(&mut self, out: &mut StackOutput, ip: IpAddr, now: Duration64) {
         if !self.pending.iter().any(|p| p.next_hop == ip) {
@@ -2229,16 +2523,7 @@ impl Stack {
                     }
                 },
                 NeighborAction::Unreachable { ip } => {
-                    let mut index = 0;
-                    while index < self.pending.len() {
-                        if self.pending[index].next_hop == ip {
-                            let parked = self.pending.remove(index);
-                            self.bufs.give(parked.packet);
-                            self.counters.pending_dropped += 1;
-                        } else {
-                            index += 1;
-                        }
-                    }
+                    self.drop_parked(|parked| parked.next_hop == ip);
                     out.events.push(StackEvent::NeighborUnreachable { ip });
                 }
             }
@@ -2393,10 +2678,20 @@ impl Stack {
     /// switch must be told the MAC is now reachable on the new port. It is
     /// harmless on a plain interface (a redundant announcement) and does
     /// nothing while the link is down.
+    ///
+    /// Announcements stay `RetransTimer` apart (RFC 4861 §7.2.6): one asked
+    /// for sooner is owed and goes once the interval has passed, so a link
+    /// that roams in a storm costs one more announcement, never one a roam.
     pub fn announce_presence(&mut self, out: &mut StackOutput, now: Duration64) {
         if !self.link_up || self.loopback {
             return;
         }
+        if self.announcement_due().is_some_and(|due| nanos(now) < due) {
+            self.announcement_owed = true;
+            return;
+        }
+        self.announced_at = Some(now);
+        self.announcement_owed = false;
         if let Some((our_v4, _)) = self.iface.ipv4() {
             // A gratuitous ARP is a broadcast request whose sender and
             // target protocol addresses are both our own address.
@@ -2413,6 +2708,12 @@ impl Stack {
         }
     }
 
+    /// When the next announcement may go, in nanoseconds.
+    fn announcement_due(&self) -> Option<u128> {
+        self.announced_at
+            .map(|at| nanos(at).saturating_add(nanos(self.neighbors.retrans_timer())))
+    }
+
     /// RFC 6724 source selection over the interface's usable
     /// addresses.
     fn source_for_v6(&self, dest: Ipv6Addr) -> Option<Ipv6Addr> {
@@ -2421,6 +2722,29 @@ impl Stack {
         }
         let candidates: Vec<CandidateAddr> = self.iface.candidates();
         crate::route::select_source(&candidates, dest)
+    }
+
+    /// The source address a new flow to `dest` leaves from, which a
+    /// connection then keeps for its life.
+    #[must_use]
+    pub fn source_for(&self, dest: IpAddr) -> Option<IpAddr> {
+        match dest {
+            IpAddr::V4(dest) => self.source_v4(dest).map(IpAddr::V4),
+            IpAddr::V6(dest) => self.source_for_v6(dest).map(IpAddr::V6),
+        }
+    }
+
+    /// Whether a datagram to `dest` may still leave from `source`: an address
+    /// this interface holds (an IPv6 one past duplicate detection, deprecated
+    /// or not), or on loopback the local destination it answers from.
+    fn may_send_from(&self, source: IpAddr, dest: IpAddr) -> bool {
+        if self.sends_from_destination(dest) {
+            return source == dest;
+        }
+        match source {
+            IpAddr::V4(source) => self.iface.ipv4().is_some_and(|(own, _)| own == source),
+            IpAddr::V6(source) => self.iface.is_assigned(source),
+        }
     }
 
     /// The IPv4 source for a datagram to `dest`.
@@ -2512,6 +2836,29 @@ impl Stack {
         );
     }
 
+    /// The Identification an IPv4 datagram of `protocol` from `source` to
+    /// `dest` carries, reserving one for each of the `packets` it becomes on
+    /// the wire.
+    fn ipv4_identification(
+        &mut self,
+        source: Ipv4Addr,
+        dest: Ipv4Addr,
+        protocol: u8,
+        packets: u32,
+        now: Duration64,
+    ) -> u16 {
+        let value = self.ident.reserve(
+            &source.octets(),
+            &dest.octets(),
+            protocol,
+            packets,
+            now,
+            self.iface.random(),
+        );
+        let [low, high, ..] = value.to_le_bytes();
+        u16::from_le_bytes([low, high])
+    }
+
     /// [`Self::send_ipv4_packet`], with an optional TTL override.
     ///
     /// A multicast destination maps straight to its group MAC (no
@@ -2519,6 +2866,8 @@ impl Stack {
     /// next hop through the neighbour cache. `ttl` of [`None`] keeps the
     /// header's default TTL; multicast datagrams pass an explicit
     /// link-local scope (see [`MULTICAST_DATA_HOP_LIMIT`]).
+    // Each argument is a field of the datagram or of its emission; a carrier
+    // struct would only spell them twice.
     #[allow(clippy::too_many_arguments)]
     fn send_ipv4_packet_ttl(
         &mut self,
@@ -2550,8 +2899,8 @@ impl Stack {
             header.ttl = ttl;
         }
         header.ecn = ecn;
-        header.identification = self.next_ident;
-        self.next_ident = self.next_ident.wrapping_add(1);
+        let packets = offload.packets(ETHERNET_HEADER_LEN + IPV4_HEADER_LEN + upper_message.len());
+        header.identification = self.ipv4_identification(source, dest, protocol, packets, now);
         // A segmentation-offload super-segment is emitted as one packet
         // even though it exceeds the link MTU: the device splits it into
         // MTU-sized packets on the wire, so the IP layer must not fragment
@@ -2762,8 +3111,14 @@ impl Stack {
         let Some(pieces) = crate::ipv6::fragment(upper_message.len(), mtu) else {
             return false;
         };
-        let identification = self.next_ipv6_ident;
-        self.next_ipv6_ident = self.next_ipv6_ident.wrapping_add(1);
+        let identification = self.ident.reserve(
+            &source.octets(),
+            &dest.octets(),
+            next_header,
+            1,
+            now,
+            self.iface.random(),
+        );
         for piece in pieces {
             let data = &upper_message[piece.payload_start..piece.payload_end];
             let Some(packet) = self.pooled_ipv6_fragment(
@@ -3272,14 +3627,17 @@ impl Stack {
         }
     }
 
-    /// Originate one TCP segment to `dest`, folding the mandatory
-    /// pseudo-header checksum over the source address this interface
-    /// selects for `dest`.
+    /// Originate one TCP segment from `source` to `dest`, folding the
+    /// mandatory pseudo-header checksum over both.
     ///
     /// The connection state machine ([`crate::tcp::conn::Tcb`]) lives in
     /// the service layer and produces the header [`TcpSegmentMeta`] and
-    /// payload; this engine method owns the *addressing*: it selects the
-    /// source, resolves the next hop, serialises the segment with the
+    /// payload; a connection is bound to the address it was opened from
+    /// ([`Self::source_for`]), so the segment goes from that address or not
+    /// at all — one this interface no longer holds, as when the link moved
+    /// to another network, is refused [`SendError::NoSourceAddress`], and one
+    /// it holds but is still proving unique [`SendError::SourceTentative`]. This
+    /// engine method resolves the next hop, serialises the segment with the
     /// pseudo-header checksum, and IP-wraps it (protocol 6). TCP is always
     /// unicast, so a multicast, broadcast, or unspecified destination is
     /// refused as [`SendError::NotUnicast`] (fail closed). Over IPv6 a
@@ -3308,6 +3666,7 @@ impl Stack {
     #[allow(clippy::too_many_arguments)]
     pub fn send_tcp(
         &mut self,
+        source: IpAddr,
         dest: IpAddr,
         meta: &TcpSegmentMeta,
         payload: &[u8],
@@ -3323,12 +3682,15 @@ impl Stack {
         if !is_unicast(dest) {
             return Err(SendError::NotUnicast);
         }
+        if !self.may_send_from(source, dest) {
+            return Err(match source {
+                IpAddr::V6(source) if self.iface.is_tentative(source) => SendError::SourceTentative,
+                _ => SendError::NoSourceAddress,
+            });
+        }
         let tcp_header_len = tcp::TCP_HEADER_LEN + meta.options.wire_len();
-        match dest {
-            IpAddr::V4(dest) => {
-                let Some(source) = self.source_v4(dest) else {
-                    return Err(SendError::NoSourceAddress);
-                };
+        match (source, dest) {
+            (IpAddr::V4(source), IpAddr::V4(dest)) => {
                 if self.next_hop_v4(dest).is_none() {
                     return Err(SendError::NoRoute);
                 }
@@ -3370,8 +3732,7 @@ impl Stack {
                 );
                 self.bufs.give(segment);
             }
-            IpAddr::V6(dest) => {
-                let source = self.source_for_v6(dest).ok_or(SendError::NoSourceAddress)?;
+            (IpAddr::V6(source), IpAddr::V6(dest)) => {
                 if self.next_hop_v6(dest, now).is_none() {
                     return Err(SendError::NoRoute);
                 }
@@ -3417,6 +3778,9 @@ impl Stack {
                 );
                 self.bufs.give(segment);
             }
+            // A source of the other family than its destination names no
+            // flow this interface carries.
+            _ => return Err(SendError::NoSourceAddress),
         }
         Ok(())
     }
@@ -3427,40 +3791,6 @@ impl Stack {
     /// reassembly timeouts.
     pub fn advance(&mut self, now: Duration64, out: &mut StackOutput) {
         out.recycle_into(&mut self.bufs);
-        for action in self.iface.advance(now) {
-            match action {
-                IfaceAction::SendDadSolicit { target } => self.send_dad_solicit(out, target),
-                IfaceAction::SendRouterSolicitation { source } => {
-                    self.send_router_solicitation(out, source);
-                }
-                IfaceAction::AddressPreferred { addr } => {
-                    // A now-usable address announces membership in its
-                    // solicited-node group so routers deliver its
-                    // Neighbour Solicitations (RFC 4862 §5.4.2).
-                    let _ = self
-                        .membership_v6
-                        .join(solicited_node_multicast(&addr), now);
-                    out.events.push(StackEvent::AddressPreferred { addr });
-                }
-                IfaceAction::AddressInvalidated { addr } => {
-                    self.membership_v6
-                        .leave(solicited_node_multicast(&addr), now);
-                    out.events.push(StackEvent::AddressInvalidated { addr });
-                }
-                IfaceAction::DadFailed { addr } => {
-                    self.membership_v6
-                        .leave(solicited_node_multicast(&addr), now);
-                    // A DHCPv6-leased address that fails DAD is in use by
-                    // another host: Decline it to the server and
-                    // re-acquire (RFC 8415 §18.2.10.1) rather than keep an
-                    // unusable binding.
-                    self.decline_dhcp6_if_leased(out, addr, now);
-                    out.events.push(StackEvent::DadFailed { addr });
-                }
-            }
-        }
-        let actions = self.neighbors.advance(now);
-        self.apply_neighbor_actions(out, actions, now);
         self.routers.advance(now);
         self.pmtu.advance(now);
         for expired in self.reassembler.advance(now) {
@@ -3469,35 +3799,94 @@ impl Stack {
                 source: expired.key.source,
             });
         }
+        // A tentative address's group is joined, and reported, before its
+        // first probe goes, so a node probing for the same address is heard
+        // through a switch that snoops membership (RFC 4862 §5.4.2).
+        self.hold_solicited_groups(now);
+        if self.link_up {
+            for report in self.membership_v6.advance(now) {
+                self.emit_mld_report(out, report, now);
+            }
+        }
+        for action in self.iface.advance(now) {
+            match action {
+                IfaceAction::SendDadSolicit { target } => self.send_dad_solicit(out, target),
+                IfaceAction::SendRouterSolicitation { source } => {
+                    self.send_router_solicitation(out, source);
+                }
+                IfaceAction::AddressPreferred { addr } => {
+                    out.events.push(StackEvent::AddressPreferred { addr });
+                }
+                IfaceAction::AddressInvalidated { addr } => {
+                    out.events.push(StackEvent::AddressInvalidated { addr });
+                }
+            }
+        }
+        self.hold_solicited_groups(now);
+        if !self.link_up {
+            self.expire_leases(out, now);
+            return;
+        }
+        let actions = self.neighbors.advance(now);
+        self.apply_neighbor_actions(out, actions, now);
         for report in self.membership_v4.advance(now) {
             self.emit_igmp_report(out, report, now);
         }
         for report in self.membership_v6.advance(now) {
             self.emit_mld_report(out, report, now);
         }
+        if self.announcement_owed {
+            self.announce_presence(out, now);
+        }
         // Drive the DHCPv4 client's timed work (INIT DISCOVER, retransmit
         // backoff, T1/T2/expiry) and carry out the actions it returns
         // (send a framed message, apply or withdraw a lease).
         self.drive_dhcp(out, now);
         // Drive the DHCPv6 client's timed work (INIT Solicit, retransmit
-        // backoff, T1/T2/expiry) the same way.
-        self.drive_dhcp6(out, now);
+        // backoff, T1/T2/expiry) the same way — once it has a link-local
+        // address to send from, so no message is counted as sent that could
+        // not leave; until then only its lease's end runs.
+        if self.iface.link_local().is_some() {
+            self.drive_dhcp6(out, now);
+        } else if let Some(action) = self
+            .dhcp6
+            .as_mut()
+            .and_then(|driver| driver.client.expire(now))
+        {
+            self.apply_dhcp6_actions(out, alloc::vec![action], now);
+        }
     }
 
     /// When the earliest timed transition across every component is
     /// due, for the caller's one-shot timer.
     #[must_use]
     pub fn next_deadline(&self) -> Option<Duration64> {
+        let up = self.link_up;
         [
             self.iface.next_deadline(),
-            self.neighbors.next_deadline(),
             self.routers.next_deadline(),
             self.pmtu.next_deadline(),
             self.reassembler.next_deadline(),
-            self.membership_v4.next_deadline(),
-            self.membership_v6.next_deadline(),
-            self.dhcp.as_ref().and_then(|d| d.client.next_deadline()),
-            self.dhcp6.as_ref().and_then(|d| d.client.next_deadline()),
+            up.then(|| self.neighbors.next_deadline()).flatten(),
+            up.then(|| self.membership_v4.next_deadline()).flatten(),
+            up.then(|| self.membership_v6.next_deadline()).flatten(),
+            (up && self.announcement_owed)
+                .then(|| self.announcement_due().map(from_nanos))
+                .flatten(),
+            self.dhcp.as_ref().and_then(|d| {
+                if up {
+                    d.client.next_deadline()
+                } else {
+                    d.client.lease_expiry()
+                }
+            }),
+            self.dhcp6.as_ref().and_then(|d| {
+                if up && self.iface.link_local().is_some() {
+                    d.client.next_deadline()
+                } else {
+                    d.client.lease_expiry()
+                }
+            }),
         ]
         .into_iter()
         .flatten()
@@ -3507,6 +3896,25 @@ impl Stack {
 
 // --- DHCPv4 client driving (RFC 2131) -----------------------------------
 impl Stack {
+    /// Let a lease whose time ran out go while the link is down: nothing can
+    /// renew it, and its lifetime runs regardless.
+    fn expire_leases(&mut self, out: &mut StackOutput, now: Duration64) {
+        if let Some(action) = self
+            .dhcp
+            .as_mut()
+            .and_then(|driver| driver.client.expire(now))
+        {
+            self.apply_dhcp_actions(out, alloc::vec![action], now);
+        }
+        if let Some(action) = self
+            .dhcp6
+            .as_mut()
+            .and_then(|driver| driver.client.expire(now))
+        {
+            self.apply_dhcp6_actions(out, alloc::vec![action], now);
+        }
+    }
+
     /// Poll the DHCPv4 client for the timed work due at `now` (the INIT
     /// DISCOVER, retransmission backoff, and the T1/T2/expiry transitions)
     /// and carry out the actions it returns. A no-op when no client runs.
@@ -3580,6 +3988,10 @@ impl Stack {
             match action {
                 DhcpAction::Send(send) => self.send_dhcp(out, &send, now),
                 DhcpAction::Configured(lease) => self.apply_dhcp_lease(out, lease),
+                DhcpAction::Confirmed(lease) => {
+                    self.apply_dhcp_lease(out, lease);
+                    self.announce_presence(out, now);
+                }
                 DhcpAction::Deconfigured => self.withdraw_dhcp_lease(out),
             }
         }
@@ -3626,8 +4038,7 @@ impl Stack {
         }
         // Wrap it in an IPv4 packet.
         let mut ipv4 = Ipv4Header::new(source, dest, PROTOCOL_UDP);
-        ipv4.identification = self.next_ident;
-        self.next_ident = self.next_ident.wrapping_add(1);
+        ipv4.identification = self.ipv4_identification(source, dest, PROTOCOL_UDP, 1, now);
         let mut packet = self.bufs.take_zeroed(IPV4_HEADER_LEN + datagram.len());
         if ipv4.write(&mut packet, datagram.len()).is_none() {
             self.bufs.give(packet);
@@ -3853,6 +4264,16 @@ impl Stack {
     fn withdraw_dhcp6_lease(&mut self, out: &mut StackOutput) {
         self.iface.clear_ipv6_dhcp();
         out.events.push(StackEvent::Dhcp6LeaseLost);
+    }
+
+    /// Another host holds `addr`, which was still tentative here and is now
+    /// removed: leave its solicited-node group, and Decline it when a DHCPv6
+    /// server leased it, re-acquiring rather than keeping an unusable
+    /// binding (RFC 8415 §18.2.10.1).
+    fn dad_failed(&mut self, out: &mut StackOutput, addr: Ipv6Addr, now: Duration64) {
+        self.hold_solicited_groups(now);
+        self.decline_dhcp6_if_leased(out, addr, now);
+        out.events.push(StackEvent::DadFailed { addr });
     }
 
     /// When a DHCPv6-leased address fails DAD, Decline it to the server and
@@ -4125,7 +4546,6 @@ impl Stack {
         report: MembershipReport<Ipv4Addr>,
         now: Duration64,
     ) {
-        let _ = now;
         // No router listens on the loopback interface.
         if self.loopback {
             return;
@@ -4151,19 +4571,25 @@ impl Stack {
         if message.write(&mut body).is_none() {
             return;
         }
-        self.send_igmp(out, our_v4, dest, &body);
+        self.send_igmp(out, our_v4, dest, &body, now);
     }
 
     /// Emit an IGMP message to `dest`: TTL 1, Router Alert, straight to
     /// the destination's multicast MAC (no neighbour resolution).
-    fn send_igmp(&mut self, out: &mut StackOutput, source: Ipv4Addr, dest: Ipv4Addr, body: &[u8]) {
+    fn send_igmp(
+        &mut self,
+        out: &mut StackOutput,
+        source: Ipv4Addr,
+        dest: Ipv4Addr,
+        body: &[u8],
+        now: Duration64,
+    ) {
         if !self.link_up {
             return;
         }
         let mut header = Ipv4Header::new(source, dest, PROTOCOL_IGMP);
         header.ttl = MEMBERSHIP_HOP_LIMIT;
-        header.identification = self.next_ident;
-        self.next_ident = self.next_ident.wrapping_add(1);
+        header.identification = self.ipv4_identification(source, dest, PROTOCOL_IGMP, 1, now);
         // The Router Alert option makes the header 24 bytes (IHL = 6).
         let header_len = IPV4_HEADER_LEN + 4;
         let mut packet = vec![0u8; header_len + body.len()];
@@ -4188,11 +4614,10 @@ impl Stack {
         if self.loopback {
             return;
         }
-        // A link-local source is required for MLD (RFC 3810 §5.2.13);
-        // `source_for_v6` selects one for the link-local report group.
-        let Some(source) = self.source_for_v6(ALL_MLDV2_ROUTERS) else {
-            return;
-        };
+        // The link-local address once it is valid, else the unspecified one
+        // (RFC 3590 §4): a report for a tentative address's group must go
+        // before that address can source anything.
+        let source = self.iface.link_local().unwrap_or(Ipv6Addr::from([0u8; 16]));
         let record_type = match report.reason {
             ReportReason::JoinGroup => RecordType::ChangeToExclude,
             ReportReason::LeaveGroup => RecordType::ChangeToInclude,
@@ -4406,7 +4831,8 @@ impl Stack {
         now: Duration64,
     ) -> Result<StackOutput, SendError> {
         let mut out = StackOutput::default();
-        self.send_tcp(dest, meta, payload, gso_size, ecn, now, &mut out)?;
+        let source = self.source_for(dest).ok_or(SendError::NoSourceAddress)?;
+        self.send_tcp(source, dest, meta, payload, gso_size, ecn, now, &mut out)?;
         Ok(out)
     }
 }

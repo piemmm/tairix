@@ -35,6 +35,7 @@ use crate::pictures::Chooser;
 use crate::saver::{SAVER_FACTS, SLIDES_LABEL, TASKS_LABEL};
 use crate::sound::SOUND_FACTS;
 use crate::volumes::VOLUME_FACTS;
+use crate::wifi::WIFI_FACTS;
 
 /// One top-level entry of the sidebar: a group of related settings.
 ///
@@ -615,6 +616,22 @@ const TCP_IP_SETTINGS: &[&str] = &[
     MachineSetting::NetTcpEcn.label(),
 ];
 
+/// The Wi-Fi pane's setting labels: the subjects its discovered rows are
+/// searched by, then the machine's policy rows.
+const WIFI_SETTINGS: &[&str] = &[
+    WIFI_FACTS[0],
+    WIFI_FACTS[1],
+    WIFI_FACTS[2],
+    WIFI_FACTS[3],
+    WIFI_FACTS[4],
+    WIFI_FACTS[5],
+    WIFI_FACTS[6],
+    WIFI_FACTS[7],
+    MachineSetting::WirelessControl.label(),
+    MachineSetting::WirelessCountry.label(),
+    MachineSetting::WirelessPrivateAddress.label(),
+];
+
 /// The Raspberry Pi pane's settable labels, which the search index reads.
 const RASPBERRY_PI_SETTINGS: &[&str] = &[
     MachineSetting::FanMode.label(),
@@ -949,15 +966,11 @@ pub const CATEGORIES: &[CategoryRow] = &[
             },
             PaneRow {
                 pane: Pane::WiFi,
-                name: "wifi",
+                name: tairix_abi::wlan::WIFI_SETTINGS_PANE,
                 title: "Wi-Fi",
                 icon: Some(IconKind::WiFi),
-                backing: PaneBacking::None {
-                    missing: "This system has no wireless driver, nothing that could join a \
-                              network, and no way to describe one.",
-                    needs: "An 802.11 driver and a supplicant service.",
-                },
-                settings: &[],
+                backing: PaneBacking::Composed(PaneContent::Form(Composition::WiFi)),
+                settings: WIFI_SETTINGS,
             },
             PaneRow {
                 pane: Pane::Dns,

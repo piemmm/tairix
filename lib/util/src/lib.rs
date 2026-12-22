@@ -53,6 +53,7 @@
 //!   takes, as nanoseconds.
 //! * [`secret`] — erasing secret bytes so the optimiser cannot delete the
 //!   erasure.
+//! * [`sentence`] — a service's wording made a sentence of its own.
 //! * [`size`] — GNU coreutils' block-size grammar and size renderings, and the
 //!   desktop's prose rendering of the same quantity.
 //! * [`space`] — three-dimensional vectors, orthonormal frames and rigid
@@ -99,6 +100,7 @@ pub mod report;
 pub mod retry;
 pub mod seconds;
 pub mod secret;
+pub mod sentence;
 pub mod size;
 pub mod space;
 pub mod tailwindow;

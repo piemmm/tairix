@@ -8,7 +8,11 @@ use tairix_controls::FieldAction;
 use tairix_geometry::Scale;
 
 fn standing(enrolment: ServiceEnrolment, state: Option<ServiceState>) -> ServiceStanding {
-    ServiceStanding { enrolment, state }
+    ServiceStanding {
+        enrolment,
+        state,
+        incarnation: u32::from(state.is_some()),
+    }
 }
 
 fn class(members: &[(&str, ServiceStanding)]) -> ServiceClass {

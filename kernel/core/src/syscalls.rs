@@ -1704,31 +1704,30 @@ where
             // disable) rather than parking forever on a dead line or
             // re-arming it into another storm. Checked before the readiness
             // scan so a quarantine that lands mid-wait is caught promptly.
-            let quarantined_line = members.iter().find_map(|m| {
-                if m.kind != WaitSourceKind::Irq {
-                    return None;
-                }
-                let handle = IrqHandle::from_raw(m.id);
-                if self.irq.is_quarantined(handle, caller.process()) {
-                    self.irq.line_for(handle, caller.process())
-                } else {
-                    None
-                }
-            });
-            if let Some(line) = quarantined_line {
-                self.emit_irq_quarantined(Some(line), sched_task);
-                break Err(Errno::DeviceFault);
+            //
+            // A silenced member's device stays quiet until its driver turns it
+            // on again, which `irq_wait` on that member tells it to do; a
+            // member admitted while bound whose binding is gone was revoked,
+            // and its line will never report again. One lookup a member.
+            let mut irq_refusal = None;
+            for member in members.iter().filter(|m| m.kind == WaitSourceKind::Irq) {
+                let refusal = match self
+                    .irq
+                    .member_state(IrqHandle::from_raw(member.id), caller.process())
+                {
+                    Some(tairix_kernel_irq::MemberState::Live { .. }) => continue,
+                    Some(tairix_kernel_irq::MemberState::Quarantined { line }) => {
+                        self.emit_irq_quarantined(Some(line), sched_task);
+                        Errno::DeviceFault
+                    }
+                    Some(tairix_kernel_irq::MemberState::Silenced) => Errno::Silenced,
+                    None => Errno::NotFound,
+                };
+                irq_refusal = Some(refusal);
+                break;
             }
-            // A member admitted while bound whose binding is gone was revoked
-            // with its device, and its line will never report again.
-            if members.iter().any(|m| {
-                m.kind == WaitSourceKind::Irq
-                    && self
-                        .irq
-                        .line_for(IrqHandle::from_raw(m.id), caller.process())
-                        .is_none()
-            }) {
-                break Err(Errno::NotFound);
+            if let Some(refusal) = irq_refusal {
+                break Err(refusal);
             }
             let mut ready: Option<(WaitSourceKind, u64, u64)> = None;
             // A DirWatch change held back by its latency is due no later
@@ -1931,19 +1930,16 @@ where
         let token_bytes = token.to_le_bytes();
         self.copy_out_user(caller, token_out, &token_bytes)?;
 
-        // Consume an IRQ winner's edge now (the same `swap` `irq_wait`
-        // performs) so the next wait re-arms and parks rather than
-        // re-reporting the same fire; an endpoint winner is left for
-        // `call_recv` to drain and a child winner for the non-blocking
-        // `wait` to reap (the scan only peeked them). A `u64::MAX`
-        // deadline means `try_wait_step` never returns `TimedOut` here; a
-        // binding torn down between the scan and now resolves to nothing and
-        // consumes nothing (harmless).
+        // Consume an IRQ winner's edge now so the next wait re-arms and parks
+        // rather than re-reporting the same fire; an endpoint winner is left
+        // for `call_recv` to drain and a child winner for the non-blocking
+        // `wait` to reap (the scan only peeked them). A silence that landed
+        // since the scan is left for the next wait to report, and a binding
+        // torn down since resolves to nothing.
         if kind == WaitSourceKind::Irq {
-            let now = self.arch.monotonic_ns(cpu);
-            let _ =
-                self.irq
-                    .try_wait_step(IrqHandle::from_raw(id), caller.process(), now, u64::MAX);
+            let _ = self
+                .irq
+                .take_fire(IrqHandle::from_raw(id), caller.process());
         }
         // Consume a File winner's edge: advance the member's observed
         // generation to the node's current one, so the next wait blocks until
@@ -4071,6 +4067,29 @@ where
             self.audit,
             tairix_log::Level::Warn,
             AuditEvent::IrqLineQuarantined,
+            &[
+                Field {
+                    key: "line",
+                    value: line.map_or(tairix_log::FieldValue::Null, |l| {
+                        tairix_log::FieldValue::UnsignedInt(u64::from(l))
+                    }),
+                },
+                Field {
+                    key: "task",
+                    value: tairix_log::FieldValue::UnsignedInt(task),
+                },
+            ],
+        );
+    }
+
+    /// Emit the [`AuditEvent::IrqSharerSilenced`] record as a driver's wait
+    /// observes that the kernel silenced its device, naming the `line` and
+    /// the owning `task`, as [`Self::emit_irq_quarantined`] does.
+    fn emit_irq_silenced(&self, line: Option<u32>, task: u64) {
+        crate::audit::emit(
+            self.audit,
+            tairix_log::Level::Warn,
+            AuditEvent::IrqSharerSilenced,
             &[
                 Field {
                     key: "line",
@@ -9338,25 +9357,46 @@ where
         // own, or a vector allocated for its device. The binding is keyed to
         // the kernel-trusted caller, so only it can wait on the handle.
         let process = caller.process();
-        let trigger = {
+        let (trigger, origin) = {
             let aspaces = self.aspaces.read();
             if !aspaces.holds_irq_line(process, line) {
                 return Err(Errno::PermissionDenied);
             }
-            aspaces.irq_trigger(process, line)
+            (
+                aspaces.irq_trigger(process, line),
+                aspaces.wired_irq_origin(process, line),
+            )
         };
-        self.irq_controller
-            .activate(line)
-            .map_err(tairix_kernel_irq::ActivationError::to_errno)?;
-        // Before the line is first unmasked, or a pulse arriving while it is
-        // masked is lost.
-        self.irq_controller
-            .set_trigger(line, trigger)
-            .map_err(|_| Errno::NotSupported)?;
-        let bound = self
-            .irq
-            .bind(line, process)
-            .map_err(tairix_kernel_irq::IrqError::to_errno)?;
+        // A wired line is bound as its node's, which is what admits it to a
+        // line a kernel service shares with that node. Admitted before the
+        // controller is touched, so a binder refused a line cannot reconfigure
+        // it, and only a line's first binder configures it: the others would
+        // rewrite a line already in use.
+        let bound = match origin {
+            Some(node) => self
+                .irq
+                .bind_wired(line, process, caller.caps.proc_id(), node),
+            None => self.irq.bind(line, process),
+        }
+        .map_err(tairix_kernel_irq::IrqError::to_errno)?;
+        if bound.first {
+            // Before the line is first unmasked, or a pulse arriving while it
+            // is masked is lost.
+            let configured = self
+                .irq_controller
+                .activate(line)
+                .map_err(tairix_kernel_irq::ActivationError::to_errno)
+                .and_then(|()| {
+                    self.irq_controller
+                        .set_trigger(line, trigger)
+                        .map_err(|_| Errno::NotSupported)
+                });
+            if let Err(errno) = configured {
+                self.irq
+                    .release_binding(bound.handle, process, self.irq_controller);
+                return Err(errno);
+            }
+        }
         let handle = self.revoker().keep_binding(process, line, bound.handle)?;
         // A wired source is held quiet until an owner binds its line. Raised
         // under the registry's guard: a revocation ends the grant under its
@@ -9369,6 +9409,15 @@ where
             }
         }
         Ok(handle.as_u64())
+    }
+
+    fn irq_rearm(&self, caller: &CallerContext<'_>, handle: IrqHandle) -> SyscallResult {
+        // Owner-checked by the table: a forged handle arms nothing. A refusal
+        // at the controller leaves the line as it was, as every re-arm does.
+        self.irq
+            .rearm(handle, caller.process(), self.irq_controller)
+            .map(|_| 0)
+            .ok_or(Errno::NotFound)
     }
 
     fn irq_wait(
@@ -9439,6 +9488,13 @@ where
             WaitOutcome::Quarantined => {
                 self.emit_irq_quarantined(self.irq.line_for(handle, caller.process()), task);
                 Err(Errno::DeviceFault)
+            }
+            // The kernel silenced the driver's device on a line it shares with
+            // a device the kernel drives: recorded here, in task context, and
+            // answered so the driver turns its interrupt on again.
+            WaitOutcome::Silenced => {
+                self.emit_irq_silenced(self.irq.line_for(handle, caller.process()), task);
+                Err(Errno::Silenced)
             }
             // A forged or released handle.
             WaitOutcome::NotFound => Err(Errno::NotFound),
@@ -12460,6 +12516,9 @@ where
                 tairix_abi::service_control::SERVICE_CONTROL_ENDPOINT,
                 caller.process().0,
             ),
+            NoticeTopic::Wireless => {
+                !crate::notice::binds(tairix_abi::wlan::WLAN_ENDPOINT, caller.process().0)
+            }
             NoticeTopic::Mounts | NoticeTopic::MemoryPressure | NoticeTopic::DisplayLease => false,
         };
         if refused {
@@ -22458,6 +22517,71 @@ mod tests {
         assert_eq!(h.irq_wait(&ctx, IrqHandle::from_raw(raw), 0), Ok(0));
     }
 
+    /// A driver that has taken its fire and serviced its device arms its
+    /// binding without parking, which unmasks a line no binding holds; one
+    /// with a fire still to take leaves it masked, and a forged handle arms
+    /// nothing.
+    #[test]
+    fn irq_rearm_arms_a_serviced_binding_and_leaves_an_untaken_fire() {
+        use core::sync::atomic::{AtomicU64, Ordering};
+
+        struct Rearms(AtomicU64);
+        impl IrqController for Rearms {
+            fn mask(&self, _line: u32) -> Result<(), tairix_kernel_irq::MaskError> {
+                Ok(())
+            }
+            fn rearm(&self, _line: u32) -> Result<(), tairix_kernel_irq::MaskError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        install_trace_filter();
+        let sink = make_sink();
+        let arch = Arc::new(TestArch::with_cpus(1));
+        let sched = make_sched(arch.clone());
+        let table = RwLock::new(CapTable::new());
+        let ipc = RwLock::new(PortRegistry::new());
+        let aspaces = RwLock::new(AddressSpaceRegistry::new());
+        let rng = unseeded_rng();
+        let irq = IrqTable::new(31);
+        let ctl = Rearms(AtomicU64::new(0));
+        let caps = make_caps_record(8, &[CapabilityId::IRQ_BIND], sink);
+        let ctx = CallerContext {
+            task_id: SecTaskId(8),
+            caps: &caps,
+        };
+        let h = KernelSyscallHandlers::new(
+            &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng,
+        );
+        grant_line(&aspaces, &ctx, 5);
+        let handle = IrqHandle::from_raw(h.irq_bind(&ctx, 5).expect("bind"));
+
+        irq.fire(5, &ctl).expect("fire");
+        assert_eq!(h.irq_rearm(&ctx, handle), Ok(0));
+        assert_eq!(
+            ctl.0.load(Ordering::SeqCst),
+            0,
+            "a fire to take holds the line"
+        );
+        assert_eq!(
+            h.irq_wait(&ctx, handle, 0),
+            Ok(0),
+            "and is still there to take"
+        );
+        assert_eq!(h.irq_rearm(&ctx, handle), Ok(0));
+        assert_eq!(
+            ctl.0.load(Ordering::SeqCst),
+            1,
+            "serviced, the line goes on"
+        );
+
+        assert_eq!(
+            h.irq_rearm(&ctx, IrqHandle::from_raw(0xDEAD)),
+            Err(Errno::NotFound)
+        );
+    }
+
     /// A line that storms past its rate budget is quarantined by the
     /// runaway-interrupt safety net: `irq_wait` fails the driver closed with
     /// `DeviceFault` and the disable is recorded on the audit log. Without
@@ -22526,6 +22650,102 @@ mod tests {
             .fields
             .iter()
             .any(|(k, v)| k == "line" && v == "5"));
+    }
+
+    /// A driver sharing a kernel service's line that holds it masked past the
+    /// hold budget has its device silenced by the kernel: its `irq_wait`
+    /// answers `Silenced`, recorded on the audit log, and its binding stands.
+    #[test]
+    fn irq_wait_reports_a_silenced_sharer_and_audits_it() {
+        use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+        use tairix_kernel_irq::{MonotonicClock, Quiesce, Sharer, SHARE_HOLD_NS};
+
+        struct SteppedClock(&'static AtomicU64);
+        impl MonotonicClock for SteppedClock {
+            fn now_ns(&self) -> u64 {
+                self.0.load(Ordering::SeqCst)
+            }
+        }
+        struct CountingQuiesce(&'static AtomicU32);
+        impl Quiesce for CountingQuiesce {
+            fn apply(&self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        const LINE: u32 = 5;
+        const NODE: u32 = 7;
+        const SERVICE: tairix_kernel_sec::ProcessId = tairix_kernel_sec::ProcessId(0x99);
+
+        install_trace_filter();
+        let sink = make_sink();
+        let arch = Arc::new(TestArch::with_cpus(1));
+        let sched = make_sched(arch.clone());
+        let table = RwLock::new(CapTable::new());
+        let ipc = RwLock::new(PortRegistry::new());
+        let aspaces = RwLock::new(AddressSpaceRegistry::new());
+        let rng = unseeded_rng();
+        let irq = IrqTable::new(31);
+        let ctl = UnsupportedController;
+        let permissive = PermissiveController;
+
+        let now: &'static AtomicU64 = crate::forever(Box::new(AtomicU64::new(1_000)));
+        irq.set_clock(crate::forever(Box::new(SteppedClock(now))))
+            .expect("clock installs once");
+        let applied: &'static AtomicU32 = crate::forever(Box::new(AtomicU32::new(0)));
+        let service = irq
+            .bind_kernel(
+                LINE,
+                SERVICE,
+                alloc::vec![Sharer {
+                    node: NODE,
+                    quiesce: Box::new(CountingQuiesce(applied)),
+                }],
+            )
+            .expect("the service binds");
+
+        let caps = make_caps_record(8, &[CapabilityId::IRQ_BIND], sink);
+        let ctx = CallerContext {
+            task_id: SecTaskId(8),
+            caps: &caps,
+        };
+        let h = KernelSyscallHandlers::new(
+            &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng,
+        );
+        aspaces
+            .write()
+            .mint_node_grant(ctx.process(), HwResource::irq(u64::from(LINE), 1), NODE)
+            .unwrap();
+        let handle =
+            IrqHandle::from_raw(h.irq_bind(&ctx, LINE).expect("the node's driver may share"));
+
+        assert_eq!(irq.fire(LINE, &permissive), Ok(FireOutcome::Marked));
+        now.fetch_add(SHARE_HOLD_NS, Ordering::SeqCst);
+        let mut acted = alloc::vec::Vec::new();
+        let settled = irq.settle_shared(
+            service.handle,
+            SERVICE,
+            irq.now_ns(),
+            &permissive,
+            &mut |action| acted.push(action),
+        );
+        assert!(settled.is_some_and(|settled| settled.silenced));
+        assert!(matches!(
+            acted[..],
+            [tairix_kernel_irq::SharerAction::Silenced { owner, .. }] if owner == ctx.process()
+        ));
+        assert_eq!(applied.load(Ordering::SeqCst), 1);
+
+        sink.clear();
+        assert_eq!(h.irq_wait(&ctx, handle, 0), Err(Errno::Silenced));
+        let silenced = sink
+            .snapshot()
+            .into_iter()
+            .find(|e| e.id.0 == 4318)
+            .expect("IrqSharerSilenced audit record emitted");
+        assert!(silenced.fields.iter().any(|(k, v)| k == "line" && v == "5"));
+        assert!(silenced.fields.iter().any(|(k, v)| k == "task" && v == "8"));
+        // Told once: the binding stands, and the next wait is an ordinary one.
+        assert_eq!(h.irq_wait(&ctx, handle, 0), Err(Errno::TimedOut));
     }
 
     /// `exit` releases every IRQ binding the exiting task held.
@@ -58480,6 +58700,112 @@ mod tests {
         assert_eq!(crate::waitset::release_owned_by(owner), 1);
     }
 
+    /// A wait set holding a member whose device the kernel silenced fails
+    /// `Silenced` and leaves the news standing, for `irq_wait` on that member
+    /// to tell, once, before the set waits as before.
+    #[test]
+    fn waitset_wait_leaves_a_silenced_member_for_its_own_wait_to_tell() {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        use tairix_kernel_irq::{MonotonicClock, Quiesce, Sharer, SHARE_HOLD_NS};
+
+        struct SteppedClock(&'static AtomicU64);
+        impl MonotonicClock for SteppedClock {
+            fn now_ns(&self) -> u64 {
+                self.0.load(Ordering::SeqCst)
+            }
+        }
+        struct Quiet;
+        impl Quiesce for Quiet {
+            fn apply(&self) {}
+        }
+        const NODE: u32 = 12;
+        const SERVICE: tairix_kernel_sec::ProcessId = tairix_kernel_sec::ProcessId(0x99);
+
+        install_trace_filter();
+        let sink = make_sink();
+        let arch = Arc::new(TestArch::with_cpus(1));
+        let sched = make_sched(arch.clone());
+        let table = RwLock::new(CapTable::new());
+        let ipc = RwLock::new(PortRegistry::new());
+        let (space, physmap) = call_aspace(b"");
+        let aspaces = RwLock::new(AddressSpaceRegistry::new());
+        let rng = unseeded_rng();
+        let owner = crate::test_boot::claim_task();
+        aspaces
+            .write()
+            .register(ProcessId(owner), space, physmap)
+            .expect("registration succeeds");
+        let irq = IrqTable::new(31);
+        let now: &'static AtomicU64 = crate::forever(Box::new(AtomicU64::new(1_000)));
+        irq.set_clock(crate::forever(Box::new(SteppedClock(now))))
+            .expect("clock installs once");
+        let service = irq
+            .bind_kernel(
+                5,
+                SERVICE,
+                alloc::vec![Sharer {
+                    node: NODE,
+                    quiesce: Box::new(Quiet),
+                }],
+            )
+            .expect("the service binds");
+        let ctl = UnsupportedController;
+        let permissive = PermissiveController;
+        let caps = make_caps_record(owner, &[CapabilityId::IRQ_BIND], sink);
+        let ctx = CallerContext {
+            task_id: SecTaskId(owner),
+            caps: &caps,
+        };
+        let h = KernelSyscallHandlers::new(
+            &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng,
+        );
+        let set = h.waitset_create(&ctx).expect("create");
+        aspaces
+            .write()
+            .mint_node_grant(ProcessId(owner), HwResource::irq(5, 1), NODE)
+            .unwrap();
+        let line = h.irq_bind(&ctx, 5).expect("bind");
+        h.waitset_ctl(&ctx, set, WS_OP_ADD, WS_KIND_IRQ, line, 0x1234)
+            .expect("add irq member");
+
+        let _ = irq.fire(5, &permissive);
+        now.fetch_add(SHARE_HOLD_NS, Ordering::SeqCst);
+        let mut acted = alloc::vec::Vec::new();
+        let settled = irq.settle_shared(
+            service.handle,
+            SERVICE,
+            irq.now_ns(),
+            &permissive,
+            &mut |action| acted.push(action),
+        );
+        assert!(settled.is_some_and(|settled| settled.silenced));
+        assert!(matches!(
+            acted[..],
+            [tairix_kernel_irq::SharerAction::Silenced { owner, .. }] if owner == ctx.process()
+        ));
+
+        sink.clear();
+        assert_eq!(h.waitset_wait(&ctx, set, 0, 0x2000), Err(Errno::Silenced));
+        assert_eq!(
+            h.waitset_wait(&ctx, set, 0, 0x2000),
+            Err(Errno::Silenced),
+            "the set does not take the news"
+        );
+        assert!(
+            sink.snapshot().into_iter().all(|e| e.id.0 != 4318),
+            "recorded where the driver is told"
+        );
+        let handle = IrqHandle::from_raw(line);
+        assert_eq!(h.irq_wait(&ctx, handle, 0), Err(Errno::Silenced));
+        assert!(sink.snapshot().into_iter().any(|e| e.id.0 == 4318));
+        assert_eq!(
+            h.waitset_wait(&ctx, set, 0, 0x2000),
+            Err(Errno::TimedOut),
+            "told, the set waits as before"
+        );
+        assert_eq!(crate::waitset::release_owned_by(owner), 1);
+    }
+
     /// The topic set is closed, so an id outside it names nothing and is
     /// refused like every other unresolvable member — never quietly
     /// accepted as an alias for a topic that does exist. Every real topic
@@ -58915,6 +59241,48 @@ mod tests {
             h.notice_read(&bystander, network.as_u32(), 0x2000, len),
             Ok(len as u64)
         );
+        crate::callreg::unregister(EndpointId(endpoint));
+    }
+
+    /// Only the wireless service, by its reserved rendezvous, may state that
+    /// the radios moved; anybody may read that they did; and binding it is
+    /// what lets the service follow the seat's display lease.
+    #[test]
+    fn the_wireless_service_alone_states_that_the_radios_moved() {
+        let _calls = crate::callreg::registry_guard();
+        let _registry = crate::notice::registry_guard();
+        let world =
+            LeaseTopicWorld::serving(ServiceIs::Account(tairix_abi::system_account::WLAND_UID));
+        let h = world.handlers();
+        let (service, bystander) = (world.ctx(LEASE_SERVICE), world.ctx(LEASE_BYSTANDER));
+        let wireless = tairix_abi::NoticeTopic::Wireless;
+        let len = wireless.payload_len();
+        let lease = tairix_abi::NoticeTopic::DisplayLease;
+        assert_eq!(
+            h.notice_publish(&service, wireless.as_u32(), 0x2000, len),
+            Err(Errno::PermissionDenied),
+            "not before it binds the rendezvous"
+        );
+        assert!(!crate::notice::may_observe(lease, service.process().0));
+        let endpoint = tairix_abi::wlan::WLAN_ENDPOINT;
+        assert_eq!(
+            h.call_create(&service, endpoint, 0x1000, 0x2000, 64, 64, 4),
+            Ok(0)
+        );
+        assert_eq!(
+            h.notice_publish(&service, wireless.as_u32(), 0x2000, len),
+            Ok(0)
+        );
+        assert_eq!(
+            h.notice_publish(&bystander, wireless.as_u32(), 0x2000, len),
+            Err(Errno::PermissionDenied)
+        );
+        assert_eq!(
+            h.notice_read(&bystander, wireless.as_u32(), 0x2000, len),
+            Ok(len as u64)
+        );
+        assert!(crate::notice::may_observe(lease, service.process().0));
+        assert!(!crate::notice::may_observe(lease, bystander.process().0));
         crate::callreg::unregister(EndpointId(endpoint));
     }
 

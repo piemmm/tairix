@@ -24,10 +24,12 @@
 //! part of this steady-state budget and are deliberately excluded from
 //! the measured window; they run only during warm-up here.
 
-use tairix_abi::driver::net::{DeviceFacts, LinkState, MacAddress, McastFilter, NetOffloads};
+use tairix_abi::driver::net::{
+    Attachment, DeviceFacts, LinkMedium, LinkState, MacAddress, McastFilter, NetOffloads,
+};
 use tairix_abi::time::Duration64;
 use tairix_net::addr::{IpAddr, Ipv4Addr};
-use tairix_net::iface::TempAddrSource;
+use tairix_net::iface::RandomSource;
 use tairix_net::stack::{Stack, StackConfig, StackEvent, StackOutput};
 
 /// A fixed key for the stack's neighbour-cache index, so a run's table layout
@@ -35,13 +37,12 @@ use tairix_net::stack::{Stack, StackConfig, StackEvent, StackOutput};
 const STACK_HASH_KEY: tairix_hash::HashSeed =
     tairix_hash::HashSeed::from_words(0x5354_4143_4B00_0001, 0x5354_4143_4B00_0002);
 
-/// A fixed [`TempAddrSource`]: this test keeps privacy addresses off, so
-/// the engine never consults it; it exists only to satisfy the
-/// constructor without allocating on the measured data path.
+/// A constant [`RandomSource`] that draws without allocating, so the measured
+/// data path's identification drift allocates nothing either.
 #[derive(Debug)]
-struct FixedTempSource;
+struct FixedRandom;
 
-impl TempAddrSource for FixedTempSource {
+impl RandomSource for FixedRandom {
     fn fill_random(&mut self, out: &mut [u8]) {
         out.fill(0xA5);
     }
@@ -61,18 +62,21 @@ const ROUNDS: usize = 512;
 fn facts(mac: MacAddress) -> DeviceFacts {
     DeviceFacts {
         mac,
+        medium: LinkMedium::Ethernet,
+        permanent: mac,
+        attachment: Attachment::default(),
         mtu: 1500,
         link: LinkState::Up,
         offloads: NetOffloads::empty(),
         rx_queues: 1,
-        max_tx_frame: 1500 + tairix_abi::driver::net::ETHERNET_HEADER_LEN,
+        max_tx_frame: tairix_abi::driver::net::ETHERNET_FRAME_LEN,
         multicast_filter: McastFilter::Unfiltered,
     }
 }
 
 fn stack(mac: MacAddress, iid: u8, addr: Ipv4Addr) -> Stack {
-    let config = StackConfig::new(facts(mac), [0, 0, 0, 0, 0, 0, 0, iid], 1, STACK_HASH_KEY);
-    let mut s = Stack::new(&config, Box::new(FixedTempSource), Duration64::ZERO).expect("stack");
+    let config = StackConfig::new(facts(mac), [0, 0, 0, 0, 0, 0, 0, iid], STACK_HASH_KEY);
+    let mut s = Stack::new(&config, Box::new(FixedRandom), Duration64::ZERO).expect("stack");
     s.set_ipv4_config(addr, 24, None).expect("addr");
     s
 }

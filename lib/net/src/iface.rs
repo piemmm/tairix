@@ -43,6 +43,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::hash::Hasher;
 
+use tairix_abi::driver::net::LinkState;
 use tairix_abi::time::Duration64;
 use tairix_hash::FastHash;
 
@@ -82,6 +83,10 @@ const MAX_DESYNC_DEN: u128 = 5;
 /// RFC 4861 §10 `RTR_SOLICITATION_INTERVAL`.
 pub const RTR_SOLICITATION_INTERVAL: Duration64 = Duration64::from_secs(4);
 
+/// RFC 4861 §10 `MAX_RTR_SOLICITATION_DELAY`: the bound of the random delay
+/// before a bring-up's first probe.
+pub const MAX_RTR_SOLICITATION_DELAY: Duration64 = Duration64::from_secs(1);
+
 /// The RFC 4862 §5.5.3(e) two-hour floor for remaining valid lifetime.
 const TWO_HOURS_NANOS: u128 = 7_200 * ONE_SEC_NANOS;
 
@@ -92,24 +97,19 @@ pub const LOOPBACK_V4: (Ipv4Addr, u8) = (Ipv4Addr::LOCALHOST, 8);
 /// The loopback interface's IPv6 address and prefix (RFC 4291 §2.5.3).
 pub const LOOPBACK_V6: (Ipv6Addr, u8) = (Ipv6Addr::LOCALHOST, 128);
 
-/// The injected source of unpredictable material RFC 8981 temporary
-/// (privacy) addresses require.
+/// An interface's injected source of unpredictable material: RFC 8981
+/// temporary identifiers and their desync jitter, each bring-up's start
+/// delay, and the key and drift of its IP identification counters
+/// ([`crate::ident`]).
 ///
-/// Entropy lives at this seam so the [`Iface`] engine stays pure and
-/// `now`-driven (NETWORK.md §0 "injected seams: time, RNG, frame
-/// I/O"): the engine calls it only while forming a temporary interface
-/// identifier or its desync jitter, and a deterministic implementation
-/// makes the engine fully reproducible in tests. The service layer
-/// backs it with the kernel CSPRNG.
-pub trait TempAddrSource: core::fmt::Debug {
-    /// Fill `out` with unpredictable bytes.
+/// Entropy lives at this seam so the engines stay pure and `now`-driven, and a
+/// deterministic implementation makes them reproducible in tests. The service
+/// layer backs it with the kernel CSPRNG.
+pub trait RandomSource: core::fmt::Debug {
+    /// Fill `out` with bytes from a cryptographically strong generator.
     ///
-    /// Used for the temporary interface identifier — which **must** be
-    /// unpredictable to off-path observers, the entire point of a
-    /// privacy address — and for the `DESYNC_FACTOR` jitter. The engine
-    /// discards and re-draws a reserved or colliding identifier, so an
-    /// implementation need not filter; it must, however, draw from a
-    /// cryptographically strong generator.
+    /// The engine discards and re-draws a reserved or colliding temporary
+    /// identifier, so an implementation need not filter.
     fn fill_random(&mut self, out: &mut [u8]);
 }
 
@@ -127,13 +127,12 @@ pub struct IfaceConfig {
     /// Spacing between DAD transmissions and the completion wait
     /// after the last one (RFC 4861 `RetransTimer`).
     pub retrans_timer: Duration64,
-    /// Delay before the first DAD transmission and the first Router
-    /// Solicitation. RFC 4862 §5.4.2 / RFC 4861 §6.3.7 require a
-    /// random delay up to `MAX_RTR_SOLICITATION_DELAY` (1 s) to
-    /// desynchronise startup floods; the caller injects the drawn
-    /// jitter (the engine is deterministic, entropy stays at the
-    /// seam).
-    pub start_delay: Duration64,
+    /// Bound of the random delay before each bring-up's first DAD
+    /// transmission and first Router Solicitation (RFC 4862 §5.4.2,
+    /// RFC 4861 §6.3.7: up to [`MAX_RTR_SOLICITATION_DELAY`]), drawn afresh
+    /// from the interface's randomness at every bring-up so hosts that
+    /// start together do not probe together. Zero probes at once.
+    pub max_start_delay: Duration64,
     /// Whether IPv6 is administratively enabled on this interface. When
     /// `false` the engine forms no link-local address at bring-up, so
     /// the interface neither solicits routers nor accepts any IPv6
@@ -165,15 +164,14 @@ pub struct IfaceConfig {
 
 impl IfaceConfig {
     /// A configuration with the RFC-default timers and one DAD
-    /// transmit for `interface_id`, with no start jitter (callers
-    /// inject their drawn jitter explicitly).
+    /// transmit for `interface_id`, and no start delay.
     #[must_use]
     pub fn new(interface_id: [u8; 8]) -> Self {
         Self {
             interface_id,
             dad_transmits: 1,
             retrans_timer: Duration64::from_secs(1),
-            start_delay: Duration64::from_secs(0),
+            max_start_delay: Duration64::from_secs(0),
             ipv6_enabled: true,
             privacy: false,
             temp_preferred_lifetime: TEMP_PREFERRED_LIFETIME,
@@ -205,7 +203,7 @@ impl IfaceConfig {
 /// interface uses when no RFC 7217 stable-privacy secret is configured
 /// (that derivation is a separate, keyed concern the service layer owns).
 #[must_use]
-pub fn eui64_interface_id(mac: [u8; 6]) -> [u8; 8] {
+pub const fn eui64_interface_id(mac: [u8; 6]) -> [u8; 8] {
     [
         mac[0] ^ 0x02,
         mac[1],
@@ -269,13 +267,6 @@ pub enum IfaceAction {
     /// An address's valid lifetime lapsed; it has been removed.
     AddressInvalidated {
         /// The removed address.
-        addr: Ipv6Addr,
-    },
-    /// DAD found a duplicate; the address has been removed. When the
-    /// duplicate was the link-local address, IPv6 is disabled on the
-    /// interface (RFC 4862 §5.4.5).
-    DadFailed {
-        /// The duplicate address.
         addr: Ipv6Addr,
     },
 }
@@ -383,7 +374,7 @@ pub struct Iface {
     identity: Identity,
     dad_transmits: u8,
     retrans_timer: u128,
-    start_delay: u128,
+    max_start_delay: u128,
     v4: Option<(Ipv4Addr, u8)>,
     v6: Vec<V6Addr>,
     v6_disabled: bool,
@@ -393,6 +384,9 @@ pub struct Iface {
     /// policy and is reversible through [`Iface::set_ipv6_enabled`].
     v6_admin_disabled: bool,
     rs: RsState,
+    /// When the last Router Solicitation went: a schedule restarted keeps
+    /// [`RTR_SOLICITATION_INTERVAL`] from it.
+    rs_sent_at: Option<u128>,
     /// Whether RFC 8981 temporary (privacy) addresses are formed
     /// (`net.ipv6.privacy`). See [`Iface::set_privacy`].
     privacy: bool,
@@ -405,11 +399,15 @@ pub struct Iface {
     max_desync: u128,
     /// RFC 8981 `REGEN_ADVANCE` in nanoseconds.
     regen_advance: u128,
-    /// The injected CSPRNG seam for temporary identifiers/jitter.
-    temp_source: Box<dyn TempAddrSource>,
+    /// The interface's injected randomness.
+    random: Box<dyn RandomSource>,
     /// Per-prefix duplicate-IID retry guards (bounded by the address
     /// table size).
     temp_guards: Vec<TempGuard>,
+    /// Whether the link carries frames: while it does not, duplicate-address
+    /// detection and router solicitation hold, since nothing they send
+    /// could be answered.
+    link: LinkState,
     /// When a one-off temporary-address maintenance pass is owed
     /// regardless of any address deadline — set to `now` when privacy
     /// is enabled at runtime so temporary addresses form promptly for
@@ -431,18 +429,13 @@ enum Identity {
 
 impl Iface {
     /// Create the engine and begin bring-up at `now`: the link-local
-    /// address enters DAD (its first solicitation due after
-    /// [`IfaceConfig::start_delay`]), and Router Solicitations follow
-    /// once it is usable.
-    /// `temp_source` is the injected CSPRNG seam RFC 8981 temporary
-    /// addresses draw their randomised identifiers and desync jitter
-    /// from; it is consulted only while [`IfaceConfig::privacy`] is on.
+    /// address enters DAD (its first solicitation due after the start
+    /// delay), and Router Solicitations follow once it is usable.
+    /// `random` is the interface's randomness; this engine draws from it for
+    /// temporary addresses while [`IfaceConfig::privacy`] is on, and for each
+    /// bring-up's start delay while one is configured.
     #[must_use]
-    pub fn new(
-        config: &IfaceConfig,
-        temp_source: Box<dyn TempAddrSource>,
-        now: Duration64,
-    ) -> Self {
+    pub fn new(config: &IfaceConfig, random: Box<dyn RandomSource>, now: Duration64) -> Self {
         let temp_preferred = nanos(config.temp_preferred_lifetime);
         let retrans = nanos(config.retrans_timer);
         // RFC 8981 §3.8: REGEN_ADVANCE = 2s + (TEMP_IDGEN_RETRIES *
@@ -461,19 +454,21 @@ impl Iface {
             },
             dad_transmits: config.dad_transmits,
             retrans_timer: retrans,
-            start_delay: nanos(config.start_delay),
+            max_start_delay: nanos(config.max_start_delay),
             v4: None,
             v6: Vec::new(),
             v6_disabled: false,
             v6_admin_disabled: !config.ipv6_enabled,
             rs: RsState::NotStarted,
+            rs_sent_at: None,
             privacy: config.privacy,
             temp_preferred,
             temp_valid: nanos(config.temp_valid_lifetime),
             max_desync: temp_preferred / MAX_DESYNC_DEN * MAX_DESYNC_NUM,
             regen_advance,
-            temp_source,
+            random,
             temp_guards: Vec::new(),
+            link: LinkState::Up,
             temp_maintenance_at: NEVER,
         };
         if iface.is_loopback() {
@@ -508,8 +503,26 @@ impl Iface {
         if self.find_v6(addr).is_some() {
             return;
         }
-        let start = nanos(now).saturating_add(self.start_delay);
+        let start = nanos(now).saturating_add(self.start_delay());
         self.push_v6(addr, prefix_len, origin, NEVER, NEVER, NEVER, start);
+    }
+
+    /// A bring-up's start delay, drawn uniformly up to the configured bound.
+    fn start_delay(&mut self) -> u128 {
+        if self.max_start_delay == 0 {
+            return 0;
+        }
+        let mut draw = [0u8; 8];
+        self.random.fill_random(&mut draw);
+        u128::from(u64::from_le_bytes(draw)) % (self.max_start_delay + 1)
+    }
+
+    /// When a solicitation schedule starting at `at` may send its first:
+    /// no sooner than [`RTR_SOLICITATION_INTERVAL`] after the last one.
+    fn rs_paced(&self, at: u128) -> u128 {
+        self.rs_sent_at.map_or(at, |sent| {
+            at.max(sent.saturating_add(nanos(RTR_SOLICITATION_INTERVAL)))
+        })
     }
 
     /// Administratively enable or disable IPv6 on this interface
@@ -771,10 +784,10 @@ impl Iface {
     /// unspecified source, or any NA, naming one of our tentative
     /// addresses — RFC 4862 §5.4.3/§5.4.4).
     ///
-    /// Returns the resulting [`IfaceAction::DadFailed`] when `target`
-    /// was tentative here; a failed link-local additionally disables
-    /// IPv6 and drops every other address.
-    pub fn on_dad_evidence(&mut self, target: Ipv6Addr) -> Option<IfaceAction> {
+    /// Returns `target`, now removed, when it was tentative here; a failed
+    /// link-local additionally disables IPv6 and drops every other address
+    /// (RFC 4862 §5.4.5).
+    pub fn on_dad_evidence(&mut self, target: Ipv6Addr) -> Option<Ipv6Addr> {
         let index = self.find_v6(target)?;
         if !matches!(self.v6[index].state, AddrState::Tentative { .. }) {
             return None;
@@ -793,7 +806,7 @@ impl Iface {
             // after which the engine stops forming them for the prefix.
             self.bump_temp_guard(prefix);
         }
-        Some(IfaceAction::DadFailed { addr: target })
+        Some(target)
     }
 
     /// RFC 8981 temporary-address maintenance, run at the tail of
@@ -937,7 +950,7 @@ impl Iface {
         const DRAW_ATTEMPTS: u8 = 4;
         for _ in 0..DRAW_ATTEMPTS {
             let mut iid = [0u8; 8];
-            self.temp_source.fill_random(&mut iid);
+            self.random.fill_random(&mut iid);
             if is_reserved_iid(iid) || self.identity == Identity::Link(iid) {
                 continue;
             }
@@ -958,7 +971,7 @@ impl Iface {
             return 0;
         }
         let mut bytes = [0u8; 8];
-        self.temp_source.fill_random(&mut bytes);
+        self.random.fill_random(&mut bytes);
         u128::from(u64::from_le_bytes(bytes)) % self.max_desync
     }
 
@@ -997,8 +1010,85 @@ impl Iface {
         });
     }
 
+    /// The link came up or went down at `now`. Coming up, every address
+    /// still tentative probes afresh — the link it probed went away — and a
+    /// router solicitation under way resumes, each at its own pace.
+    pub fn set_link(&mut self, link: LinkState, now: Duration64) {
+        let now = nanos(now);
+        if link == LinkState::Up && self.link == LinkState::Down {
+            let start = now.saturating_add(self.start_delay());
+            for entry in &mut self.v6 {
+                if matches!(entry.state, AddrState::Tentative { .. }) {
+                    entry.reprobe(start);
+                }
+            }
+            if let RsState::Soliciting { sent, .. } = self.rs {
+                self.rs = RsState::Soliciting {
+                    sent,
+                    next: self.rs_paced(now),
+                };
+            }
+        }
+        self.link = link;
+    }
+
+    /// The interface's randomness, which the stack's identification counters
+    /// draw from as well.
+    pub(crate) fn random(&mut self) -> &mut dyn RandomSource {
+        &mut *self.random
+    }
+
+    /// The link came up on a new attachment at `now`, which may not be the
+    /// network its addresses were formed on: every address is tentative
+    /// again until duplicate-address detection clears it, and routers are
+    /// solicited afresh once the link-local address is usable.
+    ///
+    /// Each detection and the solicitation schedule restart with their full
+    /// count but keep their pace, so a link that flaps is probed once a
+    /// `RetransTimer` and solicited once a [`RTR_SOLICITATION_INTERVAL`],
+    /// not once a flap.
+    pub fn rejoin(&mut self, now: Duration64) {
+        if self.identity == Identity::Loopback {
+            return;
+        }
+        let start = nanos(now).saturating_add(self.start_delay());
+        for entry in &mut self.v6 {
+            entry.reprobe(start);
+        }
+        self.rs = RsState::NotStarted;
+    }
+
+    /// The link came up at `now` on another network, its frames carrying
+    /// another address: the addresses formed from the old identifier and
+    /// learned from the old network go, a link-local address forms from
+    /// `interface_id`, and administratively assigned ones are checked for
+    /// duplicates again. A duplicate found on the old network no longer
+    /// keeps IPv6 off. Answers the addresses that went.
+    pub fn reidentify(&mut self, interface_id: [u8; 8], now: Duration64) -> Vec<Ipv6Addr> {
+        if self.identity == Identity::Loopback {
+            return Vec::new();
+        }
+        self.rejoin(now);
+        self.identity = Identity::Link(interface_id);
+        let dropped = self
+            .v6
+            .iter()
+            .filter(|entry| entry.origin != AddrOrigin::Static)
+            .map(|entry| entry.addr)
+            .collect();
+        self.v6.retain(|entry| entry.origin == AddrOrigin::Static);
+        self.temp_guards.clear();
+        self.temp_maintenance_at = NEVER;
+        self.v6_disabled = false;
+        if !self.v6_admin_disabled {
+            self.start_link_local(now);
+        }
+        dropped
+    }
+
     /// Perform every timed transition due at `now`: DAD transmits and
-    /// completions, Router Solicitations, and lifetime expiry.
+    /// completions, Router Solicitations, and lifetime expiry. While the
+    /// link is down, only lifetimes move.
     pub fn advance(&mut self, now: Duration64) -> Vec<IfaceAction> {
         let now = nanos(now);
         let mut actions = Vec::new();
@@ -1006,7 +1096,9 @@ impl Iface {
         let mut index = 0;
         while index < self.v6.len() {
             let entry = &mut self.v6[index];
-            if entry.deadline > now {
+            let holding =
+                self.link == LinkState::Down && matches!(entry.state, AddrState::Tentative { .. });
+            if entry.deadline > now || holding {
                 index += 1;
                 continue;
             }
@@ -1052,14 +1144,16 @@ impl Iface {
         }
         self.maintain_temp_addresses(now, &mut actions);
         if link_local_ready && self.rs == RsState::NotStarted {
+            let start = now.saturating_add(self.start_delay());
             self.rs = RsState::Soliciting {
                 sent: 0,
-                next: now.saturating_add(self.start_delay),
+                next: self.rs_paced(start),
             };
         }
-        if let RsState::Soliciting { sent, next } = self.rs {
+        if let (LinkState::Up, RsState::Soliciting { sent, next }) = (self.link, self.rs) {
             if next <= now {
                 if sent < MAX_RTR_SOLICITATIONS {
+                    self.rs_sent_at = Some(now);
                     self.rs = RsState::Soliciting {
                         sent: sent + 1,
                         next: now.saturating_add(nanos(RTR_SOLICITATION_INTERVAL)),
@@ -1079,10 +1173,16 @@ impl Iface {
     /// one-shot timer. `None` when nothing is pending.
     #[must_use]
     pub fn next_deadline(&self) -> Option<Duration64> {
-        let addr_deadlines = self.v6.iter().map(|entry| entry.deadline);
+        let addr_deadlines = self
+            .v6
+            .iter()
+            .filter(|entry| {
+                self.link == LinkState::Up || !matches!(entry.state, AddrState::Tentative { .. })
+            })
+            .map(|entry| entry.deadline);
         let rs_deadline = match self.rs {
-            RsState::Soliciting { next, .. } => next,
-            RsState::NotStarted | RsState::Done => NEVER,
+            RsState::Soliciting { next, .. } if self.link == LinkState::Up => next,
+            RsState::Soliciting { .. } | RsState::NotStarted | RsState::Done => NEVER,
         };
         let earliest = addr_deadlines
             .chain(core::iter::once(rs_deadline))
@@ -1179,6 +1279,12 @@ impl Iface {
         })
     }
 
+    /// Whether the interface holds `addr`, usable or tentative.
+    #[must_use]
+    pub(crate) fn has_ipv6(&self, addr: Ipv6Addr) -> bool {
+        self.find_v6(addr).is_some()
+    }
+
     /// Whether `addr` is assigned here and usable (non-tentative).
     #[must_use]
     pub fn is_assigned(&self, addr: Ipv6Addr) -> bool {
@@ -1236,7 +1342,7 @@ impl Iface {
             if entry.origin == AddrOrigin::LinkLocal && self.rs == RsState::NotStarted {
                 self.rs = RsState::Soliciting {
                     sent: 0,
-                    next: start,
+                    next: self.rs_paced(start),
                 };
             }
         }
@@ -1245,6 +1351,17 @@ impl Iface {
 }
 
 impl V6Addr {
+    /// Probe afresh from `start`, though no sooner than the `RetransTimer` of
+    /// a probe already sent allows: its deadline is that probe's interval.
+    fn reprobe(&mut self, start: u128) {
+        let paced = match self.state {
+            AddrState::Tentative { sent } if sent > 0 => self.deadline,
+            AddrState::Tentative { .. } | AddrState::Preferred | AddrState::Deprecated => 0,
+        };
+        self.state = AddrState::Tentative { sent: 0 };
+        self.deadline = start.max(paced);
+    }
+
     /// Apply the preferred-lifetime transition due at `now` to a
     /// usable address.
     fn refresh_lifetime_state(&mut self, now: u128) {

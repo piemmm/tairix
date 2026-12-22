@@ -992,6 +992,38 @@ pub fn dhcp_net_store_files(
         .map_err(Clone::clone)
 }
 
+/// The store files the Wi-Fi vertical's disk plants (`plans/WIRELESS.md`
+/// W11): the shared [`app_store_files`] set plus the planted `network.conf`
+/// (the per-arch `tairix_test_netstack_wire::WIFI_NETWORK_CONF_*`) binding
+/// the radio at the NIC's bus location as a wireless interface addressed by
+/// DHCPv4. Memoised per arch.
+///
+/// # Errors
+///
+/// As [`app_store_files`].
+pub fn wifi_net_store_files(
+    ctx: &Context,
+    arch: PieArch,
+    profile: ImageProfile,
+) -> Result<&'static [AppStoreFile], String> {
+    static FILES: [OnceLock<Result<Vec<AppStoreFile>, String>>; MEMO_SLOTS] =
+        [const { OnceLock::new() }; MEMO_SLOTS];
+    FILES[memo_slot(arch, profile)]
+        .get_or_init(|| {
+            let mut files = app_store_files(ctx, arch, profile)?.to_vec();
+            let conf = match arch {
+                PieArch::X86_64 => tairix_test_netstack_wire::WIFI_NETWORK_CONF_X86_64,
+                PieArch::Riscv64 => tairix_test_netstack_wire::WIFI_NETWORK_CONF_RISCV64,
+                PieArch::Aarch64 => tairix_test_netstack_wire::WIFI_NETWORK_CONF_AARCH64,
+            };
+            files.push(planted_config(SystemConfigFile::Network, conf));
+            Ok(files)
+        })
+        .as_ref()
+        .map(Vec::as_slice)
+        .map_err(Clone::clone)
+}
+
 /// The composed store files the DHCPv6 vertical's disk plants: the shared
 /// [`app_store_files`] set **plus** the planted
 /// `/System/Defaults/Network/network.conf` (the per-arch

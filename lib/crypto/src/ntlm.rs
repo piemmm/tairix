@@ -47,7 +47,7 @@ pub fn ntlm_hmac_verify(key: &NtlmKey, parts: &[&[u8]], expected: &NtlmKey) -> b
 }
 
 fn hmac_md5(key: &NtlmKey, parts: &[&[u8]]) -> NtlmKey {
-    let mut mac = crate::mac::keyed_hmac!(Md5, key, NTLM_KEY_LEN);
+    let mut mac = crate::mac::hmac_keyed::<Md5>(key);
     for part in parts {
         mac.update(part);
     }

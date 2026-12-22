@@ -116,6 +116,21 @@ pub const TARGETS: &[Target] = &[
     },
     Target {
         package: "tairix-abi",
+        test: "fuzz_wlan_wire",
+        description: "lib/abi Wi-Fi wire surface (wlanchan-v1 requests, events, the radio's facts and results pages; wlan-v1 client requests, status and records): total, every accepted frame re-encoded exactly",
+    },
+    Target {
+        package: "tairix-abi",
+        test: "fuzz_sdio_wire",
+        description: "lib/abi sdio-v1 wire (the card driver's requests and batches, the host's status, facts and transfer replies): total, every accepted frame re-encoded exactly",
+    },
+    Target {
+        package: "tairix-wlan",
+        test: "fuzz_wlan_engine",
+        description: "lib/wlan 802.11 engine (element walk, RSNE, scan records, EAPOL-Key frames and key data, SAE bodies, the supplicant and SAE initiator under hostile frames, the station engine against a simulated radio with corrupted events and replies)",
+    },
+    Target {
+        package: "tairix-abi",
         test: "fuzz_net_echo",
         description: "lib/abi SocketEcho delivery decoder (echo replies and ICMP errors, the reply hop limit in the frame's spare byte)",
     },
@@ -504,6 +519,11 @@ pub const TARGETS: &[Target] = &[
         package: "tairix-netconfig",
         test: "fuzz_netconfig",
         description: "network.conf store engine (per-interface parse, bounds, render round-trip)",
+    },
+    Target {
+        package: "tairix-wland",
+        test: "fuzz_wland_store",
+        description: "the wireless service's store document (networks, credentials, the private-address secret, radio power): total, bounded, every accepted document re-encoded exactly",
     },
     Target {
         package: "tairix-shareconfig",

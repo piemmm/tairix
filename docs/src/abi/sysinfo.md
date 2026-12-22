@@ -87,6 +87,7 @@ discipline as adding a syscall (`AGENTS.md` §9, §16.6):
 | `NET_ROUTES`            | `CAP_SYSINFO_GLOBAL`   | yes     |
 | `SERVICE_STATE`         | none                   | no      |
 | `SERVICE_CLASS`         | none                   | no      |
+| `NET_WIRELESS_STATE`    | `CAP_SYSINFO_GLOBAL`   | yes     |
 
 `CAP_SYSINFO_GLOBAL`, `CAP_SYSINFO_KERNEL`, and `CAP_SYSINFO_HW` are
 [`CapabilityId`] values 13, 14, and 15. Self-scoped observers ("list my
@@ -422,9 +423,11 @@ transport's own error, never a fabricated empty table: "no arrays" and
 "nothing answered" are different answers.
 
 `SERVICE_STATE` answers, for the one service its request names, a
-`ServiceStanding`: whether its effective enrolment enables it, and how it runs
-— `None` for one this boot never registered because it ships off and nobody
-enabled it. It is ungated: whether a service is on is no secret, since the
+`ServiceStanding`: whether its effective enrolment enables it, how it runs —
+`None` for one this boot never registered because it ships off and nobody
+enabled it — and its incarnation, the count of this boot's starts of it, which
+lets a peer that hands a service state tell a relaunched instance from the one
+it handed to. It is ungated: whether a service is on is no secret, since the
 port it opens says as much, and the standing names no process and no
 principal, which is what keeps the full service rows of the service manager's
 control endpoint gated. The broker forwards it to PID 1's introspection
@@ -524,6 +527,17 @@ currently-active transmitting member (active-backup only), and its
 link/eligibility health. The `info:net/<bond>/members`,
 `state:net/<bond>/active-member`, and `state:net/<bond>/member-health`
 selectors resolve through it (`plans/NETWORK.md` §5, §6.3).
+
+`NET_WIRELESS_STATE` pages one `WlanStatus` per Wi-Fi radio, in the wireless
+service's order: whether the radio is on, where it stands, its latest join's
+outcome, and the network it is joined to with that link's signal, channel and
+addresses. `CAP_SYSINFO_GLOBAL` and audited, because the network a machine is
+joined to and its access point's address locate it. The broker asks the
+wireless service as its one client (`lib/wlanclient`), which admits it to
+read. The `state:net/<iface>/wireless/{state,ssid,bssid,signal,channel,security}`
+selectors resolve through it; what describes the joined network reads `none`
+while the radio is joined to nothing, and a network's name is shown with every
+byte that is not printable escaped (`plans/WIRELESS.md` §4).
 
 ## Cache ledgers, and the one submission
 

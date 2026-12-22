@@ -31,7 +31,7 @@ use tairix_abi::raid_admin::{
     RaidMemberDisposition, RaidMemberRecord, RAID_ARRAY_FLAG_RESYNCING, RAID_ARRAY_FLAG_SCRUBBING,
     RAID_LIST_LIMIT_MAX, RAID_SLOT_NONE,
 };
-use tairix_abi::reply::{encode_page_reply, encode_status_reply};
+use tairix_abi::reply::{encode_page_reply, write_status_reply};
 use tairix_abi::time::Time64;
 use tairix_abi::{CapabilityQuery, Errno};
 use tairix_bytedev::ByteDevice;
@@ -204,7 +204,9 @@ pub fn handle_control<A: LiveArrays>(
         // A malformed, unknown, or oversize frame is refused without touching
         // any state; the caller cannot know the operation, so a status refusal
         // is all that can be said.
-        Err(errno) => return ControlEffects::reply(write_status(out, Err(errno)), Err(errno)),
+        Err(errno) => {
+            return ControlEffects::reply(write_status_reply(Err(errno), out), Err(errno))
+        }
     };
     let audit = ControlAudit::of(&op);
     // Authority is checked against the kernel-attested caller before a single
@@ -248,7 +250,7 @@ pub fn handle_control<A: LiveArrays>(
 fn refuse(op: &RaidControlOp, errno: Errno, out: &mut [u8]) -> ControlEffects {
     let reply_len = match op {
         RaidControlOp::Create { .. } => write_create(out, Err(errno)),
-        _ => write_status(out, Err(errno)),
+        _ => write_status_reply(Err(errno), out),
     };
     ControlEffects::reply(reply_len, Err(errno))
 }
@@ -594,7 +596,7 @@ fn add<A: LiveArrays>(
         now_ns,
         &mut connect,
     );
-    ControlEffects::reply(write_status(out, outcome), outcome)
+    ControlEffects::reply(write_status_reply(outcome, out), outcome)
 }
 
 /// The add decision.
@@ -653,13 +655,13 @@ fn remove<A: LiveArrays>(
 ) -> ControlEffects {
     match remove_inner(registry, arrays, array, node, now_wall) {
         Ok(index) => ControlEffects {
-            reply_len: write_status(out, Ok(())),
+            reply_len: write_status_reply(Ok(()), out),
             released: alloc::vec![index],
             stopped: None,
             outcome: Ok(()),
             audit: ControlAudit::unrecorded(),
         },
-        Err(errno) => ControlEffects::reply(write_status(out, Err(errno)), Err(errno)),
+        Err(errno) => ControlEffects::reply(write_status_reply(Err(errno), out), Err(errno)),
     }
 }
 
@@ -700,13 +702,13 @@ fn stop<A: LiveArrays>(
 ) -> ControlEffects {
     let Some(position) = arrays.position(array) else {
         return ControlEffects::reply(
-            write_status(out, Err(Errno::NotFound)),
+            write_status_reply(Err(Errno::NotFound), out),
             Err(Errno::NotFound),
         );
     };
     let Some(runtime) = arrays.runtime_mut(position) else {
         return ControlEffects::reply(
-            write_status(out, Err(Errno::NotFound)),
+            write_status_reply(Err(Errno::NotFound), out),
             Err(Errno::NotFound),
         );
     };
@@ -714,11 +716,11 @@ fn stop<A: LiveArrays>(
     // The node removal is the orderly, refuse-if-busy kind: a Busy refusal
     // (a volume still attached) is surfaced unchanged and nothing is released.
     if let Err(errno) = remove_node(node_id) {
-        return ControlEffects::reply(write_status(out, Err(errno)), Err(errno));
+        return ControlEffects::reply(write_status_reply(Err(errno), out), Err(errno));
     }
     let released = members_of(registry, array);
     ControlEffects {
-        reply_len: write_status(out, Ok(())),
+        reply_len: write_status_reply(Ok(()), out),
         released,
         stopped: Some(position),
         outcome: Ok(()),
@@ -738,14 +740,6 @@ fn members_of(registry: &MemberRegistry, array: &ArrayUuidBytes) -> Vec<usize> {
         .collect();
     indices.sort_unstable_by(|a, b| b.cmp(a));
     indices
-}
-
-/// Write a status reply into `out`, returning its length.
-fn write_status(out: &mut [u8], result: Result<(), Errno>) -> usize {
-    let frame = encode_status_reply(result);
-    let len = frame.len().min(out.len());
-    out[..len].copy_from_slice(&frame[..len]);
-    len
 }
 
 /// Write a create reply into `out`, returning its length.

@@ -54,16 +54,16 @@ pub(crate) fn elevate(ctx: &mut BuiltinContext<'_>, args: &[String]) -> i32 {
     }
     let operands: Vec<&str> = rest.iter().map(String::as_str).collect();
 
-    ctx.console.write_stderr(&format!(
+    let prompt = format!(
         "Password for {username}: ",
         username = quote_if_needed(username)
-    ));
+    );
     let mut secret = [0u8; MAX_PASSWORD_LEN];
     // An empty password is offered as-is: whether it verifies is the
     // supervisor's decision, not a spelling the shell pre-judges.
     let result = ctx
         .elevator
-        .read_secret(&mut secret)
+        .read_secret(&prompt, &mut secret)
         .and_then(|len| core::str::from_utf8(&secret[..len]).map_err(|_| SecretRefusal::NotText))
         .map(|password| ctx.elevator.elevate(username, password, program, &operands));
     wipe(&mut secret);
@@ -110,6 +110,7 @@ mod tests {
         secret: &'static str,
         secret_result: Result<(), SecretRefusal>,
         outcome: Result<i32, Denied>,
+        prompts: RefCell<Vec<String>>,
         calls: RefCell<Vec<Posted>>,
     }
 
@@ -119,6 +120,7 @@ mod tests {
                 secret,
                 secret_result: Ok(()),
                 outcome,
+                prompts: RefCell::new(Vec::new()),
                 calls: RefCell::new(Vec::new()),
             }
         }
@@ -128,13 +130,15 @@ mod tests {
                 secret: "",
                 secret_result: Err(err),
                 outcome: Ok(0),
+                prompts: RefCell::new(Vec::new()),
                 calls: RefCell::new(Vec::new()),
             }
         }
     }
 
     impl Elevator for ScriptedElevator {
-        fn read_secret(&self, buf: &mut [u8]) -> Result<usize, SecretRefusal> {
+        fn read_secret(&self, prompt: &str, buf: &mut [u8]) -> Result<usize, SecretRefusal> {
+            self.prompts.borrow_mut().push(prompt.to_string());
             self.secret_result?;
             let bytes = self.secret.as_bytes();
             buf[..bytes.len()].copy_from_slice(bytes);
@@ -164,7 +168,10 @@ mod tests {
         let mut fixture = Fixture::with_elevator(&elevator);
         let status = fixture.run(&["elevate", "root", "/System/Applications/Tool.app/Run"]);
         assert_eq!(status, Some(42));
-        assert!(fixture.console.stderr().contains("Password for root: "));
+        assert_eq!(
+            elevator.prompts.borrow().as_slice(),
+            ["Password for root: "]
+        );
         assert_eq!(
             elevator.calls.borrow().as_slice(),
             &[(
@@ -286,8 +293,12 @@ mod tests {
             "nothing of it on standard output"
         );
         assert_eq!(
+            elevator.prompts.borrow().as_slice(),
+            ["Password for 'ro ot': "]
+        );
+        assert_eq!(
             fixture.console.stderr(),
-            "Password for 'ro ot': elevate: too many attempts for 'ro ot'; try again in 1 s\n"
+            "elevate: too many attempts for 'ro ot'; try again in 1 s\n"
         );
     }
 }

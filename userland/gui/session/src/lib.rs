@@ -234,6 +234,8 @@ pub mod thumbs;
 pub mod tip;
 pub mod vigil;
 pub mod wallpaper;
+pub mod wifi;
+pub mod wifijoin;
 pub mod windows;
 
 #[cfg(test)]

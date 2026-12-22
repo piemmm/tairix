@@ -2757,6 +2757,23 @@ impl DesktopShell {
         }
     }
 
+    /// Adopt what the wireless service says of the radio the bar speaks for
+    /// (`None` while there is none, or this session may not read it),
+    /// re-presenting when it changed the rendering.
+    pub fn set_wifi(
+        &mut self,
+        compositor: &mut Compositor,
+        state: Option<tairix_taskbar::WifiState>,
+    ) {
+        if self
+            .session
+            .taskbar_mut()
+            .set_wifi(state, compositor.scale())
+        {
+            self.present(compositor);
+        }
+    }
+
     /// Adopt the session's own count of unresponsive applications into the
     /// taskbar capsule, re-presenting when it changed the rendering.
     ///

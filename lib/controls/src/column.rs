@@ -133,6 +133,19 @@ impl FieldColumn {
         }
     }
 
+    /// Put the keyboard cursor on row `row` of group `group`, for an owner
+    /// that rebuilt the column or opened rows the reader is to type in next;
+    /// a place the column does not have leaves the cursor where it was.
+    pub fn place_cursor(&mut self, group: usize, row: usize) {
+        if self.groups.get(group).is_none_or(|held| row >= held.len()) {
+            return;
+        }
+        self.focus = group;
+        for (index, held) in self.groups.iter_mut().enumerate() {
+            held.adopt_focus((index == group).then_some(row));
+        }
+    }
+
     /// The height the column needs stacked in a rectangle `width` pixels wide.
     #[must_use]
     pub fn measured_height(&self, width: u32, scale: Scale, theme: &Theme) -> u32 {

@@ -52,7 +52,7 @@ use tairix_controls::{
 };
 use tairix_font::{BitmapFont, Cut, ELLIPSIS};
 use tairix_geometry::{to_i32, GridFill, Point, Rect, Region, Scale};
-use tairix_icon::{IconArtwork, IconKind, IconRequest};
+use tairix_icon::{IconArtwork, IconKind, IconRequest, NoArtwork};
 use tairix_input::{InputEvent, Key, NamedKey};
 use tairix_procinfo::display::{format_bytes, format_rate, percent};
 use tairix_procinfo::VolumeBytes;
@@ -291,8 +291,8 @@ pub fn list_header_rect<S: DirectorySource>(
 /// and asks `artwork` for a pre-rasterised surface at the tile's icon slot,
 /// falling back to the built-in glyph when it returns `None`; the list view's
 /// rows ask it alike, at their own side. A caller with no artwork cache
-/// passes [`NoArtwork`](tairix_icon::NoArtwork), which always returns `None`
-/// (every tile then draws its built-in glyph).
+/// passes [`NoArtwork`], which always returns `None` (every tile then draws
+/// its built-in glyph).
 ///
 /// The window's own ground is `theme`'s surface on its ground: solid on an
 /// opaque theme, and the translucent glass on a frosted one.
@@ -757,9 +757,8 @@ fn draw_sidebar(
             else {
                 continue;
             };
-            let (request, side) = place_art(place, bounds, scale, theme);
-            let art = artwork.artwork(request, side);
-            place_row(place, places, index, selected).render(surface, bounds, scale, theme, art);
+            place_row(place, places, index, selected)
+                .render(surface, bounds, scale, theme, artwork, None);
         }
     });
     if let Some(bar) = view.bar_rect() {
@@ -774,26 +773,6 @@ fn draw_sidebar(
     }
 }
 
-/// What a rail row laid out at `bounds` asks the artwork lookup for: its
-/// place's kind, at the side the row draws it.
-fn place_art(
-    place: &Place,
-    bounds: Rect,
-    scale: Scale,
-    theme: &Theme,
-) -> (IconRequest<'static>, u32) {
-    (
-        IconRequest::kind(place.icon()),
-        list_row_side(bounds, scale, theme),
-    )
-}
-
-/// The side a [`ListRow`] at `bounds` draws its icon at, which the row derives
-/// from its height and text line alone.
-fn list_row_side(bounds: Rect, scale: Scale, theme: &Theme) -> u32 {
-    ListRow::new(String::new()).icon_side(bounds, scale, theme)
-}
-
 /// Build the shared [`ListRow`] for one rail row, carrying every state the
 /// rail can put it in: a place whose target was refused reads disabled (and
 /// never also hovered — a control the user cannot use does not light up under
@@ -801,7 +780,12 @@ fn list_row_side(bounds: Rect, scale: Scale, theme: &Theme) -> u32 {
 /// is focused while the rail owns focus, and the row matching the browser's
 /// current location reads selected through the control's own selection state
 /// rather than a highlight painted here.
-fn place_row(place: &Place, places: &Places, index: usize, selected: Option<usize>) -> ListRow {
+pub(super) fn place_row(
+    place: &Place,
+    places: &Places,
+    index: usize,
+    selected: Option<usize>,
+) -> ListRow {
     let mut state = if place.is_available() {
         let idle = ControlState::idle();
         if places.hovered() == Some(index) {
@@ -4403,7 +4387,7 @@ fn draw_attributes_section(
                 };
                 let mut row = ListRow::new(attr.key_display()).with_trailing(attr.display());
                 row.set_selected(index == view.cursor);
-                row.render(surface, bounds, scale, theme, None);
+                row.render(surface, bounds, scale, theme, &mut NoArtwork, None);
             }
         });
         scrolled.draw_bar(surface, controls.scrollbar, scale, theme);
@@ -5678,14 +5662,10 @@ pub fn draw_open_with_chooser(
             else {
                 break;
             };
-            let mut row = ListRow::new(shown(candidate.name())).with_icon(IconKind::AppBundle);
-            if index == OPEN_WITH_DEFAULT_INDEX {
-                row = row.with_trailing(OPEN_WITH_DEFAULT_MARK);
-            }
-            row.set_selected(index == chooser.selected());
-            let (request, side) = candidate_art(candidate, bounds, scale, theme);
-            let art = artwork.artwork(request, side);
-            row.render(surface, bounds, scale, theme, art);
+            let row = candidate_row(chooser, index, candidate);
+            let side = row.icon_side(bounds, scale, theme);
+            let art = artwork.artwork(candidate_art(candidate), side);
+            row.render(surface, bounds, scale, theme, &mut NoArtwork, art);
         }
     });
     if let Some(gutter) = gutter {
@@ -5722,18 +5702,24 @@ fn chooser_identity(chooser: &OpenWithChooser) -> Identity<'_> {
     }
 }
 
-/// What a candidate's row laid out at `bounds` asks the artwork lookup for: its
-/// application's own icon, at the side the row draws it.
-fn candidate_art<'a>(
-    candidate: &'a OpenWithCandidate,
-    bounds: Rect,
-    scale: Scale,
-    theme: &Theme,
-) -> (IconRequest<'a>, u32) {
-    (
-        IconRequest::bundle(IconKind::AppBundle, candidate.bundle_path()),
-        list_row_side(bounds, scale, theme),
-    )
+/// The row the chooser draws for its `index`th candidate.
+fn candidate_row(
+    chooser: &OpenWithChooser,
+    index: usize,
+    candidate: &OpenWithCandidate,
+) -> ListRow {
+    let mut row = ListRow::new(shown(candidate.name())).with_icon(IconKind::AppBundle);
+    if index == OPEN_WITH_DEFAULT_INDEX {
+        row = row.with_trailing(OPEN_WITH_DEFAULT_MARK);
+    }
+    row.set_selected(index == chooser.selected());
+    row
+}
+
+/// What a candidate's row asks the artwork lookup for: its application's own
+/// icon, drawn in place of the row's glyph.
+fn candidate_art(candidate: &OpenWithCandidate) -> IconRequest<'_> {
+    IconRequest::bundle(IconKind::AppBundle, candidate.bundle_path())
 }
 
 /// What the chooser's identity band says beneath the file's name.

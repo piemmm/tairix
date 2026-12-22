@@ -22,6 +22,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use tairix_abi::blkio::{BlkForm, BlkMedium, BlkRotation, BlkTransport};
+#[cfg(doc)]
+use tairix_abi::wlan::signal_bars;
 use tairix_raster::{Affine, Color};
 use tairix_svg::geom::{place, SubPath};
 
@@ -269,8 +271,23 @@ pub enum IconKind {
     DateTime,
     /// A network plug, for the wired-interface pane.
     Ethernet,
-    /// A radio fan over its source, for the wireless-network pane.
+    /// A radio fan over its source: the wireless-network pane, and a Wi-Fi
+    /// signal at full strength ([`Self::wifi_signal`]).
     WiFi,
+    /// The fan with only its source lit: the weakest Wi-Fi signal.
+    WifiSignalWeak,
+    /// The fan lit to its nearest arc.
+    WifiSignalFair,
+    /// The fan lit to its middle arc.
+    WifiSignalGood,
+    /// The fan unlit and struck through: the Wi-Fi radio is off.
+    WifiOff,
+    /// The fan with its outer arcs in dashes: a Wi-Fi network being joined.
+    WifiJoining,
+    /// The fan wholly unlit: the radio is on and joined to nothing.
+    WifiDisconnected,
+    /// A small closed padlock, beside a network that asks for a passphrase.
+    Secured,
     /// A signpost, for the name-resolution pane.
     Dns,
     /// Two opposed arrows, for the protocol-options pane.
@@ -746,6 +763,18 @@ pub enum IconKind {
 }
 
 impl IconKind {
+    /// The glyph a Wi-Fi signal shows for `bars`, as [`signal_bars`] counts
+    /// them: the fan lit from its source out to that many arcs.
+    #[must_use]
+    pub const fn wifi_signal(bars: u8) -> Self {
+        match bars {
+            0 => Self::WifiSignalWeak,
+            1 => Self::WifiSignalFair,
+            2 => Self::WifiSignalGood,
+            _ => Self::WiFi,
+        }
+    }
+
     /// Resolve a theme asset identifier to a glyph, falling back to
     /// [`Generic`](Self::Generic) for an unknown id so an unexpected
     /// notification still draws a placeholder.
@@ -856,6 +885,13 @@ impl IconKind {
             "sharing-services" => Self::SharingServices,
             "file-sharing" => Self::FileSharing,
             "network-shares" => Self::NetworkShares,
+            "wifi-signal-weak" => Self::WifiSignalWeak,
+            "wifi-signal-fair" => Self::WifiSignalFair,
+            "wifi-signal-good" => Self::WifiSignalGood,
+            "wifi-off" => Self::WifiOff,
+            "wifi-joining" => Self::WifiJoining,
+            "wifi-disconnected" => Self::WifiDisconnected,
+            "secured" => Self::Secured,
             "board-fan" => Self::BoardFan,
             "theme" => Self::Theme,
             "tool-select" => Self::ToolSelect,
@@ -1425,6 +1461,13 @@ impl IconKind {
             Self::SharingServices => 323,
             Self::FileSharing => 324,
             Self::NetworkShares => 325,
+            Self::WifiSignalWeak => 326,
+            Self::WifiSignalFair => 327,
+            Self::WifiSignalGood => 328,
+            Self::WifiOff => 329,
+            Self::WifiJoining => 330,
+            Self::Secured => 331,
+            Self::WifiDisconnected => 332,
         }
     }
 
@@ -1531,6 +1574,13 @@ impl IconKind {
             Self::SharingServices => "sharing-services",
             Self::FileSharing => "file-sharing",
             Self::NetworkShares => "network-shares",
+            Self::WifiSignalWeak => "wifi-signal-weak",
+            Self::WifiSignalFair => "wifi-signal-fair",
+            Self::WifiSignalGood => "wifi-signal-good",
+            Self::WifiOff => "wifi-off",
+            Self::WifiJoining => "wifi-joining",
+            Self::WifiDisconnected => "wifi-disconnected",
+            Self::Secured => "secured",
             Self::BoardFan => "board-fan",
             Self::Theme => "theme",
             Self::ToolSelect => "tool-select",
@@ -2018,6 +2068,13 @@ fn polygons(kind: IconKind, color: Color) -> Option<Vec<IconLayer>> {
         | IconKind::DateTime
         | IconKind::Ethernet
         | IconKind::WiFi
+        | IconKind::WifiSignalWeak
+        | IconKind::WifiSignalFair
+        | IconKind::WifiSignalGood
+        | IconKind::WifiOff
+        | IconKind::WifiJoining
+        | IconKind::WifiDisconnected
+        | IconKind::Secured
         | IconKind::Dns
         | IconKind::TcpIp
         | IconKind::SoundDevices

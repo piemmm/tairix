@@ -31,7 +31,9 @@ endpoints — the service does no work and consumes no CPU.
   `Net::service` doorbell (`docs/src/drivers/network.md`): engine
   output is queued into the TX ring, the driver call moves frames both
   ways, and every delivered frame runs back through the engine — whose
-  replies are queued and flushed in the same pass.
+  replies are queued and flushed in the same pass. A pass takes at most a
+  ring's worth from each receive ring: the driver fills them concurrently,
+  so a flood would otherwise hold the loop on one interface.
 - **Event-driven only.** The `Run` binary binds the reserved
   `NETSTACK_ENDPOINT` (requires `CAP_IPC_BIND_PRIVILEGED`) and parks
   on a wait set; the engines' earliest `next_deadline` arms the
@@ -42,22 +44,26 @@ endpoints — the service does no work and consumes no CPU.
   `netchan-v1` *client* of a NIC driver process: it sizes the shared
   frame region from the driver's `DeviceFacts`, `shm_create`s and
   grants it, `port_bind`s a per-interface notify port
-  (`net_channel::notify_endpoint_for`), `NetChannelClient::attach`es,
-  and derives the interface's IPv6 identity (modified EUI-64 of the
-  device MAC, `tairix_net::iface::eui64_interface_id`) and a CSPRNG
-  IPv4 identification seed. The one generic
+  (`net_channel::notify_endpoint_for`), `NetChannelClient::attach`es and
+  reads the facts again, so the interface starts from a link no older than
+  the one the driver reports changes from. The interface's kind is the
+  device's medium (`ethernet` or `wireless`), its IPv6 identity the
+  modified EUI-64 of the address its frames carry
+  (`tairix_net::iface::eui64_interface_id`). Every failure unwinds what
+  was provisioned, the notify port included. The one generic
   `Netstack::service_interface` pump drives both an in-process device
   (`LocalFrameService`) and a channel-backed one (`NetChannelClient`)
   identically (`docs/src/drivers/network.md`).
 
 ## The `netstack-v1` IPC surface
 
-Two fixed-width, fail-closed framed messages arrive on the admin
-endpoint: the 64-byte `tairix_abi::net_ipc::NetstackRequest` (below) and
-the wider per-interface `NetInterfaceConfigMsg` (its own `"NIC1"` magic;
-see *Per-interface configuration*). The service transport tells them
-apart by magic and decodes the interface-config message before the
-request enum, the `BindDriver`-interception precedent. Every request is
+Three fixed-width, fail-closed framed messages arrive on the admin
+endpoint: the 64-byte `tairix_abi::net_ipc::NetstackRequest` (below), the
+wider per-interface `NetInterfaceConfigMsg` (its own `"NIC1"` magic; see
+*Per-interface configuration*) and the bond's `NetBondConfigMsg` (`"NBC1"`).
+The transport reads which one a frame is from its magic
+(`NetstackFrame::of`) and decodes it once, as itself, so a malformed message
+is refused with its own reason. Every request is
 capability-checked against the caller's kernel-attested origin **before
 any state is touched**, and every mutation and refusal is a structured
 audit record (event range `16000..17000`).
@@ -69,7 +75,8 @@ audit record (event range `16000..17000`).
 | `InterfaceFacts` / `InterfaceState` / `InterfaceCounters` | `CAP_SYSINFO_INTROSPECT` | paged facts / link+address / monotonic-counter records |
 | `InterfaceRates` | `CAP_SYSINFO_INTROSPECT` | paged windowed throughput-rate records (carries the caller's averaging window) |
 | `Sockets` | `CAP_SYSINFO_INTROSPECT` | paged open-socket records (protocol, state, local/peer address, owning pid, queue depths) — the `ss`/`netstat` socket table |
-| `BindDriver` | `CAP_NET_ADMIN` | status frame (the device manager hands the stack a discovered NIC driver's device-channel endpoint under a `netN` alias) |
+| `BindDriver` | `CAP_NET_ADMIN` | the device's own hardware address and the interface serving it (`BoundDriver`; the device manager hands the stack a NIC driver's device channel, named by the node it was published as, under the device's `netN` alias, or `wlanN` for a radio) |
+| `UnbindDriver` | `CAP_NET_ADMIN` | status frame (the device left the tree: the channel is let go and the interface's link taken down) |
 | `ApplyNetworkSettings` | `CAP_NET_ADMIN` | status frame (the stack-wide `net.*` policy — IPv4/IPv6 family enable and the TCP SYN-cookie mode) |
 
 The facts/state reads are the *broker* surface: `netstack` answers
@@ -94,6 +101,70 @@ retried with the next change. The count resumes one past the value already on
 the board (`tairix_rt::changenotice`) and the stack announces it once at start,
 so a restarted stack never re-states its last instance's count — which the
 kernel would take as no change — and its readers always re-read its table.
+
+## Following the link
+
+A device states its link and its *attachment* — a generation that moves each
+time it attaches, and for a radio the network it attached to and whether the
+move was a roam — on every service report (`plans/WIRELESS.md` §6). The pump
+follows them for a plain interface, before it builds anything; a bond
+member's link is its bond's. Every frame a plain interface's engine emits
+carries the attachment it was built for, and every frame it takes must have
+been heard on the attachment it belongs to (`docs/src/drivers/network.md`), so
+no frame crosses from one attachment to the next however the move races the
+traffic. A bond's addresses outlive any one member's attachment, so a member
+stamps what it carries for the bond with the attachment it last heard of its
+own device, and hears for the bond on that one.
+
+- **Down.** Nothing is sent, and nothing that counts what it sent moves:
+  duplicate-address detection, router solicitation, membership reports, the
+  DHCP clients' retransmissions and neighbour probes all wait, so none of them
+  concludes anything from frames that reached nobody. Lifetimes keep running:
+  a DHCP lease ends on time though nothing could renew it.
+- **A new attachment.** The stack reads the device's facts again — the address
+  its frames carry may have changed — and rejoins (`Stack::rejoin`): a roam
+  straight on within one known network keeps everything and announces it; a
+  different network, or a different address, starts fresh (leases, SLAAC and
+  temporary addresses, routers and neighbours dropped, the link-local formed
+  anew); anything else is checked again (DHCPv4 INIT-REBOOT, DHCPv6 Confirm,
+  duplicate detection, router solicitation, every group reported). A link
+  that flaps is told at each exchange's own pace, not once a flap. Every
+  rejoin but a roam redraws the interface's IP identification key and counters
+  (`tairix_net::ident`), so nothing of one network's identification sequence
+  reaches the next. A TCP connection keeps the address it opened from; one
+  whose address the interface lets go — the link moved, a lease or an
+  address's lifetime ran out — ends at once and its client is told, rather
+  than carrying on from the next network's address.
+- **A device that returns.** A restarted driver, or a device back at its place,
+  binds a new channel once the device manager has let the old one go
+  (`UnbindDriver`); the stack recognises the device by its own hardware
+  address at the hardware location the device manager names
+  (`Netstack::adopt_channel`) — or, where its driver chose the address (a
+  locally administered one, naming nothing past that driver's life), by a
+  known location alone — whatever its interface has since been renamed,
+  moves the interface onto the channel and rejoins on the attachment it
+  finds. The returning device numbers its attachments afresh, so until then
+  the engine holds none of them and is as on a link that is down. A channel
+  never displaces one still served, so a driver elsewhere claiming a served
+  device's address is refused, and the bind's reply names
+  the interface the device returned to (`BoundDriver`), which the device
+  manager keeps for it while its node stays in the tree. The interface
+  outlives its device: a device that leaves takes only the link down.
+- **A channel that stops serving.** A driver that ended, an instance that
+  answers but was never attached, or a channel that faults takes the
+  interface's link down, recorded once as `CHANNEL_LOST` (`16_032`); the first
+  pump it answers after that learns the link afresh from the driver's reply. A
+  momentary refusal — the driver busy or slow, the stack short of memory —
+  leaves the interface as it was and owes it a doorbell, for whatever the
+  refused pump left in its transmit ring: retried after `IPC_MEMORY_RETRY_NS`
+  as a sweep the loop owes like an engine deadline (`sweep_due`), so traffic
+  that keeps the loop awake cannot starve it. What a pump gathered before it
+  stopped — the events an engine raised, a group set the device refused — is
+  routed however it ended (`PumpError`). A lost channel is not
+  called again until its driver rings its notify, so every timer wake runs
+  the engines whose link is down through their own timers
+  (`Netstack::advance_unlinked`): an address's lifetime or a lease still runs
+  out, and no lapsed deadline is left to wake the service again at once.
 
 ## Stack-wide network policy (`net.*`)
 
@@ -217,16 +288,17 @@ the one definition, so they cannot land on different volumes. Once the root
 is readable, the administrator's layer, where one exists, is what it reads.
 
 `netstack` locates the interface by its **stable hardware identity** — the
-device MAC it holds from the driver's facts, or the hardware location the
-device manager recorded at bind time (the register-window base of the
-matched node, which a `match.node` selector names) — and renames that
-interface to the admin-chosen alias, so an interface first
-brought up under a derived `netN` alias becomes `wan`/`lan0` once its
-configuration is applied. The apply is **atomic per interface**: the whole
-message is validated (unicast addresses, an on-subnet IPv4 gateway, a
-`≥ 1280` MTU override) before any state is touched, so a refusal leaves
-the interface untouched, and it is idempotent (re-applying the same
-configuration is a success, not a duplicate). Interfaces bind
+device's own address from the driver's facts (never the private one a radio
+sends from on a network), or the hardware location the device manager
+recorded at bind time (the register-window base of the matched node, which a
+`match.node` selector names) — and renames that interface to the admin-chosen
+alias, so an interface first brought up under a derived `netN` or `wlanN`
+alias becomes `wan`/`lan0` once its configuration is applied. The apply is
+**atomic per interface**: the whole message is validated (unicast
+addresses, an on-subnet IPv4 gateway, a `≥ 1280` MTU override) before any
+state is touched, so a refusal leaves the interface untouched, and it is
+idempotent (re-applying the same configuration is a success, not a
+duplicate). Interfaces bind
 asynchronously as their drivers come up, so the device manager offers a
 configuration only once the NIC it names is bound — the stack answers each
 `BindDriver` with the interface's MAC, and both sides match a configuration
@@ -321,15 +393,27 @@ negotiates `VIRTIO_NET_F_STATUS` and reads the device-config link bit,
 updated on the config-change interrupt it already wakes the stack for) and
 carries the current `LinkState` on every `netchan` `Service` reply
 (`ServiceReport.link`); `service_interface` turns a change into a
-`set_member_link` report the service (`run.rs` `on_member_link_change`)
-drives. A member that loses its link becomes
+`set_member_link` report the service (`run.rs`, `Netstack::on_link_change`)
+drives. A member reporting its link up on a new attachment went down and came
+back between two reports, and a member device that returns was gone, so
+either reaches its bond as down and then up (`MemberLink::Bounced`). A member
+that loses its link becomes
 ineligible **immediately**, and transmit re-targets a healthy member
 within one link-down report; a recovered member (or a declared `primary`)
 is readmitted only after one `monitor-interval` up-delay (deliberate
 failback, never flapping), driven by the tickless failover monitor folded
-into the service's wait-set deadline. On a transmit-path change the bond
-re-announces its presence with a gratuitous ARP / unsolicited Neighbour
-Advertisement out the newly-selected member so peers relearn the path.
+into the service's wait-set deadline. A bond that comes up rejoins as on any
+new attachment, since no member was left holding the network; on a
+transmit-path change within a bond still up it re-announces its presence with
+a gratuitous ARP / unsolicited Neighbour Advertisement out the newly-selected
+member so peers relearn the path; one owed until a retransmission interval has
+passed goes when it falls due, by the path the bond takes then.
+A member speaks for its bond only as the path the bond's own output takes, and
+hears for it only while it carries the bond's traffic: the active member in
+`active-backup`, whose backups hear only copies of what a switch floods to every
+port, and any eligible member in `balance`. A backup's received frames are
+drained and dropped, never answered, so no switch learns the bond's address on
+the wrong port.
 Each transition is audited under its own event and *independently of
 whether an announcement came of it* — a bond holding no announceable
 address (none yet, or an IPv6 address still in DAD) still moved its path,
@@ -341,7 +425,10 @@ eligible the bond's aggregate link is down and transmit fails closed. Two transm
 policies form a closed set: `active-backup` (one transmitting member,
 ordered failover, an optional reclaiming `primary`) and `balance`
 (flow-hashed spread — one flow stays on one member so a TCP stream never
-reorders across links). Runtime reload (`configure` + a redelivered
+reorders across links: a connection's segments are tagged with the member its
+flow selects, as datagrams are, and a batch tagged by a member that has since
+stopped carrying the bond's traffic leaves by the member that does,
+`Netstack::channel_for`). Runtime reload (`configure` + a redelivered
 `NetBondConfigMsg`) reconciles mode, primary, monitor interval, and
 membership in place; a released member returns to a plain, addressable
 interface.
@@ -516,10 +603,12 @@ makes the `BindDriver` call — carries it.
 
 Before binding either endpoint the service draws its per-boot secrets from
 the kernel CSPRNG: the HMAC-SHA256 SYN-cookie key (held in a buffer wiped on
-drop), one generator ephemeral ports, initial sequence numbers, and IPv4
-identification seeds are drawn from, and the process hash key. Each
-interface's DHCPv4 client and RFC 8981 address source gets its own generator
-forked from that one, with no further kernel draw. A kernel that cannot
+drop), which also keys a passive open's TCP timestamp offset; one generator
+that ephemeral ports, initial sequence numbers and an active open's timestamp
+offset are drawn from; and the process hash key. Each interface's DHCPv4
+client, and its own randomness — temporary addresses and the IP
+identification counters — get generators forked from that one, with no
+further kernel draw. A kernel that cannot
 supply them — a reserve that never seeded — makes the service exit with
 `SERVICE_UNAVAILABLE` (`16_028`) and its reason rather than serve
 predictable sequence numbers, cookies, ports, or identifiers; every other
@@ -532,7 +621,10 @@ readiness, which provides `network-up` and carries back its watchdog
 interval. Dying resets network state but never the system: the kernel holds
 only endpoint plumbing, never protocol state, and PID 1 supervises and
 relaunches the service. The relaunch withdraws `network-up`, so every service
-that requires it is stopped and started again against the new stack.
+that requires it is stopped and started again against the new stack. The
+device manager follows the `Services` notice and offers the relaunched stack
+every channel and configuration again; a stack that did not restart answers
+each repeat as before.
 
 ## Tests
 

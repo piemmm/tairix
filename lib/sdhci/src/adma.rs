@@ -39,6 +39,17 @@ pub const fn descriptors_for(len: usize) -> usize {
     len.div_ceil(MAX_DESC_BYTES)
 }
 
+/// Whether `len` bytes at device address `base` lie wholly within the 32-bit
+/// address fields of an ADMA2 descriptor and of the register pointing at the
+/// table.
+#[must_use]
+pub fn within_reach(base: u64, len: usize) -> bool {
+    u64::try_from(len)
+        .ok()
+        .and_then(|len| base.checked_add(len))
+        .is_some_and(|end| end <= 1 << 32)
+}
+
 /// Encode the table moving `len` bytes at device address `addr` into
 /// `table`, returning the bytes of it the descriptors fill.
 ///
@@ -52,8 +63,7 @@ pub fn encode_table(addr: u32, len: usize, table: &mut [u8]) -> Option<usize> {
     if len == 0 || used > table.len() {
         return None;
     }
-    let last = u64::from(addr).checked_add(u64::try_from(len).ok()?)?;
-    if last > 1 << 32 {
+    if !within_reach(u64::from(addr), len) {
         return None;
     }
     let mut next = addr;

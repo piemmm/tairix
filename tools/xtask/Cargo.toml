@@ -305,6 +305,12 @@ tairix-drv-irq-brcmstb-l2 = { path = "../../drivers/irq/brcmstb_l2", version = "
 # temperature it is switched by.
 tairix-drv-gpio-bcm2835 = { path = "../../drivers/gpio/bcm2835", version = "=0.0.0" }
 tairix-drv-sensor-bcm2711-thermal = { path = "../../drivers/sensor/bcm2711_thermal", version = "=0.0.0" }
+# The SDIO host's bind table and capabilities, for the flashable Pi image: the
+# bus the Wi-Fi radio sits on.
+tairix-drv-bus-sdio-sdhci = { path = "../../drivers/bus/sdio/sdhci", version = "=0.0.0" }
+# The Wi-Fi radio driver's bind table, capabilities and pinned firmware, for
+# the flashable Pi image.
+tairix-drv-network-brcmfmac = { path = "../../drivers/network/brcmfmac", version = "=0.0.0" }
 # The clock manager driver's bind table and capabilities, for the flashable Pi
 # image.
 tairix-drv-clock-bcm2711-cprman = { path = "../../drivers/clock/bcm2711_cprman", version = "=0.0.0" }
@@ -547,6 +553,12 @@ tairix-test-desktop-pressure-qemu-aarch64 = { path = "../../tests/integration/de
 # script launches and the length of the sweep it injects between the two
 # samples, defined once beside the bounds the guest gate applies.
 tairix-test-desktop-hover-qemu-aarch64 = { path = "../../tests/integration/desktop_hover_qemu_aarch64", version = "=0.0.0" }
+# The Wi-Fi verticals' networks: the desktop's pointer script aims at the one
+# it joins, and the command's typed lines are pinned to them.
+tairix-test-wlansim-driver = { path = "../../tests/integration/wlansim_program", version = "=0.0.0" }
+# How the fixture's access points are secured, which the desktop's pointer
+# script models the networks the guest lists from.
+tairix-test-wlanap = { path = "../../tests/wlanap", version = "=0.0.0" }
 # The `framestats` fixture's own record vocabulary, so the marker the sweep is
 # gated on is the message the fixture emits rather than a copy of it.
 # `default-features = false`: the fixture's `program` feature (its `Run`

@@ -334,6 +334,8 @@ struct Service {
     /// Membership of the dependent closures being stopped, one bit per
     /// nesting level ([`Init::open_closure`]).
     closure: u32,
+    /// How many times this boot has started it, which its standing reports.
+    starts: u32,
 }
 
 /// How a service's start under way has gone.
@@ -608,6 +610,7 @@ impl<'a> Init<'a> {
             held: false,
             enrolled: false,
             closure: 0,
+            starts: 0,
         });
         self.moved();
     }
@@ -2420,12 +2423,14 @@ impl<'a> Init<'a> {
             return Ok(ServiceStanding {
                 enrolment,
                 state: Some(service.state),
+                incarnation: service.starts,
             });
         }
         if self.unenrolled.iter().any(|spec| spec.name() == name) {
             return Ok(ServiceStanding {
                 enrolment: self.enrolment_of(name),
                 state: None,
+                incarnation: 0,
             });
         }
         Err(ControlError::UnknownService)
@@ -3003,6 +3008,7 @@ impl<'a> Init<'a> {
         self.set_state(idx, ServiceState::Starting);
         let service = &mut self.services[idx];
         service.pid = Some(pid);
+        service.starts = service.starts.wrapping_add(1);
         // Each start is judged afresh: its own window, its own coming up.
         service.ready_deadline = None;
         service.killed_wedged = false;
@@ -5126,6 +5132,31 @@ mod tests {
         assert_eq!(sink.count(events::SERVICE_RESTART_SCHEDULED), 0);
     }
 
+    /// A peer that hands a service state learns from its standing that the
+    /// instance running is not the one it handed to.
+    #[test]
+    fn a_standing_counts_each_start_of_the_service() {
+        let spawner = MockSpawner::new();
+        let reaper = ScriptedReaper::new(&[]);
+        let sink = RecordingSink::new();
+        let mut init = Init::new(cfg(&spawner, &reaper, &sink));
+        init.register(restart_spec("svc", RestartPolicy::OnFailure))
+            .unwrap();
+        assert_eq!(init.standing("svc").map(|s| s.incarnation), Ok(0));
+        init.start_all().unwrap();
+        assert_eq!(init.standing("svc").map(|s| s.incarnation), Ok(1));
+        let pid = init.running_pid("svc").unwrap();
+        reaper.push(ReapedChild { pid, exit_code: 1 });
+        init.reap(Duration64::from_secs(10));
+        assert_eq!(
+            init.standing("svc").map(|s| s.incarnation),
+            Ok(1),
+            "not yet again"
+        );
+        init.expire_restart_backoff("svc", Duration64::new(10, 100_000_000).unwrap());
+        assert_eq!(init.standing("svc").map(|s| s.incarnation), Ok(2));
+    }
+
     #[test]
     fn on_failure_restarts_after_an_abnormal_exit_but_not_a_clean_one() {
         // Abnormal exit: scheduled, then relaunched at its backoff deadline.
@@ -6888,6 +6919,7 @@ mod tests {
         let off = ServiceStanding {
             enrolment: ServiceEnrolment::Disabled,
             state: None,
+            incarnation: 0,
         };
         assert_eq!(
             init.standing("timed"),
@@ -6941,6 +6973,7 @@ mod tests {
             ServiceStanding {
                 enrolment: ServiceEnrolment::Disabled,
                 state: None,
+                incarnation: 0,
             }
         );
         assert_eq!(members[0].1.enrolment, ServiceEnrolment::Enabled);

@@ -903,6 +903,39 @@ stated in a notice where the question's own fate does not say it — a disk that
 no longer matched, one gone first, a session no longer at the seat — and one
 still awaited, its volume busy, is simply asked again.
 
+## Wi-Fi
+
+The session follows the wireless service (`plans/WIRELESS.md` §8) through the
+`Wireless` notice, which moves with every radio, network, remembered network
+and policy change, and with the display lease — who is at the machine, and so
+what each caller may do. Each edge reads afresh on the session's Wi-Fi worker
+(`wifi::WifiSession` over the trip desk Settings uses too,
+`tairix_wlanclient::trip`: one round trip in flight, `trip::run` on the
+worker): what this session may do (`WlanRequest::Access`), the radios and
+their status, and the networks around the one the bar speaks for
+(`trip::primary`: joined, else joining, else the first on, else the first).
+The answer feeds `Taskbar::set_wifi`; a session that may not read Wi-Fi shows
+no radio.
+
+What the panel asks is queued as a `trip::Command`, the latest of each kind
+for each radio winning while a trip is out, and sent in order ahead of the
+next read. A network remembered, or an open one, is joined at once
+(`JoinAsk::needing_nothing`); a secured one not remembered, or *Other
+Network…*, opens the **join window** (`wifijoin::JoinWindow`, held in
+`SessionWindows::wifi_join`): a desktop window of its own, titled in the
+desktop's name and armed like an alert, never a scrim, so the passphrase can
+be looked up elsewhere while it stands. It is the shared `FormDialog` — the
+name and security for another network, the passphrase in a `SecretField`,
+*Remember this network* — and refuses what the network cannot be joined with
+under its fields, by the rule Settings' inline join keeps too
+(`trip::Wanted::check`: a name that spells no network, a passphrase its
+security cannot use). On *Join* the passphrase is copied
+into a `WipedBuf` for the one exchange that carries it and the window goes,
+erasing its field. A refused command, or a join that fails once the service
+reports its end, is raised as a desktop alert in the service's own words;
+a refused scan is not, and nothing a later join replaced is followed.
+*Wi-Fi Settings…* opens Settings at `WIFI_SETTINGS_PANE`.
+
 ## Sound
 
 The session follows the audio service through two notices: `AudioCapture`,
@@ -1008,8 +1041,9 @@ performs what needs capabilities the shell does not hold
 - `OpenLibrary` — the launcher opened, from its button or a lone tap of the
   Meta key; the embedder re-reads the stores so the listing is current and
   hands it the shelf.
-- `LibraryDismissed`, `NotificationActivated` — surfaced for the embedder;
-  the bar's own state is already up to date.
+- `LibraryDismissed` — surfaced for the embedder; the bar's own state is
+  already up to date.
+- `Wifi(action)` — what the Wi-Fi panel asked (see *Wi-Fi*).
 - `SetDateTime` — the clock menu's set-time row was chosen; the session
   raises the Date & Time dialog when one is open, and otherwise asks for an
   account that may set the clock (see *Asking for an account that may*),

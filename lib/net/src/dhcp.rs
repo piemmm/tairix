@@ -741,6 +741,10 @@ pub enum State {
     Renewing,
     /// Past T2: broadcasting REQUESTs to any server to rebind.
     Rebinding,
+    /// A held lease is being re-validated on a link that came up again
+    /// (RFC 2131 §3.2, INIT-REBOOT): a broadcast REQUEST names the address
+    /// with no server, and silence leaves the lease in use.
+    Rebooting,
 }
 
 /// A committed lease's configuration, handed to the interface layer to
@@ -791,6 +795,9 @@ pub enum Action {
     Send(SendAction),
     /// A lease was acquired or renewed: apply this configuration.
     Configured(Lease),
+    /// A held lease was confirmed on a new attachment: apply it, and
+    /// announce the address so the link's caches learn where it now is.
+    Confirmed(Lease),
     /// The lease was lost (NAK or expiry): withdraw the applied
     /// configuration. The client returns to INIT and re-acquires.
     Deconfigured,
@@ -823,9 +830,13 @@ pub struct DhcpClient {
     lease_anchor: u128,
     /// Next retransmission instant, or [`NEVER`] when none is armed.
     retransmit: u128,
+    /// When the client last transmitted: an exchange restarted for a new
+    /// attachment keeps its pace from here.
+    sent_at: Option<u128>,
     /// Current retransmission backoff in seconds (SELECTING/REQUESTING).
     backoff_secs: u64,
-    /// REQUEST retransmissions so far in REQUESTING.
+    /// REQUESTs sent from [`DhcpClient::poll`] in this exchange (REQUESTING,
+    /// INIT-REBOOT), bounded by [`MAX_REQUEST_RETRIES`].
     request_retries: u32,
     /// The offered address and server chosen in SELECTING, carried into the
     /// REQUEST and its retransmissions.
@@ -852,6 +863,7 @@ impl DhcpClient {
             process_started: 0,
             lease_anchor: 0,
             retransmit: 0,
+            sent_at: None,
             backoff_secs: INITIAL_BACKOFF_SECS,
             request_retries: 0,
             offered_addr: Ipv4Addr::UNSPECIFIED,
@@ -885,9 +897,30 @@ impl DhcpClient {
             State::Init | State::Selecting | State::Requesting => self.retransmit,
             State::Bound => self.t1,
             State::Renewing => self.retransmit.min(self.t2),
-            State::Rebinding => self.retransmit.min(self.expiry),
+            State::Rebinding | State::Rebooting => self.retransmit.min(self.expiry),
         };
         (deadline != NEVER).then(|| from_nanos(deadline))
+    }
+
+    /// When the lease held runs out; `None` without one, or for one that
+    /// never does.
+    #[must_use]
+    pub fn lease_expiry(&self) -> Option<Duration64> {
+        (self.lease.is_some() && self.expiry != NEVER).then(|| from_nanos(self.expiry))
+    }
+
+    /// Drop the lease held if its time ran out by `now`, though the link was
+    /// down and no renewal could be sent: a lifetime runs regardless.
+    /// Answers [`Action::Deconfigured`] when it did; the client starts afresh
+    /// when next polled.
+    pub fn expire(&mut self, now: Duration64) -> Option<Action> {
+        let now_nanos = nanos(now);
+        if self.lease_expiry().is_none() || now_nanos < self.expiry {
+            return None;
+        }
+        self.lease = None;
+        self.enter_init(now_nanos);
+        Some(Action::Deconfigured)
     }
 
     /// The `secs` field value for a message sent at `now_nanos`: seconds
@@ -914,58 +947,133 @@ impl DhcpClient {
         self.backoff_secs = (self.backoff_secs * 2).min(MAX_BACKOFF_SECS);
     }
 
-    /// Build a DISCOVER for the current transaction.
-    fn discover_action(&self, now_nanos: u128) -> Action {
-        Action::Send(SendAction {
-            spec: MessageSpec {
-                message_type: MessageType::Discover,
-                xid: self.xid,
-                secs: self.secs_field(now_nanos),
-                broadcast: true,
-                client_addr: Ipv4Addr::UNSPECIFIED,
-                chaddr: self.chaddr,
-                requested_addr: None,
-                server_id: None,
-            },
-            destination: Destination::Broadcast,
-        })
+    /// Send `spec` to `destination` at `now_nanos`.
+    fn transmit(&mut self, now_nanos: u128, spec: MessageSpec, destination: Destination) -> Action {
+        self.sent_at = Some(now_nanos);
+        Action::Send(SendAction { spec, destination })
     }
 
-    /// Build a SELECTING-form REQUEST (broadcast, requested-address +
+    /// Send a DISCOVER for the current transaction.
+    fn discover_action(&mut self, now_nanos: u128) -> Action {
+        let spec = MessageSpec {
+            message_type: MessageType::Discover,
+            xid: self.xid,
+            secs: self.secs_field(now_nanos),
+            broadcast: true,
+            client_addr: Ipv4Addr::UNSPECIFIED,
+            chaddr: self.chaddr,
+            requested_addr: None,
+            server_id: None,
+        };
+        self.transmit(now_nanos, spec, Destination::Broadcast)
+    }
+
+    /// Send a SELECTING-form REQUEST (broadcast, requested-address +
     /// server-id set, `ciaddr` unspecified).
-    fn selecting_request_action(&self, now_nanos: u128) -> Action {
-        Action::Send(SendAction {
-            spec: MessageSpec {
-                message_type: MessageType::Request,
-                xid: self.xid,
-                secs: self.secs_field(now_nanos),
-                broadcast: true,
-                client_addr: Ipv4Addr::UNSPECIFIED,
-                chaddr: self.chaddr,
-                requested_addr: Some(self.offered_addr),
-                server_id: self.offer_server_id,
-            },
-            destination: Destination::Broadcast,
-        })
+    fn selecting_request_action(&mut self, now_nanos: u128) -> Action {
+        let spec = MessageSpec {
+            message_type: MessageType::Request,
+            xid: self.xid,
+            secs: self.secs_field(now_nanos),
+            broadcast: true,
+            client_addr: Ipv4Addr::UNSPECIFIED,
+            chaddr: self.chaddr,
+            requested_addr: Some(self.offered_addr),
+            server_id: self.offer_server_id,
+        };
+        self.transmit(now_nanos, spec, Destination::Broadcast)
     }
 
-    /// Build a renew/rebind-form REQUEST (`ciaddr` = leased address, no
+    /// Send a renew/rebind-form REQUEST (`ciaddr` = leased address, no
     /// requested-address or server-id option). `broadcast` distinguishes
     /// REBINDING (broadcast, any server) from RENEWING (unicast).
-    fn renew_request_action(&self, now_nanos: u128, addr: Ipv4Addr, dest: Destination) -> Action {
-        Action::Send(SendAction {
-            spec: MessageSpec {
-                message_type: MessageType::Request,
-                xid: self.xid,
-                secs: self.secs_field(now_nanos),
-                broadcast: matches!(dest, Destination::Broadcast),
-                client_addr: addr,
-                chaddr: self.chaddr,
-                requested_addr: None,
-                server_id: None,
-            },
-            destination: dest,
-        })
+    fn renew_request_action(
+        &mut self,
+        now_nanos: u128,
+        addr: Ipv4Addr,
+        dest: Destination,
+    ) -> Action {
+        let spec = MessageSpec {
+            message_type: MessageType::Request,
+            xid: self.xid,
+            secs: self.secs_field(now_nanos),
+            broadcast: matches!(dest, Destination::Broadcast),
+            client_addr: addr,
+            chaddr: self.chaddr,
+            requested_addr: None,
+            server_id: None,
+        };
+        self.transmit(now_nanos, spec, dest)
+    }
+
+    /// Send an INIT-REBOOT REQUEST: broadcast, the held address as the
+    /// requested address, no server identifier, `ciaddr` unspecified
+    /// (RFC 2131 §4.3.2).
+    fn reboot_request_action(&mut self, now_nanos: u128, addr: Ipv4Addr) -> Action {
+        let spec = MessageSpec {
+            message_type: MessageType::Request,
+            xid: self.xid,
+            secs: self.secs_field(now_nanos),
+            broadcast: true,
+            client_addr: Ipv4Addr::UNSPECIFIED,
+            chaddr: self.chaddr,
+            requested_addr: Some(addr),
+            server_id: None,
+        };
+        self.transmit(now_nanos, spec, Destination::Broadcast)
+    }
+
+    /// The link came up on a new attachment at `now`: re-validate a lease
+    /// still held, or start acquiring afresh.
+    ///
+    /// The exchange restarts with a fresh transaction, so a reply meant for
+    /// the old attachment is dropped, and a full retransmission budget, so
+    /// the new one is asked as robustly as the first was. Its pace is kept:
+    /// the opening message goes no sooner than one initial interval after
+    /// the last message, so a link that flaps is asked at the exchange's pace
+    /// rather than once a flap.
+    pub fn rejoin(
+        &mut self,
+        now: Duration64,
+        rng: &mut dyn FnMut() -> u32,
+    ) -> alloc::vec::Vec<Action> {
+        let now_nanos = nanos(now);
+        let mut actions: alloc::vec::Vec<Action> = self.expire(now).into_iter().collect();
+        if let Some(lease) = self.lease {
+            self.state = State::Rebooting;
+            self.lease_anchor = now_nanos;
+            if self.restart(now_nanos, rng) {
+                actions.push(self.reboot_request_action(now_nanos, lease.addr));
+            }
+        } else {
+            self.state = State::Selecting;
+            self.offer_server_id = None;
+            if self.restart(now_nanos, rng) {
+                actions.push(self.discover_action(now_nanos));
+            }
+        }
+        actions
+    }
+
+    /// Open a fresh transaction and budget for the exchange the state names,
+    /// keeping the pace from the last message. Answers whether the opening
+    /// message goes now; otherwise it is armed for when the pace allows.
+    fn restart(&mut self, now_nanos: u128, rng: &mut dyn FnMut() -> u32) -> bool {
+        self.xid = rng();
+        self.process_started = now_nanos;
+        self.request_retries = 0;
+        self.backoff_secs = INITIAL_BACKOFF_SECS;
+        let interval = self.backoff_nanos(rng);
+        match self.sent_at.map(|at| at.saturating_add(interval)) {
+            Some(paced) if paced > now_nanos => {
+                self.retransmit = paced;
+                false
+            }
+            _ => {
+                self.retransmit = now_nanos.saturating_add(interval);
+                true
+            }
+        }
     }
 
     /// Begin (or restart) acquisition from INIT: draw a fresh transaction
@@ -1048,6 +1156,27 @@ impl DhcpClient {
                             lease.addr,
                             server_dest(lease.server_id),
                         ));
+                    }
+                }
+            }
+            State::Rebooting => {
+                if now_nanos >= self.expiry {
+                    self.lease = None;
+                    self.enter_init(now_nanos);
+                    actions.push(Action::Deconfigured);
+                    actions.push(self.begin_discover(now_nanos, rng));
+                } else if now_nanos >= self.retransmit {
+                    if self.request_retries >= MAX_REQUEST_RETRIES {
+                        // No server answered: the lease is still unexpired,
+                        // so it stays in use (RFC 2131 §3.2) and renews at
+                        // T1 as before.
+                        self.state = State::Bound;
+                        self.retransmit = NEVER;
+                    } else if let Some(lease) = self.lease {
+                        self.request_retries += 1;
+                        self.grow_backoff();
+                        self.retransmit = now_nanos.saturating_add(self.backoff_nanos(rng));
+                        actions.push(self.reboot_request_action(now_nanos, lease.addr));
                     }
                 }
             }
@@ -1146,9 +1275,23 @@ impl DhcpClient {
                     now_nanos.saturating_add(u128::from(INITIAL_BACKOFF_SECS) * ONE_SEC_NANOS);
                 actions.push(self.selecting_request_action(now_nanos));
             }
-            (State::Requesting | State::Renewing | State::Rebinding, MessageType::Ack) => {
+            // An ACK is for the address asked for, or for nothing: one naming
+            // another is a broken or hostile server's, and is dropped.
+            (State::Requesting, MessageType::Ack) if reply.your_addr == self.offered_addr => {
                 if let Some(lease) = self.commit_lease(reply) {
                     actions.push(Action::Configured(lease));
+                }
+            }
+            (State::Renewing | State::Rebinding, MessageType::Ack)
+                if self.holds(reply.your_addr) =>
+            {
+                if let Some(lease) = self.commit_lease(reply) {
+                    actions.push(Action::Configured(lease));
+                }
+            }
+            (State::Rebooting, MessageType::Ack) if self.holds(reply.your_addr) => {
+                if let Some(lease) = self.commit_lease(reply) {
+                    actions.push(Action::Confirmed(lease));
                 }
             }
             (State::Requesting, MessageType::Nak) => {
@@ -1156,7 +1299,7 @@ impl DhcpClient {
                 self.offer_server_id = None;
                 self.enter_init(now_nanos);
             }
-            (State::Renewing | State::Rebinding, MessageType::Nak) => {
+            (State::Renewing | State::Rebinding | State::Rebooting, MessageType::Nak) => {
                 // The lease is gone: withdraw configuration and re-acquire.
                 self.lease = None;
                 self.enter_init(now_nanos);
@@ -1167,21 +1310,35 @@ impl DhcpClient {
         actions
     }
 
+    /// Whether `addr` is the address of the lease held.
+    fn holds(&self, addr: Ipv4Addr) -> bool {
+        self.lease.is_some_and(|lease| lease.addr == addr)
+    }
+
     /// Commit the lease an ACK carries: compute T1/T2/expiry, enter BOUND,
     /// and record the lease. Returns the lease to apply, or `None` if the
     /// ACK lacks the mandatory lease-time option (RFC 2131 §3.3) and is
     /// therefore unusable — the client stays put and retransmits.
     fn commit_lease(&mut self, reply: &DhcpReply) -> Option<Lease> {
         let lease_secs = reply.lease_secs?;
+        // Every ACK should name its server (RFC 2131 §4.3.1); one that does
+        // not is credited to the server its request named, if it named one:
+        // anyone may have answered a broadcast one.
+        let talking_to = match self.state {
+            State::Requesting => self.offer_server_id,
+            State::Renewing => self.lease.and_then(|lease| lease.server_id),
+            _ => None,
+        };
         let lease = Lease {
             addr: reply.your_addr,
             subnet_mask: reply.subnet_mask,
             router: reply.routers.first(),
             dns_servers: reply.dns_servers,
             ntp_servers: reply.ntp_servers,
-            server_id: reply.server_id.or(self.offer_server_id),
+            server_id: reply.server_id.or(talking_to),
             lease_secs,
         };
+        self.offer_server_id = None;
         self.lease = Some(lease);
         self.state = State::Bound;
         self.request_retries = 0;

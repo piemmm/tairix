@@ -23,7 +23,9 @@
 //! MAC, so two hosts pick different delays (which is all report
 //! suppression needs) while the engine stays deterministic and replayable
 //! for a given seed — it is *not* a security-sensitive draw (ISNs, ports,
-//! and IDs use the CSPRNG elsewhere).
+//! and IDs use the CSPRNG elsewhere). A fresh start on another network
+//! reseeds it ([`Membership::reseed`]), so the timing of a host's reports
+//! there says nothing of its address on the last.
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -171,6 +173,9 @@ pub struct Membership<P: McastProtocol> {
     capacity: usize,
     rng: u64,
     revision: u64,
+    /// When the earliest pending report is due, kept by every change so a
+    /// pump with nothing due skips the walk.
+    due: u128,
 }
 
 impl<P: McastProtocol> Membership<P> {
@@ -179,16 +184,25 @@ impl<P: McastProtocol> Membership<P> {
     /// docs). A zero seed is replaced so the generator never sticks.
     #[must_use]
     pub fn new(capacity: usize, seed: u64) -> Self {
-        Self {
+        let mut membership = Self {
             groups: BTreeMap::new(),
             capacity,
-            rng: if seed == 0 {
-                0x9E37_79B9_7F4A_7C15
-            } else {
-                seed
-            },
+            rng: 0,
             revision: 0,
-        }
+            due: NEVER,
+        };
+        membership.reseed(seed);
+        membership
+    }
+
+    /// Draw report jitter from `seed` from now on. A zero seed is replaced,
+    /// as at construction.
+    pub fn reseed(&mut self, seed: u64) {
+        self.rng = if seed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            seed
+        };
     }
 
     /// A counter that changes whenever the *member* set changes.
@@ -259,6 +273,7 @@ impl<P: McastProtocol> Membership<P> {
                 entry.report_at = NEVER;
                 self.revision = self.revision.wrapping_add(1);
             }
+            self.refresh_due();
             return Ok(false);
         }
         if self.groups.len() >= self.capacity {
@@ -273,6 +288,7 @@ impl<P: McastProtocol> Membership<P> {
             },
         );
         self.revision = self.revision.wrapping_add(1);
+        self.refresh_due();
         Ok(true)
     }
 
@@ -305,7 +321,28 @@ impl<P: McastProtocol> Membership<P> {
             }
         }
         self.revision = self.revision.wrapping_add(1);
+        self.refresh_due();
         true
+    }
+
+    /// Drop one reference to `group` without a word to the link: what the
+    /// host held on another attachment is none of this one's business.
+    /// Returns `true` when that took the host out of the group.
+    pub fn forget(&mut self, group: P::Addr) -> bool {
+        let Some(entry) = self.groups.get_mut(&group) else {
+            return false;
+        };
+        if entry.refs > 1 {
+            entry.refs -= 1;
+            return false;
+        }
+        let was_member = entry.refs == 1;
+        self.groups.remove(&group);
+        if was_member {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        self.refresh_due();
+        was_member
     }
 
     /// Handle a received Membership/Listener Query at time `now`.
@@ -347,6 +384,7 @@ impl<P: McastProtocol> Membership<P> {
                 }
             }
         }
+        self.refresh_due();
     }
 
     /// Note that another host reported `group`. Under a suppressing
@@ -358,16 +396,51 @@ impl<P: McastProtocol> Membership<P> {
         }
         if let Some(entry) = self.groups.get_mut(&group) {
             entry.report_at = NEVER;
+            self.refresh_due();
         }
+    }
+
+    /// Drop, unsent, the leave reports still owed for groups the host left:
+    /// the network they were owed to is gone, and another must not hear of
+    /// them.
+    pub fn drop_leaves(&mut self) {
+        self.groups.retain(|_, entry| entry.refs > 0);
+        self.refresh_due();
+    }
+
+    /// Announce every group again from `now`, as a join does: the link came
+    /// up on a new attachment, whose routers and switches know none of them.
+    ///
+    /// An announcement already under way keeps its pace and has its count
+    /// renewed, so the new attachment hears it as often as a join's while a
+    /// link that flaps is reported to once an interval, not once a flap.
+    pub fn rereport(&mut self, now: Duration64) {
+        for (group, entry) in &mut self.groups {
+            if entry.refs == 0 {
+                continue;
+            }
+            entry.report_at = NEVER;
+            match entry.change.as_mut() {
+                Some(change) if change.reason == ReportReason::JoinGroup => {
+                    change.remaining = P::ROBUSTNESS;
+                }
+                _ => entry.change = state_change::<P>(ReportReason::JoinGroup, group, now),
+            }
+        }
+        self.refresh_due();
     }
 
     /// Emit every report whose timer is due at `now`, advancing the
     /// retransmission and query-response timers.
     pub fn advance(&mut self, now: Duration64) -> Vec<MembershipReport<P::Addr>> {
         let now_nanos = nanos(now);
+        if now_nanos < self.due {
+            return Vec::new();
+        }
         let unsolicited = nanos(P::UNSOLICITED_INTERVAL);
         let mut reports = Vec::new();
         let mut drained = Vec::new();
+        let mut due = NEVER;
         for (group, entry) in &mut self.groups {
             if let Some(change) = entry.change.as_mut() {
                 if change.next_at <= now_nanos {
@@ -394,23 +467,28 @@ impl<P: McastProtocol> Membership<P> {
                 });
                 entry.report_at = NEVER;
             }
+            due = due.min(entry.deadline());
         }
         for group in drained {
             self.groups.remove(&group);
         }
+        self.due = due;
         reports
     }
 
     /// The earliest pending report deadline across all groups.
     #[must_use]
     pub fn next_deadline(&self) -> Option<Duration64> {
-        let earliest = self
+        (self.due != NEVER).then(|| from_nanos(self.due))
+    }
+
+    fn refresh_due(&mut self) {
+        self.due = self
             .groups
             .values()
             .map(Group::deadline)
-            .filter(|&d| d != NEVER)
-            .min()?;
-        Some(from_nanos(earliest))
+            .min()
+            .unwrap_or(NEVER);
     }
 
     /// Draw a jittered delay in `0..=max_nanos` from the non-crypto

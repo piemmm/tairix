@@ -1,0 +1,37 @@
+[package]
+name = "tairix-drv-bus-sdio-sdhci"
+description = "TAIRiX autoloaded user-space SDIO host on an SDHCI controller (brcm,bcm2835-sdhci, the Pi 4's legacy SD host): brings up the card on its bus over lib/sdhci, publishes the card's node with its CIS identity, an sdio-v1 channel and the region its transfers move through, and serves the driver loaded for that node (plans/WIRELESS.md W17)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The sdio-v1 protocol, the hardware-tree node and the driver seams.
+tairix-abi = { path = "../../../../lib/abi", version = "=0.0.0" }
+# The supplier seam the channel answers its caller through.
+tairix-drvrt = { path = "../../../../lib/drvrt", version = "=0.0.0" }
+# The controller's identity, which the platform's discovery names it by.
+tairix-partids = { path = "../../../../lib/partids", version = "=0.0.0" }
+# The SD Host Controller engine the card is driven through.
+tairix-sdhci = { path = "../../../../lib/sdhci", version = "=0.0.0" }
+
+[dev-dependencies]
+# The fake kernel the channel's tests are answered through.
+tairix-drvrt = { path = "../../../../lib/drvrt", version = "=0.0.0", features = ["test-support"] }
+
+[target.'cfg(target_os = "none")'.dependencies]
+# The clock the node links, asked for the rate the SD clock is divided from.
+tairix-linkclient = { path = "../../../../lib/linkclient", version = "=0.0.0" }
+# Every decision the channel takes, recorded with a stable event id.
+tairix-log = { path = "../../../../lib/log", version = "=0.0.0" }
+# `_start`, the line, the wait set, the region and the node.
+tairix-rt = { path = "../../../../lib/rt", version = "=0.0.0" }
+
+[build-dependencies]
+tairix-buildcfg = { path = "../../../../lib/buildcfg", version = "=0.0.0", features = ["std"] }

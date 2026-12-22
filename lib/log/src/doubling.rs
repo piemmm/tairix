@@ -22,7 +22,12 @@ impl Doubling {
 
     /// Count one more.
     pub fn note(&mut self) {
-        self.count = self.count.saturating_add(1);
+        self.add(1);
+    }
+
+    /// Count `more` more.
+    pub fn add(&mut self, more: u64) {
+        self.count = self.count.saturating_add(more);
     }
 
     /// How many have been counted.

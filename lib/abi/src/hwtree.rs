@@ -34,7 +34,7 @@
 use crate::blkio::{BlkMedium, BlkStatus, FaultDomainState};
 use crate::driver::display::{DisplayFormat, DisplayMode};
 use crate::driver::exit::DriverEnding;
-use crate::driver::net::MAC_ADDRESS_LEN;
+use crate::driver::net::{MacAddress, MAC_ADDRESS_LEN};
 use crate::driver::supply::{IoRail, PowerRail};
 use crate::driver::thermal::ThermalCalibration;
 use crate::hwlink::{LinkDuty, LinkRequest, LinkRole, LINK_SELECTOR_MAX_CELLS};
@@ -232,6 +232,8 @@ pub enum HwMatchKind {
     Usb = 2,
     /// A virtio device id.
     Virtio = 3,
+    /// An SDIO card's manufacturer and card codes, from its CIS.
+    Sdio = 4,
 }
 
 impl HwMatchKind {
@@ -249,6 +251,7 @@ impl HwMatchKind {
             1 => Some(Self::Pci),
             2 => Some(Self::Usb),
             3 => Some(Self::Virtio),
+            4 => Some(Self::Sdio),
             _ => None,
         }
     }
@@ -340,6 +343,15 @@ impl HwMatchKey {
         Self::numeric(HwMatchKind::Virtio, 0, 0, device_id)
     }
 
+    /// An SDIO card's match key: the manufacturer and card codes of its CIS
+    /// manufacturer tuple. A zero `device` in a *bind-table* key is a
+    /// wildcard within its vendor; a zero `vendor` matches nothing, the key
+    /// carrying no class to bound it — see [`HwMatchKey::matches`].
+    #[must_use]
+    pub const fn sdio(vendor: u16, device: u16) -> Self {
+        Self::numeric(HwMatchKind::Sdio, vendor, device, 0)
+    }
+
     const fn numeric(kind: HwMatchKind, vendor: u16, product: u16, class: u32) -> Self {
         Self {
             kind: kind.as_u16(),
@@ -363,6 +375,9 @@ impl HwMatchKey {
     ///   must either be `0` in the bind key (a **wildcard**, so a generic
     ///   class driver — an xHCI host, an HID boot device — binds without
     ///   hard-coding a vendor/device id) or equal the device's value.
+    /// * [`Sdio`](HwMatchKind::Sdio): as those, but the vendor must be named
+    ///   and equal: an SDIO key carries no class, so a vendor wildcard would
+    ///   bind its driver to every card.
     /// * [`Virtio`](HwMatchKind::Virtio): the device ids (`class`) must
     ///   be equal.
     ///
@@ -381,8 +396,10 @@ impl HwMatchKey {
         match kind {
             HwMatchKind::Compatible => self.compatible_bytes() == device.compatible_bytes(),
             HwMatchKind::Virtio => self.class == device.class,
-            HwMatchKind::Pci | HwMatchKind::Usb => {
-                self.class == device.class
+            HwMatchKind::Pci | HwMatchKind::Usb | HwMatchKind::Sdio => {
+                let vendor_named = kind != HwMatchKind::Sdio || self.vendor != 0;
+                vendor_named
+                    && self.class == device.class
                     && (self.vendor == 0 || self.vendor == device.vendor)
                     && (self.product == 0 || self.product == device.product)
             }
@@ -474,6 +491,7 @@ impl HwMatchKey {
         let unused_numbers = match kind {
             HwMatchKind::Compatible => key.vendor | key.product != 0 || key.class != 0,
             HwMatchKind::Virtio => key.vendor | key.product != 0,
+            HwMatchKind::Sdio => key.class != 0,
             HwMatchKind::Pci | HwMatchKind::Usb => false,
         };
         let used_string = if kind == HwMatchKind::Compatible {
@@ -697,6 +715,16 @@ pub enum HwResourceKind {
     /// The kernel mints it at `dma_context_create`, and a carve naming it
     /// maps into that context's domain (`plans/GPU.md` GP9.4).
     DmaContext = 21,
+    /// The node's **interrupt quiesce**: writing `xlate`, a 32-bit value, at
+    /// the 4-aligned physical address `base`, inside one of the node's
+    /// register windows, stops its device asserting its interrupt; `len` is
+    /// `4`. Recovered through [`HwResource::quiesce`].
+    ///
+    /// A fact only discovery states, and the kernel alone acts on: a node
+    /// stating one may share its line with a device the kernel drives, the
+    /// kernel silencing it whenever its driver holds that line too long,
+    /// storms it, or lets its binding go (`docs/src/security/irq.md`).
+    IrqQuiesce = 22,
 }
 
 /// What a [`HwResourceKind::Property`] states.
@@ -876,16 +904,20 @@ impl NodeEndpointBlock {
         crate::driver::thermal::THERMAL_SENSOR_ENDPOINTS,
         crate::driver::gpio::GPIO_HEADER_ENDPOINTS,
         crate::gpu::GPU_CHANNEL_ENDPOINTS,
+        crate::driver::wlan_channel::WLAN_CHANNEL_ENDPOINTS,
+        crate::driver::sdio::SDIO_CARD_ENDPOINTS,
     ];
 
     /// The blocks of device channels: each id is served by the driver loaded
-    /// for the node it names, to the service that uses the device.
+    /// for the node it names, to the service or driver that uses the device.
     pub const DEVICE_CHANNELS: &'static [Self] = &[
         crate::driver::audio_channel::AUDIO_CHANNEL_ENDPOINTS,
         crate::driver::net_channel::NET_CHANNEL_ENDPOINTS,
         crate::driver::thermal::THERMAL_SENSOR_ENDPOINTS,
         crate::driver::gpio::GPIO_HEADER_ENDPOINTS,
         crate::gpu::GPU_CHANNEL_ENDPOINTS,
+        crate::driver::wlan_channel::WLAN_CHANNEL_ENDPOINTS,
+        crate::driver::sdio::SDIO_CARD_ENDPOINTS,
     ];
 
     /// The node whose device channel `id` is, or [`None`] for an id in no
@@ -987,6 +1019,7 @@ impl HwResourceKind {
         Self::Reset,
         Self::PowerDomain,
         Self::DmaContext,
+        Self::IrqQuiesce,
     ];
 
     /// Raw on-wire discriminant.
@@ -1021,6 +1054,7 @@ impl HwResourceKind {
             19 => Some(Self::Reset),
             20 => Some(Self::PowerDomain),
             21 => Some(Self::DmaContext),
+            22 => Some(Self::IrqQuiesce),
             _ => None,
         }
     }
@@ -1071,7 +1105,8 @@ impl HwResourceKind {
             | Self::IommuGroup
             | Self::MsiDoorbell
             | Self::Reset
-            | Self::PowerDomain => return None,
+            | Self::PowerDomain
+            | Self::IrqQuiesce => return None,
             // A bus-child or DMA-controller duty authorises binding a
             // reserved id, which is a privileged bind.
             Self::LinkDuty => CapabilityId::IPC_BIND_PRIVILEGED,
@@ -1094,6 +1129,20 @@ pub const SIMPLE_FRAMEBUFFER_COMPATIBLE: &[u8] = b"simple-framebuffer";
 
 /// An [`Irq`](HwResourceKind::Irq)'s flag: [`HwResource::message_irq`].
 pub const IRQ_MESSAGE: u32 = 1 << 0;
+
+/// Bytes an [`IrqQuiesce`] writes: one 32-bit register.
+const IRQ_QUIESCE_WIDTH: u64 = 4;
+
+/// The write that stops a device asserting its interrupt
+/// ([`HwResourceKind::IrqQuiesce`]): `value`, 32 bits wide, at `address`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct IrqQuiesce {
+    /// The register's physical address, inside one of the node's register
+    /// windows.
+    pub address: u64,
+    /// The value written.
+    pub value: u32,
+}
 
 /// An [`Irq`](HwResourceKind::Irq)'s flag: [`HwResource::edge_irq_at`].
 pub const IRQ_EDGE: u32 = 1 << 1;
@@ -1808,6 +1857,44 @@ impl HwResource {
         IommuStreams::new(unit, first, count).map_err(|_| Errno::BadMagic)
     }
 
+    /// The fact that writing `quiesce.value` at `quiesce.address` stops the
+    /// node's device asserting its interrupt ([`HwResourceKind::IrqQuiesce`]).
+    #[must_use]
+    pub fn irq_quiesce(quiesce: IrqQuiesce) -> Self {
+        Self::new_xlate(
+            HwResourceKind::IrqQuiesce,
+            quiesce.address,
+            IRQ_QUIESCE_WIDTH,
+            0,
+            u64::from(quiesce.value),
+        )
+    }
+
+    /// The write a [`HwResourceKind::IrqQuiesce`] resource states.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::OutOfRange`] for another kind, and [`Errno::BadMagic`] for a
+    /// write that is not one aligned 32-bit store, or carries what its kind
+    /// defines no use for.
+    pub fn quiesce(&self) -> Result<IrqQuiesce, Errno> {
+        if self.kind() != Some(HwResourceKind::IrqQuiesce) {
+            return Err(Errno::OutOfRange);
+        }
+        if self.capability != 0
+            || self.flags != 0
+            || self.len != IRQ_QUIESCE_WIDTH
+            || !self.base.is_multiple_of(IRQ_QUIESCE_WIDTH)
+        {
+            return Err(Errno::BadMagic);
+        }
+        let value = u32::try_from(self.xlate).map_err(|_| Errno::BadMagic)?;
+        Ok(IrqQuiesce {
+            address: self.base,
+            value,
+        })
+    }
+
     /// The fact that a node's reset is `index` of node `provider`
     /// ([`HwResourceKind::Reset`]).
     #[must_use]
@@ -2127,12 +2214,12 @@ impl HwResource {
     }
 
     /// The link-layer address a [`HwResourceKind::LinkAddress`] resource
-    /// carries, or [`None`] for any other kind or an all-zero address.
+    /// carries, or [`None`] for any other kind or an address no one
+    /// interface has.
     ///
-    /// An all-zero address is neither a valid unicast nor the broadcast
-    /// address, so it is the encoding of "the emitter reported none" and is
-    /// refused rather than handed to a driver that would program it into a
-    /// MAC (fail closed).
+    /// The all-zero address encodes "the emitter reported none", and a group
+    /// address is no station's: either is refused rather than handed to a
+    /// driver that would program it into a MAC (fail closed).
     #[must_use]
     pub fn link_address_octets(&self) -> Option<[u8; MAC_ADDRESS_LEN]> {
         if self.kind() != Some(HwResourceKind::LinkAddress) {
@@ -2140,7 +2227,7 @@ impl HwResource {
         }
         let mut octets = [0u8; MAC_ADDRESS_LEN];
         octets.copy_from_slice(&self.base.to_le_bytes()[..MAC_ADDRESS_LEN]);
-        (octets != [0u8; MAC_ADDRESS_LEN]).then_some(octets)
+        MacAddress::new(octets).is_individual().then_some(octets)
     }
 
     /// A linear scan-out surface at CPU-physical `base`, programmed with
@@ -4324,6 +4411,46 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupt_quiesce_round_trips_and_no_grant_can_state_one() {
+        let quiesce = IrqQuiesce {
+            address: 0xFE30_0038,
+            value: 0,
+        };
+        let fact = HwResource::irq_quiesce(quiesce);
+        assert_eq!(fact.kind(), Some(HwResourceKind::IrqQuiesce));
+        assert_eq!(
+            fact.required_capability(),
+            Ok(None),
+            "a fact authorises nothing"
+        );
+        assert_eq!(fact.quiesce(), Ok(quiesce));
+        assert_eq!(HwResource::from_bytes(&fact.to_le_bytes()), Ok(fact));
+        assert_eq!(
+            HwResource::mmio(0xFE30_0000, 0x100).quiesce(),
+            Err(Errno::OutOfRange)
+        );
+        assert!(
+            !fact.covers(&fact),
+            "only discovery states one: no emitter can delegate it"
+        );
+        assert!(!HwResource::mmio(0xFE30_0000, 0x100).covers(&fact));
+
+        let refused = |offset: usize, byte: u8| {
+            let mut wire = fact.to_le_bytes();
+            wire[offset] = byte;
+            HwResource::from_bytes(&wire).unwrap().quiesce()
+        };
+        assert_eq!(refused(8, 0x3A), Err(Errno::BadMagic), "an unaligned store");
+        assert_eq!(refused(16, 2), Err(Errno::BadMagic), "not one 32-bit store");
+        assert_eq!(refused(28, 1), Err(Errno::BadMagic), "a value past 32 bits");
+        assert_eq!(
+            refused(4, 1),
+            Err(Errno::BadMagic),
+            "a flag it defines no use for"
+        );
+    }
+
+    #[test]
     fn an_iommu_alias_round_trips_and_covers_only_aliases_inside_it() {
         let streams = IommuStreams::new(3, 0x0200, 1).unwrap();
         let alias = HwResource::iommu_alias(streams);
@@ -4513,10 +4640,11 @@ mod tests {
             HwMatchKind::Pci,
             HwMatchKind::Usb,
             HwMatchKind::Virtio,
+            HwMatchKind::Sdio,
         ] {
             assert_eq!(HwMatchKind::from_u16(kind.as_u16()), Some(kind));
         }
-        assert_eq!(HwMatchKind::from_u16(4), None);
+        assert_eq!(HwMatchKind::from_u16(5), None);
     }
 
     #[test]
@@ -4548,6 +4676,32 @@ mod tests {
         let usb = HwMatchKey::usb(0x046d, 0xc52b, 0x03);
         assert_eq!(usb.kind(), Some(HwMatchKind::Usb));
         assert_eq!(HwMatchKey::from_bytes(&usb.to_le_bytes()).unwrap(), usb);
+
+        let sdio = HwMatchKey::sdio(0x02d0, 0xa9a6);
+        assert_eq!(sdio.kind(), Some(HwMatchKind::Sdio));
+        assert_eq!(HwMatchKey::from_bytes(&sdio.to_le_bytes()).unwrap(), sdio);
+        assert!(
+            HwMatchKey::sdio(0x02d0, 0).matches(&sdio),
+            "a wildcard card"
+        );
+        assert!(!HwMatchKey::sdio(0x02d0, 0xa9a7).matches(&sdio));
+        for unbounded in [HwMatchKey::sdio(0, 0), HwMatchKey::sdio(0, 0xa9a6)] {
+            assert!(
+                !unbounded.matches(&sdio),
+                "no class bounds an SDIO key, so a vendor wildcard binds nothing"
+            );
+        }
+        assert!(
+            !HwMatchKey::usb(0x02d0, 0xa9a6, 0).matches(&sdio),
+            "another bus's identical codes"
+        );
+        let mut classed = sdio.to_le_bytes();
+        classed[8] = 1;
+        assert_eq!(
+            HwMatchKey::from_bytes(&classed),
+            Err(Errno::BadMagic),
+            "an SDIO key carries no class"
+        );
 
         let virtio = HwMatchKey::virtio(2);
         assert_eq!(virtio.kind(), Some(HwMatchKind::Virtio));
@@ -5749,6 +5903,11 @@ mod tests {
             HwResource::link_address([0; MAC_ADDRESS_LEN]).link_address_octets(),
             None
         );
+        assert_eq!(
+            HwResource::link_address([0x01, 0x00, 0x5e, 0x00, 0x00, 0x01]).link_address_octets(),
+            None,
+            "a group address is no station's"
+        );
         // Every other kind reports no address at all.
         assert_eq!(HwResource::irq(7, 1).link_address_octets(), None);
     }
@@ -5758,7 +5917,7 @@ mod tests {
         // Every octet is distinct, and the set spans the byte domain
         // including an interior zero, so a decode that dropped, zeroed, or
         // reordered one cannot pass.
-        let mac = [0xFF, 0x00, 0x80, 0x01, 0x7F, 0xFE];
+        let mac = [0xFE, 0x00, 0x80, 0x01, 0x7F, 0xFF];
         let resource = HwResource::link_address(mac);
         assert_eq!(resource.link_address_octets(), Some(mac));
 

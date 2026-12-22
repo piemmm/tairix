@@ -170,16 +170,38 @@ fn transfer_queue_size(streams: u16) -> u16 {
         .unwrap_or(MAX_TRANSFER_QUEUE_SIZE)
 }
 
-/// The number of streams `config` announces.
-///
-/// An endpoint index must fit the contract's own ceiling, because the mixer
-/// addresses one by index and the interrupt bitmaps are that wide. A device
-/// claiming more is refused rather than truncated: a silently-hidden stream is
-/// a stream nobody can ever reach.
-fn stream_count(config: &[u8; wire::config::LEN]) -> Result<u16, DriverError> {
-    match u16::try_from(wire::read_u32(config, wire::config::STREAMS)) {
-        Ok(streams) if streams != 0 && streams <= MAX_DEVICE_ENDPOINTS => Ok(streams),
-        _ => Err(DriverError::DeviceFault),
+/// The device's description of itself: how many of each record it holds.
+#[derive(Clone, Copy)]
+struct Described {
+    jacks: u32,
+    streams: u32,
+    chmaps: u32,
+}
+
+impl Described {
+    /// One reading of the whole description, under one configuration
+    /// generation.
+    fn read<T: Transport>(transport: &T) -> Self {
+        transport
+            .read_config_consistent(|transport| Self {
+                jacks: transport.read_config_u32(wire::config::JACKS),
+                streams: transport.read_config_u32(wire::config::STREAMS),
+                chmaps: transport.read_config_u32(wire::config::CHMAPS),
+            })
+            .0
+    }
+
+    /// The number of streams announced.
+    ///
+    /// An endpoint index must fit the contract's own ceiling, because the
+    /// mixer addresses one by index and the interrupt bitmaps are that wide.
+    /// A device claiming more is refused rather than truncated: a
+    /// silently-hidden stream is a stream nobody can ever reach.
+    fn stream_count(self) -> Result<u16, DriverError> {
+        match u16::try_from(self.streams) {
+            Ok(streams) if streams != 0 && streams <= MAX_DEVICE_ENDPOINTS => Ok(streams),
+            _ => Err(DriverError::DeviceFault),
+        }
     }
 }
 
@@ -521,9 +543,8 @@ impl<'h, T: Transport> VirtioSnd<'h, T> {
         // One reading of the device's description sizes the transfer queues
         // and is what the stream records are then read against, so it cannot
         // change between the two.
-        let mut config = [0u8; wire::config::LEN];
-        transport.read_config(0, &mut config);
-        let streams = stream_count(&config)?;
+        let described = Described::read(&transport);
+        let streams = described.stream_count()?;
 
         let program = |transport: &mut T, index, size, needed| {
             SplitQueue::new(transport, host, index, size, needed)
@@ -571,30 +592,24 @@ impl<'h, T: Transport> VirtioSnd<'h, T> {
             pending: AudioInterrupt::NONE,
             events_armed: false,
         };
-        device.arm(&config, streams)?;
+        device.arm(described, streams)?;
         Ok(device)
     }
 
     /// Post the event pool and read the device's description of itself: the
     /// bring-up steps a live device takes part in.
-    fn arm(&mut self, config: &[u8; wire::config::LEN], streams: u16) -> Result<(), DriverError> {
+    fn arm(&mut self, described: Described, streams: u16) -> Result<(), DriverError> {
         for slot in 0..self.eventq.size() {
             self.post_event_slot(slot)?;
         }
         self.eventq.kick(&mut self.transport);
-        self.enumerate(config, streams)
+        self.enumerate(described, streams)
     }
 
     /// Read every jack, stream and channel-map record the device's
     /// configuration announces, building the endpoint table this driver
     /// reports.
-    fn enumerate(
-        &mut self,
-        config: &[u8; wire::config::LEN],
-        streams: u16,
-    ) -> Result<(), DriverError> {
-        let jacks = wire::read_u32(config, wire::config::JACKS);
-        let chmaps = wire::read_u32(config, wire::config::CHMAPS);
+    fn enumerate(&mut self, described: Described, streams: u16) -> Result<(), DriverError> {
         self.streams
             .try_reserve_exact(usize::from(streams))
             .map_err(|_| DriverError::OutOfMemory)?;
@@ -602,8 +617,8 @@ impl<'h, T: Transport> VirtioSnd<'h, T> {
             let stream = self.read_stream_info(id)?;
             self.streams.push(stream);
         }
-        self.read_chmaps(chmaps)?;
-        self.read_jacks(jacks)?;
+        self.read_chmaps(described.chmaps)?;
+        self.read_jacks(described.jacks)?;
         Ok(())
     }
 

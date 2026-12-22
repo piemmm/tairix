@@ -12,6 +12,7 @@ use tairix_netshare::Error as ShareError;
 use tairix_procinfo::{CallError, ListError, Unnamed};
 use tairix_util::getopt::Refusal;
 use tairix_util::quote::{quote, quote_if_needed, quote_subject};
+use tairix_util::secret::SecretFileRefusal;
 
 /// Why a `mount` invocation did not complete.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -153,7 +154,14 @@ impl MountError {
             | Self::Presenting(_)
             | Self::SignIn(
                 SignInError::File {
-                    why: CredentialsFileError::Io(_) | CredentialsFileError::Refused(_),
+                    why:
+                        CredentialsFileError::Read(
+                            SecretFileRefusal::Io(_)
+                            | SecretFileRefusal::NotAFile
+                            | SecretFileRefusal::Exposed
+                            | SecretFileRefusal::TooLong(_),
+                        )
+                        | CredentialsFileError::Refused(_),
                     ..
                 }
                 | SignInError::NoUser
@@ -179,7 +187,7 @@ impl MountError {
             | Self::SignIn(
                 SignInError::Directory(_)
                 | SignInError::File {
-                    why: CredentialsFileError::Unattested(_),
+                    why: CredentialsFileError::Read(SecretFileRefusal::Unattested(_)),
                     ..
                 },
             ) => 2,

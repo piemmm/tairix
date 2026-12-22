@@ -1,0 +1,20 @@
+[package]
+name = "tairix-sdhci"
+description = "TAIRiX SD Host Controller standard layer (`lib/sdhci`): the SDHCI register block and its fields, the capabilities and the clock divided from the base clock, the 32-bit ADMA2 descriptor tables, the command encoding, and the engine that resets, clocks and powers the controller, issues commands, moves the data port and stages ADMA2 — what every SDHCI host driver shares (`plans/WIRELESS.md` W16)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# `lib/abi` for the register-block seam, the driver error and the
+# completion signal the engine parks on.
+tairix-abi = { path = "../abi", version = "=0.0.0" }
+# The barriers that publish staged DMA before its doorbell and order reads of
+# what the controller wrote after its completion.
+tairix-dma-barrier = { path = "../dma-barrier", version = "=0.0.0" }

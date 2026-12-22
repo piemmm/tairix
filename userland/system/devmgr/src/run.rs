@@ -51,18 +51,19 @@ mod program {
     };
     use tairix_abi::hwtree::HwDeviceClass;
     use tairix_abi::net_ipc::{
-        decode_bind_driver_reply, NetBondConfigMsg, NetInterfaceConfigMsg, NetstackRequest,
-        NetworkSettings, BIND_DRIVER_REPLY_LEN, IF_NAME_LEN, NETSTACK_ENDPOINT,
+        decode_bind_driver_reply, BoundDriver, NetBondConfigMsg, NetInterfaceConfigMsg,
+        NetstackRequest, NetworkSettings, BIND_DRIVER_REPLY_LEN, IF_NAME_LEN, NETSTACK_ENDPOINT,
     };
     use tairix_abi::reply::{decode_status_reply, STATUS_REPLY_LEN};
     use tairix_abi::sound_cue::SoundEvent;
-    use tairix_abi::waitset::{WaitSetOp, WaitSourceKind};
+    use tairix_abi::waitset::WaitSetOp;
+    use tairix_abi::wlan::{WlanDeviceRequest, WLAN_ENDPOINT};
     use tairix_abi::OpenFlags;
     use tairix_abi::{Errno, HwNode, HwTreeHeader, NO_TIMEOUT_NS};
     use tairix_devmgr::audiobind::{AudioBaselineSource, AudiodBind};
     use tairix_devmgr::{
         events, DriverStoreCall, HwTreeService, NetstackBind, NetworkConfigSource,
-        NetworkInterfaceConfigSource, Presence, Woken, WAKE_SOURCES,
+        NetworkInterfaceConfigSource, Peers, Presence, Seams, WlandBind, Woken, WAKE_SOURCES,
     };
     use tairix_log::{log, Event, Field, Level};
     use tairix_netconfig::InterfaceConfigPlan;
@@ -111,8 +112,9 @@ mod program {
                 return Err(Errno::from_syscall(set));
             }
             let set = set.unsigned_abs();
-            for (token, (kind, id)) in (1u64..).zip(WAKE_SOURCES) {
-                let added = tairix_rt::waitset_ctl(set, WaitSetOp::Add, kind, id, token);
+            for (token, source) in (1u64..).zip(WAKE_SOURCES) {
+                let added =
+                    tairix_rt::waitset_ctl(set, WaitSetOp::Add, source.kind, source.id, token);
                 if added != 0 {
                     return Err(Errno::from_syscall(added));
                 }
@@ -182,13 +184,10 @@ mod program {
                 }
                 // A token past the table is no source this set holds: read the
                 // tree again rather than miss a move.
-                let woken = token
+                return Ok(token
                     .checked_sub(1)
-                    .and_then(|at| WAKE_SOURCES.get(usize::try_from(at).ok()?));
-                return Ok(match woken {
-                    Some((WaitSourceKind::SystemNotice, _)) => Woken::Mounts,
-                    _ => Woken::Tree,
-                });
+                    .and_then(|at| WAKE_SOURCES.get(usize::try_from(at).ok()?))
+                    .map_or(Woken::Tree, |source| source.woken));
             }
         }
 
@@ -367,17 +366,27 @@ mod program {
             endpoint_id: u64,
             iface: &[u8; IF_NAME_LEN],
             node_location: u64,
-        ) -> Result<[u8; 6], Errno> {
+            channel: u32,
+        ) -> Result<BoundDriver, Errno> {
             let request = NetstackRequest::BindDriver {
                 endpoint_id,
                 iface: *iface,
                 node_location,
+                channel,
             }
             .to_le_bytes();
             let mut reply = [0u8; BIND_DRIVER_REPLY_LEN];
             let len = tairix_rt::ipc_call(NETSTACK_ENDPOINT, &request, &mut reply)
                 .map_err(Errno::from_syscall)?;
             decode_bind_driver_reply(&reply[..len])
+        }
+
+        fn unbind_driver(&mut self, channel: u32) -> Result<(), Errno> {
+            let request = NetstackRequest::UnbindDriver { channel }.to_le_bytes();
+            let mut reply = [0u8; STATUS_REPLY_LEN];
+            let len = tairix_rt::ipc_call(NETSTACK_ENDPOINT, &request, &mut reply)
+                .map_err(Errno::from_syscall)?;
+            decode_status_reply(&reply[..len])
         }
 
         fn apply_settings(&mut self, settings: NetworkSettings) -> Result<(), Errno> {
@@ -402,6 +411,42 @@ mod program {
             let len = tairix_rt::ipc_call(NETSTACK_ENDPOINT, &request, &mut reply)
                 .map_err(Errno::from_syscall)?;
             decode_status_reply(&reply[..len])
+        }
+    }
+
+    /// The production [`WlandBind`] backing: hands a radio's control channel
+    /// to the wireless service with one `ipc_call` to [`WLAN_ENDPOINT`]
+    /// carrying a [`WlanDeviceRequest`], which the service admits under the
+    /// device manager's `CAP_NET_ADMIN`. The policy is host-tested in
+    /// `tairix_devmgr::wlanbind`.
+    struct RtWlandBind;
+
+    impl RtWlandBind {
+        fn call(request: &WlanDeviceRequest) -> Result<(), Errno> {
+            let frame = request.encode()?;
+            let mut reply = [0u8; STATUS_REPLY_LEN];
+            let len = tairix_rt::ipc_call(WLAN_ENDPOINT, &frame, &mut reply)
+                .map_err(Errno::from_syscall)?;
+            decode_status_reply(&reply[..len])
+        }
+    }
+
+    impl WlandBind for RtWlandBind {
+        fn bind_device(
+            &mut self,
+            endpoint: u64,
+            iface: &[u8; IF_NAME_LEN],
+            channel: u32,
+        ) -> Result<(), Errno> {
+            Self::call(&WlanDeviceRequest::Bind {
+                endpoint,
+                iface: *iface,
+                channel,
+            })
+        }
+
+        fn unbind_device(&mut self, channel: u32) -> Result<(), Errno> {
+            Self::call(&WlanDeviceRequest::Unbind { channel })
         }
     }
 
@@ -621,6 +666,18 @@ mod program {
     /// reaction, never guessing at a partial configuration (fail closed).
     struct RtNetworkInterfaceConfig;
 
+    /// Each peer's start, read from its standing through the System
+    /// Information API's ungated service-state query.
+    struct RtPeers;
+
+    impl Peers for RtPeers {
+        fn incarnation(&mut self, service: &str) -> Result<u32, Errno> {
+            tairix_procinfo::service_state(&tairix_procinfo::IpcTransport, service)
+                .map(|standing| standing.incarnation)
+                .map_err(tairix_procinfo::CallError::errno)
+        }
+    }
+
     impl NetworkInterfaceConfigSource for RtNetworkInterfaceConfig {
         fn load(&mut self) -> Option<InterfaceConfigPlan> {
             #[allow(clippy::large_stack_arrays)]
@@ -677,11 +734,15 @@ mod program {
         match tairix_devmgr::run(
             &mut tree,
             &mut RtStoreCall,
-            &mut RtNetstackBind,
-            &mut RtAudiodBind,
-            &mut RtAudioBaseline,
-            &mut net_config_source,
-            &mut RtNetworkInterfaceConfig,
+            Seams {
+                netstack: &mut RtNetstackBind,
+                wland: &mut RtWlandBind,
+                audiod: &mut RtAudiodBind,
+                audiocfg: &mut RtAudioBaseline,
+                netcfg: &mut net_config_source,
+                netifcfg: &mut RtNetworkInterfaceConfig,
+                peers: &mut RtPeers,
+            },
             &LogSink,
             &mut reply_buf,
             None,

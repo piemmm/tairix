@@ -63,7 +63,7 @@ owner (`tairix_abi::ipc::reserved_owner`), the single definition of the set:
 | Owner | Binds | Ids |
 |---|---|---|
 | A service account (`tairix_abi::system_account`) | That service alone, holding `CAP_IPC_BIND_PRIVILEGED` | sysinfo, settings, app data, audio, the seat manager, the network stack, discovery, network shares, fonts, cues, cooling, log ingress, the login session and the per-console elevation range |
-| The kernel | One of its own services (`process::is_kernel_identity`) | the driver store |
+| The kernel | One of its own services (`process::is_kernel_identity`) | the driver store and its firmware endpoint |
 | Init | Process 1, holding the capability | service control, enrolment, activation, service notices, introspection |
 | A class of drivers (`ipc::DriverService`) | A driver the kernel loaded from that class's directory of the driver store, holding the capability | the clock chip (`rtc`), the display engine (`display`), the firmware mailbox (`bus_mailbox`), the RAID composer's registry and control (`storage_raid`) |
 | A node's duty | The driver holding the duty the id names, which `call_create` checks per id | every per-node block: link suppliers' roles and devices' channels |

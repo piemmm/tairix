@@ -96,6 +96,8 @@ for filesystems, the feature section below.
 | Fast user switching (concurrent desktop sessions) | ▢ | ◐ | ▢ | ▢ |
 | Block storage | ✓ virtio | ✓ virtio + eMMC + USB | ✓ virtio | — |
 | Networking | ◐ virtio | ◐ virtio + GENET | ◐ virtio | — |
+| Wi-Fi station (`wland`, `wifi`, the desktop's Wi-Fi panel, Settings' *Wi-Fi* pane: open, WPA2- and WPA3-Personal, a private address per network) | ✓ simulated radio | ✓ simulated radio | ✓ simulated radio | — |
+| Wi-Fi radio drivers (full-MAC, firmware pinned and verified at load) | — | ◐ Pi 4 CYW43455/43456 over SDIO | — | — |
 | Loopback interface (`lo`: `127.0.0.0/8`, `::1`, every packet to the host's own addresses) | ✓ | ✓ | ✓ | — |
 | DHCPv4 / DHCPv6 address configuration | ✓ | ✓ | ✓ | — |
 | DNS name resolution, forward and reverse (`A`/`AAAA`/`PTR`) | ✓ | ✓ | ✓ | — |
@@ -251,6 +253,12 @@ no ambient root, signed code) are designed in from the kernel up.
 | Keyed hashing of caller-chosen keys, per-boot / per-process (§26.2, §26.4) | Hash-flooding: chosen keys collapsing a hash index onto one bucket to starve a shared lock or a bonded link | ✓ | ✓ | ✓ boot seed | ◐ unkeyed |
 | Unpredictable network identifiers, fail-closed without entropy (§22, §5.4) | Off-path TCP injection and SYN-cookie forgery; DNS, NTP, and DHCP spoofing through guessable sequence numbers, ports, ids, and nonces | ✓ | ✓ | ✓ | — |
 | Loopback addresses and the host's own refused as a source off the wire (§26.4) | A forged packet passing as local traffic or reaching a connection between two of the host's programs | ✓ | ✓ | ✓ | — |
+| Wi-Fi handshakes held to the beacon, no key installed twice, weak security refused (§5.4) | A rogue access point downgrading a network's security; key reinstallation (KRACK); joining by WEP, TKIP or WPA1 | ✓ | ✓ | ✓ | — |
+| Wi-Fi controlled port: no data frame before the handshake, handshake frames kept from the stack (§5.4) | Traffic exchanged with a network that has not authenticated | ✓ | ✓ | ✓ | — |
+| A private Wi-Fi address per network, nothing carried from one network to the next (§5.4) | The machine followed across networks by its address, IP identification or TCP timestamps | ✓ | ✓ | ✓ | — |
+| Nearby networks and the machine's Wi-Fi readable and changeable only by an administrator or whoever is at the machine (§5.2, §5.4) | A remote shell or service locating the machine by the networks around it, or steering its radio | ✓ | ✓ | ✓ | — |
+| Device firmware pinned by size and SHA-256 at fetch and at load, served to its own driver alone (§19.3) | A replaced or tampered firmware image loaded into a device | ✓ | ✓ | ✓ | — |
+| A kernel-held interrupt line silenced at a sharing device past its budget (§4, §5.4) | A user-space driver starving, or forcing into quarantine, the root disk's interrupt it shares | — | ✓ | — | — |
 | Hash-chained tamper-evident audit log (§19.4) | Log tampering, forensic evasion | ◐ | ◐ | ◐ | ◐ |
 | Signed driver / app manifests (§9, §16.5) | Unsigned / malicious code execution | ◐ | ◐ | ◐ | ◐ |
 | Supply-chain pinning: SBOM, source-hash, advisory SLA (§19.3) | Dependency compromise (xz-utils class) | ◐ | ◐ | ◐ | ◐ |
@@ -297,6 +305,10 @@ npm ci --prefix tests/integration   # with Node.js: the wasm32 harnesses' pinned
 Its test stage also checks device discovery against the pinned Raspberry Pi
 firmware, fetching what `target/pi-firmware` lacks; offline, set
 `TAIRIX_PI_FIRMWARE` to a directory staged per `tools/mkimage/firmware.lock`.
+The Pi image also carries the Wi-Fi radio's firmware, fetched once into
+`target/driver-firmware` from the source its driver pins and planted only
+if it matches the pin's size and SHA-256; an air-gapped build stages each
+file there under its SHA-256 in hexadecimal.
 
 The C-ABI conformance tests (`cargo xtask test --qemu`) additionally need the
 pinned `clang` / `ld.lld` (`tairix_cc::REQUIRED_CLANG_VERSION`). Install them

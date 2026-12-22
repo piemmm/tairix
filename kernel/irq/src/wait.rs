@@ -115,6 +115,9 @@ pub enum WaitOutcome {
     /// terminal, fail-closed outcome: the caller surfaces an error rather
     /// than re-arming, which would immediately re-storm the line.
     Quarantined,
+    /// The kernel silenced the binding's device ([`WaitStep::Silenced`]):
+    /// its driver turns its interrupt on again before it next waits.
+    Silenced,
     /// A cooperative yield aborted the wait before any of the above.
     Aborted(IrqWaitAbort),
 }
@@ -129,6 +132,7 @@ impl From<WaitOutcome> for CompletionSignal {
             WaitOutcome::TimedOut
             | WaitOutcome::NotFound
             | WaitOutcome::Quarantined
+            | WaitOutcome::Silenced
             | WaitOutcome::Aborted(_) => Self::TimedOut,
         }
     }
@@ -178,6 +182,7 @@ pub fn block_until_ready(
             WaitStep::TimedOut => return WaitOutcome::TimedOut,
             WaitStep::NotFound => return WaitOutcome::NotFound,
             WaitStep::Quarantined => return WaitOutcome::Quarantined,
+            WaitStep::Silenced => return WaitOutcome::Silenced,
             WaitStep::Continue => {
                 if let Err(abort) = waiter.yield_now(deadline_ns) {
                     return WaitOutcome::Aborted(abort);

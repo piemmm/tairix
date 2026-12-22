@@ -94,6 +94,7 @@ pub mod system;
 pub mod taskbar;
 pub mod tasks;
 pub mod tray;
+pub mod wifi;
 
 #[cfg(test)]
 mod recording_tests;
@@ -127,3 +128,4 @@ pub use system::{SystemAction, SystemPermits, SystemRow};
 pub use taskbar::{Taskbar, TaskbarConfig};
 pub use tasks::{TaskEntry, TaskId, TaskList};
 pub use tray::SwitchboardTray;
+pub use wifi::{WifiAction, WifiPanel, WifiPanelLayout, WifiState};

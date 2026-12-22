@@ -18,13 +18,16 @@
 //!   [`ServiceReport`](tairix_abi::driver::net_ring::ServiceReport)s; and
 //!   [`Notifier`] holds a receive notify the stack's port refused until it
 //!   can be posted.
-//! * `serve` — the freestanding process loop the driver binary hands its
-//!   opened device to: claim a reserved device-channel endpoint, publish the
+//! * `NetChannel` — the channel as one member of a driver's serve loop: it
+//!   holds the device, claims a reserved device-channel endpoint, names the
 //!   [`NETCHAN_NODE_COMPATIBLE`](tairix_abi::driver::net_channel::NETCHAN_NODE_COMPATIBLE)
-//!   hardware-tree node carrying it, and park on
-//!   a wait set over {call endpoint, device interrupt, room for a refused
-//!   notify} for the life of the driver. Compiled only for the bare-metal targets a driver binary is
-//!   built for; the host build carries just the pure handler.
+//!   hardware-tree node the driver publishes for it, and serves its call,
+//!   device and room wakes; `serve` is a plain NIC's whole loop around it,
+//!   parked on a wait set over {call endpoint, device interrupt, room for a
+//!   refused notify} for the life of the driver, and a radio's loop serves it
+//!   beside the control channel that borrows its device. Compiled only for
+//!   the bare-metal targets a driver binary is built for; the host build
+//!   carries just the pure handler.
 //!
 //! # Fail closed
 //!
@@ -46,4 +49,4 @@ pub use server::{Drain, DrainAction, DrainStep, Drained, Masked, NetChannelServe
 #[cfg(target_os = "none")]
 mod serve;
 #[cfg(target_os = "none")]
-pub use serve::serve;
+pub use serve::{serve, NetChannel};

@@ -15,6 +15,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::net::{IpAddr, Ipv4Addr};
 
+use tairix_abi::driver::net::MacAddress;
 use tairix_abi::net_ipc::{
     address_parts, ip_from_parts, ip_network, ipv4_network, NetIfKind, NetInterfaceFactsRecord,
     NetInterfaceStateRecord, NetNeighborRecord, NetNeighborState, NetRouteRecord,
@@ -229,20 +230,14 @@ impl Inventory {
     }
 }
 
-/// The first octet's bit marking an address its owner chose rather than its
-/// maker (IEEE 802 "locally administered").
-const LOCALLY_ADMINISTERED: u8 = 0b10;
-/// The first octet's bit marking a group (multicast) address.
-const GROUP: u8 = 0b01;
-
 /// The identifier the registry assigned `mac` under, or `None` for an address
 /// its owner chose itself (a privacy or virtual-machine address) or a group
 /// address, neither of which names a maker.
 #[must_use]
 pub fn assigned_oui(mac: [u8; 6]) -> Option<u32> {
-    let chosen = mac[0] & LOCALLY_ADMINISTERED != 0;
-    let group = mac[0] & GROUP != 0;
-    (!chosen && !group).then(|| u32::from_be_bytes([0, mac[0], mac[1], mac[2]]))
+    let address = MacAddress::new(mac);
+    (!address.is_local() && !address.is_group())
+        .then(|| u32::from_be_bytes([0, mac[0], mac[1], mac[2]]))
 }
 
 /// A host snapshotted out of the map for the classification pass, so the pass

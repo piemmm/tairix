@@ -19,11 +19,13 @@ use tairix_abi::driver::supply::{IoRail, PowerRail};
 use tairix_abi::driver::timing::{CompletionWait, Delay};
 use tairix_abi::{DriverError, DriverHost, HwNode};
 use tairix_log::{log, Doubling, Event, EventId, Field, FieldValue, Level, Sink};
+use tairix_sdhci::engine::FaultReport;
+use tairix_sdhci::host::WaitEnd;
 use tairix_vcmailbox::{
     query_clock_rate, set_gpio_state, ClockRateQuery, FirmwareClock, MailboxError,
 };
 
-use crate::trace::{FaultReport, Trace, WaitEnd};
+use crate::trace::Trace;
 use crate::{
     wiring, Board, BringUpFault, BringUpStage, CardSupply, Link, SignalVoltage, DMA_DATA_BYTES,
     DMA_TABLE_BYTES,
@@ -64,12 +66,12 @@ pub const TRANSFER_FAILED: EventId = EventId(24_942);
 /// # Capabilities
 ///
 /// As [`wiring::open_discovered`].
-pub fn open(
+pub fn open<'a>(
     host: &dyn DriverHost,
     node: &HwNode,
-    wait: &'static dyn CompletionWait,
-    audit: &'static (dyn Sink + Sync),
-) -> Result<Box<dyn Block>, DriverError> {
+    wait: &'a dyn CompletionWait,
+    audit: &'a (dyn Sink + Sync),
+) -> Result<Box<dyn Block + 'a>, DriverError> {
     let opened = sole_register_window(node.resources())
         .map_err(|error| BringUpFault {
             stage: BringUpStage::MapWindow,
@@ -260,15 +262,15 @@ fn note_failure(audit: &dyn Sink, fault: BringUpFault) {
 /// first recorded and then one each time the count has doubled, so a card that
 /// fails every transfer costs the log a record per doubling rather than one
 /// per transfer.
-pub struct FailureLog {
-    audit: &'static (dyn Sink + Sync),
+pub struct FailureLog<'a> {
+    audit: &'a (dyn Sink + Sync),
     failed: Doubling,
 }
 
-impl FailureLog {
+impl<'a> FailureLog<'a> {
     /// A trail recording on `audit`, nothing failed yet.
     #[must_use]
-    pub const fn new(audit: &'static (dyn Sink + Sync)) -> Self {
+    pub const fn new(audit: &'a (dyn Sink + Sync)) -> Self {
         Self {
             audit,
             failed: Doubling::new(),
@@ -380,8 +382,10 @@ fn report_fields(report: FaultReport) -> [FieldValue<'static>; 3] {
             FieldValue::UnsignedInt(register as u64),
             FieldValue::UnsignedInt(value.into()),
         ],
-        FaultReport::CardStatus(status) => card("card_status", status),
-        FaultReport::CardState(status) => card("card_state", status),
+        FaultReport::Card(status) if status & crate::command::R1_ERRORS != 0 => {
+            card("card_status", status)
+        }
+        FaultReport::Card(status) => card("card_state", status),
         FaultReport::StagingWithheld => [
             FieldValue::Str("staging_withheld"),
             FieldValue::Null,

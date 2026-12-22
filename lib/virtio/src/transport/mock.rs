@@ -11,6 +11,7 @@ use super::{Status, Transport, VirtioError};
 use crate::host::{MockHost, MockMemory};
 use crate::queue::ring_view::RingView;
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
@@ -102,6 +103,12 @@ pub struct MockTransport {
     selected_queue: u16,
     queues: Vec<MockQueue>,
     config: Vec<u8>,
+    /// Changed with every [`Self::set_config`], as a device changes it with
+    /// its configuration.
+    config_generation: u32,
+    /// Readings [`Transport::config_generation`] answers first; see
+    /// [`Self::script_config_generations`].
+    scripted_generations: RefCell<VecDeque<u32>>,
     /// Records of every notify-call (in order), for assertions in
     /// unit tests.
     pub notify_log: RefCell<Vec<u16>>,
@@ -145,6 +152,8 @@ impl MockTransport {
             selected_queue: 0,
             queues,
             config: alloc::vec![0u8; config_len],
+            config_generation: 0,
+            scripted_generations: RefCell::new(VecDeque::new()),
             notify_log: RefCell::new(Vec::new()),
             ack_interrupts: 0,
             synchronous_notify: false,
@@ -189,10 +198,21 @@ impl MockTransport {
         self.synchronous_notify = on;
     }
 
-    /// Overwrite the device-configuration window. Used by `virtio_blk`
-    /// / `virtio_net` unit tests to plant geometry / MAC bytes.
+    /// Overwrite the device-configuration window, as the device changes
+    /// its configuration. Used by `virtio_blk` / `virtio_net` unit tests to
+    /// plant geometry / MAC bytes and to move the link.
     pub fn set_config(&mut self, offset: usize, bytes: &[u8]) {
         self.config[offset..offset + bytes.len()].copy_from_slice(bytes);
+        self.config_generation = self.config_generation.wrapping_add(1);
+    }
+
+    /// Answer the next readings of the configuration generation with
+    /// `readings`, in order, as a device changing its configuration while
+    /// the driver reads it; then answer from the configuration again.
+    pub fn script_config_generations(&mut self, readings: &[u32]) {
+        self.scripted_generations
+            .borrow_mut()
+            .extend(readings.iter().copied());
     }
 
     /// Answer every configuration write with `responder`, replacing any
@@ -569,6 +589,12 @@ impl Transport for MockTransport {
             }
         }
     }
+    fn config_generation(&self) -> u32 {
+        self.scripted_generations
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or(self.config_generation)
+    }
     fn write_config(&mut self, offset: usize, data: &[u8]) {
         for (i, &b) in data.iter().enumerate() {
             if let Some(slot) = offset.checked_add(i).and_then(|at| self.config.get_mut(at)) {
@@ -644,6 +670,9 @@ impl Transport for Rc<RefCell<MockTransport>> {
     fn read_config(&self, offset: usize, buf: &mut [u8]) {
         self.borrow().read_config(offset, buf);
     }
+    fn config_generation(&self) -> u32 {
+        self.borrow().config_generation()
+    }
     fn write_config(&mut self, offset: usize, data: &[u8]) {
         self.borrow_mut().write_config(offset, data);
     }
@@ -714,6 +743,14 @@ mod tests {
         let mut answer = [0u8; 1];
         t.read_config(1, &mut answer);
         assert_eq!(answer, [42]);
+    }
+
+    #[test]
+    fn each_configuration_change_moves_the_generation() {
+        let mut t = MockTransport::new(1, 8, 0, 4);
+        let before = t.config_generation();
+        t.set_config(0, &[1]);
+        assert_ne!(t.config_generation(), before);
     }
 
     #[test]

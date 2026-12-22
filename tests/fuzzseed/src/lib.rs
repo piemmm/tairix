@@ -453,6 +453,7 @@ pub mod asm;
 pub mod compute;
 pub mod firmware;
 pub mod meter;
+pub mod region;
 pub mod registry;
 pub mod scratch;
 pub mod sources;

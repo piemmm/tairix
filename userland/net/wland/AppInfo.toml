@@ -1,0 +1,15 @@
+# Signed-AppInfo manifest source for the `wland` wireless service
+# (plans/WIRELESS.md W9). Discovered by the build's app-bundle composer and
+# planted under /System/Services/.
+#
+# CAP_IPC_BIND_PRIVILEGED binds the reserved wireless rendezvous, CAP_NET_RAW
+# reaches each radio's control channel, CAP_FS_ACCESS reads and replaces the
+# store in its own owner-only directory, and CAP_LOG_EMIT writes its audit
+# records. It holds no CAP_NET_ADMIN — it enforces that against its callers —
+# and no socket, spawn or chown authority.
+id = "os.tairix.wland"
+name = "wland"
+title = "Wireless Service"
+version = "0.1.0"
+kind = "service"
+capabilities = ["CAP_IPC_BIND_PRIVILEGED", "CAP_NET_RAW", "CAP_FS_ACCESS", "CAP_LOG_EMIT"]

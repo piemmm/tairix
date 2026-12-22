@@ -248,6 +248,30 @@ fn replacing_the_groups_keeps_the_cursor_where_it_was() {
 }
 
 #[test]
+fn a_placed_cursor_rests_on_that_row_alone_and_a_missing_place_moves_nothing() {
+    let theme = Theme::light();
+    let mut column = column();
+    let _ = press(&mut column, (0, 0), &theme);
+    column.place_cursor(1, 1);
+    assert_eq!(column.cursor(), Some((1, 1)));
+    assert_eq!(column.groups()[0].focus(), None, "one ring in the column");
+    let focus = column.groups()[1].rows()[1].state().focus;
+    assert!(
+        focus.in_focus_field,
+        "the toggle takes the ring onto itself"
+    );
+    column.place_cursor(1, 2);
+    column.place_cursor(2, 0);
+    assert_eq!(column.cursor(), Some((1, 1)), "no such row, so no move");
+    assert_eq!(key(&mut column, Key::Named(NamedKey::Up), &theme), None);
+    assert_eq!(
+        column.cursor(),
+        Some((1, 0)),
+        "the keyboard goes on from it"
+    );
+}
+
+#[test]
 fn the_cursor_is_revealed_with_its_plate_where_that_fits() {
     let theme = Theme::light();
     let mut column = column();

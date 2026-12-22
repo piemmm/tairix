@@ -72,7 +72,9 @@ crate, which re-exports `VirtioNet` from here.
 ## Test surface
 
 `cargo test -p tairix-virtio-net` drives the engine against the
-`lib/virtio` `MockTransport`/`MockHost`: `open` reads the MAC, TX/RX
+`lib/virtio` `MockTransport`/`MockHost`: `open` takes the address a
+device names, a local one from a device naming none, and refuses one no
+interface has; TX/RX
 frame-ring round-trips, runt/oversize/corrupt-slot handling, the
 non-blocking transmit doorbell (it never waits on the device) and its
 single-staging back-pressure, `BufferClass::Sensitive` scrubbing, the

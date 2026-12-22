@@ -102,9 +102,13 @@ nothing from here: the rule for a hidden character it needs is `lib/visible`'s.
 * `seconds` — the decimal-seconds operand a network tool's timing option takes
   (`parse_seconds`), as nanoseconds, bounded to `MAX_SECONDS`.
 * `secret` — erasing secret bytes so the optimiser cannot delete the erasure
-  (`wipe`, `wipe_with`), and the buffers that erase themselves when dropped
+  (`wipe`, `wipe_with`), the buffers that erase themselves when dropped
   (`Wiped<N>`, and `WipedBuf` of bytes or characters, which never grows past
-  its block).
+  its block), and whether a file may hold a secret read for its caller
+  (`secret_file_admissible`: a regular file of the caller's own that no one
+  else may read or write, `SecretFileRefusal` saying why not).
+* `sentence` — a service's wording, written lower-case without the full
+  stop, made a sentence of its own for an alert's detail or a notice.
 * `size` — the GNU coreutils size vocabulary: `-B`/`--block-size` parsing
   (`SizeScale`), ceiling block scaling (`blocks_ceil`), GNU's human-readable
   sizes rounded up (`format_human`), and the desktop's prose rendering

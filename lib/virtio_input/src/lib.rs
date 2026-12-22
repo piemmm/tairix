@@ -157,6 +157,12 @@ mod wire {
     /// Byte length of `struct virtio_input_absinfo`: `min`, `max`, `fuzz`,
     /// `flat`, `res`, each a 32-bit little-endian word.
     pub const ABS_INFO_LEN: usize = 20;
+    /// `min` within `struct virtio_input_absinfo`.
+    pub const ABS_INFO_MIN: usize = 0;
+    /// `max` within it.
+    pub const ABS_INFO_MAX: usize = 4;
+    /// `res` within it.
+    pub const ABS_INFO_RES: usize = 16;
 
     /// `EV_ABS` — an absolute axis.
     pub const EV_ABS: u16 = 0x03;

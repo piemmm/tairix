@@ -509,18 +509,21 @@ fn next_byte(input: &mut impl Read) -> core::result::Result<Option<u8>, Errno> {
 }
 
 /// Read a secret — a password — as one edited line from standard input with
-/// the console's echo off, then end on standard error the line the user's
-/// unechoed Return left open. Nothing is read unless echo could be turned off,
-/// and a line the input ended before its terminator is refused.
+/// the console's echo off, asking with `prompt` on standard error only once
+/// echo is off, so nothing typed after it shows is echoed; then end on
+/// standard error the line the user's unechoed Return left open. Nothing is
+/// read, and no prompt shown, unless echo could be turned off, and a line the
+/// input ended before its terminator is refused.
 ///
 /// # Errors
 ///
 /// [`SecretRefusal`]; a refused read leaves `buf` erased.
-pub fn read_secret(buf: &mut [u8]) -> core::result::Result<usize, SecretRefusal> {
+pub fn read_secret(prompt: &str, buf: &mut [u8]) -> core::result::Result<usize, SecretRefusal> {
     let toggled = crate::set_input_mode(InputMode::Secret);
     if toggled < 0 {
         return Err(SecretRefusal::NoTerminal(Errno::from_syscall(toggled)));
     }
+    let _ = Write::write_all(&mut Stderr, prompt.as_bytes());
     let read = read_edited_line(&mut Stdin, buf);
     // Restoring the interactive default cannot expose what was read.
     let _ = crate::set_input_mode(InputMode::Cooked);
@@ -535,10 +538,10 @@ pub fn read_secret(buf: &mut [u8]) -> core::result::Result<usize, SecretRefusal>
     Err(refusal)
 }
 
-/// Write `prompt` to standard error, so redirected output carries none of
-/// it, then read a password of at most
+/// Read a password of at most
 /// [`MAX_PASSWORD_LEN`](tairix_abi::account::MAX_PASSWORD_LEN) bytes as
-/// [`read_secret`] does, into a buffer erased when it drops.
+/// [`read_secret`] does, asking with `prompt` on standard error so
+/// redirected output carries none of it, into a buffer erased when it drops.
 ///
 /// # Errors
 ///
@@ -549,8 +552,7 @@ pub fn ask_secret(prompt: &str) -> core::result::Result<WipedBuf, SecretRefusal>
     let slot = secret
         .extend_zeroed(most)
         .ok_or(SecretRefusal::OutOfMemory)?;
-    let _ = Write::write_all(&mut Stderr, prompt.as_bytes());
-    let len = read_secret(slot)?;
+    let len = read_secret(prompt, slot)?;
     secret.truncate(len);
     Ok(secret)
 }
@@ -1015,7 +1017,7 @@ mod tests {
         seam::arm_script(&[refusal(Errno::PermissionDenied)], 0);
         let mut buf = [0u8; 4];
         assert_eq!(
-            read_secret(&mut buf),
+            read_secret("", &mut buf),
             Err(SecretRefusal::NoTerminal(Errno::PermissionDenied))
         );
         let calls = seam::calls();
@@ -1043,7 +1045,7 @@ mod tests {
         // Two bytes are read, then the input ends before any Return.
         seam::arm_script(&[0, 1, 1, 0, 0, 1], 0);
         let mut buf = [0xAAu8; 4];
-        assert_eq!(read_secret(&mut buf), Err(SecretRefusal::Ended));
+        assert_eq!(read_secret("", &mut buf), Err(SecretRefusal::Ended));
         assert_eq!(buf, [0; 4]);
         let calls = seam::calls();
         assert_eq!(calls.len(), 6, "{calls:?}");
@@ -1062,7 +1064,7 @@ mod tests {
         seam::arm_script(&[0, refusal(Errno::PermissionDenied), 0, 1], 0);
         let mut buf = [0xAAu8; 4];
         assert_eq!(
-            read_secret(&mut buf),
+            read_secret("", &mut buf),
             Err(SecretRefusal::Unread(Errno::PermissionDenied))
         );
         assert_eq!(buf, [0; 4]);
@@ -1075,25 +1077,41 @@ mod tests {
     fn a_secret_longer_than_its_buffer_is_refused_and_erased() {
         seam::arm_script(&[0, 1, 1, 1, 0, 1], 0);
         let mut buf = [0xAAu8; 2];
-        assert_eq!(read_secret(&mut buf), Err(SecretRefusal::TooLong));
+        assert_eq!(read_secret("", &mut buf), Err(SecretRefusal::TooLong));
         assert_eq!(buf, [0; 2]);
         assert_console_restored(&seam::calls());
     }
 
     #[test]
-    fn a_secret_is_asked_for_on_standard_error_before_echo_goes_off() {
-        let prompt = "Password: ";
-        seam::arm_script(&[prompt.len() as u64, refusal(Errno::PermissionDenied)], 0);
+    fn no_secret_is_asked_for_where_echo_cannot_go_off() {
+        seam::arm_script(&[refusal(Errno::PermissionDenied)], 0);
         assert_eq!(
-            ask_secret(prompt).map(|secret| secret.len()),
+            ask_secret("Password: ").map(|secret| secret.len()),
             Err(SecretRefusal::NoTerminal(Errno::PermissionDenied))
         );
         let calls = seam::calls();
-        assert_eq!(calls.len(), 2, "{calls:?}");
-        assert_eq!(calls[0].0, crate::NUM_STREAM_WRITE);
-        assert_eq!(calls[0].1[0], u64::from(STDERR));
-        assert_eq!(calls[0].1[2], prompt.len() as u64);
-        assert_eq!(calls[1].0, crate::NUM_STREAM_INPUT_MODE);
+        assert_eq!(
+            calls.len(),
+            1,
+            "no prompt for a secret never read: {calls:?}"
+        );
+        assert_eq!(calls[0].0, crate::NUM_STREAM_INPUT_MODE);
+    }
+
+    #[test]
+    fn the_prompt_shows_on_standard_error_once_echo_is_off() {
+        let prompt = "Password: ";
+        seam::arm_script(&[0, prompt.len() as u64, 0, 0, 1], 0);
+        assert_eq!(
+            ask_secret(prompt).map(|secret| secret.len()),
+            Err(SecretRefusal::Ended)
+        );
+        let calls = seam::calls();
+        assert_eq!(calls[0].0, crate::NUM_STREAM_INPUT_MODE);
+        assert_eq!(calls[0].1[1], input_mode(InputMode::Secret));
+        assert_eq!(calls[1].0, crate::NUM_STREAM_WRITE);
+        assert_eq!(calls[1].1[0], u64::from(STDERR));
+        assert_eq!(calls[1].1[2], prompt.len() as u64);
     }
 
     #[test]

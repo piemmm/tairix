@@ -38,7 +38,8 @@ use tairix_wm::{Compositor, Corners, Point, PointerCatch, Rect, Scale, Surface, 
 
 /// Presents a taskbar, its program-library popup, its hover window picker,
 /// the notification popover, the Switchboard capsule's instrument readout,
-/// the volume panel and the network readout as window-manager windows.
+/// the volume panel, the network readout and the Wi-Fi panel as
+/// window-manager windows.
 ///
 /// Build one with [`TaskbarPresenter::new`], then call
 /// [`present`](Self::present) whenever the taskbar's model or the active theme
@@ -56,6 +57,7 @@ pub struct TaskbarPresenter {
     readout: Option<WindowId>,
     sound: Option<WindowId>,
     network: Option<WindowId>,
+    wifi: Option<WindowId>,
     /// The density the surfaces on screen were laid out at, so a runtime
     /// DPI change is caught even though it never touches the taskbar
     /// model that drives the repaint latch.
@@ -79,6 +81,7 @@ impl TaskbarPresenter {
             readout: None,
             sound: None,
             network: None,
+            wifi: None,
             presented_scale: None,
             owed: TaskbarRepaint::NONE,
         }
@@ -150,6 +153,7 @@ impl TaskbarPresenter {
             self.readout,
             self.sound,
             self.network,
+            self.wifi,
         ]
         .into_iter()
         .flatten()
@@ -259,6 +263,11 @@ impl TaskbarPresenter {
         {
             self.owed.network.merge(owed.network);
         }
+        if due(&owed.wifi, self.wifi)
+            && !self.present_wifi(compositor, renderer, taskbar, scale, artwork, &owed.wifi)
+        {
+            self.owed.wifi.merge(owed.wifi);
+        }
     }
 
     /// Remove the bar, popup, picker, and popover windows from `compositor`
@@ -267,6 +276,9 @@ impl TaskbarPresenter {
     pub fn teardown(&mut self, compositor: &mut Compositor) {
         self.presented_scale = None;
         self.owed = TaskbarRepaint::NONE;
+        if let Some(id) = self.wifi.take() {
+            compositor.remove(id);
+        }
         if let Some(id) = self.network.take() {
             compositor.remove(id);
         }
@@ -379,7 +391,7 @@ impl TaskbarPresenter {
             (origin, (layout.panel.width, layout.panel.height)),
             owed,
             Look::popover(layout.corner_radius, taskbar.theme().backdrop_blur()),
-            |surface, rects| renderer.paint_library(taskbar, scale, surface, rects),
+            |surface, rects| renderer.paint_library(taskbar, &layout, scale, surface, rects),
         );
         if let Some(id) = placed {
             compositor.set_opacity(id, opacity);
@@ -409,27 +421,15 @@ impl TaskbarPresenter {
         scale: Scale,
         owed: &Repaint,
     ) -> bool {
-        let Some(layout) = taskbar.picker_layout(scale) else {
-            if let Some(id) = self.picker.take() {
-                compositor.remove(id);
-            }
-            return true;
-        };
-        let placed = place(
+        present_popover(
+            &mut self.picker,
             compositor,
-            self.picker,
-            (
-                layout.panel.origin,
-                (layout.panel.width, layout.panel.height),
-            ),
+            taskbar,
+            taskbar.picker_layout(scale),
+            |layout| (layout.panel, layout.corner_radius),
             owed,
-            Look::popover(layout.corner_radius, taskbar.theme().backdrop_blur()),
-            |surface, rects| renderer.paint_picker(taskbar, scale, surface, rects),
-        );
-        if let Some(id) = placed {
-            self.picker = Some(id);
-        }
-        placed.is_some()
+            |layout, surface, rects| renderer.paint_picker(taskbar, layout, scale, surface, rects),
+        )
     }
 
     /// Present the notification popover while any notification is raised, or
@@ -451,27 +451,17 @@ impl TaskbarPresenter {
         scale: Scale,
         owed: &Repaint,
     ) -> bool {
-        let Some(layout) = taskbar.notifications_layout(scale) else {
-            if let Some(id) = self.notifications.take() {
-                compositor.remove(id);
-            }
-            return true;
-        };
-        let placed = place(
+        present_popover(
+            &mut self.notifications,
             compositor,
-            self.notifications,
-            (
-                layout.panel.origin,
-                (layout.panel.width, layout.panel.height),
-            ),
+            taskbar,
+            taskbar.notifications_layout(scale),
+            |layout| (layout.panel, layout.corner_radius),
             owed,
-            Look::popover(layout.corner_radius, taskbar.theme().backdrop_blur()),
-            |surface, rects| renderer.paint_notifications(taskbar, scale, surface, rects),
-        );
-        if let Some(id) = placed {
-            self.notifications = Some(id);
-        }
-        placed.is_some()
+            |layout, surface, rects| {
+                renderer.paint_notifications(taskbar, layout, scale, surface, rects);
+            },
+        )
     }
 
     /// Present the Switchboard capsule's instrument readout while it is
@@ -493,27 +483,17 @@ impl TaskbarPresenter {
         scale: Scale,
         owed: &Repaint,
     ) -> bool {
-        let Some(layout) = taskbar.tray_readout_layout(scale) else {
-            if let Some(id) = self.readout.take() {
-                compositor.remove(id);
-            }
-            return true;
-        };
-        let placed = place(
+        present_popover(
+            &mut self.readout,
             compositor,
-            self.readout,
-            (
-                layout.panel.origin,
-                (layout.panel.width, layout.panel.height),
-            ),
+            taskbar,
+            taskbar.tray_readout_layout(scale),
+            |layout| (layout.panel, layout.corner_radius),
             owed,
-            Look::popover(layout.corner_radius, taskbar.theme().backdrop_blur()),
-            |surface, rects| renderer.paint_tray_readout(taskbar, scale, surface, rects),
-        );
-        if let Some(id) = placed {
-            self.readout = Some(id);
-        }
-        placed.is_some()
+            |layout, surface, rects| {
+                renderer.paint_tray_readout(taskbar, layout, scale, surface, rects);
+            },
+        )
     }
 
     /// Present the volume panel while it is open beside the volume signal, or
@@ -526,27 +506,39 @@ impl TaskbarPresenter {
         scale: Scale,
         owed: &Repaint,
     ) -> bool {
-        let Some(layout) = taskbar.sound_layout(scale) else {
-            if let Some(id) = self.sound.take() {
-                compositor.remove(id);
-            }
-            return true;
-        };
-        let placed = place(
+        present_popover(
+            &mut self.sound,
             compositor,
-            self.sound,
-            (
-                layout.panel.origin,
-                (layout.panel.width, layout.panel.height),
-            ),
+            taskbar,
+            taskbar.sound_layout(scale),
+            |layout| (layout.panel, layout.corner_radius),
             owed,
-            Look::popover(layout.corner_radius, taskbar.theme().backdrop_blur()),
-            |surface, rects| renderer.paint_sound(taskbar, scale, surface, rects),
-        );
-        if let Some(id) = placed {
-            self.sound = Some(id);
-        }
-        placed.is_some()
+            |layout, surface, rects| renderer.paint_sound(taskbar, layout, scale, surface, rects),
+        )
+    }
+
+    /// Present the Wi-Fi panel while it is open beside the network signal, or
+    /// remove it once closed. Fails closed like the others.
+    fn present_wifi(
+        &mut self,
+        compositor: &mut Compositor,
+        renderer: &mut TaskbarRenderer,
+        taskbar: &Taskbar,
+        scale: Scale,
+        artwork: &mut dyn IconArtwork,
+        owed: &Repaint,
+    ) -> bool {
+        present_popover(
+            &mut self.wifi,
+            compositor,
+            taskbar,
+            taskbar.wifi_layout(scale),
+            |layout| (layout.panel, layout.corner_radius),
+            owed,
+            |layout, surface, rects| {
+                renderer.paint_wifi(taskbar, layout, scale, artwork, surface, rects);
+            },
+        )
     }
 
     /// Present the network readout while the pointer holds it open, or remove
@@ -559,28 +551,53 @@ impl TaskbarPresenter {
         scale: Scale,
         owed: &Repaint,
     ) -> bool {
-        let Some(layout) = taskbar.network_readout_layout(scale) else {
-            if let Some(id) = self.network.take() {
-                compositor.remove(id);
-            }
-            return true;
-        };
-        let placed = place(
+        present_popover(
+            &mut self.network,
             compositor,
-            self.network,
-            (
-                layout.panel.origin,
-                (layout.panel.width, layout.panel.height),
-            ),
+            taskbar,
+            taskbar.network_readout_layout(scale),
+            |layout| (layout.panel, layout.corner_radius),
             owed,
-            Look::popover(layout.corner_radius, taskbar.theme().backdrop_blur()),
-            |surface, rects| renderer.paint_network_readout(taskbar, scale, surface, rects),
-        );
-        if let Some(id) = placed {
-            self.network = Some(id);
-        }
-        placed.is_some()
+            |layout, surface, rects| {
+                renderer.paint_network_readout(taskbar, layout, scale, surface, rects);
+            },
+        )
     }
+}
+
+/// Present a popover laid out as `layout` — its panel and corner radius as
+/// `frame` reads them — in the window `slot` holds, painted by `paint` from
+/// that one layout, or remove that window once there is no layout. Fails
+/// closed like the others: a render whose surface cannot be allocated leaves
+/// the existing window untouched.
+fn present_popover<L>(
+    slot: &mut Option<WindowId>,
+    compositor: &mut Compositor,
+    taskbar: &Taskbar,
+    layout: Option<L>,
+    frame: impl FnOnce(&L) -> (Rect, u32),
+    owed: &Repaint,
+    paint: impl FnOnce(&L, &mut Surface, &[Rect]),
+) -> bool {
+    let Some(layout) = layout else {
+        if let Some(id) = slot.take() {
+            compositor.remove(id);
+        }
+        return true;
+    };
+    let (panel, radius) = frame(&layout);
+    let placed = place(
+        compositor,
+        *slot,
+        (panel.origin, (panel.width, panel.height)),
+        owed,
+        Look::popover(radius, taskbar.theme().backdrop_blur()),
+        |surface, rects| paint(&layout, surface, rects),
+    );
+    if let Some(id) = placed {
+        *slot = Some(id);
+    }
+    placed.is_some()
 }
 
 /// Whether a chrome surface is due a present: it owes pixels, or it has no

@@ -79,12 +79,9 @@ impl UnlockAsk {
     /// memory holds it.
     #[must_use]
     pub fn new(ticket: Ticket, password: &str) -> Option<Self> {
-        let mut held = WipedBuf::with_capacity(password.len()).ok()?;
-        held.extend_zeroed(password.len())?
-            .copy_from_slice(password.as_bytes());
         Some(Self {
             ticket,
-            password: held,
+            password: WipedBuf::copied(password.as_bytes())?,
         })
     }
 

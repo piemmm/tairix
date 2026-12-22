@@ -5,9 +5,11 @@
 use super::*;
 use crate::iface::AddrError;
 use crate::tcp::{SeqNumber, TcpFlags, TcpOptions};
-use crate::test_support::temp_source;
+use crate::test_support::random_source;
 use alloc::collections::VecDeque;
-use tairix_abi::driver::net::{McastFilter, ETHERNET_HEADER_LEN as LINK_HEADER};
+use tairix_abi::driver::net::{
+    Attachment, LinkMedium, McastFilter, ETHERNET_HEADER_LEN as LINK_HEADER,
+};
 
 const KEY: HashSeed = HashSeed::from_words(0x4c4f_4f50_0000_0001, 0x4c4f_4f50_0000_0002);
 const NIC_MAC: MacAddress = MacAddress([0x02, 0xAA, 0, 0, 0, 0x01]);
@@ -26,6 +28,9 @@ fn t(secs: i64) -> Duration64 {
 fn loopback() -> Stack {
     let facts = DeviceFacts {
         mac: MacAddress([0; 6]),
+        medium: LinkMedium::Ethernet,
+        permanent: MacAddress([0; 6]),
+        attachment: Attachment::default(),
         mtu: DeviceFacts::MAX_MTU,
         link: LinkState::Up,
         offloads: NetOffloads::empty(),
@@ -33,15 +38,18 @@ fn loopback() -> Stack {
         max_tx_frame: DeviceFacts::MAX_MTU + LINK_HEADER,
         multicast_filter: McastFilter::Unfiltered,
     };
-    let mut config = StackConfig::new(facts, [0; 8], 7, KEY);
+    let mut config = StackConfig::new(facts, [0; 8], KEY);
     config.iface = IfaceConfig::loopback();
-    Stack::new(&config, temp_source(), t(0)).expect("valid facts")
+    Stack::new(&config, random_source(), t(0)).expect("valid facts")
 }
 
 /// An ordinary interface holding `OWN_V4`, its link-local preferred.
 fn nic() -> Stack {
     let facts = DeviceFacts {
         mac: NIC_MAC,
+        medium: LinkMedium::Ethernet,
+        permanent: NIC_MAC,
+        attachment: Attachment::default(),
         mtu: 1500,
         link: LinkState::Up,
         offloads: NetOffloads::empty(),
@@ -50,8 +58,8 @@ fn nic() -> Stack {
         multicast_filter: McastFilter::Unfiltered,
     };
     let mut stack = Stack::new(
-        &StackConfig::new(facts, NIC_IID, 7, KEY),
-        temp_source(),
+        &StackConfig::new(facts, NIC_IID, KEY),
+        random_source(),
         t(0),
     )
     .expect("valid facts");
@@ -291,7 +299,7 @@ fn the_loopback_interface_takes_its_addresses_back_when_a_family_returns() {
 
 #[test]
 fn only_the_loopback_interface_holds_loopback_addresses() {
-    let mut ordinary = Iface::new(&IfaceConfig::new(NIC_IID), temp_source(), t(0));
+    let mut ordinary = Iface::new(&IfaceConfig::new(NIC_IID), random_source(), t(0));
     assert_eq!(
         ordinary.set_ipv4(Ipv4Addr::LOCALHOST, 8),
         Err(AddrError::NotUnicast)
@@ -300,7 +308,7 @@ fn only_the_loopback_interface_holds_loopback_addresses() {
         ordinary.add_ipv6_static(Ipv6Addr::LOCALHOST, 128, t(0)),
         Err(AddrError::NotUnicast)
     );
-    let mut lo = Iface::new(&IfaceConfig::loopback(), temp_source(), t(0));
+    let mut lo = Iface::new(&IfaceConfig::loopback(), random_source(), t(0));
     assert!(!lo.remove_ipv6(LOOPBACK_V6.0), "the loopback address stays");
     assert!(lo.is_loopback() && !ordinary.is_loopback());
 }

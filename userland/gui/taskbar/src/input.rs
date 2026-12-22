@@ -5,9 +5,12 @@
 //! is hit-tested against the bar's computed [`BarLayout`](crate::BarLayout)
 //! and drives the model — opening the program-library popup, or performing
 //! a running application's default action.
-//! A press on a status signal or on the clock is claimed
-//! but inert (both are live readouts, not action targets), and a press on an
-//! open notification popover dismisses the card it lands on.
+//! A press on the volume signal opens its panel, one on the network signal
+//! the Wi-Fi panel while there is a radio, and one on the screen-recording
+//! indicator stops the recording; a press on any other status signal or on
+//! the clock is claimed but inert (both are live readouts, not action
+//! targets), and a press on an open notification popover dismisses the card
+//! it lands on.
 //!
 //! It is the taskbar counterpart of the window manager's input router, and it
 //! consumes the **same** shared [`tairix_input`] event vocabulary, so the
@@ -90,22 +93,25 @@
 use tairix_abi::switchboard_ipc::CommandSection;
 use tairix_abi::window_ipc::{AppBarClick, AppMenuItemId, SlotPress};
 use tairix_abi::{PowerAction, ProcId};
-use tairix_controls::{damage, TraySignalAction};
-use tairix_geometry::{Point, Rect, Scale};
+use tairix_controls::damage::{self, Repaint};
+use tairix_controls::TraySignalAction;
+use tairix_geometry::{Point, Rect, Region, Scale};
 use tairix_input::{InputEvent, PointerButton, PointerFocus};
 use tairix_proglib::{Edit, EntryId};
 
 use crate::layout::Hit;
 use crate::library::{PopupOutcome, Routing};
 use crate::menu::MenuRequest;
+use crate::network::NETWORK_SIGNAL;
 use crate::notifications::SCREEN_RECORDING_SIGNAL;
 use crate::picker::{
     slot_has_picker, PickerEntry, WindowPicker, PICKER_CLOSE_GRACE_NS, PICKER_OPEN_DELAY_NS,
 };
 use crate::repaint::TaskbarRepaint;
-use crate::sound::{PanelOutcome, SoundAction, VOLUME_SIGNAL};
+use crate::sound::{PanelOutcome, SoundAction, SoundPanelLayout, VOLUME_SIGNAL};
 use crate::taskbar::Taskbar;
 use crate::tasks::TaskId;
+use crate::wifi::{Opened, WifiAction, WifiPanelLayout};
 
 /// How long a primary press on the Switchboard capsule must be held before
 /// it resolves as a long press (opening Recovery) rather than a quick click
@@ -130,6 +136,10 @@ pub enum TaskbarResponse {
     /// The volume panel asks the embedder to change the default sink's
     /// controls.
     Sound(SoundAction),
+    /// The Wi-Fi panel asks the embedder to act on the radio: scan, turn it
+    /// on or off, leave or join a network, or open Settings at Wi-Fi. The bar
+    /// changes nothing itself.
+    Wifi(WifiAction),
     /// The program-library popup closed without launching anything — the
     /// Library button toggled it shut, a press outside dismissed it, or
     /// `Escape` was pressed.
@@ -493,11 +503,8 @@ impl TaskbarInput {
                 }
             }
         }
-        if taskbar.library().is_open() {
-            return self.route_to_popup(event, taskbar, scale);
-        }
-        if taskbar.sound().is_open() {
-            return self.route_to_sound(event, taskbar, scale);
+        if let Some(response) = self.route_to_open(event, taskbar, scale) {
+            return response;
         }
         // The picker is non-modal too, and takes a press that lands on it
         // before the bar beneath does: choosing a window is what a press on
@@ -594,12 +601,27 @@ impl TaskbarInput {
     /// where the last real event left it, since a cancel carries no time.
     pub fn cancel_press(&mut self, taskbar: &mut Taskbar, scale: Scale) {
         self.capsule_press = None;
-        if taskbar.library().is_open() {
-            let _ = self.route_to_popup(InputEvent::PointerCancelled, taskbar, scale);
-        } else if taskbar.sound().is_open() {
-            let _ = self.route_to_sound(InputEvent::PointerCancelled, taskbar, scale);
-        }
+        let _ = self.route_to_open(InputEvent::PointerCancelled, taskbar, scale);
         let _ = taskbar.scroll_picker(&InputEvent::PointerCancelled, self.pointer, scale);
+    }
+
+    /// Route `event` to the popup or panel open over the bar, which takes the
+    /// whole stream while it is open; `None` while none is.
+    fn route_to_open(
+        &mut self,
+        event: InputEvent,
+        taskbar: &mut Taskbar,
+        scale: Scale,
+    ) -> Option<TaskbarResponse> {
+        if taskbar.library().is_open() {
+            Some(self.route_to_popup(event, taskbar, scale))
+        } else if taskbar.sound().is_open() {
+            Some(self.route_to_panel::<SoundRoute>(event, taskbar, scale))
+        } else if taskbar.wifi().is_open() {
+            Some(self.route_to_panel::<WifiRoute>(event, taskbar, scale))
+        } else {
+            None
+        }
     }
 
     /// Step a press held on an open popup's scrollbar whose repeat is due at
@@ -666,26 +688,31 @@ impl TaskbarInput {
                 TaskbarResponse::OpenLibrary
             }
             Hit::App(index) => Self::activate_app(taskbar, index),
-            // The volume signal opens its panel and the screen-recording
-            // indicator stops the recording. Every other status signal and
-            // the clock are live readouts, not action targets: the press is
-            // claimed so it never falls through to the window beneath, but it
-            // does nothing. The clock's menu is a secondary press's to ask
-            // for (`press_secondary`) — a left click that pops a menu up is a
-            // menu nobody asked for.
+            // The volume signal opens its panel, the network signal the Wi-Fi
+            // panel while there is a radio, and the screen-recording indicator
+            // stops the recording. Every other status signal and the clock are
+            // live readouts, not action targets: the press is claimed so it
+            // never falls through to the window beneath, but it does nothing.
+            // The clock's menu is a secondary press's to ask for
+            // (`press_secondary`) — a left click that pops a menu up is a menu
+            // nobody asked for.
             Hit::Notification(slot) => {
                 let signal = taskbar
                     .notifications()
                     .signals()
                     .get(slot)
                     .map(|signal| signal.id);
-                if signal == Some(VOLUME_SIGNAL) {
-                    taskbar.open_sound();
-                }
-                if signal == Some(SCREEN_RECORDING_SIGNAL) {
-                    TaskbarResponse::StopScreenRecording
-                } else {
-                    TaskbarResponse::Ignored
+                match signal {
+                    Some(VOLUME_SIGNAL) => {
+                        taskbar.open_sound();
+                        TaskbarResponse::Ignored
+                    }
+                    Some(NETWORK_SIGNAL) => match taskbar.open_wifi() {
+                        Opened::Scanning(scan) => TaskbarResponse::Wifi(scan),
+                        Opened::Open | Opened::No => TaskbarResponse::Ignored,
+                    },
+                    Some(SCREEN_RECORDING_SIGNAL) => TaskbarResponse::StopScreenRecording,
+                    _ => TaskbarResponse::Ignored,
                 }
             }
             Hit::Clock => TaskbarResponse::Ignored,
@@ -1111,17 +1138,17 @@ impl TaskbarInput {
         TaskbarResponse::Ignored
     }
 
-    /// Route one event to the open volume panel, which takes the whole
-    /// stream while it is open: a press on its signal or outside it closes
-    /// it, and what its controls report is asked of the embedder.
-    fn route_to_sound(
+    /// Route one event to the open panel `P`, which takes the whole stream
+    /// while it is open: a press on a status signal or outside it closes it,
+    /// and what its controls report is asked of the embedder.
+    fn route_to_panel<P: StatusPanel>(
         &mut self,
         event: InputEvent,
         taskbar: &mut Taskbar,
         scale: Scale,
     ) -> TaskbarResponse {
-        let Some(layout) = taskbar.sound_layout(scale) else {
-            taskbar.close_sound();
+        let Some(layout) = P::layout(taskbar, scale) else {
+            P::close(taskbar);
             return TaskbarResponse::Ignored;
         };
         if matches!(event, InputEvent::PointerPressed { .. })
@@ -1130,37 +1157,22 @@ impl TaskbarInput {
                 Some(Hit::Notification(_))
             )
         {
-            taskbar.close_sound();
+            P::close(taskbar);
             return TaskbarResponse::Ignored;
         }
-        // The panel owes its whole plate on any change, so what its controls
-        // report ends here.
         let mut reported = damage::sink();
-        let (panel, theme) = taskbar.sound_routing_mut();
-        let outcome = match event {
-            InputEvent::KeyPressed { key, .. } => panel.on_key(key, &layout, &mut reported),
-            InputEvent::KeyReleased { .. } => PanelOutcome::Ignored,
-            ref pointer_event => panel.on_pointer(
-                pointer_event,
-                self.pointer,
-                &layout,
-                scale,
-                theme,
-                &mut reported,
-            ),
-        };
+        let outcome = P::feed(taskbar, &event, self.pointer, &layout, scale, &mut reported);
+        taskbar.owe(P::account, &reported, P::panel(&layout));
         match outcome {
-            PanelOutcome::Ignored => TaskbarResponse::Ignored,
-            PanelOutcome::Changed => {
-                taskbar.request_repaint(TaskbarRepaint::SOUND);
-                TaskbarResponse::Ignored
-            }
+            PanelOutcome::Ignored | PanelOutcome::Changed => TaskbarResponse::Ignored,
             PanelOutcome::Act(action) => {
-                taskbar.request_repaint(TaskbarRepaint::SOUND);
-                TaskbarResponse::Sound(action)
+                if !P::stays_open(&action) {
+                    P::close(taskbar);
+                }
+                P::response(action)
             }
             PanelOutcome::Dismiss => {
-                taskbar.close_sound();
+                P::close(taskbar);
                 TaskbarResponse::Ignored
             }
         }
@@ -1232,7 +1244,7 @@ impl TaskbarInput {
                 &mut reported,
             );
         }
-        taskbar.owe_library(&reported, &layout);
+        taskbar.owe(|repaint| &mut repaint.library, &reported, layout.panel);
         match outcome {
             PopupOutcome::Ignored | PopupOutcome::Changed => TaskbarResponse::Ignored,
             PopupOutcome::Launch(entry) => {
@@ -1257,5 +1269,140 @@ impl TaskbarInput {
                 TaskbarResponse::LibraryDismissed
             }
         }
+    }
+}
+
+/// A panel a status signal opens, which takes the whole input stream while it
+/// is open.
+trait StatusPanel {
+    /// What its controls ask of the embedder.
+    type Action;
+    /// Where its parts are.
+    type Layout;
+    /// Its surface's account of the pixels it owes.
+    fn account(repaint: &mut TaskbarRepaint) -> &mut Repaint;
+    /// Where it stands on screen, laid out as `layout`.
+    fn panel(layout: &Self::Layout) -> Rect;
+    /// Where its parts are while it is open.
+    fn layout(taskbar: &Taskbar, scale: Scale) -> Option<Self::Layout>;
+    /// Take it down.
+    fn close(taskbar: &mut Taskbar);
+    /// Feed it `event`, the pointer at `pointer`.
+    fn feed(
+        taskbar: &mut Taskbar,
+        event: &InputEvent,
+        pointer: Point,
+        layout: &Self::Layout,
+        scale: Scale,
+        damage: &mut Region,
+    ) -> PanelOutcome<Self::Action>;
+    /// Whether it stays open once `action` is asked.
+    fn stays_open(action: &Self::Action) -> bool;
+    /// What `action` asks of the embedder.
+    fn response(action: Self::Action) -> TaskbarResponse;
+}
+
+/// The volume panel.
+struct SoundRoute;
+
+impl StatusPanel for SoundRoute {
+    type Action = SoundAction;
+    type Layout = SoundPanelLayout;
+
+    fn account(repaint: &mut TaskbarRepaint) -> &mut Repaint {
+        &mut repaint.sound
+    }
+
+    fn panel(layout: &SoundPanelLayout) -> Rect {
+        layout.panel
+    }
+
+    fn layout(taskbar: &Taskbar, scale: Scale) -> Option<SoundPanelLayout> {
+        taskbar.sound_layout(scale)
+    }
+
+    fn close(taskbar: &mut Taskbar) {
+        taskbar.close_sound();
+    }
+
+    fn feed(
+        taskbar: &mut Taskbar,
+        event: &InputEvent,
+        pointer: Point,
+        layout: &SoundPanelLayout,
+        scale: Scale,
+        damage: &mut Region,
+    ) -> PanelOutcome<SoundAction> {
+        let (panel, theme) = taskbar.sound_routing_mut();
+        match *event {
+            InputEvent::KeyPressed { key, .. } => panel.on_key(key, layout, damage),
+            InputEvent::KeyReleased { .. } => PanelOutcome::Ignored,
+            ref pointer_event => {
+                panel.on_pointer(pointer_event, pointer, layout, scale, theme, damage)
+            }
+        }
+    }
+
+    fn stays_open(_: &SoundAction) -> bool {
+        true
+    }
+
+    fn response(action: SoundAction) -> TaskbarResponse {
+        TaskbarResponse::Sound(action)
+    }
+}
+
+/// The Wi-Fi panel.
+struct WifiRoute;
+
+impl StatusPanel for WifiRoute {
+    type Action = WifiAction;
+    type Layout = WifiPanelLayout;
+
+    fn account(repaint: &mut TaskbarRepaint) -> &mut Repaint {
+        &mut repaint.wifi
+    }
+
+    fn panel(layout: &WifiPanelLayout) -> Rect {
+        layout.panel
+    }
+
+    fn layout(taskbar: &Taskbar, scale: Scale) -> Option<WifiPanelLayout> {
+        taskbar.wifi_layout(scale)
+    }
+
+    fn close(taskbar: &mut Taskbar) {
+        taskbar.close_wifi();
+    }
+
+    fn feed(
+        taskbar: &mut Taskbar,
+        event: &InputEvent,
+        pointer: Point,
+        layout: &WifiPanelLayout,
+        _: Scale,
+        damage: &mut Region,
+    ) -> PanelOutcome<WifiAction> {
+        let panel = taskbar.wifi_routing_mut();
+        match *event {
+            InputEvent::KeyPressed { key, modifiers } => {
+                panel.on_key(key, modifiers.shift, layout, damage)
+            }
+            InputEvent::KeyReleased { .. } => PanelOutcome::Ignored,
+            ref pointer_event => panel.on_pointer(pointer_event, pointer, layout, damage),
+        }
+    }
+
+    /// A join or Settings carries the user on to a window; turning the radio
+    /// or leaving a network is watched where it was asked.
+    fn stays_open(action: &WifiAction) -> bool {
+        matches!(
+            action,
+            WifiAction::SetRadio { .. } | WifiAction::Disconnect { .. }
+        )
+    }
+
+    fn response(action: WifiAction) -> TaskbarResponse {
+        TaskbarResponse::Wifi(action)
     }
 }

@@ -173,7 +173,7 @@ fn context_identity(node: &HwNode) -> Option<String> {
                     }
                 }
             }
-            Some(HwMatchKind::Pci | HwMatchKind::Usb) => {
+            Some(HwMatchKind::Pci | HwMatchKind::Usb | HwMatchKind::Sdio) => {
                 return Some(format!("{:04x}:{:04x}", key.vendor(), key.product()));
             }
             Some(HwMatchKind::Virtio) => return Some(format!("virtio {}", key.class())),
@@ -369,9 +369,9 @@ fn describe_resource(resource: &HwResource, line: &mut String) {
                 line.push_str("Link address ");
                 line.push_str(&tairix_procinfo::render_mac(mac));
             }
-            // An all-zero address carries no identity; list the resource
-            // without inventing one.
-            None => line.push_str("Link address (none published)"),
+            // An address naming no one interface — unspecified, or a group's
+            // — is no device's; list the resource without inventing one.
+            None => line.push_str("Link address (none of its own)"),
         },
         Some(HwResourceKind::Framebuffer) => describe_framebuffer(resource, line),
         Some(HwResourceKind::LinkDuty) => describe_link_duty(resource, line),
@@ -413,6 +413,16 @@ fn describe_resource(resource: &HwResource, line: &mut String) {
                 let _ = write!(line, "DMA context {context}");
             }
             Err(_) => line.push_str("DMA context (malformed)"),
+        },
+        Some(HwResourceKind::IrqQuiesce) => match resource.quiesce() {
+            Ok(quiesce) => {
+                let _ = write!(
+                    line,
+                    "Interrupt quiesce: 0x{:x} written at 0x{:x}",
+                    quiesce.value, quiesce.address
+                );
+            }
+            Err(_) => line.push_str("interrupt quiesce (malformed)"),
         },
         None => line.push_str("resource (unknown kind)"),
     }
@@ -885,6 +895,21 @@ C 02  Network controller
     }
 
     #[test]
+    fn a_link_address_naming_no_one_interface_is_listed_as_none_of_its_own() {
+        for octets in [[0u8; 6], [0x01, 0x00, 0x5e, 0, 0, 1]] {
+            let mut line = String::new();
+            describe_resource(&HwResource::link_address(octets), &mut line);
+            assert_eq!(line, "Link address (none of its own)", "{octets:x?}");
+        }
+        let mut line = String::new();
+        describe_resource(
+            &HwResource::link_address([0x02, 0xaa, 0, 0, 0, 1]),
+            &mut line,
+        );
+        assert_eq!(line, "Link address 02:aa:00:00:00:01");
+    }
+
+    #[test]
     fn default_listing_names_what_the_database_knows() {
         let (out, result) = run_case(&[], Ok(fixture_tree()), true);
         result.expect("listing succeeds");
@@ -1013,6 +1038,22 @@ C 02  Network controller
         wire[4] = 1;
         let malformed = HwResource::from_bytes(&wire).expect("the kind is known");
         assert_eq!(described(&malformed), "DMA context (malformed)");
+    }
+
+    #[test]
+    fn verbose_names_an_interrupt_quiesce_by_its_write() {
+        let quiesce = HwResource::irq_quiesce(tairix_abi::IrqQuiesce {
+            address: 0xFE30_0038,
+            value: 0,
+        });
+        assert_eq!(
+            described(&quiesce),
+            "Interrupt quiesce: 0x0 written at 0xfe300038"
+        );
+        let mut wire = quiesce.to_le_bytes();
+        wire[8] = 0x3A;
+        let malformed = HwResource::from_bytes(&wire).expect("the kind is known");
+        assert_eq!(described(&malformed), "interrupt quiesce (malformed)");
     }
 
     #[test]

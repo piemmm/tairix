@@ -48,6 +48,7 @@ mod shell;
 mod sound;
 mod statement;
 mod volumes;
+mod wifi;
 mod witness;
 
 pub use accounts::{AccountFacts, Derived, OwnAccount, PasswordJob, Roster};
@@ -74,6 +75,7 @@ pub use saver::{SaverEntry, SaverRow};
 pub use shell::{Authorised, Shell, ShellOutcome};
 pub use sound::SoundReading;
 pub use volumes::{Readings, VolumeReading};
+pub use wifi::WifiAsk;
 pub use witness::{pane_name, SettledWitness, PANE_SETTLED, PANE_SETTLED_MESSAGE};
 
 #[cfg(test)]

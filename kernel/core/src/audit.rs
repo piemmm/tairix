@@ -555,6 +555,29 @@ pub enum AuditEvent {
     /// and the owning `task`; the waiter's syscall then fails closed with
     /// `Errno::Io`. A fresh `irq_bind` clears the quarantine.
     IrqLineQuarantined,
+    /// The kernel silenced the device of `task`, a driver sharing `line`
+    /// with a device the kernel drives itself: it held the line masked past
+    /// the sharing budget, or its device stormed it. Emitted at the syscall
+    /// boundary as the driver's wait observes it, as
+    /// [`IrqLineQuarantined`](Self::IrqLineQuarantined) is; the wait fails
+    /// with `Errno::Silenced` and the binding stands.
+    IrqSharerSilenced,
+    /// The kernel wrote the quiesce of `owner`'s device, a driver sharing
+    /// `line` with a device the kernel drives itself: it held the line past
+    /// the sharing budget (`cause` `hold`), or the line stormed (`storm`).
+    /// Emitted as it happens, whether or not the driver waits again.
+    IrqSharerQuieted,
+    /// The kernel took `line` from `owner` and is ending it: the line stormed
+    /// again and again while it shared it, its device turned back on each
+    /// time the kernel silenced it.
+    IrqSharerEnded,
+    /// The driver store began serving `process` the firmware file `name` of
+    /// the bundle it was loaded from: its first read, at offset zero.
+    DriverFirmwareRead,
+    /// The driver store refused `process` a firmware read, with `errno`: a
+    /// process loaded with no firmware, a name no bundle file has, or a read
+    /// the store could not serve.
+    DriverFirmwareRefused,
     /// A driver ended holding DMA memory its device may still master, so the
     /// memory passed to its node's quarantine instead of the allocator
     /// (`plans/OPEN-DEFECTS.md` D167).
@@ -951,6 +974,11 @@ impl AuditEvent {
             Self::DeviceWindowOverMemory => 4315,
             Self::LeaseTaken => 4316,
             Self::LeaseBreakForced => 4317,
+            Self::IrqSharerSilenced => 4318,
+            Self::IrqSharerQuieted => 4319,
+            Self::IrqSharerEnded => 4329,
+            Self::DriverFirmwareRead => 4330,
+            Self::DriverFirmwareRefused => 4331,
             Self::DmaTranslationBypass => 4087,
             Self::DmaTranslationFault => 4088,
             Self::DmaTranslationStorm => 4089,
@@ -1061,6 +1089,13 @@ impl AuditEvent {
             Self::CpuLockupDiagnostic => "cpu lockup diagnostic detail",
             Self::CpuWatchdogSelfSample => "cpu watchdog non-maskable self-sample capability",
             Self::IrqLineQuarantined => "irq line quarantined (runaway interrupt)",
+            Self::IrqSharerSilenced => "device sharing a kernel interrupt line silenced",
+            Self::IrqSharerQuieted => "kernel quieted a device sharing its interrupt line",
+            Self::IrqSharerEnded => {
+                "driver ended: its device kept storming a kernel interrupt line"
+            }
+            Self::DriverFirmwareRead => "driver store served firmware",
+            Self::DriverFirmwareRefused => "driver store refused a firmware read",
             Self::DmaQuarantined => "dead driver's dma memory quarantined",
             Self::DmaQuarantineReleased => "quarantined dma memory released",
             Self::HwNodeGrantsRevoked => "removed node's grants revoked",
@@ -1212,6 +1247,11 @@ mod tests {
         AuditEvent::CpuLockupDiagnostic,
         AuditEvent::CpuWatchdogSelfSample,
         AuditEvent::IrqLineQuarantined,
+        AuditEvent::IrqSharerSilenced,
+        AuditEvent::IrqSharerQuieted,
+        AuditEvent::IrqSharerEnded,
+        AuditEvent::DriverFirmwareRead,
+        AuditEvent::DriverFirmwareRefused,
         AuditEvent::DmaQuarantined,
         AuditEvent::DmaQuarantineReleased,
         AuditEvent::HwNodeGrantsRevoked,
@@ -1260,7 +1300,7 @@ mod tests {
         // A guard on the list itself: the count is the one thing neither
         // exhaustive match can enforce, so it is asserted rather than
         // assumed.
-        assert_eq!(ALL.len(), 106, "a new event belongs in `ALL`");
+        assert_eq!(ALL.len(), 111, "a new event belongs in `ALL`");
     }
 
     #[test]

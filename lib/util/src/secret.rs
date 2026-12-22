@@ -27,6 +27,7 @@ use core::ops::{Deref, DerefMut};
 use core::ptr;
 use core::sync::atomic::{compiler_fence, Ordering};
 
+use tairix_abi::fs::{FileKind, FileStat};
 use tairix_abi::Errno;
 
 /// Overwrite every byte of `bytes` with zero, defeating dead-store
@@ -215,6 +216,16 @@ impl<T: Erasable> WipedBuf<T> {
         Self(values)
     }
 
+    /// A copy of `values` in a block sized to them, so it never moves, or
+    /// `None` when no memory holds them: how a secret leaves a control for the
+    /// one exchange that carries it.
+    #[must_use]
+    pub fn copied(values: &[T]) -> Option<Self> {
+        let mut held = Self::with_capacity(values.len()).ok()?;
+        held.extend_zeroed(values.len())?.copy_from_slice(values);
+        Some(held)
+    }
+
     /// An empty buffer with a block of `capacity` elements, filled as it is
     /// used by [`Self::extend_zeroed`] rather than blanked whole up front.
     ///
@@ -315,6 +326,58 @@ impl fmt::Display for SecretRefusal {
             Self::OutOfMemory => f.write_str("no memory could be had for it"),
         }
     }
+}
+
+/// The permission bits of a file that let anyone but its owner read or write
+/// it.
+const SHARED_BITS: u32 = 0o077;
+
+/// Why a secret was not read from a file.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum SecretFileRefusal {
+    /// The kernel would not attest the caller, so whether the file is theirs
+    /// could not be told.
+    Unattested(Errno),
+    /// The kernel refused to open, examine or read it.
+    Io(Errno),
+    /// It is no regular file.
+    NotAFile,
+    /// It is not the caller's own, or someone else may read or write it.
+    Exposed,
+    /// It is longer than this many bytes, the most the reader takes.
+    TooLong(usize),
+}
+
+impl fmt::Display for SecretFileRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unattested(errno) => write!(f, "it could not be checked as yours: {errno}"),
+            Self::Io(errno) => write!(f, "{errno}"),
+            Self::NotAFile => f.write_str("it is not a regular file"),
+            Self::Exposed => f.write_str(
+                "it must be your own, and readable and writable by no one else (mode 0600)",
+            ),
+            Self::TooLong(most) => write!(f, "it is longer than {most} bytes"),
+        }
+    }
+}
+
+/// Whether the file `stat` describes may hold a secret read for the caller
+/// `uid`: a regular file of `uid`'s own whose mode lets no one else read or
+/// write it, and which no access-control list opens beside its mode. A
+/// secret kept where others can reach it is no longer one.
+///
+/// # Errors
+///
+/// [`SecretFileRefusal::NotAFile`], [`SecretFileRefusal::Exposed`].
+pub const fn secret_file_admissible(stat: &FileStat, uid: u32) -> Result<(), SecretFileRefusal> {
+    if !matches!(stat.kind, FileKind::Regular) {
+        return Err(SecretFileRefusal::NotAFile);
+    }
+    if stat.uid != uid || stat.mode & SHARED_BITS != 0 || stat.acl {
+        return Err(SecretFileRefusal::Exposed);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -436,6 +499,17 @@ mod tests {
         assert_eq!(buf.0.as_ptr(), block);
     }
 
+    /// A copy fills a block sized to it, so growing it could only refuse.
+    #[test]
+    fn a_wiped_copy_holds_exactly_what_it_copied() {
+        let mut copy = WipedBuf::copied(b"passphrase").expect("a small block");
+        assert_eq!(&copy[..], b"passphrase");
+        assert_eq!(copy.0.capacity(), copy.len());
+        assert_eq!(copy.extend_zeroed(1), None);
+        let empty = WipedBuf::<u8>::copied(&[]).expect("no block at all");
+        assert!(empty.is_empty());
+    }
+
     #[test]
     fn wipe_with_blanks_every_element_of_any_plain_type() {
         let mut advances = [u32::MAX; 9];
@@ -531,5 +605,65 @@ mod tests {
             let erased = &*slot;
             assert_eq!(erased.0, [0u8; 16], "the destructor erased the secret");
         }
+    }
+
+    #[test]
+    fn only_a_file_of_the_callers_own_no_one_else_may_reach_holds_a_secret() {
+        use super::{secret_file_admissible, SecretFileRefusal};
+        use tairix_abi::driver::filesystem::NodeTimes;
+        use tairix_abi::fs::{FileId, FileKind, FileStat};
+
+        const OWNER: u32 = 1000;
+        let stat = |kind, mode, uid| FileStat {
+            kind,
+            acl: false,
+            nlink: 1,
+            size: 0,
+            allocated: 0,
+            mode,
+            uid,
+            gid: uid,
+            id: FileId::NONE,
+            times: NodeTimes::default(),
+            content_gen: 0,
+        };
+        for mode in [0o600, 0o400] {
+            assert_eq!(
+                secret_file_admissible(&stat(FileKind::Regular, mode, OWNER), OWNER),
+                Ok(())
+            );
+        }
+        for mode in [0o640, 0o604, 0o620, 0o602, 0o610, 0o601, 0o666, 0o777] {
+            assert_eq!(
+                secret_file_admissible(&stat(FileKind::Regular, mode, OWNER), OWNER),
+                Err(SecretFileRefusal::Exposed),
+                "{mode:o}"
+            );
+        }
+        assert_eq!(
+            secret_file_admissible(&stat(FileKind::Regular, 0o600, OWNER + 1), OWNER),
+            Err(SecretFileRefusal::Exposed),
+            "another's file, however private"
+        );
+        let listed = FileStat {
+            acl: true,
+            ..stat(FileKind::Regular, 0o600, OWNER)
+        };
+        assert_eq!(
+            secret_file_admissible(&listed, OWNER),
+            Err(SecretFileRefusal::Exposed),
+            "an access-control list may open what its mode keeps"
+        );
+        for kind in [FileKind::Directory, FileKind::Symlink] {
+            assert_eq!(
+                secret_file_admissible(&stat(kind, 0o600, OWNER), OWNER),
+                Err(SecretFileRefusal::NotAFile)
+            );
+        }
+        assert!(SecretFileRefusal::Exposed.to_string().contains("0600"));
+        assert_eq!(
+            SecretFileRefusal::TooLong(4096).to_string(),
+            "it is longer than 4096 bytes"
+        );
     }
 }

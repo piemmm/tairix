@@ -104,15 +104,15 @@ pub enum SoundAction {
     },
 }
 
-/// What one input did to the open panel.
+/// What one input did to an open panel that asks the session for `A`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub(crate) enum PanelOutcome {
+pub(crate) enum PanelOutcome<A> {
     /// Nothing of the panel's moved.
     Ignored,
     /// The panel's pixels moved and nothing is asked.
     Changed,
     /// The panel's pixels moved and the session is asked to act.
-    Act(SoundAction),
+    Act(A),
     /// The panel is to close.
     Dismiss,
 }
@@ -282,7 +282,7 @@ impl SoundPanel {
         scale: Scale,
         theme: &Theme,
         damage: &mut Region,
-    ) -> PanelOutcome {
+    ) -> PanelOutcome<SoundAction> {
         let Some(output) = self.output.as_ref() else {
             return PanelOutcome::Dismiss;
         };
@@ -319,7 +319,11 @@ impl SoundPanel {
             self.dragging = false;
         }
         match self.mute.on_pointer(event, layout.mute, damage) {
-            Some(SelectorAction::Set { on }) => self.muted(device_id, on),
+            Some(SelectorAction::Set { on }) => {
+                // Muting empties and disables the slider.
+                damage.add(layout.slider);
+                self.muted(device_id, on)
+            }
             None if damage.is_empty() => PanelOutcome::Ignored,
             None => PanelOutcome::Changed,
         }
@@ -332,7 +336,7 @@ impl SoundPanel {
         key: Key,
         layout: &SoundPanelLayout,
         damage: &mut Region,
-    ) -> PanelOutcome {
+    ) -> PanelOutcome<SoundAction> {
         let Some((device_id, level)) = self
             .output
             .as_ref()
@@ -366,7 +370,7 @@ impl SoundPanel {
         }
     }
 
-    fn muted(&mut self, device_id: u32, muted: bool) -> PanelOutcome {
+    fn muted(&mut self, device_id: u32, muted: bool) -> PanelOutcome<SoundAction> {
         if let Some(shown) = self.output.as_mut() {
             shown.muted = muted;
         }
@@ -374,18 +378,22 @@ impl SoundPanel {
         PanelOutcome::Act(SoundAction::Mute { device_id, muted })
     }
 
-    /// Paint the open panel into its own surface.
+    /// Paint the open panel into its own surface, the part `within` of it.
     pub(crate) fn paint(
         &self,
         layout: &SoundPanelLayout,
         scale: Scale,
         theme: &Theme,
         surface: &mut Surface,
+        within: Rect,
     ) {
         let Some(output) = self.output.as_ref() else {
             return;
         };
         let origin = layout.panel.origin;
+        let reached = |rect: Rect| {
+            Some(local_rect(rect, origin)).filter(|rect| !within.intersection(rect).is_empty())
+        };
         let _ = paint_surface_plate(
             surface,
             (0, 0, layout.panel.width, layout.panel.height),
@@ -393,20 +401,23 @@ impl SoundPanel {
             theme,
             (theme.palette().surface_raised, ChromeLayer::Ground),
         );
-        let font = BitmapFont::for_role(theme.fonts(), TextRole::Body, scale);
-        let name = local_rect(layout.name, origin);
-        let fitted = font.truncate_to_width(&output.name, name.width);
-        font.draw_text(
-            surface,
-            name.left(),
-            name.top(),
-            fitted,
-            Color::from(theme.palette().on_surface),
-        );
-        self.slider
-            .render(surface, local_rect(layout.slider, origin), scale, theme);
-        self.mute
-            .render(surface, local_rect(layout.mute, origin), scale, theme);
+        if let Some(name) = reached(layout.name) {
+            let font = BitmapFont::for_role(theme.fonts(), TextRole::Body, scale);
+            let fitted = font.truncate_to_width(&output.name, name.width);
+            font.draw_text(
+                surface,
+                name.left(),
+                name.top(),
+                fitted,
+                Color::from(theme.palette().on_surface),
+            );
+        }
+        if let Some(rect) = reached(layout.slider) {
+            self.slider.render(surface, rect, scale, theme);
+        }
+        if let Some(rect) = reached(layout.mute) {
+            self.mute.render(surface, rect, scale, theme);
+        }
     }
 }
 

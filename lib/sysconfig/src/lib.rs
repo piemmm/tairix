@@ -77,6 +77,15 @@
 //!   always has room for sixteen. There is deliberately no `unlimited`:
 //!   the budget bounds the stack's own heap, and a bound that can be
 //!   switched off is not one.
+//! * `wireless.control` — `seat` (default) or `admin`: who besides an
+//!   administrator may change the machine's Wi-Fi. `seat` lets whoever is at
+//!   the machine join and leave networks; `admin` leaves them reading only
+//!   (`plans/WIRELESS.md` §0).
+//! * `wireless.country` — `world` (default) or an ISO 3166 alpha-2 code
+//!   such as `GB`: the regulatory rules every radio applies.
+//! * `wireless.private-address` — `on` (default) or `off`: whether a
+//!   network new to the machine is joined from an address of its own rather
+//!   than the radio's.
 //! * `smb.dialect.floor` — `3.0` (default), `3.0.2` or `3.1.1`: the oldest
 //!   SMB dialect the network-share service settles on for any connection,
 //!   above whatever floor a request names (`plans/SMB.md`). A server that
@@ -296,6 +305,75 @@ impl Switch {
             "off" => Some(Self::Off),
             _ => None,
         }
+    }
+}
+
+/// Who besides an administrator may change the machine's Wi-Fi
+/// (`wireless.control`).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum WirelessControl {
+    /// Whoever is at the machine: the login session holding its display, or
+    /// one on its text console. The default.
+    #[default]
+    Seat,
+    /// An administrator alone; whoever is at the machine reads only.
+    Admin,
+}
+
+impl WirelessControl {
+    /// Every value, in the order a chooser offers them.
+    pub const ALL: [Self; 2] = [Self::Seat, Self::Admin];
+
+    /// The canonical value spelling (`seat` / `admin`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Seat => "seat",
+            Self::Admin => "admin",
+        }
+    }
+
+    /// Decode a value spelling; `None` for anything outside the closed set.
+    #[must_use]
+    pub fn from_value(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|control| control.as_str() == value)
+    }
+}
+
+/// The spelling of `wireless.country` naming no country.
+pub const WORLD_COUNTRY: &str = "world";
+
+/// The country code radios take for the world's rules.
+pub const WORLD_ALPHA2: [u8; 2] = *b"XX";
+
+/// The machine's Wi-Fi policy, as the wireless service applies it.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct WirelessPolicy {
+    /// Who besides an administrator may change it.
+    pub control: WirelessControl,
+    /// The regulatory country, ISO 3166 alpha-2, or [`WORLD_ALPHA2`].
+    pub country: [u8; 2],
+    /// Whether a network new to the machine is joined from its private
+    /// address.
+    pub private_address: bool,
+}
+
+/// Parse `wireless.country`: `world`, or two capital letters.
+fn parse_country(value: &str) -> Result<Option<[u8; 2]>, ConfigError> {
+    if value == WORLD_COUNTRY {
+        return Ok(None);
+    }
+    match value.as_bytes() {
+        &[first, second]
+            if first.is_ascii_uppercase()
+                && second.is_ascii_uppercase()
+                && [first, second] != WORLD_ALPHA2 =>
+        {
+            Ok(Some([first, second]))
+        }
+        _ => Err(ConfigError::InvalidValue),
     }
 }
 
@@ -638,6 +716,14 @@ pub enum Key {
     NetTcpEcn,
     /// `net.sockets.mem` — the socket-memory budget.
     NetSocketsMem,
+    /// `wireless.control` — who besides an administrator may change the
+    /// machine's Wi-Fi.
+    WirelessControl,
+    /// `wireless.country` — the regulatory rules every radio applies.
+    WirelessCountry,
+    /// `wireless.private-address` — whether a new network is joined from
+    /// its private address.
+    WirelessPrivateAddress,
     /// `smb.dialect.floor` — the oldest SMB dialect any connection settles
     /// on.
     SmbDialectFloor,
@@ -689,6 +775,9 @@ impl Key {
         Self::NetTcpKeepalive,
         Self::NetTcpEcn,
         Self::NetSocketsMem,
+        Self::WirelessControl,
+        Self::WirelessCountry,
+        Self::WirelessPrivateAddress,
         Self::SmbDialectFloor,
         Self::TimeServers,
         Self::TimeRefresh,
@@ -721,7 +810,11 @@ impl Key {
             | Self::NetTcpKeepalive
             | Self::NetTcpEcn
             | Self::NetSocketsMem => true,
-            Self::LoginType
+            // The wireless service applies these, not the stack.
+            Self::WirelessControl
+            | Self::WirelessCountry
+            | Self::WirelessPrivateAddress
+            | Self::LoginType
             | Self::Hostname
             | Self::CacheAll
             | Self::CacheFilesystem
@@ -773,6 +866,9 @@ impl Key {
             Self::NetTcpKeepalive => "net.tcp.keepalive",
             Self::NetTcpEcn => "net.tcp.ecn",
             Self::NetSocketsMem => "net.sockets.mem",
+            Self::WirelessControl => "wireless.control",
+            Self::WirelessCountry => "wireless.country",
+            Self::WirelessPrivateAddress => "wireless.private-address",
             Self::SmbDialectFloor => "smb.dialect.floor",
             Self::InputMouseDebounce => "input.mouse.debounce",
             Self::TimeServers => "time.servers",
@@ -802,7 +898,11 @@ impl Key {
     pub const fn shape(self) -> ValueShape {
         ValueShape::Closed(match self {
             Self::LoginType => &["text", "graphical"],
-            Self::CacheAll | Self::TimeNetwork => &["on", "off"],
+            Self::CacheAll | Self::TimeNetwork | Self::WirelessPrivateAddress => &["on", "off"],
+            Self::WirelessControl => &["seat", "admin"],
+            Self::WirelessCountry => {
+                return ValueShape::Free("`world`, or an ISO 3166 country code such as `GB`")
+            }
             Self::CacheFilesystem
             | Self::CacheBlock
             | Self::CacheTransform
@@ -1073,6 +1173,15 @@ pub struct SystemConfig {
     /// The socket-memory budget (`net.sockets.mem`). Derived from the
     /// machine's RAM by default.
     pub net_sockets_mem: SocketBudget,
+    /// Who besides an administrator may change the machine's Wi-Fi
+    /// (`wireless.control`).
+    pub wireless_control: WirelessControl,
+    /// The regulatory country every radio applies (`wireless.country`),
+    /// or [`None`] for the world's rules.
+    pub wireless_country: Option<[u8; 2]>,
+    /// Whether a network new to the machine is joined from its private
+    /// address (`wireless.private-address`). On by default.
+    pub wireless_private_address: Switch,
     /// The oldest SMB dialect any connection settles on
     /// (`smb.dialect.floor`); SMB 3.0 by default.
     pub smb_dialect_floor: DialectFloor,
@@ -1133,6 +1242,9 @@ impl Default for SystemConfig {
             net_tcp_keepalive: NetToggle::Disabled,
             net_tcp_ecn: NetToggle::Disabled,
             net_sockets_mem: SocketBudget::default(),
+            wireless_control: WirelessControl::default(),
+            wireless_country: None,
+            wireless_private_address: Switch::On,
             smb_dialect_floor: DialectFloor::default(),
             time_servers: Vec::new(),
             time_refresh: RefreshCadence::default(),
@@ -1249,6 +1361,10 @@ impl SystemConfig {
                 SocketBudget::Auto => String::from("auto"),
                 SocketBudget::Bytes(bytes) => render_byte_size(bytes),
             },
+            Key::WirelessCountry => self.wireless_country.map_or_else(
+                || String::from(WORLD_COUNTRY),
+                |alpha2| alpha2.iter().map(|&letter| char::from(letter)).collect(),
+            ),
             Key::AudioOutput => render_location(self.audio_output),
             Key::AudioInput => render_location(self.audio_input),
             Key::AudioLevel => alloc::format!("{}", self.audio_level),
@@ -1301,6 +1417,10 @@ impl SystemConfig {
             Key::NetTcpKeepalive => self.net_tcp_keepalive.as_str(),
             Key::NetTcpEcn => self.net_tcp_ecn.as_str(),
             Key::SmbDialectFloor => self.smb_dialect_floor.as_str(),
+            Key::WirelessControl => self.wireless_control.as_str(),
+            Key::WirelessPrivateAddress => self.wireless_private_address.as_str(),
+            // `world` has a spelling; a country is rendered by `render_value`.
+            Key::WirelessCountry => WORLD_COUNTRY,
             // Rendered by `render_value`: a location has no fixed spelling,
             // and `auto` is the absent preference's.
             Key::AudioOutput | Key::AudioInput => AUTO,
@@ -1325,6 +1445,16 @@ impl SystemConfig {
             CacheClass::Block => self.cache_block,
             CacheClass::Transform => self.cache_transform,
             CacheClass::Semantic => self.cache_semantic,
+        }
+    }
+
+    /// The machine's Wi-Fi policy these `wireless.*` keys describe.
+    #[must_use]
+    pub fn wireless_policy(&self) -> WirelessPolicy {
+        WirelessPolicy {
+            control: self.wireless_control,
+            country: self.wireless_country.unwrap_or(WORLD_ALPHA2),
+            private_address: self.wireless_private_address == Switch::On,
         }
     }
 
@@ -1387,6 +1517,15 @@ impl SystemConfig {
             Key::SmbDialectFloor => {
                 self.smb_dialect_floor =
                     DialectFloor::from_name(value).ok_or(ConfigError::InvalidValue)?;
+            }
+            Key::WirelessControl => {
+                self.wireless_control =
+                    WirelessControl::from_value(value).ok_or(ConfigError::InvalidValue)?;
+            }
+            Key::WirelessCountry => self.wireless_country = parse_country(value)?,
+            Key::WirelessPrivateAddress => {
+                self.wireless_private_address =
+                    Switch::from_value(value).ok_or(ConfigError::InvalidValue)?;
             }
             Key::TimeServers => {
                 self.time_servers = parse_time_servers(value)?;
@@ -1590,6 +1729,47 @@ mod tests {
             SystemConfig::default().render_value(Key::LoginType),
             "graphical"
         );
+    }
+
+    #[test]
+    fn the_wireless_policy_defaults_to_the_seat_the_world_and_private_addresses() {
+        let policy = SystemConfig::default().wireless_policy();
+        assert_eq!(policy.control, super::WirelessControl::Seat);
+        assert_eq!(policy.country, super::WORLD_ALPHA2);
+        assert!(policy.private_address);
+        let config = parse_kind(
+            "wireless.control admin\nwireless.country GB\n\
+             wireless.private-address off\n",
+        )
+        .expect("parses");
+        let policy = config.wireless_policy();
+        assert_eq!(policy.control, super::WirelessControl::Admin);
+        assert_eq!(policy.country, *b"GB");
+        assert!(!policy.private_address);
+        assert_eq!(config.render_value(Key::WirelessCountry), "GB");
+        assert_eq!(
+            parse_kind(&config.render()).map(|again| again.wireless_policy()),
+            Ok(policy),
+            "the render reads back"
+        );
+        assert_eq!(
+            parse_kind("wireless.country world\n")
+                .map(|config| config.render_value(Key::WirelessCountry)),
+            Ok(String::from("world"))
+        );
+    }
+
+    #[test]
+    fn a_wireless_policy_outside_its_values_is_refused() {
+        for text in [
+            "wireless.control anyone\n",
+            "wireless.country gb\n",
+            "wireless.country GBR\n",
+            "wireless.country XX\n",
+            "wireless.private-address true\n",
+        ] {
+            assert_eq!(parse_kind(text), Err(ConfigError::InvalidValue), "{text}");
+        }
     }
 
     #[test]
@@ -1871,6 +2051,9 @@ mod tests {
                                     net_tcp_keepalive: keepalive,
                                     net_tcp_ecn: NetToggle::Enabled,
                                     net_sockets_mem,
+                                    wireless_control: super::WirelessControl::Admin,
+                                    wireless_country: Some(*b"NZ"),
+                                    wireless_private_address: cache_all,
                                     smb_dialect_floor: DialectFloor::Smb302,
                                     time_servers: vec![
                                         String::from("0.example.test"),

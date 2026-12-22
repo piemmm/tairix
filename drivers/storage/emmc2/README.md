@@ -111,7 +111,8 @@ next time.
 
 ## Trace
 
-The engine reports what it does through `SdhciHost::trace` (`trace::Trace`):
+The driver reports what it does through `SdhciHost::trace` (`trace::Trace`),
+the controller engine's own notes (`tairix_sdhci::host::Note`) among them:
 
 - each bring-up step as it starts, and each rung it attempts;
 - the controller's version, capability and maximum-current registers;
@@ -132,8 +133,10 @@ check each step.
 
 ## Layered seam
 
-The state machine is written against `SdhciHost`: the shared `RegisterBlock`
-seam, the completion park, the timed wait, and the DMA areas. Metal drives it over
+The controller is driven through `lib/sdhci`'s `Engine`, written against its
+`SdhciHost`: the shared `RegisterBlock` seam, the completion park, the timed
+wait, and the DMA areas; this crate keeps the SD memory card's protocol.
+Metal drives it over
 `IrqSdhci` — a capability-gated `RegisterWindow`, the host's
 `tairix_abi::driver::timing::CompletionWait` (which is also the `Delay`)
 parking on the controller's interrupt line, and the two `DmaSlab`s — built
@@ -189,7 +192,10 @@ as `emmc2: bring-up failed` (`floor::BRING_UP_FAILED`).
 
 Command and transfer completions park on the controller's interrupt
 (`SdhciHost::await_irq`); the spec-mandated intervals park on a timer
-(`SdhciHost::delay_us`). Only the controller's own reset and clock-stable
+(`SdhciHost::delay_us`). Between requests the controller's signal enables are
+off and the completion wait is idle (`Engine::idle`), so the line the kernel
+binds for the floor, which the SDIO host shares, holds up none of the card's
+interrupts while the disk is idle; each request starts with `Engine::active`. Only the controller's own reset and clock-stable
 handshakes spin, each bounded by `DEFAULT_POLL_BUDGET`. Every wait fails
 closed rather than waiting forever: a timeout bit or a silent controller as
 `DriverError::TimedOut`, a CRC, end-bit, index or auto-command error as

@@ -98,6 +98,17 @@ Arbeit daher nur langsamer — es ändert niemals ein Ergebnis.
   Ruhezustand einige Kilobyte und vollständig gepuffert Megabyte: das
   Budget trägt viele stille Verbindungen oder weniger beschäftigte, je
   nach tatsächlicher Last.
+- `wireless.control` — `seat` oder `admin`: wer außer einem Administrator
+  das WLAN des Rechners ändern darf. `seat` (die Vorgabe) erlaubt der
+  Person am Rechner, das Funkgerät ein- oder auszuschalten und Netzen
+  beizutreten oder sie zu verlassen; `admin` lässt ihr nur das Lesen.
+- `wireless.country` — `world` oder ein zweibuchstabiger Ländercode wie
+  `GB`: die Funkregeln, die jedes WLAN-Funkgerät einhält. `world` (die
+  Vorgabe) hält sich an die Regeln, die jedes Land erlaubt.
+- `wireless.private-address` — `on` oder `off`: ob einem für den Rechner
+  neuen Netz von einer eigens für dieses Netz erzeugten Adresse statt von
+  der des Funkgeräts beigetreten wird. `on` ist die Vorgabe; jedes
+  gespeicherte Netz behält seine eigene Wahl.
 - `smb.dialect.floor` — `3.0`, `3.0.2` oder `3.1.1`: die älteste
   SMB-Version, mit der eine Netzwerkfreigabe erreicht wird. `3.0` (die
   Vorgabe) erreicht jeden Server, den dieses System erreichen kann; eine

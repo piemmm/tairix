@@ -14,7 +14,7 @@
 use alloc::vec::Vec;
 
 use tairix_bezier::flatten::flatten_ellipse_arc;
-use tairix_raster::{Affine, Color, FillRule, Layer, Paint};
+use tairix_raster::{div255, Affine, Color, FillRule, Layer, Paint};
 use tairix_svg::geom::{place, LineCap, LineJoin, StrokeStyle, SubPath};
 use tairix_svg::pathdata::parse_path_data;
 use tairix_svg::stroke::stroke_outline;
@@ -70,6 +70,32 @@ pub(crate) enum Outline {
     },
 }
 
+/// How strongly a mark is painted.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Tone {
+    /// In the symbol's colour.
+    Full,
+    /// In the symbol's colour at [`FAINT_ALPHA`]: a part shown unlit, as a
+    /// signal's missing arcs are.
+    Faint,
+}
+
+/// The opacity a [`Tone::Faint`] mark is painted at, out of 255.
+const FAINT_ALPHA: u8 = 96;
+
+impl Tone {
+    /// `color` as a mark of this tone is painted.
+    fn paint(self, color: Color) -> Paint {
+        Paint::Solid(match self {
+            Self::Full => color,
+            Self::Faint => Color {
+                a: div255(u32::from(color.a) * u32::from(FAINT_ALPHA)),
+                ..color
+            },
+        })
+    }
+}
+
 /// One painted region of a symbol.
 #[derive(Copy, Clone, Debug)]
 pub(crate) enum Mark {
@@ -80,6 +106,8 @@ pub(crate) enum Mark {
         outlines: &'static [Outline],
         /// Which points they enclose.
         rule: FillRule,
+        /// How strongly it is painted.
+        tone: Tone,
     },
     /// The area a stroke `width` symbol units wide along `outlines` covers.
     Stroke {
@@ -91,7 +119,17 @@ pub(crate) enum Mark {
         cap: LineCap,
         /// How a contour turns a corner.
         join: LineJoin,
+        /// How strongly it is painted.
+        tone: Tone,
     },
+}
+
+impl Mark {
+    const fn tone(&self) -> Tone {
+        match self {
+            Self::Fill { tone, .. } | Self::Stroke { tone, .. } => *tone,
+        }
+    }
 }
 
 /// Where a symbol lands: `scale` design units per symbol unit, offset by
@@ -128,12 +166,7 @@ impl Placement {
 /// `kind`'s symbol as a glyph filling the grid in `color`, or `None` for a
 /// kind drawn with a glyph of its own.
 pub(crate) fn glyph(kind: IconKind, color: Color) -> Option<VectorIcon> {
-    let layers = layers(
-        marks(kind)?,
-        Placement::WHOLE,
-        &Paint::Solid(color),
-        GLYPH_FLATNESS,
-    )?;
+    let layers = layers(marks(kind)?, Placement::WHOLE, color, GLYPH_FLATNESS)?;
     Some(VectorIcon::new(DESIGN, layers))
 }
 
@@ -141,7 +174,7 @@ pub(crate) fn glyph(kind: IconKind, color: Color) -> Option<VectorIcon> {
 /// to that side's pixel grid, or `None` for a kind drawn with a glyph of its
 /// own.
 pub(crate) fn glyph_at(kind: IconKind, color: Color, side: u32) -> Option<VectorIcon> {
-    let layers = fitted_layers(marks(kind)?, Placement::WHOLE, &Paint::Solid(color), side)?;
+    let layers = fitted_layers(marks(kind)?, Placement::WHOLE, color, side)?;
     Some(VectorIcon::new(DESIGN, layers))
 }
 
@@ -152,8 +185,8 @@ pub(crate) fn flatness_at(px_per_unit: f64) -> f64 {
     (FLATNESS_PX / px_per_unit).clamp(GLYPH_FLATNESS, MAX_FLATNESS)
 }
 
-/// `marks` placed through `placement` and painted with `paint`, their curves
-/// flattened to within `flatness` symbol units.
+/// `marks` placed through `placement` and painted in `color`, each at its
+/// tone, their curves flattened to within `flatness` symbol units.
 ///
 /// `None` when a mark cannot be built. The table is compiled in and tested
 /// whole, so that is a defect in it, and the caller falls back rather than
@@ -161,7 +194,7 @@ pub(crate) fn flatness_at(px_per_unit: f64) -> f64 {
 pub(crate) fn layers(
     marks: &[Mark],
     placement: Placement,
-    paint: &Paint,
+    color: Color,
     flatness: f64,
 ) -> Option<Vec<Layer>> {
     let to_design = placement.to_design();
@@ -169,12 +202,13 @@ pub(crate) fn layers(
         .iter()
         .map(|mark| {
             let (subpaths, rule) = match *mark {
-                Mark::Fill { outlines, rule } => (flatten(outlines, flatness)?, rule),
+                Mark::Fill { outlines, rule, .. } => (flatten(outlines, flatness)?, rule),
                 Mark::Stroke {
                     outlines,
                     width,
                     cap,
                     join,
+                    ..
                 } => {
                     let style = StrokeStyle {
                         width,
@@ -193,7 +227,7 @@ pub(crate) fn layers(
                 }
             };
             Some(Layer::filled(
-                paint.clone(),
+                mark.tone().paint(color),
                 rule,
                 place(&subpaths, to_design),
             ))
@@ -228,7 +262,7 @@ impl Drawn {
 pub(crate) fn fitted_layers(
     marks: &[Mark],
     placement: Placement,
-    paint: &Paint,
+    color: Color,
     side: u32,
 ) -> Option<Vec<Layer>> {
     if side == 0 {
@@ -243,12 +277,13 @@ pub(crate) fn fitted_layers(
     let mut parts = Vec::with_capacity(marks.len());
     for mark in marks {
         let (outlines, drawn) = match *mark {
-            Mark::Fill { outlines, rule } => (outlines, Drawn::Fill(rule)),
+            Mark::Fill { outlines, rule, .. } => (outlines, Drawn::Fill(rule)),
             Mark::Stroke {
                 outlines,
                 width,
                 cap,
                 join,
+                ..
             } => (
                 outlines,
                 Drawn::Stroke(StrokeStyle {
@@ -263,18 +298,18 @@ pub(crate) fn fitted_layers(
             .iter()
             .map(|contour| contour.mapped(to_pixels))
             .collect();
-        parts.push((contours, drawn));
+        parts.push((contours, drawn, mark.tone()));
     }
     let fit = GridFit::new(
         side,
         parts
             .iter()
-            .map(|(contours, drawn)| (contours.as_slice(), drawn.phase())),
+            .map(|(contours, drawn, _)| (contours.as_slice(), drawn.phase())),
     );
     let to_design = Affine::scale(1.0 / px_per_design, 1.0 / px_per_design);
     parts
         .into_iter()
-        .map(|(mut contours, drawn)| {
+        .map(|(mut contours, drawn, tone)| {
             fit.apply(&mut contours);
             let (area, rule) = match drawn {
                 Drawn::Fill(rule) => (contours, rule),
@@ -283,7 +318,11 @@ pub(crate) fn fitted_layers(
                     FillRule::NonZero,
                 ),
             };
-            Some(Layer::filled(paint.clone(), rule, place(&area, to_design)))
+            Some(Layer::filled(
+                tone.paint(color),
+                rule,
+                place(&area, to_design),
+            ))
         })
         .collect()
 }
@@ -353,6 +392,13 @@ pub(crate) fn marks(kind: IconKind) -> Option<&'static [Mark]> {
         IconKind::DateTime => CLOCK,
         IconKind::Ethernet => PLUG,
         IconKind::WiFi => WIFI,
+        IconKind::WifiSignalWeak => WIFI_WEAK,
+        IconKind::WifiSignalFair => WIFI_FAIR,
+        IconKind::WifiSignalGood => WIFI_GOOD,
+        IconKind::WifiOff => WIFI_OFF,
+        IconKind::WifiJoining => WIFI_JOINING,
+        IconKind::WifiDisconnected => WIFI_DISCONNECTED,
+        IconKind::Secured => SECURED,
         IconKind::Dns => SIGNPOST,
         IconKind::TcpIp => EXCHANGE,
         IconKind::SoundDevices => FADERS,
@@ -388,6 +434,7 @@ pub(crate) const fn fill(outlines: &'static [Outline]) -> Mark {
     Mark::Fill {
         outlines,
         rule: FillRule::NonZero,
+        tone: Tone::Full,
     }
 }
 
@@ -396,6 +443,7 @@ pub(crate) const fn cut(outlines: &'static [Outline]) -> Mark {
     Mark::Fill {
         outlines,
         rule: FillRule::EvenOdd,
+        tone: Tone::Full,
     }
 }
 
@@ -405,6 +453,31 @@ pub(crate) const fn stroke(outlines: &'static [Outline], width: f64) -> Mark {
         width,
         cap: LineCap::Round,
         join: LineJoin::Round,
+        tone: Tone::Full,
+    }
+}
+
+/// `mark`, painted faint.
+pub(crate) const fn faint(mark: Mark) -> Mark {
+    match mark {
+        Mark::Fill { outlines, rule, .. } => Mark::Fill {
+            outlines,
+            rule,
+            tone: Tone::Faint,
+        },
+        Mark::Stroke {
+            outlines,
+            width,
+            cap,
+            join,
+            ..
+        } => Mark::Stroke {
+            outlines,
+            width,
+            cap,
+            join,
+            tone: Tone::Faint,
+        },
     }
 }
 
@@ -476,6 +549,7 @@ pub(crate) const fn shackle(outlines: &'static [Outline]) -> Mark {
         width: 2.2,
         cap: LineCap::Butt,
         join: LineJoin::Round,
+        tone: Tone::Full,
     }
 }
 
@@ -597,6 +671,7 @@ const TRACKPAD: &[Mark] = &[
         width: 1.5,
         cap: LineCap::Butt,
         join: LineJoin::Round,
+        tone: Tone::Full,
     },
 ];
 
@@ -801,15 +876,74 @@ const PLUG: &[Mark] = &[cut(&[
 
 /// The wireless fan: three widening arcs over the point they spread from.
 const WIFI: &[Mark] = &[
+    stroke(&[WIFI_NEAR, WIFI_MIDDLE, WIFI_FAR], WIFI_ARC),
+    fill(&[WIFI_SOURCE]),
+];
+
+/// The fan's arcs, a quarter turn each about its source, nearest first.
+const WIFI_NEAR: Outline = Outline::Path("M9.313 14.613A3.8 3.8 0 0 1 14.687 14.613");
+const WIFI_MIDDLE: Outline = Outline::Path("M6.697 11.997A7.5 7.5 0 0 1 17.303 11.997");
+const WIFI_FAR: Outline = Outline::Path("M4.08 9.38A11.2 11.2 0 0 1 19.92 9.38");
+const WIFI_SOURCE: Outline = circle(12.0, 17.3, 1.5);
+const WIFI_ARC: f64 = 2.0;
+
+/// A signal reaching only the source: every arc unlit.
+const WIFI_WEAK: &[Mark] = &[
+    faint(stroke(&[WIFI_NEAR, WIFI_MIDDLE, WIFI_FAR], WIFI_ARC)),
+    fill(&[WIFI_SOURCE]),
+];
+
+/// A signal reaching the nearest arc.
+const WIFI_FAIR: &[Mark] = &[
+    stroke(&[WIFI_NEAR], WIFI_ARC),
+    faint(stroke(&[WIFI_MIDDLE, WIFI_FAR], WIFI_ARC)),
+    fill(&[WIFI_SOURCE]),
+];
+
+/// A signal reaching the middle arc.
+const WIFI_GOOD: &[Mark] = &[
+    stroke(&[WIFI_NEAR, WIFI_MIDDLE], WIFI_ARC),
+    faint(stroke(&[WIFI_FAR], WIFI_ARC)),
+    fill(&[WIFI_SOURCE]),
+];
+
+/// The fan unlit, struck through: the radio is off.
+const WIFI_OFF: &[Mark] = &[
+    faint(stroke(&[WIFI_NEAR, WIFI_MIDDLE, WIFI_FAR], WIFI_ARC)),
+    faint(fill(&[WIFI_SOURCE])),
+    stroke(&[Outline::Path("M4.6 4.6L19.4 19.4")], WIFI_ARC),
+];
+
+/// The fan wholly unlit, source and all: on, and joined to nothing.
+const WIFI_DISCONNECTED: &[Mark] = &[
+    faint(stroke(&[WIFI_NEAR, WIFI_MIDDLE, WIFI_FAR], WIFI_ARC)),
+    faint(fill(&[WIFI_SOURCE])),
+];
+
+/// The fan's outer arcs broken into dashes, as a signal being found.
+const WIFI_JOINING: &[Mark] = &[
     stroke(
         &[
-            Outline::Path("M9.313 14.613A3.8 3.8 0 0 1 14.687 14.613"),
-            Outline::Path("M6.697 11.997A7.5 7.5 0 0 1 17.303 11.997"),
-            Outline::Path("M4.08 9.38A11.2 11.2 0 0 1 19.92 9.38"),
+            WIFI_NEAR,
+            Outline::Path("M6.697 11.997A7.5 7.5 0 0 1 10.059 10.056"),
+            Outline::Path("M13.941 10.056A7.5 7.5 0 0 1 17.303 11.997"),
+            Outline::Path("M4.08 9.38A11.2 11.2 0 0 1 6.915 7.321"),
+            Outline::Path("M10.248 6.238A11.2 11.2 0 0 1 13.752 6.238"),
+            Outline::Path("M17.085 7.321A11.2 11.2 0 0 1 19.92 9.38"),
         ],
-        2.0,
+        WIFI_ARC,
     ),
-    fill(&[circle(12.0, 17.3, 1.5)]),
+    fill(&[WIFI_SOURCE]),
+];
+
+/// A small closed padlock, solid where a keyhole would be lost at the size
+/// it is drawn beside a network's name.
+const SECURED: &[Mark] = &[
+    shackle(&[Outline::Path("M8.4 11V8.4A3.6 3.6 0 0 1 15.6 8.4V11")]),
+    fill(&[Outline::Path(
+        "M6.6 10.6H17.4A1.8 1.8 0 0 1 19.2 12.4V19.4A1.8 1.8 0 0 1 17.4 21.2H6.6\
+         A1.8 1.8 0 0 1 4.8 19.4V12.4A1.8 1.8 0 0 1 6.6 10.6Z",
+    )]),
 ];
 
 /// A signpost: two boards pointing opposite ways from one post.

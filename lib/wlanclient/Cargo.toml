@@ -1,0 +1,31 @@
+[package]
+name = "tairix-wlanclient"
+description = "TAIRiX wireless-service client (`lib/wlanclient`): the `wlan-v1` requests the `wifi` command, the desktop session and Settings make of `wland` — radios, status, scans, networks, joins and their outcome, known networks and their settings — over an injected transport, each request built in a buffer erased once its call returns, and the one wording of every refusal and join failure (`plans/WIRELESS.md` W10)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# The production transport is an optional build feature that pulls the
+# freestanding userland runtime; the pure client and its host tests never do.
+[features]
+program = ["dep:tairix-rt"]
+
+[dependencies]
+# The one wire definition of the protocol and its bounds.
+tairix-abi = { path = "../abi", version = "=0.0.0" }
+# The buffer a request, and the passphrase in it, is built in, erased when the
+# call returns.
+tairix-util = { path = "../util", version = "=0.0.0" }
+# The one rule for which characters of a network's name must be escaped to
+# show it.
+tairix-visible = { path = "../visible", version = "=0.0.0" }
+
+# For the `program` feature only: the IPC call.
+[target.'cfg(target_os = "none")'.dependencies]
+tairix-rt = { path = "../rt", version = "=0.0.0", optional = true }

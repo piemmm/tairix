@@ -149,6 +149,12 @@ impl MockStore {
     pub(crate) fn set_security(&mut self, id: u64, security: NodeSecurity) {
         self.nodes.get_mut(&id).expect("node exists").security = security;
     }
+
+    /// Add a symbolic link naming `target` at an absolute path.
+    pub(crate) fn add_symlink(&mut self, path: &str, target: &str) {
+        let id = self.add_file_with(path, target.as_bytes());
+        self.nodes.get_mut(&id).expect("node exists").kind = NodeKind::Symlink;
+    }
 }
 
 impl FilesystemRead for MockStore {
@@ -199,6 +205,18 @@ impl FilesystemRead for MockStore {
             .find(|(_, n)| n.children.iter().any(|&(_, child)| child == dir.raw()))
             .map(|(&id, _)| NodeId::from_raw(id))
             .ok_or(DriverError::NotFound)
+    }
+
+    fn read_link(&mut self, link: NodeId, out: &mut [u8]) -> Result<usize, DriverError> {
+        let n = self.nodes.get(&link.raw()).ok_or(DriverError::NotFound)?;
+        if n.kind != NodeKind::Symlink {
+            return Err(DriverError::Unsupported);
+        }
+        let target = out
+            .get_mut(..n.content.len())
+            .ok_or(DriverError::BufferTooSmall)?;
+        target.copy_from_slice(&n.content);
+        Ok(n.content.len())
     }
 
     fn read_at(&mut self, file: NodeId, offset: u64, buf: &mut [u8]) -> Result<usize, DriverError> {

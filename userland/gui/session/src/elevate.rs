@@ -262,13 +262,10 @@ impl ElevateAsk {
         password: &str,
         request: &Request,
     ) -> Option<Self> {
-        let mut held = WipedBuf::with_capacity(password.len()).ok()?;
-        held.extend_zeroed(password.len())?
-            .copy_from_slice(password.as_bytes());
         Some(Self::Offer {
             ticket,
             username: String::from(username),
-            password: held,
+            password: WipedBuf::copied(password.as_bytes())?,
             request: request.clone(),
         })
     }

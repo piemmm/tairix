@@ -9,10 +9,9 @@
 //! space that follows `=`, and one ending in a space or tab is refused rather
 //! than cut or kept on a guess. A key named twice, an unknown key, a username
 //! holding a password or a line that is no `key=value` refuses the whole file,
-//! naming the line and never its text. Only a regular file of the caller's
-//! own whose mode lets no one else read or write it, and which no
-//! access-control list opens, is read at all ([`admissible`]): a password
-//! kept where others can reach it is refused rather than offered to a server.
+//! naming the line and never its text. Only a file that may hold a secret is
+//! read at all ([`secret_file_admissible`]): a password kept where others can
+//! reach it is refused rather than offered to a server.
 //!
 //! [`sign_in`] is the one sequence every share command settles its sign-in
 //! by, over a [`SignInSeam`], and [`SignInError`] the one wording of why one
@@ -23,38 +22,31 @@ use alloc::string::String;
 use core::fmt;
 
 use tairix_abi::account::MAX_PASSWORD_LEN;
-use tairix_abi::fs::{FileKind, FileStat};
 use tairix_abi::netshare_ipc::{is_account_name, Credentials};
 use tairix_abi::secret::Secret;
 use tairix_abi::Errno;
 use tairix_util::getopt::Refusal;
 use tairix_util::quote::quote_if_needed;
-use tairix_util::secret::{SecretRefusal, WipedBuf};
+#[cfg(doc)]
+use tairix_util::secret::secret_file_admissible;
+use tairix_util::secret::{SecretFileRefusal, SecretRefusal, WipedBuf};
 
 /// The longest credentials file read, in bytes.
 pub const CREDENTIALS_FILE_MAX: usize = 4096;
 
-/// The permission bits of a credentials file that let anyone but its owner
-/// read or write it.
-const SHARED_BITS: u32 = 0o077;
-
 /// Why a credentials file could not be had.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum CredentialsFileError {
-    /// The kernel would not attest the caller, so whether the file is theirs
-    /// could not be told.
-    Unattested(Errno),
-    /// The kernel refused to open or read it.
-    Io(Errno),
-    /// It is not one a password may be read from.
+    /// It could not be read, or may not hold a secret.
+    Read(SecretFileRefusal),
+    /// What it holds is out of shape.
     Refused(CredentialsError),
 }
 
 impl fmt::Display for CredentialsFileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unattested(errno) => write!(f, "it could not be checked as yours: {errno}"),
-            Self::Io(errno) => write!(f, "{errno}"),
+            Self::Read(why) => write!(f, "{why}"),
             Self::Refused(why) => write!(f, "{why}"),
         }
     }
@@ -71,15 +63,9 @@ pub(crate) struct FileCredentials<'a> {
     pub password: Option<Secret<'a>>,
 }
 
-/// Why a credentials file was refused.
+/// Why what a credentials file holds was refused.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum CredentialsError {
-    /// It is no regular file.
-    NotAFile,
-    /// It is not the caller's own, or someone else may read or write it.
-    Exposed,
-    /// It is longer than [`CREDENTIALS_FILE_MAX`].
-    TooLong,
     /// It is not UTF-8 text.
     NotText,
     /// This line, counted from one, is no `key=value`, names an unknown key,
@@ -98,11 +84,6 @@ pub enum CredentialsError {
 impl fmt::Display for CredentialsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotAFile => f.write_str("it is not a regular file"),
-            Self::Exposed => f.write_str(
-                "it must be your own, and readable and writable by no one else (mode 0600)",
-            ),
-            Self::TooLong => write!(f, "it is longer than {CREDENTIALS_FILE_MAX} bytes"),
             Self::NotText => f.write_str("it is not UTF-8 text"),
             Self::Line(line) => write!(
                 f,
@@ -122,23 +103,6 @@ impl fmt::Display for CredentialsError {
             ),
         }
     }
-}
-
-/// Whether the file `stat` describes may be read for the caller `uid`: a
-/// regular file of `uid`'s own whose mode lets no one else read or write it,
-/// and which no access-control list opens beside its mode.
-///
-/// # Errors
-///
-/// [`CredentialsError::NotAFile`], [`CredentialsError::Exposed`].
-pub const fn admissible(stat: &FileStat, uid: u32) -> Result<(), CredentialsError> {
-    if !matches!(stat.kind, FileKind::Regular) {
-        return Err(CredentialsError::NotAFile);
-    }
-    if stat.uid != uid || stat.mode & SHARED_BITS != 0 || stat.acl {
-        return Err(CredentialsError::Exposed);
-    }
-    Ok(())
 }
 
 /// Read a credentials file's `bytes`.
@@ -286,13 +250,14 @@ pub(crate) fn filed_password<'a>(
 
 /// What a sign-in asks of the program making it.
 pub trait SignInSeam {
-    /// The credentials file `path`, read only where [`admissible`] admits it
-    /// for the caller the kernel attests.
+    /// The credentials file `path`, at most [`CREDENTIALS_FILE_MAX`] bytes,
+    /// read only where [`secret_file_admissible`] admits it for the caller the
+    /// kernel attests.
     ///
     /// # Errors
     ///
     /// Why it could not be read, or may not be.
-    fn credentials_file(&self, path: &str) -> Result<WipedBuf, CredentialsFileError>;
+    fn credentials_file(&self, path: &str) -> Result<WipedBuf, SecretFileRefusal>;
 
     /// The caller's own account name, or `None` when the account directory
     /// lists none.
@@ -434,7 +399,7 @@ pub fn sign_in<T, E: From<SignInError>>(
         .file
         .map(|path| seam.credentials_file(path))
         .transpose()
-        .map_err(refused)?;
+        .map_err(|why| refused(CredentialsFileError::Read(why)))?;
     let filed = match &file {
         Some(text) => parse(text).map_err(|why| refused(CredentialsFileError::Refused(why)))?,
         None => FileCredentials::default(),

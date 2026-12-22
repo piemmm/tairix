@@ -1098,11 +1098,28 @@ mod tests {
                 "link",
                 "member-health",
                 "neighbors",
-                "routes"
+                "routes",
+                "wireless/"
             ]
         );
         assert_eq!(leaves.candidates[2].insert, "state:net/wan/link");
-        assert!(leaves.candidates.iter().all(|c| c.closing == Some(' ')));
+        let (closed, open) = leaves.candidates.split_at(leaves.candidates.len() - 1);
+        assert!(closed.iter().all(|c| c.closing == Some(' ')));
+        assert!(
+            open.iter().all(|c| c.closing.is_none()),
+            "a segment stays open"
+        );
+
+        let radio = complete(
+            "cat state:net/wan/wireless/",
+            27,
+            CommandEnv::default(),
+            &lister,
+        );
+        assert_eq!(
+            displays(&radio.candidates),
+            ["bssid", "channel", "security", "signal", "ssid", "state"]
+        );
 
         // A partial leaf narrows, and the span covers the whole word so the
         // insert replaces it entire.

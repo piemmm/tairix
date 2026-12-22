@@ -130,6 +130,9 @@ hidden character it needs is `lib/visible`'s (`docs/src/lib/visible.md`).
   saturates at `u64::MAX` rather than wrapping, since a count larger than
   the input is served exactly by "all of it". The tool-specific sign
   handling (`head`'s leading `-`, `tail`'s `+`) stays in each tool.
+* `sentence` — a service's wording, written in the lower case and without a
+  full stop so a surface can embed it, made a sentence of its own: what an
+  alert's detail or a panel's notice states.
 * `secret` — the one definition of "the secret is gone": `wipe` overwrites a
   byte slice through volatile writes and fences afterwards, a word at a time
   across its aligned middle; `wipe_with` does the same for a slice of any
@@ -140,8 +143,15 @@ hidden character it needs is `lib/visible`'s (`docs/src/lib/visible.md`).
   time — of bytes, or of another `Erasable` element, the characters of a
   password being prepared — which never grows past the block it was made
   with, since a buffer that moved to a larger block would leave a copy in the
-  one it outgrew.
-  Neither shows what it holds in `Debug`. A
+  one it outgrew. `WipedBuf::copied` is how a secret leaves a control for the
+  one exchange that carries it: a copy in a block sized to it.
+  Neither shows what it holds in `Debug`. `secret_file_admissible` is the one
+  rule for a file a secret may be read from — a regular file of the caller's
+  own whose mode lets no one else read or write it and which no access-control
+  list opens — and `tairix_rt::read_secret_file` applies it to the descriptor
+  the file was opened as, so a share command's credentials file and `wifi`'s
+  passphrase file are judged alike (`SecretFileRefusal` says why one was not
+  read). A
   plain `fill(0)` before the bytes are freed or reused is a dead store the
   optimiser may delete outright, so every credential, key and secret buffer
   in the tree — the elevation client, prompt and broker, the greeter's and

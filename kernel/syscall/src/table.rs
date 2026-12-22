@@ -259,6 +259,11 @@ pub trait SyscallHandlers {
         handle: IrqHandle,
         timeout_ns: u64,
     ) -> SyscallResult;
+    /// Arm `handle`, the calling task's binding, for its line's next fire
+    /// without waiting or taking a fire it has not taken, unmasking a line no
+    /// binding holds any longer. `Ok(0)`, or `Err(Errno::NotFound)` for a
+    /// handle not the caller's.
+    fn irq_rearm(&self, caller: &CallerContext<'_>, handle: IrqHandle) -> SyscallResult;
     /// Fill the user buffer at `buf` with up to `len` cryptographically
     /// secure random bytes drawn from the kernel output reserve, returning the number of bytes written.
     ///
@@ -4220,6 +4225,9 @@ impl<'a, H: SyscallHandlers + ?Sized, S: Sink + ?Sized> Dispatcher<'a, H, S> {
                 let handle = IrqHandle::from_raw(args.0[0]);
                 self.handlers.irq_wait(caller, handle, args.0[1])
             }
+            SyscallNumber::IRQ_REARM => self
+                .handlers
+                .irq_rearm(caller, IrqHandle::from_raw(args.0[0])),
             SyscallNumber::RANDOM_GET => {
                 let len = decode_len(args.0[1])?;
                 // `from_bits` rejects any reserved bit.
@@ -5949,6 +5957,10 @@ mod tests {
             _timeout_ns: u64,
         ) -> SyscallResult {
             self.record("irq_wait");
+            Ok(0)
+        }
+        fn irq_rearm(&self, _c: &CallerContext<'_>, _h: IrqHandle) -> SyscallResult {
+            self.record("irq_rearm");
             Ok(0)
         }
         fn random_get(
@@ -7768,6 +7780,9 @@ mod tests {
         fn irq_wait(&self, _c: &CallerContext<'_>, _h: IrqHandle, _t: u64) -> SyscallResult {
             Err(Errno::NotImplemented)
         }
+        fn irq_rearm(&self, _c: &CallerContext<'_>, _h: IrqHandle) -> SyscallResult {
+            Err(Errno::NotImplemented)
+        }
         fn random_get(
             &self,
             _c: &CallerContext<'_>,
@@ -8929,6 +8944,35 @@ mod tests {
             .is_ok());
         assert_eq!(h.last(), Some("irq_wait"));
         assert!(sink.ids().is_empty(), "irq_wait must not audit on success");
+    }
+
+    #[test]
+    fn irq_rearm_passes_its_handle_and_is_gated_like_irq_wait() {
+        let sink = RecordingSink::new();
+        let caps = build_caps(&[CapabilityId::IRQ_BIND], &sink);
+        let ctx = CallerContext {
+            task_id: TaskId(7),
+            caps: &caps,
+        };
+        let h = MockHandlers::default();
+        let d = Dispatcher::new(&h, &sink);
+        let mut args = RawArgs::ZERO;
+        args.0[0] = 0xCAFE_F00D_DEAD_BEEF;
+        assert!(d
+            .dispatch(&ctx, u64::from(SyscallNumber::IRQ_REARM.as_u16()), args)
+            .is_ok());
+        assert_eq!(h.last(), Some("irq_rearm"));
+        assert!(sink.ids().is_empty(), "unaudited per call");
+
+        let bare = build_caps(&[], &sink);
+        let ctx = CallerContext {
+            task_id: TaskId(8),
+            caps: &bare,
+        };
+        assert_eq!(
+            d.dispatch(&ctx, u64::from(SyscallNumber::IRQ_REARM.as_u16()), args),
+            Err(Errno::PermissionDenied)
+        );
     }
 
     #[test]

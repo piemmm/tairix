@@ -3,7 +3,6 @@
 
 extern crate std;
 
-use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -24,8 +23,10 @@ use tairix_vcmailbox::{MailboxError, MailboxTransport};
 
 use super::{base_clock_hz, open, FailureLog, FirmwareSupply, BRING_UP_FAILED, TRANSFER_FAILED};
 use crate::regs;
-use crate::trace::{FaultReport, Trace, TransferFault, WaitEnd};
+use crate::trace::Trace;
 use crate::{CardSupply, SignalVoltage};
+use tairix_sdhci::engine::{Fault, FaultReport};
+use tairix_sdhci::host::{Note, WaitEnd};
 
 const IO_LINE: u8 = 4;
 const POWER_LINE: u8 = 6;
@@ -72,9 +73,15 @@ impl Delay for Unreached {
 }
 
 impl CompletionWait for Unreached {
-    fn await_irq(&self) -> CompletionSignal {
+    fn await_irq(&self, _budget_ns: u64) -> CompletionSignal {
         CompletionSignal::TimedOut
     }
+
+    fn serviced(&self) {}
+
+    fn idle(&self) {}
+
+    fn active(&self) {}
 }
 
 /// The ids of every event recorded.
@@ -88,11 +95,6 @@ impl Sink for Recorder {
 }
 
 impl Recorder {
-    /// A recorder for the life of the test binary, as a driver keeps its log.
-    fn leaked() -> &'static Self {
-        Box::leak(Box::default())
-    }
-
     fn ids(&self) -> Vec<u32> {
         self.0.lock().expect("recorder").clone()
     }
@@ -251,20 +253,18 @@ fn a_refused_switch_is_the_firmwares_error() {
 
 #[test]
 fn open_refuses_a_node_naming_no_register_window_and_says_so() {
-    let audit = Recorder::leaked();
-    let wait: &'static Unreached = Box::leak(Box::new(Unreached));
+    let audit = Recorder::default();
     let host = BareHost { mmio_map: true };
-    let refused = open(&host, &sd_node(None, None, false), wait, audit);
+    let refused = open(&host, &sd_node(None, None, false), &Unreached, &audit);
     assert_eq!(refused.err(), Some(DriverError::NotFound));
     assert_eq!(audit.ids(), [BRING_UP_FAILED.0]);
 }
 
 #[test]
 fn open_refuses_a_host_that_may_not_map_the_window_and_says_so() {
-    let audit = Recorder::leaked();
-    let wait: &'static Unreached = Box::leak(Box::new(Unreached));
+    let audit = Recorder::default();
     let host = BareHost { mmio_map: false };
-    let refused = open(&host, &sd_node(None, None, true), wait, audit);
+    let refused = open(&host, &sd_node(None, None, true), &Unreached, &audit);
     assert_eq!(refused.err(), Some(DriverError::PermissionDenied));
     assert_eq!(audit.ids(), [BRING_UP_FAILED.0]);
 }
@@ -285,10 +285,6 @@ impl Sink for FieldRecorder {
 }
 
 impl FieldRecorder {
-    fn leaked() -> &'static Self {
-        Box::leak(Box::default())
-    }
-
     fn events(&self) -> Vec<(u32, Vec<String>)> {
         self.0.lock().expect("recorder").clone()
     }
@@ -301,7 +297,7 @@ fn corrupted_read(lba: u64, blocks: u64) -> Trace {
         write: false,
         lba,
         blocks,
-        fault: Some(TransferFault {
+        fault: Some(Fault {
             command: 18,
             report: FaultReport::Wait {
                 register: regs::REG_INTERRUPT,
@@ -316,8 +312,8 @@ fn corrupted_read(lba: u64, blocks: u64) -> Trace {
 
 #[test]
 fn a_failed_transfer_is_recorded_with_the_step_and_what_the_controller_saw() {
-    let audit = FieldRecorder::leaked();
-    let mut log = FailureLog::new(audit);
+    let audit = FieldRecorder::default();
+    let mut log = FailureLog::new(&audit);
     log.note(&corrupted_read(4096, 512));
     let events = audit.events();
     let [(id, fields)] = &events[..] else {
@@ -348,20 +344,20 @@ fn a_failed_transfer_is_recorded_with_the_step_and_what_the_controller_saw() {
 
 #[test]
 fn only_a_failed_transfer_is_counted() {
-    let audit = FieldRecorder::leaked();
-    let mut log = FailureLog::new(audit);
-    log.note(&Trace::Command { index: 18, arg: 0 });
-    log.note(&Trace::Response {
+    let audit = FieldRecorder::default();
+    let mut log = FailureLog::new(&audit);
+    log.note(&Trace::Host(Note::Command { index: 18, arg: 0 }));
+    log.note(&Trace::Host(Note::Response {
         index: 18,
         response: 0,
-    });
+    }));
     assert!(audit.events().is_empty());
 }
 
 #[test]
 fn a_card_failing_every_transfer_is_recorded_each_time_the_count_doubles() {
-    let audit = FieldRecorder::leaked();
-    let mut log = FailureLog::new(audit);
+    let audit = FieldRecorder::default();
+    let mut log = FailureLog::new(&audit);
     for lba in 0..9 {
         log.note(&corrupted_read(lba, 1));
     }

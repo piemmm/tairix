@@ -87,13 +87,6 @@ pub fn ipv4_multicast_mac(group: &crate::addr::Ipv4Addr) -> MacAddress {
     MacAddress([0x01, 0x00, 0x5E, o[1] & 0x7F, o[2], o[3]])
 }
 
-/// True when `mac` is a group (multicast or broadcast) address: the
-/// I/G bit of the first octet is set (IEEE 802).
-#[must_use]
-pub fn is_group_mac(mac: MacAddress) -> bool {
-    mac.as_octets()[0] & 0x01 != 0
-}
-
 /// Write an Ethernet II header into `out`, returning its length.
 ///
 /// Returns `None` when `out` cannot hold the 14-byte header.

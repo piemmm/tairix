@@ -24,9 +24,9 @@ tairix_rt::waitset_ctl(
     MY_TOKEN,
 );
 
-// 2. Read, when the park reports MY_TOKEN.
-let mut buf = [0u8; NOTICE_PAYLOAD_MAX];
-let len = tairix_rt::notice_read(NoticeTopic::Desktop, &mut buf);
+// 2. Read, when the park reports MY_TOKEN: the payload decoded whole, or
+//    the refusal.
+let notice = tairix_rt::notice(NoticeTopic::Desktop);
 
 // 3. Publish, if this process is the topic's authority.
 tairix_rt::notice_publish(&Notice::Desktop(info));
@@ -35,7 +35,8 @@ tairix_rt::notice_publish(&Notice::Desktop(info));
 No syscall subscribes: `waitset_ctl` already carries the member, so a process
 that already parks on a wait-set picks the topic up with one more `Add`.
 
-`notice_read` is unprivileged and never blocks. That matters: the wake lands on
+`notice_read` is unprivileged and never blocks; `tairix_rt::notice` is the one
+read-and-decode over it every reader shares. That matters: the wake lands on
 the loop that owes the user a frame, and an IPC round trip there would be the
 blocking I/O an interactive surface may not perform.
 
@@ -43,17 +44,18 @@ blocking I/O an interactive surface may not perform.
 
 | Topic | Payload | Published by | Read by |
 |---|---|---|---|
-| `Desktop` | `DesktopInfo` (192 bytes) | the holder of a seat's live display lease | every windowed application |
+| `Desktop` | `DesktopInfo` (200 bytes) | the holder of a seat's live display lease | every windowed application |
 | `Mounts` | none — the generation *is* the news | the kernel, on every mount-table mutation and every change to the volume behind a mount | the file manager's places rail, PID 1, the device manager, and login's text prompt, which re-checks whether a graphical login can start |
 | `MemoryPressure` | the band depth (1 byte) | the kernel, from the pressure gauge | any process holding a reclaimable cache |
-| `DisplayLease` | the boot seat's lease word and its holder's login session (`DisplayLease`, 24 bytes) | the kernel, from its seat registry | the display and audio services and the cue authority alone |
+| `DisplayLease` | the boot seat's lease word and its holder's login session (`DisplayLease`, 24 bytes) | the kernel, from its seat registry | the display, audio and wireless services and the cue authority alone |
 | `AudioCapture` | the capture streams moving frames (`u32`, 4 bytes) | the audio service | the session's recording indicator |
 | `AudioDevices` | how many times a device or its controls changed (`u64`, 8 bytes) | the audio service | the session, which remembers its user's controls |
 | `Network` | how many times an interface's presence, link, addresses, address states or the servers its leases name changed (`u64`, 8 bytes) | the network stack | the Switchboard, which re-reads the interfaces for the bar's network signal; the clock service, which reads the time servers the network offers again; `ping`, `traceroute` and `telnet`, which wait on it for a route rather than a timer |
 | `DisplayOutput` | how many times the display's output arrived, left or ran another mode (`u64`, 8 bytes) | the display service | the desktop session and the login screen, which re-read the output and follow it, and login's text prompt, which gives way to a graphical login once one can start |
 | `CueAuthority` | the cue authority's process instance (`ProcId`, 16 bytes) | the cue authority, naming itself | the desktop session, which hands its user's chosen sound files to that instance |
 | `Configuration` | how many times what the machine's settings documents hold moved (`u64`, 8 bytes) | the settings service | the clock, cooling and network-share services and the Settings application, which read the store again from the kernel (`system_config_read`) |
-| `Services` | how many times a service's enrolment or state moved (`u64`, 8 bytes) | the service manager (PID 1) | the Settings application's Sharing pane, which asks each sharing service's state again (`SERVICE_STATE`) |
+| `Services` | how many times a service's enrolment or state moved (`u64`, 8 bytes) | the service manager (PID 1) | the device manager, which offers a relaunched service what its predecessor was handed; the SMB server's announcer, which waits for the discovery service; the Settings application's Sharing pane, which asks each sharing service's state again (`SERVICE_STATE`) |
+| `Wireless` | how many times each listing the wireless service answers moved (`WirelessMoves`, 24 bytes): the radios — one bound or lost, turned on or off, scanning, joining or leaving, its signal crossing an edge, or who may change it moving — the networks in range and the one joined, and the networks remembered | the wireless service, resuming past the counts the kernel holds when it starts again | the desktop session's Wi-Fi signal and panel and the Settings *Wi-Fi* pane, each of which reads again only the listings that moved (`wlan-v1`), and the `wifi` command's `scan` and `connect` |
 
 The set is closed and deliberately small. A topic exists only where a *state*
 must be agreed; an occurrence a subscriber must witness individually — a
@@ -77,8 +79,9 @@ never reads a shape the publisher could not have meant. `Notice::encode` /
 retention. It is a containment bound, not a capacity: it is what stops a
 topic's payload growing into a channel. It is derived from the closed topic set
 as the widest topic's own record — today the desktop's, which carries the
-desktop's size and its output's, the scale, the four theme axes, the
-double-click interval and the text.
+desktop's size, its output's and its work area's, the scale, the four theme
+axes, the double-click interval, the text, the machine's and the clocks'
+zones, the frame rate and the settings generation.
 
 ## Authority
 
@@ -112,6 +115,11 @@ Publishing is authorised per topic, and no topic needed a new capability:
 - **`Services`** admits only the process bound to `SERVICE_CONTROL_ENDPOINT` —
   the service manager, which holds every service's enrolment and state, so no
   program can fake or hide a service starting or stopping.
+- **`Wireless`** admits only the process bound to `WLAN_ENDPOINT` — the
+  wireless service, which owns every radio, so no program can fake or hide a
+  change to them. The edge says only that something moved: the networks in
+  range and where the machine is joined stay behind the service's own
+  admission, since they locate the machine.
 - **`Mounts`**, **`MemoryPressure`** and **`DisplayLease`** are kernel-owned: a
   userland publish to any of them is refused with `PermissionDenied`.
 
@@ -124,17 +132,19 @@ as.
 
 *Reading* is ungated for every topic but one. `Desktop`, `Mounts`,
 `MemoryPressure`, `AudioCapture`, `AudioDevices`, `Network`, `DisplayOutput`,
-`CueAuthority`, `Configuration` and `Services` are machine-wide facts no principal owns — whether a sound
-device is in use is public on every system, the network and output edges say
-only that something moved, never what, and a service's instance is a name to
+`CueAuthority`, `Configuration`, `Services` and `Wireless` are machine-wide
+facts no principal owns — whether a sound device is in use is public on every
+system, the network, output and wireless edges say only that something moved,
+never what, and a service's instance is a name to
 hand things to, which grants nothing — so gating them would only force
 applications to guess at facts the system knows. What the output runs now
 stays behind the display service's lease-gated `Query`.
 `DisplayLease` is not such a fact: when a console lease is taken and given up
 is what the seat inventory reports only under `CAP_SYSINFO_HW`. It is read,
 subscribed to and woken for only by the services that follow the seat, the
-processes bound to the reserved `DISPLAY_ENDPOINT`, `AUDIO_ENDPOINT` and
-`SOUND_CUE_ENDPOINT` — binds only a privileged service can make — and anyone
+processes bound to the reserved `DISPLAY_ENDPOINT`, `AUDIO_ENDPOINT`,
+`SOUND_CUE_ENDPOINT` and `WLAN_ENDPOINT` — binds only a privileged service can
+make — and anyone
 else is refused `PermissionDenied`. A member whose owner has since given the
 rendezvous up reports nothing more.
 

@@ -161,7 +161,7 @@ impl Translation {
         };
         let bound = env
             .table
-            .bind_exclusive(line, FAULT_OWNER)
+            .bind_kernel(line, FAULT_OWNER, alloc::vec::Vec::new())
             .map_err(|_| refuse(&held, false, "unbound"))?;
         held.handle = Some(bound.handle);
         // Only once the line is the kernel's alone, so no other owner's
@@ -367,6 +367,9 @@ fn wait(waiter: &IrqParkWaiter, timeout_ns: u64) -> Result<(), &'static str> {
         WaitOutcome::Ready | WaitOutcome::TimedOut => Ok(()),
         WaitOutcome::NotFound => Err("unbound"),
         WaitOutcome::Quarantined => Err("quarantined"),
+        // A kernel service's binding is never silenced, so this ends the wait
+        // as a binding it no longer holds would.
+        WaitOutcome::Silenced => Err("silenced"),
         WaitOutcome::Aborted(_) => Err("unparkable"),
     }
 }

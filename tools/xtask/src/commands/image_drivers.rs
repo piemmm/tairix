@@ -136,6 +136,10 @@ pub const PCM5122_STORE_PATH: &[&[u8]] = &[b"Drivers", b"audio", b"pcm5122", b"R
 /// bundle (the Raspberry Pi 4B's on-board gigabit Ethernet).
 pub const GENET_STORE_PATH: &[&[u8]] = &[b"Drivers", b"network", b"genet", b"Run"];
 
+/// Store path of the CYW43455/CYW43456 radio driver bundle: class `network`,
+/// the `brcmfmac` leaf naming the chip family's full-MAC driver.
+pub const BRCMFMAC_STORE_PATH: &[&[u8]] = &[b"Drivers", b"network", b"brcmfmac", b"Run"];
+
 /// Store path of the USB mass-storage class-driver bundle: class `storage`,
 /// the `usb_msd` leaf naming the (vendor-neutral) driver.
 pub const USB_MSD_STORE_PATH: &[&[u8]] = &[b"Drivers", b"storage", b"usb_msd", b"Run"];
@@ -201,6 +205,10 @@ pub const IRQ_BRCMSTB_L2_STORE_PATH: &[&[u8]] = &[b"Drivers", b"irq", b"brcmstb_
 /// Store path of the BCM2835-family GPIO controller driver bundle: class
 /// `gpio`, the leaf `bcm2835` its controller family is named for.
 pub const GPIO_BCM2835_STORE_PATH: &[&[u8]] = &[b"Drivers", b"gpio", b"bcm2835", b"Run"];
+
+/// Store path of the SDIO host on an SDHCI controller: class `bus_sdio`, the
+/// leaf `sdhci` its controller standard is named for.
+pub const SDIO_SDHCI_STORE_PATH: &[&[u8]] = &[b"Drivers", b"bus_sdio", b"sdhci", b"Run"];
 
 /// Store path of the BCM2711 AVS temperature sensor driver bundle: class
 /// `sensor`, the part leaf `bcm2711_thermal`.
@@ -758,6 +766,29 @@ pub fn build_venus_check_bundle(
     )
 }
 
+/// Build and sign the Wi-Fi vertical's fixture radio (`plans/WIRELESS.md`
+/// W11), which binds the virtio-net node in its driver's place with that
+/// driver's capabilities and bind table.
+///
+/// # Errors
+///
+/// As [`build_vcmailbox_bundle`].
+pub fn build_wlansim_bundle(
+    ctx: &Context,
+    arch: PieArch,
+    profile: ImageProfile,
+) -> Result<Vec<u8>, String> {
+    sign_bundle(
+        ctx,
+        arch,
+        "tairix-test-wlansim-driver",
+        &["program"],
+        tairix_drv_network_virtio_net_driver::REQUIRED_CAPABILITIES,
+        tairix_drv_network_virtio_net::BIND_KEYS,
+        profile,
+    )
+}
+
 /// Build and sign the BCM2711 display engine bundle.
 ///
 /// It maps the HVS's and the pixel valves' windows (`CAP_MMIO_MAP`), carves
@@ -1100,6 +1131,33 @@ pub fn build_genet_bundle(
     )
 }
 
+/// Build and sign the CYW43455/CYW43456 radio driver bundle.
+///
+/// It calls the card's channel and the firmware endpoint, both restricted to
+/// their grants (`CAP_IPC_ENDPOINT`), maps the regions it shares with the
+/// card's host and the stack (`CAP_SHM`), binds and publishes its two
+/// channels (`CAP_IPC_BIND_PRIVILEGED`, `CAP_HW_EMIT`). Carries
+/// `tairix_drv_network_brcmfmac::BIND_KEYS`; its firmware is planted beside
+/// it from `tairix_drv_network_brcmfmac::firmware::FIRMWARE`.
+///
+/// # Errors
+///
+/// As [`build_vcmailbox_bundle`].
+pub fn build_brcmfmac_bundle(
+    ctx: &Context,
+    arch: PieArch,
+    profile: ImageProfile,
+) -> Result<Vec<u8>, String> {
+    build_bundle(
+        ctx,
+        arch,
+        "tairix-drv-network-brcmfmac",
+        tairix_drv_network_brcmfmac::REQUIRED_CAPABILITIES,
+        tairix_drv_network_brcmfmac::BIND_KEYS,
+        profile,
+    )
+}
+
 /// Build and sign the PL031 real-time-clock driver bundle.
 ///
 /// It maps its discovered counter window (`CAP_MMIO_MAP`) and binds the
@@ -1373,6 +1431,34 @@ pub fn build_gpio_bcm2835_bundle(
     )
 }
 
+/// Build and sign the SDIO host bundle for installation into the image's
+/// `/System/Drivers/` store.
+///
+/// It maps the controller's registers (`CAP_MMIO_MAP`), binds its line
+/// (`CAP_IRQ_BIND`), carves its ADMA2 staging (`CAP_MEM_DMA`), makes the
+/// region the card's channel moves data through (`CAP_SHM`), binds that
+/// channel restricted to its grant's holder (`CAP_IPC_BIND_PRIVILEGED`) and
+/// publishes the card's node (`CAP_HW_EMIT`). Carries
+/// `tairix_drv_bus_sdio_sdhci::BIND_KEYS`.
+///
+/// # Errors
+///
+/// As [`build_vcmailbox_bundle`].
+pub fn build_sdio_sdhci_bundle(
+    ctx: &Context,
+    arch: PieArch,
+    profile: ImageProfile,
+) -> Result<Vec<u8>, String> {
+    build_bundle(
+        ctx,
+        arch,
+        "tairix-drv-bus-sdio-sdhci",
+        tairix_drv_bus_sdio_sdhci::REQUIRED_CAPABILITIES,
+        tairix_drv_bus_sdio_sdhci::BIND_KEYS,
+        profile,
+    )
+}
+
 /// Build and sign the BCM2711 AVS temperature sensor driver bundle.
 ///
 /// It maps the AVS monitor's window its node is granted (`CAP_MMIO_MAP`),
@@ -1618,12 +1704,27 @@ pub fn venus_driver_store_files(
         .map_err(Clone::clone)
 }
 
-/// The keyboard, `display` and NIC drivers an autoload disk carries.
+/// The keyboard, `display` and virtio-net drivers an autoload disk carries.
 fn autoload_set(
     ctx: &Context,
     arch: PieArch,
     profile: ImageProfile,
     display: AppStoreFile,
+) -> Result<Vec<AppStoreFile>, String> {
+    let nic = store_file(
+        VIRTIO_NET_STORE_PATH,
+        build_virtio_net_bundle(ctx, arch, profile)?,
+    );
+    autoload_set_with(ctx, arch, profile, display, nic)
+}
+
+/// The keyboard, `display` and `nic` drivers of a graphical disk.
+fn autoload_set_with(
+    ctx: &Context,
+    arch: PieArch,
+    profile: ImageProfile,
+    display: AppStoreFile,
+    nic: AppStoreFile,
 ) -> Result<Vec<AppStoreFile>, String> {
     Ok(vec![
         store_file(
@@ -1631,11 +1732,44 @@ fn autoload_set(
             build_virtio_kbd_bundle(ctx, arch, profile)?,
         ),
         display,
-        store_file(
-            VIRTIO_NET_STORE_PATH,
-            build_virtio_net_bundle(ctx, arch, profile)?,
-        ),
+        nic,
     ])
+}
+
+/// The [`autoload_driver_store_files`] set with the fixture radio in the
+/// virtio-net driver's place (`plans/WIRELESS.md` W13): the Wi-Fi desktop
+/// vertical's disk. Built once per xtask process and memoised.
+///
+/// # Errors
+///
+/// As [`autoload_driver_store_files`], or a fixture radio that cannot be
+/// built.
+pub fn wifi_desktop_driver_store_files(
+    ctx: &Context,
+    arch: PieArch,
+    profile: ImageProfile,
+) -> Result<&'static [AppStoreFile], String> {
+    static FILES: [OnceLock<Result<Vec<AppStoreFile>, String>>; MEMO_SLOTS] =
+        [const { OnceLock::new() }; MEMO_SLOTS];
+    FILES[memo_slot(arch, profile)]
+        .get_or_init(|| {
+            autoload_set_with(
+                ctx,
+                arch,
+                profile,
+                store_file(
+                    FRAMEBUFFER_STORE_PATH,
+                    build_framebuffer_bundle(ctx, arch, profile)?,
+                ),
+                store_file(
+                    VIRTIO_NET_STORE_PATH,
+                    build_wlansim_bundle(ctx, arch, profile)?,
+                ),
+            )
+        })
+        .as_ref()
+        .map(Vec::as_slice)
+        .map_err(Clone::clone)
 }
 
 /// The signed **virtio sound driver bundle alone**, paired with its store
@@ -1893,6 +2027,33 @@ pub fn net_driver_store_files(
             Ok(vec![store_file(
                 VIRTIO_NET_STORE_PATH,
                 build_virtio_net_bundle(ctx, arch, profile)?,
+            )])
+        })
+        .as_ref()
+        .map(Vec::as_slice)
+        .map_err(Clone::clone)
+}
+
+/// The fixture radio alone, at the virtio-net driver's store path, so it binds
+/// the NIC in that driver's place: the Wi-Fi vertical's driver set, which
+/// drives its guest over a text console as the stream vertical does. Built
+/// once per xtask process and memoised.
+///
+/// # Errors
+///
+/// As [`build_wlansim_bundle`].
+pub fn wifi_driver_store_files(
+    ctx: &Context,
+    arch: PieArch,
+    profile: ImageProfile,
+) -> Result<&'static [AppStoreFile], String> {
+    static FILES: [OnceLock<Result<Vec<AppStoreFile>, String>>; MEMO_SLOTS] =
+        [const { OnceLock::new() }; MEMO_SLOTS];
+    FILES[memo_slot(arch, profile)]
+        .get_or_init(|| {
+            Ok(vec![store_file(
+                VIRTIO_NET_STORE_PATH,
+                build_wlansim_bundle(ctx, arch, profile)?,
             )])
         })
         .as_ref()

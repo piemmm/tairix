@@ -12,30 +12,42 @@ pub(crate) trait TreeCalls {
     fn settle(&mut self) -> i64;
 }
 
-/// Publish through `tree` the node `compatible` of `class` naming a bound
-/// channel's `endpoint` and stating `facts`, then settle the driver's own
-/// node: the channel is the one child a channel-serving driver publishes.
-/// Answers the node's id.
+/// A channel's node: what the device is, the bound endpoint the node names,
+/// and the facts it states.
+#[derive(Copy, Clone, Debug)]
+pub struct ChannelNode<'a> {
+    /// The device's class.
+    pub class: HwDeviceClass,
+    /// The channel's `compatible`.
+    pub compatible: &'a [u8],
+    /// The bound endpoint the channel is served on.
+    pub endpoint: u64,
+    /// What the node states beside the endpoint.
+    pub facts: &'a [HwResource],
+}
+
+/// Publish through `tree` the nodes of `channels`, in order, then settle the
+/// driver's own node: they are every child a channel-serving driver's device
+/// presents, so the device manager, which waits for the settle, never sees a
+/// device with only some of its channels.
 ///
 /// # Errors
 ///
-/// Why the node could not be built or was refused, settling nothing.
-pub(crate) fn publish_channel(
+/// Why a node could not be built or was refused, settling nothing.
+pub(crate) fn publish_channels(
     tree: &mut impl TreeCalls,
-    class: HwDeviceClass,
-    compatible: &[u8],
-    endpoint: u64,
-    facts: &[HwResource],
-) -> Result<u32, Errno> {
-    let mut node = HwNode::new(0, HW_NODE_ROOT, class);
-    node.push_match_key(HwMatchKey::compatible(compatible)?)?;
-    node.push_resource(HwResource::endpoint(endpoint))?;
-    for fact in facts {
-        node.push_resource(*fact)?;
+    channels: &[ChannelNode<'_>],
+) -> Result<(), Errno> {
+    for channel in channels {
+        let mut node = HwNode::new(0, HW_NODE_ROOT, channel.class);
+        node.push_match_key(HwMatchKey::compatible(channel.compatible)?)?;
+        node.push_resource(HwResource::endpoint(channel.endpoint))?;
+        for fact in channel.facts {
+            node.push_resource(*fact)?;
+        }
+        Errno::syscall_result(tree.emit(&node))?;
     }
-    let id = Errno::syscall_result(tree.emit(&node))?;
-    let id = u32::try_from(id).map_err(|_| Errno::OutOfRange)?;
     // A refused settle only leaves the device manager to wait out its bound.
     let _ = tree.settle();
-    Ok(id)
+    Ok(())
 }

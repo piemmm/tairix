@@ -2164,7 +2164,11 @@ fn served_once(
     let table: &'static IrqTable = crate::forever(Box::new(IrqTable::new(31)));
     if held {
         table
-            .bind_exclusive(LINE, tairix_kernel_sec::ProcessId(0x99))
+            .bind_kernel(
+                LINE,
+                tairix_kernel_sec::ProcessId(0x99),
+                alloc::vec::Vec::new(),
+            )
             .unwrap();
     }
     let msi = vector();
@@ -2434,7 +2438,9 @@ fn a_wired_fault_line_another_owner_holds_keeps_its_trigger() {
     let translation: &'static Translation = crate::forever(Box::new(wired(model, tree)));
     let table: &'static IrqTable = crate::forever(Box::new(IrqTable::new(31)));
     let holder = tairix_kernel_sec::ProcessId(0x99);
-    table.bind_exclusive(WIRED.line, holder).unwrap();
+    table
+        .bind_kernel(WIRED.line, holder, alloc::vec::Vec::new())
+        .unwrap();
     let sink = audit_sink();
     let env = FaultEnv {
         table,

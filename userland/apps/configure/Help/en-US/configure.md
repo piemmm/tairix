@@ -89,6 +89,17 @@ never changes a result.
   a few kilobytes when idle and megabytes when fully buffered: the budget
   carries many quiet connections or fewer busy ones, as the workload
   really is.
+- `wireless.control` — `seat` or `admin`: who besides an administrator may
+  change the machine's Wi-Fi. `seat` (the default) lets whoever is at the
+  machine turn the radio on or off and join or leave networks; `admin`
+  leaves them reading only.
+- `wireless.country` — `world` or a two-letter country code such as `GB`:
+  the radio rules every Wi-Fi radio keeps to. `world` (the default) keeps to
+  the rules every country allows.
+- `wireless.private-address` — `on` or `off`: whether a network new to the
+  machine is joined from an address made for that network alone rather than
+  the radio's own. `on` is the default; each remembered network keeps its
+  own choice.
 - `smb.dialect.floor` — `3.0`, `3.0.2`, or `3.1.1`: the oldest SMB version
   a network share is reached with. `3.0` (the default) reaches every server
   this system can; a higher floor refuses a server that cannot speak it,

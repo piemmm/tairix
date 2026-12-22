@@ -26,6 +26,8 @@
 //! | `DisplayOutput` | a counter bumped when the published change count differs | retained here |
 //! | `CueAuthority` | a counter bumped when the published instance differs | retained here |
 //! | `Configuration` | a counter bumped when the published change count differs | retained here |
+//! | `Services` | a counter bumped when the published change count differs | retained here |
+//! | `Wireless` | a counter bumped when the published listing counts differ | retained here |
 //!
 //! The display lease's word only grows across transitions, so it is its own
 //! generation, and both are read from the seat registry the caller runs
@@ -35,8 +37,9 @@
 //!
 //! Every topic is readable by any process bar the display lease: when a
 //! console lease is taken and given up is what the gated seat inventory
-//! reports, so only the services that must follow it — display, audio and
-//! the cue authority — are told it ([`may_observe`]).
+//! reports, so only the services that must follow it — display, audio, the
+//! cue authority, and the wireless service, which lets the seat's session
+//! steer the radio — are told it ([`may_observe`]).
 //!
 //! The memory-pressure generation is the band depth *itself* rather than a
 //! counter, so a band that deepens and relaxes again before a waiter runs
@@ -60,6 +63,7 @@ use tairix_abi::audio::AUDIO_ENDPOINT;
 use tairix_abi::display_ipc::DISPLAY_ENDPOINT;
 use tairix_abi::notice::{Notice, NoticeTopic, NOTICE_PAYLOAD_MAX};
 use tairix_abi::sound_cue::SOUND_CUE_ENDPOINT;
+use tairix_abi::wlan::WLAN_ENDPOINT;
 use tairix_abi::{Errno, ProcId};
 use tairix_kernel_ipc::EndpointId;
 use tairix_kernel_sec::{CapTable, ProcessId, TaskCapabilities};
@@ -136,7 +140,8 @@ const fn source(topic: NoticeTopic) -> Source {
         | NoticeTopic::DisplayOutput
         | NoticeTopic::CueAuthority
         | NoticeTopic::Configuration
-        | NoticeTopic::Services => Source::Published,
+        | NoticeTopic::Services
+        | NoticeTopic::Wireless => Source::Published,
         NoticeTopic::Mounts => Source::Mounts,
         NoticeTopic::MemoryPressure => Source::MemoryPressure,
         NoticeTopic::DisplayLease => Source::DisplayLease,
@@ -146,8 +151,9 @@ const fn source(topic: NoticeTopic) -> Source {
 /// Whether the process `observer` may read `topic` or be woken by it.
 ///
 /// The display lease is for the services following the seat alone: the
-/// processes the kernel attests bound the reserved display, audio and cue
-/// rendezvous, which only their owning accounts' privileged binds can.
+/// processes the kernel attests bound the reserved display, audio, cue and
+/// wireless rendezvous, which only their owning accounts' privileged binds
+/// can.
 #[must_use]
 pub fn may_observe(topic: NoticeTopic, observer: u64) -> bool {
     match source(topic) {
@@ -156,6 +162,7 @@ pub fn may_observe(topic: NoticeTopic, observer: u64) -> bool {
             binds(DISPLAY_ENDPOINT, observer)
                 || binds(AUDIO_ENDPOINT, observer)
                 || binds(SOUND_CUE_ENDPOINT, observer)
+                || binds(WLAN_ENDPOINT, observer)
         }
     }
 }

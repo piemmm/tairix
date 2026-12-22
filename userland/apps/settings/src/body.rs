@@ -7,11 +7,13 @@
 //! The shell asks this what to measure, what to draw, and how it scrolls.
 
 use alloc::boxed::Box;
+use alloc::rc::Rc;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use tairix_abi::{BundleId, Errno};
 use tairix_browse::FilerPreferences;
-use tairix_controls::{ScrollModel, ScrollRange};
+use tairix_controls::{FieldControl, ScrollModel, ScrollRange};
 use tairix_geometry::{Rect, Scale};
 use tairix_icon::IconArtwork;
 use tairix_raster::Surface;
@@ -24,7 +26,7 @@ use crate::civil::CivilChoices;
 use crate::effects::EffectsReading;
 use crate::facts::{Facts, MachineFacts};
 use crate::fileshare::{Held, ShareEdit};
-use crate::form::{Documents, Form, TextChoices};
+use crate::form::{Documents, Form, Owner, TextChoices};
 use crate::network::{IfaceSetting, NetworkFacts};
 use crate::pi::Cooling;
 use crate::registry::{PaneContent, PaneRow};
@@ -34,8 +36,35 @@ use crate::sharing::SharesKnown;
 use crate::sound::SoundReading;
 use crate::statement;
 use crate::volumes::{Readings, VolumeReading};
+use crate::wifi::{WifiReading, WifiView};
 use tairix_abi::zone::ZoneName;
 use tairix_controls::ColumnPlace;
+
+/// What a pane built to replace another carries over from it: the edits the
+/// reader staged but has not applied, what they were doing on the Wi-Fi pane,
+/// and each masked entry they typed.
+pub(crate) struct Carried {
+    pub(crate) interfaces: Vec<(IfaceSetting, String)>,
+    pub(crate) accounts: Vec<(AccountSetting, String)>,
+    pub(crate) shares: Vec<ShareEdit>,
+    pub(crate) sign_in: Option<(usize, bool)>,
+    pub(crate) wifi_view: WifiView,
+    pub(crate) secrets: Vec<(Owner, FieldControl)>,
+}
+
+impl Carried {
+    /// Nothing carried: what a body with no form holds.
+    pub(crate) fn none() -> Self {
+        Self {
+            interfaces: Vec::new(),
+            accounts: Vec::new(),
+            shares: Vec::new(),
+            sign_in: None,
+            wifi_view: WifiView::default(),
+            secrets: Vec::new(),
+        }
+    }
+}
 
 /// Everything a body is built from: what the shell has been answered so
 /// far, and the document every settable row reads.
@@ -92,6 +121,11 @@ pub(crate) struct Answered<'a> {
     pub(crate) notify_sources: Option<&'a [BundleId]>,
     /// The sound devices and captures, or `None` while not read.
     pub(crate) sound: Option<&'a SoundReading>,
+    /// What the wireless service answered, or `None` while nothing has.
+    pub(crate) wifi: Option<&'a Rc<WifiReading>>,
+    /// What the reader was doing on the Wi-Fi pane a body built again
+    /// replaces.
+    pub(crate) wifi_view: &'a WifiView,
     /// What the cooling service has answered.
     pub(crate) cooling: &'a Cooling,
     /// The user's sound choices, or `None` while not read.
@@ -120,6 +154,8 @@ impl Answered<'_> {
             staged: self.staged,
             resolvers: self.network.resolvers_slice(),
             sound: self.sound,
+            wifi: self.wifi,
+            wifi_view: self.wifi_view,
             cooling: self.cooling,
             shares: self.shares,
             services: self.services,
@@ -212,25 +248,18 @@ impl Body {
         self.form().map(Form::composition)
     }
 
-    /// The per-interface edits the body is holding, so a rebuilt pane
-    /// keeps a change the reader has staged but not yet applied.
-    pub(crate) fn staged(&self) -> &[(IfaceSetting, String)] {
-        self.form().map_or(&[], Form::staged)
+    /// Take what a body built to replace this one carries over; this one is
+    /// about to be dropped, so nothing is copied.
+    pub(crate) fn take_carried(&mut self) -> Carried {
+        self.form_mut()
+            .map_or_else(Carried::none, Form::take_carried)
     }
 
-    /// The per-account edits the body is holding, on the same terms.
-    pub(crate) fn staged_accounts(&self) -> &[(AccountSetting, String)] {
-        self.form().map_or(&[], Form::staged_accounts)
-    }
-
-    /// The share edits the body is holding, on the same terms.
-    pub(crate) fn staged_shares(&self) -> &[ShareEdit] {
-        self.form().map_or(&[], Form::staged_shares)
-    }
-
-    /// The sign-in change the body is holding, on the same terms.
-    pub(crate) fn staged_sign_in(&self) -> Option<(usize, bool)> {
-        self.form().and_then(Form::staged_sign_in)
+    /// Put each taken masked entry back where its settable now stands.
+    pub(crate) fn restore_secrets(&mut self, carried: Vec<(Owner, FieldControl)>) {
+        if let Some(form) = self.form_mut() {
+            form.restore_secrets(carried);
+        }
     }
 
     /// Whether a row holds the pointer until it resolves, wherever the pointer

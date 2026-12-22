@@ -100,6 +100,15 @@ pub enum StatusKind {
     Network,
     /// No interface is connected.
     NetworkOffline,
+    /// The radio the bar speaks for is joined, its signal this many bars,
+    /// 0 to 3.
+    Wifi(u8),
+    /// The radio is joining a network.
+    WifiJoining,
+    /// The radio is on and joined to nothing.
+    WifiDisconnected,
+    /// The radio is off.
+    WifiOff,
     /// Audio output volume.
     Volume,
     /// Audio output, muted.
@@ -119,6 +128,10 @@ impl StatusKind {
         match self {
             Self::Network => IconKind::Network,
             Self::NetworkOffline => IconKind::NetworkOffline,
+            Self::Wifi(bars) => IconKind::wifi_signal(bars),
+            Self::WifiJoining => IconKind::WifiJoining,
+            Self::WifiDisconnected => IconKind::WifiDisconnected,
+            Self::WifiOff => IconKind::WifiOff,
             Self::Volume => IconKind::Volume,
             Self::Muted => IconKind::VolumeMuted,
             Self::Recording => IconKind::Microphone,

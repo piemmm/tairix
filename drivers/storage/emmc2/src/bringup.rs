@@ -14,27 +14,13 @@ use tairix_abi::DriverError;
 use crate::bus::{self, BusMode, Link, Rung};
 use crate::card::{self, SCR_BYTES, SWITCH_STATUS_BYTES};
 use crate::command::{self, BLOCK_SIZE};
-use crate::host::{self, HostCaps};
 use crate::trace::Trace;
 use crate::{
     adma, regs, Board, BringUpFault, BringUpStage, CardSupply, Emmc2, SdhciHost, SignalVoltage,
     MAX_BLOCKS_PER_COMMAND,
 };
-
-/// The SD clock during identification: the SD specification's 400 kHz
-/// ceiling for it.
-const IDENT_CLOCK_HZ: u32 = 400_000;
-
-/// The SD clock every card takes once selected, before any switch.
-const DEFAULT_CLOCK_HZ: u32 = 25_000_000;
-
-/// Data-timeout-counter value (`CONTROL1[19:16]`): the controller's longest.
-/// The completion wait's own bound fails a silent transfer long before.
-const DATA_TIMEOUT_VALUE: u32 = 0x0E;
-
-/// How long the SD clock runs before the first command: the SD
-/// specification's 1 ms, which covers its 74-clock minimum at 400 kHz.
-const CLOCK_SETTLE_US: u32 = 1_000;
+use tairix_sdhci::caps::HostCaps;
+use tairix_sdhci::engine::{BaseClock, CLOCK_SETTLE_US, DEFAULT_SPEED_HZ};
 
 /// `ACMD41` rounds, one [`OP_COND_INTERVAL_US`] apart: the SD
 /// specification's one second for a card to finish powering up.
@@ -65,6 +51,16 @@ struct Bench<'b> {
     caps: HostCaps,
     base_clock_hz: u32,
     supply: Option<&'b mut dyn CardSupply>,
+}
+
+impl Bench<'_> {
+    /// The clock the SD clock is divided from, as the controller divides it.
+    fn clock(&self) -> BaseClock {
+        BaseClock {
+            hz: self.base_clock_hz,
+            divided: self.caps.divided_clock(),
+        }
+    }
 }
 
 /// How an attempt failed, which decides what the ladder does next.
@@ -123,7 +119,7 @@ struct Negotiated {
     counted_transfers: bool,
 }
 
-impl<H: SdhciHost> Emmc2<H> {
+impl<H: SdhciHost<Record = Trace>> Emmc2<H> {
     /// Reset the controller, negotiate the fastest bus the card, controller
     /// and board all drive, and select DMA when the host grants staging.
     pub(crate) fn init(&mut self, board: Board<'_>) -> Result<Link, BringUpFault> {
@@ -133,7 +129,7 @@ impl<H: SdhciHost> Emmc2<H> {
             .base_clock_hz
             .or(caps.base_clock_hz())
             .ok_or(reset(DriverError::Unsupported))?;
-        self.host.trace(Trace::BaseClock {
+        self.engine.host_mut().trace(Trace::BaseClock {
             hz: base_clock_hz,
             from_board: board.base_clock_hz.is_some(),
         });
@@ -146,7 +142,8 @@ impl<H: SdhciHost> Emmc2<H> {
         // A card powers up signalling at 3.3 V, and a supply that cannot
         // select it could not undo a switch to 1.8 V either: no UHS-I on it.
         if bench.supply.is_some() {
-            self.host
+            self.engine
+                .host_mut()
                 .trace(Trace::Stage(BringUpStage::InitialSignalling));
         }
         let selected = bench
@@ -205,18 +202,21 @@ impl<H: SdhciHost> Emmc2<H> {
             fallback,
             dma_fallback,
         };
-        self.host.trace(Trace::Ready(link));
+        self.engine
+            .idle()
+            .map_err(|e| BringUpFault::new(BringUpStage::Idle, e))?;
+        self.engine.host_mut().trace(Trace::Ready(link));
         Ok(link)
     }
 
     /// One pass from `CMD0` to a verified bus, reaching no faster than
     /// `rung`.
     fn attempt(&mut self, bench: &mut Bench<'_>, rung: Rung) -> Result<Negotiated, Setback> {
-        self.host.trace(Trace::Attempt(rung));
+        self.engine.host_mut().trace(Trace::Attempt(rung));
         self.rca = 0;
         self.card_state_unknown = false;
         self.step(BringUpStage::GoIdle, Part::Identify, false, |dev| {
-            dev.issue(command::GO_IDLE_STATE, 0, 0).map(drop)
+            dev.engine.issue(command::GO_IDLE_STATE, 0, 0).map(drop)
         })?;
         self.step(
             BringUpStage::SendIfCond,
@@ -249,7 +249,9 @@ impl<H: SdhciHost> Emmc2<H> {
 
         self.identify(at_1v8)?;
         self.step(BringUpStage::RaiseClock, Part::Card, at_1v8, |dev| {
-            dev.set_sd_clock(bench, DEFAULT_CLOCK_HZ).map(drop)
+            dev.engine
+                .set_sd_clock(bench.clock(), DEFAULT_SPEED_HZ)
+                .map(drop)
         })?;
 
         let scr = if rung == Rung::DefaultSpeed {
@@ -306,86 +308,29 @@ impl<H: SdhciHost> Emmc2<H> {
         at_1v8: bool,
         run: impl FnOnce(&mut Self) -> Result<T, DriverError>,
     ) -> Result<T, Setback> {
-        self.host.trace(Trace::Stage(stage));
+        self.engine.host_mut().trace(Trace::Stage(stage));
         run(self).map_err(|error| setback(stage, part, at_1v8, error))
     }
 
     /// Reset the whole controller and read what it can do.
     fn reset_controller(&mut self) -> Result<HostCaps, DriverError> {
-        self.host.trace(Trace::Stage(BringUpStage::ResetClock));
-        self.host
-            .write32(regs::REG_CONTROL1, regs::CONTROL1_SRST_HC)?;
-        self.wait_clear(regs::REG_CONTROL1, regs::CONTROL1_SRST_HC)?;
-        let version = self.host.read32(regs::REG_SLOTISR_VER)?;
-        let caps = self.host.read32(regs::REG_CAPABILITIES)?;
-        let caps1 = self.host.read32(regs::REG_CAPABILITIES_1)?;
-        let max_current = self.host.read32(regs::REG_MAX_CURRENT)?;
-        self.host.trace(Trace::Controller {
-            version,
-            caps,
-            caps1,
-            max_current,
-        });
-        Ok(HostCaps::decode(version, caps, caps1, max_current))
+        self.engine
+            .host_mut()
+            .trace(Trace::Stage(BringUpStage::ResetClock));
+        self.engine.reset_controller()
     }
 
-    /// Power the bus at 3.3 V, start the identification clock, arm the
-    /// interrupt sources the engine parks on, and let the clock run before
-    /// the first command.
-    ///
-    /// The controller reset clears SD Bus Power, and the register block
-    /// gates every command on it, so it is set before anything is issued.
+    /// Power the bus, start the identification clock and arm the interrupts.
     fn power_and_clock(&mut self, bench: &Bench<'_>) -> Result<(), DriverError> {
-        self.host.write32(
-            regs::REG_CONTROL0,
-            regs::CONTROL0_BUS_VOLTAGE_3V3 | regs::CONTROL0_BUS_POWER,
-        )?;
-        self.set_sd_clock(bench, IDENT_CLOCK_HZ)?;
-        self.host.write32(regs::REG_IRPT_MASK, regs::INT_ALL)?;
-        self.host
-            .write32(regs::REG_IRPT_EN, regs::INT_SIGNAL_ENABLE)?;
-        self.host.delay_us(CLOCK_SETTLE_US);
-        Ok(())
-    }
-
-    /// Stop or start the SD clock, leaving the divider as it is.
-    fn sd_clock_enable(&mut self, on: bool) -> Result<(), DriverError> {
-        let control1 = self.host.read32(regs::REG_CONTROL1)?;
-        let control1 = if on {
-            control1 | regs::CONTROL1_CLK_EN
-        } else {
-            control1 & !regs::CONTROL1_CLK_EN
-        };
-        self.host.write32(regs::REG_CONTROL1, control1)
-    }
-
-    /// Run the SD clock at the fastest rate not above `target_hz`, by the
-    /// SDHCI clock-change sequence: stop the clock, program the divider, wait
-    /// for the internal clock to settle, start it again.
-    fn set_sd_clock(&mut self, bench: &Bench<'_>, target_hz: u32) -> Result<u32, DriverError> {
-        let clock = host::sd_clock(bench.base_clock_hz, target_hz, bench.caps.divided_clock())
-            .ok_or(DriverError::Unsupported)?;
-        self.sd_clock_enable(false)?;
-        self.host.write32(
-            regs::REG_CONTROL1,
-            clock.select
-                | (DATA_TIMEOUT_VALUE << regs::CONTROL1_TIMEOUT_SHIFT)
-                | regs::CONTROL1_CLK_INTLEN,
-        )?;
-        self.wait_set(regs::REG_CONTROL1, regs::CONTROL1_CLK_STABLE)?;
-        self.sd_clock_enable(true)?;
-        self.host.trace(Trace::Clock {
-            target_hz,
-            select: clock.select,
-            hz: clock.hz,
-        });
-        Ok(clock.hz)
+        self.engine.power_up(bench.clock())
     }
 
     /// `CMD8`: a v2 card echoes the check pattern; anything else is a card
     /// this driver does not address.
     fn send_if_cond(&mut self) -> Result<(), DriverError> {
-        let echo = self.issue(command::SEND_IF_COND, command::IF_COND_ARG, 0)?[0];
+        let echo = self
+            .engine
+            .issue(command::SEND_IF_COND, command::IF_COND_ARG, 0)?[0];
         if echo & 0xFF == command::IF_COND_CHECK_PATTERN {
             Ok(())
         } else {
@@ -403,11 +348,11 @@ impl<H: SdhciHost> Emmc2<H> {
         let arg = command::op_cond_argument(ask_1v8, max_performance);
         for round in 0..OP_COND_ROUNDS {
             if round != 0 {
-                self.host.delay_us(OP_COND_INTERVAL_US);
+                self.engine.host_mut().delay_us(OP_COND_INTERVAL_US);
             }
             let ocr = self.issue_app(command::SD_SEND_OP_COND, arg, 0)?[0];
             if ocr & command::OCR_READY != 0 {
-                self.host.trace(Trace::Ocr(ocr));
+                self.engine.host_mut().trace(Trace::Ocr(ocr));
                 if ocr & command::OCR_CCS == 0 {
                     return Err(DriverError::Unsupported);
                 }
@@ -421,26 +366,27 @@ impl<H: SdhciHost> Emmc2<H> {
     /// its data lines low, the clock stops, both ends switch, the clock
     /// restarts, and the card releases the lines to say it is done.
     fn switch_to_1v8(&mut self, supply: &mut dyn CardSupply) -> Result<(), DriverError> {
-        let status = self.issue(command::VOLTAGE_SWITCH, 0, 0)?[0];
+        let status = self.engine.issue(command::VOLTAGE_SWITCH, 0, 0)?[0];
         if status & command::R1_ERRORS != 0 {
             return Err(DriverError::DeviceFault);
         }
-        self.host.delay_us(SWITCH_CARD_BUSY_US);
+        self.engine.host_mut().delay_us(SWITCH_CARD_BUSY_US);
         if self.dat0_high()? {
             return Err(DriverError::DeviceFault);
         }
-        self.sd_clock_enable(false)?;
+        self.engine.sd_clock_enable(false)?;
         supply.set_signal_voltage(SignalVoltage::V1_8)?;
-        let control2 = self.host.read32(regs::REG_CONTROL2)?;
-        self.host
+        let control2 = self.engine.host_mut().read32(regs::REG_CONTROL2)?;
+        self.engine
+            .host_mut()
             .write32(regs::REG_CONTROL2, control2 | regs::CONTROL2_1V8_SIGNALLING)?;
-        self.host.delay_us(SWITCH_CLOCK_GATE_US);
+        self.engine.host_mut().delay_us(SWITCH_CLOCK_GATE_US);
         // A controller whose own regulator did not settle drops the bit.
-        if self.host.read32(regs::REG_CONTROL2)? & regs::CONTROL2_1V8_SIGNALLING == 0 {
+        if self.engine.host_mut().read32(regs::REG_CONTROL2)? & regs::CONTROL2_1V8_SIGNALLING == 0 {
             return Err(DriverError::DeviceFault);
         }
-        self.sd_clock_enable(true)?;
-        self.host.delay_us(CLOCK_SETTLE_US);
+        self.engine.sd_clock_enable(true)?;
+        self.engine.host_mut().delay_us(CLOCK_SETTLE_US);
         if self.dat0_high()? {
             Ok(())
         } else {
@@ -449,22 +395,22 @@ impl<H: SdhciHost> Emmc2<H> {
     }
 
     fn dat0_high(&mut self) -> Result<bool, DriverError> {
-        Ok(self.host.read32(regs::REG_STATUS)? & regs::STATUS_DAT0_LEVEL != 0)
+        Ok(self.engine.host_mut().read32(regs::REG_STATUS)? & regs::STATUS_DAT0_LEVEL != 0)
     }
 
     /// `CMD2`, `CMD3`, `CMD9`, `CMD7`, `CMD16`: take the card from `ready` to
     /// selected in `tran` with its geometry read.
     fn identify(&mut self, at_1v8: bool) -> Result<(), Setback> {
         self.step(BringUpStage::AllSendCid, Part::Card, at_1v8, |dev| {
-            dev.issue(command::ALL_SEND_CID, 0, 0).map(drop)
+            dev.engine.issue(command::ALL_SEND_CID, 0, 0).map(drop)
         })?;
         let r6 = self.step(BringUpStage::SendRelativeAddr, Part::Card, at_1v8, |dev| {
-            dev.issue(command::SEND_RELATIVE_ADDR, 0, 0)
+            dev.engine.issue(command::SEND_RELATIVE_ADDR, 0, 0)
         })?;
         // RCA occupies R6 bits [31:16], where every addressed command takes it.
         self.rca = r6[0] & 0xFFFF_0000;
         self.step(BringUpStage::SendCsd, Part::Card, at_1v8, |dev| {
-            let csd = dev.issue(command::SEND_CSD, dev.rca, 0)?;
+            let csd = dev.engine.issue(command::SEND_CSD, dev.rca, 0)?;
             dev.geometry = command::geometry_from_csd(csd)?;
             Ok(())
         })?;
@@ -472,7 +418,9 @@ impl<H: SdhciHost> Emmc2<H> {
             dev.issue_awaiting_busy(command::SELECT_CARD, dev.rca)
         })?;
         self.step(BringUpStage::SetBlockLen, Part::Card, at_1v8, |dev| {
-            dev.issue(command::SET_BLOCKLEN, BLOCK_SIZE, 0).map(drop)
+            dev.engine
+                .issue(command::SET_BLOCKLEN, BLOCK_SIZE, 0)
+                .map(drop)
         })
     }
 
@@ -480,18 +428,14 @@ impl<H: SdhciHost> Emmc2<H> {
     fn read_scr(&mut self) -> Result<card::Scr, DriverError> {
         let mut scr = [0u8; SCR_BYTES];
         self.read_register(command::SEND_SCR, 0, true, &mut scr)?;
-        self.host.trace(Trace::Scr(scr));
+        self.engine.host_mut().trace(Trace::Scr(scr));
         card::decode_scr(&scr).ok_or(DriverError::Unsupported)
     }
 
     /// Put the card and the controller on the 4-bit bus.
     fn set_bus_width_4bit(&mut self) -> Result<(), DriverError> {
         self.issue_app(command::SET_BUS_WIDTH, command::BUS_WIDTH_4BIT_ARG, 0)?;
-        let control0 = self.host.read32(regs::REG_CONTROL0)?;
-        self.host.write32(
-            regs::REG_CONTROL0,
-            control0 | regs::CONTROL0_DATA_WIDTH_4BIT,
-        )
+        self.engine.set_bus_width_4bit()
     }
 
     /// `CMD6`, one 64-byte status block.
@@ -505,7 +449,7 @@ impl<H: SdhciHost> Emmc2<H> {
         let arg = card::switch_argument(set, access_mode, current_limit);
         self.read_register(command::SWITCH_FUNC, arg, false, &mut status)?;
         let status = card::decode_switch_status(&status);
-        self.host.trace(Trace::Switch {
+        self.engine.host_mut().trace(Trace::Switch {
             access_modes: status.access_modes,
             current_limits: status.current_limits,
             access_mode: status.access_mode,
@@ -540,27 +484,13 @@ impl<H: SdhciHost> Emmc2<H> {
     }
 
     /// Give the controller `mode`'s timing and clock, returning the clock.
-    ///
-    /// The UHS mode select changes only with the SD clock stopped, which
-    /// [`Self::set_sd_clock`] then restarts at the mode's rate.
     fn set_bus_timing(&mut self, bench: &Bench<'_>, mode: BusMode) -> Result<u32, DriverError> {
-        self.sd_clock_enable(false)?;
-        let control0 = self.host.read32(regs::REG_CONTROL0)? & !regs::CONTROL0_HIGH_SPEED;
-        let high_speed = if mode.high_speed_timing() {
-            regs::CONTROL0_HIGH_SPEED
-        } else {
-            0
-        };
-        self.host
-            .write32(regs::REG_CONTROL0, control0 | high_speed)?;
-        if bench.caps.divided_clock() {
-            let control2 = self.host.read32(regs::REG_CONTROL2)? & !regs::CONTROL2_UHS_MODE_MASK;
-            self.host.write32(
-                regs::REG_CONTROL2,
-                control2 | (mode.uhs_select() << regs::CONTROL2_UHS_MODE_SHIFT),
-            )?;
-        }
-        self.set_sd_clock(bench, mode.max_clock_hz())
+        self.engine.set_timing(
+            bench.clock(),
+            mode.high_speed_timing(),
+            mode.uhs_select(),
+            mode.max_clock_hz(),
+        )
     }
 
     /// Read the first block at the negotiated timing: a mode the card or the
@@ -574,16 +504,26 @@ impl<H: SdhciHost> Emmc2<H> {
     /// Cut the card's power and bring it back at 3.3 V signalling, then
     /// reset the controller for a fresh identification.
     fn power_cycle(&mut self, bench: &mut Bench<'_>) -> Result<(), BringUpFault> {
-        self.host.trace(Trace::Stage(BringUpStage::PowerCycle));
+        self.engine
+            .host_mut()
+            .trace(Trace::Stage(BringUpStage::PowerCycle));
         let cycle = |e| BringUpFault::new(BringUpStage::PowerCycle, e);
         let supply = bench
             .supply
             .as_deref_mut()
             .ok_or(cycle(DriverError::Unsupported))?;
-        self.sd_clock_enable(false).map_err(cycle)?;
-        self.host.write32(regs::REG_CONTROL0, 0).map_err(cycle)?;
-        let control2 = self.host.read32(regs::REG_CONTROL2).map_err(cycle)?;
-        self.host
+        self.engine.sd_clock_enable(false).map_err(cycle)?;
+        self.engine
+            .host_mut()
+            .write32(regs::REG_CONTROL0, 0)
+            .map_err(cycle)?;
+        let control2 = self
+            .engine
+            .host_mut()
+            .read32(regs::REG_CONTROL2)
+            .map_err(cycle)?;
+        self.engine
+            .host_mut()
             .write32(
                 regs::REG_CONTROL2,
                 control2 & !(regs::CONTROL2_1V8_SIGNALLING | regs::CONTROL2_UHS_MODE_MASK),
@@ -595,9 +535,9 @@ impl<H: SdhciHost> Emmc2<H> {
         supply
             .set_signal_voltage(SignalVoltage::V3_3)
             .map_err(cycle)?;
-        self.host.delay_us(POWER_OFF_HOLD_US);
+        self.engine.host_mut().delay_us(POWER_OFF_HOLD_US);
         supply.set_card_power(true).map_err(cycle)?;
-        self.host.delay_us(POWER_ON_SETTLE_US);
+        self.engine.host_mut().delay_us(POWER_ON_SETTLE_US);
         let reset = |e| BringUpFault::new(BringUpStage::ResetClock, e);
         self.reset_controller().map_err(reset)?;
         self.power_and_clock(bench).map_err(reset)
@@ -608,41 +548,35 @@ impl<H: SdhciHost> Emmc2<H> {
     /// matches the data port's; otherwise stay on programmed I/O, returning
     /// the failure that decided it.
     fn select_dma(&mut self, caps: &HostCaps) -> Result<Option<BringUpFault>, DriverError> {
-        let stage_blocks = match self.host.dma_region() {
+        let stage_blocks = match self.engine.host_mut().dma_region() {
             Some(region) if caps.adma2() => staging_blocks(&region),
             _ => 0,
         };
         if stage_blocks == 0 {
             return Ok(None);
         }
-        self.host.trace(Trace::Stage(BringUpStage::SelectDma));
-        self.select_adma2(true)?;
+        self.engine
+            .host_mut()
+            .trace(Trace::Stage(BringUpStage::SelectDma));
+        self.engine.select_adma2(true)?;
         self.dma_stage_blocks = stage_blocks;
-        if let Some(region) = self.host.dma_region() {
+        if let Some(region) = self.engine.host_mut().dma_region() {
             let (data, table) = (region.data_device, region.table_device);
-            self.host.trace(Trace::Dma {
+            self.engine.host_mut().trace(Trace::Dma {
                 data,
                 table,
                 stage_blocks,
             });
         }
-        self.host.trace(Trace::Stage(BringUpStage::VerifyDma));
+        self.engine
+            .host_mut()
+            .trace(Trace::Stage(BringUpStage::VerifyDma));
         let Err(error) = self.verify_dma() else {
             return Ok(None);
         };
         self.dma_stage_blocks = 0;
-        self.select_adma2(false)?;
+        self.engine.select_adma2(false)?;
         Ok(Some(BringUpFault::new(BringUpStage::VerifyDma, error)))
-    }
-
-    fn select_adma2(&mut self, adma2: bool) -> Result<(), DriverError> {
-        let control0 = self.host.read32(regs::REG_CONTROL0)? & !regs::CONTROL0_DMA_SELECT_MASK;
-        let select = if adma2 {
-            regs::CONTROL0_DMA_SELECT_ADMA2
-        } else {
-            0
-        };
-        self.host.write32(regs::REG_CONTROL0, control0 | select)
     }
 
     /// Read the first block by ADMA2 into staging filled with the inverse of
@@ -653,7 +587,7 @@ impl<H: SdhciHost> Emmc2<H> {
         let mut by_port = [0u8; BLOCK_SIZE as usize];
         self.read_blocks_pio(0, &mut by_port)?;
         {
-            let region = self.host.dma_region().ok_or(DriverError::DeviceFault)?;
+            let region = self.engine.staging()?;
             for (staged, &byte) in region.data.iter_mut().zip(&by_port) {
                 *staged = !byte;
             }
@@ -667,7 +601,7 @@ impl<H: SdhciHost> Emmc2<H> {
         else {
             return Ok(());
         };
-        self.host.trace(Trace::DmaMismatch {
+        self.engine.host_mut().trace(Trace::DmaMismatch {
             offset,
             port: by_port[offset],
             dma: by_dma[offset],
@@ -681,13 +615,7 @@ impl<H: SdhciHost> Emmc2<H> {
 /// count, or `0` when it is unusable — no whole block, or an area the
 /// 32-bit ADMA2 fields cannot address.
 fn staging_blocks(region: &crate::DmaRegion<'_>) -> usize {
-    let addressable = |base: u64, len: usize| {
-        base.checked_add(len as u64)
-            .is_some_and(|end| end <= 1 << 32)
-    };
-    if !addressable(region.data_device, region.data.len())
-        || !addressable(region.table_device, region.table.len())
-    {
+    if !region.addressable() {
         return 0;
     }
     let block = BLOCK_SIZE as usize;

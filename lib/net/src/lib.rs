@@ -20,6 +20,9 @@
 //!   of the neighbour-cache contract.
 //! - [`ipv4`] — the IPv4 codec (RFC 791): options-tolerant parse,
 //!   strict option-free emit, and fragmentation on emit.
+//! - [`ident`] — the IP identification each datagram carries: per-flow
+//!   counters under a key redrawn whenever the link may have moved to another
+//!   network (RFC 7739).
 //! - [`ipv6`] — the IPv6 codec (RFC 8200): the fixed header and the
 //!   bounded extension-header chain walk with the RFC 8200
 //!   unrecognised-header/option dispositions.
@@ -166,6 +169,7 @@ pub mod eth;
 pub mod frag;
 pub mod http;
 pub mod icmp;
+pub mod ident;
 pub mod iface;
 pub mod igmp;
 pub mod ipv4;

@@ -979,7 +979,7 @@ const ISO_NOTIFY_ENDPOINT_TAG: u64 = 0x5553_0000_0000_0000;
 /// reaches the tag.
 #[must_use]
 pub const fn iso_notify_endpoint_for(pid: u64, endpoint: u8) -> u64 {
-    ISO_NOTIFY_ENDPOINT_TAG | ((pid & crate::PID_MAX) << 8) | endpoint as u64
+    crate::ipc::tagged_port(ISO_NOTIFY_ENDPOINT_TAG, pid, endpoint as u64)
 }
 
 /// Magic opening every [`IsoNotify`]: `"USBN"`.

@@ -216,8 +216,7 @@ impl<'a> TcpSegmenter<'a> {
     /// that already fits `gso_size`).
     #[must_use]
     pub fn segment_count(&self) -> usize {
-        let payload = self.frame.len() - self.hdr_len;
-        payload.div_ceil(self.gso_size).max(1)
+        segment_count(self.frame.len() - self.hdr_len, self.gso_size)
     }
 
     /// Largest segment [`next_segment`](Self::next_segment) can write, so a
@@ -391,6 +390,15 @@ pub fn transport_protocol(frame: &[u8]) -> Option<u8> {
         crate::eth::ETHERTYPE_IPV6 => frame.get(ETHERNET_HEADER_LEN + IPV6_NEXT_HEADER).copied(),
         _ => None,
     }
+}
+
+/// The segments a payload of `payload` bytes is cut into at `gso_size` bytes
+/// each: at least one, even for a payload that already fits.
+pub(crate) fn segment_count(payload: usize, gso_size: usize) -> usize {
+    if gso_size == 0 {
+        return 1;
+    }
+    payload.div_ceil(gso_size).max(1)
 }
 
 #[cfg(test)]

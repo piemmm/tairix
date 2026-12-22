@@ -1,4 +1,4 @@
-//! Loom model-checking harness for the shared PCM ring.
+//! Loom model-checking harness for the shared PCM and frame rings.
 //!
 //! Driven by `cargo xtask loom`, which is the only thing that builds this
 //! file: loom replaces the ring's atomics wholesale, so it needs a
@@ -43,12 +43,13 @@
 #![cfg(loom)]
 
 use loom::cell::UnsafeCell;
-use loom::sync::atomic::AtomicU64;
+use loom::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use loom::sync::Arc;
 use loom::thread;
 
 use tairix_abi::driver::audio::SampleFormat;
 use tairix_abi::driver::audio_ring::{PcmGeometry, PcmRing};
+use tairix_abi::driver::net_ring::{FrameRing, RingGeometry, RING_HEADER_LEN};
 
 /// Frames the modelled ring holds. Two is the protocol's own minimum and the
 /// smallest state space that still lets the ring fill.
@@ -184,6 +185,190 @@ fn loom_pcm_ring_positions_stay_coherent_under_every_interleaving() {
         assert!(
             ring.readable_frames().expect("positions stay sane") <= FRAMES,
             "the ring ended over-full"
+        );
+    });
+}
+
+/// Slots the modelled frame ring holds: the fewest that still lets a stale
+/// frame stand ahead of a current one.
+const SLOTS: u32 = 2;
+
+/// Each slot's capacity: the least a ring may be built with.
+const CAP: u32 = RingGeometry::MIN_SLOT_CAPACITY;
+
+/// The attachment the consumer is on.
+const LIVE: u32 = 2;
+
+/// The attachment the consumer has left.
+const STALE: u32 = 1;
+
+/// A frame of the modelled ring.
+const FRAME: [u8; 60] = [0x5A; 60];
+
+/// Bytes of one frame ring's slot area.
+fn slot_area_len() -> usize {
+    RingGeometry::new(SLOTS, SLOTS, CAP, CAP, 1)
+        .expect("a valid geometry")
+        .rx_ring_len()
+        - RING_HEADER_LEN
+}
+
+/// The consumer's slot area as `stamps` pushed in turn leave it.
+///
+/// The model checker sees only its own cells and atomics, never one region two
+/// threads map, so the consumer reads a slot area of its own holding what the
+/// producer's pushes write to theirs: the counters are the shared state, and
+/// what the model covers is the ordering they carry.
+fn as_pushed(stamps: &[u32]) -> Vec<u8> {
+    let mut slots = vec![0u8; slot_area_len()];
+    let (producer, consumer) = (AtomicU32::new(0), AtomicU32::new(0));
+    let mut ring = FrameRing::over_counters(&producer, &consumer, &mut slots, SLOTS, CAP)
+        .expect("the mirror binds");
+    for &stamp in stamps {
+        ring.push(stamp, &FRAME).expect("the mirror has room");
+    }
+    slots
+}
+
+/// A consumer that sheds the frame made for the attachment it left and takes
+/// the one made for its own sees everything the producer published before
+/// queueing it: the shedding walk reads under the same acquire as the take.
+#[test]
+fn loom_frame_ring_shedding_still_orders_the_frame_it_takes() {
+    loom::model(|| {
+        let producer = Arc::new(AtomicU32::new(0));
+        let consumer = Arc::new(AtomicU32::new(0));
+        let payload = Arc::new(Payload(UnsafeCell::new(0)));
+
+        let writer = {
+            let producer = Arc::clone(&producer);
+            let consumer = Arc::clone(&consumer);
+            let payload = Arc::clone(&payload);
+            thread::spawn(move || {
+                let mut slots = vec![0u8; slot_area_len()];
+                let mut ring =
+                    FrameRing::over_counters(&producer, &consumer, &mut slots, SLOTS, CAP)
+                        .expect("the producer binds");
+                ring.push(STALE, &FRAME).expect("room");
+                // SAFETY: this thread is the sole writer of the cell, and it
+                // writes before publishing the frame the reader may take.
+                payload.0.with_mut(|slot| unsafe { *slot = PUBLISHED });
+                ring.push(LIVE, &FRAME).expect("room");
+            })
+        };
+
+        let mut slots = as_pushed(&[STALE, LIVE]);
+        let mut ring = FrameRing::over_counters(&producer, &consumer, &mut slots, SLOTS, CAP)
+            .expect("the consumer binds");
+        let mut out = [0u8; CAP as usize];
+        for _ in 0..3 {
+            if ring.pop(LIVE, &mut out).expect("a healthy ring").is_some() {
+                // SAFETY: the pop took the current frame, so this side
+                // acquired the counter the writer released after the cell.
+                let seen = payload.0.with(|slot| unsafe { *slot });
+                assert_eq!(
+                    seen, PUBLISHED,
+                    "a frame taken past a stale one saw stale bytes"
+                );
+                break;
+            }
+            thread::yield_now();
+        }
+
+        writer.join().expect("the producer thread");
+    });
+}
+
+/// A consumer releasing every stale frame it finds in one publication, while
+/// the producer races to refill what it frees, never sees the counters pass
+/// each other or the ring over-full.
+#[test]
+fn loom_frame_ring_shedding_keeps_the_counters_coherent() {
+    loom::model(|| {
+        let producer = Arc::new(AtomicU32::new(0));
+        let consumer = Arc::new(AtomicU32::new(0));
+
+        let writer = {
+            let producer = Arc::clone(&producer);
+            let consumer = Arc::clone(&consumer);
+            thread::spawn(move || {
+                let mut slots = vec![0u8; slot_area_len()];
+                let mut ring =
+                    FrameRing::over_counters(&producer, &consumer, &mut slots, SLOTS, CAP)
+                        .expect("the producer binds");
+                ring.push(STALE, &FRAME).expect("room");
+                ring.push(STALE, &FRAME).expect("room");
+                for _ in 0..2 {
+                    if ring.push(STALE, &FRAME).is_ok() {
+                        break;
+                    }
+                    thread::yield_now();
+                }
+                assert!(ring.len().expect("coherent counters") <= SLOTS);
+            })
+        };
+
+        let mut slots = as_pushed(&[STALE, STALE]);
+        let mut ring = FrameRing::over_counters(&producer, &consumer, &mut slots, SLOTS, CAP)
+            .expect("the consumer binds");
+        let mut out = [0u8; CAP as usize];
+        for _ in 0..3 {
+            assert_eq!(
+                ring.pop(LIVE, &mut out).expect("coherent counters"),
+                None,
+                "no frame was made for this attachment"
+            );
+            assert!(ring.len().expect("coherent counters") <= SLOTS);
+        }
+
+        writer.join().expect("the producer thread");
+        assert!(
+            consumer.load(Ordering::Acquire) <= producer.load(Ordering::Acquire),
+            "the consumer released a frame never queued"
+        );
+    });
+}
+
+/// A consumer discarding what is queued in one publication, while the
+/// producer races to refill the room it frees, never releases a frame queued
+/// after it looked, nor sees the counters pass each other or the ring
+/// over-full.
+#[test]
+fn loom_frame_ring_discard_keeps_the_counters_coherent() {
+    loom::model(|| {
+        let producer = Arc::new(AtomicU32::new(0));
+        let consumer = Arc::new(AtomicU32::new(0));
+
+        let writer = {
+            let producer = Arc::clone(&producer);
+            let consumer = Arc::clone(&consumer);
+            thread::spawn(move || {
+                let mut slots = vec![0u8; slot_area_len()];
+                let mut ring =
+                    FrameRing::over_counters(&producer, &consumer, &mut slots, SLOTS, CAP)
+                        .expect("the producer binds");
+                ring.push(STALE, &FRAME).expect("room");
+                ring.push(STALE, &FRAME).expect("room");
+                for _ in 0..2 {
+                    if ring.push(STALE, &FRAME).is_ok() {
+                        break;
+                    }
+                    thread::yield_now();
+                }
+                assert!(ring.len().expect("coherent counters") <= SLOTS);
+            })
+        };
+
+        let mut slots = as_pushed(&[STALE, STALE]);
+        let mut ring = FrameRing::over_counters(&producer, &consumer, &mut slots, SLOTS, CAP)
+            .expect("the consumer binds");
+        ring.discard_queued().expect("coherent counters");
+        assert!(ring.len().expect("coherent counters") <= SLOTS);
+
+        writer.join().expect("the producer thread");
+        assert!(
+            consumer.load(Ordering::Acquire) <= producer.load(Ordering::Acquire),
+            "the consumer released a frame never queued"
         );
     });
 }

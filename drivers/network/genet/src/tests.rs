@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use tairix_abi::driver::net::{Attachment, LinkMedium};
 
 use tairix_abi::driver::dma::{DmaHost, DmaSlab, PoolId, SlabEnd};
 use tairix_abi::driver::net_ring::{
@@ -32,6 +33,10 @@ const REV_V5: u32 = (regs::GENET_V5_MAJOR << regs::REV_MAJOR_SHIFT) | (0x1 << 16
 
 /// A representative board MAC.
 const MAC: [u8; 6] = [0xDC, 0xA6, 0x32, 0x11, 0x22, 0x33];
+
+/// The attachment the first link-up makes, which the tests' frames are made
+/// for.
+const ATTACHED: u32 = 1;
 
 /// Device-visible base of the model's frame-buffer carve.
 const FRAMES_DEVICE: u64 = 0x3000_0000;
@@ -436,7 +441,7 @@ fn open() -> Genet<MockRegs, MockDelay> {
 /// A ring geometry sized exactly as the stack derives it from the reported
 /// facts.
 fn geometry() -> RingGeometry {
-    let capacity = MTU + ETHERNET_HEADER_LEN;
+    let capacity = ETHERNET_FRAME_LEN;
     RingGeometry::new(8, 8, capacity, capacity, 1).expect("valid geometry")
 }
 
@@ -663,7 +668,7 @@ fn the_dma_carve_scales_with_the_discovered_machine() {
     // the transport's slot masking both need.
     for l in [floor, small, layout(), big] {
         assert!(l.ring_slots().is_power_of_two());
-        assert!(l.tx_staging() >= MTU + ETHERNET_HEADER_LEN);
+        assert!(l.tx_staging() >= ETHERNET_FRAME_LEN);
     }
 }
 
@@ -1128,7 +1133,7 @@ fn a_negotiated_gigabit_link_is_programmed_into_the_mac() {
     let facts = device.device_facts().expect("facts");
     assert_eq!(facts.link, LinkState::Up);
     assert_eq!(facts.mac.as_octets(), &MAC);
-    assert_eq!(facts.mtu, MTU);
+    assert_eq!(facts.mtu, ETHERNET_MTU);
     assert_eq!(facts.rx_queues, 1);
     // The receive-checksum verdict, the transmit-checksum engine for both
     // transports, and the driver-side segmentation built over it.
@@ -1325,6 +1330,41 @@ fn acknowledging_an_interrupt_clears_exactly_what_was_asserted() {
 }
 
 #[test]
+fn a_frame_made_for_the_attachment_the_link_left_is_never_sent() {
+    let mut device = open();
+    let mut buffer = alloc::vec![0u8; geometry().region_len() + REGION_ALIGN_PADDING];
+    let region = aligned_region(&mut buffer, geometry().region_len()).expect("aligned region");
+    let mut rings = FrameRings::bind(region, geometry(), BufferClass::NonSensitive).expect("bind");
+    assert_eq!(
+        device.service(&mut rings).expect("attach").attachment,
+        ATTACHED
+    );
+
+    // Pulled and plugged back in before the stack heard of either.
+    device.regs.phy_link_down();
+    device.regs.assert_irq(regs::IRQ_LINK_DOWN);
+    device.ack_interrupt();
+    device.service(&mut rings).expect("down");
+    rings
+        .tx
+        .push(ATTACHED, &[0xAB; 64])
+        .expect("queue for the first");
+    device.regs.phy.insert(0x01, (1 << 5) | (1 << 2));
+    device.regs.assert_irq(regs::IRQ_LINK_UP);
+    device.ack_interrupt();
+    let report = device.service(&mut rings).expect("up again");
+    assert_eq!(report.attachment, ATTACHED + 1);
+    assert_eq!(report.transmitted, 0, "made for the attachment it left");
+    assert_eq!(rings.tx.is_empty(), Ok(true), "released, not left to wedge");
+
+    rings
+        .tx
+        .push(ATTACHED + 1, &[0xCD; 64])
+        .expect("queue for this one");
+    assert_eq!(device.service(&mut rings).expect("send").transmitted, 1);
+}
+
+#[test]
 fn a_link_event_re_resolves_the_link_on_the_next_service() {
     let mut device = open();
     assert!(device.link.is_some());
@@ -1349,6 +1389,10 @@ fn a_link_event_re_resolves_the_link_on_the_next_service() {
         "the doorbell is how the stack learns the cable was pulled"
     );
     assert_eq!(
+        report.attachment, ATTACHED,
+        "the attachment bring-up found has ended, and no other has begun"
+    );
+    assert_eq!(
         device.regs.peek(regs::UMAC_CMD) & (regs::CMD_TX_EN | regs::CMD_RX_EN),
         0,
         "a down link disables the MAC"
@@ -1358,7 +1402,16 @@ fn a_link_event_re_resolves_the_link_on_the_next_service() {
     device.regs.phy.insert(0x01, (1 << 5) | (1 << 2));
     device.regs.assert_irq(regs::IRQ_LINK_UP);
     device.ack_interrupt();
-    device.service(&mut rings).expect("service");
+    let report = device.service(&mut rings).expect("service");
+    assert_eq!(
+        (report.link, report.attachment),
+        (LinkState::Up, ATTACHED + 1),
+        "coming back is a new attachment"
+    );
+    assert_eq!(
+        device.device_facts().expect("facts").attachment.generation,
+        ATTACHED + 1
+    );
     assert!(device.link.is_some());
     assert_eq!(
         device.regs.peek(regs::UMAC_CMD) & (regs::CMD_TX_EN | regs::CMD_RX_EN),
@@ -1386,7 +1439,7 @@ fn a_queued_frame_is_written_into_a_transmit_slot_and_rung_through() {
     {
         let mut rings =
             FrameRings::bind(region, geometry(), BufferClass::NonSensitive).expect("bind");
-        rings.tx.push(&[0xAB; 64]).expect("queue");
+        rings.tx.push(ATTACHED, &[0xAB; 64]).expect("queue");
     }
     let report = service(&mut device, region, BufferClass::NonSensitive);
     assert_eq!(report.transmitted, 1);
@@ -1430,8 +1483,8 @@ fn a_full_transmit_ring_stops_draining_without_loss() {
     let geometry = RingGeometry::new(
         8,
         device_slots * 2,
-        MTU + ETHERNET_HEADER_LEN,
-        MTU + ETHERNET_HEADER_LEN,
+        ETHERNET_FRAME_LEN,
+        ETHERNET_FRAME_LEN,
         1,
     )
     .expect("geometry");
@@ -1441,7 +1494,7 @@ fn a_full_transmit_ring_stops_draining_without_loss() {
         let mut rings =
             FrameRings::bind(region, geometry, BufferClass::NonSensitive).expect("bind");
         for _ in 0..queued {
-            rings.tx.push(&[0x5A; 100]).expect("queue");
+            rings.tx.push(ATTACHED, &[0x5A; 100]).expect("queue");
         }
     }
     let mut rings = FrameRings::bind(region, geometry, BufferClass::NonSensitive).expect("bind");
@@ -1464,8 +1517,8 @@ fn runt_and_oversize_frames_are_dropped_without_wedging_the_queue() {
     {
         let mut rings =
             FrameRings::bind(region, geometry(), BufferClass::NonSensitive).expect("bind");
-        rings.tx.push(&[0x01; 4]).expect("queue runt");
-        rings.tx.push(&[0x02; 60]).expect("queue good");
+        rings.tx.push(ATTACHED, &[0x01; 4]).expect("queue runt");
+        rings.tx.push(ATTACHED, &[0x02; 60]).expect("queue good");
     }
     let report = service(&mut device, region, BufferClass::NonSensitive);
     // The runt was consumed and dropped; the good frame behind it flowed.
@@ -1521,9 +1574,9 @@ fn a_frame_too_large_for_a_device_buffer_is_dropped_not_wedged() {
             FrameRings::bind(region, geometry, BufferClass::NonSensitive).expect("bind");
         rings
             .tx
-            .push(&alloc::vec![0x9Cu8; oversize as usize])
+            .push(ATTACHED, &alloc::vec![0x9Cu8; oversize as usize])
             .expect("queue oversize");
-        rings.tx.push(&[0x3D; 80]).expect("queue good");
+        rings.tx.push(ATTACHED, &[0x3D; 80]).expect("queue good");
     }
     let mut rings = FrameRings::bind(region, geometry, BufferClass::NonSensitive).expect("bind");
     let report = device.service(&mut rings).expect("service");
@@ -1558,7 +1611,10 @@ fn a_completed_receive_descriptor_is_delivered_past_the_alignment_pad() {
 
     let mut rings = FrameRings::bind(region, geometry(), BufferClass::NonSensitive).expect("bind");
     let mut out = alloc::vec![0u8; 2048];
-    assert_eq!(rings.rx_ring(0).expect("rx0").pop(&mut out), Ok(Some(68)));
+    assert_eq!(
+        rings.rx_ring(0).expect("rx0").pop(ATTACHED, &mut out),
+        Ok(Some(68))
+    );
     assert_eq!(&out[..68], &[0xC3; 68]);
     // The slot was handed back to the device.
     let ring = regs::ring_regs(regs::RDMA_DESC, regs::DEFAULT_RING);
@@ -1631,14 +1687,8 @@ fn flagged_fragmented_and_malformed_receives_are_dropped() {
 fn a_full_receive_ring_back_pressures_without_loss() {
     let mut device = open();
     // Five completed frames through a four-slot receive ring.
-    let geometry = RingGeometry::new(
-        4,
-        4,
-        MTU + ETHERNET_HEADER_LEN,
-        MTU + ETHERNET_HEADER_LEN,
-        1,
-    )
-    .expect("geometry");
+    let geometry =
+        RingGeometry::new(4, 4, ETHERNET_FRAME_LEN, ETHERNET_FRAME_LEN, 1).expect("geometry");
     let reported = 60 + regs::RX_FRAME_OFFSET;
     for slot in 0..5u32 {
         let (start, _) = Genet::<MockRegs, MockDelay>::rx_buffer_range(slot);
@@ -1665,13 +1715,170 @@ fn a_full_receive_ring_back_pressures_without_loss() {
     // Drain the ring and pump again: the fifth frame arrives intact.
     let mut out = alloc::vec![0u8; 2048];
     for expected in 0..4u8 {
-        assert_eq!(rings.rx_ring(0).expect("rx0").pop(&mut out), Ok(Some(60)));
+        assert_eq!(
+            rings.rx_ring(0).expect("rx0").pop(ATTACHED, &mut out),
+            Ok(Some(60))
+        );
         assert_eq!(out[0], expected);
     }
     let report = device.service(&mut rings).expect("service");
     assert_eq!(report.received, 1);
-    assert_eq!(rings.rx_ring(0).expect("rx0").pop(&mut out), Ok(Some(60)));
+    assert_eq!(
+        rings.rx_ring(0).expect("rx0").pop(ATTACHED, &mut out),
+        Ok(Some(60))
+    );
     assert_eq!(out[0], 4);
+}
+
+#[test]
+fn a_frame_heard_before_the_link_went_down_is_not_delivered_after() {
+    let mut device = open();
+    let geometry =
+        RingGeometry::new(4, 4, ETHERNET_FRAME_LEN, ETHERNET_FRAME_LEN, 1).expect("geometry");
+    let reported = 60 + regs::RX_FRAME_OFFSET;
+    for slot in 0..5u32 {
+        device.regs.set_rx_desc(
+            slot,
+            (reported << regs::DMA_BUFLENGTH_SHIFT) | regs::DMA_SOP | regs::DMA_EOP,
+        );
+    }
+    device.regs.set_rx_produced(5);
+    let mut buffer = alloc::vec![0u8; geometry.region_len() + REGION_ALIGN_PADDING];
+    let region = aligned_region(&mut buffer, geometry.region_len()).expect("aligned region");
+    let mut rings = FrameRings::bind(region, geometry, BufferClass::NonSensitive).expect("bind");
+    assert!(device.service(&mut rings).expect("fill").rx_ring_full);
+
+    // The fifth frame waits in the device across a cable pull and re-plug.
+    device.regs.phy_link_down();
+    device.regs.assert_irq(regs::IRQ_LINK_DOWN);
+    device.ack_interrupt();
+    device.service(&mut rings).expect("down");
+    let mut out = alloc::vec![0u8; 2048];
+    while rings
+        .rx_ring(0)
+        .expect("rx0")
+        .pop(ATTACHED, &mut out)
+        .expect("drain")
+        .is_some()
+    {}
+    device.regs.phy.insert(0x01, (1 << 5) | (1 << 2));
+    device.regs.assert_irq(regs::IRQ_LINK_UP);
+    device.ack_interrupt();
+    let report = device.service(&mut rings).expect("up again");
+    assert_eq!(report.attachment, ATTACHED + 1);
+    assert_eq!(report.received, 0, "heard on the attachment that ended");
+    assert_eq!(rings.rx_ring(0).expect("rx0").is_empty(), Ok(true));
+}
+
+#[test]
+fn frames_in_flight_when_the_link_goes_down_never_reach_the_next() {
+    let mut device = open();
+    let mut buffer = alloc::vec![0u8; geometry().region_len() + REGION_ALIGN_PADDING];
+    let region = aligned_region(&mut buffer, geometry().region_len()).expect("aligned region");
+    let mut rings = FrameRings::bind(region, geometry(), BufferClass::Sensitive).expect("bind");
+    rings.tx.push(ATTACHED, &[0xAB; 64]).expect("first");
+    rings.tx.push(ATTACHED, &[0xAC; 64]).expect("second");
+    assert_eq!(device.service(&mut rings).expect("queue").transmitted, 2);
+
+    // Pulled with both still in the engine, and a third queued before the
+    // stack hears of it.
+    device.regs.phy_link_down();
+    device.regs.assert_irq(regs::IRQ_LINK_DOWN);
+    device.ack_interrupt();
+    rings.tx.push(ATTACHED, &[0xAD; 64]).expect("third");
+    device.regs.writes.clear();
+    let report = device.service(&mut rings).expect("down");
+    assert_eq!(
+        report.transmitted, 0,
+        "nothing waits behind a stopped transmitter"
+    );
+    assert_eq!(device.tx_in_flight(), 0);
+    assert_eq!(
+        device.regs.writes_to(regs::UMAC_TX_FLUSH),
+        [1, 0],
+        "what the engine fetched is flushed"
+    );
+    let tdma = regs::dma_regs(regs::TDMA_DESC) + regs::DMA_CTRL;
+    let enabled: Vec<bool> = device
+        .regs
+        .writes_to(tdma)
+        .iter()
+        .map(|ctrl| ctrl & regs::DMA_EN != 0)
+        .collect();
+    assert_eq!(enabled, [false, true], "stopped, emptied, restarted");
+    for slot in 0..2 {
+        let (start, end) = Genet::<MockRegs, MockDelay>::tx_buffer_range(layout(), slot);
+        assert!(
+            device.frames.as_bytes()[start..end].iter().all(|&b| b == 0),
+            "slot {slot} scrubbed"
+        );
+    }
+
+    device.regs.phy.insert(0x01, (1 << 5) | (1 << 2));
+    device.regs.assert_irq(regs::IRQ_LINK_UP);
+    device.ack_interrupt();
+    let report = device.service(&mut rings).expect("up again");
+    assert_eq!((report.attachment, report.transmitted), (ATTACHED + 1, 0));
+    assert_eq!(rings.tx.is_empty(), Ok(true), "the third was shed");
+}
+
+#[test]
+fn a_discard_the_engine_refused_is_taken_again_by_the_next_doorbell() {
+    let mut device = open();
+    let mut buffer = alloc::vec![0u8; geometry().region_len() + REGION_ALIGN_PADDING];
+    let region = aligned_region(&mut buffer, geometry().region_len()).expect("aligned region");
+    let mut rings = FrameRings::bind(region, geometry(), BufferClass::NonSensitive).expect("bind");
+    rings.tx.push(ATTACHED, &[0xAB; 64]).expect("queue");
+    assert_eq!(device.service(&mut rings).expect("send").transmitted, 1);
+
+    device.regs.phy_link_down();
+    device.regs.assert_irq(regs::IRQ_LINK_DOWN);
+    device.ack_interrupt();
+    device.regs.dma_stop = DmaStop::Never;
+    assert!(matches!(
+        device.service(&mut rings),
+        Err(DriverError::DeviceFault)
+    ));
+    device.regs.dma_stop = DmaStop::Honoured;
+    let report = device
+        .service(&mut rings)
+        .expect("the engine stops this time");
+    assert_eq!(report.link, LinkState::Down);
+    assert_eq!(
+        device.tx_in_flight(),
+        0,
+        "the ended attachment is still told"
+    );
+}
+
+#[test]
+fn a_link_that_bounced_between_doorbells_is_a_new_attachment() {
+    let mut device = open();
+    let mut buffer = alloc::vec![0u8; geometry().region_len() + REGION_ALIGN_PADDING];
+    let region = aligned_region(&mut buffer, geometry().region_len()).expect("aligned region");
+    let mut rings = FrameRings::bind(region, geometry(), BufferClass::NonSensitive).expect("bind");
+    rings.tx.push(ATTACHED, &[0xAB; 64]).expect("queue");
+    assert_eq!(device.service(&mut rings).expect("send").transmitted, 1);
+
+    // Down and back before the next doorbell: the PHY reads up throughout.
+    device.regs.assert_irq(regs::IRQ_LINK_DOWN);
+    device.ack_interrupt();
+    device.regs.assert_irq(regs::IRQ_LINK_UP);
+    device.ack_interrupt();
+    let reported = 60 + regs::RX_FRAME_OFFSET;
+    device.regs.set_rx_desc(
+        0,
+        (reported << regs::DMA_BUFLENGTH_SHIFT) | regs::DMA_SOP | regs::DMA_EOP,
+    );
+    device.regs.set_rx_produced(1);
+    let report = device.service(&mut rings).expect("back");
+    assert_eq!(report.attachment, ATTACHED + 1);
+    assert_eq!(
+        device.tx_in_flight(),
+        0,
+        "what was in flight was made for the old one"
+    );
+    assert_eq!(report.received, 0, "what waited was heard on the old one");
 }
 
 #[test]
@@ -1685,7 +1892,7 @@ fn both_rings_wrap_at_their_last_slot() {
         {
             let mut rings =
                 FrameRings::bind(region, geometry(), BufferClass::NonSensitive).expect("bind");
-            rings.tx.push(&[0x77; 64]).expect("queue");
+            rings.tx.push(ATTACHED, &[0x77; 64]).expect("queue");
         }
         let report = service(&mut device, region, BufferClass::NonSensitive);
         assert_eq!(report.transmitted, 1, "pass {pass}");
@@ -1704,7 +1911,7 @@ fn a_sensitive_ring_scrubs_both_directions_staging() {
     let region = aligned_region(&mut buffer, geometry().region_len()).expect("aligned region");
     {
         let mut rings = FrameRings::bind(region, geometry(), BufferClass::Sensitive).expect("bind");
-        rings.tx.push(&[0xEE; 128]).expect("queue");
+        rings.tx.push(ATTACHED, &[0xEE; 128]).expect("queue");
     }
     service(&mut device, region, BufferClass::Sensitive);
     let (tx_start, tx_end) = Genet::<MockRegs, MockDelay>::tx_buffer_range(layout(), 0);
@@ -1742,7 +1949,7 @@ fn a_non_sensitive_ring_leaves_its_staging_alone() {
     {
         let mut rings =
             FrameRings::bind(region, geometry(), BufferClass::NonSensitive).expect("bind");
-        rings.tx.push(&[0xEE; 128]).expect("queue");
+        rings.tx.push(ATTACHED, &[0xEE; 128]).expect("queue");
     }
     service(&mut device, region, BufferClass::NonSensitive);
     device.regs.set_tx_consumed(1);
@@ -1794,7 +2001,10 @@ fn the_bind_table_matches_only_a_genet_v5_node() {
 fn tso_geometry() -> RingGeometry {
     let facts = DeviceFacts {
         mac: MacAddress::new(MAC),
-        mtu: MTU,
+        medium: LinkMedium::Ethernet,
+        permanent: MacAddress::new(MAC),
+        attachment: Attachment::default(),
+        mtu: ETHERNET_MTU,
         link: LinkState::Up,
         offloads: OFFLOADS,
         rx_queues: 1,
@@ -1893,7 +2103,7 @@ fn a_verified_receive_checksum_reaches_the_stack_as_validated() {
     rings
         .rx_ring(0)
         .expect("rx0")
-        .pop_with(&mut offload, &mut out)
+        .pop_with(ATTACHED, &mut offload, &mut out)
         .expect("pop")
         .expect("a frame");
     assert_eq!(offload, FrameOffload::Validated);
@@ -1921,7 +2131,7 @@ fn an_unparsed_receive_frame_keeps_the_software_fold() {
     rings
         .rx_ring(0)
         .expect("rx0")
-        .pop_with(&mut offload, &mut out)
+        .pop_with(ATTACHED, &mut offload, &mut out)
         .expect("pop");
     assert_eq!(offload, FrameOffload::None);
 }
@@ -1938,6 +2148,7 @@ fn a_partial_checksum_frame_directs_the_transmit_engine() {
         rings
             .tx
             .push_with(
+                ATTACHED,
                 FrameOffload::TxChecksum {
                     csum_start: 34,
                     csum_offset: 16,
@@ -1980,6 +2191,7 @@ fn a_udp_frame_is_flagged_so_a_zero_checksum_is_sent_as_all_ones() {
         rings
             .tx
             .push_with(
+                ATTACHED,
                 FrameOffload::TxChecksum {
                     csum_start: 34,
                     csum_offset: 6,
@@ -2007,6 +2219,7 @@ fn a_checksum_offset_past_the_frame_drops_it_rather_than_sending_a_partial() {
         rings
             .tx
             .push_with(
+                ATTACHED,
                 FrameOffload::TxChecksum {
                     csum_start: 34,
                     // Past the end of a 54-byte frame.
@@ -2015,7 +2228,7 @@ fn a_checksum_offset_past_the_frame_drops_it_rather_than_sending_a_partial() {
                 &frame,
             )
             .expect("queue");
-        rings.tx.push(&[0x5E; 64]).expect("queue good");
+        rings.tx.push(ATTACHED, &[0x5E; 64]).expect("queue good");
     }
     let report = service(&mut device, region, BufferClass::NonSensitive);
     assert_eq!(
@@ -2040,6 +2253,7 @@ fn a_super_frame_is_split_into_wire_frames_the_engine_checksums() {
         rings
             .tx
             .push_with(
+                ATTACHED,
                 FrameOffload::TxSegment {
                     csum_start: 34,
                     csum_offset: 16,
@@ -2111,6 +2325,7 @@ fn a_full_transmit_ring_defers_the_rest_of_a_split_rather_than_dropping_it() {
         rings
             .tx
             .push_with(
+                ATTACHED,
                 FrameOffload::TxSegment {
                     csum_start: 34,
                     csum_offset: 16,
@@ -2138,6 +2353,49 @@ fn a_full_transmit_ring_defers_the_rest_of_a_split_rather_than_dropping_it() {
 }
 
 #[test]
+fn the_rest_of_a_split_made_for_the_attachment_the_link_left_is_dropped() {
+    let mut device = open();
+    let geometry = tso_geometry();
+    let payload = (layout().ring_slots() as usize + 3) * 100;
+    let frame = tcp_frame(6, payload);
+    let mut buffer = alloc::vec![0u8; geometry.region_len() + REGION_ALIGN_PADDING];
+    let region = aligned_region(&mut buffer, geometry.region_len()).expect("aligned region");
+    let mut rings = FrameRings::bind(region, geometry, BufferClass::NonSensitive).expect("bind");
+    rings
+        .tx
+        .push_with(
+            ATTACHED,
+            FrameOffload::TxSegment {
+                csum_start: 34,
+                csum_offset: 16,
+                gso_size: 100,
+                hdr_len: 54,
+                ipv6: false,
+            },
+            &frame,
+        )
+        .expect("queue");
+    device.service(&mut rings).expect("part-split");
+    assert!(device.staged.is_some());
+
+    device.regs.phy_link_down();
+    device.regs.assert_irq(regs::IRQ_LINK_DOWN);
+    device.ack_interrupt();
+    device.service(&mut rings).expect("down");
+    assert!(device.staged.is_none(), "dropped when its attachment ended");
+    assert_eq!(device.tx_in_flight(), 0, "with the part it had split");
+    device.regs.phy.insert(0x01, (1 << 5) | (1 << 2));
+    device.regs.assert_irq(regs::IRQ_LINK_UP);
+    device.ack_interrupt();
+    let report = device.service(&mut rings).expect("up again");
+    assert_eq!(report.attachment, ATTACHED + 1);
+    assert_eq!(
+        report.transmitted, 0,
+        "the remainder belongs to the old one"
+    );
+}
+
+#[test]
 fn a_segmentation_descriptor_the_frame_does_not_bear_out_is_dropped() {
     let mut device = open();
     let geometry = tso_geometry();
@@ -2150,6 +2408,7 @@ fn a_segmentation_descriptor_the_frame_does_not_bear_out_is_dropped() {
         rings
             .tx
             .push_with(
+                ATTACHED,
                 FrameOffload::TxSegment {
                     csum_start: 34,
                     csum_offset: 16,
@@ -2162,7 +2421,7 @@ fn a_segmentation_descriptor_the_frame_does_not_bear_out_is_dropped() {
                 &frame,
             )
             .expect("queue");
-        rings.tx.push(&[0x77; 64]).expect("queue good");
+        rings.tx.push(ATTACHED, &[0x77; 64]).expect("queue good");
     }
     let mut rings = FrameRings::bind(region, geometry, BufferClass::NonSensitive).expect("bind");
     let report = device.service(&mut rings).expect("service");
@@ -2184,6 +2443,7 @@ fn a_sensitive_ring_scrubs_the_staged_super_frame_after_the_split() {
         rings
             .tx
             .push_with(
+                ATTACHED,
                 FrameOffload::TxSegment {
                     csum_start: 34,
                     csum_offset: 16,
@@ -2217,6 +2477,7 @@ fn a_segment_size_past_a_transmit_buffer_is_refused_rather_than_wedging() {
         rings
             .tx
             .push_with(
+                ATTACHED,
                 FrameOffload::TxSegment {
                     csum_start: 34,
                     csum_offset: 16,
@@ -2228,7 +2489,7 @@ fn a_segment_size_past_a_transmit_buffer_is_refused_rather_than_wedging() {
                 &frame,
             )
             .expect("queue");
-        rings.tx.push(&[0x2A; 64]).expect("queue good");
+        rings.tx.push(ATTACHED, &[0x2A; 64]).expect("queue good");
     }
     let mut rings = FrameRings::bind(region, geometry, BufferClass::NonSensitive).expect("bind");
     let report = device.service(&mut rings).expect("service");

@@ -25,6 +25,7 @@ use std::thread;
 
 use tairix_abi::driver::audio::{Frames, SampleFormat};
 use tairix_abi::driver::audio_ring::{aligned_region, PcmGeometry, PcmRing, REGION_ALIGN_PADDING};
+use tairix_fuzzseed::region::SharedRegion;
 
 /// Ring depth: enough frames to allow real overlap, few enough that the ring
 /// genuinely fills and the producer has to wait.
@@ -58,57 +59,19 @@ fn frame_at(at: u64, frame_bytes: usize) -> Vec<u8> {
         .collect()
 }
 
-/// A region shared by two threads, mirroring two processes' mappings of one
-/// `shm` region.
-struct SharedRegion {
-    base: *mut u8,
-    len: usize,
-}
-
-// SAFETY: the pointer addresses a leaked heap allocation that outlives every
-// thread here, and the only concurrent access to it goes through `PcmRing`'s
-// atomic positions and the sample bytes those positions guard — which is
-// precisely the discipline under test. Nothing else in the process touches the
-// allocation.
-unsafe impl Send for SharedRegion {}
-// SAFETY: as for `Send` — the allocation is shared, and every concurrent
-// access is mediated by the ring's release/acquire positions.
-unsafe impl Sync for SharedRegion {}
-
-impl SharedRegion {
-    /// Leak an aligned, zeroed region of `len` bytes.
-    fn leak(len: usize) -> Self {
-        let mut buffer = vec![0u8; len + REGION_ALIGN_PADDING];
-        let region = aligned_region(&mut buffer, len).expect("aligned region");
-        let base = region.as_mut_ptr();
-        // The allocation must outlive both threads, and both threads hold
-        // views into it, so ownership is dropped rather than tracked.
-        std::mem::forget(buffer);
-        Self { base, len }
-    }
-
-    /// One side's exclusive view of the region.
-    ///
-    /// # Safety
-    ///
-    /// The caller must use the returned slice only through a `PcmRing` bound
-    /// over it, and only as that ring's single producer *or* single consumer —
-    /// the two roles the atomic positions synchronise. Two views alias, which
-    /// models two processes' mappings of one region.
-    unsafe fn view(&self) -> &'static mut [u8] {
-        // SAFETY: `base` addresses `len` initialised, leaked bytes that live
-        // for the rest of the process, so the `'static` lifetime is sound. The
-        // aliasing this creates is the cross-process situation under test, and
-        // the caller's contract above confines each view to one ring role.
-        unsafe { core::slice::from_raw_parts_mut(self.base, self.len) }
-    }
+/// A region `geometry`'s ring fits, for two threads to share.
+fn shared_region(geometry: PcmGeometry) -> SharedRegion {
+    let len = geometry.region_len();
+    let region =
+        aligned_region(vec![0; len + REGION_ALIGN_PADDING].leak(), len).expect("aligned region");
+    SharedRegion::over(region)
 }
 
 #[test]
 fn a_concurrent_producer_and_consumer_move_every_frame_exactly_once() {
     let geometry = geometry();
     let frame_bytes = geometry.frame_bytes();
-    let shared = Arc::new(SharedRegion::leak(geometry.region_len()));
+    let shared = Arc::new(shared_region(geometry));
     // Set when the producer has published its last frame, so a consumer that
     // finds the ring empty knows whether more is coming.
     let done = Arc::new(AtomicBool::new(false));
@@ -215,7 +178,7 @@ fn a_concurrent_producer_and_consumer_move_every_frame_exactly_once() {
 fn silence_written_concurrently_lands_between_the_frames_it_separates() {
     let geometry = geometry();
     let frame_bytes = geometry.frame_bytes();
-    let shared = Arc::new(SharedRegion::leak(geometry.region_len()));
+    let shared = Arc::new(shared_region(geometry));
     let done = Arc::new(AtomicBool::new(false));
     // Alternate one stamped frame and one frame of silence, so every second
     // position must come back as the format's quiet value.

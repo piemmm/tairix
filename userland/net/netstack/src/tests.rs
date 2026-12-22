@@ -7,8 +7,11 @@ use core::cell::RefCell;
 
 use tairix_mix::SplitMix64;
 
-use super::iface::ServiceHint;
-use tairix_abi::driver::net::{DeviceFacts, LinkState, MacAddress, McastFilter, Net, NetOffloads};
+use super::iface::{pump_retries, sweep_due, MemberLink, ServiceHint};
+use tairix_abi::driver::net::{
+    AttachedTo, Attachment, DeviceFacts, LinkMedium, LinkState, MacAddress, McastFilter, Net,
+    NetOffloads, ETHERNET_FRAME_LEN,
+};
 use tairix_abi::driver::net_channel::RxFilterPolicy;
 use tairix_abi::driver::net_ring::{
     aligned_region, FrameRings, RingGeometry, ServiceReport, REGION_ALIGN_PADDING,
@@ -35,6 +38,7 @@ use tairix_abi::{
 use tairix_log::{Event, EventId, Level, Sink};
 use tairix_net::addr::{IpAddr, Ipv4Addr, Ipv6Addr};
 use tairix_net::icmp::IcmpErrorKind;
+use tairix_net::iface::eui64_interface_id;
 use tairix_net::stack::{EchoProbe, Stack, StackConfig, StackEvent, StackOutput, TxFrame};
 
 use crate::channel::{FrameService, LocalFrameService};
@@ -43,8 +47,8 @@ use crate::{serve, Caller, Netstack, ServedCall};
 
 const MAC_A: MacAddress = MacAddress([0x02, 0xAA, 0, 0, 0, 0x01]);
 const MAC_B: MacAddress = MacAddress([0x02, 0xBB, 0, 0, 0, 0x02]);
-const IID_A: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0xA1];
-const IID_B: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0xB2];
+const IID_A: [u8; 8] = eui64_interface_id(MAC_A.0);
+const IID_B: [u8; 8] = eui64_interface_id(MAC_B.0);
 const V4_A: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
 const V4_B: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
 
@@ -52,14 +56,27 @@ fn t(secs: i64) -> Duration64 {
     Duration64::from_secs(secs)
 }
 
+/// The attachment a device [`facts`] describes is on, which the fakes move
+/// frames for.
+const ATTACHED: u32 = 0;
+
 fn facts(mac: MacAddress) -> DeviceFacts {
     DeviceFacts {
         mac,
+        medium: LinkMedium::Ethernet,
+        permanent: mac,
+        attachment: Attachment {
+            generation: ATTACHED,
+            to: AttachedTo {
+                network: 0,
+                roam: false,
+            },
+        },
         mtu: 1500,
         link: LinkState::Up,
         offloads: NetOffloads::empty(),
         rx_queues: 1,
-        max_tx_frame: 1500 + tairix_abi::driver::net::ETHERNET_HEADER_LEN,
+        max_tx_frame: tairix_abi::driver::net::ETHERNET_FRAME_LEN,
         multicast_filter: McastFilter::Unfiltered,
     }
 }
@@ -75,9 +92,9 @@ fn name(text: &str) -> [u8; IF_NAME_LEN] {
 /// The service normally injects a CSPRNG-backed one; the engine consults
 /// it only while `net.ipv6.privacy` is enabled.
 #[derive(Debug)]
-struct TestTempSource(SplitMix64);
+struct TestRandom(SplitMix64);
 
-impl tairix_net::iface::TempAddrSource for TestTempSource {
+impl tairix_net::iface::RandomSource for TestRandom {
     fn fill_random(&mut self, out: &mut [u8]) {
         for chunk in out.chunks_mut(8) {
             let bytes = self.0.next_u64().to_le_bytes();
@@ -87,12 +104,12 @@ impl tairix_net::iface::TempAddrSource for TestTempSource {
     }
 }
 
-fn test_temp_source() -> alloc::boxed::Box<dyn tairix_net::iface::TempAddrSource> {
-    alloc::boxed::Box::new(TestTempSource(SplitMix64::new(0x1234_5678)))
+fn test_random_source() -> alloc::boxed::Box<dyn tairix_net::iface::RandomSource> {
+    alloc::boxed::Box::new(TestRandom(SplitMix64::new(0x1234_5678)))
 }
 
-fn test_temp_factory() -> crate::iface::TempAddrFactory {
-    alloc::boxed::Box::new(|| test_temp_source())
+fn test_random_factory() -> crate::iface::RandomFactory {
+    alloc::boxed::Box::new(|| test_random_source())
 }
 
 /// A fixed bond flow-hash key for the tests, so member selection is
@@ -141,10 +158,11 @@ fn test_dhcp_rng_factory() -> crate::iface::DhcpRngFactory {
 }
 
 /// Ring geometry ample for the control-plane exchanges the tests run.
-const GEOMETRY: RingGeometry = match RingGeometry::new(16, 16, 1514, 1514, 1) {
-    Ok(g) => g,
-    Err(_) => panic!("valid test geometry"),
-};
+const GEOMETRY: RingGeometry =
+    match RingGeometry::new(16, 16, ETHERNET_FRAME_LEN, ETHERNET_FRAME_LEN, 1) {
+        Ok(g) => g,
+        Err(_) => panic!("valid test geometry"),
+    };
 
 /// Backing buffer for one frame region, over-allocated so an aligned
 /// region of the geometry's length can be cut from it: the ring headers'
@@ -224,6 +242,10 @@ impl<N: Net> FrameService for HarvestedService<'_, N> {
         self.inner.service()
     }
 
+    fn facts(&mut self) -> Result<DeviceFacts, Errno> {
+        self.inner.facts()
+    }
+
     fn receive_needs_doorbell(&self) -> bool {
         false
     }
@@ -252,7 +274,11 @@ fn push_tx<N: Net>(fs: &mut LocalFrameService<'_, N>, frames: &[TxFrame]) {
     for frame in frames {
         rings
             .tx
-            .push_with(crate::iface::frame_offload(frame.offload), &frame.bytes)
+            .push_with(
+                frame.attachment,
+                crate::iface::frame_offload(frame.offload),
+                &frame.bytes,
+            )
             .expect("queue");
     }
 }
@@ -269,8 +295,8 @@ struct PeerNet {
 impl PeerNet {
     fn new(now: Duration64) -> Self {
         let mut stack = Stack::new(
-            &StackConfig::new(facts(MAC_B), IID_B, 0x4242, STACK_HASH_KEY),
-            test_temp_source(),
+            &StackConfig::new(facts(MAC_B), IID_B, STACK_HASH_KEY),
+            test_random_source(),
             now,
         )
         .expect("peer stack");
@@ -294,19 +320,29 @@ impl Net for PeerNet {
         let mut out = StackOutput::default();
         self.stack.advance(self.now, &mut out);
         for frame in &out.frames {
-            if rings.rx_ring(0).expect("rx0").push(&frame.bytes).is_ok() {
+            if rings
+                .rx_ring(0)
+                .expect("rx0")
+                .push(ATTACHED, &frame.bytes)
+                .is_ok()
+            {
                 report.record_delivered();
             }
         }
         // Answer every queued transmit as the peer host.
         loop {
-            match rings.tx.pop(&mut self.scratch) {
+            match rings.tx.pop(ATTACHED, &mut self.scratch) {
                 Ok(Some(len)) => {
                     report.transmitted += 1;
                     self.stack
                         .on_frame(&self.scratch[..len], self.now, &mut out);
                     for frame in &out.frames {
-                        if rings.rx_ring(0).expect("rx0").push(&frame.bytes).is_ok() {
+                        if rings
+                            .rx_ring(0)
+                            .expect("rx0")
+                            .push(ATTACHED, &frame.bytes)
+                            .is_ok()
+                        {
                             report.record_delivered();
                         }
                     }
@@ -326,17 +362,41 @@ impl Net for PeerNet {
 /// traffic.
 struct LinkNet {
     link: LinkState,
+    /// What the device reports beyond the link: its attachment, the address
+    /// its frames carry, and its MTU.
+    facts: DeviceFacts,
+    /// The frames the stack handed the device.
+    sent: Vec<Vec<u8>>,
+    /// The link goes down as the next frames reach the device.
+    drops_on_send: bool,
+    /// The service call after this many more is refused with this error.
+    refuses_after: Option<(u32, DriverError)>,
 }
 
 impl LinkNet {
     fn new() -> Self {
         Self {
             link: LinkState::Up,
+            facts: facts(MAC_A),
+            sent: Vec::new(),
+            drops_on_send: false,
+            refuses_after: None,
         }
     }
 
     fn set_link(&mut self, link: LinkState) {
         self.link = link;
+    }
+
+    /// Come up on the next attachment, to `network` (zero for unknown),
+    /// carrying `mac`.
+    fn attach(&mut self, network: u64, roam: bool, mac: MacAddress) {
+        self.facts.attachment = Attachment {
+            generation: self.facts.attachment.generation + 1,
+            to: AttachedTo { network, roam },
+        };
+        self.facts.mac = mac;
+        self.link = LinkState::Up;
     }
 }
 
@@ -344,13 +404,30 @@ impl Net for LinkNet {
     fn device_facts(&self) -> Result<DeviceFacts, DriverError> {
         Ok(DeviceFacts {
             link: self.link,
-            ..facts(MAC_A)
+            ..self.facts
         })
     }
 
-    fn service(&mut self, _rings: &mut FrameRings<'_>) -> Result<ServiceReport, DriverError> {
+    fn service(&mut self, rings: &mut FrameRings<'_>) -> Result<ServiceReport, DriverError> {
+        if let Some((left, refusal)) = self.refuses_after.as_mut() {
+            if *left == 0 {
+                let refusal = *refusal;
+                self.refuses_after = None;
+                return Err(refusal);
+            }
+            *left -= 1;
+        }
+        let mut frame = [0u8; 2048];
+        let attachment = self.facts.attachment.generation;
+        while let Ok(Some(len)) = rings.tx.pop(attachment, &mut frame) {
+            self.sent.push(frame[..len].to_vec());
+            if core::mem::take(&mut self.drops_on_send) {
+                self.link = LinkState::Down;
+            }
+        }
         Ok(ServiceReport {
             link: self.link,
+            attachment: self.facts.attachment.generation,
             ..ServiceReport::default()
         })
     }
@@ -361,20 +438,12 @@ impl Net for LinkNet {
 #[test]
 fn the_interface_state_publication_counts_each_change_once() {
     let mut stack = Netstack::new(
-        test_temp_factory(),
+        test_random_factory(),
         test_dhcp_rng_factory(),
         test_flow_key(),
     );
     stack
-        .add_interface(
-            name("eth0"),
-            NetIfKind::Ethernet,
-            facts(MAC_A),
-            IID_A,
-            7,
-            0,
-            t(0),
-        )
+        .add_interface(name("eth0"), facts(MAC_A), 0, t(0))
         .expect("add interface");
     assert!(stack.publish_state(), "a new interface is news");
     assert_eq!(stack.state_changes(), 1);
@@ -390,11 +459,9 @@ fn the_interface_state_publication_counts_each_change_once() {
     let mut region = rings_region();
     let mut fs = local_service_link(LinkNet::new(), &mut region);
     fs.net_mut().set_link(LinkState::Down);
-    let outcome = stack
+    stack
         .service_interface(name("eth0"), &mut fs, t(2), ServiceHint::default())
         .expect("pump");
-    assert_eq!(outcome.link_change, Some(LinkState::Down));
-    let _ = stack.on_member_link_change(name("eth0"), LinkState::Down, t(2));
     assert!(stack.publish_state(), "the link went down");
     assert_eq!(stack.state_changes(), 3);
     assert!(!stack.state_records(0, 1)[0].link_up);
@@ -430,7 +497,8 @@ fn an_address_passing_duplicate_detection_moves_the_count() {
     assert_eq!(state_of(&stack), Some(NetAddrState::Tentative));
     let before = stack.state_changes();
 
-    for step in 0..2 {
+    // A probe waits out its start delay, up to a second, then a second more.
+    for step in 0..3 {
         fs.net_mut().now = t(step);
         let _ = stack
             .service_interface(name("wan"), &mut fs, t(step), ServiceHint::default())
@@ -543,11 +611,16 @@ impl Net for DhcpServerNet {
     fn service(&mut self, rings: &mut FrameRings<'_>) -> Result<ServiceReport, DriverError> {
         let mut report = ServiceReport::default();
         loop {
-            match rings.tx.pop(&mut self.scratch) {
+            match rings.tx.pop(ATTACHED, &mut self.scratch) {
                 Ok(Some(len)) => {
                     report.transmitted += 1;
                     if let Some(answer) = self.answer(&self.scratch[..len]) {
-                        if rings.rx_ring(0).expect("rx0").push(&answer).is_ok() {
+                        if rings
+                            .rx_ring(0)
+                            .expect("rx0")
+                            .push(ATTACHED, &answer)
+                            .is_ok()
+                        {
                             report.record_delivered();
                         }
                     }
@@ -631,69 +704,676 @@ fn a_renewal_naming_other_time_servers_moves_the_count() {
     assert_eq!(stack.state_changes(), before + 1);
 }
 
-/// A plain interface's live link change (a device config-change the driver
-/// reports on its service reply) is surfaced by the pump only when it
-/// differs from the last-seen state, and applying it records the link on
-/// the interface's own stack (no bond, so no announcement).
+/// Whether the stack records `iface`'s link as up.
+fn recorded_up(stack: &Netstack, iface: &str) -> bool {
+    stack
+        .state_records(0, u16::MAX)
+        .into_iter()
+        .find(|record| record.name == name(iface))
+        .expect("interface")
+        .link_up
+}
+
+/// A plain interface's pump follows the link its device reports, and an
+/// unchanged report changes nothing.
 #[test]
-fn service_interface_surfaces_a_device_link_change() {
+fn a_plain_interfaces_pump_follows_its_device_link() {
     let mut stack = Netstack::new(
-        test_temp_factory(),
+        test_random_factory(),
         test_dhcp_rng_factory(),
         test_flow_key(),
     );
     stack
-        .add_interface(
-            name("eth0"),
-            NetIfKind::Ethernet,
-            facts(MAC_A),
-            IID_A,
-            7,
-            0,
-            t(0),
-        )
+        .add_interface(name("eth0"), facts(MAC_A), 0, t(0))
         .expect("add interface");
     let mut region = rings_region();
     let mut fs = local_service_link(LinkNet::new(), &mut region);
-
-    // Initially up (matches the recorded facts): no change reported.
-    assert_eq!(
+    let pump = |stack: &mut Netstack, fs: &mut LocalFrameService<'_, LinkNet>, at| {
         stack
-            .service_interface(name("eth0"), &mut fs, t(1), ServiceHint::default())
+            .service_interface(name("eth0"), fs, t(at), ServiceHint::default())
             .expect("pump")
-            .link_change,
-        None
-    );
+    };
+    assert_eq!(pump(&mut stack, &mut fs, 1).member_link, None);
+    assert!(recorded_up(&stack, "eth0"));
 
-    // The device drops its link: the next pump surfaces exactly one change.
     fs.net_mut().set_link(LinkState::Down);
-    let outcome = stack
-        .service_interface(name("eth0"), &mut fs, t(2), ServiceHint::default())
-        .expect("pump");
-    assert_eq!(outcome.link_change, Some(LinkState::Down));
+    let outcome = pump(&mut stack, &mut fs, 2);
+    assert_eq!(outcome.member_link, None, "no bond to hand it to");
+    assert!(!recorded_up(&stack, "eth0"));
+    assert_eq!(pump(&mut stack, &mut fs, 3).member_link, None);
+    assert!(!recorded_up(&stack, "eth0"));
 
-    // Applying it (a plain interface: no bond, so no transition and no
-    // announcement) records the state, so a subsequent unchanged pump
-    // reports no further change.
-    let change = stack.on_member_link_change(name("eth0"), LinkState::Down, t(2));
-    assert!(change.announcements.is_empty());
-    assert!(!change.came_up && !change.path_changed && !change.went_down);
-    assert_eq!(
-        stack
-            .service_interface(name("eth0"), &mut fs, t(3), ServiceHint::default())
-            .expect("pump")
-            .link_change,
-        None
-    );
-
-    // Recovery is surfaced the same way.
     fs.net_mut().set_link(LinkState::Up);
+    pump(&mut stack, &mut fs, 4);
+    assert!(recorded_up(&stack, "eth0"));
+}
+
+/// Regression: a pump a driver turned away was retried only when the wait
+/// lapsed, which a stream of socket calls or loopback traffic kept it from
+/// ever doing. Its retry is a sweep the loop owes like an engine deadline.
+#[test]
+fn a_refused_pump_s_retry_is_a_sweep_the_loop_owes() {
+    assert_eq!(
+        sweep_due([None, None], [7]),
+        Some(7),
+        "with nothing else armed"
+    );
+    assert_eq!(sweep_due([Some(t(9)), None], [7, 8]), Some(7));
+    assert_eq!(
+        sweep_due([Some(t(1)), Some(t(2))], [t(3).saturating_total_nanos()]),
+        Some(t(1).saturating_total_nanos())
+    );
+    assert_eq!(sweep_due([None, None], []), None);
+}
+
+/// Regression: a wake whose pump the driver turned away lost what its notify
+/// said, so a link change it carried was never learned and a masked device
+/// stayed masked. What is owed survives a later, quieter wake.
+#[test]
+fn what_a_refused_pump_was_told_is_owed_to_the_next() {
+    let told = ServiceHint {
+        link_changed: true,
+        doorbell: false,
+        filtered: Some(9),
+    };
+    let quiet = ServiceHint {
+        filtered: Some(4),
+        ..ServiceHint::default()
+    };
+    let owed = told.join(quiet);
+    assert!(owed.link_changed && owed.demands_doorbell());
+    assert_eq!(owed.filtered, Some(9), "a count never goes back");
+    let masked = ServiceHint {
+        doorbell: true,
+        ..ServiceHint::default()
+    };
+    assert!(ServiceHint::default().join(masked).doorbell);
+    assert!(!ServiceHint::default()
+        .join(ServiceHint::default())
+        .demands_doorbell());
+    assert!(
+        ServiceHint::default().after_refusal().demands_doorbell(),
+        "a pump turned away may have left frames in the ring"
+    );
+}
+
+/// A frame the stack built before its device moved to another attachment
+/// never leaves on that one, however the move and the frame race.
+#[test]
+fn a_frame_built_before_the_device_moved_never_leaves_on_the_next_attachment() {
+    let mut region = rings_region();
+    let mut fs = local_service_link(LinkNet::new(), &mut region);
+    let mut stack = followed(&mut fs);
+    let built = TxFrame {
+        attachment: ATTACHED,
+        bytes: vec![0x5A; 60],
+        ..TxFrame::default()
+    };
+    fs.net_mut().attach(7, false, MAC_A);
+    stack
+        .queue_tx(name("eth0"), &mut fs, &mut vec![built.clone()])
+        .expect("queued");
+    stack
+        .service_interface(name("eth0"), &mut fs, t(3), ServiceHint::default())
+        .expect("pump");
+    assert!(
+        !fs.net().sent.contains(&built.bytes),
+        "made for the attachment the device left"
+    );
+    assert!(!fs.net().sent.is_empty(), "the rejoin's own frames went");
+}
+
+/// Regression: frames handed to a channel past what its transmit ring held
+/// were dropped, though a doorbell would have made room for them.
+#[test]
+fn frames_the_ring_had_no_room_for_are_left_to_the_caller_in_order() {
+    let mut region = rings_region();
+    let mut fs = local_service_link(LinkNet::new(), &mut region);
+    let mut stack = followed(&mut fs);
+    let slots = u8::try_from(GEOMETRY.tx_slots()).expect("a small ring");
+    let mut frames: Vec<TxFrame> = (0..slots + 2)
+        .map(|n| TxFrame {
+            attachment: ATTACHED,
+            bytes: vec![n; 60],
+            ..TxFrame::default()
+        })
+        .collect();
+    stack
+        .queue_tx(name("eth0"), &mut fs, &mut frames)
+        .expect("queued");
+    assert_eq!(frames.len(), 2, "the ring took a slot's worth each");
+    assert_eq!(frames[0].bytes[0], slots, "the rest, in order");
+    fs.service().expect("the device takes what was queued");
+    stack
+        .queue_tx(name("eth0"), &mut fs, &mut frames)
+        .expect("queued");
+    assert!(frames.is_empty(), "the doorbell made room for the rest");
+    fs.service().expect("sent");
+    let sent: Vec<u8> = fs
+        .net()
+        .sent
+        .iter()
+        .rev()
+        .take(usize::from(slots) + 2)
+        .map(|frame| frame[0])
+        .collect();
+    assert_eq!(
+        sent,
+        (0..slots + 2).rev().collect::<Vec<_>>(),
+        "every frame went, in the order it was handed over"
+    );
+}
+
+/// A frame heard on the attachment the device left is never taken once the
+/// stack has rejoined on the next.
+#[test]
+fn a_frame_heard_on_the_attachment_the_device_left_is_not_taken_after() {
+    let mut region = rings_region();
+    let mut fs = local_service_link(LinkNet::new(), &mut region);
+    let mut stack = followed(&mut fs);
+    fs.net_mut().attach(7, false, MAC_A);
+    let moved = ServiceHint {
+        link_changed: true,
+        ..ServiceHint::default()
+    };
+    stack
+        .service_interface(name("eth0"), &mut fs, t(3), moved)
+        .expect("follow");
+    let heard = |stack: &Netstack| stack.counters_records(0, 8)[0].counters.rx_frames;
+    let before = heard(&stack);
+    let frame = arp_request_for(V4_A);
+    receive(&mut fs, ATTACHED, &frame);
+    stack
+        .service_interface(name("eth0"), &mut fs, t(4), ServiceHint::default())
+        .expect("pump");
+    assert_eq!(heard(&stack), before, "heard on the attachment it left");
+    receive(&mut fs, ATTACHED + 1, &frame);
+    stack
+        .service_interface(name("eth0"), &mut fs, t(5), ServiceHint::default())
+        .expect("pump");
+    assert_eq!(heard(&stack), before + 1);
+}
+
+/// A device returning on a new channel numbers its attachments afresh, so the
+/// stack, which held numbers of the old channel's, is detached until the next
+/// pump follows the device onto its link.
+#[test]
+fn a_returned_device_detaches_the_stack_until_it_rejoins() {
+    let mut region = rings_region();
+    let mut fs = local_service_link(LinkNet::new(), &mut region);
+    let mut stack = followed(&mut fs);
+    let facts = fs.net().device_facts().expect("facts");
+    stack
+        .readopt_device(name("eth0"), facts, t(3))
+        .expect("the same device returns");
+    let attachment = |stack: &Netstack| {
+        stack
+            .interface(name("eth0"))
+            .expect("eth0")
+            .stack()
+            .attachment()
+    };
+    assert_eq!(attachment(&stack), None);
+    stack
+        .service_interface(name("eth0"), &mut fs, t(4), ServiceHint::default())
+        .expect("pump");
+    assert_eq!(attachment(&stack), Some(facts.attachment.generation));
+}
+
+/// A stack over one plain interface, `eth0`, on `fs`'s device, pumped past
+/// its link-local address's duplicate check.
+fn followed(fs: &mut LocalFrameService<'_, LinkNet>) -> Netstack {
+    let mut stack = Netstack::new(
+        test_random_factory(),
+        test_dhcp_rng_factory(),
+        test_flow_key(),
+    );
+    let facts = fs.net().device_facts().expect("facts");
+    stack
+        .add_interface(name("eth0"), facts, 0, t(0))
+        .expect("add interface");
+    for at in 0..=2 {
+        stack
+            .service_interface(name("eth0"), fs, t(at), ServiceHint::default())
+            .expect("pump");
+    }
+    stack
+}
+
+/// Pump `eth0` once at `at`.
+fn pump_eth0(stack: &mut Netstack, fs: &mut LocalFrameService<'_, LinkNet>, at: i64) {
+    stack
+        .service_interface(name("eth0"), fs, t(at), ServiceHint::default())
+        .expect("pump");
+}
+
+/// `eth0`'s engine.
+fn eth0(stack: &Netstack) -> &Stack {
+    stack.interface(name("eth0")).expect("eth0").stack()
+}
+
+#[test]
+fn a_device_on_another_network_starts_its_interface_afresh() {
+    let mut region = rings_region();
+    let mut fs = local_service_link(LinkNet::new(), &mut region);
+    fs.net_mut().attach(7, false, MAC_A);
+    let mut stack = followed(&mut fs);
+    assert_eq!(eth0(&stack).iface().link_local(), Some(link_local(IID_A)));
+
+    fs.net_mut().attach(8, false, MAC_B);
+    pump_eth0(&mut stack, &mut fs, 5);
+    assert_eq!(eth0(&stack).mac(), MAC_B);
+    assert!(eth0(&stack).iface().is_tentative(link_local(IID_B)));
+    assert!(eth0(&stack)
+        .iface()
+        .ipv6_addresses()
+        .all(|info| info.addr != link_local(IID_A)));
+    pump_eth0(&mut stack, &mut fs, 6);
+    assert!(fs.net().sent.iter().any(|frame| frame[6..12] == MAC_B.0));
+}
+
+/// Regression: a pump woken by a link change queued the engine's timed
+/// frames — router solicitations, reports, retransmissions — before asking the
+/// device where the link now led, so frames from the old network's address
+/// went out on the new one.
+#[test]
+fn nothing_timed_for_the_old_network_leaves_on_the_new_one() {
+    let mut region = rings_region();
+    let mut fs = local_service_link(LinkNet::new(), &mut region);
+    fs.net_mut().attach(7, false, MAC_A);
+    let mut stack = followed(&mut fs);
+    for at in 3..=12 {
+        let before = fs.net().sent.len();
+        if at == 9 {
+            fs.net_mut().attach(8, false, MAC_B);
+            stack
+                .service_interface(
+                    name("eth0"),
+                    &mut fs,
+                    t(at),
+                    ServiceHint {
+                        link_changed: true,
+                        ..ServiceHint::default()
+                    },
+                )
+                .expect("pump");
+            assert!(
+                fs.net().sent[before..]
+                    .iter()
+                    .all(|frame| frame[6..12] != MAC_A.0),
+                "a frame from the old address left at {at}"
+            );
+        } else {
+            pump_eth0(&mut stack, &mut fs, at);
+        }
+    }
+    assert!(fs.net().sent.iter().any(|frame| frame[6..12] == MAC_B.0));
+}
+
+#[test]
+fn a_new_address_on_the_same_network_starts_afresh() {
+    let mut region = rings_region();
+    let mut fs = local_service_link(LinkNet::new(), &mut region);
+    fs.net_mut().attach(7, false, MAC_A);
+    let mut stack = followed(&mut fs);
+    fs.net_mut().attach(7, true, MAC_B);
+    pump_eth0(&mut stack, &mut fs, 5);
+    assert_eq!(
+        eth0(&stack).mac(),
+        MAC_B,
+        "a roam cannot keep an address it no longer has"
+    );
+    assert!(eth0(&stack).iface().is_tentative(link_local(IID_B)));
+}
+
+#[test]
+fn a_roam_within_the_network_keeps_the_interfaces_state_and_announces_it() {
+    let mut region = rings_region();
+    let mut fs = local_service_link(LinkNet::new(), &mut region);
+    fs.net_mut().attach(7, false, MAC_A);
+    let mut stack = followed(&mut fs);
+    let before = fs.net().sent.len();
+    fs.net_mut().attach(7, true, MAC_A);
+    pump_eth0(&mut stack, &mut fs, 5);
+    assert_eq!(eth0(&stack).iface().link_local(), Some(link_local(IID_A)));
+    assert!(fs.net().sent.len() > before, "the move is announced");
+}
+
+#[test]
+fn a_roam_past_an_attachment_the_stack_never_saw_is_checked_again() {
+    let mut region = rings_region();
+    let mut fs = local_service_link(LinkNet::new(), &mut region);
+    fs.net_mut().attach(7, false, MAC_A);
+    let mut stack = followed(&mut fs);
+    fs.net_mut().attach(7, false, MAC_A);
+    fs.net_mut().attach(7, true, MAC_A);
+    pump_eth0(&mut stack, &mut fs, 5);
+    assert!(eth0(&stack).iface().is_tentative(link_local(IID_A)));
+}
+
+#[test]
+fn a_link_back_on_a_new_attachment_is_checked_again() {
+    let mut region = rings_region();
+    let mut fs = local_service_link(LinkNet::new(), &mut region);
+    let mut stack = followed(&mut fs);
+    fs.net_mut().set_link(LinkState::Down);
+    pump_eth0(&mut stack, &mut fs, 3);
+    assert_eq!(eth0(&stack).iface().link_local(), Some(link_local(IID_A)));
+    fs.net_mut().attach(0, false, MAC_A);
+    pump_eth0(&mut stack, &mut fs, 5);
+    assert!(eth0(&stack).iface().is_tentative(link_local(IID_A)));
+}
+
+#[test]
+fn a_link_back_on_the_same_attachment_keeps_its_state() {
+    let mut region = rings_region();
+    let mut fs = local_service_link(LinkNet::new(), &mut region);
+    let mut stack = followed(&mut fs);
+    fs.net_mut().set_link(LinkState::Down);
+    pump_eth0(&mut stack, &mut fs, 3);
+    fs.net_mut().set_link(LinkState::Up);
+    pump_eth0(&mut stack, &mut fs, 4);
+    assert_eq!(eth0(&stack).iface().link_local(), Some(link_local(IID_A)));
+}
+
+#[test]
+fn a_device_reporting_another_shape_mid_channel_is_refused() {
+    let mut region = rings_region();
+    let mut fs = local_service_link(LinkNet::new(), &mut region);
+    let mut stack = followed(&mut fs);
+    fs.net_mut().facts.mtu = 1400;
+    fs.net_mut().attach(0, false, MAC_A);
     assert_eq!(
         stack
-            .service_interface(name("eth0"), &mut fs, t(4), ServiceHint::default())
-            .expect("pump")
-            .link_change,
-        Some(LinkState::Up)
+            .service_interface(name("eth0"), &mut fs, t(5), ServiceHint::default())
+            .err()
+            .map(|failure| failure.errno),
+        Some(Errno::DeviceFault)
+    );
+    assert_eq!(eth0(&stack).iface().link_local(), Some(link_local(IID_A)));
+}
+
+#[test]
+fn what_a_pump_gathered_before_a_doorbell_was_refused_is_still_reported() {
+    let mut region = rings_region();
+    let mut fs = local_service_link(LinkNet::new(), &mut region);
+    let mut stack = followed(&mut fs);
+    // Joined afresh under another address, so the link followed first
+    // withdraws the old identity's addresses; the doorbell after it is
+    // refused.
+    fs.net_mut().attach(7, false, MAC_B);
+    fs.net_mut().refuses_after = Some((1, DriverError::Busy));
+    let moved = ServiceHint {
+        link_changed: true,
+        ..ServiceHint::default()
+    };
+    let failure = stack
+        .service_interface(name("eth0"), &mut fs, t(5), moved)
+        .expect_err("refused");
+    assert!(pump_retries(failure.errno));
+    assert_eq!(failure.outcome.interface, name("eth0"));
+    assert!(failure
+        .outcome
+        .events
+        .contains(&StackEvent::AddressInvalidated {
+            addr: link_local(IID_A)
+        }));
+}
+
+#[test]
+fn a_follow_refused_after_its_rejoin_still_reports_what_the_rejoin_withdrew() {
+    let mut region = rings_region();
+    let mut fs = local_service_link(LinkNet::new(), &mut region);
+    let mut stack = followed(&mut fs);
+    let configured = NetInterfaceConfigMsg {
+        alias: name("eth0"),
+        match_mac: Some(MAC_A_OCTETS),
+        match_node: None,
+        ipv4: NetIpv4Config::Static {
+            addr: [10, 0, 2, 15],
+            prefix: 24,
+            gateway: None,
+        },
+        ipv6: NetIpv6Config::Slaac,
+        mtu: 0,
+        dns: NetDnsServers::EMPTY,
+        discovery: DiscoveryPosture::Browse,
+    };
+    stack
+        .apply_interface_config(&configured, t(3))
+        .expect("applied");
+    // The rejoin announces the configured address at once, so following the
+    // link rings for it, and that doorbell is refused.
+    fs.net_mut().attach(7, false, MAC_B);
+    fs.net_mut().refuses_after = Some((1, DriverError::Busy));
+    let failure = stack
+        .service_interface(name("eth0"), &mut fs, t(5), ServiceHint::default())
+        .expect_err("refused");
+    assert!(pump_retries(failure.errno));
+    assert!(failure
+        .outcome
+        .events
+        .contains(&StackEvent::AddressInvalidated {
+            addr: link_local(IID_A)
+        }));
+}
+
+#[test]
+fn a_returning_device_keeps_its_interface_and_checks_it_again() {
+    let mut region = rings_region();
+    let mut fs = local_service_link(LinkNet::new(), &mut region);
+    let mut stack = followed(&mut fs);
+    stack
+        .addr_add(name("eth0"), NetAddrFamily::V4, 24, v4_bytes(V4_A), t(2))
+        .expect("addr add");
+    // The driver restarts: a new instance counts its attachments from one.
+    let returned = LinkNet::new();
+    let mut facts = returned.device_facts().expect("facts");
+    facts.attachment.generation = 1;
+    let mut region2 = rings_region();
+    let mut fs2 = local_service_link(returned, &mut region2);
+    fs2.net_mut().facts = facts;
+    let change = stack
+        .readopt_device(name("eth0"), facts, t(5))
+        .expect("the same device returns");
+    assert!(change.announcements.is_empty(), "no bond to tell");
+    pump_eth0(&mut stack, &mut fs2, 5);
+    assert!(
+        eth0(&stack).iface().is_tentative(link_local(IID_A)),
+        "where it returned to is checked again"
+    );
+    assert_eq!(
+        eth0(&stack).iface().ipv4(),
+        Some((V4_A, 24)),
+        "and nothing is lost"
+    );
+}
+
+#[test]
+fn another_device_cannot_take_over_an_interface() {
+    let mut region = rings_region();
+    let mut fs = local_service_link(LinkNet::new(), &mut region);
+    let mut stack = followed(&mut fs);
+    let mut other = fs.net().device_facts().expect("facts");
+    other.mtu = 1400;
+    assert_eq!(
+        stack.readopt_device(name("eth0"), other, t(5)).err(),
+        Some(Errno::AlreadyExists)
+    );
+    assert_eq!(
+        stack.readopt_device(name("nope"), facts(MAC_A), t(5)).err(),
+        Some(Errno::NotFound)
+    );
+}
+
+#[test]
+fn another_address_at_a_device_s_place_is_another_device() {
+    let mut region = rings_region();
+    let mut fs = local_service_link(LinkNet::new(), &mut region);
+    let mut stack = followed(&mut fs);
+    let facts = fs.net().device_facts().expect("facts");
+    let burned_in = MacAddress([0x00, 0x16, 0x3E, 0, 0, 2]);
+    let other = DeviceFacts {
+        mac: burned_in,
+        permanent: burned_in,
+        ..facts
+    };
+    let adopted = stack
+        .adopt_channel(name("eth1"), other, 0, |_| false, t(5))
+        .expect("another device");
+    assert_eq!((adopted.name, adopted.returned), (name("eth1"), false));
+}
+
+/// A driver that chose its device's address chooses another when it
+/// restarts; the device is still the one at its place.
+#[test]
+fn a_device_whose_driver_chose_its_address_is_known_by_its_place() {
+    let chosen = |last| MacAddress::local_unicast([0x02, 0x11, 0x22, 0x33, 0x44, last]);
+    let with = |address| DeviceFacts {
+        mac: address,
+        permanent: address,
+        ..facts(MAC_A)
+    };
+    let mut stack = Netstack::new(
+        test_random_factory(),
+        test_dhcp_rng_factory(),
+        test_flow_key(),
+    );
+    stack
+        .add_interface(name("eth0"), with(chosen(1)), 0x2000, t(0))
+        .expect("add interface");
+    let back = stack
+        .adopt_channel(name("eth9"), with(chosen(2)), 0x2000, |_| false, t(1))
+        .expect("the device returns");
+    assert_eq!((back.name, back.returned), (name("eth0"), true));
+    let facts = stack.interface(name("eth0")).expect("eth0").facts();
+    assert_eq!(
+        facts.permanent,
+        chosen(2),
+        "it carries what its driver chose now"
+    );
+    let elsewhere = stack
+        .adopt_channel(name("eth1"), with(chosen(3)), 0x3000, |_| false, t(2))
+        .expect("another place, another device");
+    assert!(!elsewhere.returned);
+    stack
+        .add_interface(name("eth5"), with(chosen(4)), 0, t(3))
+        .expect("a device at no known place");
+    let unplaced = stack
+        .adopt_channel(name("eth6"), with(chosen(5)), 0, |_| false, t(4))
+        .expect("nothing to know it by");
+    assert!(
+        !unplaced.returned,
+        "with no place, a chosen address names nothing"
+    );
+}
+
+#[test]
+fn a_channel_never_displaces_one_still_served() {
+    let mut region = rings_region();
+    let mut fs = local_service_link(LinkNet::new(), &mut region);
+    let mut stack = followed(&mut fs);
+    let facts = fs.net().device_facts().expect("facts");
+    let served = |name: &[u8; IF_NAME_LEN]| *name == self::name("eth0");
+    assert_eq!(
+        stack
+            .adopt_channel(name("eth1"), facts, 0, served, t(5))
+            .err(),
+        Some(Errno::AlreadyExists),
+        "a second driver claiming a served device's address is refused"
+    );
+    let mut other = facts;
+    other.mtu = 1400;
+    assert_eq!(
+        stack
+            .adopt_channel(name("eth1"), other, 0, |_| false, t(5))
+            .err(),
+        Some(Errno::AlreadyExists),
+        "a device of another shape at the address takes nothing over"
+    );
+    assert_eq!(
+        stack.interface(name("eth0")).expect("eth0").facts().mtu,
+        facts.mtu,
+        "and the interface is as it was"
+    );
+    let returned = stack
+        .adopt_channel(name("eth9"), facts, 0, |_| false, t(6))
+        .expect("the device returns once its old channel is let go");
+    assert_eq!((returned.name, returned.returned), (name("eth0"), true));
+    let elsewhere = stack
+        .adopt_channel(name("eth1"), facts, 0x1000, |_| false, t(7))
+        .expect("the address elsewhere is another device");
+    assert_eq!((elsewhere.name, elsewhere.returned), (name("eth1"), false));
+}
+
+#[test]
+fn a_filtered_count_runs_on_across_a_returning_device() {
+    let mut stack = receive_only_wan();
+    let mut region = rings_region();
+    let mut fs = HarvestedService::new(QuietNet, &mut region);
+    settle(&mut stack, &name("wan"), &mut fs);
+    let notified = |filtered| ServiceHint {
+        filtered: Some(filtered),
+        ..ServiceHint::default()
+    };
+    stack
+        .service_interface(name("wan"), &mut fs, t(9), notified(100))
+        .expect("pump");
+    stack
+        .readopt_device(name("wan"), facts(MAC_A), t(10))
+        .expect("the same device returns");
+    stack
+        .service_interface(name("wan"), &mut fs, t(11), notified(5))
+        .expect("pump");
+    assert_eq!(stack.counters_records(0, 8)[0].counters.rx_filtered, 105);
+}
+
+/// A device that has dropped `missed` frames for want of room.
+struct MissingNet {
+    missed: u64,
+}
+
+impl Net for MissingNet {
+    fn device_facts(&self) -> Result<DeviceFacts, DriverError> {
+        Ok(facts(MAC_B))
+    }
+
+    fn service(&mut self, _rings: &mut FrameRings<'_>) -> Result<ServiceReport, DriverError> {
+        Ok(ServiceReport {
+            missed: self.missed,
+            ..ServiceReport::default()
+        })
+    }
+}
+
+/// A device's missed frames are frames lost on receive: they count among the
+/// interface's dropped, and run on across a driver that restarts from zero.
+#[test]
+fn a_devices_missed_frames_are_counted_dropped_across_its_restarts() {
+    let mut stack = receive_only_wan();
+    let mut region = rings_region();
+    let before = stack.counters_records(0, 8)[0].counters.rx_dropped;
+    for (at, missed) in [(9, 40), (10, 30)] {
+        let mut fs = local_service_generic(MissingNet { missed }, &mut region);
+        stack
+            .service_interface(name("wan"), &mut fs, t(at), ServiceHint::default())
+            .expect("pump");
+    }
+    assert_eq!(
+        stack.counters_records(0, 8)[0].counters.rx_dropped - before,
+        40,
+        "a smaller figure from the same device takes nothing back"
+    );
+    stack
+        .readopt_device(name("wan"), facts(MAC_A), t(11))
+        .expect("the same device returns");
+    let mut fs = local_service_generic(MissingNet { missed: 3 }, &mut region);
+    stack
+        .service_interface(name("wan"), &mut fs, t(12), ServiceHint::default())
+        .expect("pump");
+    assert_eq!(
+        stack.counters_records(0, 8)[0].counters.rx_dropped - before,
+        43
     );
 }
 
@@ -764,20 +1444,12 @@ fn broker() -> Caller {
 /// A `Netstack` managing one Ethernet interface named `wan`.
 fn managed_stack() -> Netstack {
     let mut stack = Netstack::new(
-        test_temp_factory(),
+        test_random_factory(),
         test_dhcp_rng_factory(),
         test_flow_key(),
     );
     stack
-        .add_interface(
-            name("wan"),
-            NetIfKind::Ethernet,
-            facts(MAC_A),
-            IID_A,
-            7,
-            0,
-            t(0),
-        )
+        .add_interface(name("wan"), facts(MAC_A), 0, t(0))
         .expect("add interface");
     stack
 }
@@ -1006,10 +1678,10 @@ fn loopback_v6_link_local_ping_round_trips_after_dad() {
     let mut region = rings_region();
     let mut fs = local_service(PeerNet::new(t(0)), &mut region);
 
-    // Bring both link-local addresses through DAD: the pump at t0
-    // exchanges the DAD probes, t1 confirms.
+    // Bring both link-local addresses through DAD: each probe waits out its
+    // start delay, up to a second, then a second more.
     let mut events = Vec::new();
-    for step in 0..2 {
+    for step in 0..3 {
         fs.net_mut().now = t(step);
         events.extend(
             stack
@@ -1263,15 +1935,7 @@ fn malformed_frames_are_refused_and_audited() {
 fn interface_list_names_the_managed_interfaces() {
     let mut stack = managed_stack();
     stack
-        .add_interface(
-            name("lan0"),
-            NetIfKind::Ethernet,
-            facts(MAC_B),
-            IID_B,
-            9,
-            0,
-            t(0),
-        )
+        .add_interface(name("lan0"), facts(MAC_B), 0, t(0))
         .expect("second interface");
     let mut reply = [0u8; NETSTACK_MAX_REPLY];
     let len = serve_ok(
@@ -1366,15 +2030,7 @@ fn rates_page_round_trips_and_a_fresh_interface_reports_zero() {
 fn duplicate_interface_aliases_are_refused() {
     let mut stack = managed_stack();
     assert_eq!(
-        stack.add_interface(
-            name("wan"),
-            NetIfKind::Ethernet,
-            facts(MAC_B),
-            IID_B,
-            9,
-            0,
-            t(0)
-        ),
+        stack.add_interface(name("wan"), facts(MAC_B), 0, t(0)),
         Err(Errno::AlreadyExists)
     );
 }
@@ -3152,8 +3808,9 @@ use alloc::rc::Rc;
 use tairix_abi::driver::net_channel::NetChannelRequest;
 use tairix_netchan::NetChannelServer;
 
-/// A representative notify endpoint id the stack would `port_bind`.
-const NOTIFY_ENDPOINT: u64 = 0x4E45_5453_5430_3030;
+/// The stack's first notify port, as it would `port_bind` it.
+const NOTIFY_ENDPOINT: u64 =
+    tairix_abi::driver::net_channel::notify_endpoint_for(STACK_ORIGIN.pid(), 0).expect("a slot");
 
 /// The stack's attested origin, as the driver's serve loop reads it.
 const STACK_ORIGIN: Origin = Origin::new(
@@ -3180,11 +3837,11 @@ impl Net for EchoNet {
         let mut report = ServiceReport::default();
         let mut frame = vec![0u8; GEOMETRY.tx_slot_capacity() as usize];
         loop {
-            match rings.tx.pop(&mut frame) {
+            match rings.tx.pop(ATTACHED, &mut frame) {
                 Ok(Some(len)) => {
                     report.transmitted += 1;
                     let rx0 = rings.rx_ring(0).map_err(|_| DriverError::BadMagic)?;
-                    match rx0.push(&frame[..len]) {
+                    match rx0.push(ATTACHED, &frame[..len]) {
                         Ok(()) => report.record_delivered(),
                         Err(Errno::NoSpace) => {
                             report.rx_ring_full = true;
@@ -3274,7 +3931,7 @@ fn copy_reply(reply: &mut [u8], out: &[u8]) -> Result<usize, Errno> {
 #[test]
 fn net_channel_client_round_trips_a_frame_through_the_server() {
     // The stack sizes the geometry from the facts; the echo device's MTU
-    // is the standard 1500 so `GEOMETRY` (1514-byte slots) fits.
+    // is Ethernet's, so a whole frame fits a `GEOMETRY` slot.
     let rig = Rc::new(RefCell::new(ChannelRig {
         server: NetChannelServer::new(EchoNet),
         region: rings_region(),
@@ -3309,7 +3966,7 @@ fn net_channel_client_round_trips_a_frame_through_the_server() {
             BufferClass::NonSensitive,
         )
         .expect("bind");
-        rings.tx.push(&[0xEE; 128]).expect("queue tx");
+        rings.tx.push(ATTACHED, &[0xEE; 128]).expect("queue tx");
     }
     let report = client.service().expect("doorbell");
     assert_eq!(report.transmitted, 1);
@@ -3323,7 +3980,10 @@ fn net_channel_client_round_trips_a_frame_through_the_server() {
         )
         .expect("bind");
         let mut out = vec![0u8; GEOMETRY.rx_slot_capacity() as usize];
-        assert_eq!(rings.rx_ring(0).expect("rx0").pop(&mut out), Ok(Some(128)));
+        assert_eq!(
+            rings.rx_ring(0).expect("rx0").pop(ATTACHED, &mut out),
+            Ok(Some(128))
+        );
         assert_eq!(&out[..128], &[0xEE; 128]);
     }
 
@@ -3369,7 +4029,7 @@ fn a_receive_the_driver_already_harvested_costs_no_doorbell() {
         rings
             .rx_ring(0)
             .expect("rx0")
-            .push(&[0xAB; 64])
+            .push(ATTACHED, &[0xAB; 64])
             .expect("driver-harvested frame");
     }
     assert!(
@@ -3381,7 +4041,10 @@ fn a_receive_the_driver_already_harvested_costs_no_doorbell() {
         let mut rings = FrameRings::bind(client.region_mut(), GEOMETRY, BufferClass::NonSensitive)
             .expect("bind");
         let mut out = vec![0u8; GEOMETRY.rx_slot_capacity() as usize];
-        assert_eq!(rings.rx_ring(0).expect("rx0").pop(&mut out), Ok(Some(64)));
+        assert_eq!(
+            rings.rx_ring(0).expect("rx0").pop(ATTACHED, &mut out),
+            Ok(Some(64))
+        );
     }
     assert_eq!(
         *services.borrow(),
@@ -3454,8 +4117,8 @@ struct PeerTcpNet {
 impl PeerTcpNet {
     fn new(now: Duration64) -> Self {
         let mut stack = Stack::new(
-            &StackConfig::new(facts(MAC_B), IID_B, 0x4242, STACK_HASH_KEY),
-            test_temp_source(),
+            &StackConfig::new(facts(MAC_B), IID_B, STACK_HASH_KEY),
+            test_random_source(),
             now,
         )
         .expect("peer stack");
@@ -3493,10 +4156,14 @@ impl PeerTcpNet {
             stack, tcb, now, ..
         } = self;
         let dest = IpAddr::V4(V4_A);
+        let Some(source) = stack.source_for(dest) else {
+            return;
+        };
         tcb.poll_transmit(*now, |seg| {
             let mut out = StackOutput::default();
             if stack
                 .send_tcp(
+                    source,
                     dest,
                     &seg.meta,
                     seg.payload,
@@ -3508,7 +4175,12 @@ impl PeerTcpNet {
                 .is_ok()
             {
                 for frame in &out.frames {
-                    if rings.rx_ring(0).expect("rx0").push(&frame.bytes).is_ok() {
+                    if rings
+                        .rx_ring(0)
+                        .expect("rx0")
+                        .push(ATTACHED, &frame.bytes)
+                        .is_ok()
+                    {
                         report.record_delivered();
                     }
                 }
@@ -3528,19 +4200,29 @@ impl Net for PeerTcpNet {
         let mut out = StackOutput::default();
         self.stack.advance(self.now, &mut out);
         for frame in &out.frames {
-            if rings.rx_ring(0).expect("rx0").push(&frame.bytes).is_ok() {
+            if rings
+                .rx_ring(0)
+                .expect("rx0")
+                .push(ATTACHED, &frame.bytes)
+                .is_ok()
+            {
                 report.record_delivered();
             }
         }
         self.drive_egress(rings, &mut report);
         loop {
-            match rings.tx.pop(&mut self.scratch) {
+            match rings.tx.pop(ATTACHED, &mut self.scratch) {
                 Ok(Some(len)) => {
                     report.transmitted += 1;
                     self.stack
                         .on_frame(&self.scratch[..len], self.now, &mut out);
                     for frame in &out.frames {
-                        if rings.rx_ring(0).expect("rx0").push(&frame.bytes).is_ok() {
+                        if rings
+                            .rx_ring(0)
+                            .expect("rx0")
+                            .push(ATTACHED, &frame.bytes)
+                            .is_ok()
+                        {
                             report.record_delivered();
                         }
                     }
@@ -4173,6 +4855,97 @@ fn stream_connect_and_echo_over_the_pump() {
         b"hello over tcp",
         "the peer echoed the stream bytes"
     );
+}
+
+/// Regression: a connection outlived the address it was opened from: its
+/// segments left from whichever address the interface held next, carrying
+/// one network's connection onto another.
+#[test]
+fn a_connection_ends_with_the_address_it_was_opened_from() {
+    let mut region = rings_region();
+    let mut fx = StreamFixture::new(&mut region);
+    let sid = fx.established_stream();
+    let moved = Ipv4Addr::new(10, 0, 2, 99);
+    fx.ns
+        .addr_add(name("wan"), NetAddrFamily::V4, 24, v4_bytes(moved), fx.now)
+        .expect("the address moves");
+    let io = fx.svc.abort_unheld(&mut fx.ns, fx.now);
+    assert!(io.tx.is_empty(), "nothing leaves from an address let go");
+    let deliveries = fx.pump();
+    assert!(
+        deliveries.iter().any(|d| matches!(
+            SocketStreamEvent::parse(&d.datagram),
+            Ok(SocketStreamEvent::Closed { socket, .. }) if socket == sid
+        )),
+        "the client learns its connection ended"
+    );
+}
+
+/// A connection already ended waits only for its client to close it: a
+/// later withdrawal does not end it again, nor tell its client twice.
+#[test]
+fn a_connection_ended_with_its_address_is_not_ended_again() {
+    let mut region = rings_region();
+    let mut fx = StreamFixture::new(&mut region);
+    let sid = fx.established_stream();
+    fx.ns
+        .addr_add(
+            name("wan"),
+            NetAddrFamily::V4,
+            24,
+            v4_bytes(Ipv4Addr::new(10, 0, 2, 99)),
+            fx.now,
+        )
+        .expect("the address moves");
+    let closed = |deliveries: &[Delivery]| {
+        deliveries
+            .iter()
+            .filter(|d| {
+                matches!(
+                    SocketStreamEvent::parse(&d.datagram),
+                    Ok(SocketStreamEvent::Closed { socket, .. }) if socket == sid
+                )
+            })
+            .count()
+    };
+    let _ = fx.svc.abort_unheld(&mut fx.ns, fx.now);
+    assert_eq!(closed(&fx.pump()), 1);
+    let again = fx.svc.abort_unheld(&mut fx.ns, fx.now);
+    assert!(again.tx.is_empty());
+    assert_eq!(closed(&fx.pump()), 0, "its client was told once");
+}
+
+#[test]
+fn a_send_from_an_address_let_go_ends_the_connection() {
+    let mut region = rings_region();
+    let mut fx = StreamFixture::new(&mut region);
+    let sid = fx.established_stream();
+    fx.ns
+        .addr_add(
+            name("wan"),
+            NetAddrFamily::V4,
+            24,
+            v4_bytes(Ipv4Addr::new(10, 0, 2, 99)),
+            fx.now,
+        )
+        .expect("the address moves");
+    let mut response = [0u8; 64];
+    let reply = fx
+        .serve(
+            SocketRequest::Send {
+                socket: sid,
+                dest: None,
+                interface: None,
+                payload: b"after the move",
+            },
+            &mut response,
+        )
+        .expect("send");
+    assert!(
+        reply.tx.is_empty(),
+        "no segment leaves from the old address"
+    );
+    assert!(stream_closed(&fx.pump(), sid));
 }
 
 /// The `Room` events delivered for `socket`.
@@ -4872,20 +5645,12 @@ fn interface_config_matches_by_hardware_node_and_renames() {
     // base), auto-named `net0` at bind, is renamed by a `match.node`
     // configuration that names that same location — independent of MAC.
     let mut stack = Netstack::new(
-        test_temp_factory(),
+        test_random_factory(),
         test_dhcp_rng_factory(),
         test_flow_key(),
     );
     stack
-        .add_interface(
-            name("net0"),
-            NetIfKind::Ethernet,
-            facts(MAC_A),
-            IID_A,
-            7,
-            0x0a00_3e00,
-            t(0),
-        )
+        .add_interface(name("net0"), facts(MAC_A), 0x0a00_3e00, t(0))
         .expect("net0");
     let msg = NetInterfaceConfigMsg {
         alias: name("wan"),
@@ -5099,20 +5864,12 @@ fn interface_config_reports_the_rename_it_performs() {
     // interface can never be pumped again. The engine reports the rename;
     // this is the regression guard for that contract.
     let mut stack = Netstack::new(
-        test_temp_factory(),
+        test_random_factory(),
         test_dhcp_rng_factory(),
         test_flow_key(),
     );
     stack
-        .add_interface(
-            name("net0"),
-            NetIfKind::Ethernet,
-            facts(MAC_A),
-            IID_A,
-            7,
-            0,
-            t(0),
-        )
+        .add_interface(name("net0"), facts(MAC_A), 0, t(0))
         .expect("add interface");
     let msg = NetInterfaceConfigMsg {
         alias: name("wan"),
@@ -5174,6 +5931,42 @@ fn interface_config_disables_both_families() {
     let iface = stack.interface(name("wan")).expect("iface");
     assert_eq!(iface.stack().iface().ipv4(), None);
     assert!(iface.stack().iface().ipv6_addresses().next().is_none());
+}
+
+#[test]
+fn interface_config_selects_a_radio_by_its_own_address_not_its_private_one() {
+    let mut stack = Netstack::new(
+        test_random_factory(),
+        test_dhcp_rng_factory(),
+        test_flow_key(),
+    );
+    let radio = DeviceFacts {
+        medium: LinkMedium::Wireless,
+        permanent: MAC_A,
+        ..facts(MAC_B)
+    };
+    stack
+        .add_interface(name("wlan0"), radio, 0, t(0))
+        .expect("add interface");
+    let config = |mac: MacAddress| NetInterfaceConfigMsg {
+        alias: name("wifi"),
+        match_mac: Some(*mac.as_octets()),
+        match_node: None,
+        ipv4: NetIpv4Config::Disabled,
+        ipv6: NetIpv6Config::Disabled,
+        mtu: 0,
+        dns: NetDnsServers::EMPTY,
+        discovery: DiscoveryPosture::Browse,
+    };
+    assert_eq!(
+        stack.apply_interface_config(&config(MAC_B), t(1)),
+        Err(Errno::NotFound),
+        "the address it sends from on this network names nothing"
+    );
+    assert_eq!(
+        stack.apply_interface_config(&config(MAC_A), t(2)),
+        Ok(Some((name("wlan0"), name("wifi"))))
+    );
 }
 
 #[test]
@@ -5290,31 +6083,15 @@ fn interface_config_is_idempotent() {
 #[test]
 fn interface_config_rejects_an_alias_already_taken() {
     let mut stack = Netstack::new(
-        test_temp_factory(),
+        test_random_factory(),
         test_dhcp_rng_factory(),
         test_flow_key(),
     );
     stack
-        .add_interface(
-            name("wan"),
-            NetIfKind::Ethernet,
-            facts(MAC_A),
-            IID_A,
-            7,
-            0,
-            t(0),
-        )
+        .add_interface(name("wan"), facts(MAC_A), 0, t(0))
         .expect("wan");
     stack
-        .add_interface(
-            name("eth1"),
-            NetIfKind::Ethernet,
-            facts(MAC_B),
-            IID_B,
-            9,
-            0,
-            t(0),
-        )
+        .add_interface(name("eth1"), facts(MAC_B), 0, t(0))
         .expect("eth1");
     // Renaming MAC_A's interface to the already-taken `eth1` alias fails.
     let msg = NetInterfaceConfigMsg {
@@ -5394,7 +6171,6 @@ fn listen_config_maps_the_syncookie_keepalive_and_ecn_policy() {
 // --- Link aggregation (bonds) ---------------------------------------
 
 const MAC_C: MacAddress = MacAddress([0x02, 0xCC, 0, 0, 0, 0x03]);
-const IID_C: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0xC3];
 
 /// Build a bond-configuration message over the named members.
 fn bond_cfg(
@@ -5422,31 +6198,15 @@ fn bond_cfg(
 /// neither member yet admitted.
 fn two_member_bond_unaddressed() -> Netstack {
     let mut stack = Netstack::new(
-        test_temp_factory(),
+        test_random_factory(),
         test_dhcp_rng_factory(),
         test_flow_key(),
     );
     stack
-        .add_interface(
-            name("eth0"),
-            NetIfKind::Ethernet,
-            facts(MAC_A),
-            IID_A,
-            7,
-            0,
-            t(0),
-        )
+        .add_interface(name("eth0"), facts(MAC_A), 0, t(0))
         .expect("eth0");
     stack
-        .add_interface(
-            name("eth1"),
-            NetIfKind::Ethernet,
-            facts(MAC_B),
-            IID_B,
-            9,
-            0,
-            t(0),
-        )
+        .add_interface(name("eth1"), facts(MAC_B), 0, t(0))
         .expect("eth1");
     stack
         .apply_bond_config(
@@ -5631,11 +6391,12 @@ fn a_notified_link_change_is_learned_from_the_doorbells_reply() {
     pulled.set_link(LinkState::Down);
     let mut region = rings_region();
     let mut down = HarvestedService::new(pulled, &mut region);
-    let quiet = stack
+    stack
         .service_interface(name("wan"), &mut down, t(9), ServiceHint::default())
         .expect("a pump with nothing notified");
-    assert_eq!((quiet.link_change, down.doorbells), (None, 0));
-    let changed = stack
+    assert_eq!(down.doorbells, 0);
+    assert!(recorded_up(&stack, "wan"), "nothing reported a change");
+    stack
         .service_interface(
             name("wan"),
             &mut down,
@@ -5647,7 +6408,83 @@ fn a_notified_link_change_is_learned_from_the_doorbells_reply() {
         )
         .expect("a pump told the link changed");
     assert_eq!(down.doorbells, 1, "the change is learned from a reply");
-    assert_eq!(changed.link_change, Some(LinkState::Down));
+    assert!(!recorded_up(&stack, "wan"));
+}
+
+/// The reply to the frames a rejoin sends reports the link too, so one that
+/// went down as they went is followed.
+///
+/// Regression: that reply was dropped, and a driver that has reported a link
+/// does not report it again.
+#[test]
+fn a_link_lost_as_the_rejoin_sends_is_followed() {
+    let mut stack = receive_only_wan();
+    let mut region = rings_region();
+    let mut fs = HarvestedService::new(LinkNet::new(), &mut region);
+    settle(&mut stack, &name("wan"), &mut fs);
+    fs.inner.net_mut().attach(7, false, MAC_A);
+    fs.inner.net_mut().drops_on_send = true;
+    stack
+        .service_interface(
+            name("wan"),
+            &mut fs,
+            t(9),
+            ServiceHint {
+                link_changed: true,
+                ..ServiceHint::default()
+            },
+        )
+        .expect("a pump told the link moved");
+    assert!(!fs.inner.net().drops_on_send, "the rejoin sent");
+    assert!(!recorded_up(&stack, "wan"), "the rejoin's reply said down");
+}
+
+/// A channel that answers again after it stopped serving learns its link
+/// afresh from the reply, since nothing recorded it while it was gone.
+///
+/// Regression: the first pump after the loss trusted the link recorded down
+/// and rang no doorbell, so a channel that only received stayed down.
+#[test]
+fn a_channel_back_after_a_loss_learns_its_link_afresh() {
+    let mut stack = receive_only_wan();
+    let mut region = rings_region();
+    let mut fs = HarvestedService::new(LinkNet::new(), &mut region);
+    settle(&mut stack, &name("wan"), &mut fs);
+    let _ = stack.on_link_change(name("wan"), LinkState::Down, t(9));
+    stack
+        .service_interface(name("wan"), &mut fs, t(10), ServiceHint::default())
+        .expect("a pump told nothing");
+    assert!(!recorded_up(&stack, "wan"), "no reply said otherwise");
+    stack
+        .service_interface(
+            name("wan"),
+            &mut fs,
+            t(11),
+            ServiceHint::default().after_loss(),
+        )
+        .expect("the first pump after the loss");
+    assert!(recorded_up(&stack, "wan"), "the reply's link");
+}
+
+#[test]
+fn only_a_momentary_refusal_leaves_a_channel_in_place() {
+    for momentary in [
+        Errno::WouldBlock,
+        Errno::Busy,
+        Errno::TimedOut,
+        Errno::OutOfMemory,
+    ] {
+        assert!(pump_retries(momentary), "{momentary:?}");
+    }
+    for gone in [
+        Errno::NotFound,
+        Errno::BrokenPipe,
+        Errno::NotConnected,
+        Errno::DeviceFault,
+        Errno::BadMagic,
+    ] {
+        assert!(!pump_retries(gone), "{gone:?}");
+    }
 }
 
 /// The pre-filter count only grows over a channel's life, so a notify that
@@ -5750,31 +6587,15 @@ fn a_bond_reports_the_sum_of_its_members_pre_filter_counts() {
 #[test]
 fn a_bond_composes_and_admits_its_members_after_the_up_delay() {
     let mut stack = Netstack::new(
-        test_temp_factory(),
+        test_random_factory(),
         test_dhcp_rng_factory(),
         test_flow_key(),
     );
     stack
-        .add_interface(
-            name("eth0"),
-            NetIfKind::Ethernet,
-            facts(MAC_A),
-            IID_A,
-            7,
-            0,
-            t(0),
-        )
+        .add_interface(name("eth0"), facts(MAC_A), 0, t(0))
         .expect("eth0");
     stack
-        .add_interface(
-            name("eth1"),
-            NetIfKind::Ethernet,
-            facts(MAC_B),
-            IID_B,
-            9,
-            0,
-            t(0),
-        )
+        .add_interface(name("eth1"), facts(MAC_B), 0, t(0))
         .expect("eth1");
     stack
         .apply_bond_config(
@@ -5790,32 +6611,24 @@ fn a_bond_composes_and_admits_its_members_after_the_up_delay() {
     // The anti-flap up-delay keeps the bond down until a member has been
     // continuously up for the monitor interval.
     assert_eq!(stack.bond_active_member(name("bond0")), None);
-    assert_eq!(stack.egress_member(name("bond0"), 0), None);
+    assert_eq!(stack.channel_for(name("bond0")), None);
     // The monitor's deadline is armed (a member awaits admission).
     assert!(stack.next_deadline().is_some());
     // After the interval both are admitted; the primary carries the path.
     stack.advance_bonds(t(2));
     assert_eq!(stack.bond_active_member(name("bond0")), Some(name("eth0")));
-    assert_eq!(stack.egress_member(name("bond0"), 0), Some(name("eth0")));
+    assert_eq!(stack.channel_for(name("bond0")), Some(name("eth0")));
 }
 
 #[test]
 fn a_bond_config_defers_until_all_members_are_present() {
     let mut stack = Netstack::new(
-        test_temp_factory(),
+        test_random_factory(),
         test_dhcp_rng_factory(),
         test_flow_key(),
     );
     stack
-        .add_interface(
-            name("eth0"),
-            NetIfKind::Ethernet,
-            facts(MAC_A),
-            IID_A,
-            7,
-            0,
-            t(0),
-        )
+        .add_interface(name("eth0"), facts(MAC_A), 0, t(0))
         .expect("eth0");
     // eth1 has not bound yet: the bond composition retries (NotFound).
     assert_eq!(
@@ -5889,13 +6702,312 @@ fn a_bond_member_refuses_direct_addressing() {
     );
 }
 
+/// Whether `frame` carries ARP.
+fn is_arp(frame: &[u8]) -> bool {
+    frame.get(12..14) == Some(&[0x08, 0x06][..])
+}
+
+/// A broadcast ARP request from [`MAC_C`] at [`V4_B`] for `target`.
+fn arp_request_for(target: Ipv4Addr) -> Vec<u8> {
+    use tairix_net::arp::{ArpPacket, ARP_PACKET_LEN, OP_REQUEST};
+    let mut frame = vec![0u8; 14 + ARP_PACKET_LEN];
+    frame[..6].copy_from_slice(MacAddress::BROADCAST.as_octets());
+    frame[6..12].copy_from_slice(MAC_C.as_octets());
+    frame[12..14].copy_from_slice(&[0x08, 0x06]);
+    ArpPacket {
+        operation: OP_REQUEST,
+        sender_hardware: MAC_C,
+        sender_protocol: V4_B,
+        target_hardware: MacAddress([0; 6]),
+        target_protocol: target,
+    }
+    .write(&mut frame[14..])
+    .expect("an ARP packet fits");
+    frame
+}
+
+/// Stand in for a driver's interrupt: put `frame`, heard on `attachment`, on
+/// `fs`'s receive ring.
+fn receive(fs: &mut impl FrameService, attachment: u32, frame: &[u8]) {
+    let mut rings =
+        FrameRings::bind(fs.region_mut(), GEOMETRY, BufferClass::NonSensitive).expect("bind");
+    rings
+        .rx_ring(0)
+        .expect("rx0")
+        .push(attachment, frame)
+        .expect("received");
+}
+
+/// A member's link that went down and came back between two reports reaches
+/// its bond as both, so the bond fails over and readmits it rather than
+/// carrying on as though nothing had happened.
+#[test]
+fn a_member_link_that_bounced_between_reports_is_told_as_down_then_up() {
+    let mut stack = two_member_bond();
+    let mut region = rings_region();
+    let mut fs = local_service_link(LinkNet::new(), &mut region);
+    let mut pump = |fs: &mut LocalFrameService<'_, LinkNet>, at| {
+        stack
+            .service_interface(name("eth0"), fs, t(at), ServiceHint::default())
+            .expect("pump")
+            .member_link
+    };
+    assert_eq!(pump(&mut fs, 3), None);
+    fs.net_mut().attach(0, false, MAC_A);
+    assert_eq!(pump(&mut fs, 4), Some(MemberLink::Bounced));
+    assert_eq!(
+        MemberLink::Bounced.states(),
+        [LinkState::Down, LinkState::Up]
+    );
+}
+
+/// Regression: a member whose link moved while it was enrolled was released
+/// as joined on the new attachment while its stack still held the old one, so
+/// it dropped every frame it heard and the device every frame it sent.
+#[test]
+fn a_member_released_after_its_link_moved_rejoins_where_it_is() {
+    let mut stack = two_member_bond();
+    let mut region = rings_region();
+    let mut fs = local_service_link(LinkNet::new(), &mut region);
+    fs.net_mut().attach(0, false, MAC_A);
+    stack
+        .service_interface(name("eth0"), &mut fs, t(3), ServiceHint::default())
+        .expect("the member's report");
+    stack
+        .add_interface(name("eth2"), facts(MAC_C), 0, t(4))
+        .expect("eth2");
+    stack
+        .apply_bond_config(
+            &bond_cfg(
+                &["eth1", "eth2"],
+                NetBondMode::ActiveBackup,
+                1,
+                Some("eth1"),
+            ),
+            t(4),
+        )
+        .expect("eth0 released");
+    stack
+        .service_interface(name("eth0"), &mut fs, t(5), ServiceHint::default())
+        .expect("pump");
+    assert_eq!(
+        stack
+            .interface(name("eth0"))
+            .expect("eth0")
+            .stack()
+            .attachment(),
+        Some(ATTACHED + 1),
+        "its stack belongs to the attachment its device is on"
+    );
+}
+
+/// A member device that returns was gone in between: its bond fails over
+/// from it, and takes it back only past its up-delay.
+#[test]
+fn a_returning_member_leaves_its_bond_before_it_comes_back() {
+    let mut stack = two_member_bond();
+    assert_eq!(stack.channel_for(name("bond0")), Some(name("eth0")));
+    let change = stack
+        .readopt_device(name("eth0"), facts(MAC_A), t(3))
+        .expect("the member returns");
+    assert!(change.path_changed);
+    assert_eq!(stack.channel_for(name("bond0")), Some(name("eth1")));
+}
+
+#[test]
+fn an_announcement_owed_at_a_failover_leaves_by_the_new_path() {
+    // The bond announced itself as it came up, at 2 s, so a failover half a
+    // second later owes its announcement until a retransmission interval has
+    // passed.
+    let mut stack = two_member_bond();
+    let change =
+        stack.set_member_link(name("eth0"), LinkState::Down, Duration64::from_millis(2500));
+    assert!(change.path_changed);
+    assert!(change.announcements.is_empty(), "owed, not sent");
+
+    let mut failed_region = rings_region();
+    let mut down = LinkNet::new();
+    down.set_link(LinkState::Down);
+    let mut failed = local_service_link(down, &mut failed_region);
+    stack
+        .service_interface(name("eth0"), &mut failed, t(4), ServiceHint::default())
+        .expect("pump the member that failed");
+    assert!(
+        !failed.net().sent.iter().any(|frame| is_arp(frame)),
+        "nothing of the bond's leaves by the member that failed"
+    );
+
+    let mut path_region = rings_region();
+    let mut path = local_service_link(LinkNet::new(), &mut path_region);
+    stack
+        .service_interface(name("eth1"), &mut path, t(4), ServiceHint::default())
+        .expect("pump the path");
+    assert!(
+        path.net().sent.iter().any(|frame| is_arp(frame)),
+        "the owed announcement leaves by the path"
+    );
+}
+
+#[test]
+fn a_backup_member_hears_nothing_for_its_bond() {
+    // A switch floods a broadcast to every port, so only the active member's
+    // copy is the bond's: answering the backup's as well would teach the
+    // switch the bond's address on the wrong port.
+    let mut stack = two_member_bond();
+    let mut backup_region = rings_region();
+    let mut backup = local_service_link(LinkNet::new(), &mut backup_region);
+    receive(&mut backup, ATTACHED, &arp_request_for(V4_A));
+    let outcome = stack
+        .service_interface(name("eth1"), &mut backup, t(3), ServiceHint::default())
+        .expect("pump the backup");
+    assert!(outcome.events.is_empty());
+    assert!(
+        !backup.net().sent.iter().any(|frame| is_arp(frame)),
+        "the backup's copy is not answered"
+    );
+
+    let mut active_region = rings_region();
+    let mut active = local_service_link(LinkNet::new(), &mut active_region);
+    receive(&mut active, ATTACHED, &arp_request_for(V4_A));
+    stack
+        .service_interface(name("eth0"), &mut active, t(3), ServiceHint::default())
+        .expect("pump the active member");
+    assert!(
+        active.net().sent.iter().any(|frame| is_arp(frame)),
+        "the active member's copy is answered"
+    );
+}
+
+#[test]
+fn a_member_that_stopped_carrying_hands_its_frames_to_the_one_that_does() {
+    let mut stack = two_member_bond();
+    assert_eq!(stack.channel_for(name("eth0")), Some(name("eth0")));
+    assert_eq!(
+        stack.channel_for(name("eth1")),
+        Some(name("eth0")),
+        "a backup carries nothing"
+    );
+    stack.set_member_link(name("eth0"), LinkState::Down, t(3));
+    assert_eq!(stack.channel_for(name("eth0")), Some(name("eth1")));
+    assert_eq!(stack.channel_for(name("eth1")), Some(name("eth1")));
+    stack.set_member_link(name("eth1"), LinkState::Down, t(3));
+    assert_eq!(stack.channel_for(name("eth0")), None, "nothing carries");
+    assert_eq!(stack.channel_for(name("nope")), None);
+    assert_eq!(managed_stack().channel_for(name("wan")), Some(name("wan")));
+}
+
+#[test]
+fn a_connection_keeps_to_the_bond_member_its_flow_selects() {
+    use tairix_net::addr::Ecn;
+    use tairix_net::tcp::{SeqNumber, TcpFlags, TcpOptions, TcpSegmentMeta};
+    let mut stack = two_member_bond_unaddressed();
+    stack
+        .apply_bond_config(
+            &bond_cfg(&["eth0", "eth1"], NetBondMode::Balance, 1, None),
+            t(0),
+        )
+        .expect("balance");
+    stack
+        .addr_add(name("bond0"), NetAddrFamily::V4, 24, v4_bytes(V4_A), t(0))
+        .expect("bond address");
+    stack.advance_bonds(t(2));
+    let mut tag_of = |port: u16| {
+        let meta = TcpSegmentMeta {
+            source_port: port,
+            destination_port: 80,
+            seq: SeqNumber::new(1),
+            ack: SeqNumber::new(0),
+            flags: TcpFlags::SYN,
+            window: 1024,
+            urgent: 0,
+            options: TcpOptions::default(),
+        };
+        stack
+            .send_tcp_on(
+                name("bond0"),
+                IpAddr::V4(V4_A),
+                IpAddr::V4(V4_B),
+                &meta,
+                &[],
+                None,
+                Ecn::NotEct,
+                t(3),
+            )
+            .map(|(tag, _)| tag)
+    };
+    let mut members = Vec::new();
+    for port in 40_000..40_016 {
+        let tag = tag_of(port).expect("sent");
+        assert_eq!(tag_of(port), Ok(tag), "one flow keeps to one member");
+        assert!(tag == name("eth0") || tag == name("eth1"));
+        if !members.contains(&tag) {
+            members.push(tag);
+        }
+    }
+    assert_eq!(members.len(), 2, "flows spread across the members");
+}
+
+#[test]
+fn an_engine_whose_link_is_down_still_runs_out_its_lease() {
+    // No pump speaks for an interface whose link is down, so a lease would
+    // never run out, and its lapsed deadline would wake the service forever.
+    let mut stack = managed_stack();
+    let dhcp = NetInterfaceConfigMsg {
+        alias: name("wan"),
+        match_mac: None,
+        match_node: None,
+        ipv4: NetIpv4Config::Dhcp,
+        ipv6: NetIpv6Config::Disabled,
+        mtu: 0,
+        dns: NetDnsServers::EMPTY,
+        discovery: DiscoveryPosture::Browse,
+    };
+    stack.apply_interface_config(&dhcp, t(0)).expect("applied");
+    let mut region = rings_region();
+    let mut fs = local_service_generic(
+        DhcpServerNet::naming(Ipv4Addr::new(192, 168, 66, 1)),
+        &mut region,
+    );
+    for at in 0..3 {
+        stack
+            .service_interface(name("wan"), &mut fs, t(at), ServiceHint::default())
+            .expect("pump");
+    }
+    assert!(stack
+        .interface(name("wan"))
+        .expect("wan")
+        .stack()
+        .has_ipv4_source());
+    stack.on_link_change(name("wan"), LinkState::Down, t(5));
+    let at = t(3600 + 60);
+    let lapsed = |stack: &Netstack| {
+        stack.next_deadline().is_some_and(|deadline| {
+            deadline.saturating_total_nanos() <= at.saturating_total_nanos()
+        })
+    };
+    assert!(lapsed(&stack), "the lease runs out while the link is down");
+    let reported = stack.advance_unlinked(at);
+    assert!(reported
+        .iter()
+        .any(|(iface, event)| *iface == name("wan") && matches!(event, StackEvent::DhcpLeaseLost)));
+    assert!(
+        !lapsed(&stack),
+        "nothing lapsed is left to wake the service"
+    );
+    assert!(!stack
+        .interface(name("wan"))
+        .expect("wan")
+        .stack()
+        .has_ipv4_source());
+}
+
 #[test]
 fn a_bond_fails_over_immediately_and_announces_the_new_path() {
     let mut stack = two_member_bond();
     // Kill the active member: the transmit path fails over at once.
     let change = stack.set_member_link(name("eth0"), LinkState::Down, t(3));
     assert_eq!(stack.bond_active_member(name("bond0")), Some(name("eth1")));
-    assert_eq!(stack.egress_member(name("bond0"), 0), Some(name("eth1")));
+    assert_eq!(stack.channel_for(name("bond0")), Some(name("eth1")));
     // The transition is a path change, never a bring-up: the bond was
     // already carrying traffic when the member died.
     assert!(change.path_changed && !change.came_up && !change.went_down);
@@ -5997,7 +7109,7 @@ fn a_bond_loses_its_link_when_the_last_member_dies() {
     let change = stack.set_member_link(name("eth1"), LinkState::Down, t(3));
     // No eligible member: the bond is down and transmit fails closed.
     assert_eq!(stack.bond_active_member(name("bond0")), None);
-    assert_eq!(stack.egress_member(name("bond0"), 0), None);
+    assert_eq!(stack.channel_for(name("bond0")), None);
     let state = stack.state_records(0, 8);
     let bond = state.iter().find(|s| s.name == name("bond0")).unwrap();
     assert!(!bond.link_up);
@@ -6114,15 +7226,7 @@ fn a_bond_reload_changes_primary_and_membership() {
 
     // Reload the membership: add eth2, drop eth1.
     stack
-        .add_interface(
-            name("eth2"),
-            NetIfKind::Ethernet,
-            facts(MAC_C),
-            IID_C,
-            11,
-            0,
-            t(3),
-        )
+        .add_interface(name("eth2"), facts(MAC_C), 0, t(3))
         .expect("eth2");
     stack
         .apply_bond_config(
@@ -6152,25 +7256,13 @@ fn a_bond_reload_changes_primary_and_membership() {
 #[test]
 fn a_bond_alias_cannot_shadow_a_non_bond_interface() {
     let mut stack = Netstack::new(
-        test_temp_factory(),
+        test_random_factory(),
         test_dhcp_rng_factory(),
         test_flow_key(),
     );
-    for (alias, mac, iid) in [
-        ("bond0", MAC_A, IID_A),
-        ("eth1", MAC_B, IID_B),
-        ("eth2", MAC_C, IID_C),
-    ] {
+    for (alias, mac) in [("bond0", MAC_A), ("eth1", MAC_B), ("eth2", MAC_C)] {
         stack
-            .add_interface(
-                name(alias),
-                NetIfKind::Ethernet,
-                facts(mac),
-                iid,
-                7,
-                0,
-                t(0),
-            )
+            .add_interface(name(alias), facts(mac), 0, t(0))
             .expect("iface");
     }
     // `bond0` already names a plain Ethernet interface.
@@ -6217,22 +7309,14 @@ impl Net for FilteringNet {
 fn a_filtering_device_is_programmed_with_the_groups_the_stack_needs() {
     let programmed = Rc::new(RefCell::new(None));
     let mut stack = Netstack::new(
-        test_temp_factory(),
+        test_random_factory(),
         test_dhcp_rng_factory(),
         test_flow_key(),
     );
     let mut facts_filtering = facts(MAC_B);
     facts_filtering.multicast_filter = McastFilter::Slots(15);
     stack
-        .add_interface(
-            name("wan"),
-            NetIfKind::Ethernet,
-            facts_filtering,
-            IID_B,
-            9,
-            0,
-            t(0),
-        )
+        .add_interface(name("wan"), facts_filtering, 0, t(0))
         .expect("interface");
     let mut region = rings_region();
     let mut fs = LocalFrameService::new(
@@ -6259,7 +7343,7 @@ fn a_filtering_device_is_programmed_with_the_groups_the_stack_needs() {
     // duplicate address as free.
     assert!(!set.is_empty());
     for mac in &set {
-        assert!(mac.as_octets()[0] & 0x01 != 0, "{mac:?} is a group address");
+        assert!(mac.is_group(), "{mac:?} is a group address");
     }
 
     // A settled interface is not reprogrammed every pump: the revision has
@@ -6301,7 +7385,7 @@ fn an_unfiltered_device_is_never_programmed() {
 fn a_device_that_refuses_the_group_set_is_reported_not_hidden() {
     let programmed = Rc::new(RefCell::new(None));
     let mut stack = Netstack::new(
-        test_temp_factory(),
+        test_random_factory(),
         test_dhcp_rng_factory(),
         test_flow_key(),
     );
@@ -6309,15 +7393,7 @@ fn a_device_that_refuses_the_group_set_is_reported_not_hidden() {
     // No slots at all: every set the stack needs overflows.
     facts_filtering.multicast_filter = McastFilter::Slots(0);
     stack
-        .add_interface(
-            name("wan"),
-            NetIfKind::Ethernet,
-            facts_filtering,
-            IID_B,
-            9,
-            0,
-            t(0),
-        )
+        .add_interface(name("wan"), facts_filtering, 0, t(0))
         .expect("interface");
     let mut region = rings_region();
     let mut fs = LocalFrameService::new(
@@ -7065,15 +8141,7 @@ fn open_socket_v6(svc: &mut SocketService, stack: &mut Netstack, who: &Caller) -
 fn two_link_stack() -> Netstack {
     let mut stack = routed_stack();
     stack
-        .add_interface(
-            name("lan"),
-            NetIfKind::Ethernet,
-            facts(MAC_B),
-            IID_B,
-            9,
-            0,
-            t(0),
-        )
+        .add_interface(name("lan"), facts(MAC_B), 0, t(0))
         .expect("add interface");
     stack
         .addr_add(
@@ -7199,7 +8267,7 @@ fn a_membership_taken_before_an_interface_existed_reaches_it_and_its_socket_is_t
     const GROUP: Ipv4Addr = Ipv4Addr::new(239, 4, 5, 6);
     let mut svc = socket_service();
     let mut stack = Netstack::new(
-        test_temp_factory(),
+        test_random_factory(),
         test_dhcp_rng_factory(),
         test_flow_key(),
     );
@@ -7210,15 +8278,7 @@ fn a_membership_taken_before_an_interface_existed_reaches_it_and_its_socket_is_t
     assert_eq!(tell(&mut stack, &mut svc, usize::MAX), (vec![], vec![]));
 
     stack
-        .add_interface(
-            name("wan"),
-            NetIfKind::Ethernet,
-            facts(MAC_A),
-            IID_A,
-            7,
-            0,
-            t(3),
-        )
+        .add_interface(name("wan"), facts(MAC_A), 0, t(3))
         .expect("add interface");
     assert!(
         holds_group_mac(&stack, "wan", GROUP),
@@ -7236,7 +8296,7 @@ fn a_membership_taken_before_an_interface_existed_reaches_it_and_its_socket_is_t
     assert!(blocked.is_empty());
     assert_eq!(tell(&mut stack, &mut svc, usize::MAX).0, [], "told once");
 
-    stack.on_member_link_change(name("wan"), LinkState::Down, t(4));
+    stack.on_link_change(name("wan"), LinkState::Down, t(4));
     assert_eq!(
         tell(&mut stack, &mut svc, usize::MAX).0,
         [(member, name("wan"), false)]
@@ -7358,9 +8418,9 @@ fn a_flap_while_the_port_was_full_is_told_as_down_then_up() {
         tell(&mut stack, &mut svc, usize::MAX).0,
         [(id, name("wan"), true)]
     );
-    stack.on_member_link_change(name("wan"), LinkState::Down, t(3));
+    stack.on_link_change(name("wan"), LinkState::Down, t(3));
     assert_eq!(tell(&mut stack, &mut svc, 0).0, []);
-    stack.on_member_link_change(name("wan"), LinkState::Up, t(4));
+    stack.on_link_change(name("wan"), LinkState::Up, t(4));
     assert_eq!(tell(&mut stack, &mut svc, 0).0, []);
     assert_eq!(
         tell(&mut stack, &mut svc, usize::MAX).0,
@@ -7373,7 +8433,7 @@ fn a_flap_while_the_port_was_full_is_told_as_down_then_up() {
         (LinkState::Up, 6),
         (LinkState::Down, 7),
     ] {
-        stack.on_member_link_change(name("wan"), link, t(at));
+        stack.on_link_change(name("wan"), link, t(at));
         assert_eq!(tell(&mut stack, &mut svc, 0).0, []);
     }
     assert_eq!(
@@ -7480,21 +8540,13 @@ fn an_exited_principals_sockets_are_reclaimed_and_its_port_is_free_again() {
 
 fn plain_pair() -> Netstack {
     let mut stack = Netstack::new(
-        test_temp_factory(),
+        test_random_factory(),
         test_dhcp_rng_factory(),
         test_flow_key(),
     );
-    for (alias, mac, iid) in [("eth0", MAC_A, IID_A), ("eth1", MAC_B, IID_B)] {
+    for (alias, mac) in [("eth0", MAC_A), ("eth1", MAC_B)] {
         stack
-            .add_interface(
-                name(alias),
-                NetIfKind::Ethernet,
-                facts(mac),
-                iid,
-                7,
-                0,
-                t(0),
-            )
+            .add_interface(name(alias), facts(mac), 0, t(0))
             .expect("add interface");
     }
     stack
@@ -7552,15 +8604,7 @@ fn a_released_member_holds_exactly_the_groups_sockets_hold_when_it_leaves() {
     const LATE: Ipv4Addr = Ipv4Addr::new(239, 8, 2, 2);
     let mut stack = plain_pair();
     stack
-        .add_interface(
-            name("eth2"),
-            NetIfKind::Ethernet,
-            facts(MAC_C),
-            IID_C,
-            7,
-            0,
-            t(0),
-        )
+        .add_interface(name("eth2"), facts(MAC_C), 0, t(0))
         .expect("add interface");
     let mut svc = socket_service();
     let who = net_caller_as(1000, 11);
@@ -7606,13 +8650,13 @@ fn an_enrolled_members_own_engine_never_holds_the_park_deadline() {
         let Some(due) = stack.next_deadline() else {
             break;
         };
-        // Everything the reactor does on a lapsed deadline.
+        // Everything the reactor does on a lapsed deadline, in its order.
+        stack.advance_bonds(due);
         for (member, fs) in [("eth0", &mut fs0), ("eth1", &mut fs1)] {
             stack
                 .service_interface(name(member), fs, due, ServiceHint::default())
                 .expect("pump");
         }
-        stack.advance_bonds(due);
         let next = stack.next_deadline();
         assert!(
             next.is_none_or(|next| next > due),
@@ -7624,15 +8668,15 @@ fn an_enrolled_members_own_engine_never_holds_the_park_deadline() {
 #[test]
 fn every_member_of_a_bond_has_its_own_device_filter_programmed() {
     let mut stack = Netstack::new(
-        test_temp_factory(),
+        test_random_factory(),
         test_dhcp_rng_factory(),
         test_flow_key(),
     );
-    for (alias, mac, iid) in [("eth0", MAC_A, IID_A), ("eth1", MAC_B, IID_B)] {
+    for (alias, mac) in [("eth0", MAC_A), ("eth1", MAC_B)] {
         let mut filtering = facts(mac);
         filtering.multicast_filter = McastFilter::Slots(15);
         stack
-            .add_interface(name(alias), NetIfKind::Ethernet, filtering, iid, 7, 0, t(0))
+            .add_interface(name(alias), filtering, 0, t(0))
             .expect("add interface");
     }
     compose(&mut stack, &["eth0", "eth1"], t(0));
@@ -7666,15 +8710,7 @@ fn every_member_of_a_bond_has_its_own_device_filter_programmed() {
 fn a_link_that_stops_being_logical_is_told_as_down() {
     let mut stack = plain_pair();
     stack
-        .add_interface(
-            name("eth2"),
-            NetIfKind::Ethernet,
-            facts(MAC_C),
-            IID_C,
-            7,
-            0,
-            t(0),
-        )
+        .add_interface(name("eth2"), facts(MAC_C), 0, t(0))
         .expect("add interface");
     // An IPv4 socket is told only where IPv4 has a source to speak from.
     for (alias, subnet) in [("eth0", 1), ("eth1", 2), ("eth2", 3)] {
@@ -7817,7 +8853,7 @@ fn a_member_is_listed_behind_once_however_many_edges_it_misses() {
         (LinkState::Up, 4),
         (LinkState::Down, 5),
     ] {
-        stack.on_member_link_change(name("wan"), link, t(at));
+        stack.on_link_change(name("wan"), link, t(at));
         assert_eq!(tell(&mut stack, &mut svc, 0).0, []);
         assert_eq!(svc.behind_len(), 2);
     }
@@ -7897,15 +8933,7 @@ fn a_named_link_that_cannot_reach_the_peer_refuses_the_connection() {
     let mut fixture = StreamFixture::new(&mut region);
     fixture
         .ns
-        .add_interface(
-            name("lan0"),
-            NetIfKind::Ethernet,
-            facts(MAC_B),
-            IID_B,
-            9,
-            0,
-            t(0),
-        )
+        .add_interface(name("lan0"), facts(MAC_B), 0, t(0))
         .expect("an unaddressed second interface");
     let socket = fixture.open(SocketType::Stream);
     for link in [name("lan0"), name("wlan9")] {

@@ -354,11 +354,7 @@ fn typed_password(field: &SecretField) -> Result<WipedBuf, Unoffered> {
         return Err(Unoffered::Empty);
     }
     let typed = field.secret().ok_or(Unoffered::TooLong)?;
-    let mut held = WipedBuf::with_capacity(typed.len()).map_err(|_| Unoffered::NoMemory)?;
-    held.extend_zeroed(typed.len())
-        .ok_or(Unoffered::NoMemory)?
-        .copy_from_slice(typed.as_bytes());
-    Ok(held)
+    WipedBuf::copied(typed.as_bytes()).ok_or(Unoffered::NoMemory)
 }
 
 /// The page a page number names, counting from 0.

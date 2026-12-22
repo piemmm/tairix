@@ -785,7 +785,7 @@ where
         let raised = self.transport.read_config_u32(wire::CONFIG_EVENTS_READ) & wire::EVENT_DISPLAY;
         if raised != 0 {
             self.transport
-                .write_config(wire::CONFIG_EVENTS_CLEAR, &raised.to_le_bytes());
+                .write_config_u32(wire::CONFIG_EVENTS_CLEAR, raised);
         }
         raised != 0
     }

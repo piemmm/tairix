@@ -8,14 +8,15 @@ use alloc::vec::Vec;
 
 use super::{Drain, DrainAction, DrainStep, Masked, NetChannelServer};
 use tairix_abi::driver::net::{
-    DeviceFacts, LinkState, MacAddress, McastFilter, Net, NetOffloads, ETHERNET_HEADER_LEN,
+    Attachment, DeviceFacts, LinkMedium, LinkState, MacAddress, McastFilter, Net, NetOffloads,
+    ETHERNET_HEADER_LEN,
 };
 use tairix_abi::driver::net_channel::{
-    decode_facts_reply, decode_service_reply, AttachParams, McastGroups, NetChannelRequest,
-    RxFilterPolicy,
+    decode_facts_reply, decode_service_reply, notify_endpoint_for, AttachParams, McastGroups,
+    NetChannelRequest, RxFilterPolicy,
 };
 use tairix_abi::driver::net_ring::{
-    aligned_region, FrameOffload, FrameRings, RingGeometry, RxDelivery, ServiceReport,
+    aligned_region, FrameOffload, FrameRings, LinkReport, RingGeometry, RxDelivery, ServiceReport,
     REGION_ALIGN_PADDING,
 };
 use tairix_abi::driver::BufferClass;
@@ -25,11 +26,17 @@ use tairix_abi::DriverError;
 use tairix_abi::Errno;
 use tairix_abi::{CapabilitySummary, Origin, ProcId, TrustDomain, PROC_ID_LEN};
 
-/// A representative notify endpoint id (any non-reserved value).
-const NOTIFY_ENDPOINT: u64 = 0x4E45_5453_5430_3030;
+/// The network stack's task id, every instance alike.
+const STACK_PID: u64 = 3;
+
+/// The stack's first notify port.
+const NOTIFY_ENDPOINT: u64 = notify_endpoint_for(STACK_PID, 0).expect("a slot");
 
 /// The mock device's MTU (standard Ethernet).
 const MTU: u32 = 1500;
+
+/// The attachment the tests' frames are made for.
+const ATTACHED: u32 = 1;
 
 /// A loopback [`Net`]: frames pushed to the TX ring come straight back on
 /// the RX ring, so one service call round-trips a frame end to end.
@@ -50,6 +57,9 @@ impl Net for LoopbackNet {
         }
         Ok(DeviceFacts {
             mac: MacAddress::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]),
+            medium: LinkMedium::Ethernet,
+            permanent: MacAddress::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]),
+            attachment: Attachment::default(),
             mtu: MTU,
             link: LinkState::Up,
             offloads: NetOffloads::empty(),
@@ -63,11 +73,11 @@ impl Net for LoopbackNet {
         let mut report = ServiceReport::default();
         let mut frame = [0u8; 2048];
         loop {
-            match rings.tx.pop(&mut frame) {
+            match rings.tx.pop(ATTACHED, &mut frame) {
                 Ok(Some(len)) => {
                     report.transmitted += 1;
                     let rx0 = rings.rx_ring(0).map_err(|_| DriverError::BadMagic)?;
-                    match rx0.push(&frame[..len]) {
+                    match rx0.push(ATTACHED, &frame[..len]) {
                         Ok(()) => report.record_delivered(),
                         Err(Errno::NoSpace) => {
                             report.rx_ring_full = true;
@@ -109,7 +119,7 @@ fn stack(instance: ProcId) -> Origin {
         TrustDomain::User,
         NETSTACK_UID,
         NETSTACK_UID,
-        3,
+        STACK_PID,
         instance,
         CapabilitySummary::EMPTY,
         0,
@@ -186,7 +196,7 @@ fn attach_stores_state_and_service_round_trips_a_frame() {
     let region = aligned_region(&mut buffer, geom.region_len()).expect("aligned region");
     {
         let mut rings = FrameRings::bind(region, geom, BufferClass::NonSensitive).expect("bind");
-        rings.tx.push(&[0xAB; 64]).expect("queue tx");
+        rings.tx.push(ATTACHED, &[0xAB; 64]).expect("queue tx");
     }
     let report = decode_service_reply(&server.service_reply(region)).expect("service");
     assert_eq!(report.transmitted, 1);
@@ -195,7 +205,10 @@ fn attach_stores_state_and_service_round_trips_a_frame() {
     // The frame looped back onto RX.
     let mut rings = FrameRings::bind(region, geom, BufferClass::NonSensitive).expect("bind");
     let mut out = [0u8; 2048];
-    assert_eq!(rings.rx_ring(0).expect("rx0").pop(&mut out), Ok(Some(64)));
+    assert_eq!(
+        rings.rx_ring(0).expect("rx0").pop(ATTACHED, &mut out),
+        Ok(Some(64))
+    );
     assert_eq!(&out[..64], &[0xAB; 64]);
 }
 
@@ -291,7 +304,7 @@ fn the_server_keeps_the_newest_count_a_service_reported() {
     assert_eq!(server.reported_filtered(), 0);
     assert!(server.service(region).is_ok());
     assert_eq!(
-        (server.reported_link(), server.reported_filtered()),
+        (server.reported().link, server.reported_filtered()),
         (LinkState::Down, 7)
     );
     server.net_mut().fault = true;
@@ -313,6 +326,9 @@ impl Net for FilterNet {
     fn device_facts(&self) -> Result<DeviceFacts, DriverError> {
         Ok(DeviceFacts {
             mac: MacAddress::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]),
+            medium: LinkMedium::Ethernet,
+            permanent: MacAddress::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]),
+            attachment: Attachment::default(),
             mtu: MTU,
             link: LinkState::Up,
             offloads: NetOffloads::empty(),
@@ -388,8 +404,10 @@ fn report(received: u32, rx_ring_full: bool) -> ServiceReport {
         received,
         harvested: received,
         filtered: 0,
+        missed: 0,
         rx_ring_full,
         link: LinkState::Up,
+        attachment: 0,
     }
 }
 
@@ -439,6 +457,12 @@ fn a_full_receive_ring_holds_the_sources_masked() {
 /// Rounds a drain test allows, small enough to exhaust deliberately.
 const ROUNDS: u32 = 3;
 
+/// A link up on the attachment a drain began from.
+const UP: LinkReport = LinkReport {
+    link: LinkState::Up,
+    attachment: 0,
+};
+
 /// A report carrying a receive count, a back-pressure flag, and a link.
 fn linked(received: u32, rx_ring_full: bool, link: LinkState) -> ServiceReport {
     ServiceReport {
@@ -449,7 +473,7 @@ fn linked(received: u32, rx_ring_full: bool, link: LinkState) -> ServiceReport {
 
 #[test]
 fn a_quiet_device_is_re_armed_after_one_look_more() {
-    let mut drain = Drain::new(LinkState::Up, ROUNDS);
+    let mut drain = Drain::new(UP, ROUNDS);
     assert_eq!(
         drain.observe(&report(0, false)),
         DrainAction::UnmaskAndService
@@ -463,7 +487,7 @@ fn a_quiet_device_is_re_armed_after_one_look_more() {
 
 #[test]
 fn a_frame_landing_in_the_re_arm_window_resumes_the_drain_masked() {
-    let mut drain = Drain::new(LinkState::Up, ROUNDS);
+    let mut drain = Drain::new(UP, ROUNDS);
     assert_eq!(
         drain.observe(&report(0, false)),
         DrainAction::UnmaskAndService
@@ -485,7 +509,7 @@ fn a_frame_landing_in_the_re_arm_window_resumes_the_drain_masked() {
 
 #[test]
 fn a_full_ring_stops_masked_and_asks_for_release() {
-    let mut drain = Drain::new(LinkState::Up, ROUNDS);
+    let mut drain = Drain::new(UP, ROUNDS);
     assert_eq!(drain.observe(&report(4, true)), DrainAction::Stop);
     let outcome = drain.outcome();
     assert_eq!(outcome.masked, Masked::BackPressure);
@@ -498,7 +522,7 @@ fn a_spent_round_budget_stops_masked_and_asks_for_release() {
     // still handing over frames when it runs out leaves the sources masked.
     // Reporting "flowing" there means the stack never doorbells, nothing
     // releases the mask, and the interface goes quietly dead.
-    let mut drain = Drain::new(LinkState::Up, ROUNDS);
+    let mut drain = Drain::new(UP, ROUNDS);
     for _ in 0..ROUNDS {
         assert_eq!(drain.observe(&report(1, false)), DrainAction::Service);
     }
@@ -516,7 +540,7 @@ fn a_budget_spent_during_the_re_check_leaves_the_sources_up() {
     // The sources are already unmasked here, so nothing is stranded: the
     // work the look-once-more found raises its own interrupt. Claiming
     // "masked" would make the stack chase a release that is not needed.
-    let mut drain = Drain::new(LinkState::Up, ROUNDS);
+    let mut drain = Drain::new(UP, ROUNDS);
     for _ in 0..ROUNDS {
         assert_eq!(drain.observe(&report(1, false)), DrainAction::Service);
     }
@@ -530,7 +554,7 @@ fn a_budget_spent_during_the_re_check_leaves_the_sources_up() {
 
 #[test]
 fn a_fault_stops_masked_so_a_broken_device_cannot_storm() {
-    let mut drain = Drain::new(LinkState::Up, ROUNDS);
+    let mut drain = Drain::new(UP, ROUNDS);
     assert_eq!(drain.observe(&report(1, false)), DrainAction::Service);
     drain.fault();
     let outcome = drain.outcome();
@@ -564,7 +588,7 @@ fn only_a_fault_forbids_re_arming_the_completion_sources() {
 fn a_link_change_is_reported_even_when_no_frame_moved() {
     // An idle interface's cable pull is exactly this case, and a bond
     // failover keys on the report.
-    let mut drain = Drain::new(LinkState::Up, ROUNDS);
+    let mut drain = Drain::new(UP, ROUNDS);
     assert_eq!(
         drain.observe(&linked(0, false, LinkState::Down)),
         DrainAction::UnmaskAndService
@@ -586,19 +610,40 @@ fn a_link_change_is_reported_even_when_no_frame_moved() {
 /// alone, so a link change it saw never reached the stack.
 #[test]
 fn a_drain_after_a_reply_reports_a_link_change_the_reply_missed() {
-    let mut steady = Drain::new(LinkState::Up, ROUNDS);
+    let mut steady = Drain::new(UP, ROUNDS);
     let _ = steady.observe(&linked(0, false, LinkState::Up));
     assert!(!steady.outcome().link_changed);
-    let mut pulled = Drain::new(LinkState::Up, ROUNDS);
+    let mut pulled = Drain::new(UP, ROUNDS);
     let _ = pulled.observe(&linked(0, false, LinkState::Down));
     assert!(pulled.outcome().link_changed);
+}
+
+/// A link that went down and came back within one drain still reaches the
+/// stack: whether it came back on the same attachment is the stack's to ask.
+#[test]
+fn a_flap_within_one_drain_is_not_hidden() {
+    let mut drain = Drain::new(UP, ROUNDS);
+    let _ = drain.observe(&linked(1, false, LinkState::Down));
+    let _ = drain.observe(&linked(0, false, LinkState::Up));
+    assert!(drain.outcome().link_changed);
+}
+
+/// A new attachment is a change with the link up throughout: a roam.
+#[test]
+fn a_new_attachment_reaches_the_stack_with_the_link_unchanged() {
+    let mut drain = Drain::new(UP, ROUNDS);
+    let _ = drain.observe(&ServiceReport {
+        attachment: 1,
+        ..report(0, false)
+    });
+    assert!(drain.outcome().link_changed);
 }
 
 #[test]
 fn the_pre_filter_count_reaches_the_notify() {
     // The stack reads it from the notify alone on a pure receive, so a
     // drain that loses it freezes the operator's `rx.filtered`.
-    let mut drain = Drain::new(LinkState::Up, ROUNDS);
+    let mut drain = Drain::new(UP, ROUNDS);
     let mut first = report(1, false);
     first.filtered = 7;
     assert_eq!(drain.observe(&first), DrainAction::Service);
@@ -625,6 +670,9 @@ impl Net for OneFrameNet {
     fn device_facts(&self) -> Result<DeviceFacts, DriverError> {
         Ok(DeviceFacts {
             mac: MacAddress::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]),
+            medium: LinkMedium::Ethernet,
+            permanent: MacAddress::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]),
+            attachment: Attachment::default(),
             mtu: MTU,
             link: LinkState::Up,
             offloads: NetOffloads::empty(),
@@ -638,7 +686,7 @@ impl Net for OneFrameNet {
         let mut report = ServiceReport::default();
         if self.remaining > 0 {
             self.remaining -= 1;
-            match rings.deliver(0, FrameOffload::None, &self.frame) {
+            match rings.deliver(ATTACHED, 0, FrameOffload::None, &self.frame) {
                 Ok(RxDelivery::Accepted) => report.record_delivered(),
                 Ok(RxDelivery::Filtered) => self.filtered += 1,
                 Ok(RxDelivery::RingFull) => report.rx_ring_full = true,
@@ -722,7 +770,7 @@ fn a_frame_the_filter_sheds_never_reaches_the_ring() {
     let mut rings = FrameRings::bind(region, geometry(), BufferClass::NonSensitive).expect("bind");
     let mut out = alloc::vec![0u8; 2048];
     assert_eq!(
-        rings.rx_ring(0).expect("rx0").pop(&mut out),
+        rings.rx_ring(0).expect("rx0").pop(ATTACHED, &mut out),
         Ok(None),
         "a shed frame is not even copied"
     );
@@ -767,16 +815,23 @@ fn without_a_published_policy_nothing_is_shed() {
     assert_eq!(report.filtered, 0);
 }
 
-/// A `Net` whose link state the test controls, so the reported-link
-/// tracking can be observed.
+/// A `Net` whose link the test controls, so the reported-link tracking can
+/// be observed.
 struct LinkNet {
     link: LinkState,
+    generation: u32,
 }
 
 impl Net for LinkNet {
     fn device_facts(&self) -> Result<DeviceFacts, DriverError> {
         Ok(DeviceFacts {
             mac: MacAddress::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]),
+            medium: LinkMedium::Ethernet,
+            permanent: MacAddress::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]),
+            attachment: Attachment {
+                generation: self.generation,
+                ..Attachment::default()
+            },
             mtu: MTU,
             link: self.link,
             offloads: NetOffloads::empty(),
@@ -789,9 +844,32 @@ impl Net for LinkNet {
     fn service(&mut self, _rings: &mut FrameRings<'_>) -> Result<ServiceReport, DriverError> {
         Ok(ServiceReport {
             link: self.link,
+            attachment: self.generation,
             ..ServiceReport::default()
         })
     }
+}
+
+/// Regression: the driver began from an assumed `Up`, so a link already down
+/// when the stack attached was reported as a change, and an attachment it was
+/// already on never matched what the stack had been told.
+#[test]
+fn attach_begins_from_the_link_the_facts_state() {
+    let mut server = NetChannelServer::new(LinkNet {
+        link: LinkState::Down,
+        generation: 0,
+    });
+    let params = AttachParams {
+        geometry: geometry(),
+        region_grant: 0x1234,
+        class: BufferClass::NonSensitive,
+        notify_endpoint: NOTIFY_ENDPOINT,
+    };
+    assert_eq!(decode_status_reply(&server.attach(params, STACK)), Ok(()));
+    assert_eq!(
+        server.reported(),
+        server.net().device_facts().expect("facts").link_report()
+    );
 }
 
 #[test]
@@ -801,6 +879,7 @@ fn the_reported_link_tracks_what_the_device_last_said() {
     // cable pull on an interface with no traffic.
     let mut server = NetChannelServer::new(LinkNet {
         link: LinkState::Up,
+        generation: 0,
     });
     let params = AttachParams {
         geometry: geometry(),
@@ -812,15 +891,56 @@ fn the_reported_link_tracks_what_the_device_last_said() {
     let mut buffer = alloc::vec![0u8; geometry().region_len() + REGION_ALIGN_PADDING];
     let region = aligned_region(&mut buffer, geometry().region_len()).expect("aligned region");
 
-    assert_eq!(server.reported_link(), LinkState::Up);
+    assert_eq!(server.reported().link, LinkState::Up);
     server.net_mut().link = LinkState::Down;
     // Still the old value: nothing has serviced the device yet.
-    assert_eq!(server.reported_link(), LinkState::Up);
+    assert_eq!(server.reported().link, LinkState::Up);
     server.service(region).expect("service");
     assert_eq!(
-        server.reported_link(),
+        server.reported().link,
         LinkState::Down,
         "a service updates it, so the next drain sees the change"
+    );
+}
+
+/// Regression: a radio opened its port under a control call, which raises no
+/// interrupt, and the stack heard of the new attachment only when a timer of
+/// its own next serviced the device — seconds later, and never on a quiet
+/// interface with nothing timed.
+#[test]
+fn a_link_moved_with_no_service_is_one_the_stack_has_not_heard() {
+    let mut server = NetChannelServer::new(LinkNet {
+        link: LinkState::Down,
+        generation: 0,
+    });
+    let params = AttachParams {
+        geometry: geometry(),
+        region_grant: 0x1234,
+        class: BufferClass::NonSensitive,
+        notify_endpoint: NOTIFY_ENDPOINT,
+    };
+    assert_eq!(decode_status_reply(&server.attach(params, STACK)), Ok(()));
+    assert!(!server.link_moved());
+
+    server.net_mut().link = LinkState::Up;
+    server.net_mut().generation = 1;
+    assert!(server.link_moved(), "the port opened on a new attachment");
+
+    let mut buffer = alloc::vec![0u8; geometry().region_len() + REGION_ALIGN_PADDING];
+    let region = aligned_region(&mut buffer, geometry().region_len()).expect("aligned region");
+    let mut drain = Drain::new(server.reported(), 1);
+    let report = server.service(region).expect("service");
+    let _ = drain.observe(&report);
+    assert!(
+        drain.outcome().link_changed,
+        "the drain it asks for reports it"
+    );
+    assert!(!server.link_moved());
+
+    server.net_mut().link = LinkState::Down;
+    assert!(
+        server.link_moved(),
+        "the port closed on the same attachment"
     );
 }
 
@@ -884,6 +1004,9 @@ impl Net for LateFrameNet {
     fn device_facts(&self) -> Result<DeviceFacts, DriverError> {
         Ok(DeviceFacts {
             mac: MacAddress::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]),
+            medium: LinkMedium::Ethernet,
+            permanent: MacAddress::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]),
+            attachment: Attachment::default(),
             mtu: MTU,
             link: LinkState::Up,
             offloads: NetOffloads::empty(),
@@ -899,7 +1022,7 @@ impl Net for LateFrameNet {
         if self.services == self.deliver_on {
             let frame = eth_frame(0x0800, &ipv4_packet([10, 0, 2, 15]));
             if matches!(
-                rings.deliver(0, FrameOffload::None, &frame),
+                rings.deliver(ATTACHED, 0, FrameOffload::None, &frame),
                 Ok(RxDelivery::Accepted)
             ) {
                 report.record_delivered();
@@ -960,7 +1083,7 @@ fn a_completion_landing_as_the_sources_re_arm_is_still_found() {
     let mut rings = FrameRings::bind(region, geometry(), BufferClass::NonSensitive).expect("bind");
     let mut out = alloc::vec![0u8; 2048];
     assert!(matches!(
-        rings.rx_ring(0).expect("rx0").pop(&mut out),
+        rings.rx_ring(0).expect("rx0").pop(ATTACHED, &mut out),
         Ok(Some(_))
     ));
 }
@@ -985,6 +1108,27 @@ fn a_caller_other_than_the_network_stack_is_refused_every_request() {
             server.admit(&request, &ping()),
             Err(Errno::PermissionDenied),
             "{request:?}"
+        );
+    }
+}
+
+/// Regression: an attach could name any port, so the driver rang whatever
+/// mailbox its caller pointed it at.
+#[test]
+fn an_attach_naming_a_port_not_its_callers_own_is_refused() {
+    let server = NetChannelServer::new(LoopbackNet::new());
+    for stray in [
+        notify_endpoint_for(STACK_PID + 1, 0).expect("a slot"),
+        tairix_abi::driver::wlan_channel::wlan_notify_endpoint_for(STACK_PID, 0).expect("a slot"),
+        0x0A55_0001,
+    ] {
+        let request = NetChannelRequest::Attach(AttachParams {
+            notify_endpoint: stray,
+            ..attach_params(geometry())
+        });
+        assert_eq!(
+            server.admit(&request, &stack(STACK)),
+            Err(Errno::PermissionDenied)
         );
     }
 }

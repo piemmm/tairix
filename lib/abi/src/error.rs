@@ -33,7 +33,7 @@ pub enum Errno {
     NotFound = 7,
     /// The caller attempted to widen a delegated capability set.
     DelegationWiden = 8,
-    /// A signature failed verification.
+    /// A signature or pinned digest failed verification.
     SignatureInvalid = 9,
     /// The ABI version stored in a manifest is not supported by this kernel.
     AbiVersionUnsupported = 10,
@@ -496,6 +496,17 @@ pub enum Errno {
     /// [`PermissionDenied`](Self::PermissionDenied), which another owner,
     /// mode or capability could clear: only a writable mount clears this.
     ReadOnly = 50,
+    /// The kernel silenced the device the wait is for.
+    ///
+    /// `irq_wait` answers it, once, for a line the driver shares with a device
+    /// the kernel drives itself, after the driver held that line masked too
+    /// long or its device stormed it: the kernel wrote the node's interrupt
+    /// quiesce, so the device raises nothing until its driver turns its
+    /// interrupt on again, which it does, and reads its status, before it
+    /// waits again. The binding stands. `waitset_wait` answers it while a
+    /// member's device is silenced, leaving `irq_wait` on that member to tell
+    /// the driver.
+    Silenced = 51,
 }
 
 impl Errno {
@@ -630,6 +641,7 @@ impl Errno {
             48 => Some(Self::NoBandwidth),
             49 => Some(Self::Declined),
             50 => Some(Self::ReadOnly),
+            51 => Some(Self::Silenced),
             _ => None,
         }
     }
@@ -688,6 +700,7 @@ impl fmt::Display for Errno {
             Self::NoBandwidth => "no bus bandwidth for the requested setting",
             Self::Declined => "declined at a prompt",
             Self::ReadOnly => "read-only file system",
+            Self::Silenced => "device interrupt silenced by the kernel",
         };
         f.write_str(message)
     }
@@ -745,6 +758,7 @@ mod tests {
         assert_eq!(Errno::IsADirectory.as_i32(), 43);
         assert_eq!(Errno::TooManyLinks.as_i32(), 44);
         assert_eq!(Errno::ReadOnly.as_i32(), 50);
+        assert_eq!(Errno::Silenced.as_i32(), 51);
     }
 
     #[test]
@@ -802,11 +816,12 @@ mod tests {
             Errno::NoBandwidth,
             Errno::Declined,
             Errno::ReadOnly,
+            Errno::Silenced,
         ] {
             assert_eq!(Errno::from_i32(errno.as_i32()), Some(errno));
         }
         assert_eq!(Errno::from_i32(0), None);
-        assert_eq!(Errno::from_i32(51), None);
+        assert_eq!(Errno::from_i32(52), None);
         assert_eq!(Errno::from_i32(-1), None);
     }
 

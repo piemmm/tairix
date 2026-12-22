@@ -19,7 +19,8 @@ driver class.
 | `ack_interrupt` | deassert the device's interrupt line after an IRQ    | `DriverHandle` ownership       |
 
 `device_facts` returns a `DeviceFacts` the consumer validates whole
-(`validate()`, fail closed): the MTU must sit inside the
+(`validate()`, fail closed): both addresses must each name one interface,
+the MTU must sit inside the
 68..=65 535 bound, the receive-queue count must be at least 1, and
 `max_tx_frame` — the largest single transmit frame the driver will stage —
 must hold at least one link frame and no more than the transport's slot
@@ -118,11 +119,45 @@ so a corrupt descriptor can only *lose* an offload, never fabricate one,
 and the offload is never load-bearing for security (`plans/NETWORK.md`
 N7a/N7b-1/N7b-2).
 
+### Frames belong to one attachment
+
+Every slot also carries the generation of the link attachment its frame
+belongs to, and every push and pop names one. The stack stamps a transmit
+frame with the attachment its engine built it for — a bond member, whose
+bond's addresses outlive its attachments, with the one it last heard of its
+own device; a driver takes from `tx`
+only frames made for the attachment it is on, releasing unsent any made for
+another. A driver stamps each frame it delivers with the attachment it was
+heard on, and the stack takes only frames heard on the one its engine
+belongs to. So a frame built for the network a radio has just left never
+goes out on the one it joined, and a frame heard on the old network is
+never taken for the new, however the link change and the frame race each
+other across the two address spaces.
+
+A driver settles its link before it moves a frame, so everything one
+`service` call moves belongs to the attachment it reports. What a device
+received before a new attachment began is discarded rather than stamped
+with it: the wired drivers drop every completed receive buffer when the
+link comes back, and a radio drops the frames it held when it opens its
+port onto the next network. What a device was handed for an attachment that
+has ended is taken back where the device allows it: GENET stops and flushes
+its transmit engine when its link goes, and moves no frame while it is down.
+A virtio device offers no way to take back a transmit chain once it is
+published, so what it holds is the device's to send or drop.
+
+A link that went down and came back between two `service` calls reads up at
+both, so a wired driver records the loss as it learns of it
+(`WiredAttachment::lose`) and the next call still reports a new attachment:
+GENET at its link-down interrupt, virtio-net when the device's configuration
+generation has moved, since its link status is the only part of the
+configuration that changes.
+
 `service` semantics:
 
-- Every frame queued in `tx` is moved into the device; a frame the
-  device cannot move (runt, over-MTU, corrupt slot) is consumed and
-  dropped so the queue keeps flowing.
+- Every frame queued in `tx` for the device's attachment is moved into
+  the device; a frame made for another attachment, or one the device
+  cannot move (runt, over-MTU, corrupt slot), is consumed and dropped so
+  the queue keeps flowing.
 - Delivered frames move into `rx` until the device is drained or the
   ring is full (`ServiceReport::rx_ring_full` — nothing is dropped;
   the stack drains and calls again).
@@ -175,11 +210,21 @@ inverted and frames flowing both ways:
    locally and rings the doorbell only when the device has work this side
    created (something in the transmit ring), the notify said a source is
    masked awaiting release, or the link changed — which the stack learns from
-   the reply alone, so a late notify can never override a newer link. A pure receive therefore costs no call at all
-   (`plans/NETWORK.md` N17a–b). The count rides the notify for exactly that
-   reason: a receive-only interface rings no doorbell, so a figure carried
-   only on the `Service` reply would leave `stats:net/<iface>/rx.filtered`
-   frozen at whatever the last transmit observed. Neither side busy-polls.
+   the reply alone, so a late notify can never override a newer link. A pure
+   receive therefore costs no call at all (`plans/NETWORK.md` N17a–b). The
+   count rides the notify for exactly that reason: a receive-only interface
+   rings no doorbell, so a figure carried only on the `Service` reply would
+   leave `stats:net/<iface>/rx.filtered` frozen at whatever the last transmit
+   observed. Neither side busy-polls.
+
+   The reply states the link and the generation of its attachment
+   (`ServiceReport::attachment`): a wire bumps it on every link-up
+   (`WiredAttachment`), a radio on every association, and a new generation
+   sends the stack back to `Facts` for what the link is now attached to and
+   the address its frames now carry (`DeviceFacts::medium`, `mac` beside the
+   `permanent` address a configuration binds, `attachment`). Only the link,
+   its attachment and the address frames carry may change while a channel
+   lives (`DeviceFacts::same_device`).
 5. `SetMulticast` replaces the group addresses the device admits. Sent
    only to a device whose `DeviceFacts::multicast_filter` is
    `McastFilter::Slots(n)` — an `Unfiltered` device already delivers every
@@ -306,18 +351,31 @@ region itself; that remains the stack's responsibility.
 |---------------------------|---------------------------------|---------------------|----------------------------------------------------|
 | [virtio-net](./virtio.md) | `tairix-drv-network-virtio-net` | virtio (PCI / MMIO) | ring transport + facts; receive-checksum offload (`VIRTIO_NET_F_GUEST_CSUM` → `RX_CSUM_VALIDATED`); TCP transmit-checksum offload (`VIRTIO_NET_F_CSUM` → `TX_CSUM_TCP`); TCP segmentation offload (`VIRTIO_NET_F_HOST_TSO4`+`TSO6` → `TX_SEGMENT_TCP`); mergeable receive buffers (`VIRTIO_NET_F_MRG_RXBUF`); multiqueue receive (`VIRTIO_NET_F_MQ` + `VIRTIO_NET_F_CTRL_VQ`) |
 | GENET v5                  | `tairix-drv-network-genet`       | platform MMIO (aarch64) | ring transport + facts; MDIO/PHY autonegotiation at 10/100/1000; unicast + broadcast + 15-slot group receive filter; completion-interrupt masking; receive-checksum offload (`RBUF_RXCHK_EN` → `RX_CSUM_VALIDATED`); transmit-checksum offload (`TBUF_64B_EN` status block → `TX_CSUM_TCP`+`TX_CSUM_UDP`); driver-side TCP segmentation (`TX_SEGMENT_TCP`, no hardware engine — see below) |
+| [CYW43455/43456 Wi-Fi](#wi-fi-radios) | `tairix-drv-network-brcmfmac` | SDIO (`sdio-v1`, aarch64) | full-MAC station: escan, open/WPA2/WPA3 joins with host EAPOL and host SAE, the controlled port, keys, signal thresholds, country, power save, 32-slot group filter; host-proven against a dongle model, metal pending |
 
-Both driver *processes* share one control plane: `lib/netchan` carries the
+Every driver *process* shares one control plane: `lib/netchan` carries the
 `netchan-v1` server (`NetChannelServer`) and the process loop that binds its
 node's reserved device-channel endpoint, emits the `netchan` hardware-tree node the
 device manager binds to the stack, and parks on `{call endpoint, device IRQ}`.
 The device manager autobinds a discovered `netchan` node to `netstack`
-(`plans/NETWORK.md` N4d). Each driver is therefore device bring-up plus one
-`netchan::serve` call.
+(`plans/NETWORK.md` N4d), naming the node so a restarted driver's channel —
+published anew as a newer node under the same device — is handed over in its
+turn and the stack moves the interface onto it; a device that leaves has its
+channel let go (`UnbindDriver`). Each driver is therefore device bring-up plus
+one `netchan::serve` call.
 
 The virtio-net device engine (`VirtioNet`) lives in `lib/virtio_net` so the
 kernel's bootstrap-floor discovery can share its device id;
-`drivers/network/virtio_net_driver` is the process that links it.
+`drivers/network/virtio_net_driver` is the process that links it. Its bring-up
+— the grants, the interrupt, the transport the grants' shape names — is the
+crate's `run`, which hands the opened device to whatever serves it.
+
+The device's address is the one it names when it offers `VIRTIO_NET_F_MAC`;
+one naming no one interface fails the open. A device that offers no address
+is answered at a locally administered one the driver draws at random each
+bring-up (`local_link_address`), as virtio 1.1 §5.1.4.2 asks; the draw is
+made only then, and its refusal ends the bring-up as what it is
+(`OpenError::NoAddress`) rather than as a device that failed.
 
 ### GENET v5 (Raspberry Pi 4B on-board gigabit Ethernet)
 
@@ -395,7 +453,8 @@ the matched node — the one carrier that reaches a driver *process*, since
 `resource_grants` delivers resources rather than node snapshots. It is a
 discovered *fact*, not a handle: `HwResourceKind::required_capability` reports
 `None` for it, so holding it authorises nothing. A node that publishes no
-address fails the bring-up closed; a NIC on an invented address would answer
+address, or one no one interface has (the all-zero placeholder or a group
+address), fails the bring-up closed; a NIC on an invented address would answer
 to the wrong DHCP reservation and form the wrong IPv6 link-local.
 
 ### Receive-checksum offload
@@ -586,3 +645,102 @@ link-local and answers a host peer's link-local echo across the boundary
 (`plans/NETWORK.md` N4e). All three arches are two-process; the earlier
 single-process in-kernel netstack-engine verticals were removed once
 that became true.
+
+## Wi-Fi radios
+
+A Wi-Fi driver is a full-MAC radio: the firmware runs the 802.11 MLME, and the
+host runs everything a station decides (`plans/WIRELESS.md`). The driver serves
+two channels from its node, one per concern:
+
+- **`netchan-v1`** to the network stack, exactly as a wired NIC does: Ethernet
+  frames, the device facts with `medium: Wireless`, and an attachment
+  generation that moves on every association, so the stack revalidates or
+  starts afresh on a new network (`plans/WIRELESS.md` §6).
+- **`wlanchan-v1`** to the wireless service: scans, joins, keys, the
+  controlled port, and EAPOL in both directions
+  ([`tairix-wlanchan`](../lib/wlanchan.md)). The stack never sees a
+  management or handshake frame, and no data frame reaches it before the
+  service opens the port.
+
+`tairix_wlanchan::serve_radio` is a radio driver's whole loop: one wait set
+over both channels and the device's wake, publishing both channel nodes before
+the driver's node settles. The device manager names a radio's interface
+`wlanN`, hands its frames to the stack and its control to `wland`.
+
+### CYW43455/43456 (Raspberry Pi 4 Wi-Fi)
+
+`drivers/network/brcmfmac` drives the radio behind the Pi 4's SDIO host (see
+[the SDIO host](./bus.md#sdio-host--driversbussdiosdhci)), binding the card
+the host publishes with Broadcom's SDIO codes. The chip is `0x4345`: revision 9
+is the CYW43456 of the Pi 400 and some Compute Module 4 boards, other
+revisions from 6 the CYW43455.
+
+- **Firmware.** The image, the board's NVRAM and the regulatory blob for each
+  chip sit in the bundle's `Firmware/` beside `Run`, pinned by size and
+  SHA-256 in the crate and read through the driver store's firmware endpoint
+  ([A bundle's firmware](./host.md#a-bundles-firmware)); a file that is not
+  the pinned one is refused.
+- **Bring-up.** The cores are found through the AXI enumeration ROM, walked
+  within the ROM's span; the ARM CR4 is held, the image and NVRAM written to
+  RAM and read back, the reset vector set and the processor started; the HT
+  clock is held and function 2 enabled. The firmware's settings follow: the
+  regulatory blob, the event mask (the extended mask, which reaches the
+  external-authentication events), scan dwell times, its capabilities read
+  token by token, and firmware roaming off, since the host roams.
+- **The bus.** SDPCM over function 2: credit from every header, two frames'
+  credit kept for commands so data never holds one back, the stack's frames
+  sent together, as many to one call to the card as credit and the call's
+  room allow, the firmware's flow control followed, read-ahead and
+  superframes read whole, and a malformed frame skipped, terminated first
+  when its length cannot be trusted. Each
+  BCDC command is waited for on the card's interrupt within a bound.
+- **Security paths.** Open, WPA2-Personal (PSK, PSK-SHA256) and WPA3-Personal.
+  The host runs every 4-way handshake over EAPOL. SAE is the host's too,
+  relayed through the firmware's external authentication (`mgmt_frame`, event
+  188, `auth_status`) where the firmware's capabilities name `sae_ext` — the
+  pinned CYW43455 firmware's. The pinned CYW43456 firmware runs no SAE, so
+  that radio offers WPA2 alone. `wpaie` carries the host's RSNE alone, so the
+  radio does not claim `JOIN_ELEMENTS`, and SAE runs hunting-and-pecking.
+- **Data path.** Acknowledging the card's interrupt reads nothing: a service
+  reads the bus itself and hands each data frame straight to the stack's
+  ring. What arrives while no service can take it — during a command's wait,
+  with the ring full, or with no stack attached — is held in one queue whose
+  storage is committed as frames come, bounded by the machine's ring budget
+  (one bus read's worth at least, 256 frames at most); past it a frame is
+  counted missed, as a NIC counts what it drops into a full ring. With no
+  service draining the bus, the radio's own work (`Radio::serve`) reads it, so
+  the service hears every event; the association's response elements are read
+  back there too, never in `report`. EAPOL frames go to the wireless service
+  whatever the port; data reaches the stack only once the port is open, and
+  nothing longer than the link's MTU at all. Closing the port drops what it
+  held. Keys are installed only after every EAPOL frame sent before them has
+  gone, and erased — with the firmware's echo of them — however the command
+  ends.
+- **Failure.** A failed bus, a firmware that stops answering or an answer
+  that cannot be read is reported once as `DeviceFault` (`fault::BUS`,
+  `TIMED_OUT`, `MALFORMED`); the radio then refuses everything, and the shared
+  loop ends the driver (`DriverExit::DeviceFault`) so the device manager loads
+  it again on the device. A command the firmware refuses is its answer, not a
+  fault. A frame transfer the bus fails is ended and, read, refused so the
+  processor sends it again, or, sent, dropped; only four failing in a row
+  fail the bus.
+- **Events held** between reports follow the service's own rule
+  (`tairix_wlanchan::backlog`): a flood of handshake frames gives way before
+  any outcome, and what is given up is counted with the service's losses.
+- **Group filter.** The firmware's `mcast_list` holds 32 addresses
+  (`McastFilter::Slots(32)`); a larger set is refused whole.
+
+Coverage is a model of the dongle at its SDIO registers with a scripted
+firmware, driving the radio through the real `wlanchan-v1` server. QEMU models
+no SDIO radio, so the live path is an on-metal acceptance item in `plans/PI.md`
+(P18).
+
+### The simulated radio
+
+QEMU has no Wi-Fi device, so the Wi-Fi verticals plant a test-only radio,
+`tests/integration/wlansim_program`, at virtio-net's store path in their
+image: it binds the virtio-net device through the virtio-net driver's own
+`run`, serves both channels with full-MAC semantics, and runs its access
+points in the driver from `tests/wlanap`, the same model the engine's own
+tests join — the real authenticator, SAE responder
+and PMK caches, with each network's LAN bridged onto the device's wire.

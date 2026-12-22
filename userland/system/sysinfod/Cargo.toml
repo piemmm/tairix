@@ -62,6 +62,8 @@ tairix-audio = { path = "../../../lib/audio", version = "=0.0.0", features = ["r
 tairix-caps = { path = "../../../lib/caps", version = "=0.0.0" }
 # The whole-snapshot read the hardware tree is taken through.
 tairix-util = { path = "../../../lib/util", version = "=0.0.0" }
+# The wireless service's radios and their statuses, read as its one client.
+tairix-wlanclient = { path = "../../../lib/wlanclient", version = "=0.0.0" }
 
 [build-dependencies]
 tairix-buildcfg = { path = "../../../lib/buildcfg", version = "=0.0.0", features = ["std"] }

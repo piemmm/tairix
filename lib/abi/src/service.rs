@@ -224,7 +224,7 @@ impl ServiceState {
 }
 
 /// One service's standing as its manager holds it: whether it is enabled,
-/// and how it runs if this boot registered it at all.
+/// how it runs if this boot registered it at all, and which start of it runs.
 ///
 /// Names no process and no principal, so any program may read it: whether a
 /// service is on is no secret, since the port it opens says as much.
@@ -235,12 +235,16 @@ pub struct ServiceStanding {
     /// How it runs, or `None` for one this boot never registered: shipped off
     /// and never enabled.
     pub state: Option<ServiceState>,
+    /// How many times this boot has started it, so a peer that hands it
+    /// state tells a restarted instance, which holds none, from the one it
+    /// handed to. Zero for one never started.
+    pub incarnation: u32,
 }
 
 impl ServiceStanding {
-    /// Encoded length: the enrolment, whether it is registered, its state,
-    /// and a reserved byte.
-    pub const WIRE_LEN: usize = 4;
+    /// Encoded length: the enrolment, whether it is registered, its state, a
+    /// reserved byte, and the incarnation.
+    pub const WIRE_LEN: usize = 8;
 
     /// The wire form.
     #[must_use]
@@ -249,7 +253,8 @@ impl ServiceStanding {
             Some(state) => (1, state.as_u8()),
             None => (0, 0),
         };
-        [self.enrolment.as_u8(), registered, state, 0]
+        let [a, b, c, d] = self.incarnation.to_le_bytes();
+        [self.enrolment.as_u8(), registered, state, 0, a, b, c, d]
     }
 
     /// Decode a wire form, refusing any byte outside the closed sets.
@@ -258,19 +263,24 @@ impl ServiceStanding {
     ///
     /// [`Errno::LengthOutOfRange`] for a record of the wrong length, and
     /// [`Errno::BadMagic`] for an unknown enrolment or state, a registered
-    /// flag other than 0 or 1, a state beside an unregistered service, or a
-    /// dirty reserved byte.
+    /// flag other than 0 or 1, a state or an incarnation beside an
+    /// unregistered service, or a dirty reserved byte.
     pub fn from_le_bytes(bytes: &[u8]) -> Result<Self, Errno> {
-        let &[enrolment, registered, state, reserved] = bytes else {
+        let &[enrolment, registered, state, reserved, a, b, c, d] = bytes else {
             return Err(Errno::LengthOutOfRange);
         };
         let enrolment = ServiceEnrolment::from_u8(enrolment).ok_or(Errno::BadMagic)?;
-        let state = match (registered, state, reserved) {
-            (0, 0, 0) => None,
-            (1, state, 0) => Some(ServiceState::from_u8(state).ok_or(Errno::BadMagic)?),
+        let incarnation = u32::from_le_bytes([a, b, c, d]);
+        let state = match (registered, state, reserved, incarnation) {
+            (0, 0, 0, 0) => None,
+            (1, state, 0, _) => Some(ServiceState::from_u8(state).ok_or(Errno::BadMagic)?),
             _ => return Err(Errno::BadMagic),
         };
-        Ok(Self { enrolment, state })
+        Ok(Self {
+            enrolment,
+            state,
+            incarnation,
+        })
     }
 }
 
@@ -1671,19 +1681,25 @@ mod tests {
             .map(Some)
             .chain([None])
             .flat_map(|state| {
-                [ServiceEnrolment::Enabled, ServiceEnrolment::Disabled]
-                    .map(|enrolment| ServiceStanding { enrolment, state })
+                [ServiceEnrolment::Enabled, ServiceEnrolment::Disabled].map(|enrolment| {
+                    ServiceStanding {
+                        enrolment,
+                        state,
+                        incarnation: if state.is_some() { 0x0102_0304 } else { 0 },
+                    }
+                })
             });
         for standing in standings {
             let wire = standing.to_le_bytes();
             assert_eq!(ServiceStanding::from_le_bytes(&wire), Ok(standing));
         }
         for bad in [
-            [0, 0, 0, 0], // no enrolment
-            [1, 2, 0, 0], // registered neither yes nor no
-            [1, 0, 3, 0], // a state beside an unregistered service
-            [1, 1, 7, 0], // no such state
-            [1, 1, 3, 1], // a dirty reserved byte
+            [0, 0, 0, 0, 0, 0, 0, 0], // no enrolment
+            [1, 2, 0, 0, 0, 0, 0, 0], // registered neither yes nor no
+            [1, 0, 3, 0, 0, 0, 0, 0], // a state beside an unregistered service
+            [1, 1, 7, 0, 0, 0, 0, 0], // no such state
+            [1, 1, 3, 1, 0, 0, 0, 0], // a dirty reserved byte
+            [1, 0, 0, 0, 1, 0, 0, 0], // started, yet never registered
         ] {
             assert_eq!(
                 ServiceStanding::from_le_bytes(&bad),

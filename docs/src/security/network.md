@@ -24,6 +24,11 @@ model, the defences, and the audit event-id registry for network events.
 | Reflected or eavesdropped multicast DNS (a host turned amplifier; a second listener hearing the segment's answers) | The multicast DNS port and groups are reserved to the discovery service's account; any other principal's bind, connect, or send claiming them is refused `SOCKET_DENIED`. The service relays only datagrams the stack found on-link, answers a peer directly only once per datagram relayed from it, and paces group traffic per interface (`docs/src/userland/discoveryd.md`). |
 | A principal's state outliving it (sockets and memberships held for a dead process) | `netstack` and `discoveryd` watch every principal they hold state for through the kernel's peer-exit watch, and release all of it when the principal exits. |
 | A bond member's link silently failing (path loss going unnoticed) | Bond failover is link-state-driven and audited (`BOND_FAILOVER`, and `BOND_DOWN` when the last member goes); a dead member becomes ineligible immediately, the transmit path re-targets a healthy member and re-announces the bond's presence (gratuitous ARP / unsolicited NA), and per-member health/eligibility is observable. Each transition is audited on the transition itself, never on whether an announcement went with it, so a bond with nothing announceable cannot lose a member silently. A member holds no addresses and refuses direct address assignment (the bond owns them). |
+| A rogue Wi-Fi access point downgrading security, or replaying handshake messages (KRACK) | The supplicant holds message 3's RSNE and RSNXE to the beacon's byte for byte, installs no key twice and reads no frame at or below a verified replay counter; WEP, TKIP and WPA1 are refused, never offered (`docs/src/lib/wlan.md`). |
+| Traffic with a Wi-Fi network that has not authenticated | The radio's controlled port: the driver admits no data frame but EAPOL until the wireless service opens it, and handshake frames go to the service, never the stack (`docs/src/lib/wlanchan.md`). |
+| Steering the machine's radio, or locating it by the networks around it | The wireless service answers only an administrator (`CAP_NET_ADMIN`) or whoever is at the machine, under the machine's `wireless.control` policy; anyone else reads nothing, and every refusal is audited (`docs/src/userland/wland.md`). |
+| Following the machine from network to network | Each network is joined from a private address derived for it alone, each scan while unjoined goes from a fresh random address (a radio that cannot set one only listens), and every new network but a roam redraws the IP identification key; TCP timestamps count from a per-connection offset. |
+| A tampered radio firmware image | The image is pinned by size and SHA-256 in its driver's crate, checked when the build fetches it and again when the driver loads it, and served only from the bundle the driver was loaded from (`docs/src/drivers/host.md`). |
 
 ## Capabilities
 
@@ -33,11 +38,12 @@ The network capabilities are deliberately coarse and few (§5.2):
 - `CAP_NET_BIND_PRIVILEGED` — bind a listening port at or below the
   privileged-port bound (the Unix `CAP_NET_BIND_SERVICE` model).
 - `CAP_NET_RAW` — raw packet access (also the restricted-sender grant a
-  NIC driver's device channel carries; the driver answers only the network
-  stack's service account there, so a tool holding the capability for its
-  echo socket cannot drive a NIC).
+  NIC driver's device channel and a radio's control channel carry; each
+  driver answers only its own service's account there — the network stack's,
+  the wireless service's — so a tool holding the capability for its echo
+  socket can drive neither).
 - `CAP_NET_ADMIN` — the interface admin surface (address/route add, NIC
-  channel bind).
+  channel bind), and the machine's Wi-Fi from anywhere.
 - `CAP_SYSINFO_GLOBAL` — the system-wide, cross-principal introspection
   queries (`NET_SOCKETS`, per-interface counters and rates, the bond
   member/health listing `NET_BOND_MEMBERS`, and the routing table
@@ -109,6 +115,16 @@ target-bounded, and audited at `CAP_LOG_EMIT`:
 | `33_002` | `PROBE_FINISHED` | Info | A campaign finished; carries the count of hosts found reachable. |
 | `33_003` | `PROBE_REFUSED` | Info | A campaign could not probe — raw network access (`CAP_NET_RAW`) was refused, or a delivery socket could not be bound; carries the reason. Probing then stays off and the map draws what it already knows. |
 
+The wireless service has its own range, `43_000` … `43_999`
+(`docs/src/userland/wland.md`). Its security decisions:
+
+| Id | Name | Level | Meaning |
+|---|---|---|---|
+| `43_006` | `REQUEST_REFUSED` | Warn | A request was refused for who asked; carries the caller's uid, the operation and the error. |
+| `43_009` | `CREDENTIAL_FAILED` | Info | A join failed on its passphrase; carries the interface and the network's name as bytes. |
+| `43_013` | `STORE_DAMAGED` | Error | The known-network store could not be read as a document and was set aside, never overwritten. |
+| `43_016` | `WPA3_ONLY` | Info | A network's access points ended WPA3 transition, so it is never again joined with a PSK. |
+
 The stack-wide `net.*` policy (`net.ipv4.enabled`, `net.ipv6.enabled`,
 `net.ipv6.privacy`, `net.tcp.syncookies`, `net.tcp.keepalive`,
 `net.tcp.ecn`, `net.sockets.mem`) is read from
@@ -124,7 +140,8 @@ parser sandbox filesystem-free (`plans/NETWORK.md` §0, N9b-2).
 The socket-listing, counter/rate, bond-member, route and neighbour queries
 are additionally audited by the `sysinfod` broker under their `sysinfo-v1`
 query names (`net_sockets`, `net_interface_stats`, `net_interface_rates`,
-`net_bond_members`, `net_routes`, `net_neighbors`), so a privileged read of
+`net_bond_members`, `net_routes`, `net_neighbors`, `net_wireless_state`), so
+a privileged read of
 another principal's network state, or a census of who is on the link, always
 leaves a record.
 

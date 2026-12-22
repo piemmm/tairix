@@ -37,6 +37,7 @@ say — the standing task direction supersedes that language. Changing a
 | **P15** | The headphone jack (`drivers/audio/bcm2711_pwm`, `plans/SOUND.md` SND8e) — host-proven, its shaped noise measured; its metal run measures the analogue output | in progress |
 | **P16** | The I²S interface and its codecs (`drivers/audio/bcm2711_i2s`, `pcm5102a`, `pcm5122`, `plans/SOUND.md` SND8f, SND8g) — host-proven against register models and suppliers that decode every frame; its metal run plays through a HAT of each codec | in progress |
 | **P17** | The native display engine and HDMI audio on metal (`plans/SOUND.md` SND19q): a Pi 4B with an HDMI monitor on each port, hotplugged, the desktop on both, playing through each sink | planned |
+| **P18** | Wi-Fi on metal (`plans/WIRELESS.md` W20): the SDIO host on the shared line, the CYW43455 on its pinned firmware, WPA2 and WPA3 joins with a lease, departures and rejoins, and a Pi 400's CYW43456 on WPA2 | planned |
 
 ---
 
@@ -2798,6 +2799,40 @@ and DMA4; QEMU models none of them, so the rest is metal.
    lights them again (P7c).
 
 **Done when:** the checklist above is recorded against a real Pi 4B.
+
+### P18 — Wi-Fi on metal
+
+The SDIO host binds `mmcnr` and publishes the radio's card; the radio's
+driver loads the firmware its bundle carries and serves both channels
+(`plans/WIRELESS.md` W17–W19). The host, the radio and the bus between them
+are host-proven against register- and protocol-level models, and the real
+tree's discovery of the host, its shared line and its card is a host test;
+QEMU models no SDIO radio, so the rest is metal.
+
+**Metal checklist**, on a Pi 4B, then item 6 on a Pi 400:
+
+1. The SDIO host publishes the card as `sdio:02d0:a9bf` at 50 MHz on four
+   lines, and the radio comes up on its pinned firmware: the version is
+   logged, the regulatory blob is taken, and `wifi status` shows the radio
+   on at the board's address.
+2. `wifi scan` lists the networks nearby on 2.4 and 5 GHz at believable
+   signals, and finds a hidden network once it is named.
+3. A WPA2-Personal network joins with its passphrase asked at the terminal,
+   leases an address and answers a ping; a WPA3-Personal network joins with
+   SAE run by the host through the firmware, leases and answers; a
+   transition network joins with WPA3.
+4. The AP switched off ends the link, the stack hears it at once, and the
+   network is rejoined when the AP returns; the radio switched off and on
+   rejoins too.
+5. The SD card keeps serving while Wi-Fi traffic runs: a large file copied
+   from the network to the card completes, the shared line never quarantined.
+6. A Pi 400's CYW43456 comes up on its own pinned firmware and joins a
+   WPA2-Personal network; a WPA3-only network is shown as unsupported.
+7. The radio's driver killed mid-transfer is reloaded, loads its firmware
+   afresh, and rejoins.
+
+**Done when:** the checklist above is recorded against a real Pi 4B and a
+Pi 400.
 
 ---
 

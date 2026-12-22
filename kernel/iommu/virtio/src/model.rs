@@ -678,6 +678,11 @@ impl Transport for ModelTransport<'_, '_> {
         }
     }
 
+    /// The model changes no part of its configuration on its own.
+    fn config_generation(&self) -> u32 {
+        0
+    }
+
     fn write_config(&mut self, offset: usize, data: &[u8]) {
         let mut state = self.device.state.lock();
         if offset == config::BYPASS

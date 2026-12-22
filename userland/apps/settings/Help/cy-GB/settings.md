@@ -50,6 +50,26 @@ fel y gallwch glywed pa mor uchel yw hi nawr. Yn *Sound Effects*, mae
 eraill y bwrdd gwaith: mae'n chwarae ar lefel y ddyfais ei hun, p'un a ydynt
 ymlaen ai peidio.
 
+Mae
+Mae
+Mae **Wi-Fi** yn troi'r radio ymlaen neu i ffwrdd ac yn dangos beth y mae wedi
+ymuno ag ef: y rhwydwaith, sut y'i diogelir, ei signal a'i sianel, a'r
+cyfeiriad yr ymunodd y cyfrifiadur hwn ohono. Mae'n rhestru'r rhwydweithiau
+sydd o fewn cyrraedd. Ymunir ar unwaith ag un a gofir neu un agored; mae un
+sy'n gofyn am gyfrinymadrodd yn agor rhes ar ei gyfer oddi tano — teipiwch ef a
+phwyso *Join* neu `Enter`, neu bwyso `Escape` i'w chau. Mae
+*Join Other Network…* yn ymuno ag un nad yw'n dangos ei enw. Mae
+*KNOWN NETWORKS* yn dewis un o'r rhwydweithiau y mae'r cyfrifiadur hwn yn eu
+cofio ac yn gosod a ymunir ag ef ohono'i hun ac o gyfeiriad a wnaed ar ei gyfer
+ef yn unig; mae *Forget This Network…* yn gofyn cyn anghofio un. Mae'r
+newidiadau hyn yn dod i rym ar unwaith i bwy bynnag sydd wrth y cyfrifiadur
+hwn, oni bai bod gweinyddwr wedi'u cadw i weinyddwyr; dangosir rheolydd na
+chewch ei ddefnyddio, ond ni ellir ei newid. Mae *THIS COMPUTER* yn dal
+gosodiadau'r gweinyddwr — pwy gaiff newid Wi-Fi, y wlad y mae'n cadw at ei
+rheolau radio, ac a ymunir â rhwydwaith sy'n newydd i'r peiriant o gyfeiriad
+preifat — sy'n aros am *Apply* ac yn gofyn am gyfrif a gaiff eu newid. Mae'r
+gorchymyn `wifi` yn gwneud yr un peth mewn cragen.
+
 Dim ond pan fo'r peiriant yn un y caiff **Raspberry Pi** ei restru. Mae'n gosod
 ffan oeri'r prosesydd, a gaiff ei droi drwy un o linellau'r pennawd 40 pin:
 *Off*, *On* drwy'r amser, neu *Automatic*, sy'n troi'r ffan ymlaen pan fydd y

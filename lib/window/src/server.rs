@@ -45,7 +45,7 @@ use tairix_abi::driver::display::{
     DamageList, DamageRect, DisplayFormat, DisplayMode, MAX_DAMAGE_RECTS,
 };
 use tairix_abi::origin::{AppIdentity, ProcId};
-use tairix_abi::reply::{encode_status_reply, STATUS_REPLY_LEN};
+use tairix_abi::reply::{encode_status_reply, write_status_reply, STATUS_REPLY_LEN};
 use tairix_abi::window_ipc::{
     encode_authorised_output_reply, encode_screensaver_reply, AppMenuItemId, AuthorisedOutcome,
     DocumentsRefusal, ScrollBars, StackPlace, SystemTask, WindowFurniture, APP_MENU_MAX_TOTAL_ROWS,
@@ -3008,7 +3008,7 @@ impl<M: ShmMapper> WindowServer<M> {
     ) -> Served {
         let decoded = match WindowRequest::from_bytes(request) {
             Ok(decoded) => decoded,
-            Err(err) => return Served::Reply(status(reply, Err(err))),
+            Err(err) => return Served::Reply(write_status_reply(Err(err), reply)),
         };
         let caller = match identity.caller(ticket) {
             Ok(caller) => caller,
@@ -3024,8 +3024,8 @@ impl<M: ShmMapper> WindowServer<M> {
             let named = (frame_index, serial);
             return match self.present((caller, ticket), window_id, named, &damage) {
                 Ok(true) => Served::Withheld,
-                Ok(false) => Served::Reply(status(reply, Ok(()))),
-                Err(err) => Served::Reply(status(reply, Err(err))),
+                Ok(false) => Served::Reply(write_status_reply(Ok(()), reply)),
+                Err(err) => Served::Reply(write_status_reply(Err(err), reply)),
             };
         }
         let len = self.serve_attested(host, sink, identity, (caller, ticket), &decoded, reply);
@@ -3063,7 +3063,7 @@ impl<M: ShmMapper> WindowServer<M> {
             };
             if let Some(err) = refusal {
                 host.layer_refused(caller, err);
-                return status(reply, Err(err));
+                return write_status_reply(Err(err), reply);
             }
         }
         if hosts_alone(decoded) {
@@ -3075,7 +3075,7 @@ impl<M: ShmMapper> WindowServer<M> {
                 .foreign_desktop_admitted(caller, app.as_ref(), HostedAsk::Menu)
                 .is_err()
             {
-                return status(reply, Err(Errno::PermissionDenied));
+                return write_status_reply(Err(Errno::PermissionDenied), reply);
             }
         }
         if let Some(len) =
@@ -3111,7 +3111,7 @@ impl<M: ShmMapper> WindowServer<M> {
                 let served = host
                     .foreign_desktop_admitted(caller, app.as_ref(), asked)
                     .and_then(|()| self.serve_hosting(host, caller, decoded));
-                status(reply, served)
+                write_status_reply(served, reply)
             }
             WindowRequest::QueryNotifySources => {
                 let answered = identity
@@ -3123,13 +3123,13 @@ impl<M: ShmMapper> WindowServer<M> {
                 let locked = identity
                     .caller_app(ticket)
                     .and_then(|app| host.lock_screen(app.as_ref()));
-                status(reply, locked)
+                write_status_reply(locked, reply)
             }
             WindowRequest::PreviewScreensaver { ref document } => {
                 let shown = identity.caller_app(ticket).and_then(|app| {
                     host.screensaver_preview_requested(app.as_ref(), document.as_str())
                 });
-                status(reply, shown)
+                write_status_reply(shown, reply)
             }
             WindowRequest::RenderPreview { .. } => {
                 let rendered = preview_request(decoded)
@@ -3143,7 +3143,7 @@ impl<M: ShmMapper> WindowServer<M> {
                         };
                         self.render_preview(host, &*sink, (caller, app.as_ref()), to, size)
                     });
-                status(reply, rendered)
+                write_status_reply(rendered, reply)
             }
             WindowRequest::QueryScreensaver { index } => {
                 let app = match identity.caller_app(ticket) {
@@ -3170,7 +3170,7 @@ impl<M: ShmMapper> WindowServer<M> {
                 let accepted = identity.caller_app(ticket).and_then(|app| {
                     self.request_documents_folder(host, caller, app.as_ref(), window_id)
                 });
-                status(reply, accepted)
+                write_status_reply(accepted, reply)
             }
             WindowRequest::QueryRiscOsApplications { .. }
             | WindowRequest::RiscOsApplicationSeen { .. }
@@ -3201,7 +3201,7 @@ impl<M: ShmMapper> WindowServer<M> {
                 let accepted = identity
                     .caller_app(ticket)
                     .and_then(|app| self.authorise(host, caller, app.as_ref(), window_id, task));
-                status(reply, accepted)
+                write_status_reply(accepted, reply)
             }
             _ => return None,
         };
@@ -3226,7 +3226,7 @@ impl<M: ShmMapper> WindowServer<M> {
             | WindowRequest::OpenLayer { .. }
             | WindowRequest::OpenMenu { .. }
             | WindowRequest::OpenAlert { .. } => {
-                status(reply, self.dispatch_open(host, caller, decoded))
+                write_status_reply(self.dispatch_open(host, caller, decoded), reply)
             }
             WindowRequest::Connect => {
                 let connected = host
@@ -3235,10 +3235,10 @@ impl<M: ShmMapper> WindowServer<M> {
                 connect_reply(reply, connected, self.server)
             }
             WindowRequest::CloseAlert { alert_id } => {
-                status(reply, self.close_alert(host, sink, caller, alert_id))
+                write_status_reply(self.close_alert(host, sink, caller, alert_id), reply)
             }
             WindowRequest::Close { window_id } => {
-                status(reply, self.close(host, sink, caller, window_id))
+                write_status_reply(self.close(host, sink, caller, window_id), reply)
             }
             WindowRequest::TakeOpenTarget => {
                 let taken = self.take_open_target(caller);
@@ -3246,7 +3246,7 @@ impl<M: ShmMapper> WindowServer<M> {
             }
             WindowRequest::OpenTargetsTaken => {
                 self.open_targets_taken(caller);
-                status(reply, Ok(()))
+                write_status_reply(Ok(()), reply)
             }
             WindowRequest::TakeAuthorisedOutput { window_id } => {
                 let window_id = window_id.map(core::num::NonZeroU64::get);
@@ -3270,21 +3270,21 @@ impl<M: ShmMapper> WindowServer<M> {
                 open_id,
                 revision,
                 ref menu,
-            } => status(
-                reply,
+            } => write_status_reply(
                 self.restate_menu(host, caller, (owner, open_id, revision), menu),
+                reply,
             ),
             WindowRequest::GiveMenuChild {
                 owner,
                 open_id,
                 item,
                 ref child,
-            } => status(
-                reply,
+            } => write_status_reply(
                 self.give_menu_child(host, caller, (owner, open_id, item), child),
+                reply,
             ),
             WindowRequest::EndMenu { owner, open_id } => {
-                status(reply, self.end_menu(host, caller, (owner, open_id)))
+                write_status_reply(self.end_menu(host, caller, (owner, open_id)), reply)
             }
             WindowRequest::RevealDocument { .. } | WindowRequest::PlaceDropped { .. } => {
                 self.dispatch_reach(host, sink, caller, decoded, reply)
@@ -3385,9 +3385,9 @@ impl<M: ShmMapper> WindowServer<M> {
             WindowRequest::RevealDocument {
                 window_id,
                 location,
-            } => status(
-                reply,
+            } => write_status_reply(
                 host.reveal_requested(&mut desk, caller, window_id, location),
+                reply,
             ),
             WindowRequest::PlaceDropped {
                 window_id,
@@ -3396,9 +3396,9 @@ impl<M: ShmMapper> WindowServer<M> {
             } => {
                 let into = desk.server.placement_of(caller, window_id);
                 let file = PlacedFile { name, grant };
-                status(reply, host.place_dropped(&mut desk, caller, into, file))
+                write_status_reply(host.place_dropped(&mut desk, caller, into, file), reply)
             }
-            _ => status(reply, Err(Errno::NotSupported)),
+            _ => write_status_reply(Err(Errno::NotSupported), reply),
         }
     }
 
@@ -3430,7 +3430,7 @@ impl<M: ShmMapper> WindowServer<M> {
                     .and_then(|record| record.picked_path.take().ok_or(Errno::NotFound));
                 path_reply(reply, taken.as_deref().map_err(|&err| err))
             }
-            _ => status(reply, Err(Errno::NotSupported)),
+            _ => write_status_reply(Err(Errno::NotSupported), reply),
         }
     }
 
@@ -3445,14 +3445,14 @@ impl<M: ShmMapper> WindowServer<M> {
             WindowRequest::PickFile {
                 window_id,
                 ref purpose,
-            } => status(reply, self.pick_file(host, caller, window_id, purpose)),
+            } => write_status_reply(self.pick_file(host, caller, window_id, purpose), reply),
             WindowRequest::TakePickedName { .. }
             | WindowRequest::TakePickedFile { .. }
             | WindowRequest::TakePickedPath { .. } => self.take_picked(caller, request, reply),
             WindowRequest::BeginDrag {
                 window_id,
                 ref items,
-            } => status(reply, self.begin_drag(host, caller, window_id, items)),
+            } => write_status_reply(self.begin_drag(host, caller, window_id, items), reply),
             WindowRequest::DragVerdict {
                 window_id,
                 serial,
@@ -3467,7 +3467,7 @@ impl<M: ShmMapper> WindowServer<M> {
                         }
                     })
                     .and_then(|()| host.drag_verdict(window_id, serial, verdict));
-                status(reply, answered)
+                write_status_reply(answered, reply)
             }
             WindowRequest::SaveOfferAnswer {
                 window_id,
@@ -3476,7 +3476,7 @@ impl<M: ShmMapper> WindowServer<M> {
             } => {
                 let answered = owned_window_mut(&mut self.windows, caller, window_id)
                     .and_then(|_| host.save_offer_answered(window_id, serial, accepts));
-                status(reply, answered)
+                write_status_reply(answered, reply)
             }
             WindowRequest::ItemsOfferAnswer {
                 window_id,
@@ -3485,7 +3485,7 @@ impl<M: ShmMapper> WindowServer<M> {
             } => {
                 let answered = owned_window_mut(&mut self.windows, caller, window_id)
                     .and_then(|_| host.items_offer_answered(window_id, serial, verdict));
-                status(reply, answered)
+                write_status_reply(answered, reply)
             }
             WindowRequest::OfferedItems {
                 window_id,
@@ -3504,7 +3504,7 @@ impl<M: ShmMapper> WindowServer<M> {
             } => {
                 let answered = owned_window_mut(&mut self.windows, caller, window_id)
                     .and_then(|_| host.file_offer_answered(window_id, serial, places));
-                status(reply, answered)
+                write_status_reply(answered, reply)
             }
             // Not checked against the window here: the host consumes the
             // location whatever it answers, and checks the window is the
@@ -3513,7 +3513,7 @@ impl<M: ShmMapper> WindowServer<M> {
                 window_id,
                 serial,
                 location,
-            } => status(reply, host.save_into(caller, window_id, serial, location)),
+            } => write_status_reply(host.save_into(caller, window_id, serial, location), reply),
             WindowRequest::QueryDragSpot { window_id, serial } => {
                 let read =
                     owned_window_mut(&mut self.windows, caller, window_id).and_then(|record| {
@@ -3528,14 +3528,14 @@ impl<M: ShmMapper> WindowServer<M> {
                 window_id,
                 serial,
                 ref step,
-            } => status(
-                reply,
+            } => write_status_reply(
                 self.step_landing(host, caller, window_id, serial, step),
+                reply,
             ),
             WindowRequest::TakeDropTarget { window_id } => {
                 self.take_drop_target(caller, window_id, reply)
             }
-            _ => status(reply, Err(Errno::NotSupported)),
+            _ => write_status_reply(Err(Errno::NotSupported), reply),
         }
     }
 
@@ -3662,13 +3662,13 @@ impl<M: ShmMapper> WindowServer<M> {
             ref text,
         } = *request
         {
-            return status(
-                reply,
+            return write_status_reply(
                 self.set_tooltip(host, caller, window_id, region, text.as_str()),
+                reply,
             );
         }
         if let WindowRequest::ActivateWindow { window_id } = *request {
-            return status(reply, self.activate(host, caller, window_id));
+            return write_status_reply(self.activate(host, caller, window_id), reply);
         }
         let owns = |window_id| self.owns(caller, window_id);
         match *request {
@@ -3686,28 +3686,28 @@ impl<M: ShmMapper> WindowServer<M> {
                 frame.len()
             }
             WindowRequest::SetCursor { window_id, shape } if owns(window_id) => {
-                status(reply, host.cursor_set(window_id, shape))
+                write_status_reply(host.cursor_set(window_id, shape), reply)
             }
             WindowRequest::SetKeyboardMode { window_id, mode } if owns(window_id) => {
-                status(reply, host.keyboard_mode_set(window_id, mode))
+                write_status_reply(host.keyboard_mode_set(window_id, mode), reply)
             }
             WindowRequest::LockPointer { window_id, locked } if owns(window_id) => {
-                status(reply, host.pointer_lock_set(window_id, locked))
+                write_status_reply(host.pointer_lock_set(window_id, locked), reply)
             }
             WindowRequest::SetClipboard {
                 window_id,
                 shm_handle,
                 len,
                 kind,
-            } if owns(window_id) => status(
-                reply,
+            } if owns(window_id) => write_status_reply(
                 host.clipboard_set(window_id, ClientRegion::of(caller, shm_handle), len, kind),
+                reply,
             ),
             WindowRequest::SetCursor { .. }
             | WindowRequest::SetKeyboardMode { .. }
             | WindowRequest::LockPointer { .. }
-            | WindowRequest::SetClipboard { .. } => status(reply, Err(Errno::NotFound)),
-            _ => status(reply, Err(Errno::NotSupported)),
+            | WindowRequest::SetClipboard { .. } => write_status_reply(Err(Errno::NotFound), reply),
+            _ => write_status_reply(Err(Errno::NotSupported), reply),
         }
     }
 
@@ -3765,7 +3765,7 @@ impl<M: ShmMapper> WindowServer<M> {
             | WindowRequest::SetScrollBars { .. }
             | WindowRequest::SetFurniture { .. }
             | WindowRequest::PlaceAttached { .. } => {
-                status(reply, self.place(host, caller, decoded))
+                write_status_reply(self.place(host, caller, decoded), reply)
             }
             WindowRequest::TakeTerrain { window_id } => {
                 self.take_terrain(host, caller, window_id, reply)
@@ -3787,7 +3787,7 @@ impl<M: ShmMapper> WindowServer<M> {
             | WindowRequest::RemoveHostedSlot { .. }
             | WindowRequest::SetWindowSlot { .. }
             | WindowRequest::SetBackdropBlur { .. } => {
-                status(reply, self.dispatch_setting(host, caller, decoded))
+                write_status_reply(self.dispatch_setting(host, caller, decoded), reply)
             }
             // Each is answered before dispatch reaches here; refusing it keeps
             // this total without a second copy of its path.
@@ -3826,7 +3826,6 @@ impl<M: ShmMapper> WindowServer<M> {
             | WindowRequest::EndMenu { .. }
             | WindowRequest::OpenAlert { .. }
             | WindowRequest::Present { .. }
-            | WindowRequest::LockScreen
             | WindowRequest::Authorise { .. }
             | WindowRequest::TakeAuthorisedOutput { .. }
             | WindowRequest::Close { .. }
@@ -3849,7 +3848,8 @@ impl<M: ShmMapper> WindowServer<M> {
             | WindowRequest::PlaceDropped { .. }
             | WindowRequest::DropLanding { .. }
             | WindowRequest::RevealDocument { .. }
-            | WindowRequest::OpenTargetsTaken => status(reply, Err(Errno::NotSupported)),
+            | WindowRequest::OpenTargetsTaken
+            | WindowRequest::LockScreen => write_status_reply(Err(Errno::NotSupported), reply),
             // ...and a committed-text pull, likewise.
             WindowRequest::TakeMenuText { .. } | WindowRequest::TakeAppBarText { .. } => {
                 menu_text_reply(reply, Err(Errno::NotSupported))
@@ -4377,7 +4377,7 @@ impl<M: ShmMapper> WindowServer<M> {
             Err(err) => Err(err),
         };
         if let Err(err) = plates {
-            return status(reply, Err(err));
+            return write_status_reply(Err(err), reply);
         }
         let mut out = [TerrainPlate {
             x: 0,
@@ -4387,11 +4387,11 @@ impl<M: ShmMapper> WindowServer<M> {
         }; DESKTOP_LAYER_MAX_PLATES as usize];
         let written = match host.layer_terrain(window_id, &mut out) {
             Ok(written) => written.min(out.len()),
-            Err(err) => return status(reply, Err(err)),
+            Err(err) => return write_status_reply(Err(err), reply),
         };
         match encode_terrain_reply(&out[..written], reply) {
             Ok(len) => len,
-            Err(err) => status(reply, Err(err)),
+            Err(err) => write_status_reply(Err(err), reply),
         }
     }
 
@@ -6622,12 +6622,6 @@ const fn view_surface(surface: &DisplayMode, view: &WindowView) -> DisplayMode {
     )
 }
 
-/// Write a status-only reply into `reply`, returning its length.
-fn status(reply: &mut [u8; WINDOW_REPLY_MAX], result: Result<(), Errno>) -> usize {
-    reply[..STATUS_REPLY_LEN].copy_from_slice(&encode_status_reply(result));
-    STATUS_REPLY_LEN
-}
-
 /// Write a `HandOverLaunch` outcome into `reply`, answering its length.
 fn hand_over_reply(
     reply: &mut [u8; WINDOW_REPLY_MAX],
@@ -6691,7 +6685,7 @@ fn menu_text_reply(
 fn path_reply(reply: &mut [u8; WINDOW_REPLY_MAX], result: Result<&str, Errno>) -> usize {
     match reply.first_chunk_mut::<WINDOW_PATH_REPLY_MAX>() {
         Some(frame) => encode_path_reply(frame, result),
-        None => status(reply, Err(Errno::BufferTooSmall)),
+        None => write_status_reply(Err(Errno::BufferTooSmall), reply),
     }
 }
 
@@ -6699,7 +6693,7 @@ fn path_reply(reply: &mut [u8; WINDOW_REPLY_MAX], result: Result<&str, Errno>) -
 fn offered_file_reply(reply: &mut [u8; WINDOW_REPLY_MAX], result: Result<&str, Errno>) -> usize {
     match reply.first_chunk_mut::<WINDOW_OFFERED_FILE_REPLY_MAX>() {
         Some(frame) => encode_offered_file_reply(frame, result),
-        None => status(reply, Err(Errno::BufferTooSmall)),
+        None => write_status_reply(Err(Errno::BufferTooSmall), reply),
     }
 }
 
@@ -6710,7 +6704,7 @@ fn offered_items_reply<'i>(
 ) -> usize {
     match reply.first_chunk_mut::<WINDOW_OFFERED_ITEMS_REPLY_MAX>() {
         Some(frame) => encode_offered_items_reply(frame, result),
-        None => status(reply, Err(Errno::BufferTooSmall)),
+        None => write_status_reply(Err(Errno::BufferTooSmall), reply),
     }
 }
 
@@ -6734,7 +6728,7 @@ fn authorised_output_reply(
 ) -> usize {
     match reply.first_chunk_mut::<WINDOW_AUTHORISED_OUTPUT_REPLY_MAX>() {
         Some(frame) => encode_authorised_output_reply(frame, result),
-        None => status(reply, Err(Errno::BufferTooSmall)),
+        None => write_status_reply(Err(Errno::BufferTooSmall), reply),
     }
 }
 
@@ -6920,7 +6914,7 @@ fn refused(
     match request {
         WindowRequest::Connect => connect_reply(reply, Err(err), server),
         WindowRequest::TakeZoneStore => handle_reply(reply, Err(err)),
-        _ => status(reply, Err(err)),
+        _ => write_status_reply(Err(err), reply),
     }
 }
 

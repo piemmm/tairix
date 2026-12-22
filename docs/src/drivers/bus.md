@@ -18,6 +18,7 @@ is `pub(crate)` per `AGENTS.md` §8.
 | `drivers/bus/usb/vl805`  | Pi 4 (VL805 device)   | User-space bus-driver crate: firmware-reload policy + `Run` bin (reload firmware → emit `usb,xhci` node B; host-proven); metal pending |
 | `drivers/bus/i2c/bcm2835` | every Pi (BSC)       | `i2c-v1` controller; host-proven against a simulated BSC; metal pending |
 | `drivers/bus/i2c/brcmstb` | Pi 4 (HDMI DDC)      | `i2c-v1` controller; host-proven against a simulated controller; metal pending |
+| `drivers/bus/sdio/sdhci` | Pi 4 (Wi-Fi SDIO host) | SDIO card bring-up and `sdio-v1`; host-proven against a controller-and-card model; metal pending |
 
 ## Capability model
 
@@ -931,6 +932,53 @@ buffer.
 Each gives a transaction up, and resets its controller, only once the bus has
 made no progress for a step's time on the wire and a one-second stall
 (`lib/i2cbus`). `plans/I2C.md` carries both designs.
+
+## SDIO host — `drivers/bus/sdio/sdhci`
+
+The SDIO host brings up the card on an SDHCI controller's bus and serves that
+card to its own driver over `sdio-v1` (`tairix_abi::driver::sdio`,
+`plans/WIRELESS.md` §9). It binds `brcm,bcm2835-sdhci`, the Pi 4's legacy SD
+host (`mmcnr`), behind which the Wi-Fi radio sits, and drives the controller
+through [`tairix-sdhci`](../lib/sdhci.md).
+
+- **Bring-up** follows the SDIO Simplified Specification v3.00: `CMD5` until
+  the card is powered, `CMD3`, `CMD7`, the common registers and every
+  function's CIS, then the 4-bit bus and High Speed (50 MHz) where card and
+  controller both have them. The controller has no capability registers, so
+  the driver states what it can do (`HOST_QUIRKS`): a 1024-byte buffer and
+  High Speed, run with the High Speed enable clear since it mis-samples with
+  it set, and no SDHCI DMA engine. The SD clock is divided from the clock the
+  node links — the clock manager's EMMC clock on a Pi 4. The image's `config.txt` routes GPIO 34–39 to
+  the SD1 function, which the firmware leaves as inputs.
+- **The card node** is published under the host's own with the card's CIS
+  manufacturer codes as an SDIO match key (`HwMatchKey::sdio`), an endpoint
+  from `SDIO_CARD_ENDPOINTS` bound restricted to the holder of its grant, and
+  a 64 KiB shared region. The driver loaded for that node inherits a grant of
+  each and is the only caller the kernel admits.
+- **`sdio-v1`** runs batches of up to sixteen `CMD52`/`CMD53` operations, each
+  checked before it runs, data moving through the region, and a batch that
+  fails part-way names the operation it stopped at; it enables a function
+  (waiting, bounded, for it to come ready) and sets its block size, bounded by
+  its CIS and the controller, as a byte-mode transfer is by the function's
+  block and the 512 bytes `CMD53` counts to; and answers a posted wait with the card's
+  interrupt, which is armed only while a wait is posted. Function 0's bus
+  settings are the host's: a driver reads every common register but writes
+  only the interrupt enables, a function abort and the vendor-unique
+  registers (`common_write_admitted`). When the card's driver ends, every
+  function and its interrupt are disabled, every block size forgotten, and
+  the shared region wiped, so nothing it moved reaches the next driver.
+- **Transfers** move through the data port. A failed transfer resets the
+  command and data lines and aborts the function's transfer on the card.
+- **The line** is the EMMC2 floor's, which the kernel drives. The port states
+  the write that silences this controller, so the kernel bounds how long the
+  host may hold the line; the next wait is told, and the engine writes its
+  signal enables back ([IRQ security](../security/irq.md)).
+
+Tests drive a register-level model of the controller with an SDIO card behind
+it: the bring-up and its refusals, transfers by the data port and the
+operations the commands cannot carry, function enables and block sizes, the CIS
+walk, the channel's batches and refusals, the card interrupt's delivery, a
+silence undone, and a driver's end releasing the card and wiping its region.
 
 ## Register-window hand-off
 

@@ -132,7 +132,7 @@ impl InterfaceConfigPlan {
                         discovery: iface.discovery_mode(),
                     });
                 }
-                IfaceKind::Ethernet => {
+                IfaceKind::Ethernet | IfaceKind::Wireless => {
                     // A member or plain interface binds to hardware by *identity*:
                     // either its stable MAC or its hardware-node location (the
                     // register-window base of its device node). `netconfig`
@@ -412,6 +412,24 @@ wan.ipv4.method dhcp
             .find(|m| m.alias == iface_name("wan"))
             .expect("wan");
         assert!(matches!(wan.ipv4, tairix_abi::net_ipc::NetIpv4Config::Dhcp));
+        assert!(plan.rejected.is_empty());
+    }
+
+    #[test]
+    fn a_radio_is_configured_by_its_identity_as_a_wired_nic_is() {
+        let text = "\
+wifi.kind wireless
+wifi.match.mac aa:bb:cc:dd:ee:ff
+wifi.ipv4.method dhcp
+";
+        let config = NetworkConfig::parse(text).expect("parses");
+        let plan = InterfaceConfigPlan::of(&config);
+        let wifi = plan.message_for(&iface_name("wifi")).expect("wifi");
+        assert_eq!(wifi.match_mac, Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]));
+        assert!(matches!(
+            wifi.ipv4,
+            tairix_abi::net_ipc::NetIpv4Config::Dhcp
+        ));
         assert!(plan.rejected.is_empty());
     }
 

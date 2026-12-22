@@ -164,6 +164,7 @@ const ERRNO_NAMES: &[(&str, Errno)] = &[
     ("NO_BANDWIDTH", Errno::NoBandwidth),
     ("DECLINED", Errno::Declined),
     ("READ_ONLY", Errno::ReadOnly),
+    ("SILENCED", Errno::Silenced),
 ];
 
 /// The `abi-v1` driver-ABI error codes, paired with the
@@ -756,6 +757,7 @@ fn hwtree_enum_macros(out: &mut String) {
         ("PCI", HwMatchKind::Pci),
         ("USB", HwMatchKind::Usb),
         ("VIRTIO", HwMatchKind::Virtio),
+        ("SDIO", HwMatchKind::Sdio),
     ] {
         let _ = writeln!(
             out,
@@ -835,6 +837,7 @@ fn resource_kind_name(kind: HwResourceKind) -> &'static str {
         HwResourceKind::Reset => "RESET",
         HwResourceKind::PowerDomain => "POWER_DOMAIN",
         HwResourceKind::DmaContext => "DMA_CONTEXT",
+        HwResourceKind::IrqQuiesce => "IRQ_QUIESCE",
     }
 }
 
@@ -3737,6 +3740,7 @@ const fn notice_topic_macro_suffix(topic: NoticeTopic) -> &'static str {
         NoticeTopic::CueAuthority => "CUE_AUTHORITY",
         NoticeTopic::Configuration => "CONFIGURATION",
         NoticeTopic::Services => "SERVICES",
+        NoticeTopic::Wireless => "WIRELESS",
     }
 }
 

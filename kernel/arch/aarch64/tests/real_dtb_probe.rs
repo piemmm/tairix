@@ -1,7 +1,8 @@
 //! Real-firmware-tree regression probe: run the production boot-path
 //! discovery walks — console selection, the BCM2711 GPIO controller, the
-//! `VideoCore` mailbox, the `/memory` window, the SD card's rails, and the
-//! DMA windows of the EMMC2 node, the GENET MAC and the PCIe bridge — over
+//! `VideoCore` mailbox, the `/memory` window, the SD card's rails, the DMA
+//! windows of the EMMC2 node, the GENET MAC and the PCIe bridge, and the
+//! Wi-Fi radio's SDIO host with its shared line — over
 //! the *pinned* Pi 4
 //! firmware DTB, exactly as `aarch64::boot::configure_mmio_from_dtb` does
 //! on metal. The synthetic `raspi_like_arm` fixture covers the shapes;
@@ -19,11 +20,12 @@
 //! firmware patches the real RAM ranges in at boot — so the memory walk
 //! is asserted for *shape* (`Some`), not for a size.
 
-use tairix_abi::{DmaCoherence, HwNode, HwResourceKind};
+use tairix_abi::hwlink::{sole_link, LinkRole};
+use tairix_abi::{DmaCoherence, HwNode, HwResourceKind, IrqQuiesce};
 use tairix_arch_aarch64::{console, firmware, platform, uart_init};
 use tairix_arch_api::platform::{DiscoveryError, HwNodeSink, PlatformDiscovery};
 use tairix_fdt::Fdt;
-use tairix_partids::bcm2711::{GENET_COMPATIBLE, PCIE_COMPATIBLE};
+use tairix_partids::bcm2711::{GENET_COMPATIBLE, PCIE_COMPATIBLE, SDIO_HOST_COMPATIBLE};
 use tairix_vcmailbox::SD_HOST_COMPATIBLE;
 
 /// The pinned tree; `None`, with a note saying so, where none is staged.
@@ -193,6 +195,61 @@ fn real_pi4_dma_windows() {
         ),
         "the early read agrees with the walk"
     );
+}
+
+/// The Wi-Fi radio's host: the legacy SD controller, on the EMMC2 host's
+/// line, which it can share because it states the write that silences it.
+#[test]
+fn real_pi4_radio_host() {
+    let Some(blob) = pinned_tree() else {
+        return;
+    };
+    let nodes = walked(Fdt::new(&blob).expect("real DTB parses"));
+    let host = emitted(&nodes, SDIO_HOST_COMPATIBLE);
+    let windows: Vec<(u64, u64)> = host
+        .resources()
+        .iter()
+        .filter(|r| r.kind() == Some(HwResourceKind::Mmio))
+        .map(|r| (r.base(), r.length()))
+        .collect();
+    assert_eq!(windows, [(0xfe30_0000, 0x100)]);
+    let line = |node: &HwNode| -> Vec<u64> {
+        node.resources()
+            .iter()
+            .filter(|r| r.kind() == Some(HwResourceKind::Irq) && !r.is_message())
+            .map(tairix_abi::HwResource::base)
+            .collect()
+    };
+    assert_eq!(line(host).len(), 1, "one wired line");
+    assert_eq!(
+        line(host),
+        line(emitted(&nodes, SD_HOST_COMPATIBLE)),
+        "the EMMC2 host's"
+    );
+    let quiesce: Vec<IrqQuiesce> = host
+        .resources()
+        .iter()
+        .filter_map(|r| r.quiesce().ok())
+        .collect();
+    assert_eq!(
+        quiesce,
+        [IrqQuiesce {
+            address: 0xfe30_0038,
+            value: 0
+        }]
+    );
+    // Through `/soc`, as the legacy DMA engines are: memory, and the
+    // peripherals.
+    assert_eq!(
+        dma_grants(host),
+        dma_grants(emitted(&nodes, b"brcm,bcm2835-dma"))
+    );
+    let clock = sole_link(host.resources(), LinkRole::Clock).expect("its clock");
+    assert_eq!(clock.selector(), [28], "the clock manager's EMMC clock");
+    // The tree describes the radio as the host's child; its driver binds the
+    // card the host publishes, by the identity the card reports.
+    let card = emitted(&nodes, b"brcm,bcm4329-fmac");
+    assert_eq!(card.parent(), host.id());
 }
 
 /// Each DMA grant's top and extent, and the bus address a translated window

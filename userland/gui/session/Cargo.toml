@@ -30,6 +30,9 @@ tairix-colour = { path = "../../../lib/colour", version = "=0.0.0" }
 tairix-taskbar = { path = "../taskbar", version = "=0.0.0" }
 # The device controls the session asks for and the walk that lists them.
 tairix-audio = { path = "../../../lib/audio", version = "=0.0.0" }
+# The wireless service's client: what the bar shows of Wi-Fi, what the user
+# asks of it, and the one wording of its answers.
+tairix-wlanclient = { path = "../../../lib/wlanclient", version = "=0.0.0" }
 # The compositing window manager: the session presents the taskbar bar
 # and its program-library popup as compositor windows, placed and rounded
 # through the window manager's single anti-aliased rounded-corner path.
@@ -257,6 +260,8 @@ path = "src/run.rs"
 tairix-appdata = { path = "../../../lib/appdata", version = "=0.0.0", features = ["rt"] }
 # The audio service's live transport the sound worker's round trips use.
 tairix-audio = { path = "../../../lib/audio", version = "=0.0.0", features = ["rt"] }
+# The wireless service's live transport the Wi-Fi worker's round trips use.
+tairix-wlanclient = { path = "../../../lib/wlanclient", version = "=0.0.0", features = ["program"] }
 # The cue client a newly shown notification is heard through, posted from the
 # one wait-set so the sound authority never holds up a frame.
 tairix-soundtheme = { path = "../../../lib/soundtheme", version = "=0.0.0", features = ["rt"] }

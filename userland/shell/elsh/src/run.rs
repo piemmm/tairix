@@ -1007,8 +1007,8 @@ mod program {
     struct RtElevator;
 
     impl Elevator for RtElevator {
-        fn read_secret(&self, buf: &mut [u8]) -> Result<usize, SecretRefusal> {
-            tairix_rt::io::read_secret(buf)
+        fn read_secret(&self, prompt: &str, buf: &mut [u8]) -> Result<usize, SecretRefusal> {
+            tairix_rt::io::read_secret(prompt, buf)
         }
 
         fn elevate(

@@ -515,6 +515,12 @@ const STATE_SELECTORS: &[SelectorEntry] = &[
     SelectorEntry::bare("net/<iface>/link"),
     SelectorEntry::bare("net/<iface>/neighbors"),
     SelectorEntry::bare("net/<iface>/routes"),
+    SelectorEntry::bare("net/<iface>/wireless/bssid"),
+    SelectorEntry::bare("net/<iface>/wireless/channel"),
+    SelectorEntry::bare("net/<iface>/wireless/security"),
+    SelectorEntry::bare("net/<iface>/wireless/signal"),
+    SelectorEntry::bare("net/<iface>/wireless/ssid"),
+    SelectorEntry::bare("net/<iface>/wireless/state"),
     SelectorEntry::bare("net/resolver/servers"),
     SelectorEntry::bare("net/time/servers"),
 ];

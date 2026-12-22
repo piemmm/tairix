@@ -16,7 +16,7 @@ use core::fmt::Write as _;
 use tairix_abi::netshare_ipc::{Connect, DialectFloor, Shares, SMB_PORT};
 use tairix_abi::stdinfo::{Human, JsonStr, Severity, StdInfoKind, StdInfoRecord, Suggestion};
 use tairix_abi::Errno;
-use tairix_discovery::catalogue::{Catalogue, Endpoint, Listing, MIXED_SCRIPTS, PACE_NS};
+use tairix_discovery::catalogue::{Catalogue, Endpoint, Listing, PACE_NS};
 use tairix_discovery::DiscoveryError;
 use tairix_help::{own_short_help, HelpSource};
 use tairix_netshare::credentials::{sign_in, Asked, SignInSeam};
@@ -24,6 +24,7 @@ use tairix_procinfo::Output as _;
 use tairix_util::output::report_failure;
 use tairix_util::quote::quote_if_needed;
 use tairix_util::utf8::shown;
+use tairix_visible::MIXED_SCRIPTS;
 
 use crate::command::{Command, ShareAsk};
 use crate::error::SmbtreeError;

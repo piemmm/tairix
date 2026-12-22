@@ -57,6 +57,22 @@ el silencio— para que oiga lo fuerte que suena ahora. En *Sound Effects*,
 sonidos del escritorio: suena con el volumen propio del dispositivo, estén
 activados o no.
 
+**Wi-Fi** enciende o apaga la radio y muestra a qué está unida: la red, cómo
+está protegida, su señal y su canal, y la dirección desde la que se unió este
+ordenador. Enumera las redes al alcance. A una recordada o abierta se une de
+inmediato; una que pide una frase de contraseña abre debajo una fila para ella:
+escríbala y pulse *Join* o `Enter`, o pulse `Escape` para cerrarla.
+*Join Other Network…* se une a una que no muestra su nombre. *KNOWN NETWORKS*
+elige una de las redes que este ordenador recuerda y establece si se une a ella
+por sí solo y desde una dirección creada solo para ella; *Forget This Network…*
+pregunta antes de olvidar una. Estos cambios se aplican al instante para quien
+esté ante este ordenador, salvo que un administrador los haya reservado a los
+administradores; un control que no puede usar se muestra, pero no se puede
+cambiar. *THIS COMPUTER* reúne los ajustes del administrador —quién puede
+cambiar el Wi-Fi, el país cuyas normas de radio sigue y si a una red nueva para
+la máquina se une desde una dirección privada—, que esperan a *Apply* y piden
+una cuenta que pueda cambiarlos. La orden `wifi` hace lo mismo en un shell.
+
 **Raspberry Pi** solo aparece cuando la máquina lo es. Ajusta el ventilador del
 procesador, conmutado a través de una línea del conector de 40 pines: *Off*,
 *On* todo el tiempo o *Automatic*, que enciende el ventilador cuando el

@@ -1,0 +1,56 @@
+[package]
+name = "tairix-test-wlansim-driver"
+description = "plans/WIRELESS.md W11 fixture driver: bound to QEMU's virtio-net device in place of its driver, it presents a full-MAC Wi-Fi radio among simulated access points — the one model the station engine is tested against — whose LAN is the device's wire, serving `netchan-v1` frames and `wlanchan-v1` control."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+# The `Run` binary is the fixture driver process. It links the virtio-net
+# engine and the userland runtime, so it is built only with `program`, which
+# the bundle builder enables; the harness links this library for the networks'
+# names and passphrases and never pulls the runtime in with it.
+[features]
+program = [
+    "dep:tairix-drv-network-virtio-net-driver",
+    "dep:tairix-drvrt",
+    "dep:tairix-rt",
+    "dep:tairix-virtio",
+    "dep:tairix-virtio-net",
+]
+
+[[bin]]
+name = "tairix-test-wlansim-driver"
+path = "src/main.rs"
+required-features = ["program"]
+
+[dependencies]
+# The device contracts the radio serves.
+tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
+# The simulated radio and its access points.
+tairix-test-wlanap = { path = "../../wlanap", version = "=0.0.0" }
+# The radio's control-channel contract and its serve loop.
+tairix-wlanchan = { path = "../../../lib/wlanchan", version = "=0.0.0" }
+
+# The `Run` program's, pulled only by `program`: the virtio-net engine and its
+# transports, the capabilities the driver it replaces runs with, the driver
+# host, and the runtime.
+[target.'cfg(target_os = "none")'.dependencies]
+tairix-drv-network-virtio-net-driver = { path = "../../../drivers/network/virtio_net_driver", version = "=0.0.0", optional = true }
+tairix-drvrt = { path = "../../../lib/drvrt", version = "=0.0.0", optional = true }
+tairix-rt = { path = "../../../lib/rt", version = "=0.0.0", optional = true }
+tairix-virtio = { path = "../../../lib/virtio", version = "=0.0.0", optional = true }
+tairix-virtio-net = { path = "../../../lib/virtio_net", version = "=0.0.0", optional = true }
+
+[dev-dependencies]
+# The frame channel's server, composed with the control channel's as a radio
+# driver's loop composes them.
+tairix-netchan = { path = "../../../lib/netchan", version = "=0.0.0" }
+
+[build-dependencies]
+tairix-buildcfg = { path = "../../../lib/buildcfg", version = "=0.0.0", features = ["std"] }

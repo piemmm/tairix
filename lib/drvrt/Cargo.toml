@@ -1,6 +1,6 @@
 [package]
 name = "tairix-drvrt"
-description = "TAIRiX user-space driver runtime host (plans/PI.md P10 chunk 5d): the rt-backed `DriverHost` a first-party driver process links. It turns kernel-issued device-resource grant handles into the `MmioMapper` (register windows via the `mmio_map` syscall) and DMA host (coherent buffers via the `dma_alloc` syscall) a bus driver's `register()` consumes — every check stays kernel-side. no_std, allocation-free, fail-closed."
+description = "TAIRiX user-space driver runtime host (plans/PI.md P10 chunk 5d): the rt-backed `DriverHost` a first-party driver process links. It turns kernel-issued device-resource grant handles into the `MmioMapper` (register windows via the `mmio_map` syscall) and DMA host (coherent buffers via the `dma_alloc` syscall) a bus driver's `register()` consumes, and reads a driver's pinned firmware — every check stays kernel-side. no_std, fail-closed."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -23,6 +23,8 @@ tairix-caps = { path = "../caps", version = "=0.0.0" }
 tairix-rt = { path = "../rt", version = "=0.0.0" }
 # The records a driver's ending and a supplier's serve loop are written as.
 tairix-log = { path = "../log", version = "=0.0.0" }
+# The SHA-256 a firmware file is held to its pin with.
+tairix-crypto = { path = "../crypto", version = "=0.0.0" }
 
 [dev-dependencies]
 # The trap seam a host test reads the syscalls a guard's drop makes through.

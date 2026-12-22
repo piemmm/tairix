@@ -733,15 +733,7 @@ fn serve_audio<T: Copy>((): &mut (), job: &mut AudioJob<T>) -> AudioDone<T> {
 /// on the machine: none before the audio service has published one.
 #[must_use]
 pub fn live_captures() -> u32 {
-    let mut payload = [0u8; tairix_abi::notice::NOTICE_PAYLOAD_MAX];
-    let read = tairix_rt::notice_read(NoticeTopic::AudioCapture, &mut payload);
-    let Some(published) = usize::try_from(read)
-        .ok()
-        .and_then(|len| payload.get(..len))
-    else {
-        return 0;
-    };
-    match Notice::decode(NoticeTopic::AudioCapture, published) {
+    match tairix_rt::notice(NoticeTopic::AudioCapture) {
         Ok(Notice::AudioCapture { live }) => live,
         _ => 0,
     }

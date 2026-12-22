@@ -575,6 +575,8 @@ pub struct SessionWindows {
     worked_in: Option<u64>,
     /// The alerts applications have up.
     pub alerts: Alerts,
+    /// The desktop's window for joining a Wi-Fi network, while it is up.
+    pub wifi_join: crate::wifijoin::JoinWindows,
     /// Which windows are held modal, and by what: an alert, an owner-modal
     /// dialog, or a pick.
     pub holds: Holds,

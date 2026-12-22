@@ -64,6 +64,9 @@ it stands, so the first change keeps every setting the image shipped.
 | `net.tcp.keepalive` | `true` \| `false`   | the network stack (`netstack`): RFC 9293 §3.8.4 TCP keepalive probing on idle connections |
 | `net.tcp.ecn`     | `true` \| `false`     | the network stack (`netstack`): RFC 3168 Explicit Congestion Notification negotiation |
 | `net.sockets.mem` | `auto` \| a byte size   | the network stack (`netstack`): the socket-memory budget — `auto` derives it from the machine's RAM |
+| `wireless.control` | `seat` \| `admin`     | the wireless service (`wland`): whether whoever is at the machine may change its Wi-Fi, or only read it |
+| `wireless.country` | `world` \| an ISO 3166 code | the wireless service (`wland`): the regulatory rules every radio applies |
+| `wireless.private-address` | `on` \| `off` | the wireless service (`wland`): whether a network new to the machine is joined from an address of its own |
 | `smb.dialect.floor` | `3.0` \| `3.0.2` \| `3.1.1` | the network-share service (`smbfs`): the oldest SMB dialect any connection settles on, above what its calls ask, a connection made again included |
 | `time.servers`    | `none` \| a server list | the clock service (`timed`): the operator's time servers, outranking DHCP's and the public-pool fallback |
 | `time.refresh`    | `6h` \| `12h` \| `1d` \| `2d` \| `7d` | the clock service (`timed`): the uptime between steady-state re-queries |

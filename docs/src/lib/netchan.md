@@ -88,7 +88,17 @@ the bare-metal targets a driver binary is built for. It:
    (`NETCHAN_NODE_COMPATIBLE`), which the device manager observes and hands to
    the stack over its capability-gated admin surface. The kernel re-parents
    the node under the driver's *own* matched node, which is how `devmgr`
-   recovers the NIC's stable bus location from the published channel;
+   recovers the NIC's stable bus location from the published channel. A
+   radio's loop (`tairix_wlanchan::serve_radio`) serves the channel beside its
+   control channel, which borrows the device the channel holds
+   (`NetChannel::device_mut`), and publishes both nodes before the driver's
+   node settles. A control call may meet frames while it waits on the
+   device, so the loop runs the frame path after each one. A radio's port
+   opens and closes under a control call, which
+   no interrupt reports, so before each park the loop follows the link
+   (`NetChannel::follow_link`): where the device's facts state a link other
+   than the one the stack last heard (`NetChannelServer::link_moved`), it
+   drains and rings the stack as an interrupt would;
 3. parks on a wait set over `{call endpoint, device interrupt}` for the life
    of the driver — never busy-polls (`AGENTS.md` §2.23). A call wake serves
    one request. An interrupt wake **masks** the device's completion sources
@@ -96,13 +106,17 @@ the bare-metal targets a driver binary is built for. It:
    level condition that is still true while frames are undrained), then
    acknowledges, then harvests the rings into the shared region itself under
    `Drain`, and wakes the stack with a single notify. The notify carries what
-   the driver already knows — whether the link changed, whether a source is
-   still masked, and the device's cumulative pre-filter count — so a pure
-   receive costs the stack no `Service` call at all. The link itself travels
-   only on a `Service` reply: a notify saying it changed makes the stack
-   doorbell for it, so a notify that waited in the port can never set an older
-   link over the one a newer reply reported. A drain after a `Service` reply,
-   which the reply's link predates, notifies a change it sees the same way. That last field is not a convenience: a
+   the driver already knows — whether the link or its attachment changed,
+   whether a source is still masked, and the device's cumulative pre-filter
+   count — so a pure receive costs the stack no `Service` call at all. The
+   link itself travels only on a `Service` reply (`ServiceReport::link_report`):
+   a notify saying it changed makes the stack doorbell for it, so a notify that
+   waited in the port can never set an older link over the one a newer reply
+   reported. A change is any pass reporting other than the drain began from, so
+   a flap within one drain still reaches the stack; the driver begins from the
+   link its facts stated at attach, which the stack reads after attaching. A
+   drain after a `Service` reply, which the reply's link predates, notifies a
+   change it sees the same way. The pre-filter count is not a convenience: a
    receive-only interface rings no doorbell, so without it the operator's
    `stats:net/<iface>/rx.filtered` would sit frozen at whatever the last
    transmit happened to observe. A notify the stack's port refuses is held

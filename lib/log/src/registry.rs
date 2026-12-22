@@ -138,6 +138,8 @@ pub const RAID: EventRange = EventRange::new(28_200, 28_300);
 pub const AUDIOCHAN: EventRange = EventRange::new(29_000, 29_100);
 /// The NIC device-channel driver side.
 pub const NETCHAN: EventRange = EventRange::new(29_100, 29_200);
+/// The Wi-Fi radio channel driver side.
+pub const WLANCHAN: EventRange = EventRange::new(29_200, 29_300);
 /// The audio mixer and router.
 pub const AUDIOD: EventRange = EventRange::new(30_000, 31_000);
 /// The Switchboard system-overview service.
@@ -164,6 +166,8 @@ pub const TEST_KERNEL: EventRange = EventRange::new(40_000, 41_000);
 pub const SETTINGS: EventRange = EventRange::new(41_000, 42_000);
 /// The SMB file server.
 pub const SMBD: EventRange = EventRange::new(42_000, 43_000);
+/// The wireless service.
+pub const WLAND: EventRange = EventRange::new(43_000, 44_000);
 
 /// Every range and the crates that take identifiers from it.
 pub const OWNERS: &[Owner] = &[
@@ -348,6 +352,14 @@ pub const OWNERS: &[Owner] = &[
         crates: &["lib/netchan"],
     },
     Owner {
+        range: WLANCHAN,
+        crates: &["lib/wlanchan"],
+    },
+    Owner {
+        range: WLAND,
+        crates: &["userland/net/wland"],
+    },
+    Owner {
         range: AUDIOD,
         crates: &["userland/system/audiod"],
     },
@@ -378,6 +390,14 @@ pub const OWNERS: &[Owner] = &[
     Owner {
         range: EventRange::new(24_950, 24_960),
         crates: &["drivers/display/v3d"],
+    },
+    Owner {
+        range: EventRange::new(24_960, 24_970),
+        crates: &["drivers/bus/sdio/sdhci"],
+    },
+    Owner {
+        range: EventRange::new(24_970, 24_980),
+        crates: &["drivers/network/brcmfmac"],
     },
     Owner {
         range: THERMALD,

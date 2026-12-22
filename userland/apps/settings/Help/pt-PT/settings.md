@@ -51,6 +51,23 @@ para que oiça quão alto está agora. Em *Sound Effects*,
 ambiente de trabalho: toca ao volume do próprio dispositivo, estejam eles
 ligados ou não.
 
+**Wi-Fi** liga ou desliga o rádio e mostra a que está ligado: a rede, como está
+protegida, o seu sinal e canal, e o endereço a partir do qual este computador
+se ligou. Lista as redes ao alcance. A uma rede memorizada ou aberta liga-se de
+imediato; uma que pede uma frase de acesso abre por baixo uma linha para ela —
+escreva-a e prima *Join* ou `Enter`, ou prima `Escape` para a fechar.
+*Join Other Network…* liga-se a uma rede que não mostra o nome.
+*KNOWN NETWORKS* escolhe uma das redes de que este computador se lembra e
+define se se liga a ela sozinho e a partir de um endereço criado só para ela;
+*Forget This Network…* pergunta antes de esquecer uma. Estas alterações valem
+de imediato para quem estiver diante deste computador, a menos que um
+administrador as tenha reservado aos administradores; um controlo que não pode
+usar é mostrado, mas não pode ser alterado. *THIS COMPUTER* reúne as definições
+do administrador — quem pode mudar o Wi-Fi, o país cujas regras de rádio segue
+e se a uma rede nova para a máquina se liga a partir de um endereço privado —,
+que aguardam *Apply* e pedem uma conta que as possa mudar. O comando `wifi` faz
+o mesmo numa shell.
+
 **Raspberry Pi** só aparece quando a máquina é um. Define a ventoinha do
 processador, comutada através de uma linha do conector de 40 pinos: *Off*, *On*
 sempre ou *Automatic*, que liga a ventoinha quando o processador atinge a

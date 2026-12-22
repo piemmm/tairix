@@ -105,6 +105,10 @@ impl SyscallHandlers for AcceptingHandlers {
         *self.invocations.borrow_mut() += 1;
         Ok(0)
     }
+    fn irq_rearm(&self, _c: &CallerContext<'_>, _h: IrqHandle) -> SyscallResult {
+        *self.invocations.borrow_mut() += 1;
+        Ok(0)
+    }
     fn random_get(
         &self,
         _c: &CallerContext<'_>,

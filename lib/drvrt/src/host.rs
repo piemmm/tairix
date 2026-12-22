@@ -6,7 +6,7 @@ use core::ptr::NonNull;
 
 use tairix_abi::driver::dma::{DmaHost, DmaReach, DmaSlab, PoolId, SlabCoherencyFn, SlabEnd};
 use tairix_abi::driver::mailbox::{MailboxChannel, MAILBOX_PROPERTY_WORDS};
-use tairix_abi::driver::net::MAC_ADDRESS_LEN;
+use tairix_abi::driver::net::{MacAddress, MAC_ADDRESS_LEN};
 use tairix_abi::driver::virtio::VirtioHost;
 use tairix_abi::driver::CompletionSignal;
 use tairix_abi::driver::{named_register_window, MemoryMapper, MemoryWindow, RegionCaching};
@@ -19,6 +19,20 @@ use tairix_abi::{
 use tairix_caps::CapabilitySet;
 
 use crate::syscalls::{DmaRelease, GrantSyscalls};
+
+/// A locally administered individual address drawn from the kernel's
+/// randomness: the one a driver gives a device that names no address of its
+/// own.
+///
+/// # Errors
+///
+/// The draw's refusal, [`Errno::EntropyNotReady`] while the kernel has no
+/// randomness to give.
+pub fn local_link_address() -> Result<MacAddress, Errno> {
+    let mut octets = [0u8; MAC_ADDRESS_LEN];
+    tairix_rt::random_fill(&mut octets)?;
+    Ok(MacAddress::local_unicast(octets))
+}
 
 /// Maximum number of device-resource grants a driver process holds at start.
 ///
@@ -534,6 +548,28 @@ impl<S: GrantSyscalls> RtDriverHost<S> {
         // while it answers this driver's own blocking calls.
         Ok(unsafe { core::slice::from_raw_parts_mut(base.as_ptr(), len) })
     }
+
+    /// The firmware file `pin` names, read whole from the bundle this driver
+    /// was loaded from and held to the pin: its exact size and SHA-256. The
+    /// store vouches for nothing it serves; the pin is the check.
+    ///
+    /// # Errors
+    ///
+    /// * [`DriverError::PermissionDenied`] for a driver the store did not
+    ///   load from a bundle carrying firmware.
+    /// * [`DriverError::NotFound`] for a file its bundle lacks.
+    /// * [`DriverError::SignatureInvalid`] for a file that is not the pinned
+    ///   one, [`DriverError::BadMagic`] for a malformed answer.
+    /// * [`DriverError::LengthOutOfRange`] for a pin of no bytes or past
+    ///   [`FIRMWARE_FILE_MAX`](tairix_abi::driver::firmware::FIRMWARE_FILE_MAX).
+    /// * [`DriverError::OutOfMemory`] when the file cannot be held, and
+    ///   [`DriverError::DeviceFault`] for any other refusal.
+    pub fn read_firmware(
+        &self,
+        pin: &tairix_abi::driver::firmware::FirmwarePin,
+    ) -> Result<alloc::vec::Vec<u8>, DriverError> {
+        crate::firmware::read(&self.syscalls, pin)
+    }
 }
 
 /// A register window grant a driver maps and gives back: a device whose
@@ -830,7 +866,7 @@ impl<S: GrantSyscalls> MailboxChannel for RtDriverHost<S> {
             .ipc_call(mailbox_ipc::MAILBOX_ENDPOINT, &request, &mut reply);
         if ret < 0 {
             return Err(
-                Errno::try_from_syscall(ret).map_or(DriverError::DeviceFault, ipc_driver_error)
+                Errno::try_from_syscall(ret).map_or(DriverError::DeviceFault, service_refusal)
             );
         }
         // `ret >= 0` checked above; the result is then clamped to `reply.len()`,
@@ -838,7 +874,7 @@ impl<S: GrantSyscalls> MailboxChannel for RtDriverHost<S> {
         // slice (defence in depth).
         #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
         let n = (ret as usize).min(reply.len());
-        mailbox_ipc::decode_reply(&reply[..n], message).map_err(ipc_driver_error)
+        mailbox_ipc::decode_reply(&reply[..n], message).map_err(service_refusal)
     }
 }
 
@@ -953,19 +989,19 @@ fn grants_query_error(ret: i64) -> DriverError {
     }
 }
 
-/// Map an [`Errno`] surfaced by the mailbox `ipc_call` (a transport `-errno`
-/// or the service's status-framed reply) to a [`DriverError`] the
-/// [`MailboxChannel`] reports.
+/// Map an [`Errno`] a service call surfaced — the transport's `-errno` or
+/// the service's status-framed refusal — to the [`DriverError`] a driver
+/// reports.
 ///
-/// `PermissionDenied` (the caller lacks `CAP_MAILBOX`) and `NotFound` (no
-/// service is serving the endpoint) keep their identity; everything else —
-/// including the service's own `NotImplemented` image of a device fault /
-/// timeout (`DriverError::as_errno`) — folds to [`DriverError::DeviceFault`]
-/// so the exchange fails closed.
-fn ipc_driver_error(errno: Errno) -> DriverError {
+/// A refusal a driver can act on keeps its identity: authority
+/// (`PermissionDenied`), absence (`NotFound`), memory (`OutOfMemory`).
+/// Everything else, a service's own image of a device fault among it, folds
+/// to [`DriverError::DeviceFault`] so the call fails closed.
+pub(crate) fn service_refusal(errno: Errno) -> DriverError {
     match errno {
         Errno::PermissionDenied => DriverError::PermissionDenied,
         Errno::NotFound => DriverError::NotFound,
+        Errno::OutOfMemory => DriverError::OutOfMemory,
         _ => DriverError::DeviceFault,
     }
 }

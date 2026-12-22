@@ -59,11 +59,11 @@ impl CapabilityId {
     ///
     /// Granted to user-space drivers whose hardware raises an IRQ the
     /// driver must observe (virtio-blk / virtio-net completion queues,
-    /// future NIC / `NVMe` driver interrupts). Holders may call the
-    /// `irq_bind` / `irq_wait` syscall pair (`abi-v1` numbers 8 and 9),
-    /// which mint an opaque [`crate::IrqHandle`] backed by a per-line
-    /// kernel wait queue and block on it with a caller-supplied
-    /// timeout. The capability does not grant the ability to *raise*
+    /// future NIC / `NVMe` driver interrupts). Holders may call
+    /// `irq_bind`, `irq_wait` and `irq_rearm` (`abi-v1` numbers 8, 9 and
+    /// 188), which mint an opaque [`crate::IrqHandle`] backed by a per-line
+    /// kernel wait queue, block on it with a caller-supplied timeout, and
+    /// arm it again once the device is serviced. The capability does not grant the ability to *raise*
     /// or *mask* an interrupt line; both remain kernel-only
     /// (capability checks before state touches).
     pub const IRQ_BIND: Self = Self(11);

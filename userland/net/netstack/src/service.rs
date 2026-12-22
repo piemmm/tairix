@@ -2,7 +2,7 @@
 //! decoded, capability-checked, audited, and answered.
 
 use tairix_abi::net_ipc::{NetstackRequest, IF_NAME_LEN, NETSTACK_LIST_LIMIT_MAX};
-use tairix_abi::reply::{encode_page_reply, encode_status_reply, STATUS_REPLY_LEN};
+use tairix_abi::reply::{encode_page_reply, write_status_reply};
 use tairix_abi::{CapabilityId, CapabilityQuery, Duration64, Errno, Origin};
 use tairix_log::{log, Event, EventId, Field, Level, Sink};
 
@@ -203,14 +203,10 @@ pub fn serve(
             );
             write_status(response)
         }
-        NetstackRequest::BindDriver { .. } => {
-            // Binding a NIC driver's device channel creates and grants a
-            // shared-memory region and issues IPC to the driver — I/O the
-            // pure engine dispatcher cannot perform. The freestanding
-            // transport loop intercepts `BindDriver` and carries it out over
-            // its live syscall seams before ever reaching this dispatcher;
-            // arriving here means it was routed to a path that cannot
-            // service it, so refuse fail-closed rather than pretend.
+        NetstackRequest::BindDriver { .. } | NetstackRequest::UnbindDriver { .. } => {
+            // A driver channel's region, grant and notify port are the
+            // freestanding loop's to make and release, which intercepts both
+            // before this dispatcher; arriving here is a routing fault.
             Err(Errno::NotSupported)
         }
     }
@@ -376,11 +372,10 @@ fn iface_field(name: &str) -> Field<'_> {
 
 /// Write the success status frame.
 fn write_status(response: &mut [u8]) -> Result<usize, Errno> {
-    if response.len() < STATUS_REPLY_LEN {
-        return Err(Errno::BufferTooSmall);
+    match write_status_reply(Ok(()), response) {
+        0 => Err(Errno::BufferTooSmall),
+        len => Ok(len),
     }
-    response[..STATUS_REPLY_LEN].copy_from_slice(&encode_status_reply(Ok(())));
-    Ok(STATUS_REPLY_LEN)
 }
 
 /// The operation name an audit record carries.
@@ -400,6 +395,7 @@ fn op_field(request: &NetstackRequest) -> Field<'static> {
         NetstackRequest::Routes { .. } => "routes",
         NetstackRequest::ApplyNetworkSettings(_) => "apply network settings",
         NetstackRequest::BindDriver { .. } => "bind driver",
+        NetstackRequest::UnbindDriver { .. } => "unbind driver",
         NetstackRequest::ResolverServers => "resolver servers",
         NetstackRequest::TimeServers => "time servers",
         NetstackRequest::StackDefence => "stack defence",

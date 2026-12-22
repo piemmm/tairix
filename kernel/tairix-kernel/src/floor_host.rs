@@ -2,6 +2,8 @@
 //! resources: the windows, DMA and firmware channel of that device and no
 //! other's, under the unlock service's capabilities and no more.
 
+use alloc::vec::Vec;
+
 use tairix_abi::driver::dma::DmaHost;
 use tairix_abi::driver::mailbox::MailboxChannel;
 use tairix_abi::{
@@ -10,6 +12,7 @@ use tairix_abi::{
 };
 use tairix_caps::CapabilitySet;
 use tairix_kernel_core::InitSpawnCtx;
+use tairix_kernel_irq::Sharer;
 use tairix_kernel_sec::captable::ProcessId;
 
 use crate::floor_dma::{translator, Confinement};
@@ -90,7 +93,8 @@ impl MmioMapper for NodeWindows<'_> {
 }
 
 /// Take `node` for the kernel, then bind its one wired interrupt line to
-/// `owner` and arm it.
+/// `owner`, with the drivers `sharers` names for the line free to join it,
+/// and arm it.
 ///
 /// The claim comes first, so no process admitted as the node's driver can
 /// reach the device the kernel is about to drive. A device a translation unit
@@ -106,6 +110,7 @@ pub fn claim_and_bind(
     node: &HwNode,
     lines: LineHost,
     owner: ProcessId,
+    sharers: &dyn Fn(u32) -> Vec<Sharer>,
 ) -> Result<ArmedLine, &'static str> {
     ctx.claim_for_kernel(node.id())
         .map_err(|_| "floor: the node has a driver")?;
@@ -113,20 +118,18 @@ pub fn claim_and_bind(
         return Err("floor: a translation unit stands in front of the device");
     }
     let (line, trigger) = node_line(node)?;
-    lines.bind(line, Some(trigger), owner)
+    lines.bind(line, Some(trigger), owner, sharers(line))
 }
 
 #[cfg(test)]
 mod tests {
-    use core::cell::{Cell, RefCell};
-    use core::ptr::NonNull;
+    use core::cell::Cell;
 
     use alloc::boxed::Box;
     use alloc::vec::Vec;
 
     use tairix_abi::{
-        DriverHost, Errno, HwDeviceClass, HwNode, HwResource, IrqHandle, MmioMapError, MmioMapper,
-        RegisterWindow,
+        DriverHost, Errno, HwDeviceClass, HwNode, HwResource, IrqHandle, MmioMapError,
     };
     use tairix_caps::CapabilitySet;
     use tairix_kernel_core::InitSpawnCtx;
@@ -136,30 +139,11 @@ mod tests {
 
     use super::{claim_and_bind, FloorDriverHost};
     use crate::floor_irq::LineHost;
-    use crate::test_support::{inert_spawn_ctx, scratch_frames};
+    use crate::test_support::{inert_spawn_ctx, scratch_frames, RegisterFile};
 
     const WINDOW: u64 = 0x1000_0000;
     const LINE: u32 = 126;
     const OWNER: ProcessId = ProcessId(7);
-
-    /// A mapper recording the windows asked of it, over a buffer of its own.
-    struct Recorder {
-        backing: Vec<u32>,
-        asked: RefCell<Vec<(u64, usize)>>,
-    }
-
-    impl MmioMapper for Recorder {
-        fn map_window(&self, phys_base: u64, len: usize) -> Result<RegisterWindow, MmioMapError> {
-            self.asked.borrow_mut().push((phys_base, len));
-            let base = NonNull::new(self.backing.as_ptr().cast_mut().cast::<u8>())
-                .ok_or(MmioMapError::Unsupported)?;
-            // SAFETY: `base` is the start of `backing`, 4-byte aligned as a
-            // `Vec<u32>` allocation is and at least `len` bytes long for
-            // every window these tests ask for; it outlives the window, and
-            // the tests read nothing through it.
-            Ok(unsafe { RegisterWindow::from_mapping(phys_base, base, len) })
-        }
-    }
 
     fn node() -> HwNode {
         let mut node = HwNode::new(3, 0, HwDeviceClass::Storage);
@@ -174,12 +158,9 @@ mod tests {
     /// for, not only its own node's.
     #[test]
     fn a_floor_driver_maps_only_its_nodes_windows() {
-        let recorder = Recorder {
-            backing: alloc::vec![0; 0x100 / 4],
-            asked: RefCell::new(Vec::new()),
-        };
+        let registers = RegisterFile::new(WINDOW, 0x100, 0);
         let node = node();
-        let host = FloorDriverHost::new(CapabilitySet::empty(), &node, &recorder, None, None);
+        let host = FloorDriverHost::new(CapabilitySet::empty(), &node, &registers, None, None);
         let mapper = host.mmio_mapper().expect("a mapper");
         assert!(mapper.map_window(WINDOW, 0x100).is_ok());
         assert!(mapper.map_window(WINDOW + 0x80, 0x80).is_ok());
@@ -191,7 +172,7 @@ mod tests {
             );
         }
         assert_eq!(
-            *recorder.asked.borrow(),
+            registers.asked(),
             [(WINDOW, 0x100), (WINDOW + 0x80, 0x80)],
             "a refused window never reaches the kernel's mapper"
         );
@@ -254,10 +235,10 @@ mod tests {
     fn a_claimed_node_is_refused_before_its_line_is_bound() {
         let lines = lines();
         let held = ctx(Err(Errno::Busy));
-        assert!(claim_and_bind(&held, &node(), lines, OWNER).is_err());
+        assert!(claim_and_bind(&held, &node(), lines, OWNER, &|_| Vec::new()).is_err());
         assert_eq!(held.claims.get(), 1);
         assert!(
-            lines.table.bind_exclusive(LINE, OWNER).is_ok(),
+            lines.table.bind_kernel(LINE, OWNER, Vec::new()).is_ok(),
             "the line was never bound"
         );
     }
@@ -266,7 +247,7 @@ mod tests {
     fn a_free_node_is_claimed_and_its_line_bound_to_the_owner() {
         let lines = lines();
         let free = ctx(Ok(()));
-        let armed = claim_and_bind(&free, &node(), lines, OWNER).expect("bound");
+        let armed = claim_and_bind(&free, &node(), lines, OWNER, &|_| Vec::new()).expect("bound");
         assert_eq!(free.claims.get(), 1);
         assert_eq!(
             lines.table.lookup(armed.handle()).map(|entry| entry.owner),

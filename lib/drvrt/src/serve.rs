@@ -23,7 +23,8 @@ use tairix_rt::LogSink;
 
 pub use crate::channel::BoundChannel;
 use crate::exit::{end, error, step, DriverExit};
-use crate::supplier::{timer, Timer};
+use crate::supplier::{tell_silenced, timer, Timer, Untold};
+pub use crate::tree::ChannelNode;
 use crate::{RtDriverHost, RtGrantSyscalls, Supplier};
 
 /// A link supplier's node as its driver received it: the grants and the duty
@@ -206,7 +207,7 @@ pub struct Service<'b> {
     id: u64,
     request: &'b mut [u8],
     set: u64,
-    wakes: usize,
+    wakes: &'b [DeviceWake],
 }
 
 impl<'b> Service<'b> {
@@ -224,7 +225,7 @@ impl<'b> Service<'b> {
             max_reply,
             per_sender,
         }: Endpoint<'b>,
-        wakes: &[DeviceWake],
+        wakes: &'b [DeviceWake],
     ) -> Result<Self, Ended> {
         let mut send_caps = CapabilitySet::empty();
         send_caps.insert(CapabilityId::IPC_ENDPOINT);
@@ -244,7 +245,7 @@ impl<'b> Service<'b> {
             id,
             request,
             set,
-            wakes: wakes.len(),
+            wakes,
         })
     }
 
@@ -275,6 +276,15 @@ impl<'b> Service<'b> {
             let token = match tairix_rt::waitset_wait(self.set, timeout_ns) {
                 Ok(Some(token)) => token,
                 Ok(None) => continue,
+                Err(Errno::Silenced) => {
+                    match tell_silenced(self.wakes, supplier, |handle| {
+                        tairix_rt::irq_wait(handle, 0)
+                    }) {
+                        Ok(()) => continue,
+                        Err(Untold::WaitFaulted) => return Ended::WaitFaulted,
+                        Err(Untold::EventFaulted) => return Ended::EventFaulted,
+                    }
+                }
                 Err(_) => return Ended::WaitFaulted,
             };
             match token {
@@ -293,7 +303,7 @@ impl<'b> Service<'b> {
                     let wake = token
                         .checked_sub(WAKE_TOKEN)
                         .and_then(|index| usize::try_from(index).ok())
-                        .filter(|&index| index < self.wakes);
+                        .filter(|&index| index < self.wakes.len());
                     if let Some(wake) = wake {
                         if supplier.woke(wake).is_err() {
                             return Ended::EventFaulted;
@@ -397,12 +407,8 @@ impl DeviceChannel {
 
 /// Publish the node `compatible` of `class` naming a bound channel's
 /// `endpoint` and stating `facts`, so the service that uses the device finds
-/// it in the hardware tree only once it serves. The kernel parents it under
-/// the node the driver was loaded for. Answers the node's id.
-///
-/// The channel is the one child a channel-serving driver publishes, so the
-/// driver's own node is then settled: the device manager waits on a node a
-/// publishing driver holds until it settles, and the boot with it.
+/// it in the hardware tree only once it serves: [`publish_channels`] for a
+/// device with one channel.
 ///
 /// # Errors
 ///
@@ -413,8 +419,25 @@ pub fn publish_channel(
     compatible: &[u8],
     endpoint: u64,
     facts: &[HwResource],
-) -> Result<u32, Errno> {
-    crate::tree::publish_channel(&mut RtTree, class, compatible, endpoint, facts)
+) -> Result<(), Errno> {
+    publish_channels(&[ChannelNode {
+        class,
+        compatible,
+        endpoint,
+        facts,
+    }])
+}
+
+/// Publish the nodes of `channels`, every channel the driver's device
+/// serves, then settle the driver's own node. The kernel parents each under
+/// the node the driver was loaded for; the device manager waits on a node a
+/// publishing driver holds until it settles, and the boot with it.
+///
+/// # Errors
+///
+/// Why a node could not be built or the kernel refused it, settling nothing.
+pub fn publish_channels(channels: &[ChannelNode<'_>]) -> Result<(), Errno> {
+    crate::tree::publish_channels(&mut RtTree, channels)
 }
 
 /// The hardware-tree calls through the kernel.

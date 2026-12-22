@@ -851,10 +851,12 @@ mod tests {
         let on = ServiceStanding {
             enrolment: ServiceEnrolment::Enabled,
             state: Some(ServiceState::Running),
+            incarnation: 1,
         };
         let off = ServiceStanding {
             enrolment: ServiceEnrolment::Disabled,
             state: None,
+            incarnation: 0,
         };
         let class = ServiceClass::of([("smbd", on), ("sshd", off)]).expect("named");
         let mut reply = [0u8; INTROSPECT_MAX_REPLY];
@@ -924,6 +926,7 @@ mod tests {
         let standing = ServiceStanding {
             enrolment: ServiceEnrolment::Enabled,
             state: Some(ServiceState::Running),
+            incarnation: 1,
         };
         let mut reply = [0u8; INTROSPECT_REPLY_LEN];
         let len = encode_introspect_reply(&mut reply, standing).expect("encodes");

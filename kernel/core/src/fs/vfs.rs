@@ -1117,8 +1117,11 @@ impl Vfs {
         })
     }
 
-    /// Append up to `len` leading bytes of the regular file at `path`, of at
-    /// most `max` bytes, to `buf`, `fs` serving the one volume it lives on.
+    /// Append up to `len` bytes from `offset` of the regular file at `path`,
+    /// of at most `max` bytes, to `buf`, `fs` serving the one volume it lives
+    /// on, answering the file's whole size; an offset at or past its end
+    /// reads nothing. A link at the final component is followed or, under
+    /// [`FinalLink::Keep`], refused as no regular file.
     ///
     /// Nothing is read unless the node is a regular file of at most `max`
     /// bytes that `cred` may read; a refusal leaves `buf` as it was, any bytes
@@ -1127,19 +1130,22 @@ impl Vfs {
     /// # Errors
     ///
     /// The [`BoundedReadError`] naming the first check that refused.
+    #[allow(clippy::too_many_arguments)] // The one bounded read: where, from what, how much, and its bound.
     pub fn read_bounded_via_secured<F: FilesystemRead + FilesystemSecurity + ?Sized>(
         &self,
         cred: &Credentials<'_>,
         path: &Path,
         fs: &mut F,
+        final_link: FinalLink,
         max: u64,
+        offset: u64,
         len: usize,
         buf: &mut Vec<u8>,
-    ) -> Result<(), BoundedReadError> {
-        let posture = Posture::of(FinalLink::Follow);
+    ) -> Result<u64, BoundedReadError> {
+        let posture = Posture::of(final_link);
         let way = Resolution::of_path(self, path, posture, Spelling::Unkept)?;
         self.on_one(cred, way, fs, MountUse::Read, |delegated, walk, _| {
-            Ok(delegated.read_bounded_at(cred, walk, max, len, buf))
+            Ok(delegated.read_bounded_at(cred, walk, max, offset, len, buf))
         })?
     }
 

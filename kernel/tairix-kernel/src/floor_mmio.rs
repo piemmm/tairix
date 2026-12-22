@@ -9,6 +9,7 @@
 //! [`HostFloorPort`]; everything else is this one definition.
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 use tairix_abi::driver::block::Block;
 use tairix_abi::driver::dma::PoolId;
@@ -20,7 +21,7 @@ use tairix_drv_bus_virtio::MmioTransport;
 use tairix_drv_storage_virtio_blk::VIRTIO_BLK_DEVICE_ID;
 use tairix_fdt::{Fdt, Node};
 use tairix_kernel_core::{InitSpawnCtx, IrqParkWaiter};
-use tairix_kernel_irq::Trigger;
+use tairix_kernel_irq::{Sharer, Trigger};
 use tairix_kernel_mem::{
     window_slots, AddressSpace, DmaPool, FrameAllocator, MmioMap, PageTable, PhysAddr, PhysMap,
     VirtAddr,
@@ -35,7 +36,7 @@ use crate::floor_dma::{
     carve_window, translator, virtio_host_serves, Confinement, WindowDmaHost, WINDOW_PAGES,
 };
 use crate::floor_host::{claim_and_bind, FloorDriverHost};
-use crate::floor_irq::{FloorCompletion, LineHost};
+use crate::floor_irq::{line_sharer, map_sharers, FloorCompletion, LineHost};
 
 /// Pages of the register-window map: one slot's registers.
 const MMIO_CAP_PAGES: usize = 64;
@@ -199,11 +200,12 @@ pub fn bring_up_virtio_mmio<P: MmioFloorPort>(
     }
     .map_err(|_| "floor: virtio bus")?;
     let mmio = register_map::<P>()?;
+    let mapper = KernelMmioMapper::new(mmio, caller, audit);
     let provision = provision_virtio_mmio(
         &bus,
         VIRTIO_BLK_DEVICE_ID,
         slot,
-        &KernelMmioMapper::new(mmio, caller, audit),
+        &mapper,
         MmioTransport::new,
     )
     .map_err(|_| "floor: virtio provisioning")?;
@@ -217,6 +219,7 @@ pub fn bring_up_virtio_mmio<P: MmioFloorPort>(
         line,
         Some(Trigger::Level),
         owner,
+        sharers_of(node, line, &mapper),
     )?;
 
     let pool = dma_window::<P>(WINDOW_PAGES, frames, DmaCoherence::Snooped)?;
@@ -258,13 +261,16 @@ pub fn bring_up_host_floor<P: HostFloorPort>(
     frames: &'static FrameAllocator,
 ) -> Result<Box<dyn Block>, &'static str> {
     let lines = P::lines().ok_or("floor: no published IRQ table")?;
-    let armed = claim_and_bind(ctx, node, lines, caller.process())?;
+    let mmio = register_map::<P>()?;
+    let mapper = KernelMmioMapper::new(mmio, caller, audit);
+    let armed = claim_and_bind(ctx, node, lines, caller.process(), &|line| {
+        sharers_of(node, line, &mapper)
+    })?;
     let wait: &'static FloorCompletion = Box::leak(Box::new(FloorCompletion::new(
         armed.waiter(audit),
         P::busy_delay_us,
     )));
     let fdt = Fdt::new(dtb).map_err(|_| "floor: device tree unreadable")?;
-    let mmio = register_map::<P>()?;
     let window = carve_window(node);
     // A device with no window moves nothing by DMA, so its carves take no pages.
     let carves = window.map_or(0, |_| floor.dma_pages);
@@ -280,12 +286,24 @@ pub fn bring_up_host_floor<P: HostFloorPort>(
     let dma: &'static WindowDmaHost<'static, P::Space, dyn Sink + Sync> = Box::leak(Box::new(
         WindowDmaHost::new(pool, window, caller, audit, PoolId::fresh(), P::sync_dma),
     ));
-    let mapper = KernelMmioMapper::new(mmio, caller, audit);
     P::with_firmware(&fdt, &mapper, buffer, node, |mailbox| {
         let host = FloorDriverHost::new(*caller.effective(), node, &mapper, Some(dma), mailbox);
         (floor.open)(&host, node, wait, audit)
             .map_err(|_| "floor: the driver could not open its device")
     })
+}
+
+/// The drivers that may share `line` with `node`'s device: every other node
+/// the tree wires to it stating a quiesce the kernel can map, through `map`,
+/// and write.
+fn sharers_of(node: &HwNode, line: u32, map: &dyn MmioMapper) -> Vec<Sharer> {
+    let mut candidates = Vec::new();
+    crate::hwtree_store::HW_TREE.for_each_node(&mut |other| {
+        if other.id() != node.id() {
+            candidates.extend(line_sharer(other, line));
+        }
+    });
+    map_sharers(&candidates, map)
 }
 
 /// The firmware channel's buffer, carved from `pool` below the port's limit;

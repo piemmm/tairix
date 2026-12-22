@@ -151,6 +151,16 @@ pub enum NoticeTopic {
     /// rendezvous, and readable by any process: what each service is doing is
     /// read through the ungated service-state query.
     Services = 10,
+    /// The Wi-Fi radios moved: one was bound or lost, turned on or off,
+    /// scanned, joined, left, or its link's signal crossed an edge, or what
+    /// is remembered moved. The payload is the wireless service's own counts
+    /// of such moves, one for each listing it answers ([`WirelessMoves`]), so
+    /// a reader reads again only what moved. Published by the wireless
+    /// service alone, the process the kernel attests bound the reserved
+    /// wireless rendezvous, and readable by any process: it says only that
+    /// something moved, and what moved is read from the service under the
+    /// reader's own authority.
+    Wireless = 11,
 }
 
 impl NoticeTopic {
@@ -179,6 +189,7 @@ impl NoticeTopic {
             8 => Ok(Self::CueAuthority),
             9 => Ok(Self::Configuration),
             10 => Ok(Self::Services),
+            11 => Ok(Self::Wireless),
             _ => Err(Errno::OutOfRange),
         }
     }
@@ -214,12 +225,13 @@ impl NoticeTopic {
             | Self::DisplayOutput
             | Self::Configuration
             | Self::Services => 8,
+            Self::Wireless => WirelessMoves::WIRE_LEN,
             Self::CueAuthority => PROC_ID_LEN,
         }
     }
 
     /// Every topic, for a caller that must cover them all.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Desktop,
         Self::Mounts,
         Self::MemoryPressure,
@@ -231,6 +243,7 @@ impl NoticeTopic {
         Self::CueAuthority,
         Self::Configuration,
         Self::Services,
+        Self::Wireless,
     ];
 }
 
@@ -292,6 +305,53 @@ pub enum Notice {
         /// The service manager's count of moves so far.
         changes: u64,
     },
+    /// [`NoticeTopic::Wireless`]: the Wi-Fi radios moved; ask the wireless
+    /// service how.
+    Wireless(WirelessMoves),
+}
+
+/// The wireless service's counts of moves so far, one for each listing it
+/// answers, so a reader reads again only what moved.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct WirelessMoves {
+    /// The radios, how each stands, and what each caller may do with them.
+    pub radios: u64,
+    /// The networks in range of each radio, as each is listed.
+    pub networks: u64,
+    /// The networks remembered.
+    pub known: u64,
+}
+
+impl WirelessMoves {
+    /// Encoded size.
+    pub const WIRE_LEN: usize = 24;
+
+    /// Each count past `self`'s: what a publisher resumes from, so every
+    /// listing differs from what a reader holds.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        Self {
+            radios: self.radios.wrapping_add(1),
+            networks: self.networks.wrapping_add(1),
+            known: self.known.wrapping_add(1),
+        }
+    }
+
+    fn to_le_bytes(self) -> [u8; Self::WIRE_LEN] {
+        let mut out = [0u8; Self::WIRE_LEN];
+        out[..8].copy_from_slice(&self.radios.to_le_bytes());
+        out[8..16].copy_from_slice(&self.networks.to_le_bytes());
+        out[16..].copy_from_slice(&self.known.to_le_bytes());
+        out
+    }
+
+    fn from_le_bytes(bytes: &[u8]) -> Self {
+        Self {
+            radios: read_u64(bytes, 0),
+            networks: read_u64(bytes, 8),
+            known: read_u64(bytes, 16),
+        }
+    }
 }
 
 impl Notice {
@@ -310,6 +370,7 @@ impl Notice {
             Self::CueAuthority { .. } => NoticeTopic::CueAuthority,
             Self::Configuration { .. } => NoticeTopic::Configuration,
             Self::Services { .. } => NoticeTopic::Services,
+            Self::Wireless(_) => NoticeTopic::Wireless,
         }
     }
 
@@ -324,6 +385,7 @@ impl Notice {
             NoticeTopic::Configuration => Some(Self::Configuration { changes }),
             NoticeTopic::Services => Some(Self::Services { changes }),
             NoticeTopic::Desktop
+            | NoticeTopic::Wireless
             | NoticeTopic::Mounts
             | NoticeTopic::MemoryPressure
             | NoticeTopic::DisplayLease
@@ -342,6 +404,7 @@ impl Notice {
             | Self::Configuration { changes }
             | Self::Services { changes } => Some(*changes),
             Self::Desktop(_)
+            | Self::Wireless(_)
             | Self::Mounts
             | Self::MemoryPressure { .. }
             | Self::DisplayLease(_)
@@ -385,6 +448,7 @@ impl Notice {
             NoticeTopic::Services => Ok(Self::Services {
                 changes: read_u64(bytes, 0),
             }),
+            NoticeTopic::Wireless => Ok(Self::Wireless(WirelessMoves::from_le_bytes(bytes))),
             // No process is the kernel's sentinel, so no publish names it.
             NoticeTopic::CueAuthority => match ProcId::from_bytes(bytes)? {
                 instance if instance.is_kernel() => Err(Errno::BadMagic),
@@ -419,6 +483,7 @@ impl Notice {
             | Self::Services { changes } => {
                 slot.copy_from_slice(&changes.to_le_bytes());
             }
+            Self::Wireless(moves) => slot.copy_from_slice(&moves.to_le_bytes()),
             Self::CueAuthority { instance } if instance.is_kernel() => {
                 return Err(Errno::BadMagic);
             }
@@ -430,7 +495,7 @@ impl Notice {
 
 #[cfg(test)]
 mod tests {
-    use super::{Notice, NoticeTopic, NOTICE_PAYLOAD_MAX};
+    use super::{Notice, NoticeTopic, WirelessMoves, NOTICE_PAYLOAD_MAX};
     use crate::desktop::{Appearance, DesktopInfo};
     use crate::seat::DisplayLease;
     use crate::{Errno, ProcId};
@@ -455,11 +520,12 @@ mod tests {
         assert_eq!(NoticeTopic::CueAuthority.as_u32(), 8);
         assert_eq!(NoticeTopic::Configuration.as_u32(), 9);
         assert_eq!(NoticeTopic::Services.as_u32(), 10);
+        assert_eq!(NoticeTopic::Wireless.as_u32(), 11);
         for topic in NoticeTopic::ALL {
             assert_eq!(NoticeTopic::from_u32(topic.as_u32()), Ok(topic));
             assert_eq!(NoticeTopic::from_u64(u64::from(topic.as_u32())), Ok(topic));
         }
-        assert_eq!(NoticeTopic::from_u32(11), Err(Errno::OutOfRange));
+        assert_eq!(NoticeTopic::from_u32(12), Err(Errno::OutOfRange));
         assert_eq!(NoticeTopic::from_u32(u32::MAX), Err(Errno::OutOfRange));
     }
 
@@ -491,6 +557,11 @@ mod tests {
             Notice::DisplayOutput { changes: 13 },
             Notice::Configuration { changes: 15 },
             Notice::Services { changes: 17 },
+            Notice::Wireless(WirelessMoves {
+                radios: 19,
+                networks: 21,
+                known: 23,
+            }),
             Notice::CueAuthority {
                 instance: ProcId::from_raw([0x5d; 16]),
             },
@@ -503,6 +574,24 @@ mod tests {
             // Nothing beyond the payload is touched.
             assert!(buf[len..].iter().all(|&b| b == 0xAA), "{topic:?}");
         }
+    }
+
+    #[test]
+    fn wireless_moves_resume_past_every_count() {
+        let held = WirelessMoves {
+            radios: 4,
+            networks: u64::MAX,
+            known: 0,
+        };
+        assert_eq!(
+            held.next(),
+            WirelessMoves {
+                radios: 5,
+                networks: 0,
+                known: 1,
+            }
+        );
+        assert_eq!(NoticeTopic::Wireless.payload_len(), WirelessMoves::WIRE_LEN);
     }
 
     #[test]

@@ -1304,3 +1304,37 @@ fn reduced_buffer_limits_bound_what_may_still_be_added() {
         "the lowered receive ceiling bounds what is buffered"
     );
 }
+
+/// The timestamp a segment carries.
+fn tsval(frame: &[u8]) -> u32 {
+    let seg = TcpSegment::parse(PSEUDO, frame).expect("a serialised segment parses");
+    seg.options.timestamps.expect("timestamps offered").value
+}
+
+#[test]
+fn a_connections_timestamps_count_from_its_offset_not_from_boot() {
+    let offset = 0x8000_0000;
+    let now = ms(5_000);
+    let mut client = Tcb::connect(
+        TcpConfig {
+            timestamp_offset: offset,
+            ..config()
+        },
+        40000,
+        80,
+        1000,
+        now,
+    );
+    let syn = drain(&mut client, now);
+    assert_eq!(tsval(&syn[0]), 5_000u32.wrapping_add(offset));
+    let mut server = Tcb::listen(config(), 80, 0, 5000);
+    feed(&mut server, &syn[0], now);
+    let later = ms(5_250);
+    feed(&mut client, &drain(&mut server, now)[0], later);
+    let ack = drain(&mut client, later);
+    assert_eq!(
+        tsval(&ack[0]),
+        5_250u32.wrapping_add(offset),
+        "one clock for the connection's life"
+    );
+}

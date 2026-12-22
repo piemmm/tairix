@@ -48,7 +48,7 @@ use tairix_abi::driver::DeviceWake;
 use tairix_abi::ipc::MemoryPause;
 use tairix_abi::time::NO_TIMEOUT_NS;
 use tairix_abi::waitset::{WaitSetOp, WaitSourceKind};
-use tairix_abi::{CapabilityId, DriverError, Errno, HwDeviceClass, ProcId};
+use tairix_abi::{CapabilityId, DriverError, Errno, HwDeviceClass, Origin, ProcId};
 use tairix_log::{log, Event, EventId, Field, FieldValue, Level};
 use tairix_rt::{LogSink, ServedCall};
 
@@ -324,8 +324,8 @@ impl ChannelIo for RtChannelIo {
         let _ = tairix_rt::call_reply(self.endpoint, ticket, reply);
     }
 
-    fn caller(&mut self, ticket: u64) -> Result<ProcId, Errno> {
-        tairix_rt::peer_origin(self.endpoint, ticket).map(|origin| origin.proc_id())
+    fn caller(&mut self, ticket: u64) -> Result<Origin, Errno> {
+        tairix_rt::peer_origin(self.endpoint, ticket)
     }
 
     fn map(&mut self, grant: u64, owner: ProcId, most: usize) -> Result<RtRegion, Errno> {

@@ -56,6 +56,7 @@ use crate::sound::{SoundPanel, SoundPanelLayout, SoundState, RECORDING_SIGNAL, V
 use crate::system::{self, SystemPermits};
 use crate::tasks::TaskList;
 use crate::tray::{CapsuleChange, SwitchboardTray};
+use crate::wifi::{Opened, WifiPanel, WifiPanelLayout, WifiState};
 
 /// Main-axis length of an icon slot on the house-style bar, in *logical*
 /// pixels at the reference density.
@@ -166,6 +167,7 @@ pub struct Taskbar {
     clock: Clock,
     tray: SwitchboardTray,
     sound: SoundPanel,
+    wifi: WifiPanel,
     network: NetworkStatus,
     /// Whether the pointer holds the network readout open: over the signal,
     /// or over the open readout.
@@ -206,6 +208,7 @@ impl Taskbar {
             clock: Clock::new(),
             tray: SwitchboardTray::new(),
             sound: SoundPanel::new(),
+            wifi: WifiPanel::new(),
             network: NetworkStatus::default(),
             network_hover: PointerState::None,
             clock_room: Measured::default(),
@@ -268,6 +271,12 @@ impl Taskbar {
         self.library.report_newly_shown(report);
     }
 
+    /// Fire `report` with how many networks the open Wi-Fi panel lists, once
+    /// for each listing presented.
+    pub fn report_wifi_listed(&mut self, report: impl FnOnce(usize)) {
+        self.wifi.report_listed(report);
+    }
+
     /// The program-library popup, mutably, for routing one input event into
     /// it, beside the theme it is drawn in.
     ///
@@ -303,10 +312,15 @@ impl Taskbar {
         owe(&mut self.repaint.library, &reported, layout.panel);
     }
 
-    /// Latch the popup's rectangles `reported` names, in screen space, laid out
-    /// as `layout`.
-    pub(crate) fn owe_library(&mut self, reported: &Region, layout: &LibraryLayout) {
-        owe(&mut self.repaint.library, reported, layout.panel);
+    /// Latch the rectangles `reported` names, in screen space, to the surface
+    /// standing at `surface` whose account `account` picks.
+    pub(crate) fn owe(
+        &mut self,
+        account: impl FnOnce(&mut TaskbarRepaint) -> &mut Repaint,
+        reported: &Region,
+        surface: Rect,
+    ) {
+        owe(account(&mut self.repaint), reported, surface);
     }
 
     /// Hand the popup each entry's manifest facts, latching it when they
@@ -515,6 +529,29 @@ impl Taskbar {
         if !self.network.adopt(report) {
             return false;
         }
+        self.show_network(scale);
+        true
+    }
+
+    /// Adopt what the wireless service says of the radio the bar speaks for
+    /// (`None` while there is none, or this session may not read it),
+    /// answering whether the network signal, its readout or the Wi-Fi panel
+    /// moved.
+    pub fn set_wifi(&mut self, state: Option<WifiState>, scale: Scale) -> bool {
+        let shown = self.network.adopt_wifi(state.as_ref());
+        if shown {
+            self.show_network(scale);
+        }
+        let panel = self.wifi.adopt(state);
+        if panel {
+            self.repaint |= TaskbarRepaint::WIFI;
+        }
+        shown || panel
+    }
+
+    /// Show the network signal as the network now stands, leading the other
+    /// status signals and replacing only its own slot, and redraw its readout.
+    fn show_network(&mut self, scale: Scale) {
         let mut signals: Vec<StatusSignal> = self.network.signal().into_iter().collect();
         signals.extend(
             self.notifications
@@ -528,7 +565,6 @@ impl Taskbar {
             self.network_hover = PointerState::None;
         }
         self.repaint |= TaskbarRepaint::NETWORK;
-        true
     }
 
     /// Show the screen-recording indicator while the desktop records the
@@ -692,7 +728,66 @@ impl Taskbar {
     /// Whether a popup that takes every input while it is open is open.
     #[must_use]
     pub const fn modal_open(&self) -> bool {
-        self.library.is_open() || self.sound.is_open()
+        self.library.is_open() || self.sound.is_open() || self.wifi.is_open()
+    }
+
+    /// The Wi-Fi panel.
+    #[must_use]
+    pub const fn wifi(&self) -> &WifiPanel {
+        &self.wifi
+    }
+
+    /// The Wi-Fi panel, mutably, for routing one input event into it.
+    pub(crate) fn wifi_routing_mut(&mut self) -> &mut WifiPanel {
+        &mut self.wifi
+    }
+
+    /// Open the Wi-Fi panel over the network signal, if there is a radio to
+    /// open it for. The readout hanging from the same signal comes down.
+    pub(crate) fn open_wifi(&mut self) -> Opened {
+        let opened = self.wifi.open();
+        if opened == Opened::No {
+            return opened;
+        }
+        self.repaint |= TaskbarRepaint::WIFI;
+        if self.network_hover == PointerState::Hover {
+            self.network_hover = PointerState::None;
+            self.repaint |= TaskbarRepaint::NETWORK;
+        }
+        opened
+    }
+
+    /// Close the Wi-Fi panel.
+    pub(crate) fn close_wifi(&mut self) {
+        if self.wifi.is_open() {
+            self.wifi.close();
+            self.repaint |= TaskbarRepaint::WIFI;
+        }
+    }
+
+    /// Where the open Wi-Fi panel lies at `scale`, beside the network signal.
+    #[must_use]
+    pub fn wifi_layout(&self, scale: Scale) -> Option<WifiPanelLayout> {
+        if !self.wifi.is_open() {
+            return None;
+        }
+        self.wifi_layout_over(&self.layout(scale), scale)
+    }
+
+    /// [`Self::wifi_layout`] over the bar laid out as `bar`.
+    fn wifi_layout_over(&self, bar: &BarLayout, scale: Scale) -> Option<WifiPanelLayout> {
+        if !self.wifi.is_open() {
+            return None;
+        }
+        let anchor = self.network_slot(bar)?;
+        Some(WifiPanelLayout::compute(
+            self.config.edge,
+            bar,
+            anchor,
+            &self.wifi,
+            scale,
+            &self.theme,
+        ))
     }
 
     /// Open the volume panel over the volume signal, answering whether there
@@ -926,6 +1021,9 @@ impl Taskbar {
     /// so a bar that was never told offers no row that could only fail.
     pub fn set_settings_installed(&mut self, installed: bool) {
         self.settings_installed = installed;
+        if self.wifi.set_settings_installed(installed) {
+            self.repaint |= TaskbarRepaint::WIFI;
+        }
     }
 
     /// Feed a primary press or release `event` to the Switchboard readout's
@@ -1013,18 +1111,14 @@ impl Taskbar {
         core::mem::take(&mut self.repaint)
     }
 
-    /// Latch `parts` (see [`take_repaint`](Self::take_repaint)).
-    pub(crate) fn request_repaint(&mut self, parts: TaskbarRepaint) {
-        self.repaint |= parts;
-    }
-
     /// Latch the bar's items whose picture a batch of `landed` decodes moved,
     /// at the desktop `scale`.
     ///
     /// Only the controls that resolve a picture from the shared artwork cache
     /// *while painting* are the bar's to adopt here — the Library button, an
     /// application slot carrying no bundle icon of its own, and the account
-    /// capsule, each falling back to its kind's shipped class master.
+    /// capsule, each falling back to its kind's shipped class master, and the
+    /// open Wi-Fi panel's networks, their strength and their padlock.
     /// Everything else the bar draws a picture for **stores** it — an
     /// application slot's own icon arrives through
     /// [`set_apps`](Self::set_apps), a launcher program's through
@@ -1048,6 +1142,16 @@ impl Taskbar {
             }
         });
         owe(&mut self.repaint.bar, &reported, layout.bar);
+        if let Some(panel) = self.wifi_layout_over(&layout, scale) {
+            let mut reported = damage::sink();
+            self.wifi
+                .visit_glyphs(&panel, (scale, &self.theme), |rect, kind, side| {
+                    if landed.resolves(IconRequest::kind(kind), side) {
+                        reported.add(rect);
+                    }
+                });
+            owe(&mut self.repaint.wifi, &reported, panel.panel);
+        }
     }
 
     /// Visit every rectangle of the bar whose picture the shared artwork

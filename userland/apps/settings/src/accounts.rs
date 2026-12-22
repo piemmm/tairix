@@ -920,13 +920,9 @@ fn password_job(
     salt: Option<Salt>,
 ) -> Result<PasswordJob, Unappliable> {
     let salt = salt.ok_or(Unappliable::NoRandomness)?;
-    let mut held = WipedBuf::with_capacity(secret.len()).map_err(|_| Unappliable::Unheld)?;
-    held.extend_zeroed(secret.len())
-        .ok_or(Unappliable::Unheld)?
-        .copy_from_slice(secret.as_bytes());
     Ok(PasswordJob {
         username: String::from(username),
-        secret: held,
+        secret: WipedBuf::copied(secret.as_bytes()).ok_or(Unappliable::Unheld)?,
         salt,
     })
 }

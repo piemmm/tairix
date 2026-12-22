@@ -52,6 +52,23 @@ togliendo il silenziamento — così da sentire quanto è forte ora. In
 segue gli altri suoni della scrivania: suona al volume del dispositivo stesso,
 che siano attivi o no.
 
+**Wi-Fi** accende o spegne la radio e mostra a che cosa è collegata: la rete,
+come è protetta, il suo segnale e il suo canale, e l'indirizzo da cui questo
+computer vi si è unito. Elenca le reti nel raggio. A una rete memorizzata o
+aperta ci si unisce subito; una che chiede una passphrase apre sotto di sé una
+riga per inserirla: digitatela e premete *Join* o `Enter`, oppure premete
+`Escape` per chiuderla. *Join Other Network…* si unisce a una rete che non
+mostra il proprio nome. *KNOWN NETWORKS* sceglie una delle reti che questo
+computer ricorda e stabilisce se ci si unisce da sé e da un indirizzo creato
+solo per lei; *Forget This Network…* chiede prima di dimenticarne una. Queste
+modifiche valgono subito per chiunque sia davanti a questo computer, a meno che
+un amministratore non le abbia riservate agli amministratori; un controllo che
+non potete usare è mostrato ma non si può cambiare. *THIS COMPUTER* raccoglie
+le impostazioni dell'amministratore — chi può cambiare il Wi-Fi, il paese di
+cui segue le regole radio e se a una rete nuova per la macchina ci si unisce da
+un indirizzo privato —, che attendono *Apply* e chiedono un account che possa
+cambiarle. Il comando `wifi` fa lo stesso in una shell.
+
 **Raspberry Pi** compare solo quando la macchina lo è. Imposta la ventola del
 processore, comandata da una linea del connettore a 40 pin: *Off*, *On* sempre
 oppure *Automatic*, che accende la ventola quando il processore raggiunge la

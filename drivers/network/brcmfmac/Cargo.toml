@@ -1,0 +1,38 @@
+[package]
+name = "tairix-drv-network-brcmfmac"
+description = "TAIRiX autoloaded user-space driver for the Broadcom/Cypress CYW43455 and CYW43456 FullMAC Wi-Fi radios over sdio-v1 (the Raspberry Pi 4 family's on-board Wi-Fi): recognises the chip, loads its pinned firmware, NVRAM and regulatory blob, runs the SDPCM bus and BCDC protocol, and serves netchan-v1 to the network stack and wlanchan-v1 to the wireless service (plans/WIRELESS.md W19)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# The device logic — the chip, the bus, the protocol, the radio — is the `lib`
+# target, host-tested against a model of the dongle; the `Run` binary links the
+# runtime and serves the radio, and is an inert stub on the host.
+[dependencies]
+# sdio-v1, the firmware pins, netchan-v1's `Net` and wlanchan-v1's vocabulary.
+tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
+# The frames held for the stack while it cannot take them.
+tairix-collections = { path = "../../../lib/collections", version = "=0.0.0" }
+# Wiping the key and credential bytes a request carried.
+tairix-util = { path = "../../../lib/util", version = "=0.0.0" }
+# The element walk a join's RSNE is found by.
+tairix-wlan = { path = "../../../lib/wlan", version = "=0.0.0" }
+# The `Radio` a wireless driver serves its control channel through.
+tairix-wlanchan = { path = "../../../lib/wlanchan", version = "=0.0.0" }
+
+[target.'cfg(target_os = "none")'.dependencies]
+# The node's grants, its shared region and its firmware.
+tairix-drvrt = { path = "../../../lib/drvrt", version = "=0.0.0" }
+# The record of the radio coming up.
+tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
+# `_start`, the calls to the card and the clock.
+tairix-rt = { path = "../../../lib/rt", version = "=0.0.0" }
+
+[build-dependencies]
+tairix-buildcfg = { path = "../../../lib/buildcfg", version = "=0.0.0", features = ["std"] }

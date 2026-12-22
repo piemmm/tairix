@@ -4436,6 +4436,23 @@ pub const SYSCALLS: &[SyscallSpec] = &[
         // A read of the caller's own leases.
         audit: false,
     },
+    SyscallSpec {
+        number: SyscallNumber::IRQ_REARM,
+        name: "irq_rearm",
+        arg_count: 1,
+        args: [
+            AbiType::Handle,
+            AbiType::Unit,
+            AbiType::Unit,
+            AbiType::Unit,
+            AbiType::Unit,
+            AbiType::Unit,
+        ],
+        ret: AbiType::Errno,
+        required_capability: Some(CapabilityId::IRQ_BIND),
+        // As `irq_wait`, once per interrupt: the bind is the audited act.
+        audit: false,
+    },
 ];
 
 /// Length, in bytes, of the canonical encoding stored in

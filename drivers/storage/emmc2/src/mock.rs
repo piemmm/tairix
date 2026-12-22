@@ -21,7 +21,8 @@ use tairix_abi::{DriverError, RegisterBlock};
 use crate::bus::BusMode;
 use crate::command::{self, BLOCK_SIZE};
 use crate::trace::Trace;
-use crate::{adma, regs, CardSupply, DmaArea, DmaRegion, SdhciHost, SignalVoltage, DMA_DATA_BYTES};
+use crate::{adma, regs, CardSupply, SignalVoltage, DMA_DATA_BYTES};
+use tairix_sdhci::host::{DmaArea, DmaRegion, SdhciHost, Woke};
 
 /// Backing-card size: 16 blocks of 512 bytes.
 pub(crate) const STORE_BLOCKS: usize = 16;
@@ -277,8 +278,15 @@ pub(crate) struct MockSdhci {
     pub(crate) defer: bool,
     staged: u32,
     pub(crate) await_calls: u32,
+    /// How many times the engine said the controller stopped asserting,
+    /// and the interrupt status as it said so the last time.
+    pub(crate) serviced: (u32, u32),
     pub(crate) silent: bool,
     pub(crate) irpt_en: u32,
+    /// The host was told the controller idles, with its sources off.
+    pub(crate) idle: bool,
+    /// The signal enables as each command was issued.
+    pub(crate) irpt_en_at_command: Vec<u32>,
 }
 
 impl MockSdhci {
@@ -362,8 +370,11 @@ impl MockSdhci {
             defer: false,
             staged: 0,
             await_calls: 0,
+            serviced: (0, 0),
             silent: false,
             irpt_en: 0,
+            idle: false,
+            irpt_en_at_command: Vec::new(),
         }
     }
 
@@ -1003,7 +1014,10 @@ impl MockSdhci {
             regs::REG_ARG2 => self.arg2 = value,
             regs::REG_BLKSIZECNT => self.blksizecnt = value,
             regs::REG_ADMA_ADDR => self.adma_addr = value,
-            regs::REG_CMDTM => self.process_command(value),
+            regs::REG_CMDTM => {
+                self.irpt_en_at_command.push(self.irpt_en);
+                self.process_command(value);
+            }
             regs::REG_DATA => self.accept_data_word(value),
             regs::REG_IRPT_EN => self.irpt_en = value,
             _ => {}
@@ -1023,6 +1037,10 @@ impl MockSdhci {
         self.interrupt |= self.staged;
         self.staged = 0;
         CompletionSignal::Fired
+    }
+
+    fn serviced(&mut self) {
+        self.serviced = (self.serviced.0 + 1, self.interrupt);
     }
 
     fn delay_us(&mut self, us: u32) {
@@ -1093,8 +1111,26 @@ impl RegisterBlock for ModelHost {
 }
 
 impl SdhciHost for ModelHost {
-    fn await_irq(&mut self) -> CompletionSignal {
-        self.card_mut().await_irq()
+    type Record = Trace;
+
+    fn await_irq(&mut self, _budget_ns: u64) -> Woke {
+        self.card_mut().await_irq().into()
+    }
+
+    fn now_us(&mut self) -> u64 {
+        0
+    }
+
+    fn serviced(&mut self) {
+        self.card_mut().serviced();
+    }
+
+    fn idle(&mut self) {
+        self.card_mut().idle = true;
+    }
+
+    fn active(&mut self) {
+        self.card_mut().idle = false;
     }
 
     fn delay_us(&mut self, us: u32) {

@@ -99,6 +99,17 @@ interessato — non cambia mai un risultato.
   kilobyte da inattivi e megabyte a buffer pieni: il bilancio porta
   molte connessioni tranquille o meno connessioni attive, secondo quel
   che il carico è davvero.
+- `wireless.control` — `seat` o `admin`: chi, oltre a un amministratore,
+  può modificare il Wi-Fi della macchina. `seat` (il valore predefinito)
+  consente a chi si trova alla macchina di accendere o spegnere la radio e
+  di unirsi alle reti o lasciarle; `admin` gli lascia la sola lettura.
+- `wireless.country` — `world` o un codice di paese di due lettere come
+  `GB`: le regole radio che ogni radio Wi-Fi rispetta. `world` (il valore
+  predefinito) si attiene alle regole che ogni paese consente.
+- `wireless.private-address` — `on` o `off`: se a una rete nuova per la
+  macchina ci si unisce da un indirizzo creato solo per quella rete invece
+  che da quello della radio. `on` è il valore predefinito; ogni rete
+  memorizzata mantiene la propria scelta.
 - `smb.dialect.floor` — `3.0`, `3.0.2` o `3.1.1`: la versione più
   vecchia di SMB con cui si raggiunge una condivisione di rete. `3.0` (il
   valore predefinito) raggiunge ogni server che questo sistema può

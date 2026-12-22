@@ -67,6 +67,22 @@ unmuting — so you can hear how loud it now is. In *Sound Effects*,
 desktop's other sounds: it plays at the device's own volume, whether they are
 on or off.
 
+**Wi-Fi** turns the radio on or off and shows what it is joined to: the
+network, how it is secured, its signal and channel, and the address this
+computer joined from. It lists the networks in range. One remembered or open is
+joined at once; one that asks for a passphrase opens a row for it beneath —
+type it and press *Join* or `Enter`, or press `Escape` to close it.
+*Join Other Network…* joins one that does not show its name. *KNOWN NETWORKS*
+chooses one of the networks this computer remembers and sets whether it is
+joined on its own and from an address made for it alone; *Forget This Network…*
+asks before it forgets one. These change Wi-Fi at once for whoever is at this
+computer, unless an administrator has kept that to administrators; a control
+you may not use is shown but cannot be changed. *THIS COMPUTER* holds the
+administrator's settings — who may change Wi-Fi, the country whose radio rules
+it keeps to, and whether a network new to the machine is joined from a private
+address — which wait for *Apply* and ask for an account that may change them.
+The `wifi` command does the same at a shell.
+
 **Raspberry Pi** is listed only when the machine is one. It sets the processor's
 cooling fan, switched through one line of the 40-pin header: *Off*, *On* all the
 time, or *Automatic*, which turns the fan on once the processor reaches the

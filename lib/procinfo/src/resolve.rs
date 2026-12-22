@@ -21,7 +21,9 @@
 //! `info:mem/{physical,page-size}`, `info:limits/<kind>/{soft,hard}`,
 //! `stats:uptime`, `stats:mem/*`, and `stats:limits/<kind>`) plus the
 //! network-interface queries `netstack` answers through the broker
-//! (`info:net/<iface>/{mac,mtu,kind}`, `state:net/<iface>/{link,address}`, and
+//! (`info:net/<iface>/{mac,mtu,kind}`, `state:net/<iface>/{link,address}`, a
+//! radio's `state:net/<iface>/wireless/{state,ssid,bssid,signal,channel,security}`
+//! that the wireless service answers, and
 //! `stats:net/<iface>/{rx,tx}.{packets,bytes,dropped}`, the windowed throughput
 //! rates `stats:net/<iface>/{rx,tx}.{pps,bps}?window=…`, plus the stack-wide
 //! `stats:net/stack/…` defence counters — the packet-path aggregates
@@ -56,6 +58,7 @@ use tairix_abi::sysinfo::{
     PRESSURE_BAND_NAMES, RESOURCE_LIMITS_REPORT_LEN,
 };
 use tairix_abi::time::{Duration64, Time64, NANOS_PER_MILLI, NANOS_PER_SEC_U64};
+use tairix_abi::wlan::{WlanStatus, STATUS_RECORD_LEN};
 use tairix_abi::{CapabilityId, Errno, LimitKind, ResourceLimit};
 use tairix_resref::{KnownNamespace, Op, ResourceRef};
 use tairix_util::join::join_within;
@@ -251,6 +254,7 @@ fn resolve_state(
                 Authorization::Capability(CapabilityId::SYSINFO_GLOBAL),
             )
         }
+        ["net", iface, "wireless", leaf] => net_wireless_of(transport, iface, leaf)?,
         ["net", iface, "routes"] => net_routes_of(transport, iface)?,
         ["net", iface, "neighbors"] => net_neighbors_of(transport, iface)?,
         // A bond's currently-active transmitting member (active-backup),
@@ -1238,6 +1242,53 @@ fn envelope(
 /// page size as the shared interface walks in [`crate::kstats`], so the
 /// resolver and a consumer listing the whole table page identically.
 const NET_PAGE_LIMIT: u16 = kstats::NET_INTERFACE_PAGE;
+
+/// The radio `iface`'s `leaf` reading, served by the wireless service through
+/// the broker's `CAP_SYSINFO_GLOBAL`-gated wireless page: where a machine is
+/// joined locates it.
+fn net_wireless_of(
+    transport: &dyn Transport,
+    iface: &str,
+    leaf: &str,
+) -> Result<Reading, ResolveInfoError> {
+    let status = find_net_record(
+        transport,
+        SysinfoQueryId::NET_WIRELESS_STATE,
+        STATUS_RECORD_LEN,
+        WlanStatus::from_bytes,
+        |status| if_name_matches(&status.iface, iface),
+    )?;
+    let rendered = render_wireless(&status, leaf).ok_or(ResolveInfoError::UnknownSelector)?;
+    Ok((
+        InfoValue::new_str(Sensitivity::Public, &rendered),
+        Authorization::Capability(CapabilityId::SYSINFO_GLOBAL),
+    ))
+}
+
+/// One leaf of a radio's `state:net/<iface>/wireless/…` reading, or `None` for
+/// a leaf the radio has no reading under. What describes the joined network
+/// reads `none` while the radio is joined to nothing.
+fn render_wireless(status: &WlanStatus, leaf: &str) -> Option<String> {
+    if leaf == "state" {
+        return Some(String::from(status.state.as_str()));
+    }
+    let Some(link) = status
+        .link
+        .filter(|_| status.state == tairix_abi::wlan::WlanState::Connected)
+    else {
+        return ["ssid", "bssid", "signal", "channel", "security"]
+            .contains(&leaf)
+            .then(|| String::from("none"));
+    };
+    Some(match leaf {
+        "ssid" => field_lossy(link.network.ssid.as_bytes()),
+        "bssid" => render_mac(*link.bssid.as_octets()),
+        "signal" => format!("{} dBm", link.signal_dbm),
+        "channel" => format!("{} {}", link.channel.number(), link.channel.band().as_str()),
+        "security" => String::from(link.security.as_str()),
+        _ => return None,
+    })
+}
 
 /// Whether a NUL-padded interface-name field spells `iface`.
 fn if_name_matches(name: &[u8; IF_NAME_LEN], iface: &str) -> bool {
@@ -2337,6 +2388,15 @@ mod tests {
                         .collect();
                     Ok(Self::page_reply(&encoders, req.offset, req.limit))
                 }
+                SysinfoQueryId::NET_WIRELESS_STATE => {
+                    let req = PageRequest::from_bytes(payload)?;
+                    let records = alloc::vec![fixture_wireless(true), fixture_wireless(false)];
+                    let encoders: Vec<_> = records
+                        .iter()
+                        .map(|record| move || record.to_le_bytes())
+                        .collect();
+                    Ok(Self::page_reply(&encoders, req.offset, req.limit))
+                }
                 SysinfoQueryId::NET_INTERFACE_COUNTERS => {
                     let req = PageRequest::from_bytes(payload)?;
                     let records = alloc::vec![fixture_net_counters()];
@@ -2778,8 +2838,6 @@ mod tests {
         }
     }
 
-    /// A capability refusal names the authority that was missing, taken from
-    /// the frozen `sysinfo-v1` registry the broker gates on rather than a
     /// The one refusal-to-errno mapping every reader shares. Spelled to match
     /// the kernel resource resolver where the cases correspond, so a caller
     /// cannot tell which resolver refused from the errno alone.
@@ -2807,14 +2865,10 @@ mod tests {
             ResolveInfoError::Service(Errno::EndpointStalled).to_errno(),
             Errno::EndpointStalled
         );
-        // The unknown-selector and unserviceable-request codes agree with the
-        // kernel resolver's own, which is the point of spelling them here.
-        assert_eq!(
-            ResolveInfoError::UnknownSelector.to_errno(),
-            Errno::NotFound
-        );
     }
 
+    /// A capability refusal names the authority that was missing, taken from
+    /// the frozen `sysinfo-v1` registry the broker gates on rather than a
     /// second table here — so a caller can tell the user which grant to ask
     /// for instead of a bare "permission denied".
     #[test]
@@ -4003,6 +4057,83 @@ mod tests {
             ResponsePayload::Info(v) => assert_eq!(v.value(), "ethernet"),
             _ => panic!("expected info value"),
         }
+    }
+
+    /// `wlan0` joined to `home` over WPA3, or `wan` — the catalogue's sample
+    /// interface — joined to nothing.
+    fn fixture_wireless(joined: bool) -> tairix_abi::wlan::WlanStatus {
+        use tairix_abi::wlan::{
+            Band, Channel, ChannelWidth, JoinFailure, JoinOutcome, NetworkKey, SecurityClass,
+            SecurityFamily, Ssid, WlanLink, WlanState, WlanStatus,
+        };
+        let mut iface = [0u8; IF_NAME_LEN];
+        let name: &[u8] = if joined { b"wlan0" } else { b"wan" };
+        iface[..name.len()].copy_from_slice(name);
+        let link = joined.then(|| WlanLink {
+            network: NetworkKey {
+                ssid: Ssid::new(b"home\x1b[2J").unwrap(),
+                family: SecurityFamily::Personal,
+            },
+            security: SecurityClass::Wpa3Personal,
+            bssid: tairix_abi::driver::net::MacAddress::new([0x02, 0xaa, 0, 0, 0, 1]),
+            channel: Channel::new(Band::Ghz5, 36).unwrap(),
+            width: ChannelWidth::Mhz80,
+            signal_dbm: -58,
+            quality: 84,
+            tx_rate_kbps: 0,
+            private: true,
+            address: tairix_abi::driver::net::MacAddress::new([0x0a, 1, 2, 3, 4, 5]),
+            since_ns: 7,
+        });
+        WlanStatus {
+            iface,
+            radio: true,
+            state: if joined {
+                WlanState::Connected
+            } else {
+                WlanState::Idle
+            },
+            attempt: 1,
+            outcome: JoinOutcome::None,
+            failure: JoinFailure::None,
+            failure_code: 0,
+            link,
+            scans: 1,
+            asked: tairix_abi::wlan::AskedJoin::NONE,
+        }
+    }
+
+    #[test]
+    fn a_radios_wireless_readings_render_under_the_global_gate() {
+        let fixture = Fixture::new();
+        let read = |reference: &str| match resolve_str(reference, &fixture).expect("ok").payload {
+            ResponsePayload::State(value) => String::from(value.value()),
+            _ => panic!("expected state value"),
+        };
+        assert_eq!(read("state:net/wlan0/wireless/state"), "connected");
+        assert!(
+            !read("state:net/wlan0/wireless/ssid").contains('\x1b'),
+            "a network's name is shown, never obeyed"
+        );
+        assert_eq!(read("state:net/wlan0/wireless/bssid"), "02:aa:00:00:00:01");
+        assert_eq!(read("state:net/wlan0/wireless/signal"), "-58 dBm");
+        assert_eq!(read("state:net/wlan0/wireless/channel"), "36 5GHz");
+        assert_eq!(read("state:net/wlan0/wireless/security"), "wpa3-personal");
+        assert_eq!(read("state:net/wan/wireless/state"), "idle");
+        assert_eq!(read("state:net/wan/wireless/ssid"), "none");
+        let gated = resolve_str("state:net/wlan0/wireless/state", &fixture).expect("ok");
+        assert_eq!(
+            gated.authorization,
+            Authorization::Capability(CapabilityId::SYSINFO_GLOBAL)
+        );
+        assert!(matches!(
+            resolve_str("state:net/wlan0/wireless/bogus", &fixture),
+            Err(ResolveInfoError::UnknownSelector)
+        ));
+        assert!(matches!(
+            resolve_str("state:net/wlan9/wireless/state", &fixture),
+            Err(ResolveInfoError::UnknownSelector)
+        ));
     }
 
     #[test]

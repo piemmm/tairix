@@ -71,9 +71,10 @@ pub const TARGETS: &[Target] = &[
         dir: "lib/abi",
         harness: "loom",
         build: Build::SwappedAtomics,
-        description: "the shared PCM ring's release/acquire publication, which \
-                      a total-store-ordered host would pass with both orderings \
-                      downgraded to Relaxed",
+        description: "the shared PCM and frame rings' release/acquire publication, \
+                      which a total-store-ordered host would pass with both \
+                      orderings downgraded to Relaxed, and a frame taken past \
+                      the stale ones shed ahead of it",
     },
     Target {
         package: "tairix-kernel-sched-api",
@@ -119,6 +120,19 @@ pub const TARGETS: &[Target] = &[
                       whose await is abandoned as it lands reaches the reapers \
                       either way; and a wait for budget never sleeps through \
                       the release it waits for",
+    },
+    Target {
+        package: "tairix-kernel-irq",
+        dir: "kernel/irq",
+        harness: "loom",
+        build: Build::SwappedAtomics,
+        description: "a line a kernel service shares with a driver: two sharers \
+                      coming back at once bring the line back, a silence \
+                      racing its driver's take is told once and keeps the \
+                      count of silenced sharers true, a fire landing as the \
+                      service settles is judged by its own instant, and a \
+                      service going idle as its driver comes back brings the \
+                      line back",
     },
     Target {
         package: "tairix-kernel-sched-mlfq",

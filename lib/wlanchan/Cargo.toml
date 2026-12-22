@@ -1,0 +1,30 @@
+[package]
+name = "tairix-wlanchan"
+description = "TAIRiX Wi-Fi radio channel, driver side (`lib/wlanchan`): the `wlanchan-v1` server every radio driver links — admission of the wireless service's attached instance, the requests dispatched to the driver's radio, the bounded table of BSSes heard, and the events owed to the service, held and folded while its port has no room (`plans/WIRELESS.md` W8)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The channel's one wire definition and the wireless service's identity.
+tairix-abi = { path = "../abi", version = "=0.0.0" }
+# The doubling count of events the service never got.
+tairix-log = { path = "../log", version = "=0.0.0" }
+
+# The serve loop is a freestanding driver-process path, linked only for the
+# bare-metal targets a driver binary is built for.
+[target.'cfg(target_os = "none")'.dependencies]
+# The frame channel the loop serves beside the control channel.
+tairix-netchan = { path = "../netchan", version = "=0.0.0" }
+# The vocabulary a driver ends with, its channel binding and publication.
+tairix-drvrt = { path = "../drvrt", version = "=0.0.0" }
+# The userland runtime's call, send, wait-set and clock wrappers.
+tairix-rt = { path = "../rt", version = "=0.0.0" }
+# The erasure of what a call carried: keys, passwords, handshake frames.
+tairix-util = { path = "../util", version = "=0.0.0" }

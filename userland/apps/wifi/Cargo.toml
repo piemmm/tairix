@@ -1,0 +1,47 @@
+[package]
+name = "tairix-wifi"
+description = "TAIRiX `wifi`: the machine's Wi-Fi from a terminal (plans/WIRELESS.md W10). Shows each radio's connection, scans for networks and lists those in range, joins one with its passphrase asked with echo off or read from a file only its owner may read and says how the join ended, leaves it, and lists, forgets and changes the remembered networks, through the wireless service, which decides who may."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# The `Run` binary's freestanding userland runtime is an optional, on-by-default
+# build feature, so host tooling builds only the engine library and never
+# `tairix-rt`'s `_start`, allocator or panic handler.
+[features]
+default = ["program"]
+program = ["dep:tairix-rt"]
+
+[[bin]]
+name = "tairix-wifi-run"
+path = "src/run.rs"
+
+[dependencies]
+# The wlan-v1 vocabulary, the bounds a join and a scan settle within, and the
+# advisory record.
+tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
+# The one client of the wireless service: its requests, its refusals' and
+# failures' words, and the one spelling of a network's name.
+tairix-wlanclient = { path = "../../../lib/wlanclient", version = "=0.0.0" }
+# The bundle's own help, rendered by the one help engine.
+tairix-help = { path = "../../../lib/help", version = "=0.0.0" }
+# The option reader, the output seam, quoting, and the erased buffers a
+# passphrase is held in.
+tairix-util = { path = "../../../lib/util", version = "=0.0.0" }
+
+# The freestanding `Run` binary alone links the runtime and the live seams:
+# the wireless service's transport, the notice wait, the terminal and the
+# bundle's own help source.
+[target.'cfg(target_os = "none")'.dependencies]
+tairix-rt = { path = "../../../lib/rt", version = "=0.0.0", optional = true }
+tairix-wlanclient = { path = "../../../lib/wlanclient", version = "=0.0.0", features = ["program"] }
+tairix-help = { path = "../../../lib/help", version = "=0.0.0", features = ["rt"] }
+
+[build-dependencies]
+tairix-buildcfg = { path = "../../../lib/buildcfg", version = "=0.0.0", features = ["std"] }

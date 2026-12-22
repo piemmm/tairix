@@ -70,6 +70,7 @@ const NUM_CAP_REVOKE: u64 = SyscallNumber::CAP_REVOKE.as_u16() as u64;
 const NUM_CLOCK_GET: u64 = SyscallNumber::CLOCK_GET.as_u16() as u64;
 const NUM_IRQ_BIND: u64 = SyscallNumber::IRQ_BIND.as_u16() as u64;
 const NUM_IRQ_WAIT: u64 = SyscallNumber::IRQ_WAIT.as_u16() as u64;
+const NUM_IRQ_REARM: u64 = SyscallNumber::IRQ_REARM.as_u16() as u64;
 const NUM_RANDOM_GET: u64 = SyscallNumber::RANDOM_GET.as_u16() as u64;
 const NUM_STREAM_WRITE: u64 = SyscallNumber::STREAM_WRITE.as_u16() as u64;
 const NUM_STREAM_READ: u64 = SyscallNumber::STREAM_READ.as_u16() as u64;
@@ -811,6 +812,15 @@ pub extern "C" fn sys_irq_bind(line: u32) -> u64 {
 pub extern "C" fn sys_irq_wait(handle: u64, timeout_ns: u64) -> i32 {
     // SAFETY: see `sys_yield`.
     unsafe { ret_i32(raw_syscall(NUM_IRQ_WAIT, [handle, timeout_ns, 0, 0, 0, 0])) }
+}
+
+/// `irq_rearm`: arm the interrupt bound to `handle` for its next fire without
+/// waiting (`SyscallNumber::IRQ_REARM`). Returns a `TAIRIX_E_*` code.
+#[must_use]
+#[export_name = "tairix_sys_irq_rearm"]
+pub extern "C" fn sys_irq_rearm(handle: u64) -> i32 {
+    // SAFETY: see `sys_yield`.
+    unsafe { ret_i32(raw_syscall(NUM_IRQ_REARM, [handle, 0, 0, 0, 0, 0])) }
 }
 
 /// `cpufreq_bind`: take the machine's CPU frequency mechanism role over the
@@ -4699,6 +4709,7 @@ mod tests {
         (NUM_CLOCK_GET, "clock_get", 0),
         (NUM_IRQ_BIND, "irq_bind", 1),
         (NUM_IRQ_WAIT, "irq_wait", 2),
+        (NUM_IRQ_REARM, "irq_rearm", 1),
         (NUM_RANDOM_GET, "random_get", 3),
         (NUM_STREAM_WRITE, "stream_write", 3),
         (NUM_SPAWN, "spawn", 6),

@@ -312,6 +312,18 @@ impl Bond {
         }
     }
 
+    /// Whether member `id` carries the bond's traffic now, both ways: the
+    /// active member in [`BondMode::ActiveBackup`], whose backups hear only
+    /// copies of what a switch floods to every port, and any eligible member
+    /// in [`BondMode::Balance`].
+    #[must_use]
+    pub fn carries(&self, id: MemberId) -> bool {
+        match self.mode {
+            BondMode::ActiveBackup => self.active == Some(id),
+            BondMode::Balance => self.ring.contains(&id),
+        }
+    }
+
     /// The single active member in [`BondMode::ActiveBackup`], for the
     /// `state:net/<bond>/active-member` observability read. `None` in
     /// [`BondMode::Balance`] (which has no single active member — read the

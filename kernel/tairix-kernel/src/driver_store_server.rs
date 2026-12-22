@@ -32,12 +32,16 @@
 //! every capability and check stays in `kernel/core` behind the
 //! [`SystemFileService`] delegation.
 
+use core::cell::RefCell;
 use core::convert::Infallible;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use tairix_abi::driver::filesystem::{FilesystemRead, FilesystemSecurity};
+use tairix_abi::driver::firmware::{
+    self, FirmwareRead, DRIVER_FIRMWARE_ENDPOINT, FIRMWARE_MAX_REPLY, FIRMWARE_MAX_REQUEST,
+};
 use tairix_abi::driver_store::{self, StoreRequest, DRIVER_STORE_ENDPOINT, MAX_REQUEST_LEN};
 use tairix_abi::hwtree::HwResource;
 use tairix_abi::Errno;
@@ -48,7 +52,7 @@ use tairix_drvhost::store::{scan_store, DriverStore};
 use tairix_kernel_core::{CooperativeYield, HwDriverTree, SYSTEM_VOLUME_STORE_PATH};
 use tairix_kernel_ipc::{CallEndpoint, CallEndpointLimits, EndpointId, RecvCall};
 use tairix_kernel_sec::captable::TaskCapabilities;
-use tairix_log::Sink;
+use tairix_log::{Field, FieldValue, Sink};
 
 use crate::driver_spawn_loader::{DriverProcessSpawn, SpawnDriverLoader};
 use crate::hwtree_store::HwTreeStore;
@@ -112,6 +116,104 @@ pub fn create_driver_store_endpoint<S: Sink + ?Sized>(
         tairix_abi::RLIMIT_INFINITY,
         audit,
     )
+}
+
+/// The firmware endpoint's longest request, a fixed protocol bound far below
+/// `u32::MAX`.
+#[allow(clippy::cast_possible_truncation)] // A protocol constant of a few dozen bytes.
+const FIRMWARE_ENDPOINT_MAX_REQUEST: u32 = FIRMWARE_MAX_REQUEST as u32;
+
+/// The firmware endpoint's longest reply, a fixed protocol bound far below
+/// `u32::MAX`.
+#[allow(clippy::cast_possible_truncation)] // A protocol constant of some tens of KiB.
+const FIRMWARE_ENDPOINT_MAX_REPLY: u32 = FIRMWARE_MAX_REPLY as u32;
+
+/// Calls one driver may hold outstanding at the firmware endpoint: it reads
+/// one chunk at a time.
+pub const FIRMWARE_CALLER_DEPTH: usize = 2;
+
+/// Create the firmware endpoint ([`DRIVER_FIRMWARE_ENDPOINT`]), restricted
+/// to the holders of its grant: the store grants it only to a driver it
+/// loads from a bundle carrying firmware.
+///
+/// # Errors
+///
+/// The [`Errno`] from [`CallEndpoint::create`] if `creator` lacks the bind
+/// authority (fail closed).
+pub fn create_firmware_endpoint<S: Sink + ?Sized>(
+    creator: &TaskCapabilities,
+    audit: &S,
+) -> Result<CallEndpoint, Errno> {
+    let mut required_send = CapabilitySet::empty();
+    required_send.insert(tairix_abi::CapabilityId::IPC_ENDPOINT);
+    CallEndpoint::create(
+        EndpointId(DRIVER_FIRMWARE_ENDPOINT),
+        creator,
+        required_send,
+        CapabilitySet::empty(),
+        CallEndpointLimits {
+            max_request: FIRMWARE_ENDPOINT_MAX_REQUEST,
+            max_reply: FIRMWARE_ENDPOINT_MAX_REPLY,
+            per_sender: FIRMWARE_CALLER_DEPTH,
+        },
+        tairix_abi::RLIMIT_INFINITY,
+        audit,
+    )
+}
+
+/// Which bundle each driver the store loaded from a bundle carrying firmware
+/// runs, one entry per node and one per process. A reload of a node replaces
+/// its entry, an unload forgets the driver, and each load of a bundle
+/// carrying firmware first drops the entries of nodes the tree no longer
+/// holds, so the record never outgrows the live tree however often a device
+/// comes and goes. A process recorded drops any entry an ended process of the
+/// same id left unforgotten, so a reused id is never served another bundle.
+#[derive(Default)]
+pub struct FirmwareLoads(RefCell<Vec<FirmwareLoad>>);
+
+/// One driver loaded with firmware.
+#[derive(Copy, Clone)]
+struct FirmwareLoad {
+    node: u32,
+    process: u64,
+    bundle: u32,
+}
+
+impl FirmwareLoads {
+    /// Make room to record one more load, before the driver it would record
+    /// exists, dropping the loads of nodes that are not `live`.
+    fn reserve(&self, live: impl Fn(u32) -> bool) -> Result<(), Errno> {
+        let mut loads = self.0.borrow_mut();
+        loads.retain(|load| live(load.node));
+        loads.try_reserve(1).map_err(|_| Errno::OutOfMemory)
+    }
+
+    /// Record that `process` runs `bundle`, loaded for `node`; room was made
+    /// first ([`Self::reserve`]).
+    fn record(&self, node: u32, process: u64, bundle: u32) {
+        let mut loads = self.0.borrow_mut();
+        loads.retain(|load| load.node != node && load.process != process);
+        loads.push(FirmwareLoad {
+            node,
+            process,
+            bundle,
+        });
+    }
+
+    /// Forget the driver `process`, which is being unloaded.
+    fn forget(&self, process: u64) {
+        self.0.borrow_mut().retain(|load| load.process != process);
+    }
+
+    /// The bundle the store loaded `process` from, where that bundle carries
+    /// firmware.
+    fn bundle_of(&self, process: u64) -> Option<u32> {
+        self.0
+            .borrow()
+            .iter()
+            .find(|load| load.process == process)
+            .map(|load| load.bundle)
+    }
 }
 
 /// Resolves a matched hardware-tree `node_id` to the resource grants the
@@ -203,6 +305,7 @@ pub fn build_reply<F>(
     service: &SystemFileService<'_, F>,
     ctx: &StoreServeContext<'_>,
     store: &DriverStore,
+    firmware: &FirmwareLoads,
     request: &[u8],
     audit: &dyn Sink,
 ) -> Vec<u8>
@@ -210,7 +313,7 @@ where
     F: FilesystemRead + FilesystemSecurity + ?Sized,
 {
     let mut buf = alloc::vec![0u8; DRIVER_STORE_MAX_REPLY as usize];
-    let written = encode_reply_into(&mut buf, service, ctx, store, request, audit);
+    let written = encode_reply_into(&mut buf, service, ctx, store, firmware, request, audit);
     buf.truncate(written);
     buf
 }
@@ -226,6 +329,7 @@ fn encode_reply_into<F>(
     service: &SystemFileService<'_, F>,
     ctx: &StoreServeContext<'_>,
     store: &DriverStore,
+    firmware: &FirmwareLoads,
     request: &[u8],
     audit: &dyn Sink,
 ) -> usize
@@ -236,9 +340,13 @@ where
         Err(err) => driver_store::encode_error_reply(buf, err),
         Ok(StoreRequest::Catalogue) => catalogue_reply(buf, store),
         Ok(StoreRequest::Load { bundle_id, node_id }) => {
-            load_reply(buf, service, ctx, store, bundle_id, node_id, audit)
+            let matched = Matched { bundle_id, node_id };
+            load_reply(buf, service, ctx, store, firmware, matched, audit)
         }
-        Ok(StoreRequest::Unload { handle }) => unload_reply(buf, ctx, handle),
+        Ok(StoreRequest::Unload { handle }) => {
+            firmware.forget(handle);
+            unload_reply(buf, ctx, handle)
+        }
         Ok(StoreRequest::ReadConfig { which }) => config_reply(buf, service, which),
     };
     result.unwrap_or_else(|err| {
@@ -309,14 +417,14 @@ fn load_reply<F>(
     service: &SystemFileService<'_, F>,
     ctx: &StoreServeContext<'_>,
     store: &DriverStore,
-    bundle_id: u32,
-    node_id: u32,
+    firmware: &FirmwareLoads,
+    matched: Matched,
     audit: &dyn Sink,
 ) -> Result<usize, Errno>
 where
     F: FilesystemRead + FilesystemSecurity + ?Sized,
 {
-    match load_matched_driver(service, ctx, store, bundle_id, node_id, audit) {
+    match load_matched_driver(service, ctx, store, firmware, matched, audit) {
         Ok(handle) => driver_store::encode_load_reply(buf, handle),
         Err(err) => driver_store::encode_error_reply(buf, err),
     }
@@ -356,8 +464,8 @@ fn load_matched_driver<F>(
     service: &SystemFileService<'_, F>,
     ctx: &StoreServeContext<'_>,
     store: &DriverStore,
-    bundle_id: u32,
-    node_id: u32,
+    firmware: &FirmwareLoads,
+    Matched { bundle_id, node_id }: Matched,
     audit: &dyn Sink,
 ) -> Result<u64, Errno>
 where
@@ -371,10 +479,18 @@ where
     // inventory (not a boot snapshot) is what lets a node a user-space bus
     // driver published at runtime through `hw_emit_node` be loaded the moment
     // it appears. A node no longer in the tree fails closed.
-    let resources = ctx
+    let mut resources = ctx
         .nodes
         .resolve_resources(node_id)
         .ok_or(Errno::DeviceOffline)?;
+    // A bundle carrying firmware gives its driver the firmware endpoint, and
+    // the record of which bundle it runs is room made before it exists.
+    let carries_firmware = service.has_firmware(driver.path());
+    if carries_firmware {
+        firmware.reserve(|node| ctx.nodes.is_live(node))?;
+        resources.try_reserve(1).map_err(|_| Errno::OutOfMemory)?;
+        resources.push(HwResource::endpoint(DRIVER_FIRMWARE_ENDPOINT));
+    }
     // Thread the matched node's id into the loader so the kernel records it
     // against the spawned driver: a child the driver later publishes through
     // `hw_emit_node` is parented under *this* node, and the driver cannot
@@ -388,7 +504,135 @@ where
     let mut loader =
         SpawnDriverLoader::new(ctx.trusted, service, audit, ctx.spawn, &[], Some(node));
     let handle = loader.load(driver.path(), &resources, &ctx.caps)?;
+    if carries_firmware {
+        firmware.record(node_id, handle.as_u64(), bundle_id);
+    }
     Ok(handle.as_u64())
+}
+
+/// A store bundle and the hardware-tree node it was matched for.
+#[derive(Copy, Clone)]
+struct Matched {
+    bundle_id: u32,
+    node_id: u32,
+}
+
+/// Drain at most one read from the firmware `endpoint` and answer it from
+/// the caller's own bundle, returning `true` if one was served.
+pub fn serve_firmware<F>(
+    service: &SystemFileService<'_, F>,
+    store: &DriverStore,
+    firmware: &FirmwareLoads,
+    scratch: &mut Vec<u8>,
+    endpoint: &CallEndpoint,
+    audit: &dyn Sink,
+) -> bool
+where
+    F: FilesystemRead + FilesystemSecurity + ?Sized,
+{
+    let RecvCall::Received(call) = endpoint.recv_call(usize::MAX) else {
+        return false;
+    };
+    let refusal;
+    let reply: &[u8] = match firmware_reply(
+        service,
+        store,
+        firmware,
+        call.sender,
+        &call.request,
+        scratch,
+    ) {
+        Ok(()) => {
+            if let Ok(read) = FirmwareRead::decode(&call.request) {
+                if read.offset == 0 {
+                    audit_firmware(audit, call.sender, Ok(read.name));
+                }
+            }
+            scratch
+        }
+        Err(err) => {
+            audit_firmware(audit, call.sender, Err(err));
+            refusal = tairix_abi::reply::encode_status_reply(Err(err));
+            &refusal
+        }
+    };
+    if let Ok(woken) = endpoint.reply_with(call, reply, audit) {
+        tairix_kernel_core::call_woken(&woken);
+    }
+    true
+}
+
+/// Record that the store served `process` the start of the firmware file
+/// it names, or refused it a read.
+fn audit_firmware(audit: &dyn Sink, process: u64, outcome: Result<&str, Errno>) {
+    let (event, level, detail) = match outcome {
+        Ok(name) => (
+            tairix_kernel_core::AuditEvent::DriverFirmwareRead,
+            tairix_log::Level::Info,
+            Field {
+                key: "name",
+                value: FieldValue::Str(name),
+            },
+        ),
+        Err(errno) => (
+            tairix_kernel_core::AuditEvent::DriverFirmwareRefused,
+            tairix_log::Level::Warn,
+            Field {
+                key: "errno",
+                value: FieldValue::SignedInt(i64::from(errno.as_i32())),
+            },
+        ),
+    };
+    tairix_log::log(
+        audit,
+        &tairix_log::Event {
+            level,
+            id: event.id(),
+            message: event.message(),
+            fields: &[
+                Field {
+                    key: "process",
+                    value: FieldValue::UnsignedInt(process),
+                },
+                detail,
+            ],
+        },
+    );
+}
+
+/// Answer the firmware read `request` posted by process `sender` into
+/// `reply`, kept between reads so a read allocates nothing once the first
+/// has: part of a file of the bundle the store loaded `sender` from. A sender
+/// the store loaded from no bundle carrying firmware reads nothing.
+///
+/// # Errors
+///
+/// [`Errno::PermissionDenied`] for a sender loaded with no firmware, or the
+/// refusal of the request or the read.
+pub fn firmware_reply<F>(
+    service: &SystemFileService<'_, F>,
+    store: &DriverStore,
+    firmware: &FirmwareLoads,
+    sender: u64,
+    request: &[u8],
+    reply: &mut Vec<u8>,
+) -> Result<(), Errno>
+where
+    F: FilesystemRead + FilesystemSecurity + ?Sized,
+{
+    let read = FirmwareRead::decode(request)?;
+    let bundle = firmware.bundle_of(sender).ok_or(Errno::PermissionDenied)?;
+    let driver = usize::try_from(bundle)
+        .ok()
+        .and_then(|index| store.drivers().get(index))
+        .ok_or(Errno::NotFound)?;
+    reply.clear();
+    reply
+        .try_reserve_exact(firmware::READ_REPLY_HEADER_LEN + read.len as usize)
+        .map_err(|_| Errno::OutOfMemory)?;
+    reply.resize(firmware::READ_REPLY_HEADER_LEN, 0);
+    let size = service.read_firmware(driver.path(), read.name, read.offset, read.len, reply)?;
+    firmware::encode_read_reply(reply, size)
 }
 
 /// Run [`scan_store`] over the mounted `/System` store reachable through
@@ -425,6 +669,7 @@ pub fn serve_pending<F>(
     service: &SystemFileService<'_, F>,
     ctx: &StoreServeContext<'_>,
     store: &DriverStore,
+    firmware: &FirmwareLoads,
     endpoint: &CallEndpoint,
     audit: &dyn Sink,
 ) -> bool
@@ -437,7 +682,7 @@ where
     let RecvCall::Received(call) = endpoint.recv_call(usize::MAX) else {
         return false;
     };
-    let reply = build_reply(service, ctx, store, &call.request, audit);
+    let reply = build_reply(service, ctx, store, firmware, &call.request, audit);
     // The answer is written into the room the call came in, so it needs no
     // memory. A refusal (oversize / unknown ticket) is itself fail-closed and
     // audited inside the endpoint; the affected caller's own poll then
@@ -504,8 +749,21 @@ pub fn serve_system_store(
         create_driver_store_endpoint(binder, audit)
             .map_err(|_| "driver-store: could not bind the driver-store endpoint")?,
     );
-    tairix_kernel_core::callreg::register(endpoint.clone(), audit)
-        .map_err(|_| "driver-store: driver-store endpoint id already bound")?;
+    let firmware_endpoint = Arc::new(
+        create_firmware_endpoint(binder, audit)
+            .map_err(|_| "driver-store: could not bind the firmware endpoint")?,
+    );
+    // Only a driver the store loads holds the firmware endpoint's grant, so
+    // it goes first: a store endpoint left bound by a refusal would be
+    // answered by nothing.
+    tairix_kernel_core::callreg::register(firmware_endpoint.clone(), audit)
+        .map_err(|_| "driver-store: firmware endpoint id already bound")?;
+    if tairix_kernel_core::callreg::register(endpoint.clone(), audit).is_err() {
+        tairix_kernel_core::callreg::unregister(firmware_endpoint.id());
+        return Err("driver-store: driver-store endpoint id already bound");
+    }
+    let firmware = FirmwareLoads::default();
+    let mut firmware_scratch = Vec::new();
     // The driver store is now reachable. Wake any reactive observer parked
     // on `hw_tree_wait` (the user-space `devmgr`) so it re-attempts its
     // catalogue fetch: the endpoint binds *after* the boot tree settles, so
@@ -520,21 +778,32 @@ pub fn serve_system_store(
     // again (the per-request full re-scan this replaces
     // turned each driver load into an O(bundles) re-read).
     let store = scan_store_view(&service, audit);
-    // Filed once for the server's life, under the endpoint's key, so a
+    // Filed once for the server's life, under each endpoint's key, so a
     // request posted between an empty drain and the park still finds it and
     // no park asks the heap again. Refused, or with no published id, it parks
     // bare: the dispatch loop's wait-for-interrupt re-step still re-runs the
     // body.
     if let Some(task) = crate::unlock_service::store_service_task() {
-        let key = tairix_kernel_core::endpoint_key(endpoint.id().0);
-        let _ = tairix_kernel_core::SERVE_WAITQ.register_keyed(
-            key,
-            task,
-            tairix_kernel_core::NO_DEADLINE,
-        );
+        for id in [endpoint.id().0, firmware_endpoint.id().0] {
+            let key = tairix_kernel_core::endpoint_key(id);
+            let _ = tairix_kernel_core::SERVE_WAITQ.register_keyed(
+                key,
+                task,
+                tairix_kernel_core::NO_DEADLINE,
+            );
+        }
     }
     loop {
-        if serve_pending(&service, ctx, &store, &endpoint, audit) {
+        let stored = serve_pending(&service, ctx, &store, &firmware, &endpoint, audit);
+        let read = serve_firmware(
+            &service,
+            &store,
+            &firmware,
+            &mut firmware_scratch,
+            &firmware_endpoint,
+            audit,
+        );
+        if stored || read {
             // One request is one unit of work, and the gap before the next is
             // this loop's safe boundary: a caller keeping the queue full must
             // not keep the dispatcher from the turns it is owed.
@@ -661,13 +930,15 @@ mod tests {
             _args: &[&[u8]],
             node: Option<tairix_kernel_core::DriverNode<'_>>,
         ) -> Result<u64, Errno> {
-            self.calls.borrow_mut().push((
+            let mut calls = self.calls.borrow_mut();
+            let pid = 0x4242 + u64::try_from(calls.len()).expect("few spawns");
+            calls.push((
                 rxe.to_vec(),
                 granted,
                 grants.to_vec(),
                 node.map(|node| (node.id, node.tree.is_live(node.id))),
             ));
-            Ok(0x4242)
+            Ok(pid)
         }
 
         fn terminate_driver(&self, handle: u64) -> Result<(), Errno> {
@@ -718,10 +989,10 @@ mod tests {
         set
     }
 
-    /// A keyboard node (id 2) keyed by `key`, carrying the MMIO + DMA grants
-    /// a matched driver receives.
-    fn keyboard_node(key: HwMatchKey) -> HwNode {
-        let mut node = HwNode::new(2, 1, HwDeviceClass::Input);
+    /// A keyboard node `id` keyed by `key`, carrying the MMIO + DMA grants a
+    /// matched driver receives.
+    fn keyboard_node(id: u32, key: HwMatchKey) -> HwNode {
+        let mut node = HwNode::new(id, 1, HwDeviceClass::Input);
         node.push_match_key(key).expect("key fits");
         node.push_resource(HwResource::mmio(0x0a00_0000, 0x200))
             .expect("mmio fits");
@@ -735,9 +1006,13 @@ mod tests {
     }
 
     fn tree_with(key: HwMatchKey) -> [HwNode; 2] {
+        tree_of(2, key)
+    }
+
+    fn tree_of(id: u32, key: HwMatchKey) -> [HwNode; 2] {
         [
             HwNode::new(1, HW_NODE_ROOT, HwDeviceClass::Root),
-            keyboard_node(key),
+            keyboard_node(id, key),
         ]
     }
 
@@ -796,7 +1071,14 @@ mod tests {
         let store = store_of(service);
         let mut req = [0u8; 8];
         let n = StoreRequest::Catalogue.encode(&mut req).expect("encode");
-        build_reply(service, ctx, &store, &req[..n], &NullSink)
+        build_reply(
+            service,
+            ctx,
+            &store,
+            &FirmwareLoads::default(),
+            &req[..n],
+            &NullSink,
+        )
     }
 
     #[test]
@@ -806,11 +1088,11 @@ mod tests {
         let sk = signing_key();
         let mut fs = MockRootFs::new();
         fs.add_file(
-            "/System/Drivers/kbd",
+            "/System/Drivers/input/kbd/Run",
             &build_signed_bundle(&sk, &[CapabilityId::MMIO_MAP], &kbd_keys, b"kbd"),
         );
         fs.add_file(
-            "/System/Drivers/blk",
+            "/System/Drivers/storage/blk/Run",
             &build_signed_bundle(&sk, &[], &blk_keys, b"blk"),
         );
         let service = SystemFileService::open(&mut fs, "/System/Drivers").expect("mount");
@@ -845,10 +1127,10 @@ mod tests {
         let sk = signing_key();
         let mut fs = MockRootFs::new();
         fs.add_file(
-            "/System/Drivers/good",
+            "/System/Drivers/input/good/Run",
             &build_signed_bundle(&sk, &[], &keys, b"ok"),
         );
-        fs.add_file("/System/Drivers/bad", b"not-a-bundle");
+        fs.add_file("/System/Drivers/input/bad/Run", b"not-a-bundle");
         let service = SystemFileService::open(&mut fs, "/System/Drivers").expect("mount");
         let spawn = NoSpawn;
         let nodes = SliceNodes(&[]);
@@ -865,7 +1147,7 @@ mod tests {
         let sk = signing_key();
         let mut fs = MockRootFs::new();
         fs.add_file(
-            "/System/Drivers/usb_hid",
+            "/System/Drivers/input/usb_hid/Run",
             &build_signed_bundle(&sk, &[CapabilityId::MMIO_MAP], &keys, payload),
         );
         let service = SystemFileService::open(&mut fs, "/System/Drivers").expect("mount");
@@ -883,7 +1165,14 @@ mod tests {
         };
         let mut rbuf = [0u8; LOAD_REQUEST_LEN];
         let n = req.encode(&mut rbuf).expect("encode");
-        let reply = build_reply(&service, &serve_ctx, &store, &rbuf[..n], &NullSink);
+        let reply = build_reply(
+            &service,
+            &serve_ctx,
+            &store,
+            &FirmwareLoads::default(),
+            &rbuf[..n],
+            &NullSink,
+        );
         // The reply carries the spawned driver's process id as its handle —
         // the unique, teardown-resolvable identity. It must be the recording
         // spawn's pid, not the driver host's per-instance counter (which is
@@ -935,7 +1224,7 @@ mod tests {
         let sk = signing_key();
         let mut fs = MockRootFs::new();
         fs.add_file(
-            "/System/Drivers/usb_hid",
+            "/System/Drivers/input/usb_hid/Run",
             &build_signed_bundle(&sk, &[CapabilityId::MMIO_MAP], &keys, payload),
         );
         let service = SystemFileService::open(&mut fs, "/System/Drivers").expect("mount");
@@ -977,7 +1266,14 @@ mod tests {
         };
         let mut rbuf = [0u8; LOAD_REQUEST_LEN];
         let n = req.encode(&mut rbuf).expect("encode");
-        let reply = build_reply(&service, &serve_ctx, &store, &rbuf[..n], &NullSink);
+        let reply = build_reply(
+            &service,
+            &serve_ctx,
+            &store,
+            &FirmwareLoads::default(),
+            &rbuf[..n],
+            &NullSink,
+        );
         let handle = decode_load_reply(&reply)
             .expect("a node emitted after the scan still resolves against the live tree");
         assert_ne!(handle, 0, "the runtime-emitted node loads");
@@ -1006,7 +1302,7 @@ mod tests {
         let sk = signing_key();
         let mut fs = MockRootFs::new();
         fs.add_file(
-            "/System/Drivers/usb_hid",
+            "/System/Drivers/input/usb_hid/Run",
             &build_signed_bundle(&sk, &[CapabilityId::MMIO_MAP], &keys, b"x"),
         );
         let service = SystemFileService::open(&mut fs, "/System/Drivers").expect("mount");
@@ -1023,7 +1319,14 @@ mod tests {
         };
         let mut rbuf = [0u8; LOAD_REQUEST_LEN];
         let n = req.encode(&mut rbuf).expect("encode");
-        let reply = build_reply(&service, &serve_ctx, &store, &rbuf[..n], &NullSink);
+        let reply = build_reply(
+            &service,
+            &serve_ctx,
+            &store,
+            &FirmwareLoads::default(),
+            &rbuf[..n],
+            &NullSink,
+        );
         assert_eq!(reply_status(&reply), Err(Errno::NotFound));
     }
 
@@ -1034,7 +1337,7 @@ mod tests {
         let sk = signing_key();
         let mut fs = MockRootFs::new();
         fs.add_file(
-            "/System/Drivers/usb_hid",
+            "/System/Drivers/input/usb_hid/Run",
             &build_signed_bundle(&sk, &[CapabilityId::MMIO_MAP], &keys, b"x"),
         );
         let service = SystemFileService::open(&mut fs, "/System/Drivers").expect("mount");
@@ -1051,7 +1354,14 @@ mod tests {
         };
         let mut rbuf = [0u8; LOAD_REQUEST_LEN];
         let n = req.encode(&mut rbuf).expect("encode");
-        let reply = build_reply(&service, &serve_ctx, &store, &rbuf[..n], &NullSink);
+        let reply = build_reply(
+            &service,
+            &serve_ctx,
+            &store,
+            &FirmwareLoads::default(),
+            &rbuf[..n],
+            &NullSink,
+        );
         assert_eq!(reply_status(&reply), Err(Errno::DeviceOffline));
     }
 
@@ -1063,7 +1373,7 @@ mod tests {
         let sk = untrusted_key();
         let mut fs = MockRootFs::new();
         fs.add_file(
-            "/System/Drivers/usb_hid",
+            "/System/Drivers/input/usb_hid/Run",
             &build_signed_bundle(&sk, &[CapabilityId::MMIO_MAP], &keys, b"x"),
         );
         let service = SystemFileService::open(&mut fs, "/System/Drivers").expect("mount");
@@ -1081,7 +1391,14 @@ mod tests {
         };
         let mut rbuf = [0u8; LOAD_REQUEST_LEN];
         let n = req.encode(&mut rbuf).expect("encode");
-        let reply = build_reply(&service, &serve_ctx, &store, &rbuf[..n], &NullSink);
+        let reply = build_reply(
+            &service,
+            &serve_ctx,
+            &store,
+            &FirmwareLoads::default(),
+            &rbuf[..n],
+            &NullSink,
+        );
         assert!(
             reply_status(&reply).is_err(),
             "an untrusted bundle never loads"
@@ -1103,7 +1420,14 @@ mod tests {
         let req = StoreRequest::Unload { handle: 0x4242 };
         let mut rbuf = [0u8; UNLOAD_REQUEST_LEN];
         let n = req.encode(&mut rbuf).expect("encode");
-        let reply = build_reply(&service, &serve_ctx, &store, &rbuf[..n], &NullSink);
+        let reply = build_reply(
+            &service,
+            &serve_ctx,
+            &store,
+            &FirmwareLoads::default(),
+            &rbuf[..n],
+            &NullSink,
+        );
         assert_eq!(decode_unload_reply(&reply), Ok(()));
         assert_eq!(
             spawn.terminations.borrow().as_slice(),
@@ -1129,7 +1453,14 @@ mod tests {
         let req = StoreRequest::Unload { handle: 0 };
         let mut rbuf = [0u8; UNLOAD_REQUEST_LEN];
         let n = req.encode(&mut rbuf).expect("encode");
-        let reply = build_reply(&service, &serve_ctx, &store, &rbuf[..n], &NullSink);
+        let reply = build_reply(
+            &service,
+            &serve_ctx,
+            &store,
+            &FirmwareLoads::default(),
+            &rbuf[..n],
+            &NullSink,
+        );
         assert_eq!(reply_status(&reply), Err(Errno::NotFound));
         assert_eq!(spawn.terminations.borrow().as_slice(), &[0]);
     }
@@ -1143,7 +1474,14 @@ mod tests {
         let store = store_of(&service);
         let serve_ctx = ctx(&[], &spawn, &nodes);
         // Opcode 0xFF is unknown → OutOfRange (decode), surfaced in band.
-        let reply = build_reply(&service, &serve_ctx, &store, &[0xFF], &NullSink);
+        let reply = build_reply(
+            &service,
+            &serve_ctx,
+            &store,
+            &FirmwareLoads::default(),
+            &[0xFF],
+            &NullSink,
+        );
         assert_eq!(reply_status(&reply), Err(Errno::OutOfRange));
     }
 
@@ -1175,8 +1513,9 @@ mod tests {
         // Guard against a leaked binding from an earlier aborted run so the
         // assertion reflects this call alone (the registry is process-global).
         tairix_kernel_core::callreg::unregister(EndpointId(DRIVER_STORE_ENDPOINT));
+        tairix_kernel_core::callreg::unregister(EndpointId(DRIVER_FIRMWARE_ENDPOINT));
 
-        let mut volume = service_with(&[("/System/Drivers/usb_hid", b"BUNDLE")]);
+        let mut volume = service_with(&[("/System/Drivers/input/usb_hid/Run", b"BUNDLE")]);
         // A binder holding no capabilities — in particular not
         // `IPC_BIND_PRIVILEGED` — may not bind a restricted-sender endpoint.
         let binder = TaskCapabilities::derive(
@@ -1199,9 +1538,328 @@ mod tests {
             err,
             "driver-store: could not bind the driver-store endpoint"
         );
-        assert!(
-            !tairix_kernel_core::callreg::contains(EndpointId(DRIVER_STORE_ENDPOINT)),
-            "a refused bind must leave the registry untouched"
+        for id in [DRIVER_STORE_ENDPOINT, DRIVER_FIRMWARE_ENDPOINT] {
+            assert!(
+                !tairix_kernel_core::callreg::contains(EndpointId(id)),
+                "a refused bind must leave the registry untouched"
+            );
+        }
+    }
+
+    const RADIO: &str = "/System/Drivers/network/radio/Run";
+    const KEYBOARD: &str = "/System/Drivers/input/kbd/Run";
+
+    /// A store holding a radio bundle that carries firmware and a keyboard
+    /// bundle that does not, both binding `key`.
+    fn radio_store(sk: &Ed25519SecretKey, key: HwMatchKey) -> MockRootFs {
+        let keys = [DriverBindKey::new(5, key)];
+        let mut fs = MockRootFs::new();
+        fs.add_file(
+            RADIO,
+            &build_signed_bundle(sk, &[CapabilityId::MMIO_MAP], &keys, b"radio"),
         );
+        fs.add_file(
+            "/System/Drivers/network/radio/Firmware/radio.bin",
+            b"0123456789",
+        );
+        fs.add_file(
+            KEYBOARD,
+            &build_signed_bundle(sk, &[CapabilityId::MMIO_MAP], &keys, b"kbd"),
+        );
+        fs
+    }
+
+    fn bundle_id(store: &DriverStore, path: &str) -> u32 {
+        let index = store
+            .drivers()
+            .iter()
+            .position(|driver| driver.path() == path)
+            .expect("the bundle was scanned");
+        u32::try_from(index).expect("few bundles")
+    }
+
+    fn load(
+        service: &SystemFileService<'_, MockRootFs>,
+        ctx: &StoreServeContext<'_>,
+        store: &DriverStore,
+        firmware: &FirmwareLoads,
+        path: &str,
+        node_id: u32,
+    ) -> u64 {
+        let request = StoreRequest::Load {
+            bundle_id: bundle_id(store, path),
+            node_id,
+        };
+        let mut rbuf = [0u8; LOAD_REQUEST_LEN];
+        let n = request.encode(&mut rbuf).expect("encode");
+        let reply = build_reply(service, ctx, store, firmware, &rbuf[..n], &NullSink);
+        decode_load_reply(&reply).expect("the driver loads")
+    }
+
+    fn read_as(
+        service: &SystemFileService<'_, MockRootFs>,
+        store: &DriverStore,
+        firmware: &FirmwareLoads,
+        sender: u64,
+        name: &str,
+    ) -> Result<(u32, Vec<u8>), Errno> {
+        let read = FirmwareRead {
+            name,
+            offset: 2,
+            len: 4,
+        };
+        let mut request = [0u8; FIRMWARE_MAX_REQUEST];
+        let n = read.encode(&mut request).expect("encode");
+        let mut reply = Vec::new();
+        firmware_reply(service, store, firmware, sender, &request[..n], &mut reply)?;
+        firmware::decode_read_reply(&reply).map(|(size, bytes)| (size, bytes.to_vec()))
+    }
+
+    #[test]
+    fn only_a_bundle_carrying_firmware_grants_its_driver_the_firmware_endpoint() {
+        let key = HwMatchKey::virtio(0x1234);
+        let sk = signing_key();
+        let mut fs = radio_store(&sk, key);
+        let service = SystemFileService::open(&mut fs, "/System/Drivers").expect("mount");
+        let trusted = [pubkey_of(&sk)];
+        let spawn = RecordingSpawn::new();
+        let tree = tree_with(key);
+        let nodes = SliceNodes(&tree);
+        let serve_ctx = ctx(&trusted, &spawn, &nodes);
+        let store = store_of(&service);
+        let firmware = FirmwareLoads::default();
+
+        load(&service, &serve_ctx, &store, &firmware, RADIO, 2);
+        load(&service, &serve_ctx, &store, &firmware, KEYBOARD, 2);
+        let calls = spawn.calls.borrow();
+        let grant = HwResource::endpoint(DRIVER_FIRMWARE_ENDPOINT);
+        assert_eq!(
+            calls[0].2,
+            alloc::vec![
+                HwResource::mmio(0x0a00_0000, 0x200),
+                HwResource::dma(0x3fff_ffff, 0x1000, tairix_abi::DmaCoherence::Snooped),
+                grant,
+            ]
+        );
+        assert!(!calls[1].2.contains(&grant));
+    }
+
+    #[test]
+    fn a_driver_reads_firmware_from_its_own_bundle_and_no_other_process_does() {
+        let key = HwMatchKey::virtio(0x1234);
+        let sk = signing_key();
+        let mut fs = radio_store(&sk, key);
+        let service = SystemFileService::open(&mut fs, "/System/Drivers").expect("mount");
+        let trusted = [pubkey_of(&sk)];
+        let spawn = RecordingSpawn::new();
+        let tree = tree_with(key);
+        let nodes = SliceNodes(&tree);
+        let serve_ctx = ctx(&trusted, &spawn, &nodes);
+        let store = store_of(&service);
+        let firmware = FirmwareLoads::default();
+
+        let radio = load(&service, &serve_ctx, &store, &firmware, RADIO, 2);
+        let keyboard = load(&service, &serve_ctx, &store, &firmware, KEYBOARD, 2);
+        assert_eq!(
+            read_as(&service, &store, &firmware, radio, "radio.bin"),
+            Ok((10, b"2345".to_vec()))
+        );
+        assert_eq!(
+            read_as(&service, &store, &firmware, radio, "absent.bin"),
+            Err(Errno::NotFound)
+        );
+        for stranger in [keyboard, 0x9999] {
+            assert_eq!(
+                read_as(&service, &store, &firmware, stranger, "radio.bin"),
+                Err(Errno::PermissionDenied)
+            );
+        }
+        let climbing = [2, b'.', b'.', 0, 0, 0, 0, 1, 0, 0, 0];
+        let mut reply = Vec::new();
+        assert_eq!(
+            firmware_reply(&service, &store, &firmware, radio, &climbing, &mut reply),
+            Err(Errno::BadMagic)
+        );
+    }
+
+    /// A driver that ended unforgotten leaves its entry; a later driver given
+    /// the same process id is served its own bundle, never the ended one's.
+    #[test]
+    fn a_reused_process_id_is_served_its_own_bundle() {
+        let firmware = FirmwareLoads::default();
+        firmware.reserve(|_| true).expect("room");
+        firmware.record(1, 7, 10);
+        firmware.reserve(|_| true).expect("room");
+        firmware.record(2, 7, 20);
+        assert_eq!(firmware.bundle_of(7), Some(20));
+        assert_eq!(
+            firmware.0.borrow().len(),
+            1,
+            "the ended driver's entry gone"
+        );
+    }
+
+    /// The firmware endpoint serves a driver loaded with firmware, records a
+    /// file's first read and every refusal, and refuses any other caller.
+    #[test]
+    fn the_firmware_endpoint_serves_its_driver_and_records_what_it_decides() {
+        use tairix_kernel_sec::identity::UserId;
+        use tairix_kernel_sec::ProcessId;
+
+        let key = HwMatchKey::virtio(0x1234);
+        let sk = signing_key();
+        let mut fs = radio_store(&sk, key);
+        let service = SystemFileService::open(&mut fs, "/System/Drivers").expect("mount");
+        let trusted = [pubkey_of(&sk)];
+        let spawn = RecordingSpawn::new();
+        let tree = tree_with(key);
+        let nodes = SliceNodes(&tree);
+        let serve_ctx = ctx(&trusted, &spawn, &nodes);
+        let store = store_of(&service);
+        let firmware = FirmwareLoads::default();
+        let radio = load(&service, &serve_ctx, &store, &firmware, RADIO, 2);
+
+        let binder_caps = crate::unlock_service::store_endpoint_binder_caps();
+        let binder = TaskCapabilities::derive(
+            crate::unlock_service::UNLOCK_TASK,
+            UserId(0),
+            binder_caps,
+            binder_caps,
+            &NullSink,
+        )
+        .expect("binder record");
+        let endpoint = create_firmware_endpoint(&binder, &NullSink).expect("binds");
+        let mut grant = CapabilitySet::empty();
+        grant.insert(tairix_abi::CapabilityId::IPC_ENDPOINT);
+        let sink = crate::test_support::IdSink::default();
+        let mut scratch = Vec::new();
+        let mut serve = |sender: u64, offset: u32| {
+            let caller =
+                TaskCapabilities::derive(ProcessId(sender), UserId(0), grant, grant, &NullSink)
+                    .expect("caller record");
+            let read = FirmwareRead {
+                name: "radio.bin",
+                offset,
+                len: 2,
+            };
+            let mut request = [0u8; FIRMWARE_MAX_REQUEST];
+            let n = read.encode(&mut request).expect("encode");
+            endpoint
+                .post(
+                    &caller,
+                    sender,
+                    &request[..n],
+                    u64::MAX,
+                    tairix_abi::RLIMIT_INFINITY,
+                    &NullSink,
+                )
+                .expect("posts");
+            assert!(serve_firmware(
+                &service,
+                &store,
+                &firmware,
+                &mut scratch,
+                &endpoint,
+                &sink
+            ));
+        };
+        serve(radio, 0);
+        serve(radio, 2);
+        serve(0x9999, 0);
+        assert_eq!(
+            sink.ids()
+                .into_iter()
+                .filter(
+                    |&id| id == tairix_kernel_core::AuditEvent::DriverFirmwareRead.id().0
+                        || id == tairix_kernel_core::AuditEvent::DriverFirmwareRefused.id().0
+                )
+                .collect::<Vec<_>>(),
+            [
+                tairix_kernel_core::AuditEvent::DriverFirmwareRead.id().0,
+                tairix_kernel_core::AuditEvent::DriverFirmwareRefused.id().0
+            ],
+            "the file's start once, the stranger's refusal once"
+        );
+    }
+
+    #[test]
+    fn a_nodes_firmware_follows_it_to_the_driver_loaded_last_and_ends_with_its_unload() {
+        let key = HwMatchKey::virtio(0x1234);
+        let sk = signing_key();
+        let mut fs = radio_store(&sk, key);
+        let service = SystemFileService::open(&mut fs, "/System/Drivers").expect("mount");
+        let trusted = [pubkey_of(&sk)];
+        let spawn = RecordingSpawn::new();
+        let tree = tree_with(key);
+        let nodes = SliceNodes(&tree);
+        let serve_ctx = ctx(&trusted, &spawn, &nodes);
+        let store = store_of(&service);
+        let firmware = FirmwareLoads::default();
+
+        let first = load(&service, &serve_ctx, &store, &firmware, RADIO, 2);
+        let second = load(&service, &serve_ctx, &store, &firmware, RADIO, 2);
+        assert_ne!(first, second);
+        assert_eq!(
+            read_as(&service, &store, &firmware, first, "radio.bin"),
+            Err(Errno::PermissionDenied)
+        );
+        assert!(read_as(&service, &store, &firmware, second, "radio.bin").is_ok());
+
+        let mut rbuf = [0u8; UNLOAD_REQUEST_LEN];
+        let n = StoreRequest::Unload { handle: second }
+            .encode(&mut rbuf)
+            .expect("encode");
+        let reply = build_reply(
+            &service,
+            &serve_ctx,
+            &store,
+            &firmware,
+            &rbuf[..n],
+            &NullSink,
+        );
+        assert_eq!(decode_unload_reply(&reply), Ok(()));
+        assert_eq!(
+            read_as(&service, &store, &firmware, second, "radio.bin"),
+            Err(Errno::PermissionDenied)
+        );
+    }
+
+    #[test]
+    fn a_load_drops_the_firmware_record_of_a_node_that_has_gone() {
+        let key = HwMatchKey::virtio(0x1234);
+        let sk = signing_key();
+        let mut fs = radio_store(&sk, key);
+        let service = SystemFileService::open(&mut fs, "/System/Drivers").expect("mount");
+        let trusted = [pubkey_of(&sk)];
+        let spawn = RecordingSpawn::new();
+        let store = store_of(&service);
+        let firmware = FirmwareLoads::default();
+
+        let before = tree_of(2, key);
+        let before_nodes = SliceNodes(&before);
+        let departed = load(
+            &service,
+            &ctx(&trusted, &spawn, &before_nodes),
+            &store,
+            &firmware,
+            RADIO,
+            2,
+        );
+        let after = tree_of(3, key);
+        let after_nodes = SliceNodes(&after);
+        let arrived = load(
+            &service,
+            &ctx(&trusted, &spawn, &after_nodes),
+            &store,
+            &firmware,
+            RADIO,
+            3,
+        );
+        assert_eq!(firmware.0.borrow().len(), 1, "one entry per live node");
+        assert_eq!(
+            read_as(&service, &store, &firmware, departed, "radio.bin"),
+            Err(Errno::PermissionDenied)
+        );
+        assert!(read_as(&service, &store, &firmware, arrived, "radio.bin").is_ok());
     }
 }

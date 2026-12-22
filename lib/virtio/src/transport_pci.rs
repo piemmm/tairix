@@ -316,12 +316,33 @@ impl Transport for PciTransport {
         }
     }
 
+    fn read_config_u16(&self, offset: usize) -> u16 {
+        self.windows.device.read_u16(offset).unwrap_or(0)
+    }
+
+    fn read_config_u32(&self, offset: usize) -> u32 {
+        self.windows.device.read_u32(offset).unwrap_or(0)
+    }
+
     fn write_config(&mut self, offset: usize, data: &[u8]) {
         for (i, &b) in data.iter().enumerate() {
             if let Some(at) = crate::transport::config_byte(0, offset, i) {
                 let _ = self.windows.device.write_u8(at, b);
             }
         }
+    }
+
+    fn write_config_u32(&mut self, offset: usize, value: u32) {
+        let _ = self.windows.device.write_u32(offset, value);
+    }
+
+    fn config_generation(&self) -> u32 {
+        u32::from(
+            self.windows
+                .common
+                .read_u8(common::CONFIG_GENERATION)
+                .unwrap_or(0),
+        )
     }
 
     fn ack_interrupt(&mut self) {
@@ -705,6 +726,27 @@ mod tests {
         let mut over = [0xCDu8; 4];
         t.read_config(6, &mut over);
         assert_eq!(over, [7, 8, 0, 0]);
+    }
+
+    #[test]
+    fn wide_config_fields_and_the_generation_are_read_from_their_registers() {
+        let dev = FakeDevice::new(8, 8, 0);
+        dev.dev_common()
+            .write_u8(common::CONFIG_GENERATION, 9)
+            .unwrap();
+        let d = dev.dev_device();
+        d.write_u32(0, 0x0403_0201).unwrap();
+        d.write_u32(4, 0x0807_0605).unwrap();
+        let mut t = dev.transport();
+        assert_eq!(t.config_generation(), 9);
+        assert_eq!(t.read_config_u16(2), 0x0403);
+        assert_eq!(t.read_config_u32(4), 0x0807_0605);
+        assert_eq!(t.read_config_u32(2), 0, "misaligned");
+        assert_eq!(t.read_config_u32(8), 0, "past the window");
+        t.write_config_u32(4, 0xAABB_CCDD);
+        t.write_config_u32(1, 0xFFFF_FFFF);
+        assert_eq!(d.read_u32(4).unwrap(), 0xAABB_CCDD);
+        assert_eq!(d.read_u32(0).unwrap(), 0x0403_0201);
     }
 
     #[test]

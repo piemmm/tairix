@@ -43,7 +43,7 @@ use tairix_cpuops::{BenchHarness, CpuFeature, CpuFeatureSet, CycleCounter, Decis
 use tairix_display::ChannelOrder;
 use tairix_font::{glyph_cache_budget, glyph_cache_candidate, set_glyph_cache, BitmapFont};
 use tairix_geometry::Scale;
-use tairix_icon::IconKind;
+use tairix_icon::{IconKind, NoArtwork};
 use tairix_log::DiscardSink;
 use tairix_parallel::JobRunner;
 use tairix_raster::{box_blur, BlurScratch, Blurring, Color, Pixel, Rgba8Image, Surface};
@@ -582,6 +582,7 @@ fn controls(harness: &BenchHarness<'_>) -> Result<Vec<Measurement>, String> {
                     Rect::new(0, top, SCREEN_W, self.row_h),
                     Scale::ONE,
                     &self.theme,
+                    &mut NoArtwork,
                     None,
                 );
             }

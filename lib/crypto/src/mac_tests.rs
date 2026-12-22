@@ -15,11 +15,11 @@
 //! each cross-checked with `cryptography` over OpenSSL.
 
 use super::{
-    aes128_cmac, aes128_cmac_verify, aes128_gmac, aes128_gmac_verify, hmac_sha1, hmac_sha1_verify,
-    hmac_sha256, hmac_sha256_parts, hmac_sha256_verify, hmac_sha384, hmac_sha384_verify,
-    hmac_sha512, hmac_sha512_parts, hmac_sha512_verify, poly1305, poly1305_verify, HmacSha1Key,
-    HmacSha256Key, HmacSha384Key, HmacSha512Key, Poly1305Key, HMAC_SHA1_TAG_LEN,
-    HMAC_SHA256_TAG_LEN, HMAC_SHA512_TAG_LEN, POLY1305_TAG_LEN,
+    aes128_cmac, aes128_cmac_parts, aes128_cmac_verify, aes128_gmac, aes128_gmac_verify, hmac_sha1,
+    hmac_sha1_verify, hmac_sha256, hmac_sha256_parts, hmac_sha256_verify, hmac_sha384,
+    hmac_sha384_verify, hmac_sha512, hmac_sha512_parts, hmac_sha512_verify, poly1305,
+    poly1305_verify, HmacSha1Key, HmacSha256Key, HmacSha384Key, HmacSha512Key, Poly1305Key,
+    HMAC_SHA1_TAG_LEN, HMAC_SHA256_TAG_LEN, HMAC_SHA512_TAG_LEN, POLY1305_TAG_LEN,
 };
 use crate::test_hex::hex;
 
@@ -308,6 +308,19 @@ fn aes128_cmac_matches_rfc_4493() {
             aes128_cmac(&CMAC_KEY, &message[..len]),
             hex(expected),
             "{len} bytes"
+        );
+    }
+}
+
+#[test]
+fn aes128_cmac_over_parts_is_the_cmac_of_their_concatenation() {
+    let message = cmac_message();
+    // Splits inside and across the cipher's 16-byte blocks.
+    for (a, b) in [(0, 0), (5, 21), (16, 32), (17, 64), (40, 40)] {
+        assert_eq!(
+            aes128_cmac_parts(&CMAC_KEY, &[&message[..a], &message[a..b], &message[b..]]),
+            hex("51f0bebf7e3b9d92fc49741779363cfe"),
+            "{a}..{b}"
         );
     }
 }

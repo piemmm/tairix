@@ -243,10 +243,11 @@ pub fn if_name_field(name: &str) -> Result<[u8; IF_NAME_LEN], Errno> {
     Ok(field)
 }
 
-/// Validate an interface-name field: NUL-padded, non-empty, at most
-/// [`IF_NAME_LEN`] significant bytes of lowercase ASCII letters or
-/// digits (the ALIAS admin-chosen alias grammar), with nothing after
-/// the first NUL.
+/// Validate an interface-name field: NUL-padded, at most [`IF_NAME_LEN`]
+/// significant bytes of lowercase ASCII letters, digits, `-` and `_`,
+/// beginning with a letter or digit (the alias grammar of `plans/ALIAS.md`),
+/// with nothing after the first NUL. The one rule every interface name meets,
+/// from a configuration document to the wire.
 ///
 /// Returns the significant length.
 ///
@@ -255,20 +256,17 @@ pub fn if_name_field(name: &str) -> Result<[u8; IF_NAME_LEN], Errno> {
 /// [`Errno::OutOfRange`] on an empty name, an illegal byte, or a
 /// non-NUL byte after the terminator.
 pub fn validate_if_name(name: &[u8; IF_NAME_LEN]) -> Result<usize, Errno> {
-    let len = if_name_bytes(name).len();
-    if len == 0 {
-        return Err(Errno::OutOfRange);
-    }
-    if !name[..len]
-        .iter()
-        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    let significant = if_name_bytes(name);
+    let lead = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    if !significant.first().is_some_and(lead)
+        || !significant
+            .iter()
+            .all(|b| lead(b) || *b == b'-' || *b == b'_')
+        || name[significant.len()..].iter().any(|&b| b != 0)
     {
         return Err(Errno::OutOfRange);
     }
-    if name[len..].iter().any(|&b| b != 0) {
-        return Err(Errno::OutOfRange);
-    }
-    Ok(len)
+    Ok(significant.len())
 }
 
 /// Stack-wide network policy delivered to `netstack` from the
@@ -606,19 +604,21 @@ pub enum NetstackRequest {
         /// Most records to return (`1..=NETSTACK_LIST_LIMIT_MAX`).
         limit: u16,
     },
-    /// Bind a live NIC driver process's device channel to a new managed
-    /// interface (admin surface).
+    /// Bind a live NIC driver process's device channel to the managed
+    /// interface `iface` (admin surface).
     ///
     /// The device manager sends this after it has spawned a NIC driver
     /// process and observed the driver publish its device-channel
     /// rendezvous: the stack becomes the [`crate::driver::net_channel`]
     /// client of `endpoint_id`, sizes the frame region from the device's
-    /// facts, attaches, and manages the interface under the admin-chosen
-    /// alias `iface`. Every parameter the interface needs beyond these two
-    /// — the device MAC, MTU, and offloads — the stack learns from the
-    /// driver's `Facts` reply, and the IPv6 interface identifier and IPv4
-    /// identification seed it derives itself; the caller names only *which*
-    /// endpoint to bind and *what to call* the interface.
+    /// facts, attaches, and manages the interface. Everything else the
+    /// interface needs the stack learns from the driver's `Facts` reply.
+    ///
+    /// Naming an interface the stack already serves is that interface's
+    /// device returning — a restarted driver, or the device back at its
+    /// place — and the new channel replaces the old one; naming the channel
+    /// the interface already has is answered as before, so a deliverer may
+    /// repeat itself.
     BindDriver {
         /// The reserved device-channel call-endpoint id the NIC driver
         /// process bound (a [`crate::driver::net_channel::NET_CHANNEL_ENDPOINTS`]
@@ -635,6 +635,18 @@ pub enum NetstackRequest {
         /// key). Purely an identity the stack matches against; it is never
         /// treated as an address the stack may touch.
         node_location: u64,
+        /// The hardware-tree node the driver published the channel as. A
+        /// driver publishes its channel anew each time it starts, so this,
+        /// not the endpoint, tells one instance's channel from the next.
+        channel: u32,
+    },
+    /// The channel the driver published as `channel` left the tree with its
+    /// device (admin surface): the stack lets the channel go and takes its
+    /// interface's link down. The interface outlives its device, so the
+    /// device returning resumes it.
+    UnbindDriver {
+        /// The node the channel was published as.
+        channel: u32,
     },
     /// Apply the stack-wide `net.*` policy (admin surface). Pushed once
     /// after the root unlock by an FS-capable component; the pure state
@@ -724,11 +736,37 @@ const OP_NEIGHBORS: u16 = 15;
 const OP_ROUTES: u16 = 16;
 /// Wire operation discriminant of [`NetstackRequest::DiscoveryInterfaces`].
 const OP_DISCOVERY_IFACES: u16 = 17;
+/// Wire operation discriminant of [`NetstackRequest::UnbindDriver`].
+const OP_UNBIND_DRIVER: u16 = 18;
 
 impl NetstackRequest {
     /// Encoded size on the wire: magic (4), version (2), op (2), and a
     /// 56-byte operation block whose unused tail must be zero.
     pub const WIRE_LEN: usize = 64;
+
+    /// The operation word `self` is sent under.
+    const fn op(&self) -> u16 {
+        match self {
+            Self::InterfaceList => OP_IF_LIST,
+            Self::AddrAdd { .. } => OP_ADDR_ADD,
+            Self::RouteAdd { .. } => OP_ROUTE_ADD,
+            Self::InterfaceCounters { .. } => OP_IF_COUNTERS,
+            Self::InterfaceFacts { .. } => OP_IF_FACTS,
+            Self::InterfaceState { .. } => OP_IF_STATE,
+            Self::BindDriver { .. } => OP_BIND_DRIVER,
+            Self::InterfaceRates { .. } => OP_IF_RATES,
+            Self::Sockets { .. } => OP_SOCKETS,
+            Self::ApplyNetworkSettings(_) => OP_APPLY_NET_SETTINGS,
+            Self::BondMembers { .. } => OP_BOND_MEMBERS,
+            Self::ResolverServers => OP_RESOLVER_SERVERS,
+            Self::StackDefence => OP_STACK_DEFENCE,
+            Self::TimeServers => OP_TIME_SERVERS,
+            Self::Neighbors { .. } => OP_NEIGHBORS,
+            Self::Routes { .. } => OP_ROUTES,
+            Self::DiscoveryInterfaces { .. } => OP_DISCOVERY_IFACES,
+            Self::UnbindDriver { .. } => OP_UNBIND_DRIVER,
+        }
+    }
 
     /// Encode `self` little-endian.
     #[must_use]
@@ -736,17 +774,18 @@ impl NetstackRequest {
         let mut out = [0u8; Self::WIRE_LEN];
         put_u32(&mut out, 0, NETSTACK_REQUEST_MAGIC);
         put_u16(&mut out, 4, NETSTACK_VERSION_V1);
+        put_u16(&mut out, 6, self.op());
         match *self {
-            Self::InterfaceList => {
-                put_u16(&mut out, 6, OP_IF_LIST);
-            }
+            Self::InterfaceList
+            | Self::ResolverServers
+            | Self::TimeServers
+            | Self::StackDefence => {}
             Self::AddrAdd {
                 iface,
                 family,
                 prefix,
                 addr,
             } => {
-                put_u16(&mut out, 6, OP_ADDR_ADD);
                 out[8..24].copy_from_slice(&iface);
                 out[24] = family.as_u8();
                 out[25] = prefix;
@@ -759,7 +798,6 @@ impl NetstackRequest {
                 dest,
                 next_hop,
             } => {
-                put_u16(&mut out, 6, OP_ROUTE_ADD);
                 out[8..24].copy_from_slice(&iface);
                 out[24] = family.as_u8();
                 out[25] = prefix;
@@ -769,50 +807,35 @@ impl NetstackRequest {
                     out[43..59].copy_from_slice(&gateway);
                 }
             }
-            Self::InterfaceCounters { offset, limit } => {
-                put_paged(&mut out, OP_IF_COUNTERS, offset, limit);
-            }
-            Self::InterfaceFacts { offset, limit } => {
-                put_paged(&mut out, OP_IF_FACTS, offset, limit);
-            }
-            Self::InterfaceState { offset, limit } => {
-                put_paged(&mut out, OP_IF_STATE, offset, limit);
-            }
-            Self::DiscoveryInterfaces { offset, limit } => {
-                put_paged(&mut out, OP_DISCOVERY_IFACES, offset, limit);
-            }
+            Self::InterfaceCounters { offset, limit }
+            | Self::InterfaceFacts { offset, limit }
+            | Self::InterfaceState { offset, limit }
+            | Self::DiscoveryInterfaces { offset, limit }
+            | Self::Sockets { offset, limit }
+            | Self::BondMembers { offset, limit }
+            | Self::Neighbors { offset, limit }
+            | Self::Routes { offset, limit } => put_page(&mut out, offset, limit),
             Self::InterfaceRates {
                 offset,
                 limit,
                 window,
             } => {
-                put_paged(&mut out, OP_IF_RATES, offset, limit);
+                put_page(&mut out, offset, limit);
                 out[14..26].copy_from_slice(&window.to_le_bytes());
-            }
-            Self::Sockets { offset, limit } => {
-                put_paged(&mut out, OP_SOCKETS, offset, limit);
-            }
-            Self::BondMembers { offset, limit } => {
-                put_paged(&mut out, OP_BOND_MEMBERS, offset, limit);
-            }
-            Self::Neighbors { offset, limit } => {
-                put_paged(&mut out, OP_NEIGHBORS, offset, limit);
-            }
-            Self::Routes { offset, limit } => {
-                put_paged(&mut out, OP_ROUTES, offset, limit);
             }
             Self::BindDriver {
                 endpoint_id,
                 iface,
                 node_location,
+                channel,
             } => {
-                put_u16(&mut out, 6, OP_BIND_DRIVER);
                 put_u64(&mut out, 8, endpoint_id);
                 out[16..32].copy_from_slice(&iface);
                 put_u64(&mut out, 32, node_location);
+                put_u32(&mut out, 40, channel);
             }
+            Self::UnbindDriver { channel } => put_u32(&mut out, 8, channel),
             Self::ApplyNetworkSettings(settings) => {
-                put_u16(&mut out, 6, OP_APPLY_NET_SETTINGS);
                 out[8] = u8::from(settings.ipv4_enabled);
                 out[9] = u8::from(settings.ipv6_enabled);
                 out[10] = u8::from(settings.syncookies_always);
@@ -820,15 +843,6 @@ impl NetstackRequest {
                 out[12] = u8::from(settings.tcp_keepalive);
                 out[13] = u8::from(settings.tcp_ecn);
                 put_u64(&mut out, 16, settings.socket_budget_bytes);
-            }
-            Self::ResolverServers => {
-                put_u16(&mut out, 6, OP_RESOLVER_SERVERS);
-            }
-            Self::TimeServers => {
-                put_u16(&mut out, 6, OP_TIME_SERVERS);
-            }
-            Self::StackDefence => {
-                put_u16(&mut out, 6, OP_STACK_DEFENCE);
             }
         }
         out
@@ -863,49 +877,8 @@ impl NetstackRequest {
                 reserved_zero(bytes, 8)?;
                 Ok(Self::InterfaceList)
             }
-            OP_ADDR_ADD => {
-                reserved_zero(bytes, 42)?;
-                let iface = if_name(bytes)?;
-                let family = NetAddrFamily::from_u8(bytes[24])?;
-                let prefix = bytes[25];
-                if prefix == 0 || prefix > family.max_prefix() {
-                    return Err(Errno::OutOfRange);
-                }
-                let addr = address(bytes, 26, family)?;
-                Ok(Self::AddrAdd {
-                    iface,
-                    family,
-                    prefix,
-                    addr,
-                })
-            }
-            OP_ROUTE_ADD => {
-                reserved_zero(bytes, 59)?;
-                let iface = if_name(bytes)?;
-                let family = NetAddrFamily::from_u8(bytes[24])?;
-                let prefix = bytes[25];
-                if prefix > family.max_prefix() {
-                    return Err(Errno::OutOfRange);
-                }
-                let dest = address(bytes, 26, family)?;
-                let next_hop = match bytes[42] {
-                    0 => {
-                        if bytes[43..59].iter().any(|&b| b != 0) {
-                            return Err(Errno::BadMagic);
-                        }
-                        None
-                    }
-                    1 => Some(address(bytes, 43, family)?),
-                    _ => return Err(Errno::OutOfRange),
-                };
-                Ok(Self::RouteAdd {
-                    iface,
-                    family,
-                    prefix,
-                    dest,
-                    next_hop,
-                })
-            }
+            OP_ADDR_ADD => decode_addr_add(bytes),
+            OP_ROUTE_ADD => decode_route_add(bytes),
             OP_IF_FACTS | OP_IF_STATE | OP_DISCOVERY_IFACES | OP_IF_COUNTERS | OP_SOCKETS
             | OP_BOND_MEMBERS | OP_NEIGHBORS | OP_ROUTES => {
                 reserved_zero(bytes, 14)?;
@@ -932,6 +905,12 @@ impl NetstackRequest {
                 })
             }
             OP_BIND_DRIVER => decode_bind_driver(bytes),
+            OP_UNBIND_DRIVER => {
+                reserved_zero(bytes, 12)?;
+                Ok(Self::UnbindDriver {
+                    channel: read_u32(bytes, 8),
+                })
+            }
             OP_APPLY_NET_SETTINGS => Ok(Self::ApplyNetworkSettings(decode_settings(bytes)?)),
             // The argument-free reads: nothing but the op word, so any byte
             // past it is a smuggled payload.
@@ -948,12 +927,58 @@ impl NetstackRequest {
     }
 }
 
-/// Write a paged read's operation block: the op word and the `offset`/`limit`
-/// page window every one of them carries in the same two slots.
-fn put_paged(out: &mut [u8; NetstackRequest::WIRE_LEN], op: u16, offset: u32, limit: u16) {
-    put_u16(out, 6, op);
+/// Write a paged read's `offset`/`limit` page window, which every one of them
+/// carries in the same two slots.
+fn put_page(out: &mut [u8; NetstackRequest::WIRE_LEN], offset: u32, limit: u16) {
     put_u32(out, 8, offset);
     put_u16(out, 12, limit);
+}
+
+/// Decode the [`NetstackRequest::AddrAdd`] operation block.
+fn decode_addr_add(bytes: &[u8]) -> Result<NetstackRequest, Errno> {
+    reserved_zero(bytes, 42)?;
+    let iface = if_name(bytes)?;
+    let family = NetAddrFamily::from_u8(bytes[24])?;
+    let prefix = bytes[25];
+    if prefix == 0 || prefix > family.max_prefix() {
+        return Err(Errno::OutOfRange);
+    }
+    let addr = address(bytes, 26, family)?;
+    Ok(NetstackRequest::AddrAdd {
+        iface,
+        family,
+        prefix,
+        addr,
+    })
+}
+
+/// Decode the [`NetstackRequest::RouteAdd`] operation block.
+fn decode_route_add(bytes: &[u8]) -> Result<NetstackRequest, Errno> {
+    reserved_zero(bytes, 59)?;
+    let iface = if_name(bytes)?;
+    let family = NetAddrFamily::from_u8(bytes[24])?;
+    let prefix = bytes[25];
+    if prefix > family.max_prefix() {
+        return Err(Errno::OutOfRange);
+    }
+    let dest = address(bytes, 26, family)?;
+    let next_hop = match bytes[42] {
+        0 => {
+            if bytes[43..59].iter().any(|&b| b != 0) {
+                return Err(Errno::BadMagic);
+            }
+            None
+        }
+        1 => Some(address(bytes, 43, family)?),
+        _ => return Err(Errno::OutOfRange),
+    };
+    Ok(NetstackRequest::RouteAdd {
+        iface,
+        family,
+        prefix,
+        dest,
+        next_hop,
+    })
 }
 
 /// Read and validate the interface-name field at bytes `8..24`.
@@ -991,19 +1016,20 @@ fn paged_offset_limit(bytes: &[u8]) -> Result<(u32, u16), Errno> {
 }
 
 /// Decode the [`NetstackRequest::BindDriver`] operation block: the
-/// endpoint id (bytes 8..16), the interface name (16..32), and the NIC's
-/// hardware location (32..40), with a zero reserved tail past it.
+/// endpoint id (bytes 8..16), the interface name (16..32), the NIC's
+/// hardware location (32..40) and the channel's node (40..44), with a zero
+/// reserved tail past it.
 fn decode_bind_driver(bytes: &[u8]) -> Result<NetstackRequest, Errno> {
-    reserved_zero(bytes, 40)?;
+    reserved_zero(bytes, 44)?;
     let endpoint_id = read_u64(bytes, 8);
     let mut iface = [0u8; IF_NAME_LEN];
     iface.copy_from_slice(&bytes[16..32]);
     validate_if_name(&iface)?;
-    let node_location = read_u64(bytes, 32);
     Ok(NetstackRequest::BindDriver {
         endpoint_id,
         iface,
-        node_location,
+        node_location: read_u64(bytes, 32),
+        channel: read_u32(bytes, 40),
     })
 }
 
@@ -1046,21 +1072,32 @@ fn reserved_zero(bytes: &[u8], from: usize) -> Result<(), Errno> {
     Ok(())
 }
 
-/// Wire length of the reply to a [`NetstackRequest::BindDriver`]: the status
-/// word, then the bound interface's device MAC, which is how the device
-/// manager knows which `network.conf` configuration the interface takes.
-pub const BIND_DRIVER_REPLY_LEN: usize = STATUS_REPLY_LEN + MAC_ADDRESS_LEN;
+/// What a [`NetstackRequest::BindDriver`] bound: the device's own hardware
+/// address, which is how the device manager knows which `network.conf`
+/// configuration the interface takes, and the interface serving it, which a
+/// returning device keeps whatever name it was offered.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct BoundDriver {
+    /// The device's own hardware address.
+    pub mac: [u8; MAC_ADDRESS_LEN],
+    /// The interface serving it.
+    pub iface: [u8; IF_NAME_LEN],
+}
 
-/// Encode the reply to a [`NetstackRequest::BindDriver`]: the bound
-/// interface's MAC, or the refusal with no MAC.
+/// Wire length of the reply to a [`NetstackRequest::BindDriver`]: the status
+/// word, then the [`BoundDriver`]'s address and interface name.
+pub const BIND_DRIVER_REPLY_LEN: usize = STATUS_REPLY_LEN + MAC_ADDRESS_LEN + IF_NAME_LEN;
+
+/// Encode the reply to a [`NetstackRequest::BindDriver`]: what it bound, or
+/// the refusal alone.
 #[must_use]
-pub fn encode_bind_driver_reply(
-    result: Result<[u8; MAC_ADDRESS_LEN], Errno>,
-) -> [u8; BIND_DRIVER_REPLY_LEN] {
+pub fn encode_bind_driver_reply(result: Result<BoundDriver, Errno>) -> [u8; BIND_DRIVER_REPLY_LEN] {
     let mut out = [0u8; BIND_DRIVER_REPLY_LEN];
     out[..STATUS_REPLY_LEN].copy_from_slice(&encode_status_reply(result.map(|_| ())));
-    if let Ok(mac) = result {
-        out[STATUS_REPLY_LEN..].copy_from_slice(&mac);
+    if let Ok(bound) = result {
+        let (mac, iface) = out[STATUS_REPLY_LEN..].split_at_mut(MAC_ADDRESS_LEN);
+        mac.copy_from_slice(&bound.mac);
+        iface.copy_from_slice(&bound.iface);
     }
     out
 }
@@ -1069,14 +1106,21 @@ pub fn encode_bind_driver_reply(
 ///
 /// # Errors
 ///
-/// The refusal the reply carries, or [`Errno::BufferTooSmall`] for a success
-/// too short to carry its MAC.
-pub fn decode_bind_driver_reply(bytes: &[u8]) -> Result<[u8; MAC_ADDRESS_LEN], Errno> {
+/// The refusal the reply carries, [`Errno::BufferTooSmall`] for a success
+/// too short to say what it bound, or [`validate_if_name`]'s refusal of the
+/// name it carries.
+pub fn decode_bind_driver_reply(bytes: &[u8]) -> Result<BoundDriver, Errno> {
     decode_status_reply(bytes)?;
-    bytes
+    let body = bytes
         .get(STATUS_REPLY_LEN..BIND_DRIVER_REPLY_LEN)
-        .and_then(|mac| <[u8; MAC_ADDRESS_LEN]>::try_from(mac).ok())
-        .ok_or(Errno::BufferTooSmall)
+        .ok_or(Errno::BufferTooSmall)?;
+    let (mac, iface) = body.split_at(MAC_ADDRESS_LEN);
+    let bound = BoundDriver {
+        mac: <[u8; MAC_ADDRESS_LEN]>::try_from(mac).map_err(|_| Errno::BufferTooSmall)?,
+        iface: <[u8; IF_NAME_LEN]>::try_from(iface).map_err(|_| Errno::BufferTooSmall)?,
+    };
+    validate_if_name(&bound.iface)?;
+    Ok(bound)
 }
 
 /// Magic number identifying a per-interface configuration message
@@ -1568,6 +1612,36 @@ pub const NET_BOND_CONFIG_MAGIC: u32 = u32::from_le_bytes(*b"NBC1");
 /// The `net-bond-config-v1` message version.
 pub const NET_BOND_CONFIG_VERSION_V1: u16 = 1;
 
+/// The framed messages the network stack's admin endpoint takes, told apart
+/// by their leading magic.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum NetstackFrame {
+    /// A [`NetstackRequest`].
+    Request,
+    /// A [`NetInterfaceConfigMsg`].
+    InterfaceConfig,
+    /// A [`NetBondConfigMsg`].
+    BondConfig,
+}
+
+impl NetstackFrame {
+    /// The message `bytes` claim to be, so each is decoded once, as itself,
+    /// and refused with its own reason.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::BufferTooSmall`] for fewer bytes than a magic, and
+    /// [`Errno::BadMagic`] for a magic no admin message carries.
+    pub fn of(bytes: &[u8]) -> Result<Self, Errno> {
+        match crate::le::read_magic(bytes)? {
+            NETSTACK_REQUEST_MAGIC => Ok(Self::Request),
+            NET_INTERFACE_CONFIG_MAGIC => Ok(Self::InterfaceConfig),
+            NET_BOND_CONFIG_MAGIC => Ok(Self::BondConfig),
+            _ => Err(Errno::BadMagic),
+        }
+    }
+}
+
 /// A bond's transmit policy, on the wire (`plans/NETWORK.md` §6.3). A
 /// closed set mirroring the `lib/net::bond::BondMode` engine policy and the
 /// `lib/netconfig` grammar; LACP/802.3ad is a future in-place extension.
@@ -1801,6 +1875,9 @@ pub enum NetIfKind {
     /// more member NICs (`plans/NETWORK.md` §6.3). It owns the addresses,
     /// routes, and neighbour caches; its members carry none.
     Bond = 2,
+    /// A Wi-Fi radio's link: Ethernet-framed, but moving between networks
+    /// as the radio joins them.
+    Wireless = 3,
 }
 
 impl NetIfKind {
@@ -1820,17 +1897,19 @@ impl NetIfKind {
             0 => Ok(Self::Ethernet),
             1 => Ok(Self::Loopback),
             2 => Ok(Self::Bond),
+            3 => Ok(Self::Wireless),
             _ => Err(Errno::OutOfRange),
         }
     }
 
-    /// The kind's display name (`ethernet`, `loopback`, `bond`).
+    /// The kind's display name (`ethernet`, `loopback`, `bond`, `wireless`).
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Ethernet => "ethernet",
             Self::Loopback => "loopback",
             Self::Bond => "bond",
+            Self::Wireless => "wireless",
         }
     }
 }
@@ -3374,6 +3453,7 @@ mod tests {
                 endpoint_id: 0x4E43_4841_4E00,
                 iface: name("net0"),
                 node_location: 0,
+                channel: 9,
             },
             // Bind carrying a full-width hardware location (a >32-bit
             // register base exercises the u64 field).
@@ -3381,7 +3461,9 @@ mod tests {
                 endpoint_id: 0x4E43_4841_4E01,
                 iface: name("wan"),
                 node_location: 0x1_0a00_0000,
+                channel: u32::MAX,
             },
+            NetstackRequest::UnbindDriver { channel: 41 },
             NetstackRequest::ResolverServers,
             NetstackRequest::TimeServers,
             NetstackRequest::StackDefence,
@@ -3536,31 +3618,44 @@ mod tests {
             endpoint_id: 7,
             iface: name("net0"),
             node_location: 0x0a00_0000,
+            channel: 3,
         }
         .to_le_bytes();
         assert_eq!(NetstackRequest::from_bytes(&good).map(|_| ()), Ok(()));
-        // A dirty byte in the reserved tail past the node location.
+        // A dirty byte in the reserved tail past the channel's node.
         let mut bad = good;
-        bad[40] = 1;
+        bad[44] = 1;
+        assert_eq!(NetstackRequest::from_bytes(&bad), Err(Errno::BadMagic));
+        let mut bad = NetstackRequest::UnbindDriver { channel: 3 }.to_le_bytes();
+        bad[12] = 1;
         assert_eq!(NetstackRequest::from_bytes(&bad), Err(Errno::BadMagic));
     }
 
     #[test]
-    fn a_bind_reply_carries_the_interface_mac_or_the_refusal() {
-        let mac = [0xd8, 0x3a, 0xdd, 0x01, 0x02, 0x03];
+    fn a_bind_reply_carries_what_it_bound_or_the_refusal() {
+        let bound = BoundDriver {
+            mac: [0xd8, 0x3a, 0xdd, 0x01, 0x02, 0x03],
+            iface: name("wlan0"),
+        };
         assert_eq!(
-            decode_bind_driver_reply(&encode_bind_driver_reply(Ok(mac))),
-            Ok(mac)
+            decode_bind_driver_reply(&encode_bind_driver_reply(Ok(bound))),
+            Ok(bound)
         );
         assert_eq!(
             decode_bind_driver_reply(&encode_bind_driver_reply(Err(Errno::LimitExceeded))),
             Err(Errno::LimitExceeded)
         );
-        let success = encode_bind_driver_reply(Ok(mac));
+        let success = encode_bind_driver_reply(Ok(bound));
         assert_eq!(
-            decode_bind_driver_reply(&success[..STATUS_REPLY_LEN]),
+            decode_bind_driver_reply(&success[..BIND_DRIVER_REPLY_LEN - 1]),
             Err(Errno::BufferTooSmall),
-            "a success with no MAC is no answer"
+            "a success that does not say what it bound is no answer"
+        );
+        let mut unnamed = success;
+        unnamed[STATUS_REPLY_LEN + MAC_ADDRESS_LEN..].fill(0);
+        assert!(
+            decode_bind_driver_reply(&unnamed).is_err(),
+            "nor one naming no interface"
         );
     }
 
@@ -4732,6 +4827,19 @@ mod tests {
     }
 
     #[test]
+    fn each_admin_message_is_told_apart_by_its_magic() {
+        for (magic, frame) in [
+            (NETSTACK_REQUEST_MAGIC, NetstackFrame::Request),
+            (NET_INTERFACE_CONFIG_MAGIC, NetstackFrame::InterfaceConfig),
+            (NET_BOND_CONFIG_MAGIC, NetstackFrame::BondConfig),
+        ] {
+            assert_eq!(NetstackFrame::of(&magic.to_le_bytes()), Ok(frame));
+        }
+        assert_eq!(NetstackFrame::of(b"NOPE"), Err(Errno::BadMagic));
+        assert_eq!(NetstackFrame::of(b"NIC"), Err(Errno::BufferTooSmall));
+    }
+
+    #[test]
     fn if_name_grammar_is_enforced() {
         assert!(validate_if_name(&name("wan")).is_ok());
         assert!(validate_if_name(&name("lan0")).is_ok());
@@ -4744,6 +4852,13 @@ mod tests {
         assert_eq!(validate_if_name(&smuggled), Err(Errno::OutOfRange));
         // A full-width name is legal.
         assert!(validate_if_name(&name("abcdefghijklmnop")).is_ok());
+        // Hyphens and underscores join words, but never lead.
+        assert!(validate_if_name(&name("lan-2")).is_ok());
+        assert!(validate_if_name(&name("wan_b")).is_ok());
+        assert!(validate_if_name(&name("0eth")).is_ok());
+        assert_eq!(validate_if_name(&name("-eth")), Err(Errno::OutOfRange));
+        assert_eq!(validate_if_name(&name("_eth")), Err(Errno::OutOfRange));
+        assert_eq!(validate_if_name(&name("wan.0")), Err(Errno::OutOfRange));
     }
 
     #[test]
@@ -4851,8 +4966,16 @@ mod tests {
             NetInterfaceStateRecord::from_bytes(&loopback.to_le_bytes()),
             Ok(loopback)
         );
+        let wireless = NetInterfaceStateRecord {
+            kind: NetIfKind::Wireless,
+            ..record
+        };
+        assert_eq!(
+            NetInterfaceStateRecord::from_bytes(&wireless.to_le_bytes()),
+            Ok(wireless)
+        );
         let mut unknown_kind = bytes;
-        unknown_kind[18] = 3;
+        unknown_kind[18] = 4;
         assert_eq!(
             NetInterfaceStateRecord::from_bytes(&unknown_kind),
             Err(Errno::OutOfRange)

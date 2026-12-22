@@ -4,7 +4,8 @@
 
 use super::*;
 use crate::ipv6::HBH_ROUTER_ALERT_LEN;
-use crate::test_support::temp_source;
+use crate::test_support::random_source;
+use tairix_abi::driver::net::{Attachment, LinkMedium};
 // `admit` is the `RxAdmit` seam every driver's harvest path calls.
 use alloc::collections::VecDeque;
 use tairix_abi::driver::net_ring::RxAdmit;
@@ -24,22 +25,43 @@ fn t(secs: i64) -> Duration64 {
 fn facts(mac: MacAddress) -> DeviceFacts {
     DeviceFacts {
         mac,
+        medium: LinkMedium::Ethernet,
+        permanent: mac,
+        attachment: Attachment::default(),
         mtu: 1500,
         link: LinkState::Up,
         offloads: tairix_abi::driver::net::NetOffloads::empty(),
         rx_queues: 1,
-        max_tx_frame: 1500 + tairix_abi::driver::net::ETHERNET_HEADER_LEN,
+        max_tx_frame: tairix_abi::driver::net::ETHERNET_FRAME_LEN,
         multicast_filter: tairix_abi::driver::net::McastFilter::Unfiltered,
     }
 }
 
 fn stack(mac: MacAddress, iid: [u8; 8]) -> Stack {
     Stack::new(
-        &StackConfig::new(facts(mac), iid, 0x1234, STACK_HASH_KEY),
-        temp_source(),
+        &StackConfig::new(facts(mac), iid, STACK_HASH_KEY),
+        random_source(),
         t(0),
     )
     .expect("valid facts")
+}
+
+/// A broadcast ARP request from `sender` at `sender_ip` for `target`, which
+/// teaches the stack at `target` the sender's binding.
+fn arp_request(sender: MacAddress, sender_ip: Ipv4Addr, target: Ipv4Addr) -> Vec<u8> {
+    let request = ArpPacket {
+        operation: OP_REQUEST,
+        sender_hardware: sender,
+        sender_protocol: sender_ip,
+        target_hardware: MacAddress([0; 6]),
+        target_protocol: target,
+    };
+    let mut frame = vec![0u8; ETHERNET_HEADER_LEN + crate::arp::ARP_PACKET_LEN];
+    write_header(&mut frame, BROADCAST, sender, ETHERTYPE_ARP).expect("fits");
+    request
+        .write(&mut frame[ETHERNET_HEADER_LEN..])
+        .expect("fits");
+    frame
 }
 
 fn link_local(iid: [u8; 8]) -> Ipv6Addr {
@@ -309,6 +331,30 @@ fn dhcp_lease_expiry_withdraws_the_address() {
         .any(|e| matches!(e, StackEvent::DhcpLeaseLost)));
 }
 
+/// Regression: a lease stood still while the link was down, so an address
+/// whose time had run out stayed in use when the link came back.
+#[test]
+fn a_lease_runs_out_on_time_while_the_link_is_down() {
+    let mut c = leased_dhcp_client();
+    c.set_link(LinkState::Down, t(10));
+    assert_eq!(
+        c.next_deadline(),
+        Some(t(3600)),
+        "down, the only DHCP deadline is the lease's end"
+    );
+    let out = c.advance_collect(t(3600));
+    assert_eq!(
+        c.iface().ipv4(),
+        None,
+        "withdrawn though nothing was renewed"
+    );
+    assert!(out
+        .events
+        .iter()
+        .any(|e| matches!(e, StackEvent::DhcpLeaseLost)));
+    assert!(out.frames.is_empty(), "nothing is sent down a dead link");
+}
+
 #[test]
 fn disable_dhcp_withdraws_the_lease_and_stops_the_client() {
     let mut c = dhcp_client();
@@ -573,6 +619,50 @@ fn dhcp6_lease_expiry_withdraws_the_address() {
 }
 
 #[test]
+fn a_dhcp6_lease_runs_out_on_time_while_the_link_is_down() {
+    let mut c = dhcp6_client();
+    dhcp6_drive_to_bound(&mut c);
+    c.set_link(LinkState::Down, t(10));
+    assert_eq!(c.next_deadline(), Some(t(7202)));
+    let out = c.advance_collect(t(7202));
+    assert!(!has_dhcp6_addr(&c), "withdrawn though nothing was renewed");
+    assert!(out
+        .events
+        .iter()
+        .any(|e| matches!(e, StackEvent::Dhcp6LeaseLost)));
+}
+
+/// Regression: on a rejoin the DHCPv6 client's first Confirm fell due while
+/// the link-local address was still being checked, was counted as sent though
+/// it could not leave, and the next waited a retransmission later.
+#[test]
+fn a_dhcp6_confirm_leaves_as_soon_as_the_link_local_address_is_usable() {
+    let mut c = dhcp6_client();
+    dhcp6_drive_to_bound(&mut c);
+    let mut out = StackOutput::default();
+    c.rejoin(Rejoin::Revalidate, 1, &mut out, t(100));
+    let mut usable_at = None;
+    let mut confirmed_at = None;
+    for step in 0..400 {
+        let now = Duration64::from_nanos(100_000_000_000 + step * 10_000_000);
+        let out = c.advance_collect(now);
+        if usable_at.is_none() && c.iface().link_local().is_some() {
+            usable_at = Some(step);
+        }
+        let confirm = out
+            .frames
+            .iter()
+            .filter_map(|frame| dhcp6_out(&frame.bytes))
+            .any(|(_, _, msg)| msg[0] == 4);
+        if confirm && confirmed_at.is_none() {
+            confirmed_at = Some(step);
+        }
+    }
+    let (usable, confirmed) = (usable_at.unwrap(), confirmed_at.unwrap());
+    assert_eq!(confirmed, usable, "the Confirm leaves the moment it can");
+}
+
+#[test]
 fn disable_dhcp6_withdraws_the_lease_and_stops_the_client() {
     let mut c = dhcp6_client();
     dhcp6_drive_to_bound(&mut c);
@@ -699,13 +789,30 @@ fn construction_refuses_bad_device_facts() {
     bad.mtu = 0;
     assert_eq!(
         Stack::new(
-            &StackConfig::new(bad, IID_A, 0, STACK_HASH_KEY),
-            temp_source(),
+            &StackConfig::new(bad, IID_A, STACK_HASH_KEY),
+            random_source(),
             t(0)
         )
         .err(),
         Some(StackError::BadDeviceFacts)
     );
+}
+
+#[test]
+fn only_a_loopback_is_built_over_no_address() {
+    let unaddressed = facts(MacAddress::new([0; 6]));
+    assert_eq!(
+        Stack::new(
+            &StackConfig::new(unaddressed, IID_A, STACK_HASH_KEY),
+            random_source(),
+            t(0)
+        )
+        .err(),
+        Some(StackError::BadDeviceFacts)
+    );
+    let mut loopback = StackConfig::new(unaddressed, [0; 8], STACK_HASH_KEY);
+    loopback.iface = IfaceConfig::loopback();
+    assert!(Stack::new(&loopback, random_source(), t(0)).is_ok());
 }
 
 #[test]
@@ -825,6 +932,11 @@ fn slaac_prefix() -> Ipv6Addr {
 /// Build a Router Advertisement frame from the fake router: one
 /// on-link + autonomous /64 prefix, source link-layer option.
 fn router_advertisement_frame(dest: Ipv6Addr, dest_mac: MacAddress) -> Vec<u8> {
+    router_advertisement_of(slaac_prefix(), dest, dest_mac)
+}
+
+/// [`router_advertisement_frame`] advertising `prefix`.
+fn router_advertisement_of(prefix: Ipv6Addr, dest: Ipv6Addr, dest_mac: MacAddress) -> Vec<u8> {
     let mut body = Vec::new();
     body.push(64); // cur hop limit
     body.push(0); // flags
@@ -842,7 +954,7 @@ fn router_advertisement_frame(dest: Ipv6Addr, dest_mac: MacAddress) -> Vec<u8> {
     body.extend_from_slice(&3600u32.to_be_bytes()); // valid
     body.extend_from_slice(&1800u32.to_be_bytes()); // preferred
     body.extend_from_slice(&0u32.to_be_bytes()); // reserved
-    body.extend_from_slice(&slaac_prefix().octets());
+    body.extend_from_slice(&prefix.octets());
     icmpv6_frame_from_router(dest, dest_mac, crate::nd::TYPE_ROUTER_ADVERTISEMENT, &body)
 }
 
@@ -924,13 +1036,9 @@ fn hostile_ra_from_non_link_local_source_is_ignored() {
     assert!(!a.iface().is_assigned(Ipv6Addr::from(expected)));
 }
 
-#[test]
-fn dad_probe_from_another_node_fails_our_tentative_address() {
-    let mut a = stack(MAC_A, IID_A);
-    a.advance_collect(t(0)); // link-local DAD NS out (still tentative)
-    let target = link_local(IID_A);
-    // Another node's DAD probe for the same address: NS from the
-    // unspecified source to the solicited-node group.
+/// Another node's duplicate-address probe for `target`: a Neighbour
+/// Solicitation from the unspecified source to its solicited-node group.
+fn dad_probe_frame(target: Ipv6Addr) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(&[0, 0, 0, 0]);
     body.extend_from_slice(&target.octets());
@@ -958,8 +1066,15 @@ fn dad_probe_from_another_node_fails_our_tentative_address() {
     )
     .expect("fits");
     frame[ETHERNET_HEADER_LEN..].copy_from_slice(&packet);
+    frame
+}
 
-    let out = a.on_frame_collect(&frame, t(0));
+#[test]
+fn dad_probe_from_another_node_fails_our_tentative_address() {
+    let mut a = stack(MAC_A, IID_A);
+    a.advance_collect(t(0)); // link-local DAD NS out (still tentative)
+    let target = link_local(IID_A);
+    let out = a.on_frame_collect(&dad_probe_frame(target), t(0));
     assert_eq!(out.events, [StackEvent::DadFailed { addr: target }]);
     assert!(a.iface().v6_disabled());
 }
@@ -1007,18 +1122,7 @@ fn unknown_ipv4_protocol_gets_rate_limited_protocol_unreachable() {
     b.set_ipv4_config(V4_B, 24, None).expect("configure B");
     // Prime A's neighbour cache: B's ARP request teaches A the
     // sender's binding, so the errors below transmit immediately.
-    let request = ArpPacket {
-        operation: OP_REQUEST,
-        sender_hardware: MAC_B,
-        sender_protocol: V4_B,
-        target_hardware: MacAddress([0; 6]),
-        target_protocol: V4_A,
-    };
-    let mut arp = [0u8; crate::arp::ARP_PACKET_LEN];
-    request.write(&mut arp).expect("fits");
-    let mut arp_frame = vec![0u8; ETHERNET_HEADER_LEN + arp.len()];
-    write_header(&mut arp_frame, BROADCAST, MAC_B, ETHERTYPE_ARP).expect("fits");
-    arp_frame[ETHERNET_HEADER_LEN..].copy_from_slice(&arp);
+    let arp_frame = arp_request(MAC_B, V4_B, V4_A);
     let out = a.on_frame_collect(&arp_frame, t(1));
     assert_eq!(out.frames.len(), 1, "A answers the ARP request");
     // Craft a datagram with an unknown transport protocol.
@@ -1115,18 +1219,7 @@ fn broadcast_is_never_accepted_for_tcp_icmp_or_an_unknown_protocol() {
     a.set_datagram_ports(&[9999]);
     // Prime the neighbour cache so a permitted reply would leave at once
     // rather than parking, otherwise an absent frame proves nothing.
-    let request = ArpPacket {
-        operation: OP_REQUEST,
-        sender_hardware: MAC_B,
-        sender_protocol: V4_B,
-        target_hardware: MacAddress([0; 6]),
-        target_protocol: V4_A,
-    };
-    let mut arp = [0u8; crate::arp::ARP_PACKET_LEN];
-    request.write(&mut arp).expect("fits");
-    let mut arp_frame = vec![0u8; ETHERNET_HEADER_LEN + arp.len()];
-    write_header(&mut arp_frame, BROADCAST, MAC_B, ETHERTYPE_ARP).expect("fits");
-    arp_frame[ETHERNET_HEADER_LEN..].copy_from_slice(&arp);
+    let arp_frame = arp_request(MAC_B, V4_B, V4_A);
     assert_eq!(a.on_frame_collect(&arp_frame, t(1)).frames.len(), 1);
 
     for destination in [Ipv4Addr::BROADCAST, Ipv4Addr::new(10, 0, 2, 255)] {
@@ -1249,18 +1342,7 @@ fn an_unknown_protocol_to_a_group_address_draws_no_icmp_error() {
     a.set_ipv4_config(V4_A, 24, None).expect("configure A");
     // Prime the neighbour cache so a permitted error would transmit at once
     // rather than parking — otherwise an absent frame proves nothing.
-    let request = ArpPacket {
-        operation: OP_REQUEST,
-        sender_hardware: MAC_B,
-        sender_protocol: V4_B,
-        target_hardware: MacAddress([0; 6]),
-        target_protocol: V4_A,
-    };
-    let mut arp = [0u8; crate::arp::ARP_PACKET_LEN];
-    request.write(&mut arp).expect("fits");
-    let mut arp_frame = vec![0u8; ETHERNET_HEADER_LEN + arp.len()];
-    write_header(&mut arp_frame, BROADCAST, MAC_B, ETHERTYPE_ARP).expect("fits");
-    arp_frame[ETHERNET_HEADER_LEN..].copy_from_slice(&arp);
+    let arp_frame = arp_request(MAC_B, V4_B, V4_A);
     assert_eq!(a.on_frame_collect(&arp_frame, t(1)).frames.len(), 1);
 
     let unknown_protocol = 253;
@@ -1355,7 +1437,7 @@ fn send_refusals_are_typed() {
         Err(SendError::NoSourceAddress)
     );
     // Link down refuses everything.
-    a.set_link(LinkState::Down);
+    a.set_link(LinkState::Down, t(0));
     assert_eq!(
         a.send_echo_request_collect(IpAddr::V4(V4_B), 1, 1, b"x", t(0)),
         Err(SendError::LinkDown)
@@ -1416,6 +1498,41 @@ fn unreachable_neighbor_drops_parked_packets_with_event() {
         ip: IpAddr::V4(V4_B)
     }));
     assert!(a.counters().pending_dropped > 0);
+}
+
+#[test]
+fn a_packet_parked_on_the_old_network_never_reaches_the_next() {
+    let mut a = stack(MAC_A, IID_A);
+    a.set_ipv4_config(V4_A, 24, None).expect("configure A");
+    a.send_datagram_collect(IpAddr::V4(V4_B), 5000, 7, b"old", t(1))
+        .expect("parked while the neighbour resolves");
+    let dropped = a.counters().pending_dropped;
+
+    let mut out = StackOutput::default();
+    a.rejoin(Rejoin::Revalidate, 1, &mut out, t(2));
+    assert_eq!(a.counters().pending_dropped, dropped + 1);
+
+    let answered = a.on_frame_collect(&arp_request(MAC_B, V4_B, V4_A), t(3));
+    assert!(
+        answered
+            .frames
+            .iter()
+            .filter_map(|frame| EthernetFrame::parse(&frame.bytes))
+            .all(|eth| eth.ethertype == ETHERTYPE_ARP),
+        "whoever holds that address on the next network hears only the ARP reply"
+    );
+}
+
+#[test]
+fn forgetting_the_network_keeps_the_buffers_of_its_parked_packets() {
+    let mut a = stack(MAC_A, IID_A);
+    a.set_ipv4_config(V4_A, 24, None).expect("configure A");
+    a.send_datagram_collect(IpAddr::V4(V4_B), 5000, 7, b"old", t(1))
+        .expect("parked while the neighbour resolves");
+    let pooled = a.bufs.free.len();
+    a.forget_the_network();
+    assert!(a.pending.is_empty());
+    assert_eq!(a.bufs.free.len(), pooled + 1);
 }
 
 #[test]
@@ -1517,7 +1634,7 @@ fn send_datagram_refusals_are_typed() {
         Err(SendError::NoRoute)
     );
     // Link down refuses everything.
-    a.set_link(LinkState::Down);
+    a.set_link(LinkState::Down, t(0));
     assert_eq!(
         a.send_datagram_collect(IpAddr::V4(V4_B), 1, 2, b"x", t(0)),
         Err(SendError::LinkDown)
@@ -1600,8 +1717,8 @@ fn stack_with_rx_csum(mac: MacAddress, iid: [u8; 8]) -> Stack {
     let mut f = facts(mac);
     f.offloads = tairix_abi::driver::net::NetOffloads::RX_CSUM_VALIDATED;
     Stack::new(
-        &StackConfig::new(f, iid, 0x1234, STACK_HASH_KEY),
-        temp_source(),
+        &StackConfig::new(f, iid, STACK_HASH_KEY),
+        random_source(),
         t(0),
     )
     .expect("valid facts")
@@ -2405,8 +2522,8 @@ fn tcp_v4_tx_checksum_offload_matches_the_software_path() {
     let mut off_facts = facts(MAC_A);
     off_facts.offloads = tairix_abi::driver::net::NetOffloads::TX_CSUM_TCP;
     let mut off = Stack::new(
-        &StackConfig::new(off_facts, IID_A, 0x1234, STACK_HASH_KEY),
-        temp_source(),
+        &StackConfig::new(off_facts, IID_A, STACK_HASH_KEY),
+        random_source(),
         t(0),
     )
     .expect("valid");
@@ -2496,8 +2613,8 @@ fn tcp_v4_tx_segmentation_offload_matches_the_software_path() {
     )
     .expect("defined bits");
     let mut off = Stack::new(
-        &StackConfig::new(facts_off, IID_A, 0x4321, STACK_HASH_KEY),
-        temp_source(),
+        &StackConfig::new(facts_off, IID_A, STACK_HASH_KEY),
+        random_source(),
         t(0),
     )
     .expect("valid");
@@ -2621,9 +2738,9 @@ fn tcp_v4_tx_segmentation_offload_matches_the_software_path() {
 
 #[test]
 fn ipv6_disabled_stack_forms_no_link_local_and_ignores_ra() {
-    let mut config = StackConfig::new(facts(MAC_A), IID_A, 0x1234, STACK_HASH_KEY);
+    let mut config = StackConfig::new(facts(MAC_A), IID_A, STACK_HASH_KEY);
     config.iface.ipv6_enabled = false;
-    let mut a = Stack::new(&config, temp_source(), t(0)).expect("valid facts");
+    let mut a = Stack::new(&config, random_source(), t(0)).expect("valid facts");
     assert!(a.iface().ipv6_addresses().next().is_none());
     // No DAD NS is emitted at bring-up for a disabled family.
     assert!(a.advance_collect(t(0)).frames.is_empty());
@@ -2639,9 +2756,9 @@ fn ipv6_disabled_stack_forms_no_link_local_and_ignores_ra() {
 
 #[test]
 fn re_enabling_ipv6_on_a_stack_brings_the_link_local_up() {
-    let mut config = StackConfig::new(facts(MAC_A), IID_A, 0x1234, STACK_HASH_KEY);
+    let mut config = StackConfig::new(facts(MAC_A), IID_A, STACK_HASH_KEY);
     config.iface.ipv6_enabled = false;
-    let mut a = Stack::new(&config, temp_source(), t(0)).expect("valid facts");
+    let mut a = Stack::new(&config, random_source(), t(0)).expect("valid facts");
     a.set_ipv6_enabled(true, t(0));
     // Bring-up proceeds exactly as for a natively-enabled interface.
     assert!(!a.advance_collect(t(0)).frames.is_empty()); // DAD NS
@@ -2672,9 +2789,9 @@ fn disabling_ipv6_at_runtime_flushes_addresses_and_clears_routes() {
 
 #[test]
 fn ipv4_disabled_stack_refuses_assignment() {
-    let mut config = StackConfig::new(facts(MAC_A), IID_A, 0x1234, STACK_HASH_KEY);
+    let mut config = StackConfig::new(facts(MAC_A), IID_A, STACK_HASH_KEY);
     config.ipv4_enabled = false;
-    let mut a = Stack::new(&config, temp_source(), t(0)).expect("valid facts");
+    let mut a = Stack::new(&config, random_source(), t(0)).expect("valid facts");
     assert_eq!(
         a.set_ipv4_config(V4_A, 24, None),
         Err(crate::iface::AddrError::V4Disabled)
@@ -2833,7 +2950,7 @@ fn the_device_group_set_matches_what_the_receive_path_accepts() {
     // Every entry is a group address — a unicast one would widen a device's
     // filter to another host — and none repeats.
     for (i, mac) in macs.iter().enumerate() {
-        assert!(crate::eth::is_group_mac(*mac), "{mac:?} is a group address");
+        assert!(mac.is_group(), "{mac:?} is a group address");
         assert!(!macs[..i].contains(mac), "{mac:?} appears once");
     }
 }
@@ -2903,6 +3020,36 @@ fn the_consumer_group_bound_fits_beside_the_engines_own_membership() {
     assert_eq!(
         s.join_multicast(IpAddr::V4(Ipv4Addr::new(239, 9, 1, 0)), t(1)),
         Err(McastError::CapacityExhausted)
+    );
+}
+
+/// The solicited-group pass skips an address set it already holds in full,
+/// so a join a full table refused must still be tried once room frees.
+#[test]
+fn a_solicited_group_the_full_table_refused_joins_once_room_frees() {
+    let mut s = stack(MAC_A, IID_A);
+    let _ = s.advance_collect(t(0));
+    let consumer = |n: u16| IpAddr::V6(Ipv6Addr::new(0xff05, 0, 0, 0, 0, 0, 0x99, n));
+    let mut joined = 0;
+    while s.join_multicast(consumer(joined), t(0)) == Ok(true) {
+        joined += 1;
+    }
+    // Low bits apart from the link-local's, so its solicited-node group is
+    // a group of its own.
+    let global = Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0x12, 0x3456);
+    s.add_ipv6_static(global, 64, t(0)).expect("adds");
+    let group = solicited_node_multicast(&global);
+    let _ = s.advance_collect(t(0));
+    let _ = s.advance_collect(t(0));
+    assert!(!s.membership_v6.is_member(group), "no room");
+
+    assert!(s.leave_multicast(consumer(0), t(1)));
+    for step in 1..4 {
+        let _ = s.advance_collect(t(step));
+    }
+    assert!(
+        s.membership_v6.is_member(group),
+        "tried again once room freed"
     );
 }
 
@@ -2988,18 +3135,7 @@ fn an_echo_probe_carries_its_hop_limit_in_the_ipv4_ttl() {
     let mut a = stack(MAC_A, IID_A);
     a.set_ipv4_config(V4_A, 24, None).expect("configure A");
     // Prime the neighbour so the request transmits instead of parking.
-    let request = ArpPacket {
-        operation: OP_REQUEST,
-        sender_hardware: MAC_B,
-        sender_protocol: V4_B,
-        target_hardware: MacAddress([0; 6]),
-        target_protocol: V4_A,
-    };
-    let mut arp = [0u8; crate::arp::ARP_PACKET_LEN];
-    request.write(&mut arp).expect("fits");
-    let mut arp_frame = vec![0u8; ETHERNET_HEADER_LEN + arp.len()];
-    write_header(&mut arp_frame, BROADCAST, MAC_B, ETHERTYPE_ARP).expect("fits");
-    arp_frame[ETHERNET_HEADER_LEN..].copy_from_slice(&arp);
+    let arp_frame = arp_request(MAC_B, V4_B, V4_A);
     let _ = a.on_frame_collect(&arp_frame, t(1));
 
     for (hop_limit, ttl) in [(NonZeroU8::new(3), 3), (None, crate::ipv4::DEFAULT_TTL)] {
@@ -3016,4 +3152,593 @@ fn an_echo_probe_carries_its_hop_limit_in_the_ipv4_ttl() {
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0][ETHERNET_HEADER_LEN + 8], ttl);
     }
+}
+
+/// A DHCPv4 client holding a lease from `t(0)`, IPv6 off.
+fn leased_dhcp_client() -> Stack {
+    let mut c = dhcp_client();
+    let xid = discover_xid(&c.advance_collect(t(0)).frames[0].bytes);
+    c.on_frame_collect(&dhcp_server_frame(2, xid, Some(3600)), t(0));
+    c.on_frame_collect(&dhcp_server_frame(5, xid, Some(3600)), t(0));
+    assert_eq!(c.iface().ipv4(), Some((DHCP_LEASED, 24)));
+    c
+}
+
+/// Each client→server DHCP message among `frames`, with its type.
+fn dhcp_messages(frames: &[TxFrame]) -> Vec<(u8, Vec<u8>)> {
+    frames
+        .iter()
+        .filter_map(|f| dhcp_out(&f.bytes))
+        .filter(|(source, dest, _)| (*source, *dest) == (68, 67))
+        .map(|(_, _, msg)| (dhcp_msg_type(&msg).unwrap_or(0), msg))
+        .collect()
+}
+
+/// The body of option `code` in a client DHCP message, if present.
+fn dhcp_option(msg: &[u8], code: u8) -> Option<Vec<u8>> {
+    let mut i = 240;
+    while i < msg.len() {
+        match msg[i] {
+            255 => return None,
+            0 => i += 1,
+            found => {
+                let len = usize::from(*msg.get(i + 1)?);
+                if found == code {
+                    return msg.get(i + 2..i + 2 + len).map(<[u8]>::to_vec);
+                }
+                i += 2 + len;
+            }
+        }
+    }
+    None
+}
+
+/// Whether `frames` carry a gratuitous ARP announcing `addr`.
+fn announces_v4(frames: &[TxFrame], addr: Ipv4Addr) -> bool {
+    frames.iter().any(|f| {
+        EthernetFrame::parse(&f.bytes)
+            .filter(|eth| eth.ethertype == ETHERTYPE_ARP)
+            .and_then(|eth| ArpPacket::parse(eth.payload))
+            .is_some_and(|arp| arp.sender_protocol == addr && arp.target_protocol == addr)
+    })
+}
+
+#[test]
+fn a_down_link_sends_nothing_and_holds_its_probes_for_it() {
+    let mut a = stack(MAC_A, IID_A);
+    a.set_link(LinkState::Down, t(0));
+    assert_eq!(a.next_deadline(), None, "nothing to wake for");
+    assert!(a.advance_collect(t(0)).frames.is_empty());
+    assert!(a.advance_collect(t(30)).frames.is_empty());
+    assert!(
+        a.iface().is_tentative(link_local(IID_A)),
+        "a probe into a dead link proves nothing"
+    );
+    a.set_link(LinkState::Up, t(40));
+    assert!(
+        !a.advance_collect(t(40)).frames.is_empty(),
+        "the probe goes"
+    );
+    assert!(a
+        .advance_collect(t(41))
+        .events
+        .contains(&StackEvent::AddressPreferred {
+            addr: link_local(IID_A)
+        }));
+}
+
+#[test]
+fn a_down_link_holds_the_dhcp_client_until_it_returns() {
+    let mut c = dhcp_client();
+    c.set_link(LinkState::Down, t(0));
+    assert!(c.advance_collect(t(0)).frames.is_empty());
+    assert!(
+        c.advance_collect(t(60)).frames.is_empty(),
+        "no retransmission into a dead link"
+    );
+    c.set_link(LinkState::Up, t(61));
+    let out = c.advance_collect(t(61));
+    assert_eq!(dhcp_messages(&out.frames).first().map(|m| m.0), Some(1));
+}
+
+#[test]
+fn buffers_handed_back_from_frames_and_events_are_pooled() {
+    let mut a = stack(MAC_A, IID_A);
+    let pooled = |a: &Stack| a.bufs.free.len();
+    let before = pooled(&a);
+    a.reclaim(vec![0u8; 64]);
+    a.reclaim_event(StackEvent::EchoReply {
+        source: IpAddr::V4(V4_B),
+        identifier: 1,
+        sequence: 1,
+        hop_limit: 64,
+        payload: vec![0u8; 32],
+    });
+    a.reclaim(Vec::new());
+    assert_eq!(
+        pooled(&a),
+        before + 2,
+        "an empty buffer holds nothing to reuse"
+    );
+}
+
+#[test]
+fn a_detached_engine_sends_nothing_until_it_rejoins_onto_an_attachment() {
+    let mut a = stack(MAC_A, IID_A);
+    a.set_ipv4_config(V4_A, 24, None).expect("configure A");
+    a.detach(t(5));
+    let mut out = StackOutput::default();
+    a.announce_presence(&mut out, t(5));
+    assert!(out.frames.is_empty(), "nothing it holds belongs anywhere");
+    a.rejoin(Rejoin::Revalidate, 9, &mut out, t(5));
+    assert!(announces_v4(&out.frames, V4_A));
+    assert!(out.frames.iter().all(|frame| frame.attachment == 9));
+    assert_eq!(a.attachment(), Some(9));
+}
+
+#[test]
+fn a_roam_announces_and_keeps_what_the_network_taught() {
+    let mut a = stack(MAC_A, IID_A);
+    let mut b = stack(MAC_B, IID_B);
+    a.set_ipv4_config(V4_A, 24, None).expect("configure A");
+    b.set_ipv4_config(V4_B, 24, None).expect("configure B");
+    bring_up(&mut a, &mut b);
+    let (mut events_a, mut events_b) = (Vec::new(), Vec::new());
+    let out = a
+        .send_datagram_collect(IpAddr::V4(V4_B), 5000, 7, b"x", t(2))
+        .expect("send");
+    let mut frames: VecDeque<TxFrame> = out.frames.into();
+    while let Some(frame) = frames.pop_front() {
+        let out_b = b.on_frame_collect(&frame.bytes, t(2));
+        events_b.extend(out_b.events);
+        for reply in out_b.frames {
+            let out_a = a.on_frame_collect(&reply.bytes, t(2));
+            events_a.extend(out_a.events);
+            frames.extend(out_a.frames);
+        }
+    }
+    assert!(a.neighbors().entry(IpAddr::V4(V4_B)).is_some());
+
+    let mut out = StackOutput::default();
+    a.rejoin(Rejoin::Roam, 1, &mut out, t(5));
+    assert!(announces_v4(&out.frames, V4_A));
+    assert!(
+        a.neighbors().entry(IpAddr::V4(V4_B)).is_some(),
+        "the same network"
+    );
+    assert!(!a.iface().is_tentative(link_local(IID_A)));
+}
+
+/// Regression: each roam of a link that roamed in a storm announced its
+/// addresses at once, so the link was told once a roam.
+#[test]
+fn a_roaming_storm_announces_at_the_retransmission_pace_and_owes_the_last() {
+    let mut a = stack(MAC_A, IID_A);
+    let mut b = stack(MAC_B, IID_B);
+    a.set_ipv4_config(V4_A, 24, None).expect("configure A");
+    bring_up(&mut a, &mut b);
+    let mut announced = Vec::new();
+    let mut last_roam = 0;
+    for tick in 0..50u64 {
+        let now = Duration64::from_nanos(10_000_000_000 + tick * 100_000_000);
+        if announces_v4(&a.advance_collect(now).frames, V4_A) {
+            announced.push(nanos(now));
+        }
+        if tick < 24 && tick % 3 == 0 {
+            let mut out = StackOutput::default();
+            a.rejoin(Rejoin::Roam, 1, &mut out, now);
+            last_roam = nanos(now);
+            if announces_v4(&out.frames, V4_A) {
+                announced.push(nanos(now));
+            } else {
+                let spacing = nanos(a.neighbors().retrans_timer());
+                assert!(
+                    a.next_deadline().is_some_and(
+                        |due| nanos(due) <= announced.last().copied().unwrap_or(0) + spacing
+                    ),
+                    "the owed announcement is woken for"
+                );
+            }
+        }
+    }
+    let retrans = nanos(NeighborConfig::default().retrans_timer);
+    assert!(
+        announced
+            .windows(2)
+            .all(|pair| pair[1] - pair[0] >= retrans),
+        "{announced:?}"
+    );
+    assert!(
+        announced.last().is_some_and(|&at| at >= last_roam),
+        "the last roam is announced: {announced:?}"
+    );
+}
+
+#[test]
+fn a_revalidation_rechecks_a_lease_before_announcing_it() {
+    let mut c = leased_dhcp_client();
+    let mut out = StackOutput::default();
+    c.rejoin(Rejoin::Revalidate, 1, &mut out, t(100));
+    let messages = dhcp_messages(&out.frames);
+    let [(3, request)] = messages.as_slice() else {
+        panic!("one REQUEST, got {messages:?}");
+    };
+    assert_eq!(
+        dhcp_option(request, 50).as_deref(),
+        Some(&DHCP_LEASED.octets()[..])
+    );
+    assert_eq!(
+        dhcp_option(request, 54),
+        None,
+        "INIT-REBOOT names no server"
+    );
+    assert!(!announces_v4(&out.frames, DHCP_LEASED), "not yet confirmed");
+    assert_eq!(
+        c.iface().ipv4(),
+        Some((DHCP_LEASED, 24)),
+        "in use meanwhile"
+    );
+
+    let xid = u32::from_be_bytes([request[4], request[5], request[6], request[7]]);
+    let out = c.on_frame_collect(&dhcp_server_frame(5, xid, Some(3600)), t(101));
+    assert!(
+        announces_v4(&out.frames, DHCP_LEASED),
+        "confirmed, so announced"
+    );
+    assert_eq!(c.iface().ipv4(), Some((DHCP_LEASED, 24)));
+}
+
+#[test]
+fn a_revalidation_announces_what_configuration_holds_and_checks_the_rest() {
+    let mut a = stack(MAC_A, IID_A);
+    let mut b = stack(MAC_B, IID_B);
+    a.set_ipv4_config(V4_A, 24, None).expect("configure A");
+    bring_up(&mut a, &mut b);
+    let mut out = StackOutput::default();
+    a.rejoin(Rejoin::Revalidate, 1, &mut out, t(5));
+    assert!(announces_v4(&out.frames, V4_A));
+    assert!(a.iface().is_tentative(link_local(IID_A)), "checked again");
+    assert!(a.neighbors().is_empty());
+}
+
+#[test]
+fn a_fresh_start_leaves_nothing_of_the_old_networks_identity() {
+    let mut c = leased_dhcp_client();
+    let fresh = MacAddress([0x06, 0x12, 0x34, 0x56, 0x78, 0x9A]);
+    let mut out = StackOutput::default();
+    c.rejoin(
+        Rejoin::Fresh {
+            mac: fresh,
+            interface_id: crate::iface::eui64_interface_id(fresh.0),
+        },
+        1,
+        &mut out,
+        t(100),
+    );
+    assert_eq!(c.mac(), fresh);
+    assert_eq!(c.iface().ipv4(), None, "that lease was the old network's");
+    assert!(out.events.contains(&StackEvent::DhcpLeaseLost));
+    let out = c.advance_collect(t(100));
+    let messages = dhcp_messages(&out.frames);
+    let [(1, discover)] = messages.as_slice() else {
+        panic!("one DISCOVER, got {messages:?}");
+    };
+    assert_eq!(&discover[28..34], &fresh.0[..], "from the new address");
+    assert!(out.frames.iter().all(|f| f.bytes[6..12] == fresh.0));
+}
+
+/// Regression: a fresh start kept the on-link routes the old network's
+/// routers advertised, every repeat of an advertisement counted its route
+/// again until no new prefix could be held, and an advertised prefix could
+/// replace a route configured by hand.
+#[test]
+fn routes_a_network_taught_go_with_it_count_once_and_yield_to_configured_ones() {
+    let mut a = stack(MAC_A, IID_A);
+    let mut b = stack(MAC_B, IID_B);
+    bring_up(&mut a, &mut b);
+    let all_nodes = ipv6_multicast_mac(&ALL_NODES);
+    let ra = router_advertisement_frame(ALL_NODES, all_nodes);
+    for at in 0..=crate::stack::MAX_RA_ROUTES {
+        a.on_frame_collect(&ra, t(2 + i64::try_from(at).unwrap()));
+    }
+    let learned = |stack: &Stack| {
+        stack
+            .routes_v6()
+            .iter()
+            .filter(|route| route.metadata == RouteKind::RaOnLink)
+            .count()
+    };
+    assert_eq!(learned(&a), 1, "one prefix, however often advertised");
+    let other = Ipv6Addr::new(0x2001, 0x0DB8, 1, 0, 0, 0, 0, 0);
+    a.on_frame_collect(&router_advertisement_of(other, ALL_NODES, all_nodes), t(50));
+    assert_eq!(learned(&a), 2, "a new prefix is still taken");
+
+    let configured = Ipv6Addr::new(0x2001, 0x0DB8, 2, 0, 0, 0, 0, 0);
+    a.add_route_v6(configured, 64, None).unwrap();
+    a.on_frame_collect(
+        &router_advertisement_of(configured, ALL_NODES, all_nodes),
+        t(51),
+    );
+    let kind_of = |stack: &Stack, prefix: Ipv6Addr| {
+        stack
+            .routes_v6()
+            .iter()
+            .find(|route| route.prefix.addr() == prefix)
+            .map(|route| route.metadata)
+    };
+    assert_eq!(kind_of(&a, configured), Some(RouteKind::Static));
+
+    let mut out = StackOutput::default();
+    a.rejoin(
+        Rejoin::Fresh {
+            mac: MacAddress([0x06, 0, 0, 0, 0, 7]),
+            interface_id: [0x04, 1, 2, 3, 4, 5, 6, 7],
+        },
+        1,
+        &mut out,
+        t(60),
+    );
+    assert_eq!(learned(&a), 0, "the old network's routes went with it");
+    assert_eq!(kind_of(&a, configured), Some(RouteKind::Static));
+}
+
+/// Regression: a TCP segment left from whatever address the interface held
+/// for its destination, so a connection opened on one network carried on
+/// from another's address.
+#[test]
+fn a_tcp_segment_leaves_only_from_an_address_still_held() {
+    use crate::addr::Ecn;
+    use crate::tcp::{SeqNumber, TcpFlags, TcpOptions, TcpSegmentMeta};
+    let mut a = stack(MAC_A, IID_A);
+    let mut b = stack(MAC_B, IID_B);
+    bring_up(&mut a, &mut b);
+    let dest = IpAddr::V6(link_local(IID_B));
+    let held = a.source_for(dest).expect("a source");
+    let meta = TcpSegmentMeta {
+        source_port: A_PORT,
+        destination_port: B_PORT,
+        seq: SeqNumber::new(1),
+        ack: SeqNumber::new(0),
+        flags: TcpFlags::SYN,
+        window: 1000,
+        urgent: 0,
+        options: TcpOptions::new(),
+    };
+    let mut out = StackOutput::default();
+    assert!(a
+        .send_tcp(held, dest, &meta, b"", None, Ecn::NotEct, t(3), &mut out)
+        .is_ok());
+    let stranger = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0DB8, 0, 0, 0, 0, 0, 9));
+    assert_eq!(
+        a.send_tcp(
+            stranger,
+            dest,
+            &meta,
+            b"",
+            None,
+            Ecn::NotEct,
+            t(3),
+            &mut out
+        ),
+        Err(SendError::NoSourceAddress)
+    );
+    let mut out = StackOutput::default();
+    a.rejoin(
+        Rejoin::Fresh {
+            mac: MacAddress([0x06, 0, 0, 0, 0, 7]),
+            interface_id: [0x04, 1, 2, 3, 4, 5, 6, 7],
+        },
+        1,
+        &mut out,
+        t(5),
+    );
+    let IpAddr::V6(old) = held else {
+        panic!("a link-local source");
+    };
+    assert!(out
+        .events
+        .contains(&StackEvent::AddressInvalidated { addr: old }));
+    assert_eq!(
+        a.send_tcp(held, dest, &meta, b"", None, Ecn::NotEct, t(5), &mut out),
+        Err(SendError::NoSourceAddress)
+    );
+}
+
+/// Regression: a link that came back made every address tentative again,
+/// and a segment from one was refused as from an address let go, which ends
+/// the connection; it is held still, so the segment waits.
+#[test]
+fn a_segment_from_an_address_proving_itself_again_waits() {
+    use crate::addr::Ecn;
+    use crate::tcp::{SeqNumber, TcpFlags, TcpOptions, TcpSegmentMeta};
+    let mut a = stack(MAC_A, IID_A);
+    let mut b = stack(MAC_B, IID_B);
+    bring_up(&mut a, &mut b);
+    let dest = IpAddr::V6(link_local(IID_B));
+    let held = a.source_for(dest).expect("a source");
+    let meta = TcpSegmentMeta {
+        source_port: A_PORT,
+        destination_port: B_PORT,
+        seq: SeqNumber::new(1),
+        ack: SeqNumber::new(0),
+        flags: TcpFlags::ACK,
+        window: 1000,
+        urgent: 0,
+        options: TcpOptions::new(),
+    };
+    let mut out = StackOutput::default();
+    a.rejoin(Rejoin::Revalidate, 1, &mut out, t(5));
+    assert_eq!(
+        a.send_tcp(held, dest, &meta, b"", None, Ecn::NotEct, t(5), &mut out),
+        Err(SendError::SourceTentative)
+    );
+}
+
+#[test]
+fn a_fresh_start_forms_the_link_local_address_anew() {
+    let mut a = stack(MAC_A, IID_A);
+    let mut b = stack(MAC_B, IID_B);
+    bring_up(&mut a, &mut b);
+    let fresh_iid = [0x04, 1, 2, 3, 4, 5, 6, 7];
+    let mut out = StackOutput::default();
+    a.rejoin(
+        Rejoin::Fresh {
+            mac: MacAddress([0x06, 0, 0, 0, 0, 7]),
+            interface_id: fresh_iid,
+        },
+        1,
+        &mut out,
+        t(5),
+    );
+    assert!(a
+        .iface()
+        .ipv6_addresses()
+        .all(|info| info.addr != link_local(IID_A)));
+    assert!(a.iface().is_tentative(link_local(fresh_iid)));
+}
+
+#[test]
+fn a_leased_address_another_host_holds_is_declined() {
+    let mut c = dhcp6_client();
+    dhcp6_drive_to_bound(&mut c);
+    assert!(c.iface().is_tentative(DHCP6_LEASED));
+    let out = c.on_frame_collect(&dad_probe_frame(DHCP6_LEASED), t(2));
+    assert!(out
+        .events
+        .contains(&StackEvent::DadFailed { addr: DHCP6_LEASED }));
+    assert!(out.events.contains(&StackEvent::Dhcp6LeaseLost));
+    assert!(!has_dhcp6_addr(&c));
+    assert!(
+        out.frames
+            .iter()
+            .filter_map(|f| dhcp6_out(&f.bytes))
+            .any(|(source, dest, msg)| (source, dest, msg[0]) == (546, 547, 9)),
+        "a Decline goes to the servers"
+    );
+}
+
+/// The Identification of each IPv4 packet among `frames`.
+fn identifications(frames: &[TxFrame]) -> Vec<u16> {
+    frames
+        .iter()
+        .filter_map(|f| EthernetFrame::parse(&f.bytes))
+        .filter(|eth| eth.ethertype == ETHERTYPE_IPV4)
+        .filter_map(|eth| {
+            Ipv4Header::parse(eth.payload).map(|(header, _, _)| header.identification)
+        })
+        .collect()
+}
+
+#[test]
+fn identification_counts_per_flow_and_is_redrawn_on_another_attachment() {
+    let mut a = stack(MAC_A, IID_A);
+    a.set_ipv4_config(V4_A, 24, None).expect("configure");
+    let group = IpAddr::V4(Ipv4Addr::new(239, 1, 2, 3));
+    let send = |a: &mut Stack, at| {
+        identifications(
+            &a.send_datagram_collect(group, 5000, 9, b"x", t(at))
+                .expect("send")
+                .frames,
+        )
+    };
+    let first = send(&mut a, 3);
+    let second = send(&mut a, 3);
+    assert_eq!(second, [first[0].wrapping_add(1)]);
+    let mut out = StackOutput::default();
+    a.rejoin(Rejoin::Revalidate, 1, &mut out, t(3));
+    let after = send(&mut a, 3);
+    assert_ne!(after, [second[0].wrapping_add(1)], "nothing carries over");
+}
+
+/// Each MLD report among `frames`, by its position: its source and the
+/// group its one record names.
+fn mld_reports(frames: &[TxFrame]) -> Vec<(usize, Ipv6Addr, Ipv6Addr)> {
+    frames
+        .iter()
+        .enumerate()
+        .filter_map(|(at, frame)| {
+            let eth = EthernetFrame::parse(&frame.bytes)?;
+            let (header, payload) = Ipv6Header::parse(eth.payload)?;
+            let icmp = payload.get(HBH_ROUTER_ALERT_LEN..)?;
+            let report = header.next_header == NEXT_HEADER_HOP_BY_HOP
+                && icmp.first() == Some(&TYPE_MLDV2_REPORT);
+            let group: [u8; 16] = icmp.get(12..28)?.try_into().ok()?;
+            report.then(|| (at, header.source, Ipv6Addr::from(group)))
+        })
+        .collect()
+}
+
+/// Each duplicate-address probe among `frames`, by its position and target.
+fn dad_probes(frames: &[TxFrame]) -> Vec<(usize, Ipv6Addr)> {
+    frames
+        .iter()
+        .enumerate()
+        .filter_map(|(at, frame)| {
+            let eth = EthernetFrame::parse(&frame.bytes)?;
+            let (header, payload) = Ipv6Header::parse(eth.payload)?;
+            let probe = header.next_header == NEXT_HEADER_ICMPV6
+                && header.source == Ipv6Addr::from([0u8; 16])
+                && payload.first() == Some(&crate::nd::TYPE_NEIGHBOR_SOLICITATION);
+            let target: [u8; 16] = payload.get(8..24)?.try_into().ok()?;
+            probe.then(|| (at, Ipv6Addr::from(target)))
+        })
+        .collect()
+}
+
+/// Regression: a tentative address's solicited-node group was joined only
+/// once it had passed duplicate detection, and a report had no source until
+/// the link-local address was valid, so a switch that snoops membership need
+/// not forward another node's probe for the same address.
+#[test]
+fn a_tentative_addresss_group_is_reported_before_its_first_probe() {
+    let mut a = stack(MAC_A, IID_A);
+    let out = a.advance_collect(t(0));
+    let ours = link_local(IID_A);
+    let group = solicited_node_multicast(&ours);
+    let reports = mld_reports(&out.frames);
+    let probes = dad_probes(&out.frames);
+    let report = reports
+        .iter()
+        .find(|report| report.2 == group)
+        .expect("the group is reported");
+    let probe = probes
+        .iter()
+        .find(|probe| probe.1 == ours)
+        .expect("the address is probed");
+    assert!(report.0 < probe.0, "the join goes first");
+    assert_eq!(
+        report.1,
+        Ipv6Addr::from([0u8; 16]),
+        "from the unspecified address"
+    );
+}
+
+#[test]
+fn a_fresh_start_tells_the_new_network_nothing_of_the_old_addresses() {
+    let mut a = stack(MAC_A, IID_A);
+    let mut b = stack(MAC_B, IID_B);
+    bring_up(&mut a, &mut b);
+    let old_group = solicited_node_multicast(&link_local(IID_A));
+    let fresh_iid = [0x04, 1, 2, 3, 4, 5, 6, 7];
+    let mut out = StackOutput::default();
+    a.rejoin(
+        Rejoin::Fresh {
+            mac: MacAddress([0x06, 0, 0, 0, 0, 7]),
+            interface_id: fresh_iid,
+        },
+        1,
+        &mut out,
+        t(5),
+    );
+    let mut reports = mld_reports(&out.frames);
+    for at in 5..8 {
+        reports.extend(mld_reports(&a.advance_collect(t(at)).frames));
+    }
+    assert!(
+        reports.iter().all(|report| report.2 != old_group),
+        "no word of the old group"
+    );
+    assert!(reports
+        .iter()
+        .any(|report| report.2 == solicited_node_multicast(&link_local(fresh_iid))));
 }

@@ -46,12 +46,12 @@ fn scanned_record(sink: &TestSink) -> (usize, usize) {
 }
 
 #[test]
-fn a_nested_store_enumerates_every_regular_file_in_order() {
+fn a_nested_store_enumerates_every_bundle_in_order() {
     let mut fs = MockStore::new();
-    // The chain drivers, nested `<class>/<leaf>/<file>`.
-    fs.add_file("/System/Drivers/bus_usb");
-    fs.add_file("/System/Drivers/pcie/host/driver");
-    fs.add_file("/System/Drivers/usb_hid");
+    // The chain drivers, nested `<class>[/<leaf>]/<driver>/Run`.
+    fs.add_file("/System/Drivers/bus_usb/Run");
+    fs.add_file("/System/Drivers/pcie/host/driver/Run");
+    fs.add_file("/System/Drivers/usb_hid/Run");
 
     let sink = TestSink::new();
     let drivers = scan(&mut fs, &sink);
@@ -59,12 +59,30 @@ fn a_nested_store_enumerates_every_regular_file_in_order() {
     assert_eq!(
         drivers,
         alloc::vec![
-            "/System/Drivers/bus_usb".to_string(),
-            "/System/Drivers/pcie/host/driver".to_string(),
-            "/System/Drivers/usb_hid".to_string(),
+            "/System/Drivers/bus_usb/Run".to_string(),
+            "/System/Drivers/pcie/host/driver/Run".to_string(),
+            "/System/Drivers/usb_hid/Run".to_string(),
         ]
     );
     assert_eq!(scanned_record(&sink), (3, 0));
+}
+
+#[test]
+fn what_a_bundle_carries_beside_its_run_is_no_image() {
+    let mut fs = MockStore::new();
+    fs.add_file("/System/Drivers/network/radio/Run");
+    fs.add_file("/System/Drivers/network/radio/Firmware/radio.bin");
+    fs.add_file("/System/Drivers/network/radio/Firmware/Run");
+    fs.add_file("/System/Drivers/network/radio/notes.txt");
+
+    let sink = TestSink::new();
+    let drivers = scan(&mut fs, &sink);
+
+    assert_eq!(
+        drivers,
+        alloc::vec!["/System/Drivers/network/radio/Run".to_string()]
+    );
+    assert_eq!(scanned_record(&sink), (1, 0), "and nothing was skipped");
 }
 
 #[test]
@@ -99,9 +117,9 @@ fn an_entirely_absent_system_tree_yields_nothing() {
 #[test]
 fn an_unreadable_subdirectory_is_skipped_and_the_walk_continues() {
     let mut fs = MockStore::new();
-    fs.add_file("/System/Drivers/bus_usb");
+    fs.add_file("/System/Drivers/bus_usb/Run");
     let private = fs.add_dir("/System/Drivers/private");
-    fs.add_file("/System/Drivers/private/secret");
+    fs.add_file("/System/Drivers/private/secret/Run");
     // The subdir is owned by another user with no group/other access: the
     // uid-0 boot identity cannot list it (no bypass).
     fs.set_security(private, NodeSecurity::new(0o700, 7, 7));
@@ -110,7 +128,10 @@ fn an_unreadable_subdirectory_is_skipped_and_the_walk_continues() {
     let drivers = scan(&mut fs, &sink);
 
     // The readable driver is found; the unreadable subtree is skipped.
-    assert_eq!(drivers, alloc::vec!["/System/Drivers/bus_usb".to_string()]);
+    assert_eq!(
+        drivers,
+        alloc::vec!["/System/Drivers/bus_usb/Run".to_string()]
+    );
     assert_eq!(scanned_record(&sink), (1, 1));
 }
 
@@ -124,15 +145,19 @@ fn a_node_below_the_depth_bound_is_refused() {
         path.push_str("/d");
         path.push_str(&level.to_string());
     }
-    path.push_str("/too_deep");
+    path.push_str("/Run");
     fs.add_file(&path);
-    // A reachable driver at depth 0 to prove the walk still produced output.
-    fs.add_file("/System/Drivers/shallow");
+    // A reachable driver one level down to prove the walk still produced
+    // output.
+    fs.add_file("/System/Drivers/shallow/Run");
 
     let sink = TestSink::new();
     let drivers = scan(&mut fs, &sink);
 
-    assert_eq!(drivers, alloc::vec!["/System/Drivers/shallow".to_string()]);
+    assert_eq!(
+        drivers,
+        alloc::vec!["/System/Drivers/shallow/Run".to_string()]
+    );
     let (found, skipped) = scanned_record(&sink);
     assert_eq!(found, 1);
     assert!(skipped >= 1, "the over-deep directory is refused");
@@ -143,7 +168,7 @@ fn the_driver_count_is_bounded() {
     let mut fs = MockStore::new();
     let total = MAX_STORE_DRIVERS + 5;
     for i in 0..total {
-        fs.add_file(&alloc::format!("/System/Drivers/drv{i:04}"));
+        fs.add_file(&alloc::format!("/System/Drivers/drv{i:04}/Run"));
     }
 
     let sink = TestSink::new();
@@ -412,6 +437,34 @@ fn read_image_refuses_a_directory() {
         ),
         Err(DriverImageError::NotAFile)
     );
+}
+
+/// A link planted in a bundle is no file of it: followed, it would reach a
+/// file anywhere the boot identity can read.
+#[test]
+fn a_store_read_refuses_a_link_at_the_final_component() {
+    let mut fs = MockStore::new();
+    fs.add_file_with("/System/Security/Keys/secret", b"key material");
+    fs.add_symlink(
+        "/System/Drivers/network/radio/Firmware/fw.bin",
+        "/System/Security/Keys/secret",
+    );
+
+    let reader = DriverImageReader::open().expect("root mount builds");
+    let mut buf = Vec::new();
+    assert_eq!(
+        reader.read_range(
+            &mut fs,
+            DRIVER_STORE_PATH,
+            "/System/Drivers/network/radio/Firmware/fw.bin",
+            64,
+            0,
+            64,
+            &mut buf
+        ),
+        Err(DriverImageError::NotAFile)
+    );
+    assert!(buf.is_empty(), "nothing read through it");
 }
 
 #[test]

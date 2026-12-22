@@ -648,6 +648,40 @@ wan.ipv4.method dhcp
 wan.ipv6.method disabled
 ";
 
+/// The address the Wi-Fi vertical's host DHCP server leases the second client
+/// it sees: the guest on the second network it joins, from that network's own
+/// private address, so the lease it takes there is a fresh one.
+pub const DHCP_SECOND_LEASED_V4: Ipv4Addr = Ipv4Addr::new(192, 168, 66, 51);
+
+/// The alias the Wi-Fi vertical's `network.conf` binds the radio to: the name
+/// the device manager gives the first radio.
+pub const WIFI_IFACE_ALIAS: &str = "wlan0";
+
+/// The aarch64 Wi-Fi vertical's `network.conf`: the radio at the NIC's bus
+/// location, addressed by DHCPv4 alone.
+pub const WIFI_NETWORK_CONF_AARCH64: &str = "\
+wlan0.kind wireless
+wlan0.match.node 0xa003c00
+wlan0.ipv4.method dhcp
+wlan0.ipv6.method disabled
+";
+
+/// The x86_64 Wi-Fi vertical's `network.conf`.
+pub const WIFI_NETWORK_CONF_X86_64: &str = "\
+wlan0.kind wireless
+wlan0.match.node 0xfe004000
+wlan0.ipv4.method dhcp
+wlan0.ipv6.method disabled
+";
+
+/// The riscv64 Wi-Fi vertical's `network.conf`.
+pub const WIFI_NETWORK_CONF_RISCV64: &str = "\
+wlan0.kind wireless
+wlan0.match.node 0x10007000
+wlan0.ipv4.method dhcp
+wlan0.ipv6.method disabled
+";
+
 // --- DHCPv6 vertical (DHCP D4c) ----------------------------------------
 //
 // The DHCPv6 vertical proves RFC 8415 stateful IPv6 address configuration
@@ -1082,6 +1116,32 @@ mod tests {
             .expect("the bond carries a static IPv6 address");
         assert_eq!(v6.addr, GUEST_STATIC_V6);
         assert_eq!(v6.prefix, STATIC_PREFIX_LEN);
+    }
+
+    /// Each board's planted Wi-Fi `network.conf` binds the radio where that
+    /// board puts its NIC, and the second network leases a fresh address.
+    #[test]
+    fn wifi_network_confs_name_the_radio_where_each_board_puts_the_nic() {
+        for (text, node) in [
+            (WIFI_NETWORK_CONF_AARCH64, GUEST_NIC_NODE_LOCATION_AARCH64),
+            (WIFI_NETWORK_CONF_X86_64, GUEST_NIC_NODE_LOCATION_X86_64),
+            (WIFI_NETWORK_CONF_RISCV64, GUEST_NIC_NODE_LOCATION_RISCV64),
+        ] {
+            let config = tairix_netconfig::NetworkConfig::parse(text)
+                .expect("the planted Wi-Fi network.conf parses and validates");
+            let iface = config
+                .interface(WIFI_IFACE_ALIAS)
+                .expect("the config declares the radio");
+            assert_eq!(iface.kind(), tairix_netconfig::IfaceKind::Wireless);
+            assert_eq!(iface.match_node, Some(node));
+            assert_eq!(iface.ipv4_method(), tairix_netconfig::Ipv4Method::Dhcp);
+            assert_eq!(iface.ipv6_method(), tairix_netconfig::Ipv6Method::Disabled);
+        }
+        assert_eq!(
+            DHCP_SECOND_LEASED_V4.octets()[..3],
+            DHCP_SERVER_V4.octets()[..3]
+        );
+        assert!(![DHCP_SERVER_V4, DHCP_LEASED_V4].contains(&DHCP_SECOND_LEASED_V4));
     }
 
     /// The planted DHCP `network.conf` and the wire location/alias constants

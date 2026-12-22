@@ -505,7 +505,7 @@ mount authority may present a share to anyone but you.` The kernel still
 decides. A
 credentials file is opened, judged on the descriptor it was opened as (a
 regular file of the caller's own with no group or other bits,
-`credentials::admissible`) and read into an erased buffer. A password that
+`secret_file_admissible`) and read into an erased buffer. A password that
 cannot be read is reported with why, in the words every share command
 shares (`SignInError`'s `Display`): `mount: no password was read: standard
 input is not a terminal.` (or `the input ended first`, `it is
@@ -721,7 +721,7 @@ computers WS-Discovery names — and writes a tree: each workgroup or domain a
 host said it belongs to at the margin, its hosts one tab in as `\\NAME` and
 where each is reached (`Endpoint::reached_at`), a host that said none before
 them, one whose name mixes scripts as an impersonation would marked
-`[Name mixes scripts]` (the catalogue's own `MIXED_SCRIPTS`, the file manager's
+`[Name mixes scripts]` (`lib/visible`'s `MIXED_SCRIPTS`, the file manager's
 type-column words). `-S` asks for that tree explicitly; `-D` writes only the
 workgroups and domains, each once. The names are the catalogue's own shown
 forms (`Endpoint::shown_name`, `shown_membership`), the ones the file

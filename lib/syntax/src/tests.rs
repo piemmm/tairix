@@ -737,8 +737,8 @@ fn the_network_store_colours_interface_key_and_value() {
         Error
     ));
     assert!(has(
-        &line(Format::NetworkConfig, "0bad.kind ethernet"),
-        "0bad.kind",
+        &line(Format::NetworkConfig, "-bad.kind ethernet"),
+        "-bad.kind",
         Error
     ));
 }

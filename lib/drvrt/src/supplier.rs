@@ -82,6 +82,19 @@ pub trait Supplier {
         Ok(())
     }
 
+    /// The kernel silenced the device of the interrupt line at `index`, a line
+    /// it shares with a device the kernel drives: turn the device's interrupt
+    /// on again and service it. Only a node the kernel can silence is ever
+    /// told.
+    ///
+    /// # Errors
+    ///
+    /// The fault that ends the service; by default the supplier cannot turn
+    /// its device on again, and ends.
+    fn silenced(&mut self, _index: usize) -> Result<(), DriverError> {
+        Err(DriverError::DeviceFault)
+    }
+
     /// When, in microseconds on the monotonic clock
     /// [`Delay::now_us`](tairix_abi::Delay::now_us) reads, the supplier is
     /// next due [`Supplier::expired`]; [`None`] while it awaits nothing.
@@ -177,8 +190,137 @@ pub(crate) enum Timer {
 pub(crate) fn timer(deadline_us: Option<u64>, now_us: u64) -> Timer {
     match deadline_us {
         Some(at) if at <= now_us => Timer::Due,
-        Some(at) => Timer::Wait((at - now_us).saturating_mul(1_000)),
+        Some(at) => Timer::Wait((at - now_us).saturating_mul(tairix_abi::time::NANOS_PER_MICRO)),
         None => Timer::Wait(tairix_abi::time::NO_TIMEOUT_NS),
+    }
+}
+
+/// Why a supplier could not be told of its silenced devices, as the loop
+/// serving it ends for it.
+#[cfg(any(test, target_os = "none"))]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Untold {
+    /// Asking a line faulted.
+    WaitFaulted,
+    /// The supplier could not service what it was told.
+    EventFaulted,
+}
+
+/// Tell `supplier` of each interrupt line among `wakes` whose device the
+/// kernel silenced, and of a fire one holds besides, asking each through
+/// `take`, `irq_wait` with no wait: a wait set says only that some member's
+/// device was silenced.
+#[cfg(any(test, target_os = "none"))]
+pub(crate) fn tell_silenced<S: Supplier + ?Sized>(
+    wakes: &[tairix_abi::driver::DeviceWake],
+    supplier: &mut S,
+    mut take: impl FnMut(u64) -> i64,
+) -> Result<(), Untold> {
+    for (index, wake) in wakes.iter().enumerate() {
+        let tairix_abi::driver::DeviceWake::Irq(handle) = *wake else {
+            continue;
+        };
+        let told = match take(handle) {
+            0 => supplier.woke(index),
+            ret => match Errno::from_syscall(ret) {
+                Errno::Silenced => supplier.silenced(index),
+                Errno::TimedOut => Ok(()),
+                _ => return Err(Untold::WaitFaulted),
+            },
+        };
+        told.map_err(|_| Untold::EventFaulted)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod silenced_tests {
+    use super::{tell_silenced, Supplier, Untold};
+    use alloc::vec::Vec;
+    use tairix_abi::driver::DeviceWake;
+    use tairix_abi::{DriverError, Errno, ProcId};
+
+    #[derive(Default)]
+    struct Told {
+        woke: Vec<usize>,
+        silenced: Vec<usize>,
+        refuse: bool,
+    }
+
+    impl Supplier for Told {
+        fn serve(&mut self, _ticket: u64, _frame: &[u8]) {}
+
+        fn peer_exited(&mut self, _peer: ProcId) {}
+
+        fn woke(&mut self, index: usize) -> Result<(), DriverError> {
+            self.woke.push(index);
+            Ok(())
+        }
+
+        fn silenced(&mut self, index: usize) -> Result<(), DriverError> {
+            self.silenced.push(index);
+            if self.refuse {
+                return Err(DriverError::DeviceFault);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn each_line_is_asked_and_a_silence_or_a_fire_reaches_the_supplier() {
+        let wakes = [
+            DeviceWake::Irq(10),
+            DeviceWake::Port(3),
+            DeviceWake::Irq(11),
+            DeviceWake::Irq(12),
+        ];
+        let mut asked = Vec::new();
+        let mut told = Told::default();
+        let answer = tell_silenced(&wakes, &mut told, |handle| {
+            asked.push(handle);
+            match handle {
+                10 => Errno::Silenced.to_syscall(),
+                11 => 0,
+                _ => Errno::TimedOut.to_syscall(),
+            }
+        });
+        assert_eq!(answer, Ok(()));
+        assert_eq!(asked, [10, 11, 12], "only the interrupt lines are asked");
+        assert_eq!(told.silenced, [0]);
+        assert_eq!(told.woke, [2], "a fire taken in asking is serviced");
+    }
+
+    #[test]
+    fn a_line_that_faults_or_a_supplier_that_cannot_recover_ends_the_service() {
+        let wakes = [DeviceWake::Irq(10)];
+        let mut told = Told::default();
+        assert_eq!(
+            tell_silenced(&wakes, &mut told, |_| Errno::DeviceFault.to_syscall()),
+            Err(Untold::WaitFaulted)
+        );
+        let mut told = Told {
+            refuse: true,
+            ..Told::default()
+        };
+        assert_eq!(
+            tell_silenced(&wakes, &mut told, |_| Errno::Silenced.to_syscall()),
+            Err(Untold::EventFaulted)
+        );
+    }
+
+    #[test]
+    fn a_supplier_that_never_said_it_could_recover_is_ended() {
+        struct Plain;
+        impl Supplier for Plain {
+            fn serve(&mut self, _ticket: u64, _frame: &[u8]) {}
+            fn peer_exited(&mut self, _peer: ProcId) {}
+        }
+        assert_eq!(
+            tell_silenced(&[DeviceWake::Irq(10)], &mut Plain, |_| {
+                Errno::Silenced.to_syscall()
+            }),
+            Err(Untold::EventFaulted)
+        );
     }
 }
 

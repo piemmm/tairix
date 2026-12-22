@@ -1,0 +1,32 @@
+[package]
+name = "tairix-wlan"
+description = "TAIRiX IEEE 802.11 engine (`lib/wlan`): the information elements, the RSNE and its negotiation, the EAPOL-Key handshakes, SAE, network selection and the station management engine — pure, no_std, host-testable, every decoder total and fail-closed (`plans/WIRELESS.md`)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The vocabulary shared with the driver channel and the client protocol:
+# SSIDs, channels, ciphers, AKMs, security classes, and the frames the engine
+# writes to a radio.
+tairix-abi = { path = "../abi", version = "=0.0.0" }
+# Every key the handshakes derive, wrap and check: the 802.11 PRF and KDF,
+# AES key wrap, the EAPOL MICs, and SAE's group arithmetic.
+tairix-crypto = { path = "../crypto", version = "=0.0.0" }
+# The buffers secrets live in, erased when dropped.
+tairix-util = { path = "../util", version = "=0.0.0" }
+
+[dev-dependencies]
+# The access point the handshake and engine integration tests join.
+tairix-test-wlanap = { path = "../../tests/wlanap", version = "=0.0.0" }
+# The driver side of the radio channel the engine tests reach the simulated
+# radio through, as the service reaches a real one.
+tairix-wlanchan = { path = "../wlanchan", version = "=0.0.0" }
+# The fuzz harnesses' seed and budget seam.
+tairix-fuzzseed = { path = "../../tests/fuzzseed", version = "=0.0.0" }

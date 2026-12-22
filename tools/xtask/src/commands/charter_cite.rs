@@ -161,6 +161,11 @@ const SOURCES: &[&str] = &[
     // Wire and file formats.
     "DHCP",
     "DNS",
+    // Wireless LANs: IEEE 802.11 and 802.1X, and the Wi-Fi Alliance's WPA3
+    // specification.
+    "IEEE",
+    "802.11",
+    "WPA3",
     "ICMP",
     "TCP",
     "Ethernet",

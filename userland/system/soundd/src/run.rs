@@ -22,7 +22,7 @@ mod program {
     use tairix_abi::audio::{AudioGain, AudioNotify, OpenParams};
     use tairix_abi::driver::audio::Frames;
     use tairix_abi::fs::{FileKind, FileStat, OpenFlags};
-    use tairix_abi::notice::{Notice, NoticeTopic, NOTICE_PAYLOAD_MAX};
+    use tairix_abi::notice::{Notice, NoticeTopic};
     use tairix_abi::sound_cue::{CUE_REPLY_LEN, CUE_REQUEST_MAX, SOUND_CUE_ENDPOINT};
     use tairix_abi::{Errno, ProcId, WaitSetOp, WaitSourceKind};
     use tairix_audio::live::{LiveStream, RtAudio};
@@ -258,10 +258,7 @@ mod program {
     /// session's process holds it — and, failing closed, when the lease cannot
     /// be read.
     fn seat() -> Option<ProcId> {
-        let mut buf = [0u8; NOTICE_PAYLOAD_MAX];
-        let read =
-            usize::try_from(tairix_rt::notice_read(NoticeTopic::DisplayLease, &mut buf)).ok()?;
-        match Notice::decode(NoticeTopic::DisplayLease, buf.get(..read)?) {
+        match tairix_rt::notice(NoticeTopic::DisplayLease) {
             Ok(Notice::DisplayLease(lease)) => lease.session(),
             _ => None,
         }

@@ -121,6 +121,10 @@ impl SyscallHandlers for CountingHandlers {
         self.bump();
         Ok(0)
     }
+    fn irq_rearm(&self, _c: &CallerContext<'_>, _h: IrqHandle) -> SyscallResult {
+        self.bump();
+        Ok(0)
+    }
     fn random_get(
         &self,
         _c: &CallerContext<'_>,

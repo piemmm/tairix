@@ -22,7 +22,7 @@ use crate::paint::{
     key_activation, paint_bead, paint_chevron, paint_icon_slot, paint_plate, paint_run,
     plate_border, pointer_activation, resolve_bead, resolve_frame, resolve_rail, role_font,
     run_width, surface_rect, text_plate_height, to_i32, withheld, ArtworkTone, BeadShape,
-    ChevronDir, PlateStyle,
+    ChevronDir, Measured, PlateStyle,
 };
 use crate::state::{
     ActivityState, ControlDisposition, ControlRole, ControlState, PlateSeating, PointerState,
@@ -409,6 +409,9 @@ pub struct Button {
     /// Whether a primary press landed on this button and has not yet been
     /// released; the press *look* lives in `state.pointer`.
     armed: RenderInvariant<bool>,
+    /// The label's width in the face it was measured in: a panel lays the
+    /// button out on every event it routes.
+    label_width: Measured<BitmapFont>,
 }
 
 impl Button {
@@ -437,8 +440,9 @@ impl Button {
     pub fn measured_width(&self, scale: Scale, theme: &Theme) -> u32 {
         let font = role_font(theme, scale, TextRole::Body);
         let gap = scale.scale_length(theme.metrics().control_gap);
+        let label_width = |label: &str| self.label_width.get_or(font, || font.text_width(label));
         let content = match &self.content {
-            ButtonContent::Label(text) => font.text_width(text),
+            ButtonContent::Label(text) => label_width(text),
             ButtonContent::Icon(_) if !self.pulls_down => {
                 return Self::height(scale, theme);
             }
@@ -446,7 +450,7 @@ impl Button {
             ButtonContent::IconLabel { label, .. } => font
                 .glyph_height()
                 .saturating_add(gap)
-                .saturating_add(font.text_width(label)),
+                .saturating_add(label_width(label)),
         };
         let chevron = if self.pulls_down {
             font.glyph_height().saturating_add(gap)
@@ -470,6 +474,7 @@ impl Button {
             state: ControlState::idle(),
             pointer: RenderInvariant::new(Point::ORIGIN),
             armed: RenderInvariant::new(false),
+            label_width: Measured::default(),
         }
     }
 
@@ -490,6 +495,7 @@ impl Button {
             return false;
         }
         self.content = content;
+        self.label_width = Measured::default();
         true
     }
 

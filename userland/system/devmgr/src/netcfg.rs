@@ -25,7 +25,7 @@ use tairix_log::{log as log_event, Event, Field, FieldValue, Level, Sink};
 use tairix_netconfig::InterfaceConfigPlan;
 
 use crate::events;
-use crate::netbind::{NetBindState, NetstackBind};
+use crate::netbind::{BoundNic, NetBindState, NetstackBind};
 
 /// The device manager's read of the stack-wide `net.*` policy from the
 /// system-configuration store.
@@ -74,6 +74,12 @@ impl NetConfigState {
     #[must_use]
     pub fn is_delivered(&self) -> bool {
         self.delivered.is_some()
+    }
+
+    /// Forget the delivery, so the policy is delivered again: a stack that
+    /// restarted holds none, and one that did not takes a repeat as before.
+    pub fn redeliver(&mut self) {
+        self.delivered = None;
     }
 
     /// Whether the last pass left a readable policy undelivered.
@@ -184,6 +190,30 @@ impl NetIfConfigState {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The name the network stack has for `nic`'s interface: the alias of
+    /// the delivered configuration whose selector names it, else the name it
+    /// was handed over under.
+    #[must_use]
+    pub fn name_of(&self, nic: &BoundNic) -> [u8; IF_NAME_LEN] {
+        self.plan
+            .iter()
+            .flat_map(|plan| plan.messages.iter())
+            .find(|msg| {
+                !msg.names_by_alias()
+                    && self.delivered.contains(&msg.alias)
+                    && msg.selects(&nic.mac, nic.node_location)
+            })
+            .map_or(nic.alias, |msg| msg.alias)
+    }
+
+    /// Forget every delivery, so each configuration is delivered again: a
+    /// stack that restarted holds none, and one that did not applies a repeat
+    /// as before.
+    pub fn redeliver(&mut self) {
+        self.delivered.clear();
+        self.delivered_bonds.clear();
     }
 
     /// Adopt what the source answered with this bump.
@@ -441,13 +471,19 @@ mod tests {
     }
 
     impl NetstackBind for RecordingNetstack {
+        fn unbind_driver(&mut self, _channel: u32) -> Result<(), Errno> {
+            Ok(())
+        }
+
         fn bind_driver(
             &mut self,
             _e: u64,
-            _i: &[u8; IF_NAME_LEN],
+            iface: &[u8; IF_NAME_LEN],
             _node_location: u64,
-        ) -> Result<[u8; 6], Errno> {
-            self.macs.borrow_mut().pop().ok_or(Errno::NotFound)
+            _channel: u32,
+        ) -> Result<tairix_abi::net_ipc::BoundDriver, Errno> {
+            let mac = self.macs.borrow_mut().pop().ok_or(Errno::NotFound)?;
+            Ok(tairix_abi::net_ipc::BoundDriver { mac, iface: *iface })
         }
 
         fn apply_settings(&mut self, settings: NetworkSettings) -> Result<(), Errno> {
@@ -636,6 +672,7 @@ mod tests {
             device
                 .push_resource(HwResource::mmio(location, 0x1000))
                 .expect("room");
+            device.set_settled(true);
             let mut channel = HwNode::new(2 * at + 2, device.id(), HwDeviceClass::Network);
             channel
                 .push_match_key(
@@ -654,7 +691,9 @@ mod tests {
         let mut stack = RecordingNetstack::new(Vec::new());
         *stack.macs.borrow_mut() = nics.iter().rev().map(|&(mac, _)| mac).collect();
         let mut state = NetBindState::new();
-        crate::netbind::bind_new_channels(&nodes, &mut state, &mut stack, &RecordingSink::new());
+        let settled = crate::netbind::settled_ids(&nodes).expect("ids");
+        let live = crate::netbind::live_channels(&nodes, &settled);
+        crate::netbind::bind_channels(&nodes, &live, &mut state, &mut stack, &RecordingSink::new());
         assert_eq!(state.nics().count(), nics.len(), "every NIC binds");
         state
     }

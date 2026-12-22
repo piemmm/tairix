@@ -685,6 +685,7 @@ pub const TARGETS: &[Target] = &[
                 "useradmin::tests::set_password_replaces_the_stored_record_and_rejects_malformed_ones",
                 "appspawn::tests::a_bundle_walk_the_heap_cannot_hold_is_refused",
                 "fs::mount::tests::a_volume_list_the_heap_cannot_hold_is_refused",
+                "waitq::tests::the_wake_after_a_charged_storm_silences_the_sharers_it_wakes",
             ],
             reason: "a login is each one's assertion, so each derives a password through PBKDF2 \
                      at the minimum accepted cost — a minute and a half a derivation \
@@ -695,6 +696,9 @@ pub const TARGETS: &[Target] = &[
                      for every one of its hundreds of allocations refused in turn — the \
                      walk past a shard's whole budget interpreted and the list over half of \
                      one, through safe code the smaller bundle and mount tests reach as well. \
+                     A charged storm is a hundred thousand fires of a line through the \
+                     interrupt table, nearly three minutes interpreted, before the safe wake \
+                     path the other wake tests reach in a few. \
                      The library holds all but one test, and naming it is what lets \
                      them be dealt across cores; the integration test is enrolled beside it",
         },

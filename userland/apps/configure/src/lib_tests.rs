@@ -322,6 +322,9 @@ fn list_shows_defaults_for_a_fresh_installation() {
          net.tcp.keepalive false\n\
          net.tcp.ecn false\n\
          net.sockets.mem auto\n\
+         wireless.control seat\n\
+         wireless.country world\n\
+         wireless.private-address on\n\
          smb.dialect.floor 3.0\n\
          time.servers none\n\
          time.refresh 1d\n\
@@ -904,7 +907,7 @@ fn an_invalid_per_interface_value_names_the_choices_and_changes_nothing() {
 #[test]
 fn a_malformed_alias_states_the_engine_refusal_rather_than_a_value_one() {
     let (outcome, _) = set_pairs(
-        &[("wan.bond.primary", "0bad")],
+        &[("wan.bond.primary", "-bad")],
         &Machine::default(),
         &MemPolicy::accepting(),
     );

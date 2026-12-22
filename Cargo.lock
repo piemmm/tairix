@@ -40,6 +40,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "aes-kw"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41ac571010bd60765c56085a4f1d412012a9be2663b1a2f2b19b49318653fd0d"
+dependencies = [
+ "aes",
+ "zeroize",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -476,6 +486,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "hash2curve"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1eaf40612d7d854743e7189228a6d528f0f6e8502cf6a0cb831d28a218b7f3f6"
+dependencies = [
+ "digest",
+ "elliptic-curve",
+]
+
+[[package]]
 name = "hkdf"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -664,6 +684,7 @@ checksum = "d2c9239b2dbc807adbbe147e8cf72ea7450c3a0aabe62cb8e75ff4ec22e1f72a"
 dependencies = [
  "ecdsa",
  "elliptic-curve",
+ "hash2curve",
  "primefield",
  "primeorder",
  "sha2",
@@ -1102,6 +1123,7 @@ dependencies = [
  "tairix-memguard",
  "tairix-partids",
  "tairix-rng",
+ "tairix-sdhci",
  "tairix-sync",
  "tairix-vcmailbox",
 ]
@@ -1638,6 +1660,7 @@ version = "0.0.0"
 dependencies = [
  "aes",
  "aes-gcm",
+ "aes-kw",
  "bcrypt-pbkdf",
  "blake2s_simd",
  "cbc",
@@ -1649,6 +1672,7 @@ dependencies = [
  "ctr",
  "cts",
  "ed25519-dalek",
+ "hkdf",
  "hmac",
  "md-5",
  "md4",
@@ -1779,6 +1803,7 @@ dependencies = [
  "tairix-visible",
  "tairix-wallpaper",
  "tairix-window",
+ "tairix-wlanclient",
  "tairix-wm",
 ]
 
@@ -1867,8 +1892,8 @@ dependencies = [
  "tairix-abi",
  "tairix-net",
  "tairix-rt",
- "tairix-unicode",
  "tairix-util",
+ "tairix-visible",
 ]
 
 [[package]]
@@ -2146,6 +2171,20 @@ dependencies = [
  "tairix-pci",
  "tairix-rt",
  "tairix-usb",
+]
+
+[[package]]
+name = "tairix-drv-bus-sdio-sdhci"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-buildcfg",
+ "tairix-drvrt",
+ "tairix-linkclient",
+ "tairix-log",
+ "tairix-partids",
+ "tairix-rt",
+ "tairix-sdhci",
 ]
 
 [[package]]
@@ -2565,6 +2604,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "tairix-drv-network-brcmfmac"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-buildcfg",
+ "tairix-collections",
+ "tairix-drvrt",
+ "tairix-log",
+ "tairix-rt",
+ "tairix-util",
+ "tairix-wlan",
+ "tairix-wlanchan",
+]
+
+[[package]]
 name = "tairix-drv-network-genet"
 version = "0.0.0"
 dependencies = [
@@ -2692,8 +2746,8 @@ name = "tairix-drv-storage-emmc2"
 version = "0.0.0"
 dependencies = [
  "tairix-abi",
- "tairix-dma-barrier",
  "tairix-log",
+ "tairix-sdhci",
  "tairix-vcmailbox",
 ]
 
@@ -2796,6 +2850,7 @@ dependencies = [
  "tairix-abi",
  "tairix-abi-trap",
  "tairix-caps",
+ "tairix-crypto",
  "tairix-log",
  "tairix-rt",
 ]
@@ -3839,6 +3894,7 @@ dependencies = [
 name = "tairix-kernel-irq"
 version = "0.0.0"
 dependencies = [
+ "loom",
  "tairix-abi",
  "tairix-collections",
  "tairix-fuzzseed",
@@ -5463,6 +5519,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tairix-sdhci"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-dma-barrier",
+]
+
+[[package]]
 name = "tairix-seat"
 version = "0.0.0"
 
@@ -5544,6 +5608,7 @@ dependencies = [
  "tairix-vt",
  "tairix-wallpaper",
  "tairix-window",
+ "tairix-wlanclient",
 ]
 
 [[package]]
@@ -5695,6 +5760,7 @@ dependencies = [
  "tairix-procinfo",
  "tairix-rt",
  "tairix-util",
+ "tairix-visible",
 ]
 
 [[package]]
@@ -5930,6 +5996,7 @@ dependencies = [
  "tairix-log",
  "tairix-rt",
  "tairix-util",
+ "tairix-wlanclient",
 ]
 
 [[package]]
@@ -5972,6 +6039,7 @@ dependencies = [
  "tairix-geometry",
  "tairix-hash",
  "tairix-icon",
+ "tairix-inline",
  "tairix-input",
  "tairix-log",
  "tairix-procinfo",
@@ -5980,6 +6048,8 @@ dependencies = [
  "tairix-reclaim",
  "tairix-theme",
  "tairix-util",
+ "tairix-visible",
+ "tairix-wlanclient",
 ]
 
 [[package]]
@@ -9788,6 +9858,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "tairix-test-wifi-desktop-qemu-aarch64"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-boot-chassis",
+ "tairix-itest-harness",
+]
+
+[[package]]
+name = "tairix-test-wifi-qemu-aarch64"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-boot-chassis",
+ "tairix-itest-harness",
+]
+
+[[package]]
+name = "tairix-test-wifi-qemu-riscv64"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-boot-chassis",
+ "tairix-itest-harness",
+]
+
+[[package]]
+name = "tairix-test-wifi-qemu-x86-64"
+version = "0.0.0"
+dependencies = [
+ "tairix-itest-boot-chassis",
+ "tairix-itest-harness",
+]
+
+[[package]]
 name = "tairix-test-wild-fault"
 version = "0.0.0"
 dependencies = [
@@ -9845,6 +9947,34 @@ dependencies = [
  "tairix-kernel-core",
  "tairix-log",
  "tairix-test-board-wire",
+]
+
+[[package]]
+name = "tairix-test-wlanap"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-crypto",
+ "tairix-mix",
+ "tairix-util",
+ "tairix-wlan",
+ "tairix-wlanchan",
+]
+
+[[package]]
+name = "tairix-test-wlansim-driver"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-buildcfg",
+ "tairix-drv-network-virtio-net-driver",
+ "tairix-drvrt",
+ "tairix-netchan",
+ "tairix-rt",
+ "tairix-test-wlanap",
+ "tairix-virtio",
+ "tairix-virtio-net",
+ "tairix-wlanchan",
 ]
 
 [[package]]
@@ -10366,6 +10496,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tairix-wifi"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-buildcfg",
+ "tairix-help",
+ "tairix-rt",
+ "tairix-util",
+ "tairix-wlanclient",
+]
+
+[[package]]
 name = "tairix-window"
 version = "0.0.0"
 dependencies = [
@@ -10496,6 +10638,60 @@ dependencies = [
 ]
 
 [[package]]
+name = "tairix-wlan"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-crypto",
+ "tairix-fuzzseed",
+ "tairix-test-wlanap",
+ "tairix-util",
+ "tairix-wlanchan",
+]
+
+[[package]]
+name = "tairix-wlanchan"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-drvrt",
+ "tairix-log",
+ "tairix-netchan",
+ "tairix-rt",
+ "tairix-util",
+]
+
+[[package]]
+name = "tairix-wlanclient"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-rt",
+ "tairix-util",
+ "tairix-visible",
+]
+
+[[package]]
+name = "tairix-wland"
+version = "0.0.0"
+dependencies = [
+ "tairix-abi",
+ "tairix-buildcfg",
+ "tairix-caps",
+ "tairix-crypto",
+ "tairix-digits",
+ "tairix-fuzzseed",
+ "tairix-log",
+ "tairix-procinfo",
+ "tairix-rt",
+ "tairix-sysconfig",
+ "tairix-test-wlanap",
+ "tairix-util",
+ "tairix-wlan",
+ "tairix-wlanchan",
+]
+
+[[package]]
 name = "tairix-wm"
 version = "0.0.0"
 dependencies = [
@@ -10573,6 +10769,7 @@ dependencies = [
  "tairix-drv-bus-i2c-bcm2835",
  "tairix-drv-bus-i2c-brcmstb",
  "tairix-drv-bus-pcie-brcm",
+ "tairix-drv-bus-sdio-sdhci",
  "tairix-drv-bus-usb",
  "tairix-drv-bus-usb-vl805",
  "tairix-drv-clock-bcm2711-cprman",
@@ -10597,6 +10794,7 @@ dependencies = [
  "tairix-drv-input-virtio-input",
  "tairix-drv-input-virtio-kbd",
  "tairix-drv-irq-brcmstb-l2",
+ "tairix-drv-network-brcmfmac",
  "tairix-drv-network-genet",
  "tairix-drv-network-virtio-net",
  "tairix-drv-network-virtio-net-driver",
@@ -10712,6 +10910,8 @@ dependencies = [
  "tairix-test-tcpserve",
  "tairix-test-twins",
  "tairix-test-wintersun-client-qemu-aarch64",
+ "tairix-test-wlanap",
+ "tairix-test-wlansim-driver",
  "tairix-theme",
  "tairix-tz",
  "tairix-tzcompile",

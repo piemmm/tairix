@@ -240,6 +240,21 @@ pub(crate) fn config_byte(base: usize, offset: usize, i: usize) -> Option<usize>
     base.checked_add(offset)?.checked_add(i)
 }
 
+/// Readings of a device configuration that keeps changing a reader gives it
+/// to hold still for.
+pub const CONFIG_READ_TRIES: usize = 4;
+
+/// The `N`-byte field at `offset` of `transport`'s configuration, assembled
+/// from byte reads; zero where `offset` is misaligned for it, as a register
+/// window refuses such an access.
+fn config_field<T: Transport + ?Sized, const N: usize>(transport: &T, offset: usize) -> [u8; N] {
+    let mut bytes = [0; N];
+    if offset.is_multiple_of(N) {
+        transport.read_config(offset, &mut bytes);
+    }
+    bytes
+}
+
 /// Split a 64-bit register value into the low and high `u32` halves the
 /// device takes it as.
 ///
@@ -353,31 +368,74 @@ pub trait Transport {
     fn config_len(&self) -> usize;
 
     /// Read `buf.len()` bytes from the device-configuration area
-    /// starting at byte `offset`.
+    /// starting at byte `offset`, one byte access each: for byte fields and
+    /// arrays of them, since a wider field is read in one access of its own
+    /// width (virtio 1.1 §4.1.3.1, §4.2.2.2).
     fn read_config(&self, offset: usize, buf: &mut [u8]);
 
+    /// The configuration generation, which the device changes whenever it
+    /// changes its configuration (virtio 1.1 §2.4.1): the same reading
+    /// either side of a read means the read saw one configuration, and a
+    /// reading unlike an earlier one means it changed in between, however
+    /// many times.
+    fn config_generation(&self) -> u32;
+
     /// The little-endian `u16` field at byte `offset` of the
-    /// device-configuration area.
+    /// device-configuration area, which a misaligned `offset` cannot name:
+    /// it reads zero.
+    ///
+    /// The default assembles the field from [`read_config`](Self::read_config)
+    /// for a configuration with no registers behind it; a transport over a
+    /// device's registers reads it in one 16-bit access.
     fn read_config_u16(&self, offset: usize) -> u16 {
-        let mut bytes = [0; 2];
-        self.read_config(offset, &mut bytes);
-        u16::from_le_bytes(bytes)
+        u16::from_le_bytes(config_field(self, offset))
     }
 
     /// The little-endian `u32` field at byte `offset` of the
-    /// device-configuration area.
+    /// device-configuration area, read as [`read_config_u16`](Self::read_config_u16)
+    /// reads its own: in one 32-bit access over registers.
     fn read_config_u32(&self, offset: usize) -> u32 {
-        let mut bytes = [0; 4];
-        self.read_config(offset, &mut bytes);
-        u32::from_le_bytes(bytes)
+        u32::from_le_bytes(config_field(self, offset))
     }
 
     /// The little-endian `u64` field at byte `offset` of the
-    /// device-configuration area.
-    fn read_config_u64(&self, offset: usize) -> u64 {
-        let mut bytes = [0; 8];
-        self.read_config(offset, &mut bytes);
-        u64::from_le_bytes(bytes)
+    /// device-configuration area: two 32-bit accesses, low half first,
+    /// [under one generation](Self::read_config_consistent), since the device
+    /// may change the field between them.
+    fn read_config_u64(&self, offset: usize) -> u64
+    where
+        Self: Sized,
+    {
+        let high = offset.checked_add(4);
+        self.read_config_consistent(|transport| {
+            let low = transport.read_config_u32(offset);
+            let high = high.map_or(0, |at| transport.read_config_u32(at));
+            u64_from_le_halves(low, high)
+        })
+        .0
+    }
+
+    /// `read` of the device-configuration area and the generation it was
+    /// read under, read again while the device changes the configuration
+    /// underneath it (virtio 1.1 §2.4.1). A configuration that will not hold
+    /// still for [`CONFIG_READ_TRIES`] readings is taken as last read, with
+    /// the generation that followed it: unlike the one before, it still
+    /// shows the change.
+    fn read_config_consistent<V>(&self, read: impl Fn(&Self) -> V) -> (V, u32)
+    where
+        Self: Sized,
+    {
+        let mut generation = self.config_generation();
+        let mut tries = CONFIG_READ_TRIES;
+        loop {
+            let value = read(self);
+            let after = self.config_generation();
+            tries -= 1;
+            if after == generation || tries == 0 {
+                return (value, after);
+            }
+            generation = after;
+        }
     }
 
     /// Write `data` to the device-configuration area starting at byte
@@ -389,6 +447,19 @@ pub trait Transport {
     /// [`read_config`](Self::read_config). A byte outside the window is not
     /// written.
     fn write_config(&mut self, offset: usize, data: &[u8]);
+
+    /// Write the little-endian `u32` field at byte `offset` of the
+    /// device-configuration area, which a misaligned `offset` cannot name: it
+    /// writes nothing.
+    ///
+    /// The default writes it through [`write_config`](Self::write_config) for
+    /// a configuration with no registers behind it; a transport over a
+    /// device's registers writes it in one 32-bit access.
+    fn write_config_u32(&mut self, offset: usize, value: u32) {
+        if offset.is_multiple_of(4) {
+            self.write_config(offset, &value.to_le_bytes());
+        }
+    }
 
     /// Acknowledge the device's interrupt after the driver has consumed
     /// the completions it signalled, so the device de-asserts its line.
@@ -440,6 +511,50 @@ pub struct PciTransportWindows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_configuration_read_while_it_changes_is_read_again() {
+        let mut t = MockTransport::new(1, 8, 0, 4);
+        t.set_config(0, &7u32.to_le_bytes());
+        t.script_config_generations(&[1, 2, 2]);
+        let reads = core::cell::Cell::new(0);
+        let (value, generation) = t.read_config_consistent(|t| {
+            reads.set(reads.get() + 1);
+            t.read_config_u32(0)
+        });
+        assert_eq!((value, generation, reads.get()), (7, 2, 2));
+    }
+
+    #[test]
+    fn a_configuration_that_never_holds_still_is_taken_as_last_read() {
+        let mut t = MockTransport::new(1, 8, 0, 4);
+        t.script_config_generations(&[1, 2, 3, 4, 5, 6]);
+        let reads = core::cell::Cell::new(0);
+        let ((), generation) = t.read_config_consistent(|_| reads.set(reads.get() + 1));
+        assert_eq!(reads.get(), CONFIG_READ_TRIES);
+        assert_eq!(generation, 5, "the generation after the last reading");
+    }
+
+    #[test]
+    fn a_wide_field_is_read_whole_and_a_misaligned_one_reads_zero() {
+        let mut t = MockTransport::new(1, 8, 0, 8);
+        t.set_config(0, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(t.read_config_u16(2), 0x0403);
+        assert_eq!(t.read_config_u16(1), 0);
+        assert_eq!(t.read_config_u32(4), 0x0807_0605);
+        assert_eq!(t.read_config_u32(2), 0);
+        assert_eq!(t.read_config_u64(0), 0x0807_0605_0403_0201);
+    }
+
+    #[test]
+    fn a_wide_field_is_written_whole_or_not_at_all() {
+        let mut t = MockTransport::new(1, 8, 0, 8);
+        t.write_config_u32(4, 0x0403_0201);
+        t.write_config_u32(2, 0xFFFF_FFFF);
+        let mut bytes = [0u8; 8];
+        t.read_config(0, &mut bytes);
+        assert_eq!(bytes, [0, 0, 0, 0, 1, 2, 3, 4]);
+    }
 
     #[test]
     fn status_helpers_round_trip() {

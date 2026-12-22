@@ -1,9 +1,9 @@
 //! Which of the taskbar's rendered surfaces need repainting, and what of each.
 //!
-//! The taskbar presents up to six independent pixel surfaces at once: the
-//! bar strip, the program-library popup, the window picker, the notification
-//! popover, the Switchboard capsule's expanded readout, and the volume panel.
-//! A hover moving
+//! The taskbar presents several independent pixel surfaces at once: the bar
+//! strip, the program-library popup, the window picker, the notification
+//! popover, the Switchboard capsule's expanded readout, the volume panel, the
+//! network readout and the Wi-Fi panel. A hover moving
 //! within a small popup changes only that one surface's pixels — the others
 //! are untouched. Latching a single flag for all of them (as the bar once
 //! did) forces the embedder to re-render and re-composite every surface for
@@ -40,8 +40,8 @@ use tairix_controls::damage::Repaint;
 
 /// Which of the taskbar's rendered surfaces need repainting, and what of each.
 ///
-/// See the [module docs](self) for why this is six accounts rather than one
-/// flag, and [`Taskbar::take_repaint`](crate::Taskbar::take_repaint) for the
+/// See the [module docs](self) for why this is an account per surface rather
+/// than one flag, and [`Taskbar::take_repaint`](crate::Taskbar::take_repaint) for the
 /// exact contract each promises.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TaskbarRepaint {
@@ -59,6 +59,8 @@ pub struct TaskbarRepaint {
     pub sound: Repaint,
     /// The network signal's readout.
     pub network: Repaint,
+    /// The Wi-Fi panel.
+    pub wifi: Repaint,
 }
 
 impl TaskbarRepaint {
@@ -71,6 +73,7 @@ impl TaskbarRepaint {
         readout: Repaint::clean(),
         sound: Repaint::clean(),
         network: Repaint::clean(),
+        wifi: Repaint::clean(),
     };
 
     /// The whole bar strip.
@@ -82,6 +85,7 @@ impl TaskbarRepaint {
         readout: Repaint::clean(),
         sound: Repaint::clean(),
         network: Repaint::clean(),
+        wifi: Repaint::clean(),
     };
 
     /// The whole program-library popup.
@@ -93,6 +97,7 @@ impl TaskbarRepaint {
         readout: Repaint::clean(),
         sound: Repaint::clean(),
         network: Repaint::clean(),
+        wifi: Repaint::clean(),
     };
 
     /// The whole window picker.
@@ -104,6 +109,7 @@ impl TaskbarRepaint {
         readout: Repaint::clean(),
         sound: Repaint::clean(),
         network: Repaint::clean(),
+        wifi: Repaint::clean(),
     };
 
     /// The whole notification popover.
@@ -115,6 +121,7 @@ impl TaskbarRepaint {
         readout: Repaint::clean(),
         sound: Repaint::clean(),
         network: Repaint::clean(),
+        wifi: Repaint::clean(),
     };
 
     /// The whole expanded readout.
@@ -126,6 +133,7 @@ impl TaskbarRepaint {
         readout: Repaint::Whole,
         sound: Repaint::clean(),
         network: Repaint::clean(),
+        wifi: Repaint::clean(),
     };
 
     /// The whole volume panel.
@@ -137,6 +145,7 @@ impl TaskbarRepaint {
         readout: Repaint::clean(),
         sound: Repaint::Whole,
         network: Repaint::clean(),
+        wifi: Repaint::clean(),
     };
 
     /// The whole network readout.
@@ -148,6 +157,19 @@ impl TaskbarRepaint {
         readout: Repaint::clean(),
         sound: Repaint::clean(),
         network: Repaint::Whole,
+        wifi: Repaint::clean(),
+    };
+
+    /// The whole Wi-Fi panel.
+    pub const WIFI: Self = Self {
+        bar: Repaint::clean(),
+        library: Repaint::clean(),
+        picker: Repaint::clean(),
+        notifications: Repaint::clean(),
+        readout: Repaint::clean(),
+        sound: Repaint::clean(),
+        network: Repaint::clean(),
+        wifi: Repaint::Whole,
     };
 
     /// Every surface, whole — a theme, scale, or edge change alters the
@@ -160,6 +182,7 @@ impl TaskbarRepaint {
         readout: Repaint::Whole,
         sound: Repaint::Whole,
         network: Repaint::Whole,
+        wifi: Repaint::Whole,
     };
 
     /// Whether any surface owes anything.
@@ -171,7 +194,8 @@ impl TaskbarRepaint {
             && self.notifications.is_clean()
             && self.readout.is_clean()
             && self.sound.is_clean()
-            && self.network.is_clean())
+            && self.network.is_clean()
+            && self.wifi.is_clean())
     }
 }
 
@@ -193,5 +217,6 @@ impl BitOrAssign for TaskbarRepaint {
         self.readout.merge(rhs.readout);
         self.sound.merge(rhs.sound);
         self.network.merge(rhs.network);
+        self.wifi.merge(rhs.wifi);
     }
 }

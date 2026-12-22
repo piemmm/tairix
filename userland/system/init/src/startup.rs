@@ -199,6 +199,10 @@ pub const DEFAULT_CONFIG: &str = "\
 # `smbd` is `enrolled` and ships off: an administrator turns file sharing on,
 # in Settings' list of the `sharing` class. Its listeners die with the stack,
 # so it requires `network-up`.
+# `wland` is `enrolled`, restarts on failure, and holds a watchdog: a wedged
+# wireless service is a live process nothing else notices. It announces
+# readiness once its rendezvous is bound; the device manager hands it radios
+# whenever it comes up.
 # `fontd` is `ondemand`: only a graphical consumer wants glyphs, so it starts
 # when one asks the manager to connect to it.
 console
@@ -215,6 +219,7 @@ enrolled /System/Services/discoveryd.app/Run discoveryd restart=on-failure requi
 enrolled /System/Services/thermald.app/Run thermald restart=on-failure after=sysinfod
 enrolled /System/Services/smbfs.app/Run smbfs restart=on-failure after=sysinfod
 enrolled /System/Services/smbd.app/Run smbd restart=on-failure requires=network-up default=off class=sharing
+enrolled /System/Services/wland.app/Run wland watchdog=30s restart=on-failure ready=notify
 ondemand /System/Services/fontd.app/Run fontd
 session /System/Services/login.app/Run login
 ";
@@ -1080,6 +1085,12 @@ mod tests {
                     class: "sharing",
                     ..Launch::plain("/System/Services/smbd.app/Run", tairix_users::SMBD_UID.0)
                 },
+                Launch {
+                    watchdog: Duration64::from_secs(30),
+                    restart: RestartPolicy::OnFailure,
+                    readiness: ReadinessKind::Notify,
+                    ..Launch::plain("/System/Services/wland.app/Run", tairix_users::WLAND_UID.0)
+                },
             ],
         );
         // The on-demand tier: `fontd` alone. It is on neither list above,
@@ -1549,9 +1560,9 @@ mod tests {
         // to the floor is a conscious one.
         assert_eq!(MAX_SERVICES, 8);
         // The same derivation over the `enrolled` keyword: `timed`,
-        // `discoveryd`, `thermald`, `smbfs` and `smbd`.
+        // `discoveryd`, `thermald`, `smbfs`, `smbd` and `wland`.
         assert_eq!(floor.enrolled().len(), MAX_ENROLLED_SERVICES);
-        assert_eq!(MAX_ENROLLED_SERVICES, 5);
+        assert_eq!(MAX_ENROLLED_SERVICES, 6);
         // And over `ondemand`: `fontd` alone.
         assert_eq!(floor.ondemand().len(), MAX_ONDEMAND_SERVICES);
         assert_eq!(MAX_ONDEMAND_SERVICES, 1);

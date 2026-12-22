@@ -8,6 +8,7 @@
 //! whole interlock.
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 use tairix_abi::{HwNode, IrqHandle};
 use tairix_arch_x86_64::paging::{AddressSpace as ArchAddressSpace, PageTablePool};
@@ -125,12 +126,12 @@ pub fn bring_up_virtio_pci(
     let translator = translator(ctx, node, confinement)?;
 
     // Routed last but for the bind, whose refusal gives the route back. A
-    // message has no trigger to configure.
+    // message has no trigger to configure, and no device to share it with.
     let routed = crate::x86_64::remapping::route_function(host, &function)
         .map_err(|_| "virtio-PCI floor: route MSI-X")?;
     let line = routed.vector.line;
     let armed = lines
-        .bind(line, None, owner)
+        .bind(line, None, owner, Vec::new())
         .inspect_err(|_| routed.release())?;
     // A translated function masters once its domain is attached at the first
     // carve; an untranslated one is handed over here, once its message is

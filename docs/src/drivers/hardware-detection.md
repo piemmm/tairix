@@ -41,7 +41,9 @@ the node's match keys (`HwMatchKey::matches`) — same kind first, then:
   id, while a vendor-specific driver still names an exact id and, with a
   higher `priority`, outranks the generic one. Widening is only ever
   requested by the bind key (which is signed); a discovered node can
-  never force a broader match (fail closed, `AGENTS.md` §5.4).
+  never force a broader match (fail closed, `AGENTS.md` §5.4);
+* an `Sdio` key matches as those do but must name its vendor: it carries
+  no class, so a vendor wildcard would bind its driver to every card.
 
 Drivers declare their canonical bind tables as a `pub const BIND_KEYS`
 in the driver crate (e.g. `tairix_drv_bus_pcie_brcm::BIND_KEYS`,
@@ -232,8 +234,8 @@ settled at once. The driver says it has settled with `hw_node_settle` (no. 140,
 `CAP_HW_EMIT`, no arguments): the kernel marks the caller's own matched node
 and bumps the generation on the edge only. A bus driver calls it after its
 initial walk — xHCI once no skipped-port retry is armed — a channel driver
-through `serve::publish_channel`, which settles once the channel node is
-published, and a driver with nothing to enumerate as it starts. A publishing
+through `serve::publish_channels`, which settles once every channel node of
+its device is published, and a driver with nothing to enumerate as it starts. A publishing
 driver that never settles holds the boot's settling for the device manager's
 five-second bound (`13027`).
 
@@ -308,6 +310,12 @@ range (`tairix_devmgr::events`):
 | `13026` `DEVICES_SETTLED` | the hardware present at boot has settled; the manager announces its readiness |
 | `13027` `SETTLE_LAPSED` | a `node`, or the `channels` hand-offs, did not settle within the budget; the boot settles without it; `Warn` |
 | `13028` `READINESS_REFUSED` | the service manager did not record the announcement |
+| `13010` `NETSTACK_BOUND` | a NIC's channel was handed to the network stack; fields `iface`, `node`; `Info` |
+| `13011` `NETSTACK_BIND_FAILED` | the network stack refused, or could not be reached for, a NIC's hand-off or release; retried; fields `iface`, `node`, `error`; `Warn` |
+| `13032` `NETSTACK_UNBOUND` | a NIC's device left the tree and the network stack let its channel go; fields `iface`, `node`; `Info` |
+| `13033` `WLAND_BOUND` | a radio's control channel was handed to the wireless service under its interface's name; field `iface`; `Info` |
+| `13034` `WLAND_BIND_FAILED` | the wireless service refused, or could not be reached for, a radio's hand-off or release; retried; fields `iface`, `error`; `Warn` |
+| `13035` `WLAND_UNBOUND` | a radio's device left the tree and the wireless service let its control channel go; field `iface`; `Info` |
 
 The drvhost gate's own `7000`-range records interleave with these on a
 shared sink, giving audit consumers the full causal chain from match
@@ -316,7 +324,32 @@ to load decision.
 The reactive `tairix_devmgr::run` loop re-reads the tree on every generation
 advance (§18.4) but re-matches it only when its node ids or the supplier
 roles its nodes serve changed, the catalogue just arrived, a bound driver
-ended, a restart fell due, or a device-channel hand-off is outstanding. An id
+ended, or a restart fell due. Its channel passes run on those, on a driver
+settling, and while a hand-off is outstanding: a device's channels are read
+only once its driver has settled its node, since a driver publishes every
+channel its device serves before it settles. It also wakes on the `Mounts`
+notice, when configuration becomes readable, and on the `Services` notice,
+when it reads the network, wireless and audio services' standings and offers
+again everything a service is handed to each one whose incarnation moved, so a
+relaunched service holds what its predecessor was handed while the others are
+spared the repeats; one whose standing cannot be read is offered again, as a
+relaunch would be.
+
+### Network devices and radios
+
+A device whose driver published a `tairix,netchan` has its newest such
+channel handed to the network stack (`BindDriver`); a device that also
+published a `tairix,wlanchan` is a radio. A radio's interface is named
+`wlanN`, any other `netN`, each counted apart, and the name belongs to the
+device for as long as it is present — a relaunched stack is handed every
+channel again under the names it had. Once the stack holds a radio's
+interface, its control channel goes to the wireless service
+(`WlanDeviceRequest::Bind` on `WLAN_ENDPOINT`, under the device manager's
+`CAP_NET_ADMIN`) under the name the stack has for it — the alias of the
+`network.conf` entry that renamed it, where one did — and goes again when
+that name changes. A driver that restarts publishes newer channels under the
+same device, handed over under the same name; a device that leaves has each
+service told to let its channel go (`UnbindDriver`, `WlanDeviceRequest::Unbind`). An id
 is never reissued, so an advance that recorded only a health or settle edge,
 or asked for a re-evaluation, gives the match nothing to do; a supplier that
 starts serving changes no id, yet it is what releases the consumers held for

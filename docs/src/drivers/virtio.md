@@ -1,11 +1,10 @@
 # Virtio transport
 
 The bus-agnostic virtqueue protocol lives in `lib/virtio`
-(crate `tairix-virtio`), together with the concrete virtio-MMIO
-`Transport` (`MmioTransport`); `drivers/bus/virtio` adds only the
-concrete PCI `Transport` implementation (and the register-window
-backends) on top of it. The MMIO transport sits in `lib/virtio` so an
-arch-neutral user-space virtio driver process can build it without a
+(crate `tairix-virtio`), together with both concrete `Transport`s, the
+virtio-MMIO `MmioTransport` and the modern-PCI `PciTransport`;
+`drivers/bus/virtio` re-exports them. Both sit in `lib/virtio` so an
+arch-neutral user-space virtio driver process can build either without a
 `drivers/* → drivers/*` edge (`AGENTS.md` §17.4 / §2.2 — the `lib/usb`
 ↔ `drivers/bus/usb` precedent). Both wire
 formats are implemented as parallel siblings (`AGENTS.md` §2.2): the
@@ -24,7 +23,6 @@ and the device drivers carry only the device-specific wire format.
 - A `Transport` trait abstracting the PCI (`x86_64`) and MMIO
   (`aarch64`, `riscv64 virt`) bus seams behind a single interface.
   Its two concrete implementations are the modern-PCI `PciTransport`
-  in `drivers/bus/virtio`
   (see [Modern PCI transport](#modern-pci-transport-pcitransport))
   and the virtio-MMIO `MmioTransport` in `lib/virtio`
   (see [Modern MMIO transport](#modern-mmio-transport-mmiotransport)).
@@ -48,6 +46,16 @@ and the device drivers carry only the device-specific wire format.
   than freeing them. Once virtio-net's reset confirms, its whole receive
   staging is zeroed before it is freed: a frame no `service` delivered has no
   ring class to say whether it was sensitive.
+- **Device-configuration access at each field's width.** A byte field or
+  byte array is read a byte at a time (`read_config`); a 16- or 32-bit field
+  in one access of its own width, as virtio 1.1 §4.1.3.1 and §4.2.2.2 require
+  (`read_config_u16`, `read_config_u32`, `write_config_u32`), and a misaligned
+  one is refused, reading zero. A reading that spans more than one access — a
+  64-bit field (`read_config_u64`), or several fields read as one description
+  — is taken under one configuration generation (`config_generation`,
+  `read_config_consistent`): read again while the device changes the
+  configuration underneath it, up to `CONFIG_READ_TRIES` readings, after
+  which the last stands with the generation that followed it.
 - The virtio 1.1 §2.6 **split virtqueue** (`SplitQueue`): descriptor
   table, avail ring, used ring, free-descriptor pool, descriptor
   chaining. The free list and every chain's links live in driver memory and
@@ -567,16 +575,18 @@ them (`AGENTS.md` §7 — unit tests next to the code):
   write/read + reset, device/driver-feature halves, queue-select
   register write, queue programming + `QueueReady`, oversize
   rejection, single-register notify, device-config read with zero-fill
-  overflow, and a `SplitQueue`-drives-`MmioTransport` integration
-  check.
-- `cargo test -p tairix-drv-bus-virtio` covers the concrete PCI
-  transport: the `transport_pci` tests (short-window rejection,
+  overflow, the configuration generation and wide fields read from their
+  registers (a misaligned one refused), and a `SplitQueue`-drives-`MmioTransport`
+  integration check. The trait's own tests hold a reading the configuration
+  changed under to a second reading, and one that never holds still to
+  `CONFIG_READ_TRIES`. The concrete PCI transport's `transport_pci` tests
+  run here too (short-window rejection,
   `num_queues` read, status write/read + reset, driver-feature
   halves, queue-select range check, queue programming + notify-offset
   recording, oversize and out-of-bounds-notify rejection, no-op
   notify for an unprogrammed queue, device-config read with zero-fill
-  overflow, and a `SplitQueue`-drives-`PciTransport` integration
-  check).
+  overflow, the configuration generation and wide fields read from their
+  registers, and a `SplitQueue`-drives-`PciTransport` integration check).
 - `cargo test -p tairix-kernel-virtio` covers the kernel host and
   MMIO mapper: zero-initialisation + audit emit, drop routes through
   `free_dma`, `CapabilityId::MEM_DMA` refusal returns

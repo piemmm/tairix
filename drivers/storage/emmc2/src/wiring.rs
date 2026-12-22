@@ -46,13 +46,13 @@ use crate::{
 /// [`CapabilityId::DRV_LOAD`] [`crate::register`] checked. The DMA carve uses
 /// [`CapabilityId::MEM_DMA`] through the host; without it the engine falls
 /// back to programmed I/O rather than failing the bring-up.
-pub fn open_discovered<W: CompletionWait>(
+pub fn open_discovered<'a, W: CompletionWait>(
     host: &dyn DriverHost,
     regs_phys: u64,
     waiter: W,
     board: Board<'_>,
-    failures: FailureLog,
-) -> Result<Emmc2<IrqSdhci<W>>, BringUpFault> {
+    failures: FailureLog<'a>,
+) -> Result<Emmc2<IrqSdhci<'a, W>>, BringUpFault> {
     let map_fault = |error| BringUpFault {
         stage: BringUpStage::MapWindow,
         error,

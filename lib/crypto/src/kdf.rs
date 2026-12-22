@@ -30,13 +30,13 @@ use core::fmt;
 use core::num::NonZeroU32;
 
 use hmac::digest::OutputSizeUser;
-use hmac::{EagerHash, Hmac, KeyInit as _, Mac};
+use hmac::{EagerHash, Hmac, Mac};
 use sha1::Sha1;
 use sha2::{Sha256, Sha384};
 use zeroize::Zeroize;
 
 use crate::constant_time::ct_eq;
-use crate::mac::{hmac_sha256, HmacSha256Key};
+use crate::mac::{hmac_blocks, hmac_keyed, hmac_sha256, HmacSha256Key};
 
 /// Length, in bytes, of a derived key. Matches both [`crate::mac::HMAC_SHA256_KEY_LEN`]
 /// and [`crate::aead::AEAD_KEY_LEN`], so a derived key drops straight into
@@ -79,11 +79,10 @@ impl fmt::Display for KdfLengthError {
     }
 }
 
-/// The keyed PRF both derivations below iterate: HMAC over `D` under `key`.
-fn prf<D: EagerHash>(key: &[u8]) -> Hmac<D> {
-    // SAFETY-INVARIANT: HMAC accepts a key of any length, so construction
-    // from an arbitrary slice can never return `InvalidLength`.
-    Hmac::<D>::new_from_slice(key).expect("HMAC accepts any key length")
+impl KdfLengthError {
+    pub(crate) const fn new() -> Self {
+        Self(())
+    }
 }
 
 /// Fill `chunk` with PBKDF2 block `index` (RFC 8018 §5.2), truncated:
@@ -126,11 +125,36 @@ fn pbkdf2<D: EagerHash>(
     if out.is_empty() || u32::try_from(out.len().div_ceil(width)).is_err() {
         return Err(KdfLengthError(()));
     }
-    let key = prf::<D>(password);
+    pbkdf2_fill::<D>(password, salt, iterations, out);
+    Ok(())
+}
+
+/// [`pbkdf2`] past its length check: `out` is non-empty and needs fewer
+/// blocks than a 32-bit index numbers.
+fn pbkdf2_fill<D: EagerHash>(password: &[u8], salt: &[u8], iterations: NonZeroU32, out: &mut [u8]) {
+    let width = <Hmac<D> as OutputSizeUser>::output_size();
+    let key = hmac_keyed::<D>(password);
     for (index, chunk) in (1u32..).zip(out.chunks_mut(width)) {
         pbkdf2_block(&key, salt, index, iterations, chunk);
     }
-    Ok(())
+}
+
+/// Fill `out`, its length fixed when it is compiled, with PBKDF2-HMAC-SHA1
+/// of `password` under `salt` and `iterations`: no length check can refuse
+/// it.
+pub(crate) fn pbkdf2_sha1_into<const N: usize>(
+    password: &[u8],
+    salt: &[u8],
+    iterations: NonZeroU32,
+    out: &mut [u8; N],
+) {
+    const {
+        assert!(
+            N > 0 && N / 20 < u32::MAX as usize,
+            "PBKDF2 derives this length"
+        );
+    }
+    pbkdf2_fill::<Sha1>(password, salt, iterations, out);
 }
 
 /// Derive a [`PasswordHash`] from `password` and `salt` with `iterations`
@@ -143,7 +167,13 @@ fn pbkdf2<D: EagerHash>(
 #[must_use]
 pub fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: NonZeroU32) -> PasswordHash {
     let mut out = [0u8; PASSWORD_HASH_LEN];
-    pbkdf2_block(&prf::<Sha256>(password), salt, 1, iterations, &mut out);
+    pbkdf2_block(
+        &hmac_keyed::<Sha256>(password),
+        salt,
+        1,
+        iterations,
+        &mut out,
+    );
     out
 }
 
@@ -178,19 +208,13 @@ fn kdf_counter<D: EagerHash>(
         .and_then(|bits| u32::try_from(bits).ok())
         .filter(|&bits| bits > 0)
         .ok_or(KdfLengthError(()))?;
-    let key = prf::<D>(key);
-    let width = <Hmac<D> as OutputSizeUser>::output_size();
-    for (index, chunk) in (1u32..).zip(out.chunks_mut(width)) {
-        let mut mac = key.clone();
+    hmac_blocks(&hmac_keyed::<D>(key), out, 1, |mac, index| {
         mac.update(&index.to_be_bytes());
         mac.update(label);
         mac.update(&[0]);
         mac.update(context);
         mac.update(&bits.to_be_bytes());
-        let mut block = mac.finalize().into_bytes();
-        chunk.copy_from_slice(&block[..chunk.len()]);
-        block.zeroize();
-    }
+    });
     Ok(())
 }
 

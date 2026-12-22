@@ -40,7 +40,8 @@ use tairix_abi::driver::encoder::ENCODER_ENDPOINTS;
 use tairix_abi::driver::gpio::HeaderLines;
 use tairix_abi::hwlink::{LinkDuty, LinkRequest};
 use tairix_abi::{
-    DmaCoherence, HwDeviceClass, HwNode, HwProperty, HwResource, HW_NODE_MAX_RESOURCES,
+    DmaCoherence, HwDeviceClass, HwNode, HwProperty, HwResource, HwResourceKind, IrqQuiesce,
+    HW_NODE_MAX_RESOURCES,
 };
 use tairix_arch_api::fdtwalk::{emitted, physical_master_window, push_dma_windows, FdtPlatform};
 use tairix_fdt::pci::{bridge_windows, PciSpace, PciWindow};
@@ -49,7 +50,8 @@ use tairix_fdt::{
     MAX_WALK_DEPTH,
 };
 use tairix_partids::bcm2711::{
-    GENET_COMPATIBLE, GPIO_COMPATIBLE, PCIE_COMPATIBLE, THERMAL_COMPATIBLE, V3D_COMPATIBLE,
+    GENET_COMPATIBLE, GPIO_COMPATIBLE, PCIE_COMPATIBLE, SDIO_HOST_COMPATIBLE, THERMAL_COMPATIBLE,
+    V3D_COMPATIBLE,
 };
 // The mailbox's identity and the firmware's aperture are its client crate's,
 // so the node described here and the service driver's bind table agree.
@@ -372,14 +374,23 @@ impl FdtPlatform for Aarch64Fdt {
             let _ = hw.push_resource(dma);
         }
 
-        // The MAC and the SD host master DMA, though their nodes say so nowhere
-        // the generic walk reads; the SD host's bus window is rewritten per
-        // `SoC` stepping, and its card's supplies are lines the firmware switches.
-        if names_compatible(GENET_COMPATIBLE) || names_compatible(SD_HOST_COMPATIBLE) {
+        // The MAC and both SD hosts master DMA, though their nodes say so
+        // nowhere the generic walk reads; the SD host's bus window is
+        // rewritten per `SoC` stepping, and its card's supplies are lines the
+        // firmware switches.
+        if names_compatible(GENET_COMPATIBLE)
+            || names_compatible(SD_HOST_COMPATIBLE)
+            || names_compatible(SDIO_HOST_COMPATIBLE)
+        {
             push_dma_windows(depth, levels, coherence, hw);
         }
         if names_compatible(SD_HOST_COMPATIBLE) {
             push_sd_rails(fdt, node, hw);
+        }
+        // The SDIO host's line is the EMMC2 host's, which the kernel drives:
+        // the write that silences it is what lets its driver share the line.
+        if names_compatible(SDIO_HOST_COMPATIBLE) {
+            push_sdhci_quiesce(hw);
         }
         // The GPU masters DMA through the MMU inside it, and its node declares
         // no reach.
@@ -429,6 +440,27 @@ impl FdtPlatform for Aarch64Fdt {
             }
         }
     }
+}
+
+/// State the SDHCI host `hw`'s interrupt quiesce: zero written to the signal
+/// enables in its register window, which stops it asserting its line.
+fn push_sdhci_quiesce(hw: &mut HwNode) {
+    let Some(window) = hw
+        .resources()
+        .iter()
+        .find(|resource| resource.kind() == Some(HwResourceKind::Mmio))
+        .copied()
+    else {
+        return;
+    };
+    let Some(address) = u64::try_from(tairix_sdhci::regs::REG_IRPT_EN)
+        .ok()
+        .and_then(|offset| window.base().checked_add(offset))
+        .filter(|&address| window.spans(address, 4))
+    else {
+        return;
+    };
+    let _ = hw.push_resource(HwResource::irq_quiesce(IrqQuiesce { address, value: 0 }));
 }
 
 /// State the rails the SD host `node`'s supplies name, both or neither.
@@ -596,6 +628,7 @@ mod tests {
     use tairix_arch_api::platform::{conformance, DiscoveryError, HwNodeSink, PlatformDiscovery};
     use tairix_fdt::fixture::{arm_with_cpus, virt_like_arm};
     use tairix_fdt::write::FdtWriter;
+    use tairix_partids::bcm2711::SDIO_HOST_COMPATIBLE;
     use tairix_vcmailbox::SD_HOST_COMPATIBLE;
 
     #[test]
@@ -1226,6 +1259,51 @@ mod tests {
         b.build()
     }
 
+    /// The Pi 4's SDIO host under `/soc`, wired to the EMMC2 host's line.
+    fn sdio_host_tree() -> Vec<u8> {
+        let mut b = FdtWriter::new();
+        b.begin_node("");
+        b.prop_u32("#address-cells", 1);
+        b.prop_u32("#size-cells", 1);
+        b.begin_node("mmcnr@fe300000");
+        b.prop_str("compatible", "brcm,bcm2835-sdhci");
+        let mut reg = Vec::new();
+        reg.extend_from_slice(&0xfe30_0000u32.to_be_bytes());
+        reg.extend_from_slice(&0x100u32.to_be_bytes());
+        b.prop("reg", &reg);
+        b.end_node();
+        b.end_node();
+        b.build()
+    }
+
+    #[test]
+    fn the_sdio_host_states_the_write_that_silences_it() {
+        let nodes = discover_all(&sdio_host_tree());
+        let host = by_key(&nodes, b"brcm,bcm2835-sdhci");
+        let quiesce: Vec<_> = host
+            .resources()
+            .iter()
+            .filter_map(|resource| resource.quiesce().ok())
+            .collect();
+        assert_eq!(
+            quiesce,
+            [tairix_abi::IrqQuiesce {
+                address: 0xfe30_0038,
+                value: 0
+            }],
+            "zero at its signal enables"
+        );
+        let emmc2 = discover_all(&nested_soc_tree(true));
+        let emmc2 = by_key(&emmc2, b"brcm,bcm2711-emmc2");
+        assert!(
+            emmc2
+                .resources()
+                .iter()
+                .all(|resource| resource.quiesce().is_err()),
+            "the host the kernel drives has no driver to silence"
+        );
+    }
+
     #[test]
     fn translates_nested_reg_through_the_bus_ranges() {
         let nodes = discover_all(&nested_soc_tree(true));
@@ -1751,6 +1829,36 @@ mod tests {
             dma_resources(emmc2),
             [(0x4000_0000, 0x4000_0000, 0xc000_0000)],
             "CPU window [0, 1 GiB) seen by the host from bus 0xC000_0000"
+        );
+    }
+
+    #[test]
+    fn the_sdio_host_masters_dma_through_its_bus_window() {
+        let mut b = FdtWriter::new();
+        b.begin_node("");
+        b.prop_u32("#address-cells", 2);
+        b.prop_u32("#size-cells", 1);
+        b.begin_node("soc");
+        b.prop_str("compatible", "simple-bus");
+        b.prop_u32("#address-cells", 1);
+        b.prop_u32("#size-cells", 1);
+        b.prop(
+            "ranges",
+            &be_cells(&[0x7e00_0000, 0, 0xfe00_0000, 0x0180_0000]),
+        );
+        b.prop("dma-ranges", &be_cells(&[0xc000_0000, 0, 0, 0x4000_0000]));
+        b.begin_node("mmcnr@7e300000");
+        b.prop_str("compatible", "brcm,bcm2835-sdhci");
+        b.prop("reg", &be_cells(&[0x7e30_0000, 0x100]));
+        b.end_node();
+        b.end_node();
+        b.end_node();
+        let nodes = discover_all(&b.build());
+        let host = by_key(&nodes, SDIO_HOST_COMPATIBLE);
+        assert_eq!(
+            dma_resources(host),
+            [(0x4000_0000, 0x4000_0000, 0xc000_0000)],
+            "the first GiB, seen from bus 0xC000_0000"
         );
     }
 

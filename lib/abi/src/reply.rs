@@ -112,6 +112,19 @@ pub(crate) fn take_payload(bytes: &[u8], len: usize) -> Result<&[u8], Errno> {
     Ok(payload)
 }
 
+/// Write the status reply of `result` into `out`, answering its length. An
+/// `out` too short to hold one is left as it was and 0 answered: no reader
+/// takes an empty frame for a reply.
+pub fn write_status_reply(result: Result<(), Errno>, out: &mut [u8]) -> usize {
+    match out.get_mut(..STATUS_REPLY_LEN) {
+        Some(frame) => {
+            frame.copy_from_slice(&encode_status_reply(result));
+            STATUS_REPLY_LEN
+        }
+        None => 0,
+    }
+}
+
 /// Byte length of the page header following the status word: the
 /// record count (2) and a reserved pair that must be zero (2).
 pub const PAGE_HEADER_LEN: usize = 4;
@@ -135,21 +148,42 @@ pub fn encode_page_reply<const RECORD_LEN: usize>(
     if records.len() > limit as usize {
         return Err(Errno::LengthOutOfRange);
     }
-    let total = STATUS_REPLY_LEN + PAGE_HEADER_LEN + records.len() * RECORD_LEN;
-    if out.len() < total {
+    encode_page_reply_from(records.iter().copied(), limit, out)
+}
+
+/// [`encode_page_reply`] over `records` as they are encoded, so a page is
+/// written into `out` without a list of its records being built first.
+///
+/// # Errors
+///
+/// * [`Errno::LengthOutOfRange`] — more records than `limit`.
+/// * [`Errno::BufferTooSmall`] — `out` cannot hold the reply; what was
+///   written of it is no reply.
+pub fn encode_page_reply_from<const RECORD_LEN: usize>(
+    records: impl IntoIterator<Item = [u8; RECORD_LEN]>,
+    limit: u16,
+    out: &mut [u8],
+) -> Result<usize, Errno> {
+    let head = STATUS_REPLY_LEN + PAGE_HEADER_LEN;
+    if out.len() < head {
         return Err(Errno::BufferTooSmall);
     }
+    let mut count: u16 = 0;
+    let mut cursor = head;
+    for record in records {
+        if count == limit {
+            return Err(Errno::LengthOutOfRange);
+        }
+        out.get_mut(cursor..cursor + RECORD_LEN)
+            .ok_or(Errno::BufferTooSmall)?
+            .copy_from_slice(&record);
+        cursor += RECORD_LEN;
+        count += 1;
+    }
     out[..STATUS_REPLY_LEN].copy_from_slice(&encode_status_reply(Ok(())));
-    // Record count fits u16: bounded by `limit` above.
-    let count = u16::try_from(records.len()).map_err(|_| Errno::LengthOutOfRange)?;
     put_u16(out, STATUS_REPLY_LEN, count);
     put_u16(out, STATUS_REPLY_LEN + 2, 0);
-    let mut cursor = STATUS_REPLY_LEN + PAGE_HEADER_LEN;
-    for record in records {
-        out[cursor..cursor + RECORD_LEN].copy_from_slice(record);
-        cursor += RECORD_LEN;
-    }
-    Ok(total)
+    Ok(cursor)
 }
 
 /// Decode a paged reply's header, returning the record region.
@@ -163,7 +197,8 @@ pub fn encode_page_reply<const RECORD_LEN: usize>(
 /// * [`Errno::BufferTooSmall`] — `bytes` cannot hold the declared
 ///   records.
 /// * [`Errno::BadMagic`] — a dirty reserved pair.
-/// * [`Errno::LengthOutOfRange`] — a count beyond `limit`.
+/// * [`Errno::LengthOutOfRange`] — a count beyond `limit`, or bytes past
+///   the declared records.
 /// * The decoded [`Errno`] itself, when the service refused the
 ///   request.
 pub fn decode_page_reply(
@@ -184,10 +219,11 @@ pub fn decode_page_reply(
     }
     let body = &bytes[STATUS_REPLY_LEN + PAGE_HEADER_LEN..];
     let need = count as usize * record_len;
-    if body.len() < need {
-        return Err(Errno::BufferTooSmall);
+    match body.len().cmp(&need) {
+        core::cmp::Ordering::Less => Err(Errno::BufferTooSmall),
+        core::cmp::Ordering::Greater => Err(Errno::LengthOutOfRange),
+        core::cmp::Ordering::Equal => Ok((count, body)),
     }
-    Ok((count, &body[..need]))
 }
 
 #[cfg(test)]
@@ -283,6 +319,11 @@ mod tests {
             decode_page_reply(&out[..len - 1], 4, 8),
             Err(Errno::BufferTooSmall)
         );
+        // So does one carrying more than its records.
+        assert_eq!(
+            decode_page_reply(&out[..=len], 4, 8),
+            Err(Errno::LengthOutOfRange)
+        );
         // A dirty reserved pair fails closed.
         let mut dirty = out;
         dirty[STATUS_REPLY_LEN + 2] = 1;
@@ -303,6 +344,27 @@ mod tests {
         let (count, body) = decode_page_reply(&out[..len], 4, 3).expect("decode at limit");
         assert_eq!(count, 3);
         assert_eq!(body.len(), 3 * 4);
+    }
+
+    #[test]
+    fn a_page_streamed_is_the_page_listed() {
+        let records = [record(1), record(2), record(3)];
+        let mut listed = [0u8; PAGE_BUF_LEN];
+        let mut streamed = [0u8; PAGE_BUF_LEN];
+        let len = encode_page_reply(&records, 3, &mut listed).expect("listed");
+        assert_eq!(
+            super::encode_page_reply_from((1..=3).map(record), 3, &mut streamed),
+            Ok(len)
+        );
+        assert_eq!(listed[..len], streamed[..len]);
+        assert_eq!(
+            super::encode_page_reply_from((1..=4).map(record), 3, &mut streamed),
+            Err(Errno::LengthOutOfRange)
+        );
+        assert_eq!(
+            super::encode_page_reply_from((1..=3).map(record), 3, &mut streamed[..len - 1]),
+            Err(Errno::BufferTooSmall)
+        );
     }
 
     #[test]

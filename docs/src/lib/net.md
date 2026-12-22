@@ -222,6 +222,31 @@ inbound RA cannot SLAAC-configure a disabled interface), so the family
 binds no address and answers nothing. This is the enforcement the
 `netstack` service applies from the `net.*` policy.
 
+The engine follows its link. While it is down (`set_link`) a tentative
+address stays tentative and router solicitation waits, since nothing they send
+could be answered; coming back, the probes start over. On a new attachment
+`rejoin` makes every address tentative again and solicits routers afresh,
+answering the addresses that had been usable; `reidentify` keeps only what
+configuration assigned, forms the link-local from a new identifier and lifts
+an old network's duplicate-detection disable. Each bring-up's first probe
+waits a random delay up to `max_start_delay` (RFC 4862 §5.4.2, RFC 4861
+§6.3.7), drawn afresh each time so hosts that start together part; a restarted
+detection or solicitation schedule keeps its pace — a `RetransTimer` between an
+address's probes, `RTR_SOLICITATION_INTERVAL` between solicitations — so a link
+that flaps is probed at that pace, not once a flap.
+
+The engine's randomness — temporary identifiers and their desync jitter, and
+each bring-up's start delay — is the injected `RandomSource`, which `Stack`
+shares for its identification counters.
+
+`Stack` holds the solicited-node group of every address the interface holds,
+tentative ones included, so a tentative address's group is joined and
+reported before its first probe (RFC 4862 §5.4.2) — from the unspecified
+address while no link-local address is valid (RFC 3590 §4) — and a node
+probing for the same address is heard through a switch that snoops
+membership. A fresh start drops the old addresses' groups unannounced, since
+a leave of each would tell the new network part of every address.
+
 ### `stack` — the dual-stack host engine
 
 `Stack` composes the modules above into one per-interface host engine
@@ -241,6 +266,46 @@ in either family are answered (reported as
 `StackEvent::EchoRequestServed`, so the service layer observes the
 inbound direction without a second decode path); `send_echo_request`
 and `StackEvent::EchoReply` support the diagnostic path.
+
+`Stack::set_link` and `Stack::rejoin` follow the device's link. While it is
+down nothing is sent and nothing that counts its sends moves — duplicate
+detection, router solicitation, membership reports, the DHCP clients'
+retransmissions, neighbour probes — while lifetimes run on (a DHCP lease ends
+on time though nothing could renew it) and
+`next_deadline` leaves the paused engines out. A new attachment is one of
+three `Rejoin`s: a `Roam` within the network keeps everything and announces
+it; a `Revalidate` drops what the old link taught (neighbours and their
+timing, routers, path MTUs, the on-link and redirected routes, MTU and hop
+limit its routers advertised, the leave reports still owed it), redraws the
+identification counters, checks every address again, re-solicits routers,
+re-validates a DHCPv4 lease (INIT-REBOOT) and confirms a DHCPv6 one, and
+reports every group; a `Fresh` start, for another network or another address,
+also takes the new address and identifier, reports each IPv6 address it drops
+(`StackEvent::AddressInvalidated`), and starts the DHCP clients over. A link
+that flaps is told at each exchange's pace, not once a flap: a DHCP exchange
+restarts with a fresh transaction and budget but its opening message waits out
+the initial interval since the client's last, a group announcement under way
+keeps its pace with its count renewed, and the addresses are announced at most
+once a `RetransTimer` (RFC 4861 §7.2.6), one asked for sooner owed rather than
+lost. A learned
+route is counted once however often it is advertised, and never replaces one
+held by configuration. A TCP segment goes from the address its connection
+opened from (`Stack::source_for`) or not at all: `send_tcp` refuses an address
+the interface no longer holds. Only an address held by configuration is announced at once: a
+lease once confirmed, an IPv6 address once duplicate detection clears it. A
+duplicate found for a DHCPv6-leased address declines it (RFC 8415 §18.2.10.1).
+
+### `ident` — IP identification
+
+The Identification an IPv4 datagram and a fragmented IPv6 one carries. A
+value an outsider can predict is a liability (RFC 7739): a host-wide counter
+discloses the host's traffic to anyone it talks to, permits idle scanning,
+and follows it from network to network. Each datagram takes the next value of
+one of 2048 counters picked by a keyed SipHash of its source, destination and
+protocol (RFC 7739 §5.3); counters start at random values, one left idle
+advances by a random amount below its idle milliseconds, and a segmentation
+offload reserves one value per segment the device cuts. Every rejoin but a
+roam redraws the key and the counters.
 
 The engine is stateless for the transport protocols: a validated inbound
 UDP datagram surfaces as `StackEvent::UdpDatagram`, carrying whether its
@@ -299,7 +364,12 @@ so there is one wire definition, not five.
 
 `DhcpClient` is the RFC 2131 §4.4 state machine, pure and event-driven like
 `neigh`/`mcast`: INIT → SELECTING → REQUESTING → BOUND → RENEWING →
-REBINDING, with NAK and lease-expiry restart. `poll(now, rng)` advances
+REBINDING, with NAK and lease-expiry restart, and INIT-REBOOT for a lease held
+across a new attachment (`rejoin`): a broadcast REQUEST naming the address and
+no server; an ACK confirms the lease, anchored at that request, a NAK
+withdraws it, and silence past the retries keeps the unexpired lease (RFC 2131
+§3.2). Each `rejoin` opens a fresh transaction and budget, its opening message
+no sooner than the initial interval after the client's last. `poll(now, rng)` advances
 retransmissions and the T1/T2/expiry transitions; `on_reply(now, reply)`
 folds a server message; both return the `Action`s the interface layer
 performs (send a framed message to a broadcast or unicast destination,
@@ -372,15 +442,20 @@ stable, needing no persisted timestamp.
 
 `Dhcp6Client` is the RFC 8415 §18.2 state machine, pure and event-driven
 like `neigh`/`mcast`: Init → Soliciting → Requesting → Bound → Renewing →
-Rebinding, plus the Releasing and Declining teardown paths and lease-expiry
-/ NoBinding restart. `poll(now, rng)` advances retransmissions and the
+Rebinding, plus the Releasing and Declining teardown paths, lease-expiry
+/ NoBinding restart, and Confirming for a lease held across a new attachment
+(`rejoin`): a Confirm any server may answer, `NotOnLink` dropping the lease
+for a new Solicit and success or silence within `CNF_MAX_RD` (10 s) keeping
+it; as in `DhcpClient`, each `rejoin` opens a fresh exchange whose first
+message waits out the initial timeout since the client's last. `poll(now, rng)` advances retransmissions and the
 T1/T2/valid-lifetime transitions; `on_reply(now, reply, rng)` folds a server
 message; both return the `Action`s the interface layer performs (send a
 message to the all-servers multicast, apply a `Lease6`, or withdraw one on
 `Deconfigured`). Retransmission uses the RFC 8415 §15 randomised RT algorithm
-with the §7.6 per-message IRT/MRT/MRC parameters (a ±0.1 jitter, doubling up
-to MRT, bounded by MRC for Request/Release/Decline and by T2 / the valid
-lifetime for Renew / Rebind); the renewal timers honour server-supplied T1/T2
+with the §7.6 per-message IRT/MRT/MRC parameters (a ±0.1 jitter, strictly
+positive for the first Solicit, doubling up to MRT, bounded by MRC for
+Request/Release/Decline, by T2 / the valid lifetime for Renew / Rebind, and
+by `CNF_MAX_RD` for Confirm); the renewal timers honour server-supplied T1/T2
 and otherwise default to T1 = ½·preferred and T2 = ⅘·preferred (clamped so
 renew never lands after rebind), and an infinite lifetime (`0xFFFF_FFFF`)
 arms no renewal. The transaction id and the RT jitter are caller-supplied
@@ -1011,11 +1086,12 @@ never reorders across links) while that member stays eligible.
 
 Every mutation recomputes the selection once, so it returns the one
 `BondEvent` it produced, if any. `CameUp` — the bond acquired its first
-eligible member and can transmit where before it could not — and
-`PathChanged` — the path moved between members while the bond was
-*already* transmitting, a failover or a deliberate failback — both have
-the composing interface emit a gratuitous ARP / unsolicited NA so peers
-learn the path, and both are audited. `WentDown` means the last eligible
+eligible member and can transmit where before it could not — has the
+composing interface rejoin as on any new attachment, since no member was
+left holding the network; `PathChanged` — the path moved between members
+while the bond was *already* transmitting, a failover or a deliberate
+failback — has it emit a gratuitous ARP / unsolicited NA so peers learn the
+path. Both are audited. `WentDown` means the last eligible
 member is gone and transmit now fails closed; it announces nothing,
 because there is no member to announce on. The bring-up is a distinct
 transition on purpose: folding it into `PathChanged` made a bond coming up
@@ -1073,7 +1149,10 @@ the RFC 9293 ABORT that resets both directions at once.
 It implements the full state machine — active, passive, and simultaneous
 open; the complete teardown lattice through TIME-WAIT (2·MSL) — plus the
 send and receive windows over `SeqNumber`, RFC 7323 window scaling (the
-window a SYN or SYN-ACK carries is never scaled) and timestamps with PAWS,
+window a SYN or SYN-ACK carries is never scaled) and timestamps with PAWS —
+counted from a per-connection offset (`TcpConfig::timestamp_offset`, RFC 7323
+§5.4) the opener draws as it draws the ISN, so a connection's clock discloses
+neither the host's uptime nor that two connections came from one host —
 RFC 2018 SACK generation from a bounded out-of-order reassembly set, RFC 6298 retransmission (SRTT/RTTVAR/RTO)
 with Karn's algorithm, RFC 6675 SACK-based selective loss recovery (a
 bounded scoreboard drives `IsLost`/`SetPipe`/`NextSeg`, replacing
@@ -1227,6 +1306,8 @@ nothing. The documented trade-off is option loss: a cookie carries only the
 MSS, so a connection accepted via a cookie negotiates no window scaling,
 SACK, or timestamps (cookies are the overflow path, not the default — while
 the backlog has room a full-state half-open with options is kept instead).
+A full-state half-open takes its ISN and its timestamp offset from the same
+keyed MAC, the offset's input tagged so the two are unrelated.
 The keyed MAC is an injected `CookieSecret` seam: the engine hand-rolls no
 cryptography (the charter's rule), so the live `netstack` service backs it
 with `lib/crypto` over a per-boot secret while the tests inject a

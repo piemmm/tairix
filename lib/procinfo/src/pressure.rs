@@ -58,7 +58,7 @@ pub fn publish_depth(depth: u8, report: impl FnOnce(PressureBand) -> bool) -> bo
 /// kernel's own notice topic.
 #[cfg(all(freestanding, feature = "program"))]
 mod program {
-    use tairix_abi::notice::{Notice, NoticeTopic, NOTICE_PAYLOAD_MAX};
+    use tairix_abi::notice::{Notice, NoticeTopic};
     use tairix_abi::{WaitSetOp, WaitSourceKind};
 
     /// Re-read the band and publish it to this process's gauge, returning
@@ -73,21 +73,7 @@ mod program {
     /// leaving the gauge on the band it already had.
     #[must_use]
     pub fn refresh() -> bool {
-        let mut buf = [0u8; NOTICE_PAYLOAD_MAX];
-        let read = tairix_rt::notice_read(NoticeTopic::MemoryPressure, &mut buf);
-        if read < 0 {
-            return false;
-        }
-        // Narrowed rather than cast: `usize` is 32 bits on a wasm32 build, so
-        // a cast would truncate a length the kernel reported.
-        let Ok(read) = usize::try_from(read) else {
-            return false;
-        };
-        let Some(bytes) = buf.get(..read) else {
-            return false;
-        };
-        let Ok(Notice::MemoryPressure { band }) =
-            Notice::decode(NoticeTopic::MemoryPressure, bytes)
+        let Ok(Notice::MemoryPressure { band }) = tairix_rt::notice(NoticeTopic::MemoryPressure)
         else {
             return false;
         };

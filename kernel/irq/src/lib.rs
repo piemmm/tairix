@@ -1,7 +1,7 @@
 //! TAIRiX kernel IRQ table and per-handle wait queue.
 //!
-//! The kernel side of the `CAP_IRQ_BIND`-gated `irq_bind` / `irq_wait`
-//! syscalls. The contract — the wake-up ordering invariant and the
+//! The kernel side of the `CAP_IRQ_BIND`-gated `irq_bind`, `irq_wait` and
+//! `irq_rearm` syscalls. The contract — the wake-up ordering invariant and the
 //! failure-mode table — is
 //! [`docs/src/security/irq.md`](../../../docs/src/security/irq.md).
 //!
@@ -10,6 +10,12 @@
 //! * **Shared lines.** Several owners may bind one line — a wired PCI INTx
 //!   pin. Every fire wakes each of them, and the line is re-armed only once
 //!   every sharer has taken the fire and come back to wait.
+//! * **Lines a kernel service shares.** Only the drivers of nodes whose
+//!   devices the service can silence may join its line
+//!   ([`IrqTable::bind_kernel`]); one holding it past [`SHARE_HOLD_NS`], or
+//!   storming it, has its device silenced and is told once, and one charged
+//!   [`STRIKES`] storms within [`STRIKE_WINDOW_NS`] is ended. A service with
+//!   no request outstanding holds the line for none ([`IrqTable::idle`]).
 //! * **Forgery defence in the table.** Every handle-keyed operation checks
 //!   the handle was minted for the calling process before it acts.
 //! * **Lock-free interrupt path.** Bindings sit behind one
@@ -25,13 +31,15 @@
 extern crate alloc;
 
 mod error;
+mod loom_compat;
 mod table;
 mod wait;
 
 pub use error::{ActivationError, IrqError, MaskError};
 pub use table::{
     BindOutcome, FireOutcome, IrqController, IrqDispatchObserver, IrqEntry, IrqTable, LineState,
-    MonotonicClock, ObserverAlreadyInstalled, ReleaseOutcome, Trigger, UnsupportedController,
-    WaitStep, UNSUPPORTED_CONTROLLER,
+    MemberState, MonotonicClock, ObserverAlreadyInstalled, Quiesce, ReleaseOutcome, Settled,
+    Sharer, SharerAction, Trigger, UnsupportedController, WaitStep, SHARE_HOLD_NS, STRIKES,
+    STRIKE_WINDOW_NS, UNSUPPORTED_CONTROLLER,
 };
 pub use wait::{block_until_ready, IrqWaitAbort, IrqWaiter, LineWait, WaitOutcome};

@@ -5,16 +5,14 @@
 //! opts into the `program` feature.
 
 use tairix_abi::netshare_ipc::NETSHARE_ENDPOINT;
-use tairix_abi::{Errno, OpenFlags};
-use tairix_util::secret::{SecretRefusal, WipedBuf};
+use tairix_abi::Errno;
+use tairix_util::secret::{SecretFileRefusal, SecretRefusal, WipedBuf};
 
 use alloc::string::String;
 
 use tairix_procinfo::{self_account, CallError, IpcTransport};
 
-use crate::credentials::{
-    admissible, CredentialsError, CredentialsFileError, SignInSeam, CREDENTIALS_FILE_MAX,
-};
+use crate::credentials::{SignInSeam, CREDENTIALS_FILE_MAX};
 use crate::Transport;
 
 /// The network-share service's endpoint, called directly.
@@ -32,8 +30,8 @@ impl Transport for RtTransport {
 pub struct RtSignIn;
 
 impl SignInSeam for RtSignIn {
-    fn credentials_file(&self, path: &str) -> Result<WipedBuf, CredentialsFileError> {
-        read_credentials_file(path)
+    fn credentials_file(&self, path: &str) -> Result<WipedBuf, SecretFileRefusal> {
+        tairix_rt::read_secret_file(path, CREDENTIALS_FILE_MAX)
     }
 
     fn own_name(&self) -> Result<Option<String>, Errno> {
@@ -48,35 +46,4 @@ impl SignInSeam for RtSignIn {
     fn password(&self, prompt: &str) -> Result<WipedBuf, SecretRefusal> {
         tairix_rt::io::ask_secret(prompt)
     }
-}
-
-/// The credentials file `path` names, read for the caller the kernel attests
-/// into a buffer erased when it drops. The file is judged as it was opened, so
-/// it cannot be swapped for another between the check and the read.
-///
-/// # Errors
-///
-/// [`CredentialsFileError::Unattested`] for a caller the kernel would not
-/// attest; [`CredentialsFileError::Io`] for its refusal to open, examine or
-/// read the file; [`CredentialsFileError::Refused`] for a file [`admissible`]
-/// refuses, or one longer than [`CREDENTIALS_FILE_MAX`].
-fn read_credentials_file(path: &str) -> Result<WipedBuf, CredentialsFileError> {
-    let uid = tairix_rt::self_origin()
-        .map_err(|raw| CredentialsFileError::Unattested(Errno::from_syscall(raw)))?
-        .uid();
-    let io = |raw: i64| CredentialsFileError::Io(Errno::from_syscall(raw));
-    let file = tairix_rt::File::open(path.as_bytes(), OpenFlags::READ).map_err(io)?;
-    admissible(&file.stat().map_err(io)?, uid).map_err(CredentialsFileError::Refused)?;
-    let room = CREDENTIALS_FILE_MAX + 1;
-    let mut text =
-        WipedBuf::with_capacity(room).map_err(|_| CredentialsFileError::Io(Errno::OutOfMemory))?;
-    let slot = text
-        .extend_zeroed(room)
-        .ok_or(CredentialsFileError::Io(Errno::OutOfMemory))?;
-    let read = file.read_at(0, slot).map_err(io)?;
-    if read > CREDENTIALS_FILE_MAX {
-        return Err(CredentialsFileError::Refused(CredentialsError::TooLong));
-    }
-    text.truncate(read);
-    Ok(text)
 }

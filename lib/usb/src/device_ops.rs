@@ -219,7 +219,9 @@ impl<H: RegisterBlock, M: DmaBank> Engine<H, M> {
     ///
     /// As [`Self::sleep_until`].
     pub(crate) async fn sleep_us(&self, us: u32) -> Result<(), DriverError> {
-        let at = self.now()?.saturating_add(u64::from(us) * 1_000);
+        let at = self
+            .now()?
+            .saturating_add(u64::from(us) * tairix_abi::time::NANOS_PER_MICRO);
         self.sleep_until(at).await
     }
 

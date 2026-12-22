@@ -20,6 +20,11 @@ identities! {
     /// The V3D 4.2 GPU, granted the window its MMU's output reaches; the
     /// kernel's unit for that MMU is matched by it too.
     V3D_COMPATIBLE = b"brcm,2711-v3d";
+
+    /// The SDHCI host the Wi-Fi radio hangs from, whose interrupt line is the
+    /// EMMC2 host's: the port states the write that silences it, and the
+    /// SDIO host driver binds it.
+    SDIO_HOST_COMPATIBLE = b"brcm,bcm2835-sdhci";
 }
 
 /// The V3D's `reg-names` for the window its cores share: the driver drives

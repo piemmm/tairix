@@ -24,6 +24,11 @@ marks or one twice (UTS #39 §5.4):
 - **`Faithful`** — the lossless twin for the renderings that escape rather than
   replace: which characters such a rendering escapes. `lib/net`'s
   `DisplayLabel`, GNU quoting in `lib/util` and the log renderer escape by it.
+- **`mixes_scripts(text)`** — whether a name mixes scripts as an
+  impersonation would (UTS #39's minimally restrictive level: Latin with
+  Cyrillic or Greek, among others), and **`MIXED_SCRIPTS`**, what every surface
+  marks such a name with: the network catalogue's hosts and the Wi-Fi
+  surfaces' networks alike.
 
 TextEdit draws hidden characters as `[U+202E]` tokens, `lib/devids` and
 `lib/tz` refuse a database that holds one, and the font client and `fontd`

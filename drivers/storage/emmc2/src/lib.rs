@@ -26,9 +26,11 @@
 //!
 //! # Layered seam
 //!
-//! The state machine is written against [`SdhciHost`], not a memory mapping:
-//! metal drives it over a capability-gated [`RegisterWindow`] ([`IrqSdhci`]),
-//! host tests over a register-level mock controller and card.
+//! The controller is driven through `lib/sdhci`'s [`Engine`], over an
+//! [`SdhciHost`] rather than a memory mapping: metal drives it over a
+//! capability-gated [`RegisterWindow`] ([`IrqSdhci`]), host tests over a
+//! register-level mock controller and card. This crate keeps the SD memory
+//! card's own protocol.
 //!
 //! # Bootstrap floor
 //!
@@ -55,21 +57,22 @@ use tairix_abi::blkio::{
 use tairix_abi::driver::block::{Block, BlockGeometry};
 use tairix_abi::driver::dma::DmaSlab;
 use tairix_abi::driver::timing::CompletionWait;
-use tairix_abi::driver::{BufferClass, CompletionSignal};
+use tairix_abi::driver::BufferClass;
 use tairix_abi::{
     CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost, RegisterBlock,
     RegisterWindow,
 };
-use tairix_dma_barrier::{dma_rmb, dma_wmb};
+use tairix_sdhci::caps::Quirks;
+use tairix_sdhci::command::Command;
+use tairix_sdhci::engine::{Engine, FaultReport};
+use tairix_sdhci::host::{DmaArea, DmaRegion, SdhciHost, Woke};
+use tairix_sdhci::{adma, regs};
 
-pub mod adma;
 mod bringup;
 pub mod bus;
 pub mod card;
 pub mod command;
 pub mod floor;
-pub mod host;
-pub mod regs;
 pub mod trace;
 pub mod wiring;
 
@@ -82,8 +85,8 @@ mod tests;
 
 pub use bus::{BusMode, Link};
 
-use command::{CardCondition, ResponseKind, SdCommand, BLOCK_SIZE};
-use trace::{FaultReport, Trace, TransferFault, WaitEnd};
+use command::{CardCondition, BLOCK_SIZE};
+use trace::Trace;
 
 /// Per-driver `DriverHandle` marker returned by [`register`].
 const REGISTER_HANDLE_MARKER: u64 = 0x5344_5000_0000_0001;
@@ -105,14 +108,15 @@ pub const BIND_KEYS: &[DriverBindKey] = &[DriverBindKey::new(
 /// then the part as the leaf, never a vendor namespace.
 pub const FLOOR_PATH: &str = "/System/Drivers/storage/bcm2711_emmc2";
 
-/// Upper bound on register polls, and on completion parks, while waiting
-/// for a controller event: a defence against an unresponsive controller,
-/// orders of magnitude past any honest completion, not a capacity.
-pub const DEFAULT_POLL_BUDGET: u32 = 1_000_000;
-
 /// Largest number of blocks one command may carry: the 16-bit block-count
 /// field. A format-fixed bound; a longer transfer is split.
 const MAX_BLOCKS_PER_COMMAND: usize = 0xFFFF;
+
+/// How long the controller may take to answer one wait, in microseconds: it
+/// signals every operation it starts well inside it, the largest transfer
+/// staged included, so a wait that outlasts it means the controller or its
+/// routing is dead.
+const WAIT_US: u64 = 2_000_000;
 
 /// Rounds of `SEND_STATUS` and its remedy a card of unknown state is given to
 /// reach `tran`; a card still out of `tran` after three is faulty. A defence
@@ -146,68 +150,6 @@ pub fn register(host: &dyn DriverHost) -> Result<DriverHandle, DriverError> {
         return Err(DriverError::PermissionDenied);
     }
     DriverHandle::from_raw(REGISTER_HANDLE_MARKER)
-}
-
-/// The SDHCI host seam every controller access goes through: the register
-/// block, and what the engine needs around it.
-pub trait SdhciHost: RegisterBlock {
-    /// Park until the controller raises its interrupt line or the wait's
-    /// bounded budget elapses; the engine then re-reads `INTERRUPT`.
-    ///
-    /// [`CompletionSignal::TimedOut`] reports a wait that elapsed with no
-    /// interrupt at all, which the engine fails closed on.
-    fn await_irq(&mut self) -> CompletionSignal;
-
-    /// Block for at least `us` microseconds, off the CPU: the intervals the
-    /// SD specification makes the host wait (supply ramps, a signalling
-    /// switch, the pace of power-up polling).
-    fn delay_us(&mut self, us: u32);
-
-    /// The device-shared DMA staging this host provides, or `None` for a
-    /// programmed-I/O-only host.
-    ///
-    /// Re-borrowed per call so it never aliases a register access: the
-    /// engine stages into it, drops the borrow, then programs the controller.
-    fn dma_region(&mut self) -> Option<DmaRegion<'_>> {
-        None
-    }
-
-    /// Synchronize `len` bytes at `offset` of one DMA staging `area` between
-    /// the CPU caches and the controller: after publishing bytes it will
-    /// read, and before consuming bytes it wrote. A coherent host keeps this
-    /// no-op.
-    fn sync_dma(&mut self, _area: DmaArea, _offset: usize, _len: usize) {}
-
-    /// Never return the DMA staging to its pool: the controller may still be
-    /// mastering it.
-    fn withhold_dma(&mut self) {}
-
-    /// Report a step of the engine's work as a [`Trace`] record; a host that
-    /// records nothing keeps this no-op.
-    fn trace(&mut self, _record: Trace) {}
-}
-
-/// A borrowed view of a host's device-shared DMA staging: the data area a
-/// transfer moves through and the table of ADMA2 descriptors describing it,
-/// each with the device address of its first byte.
-pub struct DmaRegion<'a> {
-    /// CPU-accessible data-staging bytes.
-    pub data: &'a mut [u8],
-    /// Device-visible address of `data[0]`.
-    pub data_device: u64,
-    /// CPU-accessible descriptor-table bytes.
-    pub table: &'a mut [u8],
-    /// Device-visible address of `table[0]`.
-    pub table_device: u64,
-}
-
-/// One area of the DMA staging, for [`SdhciHost::sync_dma`].
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum DmaArea {
-    /// The data-staging area.
-    Data,
-    /// The ADMA2 descriptor table.
-    Table,
 }
 
 /// The signalling voltage of the card's I/O rail.
@@ -255,11 +197,11 @@ pub struct Board<'a> {
 /// host's [`CompletionWait`], which parks on the controller's interrupt line
 /// and times the bring-up's intervals, on the fast path the two DMA staging
 /// slabs, and the trail its failed transfers are recorded on.
-pub struct IrqSdhci<W: CompletionWait> {
+pub struct IrqSdhci<'a, W: CompletionWait> {
     window: RegisterWindow,
     waiter: W,
     dma: Option<Staging>,
-    failures: floor::FailureLog,
+    failures: floor::FailureLog<'a>,
 }
 
 /// The data and descriptor-table slabs of the ADMA2 staging.
@@ -268,11 +210,11 @@ struct Staging {
     table: DmaSlab,
 }
 
-impl<W: CompletionWait> IrqSdhci<W> {
+impl<'a, W: CompletionWait> IrqSdhci<'a, W> {
     /// Pair a mapped register `window` with the completion `waiter`, on the
     /// programmed-I/O path, recording failed transfers on `failures`.
     #[must_use]
-    pub fn new(window: RegisterWindow, waiter: W, failures: floor::FailureLog) -> Self {
+    pub fn new(window: RegisterWindow, waiter: W, failures: floor::FailureLog<'a>) -> Self {
         Self {
             window,
             waiter,
@@ -289,7 +231,7 @@ impl<W: CompletionWait> IrqSdhci<W> {
     pub fn with_dma(
         window: RegisterWindow,
         waiter: W,
-        failures: floor::FailureLog,
+        failures: floor::FailureLog<'a>,
         data: DmaSlab,
         table: DmaSlab,
     ) -> Self {
@@ -302,7 +244,7 @@ impl<W: CompletionWait> IrqSdhci<W> {
     }
 }
 
-impl<W: CompletionWait> RegisterBlock for IrqSdhci<W> {
+impl<W: CompletionWait> RegisterBlock for IrqSdhci<'_, W> {
     fn read32(&self, offset: usize) -> Result<u32, DriverError> {
         self.window.read32(offset)
     }
@@ -316,9 +258,27 @@ impl<W: CompletionWait> RegisterBlock for IrqSdhci<W> {
     }
 }
 
-impl<W: CompletionWait> SdhciHost for IrqSdhci<W> {
-    fn await_irq(&mut self) -> CompletionSignal {
-        self.waiter.await_irq()
+impl<W: CompletionWait> SdhciHost for IrqSdhci<'_, W> {
+    type Record = Trace;
+
+    fn await_irq(&mut self, budget_ns: u64) -> Woke {
+        self.waiter.await_irq(budget_ns).into()
+    }
+
+    fn now_us(&mut self) -> u64 {
+        self.waiter.now_us()
+    }
+
+    fn serviced(&mut self) {
+        self.waiter.serviced();
+    }
+
+    fn idle(&mut self) {
+        self.waiter.idle();
+    }
+
+    fn active(&mut self) {
+        self.waiter.active();
     }
 
     fn delay_us(&mut self, us: u32) {
@@ -407,6 +367,9 @@ pub enum BringUpStage {
     SelectDma,
     /// The read that proves ADMA2 lands data where the CPU reads it.
     VerifyDma,
+    /// Turning the controller's interrupt sources off until the first
+    /// request.
+    Idle,
     /// Cycling the card's power to bring it back to 3.3 V.
     PowerCycle,
 }
@@ -436,6 +399,7 @@ impl BringUpStage {
             BringUpStage::SetBusTiming => "set bus timing",
             BringUpStage::VerifyBus => "verify read at bus timing",
             BringUpStage::SelectDma => "select ADMA2",
+            BringUpStage::Idle => "idle",
             BringUpStage::VerifyDma => "verify ADMA2 read",
             BringUpStage::PowerCycle => "power-cycle card",
         }
@@ -471,31 +435,23 @@ impl From<BringUpFault> for DriverError {
 ///
 /// `H` is the register backing: a capability-gated [`RegisterWindow`] on
 /// metal, a register-level mock in host tests.
-pub struct Emmc2<H: SdhciHost> {
-    host: H,
+pub struct Emmc2<H: SdhciHost<Record = Trace>> {
+    engine: Engine<H>,
     geometry: BlockGeometry,
     /// The card's Relative Card Address, in bits `[31:16]` as every addressed
     /// command takes it; zero until `CMD3` publishes it.
     rca: u32,
-    poll_budget: u32,
     link: Link,
     /// Blocks the ADMA2 path stages per command, or `0` on programmed I/O.
     dma_stage_blocks: usize,
-    /// A failed transfer's line reset never confirmed, so the controller may
-    /// still be mastering the staging: no transfer may reuse it.
-    dma_wedged: bool,
     /// A failed transfer's recovery could not prove the card back in `tran`,
     /// so the next data command asks it first.
     card_state_unknown: bool,
-    /// The command the engine issued last, which a failing step ran.
-    command: u8,
-    /// The step the transfer under way failed at.
-    fault: Option<TransferFault>,
     /// When the transfer that failed may be issued again.
     reissue: BlkReissue,
 }
 
-impl<H: SdhciHost> Emmc2<H> {
+impl<H: SdhciHost<Record = Trace>> Emmc2<H> {
     /// Bring the card up over `host`, borrowing `board` for the bring-up.
     ///
     /// # Errors
@@ -509,10 +465,10 @@ impl<H: SdhciHost> Emmc2<H> {
     /// * [`DriverError::DeviceFault`] — the controller or card never
     ///   completed a step within its bound.
     pub fn open(host: H, board: Board<'_>) -> Result<Self, BringUpFault> {
-        Self::open_with_budget(host, board, DEFAULT_POLL_BUDGET)
+        Self::open_with_budget(host, board, tairix_sdhci::engine::DEFAULT_POLL_BUDGET)
     }
 
-    /// As [`Self::open`], bounding every controller wait by `poll_budget`
+    /// As [`Self::open`], bounding every register poll by `poll_budget`
     /// (host tests assert the fail-closed timeout with a small one).
     ///
     /// # Errors
@@ -524,13 +480,12 @@ impl<H: SdhciHost> Emmc2<H> {
         poll_budget: u32,
     ) -> Result<Self, BringUpFault> {
         let mut dev = Self {
-            host,
+            engine: Engine::new(host, poll_budget, WAIT_US, Quirks::default()),
             geometry: BlockGeometry {
                 block_size: BLOCK_SIZE,
                 block_count: 0,
             },
             rca: 0,
-            poll_budget,
             link: Link {
                 mode: BusMode::DefaultSpeed,
                 clock_hz: 0,
@@ -541,10 +496,7 @@ impl<H: SdhciHost> Emmc2<H> {
                 dma_fallback: None,
             },
             dma_stage_blocks: 0,
-            dma_wedged: false,
             card_state_unknown: false,
-            command: 0,
-            fault: None,
             reissue: BlkReissue::Paced,
         };
         dev.link = dev.init(board)?;
@@ -560,213 +512,55 @@ impl<H: SdhciHost> Emmc2<H> {
     /// Borrow the underlying register backing (host-test inspection).
     #[must_use]
     pub fn host(&self) -> &H {
-        &self.host
+        self.engine.host()
     }
 
-    /// Poll `register` until every bit in `mask` clears — a bounded
-    /// handshake with the controller's own reset and clock logic.
-    fn wait_clear(&mut self, register: usize, mask: u32) -> Result<(), DriverError> {
-        self.wait_register(register, mask, 0)
-    }
-
-    /// Poll `register` until every bit in `mask` is set, within the budget.
-    fn wait_set(&mut self, register: usize, mask: u32) -> Result<(), DriverError> {
-        self.wait_register(register, mask, mask)
-    }
-
-    /// Poll `register` until its `mask` bits read `expected`, within the
-    /// budget, reporting the last value read when they never do.
-    fn wait_register(
-        &mut self,
-        register: usize,
-        mask: u32,
-        expected: u32,
-    ) -> Result<(), DriverError> {
-        let mut value = 0;
-        for _ in 0..self.poll_budget {
-            value = self.host.read32(register)?;
-            if value & mask == expected {
-                return Ok(());
-            }
-            core::hint::spin_loop();
-        }
-        self.host.trace(Trace::WaitFailed {
-            register,
-            wanted: mask,
-            value,
-            waits: 0,
-            end: WaitEnd::Budget,
-        });
-        self.fail(
-            FaultReport::Wait {
-                register,
-                value,
-                end: WaitEnd::Budget,
-            },
-            DriverError::DeviceFault,
-        )
-    }
-
-    /// Record `report` as the step the transfer under way failed at, the
-    /// command issued last being the one it ran, and fail it with `error`.
-    fn fail<T>(&mut self, report: FaultReport, error: DriverError) -> Result<T, DriverError> {
-        self.fault = Some(TransferFault {
-            command: self.command,
-            report,
-        });
-        Err(error)
-    }
-
-    /// Wait for `INTERRUPT` to assert `wanted`, parking on the controller's
-    /// interrupt between reads and failing on any error bit, classed by what
-    /// the controller saw ([`error_class`]).
-    ///
-    /// The wanted bits are cleared before returning, which also lowers the
-    /// level-sensitive line for the next wait. A wait that elapses with no
-    /// interrupt fails at once as [`DriverError::TimedOut`]: the controller
-    /// signals every started operation, so a silent one never answered.
-    fn wait_interrupt(&mut self, wanted: u32) -> Result<(), DriverError> {
-        let mut status = 0;
-        let mut waits = 0;
-        let end = loop {
-            if waits == self.poll_budget {
-                break WaitEnd::Budget;
-            }
-            status = self.host.read32(regs::REG_INTERRUPT)?;
-            if status & regs::INT_ERROR_MASK != 0 {
-                self.host.write32(regs::REG_INTERRUPT, status)?;
-                break WaitEnd::Error;
-            }
-            if status & wanted == wanted {
-                self.host.write32(regs::REG_INTERRUPT, wanted)?;
-                return Ok(());
-            }
-            waits += 1;
-            if self.host.await_irq() == CompletionSignal::TimedOut {
-                break WaitEnd::Silent;
-            }
-        };
-        self.host.trace(Trace::WaitFailed {
-            register: regs::REG_INTERRUPT,
-            wanted,
-            value: status,
-            waits,
-            end,
-        });
-        let error = match end {
-            WaitEnd::Error => error_class(status),
-            WaitEnd::Silent => DriverError::TimedOut,
-            WaitEnd::Budget => DriverError::DeviceFault,
-        };
-        self.fail(
-            FaultReport::Wait {
-                register: regs::REG_INTERRUPT,
-                value: status,
-                end,
-            },
-            error,
-        )
-    }
-
-    /// Issue `cmd` with `arg` and `transfer_mode`, returning the response
-    /// words (only `RESP0` is meaningful for a short response).
-    fn issue(
-        &mut self,
-        cmd: SdCommand,
-        arg: u32,
-        transfer_mode: u32,
-    ) -> Result<[u32; 4], DriverError> {
-        self.command = cmd.index;
-        let mut inhibit = regs::STATUS_CMD_INHIBIT;
-        if cmd.transfers_data || cmd.response == ResponseKind::ShortBusy {
-            inhibit |= regs::STATUS_DAT_INHIBIT;
-        }
-        self.wait_clear(regs::REG_STATUS, inhibit)?;
-        self.host.write32(regs::REG_INTERRUPT, regs::INT_ALL)?;
-        self.host.write32(regs::REG_ARG1, arg)?;
-        self.host.trace(Trace::Command {
-            index: cmd.index,
-            arg,
-        });
-        self.host
-            .write32(regs::REG_CMDTM, transfer_mode | cmd.cmd_word())?;
-        self.wait_interrupt(regs::INT_CMD_DONE)?;
-
-        let r0 = self.host.read32(regs::REG_RESP0)?;
-        self.host.trace(Trace::Response {
-            index: cmd.index,
-            response: r0,
-        });
-        if cmd.response == ResponseKind::Long {
-            Ok([
-                r0,
-                self.host.read32(regs::REG_RESP1)?,
-                self.host.read32(regs::REG_RESP2)?,
-                self.host.read32(regs::REG_RESP3)?,
-            ])
-        } else {
-            Ok([r0, 0, 0, 0])
-        }
+    /// The underlying register backing, for host tests to steer.
+    #[cfg(test)]
+    pub(crate) fn host_mut(&mut self) -> &mut H {
+        self.engine.host_mut()
     }
 
     /// Issue the application command `acmd` behind `CMD55` addressed to the
     /// card's RCA (zero before `CMD3`, as `ACMD41` requires).
     fn issue_app(
         &mut self,
-        acmd: SdCommand,
+        acmd: Command,
         arg: u32,
         transfer_mode: u32,
     ) -> Result<[u32; 4], DriverError> {
-        self.issue(command::APP_CMD, self.rca, 0)?;
-        self.issue(acmd, arg, transfer_mode)
+        self.engine.issue(command::APP_CMD, self.rca, 0)?;
+        self.engine.issue(acmd, arg, transfer_mode)
     }
 
     /// Issue the R1b `cmd` and park until the transfer-complete interrupt
     /// reports the card's busy ended.
-    fn issue_awaiting_busy(&mut self, cmd: SdCommand, arg: u32) -> Result<(), DriverError> {
-        self.issue(cmd, arg, 0)?;
-        self.wait_interrupt(regs::INT_DATA_DONE)
-    }
-
-    /// Move one data-port block into `block`, a whole number of words.
-    fn read_block_pio(&mut self, block: &mut [u8]) -> Result<(), DriverError> {
-        self.wait_interrupt(regs::INT_READ_RDY)?;
-        for word in block.as_chunks_mut::<4>().0 {
-            *word = self.host.read32(regs::REG_DATA)?.to_le_bytes();
-        }
-        Ok(())
-    }
-
-    /// Move one block from `block`, a whole number of words, into the data
-    /// port.
-    fn write_block_pio(&mut self, block: &[u8]) -> Result<(), DriverError> {
-        self.wait_interrupt(regs::INT_WRITE_RDY)?;
-        for word in block.as_chunks::<4>().0 {
-            self.host
-                .write32(regs::REG_DATA, u32::from_le_bytes(*word))?;
-        }
-        Ok(())
+    fn issue_awaiting_busy(&mut self, cmd: Command, arg: u32) -> Result<(), DriverError> {
+        self.engine.issue(cmd, arg, 0)?;
+        self.engine.wait_interrupt(regs::INT_DATA_DONE)
     }
 
     /// Read one register-sized block the card sends for `cmd` (an
     /// application command when `app`) into `out` over the data port.
     fn read_register(
         &mut self,
-        cmd: SdCommand,
+        cmd: Command,
         arg: u32,
         app: bool,
         out: &mut [u8],
     ) -> Result<(), DriverError> {
         let len = u32::try_from(out.len()).map_err(|_| DriverError::LengthOutOfRange)?;
-        self.host.write32(regs::REG_BLKSIZECNT, (1 << 16) | len)?;
+        self.engine
+            .host_mut()
+            .write32(regs::REG_BLKSIZECNT, (1 << 16) | len)?;
         let issued = if app {
             self.issue_app(cmd, arg, regs::TM_DAT_DIR_READ)
         } else {
-            self.issue(cmd, arg, regs::TM_DAT_DIR_READ)
+            self.engine.issue(cmd, arg, regs::TM_DAT_DIR_READ)
         };
         let moved = issued.and_then(|_| {
-            self.read_block_pio(out)?;
-            self.wait_interrupt(regs::INT_DATA_DONE)
+            self.engine.read_block_pio(out)?;
+            self.engine.wait_interrupt(regs::INT_DATA_DONE)
         });
         if moved.is_err() {
             self.recover_transfer(false);
@@ -777,7 +571,7 @@ impl<H: SdhciHost> Emmc2<H> {
     /// The command and `CMDTM` transfer mode moving `blocks` blocks, by DMA
     /// or through the data port. One definition for every path, so the
     /// direction, block-count, auto-command and DMA bits cannot drift apart.
-    fn data_command(&self, blocks: u32, write: bool, dma: bool) -> (SdCommand, u32) {
+    fn data_command(&self, blocks: u32, write: bool, dma: bool) -> (Command, u32) {
         let mut mode = if write { 0 } else { regs::TM_DAT_DIR_READ };
         if dma {
             mode |= regs::TM_DMA_EN;
@@ -808,22 +602,22 @@ impl<H: SdhciHost> Emmc2<H> {
     /// failing it when the card's own status reports the command failed.
     fn start_transfer(
         &mut self,
-        cmd: SdCommand,
+        cmd: Command,
         addr: u32,
         blocks: u32,
         transfer_mode: u32,
     ) -> Result<(), DriverError> {
-        self.host
+        self.engine
+            .host_mut()
             .write32(regs::REG_BLKSIZECNT, (blocks << 16) | BLOCK_SIZE)?;
         if transfer_mode & regs::TM_AUTO_CMD23 == regs::TM_AUTO_CMD23 {
-            self.host.write32(regs::REG_ARG2, blocks)?;
+            self.engine.host_mut().write32(regs::REG_ARG2, blocks)?;
         }
-        let status = self.issue(cmd, addr, transfer_mode)?[0];
+        let status = self.engine.issue(cmd, addr, transfer_mode)?[0];
         if status & command::R1_ERRORS != 0 {
-            return self.fail(
-                FaultReport::CardStatus(status),
-                command::card_error_class(status),
-            );
+            return self
+                .engine
+                .fail(FaultReport::Card(status), command::card_error_class(status));
         }
         Ok(())
     }
@@ -843,12 +637,11 @@ impl<H: SdhciHost> Emmc2<H> {
     fn await_programmed(&mut self) -> Result<(), DriverError> {
         let mut status = 0;
         for _ in 0..CARD_STATE_ROUNDS {
-            status = self.issue(command::SEND_STATUS, self.rca, 0)?[0];
+            status = self.engine.issue(command::SEND_STATUS, self.rca, 0)?[0];
             if status & command::R1_ERRORS != 0 {
-                return self.fail(
-                    FaultReport::CardStatus(status),
-                    command::card_error_class(status),
-                );
+                return self
+                    .engine
+                    .fail(FaultReport::Card(status), command::card_error_class(status));
             }
             match command::card_condition(status) {
                 CardCondition::Ready => return Ok(()),
@@ -858,7 +651,8 @@ impl<H: SdhciHost> Emmc2<H> {
                 CardCondition::Transferring | CardCondition::Unusable => break,
             }
         }
-        self.fail(FaultReport::CardState(status), DriverError::DeviceFault)
+        self.engine
+            .fail(FaultReport::Card(status), DriverError::DeviceFault)
     }
 
     /// Read `buf` from block `addr` over the data port, one command per
@@ -871,9 +665,9 @@ impl<H: SdhciHost> Emmc2<H> {
             let (cmd, mode) = self.data_command(blocks, false, false);
             let moved = self.start_transfer(cmd, at, blocks, mode).and_then(|()| {
                 for block in chunk.chunks_mut(BLOCK_SIZE as usize) {
-                    self.read_block_pio(block)?;
+                    self.engine.read_block_pio(block)?;
                 }
-                self.wait_interrupt(regs::INT_DATA_DONE)
+                self.engine.wait_interrupt(regs::INT_DATA_DONE)
             });
             if moved.is_err() {
                 self.recover_transfer(blocks != 1);
@@ -896,9 +690,9 @@ impl<H: SdhciHost> Emmc2<H> {
             let (cmd, mode) = self.data_command(blocks, true, false);
             let moved = self.start_transfer(cmd, at, blocks, mode).and_then(|()| {
                 for block in chunk.chunks(BLOCK_SIZE as usize) {
-                    self.write_block_pio(block)?;
+                    self.engine.write_block_pio(block)?;
                 }
-                self.wait_interrupt(regs::INT_DATA_DONE)
+                self.engine.wait_interrupt(regs::INT_DATA_DONE)
             });
             if moved.is_err() {
                 self.recover_transfer(blocks != 1);
@@ -912,30 +706,15 @@ impl<H: SdhciHost> Emmc2<H> {
         Ok(())
     }
 
-    /// Stage the descriptor table for `len` bytes of the data area and
-    /// publish it, returning the table's device address.
-    fn stage_table(&mut self, len: usize) -> Result<u32, DriverError> {
-        let region = self.host.dma_region().ok_or(DriverError::DeviceFault)?;
-        let data = u32::try_from(region.data_device).map_err(|_| DriverError::DeviceFault)?;
-        let table = u32::try_from(region.table_device).map_err(|_| DriverError::DeviceFault)?;
-        let used = adma::encode_table(data, len, region.table).ok_or(DriverError::DeviceFault)?;
-        self.host.sync_dma(DmaArea::Table, 0, used);
-        Ok(table)
-    }
-
     /// Move `len` staged bytes between the data area and block `addr` by
     /// ADMA2, completing on a single transfer-complete interrupt.
     fn dma_chunk(&mut self, addr: u32, len: usize, write: bool) -> Result<(), DriverError> {
         let blocks = blocks_in(len)?;
-        let table = self.stage_table(len)?;
-        self.host.sync_dma(DmaArea::Data, 0, len);
-        // Publish the staged descriptors and data before the doorbell.
-        dma_wmb();
-        self.host.write32(regs::REG_ADMA_ADDR, table)?;
+        self.engine.start_dma(len)?;
         let (cmd, mode) = self.data_command(blocks, write, true);
         let moved = self
             .start_transfer(cmd, addr, blocks, mode)
-            .and_then(|()| self.wait_interrupt(regs::INT_DATA_DONE));
+            .and_then(|()| self.engine.finish_dma(len, !write));
         if moved.is_err() {
             self.recover_transfer(blocks != 1);
         }
@@ -944,16 +723,13 @@ impl<H: SdhciHost> Emmc2<H> {
 
     /// Read `buf` from block `addr` by ADMA2, one staging window per command.
     fn read_blocks_dma(&mut self, addr: u32, buf: &mut [u8]) -> Result<(), DriverError> {
-        self.staging_free()?;
+        // Refused before the card is asked anything.
+        self.engine.staging()?;
         self.ensure_card_in_tran()?;
         let mut at = addr;
         for chunk in buf.chunks_mut(self.dma_stage_blocks * BLOCK_SIZE as usize) {
             self.dma_chunk(at, chunk.len(), false)?;
-            // Order reads of device-written data after the completion and
-            // drop any stale cached copy before the bytes are consumed.
-            dma_rmb();
-            self.host.sync_dma(DmaArea::Data, 0, chunk.len());
-            let region = self.host.dma_region().ok_or(DriverError::DeviceFault)?;
+            let region = self.engine.staging()?;
             chunk.copy_from_slice(&region.data[..chunk.len()]);
             at = at
                 .checked_add(blocks_in(chunk.len())?)
@@ -964,14 +740,12 @@ impl<H: SdhciHost> Emmc2<H> {
 
     /// Write `buf` to block `addr` by ADMA2, one staging window per command.
     fn write_blocks_dma(&mut self, addr: u32, buf: &[u8]) -> Result<(), DriverError> {
-        self.staging_free()?;
+        // Refused before the card is asked anything.
+        self.engine.staging()?;
         self.ensure_card_in_tran()?;
         let mut at = addr;
         for chunk in buf.chunks(self.dma_stage_blocks * BLOCK_SIZE as usize) {
-            {
-                let region = self.host.dma_region().ok_or(DriverError::DeviceFault)?;
-                region.data[..chunk.len()].copy_from_slice(chunk);
-            }
+            self.engine.staging()?.data[..chunk.len()].copy_from_slice(chunk);
             self.dma_chunk(at, chunk.len(), true)?;
             self.confirm_write()?;
             at = at
@@ -984,12 +758,12 @@ impl<H: SdhciHost> Emmc2<H> {
     /// Zero the first `len` bytes of the data staging — whatever a sensitive
     /// transfer left there — and push the zeroes out to memory.
     fn scrub_staging(&mut self, len: usize) {
-        let Some(region) = self.host.dma_region() else {
+        let Some(region) = self.engine.host_mut().dma_region() else {
             return;
         };
         let used = len.min(region.data.len());
         region.data[..used].fill(0);
-        self.host.sync_dma(DmaArea::Data, 0, used);
+        self.engine.host_mut().sync_dma(DmaArea::Data, 0, used);
     }
 
     /// Recover from a failed transfer by the SDHCI error-interrupt sequence:
@@ -997,19 +771,15 @@ impl<H: SdhciHost> Emmc2<H> {
     /// with `CMD12` and wait out its busy.
     ///
     /// Only an answered abort proves the card back in `tran`. A line reset
-    /// that never confirms sends no abort and wedges DMA, since only the
-    /// data-line reset halts the DMA engine. A failed abort leaves the
+    /// that never confirms sends no abort, and the engine withholds the
+    /// staging a DMA transfer may still be moving. A failed abort leaves the
     /// transfer's own error standing.
     fn recover_transfer(&mut self, multi: bool) {
         // What the recovery's own commands report is not why the transfer
         // failed.
-        let fault = self.fault;
+        let fault = self.engine.fault();
         self.card_state_unknown = true;
-        if self.reset_lines().is_err() {
-            if self.dma_stage_blocks != 0 {
-                self.dma_wedged = true;
-            }
-        } else {
+        if self.engine.reset_lines().is_ok() {
             // The next request proves the card in `tran` before it moves
             // data, so only the controller had to come back.
             self.reissue = BlkReissue::Now;
@@ -1021,7 +791,7 @@ impl<H: SdhciHost> Emmc2<H> {
                 self.card_state_unknown = false;
             }
         }
-        self.fault = fault;
+        self.engine.set_fault(fault);
     }
 
     /// Before a data command, prove a card of unknown state back in `tran`
@@ -1035,10 +805,10 @@ impl<H: SdhciHost> Emmc2<H> {
             return Ok(());
         }
         // Whatever left the state unknown may have left a line error latched.
-        self.reset_lines()?;
+        self.engine.reset_lines()?;
         let mut status = 0;
         for _ in 0..CARD_STATE_ROUNDS {
-            status = self.issue(command::SEND_STATUS, self.rca, 0)?[0];
+            status = self.engine.issue(command::SEND_STATUS, self.rca, 0)?[0];
             match command::card_condition(status) {
                 CardCondition::Ready => {
                     self.card_state_unknown = false;
@@ -1053,32 +823,14 @@ impl<H: SdhciHost> Emmc2<H> {
                 CardCondition::Unusable => break,
             }
         }
-        self.fail(FaultReport::CardState(status), DriverError::DeviceFault)
-    }
-
-    /// Reset the command and data lines; the data-line reset also halts the
-    /// DMA engine.
-    fn reset_lines(&mut self) -> Result<(), DriverError> {
-        let lines = regs::CONTROL1_SRST_CMD | regs::CONTROL1_SRST_DATA;
-        let control1 = self.host.read32(regs::REG_CONTROL1)?;
-        self.host.write32(regs::REG_CONTROL1, control1 | lines)?;
-        self.wait_clear(regs::REG_CONTROL1, lines)
-    }
-
-    /// Refuse a transfer while the controller may still be mastering the
-    /// staging an earlier one handed it.
-    fn staging_free(&mut self) -> Result<(), DriverError> {
-        if self.dma_wedged {
-            self.fail(FaultReport::StagingWithheld, DriverError::DeviceFault)
-        } else {
-            Ok(())
-        }
+        self.engine
+            .fail(FaultReport::Card(status), DriverError::DeviceFault)
     }
 
     /// Forget what an earlier transfer's failure left, so it never speaks for
     /// this one.
     fn begin_transfer(&mut self) {
-        self.fault = None;
+        self.engine.set_fault(None);
         self.reissue = BlkReissue::Paced;
     }
 
@@ -1092,11 +844,12 @@ impl<H: SdhciHost> Emmc2<H> {
         len: usize,
     ) -> Result<(), DriverError> {
         if let Err(error) = moved {
-            self.host.trace(Trace::TransferFailed {
+            let fault = self.engine.take_fault();
+            self.engine.host_mut().trace(Trace::TransferFailed {
                 write,
                 lba,
                 blocks: (len / BLOCK_SIZE as usize) as u64,
-                fault: self.fault.take(),
+                fault,
                 error,
                 reissue: self.reissue,
             });
@@ -1121,34 +874,12 @@ impl<H: SdhciHost> Emmc2<H> {
     }
 }
 
-/// The class of a step the controller ended on the error bits of `status`: a
-/// card that did not answer in time, an exchange the bus corrupted, or a fault.
-const fn error_class(status: u32) -> DriverError {
-    if status & regs::INT_TIMEOUT_ERRORS != 0 {
-        DriverError::TimedOut
-    } else if status & regs::INT_BUS_ERRORS != 0 {
-        DriverError::TransferCorrupted
-    } else {
-        DriverError::DeviceFault
-    }
-}
-
 /// The block count of a whole-block span of `len` bytes.
 fn blocks_in(len: usize) -> Result<u32, DriverError> {
     u32::try_from(len / BLOCK_SIZE as usize).map_err(|_| DriverError::LengthOutOfRange)
 }
 
-impl<H: SdhciHost> Drop for Emmc2<H> {
-    /// A controller whose line reset never confirmed may still be mastering
-    /// the staging, which is then held for the kernel to quarantine.
-    fn drop(&mut self) {
-        if self.dma_wedged {
-            self.host.withhold_dma();
-        }
-    }
-}
-
-impl<H: SdhciHost> Block for Emmc2<H> {
+impl<H: SdhciHost<Record = Trace>> Block for Emmc2<H> {
     /// An SD card in a slot: the SD protocol carries only flash, and the
     /// card can be pulled at any moment.
     fn medium(&self) -> Option<BlkMedium> {
@@ -1169,23 +900,27 @@ impl<H: SdhciHost> Block for Emmc2<H> {
     fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), DriverError> {
         self.begin_transfer();
         let addr = self.validate_transfer(lba, buf.len())?;
+        self.engine.active()?;
         let moved = if self.dma_stage_blocks != 0 {
             self.read_blocks_dma(addr, buf)
         } else {
             self.read_blocks_pio(addr, buf)
         };
-        self.report(moved, false, lba, buf.len())
+        let reported = self.report(moved, false, lba, buf.len());
+        reported.and(self.engine.idle())
     }
 
     fn write_blocks(&mut self, lba: u64, buf: &[u8]) -> Result<(), DriverError> {
         self.begin_transfer();
         let addr = self.validate_transfer(lba, buf.len())?;
+        self.engine.active()?;
         let moved = if self.dma_stage_blocks != 0 {
             self.write_blocks_dma(addr, buf)
         } else {
             self.write_blocks_pio(addr, buf)
         };
-        self.report(moved, true, lba, buf.len())
+        let reported = self.report(moved, true, lba, buf.len());
+        reported.and(self.engine.idle())
     }
 
     /// At once once the failed transfer's recovery has the controller back in

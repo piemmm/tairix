@@ -14,9 +14,9 @@ use tairix_icon::IconRequest;
 use tairix_theme::Theme;
 
 use super::{
-    awaiting_listing, build_toolbar, candidate_art, chooser_identity, content_area,
+    awaiting_listing, build_toolbar, candidate_art, candidate_row, chooser_identity, content_area,
     content_viewport, grid_view, identity_slot, list_view, network_row_art, network_tile_art,
-    open_with_identity_rect, open_with_rows, place_art, row_art, sidebar_view, tile_art,
+    open_with_identity_rect, open_with_rows, place_row, row_art, sidebar_view, tile_art,
     toolbar_bounds, Identity, ManagerChrome, PropertiesLayout, Tiles,
 };
 use crate::browser::{Browser, Item};
@@ -57,8 +57,13 @@ pub fn manager_art<S: DirectorySource>(
             ) else {
                 continue;
             };
-            let (request, side) = place_art(place, bounds, scale, theme);
-            visit(ShownArt { request, side, at });
+            for (kind, side) in place_row(place, places, index, None).glyphs(bounds, scale, theme) {
+                visit(ShownArt {
+                    request: IconRequest::kind(kind),
+                    side,
+                    at,
+                });
+            }
         }
     }
     if chrome.toolbar.is_shown() {
@@ -188,8 +193,12 @@ pub fn chooser_art(
         let Some(at) = rows.shown_rect(offset, index) else {
             continue;
         };
-        let (request, side) = candidate_art(candidate, bounds, scale, theme);
-        visit(ShownArt { request, side, at });
+        let side = candidate_row(chooser, index, candidate).icon_side(bounds, scale, theme);
+        visit(ShownArt {
+            request: candidate_art(candidate),
+            side,
+            at,
+        });
     }
 }
 

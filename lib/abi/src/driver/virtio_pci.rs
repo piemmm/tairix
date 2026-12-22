@@ -86,6 +86,9 @@ pub mod common {
     pub const NUM_QUEUES: usize = 0x12;
     /// `device_status` (`u8`).
     pub const DEVICE_STATUS: usize = 0x14;
+    /// `config_generation` (`u8`) — changed by the device with its
+    /// configuration.
+    pub const CONFIG_GENERATION: usize = 0x15;
     /// `queue_select` (`le16`).
     pub const QUEUE_SELECT: usize = 0x16;
     /// `queue_size` (`le16`).

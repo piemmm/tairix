@@ -1907,7 +1907,8 @@ fn a_launcher_leaving_the_screen_keeps_the_pixels_it_had() {
     bar.toggle_library(NOW_NS + SETTLED_NS, Scale::ONE);
     assert!(bar.library().is_departing());
     let whole = Rect::new(0, 0, shown.width(), shown.height());
-    renderer.paint_library(&bar, Scale::ONE, &mut shown, &[whole]);
+    let layout = bar.library_layout(Scale::ONE);
+    renderer.paint_library(&bar, &layout, Scale::ONE, &mut shown, &[whole]);
     assert_eq!(shown.pixels(), kept.pixels());
 }
 
@@ -2209,6 +2210,7 @@ fn a_part_repainted_alone_lays_exactly_what_the_whole_paint_laid_there() {
         let mut again = painted_library(&mut renderer, &bar, Scale::ONE).expect("open");
         renderer.paint_library(
             &bar,
+            &layout,
             Scale::ONE,
             &mut again,
             &local(&[part], layout.panel.origin),
@@ -2236,6 +2238,7 @@ fn a_part_of_the_cascade_repainted_alone_is_the_whole_frame_there() {
         let mut again = painted_library(&mut renderer, &bar, Scale::ONE).expect("open");
         renderer.paint_library(
             &bar,
+            &layout,
             Scale::ONE,
             &mut again,
             &local(&[part], layout.panel.origin),

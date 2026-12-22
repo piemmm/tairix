@@ -1,7 +1,7 @@
 //! Unit tests for the interface address engine.
 
 use super::*;
-use crate::test_support::{temp_source, SeqTempSource};
+use crate::test_support::{random_source, SeqRandom};
 
 const IID: [u8; 8] = [0x02, 0xCA, 0xFE, 0xFF, 0xFE, 0xBA, 0xBE, 0x01];
 
@@ -40,7 +40,7 @@ fn prefix_info(valid: u32, preferred: u32) -> PrefixInformation {
 /// DAD completion one retransmission interval later — which, with no
 /// start jitter, also emits the first Router Solicitation.
 fn ready_iface() -> Iface {
-    let mut iface = Iface::new(&IfaceConfig::new(IID), temp_source(), t(0));
+    let mut iface = Iface::new(&IfaceConfig::new(IID), random_source(), t(0));
     let actions = iface.advance(t(0));
     assert_eq!(
         actions,
@@ -86,13 +86,14 @@ fn link_local_completes_dad_and_solicits_routers() {
 #[test]
 fn start_delay_defers_first_dad_transmit() {
     let config = IfaceConfig {
-        start_delay: Duration64::from_secs(1),
+        max_start_delay: Duration64::from_secs(1),
         ..IfaceConfig::new(IID)
     };
-    let mut iface = Iface::new(&config, temp_source(), t(0));
+    let mut iface = Iface::new(&config, random_source(), t(0));
+    let due = iface.next_deadline().expect("the first probe is armed");
+    assert!(due > t(0) && due <= t(1), "{due:?}");
     assert!(iface.advance(t(0)).is_empty());
-    assert_eq!(iface.next_deadline(), Some(t(1)));
-    let actions = iface.advance(t(1));
+    let actions = iface.advance(due);
     assert_eq!(
         actions,
         [IfaceAction::SendDadSolicit {
@@ -103,7 +104,7 @@ fn start_delay_defers_first_dad_transmit() {
 
 #[test]
 fn tentative_address_is_not_a_candidate() {
-    let mut iface = Iface::new(&IfaceConfig::new(IID), temp_source(), t(0));
+    let mut iface = Iface::new(&IfaceConfig::new(IID), random_source(), t(0));
     assert!(iface.candidates().is_empty());
     assert!(!iface.is_assigned(link_local_addr()));
     assert!(iface.is_tentative(link_local_addr()));
@@ -115,14 +116,11 @@ fn tentative_address_is_not_a_candidate() {
 
 #[test]
 fn dad_conflict_on_link_local_disables_ipv6() {
-    let mut iface = Iface::new(&IfaceConfig::new(IID), temp_source(), t(0));
+    let mut iface = Iface::new(&IfaceConfig::new(IID), random_source(), t(0));
     iface.advance(t(0));
-    let action = iface.on_dad_evidence(link_local_addr());
     assert_eq!(
-        action,
-        Some(IfaceAction::DadFailed {
-            addr: link_local_addr()
-        })
+        iface.on_dad_evidence(link_local_addr()),
+        Some(link_local_addr())
     );
     assert!(iface.v6_disabled());
     assert!(iface.ipv6_addresses().next().is_none());
@@ -347,7 +345,7 @@ fn dad_disabled_makes_addresses_immediately_usable() {
         dad_transmits: 0,
         ..IfaceConfig::new(IID)
     };
-    let mut iface = Iface::new(&config, temp_source(), t(0));
+    let mut iface = Iface::new(&config, random_source(), t(0));
     assert!(iface.is_assigned(link_local_addr()));
     // Router solicitation is scheduled straight away.
     let actions = iface.advance(t(0));
@@ -361,7 +359,7 @@ fn dad_disabled_makes_addresses_immediately_usable() {
 
 #[test]
 fn next_deadline_tracks_earliest_pending_work() {
-    let mut iface = Iface::new(&IfaceConfig::new(IID), temp_source(), t(0));
+    let mut iface = Iface::new(&IfaceConfig::new(IID), random_source(), t(0));
     assert_eq!(iface.next_deadline(), Some(t(0)));
     iface.advance(t(0));
     assert_eq!(iface.next_deadline(), Some(t(1)));
@@ -373,7 +371,7 @@ fn ipv6_disabled_by_policy_forms_no_link_local() {
         ipv6_enabled: false,
         ..IfaceConfig::new(IID)
     };
-    let mut iface = Iface::new(&config, temp_source(), t(0));
+    let mut iface = Iface::new(&config, random_source(), t(0));
     assert!(iface.v6_admin_disabled());
     assert!(iface.ipv6_addresses().next().is_none());
     // No DAD/RS activity is ever scheduled for a disabled family.
@@ -392,7 +390,7 @@ fn re_enabling_ipv6_reforms_the_link_local() {
         ipv6_enabled: false,
         ..IfaceConfig::new(IID)
     };
-    let mut iface = Iface::new(&config, temp_source(), t(0));
+    let mut iface = Iface::new(&config, random_source(), t(0));
     iface.set_ipv6_enabled(true, t(0));
     assert!(!iface.v6_admin_disabled());
     // Bring-up proceeds exactly as a fresh interface would.
@@ -434,7 +432,7 @@ fn set_ipv6_enabled_is_idempotent() {
 
 #[test]
 fn re_enabling_after_dad_failure_does_not_reform_link_local() {
-    let mut iface = Iface::new(&IfaceConfig::new(IID), temp_source(), t(0));
+    let mut iface = Iface::new(&IfaceConfig::new(IID), random_source(), t(0));
     iface.advance(t(0));
     iface.on_dad_evidence(link_local_addr());
     assert!(iface.v6_disabled());
@@ -472,7 +470,7 @@ fn temp_addrs(iface: &Iface) -> alloc::vec::Vec<Ipv6AddrInfo> {
         .collect()
 }
 
-/// A scripted [`TempAddrSource`] yielding queued 8-byte words in order
+/// A scripted [`RandomSource`] yielding queued 8-byte words in order
 /// (then a fixed non-reserved fallback), so a test can force a reserved
 /// draw or a specific identifier.
 #[derive(Debug)]
@@ -488,7 +486,7 @@ impl ScriptedTempSource {
     }
 }
 
-impl TempAddrSource for ScriptedTempSource {
+impl RandomSource for ScriptedTempSource {
     fn fill_random(&mut self, out: &mut [u8]) {
         let word = self.words.pop_front().unwrap_or([0xAB; 8]);
         for chunk in out.chunks_mut(8) {
@@ -504,7 +502,7 @@ fn privacy_off_forms_no_temporary_address() {
         dad_transmits: 0,
         ..IfaceConfig::new(IID)
     };
-    let mut iface = Iface::new(&config, temp_source(), t(0));
+    let mut iface = Iface::new(&config, random_source(), t(0));
     iface.on_router_advertisement(&[infinite_prefix()], t(0));
     iface.advance(t(0));
     // The stable SLAAC address is present; no temporary one is.
@@ -514,7 +512,7 @@ fn privacy_off_forms_no_temporary_address() {
 
 #[test]
 fn privacy_on_forms_one_distinct_nonreserved_temporary_address() {
-    let mut iface = Iface::new(&privacy_config(), Box::new(SeqTempSource::new()), t(0));
+    let mut iface = Iface::new(&privacy_config(), Box::new(SeqRandom::new()), t(0));
     iface.on_router_advertisement(&[infinite_prefix()], t(0));
     let actions = iface.advance(t(0));
     let temps = temp_addrs(&iface);
@@ -553,7 +551,7 @@ fn a_reserved_temporary_identifier_is_skipped_and_redrawn() {
 
 #[test]
 fn a_temporary_address_regenerates_before_it_deprecates() {
-    let mut iface = Iface::new(&privacy_config(), Box::new(SeqTempSource::new()), t(0));
+    let mut iface = Iface::new(&privacy_config(), Box::new(SeqRandom::new()), t(0));
     iface.on_router_advertisement(&[infinite_prefix()], t(0));
     // Drive the engine forward at each deadline; the successor must be
     // formed while the predecessor is still preferred (two coexist), and
@@ -592,7 +590,7 @@ fn runtime_privacy_enable_forms_temporaries_and_disable_removes_them() {
         dad_transmits: 0,
         ..IfaceConfig::new(IID)
     };
-    let mut iface = Iface::new(&config, Box::new(SeqTempSource::new()), t(0));
+    let mut iface = Iface::new(&config, Box::new(SeqRandom::new()), t(0));
     iface.on_router_advertisement(&[infinite_prefix()], t(0));
     iface.advance(t(0));
     assert!(temp_addrs(&iface).is_empty(), "privacy off: no temporary");
@@ -620,7 +618,7 @@ fn temporary_dad_failures_retry_a_bounded_number_of_times() {
         temp_valid_lifetime: t(20_000),
         ..IfaceConfig::new(IID)
     };
-    let mut iface = Iface::new(&config, Box::new(SeqTempSource::new()), t(0));
+    let mut iface = Iface::new(&config, Box::new(SeqRandom::new()), t(0));
     iface.advance(t(0)); // link-local DAD solicit
     iface.advance(t(1)); // link-local preferred + RS
     iface.on_router_advertisement(&[infinite_prefix()], t(1));
@@ -660,4 +658,182 @@ fn eui64_splits_the_oui_and_inverts_the_universal_local_bit() {
         eui64_interface_id([0x00, 0x0C, 0x29, 0xAB, 0xCD, 0xEF]),
         [0x02, 0x0C, 0x29, 0xFF, 0xFE, 0xAB, 0xCD, 0xEF],
     );
+}
+
+const OTHER_IID: [u8; 8] = [0x06, 0x11, 0x22, 0xFF, 0xFE, 0x33, 0x44, 0x55];
+
+fn other_link_local() -> Ipv6Addr {
+    Ipv6Addr::from([
+        0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0x06, 0x11, 0x22, 0xFF, 0xFE, 0x33, 0x44, 0x55,
+    ])
+}
+
+fn static_addr() -> Ipv6Addr {
+    Ipv6Addr::from([
+        0x20, 0x01, 0x0D, 0xB8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99,
+    ])
+}
+
+#[test]
+fn duplicate_detection_holds_while_the_link_is_down() {
+    let mut iface = Iface::new(&IfaceConfig::new(IID), random_source(), t(0));
+    iface.set_link(LinkState::Down, t(0));
+    assert!(iface.advance(t(0)).is_empty(), "nothing probes a dead link");
+    assert!(iface.advance(t(30)).is_empty());
+    assert!(
+        iface.is_tentative(link_local_addr()),
+        "unanswered is not unique"
+    );
+    iface.set_link(LinkState::Up, t(40));
+    assert_eq!(
+        iface.advance(t(40)),
+        [IfaceAction::SendDadSolicit {
+            target: link_local_addr()
+        }],
+        "the probes start over"
+    );
+}
+
+#[test]
+fn router_solicitation_holds_while_the_link_is_down_and_resumes() {
+    let mut iface = ready_iface();
+    iface.set_link(LinkState::Down, t(2));
+    assert!(iface.advance(t(5)).is_empty());
+    assert!(iface.advance(t(9)).is_empty());
+    iface.set_link(LinkState::Up, t(20));
+    assert_eq!(
+        iface.advance(t(20)),
+        [IfaceAction::SendRouterSolicitation {
+            source: Some(link_local_addr())
+        }],
+        "what was due goes at once"
+    );
+}
+
+#[test]
+fn a_rejoin_checks_every_address_again_and_solicits_routers_anew() {
+    let mut iface = ready_iface();
+    iface
+        .add_ipv6_static(static_addr(), 64, t(1))
+        .expect("static");
+    for _ in 0..8 {
+        let Some(due) = iface.next_deadline() else {
+            break;
+        };
+        let _ = iface.advance(due);
+    }
+    assert_eq!(iface.next_deadline(), None, "settled");
+
+    iface.rejoin(t(20));
+    assert!(iface.is_tentative(link_local_addr()));
+    assert!(iface.is_tentative(static_addr()));
+    let probes = iface.advance(t(20));
+    assert!(probes.contains(&IfaceAction::SendDadSolicit {
+        target: link_local_addr()
+    }));
+    assert!(probes.contains(&IfaceAction::SendDadSolicit {
+        target: static_addr()
+    }));
+    let cleared = iface.advance(t(21));
+    assert!(cleared.contains(&IfaceAction::SendRouterSolicitation {
+        source: Some(link_local_addr())
+    }));
+}
+
+/// Regression: a rejoin restarted every probe at once, so a link that
+/// flapped was probed once a flap.
+#[test]
+fn a_rejoin_keeps_each_probes_pace_and_renews_its_count() {
+    let mut iface = Iface::new(&IfaceConfig::new(IID), random_source(), t(0));
+    let probe = IfaceAction::SendDadSolicit {
+        target: link_local_addr(),
+    };
+    assert_eq!(iface.advance(t(0)), core::slice::from_ref(&probe));
+    iface.rejoin(Duration64::from_millis(200));
+    assert!(
+        iface.advance(Duration64::from_millis(500)).is_empty(),
+        "the probe's interval runs on"
+    );
+    assert_eq!(iface.next_deadline(), Some(t(1)));
+    assert_eq!(iface.advance(t(1)), [probe], "the count starts over");
+    assert!(iface.is_tentative(link_local_addr()));
+    assert!(iface
+        .advance(t(2))
+        .contains(&IfaceAction::AddressPreferred {
+            addr: link_local_addr()
+        }));
+}
+
+/// Regression: a rejoin restarted router solicitation at once, so a link
+/// that flapped was solicited once a flap.
+#[test]
+fn a_rejoin_keeps_the_solicitation_pace() {
+    let mut iface = ready_iface();
+    iface.rejoin(t(2));
+    let _ = iface.advance(t(2));
+    let cleared = iface.advance(t(3));
+    assert!(cleared.contains(&IfaceAction::AddressPreferred {
+        addr: link_local_addr()
+    }));
+    assert!(
+        !cleared
+            .iter()
+            .any(|action| matches!(action, IfaceAction::SendRouterSolicitation { .. })),
+        "the last solicitation went at 1 s"
+    );
+    assert_eq!(iface.next_deadline(), Some(t(5)));
+    assert!(iface
+        .advance(t(5))
+        .contains(&IfaceAction::SendRouterSolicitation {
+            source: Some(link_local_addr())
+        }));
+}
+
+#[test]
+fn each_bring_up_draws_its_own_start_delay() {
+    let config = IfaceConfig {
+        max_start_delay: MAX_RTR_SOLICITATION_DELAY,
+        ..IfaceConfig::new(IID)
+    };
+    let mut iface = Iface::new(&config, random_source(), t(0));
+    let first = nanos(iface.next_deadline().expect("armed"));
+    iface.rejoin(t(10));
+    let second = nanos(iface.next_deadline().expect("armed")) - nanos(t(10));
+    let bound = nanos(MAX_RTR_SOLICITATION_DELAY);
+    assert!(first <= bound && second <= bound, "{first} {second}");
+    assert_ne!(
+        first, second,
+        "drawn afresh, so hosts started together part"
+    );
+}
+
+#[test]
+fn a_new_identity_keeps_only_what_configuration_assigned() {
+    let mut iface = ready_iface();
+    iface
+        .add_ipv6_static(static_addr(), 64, t(1))
+        .expect("static");
+    iface.on_router_advertisement(&[prefix_info(3600, 1800)], t(2));
+    let _ = iface.advance(t(2));
+    let _ = iface.advance(t(3));
+    assert!(iface.is_assigned(slaac_addr()));
+
+    iface.reidentify(OTHER_IID, t(10));
+    assert!(iface.ipv6_addresses().all(|info| info.addr != slaac_addr()));
+    assert!(iface
+        .ipv6_addresses()
+        .all(|info| info.addr != link_local_addr()));
+    assert!(iface.is_tentative(other_link_local()));
+    assert!(iface.is_tentative(static_addr()), "kept, and checked again");
+}
+
+#[test]
+fn a_new_identity_lifts_the_old_networks_duplicate() {
+    let mut iface = Iface::new(&IfaceConfig::new(IID), random_source(), t(0));
+    iface.advance(t(0));
+    iface.on_dad_evidence(link_local_addr());
+    assert!(iface.v6_disabled());
+    iface.reidentify(OTHER_IID, t(5));
+    assert!(!iface.v6_disabled());
+    assert!(iface.is_tentative(other_link_local()));
 }

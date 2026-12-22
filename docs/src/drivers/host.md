@@ -244,6 +244,32 @@ authority of its own. Consolidating the listing and the reads behind this
 one seam (`AGENTS.md` §2.2) is what the Design-D D2b-2 `/System` file-read
 `IPC_RECV` endpoint wraps, rather than re-deriving the read path.
 
+#### A bundle's firmware
+
+A bundle is a directory: its signed image is `Run`, and a driver whose device
+runs proprietary firmware carries it beside that image in `Firmware/`. The
+store walk takes only `Run` for an image, so a firmware blob is never scanned,
+bind-decoded or offered for a match.
+
+The kernel serves the files on its firmware endpoint
+(`tairix_abi::driver::firmware::DRIVER_FIRMWARE_ENDPOINT`), restricted to the
+holders of its grant. The store grants it at load only to a driver loaded from
+a bundle that has a `Firmware/` directory, and records, per node, which bundle
+that process runs: a reload of the node replaces the entry, an unload forgets
+it, and each load drops the entries of nodes that have left the tree, so the
+record never outgrows the live tree. A read names one plain file component, an
+offset and a length of at most `FIRMWARE_CHUNK_MAX`, and is answered from the
+caller's own bundle alone, a file past `FIRMWARE_FILE_MAX` refused; a caller the
+store did not load with firmware is refused `PermissionDenied`.
+
+The store vouches for nothing it serves. A driver reads a file whole through
+`tairix_drvrt::RtDriverHost::read_firmware` and holds it to the size and
+SHA-256 its own crate pins (`FirmwarePin`), refusing any other file
+`SignatureInvalid`. The image build fetches against the same pins: each file
+is taken over HTTPS from the pin's upstream source into a cache keyed by its
+digest, held to the pin, and planted beside `Run` with its licence
+(`cargo xtask image`, `tools/xtask` `driver_firmware`).
+
 #### Autoloading by discovery
 
 `tairix_kernel::driver_autoload::autoload_drivers` is the one boot-wiring

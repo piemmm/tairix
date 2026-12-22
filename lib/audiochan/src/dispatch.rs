@@ -16,11 +16,12 @@
 
 use tairix_abi::driver::audio::{Audio, AudioInterrupt, MAX_DEVICE_ENDPOINTS};
 use tairix_abi::driver::audio_channel::{
-    AttachParams, AudioChannelNotify, AudioChannelRequest, AUDIO_CHANNEL_MAX_REQUEST,
+    is_audio_notify_endpoint_of, AttachParams, AudioChannelNotify, AudioChannelRequest,
+    AUDIO_CHANNEL_MAX_REQUEST,
 };
 use tairix_abi::reply::{encode_status_reply, STATUS_REPLY_LEN};
 use tairix_abi::waitset::WaitSetOp;
-use tairix_abi::{Errno, ProcId};
+use tairix_abi::{Errno, Origin, ProcId};
 use tairix_inline::ArrayVec;
 
 use crate::owed::{self, Owed, PORTS};
@@ -46,12 +47,12 @@ pub trait ChannelIo {
     /// Answer the call `ticket` with `reply`.
     fn reply(&mut self, ticket: u64, reply: &[u8]);
 
-    /// The attested caller of the call `ticket`.
+    /// The attested origin of the call `ticket`'s caller.
     ///
     /// # Errors
     ///
     /// The kernel's refusal to name it.
-    fn caller(&mut self, ticket: u64) -> Result<ProcId, Errno>;
+    fn caller(&mut self, ticket: u64) -> Result<Origin, Errno>;
 
     /// Map the region `grant` names, which `owner` granted, if it spans no
     /// more pages than `most` bytes do.
@@ -340,8 +341,8 @@ impl<A: Audio, I: ChannelIo> Dispatcher<A, I> {
                 self.io.reply(ticket, &reply);
             }
             Ok(AudioChannelRequest::Attach(params)) => {
-                let status = match self.io.caller(ticket) {
-                    Ok(mixer) => self.attach(&params, mixer),
+                let status = match self.own_port(ticket, params.notify_endpoint) {
+                    Ok(mixer) => self.attach(&params, mixer.proc_id()),
                     Err(err) => encode_status_reply(Err(err)),
                 };
                 self.io.reply(ticket, &status);
@@ -393,7 +394,10 @@ impl<A: Audio, I: ChannelIo> Dispatcher<A, I> {
                 self.io.reply(ticket, &reply);
             }
             Ok(AudioChannelRequest::Watch { notify_endpoint }) => {
-                let reply = self.server.watch(notify_endpoint);
+                let reply = match self.own_port(ticket, notify_endpoint) {
+                    Ok(_) => self.server.watch(notify_endpoint),
+                    Err(err) => encode_status_reply(Err(err)),
+                };
                 self.io.reply(ticket, &reply);
             }
             Err(err) => self.io.reply(ticket, &encode_status_reply(Err(err))),
@@ -418,6 +422,16 @@ impl<A: Audio, I: ChannelIo> Dispatcher<A, I> {
     /// mapping goes and no attach state is kept. An attach replaces the one
     /// before it on `params.endpoint`, accepted or not, so that attachment and
     /// its region go first.
+    /// The caller of `ticket`, when `port` is one of its own notify ports:
+    /// the driver rings no one else's mailbox.
+    fn own_port(&mut self, ticket: u64, port: u64) -> Result<Origin, Errno> {
+        let caller = self.io.caller(ticket)?;
+        if !is_audio_notify_endpoint_of(caller.pid(), port) {
+            return Err(Errno::PermissionDenied);
+        }
+        Ok(caller)
+    }
+
     fn attach(&mut self, params: &AttachParams, mixer: ProcId) -> [u8; STATUS_REPLY_LEN] {
         if usize::from(params.endpoint) >= ENDPOINT_SLOTS {
             return encode_status_reply(Err(Errno::NotFound));

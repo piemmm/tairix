@@ -56,7 +56,7 @@ use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use tairix_abi::driver::net::MAC_ADDRESS_LEN;
 use tairix_abi::driver_store::SystemConfigFile;
 use tairix_abi::field::MacAddr;
-use tairix_abi::net_ipc::{is_unicast, DiscoveryPosture};
+use tairix_abi::net_ipc::{is_unicast, DiscoveryPosture, IF_NAME_LEN};
 use tairix_util::conf::{setting_line, Located, ValueShape};
 
 /// The administrator's layer of the document.
@@ -73,7 +73,7 @@ const _: () = {
     assert!(MAX_CONFIG_LEN <= tairix_abi::settings_ipc::DOCUMENT_MAX);
     let mut i = 0;
     while i < IfaceKey::ALL.len() {
-        let name = MAX_IFACE_NAME_LEN + 1 + IfaceKey::ALL[i].name().len();
+        let name = IF_NAME_LEN + 1 + IfaceKey::ALL[i].name().len();
         assert!(name <= tairix_abi::settings_ipc::NAME_MAX);
         i += 1;
     }
@@ -108,10 +108,6 @@ pub const MAX_BOND_MEMBERS: usize = tairix_abi::net_ipc::NET_BOND_MAX_MEMBERS;
 /// longer list is refused ([`ConfigError::TooManyDnsServers`]).
 pub const MAX_DNS_SERVERS: usize = tairix_abi::net_ipc::MAX_RESOLVER_SERVERS;
 
-/// Maximum length, in bytes, of an interface alias name. Matches the
-/// familiar Unix `IFNAMSIZ - 1` bound; a longer name fails closed.
-pub const MAX_IFACE_NAME_LEN: usize = 15;
-
 /// Smallest MTU the store accepts: the IPv6 minimum link MTU (RFC 8200).
 /// A dual-stack interface must carry IPv6, so no smaller MTU is meaningful.
 pub const MIN_MTU: u16 = 1280;
@@ -129,6 +125,9 @@ pub enum IfaceKind {
     /// interface with no `kind` key implies.
     #[default]
     Ethernet,
+    /// A radio bound by identity: its own address, never the private one it
+    /// joins a network from.
+    Wireless,
     /// A bond: a virtual interface `netstack` composes over two or more
     /// member NICs for aggregation and failover (see the `bond.*` keys).
     Bond,
@@ -138,7 +137,7 @@ pub enum IfaceKind {
 
 impl IfaceKind {
     /// Every kind, in the order a chooser offers them.
-    pub const ALL: &'static [Self] = &[Self::Ethernet, Self::Bond, Self::Loopback];
+    pub const ALL: &'static [Self] = &[Self::Ethernet, Self::Wireless, Self::Bond, Self::Loopback];
 
     /// Every canonical spelling, in [`Self::ALL`] order.
     ///
@@ -154,11 +153,13 @@ impl IfaceKind {
         out
     };
 
-    /// The canonical value spelling (`ethernet` / `bond` / `loopback`).
+    /// The canonical value spelling (`ethernet` / `wireless` / `bond` /
+    /// `loopback`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Ethernet => "ethernet",
+            Self::Wireless => "wireless",
             Self::Bond => "bond",
             Self::Loopback => "loopback",
         }
@@ -168,12 +169,16 @@ impl IfaceKind {
     /// (case-sensitive — one canonical spelling per value).
     #[must_use]
     pub fn from_value(value: &str) -> Option<Self> {
-        match value {
-            "ethernet" => Some(Self::Ethernet),
-            "bond" => Some(Self::Bond),
-            "loopback" => Some(Self::Loopback),
-            _ => None,
-        }
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|kind| kind.as_str() == value)
+    }
+
+    /// Whether the interface is a device, bound to its hardware by identity.
+    #[must_use]
+    pub const fn is_device(self) -> bool {
+        matches!(self, Self::Ethernet | Self::Wireless)
     }
 }
 
@@ -987,24 +992,13 @@ fn render_display(value: &dyn fmt::Display) -> String {
     out
 }
 
-/// Whether `name` is a well-formed interface alias: 1..=
-/// [`MAX_IFACE_NAME_LEN`] bytes, a leading ASCII letter, then ASCII
-/// letters, digits, `-`, or `_`. The name may not contain `.` (the key
-/// separator) — that is what makes the `<iface>.<suffix>` split
-/// unambiguous.
-///
-/// The one definition of the alias grammar, so a tool resolving a
-/// `<iface>.<suffix>` key name off a command line applies exactly the rule
-/// the parser does rather than a second copy of it.
+/// Whether `name` is a well-formed interface alias: the network stack's own
+/// rule ([`validate_if_name`](tairix_abi::net_ipc::validate_if_name)), so a
+/// document can name no interface the stack would refuse. It holds no `.`,
+/// which is what makes the `<iface>.<suffix>` split unambiguous.
 #[must_use]
 pub fn valid_iface_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= MAX_IFACE_NAME_LEN
-        && bytes[0].is_ascii_alphabetic()
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+    tairix_abi::net_ipc::if_name_field(name).is_ok()
 }
 
 /// Split a `<iface>.<suffix>` setting name into its interface alias and its
@@ -1285,10 +1279,10 @@ impl NetworkConfig {
         if iface.match_mac.is_some() && iface.match_node.is_some() {
             return Err(ConfigError::InconsistentInterface);
         }
-        // Only a physical NIC has a hardware location. A bond is composed
-        // in software and the loopback is the stack's own, so neither may
-        // be bound by node.
-        if iface.match_node.is_some() && iface.kind() != IfaceKind::Ethernet {
+        // Only a device has a hardware location. A bond is composed in
+        // software and the loopback is the stack's own, so neither may be
+        // bound by node.
+        if iface.match_node.is_some() && !iface.kind().is_device() {
             return Err(ConfigError::InconsistentInterface);
         }
         if is_bond {
@@ -1347,6 +1341,8 @@ impl NetworkConfig {
                 let iface = self
                     .interface(member)
                     .ok_or(ConfigError::InconsistentInterface)?;
+                // A radio's frames carry its own address, which a bond cannot
+                // lend it, so only a wired NIC is a member.
                 if iface.kind() != IfaceKind::Ethernet {
                     return Err(ConfigError::InconsistentInterface);
                 }
@@ -1626,6 +1622,22 @@ wan.mtu 9000
     }
 
     #[test]
+    fn a_radio_is_bound_by_identity_but_never_enrolled_in_a_bond() {
+        let radio = NetworkConfig::parse("wifi.kind wireless\nwifi.match.node 0xfe300000\n")
+            .expect("a radio is bound by its hardware node");
+        assert_eq!(
+            radio.interface("wifi").map(InterfaceConfig::kind),
+            Some(IfaceKind::Wireless)
+        );
+        assert_eq!(
+            err("eth0.match.mac 52:54:00:00:00:01\n\
+                 wifi.kind wireless\nwifi.match.mac 52:54:00:00:00:02\n\
+                 bond0.kind bond\nbond0.bond.members eth0,wifi\n"),
+            ConfigError::InconsistentInterface
+        );
+    }
+
+    #[test]
     fn unknown_key_fails_closed_with_its_line() {
         let e = NetworkConfig::parse("wan.kind ethernet\nwan.bogus x\n").expect_err("fails");
         assert_eq!(e.kind, ConfigError::UnknownKey);
@@ -1709,11 +1721,41 @@ wan.mtu 9000
 
     #[test]
     fn malformed_interface_names_fail_closed() {
-        assert_eq!(err("0eth.mtu 1500\n"), ConfigError::InvalidInterfaceName);
+        for bad in ["-eth", "_eth", "Eth0", "eth$0"] {
+            assert_eq!(
+                err(&format!("{bad}.mtu 1500\n")),
+                ConfigError::InvalidInterfaceName,
+                "{bad}"
+            );
+        }
         assert_eq!(err("et h.mtu 1500\n"), ConfigError::UnknownKey); // space splits key/value
-        assert_eq!(err("eth$0.mtu 1500\n"), ConfigError::InvalidInterfaceName);
-        let long = format!("{}.mtu 1500\n", "e".repeat(MAX_IFACE_NAME_LEN + 1));
+        let long = format!("{}.mtu 1500\n", "e".repeat(IF_NAME_LEN + 1));
         assert_eq!(err(&long), ConfigError::InvalidInterfaceName);
+    }
+
+    /// Regression: the document took a mixed-case alias and refused a
+    /// leading digit, while the stack took the reverse, so an interface the
+    /// document configured could be one the stack refused to name.
+    #[test]
+    fn the_document_takes_exactly_the_names_the_stack_does() {
+        for name in [
+            "0eth",
+            "lan-2",
+            "wan_b",
+            "wlan0",
+            "e123456789abcdef",
+            "Wan",
+            "wlan.0",
+            "",
+        ] {
+            assert_eq!(
+                valid_iface_name(name),
+                tairix_abi::net_ipc::if_name_field(name).is_ok(),
+                "{name:?}"
+            );
+        }
+        assert!(valid_iface_name("0eth"));
+        assert!(!valid_iface_name("Wan"));
     }
 
     #[test]
@@ -2114,9 +2156,10 @@ bond0.bond.primary eth0
 
     #[test]
     fn value_enums_round_trip_their_spellings() {
-        for kind in [IfaceKind::Ethernet, IfaceKind::Bond, IfaceKind::Loopback] {
+        for &kind in IfaceKind::ALL {
             assert_eq!(IfaceKind::from_value(kind.as_str()), Some(kind));
         }
+        assert_eq!(IfaceKind::from_value("Wireless"), None);
         for method in [Ipv4Method::Disabled, Ipv4Method::Static, Ipv4Method::Dhcp] {
             assert_eq!(Ipv4Method::from_value(method.as_str()), Some(method));
         }
@@ -2351,7 +2394,7 @@ wan.ipv4.gateway 192.168.1.1
         let mut draft = NetworkConfig::default().edit();
         assert_eq!(
             draft
-                .set("0eth", IfaceKey::Mtu, "1500")
+                .set("-eth", IfaceKey::Mtu, "1500")
                 .expect_err("must fail"),
             ConfigError::InvalidInterfaceName
         );
@@ -2387,7 +2430,7 @@ wan.ipv4.gateway 192.168.1.1
             assert_eq!(resolve_name(unknown), Err(expected), "{unknown:?}");
         }
         assert_eq!(
-            resolve_name("2wan.kind"),
+            resolve_name("-wan.kind"),
             Err(ConfigError::InvalidInterfaceName)
         );
         for key in IfaceKey::ALL {

@@ -269,6 +269,7 @@ account:
 | `readout`       | the Switchboard capsule's expanded instrument readout  |
 | `sound`         | the volume panel                                       |
 | `network`       | the network signal's readout                           |
+| `wifi`          | the Wi-Fi panel                                        |
 
 Each account is either `Whole` — every pixel, which is what a change to the
 *model* owes when it has no rectangle smaller than the surface, such as a new
@@ -577,29 +578,44 @@ travel, disabled, at once; unmuting restores the level the sink was left at
 holds is drawn under an Authority Mark and asks for nothing. A report arriving
 mid-drag cannot pull the slider from under the pointer, and an output that goes
 away takes the panel with it. The panel has its own repaint account
-(`TaskbarRepaint::SOUND`) and window.
+(`TaskbarRepaint::SOUND`) and window, and owes only what its controls report:
+a drag repaints the slider, and muting the box and the slider it empties.
 
 ## The network signal, its readout, and its menu
 
 The session hands the bar the network report the Switchboard publishes
-(`Taskbar::set_network`; see [the Switchboard](switchboard.md#channel)). The
+(`Taskbar::set_network`; see [the Switchboard](switchboard.md#channel)) and
+what the wireless service says of the radio the bar speaks for
+(`Taskbar::set_wifi`, a `WifiState`; see [the session](session.md#wi-fi)). The
 bar draws one signal for the machine's network, ahead of every other status
 signal:
 
-- `Network` while any interface has link and a preferred address beyond the
-  link and the machine (a link-local, loopback or still-tentative address does
-  not connect anything);
-- `NetworkOffline` while interfaces are reported and none is connected;
-- no signal at all when the report is unmeasured or names no interface. A
+- `Network` while an interface that is not wireless has link and a preferred
+  address beyond the link and the machine (a link-local, loopback or
+  still-tentative address does not connect anything);
+- otherwise, while there is a radio, the radio's own: its strength in four
+  steps once joined (`IconKind::wifi_signal` over `signal_bars`),
+  `WifiJoining` while joining, `WifiDisconnected` while on and joined to
+  nothing, `WifiOff` while off;
+- otherwise `Network` while any interface is connected, `NetworkOffline` while
+  interfaces are reported and none is;
+- no signal at all with neither a measured interface nor a radio. A
   Switchboard that may not read the interfaces is not a machine that is
   offline.
 
+Only what the bar draws of the radio moves the signal: a scan finishing or a
+join's number moving repaints nothing.
+
 **Hovering** the signal opens its readout (`Taskbar::network_readout_layout`),
 a popover window of its own: each interface by name with its condition
-(*Connected*, *No address*, *No link*), then each of its addresses with its
-prefix and any state other than preferred, then how many interfaces the
-report could not name. The fact list is built once per report, so neither a
-pointer sample nor a paint formats an address. The readout follows the same
+(*Connected*, *No address*, *No link*); beneath the radio's interface the
+network it is joined to, its signal (`Excellent (90%)`), security and channel,
+or a word for where it stands (*Off*, *Not connected*, *Joining home*); then
+each of the interface's addresses with its prefix and any state other than
+preferred, then how many interfaces the report could not name. A radio the
+report does not name is stated after the interfaces. The fact list is built
+once per change, so neither a pointer sample nor a paint formats an address.
+The readout follows the same
 hover rule as the capsule's (`tairix_controls::readout_hover`): it stays open
 while the pointer is on the signal, on the readout, or on the bar's rim
 between them, and closes once the pointer is anywhere else or leaves the bar's
@@ -618,8 +634,55 @@ A **secondary** press opens the network menu, one table
 | Network Settings… | opens Settings at the pane that configures the interfaces (`tairix_netconfig::SETTINGS_PANE`); disabled *Not installed* until the session attests the Settings component |
 | Network Activity… | opens the Switchboard on its Resources section |
 
-A primary press is claimed and inert, as on every status signal but volume.
-The readout has its own repaint account (`TaskbarRepaint::NETWORK`) and window.
+A **primary** press opens the Wi-Fi panel while there is a radio, and is
+claimed and inert while there is none. The readout has its own repaint account
+(`TaskbarRepaint::NETWORK`) and window.
+
+## The Wi-Fi panel
+
+`WifiPanel` is a modal popup beside the network signal (`Taskbar::wifi_layout`,
+its own window and repaint account `TaskbarRepaint::WIFI`), built again only
+when a `WifiState` changes what it draws (`tairix_wlanclient::drawn_status`,
+`networks_draw_alike`) and only while it is open: a scan finishing, a join's
+number moving or a signal staying within its bar builds nothing, and a closed
+panel builds from the latest reading as it opens.
+
+- the radio's `Toggle`, then a line stating what it is doing in the wording
+  every surface shares (`tairix_wlanclient::Standing`: *Connected to
+  “home”*, *Joining “office”…*, *Not connected*, *Off*) with
+  *Disconnect* beside it while it is joined, *Stop Joining* while it joins
+  (`Standing::leave_label`);
+- the nearby networks, at most `PANEL_NETWORKS_MAX`, in the order every
+  surface lists them (`tairix_wlanclient::listing_order`): the one joined,
+  then those remembered, then the rest this system can join, then those it
+  cannot, each by strength and then by name. A row carries the network's strength,
+  its name as `ssid_shown` spells it, the secured mark (`ListRow::with_mark`,
+  `IconKind::Secured`) where it asks for a passphrase, and *Connected*,
+  *Joining*, *Name mixes scripts* (a name that may pass for another's,
+  `ssid_mixes_scripts`), *Not supported* or *Known*. A network hiding its name
+  is not listed: it is joined by name;
+- *Other Network…* and *Wi-Fi Settings…*, the second disabled until the
+  session attests the Settings component.
+
+Opening the panel asks for a scan (`WifiAction::Scan`) when the radio is on
+and the session may change it. Each control asks the session for one
+`WifiAction` — `SetRadio`, `Disconnect`, `Join` (a row; the network joined
+asks nothing), `JoinOther`, `OpenSettings` — and the bar changes nothing
+itself. A join or Settings carries the user on, so the panel closes; turning
+the radio or leaving a network is watched in place. A session the wireless
+service leaves reading only sees every control that would ask it for a change
+denied (`AuthorityState::Denied`) and the service's own sentence why, and asks
+nothing; *Wi-Fi Settings…* still opens the Settings pane, which denies the same. The arrows and Tab move
+the keyboard between the parts it may rest on, Space or Enter act, and Escape,
+a press outside or on a status signal, or the radio going away closes it.
+
+A reading that would reorder the networks while the pointer rests on them
+keeps each row where it stands, and the reading's own order shows as the
+pointer leaves them. A control's change repaints that control alone: a hover
+crossing the list repaints the two rows, never the frosted plate. Each row asks
+the shared artwork cache for its strength and its padlock as it paints, so no
+paint rasterises a glyph, and a picture landing for one repaints the rows that
+draw it (`Taskbar::adopt_icon_artwork`).
 
 ## The program-library launcher
 
@@ -1078,8 +1141,10 @@ it acts only on a primary or secondary press, hit-tested against the current
   scrollbar (a thumb grab reports no offset of its own until the drag moves,
   so the panel stays up under the hand that grabbed it); one on the picker's
   own plate is claimed and closes it;
-- a primary press on a **notification icon** reports its `IconId`
-  (`NotificationActivated`);
+- a primary press on a **status signal** opens the volume panel from the
+  volume signal and the Wi-Fi panel from the network signal while there is a
+  radio, and stops the recording from the screen-recording indicator; on any
+  other it is claimed and inert;
 - a primary press on the **clock** is claimed and inert — the clock is a
   reading, not a control — while a **secondary** press opens the clock's own
   menu (see *The clock's menu*), which asks for nothing by itself;

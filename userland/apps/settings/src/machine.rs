@@ -18,9 +18,12 @@ use tairix_abi::netshare_ipc::DialectFloor;
 use tairix_abi::thermal_ipc::{FanMode, FanPolicy, FAN_HYSTERESIS_CELSIUS, FAN_START_CELSIUS};
 use tairix_controls::{ComboBox, FieldControl, FieldRow, Slider};
 use tairix_procinfo::{refusal_began, unanswered_again, ConfigReading};
-use tairix_sysconfig::{CacheMode, Key, LoginType, NetToggle, Switch, SynCookies, SystemConfig};
+use tairix_sysconfig::{
+    CacheMode, Key, LoginType, NetToggle, Switch, SynCookies, SystemConfig, WirelessControl,
+};
 use tairix_util::retry::RetryLadder;
 
+use crate::civil::{self, CivilChoices};
 use crate::pi::{self, Cooling};
 
 /// What a row states while the store it shows has not been read.
@@ -65,6 +68,21 @@ pub enum MachineSetting {
     FanHysteresis,
     /// The oldest SMB version a network share is reached with.
     SmbFloor,
+    /// Who besides an administrator may change the machine's Wi-Fi.
+    WirelessControl,
+    /// The country whose radio rules every Wi-Fi radio keeps to.
+    WirelessCountry,
+    /// Whether a network new to the machine is joined from a private address.
+    WirelessPrivateAddress,
+}
+
+/// What a machine row is offered beside the store: what the cooling service
+/// reads, which the fan's lines come from, and the zone store's regions,
+/// which the Wi-Fi country row offers.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct Offers<'a> {
+    pub(crate) cooling: &'a Cooling,
+    pub(crate) civil: Option<&'a CivilChoices>,
 }
 
 impl MachineSetting {
@@ -90,6 +108,9 @@ impl MachineSetting {
             Self::FanStart => Key::CoolingFanStart,
             Self::FanHysteresis => Key::CoolingFanHysteresis,
             Self::SmbFloor => Key::SmbDialectFloor,
+            Self::WirelessControl => Key::WirelessControl,
+            Self::WirelessCountry => Key::WirelessCountry,
+            Self::WirelessPrivateAddress => Key::WirelessPrivateAddress,
         }
     }
 
@@ -115,6 +136,9 @@ impl MachineSetting {
             Self::FanStart => "Turns on at",
             Self::FanHysteresis => "Turns off after cooling by",
             Self::SmbFloor => "Oldest SMB version",
+            Self::WirelessControl => "Who may change Wi-Fi",
+            Self::WirelessCountry => "Wi-Fi country or region",
+            Self::WirelessPrivateAddress => "Private addresses for new networks",
         }
     }
 
@@ -181,6 +205,18 @@ impl MachineSetting {
                  share with. A server that supports only older versions can't be reached. \
                  Raising it reconnects any share connected with an older version."
             }
+            Self::WirelessControl => {
+                "Who besides an administrator may turn Wi-Fi on and off, join networks and \
+                 change the networks this computer remembers. An administrator always may."
+            }
+            Self::WirelessCountry => {
+                "The country whose radio rules Wi-Fi keeps to: which channels it uses and how \
+                 strongly it transmits. Worldwide keeps to the rules every country allows."
+            }
+            Self::WirelessPrivateAddress => {
+                "Whether a network this computer joins for the first time is joined from an \
+                 address made for it alone. Each remembered network keeps its own choice."
+            }
         }
     }
 
@@ -239,7 +275,10 @@ impl MachineSetting {
             | Self::NetIpv4Enabled
             | Self::NetIpv6Enabled
             | Self::FanMode
-            | Self::SmbFloor => return None,
+            | Self::SmbFloor
+            | Self::WirelessControl
+            | Self::WirelessCountry
+            | Self::WirelessPrivateAddress => return None,
             Self::CacheFilesystem
             | Self::CacheBlock
             | Self::CacheTransform
@@ -267,7 +306,7 @@ impl MachineSetting {
 
     /// The choices this setting offers, in order, and which of them the
     /// store currently holds.
-    fn choices(self, config: &SystemConfig) -> (Vec<String>, usize) {
+    fn choices(self, config: &SystemConfig, civil: Option<&CivilChoices>) -> (Vec<String>, usize) {
         match self {
             Self::LoginType => pick(
                 &[LoginType::Graphical, LoginType::Text],
@@ -304,6 +343,17 @@ impl MachineSetting {
                 polarity_label,
             ),
             Self::SmbFloor => pick(&DialectFloor::ALL, config.smb_dialect_floor, floor_label),
+            Self::WirelessControl => pick(
+                &WirelessControl::ALL,
+                config.wireless_control,
+                wireless_control_label,
+            ),
+            Self::WirelessCountry => civil::country_choices(config.wireless_country, civil),
+            Self::WirelessPrivateAddress => pick(
+                &[Switch::On, Switch::Off],
+                config.wireless_private_address,
+                switch_label,
+            ),
             Self::FanLine | Self::FanStart | Self::FanHysteresis => (Vec::new(), 0),
         }
     }
@@ -332,7 +382,10 @@ impl MachineSetting {
             | Self::FanSignal
             | Self::FanStart
             | Self::FanHysteresis
-            | Self::SmbFloor => NetToggle::Disabled,
+            | Self::SmbFloor
+            | Self::WirelessControl
+            | Self::WirelessCountry
+            | Self::WirelessPrivateAddress => NetToggle::Disabled,
         }
     }
 
@@ -360,7 +413,10 @@ impl MachineSetting {
             | Self::FanSignal
             | Self::FanStart
             | Self::FanHysteresis
-            | Self::SmbFloor => CacheMode::Auto,
+            | Self::SmbFloor
+            | Self::WirelessControl
+            | Self::WirelessCountry
+            | Self::WirelessPrivateAddress => CacheMode::Auto,
         }
     }
 
@@ -370,7 +426,7 @@ impl MachineSetting {
     /// Fails closed: an index outside the list this very surface built
     /// changes nothing, so a routing defect cannot stage a value the reader
     /// did not choose.
-    pub(crate) fn adopt(self, index: usize, config: &mut SystemConfig, cooling: &Cooling) -> bool {
+    pub(crate) fn adopt(self, index: usize, config: &mut SystemConfig, offers: Offers<'_>) -> bool {
         let fan = config.cooling_fan;
         let refan = |mode, line, polarity, start, hysteresis| {
             FanPolicy::new(mode, line, polarity, start, hysteresis).ok()
@@ -385,15 +441,17 @@ impl MachineSetting {
                     fan.hysteresis_celsius(),
                 )
             }),
-            Self::FanLine => line_choices(config, cooling).get(index).and_then(|&line| {
-                refan(
-                    fan.mode(),
-                    line,
-                    fan.polarity(),
-                    fan.start_celsius(),
-                    fan.hysteresis_celsius(),
-                )
-            }),
+            Self::FanLine => line_choices(config, offers.cooling)
+                .get(index)
+                .and_then(|&line| {
+                    refan(
+                        fan.mode(),
+                        line,
+                        fan.polarity(),
+                        fan.start_celsius(),
+                        fan.hysteresis_celsius(),
+                    )
+                }),
             Self::FanSignal => Polarity::ALL.get(index).and_then(|&polarity| {
                 refan(
                     fan.mode(),
@@ -421,6 +479,10 @@ impl MachineSetting {
                     hysteresis,
                 )
             }),
+            Self::WirelessCountry => {
+                return civil::country_at(index, config.wireless_country, offers.civil)
+                    .is_some_and(|country| config.set(self.key(), &country).is_ok());
+            }
             _ => return self.adopt_choice(index, config),
         };
         match staged {
@@ -456,11 +518,20 @@ impl MachineSetting {
                 &mut config.net_tcp_syncookies,
             ),
             Self::SmbFloor => set(&DialectFloor::ALL, index, &mut config.smb_dialect_floor),
+            Self::WirelessControl => {
+                set(&WirelessControl::ALL, index, &mut config.wireless_control)
+            }
+            Self::WirelessPrivateAddress => set(
+                &[Switch::On, Switch::Off],
+                index,
+                &mut config.wireless_private_address,
+            ),
             Self::FanMode
             | Self::FanLine
             | Self::FanSignal
             | Self::FanStart
-            | Self::FanHysteresis => false,
+            | Self::FanHysteresis
+            | Self::WirelessCountry => false,
         }
     }
 
@@ -478,7 +549,7 @@ impl MachineSetting {
     /// value the reader could not account for and could not have set. The
     /// row says so instead, and offers nothing to change until the reading
     /// lands.
-    pub(crate) fn row(self, config: Option<&SystemConfig>, cooling: &Cooling) -> FieldRow {
+    pub(crate) fn row(self, config: Option<&SystemConfig>, offers: Offers<'_>) -> FieldRow {
         let Some(config) = config else {
             return FieldRow::new(self.label(), FieldControl::Unmeasured(String::from(UNREAD)))
                 .with_description(self.description());
@@ -486,11 +557,11 @@ impl MachineSetting {
         let control = match self {
             Self::FanLine => {
                 let mut text = self.stated(config);
-                if let Some(in_use) = in_use_sentence(config, cooling) {
+                if let Some(in_use) = in_use_sentence(config, offers.cooling) {
                     text.push(' ');
                     text.push_str(&in_use);
                 }
-                return FieldRow::new(self.label(), line_control(config, cooling))
+                return FieldRow::new(self.label(), line_control(config, offers.cooling))
                     .with_description(text);
             }
             Self::FanStart => scale(&FAN_START_CELSIUS, config.cooling_fan.start_celsius()),
@@ -499,7 +570,7 @@ impl MachineSetting {
                 config.cooling_fan.hysteresis_celsius(),
             ),
             _ => {
-                let (choices, current) = self.choices(config);
+                let (choices, current) = self.choices(config, offers.civil);
                 let mut combo = ComboBox::new(choices);
                 combo.set_selected(current);
                 FieldControl::Combo(combo)
@@ -655,6 +726,14 @@ const fn toggle_label(toggle: NetToggle) -> &'static str {
     match toggle {
         NetToggle::Enabled => "On",
         NetToggle::Disabled => "Off",
+    }
+}
+
+/// The display label of who may change the machine's Wi-Fi.
+const fn wireless_control_label(control: WirelessControl) -> &'static str {
+    match control {
+        WirelessControl::Seat => "Whoever is at this computer",
+        WirelessControl::Admin => "Administrators only",
     }
 }
 

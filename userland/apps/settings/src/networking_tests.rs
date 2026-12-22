@@ -17,7 +17,7 @@ use tairix_netconfig::Ipv4Method;
 use tairix_sysconfig::{Key, NetToggle, SynCookies, SystemConfig};
 use tairix_wallpaper::DesktopSettings;
 
-use crate::form::Composition;
+use crate::form::{Composition, Posture};
 use crate::registry::Board;
 use crate::registry::{strip_rows, Pane, PaneBacking, PaneContent, StripRow};
 use crate::shell::{Authorised, Shell};
@@ -794,7 +794,7 @@ fn a_listing_shaped_like_anything_at_all_is_read_or_refused_and_never_believed()
         b"noalias value",
         b".leadingdot value",
         b"wan. value",
-        b"0bad.mtu 1500",
+        b"-bad.mtu 1500",
         b"wan.nosuch 1",
         b"wan.mtu",
         b"wan.mtu 1500 extra",
@@ -852,13 +852,20 @@ fn dns_states_the_live_set_above_each_interfaces_own() {
     );
 }
 
+/// The wireless service offers its radios, so Wi-Fi composes them rather
+/// than stating an absence the tree contradicts, and stages the machine's
+/// Wi-Fi policy behind the one elevated run.
 #[test]
-fn wifi_still_states_the_absence_of_a_driver() {
-    let PaneBacking::None { missing, needs } = row_for(Pane::WiFi).backing else {
-        panic!("Wi-Fi states an absent subsystem");
-    };
-    assert!(missing.contains("wireless"), "{missing}");
-    assert!(needs.contains("802.11"), "{needs}");
+fn wifi_composes_the_wireless_service_and_stages_its_policy() {
+    let row = row_for(Pane::WiFi);
+    assert_eq!(row.name, tairix_abi::wlan::WIFI_SETTINGS_PANE);
+    assert_eq!(
+        row.backing,
+        PaneBacking::Composed(PaneContent::Form(Composition::WiFi))
+    );
+    assert_eq!(Composition::WiFi.posture(), Posture::Staged);
+    assert!(row.settings.contains(&"Wi-Fi"));
+    assert!(row.settings.contains(&"Wi-Fi country or region"));
 }
 
 #[test]

@@ -3,77 +3,17 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
-use tairix_abi::driver::filesystem::NodeTimes;
-use tairix_abi::fs::{FileId, FileKind, FileStat};
 use tairix_abi::secret::Secret;
 use tairix_abi::Errno;
-use tairix_util::secret::{SecretRefusal, WipedBuf};
+use tairix_util::secret::{SecretFileRefusal, SecretRefusal, WipedBuf};
 
 use super::{
-    account, admissible, filed_password, parse, sign_in, split_account, AccountError, Asked,
-    CredentialsError, CredentialsFileError, FileCredentials, SignInError, SignInSeam,
-    CREDENTIALS_FILE_MAX,
+    account, filed_password, parse, sign_in, split_account, AccountError, Asked, CredentialsError,
+    CredentialsFileError, FileCredentials, SignInError, SignInSeam,
 };
-
-const OWNER: u32 = 1000;
-
-fn stat(kind: FileKind, mode: u32, uid: u32) -> FileStat {
-    FileStat {
-        kind,
-        acl: false,
-        nlink: 1,
-        size: 0,
-        allocated: 0,
-        mode,
-        uid,
-        gid: uid,
-        id: FileId::NONE,
-        times: NodeTimes::default(),
-        content_gen: 0,
-    }
-}
 
 fn exposed<'a>(filed: &FileCredentials<'a>) -> Option<&'a str> {
     filed.password.map(Secret::expose)
-}
-
-#[test]
-fn only_a_file_of_the_callers_own_no_one_else_may_reach_is_read() {
-    assert_eq!(
-        admissible(&stat(FileKind::Regular, 0o600, OWNER), OWNER),
-        Ok(())
-    );
-    assert_eq!(
-        admissible(&stat(FileKind::Regular, 0o400, OWNER), OWNER),
-        Ok(())
-    );
-    for mode in [0o640, 0o604, 0o620, 0o602, 0o610, 0o601, 0o666, 0o777] {
-        assert_eq!(
-            admissible(&stat(FileKind::Regular, mode, OWNER), OWNER),
-            Err(CredentialsError::Exposed),
-            "{mode:o}"
-        );
-    }
-    assert_eq!(
-        admissible(&stat(FileKind::Regular, 0o600, OWNER + 1), OWNER),
-        Err(CredentialsError::Exposed),
-        "another's file, however private"
-    );
-    let listed = FileStat {
-        acl: true,
-        ..stat(FileKind::Regular, 0o600, OWNER)
-    };
-    assert_eq!(
-        admissible(&listed, OWNER),
-        Err(CredentialsError::Exposed),
-        "an access-control list may open what its mode keeps"
-    );
-    for kind in [FileKind::Directory, FileKind::Symlink] {
-        assert_eq!(
-            admissible(&stat(kind, 0o600, OWNER), OWNER),
-            Err(CredentialsError::NotAFile)
-        );
-    }
 }
 
 #[test]
@@ -161,10 +101,6 @@ fn a_refused_file_is_reported_without_its_text() {
         !said.contains("hunter2") && !said.contains("secret"),
         "{said}"
     );
-    assert!(CredentialsError::TooLong
-        .to_string()
-        .contains(&format!("{CREDENTIALS_FILE_MAX}")));
-    assert!(CredentialsError::Exposed.to_string().contains("0600"));
 }
 
 #[test]
@@ -313,7 +249,7 @@ fn a_username_holding_a_password_refuses_the_file() {
 /// A program's sign-in: the file it holds, its own account name, and what
 /// its terminal answers, each seen asked for.
 struct Seam {
-    file: Result<Vec<u8>, CredentialsFileError>,
+    file: Result<Vec<u8>, SecretFileRefusal>,
     own: Result<Option<String>, Errno>,
     typed: Result<Vec<u8>, SecretRefusal>,
     asked: RefCell<Vec<String>>,
@@ -322,7 +258,7 @@ struct Seam {
 impl Seam {
     fn typing(typed: &[u8]) -> Self {
         Self {
-            file: Err(CredentialsFileError::Io(Errno::NotFound)),
+            file: Err(SecretFileRefusal::Io(Errno::NotFound)),
             own: Ok(Some(String::from("ada"))),
             typed: Ok(typed.to_vec()),
             asked: RefCell::new(Vec::new()),
@@ -338,7 +274,7 @@ impl Seam {
 }
 
 impl SignInSeam for Seam {
-    fn credentials_file(&self, path: &str) -> Result<WipedBuf, CredentialsFileError> {
+    fn credentials_file(&self, path: &str) -> Result<WipedBuf, SecretFileRefusal> {
         self.asked.borrow_mut().push(format!("file {path}"));
         self.file.clone().map(WipedBuf::new)
     }
@@ -447,13 +383,13 @@ fn a_sign_in_that_cannot_be_settled_hands_nothing_on() {
     let cases: [(Seam, Asked<'_>, SignInError); 6] = [
         (
             Seam {
-                file: Err(CredentialsFileError::Refused(CredentialsError::Exposed)),
+                file: Err(SecretFileRefusal::Exposed),
                 ..Seam::typing(b"typed")
             },
             file,
             SignInError::File {
                 file: String::from("/Users/ada/.smb"),
-                why: CredentialsFileError::Refused(CredentialsError::Exposed),
+                why: CredentialsFileError::Read(SecretFileRefusal::Exposed),
             },
         ),
         (
@@ -582,7 +518,7 @@ fn a_sign_in_refusal_is_worded_once() {
     assert_eq!(
         said(SignInError::File {
             file: String::from("my creds"),
-            why: CredentialsFileError::Refused(CredentialsError::Exposed),
+            why: CredentialsFileError::Read(SecretFileRefusal::Exposed),
         }),
         "credentials file 'my creds': it must be your own, and readable and writable by no \
          one else (mode 0600)"
@@ -590,7 +526,7 @@ fn a_sign_in_refusal_is_worded_once() {
     assert_eq!(
         said(SignInError::File {
             file: String::from("/Users/ada/.smb"),
-            why: CredentialsFileError::Unattested(Errno::PermissionDenied),
+            why: CredentialsFileError::Read(SecretFileRefusal::Unattested(Errno::PermissionDenied)),
         }),
         format!(
             "credentials file /Users/ada/.smb: it could not be checked as yours: {}",

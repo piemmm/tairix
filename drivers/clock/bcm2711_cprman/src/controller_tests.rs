@@ -13,11 +13,11 @@ use tairix_abi::hwtree::HwResource;
 use tairix_abi::{Errno, ProcId, PROC_ID_LEN};
 use tairix_fuzzseed::Prng;
 
-use crate::clocks::{Clocks, CLOCK_PCM, CLOCK_PWM, CLOCK_VPU};
+use crate::clocks::{Clocks, CLOCK_EMMC, CLOCK_PCM, CLOCK_PWM, CLOCK_VPU};
 use crate::cprman::Cprman;
 use crate::model::{
-    pll_control, Model, Stopping, CTL_ENABLE, OSCILLATOR, PCM_CTL, PLLC_CORE0, PLLC_CTRL, PWM_CTL,
-    SOURCE_OSCILLATOR, VPU_CTL, VPU_DIV,
+    pll_control, Model, Stopping, CTL_ENABLE, EMMC_CTL, EMMC_DIV, OSCILLATOR, PCM_CTL, PLLC_CORE0,
+    PLLC_CTRL, PWM_CTL, SOURCE_OSCILLATOR, VPU_CTL, VPU_DIV,
 };
 use tairix_clock::testkit::Rig;
 use tairix_clock::Record;
@@ -170,6 +170,29 @@ fn the_vpu_clock_is_described_and_never_run_or_floored() {
         model.writes().is_empty(),
         "the firmware's clock is never touched"
     );
+}
+
+#[test]
+fn the_emmc_clock_is_described_and_never_run() {
+    let model = Model::new();
+    model.set(EMMC_CTL, SOURCE_OSCILLATOR | CTL_ENABLE);
+    model.set(EMMC_DIV, 1 << 12);
+    let mut rig = rig(&model);
+    let emmc = link(CLOCK_EMMC, I2S_NODE);
+    rig.kernel.grant(I2S, HwResource::request(&emmc));
+    assert_eq!(
+        decode_describe_reply(&rig.call(I2S, &ClockRequest::Describe(emmc))),
+        Ok(ClockState {
+            hz: OSCILLATOR,
+            max_hz: OSCILLATOR,
+            held_elsewhere: false,
+        })
+    );
+    assert_eq!(
+        decode_run_reply(&rig.call(I2S, &run(emmc, 50_000_000))),
+        Err(Errno::NotSupported)
+    );
+    assert!(model.writes().is_empty());
 }
 
 #[test]

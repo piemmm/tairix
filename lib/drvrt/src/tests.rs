@@ -168,6 +168,13 @@ struct MockSyscalls {
     map_error: Rc<Cell<Option<Errno>>>,
     /// When `Some`, the length `shm_map` reports instead of its backing's.
     shm_len: Cell<Option<u64>>,
+    /// The file a call to the firmware endpoint reads, answered as the
+    /// kernel's driver store answers it.
+    firmware: RefCell<Option<Vec<u8>>>,
+    /// When `Some`, the most bytes one firmware read answers.
+    firmware_short: Cell<Option<usize>>,
+    /// How many firmware reads were answered.
+    firmware_reads: Rc<Cell<usize>>,
 }
 
 impl MockSyscalls {
@@ -197,7 +204,38 @@ impl MockSyscalls {
             unmap_error: Cell::new(None),
             map_error: Rc::new(Cell::new(None)),
             shm_len: Cell::new(None),
+            firmware: RefCell::new(None),
+            firmware_short: Cell::new(None),
+            firmware_reads: Rc::new(Cell::new(0)),
         }
+    }
+
+    /// Serve `file` as this driver's firmware, answering at most `short`
+    /// bytes a read when given.
+    fn serve_firmware(&self, file: &[u8], short: Option<usize>) {
+        *self.firmware.borrow_mut() = Some(file.to_vec());
+        self.firmware_short.set(short);
+    }
+
+    /// Answer the firmware read `request` from `file` into `reply`.
+    fn answer_firmware(&self, file: &[u8], request: &[u8], reply: &mut [u8]) -> i64 {
+        use tairix_abi::driver::firmware::{
+            encode_read_reply, FirmwareRead, READ_REPLY_HEADER_LEN,
+        };
+        let read = match FirmwareRead::decode(request) {
+            Ok(read) => read,
+            Err(err) => return err.to_syscall(),
+        };
+        self.firmware_reads.set(self.firmware_reads.get() + 1);
+        let start = (read.offset as usize).min(file.len());
+        let mut end = (start + read.len as usize).min(file.len());
+        if let Some(most) = self.firmware_short.get() {
+            end = end.min(start + most);
+        }
+        let frame = &mut reply[..READ_REPLY_HEADER_LEN + end - start];
+        frame[READ_REPLY_HEADER_LEN..].copy_from_slice(&file[start..end]);
+        encode_read_reply(frame, file.len() as u32).expect("a chunk fits its reply");
+        frame.len() as i64
     }
 
     /// Make `hw_emit_node` fail with `-err` instead of publishing.
@@ -401,6 +439,11 @@ unsafe impl GrantSyscalls for MockSyscalls {
         *self.ipc_request.borrow_mut() = request.to_vec();
         if let Some(err) = self.ipc_error.get() {
             return err.to_syscall();
+        }
+        if endpoint == tairix_abi::driver::firmware::DRIVER_FIRMWARE_ENDPOINT {
+            if let Some(file) = self.firmware.borrow().as_deref() {
+                return self.answer_firmware(file, request, reply);
+            }
         }
         let src = self.ipc_reply.borrow();
         let n = src.len().min(reply.len());
@@ -1702,57 +1745,62 @@ fn map_shared_surfaces_a_kernel_refusal_fail_closed() {
     assert_eq!(host.map_shared(), Err(DriverError::Unsupported));
 }
 
-/// Publishing a channel settles the driver's node once the channel is in the
-/// tree, so the device manager stops waiting on it; a refused publication
-/// settles nothing.
+/// Publishing a device's channels settles the driver's node once all of them
+/// are in the tree, so the device manager never sees some of a device's
+/// channels; a refused publication settles nothing.
 #[test]
-fn publishing_a_channel_settles_the_driver_once_it_is_in_the_tree() {
-    use crate::tree::{publish_channel, TreeCalls};
+fn publishing_channels_settles_the_driver_once_all_are_in_the_tree() {
+    use crate::tree::{publish_channels, ChannelNode, TreeCalls};
     use tairix_abi::HwDeviceClass;
 
     struct Recorded {
         calls: std::vec::Vec<&'static str>,
         emitted: std::vec::Vec<u64>,
-        answer: i64,
+        refuse_from: usize,
     }
     impl TreeCalls for Recorded {
         fn emit(&mut self, node: &tairix_abi::HwNode) -> i64 {
             self.calls.push("emit");
-            self.emitted.extend(node.channel_endpoint(b"test,channel"));
-            self.answer
+            self.emitted.extend(node.channel_endpoint(b"test,frames"));
+            self.emitted.extend(node.channel_endpoint(b"test,control"));
+            if self.emitted.len() > self.refuse_from {
+                return Errno::PermissionDenied.to_syscall();
+            }
+            7
         }
         fn settle(&mut self) -> i64 {
             self.calls.push("settle");
             0
         }
     }
-    let recorded = |answer| Recorded {
+    let recorded = |refuse_from| Recorded {
         calls: std::vec::Vec::new(),
         emitted: std::vec::Vec::new(),
-        answer,
+        refuse_from,
     };
+    let channel = |compatible, endpoint| ChannelNode {
+        class: HwDeviceClass::Network,
+        compatible,
+        endpoint,
+        facts: &[],
+    };
+    let channels = [
+        channel(&b"test,frames"[..], 0x55),
+        channel(b"test,control", 0x56),
+    ];
 
-    let mut tree = recorded(7);
-    assert_eq!(
-        publish_channel(&mut tree, HwDeviceClass::Other, b"test,channel", 0x55, &[]),
-        Ok(7)
-    );
-    assert_eq!(tree.calls, ["emit", "settle"]);
-    assert_eq!(tree.emitted, [0x55]);
+    let mut tree = recorded(usize::MAX);
+    assert_eq!(publish_channels(&mut tree, &channels), Ok(()));
+    assert_eq!(tree.calls, ["emit", "emit", "settle"]);
+    assert_eq!(tree.emitted, [0x55, 0x56]);
 
-    let mut refused = recorded(Errno::PermissionDenied.to_syscall());
+    let mut refused = recorded(1);
     assert_eq!(
-        publish_channel(
-            &mut refused,
-            HwDeviceClass::Other,
-            b"test,channel",
-            0x55,
-            &[]
-        ),
+        publish_channels(&mut refused, &channels),
         Err(Errno::PermissionDenied),
         "the kernel's refusal, as it gave it"
     );
-    assert_eq!(refused.calls, ["emit"], "nothing to settle for");
+    assert_eq!(refused.calls, ["emit", "emit"], "nothing to settle for");
 }
 
 /// A bound channel let go is taken down, so a driver that goes on without
@@ -1915,4 +1963,103 @@ fn a_kernel_mapping_base_becomes_a_pointer_at_that_address() {
         kernel_mapping(0x4000_0000).map(|base| base.addr().get()),
         Ok(0x4000_0000)
     );
+}
+
+/// A firmware file of `len` bytes, no two neighbouring chunks alike.
+fn firmware_file(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i * 7 + i / 251) as u8).collect()
+}
+
+fn pin_of(file: &[u8]) -> tairix_abi::driver::firmware::FirmwarePin {
+    tairix_abi::driver::firmware::FirmwarePin {
+        name: "radio.bin",
+        size: file.len() as u32,
+        sha256: tairix_crypto::sha256(file),
+        source: "https://example.invalid/radio.bin",
+    }
+}
+
+fn firmware_host(
+    file: &[u8],
+    short: Option<usize>,
+) -> (RtDriverHost<MockSyscalls>, Rc<Cell<usize>>) {
+    let mock = MockSyscalls::new();
+    mock.serve_firmware(file, short);
+    let reads = Rc::clone(&mock.firmware_reads);
+    let host = RtDriverHost::new(caps(&[CapabilityId::IPC_ENDPOINT]), mock, &[], None).unwrap();
+    (host, reads)
+}
+
+#[test]
+fn a_firmware_file_is_read_whole_in_chunks_and_held_to_its_pin() {
+    use tairix_abi::driver::firmware::FIRMWARE_CHUNK_MAX;
+    let file = firmware_file(2 * FIRMWARE_CHUNK_MAX as usize + 5);
+    let (host, reads) = firmware_host(&file, None);
+    assert_eq!(host.read_firmware(&pin_of(&file)), Ok(file));
+    assert_eq!(reads.get(), 3);
+}
+
+#[test]
+fn a_file_that_is_not_the_pinned_one_is_refused() {
+    let file = firmware_file(1000);
+    let mut altered = file.clone();
+    altered[999] ^= 1;
+    let (host, _) = firmware_host(&altered, None);
+    assert_eq!(
+        host.read_firmware(&pin_of(&file)),
+        Err(DriverError::SignatureInvalid)
+    );
+    let (host, reads) = firmware_host(&file[..999], None);
+    assert_eq!(
+        host.read_firmware(&pin_of(&file)),
+        Err(DriverError::SignatureInvalid),
+        "another length is refused at the first answer"
+    );
+    assert_eq!(reads.get(), 1);
+}
+
+#[test]
+fn a_short_answer_is_malformed() {
+    let file = firmware_file(1000);
+    let (host, _) = firmware_host(&file, Some(100));
+    assert_eq!(
+        host.read_firmware(&pin_of(&file)),
+        Err(DriverError::BadMagic)
+    );
+}
+
+#[test]
+fn a_pin_no_store_could_serve_is_never_asked_for() {
+    use tairix_abi::driver::firmware::FIRMWARE_FILE_MAX;
+    let (host, reads) = firmware_host(b"x", None);
+    for size in [0, FIRMWARE_FILE_MAX + 1] {
+        let pin = tairix_abi::driver::firmware::FirmwarePin {
+            size,
+            ..pin_of(b"x")
+        };
+        assert_eq!(host.read_firmware(&pin), Err(DriverError::LengthOutOfRange));
+    }
+    assert_eq!(reads.get(), 0);
+}
+
+#[test]
+fn the_stores_refusals_keep_their_meaning() {
+    let file = firmware_file(10);
+    let mock = MockSyscalls::new();
+    mock.fail_ipc_call(Errno::PermissionDenied);
+    let host = RtDriverHost::new(caps(&[]), mock, &[], None).unwrap();
+    assert_eq!(
+        host.read_firmware(&pin_of(&file)),
+        Err(DriverError::PermissionDenied)
+    );
+    for (refusal, expected) in [
+        (Errno::NotFound, DriverError::NotFound),
+        (Errno::OutOfMemory, DriverError::OutOfMemory),
+        (Errno::LengthOutOfRange, DriverError::DeviceFault),
+    ] {
+        let mock = MockSyscalls::new();
+        mock.set_ipc_reply(&tairix_abi::reply::encode_status_reply(Err(refusal)));
+        let host = RtDriverHost::new(caps(&[]), mock, &[], None).unwrap();
+        assert_eq!(host.read_firmware(&pin_of(&file)), Err(expected));
+    }
 }

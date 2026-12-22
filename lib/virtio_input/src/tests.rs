@@ -689,6 +689,9 @@ impl Transport for ResetProbe {
     fn read_config(&self, offset: usize, buf: &mut [u8]) {
         self.inner.read_config(offset, buf);
     }
+    fn config_generation(&self) -> u32 {
+        self.inner.config_generation()
+    }
     fn write_config(&mut self, offset: usize, data: &[u8]) {
         self.inner.write_config(offset, data);
     }

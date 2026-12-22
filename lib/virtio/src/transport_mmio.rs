@@ -214,6 +214,9 @@ pub mod regs {
     pub const QUEUE_DEVICE_LOW: usize = 0x0A0;
     /// `QueueDeviceHigh` (W) — high half of the used-ring address.
     pub const QUEUE_DEVICE_HIGH: usize = 0x0A4;
+    /// `ConfigGeneration` (R) — changed by the device with its
+    /// configuration.
+    pub const CONFIG_GENERATION: usize = 0x0FC;
     /// Device-configuration space begins here.
     pub const CONFIG: usize = 0x100;
     /// Minimum window length for every register access in this module
@@ -397,12 +400,34 @@ impl Transport for MmioTransport {
         }
     }
 
+    fn read_config_u16(&self, offset: usize) -> u16 {
+        crate::transport::config_byte(regs::CONFIG, offset, 0)
+            .and_then(|at| self.window.read_u16(at).ok())
+            .unwrap_or(0)
+    }
+
+    fn read_config_u32(&self, offset: usize) -> u32 {
+        crate::transport::config_byte(regs::CONFIG, offset, 0)
+            .and_then(|at| self.window.read_u32(at).ok())
+            .unwrap_or(0)
+    }
+
     fn write_config(&mut self, offset: usize, data: &[u8]) {
         for (i, &b) in data.iter().enumerate() {
             if let Some(at) = crate::transport::config_byte(regs::CONFIG, offset, i) {
                 let _ = self.window.write_u8(at, b);
             }
         }
+    }
+
+    fn write_config_u32(&mut self, offset: usize, value: u32) {
+        if let Some(at) = crate::transport::config_byte(regs::CONFIG, offset, 0) {
+            let _ = self.window.write_u32(at, value);
+        }
+    }
+
+    fn config_generation(&self) -> u32 {
+        self.window.read_u32(regs::CONFIG_GENERATION).unwrap_or(0)
     }
 
     fn ack_interrupt(&mut self) {
@@ -717,6 +742,25 @@ mod tests {
         let mut t = dev.transport();
         t.notify(2);
         assert_eq!(dev.dev().read_u32(regs::QUEUE_NOTIFY).unwrap(), 2);
+    }
+
+    #[test]
+    fn wide_config_fields_and_the_generation_are_read_from_their_registers() {
+        let dev = FakeMmioDevice::new(regs::CONFIG + 8);
+        let d = dev.dev();
+        d.write_u32(regs::CONFIG_GENERATION, 9).unwrap();
+        d.write_u32(regs::CONFIG, 0x0403_0201).unwrap();
+        d.write_u32(regs::CONFIG + 4, 0x0807_0605).unwrap();
+        let mut t = dev.transport();
+        assert_eq!(t.config_generation(), 9);
+        assert_eq!(t.read_config_u16(2), 0x0403);
+        assert_eq!(t.read_config_u32(4), 0x0807_0605);
+        assert_eq!(t.read_config_u32(2), 0, "misaligned");
+        assert_eq!(t.read_config_u32(8), 0, "past the window");
+        t.write_config_u32(4, 0xAABB_CCDD);
+        t.write_config_u32(1, 0xFFFF_FFFF);
+        assert_eq!(d.read_u32(regs::CONFIG + 4).unwrap(), 0xAABB_CCDD);
+        assert_eq!(d.read_u32(regs::CONFIG).unwrap(), 0x0403_0201);
     }
 
     #[test]

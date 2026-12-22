@@ -9,9 +9,9 @@
 //! instance left and so leave every subscriber holding that instance's state,
 //! which is why a count resumes past the value already on the board.
 
-use tairix_abi::{Errno, Notice, NoticeTopic, NOTICE_PAYLOAD_MAX};
+use tairix_abi::{Errno, Notice, NoticeTopic};
 
-use crate::{notice_publish, notice_read};
+use crate::{notice, notice_publish};
 
 /// One service's announcements on a counted topic.
 #[derive(Debug)]
@@ -28,11 +28,7 @@ impl ChangeNotice {
     /// every subscriber whatever an earlier instance last said.
     #[must_use]
     pub fn resume(topic: NoticeTopic) -> (Self, u64) {
-        let mut buf = [0u8; NOTICE_PAYLOAD_MAX];
-        let board = usize::try_from(notice_read(topic, &mut buf))
-            .ok()
-            .and_then(|len| buf.get(..len))
-            .and_then(|bytes| Notice::decode(topic, bytes).ok());
+        let board = notice(topic).ok();
         let resumed = resumed_after(board.as_ref());
         (
             Self {

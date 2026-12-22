@@ -92,6 +92,14 @@ ccm = { version = "=0.6.1", default-features = false }
 # CBC with ciphertext stealing in the CS3 arrangement, Kerberos's AES mode
 # (RFC 3962 §6, RFC 8009 §5).
 cts = { version = "=0.7.0", default-features = false }
+# AES key wrap (RFC 3394), how an IEEE 802.11 authenticator hands the group
+# keys over in the 4-way and group handshakes (802.11-2020 §12.7.2). On the
+# `aes` crate above.
+aes-kw = { version = "=0.3.1", default-features = false, features = ["zeroize"] }
+# HKDF (RFC 5869), the extract-and-expand SAE's hash-to-element derives its
+# password seed with (802.11-2020 §12.4.4.2.3). Already beneath the curve
+# stack's ECDH, so naming it directly adds no crate.
+hkdf = { version = "=0.13.0", default-features = false }
 # RC4 and plain AES-CBC, for the PDF standard security handler alone (ISO
 # 32000-2 §7.6.4): decrypting files written elsewhere, never protecting data.
 # RC4 is broken and reached only through that handler's construction.
@@ -120,7 +128,9 @@ x25519-dalek = { version = "=3.0.0", default-features = false, features = ["stat
 # PKCS#8 encoders. Signing takes the curve's own digest of the message and an
 # RFC 6979 nonce, so no randomness is drawn here and no caller's prehash is
 # ever signed. `p521` 0.14.1 is the RUSTSEC-2026-0662 fix.
-p256 = { version = "=0.14.0", default-features = false, features = ["arithmetic", "ecdh", "ecdsa"] }
+# `hash2curve` adds the simplified SWU map and the wide field reduction SAE's
+# hash-to-element is built from (802.11-2020 §12.4.4.2.3, RFC 9380 §6.6.2).
+p256 = { version = "=0.14.0", default-features = false, features = ["arithmetic", "ecdh", "ecdsa", "hash2curve"] }
 p384 = { version = "=0.14.0", default-features = false, features = ["arithmetic", "ecdh", "ecdsa"] }
 p521 = { version = "=0.14.1", default-features = false, features = ["arithmetic", "ecdh", "ecdsa"] }
 # The constant-time big-integer arithmetic the curve stack above already

@@ -61,6 +61,25 @@ jetzt ist. In *Sound Effects* schaltet
 Klängen des Desktops: Er spielt in der eigenen Lautstärke des Geräts, ob diese
 ein- oder ausgeschaltet sind.
 
+**Wi-Fi** schaltet das Funkmodul ein oder aus und zeigt, womit es verbunden
+ist: das Netzwerk, wie es gesichert ist, Signal und Kanal sowie die Adresse,
+mit der dieser Rechner beigetreten ist. Es listet die Netzwerke in Reichweite.
+Ein gemerktes oder offenes Netzwerk wird sofort verbunden; eines, das eine
+Passphrase verlangt, öffnet darunter eine Zeile dafür — geben Sie sie ein und
+drücken Sie *Join* oder `Enter`, oder drücken Sie `Escape`, um sie zu
+schließen. *Join Other Network…* verbindet eines, das seinen Namen nicht zeigt.
+*KNOWN NETWORKS* wählt eines der Netzwerke, die sich dieser Rechner merkt, und
+legt fest, ob es von selbst und über eine nur dafür erzeugte Adresse verbunden
+wird; *Forget This Network…* fragt nach, bevor es eines vergisst. Diese
+Änderungen wirken sofort für jeden, der an diesem Rechner sitzt, es sei denn,
+ein Administrator hat sie Administratoren vorbehalten; ein Steuerelement, das
+Sie nicht benutzen dürfen, wird angezeigt, lässt sich aber nicht ändern.
+*THIS COMPUTER* enthält die Einstellungen des Administrators — wer Wi-Fi ändern
+darf, das Land, dessen Funkregeln es einhält, und ob ein für den Rechner neues
+Netzwerk über eine private Adresse verbunden wird —, die auf *Apply* warten und
+nach einem Konto fragen, das sie ändern darf. Der Befehl `wifi` leistet
+dasselbe in einer Shell.
+
 **Raspberry Pi** erscheint nur, wenn der Rechner einer ist. Dort wird der Lüfter
 des Prozessors eingestellt, der über eine Leitung der 40-poligen Stiftleiste
 geschaltet wird: *Off*, ständig *On* oder *Automatic*, das den Lüfter

@@ -1,14 +1,11 @@
-//! SD-protocol command set, response shapes, and CSD and card-status decoding.
+//! The SD memory command set, and CSD and card-status decoding.
 //!
-//! These types describe the SD commands the driver issues and the
-//! response register layout the SDHCI controller exposes. The block
-//! geometry the driver reports is derived here from the card's CSD, never
-//! assumed.
+//! The block geometry the driver reports is derived here from the card's CSD,
+//! never assumed.
 
 use tairix_abi::driver::block::BlockGeometry;
 use tairix_abi::DriverError;
-
-use crate::regs;
+use tairix_sdhci::command::{Command, ResponseKind};
 
 /// Fixed logical block size the driver operates on, in bytes.
 ///
@@ -20,152 +17,57 @@ pub const BLOCK_SIZE: u32 = 512;
 /// Number of 32-bit words in one 512-byte block at the PIO data port.
 pub const BLOCK_WORDS: usize = BLOCK_SIZE as usize / 4;
 
-/// How the controller returns a command's response.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum ResponseKind {
-    /// No response (e.g. `CMD0`).
-    None,
-    /// 48-bit response with CRC and index checking (R1/R6/R7).
-    Short,
-    /// 48-bit response that carries neither a valid CRC nor the command
-    /// index, so both checks are disabled (R3 — the OCR register).
-    ShortNoCrc,
-    /// 48-bit response with a busy signal on the DAT line (R1b).
-    ShortBusy,
-    /// 136-bit response spanning `RESP0..RESP3` (R2 — CID/CSD).
-    Long,
-}
-
-impl ResponseKind {
-    /// The `CMDTM` response-type-select bits plus the CRC/index check
-    /// bits the SD spec mandates for this response shape.
-    pub(crate) const fn cmd_flags(self) -> u32 {
-        match self {
-            // No response: no checks (there is nothing to check).
-            ResponseKind::None => regs::RESP_NONE << regs::CMD_RESP_TYPE_SHIFT,
-            // R2 (136-bit): CRC checked, but the command index is not
-            // echoed, so index checking is disabled.
-            ResponseKind::Long => {
-                (regs::RESP_136 << regs::CMD_RESP_TYPE_SHIFT) | regs::CMD_CRCCHK_EN
-            }
-            // R1/R6/R7 (48-bit): CRC and index both checked.
-            ResponseKind::Short => {
-                (regs::RESP_48 << regs::CMD_RESP_TYPE_SHIFT)
-                    | regs::CMD_CRCCHK_EN
-                    | regs::CMD_IXCHK_EN
-            }
-            // R3 (OCR): a 48-bit response that carries no CRC and no
-            // command index, so both checks must be disabled or the
-            // controller flags a spurious CRC error.
-            ResponseKind::ShortNoCrc => regs::RESP_48 << regs::CMD_RESP_TYPE_SHIFT,
-            ResponseKind::ShortBusy => {
-                (regs::RESP_48_BUSY << regs::CMD_RESP_TYPE_SHIFT)
-                    | regs::CMD_CRCCHK_EN
-                    | regs::CMD_IXCHK_EN
-            }
-        }
-    }
-}
-
-/// A single SD command the engine issues.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct SdCommand {
-    /// 6-bit command index (`CMDn`).
-    pub index: u8,
-    /// Expected response shape.
-    pub response: ResponseKind,
-    /// `true` when the command transfers data on the DAT lines (the
-    /// direction is carried by the `CMDTM` transfer-mode half).
-    pub transfers_data: bool,
-    /// `true` when the controller issues the command as an abort (the
-    /// `CMDTM` command type), stopping the transfer in progress.
-    pub aborts: bool,
-}
-
-impl SdCommand {
-    const fn new(index: u8, response: ResponseKind) -> Self {
-        Self {
-            index,
-            response,
-            transfers_data: false,
-            aborts: false,
-        }
-    }
-
-    const fn data(index: u8, response: ResponseKind) -> Self {
-        Self {
-            index,
-            response,
-            transfers_data: true,
-            aborts: false,
-        }
-    }
-
-    /// Assemble the `CMDTM` command-register word (upper half) for this
-    /// command, OR-ed with the response-class check bits.
-    pub(crate) const fn cmd_word(self) -> u32 {
-        let mut word = ((self.index as u32) << regs::CMD_INDEX_SHIFT) | self.response.cmd_flags();
-        if self.transfers_data {
-            word |= regs::CMD_IS_DATA;
-        }
-        if self.aborts {
-            word |= regs::CMD_TYPE_ABORT;
-        }
-        word
-    }
-}
-
 /// `CMD0` — `GO_IDLE_STATE`: reset every card to the idle state.
-pub const GO_IDLE_STATE: SdCommand = SdCommand::new(0, ResponseKind::None);
+pub const GO_IDLE_STATE: Command = Command::new(0, ResponseKind::None);
 /// `CMD2` — `ALL_SEND_CID`: every card returns its CID (R2).
-pub const ALL_SEND_CID: SdCommand = SdCommand::new(2, ResponseKind::Long);
+pub const ALL_SEND_CID: Command = Command::new(2, ResponseKind::Long);
 /// `CMD3` — `SEND_RELATIVE_ADDR`: the card publishes its RCA (R6).
-pub const SEND_RELATIVE_ADDR: SdCommand = SdCommand::new(3, ResponseKind::Short);
+pub const SEND_RELATIVE_ADDR: Command = Command::new(3, ResponseKind::Short);
 /// `CMD6` — `SWITCH_FUNC`: query or switch a card function, answering with a
 /// 64-byte status block (R1, reads data).
-pub const SWITCH_FUNC: SdCommand = SdCommand::data(6, ResponseKind::Short);
+pub const SWITCH_FUNC: Command = Command::data(6, ResponseKind::Short);
 /// `CMD7` — `SELECT_CARD`: select the addressed card (R1b).
-pub const SELECT_CARD: SdCommand = SdCommand::new(7, ResponseKind::ShortBusy);
+pub const SELECT_CARD: Command = Command::new(7, ResponseKind::ShortBusy);
 /// `CMD8` — `SEND_IF_COND`: voltage / pattern check (R7).
-pub const SEND_IF_COND: SdCommand = SdCommand::new(8, ResponseKind::Short);
+pub const SEND_IF_COND: Command = Command::new(8, ResponseKind::Short);
 /// `CMD11` — `VOLTAGE_SWITCH`: the card begins its switch to 1.8 V
 /// signalling (R1).
-pub const VOLTAGE_SWITCH: SdCommand = SdCommand::new(11, ResponseKind::Short);
+pub const VOLTAGE_SWITCH: Command = Command::new(11, ResponseKind::Short);
 /// `CMD9` — `SEND_CSD`: the addressed card returns its CSD (R2).
-pub const SEND_CSD: SdCommand = SdCommand::new(9, ResponseKind::Long);
+pub const SEND_CSD: Command = Command::new(9, ResponseKind::Long);
 /// `CMD12` — `STOP_TRANSMISSION`, issued as an abort (R1b): ends a failed
 /// multi-block transfer on the card.
-pub const STOP_TRANSMISSION: SdCommand = SdCommand {
+pub const STOP_TRANSMISSION: Command = Command {
     aborts: true,
-    ..SdCommand::new(12, ResponseKind::ShortBusy)
+    ..Command::new(12, ResponseKind::ShortBusy)
 };
 /// `CMD13` — `SEND_STATUS`: the addressed card returns its card status (R1).
-pub const SEND_STATUS: SdCommand = SdCommand::new(13, ResponseKind::Short);
+pub const SEND_STATUS: Command = Command::new(13, ResponseKind::Short);
 /// [`SEND_STATUS`] issued as R1b, so the controller raises transfer-complete
 /// only once a programming card releases its busy on `DAT0`.
-pub const SEND_STATUS_BUSY: SdCommand = SdCommand::new(13, ResponseKind::ShortBusy);
+pub const SEND_STATUS_BUSY: Command = Command::new(13, ResponseKind::ShortBusy);
 /// `CMD16` — `SET_BLOCKLEN`: set the block length (R1).
-pub const SET_BLOCKLEN: SdCommand = SdCommand::new(16, ResponseKind::Short);
+pub const SET_BLOCKLEN: Command = Command::new(16, ResponseKind::Short);
 /// `CMD17` — `READ_SINGLE_BLOCK` (R1, reads data).
-pub const READ_SINGLE_BLOCK: SdCommand = SdCommand::data(17, ResponseKind::Short);
+pub const READ_SINGLE_BLOCK: Command = Command::data(17, ResponseKind::Short);
 /// `CMD18` — `READ_MULTIPLE_BLOCK` (R1, reads data).
-pub const READ_MULTIPLE_BLOCK: SdCommand = SdCommand::data(18, ResponseKind::Short);
+pub const READ_MULTIPLE_BLOCK: Command = Command::data(18, ResponseKind::Short);
 /// `CMD24` — `WRITE_BLOCK` (R1, writes data).
-pub const WRITE_BLOCK: SdCommand = SdCommand::data(24, ResponseKind::Short);
+pub const WRITE_BLOCK: Command = Command::data(24, ResponseKind::Short);
 /// `CMD25` — `WRITE_MULTIPLE_BLOCK` (R1, writes data).
-pub const WRITE_MULTIPLE_BLOCK: SdCommand = SdCommand::data(25, ResponseKind::Short);
+pub const WRITE_MULTIPLE_BLOCK: Command = Command::data(25, ResponseKind::Short);
 /// `CMD55` — `APP_CMD`: the next command is an application command (R1).
-pub const APP_CMD: SdCommand = SdCommand::new(55, ResponseKind::Short);
+pub const APP_CMD: Command = Command::new(55, ResponseKind::Short);
 /// `ACMD41` — `SD_SEND_OP_COND`: negotiate the operating conditions (R3).
-pub const SD_SEND_OP_COND: SdCommand = SdCommand::new(41, ResponseKind::ShortNoCrc);
+pub const SD_SEND_OP_COND: Command = Command::new(41, ResponseKind::ShortNoCrc);
 /// `ACMD6` — `SET_BUS_WIDTH`: select the card's DAT-line bus width (R1).
-pub const SET_BUS_WIDTH: SdCommand = SdCommand::new(6, ResponseKind::Short);
+pub const SET_BUS_WIDTH: Command = Command::new(6, ResponseKind::Short);
 /// `ACMD51` — `SEND_SCR`: the card returns its 8-byte SCR (R1, reads data).
-pub const SEND_SCR: SdCommand = SdCommand::data(51, ResponseKind::Short);
+pub const SEND_SCR: Command = Command::data(51, ResponseKind::Short);
 
 /// `ACMD6` argument selecting the 4-bit bus width (the 2-bit bus-width
-/// field value `0b10`). The companion controller-side width bit is
-/// [`regs::CONTROL0_DATA_WIDTH_4BIT`].
+/// field value `0b10`). The controller's side is
+/// [`tairix_sdhci::engine::Engine::set_bus_width_4bit`].
 pub const BUS_WIDTH_4BIT_ARG: u32 = 0b10;
 
 /// `CMD8` argument: 2.7–3.6 V supply (`0x1`) plus the `0xAA` check
@@ -314,6 +216,7 @@ pub(crate) fn card_condition(status: u32) -> CardCondition {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tairix_sdhci::regs;
 
     #[test]
     fn command_word_encodes_index_and_response_class() {

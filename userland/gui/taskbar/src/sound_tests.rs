@@ -7,12 +7,13 @@ use tairix_abi::audio::AudioGain;
 use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_audio::volume::permille_of_level;
 use tairix_controls::SelectionState;
-use tairix_geometry::{Point, Scale};
+use tairix_geometry::{Point, Region, Scale};
 use tairix_input::{InputEvent, Key, Modifiers, NamedKey, PointerButton};
 use tairix_theme::Theme;
 
 use super::{OutputState, SoundAction, SoundState, RECORDING_SIGNAL, VOLUME_SIGNAL};
 use crate::input::{TaskbarInput, TaskbarResponse};
+use crate::layout::local_rect;
 use crate::notifications::StatusKind;
 use crate::repaint::TaskbarRepaint;
 use crate::taskbar::{Taskbar, TaskbarConfig};
@@ -283,6 +284,32 @@ fn a_mute_marks_its_box_and_stills_the_level_until_it_is_lifted() {
     );
     let level = permille_of_level(AudioGain::new(-1_200).expect("attenuation"));
     assert_eq!(shown(&bar), (SelectionState::Unselected, level, true));
+}
+
+#[test]
+fn muting_redraws_its_box_and_the_slider_and_nothing_else() {
+    let mut bar = bar();
+    let _ = bar.set_sound(speakers(-1_200, false, true), Scale::ONE);
+    let mut input = TaskbarInput::new();
+    open(&mut input, &mut bar);
+    let layout = bar.sound_layout(Scale::ONE).expect("an open panel");
+    let _ = bar.take_repaint();
+    let _ = press(&mut input, &mut bar, centre(layout.mute));
+    let _ = release(&mut input, &mut bar);
+    let panel = layout.panel;
+    let owed = bar.take_repaint().sound.area(panel.width, panel.height);
+    let slider = local_rect(layout.slider, panel.origin);
+    let mut beyond = owed.clone();
+    beyond.subtract(local_rect(layout.mute, panel.origin));
+    beyond.subtract(slider);
+    assert!(beyond.is_empty(), "nothing but the box and the slider");
+    let mut missed = Region::new();
+    missed.add(slider);
+    missed.subtract_region(&owed);
+    assert!(
+        missed.is_empty(),
+        "the slider muting empties is drawn again"
+    );
 }
 
 #[test]

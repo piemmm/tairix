@@ -17,6 +17,7 @@ use crate::firmware::FirmwareFile;
 use crate::overlay::{
     display_overlay, gpu_overlay, pwm_audio_overlay, DISPLAY_OVERLAY, DISPLAY_OVERLAY_PATH,
     GPU_OVERLAY, GPU_OVERLAY_PATH, JACK_PINS, PWM_AUDIO_OVERLAY, PWM_AUDIO_OVERLAY_PATH,
+    RADIO_PINS,
 };
 use crate::MkimageError;
 
@@ -63,8 +64,8 @@ pub use tairix_drv_fs_arxfs::ROOT_UNLOCK_NAME;
 /// that one answer, so leaving them on frames the console *and* the desktop
 /// in an unusable black border.
 ///
-/// The headphone jack's pins go to PWM1, and the first-party overlay names
-/// that block for its driver; the display overlay enables the nodes the
+/// The headphone jack's pins go to PWM1 and the radio's to the SDIO host,
+/// and the first-party overlay names PWM1 for its driver; the display overlay enables the nodes the
 /// native display engine binds, and the GPU overlay the GPU
 /// ([`crate::overlay`]).
 #[must_use]
@@ -80,6 +81,7 @@ pub fn config_txt(with_armstub: bool, console_baud: u32) -> String {
          init_uart_clock=48000000\n\
          init_uart_baud={console_baud}\n\
          {JACK_PINS}\n\
+         {RADIO_PINS}\n\
          dtoverlay={PWM_AUDIO_OVERLAY}\n\
          dtoverlay={DISPLAY_OVERLAY}\n\
          dtoverlay={GPU_OVERLAY}\n",
@@ -258,7 +260,9 @@ mod tests {
         assert!(config.contains("init_uart_baud=57600"));
         assert!(config.contains("dtoverlay=disable-bt"));
         assert!(config.contains("disable_overscan=1"));
-        assert!(config.contains("gpio=40,41=a0\ndtoverlay=tairix-pwm-audio\n"));
+        assert!(config.contains(
+            "gpio=40,41=a0\ngpio=34=a3,pn\ngpio=35-39=a3,pu\ndtoverlay=tairix-pwm-audio\n"
+        ));
         assert!(config.contains("dtoverlay=tairix-display\n"));
         assert!(config.contains("dtoverlay=tairix-gpu\n"));
         assert!(!config.contains("armstub="));

@@ -13,6 +13,8 @@ publish.workspace = true
 # window manager uses, lifted to `lib/*` so the taskbar reuses it without
 # depending on the window manager.
 tairix-geometry = { path = "../../../lib/geometry", version = "=0.0.0" }
+# A popup's laid-out rows, held without allocating per pointer sample.
+tairix-inline = { path = "../../../lib/inline", version = "=0.0.0" }
 # Shared pointer input-event vocabulary (`PointerButton`/`InputEvent`) — the
 # same device events the window manager routes, lifted to `lib/*` so the
 # taskbar routes them to its regions without depending on the window manager.
@@ -68,6 +70,10 @@ tairix-reclaim = { path = "../../../lib/reclaim", version = "=0.0.0" }
 # audit sink is typed against: the renderer never invents its own
 # logging vocabulary.
 tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
+# The one wording of a network, its name and the wireless service's refusals.
+tairix-wlanclient = { path = "../../../lib/wlanclient", version = "=0.0.0" }
+# What a network whose name mixes scripts is marked with.
+tairix-visible = { path = "../../../lib/visible", version = "=0.0.0" }
 # The bar renderer's host tests draw text, so they inject the shared solid
 # test transport via the `test-util` feature (never a running `fontd`).
 [dev-dependencies]

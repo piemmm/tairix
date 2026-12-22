@@ -25,7 +25,7 @@
 use tairix_abi::display_ipc::{DisplayEvent, DISPLAY_ENDPOINT, DISPLAY_MAX_REQUEST};
 use tairix_abi::driver::display::{Display, OutputMode, RefreshRate};
 use tairix_abi::driver::{sole_framebuffer, DeviceWake};
-use tairix_abi::notice::{Notice, NoticeTopic, NOTICE_PAYLOAD_MAX};
+use tairix_abi::notice::{Notice, NoticeTopic};
 use tairix_abi::seat::DisplayLease;
 use tairix_abi::{CapabilityId, Errno, ProcId, WaitSetOp, WaitSourceKind};
 use tairix_caps::CapabilitySet;
@@ -180,10 +180,7 @@ impl Rendezvous for RtRendezvous {
     /// the kernel refused or a payload that does not decode — which leaves the
     /// configuration to the next edge rather than acting on a guess.
     fn lease(&mut self) -> Option<DisplayLease> {
-        let mut buf = [0u8; NOTICE_PAYLOAD_MAX];
-        let read =
-            usize::try_from(tairix_rt::notice_read(NoticeTopic::DisplayLease, &mut buf)).ok()?;
-        match Notice::decode(NoticeTopic::DisplayLease, buf.get(..read)?) {
+        match tairix_rt::notice(NoticeTopic::DisplayLease) {
             Ok(Notice::DisplayLease(lease)) => Some(lease),
             _ => None,
         }

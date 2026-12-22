@@ -362,11 +362,13 @@ pub const fn reserved_owner(id: u64) -> Option<EndpointOwner> {
         crate::settings_ipc::SETTINGS_ENDPOINT => Account(account::SETTINGSD_UID),
         crate::sound_cue::SOUND_CUE_ENDPOINT => Account(account::SOUNDD_UID),
         crate::thermal_ipc::THERMAL_ENDPOINT => Account(account::THERMALD_UID),
+        crate::wlan::WLAN_ENDPOINT => Account(account::WLAND_UID),
         crate::window_ipc::WINDOW_ENDPOINT
         | crate::notify_ipc::NOTIFY_ENDPOINT
         | crate::switchboard_ipc::SWITCHBOARD_ENDPOINT
         | crate::pinboard_ipc::PINBOARD_ENDPOINT => Seat,
-        crate::driver_store::DRIVER_STORE_ENDPOINT => Kernel,
+        crate::driver_store::DRIVER_STORE_ENDPOINT
+        | crate::driver::firmware::DRIVER_FIRMWARE_ENDPOINT => Kernel,
         crate::service_control::SERVICE_CONTROL_ENDPOINT
         | crate::service_control::SERVICE_ENROL_ENDPOINT
         | crate::service_control::SERVICE_ACTIVATION_ENDPOINT
@@ -399,6 +401,31 @@ const fn owner_by_range(id: u64) -> Option<EndpointOwner> {
         return Some(EndpointOwner::Account(crate::system_account::LOGIN_UID));
     }
     None
+}
+
+/// The unreserved port id a protocol tagged `tag` derives for slot `slot`
+/// of the process `pid`: `pid` takes the 40 bits [`crate::PID_MAX`] spans and
+/// the slot the low byte, so the fields tile the word, no pid reaches the
+/// tag, and each side derives the id from the other's kernel-attested pid.
+/// `slot` is below [`TAGGED_PORT_SLOTS`].
+#[must_use]
+pub const fn tagged_port(tag: u64, pid: u64, slot: u64) -> u64 {
+    tag | ((pid & crate::PID_MAX) << 8) | (slot & (TAGGED_PORT_SLOTS - 1))
+}
+
+/// Slots a [`tagged_port`] numbers: its low byte.
+pub const TAGGED_PORT_SLOTS: u64 = 1 << 8;
+
+/// The bits of a [`tagged_port`] its protocol's tag occupies: those above the
+/// pid.
+pub const TAGGED_PORT_TAG_MASK: u64 = !((crate::PID_MAX << 8) | (TAGGED_PORT_SLOTS - 1));
+
+/// Whether `id` is one of the [`tagged_port`]s of protocol `tag` the process
+/// `pid` derives, whatever its slot: a driver told to send to a port that is
+/// not its caller's own would carry wakes into another's mailbox.
+#[must_use]
+pub const fn is_tagged_port_of(tag: u64, pid: u64, id: u64) -> bool {
+    id & !(TAGGED_PORT_SLOTS - 1) == tagged_port(tag, pid, 0)
 }
 
 /// Whether `id` is a reserved well-known call-endpoint id
@@ -775,6 +802,36 @@ mod tests {
     };
     use crate::{Errno, ABI_VERSION_CURRENT_U16};
 
+    #[test]
+    fn a_tagged_port_keeps_its_slot_out_of_the_pid_and_its_pid_out_of_the_tag() {
+        use super::{tagged_port, TAGGED_PORT_SLOTS};
+        const TAG: u64 = 0x5445_0000_0000_0000;
+        let port = tagged_port(TAG, 0x12_3456_789A, 7);
+        assert_eq!(port & 0xFF, 7);
+        assert_eq!((port >> 8) & crate::PID_MAX, 0x12_3456_789A);
+        assert_eq!(port & !((crate::PID_MAX << 8) | 0xFF), TAG);
+        assert_eq!(
+            tagged_port(TAG, 1, TAGGED_PORT_SLOTS + 2),
+            tagged_port(TAG, 1, 2),
+            "a slot past the byte reaches no pid bit"
+        );
+        assert_eq!(tagged_port(TAG, u64::MAX, 0) & !(crate::PID_MAX << 8), TAG);
+        assert_eq!(port & super::TAGGED_PORT_TAG_MASK, TAG);
+    }
+
+    #[test]
+    fn a_tagged_port_belongs_to_its_own_process_and_protocol_alone() {
+        use super::{is_tagged_port_of, tagged_port, TAGGED_PORT_SLOTS};
+        const TAG: u64 = 0x5445_0000_0000_0000;
+        const OTHER: u64 = 0x5446_0000_0000_0000;
+        for slot in [0, 1, TAGGED_PORT_SLOTS - 1] {
+            assert!(is_tagged_port_of(TAG, 77, tagged_port(TAG, 77, slot)));
+        }
+        assert!(!is_tagged_port_of(TAG, 77, tagged_port(TAG, 78, 0)));
+        assert!(!is_tagged_port_of(TAG, 77, tagged_port(OTHER, 77, 0)));
+        assert!(!is_tagged_port_of(TAG, 77, 0x0A55_0001));
+    }
+
     /// Back-pressure and the sender's own budget wait on the destination's
     /// room, kernel memory on a timer, a gone destination loses nothing, and
     /// every other refusal is final.
@@ -890,6 +947,7 @@ mod tests {
         assert!(is_reserved_endpoint(crate::netshare_ipc::NETSHARE_ENDPOINT));
         assert!(is_reserved_endpoint(crate::sound_cue::SOUND_CUE_ENDPOINT));
         assert!(is_reserved_endpoint(crate::thermal_ipc::THERMAL_ENDPOINT));
+        assert!(is_reserved_endpoint(crate::wlan::WLAN_ENDPOINT));
         assert!(is_reserved_endpoint(
             crate::raid_ipc::RAID_REGISTRY_ENDPOINT
         ));
@@ -963,6 +1021,10 @@ mod tests {
             (
                 crate::netshare_ipc::NETSHARE_ENDPOINT,
                 EndpointOwner::Account(account::SMBFS_UID),
+            ),
+            (
+                crate::wlan::WLAN_ENDPOINT,
+                EndpointOwner::Account(account::WLAND_UID),
             ),
             (
                 crate::elevate::ELEVATE_ENDPOINT_BASE,

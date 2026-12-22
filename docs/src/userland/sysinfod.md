@@ -96,6 +96,7 @@ ledger registry. See [Reported cache ledgers](#reported-cache-ledgers).
 | `GPU_DEVICES`            | none                 | no      | packed `GpuDeviceDescriptor`s       |
 | `SERVICE_STATE`          | none                 | no      | `ServiceStanding`                   |
 | `SERVICE_CLASS`          | none                 | no      | `ServiceClass`                      |
+| `NET_WIRELESS_STATE`     | `CAP_SYSINFO_GLOBAL` | yes     | packed `WlanStatus` records         |
 
 `MEMORY_PRESSURE_BAND` and `MEMORY_TOTAL` are the two ungated, unaudited
 self-regulation reads a process makes about its own resource use: the

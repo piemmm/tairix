@@ -531,6 +531,7 @@ mod tests {
             Ok(tairix_abi::ServiceStanding {
                 enrolment: tairix_abi::ServiceEnrolment::Enabled,
                 state: Some(tairix_abi::ServiceState::Running),
+                incarnation: 1,
             }
             .to_le_bytes()
             .to_vec())
@@ -548,6 +549,7 @@ mod tests {
             let off = tairix_abi::ServiceStanding {
                 enrolment: tairix_abi::ServiceEnrolment::Disabled,
                 state: None,
+                incarnation: 0,
             };
             let members = (class == b"sharing").then_some(("smbd", off));
             let answer = tairix_abi::ServiceClass::of(members)?;

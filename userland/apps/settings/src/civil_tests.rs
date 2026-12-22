@@ -1,13 +1,15 @@
 //! Host tests for the Language & Region choices and the Date & Time readings,
 //! against the fixture store of real zones and regions.
 
+use alloc::string::String;
+
 use tairix_abi::time::Time64;
 use tairix_tz::CivilClock;
 use tairix_wallpaper::{DesktopSettings, RegionCode, ZoneName};
 
 use super::{
-    choose_region, reading, refresh_zone_readings, region_choices, written_example, zone_held,
-    zone_of_row, zone_reading, zone_rows, CivilChoices, ZoneChoice,
+    choose_region, country_at, country_choices, reading, refresh_zone_readings, region_choices,
+    written_example, zone_held, zone_of_row, zone_reading, zone_rows, CivilChoices, ZoneChoice,
 };
 use crate::test_support::zones;
 
@@ -215,4 +217,56 @@ fn the_clock_reads_the_day_the_time_and_the_zone() {
         "New York, United States, EDT (UTC-04:00)"
     );
     assert_eq!(zone_reading(Some(now), &CivilClock::UTC, None), "UTC");
+}
+
+#[test]
+fn the_wifi_countries_are_worldwide_then_every_region_by_name() {
+    let civil = choices();
+    let (labels, at) = country_choices(None, Some(&civil));
+    assert_eq!(
+        labels,
+        [
+            "Worldwide",
+            "India",
+            "Ireland",
+            "United Kingdom",
+            "United States"
+        ]
+    );
+    assert_eq!(at, 0, "no country is worldwide");
+    assert_eq!(country_choices(Some(*b"GB"), Some(&civil)).1, 3);
+    assert_eq!(
+        country_at(0, Some(*b"GB"), Some(&civil)).as_deref(),
+        Some("world")
+    );
+    assert_eq!(country_at(2, None, Some(&civil)).as_deref(), Some("IE"));
+    assert_eq!(
+        country_at(5, None, Some(&civil)),
+        None,
+        "fails closed past the list"
+    );
+}
+
+#[test]
+fn a_held_country_the_store_lacks_is_kept_under_its_own_code() {
+    let civil = choices();
+    let (labels, at) = country_choices(Some(*b"NZ"), Some(&civil));
+    assert_eq!(labels[..2], ["Worldwide", "NZ"]);
+    assert_eq!(at, 1, "opening the pane changes nothing");
+    assert_eq!(
+        country_at(1, Some(*b"NZ"), Some(&civil)).as_deref(),
+        Some("NZ")
+    );
+    assert_eq!(
+        country_at(2, Some(*b"NZ"), Some(&civil)).as_deref(),
+        Some("IN")
+    );
+    let (labels, at) = country_choices(Some(*b"NZ"), None);
+    assert_eq!(
+        (labels, at),
+        (
+            alloc::vec![String::from("Worldwide"), String::from("NZ")],
+            1
+        )
+    );
 }

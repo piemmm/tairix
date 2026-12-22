@@ -183,6 +183,16 @@ pub const SYN_COOKIES_ENGAGED_MESSAGE: &str =
 /// ([`Watch`](tairix_abi::net::SocketRequest::Watch)), recorded at `Info`.
 pub const SOCKET_WATCHED: EventId = EventId(16_031);
 
+/// A NIC driver's channel stopped serving — the driver ended, or the
+/// instance answering is not the one attached — so its interface's link is
+/// down until a driver binds again. Recorded once per loss, at `Warn`.
+pub const CHANNEL_LOST: EventId = EventId(16_032);
+
+/// A returning driver's channel replaced the one its interface had, which
+/// keeps its addresses and checks them again on the new attachment.
+/// Recorded at `Info`.
+pub const CHANNEL_REPLACED: EventId = EventId(16_033);
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -193,8 +203,8 @@ mod tests {
     };
     use super::{BOND_CONFIG_APPLIED, BOND_CONFIG_REFUSED, BOND_DOWN, BOND_FAILOVER, BOND_UP};
     use super::{
-        DELIVERIES_LOST, MULTICAST_FILTER_REFUSED, NOTICE_UNAVAILABLE, SERVICE_UNAVAILABLE,
-        SOCKET_WATCHED, SYN_COOKIES_ENGAGED,
+        CHANNEL_LOST, CHANNEL_REPLACED, DELIVERIES_LOST, MULTICAST_FILTER_REFUSED,
+        NOTICE_UNAVAILABLE, SERVICE_UNAVAILABLE, SOCKET_WATCHED, SYN_COOKIES_ENGAGED,
     };
     use super::{DHCP6_LEASE_ACQUIRED, DHCP6_LEASE_LOST, DHCP_LEASE_ACQUIRED, DHCP_LEASE_LOST};
 
@@ -231,6 +241,9 @@ mod tests {
             SERVICE_UNAVAILABLE,
             NOTICE_UNAVAILABLE,
             DELIVERIES_LOST,
+            SOCKET_WATCHED,
+            CHANNEL_LOST,
+            CHANNEL_REPLACED,
         ] {
             assert!(id.0 >= NETSTACK_RANGE_START && id.0 < NETSTACK_RANGE_END);
         }
@@ -270,6 +283,8 @@ mod tests {
             NOTICE_UNAVAILABLE.0,
             DELIVERIES_LOST.0,
             SOCKET_WATCHED.0,
+            CHANNEL_LOST.0,
+            CHANNEL_REPLACED.0,
         ];
         ids.sort_unstable();
         for w in ids.windows(2) {

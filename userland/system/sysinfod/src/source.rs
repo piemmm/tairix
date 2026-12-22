@@ -29,6 +29,7 @@ use tairix_abi::sysinfo::{
     VolumeIoStatsRecord, VolumeRemovalRecord,
 };
 use tairix_abi::time::Duration64;
+use tairix_abi::wlan::WlanStatus;
 use tairix_abi::{
     CapabilityQuery, Errno, LimitKind, Origin, ProcId, ServiceClass, ServiceStanding,
 };
@@ -483,6 +484,15 @@ pub trait SysinfoSource {
     /// no authority. The source forwards to the `netstack` broker read and
     /// returns the owned list whole; [`crate::serve`] applies the paging.
     fn net_time_servers(&self, caller: &Caller) -> Result<Vec<NetServerAddr>, Errno>;
+
+    /// Return every Wi-Fi radio's status, in the wireless service's order
+    /// (`plans/WIRELESS.md` §4).
+    ///
+    /// Reached only after the `CAP_SYSINFO_GLOBAL` gate has passed: the
+    /// network a machine is joined to and its access point locate it. The
+    /// source asks the wireless service, as the broker it admits to read,
+    /// and returns the owned list whole; [`crate::serve`] applies the paging.
+    fn net_wireless_state(&self, caller: &Caller) -> Result<Vec<WlanStatus>, Errno>;
 
     /// Return the kernel IRQ table: one record per bound interrupt line,
     /// in ascending line order.

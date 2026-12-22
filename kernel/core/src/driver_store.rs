@@ -15,13 +15,14 @@
 //! volume (arxfs on a real installation), it builds a minimal root-backed
 //! VFS (`crate::fs::root_backed_vfs`) and walks [`DRIVER_STORE_PATH`]
 //! through the VFS's-checked per-inode delegation, collecting the
-//! path of every regular file it finds.
+//! path of every bundle's `Run`.
 //!
 //! # What the walk does — and what it deliberately does not
 //!
 //! The walk is *structural path discovery only*. It yields the image path
-//! of each regular file under `/System/Drivers/` (the store tree is
-//! organised `<class>[/<vendor>]/<driver>`); it does **not**
+//! of each bundle under `/System/Drivers/` (the store tree is organised
+//! `<class>[/<vendor>]/<driver>/Run`, a bundle's firmware in a `Firmware/`
+//! directory beside its `Run`, which is no image); it does **not**
 //! read, parse, signature-verify, or otherwise trust a bundle. That is the
 //! load gate's job (`tairix_drvhost::Host::load`), run only when — and
 //! only when — a candidate wins a hardware-tree node.
@@ -47,7 +48,9 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use tairix_abi::appinfo::BundleEntry;
 use tairix_abi::driver::filesystem::{DirVisit, FilesystemRead, FilesystemSecurity, NodeKind};
+use tairix_abi::driver::firmware::FIRMWARE_DIR;
 use tairix_abi::Errno;
 use tairix_caps::CapabilitySet;
 use tairix_kernel_sec::{GroupId, UserId};
@@ -236,7 +239,10 @@ fn walk_dir<F>(
         // The listing carries each entry's structural kind, so the walk
         // never re-resolves a child by path.
         match entry.info.kind {
-            NodeKind::RegularFile => drivers.push(child),
+            NodeKind::RegularFile if name == BundleEntry::Run.as_str() => drivers.push(child),
+            // What a bundle carries beside its `Run` is no image to scan.
+            NodeKind::RegularFile => {}
+            NodeKind::Directory if name == FIRMWARE_DIR => {}
             // A link in the driver store is neither a driver image nor a
             // directory to descend, and following one would let a name
             // outside the signed store decide what gets loaded. Skipped,
@@ -442,22 +448,84 @@ impl DriverImageReader {
     where
         F: FilesystemRead + FilesystemSecurity + ?Sized,
     {
+        self.read_range(
+            fs,
+            store_root,
+            path,
+            MAX_DRIVER_IMAGE_LEN as u64,
+            0,
+            len,
+            buf,
+        )
+        .map(drop)
+    }
+
+    /// Append up to `len` bytes from `offset` of the file at `path`, strictly
+    /// below `store_root` and of at most `max` bytes, to `buf`, answering the
+    /// file's whole size: the one read every store file goes through, a
+    /// driver's firmware with its image.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::read_image`].
+    #[allow(clippy::too_many_arguments)] // The one ranged store read: where, from what, how much, its bound.
+    pub fn read_range<F>(
+        &self,
+        fs: &mut F,
+        store_root: &str,
+        path: &str,
+        max: u64,
+        offset: u64,
+        len: usize,
+        buf: &mut Vec<u8>,
+    ) -> Result<u64, DriverImageError>
+    where
+        F: FilesystemRead + FilesystemSecurity + ?Sized,
+    {
         if !path_within_store(store_root, path) {
             return Err(DriverImageError::OutsideStore);
         }
-
         let caps = CapabilitySet::empty();
         let cred = bootstrap_credentials(&caps);
         let parsed = Path::parse(path)?;
-        self.vfs.read_bounded_via_secured(
+        // Kept, as the store walk keeps it: a link planted in a bundle would
+        // reach a file outside it.
+        Ok(self.vfs.read_bounded_via_secured(
             &cred,
             &parsed,
             fs,
-            MAX_DRIVER_IMAGE_LEN as u64,
+            tairix_abi::fs::FinalLink::Keep,
+            max,
+            offset,
             len,
             buf,
-        )?;
-        Ok(())
+        )?)
+    }
+
+    /// Whether `path`, strictly below `store_root`, is a directory the boot
+    /// identity may list: a bundle's firmware directory, for one.
+    pub fn is_directory<F>(&self, fs: &mut F, store_root: &str, path: &str) -> bool
+    where
+        F: FilesystemRead + FilesystemSecurity + ?Sized,
+    {
+        if !path_within_store(store_root, path) {
+            return false;
+        }
+        let Ok(parsed) = Path::parse(path) else {
+            return false;
+        };
+        let caps = CapabilitySet::empty();
+        let cred = bootstrap_credentials(&caps);
+        self.vfs
+            .list_via_secured(
+                &cred,
+                &parsed,
+                fs,
+                FinalLink::Keep,
+                &mut DirPosition::default(),
+                &mut |_| DirVisit::Stop,
+            )
+            .is_ok()
     }
 }
 

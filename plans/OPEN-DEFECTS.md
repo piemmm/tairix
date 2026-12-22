@@ -67,7 +67,7 @@ FIXED, and CLOSED interchangeably; this table normalises all three to
 | D228 | a grab does not hand the seat back as it found it | a key pressed before a menu chain, the lock or the screensaver takes the keys is released into the grab, so the application that saw the press keeps it held. Needs the grab-entry contract decided first: what the focused surface is told when the seat is taken mid-press. Partial: the pointer half is closed — the drains behind the lock and the screensaver follow the device into the shell's tracked pointer (`track_pointer`), which the window manager adopts on the stream's return, pinned by `the_pointer_follows_the_device_behind_the_screensaver` and `the_pointer_follows_the_device_at_the_lock`. The seat's modifier state already crosses a grab: every keyboard drain goes through `DesktopShell::poll_key`. Noticed fixing `plans/NEW-MENUS.md` D34 |
 | D229 | the seat's pointer and keyboard channels carry no shared order or time | two independent rings in `kernel/core/src/seat.rs`, no per-seat sequence or arrival stamp: the desktop cannot restore their interleaving, so under load keys typed into one window before a click on another reach the window the click focused, and every timed gesture (hold, double-click, key-repeat start) is measured when the desktop processes it — a stalled desktop reads a tap as a hold. Fix: a sequence and arrival stamp per record on the `pointer_read`/`keyboard_read` drain, merged in order by the session. Noticed fixing `plans/NEW-MENUS.md` D34 |
 | D241 | an orderly removal leaves its driver's DMA memory quarantined for the boot | noticed revoking D230's grants; not absorbed — needs an orderly-removal protocol that stops the driver first, or a parent-attested quiesce. See the section |
-| D245 | a re-plugged NIC can be handed no channel | partial — the audio half is closed: the device manager retires a channel whose node left the tree and hands a returning one over again, and the audio service binds a lost device's endpoint anew (`a_vanished_channel_is_retired_and_its_return_is_handed_over`, `a_rebound_channel_replaces_its_lost_device_in_the_slot_it_left`). Interface retirement in `netstack` remains. See the section |
+| D245 | a re-plugged NIC can be handed no channel | fixed — the device manager keys NIC hand-offs by the node a channel was published as, lets a departed device's channel go (`UnbindDriver`) and hands a returning or restarted one over under its interface's name, and `netstack` recognises the device by its own hardware address and moves the interface onto the new channel (`a_device_that_leaves_has_its_channel_let_go`, `a_restarted_drivers_channel_is_handed_over_under_the_same_name`, `a_returning_device_keeps_its_interface_and_checks_it_again`). See the section |
 | D247 | the ports disagree on a partial boot hardware tree | noticed with the devmgr review; not absorbed. See the section |
 | D252 | no oracle can interpret the virtio drivers' tests | noticed fixing D251; not absorbed — the mock peer needs provenance-carrying access. See the section |
 | D261 | an endpoint grant names a numeric id another binding can take | noticed fixing D260; not absorbed — endpoint authority tied to one binding. See the section |
@@ -419,7 +419,7 @@ FIXED, and CLOSED interchangeably; this table normalises all three to
 | D1259 | `SAVER_DISMISSED` carries no cause, so the screensaver vertical's PASS latch cannot tell the typed key from an output change, a backgrounded session or late pointer motion | to fix: a `by` field (input, display off, screen change, background) on the record, the vertical latching `by=input`; pinned by the session record tests |
 | D1260 | the screensaver vertical's tooling repeats what xtask already has: `saver_wheel_pane_to_end` copies `settings_wheel_strip_to_end`, `user_saver_store` spells the account's store by hand rather than through `tairix_users::default_home` and `tairix_appstore::saver_roots`, `plain_root_image` still leaves the encrypted and plaintext arms repeating three statements, `widest_chooser_picture` builds both themes for every saver bundle, and the vertical takes the whole desktop session as a build dependency for four record ids | to fix: one `wheel_to_end` helper, the store from the shared spellings, a protection parameter, the widest picture computed once, and the ids pinned by an xtask unit test |
 | D1263 | translated help documents lag their `en-US` original: 149 of the 936 translations, across 16 bundles, hold a different set of option bullets or description paragraphs — `ls`'s twelve lack its quoting, colour and full sort paragraphs and two options, `fstree`'s a dozen of each — so `man` and `-h` in those locales describe a tool that no longer exists, and nothing checks it | to fix: bring each translation level with `en-US`, then have the help lint compare every translation's sections and option list with the canonical document's, failing on drift; noticed fixing D1261, not absorbed for its size |
-| D1271 | a driver's published channel node outlives it: nothing prunes an ended instance's children, so a restarted driver publishes a second node naming the same endpoint, and the device manager's network and audio binders, which skip an endpoint already handed over, never tell `netstack` or `audiod` about the new instance | found by the cooling work, which copes on its own: `thermald` counts an endpoint once and drives its held line again on every tree change. To fix: retire an ended driver's published children, so its successor's channel arrives as a node the binders hand over |
+| D1271 | a driver's published nodes outlive it: nothing prunes an ended instance's children, so each restart leaves a stale node in the tree beside its successor's, and a bus driver's ended instance leaves its devices' nodes standing | the network binder copes (it takes a device's newest channel as its live one, `a_restarted_drivers_channel_is_handed_over_under_the_same_name`), as `thermald` does. To fix: retire an ended driver's published children in `HwDriverTree::driver_released`, recording each node's publishing admission at `hw_emit_node`, with `hw_remove_node`'s follow-up — grant revocation, DMA quarantine, the console host, seats — on both the exit and the unload paths |
 | D1275 | the miri stage's `tairix-raster` `accel::` target cannot run on an aarch64 host: the module's kernels there are NEON, and miri refuses `llvm.aarch64.neon.ushl.v2i64` on macOS. The enrolment was written for the x86 SSE2 kernels | left unchanged at the user's direction; the NEON kernels' `unsafe` is interpreted on no host |
 | D1276 | `HidDevice::input` lets each of a device's applications decode and deliver a report in turn, so a report one application accepts and a later one finds cut short is answered `Malformed` after part of it reached the seat — untrusted device input applied partially | found by the soak's `fuzz_hid_report` (`a_device_delivers_nothing_from_a_malformed_report_and_holds_nothing_once_let_go`, three records delivered), reproducible with `TAIRIX_FUZZ_SEED=18169028467255749399`. Logged at the user's direction. To fix: check the report against the descriptor's declared length for its report ID (`ReportDescriptor::report_len`) before any application decodes it |
 | D1282 | `lib/path/README.md` says `id::` is refused with `UnsupportedResolver`; the grammar accepts it as a volume-id root (`Root::VolumeId`), as the same README's `root_len` line says | noticed reviewing the 0af3885f1 merge; logged rather than absorbed, by the user's decision for this merge |
@@ -10870,18 +10870,17 @@ only where that is known, and otherwise kept by whoever it serves.
   unpublished or unrouted, since such a function never masters. A virtio-iommu
   is stopped through its MSI-X function mask (`Pci::mask_msix`).
 
-## D245 — a re-plugged NIC can be handed no channel (OPEN)
+## D245 — a re-plugged NIC can be handed no channel — FIXED
 
-The device manager's network binder never forgets a channel endpoint it
-handed over, and a NIC driver takes the first free endpoint id, so a
-re-plugged NIC that reuses one is never handed to the stack. Not absorbed:
-interface retirement in `netstack`, which the binder then drives on removal.
-Its regression test is unplug and replug of one NIC. A NIC driver restarted
-after a failure (D243) publishes its channel anew and reaches the same path.
-The audio half is closed:
-the audio binder retires a channel whose node left the tree and hands a
-returning one over again, and the audio service binds a lost device's
-endpoint anew into the slot it left.
+The device manager's network binder keys each hand-off by the node the channel
+was published as: a device's newest channel is its live one, so a restarted
+driver's channel, published anew under the same device, is handed over under
+the interface's name, and a device that leaves has its channel let go
+(`UnbindDriver`). `netstack` recognises a returning device by its own hardware
+address, whatever its interface has been renamed, moves the interface onto the
+new channel and rejoins; an interface outlives its device, down while it is
+gone. The audio half was closed before: the audio binder retires a channel
+whose node left the tree and hands a returning one over again.
 
 ## D246 — writable-root configuration is not re-read after the root unlocks — FIXED
 

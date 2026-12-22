@@ -99,6 +99,7 @@ pub mod users_admin;
 pub mod volume;
 pub mod waitset;
 pub mod window_ipc;
+pub mod wlan;
 pub mod zone;
 
 #[cfg(feature = "test-util")]
@@ -162,7 +163,7 @@ pub use fs::{
 pub use hwtree::{
     dma_carve_window, snapshot_nodes, DmaCoherence, HwDeviceClass, HwMatchKey, HwMatchKind, HwNode,
     HwProperty, HwRemoveFlags, HwResource, HwResourceKind, HwSelfNode, HwTreeHeader, HwTreeNodes,
-    IommuGroup, IommuReservedWindow, IommuStreams, MsiAllocation, ReservedAccess,
+    IommuGroup, IommuReservedWindow, IommuStreams, IrqQuiesce, MsiAllocation, ReservedAccess,
     HWTREE_VERSION_V1, HW_COMPATIBLE_MAX, HW_NODE_HEADER_LEN, HW_NODE_MAX_MATCH_KEYS,
     HW_NODE_MAX_RESOURCES, HW_NODE_ROOT, HW_NODE_ROOT_ID, HW_VIRTUAL_BUS_COMPATIBLE,
     SIMPLE_FRAMEBUFFER_COMPATIBLE, WINDOW_NAME_MAX,

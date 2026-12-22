@@ -161,8 +161,9 @@ impl<A: RouteAddr, M> RoutingTable<A, M> {
         self.routes.is_empty()
     }
 
-    /// Insert (or replace, for an existing identical prefix) a route.
-    pub fn insert(&mut self, prefix: Prefix<A>, next_hop: Option<A>, metadata: M) {
+    /// Insert (or replace, for an existing identical prefix) a route,
+    /// answering whether it is a prefix the table did not hold.
+    pub fn insert(&mut self, prefix: Prefix<A>, next_hop: Option<A>, metadata: M) -> bool {
         let mut node = 0usize;
         for index in 0..prefix.prefix_len {
             let branch = bit(prefix.addr, index);
@@ -181,10 +182,37 @@ impl<A: RouteAddr, M> RoutingTable<A, M> {
         };
         if let Some(slot) = self.nodes[node].route {
             self.routes[slot as usize] = route;
+            false
         } else {
             let slot = u32::try_from(self.routes.len()).unwrap_or(u32::MAX);
             self.routes.push(route);
             self.nodes[node].route = Some(slot);
+            true
+        }
+    }
+
+    /// The route with exactly this prefix, if one is held.
+    #[must_use]
+    pub fn get(&self, prefix: Prefix<A>) -> Option<&Route<A, M>> {
+        let mut node = 0usize;
+        for index in 0..prefix.prefix_len {
+            node = self.nodes[node].children[bit(prefix.addr, index)]? as usize;
+        }
+        self.nodes[node]
+            .route
+            .map(|slot| &self.routes[slot as usize])
+    }
+
+    /// Keep only the routes `keep` answers true for.
+    pub fn retain(&mut self, mut keep: impl FnMut(&Route<A, M>) -> bool) {
+        let dropped: Vec<Prefix<A>> = self
+            .routes
+            .iter()
+            .filter(|route| !keep(route))
+            .map(|route| route.prefix)
+            .collect();
+        for prefix in dropped {
+            self.remove(prefix);
         }
     }
 
@@ -441,6 +469,11 @@ impl PathMtuCache {
             capacity,
             lifetime,
         }
+    }
+
+    /// Forget every learned value: the link may now lead elsewhere.
+    pub fn clear(&mut self) {
+        self.entries.clear();
     }
 
     /// The path MTU to use for `destination`: the learned value, or

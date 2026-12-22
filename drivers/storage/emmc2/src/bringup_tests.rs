@@ -14,8 +14,9 @@ use alloc::vec::Vec;
 use super::*;
 use crate::bus::Rung;
 use crate::mock::{MockSdhci, ModelHost, RailEvent, STORE_BLOCKS};
-use crate::trace::{Trace, WaitEnd};
+use crate::trace::Trace;
 use tairix_abi::driver::block::Block;
+use tairix_sdhci::host::{Note, WaitEnd};
 
 /// Bring `mock` up with the board's supplies wired.
 fn open_uhs(mock: MockSdhci) -> Result<Emmc2<ModelHost>, BringUpFault> {
@@ -433,13 +434,13 @@ fn the_link_names_each_mode_distinctly() {
 /// wanted, the value it last read, its parks and why it ended.
 fn failed_wait(traces: &[Trace]) -> Option<(usize, u32, u32, u32, WaitEnd)> {
     traces.iter().find_map(|t| match *t {
-        Trace::WaitFailed {
+        Trace::Host(Note::WaitFailed {
             register,
             wanted,
             value,
             waits,
             end,
-        } => Some((register, wanted, value, waits, end)),
+        }) => Some((register, wanted, value, waits, end)),
         _ => None,
     })
 }
@@ -487,12 +488,12 @@ fn a_bring_up_traces_each_step_from_the_reset_to_the_link() {
     assert_eq!(steps, expected);
     assert_eq!(traces.last(), Some(&Trace::Ready(dev.link())));
 
-    assert!(traces.contains(&Trace::Controller {
+    assert!(traces.contains(&Trace::Host(Note::Controller {
         version: host.version,
         caps: host.caps,
         caps1: host.caps1,
         max_current: host.max_current,
-    }));
+    })));
     assert!(traces.contains(&Trace::BaseClock {
         hz: 100_000_000,
         from_board: false,
@@ -500,7 +501,7 @@ fn a_bring_up_traces_each_step_from_the_reset_to_the_link() {
     let clocks: Vec<u32> = traces
         .iter()
         .filter_map(|t| match *t {
-            Trace::Clock { hz, .. } => Some(hz),
+            Trace::Host(Note::Clock { hz, .. }) => Some(hz),
             _ => None,
         })
         .collect();
@@ -527,14 +528,14 @@ fn a_bring_up_traces_each_step_from_the_reset_to_the_link() {
     let issued: Vec<u8> = traces
         .iter()
         .filter_map(|t| match *t {
-            Trace::Command { index, .. } => Some(index),
+            Trace::Host(Note::Command { index, .. }) => Some(index),
             _ => None,
         })
         .collect();
     let answered: Vec<u8> = traces
         .iter()
         .filter_map(|t| match *t {
-            Trace::Response { index, .. } => Some(index),
+            Trace::Host(Note::Response { index, .. }) => Some(index),
             _ => None,
         })
         .collect();
@@ -586,21 +587,21 @@ fn a_register_that_never_settles_traces_its_last_value() {
     let mut dev =
         Emmc2::open_with_budget(ModelHost::new(MockSdhci::healthy(7)), Board::default(), 8)
             .expect("bring-up");
-    dev.host.card_mut().lines_stuck = true;
-    dev.host.card_mut().error_on_index = Some(17);
+    dev.host_mut().card_mut().lines_stuck = true;
+    dev.host_mut().card_mut().error_on_index = Some(17);
     let mut block = [0u8; BLOCK_SIZE as usize];
     assert!(dev.read_blocks(0, &mut block).is_err());
     let lines = regs::CONTROL1_SRST_CMD | regs::CONTROL1_SRST_DATA;
     let card = dev.host().card();
     let traces = card.traces.borrow();
     let reset = traces.iter().find_map(|t| match *t {
-        Trace::WaitFailed {
+        Trace::Host(Note::WaitFailed {
             register: regs::REG_CONTROL1,
             wanted,
             value,
             waits,
             end,
-        } => Some((wanted, value & lines, waits, end)),
+        }) => Some((wanted, value & lines, waits, end)),
         _ => None,
     });
     assert_eq!(reset, Some((lines, lines, 0, WaitEnd::Budget)));

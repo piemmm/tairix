@@ -299,7 +299,10 @@ fn all_of_127_8_is_local_only_while_the_loopback_interface_is_present() {
 #[test]
 fn the_loopback_queue_drops_and_counts_what_it_cannot_hold() {
     let mut stack = stack_with_loopback();
-    let frame = || TxFrame::plain(vec![0u8; 64 << 10]);
+    let frame = || TxFrame {
+        bytes: vec![0u8; 64 << 10],
+        ..TxFrame::default()
+    };
     let held = LOOPBACK_QUEUE_BYTES / (64 << 10);
     stack.queue_loopback((0..=held).map(|_| frame()).collect());
     let lo = stack

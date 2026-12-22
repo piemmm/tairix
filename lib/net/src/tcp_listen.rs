@@ -86,13 +86,14 @@ pub struct Connection {
     pub tcb: Tcb,
 }
 
-/// An injected keyed-MAC seam for stateless SYN cookies.
+/// An injected keyed-MAC seam: what a passive open's unpredictable values —
+/// its ISN, its SYN cookie, its timestamp offset — are derived from.
 ///
 /// The engine never hand-rolls cryptography: it asks the caller for a keyed MAC
 /// over the connection identity `tuple` and the rotating `counter`. `netstack`
 /// backs this with `lib/crypto` over a per-boot secret drawn from the platform
-/// RNG; tests inject a deterministic MAC. Only the low 24 bits of the result
-/// are used.
+/// RNG; tests inject a deterministic MAC. A cookie uses the low 24 bits of the
+/// result, a timestamp offset all 32.
 pub trait CookieSecret {
     /// A keyed MAC over `tuple` and `counter`. Must be deterministic for a
     /// given `(tuple, counter)` within the secret's lifetime.
@@ -203,6 +204,8 @@ pub struct ListenerStats {
 /// One half-open (SYN-RECEIVED) connection held with full state.
 struct HalfOpen {
     peer: Peer,
+    /// The local address the SYN reached, which every segment answers from.
+    local: IpAddr,
     tcb: Tcb,
     /// Absolute expiry deadline, in nanoseconds (`crate::timeutil`).
     expires: u128,
@@ -327,10 +330,11 @@ impl Listener {
     /// Advance every half-open connection's timers: retransmit an owed
     /// SYN-ACK and expire connections whose client never completed the
     /// handshake, freeing their backlog slot. Drives no accepted connection
-    /// (the caller owns those once dequeued).
+    /// (the caller owns those once dequeued). Each segment is handed out with
+    /// its peer and the local address it leaves from.
     pub fn advance<F>(&mut self, now: Duration64, mut emit: F)
     where
-        F: FnMut(Peer, OutSegment<'_>) -> bool,
+        F: FnMut(Peer, IpAddr, OutSegment<'_>) -> bool,
     {
         let now_ns = nanos(now);
         let mut index = 0;
@@ -340,11 +344,11 @@ impl Listener {
                 self.stats.half_open_expired += 1;
                 continue;
             }
-            let peer = self.half_open[index].peer;
+            let HalfOpen { peer, local, .. } = self.half_open[index];
             self.half_open[index].tcb.advance(now);
             self.half_open[index]
                 .tcb
-                .poll_transmit(now, |out| emit(peer, out));
+                .poll_transmit(now, |out| emit(peer, local, out));
             index += 1;
         }
     }
@@ -458,11 +462,16 @@ impl Listener {
             let tuple = cookie_tuple(local, self.local_port, peer);
             let mss_idx = mss_index(seg.options.mss.unwrap_or(DEFAULT_COOKIE_MSS));
             let iss = encode_cookie(secret.mac(&tuple, counter), counter, mss_idx);
-            let mut tcb = Tcb::listen(self.cfg.template, self.local_port, peer.port, iss);
+            let config = TcpConfig {
+                timestamp_offset: timestamp_offset(secret, &tuple, counter),
+                ..self.cfg.template
+            };
+            let mut tcb = Tcb::listen(config, self.local_port, peer.port, iss);
             tcb.on_segment(seg, Ecn::NotEct, now);
             tcb.poll_transmit(now, |out| emit(peer, out));
             self.half_open.push(HalfOpen {
                 peer,
+                local,
                 tcb,
                 expires: nanos(now).saturating_add(nanos(self.cfg.half_open_timeout)),
             });
@@ -669,12 +678,32 @@ fn ip_octets(ip: IpAddr) -> [u8; 16] {
     }
 }
 
+/// Bytes of a connection identity as [`cookie_tuple`] spells it.
+const COOKIE_TUPLE_LEN: usize = 36 + IF_NAME_LEN;
+
+/// The tag that keeps a timestamp offset's MAC input apart from a cookie's.
+const TIMESTAMP_TAG: u8 = b'T';
+
+/// The offset a passive open's timestamps start from, drawn from the keyed MAC
+/// over the connection's identity as its ISN is, under a tag of its own so the
+/// two are unrelated.
+fn timestamp_offset(
+    secret: &dyn CookieSecret,
+    tuple: &[u8; COOKIE_TUPLE_LEN],
+    counter: u32,
+) -> u32 {
+    let mut input = [0u8; COOKIE_TUPLE_LEN + 1];
+    input[..COOKIE_TUPLE_LEN].copy_from_slice(tuple);
+    input[COOKIE_TUPLE_LEN] = TIMESTAMP_TAG;
+    secret.mac(&input, counter)
+}
+
 /// The connection-identity bytes the cookie MAC is computed over: both
 /// addresses, both ports, and the peer's link. Distinct peers yield distinct
 /// tuples, so a cookie minted for one connection never validates for
 /// another — nor on another link.
-fn cookie_tuple(local: IpAddr, local_port: u16, peer: Peer) -> [u8; 36 + IF_NAME_LEN] {
-    let mut t = [0u8; 36 + IF_NAME_LEN];
+fn cookie_tuple(local: IpAddr, local_port: u16, peer: Peer) -> [u8; COOKIE_TUPLE_LEN] {
+    let mut t = [0u8; COOKIE_TUPLE_LEN];
     t[..16].copy_from_slice(&ip_octets(local));
     t[16..32].copy_from_slice(&ip_octets(peer.addr));
     t[32..34].copy_from_slice(&local_port.to_be_bytes());

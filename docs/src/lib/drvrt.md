@@ -95,7 +95,10 @@ and parks on, and `link_address()` the firmware-published link-layer address a
 network node carried (`HwResourceKind::LinkAddress`) — a NIC whose factory MAC
 is not readable from its own registers, such as the BCM2711's GENET, learns it
 here rather than inventing one. Both report `None` when the node granted none,
-so a driver refuses rather than guessing.
+so a driver refuses rather than guessing. A device that names no address at
+all is given one by its driver: `local_link_address()` draws a locally
+administered individual address from the kernel's randomness, the one rule
+every such driver shares.
 
 - **`DriverHost`** — reports the load-time capability set
   (`has_capability`), `DriverKind::UserSpace`, and hands its own `MmioMapper`
@@ -181,7 +184,11 @@ every supplier needs is defined here once:
   timeout to the supplier's deadline, so the core sleeps until it, and a
   deadline that has come is run before the next wait, so a stream of calls
   cannot starve it. The room members the supplier asks for join the same wait
-  set, and a pause it owes for kernel memory shortens the timeout. A driver logs its readiness
+  set, and a pause it owes for kernel memory shortens the timeout. A wait set
+  that answers `Silenced` sends the loop to each interrupt line in turn, so
+  the supplier is told whose device the kernel silenced on a line it shares
+  with a kernel service (`silenced`, which by default ends the service) and
+  given any fire taken in asking. A driver logs its readiness
   between the two, so readiness means bound. `serve::log_event` and
   `serve::instance_field` write its records.
 - **`serve::DeviceChannel`** is a device channel — an endpoint the driver
@@ -193,16 +200,19 @@ every supplier needs is defined here once:
   goes unserved — leaves nothing bound for a caller to wait on. Where other
   principals hold that capability too, the
   protocol's own loop admits its callers: the network channel answers the
-  network stack alone. **`serve::publish_channel`** then publishes the
-  channel node naming it, with whatever facts it states, so the service finds
-  the channel in the tree only once it serves, and settles the driver's node:
-  the channel is the one child a channel-serving driver publishes, and the
-  device manager holds the boot's settling until each publishing driver has
-  settled. Each answers why it was refused, the kernel's refusal as the
-  kernel gave it, so a driver that ends or goes unserved over one states why.
-  The audio, network and GPU channels, the GPIO header and every temperature
-  sensor bind and publish through these two. A consumer finds the channel
-  with `HwNode::channel_endpoint`.
+  network stack alone. **`serve::publish_channels`** then publishes the
+  node of every channel the device serves (`serve::ChannelNode`: its class,
+  `compatible`, endpoint and facts), so a service finds a channel in the tree
+  only once it serves, and settles the driver's node once all of them are
+  there: the device manager reads a device's channels only after its driver
+  settles, so it never sees a radio with only its frames, and holds the
+  boot's settling until each publishing driver has settled.
+  **`serve::publish_channel`** is the same for a device with one channel.
+  Each answers why it was refused, the kernel's refusal as the kernel gave
+  it, so a driver that ends or goes unserved over one states why. The audio,
+  network, wireless and GPU channels, the GPIO header and every temperature
+  sensor bind and publish through these. A consumer finds the channel with
+  `HwNode::channel_endpoint`.
 - **`serve::thermal_sensor`** serves a `ThermalSensor` on its node's sensor
   channel for the life of the driver, as `serve::rtc` serves a clock chip.
 - **`testkit`**, behind the `test-support` feature, is the kernel a
@@ -222,10 +232,12 @@ regardless (§5.4).
 
 ## Fail-closed and nearly allocation-free
 
-`no_std`, and the grant table is a fixed `MAX_GRANTS` array. The one thing the
-host allocates is the record a DMA carve's free goes through — the grant it was
+`no_std`, and the grant table is a fixed `MAX_GRANTS` array. The host
+allocates the record a DMA carve's free goes through — the grant it was
 carved under and the `DmaRelease` seam — made once and shared by every slab
-carved, each holding a strong reference. A slab therefore reaches nothing of
+carved, each holding a strong reference; and a firmware file a driver reads
+whole (`read_firmware`), with one reply buffer for its chunks, each reserved
+fallibly. A slab therefore reaches nothing of
 the host that carved it: the host may be moved, borrowed mutably or dropped,
 and the slab dropped on another thread, and its free still goes out once. A
 missing capability, an unmappable request, a window no grant covers, an
@@ -235,6 +247,18 @@ frees itself on drop through `dma_free`, so a running driver's footprint stays
 bounded; a driver drops a slab only once its device can no longer reach it, and
 one it cannot prove released is withheld (`DmaSlab::withhold`) and stays mapped
 until the driver exits, when the kernel quarantines it (`LiveSpace::drop`).
+
+## Firmware
+
+`RtDriverHost::read_firmware(pin)` reads a file of the bundle the driver was
+loaded from, a chunk at a time over the kernel's firmware endpoint, and holds
+it to its `FirmwarePin`: an answer giving another file size, or a whole file
+of another SHA-256, is refused `SignatureInvalid`, a short answer `BadMagic`.
+A pin of no bytes or past `FIRMWARE_FILE_MAX` is refused before any call.
+The store's refusals keep their meaning — `PermissionDenied` for a driver it
+loaded with no firmware, `NotFound` for a file the bundle lacks — and any
+other folds to `DeviceFault`, the mapping every service call the host makes
+shares (`docs/src/drivers/host.md`).
 
 ## Testing seam
 

@@ -12,14 +12,18 @@
 //! one per sample.
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use tairix_abi::elevate::ElevateWords;
 use tairix_abi::font_ipc::FamilyEntry;
 use tairix_abi::net_ipc::NetServerAddr;
+use tairix_abi::notice::WirelessMoves;
 use tairix_abi::users_admin::SmbSignInState;
-use tairix_abi::window_ipc::{PreviewSubject, SystemTask};
+use tairix_abi::window_ipc::{AlertOutcome, AlertSpec, PreviewSubject, SystemTask};
+use tairix_abi::wlan::NetworkKey;
 use tairix_abi::zone::ZoneName;
 use tairix_abi::{BundleId, Errno, ServiceClass};
 use tairix_browse::FilerPreferences;
@@ -39,9 +43,10 @@ use tairix_theme::{CursorSetId, Fonts, Grounds, Theme};
 use tairix_tz::ZoneInfo;
 use tairix_users::Salt;
 use tairix_wallpaper::{ApplyOutcome, CatalogItem, DesktopSettings, ScreensaverChoice};
+use tairix_wlanclient::trip::{Alert, Answer, Command, Desk, Job, Reads};
 
 use crate::accounts::{AccountApply, AccountFacts, AccountTool, Derived, PasswordJob, Roster};
-use crate::body::{self, Body};
+use crate::body::{self, Body, Carried};
 use crate::civil::CivilChoices;
 use crate::effects::{EffectsAsk, EffectsReading};
 use crate::facts::MachineFacts;
@@ -61,6 +66,7 @@ use crate::services::ServicesKnown;
 use crate::sharing::{ShareReading, SharesKnown};
 use crate::sound::SoundReading;
 use crate::volumes::VolumeReading;
+use crate::wifi::{self, WifiAsk, WifiReading};
 use tairix_audio::stream::DeviceControl;
 
 /// The trail's leading crumb: the surface itself, and — once the strip is
@@ -348,6 +354,11 @@ pub enum ShellOutcome {
     /// The reader changed one of their sound choices, or asked to choose a
     /// sound's file: the session is to be asked.
     Effects(EffectsAsk),
+    /// The reader asked to forget a remembered Wi-Fi network: the caller
+    /// puts [`Shell::forget_question`] to them and hands back the alert it
+    /// raised through [`Shell::forget_asked`], then its answer through
+    /// [`Shell::alert_closed`].
+    ForgetWifi(NetworkKey),
 }
 
 impl ShellOutcome {
@@ -381,7 +392,8 @@ impl ShellOutcome {
             | Self::PickFolder
             | Self::PreviewScreensaver(_)
             | Self::Sound { .. }
-            | Self::Effects(_) => None,
+            | Self::Effects(_)
+            | Self::ForgetWifi(_) => None,
         }
     }
 }
@@ -468,6 +480,20 @@ pub struct Shell {
     notify_sources: Option<Vec<BundleId>>,
     /// What the audio service answered.
     sound: Option<SoundReading>,
+    /// What the wireless service last answered, shared with the form.
+    wifi: Option<Rc<WifiReading>>,
+    /// The Wi-Fi pane's round trips: what is owed, whether one is out, and
+    /// the join it follows.
+    wifi_desk: Desk,
+    /// A scan of the radio the Wi-Fi pane shows is owed once its radio is
+    /// known: the pane has come on show.
+    wifi_scan: bool,
+    /// What the user is to read of the wireless service, for the caller to
+    /// raise.
+    wifi_alerts: VecDeque<Alert>,
+    /// The question put before a remembered network is forgotten: the alert
+    /// it stands in, once the caller has raised it.
+    forgetting: Option<(u64, NetworkKey)>,
     /// What the cooling service answered.
     cooling: Cooling,
     /// The board, which decides the categories only some boards show.
@@ -576,6 +602,11 @@ impl Shell {
             accounts: AccountFacts::default(),
             notify_sources: None,
             sound: None,
+            wifi: None,
+            wifi_desk: Desk::new(),
+            wifi_scan: false,
+            wifi_alerts: VecDeque::new(),
+            forgetting: None,
             cooling: Cooling::Unread,
             board,
             effects: None,
@@ -619,7 +650,11 @@ impl Shell {
     /// process, so they are kept for its life as the store is.
     pub fn adopt_zones(&mut self, zones: Option<&'static ZoneInfo<'static>>) {
         self.civil = zones.map(|zones| &*Box::leak(Box::new(CivilChoices::of(zones))));
-        let reads = self.states_facts() || self.body.composition() == Some(Composition::Language);
+        let reads = self.states_facts()
+            || self
+                .body
+                .composition()
+                .is_some_and(Composition::reads_regions);
         if reads {
             self.restate_body();
         }
@@ -1464,6 +1499,156 @@ impl Shell {
         }
     }
 
+    /// Whether the pane on show is the Wi-Fi pane.
+    fn states_wifi(&self) -> bool {
+        self.body.composition() == Some(Composition::WiFi)
+    }
+
+    /// The wireless service's counts moved to `moves`: read again what moved
+    /// — everything where they could not be read — if the pane that shows it
+    /// is on show.
+    pub fn wifi_moved(&mut self, moves: Option<WirelessMoves>) {
+        if self.states_wifi() {
+            self.wifi_desk.moved(moves);
+        }
+    }
+
+    /// The round trip to the wireless service to start, if one is owed and
+    /// none is out: what the reader asked, then the pane's readings.
+    pub fn wifi_job(&mut self) -> Option<Job> {
+        let reads = self.wifi_reads();
+        self.wifi_desk.next_job(reads)
+    }
+
+    /// The round trip carrying the Wi-Fi commands still owed as the program
+    /// ends.
+    pub fn wifi_owed_job(&mut self) -> Option<Job> {
+        let reads = self.wifi_reads();
+        self.wifi_desk.owed_job(reads)
+    }
+
+    /// What a Wi-Fi round trip reads after its commands.
+    fn wifi_reads(&self) -> Reads {
+        Reads {
+            networks: self.body.form().and_then(Form::wifi_radio),
+            known: true,
+        }
+    }
+
+    /// What a round trip landing as the program ends asks the reader to
+    /// read, with no window left to show it.
+    pub fn wifi_landed(&mut self, mut answer: Answer) -> Vec<Alert> {
+        self.wifi_desk.landed(&mut answer).collect()
+    }
+
+    /// Adopt a landed round trip to the wireless service, reporting into
+    /// `damage` what it moved on the pane on show. A refusal or a failed join
+    /// is held for the caller to raise; one landing mid-gesture waits for the
+    /// reader to let go.
+    pub fn adopt_wifi(
+        &mut self,
+        mut answer: Answer,
+        seat: (Rect, Scale, &Theme),
+        damage: &mut Region,
+    ) {
+        self.wifi_alerts.extend(self.wifi_desk.landed(&mut answer));
+        let mut reading = Rc::new(WifiReading::of(answer));
+        // What was asked after this trip set out is shown until the trip
+        // carrying it lands, so a change never flips back and forth.
+        for command in self.wifi_desk.owed() {
+            WifiReading::apply(&mut reading, command);
+        }
+        self.wifi = Some(reading);
+        if !self.states_wifi() {
+            return;
+        }
+        if self.body.mid_gesture() {
+            self.deferred = true;
+            return;
+        }
+        self.restate_wifi(seat, damage);
+    }
+
+    /// Bring the Wi-Fi pane's rows in line with the wireless service's
+    /// reading, and ask for the scan owed since it came on show once its
+    /// radio is known to be on.
+    fn restate_wifi(&mut self, seat: (Rect, Scale, &Theme), damage: &mut Region) {
+        let reading = self.wifi.clone();
+        self.restate_form(seat, damage, |form, spot, drew| {
+            form.adopt_wifi(reading.as_ref(), spot, drew);
+        });
+        let shown = self
+            .wifi
+            .as_ref()
+            .zip(self.body.form())
+            .and_then(|(reading, form)| reading.radio_on(form.wifi_radio()?));
+        if let Some((iface, on)) = shown.filter(|_| self.wifi_scan) {
+            self.wifi_scan = false;
+            if on {
+                self.wifi_desk.ask(Command::Scan(iface));
+            }
+        }
+    }
+
+    /// What the user is to read of the wireless service, taken once.
+    pub fn take_wifi_alert(&mut self) -> Option<Alert> {
+        self.wifi_alerts.pop_front()
+    }
+
+    /// Carry out `ask`: a command for the wireless service, or the question
+    /// put before a network is forgotten.
+    fn wifi_asked(&mut self, ask: WifiAsk) -> ShellOutcome {
+        let command = match ask {
+            WifiAsk::Join => self
+                .body
+                .form_mut()
+                .and_then(Form::take_wifi_join)
+                .map(Command::Join),
+            WifiAsk::Forget(network) => return ShellOutcome::ForgetWifi(network),
+            other => other.command(),
+        };
+        if let Some(command) = command {
+            // Every pane built from the reading held until the next lands,
+            // or restated from it after a gesture, shows the change too.
+            if let Some(reading) = self.wifi.as_mut() {
+                WifiReading::apply(reading, &command);
+            }
+            self.wifi_desk.ask(command);
+        }
+        ShellOutcome::Changed
+    }
+
+    /// The caller raised the question about forgetting `network` as alert
+    /// `alert_id`.
+    pub fn forget_asked(&mut self, alert_id: u64, network: NetworkKey) {
+        self.forgetting = Some((alert_id, network));
+    }
+
+    /// The question put before `network` is forgotten.
+    #[must_use]
+    pub fn forget_question(network: &NetworkKey) -> Option<AlertSpec> {
+        wifi::forget_question(network)
+    }
+
+    /// Alert `alert_id` was answered `outcome`, answering whether it was the
+    /// question about forgetting a network: chosen to forget, it is.
+    pub fn alert_closed(&mut self, alert_id: u64, outcome: AlertOutcome) -> bool {
+        match self.forgetting {
+            Some((asked, network)) if asked == alert_id => {
+                self.forgetting = None;
+                if outcome
+                    == (AlertOutcome::Chosen {
+                        index: wifi::FORGET_ANSWER,
+                    })
+                {
+                    self.wifi_desk.ask(Command::Forget(network));
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Adopt the reading of the pane on show that landed mid-gesture, once
     /// the reader has let go, reporting what it moved.
     fn adopt_deferred(&mut self, seat: (Rect, Scale, &Theme), damage: &mut Region) {
@@ -1481,6 +1666,9 @@ impl Shell {
         }
         if self.states_services() {
             self.restate_services(false);
+        }
+        if self.states_wifi() {
+            self.restate_wifi(seat, damage);
         }
         let (sound, effects) = (self.states_sound(), self.states_effects());
         let machine = self.body.stages_machine_settings();
@@ -1846,6 +2034,7 @@ impl Shell {
                 ShellOutcome::Changed
             }
             FormOutcome::Service { name, on } => self.ask_service(&name, on),
+            FormOutcome::Wifi(ask) => self.wifi_asked(ask),
             FormOutcome::PickFolder => ShellOutcome::PickFolder,
             FormOutcome::ShowAccounts => self.ask_roster(),
             FormOutcome::OpenPane(name) => {
@@ -1888,12 +2077,56 @@ impl Shell {
         }
     }
 
+    /// The body the pane on show draws, built from every reading held and the
+    /// `edits` a pane built again carries.
+    fn body_of(&self, edits: &Carried) -> Body {
+        let answered = body::Answered {
+            settings: &self.settings,
+            files: self.files.as_ref(),
+            cursor_sets: &self.cursor_sets,
+            catalog: &self.catalog,
+            savers: &self.savers,
+            text: self.text.as_ref(),
+            output: self.output,
+            civil: self.civil,
+            machine_zone: self.machine_zone,
+            volumes: self.volumes.as_deref(),
+            shares: &self.shares,
+            services: &self.services,
+            config: self.config.as_ref(),
+            machine: &self.machine,
+            network: &self.network,
+            staged: &edits.interfaces,
+            accounts: &self.accounts,
+            staged_accounts: &edits.accounts,
+            sharing: fileshare::Held {
+                doc: &self.shares_doc,
+                edits: &edits.shares,
+                sign_in: edits.sign_in,
+                machine: self.machine.hostname(),
+            },
+            notify_sources: self.notify_sources.as_deref(),
+            sound: self.sound.as_ref(),
+            wifi: self.wifi.as_ref(),
+            wifi_view: &edits.wifi_view,
+            cooling: &self.cooling,
+            effects: self.effects.as_ref(),
+            lock_refusal: self.lock_refusal,
+            preview_refusal: self.preview_refusal,
+        };
+        match self.location.rows() {
+            Some((_, pane)) => Body::of(pane, &answered),
+            None => Body::Statement,
+        }
+    }
+
     /// Build what the pane on show draws.
     fn restate_body(&mut self) {
         let faced = self.states_facts();
         let listed = self.lists_volumes();
         let resolved = self.states_resolvers();
         let sounded = self.states_sound();
+        let radioed = self.states_wifi();
         let effected = self.states_effects();
         let cooled = self.states_cooling();
         let serviced = self.states_services();
@@ -1917,46 +2150,10 @@ impl Shell {
         let rostered = self.states_accounts();
         let listed_sources = self.lists_notify_sources();
         let saved = self.states_savers();
-        let staged = self.body.staged().to_vec();
-        let staged_accounts = self.body.staged_accounts().to_vec();
-        let staged_shares = self.body.staged_shares().to_vec();
-        let staged_sign_in = self.body.staged_sign_in();
-        let answered = body::Answered {
-            settings: &self.settings,
-            files: self.files.as_ref(),
-            cursor_sets: &self.cursor_sets,
-            catalog: &self.catalog,
-            savers: &self.savers,
-            text: self.text.as_ref(),
-            output: self.output,
-            civil: self.civil,
-            machine_zone: self.machine_zone,
-            volumes: self.volumes.as_deref(),
-            shares: &self.shares,
-            services: &self.services,
-            config: self.config.as_ref(),
-            machine: &self.machine,
-            network: &self.network,
-            staged: &staged,
-            accounts: &self.accounts,
-            staged_accounts: &staged_accounts,
-            sharing: fileshare::Held {
-                doc: &self.shares_doc,
-                edits: &staged_shares,
-                sign_in: staged_sign_in,
-                machine: self.machine.hostname(),
-            },
-            notify_sources: self.notify_sources.as_deref(),
-            sound: self.sound.as_ref(),
-            cooling: &self.cooling,
-            effects: self.effects.as_ref(),
-            lock_refusal: self.lock_refusal,
-            preview_refusal: self.preview_refusal,
-        };
-        self.body = match self.location.rows() {
-            Some((_, pane)) => Body::of(pane, &answered),
-            None => Body::Statement,
-        };
+        let mut edits = self.body.take_carried();
+        self.body = self.body_of(&edits);
+        self.body
+            .restore_secrets(core::mem::take(&mut edits.secrets));
         // Built from every reading held, so none is waiting any longer.
         self.deferred = false;
         // Asked for when the pane that lists them *comes* on show, so the
@@ -1980,6 +2177,13 @@ impl Shell {
         // terminal — so it is re-read whenever the pane comes on show.
         if !sounded && self.states_sound() {
             self.wanted.arm(Reading::Sound);
+        }
+        // The radios move under other hands — the icon bar, the `wifi`
+        // command, the service's own scans — so they are read as the pane
+        // comes on show, and what is in range looked for afresh.
+        if !radioed && self.states_wifi() {
+            self.wifi_desk.refresh();
+            self.wifi_scan = true;
         }
         // Started and stopped by other hands too, so read as the pane comes
         // on show.
@@ -4285,6 +4489,7 @@ fn outcome_of(acted: FormOutcome) -> ShellOutcome {
         | FormOutcome::Effects { ask: None, .. }
         | FormOutcome::ReadShares
         | FormOutcome::Service { .. }
+        | FormOutcome::Wifi(_)
         | FormOutcome::OpenPane(_)
         | FormOutcome::PickFolder
         | FormOutcome::ShowAccounts => ShellOutcome::Changed,

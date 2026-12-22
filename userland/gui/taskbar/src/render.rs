@@ -71,7 +71,7 @@ use tairix_controls::{
 use tairix_font::BitmapFont;
 use tairix_geometry::{to_i32, Point, Rect, Scale};
 use tairix_hash::BuildFastHash;
-use tairix_icon::{IconArtwork, IconKind, IconPicture, IconRequest, IconSet};
+use tairix_icon::{IconArtwork, IconKind, IconPicture, IconRequest, IconSet, NoArtwork};
 use tairix_log::Sink;
 use tairix_raster::{Color, Surface};
 use tairix_reclaim::{
@@ -80,13 +80,16 @@ use tairix_reclaim::{
 use tairix_theme::Palette;
 
 use crate::clock::{ClockFaces, ClockLines};
-use crate::layout::{local_rect, BarLayout};
+use crate::layout::{local_rect, BarLayout, NotificationsLayout, ReadoutLayout};
 use crate::library::{
     chrome_panel, folder_label, footer_font, ItemAt, LibraryItem, LibraryLayout, LibraryPopup,
     SectionKind,
 };
 use crate::notifications::{NotificationArea, NotifySeverity, TransientNotification};
+use crate::picker::PickerLayout;
+use crate::sound::SoundPanelLayout;
 use crate::taskbar::Taskbar;
+use crate::wifi::WifiPanelLayout;
 
 /// Padding in pixels between a notification slot's edge and its icon glyph.
 const ICON_PADDING: u32 = 4;
@@ -286,8 +289,7 @@ impl TaskbarRenderer {
     /// one of those falls back to its
     /// built-in glyph when the lookup returns `None` — the shared icon slot
     /// does that itself — so a system with no `/System/Graphics` is fully
-    /// usable ([`NoArtwork`](tairix_icon::NoArtwork) resolves entirely to
-    /// glyphs).
+    /// usable ([`NoArtwork`] resolves entirely to glyphs).
     ///
     /// The bar's background is the shared floating-surface plate
     /// ([`paint_surface_plate`]): a rim one [`plate_border`] thick in the
@@ -410,28 +412,29 @@ impl TaskbarRenderer {
         );
     }
 
-    /// Paint the open window picker into a [`Surface`] using the taskbar's
-    /// own theme.
+    /// Paint the open window picker, laid out as `layout`, into a
+    /// [`Surface`] using the taskbar's own theme.
     ///
     /// Each cell draws the thumbnail the embedder supplied for that window,
     /// falling back to the application's own glyph when it has none, so a
     /// cell always states something; a grid with more rows than the panel
     /// shows draws the scrollbar that reaches the rest. `rects` are the
-    /// surface's own rectangles to paint; a closed picker paints nothing.
+    /// surface's own rectangles to paint.
     pub fn paint_picker(
         &self,
         taskbar: &Taskbar,
+        layout: &PickerLayout,
         scale: Scale,
         surface: &mut Surface,
         rects: &[Rect],
     ) {
         damage::paint_parts(surface, rects, |surface| {
-            paint_picker_panel(taskbar, scale, surface);
+            paint_picker_panel(taskbar, layout, scale, surface);
         });
     }
 
-    /// Paint the open program-library popup into a [`Surface`] using the
-    /// taskbar's own theme.
+    /// Paint the open program-library popup, laid out as `layout`, into a
+    /// [`Surface`] using the taskbar's own theme.
     ///
     /// `rects` are the surface's own rectangles to paint; a closed popup
     /// touches none of them, so a window still leaving the screen keeps what
@@ -442,6 +445,7 @@ impl TaskbarRenderer {
     pub fn paint_library(
         &mut self,
         taskbar: &Taskbar,
+        layout: &LibraryLayout,
         scale: Scale,
         surface: &mut Surface,
         rects: &[Rect],
@@ -454,7 +458,6 @@ impl TaskbarRenderer {
         if !popup.is_open() {
             return;
         }
-        let layout = taskbar.library_layout(scale);
         let paint = LibraryPaint {
             popup,
             chrome: chrome_panel(local_point(layout.anchor, layout.panel.origin)),
@@ -481,80 +484,99 @@ impl TaskbarRenderer {
     pub fn paint_notifications(
         &self,
         taskbar: &Taskbar,
+        layout: &NotificationsLayout,
         scale: Scale,
         surface: &mut Surface,
         rects: &[Rect],
     ) {
         damage::paint_parts(surface, rects, |surface| {
-            paint_notifications_panel(taskbar, scale, surface);
+            paint_notifications_panel(taskbar, layout, scale, surface);
         });
     }
 
-    /// Paint the Switchboard capsule's expanded readout into a [`Surface`]
-    /// using the taskbar's own theme.
+    /// Paint the Switchboard capsule's expanded readout, laid out as
+    /// `layout`, into a [`Surface`] using the taskbar's own theme.
     ///
-    /// `rects` are the surface's own rectangles to paint; a collapsed readout
-    /// paints nothing. The window manager places the surface beside the
-    /// capsule and rounds it with
+    /// `rects` are the surface's own rectangles to paint. The window manager
+    /// places the surface beside the capsule and rounds it with
     /// [`ReadoutLayout::corner_radius`](crate::ReadoutLayout::corner_radius)
     /// — the same popup radius the readout plate draws for itself, kept in
     /// step by construction.
     pub fn paint_tray_readout(
         &self,
         taskbar: &Taskbar,
+        layout: &ReadoutLayout,
         scale: Scale,
         surface: &mut Surface,
         rects: &[Rect],
     ) {
         damage::paint_parts(surface, rects, |surface| {
-            paint_readout_panel(taskbar, scale, surface);
+            paint_readout_panel(taskbar, layout, scale, surface);
         });
     }
 
-    /// Paint the open network readout into a [`Surface`] using the taskbar's
-    /// own theme. The window manager places it outward from the network signal
-    /// and rounds it with
+    /// Paint the open network readout, laid out as `layout`, into a
+    /// [`Surface`] using the taskbar's own theme. The window manager places
+    /// it outward from the network signal and rounds it with
     /// [`ReadoutLayout::corner_radius`](crate::ReadoutLayout::corner_radius).
     pub fn paint_network_readout(
         &self,
         taskbar: &Taskbar,
+        layout: &ReadoutLayout,
         scale: Scale,
         surface: &mut Surface,
         rects: &[Rect],
     ) {
         damage::paint_parts(surface, rects, |surface| {
-            paint_network_panel(taskbar, scale, surface);
+            paint_network_panel(taskbar, layout, scale, surface);
         });
     }
 
-    /// Paint the open volume panel into a [`Surface`] using the taskbar's own
-    /// theme. The window manager places it beside the volume signal and
-    /// rounds it with
-    /// [`SoundPanelLayout::corner_radius`](crate::SoundPanelLayout::corner_radius).
+    /// Paint the open volume panel, laid out as `layout`, into a [`Surface`]
+    /// using the taskbar's own theme. The window manager places it beside the
+    /// volume signal and rounds it with [`SoundPanelLayout::corner_radius`].
     pub fn paint_sound(
         &self,
         taskbar: &Taskbar,
+        layout: &SoundPanelLayout,
         scale: Scale,
         surface: &mut Surface,
         rects: &[Rect],
     ) {
-        let Some(layout) = taskbar.sound_layout(scale) else {
-            return;
-        };
-        damage::paint_parts(surface, rects, |surface| {
+        damage::paint_parts_within(surface, rects, |surface, within| {
             taskbar
                 .sound()
-                .paint(&layout, scale, taskbar.theme(), surface);
+                .paint(layout, scale, taskbar.theme(), surface, within);
+        });
+    }
+
+    /// Paint the open Wi-Fi panel, laid out as `layout`, into its own
+    /// surface, `rects` of it, its networks wearing the pictures `artwork`
+    /// resolves.
+    pub fn paint_wifi(
+        &self,
+        taskbar: &Taskbar,
+        layout: &WifiPanelLayout,
+        scale: Scale,
+        artwork: &mut dyn IconArtwork,
+        surface: &mut Surface,
+        rects: &[Rect],
+    ) {
+        let seat = (scale, taskbar.theme());
+        damage::paint_parts_within(surface, rects, |surface, within| {
+            taskbar.wifi().paint(layout, seat, artwork, surface, within);
         });
     }
 }
 
 /// The network readout's whole recipe: the floating plate, then each
 /// interface's facts inside the control inset.
-fn paint_network_panel(taskbar: &Taskbar, scale: Scale, surface: &mut Surface) {
-    let Some(layout) = taskbar.network_readout_layout(scale) else {
-        return;
-    };
+fn paint_network_panel(
+    taskbar: &Taskbar,
+    layout: &ReadoutLayout,
+    scale: Scale,
+    surface: &mut Surface,
+) {
     let theme = taskbar.theme();
     let (width, height) = (layout.panel.width, layout.panel.height);
     if paint_surface_plate(
@@ -575,10 +597,12 @@ fn paint_network_panel(taskbar: &Taskbar, scale: Scale, surface: &mut Surface) {
 }
 
 /// The picker's whole recipe, laid across the surface in its own pixels.
-fn paint_picker_panel(taskbar: &Taskbar, scale: Scale, surface: &mut Surface) {
-    let Some(layout) = taskbar.picker_layout(scale) else {
-        return;
-    };
+fn paint_picker_panel(
+    taskbar: &Taskbar,
+    layout: &PickerLayout,
+    scale: Scale,
+    surface: &mut Surface,
+) {
     let theme = taskbar.theme();
     let origin = layout.panel.origin;
     let _ = paint_surface_plate(
@@ -628,7 +652,7 @@ fn paint_picker_panel(taskbar: &Taskbar, scale: Scale, surface: &mut Surface) {
 /// rectangle it repaints.
 struct LibraryPaint<'a> {
     popup: &'a LibraryPopup,
-    layout: LibraryLayout,
+    layout: &'a LibraryLayout,
     chrome: tairix_controls::Panel,
     scale: Scale,
     theme: &'a tairix_theme::Theme,
@@ -644,7 +668,7 @@ fn paint_library_panel(
 ) {
     let LibraryPaint {
         popup,
-        ref layout,
+        layout,
         ref chrome,
         scale,
         theme,
@@ -835,7 +859,7 @@ fn paint_program(
             row = row.with_trailing("Running");
         }
         row.set_selected(popup.selection() == Some(at));
-        row.render(surface, bounds, scale, theme, artwork);
+        row.render(surface, bounds, scale, theme, &mut NoArtwork, artwork);
         return;
     }
     if popup.selection() == Some(at) {
@@ -967,10 +991,12 @@ fn paint_entering(
 }
 
 /// The popover's whole recipe, laid across the surface in its own pixels.
-fn paint_notifications_panel(taskbar: &Taskbar, scale: Scale, surface: &mut Surface) {
-    let Some(layout) = taskbar.notifications_layout(scale) else {
-        return;
-    };
+fn paint_notifications_panel(
+    taskbar: &Taskbar,
+    layout: &NotificationsLayout,
+    scale: Scale,
+    surface: &mut Surface,
+) {
     let theme = taskbar.theme();
     let origin = layout.panel.origin;
     let local_bounds = Rect::new(0, 0, layout.panel.width, layout.panel.height);
@@ -992,10 +1018,12 @@ fn paint_notifications_panel(taskbar: &Taskbar, scale: Scale, surface: &mut Surf
 }
 
 /// The readout's whole recipe, laid across the surface in its own pixels.
-fn paint_readout_panel(taskbar: &Taskbar, scale: Scale, surface: &mut Surface) {
-    let Some(layout) = taskbar.tray_readout_layout(scale) else {
-        return;
-    };
+fn paint_readout_panel(
+    taskbar: &Taskbar,
+    layout: &ReadoutLayout,
+    scale: Scale,
+    surface: &mut Surface,
+) {
     let theme = taskbar.theme();
     let local = Rect::new(0, 0, layout.panel.width, layout.panel.height);
     taskbar

@@ -45,3 +45,5 @@ pub const SMBFS_UID: u32 = 24;
 pub const JOURNALD_UID: u32 = 25;
 /// The SMB file server.
 pub const SMBD_UID: u32 = 26;
+/// The wireless service.
+pub const WLAND_UID: u32 = 27;

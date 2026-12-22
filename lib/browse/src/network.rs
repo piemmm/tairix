@@ -16,8 +16,9 @@ use core::cmp::Ordering;
 use core::net::IpAddr;
 
 use tairix_abi::net_ipc::IF_NAME_LEN;
-use tairix_discovery::catalogue::{Endpoint, Found, Listing, Source, MIXED_SCRIPTS};
+use tairix_discovery::catalogue::{Endpoint, Found, Listing, Source};
 use tairix_icon::IconKind;
+use tairix_visible::MIXED_SCRIPTS;
 
 use crate::sort::{name_cmp, SortDirection, SortKey, SortMode};
 

@@ -996,7 +996,10 @@ reserved Switchboard slot. What now stands:
   `lib/controls::shell::Notification` cards outward from the notification/clock
   region — reusing the library popup's `panel_origin`/`probe_chrome` (§2.2) —
   and fails closed to no cards on a degenerate screen. A status-signal press
-  is inert (a live readout, not an action target) except the volume signal's,
+  is inert (a live readout, not an action target) except the network
+  signal's, which opens the modal `WifiPanel` while there is a radio
+  (`plans/WIRELESS.md` §8), the screen-recording indicator's, which stops the
+  recording, and the volume signal's,
   which opens the modal `SoundPanel` (`plans/SOUND.md` §Desktop integration):
   the default sink's level slider and mute toggle, live while dragged and
   settled where released (`TaskbarResponse::Sound`) — a settled change heard
@@ -1032,14 +1035,18 @@ session relays:
 - The session accepts the frame only from the Switchboard it launched, feeds
   `Taskbar::set_network`, and clears it when that instance is reaped. The
   signal leads the area and replaces only its own slot.
-- The signal is `Network` while any interface has link and a preferred
-  address beyond the link and the machine, `NetworkOffline` otherwise, and
-  absent without a measured interface: an unreadable network is never drawn
-  as an offline one.
+- The signal is `Network` while an interface that is not wireless has link
+  and a preferred address beyond the link and the machine; otherwise the
+  radio's own while the session can read one (`Taskbar::set_wifi`,
+  `plans/WIRELESS.md` §8: strength, joining, joined to nothing, off);
+  otherwise `Network` while any interface is connected and `NetworkOffline`
+  while none is; and absent with neither a measured interface nor a radio: an
+  unreadable network is never drawn as an offline one.
 - Hovering opens a readout window (`ReadoutLayout`, presented like the
-  capsule's): each interface, its condition, and every address with prefix
-  and state, sized inside the plate's rim (`plate_content_inset`) and held to
-  the room beside the bar. The fact list is built once per report. It shares
+  capsule's): each interface, its condition, beneath the radio's the network
+  it is joined to with its signal, security and channel, and every address
+  with prefix and state, sized inside the plate's rim (`plate_content_inset`)
+  and held to the room beside the bar. The fact list is built once per change. It shares
   the capsule's hover rule (`lib/controls::readout_hover`), which also holds
   the readout across the bar's rim between the control and the panel. A signal
   arriving or leaving beside it moves its slot, so the readout closes until
@@ -1048,7 +1055,8 @@ session relays:
   *Network Settings…* (`TaskbarResponse::OpenNetworkSettings`, launching
   Settings at `tairix_netconfig::SETTINGS_PANE`, disabled "Not installed"
   without a settings bundle) and *Network Activity…* (the Switchboard's
-  Resources section). A primary press is inert.
+  Resources section). A primary press opens the Wi-Fi panel while there is a
+  radio, and is inert while there is none.
 
 Tested in the abi suite
 (round-trip + refusal matrix + fuzz), the kernel suite (the seat-lease bind of

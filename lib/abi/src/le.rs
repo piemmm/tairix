@@ -21,6 +21,18 @@ pub(crate) fn read_u16(bytes: &[u8], offset: usize) -> u16 {
     u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
 }
 
+/// The magic a framed message opens with.
+///
+/// # Errors
+///
+/// [`Errno::BufferTooSmall`] for fewer bytes than a magic.
+pub(crate) fn read_magic(bytes: &[u8]) -> Result<u32, Errno> {
+    bytes
+        .first_chunk::<4>()
+        .map(|magic| u32::from_le_bytes(*magic))
+        .ok_or(Errno::BufferTooSmall)
+}
+
 #[inline]
 pub(crate) fn read_u32(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes([
@@ -147,6 +159,7 @@ pub(crate) const fn decode_bool(byte: u8) -> Result<bool, Errno> {
 ///
 /// A short frame is [`Errno::LengthOutOfRange`] and a string that is not
 /// UTF-8 is [`Errno::OutOfRange`].
+#[derive(Copy, Clone)]
 pub(crate) struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,

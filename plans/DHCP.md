@@ -7,6 +7,20 @@ touch, NETWORK.md's decisions stand. `abi-v1` is not frozen (PLAN.md
 Stage 1): the ABI/config additions here are ordinary pre-release changes
 (§2.13).
 
+## Ledger
+
+| id | What it is | Status |
+|---|---|---|
+| D1 | The pure `lib/net::dhcp` engine: codec and the RFC 2131 client state machine | done |
+| D2 | `netstack` interface integration | done |
+| D3 | The live two-process QEMU vertical, all three Tier-1 architectures | done |
+| D4 | DHCPv6 (RFC 8415), stateful `IA_NA` address configuration | done |
+| D5 | DHCPv4 on real hardware: the shipped image default | done |
+| D6 | DHCPv4 in the emulated image's interactive session | done |
+| D7 | Re-validation on a new attachment: DHCPv4 INIT-REBOOT and DHCPv6 Confirm | done |
+
+The ledger is the one status record; the `[x]` marks below predate it.
+
 ## 0. Scope and decisions (binding)
 
 - **The DHCPv4 client is a stack-internal address-configuration source, not
@@ -41,8 +55,9 @@ Stage 1): the ABI/config additions here are ordinary pre-release changes
   it fires or a reply arrives. Retransmission uses RFC 2131 §4.1 randomised
   exponential backoff; the BOUND state arms only the T1/T2/expiry deadlines.
   There is no polling loop.
-- **Not in this plan:** DHCPv6 (RFC 8415) and stateless DHCPv6/RA option
-  provisioning, DHCP INFORM, the DHCP *server*, and DNS/hostname *policy*
+- **Not in this plan:** stateless DHCPv6/RA option provisioning, DHCP
+  INFORM, the DHCP *server*, address conflict detection (RFC 5227, with the
+  DECLINE it calls for — `plans/NETWORK.md` N21), and DNS/hostname *policy*
   beyond surfacing the options the lease carries. Each is a later increment
   or its own plan (§2.3/§2.4); none is speculated here. RA-driven SLAAC is
   already `plans/NETWORK.md`'s and is untouched.
@@ -61,7 +76,8 @@ Stage 1): the ABI/config additions here are ordinary pre-release changes
     (§2.2). Every decode is total/bounded/fail-closed.
   - **Client state machine** (`DhcpClient`) — RFC 2131 §4.4 Figure 5:
     INIT → SELECTING → REQUESTING → BOUND → RENEWING → REBINDING, plus NAK
-    and lease-expiry restart. `poll(now, rng)` advances timers and returns
+    and lease-expiry restart, and INIT-REBOOT → REBOOTING for a lease held
+    across a new attachment (D7). `poll(now, rng)` advances timers and returns
     the actions the stack must take (send a framed message; apply a lease;
     tear a lease down); `on_reply(now, &DhcpReply)` folds a server message;
     `next_deadline()` is the folded one-shot. Lease timers default to
@@ -359,6 +375,31 @@ Key facts for the next worker:
   `NETSTACK_BOUND`, `netstack`'s configuration-applied record for `vwan`, and
   `DHCP_LEASE_ACQUIRED` for the `10.0.2.15` QEMU leases; the guest then reaches
   the `10.0.2.2` gateway. Diagnosis is by `-object filter-dump` on the netdev.
+
+### D7 — re-validation on a new attachment
+
+A link that comes up on a new attachment (`plans/WIRELESS.md` §6) may lead to
+another network, so a lease held across it is checked before it is trusted.
+
+- **DHCPv4 INIT-REBOOT** (RFC 2131 §3.2, §4.4.2): `DhcpClient::rejoin`
+  broadcasts a REQUEST naming the held address (option 50) and no server
+  (option 54), the lease staying in use meanwhile. An ACK confirms it —
+  `Action::Confirmed`, its timers anchored at the request — and the stack
+  announces the address; a NAK withdraws it and acquisition restarts; silence
+  through the retransmissions keeps the unexpired lease. A lease already
+  expired, or none, starts acquisition.
+- **DHCPv6 Confirm** (RFC 8415 §18.2.3): `Dhcp6Client::rejoin` multicasts a
+  Confirm any server may answer, retransmitted under `CNF_MAX_RD` (10 s). A
+  `NotOnLink` reply drops the lease for a new Solicit; success, or no answer
+  within the bound, keeps it. A client idle after a Release stays idle.
+- Each rejoin opens a fresh transaction, so a reply meant for the old
+  attachment is dropped, and a full budget, but keeps the exchange's pace: the
+  opening message goes no sooner than one initial interval (DHCPv4 4 s ± 1 s,
+  DHCPv6 the IRT) after the client's last message, so a link that flaps is
+  asked at the exchange's pace rather than once a flap.
+- The stack drives both from `Stack::rejoin` on a revalidating attachment, and
+  replaces both clients outright on a fresh start, the new address their new
+  client identity. A link that is down holds both clients' retransmissions.
 
 ## 4. Tests, docs, and gate (binding)
 

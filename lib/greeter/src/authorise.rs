@@ -31,7 +31,7 @@ use tairix_controls::{
 };
 use tairix_font::BitmapFont;
 use tairix_geometry::{to_i32, Point, Rect, Region, Scale};
-use tairix_icon::{monogram_disc, IconKind, IconPicture};
+use tairix_icon::{monogram_disc, IconKind, IconPicture, NoArtwork};
 use tairix_input::{InputEvent, Key, NamedKey};
 use tairix_raster::{Color, Surface};
 use tairix_theme::{TextRole, Theme, Timeline};
@@ -1401,6 +1401,7 @@ impl AuthoriseSheet {
                 *rect,
                 scale,
                 theme,
+                &mut NoArtwork,
                 disc.as_ref().map(IconPicture::coloured),
             );
         }

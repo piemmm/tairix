@@ -1402,17 +1402,88 @@ pub fn signal_intake_wake(task: TaskId) {
 /// on its deadline, through the timed [`WaitQueue::sweep`].
 pub static IRQ_WAITQ: WaitQueue = WaitQueue::flagged_by(drain_irq_lines);
 
-/// The table whose fires mark the lines [`IRQ_WAITQ`]'s drain wakes; until it
-/// is installed every flagged wake reaches every waiter.
-static IRQ_LINES: OnceCell<&'static tairix_kernel_irq::IrqTable> = OnceCell::new();
+/// The table whose fires mark the lines [`IRQ_WAITQ`]'s drain wakes, the
+/// controller it re-arms them through, and where what it does to a line's
+/// sharers is recorded; until it is installed every flagged wake reaches
+/// every waiter.
+pub(crate) struct IrqLines {
+    /// The table.
+    pub(crate) table: &'static tairix_kernel_irq::IrqTable,
+    /// Its lines' controller.
+    pub(crate) controller: &'static (dyn tairix_kernel_irq::IrqController + Sync),
+    /// The audit sink.
+    pub(crate) audit: &'static (dyn tairix_log::Sink + Sync),
+}
+
+static IRQ_LINES: OnceCell<IrqLines> = OnceCell::new();
 
 /// A wake owed to every [`IRQ_WAITQ`] waiter, a fire's or not.
 static IRQ_BROADCAST: AtomicBool = AtomicBool::new(false);
 
-/// Install the table whose fired lines [`irq_wake`] wakes. Set-once; a later
-/// call changes nothing.
-pub fn install_irq_lines(table: &'static tairix_kernel_irq::IrqTable) {
-    let _ = IRQ_LINES.set(table);
+/// Install the table whose fired lines [`irq_wake`] wakes, the controller it
+/// re-arms them through, and the sink what it does to a line's sharers is
+/// recorded on. Set-once; a later call changes nothing.
+pub fn install_irq_lines(
+    table: &'static tairix_kernel_irq::IrqTable,
+    controller: &'static (dyn tairix_kernel_irq::IrqController + Sync),
+    audit: &'static (dyn tairix_log::Sink + Sync),
+) {
+    let _ = IRQ_LINES.set(IrqLines {
+        table,
+        controller,
+        audit,
+    });
+}
+
+/// Record what the kernel did to a driver sharing one of its lines, and end
+/// the driver it gave up on.
+pub(crate) fn act_on_sharer(
+    audit: &(dyn tairix_log::Sink + Sync),
+    action: tairix_kernel_irq::SharerAction,
+) {
+    use tairix_kernel_irq::SharerAction;
+    use tairix_log::{Field, FieldValue, Level};
+    let (event, owner, line, cause) = match action {
+        SharerAction::Silenced { owner, line } => (
+            crate::audit::AuditEvent::IrqSharerQuieted,
+            owner,
+            line,
+            Some("hold"),
+        ),
+        SharerAction::Charged { owner, line } => (
+            crate::audit::AuditEvent::IrqSharerQuieted,
+            owner,
+            line,
+            Some("storm"),
+        ),
+        SharerAction::Ended {
+            owner,
+            instance,
+            line,
+        } => {
+            crate::procsignal::end_instance(owner, instance);
+            (crate::audit::AuditEvent::IrqSharerEnded, owner, line, None)
+        }
+    };
+    crate::audit::emit(
+        audit,
+        Level::Warn,
+        event,
+        &[
+            Field {
+                key: "owner",
+                value: FieldValue::UnsignedInt(owner.0),
+            },
+            Field {
+                key: "line",
+                value: FieldValue::UnsignedInt(u64::from(line)),
+            },
+            Field {
+                key: "cause",
+                value: cause.map_or(FieldValue::Null, FieldValue::Str),
+            },
+        ],
+    );
 }
 
 /// The key a waiter on IRQ `line` registers under on [`IRQ_WAITQ`].
@@ -1444,22 +1515,28 @@ pub fn irq_wake_all() {
 /// last, or every waiter when a broadcast is owed or no table is installed.
 fn drain_irq_lines(queue: &WaitQueue, arch: &dyn WaitQueueArch) {
     let broadcast = IRQ_BROADCAST.swap(false, Ordering::AcqRel);
-    wake_fired_lines(
-        queue,
-        arch,
-        IRQ_LINES.get().ok().flatten().copied(),
-        broadcast,
-    );
+    let lines = IRQ_LINES.get().ok().flatten();
+    wake_fired_lines(queue, arch, lines, broadcast);
 }
 
-/// Wake the waiters of each line `table` owes a wake, or every waiter when
-/// `broadcast` or with no table to name the lines.
+/// Wake the waiters of each line `lines`' table owes a wake, or every waiter
+/// when `broadcast` or with no table to name the lines.
+///
+/// First, in task context, the drivers sharing a kernel service's lines are
+/// attended to ([`tairix_kernel_irq::IrqTable::attend_shared`]), owing their
+/// waiters the news this same wake delivers.
 fn wake_fired_lines(
     queue: &WaitQueue,
     arch: &dyn WaitQueueArch,
-    table: Option<&tairix_kernel_irq::IrqTable>,
+    lines: Option<&IrqLines>,
     broadcast: bool,
 ) {
+    let table = lines.map(|lines| {
+        lines.table.attend_shared(lines.controller, &mut |action| {
+            act_on_sharer(lines.audit, action);
+        });
+        lines.table
+    });
     match table {
         Some(table) if !broadcast => table.take_owed(|line| {
             let _ = queue.wake_key(arch, irq_line_key(line));
@@ -3112,6 +3189,7 @@ mod tests {
                 Ok(())
             }
         }
+        static MASKS: Masks = Masks;
 
         let arch = MockArch::new();
         let table = IrqTable::new(31);
@@ -3125,11 +3203,16 @@ mod tests {
             .expect("filed");
         q.register(3, 1_000).expect("filed");
         let _ = table.fire(7, &Masks);
-        wake_fired_lines(&q, &arch, Some(&table), false);
+        let lines = IrqLines {
+            table: crate::forever(alloc::boxed::Box::new(table)),
+            controller: &MASKS,
+            audit: crate::forever(alloc::boxed::Box::new(crate::test_sink::TestSink::new())),
+        };
+        wake_fired_lines(&q, &arch, Some(&lines), false);
         assert_eq!(*arch.unparked.borrow(), alloc::vec![1]);
 
         arch.unparked.borrow_mut().clear();
-        wake_fired_lines(&q, &arch, Some(&table), true);
+        wake_fired_lines(&q, &arch, Some(&lines), true);
         assert_eq!(arch.unparked.borrow().len(), 3, "a broadcast reaches all");
         arch.unparked.borrow_mut().clear();
         wake_fired_lines(&q, &arch, None, false);
@@ -3137,6 +3220,89 @@ mod tests {
             arch.unparked.borrow().len(),
             3,
             "and so does a fire with no table"
+        );
+    }
+
+    /// The deferred wake silences the drivers a storm on a kernel service's
+    /// line was charged to before it wakes them, so the wake carries the news.
+    #[test]
+    fn the_wake_after_a_charged_storm_silences_the_sharers_it_wakes() {
+        use alloc::boxed::Box;
+        use tairix_kernel_irq::{
+            FireOutcome, IrqController, IrqTable, MaskError, MonotonicClock, Quiesce, Sharer,
+            WaitStep,
+        };
+
+        struct Masks;
+        impl IrqController for Masks {
+            fn mask(&self, _line: u32) -> Result<(), MaskError> {
+                Ok(())
+            }
+        }
+        struct Frozen;
+        impl MonotonicClock for Frozen {
+            fn now_ns(&self) -> u64 {
+                1_000
+            }
+        }
+        struct Counting(&'static AtomicU64);
+        impl Quiesce for Counting {
+            fn apply(&self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        static MASKS: Masks = Masks;
+
+        let arch = MockArch::new();
+        let table: &'static IrqTable = crate::forever(Box::new(IrqTable::new(31)));
+        table
+            .set_clock(crate::forever(Box::new(Frozen)))
+            .expect("installs once");
+        let writes: &'static AtomicU64 = crate::forever(Box::new(AtomicU64::new(0)));
+        let sharer = Sharer {
+            node: 4,
+            quiesce: Box::new(Counting(writes)),
+        };
+        table
+            .bind_kernel(7, ProcessId(0x99), alloc::vec![sharer])
+            .expect("binds");
+        let driver = table
+            .bind_wired(7, ProcessId(5), tairix_abi::ProcId::from_raw([5; 16]), 4)
+            .expect("joins");
+        let q = WaitQueue::new();
+        q.register_keyed(irq_line_key(7), 1, NO_DEADLINE)
+            .expect("filed");
+        let charged = (0..1_000_000)
+            .map(|_| table.fire(7, &Masks))
+            .any(|outcome| outcome == Ok(FireOutcome::Charged));
+        assert!(charged, "the storm is charged to the sharer");
+        table.take_owed(|_| {});
+
+        let sink: &'static crate::test_sink::TestSink =
+            crate::forever(Box::new(crate::test_sink::TestSink::new()));
+        let lines = IrqLines {
+            table,
+            controller: &MASKS,
+            audit: sink,
+        };
+        wake_fired_lines(&q, &arch, Some(&lines), false);
+        assert_eq!(writes.load(Ordering::SeqCst), 1, "its device silenced");
+        assert_eq!(
+            *arch.unparked.borrow(),
+            alloc::vec![1],
+            "and its waiter woken"
+        );
+        assert!(
+            sink.snapshot().into_iter().any(|event| event.id.0 == 4319
+                && event
+                    .fields
+                    .iter()
+                    .any(|(k, v)| k == "cause" && v == "storm")),
+            "the silence recorded as it happens"
+        );
+        assert_eq!(
+            table.try_wait_step(driver.handle, ProcessId(5), 1_000, u64::MAX),
+            WaitStep::Silenced
         );
     }
 

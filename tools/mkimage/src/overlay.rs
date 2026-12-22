@@ -20,6 +20,12 @@ pub const PWM_AUDIO_OVERLAY_PATH: &str = "overlays/tairix-pwm-audio.dtbo";
 /// first alternate function: PWM1's two channels.
 pub const JACK_PINS: &str = "gpio=40,41=a0";
 
+/// GPIO 34 to 39, which carry nothing but the radio's SDIO bus on a Pi 4,
+/// given their third alternate function: the SDHCI host's clock, unpulled
+/// since the host drives it, then its command and four data lines, pulled up
+/// since the card drives them open-drain. The firmware leaves them inputs.
+pub const RADIO_PINS: &str = "gpio=34=a3,pn\ngpio=35-39=a3,pu";
+
 /// The display overlay's name, as `config.txt`'s `dtoverlay=` names it.
 pub const DISPLAY_OVERLAY: &str = "tairix-display";
 

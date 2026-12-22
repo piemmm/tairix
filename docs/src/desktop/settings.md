@@ -242,7 +242,8 @@ reader has moved elsewhere.
 
 Quitting sees every change still owed out before the program ends — the
 apply in flight and the one waiting behind it, the sound controls and sound
-choices still queued, the session requests already handed over — so a change
+choices still queued, the Wi-Fi commands still owed, the session requests
+already handed over — so a change
 made just before *Quit* is never dropped with its worker. A refusal then is
 stated on `stderr`, the window being gone. What would ask the reader over the
 window (a sound file to pick, a held preview or task) is not started.
@@ -554,8 +555,8 @@ row, never a plate per share.
 
 ## Networking
 
-Two composed panes and two stated absences, and the split between them is the
-authority line the whole application is built on.
+Four composed panes, and the split between what each reads and who writes it
+is the authority line the whole application is built on.
 
 **TCP/IP** is the stack-wide policy: whether the machine speaks IPv4 and IPv6
 at all, whether it forms temporary IPv6 source addresses, and the three
@@ -659,8 +660,68 @@ offers each interface's own `dns.servers` over the same capture and the same
 one `configure` run the Ethernet pane uses — one definition of what the key
 is, composed into two panes, rather than two surfaces that could disagree.
 
-**Wi-Fi** states the absence of the subsystem: no 802.11 driver, no
-supplicant, and no vocabulary for a scan or an association.
+**Wi-Fi** acts on the wireless service directly (`plans/WIRELESS.md` §8), as
+the Sound pane acts on the audio service: `wland` owns the radios and the
+networks the machine remembers, and admits a change for an administrator or
+for whoever is at the machine while the machine's policy leaves Wi-Fi to them.
+Settings holds no authority over either. It asks `WlanRequest::Access` what
+the window may do, so a control the service would refuse is drawn disabled
+under an Authority Mark, and a window that may not even look says so on one
+row. Its plates:
+
+- **Wi-Fi**: *Device*, where there is more than one radio — the radio the
+  icon bar speaks for unless the reader chose another; *Wi-Fi*, the radio's
+  power; and *Status*, what it is doing, with why the last join failed beneath
+  it.
+- **Connection**, while the radio is joined or joining: the network, its
+  security, signal, channel and width, transmit rate, the address joined
+  from (private or the device's own) and the access point, then *Disconnect*
+  (*Stop Joining* while it joins, `Standing::leave_label`).
+- **Networks**, while the radio is on: the networks in range but the one
+  joined, in the order every surface lists them
+  (`tairix_wlanclient::listing_order`), each with how it is secured, its
+  signal and its bands. One remembered or open is joined at once; one that
+  asks for a passphrase opens a *Passphrase* row and *Remember this network*
+  beneath it, the keyboard in the passphrase, and its *Join* sends it — as
+  does `Enter`; `Escape` closes them. *Other Network…* opens a network name,
+  its security and a passphrase where it is secured. What is typed is held to
+  the rules the session's join window holds it to
+  (`tairix_wlanclient::trip::Wanted::check`): a join they refuse is not sent,
+  and the reason is said on the row at fault until either row is typed in
+  again. The passphrase lives only in its masked entry; it is copied once,
+  into the buffer the one request that carries it erases, and the rows go
+  with the join, erasing it.
+- **Known networks**: one chooser of the networks the machine remembers, by
+  name — one remembered both open and secured told apart — and the chosen
+  network's *Join automatically*, *Private address* and *Forget This
+  Network…*, which asks first in an alert of its own whose destructive answer
+  alone forgets it.
+- **This computer**: who besides an administrator may change Wi-Fi
+  (`wireless.control`), the country whose radio rules Wi-Fi keeps to
+  (`wireless.country`, worldwide or one of the zone store's regions — the
+  list Language & Region offers), and whether a network new to the machine is
+  joined from a private address (`wireless.private-address`). These are the
+  machine store's and are staged behind the one elevated `configure` run like
+  every other row of it.
+
+The round trips run on a worker over the trip desk the desktop session uses
+too (`tairix_wlanclient::trip::Desk`): one in flight, what the reader asked
+carried by the next and the latest of each kind for each radio or network
+winning meanwhile, then the radios, the shown radio's networks and the
+remembered ones read. The pane reads as it comes on show and asks once for a
+fresh scan of its radio; the `Wireless` notice reads it again whenever
+anything moves, whoever moved it. A change shows at once as the service will
+hold it; a reading from a trip that set out before it still shows it
+(`Desk::owed`), and the reading the trip carrying it brings confirms or
+corrects it. The window and
+its pane share one reading rather than copying it. A reading that differs only
+in what no row shows (`tairix_wlanclient::drawn_status`: the scans finished,
+a join's number) changes nothing; one that moves no row's shape is adopted row
+by row in place, so a signal that moves every few seconds repaints its row
+alone and never disturbs a field being typed in; one that adds or removes a
+row builds the pane again with the keyboard kept on the row it was on. A refused command and a join that fails
+are raised as alerts naming why. A reading that lands while a list is open is
+held until the reader lets go.
 
 ## Users & Groups
 
@@ -911,9 +972,9 @@ vocabulary because it is the honest thing for a category whose readings exist
 before its controls do.
 
 Some of the categories a desktop should offer have no subsystem beneath them
-on this tree at all: there is no Bluetooth stack, no print or scan stack and
-no 802.11 driver, and a touchscreen has nothing to set while there is one
-screen for it to cover. Theme has its parts — an appearance and a
+on this tree at all: there is no Bluetooth stack and no print or scan stack,
+and a touchscreen has nothing to set while there is one screen for it to
+cover. Theme has its parts — an appearance and a
 picture are each set on their own panes — but no model that names them
 together, and no accent palette to choose. So those categories are present,
 reachable, and honest: each states what is missing and what would have to
@@ -1051,7 +1112,8 @@ the staged source of truth; the shape of it is:
   after the write succeeded, so memory and disk cannot diverge. A resolution is
   persisted only once its trial is kept;
 - **machine-scope panes** (Login & startup, Caching, TCP/IP, Ethernet, DNS,
-  Raspberry Pi, File Sharing's shares, Network Shares' CONNECTING TO SERVERS)
+  Raspberry Pi, File Sharing's shares, Network Shares' CONNECTING TO SERVERS,
+  Wi-Fi's THIS COMPUTER)
   ask the console's elevation broker to
   re-authenticate an
   account that may, and run the same `configure` program the command line
@@ -1087,7 +1149,12 @@ the staged source of truth; the shape of it is:
   reimplement none of them;
 - **the Sharing pane's services** ask for the service manager's own tool,
   `servicectl`, to enable or disable one service, so the enrolment record
-  stays the one place a service is turned on or off.
+  stays the one place a service is turned on or off;
+- **device-scope panes** (Output & Input, Wi-Fi's radios and remembered
+  networks) act on the service that owns the devices — `audiod`, `wland` —
+  which admits each change by the window's kernel-attested origin; Settings
+  holds no capability for them, and asks what it may do so a control it may
+  not use is drawn denied.
 
 Settings collects no administrator's password and sees none. Every privileged
 action is one of a closed set of **system tasks** (`window_ipc::SystemTask`) it

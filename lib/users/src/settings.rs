@@ -8,9 +8,10 @@
 use tairix_abi::driver::filesystem::{NodeId, NodeKind, NodeSecurity};
 use tairix_abi::driver_store::SystemConfigFile;
 use tairix_abi::time::TIME_STATE_DIR;
+use tairix_abi::wlan::WIRELESS_STATE_DIR;
 use tairix_abi::SERVICE_OVERRIDES_DIR;
 
-use crate::provision::{SERVICES_GID, SETTINGSD_UID, SYSTEM_GID, SYSTEM_UID, TIMED_UID};
+use crate::provision::{SERVICES_GID, SETTINGSD_UID, SYSTEM_GID, SYSTEM_UID, TIMED_UID, WLAND_UID};
 use crate::record::{Gid, Uid};
 use crate::shape::{claim_dir, ensure_dir, ShapeError, ShapeTree};
 
@@ -52,7 +53,7 @@ impl SettingsDir {
 }
 
 /// Every service's directory under `/System/Settings`.
-pub const SETTINGS_DIRS: [SettingsDir; 5] = [
+pub const SETTINGS_DIRS: [SettingsDir; 6] = [
     SettingsDir {
         path: SystemConfigFile::System.dir(),
         mode: 0o755,
@@ -86,6 +87,14 @@ pub const SETTINGS_DIRS: [SettingsDir; 5] = [
         mode: 0o755,
         uid: SYSTEM_UID,
         gid: SYSTEM_GID,
+    },
+    // The networks the machine joins and their passphrases: the wireless
+    // service's alone.
+    SettingsDir {
+        path: WIRELESS_STATE_DIR,
+        mode: 0o700,
+        uid: WLAND_UID,
+        gid: SERVICES_GID,
     },
 ];
 

@@ -253,9 +253,9 @@ top of the session baseline:
 | `CAP_TIME_SET` | Adjust the wall clock. |
 | `CAP_TIME_HIRES` | Full-resolution monotonic clock (diagnostics/profiling). |
 | `CAP_MEM_PIN` | Exempt a process's anonymous memory from the swap tiers (`mem_pin`, bounded by the `pinned-memory-bytes` limit; `plans/STRESSTEST.md` ST2). |
-| `CAP_NET_ADMIN` | Interface, address and route changes through the network stack's admin surface (`plans/NETWORK.md` §3). |
+| `CAP_NET_ADMIN` | Interface, address and route changes through the network stack's admin surface (`plans/NETWORK.md` §3), and the machine's Wi-Fi from anywhere, which otherwise only whoever is at the machine may change (`plans/WIRELESS.md` §0). |
 | `CAP_NET_BIND_PRIVILEGED` | Listen on a well-known port, for a program whose manifest requests it. |
-| `CAP_NET_RAW` | Raw frames and the ICMP echo socket `ping` opens; ordinary transport stays baseline `CAP_NET`. |
+| `CAP_NET_RAW` | Raw frames — a NIC's frame channel, which the network stack drives, and a radio's control channel with its handshake frames, which the wireless service drives (`plans/WIRELESS.md` §3) — and the ICMP echo socket `ping` opens; ordinary transport stays baseline `CAP_NET`. |
 | `CAP_PROC_CONTROL` | Signal another principal's process (`plans/NEW-TASKBAR.md` T11). |
 | `CAP_SYSTEM_POWER` | Power the machine off or restart it (`plans/NEW-TASKBAR.md` T13). |
 | `CAP_STORAGE_ADMIN` | Compose raw storage: create a RAID array, admit or retire a member, stop one (`plans/FIX-IO.md` `IO6f`). |

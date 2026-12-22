@@ -2835,16 +2835,19 @@ struct WaitLoop<'a> {
     fatal: &'a FatalWatch,
 }
 
-/// How a gated run should end given its observer's current verdict, or `None`
-/// while the observer is still watching.
+/// How a gated run should end given its observer's current verdict and what
+/// its scripts still `owed`, or `None` while it should go on.
 ///
 /// Split out of the poll loop so the mapping is assertable without a guest:
 /// the loop's own coverage costs a QEMU boot, and the branch that matters most
 /// here is the one that only fires when something has already gone wrong.
-fn gate_decision(spec: &Spec) -> Option<DoneReason> {
+fn gate_decision(spec: &Spec, owed: impl FnOnce() -> Option<String>) -> Option<DoneReason> {
     match spec.completion_gate.as_ref()?.observation() {
         Observation::Watching => None,
-        Observation::Confirmed => Some(DoneReason::CompletedByGate),
+        // A run whose scripted exchange is still under way is not done,
+        // whatever the observer saw: it runs on until the script completes or
+        // the run times out naming the step it owes.
+        Observation::Confirmed => owed().is_none().then_some(DoneReason::CompletedByGate),
         Observation::Abandoned(reason) => Some(DoneReason::ObserverAbandoned(reason)),
     }
 }
@@ -2891,7 +2894,9 @@ fn run_wait_loop(cx: WaitLoop<'_>) -> io::Result<DoneReason> {
         // The out-of-guest observer has reached a verdict. Act on it before
         // waiting on the guest: in this mode the guest never self-exits, so
         // the gate is the only signal that can end the run on time.
-        if let Some(done) = gate_decision(spec) {
+        if let Some(done) = gate_decision(spec, || {
+            unfinished_scripts(spec, serial_script, injections, captured)
+        }) {
             let _ = child.kill();
             let _ = child.wait();
             return Ok(done);
@@ -3271,8 +3276,8 @@ enum DoneReason {
         script_pending: Option<String>,
     },
     /// The [`Spec::completion_gate`] tripped: the out-of-guest observer
-    /// (the `netpeer` link peer) confirmed success, so the child was
-    /// killed and the run scored `Pass`.
+    /// (the `netpeer` link peer) confirmed success with every script done,
+    /// so the child was killed and the run scored `Pass`.
     CompletedByGate,
     /// The [`Spec::completion_gate`]'s observer stopped watching without
     /// confirming; the child was killed. The message is the observer's own
@@ -5343,11 +5348,26 @@ mod tests {
         let spec = Spec::for_riscv64_kernel("/tmp/k")
             .with_completion_gate(Arc::new(ObserverGate::default()));
         assert!(
-            gate_decision(&spec).is_none(),
+            gate_decision(&spec, || None).is_none(),
             "an observer with no verdict yet must not end the run"
         );
         // An ungated run never consults an observer at all.
-        assert!(gate_decision(&Spec::for_riscv64_kernel("/tmp/k")).is_none());
+        assert!(gate_decision(&Spec::for_riscv64_kernel("/tmp/k"), || None).is_none());
+    }
+
+    #[test]
+    fn a_confirmed_gate_passes_only_a_run_whose_script_is_done() {
+        let gate = Arc::new(ObserverGate::default());
+        gate.confirm();
+        let spec = Spec::for_riscv64_kernel("/tmp/k").with_completion_gate(gate);
+        assert!(
+            gate_decision(&spec, || Some(String::from("serial step 7 unsent"))).is_none(),
+            "a confirmation with the script under way must let the run go on"
+        );
+        assert!(matches!(
+            gate_decision(&spec, || None),
+            Some(DoneReason::CompletedByGate)
+        ));
     }
 
     #[test]
@@ -5360,7 +5380,7 @@ mod tests {
         let gate = Arc::new(ObserverGate::default());
         gate.abandon("netstack peer: inbound v6 echo campaign incomplete");
         let spec = Spec::for_riscv64_kernel("/tmp/k").with_completion_gate(Arc::clone(&gate));
-        let Some(DoneReason::ObserverAbandoned(reason)) = gate_decision(&spec) else {
+        let Some(DoneReason::ObserverAbandoned(reason)) = gate_decision(&spec, || None) else {
             panic!("an abandoned gate must end the run at once");
         };
         assert_eq!(reason, "netstack peer: inbound v6 echo campaign incomplete");

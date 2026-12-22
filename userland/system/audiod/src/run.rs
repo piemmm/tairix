@@ -43,7 +43,7 @@ mod program {
     };
     use tairix_abi::driver::audio_channel::AUDIO_CHANNEL_NOTIFY_LEN;
     use tairix_abi::ipc::MemoryPause;
-    use tairix_abi::notice::{Notice, NoticeTopic, NOTICE_PAYLOAD_MAX};
+    use tairix_abi::notice::{Notice, NoticeTopic};
     use tairix_abi::reply::encode_status_reply;
     use tairix_abi::waitset::{WaitSetOp, WaitSourceKind};
     use tairix_abi::{CapabilityId, Errno, Origin, ProcId, ORIGIN_WIRE_LEN};
@@ -391,13 +391,7 @@ mod program {
     /// nobody's, so no stream plays into a room it may not be in, and says
     /// why.
     fn follow_seat(service: &mut Service) {
-        let mut buf = [0u8; NOTICE_PAYLOAD_MAX];
-        let read = tairix_rt::notice_read(NoticeTopic::DisplayLease, &mut buf);
-        let lease = usize::try_from(read)
-            .ok()
-            .and_then(|len| buf.get(..len))
-            .map(|bytes| Notice::decode(NoticeTopic::DisplayLease, bytes));
-        if let Some(Ok(Notice::DisplayLease(lease))) = lease {
+        if let Ok(Notice::DisplayLease(lease)) = tairix_rt::notice(NoticeTopic::DisplayLease) {
             service.seat_changed(lease, &LogSink);
             return;
         }

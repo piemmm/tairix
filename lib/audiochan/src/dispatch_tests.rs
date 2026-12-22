@@ -18,14 +18,15 @@ use tairix_abi::driver::audio_channel::{
 use tairix_abi::driver::audio_ring::{aligned_region, PcmGeometry, REGION_ALIGN_PADDING};
 use tairix_abi::reply::decode_status_reply;
 use tairix_abi::waitset::WaitSetOp;
-use tairix_abi::{DriverError, Errno, ProcId};
+use tairix_abi::{CapabilitySummary, DriverError, Errno, Origin, ProcId, TrustDomain};
 
 use super::{ChannelIo, Dispatcher, MappedRegion};
 use crate::mock_audio::{MockAudio, MOCK_PERIOD, MOCK_RATE_HZ, SINK, SOURCE};
 
 const MIXER: ProcId = ProcId::from_raw([9; 16]);
-const NOTIFY_PORT: u64 = notify_endpoint_for(9, 0).expect("a slot");
-const WATCH_PORT: u64 = notify_endpoint_for(9, 0x80).expect("a slot");
+const MIXER_PID: u64 = 9;
+const NOTIFY_PORT: u64 = notify_endpoint_for(MIXER_PID, 0).expect("a slot");
+const WATCH_PORT: u64 = notify_endpoint_for(MIXER_PID, 0x80).expect("a slot");
 const RING_FRAMES: u32 = 512;
 
 fn ring_len() -> usize {
@@ -116,8 +117,16 @@ impl ChannelIo for MockIo {
         self.replies.push((ticket, reply.to_vec()));
     }
 
-    fn caller(&mut self, _ticket: u64) -> Result<ProcId, Errno> {
-        Ok(MIXER)
+    fn caller(&mut self, _ticket: u64) -> Result<Origin, Errno> {
+        Ok(Origin::new(
+            TrustDomain::User,
+            tairix_abi::system_account::AUDIOD_UID,
+            tairix_abi::system_account::AUDIOD_UID,
+            MIXER_PID,
+            MIXER,
+            CapabilitySummary::EMPTY,
+            tairix_abi::ORIGIN_CONSOLE_NONE,
+        ))
     }
 
     fn map(&mut self, _grant: u64, owner: ProcId, most: usize) -> Result<MockRegion, Errno> {
@@ -206,6 +215,36 @@ fn periods_reported(dispatcher: &TestDispatcher, endpoint: u16) -> usize {
                 && matches!(notify, AudioChannelNotify::PeriodElapsed { endpoint: e, .. } if *e == endpoint)
         })
         .count()
+}
+
+/// Regression: an attach or a watch could name any port, so the driver rang
+/// whatever mailbox its caller pointed it at.
+#[test]
+fn an_attach_or_watch_naming_a_port_not_its_callers_own_is_refused() {
+    let mut dispatcher = dispatcher();
+    let stray = notify_endpoint_for(MIXER_PID + 1, 0).expect("a slot");
+    let watched = dispatcher.io.call(&AudioChannelRequest::Watch {
+        notify_endpoint: stray,
+    });
+    dispatcher.on_call();
+    assert_eq!(
+        decode_status_reply(dispatcher.io.reply(watched)),
+        Err(Errno::PermissionDenied)
+    );
+    let AudioChannelRequest::Attach(params) = attach(SINK, RING_FRAMES) else {
+        unreachable!("an attach");
+    };
+    let attached = dispatcher
+        .io
+        .call(&AudioChannelRequest::Attach(AttachParams {
+            notify_endpoint: stray,
+            ..params
+        }));
+    dispatcher.on_call();
+    assert_eq!(
+        decode_status_reply(dispatcher.io.reply(attached)),
+        Err(Errno::PermissionDenied)
+    );
 }
 
 fn watch(dispatcher: &mut TestDispatcher) {

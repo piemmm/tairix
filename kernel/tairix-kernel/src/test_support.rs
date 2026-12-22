@@ -40,6 +40,23 @@ impl tairix_log::Sink for NullSink {
     fn write_event(&self, _event: &tairix_log::Event<'_>) {}
 }
 
+/// An audit sink that keeps the id of every event, in order.
+#[derive(Default)]
+pub(crate) struct IdSink(SpinLock<alloc::vec::Vec<u32>>);
+
+impl IdSink {
+    /// The ids recorded so far.
+    pub(crate) fn ids(&self) -> alloc::vec::Vec<u32> {
+        self.0.lock().clone()
+    }
+}
+
+impl tairix_log::Sink for IdSink {
+    fn write_event(&self, event: &tairix_log::Event<'_>) {
+        self.0.lock().push(event.id.0);
+    }
+}
+
 /// A frame allocator over a few leaked pages, for a test context whose frames
 /// nothing draws on.
 pub(crate) fn scratch_frames() -> tairix_kernel_mem::FrameAllocator {
@@ -93,8 +110,8 @@ macro_rules! inert_spawn_ctx {
 }
 pub(crate) use inert_spawn_ctx;
 
-/// A register mapper that maps nothing, for a PCI host whose test reaches no
-/// device register through it.
+/// A register mapper that maps nothing, for a test that reaches no device
+/// register through it.
 pub(crate) struct NoRegisters;
 
 impl tairix_abi::driver::MmioMapper for NoRegisters {
@@ -104,6 +121,64 @@ impl tairix_abi::driver::MmioMapper for NoRegisters {
         _len: usize,
     ) -> Result<tairix_abi::driver::RegisterWindow, tairix_abi::driver::MmioMapError> {
         Err(tairix_abi::driver::MmioMapError::InvalidRegion)
+    }
+}
+
+/// A device's registers at `base`: each window mapped lies over its own part
+/// of them, every request is recorded, and what a window writes reads back
+/// through [`RegisterFile::word`].
+pub(crate) struct RegisterFile {
+    base: u64,
+    words: alloc::boxed::Box<[core::cell::Cell<u32>]>,
+    asked: core::cell::RefCell<Vec<(u64, usize)>>,
+}
+
+impl RegisterFile {
+    /// `len` bytes of registers at `base`, every word holding `fill`.
+    pub(crate) fn new(base: u64, len: usize, fill: u32) -> Self {
+        Self {
+            base,
+            words: alloc::vec![core::cell::Cell::new(fill); len.div_ceil(4)].into_boxed_slice(),
+            asked: core::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    /// Every window asked of the file, as `(base, len)`.
+    pub(crate) fn asked(&self) -> Vec<(u64, usize)> {
+        self.asked.borrow().clone()
+    }
+
+    /// The word at byte `offset`.
+    pub(crate) fn word(&self, offset: usize) -> u32 {
+        self.words[offset / 4].get()
+    }
+}
+
+impl tairix_abi::driver::MmioMapper for RegisterFile {
+    fn map_window(
+        &self,
+        phys_base: u64,
+        len: usize,
+    ) -> Result<tairix_abi::driver::RegisterWindow, tairix_abi::driver::MmioMapError> {
+        self.asked.borrow_mut().push((phys_base, len));
+        let words = phys_base
+            .checked_sub(self.base)
+            .and_then(|offset| usize::try_from(offset).ok())
+            .filter(|offset| offset.is_multiple_of(4))
+            .and_then(|offset| self.words.get(offset / 4..))
+            .filter(|words| len <= core::mem::size_of_val(*words))
+            .ok_or(tairix_abi::driver::MmioMapError::InvalidRegion)?;
+        // SAFETY: `words` hold at least `len` bytes of the file, 4-byte
+        // aligned as a `u32` is; they are cells, so the window may write them
+        // through the file's shared borrow, and the file outlives every window
+        // its test maps.
+        Ok(unsafe {
+            tairix_abi::driver::RegisterWindow::from_mapping(
+                phys_base,
+                core::ptr::NonNull::from(words).cast(),
+                len,
+            )
+        })
     }
 }
 

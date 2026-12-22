@@ -530,6 +530,8 @@ delivered and enforced.
 
 - [Network-stack service](./netstack.md) — the `netstack` process, its
   request surface, and the interface admin API.
+- [Wi-Fi command (`wifi`)](./wifi.md) and the [wireless service](./wland.md)
+  — joining and managing Wi-Fi networks, and who may.
 - [Network security posture](../security/network.md) — the threat model,
   defences, and the network audit event-id registry.
 - [System Information service](./sysinfod.md) — the broker every query

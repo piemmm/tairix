@@ -120,6 +120,10 @@ tairix-tz = { path = "../../../lib/tz", version = "=0.0.0", features = ["listing
 # The full date a reading is stated in, from the one calendar every surface
 # writes a day out by.
 tairix-fsmeta = { path = "../../../lib/fsmeta", version = "=0.0.0" }
+# The wireless service's client: the Wi-Fi pane's round trips, the join it
+# asks and the rules what is typed for one is held to, and the one wording of
+# a network, a refusal and a failed join.
+tairix-wlanclient = { path = "../../../lib/wlanclient", version = "=0.0.0" }
 
 # Everything only the freestanding `Run` binary links is pulled in for the
 # bare-metal targets it is actually built for; on the host the binary is an
@@ -156,6 +160,8 @@ tairix-procinfo = { path = "../../../lib/procinfo", version = "=0.0.0", features
 tairix-font = { path = "../../../lib/font", version = "=0.0.0", features = ["rt"] }
 # Reads the delegated zone store whole on the real target.
 tairix-tz = { path = "../../../lib/tz", version = "=0.0.0", features = ["rt"] }
+# The wireless service's live transport the Wi-Fi pane's round trips use.
+tairix-wlanclient = { path = "../../../lib/wlanclient", version = "=0.0.0", features = ["program"] }
 
 # The shell's host tests draw text, so they inject the shared solid test
 # transport via the `test-util` feature (never a running `fontd`).

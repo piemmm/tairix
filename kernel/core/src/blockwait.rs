@@ -284,10 +284,24 @@ impl IrqWaiter for IrqParkWaiter {
     }
 
     fn yield_now(&self, deadline_ns: u64) -> Result<(), IrqWaitAbort> {
-        // Re-arm the line before any wait: the dispatch path's `fire`
-        // masked it on the previous completion (mask-before-wake). A
-        // refusal is harmless — the wait is then bounded by its deadline.
-        let _ = self.table.rearm(self.handle, self.owner, self.controller);
+        // Re-arm the line before any wait: the dispatch path's `fire` masked
+        // it on the previous completion (mask-before-wake). A driver sharing
+        // it may hold it masked no longer than the sharing budget, which
+        // bounds this park; one past it is silenced, and its own waiter woken
+        // to be told.
+        let settled = self.table.settle_shared(
+            self.handle,
+            self.owner,
+            self.table.now_ns(),
+            self.controller,
+            &mut |action| crate::waitq::act_on_sharer(self.audit, action),
+        );
+        if settled.is_some_and(|settled| settled.silenced) {
+            crate::waitq::irq_wake();
+        }
+        let deadline_ns = settled
+            .and_then(|settled| settled.due_ns)
+            .map_or(deadline_ns, |due| due.min(deadline_ns));
         let Some(hook) = wait_arch() else {
             return self.fall_back();
         };
@@ -310,10 +324,7 @@ impl IrqWaiter for IrqParkWaiter {
         // A wait the heap has no room to register could not be woken, so it
         // takes the bounded CPU park instead.
         // Under the line's key, so another line's fire leaves this park alone.
-        let key = self
-            .table
-            .line_for(self.handle, self.owner)
-            .map_or(WakeKey::NONE, irq_line_key);
+        let key = settled.map_or(WakeKey::NONE, |settled| irq_line_key(settled.line));
         if IRQ_WAITQ.register_keyed(key, task, deadline_ns).is_err() {
             return self.fall_back();
         }
@@ -343,6 +354,26 @@ impl IrqWaiter for IrqParkWaiter {
 }
 
 impl IrqParkWaiter {
+    /// The device has stopped asserting the interrupt the last wait answered:
+    /// arm the binding, so a line it shares delivers another's interrupt
+    /// before this one waits again.
+    pub fn serviced(&self) {
+        let _ = self.table.rearm(self.handle, self.owner, self.controller);
+    }
+
+    /// No request is outstanding and the device's interrupt sources are off,
+    /// so the binding holds the line for no fire until [`Self::active`]
+    /// ([`IrqTable::idle`]).
+    pub fn idle(&self) {
+        let _ = self.table.idle(self.handle, self.owner, self.controller);
+    }
+
+    /// A request is about to start, before the device's interrupt sources go
+    /// back on: the line's fires are the binding's own to take again.
+    pub fn active(&self) {
+        self.table.active(self.handle, self.owner);
+    }
+
     fn fall_back(&self) -> Result<(), IrqWaitAbort> {
         let park = self.fallback_park.ok_or(IrqWaitAbort::Unparkable)?;
         park(self.table, self.handle);

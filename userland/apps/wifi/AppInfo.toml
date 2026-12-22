@@ -1,0 +1,16 @@
+# Signed-AppInfo manifest source for the `wifi` command app
+# (plans/WIRELESS.md W10). The wireless service decides every request:
+# the person at the machine may change Wi-Fi with no capability at all, and
+# CAP_NET_ADMIN, armed only where the launching account's ceiling grants it,
+# lets an administrator change it from anywhere. CAP_CONSOLE_WRITE covers
+# standard output and standard error; CAP_CONSOLE_READ the echo-off
+# passphrase prompt; CAP_FS_ACCESS the bundle's own Help/ and a passphrase
+# file.
+id = "os.tairix.wifi"
+name = "wifi"
+title = "Wi-Fi"
+version = "0.1.0"
+kind = "command"
+capabilities = ["CAP_CONSOLE_WRITE", "CAP_CONSOLE_READ", "CAP_FS_ACCESS", "CAP_NET_ADMIN"]
+# This bundle's own 256x256 icon master in its Resources/ (plans/ICONS.md).
+library-icon = "wifi.png"

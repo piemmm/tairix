@@ -20,6 +20,14 @@ use tairix_virtio::{ChainView, MockHost, MockTransport};
 /// MAC address the mock device exposes through its config window.
 const DEVICE_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 
+/// The attachment the device's link coming up makes, which the tests' frames
+/// are made for.
+const ATTACHED: u32 = 1;
+
+/// The random octets a test's caller draws for a device that names no
+/// address.
+const LOCAL_SEED: [u8; 6] = [0x51, 0x0c, 0xa1, 0x5e, 0xed, 0x00];
+
 /// Build a `MockTransport` configured as a virtio-net device. The
 /// returned `Rc`s share state with the in-process peer:
 ///   - `tx_log` collects every transmitted frame.
@@ -70,8 +78,26 @@ fn build_device() -> (MockTransport, TxLog, RxQueue) {
 /// virtqueue, so a test can vary the ceiling the driver's derived depth is
 /// clamped to.
 fn build_device_with_queue_max(queue_max: u16) -> (MockTransport, TxLog, RxQueue) {
-    let mut t = MockTransport::new(2, queue_max, 0, 6);
+    build_device_offering(queue_max, 0)
+}
+
+/// `build_device_with_queue_max` offering `features`; offering
+/// `VIRTIO_NET_F_STATUS`, its link starts up.
+fn build_device_offering(queue_max: u16, features: u64) -> (MockTransport, TxLog, RxQueue) {
+    let status = features & wire::VIRTIO_NET_F_STATUS != 0;
+    let config_len = if status {
+        wire::CONFIG_STATUS_OFFSET + 2
+    } else {
+        wire::CONFIG_STATUS_OFFSET
+    };
+    let mut t = MockTransport::new(2, queue_max, features, config_len);
     t.set_config(0, &DEVICE_MAC);
+    if status {
+        t.set_config(
+            wire::CONFIG_STATUS_OFFSET,
+            &wire::VIRTIO_NET_S_LINK_UP.to_le_bytes(),
+        );
+    }
     let tx_log: Rc<RefCell<Vec<Frame>>> = Rc::new(RefCell::new(Vec::new()));
     let rx_queue: Rc<RefCell<VecDeque<Frame>>> = Rc::new(RefCell::new(VecDeque::new()));
     // RX shim (queue 0): consume one queued frame, write header + frame
@@ -156,8 +182,12 @@ fn test_machine() -> tairix_abi::BootFacts {
 fn open_net_with_host(t: MockTransport, host: &MockHost) -> (TestNet<'_>, &MockHost) {
     let device = t.into_shared();
     host.attach(&device);
-    let net =
-        Box::new(VirtioNet::open(Rc::clone(&device), host, Some(&test_machine())).expect("open"));
+    let net = Box::new(
+        VirtioNet::open(Rc::clone(&device), host, Some(&test_machine()), || {
+            Ok(MacAddress::local_unicast(LOCAL_SEED))
+        })
+        .expect("open"),
+    );
     let waits_at_open = host.notify_log().len();
     (
         TestNet {
@@ -243,16 +273,83 @@ fn deliver_tx(net: &TestNet<'_>) {
 
 #[test]
 fn open_reports_device_facts() {
-    let (t, _, _) = build_device();
+    let (t, _, _) = build_device_offering(8, wire::VIRTIO_NET_F_MAC);
     let host = &MockHost::new();
     let net = open_net(t, host);
     let facts = net.device_facts().expect("facts");
     facts.validate().expect("facts validate");
     assert_eq!(facts.mac, MacAddress::new(DEVICE_MAC));
+    assert_eq!(facts.permanent, facts.mac);
     assert_eq!(facts.mtu, 1500);
     assert_eq!(facts.link, LinkState::Up);
     assert_eq!(facts.offloads, NetOffloads::empty());
     assert_eq!(facts.rx_queues, 1);
+}
+
+#[test]
+fn an_address_is_drawn_only_for_a_device_that_names_none() {
+    let host = MockHost::new();
+    let drawn = core::cell::Cell::new(0);
+    let draw = || {
+        drawn.set(drawn.get() + 1);
+        Ok(MacAddress::local_unicast(LOCAL_SEED))
+    };
+    let (named, _, _) = build_device_offering(8, wire::VIRTIO_NET_F_MAC);
+    drop(VirtioNet::open(named, &host, Some(&test_machine()), draw).expect("open"));
+    assert_eq!(drawn.get(), 0, "its own address needs no randomness");
+    let (unnamed, _, _) = build_device();
+    drop(VirtioNet::open(unnamed, &host, Some(&test_machine()), draw).expect("open"));
+    assert_eq!(drawn.get(), 1);
+    let (unnamed, _, _) = build_device();
+    let starved = || Err(Errno::EntropyNotReady);
+    assert_eq!(
+        VirtioNet::open(unnamed, &host, Some(&test_machine()), starved).err(),
+        Some(OpenError::NoAddress(Errno::EntropyNotReady)),
+        "told apart from a device that failed"
+    );
+}
+
+#[test]
+fn a_device_naming_no_address_is_answered_at_a_local_one() {
+    let (t, _, _) = build_device();
+    let host = &MockHost::new();
+    let net = open_net(t, host);
+    assert_eq!(
+        net.device.borrow().negotiated_driver_features() & wire::VIRTIO_NET_F_MAC,
+        0
+    );
+    let facts = net.device_facts().expect("facts");
+    facts.validate().expect("facts validate");
+    assert_eq!(
+        facts.mac,
+        MacAddress::local_unicast(LOCAL_SEED),
+        "the configuration window's bytes name nothing without the feature"
+    );
+    assert_eq!(facts.permanent, facts.mac);
+}
+
+#[test]
+fn a_device_naming_an_address_no_interface_has_is_refused() {
+    for named in [[0u8; 6], [0x01, 0x00, 0x5e, 0x00, 0x00, 0x01]] {
+        let (mut t, _, _) = build_device_offering(8, wire::VIRTIO_NET_F_MAC);
+        t.set_config(0, &named);
+        let host = MockHost::new();
+        assert!(matches!(
+            VirtioNet::open(t, &host, Some(&test_machine()), || Ok(
+                MacAddress::local_unicast(LOCAL_SEED)
+            )),
+            Err(OpenError::Device(VirtioError::DeviceFault))
+        ));
+    }
+}
+
+/// What a service that moved nothing reports, on the link's first
+/// attachment.
+fn idle() -> ServiceReport {
+    ServiceReport {
+        attachment: 1,
+        ..ServiceReport::default()
+    }
 }
 
 /// A device that offers `VIRTIO_NET_F_STATUS` reports its live link state
@@ -272,34 +369,120 @@ fn link_status_reports_up_and_down() {
     );
     let host = &MockHost::new();
     let mut net = open_net(t, host);
-    assert_eq!(net.device_facts().expect("facts").link, LinkState::Up);
+    let facts = net.device_facts().expect("facts");
+    assert_eq!(facts.link, LinkState::Up);
+    assert_eq!(facts.attachment.generation, 1, "the link came up attached");
     let mut region = rings_region();
     let mut rings = bind_rings(&mut region, BufferClass::NonSensitive);
-    assert_eq!(
-        net.service(&mut rings).expect("service").link,
-        LinkState::Up
-    );
+    let report = net.service(&mut rings).expect("service");
+    assert_eq!((report.link, report.attachment), (LinkState::Up, 1));
     // The link drops (carrier lost). The device would raise a
     // config-change interrupt; the driver reads the new state on the next
     // service.
     net.device
         .borrow_mut()
         .set_config(wire::CONFIG_STATUS_OFFSET, &[0, 0]);
-    assert_eq!(
-        net.service(&mut rings).expect("service").link,
-        LinkState::Down
-    );
+    let report = net.service(&mut rings).expect("service");
+    assert_eq!((report.link, report.attachment), (LinkState::Down, 1));
     assert_eq!(net.device_facts().expect("facts").link, LinkState::Down);
-    // And it recovers.
+    // And it recovers, as a new attachment the stack re-validates.
     net.device.borrow_mut().set_config(
         wire::CONFIG_STATUS_OFFSET,
         &wire::VIRTIO_NET_S_LINK_UP.to_le_bytes(),
     );
-    assert_eq!(
-        net.service(&mut rings).expect("service").link,
-        LinkState::Up
-    );
+    assert_eq!(net.device_facts().expect("facts").attachment.generation, 2);
+    let report = net.service(&mut rings).expect("service");
+    assert_eq!((report.link, report.attachment), (LinkState::Up, 2));
     net.assert_never_waited();
+}
+
+/// Move the device's link to `link`, as a config change would.
+fn set_link(net: &TestNet<'_>, link: LinkState) {
+    let status = if link == LinkState::Up {
+        wire::VIRTIO_NET_S_LINK_UP
+    } else {
+        0
+    };
+    net.device
+        .borrow_mut()
+        .set_config(wire::CONFIG_STATUS_OFFSET, &status.to_le_bytes());
+}
+
+#[test]
+fn a_frame_made_for_the_attachment_the_link_left_is_never_sent() {
+    let (t, tx_log, _) = build_device_offering(8, wire::VIRTIO_NET_F_STATUS);
+    let host = &MockHost::new();
+    let mut net = open_net(t, host);
+    let mut region = rings_region();
+    let mut rings = bind_rings(&mut region, BufferClass::NonSensitive);
+    set_link(&net, LinkState::Down);
+    net.service(&mut rings).expect("down");
+    rings
+        .tx
+        .push(ATTACHED, &arp_frame())
+        .expect("queue for the first");
+    set_link(&net, LinkState::Up);
+    let report = net.service(&mut rings).expect("up again");
+    assert_eq!(report.attachment, ATTACHED + 1);
+    assert_eq!(report.transmitted, 0, "made for the attachment it left");
+    assert_eq!(rings.tx.is_empty(), Ok(true));
+    deliver_tx(&net);
+    assert!(tx_log.borrow().is_empty());
+
+    rings
+        .tx
+        .push(ATTACHED + 1, &arp_frame())
+        .expect("queue for this one");
+    assert_eq!(net.service(&mut rings).expect("send").transmitted, 1);
+}
+
+#[test]
+fn a_frame_received_before_a_new_attachment_is_not_taken_for_it() {
+    let (t, _, rx_queue) = build_device_offering(8, wire::VIRTIO_NET_F_STATUS);
+    let host = &MockHost::new();
+    let mut net = open_net(t, host);
+    let mut region = rings_region();
+    let mut rings = bind_rings(&mut region, BufferClass::NonSensitive);
+    set_link(&net, LinkState::Down);
+    net.service(&mut rings).expect("down");
+    rx_queue.borrow_mut().push_back(arp_frame());
+    deliver_rx(&net);
+    set_link(&net, LinkState::Up);
+    let report = net.service(&mut rings).expect("up again");
+    assert_eq!(report.attachment, ATTACHED + 1);
+    assert_eq!(report.received, 0);
+    assert_eq!(rings.rx_ring(0).expect("rx0").is_empty(), Ok(true));
+
+    // The pool went back to the device: the new attachment's frames flow.
+    rx_queue.borrow_mut().push_back(arp_frame());
+    deliver_rx(&net);
+    assert_eq!(net.service(&mut rings).expect("heard").received, 1);
+}
+
+#[test]
+fn a_link_that_bounced_between_doorbells_is_a_new_attachment() {
+    let (t, _, rx_queue) = build_device_offering(8, wire::VIRTIO_NET_F_STATUS);
+    let host = &MockHost::new();
+    let mut net = open_net(t, host);
+    let mut region = rings_region();
+    let mut rings = bind_rings(&mut region, BufferClass::NonSensitive);
+    assert_eq!(
+        net.service(&mut rings).expect("attached").attachment,
+        ATTACHED
+    );
+    rx_queue.borrow_mut().push_back(arp_frame());
+    deliver_rx(&net);
+    // Down and back before the next doorbell: the status reads up both times.
+    set_link(&net, LinkState::Down);
+    set_link(&net, LinkState::Up);
+    let report = net.service(&mut rings).expect("back");
+    assert_eq!(report.attachment, ATTACHED + 1);
+    assert_eq!(report.received, 0, "heard on the attachment that ended");
+    assert_eq!(
+        net.service(&mut rings).expect("steady").attachment,
+        ATTACHED + 1,
+        "the change is told once"
+    );
 }
 
 /// A device that does **not** offer `VIRTIO_NET_F_STATUS` has no
@@ -328,7 +511,7 @@ fn service_transmits_queued_frames_to_the_peer() {
     let mut region = rings_region();
     let mut rings = bind_rings(&mut region, BufferClass::NonSensitive);
     let frame = arp_frame();
-    rings.tx.push(&frame).expect("queue");
+    rings.tx.push(ATTACHED, &frame).expect("queue");
     let report = net.service(&mut rings).expect("service");
     assert_eq!(report.transmitted, 1);
     // The doorbell handed the frame to the device without waiting; driving
@@ -352,7 +535,7 @@ fn transmit_doorbell_never_waits_on_the_device() {
     let mut region = rings_region();
     let mut rings = bind_rings(&mut region, BufferClass::NonSensitive);
     let frame = arp_frame();
-    rings.tx.push(&frame).expect("queue");
+    rings.tx.push(ATTACHED, &frame).expect("queue");
     let report = net.service(&mut rings).expect("service never waits");
     assert_eq!(report.transmitted, 1);
     // Nothing waited: the frame is in flight, not yet consumed by the
@@ -362,7 +545,7 @@ fn transmit_doorbell_never_waits_on_the_device() {
     deliver_tx(&net);
     assert_eq!(tx_log.borrow().len(), 1);
     let report = net.service(&mut rings).expect("reap");
-    assert_eq!(report, ServiceReport::default());
+    assert_eq!(report, idle());
     net.assert_never_waited();
 }
 
@@ -430,7 +613,10 @@ fn build_multiqueue_device(pairs: u16, rx_sources: Vec<RxQueue>) -> MockTranspor
 fn bring_up_declares_the_device_quiesced_once_its_reset_confirms() {
     let (t, _tx, _rx) = build_device();
     let host = MockHost::new();
-    let _net = VirtioNet::open(t, &host, Some(&test_machine())).expect("open");
+    let _net = VirtioNet::open(t, &host, Some(&test_machine()), || {
+        Ok(MacAddress::local_unicast(LOCAL_SEED))
+    })
+    .expect("open");
     assert_eq!(host.quiesced_calls(), 1);
 }
 
@@ -440,8 +626,10 @@ fn a_device_whose_reset_never_confirms_is_refused_before_it_is_given_memory() {
     t.refuse_resets_after(0);
     let host = MockHost::new();
     assert!(matches!(
-        VirtioNet::open(t, &host, Some(&test_machine())),
-        Err(VirtioError::DeviceFault)
+        VirtioNet::open(t, &host, Some(&test_machine()), || Ok(
+            MacAddress::local_unicast(LOCAL_SEED)
+        )),
+        Err(OpenError::Device(VirtioError::DeviceFault))
     ));
     assert_eq!(host.quiesced_calls(), 0);
     assert_eq!(host.bytes_allocated(), 0);
@@ -451,7 +639,12 @@ fn a_device_whose_reset_never_confirms_is_refused_before_it_is_given_memory() {
 fn a_dropped_device_that_confirms_its_reset_releases_every_region() {
     let (t, _tx, _rx) = build_device();
     let host = MockHost::new();
-    drop(VirtioNet::open(t, &host, Some(&test_machine())).expect("open"));
+    drop(
+        VirtioNet::open(t, &host, Some(&test_machine()), || {
+            Ok(MacAddress::local_unicast(LOCAL_SEED))
+        })
+        .expect("open"),
+    );
     assert_eq!(host.slabs_outstanding(), 0);
 }
 
@@ -542,7 +735,10 @@ fn a_refused_queue_pair_command_resets_the_device_before_releasing_its_memory() 
         Ok(1)
     });
     t.reach(&host);
-    assert!(VirtioNet::open(t, &host, Some(&test_machine())).is_err());
+    assert!(VirtioNet::open(t, &host, Some(&test_machine()), || Ok(
+        MacAddress::local_unicast(LOCAL_SEED)
+    ))
+    .is_err());
     assert_eq!(host.slabs_outstanding(), 0);
 }
 
@@ -551,7 +747,10 @@ fn an_unanswered_queue_pair_command_keeps_what_the_device_may_still_write() {
     let host = MockHost::new();
     let mut t = multiqueue_device_answering(|_| Err(VirtioError::NoCompletion));
     t.reach(&host);
-    assert!(VirtioNet::open(t, &host, Some(&test_machine())).is_err());
+    assert!(VirtioNet::open(t, &host, Some(&test_machine()), || Ok(
+        MacAddress::local_unicast(LOCAL_SEED)
+    ))
+    .is_err());
     assert_eq!(
         host.slabs_outstanding(),
         1,
@@ -665,9 +864,10 @@ fn an_open_without_memory_for_its_rings_is_refused_as_out_of_memory() {
         VirtioNet::open(
             Rc::clone(&device),
             &MockHost::exhausted(),
-            Some(&test_machine())
+            Some(&test_machine()),
+            || Ok(MacAddress::local_unicast(LOCAL_SEED))
         ),
-        Err(VirtioError::OutOfMemory)
+        Err(OpenError::Device(VirtioError::OutOfMemory))
     ));
 }
 
@@ -680,8 +880,10 @@ fn a_transmit_queue_that_cannot_hold_one_frame_is_refused_before_it_is_programme
     let host = MockHost::new();
     device.borrow_mut().reach(&host);
     assert!(matches!(
-        VirtioNet::open(Rc::clone(&device), &host, Some(&test_machine())),
-        Err(VirtioError::QueueTooShallow)
+        VirtioNet::open(Rc::clone(&device), &host, Some(&test_machine()), || Ok(
+            MacAddress::local_unicast(LOCAL_SEED)
+        )),
+        Err(OpenError::Device(VirtioError::QueueTooShallow))
     ));
     assert_eq!(
         device.borrow_mut().publish_raw_used(wire::TX_QUEUE, 0, 0),
@@ -724,14 +926,14 @@ fn multiqueue_enables_queues_and_steers_receive_per_queue() {
     let n0 = rings
         .rx_ring(0)
         .expect("rx0")
-        .pop(&mut buf)
+        .pop(ATTACHED, &mut buf)
         .expect("pop")
         .expect("frame");
     assert_eq!(&buf[..n0], frame0.as_slice());
     let n1 = rings
         .rx_ring(1)
         .expect("rx1")
-        .pop(&mut buf)
+        .pop(ATTACHED, &mut buf)
         .expect("pop")
         .expect("frame");
     assert_eq!(&buf[..n1], frame1.as_slice());
@@ -757,7 +959,7 @@ fn service_egresses_a_burst_in_one_call_without_a_completion() {
     // all fit under the transmit pool depth, so one service drains them all.
     let frames = [tagged_frame(0x01), tagged_frame(0x02), tagged_frame(0x03)];
     for f in &frames {
-        rings.tx.push(f).expect("queue");
+        rings.tx.push(ATTACHED, f).expect("queue");
     }
     let report = net.service(&mut rings).expect("service never waits");
     assert_eq!(
@@ -799,7 +1001,7 @@ fn transmit_back_pressure_only_when_the_ring_is_full() {
         .map(|i| tagged_frame(u8::try_from(i).unwrap()))
         .collect();
     for f in &first {
-        rings.tx.push(f).expect("queue first batch");
+        rings.tx.push(ATTACHED, f).expect("queue first batch");
     }
     assert_eq!(
         net.service(&mut rings).expect("service").transmitted,
@@ -813,7 +1015,7 @@ fn transmit_back_pressure_only_when_the_ring_is_full() {
         .map(|i| tagged_frame(u8::try_from(0x80 + i).unwrap()))
         .collect();
     for f in &second {
-        rings.tx.push(f).expect("queue second batch");
+        rings.tx.push(ATTACHED, f).expect("queue second batch");
     }
     assert_eq!(net.service(&mut rings).expect("service").transmitted, 0);
 
@@ -853,7 +1055,7 @@ fn service_delivers_a_queued_frame_into_the_rx_ring() {
     let n = rings
         .rx_ring(0)
         .expect("rx0")
-        .pop(&mut buf)
+        .pop(ATTACHED, &mut buf)
         .expect("pop")
         .expect("frame");
     assert_eq!(n, payload.len());
@@ -868,7 +1070,7 @@ fn idle_service_reports_nothing_moved() {
     let mut region = rings_region();
     let mut rings = bind_rings(&mut region, BufferClass::NonSensitive);
     let report = net.service(&mut rings).expect("service");
-    assert_eq!(report, ServiceReport::default());
+    assert_eq!(report, idle());
 }
 
 #[test]
@@ -880,10 +1082,13 @@ fn runt_and_oversize_tx_frames_are_dropped_without_wedging() {
     let mut rings = bind_rings(&mut region, BufferClass::NonSensitive);
     // A runt, an over-MTU frame (fits the 2048-byte slot, exceeds
     // the 1514-byte device maximum), then a good frame.
-    rings.tx.push(&[0u8; 8]).expect("queue runt");
-    rings.tx.push(&[0u8; 2000]).expect("queue oversize");
+    rings.tx.push(ATTACHED, &[0u8; 8]).expect("queue runt");
+    rings
+        .tx
+        .push(ATTACHED, &[0u8; 2000])
+        .expect("queue oversize");
     let good = arp_frame();
-    rings.tx.push(&good).expect("queue good");
+    rings.tx.push(ATTACHED, &good).expect("queue good");
     let report = net.service(&mut rings).expect("service");
     assert_eq!(report.transmitted, 1);
     deliver_tx(&net);
@@ -903,7 +1108,7 @@ fn sensitive_class_round_trip_scrubs_staging() {
     let mut region = rings_region();
     let mut rings = bind_rings(&mut region, BufferClass::Sensitive);
     let tx_frame = arp_frame();
-    rings.tx.push(&tx_frame).expect("queue");
+    rings.tx.push(ATTACHED, &tx_frame).expect("queue");
     let report = net.service(&mut rings).expect("service tx");
     assert_eq!(report.transmitted, 1);
     deliver_tx(&net);
@@ -917,7 +1122,7 @@ fn sensitive_class_round_trip_scrubs_staging() {
     let n = rings
         .rx_ring(0)
         .expect("rx0")
-        .pop(&mut buf)
+        .pop(ATTACHED, &mut buf)
         .expect("pop")
         .expect("frame");
     assert_eq!(&buf[..n], rx_frame.as_slice());
@@ -937,13 +1142,10 @@ fn steady_state_traffic_allocates_no_new_dma() {
     let mut region = rings_region();
     let mut rings = bind_rings(&mut region, BufferClass::NonSensitive);
     let mut buf = vec![0u8; 2048];
-    assert_eq!(
-        net.service(&mut rings).expect("idle service"),
-        ServiceReport::default()
-    );
+    assert_eq!(net.service(&mut rings).expect("idle service"), idle());
     for _ in 0..8 {
         rx_queue.borrow_mut().push_back(frame.clone());
-        rings.tx.push(&frame).expect("queue");
+        rings.tx.push(ATTACHED, &frame).expect("queue");
         let report = net.service(&mut rings).expect("service");
         assert_eq!(report.transmitted, 1);
         // The device consumes the transmit chain and completes the receive
@@ -957,7 +1159,7 @@ fn steady_state_traffic_allocates_no_new_dma() {
         while rings
             .rx_ring(0)
             .expect("rx0")
-            .pop(&mut buf)
+            .pop(ATTACHED, &mut buf)
             .expect("pop")
             .is_some()
         {}
@@ -980,8 +1182,8 @@ fn corrupt_tx_slot_is_consumed_and_flow_continues() {
     // corrupted beyond the slot capacity.
     {
         let mut rings = bind_rings(&mut region, BufferClass::NonSensitive);
-        rings.tx.push(&[0u8; 60]).expect("queue victim");
-        rings.tx.push(&arp_frame()).expect("queue good");
+        rings.tx.push(ATTACHED, &[0u8; 60]).expect("queue victim");
+        rings.tx.push(ATTACHED, &arp_frame()).expect("queue good");
     }
     // Corrupt the first transmit slot's length prefix, as a hostile or
     // buggy peer would. Its offset is derived from the shared layout
@@ -1039,7 +1241,7 @@ fn deliver_and_pop_offload(net: &mut TestNet<'_>, frame: &[u8]) -> FrameOffload 
     let n = rings
         .rx_ring(0)
         .expect("rx0")
-        .pop_with(&mut offload, &mut buf)
+        .pop_with(ATTACHED, &mut offload, &mut buf)
         .expect("pop")
         .expect("frame");
     assert_eq!(&buf[..n], frame);
@@ -1177,6 +1379,7 @@ fn tx_checksum_frame_sets_needs_csum_header() {
     rings
         .tx
         .push_with(
+            ATTACHED,
             FrameOffload::TxChecksum {
                 csum_start: 34,
                 csum_offset: 16,
@@ -1220,7 +1423,7 @@ fn plain_tx_frame_emits_a_zero_header() {
     let mut net = open_net(t, host);
     let mut region = rings_region();
     let mut rings = bind_rings(&mut region, BufferClass::NonSensitive);
-    rings.tx.push(&arp_frame()).expect("queue");
+    rings.tx.push(ATTACHED, &arp_frame()).expect("queue");
     net.service(&mut rings).expect("service");
     deliver_tx(&net);
     assert_eq!(hdr_log.borrow()[0], [0u8; wire::HEADER_LEN]);
@@ -1270,6 +1473,7 @@ fn tx_segment_frame_sets_the_gso_header() {
     rings
         .tx
         .push_with(
+            ATTACHED,
             FrameOffload::TxSegment {
                 csum_start: 54,
                 csum_offset: 16,
@@ -1336,6 +1540,7 @@ fn tx_checksum_header_suppressed_when_host_csum_not_negotiated() {
     rings
         .tx
         .push_with(
+            ATTACHED,
             FrameOffload::TxChecksum {
                 csum_start: 34,
                 csum_offset: 16,
@@ -1437,7 +1642,7 @@ fn deliver_merged(net: &mut TestNet<'_>) -> Option<Vec<u8>> {
     let n = rings
         .rx_ring(0)
         .expect("rx0")
-        .pop(&mut buf)
+        .pop(ATTACHED, &mut buf)
         .expect("pop")
         .expect("frame");
     Some(buf[..n].to_vec())
@@ -1635,7 +1840,7 @@ fn receive_pool_captures_a_burst_in_one_service() {
         let n = rings
             .rx_ring(0)
             .expect("rx0")
-            .pop(&mut buf)
+            .pop(ATTACHED, &mut buf)
             .expect("pop")
             .expect("frame");
         assert_eq!(&buf[..n], expected.as_slice());

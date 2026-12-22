@@ -91,10 +91,6 @@ pub struct Endpoint {
     pub membership: OwnedMembership,
 }
 
-/// What every surface says of a [`ShownName`] that mixes scripts: that it
-/// may not be the name it looks like.
-pub const MIXED_SCRIPTS: &str = "Name mixes scripts";
-
 /// An endpoint's name as a surface shows it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ShownName {
@@ -113,8 +109,7 @@ impl Endpoint {
         let decoded = String::from_utf8_lossy(&self.name);
         ShownName {
             text: shown(&decoded).into_owned(),
-            mixes_scripts: tairix_unicode::restriction_level(&decoded)
-                == tairix_unicode::RestrictionLevel::MinimallyRestrictive,
+            mixes_scripts: tairix_visible::mixes_scripts(&decoded),
         }
     }
 

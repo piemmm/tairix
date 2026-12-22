@@ -375,8 +375,17 @@ where
     /// Larger than any file the fixture plants.
     const LARGEST: u64 = 128;
     let mut bytes = Vec::new();
-    vfs.read_bounded_via_secured(cred, &under(name)?, cached, LARGEST, usize::MAX, &mut bytes)
-        .map_err(|_| "read through the secured walk")?;
+    vfs.read_bounded_via_secured(
+        cred,
+        &under(name)?,
+        cached,
+        tairix_abi::fs::FinalLink::Follow,
+        LARGEST,
+        0,
+        usize::MAX,
+        &mut bytes,
+    )
+    .map_err(|_| "read through the secured walk")?;
     Ok(bytes)
 }
 

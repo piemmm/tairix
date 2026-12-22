@@ -314,14 +314,15 @@ pub(crate) static NULL_LIMIT_STORE: NullLimitStore = NullLimitStore;
 /// cannot self-elevate — only ask, with the target account's password. In
 /// tests it is an in-memory fixture.
 pub trait Elevator {
-    /// Read one line of secret input (terminal echo off) into `buf`,
-    /// returning the number of bytes filled. The caller zeroises `buf`.
+    /// Read one line of secret input into `buf`, asking with `prompt` once
+    /// terminal echo is off, returning the number of bytes filled. The
+    /// caller zeroises `buf`.
     ///
     /// # Errors
     ///
     /// Why no line was read: echo could not be suppressed (fail closed — a
     /// password must never render), or the read failed.
-    fn read_secret(&self, buf: &mut [u8]) -> Result<usize, SecretRefusal>;
+    fn read_secret(&self, prompt: &str, buf: &mut [u8]) -> Result<usize, SecretRefusal>;
 
     /// Run `program` with the arguments `args` as `username` after the
     /// supervisor re-authenticates `password`, blocking until it exits;
@@ -371,7 +372,7 @@ impl From<Errno> for Denied {
 pub(crate) struct NullElevator;
 
 impl Elevator for NullElevator {
-    fn read_secret(&self, _buf: &mut [u8]) -> Result<usize, SecretRefusal> {
+    fn read_secret(&self, _prompt: &str, _buf: &mut [u8]) -> Result<usize, SecretRefusal> {
         Err(SecretRefusal::NoTerminal(Errno::NotImplemented))
     }
 

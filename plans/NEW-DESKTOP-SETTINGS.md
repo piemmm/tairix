@@ -72,6 +72,7 @@ dropped is a category the surface then has to lie about.
 | **DS34** | Settings hygiene: a reading never rebuilds the form while a choice list is open on another row (the configuration, share, cooling, sound and effects readings are held until it closes; the resolver, account, files, screensaver, catalog and notifying-source readings are not yet); one `pick`/`set` pair (`machine.rs` repeats `form.rs`'s); refusals stated in words, not `Errno` debug names. The facts, network, account and files readers share one client half (`ReadingDesk`); the mount walk and the configuration reader keep their own, carrying a notice, damage and a retry schedule | DS3 | DS34 | in progress |
 | **DS35** | Network Shares — the network shares the reader can see connected, one row each with its server's standing as the mount table states it, in the words Storage uses (followed through the `Mounts` notice while the pane is on show, a standing restating its own row); and the machine's SMB floor (`smb.dialect.floor`) staged through the one `configure` run and re-read on the `Configuration` notice | DS5, DS6, `plans/SMB.md` SMB13 | §2, §3 | done |
 | **DS36** | Sharing's three disclosed panes (`plans/SHARING.md` SH10): **Sharing**, the `sharing` class's services read with `SERVICE_CLASS`, a checkbox each asking at once for the captured `Service` task, their state followed on the `Services` notice; **File Sharing**, the shares document read with `system_config_read`, its per-account, per-group and everyone-else access, *Add folder…* through the picker's `FolderPath` purpose, and each account's SMB sign-in — one `configure` run with an `--expect` per key, or one `usermod --smb-sign-in` run, adopted exactly as asked, a typed password offered to the broker's `VerifyAccount` on a worker once `usermod` went in; **Network Shares**, DS35 | DS35, `plans/SHARING.md` SH2–SH7, SH9 | §2, §3 | done |
+| **DS37** | Wi-Fi — the radio, its connection, the networks in range with the passphrase typed on rows opened beneath one, a network by its name, the remembered networks as one chooser and its controls (*Forget…* behind an alert), acting on `wlan-v1` directly on a worker over the session's trip desk and followed on the `Wireless` notice; the machine's `wireless.*` policy staged through the one `configure` run | DS6, DS27, `plans/WIRELESS.md` W9, W10 | §2; `plans/WIRELESS.md` §8 | done |
 
 **DS9a, the plumbing the pane composes.** DS9's read half needs three
 answers of different authority, and its write half needs tools an
@@ -311,7 +312,9 @@ write path on landing.
   application's do (`plans/OPEN-DEFECTS.md` D653).
 
 - **Not in this plan:** the audio, Bluetooth, print, touch, wireless, and
-  sharing subsystems themselves (§3 names each one's prerequisite); the
+  sharing subsystems themselves — the panes compose those that exist
+  (`plans/SOUND.md`, `plans/WIRELESS.md`, `plans/SHARING.md`), and §3 names
+  the prerequisite of each that does not; the
   compositor's window furniture; the desktop resolution's scaling and its
   Keep/Revert trial (`plans/DISPLAY.md` D11 — this plan only offers the
   choice); setting the output's own mode (there is no mode-set request in
@@ -433,7 +436,7 @@ owner the change goes to; the last column is what a refusal looks like.
 | Power | — | — (no policy interface, §3) | pane states absence |
 | Raspberry Pi (shown on a Raspberry Pi only) | ungated `system_config_read`, parsed by `lib/sysconfig`; ungated `thermal-v1` `Status` from `thermald` | elevated `configure`, which asks the settings service; `thermald` follows the store | working copy stands, refusal stated; a reading not answered is stated |
 | Networking → Ethernet | nothing ungated exists: the live readings need `CAP_SYSINFO_HW`/`CAP_SYSINFO_GLOBAL` and stay the Switchboard's, and `network.conf` carries the very identity and addressing those gates protect. The configured addressing is read by the admin-authenticated run (DS8a) | elevated `configure`, which asks the settings service for the change and hands the changed interfaces to the running stack (DS8) | pane states where the live readings live; a refused apply keeps the working copy and states why |
-| Networking → Wi-Fi | — | — | pane states absence (§3) |
+| Networking → Wi-Fi | `wlan-v1` `Access`, `Interfaces`, `Status`, `Networks` (the shown radio's) and `Known` on a worker (`tairix_wlanclient::trip`), re-read on the `Wireless` notice; ungated `system_config_read` of `wireless.*`, parsed by `lib/sysconfig`; the zone store's regions for the country | `wlan-v1` `Scan`, `SetRadio`, `Disconnect`, `Join`, `Forget`, `SetAutojoin`, `SetPrivate`, admitted by `wland` for an administrator or whoever is at the machine (`plans/WIRELESS.md` §8); elevated `configure` for the policy rows | a control the service would refuse drawn denied under an Authority Mark; a refused command or a failed join raised as an alert; the policy's working copy stands, refusal stated |
 | Networking → DNS | ungated `NET_RESOLVER_SERVERS` (the live aggregated set) | elevated `configure` over each interface's own `dns.servers` (DS8) | reading renders unmeasured; a refused apply keeps the working copy and states why |
 | Networking → TCP/IP | ungated `system_config_read`, parsed by `lib/sysconfig` | elevated `configure`, which asks the settings service and hands the policy to the running stack | working copy stands, refusal stated; a stack that did not take it keeps the saved value for next boot and says so |
 | Bluetooth | — | — | pane states absence (§3) |
@@ -472,7 +475,6 @@ would change nothing.
 | Printers & Scanners | no print spooler, no scan API, no driver class | a new `plans/PRINTING.md` |
 | Touchscreen | nothing to set: a touchscreen covers the one screen edge to edge, and what a touch means is the recogniser's (`plans/POINTING.md`) | a second screen, to choose which one a touchscreen covers |
 | Sharing → screen and web sharing | no VNC/RDP or HTTP server in the tree: nothing serves this machine's screen or pages to others | a plan of its own for each |
-| Networking → Wi-Fi | no 802.11 driver, no supplicant, no scan/associate vocabulary | a new `plans/WIRELESS.md` |
 | Displays → the output's own mode, rotation, arrangement | `display_ipc` (`Query`, `Configure`, `Present`, `QueryStats`, `SetPower`) lists no output modes and sets none, and there is one output per seat | a mode-enumeration and mode-set request in `display_ipc` with driver support, and a second output to arrange |
 | Power → sleep, battery | no power-supply or battery interface, and no driver to serve one; the processor's temperature and fan are the Raspberry Pi category's, the one board with both | a power-supply interface and its driver + an ACPI/PSCI sleep path |
 | Keyboard → layout, modifier remap | exactly one hard-coded US ANSI table (`lib/hid::console`) | a layout registry (`lib/keymap` grows the data; the seat selects) |
@@ -1139,7 +1141,8 @@ the `match.mac` hardware identity and the static addressing those two gates
 exist to protect, so serving it ungated would defeat them. The live readings
 stay the Switchboard's, exactly as `VOLUME_IO_HEALTH` does for Storage; DS8a
 gives the pane the *configured* addressing instead, answered by an
-administrator-authenticated run. Wi-Fi keeps its §3 absence.
+administrator-authenticated run. Wi-Fi is composed over the wireless
+service (`plans/WIRELESS.md` W14).
 
 **One shared address spelling.** Rendering an address was duplicated three
 ways and two of them disagreed — `lib/procinfo` printed RFC 5952 canonical

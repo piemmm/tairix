@@ -33,6 +33,7 @@
 //! reader made; the pane renders the document that choice implies and the
 //! session decides whether to adopt it.
 
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -42,6 +43,7 @@ use tairix_abi::net_ipc::NetServerAddr;
 use tairix_abi::time::Duration64;
 use tairix_abi::users_admin::SmbSignInState;
 use tairix_abi::window_ipc::PreviewSubject;
+use tairix_abi::wlan::IfName;
 use tairix_abi::zone::ZoneName;
 use tairix_abi::{BundleId, Errno};
 use tairix_appconf::Registry;
@@ -66,6 +68,8 @@ use tairix_wallpaper::{
     IdleAfter, PointerSpeed, PointerTrail, PrimaryButton, RepeatRate, Resolution, SettingsKey,
     TextFamily, TextSize, WallpaperFit,
 };
+use tairix_wlanclient::trip::{asks_passphrase, JoinAsk, Unjoinable, Wanted, NAMED_SECURITY};
+use tairix_wlanclient::Sighting;
 
 use crate::accounts::{
     self, AccountApply, AccountFacts, AccountField, AccountSetting, Unappliable,
@@ -74,7 +78,7 @@ use crate::civil::{self, CivilChoices};
 use crate::effects::{self, EffectsAsk, EffectsReading, EffectsRow};
 use crate::files::FilesSetting;
 use crate::fileshare::{self, ShareEdit, ShareRow, SharesDoc, VerifyJob};
-use crate::machine::MachineSetting;
+use crate::machine::{MachineSetting, Offers};
 use crate::network::{self, Addressing, Choice, IfaceSetting};
 use crate::notices;
 use crate::pi::Cooling;
@@ -83,6 +87,7 @@ use crate::saver::{self, SaverEntry, SaverRow};
 use crate::services::{self, ServiceRow, ServicesKnown};
 use crate::sharing::SharesKnown;
 use crate::sound::{self, SoundReading, SoundRow};
+use crate::wifi::{self, JoinTarget, Moved, WifiAsk, WifiReading, WifiRow, WifiView};
 
 /// The UI scales the surface offers, as percentages of the reference
 /// density.
@@ -1265,6 +1270,9 @@ pub(crate) enum Owner {
     /// One row of the File Sharing pane: the shares document's, which
     /// `configure` writes, or an account's sign-in, which `usermod` changes.
     Share(ShareRow),
+    /// One row of the Wi-Fi pane, whose radios and remembered networks the
+    /// wireless service owns.
+    Wifi(WifiRow),
 }
 
 /// A settable a composition **declares** in a static table, as opposed to
@@ -1357,14 +1365,15 @@ impl Action {
 pub(crate) const DISCARDED_NOTE: &str =
     "Changed elsewhere while you were changing it, so your change was discarded.";
 
-/// `setting`'s row as `config` and `cooling` build it, noting a staged change
+/// `setting`'s row as `config` and `offers` build it, noting a staged change
 /// a move of the store `discarded`.
 fn machine_row(
     setting: MachineSetting,
-    (config, cooling): (Option<&SystemConfig>, &Cooling),
+    config: Option<&SystemConfig>,
+    offers: Offers<'_>,
     discarded: &[MachineSetting],
 ) -> FieldRow {
-    let row = setting.row(config, cooling);
+    let row = setting.row(config, offers);
     if !discarded.contains(&setting) {
         return row;
     }
@@ -1402,7 +1411,11 @@ impl Declared {
             ),
             Self::Machine(setting) => machine_row(
                 setting,
-                (documents.config, documents.cooling),
+                documents.config,
+                Offers {
+                    cooling: documents.cooling,
+                    civil: documents.civil,
+                },
                 documents.discarded,
             ),
             Self::Files(setting) => setting.row(documents.files),
@@ -1524,6 +1537,20 @@ const SHARING_GROUPS: [GroupSpec; 1] = [GroupSpec {
          never used, and a server that cannot do both is never reached, whatever version is \
          chosen.",
     ),
+}];
+
+/// The Wi-Fi pane's declared group: the machine's Wi-Fi policy, staged and
+/// applied through the settings writer as every machine setting is. Its other
+/// plates are discovered from the wireless service.
+const WIFI_GROUPS: [GroupSpec; 1] = [GroupSpec {
+    caption: "THIS COMPUTER",
+    settings: &[
+        Declared::Machine(MachineSetting::WirelessControl),
+        Declared::Machine(MachineSetting::WirelessCountry),
+        Declared::Machine(MachineSetting::WirelessPrivateAddress),
+    ],
+    pictures: None,
+    footnote: None,
 }];
 
 /// The Appearance pane's groups.
@@ -1886,6 +1913,10 @@ pub enum Composition {
     /// The File Sharing pane: the folders this computer shares, their
     /// access, and each account's SMB sign-in.
     FileSharing,
+    /// The Networking → Wi-Fi pane: the radio, its connection, the networks
+    /// in range and those remembered, discovered from the wireless service,
+    /// then the machine's Wi-Fi policy.
+    WiFi,
 }
 
 impl Composition {
@@ -1910,6 +1941,7 @@ impl Composition {
             Self::RaspberryPi => &RASPBERRY_PI_GROUPS,
             Self::Files => &FILES_GROUPS,
             Self::NetworkShares => &SHARING_GROUPS,
+            Self::WiFi => &WIFI_GROUPS,
             Self::Ethernet
             | Self::Dns
             | Self::Users
@@ -1950,7 +1982,8 @@ impl Composition {
             | Self::Users
             | Self::RaspberryPi
             | Self::NetworkShares
-            | Self::FileSharing => Posture::Staged,
+            | Self::FileSharing
+            | Self::WiFi => Posture::Staged,
         }
     }
 
@@ -2012,7 +2045,15 @@ impl Composition {
                 | Self::TcpIp
                 | Self::RaspberryPi
                 | Self::NetworkShares
+                | Self::WiFi
         )
+    }
+
+    /// Whether this composition's rows offer the zone store's regions: the
+    /// Language & Region pane's, and the Wi-Fi country's.
+    #[must_use]
+    pub(crate) const fn reads_regions(self) -> bool {
+        matches!(self, Self::Language | Self::WiFi)
     }
 
     /// Whether this composition lists the network shares the mount table
@@ -2080,7 +2121,8 @@ impl Composition {
             | Self::Files
             | Self::NetworkShares
             | Self::SharingServices
-            | Self::FileSharing => &[],
+            | Self::FileSharing
+            | Self::WiFi => &[],
         }
     }
 
@@ -2118,6 +2160,11 @@ impl Composition {
                 .collect(),
             Self::SharingServices => services::SERVICES_FACTS.to_vec(),
             Self::FileSharing => fileshare::FILE_SHARING_FACTS.to_vec(),
+            Self::WiFi => wifi::WIFI_FACTS
+                .iter()
+                .copied()
+                .chain(self.declared_labels())
+                .collect(),
             // A saver's own rows are discovered, so the subject they are
             // searched by stands for them, with the feeds' rows and the
             // preview the chosen saver's group carries.
@@ -2249,8 +2296,26 @@ impl Composition {
                 ))
             }
             Self::FileSharing => file_sharing(documents),
+            Self::WiFi => self.wifi(documents),
             _ => self.declared(documents),
         }
+    }
+
+    /// The Wi-Fi pane: the plates discovered from the wireless service, then
+    /// the declared policy.
+    fn wifi(self, documents: &Documents<'_>) -> Built {
+        let (groups, rows) = wifi::groups(
+            documents.wifi.map(|reading| &**reading),
+            documents.wifi_view,
+        );
+        let mut built = self.declared(documents);
+        for (at, (group, rows)) in groups.into_iter().zip(rows).enumerate() {
+            built.groups.insert(at, group);
+            built
+                .owners
+                .insert(at, rows.into_iter().map(Owner::Wifi).collect());
+        }
+        built
     }
 
     /// The Network Shares pane: its declared floor beneath the shares the
@@ -2437,6 +2502,10 @@ pub(crate) struct Documents<'a> {
     /// The sound devices and captures the audio service answered with, or
     /// `None` while the reading has not landed.
     pub(crate) sound: Option<&'a SoundReading>,
+    /// What the wireless service answered, or `None` while nothing has.
+    pub(crate) wifi: Option<&'a Rc<WifiReading>>,
+    /// What the reader is doing on the Wi-Fi pane.
+    pub(crate) wifi_view: &'a WifiView,
     /// What the cooling service has answered.
     pub(crate) cooling: &'a Cooling,
     /// What is known of the network shares the mount table shows the reader.
@@ -2486,6 +2555,7 @@ const fn secret_owner(owner: Owner) -> bool {
         | Owner::Files(_)
         | Owner::Service(_) => false,
         Owner::Share(row) => row.is_secret(),
+        Owner::Wifi(row) => matches!(row, WifiRow::Passphrase(_)),
     }
 }
 
@@ -2557,6 +2627,8 @@ pub enum FormOutcome {
         /// Whether the interaction has ended.
         settled: bool,
     },
+    /// The reader asked something of the wireless service.
+    Wifi(WifiAsk),
 }
 
 /// A change a form has staged: the `<key> <value>` an apply writes, and what
@@ -2616,6 +2688,14 @@ pub struct Form {
     /// restates it rather than dropping back to unmeasured.
     resolvers: Option<Vec<NetServerAddr>>,
     sound: Option<SoundReading>,
+    /// The shell's reading, shared: a change the reader makes on it before
+    /// the service answers is the form's own copy.
+    wifi: Option<Rc<WifiReading>>,
+    /// What the reader is doing on the Wi-Fi pane.
+    wifi_view: WifiView,
+    /// The join the reader asked for, held for the caller to take once: it
+    /// carries the passphrase, so it is never part of an outcome.
+    wifi_join: Option<JoinAsk>,
     /// What the cooling service has answered.
     cooling: Cooling,
     /// What is known of the network shares the mount table showed the
@@ -2703,6 +2783,9 @@ impl Form {
             staged: documents.staged.to_vec(),
             resolvers: documents.resolvers.map(<[_]>::to_vec),
             sound: documents.sound.cloned(),
+            wifi: documents.wifi.cloned(),
+            wifi_view: documents.wifi_view.clone(),
+            wifi_join: None,
             cooling: documents.cooling.clone(),
             shares: documents.shares.clone(),
             services: documents.services.clone(),
@@ -2820,7 +2903,8 @@ impl Form {
             .filter_map(|owner| match owner {
                 Owner::Machine(setting) => Some(machine_row(
                     *setting,
-                    (self.config.as_ref(), &self.cooling),
+                    self.config.as_ref(),
+                    self.machine_offers(),
                     &self.discarded,
                 )),
                 _ => None,
@@ -2853,6 +2937,79 @@ impl Form {
     pub(crate) fn adopt_sound(&mut self, reading: Option<&SoundReading>) {
         self.sound = reading.cloned();
         self.rebuild();
+    }
+
+    /// Adopt what the wireless service answered, reporting into `damage` the
+    /// rows it moved: none for the reading already held, each row in place
+    /// while every row still stands, and a rebuild where one came or went.
+    ///
+    /// In place matters: the service announces a signal's every move, and a
+    /// rebuild would cost the whole pane and move a caret being typed with.
+    pub(crate) fn adopt_wifi(
+        &mut self,
+        reading: Option<&Rc<WifiReading>>,
+        place: ColumnPlace<'_>,
+        damage: &mut Region,
+    ) {
+        let parts = match (self.wifi.as_deref(), reading.map(|fresh| &**fresh)) {
+            (Some(held), Some(fresh)) => held.moved(fresh),
+            (None, None) => Moved::default(),
+            _ => Moved::EVERYTHING,
+        };
+        self.wifi = reading.cloned();
+        if !parts.any() || self.composition != Composition::WiFi {
+            return;
+        }
+        let plates = wifi::plates(self.wifi.as_deref(), &self.wifi_view);
+        let standing = self.owners.len() == plates.len() + WIFI_GROUPS.len()
+            && self.owners.iter().zip(&plates).all(|(held, (_, fresh))| {
+                held.len() == fresh.len()
+                    && held
+                        .iter()
+                        .zip(fresh)
+                        .all(|(held, fresh)| *held == Owner::Wifi(*fresh))
+            });
+        if !standing {
+            self.rebuild();
+            return;
+        }
+        // Only the rows drawn from a part that moved are derived again.
+        let before = self.layouts(place);
+        let mut moved = Vec::new();
+        for (at, (_, owners)) in plates.iter().enumerate() {
+            let Some(group) = self.column.groups_mut().get_mut(at) else {
+                continue;
+            };
+            for (index, (held, owner)) in group.rows_mut().iter_mut().zip(owners).enumerate() {
+                if !parts.touches(*owner) {
+                    continue;
+                }
+                let fresh = wifi::row(*owner, self.wifi.as_deref(), &self.wifi_view);
+                match fresh.map(|fresh| adopt_row(held, &fresh)) {
+                    Some(Adopted::Same) => {}
+                    Some(Adopted::Moved) => moved.push((at, index)),
+                    Some(Adopted::Reshaped) | None => {
+                        self.rebuild();
+                        return;
+                    }
+                }
+            }
+        }
+        self.report_moved(&before, &moved, place, damage);
+    }
+
+    /// The radio the Wi-Fi pane reads the networks of, `None` before the
+    /// reader chose one and the service named any.
+    pub(crate) fn wifi_radio(&self) -> Option<IfName> {
+        self.wifi
+            .as_deref()
+            .and_then(|reading| reading.shown(&self.wifi_view))
+            .map(|status| status.iface)
+    }
+
+    /// The join the reader asked for, taken once.
+    pub(crate) fn take_wifi_join(&mut self) -> Option<JoinAsk> {
+        self.wifi_join.take()
     }
 
     /// Adopt what the cooling service answered, reporting into `damage` the
@@ -3103,20 +3260,24 @@ impl Form {
         self.composition
     }
 
-    /// The per-interface edits the reader has staged, so a pane rebuilt
-    /// around this form keeps them.
-    #[must_use]
-    pub(crate) fn staged(&self) -> &[(IfaceSetting, String)] {
-        &self.staged
+    /// Take what a pane rebuilt around this form carries over: the staged
+    /// edits, the Wi-Fi view, and every masked entry typed into. The form is
+    /// about to be dropped, so nothing is copied.
+    pub(crate) fn take_carried(&mut self) -> crate::body::Carried {
+        crate::body::Carried {
+            interfaces: core::mem::take(&mut self.staged),
+            accounts: core::mem::take(&mut self.staged_accounts),
+            shares: core::mem::take(&mut self.staged_shares),
+            sign_in: self.staged_sign_in,
+            wifi_view: core::mem::take(&mut self.wifi_view),
+            secrets: self.take_secrets(),
+        }
     }
 
-    /// The per-account edits the reader has staged, so a pane rebuilt
-    /// around this form keeps them.
-    ///
-    /// A password is not among them, and cannot be: it lives only in the
-    /// masked entry that holds it, which a rebuild carries across rather
-    /// than re-deriving.
+    /// The per-account edits the reader has staged. A password is not among
+    /// them, and cannot be: it lives only in the masked entry that holds it.
     #[must_use]
+    #[cfg(test)]
     pub(crate) fn staged_accounts(&self) -> &[(AccountSetting, String)] {
         &self.staged_accounts
     }
@@ -3156,7 +3317,8 @@ impl Form {
             | Owner::Saver(_)
             | Owner::Files(_)
             | Owner::Service(_)
-            | Owner::Share(_) => None,
+            | Owner::Share(_)
+            | Owner::Wifi(_) => None,
             Owner::Machine(setting) => self.machine_change(setting).map(|(value, held)| Pending {
                 key: String::from(setting.key().name()),
                 value,
@@ -3175,6 +3337,14 @@ impl Form {
                     held,
                 })
             }
+        }
+    }
+
+    /// What the machine rows are offered beside the store.
+    fn machine_offers(&self) -> Offers<'_> {
+        Offers {
+            cooling: &self.cooling,
+            civil: self.civil,
         }
     }
 
@@ -3400,6 +3570,10 @@ impl Form {
     /// the desktop no render, and so is the keyboard cursor, so a choice that
     /// reshapes the pane leaves it where the reader put it.
     fn rebuild(&mut self) {
+        let cursor = self
+            .column
+            .cursor()
+            .and_then(|(group, row)| self.owners.get(group)?.get(row).copied());
         let carried = self.take_secrets();
         let pictures = self.pictures.take(self.column.groups_mut());
         let sharing = self.sharing();
@@ -3418,6 +3592,8 @@ impl Form {
             staged: &self.staged,
             resolvers: self.resolvers.as_deref(),
             sound: self.sound.as_ref(),
+            wifi: self.wifi.as_ref(),
+            wifi_view: &self.wifi_view,
             cooling: &self.cooling,
             shares: &self.shares,
             services: &self.services,
@@ -3436,6 +3612,11 @@ impl Form {
         self.found_badges = groups.iter().map(|group| group.badge().cloned()).collect();
         self.pictures.adopt(built.pictured, &mut groups, pictures);
         self.column.replace(groups);
+        // Kept on the row it was on rather than on its old place: a reading
+        // that adds a row above it must not move typing to another field.
+        if let Some((group, row)) = cursor.and_then(|owner| self.locate(owner)) {
+            self.column.place_cursor(group, row);
+        }
         self.restore_secrets(carried);
         self.restate_badges();
         self.reshaped = true;
@@ -3453,7 +3634,7 @@ impl Form {
     ///
     /// Keyed by the settable rather than by position, because a rebuild
     /// may place the same field on a different row.
-    fn take_secrets(&mut self) -> Vec<(Owner, FieldControl)> {
+    pub(crate) fn take_secrets(&mut self) -> Vec<(Owner, FieldControl)> {
         let mut taken = Vec::new();
         for (group, rows) in self.owners.iter().enumerate() {
             for (row, owner) in rows.iter().enumerate() {
@@ -3488,22 +3669,42 @@ impl Form {
     /// An entry whose settable the rebuild no longer draws is dropped
     /// here, which erases it: a secret for an account that has left the
     /// listing is one this window has no reason to hold.
-    fn restore_secrets(&mut self, carried: Vec<(Owner, FieldControl)>) {
+    pub(crate) fn restore_secrets(&mut self, carried: Vec<(Owner, FieldControl)>) {
         for (owner, control) in carried {
             let Some((group, row)) = self.locate(owner) else {
                 continue;
             };
+            let verdict = self.secret_verdict(owner, &control);
             if let Some(held) = self
                 .column
                 .groups_mut()
                 .get_mut(group)
                 .and_then(|plate| plate.rows_mut().get_mut(row))
             {
-                // The row keeps the cursor it was seated with.
-                let focus = held.state().focus;
+                // The entry brings back its text and any verdict on it; the
+                // row keeps the cursor and the authority its rebuild gave it.
+                let rebuilt = held.state();
                 *held.control_mut() = control;
-                held.set_focused(focus.focused || focus.in_focus_field);
+                held.set_state(ControlState {
+                    validation: verdict.map_or(rebuilt.validation, ValidationState::of),
+                    ..rebuilt
+                });
+                held.set_focused(rebuilt.focus.focused || rebuilt.focus.in_focus_field);
             }
+        }
+    }
+
+    /// Whether the secret `control` holds is one `owner`'s field admits,
+    /// for a field with a rule of its own; a passphrase is judged only when
+    /// it is used.
+    fn secret_verdict(&self, owner: Owner, control: &FieldControl) -> Option<bool> {
+        match (owner, control) {
+            (Owner::Account(setting), FieldControl::Secret(entry)) => Some(
+                entry
+                    .secret()
+                    .is_some_and(|typed| setting.field.admits(typed, self.accounts.groups_slice())),
+            ),
+            _ => None,
         }
     }
 
@@ -3726,6 +3927,8 @@ impl Form {
             column,
             owners,
             sound,
+            wifi,
+            wifi_view,
             effects,
             settings,
             civil,
@@ -3769,7 +3972,14 @@ impl Form {
                             .and_then(|saver| row.row(saver, settings, catalog))
                     }
                     (Owner::Machine(changed), Owner::Machine(setting)) if changed == setting => {
-                        Some(machine_row(setting, (config.as_ref(), cooling), discarded))
+                        let offers = Offers {
+                            cooling,
+                            civil: *civil,
+                        };
+                        Some(machine_row(setting, config.as_ref(), offers, discarded))
+                    }
+                    (Owner::Wifi(changed), Owner::Wifi(row)) if wifi::touches(changed, row) => {
+                        wifi::row(row, wifi.as_deref(), wifi_view)
                     }
                     (Owner::Files(changed), Owner::Files(setting)) if changed == setting => {
                         Some(setting.row(files.as_ref()))
@@ -3810,6 +4020,9 @@ impl Form {
         }
         if let Owner::Share(row) = owner {
             return self.share_acted(row, &action.action);
+        }
+        if let Owner::Wifi(row) = owner {
+            return self.wifi_acted(row, &action.action);
         }
         match action.action {
             FieldAction::Selected { index } => self.chose(owner, index),
@@ -3855,6 +4068,266 @@ impl Form {
             // closing, or an entry dismissed, which changes the pixels and
             // nothing else.
             _ => FormOutcome::Changed,
+        }
+    }
+
+    /// What a Wi-Fi row's `action` asks of the wireless service, or opens,
+    /// closes or chooses on the pane.
+    ///
+    /// Choosing what the pane shows is the reader's whatever they may do; a
+    /// command is asked only by a reader the service would take it from, so a
+    /// control drawn denied asks nothing even should an action reach it.
+    fn wifi_acted(&mut self, row: WifiRow, action: &FieldAction) -> FormOutcome {
+        let Some(reading) = self.wifi.as_deref() else {
+            return FormOutcome::Changed;
+        };
+        let may_change = reading.may_change();
+        let chosen = reading
+            .chosen_known(&self.wifi_view)
+            .map(|record| record.network);
+        match (row, action) {
+            (WifiRow::Device, FieldAction::Selected { index }) => {
+                let Some(iface) = reading.radio_at(*index) else {
+                    return FormOutcome::Changed;
+                };
+                self.wifi_view.radio = Some(iface);
+                self.wifi_view.open = None;
+                self.wifi_view.refused = None;
+                self.rebuild();
+                FormOutcome::Wifi(WifiAsk::Scan(iface))
+            }
+            (WifiRow::Known, FieldAction::Selected { index }) => {
+                if let Some(network) = reading.known_at(*index) {
+                    self.wifi_view.known = Some(network);
+                    self.restating = Some(Owner::Wifi(row));
+                }
+                FormOutcome::Changed
+            }
+            (WifiRow::NamedSecurity, FieldAction::Selected { index }) => {
+                if *index < NAMED_SECURITY.len() && *index != self.wifi_view.security {
+                    self.wifi_view.security = *index;
+                    self.wifi_view.refused = None;
+                    self.rebuild();
+                }
+                FormOutcome::Changed
+            }
+            (WifiRow::Remember(_), FieldAction::Set { on }) => {
+                self.wifi_view.remember = *on;
+                self.restating = Some(Owner::Wifi(row));
+                FormOutcome::Changed
+            }
+            (
+                WifiRow::NamedName | WifiRow::Passphrase(_),
+                FieldAction::Text(TextAction::Cancelled),
+            ) => self.close_join(),
+            (WifiRow::NamedName, FieldAction::Text(TextAction::Edited)) => {
+                let typed = self.text_of(Owner::Wifi(row)).map(String::from);
+                if let Some(typed) = typed {
+                    self.wifi_view.name = typed;
+                }
+                self.clear_join_refusal();
+                FormOutcome::Changed
+            }
+            (WifiRow::Passphrase(_), FieldAction::Text(TextAction::Edited)) => {
+                self.clear_join_refusal();
+                FormOutcome::Changed
+            }
+            _ if !may_change => FormOutcome::Changed,
+            (WifiRow::Power(iface), FieldAction::Set { on }) => {
+                let ask = WifiAsk::SetRadio { iface, on: *on };
+                if self.foresee(ask) {
+                    // Off, a radio shows no connection and nothing in range.
+                    self.wifi_view.open = None;
+                    self.rebuild();
+                }
+                FormOutcome::Wifi(ask)
+            }
+            (WifiRow::Disconnect(iface), FieldAction::Activated) => {
+                FormOutcome::Wifi(WifiAsk::Disconnect(iface))
+            }
+            (WifiRow::Nearby(seen), FieldAction::Activated) => self.join_nearby(seen),
+            (WifiRow::Named, FieldAction::Activated) => {
+                if self.wifi_view.open == Some(JoinTarget::Named) {
+                    self.submit_join(JoinTarget::Named)
+                } else {
+                    self.open_join(JoinTarget::Named)
+                }
+            }
+            (WifiRow::Passphrase(target), FieldAction::Text(TextAction::Submitted)) => {
+                self.submit_join(target)
+            }
+            (WifiRow::NamedName, FieldAction::Text(TextAction::Submitted)) => {
+                self.submit_join(JoinTarget::Named)
+            }
+            (WifiRow::Autojoin, FieldAction::Set { on }) => match chosen {
+                Some(network) => self.wifi_changed(row, WifiAsk::SetAutojoin { network, on: *on }),
+                None => FormOutcome::Changed,
+            },
+            (WifiRow::Private, FieldAction::Set { on }) => match chosen {
+                Some(network) => self.wifi_changed(row, WifiAsk::SetPrivate { network, on: *on }),
+                None => FormOutcome::Changed,
+            },
+            (WifiRow::Forget, FieldAction::Activated) => match chosen {
+                Some(network) => FormOutcome::Wifi(WifiAsk::Forget(network)),
+                None => FormOutcome::Changed,
+            },
+            _ => FormOutcome::Changed,
+        }
+    }
+
+    /// Ask `ask` of a remembered network, its `row` showing it at once.
+    fn wifi_changed(&mut self, row: WifiRow, ask: WifiAsk) -> FormOutcome {
+        if self.foresee(ask) {
+            self.restating = Some(Owner::Wifi(row));
+        }
+        FormOutcome::Wifi(ask)
+    }
+
+    /// Show `ask` as the service will hold it, answering whether the pane
+    /// moved.
+    fn foresee(&mut self, ask: WifiAsk) -> bool {
+        let Some(command) = ask.command() else {
+            return false;
+        };
+        self.wifi
+            .as_mut()
+            .is_some_and(|reading| WifiReading::apply(reading, &command))
+    }
+
+    /// Join the network in range `seen`: at once where nothing need be typed,
+    /// else with the passphrase its open join holds, opening one where none
+    /// is.
+    fn join_nearby(&mut self, seen: Sighting) -> FormOutcome {
+        let Some((network, iface)) = self
+            .wifi
+            .as_ref()
+            .and_then(|reading| Some((*reading.seen(seen)?, reading.networks_of()?)))
+        else {
+            return FormOutcome::Changed;
+        };
+        if !asks_passphrase(&network) {
+            return match JoinAsk::needing_nothing(iface, &network) {
+                Some(ask) => {
+                    self.wifi_join = Some(ask);
+                    FormOutcome::Wifi(WifiAsk::Join)
+                }
+                None => FormOutcome::Changed,
+            };
+        }
+        let target = JoinTarget::Nearby(seen);
+        if self.wifi_view.open == Some(target) {
+            self.submit_join(target)
+        } else {
+            self.open_join(target)
+        }
+    }
+
+    /// Open the rows a join of `target` is typed on, the keyboard on the
+    /// first, closing any other: a passphrase typed for another network is
+    /// erased with its row.
+    fn open_join(&mut self, target: JoinTarget) -> FormOutcome {
+        self.wifi_view.open = Some(target);
+        self.wifi_view.remember = true;
+        self.wifi_view.refused = None;
+        self.rebuild();
+        let first = match target {
+            JoinTarget::Nearby(_) => WifiRow::Passphrase(target),
+            JoinTarget::Named => WifiRow::NamedName,
+        };
+        if let Some((group, row)) = self.locate(Owner::Wifi(first)) {
+            self.column.place_cursor(group, row);
+        }
+        FormOutcome::Changed
+    }
+
+    /// Close the open join, its passphrase erased with its row, the keyboard
+    /// back on the row that opened it.
+    fn close_join(&mut self) -> FormOutcome {
+        let Some(target) = self.wifi_view.open.take() else {
+            return FormOutcome::Changed;
+        };
+        self.wifi_view.refused = None;
+        self.rebuild();
+        let opener = match target {
+            JoinTarget::Nearby(seen) => WifiRow::Nearby(seen),
+            JoinTarget::Named => WifiRow::Named,
+        };
+        if let Some((group, row)) = self.locate(Owner::Wifi(opener)) {
+            self.column.place_cursor(group, row);
+        }
+        FormOutcome::Changed
+    }
+
+    /// Ask the join typed for `target`, closing its rows; or say on the row
+    /// at fault why it cannot be asked, leaving them open.
+    fn submit_join(&mut self, target: JoinTarget) -> FormOutcome {
+        let Some(asked) = self.typed_join(target) else {
+            return FormOutcome::Changed;
+        };
+        match asked {
+            Ok(ask) => {
+                self.wifi_join = Some(ask);
+                self.wifi_view.open = None;
+                self.wifi_view.refused = None;
+                if target == JoinTarget::Named {
+                    self.wifi_view.name.clear();
+                }
+                self.rebuild();
+                FormOutcome::Wifi(WifiAsk::Join)
+            }
+            Err(why) => {
+                self.wifi_view.refused = Some((target, why));
+                self.restating = Some(Owner::Wifi(wifi::at_fault(target, why)));
+                FormOutcome::Changed
+            }
+        }
+    }
+
+    /// The join the rows open for `target` ask for, or why they ask for
+    /// none; `None` where the network or the radio it names is gone.
+    ///
+    /// The passphrase is read by borrow from its masked entry and copied once,
+    /// into the buffer the one exchange that carries it erases.
+    fn typed_join(&self, target: JoinTarget) -> Option<Result<JoinAsk, Unjoinable>> {
+        let reading = self.wifi.as_deref()?;
+        let typed = self
+            .locate(Owner::Wifi(WifiRow::Passphrase(target)))
+            .and_then(|(group, row)| self.secret_at(group, row))
+            .and_then(SecretField::secret)
+            .unwrap_or("");
+        let remember = self.wifi_view.remember;
+        Some(match target {
+            JoinTarget::Nearby(seen) => JoinAsk::typed(
+                reading.networks_of()?,
+                Wanted::Seen(reading.seen(seen)?),
+                typed,
+                remember,
+            ),
+            JoinTarget::Named => JoinAsk::typed(
+                reading.shown(&self.wifi_view)?.iface,
+                Wanted::Named {
+                    name: &self.wifi_view.name,
+                    family: self.wifi_view.named_family(),
+                },
+                typed,
+                remember,
+            ),
+        })
+    }
+
+    /// Take back what a refused join said, on the row it said it on.
+    fn clear_join_refusal(&mut self) {
+        if let Some((target, why)) = self.wifi_view.refused.take() {
+            self.restating = Some(Owner::Wifi(wifi::at_fault(target, why)));
+        }
+    }
+
+    /// The text an entry row of `owner` holds.
+    fn text_of(&self, owner: Owner) -> Option<&str> {
+        let (group, row) = self.locate(owner)?;
+        match self.column.groups().get(group)?.rows().get(row)?.control() {
+            FieldControl::Text(entry) => Some(entry.text()),
+            _ => None,
         }
     }
 
@@ -4299,7 +4772,11 @@ impl Form {
         let Some(config) = self.config.as_mut() else {
             return FormOutcome::Changed;
         };
-        if !setting.adopt(index, config, &self.cooling) {
+        let offers = Offers {
+            cooling: &self.cooling,
+            civil: self.civil,
+        };
+        if !setting.adopt(index, config, offers) {
             return FormOutcome::Changed;
         }
         // Staged again, the change is the reader's once more.
@@ -4405,7 +4882,8 @@ impl Form {
             | Owner::Sound(_)
             | Owner::Effects(_)
             | Owner::Service(_)
-            | Owner::Share(_) => FormOutcome::Changed,
+            | Owner::Share(_)
+            | Owner::Wifi(_) => FormOutcome::Changed,
             Owner::Account(setting) => {
                 // The lock state is the pane's one closed account field;
                 // an index outside the list this surface built stages
@@ -4445,9 +4923,9 @@ impl Form {
             // A secret is left where it was typed and staged nowhere: the
             // entry is its only home, and a copy in the staged set would be a
             // plaintext password in a string that grows as it is typed.
-            (Owner::Account(setting), FieldControl::Secret(entry)) => entry
-                .secret()
-                .is_some_and(|typed| setting.field.admits(typed, self.accounts.groups_slice())),
+            (Owner::Account(_), FieldControl::Secret(_)) => {
+                self.secret_verdict(owner, control).unwrap_or(false)
+            }
             (Owner::Account(setting), FieldControl::Text(entry)) => {
                 let typed = String::from(entry.text());
                 let admits = setting.field.admits(&typed, self.accounts.groups_slice());
@@ -4947,6 +5425,22 @@ fn adopt_row(held: &mut FieldRow, built: &FieldRow) -> Adopted {
             held.set_value(built.value());
             differs
         }
+        (FieldControl::Button(held), FieldControl::Button(built)) => {
+            if held.content() != built.content() || held.role() != built.role() {
+                return Adopted::Reshaped;
+            }
+            false
+        }
+        // What the reader typed is theirs: an entry built to hold other text
+        // is built again rather than overwritten under the caret.
+        (FieldControl::Text(held), FieldControl::Text(built)) => {
+            if held.text() != built.text() {
+                return Adopted::Reshaped;
+            }
+            false
+        }
+        // A secret is never re-derived: the entry is its only home.
+        (FieldControl::Secret(_), FieldControl::Secret(_)) => false,
         // A reading holds no interaction state, so it is restated whole.
         (
             held @ (FieldControl::Reading(_)
@@ -4966,9 +5460,12 @@ fn adopt_row(held: &mut FieldRow, built: &FieldRow) -> Adopted {
     };
     moved |= held.set_description(built.description().map(String::from));
     let (mut state, wanted) = (held.state(), built.state());
-    if (state.enabled, state.authority) != (wanted.enabled, wanted.authority) {
+    if (state.enabled, state.authority, state.validation)
+        != (wanted.enabled, wanted.authority, wanted.validation)
+    {
         state.enabled = wanted.enabled;
         state.authority = wanted.authority;
+        state.validation = wanted.validation;
         held.set_state(state);
         moved = true;
     }

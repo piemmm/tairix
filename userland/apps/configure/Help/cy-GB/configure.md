@@ -95,6 +95,18 @@ dan sylw yn arafach — nid yw byth yn newid canlyniad.
   gilobeitiau pan fyddant yn segur ac yn fegabeitiau pan fyddant yn
   llawn: mae'r gyllideb yn cario llawer o gysylltiadau tawel neu lai o
   rai prysur, fel y mae'r llwyth mewn gwirionedd.
+- `wireless.control` — `seat` neu `admin`: pwy, ar wahân i weinyddwr, gaiff
+  newid Wi-Fi y peiriant. Mae `seat` (y rhagosodiad) yn gadael i bwy bynnag
+  sydd wrth y peiriant droi'r radio ymlaen neu i ffwrdd ac ymuno â
+  rhwydweithiau neu eu gadael; mae `admin` yn gadael iddynt ddarllen yn
+  unig.
+- `wireless.country` — `world` neu god gwlad dwy lythyren fel `GB`: y
+  rheolau radio y mae pob radio Wi-Fi yn eu cadw. Mae `world` (y
+  rhagosodiad) yn cadw at y rheolau y mae pob gwlad yn eu caniatáu.
+- `wireless.private-address` — `on` neu `off`: a yw rhwydwaith sy'n newydd
+  i'r peiriant yn cael ei ymuno o gyfeiriad a wnaed ar gyfer y rhwydwaith
+  hwnnw yn unig yn hytrach na chyfeiriad y radio ei hun. `on` yw'r
+  rhagosodiad; mae pob rhwydwaith a gofir yn cadw ei ddewis ei hun.
 - `smb.dialect.floor` — `3.0`, `3.0.2` neu `3.1.1`: y fersiwn hynaf o
   SMB y cyrhaeddir cyfran rwydwaith â hi. Mae `3.0` (y rhagosodiad) yn
   cyrraedd pob gweinydd y gall y system hon ei gyrraedd; mae isafswm uwch

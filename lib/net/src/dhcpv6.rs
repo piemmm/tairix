@@ -103,6 +103,8 @@ pub mod status {
     pub const NO_ADDRS_AVAIL: u16 = 2;
     /// The binding named in the client's message does not exist.
     pub const NO_BINDING: u16 = 3;
+    /// The client's addresses are not on the link it now sits on.
+    pub const NOT_ON_LINK: u16 = 4;
 }
 
 /// DUID hardware type for a 10 Mb Ethernet address (per the ARP hardware
@@ -758,6 +760,16 @@ const DECLINE_PARAMS: RetransmitParams = RetransmitParams {
     mrt_secs: 0,
     mrc: 5,
 };
+/// Confirm (RFC 8415 §7.6): IRT 1s, MRT 4s; bounded by
+/// [`CONFIRM_MAX_RD_SECS`], not a count.
+const CONFIRM_PARAMS: RetransmitParams = RetransmitParams {
+    irt_secs: 1,
+    mrt_secs: 4,
+    mrc: 0,
+};
+/// How long a Confirm is retransmitted before the client keeps its lease
+/// unconfirmed (RFC 8415 §7.6 `CNF_MAX_RD`).
+const CONFIRM_MAX_RD_SECS: u128 = 10;
 
 /// The `DHCPv6` client's position in the RFC 8415 §18.2 lease lifecycle.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -782,6 +794,9 @@ pub enum State {
     /// Declining an in-use address, after which the client re-solicits
     /// (RFC 8415 §18.2.8).
     Declining,
+    /// Asking whether a held lease's address is still on the link, after
+    /// the link came up on a new attachment (RFC 8415 §18.2.3).
+    Confirming,
 }
 
 /// A committed `DHCPv6` lease, handed to the interface layer to apply.
@@ -856,6 +871,9 @@ pub struct Dhcp6Client {
     process_started: u128,
     /// Next retransmission instant, or [`NEVER`] when none is armed.
     retransmit: u128,
+    /// When the client last transmitted: an exchange restarted for a new
+    /// attachment keeps its pace from here.
+    sent_at: Option<u128>,
     /// Current retransmission timeout (RT) in nanoseconds.
     rt: u128,
     /// Retransmissions so far in the current exchange (for MRC bounds).
@@ -872,6 +890,8 @@ pub struct Dhcp6Client {
     t1: u128,
     t2: u128,
     expiry: u128,
+    /// When a Confirm stops being retransmitted.
+    confirm_until: u128,
 }
 
 impl Dhcp6Client {
@@ -888,6 +908,7 @@ impl Dhcp6Client {
             xid: 0,
             process_started: 0,
             retransmit: 0,
+            sent_at: None,
             rt: 0,
             retries: 0,
             server_id: None,
@@ -896,6 +917,7 @@ impl Dhcp6Client {
             t1: NEVER,
             t2: NEVER,
             expiry: NEVER,
+            confirm_until: NEVER,
         }
     }
 
@@ -924,6 +946,28 @@ impl Dhcp6Client {
         self.xid
     }
 
+    /// When the lease held runs out; `None` without one, or for one that
+    /// never does.
+    #[must_use]
+    pub fn lease_expiry(&self) -> Option<Duration64> {
+        (self.lease.is_some() && self.expiry != NEVER).then(|| from_nanos(self.expiry))
+    }
+
+    /// Drop the lease held if its time ran out by `now`, though the link was
+    /// down and no renewal could be sent: a lifetime runs regardless.
+    /// Answers [`Action::Deconfigured`] when it did; the client solicits
+    /// afresh when next polled.
+    pub fn expire(&mut self, now: Duration64) -> Option<Action> {
+        let now_nanos = nanos(now);
+        if self.lease_expiry().is_none() || now_nanos < self.expiry {
+            return None;
+        }
+        self.lease = None;
+        self.state = State::Init;
+        self.retransmit = now_nanos;
+        Some(Action::Deconfigured)
+    }
+
     /// The next instant [`Dhcp6Client::poll`] has timed work to do, or
     /// `None` when none is armed (a permanent lease in Bound, or an idle
     /// client after a completed Release). The caller arms one one-shot
@@ -939,6 +983,7 @@ impl Dhcp6Client {
             State::Bound => self.t1,
             State::Renewing => self.retransmit.min(self.t2),
             State::Rebinding => self.retransmit.min(self.expiry),
+            State::Confirming => self.retransmit.min(self.confirm_until),
         };
         (deadline != NEVER).then(|| from_nanos(deadline))
     }
@@ -953,23 +998,17 @@ impl Dhcp6Client {
         u16::try_from(centis).unwrap_or(u16::MAX)
     }
 
-    /// Scale `base` nanoseconds by a random factor: `1 + RAND` where RAND is
-    /// uniform in `[-0.1, 0.1]` (RFC 8415 §15), or in `[0, 0.1]` when
-    /// `signed` is false (the first Solicit, whose RT must not fall below
-    /// IRT — RFC 8415 §18.2.1). The result is floored at `base`'s lower
-    /// jitter bound and never underflows.
+    /// Scale `base` nanoseconds by `1 + RAND` (RFC 8415 §15): RAND uniform in
+    /// `[-0.1, 0.1]`, or in `(0, 0.1]` when `signed` is false — the first
+    /// Solicit, whose RT must exceed IRT (RFC 8415 §18.2.1).
     fn apply_jitter(base: u128, rng: &mut dyn FnMut() -> u32, signed: bool) -> u128 {
-        let (span, offset) = if signed {
-            (2001u32, 1000i64)
+        let permille = if signed {
+            i128::from(rng() % 201) - 100
         } else {
-            (1001u32, 0i64)
+            i128::from(rng() % 100) + 1
         };
-        let r = i64::from(rng() % span) - offset; // permille of `base`, in [-100,100] or [0,100]
-                                                  // Every RT stays far below i128::MAX (MRT is at most 3600 s), so the
-                                                  // widening never saturates in practice; it is written total anyway.
         let base = i128::try_from(base).unwrap_or(i128::MAX);
-        let delta = i128::from(r) * base / 1000;
-        let scaled = base.saturating_add(delta);
+        let scaled = base.saturating_add(permille * base / 1000);
         u128::try_from(scaled.max(0)).unwrap_or(0)
     }
 
@@ -993,15 +1032,16 @@ impl Dhcp6Client {
         Self::apply_jitter(base, rng, true)
     }
 
-    /// Build a `Send` action for message type `mt` at `now_nanos`.
+    /// Send message type `mt` at `now_nanos`.
     fn send(
-        &self,
+        &mut self,
         mt: MessageType,
         now_nanos: u128,
         server_id: Option<Duid>,
         ia_addr: Option<Ipv6Addr>,
         request_options: bool,
     ) -> Action {
+        self.sent_at = Some(now_nanos);
         Action::Send(SendAction {
             spec: MessageSpec {
                 message_type: mt,
@@ -1020,15 +1060,48 @@ impl Dhcp6Client {
     /// transaction id, reset the exchange clock, enter Soliciting, and emit
     /// a Solicit.
     fn begin_solicit(&mut self, now_nanos: u128, rng: &mut dyn FnMut() -> u32) -> Action {
-        self.xid = rng() & 0x00FF_FFFF;
-        self.process_started = now_nanos;
+        self.open_exchange(now_nanos, &SOLICIT_PARAMS, rng, false);
         self.server_id = None;
         self.offered_addr = None;
-        self.retries = 0;
-        self.rt = Self::first_rt(&SOLICIT_PARAMS, rng, false);
-        self.retransmit = now_nanos.saturating_add(self.rt);
         self.state = State::Soliciting;
         self.send(MessageType::Solicit, now_nanos, None, None, true)
+    }
+
+    /// Open a fresh exchange at `now_nanos` under `params`: a new
+    /// transaction id, a reset clock and budget, and the first
+    /// retransmission armed, its jitter `signed` as for [`Self::first_rt`].
+    fn open_exchange(
+        &mut self,
+        now_nanos: u128,
+        params: &RetransmitParams,
+        rng: &mut dyn FnMut() -> u32,
+        signed: bool,
+    ) {
+        self.xid = rng() & 0x00FF_FFFF;
+        self.process_started = now_nanos;
+        self.retries = 0;
+        self.rt = Self::first_rt(params, rng, signed);
+        self.retransmit = now_nanos.saturating_add(self.rt);
+    }
+
+    /// [`Self::open_exchange`] for a new attachment, keeping the pace from
+    /// the last message. Answers whether the opening message goes now;
+    /// otherwise it is armed for when the pace allows.
+    fn restart(
+        &mut self,
+        now_nanos: u128,
+        params: &RetransmitParams,
+        rng: &mut dyn FnMut() -> u32,
+        signed: bool,
+    ) -> bool {
+        self.open_exchange(now_nanos, params, rng, signed);
+        match self.sent_at.map(|at| at.saturating_add(self.rt)) {
+            Some(paced) if paced > now_nanos => {
+                self.retransmit = paced;
+                false
+            }
+            _ => true,
+        }
     }
 
     /// Advance retransmissions and timed transitions at `now`. Call at
@@ -1112,6 +1185,20 @@ impl Dhcp6Client {
                     }
                 }
             }
+            State::Confirming => {
+                if now_nanos >= self.confirm_until {
+                    // No server answered: the lease stays in use
+                    // (RFC 8415 §18.2.3) and renews at T1 as before.
+                    self.state = State::Bound;
+                    self.retransmit = NEVER;
+                } else if now_nanos >= self.retransmit {
+                    self.rt = self.grow_rt(&CONFIRM_PARAMS, rng);
+                    self.retransmit = now_nanos.saturating_add(self.rt);
+                    if let Some(action) = self.confirm_action(now_nanos) {
+                        actions.push(action);
+                    }
+                }
+            }
             State::Declining => {
                 if now_nanos >= self.retransmit {
                     self.retries += 1;
@@ -1133,7 +1220,7 @@ impl Dhcp6Client {
     }
 
     /// A Request for the offered address to the chosen server.
-    fn request_action(&self, now_nanos: u128) -> Action {
+    fn request_action(&mut self, now_nanos: u128) -> Action {
         self.send(
             MessageType::Request,
             now_nanos,
@@ -1144,19 +1231,19 @@ impl Dhcp6Client {
     }
 
     /// A Renew of the held lease to its leasing server.
-    fn renew_action(&self, now_nanos: u128) -> Action {
+    fn renew_action(&mut self, now_nanos: u128) -> Action {
         let addr = self.lease.map(|l| l.addr);
         self.send(MessageType::Renew, now_nanos, self.server_id, addr, true)
     }
 
     /// A Rebind of the held lease to any server (no Server Identifier).
-    fn rebind_action(&self, now_nanos: u128) -> Action {
+    fn rebind_action(&mut self, now_nanos: u128) -> Action {
         let addr = self.lease.map(|l| l.addr);
         self.send(MessageType::Rebind, now_nanos, None, addr, true)
     }
 
     /// A Release of the held lease, or `None` if there is nothing to release.
-    fn release_action(&self, now_nanos: u128) -> Option<Action> {
+    fn release_action(&mut self, now_nanos: u128) -> Option<Action> {
         let addr = self.lease?.addr;
         Some(self.send(
             MessageType::Release,
@@ -1167,8 +1254,57 @@ impl Dhcp6Client {
         ))
     }
 
+    /// A Confirm of the held lease's address to any server, or `None` with
+    /// nothing held.
+    fn confirm_action(&mut self, now_nanos: u128) -> Option<Action> {
+        let addr = self.lease?.addr;
+        Some(self.send(MessageType::Confirm, now_nanos, None, Some(addr), false))
+    }
+
+    /// The link came up on a new attachment at `now`: confirm a lease still
+    /// held, or start acquiring afresh. A client idle after a Release, or
+    /// tearing its lease down, stays as it is.
+    ///
+    /// The exchange restarts with a fresh transaction, so a reply meant for
+    /// the old attachment is dropped, and a full budget, so the new one is
+    /// asked as robustly as the first was. Its pace is kept: the opening
+    /// message goes no sooner than one initial timeout after the last
+    /// message, so a link that flaps is asked at the exchange's pace rather
+    /// than once a flap.
+    pub fn rejoin(
+        &mut self,
+        now: Duration64,
+        rng: &mut dyn FnMut() -> u32,
+    ) -> alloc::vec::Vec<Action> {
+        let now_nanos = nanos(now);
+        let mut actions = alloc::vec::Vec::new();
+        let idle = self.state == State::Init && self.retransmit == NEVER;
+        if idle || matches!(self.state, State::Releasing | State::Declining) {
+            return actions;
+        }
+        if self.lease_expiry().is_some() && self.expiry <= now_nanos {
+            self.lease = None;
+            actions.push(Action::Deconfigured);
+        }
+        if self.lease.is_some() {
+            self.state = State::Confirming;
+            self.confirm_until = now_nanos.saturating_add(CONFIRM_MAX_RD_SECS * ONE_SEC_NANOS);
+            if self.restart(now_nanos, &CONFIRM_PARAMS, rng, true) {
+                actions.extend(self.confirm_action(now_nanos));
+            }
+        } else {
+            self.state = State::Soliciting;
+            self.server_id = None;
+            self.offered_addr = None;
+            if self.restart(now_nanos, &SOLICIT_PARAMS, rng, false) {
+                actions.push(self.send(MessageType::Solicit, now_nanos, None, None, true));
+            }
+        }
+        actions
+    }
+
     /// A Decline of the held lease, or `None` if there is nothing to decline.
-    fn decline_action(&self, now_nanos: u128) -> Option<Action> {
+    fn decline_action(&mut self, now_nanos: u128) -> Option<Action> {
         let addr = self.lease?.addr;
         Some(self.send(
             MessageType::Decline,
@@ -1182,21 +1318,13 @@ impl Dhcp6Client {
     /// Enter the RENEWING state at `now_nanos`, arming the first Renew RT.
     fn enter_renewing(&mut self, now_nanos: u128, rng: &mut dyn FnMut() -> u32) {
         self.state = State::Renewing;
-        self.xid = rng() & 0x00FF_FFFF;
-        self.process_started = now_nanos;
-        self.retries = 0;
-        self.rt = Self::first_rt(&RENEW_PARAMS, rng, true);
-        self.retransmit = now_nanos.saturating_add(self.rt);
+        self.open_exchange(now_nanos, &RENEW_PARAMS, rng, true);
     }
 
     /// Enter the REBINDING state at `now_nanos`, arming the first Rebind RT.
     fn enter_rebinding(&mut self, now_nanos: u128, rng: &mut dyn FnMut() -> u32) {
         self.state = State::Rebinding;
-        self.xid = rng() & 0x00FF_FFFF;
-        self.process_started = now_nanos;
-        self.retries = 0;
-        self.rt = Self::first_rt(&REBIND_PARAMS, rng, true);
-        self.retransmit = now_nanos.saturating_add(self.rt);
+        self.open_exchange(now_nanos, &REBIND_PARAMS, rng, true);
     }
 
     /// Park the client idle: no lease, no armed timer, no re-acquisition
@@ -1215,11 +1343,7 @@ impl Dhcp6Client {
             return None;
         }
         self.state = State::Releasing;
-        self.xid = rng() & 0x00FF_FFFF;
-        self.process_started = now_nanos;
-        self.retries = 0;
-        self.rt = Self::first_rt(&RELEASE_PARAMS, rng, true);
-        self.retransmit = now_nanos.saturating_add(self.rt);
+        self.open_exchange(now_nanos, &RELEASE_PARAMS, rng, true);
         self.release_action(now_nanos)
     }
 
@@ -1230,11 +1354,7 @@ impl Dhcp6Client {
         let now_nanos = nanos(now);
         self.lease?;
         self.state = State::Declining;
-        self.xid = rng() & 0x00FF_FFFF;
-        self.process_started = now_nanos;
-        self.retries = 0;
-        self.rt = Self::first_rt(&DECLINE_PARAMS, rng, true);
-        self.retransmit = now_nanos.saturating_add(self.rt);
+        self.open_exchange(now_nanos, &DECLINE_PARAMS, rng, true);
         self.decline_action(now_nanos)
     }
 }
@@ -1286,6 +1406,18 @@ impl Dhcp6Client {
                 // A Rebind accepts any server; adopt whichever answered.
                 self.on_renew_reply(now_nanos, reply, rng, &mut actions);
             }
+            (State::Confirming, MessageType::Reply) => {
+                if reply.top_status == status::NOT_ON_LINK {
+                    self.lease = None;
+                    actions.push(Action::Deconfigured);
+                    actions.push(self.begin_solicit(now_nanos, rng));
+                } else {
+                    // Success, or a server that cannot tell: the address
+                    // stays, as with no answer at all.
+                    self.state = State::Bound;
+                    self.retransmit = NEVER;
+                }
+            }
             _ => {}
         }
         actions
@@ -1330,11 +1462,7 @@ impl Dhcp6Client {
         self.server_id = Some(server_id);
         self.offered_addr = Some(offered.addr);
         self.state = State::Requesting;
-        self.xid = rng() & 0x00FF_FFFF;
-        self.process_started = now_nanos;
-        self.retries = 0;
-        self.rt = Self::first_rt(&REQUEST_PARAMS, rng, true);
-        self.retransmit = now_nanos.saturating_add(self.rt);
+        self.open_exchange(now_nanos, &REQUEST_PARAMS, rng, true);
         actions.push(self.request_action(now_nanos));
     }
 
@@ -1676,6 +1804,13 @@ mod machine_tests {
         Duration64::from_secs(secs)
     }
 
+    fn sends(actions: &[Action]) -> impl Iterator<Item = MessageSpec> + '_ {
+        actions.iter().filter_map(|a| match a {
+            Action::Send(SendAction { spec }) => Some(*spec),
+            _ => None,
+        })
+    }
+
     fn only_send(actions: &[Action]) -> MessageSpec {
         match actions {
             [Action::Send(SendAction { spec })] => *spec,
@@ -1742,22 +1877,16 @@ mod machine_tests {
         let mut adv = alloc::vec::Vec::new();
         adv.push(MessageType::Advertise.code());
         adv.extend_from_slice(&xid.to_be_bytes()[1..4]);
-        push_opt(&mut adv, opt::CLIENT_ID, client_duid.as_slice());
-        push_opt(&mut adv, opt::SERVER_ID, server.as_slice());
+        push_option(&mut adv, opt::CLIENT_ID, client_duid.as_slice());
+        push_option(&mut adv, opt::SERVER_ID, server.as_slice());
         let mut sc = alloc::vec::Vec::new();
         sc.extend_from_slice(&status::NO_ADDRS_AVAIL.to_be_bytes());
-        push_opt(&mut adv, opt::STATUS_CODE, &sc);
+        push_option(&mut adv, opt::STATUS_CODE, &sc);
 
         let reply = Dhcp6Reply::parse(&adv, xid, &client_duid).unwrap();
         let actions = client.on_reply(at(1), &reply, &mut rng);
         assert!(actions.is_empty());
         assert_eq!(client.state(), State::Soliciting);
-    }
-
-    fn push_opt(out: &mut alloc::vec::Vec<u8>, code: u16, data: &[u8]) {
-        out.extend_from_slice(&code.to_be_bytes());
-        out.extend_from_slice(&u16::try_from(data.len()).unwrap().to_be_bytes());
-        out.extend_from_slice(data);
     }
 
     fn drive_to_bound(client: &mut Dhcp6Client, rng: &mut dyn FnMut() -> u32) {
@@ -1772,6 +1901,175 @@ mod machine_tests {
         let r = Dhcp6Reply::parse(&rep, rx, &client_duid).unwrap();
         let _ = client.on_reply(at(2), &r, rng);
         assert_eq!(client.state(), State::Bound);
+    }
+
+    #[test]
+    fn every_retransmission_time_stays_within_a_tenth_of_its_base() {
+        let base = 4 * ONE_SEC_NANOS;
+        for draw in [0, 1, 99, 100, 101, 199, 200, 201, u32::MAX - 1, u32::MAX] {
+            let signed = Dhcp6Client::apply_jitter(base, &mut || draw, true);
+            assert!(
+                (base * 9 / 10..=base * 11 / 10).contains(&signed),
+                "{draw}: {signed}"
+            );
+            let positive = Dhcp6Client::apply_jitter(base, &mut || draw, false);
+            assert!(
+                positive > base && positive <= base * 11 / 10,
+                "{draw}: {positive}"
+            );
+        }
+    }
+
+    /// A Reply to the Confirm in flight carrying a top-level `status`.
+    fn confirm_reply(client: &Dhcp6Client, status: u16) -> Dhcp6Reply {
+        let xid = client.transaction_id();
+        let mut bytes = alloc::vec::Vec::new();
+        bytes.push(MessageType::Reply.code());
+        bytes.extend_from_slice(&xid.to_be_bytes()[1..4]);
+        push_option(
+            &mut bytes,
+            opt::CLIENT_ID,
+            Duid::ll_ethernet(MAC).as_slice(),
+        );
+        push_option(&mut bytes, opt::SERVER_ID, server_duid().as_slice());
+        push_option(&mut bytes, opt::STATUS_CODE, &status.to_be_bytes());
+        Dhcp6Reply::parse(&bytes, xid, &Duid::ll_ethernet(MAC)).expect("a well-formed reply")
+    }
+
+    #[test]
+    fn a_new_attachment_confirms_a_held_lease_with_every_server() {
+        let mut rng = seq_rng(&[1, 2, 3, 4, 5]);
+        let mut client = Dhcp6Client::new(MAC, IAID);
+        drive_to_bound(&mut client, &mut rng);
+        let spec = only_send(&client.rejoin(at(100), &mut rng));
+        assert_eq!(spec.message_type, MessageType::Confirm);
+        assert_eq!(spec.server_id, None, "any server on the link may answer");
+        assert_eq!(spec.ia_addr, Some(addr()));
+        assert_eq!(client.state(), State::Confirming);
+        assert_eq!(client.lease().map(|lease| lease.addr), Some(addr()));
+    }
+
+    #[test]
+    fn a_lease_not_on_this_link_is_dropped_and_a_new_one_solicited() {
+        let mut rng = seq_rng(&[1, 2, 3, 4, 5, 6]);
+        let mut client = Dhcp6Client::new(MAC, IAID);
+        drive_to_bound(&mut client, &mut rng);
+        client.rejoin(at(100), &mut rng);
+        let reply = confirm_reply(&client, status::NOT_ON_LINK);
+        let actions = client.on_reply(at(101), &reply, &mut rng);
+        assert!(matches!(actions.first(), Some(Action::Deconfigured)));
+        assert!(matches!(
+            actions.get(1),
+            Some(Action::Send(SendAction { spec })) if spec.message_type == MessageType::Solicit
+        ));
+        assert!(client.lease().is_none());
+    }
+
+    #[test]
+    fn a_confirmed_lease_stays_in_use() {
+        let mut rng = seq_rng(&[1, 2, 3, 4, 5, 6]);
+        let mut client = Dhcp6Client::new(MAC, IAID);
+        drive_to_bound(&mut client, &mut rng);
+        client.rejoin(at(100), &mut rng);
+        let reply = confirm_reply(&client, status::SUCCESS);
+        assert!(client.on_reply(at(101), &reply, &mut rng).is_empty());
+        assert_eq!(client.state(), State::Bound);
+        assert_eq!(
+            client.next_deadline(),
+            Some(at(2 + 1800)),
+            "renews at T1 as before"
+        );
+    }
+
+    #[test]
+    fn an_unanswered_confirm_keeps_the_lease_after_its_bounded_wait() {
+        let mut rng = seq_rng(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        let mut client = Dhcp6Client::new(MAC, IAID);
+        drive_to_bound(&mut client, &mut rng);
+        client.rejoin(at(100), &mut rng);
+        let mut confirms = 1;
+        while client.state() == State::Confirming {
+            let due = client.next_deadline().expect("armed");
+            assert!(due <= at(110), "the wait is bounded at CNF_MAX_RD");
+            confirms += client.poll(due, &mut rng).len();
+        }
+        assert!(
+            confirms > 1,
+            "a Confirm is retransmitted while the wait lasts"
+        );
+        assert_eq!(client.state(), State::Bound);
+        assert_eq!(client.lease().map(|lease| lease.addr), Some(addr()));
+    }
+
+    /// Regression: each attachment of a link that flapped sent its Confirm
+    /// at once, so the link was asked once a flap.
+    #[test]
+    fn a_link_flapping_through_a_confirm_is_asked_at_the_confirms_pace() {
+        let mut n = 0u32;
+        let mut rng = move || {
+            n = n.wrapping_add(0x0101_0101);
+            n
+        };
+        let mut client = Dhcp6Client::new(MAC, IAID);
+        drive_to_bound(&mut client, &mut rng);
+        let mut confirms: alloc::vec::Vec<(u128, u32)> = alloc::vec::Vec::new();
+        let (mut last, mut last_at) = (0, 0);
+        for flap in 0..40u64 {
+            let now = Duration64::from_nanos(100_000_000_000 + flap * 250_000_000);
+            while let Some(due) = client.next_deadline().filter(|due| *due <= now) {
+                confirms.extend(
+                    sends(&client.poll(due, &mut rng)).map(|s| (nanos(due), s.transaction_id)),
+                );
+            }
+            last = confirms.len();
+            last_at = nanos(now);
+            confirms.extend(
+                sends(&client.rejoin(now, &mut rng)).map(|s| (nanos(now), s.transaction_id)),
+            );
+        }
+        let floor = ONE_SEC_NANOS * 9 / 10;
+        assert!(
+            confirms
+                .windows(2)
+                .all(|pair| pair[1].0 - pair[0].0 >= floor),
+            "{confirms:?}"
+        );
+
+        let xid = client.transaction_id();
+        while client.state() == State::Confirming {
+            let due = client.next_deadline().expect("armed");
+            confirms
+                .extend(sends(&client.poll(due, &mut rng)).map(|s| (nanos(due), s.transaction_id)));
+        }
+        let after = &confirms[last..];
+        assert!(
+            after.len() > 1,
+            "the last attachment is asked again: {after:?}"
+        );
+        assert!(after.iter().all(|&(_, sent)| sent == xid));
+        assert!(after
+            .iter()
+            .all(|&(at, _)| at < last_at + CONFIRM_MAX_RD_SECS * ONE_SEC_NANOS));
+        assert_eq!(client.state(), State::Bound, "silence keeps the lease");
+    }
+
+    #[test]
+    fn an_expired_lease_is_withdrawn_on_a_new_attachment() {
+        let mut rng = seq_rng(&[1, 2, 3, 4, 5]);
+        let mut client = Dhcp6Client::new(MAC, IAID);
+        drive_to_bound(&mut client, &mut rng);
+        let actions = client.rejoin(at(2 + 7200), &mut rng);
+        assert!(matches!(actions.first(), Some(Action::Deconfigured)));
+        assert_eq!(client.state(), State::Soliciting);
+    }
+
+    #[test]
+    fn a_released_client_stays_idle_on_a_new_attachment() {
+        let mut rng = seq_rng(&[1]);
+        let mut client = Dhcp6Client::new(MAC, IAID);
+        assert!(client.release(at(0), &mut rng).is_none());
+        assert!(client.rejoin(at(5), &mut rng).is_empty());
+        assert!(client.next_deadline().is_none());
     }
 
     #[test]
@@ -1855,10 +2153,11 @@ mod machine_tests {
             Action::Send(SendAction { spec }) if spec.message_type == MessageType::Decline
         ));
         assert_eq!(client.state(), State::Declining);
-        let mut t = 10i64;
-        for _ in 0..DECLINE_PARAMS.mrc + 2 {
-            t += 5;
-            let _ = client.poll(at(t), &mut rng);
+        let mut declines = 1;
+        while client.state() == State::Declining {
+            let due = client.next_deadline().expect("armed");
+            declines += client.poll(due, &mut rng).len();
+            assert!(declines <= DECLINE_PARAMS.mrc as usize + 1, "bounded");
         }
         // After enough declines the client solicits a fresh address.
         assert_eq!(client.state(), State::Soliciting);
@@ -1877,16 +2176,16 @@ mod machine_tests {
         let mut out = alloc::vec::Vec::new();
         out.push(MessageType::Reply.code());
         out.extend_from_slice(&rx.to_be_bytes()[1..4]);
-        push_opt(&mut out, opt::CLIENT_ID, client_duid.as_slice());
-        push_opt(&mut out, opt::SERVER_ID, server.as_slice());
+        push_option(&mut out, opt::CLIENT_ID, client_duid.as_slice());
+        push_option(&mut out, opt::SERVER_ID, server.as_slice());
         let mut ia = alloc::vec::Vec::new();
         ia.extend_from_slice(&IAID.to_be_bytes());
         ia.extend_from_slice(&0u32.to_be_bytes());
         ia.extend_from_slice(&0u32.to_be_bytes());
         let mut sc = alloc::vec::Vec::new();
         sc.extend_from_slice(&status::NO_BINDING.to_be_bytes());
-        push_opt(&mut ia, opt::STATUS_CODE, &sc);
-        push_opt(&mut out, opt::IA_NA, &ia);
+        push_option(&mut ia, opt::STATUS_CODE, &sc);
+        push_option(&mut out, opt::IA_NA, &ia);
         let reply = Dhcp6Reply::parse(&out, rx, &client_duid).unwrap();
         let actions = client.on_reply(at(2000), &reply, &mut rng);
         assert!(matches!(actions.first(), Some(Action::Deconfigured)));

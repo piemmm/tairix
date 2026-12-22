@@ -97,6 +97,17 @@ afectado — nunca cambia un resultado.
   unos kilobytes en reposo y megabytes cuando están llenos: el
   presupuesto lleva muchas conexiones tranquilas o menos conexiones
   activas, según sea la carga en realidad.
+- `wireless.control` — `seat` o `admin`: quién, además de un
+  administrador, puede cambiar la wifi de la máquina. `seat` (el valor
+  predeterminado) permite a quien esté ante la máquina encender o apagar la
+  radio y unirse a redes o salir de ellas; `admin` solo le deja consultar.
+- `wireless.country` — `world` o un código de país de dos letras como
+  `GB`: las normas de radio que cumple cada radio wifi. `world` (el valor
+  predeterminado) se ciñe a las normas que permiten todos los países.
+- `wireless.private-address` — `on` u `off`: si a una red nueva para la
+  máquina se une desde una dirección creada solo para esa red en lugar de
+  la de la radio. `on` es el valor predeterminado; cada red recordada
+  conserva su propia elección.
 - `smb.dialect.floor` — `3.0`, `3.0.2` o `3.1.1`: la versión más antigua
   de SMB con la que se llega a un recurso compartido de red. `3.0` (el valor
   predeterminado) llega a todos los servidores que este sistema puede

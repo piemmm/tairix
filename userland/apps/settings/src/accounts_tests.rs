@@ -865,6 +865,30 @@ fn a_password_longer_than_the_record_will_hash_is_refused_on_its_row() {
     assert_eq!(band_line(&shell), "1 value this cannot be saved with");
 }
 
+/// Regression: a rebuild put the typed entry back with the state it was
+/// carried with, apart from the row's own, so a refused password read as
+/// admitted on its row and the band offered to apply it.
+#[test]
+fn a_refused_password_stays_refused_across_a_rebuild() {
+    let mut shell = showing_listing(&[account("ada", 1000, AccountStateCode::Active)]);
+    let (group, row) = row_at(&shell, "ada (1000)", "New password");
+    assert!(shell.type_for_test(group, row, &"x".repeat(MAX_PASSWORD_LEN + 1)));
+    shell.adopt_accounts(AccountFacts {
+        groups: Some(alloc::vec![(100, "storage".to_string())]),
+        ..facts()
+    });
+    let (group, row) = row_at(&shell, "ada (1000)", "New password");
+    let form = shell.form_for_test().expect("a composed pane");
+    let held = &form.groups()[group].rows()[row];
+    assert_eq!(held.state().validation, ValidationState::Invalid);
+    let FieldControl::Secret(entry) = held.control() else {
+        panic!("the entry is back on its row");
+    };
+    assert_eq!(entry.state().validation, ValidationState::Invalid);
+    assert_eq!(entry.state().authority, held.state().authority);
+    assert_eq!(band_line(&shell), "1 value this cannot be saved with");
+}
+
 #[test]
 fn a_password_apply_with_no_randomness_refuses_rather_than_salting_predictably() {
     let mut shell = showing_listing(&[account("ada", 1000, AccountStateCode::Active)]);

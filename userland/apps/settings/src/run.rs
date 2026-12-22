@@ -69,6 +69,7 @@ mod program {
         AuthorisedOutcome, DialogModality, PickPurpose, PreviewOutcome, PreviewSubject, SystemTask,
         WindowEvent,
     };
+    use tairix_abi::wlan::NetworkKey;
     use tairix_abi::Errno;
     use tairix_abi::{NoticeTopic, WaitSetOp, WaitSourceKind};
     use tairix_appconf::{Document, Registry};
@@ -113,6 +114,8 @@ mod program {
         Answer as Landed, Desktop, EventDrain, EventError, EventMailbox, EventSource, Owed, Parked,
         Refused, Repaint, Target, WindowEvents, EVENT_MAILBOX_CAPACITY,
     };
+    use tairix_wlanclient::trip::{self as wlan_trip, Answer as WlanAnswer, Job as WlanJob};
+    use tairix_wlanclient::{Client as WlanClient, RtTransport as WlanTransport};
 
     /// The wait-set token of the applier's wake pipe: readable exactly when
     /// the desktop session has answered an apply, so the rows are brought up
@@ -219,6 +222,14 @@ mod program {
     /// The wait-set token of the verify desk's wake: the elevation broker has
     /// answered a password offered for an account's sign-in.
     const VERIFY_TOKEN: u64 = app::FIRST_APP_TOKEN + 21;
+
+    /// The wait-set token of the Wi-Fi desk's wake: a round trip to the
+    /// wireless service has come back.
+    const WIFI_TOKEN: u64 = app::FIRST_APP_TOKEN + 22;
+
+    /// The wait-set token the wireless service's notice is watched under: a
+    /// radio, a network in range or a remembered one moved, whoever moved it.
+    const WIRELESS_NOTICE_TOKEN: u64 = app::FIRST_APP_TOKEN + 23;
 
     /// Every information-service query this window makes: answered, or read
     /// as timed out, within the bound a loop that must not stall waits, so a
@@ -433,6 +444,10 @@ mod program {
     /// The Sound pane's round trips: apply what is asked, then read the
     /// devices, this user's captures, and how many are recording.
     type SoundDesk = tairix_rt::work::Worker<RtAudio, Vec<(u32, DeviceControl)>, SoundTrip>;
+
+    /// The Wi-Fi pane's round trips: what the reader asked of the wireless
+    /// service, then what the pane shows.
+    type WifiDesk = tairix_rt::work::Worker<WlanClient<WlanTransport>, WlanJob, WlanAnswer>;
 
     /// What a sound round trip came back with.
     struct SoundTrip {
@@ -1652,6 +1667,10 @@ mod program {
                     self.workers.services_moved.set(true);
                     Ok(Parked::Interrupted)
                 }
+                Wake::App(WIRELESS_NOTICE_TOKEN) => {
+                    self.workers.wifi_moved.set(true);
+                    Ok(Parked::Interrupted)
+                }
                 // The cue authority answered the volume's feedback: the loop
                 // collects the answer, which is what ends its readiness.
                 Wake::App(CUE_TOKEN) => Ok(Parked::Interrupted),
@@ -1917,6 +1936,9 @@ mod program {
         },
         /// The reader changed a sound choice: ask the desktop session.
         Effects(EffectsAsk),
+        /// The reader asked to forget a remembered Wi-Fi network: put the
+        /// question first.
+        ForgetWifi(NetworkKey),
         /// A picture a pane asked for is in the shared region, or was refused.
         Rendered {
             /// What was asked for.
@@ -2004,6 +2026,12 @@ mod program {
                 Acted::Idle
             }
             WindowEvent::Authorised { outcome, .. } => Acted::Authorised(*outcome),
+            // The question about forgetting a network, or an alert stating a
+            // refusal, which asks nothing back.
+            WindowEvent::AlertClosed { alert_id, outcome } => {
+                let _ = shell.alert_closed(*alert_id, *outcome);
+                Acted::Idle
+            }
             WindowEvent::PathPicked { window_id } => take_folder(surface, shell, *window_id),
             // A picture a pane asked for. Answered by the loop, which holds
             // the region it was rendered into.
@@ -2040,7 +2068,6 @@ mod program {
             | WindowEvent::MenuClosed { .. }
             | WindowEvent::MenuChosen { .. }
             | WindowEvent::TerrainChanged { .. }
-            | WindowEvent::AlertClosed { .. }
             | WindowEvent::LayerPointer { .. }
             | WindowEvent::PointerMotion { .. }
             | WindowEvent::PointerLock { .. }
@@ -2160,6 +2187,7 @@ mod program {
                 settled,
             },
             ShellOutcome::Effects(ask) => Acted::Effects(ask),
+            ShellOutcome::ForgetWifi(network) => Acted::ForgetWifi(network),
         }
     }
 
@@ -2191,6 +2219,7 @@ mod program {
                         | ShellOutcome::ChooseZone
                         | ShellOutcome::PickFolder
                         | ShellOutcome::PreviewScreensaver(_)
+                        | ShellOutcome::ForgetWifi(_)
                 )
             };
             let (asked, held) = (asks(&acted), asks(&concluded));
@@ -2316,6 +2345,8 @@ mod program {
         /// Set when the service manager's notice moves, for the services
         /// desk.
         services_moved: &'a Cell<bool>,
+        /// The wireless service's commands and readings the Wi-Fi pane needs.
+        wifi: WifiRead<'a>,
     }
 
     impl<'a> Desks<'a> {
@@ -2421,6 +2452,10 @@ mod program {
                     pending: false,
                     refresh_ns: None,
                 },
+                wifi: WifiRead {
+                    worker: &workers.wifi,
+                    moved: &workers.wifi_moved,
+                },
             }
         }
 
@@ -2428,7 +2463,7 @@ mod program {
         /// made just before it ended is never dropped with its worker. Only
         /// what is refused is stated, on `stderr`, the window being gone; the
         /// desks that only read are left to stop.
-        fn see_out(&mut self) {
+        fn see_out(&mut self, shell: &mut Shell) {
             while let Some(Applied { outcome, .. }) = self.applier.wait() {
                 report_apply(&outcome);
             }
@@ -2436,6 +2471,7 @@ mod program {
                 report_apply(&outcome);
             }
             self.sound.see_out();
+            self.wifi.see_out(shell);
             self.effects.see_out();
             self.desktop.see_out();
         }
@@ -2674,6 +2710,72 @@ mod program {
         }
     }
 
+    /// The Wi-Fi desk's client half: one round trip at a time, what the reader
+    /// asked carried by the next, the latest of each kind winning meanwhile.
+    struct WifiRead<'a> {
+        worker: &'a WifiDesk,
+        /// Set by the park when the wireless service announces a change.
+        moved: &'a Cell<bool>,
+    }
+
+    impl WifiRead<'_> {
+        /// Start the round trip owed, if any, answering whether one landed at
+        /// once — as one does with no worker to carry it.
+        fn request(
+            &mut self,
+            shell: &mut Shell,
+            seat: (Rect, Scale, &Theme),
+            damage: &mut Region,
+        ) -> bool {
+            if self.moved.take() {
+                shell.wifi_moved(tairix_wlanclient::published_moves());
+            }
+            let Some(job) = shell.wifi_job() else {
+                return false;
+            };
+            self.worker.submit(job) && self.settle(shell, seat, damage)
+        }
+
+        /// Adopt every landed round trip and start the next one owed,
+        /// answering whether any landed.
+        fn settle(
+            &mut self,
+            shell: &mut Shell,
+            seat: (Rect, Scale, &Theme),
+            damage: &mut Region,
+        ) -> bool {
+            let mut landed = false;
+            while let Some(answer) = self.worker.collect() {
+                shell.adopt_wifi(answer, seat, damage);
+                landed = true;
+            }
+            if landed {
+                self.request(shell, seat, damage);
+            }
+            landed
+        }
+
+        /// Make every command still owed, a round trip at a time, so one
+        /// asked just before the program ends reaches the service; what it
+        /// refused is stated on `stderr`, the window being gone.
+        fn see_out(&self, shell: &mut Shell) {
+            loop {
+                while let Some(answer) = self.worker.wait() {
+                    for alert in shell.wifi_landed(answer) {
+                        app::report(
+                            APP_NAME,
+                            format_args!("{}. {}", alert.headline(), alert.detail()),
+                        );
+                    }
+                }
+                let Some(job) = shell.wifi_owed_job() else {
+                    return;
+                };
+                self.worker.submit(job);
+            }
+        }
+    }
+
     /// Adopt whatever a worker answered while the loop was parked, answering
     /// whether an answer landed, which rebuilt the pane's rows.
     ///
@@ -2716,6 +2818,7 @@ mod program {
         landed |= desks.accounts.settle(shell);
         landed |= desks.desktop.settle(shell);
         landed |= desks.sound.settle(shell);
+        landed |= desks.wifi.settle(shell, seat, damage);
         landed |= desks.effects.settle(shell);
         desks.cooling.settle(shell, seat, damage);
         landed
@@ -2871,8 +2974,13 @@ mod program {
                 );
                 Carried::Nothing
             }
-            // The loop opens the chooser: it holds the window.
-            Acted::Idle | Acted::Changed | Acted::Whole | Acted::ChooseZone => Carried::Nothing,
+            // The loop opens the chooser and puts the question: it holds the
+            // window.
+            Acted::Idle
+            | Acted::Changed
+            | Acted::Whole
+            | Acted::ChooseZone
+            | Acted::ForgetWifi(_) => Carried::Nothing,
         };
         if carried != Carried::Nothing {
             shell.lay_out(surface.viewport(), desktop.scale(), themes.active());
@@ -2911,6 +3019,7 @@ mod program {
             desks.desktop.request_savers(shell),
             desks.sound.request(shell),
             desks.effects.request(shell),
+            desks.wifi.request(shell, seat, damage),
         ];
         landed.contains(&true)
     }
@@ -3410,6 +3519,9 @@ mod program {
         if acted == Acted::ChooseZone && zones.is_none() {
             *zones = ZoneChooser::open(shell, surface, endpoint, (themes, desktop));
         }
+        if let Acted::ForgetWifi(network) = acted {
+            ask_forget(surface, shell, endpoint, &network);
+        }
         // The session let its copy of the frames go, so this side does too;
         // nothing is presented into them until it asks for them again.
         if matches!(event, WindowEvent::ContentReleased { .. }) {
@@ -3429,6 +3541,48 @@ mod program {
             acted: !matches!(acted, Acted::Idle),
             answered: carried == Carried::Answered,
         })
+    }
+
+    /// Put the question asked before `network` is forgotten to the reader,
+    /// its answer handed back as it closes; one the desktop would not raise is
+    /// stated, and nothing is forgotten.
+    fn ask_forget(
+        surface: &mut SettingsWindow,
+        shell: &mut Shell,
+        endpoint: u64,
+        network: &NetworkKey,
+    ) {
+        let owner = surface.window.window_id();
+        let raised = Shell::forget_question(network)
+            .ok_or(Errno::OutOfRange)
+            .and_then(|question| {
+                surface
+                    .window
+                    .client()
+                    .open_alert(endpoint, owner, &question)
+            });
+        match raised {
+            Ok(alert_id) => shell.forget_asked(alert_id, *network),
+            Err(err) => app::report(
+                APP_NAME,
+                format_args!("the question before forgetting a network could not be put ({err})"),
+            ),
+        }
+    }
+
+    /// Put what the wireless service refused, or a join that failed, to the
+    /// reader in an alert of its own, stated on standard error as well.
+    fn raise_wifi_alerts(surface: &mut SettingsWindow, shell: &mut Shell, endpoint: u64) {
+        while let Some(alert) = shell.take_wifi_alert() {
+            let owner = surface.window.window_id();
+            let _ = app::refuse(
+                surface.window.client(),
+                (APP_NAME, endpoint),
+                owner,
+                &alert.headline(),
+                &alert.detail(),
+            );
+        }
     }
 
     /// The event loop: catch up, drain the events queued, present each window
@@ -3515,6 +3669,7 @@ mod program {
                 (pictures, &mut desks),
                 &mut damage,
             );
+            raise_wifi_alerts(surface, shell, endpoint);
             let due = next_due(shell, &mut zones, (themes, desktop));
             timed_due.set(due.into_iter().chain(desks.due()).min());
             if present_round(round, &mut damage, (surface, shell), (themes, desktop)).is_err() {
@@ -3537,7 +3692,7 @@ mod program {
                 Waited::Ended(code) => break 'serve code,
             }
         };
-        desks.see_out();
+        desks.see_out(shell);
         code
     }
 
@@ -3733,6 +3888,9 @@ mod program {
         services_moved: Cell<bool>,
         shares: Arc<SharesDesk>,
         verify: Arc<VerifyDesk>,
+        wifi: Arc<WifiDesk>,
+        /// Set when the wireless service's notice moves, for the Wi-Fi desk.
+        wifi_moved: Cell<bool>,
     }
 
     impl Workers {
@@ -3829,6 +3987,16 @@ mod program {
                     (set, VERIFY_TOKEN),
                     "sign-in-password",
                 ),
+                wifi: started(
+                    WifiDesk::new(
+                        wlan_trip::run,
+                        WlanClient::new(WlanTransport),
+                        tairix_rt::sync::WorkerWake::create(),
+                    ),
+                    (set, WIFI_TOKEN),
+                    "wireless",
+                ),
+                wifi_moved: Cell::new(false),
             })
         }
 
@@ -3865,7 +4033,7 @@ mod program {
         }
 
         /// Each desk's wake and the token it is watched under.
-        fn wakes(&self) -> [(&tairix_rt::sync::WorkerWake, u64); 17] {
+        fn wakes(&self) -> [(&tairix_rt::sync::WorkerWake, u64); 18] {
             [
                 (self.applier.wake(), APPLY_TOKEN),
                 (self.files.wake(), FILES_TOKEN),
@@ -3884,13 +4052,15 @@ mod program {
                 (self.services.wake(), SERVICES_TOKEN),
                 (self.shares.wake(), SHARES_TOKEN),
                 (self.verify.wake(), VERIFY_TOKEN),
+                (self.wifi.wake(), WIFI_TOKEN),
             ]
         }
 
         /// Put the audio service's notices, the mount table's, the settings
-        /// service's and the service manager's on `set`, so the sound desk,
-        /// the mount walk, the machine reading and the services desk hear of
-        /// a change while the loop is parked.
+        /// service's, the service manager's and the wireless service's on
+        /// `set`, so the sound desk, the mount walk, the machine reading, the
+        /// services desk and the Wi-Fi desk hear of a change while the loop
+        /// is parked.
         ///
         /// Each only keeps an open pane current, since a pane reads what backs
         /// it as it comes on show: one the wait-set refuses is stated, and the
@@ -3902,6 +4072,7 @@ mod program {
                 (NoticeTopic::Mounts, MOUNTS_NOTICE_TOKEN),
                 (NoticeTopic::Configuration, CONFIG_NOTICE_TOKEN),
                 (NoticeTopic::Services, SERVICES_NOTICE_TOKEN),
+                (NoticeTopic::Wireless, WIRELESS_NOTICE_TOKEN),
             ] {
                 if tairix_rt::waitset_ctl(
                     set,
@@ -3961,6 +4132,7 @@ mod program {
             self.services.stop();
             self.shares.stop();
             self.verify.stop();
+            self.wifi.stop();
         }
     }
 

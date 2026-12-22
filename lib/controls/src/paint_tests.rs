@@ -997,7 +997,7 @@ const EVERY_FAMILY: &[Family] = &[
         ListRow::new("Documents")
             .with_icon(IconKind::Folder)
             .with_trailing("12 items")
-            .render(sf, b, s, th, None);
+            .render(sf, b, s, th, &mut NoArtwork, None);
     }),
     ("TableRow", SEAT, |sf, b, s, th| {
         TableRow::new(alloc::vec![

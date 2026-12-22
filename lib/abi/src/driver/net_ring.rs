@@ -36,14 +36,33 @@
 //! Each operation snapshots the counters once and works from that
 //! snapshot, so a peer that mutates its counter mid-operation cannot
 //! steer a second read past the bound the first one checked.
+//!
+//! # Frames belong to one attachment
+//!
+//! Every slot carries the attachment generation its frame was made for, and
+//! every dequeue names the generation its consumer is on: a frame made for
+//! any other is released unread. So a frame the stack built for the network
+//! a radio just left is never sent on the one it joined, and a frame heard
+//! on the old network is never taken for the new — however the link change
+//! and the frame race each other across the two address spaces.
+//!
+//! Under the interleaving model (`cargo xtask loom`) the counters are loom's,
+//! which no mapped header can hold: [`FrameRing::bind`] and
+//! [`FrameRings::bind`] do not exist in that build, and the model builds each
+//! side's ring over the two counters directly.
 
+#[cfg(loom)]
+use loom::sync::atomic::{AtomicU32, Ordering};
+
+#[cfg(not(loom))]
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::le::{put_u32, read_u32};
 use crate::Errno;
 
-/// Alignment a ring region must have: that of the header's counters.
-const INDEX_ALIGN: usize = align_of::<AtomicU32>();
+/// Alignment a ring region must have: that of the header's counters, as a
+/// mapped header holds them.
+const INDEX_ALIGN: usize = align_of::<core::sync::atomic::AtomicU32>();
 
 use super::CACHE_LINE_BYTES;
 
@@ -52,15 +71,19 @@ use super::CACHE_LINE_BYTES;
 pub const RING_HEADER_LEN: usize = 2 * CACHE_LINE_BYTES;
 
 /// Byte offset of the producer counter within a ring header.
+#[cfg(not(loom))]
 const HEADER_PRODUCER: usize = 0;
 
 /// Byte offset of the consumer counter within a ring header.
+#[cfg(not(loom))]
 const HEADER_CONSUMER: usize = CACHE_LINE_BYTES;
 
 /// Index of the producer counter among the header's atomic cells.
+#[cfg(not(loom))]
 const PRODUCER_CELL: usize = HEADER_PRODUCER / INDEX_ALIGN;
 
 /// Index of the consumer counter among the header's atomic cells.
+#[cfg(not(loom))]
 const CONSUMER_CELL: usize = HEADER_CONSUMER / INDEX_ALIGN;
 
 /// Extra bytes an in-process buffer needs so an aligned region of the
@@ -78,20 +101,22 @@ pub fn aligned_region(buffer: &mut [u8], len: usize) -> Option<&mut [u8]> {
     super::aligned_region(buffer, len, INDEX_ALIGN)
 }
 
-/// Byte length of one slot's per-frame offload-metadata prefix (the
+/// Byte length of one slot's per-frame metadata prefix (the
 /// transport-neutral analogue of a device's per-descriptor offload
 /// header, e.g. `virtio_net_hdr`): one tag byte followed by the two
 /// little-endian `u16` checksum offsets a partial-checksum descriptor
-/// carries and the two little-endian `u16` segmentation fields
-/// (`gso_size`, `hdr_len`) a TCP-segmentation descriptor carries. It
+/// carries, the two little-endian `u16` segmentation fields
+/// (`gso_size`, `hdr_len`) a TCP-segmentation descriptor carries, and the
+/// little-endian `u32` attachment generation the frame was made for. It
 /// precedes the length prefix in every slot so a frame carries the
 /// offload the stack requested (transmit) or the device performed
-/// (receive) alongside its bytes, without a second channel.
+/// (receive), and the network it belongs to, alongside its bytes, without
+/// a second channel.
 ///
 /// Public, like [`RING_HEADER_LEN`], because it is part of the region
 /// layout both sides agree on: a consumer reasoning about a slot's bytes
 /// derives the offset from it rather than hard-coding one.
-pub const SLOT_META_LEN: usize = 1 + 2 + 2 + 2 + 2;
+pub const SLOT_META_LEN: usize = 1 + 2 + 2 + 2 + 2 + 4;
 
 /// Byte offset of `csum_start` within a slot's metadata prefix.
 const META_CSUM_START: usize = 1;
@@ -101,6 +126,8 @@ const META_CSUM_OFFSET: usize = 3;
 const META_GSO_SIZE: usize = 5;
 /// Byte offset of `hdr_len` within a slot's metadata prefix.
 const META_HDR_LEN: usize = 7;
+/// Byte offset of the attachment generation within a slot's metadata prefix.
+const META_ATTACHMENT: usize = 9;
 
 /// Byte length of one slot's length prefix.
 const SLOT_LEN_PREFIX: usize = 4;
@@ -544,13 +571,10 @@ impl RingGeometry {
         self.rx_queues
     }
 
-    /// Bytes one slot of `slot_capacity` occupies: its offload-metadata
-    /// prefix, its length prefix, and its payload capacity.
-    /// Bytes one slot occupies: its metadata prefix, length prefix, and
-    /// payload capacity, rounded up so every ring length — and hence
-    /// every ring's start offset inside a region — is a multiple of
-    /// [`INDEX_ALIGN`], which is what keeps each ring header's counters
-    /// aligned for their atomic access.
+    /// Bytes one slot of `slot_capacity` occupies: its metadata prefix,
+    /// length prefix and payload capacity, rounded up so every ring's start
+    /// offset in a region is a multiple of [`INDEX_ALIGN`], which keeps each
+    /// ring header's counters aligned for their atomic access.
     const fn slot_stride(slot_capacity: u32) -> usize {
         (SLOT_META_LEN + SLOT_LEN_PREFIX + slot_capacity as usize).next_multiple_of(INDEX_ALIGN)
     }
@@ -686,6 +710,7 @@ impl<'a> FrameRing<'a> {
     ///   aligned view from a plain in-process buffer.
     /// * [`Errno::OutOfRange`] — `slots` is not a power of two, so slot
     ///   addressing could not mask the counter.
+    #[cfg(not(loom))]
     pub fn bind(region: &'a mut [u8], slots: u32, slot_capacity: u32) -> Result<Self, Errno> {
         if !slots.is_power_of_two() {
             return Err(Errno::OutOfRange);
@@ -720,6 +745,38 @@ impl<'a> FrameRing<'a> {
         else {
             return Err(Errno::BadAlignment);
         };
+        Ok(Self {
+            producer,
+            consumer,
+            slots_region,
+            slots,
+            slot_capacity,
+        })
+    }
+
+    /// A ring over the counters `producer` and `consumer` and the slot area
+    /// `slots_region`, for the interleaving model: each side brings its own
+    /// slot area, so what the model covers is the counter pair and the
+    /// ordering edges between them.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::bind`], over the slot area alone.
+    #[cfg(loom)]
+    pub fn over_counters(
+        producer: &'a AtomicU32,
+        consumer: &'a AtomicU32,
+        slots_region: &'a mut [u8],
+        slots: u32,
+        slot_capacity: u32,
+    ) -> Result<Self, Errno> {
+        if !slots.is_power_of_two() {
+            return Err(Errno::OutOfRange);
+        }
+        if slots_region.len() + RING_HEADER_LEN != RingGeometry::ring_len_for(slots, slot_capacity)
+        {
+            return Err(Errno::BufferTooSmall);
+        }
         Ok(Self {
             producer,
             consumer,
@@ -810,7 +867,8 @@ impl<'a> FrameRing<'a> {
         index * RingGeometry::slot_stride(self.slot_capacity)
     }
 
-    /// Queue one frame with [`FrameOffload::None`] metadata.
+    /// Queue one frame made for attachment generation `attachment`, with
+    /// [`FrameOffload::None`] metadata.
     ///
     /// The offload-unaware producer path; the offloaded transmit path
     /// uses [`Self::push_with`].
@@ -821,16 +879,22 @@ impl<'a> FrameRing<'a> {
     /// * [`Errno::LengthOutOfRange`] — `frame` is empty or longer than
     ///   the slot capacity.
     /// * [`Errno::OutOfRange`] — the persisted counters are corrupt.
-    pub fn push(&mut self, frame: &[u8]) -> Result<(), Errno> {
-        self.push_with(FrameOffload::None, frame)
+    pub fn push(&mut self, attachment: u32, frame: &[u8]) -> Result<(), Errno> {
+        self.push_with(attachment, FrameOffload::None, frame)
     }
 
-    /// Queue one frame together with its per-frame offload metadata.
+    /// Queue one frame made for attachment generation `attachment`, together
+    /// with its per-frame offload metadata.
     ///
     /// # Errors
     ///
     /// As for [`Self::push`].
-    pub fn push_with(&mut self, offload: FrameOffload, frame: &[u8]) -> Result<(), Errno> {
+    pub fn push_with(
+        &mut self,
+        attachment: u32,
+        offload: FrameOffload,
+        frame: &[u8],
+    ) -> Result<(), Errno> {
         if frame.is_empty() || frame.len() > self.slot_capacity as usize {
             return Err(Errno::LengthOutOfRange);
         }
@@ -851,6 +915,7 @@ impl<'a> FrameRing<'a> {
             .copy_from_slice(&gso_size.to_le_bytes());
         self.slots_region[offset + META_HDR_LEN..offset + META_HDR_LEN + 2]
             .copy_from_slice(&hdr_len.to_le_bytes());
+        put_u32(self.slots_region, offset + META_ATTACHMENT, attachment);
         put_u32(self.slots_region, offset + SLOT_META_LEN, frame_len);
         let payload = offset + SLOT_META_LEN + SLOT_LEN_PREFIX;
         self.slots_region[payload..payload + frame.len()].copy_from_slice(frame);
@@ -860,9 +925,13 @@ impl<'a> FrameRing<'a> {
         Ok(())
     }
 
-    /// Dequeue the oldest frame into `out`, returning its length, or
-    /// `None` when the ring is empty. The frame's offload metadata is
-    /// discarded; use [`Self::pop_with`] to read it.
+    /// Dequeue the oldest frame made for attachment generation `attachment`
+    /// into `out`, returning its length, or `None` when no such frame is
+    /// queued. The frame's offload metadata is discarded; use
+    /// [`Self::pop_with`] to read it.
+    ///
+    /// A frame made for any other attachment ahead of it is released unread:
+    /// it belongs to a network the consumer is no longer on, or not yet on.
     ///
     /// # Errors
     ///
@@ -871,27 +940,27 @@ impl<'a> FrameRing<'a> {
     ///   corrupt (zero or beyond the slot capacity); the slot is
     ///   consumed so one corrupt frame cannot wedge the ring.
     /// * [`Errno::OutOfRange`] — the persisted counters are corrupt.
-    pub fn pop(&mut self, out: &mut [u8]) -> Result<Option<usize>, Errno> {
+    pub fn pop(&mut self, attachment: u32, out: &mut [u8]) -> Result<Option<usize>, Errno> {
         let mut offload = FrameOffload::None;
-        self.pop_with(&mut offload, out)
+        self.pop_with(attachment, &mut offload, out)
     }
 
-    /// Dequeue the oldest frame into `out`, writing its offload
-    /// metadata into `offload` and returning its length, or `None`
-    /// when the ring is empty.
+    /// Dequeue the oldest frame made for attachment generation `attachment`
+    /// into `out`, writing its offload metadata into `offload` and returning
+    /// its length, or `None` when no such frame is queued.
     ///
     /// # Errors
     ///
     /// As for [`Self::pop`].
     pub fn pop_with(
         &mut self,
+        attachment: u32,
         offload: &mut FrameOffload,
         out: &mut [u8],
     ) -> Result<Option<usize>, Errno> {
-        let (producer, tail) = self.snapshot()?;
-        if producer == tail {
+        let Some(tail) = self.shed_stale(attachment)? else {
             return Ok(None);
-        }
+        };
         let offset = self.slot_offset(tail);
         let len = read_u32(self.slots_region, offset + SLOT_META_LEN) as usize;
         if len == 0 || len > self.slot_capacity as usize {
@@ -929,8 +998,9 @@ impl<'a> FrameRing<'a> {
         Ok(Some(len))
     }
 
-    /// Consume the oldest frame without copying it, returning its
-    /// declared length, or `None` when the ring is empty.
+    /// Consume the oldest frame without copying it, whatever attachment it
+    /// was made for, returning its declared length, or `None` when the ring
+    /// is empty.
     ///
     /// The dequeue path for a frame the consumer must reject anyway
     /// (e.g. one longer than the device MTU): the slot is released so
@@ -954,6 +1024,40 @@ impl<'a> FrameRing<'a> {
             return Err(Errno::LengthOutOfRange);
         }
         Ok(Some(len))
+    }
+
+    /// Release, unread, every frame queued when it is called. One validated
+    /// snapshot bounds it to a ring's worth however fast a producer queues,
+    /// and one publish releases them all.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::OutOfRange`] if the counters are corrupt.
+    pub fn discard_queued(&mut self) -> Result<(), Errno> {
+        let (producer, tail) = self.snapshot()?;
+        if producer != tail {
+            self.publish_consumer(producer);
+        }
+        Ok(())
+    }
+
+    /// Release every frame at the head made for another attachment than
+    /// `attachment`, answering the counter of the first made for it, or
+    /// `None` when no queued frame is. The walk stays within one validated
+    /// snapshot, so it releases at most a ring's worth however fast a
+    /// producer queues, and never hands out a frame it did not check.
+    fn shed_stale(&mut self, attachment: u32) -> Result<Option<u32>, Errno> {
+        let (producer, first) = self.snapshot()?;
+        let mut tail = first;
+        while tail != producer
+            && read_u32(self.slots_region, self.slot_offset(tail) + META_ATTACHMENT) != attachment
+        {
+            tail = tail.wrapping_add(1);
+        }
+        if tail != first {
+            self.publish_consumer(tail);
+        }
+        Ok((tail != producer).then_some(tail))
     }
 }
 
@@ -998,6 +1102,7 @@ impl<'a> FrameRings<'a> {
     ///
     /// Returns [`Errno::BufferTooSmall`] when `region` is not exactly
     /// [`RingGeometry::region_len`] bytes.
+    #[cfg(not(loom))]
     pub fn bind(
         region: &'a mut [u8],
         geometry: RingGeometry,
@@ -1047,8 +1152,8 @@ impl<'a> FrameRings<'a> {
         self
     }
 
-    /// Offer a received frame to receive ring `queue`, consulting the
-    /// pre-filter first.
+    /// Offer a frame received on attachment generation `attachment` to
+    /// receive ring `queue`, consulting the pre-filter first.
     ///
     /// The one place a device's received frame enters a ring, so the filter
     /// runs on every driver's harvest path without any of them repeating it,
@@ -1062,6 +1167,7 @@ impl<'a> FrameRings<'a> {
     /// back-pressure, and the frame stays in the device.
     pub fn deliver(
         &mut self,
+        attachment: u32,
         queue: usize,
         offload: FrameOffload,
         frame: &[u8],
@@ -1069,7 +1175,7 @@ impl<'a> FrameRings<'a> {
         if !self.admit.is_none_or(|admit| admit.admit(frame)) {
             return Ok(RxDelivery::Filtered);
         }
-        match self.rx_ring(queue)?.push_with(offload, frame) {
+        match self.rx_ring(queue)?.push_with(attachment, offload, frame) {
             Ok(()) => Ok(RxDelivery::Accepted),
             Err(Errno::NoSpace) => Ok(RxDelivery::RingFull),
             Err(other) => Err(other),
@@ -1130,20 +1236,46 @@ pub struct ServiceReport {
     /// A consumer keeps the largest value it saw: it is monotonic, so reports
     /// read out of order can neither double-count it nor take it back.
     pub filtered: u64,
+    /// Frames the device itself dropped for want of room to hold them,
+    /// **since it was opened** — a NIC's missed frames. Cumulative and
+    /// monotonic, as [`Self::filtered`] is, so the stack keeps the largest
+    /// value it saw.
+    pub missed: u64,
     /// The RX ring filled while the device still had frames pending.
     pub rx_ring_full: bool,
     /// The device's live link state at the moment of this service call.
     ///
-    /// Reported on every doorbell so a link change a device signals
-    /// out of band (a virtio config-change interrupt, a PHY carrier
-    /// loss) reaches the stack the next time it services the ring —
-    /// which the driver provokes by waking the stack on the interrupt.
-    /// The stack turns a change into a bond-member link report
-    /// (`set_member_link`), the sole live source of a bond failover.
+    /// Reported on every doorbell so a link change a device signals out of
+    /// band (a virtio config-change interrupt, a PHY carrier loss) reaches
+    /// the stack the next time it services the ring — which the driver
+    /// provokes by waking the stack on the interrupt.
     pub link: super::net::LinkState,
+    /// The generation of the link's current attachment; a change tells the
+    /// stack to read the device's facts again for what it is now attached
+    /// to.
+    pub attachment: u32,
+}
+
+/// The link as a report states it: its state and the generation of the
+/// attachment it is on.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct LinkReport {
+    /// The link's state.
+    pub link: super::net::LinkState,
+    /// The generation of its attachment.
+    pub attachment: u32,
 }
 
 impl ServiceReport {
+    /// The link this report states.
+    #[must_use]
+    pub const fn link_report(&self) -> LinkReport {
+        LinkReport {
+            link: self.link,
+            attachment: self.attachment,
+        }
+    }
+
     /// Record one frame the device handed over that reached the ring.
     pub fn record_delivered(&mut self) {
         self.received += 1;
@@ -1166,8 +1298,12 @@ impl ServiceReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::driver::net::{DeviceFacts, LinkState, MacAddress, McastFilter, NetOffloads};
+    use crate::driver::net::{
+        Attachment, DeviceFacts, LinkMedium, LinkState, MacAddress, McastFilter, NetOffloads,
+    };
 
+    /// The attachment generation the tests' frames are made for.
+    const ATTACHED: u32 = 1;
     /// Test ring dimensions: 4 slots of 128 bytes.
     const SLOTS: u32 = 4;
     const MIB: u64 = 1024 * 1024;
@@ -1246,6 +1382,9 @@ mod tests {
     fn device(mtu: u32, rx_queues: u16, offloads: NetOffloads) -> DeviceFacts {
         DeviceFacts {
             mac: MacAddress::new([0x02, 0, 0, 0, 0, 1]),
+            medium: LinkMedium::Ethernet,
+            permanent: MacAddress::new([0x02, 0, 0, 0, 0, 1]),
+            attachment: Attachment::default(),
             mtu,
             link: LinkState::Up,
             offloads,
@@ -1384,12 +1523,15 @@ mod tests {
         rings
             .rx_ring(2)
             .expect("rx2")
-            .push(&[0xAB; 50])
+            .push(ATTACHED, &[0xAB; 50])
             .expect("push q2");
         assert_eq!(rings.rx_ring(0).expect("rx0").is_empty(), Ok(true));
         assert_eq!(rings.rx_ring(1).expect("rx1").is_empty(), Ok(true));
         let mut out = [0u8; 128];
-        assert_eq!(rings.rx_ring(2).expect("rx2").pop(&mut out), Ok(Some(50)));
+        assert_eq!(
+            rings.rx_ring(2).expect("rx2").pop(ATTACHED, &mut out),
+            Ok(Some(50))
+        );
         assert_eq!(out[0], 0xAB);
         // An out-of-range queue index fails closed.
         assert_eq!(rings.rx_ring(3).map(|_| ()), Err(Errno::OutOfRange));
@@ -1419,7 +1561,7 @@ mod tests {
         let big = [0xABu8; RX_CAP as usize + 1];
         rings
             .tx
-            .push(&big)
+            .push(ATTACHED, &big)
             .expect("tx accepts an over-rx-cap frame");
     }
 
@@ -1485,29 +1627,97 @@ mod tests {
     fn a_peer_that_corrupts_its_counter_mid_operation_cannot_widen_a_read() {
         let mut buffer = ring_buf::<{ RING_LEN + REGION_ALIGN_PADDING }>();
         let mut ring = ring(&mut buffer);
-        ring.push(&[3u8; 20]).expect("push");
+        ring.push(ATTACHED, &[3u8; 20]).expect("push");
         // A producer counter far beyond the ring's capacity is the shape a
         // hostile peer would write to make the consumer walk past the slot
         // area. Occupancy is validated first, so the read never happens.
         ring.producer.store(u32::MAX, Ordering::Relaxed);
         let mut out = [0u8; 128];
-        assert_eq!(ring.pop(&mut out), Err(Errno::OutOfRange));
+        assert_eq!(ring.pop(ATTACHED, &mut out), Err(Errno::OutOfRange));
         assert_eq!(ring.skip(), Err(Errno::OutOfRange));
         assert_eq!(ring.len(), Err(Errno::OutOfRange));
+    }
+
+    #[test]
+    fn a_frame_made_for_another_attachment_is_released_unread() {
+        let mut buffer = ring_buf::<{ RING_LEN + REGION_ALIGN_PADDING }>();
+        let mut ring = ring(&mut buffer);
+        ring.push(ATTACHED, &[1u8; 20]).expect("old");
+        ring.push(ATTACHED + 1, &[2u8; 30]).expect("new");
+        ring.push(ATTACHED, &[3u8; 40]).expect("old again");
+        let mut out = [0u8; CAP as usize];
+        assert_eq!(ring.pop(ATTACHED + 1, &mut out), Ok(Some(30)));
+        assert_eq!(out[0], 2, "the frame made for this attachment");
+        assert_eq!(ring.pop(ATTACHED + 1, &mut out), Ok(None));
+        assert_eq!(ring.is_empty(), Ok(true), "both old frames released");
+    }
+
+    #[test]
+    fn a_ring_of_stale_frames_is_shed_in_one_dequeue() {
+        let mut buffer = ring_buf::<{ RING_LEN + REGION_ALIGN_PADDING }>();
+        let mut ring = ring(&mut buffer);
+        for _ in 0..SLOTS {
+            ring.push(ATTACHED, &[4u8; 20]).expect("push");
+        }
+        let mut out = [0u8; CAP as usize];
+        assert_eq!(ring.pop(ATTACHED + 1, &mut out), Ok(None));
+        assert_eq!(ring.is_empty(), Ok(true));
+    }
+
+    #[test]
+    fn a_skip_releases_the_head_whatever_it_was_made_for() {
+        let mut buffer = ring_buf::<{ RING_LEN + REGION_ALIGN_PADDING }>();
+        let mut ring = ring(&mut buffer);
+        ring.push(ATTACHED + 5, &[5u8; 25]).expect("push");
+        assert_eq!(ring.skip(), Ok(Some(25)));
+        assert_eq!(ring.is_empty(), Ok(true));
+    }
+
+    #[test]
+    fn a_discard_releases_what_is_queued_and_nothing_queued_after() {
+        let mut buffer = ring_buf::<{ RING_LEN + REGION_ALIGN_PADDING }>();
+        let mut ring = ring(&mut buffer);
+        ring.push(ATTACHED, &[1u8; 30]).expect("first");
+        ring.push(ATTACHED + 1, &[2u8; 30]).expect("second");
+        assert_eq!(ring.discard_queued(), Ok(()));
+        assert_eq!(ring.is_empty(), Ok(true));
+        ring.push(ATTACHED, &[3u8; 30]).expect("after");
+        let mut out = [0u8; CAP as usize];
+        assert_eq!(ring.pop(ATTACHED, &mut out), Ok(Some(30)));
+        assert_eq!(out[0], 3, "a frame queued after the discard is kept");
+        assert_eq!(ring.discard_queued(), Ok(()), "an empty ring");
+    }
+
+    #[test]
+    fn a_delivered_frame_belongs_to_the_attachment_it_was_heard_on() {
+        let mut buffer = ring_buf::<{ 2 * RING_LEN + REGION_ALIGN_PADDING }>();
+        let mut rings = rings(&mut buffer, geometry());
+        rings
+            .deliver(ATTACHED, 0, FrameOffload::None, &[6u8; 20])
+            .expect("heard on the old attachment");
+        rings
+            .deliver(ATTACHED + 1, 0, FrameOffload::None, &[7u8; 20])
+            .expect("heard on the new");
+        let mut out = [0u8; CAP as usize];
+        let rx = rings.rx_ring(0).expect("rx0");
+        assert_eq!(rx.pop(ATTACHED + 1, &mut out), Ok(Some(20)));
+        assert_eq!(out[0], 7);
+        assert_eq!(rx.is_empty(), Ok(true));
     }
 
     #[test]
     fn skip_refuses_a_corrupt_length_rather_than_reporting_it() {
         let mut buffer = ring_buf::<{ RING_LEN + REGION_ALIGN_PADDING }>();
         let mut ring = ring(&mut buffer);
-        ring.push(&[4u8; 20]).expect("push");
+        ring.push(ATTACHED, &[4u8; 20]).expect("push");
         put_u32(ring.slots_region, SLOT_META_LEN, 4096);
         // The slot is consumed either way, so one corrupt frame cannot
         // wedge the ring — but the caller is never handed a length the
         // slot could not have held.
         assert_eq!(ring.skip(), Err(Errno::LengthOutOfRange));
         assert_eq!(ring.skip(), Ok(None));
-        ring.push(&[5u8; 20]).expect("push after corruption");
+        ring.push(ATTACHED, &[5u8; 20])
+            .expect("push after corruption");
         assert_eq!(ring.skip(), Ok(Some(20)));
     }
 
@@ -1516,10 +1726,10 @@ mod tests {
         let g = geometry();
         let mut buffer = ring_buf::<{ 2 * RING_LEN + REGION_ALIGN_PADDING }>();
         let mut rings = rings(&mut buffer, g);
-        rings.tx.push(&[9u8; 40]).expect("tx push");
+        rings.tx.push(ATTACHED, &[9u8; 40]).expect("tx push");
         assert_eq!(rings.rx_ring(0).expect("rx0").is_empty(), Ok(true));
         let mut out = [0u8; 128];
-        assert_eq!(rings.tx.pop(&mut out), Ok(Some(40)));
+        assert_eq!(rings.tx.pop(ATTACHED, &mut out), Ok(Some(40)));
         // A short pair region is refused whole.
         let mut buffer = ring_buf::<{ 2 * RING_LEN - 1 + REGION_ALIGN_PADDING }>();
         let short = aligned_region(&mut buffer, 2 * RING_LEN - 1).expect("aligned");
@@ -1530,14 +1740,14 @@ mod tests {
     fn push_pop_round_trips_in_order() {
         let mut buffer = ring_buf::<{ RING_LEN + REGION_ALIGN_PADDING }>();
         let mut ring = ring(&mut buffer);
-        ring.push(&[1u8; 60]).expect("push a");
-        ring.push(&[2u8; 100]).expect("push b");
+        ring.push(ATTACHED, &[1u8; 60]).expect("push a");
+        ring.push(ATTACHED, &[2u8; 100]).expect("push b");
         let mut out = [0u8; 128];
-        assert_eq!(ring.pop(&mut out), Ok(Some(60)));
+        assert_eq!(ring.pop(ATTACHED, &mut out), Ok(Some(60)));
         assert!(out[..60].iter().all(|&b| b == 1));
-        assert_eq!(ring.pop(&mut out), Ok(Some(100)));
+        assert_eq!(ring.pop(ATTACHED, &mut out), Ok(Some(100)));
         assert!(out[..100].iter().all(|&b| b == 2));
-        assert_eq!(ring.pop(&mut out), Ok(None));
+        assert_eq!(ring.pop(ATTACHED, &mut out), Ok(None));
     }
 
     #[test]
@@ -1545,12 +1755,12 @@ mod tests {
         let mut buffer = ring_buf::<{ RING_LEN + REGION_ALIGN_PADDING }>();
         let mut ring = ring(&mut buffer);
         for _ in 0..4 {
-            ring.push(&[7u8; 20]).expect("push");
+            ring.push(ATTACHED, &[7u8; 20]).expect("push");
         }
-        assert_eq!(ring.push(&[7u8; 20]), Err(Errno::NoSpace));
+        assert_eq!(ring.push(ATTACHED, &[7u8; 20]), Err(Errno::NoSpace));
         let mut out = [0u8; 128];
-        assert_eq!(ring.pop(&mut out), Ok(Some(20)));
-        ring.push(&[8u8; 20]).expect("push after pop");
+        assert_eq!(ring.pop(ATTACHED, &mut out), Ok(Some(20)));
+        ring.push(ATTACHED, &[8u8; 20]).expect("push after pop");
     }
 
     #[test]
@@ -1562,8 +1772,8 @@ mod tests {
         ring.consumer.store(u32::MAX - 1, Ordering::Relaxed);
         let mut out = [0u8; 128];
         for round in 0..8u8 {
-            ring.push(&[round; 30]).expect("push");
-            assert_eq!(ring.pop(&mut out), Ok(Some(30)));
+            ring.push(ATTACHED, &[round; 30]).expect("push");
+            assert_eq!(ring.pop(ATTACHED, &mut out), Ok(Some(30)));
             assert_eq!(out[0], round);
         }
     }
@@ -1572,8 +1782,11 @@ mod tests {
     fn oversize_and_empty_frames_are_refused() {
         let mut buffer = ring_buf::<{ RING_LEN + REGION_ALIGN_PADDING }>();
         let mut ring = ring(&mut buffer);
-        assert_eq!(ring.push(&[]), Err(Errno::LengthOutOfRange));
-        assert_eq!(ring.push(&[0u8; 129]), Err(Errno::LengthOutOfRange));
+        assert_eq!(ring.push(ATTACHED, &[]), Err(Errno::LengthOutOfRange));
+        assert_eq!(
+            ring.push(ATTACHED, &[0u8; 129]),
+            Err(Errno::LengthOutOfRange)
+        );
     }
 
     #[test]
@@ -1584,25 +1797,26 @@ mod tests {
         ring.producer.store(10, Ordering::Relaxed);
         ring.consumer.store(0, Ordering::Relaxed);
         assert_eq!(ring.len(), Err(Errno::OutOfRange));
-        assert_eq!(ring.push(&[1u8; 20]), Err(Errno::OutOfRange));
+        assert_eq!(ring.push(ATTACHED, &[1u8; 20]), Err(Errno::OutOfRange));
         let mut out = [0u8; 128];
-        assert_eq!(ring.pop(&mut out), Err(Errno::OutOfRange));
+        assert_eq!(ring.pop(ATTACHED, &mut out), Err(Errno::OutOfRange));
     }
 
     #[test]
     fn corrupt_slot_length_is_consumed_and_refused() {
         let mut buffer = ring_buf::<{ RING_LEN + REGION_ALIGN_PADDING }>();
         let mut ring = ring(&mut buffer);
-        ring.push(&[1u8; 20]).expect("push");
+        ring.push(ATTACHED, &[1u8; 20]).expect("push");
         // Corrupt the queued slot's length prefix (past the offload-
         // metadata prefix) beyond capacity.
         put_u32(ring.slots_region, SLOT_META_LEN, 4096);
         let mut out = [0u8; 128];
-        assert_eq!(ring.pop(&mut out), Err(Errno::LengthOutOfRange));
+        assert_eq!(ring.pop(ATTACHED, &mut out), Err(Errno::LengthOutOfRange));
         // The corrupt slot was consumed: the ring is usable again.
-        assert_eq!(ring.pop(&mut out), Ok(None));
-        ring.push(&[2u8; 20]).expect("push after corruption");
-        assert_eq!(ring.pop(&mut out), Ok(Some(20)));
+        assert_eq!(ring.pop(ATTACHED, &mut out), Ok(None));
+        ring.push(ATTACHED, &[2u8; 20])
+            .expect("push after corruption");
+        assert_eq!(ring.pop(ATTACHED, &mut out), Ok(Some(20)));
     }
 
     #[test]
@@ -1610,11 +1824,11 @@ mod tests {
         let mut buffer = ring_buf::<{ RING_LEN + REGION_ALIGN_PADDING }>();
         let mut ring = ring(&mut buffer);
         assert_eq!(ring.skip(), Ok(None));
-        ring.push(&[5u8; 90]).expect("push");
-        ring.push(&[6u8; 30]).expect("push");
+        ring.push(ATTACHED, &[5u8; 90]).expect("push");
+        ring.push(ATTACHED, &[6u8; 30]).expect("push");
         assert_eq!(ring.skip(), Ok(Some(90)));
         let mut out = [0u8; 128];
-        assert_eq!(ring.pop(&mut out), Ok(Some(30)));
+        assert_eq!(ring.pop(ATTACHED, &mut out), Ok(Some(30)));
         assert_eq!(out[0], 6);
     }
 
@@ -1622,20 +1836,21 @@ mod tests {
     fn pop_into_short_buffer_fails_without_consuming() {
         let mut buffer = ring_buf::<{ RING_LEN + REGION_ALIGN_PADDING }>();
         let mut ring = ring(&mut buffer);
-        ring.push(&[3u8; 100]).expect("push");
+        ring.push(ATTACHED, &[3u8; 100]).expect("push");
         let mut short = [0u8; 50];
-        assert_eq!(ring.pop(&mut short), Err(Errno::BufferTooSmall));
+        assert_eq!(ring.pop(ATTACHED, &mut short), Err(Errno::BufferTooSmall));
         let mut out = [0u8; 128];
-        assert_eq!(ring.pop(&mut out), Ok(Some(100)));
+        assert_eq!(ring.pop(ATTACHED, &mut out), Ok(Some(100)));
     }
 
     #[test]
     fn offload_metadata_round_trips_per_frame() {
         let mut buffer = ring_buf::<{ RING_LEN + REGION_ALIGN_PADDING }>();
         let mut ring = ring(&mut buffer);
-        ring.push_with(FrameOffload::Validated, &[1u8; 40])
+        ring.push_with(ATTACHED, FrameOffload::Validated, &[1u8; 40])
             .expect("push validated");
         ring.push_with(
+            ATTACHED,
             FrameOffload::NeedsChecksum {
                 csum_start: 34,
                 csum_offset: 16,
@@ -1644,12 +1859,18 @@ mod tests {
         )
         .expect("push needs-checksum");
         // A plain push carries no offload.
-        ring.push(&[3u8; 40]).expect("push plain");
+        ring.push(ATTACHED, &[3u8; 40]).expect("push plain");
         let mut out = [0u8; 128];
         let mut offload = FrameOffload::None;
-        assert_eq!(ring.pop_with(&mut offload, &mut out), Ok(Some(40)));
+        assert_eq!(
+            ring.pop_with(ATTACHED, &mut offload, &mut out),
+            Ok(Some(40))
+        );
         assert_eq!(offload, FrameOffload::Validated);
-        assert_eq!(ring.pop_with(&mut offload, &mut out), Ok(Some(40)));
+        assert_eq!(
+            ring.pop_with(ATTACHED, &mut offload, &mut out),
+            Ok(Some(40))
+        );
         assert_eq!(
             offload,
             FrameOffload::NeedsChecksum {
@@ -1657,7 +1878,10 @@ mod tests {
                 csum_offset: 16,
             }
         );
-        assert_eq!(ring.pop_with(&mut offload, &mut out), Ok(Some(40)));
+        assert_eq!(
+            ring.pop_with(ATTACHED, &mut offload, &mut out),
+            Ok(Some(40))
+        );
         assert_eq!(offload, FrameOffload::None);
     }
 
@@ -1666,6 +1890,7 @@ mod tests {
         let mut buffer = ring_buf::<{ RING_LEN + REGION_ALIGN_PADDING }>();
         let mut ring = ring(&mut buffer);
         ring.push_with(
+            ATTACHED,
             FrameOffload::TxChecksum {
                 csum_start: 34,
                 csum_offset: 16,
@@ -1675,7 +1900,10 @@ mod tests {
         .expect("push tx-checksum");
         let mut out = [0u8; 128];
         let mut offload = FrameOffload::None;
-        assert_eq!(ring.pop_with(&mut offload, &mut out), Ok(Some(40)));
+        assert_eq!(
+            ring.pop_with(ATTACHED, &mut offload, &mut out),
+            Ok(Some(40))
+        );
         assert_eq!(
             offload,
             FrameOffload::TxChecksum {
@@ -1697,10 +1925,14 @@ mod tests {
                 hdr_len: 54,
                 ipv6,
             };
-            ring.push_with(seg, &[7u8; 80]).expect("push tx-segment");
+            ring.push_with(ATTACHED, seg, &[7u8; 80])
+                .expect("push tx-segment");
             let mut out = [0u8; 128];
             let mut offload = FrameOffload::None;
-            assert_eq!(ring.pop_with(&mut offload, &mut out), Ok(Some(80)));
+            assert_eq!(
+                ring.pop_with(ATTACHED, &mut offload, &mut out),
+                Ok(Some(80))
+            );
             assert_eq!(offload, seg);
         }
     }
@@ -1709,13 +1941,16 @@ mod tests {
     fn unknown_offload_tag_decodes_to_none_fail_closed() {
         let mut buffer = ring_buf::<{ RING_LEN + REGION_ALIGN_PADDING }>();
         let mut ring = ring(&mut buffer);
-        ring.push_with(FrameOffload::Validated, &[9u8; 30])
+        ring.push_with(ATTACHED, FrameOffload::Validated, &[9u8; 30])
             .expect("push");
         // Corrupt the offload tag byte (slot start) to an unknown value.
         ring.slots_region[0] = 0xFF;
         let mut out = [0u8; 128];
         let mut offload = FrameOffload::Validated;
-        assert_eq!(ring.pop_with(&mut offload, &mut out), Ok(Some(30)));
+        assert_eq!(
+            ring.pop_with(ATTACHED, &mut offload, &mut out),
+            Ok(Some(30))
+        );
         // Fail closed: an unknown tag loses the offload, never invents one.
         assert_eq!(offload, FrameOffload::None);
     }

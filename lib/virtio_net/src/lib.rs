@@ -130,7 +130,8 @@
 
 use core::convert::TryFrom;
 use tairix_abi::driver::net::{
-    DeviceFacts, LinkState, MacAddress, McastFilter, Net, NetOffloads, MAC_ADDRESS_LEN,
+    DeviceFacts, LinkMedium, LinkState, MacAddress, McastFilter, Net, NetOffloads, WiredAttachment,
+    ETHERNET_FRAME_LEN, ETHERNET_HEADER_LEN, ETHERNET_MTU, MAC_ADDRESS_LEN,
 };
 use tairix_abi::driver::net_ring::{
     FrameOffload, FrameRings, RingBudget, RingGeometry, RxDelivery, ServiceReport, MAX_RX_QUEUES,
@@ -245,12 +246,8 @@ mod wire {
     /// it follows the 6-byte MAC (virtio 1.1 §5.1.4). Read only when
     /// [`VIRTIO_NET_F_STATUS`] was negotiated.
     pub const CONFIG_STATUS_OFFSET: usize = 6;
-    /// Minimum Ethernet frame size (excluding FCS).
-    pub const MIN_ETHERNET_FRAME: usize = 14;
-    /// Link MTU: the largest link-layer payload (IP packet) carried.
-    pub const LINK_MTU: usize = 1500;
     /// Largest frame moved: the link MTU plus the Ethernet header.
-    pub const MAX_FRAME_LEN: usize = LINK_MTU + MIN_ETHERNET_FRAME;
+    pub const MAX_FRAME_LEN: usize = super::ETHERNET_FRAME_LEN as usize;
     /// Receive queue index (virtio-net §5.1.2). For a multiqueue device
     /// (`VIRTIO_NET_F_MQ`) the receive queue of pair `i` is
     /// `RX_QUEUE + i * QUEUE_PAIR_STRIDE`.
@@ -270,7 +267,12 @@ mod wire {
     /// Descriptors one transmit frame occupies: its `virtio_net_hdr` and its
     /// body.
     pub const TX_CHAIN_LEN: u16 = 2;
-    /// MAC address byte offset in the device-configuration window.
+    /// The device names its address in the configuration window; without it
+    /// the driver answers at a locally administered one of its own (virtio
+    /// 1.1 §5.1.4.2).
+    pub const VIRTIO_NET_F_MAC: u64 = 1 << 5;
+    /// MAC address byte offset in the device-configuration window. Valid
+    /// only when [`VIRTIO_NET_F_MAC`] was negotiated.
     pub const CONFIG_MAC_OFFSET: usize = 0;
     /// `max_virtqueue_pairs` (`le16`) byte offset in the device-config
     /// window: it follows the 6-byte MAC and the 2-byte `status` word
@@ -496,6 +498,23 @@ impl TxStaging {
 /// allocation and no per-buffer page rounding.
 type PostedHead = Option<u16>;
 
+/// The device-wide facts one receive pass runs under, owned by the one
+/// `VirtioNet` and handed to each queue rather than duplicated onto it.
+#[derive(Copy, Clone)]
+struct RxFacts {
+    /// Bytes of `virtio_net_hdr` ahead of each buffer's frame.
+    hdr_len: usize,
+    /// `VIRTIO_NET_F_GUEST_CSUM` was negotiated.
+    guest_csum: bool,
+    /// `VIRTIO_NET_F_MRG_RXBUF` was negotiated.
+    mergeable: bool,
+    /// The ring carries sensitive traffic: every buffer a frame left is
+    /// scrubbed.
+    sensitive: bool,
+    /// The attachment every frame of the pass was heard on.
+    attachment: u32,
+}
+
 /// A fully reassembled receive frame awaiting a free RX-ring slot.
 ///
 /// Held only while the shared RX ring is full (legitimate
@@ -672,27 +691,18 @@ impl RxQueue {
     /// ring-full call (back-pressure: a frame the device already handed
     /// over is never dropped, and RX-ring order is preserved), then
     /// reassembles the next completed frame from the buffer pool.
-    // The receive-offload parameters (header length, frame cap, negotiated
-    // feature flags, sensitivity) are the device-wide facts threaded in
-    // from the one `VirtioNet` that owns them, rather than duplicated onto
-    // each queue; passing them keeps a queue's state to its own rings.
-    #[allow(clippy::too_many_arguments)]
     fn harvest<T: Transport>(
         &mut self,
         rings: &mut FrameRings<'_>,
         queue: usize,
         transport: &mut T,
-        hdr_len: usize,
-        max_frame_len: usize,
-        guest_csum: bool,
-        mergeable: bool,
-        sensitive: bool,
+        facts: RxFacts,
         report: &mut ServiceReport,
     ) -> Result<(), DriverError> {
         let mut budget = self.queue.size();
         loop {
             if self.pending.is_some() {
-                if !self.deliver_pending(rings, queue, transport, hdr_len, sensitive, report)? {
+                if !self.deliver_pending(rings, queue, transport, facts, report)? {
                     // Ring still full: keep the frame held, stop.
                     return Ok(());
                 }
@@ -701,25 +711,58 @@ impl RxQueue {
             // A produced frame is pending; loop to deliver it. Otherwise
             // no completion remains, or the pass is spent: re-post the pool
             // and stop.
-            if !self.collect_frame(&mut budget, hdr_len, max_frame_len, guest_csum, mergeable)? {
+            if !self.collect_frame(&mut budget, facts)? {
                 self.post_all(transport)?;
                 return Ok(());
             }
         }
     }
 
+    /// Drop everything this queue received and has not delivered — the held
+    /// frame and every completion the device has posted — handing the
+    /// buffers back to the device.
+    fn discard<T: Transport>(
+        &mut self,
+        transport: &mut T,
+        sensitive: bool,
+    ) -> Result<(), DriverError> {
+        if let Some(pending) = self.pending.take() {
+            self.scrub_pending(&pending, sensitive);
+        }
+        // At most the pool's worth: nothing is re-posted until the end, so the
+        // device cannot refill as fast as completions are taken.
+        for _ in 0..self.depth {
+            let token = match self.queue.poll_used() {
+                Ok(token) => token,
+                Err(VirtioError::NoCompletion) => break,
+                Err(VirtioError::MalformedCompletion) => continue,
+                Err(e) => return Err(e.as_driver_error()),
+            };
+            if let Some(index) = self.consume_completed(token.head) {
+                if sensitive {
+                    self.scrub_buffer(index);
+                }
+            }
+        }
+        self.post_all(transport)
+    }
+
     /// Deliver the held reassembled frame into `ring`, returning whether
     /// it was delivered (`false` = the ring is full, keep it).
-    #[allow(clippy::too_many_arguments)] // The device-wide receive facts, as for `harvest`.
     fn deliver_pending<T: Transport>(
         &mut self,
         rings: &mut FrameRings<'_>,
         queue: usize,
         transport: &mut T,
-        hdr_len: usize,
-        sensitive: bool,
+        facts: RxFacts,
         report: &mut ServiceReport,
     ) -> Result<bool, DriverError> {
+        let RxFacts {
+            hdr_len,
+            sensitive,
+            attachment,
+            ..
+        } = facts;
         let Some(pending) = self.pending.take() else {
             return Ok(true);
         };
@@ -731,10 +774,10 @@ impl RxQueue {
             let bytes = buffer
                 .get(hdr_len..hdr_len + len)
                 .ok_or(DriverError::LengthOutOfRange)?;
-            rings.deliver(queue, pending.offload, bytes)
+            rings.deliver(attachment, queue, pending.offload, bytes)
         } else {
             let reasm = self.reasm.as_ref().ok_or(DriverError::DeviceFault)?;
-            rings.deliver(queue, pending.offload, &reasm.as_bytes()[..len])
+            rings.deliver(attachment, queue, pending.offload, &reasm.as_bytes()[..len])
         };
         match delivery {
             // A filtered frame is finished with, not deferred: its buffers
@@ -746,13 +789,8 @@ impl RxQueue {
                     self.filtered_frames += 1;
                     report.record_undelivered();
                 }
-                if sensitive && pending.single_index.is_none() {
-                    self.scrub_reasm();
-                }
+                self.scrub_pending(&pending, sensitive);
                 for index in pending.consumed.iter().flatten() {
-                    if sensitive {
-                        self.scrub_buffer(*index);
-                    }
                     self.post_buffer(*index)?;
                 }
                 self.queue.kick(transport);
@@ -767,18 +805,32 @@ impl RxQueue {
         }
     }
 
+    /// Zero what a finished `pending` frame occupied — the reassembly buffer
+    /// and each pool buffer it consumed — when the queue carries sensitive
+    /// traffic.
+    fn scrub_pending(&mut self, pending: &PendingRx, sensitive: bool) {
+        if !sensitive {
+            return;
+        }
+        if pending.single_index.is_none() {
+            self.scrub_reasm();
+        }
+        for index in pending.consumed.iter().flatten() {
+            self.scrub_buffer(*index);
+        }
+    }
+
     /// Reassemble the next completed frame from the buffer pool into
     /// `pending`, returning whether one was produced, consuming at most
     /// `budget` completions — beyond it, only the rest of a merged frame
     /// already begun.
-    fn collect_frame(
-        &mut self,
-        budget: &mut u16,
-        hdr_len: usize,
-        max_frame_len: usize,
-        guest_csum: bool,
-        mergeable: bool,
-    ) -> Result<bool, DriverError> {
+    fn collect_frame(&mut self, budget: &mut u16, facts: RxFacts) -> Result<bool, DriverError> {
+        let RxFacts {
+            hdr_len,
+            guest_csum,
+            mergeable,
+            ..
+        } = facts;
         while *budget > 0 {
             *budget -= 1;
             let token = match self.queue.poll_used() {
@@ -806,7 +858,7 @@ impl RxQueue {
             let offload = self.rx_offload_from_header(index, guest_csum);
             let first_data = written - hdr_len;
             if num_buffers == 1 {
-                let len = first_data.min(max_frame_len);
+                let len = first_data.min(wire::MAX_FRAME_LEN);
                 let mut consumed = [None; MAX_MERGE_BUFFERS];
                 consumed[0] = Some(index);
                 self.pending = Some(PendingRx {
@@ -824,14 +876,7 @@ impl RxQueue {
             // A merged frame is pending; otherwise the merge failed
             // closed (short/over-long) and its buffers are left held for
             // re-posting, so harvesting continues.
-            if self.collect_merged(
-                index,
-                hdr_len,
-                first_data,
-                num_buffers,
-                offload,
-                max_frame_len,
-            )? {
+            if self.collect_merged(index, hdr_len, first_data, num_buffers, offload)? {
                 return Ok(true);
             }
         }
@@ -848,9 +893,8 @@ impl RxQueue {
         first_data: usize,
         num_buffers: usize,
         offload: FrameOffload,
-        max_frame_len: usize,
     ) -> Result<bool, DriverError> {
-        let cap = max_frame_len;
+        let cap = wire::MAX_FRAME_LEN;
         let mut consumed = [None; MAX_MERGE_BUFFERS];
         consumed[0] = Some(first_index);
         // The first buffer's data follows its inline header.
@@ -1023,6 +1067,21 @@ impl RxQueue {
     }
 }
 
+/// Why a virtio network device did not open.
+#[derive(Debug, Eq, PartialEq)]
+pub enum OpenError {
+    /// The device, or setting it up, failed.
+    Device(VirtioError),
+    /// It names no address, and none could be drawn for it.
+    NoAddress(Errno),
+}
+
+impl From<VirtioError> for OpenError {
+    fn from(error: VirtioError) -> Self {
+        Self::Device(error)
+    }
+}
+
 /// Network device backed by a cross-arch virtio transport.
 ///
 /// `'h` bounds the borrow of the [`VirtioHost`] the driver allocates
@@ -1056,9 +1115,10 @@ pub struct VirtioNet<'h, T: Transport> {
     /// Read only at bring-up: the service path never waits on the device.
     host: &'h dyn VirtioHost,
     mac: MacAddress,
-    /// Largest receive frame the device may deliver (link MTU + Ethernet
-    /// header); sizes the receive staging and clamps a harvested frame.
-    max_frame_len: usize,
+    /// The link's attachments, a new one each time it comes up.
+    attachment: WiredAttachment,
+    /// The configuration generation the link was last read under.
+    config_seen: u32,
     /// Largest transmit frame the driver stages: the link frame, or a
     /// segmentation-offload super-frame (up to the ring's transmit slot
     /// capacity) when [`Self::host_tso`] is set.
@@ -1087,13 +1147,8 @@ pub struct VirtioNet<'h, T: Transport> {
 
 /// The features this driver takes of those a device `offered`.
 fn accepted_features(offered: u64) -> u64 {
-    // Negotiate only the features this driver implements. The sole
-    // extended feature is receive-checksum offload
-    // (`VIRTIO_NET_F_GUEST_CSUM`): with it the device may mark a
-    // received frame checksum-validated, or deliver it with a
-    // partial checksum the stack completes. A feature the device
-    // offers but this vocabulary does not name is left un-negotiated
-    // (no speculative surface).
+    // A feature the device offers but this driver does not implement is
+    // left un-negotiated.
     let guest_csum = offered & wire::VIRTIO_NET_F_GUEST_CSUM != 0;
     let host_csum = offered & wire::VIRTIO_NET_F_CSUM != 0;
     // TCP segmentation offload requires the device to complete the
@@ -1122,7 +1177,7 @@ fn accepted_features(offered: u64) -> u64 {
     // the driver reports a real link state instead of a permanent
     // "up". Without it the link is assumed up once operational.
     let status_feature = offered & wire::VIRTIO_NET_F_STATUS != 0;
-    let mut driver_features = offered & TRANSPORT_FEATURES;
+    let mut driver_features = offered & (TRANSPORT_FEATURES | wire::VIRTIO_NET_F_MAC);
     if guest_csum {
         driver_features |= wire::VIRTIO_NET_F_GUEST_CSUM;
     }
@@ -1148,22 +1203,23 @@ impl<'h, T: Transport> VirtioNet<'h, T> {
     /// Bring the device online.
     ///
     /// Implements the virtio-1.1 §3.1 initialisation sequence:
-    /// reset, ACKNOWLEDGE, DRIVER, feature negotiation (accepting
-    /// `VIRTIO_NET_F_GUEST_CSUM` when the device offers it),
-    /// `FEATURES_OK`, set up the receive and transmit queues,
-    /// `DRIVER_OK`, then read the MAC from the device-configuration
-    /// window. Once the reset confirms, the device is declared quiesced
-    /// to `host`, so memory an earlier instance left with it can be
-    /// released; a failure once the device is live resets it again
-    /// before its memory is released.
+    /// reset, ACKNOWLEDGE, DRIVER, feature negotiation, `FEATURES_OK`,
+    /// the address, the receive and transmit queues, then `DRIVER_OK`.
+    /// The address is the one the device names, or, from a device that
+    /// names none, the locally administered one `local` draws, asked only
+    /// then. Once the reset confirms, the device is declared quiesced to
+    /// `host`, so memory an earlier instance left with it can be released; a
+    /// failure once the device is live resets it again before its memory is
+    /// released.
     ///
     /// # Errors
     ///
-    /// Propagates [`VirtioError`] from the transport / queue setup,
-    /// including [`VirtioError::DeviceFault`] for a device whose reset
-    /// never confirms. Returns [`VirtioError::FeaturesRejected`] if the
-    /// device clears [`Status::FEATURES_OK`] after the driver completed
-    /// negotiation.
+    /// [`OpenError::NoAddress`] with `local`'s refusal, else
+    /// [`OpenError::Device`] with the [`VirtioError`] the transport or queue
+    /// setup raised: [`VirtioError::DeviceFault`] for a device whose reset
+    /// never confirms or that names an address no one interface has, and
+    /// [`VirtioError::FeaturesRejected`] if the device clears
+    /// [`Status::FEATURES_OK`] after the driver completed negotiation.
     // The virtio 1.1 §3.1 init sequence is one linear procedure —
     // reset, feature negotiation, per-queue setup, staging carve-out,
     // DRIVER_OK — that reads far more clearly as one flow than split
@@ -1174,7 +1230,8 @@ impl<'h, T: Transport> VirtioNet<'h, T> {
         mut transport: T,
         host: &'h dyn VirtioHost,
         machine: Option<&BootFacts>,
-    ) -> Result<Self, VirtioError> {
+        local: impl FnOnce() -> Result<MacAddress, Errno>,
+    ) -> Result<Self, OpenError> {
         let negotiated = tairix_virtio::negotiate(
             &mut transport,
             || host.device_quiesced(),
@@ -1186,6 +1243,16 @@ impl<'h, T: Transport> VirtioNet<'h, T> {
         let host_tso = took(wire::VIRTIO_NET_F_HOST_TSO4);
         let mergeable = took(wire::VIRTIO_NET_F_MRG_RXBUF);
         let multiqueue = took(wire::VIRTIO_NET_F_MQ);
+        let mac = if took(wire::VIRTIO_NET_F_MAC) {
+            let mut named = [0u8; MAC_ADDRESS_LEN];
+            transport.read_config(wire::CONFIG_MAC_OFFSET, &mut named);
+            MacAddress::new(named)
+        } else {
+            local().map_err(OpenError::NoAddress)?
+        };
+        if !mac.is_individual() {
+            return Err(VirtioError::DeviceFault.into());
+        }
         // Header + buffer sizing, shared by every receive queue. The modern
         // header always carries `num_buffers`, the legacy one only once
         // mergeable receive buffers are negotiated, and either device sizes
@@ -1301,8 +1368,6 @@ impl<'h, T: Transport> VirtioNet<'h, T> {
         // releases nothing the device was given.
         status = status.with(Status::DRIVER_OK);
         transport.set_status(status);
-        let mut mac = [0u8; MAC_ADDRESS_LEN];
-        transport.read_config(wire::CONFIG_MAC_OFFSET, &mut mac);
         let mut net = Self {
             transport,
             rx,
@@ -1311,13 +1376,18 @@ impl<'h, T: Transport> VirtioNet<'h, T> {
             idle_tx,
             ctrl_queue,
             host,
-            mac: MacAddress::new(mac),
-            max_frame_len: wire::MAX_FRAME_LEN,
+            mac,
+            attachment: WiredAttachment::default(),
+            config_seen: 0,
             max_tx_frame_len,
             net_hdr_len,
             tx: TxStaging::new(tx_free),
             features: driver_features,
         };
+        // The attachment the device starts on, so the pools' first frames
+        // belong to it rather than to the first service's observation.
+        let link = net.sense_link();
+        net.attachment.observe(link);
         net.arm(pairs)?;
         Ok(net)
     }
@@ -1381,21 +1451,46 @@ impl<'h, T: Transport> VirtioNet<'h, T> {
     /// when link-status sensing was negotiated; a device that does not
     /// expose the word (`VIRTIO_NET_F_STATUS` un-negotiated) is reported
     /// [`LinkState::Up`] once operational — an unsensed link is not a
-    /// state the stack can act on. Reads two bytes; the transport zero-
-    /// fills a short config window, which reads as link-down (fail
-    /// closed: an unreadable status is not treated as "up").
+    /// state the stack can act on. The transport zero-fills a short config
+    /// window, which reads as link-down (fail closed: an unreadable status
+    /// is not treated as "up").
     fn read_link(&self) -> LinkState {
         if !self.status_feature() {
             return LinkState::Up;
         }
-        let mut status = [0u8; 2];
-        self.transport
-            .read_config(wire::CONFIG_STATUS_OFFSET, &mut status);
-        if u16::from_le_bytes(status) & wire::VIRTIO_NET_S_LINK_UP != 0 {
-            LinkState::Up
-        } else {
-            LinkState::Down
+        self.read_status().0
+    }
+
+    /// [`Self::read_link`], recording a link lost since the last reading.
+    ///
+    /// The `status` word is the only part of the configuration that changes
+    /// under the features negotiated, so a generation unlike the last means
+    /// the link moved, perhaps down and back up again between two readings
+    /// that both say it is up.
+    fn sense_link(&mut self) -> LinkState {
+        if !self.status_feature() {
+            return LinkState::Up;
         }
+        let (link, generation) = self.read_status();
+        if generation != self.config_seen {
+            self.config_seen = generation;
+            self.attachment.lose();
+        }
+        link
+    }
+
+    /// The `status` word's link bit and the configuration generation it was
+    /// read under.
+    fn read_status(&self) -> (LinkState, u32) {
+        self.transport.read_config_consistent(|transport| {
+            if transport.read_config_u16(wire::CONFIG_STATUS_OFFSET) & wire::VIRTIO_NET_S_LINK_UP
+                != 0
+            {
+                LinkState::Up
+            } else {
+                LinkState::Down
+            }
+        })
     }
 
     /// Build the `virtio_net_hdr` for a transmit frame carrying `offload`.
@@ -1479,6 +1574,7 @@ impl<'h, T: Transport> VirtioNet<'h, T> {
         &mut self,
         rings: &mut FrameRings<'_>,
         report: &mut ServiceReport,
+        attachment: u32,
     ) -> Result<(), DriverError> {
         self.reap_tx();
         loop {
@@ -1490,7 +1586,7 @@ impl<'h, T: Transport> VirtioNet<'h, T> {
             };
             let mut header_bb = BounceBuffer::new(header_slab, rings.class);
             let mut data_bb = BounceBuffer::new(data_slab, rings.class);
-            match self.stage_and_post(rings, &mut header_bb, &mut data_bb)? {
+            match self.stage_and_post(rings, attachment, &mut header_bb, &mut data_bb)? {
                 TxOutcome::Sent(head) => {
                     // The device now owns the chain: hold the staging,
                     // keyed by its descriptor head, until the completion is
@@ -1550,6 +1646,7 @@ impl<'h, T: Transport> VirtioNet<'h, T> {
     fn stage_and_post(
         &mut self,
         rings: &mut FrameRings<'_>,
+        attachment: u32,
         header_bb: &mut BounceBuffer,
         data_bb: &mut BounceBuffer,
     ) -> Result<TxOutcome, DriverError> {
@@ -1558,7 +1655,10 @@ impl<'h, T: Transport> VirtioNet<'h, T> {
         // is bounded by the (larger) transmit staging, not the link MTU.
         let cap = self.max_tx_frame_len.min(staging.len());
         let mut offload = FrameOffload::None;
-        let len = match rings.tx.pop_with(&mut offload, &mut staging[..cap]) {
+        let len = match rings
+            .tx
+            .pop_with(attachment, &mut offload, &mut staging[..cap])
+        {
             Ok(Some(len)) => len,
             Ok(None) => return Ok(TxOutcome::Empty),
             // Longer than the device moves: consume it and go on.
@@ -1570,7 +1670,7 @@ impl<'h, T: Transport> VirtioNet<'h, T> {
             Err(Errno::LengthOutOfRange) => return Ok(TxOutcome::Dropped),
             Err(_) => return Err(DriverError::BadMagic),
         };
-        if len < wire::MIN_ETHERNET_FRAME {
+        if len < ETHERNET_HEADER_LEN as usize {
             return Ok(TxOutcome::Dropped);
         }
         // Stage only the negotiated header length: the 12-byte
@@ -1612,28 +1712,21 @@ impl<'h, T: Transport> VirtioNet<'h, T> {
         &mut self,
         rings: &mut FrameRings<'_>,
         report: &mut ServiceReport,
+        attachment: u32,
     ) -> Result<(), DriverError> {
-        let hdr_len = self.net_hdr_len;
-        let max_frame_len = self.max_frame_len;
-        let guest_csum = self.guest_csum();
-        let mergeable = self.mergeable();
-        let sensitive = rings.class.is_sensitive();
+        let facts = RxFacts {
+            hdr_len: self.net_hdr_len,
+            guest_csum: self.guest_csum(),
+            mergeable: self.mergeable(),
+            sensitive: rings.class.is_sensitive(),
+            attachment,
+        };
         for pair in 0..self.rx_queue_count {
             // Each queue drains into its own shared RX ring; a geometry
             // that provides fewer rings than the device has queues fails
             // closed rather than silently dropping a queue's traffic.
             if let Some(queue) = self.rx[pair].as_mut() {
-                queue.harvest(
-                    rings,
-                    pair,
-                    &mut self.transport,
-                    hdr_len,
-                    max_frame_len,
-                    guest_csum,
-                    mergeable,
-                    sensitive,
-                    report,
-                )?;
+                queue.harvest(rings, pair, &mut self.transport, facts, report)?;
             }
         }
         // The cumulative statistic is the sum across every receive queue,
@@ -1775,11 +1868,14 @@ impl<T: Transport> Net for VirtioNet<'_, T> {
             offloads = NetOffloads::from_bits(offloads.bits() | NetOffloads::TX_SEGMENT_TCP.bits())
                 .unwrap_or(offloads);
         }
+        let link = self.read_link();
         Ok(DeviceFacts {
+            medium: LinkMedium::Ethernet,
             mac: self.mac,
-            mtu: u32::try_from(self.max_frame_len - wire::MIN_ETHERNET_FRAME)
-                .map_err(|_| DriverError::LengthOutOfRange)?,
-            link: self.read_link(),
+            permanent: self.mac,
+            attachment: self.attachment.peek(link),
+            mtu: ETHERNET_MTU,
+            link,
             offloads,
             rx_queues: u16::try_from(self.rx_queue_count.max(1)).unwrap_or(1),
             // The staging pool holds one whole transmit frame per in-flight
@@ -1794,14 +1890,30 @@ impl<T: Transport> Net for VirtioNet<'_, T> {
     }
 
     fn service(&mut self, rings: &mut FrameRings<'_>) -> Result<ServiceReport, DriverError> {
+        // Read before any frame moves, so every frame this doorbell moves
+        // belongs to the attachment it reports. Reported on every doorbell:
+        // a config change the driver interrupt woke the stack for reaches it
+        // only here, and a bond fails over on nothing else.
+        let link = self.sense_link();
+        // Recorded only once nothing of the attachment that ended is held, so
+        // a refused discard is taken again by the next doorbell.
+        let mut attachment = self.attachment;
+        let observed = attachment.observe(link);
+        if observed.began {
+            // The device delivers whether or not the link is up, so what it
+            // received before this attachment began cannot be told from what
+            // it received since: none of it is taken for this one.
+            for queue in self.rx.iter_mut().flatten() {
+                queue.discard(&mut self.transport, rings.class.is_sensitive())?;
+            }
+        }
+        self.attachment = attachment;
+        let attachment = observed.attachment.generation;
         let mut report = ServiceReport::default();
-        self.drain_tx(rings, &mut report)?;
-        self.harvest_rx(rings, &mut report)?;
-        // Report the live link on every doorbell so a config-change the
-        // driver interrupt woke the stack for reaches it here: the stack
-        // turns a change into a bond-member link report (the sole live
-        // source of a failover).
-        report.link = self.read_link();
+        self.drain_tx(rings, &mut report, attachment)?;
+        self.harvest_rx(rings, &mut report, attachment)?;
+        report.link = link;
+        report.attachment = attachment;
         // The doorbell never parks: it drains what is ready and returns.
         // A `Service` doorbell may cross a process boundary (the driver
         // process serving the stack's `NetChannelRequest::Service`), where

@@ -42,6 +42,10 @@ pub const NANOS_PER_SEC_U64: u64 = NANOS_PER_SEC as u64;
 /// rather than a private copy per subsystem.
 pub const NANOS_PER_MILLI: u64 = 1_000_000;
 
+/// Nanoseconds in one microsecond, for a microsecond clock's budgets in the
+/// nanoseconds a kernel wait takes.
+pub const NANOS_PER_MICRO: u64 = 1_000;
+
 /// Resolution, in nanoseconds, that the monotonic clock is coarsened to
 /// for callers that do not hold
 /// [`CapabilityId::TIME_HIRES`](crate::CapabilityId::TIME_HIRES).

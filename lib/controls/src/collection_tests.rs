@@ -25,7 +25,7 @@ use alloc::vec::Vec;
 
 use tairix_font::{BitmapFont, Cut, TextShadow, ELLIPSIS};
 use tairix_geometry::{to_i32, Point, Rect, Scale};
-use tairix_icon::{IconKind, IconPicture};
+use tairix_icon::{IconArtwork, IconKind, IconPicture, IconRequest, NoArtwork};
 use tairix_input::{InputEvent, Key, NamedKey, PointerButton};
 use tairix_raster::{div255, Color, DitherRow, Pixel, Surface, ROUND_NEAREST};
 use tairix_theme::{TextRole, Theme};
@@ -55,7 +55,14 @@ fn font() -> BitmapFont {
 
 fn row_surface(row: &ListRow, theme: &Theme, scale: Scale) -> Surface {
     let mut surface = Surface::new(W, H).expect("surface");
-    row.render(&mut surface, Rect::new(0, 0, W, H), scale, theme, None);
+    row.render(
+        &mut surface,
+        Rect::new(0, 0, W, H),
+        scale,
+        theme,
+        &mut NoArtwork,
+        None,
+    );
     surface
 }
 
@@ -165,6 +172,7 @@ fn a_captioned_row_stands_taller_and_sets_its_caption_muted_under_the_label() {
             Rect::new(0, 0, W, height),
             Scale::ONE,
             &theme,
+            &mut NoArtwork,
             None,
         );
         let label = bbox(&surface, premul(theme.palette().on_surface)).expect("label ink");
@@ -198,6 +206,7 @@ fn a_captioned_rows_icon_spans_both_lines() {
         bounds,
         Scale::ONE,
         &theme,
+        &mut NoArtwork,
         Some(IconPicture::coloured(&art)),
     );
     let (x0, y0, x1, y1) = bbox(&surface, ART.premultiply()).expect("artwork drawn");
@@ -263,6 +272,29 @@ fn an_emphasised_label_too_long_for_its_row_still_ends_with_the_mark() {
         let row = ListRow::new(label).with_emphasis(emphasis_runs(&[(0, 1)]));
         row_surface(&row, &theme, Scale::ONE)
     }));
+}
+
+/// A mark sits after the label and before the trailing caption, in the muted
+/// ink, and the row widens for it.
+#[test]
+fn a_mark_stands_muted_between_the_label_and_the_trailing_caption() {
+    let theme = Theme::dark();
+    let muted = premul(theme.palette().on_surface_muted);
+    let plain = ListRow::new("home").with_trailing("Known");
+    let marked = plain.clone().with_mark(IconKind::Secured);
+    assert_ne!(plain, marked, "the mark is drawn, so rows differ by it");
+    assert!(
+        marked.width_for_content(H, Scale::ONE, &theme)
+            > plain.width_for_content(H, Scale::ONE, &theme)
+    );
+    let (bare, drawn) = (
+        row_surface(&plain, &theme, Scale::ONE),
+        row_surface(&marked, &theme, Scale::ONE),
+    );
+    let caption = bbox(&bare, muted).expect("the trailing caption");
+    let both = bbox(&drawn, muted).expect("the caption and the mark");
+    assert!(both.0 < caption.0, "the mark reaches left of the caption");
+    assert_eq!(both.2, caption.2, "the caption still ends the row");
 }
 
 #[test]
@@ -409,6 +441,43 @@ fn list_row_pointer_click_activates() {
 }
 
 #[test]
+fn a_press_carried_onto_a_rebuilt_row_activates_on_its_release() {
+    let bounds = Rect::new(10, 10, W, H);
+    let mut row = ListRow::new("Home");
+    let _ = row.on_pointer(&moved(20, 14), bounds, &mut sink());
+    let _ = row.on_pointer(&PRESS, bounds, &mut sink());
+    let mut rebuilt = ListRow::new("Home").with_pointer(Point::new(20, 14));
+    rebuilt.carry_press(&row);
+    assert_eq!(rebuilt.state().pointer, PointerState::Pressed);
+    assert_eq!(
+        rebuilt.on_pointer(&RELEASE, bounds, &mut sink()),
+        Some(RowAction::Activated)
+    );
+    let mut forgotten = ListRow::new("Home").with_pointer(Point::new(20, 14));
+    assert_eq!(
+        forgotten.on_pointer(&RELEASE, bounds, &mut sink()),
+        None,
+        "a row that took no press activates on no release"
+    );
+    let mut disabled = ListRow::new("Home")
+        .with_pointer(Point::new(20, 14))
+        .with_state(ControlState::disabled());
+    disabled.carry_press(&row);
+    assert_eq!(disabled.state().pointer, PointerState::None);
+}
+
+#[test]
+fn a_row_built_under_the_pointer_takes_a_press_made_without_a_move() {
+    let bounds = Rect::new(10, 10, W, H);
+    let mut row = ListRow::new("Home").with_pointer(Point::new(20, 14));
+    let _ = row.on_pointer(&PRESS, bounds, &mut sink());
+    assert_eq!(
+        row.on_pointer(&RELEASE, bounds, &mut sink()),
+        Some(RowAction::Activated)
+    );
+}
+
+#[test]
 fn list_row_keyboard_activates_when_focused() {
     let mut row = ListRow::new("Key");
     row.set_focused(true);
@@ -451,6 +520,7 @@ fn list_row_renders_high_contrast_and_scale() {
         Rect::new(0, 0, W * 2, H * 2),
         scale,
         &Theme::dark(),
+        &mut NoArtwork,
         None,
     );
     assert!(has_pixel(&big, premul(Theme::dark().palette().on_surface)));
@@ -529,6 +599,7 @@ fn a_row_too_narrow_for_even_the_mark_draws_no_text() {
             Rect::new(0, 0, w, H),
             Scale::ONE,
             &theme,
+            &mut NoArtwork,
             None,
         );
         has_pixel(&surface, on)
@@ -549,6 +620,56 @@ fn a_row_too_narrow_for_even_the_mark_draws_no_text() {
 // built-in class glyph, and artwork sized differently from the slot is centred
 // in it rather than anchored to a corner.
 
+/// A lookup that answers nothing and notes which of `named` each request
+/// was, so a test can hold what a row asks for to what it says it asks for.
+struct Asked<'a> {
+    named: &'a [(IconKind, u32)],
+    asked: Vec<Option<usize>>,
+}
+
+impl IconArtwork for Asked<'_> {
+    fn artwork(&mut self, request: IconRequest<'_>, side: u32) -> Option<IconPicture<'_>> {
+        let at = self
+            .named
+            .iter()
+            .position(|&(kind, at)| IconRequest::kind(kind) == request && at == side);
+        self.asked.push(at);
+        None
+    }
+}
+
+#[test]
+fn a_row_asks_its_lookup_for_exactly_the_glyphs_it_names() {
+    let theme = Theme::dark();
+    let bounds = Rect::new(0, 0, W, H);
+    let row = ListRow::new("home")
+        .with_icon(IconKind::Folder)
+        .with_mark(IconKind::Secured);
+    let named: Vec<_> = row.glyphs(bounds, Scale::ONE, &theme).collect();
+    assert_eq!(named.len(), 2, "the icon and the mark");
+    let mut lookup = Asked {
+        named: &named,
+        asked: Vec::new(),
+    };
+    let mut surface = Surface::new(W, H).expect("surface");
+    row.render(&mut surface, bounds, Scale::ONE, &theme, &mut lookup, None);
+    assert_eq!(
+        lookup.asked,
+        [Some(0), Some(1)],
+        "each at the side it names"
+    );
+
+    lookup.asked.clear();
+    let art = artwork(named[0].1, ART);
+    let own = Some(IconPicture::coloured(&art));
+    row.render(&mut surface, bounds, Scale::ONE, &theme, &mut lookup, own);
+    assert_eq!(
+        lookup.asked,
+        [Some(1)],
+        "an owner's own picture is not asked for"
+    );
+}
+
 #[test]
 fn list_row_blits_supplied_artwork_and_falls_back_to_the_glyph_without_it() {
     let theme = Theme::dark();
@@ -565,6 +686,7 @@ fn list_row_blits_supplied_artwork_and_falls_back_to_the_glyph_without_it() {
         bounds,
         Scale::ONE,
         &theme,
+        &mut NoArtwork,
         Some(IconPicture::coloured(&art)),
     );
     let drawn = bbox(&with, ART.premultiply()).expect("artwork drawn");
@@ -591,6 +713,7 @@ fn a_row_with_no_icon_ignores_supplied_artwork() {
         Rect::new(0, 0, W, H),
         Scale::ONE,
         &theme,
+        &mut NoArtwork,
         Some(IconPicture::coloured(&art)),
     );
     assert!(!has_pixel(&s, ART.premultiply()));

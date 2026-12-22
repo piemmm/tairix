@@ -32,6 +32,9 @@ grants and:
   grants, and an optional non-coherent-interconnect cache shim.
 - `GrantedResource::new(handle, resource)` — pair a grant handle with the
   `HwResource` it names.
+- `RtDriverHost::read_firmware(pin)` — a firmware file of the driver's own
+  bundle, read whole from the kernel's firmware endpoint and held to the size
+  and SHA-256 its `FirmwarePin` names.
 - `GrantSyscalls` — the syscall seam, `unsafe` to implement because the host
   trusts the mappings it answers; production code uses `RtGrantSyscalls`,
   which forwards to `tairix_rt`.
@@ -47,10 +50,11 @@ grants and:
 
 ## Design
 
-- `no_std`; the grant table is a fixed `MAX_GRANTS` array. The one allocation
-  is the record a DMA carve's free goes through, shared by every slab carved:
-  a slab reaches nothing of the host, so the host may move, be borrowed
-  mutably or drop, and the slab drop on another thread.
+- `no_std`; the grant table is a fixed `MAX_GRANTS` array. The host
+  allocates the record a DMA carve's free goes through, shared by every slab
+  carved — a slab reaches nothing of the host, so the host may move, be
+  borrowed mutably or drop, and the slab drop on another thread — and a
+  firmware file a driver reads whole, each reserved fallibly.
 - **Not a privileged path** (§5.4): the host adds no authority. It only names
   the grant handle the kernel already minted and issues the syscall; every
   capability check and bound is enforced kernel-side, and a forged or another
