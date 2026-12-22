@@ -886,13 +886,18 @@ Pi, not the model, is the oracle.
   refuses workgroup memory a word past what the V3D holds and scratch past
   what an invocation holds.
 - `gpucheck` holds a device to what it states: the V3D to its transfers, its
-  dispatches, the pinned set and the corpus on the Pi, confirming what the
-  model reads of the 4.2 — the CSD's configuration, each workgroup's memory
-  its own in the slot of its place in its job's slab, a supergroup's batches
-  resident together
-  across a barrier and compare-exchange's comparand written first
-  (`plans/GPU.md` GP9.6.4). QEMU has no V3D, so the Pi run is the driver's
-  acceptance (`plans/GPU.md` MG4).
+  dispatches, the pinned set, its image work and the corpus on the Pi,
+  confirming what the model reads of the 4.2 — the CSD's configuration, each
+  workgroup's memory its own in the slot of its place in its job's slab, a
+  supergroup's batches resident together across a barrier and
+  compare-exchange's comparand written first (`plans/GPU.md` GP9.6.4); each
+  level of every tiling sized and placed where `layout` lays it out, each
+  sampled format's texture type and swizzle, a depth read as its code —
+  `Depth24PlusStencil8`'s within a step — and compared through its depth
+  type with the reference carried into that type's reading, and filtered
+  samples within the eight bits of a texel and a level the V3D states
+  (GP9.7.6). QEMU has no V3D, so the Pi run is the driver's acceptance
+  (`plans/GPU.md` MG4).
 
 The crate carries no `unsafe`. Its engine and backend share their work under
 `lib/rt`'s lock, and a context's loss is a flag the engine reads on the wake

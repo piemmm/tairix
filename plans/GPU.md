@@ -79,13 +79,13 @@ sandboxing), §24 and §26 (scalability and the operating-conditions floor), §2
 | GP9.6.2 | A driver's own worker: the verified image kept on a driver's record where it may spawn, `@self` running it under the verified request, `CAP_SANDBOX_SPAWN` in the autoload ceiling | done |
 | GP9.6.3 | The V3D's compute: pipelines compiled by a worker each and carved read-only and read-write, dispatches direct and indirect cut into CSD jobs, the TMU's atomics, the GPU model's CSD | done |
 | GP9.6.4 | The Pi 4 run: `gpucheck`'s transfers, dispatches and pinned set from TAIRiX's ISA, and the model's reading of the 4.2 the run confirms (MG4) | done |
-| GP9.7 | Images: the TMU's layouts, its texture and sampler state, typed sampling and storage, image copies and clears as dispatches | in progress |
+| GP9.7 | Images: the TMU's layouts, its texture and sampler state, typed sampling and storage, image copies and clears as dispatches | done |
 | GP9.7.1 | Image memory: the layouts the TMU derives from an image's first level — each level's tiling, padding and place, a layer's mip chain, a 3D level's slices, an image's size and alignment, and a texel's place in each — held to vectors Mesa's own code computed | done |
 | GP9.7.2 | Texture state: each format's texture type, swizzle and texel size; the texture state of a view and of a texel buffer and the state of a sampler, packed as the 4.2 holds them and held to Mesa's packer; `image`, `place`, `view`, `buffer_view` and `sampler` behind no statement | done |
 | GP9.7.3 | The QPU model's TMU: the lookups its configuration words and coordinate writes describe — fetches, samples at a level, comparisons, gathers, offsets, cubes, texel writes, 32-bit returns — reading their states from memory and their texels where GP9.7.1 lays them, strict where Mesa's reading is silent, and the TMU's queues bounding a thread's writes and returns | done |
 | GP9.7.4 | The compiler's image operations: the IR carrying an image's declared shape; each operation a TMU sequence configured from the uniform stream, its state written beside the stream at dispatch; sizes from the stream; a texel pointer's atomic in general memory; reads, writes and atomics past a view answered as the software device answers them; admission of texture accesses; compiled programs on the QPU model held to the software device | done |
 | GP9.7.5 | Copies and clears: buffer–image and image–image copies and clears as dispatches of pinned programs through the TMU, any region of any layout, compiled as the driver starts and carved into each context with its arena; images, views, texel buffers and samplers stated; `gpucheck`'s image work held to the software device on the GPU model | done |
-| GP9.7.6 | The Pi 4 run: `gpucheck`'s image work on a Pi 4 — images through every tiling, every format sampled, every depth compared, samples filtered within the precision the V3D states, and the corpus's lookups — and the model's reading of the layouts and the TMU the run confirms | in progress: the work and its model run are in place, the Pi's run is outstanding |
+| GP9.7.6 | The Pi 4 run: `gpucheck`'s image work on a Pi 4 — images through every tiling, every format sampled, every depth compared, samples filtered within the precision the V3D states, and the corpus's lookups — and the model's reading of the layouts and the TMU the run confirms | done |
 | GP9.8 | Drawing: binning and render control lists, coordinate, vertex and fragment shaders, the tile buffer's depth, stencil and four samples, blending, indirect draws; four-sample images stated, and moved by copies and clears over their doubled levels | planned |
 | GP9.9 | 16-bit arithmetic and storage on the QPU: modules declaring `Int16`, `Float16` and the 16-bit storage capabilities compiled, the halves' rounding through the ALUs' packs | planned |
 | GP9.10 | Subgroup operations on the QPU: the non-uniform group's elect, votes, broadcasts, ballots and folds over a batch's sixteen lanes, folds in lane order | planned |
@@ -2111,6 +2111,10 @@ decisions:
     outside `0..=1`, which a program holds there itself; GP9.7.6's run holds
     both.
 
+On the Pi 4 `gpucheck`'s image work agrees with the software device: every
+tiling, every format sampled, every depth compared, the filtered samples and
+the corpus's lookups.
+
 The layouts are read from Mesa's `v3dv` (MIT), whose slices the TMU agrees
 with, and `layout`'s tests hold the driver to vectors Mesa's own functions
 computed; the texture types, swizzles and the two states' fields are read
@@ -3231,7 +3235,13 @@ Each needs sign-off before the item that depends on it; none is assumed.
     withheld from one that does. A description
     stating filter weights below Vulkan's floor or past a word is refused,
     Venus states the host's, and the software device's figure is the step
-    an `f32` coordinate takes at its widest image and deepest level.
+    an `f32` coordinate takes at its widest image and deepest level. On a
+    Pi 4 the image work agrees with the software device, and so confirms
+    what the model reads of the 4.2: each level of every tiling sized and
+    placed where `layout` lays it out, each sampled format's texture type and
+    swizzle, a depth read as its code — `Depth24PlusStencil8`'s within a
+    step — and compared through its depth type with the reference carried,
+    and the filter within decision 24's eight bits of a texel and of a level.
   - **GP9.2**: the software device's tests and `fuzz_shader` run every module
     through `lib/shaderir`; its own tests hold the front end — an edge's swap
     left one parallel move, a switch's cases sorted, the workgroup's id
