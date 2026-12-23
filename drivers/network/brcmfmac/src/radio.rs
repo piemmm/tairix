@@ -16,9 +16,9 @@ use tairix_abi::driver::net::{
 use tairix_abi::driver::net_ring::{FrameOffload, FrameRings, RxDelivery, ServiceReport};
 use tairix_abi::driver::timing::Delay;
 use tairix_abi::driver::wlan_channel::{
-    BssRecord, DeviceFeatures, DeviceInfo, JoinAuth, JoinParams, JoinStage, KeyParams, RegChannels,
-    ScanRequest, ScanStatus, SignalReport, WlanEvent, BSS_TABLE_MAX, ETHERTYPE_EAPOL,
-    MAX_ASSOC_IES, MAX_DEVICE_CHANNELS, MAX_EAPOL, MAX_SAE_BODY, MAX_SCAN_SSIDS,
+    BssRecord, ChannelFlags, DeviceFeatures, DeviceInfo, JoinAuth, JoinParams, JoinStage,
+    KeyParams, RegChannels, ScanRequest, ScanStatus, SignalReport, WlanEvent, BSS_TABLE_MAX,
+    ETHERTYPE_EAPOL, MAX_ASSOC_IES, MAX_DEVICE_CHANNELS, MAX_EAPOL, MAX_SAE_BODY, MAX_SCAN_SSIDS,
 };
 use tairix_abi::wlan::{Akm, AkmSet, BandSet, Channel, Cipher, CipherSet, Ssid};
 use tairix_abi::{BootFacts, DriverError, Errno};
@@ -34,8 +34,8 @@ use crate::proto::{bcme, cmd, event, pm, status, Event, FLAG_LINK};
 use crate::station::{
     self, assoc_response_len, auth_frame, auth_frame_body, auth_request, auth_status,
     channel_flags, channels, chanspec, decode_chanspec, escan, escan_result, escan_sync,
-    reg_channel, rssi_event, scb_val, security, sta_rates, wsec_key, Heard, IoType, CHANSPECS_LEN,
-    WSEC_KEY_LEN,
+    reg_channel, rssi_event, scb_val, security, sta_rates, wsec_key, CountryValue, Heard, IoType,
+    CHANSPECS_LEN, WSEC_KEY_LEN,
 };
 
 /// The largest frame on the link, its Ethernet header included.
@@ -84,8 +84,8 @@ pub struct Facts {
     pub scan_v2: bool,
     /// The country its regulatory rules are for.
     pub country: [u8; 2],
-    /// The country it booted with, which the world setting restores.
-    pub boot_country: [u8; 2],
+    /// The country setting it booted with, which the world setting restores.
+    pub boot_country: CountryValue,
     /// Its regulatory channel list.
     pub channels: RegChannels,
 }
@@ -320,7 +320,10 @@ impl Link {
         let Some(join) = self.join else {
             return;
         };
-        if event.code != event::LINK && event.addr != join.bssid {
+        // A link's end may name no AP, but one naming another is of the
+        // network this join left.
+        let unnamed = event.code == event::LINK && event.addr == [0; 6];
+        if !unnamed && event.addr != join.bssid {
             return;
         }
         let reason = if event.code == event::LINK {
@@ -529,11 +532,11 @@ impl<C: Card, D: Delay> Brcmf<C, D> {
         ran.map_err(DeviceError::errno)
     }
 
-    fn set_int(&mut self, name: &str, value: u32) -> Result<(), Errno> {
+    fn set_int(&mut self, name: &'static str, value: u32) -> Result<(), Errno> {
         self.firmware(|device, link| device.set_int(link, name, value))
     }
 
-    fn set_var(&mut self, name: &str, value: &[u8]) -> Result<(), Errno> {
+    fn set_var(&mut self, name: &'static str, value: &[u8]) -> Result<(), Errno> {
         self.firmware(|device, link| device.set_var(link, name, value, false))
     }
 
@@ -798,7 +801,11 @@ impl<C: Card, D: Delay> Radio for Brcmf<C, D> {
             .map_while(Result::ok)
             .find(|element| element.id == ie::id::RSN)
             .map_or(&[][..], |element| element.raw);
-        self.set_var("wpaie", rsne)?;
+        if rsne.is_empty() {
+            self.firmware(|device, link| optional(device.set_var(link, "wpaie", &[], false)))?;
+        } else {
+            self.set_var("wpaie", rsne)?;
+        }
         self.set_int("wpa_auth", settings.wpa_auth)?;
         self.set_int("auth", settings.auth)?;
         self.set_int("wsec", settings.wsec)?;
@@ -902,6 +909,11 @@ impl<C: Card, D: Delay> Radio for Brcmf<C, D> {
         if current.stage != Stage::Reported {
             return Err(Errno::NotConnected);
         }
+        self.firmware(|device, link| {
+            optional(device.command(link, cmd::SET_SCB_AUTHORIZE, true, &current.bssid, 0, false))
+        })?;
+        // The link may have ended while the firmware was asked.
+        self.current(join)?;
         // What was held was heard on the attachment this one replaces.
         self.link.held.clear();
         self.link.port_open = true;
@@ -933,12 +945,12 @@ impl<C: Card, D: Delay> Radio for Brcmf<C, D> {
 
     fn set_country(&mut self, alpha2: [u8; 2]) -> Result<(), Errno> {
         self.live()?;
-        let code = if alpha2 == *b"XX" {
+        let value = if alpha2 == station::WORLD {
             self.facts.boot_country
         } else {
-            alpha2
+            station::country(alpha2)
         };
-        self.set_var("country", &station::country(code))?;
+        self.set_var("country", &value)?;
         let io = self.facts.io;
         let channels = self.firmware(|device, link| regulatory(device, link, io))?;
         self.facts.channels = channels;
@@ -1066,8 +1078,13 @@ pub(crate) fn regulatory<C: Card, D: Delay>(
     let specs = device.get_var(sink, "chanspecs", &[], CHANSPECS_LEN)?;
     let mut list = Vec::new();
     for (spec, channel) in channels(io, &specs).into_iter().take(MAX_DEVICE_CHANNELS) {
-        let info = device.get_var(sink, "per_chan_info", &u32::from(spec).to_le_bytes(), 4)?;
-        list.push(reg_channel(channel, channel_flags(&info)));
+        let info = match device.get_var(sink, "per_chan_info", &u32::from(spec).to_le_bytes(), 4) {
+            // What the firmware will not say of a channel, the host takes for
+            // one it may only listen on.
+            Err(DeviceError::Firmware(_)) => ChannelFlags::PASSIVE,
+            answer => channel_flags(&answer?),
+        };
+        list.push(reg_channel(channel, info));
     }
     RegChannels::new(&list).map_err(|_| DeviceError::Malformed)
 }

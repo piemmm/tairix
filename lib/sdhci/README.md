@@ -15,6 +15,7 @@ The SD Host Controller standard layer every SDHCI host driver shares
   block, the interrupt it parks on, its DMA staging and its records.
 - `engine` — the controller driven over that seam (`Engine`): reset, power,
   the SD clock and bus timing, commands and their completion, the data port,
+  register writes spaced apart for a controller that loses them otherwise,
   ADMA2 staging, the step a failed exchange ended on, and the signal enables:
   written back when the kernel silences a controller sharing its line, and off
   between requests on a host whose binding is a kernel service's

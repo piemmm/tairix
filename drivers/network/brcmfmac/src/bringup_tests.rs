@@ -71,7 +71,6 @@ pub fn up(dongle: Dongle) -> Result<Up<Dongle, CountingDelay>, BringUpError> {
     bring_up(
         dongle,
         CountingDelay::default(),
-        crate::SDIO_DEVICE_43455,
         || Ok(MacAddress::new(FALLBACK)),
         None,
         |revision| {
@@ -213,14 +212,9 @@ fn the_fallback_is_drawn_only_for_a_board_without_an_address() {
         drawn.set(drawn.get() + 1);
         Ok(MacAddress::new(FALLBACK))
     };
-    let up = bring_up(
-        scripted(),
-        CountingDelay::default(),
-        crate::SDIO_DEVICE_43455,
-        draw,
-        None,
-        |_| Ok(loaded()),
-    )
+    let up = bring_up(scripted(), CountingDelay::default(), draw, None, |_| {
+        Ok(loaded())
+    })
     .expect("up");
     assert_eq!(*up.radio.facts().permanent.as_octets(), ADDRESS);
     assert_eq!(drawn.get(), 0, "its own address needs no randomness");
@@ -236,7 +230,6 @@ fn a_board_without_an_address_and_no_randomness_fails_the_bring_up() {
     let failed = bring_up(
         dongle,
         CountingDelay::default(),
-        crate::SDIO_DEVICE_43455,
         || Err(Errno::EntropyNotReady),
         None,
         |_| Ok(loaded()),
@@ -244,11 +237,8 @@ fn a_board_without_an_address_and_no_randomness_fails_the_bring_up() {
     .err()
     .expect("refused");
     assert_eq!(
-        failed,
-        BringUpError {
-            step: Step::Address,
-            cause: Cause::Randomness(Errno::EntropyNotReady),
-        }
+        (failed.step, failed.cause),
+        (Step::Address, Cause::Randomness(Errno::EntropyNotReady))
     );
 }
 
@@ -257,20 +247,85 @@ fn firmware_that_does_not_read_back_is_never_run() {
     let mut dongle = scripted();
     dongle.corrupt_ram = true;
     let failed = up(dongle).err().unwrap();
-    assert_eq!(
-        failed,
-        BringUpError {
-            step: Step::Download,
-            cause: Cause::Verify
-        }
-    );
+    assert_eq!(failed, BringUpError::new(Step::Download, Cause::Verify));
 }
 
 #[test]
 fn a_refused_regulatory_blob_fails_the_bring_up() {
     let mut dongle = scripted();
     dongle.firmware.refuse_vars.insert("clmload".into(), -1);
-    assert_eq!(up(dongle).err().unwrap().cause, Cause::Clm);
+    let failed = up(dongle).err().unwrap();
+    assert_eq!(
+        failed,
+        BringUpError {
+            step: Step::Settings,
+            cause: Cause::Firmware(DeviceError::Firmware(-1)),
+            asked: Some(Asked::Variable("clmload")),
+        },
+        "the failure names what was asked"
+    );
+    assert_eq!(failed.cause.name(), "firmware refused");
+}
+
+/// Regression: a refusal of anything but one code of a setting the vendor's
+/// own driver does without kept the radio down.
+#[test]
+fn what_the_radio_does_without_is_refused_in_the_record_and_not_fatal() {
+    const BAD_ARG: i32 = -2;
+    let mut dongle = scripted();
+    let without = ["txbf", "arpoe", "cap", "event_msgs_ext", "per_chan_info"];
+    for name in without {
+        dongle.firmware.refuse_vars.insert(name.into(), BAD_ARG);
+    }
+    dongle
+        .firmware
+        .refuse_cmds
+        .insert(crate::proto::cmd::UP, BAD_ARG);
+    let mut up = up(dongle).expect("it comes up without them");
+    let noted: Vec<Asked> = up
+        .refused
+        .iter()
+        .filter(|refusal| refusal.code == BAD_ARG)
+        .map(|refusal| refusal.asked)
+        .collect();
+    assert_eq!(
+        noted,
+        [
+            Asked::Variable("txbf"),
+            Asked::Variable("arpoe"),
+            Asked::Variable("cap"),
+            Asked::Command(crate::proto::cmd::UP),
+        ]
+    );
+    let facts = up.radio.facts();
+    assert!(!facts.sae_host && !facts.mfp, "it claims nothing unsaid");
+    assert_eq!(facts.channels.as_slice().len(), SPECS.len());
+    for channel in facts.channels.as_slice() {
+        assert!(
+            channel
+                .flags
+                .contains(tairix_abi::driver::wlan_channel::ChannelFlags::PASSIVE),
+            "a channel it says nothing of is only listened on"
+        );
+    }
+    let dongle = up.radio.device_mut().backplane().card();
+    assert!(
+        dongle.firmware.last_set("event_msgs").is_some(),
+        "the classic mask in place of the extended"
+    );
+}
+
+#[test]
+fn the_stack_answers_for_itself_with_the_firmware_s_offloads_off() {
+    let mut up = up(scripted()).unwrap();
+    let dongle = up.radio.device_mut().backplane().card();
+    for offload in ["arp_ol", "arpoe", "ndoe", "toe"] {
+        assert_eq!(
+            dongle.firmware.last_set(offload),
+            Some(vec![0; 4]),
+            "{offload}"
+        );
+    }
 }
 
 #[test]
@@ -278,7 +333,6 @@ fn a_board_file_that_sets_nothing_fails_loading() {
     let failed = bring_up(
         scripted(),
         CountingDelay::default(),
-        crate::SDIO_DEVICE_43455,
         || Ok(MacAddress::new(FALLBACK)),
         None,
         |_| {
@@ -292,10 +346,7 @@ fn a_board_file_that_sets_nothing_fails_loading() {
     .unwrap();
     assert_eq!(
         failed,
-        BringUpError {
-            step: Step::Load,
-            cause: Cause::Nvram(NvramError::Empty)
-        }
+        BringUpError::new(Step::Load, Cause::Nvram(NvramError::Empty))
     );
 }
 

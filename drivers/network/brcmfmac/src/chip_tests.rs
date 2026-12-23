@@ -3,7 +3,7 @@ use crate::mock::{erom, CountingDelay, Dongle, ModelCore, CORES, EROM_BASE, RAMB
 
 fn recognised(revision: u8) -> (Backplane<Dongle>, Chip) {
     let mut bp = Backplane::new(Dongle::new(revision));
-    let chip = Chip::recognise(&mut bp).expect("the model is a 4345");
+    let chip = Chip::recognise(&mut bp, &CountingDelay::default()).expect("the model is a 4345");
     (bp, chip)
 }
 
@@ -33,7 +33,7 @@ fn another_chip_or_none_is_refused() {
     let mut dongle = Dongle::new(6);
     dongle.set_word(ENUM_BASE, 0x1000_4330);
     assert_eq!(
-        Chip::recognise(&mut Backplane::new(dongle)),
+        Chip::recognise(&mut Backplane::new(dongle), &CountingDelay::default()),
         Err(ChipError::Unsupported {
             id: 0x4330,
             revision: 0
@@ -42,7 +42,7 @@ fn another_chip_or_none_is_refused() {
     let mut dongle = Dongle::new(6);
     dongle.set_word(ENUM_BASE, u32::MAX);
     assert_eq!(
-        Chip::recognise(&mut Backplane::new(dongle)),
+        Chip::recognise(&mut Backplane::new(dongle), &CountingDelay::default()),
         Err(ChipError::Absent)
     );
 }
@@ -60,7 +60,7 @@ fn a_rom_without_an_end_is_refused_within_its_span() {
         dongle.set_word(EROM_BASE + 4 * index, word);
     }
     assert_eq!(
-        Chip::recognise(&mut Backplane::new(dongle)),
+        Chip::recognise(&mut Backplane::new(dongle), &CountingDelay::default()),
         Err(ChipError::Enumeration)
     );
 }
@@ -73,7 +73,7 @@ fn a_rom_pointer_that_runs_off_the_address_space_is_refused() {
         let mut dongle = Dongle::new(6);
         dongle.set_word(ENUM_BASE + 0xFC, pointer);
         assert_eq!(
-            Chip::recognise(&mut Backplane::new(dongle)),
+            Chip::recognise(&mut Backplane::new(dongle), &CountingDelay::default()),
             Err(ChipError::Enumeration),
             "{pointer:#x}"
         );
@@ -88,16 +88,16 @@ fn a_chip_lacking_its_processor_is_refused() {
         dongle.set_word(EROM_BASE + 4 * u32::try_from(index).unwrap(), word);
     }
     assert_eq!(
-        Chip::recognise(&mut Backplane::new(dongle)),
+        Chip::recognise(&mut Backplane::new(dongle), &CountingDelay::default()),
         Err(ChipError::MissingCore(core_id::ARM_CR4))
     );
 }
 
+/// Regression: the processor's RAM was sized through its registers while it
+/// was still held in reset, where it answers nothing.
 #[test]
-fn halting_holds_the_processor_and_the_mac_in_reset() {
-    let (mut bp, chip) = recognised(6);
-    let delay = CountingDelay::default();
-    chip.halt(&mut bp, &delay).unwrap();
+fn recognising_the_chip_halts_its_processor_and_holds_its_mac_in_reset() {
+    let (mut bp, _) = recognised(6);
     let arm = CORES[2].wrap;
     let mac = CORES[1].wrap;
     assert_eq!(bp.card().word(arm + 0x408), 0x21, "clocked and halted");
@@ -113,10 +113,9 @@ fn halting_holds_the_processor_and_the_mac_in_reset() {
 #[test]
 fn starting_clears_the_interrupts_places_the_vector_and_runs_the_processor() {
     let (mut bp, chip) = recognised(6);
-    let delay = CountingDelay::default();
-    chip.halt(&mut bp, &delay).unwrap();
     bp.card().set_word(CORES[3].base + 0x20, 0x40);
-    chip.start(&mut bp, &delay, 0xEA00_0012).unwrap();
+    chip.start(&mut bp, &CountingDelay::default(), 0xEA00_0012)
+        .unwrap();
     assert_eq!(
         bp.card().word(CORES[3].base + 0x20),
         0,
@@ -158,9 +157,11 @@ fn the_window_is_placed_once_for_words_inside_it() {
     );
 }
 
+/// Regression: a read whose length was no whole word asked a 32-bit access for
+/// part of one, as the check of the pinned image's last bytes did.
 #[test]
 fn bulk_ram_round_trips_across_windows_and_odd_lengths() {
-    let mut bp = Backplane::new(Dongle::new(6));
+    let (mut bp, _) = recognised(6);
     let image: alloc::vec::Vec<u8> = (0..100_003u32).map(|i| (i * 31 % 251) as u8).collect();
     let at = RAMBASE + 0x7FF0;
     bp.write_ram(at, &image).unwrap();
@@ -169,13 +170,16 @@ fn bulk_ram_round_trips_across_windows_and_odd_lengths() {
     let mut back = alloc::vec![0u8; image.len()];
     bp.read_ram(at, &mut back).unwrap();
     assert_eq!(back, image);
+    assert_eq!(bp.card().ram()[offset + image.len()], 0, "padded to a word");
+    assert_eq!(bp.write_ram(at + 1, &image), Err(Errno::OutOfRange));
+    assert_eq!(bp.read_ram(at + 2, &mut back), Err(Errno::OutOfRange));
 }
 
 /// Regression: placing the window in a batch recorded it placed at once, so
 /// a batch never run left the backplane believing the window had moved.
 #[test]
 fn a_batch_never_run_leaves_the_window_where_it_was() {
-    let mut bp = Backplane::new(Dongle::new(6));
+    let (mut bp, _) = recognised(6);
     bp.read32(RAMBASE).unwrap();
     assert_eq!(bp.card().f1(0x1000C), 0x00);
     let _ = bp.frame_batch().unwrap();

@@ -532,14 +532,18 @@ the reason on standard error.
 - **`lib/sdhci`**: the standard layer both hosts share; the floor keeps its
   SD-memory ladder. Quirks are data: 32-bit-only access (the transfer-mode
   word written with the command), capabilities a driver states in place of
-  registers that misstate them (the base clock from the clock link), and a
-  High Speed enable kept clear. The SDIO host's controller has no capability
-  registers and no SDHCI DMA engine: its driver states a 1024-byte buffer and
-  High Speed, and the data port moves its transfers.
+  registers that misstate them (the base clock from the clock link), a
+  High Speed enable kept clear, and register writes spaced two SD clock cycles
+  apart, which the SDIO host's controller loses when they come sooner. The
+  card's interrupt is masked by its status enable as well as its signal, since
+  only that clears what the controller latched. The SDIO host's controller has
+  no capability registers and no SDHCI DMA engine: its driver states a 1024-byte
+  buffer and High Speed, and the data port moves its transfers.
 - **The SDIO host** binds `brcm,bcm2835-sdhci`; the base clock is the EMMC
-  clock its link names, which the clock manager now describes; the card is
-  brought up at 50 MHz in 4-bit mode; the card node is published with
-  `HwMatchKey::sdio(vendor, device)` and the `sdio-v1` endpoint.
+  clock its link names, which the clock manager describes to it (it holds
+  `CAP_IPC_ENDPOINT` to ask); the card is brought up at 50 MHz in 4-bit mode;
+  the card node is published with `HwMatchKey::sdio(vendor, device)` and the
+  `sdio-v1` endpoint.
 - **`sdio-v1`**: batched CMD52/CMD53 over a shared region the host makes and
   the card's node grants, as the USB host controller grants an interface's
   buffer; function enable and block size; the card interrupt answering a
@@ -564,8 +568,9 @@ the reason on standard error.
   against, into a cache keyed by digest, before planting each file beside
   `Run`.
 - **brcmfmac**: recognition through ChipCommon and the AXI EROM (walked
-  within the ROM's span), the ARM CR4 held, firmware and NVRAM written to RAM
-  and read back, the reset vector set, the HT clock held and KSO set, F2
+  within the ROM's span), the ARM CR4 halted before its RAM is sized, firmware
+  and NVRAM written to RAM and read back, the reset vector set, the HT clock
+  held and KSO set, F2
   enabled; SDPCM with credit from every header (two frames kept for
   commands), flow control, read-ahead and superframes read whole, a malformed
   frame terminated and refused; BCDC commands each waited for on the card's

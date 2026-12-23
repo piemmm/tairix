@@ -33,7 +33,7 @@ use tairix_log::{Field, Level, Sink};
 use tairix_util::fmt::{format_hex_u64, format_i32};
 use tairix_util::retry::RestartPacer;
 
-use crate::events::{audit_node, NodeEvent};
+use crate::events::{audit_node, audit_unbound, enumerated, NodeEvent};
 use crate::store::{load_driver, unload_driver, CatalogueDriver, DriverStoreCall};
 
 /// The last match decision reported for a node, so an unchanged decision is
@@ -54,6 +54,9 @@ pub enum NodeReport {
     Bound,
     /// The node matched no driver bind table ([`crate::events::NODE_UNBOUND`]).
     Unbound,
+    /// As [`Self::Unbound`], for a device a bus enumerated, once there was a
+    /// catalogue to match it against.
+    Undriven,
     /// Two drivers tied at the highest priority ([`crate::events::NODE_TIE_REJECTED`]).
     TieRejected,
     /// The node's driver loaded and then ended, leaving it undriven
@@ -304,18 +307,16 @@ fn match_and_load_once<C: DriverStoreCall + ?Sized>(
         let id = node.id();
         match pass.resolved[at] {
             MatchResolution::Unmatched => {
-                // An unmatched node is the routine, high-volume case: on a
-                // real device tree most nodes (clocks, pinctrl, thermal, …)
-                // have no driver, so emitting one record per unbound node at
-                // `Info` floods the slow diagnostic UART and starves boot (a
-                // progress-spam / defect — it once delayed the Pi's
-                // `ARXFS passphrase:` prompt by tens of seconds). It is `Debug`
-                // instead, so the default `Info` filter drops it in O(1)
-                // before any `log_emit` syscall. A *binding* (`NODE_BOUND`), a
-                // packaging tie, or a load refusal stays visible — those are
-                // the actionable outcomes. Mirrors `events::NODE_OBSERVED`.
-                if changed(&mut state.reported, id, NodeReport::Unbound) {
-                    audit_node(sink, NodeEvent::Unbound, Level::Debug, id, &[]);
+                // Before the catalogue arrives, nothing says a device has no
+                // driver.
+                let device = enumerated(node).filter(|_| !candidates.is_empty());
+                let report = if device.is_some() {
+                    NodeReport::Undriven
+                } else {
+                    NodeReport::Unbound
+                };
+                if changed(&mut state.reported, id, report) {
+                    audit_unbound(sink, id, device);
                 }
             }
             MatchResolution::Tie { priority } => {
@@ -1052,6 +1053,54 @@ mod tests {
                 .map_or(Errno::NotFound, |(_, errno)| *errno);
             encode_error_reply(reply, errno)
         }
+    }
+
+    /// Regression: a card its bus enumerated and nothing drove left no record
+    /// on a shipped system, where every unbound node was `Debug`.
+    #[test]
+    fn a_device_nothing_drives_is_reported_by_its_identity_once_a_catalogue_says_so() {
+        let node = |id, key| {
+            let mut node = HwNode::new(id, 1, HwDeviceClass::Other);
+            node.push_match_key(key).expect("key fits");
+            node
+        };
+        let clock = HwMatchKey::compatible(b"vendor,clock").expect("a short string");
+        let nodes = [node(2, HwMatchKey::sdio(0x02d0, 0xa9a6)), node(3, clock)];
+        let catalogue = [CatalogueDriver {
+            bundle_id: 7,
+            bind_keys: vec![DriverBindKey::new(5, HwMatchKey::sdio(0x02d0, 0xa9bf))],
+        }];
+        let candidates: Vec<_> = catalogue.iter().map(CatalogueDriver::candidate).collect();
+        let mut state = AutoloadState::default();
+        let mut reply = [0u8; 64];
+        let mut pass = |catalogue: &[CatalogueDriver], candidates: &[DriverCandidate<'_>]| {
+            let sink = RecordingSink::new();
+            match_and_load(
+                &nodes,
+                catalogue,
+                candidates,
+                &mut RefusingStore(Vec::new()),
+                &mut reply,
+                &mut state,
+                &sink,
+            );
+            sink
+        };
+
+        let before = pass(&[], &[]);
+        assert_ne!(
+            before.level_of(events::NODE_UNBOUND.0),
+            Some(Level::Info),
+            "with no catalogue nothing says the device has no driver"
+        );
+        let told = pass(&catalogue, &candidates);
+        assert_eq!(told.ids(), [events::NODE_UNBOUND.0], "the card alone");
+        assert_eq!(told.level_of(events::NODE_UNBOUND.0), Some(Level::Info));
+        let field = |key| told.field_of(events::NODE_UNBOUND.0, key);
+        assert_eq!(field("bus").as_deref(), Some("sdio"));
+        assert_eq!(field("vendor_hex").as_deref(), Some("02d0"));
+        assert_eq!(field("device_hex").as_deref(), Some("a9a6"));
+        assert!(pass(&catalogue, &candidates).ids().is_empty(), "once");
     }
 
     #[test]

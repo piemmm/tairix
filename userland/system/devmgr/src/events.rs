@@ -6,8 +6,9 @@
 //! `13000..14000`. Once shipped the numeric values must never be
 //! re-used or re-numbered — external audit-log consumers rely on them.
 
+use tairix_abi::{HwMatchKey, HwMatchKind, HwNode};
 use tairix_log::{log, Event, EventId, Field, FieldValue, Level, Sink};
-use tairix_util::fmt::format_hex_u64;
+use tairix_util::fmt::{format_hex_bytes, format_hex_u64};
 
 /// Range start (inclusive) reserved for `devmgr` event identifiers.
 ///
@@ -20,12 +21,10 @@ pub const DEVMGR_RANGE_END: u32 = tairix_log::registry::DEVMGR.end();
 /// A hardware-tree node was bound: its winning driver is loaded.
 pub const NODE_BOUND: EventId = EventId(13_001);
 /// A hardware-tree node matched no driver bind table and was left
-/// unbound — never an error. Emitted at `Debug`: an
-/// unmatched node is the routine, high-volume case (most nodes on a real
-/// device tree have no driver), so it is filtered out by the default
-/// `Info` threshold and never floods the slow diagnostic UART — lower the
-/// level to trace which nodes were left unbound.
-/// A *binding*, a packaging tie, or a load refusal stays visible.
+/// unbound — never an error. A device a bus enumerated is reported at `Info`
+/// by the identity it states. The rest of the tree is `Debug`, filtered out by
+/// default: most nodes of a firmware's tree have no driver, and one line each
+/// once held the serial line for tens of seconds.
 pub const NODE_UNBOUND: EventId = EventId(13_002);
 /// Two or more drivers matched a node at the same highest priority; the
 /// unbroken tie is a packaging defect, so the node is refused a binding.
@@ -243,6 +242,55 @@ impl NodeEvent {
 
 /// The most fields a node decision carries beyond its node.
 const NODE_EVENT_DETAIL: usize = 3;
+
+/// The identity a bus read of the device at `node`: a node of a firmware's
+/// tree states none.
+pub(crate) fn enumerated(node: &HwNode) -> Option<&HwMatchKey> {
+    node.match_keys().iter().find(|key| bus_of(key).is_some())
+}
+
+/// The bus `key` identifies a device on by vendor and product.
+fn bus_of(key: &HwMatchKey) -> Option<&'static str> {
+    match key.kind()? {
+        HwMatchKind::Pci => Some("pci"),
+        HwMatchKind::Usb => Some("usb"),
+        HwMatchKind::Sdio => Some("sdio"),
+        HwMatchKind::Compatible | HwMatchKind::Virtio => None,
+    }
+}
+
+/// Record that no driver matched `node`, by its identity where it is a
+/// `device` a bus enumerated ([`enumerated`]).
+pub(crate) fn audit_unbound(sink: &dyn Sink, node: u32, device: Option<&HwMatchKey>) {
+    let named = device.and_then(|key| bus_of(key).map(|bus| (bus, key)));
+    let Some((bus, key)) = named else {
+        return audit_node(sink, NodeEvent::Unbound, Level::Debug, node, &[]);
+    };
+    let (mut vendor, mut product) = ([0u8; 4], [0u8; 4]);
+    audit_node(
+        sink,
+        NodeEvent::Unbound,
+        Level::Info,
+        node,
+        &[
+            Field {
+                key: "bus",
+                value: FieldValue::Str(bus),
+            },
+            Field {
+                key: "vendor_hex",
+                value: FieldValue::Str(format_hex_bytes(&key.vendor().to_be_bytes(), &mut vendor)),
+            },
+            Field {
+                key: "device_hex",
+                value: FieldValue::Str(format_hex_bytes(
+                    &key.product().to_be_bytes(),
+                    &mut product,
+                )),
+            },
+        ],
+    );
+}
 
 /// Record `event` about `node` at `level` with up to [`NODE_EVENT_DETAIL`]
 /// fields of `extra`; fields past those are dropped rather than overrun.

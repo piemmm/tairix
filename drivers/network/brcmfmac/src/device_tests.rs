@@ -62,17 +62,12 @@ fn a_refusal_carries_the_firmwares_code() {
 }
 
 #[test]
-fn a_setting_the_firmware_lacks_is_optional_and_nothing_else_is() {
-    assert_eq!(
-        optional(Err(DeviceError::Firmware(bcme::UNSUPPORTED))),
-        Ok(())
-    );
-    for failure in [
-        DeviceError::Firmware(bcme::BAD_LEN),
-        DeviceError::TimedOut,
-        DeviceError::Malformed,
-    ] {
-        assert_eq!(optional(Err(failure)), Err(failure));
+fn a_refusal_of_what_is_optional_is_forgiven_and_no_other_failure_is() {
+    for code in [bcme::UNSUPPORTED, bcme::BAD_LEN, -1] {
+        assert_eq!(optional::<()>(Err(DeviceError::Firmware(code))), Ok(()));
+    }
+    for failure in [DeviceError::TimedOut, DeviceError::Malformed] {
+        assert_eq!(optional::<()>(Err(failure)), Err(failure));
     }
 }
 

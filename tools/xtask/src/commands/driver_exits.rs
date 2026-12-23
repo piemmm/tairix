@@ -60,7 +60,15 @@ pub fn run(root: &Path) -> Result<(), String> {
     ))
 }
 
-fn collect_manifests(dir: &Path, out: &mut Vec<std::path::PathBuf>) -> Result<(), String> {
+/// Every crate manifest below `dir`, outside any crate's sources.
+///
+/// # Errors
+///
+/// A failure to read the tree.
+pub(super) fn collect_manifests(
+    dir: &Path,
+    out: &mut Vec<std::path::PathBuf>,
+) -> Result<(), String> {
     let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for entry in entries {
         let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();

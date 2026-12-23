@@ -163,12 +163,18 @@ pub struct Chip {
 }
 
 impl Chip {
-    /// Recognise the chip behind `bp`: its identity, its cores and its RAM.
+    /// Recognise the chip behind `bp` — its identity, its cores and its RAM —
+    /// leaving its processor halted and its MAC held in reset, ready for an
+    /// image. The processor comes first: its RAM and the registers that size
+    /// it answer nothing while it is held in reset, as power-up leaves it.
     ///
     /// # Errors
     ///
     /// The [`ChipError`] that stopped it.
-    pub fn recognise<C: Card>(bp: &mut Backplane<C>) -> Result<Self, ChipError> {
+    pub fn recognise<C: Card, D: Delay>(
+        bp: &mut Backplane<C>,
+        delay: &D,
+    ) -> Result<Self, ChipError> {
         let chipid = bp.read32(ENUM_BASE + cc::CHIPID)?;
         if chipid == u32::MAX {
             return Err(ChipError::Absent);
@@ -191,6 +197,8 @@ impl Chip {
         let chipcommon = find(core_id::CHIPCOMMON)?;
         find(core_id::SDIO_DEV)?;
         let arm = find(core_id::ARM_CR4)?;
+        halt(bp, delay, &arm, &cores)?;
+        let ramsize = ram_size(bp, &arm)?;
         let caps = bp.read32(chipcommon.base + cc::CAPABILITIES)?;
         let caps_ext = bp.read32(chipcommon.base + cc::CAPABILITIES_EXT)?;
         let pmu = match find(core_id::PMU) {
@@ -202,7 +210,6 @@ impl Chip {
         } else {
             bp.read32(pmu + cc::PMU_CAPABILITIES)?.to_le_bytes()[0]
         };
-        let ramsize = ram_size(bp, &arm)?;
         Ok(Self {
             id,
             revision,
@@ -220,10 +227,6 @@ impl Chip {
         self.cores.iter().copied().find(|core| core.id == id)
     }
 
-    fn cores_of(&self, id: u16) -> impl Iterator<Item = Core> + '_ {
-        self.cores.iter().copied().filter(move |core| core.id == id)
-    }
-
     /// Whether the chip keeps its state across sleep, which changes how the
     /// bus wakes it.
     ///
@@ -236,33 +239,6 @@ impl Chip {
         }
         bp.write32(self.pmu + cc::CHIPCONTROL_ADDR, 3)?;
         Ok(bp.read32(self.pmu + cc::CHIPCONTROL_DATA)? & 0x4 != 0)
-    }
-
-    /// Halt the processor and hold the MAC in reset, ready for its image.
-    ///
-    /// # Errors
-    ///
-    /// The [`ChipError`] that stopped it.
-    pub fn halt<C: Card, D: Delay>(
-        &self,
-        bp: &mut Backplane<C>,
-        delay: &D,
-    ) -> Result<(), ChipError> {
-        let arm = self
-            .core(core_id::ARM_CR4)
-            .ok_or(ChipError::MissingCore(core_id::ARM_CR4))?;
-        let halted = bp.read32(arm.wrapper()? + wrapper::IOCTL)? & wrapper::CPUHALT;
-        reset_core(bp, delay, &arm, halted, wrapper::CPUHALT, wrapper::CPUHALT)?;
-        for d11 in self.cores_of(core_id::D11) {
-            disable_core(
-                bp,
-                delay,
-                &d11,
-                wrapper::D11_PHYRESET | wrapper::D11_PHYCLOCKEN,
-                wrapper::D11_PHYCLOCKEN,
-            )?;
-        }
-        Ok(())
     }
 
     /// Start the processor at the reset vector `vector`, the image's first
@@ -289,6 +265,28 @@ impl Chip {
         }
         reset_core(bp, delay, &arm, wrapper::CPUHALT, 0, 0)
     }
+}
+
+/// Halt the processor `arm`, out of reset, and hold the MACs among `cores` in
+/// it.
+fn halt<C: Card, D: Delay>(
+    bp: &mut Backplane<C>,
+    delay: &D,
+    arm: &Core,
+    cores: &[Core],
+) -> Result<(), ChipError> {
+    let halted = bp.read32(arm.wrapper()? + wrapper::IOCTL)? & wrapper::CPUHALT;
+    reset_core(bp, delay, arm, halted, wrapper::CPUHALT, wrapper::CPUHALT)?;
+    for d11 in cores.iter().filter(|core| core.id == core_id::D11) {
+        disable_core(
+            bp,
+            delay,
+            d11,
+            wrapper::D11_PHYRESET | wrapper::D11_PHYCLOCKEN,
+            wrapper::D11_PHYCLOCKEN,
+        )?;
+    }
+    Ok(())
 }
 
 /// Read the next descriptor word, or refuse a walk that has run past the

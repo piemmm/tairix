@@ -9,7 +9,7 @@ own protocols stay with them.
 | Item | What it is |
 |---|---|
 | `regs` | The standard register block, each 16- or 8-bit field named by the 32-bit register holding it and its place there: every controller takes 32-bit accesses, and some nothing narrower. |
-| `caps` | The capability registers decoded (`HostCaps`); a controller's `Quirks`, its driver's statement of what its registers misstate (`StatedCaps` in place of capability registers, a High Speed enable kept clear); and the SD clock divider for a target rate from the base clock, in the v2.00 power-of-two and v3.00 10-bit forms (`sd_clock`). |
+| `caps` | The capability registers decoded (`HostCaps`); a controller's `Quirks`, its driver's statement of what its registers misstate (`StatedCaps` in place of capability registers, a High Speed enable kept clear, register writes spaced apart); and the SD clock divider for a target rate from the base clock, in the v2.00 power-of-two and v3.00 10-bit forms (`sd_clock`). |
 | `adma` | 32-bit ADMA2 descriptor tables over one contiguous staging area. |
 | `command` | A command's response shape (`ResponseKind`) and the command word that encodes it (`Command`). |
 | `host::SdhciHost` | The seam a controller is driven over: its register block, the park on its interrupt (`Woke`), the timed waits the specifications set, its DMA staging, and where records go (`Record`, which takes the engine's `Note`s). |
@@ -25,6 +25,14 @@ command and collects its response, moves the data port a word at a time, and
 resets the command and data lines. One 32-bit write carries the transfer mode
 with the command, since a controller that takes nothing narrower would issue
 the command on a write of the transfer-mode half alone.
+
+Every register but the data port is reached through `Engine::read` and
+`Engine::write`. A controller whose quirks space its writes
+(`Quirks::spaced_writes`) may lose one that reaches it within two SD clock
+cycles of the last, so after each write nothing else reaches it until those have
+passed, at the SD clock then running or, while that changes, the slower of the
+two. The wait is a bounded spin of a few microseconds on the host's clock; no
+other controller pays for it.
 
 A DMA transfer runs from `Engine::start_dma` to `Engine::finish_dma`, and
 the engine counts it under way until it completes or a line reset confirms the
@@ -46,6 +54,11 @@ runs out. The failing step is kept (`Fault`: the
 command it ran and the register or card status that reported it) for the
 driver to report.
 
+The card's interrupt is armed with its status enable as well as its signal, and
+masking it turns both off: the controller latches the status, and only its
+enable going off clears that, so one masked by its signal alone would fire again
+as soon as it was armed.
+
 The engine owns the controller's signal enables. A controller sharing a line
 with a device the kernel drives may be silenced by the kernel's quiesce write
 (`docs/src/security/irq.md`); a park that answers `Woke::Silenced` has the
@@ -58,4 +71,5 @@ an idle kernel service holds the line it shares for no fire.
 Tests drive the engine against a register-level model: the command word written
 whole, the error classes, a silent controller, a chattering one, the silence
 undone, the data port's byte order, a reset that never completes, the clock
-sequence, and power-up arming the interrupts.
+sequence, power-up arming the interrupts, the card interrupt's latch, and the
+time each write is given at every clock.

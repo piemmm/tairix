@@ -299,7 +299,7 @@ range (`tairix_devmgr::events`):
 | Event id | Meaning |
 |----------|---------|
 | `13001` `NODE_BOUND` | a node was bound; fields: `node`, `path`, `handle` |
-| `13002` `NODE_UNBOUND` | no driver matched; never an error (§18.4). Emitted at **`Debug`** — the routine, high-volume case (most nodes have no driver), filtered out by the default `Info` threshold so it never floods the slow diagnostic UART (§20 / §2.16) |
+| `13002` `NODE_UNBOUND` | no driver matched; never an error (§18.4). A device a bus enumerated (a PCI, USB or SDIO identity) is reported at **`Info`** once the driver catalogue has arrived; fields: `bus`, `vendor_hex`, `device_hex`. Every other node is **`Debug`** — the routine, high-volume case (most nodes of a firmware's tree have no driver), filtered out by the default `Info` threshold so it never floods the slow diagnostic UART (§20 / §2.16) |
 | `13003` `NODE_TIE_REJECTED` | unbroken highest-priority tie refused; field: `priority` |
 | `13004` `NODE_LOAD_FAILED` | the load gate refused the winner; fields: `path`, `errno` |
 | `13020` `NODE_LOAD_RACED_REMOVAL` | the node left the tree before its driver was admitted (`errno` `DeviceOffline`); `Info` |
@@ -375,7 +375,8 @@ device manager for the rest of the boot on a platform whose tree is
 enumerated once and never changes — a device tree with no hotplug — and
 autoloaded nothing (`plans/OPEN-DEFECTS.md` D76).
 
-The routine `NODE_UNBOUND` decision is additionally logged at **`Debug`**
+The `NODE_UNBOUND` decision about a node no bus enumerated is additionally
+logged at **`Debug`**
 (unlike the `Info` `NODE_BOUND` / `Warn` tie / load-failure decisions), so on
 a default-`Info` boot the unbound nodes are dropped in O(1) by the level
 filter *before* any `log_emit` syscall and never reach the serial line at

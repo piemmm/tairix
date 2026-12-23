@@ -13,6 +13,7 @@ use tairix_abi::driver::sdio::{
 };
 use tairix_abi::DriverError;
 use tairix_sdhci::caps::HostCaps;
+use tairix_sdhci::command::Command;
 use tairix_sdhci::engine::{BaseClock, Engine, DEFAULT_SPEED_HZ, HIGH_SPEED_HZ};
 use tairix_sdhci::host::SdhciHost;
 use tairix_sdhci::regs;
@@ -133,8 +134,7 @@ impl<H: SdhciHost> Card<H> {
         card.reset_io().map_err(at(Stage::Controller))?;
         card.identify().map_err(at(Stage::OpCond))?;
         card.address().map_err(at(Stage::Address))?;
-        card.engine
-            .issue(card::SELECT_CARD, card.rca, 0)
+        card.command(card::SELECT_CARD, card.rca)
             .map_err(at(Stage::Select))?;
         let capability = card.common(clock).map_err(at(Stage::Common))?;
         card.functions().map_err(at(Stage::Function))?;
@@ -157,6 +157,17 @@ impl<H: SdhciHost> Card<H> {
         &self.engine
     }
 
+    /// Issue `command` with `arg`, answering its response's first word. A
+    /// failed command holds the command line until it is reset, so the next
+    /// would never go out.
+    fn command(&mut self, command: Command, arg: u32) -> Result<u32, DriverError> {
+        let answered = self.engine.issue(command, arg, 0);
+        if answered.is_err() {
+            let _ = self.engine.reset_lines();
+        }
+        answered.map(|response| response[0])
+    }
+
     /// Reset the card's I/O, which a card a previous driver left selected
     /// answers; a card fresh from power-up answers neither command, but the
     /// lines must come out of reset for the next.
@@ -171,20 +182,20 @@ impl<H: SdhciHost> Card<H> {
             0,
         );
         self.engine.reset_lines()?;
-        let _ = self.engine.issue(card::GO_IDLE_STATE, 0, 0);
+        let _ = self.command(card::GO_IDLE_STATE, 0);
         Ok(())
     }
 
     /// `CMD5` until the card powers up at 3.3 V.
     fn identify(&mut self) -> Result<(), DriverError> {
-        let inquiry = self.engine.issue(card::IO_SEND_OP_COND, 0, 0)?[0];
+        let inquiry = self.command(card::IO_SEND_OP_COND, 0)?;
         let functions = r4_functions(inquiry);
         let window = inquiry & R4_OCR & OCR_3V3;
         if functions == 0 || window == 0 {
             return Err(DriverError::Unsupported);
         }
         for _ in 0..OP_COND_ROUNDS {
-            let r4 = self.engine.issue(card::IO_SEND_OP_COND, window, 0)?[0];
+            let r4 = self.command(card::IO_SEND_OP_COND, window)?;
             if r4 & R4_READY != 0 {
                 self.facts.functions = functions.min(SDIO_IO_FUNCTIONS);
                 return Ok(());
@@ -197,7 +208,7 @@ impl<H: SdhciHost> Card<H> {
     /// `CMD3`, asked again when the card answers zero.
     fn address(&mut self) -> Result<(), DriverError> {
         for _ in 0..ADDRESS_ASKS {
-            let rca = r6_address(self.engine.issue(card::SEND_RELATIVE_ADDR, 0, 0)?[0]);
+            let rca = r6_address(self.command(card::SEND_RELATIVE_ADDR, 0)?);
             if rca != 0 {
                 self.rca = rca;
                 return Ok(());
@@ -314,8 +325,7 @@ impl<H: SdhciHost> Card<H> {
     pub fn direct(&mut self, op: &Direct) -> Result<u8, DriverError> {
         self.reaches(op.function, op.address)?;
         let arg = direct_arg(op.function, op.address, op.write, op.read_back);
-        let r5 = self.engine.issue(card::IO_RW_DIRECT, arg, 0)?[0];
-        r5_status(r5)
+        r5_status(self.command(card::IO_RW_DIRECT, arg)?)
     }
 
     /// The bytes `op` moves.
@@ -411,10 +421,9 @@ impl<H: SdhciHost> Card<H> {
         if moved.is_err() {
             let _ = self.engine.reset_lines();
             if op.function != 0 {
-                let _ = self.engine.issue(
+                let _ = self.command(
                     card::IO_RW_DIRECT,
                     direct_arg(0, CCCR_ABORT, Some(op.function), false),
-                    0,
                 );
             }
         }
@@ -430,7 +439,7 @@ impl<H: SdhciHost> Card<H> {
         block: u16,
         count: u16,
     ) -> Result<(), DriverError> {
-        self.engine.host_mut().write32(
+        self.engine.write(
             regs::REG_BLKSIZECNT,
             u32::from(count) << 16 | u32::from(block),
         )?;

@@ -30,6 +30,7 @@ mod program {
     use tairix_log::{EventId, Field, FieldValue, Level};
     use tairix_rt::shm::SharedRegion;
     use tairix_sdhci::host::{Note, SdhciHost, WaitEnd, Woke};
+    use tairix_util::fmt::format_hex_bytes;
 
     const EVENT_READY: EventId = EventId(24_960);
     const EVENT_REFUSED: EventId = EventId(24_961);
@@ -42,12 +43,14 @@ mod program {
     /// for the card's interrupt beside them.
     const CHANNEL_DEPTH: usize = 4;
 
-    /// The controller over the runtime: its window, its line, and the clock
-    /// its timed waits run on.
+    /// The controller over the runtime: its window, its line, the clock its
+    /// timed waits run on, and the command it was last given, which a failed
+    /// wait's record names.
     struct RtSdhci {
         window: RegisterWindow,
         line: u64,
         clock: tairix_rt::ClockDelay,
+        command: u8,
     }
 
     impl RegisterBlock for RtSdhci {
@@ -97,43 +100,46 @@ mod program {
         }
 
         fn trace(&mut self, record: Note) {
-            if let Note::WaitFailed {
-                register,
-                wanted,
-                value,
-                end,
-                ..
-            } = record
-            {
-                let ended = match end {
-                    WaitEnd::Error => "controller",
-                    WaitEnd::Silent => "silent",
-                    WaitEnd::Budget => "budget",
-                };
-                log_event(
-                    Level::Warn,
-                    EVENT_WAIT_FAILED,
-                    "sdio: a controller wait ended without what it wanted",
-                    &[
-                        Field {
-                            key: "register",
-                            value: FieldValue::UnsignedInt(register as u64),
-                        },
-                        Field {
-                            key: "wanted",
-                            value: FieldValue::UnsignedInt(u64::from(wanted)),
-                        },
-                        Field {
-                            key: "value",
-                            value: FieldValue::UnsignedInt(u64::from(value)),
-                        },
-                        Field {
-                            key: "end",
-                            value: FieldValue::Str(ended),
-                        },
-                    ],
-                );
-            }
+            let (register, wanted, value, end) = match record {
+                Note::Command { index, .. } => {
+                    self.command = index;
+                    return;
+                }
+                Note::WaitFailed {
+                    register,
+                    wanted,
+                    value,
+                    end,
+                    ..
+                } => (register, wanted, value, end),
+                _ => return,
+            };
+            let ended = match end {
+                WaitEnd::Error => "controller",
+                WaitEnd::Silent => "silent",
+                WaitEnd::Budget => "budget",
+            };
+            let number = |key, value| Field {
+                key,
+                value: FieldValue::UnsignedInt(value),
+            };
+            // The detail beside a failure's own record, and expected of the reset
+            // a card fresh from power-up does not answer.
+            log_event(
+                Level::Info,
+                EVENT_WAIT_FAILED,
+                "sdio: a controller wait ended without what it wanted",
+                &[
+                    number("command", u64::from(self.command)),
+                    number("register", register as u64),
+                    number("wanted", u64::from(wanted)),
+                    number("value", u64::from(value)),
+                    Field {
+                        key: "end",
+                        value: FieldValue::Str(ended),
+                    },
+                ],
+            );
         }
     }
 
@@ -210,7 +216,8 @@ mod program {
     }
 
     /// The rate of the clock the node links, which the SD clock is divided
-    /// from; `None` where it links none.
+    /// from; `None` where it links none. One left stopped divides to nothing,
+    /// so it ends the driver.
     fn base_clock(host: &RtDriverHost<RtGrantSyscalls>) -> Result<Option<u32>, i32> {
         let Some(link) = sole_link(host.resources(), LinkRole::Clock) else {
             return Ok(None);
@@ -226,7 +233,19 @@ mod program {
                     ],
                 )
             })?;
-        Ok(u32::try_from(state.hz).ok().filter(|&hz| hz != 0))
+        match u32::try_from(state.hz) {
+            Ok(hz) if hz != 0 => Ok(Some(hz)),
+            _ => Err(end(
+                DriverExit::BringupFailed,
+                &[
+                    step("sdio: the clock the node links runs at no rate to divide from"),
+                    Field {
+                        key: "hz",
+                        value: FieldValue::UnsignedInt(state.hz),
+                    },
+                ],
+            )),
+        }
     }
 
     /// The controller the node describes, its window mapped and its line
@@ -272,6 +291,7 @@ mod program {
             window,
             line,
             clock: tairix_rt::ClockDelay::new(),
+            command: 0,
         };
         Ok((controller, rate))
     }
@@ -344,18 +364,25 @@ mod program {
         )
         .map_err(Ended::end)?;
         publish(&facts, endpoint, region.id())?;
+        let (mut vendor, mut device) = ([0u8; 4], [0u8; 4]);
         log_event(
             Level::Info,
             EVENT_READY,
             "sdio: card published and served",
             &[
                 Field {
-                    key: "vendor",
-                    value: FieldValue::UnsignedInt(u64::from(facts.vendor)),
+                    key: "vendor_hex",
+                    value: FieldValue::Str(format_hex_bytes(
+                        &facts.vendor.to_be_bytes(),
+                        &mut vendor,
+                    )),
                 },
                 Field {
-                    key: "device",
-                    value: FieldValue::UnsignedInt(u64::from(facts.device)),
+                    key: "device_hex",
+                    value: FieldValue::Str(format_hex_bytes(
+                        &facts.device.to_be_bytes(),
+                        &mut device,
+                    )),
                 },
                 Field {
                     key: "clock_hz",

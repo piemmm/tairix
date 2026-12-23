@@ -15,7 +15,7 @@ use tairix_util::secret::wipe;
 use crate::backplane::Backplane;
 use crate::card::Card;
 use crate::proto::{
-    bcme, decode_bdc, decode_event, decode_response, encode_bdc, encode_dcmd, encode_iovar,
+    decode_bdc, decode_event, decode_response, encode_bdc, encode_dcmd, encode_iovar,
     firmware_errno, Event, Response, BDC_HEADER_LEN, CONTROL_FRAME_MAX, DCMD_HEADER_LEN,
     DCMD_MAXLEN, GET_VAR, SET_VAR,
 };
@@ -78,15 +78,15 @@ impl From<Errno> for DeviceError {
     }
 }
 
-/// A setting the firmware may lack: its refusal for that alone is no
-/// failure.
+/// What the radio can do without: the firmware's refusal of it, whatever the
+/// code, leaves it as it was and is no failure.
 ///
 /// # Errors
 ///
 /// Any other failure of `result`.
-pub fn optional(result: Result<(), DeviceError>) -> Result<(), DeviceError> {
+pub fn optional<T: Default>(result: Result<T, DeviceError>) -> Result<T, DeviceError> {
     match result {
-        Err(DeviceError::Firmware(bcme::UNSUPPORTED)) => Ok(()),
+        Err(DeviceError::Firmware(_)) => Ok(T::default()),
         other => other,
     }
 }
@@ -117,7 +117,16 @@ enum Input<'a> {
     /// These bytes.
     Bytes(&'a [u8]),
     /// A variable's name, its NUL, then its value or parameters.
-    Iovar { name: &'a str, value: &'a [u8] },
+    Iovar { name: &'static str, value: &'a [u8] },
+}
+
+/// What the firmware was asked, as a failure names it.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Asked {
+    /// The command of this number.
+    Command(u32),
+    /// The variable of this name.
+    Variable(&'static str),
 }
 
 impl Input<'_> {
@@ -148,6 +157,7 @@ pub struct Device<C, D> {
     bus: Sdpcm,
     delay: D,
     next_id: u16,
+    asked: Option<Asked>,
 }
 
 impl<C: Card, D: Delay> Device<C, D> {
@@ -158,7 +168,14 @@ impl<C: Card, D: Delay> Device<C, D> {
             bus,
             delay,
             next_id: 1,
+            asked: None,
         }
+    }
+
+    /// The last command the firmware was asked.
+    #[must_use]
+    pub const fn asked(&self) -> Option<Asked> {
+        self.asked
     }
 
     /// The backplane, for the bring-up's register work.
@@ -295,6 +312,10 @@ impl<C: Card, D: Delay> Device<C, D> {
         capacity: usize,
         secret: bool,
     ) -> Result<Vec<u8>, DeviceError> {
+        self.asked = Some(match input {
+            Input::Bytes(_) => Asked::Command(cmd),
+            Input::Iovar { name, .. } => Asked::Variable(name),
+        });
         let room = CONTROL_FRAME_MAX - DCMD_HEADER_LEN;
         let capacity = capacity.min(DCMD_MAXLEN);
         let input_len = input.len();
@@ -355,7 +376,7 @@ impl<C: Card, D: Delay> Device<C, D> {
     pub fn set_var(
         &mut self,
         sink: &mut dyn Sink,
-        name: &str,
+        name: &'static str,
         value: &[u8],
         secret: bool,
     ) -> Result<(), DeviceError> {
@@ -372,7 +393,7 @@ impl<C: Card, D: Delay> Device<C, D> {
     pub fn get_var(
         &mut self,
         sink: &mut dyn Sink,
-        name: &str,
+        name: &'static str,
         params: &[u8],
         capacity: usize,
     ) -> Result<Vec<u8>, DeviceError> {
@@ -398,7 +419,7 @@ impl<C: Card, D: Delay> Device<C, D> {
     pub fn set_int(
         &mut self,
         sink: &mut dyn Sink,
-        name: &str,
+        name: &'static str,
         value: u32,
     ) -> Result<(), DeviceError> {
         self.set_var(sink, name, &value.to_le_bytes(), false)

@@ -11,7 +11,10 @@ Stability tier: **experimental**.
 ## Hardware
 
 - **Binds** the SDIO card the host publishes with Broadcom's codes:
-  `sdio:02d0:a9bf` (CYW43455) and `sdio:02d0:4345`.
+  `sdio:02d0:a9a6`, which the Pi 4's radio states, `sdio:02d0:a9bf` and
+  `sdio:02d0:4345`. The first is the CYW43430's too, so the code only finds the
+  card; the chip's own identity says which part it is, and any but a 4345 is
+  declined.
 - **The chip**: id `0x4345`. Revision 9 is the CYW43456 (Pi 400 and some
   Compute Module 4 boards), revisions 6–8 and from 10 the CYW43455 (Pi 4
   Model B, Compute Module 4); earlier revisions are refused. Its cores are
@@ -24,14 +27,20 @@ Stability tier: **experimental**.
 
 ## Bring-up
 
-The backplane clock, the chip recognised and its processor halted, the image
-and the board's NVRAM written to RAM and read back, the processor started at
-its reset vector, the HT clock held, function 2 and the card's interrupts on.
+The backplane clock, the chip recognised, its processor halted and then its
+RAM sized — held in reset, as power-up leaves it, neither answers — the image
+and the board's NVRAM written to RAM a word at a time and read back, the
+processor started at its reset vector, the HT clock held, function 2 and the
+card's interrupts on. A bring-up that fails records the step, why, and the
+command or variable the firmware was last asked.
 Then the firmware's settings: the regulatory blob, the events the driver
 takes (through the extended mask, which reaches the external-authentication
 events), the scan dwell times, minimum power consumption while idle, its
-capabilities (`cap`, read token by token), firmware roaming off (the host
-roams), and the regulatory channel list.
+address, neighbour and checksum offloads off (the stack answers for itself),
+its capabilities (`cap`, read token by token), firmware roaming off (the host
+roams), and the regulatory channel list. What the radio does without, the
+firmware may refuse: each refusal is recorded by name and code, and a channel
+it says nothing of is only listened on.
 
 ## The radio
 

@@ -301,12 +301,21 @@ fn the_sae_relay_frames_are_built_and_checked() {
 
     assert_eq!(auth_request(&ok), Some([2, 0, 0, 0, 0, 1]));
     assert_eq!(auth_request(&ok[..59]), None);
+    // Regression: a frame was dropped unless the header the firmware left on it
+    // read as an authentication's, which the vendor's driver never relies on.
     let mut rx = vec![0u8; 16 + 24];
-    rx[16] = 0xB0;
     rx.extend_from_slice(b"confirm");
     assert_eq!(auth_frame_body(&rx), Some(b"confirm".as_slice()));
-    rx[16] = 0x00;
-    assert_eq!(auth_frame_body(&rx), None, "not an authentication frame");
+    assert_eq!(auth_frame_body(&rx[..16 + 23]), None, "no whole header");
+}
+
+/// Regression: any answer at all was taken for the v2 layout.
+#[test]
+fn the_scan_layout_is_the_version_the_firmware_states() {
+    assert!(takes_scan_v2(&[1, 0, 6, 0, 2, 0]), "the major version");
+    assert!(takes_scan_v2(&[2, 0, 6, 0, 0, 0]), "or its own without one");
+    assert!(!takes_scan_v2(&[1, 0, 6, 0, 3, 0]));
+    assert!(!takes_scan_v2(&[]), "refused");
 }
 
 #[test]
@@ -356,14 +365,18 @@ fn the_small_values_carry_their_fields() {
         country(*b"GB"),
         [b'G', b'B', 0, 0, 0, 0, 0, 0, b'G', b'B', 0, 0]
     );
-    assert_eq!(decode_country(b"US\0\0"), Some(*b"US"));
-    assert_eq!(decode_country(b"u1"), None);
+    assert_eq!(decode_country(b"US\0\0\x05\0\0\0Q1\0\0"), Some(*b"US"));
+    // Regression: the first two letters of a longer string named a country.
+    assert_eq!(decode_country(b"ALL\0\0\0\0\0ALL\0"), None);
+    assert_eq!(decode_country(b"u1\0\0\0\0\0\0\0\0\0\0"), None);
     let mut info = vec![0u8; 80];
     info[0] = 4;
     info[8..12].copy_from_slice(&0x4000u32.to_le_bytes());
     info[68..72].copy_from_slice(&866_700u32.to_le_bytes());
     info[72..76].copy_from_slice(&780_000u32.to_le_bytes());
     assert_eq!(sta_rates(&info), Some((866_700, 780_000)));
+    info[68..72].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(sta_rates(&info), Some((0, 780_000)), "not known yet");
     info[8] = 0;
     info[9] = 0;
     assert_eq!(sta_rates(&info), None, "no statistics kept");

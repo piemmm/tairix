@@ -42,6 +42,8 @@ pub mod cmd {
     pub const DISASSOC: u32 = 52;
     /// Power-save mode, one of [`pm`](super::pm).
     pub const SET_PM: u32 = 86;
+    /// Let the joined AP's data through, its handshake done.
+    pub const SET_SCB_AUTHORIZE: u32 = 121;
     /// The joined link's signal.
     pub const GET_RSSI: u32 = 127;
     /// The noise floor.

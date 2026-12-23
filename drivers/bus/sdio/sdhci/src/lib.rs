@@ -38,12 +38,13 @@ use tairix_partids::bcm2711::SDIO_HOST_COMPATIBLE;
 use tairix_sdhci::caps::{Quirks, StatedCaps};
 
 /// The capabilities the driver runs with, which its signed manifest requests:
-/// the register window, the line, the channel it binds restricted to its
-/// grant's holder, the card's node, the region the channel moves data
-/// through, and the log its decisions go to.
+/// the register window, the line, the endpoint of the clock its node links,
+/// the channel it binds restricted to its grant's holder, the card's node,
+/// the region the channel moves data through, and the log its decisions go to.
 pub const REQUIRED_CAPABILITIES: &[CapabilityId] = &[
     CapabilityId::MMIO_MAP,
     CapabilityId::IRQ_BIND,
+    CapabilityId::IPC_ENDPOINT,
     CapabilityId::IPC_BIND_PRIVILEGED,
     CapabilityId::HW_EMIT,
     CapabilityId::SHM,
@@ -53,8 +54,9 @@ pub const REQUIRED_CAPABILITIES: &[CapabilityId] = &[
 /// What the `brcm,bcm2835-sdhci` host's registers do not say: it has no
 /// capability registers, so its driver states what it can do — a 1024-byte
 /// buffer and High Speed, and no SDHCI DMA engine, its data moving through
-/// the data port — and it runs High Speed with the High Speed enable clear,
-/// mis-sampling with it set.
+/// the data port — it runs High Speed with the High Speed enable clear,
+/// mis-sampling with it set, and it loses a register write that follows the
+/// last too closely.
 pub const HOST_QUIRKS: Quirks = Quirks {
     capabilities: Some(StatedCaps {
         max_block_len: 1024,
@@ -62,6 +64,7 @@ pub const HOST_QUIRKS: Quirks = Quirks {
         adma2: false,
     }),
     clear_high_speed_enable: true,
+    spaced_writes: true,
 };
 
 /// The bind priority [`BIND_KEYS`] carries: an exact `compatible` match.

@@ -1,7 +1,8 @@
 //! A model of the radio at its card: function 0's and function 1's
 //! registers, the backplane behind the window — `ChipCommon`, the enumeration
-//! ROM, the cores' wrappers and the processor's RAM — and a delay that only
-//! counts.
+//! ROM, the cores' wrappers and the processor's RAM, which answers nothing
+//! while the processor is held in reset, as power-up leaves it — and a delay
+//! that only counts.
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
@@ -234,7 +235,7 @@ impl Dongle {
         }
         let arm = CORES[2];
         words.insert(arm.base + 0x04, 10);
-        for core in CORES.iter().filter(|core| core.wrap != 0) {
+        for core in [CORES[1], CORES[2]] {
             words.insert(core.wrap + 0x800, 1);
         }
         Self {
@@ -440,6 +441,14 @@ impl Dongle {
         (offset + len <= self.ram.len()).then_some(offset)
     }
 
+    /// Whether `address` is the processor's, registers or RAM, while it is
+    /// held in reset.
+    fn asleep(&self, address: u32) -> bool {
+        let arm = CORES[2];
+        let its_own = self.ram_offset(address, 0).is_some() || (address & !0xFFF) == arm.base;
+        its_own && self.word(arm.wrap + 0x800) & 1 != 0
+    }
+
     fn window(&self) -> u32 {
         u32::from(self.f1(0x1000A)) << 8
             | u32::from(self.f1(0x1000B)) << 16
@@ -489,6 +498,10 @@ impl Dongle {
         offset: usize,
     ) -> Result<(), Errno> {
         let at = self.window() | (address & 0x7FFF);
+        // A 32-bit access moves whole words.
+        if !len.is_multiple_of(4) || !at.is_multiple_of(4) || self.asleep(at) {
+            return Err(Errno::DeviceFault);
+        }
         if let Some(ram) = self.ram_offset(at, len) {
             if write {
                 for (index, chunk) in self.region[offset..offset + len].chunks(4).enumerate() {

@@ -2185,6 +2185,7 @@ dependencies = [
  "tairix-partids",
  "tairix-rt",
  "tairix-sdhci",
+ "tairix-util",
 ]
 
 [[package]]

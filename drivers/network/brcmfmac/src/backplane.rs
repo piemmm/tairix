@@ -21,7 +21,7 @@ const WINDOW: u32 = 0x8000;
 const WINDOW_MASK: u32 = !(WINDOW - 1);
 
 /// Set in a function-1 address inside the window: a 32-bit backplane
-/// access.
+/// access, which moves whole words.
 const ACCESS_32: u32 = 0x8000;
 
 /// Function 1's block size, set at bring-up.
@@ -321,35 +321,41 @@ impl<C: Card> Backplane<C> {
         self.run(&batch).map(drop)
     }
 
-    /// Write `bytes` to backplane RAM at `address`.
+    /// Write `bytes` to backplane RAM at the word `address`, a last partial
+    /// word padded with zeroes.
     ///
     /// # Errors
     ///
-    /// The card's refusal or fault.
+    /// [`Errno::OutOfRange`] for an address between words, or the card's
+    /// refusal or fault.
     pub fn write_ram(&mut self, address: u32, bytes: &[u8]) -> Result<(), Errno> {
         let mut done = 0;
         while done < bytes.len() {
             let room = self.card.region().len();
             let (batch, moved) = self.plan_bulk(address, done, bytes.len(), room, true)?;
-            self.card.region()[..moved].copy_from_slice(&bytes[done..done + moved]);
+            let held = moved.min(bytes.len() - done);
+            let staged = &mut self.card.region()[..moved];
+            staged[..held].copy_from_slice(&bytes[done..done + held]);
+            staged[held..].fill(0);
             self.run(&batch)?;
             done += moved;
         }
         Ok(())
     }
 
-    /// Read backplane RAM at `address` into `out`.
+    /// Read backplane RAM at the word `address` into `out`.
     ///
     /// # Errors
     ///
-    /// The card's refusal or fault.
+    /// As [`Self::write_ram`].
     pub fn read_ram(&mut self, address: u32, out: &mut [u8]) -> Result<(), Errno> {
         let mut done = 0;
         while done < out.len() {
             let room = self.card.region().len();
             let (batch, moved) = self.plan_bulk(address, done, out.len(), room, false)?;
             self.run(&batch)?;
-            out[done..done + moved].copy_from_slice(&self.card.region()[..moved]);
+            let wanted = moved.min(out.len() - done);
+            out[done..done + wanted].copy_from_slice(&self.card.region()[..wanted]);
             done += moved;
         }
         Ok(())
@@ -357,7 +363,8 @@ impl<C: Card> Backplane<C> {
 
     /// The batch moving the next part of a `total`-byte transfer at
     /// `address`, `done` bytes in, through at most `room` bytes of the
-    /// region, and how many bytes it moves.
+    /// region, and how many bytes it moves: whole words, so up to three past
+    /// the transfer's end.
     fn plan_bulk(
         &mut self,
         address: u32,
@@ -366,6 +373,10 @@ impl<C: Card> Backplane<C> {
         room: usize,
         write: bool,
     ) -> Result<(Batch, usize), Errno> {
+        if !address.is_multiple_of(4) {
+            return Err(Errno::OutOfRange);
+        }
+        let total = total.next_multiple_of(4);
         let block = usize::from(F1_BLOCK);
         let most_blocks = usize::from(SDIO_BLOCK_COUNT_MAX) * block;
         let mut batch = Batch::default();

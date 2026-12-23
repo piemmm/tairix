@@ -42,10 +42,12 @@ use tairix_abi::{CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverH
 /// The SDIO vendor code the radios' CIS carries.
 const SDIO_VENDOR_BROADCOM: u16 = 0x02d0;
 
-/// The SDIO device codes the 4345 family enumerates as. The CYW43455's
-/// function 2 takes a deeper watermark.
-const SDIO_DEVICE_4345: u16 = 0x4345;
+/// The SDIO device codes a card carrying a 4345 states. The Pi 4's radio
+/// states the first, which the CYW43430 states too, so only the chip's own
+/// identity says which part it is.
+const SDIO_DEVICE_43430: u16 = 0xa9a6;
 const SDIO_DEVICE_43455: u16 = 0xa9bf;
+const SDIO_DEVICE_4345: u16 = 0x4345;
 
 /// The bind priority [`BIND_KEYS`] carries: an exact identity match.
 const BIND_PRIORITY: u16 = 10;
@@ -53,6 +55,10 @@ const BIND_PRIORITY: u16 = 10;
 /// The driver's canonical bind table: the radio's card, by the identity its
 /// host read from the card's CIS.
 pub const BIND_KEYS: &[DriverBindKey] = &[
+    DriverBindKey::new(
+        BIND_PRIORITY,
+        HwMatchKey::sdio(SDIO_VENDOR_BROADCOM, SDIO_DEVICE_43430),
+    ),
     DriverBindKey::new(
         BIND_PRIORITY,
         HwMatchKey::sdio(SDIO_VENDOR_BROADCOM, SDIO_DEVICE_43455),
@@ -94,4 +100,24 @@ pub fn register(host: &dyn DriverHost) -> Result<DriverHandle, DriverError> {
         return Err(DriverError::PermissionDenied);
     }
     DriverHandle::from_raw(REGISTER_HANDLE_MARKER)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression: the Pi 4's radio states 02d0:a9a6, which the bind table left
+    /// out, so its card came up and nothing drove it.
+    #[test]
+    fn the_radio_is_bound_by_every_identity_its_cards_state() {
+        for device in [0xa9a6, 0xa9bf, 0x4345] {
+            let card = HwMatchKey::sdio(0x02d0, device);
+            assert!(
+                BIND_KEYS.iter().any(|bind| bind.key.matches(&card)),
+                "02d0:{device:04x}"
+            );
+        }
+        let other = HwMatchKey::sdio(0x02d0, 0x4330);
+        assert!(!BIND_KEYS.iter().any(|bind| bind.key.matches(&other)));
+    }
 }

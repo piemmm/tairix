@@ -1,6 +1,8 @@
 //! A register-level SDHCI controller with an SDIO card behind it, for the
 //! host tests: the card's state machine, its registers and CIS, its data path
-//! through the data port, and its interrupt.
+//! through the data port, and its interrupt; and the controller's own ways: a
+//! register write lost for following the last too closely, a card interrupt
+//! latched behind its status enable, and a command line a failed command holds.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -15,10 +17,16 @@ pub const VENDOR: u16 = 0x02d0;
 pub const DEVICE: u16 = 0xa9a6;
 /// The relative address the card publishes.
 pub const RCA: u32 = 0x0001_0000;
+/// The clock the controller divides its SD clock from.
+pub const BASE_HZ: u32 = 250_000_000;
 /// The common CIS's address.
-const CIS: u32 = 0x1000;
+pub const CIS: u32 = 0x1000;
 /// Each function's CIS address.
 const FUNCTION_CIS: u32 = 0x1100;
+
+/// What an access to a register or a reading of the clock takes: less than a
+/// write's crossing at any speed, so neither passes for the wait it needs.
+const STEP_NS: u64 = 10;
 
 /// The card's state.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -70,7 +78,20 @@ pub struct CardModel {
     /// Every command issued: index and argument.
     pub commands: Vec<(u8, u32)>,
     pub interrupt: u32,
+    irpt_mask: u32,
     pub irpt_en: u32,
+    /// The card's interrupt, latched until its status enable goes off.
+    card_latched: bool,
+    /// A failed command holds the command line until it is reset.
+    line_held: bool,
+    now_ns: u64,
+    /// When the last register write arrived.
+    written_ns: Option<u64>,
+    /// The SD clock as it runs, or last ran.
+    sd_hz: u32,
+    /// Accesses that arrived before the last write had crossed to the SD
+    /// clock, the writes among them lost.
+    pub early: Vec<usize>,
     control0: u32,
     control1: u32,
     blksizecnt: u32,
@@ -83,6 +104,8 @@ pub struct CardModel {
     pub next_wake: Option<Woke>,
     /// The command index whose response carries an R5 general error.
     pub error_on_index: Option<u8>,
+    /// The next command of this index goes unanswered, once.
+    pub miss_index: Option<u8>,
     /// A `CMD52` write of the common registers at this address is refused
     /// with an R5 general error, the register left as it was.
     pub refuse_write_at: Option<u32>,
@@ -100,7 +123,14 @@ impl CardModel {
             memory: BTreeMap::new(),
             commands: Vec::new(),
             interrupt: 0,
+            irpt_mask: 0,
             irpt_en: 0,
+            card_latched: false,
+            line_held: false,
+            now_ns: 0,
+            written_ns: None,
+            sd_hz: 400_000,
+            early: Vec::new(),
             control0: 0,
             control1: 0,
             blksizecnt: 0,
@@ -110,6 +140,7 @@ impl CardModel {
             card_asserts: false,
             next_wake: None,
             error_on_index: None,
+            miss_index: None,
             refuse_write_at: None,
             enable_rounds: 0,
             notes: Vec::new(),
@@ -165,7 +196,7 @@ impl CardModel {
     }
 
     /// Store `bytes` from `address` on.
-    fn put(&mut self, function: u8, address: u32, bytes: &[u8]) {
+    pub fn put(&mut self, function: u8, address: u32, bytes: &[u8]) {
         for (at, &byte) in (address..).zip(bytes) {
             self.set(function, at, byte);
         }
@@ -176,18 +207,43 @@ impl CardModel {
     }
 
     fn raise(&mut self, bits: u32) {
-        self.interrupt |= bits;
+        self.interrupt |= bits & self.irpt_mask;
     }
 
-    fn status(&self) -> u32 {
-        self.interrupt | if self.card_asserts { regs::INT_CARD } else { 0 }
+    fn status(&mut self) -> u32 {
+        self.card_latched |= self.card_asserts && self.irpt_mask & regs::INT_CARD != 0;
+        self.interrupt | if self.card_latched { regs::INT_CARD } else { 0 }
+    }
+
+    /// Whether an access of `offset` arrives once the last register write has
+    /// crossed: two cycles of the SD clock after it.
+    fn arrives(&mut self, offset: usize) -> bool {
+        self.now_ns += STEP_NS;
+        let crossing = 2_000_000_000 / u64::from(self.sd_hz);
+        let early = self
+            .written_ns
+            .is_some_and(|written| self.now_ns < written + crossing);
+        if early {
+            self.early.push(offset);
+        }
+        !early
+    }
+
+    /// Follow the SD clock `control1` runs.
+    fn follow_clock(&mut self, control1: u32) {
+        if control1 & regs::CONTROL1_CLK_EN != 0 {
+            let divisor = (control1 >> 8) & 0xFF | (control1 >> 6 & 0b11) << 8;
+            self.sd_hz = BASE_HZ / (2 * divisor).max(1);
+        }
     }
 
     fn command(&mut self, cmdtm: u32) {
         let index = (cmdtm >> regs::CMD_INDEX_SHIFT) as u8 & 0x3F;
         let arg = self.arg;
         self.commands.push((index, arg));
+        let missed = self.miss_index.take_if(|missed| *missed == index).is_some();
         let answered = match index {
+            _ if missed || self.line_held => None,
             0 => {
                 self.state = State::Idle;
                 Some(0)
@@ -220,16 +276,16 @@ impl CardModel {
             53 if self.state == State::Selected => Some(self.extended(arg)),
             _ => None,
         };
-        match answered {
-            Some(response) => {
-                self.response = if self.error_on_index == Some(index) {
-                    response | 1 << 11
-                } else {
-                    response
-                };
-                self.raise(regs::INT_CMD_DONE);
-            }
-            None => self.raise(regs::INT_ERROR | regs::INT_CMD_TIMEOUT),
+        if let Some(response) = answered {
+            self.response = if self.error_on_index == Some(index) {
+                response | 1 << 11
+            } else {
+                response
+            };
+            self.raise(regs::INT_CMD_DONE);
+        } else {
+            self.line_held = true;
+            self.raise(regs::INT_ERROR | regs::INT_CMD_TIMEOUT);
         }
     }
 
@@ -393,8 +449,11 @@ impl ModelHost {
 impl RegisterBlock for ModelHost {
     fn read32(&self, offset: usize) -> Result<u32, DriverError> {
         let mut card = self.card.borrow_mut();
+        card.arrives(offset);
         Ok(match offset {
             regs::REG_INTERRUPT => card.status(),
+            regs::REG_STATUS if card.line_held => regs::STATUS_CMD_INHIBIT,
+            regs::REG_IRPT_MASK => card.irpt_mask,
             regs::REG_IRPT_EN => card.irpt_en,
             regs::REG_CONTROL0 => card.control0,
             regs::REG_CONTROL1 => card.control1,
@@ -408,8 +467,18 @@ impl RegisterBlock for ModelHost {
 
     fn write32(&self, offset: usize, value: u32) -> Result<(), DriverError> {
         let mut card = self.card.borrow_mut();
+        if !card.arrives(offset) {
+            return Ok(());
+        }
+        if offset != regs::REG_DATA {
+            card.written_ns = Some(card.now_ns);
+        }
         match offset {
             regs::REG_INTERRUPT => card.interrupt &= !value,
+            regs::REG_IRPT_MASK => {
+                card.irpt_mask = value;
+                card.card_latched &= value & regs::INT_CARD != 0;
+            }
             regs::REG_IRPT_EN => card.irpt_en = value,
             regs::REG_CONTROL0 => card.control0 = value,
             regs::REG_CONTROL1 => {
@@ -419,10 +488,14 @@ impl RegisterBlock for ModelHost {
                 } else {
                     regs::CONTROL1_SRST_HC | lines
                 };
+                if value & completing & (regs::CONTROL1_SRST_CMD | regs::CONTROL1_SRST_HC) != 0 {
+                    card.line_held = false;
+                }
                 let mut value = value & !completing;
                 if value & regs::CONTROL1_CLK_INTLEN != 0 {
                     value |= regs::CONTROL1_CLK_STABLE;
                 }
+                card.follow_clock(value);
                 card.control1 = value;
             }
             regs::REG_BLKSIZECNT => card.blksizecnt = value,
@@ -444,6 +517,7 @@ impl SdhciHost for ModelHost {
 
     fn await_irq(&mut self, _budget_ns: u64) -> Woke {
         let mut card = self.card.borrow_mut();
+        card.now_ns += 1_000;
         match card.next_wake.take() {
             Some(Woke::Silenced) => {
                 card.irpt_en = 0;
@@ -457,10 +531,14 @@ impl SdhciHost for ModelHost {
     fn serviced(&mut self) {}
 
     fn now_us(&mut self) -> u64 {
-        0
+        let mut card = self.card.borrow_mut();
+        card.now_ns += STEP_NS;
+        card.now_ns / 1_000
     }
 
-    fn delay_us(&mut self, _us: u32) {}
+    fn delay_us(&mut self, us: u32) {
+        self.card.borrow_mut().now_ns += u64::from(us) * 1_000;
+    }
 
     fn trace(&mut self, record: Note) {
         self.card.borrow_mut().notes.push(record);

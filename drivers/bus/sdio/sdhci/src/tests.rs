@@ -10,12 +10,11 @@ use tairix_drvrt::Supplier;
 use tairix_sdhci::host::Woke;
 use tairix_sdhci::regs;
 
-use crate::mock::{Fault, ModelHost, DEVICE, RCA, VENDOR};
+use crate::mock::{Fault, ModelHost, BASE_HZ, CIS, DEVICE, RCA, VENDOR};
 use crate::sdio::{Card, Stage};
 use crate::server::{CardServer, Record};
 
-const BUDGET: u32 = 64;
-const BASE_HZ: u32 = 250_000_000;
+const BUDGET: u32 = 10_000;
 
 fn open(host: ModelHost) -> Card<ModelHost> {
     Card::open(host, Some(BASE_HZ), BUDGET).expect("the card comes up")
@@ -142,6 +141,60 @@ fn registers_and_runs_of_bytes_move_through_the_data_port() {
         Err(DriverError::DeviceFault),
         "the R5 general error"
     );
+}
+
+/// Regression: the controller loses a register write that reaches it within
+/// two SD clock cycles of the last, and the card was brought up with writes
+/// back to back.
+#[test]
+fn no_register_access_overtakes_the_write_before_it() {
+    let mut card = open(ModelHost::new());
+    card.enable_function(2, true).unwrap();
+    card.set_block_size(2, 64).unwrap();
+    let blocks = Extended {
+        extent: Extent::Blocks(2),
+        ..bytes(2, 0x200, 0, true, 0)
+    };
+    card.extended(&blocks, &mut [0x5A; 128]).unwrap();
+    let back = Extended {
+        write: false,
+        ..blocks
+    };
+    card.extended(&back, &mut [0; 128]).unwrap();
+    card.arm_interrupt().unwrap();
+    assert_eq!(card.take_interrupt(), Ok(false));
+    card.release();
+    assert_eq!(card.engine().host().card().early, [0usize; 0]);
+}
+
+/// Regression: a command the card missed held the command line, and every one
+/// after it failed on the line rather than going out.
+#[test]
+fn a_command_the_card_missed_does_not_hold_up_the_next() {
+    let mut card = open(ModelHost::new());
+    card.engine().host().card_mut().set(1, 0x10, 0x43);
+    card.engine().host().card_mut().miss_index = Some(52);
+    assert_eq!(card.direct(&read(1, 0x10)), Err(DriverError::TimedOut));
+    assert_eq!(card.direct(&read(1, 0x10)), Ok(0x43));
+}
+
+/// Regression: the walk read a card's every tuple before it believed any, so
+/// a card with more of its vendor's own than the walk's bound never came up.
+#[test]
+fn a_card_with_a_long_chain_of_vendor_tuples_comes_up() {
+    let host = ModelHost::new();
+    let mut cis = std::vec![0x20, 0x04];
+    cis.extend_from_slice(&VENDOR.to_le_bytes());
+    cis.extend_from_slice(&DEVICE.to_le_bytes());
+    cis.extend_from_slice(&[0x22, 0x04, 0x00, 0x40, 0x00, 0x32]);
+    cis.extend([0x80, 0x01, 0x00].repeat(400));
+    cis.push(0xFF);
+    // Clear of the functions' own.
+    let at = CIS + 0x1000;
+    host.card_mut().put(0, at, &cis);
+    host.card_mut().put(0, 0x09, &at.to_le_bytes()[..3]);
+    let facts = open(host).facts();
+    assert_eq!((facts.vendor, facts.device), (VENDOR, DEVICE));
 }
 
 #[test]
@@ -467,8 +520,9 @@ fn the_cards_interrupt_answers_the_posted_wait_or_the_next_one() {
     server.serve(again, &frame[..len]);
     assert_eq!(decode_status(&rig.kernel.answer(again).unwrap()), Ok(()));
 
-    // Serviced, then caught while a call's own command waited, it answers
-    // the wait after that call.
+    // Serviced, it does not fire again when armed: the controller latched it,
+    // and masking it is what clears that. Then caught while a call's own
+    // command waited, it answers the wait after that call.
     server.card().engine().host().card_mut().card_asserts = false;
     let next = rig.kernel.call(DRIVER);
     server.serve(next, &frame[..len]);

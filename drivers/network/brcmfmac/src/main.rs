@@ -27,9 +27,11 @@ mod program {
     use tairix_abi::time::NO_TIMEOUT_NS;
     use tairix_abi::waitset::{WaitSetOp, WaitSourceKind};
     use tairix_abi::{DriverError, DriverHost as _, Errno};
+    use tairix_drv_network_brcmfmac::backplane::F2;
     use tairix_drv_network_brcmfmac::bringup::{bring_up, BringUpError, Cause, Loaded, Step};
     use tairix_drv_network_brcmfmac::card::Card;
     use tairix_drv_network_brcmfmac::chip::ChipError;
+    use tairix_drv_network_brcmfmac::device::{Asked, DeviceError};
     use tairix_drv_network_brcmfmac::{firmware, REQUIRED_CAPABILITIES};
     use tairix_drvrt::exit::{end, error, step, DriverExit};
     use tairix_drvrt::serve::log_event;
@@ -39,6 +41,8 @@ mod program {
 
     /// Diagnostic event id: the radio is up on its firmware.
     const EVENT_UP: EventId = EventId(24_970);
+    /// Diagnostic event id: something it can do without was refused.
+    const EVENT_REFUSED: EventId = EventId(24_971);
 
     /// The wait-set token the card's interrupt arrives under.
     const INTERRUPT: u64 = 1;
@@ -228,7 +232,63 @@ mod program {
             Cause::ClockTimeout => DriverError::TimedOut,
             Cause::Nvram(_) => DriverError::BadMagic,
             Cause::Firmware(failure) => DriverError::from_errno(failure.errno()),
-            Cause::Chip(_) | Cause::Verify | Cause::Clm => DriverError::DeviceFault,
+            Cause::Chip(_) | Cause::Verify => DriverError::DeviceFault,
+        }
+    }
+
+    /// End for `failure`: a chip this driver does not run is another's, and
+    /// anything else a radio that would not come up.
+    fn refused(failure: BringUpError) -> i32 {
+        let BringUpError {
+            step: failed,
+            cause,
+            asked,
+        } = failure;
+        if let Cause::Chip(ChipError::Unsupported { id, revision }) = cause {
+            return end(
+                DriverExit::Declined,
+                &[
+                    step("brcmfmac: the card's chip is not one this driver runs"),
+                    number("chip", u64::from(id)),
+                    number("revision", u64::from(revision)),
+                ],
+            );
+        }
+        let why = match cause {
+            Cause::Firmware(DeviceError::Firmware(code)) => Field {
+                key: "code",
+                value: FieldValue::SignedInt(i64::from(code)),
+            },
+            _ => error(cause_error(cause)),
+        };
+        let named = Field {
+            key: "cause",
+            value: FieldValue::Str(cause.name()),
+        };
+        let step = step(step_text(failed));
+        match asked {
+            Some(asked) => end(
+                DriverExit::BringupFailed,
+                &[step, named, why, asked_field(asked)],
+            ),
+            None => end(DriverExit::BringupFailed, &[step, named, why]),
+        }
+    }
+
+    fn asked_field(asked: Asked) -> Field<'static> {
+        match asked {
+            Asked::Command(cmd) => number("command", u64::from(cmd)),
+            Asked::Variable(name) => Field {
+                key: "variable",
+                value: FieldValue::Str(name),
+            },
+        }
+    }
+
+    fn number(key: &'static str, value: u64) -> Field<'static> {
+        Field {
+            key,
+            value: FieldValue::UnsignedInt(value),
         }
     }
 
@@ -251,26 +311,21 @@ mod program {
                     ],
                 )
             })?;
+        if facts.functions < F2 {
+            return Err(end(
+                DriverExit::Declined,
+                &[step("brcmfmac: the card has no frame function")],
+            ));
+        }
         let machine = host.machine();
         let up = bring_up(
             card,
             ClockDelay::new(),
-            facts.device,
             tairix_drvrt::local_link_address,
             machine.as_ref(),
             |revision| load(&host, revision),
         )
-        .map_err(
-            |BringUpError {
-                 step: failed,
-                 cause,
-             }| {
-                end(
-                    DriverExit::BringupFailed,
-                    &[step(step_text(failed)), error(cause_error(cause))],
-                )
-            },
-        )?;
+        .map_err(refused)?;
         log_event(
             Level::Info,
             EVENT_UP,
@@ -280,6 +335,20 @@ mod program {
                 value: FieldValue::Str(&up.version),
             }],
         );
+        for refusal in &up.refused {
+            log_event(
+                Level::Info,
+                EVENT_REFUSED,
+                "brcmfmac: the firmware refused what the radio does without",
+                &[
+                    asked_field(refusal.asked),
+                    Field {
+                        key: "code",
+                        value: FieldValue::SignedInt(i64::from(refusal.code)),
+                    },
+                ],
+            );
+        }
         let mut radio = up.radio;
         // Arm the card's interrupt before the loop first waits on it.
         radio.ack_interrupt();

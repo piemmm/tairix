@@ -129,8 +129,10 @@ pub const INT_DATA_DONE: u32 = 1 << 1;
 pub const INT_WRITE_RDY: u32 = 1 << 4;
 /// Buffer read ready: a block is available at the data port.
 pub const INT_READ_RDY: u32 = 1 << 5;
-/// An I/O card asserts its interrupt. Read-only: it clears only once the
-/// card stops asserting, so its signal is masked while the card is serviced.
+/// An I/O card asserts its interrupt. Writing it back does not clear it: the
+/// controller latches it, and drops it only with its status enable
+/// ([`REG_IRPT_MASK`]), to latch it again if the card still asserts when that
+/// goes back on.
 pub const INT_CARD: u32 = 1 << 8;
 /// An error interrupt is asserted; the error half `[31:16]` is set.
 pub const INT_ERROR: u32 = 1 << 15;
@@ -174,8 +176,11 @@ pub const INT_BUS_ERRORS: u32 =
 pub const INT_SIGNAL_ENABLE: u32 =
     INT_CMD_DONE | INT_DATA_DONE | INT_WRITE_RDY | INT_READ_RDY | INT_ERROR_MASK;
 
-/// Every bit set: clears the whole `INTERRUPT` register (write-1-to-clear)
-/// and unmasks every status bit.
+/// The `IRPT_MASK` status enables while the card's interrupt is not armed:
+/// every status but the card's.
+pub const INT_STATUS_ENABLE: u32 = INT_ALL & !INT_CARD;
+
+/// Every bit set: clears the whole `INTERRUPT` register (write-1-to-clear).
 pub const INT_ALL: u32 = 0xFFFF_FFFF;
 
 // --- `CMDTM` command-register fields (upper half) -------------------------

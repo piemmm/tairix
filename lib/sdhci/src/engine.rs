@@ -2,7 +2,7 @@
 //! commands and their completion, the data port, ADMA2 staging, the signal
 //! enables, and the step a failed exchange ended on.
 
-use tairix_abi::time::NANOS_PER_MICRO;
+use tairix_abi::time::{NANOS_PER_MICRO, NANOS_PER_SEC_U64};
 use tairix_abi::DriverError;
 use tairix_dma_barrier::{dma_rmb, dma_wmb};
 
@@ -36,6 +36,19 @@ const DATA_TIMEOUT_VALUE: u32 = 0x0E;
 /// signalling switch: the SD specification's 1 ms, which covers its 74-clock
 /// minimum at 400 kHz.
 pub const CLOCK_SETTLE_US: u32 = 1_000;
+
+/// SD clock cycles a register write takes to cross into the SD clock's domain,
+/// on a controller that loses one arriving sooner
+/// ([`Quirks::spaced_writes`]).
+const CROSSING_CYCLES: u64 = 2;
+
+/// How long a register write takes to cross to an SD clock of `hz`, in whole
+/// microseconds, rounded up.
+const fn crossing_us(hz: u32) -> u64 {
+    // A clock that divides to under one hertz reads as zero.
+    let hz = if hz == 0 { 1 } else { hz as u64 };
+    (CROSSING_CYCLES * NANOS_PER_SEC_U64).div_ceil(hz * NANOS_PER_MICRO)
+}
 
 /// The clock the SD clock is divided from.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -108,6 +121,11 @@ pub struct Engine<H: SdhciHost> {
     dma_in_flight: bool,
     /// What the controller's registers misstate.
     quirks: Quirks,
+    /// How long a register write takes to cross to the SD clock as it runs;
+    /// zero for a controller that needs no such time.
+    crossing_us: u64,
+    /// The clock reading by which the last register write has crossed.
+    crossed_at: Option<u64>,
 }
 
 impl<H: SdhciHost> Engine<H> {
@@ -127,6 +145,18 @@ impl<H: SdhciHost> Engine<H> {
             card_raised: false,
             dma_in_flight: false,
             quirks,
+            crossing_us: Self::crossing(quirks, IDENT_CLOCK_HZ),
+            crossed_at: None,
+        }
+    }
+
+    /// The time an `hz` SD clock makes each register write take, for a
+    /// controller of these `quirks`.
+    const fn crossing(quirks: Quirks, hz: u32) -> u64 {
+        if quirks.spaced_writes {
+            crossing_us(hz)
+        } else {
+            0
         }
     }
 
@@ -139,6 +169,49 @@ impl<H: SdhciHost> Engine<H> {
     /// The host, to record or stage through.
     pub fn host_mut(&mut self) -> &mut H {
         &mut self.host
+    }
+
+    /// Read `register`, once the last write has reached the controller.
+    ///
+    /// # Errors
+    ///
+    /// The register's refusal.
+    pub fn read(&mut self, register: usize) -> Result<u32, DriverError> {
+        self.await_crossing();
+        self.host.read32(register)
+    }
+
+    /// Write `value` to `register`, once the last write has reached the
+    /// controller.
+    ///
+    /// # Errors
+    ///
+    /// The register's refusal.
+    pub fn write(&mut self, register: usize, value: u32) -> Result<(), DriverError> {
+        self.await_crossing();
+        self.host.write32(register, value)?;
+        if self.crossing_us != 0 {
+            // The reading is floored to the microsecond, so one that has moved
+            // by the crossing's length alone may come short of it.
+            let crossed = self.host.now_us().saturating_add(self.crossing_us + 1);
+            self.crossed_at = Some(crossed);
+        }
+        Ok(())
+    }
+
+    /// Wait out what is left of the last write's crossing. A few microseconds
+    /// at most, which is no time to park for; the poll budget bounds a clock
+    /// that stands still.
+    fn await_crossing(&mut self) {
+        let Some(crossed) = self.crossed_at.take() else {
+            return;
+        };
+        for _ in 0..self.poll_budget {
+            if self.host.now_us() >= crossed {
+                return;
+            }
+            core::hint::spin_loop();
+        }
     }
 
     /// The step the exchange under way failed at, if it has.
@@ -200,7 +273,7 @@ impl<H: SdhciHost> Engine<H> {
     ) -> Result<(), DriverError> {
         let mut value = 0;
         for _ in 0..self.poll_budget {
-            value = self.host.read32(register)?;
+            value = self.read(register)?;
             if value & mask == expected {
                 return Ok(());
             }
@@ -260,14 +333,14 @@ impl<H: SdhciHost> Engine<H> {
             if waits == self.poll_budget {
                 break WaitEnd::Budget;
             }
-            status = self.host.read32(regs::REG_INTERRUPT)?;
+            status = self.read(regs::REG_INTERRUPT)?;
             self.latch_card_interrupt(status)?;
             if status & regs::INT_ERROR_MASK != 0 {
-                self.host.write32(regs::REG_INTERRUPT, status)?;
+                self.write(regs::REG_INTERRUPT, status)?;
                 break WaitEnd::Error;
             }
             if status & wanted == wanted {
-                self.host.write32(regs::REG_INTERRUPT, wanted)?;
+                self.write(regs::REG_INTERRUPT, wanted)?;
                 return Ok(());
             }
             let now = self.host.now_us();
@@ -327,8 +400,8 @@ impl<H: SdhciHost> Engine<H> {
             inhibit |= regs::STATUS_DAT_INHIBIT;
         }
         self.wait_clear(regs::REG_STATUS, inhibit)?;
-        self.host.write32(regs::REG_INTERRUPT, regs::INT_ALL)?;
-        self.host.write32(regs::REG_ARG1, arg)?;
+        self.write(regs::REG_INTERRUPT, regs::INT_ALL)?;
+        self.write(regs::REG_ARG1, arg)?;
         self.host.trace(
             Note::Command {
                 index: cmd.index,
@@ -342,11 +415,10 @@ impl<H: SdhciHost> Engine<H> {
         // One 32-bit write carries the transfer mode with the command: a
         // controller taking no narrower access would issue the command on a
         // write of the transfer-mode half alone.
-        self.host
-            .write32(regs::REG_CMDTM, transfer_mode | cmd.cmd_word())?;
+        self.write(regs::REG_CMDTM, transfer_mode | cmd.cmd_word())?;
         self.wait_interrupt(regs::INT_CMD_DONE)?;
 
-        let r0 = self.host.read32(regs::REG_RESP0)?;
+        let r0 = self.read(regs::REG_RESP0)?;
         self.host.trace(
             Note::Response {
                 index: cmd.index,
@@ -357,9 +429,9 @@ impl<H: SdhciHost> Engine<H> {
         if cmd.response == ResponseKind::Long {
             Ok([
                 r0,
-                self.host.read32(regs::REG_RESP1)?,
-                self.host.read32(regs::REG_RESP2)?,
-                self.host.read32(regs::REG_RESP3)?,
+                self.read(regs::REG_RESP1)?,
+                self.read(regs::REG_RESP2)?,
+                self.read(regs::REG_RESP3)?,
             ])
         } else {
             Ok([r0, 0, 0, 0])
@@ -374,6 +446,7 @@ impl<H: SdhciHost> Engine<H> {
     /// As [`Self::wait_interrupt`].
     pub fn read_block_pio(&mut self, block: &mut [u8]) -> Result<(), DriverError> {
         self.wait_interrupt(regs::INT_READ_RDY)?;
+        self.await_crossing();
         let (words, tail) = block.as_chunks_mut::<4>();
         for word in words {
             *word = self.host.read32(regs::REG_DATA)?.to_le_bytes();
@@ -393,6 +466,7 @@ impl<H: SdhciHost> Engine<H> {
     /// As [`Self::wait_interrupt`].
     pub fn write_block_pio(&mut self, block: &[u8]) -> Result<(), DriverError> {
         self.wait_interrupt(regs::INT_WRITE_RDY)?;
+        self.await_crossing();
         let (words, tail) = block.as_chunks::<4>();
         for word in words {
             self.host
@@ -413,18 +487,19 @@ impl<H: SdhciHost> Engine<H> {
     ///
     /// The register's refusal, or the reset that never completed.
     pub fn reset_controller(&mut self) -> Result<HostCaps, DriverError> {
-        self.host
-            .write32(regs::REG_CONTROL1, regs::CONTROL1_SRST_HC)?;
+        self.write(regs::REG_CONTROL1, regs::CONTROL1_SRST_HC)?;
         self.wait_clear(regs::REG_CONTROL1, regs::CONTROL1_SRST_HC)?;
+        // The SD clock stands until it is started for identification.
+        self.crossing_us = Self::crossing(self.quirks, IDENT_CLOCK_HZ);
         self.signals = 0;
         self.dma_in_flight = false;
-        let version = self.host.read32(regs::REG_SLOTISR_VER)?;
+        let version = self.read(regs::REG_SLOTISR_VER)?;
         let (caps, caps1, max_current) = match self.quirks.capabilities {
             Some(stated) => (stated.word(), 0, 0),
             None => (
-                self.host.read32(regs::REG_CAPABILITIES)?,
-                self.host.read32(regs::REG_CAPABILITIES_1)?,
-                self.host.read32(regs::REG_MAX_CURRENT)?,
+                self.read(regs::REG_CAPABILITIES)?,
+                self.read(regs::REG_CAPABILITIES_1)?,
+                self.read(regs::REG_MAX_CURRENT)?,
             ),
         };
         self.host.trace(
@@ -450,12 +525,12 @@ impl<H: SdhciHost> Engine<H> {
     ///
     /// As [`Self::set_sd_clock`].
     pub fn power_up(&mut self, clock: BaseClock) -> Result<(), DriverError> {
-        self.host.write32(
+        self.write(
             regs::REG_CONTROL0,
             regs::CONTROL0_BUS_VOLTAGE_3V3 | regs::CONTROL0_BUS_POWER,
         )?;
         self.set_sd_clock(clock, IDENT_CLOCK_HZ)?;
-        self.host.write32(regs::REG_IRPT_MASK, regs::INT_ALL)?;
+        self.write(regs::REG_IRPT_MASK, regs::INT_STATUS_ENABLE)?;
         self.set_signal_enables(regs::INT_SIGNAL_ENABLE)?;
         self.host.delay_us(CLOCK_SETTLE_US);
         Ok(())
@@ -467,13 +542,13 @@ impl<H: SdhciHost> Engine<H> {
     ///
     /// The register's refusal.
     pub fn sd_clock_enable(&mut self, on: bool) -> Result<(), DriverError> {
-        let control1 = self.host.read32(regs::REG_CONTROL1)?;
+        let control1 = self.read(regs::REG_CONTROL1)?;
         let control1 = if on {
             control1 | regs::CONTROL1_CLK_EN
         } else {
             control1 & !regs::CONTROL1_CLK_EN
         };
-        self.host.write32(regs::REG_CONTROL1, control1)
+        self.write(regs::REG_CONTROL1, control1)
     }
 
     /// Run the SD clock at the fastest rate not above `target_hz` divided from
@@ -494,7 +569,7 @@ impl<H: SdhciHost> Engine<H> {
     /// Stop the SD clock and the internal clock, as a change of divider or
     /// timing begins.
     fn stop_clocks(&mut self) -> Result<(), DriverError> {
-        self.host.write32(regs::REG_CONTROL1, 0)
+        self.write(regs::REG_CONTROL1, 0)
     }
 
     /// Program `divided`, wait for the internal clock to settle on it, and
@@ -503,10 +578,13 @@ impl<H: SdhciHost> Engine<H> {
         let control1 = divided.select
             | (DATA_TIMEOUT_VALUE << regs::CONTROL1_TIMEOUT_SHIFT)
             | regs::CONTROL1_CLK_INTLEN;
-        self.host.write32(regs::REG_CONTROL1, control1)?;
+        // Until the new clock runs, a write crosses at the slower of the two.
+        let crossing = Self::crossing(self.quirks, divided.hz);
+        self.crossing_us = self.crossing_us.max(crossing);
+        self.write(regs::REG_CONTROL1, control1)?;
         self.wait_set(regs::REG_CONTROL1, regs::CONTROL1_CLK_STABLE)?;
-        self.host
-            .write32(regs::REG_CONTROL1, control1 | regs::CONTROL1_CLK_EN)?;
+        self.write(regs::REG_CONTROL1, control1 | regs::CONTROL1_CLK_EN)?;
+        self.crossing_us = crossing;
         self.host.trace(
             Note::Clock {
                 target_hz,
@@ -539,16 +617,16 @@ impl<H: SdhciHost> Engine<H> {
         let divided =
             caps::sd_clock(clock.hz, target_hz, clock.divided).ok_or(DriverError::Unsupported)?;
         self.stop_clocks()?;
-        let control0 = self.host.read32(regs::REG_CONTROL0)? & !regs::CONTROL0_HIGH_SPEED;
+        let control0 = self.read(regs::REG_CONTROL0)? & !regs::CONTROL0_HIGH_SPEED;
         let timing = if high_speed && !self.quirks.clear_high_speed_enable {
             regs::CONTROL0_HIGH_SPEED
         } else {
             0
         };
-        self.host.write32(regs::REG_CONTROL0, control0 | timing)?;
+        self.write(regs::REG_CONTROL0, control0 | timing)?;
         if clock.divided {
-            let control2 = self.host.read32(regs::REG_CONTROL2)? & !regs::CONTROL2_UHS_MODE_MASK;
-            self.host.write32(
+            let control2 = self.read(regs::REG_CONTROL2)? & !regs::CONTROL2_UHS_MODE_MASK;
+            self.write(
                 regs::REG_CONTROL2,
                 control2 | (uhs_select << regs::CONTROL2_UHS_MODE_SHIFT),
             )?;
@@ -563,8 +641,8 @@ impl<H: SdhciHost> Engine<H> {
     ///
     /// The register's refusal.
     pub fn set_bus_width_4bit(&mut self) -> Result<(), DriverError> {
-        let control0 = self.host.read32(regs::REG_CONTROL0)?;
-        self.host.write32(
+        let control0 = self.read(regs::REG_CONTROL0)?;
+        self.write(
             regs::REG_CONTROL0,
             control0 | regs::CONTROL0_DATA_WIDTH_4BIT,
         )
@@ -576,13 +654,13 @@ impl<H: SdhciHost> Engine<H> {
     ///
     /// The register's refusal.
     pub fn select_adma2(&mut self, adma2: bool) -> Result<(), DriverError> {
-        let control0 = self.host.read32(regs::REG_CONTROL0)? & !regs::CONTROL0_DMA_SELECT_MASK;
+        let control0 = self.read(regs::REG_CONTROL0)? & !regs::CONTROL0_DMA_SELECT_MASK;
         let select = if adma2 {
             regs::CONTROL0_DMA_SELECT_ADMA2
         } else {
             0
         };
-        self.host.write32(regs::REG_CONTROL0, control0 | select)
+        self.write(regs::REG_CONTROL0, control0 | select)
     }
 
     /// The DMA staging, to fill before a transfer or read after one.
@@ -620,7 +698,7 @@ impl<H: SdhciHost> Engine<H> {
         self.host.sync_dma(DmaArea::Data, 0, len);
         // The staged descriptors and data are published before the doorbell.
         dma_wmb();
-        self.host.write32(regs::REG_ADMA_ADDR, table)
+        self.write(regs::REG_ADMA_ADDR, table)
     }
 
     /// Wait for the ADMA2 transfer of `len` bytes under way to complete,
@@ -658,8 +736,8 @@ impl<H: SdhciHost> Engine<H> {
 
     fn reset_command_and_data(&mut self) -> Result<(), DriverError> {
         let lines = regs::CONTROL1_SRST_CMD | regs::CONTROL1_SRST_DATA;
-        let control1 = self.host.read32(regs::REG_CONTROL1)?;
-        self.host.write32(regs::REG_CONTROL1, control1 | lines)?;
+        let control1 = self.read(regs::REG_CONTROL1)?;
+        self.write(regs::REG_CONTROL1, control1 | lines)?;
         self.wait_clear(regs::REG_CONTROL1, lines)
     }
 
@@ -675,7 +753,7 @@ impl<H: SdhciHost> Engine<H> {
     ///
     /// The register's refusal.
     pub fn set_signal_enables(&mut self, enables: u32) -> Result<(), DriverError> {
-        self.host.write32(regs::REG_IRPT_EN, enables)?;
+        self.write(regs::REG_IRPT_EN, enables)?;
         self.signals = enables;
         Ok(())
     }
@@ -687,7 +765,19 @@ impl<H: SdhciHost> Engine<H> {
     ///
     /// The register's refusal.
     pub fn arm_card_interrupt(&mut self) -> Result<(), DriverError> {
+        self.write(
+            regs::REG_IRPT_MASK,
+            regs::INT_STATUS_ENABLE | regs::INT_CARD,
+        )?;
         self.set_signal_enables(self.signals | regs::INT_CARD)
+    }
+
+    /// Stop signalling the card's interrupt, and clear the status the
+    /// controller latched of it: it would fire again as soon as it was armed,
+    /// serviced or not.
+    fn mask_card_interrupt(&mut self) -> Result<(), DriverError> {
+        self.set_signal_enables(self.signals & !regs::INT_CARD)?;
+        self.write(regs::REG_IRPT_MASK, regs::INT_STATUS_ENABLE)
     }
 
     /// Stop signalling the card's interrupt and forget one latched but not
@@ -698,7 +788,7 @@ impl<H: SdhciHost> Engine<H> {
     /// The register's refusal.
     pub fn disarm_card_interrupt(&mut self) -> Result<(), DriverError> {
         self.card_raised = false;
-        self.set_signal_enables(self.signals & !regs::INT_CARD)
+        self.mask_card_interrupt()
     }
 
     /// Whether the card's interrupt has fired since it was armed, reading the
@@ -712,23 +802,23 @@ impl<H: SdhciHost> Engine<H> {
     ///
     /// The register's refusal.
     pub fn take_card_interrupt(&mut self) -> Result<bool, DriverError> {
-        let status = self.host.read32(regs::REG_INTERRUPT)?;
+        let status = self.read(regs::REG_INTERRUPT)?;
         self.latch_card_interrupt(status)?;
         let stale = status & !regs::INT_CARD;
         if stale != 0 {
-            self.host.write32(regs::REG_INTERRUPT, stale)?;
+            self.write(regs::REG_INTERRUPT, stale)?;
         }
         Ok(core::mem::take(&mut self.card_raised))
     }
 
     /// Mask the card's interrupt and note it when `status` shows it asserted
-    /// while armed: it clears only once the card is serviced, so left
-    /// signalled it would hold the line.
+    /// while armed: the card asserts it until it is serviced, so left signalled
+    /// it would hold the line.
     fn latch_card_interrupt(&mut self, status: u32) -> Result<(), DriverError> {
         if status & regs::INT_CARD == 0 || self.signals & regs::INT_CARD == 0 {
             return Ok(());
         }
-        self.set_signal_enables(self.signals & !regs::INT_CARD)?;
+        self.mask_card_interrupt()?;
         self.card_raised = true;
         Ok(())
     }
@@ -741,7 +831,7 @@ impl<H: SdhciHost> Engine<H> {
     ///
     /// The register's refusal, with the host told nothing.
     pub fn idle(&mut self) -> Result<(), DriverError> {
-        self.host.write32(regs::REG_IRPT_EN, 0)?;
+        self.write(regs::REG_IRPT_EN, 0)?;
         self.host.idle();
         Ok(())
     }
@@ -754,8 +844,8 @@ impl<H: SdhciHost> Engine<H> {
     /// The register's refusal.
     pub fn active(&mut self) -> Result<(), DriverError> {
         self.host.active();
-        self.host.write32(regs::REG_INTERRUPT, regs::INT_ALL)?;
-        self.host.write32(regs::REG_IRPT_EN, self.signals)
+        self.write(regs::REG_INTERRUPT, regs::INT_ALL)?;
+        self.write(regs::REG_IRPT_EN, self.signals)
     }
 
     /// Write back the signal enables the kernel silenced.
@@ -764,7 +854,7 @@ impl<H: SdhciHost> Engine<H> {
     ///
     /// The register's refusal.
     pub fn restore_signal_enables(&mut self) -> Result<(), DriverError> {
-        self.host.write32(regs::REG_IRPT_EN, self.signals)?;
+        self.write(regs::REG_IRPT_EN, self.signals)?;
         self.host.trace(
             Note::Restored {
                 enables: self.signals,

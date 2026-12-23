@@ -37,7 +37,7 @@ say — the standing task direction supersedes that language. Changing a
 | **P15** | The headphone jack (`drivers/audio/bcm2711_pwm`, `plans/SOUND.md` SND8e) — host-proven, its shaped noise measured; its metal run measures the analogue output | in progress |
 | **P16** | The I²S interface and its codecs (`drivers/audio/bcm2711_i2s`, `pcm5102a`, `pcm5122`, `plans/SOUND.md` SND8f, SND8g) — host-proven against register models and suppliers that decode every frame; its metal run plays through a HAT of each codec | in progress |
 | **P17** | The native display engine and HDMI audio on metal (`plans/SOUND.md` SND19q): a Pi 4B with an HDMI monitor on each port, hotplugged, the desktop on both, playing through each sink | planned |
-| **P18** | Wi-Fi on metal (`plans/WIRELESS.md` W20): the SDIO host on the shared line, the CYW43455 on its pinned firmware, WPA2 and WPA3 joins with a lease, departures and rejoins, and a Pi 400's CYW43456 on WPA2 | planned |
+| **P18** | Wi-Fi on metal (`plans/WIRELESS.md` W20): the SDIO host on the shared line, the CYW43455 on its pinned firmware, WPA2 and WPA3 joins with a lease, departures and rejoins, and a Pi 400's CYW43456 on WPA2 | in progress |
 
 ---
 
@@ -2811,7 +2811,8 @@ QEMU models no SDIO radio, so the rest is metal.
 
 **Metal checklist**, on a Pi 4B, then item 6 on a Pi 400:
 
-1. The SDIO host publishes the card as `sdio:02d0:a9bf` at 50 MHz on four
+1. The SDIO host publishes the card as `sdio:02d0:a9a6` at the fastest clock
+   its base divides to within 50 MHz (41.7 MHz from 250 MHz) on four
    lines, and the radio comes up on its pinned firmware: the version is
    logged, the regulatory blob is taken, and `wifi status` shows the radio
    on at the board's address.

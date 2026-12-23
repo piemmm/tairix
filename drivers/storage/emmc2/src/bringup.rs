@@ -376,13 +376,12 @@ impl<H: SdhciHost<Record = Trace>> Emmc2<H> {
         }
         self.engine.sd_clock_enable(false)?;
         supply.set_signal_voltage(SignalVoltage::V1_8)?;
-        let control2 = self.engine.host_mut().read32(regs::REG_CONTROL2)?;
+        let control2 = self.engine.read(regs::REG_CONTROL2)?;
         self.engine
-            .host_mut()
-            .write32(regs::REG_CONTROL2, control2 | regs::CONTROL2_1V8_SIGNALLING)?;
+            .write(regs::REG_CONTROL2, control2 | regs::CONTROL2_1V8_SIGNALLING)?;
         self.engine.host_mut().delay_us(SWITCH_CLOCK_GATE_US);
         // A controller whose own regulator did not settle drops the bit.
-        if self.engine.host_mut().read32(regs::REG_CONTROL2)? & regs::CONTROL2_1V8_SIGNALLING == 0 {
+        if self.engine.read(regs::REG_CONTROL2)? & regs::CONTROL2_1V8_SIGNALLING == 0 {
             return Err(DriverError::DeviceFault);
         }
         self.engine.sd_clock_enable(true)?;
@@ -395,7 +394,7 @@ impl<H: SdhciHost<Record = Trace>> Emmc2<H> {
     }
 
     fn dat0_high(&mut self) -> Result<bool, DriverError> {
-        Ok(self.engine.host_mut().read32(regs::REG_STATUS)? & regs::STATUS_DAT0_LEVEL != 0)
+        Ok(self.engine.read(regs::REG_STATUS)? & regs::STATUS_DAT0_LEVEL != 0)
     }
 
     /// `CMD2`, `CMD3`, `CMD9`, `CMD7`, `CMD16`: take the card from `ready` to
@@ -513,18 +512,10 @@ impl<H: SdhciHost<Record = Trace>> Emmc2<H> {
             .as_deref_mut()
             .ok_or(cycle(DriverError::Unsupported))?;
         self.engine.sd_clock_enable(false).map_err(cycle)?;
+        self.engine.write(regs::REG_CONTROL0, 0).map_err(cycle)?;
+        let control2 = self.engine.read(regs::REG_CONTROL2).map_err(cycle)?;
         self.engine
-            .host_mut()
-            .write32(regs::REG_CONTROL0, 0)
-            .map_err(cycle)?;
-        let control2 = self
-            .engine
-            .host_mut()
-            .read32(regs::REG_CONTROL2)
-            .map_err(cycle)?;
-        self.engine
-            .host_mut()
-            .write32(
+            .write(
                 regs::REG_CONTROL2,
                 control2 & !(regs::CONTROL2_1V8_SIGNALLING | regs::CONTROL2_UHS_MODE_MASK),
             )

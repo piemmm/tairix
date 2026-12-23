@@ -44,6 +44,10 @@ pub struct Quirks {
     /// The High Speed enable stays clear: the controller runs the High Speed
     /// clock without it and mis-samples with it set.
     pub clear_high_speed_enable: bool,
+    /// The controller may lose a register write that reaches it within two SD
+    /// clock cycles of the last, before that one has crossed into the SD
+    /// clock's domain; the data port alone takes writes back to back.
+    pub spaced_writes: bool,
 }
 
 /// What a driver states its controller can do; its base clock comes from the

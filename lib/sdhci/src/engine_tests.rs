@@ -36,9 +36,13 @@ struct Model {
     /// DMA staging, when the host grants it.
     staging: Option<(Vec<u8>, Vec<u8>)>,
     withheld: Rc<Cell<u32>>,
-    /// The clock, in microseconds, and how far each park moves it.
+    /// The clock, in microseconds, and how far each park and each reading of
+    /// it move it.
     clock_us: Cell<u64>,
     park_us: u64,
+    read_us: u64,
+    /// When each register but the data port was reached, and whether to write.
+    reached: RefCell<Vec<(u64, bool)>>,
     /// The budget each park was given.
     budgets: RefCell<Vec<u64>>,
 }
@@ -60,10 +64,28 @@ impl Model {
     fn raise(&self, bits: u32) {
         self.regs.borrow_mut()[regs::REG_INTERRUPT / 4] |= bits;
     }
+
+    fn reach(&self, offset: usize, write: bool) {
+        if offset != regs::REG_DATA {
+            self.reached.borrow_mut().push((self.clock_us.get(), write));
+        }
+    }
+
+    /// The least time any register was reached after a write of one, since
+    /// last asked.
+    fn closest_us(&self) -> Option<u64> {
+        let reached = self.reached.take();
+        reached
+            .windows(2)
+            .filter(|pair| pair[0].1)
+            .map(|pair| pair[1].0 - pair[0].0)
+            .min()
+    }
 }
 
 impl RegisterBlock for Model {
     fn read32(&self, offset: usize) -> Result<u32, DriverError> {
+        self.reach(offset, false);
         Ok(match offset {
             regs::REG_RESP0 => self.response,
             regs::REG_DATA => self.data.borrow_mut().remove(0),
@@ -72,6 +94,7 @@ impl RegisterBlock for Model {
     }
 
     fn write32(&self, offset: usize, value: u32) -> Result<(), DriverError> {
+        self.reach(offset, true);
         self.writes.borrow_mut().push((offset, value));
         let mut regs = self.regs.borrow_mut();
         match offset {
@@ -127,7 +150,9 @@ impl SdhciHost for Model {
     }
 
     fn now_us(&mut self) -> u64 {
-        self.clock_us.get()
+        let now = self.clock_us.get();
+        self.clock_us.set(now + self.read_us);
+        now
     }
 
     fn delay_us(&mut self, _us: u32) {}
@@ -373,7 +398,7 @@ fn stated_capabilities_stand_in_for_registers_that_misstate_them() {
             high_speed: true,
             adma2: false,
         }),
-        clear_high_speed_enable: false,
+        ..Quirks::default()
     };
     let caps = Engine::new(model, BUDGET, WAIT_US, quirks)
         .reset_controller()
@@ -403,8 +428,8 @@ fn a_timing_change_stops_the_clocks_once_and_minds_the_high_speed_quirk() {
         (Quirks::default(), regs::CONTROL0_HIGH_SPEED),
         (
             Quirks {
-                capabilities: None,
                 clear_high_speed_enable: true,
+                ..Quirks::default()
             },
             0,
         ),
@@ -431,6 +456,62 @@ fn a_timing_change_stops_the_clocks_once_and_minds_the_high_speed_quirk() {
     }
 }
 
+const SPACED: Quirks = Quirks {
+    capabilities: None,
+    clear_high_speed_enable: false,
+    spaced_writes: true,
+};
+
+/// Regression: a controller that loses a write reaching it within two SD
+/// clock cycles of the last was written back to back.
+#[test]
+fn a_spaced_controller_is_reached_only_once_the_last_write_has_crossed() {
+    let base = BaseClock {
+        hz: 100_000_000,
+        divided: true,
+    };
+    let model = || Model {
+        read_us: 1,
+        ..Model::new()
+    };
+    // A reading may be a whole microsecond old, and each moves this clock by
+    // one, so a crossing of so many takes two more.
+    let crossing = |us: u64| Some(us + 2);
+    let mut engine = Engine::new(model(), BUDGET, WAIT_US, SPACED);
+    engine.reset_controller().unwrap();
+    engine.power_up(base).unwrap();
+    engine.issue(IO_RW_DIRECT, 0, 0).unwrap();
+    assert_eq!(engine.host().closest_us(), crossing(5), "at 400 kHz");
+
+    engine.set_sd_clock(base, 25_000_000).unwrap();
+    assert_eq!(
+        engine.host().closest_us(),
+        crossing(5),
+        "as slow until the new clock runs"
+    );
+    engine.issue(IO_RW_DIRECT, 0, 0).unwrap();
+    assert_eq!(engine.host().closest_us(), crossing(1), "80 ns, rounded up");
+
+    engine.set_sd_clock(base, 400_000).unwrap();
+    engine.host().reached.take();
+    engine.issue(IO_RW_DIRECT, 0, 0).unwrap();
+    assert_eq!(engine.host().closest_us(), crossing(5), "slow again");
+
+    let mut engine = Engine::new(model(), BUDGET, WAIT_US, Quirks::default());
+    engine.set_sd_clock(base, 25_000_000).unwrap();
+    assert_eq!(
+        engine.host().clock_us.get(),
+        0,
+        "no other controller waits, or reads the clock to"
+    );
+}
+
+#[test]
+fn a_crossing_is_bounded_when_the_clock_stands_still() {
+    let mut engine = Engine::new(Model::new(), BUDGET, WAIT_US, SPACED);
+    assert!(engine.issue(IO_RW_DIRECT, 0, 0).is_ok());
+}
+
 #[test]
 fn powering_up_arms_the_interrupts_it_parks_on() {
     let mut engine = Engine::new(Model::new(), BUDGET, WAIT_US, Quirks::default());
@@ -443,9 +524,33 @@ fn powering_up_arms_the_interrupts_it_parks_on() {
     assert_eq!(host.reg(regs::REG_IRPT_EN), regs::INT_SIGNAL_ENABLE);
     assert_eq!(engine.signal_enables(), regs::INT_SIGNAL_ENABLE);
     assert_eq!(
+        host.reg(regs::REG_IRPT_MASK),
+        !regs::INT_CARD,
+        "every status but the card's, which nothing has armed"
+    );
+    assert_eq!(
         host.reg(regs::REG_CONTROL0) & regs::CONTROL0_BUS_POWER,
         regs::CONTROL0_BUS_POWER
     );
+}
+
+/// Regression: only the signal of the card's interrupt was turned off, so the
+/// status the controller had latched fired again as soon as it was armed.
+#[test]
+fn masking_the_card_interrupt_clears_what_the_controller_latched() {
+    let mut engine = Engine::new(Model::new(), BUDGET, WAIT_US, Quirks::default());
+    engine.set_signal_enables(regs::INT_SIGNAL_ENABLE).unwrap();
+    let latches =
+        |engine: &Engine<Model>| engine.host().reg(regs::REG_IRPT_MASK) & regs::INT_CARD != 0;
+    engine.arm_card_interrupt().unwrap();
+    assert!(latches(&engine));
+    engine.host().raise(regs::INT_CARD);
+    assert!(engine.take_card_interrupt().unwrap());
+    assert!(!latches(&engine), "taken");
+    engine.arm_card_interrupt().unwrap();
+    assert!(latches(&engine));
+    engine.disarm_card_interrupt().unwrap();
+    assert!(!latches(&engine), "disarmed");
 }
 
 #[test]

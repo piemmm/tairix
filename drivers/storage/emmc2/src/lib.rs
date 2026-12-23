@@ -550,9 +550,7 @@ impl<H: SdhciHost<Record = Trace>> Emmc2<H> {
         out: &mut [u8],
     ) -> Result<(), DriverError> {
         let len = u32::try_from(out.len()).map_err(|_| DriverError::LengthOutOfRange)?;
-        self.engine
-            .host_mut()
-            .write32(regs::REG_BLKSIZECNT, (1 << 16) | len)?;
+        self.engine.write(regs::REG_BLKSIZECNT, (1 << 16) | len)?;
         let issued = if app {
             self.issue_app(cmd, arg, regs::TM_DAT_DIR_READ)
         } else {
@@ -608,10 +606,9 @@ impl<H: SdhciHost<Record = Trace>> Emmc2<H> {
         transfer_mode: u32,
     ) -> Result<(), DriverError> {
         self.engine
-            .host_mut()
-            .write32(regs::REG_BLKSIZECNT, (blocks << 16) | BLOCK_SIZE)?;
+            .write(regs::REG_BLKSIZECNT, (blocks << 16) | BLOCK_SIZE)?;
         if transfer_mode & regs::TM_AUTO_CMD23 == regs::TM_AUTO_CMD23 {
-            self.engine.host_mut().write32(regs::REG_ARG2, blocks)?;
+            self.engine.write(regs::REG_ARG2, blocks)?;
         }
         let status = self.engine.issue(cmd, addr, transfer_mode)?[0];
         if status & command::R1_ERRORS != 0 {

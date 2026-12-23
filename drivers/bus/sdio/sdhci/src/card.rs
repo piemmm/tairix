@@ -179,8 +179,8 @@ const CIS_FIRST: u32 = 0x1000;
 const CIS_LAST: u32 = 0x1_7FFF;
 
 /// The most tuples one CIS walk reads before it gives up on a chain that never
-/// ends: a defence, not a capacity.
-const CIS_TUPLES_MAX: usize = 64;
+/// ends: a defence, not a capacity. As many as 512 bytes of the shortest hold.
+const CIS_TUPLES_MAX: usize = 256;
 
 /// CIS tuple: nothing, a single byte.
 const TUPLE_NULL: u8 = 0x00;
@@ -203,9 +203,18 @@ pub struct Cis {
     pub max_rate: Option<u32>,
 }
 
+impl Cis {
+    /// Whether a walk of `function`'s CIS has read every tuple it looks for.
+    /// The largest block and the fastest rate come in one.
+    const fn complete(&self, function: u8) -> bool {
+        self.max_block.is_some() && (function != 0 || self.identity.is_some())
+    }
+}
+
 /// Walk the CIS at `pointer`, reading each byte through `read`, for a
 /// function's tuples when `function` is non-zero or the common ones
-/// otherwise.
+/// otherwise, until it has read each it looks for or the chain ends: most of
+/// a card's CIS is its vendor's own.
 ///
 /// # Errors
 ///
@@ -273,6 +282,9 @@ pub fn walk_cis(
                 _ => {}
             },
             _ => {}
+        }
+        if cis.complete(function) {
+            return Ok(cis);
         }
         at = body + u32::from(len);
     }

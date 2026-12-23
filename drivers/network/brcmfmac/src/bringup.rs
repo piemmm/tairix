@@ -16,12 +16,12 @@ use tairix_abi::{BootFacts, Errno};
 use crate::backplane::{Backplane, F1, F1_BLOCK, F2, F2_BLOCK};
 use crate::card::Card;
 use crate::chip::{core_id, Chip, ChipError};
-use crate::device::{optional, Device, DeviceError, Sink};
+use crate::device::{optional, Asked, Device, DeviceError, Sink};
 use crate::nvram::{self, NvramError};
-use crate::proto::{bcme, cmd, event, event_mask, pm, Event};
+use crate::proto::{cmd, event, event_mask, pm, Event};
 use crate::radio::{regulatory, Brcmf, Facts};
-use crate::sdpcm::Sdpcm;
-use crate::station::{decode_country, has_capability, IoType};
+use crate::sdpcm::{BusError, Sdpcm};
+use crate::station::{country, decode_country, has_capability, takes_scan_v2, IoType, WORLD};
 
 /// Function 1's clock and power registers, and function 0's vendor ones.
 mod reg {
@@ -129,19 +129,56 @@ pub enum Cause {
     Nvram(NvramError),
     /// The firmware refused or did not answer.
     Firmware(DeviceError),
-    /// Its regulatory blob was refused.
-    Clm,
     /// The kernel had no randomness to give.
     Randomness(Errno),
 }
 
-/// A bring-up's failure: the step, and why.
+impl Cause {
+    /// What it is called in the record of the failure.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Card(_) | Self::Chip(ChipError::Bus(_)) => "card",
+            Self::Chip(ChipError::Absent) => "no chip",
+            Self::Chip(ChipError::Unsupported { .. }) => "another chip",
+            Self::Chip(ChipError::Enumeration) => "chip enumeration",
+            Self::Chip(ChipError::MissingCore(_)) => "missing core",
+            Self::Chip(ChipError::RamSize) => "chip memory",
+            Self::ClockTimeout => "clock timeout",
+            Self::Verify => "read-back",
+            Self::Nvram(_) => "board file",
+            Self::Firmware(DeviceError::Firmware(_)) => "firmware refused",
+            Self::Firmware(DeviceError::TimedOut) => "firmware silent",
+            Self::Firmware(DeviceError::Malformed) => "malformed answer",
+            Self::Firmware(DeviceError::TooLong) => "command too long",
+            Self::Firmware(DeviceError::Bus(BusError::Card(_))) => "bus",
+            Self::Firmware(DeviceError::Bus(BusError::Halted)) => "firmware halted",
+            Self::Firmware(DeviceError::Bus(BusError::Version(_))) => "bus version",
+            Self::Randomness(_) => "randomness",
+        }
+    }
+}
+
+/// A bring-up's failure: the step, why, and what the firmware was last asked.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct BringUpError {
     /// The step that failed.
     pub step: Step,
     /// Why.
     pub cause: Cause,
+    /// The firmware's last command, once it runs.
+    pub asked: Option<Asked>,
+}
+
+impl BringUpError {
+    /// The failure of `step` for `cause`, before the firmware runs.
+    const fn new(step: Step, cause: Cause) -> Self {
+        Self {
+            step,
+            cause,
+            asked: None,
+        }
+    }
 }
 
 trait At<T> {
@@ -150,28 +187,19 @@ trait At<T> {
 
 impl<T> At<T> for Result<T, Errno> {
     fn at(self, step: Step) -> Result<T, BringUpError> {
-        self.map_err(|errno| BringUpError {
-            step,
-            cause: Cause::Card(errno),
-        })
+        self.map_err(|errno| BringUpError::new(step, Cause::Card(errno)))
     }
 }
 
 impl<T> At<T> for Result<T, ChipError> {
     fn at(self, step: Step) -> Result<T, BringUpError> {
-        self.map_err(|error| BringUpError {
-            step,
-            cause: Cause::Chip(error),
-        })
+        self.map_err(|error| BringUpError::new(step, Cause::Chip(error)))
     }
 }
 
 impl<T> At<T> for Result<T, DeviceError> {
     fn at(self, step: Step) -> Result<T, BringUpError> {
-        self.map_err(|error| BringUpError {
-            step,
-            cause: Cause::Firmware(error),
-        })
+        self.map_err(|error| BringUpError::new(step, Cause::Firmware(error)))
     }
 }
 
@@ -181,12 +209,14 @@ pub struct Up<C, D> {
     pub radio: Brcmf<C, D>,
     /// What the firmware says of itself.
     pub version: String,
+    /// What it refused that the radio does without.
+    pub refused: Vec<Refusal>,
 }
 
-/// Bring the radio on `card` up, timed by `delay`: its SDIO device id is
-/// `device`, `load` reads the firmware for the chip's revision, `fallback`
-/// draws the address it runs at if its board programmed none, called only
-/// then, and `machine` sizes what it holds for the stack.
+/// Bring the radio on `card` up, timed by `delay`: `load` reads the firmware
+/// for the chip's revision, `fallback` draws the address it runs at if its
+/// board programmed none, called only then, and `machine` sizes what it holds
+/// for the stack.
 ///
 /// # Errors
 ///
@@ -194,7 +224,6 @@ pub struct Up<C, D> {
 pub fn bring_up<C: Card, D: Delay>(
     mut card: C,
     delay: D,
-    device: u16,
     fallback: impl FnOnce() -> Result<MacAddress, Errno>,
     machine: Option<&BootFacts>,
     load: impl FnOnce(u8) -> Result<Loaded, Errno>,
@@ -204,8 +233,7 @@ pub fn bring_up<C: Card, D: Delay>(
     card.enable_function(F1, true).at(Step::Card)?;
     let mut bp = Backplane::new(card);
     alp(&mut bp, &delay)?;
-    let chip = Chip::recognise(&mut bp).at(Step::Chip)?;
-    chip.halt(&mut bp, &delay).at(Step::Chip)?;
+    let chip = Chip::recognise(&mut bp, &delay).at(Step::Chip)?;
     let sdio = chip
         .core(core_id::SDIO_DEV)
         .ok_or(ChipError::MissingCore(core_id::SDIO_DEV))
@@ -223,23 +251,29 @@ pub fn bring_up<C: Card, D: Delay>(
     bp.write32(chip.pmu + reg::PMU_CONTROL, pmu | 0x4000)
         .at(Step::Chip)?;
 
-    let loaded = load(chip.revision).map_err(|errno| BringUpError {
-        step: Step::Load,
-        cause: Cause::Card(errno),
-    })?;
-    let nvram = nvram::image(&loaded.nvram).map_err(|error| BringUpError {
-        step: Step::Load,
-        cause: Cause::Nvram(error),
-    })?;
+    let loaded =
+        load(chip.revision).map_err(|errno| BringUpError::new(Step::Load, Cause::Card(errno)))?;
+    let nvram = nvram::image(&loaded.nvram)
+        .map_err(|error| BringUpError::new(Step::Load, Cause::Nvram(error)))?;
     download(&mut bp, &delay, &chip, &loaded.image, &nvram)?;
     let bus = Sdpcm::new(sdio.base);
-    start(&mut bp, &delay, &chip, &bus, device)?;
+    start(&mut bp, &delay, &chip, &bus)?;
 
     let mut device = Device::new(bp, bus, delay);
-    let (facts, version) = settings(&mut device, sdio.revision, &loaded.clm, fallback)?;
+    let mut firmware = Settling {
+        device: &mut device,
+        refused: Vec::new(),
+    };
+    let settled = settings(&mut firmware, sdio.revision, &loaded.clm, fallback);
+    let refused = firmware.refused;
+    let (facts, version) = settled.map_err(|failure| BringUpError {
+        asked: device.asked(),
+        ..failure
+    })?;
     Ok(Up {
         radio: Brcmf::new(device, facts, machine),
         version,
+        refused,
     })
 }
 
@@ -249,10 +283,10 @@ fn alp<C: Card, D: Delay>(bp: &mut Backplane<C>, delay: &D) -> Result<(), BringU
     bp.write8(F1, reg::CHIPCLKCSR, asked).at(Step::Clock)?;
     let read = bp.read8(F1, reg::CHIPCLKCSR).at(Step::Clock)?;
     if read & !clk::AVAIL != asked {
-        return Err(BringUpError {
-            step: Step::Clock,
-            cause: Cause::Card(Errno::DeviceFault),
-        });
+        return Err(BringUpError::new(
+            Step::Clock,
+            Cause::Card(Errno::DeviceFault),
+        ));
     }
     wait_clock(bp, delay, |csr| csr & clk::AVAIL != 0)?;
     bp.write8(F1, reg::CHIPCLKCSR, clk::HW_CLKREQ_OFF | clk::FORCE_ALP)
@@ -275,10 +309,7 @@ fn wait_clock<C: Card, D: Delay>(
             return Ok(csr);
         }
         if delay.now_us() >= deadline {
-            return Err(BringUpError {
-                step: Step::Clock,
-                cause: Cause::ClockTimeout,
-            });
+            return Err(BringUpError::new(Step::Clock, Cause::ClockTimeout));
         }
         delay.delay_us(CLOCK_POLL_US);
     }
@@ -291,17 +322,7 @@ fn write_checked<C: Card>(
     at: u32,
     bytes: &[u8],
 ) -> Result<(), BringUpError> {
-    let whole = bytes.len() & !3;
-    bp.write_ram(at, &bytes[..whole]).at(Step::Download)?;
-    if whole < bytes.len() {
-        let mut tail = [0u8; 4];
-        tail[..bytes.len() - whole].copy_from_slice(&bytes[whole..]);
-        let tail_at = at
-            + u32::try_from(whole)
-                .map_err(|_| Errno::OutOfRange)
-                .at(Step::Download)?;
-        bp.write_ram(tail_at, &tail).at(Step::Download)?;
-    }
+    bp.write_ram(at, bytes).at(Step::Download)?;
     let mut back = vec![0u8; VERIFY_CHUNK.min(bytes.len())];
     for (index, chunk) in bytes.chunks(VERIFY_CHUNK).enumerate() {
         let offset = u32::try_from(index * VERIFY_CHUNK)
@@ -310,10 +331,7 @@ fn write_checked<C: Card>(
         let read = &mut back[..chunk.len()];
         bp.read_ram(at + offset, read).at(Step::Download)?;
         if read != chunk {
-            return Err(BringUpError {
-                step: Step::Download,
-                cause: Cause::Verify,
-            });
+            return Err(BringUpError::new(Step::Download, Cause::Verify));
         }
     }
     Ok(())
@@ -337,10 +355,10 @@ fn download<C: Card, D: Delay>(
         .map_err(|_| Errno::LengthOutOfRange)
         .at(Step::Download)?;
     if image.len() < 4 || image_end.saturating_add(nvram_len) > chip.ramsize {
-        return Err(BringUpError {
-            step: Step::Download,
-            cause: Cause::Card(Errno::LengthOutOfRange),
-        });
+        return Err(BringUpError::new(
+            Step::Download,
+            Cause::Card(Errno::LengthOutOfRange),
+        ));
     }
     write_checked(bp, chip.rambase, image)?;
     write_checked(bp, chip.rambase + chip.ramsize - nvram_len, nvram)?;
@@ -355,7 +373,6 @@ fn start<C: Card, D: Delay>(
     delay: &D,
     chip: &Chip,
     bus: &Sdpcm,
-    device: u16,
 ) -> Result<(), BringUpError> {
     bp.write8(F1, reg::CHIPCLKCSR, clk::HT_REQ)
         .at(Step::Start)?;
@@ -365,15 +382,12 @@ fn start<C: Card, D: Delay>(
     bus.announce(bp).at(Step::Start)?;
     bp.card().enable_function(F2, true).at(Step::Start)?;
     bus.unmask(bp).at(Step::Start)?;
-    if device == crate::SDIO_DEVICE_43455 {
-        bp.write8(F1, reg::WATERMARK, 0x60).at(Step::Start)?;
-        let control = bp.read8(F1, reg::DEVICE_CTL).at(Step::Start)?;
-        bp.write8(F1, reg::DEVICE_CTL, control | 0x10)
-            .at(Step::Start)?;
-        bp.write8(F1, reg::MESBUSYCTRL, 0xD0).at(Step::Start)?;
-    } else {
-        bp.write8(F1, reg::WATERMARK, 0x08).at(Step::Start)?;
-    }
+    // The vendor's levels for this chip's function 2 FIFO.
+    bp.write8(F1, reg::WATERMARK, 0x60).at(Step::Start)?;
+    let control = bp.read8(F1, reg::DEVICE_CTL).at(Step::Start)?;
+    bp.write8(F1, reg::DEVICE_CTL, control | 0x10)
+        .at(Step::Start)?;
+    bp.write8(F1, reg::MESBUSYCTRL, 0xD0).at(Step::Start)?;
     // The bus stays clocked while the radio runs: a chip that keeps its
     // state across sleep holds the HT clock forced, any other requests it.
     if chip.save_restore(bp).at(Step::Start)? {
@@ -398,22 +412,58 @@ impl Sink for Discard {
     fn data(&mut self, _frame: &[u8]) {}
 }
 
-/// Make the firmware's settings and read what it reports.
+/// Something the firmware refused that the radio does without, and the code it
+/// gave.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct Refusal {
+    /// What was asked.
+    pub asked: Asked,
+    /// The firmware's code.
+    pub code: i32,
+}
+
+/// The firmware being set up, and what it has refused.
+struct Settling<'d, C, D> {
+    device: &'d mut Device<C, D>,
+    refused: Vec<Refusal>,
+}
+
+impl<C: Card, D: Delay> Settling<'_, C, D> {
+    /// Ask what the radio cannot run without.
+    fn need<T>(
+        &mut self,
+        ask: impl FnOnce(&mut Device<C, D>, &mut dyn Sink) -> Result<T, DeviceError>,
+    ) -> Result<T, BringUpError> {
+        ask(self.device, &mut Discard).at(Step::Settings)
+    }
+
+    /// Ask what it can do without, noting a refusal.
+    fn want<T: Default>(
+        &mut self,
+        ask: impl FnOnce(&mut Device<C, D>, &mut dyn Sink) -> Result<T, DeviceError>,
+    ) -> Result<T, BringUpError> {
+        let answer = ask(self.device, &mut Discard);
+        if let (Err(DeviceError::Firmware(code)), Some(asked)) = (&answer, self.device.asked()) {
+            self.refused.push(Refusal { asked, code: *code });
+        }
+        optional(answer).at(Step::Settings)
+    }
+}
+
+/// Make the firmware's settings and read what it reports, what it refused of
+/// them left in `firmware`.
 fn settings<C: Card, D: Delay>(
-    device: &mut Device<C, D>,
+    firmware: &mut Settling<'_, C, D>,
     sdio_revision: u8,
     clm: &[u8],
     fallback: impl FnOnce() -> Result<MacAddress, Errno>,
 ) -> Result<(Facts, String), BringUpError> {
-    let sink = &mut Discard;
     if sdio_revision >= 12 {
-        optional(device.set_int(sink, "bus:txglomalign", 4)).at(Step::Settings)?;
+        firmware.want(|device, sink| device.set_int(sink, "bus:txglomalign", 4))?;
     } else {
-        optional(device.set_int(sink, "bus:txglom", 0)).at(Step::Settings)?;
+        firmware.want(|device, sink| device.set_int(sink, "bus:txglom", 0))?;
     }
-    let address = device
-        .get_var(sink, "cur_etheraddr", &[], 6)
-        .at(Step::Settings)?;
+    let address = firmware.need(|device, sink| device.get_var(sink, "cur_etheraddr", &[], 6))?;
     let reported = address
         .first_chunk::<6>()
         .map(|&octets| MacAddress::new(octets));
@@ -422,18 +472,16 @@ fn settings<C: Card, D: Delay>(
             address
         }
         _ => {
-            let fallback = fallback().map_err(|errno| BringUpError {
-                step: Step::Address,
-                cause: Cause::Randomness(errno),
+            let fallback = fallback()
+                .map_err(|errno| BringUpError::new(Step::Address, Cause::Randomness(errno)))?;
+            firmware.need(|device, sink| {
+                device.set_var(sink, "cur_etheraddr", fallback.as_octets(), false)
             })?;
-            device
-                .set_var(sink, "cur_etheraddr", fallback.as_octets(), false)
-                .at(Step::Settings)?;
             fallback
         }
     };
-    load_clm(device, sink, clm)?;
-    let version = device.get_var(sink, "ver", &[], 256).at(Step::Settings)?;
+    firmware.need(|device, sink| load_clm(device, sink, clm))?;
+    let version = firmware.need(|device, sink| device.get_var(sink, "ver", &[], 256))?;
     let version = String::from_utf8_lossy(
         version
             .split(|&b| b == 0 || b == b'\n')
@@ -441,51 +489,50 @@ fn settings<C: Card, D: Delay>(
             .unwrap_or_default(),
     )
     .into_owned();
-    events(device, sink).at(Step::Settings)?;
+    firmware.need(events)?;
     for (command, ms) in [
         (cmd::SET_SCAN_CHANNEL_TIME, 40),
         (cmd::SET_SCAN_UNASSOC_TIME, 40),
         (cmd::SET_SCAN_PASSIVE_TIME, 120),
     ] {
-        optional(device.command_int(sink, command, ms)).at(Step::Settings)?;
+        firmware.want(|device, sink| device.command_int(sink, command, ms))?;
     }
-    device.set_int(sink, "mpc", 1).at(Step::Settings)?;
-    optional(device.set_int(sink, "txbf", 1)).at(Step::Settings)?;
-    let io_version = device
-        .command(sink, cmd::GET_VERSION, false, &[], 4, false)
-        .at(Step::Settings)?;
+    firmware.need(|device, sink| device.set_int(sink, "mpc", 1))?;
+    firmware.want(|device, sink| device.set_int(sink, "txbf", 1))?;
+    // The stack answers for its own addresses and sums its own packets.
+    for offload in ["arp_ol", "arpoe", "ndoe", "toe"] {
+        firmware.want(|device, sink| device.set_int(sink, offload, 0))?;
+    }
+    let io_version = firmware
+        .need(|device, sink| device.command(sink, cmd::GET_VERSION, false, &[], 4, false))?;
     let io = IoType::from_version(
         io_version
             .first_chunk::<4>()
             .map_or(2, |w| u32::from_le_bytes(*w)),
     );
-    let cap = device.get_var(sink, "cap", &[], 768).at(Step::Settings)?;
-    let scan_v2 = device.get_var(sink, "scan_ver", &[], 4).is_ok();
-    device.command_int(sink, cmd::UP, 0).at(Step::Settings)?;
-    device
-        .command_int(sink, cmd::SET_PM, pm::FAST)
-        .at(Step::Settings)?;
-    optional(device.set_int(sink, "bcn_timeout", 4)).at(Step::Settings)?;
+    let cap = firmware.want(|device, sink| device.get_var(sink, "cap", &[], 768))?;
+    let scan_ver = firmware.want(|device, sink| device.get_var(sink, "scan_ver", &[], 6))?;
+    firmware.want(|device, sink| device.command_int(sink, cmd::UP, 0))?;
+    firmware.need(|device, sink| device.command_int(sink, cmd::SET_PM, pm::FAST))?;
+    firmware.want(|device, sink| device.set_int(sink, "bcn_timeout", 4))?;
     // The host roams; the firmware must not move the station under it.
-    optional(device.set_int(sink, "roam_off", 1)).at(Step::Settings)?;
-    device
-        .command_int(sink, cmd::SET_INFRA, 1)
-        .at(Step::Settings)?;
-    optional(device.command_int(sink, cmd::SET_FAKEFRAG, 1)).at(Step::Settings)?;
-    let country = device
-        .get_var(sink, "country", &[], 12)
-        .ok()
-        .and_then(|value| decode_country(&value))
-        .unwrap_or(*b"XX");
-    let channels = regulatory(device, sink, io).at(Step::Settings)?;
+    firmware.want(|device, sink| device.set_int(sink, "roam_off", 1))?;
+    firmware.need(|device, sink| device.command_int(sink, cmd::SET_INFRA, 1))?;
+    firmware.want(|device, sink| device.command_int(sink, cmd::SET_FAKEFRAG, 1))?;
+    let boot_country = firmware
+        .want(|device, sink| device.get_var(sink, "country", &[], 12))?
+        .first_chunk()
+        .copied()
+        .unwrap_or_else(|| country(WORLD));
+    let channels = firmware.need(|device, sink| regulatory(device, sink, io))?;
     let facts = Facts {
         permanent,
         io,
         sae_host: has_capability(&cap, "sae_ext"),
         mfp: has_capability(&cap, "mfp"),
-        scan_v2,
-        country,
-        boot_country: country,
+        scan_v2: takes_scan_v2(&scan_ver),
+        country: decode_country(&boot_country).unwrap_or(WORLD),
+        boot_country,
         channels,
     };
     Ok((facts, version))
@@ -496,7 +543,7 @@ fn load_clm<C: Card, D: Delay>(
     device: &mut Device<C, D>,
     sink: &mut dyn Sink,
     clm: &[u8],
-) -> Result<(), BringUpError> {
+) -> Result<(), DeviceError> {
     let count = clm.len().div_ceil(CLM_CHUNK);
     for (index, chunk) in clm.chunks(CLM_CHUNK).enumerate() {
         let mut flag = DL_HANDLER_VERSION;
@@ -512,12 +559,7 @@ fn load_clm<C: Card, D: Delay>(
         value.extend_from_slice(&u32::try_from(chunk.len()).unwrap_or(0).to_le_bytes());
         value.extend_from_slice(&0u32.to_le_bytes());
         value.extend_from_slice(chunk);
-        if device.set_var(sink, "clmload", &value, false).is_err() {
-            return Err(BringUpError {
-                step: Step::Settings,
-                cause: Cause::Clm,
-            });
-        }
+        device.set_var(sink, "clmload", &value, false)?;
     }
     Ok(())
 }
@@ -533,9 +575,7 @@ fn events<C: Card, D: Delay>(
     let mut extended = vec![1u8, 3, u8::try_from(mask.len()).unwrap_or(0), 0];
     extended.extend_from_slice(&mask);
     match device.set_var(sink, "event_msgs_ext", &extended, false) {
-        Err(DeviceError::Firmware(bcme::UNSUPPORTED)) => {
-            device.set_var(sink, "event_msgs", &mask[..16], false)
-        }
+        Err(DeviceError::Firmware(_)) => device.set_var(sink, "event_msgs", &mask[..16], false),
         other => other,
     }
 }

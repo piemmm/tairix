@@ -8453,8 +8453,8 @@ under `userland/` is inside `#[cfg(test)]`, and `lib/sysconfig` carries only
 them either.
 
 **Consequence.** The device manager's routine diagnostics — `13002`
-`NODE_UNBOUND`, `13006` `TREE_OBSERVED`, `13007` `NODE_OBSERVED` — are
-unreachable on any shipped boot. They are deliberately `Debug` (one `Info`
+`NODE_UNBOUND` for a node no bus enumerated, `13006` `TREE_OBSERVED`, `13007`
+`NODE_OBSERVED` — are unreachable on any shipped boot. They are deliberately `Debug` (one `Info`
 line per unbound node once delayed a Pi's passphrase prompt by tens of
 seconds by starving the keyboard pump), which is right; what is missing is
 the other half of that trade, a way to ask for them when diagnosing a

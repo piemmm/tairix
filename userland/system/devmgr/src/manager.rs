@@ -24,7 +24,7 @@ use tairix_util::fmt::{format_hex_u64, format_i32};
 
 use tairix_devmatch::{resolve, DriverCandidate, MatchResolution};
 
-use crate::events::{audit_node, NodeEvent};
+use crate::events::{audit_node, audit_unbound, enumerated, NodeEvent};
 
 /// Load mechanism behind the device manager.
 ///
@@ -125,12 +125,7 @@ impl<'m> DeviceManager<'m> {
             }
             match resolve(node.match_keys(), candidates) {
                 MatchResolution::Unmatched => {
-                    // Routine, high-volume case: most nodes on a real device
-                    // tree have no driver, so this is `Debug`, not `Info` — one
-                    // line per unbound node would drown the slow diagnostic
-                    // UART. Kept identical to the user-space sibling
-                    // (`crate::autoload::match_and_load`).
-                    audit_node(self.sink, NodeEvent::Unbound, Level::Debug, node.id(), &[]);
+                    audit_unbound(self.sink, node.id(), enumerated(node));
                     report.unbound += 1;
                 }
                 MatchResolution::Tie { priority } => {

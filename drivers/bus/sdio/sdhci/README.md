@@ -14,7 +14,7 @@ the card on the controller's bus and serves that card to its own driver over
   and High Speed (50 MHz) where card and controller have them.
 - **The clock**: the SD clock is divided from the clock the node links (the
   clock manager's EMMC clock on a Pi 4), the controller's own capabilities
-  figure being wrong there.
+  figure being wrong there. A linked clock left stopped ends the driver.
 - **The pins**: the image's `config.txt` routes GPIO 34–39 to the SD1
   function; the firmware leaves them inputs.
 
@@ -43,9 +43,11 @@ forgotten, the shared region wiped.
 
 Through the data port: the controller has no capability registers, and the
 driver states what it can do (`HOST_QUIRKS`) — a 1024-byte buffer and High
-Speed, with the High Speed enable kept clear, and no SDHCI DMA engine. A
-failed transfer resets the command and data lines and aborts the function's
-transfer on the card.
+Speed, with the High Speed enable kept clear, and no SDHCI DMA engine. It also
+loses a register write that reaches it within two SD clock cycles of the last,
+so the engine waits each one out: some six microseconds at the identification
+clock, one or two at speed. A failed command or transfer resets the command and
+data lines, and a failed transfer aborts the function's on the card.
 
 ## The shared line
 
@@ -57,8 +59,8 @@ back (`docs/src/security/irq.md`).
 
 ## Capabilities
 
-`CAP_MMIO_MAP`, `CAP_IRQ_BIND`, `CAP_SHM`, `CAP_IPC_BIND_PRIVILEGED`,
-`CAP_HW_EMIT`, `CAP_LOG_EMIT`.
+`CAP_MMIO_MAP`, `CAP_IRQ_BIND`, `CAP_IPC_ENDPOINT` (to ask the clock its node
+links), `CAP_SHM`, `CAP_IPC_BIND_PRIVILEGED`, `CAP_HW_EMIT`, `CAP_LOG_EMIT`.
 
 ## Load and unload
 
@@ -68,9 +70,14 @@ until the next host resets its I/O.
 
 ## Tests
 
-A register-level model of the controller with an SDIO card behind it: the
-bring-up and its refusals, register and byte and block transfers by the data
-port and the operations the commands cannot carry, function enables and block
-sizes, the CIS walk, the channel's batches and refusals, the card interrupt's
-delivery, a silence undone, and a driver's end releasing the card and wiping
-its region.
+A register-level model of the controller with an SDIO card behind it, which
+loses a write that follows the last too closely, latches the card's interrupt
+behind its status enable, and holds its command line after a failed command:
+the bring-up and its refusals, register and byte and block transfers by the
+data port and the operations the commands cannot carry, function enables and
+block sizes, the CIS walk, the channel's batches and refusals, the card
+interrupt's delivery, a silence undone, and a driver's end releasing the card
+and wiping its region.
+
+QEMU's `raspi4b` machine has the controller and no SDIO card, so the driver
+runs there as far as the card's silence; the rest is metal (`plans/PI.md` P18).

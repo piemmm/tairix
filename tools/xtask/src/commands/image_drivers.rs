@@ -1435,8 +1435,9 @@ pub fn build_gpio_bcm2835_bundle(
 /// `/System/Drivers/` store.
 ///
 /// It maps the controller's registers (`CAP_MMIO_MAP`), binds its line
-/// (`CAP_IRQ_BIND`), carves its ADMA2 staging (`CAP_MEM_DMA`), makes the
-/// region the card's channel moves data through (`CAP_SHM`), binds that
+/// (`CAP_IRQ_BIND`), asks the clock its node links for its rate
+/// (`CAP_IPC_ENDPOINT`), makes the region the card's channel moves data
+/// through (`CAP_SHM`), binds that
 /// channel restricted to its grant's holder (`CAP_IPC_BIND_PRIVILEGED`) and
 /// publishes the card's node (`CAP_HW_EMIT`). Carries
 /// `tairix_drv_bus_sdio_sdhci::BIND_KEYS`.
@@ -2256,6 +2257,9 @@ mod tests {
     use tairix_drv_network_virtio_net::VIRTIO_NET_DEVICE_ID;
     use tairix_drvhost::store::scan_store;
     use tairix_drvhost::{DriverStore, ImageSource};
+
+    use crate::commands::driver_exits::collect_manifests;
+    use crate::commands::event_ids::{blank_comments_and_strings, without_tests};
     // These tests assert through the resolved match, not the audit stream,
     // so the scan's records have nowhere to go.
     use tairix_log::DiscardSink;
@@ -2548,12 +2552,8 @@ mod tests {
                 "a bundle states its capabilities other than by its driver's list: {caps:?}"
             );
         }
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .expect("xtask sits two levels below the workspace root");
         let mut sources = Vec::new();
-        rust_sources_below(&root.join("drivers"), &mut sources);
+        rust_sources_below(&drivers_tree(), &mut sources);
         assert!(!sources.is_empty(), "the driver tree is found");
         for path in sources {
             let source = std::fs::read_to_string(&path).expect("a readable source");
@@ -2578,6 +2578,75 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The calls that reach an endpoint only its grant's holder may call,
+    /// which the kernel admits from a holder of `CAP_IPC_ENDPOINT` alone.
+    const ENDPOINT_CALLS: [&str; 5] = [
+        "RtLinkCall::new(",
+        "RtBlkCall::new(",
+        "ipc_call(",
+        "call_post(",
+        ".read_firmware(",
+    ];
+
+    /// Whether `source` calls another's endpoint outside its comments,
+    /// strings and tests.
+    fn calls_an_endpoint(source: &str) -> bool {
+        let code = without_tests(&blank_comments_and_strings(source));
+        ENDPOINT_CALLS.iter().any(|call| code.contains(call))
+    }
+
+    #[test]
+    fn an_endpoint_call_is_found_where_it_is_code() {
+        assert!(calls_an_endpoint(
+            "let c = RtLinkCall::new(link.endpoint());"
+        ));
+        assert!(calls_an_endpoint("tairix_rt::ipc_call(id, &a, &mut b)"));
+        assert!(!calls_an_endpoint("// parks in its `ipc_call(`\nfn f() {}"));
+        assert!(!calls_an_endpoint(
+            "#[cfg(test)]\nmod tests {\n    fn f() { ipc_call(1) }\n}\n"
+        ));
+    }
+
+    /// Regression: the SDIO host asked its node's clock for its rate without
+    /// requesting the capability to call it, and the kernel's refusal left the
+    /// board with no Wi-Fi.
+    #[test]
+    fn every_driver_that_calls_an_endpoint_requests_the_capability_to() {
+        let mut manifests = Vec::new();
+        collect_manifests(&drivers_tree(), &mut manifests).expect("the driver tree is read");
+        let mut callers = 0;
+        for manifest in manifests {
+            let source_dir = manifest.with_file_name("src");
+            let mut sources = Vec::new();
+            rust_sources_below(&source_dir, &mut sources);
+            let read =
+                |path: &std::path::Path| std::fs::read_to_string(path).expect("a readable source");
+            if !sources.iter().any(|path| calls_an_endpoint(&read(path))) {
+                continue;
+            }
+            callers += 1;
+            let library = read(&source_dir.join("lib.rs"));
+            let requested = library
+                .split("pub const REQUIRED_CAPABILITIES")
+                .nth(1)
+                .and_then(|rest| rest.split("];").next());
+            assert!(
+                requested.is_some_and(|list| list.contains("CapabilityId::IPC_ENDPOINT")),
+                "{} calls an endpoint its manifest requests no CAP_IPC_ENDPOINT to reach",
+                source_dir.display()
+            );
+        }
+        assert!(callers > 0, "the callers are found");
+    }
+
+    fn drivers_tree() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("xtask sits two levels below the workspace root")
+            .join("drivers")
     }
 
     fn rust_sources_below(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {

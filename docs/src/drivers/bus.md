@@ -947,9 +947,12 @@ through [`tairix-sdhci`](../lib/sdhci.md).
   controller both have them. The controller has no capability registers, so
   the driver states what it can do (`HOST_QUIRKS`): a 1024-byte buffer and
   High Speed, run with the High Speed enable clear since it mis-samples with
-  it set, and no SDHCI DMA engine. The SD clock is divided from the clock the
-  node links — the clock manager's EMMC clock on a Pi 4. The image's `config.txt` routes GPIO 34–39 to
-  the SD1 function, which the firmware leaves as inputs.
+  it set, no SDHCI DMA engine, and register writes spaced two SD clock cycles
+  apart, since it loses one that comes sooner. The SD clock is divided from the
+  clock the node links — the clock manager's EMMC clock on a Pi 4 — which the
+  driver asks for its rate, so it runs with `CAP_IPC_ENDPOINT`. The image's
+  `config.txt` routes GPIO 34–39 to the SD1 function, which the firmware leaves
+  as inputs.
 - **The card node** is published under the host's own with the card's CIS
   manufacturer codes as an SDIO match key (`HwMatchKey::sdio`), an endpoint
   from `SDIO_CARD_ENDPOINTS` bound restricted to the holder of its grant, and
@@ -967,8 +970,9 @@ through [`tairix-sdhci`](../lib/sdhci.md).
   registers (`common_write_admitted`). When the card's driver ends, every
   function and its interrupt are disabled, every block size forgotten, and
   the shared region wiped, so nothing it moved reaches the next driver.
-- **Transfers** move through the data port. A failed transfer resets the
-  command and data lines and aborts the function's transfer on the card.
+- **Transfers** move through the data port. A failed command or transfer
+  resets the command and data lines, which it would otherwise hold against the
+  next, and a failed transfer aborts the function's on the card.
 - **The line** is the EMMC2 floor's, which the kernel drives. The port states
   the write that silences this controller, so the kernel bounds how long the
   host may hold the line; the next wait is told, and the engine writes its

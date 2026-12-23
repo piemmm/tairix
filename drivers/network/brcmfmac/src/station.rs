@@ -389,20 +389,28 @@ pub fn rssi_event(low: i8, high: i8) -> [u8; 16] {
 
 /// The `country` variable's value for ISO 3166 `alpha2`.
 #[must_use]
-pub fn country(alpha2: [u8; 2]) -> [u8; 12] {
+pub fn country(alpha2: [u8; 2]) -> CountryValue {
     let mut out = [0u8; 12];
     out[..2].copy_from_slice(&alpha2);
     out[8..10].copy_from_slice(&alpha2);
     out
 }
 
-/// The country a `country` value names, or [`None`] for one malformed.
+/// The world's own rules, which name no country.
+pub const WORLD: [u8; 2] = *b"XX";
+
+/// A `country` variable's value: the country's string, its rules' revision
+/// and their own string.
+pub type CountryValue = [u8; 12];
+
+/// The country a `country` value names, or [`None`] for a value naming none:
+/// the string is the firmware's own where it is not two letters.
 #[must_use]
-pub fn decode_country(value: &[u8]) -> Option<[u8; 2]> {
-    let code = value.get(..2)?;
-    code.iter()
-        .all(u8::is_ascii_uppercase)
-        .then(|| [code[0], code[1]])
+pub fn decode_country(value: &CountryValue) -> Option<[u8; 2]> {
+    let &[first, second, 0, ..] = value else {
+        return None;
+    };
+    (first.is_ascii_uppercase() && second.is_ascii_uppercase()).then_some([first, second])
 }
 
 /// The frame control of an authentication frame.
@@ -478,13 +486,12 @@ const RX_MGMT_FIXED: usize = 16;
 /// A management frame's header.
 const MGMT_HEADER: usize = 24;
 
-/// The body of an authentication frame the firmware passed up, or [`None`]
-/// for one that is not an authentication frame.
+/// The body of the authentication frame an event carries, or [`None`] for one
+/// too short to have any. Its event says what it is and who sent it: the
+/// vendor's driver writes the frame's own header over, trusting none of it.
 #[must_use]
 pub fn auth_frame_body(data: &[u8]) -> Option<&[u8]> {
-    let frame = data.get(RX_MGMT_FIXED..)?;
-    let header = frame.get(..MGMT_HEADER)?;
-    (u16::from_le_bytes([header[0], header[1]]) & 0x00FC == FC_AUTH).then(|| &frame[MGMT_HEADER..])
+    data.get(RX_MGMT_FIXED + MGMT_HEADER..)
 }
 
 /// The association response's elements' length an `assoc_info` value
@@ -495,13 +502,17 @@ pub fn assoc_response_len(value: &[u8]) -> Option<usize> {
     usize::try_from(le32(words, 4)).ok()
 }
 
-/// The transmit and receive rates, kbit/s, a `sta_info` value reports, or
-/// [`None`] where it reports none.
+/// A rate the firmware does not know.
+const RATE_UNKNOWN: u32 = u32::MAX;
+
+/// The transmit and receive rates, kbit/s, a `sta_info` value reports, zero
+/// for one it does not know, or [`None`] where it reports none.
 #[must_use]
 pub fn sta_rates(value: &[u8]) -> Option<(u32, u32)> {
     let info = value.get(..76)?;
     let scb_stats = le32(info, 8) & 0x4000 != 0;
-    (le16(info, 0) >= 3 && scb_stats).then(|| (le32(info, 68), le32(info, 72)))
+    let known = |rate| if rate == RATE_UNKNOWN { 0 } else { rate };
+    (le16(info, 0) >= 3 && scb_stats).then(|| (known(le32(info, 68)), known(le32(info, 72))))
 }
 
 /// The most chanspecs a `chanspecs` value lists.
@@ -562,6 +573,18 @@ pub const fn reg_channel(channel: Channel, flags: ChannelFlags) -> RegChannel {
         flags,
         max_power_dbm: DEFAULT_MAX_POWER_DBM,
     }
+}
+
+/// Whether a `scan_ver` value is of the v2 scan layout: its major version
+/// where it states one, else its own.
+#[must_use]
+pub fn takes_scan_v2(value: &[u8]) -> bool {
+    let word = |at: usize| value.get(at..at + 2).map_or(0, |v| le16(v, 0));
+    let version = match word(4) {
+        0 => word(0),
+        major => major,
+    };
+    version == 2
 }
 
 /// Whether the firmware's capability string `cap` names `token` whole.

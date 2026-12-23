@@ -678,9 +678,10 @@ the driver's node settles. The device manager names a radio's interface
 
 `drivers/network/brcmfmac` drives the radio behind the Pi 4's SDIO host (see
 [the SDIO host](./bus.md#sdio-host--driversbussdiosdhci)), binding the card
-the host publishes with Broadcom's SDIO codes. The chip is `0x4345`: revision 9
-is the CYW43456 of the Pi 400 and some Compute Module 4 boards, other
-revisions from 6 the CYW43455.
+the host publishes with Broadcom's SDIO codes. The Pi 4's radio states
+`02d0:a9a6`, as other parts do, so the chip's own identity decides: `0x4345`,
+revision 9 the CYW43456 of the Pi 400 and some Compute Module 4 boards, other
+revisions from 6 the CYW43455. Any other chip is declined.
 
 - **Firmware.** The image, the board's NVRAM and the regulatory blob for each
   chip sit in the bundle's `Firmware/` beside `Run`, pinned by size and
@@ -688,12 +689,18 @@ revisions from 6 the CYW43455.
   ([A bundle's firmware](./host.md#a-bundles-firmware)); a file that is not
   the pinned one is refused.
 - **Bring-up.** The cores are found through the AXI enumeration ROM, walked
-  within the ROM's span; the ARM CR4 is held, the image and NVRAM written to
-  RAM and read back, the reset vector set and the processor started; the HT
+  within the ROM's span; the ARM CR4 is halted, and only then is its RAM sized,
+  since power-up leaves it in reset, where neither its registers nor its RAM
+  answer; the image and NVRAM are written to
+  RAM and read back in whole words, the reset vector set and the processor
+  started; the HT
   clock is held and function 2 enabled. The firmware's settings follow: the
   regulatory blob, the event mask (the extended mask, which reaches the
   external-authentication events), scan dwell times, its capabilities read
-  token by token, and firmware roaming off, since the host roams.
+  token by token, its offloads off, since the stack answers for its own
+  addresses, and firmware roaming off, since the host roams. A setting the
+  radio does without may be refused, with any code, and is recorded; a bring-up
+  that fails records the step, why, and the command or variable last asked.
 - **The bus.** SDPCM over function 2: credit from every header, two frames'
   credit kept for commands so data never holds one back, the stack's frames
   sent together, as many to one call to the card as credit and the call's
@@ -718,7 +725,8 @@ revisions from 6 the CYW43455.
   service draining the bus, the radio's own work (`Radio::serve`) reads it, so
   the service hears every event; the association's response elements are read
   back there too, never in `report`. EAPOL frames go to the wireless service
-  whatever the port; data reaches the stack only once the port is open, and
+  whatever the port; data reaches the stack only once the port is open, which
+  the firmware is told too (`SET_SCB_AUTHORIZE`), and
   nothing longer than the link's MTU at all. Closing the port drops what it
   held. Keys are installed only after every EAPOL frame sent before them has
   gone, and erased — with the firmware's echo of them — however the command

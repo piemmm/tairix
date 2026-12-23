@@ -416,11 +416,35 @@ fn the_handshake_runs_over_eapol_and_the_port_opens_on_the_host_s_word() {
         (facts.link, facts.attachment.generation, facts.attachment.to),
         (LinkState::Up, 1, attachment)
     );
+    assert_eq!(
+        rig.dongle().firmware.runs_of(cmd::SET_SCB_AUTHORIZE),
+        [AP.to_vec()],
+        "in the firmware too"
+    );
     rig.dongle().queue(2, &data(&ip));
     rig.interrupt();
     let mut stack = Stack::new(8);
     assert_eq!(stack.wake(&mut rig).received, 1);
     assert_eq!(stack.take(), [ip], "data flows once it is open");
+}
+
+#[test]
+fn a_link_that_ends_as_the_port_opens_leaves_it_shut() {
+    let mut rig = Rig::new();
+    rig.associated();
+    rig.events();
+    // The end comes ahead of the command's answer.
+    rig.dongle()
+        .queue(1, &event(code::LINK, st::SUCCESS, 0, 0, AP, &[]));
+    let opened = rig.ask(&WlanChannelRequest::OpenPort {
+        join: 4,
+        attachment: AttachedTo {
+            network: 3,
+            roam: false,
+        },
+    });
+    assert_eq!(opened, Err(Errno::Stale));
+    assert_eq!(rig.radio.device_facts().unwrap().link, LinkState::Down);
 }
 
 /// Regression: frames queued while the port was open outlived its closing,
@@ -1043,6 +1067,47 @@ fn a_country_brings_its_channel_list() {
         rig.dongle().firmware.last_set("country"),
         Some(station::country(*b"XZ").to_vec()),
         "the world setting restores the firmware's own"
+    );
+}
+
+/// Regression: the world setting named the first two letters of the firmware's
+/// own country, its rules' revision and their string lost.
+#[test]
+fn the_world_setting_restores_the_firmware_s_own_country_whole() {
+    let own = b"ALL\0\x05\0\0\0X2\0\0";
+    let mut dongle = scripted();
+    dongle.firmware.vars.insert("country".into(), own.to_vec());
+    let mut rig = Rig::with(dongle);
+    assert_eq!(rig.radio.info().country, station::WORLD);
+    rig.ask(&WlanChannelRequest::Country { alpha2: *b"GB" })
+        .unwrap();
+    rig.ask(&WlanChannelRequest::Country {
+        alpha2: station::WORLD,
+    })
+    .unwrap();
+    assert_eq!(
+        rig.dongle().firmware.last_set("country"),
+        Some(own.to_vec())
+    );
+}
+
+/// Regression: the end of the link to the network left, reported late, failed
+/// the join to the next.
+#[test]
+fn the_last_network_s_link_ending_is_not_this_one_s() {
+    let mut rig = Rig::new();
+    rig.associated();
+    rig.events();
+    let other = [0x02, 0, 0, 0, 0, 0x77];
+    rig.dongle()
+        .queue(1, &event(code::LINK, st::SUCCESS, 0, 0, other, &[]));
+    assert!(rig.interrupt().is_empty(), "another network's");
+    rig.dongle()
+        .queue(1, &event(code::LINK, st::SUCCESS, 0, 0, [0; 6], &[]));
+    let events = rig.interrupt();
+    assert!(
+        matches!(decoded(&events[0]), WlanEvent::Disassociated { .. }),
+        "one naming no AP is this one's"
     );
 }
 
