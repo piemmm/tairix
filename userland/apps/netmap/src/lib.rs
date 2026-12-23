@@ -43,8 +43,9 @@ pub use model::{
     NodeId, NodeKey, NodeKind, OsFamily, MAX_EDGES, MAX_LABEL_LEN, MAX_NODES,
 };
 pub use probe::{
-    targets, ConnectOutcome, HostReach, Probe, ProbeAction, ProbeCampaign, ProbeProfile,
-    Reachability, MAX_PROBE_TARGETS, WELL_KNOWN_PORTS,
+    Attachment, Finding, HostReach, Pass, Probe, ProbeAction, ProbeProfile, Reachability, Survey,
+    Target, Turn, Turns, ANSWER_WAIT_NS, MAX_NAMED_TARGETS, MAX_PROBE_TARGETS, REPROBE_NS,
+    RETRY_NS, WELL_KNOWN_PORTS,
 };
 pub use settings::{Posture, ProbeKey, ProbeSettings};
 pub use source::Snapshot;

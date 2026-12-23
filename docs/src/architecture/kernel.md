@@ -1140,6 +1140,23 @@ QEMU integration test (PVH direct boot via `-kernel`,
 binary as `<kernel>.serial.log` whatever the verdict, so a pass can be checked
 against the witnesses it claims rather than taken on the exit status alone.
 
+### The QEMU exit status
+
+A guest that passed ends QEMU with
+`tairix_arch_api::qemu_exit::PASS_STATUS` on every port, through whichever exit
+channel its board has: `isa-debug-exit` on x86_64, semihosting on aarch64, the
+SiFive Test device on riscv64. The runner's one decoder
+(`tairix_qemu::Outcome::from_qemu_status`) passes that status and no other.
+`0` in particular is a failure, because QEMU exits with it whenever the machine
+is reset or powered off, or QEMU itself is told to quit.
+
+A failure is reported as `fail_status(code)`: the code itself up to
+`FAIL_CODE_MAX`, one below the pass, and `255` beyond it, since the host keeps
+eight bits. `code` is a `NonZeroU16`; fixtures mint theirs with
+`tairix_itest_finisher::fail_point!`, which refuses a zero at compile time, and
+`failure_table!`, which also refuses a code that would not be reported as
+itself.
+
 ## Stage 3a (c7) — first production `KernelArch` impl
 
 `kernel/arch/x86_64::kernel_arch::X86_64Arch` (Stage 3a (c7-arch),

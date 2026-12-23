@@ -187,7 +187,7 @@ impl core::fmt::Debug for Call {
 }
 
 /// What the engine tells the service.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StationEvent {
     /// A join completed.
     Connected {
@@ -231,6 +231,16 @@ pub enum StationEvent {
     Wpa3Only {
         /// The network.
         network: NetworkKey,
+    },
+    /// The radio's association request carried another RSN element than the
+    /// join gave it.
+    RequestRewritten {
+        /// The network.
+        network: NetworkKey,
+        /// The element asked for, whole.
+        asked: Vec<u8>,
+        /// The element sent, whole.
+        sent: Vec<u8>,
     },
     /// The radio failed and is unusable until its driver restarts.
     DeviceFault {
@@ -293,6 +303,7 @@ struct Target {
     negotiated: Option<Negotiated>,
     address: MacAddress,
     private: bool,
+    /// The security elements the association request is taken to carry.
     ies: Vec<u8>,
     pmksa: bool,
 }
@@ -325,6 +336,8 @@ struct Attempt {
     started_ns: u64,
     stage: Stage,
     target: Option<Target>,
+    /// The latest handshake frame heard before the association it follows.
+    early: Option<Vec<u8>>,
 }
 
 impl Attempt {
@@ -804,7 +817,11 @@ impl Station {
             WlanEvent::ScanDone { id, status } => self.scan_done(ctx, id, status),
             WlanEvent::AuthStart { join, bssid } => self.auth_start(ctx, join, bssid),
             WlanEvent::AuthRx { join, body } => self.auth_rx(ctx.now_ns, join, body),
-            WlanEvent::Associated { join, bssid, .. } => self.associated(ctx, join, bssid),
+            WlanEvent::Associated {
+                join,
+                bssid,
+                request,
+            } => self.associated(ctx, join, bssid, request),
             WlanEvent::JoinFailed {
                 join,
                 stage,
@@ -1029,6 +1046,7 @@ impl Station {
             started_ns: now_ns,
             stage: Stage::Associating,
             target: None,
+            early: None,
         })
     }
 

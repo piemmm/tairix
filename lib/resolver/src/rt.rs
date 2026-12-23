@@ -46,7 +46,9 @@ use tairix_procinfo::IpcTransport;
 use tairix_rng::{FastRng, RandU64};
 use tairix_rt::{PrivatePort, WaitSet};
 
-use crate::{nothing, pointer_name, resolve_name, resolve_pointer, LinkLookup, ResolveError};
+use crate::{
+    nothing, pointer_name, resolve_name, resolve_pointer, LinkLookup, ResolveError, TargetFailure,
+};
 
 /// How long a lookup the link answers waits for its first answer: the
 /// question's first transmission and the one a second later (RFC 6762 §5.2),
@@ -237,15 +239,39 @@ impl RtDnsTransport {
         pointer_name(&self.resolve_reverse(address).ok()?)
     }
 
-    /// Resolve a command-line host operand to one address over this
-    /// transport, reusing its bound delivery port and open sockets.
+    /// Resolve a host operand to one address over this transport, reusing its
+    /// bound delivery port and open sockets.
     ///
-    /// The literal-first, family-preference policy itself is the shared
-    /// [`crate::resolve_host`]; this only supplies the query.
-    pub fn host_address(&mut self, host: &str, family: Option<NetAddrFamily>) -> Option<IpAddr> {
-        let mut query = |name: &str, record: LookupType| self.resolve(name, record).ok();
-        crate::resolve_host(host, family, &mut query)
+    /// The policy itself is the shared [`crate::resolve_host`]; this only
+    /// supplies the queries and asks the stack what it can reach.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::resolve_host`].
+    pub fn host_address(
+        &mut self,
+        host: &str,
+        family: Option<NetAddrFamily>,
+    ) -> Result<IpAddr, TargetFailure> {
+        let deliver = self.sockets.deliver.id();
+        crate::resolve_host(
+            host,
+            family,
+            &mut |name, record| self.resolve(name, record),
+            &mut |address| reaches(deliver, address),
+        )
     }
+}
+
+/// Whether the stack has a route and a source address for `address`:
+/// connecting a datagram socket asks it, and sends nothing.
+fn reaches(deliver: u64, address: IpAddr) -> bool {
+    let Ok(socket) = tairix_rt::net::socket(NetAddrFamily::of(address), deliver) else {
+        return false;
+    };
+    let reached = tairix_rt::net::connect(socket, server_socket_addr(address), None).is_ok();
+    let _ = tairix_rt::net::close(socket);
+    reached
 }
 
 impl Sockets {
@@ -367,25 +393,17 @@ pub fn reverse_name(address: IpAddr) -> Option<String> {
 ///
 /// An address literal is answered without opening a socket at all, so a
 /// literal target keeps working on a machine with no resolver configured.
-#[must_use]
-pub fn host_address(host: &str, family: Option<NetAddrFamily>) -> Option<IpAddr> {
-    if let Some(address) = crate::literal_address(host, family) {
-        return Some(address);
-    }
-    RtDnsTransport::open().ok()?.host_address(host, family)
-}
-
-/// Resolve a command-line target operand like [`host_address`], saying why
-/// when it names no address.
 ///
 /// # Errors
 ///
-/// The [`crate::TargetFailure`] the tool reports after the host it was given.
-pub fn target_address(
-    host: &str,
-    family: Option<NetAddrFamily>,
-) -> Result<IpAddr, crate::TargetFailure> {
-    host_address(host, family).ok_or_else(|| crate::target_failure(host, family))
+/// The [`TargetFailure`] the tool reports after the host it was given.
+pub fn host_address(host: &str, family: Option<NetAddrFamily>) -> Result<IpAddr, TargetFailure> {
+    if let Some(address) = crate::literal_address(host, family) {
+        return Ok(address);
+    }
+    RtDnsTransport::open()
+        .map_err(|_| TargetFailure::Unanswered)?
+        .host_address(host, family)
 }
 
 /// Turn a resolver [`IpAddr`] into the `netsock-v1` destination

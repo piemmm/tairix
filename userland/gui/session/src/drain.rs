@@ -278,8 +278,9 @@ where
     R: SeatRouter,
 {
     answered.clear();
-    // No gesture of the shell's can complete while the chain takes the stream.
-    take_pointer(seat, pointer);
+    // The chain took the pointer from the shell; only a window lent to it may
+    // hold a gesture, which the next wake carries on.
+    pointer.set_pointer_locked(false);
     let mut moved = false;
     let mut handled = false;
     let pointer_empty = loop {

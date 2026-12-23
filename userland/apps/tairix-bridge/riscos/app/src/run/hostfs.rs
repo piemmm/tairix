@@ -11,6 +11,7 @@ use tairix_abi::waitset::{WaitSetOp, WaitSourceKind};
 use tairix_abi::ProcId;
 use tairix_riscos_filing::hostfs::protocol::Refusal;
 use tairix_riscos_filing::hostfs::server::Server;
+use tairix_riscos_session::protocol::Context;
 use tairix_rt::sync::WorkerWake;
 use tairix_rt::work::Worker;
 use tairix_rt::Dir;
@@ -42,6 +43,8 @@ pub enum Job {
     Relay {
         /// Its serial.
         serial: u32,
+        /// The context it is made for.
+        context: Context,
         /// The request.
         request: Vec<u8>,
         /// The desktop's session.
@@ -64,6 +67,8 @@ pub enum Done {
     Relayed {
         /// Its serial.
         serial: u32,
+        /// The context it was made for.
+        context: Context,
         /// The reply.
         reply: Option<Vec<u8>>,
         /// The location.
@@ -79,6 +84,7 @@ fn serve(server: &mut Option<Box<Server<Dir>>>, job: &mut Job) -> Done {
     match job {
         Job::Relay {
             serial,
+            context,
             request,
             desktop,
         } => {
@@ -96,6 +102,7 @@ fn serve(server: &mut Option<Box<Server<Dir>>>, job: &mut Job) -> Done {
             });
             Done::Relayed {
                 serial: *serial,
+                context: *context,
                 reply,
                 revealed,
             }

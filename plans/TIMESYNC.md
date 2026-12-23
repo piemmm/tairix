@@ -220,7 +220,10 @@ retry-until-it-works. The reference is RFC 8633 (NTP BCP).
 - Configuration lives in `lib/sysconfig`'s `system.conf` as new `time.*` keys
   (the server list and the refresh cadence), parsed by the existing
   fail-closed engine — an unknown key is refused as it already is for `net.*`.
-  Server names resolve through `lib/resolver`.
+  Server names resolve through `lib/resolver`, once per request
+  (`ServerAddresses`): a pool rotates its members per lookup, so an address
+  kept for the boot would outlive its server. The last answer serves only
+  while no resolver answers.
 
 ### 3.1 Where the server list comes from
 

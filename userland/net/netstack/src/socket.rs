@@ -87,9 +87,9 @@ use tairix_abi::net::{
     StreamCloseReason, WatchedEndpoint, SOCKET_MAX_DATAGRAM, SOCKET_PRIVILEGED_PORT_MAX,
 };
 use tairix_abi::net_ipc::{
-    address_parts, ip_from_parts, DiscoveryPosture, NetAddrFamily, NetSockProto, NetSockState,
-    NetSocketRecord, NetStackDefenceCounters, NetworkSettings, CONNECTION_BUFFER_SHARE_DIVISOR,
-    IF_NAME_LEN,
+    address_parts, ip_from_parts, is_unicast, DiscoveryPosture, NetAddrFamily, NetSockProto,
+    NetSockState, NetSocketRecord, NetStackDefenceCounters, NetworkSettings,
+    CONNECTION_BUFFER_SHARE_DIVISOR, IF_NAME_LEN,
 };
 use tairix_abi::origin::ProcId;
 use tairix_abi::reply::write_status_reply;
@@ -818,12 +818,13 @@ impl SocketService {
             SocketRequest::SendEcho {
                 socket,
                 dest,
+                interface,
                 sequence,
                 hop_limit,
                 payload,
             } => self.send_echo(
-                interfaces, entropy, audit, owner, socket, dest, sequence, hop_limit, payload, now,
-                response,
+                interfaces, entropy, audit, owner, socket, dest, interface, sequence, hop_limit,
+                payload, now, response,
             ),
             SocketRequest::Watch {
                 owner: watched,
@@ -1046,10 +1047,16 @@ impl SocketService {
         })?;
         emit(
             audit,
-            Level::Info,
+            Level::Debug,
             events::SOCKET_OPENED,
             "socket opened",
-            &[],
+            &[
+                Field {
+                    key: "type",
+                    value: FieldValue::Str(type_name(sock_type)),
+                },
+                family_field(family),
+            ],
         );
         let len = encode_socket_reply(Ok(id), response)?;
         Ok(SocketReply {
@@ -1102,8 +1109,13 @@ impl SocketService {
         })
     }
 
-    /// Set a datagram socket's default peer, or actively open a stream
-    /// connection to `peer` over `interface` when one is named.
+    /// Set a datagram or echo socket's default peer, or actively open a
+    /// stream connection to `peer` over `interface` when one is named.
+    ///
+    /// A datagram socket's unicast peer that nothing routes to is refused, so
+    /// a connect asks whether the machine can reach an address without
+    /// sending anything there. An echo socket's is not: a probe waits for the
+    /// network to come up, and each send says whether it has.
     #[allow(
         clippy::too_many_arguments,
         reason = "the dispatcher's shared context plus the request's own fields, each used once"
@@ -1129,6 +1141,10 @@ impl SocketService {
         }
         match self.sockets[index].proto {
             Proto::Datagram(_) => {
+                let dest = ip_of(peer);
+                if is_unicast(dest) && !interfaces.reaches(dest, now) {
+                    return Err(Errno::NetworkUnreachable);
+                }
                 self.ensure_local_port(entropy, index)?;
                 if let Proto::Datagram(dg) = &mut self.sockets[index].proto {
                     dg.peer = Some(peer);
@@ -1442,7 +1458,7 @@ impl SocketService {
         self.release_holder(child, Holder::Client);
         emit(
             audit,
-            Level::Info,
+            Level::Debug,
             events::SOCKET_ACCEPTED,
             "socket connection accepted",
             &[],
@@ -1513,7 +1529,7 @@ impl SocketService {
                     watch: None,
                 })
             }
-            Err(err) => refuse(audit, "socket send refused", err),
+            Err(err) => unsent(audit, "datagram not sent", family, err),
         }
     }
 
@@ -1533,6 +1549,7 @@ impl SocketService {
         owner: ProcId,
         socket: SocketId,
         dest: Option<SocketAddr>,
+        interface: Option<[u8; IF_NAME_LEN]>,
         sequence: u16,
         hop_limit: Option<core::num::NonZeroU8>,
         payload: &[u8],
@@ -1568,7 +1585,7 @@ impl SocketService {
             hop_limit,
             payload,
         };
-        match interfaces.originate_echo(&probe, now) {
+        match interfaces.originate_echo(&probe, interface, now) {
             Ok(tx) => {
                 let len = status_reply(response)?.len;
                 Ok(SocketReply {
@@ -1577,7 +1594,7 @@ impl SocketService {
                     watch: None,
                 })
             }
-            Err(err) => refuse(audit, "socket echo refused", err),
+            Err(err) => unsent(audit, "echo request not sent", family, err),
         }
     }
 
@@ -3686,11 +3703,34 @@ const fn widen_const(bytes: usize) -> u64 {
 
 /// Audit an after-capability refusal and return it as the typed error.
 fn refuse(audit: &dyn Sink, message: &str, err: Errno) -> Result<SocketReply, Errno> {
-    emit(audit, Level::Warn, events::SOCKET_REFUSED, message, &[]);
+    emit(
+        audit,
+        Level::Warn,
+        events::SOCKET_REFUSED,
+        message,
+        &[error_field(err)],
+    );
     Err(err)
 }
 
-/// The IP address a [`SocketAddr`] denotes.
+/// Record a send the network could not carry and return it as the typed
+/// error.
+fn unsent(
+    audit: &dyn Sink,
+    message: &str,
+    family: NetAddrFamily,
+    err: Errno,
+) -> Result<SocketReply, Errno> {
+    emit(
+        audit,
+        Level::Debug,
+        events::SOCKET_UNSENT,
+        message,
+        &[family_field(family), error_field(err)],
+    );
+    Err(err)
+}
+
 /// What an ICMP error about an echo request means to the socket that sent
 /// it. A reassembly timeout is about fragments, not a probe in transit, so it
 /// is no answer to one.
@@ -3706,6 +3746,7 @@ fn echo_outcome(kind: IcmpErrorKind) -> Option<EchoOutcome> {
     }
 }
 
+/// The IP address a [`SocketAddr`] denotes.
 fn ip_of(addr: SocketAddr) -> IpAddr {
     ip_from_parts(addr.family, addr.addr)
 }
@@ -3757,6 +3798,34 @@ fn op_field(request: &SocketRequest<'_>) -> Field<'static> {
     Field {
         key: "op",
         value: FieldValue::Str(op),
+    }
+}
+
+/// The socket type's name in an audit record.
+const fn type_name(sock_type: SocketType) -> &'static str {
+    match sock_type {
+        SocketType::Datagram => "datagram",
+        SocketType::Stream => "stream",
+        SocketType::IcmpEcho => "echo",
+    }
+}
+
+/// The address family an audit record carries.
+fn family_field(family: NetAddrFamily) -> Field<'static> {
+    Field {
+        key: "family",
+        value: FieldValue::Str(match family {
+            NetAddrFamily::V4 => "ipv4",
+            NetAddrFamily::V6 => "ipv6",
+        }),
+    }
+}
+
+/// The error the caller was given, as an audit record carries it.
+fn error_field(err: Errno) -> Field<'static> {
+    Field {
+        key: "error",
+        value: FieldValue::Error(err),
     }
 }
 

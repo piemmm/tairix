@@ -329,7 +329,7 @@ counts against a reverted file before treating any as yours.
 
 The sixteen copies are gone. `tests/integration/finisher`
 (`tairix-itest-finisher`) is the runtime fixture-support seam the bare-metal
-binaries link — `no_std`, dependency-free, one function — and every fixture
+binaries link — `no_std` — and every fixture
 reports through `fail_code(base, observed)`. It is a second crate rather than
 a `harness` module because `harness` is a *build* dependency and links `std`;
 nothing it holds can reach a running test kernel. It is not in `lib/*` because
@@ -342,10 +342,8 @@ per-type conversion at the call site.
 Two properties beyond the deduplication, each with a test that fails without
 its guard:
 
-- **The composed code is never zero.** Both finishers read a zero code as
-  *success*, so a composition reaching zero would report a failing run as a
-  pass — the same class as the truncated `EXIT` decode this sweep already
-  fixed. `fail_code` floors at 1, which closes it for every *computed* code.
+- **The composed code is never zero**, which names no failure: `fail_code`
+  adds to a `NonZeroU16`.
 - **Saturation is the top of the band, not a wrap.** The pre-seam form aborted
   in debug and aliased onto a smaller assigned code in release.
 
@@ -354,18 +352,13 @@ the register decode either; see the `lib/abi` entry below.
 
 ### Done — a finisher code is a `NonZeroU16`, so no failure can report a pass
 
-`exit_failure` took a bare `u16`, and zero is each board's *success* status:
-aarch64 passes the code as the semihosting `SYS_EXIT` subcode, riscv64 packs it
-into the `sifive_test` high half, and both exit QEMU with status 0 — which the
-runner reads as `Outcome::Pass`. The finisher whose whole job is reporting
-failure failed **open** on one input.
-
-The chosen shape is the unrepresentable one: `exit_failure(NonZeroU16)` on both
-boards, `fail_word(NonZeroU16)`, and `fail_code` returning `NonZeroU16` from a
-`NonZeroU16` base. The substitution alternative — mapping zero onto a reserved
-code inside each board — was rejected: it catches the typo at run time instead
-of build time, and it reports a code the fixture did not assign, which is the
-aliasing this sweep already fixed once in `fail_code`'s saturation.
+`exit_failure(NonZeroU16)` on aarch64 and riscv64, and `fail_code` returning a
+`NonZeroU16` from a `NonZeroU16` base. Mapping zero onto a reserved code inside
+each board was rejected: it catches the typo at run time instead of build time,
+and it reports a code the fixture did not assign, which is the aliasing
+`fail_code`'s saturation exists to avoid. What status each code, and a pass,
+ends QEMU with is one definition in `tairix_arch_api::qemu_exit`
+(`docs/src/architecture/kernel.md`, *The QEMU exit status*).
 
 Fixtures mint their codes through `tairix_itest_finisher::fail_point!(n)`, a new
 sibling of `fail_code` in the same crate. It is a macro rather than a `const fn`
@@ -380,27 +373,23 @@ untouched.
 Four guards, each probed by removing it:
 
 - **`fail_point!(0)`** is `error[E0080]: evaluation panicked: a zero finisher
-  code reports a failing run as a pass`.
+  code names no failure`.
 - **`exit_failure(0)`** is `error[E0308] … expected NonZero<u16>, found
   integer`, on both boards.
-- **riscv64's encoding** is covered by
-  `no_reportable_code_exits_with_the_pass_status`, which walks the whole
-  `1..=0xFFFF` domain and asserts the status QEMU will report is never zero.
-  Widening `fail_word` back to `u16` (which widens the loop to `0..=`) fails it
-  on the first iteration.
+- **The status of every code** is covered by
+  `no_failure_reads_as_a_pass_or_as_a_machine_that_went_away`, which walks the
+  whole `1..=0xFFFF` domain and asserts the status is neither the pass's nor
+  QEMU's own zero.
 - **`fail_code`'s floor is now its return type**, not a `.max(1)` a later edit
   could drop; `NonZeroU16::saturating_add` carries it. Reverting the pre-change
   `u16` shape and deleting the `.max(1)` fails
-  `the_composed_code_is_never_the_success_status`.
+  `the_composed_code_is_never_zero`.
 
 Two things a later reviewer should not re-litigate:
 
 - **aarch64 gets no encoding test, deliberately.** Its `SYS_EXIT` subcode *is*
-  the host exit status, so the only thing a host test could assert is that a
-  `NonZeroU16` is non-zero — a test of `core`, not of this code. The type is the
-  whole guard there, which is what the module doc now says; riscv64 has a real
-  encoding (`fail_word`) and therefore a real test. Adding an `exit_subcode`
-  wrapper for symmetry would be a helper around `u64::from(code.get())`.
+  the host exit status, so the shared `fail_status` test covers it; riscv64
+  packs the status into the device's word (`status_word`) and tests that.
 - **The `_program` fixtures' `FAIL_*` constants are `i32` process exit codes,
   not finisher codes**, and stay untouched. Both families live under
   `tests/integration` with the same naming, so a tree-wide rewrite of

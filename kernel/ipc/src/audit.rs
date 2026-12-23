@@ -44,11 +44,12 @@
 //! | 3046 | Error | `CALL_POST_TO_CLOSED_ENDPOINT`| A post raced with destruction and lost. |
 //! | 3047 | Debug | `CALL_QUEUE_FULL`             | A post was refused because its caller already had the endpoint's depth of calls waiting on the server. `Debug` for the same reason as `MAILBOX_FULL` (3014): a busy server is a routine resource condition, not an authorisation decision. |
 //! | 3048 | Debug | `CALL_REPLIED`                | A server delivered a reply to an in-flight call. Recorded at `Debug` for the same reason as `CALL_POSTED` (3043): routine high-throughput RPC completion. Its denial (3049) stays at `Error`. |
-//! | 3049 | Error | `CALL_REPLY_DENIED`           | A reply was refused. The `reason` field discriminates: `oversize_reply` (the server exceeded `max_reply`) or `unknown_ticket` (no such in-flight call — it timed out, was cancelled, or the ticket is forged). |
+//! | 3049 | Error | `CALL_REPLY_DENIED`           | A reply was refused. The `reason` field discriminates: `oversize_reply` (the server exceeded `max_reply`) or `unknown_ticket` (no call ever posted here bore the ticket). |
 //! | 3053 | Warn  | `CALL_TIMED_OUT`              | An in-flight call's deadline elapsed before the server replied; the ticket is retired and a late reply is refused. Recorded because the caller's own failure may be handled silently — for an in-kernel caller (the filesystem's block path) this is the only trace that a device missed its budget. |
 //! | 3050 | Error | `CALL_ENDPOINT_REGISTER_DENIED` | A registry bind was refused because the `EndpointId` was already bound (the created endpoint is dropped; mirrors `PORT_REGISTER_DENIED`, 3004). |
 //! | 3051 | Info  | `CALL_POSTER_VANISHED`        | A caller task exited with calls still in flight on this endpoint; the kernel cancelled them (queued requests dropped before service, in-service tickets retired so the server's reply fails closed, unclaimed replies discarded). |
 //! | 3052 | Info  | `CALL_ENDPOINT_GRANTS_REVOKED` | A destroyed endpoint's delegated per-endpoint grants were revoked. |
+//! | 3054 | Debug | `CALL_REPLY_LATE`             | A reply named a call no longer in service: it timed out (3053), its caller exited (3051) or withdrew it, or it was already answered. Refused, and nothing is lost by it: a caller ending while it is served is an ordinary race. |
 //! | 3060 | Error | `PAYLOAD_ALLOC_FAILED`        | The kernel heap could not hold the wiped-on-drop copy of a port send, call post, or reply, so the transfer failed closed. |
 //! | 3061 | Debug | `IPC_SENDER_LIMIT_REACHED`    | A send or post was refused `LimitExceeded`: it would carry its sender past its own `ipc-queue-bytes` limit, its lane's growth included, or the caller already holds `IPC_SENDER_DEPTH_MAX` answers it has not collected. |
 //!
@@ -153,8 +154,16 @@ pub enum AuditEvent {
     CallQueueFull,
     /// A server delivered a reply to an in-flight call.
     CallReplied,
-    /// A reply was refused (unknown ticket, or reply exceeded `max_reply`).
+    /// A reply was refused: it exceeded `max_reply`, or no call ever posted
+    /// here bore its ticket.
     CallReplyDenied,
+    /// A reply was refused because its call is no longer in service.
+    ///
+    /// A caller may end, withdraw its call, or run out of time while the
+    /// server works on it, and each of those is recorded as itself
+    /// ([`Self::CallPosterVanished`], [`Self::CallTimedOut`]). The answer
+    /// that then finds nobody is recorded at `Debug`.
+    CallReplyLate,
     /// A registry bind was refused: the id was already bound, or the registry
     /// could not keep the binding.
     CallEndpointRegisterDenied,
@@ -242,6 +251,7 @@ impl AuditEvent {
             Self::CallPosterVanished => 3051,
             Self::CallEndpointGrantsRevoked => 3052,
             Self::CallTimedOut => 3053,
+            Self::CallReplyLate => 3054,
             Self::PayloadAllocFailed => 3060,
             Self::IpcSenderLimitReached => 3061,
         })
@@ -296,6 +306,7 @@ impl AuditEvent {
             Self::MessageDelivered
             | Self::CallPosted
             | Self::CallReplied
+            | Self::CallReplyLate
             | Self::MailboxFull
             | Self::CallQueueFull
             | Self::IpcSenderLimitReached => Level::Debug,
@@ -357,6 +368,7 @@ impl AuditEvent {
             Self::CallQueueFull => "ipc call queue full",
             Self::CallReplied => "ipc call replied",
             Self::CallReplyDenied => "ipc call reply denied",
+            Self::CallReplyLate => "ipc call reply arrived after the call ended",
             Self::CallEndpointRegisterDenied => "ipc call endpoint registration denied",
             Self::CallPosterVanished => "ipc calls cancelled, poster exited",
             Self::CallEndpointGrantsRevoked => "ipc call endpoint grants revoked",
@@ -520,6 +532,7 @@ mod tests {
         assert_eq!(AuditEvent::CallPosterVanished.id(), EventId(3051));
         assert_eq!(AuditEvent::CallEndpointGrantsRevoked.id(), EventId(3052));
         assert_eq!(AuditEvent::CallTimedOut.id(), EventId(3053));
+        assert_eq!(AuditEvent::CallReplyLate.id(), EventId(3054));
         assert_eq!(AuditEvent::IpcSenderLimitReached.id(), EventId(3061));
     }
 
@@ -563,6 +576,7 @@ mod tests {
             AuditEvent::CallPosterVanished,
             AuditEvent::CallEndpointGrantsRevoked,
             AuditEvent::CallTimedOut,
+            AuditEvent::CallReplyLate,
             AuditEvent::PayloadAllocFailed,
             AuditEvent::IpcSenderLimitReached,
         ] {
@@ -604,6 +618,7 @@ mod tests {
         assert_eq!(AuditEvent::MessageDelivered.level(), Level::Debug);
         assert_eq!(AuditEvent::CallPosted.level(), Level::Debug);
         assert_eq!(AuditEvent::CallReplied.level(), Level::Debug);
+        assert_eq!(AuditEvent::CallReplyLate.level(), Level::Debug);
         assert!(AuditEvent::MessageDelivered.level() < Level::Info);
         assert!(AuditEvent::CallPosted.level() < Level::Info);
         assert!(AuditEvent::CallReplied.level() < Level::Info);

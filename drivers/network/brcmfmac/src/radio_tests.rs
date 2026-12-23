@@ -186,11 +186,11 @@ impl Rig {
         self.dongle()
             .firmware
             .vars
-            .insert("assoc_info".into(), [0, 0, 0, 0, 4, 0, 0, 0].to_vec());
-        self.dongle()
-            .firmware
-            .vars
-            .insert("assoc_resp_ies".into(), vec![1, 2, 0x82, 0x84, 9, 9]);
+            .insert("assoc_info".into(), [8, 0, 0, 0, 4, 0, 0, 0].to_vec());
+        self.dongle().firmware.vars.insert(
+            "assoc_req_ies".into(),
+            vec![1, 2, 0x82, 0x84, 48, 2, 1, 0, 9, 9],
+        );
         self.hook(alloc::boxed::Box::new(|command| {
             if command.name.as_deref() == Some("join") {
                 vec![(1, event(code::SET_SSID, st::SUCCESS, 0, 0, AP, &[]))]
@@ -319,12 +319,13 @@ fn a_wpa2_join_sets_its_security_and_reports_the_association() {
         .iter()
         .filter(|c| c.cmd == SET_VAR)
         .filter_map(|c| c.name.as_deref())
-        .filter(|name| ["wsec", "mfp"].contains(name))
+        .skip_while(|name| !["wpa_auth", "wpaie"].contains(name))
         .collect();
     assert_eq!(
         order,
-        ["wsec", "mfp"],
-        "the ciphers before protection, which they would reset"
+        ["wpa_auth", "auth", "wsec", "mfp", "sup_wpa", "wpaie", "join"],
+        "the ciphers before protection, which they would reset, and the \
+         element once every setting it describes stands"
     );
     let events = rig.events();
     assert_eq!(
@@ -332,9 +333,50 @@ fn a_wpa2_join_sets_its_security_and_reports_the_association() {
         WlanEvent::Associated {
             join: 4,
             bssid: MacAddress::new(AP),
-            ies: &[1, 2, 0x82, 0x84]
+            request: &[1, 2, 0x82, 0x84, 48, 2, 1, 0]
         }
     );
+}
+
+/// What of its request an association is reported with, the firmware
+/// answering `info` and `elements` of it, or refusing one it is not given.
+fn request_reported(info: Option<Vec<u8>>, elements: Option<Vec<u8>>) -> Vec<u8> {
+    let mut rig = Rig::new();
+    rig.associated();
+    let firmware = &mut rig.dongle().firmware;
+    for (name, value) in [("assoc_info", info), ("assoc_req_ies", elements)] {
+        if let Some(value) = value {
+            firmware.vars.insert(name.into(), value);
+        } else {
+            firmware.refuse_vars.insert(name.into(), bcme::UNSUPPORTED);
+        }
+    }
+    let events = rig.events();
+    let WlanEvent::Associated {
+        join: 4, request, ..
+    } = decoded(&events[0])
+    else {
+        panic!("the association is reported: {events:?}");
+    };
+    request.to_vec()
+}
+
+#[test]
+fn an_association_is_reported_whatever_the_firmware_says_of_its_request() {
+    let rsne = vec![48, 2, 1, 0];
+    let length = |len: u32| Some(len.to_le_bytes().repeat(2));
+    assert_eq!(request_reported(length(4), Some(rsne.clone())), rsne);
+    assert_eq!(request_reported(length(2), Some(rsne.clone())), rsne[..2]);
+    let long = vec![7; MAX_ASSOC_IES];
+    assert_eq!(request_reported(length(4096), Some(long.clone())), long);
+    for (info, elements) in [
+        (None, Some(rsne.clone())),
+        (Some(vec![4, 0]), Some(rsne.clone())),
+        (length(0), Some(rsne)),
+        (length(4), None),
+    ] {
+        assert!(request_reported(info, elements).is_empty());
+    }
 }
 
 #[test]

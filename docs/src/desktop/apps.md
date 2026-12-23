@@ -157,8 +157,10 @@ every event pays the widest event's width — a path is far wider than one.
   `HandOverTarget::Application` hands
   an application folder over, and `HandOverTarget::RegisteredDocument` a
   document with the registry key of the claimant to boot first; the desktop
-  opens what each boots off its loop, starts the handler where none runs,
-  answers `Started`, and holds the group until the handler can take it.
+  opens what each boots off its loop, starts the handler where none runs —
+  with `OPEN_TARGETS_ROLE_ARG`, so one that knows it opens no window of its own
+  over what the user ran — answers `Started`, and holds the group until the
+  handler can take it.
 - A **path** confers no access. The application opens it under its own
   authority, exactly as it would a path in its own argument list — which is
   why `files.app` puts every open target through the very same

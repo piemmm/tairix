@@ -2,21 +2,14 @@
 //!
 //! Writing a single byte to I/O port `0xf4` (configured via `-device
 //! isa-debug-exit,iobase=0xf4,iosize=0x4`) causes QEMU to exit with status
-//! `(byte << 1) | 1`. The host-side [`tairix_qemu`][crate-runner] crate
-//! decodes that status back into Pass/Fail. The byte values here therefore
-//! must stay in sync with `tools/qemu/src/lib.rs` — they're duplicated as a
-//! pair of `const u8`s on each side rather than shared through a common
-//! crate so that the kernel side of the contract has zero dependencies
-//! beyond `core` and `core::arch`.
-//!
-//! [crate-runner]: ../../../tools/qemu/src/lib.rs
+//! `(byte << 1) | 1`, which the runner (`tools/qemu`) holds to
+//! [`tairix_arch_api::qemu_exit::PASS_STATUS`].
 
-/// Byte value reported on a successful test. Must match
-/// `tairix_qemu::SUCCESS_EXIT_CODE`.
-pub const SUCCESS: u8 = 0x10;
+/// Byte value reported on a successful test: the one that ends QEMU with
+/// [`tairix_arch_api::qemu_exit::PASS_STATUS`].
+pub const SUCCESS: u8 = tairix_arch_api::qemu_exit::PASS_STATUS >> 1;
 
-/// Byte value reported on a failed test. Must match
-/// `tairix_qemu::FAILURE_EXIT_CODE`.
+/// Byte value reported on a failed test.
 pub const FAILURE: u8 = 0x11;
 
 /// I/O port the `isa-debug-exit` device listens on.
@@ -81,13 +74,20 @@ fn halt_forever() -> ! {
 mod tests {
     use super::*;
 
+    /// The status QEMU derives from `byte`.
+    fn status(byte: u8) -> u8 {
+        (byte << 1) | 1
+    }
+
     #[test]
-    fn success_byte_matches_runner() {
-        // Belt-and-braces cross-check: the host runner's value lives in
-        // `tools/qemu/src/lib.rs`. The charter forbids duplication
-        // without a tie-down; this test is that tie-down.
-        assert_eq!(SUCCESS, 0x10);
-        assert_eq!(FAILURE, 0x11);
+    fn only_the_success_byte_ends_qemu_with_the_pass_status() {
+        assert_eq!(status(SUCCESS), tairix_arch_api::qemu_exit::PASS_STATUS);
+        assert_ne!(status(FAILURE), tairix_arch_api::qemu_exit::PASS_STATUS);
+    }
+
+    /// The port the runner's `-device isa-debug-exit` gives it.
+    #[test]
+    fn the_port_is_the_runners() {
         assert_eq!(PORT, 0xf4);
     }
 }

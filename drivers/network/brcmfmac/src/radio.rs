@@ -23,7 +23,7 @@ use tairix_abi::driver::wlan_channel::{
 use tairix_abi::wlan::{Akm, AkmSet, BandSet, Channel, Cipher, CipherSet, Ssid};
 use tairix_abi::{BootFacts, DriverError, Errno};
 use tairix_util::secret::wipe;
-use tairix_wlan::ie::{self, elements};
+use tairix_wlan::ie;
 use tairix_wlanchan::backlog::{holding, Backlog};
 use tairix_wlanchan::{Radio, Reports};
 
@@ -32,10 +32,10 @@ use crate::device::{optional, Device, DeviceError, Sink};
 use crate::hold::Held;
 use crate::proto::{bcme, cmd, event, pm, status, Event, FLAG_LINK};
 use crate::station::{
-    self, assoc_response_len, auth_frame, auth_frame_body, auth_request, auth_status,
-    channel_flags, channels, chanspec, decode_chanspec, escan, escan_result, escan_sync,
-    reg_channel, rssi_event, scb_val, security, sta_rates, wsec_key, CountryValue, Heard, IoType,
-    CHANSPECS_LEN, WSEC_KEY_LEN,
+    self, assoc_request_len, auth_frame, auth_frame_body, auth_request, auth_status, channel_flags,
+    channels, chanspec, decode_chanspec, escan, escan_result, escan_sync, reg_channel, rssi_event,
+    scb_val, security, sta_rates, wsec_key, CountryValue, Heard, IoType, CHANSPECS_LEN,
+    WSEC_KEY_LEN,
 };
 
 /// The largest frame on the link, its Ethernet header included.
@@ -97,7 +97,7 @@ enum Stage {
     Authenticating,
     /// The firmware joins.
     Associating,
-    /// Associated, its elements not yet read.
+    /// Associated, what its request carried not yet read.
     Associated,
     /// Associated and reported.
     Reported,
@@ -133,7 +133,7 @@ enum Note {
     Associated {
         join: u32,
         bssid: [u8; 6],
-        ies: Vec<u8>,
+        request: Vec<u8>,
     },
     JoinFailed {
         join: u32,
@@ -591,22 +591,22 @@ impl<C: Card, D: Delay> Brcmf<C, D> {
             .ok_or(Errno::Stale)
     }
 
-    /// Read what a fresh association left: its response's elements, which
-    /// the service is told of with the association.
+    /// Read what a fresh association left: the elements its request carried,
+    /// which the service is told of with the association.
     fn settle(&mut self) {
         let Some(join) = self.link.join.filter(|j| j.stage == Stage::Associated) else {
             return;
         };
-        let ies = self
+        let request = self
             .firmware(|device, link| {
                 let info = device.get_var(link, "assoc_info", &[], 512)?;
-                let len = assoc_response_len(&info).unwrap_or(0).min(MAX_ASSOC_IES);
+                let len = assoc_request_len(&info).unwrap_or(0).min(MAX_ASSOC_IES);
                 if len == 0 {
                     return Ok(Vec::new());
                 }
-                let mut ies = device.get_var(link, "assoc_resp_ies", &[], MAX_ASSOC_IES)?;
-                ies.truncate(len);
-                Ok(ies)
+                let mut request = device.get_var(link, "assoc_req_ies", &[], MAX_ASSOC_IES)?;
+                request.truncate(len);
+                Ok(request)
             })
             .unwrap_or_default();
         if let Some(current) = self.link.join.as_mut().filter(|j| j.id == join.id) {
@@ -614,7 +614,7 @@ impl<C: Card, D: Delay> Brcmf<C, D> {
             self.link.note(Note::Associated {
                 join: join.id,
                 bssid: join.bssid,
-                ies,
+                request,
             });
         }
     }
@@ -797,15 +797,6 @@ impl<C: Card, D: Delay> Radio for Brcmf<C, D> {
         }
         let settings = security(join.akm, join.pairwise, join.group, join.mfp, &join.auth)?;
         self.set_address(join.address.unwrap_or(self.facts.permanent))?;
-        let rsne = elements(join.ies)
-            .map_while(Result::ok)
-            .find(|element| element.id == ie::id::RSN)
-            .map_or(&[][..], |element| element.raw);
-        if rsne.is_empty() {
-            self.firmware(|device, link| optional(device.set_var(link, "wpaie", &[], false)))?;
-        } else {
-            self.set_var("wpaie", rsne)?;
-        }
         self.set_int("wpa_auth", settings.wpa_auth)?;
         self.set_int("auth", settings.auth)?;
         self.set_int("wsec", settings.wsec)?;
@@ -815,6 +806,13 @@ impl<C: Card, D: Delay> Radio for Brcmf<C, D> {
             return Err(Errno::NotSupported);
         }
         self.firmware(|device, link| optional(device.set_int(link, "sup_wpa", 0)))?;
+        // Last: the element describes these settings, so they are in force
+        // before the firmware is given it.
+        if let Some(rsne) = ie::first(join.ies, ie::id::RSN) {
+            self.set_var("wpaie", rsne.raw)?;
+        } else {
+            self.firmware(|device, link| optional(device.set_var(link, "wpaie", &[], false)))?;
+        }
         let value = station::join(
             &join.ssid,
             *join.bssid.as_octets(),
@@ -1101,10 +1099,14 @@ fn event_of(note: &Note) -> WlanEvent<'_> {
             bssid: MacAddress::new(*bssid),
         },
         Note::AuthRx { join, body } => WlanEvent::AuthRx { join: *join, body },
-        Note::Associated { join, bssid, ies } => WlanEvent::Associated {
+        Note::Associated {
+            join,
+            bssid,
+            request,
+        } => WlanEvent::Associated {
             join: *join,
             bssid: MacAddress::new(*bssid),
-            ies,
+            request,
         },
         Note::JoinFailed {
             join,

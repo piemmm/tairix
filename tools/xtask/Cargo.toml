@@ -455,6 +455,9 @@ tairix-riscos-arm = { path = "../../userland/apps/tairix-bridge/riscos/arm", ver
 # The FPA harness reads packed decimal and weighs values through the
 # library the FPA itself rounds with.
 tairix-softfloat = { path = "../../lib/softfloat", version = "=0.0.0" }
+# TAIRiX Bridge's front end: its vertical opens a machine's window from the
+# icon-bar menu the front end itself declares.
+tairix-riscos-app = { path = "../../userland/apps/tairix-bridge/riscos/app", version = "=0.0.0" }
 # TAIRiX Bridge's corpus format, and the BASIC tokeniser its reference
 # harness is written with.
 tairix-riscos-kernel = { path = "../../userland/apps/tairix-bridge/riscos/kernel", version = "=0.0.0" }

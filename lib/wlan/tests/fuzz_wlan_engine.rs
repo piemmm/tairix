@@ -29,7 +29,7 @@ use tairix_abi::{CapabilitySummary, Origin, ProcId, TrustDomain};
 use tairix_fuzzseed::Prng;
 use tairix_test_wlanap::authenticator::{Authenticator, AuthenticatorConfig};
 use tairix_test_wlanap::beacon::{self, ApSecurity};
-use tairix_test_wlanap::radio::{radio_info, SimAp, SimRadio, GROUPS};
+use tairix_test_wlanap::radio::{radio_info, HandshakeFault, RequestRsne, SimAp, SimRadio, GROUPS};
 use tairix_test_wlanap::sae::Responder;
 use tairix_test_wlanap::Stream;
 use tairix_wlan::bss::Bss;
@@ -283,6 +283,15 @@ impl Rig {
             .with(DeviceFeatures::SIGNAL_THRESHOLDS);
         let mut server = WlanChannelServer::default();
         let mut radio = SimRadio::new(radio_info(features), vec![ap, other], rng.next_u64());
+        radio.handshake_fault = (rng.below(2) == 0).then_some(HandshakeFault::FirstEarly);
+        radio.request_rsne = match rng.below(4) {
+            0 => RequestRsne::Untold,
+            1 => RequestRsne::Carried,
+            _ => {
+                let rsne = beacon::rsne(ApSecurity::Wpa2).expect("a secured AP's RSNE");
+                RequestRsne::Replaced(mutated(&rsne, rng))
+            }
+        };
         let mut reply = vec![0u8; WLAN_CHANNEL_MAX_REPLY];
         let mut attach = [0u8; WLAN_CHANNEL_MAX_REQUEST];
         let notify_endpoint = wlan_notify_endpoint_for(wland().pid(), 0).expect("a slot");

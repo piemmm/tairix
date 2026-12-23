@@ -9,10 +9,16 @@ fn the_default_posture_is_polite() {
 
 #[test]
 fn each_posture_resolves_to_its_preset() {
-    assert_eq!(Posture::Passive.profile(), ProbeProfile::PASSIVE);
-    assert_eq!(Posture::Polite.profile(), ProbeProfile::POLITE);
-    assert_eq!(Posture::Thorough.profile(), ProbeProfile::THOROUGH);
-    assert!(!Posture::Passive.profile().probe, "passive sends nothing");
+    assert_eq!(Posture::Passive.profile(), None, "passive sends nothing");
+    assert_eq!(Posture::Polite.profile(), Some(ProbeProfile::POLITE));
+    assert_eq!(Posture::Thorough.profile(), Some(ProbeProfile::THOROUGH));
+}
+
+/// An administrator's *Off* that cannot be read back must not turn into
+/// probing.
+#[test]
+fn a_store_that_cannot_be_read_sends_nothing() {
+    assert_eq!(ProbeSettings::UNREADABLE.posture.profile(), None);
 }
 
 #[test]

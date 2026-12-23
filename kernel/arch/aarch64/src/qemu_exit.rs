@@ -10,21 +10,9 @@
 //! The [`SYS_EXIT`] (`0x18`) operation takes a two-word block
 //! `{ reason, subcode }`. When `reason ==`
 //! [`ADP_STOPPED_APPLICATION_EXIT`] QEMU exits the host process with
-//! `subcode` as its status. So:
-//!
-//! * `exit_success` passes `subcode == 0`, exiting QEMU with status
-//!   `0` — which the host runner treats as success (the same zero-is-pass
-//!   convention as riscv64's `SiFive` Test finisher, and the inverse of
-//!   x86_64's non-zero `isa-debug-exit`).
-//! * `exit_failure` passes [`fail_subcode`]`(code)`, exiting with that.
-//!
-//! The subcode *is* the host exit status, of which the host keeps eight
-//! bits, so `fail_subcode` saturates a code above them: passed through,
-//! code 256 would exit with the zero status the runner reads as a pass.
-//!
-//! The operation/reason constants must stay in step with
-//! `tools/qemu/src/aarch64.rs` (which decodes the exit status); the
-//! `constants_match_runner` unit test is that tie-down.
+//! `subcode` as its status: `PASS_STATUS` from `exit_success`, and
+//! `fail_status` of the code from `exit_failure`, both of
+//! [`tairix_arch_api::qemu_exit`].
 
 /// Semihosting operation number for `SYS_EXIT` (ARM DUI 0203).
 pub const SYS_EXIT: u64 = 0x18;
@@ -34,43 +22,29 @@ pub const SYS_EXIT: u64 = 0x18;
 /// status (ARM DUI 0203 §5.5.2).
 pub const ADP_STOPPED_APPLICATION_EXIT: u64 = 0x2_0026;
 
-/// QEMU host-process exit status produced by `exit_success`. Unlike
-/// x86_64's `isa-debug-exit`, the semihosting finisher reports success
-/// as a plain zero exit status. Must match
-/// `tairix_qemu::aarch64::SUCCESS_EXIT_STATUS`.
-pub const SUCCESS_EXIT_STATUS: i32 = 0;
-
 /// Tell QEMU the test passed and **never return**.
 ///
-/// Issues `SYS_EXIT` with subcode `0`, then parks the CPU. The park is
-/// unreachable under QEMU (the call terminates the process) but is the
-/// correct conservative behaviour on hardware without a semihosting
-/// host.
+/// The park after the call is unreachable under QEMU (the call terminates the
+/// process) but is the correct conservative behaviour on hardware without a
+/// semihosting host.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub fn exit_success() -> ! {
     // SAFETY: the documented QEMU semihosting contract; the park
     // afterwards is unreachable on QEMU but a defence-in-depth
     // termination path on bare metal.
-    unsafe { semihosting_exit(0) }
-}
-
-/// The `SYS_EXIT` subcode reporting failure `code`: the code itself while
-/// the host's eight-bit exit status can carry it, else that status's top.
-#[must_use]
-pub fn fail_subcode(code: core::num::NonZeroU16) -> u64 {
-    u64::from(code.get().min(u16::from(u8::MAX)))
+    unsafe { semihosting_exit(tairix_arch_api::qemu_exit::PASS_STATUS) }
 }
 
 /// Tell QEMU the test failed with `code` and **never return**.
 ///
-/// See [`exit_success`]; this differs only in the non-zero subcode.
+/// See [`exit_success`]; this differs only in the status.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub fn exit_failure(code: core::num::NonZeroU16) -> ! {
     // SAFETY: identical to `exit_success`; see that function.
-    unsafe { semihosting_exit(fail_subcode(code)) }
+    unsafe { semihosting_exit(tairix_arch_api::qemu_exit::fail_status(code)) }
 }
 
-/// Issue the `SYS_EXIT` semihosting call with `subcode`, then park.
+/// Issue the `SYS_EXIT` semihosting call with `status`, then park.
 ///
 /// # Safety
 ///
@@ -78,8 +52,8 @@ pub fn exit_failure(code: core::num::NonZeroU16) -> ! {
 /// with semihosting enabled; the `HLT #0xF000` instruction is otherwise
 /// an undefined-instruction trap.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-unsafe fn semihosting_exit(subcode: u64) -> ! {
-    let block: [u64; 2] = [ADP_STOPPED_APPLICATION_EXIT, subcode];
+unsafe fn semihosting_exit(status: u8) -> ! {
+    let block: [u64; 2] = [ADP_STOPPED_APPLICATION_EXIT, u64::from(status)];
     // SAFETY: `block` is a live two-word parameter block; its pointer is
     // passed in `x1` and the operation number in `x0`, per the AArch64
     // semihosting calling convention. QEMU reads the block and exits, so
@@ -97,39 +71,6 @@ unsafe fn semihosting_exit(subcode: u64) -> ! {
         // architectural side effects; looping defends against a wake-up.
         unsafe {
             core::arch::asm!("wfi", options(nostack, preserves_flags));
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn constants_match_runner() {
-        // The host runner's values live in `tools/qemu/src/aarch64.rs`;
-        // this is the tie-down for the duplicated set.
-        assert_eq!(SYS_EXIT, 0x18);
-        assert_eq!(ADP_STOPPED_APPLICATION_EXIT, 0x2_0026);
-        assert_eq!(SUCCESS_EXIT_STATUS, 0);
-    }
-
-    /// The host keeps the low eight bits of the subcode, so no failure may
-    /// leave them zero. Regression: code 256 exited with the pass status.
-    #[test]
-    fn no_failure_code_exits_with_the_pass_status() {
-        for raw in 1..=u16::MAX {
-            let subcode = fail_subcode(core::num::NonZeroU16::new(raw).unwrap());
-            assert_ne!(
-                subcode & 0xFF,
-                0,
-                "code {raw} would exit QEMU with status 0"
-            );
-            let carried = u64::from(raw).min(0xFF);
-            assert_eq!(
-                subcode, carried,
-                "an in-band code passes through, others saturate"
-            );
         }
     }
 }

@@ -248,6 +248,10 @@ fn the_rule_tables_are_well_formed() {
             PORTS[index + 1..].iter().all(|(other, _)| other != port),
             "{port} is listed twice"
         );
+        assert!(
+            crate::probe::WELL_KNOWN_PORTS.contains(port),
+            "nothing checks {port}, so its rule can never speak"
+        );
     }
 }
 

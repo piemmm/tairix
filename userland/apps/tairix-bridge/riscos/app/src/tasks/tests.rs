@@ -108,7 +108,7 @@ fn a_guest_s_text_is_spelt_in_risc_os_latin_1() {
 fn a_task_s_memory_owes_its_row_alone() {
     let themes = ThemeRegistry::with_builtins();
     let theme = themes.active();
-    let mut tasks = Tasks::new(Kind::Shared, 1 << 20, true);
+    let mut tasks = Tasks::new((Kind::Shared, 1), 1 << 20, true);
     tasks.launched(task(1, "Run A"));
     tasks.launched(task(2, "Run B"));
     let (width, height) = tasks.extent(Scale::ONE, theme);
@@ -136,7 +136,7 @@ fn a_command_line_is_shown_as_latin_1_held_to_what_may_be_drawn() {
 
 #[test]
 fn tasks_come_and_go_with_their_memory_and_pausing() {
-    let mut tasks = Tasks::new(Kind::Shared, 64 << 20, true);
+    let mut tasks = Tasks::new((Kind::Shared, 1), 64 << 20, true);
     tasks.launched(task(1, "BASIC"));
     tasks.launched(task(2, "Run Transfer:$.1.Game"));
     tasks.own(2, 1 << 20, 80 << 10);
@@ -157,7 +157,7 @@ fn tasks_come_and_go_with_their_memory_and_pausing() {
 
 #[test]
 fn a_task_whose_program_shows_its_hourglass_is_busy_until_it_ends() {
-    let mut tasks = Tasks::new(Kind::Shared, 64 << 20, true);
+    let mut tasks = Tasks::new((Kind::Shared, 1), 64 << 20, true);
     tasks.launched(task(1, "BASIC"));
     tasks.launched(task(2, "Run Transfer:$.Game"));
     assert!(!tasks.any_busy());
@@ -182,7 +182,7 @@ fn a_task_whose_program_shows_its_hourglass_is_busy_until_it_ends() {
 fn the_newest_notes_are_kept_and_the_window_stops_growing() {
     let themes = ThemeRegistry::with_builtins();
     let looks = (Scale::ONE, themes.active());
-    let mut tasks = Tasks::new(Kind::Shared, 64 << 20, true);
+    let mut tasks = Tasks::new((Kind::Shared, 1), 64 << 20, true);
     for index in 0..NOTES_MOST {
         tasks.note(format!("note {index}"));
     }
@@ -199,7 +199,7 @@ fn the_newest_notes_are_kept_and_the_window_stops_growing() {
 
 #[test]
 fn the_boot_s_first_failures_are_said_and_the_rest_counted_once_it_ends() {
-    let mut tasks = Tasks::new(Kind::Shared, 64 << 20, true);
+    let mut tasks = Tasks::new((Kind::Shared, 1), 64 << 20, true);
     for index in 0..BOOT_SAID_MOST + 3 {
         tasks.boot_failed(&format!("Obey {index}"), "File not found");
     }
@@ -218,7 +218,7 @@ fn the_boot_s_first_failures_are_said_and_the_rest_counted_once_it_ends() {
     tasks.boot_ended();
     assert_eq!(tasks.notes.len(), BOOT_SAID_MOST + 1, "said once");
 
-    let mut quiet = Tasks::new(Kind::Isolated, 32 << 20, false);
+    let mut quiet = Tasks::new((Kind::Isolated, 1), 32 << 20, false);
     quiet.boot_failed("Obey", "Bad command");
     quiet.boot_ended();
     assert_eq!(quiet.notes.len(), 1, "nothing more to count");
@@ -226,7 +226,7 @@ fn the_boot_s_first_failures_are_said_and_the_rest_counted_once_it_ends() {
 
 #[test]
 fn the_shared_areas_are_stated_once_told_beside_the_ram() {
-    let mut tasks = Tasks::new(Kind::Isolated, 32 << 20, false);
+    let mut tasks = Tasks::new((Kind::Isolated, 1), 32 << 20, false);
     assert_eq!(tasks.facts().len(), 1, "the RAM alone");
     tasks.shared(Shared {
         system_heap: 32 << 10,
@@ -241,12 +241,12 @@ fn the_shared_areas_are_stated_once_told_beside_the_ram() {
     assert_eq!(facts.len(), 8);
     assert_eq!(facts[0], ("RAM", size(32 << 20)));
     assert_eq!(facts[7], ("Free", size(30 << 20)));
-    assert_eq!(tasks.title(), "TAIRiX Bridge — isolated session");
+    assert_eq!(tasks.title(), "TAIRiX Bridge — Machine 1, isolated session");
 }
 
 #[test]
 fn the_shared_session_command_is_offered_only_where_allowed() {
-    let mut tasks = Tasks::new(Kind::Shared, 64 << 20, true);
+    let mut tasks = Tasks::new((Kind::Shared, 1), 64 << 20, true);
     assert!(labels(&tasks).contains(&String::from("Run in Shared Session…")));
     tasks.offer_shared(false);
     assert!(!labels(&tasks).contains(&String::from("Run in Shared Session…")));
@@ -254,7 +254,7 @@ fn the_shared_session_command_is_offered_only_where_allowed() {
 
 #[test]
 fn a_machine_mode_session_offers_no_other_program_to_run() {
-    let tasks = Tasks::new(Kind::Machine(Machine::Archimedes), 4 << 20, false);
+    let tasks = Tasks::new((Kind::Machine(Machine::Archimedes), 1), 4 << 20, false);
     let labels = labels(&tasks);
     assert!(!labels.contains(&String::from("Run…")), "{labels:?}");
     assert!(labels.contains(&String::from("Quit")));
@@ -263,7 +263,7 @@ fn a_machine_mode_session_offers_no_other_program_to_run() {
 
 #[test]
 fn a_task_is_chosen_by_its_row_and_pausing_and_quitting_act_on_it() {
-    let mut tasks = Tasks::new(Kind::Shared, 64 << 20, true);
+    let mut tasks = Tasks::new((Kind::Shared, 1), 64 << 20, true);
     tasks.launched(task(1, "BASIC"));
     tasks.launched(task(2, "Run Transfer:$.1.Game"));
     assert!(!enabled(&tasks, Act::Quit), "no task chosen");
@@ -284,7 +284,7 @@ fn a_task_is_chosen_by_its_row_and_pausing_and_quitting_act_on_it() {
 
 #[test]
 fn a_wimp_task_is_shown_by_its_name_and_asked_to_quit_before_it_is_ended() {
-    let mut tasks = Tasks::new(Kind::Shared, 64 << 20, true);
+    let mut tasks = Tasks::new((Kind::Shared, 1), 64 << 20, true);
     tasks.launched(task(1, "Run HostFS:$.!SciCalc"));
     tasks.named(1, Some(String::from("SciCalc")));
     choose(&mut tasks, 0);
@@ -311,7 +311,7 @@ fn a_wimp_task_is_shown_by_its_name_and_asked_to_quit_before_it_is_ended() {
 
 #[test]
 fn the_window_s_own_commands_ask_their_way() {
-    let mut tasks = Tasks::new(Kind::Shared, 64 << 20, true);
+    let mut tasks = Tasks::new((Kind::Shared, 1), 64 << 20, true);
     for (act, command) in [
         (Act::Run, Command::Run),
         (Act::RunShared, Command::RunShared),
@@ -323,7 +323,7 @@ fn the_window_s_own_commands_ask_their_way() {
 
 #[test]
 fn many_tasks_are_scrolled_to() {
-    let mut tasks = Tasks::new(Kind::Shared, 64 << 20, true);
+    let mut tasks = Tasks::new((Kind::Shared, 1), 64 << 20, true);
     for context in 1..=20 {
         tasks.launched(task(context, "BASIC"));
     }
@@ -346,4 +346,34 @@ fn many_tasks_are_scrolled_to() {
         tasks.ended(context);
     }
     assert_eq!(tasks.top, 0);
+}
+
+/// The icon-bar menu's row for a machine says which it is and what it runs,
+/// whole within a row whatever its programs are called.
+#[test]
+fn a_machine_is_listed_by_its_number_and_what_it_runs() {
+    let mut tasks = Tasks::new((Kind::Shared, 3), 64 << 20, true);
+    assert_eq!(tasks.listed_as(36), "Machine 3");
+    tasks.launched(task(1, "Run HostFS::!Zarch.$.!Zarch.!Run"));
+    assert_eq!(tasks.listed_as(36), "Machine 3: !Zarch");
+    tasks.launched(task(2, "Run HostFS::Transfer.$.hello"));
+    assert_eq!(tasks.listed_as(36), "Machine 3: !Zarch, +1");
+    tasks.named(1, Some("Scientific Calculator Plus".to_string()));
+    assert_eq!(
+        tasks.listed_as(36),
+        "Machine 3: Scientific Calcula\u{2026}, +1"
+    );
+    assert_eq!(tasks.listed_as(36).len(), 36);
+    tasks.ended(1);
+    assert_eq!(tasks.listed_as(36), "Machine 3: hello");
+    assert_eq!(tasks.listed_as(5), "Ma\u{2026}");
+}
+
+#[test]
+fn a_machine_takes_the_lowest_number_free() {
+    let free = |taken: &[u32]| free_number(taken.len(), |number| taken.contains(&number));
+    assert_eq!(free(&[]), 1);
+    assert_eq!(free(&[1, 2, 4]), 3);
+    assert_eq!(free(&[2]), 1);
+    assert_eq!(free(&[2, 1]), 3);
 }

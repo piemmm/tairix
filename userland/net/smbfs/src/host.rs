@@ -15,6 +15,7 @@ use tairix_abi::time::Time64;
 use tairix_abi::{Errno, ProcId};
 use tairix_collections::{Key, SlotKey};
 use tairix_procinfo::ConfigReading;
+use tairix_resolver::TargetFailure;
 use tairix_sandbox::session::{SessionDescriptors, SessionTransport};
 
 /// One connection's name, as the front's connection table issued it: a slot
@@ -216,6 +217,15 @@ pub enum Unresolved {
     NoSuchHost,
     /// No answer could be had.
     Unanswered,
+}
+
+impl From<TargetFailure> for Unresolved {
+    fn from(failure: TargetFailure) -> Self {
+        match failure {
+            TargetFailure::Unanswered => Self::Unanswered,
+            TargetFailure::Unknown | TargetFailure::FamilyMismatch => Self::NoSuchHost,
+        }
+    }
 }
 
 /// A resolver's answer: the address, or why there is none.

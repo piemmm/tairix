@@ -2323,13 +2323,15 @@ impl<T: WindowTransport> WindowClient<T> {
     }
 
     /// Ask for this application's own documents folder, the one its signed
-    /// manifest names, answered to window `window_id` with a
+    /// manifest names, answered to the application with a
     /// [`WindowEvent::DocumentsFolder`] carrying the one-shot `fd_redeem`
     /// handle of the folder, writable and confined beneath itself, or a
     /// [`WindowEvent::DocumentsFolderRefused`] naming why not. The session's
     /// refusal to start arrives as an [`EventError::Refused`]:
-    /// [`Errno::PermissionDenied`] for a manifest that names none, and
-    /// [`Errno::LimitExceeded`] while one is still owed.
+    /// [`Errno::PermissionDenied`] for a manifest that names none,
+    /// [`Errno::LimitExceeded`] while one is still owed, and
+    /// [`Errno::NotFound`] with neither an icon-bar slot nor a window for the
+    /// answer to come to.
     ///
     /// # Errors
     ///
@@ -2337,11 +2339,11 @@ impl<T: WindowTransport> WindowClient<T> {
     ///
     /// [`WindowEvent::DocumentsFolder`]: tairix_abi::window_ipc::WindowEvent::DocumentsFolder
     /// [`WindowEvent::DocumentsFolderRefused`]: tairix_abi::window_ipc::WindowEvent::DocumentsFolderRefused
-    pub fn request_documents_folder(&mut self, window_id: u64) -> Result<(), Errno> {
+    pub fn request_documents_folder(&mut self) -> Result<(), Errno> {
         self.post_own(
-            window_id,
+            0,
             PostedRequest::DocumentsFolder,
-            &WindowRequest::RequestDocumentsFolder { window_id },
+            &WindowRequest::RequestDocumentsFolder,
             Carried::Nothing,
         )
     }

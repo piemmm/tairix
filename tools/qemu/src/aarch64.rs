@@ -23,12 +23,8 @@
 //!
 //! # Result protocol
 //!
-//! The kernel reports its result through ARM semihosting (`SYS_EXIT`):
-//! a success exit makes QEMU exit with status `0`
-//! ([`SUCCESS_EXIT_STATUS`]); any other status is a failure. This
-//! matches riscv64's zero-is-pass convention and is the inverse of
-//! x86_64's `isa-debug-exit` (where success is a *non-zero* status), so
-//! the decode is per-arch — see [`outcome_from_status`].
+//! The kernel reports its result through ARM semihosting (`SYS_EXIT`), whose
+//! subcode is QEMU's exit status: see [`crate::Outcome::from_qemu_status`].
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -36,7 +32,7 @@ use std::process::Command;
 
 use crate::{
     net_device_arg, netdev_arg, rtc_base_args, Board, DmaTranslation, InterruptControllers,
-    Outcome, SessionKind, Spec,
+    SessionKind, Spec,
 };
 
 /// Default guest RAM size in mebibytes for an aarch64 QEMU integration
@@ -97,26 +93,6 @@ pub const fn cpu(board: Board) -> &'static str {
     match board.cpu {
         Some(cpu) => cpu,
         None => CPU,
-    }
-}
-
-/// QEMU host-process exit status the semihosting `SYS_EXIT` success path
-/// produces. Like riscv64's `SiFive` Test finisher, success is a plain
-/// zero exit status (unlike x86_64's `isa-debug-exit`).
-pub const SUCCESS_EXIT_STATUS: i32 = 0;
-
-/// Decode a QEMU exit status under the ARM semihosting `SYS_EXIT`
-/// protocol.
-///
-/// Returns [`Outcome::Pass`] iff `status == SUCCESS_EXIT_STATUS` (`0`).
-/// Every other status is treated as [`Outcome::Fail`]. Both carry the
-/// captured serial log.
-#[must_use]
-pub fn outcome_from_status(status: i32, serial: String) -> Outcome {
-    if status == SUCCESS_EXIT_STATUS {
-        Outcome::Pass { serial }
-    } else {
-        Outcome::Fail { status, serial }
     }
 }
 
@@ -393,26 +369,6 @@ mod tests {
     #[test]
     fn default_ram_matches_the_other_ports_for_one_mental_model() {
         assert_eq!(DEFAULT_RAM_MIB, crate::riscv64::DEFAULT_RAM_MIB);
-    }
-
-    #[test]
-    fn pass_is_zero_exit_status() {
-        assert_eq!(SUCCESS_EXIT_STATUS, 0);
-        assert!(matches!(
-            outcome_from_status(0, String::new()),
-            Outcome::Pass { .. }
-        ));
-    }
-
-    #[test]
-    fn non_zero_exit_status_is_fail_with_serial() {
-        match outcome_from_status(7, "log".into()) {
-            Outcome::Fail { status, serial } => {
-                assert_eq!(status, 7);
-                assert_eq!(serial, "log");
-            }
-            other => panic!("expected Fail, got {other:?}"),
-        }
     }
 
     #[test]

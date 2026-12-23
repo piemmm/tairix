@@ -59,8 +59,8 @@ pub struct AuthenticatorConfig {
     pub ap_rsne: Vec<u8>,
     /// The AP's whole RSNXE, as beaconed.
     pub ap_rsnxe: Option<Vec<u8>>,
-    /// The station's elements its association request carried, which
-    /// message 2 must repeat.
+    /// The station's RSNE and RSNXE as its association request carried them,
+    /// which message 2 must repeat.
     pub sta_ies: Vec<u8>,
 }
 

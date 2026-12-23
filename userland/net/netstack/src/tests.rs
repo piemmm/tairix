@@ -37,7 +37,7 @@ use tairix_abi::{
     CapabilityId, CapabilitySummary, DriverError, Duration64, Errno, Origin, ProcId, TrustDomain,
 };
 use tairix_fuzzseed::meter::metered;
-use tairix_log::{Event, EventId, Level, Sink};
+use tairix_log::{Event, EventId, FieldValue, Level, Sink};
 use tairix_net::addr::{IpAddr, Ipv4Addr, Ipv6Addr};
 use tairix_net::icmp::IcmpErrorKind;
 use tairix_net::iface::eui64_interface_id;
@@ -435,15 +435,20 @@ impl Net for LinkNet {
     }
 }
 
+/// A stack managing no interface yet.
+fn empty_stack() -> Netstack {
+    Netstack::new(
+        test_random_factory(),
+        test_dhcp_rng_factory(),
+        test_flow_key(),
+    )
+}
+
 /// The network notice's count moves once for each change to what an
 /// interface reports, and never for a pass that changed nothing.
 #[test]
 fn the_interface_state_publication_counts_each_change_once() {
-    let mut stack = Netstack::new(
-        test_random_factory(),
-        test_dhcp_rng_factory(),
-        test_flow_key(),
-    );
+    let mut stack = empty_stack();
     stack
         .add_interface(name("eth0"), facts(MAC_A), 0, t(0))
         .expect("add interface");
@@ -720,11 +725,7 @@ fn recorded_up(stack: &Netstack, iface: &str) -> bool {
 /// unchanged report changes nothing.
 #[test]
 fn a_plain_interfaces_pump_follows_its_device_link() {
-    let mut stack = Netstack::new(
-        test_random_factory(),
-        test_dhcp_rng_factory(),
-        test_flow_key(),
-    );
+    let mut stack = empty_stack();
     stack
         .add_interface(name("eth0"), facts(MAC_A), 0, t(0))
         .expect("add interface");
@@ -925,11 +926,7 @@ fn a_returned_device_detaches_the_stack_until_it_rejoins() {
 /// A stack over one plain interface, `eth0`, on `fs`'s device, pumped past
 /// its link-local address's duplicate check.
 fn followed(fs: &mut LocalFrameService<'_, LinkNet>) -> Netstack {
-    let mut stack = Netstack::new(
-        test_random_factory(),
-        test_dhcp_rng_factory(),
-        test_flow_key(),
-    );
+    let mut stack = empty_stack();
     let facts = fs.net().device_facts().expect("facts");
     stack
         .add_interface(name("eth0"), facts, 0, t(0))
@@ -1236,11 +1233,7 @@ fn a_device_whose_driver_chose_its_address_is_known_by_its_place() {
         permanent: address,
         ..facts(MAC_A)
     };
-    let mut stack = Netstack::new(
-        test_random_factory(),
-        test_dhcp_rng_factory(),
-        test_flow_key(),
-    );
+    let mut stack = empty_stack();
     stack
         .add_interface(name("eth0"), with(chosen(1)), 0x2000, t(0))
         .expect("add interface");
@@ -1382,12 +1375,15 @@ fn a_devices_missed_frames_are_counted_dropped_across_its_restarts() {
 /// Records every event it receives so tests can assert on audit output.
 struct RecordingSink {
     events: RefCell<Vec<(Level, EventId)>>,
+    /// Every error a record carried, oldest first.
+    errors: RefCell<Vec<Errno>>,
 }
 
 impl RecordingSink {
     fn new() -> Self {
         Self {
             events: RefCell::new(Vec::new()),
+            errors: RefCell::new(Vec::new()),
         }
     }
 
@@ -1399,6 +1395,11 @@ impl RecordingSink {
 impl Sink for RecordingSink {
     fn write_event(&self, event: &Event<'_>) {
         self.events.borrow_mut().push((event.level, event.id));
+        for field in event.fields {
+            if let FieldValue::Error(error) = field.value {
+                self.errors.borrow_mut().push(error);
+            }
+        }
     }
 }
 
@@ -1445,11 +1446,7 @@ fn broker() -> Caller {
 
 /// A `Netstack` managing one Ethernet interface named `wan`.
 fn managed_stack() -> Netstack {
-    let mut stack = Netstack::new(
-        test_random_factory(),
-        test_dhcp_rng_factory(),
-        test_flow_key(),
-    );
+    let mut stack = empty_stack();
     stack
         .add_interface(name("wan"), facts(MAC_A), 0, t(0))
         .expect("add interface");
@@ -2989,6 +2986,171 @@ fn connected_echo_socket(svc: &mut SocketService, stack: &mut Netstack) -> (Sock
     (id, identifier)
 }
 
+/// A program that opens sockets, and probes what nothing routes to, is told
+/// so itself: neither is worth a record to whoever reads the log.
+#[test]
+fn opening_and_an_unroutable_probe_write_no_record() {
+    let mut svc = socket_service();
+    let mut stack = routed_stack();
+    let sink = RecordingSink::new();
+    let mut ent = seeded_entropy();
+    let mut reply = [0u8; 64];
+    let open = encode_request(&SocketRequest::Socket {
+        family: NetAddrFamily::V4,
+        sock_type: SocketType::IcmpEcho,
+        deliver_port: 0x6000,
+    });
+    let mut serve = |request: &[u8], reply: &mut [u8]| {
+        svc.serve(
+            &mut stack,
+            &raw_caller(1),
+            &sink,
+            &mut ent,
+            request,
+            reply,
+            t(2),
+        )
+        .map(|served| served.len)
+    };
+    let len = serve(&open, &mut reply).expect("open");
+    let socket = decode_socket_reply(&reply[..len]).expect("id");
+    let unroutable = encode_request(&SocketRequest::SendEcho {
+        socket,
+        dest: Some(v4_addr(192, 0, 2, 9, 0)),
+        interface: None,
+        sequence: 1,
+        hop_limit: None,
+        payload: b"probe",
+    });
+    assert_eq!(
+        serve(&unroutable, &mut reply),
+        Err(Errno::NetworkUnreachable)
+    );
+    assert!(sink.ids().is_empty(), "{:?}", sink.ids());
+}
+
+/// A datagram socket's connect says whether anything reaches the peer, which
+/// is how a resolver tells a usable address from one of a family the network
+/// does not route. A multicast peer and an echo target are judged at the send.
+#[test]
+fn a_datagram_connect_is_refused_a_peer_nothing_reaches() {
+    let mut svc = socket_service();
+    let mut stack = routed_stack();
+    let sink = RecordingSink::new();
+    let mut ent = seeded_entropy();
+    let mut connect = |family, sock_type, addr: [u8; 16], port| {
+        let mut serve = |request: SocketRequest<'_>| {
+            let mut reply = [0u8; 64];
+            svc.serve(
+                &mut stack,
+                &raw_caller(1),
+                &sink,
+                &mut ent,
+                &encode_request(&request),
+                &mut reply,
+                t(2),
+            )
+            .map(|served| reply[..served.len].to_vec())
+        };
+        let opened = serve(SocketRequest::Socket {
+            family,
+            sock_type,
+            deliver_port: 0x6000,
+        })
+        .expect("open");
+        let socket = decode_socket_reply(&opened).expect("id");
+        serve(SocketRequest::Connect {
+            socket,
+            peer: SocketAddr { family, addr, port },
+            interface: None,
+        })
+        .map(drop)
+    };
+    let v4 = |a, b, c, d| v4_addr(a, b, c, d, 0).addr;
+    let mut global = [0u8; 16];
+    global[..4].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8]);
+    let (udp, echo) = (SocketType::Datagram, SocketType::IcmpEcho);
+    for (family, sock_type, addr, port, expected) in [
+        (NetAddrFamily::V4, udp, v4(10, 0, 2, 2), 53, Ok(())),
+        (
+            NetAddrFamily::V4,
+            udp,
+            v4(192, 0, 2, 9),
+            53,
+            Err(Errno::NetworkUnreachable),
+        ),
+        (
+            NetAddrFamily::V6,
+            udp,
+            global,
+            53,
+            Err(Errno::NetworkUnreachable),
+        ),
+        (NetAddrFamily::V4, udp, v4(239, 1, 1, 1), 53, Ok(())),
+        (NetAddrFamily::V4, echo, v4(192, 0, 2, 9), 0, Ok(())),
+    ] {
+        assert_eq!(connect(family, sock_type, addr, port), expected, "{addr:?}");
+    }
+}
+
+/// A link-local peer two links could carry is accepted: each send names its
+/// link.
+#[test]
+fn a_datagram_connect_takes_a_link_local_peer_two_links_share() {
+    let mut stack = two_link_local_stack();
+    let mut addr = [0u8; 16];
+    addr[..2].copy_from_slice(&[0xfe, 0x80]);
+    addr[8..].copy_from_slice(&NEIGHBOUR_IID);
+    let dest = tairix_abi::net_ipc::ip_from_parts(NetAddrFamily::V6, addr);
+    assert_eq!(
+        stack.egress_mss_for(dest, None, t(20)),
+        Err(Errno::OutOfRange),
+        "ambiguous without a link"
+    );
+    assert!(stack.reaches(dest, t(20)));
+}
+
+/// A refusal is recorded with the error the caller was given, so a reader
+/// can tell an exhausted budget from a misused socket.
+#[test]
+fn a_refusal_is_recorded_with_its_error() {
+    let mut svc = socket_service();
+    let mut stack = routed_stack();
+    let sink = RecordingSink::new();
+    let open = encode_request(&SocketRequest::Socket {
+        family: NetAddrFamily::V4,
+        sock_type: SocketType::Datagram,
+        deliver_port: FOREIGN_PORT,
+    });
+    assert_eq!(
+        svc.serve(
+            &mut stack,
+            &raw_caller(1),
+            &sink,
+            &mut seeded_entropy(),
+            &open,
+            &mut [0u8; 64],
+            t(2),
+        )
+        .map(|served| served.len),
+        Err(Errno::PermissionDenied)
+    );
+    assert_eq!(
+        *sink.events.borrow(),
+        [(Level::Warn, crate::events::SOCKET_REFUSED)]
+    );
+    assert_eq!(*sink.errors.borrow(), [Errno::PermissionDenied]);
+}
+
+/// Whoever can reach the machine sets how often it is pinged, so the log
+/// takes a record per doubling, not one per ping.
+#[test]
+fn a_flood_of_pings_is_recorded_as_its_total_doubles() {
+    let mut stack = routed_stack();
+    let recorded: Vec<u64> = (0..1_000).filter_map(|_| stack.echo_served()).collect();
+    assert_eq!(recorded, [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]);
+}
+
 #[test]
 fn echo_request_is_originated_and_the_reply_is_delivered() {
     let mut svc = socket_service();
@@ -3001,6 +3163,7 @@ fn echo_request_is_originated_and_the_reply_is_delivered() {
     let request = encode_request(&SocketRequest::SendEcho {
         socket: id,
         dest: None,
+        interface: None,
         sequence: 1,
         hop_limit: None,
         payload: b"ping",
@@ -3154,6 +3317,7 @@ fn echo_send_on_an_unconnected_socket_without_dest_is_refused() {
     let request = encode_request(&SocketRequest::SendEcho {
         socket: id,
         dest: None,
+        interface: None,
         sequence: 1,
         hop_limit: None,
         payload: b"ping",
@@ -5698,11 +5862,7 @@ fn interface_config_matches_by_hardware_node_and_renames() {
     // An interface bound at a known hardware location (its register-window
     // base), auto-named `net0` at bind, is renamed by a `match.node`
     // configuration that names that same location — independent of MAC.
-    let mut stack = Netstack::new(
-        test_random_factory(),
-        test_dhcp_rng_factory(),
-        test_flow_key(),
-    );
+    let mut stack = empty_stack();
     stack
         .add_interface(name("net0"), facts(MAC_A), 0x0a00_3e00, t(0))
         .expect("net0");
@@ -5911,17 +6071,149 @@ fn interface_config_assigns_a_static_ipv6_address() {
     assert!(has_addr, "the static IPv6 address is assigned");
 }
 
+/// `wan`'s configuration taking `ipv4` and `ipv6`, naming it by alias.
+fn wan_config(ipv4: NetIpv4Config, ipv6: NetIpv6Config) -> NetInterfaceConfigMsg {
+    NetInterfaceConfigMsg {
+        alias: name("wan"),
+        match_mac: None,
+        match_node: None,
+        ipv4,
+        ipv6,
+        mtu: 0,
+        dns: NetDnsServers::EMPTY,
+        discovery: DiscoveryPosture::Browse,
+    }
+}
+
+/// The stack-wide policy with each family as given.
+fn families(ipv4_enabled: bool, ipv6_enabled: bool) -> NetworkSettings {
+    NetworkSettings {
+        ipv4_enabled,
+        ipv6_enabled,
+        ..NetworkSettings::default()
+    }
+}
+
+const STATIC_V4_A: NetIpv4Config = NetIpv4Config::Static {
+    addr: [192, 168, 1, 10],
+    prefix: 24,
+    gateway: None,
+};
+
+/// A family is in effect only where the policy and the interface both have it,
+/// whichever of the two is delivered last.
+#[test]
+fn a_family_needs_both_the_policy_and_the_interface() {
+    let mut stack = managed_stack();
+    stack.apply_settings(families(false, true), t(1));
+    stack
+        .apply_interface_config(&wan_config(NetIpv4Config::Dhcp, NetIpv6Config::Slaac), t(2))
+        .expect("applied");
+    let wan = |stack: &Netstack| {
+        let engine = stack.interface(name("wan")).expect("wan").stack();
+        (engine.ipv4_enabled(), engine.dhcp_active())
+    };
+    assert_eq!(wan(&stack), (false, false), "the policy has no IPv4");
+    stack.apply_settings(families(true, true), t(3));
+    assert_eq!(wan(&stack), (true, true), "and now it has");
+    stack.apply_settings(families(false, true), t(4));
+    assert_eq!(wan(&stack), (false, false), "its client stopped with it");
+
+    stack.apply_settings(families(true, true), t(5));
+    stack
+        .apply_interface_config(
+            &wan_config(NetIpv4Config::Disabled, NetIpv6Config::Slaac),
+            t(6),
+        )
+        .expect("applied");
+    stack.apply_settings(families(true, false), t(7));
+    stack.apply_settings(families(true, true), t(8));
+    assert_eq!(wan(&stack), (false, false), "the interface has no IPv4");
+}
+
+#[test]
+fn a_static_address_returns_with_its_family() {
+    const V6: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5];
+    let mut stack = managed_stack();
+    let config = wan_config(
+        STATIC_V4_A,
+        NetIpv6Config::Static {
+            addr: V6,
+            prefix: 64,
+            gateway: None,
+        },
+    );
+    stack
+        .apply_interface_config(&config, t(1))
+        .expect("applied");
+    stack.apply_settings(families(false, false), t(2));
+    let held = |stack: &Netstack| {
+        let iface = stack.interface(name("wan")).expect("wan").stack().iface();
+        (
+            iface.ipv4().is_some(),
+            iface
+                .ipv6_addresses()
+                .any(|held| held.addr == Ipv6Addr::from(V6)),
+        )
+    };
+    assert_eq!(held(&stack), (false, false));
+    stack.apply_settings(families(true, true), t(3));
+    assert_eq!(held(&stack), (true, true));
+
+    // Reconfigured without it, the address goes.
+    stack
+        .apply_interface_config(&wan_config(STATIC_V4_A, NetIpv6Config::Slaac), t(4))
+        .expect("applied");
+    assert_eq!(held(&stack), (true, false));
+}
+
+#[test]
+fn an_address_given_by_hand_replaces_a_lease_and_returns_with_its_family() {
+    let mut stack = managed_stack();
+    stack
+        .apply_interface_config(&wan_config(NetIpv4Config::Dhcp, NetIpv6Config::Slaac), t(1))
+        .expect("applied");
+    stack
+        .addr_add(name("wan"), NetAddrFamily::V4, 24, v4_bytes(V4_A), t(2))
+        .expect("assigned");
+    stack.apply_settings(families(false, true), t(3));
+    stack.apply_settings(families(true, true), t(4));
+    let engine = stack.interface(name("wan")).expect("wan").stack();
+    assert!(!engine.dhcp_active());
+    assert_eq!(engine.iface().ipv4(), Some((V4_A, 24)));
+}
+
+#[test]
+fn withdrawing_an_mtu_restores_the_devices_own() {
+    let mut stack = managed_stack();
+    let config = |mtu| NetInterfaceConfigMsg {
+        mtu,
+        ..wan_config(STATIC_V4_A, NetIpv6Config::Slaac)
+    };
+    let mss = |stack: &mut Netstack| {
+        stack
+            .interface_mut(name("wan"))
+            .expect("wan")
+            .stack_mut()
+            .tcp_local_mss(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 11)), t(9))
+    };
+    stack
+        .apply_interface_config(&config(1400), t(1))
+        .expect("applied");
+    assert_eq!(mss(&mut stack), Some(1360));
+    stack
+        .apply_interface_config(&config(0), t(2))
+        .expect("applied");
+    assert_eq!(mss(&mut stack), Some(1460));
+}
+
 #[test]
 fn interface_config_reports_the_rename_it_performs() {
     // A driver channel is bound to an interface by name, so the service
     // layer must learn of a rename to retarget it — otherwise the renamed
     // interface can never be pumped again. The engine reports the rename;
     // this is the regression guard for that contract.
-    let mut stack = Netstack::new(
-        test_random_factory(),
-        test_dhcp_rng_factory(),
-        test_flow_key(),
-    );
+    let mut stack = empty_stack();
     stack
         .add_interface(name("net0"), facts(MAC_A), 0, t(0))
         .expect("add interface");
@@ -5989,11 +6281,7 @@ fn interface_config_disables_both_families() {
 
 #[test]
 fn interface_config_selects_a_radio_by_its_own_address_not_its_private_one() {
-    let mut stack = Netstack::new(
-        test_random_factory(),
-        test_dhcp_rng_factory(),
-        test_flow_key(),
-    );
+    let mut stack = empty_stack();
     let radio = DeviceFacts {
         medium: LinkMedium::Wireless,
         permanent: MAC_A,
@@ -6136,11 +6424,7 @@ fn interface_config_is_idempotent() {
 
 #[test]
 fn interface_config_rejects_an_alias_already_taken() {
-    let mut stack = Netstack::new(
-        test_random_factory(),
-        test_dhcp_rng_factory(),
-        test_flow_key(),
-    );
+    let mut stack = empty_stack();
     stack
         .add_interface(name("wan"), facts(MAC_A), 0, t(0))
         .expect("wan");
@@ -6251,11 +6535,7 @@ fn bond_cfg(
 /// (primary `eth0`, 1 s monitor) and **no** address on the bond, with
 /// neither member yet admitted.
 fn two_member_bond_unaddressed() -> Netstack {
-    let mut stack = Netstack::new(
-        test_random_factory(),
-        test_dhcp_rng_factory(),
-        test_flow_key(),
-    );
+    let mut stack = empty_stack();
     stack
         .add_interface(name("eth0"), facts(MAC_A), 0, t(0))
         .expect("eth0");
@@ -6640,11 +6920,7 @@ fn a_bond_reports_the_sum_of_its_members_pre_filter_counts() {
 
 #[test]
 fn a_bond_composes_and_admits_its_members_after_the_up_delay() {
-    let mut stack = Netstack::new(
-        test_random_factory(),
-        test_dhcp_rng_factory(),
-        test_flow_key(),
-    );
+    let mut stack = empty_stack();
     stack
         .add_interface(name("eth0"), facts(MAC_A), 0, t(0))
         .expect("eth0");
@@ -6676,11 +6952,7 @@ fn a_bond_composes_and_admits_its_members_after_the_up_delay() {
 
 #[test]
 fn a_bond_config_defers_until_all_members_are_present() {
-    let mut stack = Netstack::new(
-        test_random_factory(),
-        test_dhcp_rng_factory(),
-        test_flow_key(),
-    );
+    let mut stack = empty_stack();
     stack
         .add_interface(name("eth0"), facts(MAC_A), 0, t(0))
         .expect("eth0");
@@ -7307,13 +7579,42 @@ fn a_bond_reload_changes_primary_and_membership() {
         .any(|h| h.member == name("eth2") && h.eligible));
 }
 
+/// A bond's member holds no address, so a policy change must not raise a
+/// family on it, and what it was itself configured to hold waits for its
+/// release.
+#[test]
+fn a_member_stays_silent_until_released_to_what_it_is_configured_as() {
+    let mut stack = plain_pair();
+    stack
+        .add_interface(name("eth2"), facts(MAC_C), 0, t(0))
+        .expect("eth2");
+    stack
+        .apply_interface_config(
+            &NetInterfaceConfigMsg {
+                alias: name("eth1"),
+                ..wan_config(STATIC_V4_A, NetIpv6Config::Disabled)
+            },
+            t(1),
+        )
+        .expect("applied");
+    compose(&mut stack, &["eth0", "eth1"], t(2));
+    stack.apply_settings(families(false, false), t(3));
+    stack.apply_settings(families(true, true), t(4));
+    let holds = |stack: &Netstack| {
+        let engine = stack.interface(name("eth1")).expect("eth1").stack();
+        (
+            engine.iface().ipv4().is_some(),
+            engine.iface().ipv6_addresses().next().is_some(),
+        )
+    };
+    assert_eq!(holds(&stack), (false, false), "the bond owns the addresses");
+    compose(&mut stack, &["eth0", "eth2"], t(5));
+    assert_eq!(holds(&stack), (true, false), "as it was configured");
+}
+
 #[test]
 fn a_bond_alias_cannot_shadow_a_non_bond_interface() {
-    let mut stack = Netstack::new(
-        test_random_factory(),
-        test_dhcp_rng_factory(),
-        test_flow_key(),
-    );
+    let mut stack = empty_stack();
     for (alias, mac) in [("bond0", MAC_A), ("eth1", MAC_B), ("eth2", MAC_C)] {
         stack
             .add_interface(name(alias), facts(mac), 0, t(0))
@@ -7362,11 +7663,7 @@ impl Net for FilteringNet {
 #[test]
 fn a_filtering_device_is_programmed_with_the_groups_the_stack_needs() {
     let programmed = Rc::new(RefCell::new(None));
-    let mut stack = Netstack::new(
-        test_random_factory(),
-        test_dhcp_rng_factory(),
-        test_flow_key(),
-    );
+    let mut stack = empty_stack();
     let mut facts_filtering = facts(MAC_B);
     facts_filtering.multicast_filter = McastFilter::Slots(15);
     stack
@@ -7438,11 +7735,7 @@ fn an_unfiltered_device_is_never_programmed() {
 #[test]
 fn a_device_that_refuses_the_group_set_is_reported_not_hidden() {
     let programmed = Rc::new(RefCell::new(None));
-    let mut stack = Netstack::new(
-        test_random_factory(),
-        test_dhcp_rng_factory(),
-        test_flow_key(),
-    );
+    let mut stack = empty_stack();
     let mut facts_filtering = facts(MAC_B);
     // No slots at all: every set the stack needs overflows.
     facts_filtering.multicast_filter = McastFilter::Slots(0);
@@ -8320,11 +8613,7 @@ fn tell(stack: &mut Netstack, svc: &mut SocketService, room: usize) -> (Landed, 
 fn a_membership_taken_before_an_interface_existed_reaches_it_and_its_socket_is_told() {
     const GROUP: Ipv4Addr = Ipv4Addr::new(239, 4, 5, 6);
     let mut svc = socket_service();
-    let mut stack = Netstack::new(
-        test_random_factory(),
-        test_dhcp_rng_factory(),
-        test_flow_key(),
-    );
+    let mut stack = empty_stack();
     let who = net_caller_as(1000, 4);
     let member = datagram_bound(&mut svc, &mut stack, &who, 7200);
     let _bystander = datagram_bound(&mut svc, &mut stack, &who, 7201);
@@ -8593,11 +8882,7 @@ fn an_exited_principals_sockets_are_reclaimed_and_its_port_is_free_again() {
 }
 
 fn plain_pair() -> Netstack {
-    let mut stack = Netstack::new(
-        test_random_factory(),
-        test_dhcp_rng_factory(),
-        test_flow_key(),
-    );
+    let mut stack = empty_stack();
     for (alias, mac) in [("eth0", MAC_A), ("eth1", MAC_B)] {
         stack
             .add_interface(name(alias), facts(mac), 0, t(0))
@@ -8721,11 +9006,7 @@ fn an_enrolled_members_own_engine_never_holds_the_park_deadline() {
 
 #[test]
 fn every_member_of_a_bond_has_its_own_device_filter_programmed() {
-    let mut stack = Netstack::new(
-        test_random_factory(),
-        test_dhcp_rng_factory(),
-        test_flow_key(),
-    );
+    let mut stack = empty_stack();
     for (alias, mac) in [("eth0", MAC_A), ("eth1", MAC_B)] {
         let mut filtering = facts(mac);
         filtering.multicast_filter = McastFilter::Slots(15);
@@ -9250,6 +9531,95 @@ fn a_stream_to_a_link_local_peer_names_its_link() {
         [name("lan")],
         "the SYN leaves by the named link"
     );
+}
+
+/// An echo request to a link-local address goes out the link it names, and is
+/// refused rather than sent out whichever comes first when it names none.
+#[test]
+fn an_echo_to_a_link_local_host_leaves_by_the_link_it_names() {
+    let mut svc = socket_service();
+    let mut stack = two_link_local_stack();
+    let who = raw_caller(1);
+    let socket = open_in(
+        &mut svc,
+        &mut stack,
+        &who,
+        NetAddrFamily::V6,
+        SocketType::IcmpEcho,
+    )
+    .expect("open");
+    let echo = |interface| SocketRequest::SendEcho {
+        socket,
+        dest: Some(SocketAddr {
+            family: NetAddrFamily::V6,
+            addr: link_local(NEIGHBOUR_IID).octets(),
+            port: 0,
+        }),
+        interface,
+        sequence: 1,
+        hop_limit: None,
+        payload: &[],
+    };
+    assert_eq!(
+        serve_req(&mut svc, &mut stack, &who, &echo(None)),
+        Err(Errno::OutOfRange),
+        "two links could carry it"
+    );
+    assert_eq!(
+        serve_req(&mut svc, &mut stack, &who, &echo(Some(name("gone")))),
+        Err(Errno::NotFound)
+    );
+    let mut ent = seeded_entropy();
+    let mut reply = [0u8; 64];
+    let out = svc
+        .serve(
+            &mut stack,
+            &who,
+            &RecordingSink::new(),
+            &mut ent,
+            &encode_request(&echo(Some(name("lan")))),
+            &mut reply,
+            t(5),
+        )
+        .expect("the named link carries it");
+    assert_eq!(egress_of(&out.tx), [name("lan")]);
+}
+
+/// A machine with more memory holds more neighbours on every interface: a
+/// sweep that fills the smallest machine's cache displaces nothing on it.
+#[test]
+fn the_neighbour_cache_follows_the_machines_memory() {
+    let hosts = u16::try_from(tairix_net::neigh::MIN_CAPACITY).expect("fits") + 8;
+    let abandoned_by = |memory_bytes| {
+        let mut stack = empty_stack().sized_for(memory_bytes);
+        stack
+            .add_interface(name("eth0"), facts(MAC_A), 0, t(0))
+            .expect("add interface");
+        stack
+            .addr_add(name("eth0"), NetAddrFamily::V4, 16, v4_bytes(V4_A), t(1))
+            .expect("addr add");
+        for host in 0..hosts {
+            let [high, low] = host.to_be_bytes();
+            let probe = tairix_net::stack::EchoProbe {
+                dest: IpAddr::V4(Ipv4Addr::new(10, 0, 100 + high, low)),
+                identifier: 1,
+                sequence: host,
+                hop_limit: None,
+                payload: &[],
+            };
+            stack
+                .originate_echo(&probe, None, t(2))
+                .expect("routed on-link");
+        }
+        stack
+            .interface(name("eth0"))
+            .expect("managed")
+            .stack()
+            .counters()
+            .pending_dropped
+    };
+    assert_eq!(abandoned_by(0), 8);
+    assert_eq!(abandoned_by(4 << 30), 0);
 }
 
 #[path = "loopback_tests.rs"]

@@ -24,18 +24,8 @@
 //!
 //! # Result protocol
 //!
-//! The `virt` board exposes a `SiFive` Test device. The kernel reports its
-//! result by writing a 32-bit word to [`SIFIVE_TEST_BASE`]:
-//!
-//! * [`FINISHER_PASS`] (`0x5555`) makes QEMU exit with process status
-//!   `0`. The runner treats this — and **only** this — as success.
-//! * [`FINISHER_FAIL`] (`0x3333`) in the low half, with an exit code in
-//!   the high half (`(code << 16) | FINISHER_FAIL`), makes QEMU exit
-//!   with process status `code`. Every non-zero status is a failure.
-//!
-//! This differs from x86_64's `isa-debug-exit` convention (where success
-//! is a *non-zero* status), so the exit-status decode is per-arch — see
-//! [`outcome_from_status`].
+//! The kernel reports its result by writing QEMU's exit status to the
+//! board's `SiFive` Test device: see [`crate::Outcome::from_qemu_status`].
 //!
 //! # No `unwrap` / `expect` / `panic!`
 //!
@@ -49,7 +39,7 @@ use std::process::Command;
 
 use crate::{
     net_device_arg, netdev_arg, rtc_base_args, Board, DmaTranslation, InterruptControllers,
-    Outcome, SessionKind, Spec,
+    SessionKind, Spec,
 };
 
 /// Default guest RAM size in mebibytes for a riscv64 QEMU integration
@@ -109,41 +99,6 @@ pub fn machine(board: Board) -> (&'static str, &'static [&'static str]) {
 /// leaf with A/D already set, so ordinary operation never faults under
 /// either behaviour; this is the conservative, portable choice.
 pub const CPU: &str = "rv64,svade=true,svadu=false";
-
-/// MMIO base address of the `virt` board's `SiFive` Test device. The
-/// kernel writes a finisher word here to report its result; the value
-/// is fixed by the QEMU `virt` memory map and mirrored by the kernel
-/// side (`kernel/arch/riscv64::qemu_exit`).
-pub const SIFIVE_TEST_BASE: u64 = 0x10_0000;
-
-/// `SiFive` Test finisher word the kernel writes to report success. QEMU
-/// exits the host process with status `0` in response.
-pub const FINISHER_PASS: u32 = 0x5555;
-
-/// `SiFive` Test finisher word the kernel writes to report failure. The
-/// kernel ORs an exit code into the high 16 bits
-/// (`(code << 16) | FINISHER_FAIL`); QEMU exits the host process with
-/// that `code`.
-pub const FINISHER_FAIL: u32 = 0x3333;
-
-/// QEMU host-process exit status that the `SiFive` Test [`FINISHER_PASS`]
-/// write produces. Unlike x86_64's `isa-debug-exit`, the riscv64
-/// finisher reports success as a plain zero exit status.
-pub const SUCCESS_EXIT_STATUS: i32 = 0;
-
-/// Decode a QEMU exit status under the `SiFive` Test finisher protocol.
-///
-/// Returns [`Outcome::Pass`] iff `status == SUCCESS_EXIT_STATUS` (`0`).
-/// Every other status is treated as [`Outcome::Fail`]. Both carry the
-/// captured serial log.
-#[must_use]
-pub fn outcome_from_status(status: i32, serial: String) -> Outcome {
-    if status == SUCCESS_EXIT_STATUS {
-        Outcome::Pass { serial }
-    } else {
-        Outcome::Fail { status, serial }
-    }
-}
 
 /// Push the riscv64 QEMU argv onto `cmd`.
 ///
@@ -368,37 +323,6 @@ mod tests {
     #[test]
     fn default_ram_matches_x86_64_for_one_mental_model() {
         assert_eq!(DEFAULT_RAM_MIB, crate::x86_64::DEFAULT_RAM_MIB);
-    }
-
-    #[test]
-    fn finisher_constants_match_sifive_test_documentation() {
-        // Pinned by the QEMU `hw/misc/sifive_test.c` device model; the
-        // kernel side (`kernel/arch/riscv64::qemu_exit`) writes the same
-        // words to `SIFIVE_TEST_BASE`. A drift here is a silent
-        // test-protocol break.
-        assert_eq!(FINISHER_PASS, 0x5555);
-        assert_eq!(FINISHER_FAIL, 0x3333);
-        assert_eq!(SIFIVE_TEST_BASE, 0x10_0000);
-    }
-
-    #[test]
-    fn pass_is_zero_exit_status() {
-        assert_eq!(SUCCESS_EXIT_STATUS, 0);
-        assert!(matches!(
-            outcome_from_status(0, String::new()),
-            Outcome::Pass { .. }
-        ));
-    }
-
-    #[test]
-    fn non_zero_exit_status_is_fail_with_serial() {
-        match outcome_from_status(42, "log".into()) {
-            Outcome::Fail { status, serial } => {
-                assert_eq!(status, 42);
-                assert_eq!(serial, "log");
-            }
-            other => panic!("expected Fail, got {other:?}"),
-        }
     }
 
     #[test]

@@ -2807,7 +2807,9 @@ driver loads the firmware its bundle carries and serves both channels
 (`plans/WIRELESS.md` W17–W19). The host, the radio and the bus between them
 are host-proven against register- and protocol-level models, and the real
 tree's discovery of the host, its shared line and its card is a host test;
-QEMU models no SDIO radio, so the rest is metal.
+QEMU models no SDIO radio, so the rest is metal. A Pi 4B's radio comes up on
+its firmware, joins a network and carries the desktop's traffic; the checklist
+has yet to be recorded item by item.
 
 **Metal checklist**, on a Pi 4B, then item 6 on a Pi 400:
 
@@ -2821,7 +2823,9 @@ QEMU models no SDIO radio, so the rest is metal.
 3. A WPA2-Personal network joins with its passphrase asked at the terminal,
    leases an address and answers a ping; a WPA3-Personal network joins with
    SAE run by the host through the firmware, leases and answers; a
-   transition network joins with WPA3.
+   transition network joins with WPA3. The first join after the radio's
+   firmware starts succeeds, no less than a later one, and no `43017` record
+   says the firmware wrote an RSNE of its own.
 4. The AP switched off ends the link, the stack hears it at once, and the
    network is rejoined when the AP returns; the radio switched off and on
    rejoins too.

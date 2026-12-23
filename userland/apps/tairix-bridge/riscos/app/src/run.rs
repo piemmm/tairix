@@ -1,6 +1,6 @@
 //! The `TAIRiXBridge.app` bundle's `Run`.
 //!
-//! Started by the user it is the front end: each session's window, each
+//! Started by the user it is the front end: each session's status window, each
 //! context's screen, the settings, and the relays the sessions' workers ask
 //! for. Re-entered through `SPAWN_SELF` in the session-worker role it is one
 //! session, in a canonical sandbox holding nothing but its two pipes and the
@@ -49,6 +49,9 @@ mod session;
 #[cfg(freestanding)]
 #[path = "run/speaker.rs"]
 mod speaker;
+#[cfg(freestanding)]
+#[path = "run/status.rs"]
+mod status;
 #[cfg(freestanding)]
 #[path = "run/wimp.rs"]
 mod wimp;

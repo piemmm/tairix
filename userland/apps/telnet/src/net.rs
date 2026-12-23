@@ -14,6 +14,7 @@ use alloc::vec::Vec;
 
 use tairix_abi::net_ipc::NetAddrFamily;
 use tairix_abi::{Errno, InputMode, TerminalSize};
+use tairix_resolver::TargetFailure;
 
 /// A resolved remote endpoint.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -57,10 +58,15 @@ pub trait TelnetIo {
     /// Resolve `host` to an endpoint on `port`, restricted to `family` when the
     /// command line named one. A literal address resolves without a query.
     ///
-    /// Returns [`None`] when the host has no address of the wanted family — the
-    /// caller reports it naming the host, so no error type is needed here.
-    fn resolve(&mut self, host: &str, port: u16, family: Option<NetAddrFamily>)
-        -> Option<Endpoint>;
+    /// # Errors
+    ///
+    /// The [`TargetFailure`] the caller reports naming the host it was given.
+    fn resolve(
+        &mut self,
+        host: &str,
+        port: u16,
+        family: Option<NetAddrFamily>,
+    ) -> Result<Endpoint, TargetFailure>;
 
     /// Open a connection to `endpoint`, replacing any current one.
     ///

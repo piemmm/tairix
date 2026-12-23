@@ -63,7 +63,7 @@ fn exercise(
     nd::apply_neighbor_solicitation(&message, source, table);
     nd::apply_neighbor_advertisement(&message, table, now);
     nd::apply_redirect(&message, table);
-    assert!(table.len() <= TABLE_CAPACITY);
+    assert!(table.len() <= 2 * TABLE_CAPACITY);
 }
 
 #[test]

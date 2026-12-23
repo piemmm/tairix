@@ -937,6 +937,14 @@ pub const DOCUMENT_ROLE_ARG: &[u8] = b"--document";
 /// its interactive path, exactly as for an unknown flag.
 pub const DOCUMENT_WRITABLE_ROLE_ARG: &[u8] = b"--document-writable";
 
+/// The argument the desktop starts a program with when what it is to open
+/// follows on the window channel
+/// ([`TakeOpenTarget`](crate::window_ipc::WindowRequest::TakeOpenTarget)):
+/// the user opened that, so a program that knows the token opens no window of
+/// its own while it waits. One that does not know it falls through to its
+/// interactive path, exactly as for an unknown flag.
+pub const OPEN_TARGETS_ROLE_ARG: &[u8] = b"--open-targets";
+
 /// How one of a spawned child's standard descriptors (fd 0–3) is backed —
 /// one entry per slot in a [`SpawnAttach`] block (`plans/SPAWN.md` SP10).
 ///

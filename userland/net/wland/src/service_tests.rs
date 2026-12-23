@@ -3,6 +3,7 @@
 //! requests admitted by who asks, and what is remembered kept in the store.
 
 use alloc::collections::{BTreeMap, VecDeque};
+use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
@@ -25,13 +26,13 @@ use tairix_abi::{
 };
 use tairix_log::{Event, FieldValue, Sink};
 use tairix_sysconfig::{SystemConfig, WirelessControl, WirelessPolicy, WORLD_ALPHA2};
-use tairix_test_wlanap::beacon::ApSecurity;
-use tairix_test_wlanap::radio::{radio_info, SimAp, SimRadio};
+use tairix_test_wlanap::beacon::{self, ApSecurity};
+use tairix_test_wlanap::radio::{radio_info, RequestRsne, SimAp, SimRadio};
 use tairix_test_wlanap::Stream;
 use tairix_wlan::MacAddress;
 use tairix_wlanchan::WlanChannelServer;
 
-use super::{Io, Wland, EVENT_PORT_DEPTH};
+use super::{Io, Wland, EVENT_PORT_DEPTH, RSNE_RECORDED};
 use crate::store;
 
 const SECOND: u64 = tairix_abi::time::NANOS_PER_SEC_U64;
@@ -39,10 +40,14 @@ const ENDPOINT: u64 = 0x5743_0000_0000_0007;
 const CHANNEL: u32 = 41;
 const SESSION: ProcId = ProcId::from_raw([0x51; 16]);
 
-/// The ids of the events the service recorded, and of those carrying an
-/// error, with it.
+/// The ids of the events the service recorded, of those carrying an error,
+/// with it, and of those carrying bytes, with each such field.
 #[derive(Default)]
-struct Recorded(RefCell<Vec<u32>>, RefCell<Vec<(u32, Errno)>>);
+struct Recorded(
+    RefCell<Vec<u32>>,
+    RefCell<Vec<(u32, Errno)>>,
+    RefCell<Vec<(u32, String, Vec<u8>)>>,
+);
 
 impl Sink for &Recorded {
     fn write_event(&self, event: &Event<'_>) {
@@ -50,6 +55,10 @@ impl Sink for &Recorded {
         for field in event.fields {
             if let FieldValue::Error(errno) = field.value {
                 self.1.borrow_mut().push((event.id.0, errno));
+            }
+            if let FieldValue::Bytes(bytes) = field.value {
+                let carried = (event.id.0, field.key.to_string(), bytes.to_vec());
+                self.2.borrow_mut().push(carried);
             }
         }
     }
@@ -461,6 +470,62 @@ fn joining_a_network_connects_and_remembers_it() {
     let kept = saved.known.get(&personal(b"home")).expect("remembered");
     assert!(kept.autojoin && kept.private);
     assert!(log.0.borrow().contains(&crate::events::CONNECTED.0));
+}
+
+/// Regression: the right passphrase failed as a wrong one on the first join
+/// after a radio came up, its association request having carried an RSNE of
+/// the firmware's making.
+#[test]
+fn the_right_passphrase_joins_whatever_rsn_element_the_radio_sent() {
+    let log = Recorded::default();
+    let asked = beacon::rsne(ApSecurity::Wpa2Capable).unwrap();
+    let sent = beacon::rsne(ApSecurity::Wpa2).unwrap();
+    let mut world = World::serving(&log, vec![home(ApSecurity::Wpa2Capable)]);
+    world.bench.radio.request_rsne = RequestRsne::Replaced(sent.clone());
+    world
+        .join(personal(b"home"), "correct horse", JoinFlags::SAVE)
+        .unwrap();
+    world.advance(10 * SECOND);
+    let status = world.status(&seat()).unwrap();
+    assert_eq!(status.outcome, JoinOutcome::Connected);
+    assert_eq!(world.known().len(), 1);
+    assert!(!log.0.borrow().contains(&crate::events::CREDENTIAL_FAILED.0));
+    let recorded: Vec<_> = log
+        .2
+        .borrow()
+        .iter()
+        .filter(|(id, ..)| *id == crate::events::REQUEST_REWRITTEN.0)
+        .map(|(_, key, bytes)| (key.clone(), bytes.clone()))
+        .collect();
+    assert_eq!(
+        recorded,
+        [
+            ("ssid".to_string(), b"home".to_vec()),
+            ("asked".to_string(), asked),
+            ("sent".to_string(), sent)
+        ]
+    );
+}
+
+#[test]
+fn an_rsn_element_longer_than_a_station_s_is_recorded_as_far_as_the_bound() {
+    let log = Recorded::default();
+    let mut world = World::serving(&log, vec![home(ApSecurity::Wpa2)]);
+    let mut longest = vec![48, 255];
+    longest.resize(257, 7);
+    world.bench.radio.request_rsne = RequestRsne::Replaced(longest);
+    world
+        .join(personal(b"home"), "correct horse", JoinFlags::SAVE)
+        .unwrap();
+    world.advance(10 * SECOND);
+    assert!(log
+        .2
+        .borrow()
+        .iter()
+        .any(|(id, key, bytes)| *id == crate::events::REQUEST_REWRITTEN.0
+            && key == "sent"
+            && bytes.len() == RSNE_RECORDED));
+    assert!(log.0.borrow().contains(&crate::events::JOIN_FAILED.0));
 }
 
 /// An access point ending transition, its Transition Disable in message 3.

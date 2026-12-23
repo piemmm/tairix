@@ -78,8 +78,8 @@ pub mod server;
 pub mod swapchain;
 
 pub use appbar::{
-    declaration, declare_app_bar, info_and_quit, is_quit, AppBarRefused, DESKTOP_ROLE_SWITCH,
-    QUIT_LABEL, QUIT_ROW,
+    declaration, declaration_of, declare_app_bar, info_and_quit, is_quit, AppBarRefused,
+    DESKTOP_ROLE_SWITCH, QUIT_LABEL, QUIT_ROW,
 };
 pub use client::{
     pinch_input_events, pointer_input_events, pointer_point, present_damage, present_damage_list,

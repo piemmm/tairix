@@ -7,10 +7,10 @@
 # window frame region. CAP_FS_ACCESS reads the table of hardware makers the
 # bundle ships in Resources/. CAP_SYSINFO_GLOBAL reads the interface state and the
 # routing table; CAP_SYSINFO_HW reads interface and neighbour hardware
-# addresses. CAP_NET carries the reverse DNS queries that name hosts, and
-# CAP_NET_DISCOVER_ALL lets the map enumerate and browse every advertised
-# service type. CAP_NET_RAW opens the ICMP-echo and TCP sockets the active
-# reachability probe uses, and CAP_LOG_EMIT audits each probe campaign. The
+# addresses. CAP_NET carries the reverse DNS queries that name hosts and the
+# reachability probe's TCP connects, and CAP_NET_DISCOVER_ALL lets the map
+# enumerate and browse every advertised service type. CAP_NET_RAW sends the
+# probe's ICMP echoes, and CAP_LOG_EMIT records each pass it makes. The
 # SYSINFO pair, CAP_NET_DISCOVER_ALL and CAP_NET_RAW are administrative: the
 # launched process receives this set intersected with the launching user's
 # grants, and under a narrower ceiling the map states what it cannot do and

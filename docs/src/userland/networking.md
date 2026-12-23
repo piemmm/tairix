@@ -310,10 +310,11 @@ no interface can carry yet waits, up to its timeout, for the stack's network
 notice that one came up, rather than retrying on a timer.
 
 The target is an address literal **or a host name**, resolved through the
-same `lib/resolver` stub resolver `host` and `telnet` use — the
-literal-first, family-preference policy is shared (`resolve_host`), so the
-three cannot disagree about what a host operand means, and a literal needs
-no query at all.
+same `lib/resolver` stub resolver `telnet` uses — the literal-first,
+family-preference policy is shared (`resolve_host`), so the two cannot
+disagree about what a host operand means, and a literal needs no query at
+all. A name with addresses of both families resolves to one the machine can
+reach, IPv6 first, so a dual-stack name works on an IPv4-only network.
 
 ### The payload is high-entropy by default
 
@@ -489,7 +490,14 @@ addressing (`<iface>.ipv4.method static|dhcp|disabled` — `static` with
 `ipv6.address`/`ipv6.gateway`, `dhcp` leasing an address over RFC 8415
 stateful DHCPv6), an optional comma-separated `<iface>.dns.servers` list of
 recursive DNS servers (which join the interface's DHCP-learned servers in the
-active resolver set), and an optional `<iface>.mtu`.
+active resolver set), and an optional `<iface>.mtu`. A method the entry does
+not state is `dhcp` for IPv4 and `slaac` for IPv6.
+
+An interface the document does not mention is addressed the same way, under the
+name it was discovered with (`net0`, `wlan0`), so a radio or a plugged-in
+adapter works without an entry. Declare it to give it a stable name or other
+addressing, and set `ipv4.method disabled` or `ipv6.method disabled` for a
+family it is not to use.
 
 ```
 wan.match.mac    52:54:00:12:34:56

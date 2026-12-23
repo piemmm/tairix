@@ -178,6 +178,10 @@ forgotten first.
 A server name resolves through the shared literal-first host-operand policy
 (`lib/resolver`), so an address literal works with no resolver configured at
 all; the stub-resolver transport is opened only when a name actually needs it.
+A name is looked up for every request, not once: a pool answers each lookup with
+different members and drops those that stop serving. The last answer serves
+only while no resolver answers. A request that could not leave is recorded with
+its reason — the name led to no address, or the network stack refused it.
 
 ## The persisted record
 

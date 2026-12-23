@@ -18,14 +18,14 @@ use tairix_abi::time::Duration64;
 use tairix_abi::Errno;
 use tairix_net::addr::{IpAddr, Ipv4Addr, Ipv6Addr};
 use tairix_net::dns::{
-    AddrList, Answer, DnsTransport, LookupType, Name, Resolution, ResolveStatus, Wait,
+    AddrList, Answer, DnsError, DnsTransport, LookupType, Name, Resolution, ResolveStatus, Wait,
 };
 
 use tairix_abi::net_ipc::address_parts;
 
 use super::{
     configured_servers, pointer_name, resolve_host, resolve_name, resolve_pointer, route_address,
-    route_name, target_failure, LinkLookup, ResolveError, Route, TargetFailure,
+    route_name, LinkLookup, ResolveError, Route, TargetFailure,
 };
 
 // -- The System Information API fake -------------------------------------
@@ -398,58 +398,59 @@ fn negative(status: ResolveStatus) -> Resolution {
     }
 }
 
-#[test]
-fn an_address_literal_resolves_without_a_query() {
-    let mut asked = Vec::new();
-    let mut query = |name: &str, record: LookupType| {
-        asked.push((name.to_string(), record));
-        None
-    };
-    let resolved = resolve_host("10.0.2.2", None, &mut query);
-    assert_eq!(
-        resolved,
-        Some(IpAddr::V4(Ipv4Addr::new(10, 0, 2, 2))),
-        "a literal is the address, with no resolver involved"
-    );
-    assert!(asked.is_empty(), "a literal never reaches the wire");
+/// Resolve over a network that reaches everything.
+fn resolve_reachable(
+    host: &str,
+    family: Option<NetAddrFamily>,
+    query: &mut dyn FnMut(&str, LookupType) -> Result<Resolution, ResolveError>,
+) -> Result<IpAddr, TargetFailure> {
+    resolve_host(host, family, query, &mut |_| true)
+}
+
+fn v4(last: u8) -> IpAddr {
+    IpAddr::V4(Ipv4Addr::new(192, 0, 2, last))
+}
+
+fn v6(last: u8) -> IpAddr {
+    IpAddr::V6(Ipv6Addr::from([
+        0x20, 0x01, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, last,
+    ]))
+}
+
+/// What a dual-stack name answers each record type with: `v4(1)` or `v6(1)`.
+fn dual_stack(record: LookupType) -> Resolution {
+    answered(match record {
+        LookupType::Aaaa => v6(1),
+        LookupType::A | LookupType::Ptr => v4(1),
+    })
 }
 
 #[test]
-fn a_literal_of_the_wrong_forced_family_names_nothing() {
-    let mut query = |_name: &str, _record: LookupType| None;
+fn an_address_literal_resolves_without_a_query() {
+    let mut query = |name: &str, _record: LookupType| panic!("a literal was queried: {name}");
     assert_eq!(
-        resolve_host("::1", Some(NetAddrFamily::V4), &mut query),
-        None,
-        "-4 ::1 names nothing rather than connecting over v6"
-    );
-    assert_eq!(
-        resolve_host("10.0.2.2", Some(NetAddrFamily::V6), &mut query),
-        None
+        resolve_host("192.0.2.1", None, &mut query, &mut |_| false),
+        Ok(v4(1)),
+        "a literal is the address, with no resolver involved and no route needed"
     );
 }
 
 #[test]
 fn a_literal_of_the_excluded_family_is_told_apart_from_an_unknown_name() {
-    assert_eq!(
-        target_failure("::1", Some(NetAddrFamily::V4)),
-        TargetFailure::FamilyMismatch
-    );
-    assert_eq!(
-        target_failure("10.0.2.2", Some(NetAddrFamily::V6)),
-        TargetFailure::FamilyMismatch
-    );
-    assert_eq!(
-        target_failure("nope.invalid", Some(NetAddrFamily::V4)),
-        TargetFailure::Unknown
-    );
-    assert_eq!(
-        target_failure("::1", None),
-        TargetFailure::Unknown,
-        "with no family forced a literal cannot be of the wrong one"
-    );
+    let mut query = |name: &str, _record: LookupType| panic!("a literal was queried: {name}");
+    for (host, family) in [("::1", NetAddrFamily::V4), ("192.0.2.1", NetAddrFamily::V6)] {
+        assert_eq!(
+            resolve_reachable(host, Some(family), &mut query),
+            Err(TargetFailure::FamilyMismatch)
+        );
+    }
     assert_eq!(
         TargetFailure::Unknown.to_string(),
         "Name or service not known"
+    );
+    assert_eq!(
+        TargetFailure::Unanswered.to_string(),
+        "Temporary failure in name resolution"
     );
     assert_eq!(
         TargetFailure::FamilyMismatch.to_string(),
@@ -459,82 +460,159 @@ fn a_literal_of_the_excluded_family_is_told_apart_from_an_unknown_name() {
 
 #[test]
 fn a_name_prefers_ipv6_then_falls_back_to_ipv4() {
-    let v6 = IpAddr::V6(Ipv6Addr::from([
-        0x20, 0x01, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-    ]));
     let mut order = Vec::new();
     let mut query = |_name: &str, record: LookupType| {
         order.push(record);
-        Some(answered(v6))
+        Ok(dual_stack(record))
     };
-    assert_eq!(resolve_host("example.com", None, &mut query), Some(v6));
+    assert_eq!(
+        resolve_reachable("example.com", None, &mut query),
+        Ok(v6(1))
+    );
     assert_eq!(
         order,
         alloc::vec![LookupType::Aaaa],
         "AAAA is tried first and its answer ends the search"
     );
 
-    // With no AAAA, the A record answers.
-    let v4 = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
     let mut order = Vec::new();
     let mut query = |_name: &str, record: LookupType| {
         order.push(record);
         match record {
-            LookupType::Aaaa => Some(negative(ResolveStatus::NoData)),
-            LookupType::A | LookupType::Ptr => Some(answered(v4)),
+            LookupType::Aaaa => Ok(negative(ResolveStatus::NoData)),
+            LookupType::A | LookupType::Ptr => Ok(dual_stack(record)),
         }
     };
-    assert_eq!(resolve_host("example.com", None, &mut query), Some(v4));
+    assert_eq!(
+        resolve_reachable("example.com", None, &mut query),
+        Ok(v4(1))
+    );
     assert_eq!(order, alloc::vec![LookupType::Aaaa, LookupType::A]);
+}
+
+/// A machine whose network routes IPv4 alone resolves a dual-stack name to
+/// the address it can use, not to the IPv6 one it would otherwise prefer.
+#[test]
+fn an_address_nothing_reaches_gives_way_to_one_something_does() {
+    let mut v4_only = |address: IpAddr| matches!(address, IpAddr::V4(_));
+    assert_eq!(
+        resolve_host(
+            "example.com",
+            None,
+            &mut |_, record| Ok(dual_stack(record)),
+            &mut v4_only
+        ),
+        Ok(v4(1))
+    );
+
+    let mut query = |_name: &str, _record: LookupType| {
+        Ok(Resolution {
+            status: ResolveStatus::Success,
+            answer: Answer::Addresses(AddrList::from_addrs(&[v6(1), v6(2)])),
+            ttl_secs: 60,
+        })
+    };
+    assert_eq!(
+        resolve_host("example.com", None, &mut query, &mut |address| address
+            == v6(2)),
+        Ok(v6(2)),
+        "an unreachable first address does not hide a reachable second"
+    );
+}
+
+#[test]
+fn a_name_with_no_reachable_address_still_names_its_preferred_one() {
+    assert_eq!(
+        resolve_host(
+            "example.com",
+            None,
+            &mut |_, record| Ok(dual_stack(record)),
+            &mut |_| false
+        ),
+        Ok(v6(1)),
+        "the caller's own attempt then says the network is unreachable"
+    );
 }
 
 #[test]
 fn a_forced_family_queries_only_that_record_type() {
-    let v4 = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
     let mut order = Vec::new();
     let mut query = |_name: &str, record: LookupType| {
         order.push(record);
-        Some(answered(v4))
+        Ok(dual_stack(record))
     };
     assert_eq!(
-        resolve_host("example.com", Some(NetAddrFamily::V4), &mut query),
-        Some(v4)
+        resolve_reachable("example.com", Some(NetAddrFamily::V4), &mut query),
+        Ok(v4(1))
     );
     assert_eq!(order, alloc::vec![LookupType::A], "-4 never asks for AAAA");
 }
 
 #[test]
-fn a_name_that_does_not_exist_resolves_to_nothing() {
-    let mut query = |_name: &str, _record: LookupType| Some(negative(ResolveStatus::NonExistent));
-    assert_eq!(resolve_host("nope.invalid", None, &mut query), None);
-}
-
-#[test]
 fn a_query_failure_moves_on_to_the_next_record_type() {
-    let v4 = IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3));
     let mut query = |_name: &str, record: LookupType| match record {
-        // A failed AAAA query (no server, transport error) must not mask a
-        // usable A record.
-        LookupType::Aaaa => None,
-        LookupType::A | LookupType::Ptr => Some(answered(v4)),
-    };
-    assert_eq!(resolve_host("example.com", None, &mut query), Some(v4));
-}
-
-#[test]
-fn a_success_with_no_address_is_not_an_answer() {
-    let mut query = |_name: &str, _record: LookupType| {
-        Some(Resolution {
-            status: ResolveStatus::Success,
-            answer: Answer::Addresses(AddrList::default()),
-            ttl_secs: 60,
-        })
+        // A failed AAAA query must not mask a usable A record.
+        LookupType::Aaaa => Err(ResolveError::Transport(Errno::NetworkUnreachable)),
+        LookupType::A | LookupType::Ptr => Ok(dual_stack(record)),
     };
     assert_eq!(
-        resolve_host("example.com", None, &mut query),
-        None,
-        "a Success carrying no address never yields a fabricated one"
+        resolve_reachable("example.com", None, &mut query),
+        Ok(v4(1))
     );
+}
+
+/// The answers that settle a name are told apart from there being no answer,
+/// whose fix is the network's rather than the name's.
+#[test]
+fn an_unanswered_name_is_told_apart_from_an_unknown_one() {
+    let concluded = |aaaa: Result<Resolution, ResolveError>,
+                     a: Result<Resolution, ResolveError>| {
+        resolve_reachable(
+            "example.com",
+            None,
+            &mut |_: &str, record: LookupType| match record {
+                LookupType::Aaaa => aaaa,
+                LookupType::A | LookupType::Ptr => a,
+            },
+        )
+    };
+    let nothing = || Ok(negative(ResolveStatus::NoData));
+    let gone = || Ok(negative(ResolveStatus::NonExistent));
+    let silent = || Ok(negative(ResolveStatus::Timeout));
+
+    for (aaaa, a) in [
+        (gone(), gone()),
+        (nothing(), nothing()),
+        (silent(), gone()),
+        (Ok(empty_success()), Ok(empty_success())),
+        (
+            Err(ResolveError::InvalidName(DnsError::NameTooLong)),
+            silent(),
+        ),
+    ] {
+        assert_eq!(concluded(aaaa, a), Err(TargetFailure::Unknown));
+    }
+    for (aaaa, a) in [
+        (silent(), silent()),
+        (nothing(), silent()),
+        (silent(), nothing()),
+        (Err(ResolveError::NoServers), Err(ResolveError::NoServers)),
+        (
+            Err(ResolveError::Transport(Errno::NetworkUnreachable)),
+            nothing(),
+        ),
+    ] {
+        assert_eq!(concluded(aaaa, a), Err(TargetFailure::Unanswered));
+    }
+}
+
+/// A success whose answer holds no address, which is no answer.
+fn empty_success() -> Resolution {
+    Resolution {
+        status: ResolveStatus::Success,
+        answer: Answer::Addresses(AddrList::default()),
+        ttl_secs: 60,
+    }
 }
 
 #[test]

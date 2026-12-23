@@ -1,9 +1,9 @@
-//! A running count of something given up on, due for a record each time it
-//! doubles.
+//! A running count due for a record each time it doubles.
 
-/// A count of losses recorded by its running total each time it has doubled
-/// since the last record: the first loss is always recorded, and a flood of
-/// them costs the log a record per doubling rather than one per loss.
+/// A count of something others set the rate of, recorded by its running total
+/// each time it has doubled since the last record: the first is always
+/// recorded, and a flood costs the log a record per doubling rather than one
+/// each.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct Doubling {
     count: u64,

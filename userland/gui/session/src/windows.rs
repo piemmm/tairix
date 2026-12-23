@@ -80,6 +80,7 @@ use crate::resolution::ResolutionPrompt;
 use crate::saver::SaverCatalog;
 use crate::session::DesktopSession;
 use crate::shell::DesktopShell;
+use crate::tip::TipSource;
 use crate::wallpaper::WallpaperService;
 
 /// Event id of the one-shot announcement that a served window's first
@@ -3364,7 +3365,7 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
         // plate later needs only the screen.
         let wm = self.windows.wm_id(window_id).ok_or(Errno::NotFound)?;
         self.shell
-            .declare_tooltip(wm, region, text, self.compositor);
+            .declare_tooltip(TipSource::Window(wm), region, text, self.compositor);
         Ok(())
     }
 
@@ -3442,7 +3443,7 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
         self.apps.window_gone(window_id);
         // Nothing a dead window declared can still be true.
         if let Some(wm) = self.windows.wm_id(window_id) {
-            self.shell.forget_tooltip(wm);
+            self.shell.forget_tooltip(TipSource::Window(wm));
             if self.shell.pointer_lock() == Some(wm) {
                 let _ = self.shell.unlock_pointer(self.compositor);
             }
@@ -3757,9 +3758,10 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
     }
 
     fn drag_requested(&mut self, window_id: u64, items: &DragItems) -> Result<(), Errno> {
-        // A drag may not take the pointer from the lock, the picker, or a
-        // prompt, any more than a menu may, nor start in a held window.
-        if self.seat_held || self.windows.is_held(window_id) {
+        // A drag may not take the pointer from the lock, the picker, a prompt
+        // or a menu, one lent the window it would start in among them, nor
+        // start in a held window.
+        if self.seat_held || self.menu.is_open() || self.windows.is_held(window_id) {
             return Err(Errno::SeatBusy);
         }
         let wm = self.windows.wm_id(window_id).ok_or(Errno::NotFound)?;
@@ -4243,7 +4245,6 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
 
     fn documents_folder_requested(
         &mut self,
-        window_id: u64,
         owner: ProcId,
         app: Option<&AttestedApp>,
     ) -> Result<(), Errno> {
@@ -4255,7 +4256,6 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
         match named {
             Ok((app, name)) => {
                 self.documents.ask(DocumentsAsk {
-                    window_id,
                     owner,
                     app: *app,
                     name,
@@ -4269,12 +4269,7 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
         }
     }
 
-    fn documents_folder_refused(
-        &mut self,
-        _caller: ProcId,
-        app: Option<&AttestedApp>,
-        _window_id: u64,
-    ) {
+    fn documents_folder_refused(&mut self, _caller: ProcId, app: Option<&AttestedApp>) {
         documents::note(self.shell.audit(), app, Err(before::OWED));
     }
 

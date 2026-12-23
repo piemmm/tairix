@@ -748,9 +748,10 @@ one.
 
 The MAC is one constant (`VIRT_SESSION_NIC_MAC`) read by both the runner
 that creates the device and the image builder that writes the
-configuration binding it, so the session can never boot a NIC that no
-managed interface claims — the silent no-network failure that shape
-removes.
+configuration binding it, so the session's NIC is always `vwan`. A NIC
+neither entry names, the board's radio among them, is addressed
+automatically under the name it was discovered with
+(`docs/src/userland/networking.md`).
 
 QEMU's user-mode network is a fixed topology: the guest leases
 `10.0.2.15/24`, the gateway and DNS forwarder are `10.0.2.2` and
@@ -1103,20 +1104,9 @@ QEMU — the same gap as the console / GIC).
 The `virt` board has no `SiFive` Test device; QEMU verticals report
 their result through **ARM semihosting** (`kernel/arch/aarch64::qemu_exit`).
 With `-semihosting-config enable=on,target=native`, the guest issues a
-`SYS_EXIT` semihosting call (`HLT #0xF000`): a success exit makes QEMU
-exit with status `0`, any other status is a failure. This matches
-riscv64's zero-is-pass convention (and is the inverse of x86_64's
-non-zero `isa-debug-exit`), so the host-side decode is per-arch
-(`tairix_qemu::aarch64::outcome_from_status`).
-
-`exit_failure` takes a `NonZeroU16`. The `SYS_EXIT` subcode *is* the host
-exit status, so a zero-coded failure would exit QEMU with status 0 and
-the runner would read the failing run as a pass. The host keeps eight
-bits of that status, so the pure `qemu_exit::fail_subcode(code)` carries
-a code past them as `255` rather than let `256` wrap onto the pass
-status; its unit test walks the whole `1..=0xFFFF` domain. Fixtures mint
-their codes with `tairix_itest_finisher::fail_point!`, which rejects a
-zero literal at compile time.
+`SYS_EXIT` semihosting call (`HLT #0xF000`) whose subcode is QEMU's exit
+status: the port-neutral `PASS_STATUS` for a pass, and `fail_status(code)` for
+a failure ([the QEMU exit status](../architecture/kernel.md#the-qemu-exit-status)).
 
 ## Stage 3 architecture primitives
 

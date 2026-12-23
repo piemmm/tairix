@@ -293,6 +293,16 @@ While a chain is up the seat's pointer and keyboard route to it:
   for the desktop's own menus, the served request for an application's — not
   at the frame that draws it: every event queued behind it routes to the
   chain (D34).
+- **Nothing behind the chain is told of the pointer.** The shell gives the
+  pointer up as the chain is first drawn (`DesktopShell::yield_pointer`), so
+  the bar and the windows light nothing under it and what the pointer's rest
+  had opened — a readout, the window picker, an application's tooltip — goes
+  at once, with no event to follow. The seat only follows the device until the
+  chain has gone and a pointer event is next the shell's.
+- **A lent window has the pointer over it** (§1.4) as any window has, a press
+  held there until it comes up included, wherever it is dragged. The menu
+  still holds the seat, so that press starts no desktop drag
+  (`Errno::SeatBusy`).
 - A press **inside** the chain — any plate, the information panel — acts
   there.
 - A press **outside** the chain dismisses it and is **consumed**, not

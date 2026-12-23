@@ -367,6 +367,46 @@ fn disable_dhcp_withdraws_the_lease_and_stops_the_client() {
     assert!(c.iface().ipv4().is_none(), "its lease is withdrawn");
 }
 
+/// A disabled family asks for no address: a client left running would
+/// broadcast from an interface policy says carries no IPv4.
+#[test]
+fn disabling_ipv4_stops_its_client_and_enabling_it_starts_none() {
+    let mut c = dhcp_client();
+    let xid = discover_xid(&c.advance_collect(t(0)).frames[0].bytes);
+    c.on_frame_collect(&dhcp_server_frame(2, xid, Some(3600)), t(0));
+    c.on_frame_collect(&dhcp_server_frame(5, xid, Some(3600)), t(0));
+    assert!(c.dhcp_active() && c.iface().ipv4().is_some());
+    c.set_ipv4_enabled(false);
+    assert!(!c.dhcp_active() && c.iface().ipv4().is_none());
+    assert!(
+        c.advance_collect(t(1800)).frames.is_empty(),
+        "nothing is renewed"
+    );
+    c.set_ipv4_enabled(true);
+    assert!(!c.dhcp_active(), "the method is the caller's to restore");
+}
+
+/// The one IPv4 address the interface holds is the one configured, so a client
+/// left running could only take it away.
+#[test]
+fn a_static_assignment_stops_a_running_client() {
+    let mut c = dhcp_client();
+    let xid = discover_xid(&c.advance_collect(t(0)).frames[0].bytes);
+    c.on_frame_collect(&dhcp_server_frame(2, xid, Some(3600)), t(0));
+    c.set_ipv4_config(V4_A, 24, None).expect("assigned");
+    assert!(!c.dhcp_active());
+    c.on_frame_collect(&dhcp_server_frame(5, xid, Some(3600)), t(0));
+    assert_eq!(c.iface().ipv4(), Some((V4_A, 24)));
+}
+
+/// A refused assignment changes nothing, the client included.
+#[test]
+fn a_refused_static_assignment_leaves_the_client_running() {
+    let mut c = dhcp_client();
+    assert!(c.set_ipv4_config(Ipv4Addr::BROADCAST, 24, None).is_err());
+    assert!(c.dhcp_active());
+}
+
 #[test]
 fn dhcp_dns_servers_are_surfaced_from_the_lease() {
     let mut c = dhcp_client();
@@ -670,6 +710,17 @@ fn disable_dhcp6_withdraws_the_lease_and_stops_the_client() {
     c.disable_dhcp6();
     assert!(!c.dhcp6_active(), "the client is stopped");
     assert!(!has_dhcp6_addr(&c), "its lease is withdrawn");
+}
+
+#[test]
+fn disabling_ipv6_stops_its_client_and_enabling_it_starts_none() {
+    let mut c = dhcp6_client();
+    dhcp6_drive_to_bound(&mut c);
+    assert!(c.dhcp6_active() && has_dhcp6_addr(&c));
+    c.set_ipv6_enabled(false, t(10));
+    assert!(!c.dhcp6_active() && !has_dhcp6_addr(&c));
+    c.set_ipv6_enabled(true, t(11));
+    assert!(!c.dhcp6_active(), "the method is the caller's to restore");
 }
 
 #[test]
@@ -1531,8 +1582,91 @@ fn forgetting_the_network_keeps_the_buffers_of_its_parked_packets() {
         .expect("parked while the neighbour resolves");
     let pooled = a.bufs.free.len();
     a.forget_the_network();
-    assert!(a.pending.is_empty());
+    assert!(a.parked.take_oldest().is_none());
     assert_eq!(a.bufs.free.len(), pooled + 1);
+}
+
+/// The destination hardware addresses of the IPv4 packets among `frames`.
+fn ipv4_receivers(frames: &[TxFrame]) -> Vec<MacAddress> {
+    frames
+        .iter()
+        .filter_map(|frame| EthernetFrame::parse(&frame.bytes))
+        .filter(|eth| eth.ethertype == ETHERTYPE_IPV4)
+        .map(|eth| eth.destination)
+        .collect()
+}
+
+#[test]
+fn a_resolved_next_hop_releases_its_own_packets_and_no_others() {
+    let mut a = stack(MAC_A, IID_A);
+    a.set_ipv4_config(V4_A, 24, None).expect("configure A");
+    let silent = Ipv4Addr::new(10, 0, 2, 77);
+    for (sequence, dest) in [(1, silent), (2, V4_B), (3, V4_B)] {
+        a.send_echo_request_collect(IpAddr::V4(dest), 1, sequence, b"x", t(0))
+            .expect("parked");
+    }
+
+    let answered = a.on_frame_collect(&arp_request(MAC_B, V4_B, V4_A), t(0));
+    assert_eq!(ipv4_receivers(&answered.frames), [MAC_B, MAC_B]);
+    assert!(a.parked.holds(IpAddr::V4(silent)));
+    assert_eq!(a.counters().pending_dropped, 0);
+}
+
+#[test]
+fn a_sweep_of_silent_hosts_loses_no_packet_of_one_that_answers() {
+    let mut config = StackConfig::new(facts(MAC_A), IID_A, STACK_HASH_KEY);
+    config.neighbor_capacity = 4;
+    let mut a = Stack::new(&config, random_source(), t(0)).expect("valid facts");
+    a.set_ipv4_config(V4_A, 24, None).expect("configure A");
+    for host in 100..104 {
+        a.send_echo_request_collect(IpAddr::V4(Ipv4Addr::new(10, 0, 2, host)), 1, 1, b"x", t(0))
+            .expect("parked");
+    }
+    a.send_echo_request_collect(IpAddr::V4(V4_B), 1, 1, b"x", t(0))
+        .expect("parked");
+    assert_eq!(
+        a.counters().pending_dropped,
+        1,
+        "the address the cache stopped resolving takes its packet with it"
+    );
+    assert!(!a.parked.holds(IpAddr::V4(Ipv4Addr::new(10, 0, 2, 100))));
+
+    let answered = a.on_frame_collect(&arp_request(MAC_B, V4_B, V4_A), t(0));
+    assert_eq!(ipv4_receivers(&answered.frames), [MAC_B]);
+}
+
+#[test]
+fn a_redirect_naming_the_targets_link_address_releases_what_waited_for_it() {
+    let mut a = stack(MAC_A, IID_A);
+    let mut b = stack(MAC_B, IID_B);
+    bring_up(&mut a, &mut b);
+    a.on_frame_collect(
+        &router_advertisement_frame(ALL_NODES, ipv6_multicast_mac(&ALL_NODES)),
+        t(2),
+    );
+    a.advance_collect(t(2));
+    a.advance_collect(t(3));
+
+    let better = Ipv6Addr::new(0xFE80, 0, 0, 0, 0, 0, 0, 0xDD);
+    let better_mac = MacAddress([2, 0, 0, 0, 0, 0xDD]);
+    a.send_echo_request_collect(IpAddr::V6(better), 1, 1, b"x", t(3))
+        .expect("parked");
+    assert!(a.parked.holds(IpAddr::V6(better)));
+
+    let mut body = vec![0u8; 4];
+    body.extend_from_slice(&better.octets());
+    body.extend_from_slice(&Ipv6Addr::new(0x2001, 0x0DB8, 0xFF, 0, 0, 0, 0, 1).octets());
+    body.extend_from_slice(&[2, 1]); // target link-layer address option
+    body.extend_from_slice(better_mac.as_octets());
+    let redirect =
+        icmpv6_frame_from_router(link_local(IID_A), MAC_A, crate::nd::TYPE_REDIRECT, &body);
+    let released = a.on_frame_collect(&redirect, t(3));
+    assert!(released
+        .frames
+        .iter()
+        .filter_map(|frame| EthernetFrame::parse(&frame.bytes))
+        .any(|eth| eth.destination == better_mac));
+    assert!(!a.parked.holds(IpAddr::V6(better)));
 }
 
 #[test]

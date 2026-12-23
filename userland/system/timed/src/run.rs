@@ -71,15 +71,15 @@ mod program {
     use tairix_net::addr::IpAddr;
     use tairix_net::ntp::PORT;
     use tairix_procinfo::{BoundedTransport, ListError, WalkStep, ANSWER_WITHIN_NS};
-    use tairix_resolver::RtDnsTransport;
+    use tairix_resolver::{RtDnsTransport, TargetFailure};
     use tairix_rng::{FastRng, RandU64};
     use tairix_rt::{LogSink, PrivatePort, WaitSet};
     use tairix_sandbox::host::ParserSandbox;
     use tairix_sandbox::rt::{worker_role, RtLauncher};
     use tairix_sandbox::timesync::TimeSyncService;
     use tairix_timed::{
-        Clock, NetworkTime, Reactor, Reading, RecordStore, Retune, RtcSource, Timed, TimedConfig,
-        Transport, Unstarted, Watching, Woken,
+        Clock, NetworkTime, Reactor, Reading, RecordStore, Retune, RtcSource, ServerAddresses,
+        Timed, TimedConfig, Transport, Unsent, Unstarted, Watching, Woken,
     };
     use tairix_timesync::events::{
         CONFIG_REFUSED, NOTICE_NOT_FOLLOWED, SERVICE_UNAVAILABLE, TIMED_RANGE_START,
@@ -202,19 +202,19 @@ mod program {
     }
 
     /// The production [`Transport`]: a UDP datagram socket per address family,
-    /// with each configured server's name resolved once and cached.
+    /// with each server's address looked up as [`ServerAddresses`] says.
     ///
     /// Resolution is lazy and per-server rather than a start-up sweep: a
     /// machine whose network comes up after this service does would otherwise
     /// have resolved nothing and never retried. A name that does not resolve
-    /// yet simply fails the send, and the engine's own timeout and bounded
-    /// backoff pace the next attempt.
+    /// yet fails the request, and the engine's own timeout and bounded backoff
+    /// pace the next attempt.
     ///
     /// The stub-resolver transport is opened lazily too, and only for a server
     /// that is *not* an address literal: a machine configured with literals
     /// never binds a resolver delivery port or a wait-set it would not use.
     struct RtTransport {
-        servers: Vec<ServerEntry>,
+        servers: ServerAddresses,
         dns: Option<RtDnsTransport>,
         /// The process-private port the stack delivers replies to.
         deliver: u64,
@@ -222,57 +222,15 @@ mod program {
         v6: Option<SocketId>,
     }
 
-    /// One selected server: its spelling and, once known, its address.
-    struct ServerEntry {
-        name: Vec<u8>,
-        address: Option<IpAddr>,
-    }
-
     impl RtTransport {
-        /// Build the transport over the selected servers.
-        ///
-        /// A network-supplied server arrives as an address and is entered
-        /// already resolved, so a machine whose only DNS advice would have
-        /// come from the same lease never needs a resolver to keep time.
         fn new(servers: &[TimeServer], deliver: u64) -> Self {
-            let servers = servers
-                .iter()
-                .take(MAX_TIME_SERVERS)
-                .map(|server| ServerEntry {
-                    name: server.name.as_bytes().to_vec(),
-                    address: server.address,
-                })
-                .collect();
             Self {
-                servers,
+                servers: ServerAddresses::new(servers),
                 dns: None,
                 deliver,
                 v4: None,
                 v6: None,
             }
-        }
-
-        /// The address of the server at `index`, resolving and caching it on
-        /// first use.
-        fn address_of(&mut self, index: u8) -> Option<IpAddr> {
-            let entry = self.servers.get(usize::from(index))?;
-            if let Some(address) = entry.address {
-                return Some(address);
-            }
-            let name = core::str::from_utf8(&entry.name).ok()?;
-            // An address literal is answered by the one shared spelling
-            // policy without a resolver at all, which is what lets a machine
-            // with no DNS configured still keep time.
-            let resolved = if let Some(address) = tairix_resolver::literal_address(name, None) {
-                address
-            } else {
-                if self.dns.is_none() {
-                    self.dns = RtDnsTransport::open().ok();
-                }
-                self.dns.as_mut()?.host_address(name, None)?
-            };
-            self.servers.get_mut(usize::from(index))?.address = Some(resolved);
-            Some(resolved)
         }
 
         /// The datagram socket for `family`, opened on first use with a
@@ -300,11 +258,26 @@ mod program {
         }
     }
 
+    /// Look `name` up, opening the resolver's transport into `dns` if an
+    /// address literal does not already answer it.
+    fn look_up(dns: &mut Option<RtDnsTransport>, name: &str) -> Result<IpAddr, TargetFailure> {
+        if let Some(address) = tairix_resolver::literal_address(name, None) {
+            return Ok(address);
+        }
+        if dns.is_none() {
+            *dns = RtDnsTransport::open().ok();
+        }
+        dns.as_mut()
+            .ok_or(TargetFailure::Unanswered)?
+            .host_address(name, None)
+    }
+
     impl Transport for RtTransport {
         type Route = (SocketId, SocketAddr);
 
-        fn route(&mut self, index: u8) -> Result<Self::Route, Errno> {
-            let address = self.address_of(index).ok_or(Errno::NetworkUnreachable)?;
+        fn route(&mut self, index: u8) -> Result<Self::Route, Unsent> {
+            let Self { servers, dns, .. } = self;
+            let address = servers.address(index, &mut |name| look_up(dns, name))?;
             let (family, addr) = tairix_abi::net_ipc::address_parts(address);
             let socket = self.socket_for(family)?;
             let dest = SocketAddr {

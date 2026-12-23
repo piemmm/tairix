@@ -30,7 +30,7 @@ ahead of it (§2.4).
 | NM-S1 | Neighbour-cache read seam (ARP + NDP): `lib/net` iterator, the `NetNeighborRecord` ABI + `NET_NEIGHBORS` query, netstack serve, `lib/procinfo` resolver + `state:net/<iface>/neighbors`; engine L2-adjacency ingest | done |
 | NM-S2 | Routing-table + gateway read seam, and router discovery: `NetRouteRecord` ABI + `NET_ROUTES` query, netstack serve, `lib/procinfo` resolver + `state:net/<iface>/routes` (keeps NETWORK §5's promise), the RA-learned IPv6 default routers; engine router/gateway ingest | done |
 | NM-F | Passive device-class and OS inference: the pure inference engine over the inventory's signals (routing role, MAC OUI vendor, advertised service types and TXT model), the committed IEEE MA-L OUI vendor database with its `cargo xtask` generator and drift gate, and the OS emblems a host is marked with | done |
-| NM3 | Active reachability probing, configurable and polite: the pure probe engine (token-bucket rate limit, bounded concurrency, injected socket+clock seam), the ICMP-echo subnet sweep and the TCP-connect well-known-service check, the reply-TTL and open-port evidence they add to NM-F's inference, the audit events, and the settings pane that holds the posture | done |
+| NM3 | Active reachability probing, configurable and polite: the pure probe engine (hosts on the attached links only, passes with a rest between, one token bucket, bounded concurrency), the ICMP-echo subnet sweep and the TCP-connect well-known-service check, the reply-TTL and open-port evidence they add to NM-F's inference, the log records, and the settings pane that holds the posture | done |
 | NM-S3 | The traceroute seam: per-send hop-limit control and ICMP-error delivery to the owning socket (`lib/net` quoted-packet demux, netstack routing, `lib/rt` wrappers), plus the `traceroute` command app and its QEMU vertical as the minimal consumer | done |
 | NM4 | Inter-network topology: engine hop-by-hop path discovery to user-entered targets (LAN or WAN) over NM-S3, per-hop reverse DNS, and the "beyond the gateway" map region | planned |
 | NM-S4 | The passive packet-capture seam: a receive-only, capability-gated, bounded link-layer capture socket from netstack, and the driver capture tap upstream of the receive pre-filter so non-IP ethertypes (STP, LLDP, …) reach it; `lib/rt` wrappers; audited | planned |
@@ -70,14 +70,15 @@ invariants, never status.
   (no window) is fatal and states its reason on `stderr`.
 - **Active probing is configurable, defaulting to polite, and always
   bounded.** The settings pane holds a posture — `passive`, `polite` (the
-  default), `thorough` — plus the rate and concurrency knobs; it is persisted
-  in the app's own app-data store (§16.3) and read at start, never written
-  from the interactive loop (§28). Every probe campaign is rate-limited by a
-  token bucket, bounded in concurrency, bounded in target set (sweeps cover
-  only subnets this host is attached to; ping/traceroute to a single
+  default), `thorough` — and nothing else: each posture's pace and sweep size
+  are a fixed preset. It is persisted in the app's own app-data store (§16.3)
+  and read at start, never written from the interactive loop (§28); one that
+  cannot be read is `passive`. Every probe, echo or connect, costs a token from
+  one bucket; the prober is bounded in concurrency and in target set (only
+  hosts on links this host is attached to; ping/traceroute to a single
   user-entered host may target any address, LAN or WAN, because it is
-  operator-directed), fails closed on refusal, and is audited through
-  `lib/log` with a stable event id (§5.4, §19.4). Choosing our own CPU/wire
+  operator-directed), rests between passes, fails closed on refusal, and is
+  recorded through `lib/log` with a stable event id (§5.4, §19.4). Choosing our own CPU/wire
   cost is a denial-of-service channel, so the bounds are structural, not
   cosmetic (the ZEROCONF §8 / NETWORK N17 precedent).
 - **Honours the permanent network non-goals.** No LLMNR, no NetBIOS name
@@ -116,8 +117,8 @@ invariants, never status.
   processing; the tap copies them only while a capability-holding capture
   socket is live on that interface.
 - **One engine, pure and host-testable.** The whole map — the model, every
-  ingest, the layout, the viewport, the hit-test, and the probe campaign
-  scheduling — lives in the crate's `no_std` + `alloc`,
+  ingest, the layout, the viewport, the hit-test, and the probe scheduling —
+  lives in the crate's `no_std` + `alloc`,
   `#![forbid(unsafe_code)]` library, driven through injected seams (the typed
   records, a clock, an echo/stream-socket transport). The `Run` binary is thin
   glue over `tairix-rt`. The tested code and the shipped code are the same code
@@ -132,9 +133,9 @@ invariants, never status.
   trusted system services, so netmap needs no parser sandbox of its own.
 - **Event-driven, never polled (§2.23, §28).** The app parks on one wait-set
   holding the window event mailbox, the worker-desk wake, the discovery
-  session's private port, and the animation/probe one-shot deadline. A probe
-  campaign's pacing is a one-shot timer re-armed to the next token, never a
-  spin. Nothing busy-waits.
+  session's private port, and the animation one-shot deadline; the prober's
+  thread parks on its own, over its two delivery ports, until the next token or
+  the earliest answer it stops awaiting. Nothing busy-waits.
 - **Not in this plan:** the `files.app` Network *catalogue* view and the
   discovered-share mount into `Storage:` (that is ZEROCONF Z8/Z9); service
   *publication* (ZEROCONF Z5); any
@@ -226,7 +227,7 @@ app-data store), `CAP_NET` (sockets + discovery), `CAP_NET_DISCOVER_ALL`
 (ICMP echo for reachability and traceroute — administrative),
 `CAP_SYSINFO_GLOBAL` (interface state, routes, segment-wide reads —
 administrative), `CAP_SYSINFO_HW` (interface and neighbour MACs —
-administrative), and `CAP_LOG_EMIT` (audit the probe campaigns). Each is
+administrative), and `CAP_LOG_EMIT` (record each probe pass). Each is
 requested in the increment whose code exercises it — `CAP_NET_RAW` and
 `CAP_LOG_EMIT` with NM3 — never ahead of it, since an unexercised request is
 unaudited surface. Because the tool's core data needs the administrative
@@ -358,19 +359,24 @@ minimalism test is met by *not* minting anything.
 - The host unlocks, logs in, starts the desktop and clicks `netmap`'s Library
   row. The keyboard gate counts three `irq_bind`s, because the NIC driver binds
   one too. The one screendump is gated on `WINDOW_RETITLED`, the session's word
-  that the frame carrying the first read is on screen. *Quit* on the map's slot
-  is the last gesture, sent after the dump is read.
+  that the frame carrying the first read is on screen. After it the host opens
+  *Probe Settings…* from the map's context menu, picks the thorough posture,
+  quits from the map's slot with nothing between the two, and opens the map
+  again from the Library.
 - The dump passes when, inside the window's client, at least
   `NETMAP_MIN_TIER_PIXELS` pixels lie on each tier hue's badge ramp (Sky
   interface, Indigo subnet, Orange gateway). Host tests prove one production
   plate clears that count and counts toward no other tier, and that every hue
   the map draws lies more than twice the tolerance from each tier's ramp.
 - The guest passes on `APP_LOADED` naming the bundle, then the window's create
-  reply, then NM3's finished probe reaching a host, then `netmap`'s own `exit`.
-  The probe record is the map's own, which `log_emit` delivers to the kernel's
-  diagnostic sink and never its audit sink, so the guest latches it there; an
-  exit with no host reached fails the run at once. A map that dies before
-  drawing data exits without a dump, so it cannot pass.
+  reply, then a pass of NM3's probe that reached a host, then `netmap`'s own
+  `exit`, then the second launch's first pass carrying the posture chosen: the
+  store held it however soon after the choice the map quit. The probe records
+  are the map's own, which `log_emit` delivers to the kernel's diagnostic sink
+  and never its audit sink, so the guest latches them there. An exit with no
+  host reached, a refused probe, or a second pass at another posture fails the
+  run at once. A map that dies before drawing data exits without a dump, so it
+  cannot pass.
 
 ### NM2d — services folded into their host
 
@@ -570,39 +576,57 @@ and "beyond this network" `Networking`; a node whose class is unknown draws
 
 ### NM3 — active reachability probing
 
-The pure probe engine: a token-bucket rate limiter and a bounded-concurrency
-campaign scheduler over an injected echo/stream-socket + clock seam, emitting
-one-shot deadlines (never a spin, §2.23). The rate limit is `lib/net`'s one
-`rate::TokenBucket`, whose `ready_at` query gives a tickless caller the
-next-token instant to arm its timer. The ICMP-echo subnet sweep (bounded
-to attached subnets, unicast only) and the TCP-connect check against a
-curated, data-defined well-known-service port set (connect-only; a
-refusal/timeout is a datum, not a retry). The stack refuses only the limited
-broadcast and multicast destinations, so the sweep itself skips each attached
-subnet's network and directed-broadcast addresses. The stack has no
-connect-with-deadline and an unanswered SYN takes minutes to fail, so the
-engine imposes its own connect deadline; a refusal arrives as
-`Closed { Refused }`. The reply-TTL evidence reads the echo reply's hop limit,
-carried on `StackEvent::EchoReply` and in the `SocketEcho` frame's spare byte
-(`ping` prints it as iputils' `ttl=`). Liveness and open-service markers flow
-onto the map's existing host/neighbour nodes, and the reply-TTL banding and
-open-port signals feed NM-F's inference (both weak, both low-weight).
+**What is probed.** `Survey` holds the networks this machine's working links
+are attached to and the hosts the other sources name. A host is probed only
+where it is a unicast host address inside an attached network — never this
+machine's own, nor a network, broadcast, multicast or loopback address — over
+the link it lies on: a link-local address on the link that named it, a routable
+one once, over the most specific network holding it. So no address a peer
+advertises can aim a probe off the attached links. Named hosts come first and
+fill at most half of `MAX_PROBE_TARGETS`, then each attached IPv4 subnet within
+the posture's size is swept whole. IPv6 is never swept.
 
-The posture is the only knob: `passive` does not probe, `polite` (the default)
-and `thorough` probe the same target set — the known hosts plus every attached
-IPv4 subnet small enough to sweep whole (its network and broadcast skipped;
-IPv6 known-hosts only, never swept) — and differ only in pace. Every rate,
-concurrency and target bound is a fixed containment bound keyed to the posture's
-preset; the presets are the single source the engine reads. The posture is held
-in the app's own settings store (one `probe.posture` key), read once at start
-and written off the interactive loop when the chooser settles (§28), through a
-chooser-only settings window opened from the context menu's *Probe Settings…*
-row. Probing is on only with `CAP_NET_RAW`, a prober thread of its own, and a
-non-passive posture; otherwise it is off with a stated notice and the map keeps
-its passive liveness. Every campaign's start, finish and refusal is audited via
-`CAP_LOG_EMIT` in netmap's own `33_000` event range. The probe engine is fuzzed
-against arbitrary answer streams, and the QEMU vertical holds the run to the
-live probe reaching a host before the map is quit.
+**How.** `Probe` is a pure state machine its caller drives with a clock and
+sockets: `poll` says what to do next — send an echo, open or close a connect,
+wait until an instant — and the answers are fed back. It works in passes. Each
+host is echoed once (twice where its last pass had an answer, before it is
+called silent), and one that answers has `WELL_KNOWN_PORTS` connected to and
+closed; a refusal or a timeout is a datum, not a retry. Every host then rests
+`REPROBE_NS` before the next pass; one that appears between passes is probed at
+once and alone, and a probe the stack would not send says nothing of its host
+and is tried again after `RETRY_NS`. The stack has no connect-with-deadline and
+an unanswered SYN takes minutes to fail, so the engine bounds each wait itself
+(`ANSWER_WAIT_NS`). An answer counts only from the host its probe was sent to.
+
+**How hard.** One `lib/net` `rate::TokenBucket` paces echoes and connects
+together; its `ready_at` gives the instant to wake at. The posture is the only
+knob: `passive` probes nothing, `polite` (the default) and `thorough` are fixed
+presets of rate, burst, connects at once and largest subnet swept. The engine is
+`lib/net`'s `trace::PathTrace`'s sibling, not a copy: that settles one path's
+hops in order, this asks many hosts one question.
+
+**Where it runs.** On a prober thread of its own, in turns of bounded length
+that each hand back what they found, one turn outstanding at a time; the window
+adopts every turn and never waits on one. A changed survey or posture reaches it
+at its next turn, and a closed window is a pause: nothing more is sent and what
+is open is closed.
+
+**What it says.** `Reachability` keeps each host's answer, reply hop limit
+(`StackEvent::EchoReply`, the `SocketEcho` frame's spare byte) and open ports,
+joined over all a node's addresses and dropped with the link they were found
+over. Many hosts drop echoes, so silence marks a node unreachable only where the
+stack did not resolve it either; a neighbour-cache entry still being resolved is
+no host, since a sweep makes one for every absent address. The hop-limit banding
+and open ports feed NM-F's inference, both low-weight.
+
+**Consent.** The posture is one key in the app's own store (`probe.posture`),
+read once at start and written off the interactive loop when the chooser settles
+(§28), through the settings window the context menu's *Probe Settings…* opens.
+A stored choice that cannot be read is `passive`. Probing needs `CAP_NET_RAW`
+and a thread; where any of these stops it, or the stack refused part of a pass,
+the window says so. Each pass's start and end is recorded through
+`CAP_LOG_EMIT` in netmap's own `33_000` range, and a refusal once for as long as
+its reason stands.
 
 ### NM-S3 — the traceroute seam + `traceroute` command app
 
@@ -617,7 +641,8 @@ live probe reaching a host before the map is quit.
   probe to send at what hop limit, a bounded window of probes in flight, each
   answer's meaning, and the order hops settle in; NM4 drives it too.
 - `lib/abi`: `SocketRequest::SendEcho` carries `hop_limit` in byte 12 (zero is
-  the default), and `SocketEcho` carries an `EchoOutcome` (`Reply`,
+  the default) and the interface the echo leaves by (zeros leave it to the
+  stack), and `SocketEcho` carries an `EchoOutcome` (`Reply`,
   `HopLimitExceeded`, `Unreachable { code }`, `PacketTooBig { mtu }`,
   `ParameterProblem { code, pointer }`), so a probe socket reads one ordered
   stream; an error carries no payload on either side of the wire.
@@ -625,8 +650,8 @@ live probe reaching a host before the map is quit.
   the echo socket with its CSPRNG-drawn identifier, filtered for a connected
   socket on the quoted *destination* (the error comes from a router, not the
   peer); a reassembly timeout answers no probe. Gate stays `CAP_NET_RAW`.
-- `lib/rt::net::EchoSocket` is the one connected echo socket `ping`,
-  `traceroute` and the map probe through: its own delivery port and wait-sets,
+- `lib/rt::net::EchoSocket` is the one connected echo socket `ping` and
+  `traceroute` probe through: its own delivery port and wait-sets,
   released when it drops, with answers and network changes waited on
   separately so neither wait can be cut short by the other's member.
 - `userland/apps/traceroute`: the Linux `traceroute` surface for ICMP echo —

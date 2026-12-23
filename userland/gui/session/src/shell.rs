@@ -1576,14 +1576,11 @@ impl DesktopShell {
         // the pointer is actually resting on; and a hover it drops or takes up
         // latches a repaint that this very present then draws, rather than one
         // waiting for a frame that may never come.
-        // A carried drag holds the pointer: resolving it here would light the
-        // bar's hover under a slot that may refuse what is carried.
-        if !self.drag_active() {
-            self.router.refresh_pointer_focus(
-                compositor,
-                self.session.taskbar_mut(),
-                &self.presenter,
-            );
+        self.router
+            .refresh_pointer_focus(compositor, self.session.taskbar_mut(), &self.presenter);
+        // The same stack decides what a resting pointer asks a tip of.
+        if self.recheck_tooltip(compositor) {
+            self.present_tooltip(compositor);
         }
         // An open popup's shown rows get their applications' own icons
         // resolved before the paint, so a row that has just scrolled into
@@ -1980,6 +1977,7 @@ impl DesktopShell {
         let corners =
             Corners::painted(scale.scale_length(geom.theme.metrics().popup_corner_radius));
         let blur = geom.theme.backdrop_blur();
+        let opening = self.menu_windows.is_empty();
         let mut kept: Vec<(SurfaceKind, WindowId)> = Vec::new();
         let mut drawn = true;
         for placed in chain.surfaces() {
@@ -2041,6 +2039,12 @@ impl DesktopShell {
             }
         }
         self.menu_windows = kept;
+        // The chain has the pointer from here, whether or not an event
+        // follows: what its rest opened is not left up beside the menu.
+        if opening && !self.menu_windows.is_empty() {
+            self.yield_pointer(compositor);
+            self.present(compositor);
+        }
         match explained {
             Some((region, why)) => self.declare_chain_tooltip(region, &why),
             // A chain that closed, or a row that has nothing to explain, has
@@ -2055,11 +2059,11 @@ impl DesktopShell {
     /// the shell tracks. A close queues its answer on the chain, and a
     /// clipboard chord reaches an open quick-entry field through `clipboard`.
     ///
-    /// Motion alone still reaches the shell, so the tracked pointer and the
-    /// cursor stay in step; its outcome is dropped. What the chain answers is
-    /// its lent window's reaches it as the seat routes any event, and that
-    /// outcome is the embedder's to carry out; nothing else the chain takes
-    /// reaches the shell at all.
+    /// The shell follows the device and counts the rest a row's explanation
+    /// waits on; nothing behind the chain is told of the event. What the chain
+    /// answers is its lent window's, and all of a press held there until it
+    /// comes up, is routed as the seat routes any event, and that outcome is
+    /// the embedder's to carry out.
     pub fn route_to_chain(
         &mut self,
         compositor: &mut Compositor,
@@ -2068,22 +2072,29 @@ impl DesktopShell {
         clipboard: &mut dyn TextClipboard,
         now_ns: u64,
     ) -> Option<ShellOutcome> {
-        let moved = matches!(event, InputEvent::PointerMoved { .. });
-        let applied = moved.then(|| self.apply(*event, compositor, now_ns));
+        if let InputEvent::PointerMoved { to } = *event {
+            self.router.track_pointer(to);
+        }
         let geom = chain_geometry(&self.session, compositor);
-        if let InputEvent::KeyPressed { key, modifiers } = event {
-            let chord = ClipboardChord::of(*key, *modifiers);
-            if chord.is_some_and(|chord| chain.entry_chord(chord, clipboard, &geom).is_some()) {
-                return None;
+        let key = match event {
+            InputEvent::KeyPressed { key, modifiers } => {
+                let chord = ClipboardChord::of(*key, *modifiers);
+                if chord.is_some_and(|chord| chain.entry_chord(chord, clipboard, &geom).is_some()) {
+                    return None;
+                }
+                true
             }
+            InputEvent::KeyReleased { .. } => true,
+            _ => false,
+        };
+        let held = !key && self.lent.is_some() && self.router.holds_press();
+        let at = self.router.pointer();
+        if held || chain.handle(event, at, &geom, now_ns) == ChainAction::Lent {
+            return Some(self.apply(*event, compositor, now_ns));
         }
-        if chain.handle(event, self.router.pointer(), &geom, now_ns) != ChainAction::Lent {
-            return None;
-        }
-        Some(match applied {
-            Some(outcome) => outcome,
-            None => self.apply(*event, compositor, now_ns),
-        })
+        self.yield_pointer(compositor);
+        self.follow_tooltip(event, now_ns, compositor);
+        None
     }
 
     /// Lend `window` to the chain as a row's child, standing with its top
@@ -2101,6 +2112,7 @@ impl DesktopShell {
             }
         }
         if let Some(was) = self.lent.take() {
+            self.yield_pointer(compositor);
             compositor.set_visible(was.window, false);
             // The keyboard goes back where the lend took it from.
             if self.router.focused() == Some(was.window) {
@@ -2177,27 +2189,28 @@ impl DesktopShell {
         Ok(polled)
     }
 
-    /// Record what `window` declared for a region of its own client area, or
+    /// Record what `src` declared for a region of its own client area, or
     /// withdraw it when `text` is empty. Answers whether the screen changed.
     ///
-    /// The compositor resolves where that window's client pixels begin, so a
-    /// declaration landing under a pointer already at rest inside it starts
+    /// A declaration landing under a pointer already at rest on it starts
     /// counting rather than waiting for a sample that will not come.
     pub fn declare_tooltip(
         &mut self,
-        window: WindowId,
+        src: TipSource,
         region: WindowRegion,
         text: &str,
         compositor: &Compositor,
     ) -> bool {
-        let src = TipSource::Window(window);
-        self.tip
-            .declare(src, region, text, tip_origin(src, compositor))
+        let origin = self
+            .tip
+            .resting_at()
+            .and_then(|at| self.tip_under(at, compositor).origin_of(src));
+        self.tip.declare(src, region, text, origin)
     }
 
-    /// Forget everything `window_id` declared: it closed, or its owner died.
-    pub fn forget_tooltip(&mut self, window: WindowId) -> bool {
-        self.tip.forget(TipSource::Window(window))
+    /// Forget everything `src` declared: it closed, or its owner died.
+    pub fn forget_tooltip(&mut self, src: TipSource) -> bool {
+        self.tip.forget(src)
     }
 
     /// Take any tip down and disarm the dwell — a press, a key, a scroll, or
@@ -2208,13 +2221,59 @@ impl DesktopShell {
 
     /// Note the pointer at screen `at`, arming or clearing the dwell.
     pub fn tooltip_pointer(&mut self, at: Point, now_ns: u64, compositor: &Compositor) -> bool {
+        let under = if self.tip.has_declarations() {
+            self.tip_under(at, compositor)
+        } else {
+            TipUnder(None)
+        };
         self.tip
-            .pointer_moved(at, now_ns, |src| tip_origin(src, compositor))
+            .pointer_moved(at, now_ns, |src| under.origin_of(src))
     }
 
-    /// Resolve a dwell that has come due.
-    pub fn tooltip_tick(&mut self, now_ns: u64) -> bool {
-        self.tip.tick(now_ns)
+    /// Resolve a dwell that has come due, answering whether the screen
+    /// changed.
+    pub fn tooltip_tick(&mut self, now_ns: u64, compositor: &Compositor) -> bool {
+        let gone = self.recheck_tooltip(compositor);
+        self.tip.tick(now_ns) || gone
+    }
+
+    /// Take down a tip something has since come in front of, answering
+    /// whether the screen changed.
+    fn recheck_tooltip(&mut self, compositor: &Compositor) -> bool {
+        let Some(at) = self.tip.pending_at() else {
+            return false;
+        };
+        let under = self.tip_under(at, compositor);
+        self.tip.recheck(|src| under.origin_of(src))
+    }
+
+    /// Follow one input `event`: a tip answers a *resting* pointer, so motion
+    /// arms or clears the dwell, and every other event means the user has
+    /// moved on from asking.
+    fn follow_tooltip(&mut self, event: &InputEvent, now_ns: u64, compositor: &Compositor) {
+        if matches!(event, InputEvent::PointerMoved { .. }) {
+            self.tooltip_pointer(self.router.pointer(), now_ns, compositor);
+        } else {
+            self.dismiss_tooltip();
+        }
+    }
+
+    /// The one tip source a pointer at `at` may ask. A tip is drawn over
+    /// everything, so an application's window answers only where it is what is
+    /// drawn there and the pointer is the applications' to use.
+    fn tip_under(&self, at: Point, compositor: &Compositor) -> TipUnder {
+        let over = compositor.window_at(at);
+        let lent = self.lent.map(|lent| lent.window);
+        let source = if !self.menu_windows.is_empty() && (over.is_none() || over != lent) {
+            Some(TipSource::Chain)
+        } else if self.router.yielded() {
+            over.map(TipSource::Desktop)
+        } else if self.session.taskbar().modal_open() {
+            None
+        } else {
+            over.map(TipSource::Window)
+        };
+        TipUnder(source.and_then(|source| Some((source, tip_origin(source, compositor)?))))
     }
 
     /// The park this seat needs, shortened to the moment a pending tip is due.
@@ -3196,9 +3255,6 @@ impl DesktopShell {
         compositor: &mut Compositor,
         now_ns: u64,
     ) -> ShellOutcome {
-        // A tip answers a *resting* pointer: motion arms or clears the dwell,
-        // and every other event means the user has moved on from asking.
-        let moved = matches!(event, InputEvent::PointerMoved { .. });
         let routed = self.router.handle(
             event,
             compositor,
@@ -3206,12 +3262,7 @@ impl DesktopShell {
             &self.presenter,
             now_ns,
         );
-        if moved {
-            let at = self.router.pointer();
-            self.tooltip_pointer(at, now_ns, compositor);
-        } else {
-            self.dismiss_tooltip();
-        }
+        self.follow_tooltip(&event, now_ns, compositor);
         match routed {
             SessionInputResponse::Ignored => ShellOutcome::Ignored,
             SessionInputResponse::WindowManager(response) => {
@@ -3820,6 +3871,21 @@ pub(crate) fn tip_region(rect: Rect) -> Option<WindowRegion> {
 fn tip_origin(src: TipSource, compositor: &Compositor) -> Option<Point> {
     match src {
         TipSource::Chain => Some(CHAIN_ORIGIN),
-        TipSource::Window(id) => Some(compositor.window(id)?.client_rect().origin),
+        TipSource::Window(id) | TipSource::Desktop(id) => {
+            Some(compositor.window(id)?.client_rect().origin)
+        }
+    }
+}
+
+/// The one tip source under the pointer, if any, and where its regions begin.
+#[derive(Copy, Clone, Debug)]
+struct TipUnder(Option<(TipSource, Point)>);
+
+impl TipUnder {
+    /// Where `src`'s regions begin, when it is the source under the pointer.
+    fn origin_of(self, src: TipSource) -> Option<Point> {
+        self.0
+            .filter(|&(under, _)| under == src)
+            .map(|(_, origin)| origin)
     }
 }

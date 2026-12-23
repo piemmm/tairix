@@ -380,5 +380,6 @@ fn the_small_values_carry_their_fields() {
     info[8] = 0;
     info[9] = 0;
     assert_eq!(sta_rates(&info), None, "no statistics kept");
-    assert_eq!(assoc_response_len(&[0, 0, 0, 0, 40, 0, 0, 0]), Some(40));
+    assert_eq!(assoc_request_len(&[40, 1, 0, 0, 9, 0, 0, 0]), Some(296));
+    assert_eq!(assoc_request_len(&[40, 0, 0]), None);
 }

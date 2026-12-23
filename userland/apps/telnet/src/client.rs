@@ -385,7 +385,10 @@ fn connect(
     flush(session, io, out, err)?;
     let endpoint: Endpoint = io
         .resolve(&target.host, target.port, config.family)
-        .ok_or_else(|| TelnetError::Resolve(target.host.clone()))?;
+        .map_err(|reason| TelnetError::Resolve {
+            host: target.host.clone(),
+            reason,
+        })?;
     io.connect(endpoint).map_err(|errno| match errno {
         Errno::PermissionDenied => TelnetError::Denied,
         other => TelnetError::Connect(other),

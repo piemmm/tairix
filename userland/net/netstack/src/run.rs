@@ -344,7 +344,9 @@ mod program {
         let random_factory = Box::new(move || {
             Box::new(InterfaceRandom(temp_parent.fork())) as Box<dyn RandomSource>
         });
-        let mut stack = Netstack::new(random_factory, dhcp_rng_factory(rng.fork()), hash_key);
+        let memory_bytes = tairix_rt::boot_facts().map_or(0, |facts| facts.memory_bytes);
+        let mut stack = Netstack::new(random_factory, dhcp_rng_factory(rng.fork()), hash_key)
+            .sized_for(memory_bytes);
         stack.add_loopback(now())?;
         Ok(stack)
     }
@@ -1039,17 +1041,11 @@ mod program {
         let Some(total) = sockets.lost_to_report() else {
             return;
         };
-        log(
-            &LogSink,
-            &Event {
-                level: Level::Warn,
-                id: events::DELIVERIES_LOST,
-                message: "netstack: deliveries client ports refused were given up on",
-                fields: &[Field {
-                    key: "total",
-                    value: FieldValue::UnsignedInt(total),
-                }],
-            },
+        audit_total(
+            events::DELIVERIES_LOST,
+            Level::Warn,
+            "netstack: deliveries client ports refused were given up on",
+            total,
         );
     }
 
@@ -1091,6 +1087,22 @@ mod program {
                 id,
                 message,
                 fields: &[],
+            },
+        );
+    }
+
+    /// Emit an audit record carrying the running `total` of what it counts.
+    fn audit_total(id: EventId, level: Level, message: &'static str, total: u64) {
+        log(
+            &LogSink,
+            &Event {
+                level,
+                id,
+                message,
+                fields: &[Field {
+                    key: "total",
+                    value: FieldValue::UnsignedInt(total),
+                }],
             },
         );
     }
@@ -1743,11 +1755,16 @@ mod program {
             return false;
         }
         match event {
-            StackEvent::EchoRequestServed { .. } => audit(
-                events::INBOUND_ECHO_SERVED,
-                Level::Info,
-                "netstack: inbound echo request served (reply queued)",
-            ),
+            StackEvent::EchoRequestServed { .. } => {
+                if let Some(total) = stack.echo_served() {
+                    audit_total(
+                        events::INBOUND_ECHO_SERVED,
+                        Level::Info,
+                        "netstack: inbound echo request served (reply queued)",
+                        total,
+                    );
+                }
+            }
             StackEvent::DhcpLeaseAcquired { .. } => audit(
                 events::DHCP_LEASE_ACQUIRED,
                 Level::Info,

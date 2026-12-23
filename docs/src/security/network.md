@@ -24,7 +24,7 @@ model, the defences, and the audit event-id registry for network events.
 | Reflected or eavesdropped multicast DNS (a host turned amplifier; a second listener hearing the segment's answers) | The multicast DNS port and groups are reserved to the discovery service's account; any other principal's bind, connect, or send claiming them is refused `SOCKET_DENIED`. The service relays only datagrams the stack found on-link, answers a peer directly only once per datagram relayed from it, and paces group traffic per interface (`docs/src/userland/discoveryd.md`). |
 | A principal's state outliving it (sockets and memberships held for a dead process) | `netstack` and `discoveryd` watch every principal they hold state for through the kernel's peer-exit watch, and release all of it when the principal exits. |
 | A bond member's link silently failing (path loss going unnoticed) | Bond failover is link-state-driven and audited (`BOND_FAILOVER`, and `BOND_DOWN` when the last member goes); a dead member becomes ineligible immediately, the transmit path re-targets a healthy member and re-announces the bond's presence (gratuitous ARP / unsolicited NA), and per-member health/eligibility is observable. Each transition is audited on the transition itself, never on whether an announcement went with it, so a bond with nothing announceable cannot lose a member silently. A member holds no addresses and refuses direct address assignment (the bond owns them). |
-| A rogue Wi-Fi access point downgrading security, or replaying handshake messages (KRACK) | The supplicant holds message 3's RSNE and RSNXE to the beacon's byte for byte, installs no key twice and reads no frame at or below a verified replay counter; WEP, TKIP and WPA1 are refused, never offered (`docs/src/lib/wlan.md`). |
+| A rogue Wi-Fi access point downgrading security, or replaying handshake messages (KRACK) | The supplicant holds message 3's RSNE and RSNXE to the beacon's byte for byte, installs no key twice and reads no frame at or below a verified replay counter; a radio whose association request asks for less than the join requires ends the join; WEP, TKIP and WPA1 are refused, never offered (`docs/src/lib/wlan.md`). |
 | Traffic with a Wi-Fi network that has not authenticated | The radio's controlled port: the driver admits no data frame but EAPOL until the wireless service opens it, and handshake frames go to the service, never the stack (`docs/src/lib/wlanchan.md`). |
 | Steering the machine's radio, or locating it by the networks around it | The wireless service answers only an administrator (`CAP_NET_ADMIN`) or whoever is at the machine, under the machine's `wireless.control` policy; anyone else reads nothing, and every refusal is audited (`docs/src/userland/wland.md`). |
 | Following the machine from network to network | Each network is joined from a private address derived for it alone, each scan while unjoined goes from a fresh random address (a radio that cannot set one only listens), and every new network but a roam redraws the IP identification key; TCP timestamps count from a per-connection offset. |
@@ -71,14 +71,14 @@ one range test. The assigned identifiers:
 | `16_004` | `ADMIN_REFUSED` | Warn | An admin mutation named an unmanaged interface or the engine refused it. |
 | `16_005` | `SOCKET_MALFORMED` | Warn | A socket-service request frame failed to decode. |
 | `16_006` | `SOCKET_DENIED` | Warn | A socket request was denied: a missing `CAP_NET` or privileged-port grant, or a claim on the multicast DNS port or groups by anyone but the discovery service. |
-| `16_007` | `SOCKET_OPENED` | Info | A socket was opened for a principal. |
-| `16_008` | `SOCKET_REFUSED` | Warn | A socket operation was refused after the capability check (quota, address in use, no route). |
+| `16_007` | `SOCKET_OPENED` | Debug | A socket was opened for a principal, with its type and family. A program opens one for each connection it makes, so it is below the level the log keeps by default. |
+| `16_008` | `SOCKET_REFUSED` | Warn | A socket operation was refused after the capability check (quota, a delivery port not the caller's, the wrong kind of socket); carries the error the caller was given. A send the network could not carry is `SOCKET_UNSENT`. |
 | `16_009` | `DRIVER_BOUND` | Info | A NIC driver's device channel was bound to a managed interface. |
 | `16_010` | `DRIVER_BIND_DENIED` | Warn | A `BindDriver` request was denied for want of `CAP_NET_ADMIN`. |
 | `16_011` | `DRIVER_BIND_FAILED` | Warn | A `BindDriver` passed the gate but could not be carried out (interface stays unbound). |
-| `16_012` | `INBOUND_ECHO_SERVED` | Info | An inbound ICMP/ICMPv6 echo to a local interface was answered. |
+| `16_012` | `INBOUND_ECHO_SERVED` | Info | An inbound ICMP/ICMPv6 echo to a local interface was answered; carries the running total, and is recorded each time that total doubles, so a flood of pings cannot amplify itself through the log. |
 | `16_013` | `SOCKET_LISTENING` | Info | A stream socket entered the passive LISTEN state. |
-| `16_014` | `SOCKET_ACCEPTED` | Info | A passive connection was accepted onto a child stream socket. |
+| `16_014` | `SOCKET_ACCEPTED` | Debug | A passive connection was accepted onto a child stream socket. |
 | `16_015` | `NETWORK_SETTINGS_APPLIED` | Info | The stack-wide `net.*` policy (family enable, SYN-cookie mode, IPv6 privacy, TCP keepalive, TCP ECN) was applied over the `ApplyNetworkSettings` admin op. |
 | `16_016` | `INTERFACE_CONFIG_APPLIED` | Info | A per-interface `network.conf` configuration (static addressing, MTU, family enable) was applied over the `NetInterfaceConfigMsg` admin message. |
 | `16_017` | `BOND_CONFIG_APPLIED` | Info | A bond (link-aggregation) interface was composed or reconfigured over the `NetBondConfigMsg` admin message (members, mode, primary, monitor interval). |
@@ -93,6 +93,12 @@ one range test. The assigned identifiers:
 | `16_026` | `BOND_UP` | Info | A bond acquired its first eligible member and announced its presence so peers learn which member carries its MAC. Deliberately **not** `BOND_FAILOVER`: a bring-up has no previous path to fail over from, and conflating the two made a healthy bond read as a degraded one. |
 | `16_027` | `BOND_DOWN` | Warn | A bond lost its last eligible member and its transmit fails closed until one recovers. An aggregate with no surviving link is a fault, and it announces nothing (no member to announce on), so the log is the only place it surfaces. |
 | `16_028` | `SERVICE_UNAVAILABLE` | Error | The service cannot serve and is exiting, with its reason: an endpoint could not be bound or watched, or the kernel random source could not key the per-boot secrets sequence numbers, SYN cookies, ephemeral ports, and identifiers come from — which fails closed rather than serving predictable ones. |
+| `16_029` | `NOTICE_UNAVAILABLE` | Warn | The network notice could not be published, so surfaces that follow the interfaces keep what they last read until the next change. |
+| `16_030` | `DELIVERIES_LOST` | Warn | Deliveries to client ports were given up on: datagrams a full port refused, or events a port refused for good. Carries the running total, recorded each time it doubles. |
+| `16_031` | `SOCKET_WATCHED` | Info | The discovery service began watching a socket it advertises. |
+| `16_032` | `CHANNEL_LOST` | Warn | A NIC driver's channel stopped serving, so its interface's link is down until a driver binds again. |
+| `16_033` | `CHANNEL_REPLACED` | Info | A returning driver's channel replaced the one its interface had; the interface keeps its addresses and checks them again. |
+| `16_034` | `SOCKET_UNSENT` | Debug | A datagram or echo request could not be sent — nothing routes to its destination, or it is too large for the path; carries the error the caller was given. The state of the network, not a decision about the caller. |
 
 Link-local service discovery is its own service with its own range,
 `25_000` … `25_999` (`docs/src/userland/discoveryd.md`). Its security
@@ -106,14 +112,14 @@ decisions:
 The network map's active reachability probing is its own administrative
 action with its own range, `33_000` … `33_999`
 (`docs/src/desktop/netmap.md`). Choosing the OS's own CPU and wire cost is a
-denial-of-service channel, so every campaign is token-paced, concurrency- and
-target-bounded, and audited at `CAP_LOG_EMIT`:
+denial-of-service channel, so every pass over the hosts is token-paced,
+concurrency- and target-bounded, and recorded:
 
 | Id | Name | Level | Meaning |
 |---|---|---|---|
-| `33_001` | `PROBE_STARTED` | Info | A probe campaign began; carries the posture (`polite`/`thorough`) and the number of targets. |
-| `33_002` | `PROBE_FINISHED` | Info | A campaign finished; carries the count of hosts found reachable. |
-| `33_003` | `PROBE_REFUSED` | Info | A campaign could not probe — raw network access (`CAP_NET_RAW`) was refused, or a delivery socket could not be bound; carries the reason. Probing then stays off and the map draws what it already knows. |
+| `33_001` | `PROBE_STARTED` | Info | A pass over the hosts due a probe began; carries the posture (`polite`/`thorough`) and how many they are. |
+| `33_002` | `PROBE_FINISHED` | Info | A pass ended; carries how many hosts answered and how many did not. |
+| `33_003` | `PROBE_REFUSED` | Info | The stack would not send a probe; carries why, recorded once for as long as the reason stands. Without raw network access (`CAP_NET_RAW`) nothing more is probed; after any other refusal the probe is tried again a minute later. |
 
 The wireless service has its own range, `43_000` … `43_999`
 (`docs/src/userland/wland.md`). Its security decisions:
@@ -124,6 +130,7 @@ The wireless service has its own range, `43_000` … `43_999`
 | `43_009` | `CREDENTIAL_FAILED` | Info | A join failed on its passphrase; carries the interface and the network's name as bytes. |
 | `43_013` | `STORE_DAMAGED` | Error | The known-network store could not be read as a document and was set aside, never overwritten. |
 | `43_016` | `WPA3_ONLY` | Info | A network's access points ended WPA3 transition, so it is never again joined with a PSK. |
+| `43_017` | `REQUEST_REWRITTEN` | Info | A radio's association request carried another RSN element than the join gave it; both are recorded, and the join went by the one sent or ended where that asks for other security. |
 
 The stack-wide `net.*` policy (`net.ipv4.enabled`, `net.ipv6.enabled`,
 `net.ipv6.privacy`, `net.tcp.syncookies`, `net.tcp.keepalive`,

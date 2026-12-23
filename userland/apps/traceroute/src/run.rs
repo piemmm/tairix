@@ -44,7 +44,7 @@ mod program {
             host: &str,
             family: Option<NetAddrFamily>,
         ) -> Result<IpAddr, TargetFailure> {
-            tairix_resolver::target_address(host, family)
+            tairix_resolver::host_address(host, family)
         }
 
         fn reverse(&mut self, addr: IpAddr) -> Option<String> {

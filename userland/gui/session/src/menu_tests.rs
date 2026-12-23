@@ -29,7 +29,7 @@ use crate::menu::{
 const SCREEN: Rect = Rect::new(0, 0, 1280, 800);
 
 /// An owner whose answers are the window engine's.
-const APP: ChainOwner = ChainOwner::App {
+pub(crate) const APP: ChainOwner = ChainOwner::App {
     client: MENU_CLIENT,
     owner: MenuOwner::Window(7),
     open_id: 42,
@@ -2631,7 +2631,7 @@ fn a_restate_closes_what_its_rows_no_longer_open_and_refuses_what_cannot_be_show
 
 /// A guest's root plate: a row whose child its owner gives as it is reached,
 /// and one that gives none.
-fn guest_model() -> ChainModel {
+pub(crate) fn guest_model() -> ChainModel {
     guest_rows("Calc", &[(1, "Info", true), (2, "Quit", false)])
 }
 

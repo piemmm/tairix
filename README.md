@@ -106,7 +106,7 @@ for filesystems, the feature section below.
 | Link-local service browse, resolve, and `.local` lookup (mDNS / DNS-SD, `discoveryd`, `dns-sd`) | ✓ | ✓ | ✓ | — |
 | Link-local service publication (mDNS / DNS-SD): attested, granted and owned; per-network `discovery.mode` | ✓ | ✓ | ✓ | — |
 | Network map (`netmap.app`): topology, advertised services, hardware makers, passive device and OS inference | ✓ | ✓ | ✓ | — |
-| Network map active reachability probing (`netmap.app`: polite ICMP-echo sweep + TCP well-known-port check, posture-configurable, audited) | ✓ | ✓ | ✓ | — |
+| Network map active reachability probing (`netmap.app`: paced ICMP echoes and TCP well-known-port checks of the attached links' hosts, posture-configurable, logged) | ✓ | ✓ | ✓ | — |
 | Network clock synchronisation (`timed`, sandboxed NTP client) | ✓ | ✓ | ✓ | — |
 | Machine settings changed by an elevated administrator through one service (`settingsd`), each change made to the image's defaults as they stand | ✓ | ✓ | ✓ | — |
 | Civil time zones (`lib/tz`, the IANA 2026e store held to `zic`): the desktop's and login screen's clocks local, in the region's date and time formats, chosen in Settings and, for the machine, in Date & Time | ✓ | ✓ | ✓ | ▢ |

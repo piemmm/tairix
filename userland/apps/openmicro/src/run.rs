@@ -641,21 +641,20 @@ mod program {
             let looks = (&self.desktop, self.themes.active());
             match LibraryWindow::open(&mut self.client, self.endpoint, looks, look) {
                 Ok(win) => {
-                    let id = win.id();
                     self.shelf = Some(win);
                     self.show();
-                    self.ask_documents(id);
+                    self.ask_documents();
                 }
                 Err(why) => app::report(APP_NAME, why),
             }
         }
 
-        /// Ask for the documents folder over window `window_id`, once.
-        fn ask_documents(&mut self, window_id: u64) {
+        /// Ask for the documents folder, once.
+        fn ask_documents(&mut self) {
             if self.documents != Documents::Unasked {
                 return;
             }
-            self.documents = match self.client.request_documents_folder(window_id) {
+            self.documents = match self.client.request_documents_folder() {
                 Ok(()) => Documents::Asked,
                 Err(err) => Documents::Refused(format!("{err}")),
             };

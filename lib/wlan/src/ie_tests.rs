@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 
 use tairix_abi::wlan::ChannelWidth;
 
-use super::{bss_elements, elements, ext, id, push, push_ext, IeError, MAX_ELEMENTS};
+use super::{bss_elements, elements, ext, first, id, push, push_ext, IeError, MAX_ELEMENTS};
 
 fn list(parts: &[(u8, &[u8])]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -47,6 +47,17 @@ fn a_truncated_list_yields_one_error_then_nothing() {
     assert_eq!(walk.next(), Some(Err(IeError::Truncated)));
     assert_eq!(walk.next(), None);
     assert_eq!(elements(&[id::SSID]).next(), Some(Err(IeError::Truncated)));
+}
+
+#[test]
+fn the_first_element_is_found_as_far_as_the_list_is_well_formed() {
+    let mut bytes = list(&[(id::SSID, b"ok"), (id::RSN, &[1, 0]), (id::RSN, &[2, 0])]);
+    bytes.extend_from_slice(&[id::RSNX, 9, 0]);
+    assert_eq!(first(&bytes, id::RSN).unwrap().body, &[1, 0]);
+    assert_eq!(first(&bytes, id::RSNX), None);
+    bytes.extend_from_slice(&[0; 8]);
+    assert!(first(&bytes, id::RSNX).is_some());
+    assert_eq!(first(&[], id::RSN), None);
 }
 
 #[test]

@@ -13,6 +13,9 @@ fn ip(last: u8) -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(10, 0, 2, last))
 }
 
+/// Resolution under way, with nothing given up for it.
+const PENDING: LookupResult = LookupResult::Pending { abandoned: None };
+
 fn secs(s: i64) -> Duration64 {
     Duration64::from_secs(s)
 }
@@ -24,7 +27,7 @@ fn table(capacity: usize) -> NeighborTable {
 #[test]
 fn resolution_happy_path() {
     let mut t = table(4);
-    assert_eq!(t.lookup(ip(1), secs(0)), LookupResult::Pending);
+    assert_eq!(t.lookup(ip(1), secs(0)), PENDING);
     assert_eq!(t.entry(ip(1)), Some((NeighborState::Incomplete, None)));
 
     // The first solicitation is due immediately.
@@ -54,7 +57,7 @@ fn unsolicited_confirmation_never_creates_an_entry() {
 #[test]
 fn unsolicited_confirmation_of_incomplete_lands_stale() {
     let mut t = table(4);
-    assert_eq!(t.lookup(ip(1), secs(0)), LookupResult::Pending);
+    assert_eq!(t.lookup(ip(1), secs(0)), PENDING);
     t.confirm(ip(1), MAC_A, false, true, secs(0));
     assert_eq!(t.entry(ip(1)), Some((NeighborState::Stale, Some(MAC_A))));
 }
@@ -63,7 +66,7 @@ fn unsolicited_confirmation_of_incomplete_lands_stale() {
 fn resolution_failure_after_max_solicitations() {
     let mut t = table(4);
     let config = NeighborConfig::default();
-    assert_eq!(t.lookup(ip(1), secs(0)), LookupResult::Pending);
+    assert_eq!(t.lookup(ip(1), secs(0)), PENDING);
 
     let mut now = 0;
     for _ in 0..config.max_multicast_solicit {
@@ -224,17 +227,87 @@ fn capacity_evicts_least_recently_used_resolved_entry() {
 }
 
 #[test]
-fn full_table_of_resolving_entries_fails_closed() {
+fn a_sweep_of_silent_addresses_displaces_only_other_silent_ones() {
     let mut t = table(2);
-    assert_eq!(t.lookup(ip(1), secs(0)), LookupResult::Pending);
-    assert_eq!(t.lookup(ip(2), secs(0)), LookupResult::Pending);
+    t.learn(ip(1), MAC_A);
+    t.learn(ip(2), MAC_B);
+    assert_eq!(t.lookup(ip(10), secs(0)), PENDING);
+    assert_eq!(t.lookup(ip(11), secs(0)), PENDING);
 
-    // A third resolution cannot evict live resolution state.
-    assert_eq!(t.lookup(ip(3), secs(0)), LookupResult::TableFull);
-    // Nor can a learned binding.
-    t.learn(ip(4), MAC_A);
-    assert_eq!(t.entry(ip(4)), None);
-    assert_eq!(t.len(), 2);
+    // Asking again for the oldest leaves it the oldest: it is the one that
+    // has had longest to answer.
+    assert_eq!(t.lookup(ip(10), secs(0)), PENDING);
+    assert_eq!(
+        t.lookup(ip(12), secs(0)),
+        LookupResult::Pending {
+            abandoned: Some(ip(10))
+        }
+    );
+    assert_eq!(t.entry(ip(10)), None);
+    assert_eq!(t.lookup(ip(1), secs(0)), LookupResult::Send(MAC_A));
+    assert_eq!(t.lookup(ip(2), secs(0)), LookupResult::Send(MAC_B));
+
+    // The one given up is asked for no more.
+    let asked = t.advance(secs(0));
+    assert_eq!(
+        asked,
+        [
+            NeighborAction::SolicitMulticast { ip: ip(11) },
+            NeighborAction::SolicitMulticast { ip: ip(12) },
+        ]
+    );
+}
+
+#[test]
+fn a_resolved_address_leaves_the_resolving_for_another() {
+    let mut t = table(1);
+    assert_eq!(t.lookup(ip(1), secs(0)), PENDING);
+    t.confirm(ip(1), MAC_A, true, true, secs(0));
+    assert_eq!(t.lookup(ip(2), secs(0)), PENDING);
+    // A binding the peer sent resolves it as well, and takes the place of the
+    // least recently used.
+    t.learn(ip(2), MAC_B);
+    assert_eq!(t.len(), 1);
+    assert_eq!(t.entry(ip(2)), Some((NeighborState::Stale, Some(MAC_B))));
+    assert_eq!(t.next_deadline(), None, "neither has anything due");
+}
+
+#[test]
+fn every_way_out_of_the_table_disarms_the_entry() {
+    let mut t = table(1);
+    t.lookup(ip(1), secs(0));
+    t.confirm(ip(1), MAC_A, true, true, secs(0));
+    assert!(t.next_deadline().is_some());
+    // Evicted while reachable.
+    t.learn(ip(2), MAC_B);
+    assert_eq!(t.next_deadline(), None);
+
+    t.lookup(ip(3), secs(0));
+    t.remove(ip(3));
+    assert_eq!(t.next_deadline(), None);
+    t.upper_layer_confirmation(ip(2), secs(0));
+    t.remove(ip(2));
+    assert_eq!(t.next_deadline(), None);
+
+    // Given up for a newer address.
+    t.lookup(ip(4), secs(0));
+    t.lookup(ip(5), secs(0));
+    t.remove(ip(5));
+    assert_eq!(t.next_deadline(), None);
+
+    t.lookup(ip(6), secs(0));
+    t.clear();
+    assert_eq!(t.next_deadline(), None);
+    assert!(t.advance(secs(1_000)).is_empty());
+}
+
+#[test]
+fn capacity_follows_the_machine() {
+    let gib = 1u64 << 30;
+    assert_eq!(capacity_for(0), MIN_CAPACITY);
+    assert_eq!(capacity_for(64 << 20), MIN_CAPACITY);
+    assert_eq!(capacity_for(gib), 512);
+    assert_eq!(capacity_for(128 * gib), 65_536);
 }
 
 #[test]
@@ -279,8 +352,8 @@ fn advance_is_idempotent_between_deadlines() {
 
 #[test]
 fn iter_reports_every_entry_as_entry_does_and_refreshes_nothing() {
-    let mut t = table(3);
-    assert_eq!(t.lookup(ip(1), secs(0)), LookupResult::Pending);
+    let mut t = table(2);
+    assert_eq!(t.lookup(ip(1), secs(0)), PENDING);
     t.learn(ip(2), MAC_A);
     t.learn(ip(3), MAC_B);
 

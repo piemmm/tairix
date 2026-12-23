@@ -316,7 +316,11 @@ fn only_an_address_its_maker_assigned_has_an_identifier() {
 #[test]
 fn a_neighbour_outside_every_subnet_hangs_off_its_interface() {
     let (mut inv, eth0) = lan();
-    inv.replace_neighbors(alloc::vec![neighbor(eth0, v4_bytes(10, 9, 9, 9), None)]);
+    inv.replace_neighbors(alloc::vec![neighbor(
+        eth0,
+        v4_bytes(10, 9, 9, 9),
+        Some([2, 0, 0, 0, 0, 9])
+    )]);
     let map = inv.build(0);
     assert!(edge(
         &map,
@@ -546,7 +550,13 @@ fn a_host_is_named_by_dns_before_by_the_segment_and_by_either_before_its_address
     let bare = ip4(192, 168, 1, 23);
     inv.replace_neighbors(
         [21, 22, 23]
-            .map(|last| neighbor(eth0, v4_bytes(192, 168, 1, last), None))
+            .map(|last| {
+                neighbor(
+                    eth0,
+                    v4_bytes(192, 168, 1, last),
+                    Some([2, 0, 0, 0, 0, last]),
+                )
+            })
             .into(),
     );
     let mut segment = BTreeMap::new();
@@ -577,12 +587,12 @@ fn a_host_is_named_by_dns_before_by_the_segment_and_by_either_before_its_address
 #[test]
 fn only_routable_unnamed_hosts_await_reverse_dns() {
     let (mut inv, eth0) = lan();
-    let mut link = neighbor(eth0, [0; 16], None);
+    let mut link = neighbor(eth0, [0; 16], Some([2, 0, 0, 0, 0, 0x22]));
     link.family = NetAddrFamily::V6;
     link.addr = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x22];
     inv.replace_neighbors(Vec::from([
-        neighbor(eth0, v4_bytes(192, 168, 1, 21), None),
-        neighbor(eth0, v4_bytes(192, 168, 1, 22), None),
+        neighbor(eth0, v4_bytes(192, 168, 1, 21), Some([2, 0, 0, 0, 0, 0x21])),
+        neighbor(eth0, v4_bytes(192, 168, 1, 22), Some([2, 0, 0, 0, 0, 0x22])),
         link,
     ]));
     inv.record_dns_name(ip4(192, 168, 1, 22), None);
@@ -596,106 +606,228 @@ fn only_routable_unnamed_hosts_await_reverse_dns() {
     assert!(is_link_local_address(link_local[0]));
 }
 
+fn target(interface: InterfaceName, addr: IpAddr) -> Target {
+    Target { addr, interface }
+}
+
+fn node_at(map: &Map, addr: IpAddr) -> Option<&crate::model::Node> {
+    map.id_for(&NodeKey::Neighbour(addr))
+        .and_then(|id| map.node(id))
+}
+
+/// A sweep leaves an unresolved cache entry for every address nothing holds:
+/// none of them is a host to draw, to name, or to probe because of it.
 #[test]
-fn probe_targets_cover_known_hosts_and_the_local_subnet_not_this_machine() {
+fn an_address_the_cache_never_resolved_is_no_host() {
     let (mut inv, eth0) = lan();
-    // 192.168.1.50/24 is this machine; a gateway and a neighbour are known.
+    let mut link = neighbor(eth0, [0; 16], None);
+    link.family = NetAddrFamily::V6;
+    link.addr = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x22];
+    inv.replace_neighbors(alloc::vec![
+        neighbor(eth0, v4_bytes(192, 168, 1, 21), None),
+        link,
+    ]);
+    let map = inv.build(0);
+    assert!(map.nodes().iter().all(|n| n.kind != NodeKind::Neighbour));
+    assert_eq!(inv.unnamed_hosts().count(), 0);
+    assert!(inv.link_local_hosts().is_empty());
+    assert!(inv.survey().named.is_empty());
+}
+
+/// A router the routing table names is drawn whether or not the cache has
+/// resolved it, and says which.
+#[test]
+fn an_unresolved_router_is_still_the_router() {
+    let (mut inv, eth0) = lan();
     inv.replace_routes(alloc::vec![route(
         eth0,
         [0; 16],
         0,
         Some(v4_bytes(192, 168, 1, 1)),
     )]);
+    inv.replace_neighbors(alloc::vec![neighbor(eth0, v4_bytes(192, 168, 1, 1), None)]);
+    let map = inv.build(0);
+    let gateway = map
+        .id_for(&NodeKey::Gateway(ip4(192, 168, 1, 1)))
+        .and_then(|id| map.node(id))
+        .expect("the gateway is drawn");
+    assert!(gateway
+        .facts
+        .iter()
+        .any(|(k, v)| k == "neighbor" && v == NetNeighborState::Incomplete.name()));
+}
+
+#[test]
+fn the_survey_is_the_working_links_and_the_hosts_named_on_them() {
+    let (mut inv, eth0) = lan();
+    let wlan0 = name("wlan0");
+    inv.observe_interface_state(state_with(wlan0, false, &[v4(10, 9, 0, 4)]));
+    inv.replace_routes(alloc::vec![
+        route(eth0, [0; 16], 0, Some(v4_bytes(192, 168, 1, 1))),
+        route(eth0, v4_bytes(172, 16, 0, 0), 24, None),
+        route(wlan0, v4_bytes(10, 9, 0, 0), 24, None),
+    ]);
     inv.replace_neighbors(alloc::vec![neighbor(
         eth0,
         v4_bytes(192, 168, 1, 7),
         Some([2, 0, 0, 0, 0, 7])
     )]);
-    let targets = inv.probe_targets(&crate::probe::ProbeProfile::POLITE);
-    assert!(
-        targets.contains(&ip4(192, 168, 1, 1)),
-        "the gateway is probed"
+    inv.replace_services(alloc::vec![printer_at(
+        eth0,
+        alloc::vec![ip4(192, 168, 1, 40)]
+    )]);
+    let survey = inv.survey();
+    assert_eq!(
+        survey.local,
+        [ip4(192, 168, 1, 50), ip4(10, 9, 0, 4)].into(),
+        "an address on a link that is down is still this machine's"
     );
-    assert!(
-        targets.contains(&ip4(192, 168, 1, 7)),
-        "a neighbour is probed"
+    assert_eq!(
+        survey.attached,
+        [ip4(192, 168, 1, 0), ip4(172, 16, 0, 0)]
+            .map(|network| Attachment {
+                interface: eth0,
+                network,
+                prefix: 24
+            })
+            .into(),
+        "a link that is down reaches nothing"
     );
-    assert!(
-        !targets.contains(&ip4(192, 168, 1, 50)),
-        "this machine is never probed"
-    );
-    assert!(
-        !targets.contains(&ip4(192, 168, 1, 0)),
-        "the network address is skipped"
-    );
-    assert!(
-        !targets.contains(&ip4(192, 168, 1, 255)),
-        "the broadcast address is skipped"
+    assert_eq!(
+        survey.named,
+        [
+            ip4(192, 168, 1, 1),
+            ip4(192, 168, 1, 7),
+            ip4(192, 168, 1, 40)
+        ]
+        .map(|addr| target(eth0, addr))
+        .into()
     );
 }
 
 #[test]
-fn recorded_reachability_sets_liveness_facts_and_feeds_inference() {
+fn what_probing_found_of_a_host_is_shown_and_weighed() {
     let (mut inv, eth0) = lan();
+    let host = ip4(192, 168, 1, 7);
     inv.replace_neighbors(alloc::vec![neighbor(
         eth0,
         v4_bytes(192, 168, 1, 7),
         Some([2, 0, 0, 0, 0, 7])
     )]);
-    // Drive the recorded result through a tiny campaign: a reply plus an open
-    // printer port, so the host should read Reachable and classify as a printer.
-    let reach = {
-        let mut probe = crate::probe::Probe::new(
-            crate::probe::ProbeCampaign {
-                targets: Vec::from([ip4(192, 168, 1, 7)]),
-                profile: crate::probe::ProbeProfile::POLITE,
-            },
-            0,
-        );
-        let mut now = 0;
-        loop {
-            match probe.poll(now) {
-                crate::probe::ProbeAction::SendEcho { dest, sequence } => {
-                    probe.answer_echo(
-                        sequence,
-                        dest,
-                        tairix_abi::net::EchoOutcome::Reply,
-                        Some(64),
-                        now,
-                    );
-                }
-                crate::probe::ProbeAction::OpenConnect { port, token, .. } => {
-                    let outcome = if port == 9100 {
-                        crate::probe::ConnectOutcome::Open
-                    } else {
-                        crate::probe::ConnectOutcome::Refused
-                    };
-                    probe.answer_connect(token, outcome, now);
-                }
-                crate::probe::ProbeAction::CloseConnect { .. } => {}
-                crate::probe::ProbeAction::Wait { until_ns } => now = until_ns,
-                crate::probe::ProbeAction::Done => break,
-            }
-        }
-        probe.into_reachability()
-    };
-    inv.record_reachability(reach);
+    let target = target(eth0, host);
+    assert!(inv.record_finding(Finding::Answered {
+        target,
+        hop_limit: Some(64)
+    }));
+    for port in [9100, 80] {
+        assert!(inv.record_finding(Finding::Port {
+            target,
+            port,
+            open: true
+        }));
+    }
+    assert!(!inv.record_finding(Finding::Port {
+        target,
+        port: 22,
+        open: false
+    }));
 
     let map = inv.build(0);
-    let node = map
-        .node(
-            map.id_for(&NodeKey::Neighbour(ip4(192, 168, 1, 7)))
-                .unwrap(),
-        )
-        .unwrap();
-    assert_eq!(node.liveness, crate::model::Liveness::Reachable);
-    assert!(node
-        .facts
-        .iter()
-        .any(|(k, v)| k == "reply TTL" && v == "64"));
-    assert!(node.facts.iter().any(|(k, _)| k == "open ports"));
+    let node = node_at(&map, host).expect("the host is drawn");
+    assert_eq!(node.liveness, Liveness::Reachable);
+    let shows = |key: &str, value: &str| node.facts.iter().any(|(k, v)| k == key && v == value);
+    assert!(shows("reply TTL", "64"));
+    assert!(shows("open ports", "80, 9100"));
+    assert_eq!(node.classification.device, DeviceClass::Printer);
+}
+
+/// A sweep finds hosts nothing else named, and the neighbour cache may let go
+/// of one before the map next reads it.
+#[test]
+fn a_host_only_a_probe_found_is_drawn_on_its_subnet_and_named() {
+    let (mut inv, eth0) = lan();
+    let host = ip4(192, 168, 1, 7);
+    inv.record_finding(Finding::Answered {
+        target: target(eth0, host),
+        hop_limit: Some(64),
+    });
+    let map = inv.build(0);
     assert_eq!(
-        node.classification.device,
-        crate::model::DeviceClass::Printer
+        node_at(&map, host).map(|node| node.liveness),
+        Some(Liveness::Reachable)
     );
+    let subnet = NodeKey::Subnet {
+        iface: eth0,
+        network: ip4(192, 168, 1, 0),
+        prefix: 24,
+    };
+    assert!(edge(
+        &map,
+        &subnet,
+        &NodeKey::Neighbour(host),
+        EdgeKind::OnLink
+    ));
+    assert_eq!(inv.unnamed_hosts().collect::<Vec<_>>(), [host]);
+}
+
+#[test]
+fn a_sweep_draws_nothing_for_the_addresses_that_kept_silent() {
+    let (mut inv, eth0) = lan();
+    for last in 1..=40 {
+        inv.record_finding(Finding::Silent {
+            target: target(eth0, ip4(192, 168, 1, last)),
+        });
+    }
+    let map = inv.build(0);
+    assert!(map.nodes().iter().all(|n| n.kind != NodeKind::Neighbour));
+    assert_eq!(inv.unnamed_hosts().count(), 0);
+}
+
+/// Silence condemns only a host nothing else vouches for: one that resolves is
+/// up and filters the echo.
+#[test]
+fn silence_makes_unreachable_only_a_host_that_does_not_resolve() {
+    let (mut inv, eth0) = lan();
+    let mut stale = neighbor(eth0, v4_bytes(192, 168, 1, 7), Some([2, 0, 0, 0, 0, 7]));
+    stale.state = NetNeighborState::Stale;
+    inv.replace_neighbors(alloc::vec![stale]);
+    inv.replace_routes(alloc::vec![route(
+        eth0,
+        [0; 16],
+        0,
+        Some(v4_bytes(192, 168, 1, 1)),
+    )]);
+    for last in [1, 7] {
+        inv.record_finding(Finding::Silent {
+            target: target(eth0, ip4(192, 168, 1, last)),
+        });
+    }
+    let map = inv.build(0);
+    assert_eq!(
+        node_at(&map, ip4(192, 168, 1, 7)).map(|node| node.liveness),
+        Some(Liveness::Unknown)
+    );
+    let gateway = map
+        .id_for(&NodeKey::Gateway(ip4(192, 168, 1, 1)))
+        .and_then(|id| map.node(id))
+        .expect("the gateway is drawn");
+    assert_eq!(gateway.liveness, Liveness::Unreachable);
+}
+
+#[test]
+fn a_host_found_over_a_link_goes_when_the_link_does() {
+    let (mut inv, eth0) = lan();
+    let host = ip4(192, 168, 1, 7);
+    inv.record_finding(Finding::Answered {
+        target: target(eth0, host),
+        hop_limit: Some(64),
+    });
+    let survey = inv.survey();
+    inv.forget_unreached(&survey);
+    assert!(node_at(&inv.build(0), host).is_some());
+
+    inv.observe_interface_state(state_with(eth0, false, &[v4(192, 168, 1, 50)]));
+    let survey = inv.survey();
+    inv.forget_unreached(&survey);
+    assert!(node_at(&inv.build(0), host).is_none());
 }

@@ -87,7 +87,7 @@ mod program {
             host: &str,
             family: Option<NetAddrFamily>,
         ) -> Result<(NetAddrFamily, [u8; 16]), TargetFailure> {
-            tairix_resolver::target_address(host, family).map(tairix_abi::net_ipc::address_parts)
+            tairix_resolver::host_address(host, family).map(tairix_abi::net_ipc::address_parts)
         }
 
         fn reverse(&mut self, family: NetAddrFamily, addr: [u8; 16]) -> Option<String> {

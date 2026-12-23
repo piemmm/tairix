@@ -1178,18 +1178,19 @@ to the windows, the sessions, the audio streams and the store.
   folder, `documents-folder = "<name>"`: a plain name of at most 64 bytes, no
   separator, no control character, not `.` or `..` and not starting with a
   dot; only an application or a component, which hold windows, may. An
-  application asks the desktop session for it on one of its windows
-  (`RequestDocumentsFolder`), and the session — which holds the user's own
+  application asks the desktop session for it (`RequestDocumentsFolder`), for
+  itself and no window of its, and the session — which holds the user's own
   authority over their home — answers with `DocumentsFolder`, a grant of
   `Home/Documents/<name>/` confined beneath itself and writable
   (`fd_grant`'s `GRANT_SUBTREE`, `plans/OPENFILE.md` OF12), minted to the
-  window's owner, or `DocumentsFolderRefused` with its reason: `NotTheirs`,
+  application, or `DocumentsFolderRefused` with its reason: `NotTheirs`,
   `NotAFolder` or `Unavailable`. No picker is shown: the manifest's
   declaration, which the bundle's signature covers, is the request, as a
   capability is. A caller running no verified bundle, or whose installed
-  manifest names no folder, is refused at once with `PermissionDenied`, and
-  one already owed `DOCUMENTS_FOLDER_MAX_OPEN` with `LimitExceeded`, a request
-  whose window has closed counting until the session concludes it. The path to
+  manifest names no folder, is refused at once with `PermissionDenied`, one
+  with neither a slot nor a window to answer with `NotFound`, and one already
+  owed `DOCUMENTS_FOLDER_MAX_OPEN` with `LimitExceeded`, a request counting
+  until the session concludes it. The path to
   `Home/Documents/` is the user's and is followed as they laid it out, each
   folder on it made where missing; the application's folder is opened without
   following a link and made if it is missing. The session marks a folder it

@@ -72,7 +72,7 @@ than accepting one nothing draws.
     dwell.** Nothing else can: the pointer has stopped and will send no further
     sample. This is the menu chain's ordinary case — the shell sees the motion
     sample first, because it owns the tracked pointer the chain is asked
-    against, and only *then* does the chain move its highlight and declare the
+    against, and only *then* does the chain's presentation declare the
     row's explanation. Without this a row's tip appeared only if the hand
     happened to jiggle. The declaring caller supplies where that source's
     regions begin, so `declare` can resolve one without the seam its other
@@ -105,6 +105,16 @@ than accepting one nothing draws.
 - **A window the seat cannot place** has its region unresolvable, so it is
   never hovered and never placed — fail closed rather than anchoring a plate
   somewhere invented.
+- **One source may be asked at a time: the one drawn under the pointer**
+  (`DesktopShell::tip_under`). A tip is drawn over everything, so a line an
+  application wrote must never stand over a window, panel, menu or prompt in
+  front of its own. While a menu is up that source is the menu, or the window
+  lent it under the pointer; while another surface of the desktop's has the
+  pointer it is a `TipSource::Desktop` window; under a popup of the bar's it is
+  none; otherwise it is the application's window drawn there. A tip, or a dwell
+  towards one, whose source is no longer that goes as the screen is brought up
+  to date (`SeatTooltip::recheck`), and what a closing surface uncovers
+  explains itself to the pointer's next move, not to the closing.
 
 ## A tooltip must not take the pointer it explains
 
@@ -149,18 +159,19 @@ than click and move on. The honest gate is the one D17 built — a tip is on
 screen only once a frame carrying it reached the display — so the vertical
 wants a record of its own beside `MENU_SHOWN` before it can assert anything.
 
-## The two consumers
+## The consumers
 
-A declaration is keyed on a `TipSource`, not a bare id, because two namespaces
-reach the one map and must not be able to collide: an application's
-window-channel id and the desktop's own menu chain. A channel id that happened
-to equal the chain's key would answer one pointer with the other's line.
+A declaration is keyed on a `TipSource`, which says whose it is and so what
+must be under the pointer for it to be shown.
 
 - **`TipSource::Window(WindowId)`** — an application, through
   `WindowRequest::SetTooltip`. `ShellWindowHost::tooltip_declared` resolves the
   channel id to the compositor window presenting it *at declaration*, where the
   session's window map is at hand, so placing the tip later needs only the
   compositor; `window_closed` forgets it.
+- **`TipSource::Desktop(WindowId)`** — a window of the desktop's own that takes
+  the pointer from the applications: the capture bar's parts
+  (`plans/CAPTURE.md`).
 - **`TipSource::Chain`** — the desktop's own menu rows. A row that cannot be
   chosen states why on dwell, never in a caption beside its label: that caption
   made every plate as wide as its longest excuse, so `MenuItem` carries no help
@@ -178,9 +189,9 @@ is what the desktop puts in the tip; only the inline rendering is gone.
 
 ## How the session drives it
 
-- `DesktopShell::apply` feeds `tooltip_pointer` on pointer motion and
-  `dismiss_tooltip` on every other event, so a tip answers a *rest* and any
-  press, key, or scroll ends it.
+- `DesktopShell::apply`, and `route_to_chain` while a menu is up, feed
+  `tooltip_pointer` on pointer motion and `dismiss_tooltip` on every other
+  event, so a tip answers a *rest* and any press, key, or scroll ends it.
 - `settle` presents once per batch of applied events, so a run of motion
   samples costs one plate update.
 - The session's park is shortened by `tooltip_park_deadline_ns` and the frame

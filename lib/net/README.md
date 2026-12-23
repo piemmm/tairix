@@ -68,9 +68,10 @@ exercise.
   that ARP drives for IPv4 and ND drives for IPv6. Pure and
   deterministic: methods take `now` explicitly, side effects are
   returned actions, and the caller re-arms its one-shot timer from
-  `next_deadline` (event-driven, never polled). Bounded against cache
-  poisoning: fixed capacity with LRU eviction of resolved entries only,
-  and an unsolicited confirmation never creates state.
+  `next_deadline` (event-driven, never polled). Resolved neighbours and
+  addresses still being asked about are bounded apart, so a sweep of silent
+  addresses displaces no neighbour that answered, and an unsolicited
+  confirmation never creates state.
 - `iface` — the per-interface address engine: static IPv4/IPv6
   assignment and RFC 4862 SLAAC (duplicate address detection, router
   solicitation scheduling, preferred/valid lifetimes with the
@@ -85,7 +86,7 @@ exercise.
   than freeing and reallocating them (a §2.16 budget the
   `hotpath_allocations` test enforces; `docs/src/lib/net.md`). The engine
   performs ARP/ND answering and resolution
-  with a bounded pending queue, echo in/out, budgeted reassembly,
+  with a bounded queue per next hop still resolving, echo in/out, budgeted reassembly,
   rate-limited ICMP error generation, RA processing (SLAAC, default
   routers, on-link routes, MTU, timing adoption — all bounded),
   redirect validation against the destination's current first hop,

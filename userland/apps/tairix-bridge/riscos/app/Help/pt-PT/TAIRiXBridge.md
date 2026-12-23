@@ -22,6 +22,13 @@ desconhecida corre numa sessão isolada própria, que nunca vê a sua pasta RISC
 OS e termina com o seu último programa. Executar na sessão partilhada executa
 um ficheiro na sessão partilhada, venha de onde vier.
 
+Ao executar um programa vê-se apenas o programa. A janela da máquina em que
+corre só aparece por si quando algo corre mal, ou quando o programa termina sem
+ter mostrado nada. Para a abrir, escolha a máquina — Máquina 1, Máquina 2 e
+assim por diante, cada uma com o que executa — em Máquinas, no menu do TAIRiX
+Bridge na barra de ícones. Fechar a janela deixa a máquina e os seus programas a
+correr.
+
 A janela de uma sessão lista as suas tarefas, cada uma com a sua memória e se
 está em pausa ou ocupada, e o que ocupam as áreas partilhadas da sessão. Executar escolhe
 um ficheiro para executar; um ficheiro largado na janela, ou aberto com o
@@ -37,7 +44,7 @@ secundário e do meio. Assim que um programa move o rato por si, um clique
 captura o rato para ele, e um único toque na tecla Meta liberta-o.
 
 Fechar todas as janelas deixa o TAIRiX Bridge na barra de ícones: um clique
-nele volta a abrir a janela da sessão partilhada, e Sair no seu menu termina
+nele volta a abrir a janela de uma máquina, e Sair no seu menu termina
 todas as sessões e a aplicação.
 
 Definições escolhe a ordem dos botões, a memória que cada sessão pode tomar,

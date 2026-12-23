@@ -24,6 +24,13 @@ propia, que nunca ve su carpeta RISC OS y termina con su último programa.
 Ejecutar en la sesión compartida ejecuta un archivo en la sesión compartida,
 venga de donde venga.
 
+Al ejecutar un programa solo se ve el programa. La ventana de la máquina en la
+que se ejecuta aparece por sí sola únicamente cuando algo va mal, o cuando el
+programa termina sin haber mostrado nada. Para abrirla, elija la máquina
+—Máquina 1, Máquina 2, etc., cada una con lo que ejecuta— en Máquinas, en el
+menú de TAIRiX Bridge en la barra de iconos. Cerrar la ventana deja la máquina
+y sus programas en marcha.
+
 La ventana de una sesión enumera sus tareas, cada una con su memoria y si está
 en pausa u ocupada, y lo que ocupan las áreas compartidas de la sesión. Ejecutar elige
 un archivo para ejecutar; un archivo soltado en la ventana, o abierto con
@@ -40,7 +47,7 @@ programa mueve el ratón por sí mismo, un clic captura el ratón para él, y un
 sola pulsación de la tecla Meta lo libera.
 
 Cerrar todas las ventanas deja TAIRiX Bridge en la barra de iconos: un clic en
-él vuelve a abrir la ventana de la sesión compartida, y Salir en su menú
+él vuelve a abrir la ventana de una máquina, y Salir en su menú
 termina todas las sesiones y la aplicación.
 
 Ajustes elige el orden de los botones, la memoria que puede tomar cada sesión,

@@ -4588,17 +4588,19 @@ session's worker; a font worker carries glyph requests to the font service,
 held to the one request the Font Manager makes, and works out the desktop
 font; the settings writer commits the settings.
 
-- **Sessions.** The shared session's window opens as the application starts
-  and asks for the documents folder; its worker starts with the folder as its
-  own disc, or without one where it was refused, which the window says. A
-  launch whose code all lies on the documents folder's volume runs in the
+- **Sessions.** The application asks for the documents folder as it starts. A
+  launch whose code all lies on the folder's volume runs in the
   shared session; one with any from anywhere else, or of no identity, in an
   isolated session of its own, unless the user runs it in the shared session
-  from the window's own command — which isolating every program withdraws. An
-  isolated session ends once nothing is left to run, its window closing with
-  it unless it ended for a reason to tell — a task's error or stop, an offer
-  to run it in machine mode, or a launch that could not run — which the window
-  then says. A file handed over is delivered on `Transfer` and run with
+  from the window's own command — which isolating every program withdraws. The
+  shared session is started when something is first to run in it, or the user
+  opens the application itself, with the folder as its own disc, or without one
+  where it was refused, which its window says; one started after it ended asks
+  for the folder again. With nothing running it goes on until its window is
+  closed. An isolated session ends once nothing is left to run, unless it
+  ended for a reason to tell — a task's error or stop, an offer
+  to run it in machine mode, a launch that could not run, or a program that
+  ended having shown nothing. A file handed over is delivered on `Transfer` and run with
   `*Run`, after the session's boot has ended. A launch handed over before its
   session has started waits for it and is delivered, in the order it came,
   once it has; one whose session does not start is named in that session's
@@ -4627,10 +4629,16 @@ font; the settings writer commits the settings.
   document — where the desktop's registry keeps it, so that application and
   the documents it claims run there from then on; the offer's question says
   so, naming it.
-- **The icon bar.** The application's slot offers Info and Quit. Closing
-  every window leaves it there; a click on the slot with none open opens the
-  shared session's window again, and only Quit ends every session and the
-  application.
+- **The icon bar.** The application's slot offers Info, *Machines* and Quit.
+  *Machines* lists each session as the user knows it (`tairix_riscos_app::slot`)
+  — *Machine 1*, the lowest number free as it started, with the first program
+  it runs and how many more — and choosing one opens its status window or
+  brings it forward. The list is declared again as sessions and their programs
+  come and go, each declaration with a revision of its own, so a row chosen
+  from a list since gone opens nothing. Closing every window leaves the
+  application there; a click on the slot with none open opens the shared
+  session's window, or else the oldest session's, starting the shared one where
+  none runs. Only Quit ends every session and the application.
 - **Menus.** A guest's menu is the desktop's chain
   (`tairix_riscos_app::guestmenu`), followed once a pass of the window loop
   however often it was told. It hangs from the slot of the icon clicked, from
@@ -4647,6 +4655,23 @@ font; the settings writer commits the settings.
   dismissed as it loses the focus or Escape is pressed in it. A plate holds
   what one of the desktop's plates does, 32 rows: the rows past them are not
   shown until plates scroll (RO35), which the session's window says once.
+- **The status window comes up when it is wanted.** A session runs with none
+  (`run/status.rs`). The user running a program is shown the program: its
+  machine's window comes up only to tell them of a problem — a launch that
+  could not run, a task's error or stop, a window or screen that could not be
+  shown, the session's own end — or that a program they ran ended having shown
+  nothing: no screen, window, icon, error box or folder, by it or any task it
+  started. One minimised is opened afresh to say it. What stops nothing the
+  user asked for — the session playing silently, a long menu cut, a line of the
+  boot that failed, a program isolated because the documents folder was refused
+  — is kept for when they look. A launch that never reaches a session is said in
+  an alert. The user opens it from
+  *Machines*, or by opening the application itself: the desktop starts it with
+  `OPEN_TARGETS_ROLE_ARG` where a program to run is on its way. Closing it
+  leaves the session running, and ends one with nothing left to run. Each
+  opening is recorded, with whether it was asked for (`STATUS_OPENED`, 39 007).
+  An error box and an offer of machine mode are the application's alerts and
+  hold no window, so closing one never takes an answer a guest waits for.
 - **A session's window** is the Task Manager's: each task with its slot and
   screen memory and whether it is paused or busy, the guest's RAM and what
   the shared areas hold, the newest eight of its notes — what a launch failed
@@ -4659,7 +4684,8 @@ font; the settings writer commits the settings.
 - **The hourglass.** A task is busy while its program shows the hourglass,
   which its screen draws as the program's pointer, unless it is paused — a
   Wimp task's, whose screen is the desktop's, too; the
-  desktop's busy pointer shows over the session's window while any task is.
+  desktop's busy pointer shows over the session's window, while it is open and
+  any task is.
   A task's ending, and its session's, end its busy state with it.
 - **Screens.** Each context's screen is a window, shown once its program
   first writes to it, whose picture is the screen at its own pixels, which the desktop scales into the largest rectangle of
@@ -4718,10 +4744,11 @@ font; the settings writer commits the settings.
 - **A session's start is recorded once its worker is first heard from**
   (`SESSION_STARTED`), so a worker that ends at its beginning started nothing.
 - **The `riscos_qemu_aarch64` vertical** writes an Obey file at a terminal
-  that echoes and then waits at the supervisor prompt, runs it through the
-  bridge as the desktop hands a document over, and passes once the program's
-  screen is on the desktop; a refused screen or the session ending first
-  fails it.
+  that echoes and then waits at the supervisor prompt, and runs it through the
+  bridge as the desktop hands a document over. Once the program's screen is on
+  the desktop it chooses the program's machine from the slot's *Machines* menu,
+  and passes with that window on the desktop too; a status window nobody asked
+  for, a refused screen or the session ending first fails it.
 
 ## The reference harness
 

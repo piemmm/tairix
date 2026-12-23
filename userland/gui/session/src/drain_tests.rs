@@ -1,6 +1,7 @@
 //! Host tests of one seat wake's drain: who receives each queued event, and
 //! what is left queued for the next holder.
 
+use crate::menu_tests::{guest_model, APP};
 use crate::tests::MENU_CLIENT;
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -37,9 +38,9 @@ use crate::menu::{open_desktop_menu, ChainAnswer, ChainOutcome, ChainOwner, Menu
 use crate::saver::Waking;
 use crate::shell::{DesktopShell, ShellOutcome, Timed};
 use crate::tests::{
-    app_slot_point, chain_geometry_over, compositor, moved, opaque_window, open_bar_chain, shell,
-    MemoryInput, ScriptedUnlocker, PRIMARY_PRESS, PRIMARY_RELEASE, SECONDARY_PRESS,
-    SECONDARY_RELEASE,
+    app_slot_point, chain_geometry_over, compositor, connected_network, moved, opaque_window,
+    open_bar_chain, shell, MemoryInput, ScriptedUnlocker, PRIMARY_PRESS, PRIMARY_RELEASE,
+    SECONDARY_PRESS, SECONDARY_RELEASE,
 };
 use crate::windows::chain_geometry;
 
@@ -422,7 +423,7 @@ fn pressed_desk() -> (Desk, tairix_wm::WindowId) {
 }
 
 /// One openable file, `notes.txt`.
-fn notes() -> DragItems {
+pub(crate) fn notes() -> DragItems {
     DragItems::new(
         DocumentName::new("notes.txt").expect("a valid name"),
         1,
@@ -862,6 +863,284 @@ fn a_clipboard_chord_reaches_a_chains_open_entry_field() {
     .expect("in-memory sources do not fault");
     assert_eq!(desk.clipboard.text(), Some("report"), "the stem was copied");
     assert!(desk.menu.is_open(), "and the chain is still up");
+}
+
+/// Which of the bar's hover surfaces are on screen: the window picker, the
+/// network readout, the capsule's readout.
+fn hover_surfaces(shell: &DesktopShell) -> [bool; 3] {
+    let shown = shell.presenter();
+    [
+        shown.picker_window().is_some(),
+        shown.network_window().is_some(),
+        shown.readout_window().is_some(),
+    ]
+}
+
+/// A desktop whose bar has each kind of hover surface to show, and where the
+/// pointer rests to open them: an application's slot with two windows, the
+/// network signal, the capsule.
+fn hovering_desk() -> (Desk, [Point; 3]) {
+    let (mut shell, mut comp) = bar_desktop();
+    for at in [60, 90] {
+        shell
+            .open_window(
+                &mut comp,
+                Point::new(at, at),
+                tairix_wm::Surface::new(40, 30).expect("a surface"),
+                "Window",
+            )
+            .expect("a task id is free");
+    }
+    let windows: Vec<_> = shell
+        .session()
+        .taskbar()
+        .tasks()
+        .entries()
+        .iter()
+        .map(|task| task.id)
+        .collect();
+    let slot = shell.session().taskbar().apps().get(0).expect("listed");
+    let with_windows = slot.clone().with_windows(windows);
+    shell.set_apps(&mut comp, vec![with_windows]);
+    shell.set_network_report(&mut comp, Some(connected_network()));
+    let layout = shell
+        .session()
+        .taskbar()
+        .layout(tairix_geometry::Scale::ONE);
+    let points = [
+        layout.apps[0].center(),
+        layout.notifications[0].center(),
+        layout.switchboard.center(),
+    ];
+    (Desk::new((shell, comp)), points)
+}
+
+/// A menu hangs from the same control as what the pointer resting there
+/// opened, so the hover surface goes as the menu opens — with no further
+/// event — and neither a hand that is not quite still, nor the desktop
+/// bringing its screen up to date, puts it back beside the menu.
+#[test]
+fn a_menu_takes_down_the_hover_surface_of_the_control_it_hangs_from() {
+    for hovered in 0..3 {
+        let (mut desk, points) = hovering_desk();
+        let at = points[hovered];
+        let mut program = Program::new();
+        let mut wake = |desk: &mut Desk, events: &[InputEvent]| {
+            desk.wake(
+                &mut MemoryInput::new(events),
+                &mut keyboard(&[]),
+                &mut program,
+            )
+            .expect("in-memory sources do not fault");
+        };
+        wake(&mut desk, &[moved(at.x, at.y)]);
+        desk.shell
+            .tick_taskbar(&mut desk.comp, tairix_taskbar::PICKER_OPEN_DELAY_NS);
+        let mut only = [false; 3];
+        only[hovered] = true;
+        assert_eq!(hover_surfaces(&desk.shell), only, "the hover opened it");
+
+        wake(&mut desk, &[SECONDARY_PRESS]);
+        assert!(desk.menu.is_open(), "control {hovered} has a menu");
+        assert_eq!(
+            hover_surfaces(&desk.shell),
+            [false; 3],
+            "control {hovered}: still up beside its menu"
+        );
+        wake(&mut desk, &[SECONDARY_RELEASE, moved(at.x + 1, at.y)]);
+        desk.shell.present(&mut desk.comp);
+        desk.shell
+            .tick_taskbar(&mut desk.comp, 9 * tairix_taskbar::PICKER_OPEN_DELAY_NS);
+        assert!(desk.menu.is_open());
+        assert_eq!(
+            hover_surfaces(&desk.shell),
+            [false; 3],
+            "control {hovered}: came back beside its menu"
+        );
+    }
+}
+
+/// The bar is not reachable through a menu: nothing on it lights under a
+/// pointer crossing it, and the first motion once the menu has gone does.
+#[test]
+fn the_bar_lights_nothing_under_a_menu_and_again_once_it_has_gone() {
+    let (mut desk, [slot, network, _]) = hovering_desk();
+    let mut program = Program::new();
+    let mut wake = |desk: &mut Desk, events: &[InputEvent], keys: &[KeyInput]| {
+        desk.wake(
+            &mut MemoryInput::new(events),
+            &mut keyboard(keys),
+            &mut program,
+        )
+        .expect("in-memory sources do not fault");
+        desk.shell.session().taskbar().apps().hover()
+    };
+    assert_eq!(wake(&mut desk, &[moved(slot.x, slot.y)], &[]), Some(0));
+    assert_eq!(wake(&mut desk, &open_menu(network), &[]), None);
+    assert!(desk.menu.is_open());
+    assert_eq!(wake(&mut desk, &[moved(slot.x, slot.y)], &[]), None);
+    assert_eq!(
+        wake(&mut desk, &[], &[named_key(NamedKeyCode::Escape)]),
+        None
+    );
+    assert!(!desk.menu.is_open());
+    assert_eq!(wake(&mut desk, &[moved(slot.x + 1, slot.y)], &[]), Some(0));
+}
+
+/// A desktop whose open menu was lent a window as its first row's child: the
+/// window, and where it hangs.
+fn lent_desk() -> (Desk, tairix_wm::WindowId, tairix_geometry::Rect) {
+    let mut desk = Desk::new((shell(), compositor()));
+    let lent = desk
+        .shell
+        .open_window(
+            &mut desk.comp,
+            Point::new(500, 200),
+            tairix_wm::Surface::new(120, 80).expect("a surface"),
+            "Info",
+        )
+        .expect("a task id is free");
+    let theme = desk.shell.session().floating_theme().clone();
+    let geom = chain_geometry_over(&desk.comp, &theme);
+    let anchor = tairix_geometry::Rect::new(100, 100, 0, 0);
+    desk.menu
+        .open(
+            APP,
+            guest_model(),
+            tairix_controls::PlatePlacement::adjacent(anchor),
+            &geom,
+        )
+        .expect("the model opens");
+    let row = desk.menu.row_rect(0, 0, &geom).expect("its row").center();
+    let _ = desk.menu.handle(&moved(row.x, row.y), row, &geom, 0);
+    let _ = desk.menu.take_answers();
+    desk.menu
+        .give_window(
+            &APP,
+            AppMenuItemId::new(1).expect("non-zero"),
+            (55, (120, 80)),
+            &geom,
+        )
+        .expect("the row wants its child");
+    let (_, rect) = desk.menu.lent_window().expect("lent");
+    assert!(desk
+        .shell
+        .present_menu_chain(&mut desk.comp, &mut desk.menu, None));
+    desk.shell
+        .lend_to_chain(&mut desk.comp, Some((lent, rect.origin)));
+    (desk, lent, rect)
+}
+
+/// The releases `window` was routed.
+fn releases_of(program: &Program, window: tairix_wm::WindowId) -> usize {
+    program
+        .outcomes()
+        .into_iter()
+        .filter(|outcome| {
+            matches!(
+                outcome,
+                ShellOutcome::WindowManager(InputResponse::ClientPointerReleased {
+                    window: to,
+                    ..
+                }) if *to == window
+            )
+        })
+        .count()
+}
+
+/// A click in a window lent to a menu as a row's child is that window's,
+/// press and release alike, however many wakes apart they arrive.
+#[test]
+fn a_click_in_a_lent_window_survives_the_wake_between_its_press_and_release() {
+    let (mut desk, lent, rect) = lent_desk();
+    let mut program = Program::new();
+    let at = rect.center();
+    for events in [
+        &[moved(at.x, at.y)][..],
+        &[PRIMARY_PRESS],
+        &[moved(at.x + 1, at.y)],
+        &[PRIMARY_RELEASE],
+    ] {
+        desk.wake(
+            &mut MemoryInput::new(events),
+            &mut keyboard(&[]),
+            &mut program,
+        )
+        .expect("in-memory sources do not fault");
+    }
+    assert_eq!(releases_of(&program, lent), 1, "{:?}", program.outcomes());
+    assert_eq!(
+        desk.shell.take_abandoned(),
+        tairix_wm::Abandoned::default(),
+        "no press was taken from it, nor was it ever left"
+    );
+    assert!(desk.menu.is_open());
+}
+
+/// A press held in a lent window keeps the pointer until it comes up, so a
+/// slider dragged there and let go over the menu chooses no row of it; the
+/// pointer then back on the menu has left the window, which is told.
+#[test]
+fn a_press_held_in_a_lent_window_is_not_let_go_on_the_menu() {
+    let (mut desk, lent, rect) = lent_desk();
+    let mut program = Program::new();
+    let theme = desk.shell.session().floating_theme().clone();
+    let quit = desk
+        .menu
+        .row_rect(0, 1, &chain_geometry_over(&desk.comp, &theme))
+        .expect("its row")
+        .center();
+    let at = rect.center();
+    for events in [
+        &[moved(at.x, at.y), PRIMARY_PRESS][..],
+        &[moved(quit.x, quit.y)],
+        &[PRIMARY_RELEASE],
+    ] {
+        desk.wake(
+            &mut MemoryInput::new(events),
+            &mut keyboard(&[]),
+            &mut program,
+        )
+        .expect("in-memory sources do not fault");
+    }
+    assert_eq!(releases_of(&program, lent), 1, "{:?}", program.outcomes());
+    assert!(desk.menu.is_open(), "no row was chosen");
+    assert_eq!(desk.menu.lent_window().map(|(id, _)| id), Some(55));
+
+    let _ = desk.shell.take_abandoned();
+    for to in [at, quit] {
+        desk.wake(
+            &mut MemoryInput::new(&[moved(to.x, to.y)]),
+            &mut keyboard(&[]),
+            &mut program,
+        )
+        .expect("in-memory sources do not fault");
+    }
+    assert_eq!(
+        desk.shell.take_abandoned().left.map(|(window, _)| window),
+        Some(lent)
+    );
+}
+
+/// A lent window put out of sight under a press held in it is told that the
+/// press is over: the release that would have ended it is no longer its.
+#[test]
+fn a_lent_window_let_go_of_under_a_press_is_told_the_press_is_over() {
+    let (mut desk, lent, rect) = lent_desk();
+    let at = rect.center();
+    desk.wake(
+        &mut MemoryInput::new(&[moved(at.x, at.y), PRIMARY_PRESS]),
+        &mut keyboard(&[]),
+        &mut Program::new(),
+    )
+    .expect("in-memory sources do not fault");
+    assert_eq!(desk.shell.router().pressed_in(), Some(lent));
+    desk.shell.lend_to_chain(&mut desk.comp, None);
+    assert_eq!(desk.shell.router().pressed_in(), None);
+    assert_eq!(
+        desk.shell.take_abandoned().client.map(|(window, _)| window),
+        Some(lent)
+    );
 }
 
 /// A modifier edge reaches the seat's modifier state whoever holds the seat,

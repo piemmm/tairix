@@ -2271,9 +2271,13 @@ without the user choosing it. The window host reads the name from the
 installed manifest of the bundle the kernel attests the caller runs, never from
 the request, and refuses with `PermissionDenied` a caller running no verified
 bundle, a manifest naming none, or a name that is not one visible folder name.
-The window engine keeps at most `DOCUMENTS_FOLDER_MAX_OPEN` requests owed an
-application, one whose window has closed counting until it is concluded, so the
-file work an application sets off without the user is bounded.
+The folder is the application's and no window's, so it is asked for with none
+open and answered where the application's own events go: its icon-bar slot's
+mailbox, or its newest window's. An application with neither is refused
+`NotFound`, as no answer could reach it. The window engine keeps at most
+`DOCUMENTS_FOLDER_MAX_OPEN` requests owed an application, counted until each is
+concluded, so the file work an application sets off without the user is
+bounded.
 
 The file worker follows the path to `Home/Documents/` as the user laid it out,
 making each folder that is missing, then opens the application's folder
@@ -2285,15 +2289,16 @@ is granted: the user's own folder or another application's is refused
 `NotTheirs`, a file or a link at the name `NotAFolder`, and documents out of
 reach, a folder that cannot be made, or a desktop with too many filesystem
 calls waiting `Unavailable`. The serve loop grants the folder with `fd_grant`
-under `GRANT_SUBTREE` and the session's own reach to the window's owner and
+under `GRANT_SUBTREE` and the session's own reach to the application and
 concludes with `DocumentsFolder`; the application redeems a directory
 capability (`tairix_rt::Dir::from_delegation`) confined beneath the folder.
 
 Each decision is on the audit trail, naming the application by bundle id and
 never the folder: `DOCUMENTS_FOLDER_GRANTED` (20044), or
 `DOCUMENTS_FOLDER_REFUSED` (20045) with why — a refusal before any folder is
-looked at, a refused folder, or a grant that could not be minted. A request
-whose window closed concludes telling nobody, and its folder closes.
+looked at, a refused folder, or a grant that could not be minted. A request of
+an application no longer reachable concludes telling nobody, and its folder
+closes.
 
 ### And the trusted picker's own witness
 
@@ -2845,9 +2850,9 @@ Every pointer event takes the same three steps, in this order, and there is no
 fourth — **resolve** who holds the pointer, **move the focus** there, then
 **deliver** to that one router:
 
-1. **A modal surface of the bar's holds the pointer.** While the bar's context
-   menu or its program-library popup is open, every pointer event and every key
-   routes to the taskbar, wherever the pointer is. That is an *active grab* in
+1. **A modal surface of the bar's holds the pointer.** While the bar's
+   program-library popup or one of its panels is open, every pointer event and
+   every key routes to the taskbar, wherever the pointer is. That is an *active grab* in
    the ordinary window-system sense, and it is what lets a press anywhere
    dismiss the surface (the click-away) without also acting on what it landed
    on. Nothing leaks to the windows beneath.
@@ -2897,7 +2902,9 @@ refreshed without a caller having to remember to. It runs *before* the paint,
 because the stack it resolves against is the one currently on screen, and
 because a hover it drops or takes up latches a repaint that this very present
 then draws. An in-flight grab pins the answer, so it can never take the pointer
-away from a drag mid-gesture.
+away from a drag mid-gesture, and while the pointer is given up (below) it
+resolves nothing. The present asks the same stack whether a shown tooltip's
+window is still what the pointer rests on, and takes the tip down if not.
 
 An *arrival* deliberately does less than a motion: it refreshes the hover under
 the pointer but opens no hover surface. A window closing is not a gesture, and
@@ -2907,20 +2914,28 @@ for; the next real motion opens it.
 ### Giving the pointer up
 
 The seat's implicit grab is a function of the presses and releases it *sees*,
-and the desktop has two modal surfaces the seat does **not** route: the screen
-lock and the pinboard's backdrop menu. Both drain the seat's channels straight
-into themselves, so that nothing behind the plate can be reached — which means a
-gesture in flight when one opens ends with a release the seat is never given.
+and the desktop has surfaces the seat does **not** route: a menu, a carried
+drag, the screen capture, the authorisation prompt, the screensaver and the
+lock. Each drains the seat's channels straight into itself, so that nothing
+behind it can be reached — which means a gesture in flight when one opens ends
+with a release the seat is never given.
 
 `DesktopShell::yield_pointer` is how the embedder's drain says so: the gesture
 ends and both routers are told the pointer has left. Without it the seat would
 hold a grab for a button that can never come up, and the pointer could never be
 resolved against the stack again — the bar would be unreachable for the rest of
 the session. Dropping the focus at the same time is what stops the bar sitting
-there with a lit control behind a lock screen. It is idempotent, so each drain
-says it on every pass rather than working out which pass was the first, and the
-stream coming back needs no announcement: the next event resolves the pointer
-afresh and the next press starts a new gesture.
+there with a lit control behind a lock screen, or a readout open beside a menu.
+It is idempotent, so a drain says it on every pass rather than working out which
+pass was the first, and the stream coming back needs no announcement: the next
+pointer event resolves the pointer afresh and the next press starts a new
+gesture. Until that event nothing re-resolves it, so a present under a menu
+cannot hand the bar its hover back.
+
+A menu's drain does not say it on every pass. The shell says it as the menu is
+first drawn, and from then on for every event the menu keeps, since a window
+[lent to it](./menus.md) is routed its own and holds a press from one wake to
+the next.
 
 A gesture ended this way is still owed its ending. A press the bar held is
 ended on the bar (`TaskbarInput::cancel_press`): the capsule's gesture fires

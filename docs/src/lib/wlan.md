@@ -53,6 +53,13 @@ key-reinstallation defences:
   to is held aside until a message 3 verifies under it.
 - **Downgrade is refused**: message 3 must carry the AP's RSNE and RSNXE byte
   for byte as its beacon did.
+- **Message 2 repeats what the association request carried**, as the radio
+  reports it, since an AP ends the handshake over any difference and a full-MAC
+  radio may have written an RSNE of its own. A request naming other suites than
+  the join chose, or offering no management-frame protection where the join
+  requires it, ends the join; one that leaves out protection only offered joins
+  without it (`Negotiated::as_sent`). The service is told of both elements
+  (`StationEvent::RequestRewritten`).
 - A Transition Disable element ending WPA3 transition marks the network
   WPA3-only, never again joined with a PSK.
 
@@ -103,7 +110,9 @@ woken at, and the status `wlan-v1` reports.
   credential changes.
 - **Join paths**: open, host PSK, host SAE (relayed through the radio), a
   cached PMK, and SAE offloaded to a radio that cannot relay it — the only
-  path on which the password leaves the engine. Each stage has a deadline.
+  path on which the password leaves the engine. Each stage has a deadline. A
+  handshake frame that arrives before the word of its association is held for
+  it, a radio's frames and events taking separate paths.
 - **Supervision and roaming.** A link the AP ends or loses is rescanned and
   rejoined through selection; an explicit disconnect stops auto-join until the
   next join, radio-on or resume. Below −72 dBm a background scan backs off
@@ -111,7 +120,9 @@ woken at, and the status `wlan-v1` reports.
   8 dB better is joined as a roam, so the stack keeps its addresses.
 - **Failures** are classified for the person who asked: wrong passphrase, not
   found, refused (with the network's code), no answer, unsupported security,
-  device fault, superseded, lost, and a security check that failed.
+  device fault, superseded, lost, and a security check that failed. A PSK
+  handshake the AP ends after message 2 is a wrong passphrase, unless the AP
+  gives the elements as its reason.
 
 ## Private addresses
 

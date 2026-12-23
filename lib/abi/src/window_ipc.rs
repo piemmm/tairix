@@ -3929,13 +3929,12 @@ pub enum WindowRequest {
     /// manifest names (`documents_folder`): `Home/Documents/<name>/`, made if
     /// missing, delegated writable and confined beneath itself, without a
     /// picker. Refused at once with `PermissionDenied` when the manifest names
-    /// none and `LimitExceeded` past [`DOCUMENTS_FOLDER_MAX_OPEN`]; otherwise
-    /// answered later with [`WindowEvent::DocumentsFolder`] or
+    /// none, `LimitExceeded` past [`DOCUMENTS_FOLDER_MAX_OPEN`] and `NotFound`
+    /// for an application no answer could reach, with neither an icon-bar
+    /// slot nor a window; otherwise answered later, to the application, with
+    /// [`WindowEvent::DocumentsFolder`] or
     /// [`WindowEvent::DocumentsFolderRefused`].
-    RequestDocumentsFolder {
-        /// The window the answer is addressed to.
-        window_id: u64,
-    },
+    RequestDocumentsFolder,
     /// Ask for the RISC OS applications the desktop's registry knows to claim
     /// `filetype`, most recently seen first: at most
     /// [`RISCOS_APPLICATIONS_MAX`], each with its registry key, its folder's
@@ -4880,6 +4879,9 @@ const LOCK_SCREEN_WIRE_LEN: usize = REQUEST_HEADER_LEN;
 
 /// Encoded size of a [`WindowRequest::TakeZoneStore`]: the header alone.
 const TAKE_ZONE_STORE_WIRE_LEN: usize = REQUEST_HEADER_LEN;
+/// Encoded size of a [`WindowRequest::RequestDocumentsFolder`]: the header
+/// alone.
+const REQUEST_DOCUMENTS_FOLDER_WIRE_LEN: usize = REQUEST_HEADER_LEN;
 
 /// Byte offset of a [`WindowRequest::RenderPreview`]'s granted region.
 const RENDER_PREVIEW_SHM_OFFSET: usize = REQUEST_HEADER_LEN + 8;
@@ -5421,7 +5423,6 @@ impl WindowRequest {
             | Self::TakeTerrain { .. }
             | Self::ActivateWindow { .. }
             | Self::CloseAlert { .. }
-            | Self::RequestDocumentsFolder { .. }
             | Self::RiscOsApplicationSeen { .. }
             | Self::TakeAuthorisedOutput { .. } => WINDOW_ID_WIRE_LEN,
             Self::QueryRiscOsApplications { .. } => QUERY_RISCOS_APPLICATIONS_WIRE_LEN,
@@ -5481,6 +5482,7 @@ impl WindowRequest {
             Self::QueryScreensaver { .. } => QUERY_SCREENSAVER_WIRE_LEN,
             Self::LockScreen => LOCK_SCREEN_WIRE_LEN,
             Self::TakeZoneStore => TAKE_ZONE_STORE_WIRE_LEN,
+            Self::RequestDocumentsFolder => REQUEST_DOCUMENTS_FOLDER_WIRE_LEN,
             Self::PreviewScreensaver { ref document } => {
                 preview_screensaver_wire_len(document.len_u16() as usize)
             }
@@ -5641,7 +5643,7 @@ impl WindowRequest {
             Self::QueryScreensaver { .. } => OP_QUERY_SCREENSAVER,
             Self::LockScreen => OP_LOCK_SCREEN,
             Self::TakeZoneStore => OP_TAKE_ZONE_STORE,
-            Self::RequestDocumentsFolder { .. } => OP_REQUEST_DOCUMENTS_FOLDER,
+            Self::RequestDocumentsFolder => OP_REQUEST_DOCUMENTS_FOLDER,
             Self::QueryRiscOsApplications { .. } => OP_QUERY_RISCOS_APPLICATIONS,
             Self::RiscOsApplicationSeen { .. } => OP_RISCOS_APPLICATION_SEEN,
             Self::RememberRiscOsChoices { .. } => OP_REMEMBER_RISCOS_CHOICES,
@@ -5873,7 +5875,6 @@ impl WindowRequest {
             | Self::TakeDropTarget { window_id }
             | Self::TakeTerrain { window_id }
             | Self::ActivateWindow { window_id }
-            | Self::RequestDocumentsFolder { window_id }
             | Self::CloseAlert {
                 alert_id: window_id,
             } => {
@@ -5945,7 +5946,8 @@ impl WindowRequest {
             | Self::QueryCursorSets
             | Self::QueryNotifySources
             | Self::LockScreen
-            | Self::TakeZoneStore => {}
+            | Self::TakeZoneStore
+            | Self::RequestDocumentsFolder => {}
             Self::QueryWallpapers { .. }
             | Self::QueryScreensaver { .. }
             | Self::RenderPreview { .. }
@@ -6401,12 +6403,8 @@ impl WindowRequest {
             OP_TAKE_ZONE_STORE => {
                 exact_len(bytes, TAKE_ZONE_STORE_WIRE_LEN).map(|()| Self::TakeZoneStore)
             }
-            OP_REQUEST_DOCUMENTS_FOLDER => {
-                exact_len(bytes, WINDOW_ID_WIRE_LEN)?;
-                Ok(Self::RequestDocumentsFolder {
-                    window_id: nonzero_id(read_u64(bytes, 8))?,
-                })
-            }
+            OP_REQUEST_DOCUMENTS_FOLDER => exact_len(bytes, REQUEST_DOCUMENTS_FOLDER_WIRE_LEN)
+                .map(|()| Self::RequestDocumentsFolder),
             OP_QUERY_RISCOS_APPLICATIONS
             | OP_RISCOS_APPLICATION_SEEN
             | OP_REMEMBER_RISCOS_CHOICES => read_riscos_request(op, bytes),
@@ -11557,17 +11555,14 @@ pub enum WindowEvent {
     /// The application's documents folder
     /// ([`WindowRequest::RequestDocumentsFolder`]): `handle` is the one-shot
     /// `fd_redeem` delegation of the directory, writable and confined beneath
-    /// itself, minted to the window's owner.
+    /// itself, minted to the application. Addressed to the application, as
+    /// the folder is its own and no window's.
     DocumentsFolder {
-        /// The window the request named.
-        window_id: u64,
         /// The `fd_redeem` handle; never zero.
         handle: u64,
     },
     /// The application's documents folder could not be granted, and why.
     DocumentsFolderRefused {
-        /// The window the request named.
-        window_id: u64,
         /// Why.
         refusal: DocumentsRefusal,
     },
@@ -12339,9 +12334,8 @@ impl WindowEvent {
     }
 
     /// The window this event addresses, or `None` for an event addressed
-    /// to the whole application rather than to one of its windows (the
-    /// icon-bar events, which an application with no window open still
-    /// receives).
+    /// to the whole application rather than to one of its windows, which an
+    /// application with no window open still receives.
     #[must_use]
     pub const fn window_id(&self) -> Option<u64> {
         match *self {
@@ -12352,8 +12346,6 @@ impl WindowEvent {
             | Self::AlternateCloseRequested { window_id }
             | Self::FilePicked { window_id, .. }
             | Self::SubtreePicked { window_id, .. }
-            | Self::DocumentsFolder { window_id, .. }
-            | Self::DocumentsFolderRefused { window_id, .. }
             | Self::PickCancelled { window_id }
             | Self::FolderPicked { window_id, .. }
             | Self::PathPicked { window_id }
@@ -12391,6 +12383,8 @@ impl WindowEvent {
             | Self::AppBarEntered { .. }
             | Self::HostedSlotPressed { .. }
             | Self::OpenRequested
+            | Self::DocumentsFolder { .. }
+            | Self::DocumentsFolderRefused { .. }
             | Self::AlertClosed { .. } => None,
         }
     }
@@ -12425,14 +12419,6 @@ impl WindowEvent {
                 put_u16(out, 6, EV_SUBTREE_PICKED);
                 put_u64(out, 16, handle);
                 out[24] = u8::from(writable);
-            }
-            Self::DocumentsFolder { handle, .. } => {
-                put_u16(out, 6, EV_DOCUMENTS_FOLDER);
-                put_u64(out, 16, handle);
-            }
-            Self::DocumentsFolderRefused { refusal, .. } => {
-                put_u16(out, 6, EV_DOCUMENTS_FOLDER_REFUSED);
-                out[16] = refusal.to_wire();
             }
             Self::FolderPicked {
                 files, left_out, ..
@@ -12502,12 +12488,16 @@ impl WindowEvent {
             | Self::Minimized { .. }
             | Self::RedrawRequested { .. }
             | Self::ContentReleased { .. } => self.write_id_only(&mut out),
-            Self::FilePicked { .. }
-            | Self::SubtreePicked { .. }
-            | Self::DocumentsFolder { .. }
-            | Self::DocumentsFolderRefused { .. }
-            | Self::FolderPicked { .. } => {
+            Self::FilePicked { .. } | Self::SubtreePicked { .. } | Self::FolderPicked { .. } => {
                 self.write_pick(&mut out);
+            }
+            Self::DocumentsFolder { handle } => {
+                put_u16(&mut out, 6, EV_DOCUMENTS_FOLDER);
+                put_u64(&mut out, 16, handle);
+            }
+            Self::DocumentsFolderRefused { refusal } => {
+                put_u16(&mut out, 6, EV_DOCUMENTS_FOLDER_REFUSED);
+                out[16] = refusal.to_wire();
             }
             Self::PreviewRendered { .. } => self.write_preview_render(&mut out),
             Self::Scrolled { .. } => self.write_scrolled(&mut out),
@@ -12629,9 +12619,6 @@ impl WindowEvent {
         if let Some(event) = chain::read_event(kind, bytes) {
             return event;
         }
-        // The icon-bar events address the application, not a window, so
-        // their window-id field must be zero: a non-zero one would be a
-        // second, contradictory addressing of the same event.
         if let Some(event) = read_app_scoped_event(kind, bytes) {
             return event;
         }
@@ -12681,9 +12668,6 @@ impl WindowEvent {
             EV_FRAME_PRESENTED => read_frame_presented(window_id, bytes),
             EV_FILE_PICKED | EV_SUBTREE_PICKED | EV_FOLDER_PICKED => {
                 read_pick_event(kind, window_id, bytes)
-            }
-            EV_DOCUMENTS_FOLDER | EV_DOCUMENTS_FOLDER_REFUSED => {
-                read_documents_event(kind, window_id, bytes)
             }
             EV_PREVIEW_RENDERED => read_preview_render_event(window_id, bytes),
             EV_SCROLLED => read_scrolled_event(window_id, bytes),
@@ -12742,11 +12726,10 @@ fn read_resized(window_id: u64, bytes: &[u8]) -> Result<WindowEvent, Errno> {
 
 /// Decode a documents-folder answer: the folder's delegation, never handle
 /// zero, or why it was refused.
-fn read_documents_event(kind: u16, window_id: u64, bytes: &[u8]) -> Result<WindowEvent, Errno> {
+fn read_documents_event(kind: u16, bytes: &[u8]) -> Result<WindowEvent, Errno> {
     if kind == EV_DOCUMENTS_FOLDER_REFUSED {
         event_reserved_zero(bytes, 17)?;
         return Ok(WindowEvent::DocumentsFolderRefused {
-            window_id,
             refusal: DocumentsRefusal::from_wire(bytes[16])?,
         });
     }
@@ -12755,7 +12738,7 @@ fn read_documents_event(kind: u16, window_id: u64, bytes: &[u8]) -> Result<Windo
     if handle == 0 {
         return Err(Errno::OutOfRange);
     }
-    Ok(WindowEvent::DocumentsFolder { window_id, handle })
+    Ok(WindowEvent::DocumentsFolder { handle })
 }
 
 /// Decode a pick's conclusion carrying what was chosen: a file's or a
@@ -13339,8 +13322,8 @@ fn read_pointer_motion(window_id: u64, bytes: &[u8]) -> Result<WindowEvent, Errn
 /// Decode an event addressed to the whole application rather than to one
 /// of its windows, or `None` when `kind` names a window-scoped event.
 ///
-/// The window-id field must be zero: an icon-bar event names no window, and
-/// a non-zero field would be a second, contradictory addressing of it.
+/// The window-id field must be zero: such an event names no window, and a
+/// non-zero field would be a second, contradictory addressing of it.
 fn read_app_scoped_event(kind: u16, bytes: &[u8]) -> Option<Result<WindowEvent, Errno>> {
     let event = match kind {
         EV_APP_BAR_DEFAULT => {
@@ -13370,6 +13353,12 @@ fn read_app_scoped_event(kind: u16, bytes: &[u8]) -> Option<Result<WindowEvent, 
             Ok(event) => event,
             Err(err) => return Some(Err(err)),
         },
+        EV_DOCUMENTS_FOLDER | EV_DOCUMENTS_FOLDER_REFUSED => {
+            match read_documents_event(kind, bytes) {
+                Ok(event) => event,
+                Err(err) => return Some(Err(err)),
+            }
+        }
         EV_ALERT_CLOSED => {
             if let Err(err) = event_reserved_zero(bytes, alert::ALERT_CLOSED_WIRE_END) {
                 return Some(Err(err));
@@ -14560,7 +14549,7 @@ mod tests {
         visit(WindowRequest::QueryScreensaver { index: u16::MAX });
         visit(WindowRequest::LockScreen);
         visit(WindowRequest::TakeZoneStore);
-        visit(WindowRequest::RequestDocumentsFolder { window_id: 9 });
+        visit(WindowRequest::RequestDocumentsFolder);
         visit(WindowRequest::QueryRiscOsApplications {
             filetype: crate::fs::Filetype::from_low_bits(0xFFF),
         });
@@ -21137,23 +21126,18 @@ mod tests {
             DocumentsRefusal::Unavailable,
         ];
         let answers = refusals
-            .map(|refusal| WindowEvent::DocumentsFolderRefused {
-                window_id: 4,
-                refusal,
-            })
+            .map(|refusal| WindowEvent::DocumentsFolderRefused { refusal })
             .into_iter()
-            .chain([WindowEvent::DocumentsFolder {
-                window_id: 4,
-                handle: u64::MAX,
-            }]);
+            .chain([WindowEvent::DocumentsFolder { handle: u64::MAX }]);
         for event in answers {
-            assert_eq!(WindowEvent::from_bytes(&event.to_le_bytes()), Ok(event));
+            let frame = event.to_le_bytes();
+            assert_eq!(event.window_id(), None, "the application's, no window's");
+            assert_eq!(WindowEvent::from_bytes(&frame), Ok(event));
+            let mut addressed = frame;
+            addressed[8] = 4;
+            assert_eq!(WindowEvent::from_bytes(&addressed), Err(Errno::OutOfRange));
         }
-        let granted = WindowEvent::DocumentsFolder {
-            window_id: 4,
-            handle: 7,
-        }
-        .to_le_bytes();
+        let granted = WindowEvent::DocumentsFolder { handle: 7 }.to_le_bytes();
         let mut unredeemable = granted;
         unredeemable[16..24].fill(0);
         assert_eq!(
@@ -21164,7 +21148,6 @@ mod tests {
         dirty[24] = 1;
         assert_eq!(WindowEvent::from_bytes(&dirty), Err(Errno::BadMagic));
         let refused = WindowEvent::DocumentsFolderRefused {
-            window_id: 4,
             refusal: DocumentsRefusal::Unavailable,
         }
         .to_le_bytes();
@@ -21176,9 +21159,12 @@ mod tests {
         let mut trailing = refused;
         trailing[17] = 1;
         assert_eq!(WindowEvent::from_bytes(&trailing), Err(Errno::BadMagic));
-        let mut zero = WindowRequest::RequestDocumentsFolder { window_id: 9 }.frame();
-        zero[8..16].fill(0);
-        assert!(WindowRequest::from_bytes(&zero).is_err(), "no window zero");
+        let mut longer = WindowRequest::RequestDocumentsFolder.frame().to_vec();
+        longer.push(0);
+        assert!(
+            WindowRequest::from_bytes(&longer).is_err(),
+            "the header alone"
+        );
     }
 
     #[test]

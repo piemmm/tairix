@@ -4069,7 +4069,7 @@ fn window_request_desktop_seeds() -> std::vec::Vec<WindowRequest> {
         WindowRequest::QueryNotifySources,
         WindowRequest::LockScreen,
         WindowRequest::TakeZoneStore,
-        WindowRequest::RequestDocumentsFolder { window_id: 3 },
+        WindowRequest::RequestDocumentsFolder,
         WindowRequest::RenderPreview {
             window_id: 3,
             shm_handle: 11,
@@ -4782,13 +4782,8 @@ fn seeded_window_events() -> Vec<[u8; WindowEvent::WIRE_LEN]> {
         }
         .to_le_bytes(),
         WindowEvent::PickCancelled { window_id: 3 }.to_le_bytes(),
-        WindowEvent::DocumentsFolder {
-            window_id: 3,
-            handle: 9,
-        }
-        .to_le_bytes(),
+        WindowEvent::DocumentsFolder { handle: 9 }.to_le_bytes(),
         WindowEvent::DocumentsFolderRefused {
-            window_id: 3,
             refusal: DocumentsRefusal::NotTheirs,
         }
         .to_le_bytes(),

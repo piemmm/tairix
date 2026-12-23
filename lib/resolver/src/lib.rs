@@ -28,8 +28,9 @@
 //!   server, which would leak them off the link.
 //! * [`resolve_host`] — the pure *host-operand* policy every connecting tool
 //!   shares: an address literal resolves with no query at all, otherwise the
-//!   wanted record types are tried in family-preference order. One definition,
-//!   so `ping` and `telnet` cannot disagree about what `-4 ::1` means.
+//!   wanted record types are tried in family-preference order for an address
+//!   the machine can reach. One definition, so `ping` and `telnet` cannot
+//!   disagree about what `-4 ::1` means.
 //! * `RtDnsTransport`, `resolve`, and `reverse_name` (the `program` feature;
 //!   documented on a freestanding target) — the production glue: a
 //!   [`DnsTransport`] over the `netsock-v1` UDP socket, with RFC 5452
@@ -71,7 +72,7 @@ use tairix_procinfo::{for_each_resolver_server, ListError, Transport, WalkStep};
 #[cfg(all(feature = "program", target_os = "none"))]
 mod rt;
 #[cfg(all(feature = "program", target_os = "none"))]
-pub use rt::{host_address, resolve, reverse_name, target_address, RtDnsTransport, RtLinkLookup};
+pub use rt::{host_address, resolve, reverse_name, RtDnsTransport, RtLinkLookup};
 
 /// Where a lookup is answered.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -305,72 +306,95 @@ pub fn literal_address(host: &str, family: Option<NetAddrFamily>) -> Option<IpAd
         .then_some(address)
 }
 
-/// Why a command-line host operand named no address.
+/// Why a host operand named no address.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TargetFailure {
-    /// The name does not exist, has no address record of the wanted family,
-    /// or no configured server answered.
+    /// The name does not exist, or has no address record of the wanted
+    /// family.
     Unknown,
+    /// Nothing answered for the name: no server is configured, none could be
+    /// reached, or none replied. The name may be right, so the fix is the
+    /// network's or a later try's.
+    Unanswered,
     /// The operand *is* an address literal, of the family the command line
     /// excluded (`-4 ::1`). Told apart because the fix is to drop the
     /// `-4`/`-6`, not to check the name.
     FamilyMismatch,
 }
 
-impl core::fmt::Display for TargetFailure {
+impl TargetFailure {
     /// `getaddrinfo`'s wording, which a connecting tool prints after the host
     /// it was given.
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(match self {
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
             Self::Unknown => "Name or service not known",
+            Self::Unanswered => "Temporary failure in name resolution",
             Self::FamilyMismatch => "Address family for hostname not supported",
-        })
+        }
     }
 }
 
-/// Why `host` named no address under `family`, once resolution found none.
-#[must_use]
-pub fn target_failure(host: &str, family: Option<NetAddrFamily>) -> TargetFailure {
-    if family.is_some() && literal_address(host, None).is_some() {
-        TargetFailure::FamilyMismatch
-    } else {
-        TargetFailure::Unknown
+impl core::fmt::Display for TargetFailure {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.reason())
     }
 }
 
-/// Resolve a command-line host operand to one address, the way every
-/// connecting tool should.
+/// Resolve a host operand to one address, the way every connecting program
+/// should.
 ///
 /// An address literal resolves with no query at all, which is what lets
 /// `ping 10.0.2.2` work on a machine with no configured resolver. Otherwise
 /// each record type in [`wanted_records`] order is queried through `query`
-/// until one yields an address; a record type that errors or answers
-/// negatively moves on to the next.
+/// until one yields an address `reaches` accepts (RFC 6724 §6 rule 1): most
+/// networks route one family only, and a name with addresses of both must
+/// not resolve to the one that goes nowhere. An address nothing reaches is
+/// the answer when the name has no better, so the caller's own attempt says
+/// why. A record type that errors or answers negatively moves on to the next.
 ///
-/// `query` is injected so the policy is pure and host-tested here once,
-/// rather than re-derived by each tool. Returns [`None`] when nothing
-/// resolved — the caller reports it naming the host it was given, so no
-/// error type is needed.
+/// Both seams are injected so the policy is pure and host-tested here once,
+/// rather than re-derived by each program.
+///
+/// # Errors
+///
+/// The [`TargetFailure`] the caller reports naming the host it was given.
 pub fn resolve_host(
     host: &str,
     family: Option<NetAddrFamily>,
-    query: &mut dyn FnMut(&str, LookupType) -> Option<Resolution>,
-) -> Option<IpAddr> {
+    query: &mut dyn FnMut(&str, LookupType) -> Result<Resolution, ResolveError>,
+    reaches: &mut dyn FnMut(IpAddr) -> bool,
+) -> Result<IpAddr, TargetFailure> {
     if let Some(address) = literal_address(host, family) {
-        return Some(address);
+        return Ok(address);
     }
+    if literal_address(host, None).is_some() {
+        return Err(TargetFailure::FamilyMismatch);
+    }
+    let mut unreached = None;
+    let mut failure = TargetFailure::Unknown;
     for &record in wanted_records(family) {
-        let Some(resolution) = query(host, record) else {
-            continue;
+        let resolution = match query(host, record) {
+            Ok(resolution) => resolution,
+            Err(ResolveError::InvalidName(_)) => return Err(TargetFailure::Unknown),
+            Err(_) => {
+                failure = TargetFailure::Unanswered;
+                continue;
+            }
         };
-        if resolution.status != ResolveStatus::Success {
-            continue;
+        match resolution.status {
+            ResolveStatus::Success | ResolveStatus::NoData => {}
+            ResolveStatus::NonExistent => failure = TargetFailure::Unknown,
+            ResolveStatus::Timeout => failure = TargetFailure::Unanswered,
         }
-        if let Some(&address) = resolution.addresses().first() {
-            return Some(address);
+        for &address in resolution.addresses() {
+            if reaches(address) {
+                return Ok(address);
+            }
+            unreached = unreached.or(Some(address));
         }
     }
-    None
+    unreached.ok_or(failure)
 }
 
 /// The display name a finished reverse lookup yielded, rendered in RFC 1035

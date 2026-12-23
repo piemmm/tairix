@@ -74,8 +74,8 @@ pub const DESKTOP_ROLE_SWITCH: &str = "--desktop";
 /// [`Errno::OutOfRange`] when `rows` holds an [`AppMenuRow::Submenu`]: a
 /// submenu's children are parented rows ([`AppMenu::push_under`]) and a flat
 /// list cannot express them, so a submenu declared here could only ever draw
-/// a parent that opens nothing. An application that needs one builds its own
-/// [`AppMenu`].
+/// a parent that opens nothing. An application that needs one declares with
+/// [`declaration_of`].
 ///
 /// Otherwise any [`Errno`] the bounded menu builder refuses — `rows` past the
 /// row cap, a label the bounds reject, a repeated id. The caller reports it
@@ -91,11 +91,26 @@ pub fn declaration(
     {
         return Err(Errno::OutOfRange);
     }
+    declaration_of(endpoint, click, |menu| {
+        rows.iter().try_for_each(|&row| menu.push(row))
+    })
+}
+
+/// [`declaration`] with the application's own rows pushed by `rows` between
+/// the convention's ends, submenus and what they open among them.
+///
+/// # Errors
+///
+/// `rows`'s own refusal, and any the bounded menu builder makes of the
+/// convention's.
+pub fn declaration_of(
+    endpoint: u64,
+    click: AppBarClick,
+    rows: impl FnOnce(&mut AppMenu) -> Result<(), Errno>,
+) -> Result<AppBar, Errno> {
     let mut menu = AppMenu::EMPTY;
     menu.push(AppMenuRow::Info)?;
-    for &row in rows {
-        menu.push(row)?;
-    }
+    rows(&mut menu)?;
     menu.push(AppMenuRow::Separator)?;
     menu.push(AppMenuRow::Item(AppMenuItem::new(
         AppMenuItemId::new(QUIT_ROW)?,
@@ -244,6 +259,32 @@ mod tests {
         assert_eq!(
             declaration(9, AppBarClick::Raise, &[submenu]),
             Err(Errno::OutOfRange)
+        );
+    }
+
+    #[test]
+    fn a_submenu_and_its_rows_are_declared_between_the_ends() {
+        let bar = declaration_of(9, AppBarClick::Raise, |menu| {
+            let at = menu.len();
+            menu.push(AppMenuRow::Submenu {
+                label: AppMenuLabel::new("Machines")?,
+                enabled: true,
+                symbol: AppMenuSymbol::Application,
+                reason: tairix_abi::window_ipc::AppMenuReason::EMPTY,
+            })?;
+            menu.push_under(row(QUIT_ROW + 1, "Machine 1"), at)
+        })
+        .expect("the declared rows fit");
+        let parents: alloc::vec::Vec<Option<usize>> =
+            bar.menu.rows().map(|(_, parent)| parent).collect();
+        assert_eq!(parents, [None, None, Some(1), None, None]);
+        assert!(matches!(
+            bar.menu.rows().last(),
+            Some((AppMenuRowView::Item(item), None)) if is_quit(item.id)
+        ));
+        assert_eq!(
+            declaration_of(9, AppBarClick::Raise, |_| Err(Errno::NoSpace)),
+            Err(Errno::NoSpace)
         );
     }
 

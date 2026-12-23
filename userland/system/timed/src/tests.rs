@@ -6,7 +6,7 @@
 
 use super::{
     events, Clock, NetworkTime, Reactor, RecordStore, RtcSource, Step, Timed, TimedConfig,
-    Transport, Unstarted, Watching, RTC_RETRY_ATTEMPTS, RTC_RETRY_BASE_NANOS,
+    Transport, Unsent, Unstarted, Watching, RTC_RETRY_ATTEMPTS, RTC_RETRY_BASE_NANOS,
 };
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -20,17 +20,22 @@ use tairix_abi::{Errno, FieldValue, WallClockReading, WallTimeState, RELEASE_EPO
 use tairix_log::{Event, EventId, Sink};
 use tairix_net::addr::{IpAddr, Ipv4Addr};
 use tairix_net::ntp::{NtpTimestamp, PACKET_LEN};
+use tairix_resolver::TargetFailure;
 use tairix_sandbox::host::ParserSandbox;
 use tairix_sandbox::loopback::LoopbackLauncher;
 use tairix_sandbox::timesync::TimeSyncService;
 use tairix_sysconfig::RefreshCadence;
 use tairix_timesync::{select_servers, ServerSelection, ServerSource, SyncRecord, STALE_BOOT_GAP};
 
-/// One captured record: its event id and its string fields.
-type Recorded = (EventId, Vec<(String, String)>);
+/// One captured record: its event, its message and its string fields.
+struct Recorded {
+    id: EventId,
+    message: String,
+    fields: Vec<(String, String)>,
+}
 
-/// Captures every logged event id and its string fields, so a case can assert
-/// both what was audited and what the record said.
+/// Captures every record, so a case can assert both what was audited and what
+/// the record said.
 #[derive(Clone, Default)]
 struct RecordingSink {
     events: Rc<RefCell<Vec<Recorded>>>,
@@ -46,7 +51,11 @@ impl Sink for RecordingSink {
                 _ => None,
             })
             .collect();
-        self.events.borrow_mut().push((event.id, strings));
+        self.events.borrow_mut().push(Recorded {
+            id: event.id,
+            message: String::from(event.message),
+            fields: strings,
+        });
     }
 }
 
@@ -56,7 +65,16 @@ impl RecordingSink {
     }
 
     fn count(&self, id: EventId) -> usize {
-        self.events.borrow().iter().filter(|e| e.0 == id).count()
+        self.events.borrow().iter().filter(|e| e.id == id).count()
+    }
+
+    /// The message of the first `id` record.
+    fn message(&self, id: EventId) -> Option<String> {
+        self.events
+            .borrow()
+            .iter()
+            .find(|record| record.id == id)
+            .map(|record| record.message.clone())
     }
 
     /// The value of the `key` string field on the first `id` record.
@@ -64,8 +82,8 @@ impl RecordingSink {
         self.events
             .borrow()
             .iter()
-            .find(|record| record.0 == id)?
-            .1
+            .find(|record| record.id == id)?
+            .fields
             .iter()
             .find(|(name, _)| name == key)
             .map(|(_, value)| value.clone())
@@ -162,6 +180,7 @@ type SentPacket = (u8, Vec<u8>);
 #[derive(Clone, Default)]
 struct FakeTransport {
     sent: Rc<RefCell<Vec<SentPacket>>>,
+    unresolved: Option<TargetFailure>,
     refuse: Option<Errno>,
     stall: Option<Stall>,
 }
@@ -187,9 +206,12 @@ impl Stall {
 impl Transport for FakeTransport {
     type Route = u8;
 
-    fn route(&mut self, index: u8) -> Result<u8, Errno> {
+    fn route(&mut self, index: u8) -> Result<u8, Unsent> {
         if let Some(stall) = &self.stall {
             stall.by(stall.route);
+        }
+        if let Some(failure) = self.unresolved {
+            return Err(Unsent::Unresolved(failure));
         }
         Ok(index)
     }
@@ -718,15 +740,49 @@ fn a_refused_send_is_audited_and_left_to_the_engines_own_backoff() {
     let due = svc.next_deadline().expect("a query is scheduled");
     assert_eq!(
         svc.poll(due, 1),
-        Step::NotSent(Errno::NetworkUnreachable),
+        Step::NotSent(Unsent::Refused(Errno::NetworkUnreachable)),
         "the refusal is surfaced, not swallowed"
     );
-    assert!(sink.saw(events::QUERY_NOT_SENT));
+    assert_eq!(
+        sink.message(events::QUERY_NOT_SENT).as_deref(),
+        Some("timed: no request could be sent to the time server")
+    );
     // A second poll at the same instant sends nothing more: the transaction
     // is awaiting its own timeout.
     assert_eq!(svc.poll(due, 2), Step::Idle);
     let next = svc.next_deadline().expect("still scheduled");
     assert!(next > due, "the next attempt is later, never immediate");
+}
+
+/// The record of a name that led nowhere says so, with the lookup's reason,
+/// not that a network the request never tried was unreachable.
+#[test]
+fn a_name_that_led_nowhere_is_recorded_as_that() {
+    let sink = RecordingSink::default();
+    let mut svc = service(
+        FakeClock::unset(),
+        FakeStore::default(),
+        FakeTransport {
+            unresolved: Some(TargetFailure::Unanswered),
+            ..FakeTransport::default()
+        },
+        configured(),
+        sink.clone(),
+    );
+    let due = svc.next_deadline().expect("a query is scheduled");
+    assert_eq!(
+        svc.poll(due, 1),
+        Step::NotSent(Unsent::Unresolved(TargetFailure::Unanswered))
+    );
+    assert_eq!(
+        sink.message(events::QUERY_NOT_SENT).as_deref(),
+        Some("timed: the time server's name led to no address")
+    );
+    assert_eq!(
+        sink.field(events::QUERY_NOT_SENT, "reason").as_deref(),
+        Some(TargetFailure::Unanswered.reason())
+    );
+    assert!(sink.field(events::QUERY_NOT_SENT, "server").is_some());
 }
 
 #[test]
@@ -1227,7 +1283,10 @@ fn a_request_that_never_left_holds_back_no_later_one() {
     );
     let due = svc.next_deadline().expect("a query is scheduled");
     *clock.monotonic.borrow_mut() = due;
-    assert_eq!(svc.poll(due, 1), Step::NotSent(Errno::NetworkUnreachable));
+    assert_eq!(
+        svc.poll(due, 1),
+        Step::NotSent(Unsent::Refused(Errno::NetworkUnreachable))
+    );
     svc.replace_network(Some(network_time(FakeTransport::default(), configured())));
     let next = svc.next_deadline().expect("a query is scheduled");
     assert!(

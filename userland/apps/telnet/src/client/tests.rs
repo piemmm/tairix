@@ -7,6 +7,7 @@ use core::cell::RefCell;
 use tairix_abi::net_ipc::NetAddrFamily;
 use tairix_abi::{Errno, InputMode, TerminalSize};
 use tairix_help::{HelpSource, SourceError};
+use tairix_resolver::TargetFailure;
 
 use super::{run, FALLBACK_TERM, USAGE};
 use crate::command::{Command, Config, Target};
@@ -72,7 +73,7 @@ struct Fake {
     connected: bool,
     /// Resolution refuses when this is set, so the unresolvable path is
     /// exercised without a resolver.
-    resolve_fails: bool,
+    resolve_failure: Option<TargetFailure>,
     connect_error: Option<Errno>,
     /// The write-side half-close refuses when this is set, standing for a
     /// connection that has already gone.
@@ -93,7 +94,7 @@ impl Fake {
             send_room: None,
             keyboard_asked: Vec::new(),
             connected: false,
-            resolve_fails: false,
+            resolve_failure: None,
             connect_error: None,
             shutdown_fails: false,
             size: TerminalSize::new(24, 80).ok(),
@@ -148,11 +149,11 @@ impl TelnetIo for Fake {
         _host: &str,
         port: u16,
         family: Option<NetAddrFamily>,
-    ) -> Option<Endpoint> {
-        if self.resolve_fails {
-            return None;
+    ) -> Result<Endpoint, TargetFailure> {
+        if let Some(reason) = self.resolve_failure {
+            return Err(reason);
         }
-        Some(Endpoint {
+        Ok(Endpoint {
             family: family.unwrap_or(NetAddrFamily::V6),
             addr: [0; 16],
             port,
@@ -328,13 +329,16 @@ fn a_session_opens_its_negotiation_and_reports_the_window() {
 #[test]
 fn an_unresolvable_host_is_fatal_and_named() {
     let mut io = Fake::new(Vec::new());
-    io.resolve_fails = true;
+    io.resolve_failure = Some(TargetFailure::Unknown);
     let out = Recorder::default();
     let err = Recorder::default();
     let result = run(to_host(), None, FALLBACK_TERM, &mut io, &NoHelp, &out, &err);
     assert_eq!(
         result,
-        Err(TelnetError::Resolve(String::from("example.test")))
+        Err(TelnetError::Resolve {
+            host: String::from("example.test"),
+            reason: TargetFailure::Unknown,
+        })
     );
     assert_eq!(io.modes.last(), Some(&InputMode::Cooked), "still restored");
 }
@@ -623,7 +627,7 @@ fn a_bare_invocation_starts_at_the_prompt_with_the_usage_banner() {
 #[test]
 fn a_failed_open_from_the_prompt_is_not_fatal() {
     let mut io = Fake::new(alloc::vec![typed(b"open bad.test\r"), typed(b"quit\r")]);
-    io.resolve_fails = true;
+    io.resolve_failure = Some(TargetFailure::Unanswered);
     let out = Recorder::default();
     let result = run(
         Command::Session {
@@ -639,7 +643,8 @@ fn a_failed_open_from_the_prompt_is_not_fatal() {
     );
     assert!(result.is_ok(), "the operator is still at the prompt");
     assert!(
-        out.text().contains("cannot resolve bad.test"),
+        out.text()
+            .contains("cannot resolve bad.test: Temporary failure in name resolution"),
         "{}",
         out.text()
     );

@@ -40,15 +40,25 @@ e num serviço web, o seu URL.
 
 O mapa é lido através da API de informação do sistema e do serviço de
 descoberta, e os seus anfitriões recebem o nome dado pelos servidores DNS
-configurados ou o que os próprios dispositivos se dão; nunca contacta ele
-próprio um anfitrião, e é lido de novo a cada poucos segundos enquanto a sua
-janela está aberta. Reúne também os serviços que os dispositivos anunciam na
-ligação local — impressoras, partilhas de ficheiros, leitores multimédia — e
-guarda cada um com o anfitrião que o oferece. Os endereços das interfaces e as
-rotas exigem `CAP_SYSINFO_GLOBAL`; os endereços de hardware e a cache de
-vizinhos exigem `CAP_SYSINFO_HW`; os serviços anunciados exigem
-`CAP_NET_DISCOVER_ALL`; dar nome aos anfitriões por DNS exige `CAP_NET`. Sem
-alguma delas, o mapa diz o que não pode mostrar e desenha o resto.
+configurados ou o que os próprios dispositivos se dão. É lido de novo a cada
+poucos segundos enquanto a sua janela está aberta. Reúne também os serviços
+que os dispositivos anunciam na ligação local — impressoras, partilhas de
+ficheiros, leitores multimédia — e guarda cada um com o anfitrião que o
+oferece. Os endereços das interfaces e as rotas exigem `CAP_SYSINFO_GLOBAL`;
+os endereços de hardware e a cache de vizinhos exigem `CAP_SYSINFO_HW`; os
+serviços anunciados exigem `CAP_NET_DISCOVER_ALL`; dar nome aos anfitriões por
+DNS exige `CAP_NET`. Sem alguma delas, o mapa diz o que não pode mostrar e
+desenha o resto.
+
+Enquanto a sua janela está aberta, o mapa verifica também que anfitriões
+respondem. Envia um pedido de eco a cada anfitrião que conhece e a cada
+endereço de cada rede pequena a que esta máquina está ligada, e procura
+serviços conhecidos — web, partilha de ficheiros, impressão, acesso remoto —
+nos que respondem. Não sonda nenhum anfitrião para lá das redes a que esta
+máquina está ligada, e volta a perguntar a cada um cerca de cinco em cinco
+minutos. Escolha *Probe Settings…* em qualquer dos seus menus para mudar isso:
+*Polite*, a predefinição, é suave; *Thorough* é mais rápido e abrange redes
+maiores; *Off* não envia nada. A sondagem exige `CAP_NET_RAW`.
 
 O netmap inicia-se a partir da Biblioteca de programas do ambiente de trabalho
 ou pelo nome a partir de uma shell, e precisa de uma sessão gráfica em

@@ -460,9 +460,10 @@ pub struct AppBarService {
     order: Vec<ProcId>,
     /// What each bundle directory's signed manifest attests, resolved once.
     facts: BTreeMap<String, BundleFacts>,
-    /// The installed bundle the kernel attests each process on the strip
-    /// runs, so an identity already resolved can be found by the process that
-    /// owns a window without a second manifest read.
+    /// The installed bundle the kernel attests each process with a window or
+    /// a declaration runs, slot or none, so an identity already resolved can
+    /// be found by the process that owns a window without a second manifest
+    /// read.
     bundles: BTreeMap<ProcId, String>,
     /// The processes the last [`Self::strip`] deliberately left off the bar,
     /// so an embedder comparing live windows against the strip does not read
@@ -723,14 +724,14 @@ impl AppBarService {
             .collect();
         self.facts
             .retain(|bundle, _| running.contains(bundle.as_str()));
+        self.bundles = candidates
+            .iter()
+            .filter_map(|group| group.bundle.clone().map(|bundle| (group.owner, bundle)))
+            .collect();
         let (groups, dropped): (Vec<AppGroup>, Vec<AppGroup>) = candidates
             .into_iter()
             .partition(|group| self.presents_slot(group.bundle.as_deref()));
         self.iconless = dropped.iter().map(|group| group.owner).collect();
-        self.bundles = groups
-            .iter()
-            .filter_map(|group| group.bundle.clone().map(|bundle| (group.owner, bundle)))
-            .collect();
         self.shown.retain(|owner| live.contains(owner));
         self.seated = groups
             .iter()
@@ -937,17 +938,21 @@ impl AppBarService {
     /// The process holding a slot for the bundle installed at `bundle`, if
     /// one does — the **resident** instance a hand-over reaches.
     ///
-    /// Read from the attested bundle each slot-holder runs, which the strip
-    /// already records for its icons, so there is no second table pairing
-    /// applications with bundles. An application that declared no
-    /// icon-bar presence is not resident and is not found here: it has no
-    /// application-scoped route to reach, which is the same reason a bare
-    /// launch cannot ask it for its default action.
+    /// Read from the attested bundle each process runs, which the strip
+    /// already records, so there is no second table pairing applications with
+    /// bundles. An application with no slot — it declared no icon-bar
+    /// presence, or its bundle presents none — is not resident and is not
+    /// found here: it has no application-scoped route to reach, which is the
+    /// same reason a bare launch cannot ask it for its default action.
     #[must_use]
     pub fn resident(&self, bundle: &str) -> Option<ProcId> {
         self.bundles
             .iter()
-            .find(|(owner, from)| from.as_str() == bundle && self.declared.contains_key(owner))
+            .find(|&(owner, from)| {
+                from.as_str() == bundle
+                    && self.declared.contains_key(owner)
+                    && !self.iconless.contains(owner)
+            })
             .map(|(owner, _)| *owner)
     }
 

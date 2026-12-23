@@ -65,7 +65,7 @@ const NOT_ASKED: &str =
     "not read — this machine's addressing is not public, so reading it needs an account that may";
 
 /// What they state when the store declares no interface at all.
-const NO_INTERFACES: &str = "none — no interface is configured on this machine";
+const NO_INTERFACES: &str = "none — every interface is configured automatically";
 
 /// What they state when the configuration is larger than the reply carries.
 ///

@@ -39,15 +39,26 @@ gwasanaeth gwe, ei URL.
 
 Darllenir y map drwy'r API Gwybodaeth System a'r gwasanaeth darganfod, a
 rhoddir enwau i'w westeiwyr gan y gweinyddion DNS sydd wedi'u gosod neu gan yr
-enw y mae'r dyfeisiau'n ei roi arnynt eu hunain; nid yw byth yn cysylltu â
-gwesteiwr ei hun, ac fe'i darllenir eto bob ychydig eiliadau tra bo'i ffenestr
-ar agor. Mae hefyd yn casglu'r gwasanaethau y mae dyfeisiau'n eu hysbysebu ar
-y cyswllt lleol — argraffwyr, ffolderi a rennir, chwaraewyr cyfryngau — ac yn
-cadw pob un gyda'r gwesteiwr sy'n ei gynnig. Mae cyfeiriadau rhyngwyneb a
-llwybrau angen `CAP_SYSINFO_GLOBAL`; mae cyfeiriadau caledwedd a storfa'r
-cymdogion angen `CAP_SYSINFO_HW`; mae gwasanaethau a hysbysebir angen
-`CAP_NET_DISCOVER_ALL`; mae enwi gwesteiwyr drwy DNS angen `CAP_NET`. Heb un
-ohonynt, mae'r map yn dweud beth na all ei ddangos ac yn llunio'r gweddill.
+enw y mae'r dyfeisiau'n ei roi arnynt eu hunain. Fe'i darllenir eto bob
+ychydig eiliadau tra bo'i ffenestr ar agor. Mae hefyd yn casglu'r gwasanaethau
+y mae dyfeisiau'n eu hysbysebu ar y cyswllt lleol — argraffwyr, ffolderi a
+rennir, chwaraewyr cyfryngau — ac yn cadw pob un gyda'r gwesteiwr sy'n ei
+gynnig. Mae cyfeiriadau rhyngwyneb a llwybrau angen `CAP_SYSINFO_GLOBAL`; mae
+cyfeiriadau caledwedd a storfa'r cymdogion angen `CAP_SYSINFO_HW`; mae
+gwasanaethau a hysbysebir angen `CAP_NET_DISCOVER_ALL`; mae enwi gwesteiwyr
+drwy DNS angen `CAP_NET`. Heb un ohonynt, mae'r map yn dweud beth na all ei
+ddangos ac yn llunio'r gweddill.
+
+Tra bo'i ffenestr ar agor mae'r map hefyd yn gwirio pa westeiwyr sy'n ateb.
+Mae'n anfon cais adlais at bob gwesteiwr y mae'n gwybod amdano ac at bob
+cyfeiriad ar bob rhwydwaith bach y mae'r peiriant hwn wedi'i gysylltu ag ef,
+ac yn chwilio am wasanaethau adnabyddus — y we, rhannu ffeiliau, argraffu,
+mewngofnodi o bell — ar y rhai sy'n ateb. Nid yw'n chwilio unrhyw westeiwr y
+tu hwnt i'r rhwydweithiau y mae'r peiriant hwn wedi'i gysylltu â nhw, ac mae'n
+gofyn i bob un eto tua phob pum munud. Dewiswch *Probe Settings…* yn unrhyw un
+o'i ddewislenni i newid hynny: mae *Polite*, y rhagosodiad, yn ysgafn; mae
+*Thorough* yn gyflymach ac yn cwmpasu rhwydweithiau mwy; nid yw *Off* yn anfon
+dim. Mae angen `CAP_NET_RAW` ar gyfer hyn.
 
 Lansir netmap o Lyfrgell Rhaglenni'r bwrdd gwaith neu wrth ei enw o gragen, ac
 mae angen sesiwn graffigol yn rhedeg arno; hebddi, mae'n adrodd y gwrthodiad

@@ -188,6 +188,14 @@ fn a_row_acting_elsewhere_closes_the_menu_and_one_in_place_keeps_it() {
 }
 
 #[test]
+fn a_name_past_its_room_is_cut_at_a_character_with_an_ellipsis() {
+    assert_eq!(clipped("Zarch", 5), "Zarch");
+    assert_eq!(clipped("Zarch!", 5), "Za\u{2026}");
+    assert_eq!(clipped("\u{e9}\u{e9}\u{e9}", 5), "\u{e9}\u{2026}");
+    assert_eq!(clipped("Zarch", 2), "", "no room for the ellipsis");
+}
+
+#[test]
 fn the_icon_bar_offers_the_library_alone() {
     let mut menu = AppMenu::EMPTY;
     for row in bar_rows().expect("the fixed rows fit") {

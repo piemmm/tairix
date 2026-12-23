@@ -106,13 +106,11 @@ pub fn note<S: Sink + ?Sized>(audit: &S, app: Option<&AppIdentity>, outcome: Res
 }
 
 /// A documents-folder request the window engine accepted, waiting for the
-/// file worker: the window it is answered to and the process that owns it,
-/// the application asking, and the folder its manifest names.
+/// file worker: the process it is answered to, the application asking, and
+/// the folder its manifest names.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DocumentsAsk {
-    /// The window the answer is addressed to.
-    pub window_id: u64,
-    /// The process that asked, which owns the window.
+    /// The process that asked, which the answer is addressed to.
     pub owner: ProcId,
     /// The kernel-attested application.
     pub app: AppIdentity,

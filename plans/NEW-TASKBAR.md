@@ -1051,6 +1051,13 @@ session relays:
   the readout across the bar's rim between the control and the panel. A signal
   arriving or leaving beside it moves its slot, so the readout closes until
   the pointer next moves.
+- **What a rest opens never stands beside what a press opens.** Both readouts
+  and the window picker go as the library, the volume panel, the Wi-Fi panel
+  or a menu opens, and none comes back while one is up, however the pointer
+  moves; the first motion after it has gone may open one again. The bar's own
+  popups close them (`Taskbar::track_readouts` answers no pointer while
+  `modal_open`), and a menu takes the pointer from the bar whole
+  (`plans/NEW-MENUS.md` §1.5).
 - A secondary press opens the network menu (`MenuSubject::Network`):
   *Network Settings…* (`TaskbarResponse::OpenNetworkSettings`, launching
   Settings at `tairix_netconfig::SETTINGS_PANE`, disabled "Not installed"

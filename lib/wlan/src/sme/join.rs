@@ -13,9 +13,10 @@ use tairix_abi::Errno;
 use tairix_crypto::ieee80211::PMK_LEN;
 
 use crate::bss::Bss;
+use crate::ie;
 use crate::keys::Pmk;
 use crate::profile::Profile;
-use crate::rsn::{build_rsne, build_rsnxe, Negotiated, SaePwe};
+use crate::rsn::{build_rsne, build_rsnxe, Negotiated, Rsne, SaePwe};
 use crate::sae::{Credential, Initiator, SaeFailure, Step as SaeStep, RETRANSMIT_NS};
 use crate::status::{
     CHALLENGE_FAIL, FINITE_CYCLIC_GROUP_NOT_SUPPORTED, INVALID_PMKID, REASON_4WAY_TIMEOUT,
@@ -77,6 +78,34 @@ fn key_outcome(network: NetworkKey, result: Result<KeyStep, HandshakeError>) -> 
             | HandshakeError::Mic
             | HandshakeError::Nonce,
         ) => KeyOutcome::Discard,
+    }
+}
+
+impl Target {
+    /// The RSN element the join asked for and the one `request` carried,
+    /// where they differ.
+    fn rewritten<'a>(&'a self, request: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
+        let sent = ie::first(request, ie::id::RSN)?.raw;
+        let asked = ie::first(&self.ies, ie::id::RSN).map_or(&[][..], |rsne| rsne.raw);
+        (asked != sent).then_some((asked, sent))
+    }
+
+    /// Go by the association request the radio sent, as the AP does: message
+    /// 2 repeats its security elements, and management frames are protected
+    /// only where it offers to. A radio that does not say sent what it was
+    /// asked to. [`None`] where `request` is for other security than `asked`.
+    fn go_by(&mut self, asked: Negotiated, request: &[u8]) -> Option<Negotiated> {
+        let Some(rsne) = ie::first(request, ie::id::RSN) else {
+            return Some(asked);
+        };
+        let agreed = asked.as_sent(&Rsne::parse(rsne.body).ok()?)?;
+        self.negotiated = Some(agreed);
+        self.ies.clear();
+        self.ies.extend_from_slice(rsne.raw);
+        if let Some(extension) = ie::first(request, ie::id::RSNX) {
+            self.ies.extend_from_slice(extension.raw);
+        }
+        Some(agreed)
     }
 }
 
@@ -177,6 +206,7 @@ impl Station {
             ies,
             pmksa: cached.is_some(),
         });
+        attempt.early = None;
         if queued.is_err() {
             self.fail(now, &attempt, JoinFailure::DeviceFault, 0);
             return;
@@ -420,7 +450,15 @@ impl Station {
         }
     }
 
-    pub(super) fn associated(&mut self, ctx: &mut Ctx<'_>, join: u32, bssid: MacAddress) {
+    /// Associated with `bssid`, by a request that carried the elements
+    /// `request`.
+    pub(super) fn associated(
+        &mut self,
+        ctx: &mut Ctx<'_>,
+        join: u32,
+        bssid: MacAddress,
+        request: &[u8],
+    ) {
         let now = ctx.now_ns;
         let Phase::Joining(attempt) = &mut self.phase else {
             return;
@@ -428,14 +466,14 @@ impl Station {
         if attempt.join != join {
             return;
         }
-        let Some(target) = &attempt.target else {
+        let Some(target) = &mut attempt.target else {
             return;
         };
         if target.bss.bssid != bssid {
             self.fail_tidily(now, JoinFailure::DeviceFault, 0);
             return;
         }
-        let Some(negotiated) = target.negotiated else {
+        let Some(asked) = target.negotiated else {
             if matches!(attempt.stage, Stage::Associating) {
                 self.open_port(now, None);
             }
@@ -457,6 +495,17 @@ impl Station {
             self.fail_tidily(now, JoinFailure::Unsupported, 0);
             return;
         };
+        if let Some((asked, sent)) = target.rewritten(request) {
+            self.events.push_back(StationEvent::RequestRewritten {
+                network: attempt.network,
+                asked: asked.to_vec(),
+                sent: sent.to_vec(),
+            });
+        }
+        let Some(negotiated) = target.go_by(asked, request) else {
+            self.fail_tidily(now, JoinFailure::DeviceFault, 0);
+            return;
+        };
         let config = HandshakeConfig {
             akm: negotiated.akm,
             pairwise: negotiated.pairwise,
@@ -464,13 +513,17 @@ impl Station {
             group_mgmt: negotiated.group_mgmt,
             aa: bssid,
             spa: target.address,
-            own_ies: target.ies.clone(),
+            own_ies: core::mem::take(&mut target.ies),
             ap_rsne,
             ap_rsnxe: target.bss.rsnxe.clone(),
         };
         attempt.stage = Stage::Handshake(Box::new(Supplicant::new(config, &pmk)));
         attempt.set_deadline(now.saturating_add(HANDSHAKE_DEADLINE_NS));
+        let early = attempt.early.take();
         self.changed();
+        if let Some(frame) = early {
+            self.eapol_rx(ctx, join, &frame);
+        }
     }
 
     /// Open the port, carrying the handshake's supplicant into the link.
@@ -579,6 +632,10 @@ impl Station {
                     // message 3, its message 4 lost: it is answered.
                     Stage::Handshake(supplicant) | Stage::Opening(Some(supplicant)) => {
                         key_outcome(network, supplicant.on_frame(frame, ctx.rng))
+                    }
+                    Stage::Associating | Stage::SaeAssociating(_) => {
+                        attempt.early = Some(frame.to_vec());
+                        return;
                     }
                     _ => return,
                 }
@@ -709,8 +766,10 @@ impl Station {
             Phase::Connected(link) if link.join == join => self.lose_link(now_ns, reason, by_peer),
             Phase::Joining(attempt) if attempt.join == join && attempt.target.is_some() => {
                 // An AP that cannot verify a PSK station's message 2 ends the
-                // handshake: the passphrase is the one thing that differs.
+                // handshake: the passphrase is the one thing that differs,
+                // unless the AP says the elements do.
                 let wrong = by_peer
+                    && reason != REASON_IE_IN_4WAY_DIFFERS
                     && attempt.psk()
                     && matches!(&attempt.stage, Stage::Handshake(supplicant)
                         if supplicant.message_1_answers() > 0 && !supplicant.completed());

@@ -6,6 +6,8 @@
 //! and the menu kept up; one opening a window or a picker, or ending the
 //! machine, may not.
 
+use alloc::string::String;
+
 use tairix_abi::window_ipc::{
     AppBarClick, AppMenu, AppMenuItem, AppMenuItemId, AppMenuLabel, AppMenuMark, AppMenuReason,
     AppMenuRow, AppMenuSymbol,
@@ -166,6 +168,22 @@ pub const fn marked(on: bool, mark: AppMenuMark) -> AppMenuMark {
     } else {
         AppMenuMark::None
     }
+}
+
+/// `name` as a row shows it: whole, or cut at a character to `most` bytes with
+/// an ellipsis; nothing where `most` holds no ellipsis.
+#[must_use]
+pub fn clipped(name: &str, most: usize) -> String {
+    const ELLIPSIS: char = '\u{2026}';
+    if name.len() <= most {
+        return String::from(name);
+    }
+    let Some(kept) = most.checked_sub(ELLIPSIS.len_utf8()) else {
+        return String::new();
+    };
+    let mut label = String::from(&name[..name.floor_char_boundary(kept)]);
+    label.push(ELLIPSIS);
+    label
 }
 
 /// Push a submenu row for the rows then pushed under it; where it lies.

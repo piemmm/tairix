@@ -11,6 +11,8 @@ pub enum ApSecurity {
     Open,
     /// WPA2-Personal: PSK, CCMP, no management-frame protection.
     Wpa2,
+    /// WPA2-Personal: PSK, CCMP, management-frame protection capable.
+    Wpa2Capable,
     /// WPA2-Personal over PSK-SHA256 with management-frame protection
     /// required.
     Wpa2Protected,
@@ -33,12 +35,16 @@ const MFPR: u16 = 1 << 6;
 /// station engine reads.
 const DS_PARAMS: u8 = 3;
 
+/// The rates every simulated end supports: 1 to 11 Mb/s and four of OFDM's.
+pub const RATES: [u8; 8] = [0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24];
+
 /// The AP's whole RSN element, or none for an open AP.
 #[must_use]
 pub fn rsne(security: ApSecurity) -> Option<Vec<u8>> {
     let (akms, capabilities): (&[u8], u16) = match security {
         ApSecurity::Open => return None,
         ApSecurity::Wpa2 => (&[2], 0),
+        ApSecurity::Wpa2Capable => (&[2], MFPC),
         ApSecurity::Wpa2Protected => (&[6], MFPC | MFPR),
         ApSecurity::Wpa3 { .. } => (&[8], MFPC | MFPR),
         ApSecurity::Transition { .. } => (&[2, 8], MFPC),
@@ -86,11 +92,7 @@ pub fn elements(ssid: &[u8], channel: u8, security: ApSecurity) -> Vec<u8> {
     let mut out = Vec::new();
     // A test SSID is within 32 octets and the rest are fixed short bodies.
     let _ = ie::push(&mut out, id::SSID, ssid);
-    let _ = ie::push(
-        &mut out,
-        id::SUPPORTED_RATES,
-        &[0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24],
-    );
+    let _ = ie::push(&mut out, id::SUPPORTED_RATES, &RATES);
     let _ = ie::push(&mut out, DS_PARAMS, &[channel]);
     if let Some(rsne) = rsne(security) {
         out.extend_from_slice(&rsne);

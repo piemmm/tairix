@@ -674,8 +674,8 @@ pub(crate) struct RecordingHost {
     zone_grants: Vec<ProcId>,
     /// Every documents folder asked for: its window, owner and application;
     /// and every request refused while one was owed.
-    documents: Vec<(u64, ProcId, Option<AppIdentity>)>,
-    documents_refused: Vec<(ProcId, u64)>,
+    documents: Vec<(ProcId, Option<AppIdentity>)>,
+    documents_refused: Vec<ProcId>,
     /// Every screensaver preview document this host was handed.
     previews: Vec<String>,
     /// Every authorisation the engine passed on, and the refusal this host
@@ -1104,24 +1104,18 @@ impl WindowHost for RecordingHost {
 
     fn documents_folder_requested(
         &mut self,
-        window_id: u64,
         owner: ProcId,
         app: Option<&AppIdentity>,
     ) -> Result<(), Errno> {
-        self.documents.push((window_id, owner, app.copied()));
+        self.documents.push((owner, app.copied()));
         if app.is_none() {
             return Err(Errno::PermissionDenied);
         }
         Ok(())
     }
 
-    fn documents_folder_refused(
-        &mut self,
-        caller: ProcId,
-        _app: Option<&AppIdentity>,
-        window_id: u64,
-    ) {
-        self.documents_refused.push((caller, window_id));
+    fn documents_folder_refused(&mut self, caller: ProcId, _app: Option<&AppIdentity>) {
+        self.documents_refused.push(caller);
     }
 
     fn drag_requested(&mut self, window_id: u64, items: &DragItems) -> Result<(), Errno> {
@@ -7839,136 +7833,134 @@ fn a_folder_path_pick_concludes_with_a_path_taken_once_and_nothing_handed_over()
     assert_eq!(picked_path(&mut client, window), Err(Errno::NotFound));
 }
 
-/// An application's documents folder is asked for by its window's owner,
-/// owed once across its windows, and answered exactly once with the handle
-/// or the reason; a caller running no verified bundle is refused by the host.
+/// An application's documents folder is its own and no window's: owed it once,
+/// and answered exactly once, with the handle or the reason, where its
+/// application events go.
 #[test]
 fn a_documents_folder_is_owed_once_and_answered_once() {
-    let loopback = Loopback::with_regions(&[(7, FRAME_LEN), (8, FRAME_LEN)]);
+    let loopback = Loopback::with_regions(&[]);
     let micro = AppIdentity::new("os.tairix.openmicro", PublisherId::from_raw([7; 32]))
         .expect("a well-formed identity");
     loopback.borrow_mut().identity.apps = alloc::vec![(TICKET_A, micro)];
     let mut client = connected(&loopback);
-    let first = create_id(&mut client, 7, EVENTS_A, 1, "a").expect("a");
-    let second = create_id(&mut client, 8, EVENTS_A, 1, "b").expect("b");
+    let app = proc_id(0xA1);
+    let owed = || loopback.borrow().server.documents_folder_owed(app);
     let mut sink = QueueSink::default();
-    let conclude = |sink: &mut QueueSink, answer, window| {
-        loopback.borrow_mut().server.conclude_documents_folder(
-            sink,
-            (proc_id(0xA1), window),
-            answer,
-        )
+    let conclude = |sink: &mut QueueSink, answer| {
+        loopback
+            .borrow_mut()
+            .server
+            .conclude_documents_folder(sink, app, answer)
     };
+    client.request_documents_folder().expect("posted");
+    assert!(
+        loopback.borrow().host.documents.is_empty() && !owed(),
+        "an answer could reach it nowhere, so nothing is opened for it"
+    );
+    crate::declare_app_bar(
+        &mut client,
+        crate::info_and_quit(EVENTS_A, tairix_abi::window_ipc::AppBarClick::Open),
+    )
+    .expect("declared");
     assert_eq!(
-        conclude(&mut sink, Ok(5), first),
+        conclude(&mut sink, Ok(5)),
         Err(Errno::OutOfRange),
         "nothing owed"
     );
 
-    client.request_documents_folder(first).expect("asked");
+    client.request_documents_folder().expect("asked");
     assert_eq!(
         loopback.borrow().host.documents,
-        alloc::vec![(first, proc_id(0xA1), Some(micro))]
+        alloc::vec![(app, Some(micro))],
+        "with no window open"
     );
-    assert_eq!(
-        loopback.borrow().server.documents_folder_owed(first),
-        Some(proc_id(0xA1))
-    );
-    client.request_documents_folder(second).expect("posted");
+    assert!(owed());
+    client.request_documents_folder().expect("posted");
     assert_eq!(
         loopback.borrow().host.documents_refused,
-        alloc::vec![(proc_id(0xA1), second)],
-        "one owed across its windows"
+        alloc::vec![app],
+        "one owed at a time"
     );
     assert_eq!(loopback.borrow().host.documents.len(), 1);
     assert_eq!(
-        conclude(&mut sink, Ok(0), first),
+        conclude(&mut sink, Ok(0)),
         Err(Errno::OutOfRange),
         "no zero handle"
     );
-    conclude(&mut sink, Ok(12), first).expect("answered");
+    conclude(&mut sink, Ok(12)).expect("answered");
     assert_eq!(
         sink.delivered
             .back()
             .map(|(endpoint, event)| (*endpoint, WindowEvent::from_bytes(event))),
-        Some((
-            EVENTS_A,
-            Ok(WindowEvent::DocumentsFolder {
-                window_id: first,
-                handle: 12,
-            })
-        ))
+        Some((EVENTS_A, Ok(WindowEvent::DocumentsFolder { handle: 12 })))
     );
     assert_eq!(
-        conclude(&mut sink, Ok(12), first),
+        conclude(&mut sink, Ok(12)),
         Err(Errno::OutOfRange),
         "answered once"
     );
 
-    client
-        .request_documents_folder(second)
-        .expect("asked again");
-    conclude(&mut sink, Err(DocumentsRefusal::NotTheirs), second).expect("refused");
+    client.request_documents_folder().expect("asked again");
+    conclude(&mut sink, Err(DocumentsRefusal::NotTheirs)).expect("refused");
     assert_eq!(
         sink.delivered
             .back()
             .map(|(_, event)| WindowEvent::from_bytes(event)),
         Some(Ok(WindowEvent::DocumentsFolderRefused {
-            window_id: second,
             refusal: DocumentsRefusal::NotTheirs,
         }))
     );
-    assert_eq!(loopback.borrow().server.documents_folder_owed(second), None);
+    assert!(!owed());
 }
 
-/// A request whose window closes keeps its place until the host concludes
-/// it, telling nobody, and an exited application's requests go with it.
+/// A request of an application no longer reachable keeps its place until the
+/// host concludes it, telling nobody, and an exited application's goes with
+/// it.
 #[test]
-fn a_documents_folder_owed_past_its_window_holds_its_place() {
+fn a_documents_folder_owed_an_unreachable_application_holds_its_place() {
     let loopback = Loopback::with_regions(&[(7, FRAME_LEN), (8, FRAME_LEN)]);
     let micro = AppIdentity::new("os.tairix.openmicro", PublisherId::from_raw([7; 32]))
         .expect("a well-formed identity");
     loopback.borrow_mut().identity.apps = alloc::vec![(TICKET_A, micro)];
     let mut client = connected(&loopback);
-    let first = create_id(&mut client, 7, EVENTS_A, 1, "a").expect("a");
-    let second = create_id(&mut client, 8, EVENTS_A, 1, "b").expect("b");
-    client.request_documents_folder(first).expect("asked");
-    client.close(first).expect("closed");
-    assert_eq!(loopback.borrow().server.documents_folder_owed(first), None);
-    client.request_documents_folder(second).expect("posted");
-    assert_eq!(
-        loopback.borrow().host.documents_refused,
-        alloc::vec![(proc_id(0xA1), second)],
-        "the closed window's request still counts"
-    );
+    let app = proc_id(0xA1);
+    let owed = || loopback.borrow().server.documents_folder_owed(app);
     let mut sink = QueueSink::default();
-    loopback
-        .borrow_mut()
-        .server
-        .conclude_documents_folder(
-            &mut sink,
-            (proc_id(0xA1), first),
+    let conclude = |sink: &mut QueueSink| {
+        loopback.borrow_mut().server.conclude_documents_folder(
+            sink,
+            app,
             Err(DocumentsRefusal::Unavailable),
         )
-        .expect("concluded");
+    };
+    let window = create_id(&mut client, 7, EVENTS_A, 1, "a").expect("a");
+    client.request_documents_folder().expect("asked");
+    client.close(window).expect("closed");
+    assert!(!owed(), "no one to mint a delegation to");
+    conclude(&mut sink).expect("concluded");
     assert!(sink.delivered.is_empty(), "nobody to tell");
-    client.request_documents_folder(second).expect("asked");
-    assert_eq!(
-        loopback.borrow().server.documents_folder_owed(second),
-        Some(proc_id(0xA1))
-    );
 
-    let inner = &mut *loopback.borrow_mut();
-    inner.server.client_exited(&mut inner.host, proc_id(0xA1));
+    let window = create_id(&mut client, 8, EVENTS_A, 1, "b").expect("b");
+    client.request_documents_folder().expect("asked");
+    client.close(window).expect("closed");
+    let _ = create_id(&mut client, 7, EVENTS_A, 1, "c").expect("c");
+    assert!(owed(), "reachable again, it is still owed");
+    client.request_documents_folder().expect("posted");
     assert_eq!(
-        inner.server.conclude_documents_folder(
-            &mut sink,
-            (proc_id(0xA1), second),
-            Err(DocumentsRefusal::Unavailable),
-        ),
+        loopback.borrow().host.documents_refused,
+        alloc::vec![app],
+        "and it counts"
+    );
+    {
+        let inner = &mut *loopback.borrow_mut();
+        inner.server.client_exited(&mut inner.host, app);
+    }
+    assert_eq!(
+        conclude(&mut sink),
         Err(Errno::OutOfRange),
         "gone with its application"
     );
+    assert!(sink.delivered.is_empty());
 }
 
 /// A caller running no verified bundle has no manifest to name a folder, and
@@ -7977,13 +7969,16 @@ fn a_documents_folder_owed_past_its_window_holds_its_place() {
 fn a_documents_folder_refused_by_the_host_leaves_nothing_owed() {
     let loopback = Loopback::with_regions(&[(7, FRAME_LEN)]);
     let mut client = connected(&loopback);
-    let window = create_id(&mut client, 7, EVENTS_A, 1, "a").expect("a");
-    client.request_documents_folder(window).expect("posted");
+    let _ = create_id(&mut client, 7, EVENTS_A, 1, "a").expect("a");
+    client.request_documents_folder().expect("posted");
     assert_eq!(
         loopback.borrow().host.documents,
-        alloc::vec![(window, proc_id(0xA1), None)]
+        alloc::vec![(proc_id(0xA1), None)]
     );
-    assert_eq!(loopback.borrow().server.documents_folder_owed(window), None);
+    assert!(!loopback
+        .borrow()
+        .server
+        .documents_folder_owed(proc_id(0xA1)));
 }
 
 /// The files a folder pick delegated, each named and handled.

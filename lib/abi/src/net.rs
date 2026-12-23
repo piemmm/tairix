@@ -337,6 +337,10 @@ pub enum SocketRequest<'a> {
     /// Set a socket's default peer: subsequent [`Send`](Self::Send)s may omit
     /// a destination, and inbound datagrams are filtered to this peer. On a
     /// stream socket, open a connection to it.
+    ///
+    /// A stream or datagram socket's unicast peer that no interface reaches
+    /// is refused [`Errno::NetworkUnreachable`]; an echo socket's is judged
+    /// at each send.
     Connect {
         /// The socket handle.
         socket: SocketId,
@@ -448,6 +452,10 @@ pub enum SocketRequest<'a> {
         socket: SocketId,
         /// The destination, or [`None`] to use the connected peer.
         dest: Option<SocketAddr>,
+        /// The interface whose link carries the request, as for
+        /// [`SocketRequest::Send`]. A link-local destination more than one
+        /// link could carry is refused unless this names one.
+        interface: Option<[u8; IF_NAME_LEN]>,
         /// The echo sequence number, echoed back unchanged by the peer.
         sequence: u16,
         /// The hop limit (TTL) to send with, or [`None`] for the
@@ -588,6 +596,7 @@ impl<'a> SocketRequest<'a> {
             Self::SendEcho {
                 socket,
                 dest,
+                interface,
                 sequence,
                 hop_limit,
                 ..
@@ -598,6 +607,7 @@ impl<'a> SocketRequest<'a> {
                 if let Some(dest) = dest {
                     put_addr(out, dest);
                 }
+                write_interface(&mut out[INTERFACE_OFFSET..Self::HEADER_LEN], interface)?;
             }
             Self::Watch {
                 endpoint,
@@ -627,9 +637,9 @@ impl<'a> SocketRequest<'a> {
     ///   [`SOCKET_MAX_DATAGRAM`], or a non-empty payload on a non-`Send`
     ///   operation.
     ///
-    /// An interface field on any operation but `Send`, or one outside the
-    /// interface-name grammar, is [`Errno::BadMagic`] or
-    /// [`Errno::OutOfRange`] respectively.
+    /// An interface field on any operation but `Send`, `SendEcho` and
+    /// `Connect`, or one outside the interface-name grammar, is
+    /// [`Errno::BadMagic`] or [`Errno::OutOfRange`] respectively.
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, Errno> {
         if bytes.len() < Self::HEADER_LEN {
             return Err(Errno::BufferTooSmall);
@@ -669,6 +679,21 @@ impl<'a> SocketRequest<'a> {
                 socket,
                 peer,
                 interface,
+            }),
+            Self::SendEcho {
+                socket,
+                dest,
+                sequence,
+                hop_limit,
+                payload,
+                ..
+            } => Ok(Self::SendEcho {
+                socket,
+                dest,
+                interface,
+                sequence,
+                hop_limit,
+                payload,
             }),
             // Only a send or a connect names a link; the field is reserved
             // elsewhere.
@@ -859,6 +884,7 @@ impl<'a> SocketRequest<'a> {
         Ok(Self::SendEcho {
             socket,
             dest,
+            interface: None,
             sequence,
             hop_limit,
             payload,
@@ -2288,6 +2314,7 @@ mod tests {
         round_trip(SocketRequest::SendEcho {
             socket: 6,
             dest: Some(v4(10, 0, 2, 2, 0)),
+            interface: None,
             sequence: 42,
             hop_limit: None,
             payload: b"ping payload",
@@ -2295,6 +2322,7 @@ mod tests {
         round_trip(SocketRequest::SendEcho {
             socket: 6,
             dest: None,
+            interface: Some(if_name(b"bond0")),
             sequence: 65_535,
             hop_limit: NonZeroU8::new(1),
             payload: &[],
@@ -2306,6 +2334,7 @@ mod tests {
                 addr: [0xFE; 16],
                 port: 0,
             }),
+            interface: Some(if_name(b"wlan0")),
             sequence: 1,
             hop_limit: NonZeroU8::new(255),
             payload: b"v6 echo",
@@ -2318,6 +2347,7 @@ mod tests {
         let request = SocketRequest::SendEcho {
             socket: 6,
             dest: Some(v4(10, 0, 2, 2, 0)),
+            interface: None,
             sequence: 3,
             hop_limit: None,
             payload: b"x",
@@ -2338,6 +2368,7 @@ mod tests {
         let request = SocketRequest::SendEcho {
             socket: 6,
             dest: None,
+            interface: None,
             sequence: 9,
             hop_limit: None,
             payload: b"x",
@@ -2994,6 +3025,7 @@ mod tests {
         let request = SocketRequest::SendEcho {
             socket: 6,
             dest: None,
+            interface: None,
             sequence: 2,
             hop_limit: NonZeroU8::new(7),
             payload: &[],

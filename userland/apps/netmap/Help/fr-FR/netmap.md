@@ -42,15 +42,26 @@ pour un service web, son URL.
 
 La carte est lue au travers de l'API d'information système et du service de
 découverte, et ses hôtes sont nommés par les serveurs DNS configurés ou par le
-nom que les appareils se donnent eux-mêmes ; elle ne contacte jamais elle-même
-un hôte, et elle est relue toutes les quelques secondes tant que sa fenêtre
-est ouverte. Elle recueille aussi les services que les appareils annoncent sur
-le lien local — imprimantes, partages de fichiers, lecteurs multimédias — et
-range chacun avec l'hôte qui l'offre. Les adresses d'interface et les routes
-exigent `CAP_SYSINFO_GLOBAL` ; les adresses matérielles et le cache des
-voisins exigent `CAP_SYSINFO_HW` ; les services annoncés exigent
-`CAP_NET_DISCOVER_ALL` ; nommer les hôtes par DNS exige `CAP_NET`. Sans l'une
-d'elles, la carte dit ce qu'elle ne peut pas montrer et dessine le reste.
+nom que les appareils se donnent eux-mêmes. Elle est relue toutes les quelques
+secondes tant que sa fenêtre est ouverte. Elle recueille aussi les services
+que les appareils annoncent sur le lien local — imprimantes, partages de
+fichiers, lecteurs multimédias — et range chacun avec l'hôte qui l'offre. Les
+adresses d'interface et les routes exigent `CAP_SYSINFO_GLOBAL` ; les adresses
+matérielles et le cache des voisins exigent `CAP_SYSINFO_HW` ; les services
+annoncés exigent `CAP_NET_DISCOVER_ALL` ; nommer les hôtes par DNS exige
+`CAP_NET`. Sans l'une d'elles, la carte dit ce qu'elle ne peut pas montrer et
+dessine le reste.
+
+Tant que sa fenêtre est ouverte, la carte vérifie aussi quels hôtes répondent.
+Elle envoie une requête d'écho à chaque hôte qu'elle connaît et à chaque
+adresse de chaque petit réseau auquel cette machine est reliée, puis cherche
+des services bien connus — web, partage de fichiers, impression, connexion à
+distance — sur ceux qui répondent. Elle ne sonde aucun hôte au-delà des
+réseaux auxquels cette machine est reliée, et interroge de nouveau chacun
+toutes les cinq minutes environ. Choisissez *Probe Settings…* dans l'un de ses
+menus pour changer cela : *Polite*, le réglage par défaut, est discret ;
+*Thorough* est plus rapide et couvre des réseaux plus grands ; *Off* n'envoie
+rien. Le sondage exige `CAP_NET_RAW`.
 
 Netmap se lance depuis la Bibliothèque de programmes du bureau ou par son nom
 depuis un shell, et exige une session graphique active ; sans elle, il signale

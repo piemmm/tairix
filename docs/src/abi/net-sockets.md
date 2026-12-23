@@ -121,14 +121,14 @@ fields.
 |---|---|---|
 | `Socket` | family, `SocketType`, delivery-port endpoint id | `SocketId` (`encode_socket_reply`) |
 | `Bind` | socket, local `SocketAddr` (port `0` ⇒ CSPRNG ephemeral) | bound port (`encode_bind_reply`) |
-| `Connect` | socket, peer `SocketAddr` | status |
+| `Connect` | socket, peer `SocketAddr`, optional egress interface | status |
 | `Send` | socket, optional dest (`None` ⇒ connected peer), optional egress interface, payload | status |
 | `Close` | socket | status |
 | `Shutdown` | socket (a connected stream socket), `ShutdownHow` | status |
 | `JoinMulticast` / `LeaveMulticast` | socket, group `SocketAddr` (port must be `0`) | status |
 | `Listen` | socket (a bound stream socket) | status |
 | `Accept` | listening socket, child delivery-port endpoint id | an `AcceptedConnection`: the child `SocketId`, the peer it came from and the local address it reached (`encode_accept_reply`), or `WouldBlock` |
-| `SendEcho` | socket, optional dest (`None` ⇒ connected peer; port must be `0`), sequence, payload | status |
+| `SendEcho` | socket, optional dest (`None` ⇒ connected peer; port must be `0`), optional egress interface, sequence, optional hop limit, payload | status |
 | `Watch` | the owning `ProcId`, an endpoint (family and port; the address unspecified), `SocketType`, delivery-port endpoint id | a `WatchedEndpoint`: the watch's own `SocketId` and where the watched socket is bound (`encode_watch_reply`) |
 
 `SocketType` serves `Datagram` (`2`), `Stream` (`1`), and `IcmpEcho` (`3`),
@@ -277,9 +277,10 @@ only ever receives replies to its own requests and cannot observe another's.
 
 `Connect` records a default peer address (an echo peer carries no port, so
 the port field must be `0`). `SendEcho` originates one echo request: the
-caller chooses the `sequence`, the stack fills in the identifier, and the
-payload follows the header, and an optional hop limit caps how far it may
-travel. Inbound `StackEvent::EchoReply`s are demultiplexed to the echo socket
+caller chooses the `sequence`, the stack fills in the identifier, the
+payload follows the header, an optional hop limit caps how far it may
+travel, and an optional interface names the link that carries it — required
+for a link-local destination more than one link could reach. Inbound `StackEvent::EchoReply`s are demultiplexed to the echo socket
 whose identifier matches (and, when connected, whose peer matches the
 source); an ICMP error quoting one of the socket's own requests (and, when
 connected, naming its peer as the quoted destination) reaches it the same

@@ -2192,6 +2192,24 @@ fn yielding_the_pointer_drops_the_hover_it_was_showing() {
     );
 }
 
+/// The stream is the seat's again from the pointer event it is next routed:
+/// what then covers the bar takes its hover with no event of its own.
+#[test]
+fn the_pointer_is_resolved_again_once_an_event_follows_a_yield() {
+    let mut seat = Seat::new();
+    let library = seat.centre_of(|layout| layout.library);
+    seat.router
+        .yield_pointer(&mut seat.comp, seat.session.taskbar_mut());
+    assert!(seat.router.yielded());
+    seat.moved_to(library.x, library.y);
+    assert!(!seat.router.yielded());
+    let hovered = |seat: &Seat| seat.session.taskbar().library_button().state().pointer;
+    assert_eq!(hovered(&seat), PointerState::Hover);
+    let _ = seat.window(Point::new(library.x - 40, library.y - 40), 80, 80);
+    seat.settle();
+    assert_eq!(hovered(&seat), PointerState::None);
+}
+
 /// Keys follow the keyboard's own focus. A pointer resting on the bar must
 /// never divert a keystroke from the window the user is typing in — the two
 /// focuses are separate facts, and only a modal surface of the bar's takes the
@@ -9396,6 +9414,16 @@ fn a_bundle_that_presents_no_icon_bar_slot_is_off_the_strip_either_way() {
     );
     assert!(!service.is_iconless(ordinary));
 
+    // A window of it is still named in the log, though nothing hands it a
+    // launch as if it held a slot.
+    assert_eq!(
+        service
+            .attested_identity(quiet)
+            .map(|identity| identity.name.as_str()),
+        Some("Switchboard")
+    );
+    assert_eq!(service.resident(ICONLESS), None);
+
     // A refresh reads no manifest, though the bundle never appears on the
     // strip.
     let before = reader.reads(&format!("{ICONLESS}/AppInfo"));
@@ -10674,7 +10702,7 @@ impl tairix_log::Sink for DocumentsRefusals {
 }
 
 /// A request for the documents folder an installed manifest names is handed
-/// on with its window, owner and application; one from a caller running no
+/// on with its owner and application; one from a caller running no
 /// verified bundle, or whose manifest names none or no one visible folder,
 /// is refused before any folder is looked at, and recorded.
 #[test]
@@ -10708,7 +10736,7 @@ fn the_window_host_hands_on_only_a_documents_folder_its_manifest_names() {
         )
     };
     let mut ask = |app: Option<&tairix_abi::AppIdentity>| {
-        tairix_window::WindowHost::documents_folder_requested(&mut host, 5, owner, app)
+        tairix_window::WindowHost::documents_folder_requested(&mut host, owner, app)
     };
     assert_eq!(ask(Some(&app("os.tairix.openmicro"))), Ok(()));
     for refused in [
@@ -10727,7 +10755,6 @@ fn the_window_host_hands_on_only_a_documents_folder_its_manifest_names() {
     assert_eq!(
         manifests.asks,
         vec![crate::documents::DocumentsAsk {
-            window_id: 5,
             owner,
             app: app("os.tairix.openmicro"),
             name: String::from("Open Micro"),
@@ -12343,7 +12370,7 @@ fn a_malformed_machine_report_is_refused() {
 
 /// One Ethernet interface with a preferred IPv4 address, as the monitor
 /// reports it.
-fn connected_network() -> tairix_abi::switchboard_ipc::NetworkReport {
+pub(crate) fn connected_network() -> tairix_abi::switchboard_ipc::NetworkReport {
     use tairix_abi::net_ipc::{
         NetAddrFamily, NetAddrState, NetIfAddr, NetInterfaceStateRecord, IF_NAME_LEN,
         NET_IF_MAX_ADDRS,
@@ -16503,19 +16530,8 @@ fn the_seats_floating_chrome_is_painted_casts_and_keeps_to_its_corners() {
     let mut chain = MenuChain::new();
     explained_chain(&shell, &comp, &mut chain);
     let at = chain_row_centre(&shell, &comp, &chain, 1);
-    let theme = shell.session().floating_theme().clone();
-    let geom = ChainGeometry {
-        screen: comp.screen_rect(),
-        scale: comp.scale(),
-        theme: &theme,
-        epoch: comp.chrome_epoch(),
-    };
-    shell.apply(moved(at.x, at.y), &mut comp, 0);
-    chain.handle(&moved(at.x, at.y), at, &geom, 0);
-    assert!(shell.present_menu_chain(&mut comp, &mut chain, None));
-    shell.settle(&mut comp);
-    assert!(shell.tooltip_tick(crate::tip::TOOLTIP_DWELL_NS));
-    assert!(shell.present_tooltip(&mut comp));
+    chain_event((&mut shell, &mut comp, &mut chain), moved(at.x, at.y), 0);
+    assert!(tip_up(&mut shell, &mut comp, crate::tip::TOOLTIP_DWELL_NS));
 
     let radius = comp
         .scale()
@@ -16579,17 +16595,7 @@ fn a_refused_chain_row_is_explained_by_a_tip_only_after_the_dwell() {
     // presents, and the pointer arms the dwell — but a tip answers a *rest*,
     // so nothing is on screen yet.
     let at = chain_row_centre(&shell, &comp, &chain, 1);
-    let theme = shell.session().floating_theme().clone();
-    let geom = ChainGeometry {
-        screen: comp.screen_rect(),
-        scale: comp.scale(),
-        theme: &theme,
-        epoch: comp.chrome_epoch(),
-    };
-    shell.apply(moved(at.x, at.y), &mut comp, 0);
-    chain.handle(&moved(at.x, at.y), at, &geom, 0);
-    assert!(shell.present_menu_chain(&mut comp, &mut chain, None));
-    shell.settle(&mut comp);
+    chain_event((&mut shell, &mut comp, &mut chain), moved(at.x, at.y), 0);
     assert_eq!(
         comp.window_count(),
         with_chain,
@@ -16601,8 +16607,7 @@ fn a_refused_chain_row_is_explained_by_a_tip_only_after_the_dwell() {
     assert!(shell.present_menu_chain(&mut comp, &mut chain, None));
 
     // The dwell elapses, which is what the session's frame tick resolves.
-    assert!(shell.tooltip_tick(crate::tip::TOOLTIP_DWELL_NS));
-    assert!(shell.present_tooltip(&mut comp));
+    assert!(tip_up(&mut shell, &mut comp, crate::tip::TOOLTIP_DWELL_NS));
     assert_eq!(comp.window_count(), with_chain + 1, "one plate, one window");
 
     // And a re-present with the shown tip's row unchanged leaves it alone: a
@@ -16626,8 +16631,11 @@ fn a_refused_chain_row_is_explained_by_a_tip_only_after_the_dwell() {
     );
 
     // A press is not about the tip, so it takes it down.
-    shell.apply(PRIMARY_PRESS, &mut comp, crate::tip::TOOLTIP_DWELL_NS);
-    shell.settle(&mut comp);
+    chain_event(
+        (&mut shell, &mut comp, &mut chain),
+        PRIMARY_PRESS,
+        crate::tip::TOOLTIP_DWELL_NS,
+    );
     assert_eq!(
         comp.window_count(),
         with_chain,
@@ -16645,42 +16653,194 @@ fn a_tip_is_withdrawn_when_the_pointer_leaves_the_row_it_explains() {
     explained_chain(&shell, &comp, &mut chain);
     assert!(shell.present_menu_chain(&mut comp, &mut chain, None));
     let with_chain = comp.window_count();
-    let theme = shell.session().floating_theme().clone();
-    let geom = ChainGeometry {
-        screen: comp.screen_rect(),
-        scale: comp.scale(),
-        theme: &theme,
-        epoch: comp.chrome_epoch(),
-    };
 
     let refused = chain_row_centre(&shell, &comp, &chain, 1);
-    shell.apply(moved(refused.x, refused.y), &mut comp, 0);
-    chain.handle(&moved(refused.x, refused.y), refused, &geom, 0);
-    assert!(shell.present_menu_chain(&mut comp, &mut chain, None));
-    assert!(shell.tooltip_tick(crate::tip::TOOLTIP_DWELL_NS));
-    assert!(shell.present_tooltip(&mut comp));
+    chain_event(
+        (&mut shell, &mut comp, &mut chain),
+        moved(refused.x, refused.y),
+        0,
+    );
+    assert!(tip_up(&mut shell, &mut comp, crate::tip::TOOLTIP_DWELL_NS));
     assert_eq!(comp.window_count(), with_chain + 1);
 
     // Travel to the row above, which is offered and explains nothing. The
     // chain withdraws the declaration as it presents, so the plate goes.
     let offered = chain_row_centre(&shell, &comp, &chain, 0);
-    shell.apply(
+    chain_event(
+        (&mut shell, &mut comp, &mut chain),
         moved(offered.x, offered.y),
-        &mut comp,
         crate::tip::TOOLTIP_DWELL_NS,
     );
-    chain.handle(&moved(offered.x, offered.y), offered, &geom, 0);
-    assert!(shell.present_menu_chain(&mut comp, &mut chain, None));
-    shell.settle(&mut comp);
     assert_eq!(
         comp.window_count(),
         with_chain,
         "the row under the pointer has nothing to explain"
     );
     assert!(
-        !shell.tooltip_tick(crate::tip::TOOLTIP_DWELL_NS * 4),
+        !shell.tooltip_tick(crate::tip::TOOLTIP_DWELL_NS * 4, &comp),
         "and no dwell is left running for a withdrawn declaration"
     );
+}
+
+/// Route `event` into `chain` as the seat's drain does, bringing the screen
+/// into line with it after.
+fn chain_event(
+    (shell, comp, chain): (&mut DesktopShell, &mut Compositor, &mut MenuChain),
+    event: InputEvent,
+    at_ns: u64,
+) {
+    let mut clipboard = crate::clipboard::SessionClipboard::new(());
+    let lent = shell.route_to_chain(comp, chain, &event, &mut clipboard, at_ns);
+    assert_eq!(lent, None, "no window is lent");
+    shell.settle(comp);
+    assert!(shell.present_menu_chain(comp, chain, None));
+    let _ = shell.present_tooltip(comp);
+}
+
+/// Whether a tip's plate is on screen, resolving one due at `at_ns` first.
+fn tip_up(shell: &mut DesktopShell, comp: &mut Compositor, at_ns: u64) -> bool {
+    let plates = shell.floating_windows().count();
+    if shell.tooltip_tick(at_ns, comp) {
+        let _ = shell.present_tooltip(comp);
+    }
+    shell.floating_windows().count() > plates
+}
+
+/// A window that explains the whole of itself, and the pointer resting in it.
+fn explaining_window() -> (DesktopShell, Compositor, WindowId, Point) {
+    let mut shell = shell();
+    let mut comp = compositor();
+    let window = shell
+        .open_window(&mut comp, Point::new(300, 200), app_surface(), "Editor")
+        .expect("opens");
+    let at = comp
+        .window_client_rect(window)
+        .expect("a client area")
+        .center();
+    let _ = shell.handle(moved(at.x, at.y), &mut comp, 0);
+    explain(&mut shell, &comp, window);
+    (shell, comp, window, at)
+}
+
+/// Have `window` explain the whole of its client area.
+fn explain(shell: &mut DesktopShell, comp: &Compositor, window: WindowId) {
+    let client = comp.window_client_rect(window).expect("a client area");
+    let region = crate::shell::tip_region(Rect::new(0, 0, client.width, client.height))
+        .expect("representable");
+    let _ = shell.declare_tooltip(crate::tip::TipSource::Window(window), region, "Why", comp);
+}
+
+/// A window's tip explains what the pointer is on, and a pointer over a window
+/// drawn in front is not on it: neither the rest nor a declaration made under
+/// it puts a line of the covered window's over the one in front.
+#[test]
+fn a_covered_window_puts_no_tip_over_what_covers_it() {
+    let (mut shell, mut comp, window, at) = explaining_window();
+    assert!(tip_up(&mut shell, &mut comp, crate::tip::TOOLTIP_DWELL_NS));
+
+    let front = shell
+        .open_window(&mut comp, Point::new(300, 200), app_surface(), "Front")
+        .expect("opens");
+    assert_eq!(comp.window_at(at), Some(front));
+    assert_eq!(
+        shell.floating_windows().count(),
+        0,
+        "the tip went as the window opened over it"
+    );
+    let later = 10 * crate::tip::TOOLTIP_DWELL_NS;
+    let waits = |shell: &DesktopShell| shell.tooltip_park_deadline_ns(later, u64::MAX) != u64::MAX;
+    let _ = shell.handle(moved(at.x + 1, at.y), &mut comp, later);
+    assert!(!waits(&shell), "a rest over it waits for nothing");
+    assert!(!tip_up(&mut shell, &mut comp, 2 * later), "a new rest");
+    let _ = shell.forget_tooltip(crate::tip::TipSource::Window(window));
+    explain(&mut shell, &comp, window);
+    assert!(!waits(&shell), "nor does a declaration beneath it");
+    assert!(
+        !tip_up(&mut shell, &mut comp, 3 * later),
+        "a new declaration"
+    );
+    explain(&mut shell, &comp, front);
+    assert!(
+        tip_up(&mut shell, &mut comp, 3 * later),
+        "the one in front explains itself"
+    );
+
+    assert!(shell.close_window(&mut comp, front));
+    assert!(
+        !tip_up(&mut shell, &mut comp, 4 * later),
+        "a window closing asks for no tip"
+    );
+    let _ = shell.handle(moved(at.x, at.y), &mut comp, 5 * later);
+    assert!(
+        tip_up(&mut shell, &mut comp, 6 * later),
+        "a rest on it does"
+    );
+}
+
+/// A window that came in front with nothing brought up to date since is found
+/// as the tip falls due, not after it was shown over it.
+#[test]
+fn a_tip_falling_due_is_asked_of_what_is_drawn_there_by_then() {
+    let (mut shell, mut comp, _, at) = explaining_window();
+    let front = opaque_window(&mut comp, Point::new(at.x - 5, at.y - 5), 40, 40);
+    assert_eq!(comp.window_at(at), Some(front));
+    assert!(!tip_up(&mut shell, &mut comp, crate::tip::TOOLTIP_DWELL_NS));
+}
+
+/// The library opened from the keyboard over a tip, or over a rest that was
+/// about to show one, is what the user asked for: no tip stands over it.
+#[test]
+fn a_popup_of_the_bars_takes_down_the_tip_it_opens_over() {
+    for shown in [true, false] {
+        let (mut shell, mut comp, _, at) = explaining_window();
+        if shown {
+            assert!(tip_up(&mut shell, &mut comp, crate::tip::TOOLTIP_DWELL_NS));
+        }
+        let _ = shell.toggle_library(&mut comp, 0);
+        assert_eq!(shell.floating_windows().count(), 0, "shown: {shown}");
+        let later = 10 * crate::tip::TOOLTIP_DWELL_NS;
+        assert!(!tip_up(&mut shell, &mut comp, later));
+        let _ = shell.handle(moved(at.x + 1, at.y), &mut comp, later);
+        assert!(!tip_up(&mut shell, &mut comp, 2 * later));
+    }
+}
+
+/// While a menu is up only its own rows are explained: the window it opened
+/// over cannot be reached, whether the pointer is on a plate or beside it.
+#[test]
+fn an_open_menu_takes_down_and_keeps_down_a_windows_tip() {
+    let (mut shell, mut comp, _, at) = explaining_window();
+    assert!(tip_up(&mut shell, &mut comp, crate::tip::TOOLTIP_DWELL_NS));
+    let mut chain = MenuChain::new();
+    explained_chain(&shell, &comp, &mut chain);
+    assert!(shell.present_menu_chain(&mut comp, &mut chain, None));
+    let plate = chain_plate(&shell, &comp, &chain).expect("a plate");
+    assert_eq!(
+        shell.floating_windows().collect::<Vec<_>>(),
+        [plate],
+        "the tip went as the menu opened"
+    );
+    let row = chain_row_centre(&shell, &comp, &chain, 0);
+    let mut now = crate::tip::TOOLTIP_DWELL_NS;
+    for to in [Point::new(at.x + 1, at.y), row, at] {
+        now += 10 * crate::tip::TOOLTIP_DWELL_NS;
+        chain_event((&mut shell, &mut comp, &mut chain), moved(to.x, to.y), now);
+        assert!(
+            !tip_up(&mut shell, &mut comp, now + crate::tip::TOOLTIP_DWELL_NS),
+            "at {to:?}"
+        );
+    }
+    let refused = chain_row_centre(&shell, &comp, &chain, 1);
+    chain_event(
+        (&mut shell, &mut comp, &mut chain),
+        moved(refused.x, refused.y),
+        now,
+    );
+    assert!(tip_up(
+        &mut shell,
+        &mut comp,
+        now + crate::tip::TOOLTIP_DWELL_NS
+    ));
 }
 
 /// The backdrop blur `window` asks the compositor for.
@@ -18772,22 +18932,7 @@ fn no_application_menu_opens_under_a_carried_drag() {
         "a press held in content"
     );
     shell
-        .begin_drag(
-            &mut comp,
-            1,
-            parent,
-            tairix_abi::window_ipc::DragItems::new(
-                tairix_abi::window_ipc::DocumentName::new("notes.txt").expect("a valid name"),
-                1,
-                true,
-                [tairix_abi::window_ipc::DragPicture {
-                    icon: tairix_abi::window_ipc::IconAsset::new("text").expect("a valid id"),
-                    from: None,
-                    own: None,
-                }],
-            )
-            .expect("one file"),
-        )
+        .begin_drag(&mut comp, 1, parent, crate::drain_tests::notes())
         .expect("carried");
     let mut menu = MenuChain::new();
     let mut picker = SessionPicker::new(TreeSource::fixture);
@@ -21764,6 +21909,46 @@ fn a_window_given_a_chain_is_a_top_level_window_but_the_one_it_hangs_from() {
             host.menu.take_answers(),
             alloc::vec![(chain, ChainAnswer::Ended(ChainOutcome::Dismissed))]
         );
+    });
+}
+
+/// A menu holds the seat's pointer, so the press held in a window lent to it
+/// carries no drag out from under it: the drag would be the seat's only once
+/// the menu had gone, its press long up.
+#[test]
+fn a_window_lent_a_chain_starts_no_drag_from_the_press_it_holds() {
+    let mut shell = shell();
+    let mut comp = compositor();
+    let mut windows = SessionWindows::new();
+    let _ = open_parent_and_popup(&mut shell, &mut comp, &mut windows, (10, 20), (100, 80));
+    with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+        let (item, owner, _) = chain_wanting_a_window(host);
+        assert_eq!(give_window(host, (owner, item), 3), Ok(()));
+        let (_, rect) = host.menu.lent_window().expect("lent");
+        let wm = host.windows.wm_id(3).expect("mapped");
+        assert!(host
+            .shell
+            .present_menu_chain(host.compositor, host.menu, None));
+        host.shell
+            .lend_to_chain(host.compositor, Some((wm, rect.origin)));
+        let at = rect.center();
+        for event in [moved(at.x, at.y), PRIMARY_PRESS] {
+            let routed = host.shell.route_to_chain(
+                host.compositor,
+                host.menu,
+                &event,
+                &mut crate::clipboard::SessionClipboard::new(()),
+                0,
+            );
+            assert!(routed.is_some(), "the lent window's: {event:?}");
+        }
+        assert_eq!(host.shell.router().pressed_in(), Some(wm));
+        assert_eq!(
+            host.drag_requested(3, &crate::drain_tests::notes()),
+            Err(Errno::SeatBusy)
+        );
+        assert!(!host.shell.drag_active());
+        assert_eq!(host.shell.router().pressed_in(), Some(wm), "still held");
     });
 }
 

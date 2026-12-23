@@ -24,6 +24,13 @@ tutta sua, che non vede mai la tua cartella RISC OS e termina con il suo
 ultimo programma. Esegui nella sessione condivisa esegue un file nella
 sessione condivisa, ovunque si trovi.
 
+Eseguendo un programma si vede solo il programma. La finestra della macchina su
+cui gira compare da sola soltanto quando qualcosa va storto, o quando il
+programma termina senza aver mostrato nulla. Per aprirla, scegli la macchina —
+Macchina 1, Macchina 2 e così via, ciascuna con ciò che esegue — in Macchine,
+nel menu di TAIRiX Bridge sulla barra delle icone. Chiudere la finestra lascia
+in esecuzione la macchina e i suoi programmi.
+
 La finestra di una sessione elenca i suoi compiti, ciascuno con la propria
 memoria e se è in pausa o occupato, e ciò che occupano le aree condivise della sessione.
 Esegui sceglie un file da eseguire; anche un file trascinato sulla finestra, o
@@ -40,7 +47,7 @@ un programma muove da sé il mouse, un clic cattura il mouse per lui, e un
 singolo tocco del tasto Meta lo rilascia.
 
 Chiudere tutte le finestre lascia TAIRiX Bridge nella barra delle icone: un
-clic su di esso riapre la finestra della sessione condivisa, ed Esci nel suo
+clic su di esso riapre la finestra di una macchina, ed Esci nel suo
 menu termina tutte le sessioni e l'applicazione.
 
 Impostazioni sceglie l'ordine dei pulsanti, la memoria che ogni sessione può

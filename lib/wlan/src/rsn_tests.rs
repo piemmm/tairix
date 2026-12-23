@@ -317,6 +317,50 @@ fn an_unsupported_management_cipher_drops_optional_protection() {
 }
 
 #[test]
+fn a_request_sent_otherwise_makes_the_join_no_more_than_it_asks_for() {
+    let sent = |group, pairwise: &[u8], akms: &[u8], capabilities, mgmt| {
+        Rsne::parse(&body(group, pairwise, akms, capabilities, mgmt)).unwrap()
+    };
+    let capable = Negotiated {
+        akm: Akm::Psk,
+        pairwise: Cipher::Ccmp128,
+        group: Cipher::Ccmp128,
+        group_mgmt: Some(Cipher::BipCmac128),
+        mfp: Mfp::Capable,
+        sae_pwe: None,
+    };
+    let required = Negotiated {
+        mfp: Mfp::Required,
+        ..capable
+    };
+    let disabled = Negotiated {
+        group_mgmt: None,
+        mfp: Mfp::Disabled,
+        ..capable
+    };
+    let protected = sent(4, &[4], &[2], MFPC, None);
+    let named = sent(4, &[4], &[2], MFPC, Some(6));
+    let unprotected = sent(4, &[4], &[2], 0, None);
+    for asked in [capable, required, disabled] {
+        assert_eq!(asked.as_sent(&protected), Some(asked));
+        assert_eq!(asked.as_sent(&named), Some(asked));
+    }
+    assert_eq!(capable.as_sent(&unprotected), Some(disabled));
+    assert_eq!(disabled.as_sent(&unprotected), Some(disabled));
+    assert_eq!(required.as_sent(&unprotected), None);
+    for other in [
+        sent(2, &[4], &[2], MFPC, None),
+        sent(4, &[9], &[2], MFPC, None),
+        sent(4, &[4, 9], &[2], MFPC, None),
+        sent(4, &[4], &[6], MFPC, None),
+        sent(4, &[4], &[2, 6], MFPC, None),
+        sent(4, &[4], &[2], MFPC, Some(12)),
+    ] {
+        assert_eq!(capable.as_sent(&other), None, "{other:?}");
+    }
+}
+
+#[test]
 fn the_station_element_is_built_exactly() {
     let negotiated = Negotiated {
         akm: Akm::Sae,

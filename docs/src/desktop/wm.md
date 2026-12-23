@@ -2738,10 +2738,10 @@ redeemable handle, never a path or any browsing authority of its own.
 The channel also carries an application's **documents folder**
 (`WindowRequest::RequestDocumentsFolder`, `plans/BEEB.md` §6): the folder
 beneath the user's `Home/Documents/` its signed manifest names, delegated
-without a picker. The engine keys the request to the attested window owner,
-keeps at most `DOCUMENTS_FOLDER_MAX_OPEN` owed an application — one whose
-window has closed holding its place until the host concludes it — and requires
-exactly one conclusion per accepted request: `WindowEvent::DocumentsFolder`,
+without a picker. It names no window: the engine keys the request to the
+attested application, refusing one with neither a slot nor a window for the
+answer to reach, keeps at most `DOCUMENTS_FOLDER_MAX_OPEN` owed it — holding
+its place until the host concludes it — and requires exactly one conclusion per accepted request: `WindowEvent::DocumentsFolder`,
 carrying the directory's one-shot `fd_grant` handle, or
 `WindowEvent::DocumentsFolderRefused` with its `DocumentsRefusal`. How the
 session finds, makes and vouches for the folder is in the session page.

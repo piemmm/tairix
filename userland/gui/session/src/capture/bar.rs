@@ -23,6 +23,7 @@ use tairix_wm::{
 use super::plate::{at, bottom_centre, PLATE_MARGIN};
 use super::CaptureMode;
 use crate::shell::{tip_region, DesktopShell};
+use crate::tip::TipSource;
 
 /// A part of the bar.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -365,7 +366,7 @@ impl CaptureBar {
 
     /// Take the bar and any tip it shows down.
     pub(super) fn close(self, shell: &mut DesktopShell, compositor: &mut Compositor) {
-        let _ = shell.forget_tooltip(self.window);
+        let _ = shell.forget_tooltip(TipSource::Desktop(self.window));
         let _ = shell.present_tooltip(compositor);
         compositor.remove(self.window);
     }
@@ -442,10 +443,11 @@ impl CaptureBar {
         });
         match declared {
             Some((region, tip)) => {
-                let _ = shell.declare_tooltip(self.window, region, tip, compositor);
+                let _ =
+                    shell.declare_tooltip(TipSource::Desktop(self.window), region, tip, compositor);
             }
             None => {
-                let _ = shell.forget_tooltip(self.window);
+                let _ = shell.forget_tooltip(TipSource::Desktop(self.window));
             }
         }
     }

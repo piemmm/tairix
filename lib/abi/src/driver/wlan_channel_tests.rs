@@ -598,7 +598,7 @@ fn every_event_round_trips() {
         WlanEvent::Associated {
             join: 9,
             bssid: AP,
-            ies: &[0x30, 0],
+            request: &[0x30, 0],
         },
         WlanEvent::JoinFailed {
             join: 9,

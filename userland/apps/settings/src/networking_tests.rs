@@ -715,7 +715,10 @@ fn a_listing_that_names_no_interface_says_so_rather_than_drawing_nothing() {
     let _ = ask_for_addressing(&mut shell);
     shell.adopt_authorisation(Authorised::Printed(0, b"os.loginType text\n".to_vec()));
     let stated = stated(&shell).join(" | ");
-    assert!(stated.contains("no interface is configured"), "{stated}");
+    assert!(
+        stated.contains("every interface is configured automatically"),
+        "{stated}"
+    );
 }
 
 #[test]
@@ -774,7 +777,10 @@ fn a_run_that_failed_is_not_read_as_an_empty_configuration() {
     let _ = ask_for_addressing(&mut shell);
     shell.adopt_authorisation(Authorised::Printed(2, Vec::new()));
     let stated = stated(&shell).join(" | ");
-    assert!(!stated.contains("no interface is configured"), "{stated}");
+    assert!(
+        !stated.contains("every interface is configured automatically"),
+        "{stated}"
+    );
     assert!(
         band_line(&shell).contains("could not read"),
         "a failed run is a refusal, not an answer"
@@ -804,7 +810,8 @@ fn a_listing_shaped_like_anything_at_all_is_read_or_refused_and_never_believed()
         shell.adopt_authorisation(Authorised::Printed(0, output.to_vec()));
         let stated = stated(&shell).join(" | ");
         assert!(
-            stated.contains("no interface is configured") || stated.contains("could not read"),
+            stated.contains("every interface is configured automatically")
+                || stated.contains("could not read"),
             "{output:?} answered `{stated}`"
         );
     }

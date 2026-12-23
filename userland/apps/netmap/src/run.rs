@@ -28,13 +28,15 @@ mod program {
     use alloc::vec::Vec;
     use core::cell::Cell;
     use core::net::IpAddr;
+    use core::num::NonZeroU8;
 
     use tairix_abi::discovery_ipc::DOORBELL_LEN;
     use tairix_abi::driver::display::{DamageRect, DisplayMode};
     use tairix_abi::input::KeyInput;
     use tairix_abi::latency::DEFAULT_FRAME_BUDGET_NS;
-    use tairix_abi::net::{SocketAddr, SocketEcho, SocketId, SocketStreamEvent, StreamCloseReason};
-    use tairix_abi::net_ipc::{address_parts, ip_from_parts, NetAddrFamily};
+    use tairix_abi::net::{SocketAddr, SocketEcho, SocketId, SocketStreamEvent};
+    use tairix_abi::net_ipc::{address_parts, ip_from_parts};
+    use tairix_abi::time::NANOS_PER_SEC_U64;
     use tairix_abi::waitset::WaitSourceKind;
     use tairix_abi::window_ipc::{
         AppBarClick, AppMenuItemId, ClipboardKind, MenuOutcome, WindowEvent, WindowRegion,
@@ -42,7 +44,7 @@ mod program {
     };
     use tairix_abi::window_ipc::{MenuAnchor, MenuOwner};
     use tairix_abi::{Errno, FieldValue, ORIGIN_WIRE_LEN};
-    use tairix_appdata::{Opening, Publication, PublishWorker, RtHost, Settings};
+    use tairix_appdata::{Opening, Publication, PublishWorker, Refusal, RtHost, Settings};
     use tairix_controls::damage::{self, Repaint};
     use tairix_controls::Keystroke;
     use tairix_devids::{DbKind, DevIds};
@@ -55,9 +57,9 @@ mod program {
     };
     use tairix_netmap::settings::{ProbePane, Request as SettingsRequest};
     use tairix_netmap::{
-        discover, layout, settings, win_sizing, AdvertisedService, Collect, Command,
-        ConnectOutcome, Discovery, Inventory, MapView, NodeMenu, OpenSession, Posture, Probe,
-        ProbeAction, ProbeCampaign, ProbeSettings, Reachability, Reaction, Snapshot, REFRESH_NS,
+        discover, layout, settings, win_sizing, AdvertisedService, Collect, Command, Discovery,
+        Finding, Inventory, MapView, NodeMenu, OpenSession, Pass, Posture, Probe, ProbeAction,
+        ProbeProfile, ProbeSettings, Reaction, Snapshot, Survey, Target, Turn, Turns, REFRESH_NS,
         WIN_HEIGHT, WIN_WIDTH,
     };
     use tairix_procinfo::IpcTransport;
@@ -96,7 +98,7 @@ mod program {
     const PROBER_TOKEN: u64 = app::FIRST_APP_TOKEN + 3;
     /// The settings publisher's wake token on the event wait-set.
     const PUBLISH_TOKEN: u64 = app::FIRST_APP_TOKEN + 4;
-    /// The audit sink every probe campaign is recorded through.
+    /// The system log, which says what was probed.
     static LOG_SINK: LogSink = LogSink;
     /// Doorbells the port holds: one ring says "collect", so a few cover a
     /// burst the loop has not yet drained.
@@ -106,6 +108,8 @@ mod program {
     const READER_QUEUE: usize = 2;
     /// Reverse lookups the namer queues; the rest wait for the next read.
     const NAMER_QUEUE: usize = 16;
+    /// Turns the prober queues: the next is asked for only once the last is in.
+    const PROBER_QUEUE: usize = 1;
 
     /// A request to the reader.
     enum Job {
@@ -236,19 +240,39 @@ mod program {
     type NameWorker =
         Worker<Option<RtDnsTransport>, IpAddr, Named, tairix_util::defer::JobQueue<IpAddr, Named>>;
 
-    /// Delivered echo frames the prober's port holds before it drains them.
-    const ECHO_DELIVER_CAPACITY: usize = 64;
+    /// How long the prober works before it answers with what it found: how soon
+    /// a change of posture takes hold, and how often the map shows its progress.
+    const TURN_NS: u64 = NANOS_PER_SEC_U64 / 2;
+    /// Delivered echo frames the prober's port holds: an answer to every echo
+    /// the fastest posture can have in flight.
+    const ECHO_DELIVER_CAPACITY: usize = ProbeProfile::THOROUGH.echoes_outstanding();
     /// Delivered stream events the prober's port holds before it drains them.
-    const STREAM_DELIVER_CAPACITY: usize = 64;
+    const STREAM_DELIVER_CAPACITY: usize = ProbeProfile::THOROUGH.connects;
     /// The prober's own wait-set tokens: the two delivery ports it parks on.
     const PROBE_ECHO_TOKEN: u64 = 1;
     const PROBE_STREAM_TOKEN: u64 = 2;
 
-    /// The sockets and buffers one prober thread owns across campaigns: one
-    /// unconnected echo socket per family, a pool of stream sockets for the
-    /// well-known-port check, and the wait-set it parks on. Only this thread
-    /// ever blocks on them, so the window stays responsive while it sweeps.
+    /// What the prober is to do from here on.
+    struct Brief {
+        posture: Posture,
+        survey: Survey,
+    }
+
+    /// What one turn of the prober came to.
+    struct Progress {
+        findings: Vec<Finding>,
+        /// Whether it has more to do at once.
+        unfinished: bool,
+        /// Why the stack would not send some of this pass's probes.
+        refused: Option<Errno>,
+    }
+
+    /// The probe engine, and the sockets and buffers its thread drives it with:
+    /// one echo socket per family, a stream socket for each connect in flight,
+    /// and the wait-set it parks on.
     struct Prober {
+        probe: Probe,
+        posture: Posture,
         echo_port: PrivatePort,
         stream_port: PrivatePort,
         set: WaitSet,
@@ -256,185 +280,259 @@ mod program {
         echo_v6: Option<SocketId>,
         /// Each outstanding connect's socket and the engine token it answers.
         connects: Vec<(SocketId, u64)>,
-        echo_buf: Vec<u8>,
         stream_buf: Vec<u8>,
-        /// The next echo sequence, carried across campaigns so a late reply to
-        /// one cannot be read as an answer in the next.
-        next_sequence: u16,
+        /// Why the stack refused a probe of the pass under way.
+        refused: Option<Errno>,
+        /// The refusal last recorded in the log.
+        recorded: Option<Errno>,
     }
 
     impl Prober {
-        /// The echo socket for `family`, opened and kept on first use.
-        fn echo_socket(&mut self, family: NetAddrFamily) -> Option<SocketId> {
-            let slot = match family {
-                NetAddrFamily::V4 => &mut self.echo_v4,
-                NetAddrFamily::V6 => &mut self.echo_v6,
-            };
-            if let Some(socket) = *slot {
-                return Some(socket);
+        /// The prober, its delivery ports and the wait-set over them.
+        fn open() -> Result<Self, Errno> {
+            let echo_port = PrivatePort::bind(SocketEcho::HEADER_LEN, ECHO_DELIVER_CAPACITY)?;
+            let stream_port =
+                PrivatePort::bind(SocketStreamEvent::MAX_WIRE_LEN, STREAM_DELIVER_CAPACITY)?;
+            let set = WaitSet::create()?;
+            set.add(WaitSourceKind::Port, echo_port.id(), PROBE_ECHO_TOKEN)?;
+            set.add(WaitSourceKind::Port, stream_port.id(), PROBE_STREAM_TOKEN)?;
+            Ok(Self {
+                probe: Probe::new(),
+                posture: Posture::Passive,
+                echo_port,
+                stream_port,
+                set,
+                echo_v4: None,
+                echo_v6: None,
+                connects: Vec::new(),
+                stream_buf: alloc::vec![0u8; SocketStreamEvent::MAX_WIRE_LEN],
+                refused: None,
+                recorded: None,
+            })
+        }
+
+        fn brief(&mut self, Brief { posture, survey }: Brief) {
+            self.posture = posture;
+            match posture.profile() {
+                Some(profile) => self.probe.brief(profile, survey),
+                None => self.probe.pause(),
             }
-            let opened = tairix_rt::net::icmp_echo_socket(family, self.echo_port.id()).ok();
-            *slot = opened;
+        }
+
+        /// Work until the turn is over or nothing is left to do now, answering
+        /// whether there is.
+        fn work(&mut self) -> bool {
+            let ends_ns = tairix_rt::clock_get().saturating_add(TURN_NS);
+            loop {
+                let now = tairix_rt::clock_get();
+                if now >= ends_ns {
+                    return true;
+                }
+                match self.probe.poll(now) {
+                    ProbeAction::Begin { hosts } => {
+                        self.refused = None;
+                        self.record_start(hosts);
+                    }
+                    ProbeAction::SendEcho { target, sequence } => {
+                        if let Err(err) = self.send_echo(target, sequence) {
+                            self.probe.fail_echo(sequence);
+                            self.refuse(err);
+                            // With no socket to send from every other probe
+                            // would be refused alike, so the rest wait for the
+                            // next turn the map asks for.
+                            if self.echo_socket_missing(target) {
+                                return false;
+                            }
+                        }
+                    }
+                    ProbeAction::OpenConnect {
+                        target,
+                        port,
+                        token,
+                    } => {
+                        if let Err(err) = self.open_connect(target, port, token) {
+                            self.probe.fail_connect(token);
+                            self.refuse(err);
+                        }
+                    }
+                    ProbeAction::CloseConnect { token } => self.close_connect(token),
+                    ProbeAction::Wait { until_ns } => {
+                        if let Err(err) = self.set.wait_until(until_ns.min(ends_ns)) {
+                            self.refuse(err);
+                            return false;
+                        }
+                        self.drain_echo();
+                        self.drain_stream();
+                    }
+                    ProbeAction::Finish(pass) => self.record_finish(pass),
+                    ProbeAction::Idle => return false,
+                }
+            }
+        }
+
+        fn echo_slot(&mut self, target: Target) -> &mut Option<SocketId> {
+            if target.addr.is_ipv4() {
+                &mut self.echo_v4
+            } else {
+                &mut self.echo_v6
+            }
+        }
+
+        fn echo_socket_missing(&mut self, target: Target) -> bool {
+            self.echo_slot(target).is_none()
+        }
+
+        fn send_echo(&mut self, target: Target, sequence: u16) -> Result<(), Errno> {
+            let to = socket_addr(target, 0);
+            let port = self.echo_port.id();
+            let slot = self.echo_slot(target);
+            let socket = match *slot {
+                Some(socket) => socket,
+                None => *slot.insert(tairix_rt::net::icmp_echo_socket(to.family, port)?),
+            };
+            let sent = tairix_rt::net::send_echo(
+                socket,
+                Some(to),
+                Some(target.interface),
+                sequence,
+                None,
+                &[],
+            );
+            if sent.is_err_and(|err| err != Errno::NetworkUnreachable) {
+                // A network service that restarted holds no socket of ours, so
+                // the next probe opens another.
+                *slot = None;
+                let _ = tairix_rt::net::close(socket);
+            }
+            sent
+        }
+
+        fn open_connect(&mut self, target: Target, port: u16, token: u64) -> Result<(), Errno> {
+            let to = socket_addr(target, port);
+            let socket = tairix_rt::net::stream_socket(to.family, self.stream_port.id())?;
+            let opened = tairix_rt::net::connect(socket, to, Some(target.interface));
+            if opened.is_ok() {
+                self.connects.push((socket, token));
+            } else {
+                let _ = tairix_rt::net::close(socket);
+            }
             opened
         }
 
-        fn send_echo(&mut self, dest: IpAddr, sequence: u16, probe: &mut Probe) {
-            let (family, bytes) = address_parts(dest);
-            let Some(socket) = self.echo_socket(family) else {
-                probe.fail_echo(sequence);
-                return;
-            };
-            let to = SocketAddr {
-                family,
-                addr: bytes,
-                port: 0,
-            };
-            if tairix_rt::net::send_echo(socket, Some(to), sequence, None, &[]).is_err() {
-                probe.fail_echo(sequence);
-            }
-        }
-
-        fn open_connect(&mut self, target: IpAddr, port: u16, token: u64, probe: &mut Probe) {
-            let (family, bytes) = address_parts(target);
-            let Ok(socket) = tairix_rt::net::stream_socket(family, self.stream_port.id()) else {
-                probe.fail_connect(token);
-                return;
-            };
-            let to = SocketAddr {
-                family,
-                addr: bytes,
-                port,
-            };
-            if tairix_rt::net::connect(socket, to, None).is_err() {
-                let _ = tairix_rt::net::close(socket);
-                probe.fail_connect(token);
-                return;
-            }
-            self.connects.push((socket, token));
-        }
-
         fn close_connect(&mut self, token: u64) {
-            if let Some(socket) = self.take_connect_by_token(token) {
+            if let Some(at) = self.connects.iter().position(|(_, held)| *held == token) {
+                let (socket, _) = self.connects.swap_remove(at);
                 let _ = tairix_rt::net::close(socket);
             }
         }
 
-        fn take_connect_by_token(&mut self, token: u64) -> Option<SocketId> {
-            let at = self.connects.iter().position(|(_, held)| *held == token)?;
-            Some(self.connects.swap_remove(at).0)
-        }
-
-        fn take_connect_by_socket(&mut self, socket: SocketId) -> Option<u64> {
-            let at = self.connects.iter().position(|(held, _)| *held == socket)?;
-            Some(self.connects.swap_remove(at).1)
-        }
-
-        fn wait_and_drain(&mut self, until_ns: u64, probe: &mut Probe) {
-            let _ = self.set.wait_until(until_ns);
-            self.drain_echo(probe);
-            self.drain_stream(probe);
-        }
-
-        fn drain_echo(&mut self, probe: &mut Probe) {
-            let port = self.echo_port.id();
-            while let Ok(echo) = tairix_rt::net::recv_echo(port, &mut self.echo_buf) {
-                let sequence = echo.sequence;
-                let source = ip_from_parts(echo.source.family, echo.source.addr);
-                let outcome = echo.outcome;
-                let hop = echo.reply_hop_limit.map(core::num::NonZeroU8::get);
-                probe.answer_echo(sequence, source, outcome, hop, tairix_rt::clock_get());
+        fn drain_echo(&mut self) {
+            let mut frame = [0u8; SocketEcho::HEADER_LEN];
+            while let Ok(echo) = tairix_rt::net::recv_echo(self.echo_port.id(), &mut frame) {
+                self.probe.answer_echo(
+                    echo.sequence,
+                    ip_from_parts(echo.source.family, echo.source.addr),
+                    echo.outcome,
+                    echo.reply_hop_limit.map(NonZeroU8::get),
+                );
             }
         }
 
-        fn drain_stream(&mut self, probe: &mut Probe) {
-            let port = self.stream_port.id();
-            loop {
-                // Only Copy fields are kept, so the borrow of the buffer ends
-                // before the socket table is touched below.
-                let verdict = match tairix_rt::net::stream_recv(port, &mut self.stream_buf) {
-                    Ok(SocketStreamEvent::Connected { socket }) => {
-                        Some((socket, ConnectOutcome::Open))
-                    }
-                    Ok(SocketStreamEvent::Closed { socket, reason }) => Some((
-                        socket,
-                        match reason {
-                            StreamCloseReason::Refused => ConnectOutcome::Refused,
-                            _ => ConnectOutcome::Inconclusive,
-                        },
-                    )),
-                    Ok(_) => continue,
-                    Err(_) => break,
+        fn drain_stream(&mut self) {
+            while let Ok(event) =
+                tairix_rt::net::stream_recv(self.stream_port.id(), &mut self.stream_buf)
+            {
+                let (socket, open) = match event {
+                    SocketStreamEvent::Connected { socket } => (socket, true),
+                    SocketStreamEvent::Closed { socket, .. } => (socket, false),
+                    _ => continue,
                 };
-                let Some((socket, outcome)) = verdict else {
-                    break;
-                };
-                if let Some(token) = self.take_connect_by_socket(socket) {
-                    probe.answer_connect(token, outcome, tairix_rt::clock_get());
+                if let Some(at) = self.connects.iter().position(|(held, _)| *held == socket) {
+                    let (socket, token) = self.connects.swap_remove(at);
+                    self.probe.answer_connect(token, open);
                     let _ = tairix_rt::net::close(socket);
                 }
             }
         }
-    }
 
-    type ProbeWorker = Worker<Prober, ProbeCampaign, Reachability>;
-
-    /// Run one whole campaign on the prober thread, blocking only here, and
-    /// answer what it found. An empty or passive campaign is a no-op.
-    fn run_campaign(prober: &mut Prober, campaign: &mut ProbeCampaign) -> Reachability {
-        let campaign = core::mem::take(campaign);
-        if !campaign.profile.probe || campaign.targets.is_empty() {
-            return Reachability::new();
+        fn record_start(&self, hosts: usize) {
+            record(
+                PROBE_STARTED,
+                "netmap: reachability probe started",
+                &[
+                    Field {
+                        key: "posture",
+                        value: FieldValue::Str(self.posture.token()),
+                    },
+                    count("targets", hosts),
+                ],
+            );
         }
-        let count = u64::try_from(campaign.targets.len()).unwrap_or(u64::MAX);
-        audit(
-            PROBE_STARTED,
-            "netmap: reachability probe started",
-            &[
-                Field {
-                    key: "posture",
-                    value: FieldValue::Str(campaign.profile.label()),
-                },
-                Field {
-                    key: "targets",
-                    value: FieldValue::UnsignedInt(count),
-                },
-            ],
-        );
-        let first = prober.next_sequence;
-        prober.next_sequence =
-            first.wrapping_add(u16::try_from(campaign.targets.len()).unwrap_or(0));
-        let mut probe = Probe::new(campaign, first);
-        loop {
-            match probe.poll(tairix_rt::clock_get()) {
-                ProbeAction::SendEcho { dest, sequence } => {
-                    prober.send_echo(dest, sequence, &mut probe);
-                }
-                ProbeAction::OpenConnect {
-                    target,
-                    port,
-                    token,
-                } => prober.open_connect(target, port, token, &mut probe),
-                ProbeAction::CloseConnect { token } => prober.close_connect(token),
-                ProbeAction::Wait { until_ns } => prober.wait_and_drain(until_ns, &mut probe),
-                ProbeAction::Done => break,
+
+        fn record_finish(&mut self, pass: Pass) {
+            if self.refused.is_none() {
+                self.recorded = None;
+            }
+            record(
+                PROBE_FINISHED,
+                PROBE_FINISHED_MESSAGE,
+                &[count("live", pass.live), count("silent", pass.silent)],
+            );
+        }
+
+        /// Hold why a probe was refused, recording it only when it is news: a
+        /// refusal that stands meets every probe of a pass.
+        fn refuse(&mut self, err: Errno) {
+            self.refused = Some(err);
+            if self.recorded.replace(err) != Some(err) {
+                record(
+                    PROBE_REFUSED,
+                    "netmap: reachability probe refused",
+                    &[Field {
+                        key: "error",
+                        value: FieldValue::Error(err),
+                    }],
+                );
             }
         }
-        let reach = probe.into_reachability();
-        audit(
-            PROBE_FINISHED,
-            PROBE_FINISHED_MESSAGE,
-            &[Field {
-                key: "live",
-                value: FieldValue::UnsignedInt(
-                    u64::try_from(reach.live_count()).unwrap_or(u64::MAX),
-                ),
-            }],
-        );
-        reach
     }
 
-    /// Emit one audit record best-effort.
-    fn audit(id: EventId, message: &str, fields: &[Field<'_>]) {
+    /// Where `target` is reached, at `port`.
+    fn socket_addr(target: Target, port: u16) -> SocketAddr {
+        let (family, addr) = address_parts(target.addr);
+        SocketAddr { family, addr, port }
+    }
+
+    /// A counted field of a log record.
+    fn count(key: &'static str, value: usize) -> Field<'static> {
+        Field {
+            key,
+            value: FieldValue::UnsignedInt(u64::try_from(value).unwrap_or(u64::MAX)),
+        }
+    }
+
+    /// Give the prober one turn, on a fresh brief first where one was sent.
+    fn probe_turn(prober: &mut Prober, brief: &mut Option<Brief>) -> Progress {
+        if let Some(brief) = brief.take() {
+            prober.brief(brief);
+        }
+        let unfinished = prober.work();
+        Progress {
+            findings: prober.probe.take_findings(),
+            unfinished,
+            refused: prober.refused,
+        }
+    }
+
+    type ProbeWorker = Worker<
+        Prober,
+        Option<Brief>,
+        Progress,
+        tairix_util::defer::JobQueue<Option<Brief>, Progress>,
+    >;
+
+    /// Put one line in the system log, best-effort.
+    fn record(id: EventId, message: &str, fields: &[Field<'_>]) {
         tairix_log::log(
             &LOG_SINK,
             &Event {
@@ -455,7 +553,7 @@ mod program {
         reader: &'a ReadWorker,
         namer: &'a NameWorker,
         prober: Option<&'a ProbeWorker>,
-        publisher: Option<&'a Publisher>,
+        publisher: &'a Publisher,
         doorbell: Option<&'a PrivatePort>,
         open_session: &'a OpenSession,
         deadlines: &'a Deadlines,
@@ -537,9 +635,7 @@ mod program {
                     Ok(Parked::Interrupted)
                 }
                 Wake::App(PUBLISH_TOKEN) => {
-                    if let Some(publisher) = self.publisher {
-                        publisher.wake().drain();
-                    }
+                    self.publisher.wake().drain();
                     Ok(Parked::Interrupted)
                 }
                 Wake::App(DOORBELL_TOKEN) => {
@@ -606,8 +702,15 @@ mod program {
         discovery_notice: Option<String>,
         /// Why hosts are not named by DNS, if they cannot be.
         naming_notice: Option<String>,
-        /// Why reachability is not actively probed, if it is not.
-        probe_notice: Option<String>,
+        /// Why nothing can be probed at all, if nothing can.
+        no_prober: Option<String>,
+        /// Why the stack would not send some of the last pass's probes.
+        probe_refused: Option<Errno>,
+        /// Whether the stored posture could not be read, and none was chosen
+        /// since.
+        unreadable_choice: bool,
+        /// What may be probed, as of the last read.
+        survey: Survey,
         /// The context menu asked for and not yet answered.
         menu: Option<MenuStatements<Box<NodeMenu>>>,
         /// The tooltip last declared over the window.
@@ -1041,11 +1144,64 @@ mod program {
             let mut map = self.inventory.build(tairix_rt::clock_get());
             layout(&mut map);
             self.view.set_map(map);
+            self.state_notices();
+        }
+
+        /// State what the map cannot show, and why.
+        fn state_notices(&mut self) {
             let mut notices = self.read_notices.clone();
             notices.extend(self.discovery_notice.clone());
             notices.extend(self.naming_notice.clone());
-            notices.extend(self.probe_notice.clone());
+            notices.extend(self.probe_notice());
             self.view.set_notices(notices);
+        }
+
+        /// Why hosts are not probed, or not all of them.
+        fn probe_notice(&self) -> Option<String> {
+            if let Some(why) = &self.no_prober {
+                return Some(format!("Hosts are not probed: {why}."));
+            }
+            if self.choice.live().posture.profile().is_none() {
+                return Some(String::from(if self.unreadable_choice {
+                    "Hosts are not probed: the saved probe setting could not be read."
+                } else {
+                    "Hosts are not probed: probing is off."
+                }));
+            }
+            self.probe_refused
+                .map(|err| format!("Some hosts could not be probed: {err}."))
+        }
+
+        /// What the prober is to do now: nothing while no one is looking.
+        fn brief(&self) -> Brief {
+            let posture = if self.window.is_open() {
+                self.choice.live().posture
+            } else {
+                Posture::Passive
+            };
+            let survey = if posture.profile().is_some() {
+                self.survey.clone()
+            } else {
+                Survey::default()
+            };
+            Brief { posture, survey }
+        }
+
+        /// Take in what the prober's last turn came to, answering whether the
+        /// map moved.
+        fn adopt_progress(&mut self, progress: Progress) -> bool {
+            let mut moved = false;
+            for finding in progress.findings {
+                moved |= self.inventory.record_finding(finding);
+            }
+            if progress.refused == Some(Errno::PermissionDenied) {
+                self.no_prober = Some(String::from("probing needs CAP_NET_RAW"));
+                moved = true;
+            } else if self.probe_refused != progress.refused {
+                self.probe_refused = progress.refused;
+                moved = true;
+            }
+            moved
         }
 
         /// Feed the input `event` carries to the view, opening any menu it
@@ -1209,6 +1365,8 @@ mod program {
         asked_names: BTreeSet<IpAddr>,
         /// Addresses handed to the namer and not yet answered.
         naming: BTreeSet<IpAddr>,
+        /// The prober's turns.
+        turns: Turns,
         /// An answer is already waiting: with no worker thread the job ran on
         /// this one, and no wake will come to say so.
         landed: bool,
@@ -1251,17 +1409,28 @@ mod program {
                 self.landed |= landed;
             }
         }
+
+        /// Give the prober its next turn, if it is due one.
+        fn ask_probe(&mut self, prober: &ProbeWorker, app_state: &NetMap) {
+            let Some(turn) = self.turns.next() else {
+                return;
+            };
+            let brief = (turn == Turn::Briefed).then(|| app_state.brief());
+            if let Ok(landed) = prober.submit(brief) {
+                self.turns.asked();
+                self.landed |= landed;
+            }
+        }
     }
 
     /// The workers the loop hands work to.
     struct Workers<'a> {
         reader: &'a ReadWorker,
         namer: &'a NameWorker,
-        /// The prober, when probing is on (`CAP_NET_RAW` granted and a thread of
-        /// its own); the posture it probes at is the published choice.
+        /// The prober, where it has a thread of its own.
         prober: Option<&'a ProbeWorker>,
         /// The settings-store worker the posture is published through.
-        publisher: Option<&'a Publisher>,
+        publisher: &'a Publisher,
         /// Where collects start: off unless the reader can make them.
         collect: Collect,
         /// Whether the namer has a thread of its own, and so names hosts.
@@ -1276,15 +1445,10 @@ mod program {
         namer: bool,
     }
 
-    /// Take every settings answer the store has given back, adopt the posture
-    /// it settled on, and submit the next owed write. Shared by the loop's
-    /// wake path and the inline write a settle does when there is no worker.
-    fn adopt_settings(app_state: &mut NetMap, publisher: &Publisher) {
-        let mut refusals = Vec::new();
-        let adopted =
-            tairix_appdata::collect_published(publisher, &mut app_state.choice, &mut refusals);
+    /// Say what the settings store refused, and show the posture it settled on.
+    fn settings_answered(app_state: &mut NetMap, adopted: bool, refusals: &[Refusal]) {
         for refusal in refusals {
-            app::report(APP_NAME, format_args!("settings not saved ({refusal:?})"));
+            app::report(APP_NAME, refusal);
         }
         if adopted {
             let posture = app_state.choice.adopted().posture;
@@ -1292,30 +1456,17 @@ mod program {
         }
     }
 
-    /// The chooser settled on `posture`: show it live, write it off the loop,
-    /// and probe at it at once (a passive posture probes nothing).
-    fn settle_posture(
-        app_state: &mut NetMap,
-        prober: Option<&ProbeWorker>,
-        publisher: Option<&Publisher>,
-        posture: Posture,
-    ) {
+    /// The chooser settled on `posture`: probe at it from now on, and write it
+    /// off the loop.
+    fn settle_posture(app_state: &mut NetMap, publisher: &Publisher, posture: Posture) {
         let was = *app_state.choice.live();
         app_state.choice.edit(&was, &ProbeSettings { posture });
-        if let Some(publisher) = publisher {
-            if let Some(job) = app_state.choice.settle() {
-                if publisher.submit(job) {
-                    adopt_settings(app_state, publisher);
-                }
-            }
-        }
-        if let Some(prober) = prober {
-            let profile = posture.profile();
-            let targets = app_state.inventory.probe_targets(&profile);
-            if !targets.is_empty() {
-                prober.submit(ProbeCampaign { targets, profile });
-            }
-        }
+        app_state.unreadable_choice = false;
+        let job = app_state.choice.settle();
+        let mut refusals = Vec::new();
+        let adopted =
+            tairix_appdata::submit_published(publisher, &mut app_state.choice, job, &mut refusals);
+        settings_answered(app_state, adopted, &refusals);
     }
 
     /// The event loop: wait, drain the burst, then present at most once.
@@ -1431,13 +1582,25 @@ mod program {
                 moved = true;
             });
             if let Some(prober) = workers.prober {
-                while let Some(reachability) = prober.collect() {
-                    app_state.inventory.record_reachability(reachability);
-                    moved = true;
-                }
+                prober.collect_landed(|progress| {
+                    outstanding.turns.answered(progress.unfinished);
+                    moved |= app_state.adopt_progress(progress);
+                    if app_state.no_prober.is_some() {
+                        outstanding.turns.refused();
+                    }
+                });
             }
-            if let Some(publisher) = workers.publisher {
-                adopt_settings(app_state, publisher);
+            let mut refusals = Vec::new();
+            let adopted = tairix_appdata::collect_published(
+                workers.publisher,
+                &mut app_state.choice,
+                &mut refusals,
+            );
+            settings_answered(app_state, adopted, &refusals);
+            if read_landed {
+                app_state.survey = app_state.inventory.survey();
+                app_state.inventory.forget_unreached(&app_state.survey);
+                outstanding.turns.brief_moved();
             }
             if moved {
                 app_state.rebuild();
@@ -1453,17 +1616,6 @@ mod program {
                 if workers.naming {
                     outstanding.ask_names(workers.namer, &app_state.inventory);
                 }
-                // A fresh read gives the campaign its latest targets at the
-                // chosen posture; the latest-wins desk collapses a still-running
-                // one, so this never piles up (the loop only submits, never
-                // probes).
-                if let Some(prober) = workers.prober {
-                    let profile = app_state.choice.live().posture.profile();
-                    let targets = app_state.inventory.probe_targets(&profile);
-                    if !targets.is_empty() {
-                        prober.submit(ProbeCampaign { targets, profile });
-                    }
-                }
                 retitle = !app_state.loaded;
                 app_state.loaded = true;
             }
@@ -1475,7 +1627,10 @@ mod program {
                 if for_settings {
                     match app_state.apply_settings(event, now) {
                         Some(SettingsRequest::Settle(posture)) => {
-                            settle_posture(app_state, workers.prober, workers.publisher, posture);
+                            settle_posture(app_state, workers.publisher, posture);
+                            app_state.state_notices();
+                            outstanding.turns.brief_moved();
+                            repaint = true;
                         }
                         Some(SettingsRequest::Close) => app_state.close_settings(),
                         None => {}
@@ -1490,6 +1645,7 @@ mod program {
                         app_state.menu = None;
                         deadlines.refresh_ns.set(None);
                         deadlines.frame_ns.set(None);
+                        outstanding.turns.brief_moved();
                     }
                     Acted::Open => {
                         if app_state.open(event_endpoint).is_ok() {
@@ -1505,6 +1661,9 @@ mod program {
             }
             let frame_due = Deadlines::take_due(&deadlines.frame_ns, now);
             outstanding.ask_discover(workers.reader, &app_state.inventory);
+            if let Some(prober) = workers.prober {
+                outstanding.ask_probe(prober, app_state);
+            }
             // A frame that only moves services repaints what they can reach;
             // anything else may have moved the whole map.
             let area = if repaint {
@@ -1653,91 +1812,41 @@ mod program {
         Ok((reader, namer, threaded))
     }
 
-    /// Start the prober on a thread of its own, parking on its own echo and
-    /// stream delivery ports. Probing needs `CAP_NET_RAW` and a thread of its
-    /// own; without either it is off and the notice says why, so the map still
-    /// draws everything else (fail loud, degrade gracefully).
-    fn start_prober(set: u64) -> (Option<Arc<ProbeWorker>>, Option<String>) {
-        let (Ok(echo_port), Ok(stream_port)) = (
-            PrivatePort::bind(SocketEcho::MAX_WIRE_LEN, ECHO_DELIVER_CAPACITY),
-            PrivatePort::bind(SocketStreamEvent::MAX_WIRE_LEN, STREAM_DELIVER_CAPACITY),
-        ) else {
-            return (
-                None,
-                Some(String::from(
-                    "Reachability probing is off: no delivery port",
-                )),
-            );
-        };
-        let Ok(waitset) = WaitSet::create() else {
-            return (
-                None,
-                Some(String::from("Reachability probing is off: no wait-set")),
-            );
-        };
-        let wired = waitset
-            .add(WaitSourceKind::Port, echo_port.id(), PROBE_ECHO_TOKEN)
-            .and_then(|()| waitset.add(WaitSourceKind::Port, stream_port.id(), PROBE_STREAM_TOKEN));
-        if wired.is_err() {
-            return (
-                None,
-                Some(String::from(
-                    "Reachability probing is off: wait-set refused",
-                )),
-            );
-        }
-        // A throwaway socket is the CAP_NET_RAW check; the worker opens its own
-        // lazily, so nothing is held across the fallible start-up below.
-        match tairix_rt::net::icmp_echo_socket(NetAddrFamily::V4, echo_port.id()) {
-            Ok(socket) => {
-                let _ = tairix_rt::net::close(socket);
-            }
-            Err(err) => {
-                audit(
-                    PROBE_REFUSED,
-                    "netmap: reachability probing refused",
-                    &[Field {
-                        key: "reason",
-                        value: FieldValue::Str("raw network access"),
-                    }],
-                );
-                return (
-                    None,
-                    Some(format!("Reachability probing needs CAP_NET_RAW ({err})")),
-                );
-            }
-        }
-        let prober = Prober {
-            echo_port,
-            stream_port,
-            set: waitset,
-            echo_v4: None,
-            echo_v6: None,
-            connects: Vec::new(),
-            echo_buf: alloc::vec![0u8; SocketEcho::MAX_WIRE_LEN],
-            stream_buf: alloc::vec![0u8; SocketStreamEvent::MAX_WIRE_LEN],
-            next_sequence: 0,
-        };
-        let worker = Arc::new(Worker::new(
-            run_campaign,
+    /// Start the prober on a thread of its own, or say why it has none: it
+    /// waits on the network, which the window's own thread never does.
+    fn start_prober(set: u64) -> Result<Arc<ProbeWorker>, String> {
+        let prober =
+            Prober::open().map_err(|err| format!("the prober could not be set up ({err})"))?;
+        let worker = Worker::queued(
+            probe_turn,
             prober,
             tairix_rt::sync::WorkerWake::create(),
-        ));
-        if Worker::start(&worker).is_err() {
-            return (
-                None,
-                Some(String::from(
-                    "Reachability probing is off: it needs a thread of its own",
-                )),
-            );
+            PROBER_QUEUE,
+        )
+        .map_err(|_| String::from("there is no memory for the prober"))?;
+        let worker = Arc::new(worker);
+        Worker::start(&worker).map_err(|_| String::from("the prober needs a thread of its own"))?;
+        app::watch_wake(set, worker.wake(), PROBER_TOKEN).map_err(|err| {
+            worker.stop();
+            format!("the prober's wake was refused ({err})")
+        })?;
+        Ok(worker)
+    }
+
+    /// The settings the store holds, and why its probe setting could not be
+    /// read, where it could not: nothing is probed then until the user chooses
+    /// again.
+    fn load_settings() -> (ProbeSettings, bool) {
+        let (loaded, refusals) =
+            tairix_appdata::loaded(&Settings::open_without_defaults(&mut RtHost));
+        for refusal in &refusals {
+            app::report(APP_NAME, format_args!("probing is off: {refusal}"));
         }
-        if app::watch_wake(set, worker.wake(), PROBER_TOKEN).is_err() {
-            return (
-                None,
-                Some(String::from("Reachability probing is off: wake refused")),
-            );
+        if refusals.is_empty() {
+            (loaded, false)
+        } else {
+            (ProbeSettings::UNREADABLE, true)
         }
-        (Some(worker), None)
     }
 
     /// The worker the probe posture is written through, off the loop.
@@ -1871,12 +1980,11 @@ mod program {
         }
         let naming_notice = (!threaded.namer)
             .then(|| String::from("Hosts are not named: naming needs a thread of its own"));
-        let (prober, probe_notice) = start_prober(set);
-        let (loaded_settings, settings_refusals) =
-            tairix_appdata::loaded(&Settings::open_without_defaults(&mut RtHost));
-        for refusal in settings_refusals {
-            app::report(APP_NAME, format_args!("settings not read ({refusal:?})"));
-        }
+        let (prober, no_prober) = match start_prober(set) {
+            Ok(prober) => (Some(prober), None),
+            Err(why) => (None, Some(why)),
+        };
+        let (settings, unreadable_choice) = load_settings();
         let publisher = Arc::new(tairix_appdata::publish_worker(Opening::Bare));
         app::start_worker(APP_NAME, &publisher, set, PUBLISH_TOKEN, "settings");
         let _reader_guard = WorkerGuard::new(&reader);
@@ -1898,10 +2006,13 @@ mod program {
             read_notices: Vec::new(),
             discovery_notice,
             naming_notice,
-            probe_notice,
+            no_prober,
+            probe_refused: None,
+            unreadable_choice,
+            survey: Survey::default(),
             menu: None,
             tip: DeclaredTip::new(),
-            choice: Publication::new(loaded_settings),
+            choice: Publication::new(settings),
             settings: None,
             event_endpoint,
             first_window: None,
@@ -1928,7 +2039,7 @@ mod program {
             reader: &reader,
             namer: &namer,
             prober: prober.as_deref(),
-            publisher: Some(&publisher),
+            publisher: &publisher,
             doorbell: doorbell.as_ref(),
             open_session: &open_session,
             deadlines: &deadlines,
@@ -1941,7 +2052,7 @@ mod program {
                 reader: &reader,
                 namer: &namer,
                 prober: prober.as_deref(),
-                publisher: Some(&publisher),
+                publisher: &publisher,
                 collect,
                 naming: threaded.namer,
             },
@@ -1955,7 +2066,7 @@ mod program {
         let mut refusals = Vec::new();
         tairix_appdata::see_out_published(&*publisher, &mut state.choice, &mut refusals);
         for refusal in refusals {
-            app::report(APP_NAME, format_args!("settings not saved ({refusal:?})"));
+            app::report(APP_NAME, refusal);
         }
         code
     }

@@ -58,8 +58,10 @@ use tairix_timesync::{
 };
 use tairix_util::retry::RetryLadder;
 
+mod addresses;
 mod reactor;
 
+pub use addresses::{ServerAddresses, Unsent};
 pub use reactor::{Reactor, Reading, Watching, Woken};
 
 /// The wall and monotonic clocks the service reads and sets.
@@ -152,9 +154,9 @@ pub trait Transport {
     ///
     /// # Errors
     ///
-    /// The typed reason nothing can be sent there — no address for that
-    /// server, or no socket.
-    fn route(&mut self, index: u8) -> Result<Self::Route, Errno>;
+    /// Why nothing can be sent there: no address for that server, or no
+    /// socket.
+    fn route(&mut self, index: u8) -> Result<Self::Route, Unsent>;
 
     /// Hand `packet` to the stack along `route`.
     ///
@@ -174,7 +176,7 @@ pub enum Step {
     /// A request was sent to the server at this index.
     Queried(u8),
     /// A request was due but could not be sent, for this reason.
-    NotSent(Errno),
+    NotSent(Unsent),
     /// The clock was set from a validated sample.
     ClockSet(ClockUpdate),
     /// A validated sample could not be applied to the clock.
@@ -505,7 +507,8 @@ impl<C: Clock, R: RecordStore, T: Transport, L: Launcher, S: Sink + Clone, K: Rt
         network.exhaustion_reported = false;
         let sent = network.transport.route(server).and_then(|route| {
             let left = self.clock.monotonic().max(now);
-            network.transport.send(&route, &packet).map(|()| left)
+            network.transport.send(&route, &packet)?;
+            Ok(left)
         });
         match sent {
             Ok(left) => {
@@ -513,25 +516,35 @@ impl<C: Clock, R: RecordStore, T: Transport, L: Launcher, S: Sink + Clone, K: Rt
                 self.last_query = Some(left);
                 Step::Queried(server)
             }
-            Err(err) => {
+            Err(unsent) => {
                 // No packet left the machine. The engine's response timeout
                 // ends the transaction and its backoff schedules the retry, so
                 // a network that is not up yet costs one silent attempt per
                 // backoff step rather than a spin.
-                emit(
-                    &self.sink,
-                    events::QUERY_NOT_SENT,
-                    Level::Info,
-                    "timed: no request could be sent to the time server",
-                    &[
-                        network.server_field(server),
+                let (message, reason) = match unsent {
+                    Unsent::Unresolved(failure) => (
+                        "timed: the time server's name led to no address",
+                        Field {
+                            key: "reason",
+                            value: FieldValue::Str(failure.reason()),
+                        },
+                    ),
+                    Unsent::Refused(err) => (
+                        "timed: no request could be sent to the time server",
                         Field {
                             key: "error",
                             value: FieldValue::Error(err),
                         },
-                    ],
+                    ),
+                };
+                emit(
+                    &self.sink,
+                    events::QUERY_NOT_SENT,
+                    Level::Info,
+                    message,
+                    &[network.server_field(server), reason],
                 );
-                Step::NotSent(err)
+                Step::NotSent(unsent)
             }
         }
     }

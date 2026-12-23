@@ -279,6 +279,17 @@ endpoint. A managed interface carrying neither selector cannot be bound to
 hardware by identity and is surfaced loud (`devmgr` event `13_016`), never
 silently ignored.
 
+A NIC no entry selects is given the automatic configuration instead — DHCPv4
+and IPv6 autoconfiguration, what an entry stating no method means
+(`tairix_netconfig::automatic_config`) — by the alias it was handed over with,
+once a document has been read. One the document names later takes what it says;
+one it stops naming keeps what it has until the next boot.
+
+A family is in effect only where the stack-wide policy and the interface both
+have it, whichever is delivered last: the stack keeps what each interface was
+configured to be, and re-applies it when the policy brings a family back or a
+bond releases the interface.
+
 The document has two layers (`docs/src/lib/netconfig.md`): the image's
 default on the read-only `/System` volume, and the administrator's on the
 root. NIC drivers autoload from the read-only volume and their interfaces
@@ -318,20 +329,18 @@ The Raspberry Pi image declares one interface per NIC it can meet, both
 DHCPv4 + SLAAC: the board's on-board GENET by its register aperture, and
 the virtio-net NIC of an emulated or virtualised boot by the MAC the runner
 pins (`docs/src/platform/aarch64.md`). Only one is ever discovered, so the
-other is simply never configured — the `NotFound` retry above, indefinitely,
-which is what an unbound node costs. An image that plants no NIC driver
-ships the canonical **empty** document ("no managed interfaces beyond
-loopback", which the stack makes itself).
+other is never offered. Every other image ships the canonical **empty**
+document, which leaves each NIC to the automatic configuration; so is the
+Raspberry Pi's radio, whose SDIO bus gives it no register window to be named by.
 
 The store is read as two layers, neither copied into the other: the device
 manager reads the administrator's document at the canonical
 `/System/Settings/` path once the root is mounted, and the shipped
 default off the read-only `/System` volume before that (and on every system
-where nobody has overridden anything). `network.conf` itself has no runtime
-writer — `configure` grows no interface sub-grammar — so the per-interface
-document stays image- and installer-authored; the stack-wide `net.*` policy
-in `system.conf` does have one, and `configure` both persists it and delivers
-it to the running stack (`docs/src/lib/sysconfig.md`).
+where nobody has overridden anything). The settings service is the runtime
+writer of both `network.conf` and the stack-wide `net.*` policy in
+`system.conf`, and `configure`, which asks it for a change, delivers the change
+to the running stack (`docs/src/lib/sysconfig.md`).
 
 ## The loopback interface (`lo`)
 
@@ -457,7 +466,10 @@ of every connection key and an unkeyed hash would be collision-floodable. A data
 member that carried it) and the stack's verdict on whether the source is on
 that interface's link — link-local, or reached by a route with no gateway —
 which a link-scoped protocol such as multicast DNS takes rather than keeping a
-copy of the prefixes that goes stale.
+copy of the prefixes that goes stale. `Connect` on a datagram socket sets its
+default peer and refuses one nothing routes to (`NetworkUnreachable`), so a
+program can ask whether an address is reachable without sending to it — which
+is how the resolver chooses between a name's IPv4 and IPv6 addresses.
 
 Multicast memberships are counted once per group in `Netstack`, which joins a
 group on every logical interface when its first socket joins it, on each

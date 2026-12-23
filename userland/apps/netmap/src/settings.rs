@@ -1,13 +1,11 @@
 //! The active-probing posture the user chooses, persisted in the app's own
 //! app-data store and read at start.
 //!
-//! The posture is the only knob here: it chooses *how politely* the map probes,
-//! and each posture carries a fixed preset of rate, concurrency and bounds
-//! (`polite` and `thorough` probe the same target set and differ only in pace;
-//! `passive` does not probe at all). The raw rate and concurrency knobs are a
-//! later, fuller settings pane. The one key round-trips through the shared
-//! config engine, and an unknown stored value keeps the default rather than
-//! being silently rewritten.
+//! The posture is the only knob: `passive` does not probe at all, and `polite`
+//! and `thorough` each carry a fixed preset of pace and of how large a subnet
+//! they sweep. The one key round-trips through the shared config engine. A
+//! stored choice that cannot be read is taken as *Off* until the user chooses
+//! again: sending probes is theirs to consent to.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -32,7 +30,7 @@ pub enum Posture {
     /// A gentle sweep, the default.
     #[default]
     Polite,
-    /// A faster, wider sweep, still bounded.
+    /// A faster sweep that also covers larger subnets, still bounded.
     Thorough,
 }
 
@@ -40,14 +38,13 @@ impl Posture {
     /// Every posture, in the order a chooser lists them.
     pub const ALL: [Self; 3] = [Self::Passive, Self::Polite, Self::Thorough];
 
-    /// The probe preset this posture resolves to — the single source the
-    /// engine reads.
+    /// How this posture probes, or `None` for the one that does not.
     #[must_use]
-    pub const fn profile(self) -> ProbeProfile {
+    pub const fn profile(self) -> Option<ProbeProfile> {
         match self {
-            Self::Passive => ProbeProfile::PASSIVE,
-            Self::Polite => ProbeProfile::POLITE,
-            Self::Thorough => ProbeProfile::THOROUGH,
+            Self::Passive => None,
+            Self::Polite => Some(ProbeProfile::POLITE),
+            Self::Thorough => Some(ProbeProfile::THOROUGH),
         }
     }
 
@@ -71,14 +68,12 @@ impl Posture {
         }
     }
 
-    /// A one-line description of what it does.
-    #[must_use]
-    pub const fn description(self) -> &'static str {
-        match self {
-            Self::Passive => "Draw only liveness already known; send no probes.",
-            Self::Polite => "A gentle liveness sweep and a well-known-port check.",
-            Self::Thorough => "A faster, wider sweep of the same hosts and ports.",
-        }
+    /// Its place in [`Self::ALL`].
+    fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|posture| *posture == self)
+            .unwrap_or(0)
     }
 
     /// The posture a stored token names, or `None` for an unknown one.
@@ -90,11 +85,18 @@ impl Posture {
     }
 }
 
-/// The app's persisted probe settings: just the posture, for now.
+/// The app's persisted probe settings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProbeSettings {
     /// The chosen posture.
     pub posture: Posture,
+}
+
+impl ProbeSettings {
+    /// The settings in force where the stored choice could not be read.
+    pub const UNREADABLE: Self = Self {
+        posture: Posture::Passive,
+    };
 }
 
 /// The one setting [`ProbeSettings`] holds.
@@ -157,7 +159,7 @@ const PANE_WIDTH: u32 = 380;
 
 /// The static line under the chooser.
 const DESCRIPTION: &str =
-    "Polite and Thorough probe the same hosts and differ only in pace; Off sends no probes.";
+    "Thorough is faster than Polite and sweeps larger networks; Off sends no probes.";
 
 /// What the window's input asks of the app.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -260,9 +262,10 @@ impl ProbePane {
         if self.shown == posture {
             return;
         }
-        let index = Posture::ALL.iter().position(|p| *p == posture).unwrap_or(0);
-        if let FieldControl::Combo(combo) = self.group.rows_mut()[0].control_mut() {
-            combo.set_selected(index);
+        if let Some(FieldControl::Combo(combo)) =
+            self.group.rows_mut().first_mut().map(FieldRow::control_mut)
+        {
+            combo.set_selected(posture.index());
         }
         self.shown = posture;
         damage.add(Rect::new(0, 0, self.extent.0, self.extent.1));
@@ -300,10 +303,9 @@ fn posture_group(posture: Posture) -> FieldGroup {
         .iter()
         .map(|p| String::from(p.label()))
         .collect();
-    let index = Posture::ALL.iter().position(|p| *p == posture).unwrap_or(0);
     let row = FieldRow::new(
         "Probing",
-        FieldControl::Combo(ComboBox::new(choices).with_selected(index)),
+        FieldControl::Combo(ComboBox::new(choices).with_selected(posture.index())),
     )
     .with_description(DESCRIPTION);
     FieldGroup::new("REACHABILITY", Vec::from([row]))

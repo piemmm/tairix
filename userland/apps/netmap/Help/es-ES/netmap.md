@@ -40,16 +40,26 @@ un servicio web, su URL—.
 
 El mapa se lee a través de la API de información del sistema y del servicio de
 descubrimiento, y sus hosts reciben el nombre que les dan los servidores DNS
-configurados o el que los dispositivos se dan a sí mismos; nunca contacta por
-sí mismo con un host, y se vuelve a leer cada pocos segundos mientras su
-ventana está abierta. También reúne los servicios que los dispositivos
-anuncian en el enlace local —impresoras, recursos compartidos, reproductores
-multimedia— y guarda cada uno con el host que lo ofrece. Las direcciones de
-interfaz y las rutas necesitan `CAP_SYSINFO_GLOBAL`; las direcciones de
-hardware y la caché de vecinos necesitan `CAP_SYSINFO_HW`; los servicios
-anunciados necesitan `CAP_NET_DISCOVER_ALL`; nombrar hosts por DNS necesita
-`CAP_NET`. Sin alguna, el mapa indica lo que no puede mostrar y dibuja el
-resto.
+configurados o el que los dispositivos se dan a sí mismos. Se vuelve a leer
+cada pocos segundos mientras su ventana está abierta. También reúne los
+servicios que los dispositivos anuncian en el enlace local —impresoras,
+recursos compartidos, reproductores multimedia— y guarda cada uno con el host
+que lo ofrece. Las direcciones de interfaz y las rutas necesitan
+`CAP_SYSINFO_GLOBAL`; las direcciones de hardware y la caché de vecinos
+necesitan `CAP_SYSINFO_HW`; los servicios anunciados necesitan
+`CAP_NET_DISCOVER_ALL`; nombrar hosts por DNS necesita `CAP_NET`. Sin alguna,
+el mapa indica lo que no puede mostrar y dibuja el resto.
+
+Mientras su ventana está abierta, el mapa comprueba además qué hosts
+responden. Envía una solicitud de eco a cada host que conoce y a cada
+dirección de cada red pequeña a la que está conectada esta máquina, y busca
+servicios conocidos —web, archivos compartidos, impresión, acceso remoto— en
+los que responden. No sondea ningún host fuera de las redes a las que está
+conectada esta máquina, y vuelve a preguntar a cada uno cada cinco minutos
+aproximadamente. Elija *Probe Settings…* en cualquiera de sus menús para
+cambiarlo: *Polite*, el valor predeterminado, es suave; *Thorough* es más
+rápido y abarca redes mayores; *Off* no envía nada. El sondeo necesita
+`CAP_NET_RAW`.
 
 Netmap se inicia desde la Biblioteca de programas del escritorio o por su
 nombre desde un shell, y necesita una sesión gráfica en marcha; sin ella,

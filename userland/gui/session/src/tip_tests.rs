@@ -92,6 +92,26 @@ fn a_pointer_outside_every_region_arms_nothing() {
 }
 
 #[test]
+fn only_a_tip_or_a_dwell_leaves_a_place_to_look_at_again() {
+    let mut idle = SeatTooltip::new();
+    assert!(!idle.has_declarations());
+    idle.pointer_moved(inside(), 0, ORIGINS);
+    assert_eq!(idle.resting_at(), Some(inside()));
+    assert_eq!(idle.pending_at(), None, "nothing stands on where it rests");
+
+    let (mut tip, _) = declared();
+    assert!(tip.has_declarations());
+    tip.pointer_moved(outside(), 0, ORIGINS);
+    assert_eq!(tip.pending_at(), None);
+    tip.pointer_moved(inside(), 1, ORIGINS);
+    assert_eq!(tip.pending_at(), Some(inside()), "a dwell stands on it");
+    assert!(tip.tick(1 + TOOLTIP_DWELL_NS));
+    assert_eq!(tip.pending_at(), Some(inside()), "and so does its tip");
+    assert!(tip.recheck(|_| None), "covered, so it comes down");
+    assert_eq!(tip.pending_at(), None);
+}
+
+#[test]
 fn resting_does_not_restart_the_countdown() {
     let (mut tip, window) = declared();
     tip.pointer_moved(inside(), 0, ORIGINS);

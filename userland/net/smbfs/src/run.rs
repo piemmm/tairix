@@ -135,7 +135,7 @@ mod program {
         let resolution = match transport {
             Some(transport) => transport
                 .host_address(&lookup.host, None)
-                .ok_or(Unresolved::NoSuchHost),
+                .map_err(Unresolved::from),
             None => Err(Unresolved::Unanswered),
         };
         Looked {

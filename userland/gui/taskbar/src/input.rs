@@ -487,11 +487,7 @@ impl TaskbarInput {
             if let Some(response) = self.continue_capsule_press(taskbar, scale, now_ns) {
                 return response;
             }
-            // The hover picker follows the pointer while the popup is
-            // closed: a modal popup owns the whole stream, and opening a
-            // picker underneath it would show a surface the user cannot
-            // reach. A menu never reaches here at all — the desktop's chain
-            // holds the seat while one is up.
+            // A modal popup owns the whole stream.
             if !taskbar.modal_open() {
                 // A grid drag in progress belongs to the scrollbar, not to
                 // the cell the pointer happens to be over.
@@ -605,6 +601,14 @@ impl TaskbarInput {
         let _ = taskbar.scroll_picker(&InputEvent::PointerCancelled, self.pointer, scale);
     }
 
+    /// Take the window picker down and drop whatever the clock owes it: a
+    /// surface of the desktop's own has the pointer, so nothing is travelling
+    /// to the picker for a grace to wait on.
+    pub fn drop_picker(&mut self, taskbar: &mut Taskbar) {
+        self.picker_timer = None;
+        taskbar.close_picker();
+    }
+
     /// Route `event` to the popup or panel open over the bar, which takes the
     /// whole stream while it is open; `None` while none is.
     fn route_to_open(
@@ -704,10 +708,10 @@ impl TaskbarInput {
                     .map(|signal| signal.id);
                 match signal {
                     Some(VOLUME_SIGNAL) => {
-                        taskbar.open_sound();
+                        taskbar.open_sound(scale);
                         TaskbarResponse::Ignored
                     }
-                    Some(NETWORK_SIGNAL) => match taskbar.open_wifi() {
+                    Some(NETWORK_SIGNAL) => match taskbar.open_wifi(scale) {
                         Opened::Scanning(scan) => TaskbarResponse::Wifi(scan),
                         Opened::Open | Opened::No => TaskbarResponse::Ignored,
                     },
@@ -968,8 +972,12 @@ impl TaskbarInput {
     }
 
     /// The strip index of the application whose picker the pointer's current
-    /// position asks for: a hovered slot that has one, by the shared rule.
+    /// position asks for: a hovered slot that has one, by the shared rule, and
+    /// none under an open popup, which the user could not reach it through.
     fn picker_target(taskbar: &Taskbar) -> Option<usize> {
+        if taskbar.modal_open() {
+            return None;
+        }
         let index = taskbar.apps().hover()?;
         slot_has_picker(taskbar, index).then_some(index)
     }

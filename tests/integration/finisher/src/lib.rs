@@ -8,9 +8,9 @@
 //! names both the step that failed and what it saw — a child's exit code, or
 //! the CPU mask a migration test observed.
 //!
-//! Both boards read a zero code as *success*, so a failure code is a
-//! [`NonZeroU16`]: [`fail_point`] mints one from a literal at compile time and
-//! [`fail_code`] composes one that cannot reach zero.
+//! A zero code names no failure, so a failure code is a [`NonZeroU16`]:
+//! [`fail_point`] mints one from a literal at compile time and [`fail_code`]
+//! composes one that cannot reach zero.
 //!
 //! That composition has to be total: the observed value comes from the program
 //! under test, and composing it wrongly turns a real failure into a debug
@@ -29,8 +29,7 @@ use core::num::NonZeroU16;
 /// The finisher code naming one of a fixture's failure points.
 ///
 /// Rejects zero at compile time — the expansion is an inline `const` block, so
-/// there is no runtime path — because a zero code exits QEMU with the status
-/// its runner reads as a pass.
+/// there is no runtime path — because a zero code names no failure.
 ///
 /// ```
 /// use core::num::NonZeroU16;
@@ -46,7 +45,7 @@ macro_rules! fail_point {
             match ::core::num::NonZeroU16::new($code) {
                 ::core::option::Option::Some(code) => code,
                 ::core::option::Option::None => {
-                    ::core::panic!("a zero finisher code reports a failing run as a pass")
+                    ::core::panic!("a zero finisher code names no failure")
                 }
             }
         }
@@ -63,10 +62,9 @@ pub trait FailurePoint: Copy {
     fn describe(self) -> &'static str;
 }
 
-/// The highest code a failure table may assign: one below `u8::MAX`, which
-/// both finishers that carry a code clamp anything larger to, and which a
-/// table code must therefore never equal.
-pub const TABLE_CODE_MAX: u16 = u8::MAX as u16 - 1;
+/// The highest code a failure table may assign: the highest a finisher carries
+/// as itself, beyond which one failure reports as another.
+pub const TABLE_CODE_MAX: u16 = tairix_arch_api::qemu_exit::FAIL_CODE_MAX;
 
 /// An enum of a kernel's failure points implementing [`FailurePoint`], each
 /// variant with its code and description.
@@ -102,12 +100,12 @@ pub const TABLE_CODE_MAX: u16 = u8::MAX as u16 - 1;
 /// }
 /// ```
 ///
-/// Nor does a code a finisher would clamp:
+/// Nor does the status of a pass, or a code beyond it:
 ///
 /// ```compile_fail,E0080
 /// tairix_itest_finisher::failure_table! {
 ///     enum Step {
-///         Pool = 255 => "the frame pool could not be built",
+///         Pool = 253 => "the frame pool could not be built",
 ///     }
 /// }
 /// ```
@@ -188,7 +186,7 @@ mod tests {
     failure_table! {
         enum Step {
             First = 1 => "the first step failed",
-            Last = 254 => "the last step failed",
+            Last = 252 => "the last step failed",
         }
     }
 
@@ -209,8 +207,6 @@ mod tests {
 
     #[test]
     fn an_observation_above_the_report_saturates_rather_than_wrapping() {
-        // The pre-seam form (`FAIL_BASE + (code as u16)`) aborted in debug and
-        // aliased onto another fixture's code in release.
         assert_eq!(fail_code(BASE, 65_536_i32), NonZeroU16::MAX);
         assert_eq!(fail_code(BASE, i32::MAX), NonZeroU16::MAX);
         assert_eq!(fail_code(NonZeroU16::MAX, 1_i32), NonZeroU16::MAX);
@@ -226,10 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn the_composed_code_is_never_the_success_status() {
-        // Zero is a *pass* to both finishers. The smallest base with the
-        // smallest observation is the only composition that could reach it, and
-        // it reports 1; with `base: u16` and no floor it reported 0.
+    fn the_composed_code_is_never_zero() {
         assert_eq!(fail_code(NonZeroU16::MIN, 0_i32).get(), 1);
     }
 

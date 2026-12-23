@@ -8,9 +8,9 @@
 //! The desktop has two independent input routers — the window manager's
 //! [`InputRouter`] (focus, click-to-activate, interactive move- and
 //! resize-grabs, every application window and the desktop layer behind them)
-//! and the taskbar's [`TaskbarInput`] (the bar, its program-library popup, its
-//! context menus, the hover window picker, the notification popover, and the
-//! Switchboard capsule's readout) — and both consume the **same** shared
+//! and the taskbar's [`TaskbarInput`] (the bar, its program-library popup and
+//! panels, the hover window picker, the notification popover, and the
+//! readouts) — and both consume the **same** shared
 //! `tairix_input` (`lib/input`) event vocabulary. A real input source produces
 //! one stream, so something must decide which router each event belongs to.
 //! Neither GUI crate may depend on the other, so that decision is session
@@ -40,8 +40,13 @@
 //! One event does exactly one thing, and it happens where the user was
 //! looking:
 //!
+//! * **A surface of the desktop's own takes the pointer away.** A menu, a
+//!   carried drag, the screen capture and the lock are handed the stream
+//!   itself ([`yield_pointer`](SessionInputRouter::yield_pointer)): until an
+//!   event is routed here again neither router holds the pointer, so nothing
+//!   lights, opens or acts beneath the surface that does.
 //! * **A modal surface of the bar's holds the pointer.** While the bar's
-//!   context menu or its program-library popup is open, every pointer event
+//!   program-library popup or one of its panels is open, every pointer event
 //!   and every key routes to the taskbar, wherever the pointer is. That is an
 //!   *active grab* in the ordinary window-system sense, and it is what lets a
 //!   press anywhere dismiss the surface (the click-away) without also acting
@@ -176,11 +181,14 @@ pub struct SessionInputRouter {
     pointer: Point,
     /// Which router the pointer currently rests on, and therefore which one
     /// has been told it holds the pointer. `None` when it is not the seat's to
-    /// route: before the first event, and while an embedder-owned modal
-    /// surface has taken the stream ([`yield_pointer`](Self::yield_pointer)).
+    /// route: before the first event, and while [`yielded`](Self::yielded).
     /// Kept in step by [`focus_on`](Self::focus_on), the one place either
     /// router is told.
     focus: Option<PointerOwner>,
+    /// Whether a surface of the embedder's own has the stream
+    /// ([`yield_pointer`](Self::yield_pointer)), until a pointer event is next
+    /// routed here.
+    yielded: bool,
     /// The surface holding the implicit grab a button press took, if any
     /// button is down. It outranks the stack for as long as it lasts, so a
     /// gesture completes where it started.
@@ -223,6 +231,20 @@ impl SessionInputRouter {
     #[must_use]
     pub const fn holds_primary(&self) -> bool {
         self.buttons & button_bit(PointerButton::Primary) != 0
+    }
+
+    /// Whether a press routed here is still held: the surface it landed on
+    /// has the pointer until it comes up.
+    #[must_use]
+    pub const fn holds_press(&self) -> bool {
+        self.grab.is_some()
+    }
+
+    /// Whether a surface of the embedder's own has the pointer
+    /// ([`yield_pointer`](Self::yield_pointer)).
+    #[must_use]
+    pub const fn yielded(&self) -> bool {
+        self.yielded
     }
 
     /// The window that owns the keyboard, or `None` when focus rests on the
@@ -435,6 +457,7 @@ impl SessionInputRouter {
         if self.wm.pointer_lock().is_some() {
             return wm_response(self.wm.handle(event, compositor, now_ns));
         }
+        self.yielded = false;
         // The device moved the pointer: the seat owns that position, and every
         // resolution below is against the new one.
         if let InputEvent::PointerMoved { to } = event {
@@ -484,13 +507,17 @@ impl SessionInputRouter {
     ///
     /// It resolves and nothing more: no event is delivered, no gesture
     /// resolved, no window raised. An in-flight grab pins the answer, so this
-    /// cannot take the pointer away from a drag mid-gesture.
+    /// cannot take the pointer away from a drag mid-gesture, and while the
+    /// pointer is [yielded](Self::yield_pointer) there is nothing to resolve.
     pub fn refresh_pointer_focus(
         &mut self,
         compositor: &mut Compositor,
         taskbar: &mut Taskbar,
         presenter: &TaskbarPresenter,
     ) {
+        if self.yielded {
+            return;
+        }
         let scale = compositor.scale();
         let owner = self.owner(compositor, taskbar, presenter);
         self.focus_on(Some(owner), compositor, taskbar, scale);
@@ -500,9 +527,9 @@ impl SessionInputRouter {
     /// routers the pointer has left.
     ///
     /// The embedder calls this when it takes the input stream away from the
-    /// seat for a modal surface of its own — the screen lock, or the pinboard's
-    /// backdrop menu — both of which drain the seat's channels straight into
-    /// themselves so that nothing behind the plate can be reached.
+    /// seat for a surface of its own — the screen lock, a menu, a carried
+    /// drag — which drains the seat's channels straight into itself so that
+    /// nothing behind it can be reached.
     ///
     /// It is needed because the seat's implicit grab is a function of the
     /// presses and releases it *sees*. A gesture in flight when the stream is
@@ -510,12 +537,15 @@ impl SessionInputRouter {
     /// this the grab would be held for a button that can never come up and the
     /// pointer could never be resolved against the stack again. Dropping the
     /// focus at the same time is what stops the bar sitting there with a lit
-    /// control under a lock screen.
+    /// control under a lock screen, or with what the pointer's rest opened
+    /// still up beside a menu.
     ///
     /// Idempotent, so the drain that takes the stream can simply say it on
     /// every pass rather than reasoning about which pass was the first. The
-    /// stream coming back needs no announcement: the next event resolves the
-    /// pointer from the stack, and the next press starts a fresh gesture.
+    /// stream coming back needs no announcement: the next pointer event
+    /// resolves the pointer from the stack, and the next press starts a fresh
+    /// gesture. Until then nothing re-resolves it
+    /// ([`refresh_pointer_focus`](Self::refresh_pointer_focus)).
     ///
     /// Answers what the window manager abandoned, so the embedder can tell the
     /// client whose press it took that the press is over. A press the bar held
@@ -532,6 +562,8 @@ impl SessionInputRouter {
         }
         let abandoned = self.wm.abandon_gesture(compositor);
         self.focus_on(None, compositor, taskbar, scale);
+        self.taskbar.drop_picker(taskbar);
+        self.yielded = true;
         abandoned
     }
 
@@ -554,8 +586,8 @@ impl SessionInputRouter {
 
     /// Which surface holds the pointer right now, in precedence order.
     ///
-    /// 1. **A modal surface of the bar's** — its context menu or its
-    ///    program-library popup — holds an active grab: the whole stream is
+    /// 1. **A modal surface of the bar's** — its program-library popup or one
+    ///    of its panels — holds an active grab: the whole stream is
     ///    the bar's until it closes, which is what makes a press anywhere a
     ///    dismissal and keeps the windows beneath a modal surface untouched.
     /// 2. **An in-flight button grab** holds it for the rest of the gesture,

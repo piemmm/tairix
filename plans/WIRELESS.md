@@ -189,7 +189,8 @@ wifi (CLI) ─┐  session (taskbar, join sheet) ─┐  Settings (Wi-Fi pane) �
 - EAPOL-Key codec (descriptor 2, key information bits, replay counter, nonce,
   RSC, MIC of the AKM's length, key data) and the KDEs (GTK, IGTK, PMKID, MAC).
 - Supplicant 4-way (§12.7.6): message 1 → SNonce (injected CSPRNG), a
-  pending PTK, message 2 carrying our RSNE; message 3 verified under the
+  pending PTK, message 2 repeating the RSNE and RSNXE the association request
+  carried; message 3 verified under the
   pending PTK (MIC, replay counter, the same ANonce, the AP's RSNE and RSNXE
   identical to its beacon's — the downgrade check), GTK and IGTK unwrapped;
   message 4; then the PTK comes into force, the keys are installed and the
@@ -197,6 +198,12 @@ wifi (CLI) ─┐  session (taskbar, join sheet) ─┐  Settings (Wi-Fi pane) �
   force, so an unauthenticated message 1 can never break a re-key. A
   Transition Disable KDE ending WPA3-Personal transition marks the network
   WPA3-only: it is never again joined with a PSK.
+- **The request as sent rules.** A full-MAC radio may write an RSNE of its own
+  into the association request, and an AP ends the 4-way when message 2 differs
+  from what it heard. The engine asks for one RSNE, is told what the request
+  carried, and repeats that: a request naming other suites, or offering no
+  protection where the join requires it, ends the join; one that leaves out
+  protection only offered joins without it. A difference is recorded.
 - **Key-reinstallation defences**: a key already installed is never installed
   again (the replay counter only moves forward; a retransmitted message 3 is
   answered and installs nothing; a GTK/IGTK equal to the installed one is not
@@ -252,7 +259,8 @@ wifi (CLI) ─┐  session (taskbar, join sheet) ─┐  Settings (Wi-Fi pane) �
   until it changes.
 - Join paths: open; host PSK; host SAE (external authentication); a cached
   PMK by PMKID; offloaded SAE where the radio cannot relay it. Each stage has
-  a deadline; SAE retransmits every 300 ms up to five times.
+  a deadline; SAE retransmits every 300 ms up to five times. A 4-way frame
+  that reaches the engine before the word of its association is held for it.
 - Supervision: a link the AP ends or loses → rescan and rejoin through
   selection; an explicit disconnect stops auto-join until a join, the radio
   turned on, or a resume.
@@ -262,8 +270,8 @@ wifi (CLI) ─┐  session (taskbar, join sheet) ─┐  Settings (Wi-Fi pane) �
   is joined, and its port opening is a roam, so the stack keeps its addresses.
 - Failure classes surfaced to the user: wrong passphrase (an SAE confirm that
   fails, an SAE exchange that dies after the AP accepted the commit, a PSK
-  4-way the AP ends after message 2), network not found, refused (status or
-  reason code), no answer, unsupported security, device fault, superseded,
+  4-way the AP ends after message 2 for any reason but the elements differing),
+  network not found, refused (status or reason code), no answer, unsupported security, device fault, superseded,
   lost, and a security check failed (the AP's handshake contradicts its
   beacon).
 
@@ -285,8 +293,9 @@ wifi (CLI) ─┐  session (taskbar, join sheet) ─┐  Settings (Wi-Fi pane) �
   has left, with no event); `Radio{on}`; `Country`; `PowerSave`; `Signal`;
   `Thresholds`.
 - Events to the attached port: `ScanDone`, `AuthStart{join, bssid}`,
-  `AuthRx{join}`, `Associated{join, bssid}`, `JoinFailed{join, stage,
-  status}`, `EapolRx{join}`, `PortAuthorized{join}` (offloaded handshakes),
+  `AuthRx{join}`, `Associated{join, bssid, request}` (the elements the
+  association request carried, empty where the radio cannot say),
+  `JoinFailed{join, stage, status}`, `EapolRx{join}`, `PortAuthorized{join}` (offloaded handshakes),
   `Disassociated{join, reason, by_peer}`, `Signal`, `RadioChanged`,
   `DeviceFault`. Bounded and small; scan results are pulled, never pushed, so
   a scan cannot flood a port.
@@ -580,8 +589,11 @@ the reason on standard error.
   else before the port opens, data beyond the frames held for the stack
   dropped so events behind it arrive. Station operations: escan (v1, or v2
   where `scan_ver` answers) into the BSS table, each result checked against
-  its own lengths; joins open, PSK, PSK-SHA256 and SAE (`wpaie` the host's
-  RSNE alone, so no `JOIN_ELEMENTS` and SAE by H&P; `wpa_auth`, `auth`, `wsec`, then `mfp`; `sup_wpa` off; `join`); host
+  its own lengths; joins open, PSK, PSK-SHA256 and SAE (`wpa_auth`, `auth`,
+  `wsec`, then `mfp`; `sup_wpa` off; `wpaie`, which describes those settings
+  and so follows them, the host's RSNE alone, so no `JOIN_ELEMENTS` and SAE by
+  H&P; `join`), each reported with what `assoc_req_ies` says its request
+  carried; host
   SAE relayed through `mgmt_frame`, event 188 and `auth_status` where `cap`
   names `sae_ext` (token by token); keys after every earlier EAPOL frame has
   gone, erased once sent; RSSI thresholds, country (the world setting
@@ -601,7 +613,8 @@ the reason on standard error.
   `wlanchan-v1` with the real authenticator and SAE responder and PMK caches;
   the engine's end-to-end tests and the QEMU driver run against the one model.
 - QEMU: the fixture driver (`tests/integration/wlansim_program`) is planted at
-  virtio-net's store path in the Wi-Fi image, so the one match binds it, and
+  virtio-net's store path in the Wi-Fi image, so the one match binds it, under
+  the empty `network.conf` that leaves its addressing automatic, and
   presents that radio, with a WPA2 network on 2.4 GHz and a WPA3 (H2E) network
   on 5 GHz whose LAN is the device's wire to the harness's DHCP peer. The
   console script signs in, scans with `wifi`, joins the WPA2 network with its
@@ -640,7 +653,8 @@ the reason on standard error.
 | Compromised firmware blob | pinned SHA-256 at fetch and at load; the radio sits behind the SDIO host; the line quiesce bounds a wedged device |
 
 Audit events (`wland`, 43 000–43 999): device bound, join requested/refused,
-connected, disconnected (reason), credential failure, forget, policy applied,
+connected, disconnected (reason), an RSNE the radio wrote for itself,
+credential failure, forget, policy applied,
 request refused (caller, operation).
 
 ## 12. Bounds (fixed, validation)

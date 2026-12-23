@@ -101,7 +101,7 @@ pub const MAX_DEVICE_CHANNELS: usize = 64;
 pub const MAX_BSS_IES: usize = 2304;
 /// Information-element bytes a join adds to its association request.
 pub const MAX_JOIN_IES: usize = 256;
-/// Information-element bytes an association response is reported with.
+/// Information-element bytes an association request is reported with.
 pub const MAX_ASSOC_IES: usize = 512;
 /// An EAPOL frame's bytes.
 pub const MAX_EAPOL: usize = 2048;
@@ -1513,8 +1513,11 @@ pub enum WlanEvent<'a> {
         join: u32,
         /// The AP.
         bssid: MacAddress,
-        /// The association response's elements.
-        ies: &'a [u8],
+        /// The elements the association request carried: a radio may send
+        /// others than the join named, and the AP holds the station to what
+        /// was sent. Empty where the radio cannot say; past the last element
+        /// may come bytes that are none.
+        request: &'a [u8],
     },
     /// The join failed.
     JoinFailed {
@@ -1525,7 +1528,9 @@ pub enum WlanEvent<'a> {
         /// The 802.11 status code, or 0.
         status: u16,
     },
-    /// An EAPOL frame from the AP.
+    /// An EAPOL frame from the AP. The first may come before
+    /// [`Self::Associated`]: a radio's frames and its events take separate
+    /// paths.
     EapolRx {
         /// The join.
         join: u32,
@@ -1607,11 +1612,15 @@ impl WlanEvent<'_> {
                 w.u32(*join)?;
                 put_bounded(&mut w, body, MAX_SAE_BODY)?;
             }
-            Self::Associated { join, bssid, ies } => {
+            Self::Associated {
+                join,
+                bssid,
+                request,
+            } => {
                 w.u16(event::ASSOCIATED)?;
                 w.u32(*join)?;
                 put_mac(&mut w, *bssid)?;
-                put_bounded(&mut w, ies, MAX_ASSOC_IES)?;
+                put_bounded(&mut w, request, MAX_ASSOC_IES)?;
             }
             Self::JoinFailed {
                 join,
@@ -1689,7 +1698,7 @@ impl WlanEvent<'_> {
             event::ASSOCIATED => WlanEvent::Associated {
                 join: r.u32()?,
                 bssid: mac(&mut r)?,
-                ies: bounded(&mut r, MAX_ASSOC_IES)?,
+                request: bounded(&mut r, MAX_ASSOC_IES)?,
             },
             event::JOIN_FAILED => WlanEvent::JoinFailed {
                 join: r.u32()?,

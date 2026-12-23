@@ -221,16 +221,23 @@ impl Rsne {
         &self.pmkids[..usize::from(self.pmkid_count)]
     }
 
-    /// Whether the AP can protect management frames.
+    /// Whether its sender can protect management frames.
     #[must_use]
     pub const fn mfp_capable(&self) -> bool {
         self.capabilities & CAP_MFPC != 0
     }
 
-    /// Whether the AP requires management-frame protection.
+    /// Whether its sender requires management-frame protection.
     #[must_use]
     pub const fn mfp_required(&self) -> bool {
         self.capabilities & CAP_MFPR != 0
+    }
+
+    /// The cipher broadcast management frames are protected with, BIP-CMAC-128
+    /// where the element names none; [`None`] for one outside the vocabulary.
+    fn management_cipher(&self) -> Option<Cipher> {
+        self.group_mgmt
+            .map_or(Some(Cipher::BipCmac128), Suite::cipher)
     }
 
     fn offers_cipher(&self, cipher: Cipher) -> bool {
@@ -334,6 +341,31 @@ pub struct Negotiated {
     pub sae_pwe: Option<SaePwe>,
 }
 
+impl Negotiated {
+    /// What the join is once its association request has carried the station
+    /// RSNE `sent`: this, but unprotected where protection was only offered
+    /// and `sent` does not offer it, since the AP goes by the request.
+    /// [`None`] where `sent` asks for anything else.
+    #[must_use]
+    pub fn as_sent(self, sent: &Rsne) -> Option<Self> {
+        let suites = sent.group.cipher() == Some(self.group)
+            && matches!(sent.pairwise(), [suite] if suite.cipher() == Some(self.pairwise))
+            && matches!(sent.akms(), [suite] if suite.akm() == Some(self.akm));
+        if !suites {
+            return None;
+        }
+        if sent.mfp_capable() {
+            return (self.mfp == Mfp::Disabled || sent.management_cipher() == self.group_mgmt)
+                .then_some(self);
+        }
+        (self.mfp != Mfp::Required).then_some(Self {
+            group_mgmt: None,
+            mfp: Mfp::Disabled,
+            ..self
+        })
+    }
+}
+
 /// Why a BSS's security could not be joined.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Refusal {
@@ -384,8 +416,7 @@ pub fn negotiate(
         .ok_or(Refusal::NoCommonPairwise)?;
     let local_mfp = local.features.contains(DeviceFeatures::MFP);
     let group_mgmt = rsne
-        .group_mgmt
-        .map_or(Some(Cipher::BipCmac128), Suite::cipher)
+        .management_cipher()
         .filter(|cipher| cipher.is_management() && local.ciphers.contains(*cipher));
     let sae = rsne.offers_akm(Akm::Sae)
         && local.sae()

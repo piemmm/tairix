@@ -1,88 +1,47 @@
 //! QEMU `SiFive` Test (`sifive_test`) finisher helper.
 //!
 //! The `qemu-system-riscv64 -M virt` board exposes a `SiFive` Test
-//! device at MMIO base [`SIFIVE_TEST_BASE`]. Writing a 32-bit finisher
-//! word there terminates the guest:
-//!
-//! * [`FINISHER_PASS`] makes QEMU exit the host process with status `0`.
-//! * A failure word — [`FINISHER_FAIL`] in the low half with a caller
-//!   code in the high half (see [`fail_word`]) — makes QEMU exit with
-//!   that code.
-//!
-//! Zero is therefore this board's *success* status, which is why a
-//! failure code is a [`NonZeroU16`]: a zero-coded failure would exit
-//! QEMU with status `0` and the runner would read the failing run as a
-//! pass. The host keeps eight bits of that status, so [`fail_word`]
-//! saturates a code above them rather than let 256 exit as a pass.
-//!
-//! The host-side [`tairix_qemu`][crate-runner] crate decodes that status
-//! back into Pass/Fail (zero ⇒ Pass on this board, unlike x86_64's
-//! `isa-debug-exit` where success is a *non-zero* status). The constants
-//! here therefore must stay in sync with `tools/qemu/src/riscv64.rs` —
-//! they are duplicated as a small set of `const`s on each side rather
-//! than shared through a common crate so the kernel side of the contract
-//! has zero dependencies beyond `core`. The `constants_match_runner`
-//! unit test is that tie-down.
-//!
-//! [crate-runner]: ../../../tools/qemu/src/riscv64.rs
+//! device at MMIO base [`SIFIVE_TEST_BASE`]. Writing it a 32-bit
+//! [`status_word`] ends the guest and QEMU's process with the status the
+//! word carries: `PASS_STATUS` from `exit_success`, and `fail_status` of the
+//! code from `exit_failure`, both of [`tairix_arch_api::qemu_exit`].
 
-use core::num::NonZeroU16;
-
-/// MMIO base address of the `virt` board's `SiFive` Test device. Must
-/// match `tairix_qemu::riscv64::SIFIVE_TEST_BASE`.
+/// MMIO base address of the `virt` board's `SiFive` Test device.
 pub const SIFIVE_TEST_BASE: u64 = 0x10_0000;
 
-/// Finisher word reported on a successful test. QEMU exits the host
-/// process with status `0`. Must match
-/// `tairix_qemu::riscv64::FINISHER_PASS`.
-pub const FINISHER_PASS: u32 = 0x5555;
+/// Low half of a finisher word that carries an exit status. The device names
+/// it a failure; the word it names a pass exits with status `0`, which is no
+/// evidence of one.
+pub const FINISHER_STATUS: u32 = 0x3333;
 
-/// Low half of every failure finisher word. The high 16 bits carry the
-/// caller's exit code (see [`fail_word`]). Must match
-/// `tairix_qemu::riscv64::FINISHER_FAIL`.
-pub const FINISHER_FAIL: u32 = 0x3333;
-
-/// Build the failure finisher word for `code`.
-///
-/// The `SiFive` Test device interprets a write whose low 16 bits equal
-/// [`FINISHER_FAIL`] as "exit the host process with the status carried in
-/// the high 16 bits", and the host keeps the low eight bits of that
-/// status. A code past them is carried as their top, so no failure word
-/// encodes the zero status the runner reads as a pass. Keeping the
-/// encoding in a pure function lets the host tests pin it without a
-/// riscv64 target.
+/// The finisher word that ends QEMU with `status`, which the device takes from
+/// the high sixteen bits.
 #[must_use]
-pub const fn fail_word(code: NonZeroU16) -> u32 {
-    let status = if code.get() > u8::MAX as u16 {
-        u8::MAX as u16
-    } else {
-        code.get()
-    };
-    ((status as u32) << 16) | FINISHER_FAIL
+pub const fn status_word(status: u8) -> u32 {
+    ((status as u32) << 16) | FINISHER_STATUS
 }
 
 /// Tell QEMU the test passed and **never return**.
 ///
-/// Writes [`FINISHER_PASS`] to the `SiFive` Test device, then parks the
-/// hart in a `wfi` loop. The park is unreachable under QEMU (the write
+/// The `wfi` park after the write is unreachable under QEMU (the write
 /// terminates the process) but is the correct conservative behaviour on
 /// hardware without the device.
 #[cfg(all(target_arch = "riscv64", target_os = "none"))]
 pub fn exit_success() -> ! {
-    // SAFETY: `FINISHER_PASS` to `SIFIVE_TEST_BASE` is the documented
+    // SAFETY: a finisher word to `SIFIVE_TEST_BASE` is the documented
     // QEMU `virt` contract; the `wfi` park afterwards is unreachable on
     // QEMU but is a defence-in-depth termination path on bare metal.
-    unsafe { write_finisher(FINISHER_PASS) };
+    unsafe { write_finisher(status_word(tairix_arch_api::qemu_exit::PASS_STATUS)) };
     park_forever();
 }
 
 /// Tell QEMU the test failed with `code` and **never return**.
 ///
-/// See [`exit_success`]; this differs only in writing [`fail_word`]`(code)`.
+/// See [`exit_success`]; this differs only in the status.
 #[cfg(all(target_arch = "riscv64", target_os = "none"))]
-pub fn exit_failure(code: NonZeroU16) -> ! {
+pub fn exit_failure(code: core::num::NonZeroU16) -> ! {
     // SAFETY: identical to `exit_success`; see that function.
-    unsafe { write_finisher(fail_word(code)) };
+    unsafe { write_finisher(status_word(tairix_arch_api::qemu_exit::fail_status(code))) };
     park_forever();
 }
 
@@ -114,39 +73,11 @@ fn park_forever() -> ! {
 mod tests {
     use super::*;
 
+    /// The encoding QEMU's `sifive_test` device decodes.
     #[test]
-    fn constants_match_runner() {
-        // The host runner's values live in `tools/qemu/src/riscv64.rs`;
-        // this is the tie-down for the duplicated pair.
-        assert_eq!(SIFIVE_TEST_BASE, 0x10_0000);
-        assert_eq!(FINISHER_PASS, 0x5555);
-        assert_eq!(FINISHER_FAIL, 0x3333);
-    }
-
-    #[test]
-    fn fail_word_packs_code_into_high_half() {
-        // `(code << 16) | FINISHER_FAIL` — the encoding QEMU's
-        // `sifive_test` device decodes into the host-process exit code.
-        assert_eq!(fail_word(NonZeroU16::MIN), (1 << 16) | 0x3333);
-        assert_eq!(fail_word(NonZeroU16::new(42).unwrap()), (42 << 16) | 0x3333);
-        assert_eq!(fail_word(NonZeroU16::new(255).unwrap()), 0x00FF_3333);
-        assert_eq!(fail_word(NonZeroU16::MAX), 0x00FF_3333);
-    }
-
-    /// The host keeps the low eight bits of the status in the high half, and
-    /// the runner reads `0` as a pass. Regression: code 256 put `0x0100` on
-    /// the bus and exited with the pass status.
-    #[test]
-    fn no_reportable_code_exits_with_the_pass_status() {
-        for raw in 1..=u16::MAX {
-            let word = fail_word(NonZeroU16::new(raw).unwrap());
-            assert_eq!(word & 0xFFFF, FINISHER_FAIL);
-            assert_ne!(
-                (word >> 16) & 0xFF,
-                0,
-                "code {raw} would exit QEMU with status 0"
-            );
-            assert_eq!(word >> 16, u32::from(raw).min(0xFF));
-        }
+    fn a_status_word_carries_its_status_in_the_high_half() {
+        assert_eq!(status_word(1), 0x0001_3333);
+        assert_eq!(status_word(42), 0x002A_3333);
+        assert_eq!(status_word(u8::MAX), 0x00FF_3333);
     }
 }

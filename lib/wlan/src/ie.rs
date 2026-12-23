@@ -143,6 +143,15 @@ impl<'a> Iterator for Elements<'a> {
     }
 }
 
+/// The first element `id` of the list `bytes`, as far as the list is well
+/// formed.
+#[must_use]
+pub fn first(bytes: &[u8], id: u8) -> Option<Element<'_>> {
+    elements(bytes)
+        .map_while(Result::ok)
+        .find(|element| element.id == id)
+}
+
 /// Append the element `id` with `body` to `out`.
 ///
 /// # Errors

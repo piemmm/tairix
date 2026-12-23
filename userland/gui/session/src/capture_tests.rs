@@ -29,6 +29,7 @@ use crate::keep::{scratch_path, PNG_ENDING};
 use crate::menu::{ChainAnswer, ChainOutcome};
 use crate::shell::{DesktopShell, ShellOutcome};
 use crate::tests::{compositor, moved, shell, shell_audited, PRIMARY_PRESS, PRIMARY_RELEASE};
+use crate::tip::TipSource;
 use tairix_controls::AuthorityState;
 
 /// Counts the events of one id it is handed.
@@ -720,11 +721,11 @@ fn an_applications_tooltip_is_shown_in_a_still() {
     );
     let region = crate::shell::tip_region(Rect::new(0, 0, 200, 100)).expect("a region");
     assert!(
-        !shell.declare_tooltip(window, region, "Explains it", &comp),
+        !shell.declare_tooltip(TipSource::Window(window), region, "Explains it", &comp),
         "nothing shows until the pointer rests"
     );
     shell.tooltip_pointer(Point::new(150, 150), 0, &comp);
-    assert!(shell.tooltip_tick(10 * NANOS_PER_SEC_U64));
+    assert!(shell.tooltip_tick(10 * NANOS_PER_SEC_U64, &comp));
     shell.present_tooltip(&mut comp);
     let tip: Vec<WindowId> = shell.floating_windows().collect();
     assert_eq!(tip.len(), 1, "the tip's plate");

@@ -292,12 +292,10 @@ Key facts for the next worker:
 
 ### D5 — DHCPv4 reaches real hardware: the shipped image default `[x]`
 
-D1–D4c proved the engines and the three QEMU verticals, but every shipped
-image still shipped the canonical **empty** `network.conf` ("no managed
-interfaces beyond loopback"), so a booted machine ran the DHCP client on
-nothing. With the Pi 4B's on-board NIC now driven (`plans/NETWORK.md` N14),
-the flashable Raspberry Pi image ships an addressing default that actually
-exercises it.
+The flashable Raspberry Pi image ships a `network.conf` naming the board's
+on-board NIC and addressing it by DHCPv4 and SLAAC. A NIC no entry names — the
+radio, a USB adapter, any NIC of an image shipping the empty document — is
+addressed the same way (`plans/NETWORK.md` §6.1).
 
 Key facts for the next worker:
 - **The document** is composed by `tools/xtask`
@@ -311,11 +309,10 @@ Key facts for the next worker:
   `interface_configs_from_config` refuses an `ethernet` interface carrying
   neither `match.mac` nor `match.node` rather than guessing, and
   `plans/NETWORK.md` §6.1 binds an alias to hardware "by stable identity,
-  never discovery order". A board-neutral default is therefore impossible; the
-  default is a property of the *image*, which is why the composed document is
+  never discovery order". A board-neutral *name* is therefore impossible; it
+  is a property of the *image*, which is why the composed document is
   a `build_rpi_image` argument rather than a hard-coded empty one. The
-  low-level `tools/mkimage` CLI, which plants no NIC driver, still ships the
-  empty document.
+  low-level `tools/mkimage` CLI ships the empty document.
 - **It is planted on the read-only `/System` volume**, at the volume-relative
   path `SystemConfigFile::volume_path` names — the one location `devmgr`'s
   pre-unlock store read resolves. Planting it on the writable root through
@@ -348,17 +345,15 @@ desk.
 Key facts for the next worker:
 - **The shipped `network.conf` declares two interfaces, one per NIC the image
   can meet:** `wan` by `match.node` (the GENET aperture, D5) and `vwan` by
-  `match.mac`. Exactly one is ever discovered, and the other is never
-  configured — `netstack` answers `NotFound` for an interface whose hardware
-  is absent and `devmgr` retries, which is the ordinary treatment of an
-  unbound node. A MAC rather than a location identifies `vwan` because the
+  `match.mac`. Exactly one is ever discovered, and `devmgr` never offers the
+  other's. A MAC rather than a location identifies `vwan` because the
   virtio-mmio slot a NIC lands in moves with the number of other virtio
   devices the session attaches, while the MAC is the runner's to fix.
 - **One constant is the whole interlock**: `image_drivers::VIRT_SESSION_NIC_MAC`
   is read by the runner that creates the device *and* by the builder that
   writes the document binding it. A second copy would let a session boot a NIC
-  no managed interface claims, which is the silent no-network failure this
-  shape removes. The driver store ships the virtio-net bundle beside the GENET
+  under a name the document does not give it. The driver store ships the
+  virtio-net bundle beside the GENET
   one for the same reason it ships the virtio keyboard beside the USB HID one.
 - **The QEMU user-mode netdev must name *both* address families.** QEMU
   defaults `ipv4`/`ipv6` on only while neither is mentioned; naming one

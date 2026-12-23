@@ -6641,6 +6641,117 @@ fn readout_expands_on_hover_and_collapses_off() {
     );
 }
 
+/// A bar with every surface the pointer resting on it opens: a two-window
+/// slot, the network signal and the capsule, beside the signals whose panels a
+/// press opens.
+fn hovering_bar() -> Taskbar {
+    let mut bar = bottom_bar();
+    for id in 1..=2 {
+        bar.tasks_mut().add(TaskId(id), format!("Window {id}"));
+    }
+    bar.set_apps(
+        alloc::vec![app("Terminal").with_windows(alloc::vec![TaskId(1), TaskId(2)])],
+        Scale::ONE,
+    );
+    let _ = bar.set_sound(crate::sound::tests::speakers(-600, false, true), Scale::ONE);
+    let _ = bar.set_wifi(Some(crate::wifi::tests::joined()), Scale::ONE);
+    bar
+}
+
+/// Where the pointer rests to open each of the bar's hover surfaces.
+fn hover_points(bar: &Taskbar) -> [Point; 3] {
+    let layout = bar.layout(Scale::ONE);
+    [
+        centre_of(layout.apps[0]),
+        centre_of(layout.notifications[0]),
+        centre_of(layout.switchboard),
+    ]
+}
+
+/// Which hover surfaces are up: the window picker, the network readout, the
+/// capsule's readout.
+fn hovered_open(bar: &Taskbar) -> [bool; 3] {
+    [
+        bar.picker().is_open(),
+        bar.network_readout_layout(Scale::ONE).is_some(),
+        bar.tray_readout_layout(Scale::ONE).is_some(),
+    ]
+}
+
+/// A popup is what the user asked for and a hover surface is not, and both
+/// hang from the bar: whichever hover surface is up goes as any of the three
+/// popups opens, and none comes back until the popup has gone.
+#[test]
+fn no_hover_surface_stands_beside_an_open_popup() {
+    type Opens = fn(&mut Taskbar);
+    let popups: [(&str, Opens); 3] = [
+        ("library", |bar| {
+            let _ = bar.toggle_library(NOW_NS, Scale::ONE);
+        }),
+        ("volume", |bar| assert!(bar.open_sound(Scale::ONE))),
+        ("wi-fi", |bar| {
+            assert_ne!(bar.open_wifi(Scale::ONE), crate::wifi::Opened::No);
+        }),
+    ];
+    for (popup, open) in popups {
+        for hovered in 0..3 {
+            let mut bar = hovering_bar();
+            let mut input = TaskbarInput::new();
+            let points = hover_points(&bar);
+            if hovered == 0 {
+                dwell_on(&mut input, &mut bar, points[hovered]);
+            } else {
+                let _ = moved_at(&mut input, &mut bar, points[hovered], NOW_NS);
+            }
+            let mut only = [false; 3];
+            only[hovered] = true;
+            assert_eq!(hovered_open(&bar), only, "{popup}: the hover opened it");
+
+            open(&mut bar);
+            assert!(bar.modal_open());
+            assert_eq!(hovered_open(&bar), [false; 3], "{popup} opened over it");
+            for (step, &at) in points.iter().enumerate() {
+                let at_ns = NOW_NS + PICKER_OPEN_DELAY_NS * (3 * step as u64 + 2);
+                let _ = moved_at(&mut input, &mut bar, at, at_ns);
+                assert_eq!(
+                    input.tick(&mut bar, at_ns + PICKER_OPEN_DELAY_NS),
+                    TaskbarResponse::Ignored,
+                    "{popup}: no picker is asked for"
+                );
+                assert_eq!(hovered_open(&bar), [false; 3], "{popup}: hover {step}");
+            }
+
+            let _ = press_key(&mut input, &mut bar, Key::Named(NamedKey::Escape));
+            assert!(!bar.modal_open(), "{popup} closed");
+            assert_eq!(hovered_open(&bar), [false; 3]);
+            let _ = moved_at(
+                &mut input,
+                &mut bar,
+                points[1],
+                NOW_NS + PICKER_OPEN_DELAY_NS * 20,
+            );
+            assert_eq!(hovered_open(&bar), [false, true, false], "{popup} gone");
+        }
+    }
+}
+
+/// A dwell armed before a popup opened under a hand that never moved does not
+/// put a picker up over it.
+#[test]
+fn a_dwell_a_popup_opened_over_asks_for_no_picker() {
+    let mut bar = hovering_bar();
+    let mut input = TaskbarInput::new();
+    let slot = hover_points(&bar)[0];
+    let _ = moved_at(&mut input, &mut bar, slot, NOW_NS);
+    assert_eq!(input.dwelling_app(), Some(0));
+    let _ = bar.toggle_library(NOW_NS, Scale::ONE);
+    assert_eq!(
+        input.tick(&mut bar, NOW_NS + PICKER_OPEN_DELAY_NS),
+        TaskbarResponse::Ignored
+    );
+    assert!(!bar.picker().is_open());
+}
+
 #[test]
 fn readout_opens_outward_on_every_edge_and_stays_on_screen() {
     for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {

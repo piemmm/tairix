@@ -55,8 +55,9 @@ pub const SERVER_RATE_LIMITED: EventId = EventId(23_008);
 /// re-validation. Nothing was applied.
 pub const EVALUATION_FAILED: EventId = EventId(23_009);
 
-/// A request could not be sent — no address for the configured server, or the
-/// socket refused it. The engine's response timeout schedules the retry; no
+/// A request could not be sent: the server's name led to no address, recorded
+/// with the lookup's reason, or the network stack refused it, recorded with
+/// the error. The engine's response timeout schedules the retry; no
 /// packet left the machine.
 pub const QUERY_NOT_SENT: EventId = EventId(23_010);
 

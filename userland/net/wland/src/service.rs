@@ -111,6 +111,10 @@ pub struct Watched {
 /// floods its port cannot hold the service.
 pub const EVENT_PORT_DEPTH: usize = 32;
 
+/// The octets of an RSN element a record carries: a station's own is 44 at
+/// most, and one that is longer is recorded as far as this.
+const RSNE_RECORDED: usize = 64;
+
 /// Whether the store has been read.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum StoreState {
@@ -853,33 +857,22 @@ impl<L: Sink, R: Rng> Wland<L, R> {
                     flag("requested", requested),
                 ],
             ),
-            StationEvent::Wpa3Only { network } => {
-                // A join to remember carries it to the store.
-                if let Some(adhoc) = self.radios[at]
-                    .adhoc
-                    .as_mut()
-                    .filter(|adhoc| *adhoc.profile.network() == network)
-                {
-                    adhoc.profile.wpa3_only = true;
-                }
-                // Every handshake with the network says so again.
-                let Some(profile) = self
-                    .known
-                    .get_mut(&network)
-                    .filter(|profile| !profile.wpa3_only)
-                else {
-                    return;
-                };
-                profile.wpa3_only = true;
-                self.known_moved();
-                self.store_changed();
-                self.record(
-                    events::WPA3_ONLY,
-                    Level::Info,
-                    "wland: a network is WPA3 alone from now on",
-                    &[ssid_field(&network)],
-                );
-            }
+            StationEvent::Wpa3Only { network } => self.transition_ended(at, network),
+            StationEvent::RequestRewritten {
+                network,
+                asked,
+                sent,
+            } => self.record(
+                events::REQUEST_REWRITTEN,
+                Level::Info,
+                "wland: a radio asked to associate with an RSN element of its own",
+                &[
+                    iface_field(&iface),
+                    ssid_field(&network),
+                    rsne_field("asked", &asked),
+                    rsne_field("sent", &sent),
+                ],
+            ),
             StationEvent::DeviceFault { code } => self.record(
                 events::DEVICE_FAULT,
                 Level::Error,
@@ -893,6 +886,36 @@ impl<L: Sink, R: Rng> Wland<L, R> {
                 &[iface_field(&iface), error(errno)],
             ),
         }
+    }
+
+    /// `network`'s access points, joined on the radio at `at`, ended WPA3
+    /// transition.
+    fn transition_ended(&mut self, at: usize, network: NetworkKey) {
+        // A join to remember carries it to the store.
+        if let Some(adhoc) = self.radios[at]
+            .adhoc
+            .as_mut()
+            .filter(|adhoc| *adhoc.profile.network() == network)
+        {
+            adhoc.profile.wpa3_only = true;
+        }
+        // Every handshake with the network says so again.
+        let Some(profile) = self
+            .known
+            .get_mut(&network)
+            .filter(|profile| !profile.wpa3_only)
+        else {
+            return;
+        };
+        profile.wpa3_only = true;
+        self.known_moved();
+        self.store_changed();
+        self.record(
+            events::WPA3_ONLY,
+            Level::Info,
+            "wland: a network is WPA3 alone from now on",
+            &[ssid_field(&network)],
+        );
     }
 
     fn join_failed(&self, iface: &IfName, network: &NetworkKey, failure: JoinFailure, code: u16) {
@@ -1452,6 +1475,14 @@ fn ssid_field(network: &NetworkKey) -> Field<'_> {
     Field {
         key: "ssid",
         value: FieldValue::Bytes(network.ssid.as_bytes()),
+    }
+}
+
+/// `rsne`, whole for any element a station sends.
+fn rsne_field<'a>(key: &'static str, rsne: &'a [u8]) -> Field<'a> {
+    Field {
+        key,
+        value: FieldValue::Bytes(&rsne[..rsne.len().min(RSNE_RECORDED)]),
     }
 }
 

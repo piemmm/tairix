@@ -993,10 +993,9 @@ pub fn dhcp_net_store_files(
 }
 
 /// The store files the Wi-Fi vertical's disk plants (`plans/WIRELESS.md`
-/// W11): the shared [`app_store_files`] set plus the planted `network.conf`
-/// (the per-arch `tairix_test_netstack_wire::WIFI_NETWORK_CONF_*`) binding
-/// the radio at the NIC's bus location as a wireless interface addressed by
-/// DHCPv4. Memoised per arch.
+/// W11): the shared [`app_store_files`] set plus the **empty** `network.conf`
+/// an image ships where it can name no NIC, so the radio joins on what an
+/// undeclared interface is given. Memoised per arch.
 ///
 /// # Errors
 ///
@@ -1011,12 +1010,8 @@ pub fn wifi_net_store_files(
     FILES[memo_slot(arch, profile)]
         .get_or_init(|| {
             let mut files = app_store_files(ctx, arch, profile)?.to_vec();
-            let conf = match arch {
-                PieArch::X86_64 => tairix_test_netstack_wire::WIFI_NETWORK_CONF_X86_64,
-                PieArch::Riscv64 => tairix_test_netstack_wire::WIFI_NETWORK_CONF_RISCV64,
-                PieArch::Aarch64 => tairix_test_netstack_wire::WIFI_NETWORK_CONF_AARCH64,
-            };
-            files.push(planted_config(SystemConfigFile::Network, conf));
+            let conf = tairix_netconfig::NetworkConfig::default().render();
+            files.push(planted_config(SystemConfigFile::Network, &conf));
             Ok(files)
         })
         .as_ref()

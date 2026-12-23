@@ -41,6 +41,7 @@ mod program {
     use tairix_abi::{Errno, InputMode, TerminalSize, NANOS_PER_SEC_U64};
     use tairix_help::BundleHelp;
     use tairix_net::IpAddr;
+    use tairix_resolver::TargetFailure;
     use tairix_rt::io::{write_stderr_line, Stderr, Stdout};
     use tairix_rt::keys::{KeyRelay, Keys};
     use tairix_rt::{PrivatePort, WaitSet};
@@ -204,13 +205,9 @@ mod program {
             host: &str,
             port: u16,
             family: Option<NetAddrFamily>,
-        ) -> Option<Endpoint> {
-            // The literal-first, family-preference policy is shared, so
-            // `telnet` and `ping` cannot disagree about what a host operand
-            // means. A literal needs no query, which is what makes
-            // `telnet <address>` work with no resolver configured.
+        ) -> Result<Endpoint, TargetFailure> {
             let address = tairix_resolver::host_address(host, family)?;
-            Some(endpoint_for(address, port))
+            Ok(endpoint_for(address, port))
         }
 
         fn connect(&mut self, endpoint: Endpoint) -> Result<(), Errno> {
@@ -447,8 +444,8 @@ mod program {
             _host: &str,
             _port: u16,
             _family: Option<NetAddrFamily>,
-        ) -> Option<Endpoint> {
-            None
+        ) -> Result<Endpoint, TargetFailure> {
+            Err(TargetFailure::Unknown)
         }
 
         fn connect(&mut self, _endpoint: Endpoint) -> Result<(), Errno> {

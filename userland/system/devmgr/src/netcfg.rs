@@ -22,7 +22,7 @@ use alloc::collections::BTreeSet;
 
 use tairix_abi::net_ipc::{NetBondConfigMsg, NetInterfaceConfigMsg, NetworkSettings, IF_NAME_LEN};
 use tairix_log::{log as log_event, Event, Field, FieldValue, Level, Sink};
-use tairix_netconfig::InterfaceConfigPlan;
+use tairix_netconfig::{automatic_config, InterfaceConfigPlan};
 
 use crate::events;
 use crate::netbind::{BoundNic, NetBindState, NetstackBind};
@@ -181,7 +181,11 @@ pub struct NetIfConfigState {
     delivered_bonds: BTreeSet<[u8; IF_NAME_LEN]>,
     refused: BTreeSet<[u8; IF_NAME_LEN]>,
     refused_bonds: BTreeSet<[u8; IF_NAME_LEN]>,
-    nics_seen: usize,
+    /// The device node of every NIC the stack holds a configuration for: one
+    /// the document stops declaring keeps what it has until the next boot.
+    configured: BTreeSet<u32>,
+    /// The device node of every NIC bound at the last pass.
+    nics_seen: BTreeSet<u32>,
     rejected_logged: bool,
 }
 
@@ -208,12 +212,15 @@ impl NetIfConfigState {
             .map_or(nic.alias, |msg| msg.alias)
     }
 
-    /// Forget every delivery, so each configuration is delivered again: a
-    /// stack that restarted holds none, and one that did not applies a repeat
-    /// as before.
+    /// Forget every delivery and refusal, so each configuration is delivered
+    /// again: a stack that restarted holds none and has refused nothing, and
+    /// one that did not applies a repeat as before.
     pub fn redeliver(&mut self) {
         self.delivered.clear();
         self.delivered_bonds.clear();
+        self.refused.clear();
+        self.refused_bonds.clear();
+        self.configured.clear();
     }
 
     /// Adopt what the source answered with this bump.
@@ -251,7 +258,8 @@ impl NetIfConfigState {
 }
 
 /// Deliver each managed interface's `network.conf` configuration to the
-/// network stack once the stack has what it names.
+/// network stack once the stack has what it names, and the automatic one to
+/// every NIC the document says nothing about.
 ///
 /// The plan is re-read through `source` at every reaction, exactly as the
 /// stack-wide policy is: the document on the writable root only becomes
@@ -264,7 +272,13 @@ impl NetIfConfigState {
 /// interface's once a NIC in `bound` is the one its selector names, a bond's
 /// once every member's configuration has landed, and a bond's own addressing
 /// once the bond is composed. So no interface the stack lacks is ever offered,
-/// and every refusal recorded is a real one.
+/// and every refusal recorded is a real one. A composition releases the
+/// members it no longer names, so what those were refused as members is
+/// offered once more behind it.
+///
+/// A NIC no declaration selects is addressed automatically under the name it
+/// was handed over with, unless the document gives that name to other
+/// hardware or the stack already holds a configuration for it.
 pub fn deliver_interface_configs(
     source: &mut dyn NetworkInterfaceConfigSource,
     state: &mut NetIfConfigState,
@@ -290,41 +304,33 @@ pub fn deliver_interface_configs(
         }
         state.rejected_logged = true;
     }
-    let nics = bound.nics().count();
+    let nics: BTreeSet<u32> = bound.nics().map(|nic| nic.device).collect();
     if nics != state.nics_seen {
+        state.configured.retain(|device| nics.contains(device));
         state.nics_seen = nics;
         state.refused.clear();
         state.refused_bonds.clear();
     }
 
-    for msg in plan.messages.iter().filter(|msg| !msg.names_by_alias()) {
-        if state.offerable(msg)
-            && bound
-                .nics()
-                .any(|nic| msg.selects(&nic.mac, nic.node_location))
-        {
-            state.offer_interface(msg, netstack, sink);
-        }
-    }
-    for bond in &plan.bonds {
-        let members_landed = bond
-            .members()
-            .iter()
-            .all(|member| state.delivered.contains(member));
-        if members_landed
-            && !state.delivered_bonds.contains(&bond.alias)
-            && !state.refused_bonds.contains(&bond.alias)
-        {
-            state.offer_bond(bond, netstack, sink);
-        }
+    state.offer_declared(&plan, bound, netstack, sink);
+    if state.offer_bonds(&plan, netstack, sink) {
+        state.refused.clear();
+        state.offer_declared(&plan, bound, netstack, sink);
     }
     for msg in plan.messages.iter().filter(|msg| msg.names_by_alias()) {
         if state.offerable(msg) && state.delivered_bonds.contains(&msg.alias) {
-            state.offer_interface(msg, netstack, sink);
+            state.offer_interface(msg, DECLARED, netstack, sink);
         }
     }
+    state.offer_automatic(&plan, bound, netstack, sink);
     state.plan = Some(plan);
 }
+
+/// What a delivered `network.conf` configuration is recorded as.
+const DECLARED: &str = "per-interface network configuration delivered";
+
+/// What a delivered automatic configuration is recorded as.
+const AUTOMATIC: &str = "undeclared interface configured automatically";
 
 impl NetIfConfigState {
     /// Whether `msg` is neither delivered nor refused as it stands.
@@ -332,19 +338,92 @@ impl NetIfConfigState {
         !self.delivered.contains(&msg.alias) && !self.refused.contains(&msg.alias)
     }
 
-    fn offer_interface(
+    /// Offer every configuration the document binds to hardware whose NIC is
+    /// bound.
+    fn offer_declared(
         &mut self,
-        msg: &NetInterfaceConfigMsg,
+        plan: &InterfaceConfigPlan,
+        bound: &NetBindState,
         netstack: &mut dyn NetstackBind,
         sink: &dyn Sink,
     ) {
-        let (id, level, message) = if netstack.apply_interface_config(msg).is_ok() {
+        for msg in plan.messages.iter().filter(|msg| !msg.names_by_alias()) {
+            if !self.offerable(msg) {
+                continue;
+            }
+            let selected = bound
+                .nics()
+                .find(|nic| msg.selects(&nic.mac, nic.node_location));
+            if let Some(nic) = selected {
+                if self.offer_interface(msg, DECLARED, netstack, sink) {
+                    self.configured.insert(nic.device);
+                }
+            }
+        }
+    }
+
+    /// Offer every bond whose members have all landed, answering whether the
+    /// stack composed one.
+    fn offer_bonds(
+        &mut self,
+        plan: &InterfaceConfigPlan,
+        netstack: &mut dyn NetstackBind,
+        sink: &dyn Sink,
+    ) -> bool {
+        let mut composed = false;
+        for bond in &plan.bonds {
+            let members_landed = bond
+                .members()
+                .iter()
+                .all(|member| self.delivered.contains(member));
+            if members_landed
+                && !self.delivered_bonds.contains(&bond.alias)
+                && !self.refused_bonds.contains(&bond.alias)
+            {
+                composed |= self.offer_bond(bond, netstack, sink);
+            }
+        }
+        composed
+    }
+
+    /// Offer the automatic configuration to every NIC the document leaves
+    /// alone.
+    fn offer_automatic(
+        &mut self,
+        plan: &InterfaceConfigPlan,
+        bound: &NetBindState,
+        netstack: &mut dyn NetstackBind,
+        sink: &dyn Sink,
+    ) {
+        for nic in bound.nics() {
+            let left_alone = !self.configured.contains(&nic.device)
+                && !self.refused.contains(&nic.alias)
+                && !plan.declares(&nic.alias)
+                && !plan
+                    .messages
+                    .iter()
+                    .any(|msg| msg.selects(&nic.mac, nic.node_location));
+            if left_alone
+                && self.offer_interface(&automatic_config(nic.alias), AUTOMATIC, netstack, sink)
+            {
+                self.configured.insert(nic.device);
+            }
+        }
+    }
+
+    /// Offer `msg`, recording the stack's answer and answering whether it was
+    /// accepted.
+    fn offer_interface(
+        &mut self,
+        msg: &NetInterfaceConfigMsg,
+        delivered: &'static str,
+        netstack: &mut dyn NetstackBind,
+        sink: &dyn Sink,
+    ) -> bool {
+        let accepted = netstack.apply_interface_config(msg).is_ok();
+        let (id, level, message) = if accepted {
             self.delivered.insert(msg.alias);
-            (
-                events::NETWORK_IFCONFIG_DELIVERED,
-                Level::Info,
-                "per-interface network configuration delivered",
-            )
+            (events::NETWORK_IFCONFIG_DELIVERED, Level::Info, delivered)
         } else {
             self.refused.insert(msg.alias);
             (
@@ -354,15 +433,19 @@ impl NetIfConfigState {
             )
         };
         audit_iface(sink, id, level, message, &msg.alias);
+        accepted
     }
 
+    /// Offer `bond`, recording the stack's answer and answering whether it was
+    /// composed.
     fn offer_bond(
         &mut self,
         bond: &NetBondConfigMsg,
         netstack: &mut dyn NetstackBind,
         sink: &dyn Sink,
-    ) {
-        let (id, level, message) = if netstack.apply_bond_config(bond).is_ok() {
+    ) -> bool {
+        let composed = netstack.apply_bond_config(bond).is_ok();
+        let (id, level, message) = if composed {
             self.delivered_bonds.insert(bond.alias);
             (
                 events::NETWORK_IFCONFIG_DELIVERED,
@@ -378,6 +461,7 @@ impl NetIfConfigState {
             )
         };
         audit_iface(sink, id, level, message, &bond.alias);
+        composed
     }
 }
 
@@ -822,11 +906,184 @@ mod tests {
 
         let two = bound(&[(WAN_MAC, 0), (LAN_MAC, 0)]);
         deliver_interface_configs(&mut source, &mut state, &two, &mut netstack, &sink);
-        assert_eq!(netstack.ifconfigs.borrow().len(), 2, "another NIC bound");
+        let offered = netstack.ifconfigs.borrow().clone();
+        assert_eq!(offered[1], a_config("wan", WAN_MAC), "another NIC bound");
         assert_eq!(
-            sink.ids().last(),
+            sink.ids().get(1),
             Some(&events::NETWORK_IFCONFIG_DELIVERED.0)
         );
+    }
+
+    /// A restarted stack has refused nothing, so what the old one refused is
+    /// offered to it.
+    #[test]
+    fn a_restarted_stack_is_offered_what_the_last_one_refused() {
+        let plan = InterfaceConfigPlan {
+            messages: alloc::vec![a_config("wan", WAN_MAC)],
+            bonds: Vec::new(),
+            rejected: Vec::new(),
+        };
+        let mut source = ScriptedIfSource::new(alloc::vec![Some(plan)]);
+        let mut state = NetIfConfigState::new();
+        let mut netstack = RecordingNetstack::with_ifconfig_results(alloc::vec![
+            Err(Errno::AlreadyExists),
+            Ok(())
+        ]);
+        let sink = RecordingSink::new();
+        let nics = bound(&[(WAN_MAC, 0)]);
+        deliver_interface_configs(&mut source, &mut state, &nics, &mut netstack, &sink);
+        state.redeliver();
+        deliver_interface_configs(&mut source, &mut state, &nics, &mut netstack, &sink);
+        assert_eq!(
+            sink.ids().as_slice(),
+            &[
+                events::NETWORK_IFCONFIG_DELIVERY_FAILED.0,
+                events::NETWORK_IFCONFIG_DELIVERED.0
+            ]
+        );
+    }
+
+    /// The plan `text` states, as the device manager reads one.
+    fn plan_of(text: &str) -> InterfaceConfigPlan {
+        InterfaceConfigPlan::of(&tairix_netconfig::NetworkConfig::parse(text).expect("parses"))
+    }
+
+    /// What each of `passes` offers the stack, in order, over the NICs in
+    /// `bound`.
+    fn offered(passes: &[Option<&str>], nics: &NetBindState) -> Vec<NetInterfaceConfigMsg> {
+        let mut source =
+            ScriptedIfSource::new(passes.iter().rev().map(|text| text.map(plan_of)).collect());
+        let mut state = NetIfConfigState::new();
+        let mut netstack = RecordingNetstack::new(Vec::new());
+        for _ in passes {
+            deliver_interface_configs(
+                &mut source,
+                &mut state,
+                nics,
+                &mut netstack,
+                &RecordingSink::new(),
+            );
+        }
+        netstack.ifconfigs.into_inner()
+    }
+
+    /// A NIC no document can name in advance — a radio on a bus with no
+    /// register window — is addressed all the same, once.
+    #[test]
+    fn a_nic_the_document_leaves_alone_is_configured_automatically_once() {
+        let nics = bound(&[(WAN_MAC, 0xfd58_0000), (LAN_MAC, 0)]);
+        let alias = nics
+            .nics()
+            .find(|nic| nic.mac == LAN_MAC)
+            .expect("bound")
+            .alias;
+        let text =
+            "wan.match.node 0xfd580000\nwan.ipv4.method static\nwan.ipv4.address 10.0.0.2/24\n";
+        let configs = offered(&[Some(text), Some(text), None], &nics);
+        assert_eq!(configs.len(), 2, "each NIC is offered one configuration");
+        assert_eq!(configs[0].match_node, Some(0xfd58_0000));
+        assert_eq!(configs[1], automatic_config(alias));
+    }
+
+    /// What the machine is to be is not known until a document is read, so
+    /// nothing is guessed at before.
+    #[test]
+    fn nothing_is_configured_automatically_before_a_document_is_read() {
+        let configs = offered(&[None, None], &bound(&[(WAN_MAC, 0)]));
+        assert!(configs.is_empty());
+    }
+
+    /// The document's word stands over the automatic configuration, and one it
+    /// withdraws leaves the interface as it is.
+    #[test]
+    fn a_declaration_replaces_the_automatic_configuration_and_its_removal_does_not_restore_it() {
+        let declared = "wan.match.mac 01:02:03:04:05:06\nwan.ipv4.method disabled\n";
+        let nics = bound(&[(WAN_MAC, 0)]);
+        let alias = nics.nics().next().expect("bound").alias;
+        let configs = offered(&[Some(""), Some(declared), Some("")], &nics);
+        assert_eq!(configs.len(), 2);
+        assert_eq!(configs[0], automatic_config(alias));
+        assert_eq!(configs[1].alias, iface_name("wan"));
+    }
+
+    /// The name a document gives other hardware is not this NIC's to be
+    /// configured under.
+    #[test]
+    fn a_nic_handed_over_under_a_name_the_document_gives_elsewhere_is_left_alone() {
+        let nics = bound(&[(WAN_MAC, 0)]);
+        let alias = nics.nics().next().expect("bound").alias;
+        let name = tairix_abi::net_ipc::if_name_str(&alias);
+        let elsewhere = alloc::format!("{name}.match.mac 02:00:00:00:00:09\n");
+        let configs = offered(&[Some(&elsewhere)], &nics);
+        assert!(configs.is_empty());
+    }
+
+    /// The stack refuses to address a bond's member, so what a former member
+    /// is given is offered again behind the composition that releases it.
+    #[test]
+    fn a_member_a_bond_releases_takes_its_new_configuration_at_once() {
+        /// Refuses to address `eth1` until a bond without it is composed.
+        struct Enrolled {
+            released: bool,
+            addressed: bool,
+        }
+        impl NetstackBind for Enrolled {
+            fn unbind_driver(&mut self, _channel: u32) -> Result<(), Errno> {
+                Ok(())
+            }
+            fn bind_driver(
+                &mut self,
+                _e: u64,
+                _iface: &[u8; IF_NAME_LEN],
+                _node_location: u64,
+                _channel: u32,
+            ) -> Result<tairix_abi::net_ipc::BoundDriver, Errno> {
+                Err(Errno::NotSupported)
+            }
+            fn apply_settings(&mut self, _settings: NetworkSettings) -> Result<(), Errno> {
+                Ok(())
+            }
+            fn apply_interface_config(
+                &mut self,
+                config: &NetInterfaceConfigMsg,
+            ) -> Result<(), Errno> {
+                let addressed = config.alias == iface_name("eth1")
+                    && config.ipv4 != tairix_abi::net_ipc::NetIpv4Config::Disabled;
+                if addressed && !self.released {
+                    return Err(Errno::PermissionDenied);
+                }
+                self.addressed |= addressed;
+                Ok(())
+            }
+            fn apply_bond_config(&mut self, config: &NetBondConfigMsg) -> Result<(), Errno> {
+                self.released = !config.members().contains(&iface_name("eth1"));
+                Ok(())
+            }
+        }
+        let nic = |at: u8| ([2, 0, 0, 0, 0, at], 0);
+        let nics = bound(&[nic(2), nic(3), nic(4)]);
+        let matches = "\
+eth0.match.mac 02:00:00:00:00:02
+eth1.match.mac 02:00:00:00:00:03
+eth2.match.mac 02:00:00:00:00:04
+bond0.kind bond
+";
+        let enrolled = alloc::format!("{matches}bond0.bond.members eth0,eth1\n");
+        let released = alloc::format!("{matches}bond0.bond.members eth0,eth2\n");
+        let mut source = ScriptedIfSource::new(alloc::vec![
+            Some(plan_of(&released)),
+            Some(plan_of(&enrolled))
+        ]);
+        let mut state = NetIfConfigState::new();
+        let mut netstack = Enrolled {
+            released: false,
+            addressed: false,
+        };
+        let sink = RecordingSink::new();
+        deliver_interface_configs(&mut source, &mut state, &nics, &mut netstack, &sink);
+        assert!(!netstack.addressed, "a member holds no address");
+        deliver_interface_configs(&mut source, &mut state, &nics, &mut netstack, &sink);
+        assert!(netstack.addressed);
     }
 
     #[test]

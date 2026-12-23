@@ -41,15 +41,25 @@ il suo indirizzo e la porta, e per un servizio web, il suo URL.
 
 La mappa viene letta tramite l'API di informazioni di sistema e il servizio di
 rilevamento, e i suoi host ricevono il nome dai server DNS configurati o
-quello che i dispositivi si danno da sé; non contatta mai direttamente un
-host, e viene riletta ogni pochi secondi finché la sua finestra è aperta.
-Raccoglie anche i servizi che i dispositivi annunciano sul collegamento locale
-— stampanti, condivisioni di file, lettori multimediali — e tiene ciascuno con
-l'host che lo offre. Gli indirizzi delle interfacce e le rotte richiedono
-`CAP_SYSINFO_GLOBAL`; gli indirizzi hardware e la cache dei vicini richiedono
-`CAP_SYSINFO_HW`; i servizi annunciati richiedono `CAP_NET_DISCOVER_ALL`; dare
-un nome agli host tramite DNS richiede `CAP_NET`. Senza una di esse, la mappa
-dice cosa non può mostrare e disegna il resto.
+quello che i dispositivi si danno da sé. Viene riletta ogni pochi secondi
+finché la sua finestra è aperta. Raccoglie anche i servizi che i dispositivi
+annunciano sul collegamento locale — stampanti, condivisioni di file, lettori
+multimediali — e tiene ciascuno con l'host che lo offre. Gli indirizzi delle
+interfacce e le rotte richiedono `CAP_SYSINFO_GLOBAL`; gli indirizzi hardware
+e la cache dei vicini richiedono `CAP_SYSINFO_HW`; i servizi annunciati
+richiedono `CAP_NET_DISCOVER_ALL`; dare un nome agli host tramite DNS richiede
+`CAP_NET`. Senza una di esse, la mappa dice cosa non può mostrare e disegna il
+resto.
+
+Finché la sua finestra è aperta, la mappa controlla anche quali host
+rispondono. Invia una richiesta di eco a ogni host che conosce e a ogni
+indirizzo di ogni piccola rete a cui questa macchina è collegata, e cerca
+servizi noti — web, condivisione di file, stampa, accesso remoto — su quelli
+che rispondono. Non sonda alcun host al di fuori delle reti a cui questa
+macchina è collegata, e interroga di nuovo ciascuno circa ogni cinque minuti.
+Scegliete *Probe Settings…* in uno dei suoi menu per cambiare: *Polite*,
+l'impostazione predefinita, è discreta; *Thorough* è più veloce e copre reti
+più grandi; *Off* non invia nulla. Il sondaggio richiede `CAP_NET_RAW`.
 
 Netmap si avvia dalla Libreria dei programmi del desktop o per nome da una
 shell, e richiede una sessione grafica attiva; senza di essa segnala il rifiuto

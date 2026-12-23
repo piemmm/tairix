@@ -494,12 +494,13 @@ pub fn auth_frame_body(data: &[u8]) -> Option<&[u8]> {
     data.get(RX_MGMT_FIXED + MGMT_HEADER..)
 }
 
-/// The association response's elements' length an `assoc_info` value
-/// gives, or [`None`] for a malformed one.
+/// The association request's elements' length an `assoc_info` value gives,
+/// or [`None`] for a malformed one. The firmware may count the request's
+/// fixed fields too.
 #[must_use]
-pub fn assoc_response_len(value: &[u8]) -> Option<usize> {
-    let words = value.get(..8)?;
-    usize::try_from(le32(words, 4)).ok()
+pub fn assoc_request_len(value: &[u8]) -> Option<usize> {
+    let word = value.first_chunk::<4>()?;
+    usize::try_from(u32::from_le_bytes(*word)).ok()
 }
 
 /// A rate the firmware does not know.

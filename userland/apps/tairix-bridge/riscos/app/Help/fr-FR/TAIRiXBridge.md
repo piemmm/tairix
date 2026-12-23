@@ -24,6 +24,13 @@ dossier RISC OS et se termine avec son dernier programme. Exécuter dans la
 session partagée exécute un fichier dans la session partagée, d'où qu'il
 vienne.
 
+Exécuter un programme ne montre que le programme. La fenêtre de la machine où
+il tourne n'apparaît d'elle-même que lorsqu'un problème survient, ou lorsque le
+programme se termine sans avoir rien montré. Pour l'ouvrir, choisissez la
+machine — Machine 1, Machine 2, etc., chacune avec ce qu'elle exécute — sous
+Machines dans le menu de TAIRiX Bridge de la barre d'icônes. Fermer la fenêtre
+laisse tourner la machine et ses programmes.
+
 La fenêtre d'une session liste ses tâches, chacune avec sa mémoire et si elle
 est en pause ou occupée, et ce qu'occupent les zones partagées de la session. Exécuter
 choisit un fichier à exécuter ; un fichier déposé sur la fenêtre, ou ouvert
@@ -40,7 +47,7 @@ milieu. Dès qu'un programme déplace lui-même la souris, un clic la capture
 pour lui, et une seule pression de la touche Méta la libère.
 
 Fermer toutes les fenêtres laisse TAIRiX Bridge dans la barre d'icônes : un
-clic dessus rouvre la fenêtre de la session partagée, et Quitter dans son menu
+clic dessus rouvre la fenêtre d'une machine, et Quitter dans son menu
 met fin à toutes les sessions et à l'application.
 
 Réglages choisit l'ordre des boutons, la mémoire que chaque session peut

@@ -44,8 +44,7 @@ tairix-net = { path = "../../../lib/net", version = "=0.0.0" }
 # The organisation a hardware address was assigned to, from the IEEE table
 # this bundle ships as `Resources/oui.ids.bin`; the import half stays off.
 tairix-devids = { path = "../../../lib/devids", version = "=0.0.0", default-features = false }
-# The stable event-id range and the records the probe campaigns are audited
-# through.
+# The event-id range and the records each probe pass is logged through.
 tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
 # The per-app `key = value` settings schema the probe posture is persisted as.
 tairix-appconf = { path = "../../../lib/appconf", version = "=0.0.0" }

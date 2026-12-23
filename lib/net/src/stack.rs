@@ -25,8 +25,8 @@
 //!
 //! Every frame is attacker-controlled. Each handler validates whole
 //! inputs against the underlying codecs' rules and fails closed;
-//! state additions are bounded ([`MAX_PENDING_PACKETS`],
-//! [`MAX_RA_ROUTES`], [`MAX_REDIRECT_ROUTES`], the neighbour /
+//! state additions are bounded ([`MAX_RA_ROUTES`],
+//! [`MAX_REDIRECT_ROUTES`], the parked-packet bytes, the neighbour /
 //! reassembly / router-list capacities); ICMP errors pass the
 //! RFC 4443 §2.4 gate and a token-bucket rate limit; a Redirect is
 //! honoured only from the current first hop of the destination it
@@ -34,6 +34,7 @@
 //! vector — deliberate divergence from RFC 4443's MAY).
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::hash::Hasher;
@@ -76,18 +77,13 @@ use crate::mld::{
     self, MldQuery, RecordType, ALL_MLDV2_ROUTERS, TYPE_MLDV2_REPORT, TYPE_MULTICAST_LISTENER_QUERY,
 };
 use crate::nd::{apply_redirect, NdMessage, ND_HOP_LIMIT};
-use crate::neigh::{LookupResult, NeighborAction, NeighborConfig, NeighborTable};
+use crate::neigh::{self, LookupResult, NeighborAction, NeighborConfig, NeighborTable};
+use crate::parked::{ParkedPacket, ParkedPackets};
 use crate::rate::TokenBucket;
 use crate::route::{CandidateAddr, DefaultRouterList, PathMtuCache, Prefix, RoutingTable};
 use crate::tcp::{self, TcpSegmentMeta, MAX_HEADER_LEN, PROTOCOL_TCP};
 use crate::timeutil::{from_nanos, nanos};
 use crate::udp::{self, UdpDatagram, PROTOCOL_UDP};
-
-/// Bound on frames parked awaiting neighbour resolution, in total.
-/// RFC 4861 §7.2.2 requires holding at least one packet per pending
-/// resolution; the bound caps the whole queue so a burst of sends to
-/// dead neighbours cannot grow memory.
-pub const MAX_PENDING_PACKETS: usize = 16;
 
 /// Bound on on-link prefix routes installed from Router
 /// Advertisements: a hostile router cannot grow the routing table.
@@ -533,10 +529,9 @@ struct BufPool {
 }
 
 impl BufPool {
-    /// Largest number of recycled buffers held at once. One engine call
-    /// emits a small, bounded number of frames plus at most
-    /// [`MAX_PENDING_PACKETS`] parked packets, so this comfortably covers
-    /// the working set while bounding a hostile pattern's residency.
+    /// Largest number of recycled buffers held at once: the working set of
+    /// an engine call, which emits a few frames and whatever one resolved
+    /// neighbour had parked, while bounding a hostile pattern's residency.
     const CAP: usize = 512;
 
     /// A cleared, zero-length buffer — recycled if one is available, else
@@ -592,7 +587,7 @@ pub struct StackCounters {
     pub icmp_errors_suppressed: u64,
     /// Reassemblies expired incomplete.
     pub reassembly_expired: u64,
-    /// Packets dropped from the pending-resolution queue.
+    /// Packets dropped while their next hop was being resolved.
     pub pending_dropped: u64,
 }
 
@@ -611,8 +606,6 @@ pub enum SendError {
     NotUnicast,
     /// The packet exceeds the path/link MTU and may not be fragmented.
     TooLarge,
-    /// The pending-resolution queue or neighbour table is full.
-    ResolutionBusy,
     /// The device link is down.
     LinkDown,
 }
@@ -643,7 +636,7 @@ pub struct StackConfig {
     pub iface: IfaceConfig,
     /// Neighbour-cache timing.
     pub neighbor: NeighborConfig,
-    /// Neighbour-cache capacity (entries).
+    /// Neighbour-cache capacity ([`neigh::capacity_for`]).
     pub neighbor_capacity: usize,
     /// The key the neighbour cache's index hashes under; drawn by the
     /// service from the platform CSPRNG, because a remote peer chooses the
@@ -681,7 +674,7 @@ impl StackConfig {
             facts,
             iface: IfaceConfig::new(interface_id),
             neighbor: NeighborConfig::default(),
-            neighbor_capacity: 64,
+            neighbor_capacity: neigh::MIN_CAPACITY,
             neighbor_key,
             reassembly: ReassemblyConfig::default(),
             router_capacity: 4,
@@ -693,19 +686,6 @@ impl StackConfig {
             ipv4_enabled: true,
         }
     }
-}
-
-/// A packet parked while its next hop resolves (stored without its
-/// Ethernet header; the header is prepended once the MAC is known).
-#[derive(Clone, Debug)]
-struct PendingPacket {
-    next_hop: IpAddr,
-    ethertype: u16,
-    packet: Vec<u8>,
-    /// The transmit offload to attach once the frame is emitted (the
-    /// checksum-offset fields are relative to the Ethernet frame, so
-    /// they are unaffected by prepending the header here).
-    offload: TxOffload,
 }
 
 /// The servers an interface's DHCP leases name ([`Stack::leased_servers`]),
@@ -806,7 +786,7 @@ pub struct Stack {
     pmtu: PathMtuCache,
     reassembler: Reassembler,
     error_limiter: TokenBucket,
-    pending: Vec<PendingPacket>,
+    parked: ParkedPackets,
     ra_routes: usize,
     redirect_routes: usize,
     /// The identification every IPv4 datagram and every fragmented IPv6 one
@@ -938,7 +918,7 @@ impl Stack {
             reassembler: Reassembler::new(config.reassembly),
             error_limiter: TokenBucket::new(config.error_burst, config.error_rate),
             bufs: BufPool::default(),
-            pending: Vec::new(),
+            parked: ParkedPackets::new(config.neighbor_key),
             ra_routes: 0,
             redirect_routes: 0,
             ident,
@@ -1073,7 +1053,9 @@ impl Stack {
     fn forget_the_network(&mut self) {
         self.membership_v4.drop_leaves();
         self.membership_v6.drop_leaves();
-        self.drop_parked(|_| true);
+        while let Some(packets) = self.parked.take_oldest() {
+            self.discard(packets);
+        }
         self.neighbors.clear();
         self.neighbors.forget_timing();
         self.routers.clear();
@@ -1248,7 +1230,8 @@ impl Stack {
 
     /// Configure the static IPv4 assignment: address, subnet, and
     /// optional default gateway. Replaces any previous v4
-    /// configuration (connected and gateway routes included).
+    /// configuration (connected and gateway routes included) and stops a
+    /// running DHCPv4 client, whose next lease would replace it.
     ///
     /// # Errors
     ///
@@ -1258,6 +1241,18 @@ impl Stack {
     /// resolved on-link — fail closed rather than install a dead
     /// route).
     pub fn set_ipv4_config(
+        &mut self,
+        addr: Ipv4Addr,
+        prefix_len: u8,
+        gateway: Option<Ipv4Addr>,
+    ) -> Result<(), crate::iface::AddrError> {
+        self.assign_ipv4(addr, prefix_len, gateway)?;
+        self.dhcp = None;
+        Ok(())
+    }
+
+    /// Hold `addr` as the interface's one IPv4 address, however it came by it.
+    fn assign_ipv4(
         &mut self,
         addr: Ipv4Addr,
         prefix_len: u8,
@@ -1341,20 +1336,19 @@ impl Stack {
         Ok(())
     }
 
-    /// Override the interface's link MTU (the `<iface>.mtu` administrative
-    /// key in `network.conf`).
+    /// Set the interface's link MTU: the operator's `<iface>.mtu`, or the
+    /// device's own once that is withdrawn.
     ///
-    /// Replaces the MTU the device reported at bring-up with the operator's
-    /// configured value, which governs both IPv4/IPv6 fragmentation and TCP
+    /// It governs both IPv4/IPv6 fragmentation and TCP
     /// MSS selection. `mtu` is a valid link MTU: the configuration engine
     /// bounds it at `[1280, 65535]`, so it never falls below the IPv6
     /// minimum and the IPv6 link MTU stays valid. Any learned path MTU is
     /// retained and re-clamped against the new link MTU on the next send,
     /// so lowering the MTU never leaves a stale-too-large path estimate in
     /// use (RFC 8201 §4 — the cache is a floor, the link MTU the ceiling).
-    pub fn set_mtu(&mut self, mtu: u16) {
-        self.link_mtu = usize::from(mtu);
-        self.mtu_v6 = usize::from(mtu);
+    pub fn set_mtu(&mut self, mtu: u32) {
+        self.link_mtu = mtu as usize;
+        self.mtu_v6 = mtu as usize;
     }
 
     /// Whether an IPv4 datagram has a source to leave this interface from.
@@ -1385,17 +1379,18 @@ impl Stack {
 
     /// Administratively enable or disable IPv4 (`net.ipv4.enabled`).
     ///
-    /// Disabling drops the static IPv4 assignment and every IPv4 route,
-    /// so the interface binds no IPv4 address and answers no IPv4/ARP;
-    /// re-enabling permits [`Self::set_ipv4_config`] again. Idempotent;
-    /// re-enabling does not restore a previously assigned address (there
-    /// is no IPv4 auto-configuration — the admin re-assigns it).
+    /// Disabling drops the IPv4 assignment and every IPv4 route and stops the
+    /// DHCPv4 client, so the interface binds no IPv4 address, asks for none
+    /// and answers no IPv4/ARP; re-enabling permits [`Self::set_ipv4_config`]
+    /// and [`Self::enable_dhcp`] again. Idempotent; re-enabling restores
+    /// neither, which the caller that knows the interface's method does.
     pub fn set_ipv4_enabled(&mut self, enabled: bool) {
         if self.ipv4_enabled == enabled {
             return;
         }
         self.ipv4_enabled = enabled;
         if !enabled {
+            self.dhcp = None;
             self.iface.clear_ipv4();
             self.routes_v4 = RoutingTable::new();
         } else if self.loopback {
@@ -1407,11 +1402,13 @@ impl Stack {
     ///
     /// Delegates the address lifecycle to the interface engine (flush
     /// on disable, re-form the link-local on enable) and additionally
-    /// clears the IPv6 routing table and default-router list on disable,
-    /// so no stale route can outlive the family. Idempotent.
+    /// stops the DHCPv6 client and clears the IPv6 routing table and
+    /// default-router list on disable, so neither a lease nor a stale route
+    /// can outlive the family. Idempotent.
     pub fn set_ipv6_enabled(&mut self, enabled: bool, now: Duration64) {
         self.iface.set_ipv6_enabled(enabled, now);
         if !enabled {
+            self.dhcp6 = None;
             self.routes_v6 = RoutingTable::new();
             self.routers.clear();
             self.ra_routes = 0;
@@ -1584,7 +1581,7 @@ impl Stack {
                 if arp.reply_from(self.mac).write(&mut buf).is_some() {
                     self.push_frame(out, arp.sender_hardware, ETHERTYPE_ARP, &buf);
                 }
-                self.drain_pending(out, IpAddr::V4(arp.sender_protocol), now);
+                self.drain_parked(out, IpAddr::V4(arp.sender_protocol), now);
             }
             OP_REPLY if arp.target_hardware == self.mac && arp.target_protocol == our_v4 => {
                 self.neighbors.confirm(
@@ -1594,7 +1591,7 @@ impl Stack {
                     true,
                     now,
                 );
-                self.drain_pending(out, IpAddr::V4(arp.sender_protocol), now);
+                self.drain_parked(out, IpAddr::V4(arp.sender_protocol), now);
             }
             _ => self.counters.rx_dropped += 1,
         }
@@ -2225,7 +2222,7 @@ impl Stack {
                 if self.iface.is_assigned(*target) {
                     self.send_neighbor_advertisement(out, *target, header.source, true, now);
                 }
-                self.drain_pending(out, IpAddr::V6(header.source), now);
+                self.drain_parked(out, IpAddr::V6(header.source), now);
             }
             NdMessage::NeighborAdvertisement { target, .. } => {
                 if self.iface.is_tentative(*target) {
@@ -2235,7 +2232,7 @@ impl Stack {
                     return;
                 }
                 crate::nd::apply_neighbor_advertisement(message, &mut self.neighbors, now);
-                self.drain_pending(out, IpAddr::V6(*target), now);
+                self.drain_parked(out, IpAddr::V6(*target), now);
             }
             NdMessage::RouterAdvertisement { .. } => {
                 self.on_router_advertisement(out, header, message, now);
@@ -2261,6 +2258,7 @@ impl Stack {
                     self.learn_route_v6(prefix, next_hop, RouteKind::Redirect);
                 }
                 apply_redirect(message, &mut self.neighbors);
+                self.drain_parked(out, IpAddr::V6(*target), now);
             }
         }
     }
@@ -2324,7 +2322,7 @@ impl Stack {
             }
         }
         self.iface.on_router_advertisement(prefixes, now);
-        self.drain_pending(out, IpAddr::V6(header.source), now);
+        self.drain_parked(out, IpAddr::V6(header.source), now);
     }
 
     /// Install a route a router taught (`kind` [`RouteKind::RaOnLink`] or
@@ -2430,75 +2428,76 @@ impl Stack {
             self.bufs.give(packet);
             return;
         }
-        match self.neighbors.lookup(next_hop, now) {
+        match self.neighbor(next_hop, now) {
             LookupResult::Send(mac) => {
                 self.push_frame_offloaded(out, mac, ethertype, &packet, offload);
                 self.bufs.give(packet);
             }
-            LookupResult::Pending => {
-                if self.pending.len() >= MAX_PENDING_PACKETS {
-                    self.counters.pending_dropped += 1;
-                    self.bufs.give(packet);
-                } else {
-                    self.pending.push(PendingPacket {
-                        next_hop,
-                        ethertype,
-                        packet,
-                        offload,
-                    });
-                }
+            LookupResult::Pending { .. } => {
+                let Self {
+                    parked,
+                    bufs,
+                    counters,
+                    ..
+                } = self;
+                let packet = ParkedPacket {
+                    ethertype,
+                    packet,
+                    offload,
+                };
+                parked.park(next_hop, packet, |dropped| {
+                    counters.pending_dropped += 1;
+                    bufs.give(dropped.packet);
+                });
                 // The new entry's first solicitation is due now.
                 let actions = self.neighbors.advance(now);
                 self.apply_neighbor_actions(out, actions, now);
             }
-            LookupResult::TableFull => {
+            LookupResult::Refused => {
                 self.counters.pending_dropped += 1;
                 self.bufs.give(packet);
             }
         }
     }
 
-    /// Drop, and count, the parked packets `doomed` picks.
-    fn drop_parked(&mut self, doomed: impl Fn(&PendingPacket) -> bool) {
-        let Self {
-            pending,
-            bufs,
-            counters,
-            ..
-        } = self;
-        pending.retain_mut(|parked| {
-            if !doomed(parked) {
-                return true;
-            }
-            bufs.give(core::mem::take(&mut parked.packet));
-            counters.pending_dropped += 1;
-            false
-        });
+    /// Resolve `next_hop` in the neighbour cache, dropping what is parked for
+    /// the address the cache stopped resolving to make room for it.
+    fn neighbor(&mut self, next_hop: IpAddr, now: Duration64) -> LookupResult {
+        let found = self.neighbors.lookup(next_hop, now);
+        if let LookupResult::Pending {
+            abandoned: Some(abandoned),
+        } = found
+        {
+            self.discard_parked(abandoned);
+        }
+        found
     }
 
-    /// Release parked packets whose next hop just resolved.
-    fn drain_pending(&mut self, out: &mut StackOutput, ip: IpAddr, now: Duration64) {
-        if !self.pending.iter().any(|p| p.next_hop == ip) {
+    /// Drop, and count, everything parked for `next_hop`.
+    fn discard_parked(&mut self, next_hop: IpAddr) {
+        let packets = self.parked.take(next_hop);
+        self.discard(packets);
+    }
+
+    /// Drop, and count, packets that were parked.
+    fn discard(&mut self, packets: VecDeque<ParkedPacket>) {
+        for parked in packets {
+            self.counters.pending_dropped += 1;
+            self.bufs.give(parked.packet);
+        }
+    }
+
+    /// Release what is parked for `next_hop`, which just resolved.
+    fn drain_parked(&mut self, out: &mut StackOutput, next_hop: IpAddr, now: Duration64) {
+        if !self.parked.holds(next_hop) {
             return;
         }
-        let LookupResult::Send(mac) = self.neighbors.lookup(ip, now) else {
+        let LookupResult::Send(mac) = self.neighbor(next_hop, now) else {
             return;
         };
-        let mut index = 0;
-        while index < self.pending.len() {
-            if self.pending[index].next_hop == ip {
-                let parked = self.pending.remove(index);
-                self.push_frame_offloaded(
-                    out,
-                    mac,
-                    parked.ethertype,
-                    &parked.packet,
-                    parked.offload,
-                );
-                self.bufs.give(parked.packet);
-            } else {
-                index += 1;
-            }
+        for parked in self.parked.take(next_hop) {
+            self.push_frame_offloaded(out, mac, parked.ethertype, &parked.packet, parked.offload);
+            self.bufs.give(parked.packet);
         }
     }
 
@@ -2523,7 +2522,7 @@ impl Stack {
                     }
                 },
                 NeighborAction::Unreachable { ip } => {
-                    self.drop_parked(|parked| parked.next_hop == ip);
+                    self.discard_parked(ip);
                     out.events.push(StackEvent::NeighborUnreachable { ip });
                 }
             }
@@ -2663,7 +2662,7 @@ impl Stack {
         }
         // Unicast: the soliciting node's MAC is normally already
         // learned from its solicitation; otherwise resolve.
-        if let LookupResult::Send(mac) = self.neighbors.lookup(IpAddr::V6(dest), now) {
+        if let LookupResult::Send(mac) = self.neighbor(IpAddr::V6(dest), now) {
             self.push_nd(out, target, dest, mac, &message);
         }
     }
@@ -4068,7 +4067,7 @@ impl Stack {
     /// Apply a committed DHCP lease: the leased address, the subnet mask's
     /// prefix, and (when the server named an on-link router) the default
     /// route. A router the server placed off the connected subnet is
-    /// refused by [`Stack::set_ipv4_config`]; the address is then applied
+    /// refused by [`Stack::assign_ipv4`]; the address is then applied
     /// alone rather than left unconfigured (fail safe, never a partial
     /// state). A `DhcpLeaseAcquired` event lets the service audit the
     /// change.
@@ -4080,12 +4079,9 @@ impl Stack {
             .and_then(prefix_len_from_mask)
             .filter(|&bits| bits >= 1)
             .unwrap_or(32);
-        let (applied, router) = match self.set_ipv4_config(lease.addr, prefix_len, lease.router) {
+        let (applied, router) = match self.assign_ipv4(lease.addr, prefix_len, lease.router) {
             Ok(()) => (true, lease.router),
-            Err(_) => (
-                self.set_ipv4_config(lease.addr, prefix_len, None).is_ok(),
-                None,
-            ),
+            Err(_) => (self.assign_ipv4(lease.addr, prefix_len, None).is_ok(), None),
         };
         if applied {
             out.events.push(StackEvent::DhcpLeaseAcquired {

@@ -697,47 +697,20 @@ neighbour + echo exchange after the run.
 
 ## Result protocol: SiFive Test device
 
-x86_64 reports a test result through the `isa-debug-exit` device as a
-*non-zero* QEMU process status (`(0x10 << 1) | 1`). riscv64 has no such
-device; the `virt` board exposes a SiFive Test (`sifive_test`) finisher
-at MMIO base `0x10_0000` instead. The kernel writes a 32-bit word there:
-
-- `FINISHER_PASS` (`0x5555`) makes QEMU exit with process status `0`.
-  The runner treats this — and only this — as success.
-- `FINISHER_FAIL` (`0x3333`) in the low half, with an exit code in the
-  high half (`(code << 16) | 0x3333`), makes QEMU exit with that `code`.
-  Every non-zero status is a failure.
-
-Because success is a *zero* status on riscv64 and a *non-zero* status on
-x86_64, the exit-status decode is per-architecture:
-`Arch::outcome_from_status` dispatches to `riscv64::outcome_from_status`
-(zero ⇒ `Pass`) or `Outcome::from_qemu_status` (x86_64 convention). The
-finisher constants live beside the argv builder in
-`tools/qemu/src/riscv64.rs` and are pinned by a unit test; the
-kernel-side `kernel/arch/riscv64::qemu_exit` mirrors the same values
-(`SIFIVE_TEST_BASE`, `FINISHER_PASS`, `FINISHER_FAIL`) with its own
-tie-down test, so the two sides cannot drift. The kernel writes the
-finisher word through `qemu_exit::exit_success` / `exit_failure(code)`;
-the failure word is built by the pure `qemu_exit::fail_word(code)`
-(`(code << 16) | FINISHER_FAIL`, a code past the host's eight-bit exit
-status carried as `255`).
-
-`code` is a `NonZeroU16`. Zero is this board's *pass* status, so a
-zero-coded failure would put `FINISHER_FAIL` alone on the bus and exit
-QEMU with status 0 — a failing run reported as a passing one. The type is
-what forecloses it, with the saturation above: the host keeps eight bits
-of the status, so code `256` would otherwise exit as a pass. `fail_word`'s
-unit test walks the whole `1..=0xFFFF` domain and asserts the status the
-host keeps is never zero. Fixtures mint their
-codes with `tairix_itest_finisher::fail_point!`, which rejects a zero
-literal at compile time.
+The `virt` board exposes a SiFive Test (`sifive_test`) finisher at MMIO base
+`0x10_0000`. The kernel writes it `qemu_exit::status_word(status)` — the status
+in the high half over the device's `0x3333` — and QEMU exits with that status:
+the port-neutral `PASS_STATUS` for a pass, and `fail_status(code)` for a failure
+([the QEMU exit status](../architecture/kernel.md#the-qemu-exit-status)). The word the device
+names a pass (`0x5555`) is not used: it exits with `0`, which a machine that
+was reset or powered off exits with too.
 
 ## Per-arch runner module
 
 | Surface | Module |
 |---|---|
-| `Outcome`, `Arch`, `Spec`, `Runner`, per-arch exit decode dispatch | `tools/qemu/src/lib.rs` (architecture-neutral) |
-| `DEFAULT_RAM_MIB`, `QEMU_BINARY`, `MACHINE`, `SIFIVE_TEST_BASE`, `FINISHER_PASS/FAIL`, `outcome_from_status`, `virt` argv assembly | `tools/qemu/src/riscv64.rs` |
+| `Outcome` and its exit-status decode, `Arch`, `Spec`, `Runner` | `tools/qemu/src/lib.rs` (architecture-neutral) |
+| `DEFAULT_RAM_MIB`, `QEMU_BINARY`, `MACHINE`, `virt` argv assembly | `tools/qemu/src/riscv64.rs` |
 
 The argv contract — `-M virt`, `-no-reboot`, `-display none`, `-serial
 stdio`, `-m {DEFAULT_RAM_MIB}M`, `-smp {spec.cpus}`, `-bios default`,
@@ -773,7 +746,7 @@ qemu-system-riscv64 -M virt -no-reboot -display none -serial stdio \
 
 A clean boot prints the phase timeline and `id=4004 kernel boot
 completed`, after which the `SiFive` Test finisher exits QEMU with
-status `0`.
+the pass status.
 
 ## Platform discovery (hardware tree)
 

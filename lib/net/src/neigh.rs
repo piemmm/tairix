@@ -23,10 +23,12 @@
 //!
 //! The cache is a spoofing target, so it is bounded and conservative:
 //!
-//! - Fixed capacity, chosen at construction. When full, insertion evicts
-//!   the least-recently-used entry that is not mid-resolution; if every
-//!   entry is mid-resolution the insert is refused (fail closed) rather
-//!   than evicting state an attacker could churn.
+//! - Capacity is fixed at construction, and the neighbours being resolved are
+//!   bounded apart from the resolved ones: a sweep of addresses nothing
+//!   answers displaces only other unanswered addresses, never a neighbour
+//!   this host is talking to. Each population makes room by giving up its
+//!   oldest — the least recently used address, or the resolution that has
+//!   waited longest for an answer.
 //! - The index is keyed. A remote peer chooses the addresses this table is
 //!   keyed by, so it is hashed under the caller's per-boot key: an
 //!   unpredictable one denies an attacker a set of addresses that all land in
@@ -41,11 +43,26 @@ use alloc::vec::Vec;
 
 use tairix_abi::driver::net::MacAddress;
 use tairix_abi::time::Duration64;
-use tairix_collections::LruMap;
+use tairix_collections::{LruMap, OrderedSet};
 use tairix_hash::{BuildSipHash13, HashSeed};
 
 use crate::addr::IpAddr;
 use crate::timeutil::{nanos, NEVER};
+
+/// Neighbours an interface holds on the smallest machine: a full IPv4 /24.
+pub const MIN_CAPACITY: usize = 256;
+
+/// Memory a machine has for each further neighbour, which keeps even a full
+/// cache of both populations under a thousandth of it.
+const BYTES_PER_NEIGHBOR: u64 = 2 << 20;
+
+/// The [`NeighborTable`] capacity for a machine with `memory_bytes` of memory.
+#[must_use]
+pub fn capacity_for(memory_bytes: u64) -> usize {
+    usize::try_from(memory_bytes / BYTES_PER_NEIGHBOR)
+        .unwrap_or(usize::MAX)
+        .max(MIN_CAPACITY)
+}
 
 /// Reachability state of one cache entry, per RFC 4861 §7.3.2.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -92,11 +109,13 @@ pub enum LookupResult {
     /// Transmit to this link-layer address now.
     Send(MacAddress),
     /// Resolution is in progress; queue the packet and wait.
-    Pending,
-    /// No entry could be made: every entry is mid-resolution, or the
-    /// allocator refused one. The packet is refused (fail closed), not
-    /// queued.
-    TableFull,
+    Pending {
+        /// The address whose own resolution was given up to make room for
+        /// this one: nothing queued for it will be answered.
+        abandoned: Option<IpAddr>,
+    },
+    /// The allocator refused the entry: the packet is refused, not queued.
+    Refused,
 }
 
 /// Timer and retry parameters, per RFC 4861 §10 defaults.
@@ -136,45 +155,96 @@ enum Reach {
     Probe,
 }
 
-/// Resolution phase of one entry: either resolving (no link-layer
-/// address exists yet) or resolved (an address always exists).
+/// A neighbour whose link-layer address has been asked for.
 #[derive(Copy, Clone, Debug)]
-enum Phase {
-    Incomplete,
-    Resolved { mac: MacAddress, reach: Reach },
-}
-
-/// One cache entry.
-///
-/// Neither the address nor a last-use stamp is here: the address is the
-/// index's key, and the recency order the index maintains is what eviction
-/// reads, so both are held once.
-#[derive(Copy, Clone, Debug)]
-struct Entry {
-    phase: Phase,
-    /// Next timed transition, in nanoseconds ([`NEVER`] when the state
-    /// has none).
+struct Resolving {
+    /// When the next solicitation is due, in nanoseconds.
     deadline: u128,
-    /// Solicitations/probes sent in the current state.
+    /// Solicitations sent.
     attempts: u8,
 }
 
-impl Entry {
-    /// The entry as an observer sees it: its RFC 4861 state and its
-    /// link-layer address, which exists exactly when it is resolved.
-    fn observed(&self) -> (NeighborState, Option<MacAddress>) {
-        match self.phase {
-            Phase::Incomplete => (NeighborState::Incomplete, None),
-            Phase::Resolved { mac, reach } => {
-                let state = match reach {
-                    Reach::Reachable => NeighborState::Reachable,
-                    Reach::Stale => NeighborState::Stale,
-                    Reach::Delay => NeighborState::Delay,
-                    Reach::Probe => NeighborState::Probe,
-                };
-                (state, Some(mac))
-            }
+/// A neighbour whose link-layer address is known.
+#[derive(Copy, Clone, Debug)]
+struct Resolved {
+    mac: MacAddress,
+    reach: Reach,
+    /// Next timed transition, in nanoseconds ([`NEVER`] when the state
+    /// has none).
+    deadline: u128,
+    /// Probes sent in the current state.
+    attempts: u8,
+}
+
+impl Resolved {
+    fn confirmed(mac: MacAddress, until: u128) -> Self {
+        Self {
+            mac,
+            reach: Reach::Reachable,
+            deadline: until,
+            attempts: 0,
         }
+    }
+
+    fn stale(mac: MacAddress) -> Self {
+        Self {
+            mac,
+            reach: Reach::Stale,
+            deadline: NEVER,
+            attempts: 0,
+        }
+    }
+
+    /// The entry as an observer sees it.
+    fn observed(&self) -> (NeighborState, Option<MacAddress>) {
+        let state = match self.reach {
+            Reach::Reachable => NeighborState::Reachable,
+            Reach::Stale => NeighborState::Stale,
+            Reach::Delay => NeighborState::Delay,
+            Reach::Probe => NeighborState::Probe,
+        };
+        (state, Some(self.mac))
+    }
+}
+
+/// The armed transitions of every entry, earliest first. Room for one per
+/// entry is reserved as the entry is made, so arming one never fails.
+#[derive(Debug, Default)]
+struct Timers {
+    due: OrderedSet<(u128, IpAddr)>,
+}
+
+impl Timers {
+    /// Make room for `entries` entries' transitions.
+    fn reserve(&mut self, entries: usize) -> bool {
+        self.due
+            .try_reserve(entries.saturating_sub(self.due.len()))
+            .is_ok()
+    }
+
+    /// Move `ip`'s transition from `from` to `to`, either of which may be
+    /// [`NEVER`].
+    fn rearm(&mut self, ip: IpAddr, from: u128, to: u128) {
+        if from == to {
+            return;
+        }
+        if from != NEVER {
+            self.due.remove(&(from, ip));
+        }
+        if to != NEVER {
+            let armed = self.due.try_insert((to, ip));
+            debug_assert!(armed.is_ok(), "room was reserved with the entry");
+        }
+    }
+
+    /// Take out the earliest transition `now` has reached.
+    fn pop_due(&mut self, now: u128) -> Option<IpAddr> {
+        let &(due, ip) = self.due.first()?;
+        if due > now {
+            return None;
+        }
+        self.due.pop_first();
+        Some(ip)
     }
 }
 
@@ -188,9 +258,12 @@ impl Entry {
 /// from [`next_deadline`](Self::next_deadline).
 #[derive(Debug)]
 pub struct NeighborTable {
-    /// Address to entry, with the recency order eviction takes maintained in
-    /// constant time alongside it.
-    entries: LruMap<IpAddr, Entry, BuildSipHash13>,
+    /// The addresses being resolved, oldest first: a further lookup of one
+    /// leaves it where it is, so the order is how long each has waited.
+    resolving: LruMap<IpAddr, Resolving, BuildSipHash13>,
+    /// The resolved neighbours, least recently sent to first.
+    resolved: LruMap<IpAddr, Resolved, BuildSipHash13>,
+    timers: Timers,
     capacity: usize,
     config: NeighborConfig,
     /// The timing configured, which a router's advertised timing overrides.
@@ -198,7 +271,8 @@ pub struct NeighborTable {
 }
 
 impl NeighborTable {
-    /// A table holding at most `capacity` entries, keyed under `key`.
+    /// A table holding at most `capacity` resolved neighbours and resolving at
+    /// most as many more at once, keyed under `key`.
     ///
     /// `key` is the caller's per-boot hash key. A platform whose CSPRNG never
     /// seeded has none and names [`HashSeed::UNKEYED`], which still resolves
@@ -207,7 +281,9 @@ impl NeighborTable {
     #[must_use]
     pub fn new(capacity: usize, config: NeighborConfig, key: HashSeed) -> Self {
         Self {
-            entries: LruMap::with_hasher(BuildSipHash13::with_seed(key)),
+            resolving: LruMap::with_hasher(BuildSipHash13::with_seed(key)),
+            resolved: LruMap::with_hasher(BuildSipHash13::with_seed(key)),
+            timers: Timers::default(),
             capacity,
             config,
             configured: config,
@@ -217,16 +293,16 @@ impl NeighborTable {
     /// Number of live entries.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.resolving.len() + self.resolved.len()
     }
 
     /// True when the table holds no entries.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.resolving.is_empty() && self.resolved.is_empty()
     }
 
-    /// The construction-time entry bound.
+    /// The construction-time bound on each population.
     #[must_use]
     pub const fn capacity(&self) -> usize {
         self.capacity
@@ -238,19 +314,31 @@ impl NeighborTable {
     /// diagnostic read never changes which entry eviction takes.
     #[must_use]
     pub fn entry(&self, ip: IpAddr) -> Option<(NeighborState, Option<MacAddress>)> {
-        self.entries.peek(&ip).map(Entry::observed)
+        match self.resolved.peek(&ip) {
+            Some(entry) => Some(entry.observed()),
+            None => self
+                .resolving
+                .contains_key(&ip)
+                .then_some((NeighborState::Incomplete, None)),
+        }
     }
 
-    /// Every entry's address, state, and cached link-layer address, from least
-    /// to most recently used.
+    /// Every entry's address, state, and cached link-layer address: the
+    /// addresses being resolved, longest waiting first, then the resolved,
+    /// least recently used first.
     ///
     /// Like [`entry`](Self::entry) an observation: it refreshes nothing, so a
     /// diagnostic walk never changes which entry eviction takes.
     pub fn iter(&self) -> impl Iterator<Item = (IpAddr, NeighborState, Option<MacAddress>)> + '_ {
-        self.entries.iter_lru().map(|(ip, entry)| {
+        let resolving = self
+            .resolving
+            .iter_lru()
+            .map(|(ip, _)| (*ip, NeighborState::Incomplete, None));
+        let resolved = self.resolved.iter_lru().map(|(ip, entry)| {
             let (state, mac) = entry.observed();
             (*ip, state, mac)
-        })
+        });
+        resolving.chain(resolved)
     }
 
     /// Resolve `ip` for transmission at time `now`.
@@ -263,42 +351,46 @@ impl NeighborTable {
     /// reachability is re-verified.
     pub fn lookup(&mut self, ip: IpAddr, now: Duration64) -> LookupResult {
         let now = nanos(now);
-        let delay = nanos(self.config.delay_first_probe);
         // A sender's lookup is the use the recency order tracks, so this is
         // the one accessor that refreshes it.
-        let Some(entry) = self.entries.get_mut(&ip) else {
-            if !self.insert(
-                ip,
-                Entry {
-                    phase: Phase::Incomplete,
-                    // Due immediately: the next `advance` emits the first
-                    // multicast solicitation.
-                    deadline: now,
-                    attempts: 0,
-                },
-            ) {
-                return LookupResult::TableFull;
-            }
-            return LookupResult::Pending;
+        let Some(entry) = self.resolved.get_mut(&ip) else {
+            return self.resolve(ip, now);
         };
-        let Entry {
-            phase,
-            deadline,
-            attempts,
-        } = entry;
-        let Phase::Resolved { mac, reach } = phase else {
-            return LookupResult::Pending;
+        let lapsed = entry.reach == Reach::Reachable && now >= entry.deadline;
+        if lapsed || entry.reach == Reach::Stale {
+            let armed = entry.deadline;
+            entry.reach = Reach::Delay;
+            entry.deadline = now + nanos(self.config.delay_first_probe);
+            entry.attempts = 0;
+            self.timers.rearm(ip, armed, entry.deadline);
+        }
+        LookupResult::Send(entry.mac)
+    }
+
+    /// Start resolving `ip`, unless it already is.
+    fn resolve(&mut self, ip: IpAddr, now: u128) -> LookupResult {
+        if self.resolving.contains_key(&ip) {
+            return LookupResult::Pending { abandoned: None };
+        }
+        // Due immediately: the next `advance` emits the first solicitation.
+        let entry = Resolving {
+            deadline: now,
+            attempts: 0,
         };
-        if *reach == Reach::Reachable && now >= *deadline {
-            *reach = Reach::Stale;
-            *deadline = NEVER;
+        if !self.timers.reserve(self.len() + 1) || self.resolving.try_insert(ip, entry).is_err() {
+            return LookupResult::Refused;
         }
-        if *reach == Reach::Stale {
-            *reach = Reach::Delay;
-            *deadline = now + delay;
-            *attempts = 0;
-        }
-        LookupResult::Send(*mac)
+        self.timers.rearm(ip, NEVER, now);
+        // Given up only once the new one is held, so a refusal costs nobody.
+        let abandoned = if self.resolving.len() > self.capacity {
+            self.resolving.pop_lru().map(|(oldest, entry)| {
+                self.timers.rearm(oldest, entry.deadline, NEVER);
+                oldest
+            })
+        } else {
+            None
+        };
+        LookupResult::Pending { abandoned }
     }
 
     /// Process a reachability confirmation for `ip` claiming `mac` —
@@ -315,56 +407,45 @@ impl NeighborTable {
         is_override: bool,
         now: Duration64,
     ) {
-        let now = nanos(now);
-        let reachable = nanos(self.config.reachable_time);
+        let until = nanos(now) + nanos(self.config.reachable_time);
+        if self.stop_resolving(ip) {
+            let entry = if solicited {
+                Resolved::confirmed(mac, until)
+            } else {
+                Resolved::stale(mac)
+            };
+            self.hold(ip, entry);
+            return;
+        }
         // A reply is the peer's traffic, not this host's, so it updates the
         // entry without counting as a use.
-        let Some(entry) = self.entries.peek_mut(&ip) else {
+        let Some(entry) = self.resolved.peek_mut(&ip) else {
             return;
         };
-        match entry.phase {
-            Phase::Incomplete => {
-                let reach = if solicited {
-                    Reach::Reachable
-                } else {
-                    Reach::Stale
-                };
-                entry.phase = Phase::Resolved { mac, reach };
-                entry.deadline = if solicited { now + reachable } else { NEVER };
-                entry.attempts = 0;
+        let armed = entry.deadline;
+        let changed = entry.mac != mac;
+        if changed && !is_override {
+            // A non-override advertisement carrying a different address only
+            // degrades a Reachable entry to Stale (RFC 4861 §7.2.5); the
+            // cached address is kept.
+            if entry.reach == Reach::Reachable {
+                *entry = Resolved::stale(entry.mac);
             }
-            Phase::Resolved { mac: cached, reach } => {
-                let changed = cached != mac;
-                if changed && !is_override {
-                    // A non-override advertisement carrying a different
-                    // address only degrades a Reachable entry to Stale
-                    // (RFC 4861 §7.2.5); the cached address is kept.
-                    if reach == Reach::Reachable {
-                        entry.phase = Phase::Resolved {
-                            mac: cached,
-                            reach: Reach::Stale,
-                        };
-                        entry.deadline = NEVER;
-                    }
-                    return;
-                }
-                let reach = if solicited {
-                    Reach::Reachable
-                } else if changed {
-                    Reach::Stale
-                } else {
-                    reach
-                };
-                entry.phase = Phase::Resolved { mac, reach };
-                if solicited {
-                    entry.deadline = now + reachable;
-                    entry.attempts = 0;
-                } else if changed {
-                    entry.deadline = NEVER;
-                    entry.attempts = 0;
-                }
-            }
+        } else if solicited {
+            *entry = Resolved::confirmed(mac, until);
+        } else if changed {
+            *entry = Resolved::stale(mac);
         }
+        self.timers.rearm(ip, armed, entry.deadline);
+    }
+
+    /// Stop resolving `ip`, answering whether it was being resolved.
+    fn stop_resolving(&mut self, ip: IpAddr) -> bool {
+        let Some(entry) = self.resolving.remove(&ip) else {
+            return false;
+        };
+        self.timers.rearm(ip, entry.deadline, NEVER);
+        true
     }
 
     /// Record the sender binding of a received solicitation (an ARP
@@ -372,60 +453,34 @@ impl NeighborTable {
     /// RFC 4861 §7.2.3).
     ///
     /// Creates a `Stale` entry, or refreshes an existing entry's
-    /// link-layer address to `Stale` when it changed. When the table is
-    /// full of mid-resolution entries the binding is not recorded; the
-    /// neighbour is resolved on demand instead.
+    /// link-layer address to `Stale` when it changed.
     ///
     /// Unlike the other events this takes no `now`: a learned binding is the
     /// peer's traffic rather than this host's, and it arms no timer — a fresh
     /// entry enters at the newest end of the recency order by being created,
     /// and refreshing an existing one has never counted as a use.
     pub fn learn(&mut self, ip: IpAddr, mac: MacAddress) {
-        match self.entries.peek_mut(&ip) {
+        if self.stop_resolving(ip) {
+            self.hold(ip, Resolved::stale(mac));
+            return;
+        }
+        match self.resolved.peek_mut(&ip) {
+            Some(entry) if entry.mac == mac => {}
             Some(entry) => {
-                let refresh = match entry.phase {
-                    Phase::Incomplete => true,
-                    Phase::Resolved { mac: cached, .. } => cached != mac,
-                };
-                if refresh {
-                    entry.phase = Phase::Resolved {
-                        mac,
-                        reach: Reach::Stale,
-                    };
-                    entry.deadline = NEVER;
-                    entry.attempts = 0;
-                }
+                self.timers.rearm(ip, entry.deadline, NEVER);
+                *entry = Resolved::stale(mac);
             }
-            None => {
-                self.insert(
-                    ip,
-                    Entry {
-                        phase: Phase::Resolved {
-                            mac,
-                            reach: Reach::Stale,
-                        },
-                        deadline: NEVER,
-                        attempts: 0,
-                    },
-                );
-            }
+            None => self.hold(ip, Resolved::stale(mac)),
         }
     }
 
     /// Record upper-layer forward progress (e.g. a TCP ACK of new data)
     /// as a reachability confirmation (RFC 4861 §7.3.1).
     pub fn upper_layer_confirmation(&mut self, ip: IpAddr, now: Duration64) {
-        let now = nanos(now);
-        let reachable = nanos(self.config.reachable_time);
-        if let Some(entry) = self.entries.peek_mut(&ip) {
-            if let Phase::Resolved { mac, .. } = entry.phase {
-                entry.phase = Phase::Resolved {
-                    mac,
-                    reach: Reach::Reachable,
-                };
-                entry.deadline = now + reachable;
-                entry.attempts = 0;
-            }
+        let until = nanos(now) + nanos(self.config.reachable_time);
+        if let Some(entry) = self.resolved.peek_mut(&ip) {
+            self.timers.rearm(ip, entry.deadline, until);
+            *entry = Resolved::confirmed(entry.mac, until);
         }
     }
 
@@ -457,12 +512,18 @@ impl NeighborTable {
 
     /// Drop `ip`'s entry (interface reconfiguration, admin flush).
     pub fn remove(&mut self, ip: IpAddr) {
-        self.entries.remove(&ip);
+        if !self.stop_resolving(ip) {
+            if let Some(entry) = self.resolved.remove(&ip) {
+                self.timers.rearm(ip, entry.deadline, NEVER);
+            }
+        }
     }
 
     /// Drop every entry.
     pub fn clear(&mut self) {
-        self.entries.clear();
+        self.resolving.clear();
+        self.resolved.clear();
+        self.timers.due.clear();
     }
 
     /// Drop the timing a router advertised, back to the configured: the
@@ -476,12 +537,7 @@ impl NeighborTable {
     /// one-shot timer. `None` when nothing is pending.
     #[must_use]
     pub fn next_deadline(&self) -> Option<Duration64> {
-        let earliest = self
-            .entries
-            .iter_lru()
-            .map(|(_, entry)| entry.deadline)
-            .filter(|&deadline| deadline != NEVER)
-            .min()?;
+        let &(earliest, _) = self.timers.due.first()?;
         let clamped = u64::try_from(earliest).unwrap_or(u64::MAX);
         Some(Duration64::from_nanos(clamped))
     }
@@ -490,83 +546,78 @@ impl NeighborTable {
     /// solicitations and failures the caller must act on.
     pub fn advance(&mut self, now: Duration64) -> Vec<NeighborAction> {
         let now = nanos(now);
-        let retrans = nanos(self.config.retrans_timer);
-        let config = self.config;
         let mut actions = Vec::new();
-        // A transition is the table's own timer firing, not a use, so the
-        // survivors keep the recency order they had.
-        self.entries.retain(|&ip, entry| {
-            if entry.deadline > now {
-                return true;
-            }
-            match entry.phase {
-                Phase::Incomplete => {
-                    if entry.attempts < config.max_multicast_solicit {
-                        entry.attempts += 1;
-                        entry.deadline = now + retrans;
-                        actions.push(NeighborAction::SolicitMulticast { ip });
-                        true
-                    } else {
-                        actions.push(NeighborAction::Unreachable { ip });
-                        false
-                    }
-                }
-                Phase::Resolved { mac, reach } => match reach {
-                    Reach::Reachable => {
-                        entry.phase = Phase::Resolved {
-                            mac,
-                            reach: Reach::Stale,
-                        };
-                        entry.deadline = NEVER;
-                        true
-                    }
-                    Reach::Delay => {
-                        entry.phase = Phase::Resolved {
-                            mac,
-                            reach: Reach::Probe,
-                        };
-                        entry.attempts = 1;
-                        entry.deadline = now + retrans;
-                        actions.push(NeighborAction::SolicitUnicast { ip, mac });
-                        true
-                    }
-                    Reach::Probe => {
-                        if entry.attempts < config.max_unicast_solicit {
-                            entry.attempts += 1;
-                            entry.deadline = now + retrans;
-                            actions.push(NeighborAction::SolicitUnicast { ip, mac });
-                            true
-                        } else {
-                            actions.push(NeighborAction::Unreachable { ip });
-                            false
-                        }
-                    }
-                    // Stale never has a deadline; nothing is due.
-                    Reach::Stale => true,
-                },
-            }
-        });
+        while let Some(ip) = self.timers.pop_due(now) {
+            let action = if self.resolving.contains_key(&ip) {
+                Some(self.solicit(ip, now))
+            } else {
+                self.age(ip, now)
+            };
+            actions.extend(action);
+        }
         actions
     }
 
-    /// Store `entry` for `ip`, evicting the least-recently-used entry that is
-    /// not mid-resolution when full. Returns `false` (nothing stored) when
-    /// every entry is mid-resolution — churn an attacker could force must
-    /// never evict live resolution state — or when the allocator refused the
-    /// entry, which is the same fail-closed answer.
-    fn insert(&mut self, ip: IpAddr, entry: Entry) -> bool {
-        if self.entries.len() >= self.capacity {
-            let victim = self
-                .entries
-                .iter_lru()
-                .find(|(_, held)| !matches!(held.phase, Phase::Incomplete))
-                .map(|(ip, _)| *ip);
-            let Some(victim) = victim else {
-                return false;
-            };
-            self.entries.remove(&victim);
+    /// Ask for `ip`'s link-layer address again, or give it up once every
+    /// solicitation went unanswered. Its transition is no longer armed.
+    fn solicit(&mut self, ip: IpAddr, now: u128) -> NeighborAction {
+        let retrans = nanos(self.config.retrans_timer);
+        match self.resolving.peek_mut(&ip) {
+            Some(entry) if entry.attempts < self.config.max_multicast_solicit => {
+                entry.attempts += 1;
+                entry.deadline = now + retrans;
+                self.timers.rearm(ip, NEVER, entry.deadline);
+                NeighborAction::SolicitMulticast { ip }
+            }
+            _ => {
+                self.resolving.remove(&ip);
+                NeighborAction::Unreachable { ip }
+            }
         }
-        self.entries.try_insert(ip, entry).is_ok()
+    }
+
+    /// Take a resolved neighbour through its timed transition, which is no
+    /// longer armed. The timer firing is not a use, so its place in the
+    /// recency order is unchanged.
+    fn age(&mut self, ip: IpAddr, now: u128) -> Option<NeighborAction> {
+        let retrans = nanos(self.config.retrans_timer);
+        let entry = self.resolved.peek_mut(&ip)?;
+        match entry.reach {
+            Reach::Reachable => {
+                *entry = Resolved::stale(entry.mac);
+                return None;
+            }
+            // Stale arms no transition.
+            Reach::Stale => return None,
+            Reach::Delay => {
+                entry.reach = Reach::Probe;
+                entry.attempts = 0;
+            }
+            Reach::Probe => {}
+        }
+        if entry.attempts >= self.config.max_unicast_solicit {
+            self.resolved.remove(&ip);
+            return Some(NeighborAction::Unreachable { ip });
+        }
+        entry.attempts += 1;
+        entry.deadline = now + retrans;
+        self.timers.rearm(ip, NEVER, entry.deadline);
+        Some(NeighborAction::SolicitUnicast { ip, mac: entry.mac })
+    }
+
+    /// Hold `ip` as resolved, giving up the least recently used neighbour when
+    /// full. An allocator that refuses leaves it unheld, to be resolved on
+    /// demand.
+    fn hold(&mut self, ip: IpAddr, entry: Resolved) {
+        if !self.timers.reserve(self.len() + 1) || self.resolved.try_insert(ip, entry).is_err() {
+            return;
+        }
+        self.timers.rearm(ip, NEVER, entry.deadline);
+        if self.resolved.len() > self.capacity {
+            if let Some((oldest, given_up)) = self.resolved.pop_lru() {
+                self.timers.rearm(oldest, given_up.deadline, NEVER);
+            }
+        }
     }
 }
 

@@ -171,7 +171,7 @@ fn event_seeds() -> Vec<Vec<u8>> {
         WlanEvent::Associated {
             join: 4,
             bssid: AP,
-            ies: &[0x30, 0],
+            request: &[0x30, 0],
         },
         WlanEvent::JoinFailed {
             join: 4,

@@ -206,10 +206,10 @@ pub fn bind(socket: SocketId, local: SocketAddr) -> Result<u16, Errno> {
 /// # Errors
 ///
 /// The typed [`Errno`] the stack returned — [`Errno::NetworkUnreachable`]
-/// when no interface (or not the named one) reaches the peer, and
-/// [`Errno::OutOfRange`] for a datagram or echo socket naming an interface,
-/// or a link-local peer named without one where several links could reach
-/// it.
+/// when no interface (or not the named one) reaches a stream or datagram
+/// socket's peer, and [`Errno::OutOfRange`] for a datagram or echo socket
+/// naming an interface, or a stream's link-local peer named without one where
+/// several links could reach it.
 pub fn connect(
     socket: SocketId,
     peer: SocketAddr,
@@ -332,18 +332,21 @@ pub fn icmp_echo_socket(family: NetAddrFamily, deliver_port: u64) -> Result<Sock
 
 /// Send one ICMP/`ICMPv6` echo request from an echo `socket`. `dest` is
 /// [`None`] to use the connected peer (see [`connect`]); its port field is
-/// unused (ICMP has none) and must be zero. The caller chooses the
-/// `sequence`, and the `hop_limit` ([`None`] for the interface default); the
-/// stack owns the identifier.
+/// unused (ICMP has none) and must be zero. `interface` names the link that
+/// carries it, which a link-local destination needs where more than one could.
+/// The caller chooses the `sequence`, and the `hop_limit` ([`None`] for the
+/// interface default); the stack owns the identifier.
 ///
 /// # Errors
 ///
 /// The typed [`Errno`] the stack returned — [`Errno::NotConnected`] with
-/// no `dest` and no connected peer, [`Errno::NetworkUnreachable`],
+/// no `dest` and no connected peer, [`Errno::NotFound`] for an `interface`
+/// that is not there, [`Errno::NetworkUnreachable`],
 /// [`Errno::MessageTooLarge`], or a transport error.
 pub fn send_echo(
     socket: SocketId,
     dest: Option<SocketAddr>,
+    interface: Option<[u8; IF_NAME_LEN]>,
     sequence: u16,
     hop_limit: Option<NonZeroU8>,
     payload: &[u8],
@@ -351,6 +354,7 @@ pub fn send_echo(
     let request = SocketRequest::SendEcho {
         socket,
         dest,
+        interface,
         sequence,
         hop_limit,
         payload,
@@ -497,7 +501,7 @@ impl EchoSocket {
         hop_limit: Option<NonZeroU8>,
         payload: &[u8],
     ) -> Result<(), Errno> {
-        send_echo(self.socket, None, sequence, hop_limit, payload)
+        send_echo(self.socket, None, None, sequence, hop_limit, payload)
     }
 
     /// Hand `read` the next thing the stack delivered about one of this

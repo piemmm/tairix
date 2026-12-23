@@ -1,24 +1,21 @@
 //! One session in the front end: its worker driven through the session's
-//! host, its window — the Task Manager's view of it — each context's screen
-//! window, and its launches, followed as `tairix_riscos_app::launches` says.
+//! host, its status window while that is open, each context's screen window,
+//! and its launches, followed as `tairix_riscos_app::launches` says.
 
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use tairix_abi::driver::display::MAX_DAMAGE_RECTS;
 use tairix_abi::window_ipc::{
-    AppMenu, AppMenuItemId, CursorShape, MenuAnchor, MenuChild, MenuOwner, SlotPress, WindowEvent,
-    WindowRegion, WindowSizing,
+    AppMenu, AppMenuItemId, MenuAnchor, MenuChild, MenuOwner, SlotPress, WindowEvent, WindowRegion,
+    APP_MENU_LABEL_MAX,
 };
 use tairix_abi::Errno;
 use tairix_collections::OrderedMap;
 use tairix_crt::screen::Scaling;
-use tairix_display::fitted_damage;
-use tairix_geometry::{Rect, Region, Scale};
+use tairix_geometry::{Region, Scale};
 use tairix_machines::window::Refusal;
-use tairix_raster::Surface;
 use tairix_reclaim::PressureBand;
 use tairix_riscos_app::bar::Command as ScreenCommand;
 use tairix_riscos_app::guestbar::{self, GuestBar};
@@ -47,7 +44,7 @@ use tairix_riscos_session::protocol::{
 use tairix_rt::LogSink;
 use tairix_sandbox::rt::{RtSessionChannel, SessionMembers};
 use tairix_theme::Theme;
-use tairix_window::app::{self, Fitted, WindowPane};
+use tairix_window::app;
 use tairix_window::{pointer_input_events, pointer_point, Desktop, Refused};
 
 use crate::debugging::{self, DebugWindow};
@@ -55,6 +52,7 @@ use crate::files::{Delivered, Running};
 use crate::front::Client;
 use crate::screen::{Asked, ScreenWindow};
 use crate::speaker;
+use crate::status::StatusWindow;
 use crate::wimp::{Opened, Shown, WimpWindow};
 use tairix_audio::live::{Closings, Playback, Unheard};
 use tairix_riscos_app::launch::Line;
@@ -72,17 +70,18 @@ enum Stage {
     Running(Box<SessionHost>),
     /// It ended.
     Ended {
-        /// For a reason its window still tells.
+        /// For a reason its window tells.
         told: bool,
     },
 }
 
-/// The session's side of following its launches: its host asked, its window
-/// told, and whether what that shows changed.
+/// The session's side of following its launches: its host asked, its status
+/// told, whether what that shows changed, and whether the user is to be told.
 struct Following<'a> {
     host: &'a mut SessionHost,
     tasks: &'a mut Tasks,
     shown: bool,
+    telling: bool,
 }
 
 impl Asks for Following<'_> {
@@ -94,6 +93,7 @@ impl Asks for Following<'_> {
     fn note(&mut self, note: String) {
         self.tasks.note(note);
         self.shown = true;
+        self.telling = true;
     }
 
     fn boot_ended(&mut self) {
@@ -134,6 +134,8 @@ pub enum Need {
         side: Side,
         /// Its serial.
         serial: u32,
+        /// The context it is made for.
+        context: Context,
         /// The request.
         request: Vec<u8>,
     },
@@ -189,6 +191,7 @@ enum Telling {
     Relay {
         side: Side,
         serial: u32,
+        context: Context,
         request: Vec<u8>,
     },
     BootFailed {
@@ -320,11 +323,13 @@ impl Telling {
             Event::Relay {
                 serial,
                 side,
+                context,
                 request,
                 ..
             } => Self::Relay {
                 side,
                 serial,
+                context,
                 request: tairix_util::fallible::copied(request)?,
             },
             Event::BootFailed { line, error, .. } => Self::BootFailed {
@@ -552,13 +557,15 @@ struct Panes {
 pub struct Session {
     id: SessionId,
     kind: Kind,
-    pane: WindowPane,
-    surface: Surface,
+    /// Which machine the user knows it as.
+    number: u32,
     tasks: Tasks,
-    /// The window is to be painted whole.
-    owed: bool,
-    /// What else of the window is to be painted again.
-    damage: Region,
+    /// Its status window, while it is open.
+    window: Option<StatusWindow>,
+    /// It has something to tell the user, whose window may be closed.
+    telling: bool,
+    /// How the list of machines names it may have changed.
+    relisted: bool,
     stage: Stage,
     members: SessionMembers,
     screens: OrderedMap<Context, ScreenWindow>,
@@ -576,8 +583,6 @@ pub struct Session {
     parked: OrderedMap<u32, ScreenWindow>,
     /// It ended since the front end last asked.
     just_ended: bool,
-    /// Its window's pointer is the desktop's busy one.
-    busy: bool,
     /// The most its screens may hold of the front end, from its plan.
     screens_most: u64,
     /// The contexts whose screens were too large to show, said once each.
@@ -713,37 +718,23 @@ fn running(stage: &mut Stage) -> Option<&mut SessionHost> {
 }
 
 impl Session {
-    /// The window of session `id` of `kind`, its worker yet to start,
-    /// offering a run in the shared session where `offers_shared`.
-    ///
-    /// # Errors
-    ///
-    /// Why its window could not be opened.
-    pub fn open(
-        around: &mut Around<'_>,
-        (id, kind): (SessionId, Kind),
+    /// Session `id` of `kind`, machine `number` to the user, its worker yet to
+    /// start and no window open, offering a run in the shared session where
+    /// `offers_shared`.
+    pub fn new(
+        id: SessionId,
+        (kind, number): (Kind, u32),
         offers_shared: bool,
         members: SessionMembers,
-    ) -> Result<Self, String> {
-        let tasks = Tasks::new(kind, 0, offers_shared);
-        let (width, height) = tasks.extent(around.desktop.scale(), around.theme);
-        let surface = Surface::new(width, height).ok_or("no memory for its window")?;
-        let pane = WindowPane::open(
-            around.client,
-            around.endpoint,
-            &app::mode_for(width, height),
-            &tasks.title(),
-            WindowSizing::Fixed,
-        )
-        .map_err(|err| format!("its window could not be opened ({err})"))?;
-        Ok(Self {
+    ) -> Self {
+        Self {
             id,
             kind,
-            pane,
-            surface,
-            tasks,
-            owed: true,
-            damage: Region::with_budget(MAX_DAMAGE_RECTS),
+            number,
+            tasks: Tasks::new((kind, number), 0, offers_shared),
+            window: None,
+            telling: false,
+            relisted: true,
             stage: Stage::Starting,
             members,
             screens: OrderedMap::new(),
@@ -756,7 +747,6 @@ impl Session {
             launches: Launches::new(kind.isolated()),
             parked: OrderedMap::new(),
             just_ended: false,
-            busy: false,
             screens_most: 0,
             unshown: Vec::new(),
             refused: Vec::new(),
@@ -768,7 +758,72 @@ impl Session {
             unheard: None,
             slots: GuestSlots::new(id),
             menu: GuestMenu::default(),
-        })
+        }
+    }
+
+    /// Its status window opened, where it is not.
+    ///
+    /// # Errors
+    ///
+    /// Why it could not be.
+    pub fn open_window(&mut self, around: &mut Around<'_>) -> Result<(), String> {
+        if self.window.is_none() {
+            self.window = Some(StatusWindow::open(around, &self.tasks)?);
+        }
+        self.telling = false;
+        Ok(())
+    }
+
+    /// Its status window closed, the session going on without one.
+    pub fn close_window(&mut self, client: &mut Client) {
+        if let Some(window) = self.window.take() {
+            window.close(client);
+        }
+    }
+
+    /// The user read what its window said, and closed it.
+    pub fn read(&mut self) {
+        self.launches.read();
+    }
+
+    /// The desktop refused to make its status window: let go.
+    pub fn window_refused(&mut self) {
+        self.window = None;
+    }
+
+    /// Whether it has something to tell the user that no window of its in
+    /// their sight tells: once for each time it had.
+    pub fn take_telling(&mut self) -> bool {
+        core::mem::take(&mut self.telling)
+            && !self.window.as_ref().is_some_and(StatusWindow::on_show)
+    }
+
+    /// Whether how the list of machines names it may have changed since last
+    /// asked.
+    pub fn take_relisted(&mut self) -> bool {
+        core::mem::take(&mut self.relisted)
+    }
+
+    /// How a list of machines names it.
+    pub fn listed_as(&self) -> String {
+        self.tasks.listed_as(APP_MENU_LABEL_MAX)
+    }
+
+    /// Whether nothing is lost by its ending: it ended, or nothing runs in it
+    /// or waits to.
+    pub fn spent(&self) -> bool {
+        match self.stage {
+            Stage::Starting => false,
+            Stage::Running(_) => self.launches.idle(),
+            Stage::Ended { .. } => true,
+        }
+    }
+
+    /// Its window, where open, to be painted whole.
+    fn owe(&mut self) {
+        if let Some(window) = &mut self.window {
+            window.owe();
+        }
     }
 
     /// Its speaker's stream adopted, any it had let go, and the worker told;
@@ -835,7 +890,7 @@ impl Session {
         if let Stage::Running(host) = &mut self.stage {
             host.speaker(None);
         }
-        self.note(format!("The session went silent: {why}."));
+        self.aside(format!("The session went silent: {why}."));
     }
 
     fn let_speaker_go(&mut self) {
@@ -860,14 +915,19 @@ impl Session {
         self.kind
     }
 
-    /// Its window's id.
-    pub const fn window_id(&self) -> u64 {
-        self.pane.id()
+    /// Which machine the user knows it as.
+    pub const fn number(&self) -> u32 {
+        self.number
+    }
+
+    /// Its status window's id, while it is open.
+    pub fn window_id(&self) -> Option<u64> {
+        self.window.as_ref().map(StatusWindow::id)
     }
 
     /// Whether `window` is one of its windows.
     pub fn owns(&self, window: u64) -> bool {
-        self.pane.id() == window
+        self.window_id() == Some(window)
             || self.screen_of(window).is_some()
             || self.windows.values().any(|shown| shown.id() == window)
     }
@@ -880,7 +940,7 @@ impl Session {
             .map(|(&context, _)| context)
     }
 
-    /// Whether it ended of itself, nothing left to say in its window.
+    /// Whether it ended of itself with nothing to tell.
     pub const fn finished(&self) -> bool {
         matches!(self.stage, Stage::Ended { told: false })
     }
@@ -890,16 +950,24 @@ impl Session {
         matches!(self.stage, Stage::Running(_))
     }
 
-    /// `note` said in its window.
+    /// `note`, of something the user asked for that was not done or of an end
+    /// they did not ask for, told them: its window comes up to say it.
     pub fn note(&mut self, note: String) {
+        self.aside(note);
+        self.telling = true;
+    }
+
+    /// `note`, of something wanting that stops nothing the user asked for, kept
+    /// for when they look: its window says it, and does not come up to.
+    pub fn aside(&mut self, note: String) {
         self.tasks.note(note);
-        self.owed = true;
+        self.owe();
     }
 
     /// Whether a file may be run in the shared session from its window.
     pub fn offer_shared(&mut self, offers: bool) {
         self.tasks.offer_shared(offers);
-        self.owed = true;
+        self.owe();
     }
 
     /// Its worker started as `host` with `plan`'s memory; `delivered`
@@ -924,7 +992,7 @@ impl Session {
         ));
         host.run(true);
         self.pacing = Pacing::new();
-        self.owed = true;
+        self.owe();
         if self.kind.machine().is_none() {
             let Some(serial) = host.boot() else {
                 self.stage = Stage::Running(host);
@@ -978,15 +1046,20 @@ impl Session {
             host,
             tasks: &mut self.tasks,
             shown: false,
+            telling: false,
         };
         let came = step(&mut self.launches, &mut following);
-        self.owed |= following.shown;
+        let Following { shown, telling, .. } = following;
+        self.telling |= telling;
+        if shown {
+            self.owe();
+        }
         Some(came)
     }
 
     /// The session ended where following its launches says it does, an
-    /// isolated one with nothing left to run: its window kept where it ended
-    /// for a reason it tells.
+    /// isolated one with nothing left to run: kept where it ended for a reason
+    /// its window tells.
     fn ends(&mut self, ends: Option<bool>) {
         let Some(told) = ends else {
             return;
@@ -1024,6 +1097,12 @@ impl Session {
         if let Stage::Running(host) = &mut self.stage {
             host.desktop_screen(screen);
         }
+    }
+
+    /// `context`'s program showed the user something outside the session's own
+    /// windows.
+    pub fn showed(&mut self, context: Context) {
+        self.launches.seen(context);
     }
 
     /// Relay `serial`'s reply, or none where it could not be carried.
@@ -1200,15 +1279,22 @@ impl Session {
             Telling::Relay {
                 side,
                 serial,
+                context,
                 request,
-            } => needs.push(Need::Relay {
-                side,
-                serial,
-                request,
-            }),
+            } => {
+                if side == Side::Desktop {
+                    self.launches.seen(context);
+                }
+                needs.push(Need::Relay {
+                    side,
+                    serial,
+                    context,
+                    request,
+                });
+            }
             Telling::BootFailed { line, error } => {
                 self.tasks.boot_failed(&line, &error);
-                self.owed = true;
+                self.owe();
             }
             Telling::BootOmitted { count } => self.tasks.boot_omitted(count),
             Telling::Ended {
@@ -1227,7 +1313,8 @@ impl Session {
             }
             Telling::Task { context, name } => {
                 self.tasks.named(context, name);
-                self.owed = true;
+                self.relisted = true;
+                self.owe();
             }
             Telling::Unshown { context } => {
                 if let Some(window) = self.screens.remove(&context) {
@@ -1270,6 +1357,7 @@ impl Session {
                 } else {
                     label
                 };
+                self.launches.seen(context);
                 match self.slots.drawn((context, icon), label, size, pixels) {
                     Ok(()) => {}
                     Err(Errno::NoSpace) => self.bar_full(),
@@ -1338,7 +1426,8 @@ impl Session {
             name: None,
             asked_to_quit: false,
         });
-        self.owed = true;
+        self.relisted = true;
+        self.owe();
     }
 
     /// The title of `context`'s screen's window: its command window's own,
@@ -1352,6 +1441,7 @@ impl Session {
     }
 
     fn shown(&mut self, around: &mut Around<'_>, context: Context, screen: Screen) {
+        self.launches.seen(context);
         let title = self.screen_title(context);
         let held = self.shown_bytes(Some(context), None);
         if !admits(self.screens_most, held, &screen) {
@@ -1403,6 +1493,7 @@ impl Session {
         (window, context): (u32, Context),
         told: &Shown,
     ) {
+        self.launches.seen(context);
         if !self.slots.window(window, context) {
             self.note(String::from(
                 "A RISC OS window could not be shown under its application's slot: there was no memory to note it.",
@@ -1433,7 +1524,7 @@ impl Session {
             return;
         }
         let looks = around.looks();
-        self.open_window(
+        self.open_guest_window(
             (around.client, around.endpoint),
             (window, &shown),
             Opened::Own,
@@ -1443,7 +1534,7 @@ impl Session {
 
     /// Wimp window `window` opened on the desktop as `opened` where the
     /// session may show it beside its screens and other windows.
-    fn open_window(
+    fn open_guest_window(
         &mut self,
         (client, endpoint): (&mut Client, u64),
         (window, shown): (u32, &WindowShown<'_>),
@@ -1530,7 +1621,8 @@ impl Session {
         self.unshown.retain(|&other| other != context);
         self.titles.remove(&context);
         self.tasks.ended(context);
-        self.owed = true;
+        self.relisted = true;
+        self.owe();
         let window = self.screens.remove(&context);
         let ended = self
             .following(|launches, following| launches.ended(context, ending, offers, following));
@@ -1587,7 +1679,7 @@ impl Session {
     }
 
     /// The session's worker let go, every copy its launches kept let go with
-    /// it, its window kept open where `told`, for the reason it says.
+    /// it, the session kept where `told`, for the reason its window says.
     fn end(&mut self, told: bool) {
         // The wait-set keys its members by descriptor, so they go before the
         // host's pipes close.
@@ -1600,7 +1692,7 @@ impl Session {
         let was_running = self.running();
         self.stage = Stage::Ended { told };
         self.launches.end();
-        self.owed = true;
+        self.owe();
         self.just_ended |= was_running;
     }
 
@@ -1766,7 +1858,7 @@ impl Session {
                 Step::Open { handle, to } => {
                     if let Some(shown) = waiting.get(&handle) {
                         let opened = self.opened_as(to);
-                        self.open_window(
+                        self.open_guest_window(
                             (&mut *client, endpoint),
                             (handle, &shown.as_shown()),
                             opened,
@@ -1879,7 +1971,7 @@ impl Session {
         self.leave_desktop(client);
         self.end(false);
         self.close_screens(client);
-        let _ = self.pane.close(client);
+        self.close_window(client);
         let released = self.launches.take_released();
         (self.closing, released)
     }
@@ -1976,7 +2068,7 @@ impl Session {
         let Some(window_id) = event.window_id() else {
             return false;
         };
-        if window_id == self.pane.id() {
+        if self.window_id() == Some(window_id) {
             self.own_event(around, event, needs);
             return true;
         }
@@ -2158,26 +2250,28 @@ impl Session {
             if let Some(window) = self.screens.get_mut(&context) {
                 window.paused(paused);
             }
-            self.owed = true;
+            self.owe();
         }
     }
 
     fn quit(&mut self, context: Context) {
+        self.launches.seen(context);
         if let Stage::Running(host) = &mut self.stage {
             host.quit(context);
         }
     }
 
     fn quit_task(&mut self, context: Context) {
+        self.launches.seen(context);
         if let Stage::Running(host) = &mut self.stage {
             host.quit_task(context);
         }
     }
 
     fn own_event(&mut self, around: &mut Around<'_>, event: &WindowEvent, needs: &mut Vec<Need>) {
+        let mut damage = Region::new();
         match *event {
             WindowEvent::Pointer { x, y, action, .. } => {
-                let mut damage = Region::new();
                 for input in pointer_input_events(action, pointer_point(x, y)) {
                     if let Some(command) = self.tasks.on_input(&input, around.looks(), &mut damage)
                     {
@@ -2189,21 +2283,16 @@ impl Session {
                         }
                     }
                 }
-                for rect in damage.rects() {
-                    self.damage.add(*rect);
-                }
             }
             WindowEvent::Scrolled { dx, dy, .. } => {
-                let mut damage = Region::new();
                 let input = tairix_input::InputEvent::PointerScrolled { dx, dy };
                 self.tasks.on_input(&input, around.looks(), &mut damage);
-                for rect in damage.rects() {
-                    self.damage.add(*rect);
-                }
             }
-            WindowEvent::ContentReleased { .. } => self.pane.release_frames(),
-            WindowEvent::RedrawRequested { .. } => self.owed = true,
             _ => {}
+        }
+        if let Some(window) = &mut self.window {
+            window.told(event);
+            window.owe_parts(&damage);
         }
     }
 
@@ -2235,9 +2324,11 @@ impl Session {
         }
         let said = match settled {
             Ok(()) => return,
-            Err(Unfollowed::Cut) => String::from(
-                "A RISC OS menu has more rows than a menu shows: those past them are not shown.",
-            ),
+            Err(Unfollowed::Cut) => {
+                return self.aside(String::from(
+                    "A RISC OS menu has more rows than a menu shows: those past them are not shown.",
+                ));
+            }
             Err(Unfollowed::Unopened(err)) => {
                 format!("A RISC OS menu could not be shown ({err}).")
             }
@@ -2296,27 +2387,6 @@ impl Session {
         })
     }
 
-    /// Its window's pointer the desktop's busy one while a task's program
-    /// shows its hourglass. A refusal is said once, not asked again.
-    fn settle_pointer(&mut self, client: &mut Client) {
-        let busy = self.tasks.any_busy();
-        if busy == self.busy {
-            return;
-        }
-        self.busy = busy;
-        let shape = if busy {
-            CursorShape::Busy
-        } else {
-            CursorShape::Arrow
-        };
-        if let Err(err) = client.set_cursor(self.pane.id(), shape) {
-            app::report(
-                APP_NAME,
-                format_args!("a session's pointer could not be set ({err})"),
-            );
-        }
-    }
-
     /// The window `window` held back a present for a frame that came back.
     pub fn frame_returned(&mut self, client: &mut Client, window: u64) {
         if let Some(win) = self.debugging.as_mut().filter(|win| win.owns(window)) {
@@ -2325,13 +2395,8 @@ impl Session {
             }
             return;
         }
-        if self.pane.id() == window {
-            if let Err(err) = self.pane.present_deferred(client, &self.surface) {
-                app::report(
-                    APP_NAME,
-                    format_args!("a session's window could not be presented ({err})"),
-                );
-            }
+        if let Some(own) = self.window.as_mut().filter(|own| own.id() == window) {
+            own.frame_returned(client);
             return;
         }
         if let Some(screen) = self
@@ -2366,7 +2431,6 @@ impl Session {
             self.close_screens(around.client);
             self.leave_desktop(around.client);
         }
-        self.settle_pointer(around.client);
         let looks = around.looks();
         self.repeat_nested(around.now, looks);
         self.settle_panes((&mut *around.client, around.endpoint), looks);
@@ -2387,47 +2451,16 @@ impl Session {
         if let Some(Err(err)) = presented {
             self.debugger_lost(around.client, err);
         }
-        if !self.owed && self.damage.is_empty() && !self.tasks.owes() {
-            return;
-        }
-        let (width, height) = self.tasks.extent(scale, theme);
-        if (width, height) != (self.surface.width(), self.surface.height()) {
-            let Some(fresh) = Surface::new(width, height) else {
-                app::report(APP_NAME, "no memory to resize a session's window");
-                return;
-            };
-            match self
-                .pane
-                .resize(around.client, &app::mode_for(width, height))
-            {
-                Fitted::Adopted => self.surface = fresh,
-                Fitted::Deferred => return,
-                Fitted::Kept => app::report(APP_NAME, app::SIZE_KEPT),
-            }
-            self.owed = true;
-        }
-        if core::mem::take(&mut self.owed) {
-            let (width, height) = (self.surface.width(), self.surface.height());
-            self.damage.add(Rect::new(0, 0, width, height));
-        }
-        self.tasks
-            .render(&mut self.surface, scale, theme, &mut self.damage);
-        let painted = fitted_damage(&self.damage);
-        self.damage.clear();
-        let presented =
-            painted.map(|list| self.pane.present_list(around.client, &self.surface, &list));
-        if let Some(Err(err)) = presented {
-            app::report(
-                APP_NAME,
-                format_args!("a session's window could not be presented ({err})"),
-            );
+        if let Some(window) = &mut self.window {
+            window.point_busy(around.client, self.tasks.any_busy());
+            window.paint(around.client, looks, &mut self.tasks);
         }
     }
 
     /// The desktop's look changed: everything painted again, and the
     /// debugger's look asked again where it reads more or less.
     pub fn relook(&mut self, client: &mut Client, looks: (Scale, &Theme)) {
-        self.owed = true;
+        self.owe();
         for window in self.windows.values_mut() {
             window.relook(looks);
         }

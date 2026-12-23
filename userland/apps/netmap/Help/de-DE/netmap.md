@@ -42,15 +42,25 @@ Adresse mit Port, bei einem Webdienst seine URL.
 
 Die Karte wird über die Systeminformations-API und den Erkennungsdienst
 gelesen, und ihre Hosts werden von den eingestellten DNS-Servern benannt oder
-mit dem Namen, den sich die Geräte selbst geben; sie kontaktiert nie selbst
-einen Host und wird alle paar Sekunden neu gelesen, solange ihr Fenster offen
-ist. Außerdem sammelt sie die Dienste, die Geräte im lokalen Netz anbieten —
-Drucker, Dateifreigaben, Mediaplayer —, und ordnet jeden dem Host zu, der ihn
-anbietet. Schnittstellenadressen und Routen erfordern `CAP_SYSINFO_GLOBAL`;
-Hardwareadressen und der Nachbarcache erfordern `CAP_SYSINFO_HW`; angebotene
-Dienste erfordern `CAP_NET_DISCOVER_ALL`; das Benennen von Hosts per DNS
-erfordert `CAP_NET`. Fehlt eine davon, sagt die Karte, was sie nicht zeigen
-kann, und zeichnet den Rest.
+mit dem Namen, den sich die Geräte selbst geben. Sie wird alle paar Sekunden
+neu gelesen, solange ihr Fenster offen ist. Außerdem sammelt sie die Dienste,
+die Geräte im lokalen Netz anbieten — Drucker, Dateifreigaben, Mediaplayer —,
+und ordnet jeden dem Host zu, der ihn anbietet. Schnittstellenadressen und
+Routen erfordern `CAP_SYSINFO_GLOBAL`; Hardwareadressen und der Nachbarcache
+erfordern `CAP_SYSINFO_HW`; angebotene Dienste erfordern
+`CAP_NET_DISCOVER_ALL`; das Benennen von Hosts per DNS erfordert `CAP_NET`.
+Fehlt eine davon, sagt die Karte, was sie nicht zeigen kann, und zeichnet den
+Rest.
+
+Solange ihr Fenster offen ist, prüft die Karte auch, welche Hosts antworten.
+Sie sendet eine Echo-Anfrage an jeden ihr bekannten Host und an jede Adresse
+jedes kleinen Netzes, mit dem dieser Rechner verbunden ist, und sucht auf den
+antwortenden Hosts nach bekannten Diensten — Web, Dateifreigabe, Drucken,
+Fernanmeldung. Sie prüft keinen Host außerhalb der Netze, mit denen dieser
+Rechner verbunden ist, und fragt jeden etwa alle fünf Minuten erneut. Wählen
+Sie *Probe Settings…* in einem ihrer Menüs, um das zu ändern: *Polite*, die
+Voreinstellung, ist zurückhaltend; *Thorough* ist schneller und erfasst
+größere Netze; *Off* sendet nichts. Das Prüfen erfordert `CAP_NET_RAW`.
 
 Netmap wird aus der Programmbibliothek des Desktops oder per Name aus einer
 Shell gestartet und benötigt eine laufende grafische Sitzung; ohne sie meldet es

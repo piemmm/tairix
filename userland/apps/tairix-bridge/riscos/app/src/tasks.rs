@@ -19,6 +19,7 @@ use tairix_controls::{
 use tairix_fsmeta::preset::acorn::latin1_char;
 use tairix_geometry::{to_i32, Point, Rect, Region, Scale};
 use tairix_input::{InputEvent, PointerButton};
+use tairix_machines::menu::clipped;
 use tairix_procinfo::display::format_bytes as size;
 use tairix_raster::{Color, Surface};
 use tairix_riscos_kernel::machine::Machine;
@@ -139,6 +140,8 @@ const ACTS: [(Act, &str); 5] = [
 /// A session's window's content.
 pub struct Tasks {
     kind: Kind,
+    /// Which machine the user knows it as.
+    number: u32,
     guest_bytes: u64,
     /// Its tasks, in the order they were launched.
     listed: Vec<Task>,
@@ -168,6 +171,27 @@ struct Owed {
     buttons: bool,
 }
 
+/// What the user knows machine `number` as.
+fn machine_name(number: u32) -> String {
+    format!("Machine {number}")
+}
+
+/// The program a command line runs, as a list names it: the last part of its
+/// path, or its application's where that is the application's `!Run`.
+fn program_of(line: &str) -> &str {
+    line.rsplit(['.', ' '])
+        .find(|part| !part.is_empty() && !part.eq_ignore_ascii_case("!Run"))
+        .unwrap_or(line)
+}
+
+/// The lowest number none of the `machines` running has, `taken` saying which
+/// are.
+#[must_use]
+pub fn free_number(machines: usize, taken: impl Fn(u32) -> bool) -> u32 {
+    let most = len32(machines).saturating_add(1);
+    (1..most).find(|&number| !taken(number)).unwrap_or(most)
+}
+
 /// The bytes of a RISC OS string as the window shows them: each as its
 /// character in RISC OS's Latin-1, held to what may be drawn.
 #[must_use]
@@ -179,12 +203,14 @@ pub fn shown(bytes: &[u8]) -> String {
 }
 
 impl Tasks {
-    /// The window of a session of `kind` whose guest has `guest_bytes` of
-    /// RAM, offering a run in the shared session where `offers_shared`.
+    /// The window of a session of `kind`, machine `number`, whose guest has
+    /// `guest_bytes` of RAM, offering a run in the shared session where
+    /// `offers_shared`.
     #[must_use]
-    pub fn new(kind: Kind, guest_bytes: u64, offers_shared: bool) -> Self {
+    pub fn new((kind, number): (Kind, u32), guest_bytes: u64, offers_shared: bool) -> Self {
         let mut tasks = Self {
             kind,
+            number,
             guest_bytes,
             listed: Vec::new(),
             shared: None,
@@ -205,13 +231,32 @@ impl Tasks {
     /// The window's title.
     #[must_use]
     pub fn title(&self) -> String {
-        match self.kind {
-            Kind::Shared => String::from("TAIRiX Bridge"),
-            Kind::Isolated => String::from("TAIRiX Bridge — isolated session"),
-            Kind::Machine(Machine::Archimedes) => {
-                String::from("TAIRiX Bridge — machine mode, an Archimedes")
-            }
-        }
+        let kind = match self.kind {
+            Kind::Shared => "",
+            Kind::Isolated => ", isolated session",
+            Kind::Machine(Machine::Archimedes) => ", machine mode, an Archimedes",
+        };
+        format!("TAIRiX Bridge — {}{kind}", machine_name(self.number))
+    }
+
+    /// The machine as a list of machines names it: its name, then the first
+    /// program it runs and how many more, cut to `most` bytes.
+    #[must_use]
+    pub fn listed_as(&self, most: usize) -> String {
+        let name = machine_name(self.number);
+        let Some(first) = self.listed.first() else {
+            return clipped(&name, most);
+        };
+        let program = first
+            .name
+            .as_deref()
+            .unwrap_or_else(|| program_of(&first.line));
+        let more = match self.listed.len() - 1 {
+            0 => String::new(),
+            more => format!(", +{more}"),
+        };
+        let room = most.saturating_sub(name.len() + ": ".len() + more.len());
+        clipped(&format!("{name}: {}{more}", clipped(program, room)), most)
     }
 
     /// The tasks, in the order they were launched.

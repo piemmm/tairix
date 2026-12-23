@@ -24,6 +24,13 @@ nie sieht und mit ihrem letzten Programm endet. In gemeinsamer Sitzung
 ausführen führt eine Datei in der gemeinsamen Sitzung aus, woher sie auch
 stammt.
 
+Wer ein Programm startet, sieht nur das Programm. Das Fenster des Rechners, auf
+dem es läuft, erscheint von selbst nur, wenn etwas schiefgeht oder das Programm
+endet, ohne etwas gezeigt zu haben. Zum Öffnen wählen Sie den Rechner —
+Rechner 1, Rechner 2 und so weiter, jeweils mit dem, was er ausführt — unter
+Rechner im Menü von TAIRiX Bridge in der Symbolleiste. Das Schließen des
+Fensters lässt den Rechner und seine Programme weiterlaufen.
+
 Das Fenster einer Sitzung listet ihre Aufgaben, jede mit ihrem Speicher und
 ob sie angehalten oder beschäftigt ist, und was die gemeinsamen Bereiche der Sitzung belegen.
 Ausführen wählt eine Datei zum Ausführen; eine auf das Fenster gezogene oder
@@ -41,7 +48,7 @@ selbst bewegt, fängt ein Klick die Maus für es ein, und ein einzelnes Antippen
 der Meta-Taste gibt sie frei.
 
 Das Schließen aller Fenster lässt TAIRiX Bridge in der Symbolleiste: Ein Klick
-darauf öffnet das Fenster der gemeinsamen Sitzung wieder, und Beenden in
+darauf öffnet wieder das Fenster eines Rechners, und Beenden in
 seinem Menü beendet jede Sitzung und die Anwendung.
 
 Einstellungen wählt die Reihenfolge der Tasten, den Speicher, den jede Sitzung

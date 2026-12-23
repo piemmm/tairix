@@ -42,12 +42,15 @@ pub const SETTING_REFUSED: EventId = EventId(43_015);
 /// A network's access points ended WPA3 transition; it is never again joined
 /// with a PSK (`ssid`).
 pub const WPA3_ONLY: EventId = EventId(43_016);
+/// A radio's association request carried another RSN element than the join
+/// gave it (`iface`, `ssid`, `asked`, `sent`).
+pub const REQUEST_REWRITTEN: EventId = EventId(43_017);
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const ALL: [EventId; 17] = [
+    const ALL: [EventId; 18] = [
         READY,
         DEVICE_BOUND,
         DEVICE_UNBOUND,
@@ -65,6 +68,7 @@ mod tests {
         STORE_WRITE_FAILED,
         SETTING_REFUSED,
         WPA3_ONLY,
+        REQUEST_REWRITTEN,
     ];
 
     #[test]

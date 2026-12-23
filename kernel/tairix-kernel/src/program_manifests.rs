@@ -1566,12 +1566,12 @@ mod tests {
     // pair, plus `CAP_FS_ACCESS` to read the table of hardware makers its
     // bundle ships in `Resources/`, `CAP_SYSINFO_GLOBAL` for the interface
     // state and routing table, `CAP_SYSINFO_HW` for interface and neighbour
-    // hardware addresses, `CAP_NET` for the reverse DNS that names hosts,
-    // `CAP_NET_DISCOVER_ALL` to enumerate and browse every advertised service
-    // type, `CAP_NET_RAW` for the ICMP-echo and TCP sockets the active
-    // reachability probe opens, and `CAP_LOG_EMIT` to audit each probe
-    // campaign. Under a narrower ceiling the map states what it cannot do and
-    // draws the rest.
+    // hardware addresses, `CAP_NET` for the reverse DNS that names hosts and
+    // the reachability probe's TCP connects, `CAP_NET_DISCOVER_ALL` to
+    // enumerate and browse every advertised service type, `CAP_NET_RAW` for the
+    // probe's ICMP echoes, and `CAP_LOG_EMIT` to record each pass it makes.
+    // Under a narrower ceiling the map states what it cannot do and draws the
+    // rest.
     const NETMAP_REQUEST: &[CapabilityId] = &[
         CapabilityId::CONSOLE_WRITE,
         CapabilityId::FS_ACCESS,

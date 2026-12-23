@@ -14,14 +14,17 @@ use tairix_abi::wlan::{
 };
 use tairix_abi::{CapabilitySummary, Origin, ProcId, TrustDomain};
 use tairix_test_wlanap::authenticator::GroupKeys;
-use tairix_test_wlanap::beacon::ApSecurity;
-use tairix_test_wlanap::radio::{radio_info, Op, SimAp, SimRadio, GROUPS};
+use tairix_test_wlanap::beacon::{self, ApSecurity};
+use tairix_test_wlanap::radio::{
+    radio_info, HandshakeFault, Op, RequestRsne, SimAp, SimRadio, GROUPS,
+};
 use tairix_test_wlanap::Stream;
 use tairix_wlan::profile::{Known, Profile};
 use tairix_wlan::sme::{
     Ctx, Purpose, Refused, Settings, Station, StationEvent, JOIN_DEADLINE_NS, SCAN_DEADLINE_NS,
     SCAN_INTERVAL_MAX_NS,
 };
+use tairix_wlan::status::REASON_IE_IN_4WAY_DIFFERS;
 use tairix_wlan::MacAddress;
 use tairix_wlanchan::{Radio, WlanChannelServer};
 
@@ -82,6 +85,19 @@ fn home(security: ApSecurity) -> SimAp {
         security,
         b"correct horse",
     )
+}
+
+/// Another access point of that network, hardly heard.
+fn near(security: ApSecurity) -> SimAp {
+    let mut ap = SimAp::new(
+        HOME_B,
+        b"home",
+        channel(Band::Ghz2_4, 1),
+        security,
+        b"correct horse",
+    );
+    ap.signal_dbm = -88;
+    ap
 }
 
 struct World {
@@ -390,6 +406,133 @@ fn wpa3_joins_by_sae_and_rejoins_from_the_cached_pmk() {
     }
 }
 
+/// A radio that writes `rsne` into its association requests, in place of the
+/// one it is given.
+fn rewriting(rsne: Vec<u8>, aps: Vec<SimAp>, known: Profile) -> World {
+    let mut radio = SimRadio::new(radio_info(host_sae()), aps, 1);
+    radio.request_rsne = RequestRsne::Replaced(rsne);
+    world_on(radio, vec![known], *b"GB")
+}
+
+fn rsne(security: ApSecurity) -> Vec<u8> {
+    beacon::rsne(security).unwrap()
+}
+
+/// Regression: message 2 repeated the RSNE the radio was given, not the one
+/// it sent, so an AP that had been sent another ended the handshake at once
+/// and the right passphrase was reported wrong.
+#[test]
+fn the_handshake_repeats_what_the_radio_sent_not_what_it_was_asked_to() {
+    let world = rewriting(
+        rsne(ApSecurity::Wpa2),
+        vec![home(ApSecurity::Wpa2Capable)],
+        profile(b"home", b"correct horse"),
+    );
+    assert_eq!(world.failures(), []);
+    assert_eq!(world.connected()[0].3, Some(Akm::Psk));
+    let kinds: Vec<KeyKind> = world.radio().keys.iter().map(|key| key.kind).collect();
+    assert_eq!(
+        kinds,
+        [KeyKind::Pairwise, KeyKind::Group],
+        "the request offered no protection, so the AP gives no integrity key"
+    );
+    assert!(world.events.contains(&StationEvent::RequestRewritten {
+        network: personal(b"home"),
+        asked: rsne(ApSecurity::Wpa2Capable),
+        sent: rsne(ApSecurity::Wpa2),
+    }));
+}
+
+#[test]
+fn a_request_sent_as_asked_keeps_its_protection_whether_or_not_the_radio_says() {
+    for untold in [false, true] {
+        let mut radio = SimRadio::new(
+            radio_info(host_sae()),
+            vec![home(ApSecurity::Wpa2Capable)],
+            1,
+        );
+        if untold {
+            radio.request_rsne = RequestRsne::Untold;
+        }
+        let world = world_on(radio, vec![profile(b"home", b"correct horse")], *b"GB");
+        assert_eq!(world.state(), WlanState::Connected, "untold {untold}");
+        assert!(world
+            .radio()
+            .keys
+            .iter()
+            .any(|key| key.kind == KeyKind::Igtk));
+        assert!(!world
+            .events
+            .iter()
+            .any(|event| matches!(event, StationEvent::RequestRewritten { .. })));
+    }
+}
+
+#[test]
+fn a_request_for_other_security_than_was_asked_ends_the_join() {
+    let mut unprotected = rsne(ApSecurity::Wpa2Protected);
+    let capabilities = unprotected.len() - 2;
+    unprotected[capabilities..].fill(0);
+    for (security, sent, why) in [
+        (
+            ApSecurity::Wpa2Protected,
+            unprotected,
+            "no protection where it is required",
+        ),
+        (
+            ApSecurity::Wpa2,
+            rsne(ApSecurity::Wpa2Protected),
+            "another AKM",
+        ),
+        (ApSecurity::Wpa2, vec![48, 1, 1], "no RSNE that can be read"),
+    ] {
+        let world = rewriting(
+            sent.clone(),
+            vec![home(security)],
+            profile(b"home", b"correct horse"),
+        );
+        assert_eq!(world.failures(), [JoinFailure::DeviceFault], "{why}");
+        assert!(world.radio().keys.is_empty(), "{why}");
+        assert_eq!(world.radio().disconnects.len(), 1, "the AP is left: {why}");
+        assert!(
+            world.events.contains(&StationEvent::RequestRewritten {
+                network: personal(b"home"),
+                asked: rsne(security),
+                sent,
+            }),
+            "{why}"
+        );
+    }
+}
+
+/// Regression: a handshake frame that reached the host before the word of
+/// the association was dropped, and the join waited for the AP to send it
+/// again.
+#[test]
+fn a_handshake_begun_before_the_association_is_told_is_answered_at_once() {
+    for security in [ApSecurity::Wpa2, ApSecurity::Wpa3 { h2e: true }] {
+        let mut radio = SimRadio::new(radio_info(host_sae()), vec![home(security)], 1);
+        radio.handshake_fault = Some(HandshakeFault::FirstEarly);
+        let world = world_on(radio, vec![profile(b"home", b"correct horse")], *b"GB");
+        assert_eq!(world.state(), WlanState::Connected, "{security:?}");
+    }
+}
+
+#[test]
+fn an_ap_that_says_the_elements_differ_does_not_blame_the_passphrase() {
+    for (reason, failure) in [
+        (15, JoinFailure::WrongPassphrase),
+        (REASON_IE_IN_4WAY_DIFFERS, JoinFailure::Refused),
+    ] {
+        let mut radio = SimRadio::new(radio_info(host_sae()), vec![home(ApSecurity::Wpa2)], 1);
+        radio.leave_on = Some((Op::EapolTx, reason));
+        let world = world_on(radio, vec![profile(b"home", b"correct horse")], *b"GB");
+        assert_eq!(world.failures(), [failure], "reason {reason}");
+        let status = world.station.status(iface());
+        assert_eq!(status.failure_code, reason);
+    }
+}
+
 /// Regression: a radio whose association request carries the RSNE alone ran
 /// hash-to-element, and its message 2 named an RSNXE the request never
 /// carried, so the AP refused the handshake.
@@ -647,17 +790,9 @@ fn a_hidden_network_is_probed_for_by_name() {
 
 #[test]
 fn a_weak_link_roams_to_a_much_better_bss_of_its_network() {
-    let mut near = SimAp::new(
-        HOME_B,
-        b"home",
-        channel(Band::Ghz2_4, 1),
-        ApSecurity::Wpa2,
-        b"correct horse",
-    );
-    near.signal_dbm = -88;
     let mut world = World::new(
         host_sae(),
-        vec![home(ApSecurity::Wpa2), near],
+        vec![home(ApSecurity::Wpa2), near(ApSecurity::Wpa2)],
         vec![profile(b"home", b"correct horse")],
     );
     assert_eq!(world.radio().associated(), Some(MacAddress::new(HOME_A)));
@@ -675,6 +810,28 @@ fn a_weak_link_roams_to_a_much_better_bss_of_its_network() {
         world.radio().ports[0].1.network,
         "the network's identity is the same"
     );
+}
+
+#[test]
+fn a_roam_is_held_to_the_protection_the_link_came_to_have() {
+    for (sent, roams) in [(ApSecurity::Wpa2Capable, false), (ApSecurity::Wpa2, true)] {
+        let mut world = rewriting(
+            rsne(sent),
+            vec![home(ApSecurity::Wpa2Capable), near(ApSecurity::Wpa2)],
+            profile(b"home", b"correct horse"),
+        );
+        assert_eq!(world.radio().associated(), Some(MacAddress::new(HOME_A)));
+        world.radio_mut().set_signal(MacAddress::new(HOME_B), -50);
+        world.radio_mut().set_signal(MacAddress::new(HOME_A), -80);
+        world.pump();
+        world.advance(SECOND);
+        let stands = if roams { HOME_B } else { HOME_A };
+        assert_eq!(
+            world.radio().associated(),
+            Some(MacAddress::new(stands)),
+            "a link by a request for {sent:?}"
+        );
+    }
 }
 
 #[test]
@@ -1271,7 +1428,7 @@ fn a_scan_asked_for_during_a_join_runs_once_it_settles() {
 #[test]
 fn a_stale_refusal_is_left_to_the_event_that_explains_it() {
     let mut radio = SimRadio::new(radio_info(host_sae()), vec![home(ApSecurity::Wpa2)], 1);
-    radio.leave_on = Some(Op::SetKey);
+    radio.leave_on = Some((Op::SetKey, 1));
     let world = world_with(radio, vec![profile(b"home", b"correct horse")]);
     assert_eq!(
         world.failures()[0],
@@ -1283,7 +1440,7 @@ fn a_stale_refusal_is_left_to_the_event_that_explains_it() {
 #[test]
 fn a_message_3_resent_while_the_port_opens_is_answered() {
     let mut radio = SimRadio::new(radio_info(host_sae()), vec![home(ApSecurity::Wpa2)], 1);
-    radio.lose_message_4 = true;
+    radio.handshake_fault = Some(HandshakeFault::Message4Lost);
     let world = world_with(radio, vec![profile(b"home", b"correct horse")]);
     assert_eq!(world.state(), WlanState::Connected);
     assert!(

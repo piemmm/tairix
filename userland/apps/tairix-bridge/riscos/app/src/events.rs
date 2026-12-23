@@ -19,6 +19,13 @@ pub const PLACED_ISOLATED: &str = "TAIRiX Bridge: a program runs in an isolated 
 pub const MACHINE_BOUNDARY: EventId = EventId(39_005);
 /// The desktop refused a context's screen its window, and why.
 pub const SCREEN_REFUSED: EventId = EventId(39_006);
+/// A machine's status window opened, and for what.
+pub const STATUS_OPENED: EventId = EventId(39_007);
+/// [`STATUS_OPENED`]'s message for a window the user asked for.
+pub const STATUS_ASKED: &str = "TAIRiX Bridge: a machine's window opened for the user";
+/// [`STATUS_OPENED`]'s message for a window that opened itself to say
+/// something went wrong, or that a program ended with nothing to show.
+pub const STATUS_TELLING: &str = "TAIRiX Bridge: a machine's window opened to tell of a problem";
 
 #[cfg(test)]
 mod tests {
@@ -33,6 +40,7 @@ mod tests {
             LAUNCH_PLACED,
             MACHINE_BOUNDARY,
             SCREEN_REFUSED,
+            STATUS_OPENED,
         ] {
             assert!(tairix_log::registry::RISCOS.contains(id), "{id:?}");
         }

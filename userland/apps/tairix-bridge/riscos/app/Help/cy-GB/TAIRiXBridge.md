@@ -22,6 +22,13 @@ rhedeg mewn sesiwn ynysig ei hun, nad yw byth yn gweld eich ffolder RISC OS ac
 sy'n dod i ben gyda'i rhaglen olaf. Mae Rhedeg yn y Sesiwn a Rennir yn rhedeg
 ffeil yn y sesiwn a rennir, o ble bynnag y daeth.
 
+Mae rhedeg rhaglen yn dangos y rhaglen yn unig. Dim ond pan aiff rhywbeth o'i
+le, neu pan ddaw'r rhaglen i ben heb ddangos dim, y daw ffenestr y peiriant y
+mae'n rhedeg arno i'r golwg ohoni'i hun. I'w hagor, dewiswch y peiriant —
+Peiriant 1, Peiriant 2 ac yn y blaen, pob un gyda'r hyn y mae'n ei redeg — o dan
+Peiriannau yn newislen TAIRiX Bridge ar y bar eiconau. Mae cau'r ffenestr yn
+gadael y peiriant a'i raglenni'n rhedeg.
+
 Mae ffenestr sesiwn yn rhestru ei thasgau, pob un gyda'i chof ac a yw wedi'i
 seibio neu'n brysur, a'r hyn y mae ardaloedd a rennir y sesiwn yn ei ddal. Mae Rhedeg yn
 dewis ffeil i'w rhedeg; mae ffeil a ollyngir ar y ffenestr, neu a agorir gyda
@@ -38,7 +45,7 @@ ei hun, mae clic yn dal y llygoden iddi, ac mae un tap ar y fysell Meta yn ei
 rhyddhau.
 
 Mae cau pob ffenestr yn gadael TAIRiX Bridge ar y bar eiconau: mae clic arno
-yn ailagor ffenestr y sesiwn a rennir, ac mae Gadael yn ei ddewislen yn dod
+yn ailagor ffenestr peiriant, ac mae Gadael yn ei ddewislen yn dod
 â phob sesiwn a'r ap i ben.
 
 Mae Gosodiadau yn dewis trefn y botymau, y cof y caiff pob sesiwn ei gymryd, a

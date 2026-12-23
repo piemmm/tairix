@@ -134,7 +134,7 @@ reads one value of it.
 | `43006` `REQUEST_REFUSED` | a request was refused for who asked (`uid`, `op`, `error`) |
 | `43007` `CONNECTED` | a radio joined a network (`iface`, `ssid`, `bssid`, `roam`) |
 | `43008` `DISCONNECTED` | a radio left a network (`iface`, `ssid`, `reason`, `by_peer`, `requested`) |
-| `43009` `CREDENTIAL_FAILED` | a join failed on its passphrase (`iface`, `ssid`) |
+| `43009` `CREDENTIAL_FAILED` | a join failed on its passphrase (`iface`, `ssid`, `failure`, `code`) |
 | `43010` `JOIN_FAILED` | a join failed otherwise (`iface`, `ssid`, `failure`, `code`) |
 | `43011` `FORGOTTEN` | a remembered network was forgotten (`ssid`, `uid`) |
 | `43012` `POLICY_APPLIED` | the machine's policy was applied (`control`, `country`) |
@@ -142,5 +142,6 @@ reads one value of it.
 | `43014` `STORE_WRITE_FAILED` | the store could not be written (`error`) |
 | `43015` `SETTING_REFUSED` | a radio refused a setting (`iface`, `error`) |
 | `43016` `WPA3_ONLY` | a network's access points ended WPA3 transition (`ssid`) |
+| `43017` `REQUEST_REWRITTEN` | a radio's association request carried another RSN element than the join gave it (`iface`, `ssid`, `asked`, `sent`) |
 
 SSIDs are logged as bytes, never as text a terminal could obey.

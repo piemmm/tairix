@@ -99,9 +99,7 @@ const REPLY_DENIED_OVERSIZE: Field<'static> = Field {
     value: tairix_log::FieldValue::Str("oversize_reply"),
 };
 
-/// Why a reply was refused: no such in-flight call. The ticket timed out,
-/// was cancelled, or is forged — a late reply after a missed deadline is the
-/// common case and is preceded by its own `CallTimedOut` record.
+/// Why a reply was refused: no call ever posted here bore the ticket.
 const REPLY_DENIED_UNKNOWN_TICKET: Field<'static> = Field {
     key: "reason",
     value: tairix_log::FieldValue::Str("unknown_ticket"),
@@ -442,8 +440,11 @@ fn copying(reply: &[u8]) -> impl FnMut(&mut [u8]) -> Result<(), Infallible> + '_
 
 /// Why one attempt at answering an in-service call did not.
 enum Unanswered<E> {
-    /// No such call is in service.
+    /// No call ever posted here bore the ticket.
     Unknown,
+    /// The call is not in service: it ended before the answer came, or the
+    /// server has not received it.
+    NotServing,
     /// The call kept no room that holds the answer, and none was brought.
     Roomless,
     /// Writing the answer failed; the call stays in service.
@@ -2181,6 +2182,11 @@ impl CallEndpoint {
                     );
                     return Ok(Err(Errno::NotFound));
                 }
+                Err(Unanswered::NotServing) => {
+                    drop(brought);
+                    record(audit, AuditEvent::CallReplyLate, &[id_field, ticket_field]);
+                    return Ok(Err(Errno::NotFound));
+                }
                 Err(Unanswered::Unfilled(err)) => return Err(err),
                 // Made outside the lock, and wiped on drop like every room.
                 Err(Unanswered::Roomless) => match CallPayload::empty(len) {
@@ -2212,7 +2218,11 @@ impl CallEndpoint {
     ) -> Result<Woken, Unanswered<E>> {
         let mut g = self.inner.lock();
         let Some(call) = Self::in_service(&mut g, ticket) else {
-            return Err(Unanswered::Unknown);
+            return Err(if ticket < g.next_ticket {
+                Unanswered::NotServing
+            } else {
+                Unanswered::Unknown
+            });
         };
         if len > call.answer_cap {
             let kept = call.room.take();
@@ -2314,7 +2324,7 @@ impl CallEndpoint {
     ) -> Result<Woken, Unanswered<E>> {
         completed
             .map(|(woken, _kept)| woken)
-            .map_err(|_withdrawn| Unanswered::Unknown)
+            .map_err(|_withdrawn| Unanswered::NotServing)
     }
 
     /// Return a room whose fill failed where it came from: the call that kept
@@ -3821,6 +3831,34 @@ mod tests {
         assert!(sink.ids().contains(&AuditEvent::CallReplyDenied.id().0));
     }
 
+    /// A caller may end while its call is being served, so the server's
+    /// answer is an ordinary race and not a refusal worth an alarm; the
+    /// ticket after the last one posted never named a call.
+    #[test]
+    fn a_reply_to_a_call_that_ended_is_late_and_one_never_posted_is_denied() {
+        let sink = RecordingSink::new();
+        let ep = open_endpoint(&sink);
+        let caller = task_with(7, &[]);
+        let ticket = ep
+            .post(&caller, POSTER_SCHED, b"q", u64::MAX, NO_LIMIT, &sink)
+            .expect("posted");
+        recv_one(&ep).expect("received");
+        assert_eq!(ep.cancel_posted_by(7, &sink), 1);
+
+        assert_eq!(
+            ep.reply(ticket, b"r", &sink).expect_err("ended"),
+            Errno::NotFound
+        );
+        assert!(!sink.ids().contains(&AuditEvent::CallReplyDenied.id().0));
+
+        assert_eq!(
+            ep.reply(CallTicket(ticket.0 + 1), b"r", &sink)
+                .expect_err("never posted"),
+            Errno::NotFound
+        );
+        assert!(sink.ids().contains(&AuditEvent::CallReplyDenied.id().0));
+    }
+
     /// A stalled server that misses its deadline leaves a record of its own.
     ///
     /// Retiring the ticket is what makes the server's eventual reply bounce,
@@ -3852,7 +3890,7 @@ mod tests {
         // The stalled server finally replies; the ticket is gone.
         let err = ep.reply(ticket, b"r", &sink).expect_err("ticket retired");
         assert_eq!(err, Errno::NotFound);
-        assert!(sink.ids().contains(&AuditEvent::CallReplyDenied.id().0));
+        assert!(!sink.ids().contains(&AuditEvent::CallReplyDenied.id().0));
     }
 
     /// Retiring the ticket makes the timeout edge-triggered: a wait loop that
@@ -5013,7 +5051,7 @@ mod tests {
             answered.map(core::result::Result::err),
             Ok(Some(Errno::NotFound))
         );
-        assert!(sink.ids().contains(&AuditEvent::CallReplyDenied.id().0));
+        assert!(!sink.ids().contains(&AuditEvent::CallReplyDenied.id().0));
         assert!(matches!(
             ep.take_reply(7, ticket, 0, &sink),
             ReplyOutcome::Unknown

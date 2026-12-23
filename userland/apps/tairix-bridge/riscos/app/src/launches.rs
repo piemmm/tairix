@@ -3,9 +3,10 @@
 //! each `!Boot` before them, those asked and not yet answered, and each
 //! task's, a launch's last line holding a copy of what it runs until its task
 //! ends, to run again in machine mode; the discs whose `!Boot` has run, each
-//! once per session and only once its line has; and when an isolated session
-//! ends, with nothing left to run, and whether its window must still tell
-//! why.
+//! once per session and only once its line has; the launches that have shown
+//! the user nothing yet, one of which ending so is said; and when an isolated
+//! session ends, with nothing left to run, and whether its window must still
+//! tell why.
 //!
 //! Every copy let go is held for the caller to close off the window loop.
 
@@ -71,6 +72,15 @@ struct Followed {
     context: Option<Context>,
 }
 
+/// A launch that has shown the user nothing yet.
+struct Unseen {
+    /// Its line, as the window shows it.
+    line: String,
+    /// The tasks it may yet show something by: its own, and those the guest
+    /// started while it was the last launched.
+    tasks: Vec<Context>,
+}
+
 /// How a task's end leaves its session.
 #[derive(Debug)]
 pub struct Ended<K> {
@@ -100,7 +110,10 @@ pub struct Launches<K> {
     resetting: OrderedSet<Context>,
     /// The discs whose `!Boot` has run.
     booted: Vec<Vec<u8>>,
-    /// A launch failed or a task ended for a reason, and the window said so.
+    /// The launches that have shown nothing yet, in order.
+    unseen: Vec<Unseen>,
+    /// A launch failed or a task ended for a reason, and the user has yet to
+    /// close the window that says so.
     said: bool,
     /// The copies let go, for the caller to close.
     released: Vec<K>,
@@ -120,6 +133,7 @@ impl<K> Launches<K> {
             running: OrderedMap::new(),
             resetting: OrderedSet::new(),
             booted: Vec::new(),
+            unseen: Vec::new(),
             said: false,
             released: Vec::new(),
         }
@@ -185,6 +199,8 @@ impl<K> Launches<K> {
         let line = task_line(&queued.line.text);
         if let Some(disc) = &queued.line.boots {
             self.boot_ran(disc);
+        } else if !queued.line.text.is_empty() {
+            self.await_sight(&line, context);
         }
         if self.running.try_reserve(1).is_err() {
             self.release(queued.kept);
@@ -202,6 +218,11 @@ impl<K> Launches<K> {
     /// as a launched task's is, until it ends.
     pub fn started(&mut self, context: Context, line: &[u8], asks: &mut impl Asks) -> String {
         let shown_line = task_line(line);
+        if let Some(launch) = self.unseen.last_mut() {
+            if launch.tasks.try_reserve(1).is_ok() {
+                launch.tasks.push(context);
+            }
+        }
         let kept = tairix_util::fallible::copied(line).map(|text| Queued {
             line: Line {
                 text,
@@ -247,6 +268,65 @@ impl<K> Launches<K> {
         self.ends()
     }
 
+    /// The user read what was said: a clean end has nothing left to tell.
+    pub const fn read(&mut self) {
+        self.said = false;
+    }
+
+    /// Task `context` showed the user something, or the user ended it: its
+    /// launch's end needs no telling.
+    pub fn seen(&mut self, context: Context) {
+        self.unseen
+            .retain(|launch| !launch.tasks.contains(&context));
+    }
+
+    /// Launch of `line`, its task `context`, followed until it shows
+    /// something; unfollowed where there is no room to.
+    fn await_sight(&mut self, line: &str, context: Context) {
+        let mut tasks = Vec::new();
+        let room = self.unseen.try_reserve(1).is_ok() && tasks.try_reserve_exact(1).is_ok();
+        if let Some(line) = room
+            .then(|| tairix_util::fallible::concatenated(&[line]))
+            .flatten()
+        {
+            tasks.push(context);
+            self.unseen.push(Unseen { line, tasks });
+        }
+    }
+
+    /// Task `context` ended, its launch's last where none it may show
+    /// something by is left, which is said unless its end already was.
+    fn unseen_ended(&mut self, context: Context, told: bool, asks: &mut impl Asks) {
+        let Some(at) = self
+            .unseen
+            .iter()
+            .position(|launch| launch.tasks.contains(&context))
+        else {
+            return;
+        };
+        let launch = &mut self.unseen[at];
+        launch.tasks.retain(|&task| task != context);
+        if !told && !launch.tasks.is_empty() {
+            return;
+        }
+        let launch = self.unseen.remove(at);
+        if !told {
+            self.say(
+                asks,
+                format!("{} finished without showing anything.", launch.line),
+            );
+        }
+    }
+
+    /// Whether nothing runs or waits to: no boot, no task, no launch.
+    #[must_use]
+    pub fn idle(&self) -> bool {
+        self.boot.is_none()
+            && self.running.is_empty()
+            && self.asking.is_empty()
+            && self.waiting.is_empty()
+    }
+
     /// Task `context` to be launched again in its window once it ends: false
     /// where there is no room to follow it.
     pub fn reset(&mut self, context: Context) -> bool {
@@ -281,6 +361,7 @@ impl<K> Launches<K> {
             }
             None
         };
+        self.unseen_ended(context, reset || ending.is_some(), asks);
         if self.boot.is_some_and(|boot| boot.context == Some(context)) {
             self.boot = None;
             asks.boot_ended();
@@ -324,6 +405,7 @@ impl<K> Launches<K> {
         }
         self.resetting.clear();
         self.booted.clear();
+        self.unseen.clear();
     }
 
     /// `kept` let go, held for the caller to close.
@@ -420,11 +502,7 @@ impl<K> Launches<K> {
     /// Whether the session ends, isolated with nothing left to run: whether
     /// its window must still tell why, where it does.
     fn ends(&self) -> Option<bool> {
-        let idle = self.boot.is_none()
-            && self.running.is_empty()
-            && self.asking.is_empty()
-            && self.waiting.is_empty();
-        (self.isolated && idle).then_some(self.said)
+        (self.isolated && self.idle()).then_some(self.said)
     }
 }
 
@@ -527,6 +605,7 @@ mod tests {
         let mut launches = booting(vec![run(zarch)], "!Zarch", &mut desk);
         launches.ended(1, None, false, &mut desk);
         launches.launched(0, 2, &mut desk);
+        launches.seen(2);
         let ended = launches.ended(2, None, false, &mut desk);
         assert_eq!(
             (ended.offer, ended.ends),
@@ -534,6 +613,99 @@ mod tests {
             "nothing to tell"
         );
         assert_eq!(launches.take_released(), ["!Zarch"], "its copy let go");
+    }
+
+    /// A session with `line` launched as task 2, its boot over.
+    fn launched(line: &str, desk: &mut Desk) -> Launches<&'static str> {
+        let mut launches = booting(vec![run(line)], "it", desk);
+        launches.ended(1, None, false, desk);
+        launches.launched(0, 2, desk);
+        launches
+    }
+
+    /// A program that ends having shown nothing leaves the user who ran it with
+    /// nothing to see, so that is said, once, as its last task ends; one that
+    /// showed something, that said why it ended, or that is to run again is not.
+    #[test]
+    fn a_launch_that_ends_having_shown_nothing_is_said_and_no_other_is() {
+        let said = ["Run X finished without showing anything."];
+        let mut desk = Desk::default();
+        let mut launches = launched("Run X", &mut desk);
+        assert!(!launches.idle());
+        assert_eq!(
+            launches.ended(2, None, false, &mut desk).ends,
+            Some(true),
+            "its window is kept to say so"
+        );
+        assert_eq!(desk.notes, said);
+        assert!(launches.idle());
+
+        let mut desk = Desk::default();
+        let mut launches = launched("Run X", &mut desk);
+        launches.started(3, b"Run Y", &mut desk);
+        launches.ended(2, None, false, &mut desk);
+        assert!(desk.notes.is_empty(), "what it started may yet show it");
+        launches.ended(3, None, false, &mut desk);
+        assert_eq!(desk.notes, said);
+
+        for by in [2, 3] {
+            let mut desk = Desk::default();
+            let mut launches = launched("Run X", &mut desk);
+            launches.started(3, b"Run Y", &mut desk);
+            launches.seen(by);
+            launches.ended(2, None, false, &mut desk);
+            let ends = launches.ended(3, None, false, &mut desk).ends;
+            assert_eq!(
+                (ends, desk.notes.len()),
+                (Some(false), 0),
+                "task {by} shown"
+            );
+        }
+
+        let mut desk = Desk::default();
+        let mut launches = launched("Run X", &mut desk);
+        launches.ended(2, Some("it faulted"), false, &mut desk);
+        assert_eq!(desk.notes, ["Run X ended: it faulted."], "said once");
+
+        let mut desk = Desk::default();
+        let mut launches = launched("Run X", &mut desk);
+        assert!(launches.reset(2));
+        launches.ended(2, None, false, &mut desk);
+        assert!(desk.notes.is_empty(), "it runs again");
+        launches.launched(1, 4, &mut desk);
+        launches.ended(4, None, false, &mut desk);
+        assert_eq!(desk.notes, said, "and is followed again");
+    }
+
+    /// A session keeps its end for the user only while something it said is
+    /// unread: one read and closed, a program's quitting ends it outright.
+    #[test]
+    fn a_session_ends_outright_once_what_it_said_was_read() {
+        for read in [false, true] {
+            let mut desk = Desk::default();
+            let mut launches = launched("Run X", &mut desk);
+            launches.seen(2);
+            launches.queue(vec![run("Run Y")], None, &mut desk);
+            launches.refused(1, "there is no such file", &mut desk);
+            assert_eq!(desk.notes.len(), 1);
+            if read {
+                launches.read();
+            }
+            let ends = launches.ended(2, None, false, &mut desk).ends;
+            assert_eq!(ends, Some(!read), "read: {read}");
+        }
+    }
+
+    /// A `!Boot` shows nothing by its nature, and neither does the session's
+    /// own boot.
+    #[test]
+    fn a_boot_showing_nothing_is_nothing_to_say() {
+        let mut desk = Desk::default();
+        let mut launches = booting(vec![boot("!A"), run("Run X")], "it", &mut desk);
+        launches.ended(1, None, false, &mut desk);
+        launches.launched(0, 2, &mut desk);
+        launches.ended(2, None, false, &mut desk);
+        assert!(desk.notes.is_empty(), "{:?}", desk.notes);
     }
 
     /// An isolated session none of whose lines can be launched ends with

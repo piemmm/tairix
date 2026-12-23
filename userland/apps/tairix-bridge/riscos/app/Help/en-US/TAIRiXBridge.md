@@ -22,6 +22,12 @@ of its own, which never sees your RISC OS folder and ends with its last
 program. Run in Shared Session runs a file in the shared session wherever it
 came from.
 
+Running a program shows the program alone. The window of the machine it runs in
+comes up by itself only when something goes wrong, or when the program ends
+having shown nothing. To open it, choose the machine — Machine 1, Machine 2 and
+so on, each with what it runs — from Machines on TAIRiX Bridge's icon-bar menu.
+Closing the window leaves the machine and its programs running.
+
 A session's window lists its tasks, each with its memory and whether it is
 paused or busy, and what the session's shared areas hold. Run picks a file to run; a
 file dropped on the window, or opened with TAIRiX Bridge, runs too. Choosing
@@ -37,7 +43,7 @@ itself, a click captures the mouse for it, and a lone tap of the Meta key
 releases it.
 
 Closing every window leaves TAIRiX Bridge on the icon bar: a click on it
-opens the shared session's window again, and Quit on its menu ends every
+opens a machine's window again, and Quit on its menu ends every
 session and the application.
 
 Settings chooses the order of the buttons, the memory each session may

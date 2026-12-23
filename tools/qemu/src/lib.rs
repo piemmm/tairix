@@ -9,19 +9,11 @@
 //! # Contract
 //!
 //! A *QEMU integration test* is a `no_std`, `no_main` kernel binary built for
-//! one of the Tier-1 bare-metal targets. The binary signals its result back
-//! to the host through an architecture-specific debug-exit device (today only
-//! x86_64's `isa-debug-exit`; Stage 3b/3c/3d ports will add their own):
-//!
-//! * Writing the byte `SUCCESS_EXIT_CODE` (`0x10`) to the device causes QEMU
-//!   to exit with status `(0x10 << 1) | 1 == 0x21` (33). The runner treats
-//!   this — and **only** this — as success.
-//! * Writing any other byte causes QEMU to exit with a different status; the
-//!   runner treats every such status as a test failure.
-//!
-//! The convention is the one popularised by the phil-opp `blog_os` series and
-//! is the same one used by `bootimage`. It is encoded as
-//! [`Outcome::from_qemu_status`] so the rule lives in exactly one place.
+//! one of the Tier-1 bare-metal targets. The binary ends QEMU through its
+//! architecture's debug-exit channel (`isa-debug-exit` on x86_64, semihosting
+//! on aarch64, the `SiFive` Test device on riscv64) with the status its result
+//! has on every one of them: [`tairix_arch_api::qemu_exit::PASS_STATUS`] is
+//! success, and **only** that. [`Outcome::from_qemu_status`] is the one decoder.
 //!
 //! # Timeouts and flakiness
 //!
@@ -95,16 +87,6 @@ pub mod riscv64;
 pub mod screendump;
 pub mod x86_64;
 
-/// Byte the kernel writes to its architecture-specific debug-exit device to
-/// report success. The corresponding QEMU process exit status is
-/// `(SUCCESS_EXIT_CODE << 1) | 1`.
-pub const SUCCESS_EXIT_CODE: u8 = 0x10;
-
-/// Byte the kernel writes to its architecture-specific debug-exit device to
-/// report failure. The runner treats every non-success exit status as
-/// failure; the kernel-side helper uses this value for clarity in logs.
-pub const FAILURE_EXIT_CODE: u8 = 0x11;
-
 /// I/O port the QEMU `isa-debug-exit` device listens on for x86_64 tests.
 ///
 /// Re-exported from [`x86_64::ISA_DEBUG_EXIT_IOPORT`] for callers that
@@ -120,7 +102,7 @@ pub const ISA_DEBUG_EXIT_IOSIZE: u8 = x86_64::ISA_DEBUG_EXIT_IOSIZE;
 /// Outcome of running a QEMU integration test.
 #[derive(Debug)]
 pub enum Outcome {
-    /// The kernel signalled `SUCCESS_EXIT_CODE` and QEMU exited cleanly.
+    /// The kernel reported success ([`Outcome::from_qemu_status`]).
     ///
     /// A pass carries its transcript like every other outcome: the guest
     /// exiting successfully is not the end of a run's verification — a
@@ -229,15 +211,12 @@ impl fmt::Display for CpuState {
 }
 
 impl Outcome {
-    /// Decode a QEMU exit status under the `isa-debug-exit` convention.
-    ///
-    /// Returns `Outcome::Pass` iff `status == (SUCCESS_EXIT_CODE << 1) | 1`.
-    /// Every other status is treated as `Outcome::Fail`. Both carry the
-    /// captured serial log.
+    /// Decode the status QEMU exited with: a [`Outcome::Pass`] only for
+    /// [`PASS_STATUS`](tairix_arch_api::qemu_exit::PASS_STATUS), which nothing
+    /// but a guest reporting success ends QEMU with.
     #[must_use]
     pub fn from_qemu_status(status: i32, serial: String) -> Self {
-        let success_status = i32::from((SUCCESS_EXIT_CODE << 1) | 1);
-        if status == success_status {
+        if status == i32::from(tairix_arch_api::qemu_exit::PASS_STATUS) {
             Outcome::Pass { serial }
         } else {
             Outcome::Fail { status, serial }
@@ -800,24 +779,6 @@ impl Arch {
             Arch::X86_64 => x86_64::QEMU_BINARY,
             Arch::Riscv64 => riscv64::QEMU_BINARY,
             Arch::Aarch64 => aarch64::QEMU_BINARY,
-        }
-    }
-
-    /// Decode a QEMU host-process exit status into an [`Outcome`] under
-    /// this architecture's result protocol.
-    ///
-    /// The convention is architecture-specific: x86_64 reports success
-    /// through `isa-debug-exit` as a *non-zero* status
-    /// ([`Outcome::from_qemu_status`]), whereas riscv64 reports success
-    /// through the `SiFive` Test device as a *zero* status
-    /// ([`riscv64::outcome_from_status`]). Keeping the rule beside the
-    /// per-arch argv builder means the two halves cannot drift.
-    #[must_use]
-    pub fn outcome_from_status(self, status: i32, serial: String) -> Outcome {
-        match self {
-            Arch::X86_64 => Outcome::from_qemu_status(status, serial),
-            Arch::Riscv64 => riscv64::outcome_from_status(status, serial),
-            Arch::Aarch64 => aarch64::outcome_from_status(status, serial),
         }
     }
 }
@@ -1570,16 +1531,14 @@ pub struct Spec {
     /// argv honours it today.
     pub session: SessionKind,
     /// When `Some(marker)`, a guest-initiated machine **reset** — QEMU
-    /// exiting with process status `0` under `-no-reboot`, rather than an
-    /// architecture-specific debug-exit success — is the intended success
-    /// signal, accepted **only** when the captured serial also contains
-    /// `marker`. This is how the pre-boot Supervisor's one-way destructive
-    /// `memtest` takeover vertical passes on x86_64, where success is
-    /// normally the `isa-debug-exit` `0x21` status (a takeover cannot write
-    /// it — it resets the real hardware). The marker gate keeps a crash that
-    /// merely triple-faults into a reset (also status `0`) failing loud: it
-    /// never printed the marker. `None` (the default) leaves the per-arch
-    /// [`Arch::outcome_from_status`] convention untouched.
+    /// exiting with process status `0` under `-no-reboot`, rather than with
+    /// the pass status — is the intended success signal, accepted **only**
+    /// when the captured serial also contains `marker`. This is how the
+    /// pre-boot Supervisor's one-way destructive `memtest` takeover verticals
+    /// pass: a takeover cannot report a status, it resets the real hardware.
+    /// The marker gate keeps a crash that merely resets the machine failing
+    /// loud: it never printed the marker. `None` (the default) leaves
+    /// [`Outcome::from_qemu_status`] to judge the run.
     pub reset_success_marker: Option<String>,
     /// When `Some`, the **harness-driven** completion signal: the run ends the
     /// moment the out-of-guest observer (the harness-side `netpeer` link peer)
@@ -1817,9 +1776,9 @@ impl Spec {
     /// `-no-reboot`) as success, but **only** when the captured serial also
     /// contains `marker`. See [`Spec::reset_success_marker`]: this is the
     /// success signal for a run whose guest deliberately resets the machine
-    /// rather than writing an architecture-specific debug-exit code (the
-    /// pre-boot Supervisor's one-way destructive `memtest` takeover on
-    /// x86_64), with the marker gate keeping a crash-into-reset failing loud.
+    /// rather than reporting a status (the pre-boot Supervisor's one-way
+    /// destructive `memtest` takeover), with the marker gate keeping a
+    /// crash-into-reset failing loud.
     #[must_use]
     pub fn with_reset_success_marker(mut self, marker: impl Into<String>) -> Self {
         self.reset_success_marker = Some(marker.into());
@@ -3046,18 +3005,12 @@ fn note_on_transcript(serial: &mut String, note: Option<&str>) {
 }
 
 /// Convert the completed supervision reason and captured output into the
-/// architecture-specific public outcome.
+/// public outcome.
 fn outcome_from_done(done: DoneReason, spec: &Spec, mut serial: String) -> Outcome {
     match done {
         DoneReason::Exited(code) => {
-            // A guest that deliberately resets the machine (its only exit is a
-            // reset/power-off) signals success through the reset itself, not an
-            // architecture-specific debug-exit code — QEMU exits status `0`
-            // under `-no-reboot`. Accept that as `Pass` only when the caller
-            // opted in *and* the required marker was printed, so a crash that
-            // merely triple-faults into a reset (also status `0`) still fails
-            // loud (it never reached the marker). Otherwise fall through to the
-            // per-arch debug-exit convention.
+            // A guest whose only exit is a machine reset reports success by
+            // it, and the marker is what tells that reset from a crash's.
             if let Some(marker) = &spec.reset_success_marker {
                 if code == 0 && serial.contains(marker.as_str()) {
                     return Outcome::Pass { serial };
@@ -3067,7 +3020,7 @@ fn outcome_from_done(done: DoneReason, spec: &Spec, mut serial: String) -> Outco
                     serial,
                 };
             }
-            spec.arch.outcome_from_status(code, serial)
+            Outcome::from_qemu_status(code, serial)
         }
         DoneReason::CompletedByGate => Outcome::Pass { serial },
         DoneReason::TimedOut {
@@ -5094,13 +5047,28 @@ mod tests {
         assert_eq!(finished.incomplete_report(&spec, ""), None);
     }
 
+    /// The pass status is the only one that passes. `0` is what QEMU exits with
+    /// when the machine is reset or powered off or QEMU is told to quit, so a
+    /// guest killed mid-run read as one that had passed.
     #[test]
-    fn success_status_is_pass() {
-        let s = i32::from((SUCCESS_EXIT_CODE << 1) | 1);
-        assert!(matches!(
-            Outcome::from_qemu_status(s, String::new()),
-            Outcome::Pass { .. }
-        ));
+    fn only_the_pass_status_is_a_pass() {
+        let pass = i32::from(tairix_arch_api::qemu_exit::PASS_STATUS);
+        for status in -1..=i32::from(u8::MAX) {
+            match Outcome::from_qemu_status(status, "log".into()) {
+                Outcome::Pass { serial } => {
+                    assert_eq!(status, pass);
+                    assert_eq!(serial, "log");
+                }
+                Outcome::Fail {
+                    status: read,
+                    serial,
+                } => {
+                    assert_ne!(status, pass);
+                    assert_eq!((read, serial.as_str()), (status, "log"));
+                }
+                other => panic!("no exit status is {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -5245,18 +5213,6 @@ mod tests {
     }
 
     #[test]
-    fn other_status_is_fail() {
-        let s = i32::from((FAILURE_EXIT_CODE << 1) | 1);
-        match Outcome::from_qemu_status(s, "log".into()) {
-            Outcome::Fail { status, serial } => {
-                assert_eq!(status, s);
-                assert_eq!(serial, "log");
-            }
-            other => panic!("expected Fail, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn reset_success_marker_accepts_a_marked_reset_exit() {
         // A guest that resets (status 0 under -no-reboot) having printed the
         // required marker is the takeover vertical's success: Pass.
@@ -5294,20 +5250,22 @@ mod tests {
     }
 
     #[test]
-    fn without_a_reset_marker_the_per_arch_convention_still_applies() {
-        // The opt-in changes nothing by default: on x86_64 a status-0 exit is
-        // still the per-arch failure (success there is the isa-debug-exit
-        // 0x21 status), so an unrelated test cannot pass by exiting 0.
-        let spec = Spec::for_x86_64_kernel("/tmp/k");
-        assert!(matches!(
-            outcome_from_done(DoneReason::Exited(0), &spec, String::new()),
-            Outcome::Fail { .. }
-        ));
-        let ok = i32::from((SUCCESS_EXIT_CODE << 1) | 1);
-        assert!(matches!(
-            outcome_from_done(DoneReason::Exited(ok), &spec, String::new()),
-            Outcome::Pass { .. }
-        ));
+    fn without_a_reset_marker_only_the_pass_status_passes() {
+        for spec in [
+            Spec::for_x86_64_kernel("/tmp/k"),
+            Spec::for_aarch64_kernel("/tmp/k"),
+            Spec::for_riscv64_kernel("/tmp/k"),
+        ] {
+            assert!(matches!(
+                outcome_from_done(DoneReason::Exited(0), &spec, String::new()),
+                Outcome::Fail { status: 0, .. }
+            ));
+            let pass = i32::from(tairix_arch_api::qemu_exit::PASS_STATUS);
+            assert!(matches!(
+                outcome_from_done(DoneReason::Exited(pass), &spec, String::new()),
+                Outcome::Pass { .. }
+            ));
+        }
     }
 
     #[test]
@@ -5630,13 +5588,6 @@ mod tests {
             outcome_from_done(DoneReason::CompletedByGate, &spec, "boot log".into())
         else {
             panic!("a gated completion is a pass");
-        };
-        assert_eq!(serial, "boot log");
-
-        let Outcome::Pass { serial } =
-            Outcome::from_qemu_status(i32::from((SUCCESS_EXIT_CODE << 1) | 1), "boot log".into())
-        else {
-            panic!("the success status is a pass");
         };
         assert_eq!(serial, "boot log");
     }
@@ -7187,23 +7138,6 @@ mod tests {
         assert_eq!(s.timeout, Duration::from_secs(60));
         assert!(s.block_devices.is_empty());
         assert!(s.extra_args.is_empty());
-    }
-
-    #[test]
-    fn outcome_decode_is_per_arch() {
-        // x86_64: success is the non-zero isa-debug-exit status.
-        let x86_pass = i32::from((SUCCESS_EXIT_CODE << 1) | 1);
-        assert!(Arch::X86_64
-            .outcome_from_status(x86_pass, String::new())
-            .is_pass());
-        assert!(!Arch::X86_64.outcome_from_status(0, String::new()).is_pass());
-        // riscv64: success is a zero SiFive-test status — the inverse.
-        assert!(Arch::Riscv64
-            .outcome_from_status(0, String::new())
-            .is_pass());
-        assert!(!Arch::Riscv64
-            .outcome_from_status(x86_pass, String::new())
-            .is_pass());
     }
 
     #[test]

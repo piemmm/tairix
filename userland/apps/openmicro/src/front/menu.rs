@@ -11,7 +11,7 @@ use tairix_abi::window_ipc::{
 };
 use tairix_abi::Errno;
 use tairix_crt::screen::Scaling;
-use tairix_machines::menu::{item, marked, submenu, Acts};
+use tairix_machines::menu::{clipped, item, marked, submenu, Acts};
 
 use super::keys::Mapping;
 use super::pacing::Speed;
@@ -374,26 +374,13 @@ fn push_folder(
         at,
     )?;
     for (index, name) in (0u8..).zip(names.iter().take(FOLDER_ROWS)) {
-        let label = clipped(name);
+        let label = clipped(name, FOLDER_LABEL);
         menu.push_under(
             row(command(index), &label, AppMenuSymbol::File, Acts::Elsewhere)?,
             from,
         )?;
     }
     Ok(())
-}
-
-/// `name` as a row shows it: whole, or cut at a character to
-/// [`FOLDER_LABEL`] bytes with an ellipsis.
-fn clipped(name: &str) -> String {
-    if name.len() <= FOLDER_LABEL {
-        return String::from(name);
-    }
-    let ellipsis = '\u{2026}';
-    let keep = name.floor_char_boundary(FOLDER_LABEL - ellipsis.len_utf8());
-    let mut label = String::from(&name[..keep]);
-    label.push(ellipsis);
-    label
 }
 
 /// `command`'s row, or, where `refused` says why not, one that cannot be

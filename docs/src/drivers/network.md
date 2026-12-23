@@ -714,7 +714,9 @@ revisions from 6 the CYW43455. Any other chip is declined.
   188, `auth_status`) where the firmware's capabilities name `sae_ext` — the
   pinned CYW43455 firmware's. The pinned CYW43456 firmware runs no SAE, so
   that radio offers WPA2 alone. `wpaie` carries the host's RSNE alone, so the
-  radio does not claim `JOIN_ELEMENTS`, and SAE runs hunting-and-pecking.
+  radio does not claim `JOIN_ELEMENTS`, and SAE runs hunting-and-pecking. It is
+  given after the settings it describes, and each association is reported with
+  the elements the firmware says its request carried (`assoc_req_ies`).
 - **Data path.** Acknowledging the card's interrupt reads nothing: a service
   reads the bus itself and hands each data frame straight to the stack's
   ring. What arrives while no service can take it — during a command's wait,
@@ -723,7 +725,7 @@ revisions from 6 the CYW43455. Any other chip is declined.
   (one bus read's worth at least, 256 frames at most); past it a frame is
   counted missed, as a NIC counts what it drops into a full ring. With no
   service draining the bus, the radio's own work (`Radio::serve`) reads it, so
-  the service hears every event; the association's response elements are read
+  the service hears every event; the association request's elements are read
   back there too, never in `report`. EAPOL frames go to the wireless service
   whatever the port; data reaches the stack only once the port is open, which
   the firmware is told too (`SET_SCB_AUTHORIZE`), and

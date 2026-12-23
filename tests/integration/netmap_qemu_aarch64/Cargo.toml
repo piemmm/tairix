@@ -1,6 +1,6 @@
 [package]
 name = "tairix-test-netmap-qemu-aarch64"
-description = "plans/NETMAP.md NM2c QEMU integration test: boot the graphical desktop on the aarch64 virt board with a router-advertising network peer, launch the `netmap` map from the program library, and hold the run to the map drawing its interface, subnet and gateway tiers on screen"
+description = "plans/NETMAP.md NM2c QEMU integration test: boot the graphical desktop on the aarch64 virt board with a router-advertising network peer, launch the `netmap` map from the program library, and hold the run to the map drawing its interface, subnet and gateway tiers on screen, reaching a host with a probe, and keeping the posture chosen just before it is quit"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,9 +12,10 @@ publish = false
 workspace = true
 
 # The vertical's shared contract (src/lib.rs): the bundle the guest attributes
-# the launch and exit to — read by both the freestanding PASS gate and the host
-# runner's script, so the gesture the host injects and the witness the guest
-# latches can never drift apart. `no_std` consts only, host-buildable.
+# the launch and exit to and the posture the script chooses — read by both the
+# freestanding PASS gate and the host runner's script, so the gesture the host
+# injects and the witness the guest latches can never drift apart. `no_std`
+# consts only, host-buildable.
 [lib]
 path = "src/lib.rs"
 

@@ -6959,15 +6959,17 @@ mod program {
         }
     }
 
-    /// The bundle at `run_path`'s child, started where none runs: the one
-    /// already starting where the desktop started one.
+    /// The bundle at `run_path`'s child, started where none runs and told that
+    /// what it is to open is coming: the one already starting where the
+    /// desktop started one.
     fn start_handler(ctx: &mut LaunchCtx<'_>, run_path: &str) -> Option<u64> {
         if let Some(pid) = ctx.launched.running_from(run_path) {
             return Some(pid);
         }
         let bundle = tairix_appstore::bundle_of_entry(run_path).unwrap_or(run_path);
         let label = tairix_path::leaf_name(bundle);
-        spawn_and_record(ctx.launched, run_path, label, &[])
+        let role = tairix_abi::OPEN_TARGETS_ROLE_ARG;
+        spawn_and_record(ctx.launched, run_path, label, &[role])
     }
 
     /// What a held RISC OS launch reaches its handler through: the children
@@ -12494,7 +12496,7 @@ mod program {
         windows: &SessionWindows,
         now_ns: u64,
     ) {
-        if shell.tooltip_tick(now_ns) {
+        if shell.tooltip_tick(now_ns, compositor) {
             shell.present_tooltip(compositor);
         }
         if shell.tick_menu_chain(compositor, menu, now_ns) {
@@ -17543,9 +17545,9 @@ mod program {
     }
 
     /// Conclude `ask` with what the file worker found or made: the folder
-    /// delegated writable and confined beneath itself to the owner of the
-    /// window that asked, or why not, the decision recorded either way. A
-    /// window closed since concludes telling nobody, and the folder closes.
+    /// delegated writable and confined beneath itself to the application that
+    /// asked, or why not, the decision recorded either way. One no longer
+    /// reachable concludes telling nobody, and the folder closes.
     #[allow(clippy::too_many_arguments)] // The serve loop's whole mutable state, threaded explicitly.
     fn settle_documents_folder<S: DirectorySource, F: PickSources<S>>(
         ask: &DocumentsAsk,
@@ -17559,7 +17561,7 @@ mod program {
         apps: &mut AppBarPanel,
         menu: &mut MenuChain,
     ) {
-        let owner = server.documents_folder_owed(ask.window_id);
+        let owner = server.documents_folder_owed(ask.owner).then_some(ask.owner);
         let answer = owner.map_or(Err(DocumentsRefusal::Unavailable), |owner| {
             let granted = opened.and_then(|folder| {
                 let handle = tairix_rt::fd_grant(
@@ -17580,7 +17582,7 @@ mod program {
             );
             granted.map_err(|(refusal, _)| refusal)
         });
-        let concluded = server.conclude_documents_folder(sink, (ask.owner, ask.window_id), answer);
+        let concluded = server.conclude_documents_folder(sink, ask.owner, answer);
         if let (Some(owner), Err(Errno::NotFound)) = (owner, concluded) {
             drop_departed(
                 owner,

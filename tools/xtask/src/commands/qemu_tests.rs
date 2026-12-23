@@ -810,10 +810,9 @@ enum FsDisk {
     Dhcp6NetRootDisk,
     /// The Wi-Fi vertical's encrypted-root layout (`plans/WIRELESS.md` W11):
     /// the fixture radio in the virtio-net driver's place, and the standard
-    /// store plus a planted `network.conf`
-    /// ([`tairix_test_netstack_wire::WIFI_NETWORK_CONF_AARCH64`]) binding the
-    /// radio as a wireless interface addressed by DHCPv4. The console stays
-    /// the UART text console the script signs in on.
+    /// store plus the empty `network.conf`, which leaves the radio to the
+    /// automatic configuration. The console stays the UART text console the
+    /// script signs in on.
     WifiNetRootDisk,
     /// The Wi-Fi desktop vertical's layout (`plans/WIRELESS.md` W13): the
     /// graphical world's keyboard and framebuffer drivers with the fixture
@@ -1340,11 +1339,10 @@ const WINDOW_CLOSED_MARKER: &str = tairix_desktop_session::WINDOW_CLOSED_MESSAGE
 /// [`tairix_settings::PANE_SETTLED`] carries that field.
 const SETTINGS_STORAGE_SETTLED_MARKER: &str = "pane=storage";
 
-/// Serial marker the netmap vertical's quit gesture waits on: the map's own
-/// record of a finished reachability probe. Gating the quit on it holds the map
-/// open until its active probe has run against the real network, so the guest's
-/// probe witness is in before its exit witness. Imported from netmap's own
-/// event definitions.
+/// Serial marker the netmap vertical's gestures on the map wait on: the map's
+/// own record of a finished pass over its hosts. Holding the *Quit* back to it
+/// lets the prober run against the real network, so the guest's probe witness
+/// is in before its exit witness. Imported from netmap's own event definitions.
 const NETMAP_PROBE_FINISHED_MARKER: &str = tairix_netmap::events::PROBE_FINISHED_MESSAGE;
 
 /// The Open Micro Emulator's record of a machine's first second run.
@@ -8410,8 +8408,9 @@ static TESTS: &[QemuTest] = &[
     // types the unlock passphrase, logs in, starts `desktop`, opens `netmap`
     // from the program library, and — once the map's window wears the title it
     // takes on its first read — photographs it, asserting its interface, subnet
-    // and gateway tiers are drawn. *Quit* on the map's icon-bar slot, the last
-    // gesture and the one sent only after the dump is read, ends the guest.
+    // and gateway tiers are drawn. It then chooses another posture in the map's
+    // settings window, quits the map from its icon-bar slot straight after, and
+    // launches it again, the last gesture, which ends the guest.
     //
     // The keyboard-armed gate waits for the marker's **third** occurrence, not
     // the second its diskless siblings use: the virtio-net driver is a user-
@@ -8419,13 +8418,11 @@ static TESTS: &[QemuTest] = &[
     // raise the marker three times, and the keyboard's arming is among them.
     //
     // PASS needs the guest's witnesses in order: an `APP_LOADED` naming the map
-    // bundle, the desktop's record of its window shown, a finished probe that reached a
-    // host — read off the diagnostic sink, where the map's own records arrive —
-    // and the map's own clean exit, the *Quit* the runner sends once the dump is
-    // read back and the probe's line is out. An exit with no host reached fails
-    // at once. A map that failed before drawing data exits too, but no dump is
-    // captured (the host gates it on the retitle a failed map never reaches), so
-    // the tier assertion fails.
+    // bundle, the desktop's record of its window shown, a finished pass that
+    // reached a host — read off the diagnostic sink, where the map's own records
+    // arrive — the map's own exit, and the second launch's first pass begun at
+    // the posture chosen. An exit with no host reached, a probe the stack
+    // refused and a posture forgotten each fail at once.
     //
     // Single CPU and the same 300-second *inactivity* budget its siblings carry.
     QemuTest {
@@ -8509,10 +8506,12 @@ static TESTS: &[QemuTest] = &[
         expect: Expect::Pass,
     },
     // `plans/RISCOS-EMULATOR.md` RO55: an Obey file written at a terminal and
-    // run through TAIRiX Bridge as the desktop hands a document over. PASS
-    // needs an `APP_LOADED` naming the bundle, its launch placed, and then the
-    // desktop's record of the program's screen on screen; a refused screen or
-    // a session ending first fails it.
+    // run through TAIRiX Bridge as the desktop hands a document over, then its
+    // machine chosen from the bridge's icon-bar menu. PASS needs an
+    // `APP_LOADED` naming the bundle, the desktop's record of the program's
+    // screen on screen, and then of the machine's status window, asked for; a
+    // status window nobody asked for, a refused screen or a session ending
+    // first fails it.
     QemuTest {
         package: "tairix-test-riscos-qemu-aarch64",
         binary: "tairix-test-riscos-qemu-aarch64",
@@ -16073,7 +16072,9 @@ fn modelled_radio() -> Result<tairix_taskbar::WifiState, String> {
                     .map_err(|errno| format!("Wi-Fi desktop script: a network name: {errno:?}"))?,
                 security: match ap.security {
                     ApSecurity::Open => SecurityClass::Open,
-                    ApSecurity::Wpa2 | ApSecurity::Wpa2Protected => SecurityClass::Wpa2Personal,
+                    ApSecurity::Wpa2 | ApSecurity::Wpa2Capable | ApSecurity::Wpa2Protected => {
+                        SecurityClass::Wpa2Personal
+                    }
                     ApSecurity::Wpa3 { .. } => SecurityClass::Wpa3Personal,
                     ApSecurity::Transition { .. } => SecurityClass::Wpa3Transition,
                 },
@@ -16267,6 +16268,60 @@ const RECONSTRUCTION_SCALE: tairix_geometry::Scale = tairix_geometry::Scale::ONE
 /// geometry, and no rectangle depends on how long a press was held.
 const RECONSTRUCTION_INSTANT_NS: u64 = 0;
 
+/// Seat `apps` on the modelled bar, in the order the guest seats them, the
+/// last carrying `declared`.
+fn seat_on_bar(
+    shell: &mut tairix_desktop_session::DesktopShell,
+    apps: &[&str],
+    declared: &tairix_abi::window_ipc::AppBar,
+) {
+    use tairix_taskbar::AppSlot;
+
+    let mut seated: Vec<AppSlot> = apps
+        .iter()
+        .enumerate()
+        .map(|(slot, name)| {
+            AppSlot::new(
+                modelled_owner(slot),
+                *name,
+                tairix_icon::IconKind::AppBundle,
+            )
+        })
+        .collect();
+    if let Some(last) = seated.pop() {
+        seated.push(last.with_declaration(declared.menu, declared.click));
+    }
+    shell
+        .session_mut()
+        .taskbar_mut()
+        .set_apps(seated, RECONSTRUCTION_SCALE);
+}
+
+/// Seat `apps` as [`seat_on_bar`] does and press the last one's slot for its
+/// menu: the slot's centre, and the menu the bar asks the desktop to open.
+fn last_slot_menu(
+    (shell, router): (
+        &mut tairix_desktop_session::DesktopShell,
+        &mut tairix_taskbar::TaskbarInput,
+    ),
+    apps: &[&str],
+    declared: &tairix_abi::window_ipc::AppBar,
+    what: &str,
+) -> Result<(tairix_geometry::Point, tairix_taskbar::MenuRequest), String> {
+    use tairix_taskbar::TaskbarResponse;
+
+    seat_on_bar(shell, apps, declared);
+    let index = apps.len().saturating_sub(1);
+    let slot = rect_centre(
+        appbar_slot_rect(shell.session().taskbar().theme(), index)?,
+        "slot",
+    )?;
+    match bar_press(shell, router, slot, tairix_input::PointerButton::Secondary) {
+        TaskbarResponse::OpenMenu(request) => Ok((slot, request)),
+        other => Err(format!("{what}: the slot asked for no menu: {other:?}")),
+    }
+}
+
 /// Press and release `button` at `at` in the reconstructed model, answering
 /// what the press asked the embedder for.
 ///
@@ -16357,7 +16412,7 @@ fn reconstruct_bar_launch_of(
     what: &str,
 ) -> Result<BarLaunch, String> {
     use tairix_desktop_session::FILES_LABEL;
-    use tairix_taskbar::{AppSlot, TaskbarInput};
+    use tairix_taskbar::TaskbarInput;
 
     let scale = RECONSTRUCTION_SCALE;
     let mut shell = reconstructed_shell(&[])?;
@@ -16375,24 +16430,9 @@ fn reconstruct_bar_launch_of(
     // autostarted file manager already in the leading slot, and the launched
     // application beside it carrying the declaration it makes.
     entry.press(&mut shell, &mut router);
-    let mut seated = (0..APPBAR_LAUNCHED_SLOT)
-        .map(|slot| {
-            AppSlot::new(
-                modelled_owner(slot),
-                FILES_LABEL,
-                tairix_icon::IconKind::AppBundle,
-            )
-        })
-        .collect::<Vec<_>>();
-    seated.push(
-        AppSlot::new(
-            modelled_owner(APPBAR_LAUNCHED_SLOT),
-            app,
-            tairix_icon::IconKind::AppBundle,
-        )
-        .with_declaration(declared.menu, declared.click),
-    );
-    shell.session_mut().taskbar_mut().set_apps(seated, scale);
+    let mut seated = [FILES_LABEL; APPBAR_LAUNCHED_SLOT + 1];
+    seated[APPBAR_LAUNCHED_SLOT] = app;
+    seat_on_bar(&mut shell, &seated, declared);
 
     // The slot the session gives the launched application.
     let slot = rect_centre(
@@ -17058,14 +17098,15 @@ fn on_ramp(pixel: Rgb, (top, bottom): ([f64; 3], [f64; 3])) -> bool {
 }
 
 /// Open `netmap` from the program library, read its window once it wears the
-/// title it takes on its first read, and Quit it from its icon-bar slot.
+/// title it takes on its first read, choose another posture in its settings
+/// window, Quit it from its icon-bar slot at once, and open it again.
 ///
 /// Every gate is the session's own witness that what the next press aims at is
 /// on screen: the desktop revealed, the library popup, the map's window
 /// wearing its post-first-read title — the honest "real data is drawn" signal,
-/// and the one the dump is gated on, so the runner has read the dump before the
-/// slot is pressed — and the slot's menu drawn. The *Quit* click ends the
-/// guest, and it is the last gesture the script injects.
+/// and the one the dump is gated on — each menu drawn, the settings window
+/// shown, and both windows gone. The second launch ends the guest, and its
+/// click is the last gesture the script injects.
 fn netmap_pointer_script() -> Result<Vec<tairix_qemu::PointerStep>, String> {
     use tairix_abi::window_ipc::AppBarClick;
     use tairix_input::PointerButton;
@@ -17146,30 +17187,153 @@ fn netmap_pointer_script() -> Result<Vec<tairix_qemu::PointerStep>, String> {
     entry.click(&mut pen, LIBRARY_SHOWN_MARKER, 1);
     // Off the bar and clear of the window before the frame the dump reads.
     pen.aim(LIBRARY_SHOWN_MARKER, 1, rest);
-    // The quit waits on the finished probe's line, not just the retitle, so the
-    // active probe has run before the map is closed — the guest's probe witness
-    // lands before its exit witness. The dump is still gated on the retitle,
-    // which precedes this.
+    // Steps run in order and wait on a dump asked for, so nothing past this one
+    // can touch the screen before the dump is read, however soon a pass ends.
+    let choice = netmap_posture_choice(&booted_theme())?;
+    pen.aim(WINDOW_RETITLED_MARKER, 1, choice.canvas);
     pen.click(
         NETMAP_PROBE_FINISHED_MARKER,
         1,
         MouseButton::Secondary,
-        slot,
+        choice.canvas,
     );
-    pen.click(MENU_SHOWN_MARKER, 1, MouseButton::Primary, quit_row);
+    pen.click(MENU_SHOWN_MARKER, 1, MouseButton::Primary, choice.row);
+    for press in [choice.chooser, choice.posture] {
+        pen.click(WINDOW_SHOWN_MARKER, 2, MouseButton::Primary, press);
+    }
+    pen.click(WINDOW_SHOWN_MARKER, 2, MouseButton::Secondary, slot);
+    pen.click(MENU_SHOWN_MARKER, 2, MouseButton::Primary, quit_row);
+    pen.click(
+        WINDOW_CLOSED_MARKER,
+        2,
+        MouseButton::Primary,
+        library_button,
+    );
+    entry.click(&mut pen, LIBRARY_SHOWN_MARKER, 2);
     Ok(pen.steps())
 }
 
-/// Assert the map window drew its interface, subnet and gateway tiers: the
-/// window covers its footprint, and each tier's hue is drawn in its client.
-///
-/// The map is laid out from the live guest's own addresses and routes, so its
-/// exact node positions are not the host's to predict; what is certain is that
-/// the view fits the whole map inside its client. So the assertion counts the
-/// client's pixels on each tier hue's ramp — a plate's body is that ramp
-/// rasterised, and a line is drawn in the hue of the node it leads to — rather
-/// than looking for a node at a reconstructed point. Either is drawn only when
-/// a node of that tier is on the map.
+/// Where the netmap script presses to choose
+/// [`CHOSEN_POSTURE`](tairix_test_netmap_qemu_aarch64::CHOSEN_POSTURE).
+struct NetmapPostureChoice {
+    /// Bare canvas in the map's window, where a menu is the map's own.
+    canvas: tairix_geometry::Point,
+    /// That menu's settings row.
+    row: tairix_geometry::Point,
+    /// The settings window's chooser.
+    chooser: tairix_geometry::Point,
+    /// The posture in the list the chooser opens.
+    posture: tairix_geometry::Point,
+}
+
+fn netmap_posture_choice(theme: &tairix_theme::Theme) -> Result<NetmapPostureChoice, String> {
+    use tairix_abi::window_ipc::AppMenuRowView;
+    use tairix_geometry::{Point, Rect};
+    use tairix_netmap::{Command, Posture};
+    use tairix_test_netmap_qemu_aarch64::CHOSEN_POSTURE;
+
+    let what = "netmap script";
+    let map = served_window_layout(
+        0,
+        tairix_netmap::WIN_WIDTH,
+        tairix_netmap::WIN_HEIGHT,
+        tairix_netmap::WIN_RESIZABLE,
+        theme,
+    );
+    // The view keeps every plate clear of its client's edges.
+    let inset = tairix_geometry::to_i32(tairix_netmap::NODE_RADIUS);
+    let local = Point::new(inset, inset);
+    let canvas = Point::new(map.client.left() + inset, map.client.top() + inset);
+    let menu = tairix_netmap::menu::menu(None, local)
+        .map_err(|err| format!("{what}: the map's menu is invalid: {err:?}"))?;
+    let label = menu
+        .model()
+        .rows()
+        .find_map(|(row, _)| match row {
+            AppMenuRowView::Item(item) if menu.command(item.id) == Some(&Command::OpenSettings) => {
+                Some(item.label)
+            }
+            _ => None,
+        })
+        .ok_or_else(|| format!("{what}: the map's menu opens no settings"))?;
+    let (_, row) = chain_plate_and_row(
+        tairix_controls::ChainModel::from_app_menu(menu.model().title(), menu.model(), None),
+        tairix_desktop_session::windows::window_menu_placement(Rect::new(canvas.x, canvas.y, 0, 0)),
+        label,
+        what,
+    )?;
+
+    let (width, height) = netmap_pane(theme).extent();
+    let window = served_window_layout(1, width, height, false, theme).client;
+    let wanted = Posture::from_token(CHOSEN_POSTURE)
+        .filter(|posture| *posture != Posture::default())
+        .ok_or_else(|| format!("{what}: {CHOSEN_POSTURE} is no posture to change to"))?;
+    let (chooser, posture) = netmap_pane_presses(wanted, theme)
+        .ok_or_else(|| format!("{what}: no press chooses {CHOSEN_POSTURE}"))?;
+    let on_screen = |at: Point| Point::new(window.left() + at.x, window.top() + at.y);
+    Ok(NetmapPostureChoice {
+        canvas,
+        row: rect_centre(row, "settings row")?,
+        chooser: on_screen(chooser),
+        posture: on_screen(posture),
+    })
+}
+
+/// The map's settings window as it opens on a store with nothing in it.
+fn netmap_pane(theme: &tairix_theme::Theme) -> tairix_netmap::settings::ProbePane {
+    tairix_netmap::settings::ProbePane::new(
+        tairix_netmap::Posture::default(),
+        RECONSTRUCTION_SCALE,
+        theme,
+    )
+}
+
+/// The two presses that choose `wanted` in [`netmap_pane`]: one opening its
+/// chooser, one on the posture in the list that opens. Found by pressing the
+/// pane itself down its trailing side, where a form's controls stand, so its
+/// layout is restated nowhere.
+fn netmap_pane_presses(
+    wanted: tairix_netmap::Posture,
+    theme: &tairix_theme::Theme,
+) -> Option<(tairix_geometry::Point, tairix_geometry::Point)> {
+    use tairix_geometry::{to_i32, Point, Region};
+    use tairix_input::{InputEvent, PointerButton};
+    use tairix_netmap::settings::Request;
+
+    /// Finer than any row the pane draws.
+    const STEP: usize = 4;
+
+    let (width, height) = netmap_pane(theme).extent();
+    let at = |y| Point::new(to_i32(width / 4 * 3), y);
+    let button = PointerButton::Primary;
+    // What the last of these presses, made in order on a fresh pane, asks for.
+    let asks = |presses: &[i32]| {
+        let mut pane = netmap_pane(theme);
+        let mut asked = None;
+        for &y in presses {
+            for event in [
+                InputEvent::PointerMoved { to: at(y) },
+                InputEvent::PointerPressed { button },
+                InputEvent::PointerReleased { button },
+            ] {
+                asked = pane.on_pointer(&event, RECONSTRUCTION_SCALE, theme, &mut Region::new());
+            }
+        }
+        asked
+    };
+    let rows = || (0..to_i32(height)).step_by(STEP);
+    let middle = |hits: Vec<i32>| hits.get(hits.len() / 2).copied();
+    let choosing = |open: i32| {
+        middle(
+            rows()
+                .filter(|&row| asks(&[open, row]) == Some(Request::Settle(wanted)))
+                .collect(),
+        )
+    };
+    let open = middle(rows().filter(|&row| choosing(row).is_some()).collect())?;
+    Some((at(open), at(choosing(open)?)))
+}
+
 /// Where the first card of the Open Micro library window is on the screen, and
 /// the row labelled `label` of the menu a secondary press there opens for a
 /// machine standing as `standing`.
@@ -17260,10 +17424,82 @@ fn openmicro_library_window(
     Ok((window, client))
 }
 
+/// How TAIRiX Bridge's menu lists the machine the RISC OS vertical's program
+/// runs in: the only one, running nothing else.
+fn riscos_machine_row() -> String {
+    use tairix_riscos_app::tasks::{Kind, Task, Tasks};
+
+    let mut tasks = Tasks::new((Kind::Shared, 1), 0, true);
+    tasks.launched(Task {
+        context: 1,
+        line: format!(
+            "Run HostFS::Transfer.$.{}",
+            tairix_test_riscos_qemu_aarch64::PROGRAM
+        ),
+        slot: 0,
+        screen: 0,
+        paused: false,
+        busy: false,
+        name: None,
+        asked_to_quit: false,
+    });
+    tasks.listed_as(tairix_abi::window_ipc::APP_MENU_LABEL_MAX)
+}
+
 /// Open a terminal from the program library, where the typed line runs a
-/// program through TAIRiX Bridge; the guest's witness judges its screen.
+/// program through TAIRiX Bridge; once its screen is on the desktop, choose
+/// its machine from the bridge's icon-bar menu, under *Machines*. The guest's
+/// witness judges both windows.
 fn riscos_pointer_script() -> Result<Vec<tairix_qemu::PointerStep>, String> {
-    Ok(terminal_opened()?.steps())
+    use tairix_qemu::MouseButton;
+    use tairix_riscos_app::slot::{declaration, MACHINES_LABEL};
+
+    let what = "RISC OS script";
+    let BarLaunch {
+        mut shell,
+        mut router,
+        library_button,
+        entry,
+        ..
+    } = reconstruct_bar_launch()?;
+    let machine = riscos_machine_row();
+    let declared = declaration(0, 0, std::slice::from_ref(&machine))
+        .map_err(|err| format!("{what}: the bridge's icon-bar menu is invalid: {err:?}"))?;
+    // The desktop's manager, the terminal, and the bridge the terminal starts.
+    let (slot, request) = last_slot_menu(
+        (&mut shell, &mut router),
+        &[
+            tairix_desktop_session::FILES_LABEL,
+            TERMINAL_BAR_APP_NAME,
+            tairix_test_riscos_qemu_aarch64::BRIDGE_APP_NAME,
+        ],
+        &declared,
+        what,
+    )?;
+    let (_, rows) = chain_path(
+        request.model,
+        request.placement,
+        &[MACHINES_LABEL, &machine],
+        what,
+    )?;
+    let [machines, machine] = rows[..] else {
+        return Err(format!("{what}: the path reached {} rows", rows.len()));
+    };
+
+    let mut pen = PointerPen::pinned_at_origin(AUTOLOAD_DESKTOP_REVEALED_MARKER, ramfb_screen());
+    pen.open_library_beside_manager(library_button)?;
+    entry.click(&mut pen, LIBRARY_SHOWN_MARKER, 1);
+    pen.aim(LIBRARY_SHOWN_MARKER, 1, corner_rest());
+    // The terminal's window is the first; the program's screen the second.
+    pen.click(WINDOW_SHOWN_MARKER, 2, MouseButton::Secondary, slot);
+    pen.aim(MENU_SHOWN_MARKER, 1, rect_centre(machines, "Machines row")?);
+    pen.click(
+        MENU_SHOWN_MARKER,
+        1,
+        MouseButton::Primary,
+        rect_centre(machine, "machine's row")?,
+    );
+    Ok(pen.steps())
 }
 
 /// The line the RISC OS vertical types once the terminal is on screen.
@@ -17277,7 +17513,7 @@ const RISCOS_COMMAND_LINE: &str = tairix_test_riscos_qemu_aarch64::COMMAND_LINE;
 fn openmicro_pointer_script() -> Result<Vec<tairix_qemu::PointerStep>, String> {
     use tairix_input::PointerButton;
     use tairix_qemu::MouseButton;
-    use tairix_taskbar::{AppSlot, TaskbarInput, TaskbarResponse};
+    use tairix_taskbar::TaskbarInput;
     use tairix_test_openmicro_qemu_aarch64::OPENMICRO_APP_NAME;
 
     let scale = RECONSTRUCTION_SCALE;
@@ -17304,36 +17540,12 @@ fn openmicro_pointer_script() -> Result<Vec<tairix_qemu::PointerStep>, String> {
         .map_err(|err| {
             format!("OpenMicro script: the emulator's icon-bar menu is invalid: {err:?}")
         })?;
-    let mut seated = (0..APPBAR_LAUNCHED_SLOT)
-        .map(|slot| {
-            AppSlot::new(
-                modelled_owner(slot),
-                tairix_desktop_session::FILES_LABEL,
-                tairix_icon::IconKind::AppBundle,
-            )
-        })
-        .collect::<Vec<_>>();
-    seated.push(
-        AppSlot::new(
-            modelled_owner(APPBAR_LAUNCHED_SLOT),
-            OPENMICRO_APP_NAME,
-            tairix_icon::IconKind::AppBundle,
-        )
-        .with_declaration(declared.menu, declared.click),
-    );
-    shell.session_mut().taskbar_mut().set_apps(seated, scale);
-    let slot = rect_centre(
-        appbar_slot_rect(shell.session().taskbar().theme(), APPBAR_LAUNCHED_SLOT)?,
-        "slot",
+    let (slot, request) = last_slot_menu(
+        (&mut shell, &mut router),
+        &[tairix_desktop_session::FILES_LABEL, OPENMICRO_APP_NAME],
+        &declared,
+        "OpenMicro script",
     )?;
-    let request = match bar_press(&mut shell, &mut router, slot, PointerButton::Secondary) {
-        TaskbarResponse::OpenMenu(request) => request,
-        other => {
-            return Err(format!(
-                "OpenMicro script: the slot asked for no menu: {other:?}"
-            ))
-        }
-    };
     let (_, row) = chain_plate_and_row(
         request.model,
         request.placement,
@@ -17413,6 +17625,16 @@ fn assert_openmicro_screendump(t: &QemuTest, path: &Path, _serial: &str) -> Resu
     Ok(())
 }
 
+/// Assert the map window drew its interface, subnet and gateway tiers: the
+/// window covers its footprint, and each tier's hue is drawn in its client.
+///
+/// The map is laid out from the live guest's own addresses and routes, so its
+/// exact node positions are not the host's to predict; what is certain is that
+/// the view fits the whole map inside its client. So the assertion counts the
+/// client's pixels on each tier hue's ramp — a plate's body is that ramp
+/// rasterised, and a line is drawn in the hue of the node it leads to — rather
+/// than looking for a node at a reconstructed point. Either is drawn only when
+/// a node of that tier is on the map.
 fn assert_netmap_screendump(t: &QemuTest, path: &Path, _serial: &str) -> Result<(), String> {
     let theme = booted_theme();
     let image = read_screendump(t, path)?;

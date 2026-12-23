@@ -743,16 +743,12 @@ impl Taskbar {
     }
 
     /// Open the Wi-Fi panel over the network signal, if there is a radio to
-    /// open it for. The readout hanging from the same signal comes down.
-    pub(crate) fn open_wifi(&mut self) -> Opened {
+    /// open it for.
+    pub(crate) fn open_wifi(&mut self, scale: Scale) -> Opened {
         let opened = self.wifi.open();
-        if opened == Opened::No {
-            return opened;
-        }
-        self.repaint |= TaskbarRepaint::WIFI;
-        if self.network_hover == PointerState::Hover {
-            self.network_hover = PointerState::None;
-            self.repaint |= TaskbarRepaint::NETWORK;
+        if opened != Opened::No {
+            self.repaint |= TaskbarRepaint::WIFI;
+            self.close_hover_surfaces(scale);
         }
         opened
     }
@@ -792,10 +788,11 @@ impl Taskbar {
 
     /// Open the volume panel over the volume signal, answering whether there
     /// was an output to open it for.
-    pub(crate) fn open_sound(&mut self) -> bool {
+    pub(crate) fn open_sound(&mut self, scale: Scale) -> bool {
         let opened = self.sound.open();
         if opened {
             self.repaint |= TaskbarRepaint::SOUND;
+            self.close_hover_surfaces(scale);
         }
         opened
     }
@@ -1710,6 +1707,7 @@ impl Taskbar {
         self.library.open(now_ns, scale, &self.theme);
         self.press_library_button(PointerState::Pressed, scale);
         self.repaint |= TaskbarRepaint::LIBRARY;
+        self.close_hover_surfaces(scale);
     }
 
     /// Close the program-library popup at `now_ns` and release the Library
@@ -1758,9 +1756,9 @@ impl Taskbar {
     }
 
     /// Track the pointer for the bar's hover feedback — the leading
-    /// launcher, the application slots, the Switchboard capsule (whose
-    /// readout expands on hover) and the open picker's cells — latching a
-    /// repaint when any visual state changes.
+    /// launcher, the application slots, the two controls that open a readout
+    /// and the open picker's cells — latching a repaint when any visual state
+    /// changes.
     ///
     /// `point` is `None` when the pointer does not rest on the bar **at all**,
     /// which is a different fact from a position that misses every region: a
@@ -1773,18 +1771,11 @@ impl Taskbar {
     /// apart.
     ///
     /// While the popup is open the Library button stays visually pressed (it
-    /// is "held open"). Every hover target tracked here paints on the bar
-    /// itself, so a change owes the bar the moved control's own rectangles
-    /// and nothing more — a hover crossing the strip costs the slot it left
-    /// and the slot it arrived on, not the full-width bar. The Switchboard
-    /// capsule is the one target that also owns a second surface: its hover
-    /// expands or collapses the readout, which is a window to place or take
-    /// down rather than a rectangle to repaint.
+    /// is "held open"). A change owes the bar the moved control's own
+    /// rectangles and nothing more — a hover crossing the strip costs the
+    /// slot it left and the slot it arrived on, not the full-width bar.
     pub(crate) fn track_hover(&mut self, point: Option<Point>, scale: Scale) {
         let layout = self.layout(scale);
-        let readout = self
-            .tray_readout_on(&layout, scale)
-            .map_or(Rect::EMPTY, |readout| readout.panel);
         let mut reported = damage::sink();
 
         let over = |rect: Rect| point.is_some_and(|at| rect.contains(at));
@@ -1803,7 +1794,42 @@ impl Taskbar {
         );
         let app_hover = point.and_then(|at| layout.apps.iter().position(|slot| slot.contains(at)));
         self.apps.set_hover(app_hover, &layout.apps, &mut reported);
+        owe(&mut self.repaint.bar, &reported, layout.bar);
 
+        self.track_readouts(point, &layout, scale);
+
+        // The popup's programs follow its own routing while the pointer is on
+        // the bar's surfaces; one that has left them lights nothing there.
+        if point.is_none() && self.library.is_open() {
+            let layout = self.library_layout(scale);
+            let mut left = damage::sink();
+            self.library.pointer_left(&layout, &mut left);
+            owe(&mut self.repaint.library, &left, layout.panel);
+        }
+        // The open picker lights a cell for the pointer too, and owes only the
+        // cell the highlight left and the one it arrived on.
+        if let Some(picker) = self.picker_layout(scale) {
+            let cell = point
+                .filter(|at| picker.panel.contains(*at))
+                .and_then(|at| self.picker.cell_at(&picker, at));
+            let mut lit = damage::sink();
+            self.picker.set_hover(cell, &picker, &mut lit);
+            owe(&mut self.repaint.picker, &lit, picker.panel);
+        }
+    }
+
+    /// Track the pointer for the capsule's readout and the network signal's,
+    /// each up while the pointer rests on its control or on it, and neither
+    /// while a popup is open: they hang from the same bar, over the popup.
+    ///
+    /// A readout is a surface of its own, so its opening or closing owes a
+    /// window to place or take down rather than a rectangle of the bar.
+    fn track_readouts(&mut self, point: Option<Point>, layout: &BarLayout, scale: Scale) {
+        let point = point.filter(|_| !self.modal_open());
+        let readout = self
+            .tray_readout_on(layout, scale)
+            .map_or(Rect::EMPTY, |readout| readout.panel);
+        let mut reported = damage::sink();
         let was_expanded = self.tray.is_expanded();
         // The capsule's expansion rule is the shared control's, so both
         // directions are asked of it rather than re-derived here.
@@ -1826,10 +1852,10 @@ impl Taskbar {
         owe(&mut self.repaint.bar, &reported, layout.bar);
         owe(&mut self.repaint.readout, &reported, readout);
 
-        let network_hover = match (point, self.network_slot(&layout)) {
+        let network_hover = match (point, self.network_slot(layout)) {
             (Some(at), Some(slot)) => {
                 let open = self
-                    .network_readout_on(&layout, scale)
+                    .network_readout_on(layout, scale)
                     .map_or(Rect::EMPTY, |readout| readout.panel);
                 readout_hover(at, slot, open, self.network_hover == PointerState::Hover)
             }
@@ -1839,25 +1865,14 @@ impl Taskbar {
             self.network_hover = network_hover;
             self.repaint |= TaskbarRepaint::NETWORK;
         }
+    }
 
-        // The popup's programs follow its own routing while the pointer is on
-        // the bar's surfaces; one that has left them lights nothing there.
-        if point.is_none() && self.library.is_open() {
-            let layout = self.library_layout(scale);
-            let mut left = damage::sink();
-            self.library.pointer_left(&layout, &mut left);
-            owe(&mut self.repaint.library, &left, layout.panel);
-        }
-        // The open picker lights a cell for the pointer too, and owes only the
-        // cell the highlight left and the one it arrived on.
-        if let Some(picker) = self.picker_layout(scale) {
-            let cell = point
-                .filter(|at| picker.panel.contains(*at))
-                .and_then(|at| self.picker.cell_at(&picker, at));
-            let mut lit = damage::sink();
-            self.picker.set_hover(cell, &picker, &mut lit);
-            owe(&mut self.repaint.picker, &lit, picker.panel);
-        }
+    /// Take down everything the pointer's rest opened — both readouts and the
+    /// window picker — as a popup the user asked for opens in their place.
+    fn close_hover_surfaces(&mut self, scale: Scale) {
+        let layout = self.layout(scale);
+        self.track_readouts(None, &layout, scale);
+        self.close_picker();
     }
 }
 

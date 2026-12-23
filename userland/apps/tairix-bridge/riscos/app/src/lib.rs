@@ -71,6 +71,7 @@ pub mod offer;
 pub mod opening;
 pub mod pacing;
 pub mod panes;
+pub mod picks;
 pub mod placing;
 pub mod provenance;
 pub mod screen;

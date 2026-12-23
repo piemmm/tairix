@@ -160,6 +160,12 @@ Done — the `lib/resolver` client crate, landed with its first consumer (DNS3):
   seams are injected so the whole path runs against fakes. `ResolveError`
   distinguishes `InvalidName`/`NoServers`/`ServerSource`/`Transport` (a
   negative/timeout lookup is a `Resolution`, not an error).
+- `resolve_host` is what a host operand means to every connecting tool: a
+  literal with no query, else the first address of the preferred family the
+  stack can reach (asked by connecting a datagram socket, which sends
+  nothing), else the next family's; a name with no reachable address keeps its
+  preferred one. `TargetFailure` tells a name that does not exist from one
+  nothing answered for.
 - The `program`-feature `RtDnsTransport` implements `DnsTransport` over
   `tairix_rt::net`: an app-local bound delivery port, a per-family datagram
   socket opened on demand with a port-0 (CSPRNG ephemeral) bind for RFC 5452

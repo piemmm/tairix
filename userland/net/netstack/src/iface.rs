@@ -28,6 +28,7 @@ use tairix_abi::net_ipc::{
 };
 use tairix_abi::{Duration64, Errno, MAX_TIME_SERVERS};
 use tairix_hash::HashSeed;
+use tairix_log::Doubling;
 use tairix_net::addr::{needs_zone, Ecn, IpAddr, Ipv4Addr, Ipv6Addr};
 use tairix_net::bond::{flow_hash, Bond, BondConfig, BondEvent, BondMode, MemberId};
 use tairix_net::iface::{
@@ -35,7 +36,7 @@ use tairix_net::iface::{
     MAX_RTR_SOLICITATION_DELAY,
 };
 use tairix_net::internet_checksum;
-use tairix_net::neigh::NeighborState;
+use tairix_net::neigh::{self, NeighborState};
 use tairix_net::rate::{RateCounters, RateMeter, RateSelector};
 use tairix_net::stack::{
     EchoProbe, LeasedServers, Rejoin, RouteKind, RxMeta, SendError, Stack, StackConfig, StackEvent,
@@ -469,6 +470,28 @@ fn fresh(mac: MacAddress) -> Rejoin {
     }
 }
 
+/// What an interface was last configured to be. Its families are in effect
+/// only while the stack-wide policy enables them, and not at all while it is
+/// a bond's member.
+#[derive(Copy, Clone)]
+struct Configured {
+    /// How it takes an IPv4 address, or `None` before anything said.
+    ipv4: Option<NetIpv4Config>,
+    /// How it takes its IPv6 addresses.
+    ipv6: NetIpv6Config,
+    /// The link MTU it was given, or `0` for its device's own.
+    mtu: u16,
+}
+
+impl Configured {
+    /// An interface nothing has configured.
+    const NOTHING: Self = Self {
+        ipv4: None,
+        ipv6: NetIpv6Config::Slaac,
+        mtu: 0,
+    };
+}
+
 /// What a device reports across one pump: its cumulative pre-filter and
 /// missed counts, once anything has carried them, and its live link.
 struct Heard {
@@ -526,6 +549,8 @@ pub struct Interface {
     rates: RateMeter,
     /// This entry's link-aggregation role (plain, bond, or member).
     role: BondRole,
+    /// What it was last configured to be.
+    configured: Configured,
     /// The NIC's stable hardware location — the register-window base of
     /// the device manager's matched hardware-tree node — or `0` when none
     /// was resolved (a software bond, or a device with no register window).
@@ -798,8 +823,12 @@ pub struct Netstack {
     /// because a peer that could predict either would choose which bond
     /// member it lands on, or a set of addresses that all crowd one bucket.
     peer_hash_key: HashSeed,
+    /// How many neighbours each interface holds ([`Self::sized_for`]).
+    neighbor_capacity: usize,
     /// What the loopback interface's device holds.
     loopback: LoopbackQueue,
+    /// Inbound echo requests answered, over every interface.
+    echoes_served: Doubling,
 }
 
 impl Netstack {
@@ -835,8 +864,18 @@ impl Netstack {
             state_changes: 0,
             groups: Vec::new(),
             peer_hash_key,
+            neighbor_capacity: neigh::MIN_CAPACITY,
             loopback: LoopbackQueue::default(),
+            echoes_served: Doubling::new(),
         }
+    }
+
+    /// This table with its interfaces' neighbour caches sized for a machine
+    /// with `memory_bytes` of memory, rather than for the smallest.
+    #[must_use]
+    pub fn sized_for(mut self, memory_bytes: u64) -> Self {
+        self.neighbor_capacity = neigh::capacity_for(memory_bytes);
+        self
     }
 
     /// Number of managed interfaces.
@@ -909,6 +948,7 @@ impl Netstack {
         config.ipv4_enabled = self.settings.ipv4_enabled;
         config.iface.ipv6_enabled = self.settings.ipv6_enabled;
         config.iface.privacy = self.settings.ipv6_privacy;
+        config.neighbor_capacity = self.neighbor_capacity;
         if !config.iface.loopback {
             config.iface.max_start_delay = MAX_RTR_SOLICITATION_DELAY;
         }
@@ -939,6 +979,7 @@ impl Netstack {
             stack,
             rates: RateMeter::new(),
             role: BondRole::None,
+            configured: Configured::NOTHING,
             node_location,
             static_dns: Vec::new(),
             pushed_multicast: None,
@@ -973,21 +1014,59 @@ impl Netstack {
 
     /// Apply a stack-wide `net.*` policy (`ApplyNetworkSettings`).
     ///
-    /// Stores the policy so interfaces added later adopt it, and
-    /// re-applies the family switches to every interface already managed
-    /// — enabling a family re-forms its auto-configured address
-    /// (link-local for IPv6), disabling it flushes the family's addresses
-    /// and routes so the interface answers nothing. Idempotent, so a
-    /// redelivery of the same policy is a no-op. The SYN-cookie mode is
-    /// read at `listen` time from [`Self::settings`], so it needs no
-    /// per-interface re-application here.
+    /// Stores the policy so interfaces added later adopt it, and puts every
+    /// interface already managed under it: disabling a family flushes its
+    /// addresses and routes and stops its client so the interface answers
+    /// nothing, enabling it brings back what the interface is configured to
+    /// hold. Idempotent, so a redelivery of the same policy is a no-op. The
+    /// SYN-cookie mode is read at `listen` time from [`Self::settings`], so
+    /// it needs no per-interface re-application here.
     pub fn apply_settings(&mut self, settings: NetworkSettings, now: Duration64) {
-        self.settings = settings;
-        for interface in &mut self.interfaces {
-            interface.stack.set_ipv4_enabled(settings.ipv4_enabled);
-            interface.stack.set_ipv6_enabled(settings.ipv6_enabled, now);
-            interface.stack.set_privacy(settings.ipv6_privacy, now);
+        let held = core::mem::replace(&mut self.settings, settings);
+        let families_moved = (held.ipv4_enabled, held.ipv6_enabled)
+            != (settings.ipv4_enabled, settings.ipv6_enabled);
+        for index in 0..self.interfaces.len() {
+            if families_moved {
+                // Only an interface whose IPv6 a duplicate link-local address
+                // took down refuses, and it stays down as it was reported.
+                let _ = self.readdress(index, now);
+            }
+            self.interfaces[index]
+                .stack
+                .set_privacy(settings.ipv6_privacy, now);
         }
+    }
+
+    /// Put the interface at `index` under what it is configured to be, as far
+    /// as the stack-wide policy admits it. A bond's member holds no address:
+    /// the bond does. Idempotent: what already runs is left running.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::OutOfRange`] when the engine refuses a static address or its
+    /// gateway.
+    fn readdress(&mut self, index: usize, now: Duration64) -> Result<(), Errno> {
+        let Self {
+            interfaces,
+            settings,
+            dhcp_rng_factory,
+            ..
+        } = self;
+        let iface = &mut interfaces[index];
+        let member = matches!(iface.role, BondRole::Member { .. });
+        let configured = iface.configured;
+        let stack = &mut iface.stack;
+        if settings.ipv4_enabled && !member {
+            apply_ipv4_config(stack, configured.ipv4, dhcp_rng_factory)?;
+        } else {
+            stack.set_ipv4_enabled(false);
+        }
+        if settings.ipv6_enabled && !member {
+            apply_ipv6_config(stack, configured.ipv6, dhcp_rng_factory, now)?;
+        } else {
+            stack.set_ipv6_enabled(false, now);
+        }
+        Ok(())
     }
 
     /// Apply one managed interface's declarative configuration
@@ -1013,7 +1092,9 @@ impl Netstack {
     /// **before** any state is touched, so a refusal leaves the interface
     /// untouched — the application is atomic per interface. Re-applying the
     /// same configuration is idempotent: a static address already assigned
-    /// is a success, not a duplicate error.
+    /// is a success, not a duplicate error. A family the stack-wide policy
+    /// disables stays disabled, and takes the addressing recorded for it here
+    /// once the policy enables it.
     ///
     /// # Errors
     ///
@@ -1089,52 +1170,30 @@ impl Netstack {
             self.interfaces[index].name = msg.alias;
             renamed = Some((old, msg.alias));
         }
-        // A DHCPv4/DHCPv6 interface needs a fresh CSPRNG source for its
-        // client, drawn before borrowing the interface's stack (the factory
-        // is a sibling field of the interface table). `.0` feeds the DHCPv4
-        // client, `.1` the DHCPv6 client; the non-selected method draws
-        // `None`, and a re-applied DHCP config drops its draw unused.
-        let dhcp_rng = (
-            matches!(msg.ipv4, NetIpv4Config::Dhcp).then(|| (self.dhcp_rng_factory)()),
-            matches!(msg.ipv6, NetIpv6Config::Dhcp).then(|| (self.dhcp_rng_factory)()),
-        );
+        let iface = &mut self.interfaces[index];
         // Record the interface's statically configured DNS servers (the
         // last delivered list wins, empty when none), so the active
         // resolver set reflects the current config. Members carry none
         // (`netconfig` forbids a member DNS key; the message is empty).
-        self.interfaces[index].static_dns = msg.dns.as_slice().to_vec();
-        let stack = &mut self.interfaces[index].stack;
-        if msg.mtu != 0 {
-            stack.set_mtu(msg.mtu);
+        iface.static_dns = msg.dns.as_slice().to_vec();
+        let configured = Configured {
+            ipv4: Some(msg.ipv4),
+            ipv6: msg.ipv6,
+            mtu: msg.mtu,
+        };
+        let held = core::mem::replace(&mut iface.configured, configured);
+        if held.mtu != configured.mtu {
+            iface.stack.set_mtu(match configured.mtu {
+                0 => iface.facts.mtu,
+                mtu => u32::from(mtu),
+            });
         }
-        match msg.ipv4 {
-            NetIpv4Config::Disabled => {
-                stack.disable_dhcp();
-                stack.set_ipv4_enabled(false);
-            }
-            NetIpv4Config::Static {
-                addr,
-                prefix,
-                gateway,
-            } => {
-                stack.disable_dhcp();
-                stack.set_ipv4_enabled(true);
-                stack
-                    .set_ipv4_config(Ipv4Addr::from(addr), prefix, gateway.map(Ipv4Addr::from))
-                    .map_err(|_| Errno::OutOfRange)?;
-            }
-            NetIpv4Config::Dhcp => {
-                // Re-applying the same DHCP config is idempotent: keep the
-                // running client (and its lease) rather than restart
-                // acquisition. A fresh interface starts the client now.
-                if !stack.dhcp_active() {
-                    if let Some(rng) = dhcp_rng.0 {
-                        stack.enable_dhcp(rng);
-                    }
-                }
-            }
+        // A static IPv6 address is added beside whatever the family holds, so
+        // one no longer configured goes only with the family.
+        if matches!(held.ipv6, NetIpv6Config::Static { .. }) && held.ipv6 != configured.ipv6 {
+            iface.stack.set_ipv6_enabled(false, now);
         }
-        apply_ipv6_config(stack, msg.ipv6, dhcp_rng.1, now)?;
+        self.readdress(index, now)?;
         Ok(renamed)
     }
 
@@ -1220,11 +1279,21 @@ impl Netstack {
         if !self.configurable(index) {
             return Err(Errno::PermissionDenied);
         }
-        let stack = &mut self.interfaces[index].stack;
+        let Interface {
+            stack, configured, ..
+        } = &mut self.interfaces[index];
         match family {
-            NetAddrFamily::V4 => stack
-                .set_ipv4_config(v4_of(addr), prefix, None)
-                .map_err(|_| Errno::OutOfRange),
+            NetAddrFamily::V4 => {
+                stack
+                    .set_ipv4_config(v4_of(addr), prefix, None)
+                    .map_err(|_| Errno::OutOfRange)?;
+                configured.ipv4 = Some(NetIpv4Config::Static {
+                    addr: v4_of(addr).octets(),
+                    prefix,
+                    gateway: None,
+                });
+                Ok(())
+            }
             NetAddrFamily::V6 => stack
                 .add_ipv6_static(Ipv6Addr::from(addr), prefix, now)
                 .map_err(|_| Errno::OutOfRange),
@@ -1410,19 +1479,8 @@ impl Netstack {
         egress: Option<[u8; IF_NAME_LEN]>,
         now: Duration64,
     ) -> Result<FrameBatch, Errno> {
-        if let Some(name) = egress {
-            let pinned = self
-                .find(name)
-                .filter(|&index| !matches!(self.interfaces[index].role, BondRole::Member { .. }));
-            if pinned.is_none() {
-                return Err(Errno::NotFound);
-            }
-        }
-        let egress = match (self.local_route(dest), egress) {
-            (Some(lo), _) => Some(lo),
-            (None, Some(name)) => Some(name),
-            (None, None) => self.default_zone(dest, now)?,
-        };
+        self.check_logical(egress)?;
+        let egress = self.egress_for(dest, egress, now)?;
         let multicast = match dest {
             IpAddr::V4(v4) => v4.is_multicast(),
             IpAddr::V6(v6) => v6.is_multicast(),
@@ -1476,30 +1534,30 @@ impl Netstack {
     }
 
     /// Originate an ICMP/`ICMPv6` echo request to the unicast `dest`,
-    /// returning the frames the first interface that can reach it produced
-    /// tagged by its alias. An echo destination is always unicast, so —
-    /// unlike [`originate`](Self::originate) — the first accepting interface
-    /// carries it and the search stops there.
+    /// returning the frames the first interface that can reach it — or the
+    /// one `egress` names, as for [`originate`](Self::originate) — produced
+    /// tagged by its alias. An echo destination is always unicast, so the
+    /// first accepting interface carries it and the search stops there.
     ///
     /// # Errors
     ///
+    /// * [`Errno::NotFound`] — `egress` names no logical interface.
     /// * [`Errno::MessageTooLarge`] — the payload is too large to fit or
     ///   fragment onto the path (an oversize IPv6 request is
     ///   source-fragmented) on an interface that otherwise matched.
     /// * [`Errno::OutOfRange`] — the destination is not a legal echo target
-    ///   (multicast / unspecified), or is link-local and more than one link
-    ///   could carry it.
+    ///   (multicast / unspecified), or is link-local, names no link, and more
+    ///   than one could carry it.
     /// * [`Errno::NetworkUnreachable`] — no interface has a route to the
     ///   destination, a usable source address, or an up link.
     pub fn originate_echo(
         &mut self,
         probe: &EchoProbe<'_>,
+        egress: Option<[u8; IF_NAME_LEN]>,
         now: Duration64,
     ) -> Result<FrameBatch, Errno> {
-        let zone = match self.local_route(probe.dest) {
-            Some(lo) => Some(lo),
-            None => self.default_zone(probe.dest, now)?,
-        };
+        self.check_logical(egress)?;
+        let egress = self.egress_for(probe.dest, egress, now)?;
         let mut deferred: Option<Errno> = None;
         let mut batch = self.batch();
         let Self {
@@ -1510,7 +1568,7 @@ impl Netstack {
             ..
         } = self;
         let peer_hash_key = *peer_hash_key;
-        for iface in interfaces.iter_mut().filter(|iface| reaches(iface, zone)) {
+        for iface in interfaces.iter_mut().filter(|iface| reaches(iface, egress)) {
             match iface.stack.send_echo_request(probe, now, out) {
                 Ok(()) => {
                     let flow =
@@ -1647,12 +1705,7 @@ impl Netstack {
         named: Option<[u8; IF_NAME_LEN]>,
         now: Duration64,
     ) -> Result<([u8; IF_NAME_LEN], u16), Errno> {
-        let named = match (self.local_route(dest), named) {
-            (Some(lo), _) => Some(lo),
-            (None, Some(name)) => Some(name),
-            (None, None) => self.default_zone(dest, now)?,
-        };
-        if let Some(name) = named {
+        if let Some(name) = self.egress_for(dest, named, now)? {
             let iface = self.interface_mut(name).ok_or(Errno::NetworkUnreachable)?;
             return iface
                 .stack
@@ -1670,6 +1723,46 @@ impl Netstack {
             }
         }
         Err(Errno::NetworkUnreachable)
+    }
+
+    /// Whether a datagram to unicast `dest` has somewhere to go. A link-local
+    /// more than one link could carry counts: each send to it names its link.
+    pub fn reaches(&mut self, dest: IpAddr, now: Duration64) -> bool {
+        self.egress_mss_for(dest, None, now) != Err(Errno::NetworkUnreachable)
+    }
+
+    /// Refuse a `named` egress that is no logical interface: a bond member
+    /// carries nothing of its own.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::NotFound`].
+    fn check_logical(&self, named: Option<[u8; IF_NAME_LEN]>) -> Result<(), Errno> {
+        let member = |iface: &Interface| matches!(iface.role, BondRole::Member { .. });
+        match named {
+            Some(name) if self.interface(name).is_none_or(member) => Err(Errno::NotFound),
+            _ => Ok(()),
+        }
+    }
+
+    /// The one interface that carries what is sent to `dest`: the loopback
+    /// for this host's own addresses, else the `named` one, else `dest`'s
+    /// [default zone](Self::default_zone). `None` leaves the choice to the
+    /// caller's search.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::default_zone`].
+    fn egress_for(
+        &mut self,
+        dest: IpAddr,
+        named: Option<[u8; IF_NAME_LEN]>,
+        now: Duration64,
+    ) -> Result<Option<[u8; IF_NAME_LEN]>, Errno> {
+        match self.local_route(dest).or(named) {
+            Some(name) => Ok(Some(name)),
+            None => self.default_zone(dest, now),
+        }
     }
 
     /// The loopback interface, when `dest` is one of this host's own
@@ -1758,6 +1851,13 @@ impl Netstack {
             self.interfaces[index].forged += 1;
         }
         true
+    }
+
+    /// Count one inbound echo request answered, returning the running total
+    /// when it is due a record.
+    pub fn echo_served(&mut self) -> Option<u64> {
+        self.echoes_served.note();
+        self.echoes_served.take_due()
     }
 
     /// Queue frames sent on the loopback interface for its next pass.
@@ -2587,6 +2687,7 @@ impl Netstack {
                 engine,
                 members: Vec::new(),
             },
+            configured: Configured::NOTHING,
             // A bond is composed in software; it has no hardware location,
             // so it can never be selected by a `match.node` binding.
             node_location: 0,
@@ -2606,9 +2707,9 @@ impl Netstack {
 
     /// Reconcile a bond's engine policy and membership to the declared set
     /// (the create path starts from an empty membership; the reload path
-    /// diffs the running one). Enrols newly-declared members (disabling
-    /// their own stacks so they hold no addresses) and releases members no
-    /// longer declared (restoring them to plain interfaces).
+    /// diffs the running one). Enrols newly-declared members, whose own
+    /// stacks then hold no addresses, and releases members no longer
+    /// declared (restoring them to plain interfaces).
     fn reconcile_bond(
         &mut self,
         bond_index: usize,
@@ -2626,7 +2727,7 @@ impl Netstack {
         let bond_alias = self.interfaces[bond_index].name;
 
         // Release members no longer declared: leave the engine and become
-        // plain interfaces again (re-adopting the stack-wide family policy).
+        // plain interfaces again.
         for member in &current {
             if !declared.contains(member) {
                 if let BondRole::Bond { engine, .. } = &mut self.interfaces[bond_index].role {
@@ -2635,7 +2736,7 @@ impl Netstack {
                 if let Some(idx) = self.find(*member) {
                     self.interfaces[idx].role = BondRole::None;
                     self.interfaces[idx].pushed_multicast = None;
-                    self.reenable_member_stack(idx, now);
+                    self.restore_released_member(idx, now);
                 }
             }
         }
@@ -2647,15 +2748,15 @@ impl Netstack {
             engine.set_primary(primary);
         }
 
-        // Enrol newly-declared members: disable the member's own stack (it
-        // owns no addresses) and add it to the engine with its link state.
+        // Enrol newly-declared members with their link state.
         for member in declared {
             if !current.contains(member) {
                 let Some(idx) = self.find(*member) else {
                     continue;
                 };
-                self.disable_member_stack(idx, now);
                 self.interfaces[idx].role = BondRole::Member { bond: bond_alias };
+                // A member holds no address, so nothing can be refused.
+                let _ = self.readdress(idx, now);
                 // Its filter now mirrors another engine, whose revisions are
                 // not comparable with the one it was last programmed from.
                 self.interfaces[idx].pushed_multicast = None;
@@ -2676,26 +2777,17 @@ impl Netstack {
         self.sync_bond_link(bond_index, now);
     }
 
-    /// Disable a member interface's own protocol stack so it forms and
-    /// holds no addresses — a member is a pure frame conduit for its bond.
-    fn disable_member_stack(&mut self, index: usize, now: Duration64) {
-        let stack = &mut self.interfaces[index].stack;
-        stack.set_ipv4_enabled(false);
-        stack.set_ipv6_enabled(false, now);
-    }
-
-    /// Restore a released member to a plain interface: re-adopt the
-    /// stack-wide family policy so it can once again form its own
-    /// addresses, on the link its device now reports. Its stack was not
-    /// driven while it was enrolled, so it holds nothing known to belong to
-    /// the attachment it is on: the next pump rejoins it there.
-    fn reenable_member_stack(&mut self, index: usize, now: Duration64) {
-        let settings = self.settings;
+    /// Restore a released member to a plain interface, holding what it is
+    /// itself configured to hold on the link its device now reports. Its
+    /// stack was not driven while it was enrolled, so it holds nothing known
+    /// to belong to the attachment it is on: the next pump rejoins it there.
+    fn restore_released_member(&mut self, index: usize, now: Duration64) {
         let iface = &mut self.interfaces[index];
         iface.joined = None;
         iface.stack.set_link(iface.facts.link, now);
-        iface.stack.set_ipv4_enabled(settings.ipv4_enabled);
-        iface.stack.set_ipv6_enabled(settings.ipv6_enabled, now);
+        // As for a policy change, only an interface a duplicate link-local
+        // address took down refuses.
+        let _ = self.readdress(index, now);
     }
 
     /// Report a member NIC's link-state change to its bond and act on the
@@ -3673,12 +3765,44 @@ fn v4_bytes(addr: Ipv4Addr) -> [u8; 16] {
     out
 }
 
+/// Apply an interface's IPv4 addressing (`network.conf` `<iface>.ipv4.*`)
+/// to its `stack`: an address already held and a client already running are
+/// kept, and `None` leaves the family enabled for an address given by hand.
+///
+/// # Errors
+///
+/// [`Errno::OutOfRange`] when the engine refuses a static address or its
+/// gateway (fail closed).
+fn apply_ipv4_config(
+    stack: &mut Stack,
+    ipv4: Option<NetIpv4Config>,
+    rng: &mut DhcpRngFactory,
+) -> Result<(), Errno> {
+    match ipv4 {
+        None => stack.set_ipv4_enabled(true),
+        Some(NetIpv4Config::Disabled) => stack.set_ipv4_enabled(false),
+        Some(NetIpv4Config::Static {
+            addr,
+            prefix,
+            gateway,
+        }) => {
+            stack.set_ipv4_enabled(true);
+            stack
+                .set_ipv4_config(Ipv4Addr::from(addr), prefix, gateway.map(Ipv4Addr::from))
+                .map_err(|_| Errno::OutOfRange)?;
+        }
+        Some(NetIpv4Config::Dhcp) => {
+            if !stack.dhcp_active() {
+                stack.enable_dhcp(rng());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Apply an interface's IPv6 addressing (`network.conf` `<iface>.ipv6.*`)
-/// to its `stack`. Split out of [`Netstack::apply_interface_config`] so
-/// each family's addressing reads as one unit. `dhcp6_rng` is the
-/// pre-drawn CSPRNG source for a DHCPv6 interface (the factory is a sibling
-/// field of the interface table, so the draw happens before the stack is
-/// borrowed); it is consumed only when DHCPv6 starts and dropped otherwise.
+/// to its `stack`: an address already held and a client already running are
+/// kept.
 ///
 /// # Errors
 ///
@@ -3687,14 +3811,11 @@ fn v4_bytes(addr: Ipv4Addr) -> [u8; 16] {
 fn apply_ipv6_config(
     stack: &mut Stack,
     ipv6: NetIpv6Config,
-    dhcp6_rng: Option<Box<dyn FnMut() -> u32>>,
+    rng: &mut DhcpRngFactory,
     now: Duration64,
 ) -> Result<(), Errno> {
     match ipv6 {
-        NetIpv6Config::Disabled => {
-            stack.disable_dhcp6();
-            stack.set_ipv6_enabled(false, now);
-        }
+        NetIpv6Config::Disabled => stack.set_ipv6_enabled(false, now),
         NetIpv6Config::Slaac => {
             stack.disable_dhcp6();
             stack.set_ipv6_enabled(true, now);
@@ -3707,8 +3828,6 @@ fn apply_ipv6_config(
             stack.disable_dhcp6();
             stack.set_ipv6_enabled(true, now);
             match stack.add_ipv6_static(Ipv6Addr::from(addr), prefix, now) {
-                // A re-applied identical address is not an error: this
-                // apply is idempotent (config-vs-bind ordering aside).
                 Ok(()) | Err(AddrError::Duplicate) => {}
                 Err(_) => return Err(Errno::OutOfRange),
             }
@@ -3719,14 +3838,8 @@ fn apply_ipv6_config(
             }
         }
         NetIpv6Config::Dhcp => {
-            // Re-applying the same DHCPv6 config is idempotent: keep the
-            // running client (and its lease) rather than restart
-            // acquisition. A fresh interface starts the client now
-            // (enabling IPv6 forms the link-local it rides on).
             if !stack.dhcp6_active() {
-                if let Some(rng) = dhcp6_rng {
-                    stack.enable_dhcp6(rng, now);
-                }
+                stack.enable_dhcp6(rng(), now);
             }
         }
     }

@@ -4,6 +4,8 @@
 //! own for anything else, unless the user runs it in the shared session;
 //! isolating every launch withdraws that choice.
 
+use alloc::string::String;
+
 /// A volume's identity, as a file's stat names it: all zeros for a backing
 /// with none.
 pub type Volume = [u8; 16];
@@ -49,56 +51,102 @@ pub fn placement(
 }
 
 /// Where the documents folder's grant stands: asked for, then taken or
-/// refused once, and no later answer settles it again.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// refused once, and no later answer settles it again. A shared session is
+/// given what came of it, so the next asks afresh.
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Documents {
     /// It is asked for.
     Asking,
     /// It was granted and is being taken.
     Taking,
-    /// It was taken: its volume.
+    /// It was taken: its volume. No session has been given it.
     Granted(Volume),
-    /// It was refused, or could not be taken.
-    Refused,
+    /// It was refused, or could not be taken, for this. No session has been
+    /// told so.
+    Refused(String),
+    /// A shared session was given it, its volume this, or told there is none.
+    Given(Option<Volume>),
+}
+
+/// What a shared session starts with, once that is settled.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum OwnDisc {
+    /// The documents folder.
+    Folder,
+    /// No disc of its own, for this.
+    Without(String),
 }
 
 impl Documents {
     /// Its volume, once taken.
     #[must_use]
-    pub const fn volume(self) -> Option<Volume> {
+    pub const fn volume(&self) -> Option<Volume> {
         match self {
-            Self::Granted(volume) => Some(volume),
-            Self::Asking | Self::Taking | Self::Refused => None,
+            Self::Granted(volume) => Some(*volume),
+            Self::Given(volume) => *volume,
+            Self::Asking | Self::Taking | Self::Refused(_) => None,
+        }
+    }
+
+    /// Why it was refused, where no session has been told so.
+    #[must_use]
+    pub fn refusal(&self) -> Option<&str> {
+        match self {
+            Self::Refused(why) => Some(why),
+            Self::Asking | Self::Taking | Self::Granted(_) | Self::Given(_) => None,
         }
     }
 
     /// Whether a launch's placement waits for it.
     #[must_use]
-    pub const fn unsettled(self) -> bool {
+    pub const fn unsettled(&self) -> bool {
         matches!(self, Self::Asking | Self::Taking)
     }
 
     /// A grant came: whether it answers the ask, and is to be taken.
     pub fn grant(&mut self) -> bool {
-        self.step(Self::Asking, Self::Taking)
+        self.step(&Self::Asking, Self::Taking)
     }
 
     /// The grant taken, its folder on `volume`: whether one was being taken.
     pub fn taken(&mut self, volume: Volume) -> bool {
-        self.step(Self::Taking, Self::Granted(volume))
+        self.step(&Self::Taking, Self::Granted(volume))
     }
 
-    /// The ask refused, or the grant not taken: whether that settles it.
-    pub fn refuse(&mut self) -> bool {
+    /// The ask refused, or the grant not taken, for `why`: whether that
+    /// settles it.
+    pub fn refuse(&mut self, why: String) -> bool {
         let unsettled = self.unsettled();
         if unsettled {
-            *self = Self::Refused;
+            *self = Self::Refused(why);
         }
         unsettled
     }
 
-    fn step(&mut self, from: Self, to: Self) -> bool {
-        let stepped = *self == from;
+    /// What came of it given to a shared session: none while that is yet to
+    /// be known, or an earlier session was given it.
+    pub fn give(&mut self) -> Option<OwnDisc> {
+        let (given, disc) = match core::mem::replace(self, Self::Asking) {
+            Self::Granted(volume) => (Self::Given(Some(volume)), Some(OwnDisc::Folder)),
+            Self::Refused(why) => (Self::Given(None), Some(OwnDisc::Without(why))),
+            unsettled => (unsettled, None),
+        };
+        *self = given;
+        disc
+    }
+
+    /// It is to be asked for again, an earlier session having been given what
+    /// came of it: whether it is.
+    pub fn ask_again(&mut self) -> bool {
+        let given = matches!(self, Self::Given(_));
+        if given {
+            *self = Self::Asking;
+        }
+        given
+    }
+
+    fn step(&mut self, from: &Self, to: Self) -> bool {
+        let stepped = self == from;
         if stepped {
             *self = to;
         }
@@ -165,6 +213,10 @@ mod tests {
         }
     }
 
+    fn refuse(documents: &mut Documents) -> bool {
+        documents.refuse(String::from("it is unavailable"))
+    }
+
     #[test]
     fn the_documents_folder_settles_once_and_a_stray_answer_is_refused() {
         let mut documents = Documents::Asking;
@@ -172,14 +224,42 @@ mod tests {
         assert!(!documents.grant(), "a second grant while one is taken");
         assert!(documents.taken(OWN));
         assert_eq!(documents.volume(), Some(OWN));
-        assert!(!documents.refuse(), "a refusal after the grant");
+        assert!(!refuse(&mut documents), "a refusal after the grant");
         assert!(!documents.taken(REMOVABLE));
         assert_eq!(documents, Documents::Granted(OWN));
         let mut refused = Documents::Asking;
-        assert!(refused.refuse());
+        assert!(refuse(&mut refused));
         assert!(!refused.grant(), "a grant after the refusal");
-        assert!(!refused.refuse());
+        assert!(!refuse(&mut refused));
         assert_eq!(refused.volume(), None);
+    }
+
+    /// The folder is one session's: the next asks for it again, and its launches
+    /// are placed by its volume all the while a session has it.
+    #[test]
+    fn what_came_of_the_folder_is_given_to_one_session_and_asked_for_again() {
+        let mut documents = Documents::Asking;
+        assert_eq!(documents.give(), None, "not yet known");
+        assert!(!documents.ask_again(), "nor asked for twice");
+        assert!(documents.grant() && documents.taken(OWN));
+        assert_eq!(documents.give(), Some(OwnDisc::Folder));
+        assert_eq!(documents.volume(), Some(OWN));
+        assert_eq!(documents.give(), None, "a session has it");
+        assert!(documents.ask_again());
+        assert!(documents.unsettled());
+        assert_eq!(documents.refusal(), None);
+        assert!(refuse(&mut documents));
+        assert_eq!(documents.refusal(), Some("it is unavailable"));
+        assert_eq!(
+            documents.give(),
+            Some(OwnDisc::Without(String::from("it is unavailable")))
+        );
+        assert_eq!(documents.volume(), None);
+        assert_eq!(documents.refusal(), None, "said once");
+        assert!(
+            documents.ask_again(),
+            "refused once, it may be granted next"
+        );
     }
 
     #[test]

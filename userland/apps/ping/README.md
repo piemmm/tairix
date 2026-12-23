@@ -41,7 +41,8 @@ the System Information API and drives the pure `lib/net` DNS engine. The
 literal-first, family-preference policy (`resolve_host`) is shared with
 `telnet`, so the two cannot disagree about what a host operand means, and
 an address literal resolves with no query at all — so a literal target
-still works on a machine with no resolver configured.
+still works on a machine with no resolver configured. A name with addresses
+of both families resolves to one the machine can reach, IPv6 first.
 
 The peer is reverse-resolved once per run through the same resolver, so a
 reply line reads `<n> bytes from <name> (<address>)` when the address has

@@ -8,9 +8,10 @@ services the hosts on the local link advertise.
 
 ## What it reads
 
-Every source is capability-checked. All but the reachability probe are passive
-reads of the stack's own state; the probe is the one source that puts packets on
-the wire, and it is administrative, polite, and bounded (below).
+Every source is capability-checked. The reads below ask the stack and the
+discovery service what they already hold; the map itself puts packets on the
+wire only for reverse DNS and for the reachability probe, which is
+administrative and bounded (below).
 
 | Source | Through | Capability |
 |---|---|---|
@@ -92,38 +93,54 @@ thread.
 
 ## Reachability probing
 
-The map actively checks which hosts are up and what well-known services they
-offer, as an administrator's friendly host-discovery sweep — never a scanner.
-It is configurable through a **posture**, chosen in the *Probe Settings* window
-(the context menu's *Probe Settings…* row) and kept in the app's own settings
-store, read once at start and written off the interactive loop when the chooser
-settles:
+While its window is open the map checks which hosts are up and what well-known
+services they offer, as an administrator's friendly host-discovery sweep — never
+a scanner. It is configurable through a **posture**, chosen in the *Probe
+Settings* window (*Probe Settings…* on any of the map's context menus) and kept
+in the app's own settings store, read once at start and written off the
+interactive loop when the chooser settles:
 
-- **Off** sends no probes; the map keeps the liveness it already knows.
-- **Polite** (the default) is a gentle sweep.
-- **Thorough** is a faster, wider sweep of the same hosts and ports.
+| Posture | Probes a second | Connects at once | Largest subnet swept |
+|---|---|---|---|
+| **Off** | none | none | none |
+| **Polite** (the default) | 20 | 16 | 256 hosts |
+| **Thorough** | 100 | 64 | 1024 hosts |
 
-Polite and Thorough probe the same target set — the known hosts (neighbours,
-next hops, advertised hosts) and every small-enough attached IPv4 subnet swept
-whole — and differ only in pace. IPv6 is never swept, only its already-known
-hosts probed; the sweep skips each subnet's network and broadcast addresses and
-never targets multicast. A campaign is a token-bucket-paced ICMP-echo sweep
-followed by a bounded TCP-connect check of a curated well-known-port set on the
-hosts that answered. Every limit — the rate, the in-flight concurrency, the
-target count — is a fixed containment bound, because choosing the OS's own CPU
-and wire cost is a denial-of-service channel. The probe runs on a worker thread
-of its own, so the window never waits on it; without `CAP_NET_RAW`, without a
-thread, or at the Off posture it simply does not probe, and the window says so.
-Every campaign's start, finish and refusal is audited through `CAP_LOG_EMIT`
+Only hosts on a link this machine is attached to are probed: the ones it knows
+of (neighbours, next hops, advertised hosts), then every IPv4 subnet within the
+posture's size swept whole. An address is probed over the link it lies on, so
+one a peer advertised can aim a probe nowhere else, and this machine's own
+addresses, multicast, and each subnet's network and broadcast addresses are
+never probed. IPv6 is never swept, only its known hosts probed. At most 4096
+hosts are probed, half of them by name, so what peers advertise cannot crowd out
+the sweep.
+
+Probing works in passes. Each host is sent one ICMP echo, and one that answers
+has its well-known TCP ports connected to and closed again; echoes and connects
+are paced together. An unreachable error from the host itself is an answer.
+Whatever stays silent for two seconds did not answer. The hosts then rest for
+five minutes before the next pass; a host that joins the network is probed as
+soon as the map sees it, and a probe the stack would not send is tried again
+after a minute. Every limit is a fixed containment bound, because choosing the
+OS's own CPU and wire cost is a denial-of-service channel.
+
+The probe runs on a worker thread of its own, so the window never waits on it.
+Without `CAP_NET_RAW`, without a thread, at the Off posture, or where the stored
+choice cannot be read, nothing is probed, and the window says why; where the
+stack refused some of a pass, it says that. Each pass's start and end is
+recorded in the system log, and a refusal once for as long as it stands
 (`docs/src/security/network.md`, the `33_000` range).
 
-A reachable host's node shows a reachable light, and its detail panel lists its
-reply TTL and any open ports; these also feed its classification (below).
+A host that answered shows a reachable light, and its detail panel lists the hop
+limit its reply arrived with and any open ports; these also feed its
+classification (below). Many hosts drop echoes by policy, so silence alone never
+marks one unreachable: that needs the stack to have failed to resolve it too. An
+address nothing resolved and nothing answered at is not drawn.
 
 ## What each host is
 
-Every host is classified from what the map holds of it — including the passive
-reachability evidence above. `infer` reads these kinds of signal, each rule
+Every host is classified from what the map holds of it, what probing found
+included. `infer` reads these kinds of signal, each rule
 suggesting a device class, an OS family, or both, with a weight out of 100:
 
 - the routing role it plays (the default gateway, a named route's next hop);
@@ -137,7 +154,7 @@ suggesting a device class, an OS family, or both, with a weight out of 100:
   `AppleTV11,1`, `Chromecast`) and a stated macOS version (`osxvers=`);
 - the echo reply's hop limit, banded weakly to an OS family (near 255 suggests
   network gear, near 128 Windows; 64 and below is ambiguous), and the
-  well-known ports an active probe found open (9100/515 a printer, 445/139 NAS
+  well-known ports a probe found open (9100/515 a printer, 445/139 NAS
   or Windows, 3389 Windows, 548 macOS or NAS, 22 a server) — classic, weak
   signals, so their weights are low.
 

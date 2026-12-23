@@ -42,7 +42,7 @@ the stack's network notice rather than retrying on a timer, and every wait
 parks until its own deadline.
 
 The target and every hop name resolve through `lib/resolver`: the target
-through the shared `target_address` policy, so `traceroute`, `ping` and
+through the shared `resolve_host` policy, so `traceroute`, `ping` and
 `telnet` cannot disagree about what a host operand means, and each hop's name
 through one transport reused for the whole run, which remembers the names it
 has looked up.

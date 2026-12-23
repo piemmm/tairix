@@ -36,7 +36,10 @@ at most once. The document is bounded (`MAX_CONFIG_LEN`, 16 KiB;
 guesses at — anything it does not fully understand, returning a
 `ParseError` that carries the offending 1-based line where one is
 meaningful. Neither layer existing is not an error: it means "no managed
-interfaces beyond loopback" (`NetworkConfig::default`).
+interfaces beyond loopback" (`NetworkConfig::default`). An interface the
+document does not declare is configured as an entry stating nothing but its
+hardware would configure it (`automatic_config`): the device manager offers
+that to every NIC no entry selects.
 
 An edit is a `ConfigDraft`: `ConfigDraft::apply` takes a value or, as the
 empty value, clears the key, and `commit` checks the result whole, so a
@@ -68,7 +71,7 @@ Every key is `<iface>.<suffix>` where the suffix is drawn from the closed
 | `kind`                  | `ethernet` \| `wireless` \| `bond` \| `loopback` | the link kind (default `ethernet`) |
 | `match.mac`             | `aa:bb:cc:dd:ee:ff`                       | bind the alias to the device with this address |
 | `match.node`            | hex register base, e.g. `0xa003e00`      | bind the alias to the device at this bus location |
-| `ipv4.method`           | `static` \| `dhcp` \| `disabled`          | IPv4 addressing (default `disabled`) |
+| `ipv4.method`           | `dhcp` \| `static` \| `disabled`          | IPv4 addressing (default `dhcp`) |
 | `ipv4.address`          | `a.b.c.d/prefix`                         | the static IPv4 address (`static` only) |
 | `ipv4.gateway`          | `a.b.c.d`                                | the IPv4 default gateway (`static` only) |
 | `ipv6.method`           | `slaac` \| `static` \| `dhcp` \| `disabled` | IPv6 addressing (default `slaac`) |

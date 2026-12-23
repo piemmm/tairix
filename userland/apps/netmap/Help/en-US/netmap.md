@@ -37,14 +37,22 @@ for a web service, its URL.
 
 The map is read through the System Information API and the discovery service,
 and the hosts on it are named by the configured DNS servers or by what the
-devices call themselves; it never contacts a host itself, and it is read again
-every few seconds while its window is open. It also gathers the services
-devices advertise on the local link — printers, file shares, media players —
-and keeps each with the host that offers it. Interface addresses and routes
-need `CAP_SYSINFO_GLOBAL`; hardware addresses and the neighbour cache need
-`CAP_SYSINFO_HW`; advertised services need `CAP_NET_DISCOVER_ALL`; naming
-hosts by DNS needs `CAP_NET`. Without one, the map says what it cannot show
-and draws the rest.
+devices call themselves. It is read again every few seconds while its window
+is open. It also gathers the services devices advertise on the local link —
+printers, file shares, media players — and keeps each with the host that
+offers it. Interface addresses and routes need `CAP_SYSINFO_GLOBAL`; hardware
+addresses and the neighbour cache need `CAP_SYSINFO_HW`; advertised services
+need `CAP_NET_DISCOVER_ALL`; naming hosts by DNS needs `CAP_NET`. Without one,
+the map says what it cannot show and draws the rest.
+
+While its window is open the map also checks which hosts answer. It sends an
+echo request to each host it knows of and to every address of each small
+network this machine is attached to, and looks for well-known services — web,
+file sharing, printing, remote login — on those that answer. It probes no host
+beyond the networks this machine is attached to, and asks each one again about
+every five minutes. Choose *Probe Settings…* in any of its menus to change
+that: *Polite*, the default, is gentle; *Thorough* is faster and sweeps larger
+networks; *Off* sends nothing. Probing needs `CAP_NET_RAW`.
 
 Netmap is launched from the desktop's Program Library or by name from a shell,
 and needs a running graphical session; without one it reports the refusal on

@@ -15,7 +15,9 @@
 //! interface state, neighbour cache and routing table through the capability-
 //! checked System Information API of a booted machine whose one NIC has
 //! autoconfigured against a router-advertising peer, and draws its interface,
-//! subnet and gateway tiers on screen.
+//! subnet and gateway tiers on screen; that its prober reaches a real host;
+//! and that the posture chosen just before *Quit* is the one the next launch
+//! probes at.
 //!
 //! # Who states what
 //!
@@ -26,11 +28,9 @@
 //!   window on screen wearing the title it takes once its first read lands
 //!   (`WINDOW_RETITLED`).
 //! - The **guest** judges the kernel's audit stream, which no process writes, so it
-//!   gates on those: the bundle a load names, the window channel's create
-//!   reply, and the map's own clean exit — the user's *Quit*, the last gesture
-//!   the host injects, and the only one it injects after reading the dump. What
-//!   the map itself emits reaches the log stream alone, so the
-//!   probe's finished record is latched there.
+//!   gates on those: the bundle a load names and the map's own exit. What the
+//!   desktop and the map themselves record reaches the log stream alone, so the
+//!   window shown and the prober's records are latched there.
 //!
 //! Neither side infers the other's facts, and neither counts a cumulative
 //! event an unrelated subsystem's cadence could shift under it
@@ -38,12 +38,10 @@
 //!
 //! # Why the guest cannot exit early
 //!
-//! The exit is caused by the script's final gesture (*Quit* on the map's icon-
-//! bar slot), and that gesture is sent only after the runner has read the
-//! screendump back. A map that failed before then exits too, but the host
-//! gates the dump on `WINDOW_RETITLED`, which a failed map never reaches, so no
-//! dump is captured and the tier assertion fails the run — a premature exit can
-//! never pass.
+//! The run passes on the second launch's first pass, and that launch is the
+//! script's final gesture, sent only after the runner has read the screendump
+//! back. A map that failed before then exits with no pass finished, which fails
+//! the run at once.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -59,6 +57,12 @@ pub const NETMAP_APP_NAME: &str = "netmap";
 /// Process name (`comm`) the kernel attests for the launched map — the
 /// principal whose clean exit (the user's *Quit*) ends the run.
 pub const NETMAP_COMM: &str = NETMAP_APP_NAME;
+
+/// The posture the script chooses in the map's settings window just before it
+/// quits the map, as the map's records spell it: any but the one a store with
+/// nothing in it gives. The script reads it as one of the map's own postures,
+/// so a spelling the map does not have fails the enrolment.
+pub const CHOSEN_POSTURE: &str = "thorough";
 
 /// Name of the syscall a process ends through, as the audit `sc` field renders
 /// it. Read from the `abi-v1` table so a rename moves the witness with it

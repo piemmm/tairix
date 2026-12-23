@@ -184,10 +184,14 @@ eviction takes.
 
 Defences against cache poisoning and exhaustion are structural:
 
-- Fixed capacity chosen at construction; when full, insertion evicts the
-  least-recently-used *resolved* entry, and if every entry is
-  mid-resolution the insert is refused (fail closed) so attacker-driven
-  churn cannot evict live resolution state.
+- Two populations, each bounded by the capacity chosen at construction
+  (`capacity_for` derives it from the machine's memory): the addresses with a
+  link-layer address, of which a new one displaces the least recently used,
+  and the addresses still being resolved, of which a new one displaces the
+  one asked about longest ago — a lookup returns the address it abandoned, so
+  the caller can give up what waits for it. A sweep of silent addresses
+  therefore competes only with itself: it never displaces a neighbour that
+  answered, and never stops a new address from being asked about.
 - A confirmation for an address with no entry is ignored: an unsolicited
   reply never creates cache state.
 - Non-override confirmations carrying a different link-layer address
@@ -255,8 +259,10 @@ attacker-controlled frame and explicit `now`, and returns bounded
 output frames plus typed `StackEvent`s; `advance`/`next_deadline` keep
 it event-driven (the caller parks on a one-shot timer, never polls).
 It answers ARP requests and neighbour solicitations for owned
-addresses only, resolves next hops through the one `neigh` table with
-a bounded pending-transmit queue (fail-closed when full), reassembles
+addresses only, resolves next hops through the one `neigh` table, holding
+what waits for one in a queue of its own (`parked`: 128 KiB per next hop and
+eight times that per interface, each making room by dropping what has waited
+longest, RFC 4861 §7.2.2), reassembles
 through the budgeted `frag` engine, generates ICMP errors only through
 `error_allowed` + the rate limiter, applies Router Advertisements
 (SLAAC via `iface`, default routers, on-link prefixes, MTU within the

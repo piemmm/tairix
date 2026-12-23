@@ -53,7 +53,8 @@ it says nothing of is only listened on.
   the firmware's external authentication (`mgmt_frame`, event 188,
   `auth_status`) where its capabilities name `sae_ext` — the pinned CYW43455
   firmware's; the pinned CYW43456 firmware runs no SAE, so that radio offers
-  WPA2 alone.
+  WPA2 alone. An association is reported with the elements the firmware says
+  its request carried, which the host's handshake repeats.
 - **EAPOL** frames go to the wireless service whatever the port; data
   reaches the stack only once the service opens the controlled port, and
   stops when the join ends.

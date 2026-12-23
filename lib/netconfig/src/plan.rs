@@ -47,7 +47,31 @@ pub struct InterfaceConfigPlan {
     pub rejected: Vec<[u8; IF_NAME_LEN]>,
 }
 
+/// What an interface the document says nothing about is configured to be: the
+/// addressing an entry naming only its hardware would give it, asked of the
+/// interface the stack already has under `alias`.
+#[must_use]
+pub fn automatic_config(alias: [u8; IF_NAME_LEN]) -> NetInterfaceConfigMsg {
+    NetInterfaceConfigMsg {
+        alias,
+        match_mac: None,
+        match_node: None,
+        ipv4: tairix_abi::net_ipc::NetIpv4Config::Dhcp,
+        ipv6: tairix_abi::net_ipc::NetIpv6Config::Slaac,
+        mtu: 0,
+        dns: tairix_abi::net_ipc::NetDnsServers::EMPTY,
+        discovery: DiscoveryPosture::default(),
+    }
+}
+
 impl InterfaceConfigPlan {
+    /// Whether the document this plan states names an interface `alias`,
+    /// however little of it could be carried out.
+    #[must_use]
+    pub fn declares(&self, alias: &[u8; IF_NAME_LEN]) -> bool {
+        self.message_for(alias).is_some() || self.rejected.contains(alias)
+    }
+
     /// The interface message this plan carries for `alias`, if any.
     ///
     /// Comparing this across two plans is how a consumer tells an interface
@@ -394,6 +418,37 @@ eth1.match.mac 02:00:00:00:00:03
         assert_eq!(bond.members(), &[iface_name("eth0"), iface_name("eth1")]);
         assert_eq!(bond.primary, Some(iface_name("eth0")));
         assert_eq!(plan.rejected, alloc::vec![iface_name("lan")]);
+    }
+
+    #[test]
+    fn an_undeclared_interface_is_what_an_entry_naming_only_its_hardware_is() {
+        let config = NetworkConfig::parse("wlan0.match.mac aa:bb:cc:dd:ee:ff\n").expect("parses");
+        let plan = InterfaceConfigPlan::of(&config);
+        assert_eq!(
+            plan.messages,
+            alloc::vec![NetInterfaceConfigMsg {
+                match_mac: Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
+                ..automatic_config(iface_name("wlan0"))
+            }]
+        );
+        assert_eq!(automatic_config(iface_name("wlan0")).validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_plan_declares_every_interface_its_document_names() {
+        let text = "\
+lan.ipv4.method dhcp
+bond0.kind bond
+bond0.bond.members eth0,eth1
+eth0.match.mac 02:00:00:00:00:02
+eth1.match.mac 02:00:00:00:00:03
+";
+        let plan = InterfaceConfigPlan::of(&NetworkConfig::parse(text).expect("parses"));
+        assert_eq!(plan.rejected, alloc::vec![iface_name("lan")]);
+        for named in ["lan", "bond0", "eth0", "eth1"] {
+            assert!(plan.declares(&iface_name(named)), "{named}");
+        }
+        assert!(!plan.declares(&iface_name("wlan0")));
     }
 
     #[test]

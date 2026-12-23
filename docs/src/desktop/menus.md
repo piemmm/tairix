@@ -275,6 +275,11 @@ While a chain is up the seat's pointer and keyboard route to it:
   the desktop's own menus, the served request for an application's — so an
   event already queued behind it (a busy desktop drains several at once) goes
   to the chain, drawn or not, never to what its plates cover;
+- nothing behind the chain is told of the pointer: the shell gives it up as the
+  chain is first drawn (`DesktopShell::yield_pointer`), so what the pointer's
+  rest had opened — a readout, the window picker, an application's tooltip —
+  goes with no event to follow, and nothing lights under the menu until it has
+  gone and the pointer next moves;
 - a press **inside** the chain acts there;
 - a press **outside** dismisses the chain and is **consumed** — a dismissal
   never doubles as a click on whatever was behind the menu;
@@ -480,8 +485,10 @@ desktop's chains, with four things a native menu never needs:
   gifts whose rows still give a child.
 - **The owner's own window as a child.** A window given as a row's child — a
   RISC OS Save or Info box — is placed where a plate would hang and raised and
-  focused there; the pointer and keys over it are the window's, Escape lets it
-  go, and it is out of sight once its row's child is let go.
+  focused there; the pointer and keys over it are the window's, a press held
+  there until it comes up wherever it is dragged, Escape lets it go, and it is
+  out of sight once its row's child is let go. The menu holds the seat, so a
+  desktop drag cannot start from that press: `BeginDrag` answers `SeatBusy`.
 - **The owner's end.** `EndMenu` ends a chain whose environment closed its menu
   itself; its one `MenuClosed` follows as `Dismissed`. Any owner may end its
   own chain; the rest are a host's alone.

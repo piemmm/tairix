@@ -180,6 +180,7 @@ pub mod mld;
 pub mod nd;
 pub mod neigh;
 pub mod ntp;
+mod parked;
 pub mod rate;
 pub mod route;
 pub mod rxfilter;

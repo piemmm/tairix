@@ -42,11 +42,15 @@ pub const SOCKET_MALFORMED: EventId = EventId(16_005);
 ///
 /// A denial is a security-relevant decision recorded at `Warn`.
 pub const SOCKET_DENIED: EventId = EventId(16_006);
-/// A socket was opened for a principal (recorded at `Info`).
+/// A socket was opened for a principal. Recorded at `Debug`: a program opens
+/// one for each connection it makes, so the rate is the program's, and no
+/// open decides anything a refusal does not already record.
 pub const SOCKET_OPENED: EventId = EventId(16_007);
 /// A socket-service operation was refused after the capability check
-/// (a bounded limit reached, an address in use, no route): recorded at
-/// `Warn` so exhaustion and misuse surface.
+/// (a bounded limit reached, a port the caller does not own, a socket not in
+/// the state the operation needs): recorded at `Warn`, with the error the
+/// caller was given, so exhaustion and misuse surface. A send the network
+/// could not carry is [`SOCKET_UNSENT`].
 pub const SOCKET_REFUSED: EventId = EventId(16_008);
 
 /// A NIC driver's device channel was bound to a managed interface
@@ -64,9 +68,10 @@ pub const DRIVER_BIND_DENIED: EventId = EventId(16_010);
 pub const DRIVER_BIND_FAILED: EventId = EventId(16_011);
 /// An inbound ICMP/`ICMPv6` echo request addressed to one of this
 /// stack's interfaces was answered — the engine served it and the reply
-/// is queued on the same interface. Recorded at `Info`: it is the
-/// witness that a frame crossed the stack ↔ driver boundary and was
-/// handled end to end (the two-process live-boot vertical gates on it).
+/// is queued on the same interface. Recorded at `Info` with the running
+/// total each time it doubles, since whoever can reach the machine sets how
+/// often. It is the witness that a frame crossed the stack ↔ driver boundary
+/// and was handled end to end (the bond verticals gate on it).
 pub const INBOUND_ECHO_SERVED: EventId = EventId(16_012);
 
 /// A stream socket was placed into the passive LISTEN state on its bound
@@ -74,7 +79,7 @@ pub const INBOUND_ECHO_SERVED: EventId = EventId(16_012);
 pub const SOCKET_LISTENING: EventId = EventId(16_013);
 /// An inbound connection was claimed off a listener by
 /// [`Accept`](tairix_abi::net::SocketRequest::Accept), creating a child
-/// stream socket (recorded at `Info`).
+/// stream socket. Recorded at `Debug`: a remote peer sets how often.
 pub const SOCKET_ACCEPTED: EventId = EventId(16_014);
 
 /// The stack-wide `net.*` policy was applied over the
@@ -193,6 +198,12 @@ pub const CHANNEL_LOST: EventId = EventId(16_032);
 /// Recorded at `Info`.
 pub const CHANNEL_REPLACED: EventId = EventId(16_033);
 
+/// A datagram or echo request could not be sent: nothing routes to its
+/// destination, or it is too large for the path. Recorded at `Debug` with the
+/// error the caller was given: the state of the network, not a decision about
+/// the caller.
+pub const SOCKET_UNSENT: EventId = EventId(16_034);
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -204,7 +215,8 @@ mod tests {
     use super::{BOND_CONFIG_APPLIED, BOND_CONFIG_REFUSED, BOND_DOWN, BOND_FAILOVER, BOND_UP};
     use super::{
         CHANNEL_LOST, CHANNEL_REPLACED, DELIVERIES_LOST, MULTICAST_FILTER_REFUSED,
-        NOTICE_UNAVAILABLE, SERVICE_UNAVAILABLE, SOCKET_WATCHED, SYN_COOKIES_ENGAGED,
+        NOTICE_UNAVAILABLE, SERVICE_UNAVAILABLE, SOCKET_UNSENT, SOCKET_WATCHED,
+        SYN_COOKIES_ENGAGED,
     };
     use super::{DHCP6_LEASE_ACQUIRED, DHCP6_LEASE_LOST, DHCP_LEASE_ACQUIRED, DHCP_LEASE_LOST};
 
@@ -244,6 +256,7 @@ mod tests {
             SOCKET_WATCHED,
             CHANNEL_LOST,
             CHANNEL_REPLACED,
+            SOCKET_UNSENT,
         ] {
             assert!(id.0 >= NETSTACK_RANGE_START && id.0 < NETSTACK_RANGE_END);
         }
@@ -285,6 +298,7 @@ mod tests {
             SOCKET_WATCHED.0,
             CHANNEL_LOST.0,
             CHANNEL_REPLACED.0,
+            SOCKET_UNSENT.0,
         ];
         ids.sort_unstable();
         for w in ids.windows(2) {

@@ -47,6 +47,11 @@ pub const GROUPS: GroupKeys = GroupKeys {
 /// station, as hostapd's retries do.
 const MIC_FAILURES_TOLERATED: u8 = 2;
 
+/// The reason hostapd leaves a station for at once when its message 2 does
+/// not repeat its association request: the previous authentication is no
+/// longer valid.
+const REASON_PREV_AUTH_NOT_VALID: u16 = 2;
+
 /// A typical radio: both bands, every cipher and AKM, and `features`.
 ///
 /// # Panics
@@ -221,7 +226,8 @@ struct Session {
     pairwise: Option<Cipher>,
     group: Option<Cipher>,
     group_mgmt: Option<Cipher>,
-    ies: Vec<u8>,
+    /// The elements its association request carried.
+    request: Vec<u8>,
     sae: Option<Responder>,
     authenticator: Option<Authenticator>,
     mic_failures: u8,
@@ -262,6 +268,29 @@ pub enum Op {
     Thresholds,
 }
 
+/// What goes wrong with a handshake's frames on their way.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum HandshakeFault {
+    /// Every first frame reaches the host before the word of the association
+    /// it follows.
+    FirstEarly,
+    /// The next message 4 is lost on the air, so the AP sends message 3
+    /// again.
+    Message4Lost,
+}
+
+/// What becomes of the host's RSNE in the radio's association requests.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RequestRsne {
+    /// It is carried, and reported.
+    Carried,
+    /// It is carried, but the radio cannot say what its requests carried.
+    Untold,
+    /// This whole element is carried and reported in its place, by a
+    /// firmware that writes its own.
+    Replaced(Vec<u8>),
+}
+
 /// A simulated full-MAC radio.
 pub struct SimRadio {
     info: DeviceInfo,
@@ -275,13 +304,15 @@ pub struct SimRadio {
     /// An operation it refuses, with an error.
     pub refuse: Option<(Op, Errno)>,
     /// An operation on which it leaves the join in hand as a lost
-    /// association does: raising the departure and answering stale.
-    pub leave_on: Option<Op>,
+    /// association does: raising the AP's departure for this reason and
+    /// answering stale.
+    pub leave_on: Option<(Op, u16)>,
     /// It takes scans and never finishes them, as a wedged radio does.
     pub wedged_scans: bool,
-    /// The next message 4 is lost on the air, so the AP sends message 3
-    /// again.
-    pub lose_message_4: bool,
+    /// What goes wrong with a handshake's frames.
+    pub handshake_fault: Option<HandshakeFault>,
+    /// What becomes of the host's RSNE in its association requests.
+    pub request_rsne: RequestRsne,
     /// Keys installed.
     pub keys: Vec<Installed>,
     /// Scans asked for.
@@ -319,7 +350,8 @@ impl SimRadio {
             refuse: None,
             leave_on: None,
             wedged_scans: false,
-            lose_message_4: false,
+            handshake_fault: None,
+            request_rsne: RequestRsne::Carried,
             keys: Vec::new(),
             scans: Vec::new(),
             joins: Vec::new(),
@@ -445,9 +477,11 @@ impl SimRadio {
                 return Err(errno);
             }
         }
-        if self.leave_on == Some(op) && self.session.is_some() {
-            self.leave_on = None;
-            self.deauthenticate(1);
+        if let Some((_, reason)) = self
+            .leave_on
+            .take_if(|(on, _)| *on == op && self.session.is_some())
+        {
+            self.deauthenticate(reason);
             return Err(Errno::Stale);
         }
         Ok(())
@@ -459,17 +493,42 @@ impl SimRadio {
             .is_some_and(|session| session.join == join)
     }
 
-    /// What the association request carries of a join's `ies`: every
-    /// element, or the RSNE alone from a radio that sends no more.
-    fn carried(&self, ies: &[u8]) -> Vec<u8> {
-        if self.info.features.contains(DeviceFeatures::JOIN_ELEMENTS) {
-            return ies.to_vec();
+    /// What the association request carries of a join's `ies` after its own
+    /// SSID and rates: every element, or the RSNE alone from a radio that
+    /// sends no more.
+    fn request(&self, ssid: &Ssid, ies: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        // An SSID and eight rates are within an element.
+        let _ = ie::push(&mut out, ie::id::SSID, ssid.as_bytes());
+        let _ = ie::push(&mut out, ie::id::SUPPORTED_RATES, &beacon::RATES);
+        for element in ie::elements(ies).map_while(Result::ok) {
+            match &self.request_rsne {
+                RequestRsne::Replaced(own) if element.id == ie::id::RSN => {
+                    out.extend_from_slice(own);
+                }
+                _ if element.id == ie::id::RSN
+                    || self.info.features.contains(DeviceFeatures::JOIN_ELEMENTS) =>
+                {
+                    out.extend_from_slice(element.raw);
+                }
+                _ => {}
+            }
         }
-        ie::elements(ies)
-            .filter_map(Result::ok)
-            .find(|element| element.id == ie::id::RSN)
-            .map(|element| element.raw.to_vec())
-            .unwrap_or_default()
+        out
+    }
+
+    /// Report the association of `join` with `bssid` by `request`.
+    fn raise_associated(&mut self, join: u32, bssid: MacAddress, request: &[u8]) {
+        let request = if self.request_rsne == RequestRsne::Untold {
+            &[]
+        } else {
+            request
+        };
+        self.raise(&WlanEvent::Associated {
+            join,
+            bssid,
+            request,
+        });
     }
 
     fn begin_join(&mut self, join: &JoinParams<'_>) {
@@ -479,10 +538,7 @@ impl SimRadio {
             JoinAuth::SaeHost => 1,
             JoinAuth::SaeOffload { .. } => 2,
         };
-        let pmkids = ie::elements(join.ies)
-            .filter_map(Result::ok)
-            .find(|element| element.id == ie::id::RSN)
-            .and_then(|element| Rsne::parse(element.body).ok())
+        let pmkids = rsne_of(join.ies)
             .map(|rsne| rsne.pmkids().to_vec())
             .unwrap_or_default();
         self.joins.push(Joined {
@@ -517,6 +573,8 @@ impl SimRadio {
             return;
         }
         let sta = join.address.unwrap_or(self.info.permanent);
+        let request = self.request(&join.ssid, join.ies);
+        let protects = rsne_of(&request).is_some_and(|rsne| rsne.mfp_capable());
         self.session = Some(Session {
             join: join.join,
             ap: at,
@@ -524,8 +582,8 @@ impl SimRadio {
             akm: join.akm,
             pairwise: join.pairwise,
             group: join.group,
-            group_mgmt: join.group_mgmt,
-            ies: self.carried(join.ies),
+            group_mgmt: join.group_mgmt.filter(|_| protects),
+            request: request.clone(),
             sae: None,
             authenticator: None,
             mic_failures: 0,
@@ -533,11 +591,7 @@ impl SimRadio {
         });
         let bssid = join.bssid;
         match (join.auth, join.akm) {
-            (JoinAuth::Open, None) => self.raise(&WlanEvent::Associated {
-                join: join.join,
-                bssid,
-                ies: &[],
-            }),
+            (JoinAuth::Open, None) => self.raise_associated(join.join, bssid, &request),
             (JoinAuth::Open, Some(Akm::Sae)) => {
                 let cached = self
                     .pmksa
@@ -558,7 +612,7 @@ impl SimRadio {
             }),
             (JoinAuth::SaeOffload { password }, _) => {
                 let right = password == self.aps[at].passphrase.as_slice();
-                self.join_offloaded(join.join, bssid, right);
+                self.join_offloaded(join.join, bssid, &request, right);
             }
         }
     }
@@ -579,13 +633,9 @@ impl SimRadio {
 
     /// The firmware's own SAE and 4-way handshake, with the `right` password
     /// or not.
-    fn join_offloaded(&mut self, join: u32, bssid: MacAddress, right: bool) {
+    fn join_offloaded(&mut self, join: u32, bssid: MacAddress, request: &[u8], right: bool) {
         if right {
-            self.raise(&WlanEvent::Associated {
-                join,
-                bssid,
-                ies: &[],
-            });
+            self.raise_associated(join, bssid, request);
             self.raise(&WlanEvent::PortAuthorized { join });
         } else {
             self.session = None;
@@ -620,7 +670,11 @@ impl SimRadio {
             pmk,
             ap_rsne: beacon::rsne(beaconed).unwrap_or_default(),
             ap_rsnxe: beacon::rsnxe(beaconed),
-            sta_ies: session.ies.clone(),
+            sta_ies: [ie::id::RSN, ie::id::RSNX]
+                .into_iter()
+                .filter_map(|id| ie::first(&session.request, id))
+                .flat_map(|element| element.raw.iter().copied())
+                .collect(),
         };
         let mut authenticator = Authenticator::new(config, GROUPS, &mut self.rng);
         if let Some(bits) = ap.transition_disable {
@@ -628,17 +682,25 @@ impl SimRadio {
         }
         let first = authenticator.message_1();
         let (join, bssid) = (session.join, ap.bssid);
+        let request = session.request.clone();
         session.authenticator = Some(authenticator);
-        self.raise(&WlanEvent::Associated {
-            join,
-            bssid,
-            ies: &[],
-        });
-        self.raise(&WlanEvent::EapolRx {
+        let handshake = WlanEvent::EapolRx {
             join,
             frame: &first,
-        });
+        };
+        if self.handshake_fault == Some(HandshakeFault::FirstEarly) {
+            self.raise(&handshake);
+            self.raise_associated(join, bssid, &request);
+        } else {
+            self.raise_associated(join, bssid, &request);
+            self.raise(&handshake);
+        }
     }
+}
+
+/// The RSNE of the list `ies`, if it has one that parses.
+fn rsne_of(ies: &[u8]) -> Option<Rsne> {
+    ie::first(ies, ie::id::RSN).and_then(|element| Rsne::parse(element.body).ok())
 }
 
 impl Radio for SimRadio {
@@ -769,7 +831,10 @@ impl Radio for SimRadio {
         let Some(authenticator) = session.authenticator.as_mut() else {
             return Err(Errno::OutOfRange);
         };
-        if authenticator.awaits_message_4() && core::mem::take(&mut self.lose_message_4) {
+        let lost = self.handshake_fault.take_if(|fault| {
+            *fault == HandshakeFault::Message4Lost && authenticator.awaits_message_4()
+        });
+        if lost.is_some() {
             let again = authenticator.message_3();
             self.raise(&WlanEvent::EapolRx {
                 join,
@@ -783,7 +848,8 @@ impl Radio for SimRadio {
                 join,
                 frame: &reply,
             }),
-            Ok(None) | Err(ApError::Unexpected | ApError::Mismatch) => {}
+            Ok(None) | Err(ApError::Unexpected) => {}
+            Err(ApError::Mismatch) => self.deauthenticate(REASON_PREV_AUTH_NOT_VALID),
             Err(ApError::Mic) => {
                 session.mic_failures += 1;
                 if session.mic_failures > MIC_FAILURES_TOLERATED {

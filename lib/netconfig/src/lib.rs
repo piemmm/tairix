@@ -12,7 +12,9 @@
 //! engine, so the two can never diverge.
 //!
 //! Neither layer existing simply means "no managed interfaces beyond
-//! loopback" ([`NetworkConfig::default`]), never an error.
+//! loopback" ([`NetworkConfig::default`]), never an error. An interface the
+//! document says nothing about is addressed automatically, as one it declares
+//! without a method is ([`automatic_config`]).
 //!
 //! # Grammar
 //!
@@ -46,7 +48,7 @@ extern crate alloc;
 
 mod plan;
 
-pub use plan::InterfaceConfigPlan;
+pub use plan::{automatic_config, InterfaceConfigPlan};
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -223,22 +225,23 @@ pub fn discovery_mode_from(value: &str) -> Option<DiscoveryPosture> {
 /// How an interface obtains its IPv4 address (`<iface>.ipv4.method`).
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub enum Ipv4Method {
-    /// No IPv4 on this interface — the default. It binds no v4 address and
-    /// answers no v4 packets.
-    #[default]
+    /// No IPv4 on this interface: it binds no v4 address and answers no v4
+    /// packets.
     Disabled,
     /// A statically configured address (`<iface>.ipv4.address`) and
     /// optional gateway (`<iface>.ipv4.gateway`).
     Static,
-    /// A DHCPv4-leased address (RFC 2131): the stack runs a DHCP client on
+    /// A DHCPv4-leased address (RFC 2131) — the default, as
+    /// [`Ipv6Method::Slaac`] is IPv6's: the stack runs a DHCP client on
     /// this interface and applies the leased address, mask, and default
     /// route. No static `<iface>.ipv4.address`/`gateway` is set.
+    #[default]
     Dhcp,
 }
 
 impl Ipv4Method {
     /// Every method, in the order a chooser offers them.
-    pub const ALL: &'static [Self] = &[Self::Disabled, Self::Dhcp, Self::Static];
+    pub const ALL: &'static [Self] = &[Self::Dhcp, Self::Static, Self::Disabled];
 
     /// Every canonical spelling, in [`Self::ALL`] order.
     ///
@@ -749,7 +752,7 @@ pub struct InterfaceConfig {
     /// (`0x…`); `netstack` matches it against the location the device
     /// manager resolved from the matched hardware-tree node.
     pub match_node: Option<u64>,
-    /// `<iface>.ipv4.method` (default [`Ipv4Method::Disabled`]).
+    /// `<iface>.ipv4.method` (default [`Ipv4Method::Dhcp`]).
     pub ipv4_method: Option<Ipv4Method>,
     /// `<iface>.ipv4.address`.
     pub ipv4_address: Option<Ipv4Cidr>,
@@ -1573,7 +1576,7 @@ wan.mtu 9000
         let config = NetworkConfig::parse("lan.match.node 0xa000000\n").expect("parses");
         let lan = config.interface("lan").expect("lan");
         assert_eq!(lan.kind(), IfaceKind::Ethernet);
-        assert_eq!(lan.ipv4_method(), Ipv4Method::Disabled);
+        assert_eq!(lan.ipv4_method(), Ipv4Method::Dhcp);
         assert_eq!(lan.ipv6_method(), Ipv6Method::Slaac);
         assert_eq!(lan.match_node, Some(0x0a00_0000));
     }

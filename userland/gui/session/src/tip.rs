@@ -53,12 +53,8 @@ pub const TOOLTIP_DWELL_NS: u64 = 600_000_000;
 /// that says the tip is *about* the thing rather than in it.
 const TOOLTIP_GAP: u32 = 4;
 
-/// Who a declaration belongs to.
-///
-/// Two namespaces reach this map and they must not be able to collide: an
-/// application's window-channel id, and the desktop's own menu chain. A
-/// channel id that happened to equal a chain's key would otherwise answer one
-/// pointer with the other's line.
+/// Who a declaration belongs to, which is also what must be under the pointer
+/// for it to be shown.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum TipSource {
     /// An application's window, by the compositor window presenting it. Its
@@ -68,6 +64,10 @@ pub enum TipSource {
     /// window map is at hand, so placing a tip later needs only the
     /// compositor.
     Window(WindowId),
+    /// A window of the desktop's own, explained while it holds the seat and
+    /// no application's window is. Its region is that window's own client
+    /// pixels.
+    Desktop(WindowId),
     /// The seat's menu chain, explaining the row the pointer rests on. Its
     /// region is already in screen pixels, because the chain's plates are the
     /// desktop's own surfaces and it knows where it put them.
@@ -197,7 +197,8 @@ impl SeatTooltip {
     }
 
     /// Note the pointer at screen position `at` at monotonic `now_ns`, with
-    /// `client_origin` answering where each window's client area begins.
+    /// `client_origin` answering where the regions of the one source drawn
+    /// under it begin, and nothing for every other.
     ///
     /// Arms the dwell when the pointer is inside a declared region and no
     /// dwell for that window is already running — so the delay is a *rest*
@@ -238,6 +239,52 @@ impl SeatTooltip {
             });
         }
         changed
+    }
+
+    /// Take down the tip, or the dwell towards one, whose source is no longer
+    /// what the pointer rests on: a surface opened, moved or closed between
+    /// them. Answers whether anything on screen changed.
+    ///
+    /// The rest is spent, so what a surface closing uncovers explains itself
+    /// to the pointer's next move and not to its going.
+    pub fn recheck<F>(&mut self, client_origin: F) -> bool
+    where
+        F: Fn(TipSource) -> Option<Point>,
+    {
+        let Some(source) = self.shown.or(self.dwell.map(|dwell| dwell.window)) else {
+            return false;
+        };
+        let under = self
+            .rest
+            .and_then(|rest| self.window_under(rest.at, &client_origin));
+        under != Some(source) && self.dismiss()
+    }
+
+    /// Where the pointer rests, if it has moved since a tip was last
+    /// dismissed.
+    #[must_use]
+    pub const fn resting_at(&self) -> Option<Point> {
+        match self.rest {
+            Some(rest) => Some(rest.at),
+            None => None,
+        }
+    }
+
+    /// Where the pointer rests while a tip, or the dwell towards one, stands
+    /// on it: all [`Self::recheck`] has to look at.
+    #[must_use]
+    pub const fn pending_at(&self) -> Option<Point> {
+        if self.shown.is_some() || self.dwell.is_some() {
+            self.resting_at()
+        } else {
+            None
+        }
+    }
+
+    /// Whether any source has declared anything a pointer could ask of.
+    #[must_use]
+    pub fn has_declarations(&self) -> bool {
+        !self.declared.is_empty()
     }
 
     /// The park this seat needs, shortened to the moment a pending tip is due.
@@ -343,12 +390,10 @@ impl SeatTooltip {
         Tooltip::new(declared.text.clone()).render(surface, bounds, scale, theme);
     }
 
-    /// The window whose declared region contains `at`, if any.
+    /// The source whose declared region contains `at`, if any.
     ///
-    /// Front-to-back order is the compositor's, not this map's, so a pointer
-    /// inside two windows' regions at once resolves to the lowest window id —
-    /// which is why the caller hands in only the origin of the window the seat
-    /// says the pointer is actually over.
+    /// Front-to-back order is the compositor's, not this map's, which is why
+    /// the caller answers for the one source drawn under the pointer alone.
     fn window_under<F>(&self, at: Point, client_origin: &F) -> Option<TipSource>
     where
         F: Fn(TipSource) -> Option<Point>,

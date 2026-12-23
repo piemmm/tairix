@@ -6,11 +6,12 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-use tairix_riscos_app::events::{
-    LAUNCH_PLACED, PLACED_ISOLATED, SCREEN_REFUSED, SESSION_ENDED, SESSION_STARTED,
-};
+use tairix_riscos_app::events::{SCREEN_REFUSED, SESSION_ENDED, STATUS_ASKED, STATUS_OPENED};
 use tairix_riscos_app::APP_NAME;
 use tairix_riscos_kernel::filing::filetype::OBEY;
+
+/// The Obey file's RISC OS name.
+const PROGRAM: &str = "hello";
 
 fn main() {
     tairix_itest_harness::aarch64_virt_guest_build(1);
@@ -18,7 +19,7 @@ fn main() {
     let role = std::str::from_utf8(tairix_abi::DOCUMENT_ROLE_ARG).expect("the role is text");
     // In the user's own files, named from $HOME: the shell may start anywhere.
     let program = format!(
-        "$HOME/{}/hello,{OBEY:03x}",
+        "$HOME/{}/{PROGRAM},{OBEY:03x}",
         tairix_abi::home::HOME_FILES_DIR
     );
     // `printf` is a program: the shell redirects no builtin's output. The
@@ -34,20 +35,19 @@ fn main() {
          /// its screen and waits at the supervisor prompt, run through the\n\
          /// bridge as the desktop hands it a document.\n\
          pub const COMMAND_LINE: &str = {line:?};\n\
-         /// The bridge's record of a session whose worker was first heard from.\n\
-         pub const SESSION_STARTED: u32 = {started};\n\
+         /// The program that line runs, as RISC OS names it.\n\
+         pub const PROGRAM: &str = {PROGRAM:?};\n\
          /// The bridge's record of a session's end, and why.\n\
          pub const SESSION_ENDED: u32 = {ended};\n\
-         /// The bridge's record of a launch placed in a session.\n\
-         pub const LAUNCH_PLACED: u32 = {placed};\n\
-         /// That record's message for a launch an isolated session runs.\n\
-         pub const PLACED_ISOLATED: &str = {PLACED_ISOLATED:?};\n\
          /// The bridge's record of a screen the desktop refused its window.\n\
-         pub const SCREEN_REFUSED: u32 = {refused};\n",
-        started = SESSION_STARTED.0,
+         pub const SCREEN_REFUSED: u32 = {refused};\n\
+         /// The bridge's record of a machine's status window opened.\n\
+         pub const STATUS_OPENED: u32 = {status};\n\
+         /// That record's message for one the user asked for.\n\
+         pub const STATUS_ASKED: &str = {STATUS_ASKED:?};\n",
         ended = SESSION_ENDED.0,
-        placed = LAUNCH_PLACED.0,
         refused = SCREEN_REFUSED.0,
+        status = STATUS_OPENED.0,
     );
     fs::write(PathBuf::from(out_dir).join("bridge.rs"), contract).expect("write bridge.rs");
 }

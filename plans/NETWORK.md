@@ -342,9 +342,12 @@ where each stands.
   (`ETHERTYPE_ARP/IPV4/IPV6`); `neigh::NeighborTable` is the bounded,
   provider-agnostic RFC 4861 §7.3.2 state machine (pure `now`-driven
   methods, side effects as returned actions from `advance`, one-shot
-  timer via `next_deadline`, LRU-of-resolved eviction that fails closed
-  when all entries are mid-resolution, unsolicited confirmations never
-  create entries).
+  timer via `next_deadline`, a capacity sized from the machine's memory
+  that bounds resolved neighbours and addresses still being resolved apart, each
+  giving up its own oldest, so a sweep of silent addresses costs no neighbour
+  that answers, unsolicited confirmations never create entries); `parked` holds
+  the packets waiting on each next hop in a queue of its own, all of them under
+  one byte bound.
 - The former `userland/net/icmp` parsers were folded into `lib/net`
   (evolved: `Ipv4Addr` vocabulary; IPv4 parse verifies the header
   checksum per RFC 1122 §3.2.1.2). The `netstack` service subsumed the
@@ -416,7 +419,7 @@ docs, and the full gate) because the whole was too large for one change:
   `Stack`: `receive_frame(now)` → bounded output frames + typed
   `StackEvent`s, `advance`/`next_deadline` event-driven (one-shot timer,
   never polled), ARP/NS answered for owned addresses only, next-hop
-  resolution with a bounded pending queue, budgeted reassembly,
+  resolution with a bounded queue per unresolved next hop, budgeted reassembly,
   `error_allowed` + rate-limited ICMP errors, bounded RA application
   (SLAAC, default routers, on-link routes, MTU within link floor/
   ceiling, timing adoption), redirect accepted only from the
@@ -715,9 +718,9 @@ improvement, not test scaffolding):
   (binding the ring view over the first `region_len` bytes, unmapping the full
   `mapped_len`) instead of demanding exact equality.
 - netstack's `DRIVER_BIND_FAILED` audit now carries the failing step's errno
-  (fail-loud); the "inbound echo served" audit is `INBOUND_ECHO_SERVED`
-  (`EventId(16_012)`), emitted from `run.rs::deliver` on the engine's
-  `EchoRequestServed` event. The host `netpeer` targets the guest's EUI-64
+  (fail-loud); echoes answered are recorded as `INBOUND_ECHO_SERVED`
+  (`EventId(16_012)`) from `run.rs`, on the engine's `EchoRequestServed`
+  events, with the running total each time it doubles. The host `netpeer` targets the guest's EUI-64
   link-local from the pinned `tairix_test_netstack_wire::GUEST_MAC`; the QEMU
   `NetDevice` gained a `mac` field threaded through the shared
   `net_device_arg` on all three arches.
@@ -1490,8 +1493,8 @@ the whole is too large for one change and each leaves the tree working.
 ##### N8b-2b-α — the ICMP-echo socket path + the `ping` app
 - **The ICMP-echo socket path is landed end to end** (host-tested).
   `SocketType::IcmpEcho` (wire value `3`) is served: `lib/abi/src/net.rs`
-  adds the `SendEcho` request op (caller-chosen sequence; the stack owns the
-  identifier) and the `SocketEcho` delivery frame (magic `"NSKE"`, the echo
+  adds the `SendEcho` request op (caller-chosen sequence, and the interface it
+  leaves by where the caller names one; the stack owns the identifier) and the `SocketEcho` delivery frame (magic `"NSKE"`, the echo
   analogue of `SocketDatagram`); `NetSockProto` gains `Icmp`/`Icmpv6` so the
   socket lists in `ss`. The netstack `SocketService` gates the open on
   `CAP_NET_RAW` (audited, fail-closed), assigns each socket a globally-unique
@@ -1648,9 +1651,8 @@ alias).
 - **`tools/mkimage`**: the read-only `/System` volume carries the shipped
   `network.conf`, planted at the volume-relative path the ABI's closed
   `SystemConfigFile` set names — the one location the pre-unlock reader
-  resolves. An image planting no NIC driver ships the **empty** document
-  ("no managed interfaces beyond loopback") via the `lib/netconfig` default
-  render.
+  resolves. An image with no default of its own ships the **empty** document
+  via the `lib/netconfig` default render.
 - **Docs**: `docs/src/userland/{netstack,networking}.md`.
 - **Deferred to N9b-3-2**: bonding, `match.node` binding, bond
   `info:`/`state:`/`stats:`, and the live QEMU vertical (this
@@ -2371,15 +2373,6 @@ vertical run against a *hostile* peer. Key facts for the next worker:
   landed after it came up — `ListenConfig::default().max_half_open + 1`), then
   one connection on port 49152 carrying 32 768 bytes each way and closing
   cleanly.
-- **A separate fail-open the audit turned up is recorded, not fixed here:**
-  on aarch64 and riscv64 the guest's success exit status is plain `0`, which
-  is also what QEMU exits with when the machine resets or powers off, so the
-  harness cannot tell a deliberate success from a machine death on those two
-  arches (`plans/OPEN-DEFECTS.md` D49). It is latent — no enrolment resets its
-  guest — and the fix changes the pass criterion for every vertical on three
-  arches, so it is its own increment rather than a rider on this one. It does
-  not weaken this vertical: the run above is proven by its transcript, its
-  pcap, and the peer's verdict, none of which a status could forge.
 
 ### N17 — receive-path cost: the interrupt storm, the per-frame RPC, and the pre-filter
 
@@ -2779,8 +2772,7 @@ No hidden state, no per-driver config files, no imperative boot scripts.
   `<iface>.<key>` under a closed per-interface registry:
   - identity/binding: `<iface>.match.mac` / `<iface>.match.node` (bind an
     alias to hardware by stable identity, never discovery order),
-    `<iface>.kind` (`ethernet` | `bond` | `loopback`; future link kinds
-    extend the closed set in place, §2.13);
+    `<iface>.kind` (`ethernet` | `wireless` | `bond` | `loopback`);
   - addressing: `<iface>.ipv4.method` (`static` | `dhcp` | `disabled`;
     `dhcp` leases the address over RFC 2131 DHCPv4, `plans/DHCP.md`),
     `<iface>.ipv4.address`/`gateway`, `<iface>.ipv6.method` (`slaac` |
@@ -2795,23 +2787,28 @@ No hidden state, no per-driver config files, no imperative boot scripts.
   §5.4); a malformed file never yields a half-configured stack. An
   absent file means "no managed interfaces beyond loopback", not an
   error.
+- **What the document leaves unsaid is automatic.** An entry stating no
+  method takes DHCPv4 and SLAAC, and a NIC no entry selects is given the
+  same (`tairix_netconfig::automatic_config`), offered by the device manager
+  under the alias it was handed over with once a document has been read. A
+  radio on a bus with no register window cannot be named by an image, so
+  without this it comes up with IPv6 alone. The stack keeps each interface's
+  configured addressing and composes it with the 6.2 policy: a family is in
+  effect only where both have it, whichever is delivered last.
 - **The shipped document lives on the read-only `/System` volume**, at the
   volume-relative path `SystemConfigFile::volume_path` names, because its
   only reader — the device manager — reads it over the pre-unlock store
   endpoint so interfaces are addressed as their drivers autoload, headless.
-  It is image- and installer-authored; the build validates it through this
-  engine, so an image cannot ship a document its own stack would reject.
+  The build validates it through this engine, so an image cannot ship a
+  document its own stack would reject.
 - **A writable override layer exists for the store as a whole** (see 6.2
   for the `system.conf` half, which is wired end to end): the device manager
   reads the authoritative document at the canonical `/System/Settings/` path
   when the root has been mounted, and the shipped default beneath
   it otherwise. Neither layer is copied into the other.
-- **`network.conf` has no runtime writer, by design.** `configure` grows no
-  interface sub-grammar, so the per-interface document stays image- and
-  installer-authored; the override layer is already in place for whenever one
-  lands, and the delivery path already re-pushes what changed. A second
-  *shipped* copy of the document is never created — that divergence is what
-  made the shipped addressing default unreadable in the first place.
+- **`network.conf`'s one runtime writer is the settings service**, asked by
+  `configure` for an account that may; the delivery path re-pushes what
+  changed. A second *shipped* copy of the document is never created.
 
 ### 6.2 `configure net.*` — stack-wide knobs
 

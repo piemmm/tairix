@@ -1,6 +1,7 @@
-//! The front end: the desktop brought up, the workers started, the shared
-//! session's window opened and its documents folder asked for, and the loop
-//! that serves every window, session and worker.
+//! The front end: the desktop brought up, the workers started, the documents
+//! folder asked for, the shared session's window opened where the user opened
+//! the application rather than something for it to run, and the loop that
+//! serves every window, session and worker.
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -9,7 +10,9 @@ use core::cell::RefCell;
 
 use tairix_abi::fs::Filetype;
 use tairix_abi::origin::ProcId;
-use tairix_abi::process::{DOCUMENT_ROLE_ARG, DOCUMENT_WRITABLE_ROLE_ARG, STDIN};
+use tairix_abi::process::{
+    DOCUMENT_ROLE_ARG, DOCUMENT_WRITABLE_ROLE_ARG, OPEN_TARGETS_ROLE_ARG, STDIN,
+};
 use tairix_abi::window_ipc::SlotPress;
 use tairix_abi::window_ipc::{
     DocumentsRefusal, PickPurpose, RiscOsChoicesChange, RiscOsMachine, RiscOsMachineChange,
@@ -30,15 +33,18 @@ use tairix_machines::window::{Sheet, SheetEvent, SheetWindow};
 use tairix_raster::Surface;
 use tairix_riscos_app::begin::{self, real_time};
 use tairix_riscos_app::error_box;
-use tairix_riscos_app::events::{LAUNCH_PLACED, PLACED_ISOLATED, PLACED_SHARED};
+use tairix_riscos_app::events::{
+    LAUNCH_PLACED, PLACED_ISOLATED, PLACED_SHARED, STATUS_ASKED, STATUS_OPENED, STATUS_TELLING,
+};
 use tairix_riscos_app::guestmenu::Refused as MenuRefused;
 use tairix_riscos_app::kept::{Kept, SessionId};
 use tairix_riscos_app::offer::{machine_mode_question, Offers};
 use tairix_riscos_app::opening::{Gathering, Granted, Opened, Taking};
-use tairix_riscos_app::provenance::{placement, Asked as Placed, Documents, Placement};
+use tairix_riscos_app::picks::{Picked, Picks};
+use tairix_riscos_app::provenance::{placement, Asked as Placed, Documents, OwnDisc, Placement};
 use tairix_riscos_app::settings::{Edited, Form, Settings};
 use tairix_riscos_app::slot::{self, Asked as SlotAsked};
-use tairix_riscos_app::tasks::{Command, Kind};
+use tairix_riscos_app::tasks::{free_number, Command, Kind};
 use tairix_riscos_filing::hostfs::protocol::{Refusal, Reply};
 use tairix_riscos_kernel::desktop::error_box::ErrorBox;
 use tairix_riscos_kernel::desktop::{DesktopFont, DesktopScreen};
@@ -46,7 +52,7 @@ use tairix_riscos_kernel::machine::Machine;
 use tairix_riscos_kernel::relay::Side;
 use tairix_riscos_kernel::USA_COUNTRY;
 use tairix_riscos_session::host::{Host, Unstarted};
-use tairix_riscos_session::protocol::{Begin, Zoned};
+use tairix_riscos_session::protocol::{Begin, Context, Zoned};
 use tairix_rt::sync::WorkerWake;
 use tairix_rt::work::WorkerGuard;
 use tairix_rt::{File, LogSink};
@@ -70,8 +76,8 @@ use tairix_riscos_app::APP_NAME;
 /// The window client.
 pub type Client = WindowClient<app::RtWindowTransport>;
 
-/// Said when a launch could not be handed to its session.
-const LET_GO_UNHANDED: &str = "a program to run was let go: there was no room to hand it over";
+/// Why a launch its session could not be handed was let go.
+const UNHANDED: &str = "there was no room to hand it over";
 
 /// Wait-set tokens: the workers', then each session's read and write pipes,
 /// its HostFS worker's wake and its speaker's notices by its id.
@@ -190,13 +196,15 @@ impl Sheet for SettingsSheet {
     }
 }
 
-/// A pick under way in a session's window.
-#[derive(Clone, Copy)]
-struct Picking {
-    /// The file runs in the shared session.
-    shared: bool,
-    /// The file picked, while its name is asked.
-    picked: Option<(u64, bool)>,
+/// The machines as the icon bar's menu last listed them.
+#[derive(Default)]
+struct Listed {
+    /// The declaration that listed them.
+    revision: u32,
+    /// Their sessions, in the order of their rows.
+    sessions: Vec<SessionId>,
+    /// How their rows name them.
+    names: Vec<String>,
 }
 
 /// The front end.
@@ -221,6 +229,9 @@ struct App {
     next_id: SessionId,
     /// The shared session, where it runs.
     shared: Option<SessionId>,
+    listed: Listed,
+    /// A session went since the machines were listed.
+    relist: bool,
     documents: Documents,
     /// Launches that came before the documents folder's grant settled, which
     /// their placement depends on.
@@ -238,7 +249,7 @@ struct App {
     screen: DesktopScreen,
     /// The settings, and the window they are owned by.
     sheet: Option<(u64, SheetWindow<SettingsSheet>)>,
-    picking: OrderedMap<u64, Picking>,
+    picks: Picks,
     /// The programs offered a run in machine mode, by the alert asking.
     offers: Offers<Running>,
     /// The sessions' error boxes, by the alert showing each.
@@ -268,13 +279,11 @@ fn refused_reveal() -> Vec<u8> {
     reply
 }
 
-/// `launch` given to `hostfs` to deliver: said where there was no room.
-fn hand_over(hostfs: &HostFs, launch: Launch) {
-    if !hostfs.submit(hostfs::Job::Deliver {
+/// `launch` given to `hostfs` to deliver: whether there was room.
+fn hand_over(hostfs: &HostFs, launch: Launch) -> bool {
+    hostfs.submit(hostfs::Job::Deliver {
         launch: Some(launch),
-    }) {
-        app::report(APP_NAME, LET_GO_UNHANDED);
-    }
+    })
 }
 
 /// The streams `closings` holds closed on the audio worker, so neither the
@@ -309,34 +318,147 @@ impl App {
         self.sessions.iter_mut().find(|session| session.id() == id)
     }
 
-    /// A new session's window, of `kind`: its id.
-    fn open_session(&mut self, kind: Kind) -> Option<SessionId> {
+    /// Tell the user a program they ran was not run, for `why`.
+    fn unrun(&mut self, why: &str) {
+        app::refuse(
+            &mut self.client,
+            (APP_NAME, self.endpoint),
+            None,
+            "A RISC OS program could not be run",
+            why,
+        );
+    }
+
+    /// A new session of `kind`, no window open: its id, none where there is no
+    /// memory for it.
+    fn new_session(&mut self, kind: Kind) -> Option<SessionId> {
+        self.sessions.try_reserve(1).ok()?;
         let id = self.next_id;
         self.next_id += 1;
         let tokens = session_tokens(id);
         let members = SessionMembers::new(self.set, tokens.read, tokens.write);
         let offers = !self.live().isolate_all && kind == Kind::Shared;
+        let taken = |number| self.sessions.iter().any(|other| other.number() == number);
+        let number = free_number(self.sessions.len(), taken);
+        self.sessions
+            .push(Session::new(id, (kind, number), offers, members));
+        Some(id)
+    }
+
+    /// The status window of session `at` opened, recorded as opened for
+    /// `reason`.
+    fn open_status(&mut self, at: usize, reason: &str) {
         let (mut around, sessions) = self.around(tairix_rt::clock_get());
-        match Session::open(&mut around, (id, kind), offers, members) {
-            Ok(session) if sessions.try_reserve(1).is_ok() => {
-                sessions.push(session);
-                Some(id)
-            }
-            Ok(session) => {
-                let (mut closings, _) = session.close(around.client);
-                close_off_loop(&self.audio, &mut closings);
-                None
+        let Some(session) = sessions.get_mut(at) else {
+            return;
+        };
+        match session.open_window(&mut around) {
+            Ok(()) => {
+                tairix_log::info(&LogSink, STATUS_OPENED, reason);
             }
             Err(why) => {
                 app::refuse(
                     &mut self.client,
                     (APP_NAME, self.endpoint),
                     None,
-                    "A RISC OS session's window could not be opened",
+                    "A machine's window could not be opened",
                     &why,
                 );
-                None
             }
+        }
+    }
+
+    /// Session `id`'s status window put in front of the user, who asked for
+    /// it: brought forward where it is open.
+    fn show_status(&mut self, id: SessionId) {
+        let Some(at) = self.sessions.iter().position(|session| session.id() == id) else {
+            return;
+        };
+        let Some(window) = self.sessions[at].window_id() else {
+            return self.open_status(at, STATUS_ASKED);
+        };
+        if let Err(err) = self.client.activate_window(window) {
+            app::report(
+                APP_NAME,
+                alloc::format!("a machine's window could not be brought forward ({err})"),
+            );
+        }
+    }
+
+    /// The status window of each session with something to tell the user
+    /// brought up to tell it: opened, or opened afresh where they had put it
+    /// out of sight.
+    fn tell_problems(&mut self) {
+        for at in 0..self.sessions.len() {
+            if self.sessions[at].take_telling() {
+                self.close_status(at);
+                self.open_status(at, STATUS_TELLING);
+            }
+        }
+    }
+
+    /// The status window of session `at` closed, and the settings and the pick
+    /// asked for from it with it. The session goes on.
+    fn close_status(&mut self, at: usize) {
+        let Some(window) = self.sessions[at].window_id() else {
+            return;
+        };
+        if self
+            .sheet
+            .as_ref()
+            .is_some_and(|(owner, _)| *owner == window)
+        {
+            self.close_sheet();
+        }
+        self.pick_ended(window);
+        self.sessions[at].close_window(&mut self.client);
+    }
+
+    /// The pick asked for from `window` ended with no file to run: one handed
+    /// over for it let go.
+    fn pick_ended(&mut self, window: u64) {
+        if let Some(handle) = self.picks.ended(window) {
+            self.closing.handle(handle);
+        }
+    }
+
+    /// The machines listed on the icon bar's menu as they now are, where that
+    /// has changed.
+    fn list_machines(&mut self) {
+        let mut moved = core::mem::take(&mut self.relist);
+        for session in &mut self.sessions {
+            moved |= session.take_relisted();
+        }
+        if !moved {
+            return;
+        }
+        let mut machines: Vec<(u32, String, SessionId)> = self
+            .sessions
+            .iter()
+            .map(|session| (session.number(), session.listed_as(), session.id()))
+            .collect();
+        machines.sort_unstable();
+        let (names, sessions): (Vec<String>, Vec<SessionId>) = machines
+            .into_iter()
+            .map(|(_, name, session)| (name, session))
+            .unzip();
+        if names == self.listed.names && sessions == self.listed.sessions {
+            return;
+        }
+        self.listed = Listed {
+            revision: self.listed.revision.wrapping_add(1),
+            sessions,
+            names,
+        };
+        self.declare_slot();
+    }
+
+    /// The application's icon-bar slot declared, listing the machines.
+    fn declare_slot(&mut self) {
+        let declared = slot::declaration(self.endpoint, self.listed.revision, &self.listed.names);
+        // A refusal is an answer: the windows still reach the application.
+        if let Err(refused) = tairix_window::declare_app_bar(&mut self.client, declared) {
+            app::report(APP_NAME, format_args!("{refused}"));
         }
     }
 
@@ -360,13 +482,14 @@ impl App {
         }
     }
 
-    /// The launch document this process was started with, placed by its
-    /// provenance once its volume is known.
-    fn launched_with(&mut self) {
+    /// Whether this process was started for something it is to run: a launch
+    /// document, taken here and placed by its provenance once its volume is
+    /// known, or what the desktop is about to hand over.
+    fn started_to_run(&mut self) -> bool {
         let writable = match tairix_rt::arg(1) {
             Some(arg) if arg == DOCUMENT_WRITABLE_ROLE_ARG => true,
             Some(arg) if arg == DOCUMENT_ROLE_ARG => false,
-            _ => return,
+            arg => return arg.is_some_and(|arg| arg == OPEN_TARGETS_ROLE_ARG),
         };
         let name = tairix_rt::arg(2)
             .and_then(|raw| core::str::from_utf8(raw).ok())
@@ -380,11 +503,9 @@ impl App {
         if self.files.submit_as(job, Admit::BoundElseOwn).is_ok() {
             self.taking.asked();
         } else {
-            app::report(
-                APP_NAME,
-                "a file to run was let go: there was no room to look at it",
-            );
+            self.unrun("there was no room to look at it");
         }
+        true
     }
 
     /// `granted` taken to run, in the shared session where `shared`.
@@ -400,10 +521,7 @@ impl App {
                 ..
             }) => {
                 granted.release(|handle| self.closing.handle(handle));
-                app::report(
-                    APP_NAME,
-                    "a program to run was let go: there was no room to take it",
-                );
+                self.unrun("there was no room to take it");
             }
             Err(_) => {}
         }
@@ -426,10 +544,7 @@ impl App {
                 self.unplaced.push((launch, shared));
             } else {
                 self.closing.launch(launch);
-                app::report(
-                    APP_NAME,
-                    "a program to run was let go: there was no room to keep it",
-                );
+                self.unrun("there was no room to keep it");
             }
             return;
         }
@@ -453,26 +568,45 @@ impl App {
                 Placement::Isolated => PLACED_ISOLATED,
             },
         );
-        match (placed, self.shared) {
-            (Placement::Shared, Some(session)) => self.deliver(session, launch),
-            _ => match self.open_session(Kind::Isolated) {
-                Some(id) => self.start(id, false, Some(launch)),
-                None => self.closing.launch(launch),
-            },
+        let session = match placed {
+            Placement::Shared => self.shared_session(),
+            Placement::Isolated => self.new_session(Kind::Isolated),
+        };
+        match (placed, session) {
+            (Placement::Shared, Some(id)) => self.deliver(id, launch),
+            (Placement::Isolated, Some(id)) => {
+                if let Some(why) = self.documents.refusal() {
+                    let said = alloc::format!(
+                        "The RISC OS folder in Documents was not granted: {why}. Programs from your own storage run isolated."
+                    );
+                    if let Some(session) = self.session_mut(id) {
+                        session.aside(said);
+                    }
+                }
+                self.start(id, false, Some(launch));
+            }
+            (_, None) => {
+                self.closing.launch(launch);
+                self.unrun("there was no memory for its session");
+            }
         }
     }
 
     /// `launch` delivered to `session` by its HostFS worker, or kept for the
     /// worker until the session has started.
     fn deliver(&mut self, session: SessionId, launch: Launch) {
-        match self.hostfs.get(&session) {
+        let handed = match self.hostfs.get(&session) {
             Some(hostfs) => hand_over(hostfs, launch),
-            None => {
-                if let Err(launch) = self.undelivered.keep(session, launch) {
+            None => match self.undelivered.keep(session, launch) {
+                Ok(()) => true,
+                Err(launch) => {
                     self.closing.launch(launch);
-                    app::report(APP_NAME, LET_GO_UNHANDED);
+                    false
                 }
-            }
+            },
+        };
+        if !handed {
+            self.unrun(UNHANDED);
         }
     }
 
@@ -482,10 +616,7 @@ impl App {
     fn opened(&mut self, answer: Result<Option<Target>, Errno>) {
         self.taking.answered(&answer);
         if let Err(err) = &answer {
-            app::report(
-                APP_NAME,
-                alloc::format!("a program to run was lost ({err})"),
-            );
+            self.unrun(&alloc::format!("what was handed over was lost ({err})"));
         }
         let closing = &mut self.closing;
         let opened = self
@@ -494,47 +625,65 @@ impl App {
         match opened {
             Opened::Nothing => {}
             Opened::Launch(granted) => self.take(granted, false),
-            Opened::Lost => app::report(
-                APP_NAME,
-                "a program to run was let go: part of what it was handed was lost",
-            ),
-            Opened::NeverCame => app::report(
-                APP_NAME,
-                "applications to boot were let go: what they were handed for never came",
-            ),
+            Opened::Lost => self.unrun("part of what was handed over for it was lost"),
+            Opened::NeverCame => {
+                self.unrun("only the applications to boot for it were handed over");
+            }
         }
     }
 
-    /// The shared session's window opened, its documents folder asked for.
-    fn open_shared(&mut self) {
-        let Some(id) = self.open_session(Kind::Shared) else {
+    /// The documents folder asked for.
+    fn ask_documents(&mut self) {
+        if let Err(err) = self.client.request_documents_folder() {
+            self.documents_refused(alloc::format!("it could not be asked for ({err})"));
+        }
+    }
+
+    /// The shared session: the one running, or one made now, started as what
+    /// came of the documents folder is known. None where there is no memory
+    /// for one.
+    fn shared_session(&mut self) -> Option<SessionId> {
+        if self.shared.is_none() {
+            self.shared = Some(self.new_session(Kind::Shared)?);
+            if self.documents.ask_again() {
+                self.ask_documents();
+            } else {
+                self.start_shared();
+            }
+        }
+        self.shared
+    }
+
+    /// The shared session, where one waits to, started with the documents
+    /// folder as its own disc, or without one, which its window says; not yet
+    /// where the folder is still to be granted or refused.
+    fn start_shared(&mut self) {
+        let Some(id) = self.shared else {
             return;
         };
-        self.shared = Some(id);
-        self.documents = Documents::Asking;
-        let window = self.session_mut(id).map(|session| session.window_id());
-        let asked = window.map(|window| self.client.request_documents_folder(window));
-        if !matches!(asked, Some(Ok(()))) {
-            self.documents_refused("it could not be asked for");
+        let Some(disc) = self.documents.give() else {
+            return;
+        };
+        let own = matches!(disc, OwnDisc::Folder);
+        if let (OwnDisc::Without(why), Some(session)) = (disc, self.session_mut(id)) {
+            session.note(alloc::format!(
+                "The RISC OS folder in Documents was not granted: {why}. The session runs without its own disc."
+            ));
+        }
+        self.start(id, own, None);
+    }
+
+    /// The documents folder refused, or not taken, for `why`.
+    fn documents_refused(&mut self, why: String) {
+        if self.documents.refuse(why) {
+            self.documents_settled();
         }
     }
 
-    /// The documents folder refused, or not taken, for `why`: the shared
-    /// session started without its own disc, once.
-    fn documents_refused(&mut self, why: &str) {
-        if !self.documents.refuse() {
-            return;
-        }
-        if let Some(id) = self.shared {
-            if let Some(session) = self.session_mut(id) {
-                session.note(alloc::format!(
-                    "The RISC OS folder in Documents was not granted: {why}. The session runs without its own disc."
-                ));
-            }
-            // Started first, so a file waiting for the shared session is
-            // handed to a session that has its files.
-            self.start(id, false, None);
-        }
+    /// What came of the documents folder is known: the shared session waiting
+    /// for it started, before a launch waiting for it is handed to it.
+    fn documents_settled(&mut self) {
+        self.start_shared();
         self.place_unplaced();
     }
 
@@ -560,6 +709,22 @@ impl App {
         {
             drop(File::from_delegation_by(handle, grantor));
             app::report(APP_NAME, begin::unread("there was no room to read them"));
+        }
+    }
+
+    /// The run begun, `server` the desktop's session: what it needs of the
+    /// desktop asked for, and what it was started for taken, or a machine's
+    /// window shown to the user who started it for nothing in particular.
+    fn begin(&mut self, server: ProcId) {
+        // First, as the documents folder is granted to an application the
+        // desktop can answer.
+        self.declare_slot();
+        self.settings_landed();
+        self.ask_zone(server);
+        self.ask_font();
+        self.ask_documents();
+        if !self.started_to_run() {
+            self.show_some_machine();
         }
     }
 
@@ -639,8 +804,9 @@ impl App {
 
     /// The directory a reveal of session `id` was minted as `location` shown
     /// to the user in the desktop's file manager, from the session's window
-    /// they work in, else the session's own: the desktop decides whether it
-    /// shows it. Another session's window never lends a reveal its standing.
+    /// they work in: the desktop decides whether it shows it. A session they
+    /// work in no window of reveals nothing, and another's window never lends
+    /// a reveal its standing.
     fn reveal(&mut self, id: SessionId, location: u64) -> Result<u64, Errno> {
         let session = self
             .sessions
@@ -650,7 +816,7 @@ impl App {
         let window = self
             .focused
             .filter(|&window| session.owns(window))
-            .unwrap_or_else(|| session.window_id());
+            .ok_or(Errno::PermissionDenied)?;
         self.client.reveal_document(window, location)
     }
 
@@ -658,14 +824,20 @@ impl App {
         match done {
             hostfs::Done::Relayed {
                 serial,
+                context,
                 reply,
                 revealed,
             } => {
-                let reply = match revealed {
-                    Some(location) if self.reveal(id, location).is_err() => Some(refused_reveal()),
-                    _ => reply,
+                let shown = revealed.map(|location| self.reveal(id, location).is_ok());
+                let reply = if shown == Some(false) {
+                    Some(refused_reveal())
+                } else {
+                    reply
                 };
                 if let Some(session) = self.session_mut(id) {
+                    if shown == Some(true) {
+                        session.showed(context);
+                    }
                     session.answer(serial, reply.as_deref());
                 }
             }
@@ -692,13 +864,10 @@ impl App {
         match done {
             files::Done::Documents(Ok(volume)) => {
                 if self.documents.taken(volume) {
-                    if let Some(id) = self.shared {
-                        self.start(id, true, None);
-                    }
-                    self.place_unplaced();
+                    self.documents_settled();
                 }
             }
-            files::Done::Documents(Err(why)) => self.documents_refused(&why),
+            files::Done::Documents(Err(why)) => self.documents_refused(why),
             files::Done::Zone(Ok(store)) => self.zone = Some(store),
             files::Done::Zone(Err(why)) => app::report(APP_NAME, begin::unread(why)),
             files::Done::Started { session, started } => self.started(session, started),
@@ -706,10 +875,7 @@ impl App {
                 self.taking.done();
                 match taken {
                     Ok(launch) => self.place(launch, shared),
-                    Err(why) => app::report(
-                        APP_NAME,
-                        alloc::format!("a program to run could not be taken: {why}"),
-                    ),
+                    Err(why) => self.unrun(&why),
                 }
             }
             files::Done::Closed => self.taking.done(),
@@ -730,7 +896,7 @@ impl App {
         match playback {
             Ok(playback) => session.sounding(playback),
             Err(refusal) => {
-                session.note(alloc::format!("The session plays silently: {refusal}."));
+                session.aside(alloc::format!("The session plays silently: {refusal}."));
             }
         }
         self.close_let_go(id);
@@ -800,13 +966,17 @@ impl App {
                     ));
                 }
                 if !asked {
-                    session.note(String::from(
+                    session.aside(String::from(
                         "The session plays silently: there was no room to ask for its sound.",
                     ));
                 }
+                let mut handed = true;
                 if let Some(hostfs) = self.hostfs.get(&id) {
                     self.undelivered
-                        .take(id, |launch| hand_over(hostfs, launch));
+                        .take(id, |launch| handed &= hand_over(hostfs, launch));
+                }
+                if !handed {
+                    self.unrun(UNHANDED);
                 }
             }
             Err(unstarted) => {
@@ -966,26 +1136,21 @@ impl App {
 
     /// A command from session `id`'s window.
     fn command(&mut self, id: SessionId, command: Command) {
-        let Some(window) = self.session_mut(id).map(|session| session.window_id()) else {
+        let Some(window) = self.session_mut(id).and_then(|session| session.window_id()) else {
             return;
         };
         match command {
             // A window's open pick concludes first: the desktop refuses a
             // second, and its refusal must not take the first's place.
-            Command::Run | Command::RunShared if self.picking.contains_key(&window) => {}
+            Command::Run | Command::RunShared if self.picks.under_way(window) => {}
             Command::Run | Command::RunShared => {
-                let shared = command == Command::RunShared;
-                let picking = Picking {
-                    shared,
-                    picked: None,
-                };
-                if self.picking.try_insert(window, picking).is_err() {
+                if !self.picks.asked(window, command == Command::RunShared) {
                     app::report(
                         APP_NAME,
                         "no file could be asked for: there was no memory to follow it",
                     );
                 } else if let Err(err) = self.client.pick_file(window, PickPurpose::Open) {
-                    self.picking.remove(&window);
+                    self.pick_ended(window);
                     app::report(
                         APP_NAME,
                         alloc::format!("no file could be asked for ({err})"),
@@ -998,12 +1163,19 @@ impl App {
     }
 
     /// One relay a session asked for, carried by the worker it is for.
-    fn relay(&mut self, id: SessionId, side: Side, serial: u32, request: Vec<u8>) {
+    fn relay(
+        &mut self,
+        id: SessionId,
+        side: Side,
+        (serial, context): (u32, Context),
+        request: Vec<u8>,
+    ) {
         let desktop = self.client.session();
         let taken = match side {
             Side::Files => self.hostfs.get(&id).is_some_and(|hostfs| {
                 hostfs.submit(hostfs::Job::Relay {
                     serial,
+                    context,
                     request,
                     desktop,
                 })
@@ -1028,8 +1200,9 @@ impl App {
         }
     }
 
-    /// Session `id`'s relay `serial`, an error box, shown as an alert on the
-    /// session's window: false where it could not be.
+    /// Session `id`'s relay `serial`, an error box, shown as an alert of the
+    /// application's: false where it could not be. It holds no window, as the
+    /// session's may be closed under it and its guest waits for the answer.
     fn show_error_box(&mut self, id: SessionId, serial: u32, request: &[u8]) -> bool {
         let Some(alert) = ErrorBox::decode(request)
             .as_ref()
@@ -1037,11 +1210,10 @@ impl App {
         else {
             return false;
         };
-        let owner = self.session_mut(id).map(|session| session.window_id());
         if !self.error_boxes.room() {
             return false;
         }
-        match self.client.open_alert(self.endpoint, owner, &alert) {
+        match self.client.open_alert(self.endpoint, None, &alert) {
             Ok(shown) => self.error_boxes.asked(shown, id, serial),
             Err(err) => {
                 app::report(
@@ -1087,30 +1259,19 @@ impl App {
                 session.leave_desktop(&mut self.client);
             }
         }
-        let mut finished = Vec::new();
-        self.sessions.retain(|session| {
-            let keep = !session.finished() || session.kind() == Kind::Shared;
-            if !keep {
-                finished.push(session.window_id());
-            }
-            keep
-        });
-        for window in finished {
-            let _ = self.client.close(window);
+        while let Some(at) = self.sessions.iter().position(Session::finished) {
+            self.close_status(at);
+            self.sessions.remove(at);
+            self.relist = true;
         }
     }
 
     /// Session `at` let go: its worker ended, its windows and settings
     /// closed, its files let go. The application stays on the icon bar.
     fn let_go(&mut self, at: usize) {
+        self.close_status(at);
         let session = self.sessions.remove(at);
-        if self
-            .sheet
-            .as_ref()
-            .is_some_and(|(owner, _)| *owner == session.window_id())
-        {
-            self.close_sheet();
-        }
+        self.relist = true;
         let id = session.id();
         let (mut closings, released) = session.close(&mut self.client);
         close_off_loop(&self.audio, &mut closings);
@@ -1155,12 +1316,8 @@ impl App {
     /// An event the application answers itself rather than a session's
     /// window: whether `event` was one.
     fn app_event(&mut self, event: &WindowEvent) -> bool {
-        if let Some(asked) = slot::asked(event) {
-            match asked {
-                SlotAsked::Open if self.shared.is_none() => self.open_shared(),
-                SlotAsked::Open => {}
-                SlotAsked::Quit => self.quit_all(),
-            }
+        if let Some(asked) = slot::asked(event, self.listed.revision) {
+            self.slot_asked(asked);
             return true;
         }
         match *event {
@@ -1179,7 +1336,7 @@ impl App {
                     );
                 }
             }
-            WindowEvent::DocumentsFolder { handle, .. } => {
+            WindowEvent::DocumentsFolder { handle } => {
                 if !self.documents.grant() {
                     self.closing.handle(handle);
                 } else if self
@@ -1188,34 +1345,29 @@ impl App {
                     .is_err()
                 {
                     self.closing.handle(handle);
-                    self.documents_refused("there was no room to take it");
+                    self.documents_refused(String::from("there was no room to take it"));
                 }
             }
-            WindowEvent::DocumentsFolderRefused { refusal, .. } => {
+            WindowEvent::DocumentsFolderRefused { refusal } => {
                 let why = match refusal {
                     DocumentsRefusal::NotTheirs => "it is not this application's",
                     DocumentsRefusal::NotAFolder => "it is not a folder",
                     DocumentsRefusal::Unavailable => "it is unavailable",
                 };
-                self.documents_refused(why);
+                self.documents_refused(String::from(why));
             }
             WindowEvent::FilePicked {
                 window_id,
                 handle,
                 writable,
-            } => match self.picking.get_mut(&window_id) {
-                Some(picking) => {
-                    picking.picked = Some((handle, writable));
-                    if self.client.ask_picked_name(window_id).is_err() {
-                        self.picking.remove(&window_id);
-                        self.closing.handle(handle);
-                    }
+            } => {
+                if !self.picks.handed(window_id, handle, writable) {
+                    self.closing.handle(handle);
+                } else if self.client.ask_picked_name(window_id).is_err() {
+                    self.pick_ended(window_id);
                 }
-                None => self.closing.handle(handle),
-            },
-            WindowEvent::PickCancelled { window_id } => {
-                self.picking.remove(&window_id);
             }
+            WindowEvent::PickCancelled { window_id } => self.pick_ended(window_id),
             WindowEvent::AlertClosed { alert_id, outcome } => {
                 if let Some((id, serial)) = self.error_boxes.taken(alert_id) {
                     if let Some(session) = self.session_mut(id) {
@@ -1243,18 +1395,67 @@ impl App {
                 }
             }
             WindowEvent::CloseRequested { window_id } => {
-                let Some(at) = self
-                    .sessions
-                    .iter()
-                    .position(|session| session.window_id() == window_id)
-                else {
+                let Some(at) = self.status_of(window_id) else {
                     return false;
                 };
-                self.let_go(at);
+                self.status_closed(at);
             }
             _ => return false,
         }
         true
+    }
+
+    /// What the user asked of the application's icon-bar slot, done.
+    fn slot_asked(&mut self, asked: SlotAsked) {
+        match asked {
+            SlotAsked::Open => self.show_some_machine(),
+            SlotAsked::Machine(place) => {
+                if let Some(&id) = self.listed.sessions.get(place) {
+                    self.show_status(id);
+                }
+            }
+            SlotAsked::Quit => self.quit_all(),
+        }
+    }
+
+    /// The user closed the status window of session `at`, having read what it
+    /// said: what runs in it goes on, and a session with nothing running is let
+    /// go.
+    fn status_closed(&mut self, at: usize) {
+        if self.sessions[at].spent() {
+            self.let_go(at);
+        } else {
+            self.sessions[at].read();
+            self.close_status(at);
+        }
+    }
+
+    /// The session whose status window `window` is.
+    fn status_of(&self, window: u64) -> Option<usize> {
+        self.sessions
+            .iter()
+            .position(|session| session.window_id() == Some(window))
+    }
+
+    /// A machine's status window put in front of the user, who asked for the
+    /// application: the shared session's, else the oldest's, the shared
+    /// session started where nothing runs.
+    fn show_some_machine(&mut self) {
+        let running = self
+            .shared
+            .or_else(|| self.sessions.first().map(Session::id));
+        match running.or_else(|| self.shared_session()) {
+            Some(id) => self.show_status(id),
+            None => {
+                app::refuse(
+                    &mut self.client,
+                    (APP_NAME, self.endpoint),
+                    None,
+                    "A RISC OS machine could not be started",
+                    "there was no memory for it",
+                );
+            }
+        }
     }
 
     fn handle(&mut self, event: &WindowEvent, now: u64) {
@@ -1307,19 +1508,19 @@ impl App {
             Need::Relay {
                 side,
                 serial,
+                context,
                 request,
-            } => self.relay(id, side, serial, request),
+            } => self.relay(id, side, (serial, context), request),
             Need::Command(command) => self.command(id, command),
             Need::MachineMode { kept } => self.offer_machine_mode(id, kept),
         }
     }
 
     /// `running`, what a task of session `id` ran, which stopped reaching for
-    /// an Archimedes's chips, offered a run in machine mode by an alert on
-    /// the session's window, naming the application the choice is remembered
-    /// for; let go, and why said, where it cannot be asked.
+    /// an Archimedes's chips, offered a run in machine mode by an alert of the
+    /// application's, naming the application the choice is remembered for; let
+    /// go, and why said, where it cannot be asked.
     fn offer_machine_mode(&mut self, id: SessionId, running: Running) {
-        let owner = self.session_mut(id).map(|session| session.window_id());
         let remembered = running
             .program()
             .filter(|app| app.key.is_some())
@@ -1331,7 +1532,7 @@ impl App {
         if !self.offers.room() {
             return self.unoffered(id, running, "there was no memory to follow it");
         }
-        match self.client.open_alert(self.endpoint, owner, &question) {
+        match self.client.open_alert(self.endpoint, None, &question) {
             Ok(alert) => {
                 if let Err(running) = self.offers.asked(alert, id, running) {
                     self.unoffered(id, running, "there was no memory to follow it");
@@ -1389,9 +1590,11 @@ impl App {
         let modelled = match machine {
             RiscOsMachine::Archimedes => Machine::Archimedes,
         };
-        match self.open_session(Kind::Machine(modelled)) {
-            Some(id) => self.start(id, false, Some(Launch::alone(running))),
-            None => self.closing.run(running),
+        if let Some(id) = self.new_session(Kind::Machine(modelled)) {
+            self.start(id, false, Some(Launch::alone(running)));
+        } else {
+            self.closing.run(running);
+            self.unrun("there was no memory for its session");
         }
     }
 
@@ -1421,21 +1624,19 @@ impl App {
                 }
             }
             Answer::PickedName { window_id, name } => {
-                let Some(picking) = self.picking.remove(&window_id) else {
-                    return;
-                };
-                let Some((handle, writable)) = picking.picked else {
+                let Some(Picked {
+                    handle,
+                    writable,
+                    shared,
+                }) = self.picks.named(window_id)
+                else {
                     return;
                 };
                 let name = name.unwrap_or_default();
-                self.take(Granted::file(handle, name, writable), picking.shared);
+                self.take(Granted::file(handle, name, writable), shared);
             }
             Answer::OfferedFile(offer) => {
-                let places = offer.media.is_ok()
-                    && self
-                        .sessions
-                        .iter()
-                        .any(|session| session.window_id() == offer.window_id);
+                let places = offer.media.is_ok() && self.status_of(offer.window_id).is_some();
                 if let Err(err) =
                     self.client
                         .answer_file_offer(offer.window_id, offer.serial, places)
@@ -1478,7 +1679,7 @@ impl App {
                 }
             }
             PostedRequest::PickFile => {
-                self.picking.remove(&window);
+                self.pick_ended(window);
                 app::report(
                     APP_NAME,
                     alloc::format!("no file could be picked ({})", refused.errno),
@@ -1486,22 +1687,18 @@ impl App {
             }
             PostedRequest::DocumentsFolder => {
                 let why = alloc::format!("the desktop refused it ({})", refused.errno);
-                self.documents_refused(&why);
+                self.documents_refused(why);
             }
             PostedRequest::Create => {
-                if let Some(at) = self
-                    .sessions
-                    .iter()
-                    .position(|session| session.window_id() == window)
-                {
+                if let Some(at) = self.status_of(window) {
+                    self.sessions[at].window_refused();
                     app::report(
                         APP_NAME,
                         alloc::format!(
-                            "the desktop refused a session's window ({}): the session ends",
+                            "the desktop refused a machine's window ({})",
                             refused.errno
                         ),
                     );
-                    self.let_go(at);
                 } else {
                     for session in &mut self.sessions {
                         if session.debugger_refused(&mut self.client, refused) {
@@ -1664,8 +1861,11 @@ impl App {
         }
     }
 
-    /// Everything owed painted, and the wait-set kept in step.
+    /// What there is to tell told, everything owed painted, and the wait-set
+    /// kept in step.
     fn settle(&mut self, now: u64) {
+        self.tell_problems();
+        self.list_machines();
         {
             let (mut around, sessions) = self.around(now);
             // Room any session's withdrawal made on the desktop's bar is
@@ -1701,8 +1901,6 @@ impl App {
     }
 }
 
-/// The desktop, the workers and the shared session's window brought up, and
-/// the loop run until the last session's window closes.
 /// The workers a run starts before its first window.
 struct Workers {
     files: Arc<FileWorker>,
@@ -1736,6 +1934,8 @@ fn start_workers(set: u64) -> Option<Workers> {
     })
 }
 
+/// The desktop and the workers brought up, and the loop run until the user
+/// quits the application.
 pub fn run() -> i32 {
     let mut client = WindowClient::new(app::RtWindowTransport);
     let (desktop, themes) = match app::bring_up_desktop(&mut client) {
@@ -1747,10 +1947,6 @@ pub fn run() -> i32 {
         Err(err) => return app::fail(APP_NAME, err.code(), err),
     };
     let (endpoint, set) = (binding.endpoint(), binding.set());
-    // A refusal is an answer: the windows still reach the application.
-    if let Err(refused) = tairix_window::declare_app_bar(&mut client, slot::declaration(endpoint)) {
-        app::report(APP_NAME, format_args!("{refused}"));
-    }
     let Some(Workers {
         files,
         fonts,
@@ -1796,6 +1992,8 @@ pub fn run() -> i32 {
         undelivered: Kept::default(),
         next_id: 0,
         shared: None,
+        listed: Listed::default(),
+        relist: false,
         documents: Documents::Asking,
         unplaced: Vec::new(),
         opening: Gathering::default(),
@@ -1804,18 +2002,14 @@ pub fn run() -> i32 {
         font: DesktopFont::SHIPPED,
         screen,
         sheet: None,
-        picking: OrderedMap::new(),
+        picks: Picks::default(),
         offers: Offers::default(),
         error_boxes: error_box::Shown::default(),
         focused: None,
         closing: Closing::default(),
         quit: false,
     };
-    app.settings_landed();
-    app.ask_zone(server);
-    app.ask_font();
-    app.open_shared();
-    app.launched_with();
+    app.begin(server);
     let due = core::cell::Cell::new(None);
     let woke = RefCell::new(Woke::default());
     let (files, fonts, writer, audio) = (

@@ -107,11 +107,11 @@ an application's own documents folder, the reference harness);
 | RO27.5 | Containment: a frame that fails validation, a crash or a memory overrun ends the session, reported with the contexts that were running | done |
 | RO28.1 | The bundle: the `app` crate, which the bundle walk finds below up to four grouping folders; `Run` as the front end and as the session worker; `AppInfo` with the capabilities this item uses; the icon, Help in every required locale, the `RISCOS` event range | done |
 | RO28.2 | A session's start carried to its worker whole — the guest's RAM, the next slot, the real time, the zone, the keyboard, the desktop font, the pressure band, the caches' key the front end draws — with the memory policy dividing one ceiling between the guest and the worker; the zone store delegated to any application and the desktop's own zone published | done |
-| RO28.3 | The relays: HostFS's roots served on a worker of each session's own, the documents folder asked for on the session window, `Transfer`'s deliveries and the read cache's seed; glyph requests carried to the font service on a worker of their own; the boot sequence run as the session's first context | done |
+| RO28.3 | The relays: HostFS's roots served on a worker of each session's own, the documents folder asked for as the application starts, `Transfer`'s deliveries and the read cache's seed; glyph requests carried to the font service on a worker of their own; the boot sequence run as the session's first context | done |
 | RO28.4 | Single-tasking screens: a window for each context's screen, its picture scaled by the desktop at the mode's pixel aspect, sharp or smooth; the text cursor and the pointer drawn over it; Full Screen; pause and Reset | done |
 | RO28.5 | Input: the raw keyboard by RISC OS low-level key number, the buttons in either order, the pointer seamless until the guest sets it and locked after, input held within its credit | done |
 | RO28.6 | Settings in the application's own store, edited in a form of their own: the button order, the memory ceiling, always-isolate, the screens' scaling | done |
-| RO28.7 | The session window and the sessions: the Task Manager's view of each context's slot and the shared areas, quitting and pausing; launches from the picker, drops and opened documents, each in the shared or an isolated session as its provenance says; a session's end told with why and its contexts; the desktop font kept current; the icon-bar slot, which outlives every window until its Quit | done |
+| RO28.7 | The session window and the sessions: the Task Manager's view of each context's slot and the shared areas, quitting and pausing, up only for a problem or the user, who opens it from the slot's *Machines* menu; launches from the picker, drops and opened documents, each in the shared or an isolated session as its provenance says; a session's end told with why and its contexts; the desktop font kept current; the icon-bar slot, which outlives every window until its Quit | done |
 | RO61 | Hourglass, whole: its SWIs and the pointer it shows, bridged as the desktop's busy cursor | done |
 | RO29 | Sound: SoundDMA, SoundChannels, SoundScheduler, SharedSound, the voices, `audio-v1` | done |
 | RO30.1 | The disassembler as Debugger 2.08 spells it, `Debugger_Disassemble` and `Debugger_DisassembleThumb`, held to the recorded `disassembly` corpus | done |
@@ -2615,7 +2615,7 @@ it (`front::Front`, §15.1).
   - **Files.** Each session's HostFS server runs on a worker of the
     session's own, its wake on the loop's wait-set under the session's token,
     over its grants: the shared session's own disc, the documents folder,
-    asked for on the session window before the worker is started; `Transfer`,
+    asked for as the application starts, before the worker does; `Transfer`,
     holding each file a launch delivers, those delivered before the session
     started kept for its worker; the read cache's seed from the front end's
     CSPRNG. At the session's end the worker lets the server go after what it
@@ -2656,6 +2656,13 @@ it (`front::Front`, §15.1).
   The look arrives with RO44, the shared session's network with RO46.1, and a
   territory to choose with a second territory.
 - **The session window and the sessions (RO28.7).**
+  - **When it is up.** Running a program shows the program and not its
+    machine: a session has no window until it has a problem to tell, a program
+    run ended having shown nothing, or the user asks — from the slot's
+    *Machines* menu, which lists each session as a numbered machine with what
+    it runs, or by opening the application itself. What stops nothing the user
+    asked for is kept in the window and does not bring it up. Closing it leaves
+    the session running, and ends one with nothing left to run.
   - **The window** is the Task Manager's: each context with its command line,
     its slot and screen memory and whether it is paused; the shared areas' use
     and the free pool, as the worker tells them when they change; quitting,
@@ -2674,12 +2681,13 @@ it (`front::Front`, §15.1).
     the one before it to end.
   - **An ending.** A session that ends is told on its session window and stderr
     and recorded, with why and the command lines of its contexts. The shared
-    session lives while its window is open; an isolated one ends with its last
-    task, its window closing with it unless it ended for a reason to tell: a
-    task's error or stop, an offer to run it in machine mode, or a launch that
-    could not run. Closing every window leaves the application on the icon bar,
-    whose click opens the shared session's window again; only the slot's *Quit*
-    ends it (`plans/APPS.md` §10.2).
+    session is started when something is first to run in it and, with nothing
+    running, goes on until its window is closed; an isolated one ends with its last
+    task, unless it ended for a reason to tell: a
+    task's error or stop, an offer to run it in machine mode, a launch that
+    could not run, or a program that showed nothing. Closing every window leaves
+    the application on the icon bar, whose click opens a machine's window
+    again; only the slot's *Quit* ends it (`plans/APPS.md` §10.2).
   - **The desktop font.** A session's desktop font is the desktop notice's
     text: its family, and its size in sixteenths of a point through the
     family's line box. A change of the desktop's text is carried to every
@@ -2928,9 +2936,11 @@ session from outside it as an in-circuit emulator would.
 - **QEMU (RO55).** `tests/integration/riscos_qemu_{aarch64,riscv64,x86_64}`
   boot the production image. `riscos_qemu_aarch64` writes an Obey file at a
   terminal that echoes and then waits at the supervisor prompt, runs it
-  through the bridge as the desktop hands a document over, and passes once
-  the program's screen is on the desktop; a refused screen (`SCREEN_REFUSED`)
-  or the session ending first fails it. Each is to go on to the following:
+  through the bridge as the desktop hands a document over, and, once the
+  program's screen is on the desktop, chooses its machine from the slot's
+  *Machines* menu, passing with that window on the desktop too; a status window
+  nobody asked for (`STATUS_OPENED`), a refused screen (`SCREEN_REFUSED`) or the
+  session ending first fails it. Each is to go on to the following:
   1. A first-party `!App` test application, a BASIC Wimp task built by the
      fixture, launches from a test volume.
   2. The vertical checks its window's dump, its hosted slot and a menu choice,

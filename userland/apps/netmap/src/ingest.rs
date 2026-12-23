@@ -13,11 +13,11 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::net::{IpAddr, Ipv4Addr};
+use core::net::IpAddr;
 
 use tairix_abi::driver::net::MacAddress;
 use tairix_abi::net_ipc::{
-    address_parts, ip_from_parts, ip_network, ipv4_network, NetIfKind, NetInterfaceFactsRecord,
+    address_parts, ip_from_parts, ip_network, NetIfKind, NetInterfaceFactsRecord,
     NetInterfaceStateRecord, NetNeighborRecord, NetNeighborState, NetRouteRecord,
 };
 use tairix_procinfo::render_ip;
@@ -30,7 +30,7 @@ use crate::model::{
     Classification, DeviceClass, EdgeKind, Endpoint, InterfaceName, Liveness, Map, NodeId, NodeKey,
     NodeKind, OsFamily,
 };
-use crate::probe::{self, ProbeProfile, Reachability};
+use crate::probe::{Attachment, Finding, HostReach, Reachability, Survey, Target};
 
 /// One interface's accrued observations: its facts page, its state page, or
 /// both. Either may arrive first or alone.
@@ -58,7 +58,7 @@ pub struct Inventory {
     /// The organisation each assigned identifier the neighbours' hardware
     /// addresses carry was registered to, already display-safe.
     vendors: BTreeMap<u32, String>,
-    /// What the last active probe campaign found, keyed by host address.
+    /// What active probing has found.
     reachability: Reachability,
 }
 
@@ -123,42 +123,87 @@ impl Inventory {
         self.vendors = vendors;
     }
 
-    /// Replace what the last active probe campaign found.
-    pub fn record_reachability(&mut self, reachability: Reachability) {
-        self.reachability = reachability;
+    /// Take in one thing the prober settled, answering whether it is news.
+    pub fn record_finding(&mut self, finding: Finding) -> bool {
+        self.reachability.record(finding)
     }
 
-    /// The host addresses a campaign at `profile` should probe: the known hosts
-    /// (neighbours, next hops and advertised hosts) that are not this machine's,
-    /// plus every small-enough attached IPv4 subnet swept whole. IPv6 is never
-    /// swept.
+    /// Drop what probing found of hosts `survey` no longer reaches.
+    pub fn forget_unreached(&mut self, survey: &Survey) {
+        self.reachability.forget_unreached(survey);
+    }
+
+    /// What may be probed: the networks this machine's working links are
+    /// attached to, and the hosts the other sources place on them.
     #[must_use]
-    pub fn probe_targets(&self, profile: &ProbeProfile) -> Vec<IpAddr> {
-        let mut local = BTreeSet::new();
-        let mut subnets = BTreeSet::new();
-        for observation in self.interfaces.values() {
+    pub fn survey(&self) -> Survey {
+        let mut survey = Survey::default();
+        for (&interface, observation) in &self.interfaces {
             let Some(state) = &observation.state else {
                 continue;
             };
-            let count = usize::from(state.addr_count).min(state.addrs.len());
-            for addr in &state.addrs[..count] {
-                let ip = ip_from_parts(addr.family, addr.addr);
-                local.insert(ip);
-                if let IpAddr::V4(v4) = ip {
-                    subnets.insert((ipv4_network(v4, addr.prefix), addr.prefix));
+            for (addr, prefix) in bound_addresses(state) {
+                survey.local.insert(addr);
+                if state.link_up {
+                    survey.attached.insert(Attachment {
+                        interface,
+                        network: ip_network(addr, prefix),
+                        prefix,
+                    });
                 }
             }
         }
-        let mut known: BTreeSet<IpAddr> = self.host_addresses().collect();
-        for service in &self.services {
-            known.extend(service.addresses.iter().copied());
+        for route in &self.routes {
+            let interface = route.interface;
+            if let Some(hop) = route.next_hop {
+                survey.named.insert(Target {
+                    addr: ip_from_parts(route.family, hop),
+                    interface,
+                });
+            } else if self.is_up(interface) {
+                let dest = ip_from_parts(route.family, route.dest);
+                survey.attached.insert(Attachment {
+                    interface,
+                    network: ip_network(dest, route.prefix),
+                    prefix: route.prefix,
+                });
+            }
         }
-        let subnets: Vec<(Ipv4Addr, u8)> = subnets.into_iter().collect();
-        probe::targets(&local, &known, &subnets, profile)
+        survey
+            .named
+            .extend(self.resolved_neighbours().map(|neighbour| Target {
+                addr: ip_from_parts(neighbour.family, neighbour.addr),
+                interface: neighbour.interface,
+            }));
+        for service in &self.services {
+            survey
+                .named
+                .extend(service.addresses.iter().map(|&addr| Target {
+                    addr,
+                    interface: service.interface,
+                }));
+        }
+        survey
     }
 
-    /// Every host address the map shows — each neighbour's and each next
-    /// hop's — that the segment is asked to name: the link-local ones.
+    fn is_up(&self, interface: InterfaceName) -> bool {
+        self.interfaces
+            .get(&interface)
+            .and_then(|observation| observation.state.as_ref())
+            .is_some_and(|state| state.link_up)
+    }
+
+    /// The neighbours that are hosts: one still being resolved is only an
+    /// address something asked for, which a sweep makes of every absent host.
+    fn resolved_neighbours(&self) -> impl Iterator<Item = &NetNeighborRecord> {
+        self.neighbors
+            .iter()
+            .filter(|neighbour| neighbour.mac.is_some())
+    }
+
+    /// Every host address the map shows — each neighbour's, each next hop's
+    /// and each that answered a probe — that the segment is asked to name: the
+    /// link-local ones.
     #[must_use]
     pub fn link_local_hosts(&self) -> BTreeSet<IpAddr> {
         self.host_addresses()
@@ -175,14 +220,14 @@ impl Inventory {
 
     fn host_addresses(&self) -> impl Iterator<Item = IpAddr> + '_ {
         let neighbours = self
-            .neighbors
-            .iter()
-            .map(|neighbor| ip_from_parts(neighbor.family, neighbor.addr));
+            .resolved_neighbours()
+            .map(|neighbour| ip_from_parts(neighbour.family, neighbour.addr));
         let hops = self
             .routes
             .iter()
             .filter_map(|route| route.next_hop.map(|hop| ip_from_parts(route.family, hop)));
-        neighbours.chain(hops)
+        let answered = self.reachability.answered().map(|target| target.addr);
+        neighbours.chain(hops).chain(answered)
     }
 
     /// The interface observations, keyed by name.
@@ -225,6 +270,9 @@ impl Inventory {
         for service in &self.services {
             builder.service(service);
         }
+        for target in self.reachability.answered() {
+            builder.answered(target);
+        }
         builder.classify();
         builder.map
     }
@@ -240,13 +288,21 @@ pub fn assigned_oui(mac: [u8; 6]) -> Option<u32> {
         .then(|| u32::from_be_bytes([0, mac[0], mac[1], mac[2]]))
 }
 
+/// The addresses `state` binds, each with its prefix length.
+fn bound_addresses(state: &NetInterfaceStateRecord) -> impl Iterator<Item = (IpAddr, u8)> + '_ {
+    let count = usize::from(state.addr_count).min(state.addrs.len());
+    state.addrs[..count]
+        .iter()
+        .map(|addr| (ip_from_parts(addr.family, addr.addr), addr.prefix))
+}
+
 /// A host snapshotted out of the map for the classification pass, so the pass
 /// can mutate the map while it reads what each host was.
 struct HostToClassify {
     id: NodeId,
     mac: Option<[u8; 6]>,
-    addrs: Vec<IpAddr>,
     liveness: Liveness,
+    reach: Option<HostReach>,
 }
 
 /// One projection in progress: the map, and the indices that let a later
@@ -329,12 +385,10 @@ impl<'a> Builder<'a> {
                 Liveness::Unreachable
             },
         );
-        let count = usize::from(state.addr_count).min(state.addrs.len());
-        for addr in &state.addrs[..count] {
-            let ip = ip_from_parts(addr.family, addr.addr);
+        for (ip, prefix) in bound_addresses(state) {
             self.local_addrs.insert(ip);
             self.map.add_addr(iface, ip);
-            self.subnet(name, iface, ip_network(ip, addr.prefix), addr.prefix);
+            self.subnet(name, iface, ip_network(ip, prefix), prefix);
         }
     }
 
@@ -441,14 +495,17 @@ impl<'a> Builder<'a> {
         Some(router)
     }
 
+    /// A neighbour-cache entry, for the router it resolves or as a host of its
+    /// own. One still being resolved is a host only where another source says
+    /// so.
     fn neighbor(&mut self, neighbor: &NetNeighborRecord) {
         let ip = ip_from_parts(neighbor.family, neighbor.addr);
-        let Some(node) = self
-            .hosts
-            .get(&ip)
-            .copied()
-            .or_else(|| self.neighbor_node(ip))
-        else {
+        let node = match self.hosts.get(&ip) {
+            Some(&named) => Some(named),
+            None if neighbor.mac.is_some() => self.neighbor_node(ip),
+            None => None,
+        };
+        let Some(node) = node else {
             return;
         };
         if let Some(mac) = neighbor.mac {
@@ -458,12 +515,7 @@ impl<'a> Builder<'a> {
         if neighbor.state == NetNeighborState::Reachable {
             self.map.set_liveness(node, Liveness::Reachable);
         }
-        let parent = self
-            .containing_subnet(neighbor.interface, ip)
-            .or_else(|| self.interface_node(neighbor.interface));
-        if let Some(parent) = parent {
-            self.map.link(parent, node, EdgeKind::OnLink);
-        }
+        self.place(node, neighbor.interface, ip);
     }
 
     /// A fresh node for a neighbour no other source has named.
@@ -549,15 +601,15 @@ impl<'a> Builder<'a> {
             .map(|node| HostToClassify {
                 id: node.id,
                 mac: node.mac,
-                addrs: node.addrs.clone(),
                 liveness: node.liveness,
+                reach: inventory.reachability.of(&node.addrs),
             })
             .collect();
         for HostToClassify {
             id,
             mac,
-            addrs,
             liveness,
+            reach,
         } in hosts
         {
             let vendor = mac
@@ -567,13 +619,12 @@ impl<'a> Builder<'a> {
             if let Some(vendor) = vendor {
                 self.map.set_fact(id, "vendor", vendor);
             }
-            let reach = addrs
-                .iter()
-                .find_map(|addr| inventory.reachability.get(*addr));
-            if let Some(reach) = reach {
+            if let Some(reach) = &reach {
                 if reach.live {
                     self.map.set_liveness(id, Liveness::Reachable);
-                } else if liveness == Liveness::Unknown {
+                } else if liveness == Liveness::Unknown && mac.is_none() {
+                    // A host that resolves but keeps silent is up and filters
+                    // the echo, so its silence alone says nothing.
                     self.map.set_liveness(id, Liveness::Unreachable);
                 }
                 if let Some(ttl) = reach.reply_hop_limit {
@@ -588,8 +639,10 @@ impl<'a> Builder<'a> {
                 role: self.roles.get(&id).copied(),
                 vendor,
                 services: self.served.get(&id).map_or(&[], Vec::as_slice),
-                reply_ttl: reach.and_then(|reach| reach.reply_hop_limit),
-                open_ports: reach.map_or(&[], |reach| reach.open_ports.as_slice()),
+                reply_ttl: reach.as_ref().and_then(|reach| reach.reply_hop_limit),
+                open_ports: reach
+                    .as_ref()
+                    .map_or(&[], |reach| reach.open_ports.as_slice()),
             });
             self.map.set_classification(id, classification, evidence);
         }
@@ -606,21 +659,33 @@ impl<'a> Builder<'a> {
             .or_else(|| self.map.id_for(&NodeKey::Neighbour(addr)))
     }
 
-    /// A neighbour no source but discovery named, on the subnet of `iface`
-    /// that holds `addr`.
+    /// A neighbour no source but discovery named.
     fn advertised_host(&mut self, iface: InterfaceName, addr: IpAddr) -> Option<NodeId> {
-        let node = self
-            .map
-            .intern(NodeKey::Neighbour(addr), NodeKind::Neighbour, self.now_ns)?;
-        self.name_host(node, addr);
+        let node = self.neighbor_node(addr)?;
         self.map.set_liveness(node, Liveness::Advertised);
+        self.place(node, iface, addr);
+        Some(node)
+    }
+
+    /// A host that answered a probe, drawn though the neighbour cache has let
+    /// go of it since.
+    fn answered(&mut self, Target { addr, interface }: Target) {
+        if self.host_at(addr).is_none() {
+            if let Some(node) = self.neighbor_node(addr) {
+                self.place(node, interface, addr);
+            }
+        }
+    }
+
+    /// Hang host `node` at `addr` off the subnet of `iface` that holds it, or
+    /// off `iface` itself where none does.
+    fn place(&mut self, node: NodeId, iface: InterfaceName, addr: IpAddr) {
         let parent = self
             .containing_subnet(iface, addr)
             .or_else(|| self.interface_node(iface));
         if let Some(parent) = parent {
             self.map.link(parent, node, EdgeKind::OnLink);
         }
-        Some(node)
     }
 
     /// The narrowest subnet on `iface` that contains `ip`.

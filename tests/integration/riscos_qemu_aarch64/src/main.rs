@@ -1,7 +1,9 @@
 //! `plans/RISCOS-EMULATOR.md` RO55: boot the aarch64 desktop, write an Obey
 //! file at a terminal, and run it through `TAIRiXBridge.app` as the desktop
-//! hands a document over; pass once the screen it writes to is on the
-//! desktop. A refused screen, or a session ending first, fails it.
+//! hands a document over; its screen comes up and no window of the bridge's
+//! own does until its machine is chosen from the icon-bar menu, whose window
+//! being on the desktop passes. A refused screen, the session ending first, or
+//! the machine's window opening unasked fails it.
 
 #![cfg_attr(itest_aarch64, no_std)]
 #![cfg_attr(itest_aarch64, no_main)]
@@ -9,7 +11,7 @@
 
 #[cfg(itest_aarch64)]
 mod kernel {
-    use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicBool, Ordering};
 
     use tairix_appload::events::APP_LOADED;
     use tairix_itest_boot_chassis::{Level, Stream, Verdict, Witness};
@@ -17,7 +19,7 @@ mod kernel {
     use tairix_itest_witness::{field_str, names_bundle};
     use tairix_log::{Event, EventId};
     use tairix_test_riscos_qemu_aarch64::{
-        BRIDGE_APP_NAME, LAUNCH_PLACED, PLACED_ISOLATED, SCREEN_REFUSED, SESSION_ENDED,
+        BRIDGE_APP_NAME, SCREEN_REFUSED, SESSION_ENDED, STATUS_ASKED, STATUS_OPENED,
     };
 
     tairix_itest_finisher::failure_table! {
@@ -25,29 +27,33 @@ mod kernel {
         pub enum Step {
             /// The desktop refused the program's screen its window.
             ScreenRefused = 1 => "the desktop refused the program's screen its window",
-            /// The program's session ended before its screen was shown.
-            EndedUnshown = 2 => "the program's session ended before its screen was shown",
+            /// The program's session ended with its screen or its machine's
+            /// window still to be shown.
+            EndedUnshown = 2 => "the program's session ended before its windows were shown",
+            /// The machine's status window opened before the user asked for it.
+            StatusUnasked = 3 => "the machine's window opened with nobody asking for it",
         }
     }
 
-    /// The shared session's window, shown as the bridge starts and so before
-    /// the program's screen; an isolated session's window comes after it.
-    const SHARED_SESSION_WINDOWS: usize = 1;
+    /// The bridge's windows once the program's screen and then its machine's
+    /// status window are shown.
+    const WINDOWS: usize = 2;
 
-    /// The bridge launched, its launch placed, and its windows shown.
+    /// The bridge launched, its windows shown, and its status window asked
+    /// for.
     struct ScreenWitness {
-        /// The windows to be shown before the screen's; zero until placed.
-        before_screen: AtomicUsize,
         /// Armed by the launch: the bridge's windows.
         windows: ShownWindows<3>,
+        /// The status window opened for the user, its screen already shown.
+        asked: AtomicBool,
     }
 
     impl ScreenWitness {
         /// Nothing seen yet.
         const fn new() -> Self {
             Self {
-                before_screen: AtomicUsize::new(0),
                 windows: ShownWindows::new(),
+                asked: AtomicBool::new(false),
             }
         }
 
@@ -72,16 +78,16 @@ mod kernel {
             if event.id == EventId(SESSION_ENDED) {
                 return Verdict::Fail(Step::EndedUnshown);
             }
-            if event.id == EventId(LAUNCH_PLACED) {
-                let isolated = usize::from(event.message == PLACED_ISOLATED);
-                self.before_screen
-                    .store(SHARED_SESSION_WINDOWS + isolated, Ordering::Release);
+            if event.id == EventId(STATUS_OPENED) {
+                if event.message != STATUS_ASKED || self.windows.count() == 0 {
+                    return Verdict::Fail(Step::StatusUnasked);
+                }
+                self.asked.store(true, Ordering::Release);
             }
             if let Some(window) = window_shown(event) {
                 let shown = self.windows.note(window);
-                let before = self.before_screen.load(Ordering::Acquire);
-                if before != 0 && shown > before {
-                    return Verdict::Pass("the program's screen is on the desktop");
+                if shown >= WINDOWS && self.asked.load(Ordering::Acquire) {
+                    return Verdict::Pass("the program's machine is on the desktop, asked for");
                 }
             }
             Verdict::Pending

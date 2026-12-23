@@ -153,6 +153,7 @@ pub mod mmu;
 pub mod msimux;
 pub mod percpu;
 pub mod platform;
+pub mod qemu_exit;
 pub mod quiesce;
 pub mod rate;
 pub mod sidechannel;

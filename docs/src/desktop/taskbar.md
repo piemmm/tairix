@@ -286,7 +286,7 @@ expression.
 bounds into the shared damage sink (`tairix_controls::damage`), in the *screen*
 coordinates its layout put it at. The bar's input sites then route what came
 back onto the surfaces those controls draw on, restated in each surface's own
-pixels: `track_hover` routes to the bar and to the readout, the capsule's
+pixels: `track_hover` routes to the bar and to the capsule's readout, the capsule's
 click path to the same two, the picker's cell hover to the picker's panel.
 Which surface a report belongs to is answered by the code that laid the control
 out, never guessed from geometry — and a reported rectangle that lands outside
@@ -625,6 +625,12 @@ and held to the room between the bar and the screen edge across from it, so a
 long report never runs back over the bar. A signal arriving or leaving beside
 the network signal moves its slot; the readout then closes rather than hang
 from where the signal was, and the pointer's next motion opens it again.
+
+What the pointer's rest opens never stands beside what a press opens. The two
+readouts and the window picker hang from the bar over the place its popups
+take, so they go as the library, the volume panel or the Wi-Fi panel opens, and
+no motion brings one back until it has closed. A menu takes the pointer from
+the bar altogether ([the grab](./menus.md#the-grab)), with the same result.
 
 A **secondary** press opens the network menu, one table
 (`network_menu::ROWS`):
@@ -981,7 +987,10 @@ pending transition into the wait the desktop was going to make anyway, and
 `TaskbarInput::tick` resolves it when that wait expires; an idle bar arms no
 timer at all. A dwell whose slot moved under it (the strip was re-pushed while
 it ran) opens nothing rather than showing the windows of whichever application
-now holds that index.
+now holds that index, and neither does one a popup of the bar's opened over.
+A surface of the desktop's own taking the pointer — a menu, a carried drag, the
+lock — closes the picker at once (`TaskbarInput::drop_picker`): the grace is
+for a pointer on its way there, and that one is not.
 
 ### The grid, and why no cell is unreachable
 

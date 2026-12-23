@@ -3521,6 +3521,9 @@ dependencies = [
 [[package]]
 name = "tairix-itest-finisher"
 version = "0.0.0"
+dependencies = [
+ "tairix-arch-api",
+]
 
 [[package]]
 name = "tairix-itest-gic"
@@ -10850,6 +10853,7 @@ dependencies = [
  "tairix-qemu",
  "tairix-raster",
  "tairix-reclaim",
+ "tairix-riscos-app",
  "tairix-riscos-arm",
  "tairix-riscos-basic",
  "tairix-riscos-font",

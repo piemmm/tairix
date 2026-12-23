@@ -15,9 +15,10 @@ use tairix_abi::wlan::{
     SecurityFamily, Ssid, WlanLink, WlanNetworkRecord, WlanState, WlanStatus,
 };
 use tairix_abi::Errno;
+use tairix_controls::damage::Repaint;
 use tairix_geometry::{Point, Rect, Scale};
 use tairix_icon::{IconArtwork, IconKind, NoArtwork};
-use tairix_input::{InputEvent, Key, Modifiers, NamedKey, PointerButton};
+use tairix_input::{InputEvent, Key, Modifiers, NamedKey, PointerButton, PointerFocus};
 use tairix_raster::{Color, Surface};
 use tairix_theme::Theme;
 
@@ -87,7 +88,7 @@ fn listing(state: &mut WifiState) -> &mut Vec<WlanNetworkRecord> {
     state.networks.as_mut().expect("the networks were read")
 }
 
-fn joined() -> WifiState {
+pub(crate) fn joined() -> WifiState {
     let mut home = network(b"home", SecurityClass::Wpa2Personal, 90);
     home.connected = true;
     home.known = true;
@@ -292,6 +293,50 @@ fn click(input: &mut TaskbarInput, bar: &mut Taskbar, at: Point) -> TaskbarRespo
 fn open_panel(bar: &mut Taskbar, input: &mut TaskbarInput) -> TaskbarResponse {
     let signal = bar.layout(Scale::ONE).notifications[0];
     click(input, bar, centre(signal))
+}
+
+/// The readout and the panel hang from the same signal, so one still up over
+/// the panel covers the networks it lists. A hand resting on the signal it
+/// just clicked never holds quite still: no motion under the open panel may
+/// bring the readout back.
+#[test]
+fn the_press_that_opens_the_panel_takes_the_readout_down_for_as_long_as_it_is_open() {
+    let mut bar = bar_with(Some(joined()));
+    let mut input = TaskbarInput::new();
+    let signal = centre(bar.layout(Scale::ONE).notifications[0]);
+    let nudged = Point::new(signal.x + 1, signal.y);
+    let rest = |input: &mut TaskbarInput, bar: &mut Taskbar, to: Point| {
+        let _ = input.handle(InputEvent::PointerMoved { to }, bar, Scale::ONE, 0);
+        bar.network_readout_layout(Scale::ONE).is_some()
+    };
+    assert!(rest(&mut input, &mut bar, signal), "the hover opens it");
+    let _ = bar.take_repaint();
+
+    let _ = input.handle(PRESS, &mut bar, Scale::ONE, 0);
+    assert!(bar.wifi().is_open());
+    assert!(bar.network_readout_layout(Scale::ONE).is_none());
+    assert_eq!(bar.take_repaint().network, Repaint::Whole);
+    assert!(!rest(&mut input, &mut bar, nudged), "a nudge while held");
+    let _ = input.handle(RELEASE, &mut bar, Scale::ONE, 0);
+    assert!(!rest(&mut input, &mut bar, signal), "a nudge once released");
+    input.set_pointer_focus(PointerFocus::Left, &mut bar, Scale::ONE);
+    input.set_pointer_focus(PointerFocus::Entered { at: signal }, &mut bar, Scale::ONE);
+    assert!(
+        bar.network_readout_layout(Scale::ONE).is_none(),
+        "an arrival"
+    );
+    assert!(
+        bar.take_repaint().network.is_clean(),
+        "nothing of the readout's was redrawn under the panel"
+    );
+
+    let _ = key(&mut input, &mut bar, Key::Named(NamedKey::Escape));
+    assert!(!bar.wifi().is_open());
+    assert!(
+        bar.network_readout_layout(Scale::ONE).is_none(),
+        "closing the panel is no gesture toward the signal"
+    );
+    assert!(rest(&mut input, &mut bar, nudged), "the next motion is");
 }
 
 #[test]
@@ -560,7 +605,7 @@ fn a_press_the_panel_closed_under_acts_on_no_release_after_it_reopens() {
     let _ = input.handle(PRESS, &mut bar, Scale::ONE, 0);
     let _ = key(&mut input, &mut bar, Key::Named(NamedKey::Escape));
     assert!(!bar.wifi().is_open());
-    assert_ne!(bar.open_wifi(), crate::wifi::Opened::No);
+    assert_ne!(bar.open_wifi(Scale::ONE), crate::wifi::Opened::No);
     let row = centre(bar.wifi_layout(Scale::ONE).expect("open").rows[1]);
     let _ = input.handle(
         InputEvent::PointerMoved { to: row },

@@ -109,13 +109,15 @@ step with. The plate is drawn in an **input-transparent** compositor window,
 so the tip that appears under the pointer cannot take the hover it exists to
 explain.
 
-Two things declare tips. An application declares them for its own client
+Applications and the desktop declare tips. An application declares them for its own client
 pixels, as above. The desktop declares them for **its own menu rows**: a row
 that cannot be chosen states why on dwell rather than in a caption beside its
 label, which is what used to make a plate as wide as its longest excuse
-([menus](./menus.md)). The two cannot collide — a declaration is keyed on
-either the compositor window presenting an application or the menu chain
-itself, never on a bare id both could mint.
+([menus](./menus.md)), and for the capture bar's parts. A declaration is keyed
+on whose it is, and is shown only while that is what is drawn under the
+pointer: a tip is drawn over everything, so an application's line never stands
+over a menu, a panel, a prompt or another window covering its own, and it goes
+as one opens there.
 
 See `plans/TOOLTIPS.md` and [the window manager](./wm.md).
 
