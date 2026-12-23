@@ -1,9 +1,10 @@
-//! Frames the stack hands on come back to the engine that built them.
+//! What a send is built in comes back for the next one.
 //!
 //! Every frame leaves its engine in a buffer the engine took from its own
 //! pool; queued, it is copied into the shared ring and its buffer is handed
-//! back, so a steady stream of segments is built in buffers the engine
-//! already holds rather than in ones it allocates and zeroes per segment.
+//! back. The batch that carried it, and the vector its frames sat in, go back
+//! to the stack's own spares. So a steady stream of segments is built in
+//! storage already held, rather than in storage allocated per segment.
 
 use core::net::{IpAddr, Ipv4Addr};
 
@@ -19,7 +20,6 @@ use tairix_fuzzseed::meter::{metered, Metered};
 use tairix_net::addr::Ecn;
 use tairix_net::arp::{ArpPacket, ARP_PACKET_LEN, OP_REQUEST};
 use tairix_net::iface::RandomSource;
-use tairix_net::stack::TxFrame;
 use tairix_net::tcp::{SeqNumber, TcpFlags, TcpOptions, TcpSegmentMeta};
 use tairix_netstack::{FrameService, LocalFrameService, Netstack, ServiceHint};
 
@@ -116,7 +116,8 @@ fn send(stack: &mut Netstack, fs: &mut impl FrameService, seq: u32, payload: &[u
         urgent: 0,
         options: TcpOptions::default(),
     };
-    let (_, built) = stack
+    let mut tx = stack.batch();
+    stack
         .send_tcp_on(
             eth0(),
             IpAddr::V4(OWN_V4),
@@ -126,18 +127,24 @@ fn send(stack: &mut Netstack, fs: &mut impl FrameService, seq: u32, payload: &[u
             None,
             Ecn::NotEct,
             at(2),
+            &mut tx,
         )
         .expect("sent");
-    let mut frames: Vec<TxFrame> = built.collect();
+    let [(tag, frames)] = tx.as_mut_slice() else {
+        panic!("one channel carries it");
+    };
+    assert_eq!(*tag, eth0());
     assert_eq!(frames.len(), 1, "the peer is known: one frame, no question");
-    stack.queue_tx(eth0(), fs, &mut frames).expect("queued");
+    stack.queue_tx(eth0(), fs, frames).expect("queued");
+    stack.recycle_batch(tx);
     fs.service().expect("the device takes it");
 }
 
 /// Regression: a frame handed on was dropped with its buffer, so the engine
-/// allocated and zeroed a fresh one for every segment it sent.
+/// allocated and zeroed a fresh one for every segment it sent; and each send
+/// built its batch, and the vector its frames sat in, afresh.
 #[test]
-fn a_steady_send_is_built_in_buffers_handed_back() {
+fn a_steady_send_allocates_nothing() {
     let mut stack = Netstack::new(
         Box::new(|| Box::new(FixedRandom) as Box<dyn RandomSource>),
         Box::new(|| Box::new(|| 0u32) as Box<dyn FnMut() -> u32>),
@@ -173,5 +180,5 @@ fn a_steady_send_is_built_in_buffers_handed_back() {
         seq += 1400;
     }
     let ((), metering) = metered(|| send(&mut stack, &mut fs, seq, &payload));
-    assert!(metering.largest < payload.len(), "{metering:?}");
+    assert_eq!(metering.allocations, 0, "{metering:?}");
 }

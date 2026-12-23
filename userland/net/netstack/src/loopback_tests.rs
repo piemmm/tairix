@@ -32,9 +32,9 @@ fn serve_tx(
 /// Queue a batch as the service's transmit path does, asserting none of it
 /// would leave the host.
 fn transmit(stack: &mut Netstack, batch: FrameBatch) {
-    for (name, frames) in batch {
+    for (name, mut frames) in batch {
         assert_eq!(name, LOOPBACK_NAME, "nothing leaves the host");
-        stack.queue_loopback(frames);
+        stack.queue_loopback(&mut frames);
     }
 }
 
@@ -304,7 +304,7 @@ fn the_loopback_queue_drops_and_counts_what_it_cannot_hold() {
         ..TxFrame::default()
     };
     let held = LOOPBACK_QUEUE_BYTES / (64 << 10);
-    stack.queue_loopback((0..=held).map(|_| frame()).collect());
+    stack.queue_loopback(&mut (0..=held).map(|_| frame()).collect());
     let lo = stack
         .counters_records(0, 8)
         .into_iter()

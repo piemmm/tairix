@@ -220,7 +220,7 @@ fn ms(n: u64) -> Duration64 {
 /// serialised frames.
 fn driver_drain(tcb: &mut Tcb, now: Duration64) -> Vec<Vec<u8>> {
     let mut frames = Vec::new();
-    tcb.poll_transmit(now, |out: OutSegment<'_>| {
+    tcb.poll_transmit(now, &mut Vec::new(), |out: OutSegment<'_>| {
         let mut buf = vec![0u8; MAX_HEADER_LEN + out.payload.len()];
         let n = tcp::write(DRIVER_PSEUDO, &out.meta, out.payload, &mut buf)
             .expect("a planned segment always serialises");
@@ -563,7 +563,7 @@ fn listener_drive_once(rng: &mut Prng) {
             let mut client = Tcb::connect(driver_config(), honest.port, LISTEN_PORT, 0x1234, now);
             for _ in 0..4 {
                 let mut frames = Vec::new();
-                client.poll_transmit(now, |out| {
+                client.poll_transmit(now, &mut Vec::new(), |out| {
                     let mut b = vec![0u8; MAX_HEADER_LEN + out.payload.len()];
                     let n = tcp::write(ps, &out.meta, out.payload, &mut b).expect("write");
                     b.truncate(n);

@@ -348,7 +348,7 @@ impl Listener {
             self.half_open[index].tcb.advance(now);
             self.half_open[index]
                 .tcb
-                .poll_transmit(now, |out| emit(peer, local, out));
+                .poll_transmit(now, &mut Vec::new(), |out| emit(peer, local, out));
             index += 1;
         }
     }
@@ -435,7 +435,7 @@ impl Listener {
         }
         self.half_open[index]
             .tcb
-            .poll_transmit(now, |out| emit(peer, out));
+            .poll_transmit(now, &mut Vec::new(), |out| emit(peer, out));
     }
 
     /// Handle a bare SYN: open a full-state half-open connection while the
@@ -468,7 +468,7 @@ impl Listener {
             };
             let mut tcb = Tcb::listen(config, self.local_port, peer.port, iss);
             tcb.on_segment(seg, Ecn::NotEct, now);
-            tcb.poll_transmit(now, |out| emit(peer, out));
+            tcb.poll_transmit(now, &mut Vec::new(), |out| emit(peer, out));
             self.half_open.push(HalfOpen {
                 peer,
                 local,
@@ -563,7 +563,7 @@ impl Listener {
         // Commit the resulting SYN-ACK (discarded — the cookie SYN-ACK was
         // already sent) so `snd_nxt` advances to `iss + 1` and the returning
         // ACK is acceptable.
-        tcb.poll_transmit(now, |_| true);
+        tcb.poll_transmit(now, &mut Vec::new(), |_| true);
         tcb.on_segment(seg, Ecn::NotEct, now);
         if tcb.is_established() {
             Some(tcb)

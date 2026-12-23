@@ -1131,8 +1131,9 @@ and `mcast` are: the caller feeds parsed inbound segments and explicit
 `close`/`abort`, with `recv` split as `peek` and `consume` for a consumer
 that takes bytes only once it has somewhere to put them, so the receive
 window stays shut until it does), drains outbound segments through a
-`poll_transmit`
-`emit` closure, fires timers with `advance`, and re-arms one one-shot
+`poll_transmit` `emit` closure, each payload copied into a scratch buffer
+the caller keeps between polls so a steady stream sends without
+allocating, fires timers with `advance`, and re-arms one one-shot
 timer from `next_deadline` (never a poll loop). The initial sequence
 number is a **caller-supplied CSPRNG draw** (§22): the engine generates
 no randomness itself, so it is deterministic and replayable — the

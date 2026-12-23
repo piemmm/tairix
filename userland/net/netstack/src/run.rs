@@ -1464,20 +1464,19 @@ mod program {
         secret: &CryptoCookieSecret,
         mut owed: Pumped,
     ) {
-        let mut batches = FrameBatch::new();
+        let mut batches = stack.batch();
         for round in 0..=CARRY_ROUNDS {
             for (iface, link) in core::mem::take(&mut owed.links) {
                 let at = now();
                 let change = stack.on_link_change(iface, link, at);
                 audit_bond_change(&change, PATH_CHANGED_ON_LINK_REPORT);
-                owed.elsewhere.extend(change.announcements);
+                stack.merge_batch(&mut owed.elsewhere, change.announcements);
                 let events = change.events.iter().map(|(iface, event)| (*iface, event));
                 dispatch_all(stack, sockets, secret, events, at, &mut owed.elsewhere);
             }
             if round == CARRY_ROUNDS || owed.elsewhere.is_empty() {
-                for (tag, mut frames) in owed.elsewhere.drain(..) {
-                    stack.drop_tx(tag, &mut frames);
-                }
+                stack.recycle_batch(core::mem::take(&mut owed.elsewhere));
+                stack.recycle_batch(batches);
                 return;
             }
             core::mem::swap(&mut batches, &mut owed.elsewhere);
@@ -1494,22 +1493,17 @@ mod program {
                     }
                 }
                 if !channel.carried.is_empty() {
-                    owed.absorb(pump_channel(
-                        stack,
-                        sockets,
-                        channel,
-                        secret,
-                        ServiceHint::default(),
-                    ));
+                    let pumped =
+                        pump_channel(stack, sockets, channel, secret, ServiceHint::default());
+                    owed.absorb(stack, pumped);
                 }
             }
-            for (tag, mut frames) in batches.drain(..) {
-                if tag == LOOPBACK_NAME {
+            for (tag, frames) in &mut batches {
+                if *tag == LOOPBACK_NAME {
                     stack.queue_loopback(frames);
-                } else {
-                    stack.drop_tx(tag, &mut frames);
                 }
             }
+            stack.clear_batch(&mut batches);
         }
     }
 
@@ -1546,9 +1540,9 @@ mod program {
         }
 
         /// Owe what `other` owes as well.
-        fn absorb(&mut self, other: Self) {
+        fn absorb(&mut self, stack: &mut Netstack, other: Self) {
             self.links.extend(other.links);
-            self.elsewhere.extend(other.elsewhere);
+            stack.merge_batch(&mut self.elsewhere, other.elsewhere);
         }
     }
 
@@ -1676,14 +1670,19 @@ mod program {
             );
         }
         let saw_event = !outcome.events.is_empty();
-        for (name, mut frames) in dispatch(stack, sockets, secret, &outcome, at) {
-            match stack.channel_for(name) {
-                _ if frames.is_empty() => {}
-                Some(target) if target == channel.iface => channel.carried.append(&mut frames),
-                Some(_) => pumped.elsewhere.push((name, frames)),
-                None => stack.drop_tx(name, &mut frames),
+        let mut answered = dispatch(stack, sockets, secret, &outcome, at);
+        for (name, frames) in &mut answered {
+            if frames.is_empty() {
+                continue;
+            }
+            match stack.channel_for(*name) {
+                Some(target) if target == channel.iface => channel.carried.append(frames),
+                // Left where it is, to leave by its own channel.
+                Some(_) => {}
+                None => stack.drop_tx(*name, frames),
             }
         }
+        stack.merge_batch(&mut pumped.elsewhere, answered);
         stack.reclaim_events(outcome.interface, outcome.events);
         saw_event
     }
@@ -1698,7 +1697,7 @@ mod program {
         outcome: &ServiceOutcome,
         at: Duration64,
     ) -> FrameBatch {
-        let mut tx = FrameBatch::new();
+        let mut tx = stack.batch();
         let events = outcome
             .events
             .iter()
@@ -1723,7 +1722,8 @@ mod program {
             withdrawn |= dispatch_event(stack, sockets, secret, interface, event, at, tx);
         }
         if withdrawn {
-            tx.extend(sockets.abort_unheld(stack, at).tx);
+            let aborted = sockets.abort_unheld(stack, at);
+            stack.merge_batch(tx, aborted.tx);
         }
     }
 
@@ -1804,7 +1804,7 @@ mod program {
                         events::SYN_COOKIES_ENGAGED_MESSAGE,
                     );
                 }
-                tx.extend(io.tx);
+                stack.merge_batch(tx, io.tx);
             }
             _ => {}
         }
@@ -1897,18 +1897,13 @@ mod program {
         {
             // A timer- or admin-driven pump was not woken by a notify, so
             // it knows nothing the driver has not already reported.
-            owed.absorb(pump_channel(
-                stack,
-                sockets,
-                channel,
-                secret,
-                ServiceHint::default(),
-            ));
+            let pumped = pump_channel(stack, sockets, channel, secret, ServiceHint::default());
+            owed.absorb(stack, pumped);
         }
         carry_out(stack, sockets, channels, secret, owed);
         // No pump speaks for an engine whose link is down, yet its lifetimes
         // and leases still run out.
-        let mut tx = FrameBatch::new();
+        let mut tx = stack.batch();
         let unlinked = stack.advance_unlinked(now);
         let events = unlinked.iter().map(|(iface, event)| (*iface, event));
         dispatch_all(stack, sockets, secret, events, now, &mut tx);

@@ -691,9 +691,10 @@ impl Scoreboard {
 }
 
 /// One segment the engine wants transmitted: the header metadata and the
-/// payload bytes (borrowed from the caller-visible `emit` scratch). The
-/// caller frames it (IP + Ethernet) and folds the checksum via
-/// [`crate::tcp::write`], which is the only place addresses enter.
+/// payload bytes (borrowed from the scratch the caller lent
+/// [`Tcb::poll_transmit`]). The caller frames it (IP + Ethernet) and folds the
+/// checksum via [`crate::tcp::write`], which is the only place addresses
+/// enter.
 pub struct OutSegment<'a> {
     /// The header to serialise.
     pub meta: TcpSegmentMeta,
@@ -2040,7 +2041,11 @@ impl Tcb {
     /// `false` to apply back-pressure (a busy device): the un-emitted
     /// segment is not committed and transmission resumes on the next poll.
     /// Returns the number of segments emitted.
-    pub fn poll_transmit<F>(&mut self, now: Duration64, mut emit: F) -> usize
+    ///
+    /// Each segment's payload is copied into `scratch`, which the caller
+    /// keeps from one poll to the next, so a steady stream builds its
+    /// segments without allocating.
+    pub fn poll_transmit<F>(&mut self, now: Duration64, scratch: &mut Vec<u8>, mut emit: F) -> usize
     where
         F: FnMut(OutSegment<'_>) -> bool,
     {
@@ -2078,7 +2083,7 @@ impl Tcb {
         }
 
         while let Some(plan) = self.plan_segment(now_ns) {
-            let (meta, payload) = self.build_segment(&plan, now_ns);
+            let meta = self.build_segment(&plan, now_ns, scratch);
             // A super-segment carries its per-segment MSS to the framer.
             let gso_size = match &plan {
                 Plan::Data { gso_size, .. } if *gso_size > 0 => Some(*gso_size),
@@ -2087,7 +2092,7 @@ impl Tcb {
             let ecn = self.segment_ecn(&plan);
             if !emit(OutSegment {
                 meta,
-                payload: &payload,
+                payload: scratch,
                 gso_size,
                 ecn,
             }) {
@@ -2206,7 +2211,8 @@ impl Tcb {
     }
 
     /// Materialise the header metadata and payload bytes for `plan`.
-    fn build_segment(&self, plan: &Plan, now_ns: u128) -> (TcpSegmentMeta, alloc::vec::Vec<u8>) {
+    fn build_segment(&self, plan: &Plan, now_ns: u128, payload: &mut Vec<u8>) -> TcpSegmentMeta {
+        payload.clear();
         let ts = Self::ts_now(now_ns).wrapping_add(self.config.timestamp_offset);
         match plan {
             Plan::Syn { with_ack } => {
@@ -2241,7 +2247,7 @@ impl Tcb {
                 // takes effect once both SYNs are exchanged).
                 let window = u16::try_from(self.receive_window().min(u32::from(u16::MAX)))
                     .unwrap_or(u16::MAX);
-                let meta = TcpSegmentMeta {
+                TcpSegmentMeta {
                     source_port: self.local_port,
                     destination_port: self.remote_port,
                     seq: self.iss,
@@ -2250,15 +2256,13 @@ impl Tcb {
                     window,
                     urgent: 0,
                     options,
-                };
-                (meta, alloc::vec::Vec::new())
+                }
             }
             Plan::Data {
                 len, fin, probe, ..
             } => {
                 let offset = self.snd_nxt.distance_from(self.send_data_start) as usize;
-                let payload: alloc::vec::Vec<u8> =
-                    self.tx.iter().skip(offset).take(*len).copied().collect();
+                self.copy_queued(offset, *len, payload);
                 let mut flags = TcpFlags::ACK | self.ecn_echo();
                 if *fin {
                     flags = flags | TcpFlags::FIN;
@@ -2274,7 +2278,7 @@ impl Tcb {
                 if self.ecn_send_cwr && !*probe && self.snd_nxt == self.snd_max {
                     flags = flags | TcpFlags::CWR;
                 }
-                let meta = TcpSegmentMeta {
+                TcpSegmentMeta {
                     source_port: self.local_port,
                     destination_port: self.remote_port,
                     seq: self.snd_nxt,
@@ -2283,18 +2287,16 @@ impl Tcb {
                     window: self.advertised_window(),
                     urgent: 0,
                     options: self.data_options(ts),
-                };
-                (meta, payload)
+                }
             }
             Plan::Retransmit { seq, len } => {
                 let offset = seq.distance_from(self.send_data_start) as usize;
-                let payload: alloc::vec::Vec<u8> =
-                    self.tx.iter().skip(offset).take(*len).copied().collect();
+                self.copy_queued(offset, *len, payload);
                 let mut flags = TcpFlags::ACK | self.ecn_echo();
                 if *len > 0 && offset + *len >= self.tx.len() {
                     flags = flags | TcpFlags::PSH;
                 }
-                let meta = TcpSegmentMeta {
+                TcpSegmentMeta {
                     source_port: self.local_port,
                     destination_port: self.remote_port,
                     seq: *seq,
@@ -2303,8 +2305,7 @@ impl Tcb {
                     window: self.advertised_window(),
                     urgent: 0,
                     options: self.data_options(ts),
-                };
-                (meta, payload)
+                }
             }
             Plan::Ack => self.bare_ack_segment(self.snd_nxt, ts),
             // A keepalive probe deliberately carries `snd_nxt - 1`: a
@@ -2318,8 +2319,8 @@ impl Tcb {
     /// A zero-length ACK carrying `seq`: the shared shape of a pure
     /// acknowledgement ([`Plan::Ack`]) and a keepalive probe
     /// ([`Plan::Keepalive`]), which differ only in the sequence number.
-    fn bare_ack_segment(&self, seq: SeqNumber, ts: u32) -> (TcpSegmentMeta, alloc::vec::Vec<u8>) {
-        let meta = TcpSegmentMeta {
+    fn bare_ack_segment(&self, seq: SeqNumber, ts: u32) -> TcpSegmentMeta {
+        TcpSegmentMeta {
             source_port: self.local_port,
             destination_port: self.remote_port,
             seq,
@@ -2328,8 +2329,21 @@ impl Tcb {
             window: self.advertised_window(),
             urgent: 0,
             options: self.data_options(ts),
-        };
-        (meta, alloc::vec::Vec::new())
+        }
+    }
+
+    /// Copy the `len` queued bytes from `offset` into `payload`, a whole
+    /// slice of the queue at a time.
+    fn copy_queued(&self, offset: usize, len: usize, payload: &mut Vec<u8>) {
+        let (front, back) = self.tx.as_slices();
+        let end = offset.saturating_add(len);
+        let split = front.len();
+        let in_front = front.get(offset.min(split)..end.min(split));
+        let in_back = back.get(
+            offset.saturating_sub(split).min(back.len())..end.saturating_sub(split).min(back.len()),
+        );
+        payload.extend_from_slice(in_front.unwrap_or_default());
+        payload.extend_from_slice(in_back.unwrap_or_default());
     }
 
     /// The ECE flag to set on an outbound ACK-bearing segment while a

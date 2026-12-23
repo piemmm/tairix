@@ -2193,7 +2193,7 @@ impl TcpSide {
         let stack = &mut self.stack;
         let peer = self.peer;
         let mut frames = Vec::new();
-        self.tcb.poll_transmit(now, |seg| {
+        self.tcb.poll_transmit(now, &mut Vec::new(), |seg| {
             // A momentary resolution/route miss parks the segment in the
             // engine, which emits it on resolution; treat it as sent.
             if let Ok(out) = stack.send_tcp_collect(peer, &seg.meta, seg.payload, seg.gso_size, now)

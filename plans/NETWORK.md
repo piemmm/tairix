@@ -957,7 +957,8 @@ the whole is too large for one change and each leaves the tree working.
   rate-limited challenge ACKs, delayed ACKs, and the RFC 9293 user
   timeout. It is deterministic like `neigh`/`mcast`: the ISN is a
   caller-supplied CSPRNG draw, `now` is explicit, output is drained via a
-  `poll_transmit(emit)` closure, and one timer re-arms from
+  `poll_transmit(scratch, emit)` closure (each payload copied into a scratch
+  the caller keeps), and one timer re-arms from
   `next_deadline`. Addresses never enter the TCB (the caller folds the
   pseudo-header checksum through `tcp::write`), so it is family-agnostic;
   every buffer + the reassembly set are capacity-bounded and fail closed.

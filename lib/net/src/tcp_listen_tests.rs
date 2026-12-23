@@ -71,7 +71,7 @@ fn ms(n: u64) -> Duration64 {
 /// Serialise every segment the client wants to send, under its pseudo-header.
 fn drain(tcb: &mut Tcb, peer: Peer, now: Duration64) -> Vec<Vec<u8>> {
     let mut frames = Vec::new();
-    tcb.poll_transmit(now, |out| {
+    tcb.poll_transmit(now, &mut Vec::new(), |out| {
         frames.push(serialise(peer, &out));
         true
     });
@@ -444,7 +444,7 @@ fn ipv6_handshake_completes() {
     };
     // client SYN
     let mut syn = Vec::new();
-    client.poll_transmit(now, |o| {
+    client.poll_transmit(now, &mut Vec::new(), |o| {
         syn = ser(&o);
         true
     });
@@ -460,7 +460,7 @@ fn ipv6_handshake_completes() {
         now,
     );
     let mut ack = Vec::new();
-    client.poll_transmit(now, |o| {
+    client.poll_transmit(now, &mut Vec::new(), |o| {
         ack = ser(&o);
         true
     });
@@ -629,7 +629,7 @@ fn a_link_local_peer_is_a_peer_of_its_own_link_only() {
     };
     let syn_of = |client: &mut Tcb| {
         let mut syn = Vec::new();
-        client.poll_transmit(now, |o| {
+        client.poll_transmit(now, &mut Vec::new(), |o| {
             syn = ser(&o);
             true
         });
@@ -666,7 +666,7 @@ fn a_link_local_peer_is_a_peer_of_its_own_link_only() {
         now,
     );
     let mut ack = Vec::new();
-    client.poll_transmit(now, |o| {
+    client.poll_transmit(now, &mut Vec::new(), |o| {
         ack = ser(&o);
         true
     });

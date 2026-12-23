@@ -318,7 +318,7 @@ fn a_frame_the_wire_held_back_is_not_carried_onto_the_next_opening() {
     // The stack's ring fills, then the bridge's, and the wire holds the last.
     sim.nic
         .inbox
-        .extend((0..2 * slots + 1).map(|_| frame(WPA2_BSSID)));
+        .extend(core::iter::repeat_with(|| frame(WPA2_BSSID)).take(2 * slots + 1));
     sim.service(&mut rings).unwrap();
     sim.service(&mut rings).unwrap();
     assert_eq!(sim.nic.inbox.len(), 1, "the wire holds one back");

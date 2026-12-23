@@ -36,6 +36,7 @@ use tairix_abi::reply::{decode_page_reply, decode_status_reply};
 use tairix_abi::{
     CapabilityId, CapabilitySummary, DriverError, Duration64, Errno, Origin, ProcId, TrustDomain,
 };
+use tairix_fuzzseed::meter::metered;
 use tairix_log::{Event, EventId, Level, Sink};
 use tairix_net::addr::{IpAddr, Ipv4Addr, Ipv6Addr};
 use tairix_net::icmp::IcmpErrorKind;
@@ -3461,7 +3462,7 @@ fn defence_counters_survive_a_listener_close() {
     let mut seen = 0u64;
     for _ in 0..8 {
         let mut segments = Vec::new();
-        client.poll_transmit(t(2), |seg| {
+        client.poll_transmit(t(2), &mut Vec::new(), |seg| {
             let mut buf = vec![0u8; 128 + seg.payload.len()];
             let pseudo = Pseudo::V4 {
                 source: V4_B,
@@ -4160,7 +4161,7 @@ impl PeerTcpNet {
         let Some(source) = stack.source_for(dest) else {
             return;
         };
-        tcb.poll_transmit(*now, |seg| {
+        tcb.poll_transmit(*now, &mut Vec::new(), |seg| {
             let mut out = StackOutput::default();
             if stack
                 .send_tcp(
@@ -4307,6 +4308,13 @@ fn stage_batch(fs: &mut LocalFrameService<'_, PeerTcpNet>, batch: &FrameBatch) {
     }
 }
 
+/// Stage `batch` as the service carries one, handing what it was built in
+/// back to the stack.
+fn carry(ns: &mut Netstack, fs: &mut LocalFrameService<'_, PeerTcpNet>, batch: FrameBatch) {
+    stage_batch(fs, &batch);
+    ns.recycle_batch(batch);
+}
+
 /// Pump the client interface for a bounded number of rounds at `now`,
 /// routing every engine event through the socket service (stream segments
 /// and datagrams alike), posting the stream events each round leaves owed to
@@ -4349,7 +4357,7 @@ fn pump_client_into(
             .service_interface(name("wan"), fs, now, ServiceHint::default())
             .expect("pump");
         let io = svc.advance_streams(ns, now);
-        stage_batch(fs, &io.tx);
+        carry(ns, fs, io.tx);
         for event in &outcome.events {
             match event {
                 StackEvent::UdpDatagram { .. } => {
@@ -4371,13 +4379,13 @@ fn pump_client_into(
                         now,
                         &secret,
                     );
-                    stage_batch(fs, &io.tx);
+                    carry(ns, fs, io.tx);
                 }
                 _ => {}
             }
         }
         let tx = svc.deliver_owed(ns, now, post);
-        stage_batch(fs, &tx);
+        carry(ns, fs, tx);
     }
     deliveries
 }
@@ -4665,6 +4673,51 @@ impl<'r> StreamFixture<'r> {
         )
         .err()
     }
+}
+
+/// Regression: a stream send copied each segment's payload out of its
+/// connection into a vector of its own and built its batch afresh, so a
+/// steady stream allocated for every segment it sent.
+#[test]
+fn a_steady_stream_send_allocates_nothing() {
+    let mut region = rings_region();
+    let mut fx = StreamFixture::new(&mut region);
+    let socket = fx.established_stream();
+    let payload = [0x5Au8; 512];
+    let mut request = [0u8; SocketRequest::MAX_WIRE_LEN];
+    let len = SocketRequest::Send {
+        socket,
+        dest: None,
+        interface: None,
+        payload: &payload,
+    }
+    .encode(&mut request)
+    .expect("encode request");
+    let sink = RecordingSink::new();
+    let mut entropy = || 0x1357_9BDFu32;
+    let mut response = [0u8; 64];
+    let mut send = |fx: &mut StreamFixture<'_>| {
+        fx.svc
+            .serve(
+                &mut fx.ns,
+                &fx.who,
+                &sink,
+                &mut entropy,
+                &request[..len],
+                &mut response,
+                fx.now,
+            )
+            .expect("send")
+    };
+    // The first sends size every buffer the stream's segments are built in.
+    for _ in 0..4 {
+        let reply = send(&mut fx);
+        carry(&mut fx.ns, &mut fx.fs, reply.tx);
+        fx.pump();
+    }
+    let (reply, metering) = metered(|| send(&mut fx));
+    assert_eq!(metering.allocations, 0, "{metering:?}");
+    assert!(!reply.tx.is_empty(), "the send went out");
 }
 
 #[test]
@@ -6923,18 +6976,18 @@ fn a_connection_keeps_to_the_bond_member_its_flow_selects() {
             urgent: 0,
             options: TcpOptions::default(),
         };
-        stack
-            .send_tcp_on(
-                name("bond0"),
-                IpAddr::V4(V4_A),
-                IpAddr::V4(V4_B),
-                &meta,
-                &[],
-                None,
-                Ecn::NotEct,
-                t(3),
-            )
-            .map(|(tag, _)| tag)
+        let mut tx = FrameBatch::new();
+        stack.send_tcp_on(
+            name("bond0"),
+            IpAddr::V4(V4_A),
+            IpAddr::V4(V4_B),
+            &meta,
+            &[],
+            None,
+            Ecn::NotEct,
+            t(3),
+            &mut tx,
+        )
     };
     let mut members = Vec::new();
     for port in 40_000..40_016 {

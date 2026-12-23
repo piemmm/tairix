@@ -33,7 +33,7 @@ fn ms(n: u64) -> Duration64 {
 /// A captured segment: its wire bytes under [`PSEUDO`].
 fn drain(tcb: &mut Tcb, now: Duration64) -> Vec<Vec<u8>> {
     let mut frames = Vec::new();
-    tcb.poll_transmit(now, |out| {
+    tcb.poll_transmit(now, &mut Vec::new(), |out| {
         let mut buf = vec![0u8; crate::tcp::MAX_HEADER_LEN + out.payload.len()];
         let n = crate::tcp::write(PSEUDO, &out.meta, out.payload, &mut buf)
             .expect("a planned segment always fits and serialises");
@@ -1031,7 +1031,7 @@ fn flags_of(frame: &[u8]) -> TcpFlags {
 /// asked be stamped on each ([`OutSegment::ecn`]).
 fn drain_ecn(tcb: &mut Tcb, now: Duration64) -> Vec<(Vec<u8>, Ecn)> {
     let mut out = Vec::new();
-    tcb.poll_transmit(now, |seg| {
+    tcb.poll_transmit(now, &mut Vec::new(), |seg| {
         let mut buf = vec![0u8; crate::tcp::MAX_HEADER_LEN + seg.payload.len()];
         let n = crate::tcp::write(PSEUDO, &seg.meta, seg.payload, &mut buf)
             .expect("a planned segment always fits and serialises");

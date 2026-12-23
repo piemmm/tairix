@@ -101,29 +101,15 @@ use tairix_net::addr::{zone_of, Ecn, IpAddr, Ipv4Addr};
 use tairix_net::checksum::ChecksumCheck;
 use tairix_net::checksum::Pseudo;
 use tairix_net::icmp::IcmpErrorKind;
-use tairix_net::stack::{EchoProbe, StackEvent, TxFrame};
+use tairix_net::stack::{EchoProbe, StackEvent};
 use tairix_net::tcp::conn::{ResetReason, State, Tcb, TcpConfig};
 use tairix_net::tcp::listen::{CookieSecret, ListenConfig, Listener, ListenerStats, Peer};
-use tairix_net::tcp::{TcpSegment, TcpSegmentMeta};
+use tairix_net::tcp::TcpSegment;
 use tairix_util::fallible::filled;
 
 use crate::events;
 use crate::iface::{FrameBatch, Netstack, PublishedLink};
 use crate::service::Caller;
-
-/// One outbound TCP segment drained from a connection: its header, its
-/// owned payload, the segmentation-offload super-segment size
-/// ([`OutSegment::gso_size`](tairix_net::tcp::conn::OutSegment::gso_size)) —
-/// `Some(mss)` for an over-size super-segment the device splits, `None`
-/// for an ordinary segment — and the IP-layer ECN codepoint
-/// ([`OutSegment::ecn`](tairix_net::tcp::conn::OutSegment::ecn)) the
-/// engine asks be stamped on the datagram (RFC 3168 §5).
-type OutSeg = (TcpSegmentMeta, Vec<u8>, Option<u16>, Ecn);
-
-/// An [`OutSeg`] tagged with the peer it must be routed to — the shape a
-/// listener's `advance` yields (each retransmitted SYN-ACK may be destined
-/// for a different peer).
-type PeerOutSeg = (Peer, IpAddr, TcpSegmentMeta, Vec<u8>, Option<u16>, Ecn);
 
 /// Largest number of multicast groups one socket may join at once.
 pub const MAX_GROUPS_PER_SOCKET: usize = 16;
@@ -538,6 +524,9 @@ pub struct SocketService {
     owed: Vec<SocketId>,
     /// A delivery pass's payload and frame buffers, kept between passes.
     delivery_scratch: Vec<u8>,
+    /// The payload of the segment a connection is handing over, kept between
+    /// segments.
+    segment: Vec<u8>,
     /// The link epoch every member socket was last marked behind for.
     links_seen: u64,
     /// Connection-defence totals of listeners that have since closed,
@@ -577,6 +566,7 @@ impl SocketService {
             behind: Vec::new(),
             owed: Vec::new(),
             delivery_scratch: Vec::new(),
+            segment: Vec::new(),
             links_seen: 0,
             retired_defence: ListenerStats::default(),
             starved: false,
@@ -1220,7 +1210,7 @@ impl SocketService {
         response: &mut [u8],
     ) -> Result<SocketReply, Errno> {
         let index = self.owned_index(owner, socket)?;
-        let mut tx = FrameBatch::new();
+        let mut tx = interfaces.batch();
         if matches!(self.sockets[index].proto, Proto::Stream(Some(_))) {
             self.release_holder(index, Holder::Closed);
             if let Proto::Stream(Some(conn)) = &mut self.sockets[index].proto {
@@ -1230,7 +1220,7 @@ impl SocketService {
             // The connection lingers until teardown completes (the FIN is
             // retransmitted and TIME-WAIT observed in the background); it
             // is reaped once fully closed.
-            tx = self.pump_stream(interfaces, index, now);
+            self.pump_stream(interfaces, index, now, &mut tx);
             self.reap_if_done(index);
         } else if matches!(self.sockets[index].proto, Proto::Listen(_)) {
             // Closing a listener drops it and abandons every connection it
@@ -1264,7 +1254,8 @@ impl SocketService {
             };
             for group in &groups {
                 let ip = ip_from_parts(family, *group);
-                tx.extend(interfaces.leave_multicast_all(ip, now));
+                let left = interfaces.leave_multicast_all(ip, now);
+                interfaces.merge_batch(&mut tx, left);
             }
             self.remove_at(index);
         }
@@ -1312,11 +1303,11 @@ impl SocketService {
             Proto::Datagram(_) | Proto::Echo(_) | Proto::Watch(_) => return Err(Errno::OutOfRange),
         }
         let discarded = self.settle_stream(index);
-        let tx = if how.closes_write() || discarded {
-            self.pump_stream(interfaces, index, now)
-        } else {
-            FrameBatch::new()
-        };
+        let mut tx = FrameBatch::new();
+        if how.closes_write() || discarded {
+            tx = interfaces.batch();
+            self.pump_stream(interfaces, index, now, &mut tx);
+        }
         let len = status_reply(response)?.len;
         Ok(SocketReply {
             len,
@@ -1672,9 +1663,9 @@ impl SocketService {
         })));
         self.index_entry(index);
         self.reaccount(index);
-        // The SYN leaves through the one drain-and-route path every other
-        // stream segment takes.
-        let tx = self.pump_stream(interfaces, index, now);
+        // The SYN leaves by the path every other stream segment takes.
+        let mut tx = interfaces.batch();
+        self.pump_stream(interfaces, index, now, &mut tx);
         let len = status_reply(response)?.len;
         Ok(SocketReply {
             len,
@@ -1704,7 +1695,8 @@ impl SocketService {
             },
             _ => return Err(Errno::NotConnected),
         };
-        let tx = self.pump_stream(interfaces, index, now);
+        let mut tx = interfaces.batch();
+        self.pump_stream(interfaces, index, now, &mut tx);
         let accepted = u32::try_from(accepted).unwrap_or(u32::MAX);
         let len = encode_send_reply(Ok(accepted), response)?;
         Ok(SocketReply {
@@ -1714,42 +1706,48 @@ impl SocketService {
         })
     }
 
-    /// Drain a connected stream's outbound segments through its bound
-    /// interface, returning the frames tagged by the channel they leave by.
+    /// Send a connected stream's outbound segments through its bound
+    /// interface, adding their frames to `tx` tagged by the channel they
+    /// leave by. Each is built as the connection hands it over, from the
+    /// connection's own bytes.
     fn pump_stream(
         &mut self,
         interfaces: &mut Netstack,
         index: usize,
         now: Duration64,
-    ) -> FrameBatch {
-        let entry = &self.sockets[index];
+        tx: &mut FrameBatch,
+    ) {
+        let Self {
+            sockets, segment, ..
+        } = self;
+        let entry = &mut sockets[index];
         let source = ip_from_parts(entry.family, entry.local_addr);
-        let (iface, dest) = match &entry.proto {
-            Proto::Stream(Some(conn)) => (conn.iface, ip_of(conn.peer)),
-            _ => return FrameBatch::new(),
+        let Proto::Stream(Some(conn)) = &mut entry.proto else {
+            return;
         };
-        let mut segs = Vec::new();
-        if let Proto::Stream(Some(conn)) = &mut self.sockets[index].proto {
-            segs = drain_segments(&mut conn.tcb, now);
-        }
-        let mut tx = FrameBatch::new();
+        let (iface, dest) = (conn.iface, ip_of(conn.peer));
         let mut unheld = false;
-        for (meta, payload, gso_size, ecn) in &segs {
-            match interfaces.send_tcp_on(iface, source, dest, meta, payload, *gso_size, *ecn, now) {
-                Ok((tag, sent)) => push_tagged(&mut tx, tag, sent),
-                Err(Errno::AddressUnavailable) => unheld = true,
-                Err(_) => {}
-            }
-        }
+        conn.tcb.poll_transmit(now, segment, |out| {
+            let sent = interfaces.send_tcp_on(
+                iface,
+                source,
+                dest,
+                &out.meta,
+                out.payload,
+                out.gso_size,
+                out.ecn,
+                now,
+                tx,
+            );
+            unheld |= sent == Err(Errno::AddressUnavailable);
+            true
+        });
         // An address the interface let go is never held again by this
         // connection: it ends now rather than when its retransmissions lapse.
         if unheld {
-            if let Proto::Stream(Some(conn)) = &mut self.sockets[index].proto {
-                conn.tcb.abort(now);
-            }
+            conn.tcb.abort(now);
             self.settle_stream(index);
         }
-        tx
     }
 
     /// Feed one inbound TCP segment (already checksum-verified by the
@@ -1801,7 +1799,8 @@ impl SocketService {
                 conn.tcb.on_segment(&seg, ecn, now);
             }
             self.settle_stream(index);
-            let tx = self.pump_stream(interfaces, index, now);
+            let mut tx = interfaces.batch();
+            self.pump_stream(interfaces, index, now, &mut tx);
             self.reap_if_done(index);
             #[cfg(test)]
             self.assert_indices_agree();
@@ -1840,66 +1839,72 @@ impl SocketService {
         now: Duration64,
         secret: &dyn CookieSecret,
     ) -> StreamIo {
-        let mut emitted: Vec<OutSeg> = Vec::new();
-        let mut cookies_engaged = false;
+        let mut io = StreamIo {
+            tx: interfaces.batch(),
+            ..StreamIo::default()
+        };
         if let Proto::Listen(listening) = &mut self.sockets[lindex].proto {
             let listener = &mut listening.listener;
             let before = listener.stats().cookies_sent;
+            // A peer with no way home is sent nothing: the listener is
+            // passive, and `advance` retransmits a SYN-ACK that was lost.
+            let mut egress = None;
             listener.on_segment(destination, peer, seg, now, secret, |_peer, out| {
-                emitted.push((out.meta, out.payload.to_vec(), out.gso_size, out.ecn));
+                let route = *egress.get_or_insert_with(|| {
+                    interfaces
+                        .egress_mss_for(peer.addr, peer.link, now)
+                        .ok()
+                        .map(|(iface, _mss)| iface)
+                });
+                if let Some(iface) = route {
+                    let _ = interfaces.send_tcp_on(
+                        iface,
+                        destination,
+                        peer.addr,
+                        &out.meta,
+                        out.payload,
+                        out.gso_size,
+                        out.ecn,
+                        now,
+                        &mut io.tx,
+                    );
+                }
                 true
             });
-            cookies_engaged = before == 0 && listener.stats().cookies_sent > 0;
+            io.cookies_engaged = before == 0 && listener.stats().cookies_sent > 0;
         }
-        let mut io = StreamIo {
-            cookies_engaged,
-            ..StreamIo::default()
-        };
-        io.tx.extend(route_segments_to(
-            interfaces,
-            peer,
-            destination,
-            &emitted,
-            now,
-        ));
         self.drain_listener_accepts(interfaces, lindex, now);
         io
     }
 
     /// Advance a listener's timers (retransmit owed SYN-ACKs, expire stale
-    /// half-open handshakes), routing each retransmitted segment back to
-    /// its peer.
+    /// half-open handshakes), sending each retransmitted segment back to its
+    /// peer into `tx`.
     fn advance_listener(
         &mut self,
         interfaces: &mut Netstack,
         lindex: usize,
         now: Duration64,
-    ) -> FrameBatch {
-        let mut emitted: Vec<PeerOutSeg> = Vec::new();
+        tx: &mut FrameBatch,
+    ) {
         if let Proto::Listen(listening) = &mut self.sockets[lindex].proto {
             listening.listener.advance(now, |peer, local, out| {
-                emitted.push((
-                    peer,
-                    local,
-                    out.meta,
-                    out.payload.to_vec(),
-                    out.gso_size,
-                    out.ecn,
-                ));
+                if let Ok((iface, _mss)) = interfaces.egress_mss_for(peer.addr, peer.link, now) {
+                    let _ = interfaces.send_tcp_on(
+                        iface,
+                        local,
+                        peer.addr,
+                        &out.meta,
+                        out.payload,
+                        out.gso_size,
+                        out.ecn,
+                        now,
+                        tx,
+                    );
+                }
                 true
             });
         }
-        let mut tx = FrameBatch::new();
-        for (peer, local, meta, payload, gso_size, ecn) in &emitted {
-            if let Ok((iface, _mss)) = interfaces.egress_mss_for(peer.addr, peer.link, now) {
-                if let Ok((tag, sent)) = interfaces.send_tcp_on(
-                    iface, *local, peer.addr, meta, payload, *gso_size, *ecn, now,
-                ) {
-                    push_tagged(&mut tx, tag, sent);
-                }
-            }
-        }
-        tx
     }
 
     /// Drain every connection the listener at `lindex` has completed into a
@@ -2009,7 +2014,10 @@ impl SocketService {
     /// Fully-closed client-closed connections are reaped.
     #[must_use]
     pub fn advance_streams(&mut self, interfaces: &mut Netstack, now: Duration64) -> StreamIo {
-        let mut io = StreamIo::default();
+        let mut io = StreamIo {
+            tx: interfaces.batch(),
+            ..StreamIo::default()
+        };
         let mut i = 0;
         while i < self.sockets.len() {
             match &self.sockets[i].proto {
@@ -2018,14 +2026,14 @@ impl SocketService {
                         conn.tcb.advance(now);
                     }
                     self.settle_stream(i);
-                    io.tx.extend(self.pump_stream(interfaces, i, now));
+                    self.pump_stream(interfaces, i, now, &mut io.tx);
                     if self.reap_if_done(i) {
                         // A reap swap-removed this slot; re-examine it.
                         continue;
                     }
                 }
                 Proto::Listen(_) => {
-                    io.tx.extend(self.advance_listener(interfaces, i, now));
+                    self.advance_listener(interfaces, i, now, &mut io.tx);
                     self.drain_listener_accepts(interfaces, i, now);
                 }
                 // A datagram socket, an echo socket, an unconnected stream
@@ -2045,7 +2053,10 @@ impl SocketService {
     /// the retransmissions time out.
     #[must_use]
     pub fn abort_unheld(&mut self, interfaces: &mut Netstack, now: Duration64) -> StreamIo {
-        let mut io = StreamIo::default();
+        let mut io = StreamIo {
+            tx: interfaces.batch(),
+            ..StreamIo::default()
+        };
         let mut i = 0;
         while i < self.sockets.len() {
             let entry = &self.sockets[i];
@@ -2057,7 +2068,7 @@ impl SocketService {
                     conn.tcb.abort(now);
                 }
                 self.settle_stream(i);
-                io.tx.extend(self.pump_stream(interfaces, i, now));
+                self.pump_stream(interfaces, i, now, &mut io.tx);
                 if self.reap_if_done(i) {
                     // A reap swap-removed this slot; re-examine it.
                     continue;
@@ -2144,10 +2155,10 @@ impl SocketService {
         now: Duration64,
         post: &mut Post<'_>,
     ) -> FrameBatch {
-        let mut tx = FrameBatch::default();
         if self.owed.is_empty() {
-            return tx;
+            return FrameBatch::new();
         }
+        let mut tx = interfaces.batch();
         let mut scratch = core::mem::take(&mut self.delivery_scratch);
         if scratch.is_empty() {
             // Nothing is taken without it, so a pass refused memory leaves
@@ -2167,7 +2178,7 @@ impl SocketService {
             };
             let (paid, took) = self.pay_one(index, payload, frame, post);
             if took {
-                tx.extend(self.pump_stream(interfaces, index, now));
+                self.pump_stream(interfaces, index, now, &mut tx);
             }
             match paid {
                 Paid::InFull => self.unlist(index),
@@ -2517,7 +2528,8 @@ impl SocketService {
             {
                 continue;
             }
-            tx.extend(self.abandon_at(interfaces, position, now));
+            let abandoned = self.abandon_at(interfaces, position, now);
+            interfaces.merge_batch(&mut tx, abandoned);
         }
         interfaces.publish_datagram_ports(broadcast_consumer_ports(&self.sockets));
         #[cfg(test)]
@@ -2538,7 +2550,8 @@ impl SocketService {
         match &mut self.sockets[position].proto {
             Proto::Datagram(dg) => {
                 for group in core::mem::take(&mut dg.groups) {
-                    tx.extend(interfaces.leave_multicast_all(ip_from_parts(family, group), now));
+                    let left = interfaces.leave_multicast_all(ip_from_parts(family, group), now);
+                    interfaces.merge_batch(&mut tx, left);
                 }
             }
             Proto::Stream(Some(_)) => {
@@ -2546,7 +2559,7 @@ impl SocketService {
                 if let Proto::Stream(Some(conn)) = &mut self.sockets[position].proto {
                     conn.tcb.abort(now);
                 }
-                tx = self.pump_stream(interfaces, position, now);
+                self.pump_stream(interfaces, position, now, &mut tx);
             }
             Proto::Listen(listening) => {
                 self.retired_defence =
@@ -3008,12 +3021,8 @@ impl SocketService {
     /// pass ends here in the test build.
     #[cfg(test)]
     fn assert_indices_agree(&self) {
-        use alloc::collections::BTreeMap;
-
         assert_eq!(self.by_id.len(), self.sockets.len(), "by_id row count");
         let mut conns = 0usize;
-        let mut ports: BTreeMap<PortKey, PortSlot> = BTreeMap::new();
-        let mut owners: BTreeMap<ProcId, OwnerUsage> = BTreeMap::new();
         let mut total = 0u64;
         for (index, entry) in self.sockets.iter().enumerate() {
             assert_eq!(self.by_id.get(&entry.id), Some(&index), "by_id row");
@@ -3024,21 +3033,14 @@ impl SocketService {
                 entry.id
             );
             total = total.saturating_add(charge);
-            let usage = owners.entry(entry.owner).or_default();
-            usage.sockets += 1;
-            usage.bytes += charge;
-            let conn = self.conn_key_at(index);
-            if let Some(key) = conn {
+            assert!(self.owned.contains_key(&entry.owner), "owner row");
+            if let Some(key) = self.conn_key_at(index) {
                 assert_eq!(self.by_conn.get(&key), Some(&entry.id), "by_conn row");
                 conns += 1;
             }
             if entry.local_port != 0 {
-                let slot = ports.entry((entry.family, entry.local_port)).or_default();
-                slot.holders += 1;
-                if conn.is_none() {
-                    assert!(slot.demux.is_none(), "two binders on one port");
-                    slot.demux = Some(entry.id);
-                }
+                let key = (entry.family, entry.local_port);
+                assert!(self.by_port.contains_key(&key), "port {key:?} row");
             }
         }
         assert_eq!(self.by_conn.len(), conns, "by_conn row count");
@@ -3055,15 +3057,34 @@ impl SocketService {
             }
         }
         assert_eq!(self.watched.len(), watches, "watched row count");
-        assert_eq!(self.by_port.len(), ports.len(), "by_port row count");
-        for (key, want) in ports {
-            let got = self.by_port.get(&key).expect("indexed port");
+        // Every socket's rows exist (above); each row holds exactly what its
+        // sockets add up to, and at least one, so the rows are the sockets'.
+        for (&key, got) in &self.by_port {
+            let mut want = PortSlot::default();
+            for (index, entry) in self.sockets.iter().enumerate() {
+                if (entry.family, entry.local_port) != key {
+                    continue;
+                }
+                want.holders += 1;
+                if self.conn_key_at(index).is_none() {
+                    assert!(want.demux.is_none(), "two binders on one port");
+                    want.demux = Some(entry.id);
+                }
+            }
+            assert!(want.holders > 0, "port {key:?} row holds no socket");
             assert_eq!(got.holders, want.holders, "port {key:?} holders");
             assert_eq!(got.demux, want.demux, "port {key:?} demux");
         }
-        assert_eq!(self.owned.len(), owners.len(), "owned row count");
-        for (who, want) in owners {
-            assert_eq!(self.owned.get(&who), Some(&want), "owner usage");
+        for (who, got) in &self.owned {
+            let mut want = OwnerUsage::default();
+            for (index, entry) in self.sockets.iter().enumerate() {
+                if entry.owner == *who {
+                    want.sockets += 1;
+                    want.bytes += self.committed_of(index);
+                }
+            }
+            assert!(want.sockets > 0, "owner row holds no socket");
+            assert_eq!(got, &want, "owner usage");
         }
         assert_eq!(self.bytes_total, total, "stack byte total");
         self.assert_queues_agree();
@@ -3340,59 +3361,6 @@ impl SocketService {
                 return id;
             }
         }
-    }
-}
-
-/// Drain every segment a connection's TCB wants transmitted into owned
-/// `(header, payload)` pairs, so the engine's `send_tcp` can be called
-/// without holding a borrow of the socket table across it.
-fn drain_segments(tcb: &mut Tcb, now: Duration64) -> Vec<OutSeg> {
-    let mut segs = Vec::new();
-    tcb.poll_transmit(now, |out| {
-        segs.push((out.meta, out.payload.to_vec(), out.gso_size, out.ecn));
-        true
-    });
-    segs
-}
-
-/// Route a batch of listener-emitted `(header, payload)` segments to a
-/// single peer — out its link when it has one, else the interface that
-/// reaches it — and return the produced frames tagged by that interface's
-/// alias. An empty batch, or a peer with no way home, yields nothing (the
-/// listener is passive; a lost SYN-ACK is retransmitted by `advance`).
-fn route_segments_to(
-    interfaces: &mut Netstack,
-    peer: Peer,
-    local: IpAddr,
-    segs: &[OutSeg],
-    now: Duration64,
-) -> FrameBatch {
-    if segs.is_empty() {
-        return FrameBatch::new();
-    }
-    let Ok((iface, _mss)) = interfaces.egress_mss_for(peer.addr, peer.link, now) else {
-        return FrameBatch::new();
-    };
-    let mut tx = FrameBatch::new();
-    for (meta, payload, gso_size, ecn) in segs {
-        if let Ok((tag, sent)) =
-            interfaces.send_tcp_on(iface, local, peer.addr, meta, payload, *gso_size, *ecn, now)
-        {
-            push_tagged(&mut tx, tag, sent);
-        }
-    }
-    tx
-}
-
-/// Add `frames` to `tx` under `tag`, beside any already bound there.
-fn push_tagged(tx: &mut FrameBatch, tag: [u8; IF_NAME_LEN], frames: impl Iterator<Item = TxFrame>) {
-    if let Some((_, batch)) = tx.iter_mut().find(|(bound, _)| *bound == tag) {
-        batch.extend(frames);
-        return;
-    }
-    let batch: Vec<TxFrame> = frames.collect();
-    if !batch.is_empty() {
-        tx.push((tag, batch));
     }
 }
 

@@ -4729,7 +4729,7 @@ fn drive_tcp_egress(
     let Some(source) = stack.source_for(dest) else {
         return;
     };
-    tcb.poll_transmit(now, |seg| {
+    tcb.poll_transmit(now, &mut Vec::new(), |seg| {
         let mut out = StackOutput::default();
         match stack.send_tcp(
             source,

@@ -34,7 +34,10 @@ endpoints — the service does no work and consumes no CPU.
   replies are queued and flushed in the same pass. A pass takes at most a
   ring's worth from each receive ring (`FrameRing::take_pass`): the driver
   fills them concurrently, so a flood would otherwise hold the loop on one
-  interface.
+  interface. A steady send allocates nothing: each segment is built as its
+  connection hands it over, into scratch the socket service keeps, and the
+  batch it travels in (`Netstack::batch`) goes back to the stack's spares
+  once carried (`Netstack::recycle_batch`).
 - **Event-driven only.** The `Run` binary binds the reserved
   `NETSTACK_ENDPOINT` (requires `CAP_IPC_BIND_PRIVILEGED`) and parks
   on a wait set; the engines' earliest `next_deadline` arms the

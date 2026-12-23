@@ -80,6 +80,10 @@ enum BondRole {
 /// ([`Netstack::originate`], the multicast join/leave paths) returns.
 pub type FrameBatch = Vec<([u8; IF_NAME_LEN], Vec<TxFrame>)>;
 
+/// Spare frame batches a [`Netstack`] keeps: a send's own and the one
+/// carrying it are all a steady stream of sends holds at once.
+const SPARE_BATCHES: usize = 2;
+
 /// The loopback interface's name.
 pub const LOOPBACK_NAME: [u8; IF_NAME_LEN] = {
     let mut name = [0u8; IF_NAME_LEN];
@@ -743,6 +747,12 @@ pub struct Netstack {
     /// The events vector the last dispatched pump handed back, emptied, for
     /// the next pump to fill.
     spare_events: Vec<StackEvent>,
+    /// Emptied frame batches that carried batches gave back, so a steady
+    /// stream of sends builds its batches without allocating.
+    spare_batches: Vec<FrameBatch>,
+    /// Emptied frame vectors those batches' entries held, kept for the same
+    /// reason.
+    spare_frames: Vec<Vec<TxFrame>>,
     /// Injected source of RFC 8981 temporary-address randomness (see
     /// [`RandomFactory`]). Each managed [`Stack`] draws a fresh
     /// source from it at construction.
@@ -810,6 +820,8 @@ impl Netstack {
             scratch: Vec::new(),
             out: StackOutput::default(),
             spare_events: Vec::new(),
+            spare_batches: Vec::new(),
+            spare_frames: Vec::new(),
             random_factory,
             dhcp_rng_factory,
             mcast_scratch: Vec::new(),
@@ -1415,7 +1427,7 @@ impl Netstack {
             IpAddr::V4(v4) => v4.is_multicast(),
             IpAddr::V6(v6) => v6.is_multicast(),
         };
-        let mut batches: FrameBatch = Vec::new();
+        let mut batches = self.batch();
         // Remember the most specific refusal so a genuine "too large"
         // (actionable) is surfaced rather than masked as "unreachable".
         let mut deferred: Option<Errno> = None;
@@ -1423,6 +1435,7 @@ impl Netstack {
             interfaces,
             out,
             peer_hash_key,
+            spare_frames,
             ..
         } = self;
         let peer_hash_key = *peer_hash_key;
@@ -1432,19 +1445,19 @@ impl Netstack {
                 .send_datagram(dest, source_port, destination_port, payload, now, out)
             {
                 Ok(()) => {
-                    let frames = core::mem::take(&mut out.frames);
                     // A bond tags its egress by the member the flow selects
                     // (so the caller routes it onto a real channel); a plain
                     // interface tags by its own alias. A bond with no
                     // eligible member drops the frames (fail closed).
                     let flow = || flow_of(peer_hash_key, dest, source_port, destination_port);
                     if let Some(tag) = egress_tag(&iface.role, iface.name, flow) {
-                        batches.push((tag, frames));
+                        batches.push((tag, take_frames(out, spare_frames)));
                         if !multicast {
                             // One link carries a unicast datagram; stop.
                             break;
                         }
                     } else {
+                        unsent(&mut iface.stack, &mut out.frames);
                         deferred = deferred.or(Some(Errno::NetworkUnreachable));
                     }
                 }
@@ -1456,6 +1469,7 @@ impl Netstack {
             }
         }
         if batches.is_empty() {
+            self.recycle_batch(batches);
             return Err(deferred.unwrap_or(Errno::NetworkUnreachable));
         }
         Ok(batches)
@@ -1487,22 +1501,25 @@ impl Netstack {
             None => self.default_zone(probe.dest, now)?,
         };
         let mut deferred: Option<Errno> = None;
+        let mut batch = self.batch();
         let Self {
             interfaces,
             out,
             peer_hash_key,
+            spare_frames,
             ..
         } = self;
         let peer_hash_key = *peer_hash_key;
         for iface in interfaces.iter_mut().filter(|iface| reaches(iface, zone)) {
             match iface.stack.send_echo_request(probe, now, out) {
                 Ok(()) => {
-                    let frames = core::mem::take(&mut out.frames);
                     let flow =
                         || flow_of(peer_hash_key, probe.dest, probe.identifier, probe.sequence);
                     if let Some(tag) = egress_tag(&iface.role, iface.name, flow) {
-                        return Ok(alloc::vec![(tag, frames)]);
+                        batch.push((tag, take_frames(out, spare_frames)));
+                        return Ok(batch);
                     }
+                    unsent(&mut iface.stack, &mut out.frames);
                     deferred = deferred.or(Some(Errno::NetworkUnreachable));
                 }
                 Err(SendError::TooLarge) => deferred = Some(Errno::MessageTooLarge),
@@ -1512,12 +1529,14 @@ impl Netstack {
                 Err(_) => deferred = deferred.or(Some(Errno::NetworkUnreachable)),
             }
         }
+        self.recycle_batch(batch);
         Err(deferred.unwrap_or(Errno::NetworkUnreachable))
     }
 
     /// Originate one TCP segment from `source` out the interface named
-    /// `name`, answering its frames tagged by the channel they leave by: the
-    /// interface itself, or the bond member the connection's flow selects.
+    /// `name`, adding its frames to `tx` tagged by the channel they leave by,
+    /// and answering that channel: the interface itself, or the bond member
+    /// the connection's flow selects.
     ///
     /// A connected stream is bound to one egress interface and one local
     /// address for its life (chosen by [`egress_mss_for`](Self::egress_mss_for)
@@ -1547,12 +1566,14 @@ impl Netstack {
         gso_size: Option<u16>,
         ecn: Ecn,
         now: Duration64,
-    ) -> Result<([u8; IF_NAME_LEN], alloc::vec::Drain<'_, TxFrame>), Errno> {
+        tx: &mut FrameBatch,
+    ) -> Result<[u8; IF_NAME_LEN], Errno> {
         let index = self.find(name).ok_or(Errno::NotFound)?;
         let Self {
             interfaces,
             out,
             peer_hash_key,
+            spare_frames,
             ..
         } = self;
         let iface = &mut interfaces[index];
@@ -1569,7 +1590,10 @@ impl Netstack {
             .stack
             .send_tcp(source, dest, meta, payload, gso_size, ecn, now, out)
         {
-            Ok(()) => Ok((tag, out.frames.drain(..))),
+            Ok(()) => {
+                tag_frames(tx, tag, out.frames.drain(..), spare_frames);
+                Ok(tag)
+            }
             Err(SendError::TooLarge) => Err(Errno::MessageTooLarge),
             Err(SendError::NoSourceAddress) => Err(Errno::AddressUnavailable),
             Err(SendError::SourceTentative) => Err(Errno::WouldBlock),
@@ -1737,8 +1761,8 @@ impl Netstack {
     }
 
     /// Queue frames sent on the loopback interface for its next pass.
-    pub fn queue_loopback(&mut self, frames: Vec<TxFrame>) {
-        for frame in frames {
+    pub fn queue_loopback(&mut self, frames: &mut Vec<TxFrame>) {
+        for frame in frames.drain(..) {
             self.loopback.push(frame.bytes);
         }
     }
@@ -1874,21 +1898,24 @@ impl Netstack {
     /// frames tagged by alias. Members stay silent: their engines are not
     /// driven while enrolled.
     fn report_memberships(&mut self, now: Duration64) -> FrameBatch {
-        let mut batches = FrameBatch::new();
+        let mut batches = self.batch();
         let Self {
-            interfaces, out, ..
+            interfaces,
+            out,
+            spare_frames,
+            ..
         } = self;
         for iface in interfaces.iter_mut() {
             if matches!(iface.role, BondRole::Member { .. }) {
                 continue;
             }
             iface.stack.advance(now, out);
-            let frames = core::mem::take(&mut out.frames);
-            if frames.is_empty() {
+            if out.frames.is_empty() {
                 continue;
             }
-            if let Some(tag) = egress_tag(&iface.role, iface.name, || 0) {
-                batches.push((tag, frames));
+            match egress_tag(&iface.role, iface.name, || 0) {
+                Some(tag) => batches.push((tag, take_frames(out, spare_frames))),
+                None => unsent(&mut iface.stack, &mut out.frames),
             }
         }
         batches
@@ -3006,6 +3033,54 @@ impl Netstack {
         }
     }
 
+    /// An empty frame batch, built of storage a carried batch gave back.
+    #[must_use]
+    pub fn batch(&mut self) -> FrameBatch {
+        self.spare_batches.pop().unwrap_or_default()
+    }
+
+    /// Empty `batch` in place, handing every frame still in it back to the
+    /// engine that built it and keeping its entries' storage.
+    pub fn clear_batch(&mut self, batch: &mut FrameBatch) {
+        for (tag, mut frames) in batch.drain(..) {
+            if !frames.is_empty() {
+                self.drop_tx(tag, &mut frames);
+            }
+            self.keep_frames(frames);
+        }
+    }
+
+    /// Give `batch`'s storage back for the next one, handing every frame still
+    /// in it back to the engine that built it.
+    pub fn recycle_batch(&mut self, mut batch: FrameBatch) {
+        self.clear_batch(&mut batch);
+        if batch.capacity() > 0 && self.spare_batches.len() < SPARE_BATCHES {
+            self.spare_batches.push(batch);
+        }
+    }
+
+    /// Move every entry of `from` that holds frames onto the end of `into`,
+    /// keeping the storage left over.
+    pub fn merge_batch(&mut self, into: &mut FrameBatch, mut from: FrameBatch) {
+        for (tag, frames) in from.drain(..) {
+            if frames.is_empty() {
+                self.keep_frames(frames);
+            } else {
+                into.push((tag, frames));
+            }
+        }
+        self.recycle_batch(from);
+    }
+
+    /// Keep an emptied frame vector for a later batch entry, as many as the
+    /// spare batches could hold an entry for on every interface.
+    fn keep_frames(&mut self, frames: Vec<TxFrame>) {
+        let kept = SPARE_BATCHES * (self.interfaces.len() + 1);
+        if frames.capacity() > 0 && self.spare_frames.len() < kept {
+            self.spare_frames.push(frames);
+        }
+    }
+
     /// Hand the buffers `events` carried back to the engine of `interface`,
     /// which reported them, once they have been dispatched, and keep the
     /// emptied vector for the next pump to fill.
@@ -3377,6 +3452,41 @@ fn follow_link<F: FrameService>(
         heard.ring(fs)?;
     }
     Ok(refused)
+}
+
+/// The engine's output frames, leaving a spare vector in their place so its
+/// next output allocates nothing.
+fn take_frames(out: &mut StackOutput, spare: &mut Vec<Vec<TxFrame>>) -> Vec<TxFrame> {
+    core::mem::replace(&mut out.frames, spare.pop().unwrap_or_default())
+}
+
+/// Add `frames` to `tx` under `tag`, beside any already bound there, in a
+/// spare vector when the tag needs an entry of its own.
+fn tag_frames(
+    tx: &mut FrameBatch,
+    tag: [u8; IF_NAME_LEN],
+    frames: impl Iterator<Item = TxFrame>,
+    spare: &mut Vec<Vec<TxFrame>>,
+) {
+    if let Some((_, bound)) = tx.iter_mut().find(|(bound, _)| *bound == tag) {
+        bound.extend(frames);
+        return;
+    }
+    let mut entry = spare.pop().unwrap_or_default();
+    entry.extend(frames);
+    if !entry.is_empty() {
+        tx.push((tag, entry));
+    } else if entry.capacity() > 0 {
+        spare.push(entry);
+    }
+}
+
+/// Hand `frames`, which no channel can carry, back to the engine that built
+/// them.
+fn unsent(builder: &mut Stack, frames: &mut Vec<TxFrame>) {
+    for frame in frames.drain(..) {
+        builder.reclaim(frame.bytes);
+    }
 }
 
 /// Feed every frame received on the hearer's attachment through its stack,

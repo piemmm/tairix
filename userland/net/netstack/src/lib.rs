@@ -46,4 +46,8 @@ pub use service::{serve, Caller, PortProbe, ServedCall};
 pub use socket::{Delivery, Post, SocketReply, SocketService, StreamIo, MAX_GROUPS_PER_SOCKET};
 
 #[cfg(test)]
+#[global_allocator]
+static ALLOC: tairix_fuzzseed::meter::Metered = tairix_fuzzseed::meter::Metered;
+
+#[cfg(test)]
 mod tests;
