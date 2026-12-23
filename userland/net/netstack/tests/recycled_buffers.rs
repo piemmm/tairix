@@ -155,7 +155,7 @@ fn a_steady_send_is_built_in_buffers_handed_back() {
     let mut buffer = vec![0u8; GEOMETRY.region_len() + REGION_ALIGN_PADDING];
     let mut fs = LocalFrameService::new(Sink, &mut buffer, GEOMETRY, BufferClass::NonSensitive)
         .expect("frame service");
-    FrameRings::bind(fs.region_mut(), GEOMETRY, BufferClass::NonSensitive)
+    FrameRings::bind(fs.region(), GEOMETRY, BufferClass::NonSensitive)
         .expect("bind")
         .rx_ring(0)
         .expect("rx0")

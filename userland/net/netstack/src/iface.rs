@@ -2287,7 +2287,7 @@ impl Netstack {
             || (hint.link_changed && !learn_link_first)
             || fs.receive_needs_doorbell();
         {
-            let mut rings = FrameRings::bind(fs.region_mut(), geometry, class)?;
+            let mut rings = FrameRings::bind(fs.region(), geometry, class)?;
             if path.speaks {
                 queue_frames(&mut rings.tx, &out.frames, Egress::of(member, heard.link));
             }
@@ -2305,7 +2305,7 @@ impl Netstack {
         }
 
         let replied = {
-            let mut rings = FrameRings::bind(fs.region_mut(), geometry, class)?;
+            let mut rings = FrameRings::bind(fs.region(), geometry, class)?;
             let egress = Egress::of(member, heard.link);
             // A member hears for its bond on the member's attachment; a plain
             // interface on the one its stack belongs to, and on none while
@@ -2980,7 +2980,7 @@ impl Netstack {
         let member = matches!(iface.role, BondRole::Member { .. });
         let egress = Egress::of(member, iface.facts.link_report());
         let (geometry, class) = (fs.geometry(), fs.class());
-        let (taken, queued) = match FrameRings::bind(fs.region_mut(), geometry, class) {
+        let (taken, queued) = match FrameRings::bind(fs.region(), geometry, class) {
             Ok(mut rings) => (queue_frames(&mut rings.tx, frames, egress), Ok(())),
             Err(errno) => (frames.len(), Err(errno)),
         };
@@ -3372,7 +3372,7 @@ fn follow_link<F: FrameService>(
     push_rx_filter(&mut interfaces[index], &policy, fs);
     if !out.frames.is_empty() {
         let (geometry, class) = (fs.geometry(), fs.class());
-        let mut rings = FrameRings::bind(fs.region_mut(), geometry, class)?;
+        let mut rings = FrameRings::bind(fs.region(), geometry, class)?;
         queue_frames(&mut rings.tx, &out.frames, Egress::Own);
         heard.ring(fs)?;
     }
@@ -3387,8 +3387,8 @@ fn follow_link<F: FrameService>(
 /// A multiqueue device (`plans/NETWORK.md` N7c-2) steers received frames
 /// across several receive rings, so every one is drained: the engine is a
 /// single stack, so all queues feed it and its replies share the one
-/// transmit ring. At most a ring's worth is taken from each per pass: the
-/// driver fills them concurrently, so a flood would otherwise pin the loop.
+/// transmit ring. Each is drained by one bounded pass, so a driver refilling
+/// it as fast as it is read cannot pin the loop.
 fn take_received(
     rings: &mut FrameRings<'_>,
     hearer: Option<(&mut Stack, u32)>,
@@ -3406,27 +3406,17 @@ fn take_received(
         return Ok(replied);
     };
     for q in 0..rings.rx_queues() {
-        for _ in 0..rings.rx_ring(q)?.slots() {
-            let mut offload = FrameOffload::None;
-            match rings
-                .rx_ring(q)?
-                .pop_with(attachment, &mut offload, scratch)
-            {
-                Ok(Some(len)) => {
-                    // A bogus checksum offset fails closed to the software
-                    // path, where the engine drops the frame.
-                    let rx = resolve_rx_offload(offload, &mut scratch[..len]);
-                    stack.on_frame_meta(&scratch[..len], rx, now, out);
-                    events.append(&mut out.events);
-                    replied |= !out.frames.is_empty();
-                    queue_frames(&mut rings.tx, &out.frames, egress);
-                }
-                Ok(None) => break,
-                // A corrupt slot was consumed; skip it and go on.
-                Err(Errno::LengthOutOfRange) => {}
-                Err(err) => return Err(err),
-            }
-        }
+        let (rx, tx) = rings.rx_with_tx(q)?;
+        rx.take_pass(attachment, scratch, |frame, offload| {
+            // A bogus checksum offset fails closed to the software path,
+            // where the engine drops the frame.
+            let meta = resolve_rx_offload(offload, frame);
+            stack.on_frame_meta(frame, meta, now, out);
+            events.append(&mut out.events);
+            replied |= !out.frames.is_empty();
+            queue_frames(tx, &out.frames, egress);
+            Ok(())
+        })?;
     }
     Ok(replied)
 }

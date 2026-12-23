@@ -29,6 +29,7 @@ use tairix_abi::driver::net_ring::{
 use tairix_abi::driver::wlan_channel::{
     DeviceFeatures, DeviceInfo, JoinParams, KeyParams, ScanRequest, SignalReport,
 };
+use tairix_abi::driver::BufferClass;
 use tairix_abi::wlan::{Band, Channel};
 use tairix_abi::{BootFacts, DriverError, Errno};
 use tairix_test_wlanap::beacon::ApSecurity;
@@ -99,8 +100,8 @@ pub struct WlanSim<N> {
     geometry: RingGeometry,
     /// The rings the device is serviced through: what crosses the open port
     /// is carried between the radio's attachment and the wire's, and nothing
-    /// crosses a shut one. Cleared at every opening, so nothing carried for
-    /// one attachment is left for the next.
+    /// crosses a shut one. Cleared at every opening, with what the wire held
+    /// back, so nothing heard for one attachment is carried onto the next.
     bridge: Vec<u8>,
     /// The frame in passage.
     frame: Vec<u8>,
@@ -140,6 +141,23 @@ impl<N: Net> WlanSim<N> {
 
     fn port_open(&self) -> bool {
         self.radio.port().is_some()
+    }
+
+    /// Empty the bridge, and drop with it the frame the wire held back for
+    /// want of room: heard before this opening, it belongs to no attachment of
+    /// the radio's.
+    fn shed_wire_backlog(&mut self) -> Result<(), Errno> {
+        self.bridge.fill(0);
+        let region = aligned_region(&mut self.bridge, self.geometry.region_len())
+            .ok_or(Errno::BufferTooSmall)?;
+        let mut bridge = FrameRings::bind(region, self.geometry, BufferClass::Sensitive)?;
+        self.wire = self
+            .nic
+            .service(&mut bridge)
+            .map_err(DriverError::as_errno)?
+            .attachment;
+        self.bridge.fill(0);
+        Ok(())
     }
 }
 
@@ -298,7 +316,7 @@ impl<N: Net> Radio for WlanSim<N> {
 
     fn open_port(&mut self, join: u32, attachment: AttachedTo) -> Result<(), Errno> {
         self.radio.open_port(join, attachment)?;
-        self.bridge.fill(0);
+        self.shed_wire_backlog()?;
         self.attachment = Attachment {
             generation: self.attachment.generation.wrapping_add(1),
             to: attachment,

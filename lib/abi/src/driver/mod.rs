@@ -79,6 +79,7 @@ pub mod port_io;
 pub mod register;
 pub mod rtc;
 pub mod sdio;
+pub mod shared;
 pub mod supply;
 pub mod thermal;
 pub mod timing;

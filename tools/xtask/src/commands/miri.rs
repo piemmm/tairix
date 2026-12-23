@@ -757,28 +757,47 @@ pub const TARGETS: &[Target] = &[
     },
     Target {
         package: "tairix-abi",
-        description: "the two shared-memory rings' headers: the atomic counters carved out of \
-                      a mapped region by `align_to_mut`, the MMIO and port-I/O accessors, and \
-                      the DMA descriptor views. The rings publish through those counters, so \
-                      deriving them from a read-only view made every publication a write the \
-                      borrow never granted — which only an interpreter can see",
+        description: "the shared-bytes handle both shared-memory rings reach their region \
+                      through, its raw-pointer copies and the atomic counters it carves out of \
+                      a header, the MMIO and port-I/O accessors, and the DMA descriptor views",
         features: &[],
         scope: Scope::LibExcept {
             skip: &["switchboard_ipc::machine::tests::every_accepted_frame_is_the_encoding_of_what_it_decodes_to"],
-            reason: "its `*_ring_spsc` integration tests deliberately alias two `&mut` views over \
-                     one leaked region, which is how two processes map one `shm` object and is a \
-                     situation outside the aliasing model entirely; the shipped code never \
-                     aliases within an address space. The loom model does not build under the \
-                     interpreter, and the fuzz harnesses read the clock for their budget, which \
-                     isolation refuses. In the library, the machine report's single-byte sweep \
-                     decodes and re-encodes a 2.8 KiB frame seventeen thousand times through safe \
-                     code: interpreted that costs half an hour, it passes when run, and the \
-                     report's round-trip tests reach the same decoder",
+            reason: "its two `*_ring_spsc` integration tests are enrolled beside it. The loom \
+                     model does not build under the interpreter, and the fuzz harnesses read the \
+                     clock for their budget, which isolation refuses. In the library, the machine \
+                     report's single-byte sweep decodes and re-encodes a 2.8 KiB frame seventeen \
+                     thousand times through safe code: interpreted that costs half an hour, it \
+                     passes when run, and the report's round-trip tests reach the same decoder",
         },
         spread: Spread::Sharded(
             "over fifteen hundred tests, and interpreted they cost five minutes end to end in \
              one single-core process",
         ),
+    },
+    Target {
+        package: "tairix-abi",
+        description: "the frame ring's producer and consumer running at once on two threads, \
+                      each through its own handle on one region: every slot copy checked for a \
+                      race against the counters' release and acquire",
+        features: &[],
+        scope: Scope::Test {
+            name: "net_ring_spsc",
+            reason: "a binary of its own, so it cannot share the sharded library's listing",
+        },
+        spread: Spread::OneProcess,
+    },
+    Target {
+        package: "tairix-abi",
+        description: "the PCM ring's producer and consumer running at once on two threads, \
+                      each through its own handle on one region: every sample copy checked for \
+                      a race against the positions' release and acquire",
+        features: &[],
+        scope: Scope::Test {
+            name: "audio_ring_spsc",
+            reason: "a binary of its own, so it cannot share the sharded library's listing",
+        },
+        spread: Spread::OneProcess,
     },
     Target {
         package: "tairix-rt",

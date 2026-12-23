@@ -1334,7 +1334,8 @@ fn a_frame_made_for_the_attachment_the_link_left_is_never_sent() {
     let mut device = open();
     let mut buffer = alloc::vec![0u8; geometry().region_len() + REGION_ALIGN_PADDING];
     let region = aligned_region(&mut buffer, geometry().region_len()).expect("aligned region");
-    let mut rings = FrameRings::bind(region, geometry(), BufferClass::NonSensitive).expect("bind");
+    let mut rings =
+        FrameRings::bind(&mut *region, geometry(), BufferClass::NonSensitive).expect("bind");
     assert_eq!(
         device.service(&mut rings).expect("attach").attachment,
         ATTACHED
@@ -1379,7 +1380,8 @@ fn a_link_event_re_resolves_the_link_on_the_next_service() {
     let mut buffer = alloc::vec![0u8; geometry().region_len() + REGION_ALIGN_PADDING];
 
     let region = aligned_region(&mut buffer, geometry().region_len()).expect("aligned region");
-    let mut rings = FrameRings::bind(region, geometry(), BufferClass::NonSensitive).expect("bind");
+    let mut rings =
+        FrameRings::bind(&mut *region, geometry(), BufferClass::NonSensitive).expect("bind");
     let report = device.service(&mut rings).expect("service");
     assert_eq!(device.link, None);
     assert!(!device.link_event, "the event is consumed");
@@ -1427,7 +1429,7 @@ fn service(
     region: &mut [u8],
     class: BufferClass,
 ) -> ServiceReport {
-    let mut rings = FrameRings::bind(region, geometry(), class).expect("bind");
+    let mut rings = FrameRings::bind(&mut *region, geometry(), class).expect("bind");
     device.service(&mut rings).expect("service")
 }
 
@@ -1438,7 +1440,7 @@ fn a_queued_frame_is_written_into_a_transmit_slot_and_rung_through() {
     let region = aligned_region(&mut buffer, geometry().region_len()).expect("aligned region");
     {
         let mut rings =
-            FrameRings::bind(region, geometry(), BufferClass::NonSensitive).expect("bind");
+            FrameRings::bind(&mut *region, geometry(), BufferClass::NonSensitive).expect("bind");
         rings.tx.push(ATTACHED, &[0xAB; 64]).expect("queue");
     }
     let report = service(&mut device, region, BufferClass::NonSensitive);
@@ -1492,12 +1494,13 @@ fn a_full_transmit_ring_stops_draining_without_loss() {
     let region = aligned_region(&mut buffer, geometry.region_len()).expect("aligned region");
     {
         let mut rings =
-            FrameRings::bind(region, geometry, BufferClass::NonSensitive).expect("bind");
+            FrameRings::bind(&mut *region, geometry, BufferClass::NonSensitive).expect("bind");
         for _ in 0..queued {
             rings.tx.push(ATTACHED, &[0x5A; 100]).expect("queue");
         }
     }
-    let mut rings = FrameRings::bind(region, geometry, BufferClass::NonSensitive).expect("bind");
+    let mut rings =
+        FrameRings::bind(&mut *region, geometry, BufferClass::NonSensitive).expect("bind");
     let report = device.service(&mut rings).expect("service");
     assert_eq!(report.transmitted, device_slots, "exactly one ring's worth");
     assert_eq!(rings.tx.len(), Ok(4), "the rest stay queued");
@@ -1516,7 +1519,7 @@ fn runt_and_oversize_frames_are_dropped_without_wedging_the_queue() {
     let region = aligned_region(&mut buffer, geometry().region_len()).expect("aligned region");
     {
         let mut rings =
-            FrameRings::bind(region, geometry(), BufferClass::NonSensitive).expect("bind");
+            FrameRings::bind(&mut *region, geometry(), BufferClass::NonSensitive).expect("bind");
         rings.tx.push(ATTACHED, &[0x01; 4]).expect("queue runt");
         rings.tx.push(ATTACHED, &[0x02; 60]).expect("queue good");
     }
@@ -1536,7 +1539,8 @@ fn a_device_claiming_impossible_ring_progress_fails_closed() {
     device.regs.set_tx_consumed(7);
     let mut buffer = alloc::vec![0u8; geometry().region_len() + REGION_ALIGN_PADDING];
     let region = aligned_region(&mut buffer, geometry().region_len()).expect("aligned region");
-    let mut rings = FrameRings::bind(region, geometry(), BufferClass::NonSensitive).expect("bind");
+    let mut rings =
+        FrameRings::bind(&mut *region, geometry(), BufferClass::NonSensitive).expect("bind");
     assert_eq!(
         device.service(&mut rings).err(),
         Some(DriverError::DeviceFault)
@@ -1571,14 +1575,15 @@ fn a_frame_too_large_for_a_device_buffer_is_dropped_not_wedged() {
     let region = aligned_region(&mut buffer, geometry.region_len()).expect("aligned region");
     {
         let mut rings =
-            FrameRings::bind(region, geometry, BufferClass::NonSensitive).expect("bind");
+            FrameRings::bind(&mut *region, geometry, BufferClass::NonSensitive).expect("bind");
         rings
             .tx
             .push(ATTACHED, &alloc::vec![0x9Cu8; oversize as usize])
             .expect("queue oversize");
         rings.tx.push(ATTACHED, &[0x3D; 80]).expect("queue good");
     }
-    let mut rings = FrameRings::bind(region, geometry, BufferClass::NonSensitive).expect("bind");
+    let mut rings =
+        FrameRings::bind(&mut *region, geometry, BufferClass::NonSensitive).expect("bind");
     let report = device.service(&mut rings).expect("service");
     // The oversize frame carried no segmentation descriptor, so it was
     // dropped, and the one behind it flowed.
@@ -1609,7 +1614,8 @@ fn a_completed_receive_descriptor_is_delivered_past_the_alignment_pad() {
     assert_eq!(report.received, 1);
     assert!(!report.rx_ring_full);
 
-    let mut rings = FrameRings::bind(region, geometry(), BufferClass::NonSensitive).expect("bind");
+    let mut rings =
+        FrameRings::bind(&mut *region, geometry(), BufferClass::NonSensitive).expect("bind");
     let mut out = alloc::vec![0u8; 2048];
     assert_eq!(
         rings.rx_ring(0).expect("rx0").pop(ATTACHED, &mut out),
@@ -1704,7 +1710,8 @@ fn a_full_receive_ring_back_pressures_without_loss() {
     let mut buffer = alloc::vec![0u8; geometry.region_len() + REGION_ALIGN_PADDING];
 
     let region = aligned_region(&mut buffer, geometry.region_len()).expect("aligned region");
-    let mut rings = FrameRings::bind(region, geometry, BufferClass::NonSensitive).expect("bind");
+    let mut rings =
+        FrameRings::bind(&mut *region, geometry, BufferClass::NonSensitive).expect("bind");
     let report = device.service(&mut rings).expect("service");
     assert_eq!(report.received, 4);
     assert!(
@@ -1745,7 +1752,8 @@ fn a_frame_heard_before_the_link_went_down_is_not_delivered_after() {
     device.regs.set_rx_produced(5);
     let mut buffer = alloc::vec![0u8; geometry.region_len() + REGION_ALIGN_PADDING];
     let region = aligned_region(&mut buffer, geometry.region_len()).expect("aligned region");
-    let mut rings = FrameRings::bind(region, geometry, BufferClass::NonSensitive).expect("bind");
+    let mut rings =
+        FrameRings::bind(&mut *region, geometry, BufferClass::NonSensitive).expect("bind");
     assert!(device.service(&mut rings).expect("fill").rx_ring_full);
 
     // The fifth frame waits in the device across a cable pull and re-plug.
@@ -1775,7 +1783,8 @@ fn frames_in_flight_when_the_link_goes_down_never_reach_the_next() {
     let mut device = open();
     let mut buffer = alloc::vec![0u8; geometry().region_len() + REGION_ALIGN_PADDING];
     let region = aligned_region(&mut buffer, geometry().region_len()).expect("aligned region");
-    let mut rings = FrameRings::bind(region, geometry(), BufferClass::Sensitive).expect("bind");
+    let mut rings =
+        FrameRings::bind(&mut *region, geometry(), BufferClass::Sensitive).expect("bind");
     rings.tx.push(ATTACHED, &[0xAB; 64]).expect("first");
     rings.tx.push(ATTACHED, &[0xAC; 64]).expect("second");
     assert_eq!(device.service(&mut rings).expect("queue").transmitted, 2);
@@ -1827,7 +1836,8 @@ fn a_discard_the_engine_refused_is_taken_again_by_the_next_doorbell() {
     let mut device = open();
     let mut buffer = alloc::vec![0u8; geometry().region_len() + REGION_ALIGN_PADDING];
     let region = aligned_region(&mut buffer, geometry().region_len()).expect("aligned region");
-    let mut rings = FrameRings::bind(region, geometry(), BufferClass::NonSensitive).expect("bind");
+    let mut rings =
+        FrameRings::bind(&mut *region, geometry(), BufferClass::NonSensitive).expect("bind");
     rings.tx.push(ATTACHED, &[0xAB; 64]).expect("queue");
     assert_eq!(device.service(&mut rings).expect("send").transmitted, 1);
 
@@ -1856,7 +1866,8 @@ fn a_link_that_bounced_between_doorbells_is_a_new_attachment() {
     let mut device = open();
     let mut buffer = alloc::vec![0u8; geometry().region_len() + REGION_ALIGN_PADDING];
     let region = aligned_region(&mut buffer, geometry().region_len()).expect("aligned region");
-    let mut rings = FrameRings::bind(region, geometry(), BufferClass::NonSensitive).expect("bind");
+    let mut rings =
+        FrameRings::bind(&mut *region, geometry(), BufferClass::NonSensitive).expect("bind");
     rings.tx.push(ATTACHED, &[0xAB; 64]).expect("queue");
     assert_eq!(device.service(&mut rings).expect("send").transmitted, 1);
 
@@ -1890,8 +1901,8 @@ fn both_rings_wrap_at_their_last_slot() {
     // device is told it consumed it, so the ring never fills.
     for pass in 0..layout().ring_slots() + 3 {
         {
-            let mut rings =
-                FrameRings::bind(region, geometry(), BufferClass::NonSensitive).expect("bind");
+            let mut rings = FrameRings::bind(&mut *region, geometry(), BufferClass::NonSensitive)
+                .expect("bind");
             rings.tx.push(ATTACHED, &[0x77; 64]).expect("queue");
         }
         let report = service(&mut device, region, BufferClass::NonSensitive);
@@ -1910,7 +1921,8 @@ fn a_sensitive_ring_scrubs_both_directions_staging() {
     let mut buffer = alloc::vec![0u8; geometry().region_len() + REGION_ALIGN_PADDING];
     let region = aligned_region(&mut buffer, geometry().region_len()).expect("aligned region");
     {
-        let mut rings = FrameRings::bind(region, geometry(), BufferClass::Sensitive).expect("bind");
+        let mut rings =
+            FrameRings::bind(&mut *region, geometry(), BufferClass::Sensitive).expect("bind");
         rings.tx.push(ATTACHED, &[0xEE; 128]).expect("queue");
     }
     service(&mut device, region, BufferClass::Sensitive);
@@ -1948,7 +1960,7 @@ fn a_non_sensitive_ring_leaves_its_staging_alone() {
     let region = aligned_region(&mut buffer, geometry().region_len()).expect("aligned region");
     {
         let mut rings =
-            FrameRings::bind(region, geometry(), BufferClass::NonSensitive).expect("bind");
+            FrameRings::bind(&mut *region, geometry(), BufferClass::NonSensitive).expect("bind");
         rings.tx.push(ATTACHED, &[0xEE; 128]).expect("queue");
     }
     service(&mut device, region, BufferClass::NonSensitive);
@@ -2097,7 +2109,8 @@ fn a_verified_receive_checksum_reaches_the_stack_as_validated() {
     let report = service(&mut device, region, BufferClass::NonSensitive);
     assert_eq!(report.received, 1);
 
-    let mut rings = FrameRings::bind(region, geometry(), BufferClass::NonSensitive).expect("bind");
+    let mut rings =
+        FrameRings::bind(&mut *region, geometry(), BufferClass::NonSensitive).expect("bind");
     let mut offload = FrameOffload::None;
     let mut out = alloc::vec![0u8; 2048];
     rings
@@ -2125,7 +2138,8 @@ fn an_unparsed_receive_frame_keeps_the_software_fold() {
     let region = aligned_region(&mut buffer, geometry().region_len()).expect("aligned region");
     service(&mut device, region, BufferClass::NonSensitive);
 
-    let mut rings = FrameRings::bind(region, geometry(), BufferClass::NonSensitive).expect("bind");
+    let mut rings =
+        FrameRings::bind(&mut *region, geometry(), BufferClass::NonSensitive).expect("bind");
     let mut offload = FrameOffload::None;
     let mut out = alloc::vec![0u8; 2048];
     rings
@@ -2144,7 +2158,7 @@ fn a_partial_checksum_frame_directs_the_transmit_engine() {
     let region = aligned_region(&mut buffer, geometry().region_len()).expect("aligned region");
     {
         let mut rings =
-            FrameRings::bind(region, geometry(), BufferClass::NonSensitive).expect("bind");
+            FrameRings::bind(&mut *region, geometry(), BufferClass::NonSensitive).expect("bind");
         rings
             .tx
             .push_with(
@@ -2187,7 +2201,7 @@ fn a_udp_frame_is_flagged_so_a_zero_checksum_is_sent_as_all_ones() {
     let region = aligned_region(&mut buffer, geometry().region_len()).expect("aligned region");
     {
         let mut rings =
-            FrameRings::bind(region, geometry(), BufferClass::NonSensitive).expect("bind");
+            FrameRings::bind(&mut *region, geometry(), BufferClass::NonSensitive).expect("bind");
         rings
             .tx
             .push_with(
@@ -2215,7 +2229,7 @@ fn a_checksum_offset_past_the_frame_drops_it_rather_than_sending_a_partial() {
     let region = aligned_region(&mut buffer, geometry().region_len()).expect("aligned region");
     {
         let mut rings =
-            FrameRings::bind(region, geometry(), BufferClass::NonSensitive).expect("bind");
+            FrameRings::bind(&mut *region, geometry(), BufferClass::NonSensitive).expect("bind");
         rings
             .tx
             .push_with(
@@ -2249,7 +2263,7 @@ fn a_super_frame_is_split_into_wire_frames_the_engine_checksums() {
     let region = aligned_region(&mut buffer, geometry.region_len()).expect("aligned region");
     {
         let mut rings =
-            FrameRings::bind(region, geometry, BufferClass::NonSensitive).expect("bind");
+            FrameRings::bind(&mut *region, geometry, BufferClass::NonSensitive).expect("bind");
         rings
             .tx
             .push_with(
@@ -2265,7 +2279,8 @@ fn a_super_frame_is_split_into_wire_frames_the_engine_checksums() {
             )
             .expect("queue");
     }
-    let mut rings = FrameRings::bind(region, geometry, BufferClass::NonSensitive).expect("bind");
+    let mut rings =
+        FrameRings::bind(&mut *region, geometry, BufferClass::NonSensitive).expect("bind");
     let report = device.service(&mut rings).expect("service");
     assert_eq!(
         report.transmitted, 3,
@@ -2321,7 +2336,7 @@ fn a_full_transmit_ring_defers_the_rest_of_a_split_rather_than_dropping_it() {
     let region = aligned_region(&mut buffer, geometry.region_len()).expect("aligned region");
     {
         let mut rings =
-            FrameRings::bind(region, geometry, BufferClass::NonSensitive).expect("bind");
+            FrameRings::bind(&mut *region, geometry, BufferClass::NonSensitive).expect("bind");
         rings
             .tx
             .push_with(
@@ -2337,7 +2352,8 @@ fn a_full_transmit_ring_defers_the_rest_of_a_split_rather_than_dropping_it() {
             )
             .expect("queue");
     }
-    let mut rings = FrameRings::bind(region, geometry, BufferClass::NonSensitive).expect("bind");
+    let mut rings =
+        FrameRings::bind(&mut *region, geometry, BufferClass::NonSensitive).expect("bind");
     let first = device.service(&mut rings).expect("service");
     assert_eq!(first.transmitted, layout().ring_slots(), "the ring filled");
     assert!(
@@ -2360,7 +2376,8 @@ fn the_rest_of_a_split_made_for_the_attachment_the_link_left_is_dropped() {
     let frame = tcp_frame(6, payload);
     let mut buffer = alloc::vec![0u8; geometry.region_len() + REGION_ALIGN_PADDING];
     let region = aligned_region(&mut buffer, geometry.region_len()).expect("aligned region");
-    let mut rings = FrameRings::bind(region, geometry, BufferClass::NonSensitive).expect("bind");
+    let mut rings =
+        FrameRings::bind(&mut *region, geometry, BufferClass::NonSensitive).expect("bind");
     rings
         .tx
         .push_with(
@@ -2404,7 +2421,7 @@ fn a_segmentation_descriptor_the_frame_does_not_bear_out_is_dropped() {
     let region = aligned_region(&mut buffer, geometry.region_len()).expect("aligned region");
     {
         let mut rings =
-            FrameRings::bind(region, geometry, BufferClass::NonSensitive).expect("bind");
+            FrameRings::bind(&mut *region, geometry, BufferClass::NonSensitive).expect("bind");
         rings
             .tx
             .push_with(
@@ -2423,7 +2440,8 @@ fn a_segmentation_descriptor_the_frame_does_not_bear_out_is_dropped() {
             .expect("queue");
         rings.tx.push(ATTACHED, &[0x77; 64]).expect("queue good");
     }
-    let mut rings = FrameRings::bind(region, geometry, BufferClass::NonSensitive).expect("bind");
+    let mut rings =
+        FrameRings::bind(&mut *region, geometry, BufferClass::NonSensitive).expect("bind");
     let report = device.service(&mut rings).expect("service");
     assert_eq!(report.transmitted, 1, "only the well-formed frame flowed");
     assert!(device.staged.is_none());
@@ -2439,7 +2457,8 @@ fn a_sensitive_ring_scrubs_the_staged_super_frame_after_the_split() {
     let mut buffer = alloc::vec![0u8; geometry.region_len() + REGION_ALIGN_PADDING];
     let region = aligned_region(&mut buffer, geometry.region_len()).expect("aligned region");
     {
-        let mut rings = FrameRings::bind(region, geometry, BufferClass::Sensitive).expect("bind");
+        let mut rings =
+            FrameRings::bind(&mut *region, geometry, BufferClass::Sensitive).expect("bind");
         rings
             .tx
             .push_with(
@@ -2455,7 +2474,7 @@ fn a_sensitive_ring_scrubs_the_staged_super_frame_after_the_split() {
             )
             .expect("queue");
     }
-    let mut rings = FrameRings::bind(region, geometry, BufferClass::Sensitive).expect("bind");
+    let mut rings = FrameRings::bind(&mut *region, geometry, BufferClass::Sensitive).expect("bind");
     device.service(&mut rings).expect("service");
     let staged = &device.frames.as_bytes()[buffer_bytes()..buffer_bytes() + frame.len()];
     assert!(
@@ -2473,7 +2492,7 @@ fn a_segment_size_past_a_transmit_buffer_is_refused_rather_than_wedging() {
     let region = aligned_region(&mut buffer, geometry.region_len()).expect("aligned region");
     {
         let mut rings =
-            FrameRings::bind(region, geometry, BufferClass::NonSensitive).expect("bind");
+            FrameRings::bind(&mut *region, geometry, BufferClass::NonSensitive).expect("bind");
         rings
             .tx
             .push_with(
@@ -2491,7 +2510,8 @@ fn a_segment_size_past_a_transmit_buffer_is_refused_rather_than_wedging() {
             .expect("queue");
         rings.tx.push(ATTACHED, &[0x2A; 64]).expect("queue good");
     }
-    let mut rings = FrameRings::bind(region, geometry, BufferClass::NonSensitive).expect("bind");
+    let mut rings =
+        FrameRings::bind(&mut *region, geometry, BufferClass::NonSensitive).expect("bind");
     let report = device.service(&mut rings).expect("service");
     assert_eq!(report.transmitted, 1);
     assert!(device.staged.is_none());

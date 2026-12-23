@@ -195,7 +195,8 @@ fn attach_stores_state_and_service_round_trips_a_frame() {
     let mut buffer = alloc::vec![0u8; geom.region_len() + REGION_ALIGN_PADDING];
     let region = aligned_region(&mut buffer, geom.region_len()).expect("aligned region");
     {
-        let mut rings = FrameRings::bind(region, geom, BufferClass::NonSensitive).expect("bind");
+        let mut rings =
+            FrameRings::bind(&mut *region, geom, BufferClass::NonSensitive).expect("bind");
         rings.tx.push(ATTACHED, &[0xAB; 64]).expect("queue tx");
     }
     let report = decode_service_reply(&server.service_reply(region)).expect("service");
@@ -203,7 +204,7 @@ fn attach_stores_state_and_service_round_trips_a_frame() {
     assert_eq!(report.received, 1);
 
     // The frame looped back onto RX.
-    let mut rings = FrameRings::bind(region, geom, BufferClass::NonSensitive).expect("bind");
+    let mut rings = FrameRings::bind(&mut *region, geom, BufferClass::NonSensitive).expect("bind");
     let mut out = [0u8; 2048];
     assert_eq!(
         rings.rx_ring(0).expect("rx0").pop(ATTACHED, &mut out),
@@ -767,7 +768,8 @@ fn a_frame_the_filter_sheds_never_reaches_the_ring() {
     let report = server.service(region).expect("service");
     assert_eq!(report.received, 0, "the stack is never woken for it");
     assert_eq!(report.filtered, 1, "and the shedding is counted");
-    let mut rings = FrameRings::bind(region, geometry(), BufferClass::NonSensitive).expect("bind");
+    let mut rings =
+        FrameRings::bind(&mut *region, geometry(), BufferClass::NonSensitive).expect("bind");
     let mut out = alloc::vec![0u8; 2048];
     assert_eq!(
         rings.rx_ring(0).expect("rx0").pop(ATTACHED, &mut out),
@@ -1080,7 +1082,8 @@ fn a_completion_landing_as_the_sources_re_arm_is_still_found() {
     );
 
     // And the frame really reached the ring.
-    let mut rings = FrameRings::bind(region, geometry(), BufferClass::NonSensitive).expect("bind");
+    let mut rings =
+        FrameRings::bind(&mut *region, geometry(), BufferClass::NonSensitive).expect("bind");
     let mut out = alloc::vec![0u8; 2048];
     assert!(matches!(
         rings.rx_ring(0).expect("rx0").pop(ATTACHED, &mut out),

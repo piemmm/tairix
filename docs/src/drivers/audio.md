@@ -79,8 +79,10 @@ producer writes a frame's bytes then **releases** its position; the consumer
 **acquires** that position before reading those bytes and releases its own only
 once it has finished with them. The two positions sit in separate cache lines,
 because in one line every publish would invalidate the peer's read of the
-other. `lib/abi/tests/audio_ring_spsc.rs` drives both sides concurrently and
-asserts every frame crosses exactly once, in order, intact.
+other. Each side reaches the region through its own `SharedBytes` handle, as
+the frame ring's do (`docs/src/drivers/network.md`).
+`lib/abi/tests/audio_ring_spsc.rs` drives both sides concurrently and asserts
+every frame crosses exactly once, in order, intact.
 
 Both positions live in memory the *peer* can write, so every operation
 snapshots them once, refuses a backwards or over-full pair as

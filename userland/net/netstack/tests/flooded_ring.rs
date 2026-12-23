@@ -15,9 +15,8 @@ use tairix_abi::driver::net::{
     ETHERNET_FRAME_LEN,
 };
 use tairix_abi::driver::net_channel::RxFilterPolicy;
-use tairix_abi::driver::net_ring::{
-    aligned_region, FrameRings, RingGeometry, ServiceReport, REGION_ALIGN_PADDING,
-};
+use tairix_abi::driver::net_ring::{FrameRings, RingGeometry, ServiceReport};
+use tairix_abi::driver::shared::SharedBytes;
 use tairix_abi::driver::BufferClass;
 use tairix_abi::net_ipc::IF_NAME_LEN;
 use tairix_abi::{Duration64, Errno};
@@ -70,7 +69,7 @@ fn if_name() -> [u8; IF_NAME_LEN] {
 
 /// The stack's side of a region a driver thread fills concurrently.
 struct FloodedService {
-    region: &'static mut [u8],
+    shared: Arc<SharedRegion>,
 }
 
 impl FrameService for FloodedService {
@@ -82,8 +81,10 @@ impl FrameService for FloodedService {
         BufferClass::NonSensitive
     }
 
-    fn region_mut(&mut self) -> &mut [u8] {
-        self.region
+    fn region(&mut self) -> SharedBytes<'_> {
+        // SAFETY: the stack is the receive ring's sole consumer and the
+        // transmit ring's sole producer; the driver thread takes neither role.
+        unsafe { self.shared.view() }
     }
 
     fn service(&mut self) -> Result<ServiceReport, Errno> {
@@ -113,13 +114,13 @@ impl FrameService for FloodedService {
 
 /// Regression: a pass read a receive ring until it found it empty, so a
 /// driver refilling it as fast as the stack read held the stack's loop on one
-/// interface for as long as the flood lasted.
+/// interface for as long as the flood lasted. Whether the driver thread runs
+/// during the pass is the scheduler's choice, so the bound itself is checked
+/// under every interleaving by `tairix-abi`'s loom model of
+/// `FrameRing::take_pass`; this is the pump driving it end to end.
 #[test]
 fn one_pass_takes_at_most_a_ring_from_a_ring_its_driver_keeps_filling() {
-    let len = GEOMETRY.region_len();
-    let region =
-        aligned_region(vec![0; len + REGION_ALIGN_PADDING].leak(), len).expect("aligned region");
-    let shared = Arc::new(SharedRegion::over(region));
+    let shared = Arc::new(SharedRegion::zeroed(GEOMETRY.region_len()));
     let stop = Arc::new(AtomicBool::new(false));
     let flood = GEOMETRY.rx_slots() * 64;
     let driver = {
@@ -148,13 +149,11 @@ fn one_pass_takes_at_most_a_ring_from_a_ring_its_driver_keeps_filling() {
     stack
         .add_interface(if_name(), facts(), 0, Duration64::from_secs(0))
         .expect("add interface");
-    // SAFETY: this thread is the receive ring's sole consumer and the
-    // transmit ring's sole producer.
     let mut fs = FloodedService {
-        region: unsafe { shared.view() },
+        shared: Arc::clone(&shared),
     };
     // The pass starts against a full ring its driver is waiting to refill.
-    while !FrameRings::bind(fs.region_mut(), GEOMETRY, BufferClass::NonSensitive)
+    while !FrameRings::bind(fs.region(), GEOMETRY, BufferClass::NonSensitive)
         .expect("bind")
         .rx_ring(0)
         .expect("rx0")

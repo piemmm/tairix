@@ -81,7 +81,7 @@ impl Ring {
     }
 
     fn ring(&mut self) -> PcmRing<'_> {
-        PcmRing::bind(&mut self.bytes, self.geometry).expect("ring")
+        PcmRing::bind(&mut self.bytes[..], self.geometry).expect("ring")
     }
 
     /// Write `count` frames whose samples are both `sample`.
@@ -291,7 +291,7 @@ fn a_ring_of_another_shape_is_refused() {
     let mut playback = playback();
     let geometry = PcmGeometry::new(PERIOD * 8, SampleFormat::S16, 2).expect("geometry");
     let mut bytes = vec![0; geometry.region_len()];
-    let mut ring = PcmRing::bind(&mut bytes, geometry).expect("ring");
+    let mut ring = PcmRing::bind(&mut bytes[..], geometry).expect("ring");
     assert!(matches!(
         playback.service(&mut ring),
         Err(DriverError::BadMagic)
@@ -411,7 +411,7 @@ fn a_narrower_format_streams_frames_of_its_own_size_from_a_ring_of_it() {
     assert_eq!(playback.dma_mut().period_bytes, PERIOD * 4);
     let geometry = PcmGeometry::new(PERIOD * 8, SampleFormat::S16, 2).expect("geometry");
     let mut bytes = vec![0; geometry.region_len()];
-    let mut ring = PcmRing::bind(&mut bytes, geometry).expect("ring");
+    let mut ring = PcmRing::bind(&mut bytes[..], geometry).expect("ring");
     let mut frames = Vec::new();
     for _ in 0..PERIOD * PERIODS {
         frames.extend_from_slice(&0x1234_i16.to_le_bytes());
@@ -429,7 +429,7 @@ fn a_narrower_format_streams_frames_of_its_own_size_from_a_ring_of_it() {
     );
     let s32 = PcmGeometry::new(PERIOD * 8, SampleFormat::S32, 2).expect("geometry");
     let mut wide = vec![0; s32.region_len()];
-    let mut ring = PcmRing::bind(&mut wide, s32).expect("ring");
+    let mut ring = PcmRing::bind(&mut wide[..], s32).expect("ring");
     assert!(matches!(
         playback.service(&mut ring),
         Err(DriverError::BadMagic)

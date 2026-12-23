@@ -8,10 +8,8 @@
 //! cannot.
 //!
 //! The two sides each bind their *own* `PcmRing` over the *same* bytes,
-//! exactly as two processes each map one `shm` region. That aliasing is the
-//! situation being tested, so it is created deliberately here (a test may use
-//! `unsafe`; the shipped code never aliases a region within one address
-//! space).
+//! exactly as two processes each map one `shm` region, each through its own
+//! handle on them.
 //!
 //! What it proves: every frame crosses exactly once, in order, with its
 //! samples intact, and the consumer never reads a frame the producer had not
@@ -24,7 +22,7 @@ use std::sync::Arc;
 use std::thread;
 
 use tairix_abi::driver::audio::{Frames, SampleFormat};
-use tairix_abi::driver::audio_ring::{aligned_region, PcmGeometry, PcmRing, REGION_ALIGN_PADDING};
+use tairix_abi::driver::audio_ring::{PcmGeometry, PcmRing};
 use tairix_fuzzseed::region::SharedRegion;
 
 /// Ring depth: enough frames to allow real overlap, few enough that the ring
@@ -32,8 +30,9 @@ use tairix_fuzzseed::region::SharedRegion;
 const FRAMES_IN_RING: u32 = 8;
 
 /// Frames pushed through the ring. Large enough that the positions cycle the
-/// sample area thousands of times and both sides block on each other often.
-const TOTAL_FRAMES: u64 = 40_000;
+/// sample area thousands of times and both sides block on each other often;
+/// interpreted, where every access is checked for a race, seventy-five times.
+const TOTAL_FRAMES: u64 = if cfg!(miri) { 600 } else { 40_000 };
 
 /// Frames one write or read moves. Deliberately not a divisor of the ring
 /// depth, so the copies straddle the wrap constantly.
@@ -61,10 +60,7 @@ fn frame_at(at: u64, frame_bytes: usize) -> Vec<u8> {
 
 /// A region `geometry`'s ring fits, for two threads to share.
 fn shared_region(geometry: PcmGeometry) -> SharedRegion {
-    let len = geometry.region_len();
-    let region =
-        aligned_region(vec![0; len + REGION_ALIGN_PADDING].leak(), len).expect("aligned region");
-    SharedRegion::over(region)
+    SharedRegion::zeroed(geometry.region_len())
 }
 
 #[test]
@@ -182,7 +178,7 @@ fn silence_written_concurrently_lands_between_the_frames_it_separates() {
     let done = Arc::new(AtomicBool::new(false));
     // Alternate one stamped frame and one frame of silence, so every second
     // position must come back as the format's quiet value.
-    let pairs = 4_000u64;
+    let pairs: u64 = if cfg!(miri) { 60 } else { 4_000 };
 
     let producer = {
         let shared = Arc::clone(&shared);

@@ -55,7 +55,7 @@
 //! [`PcmRing::bind`] does not exist in that build and the model constructs a
 //! ring over the two counters directly. The "no torn frame" half stays with
 //! `tests/audio_ring_spsc.rs`, which drives both sides concurrently over one
-//! aliased region.
+//! region, each through its own handle.
 
 #[cfg(loom)]
 use loom::sync::atomic::{AtomicU64, Ordering};
@@ -64,6 +64,7 @@ use loom::sync::atomic::{AtomicU64, Ordering};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::audio::{ring_bounds, Frames, SampleFormat, MAX_CHANNELS};
+use super::shared::SharedBytes;
 use super::CACHE_LINE_BYTES;
 use crate::Errno;
 
@@ -190,7 +191,7 @@ pub struct PcmRing<'a> {
     consumer: &'a AtomicU64,
     /// The sample area — the region past the header, so a frame offset needs
     /// no header bias.
-    samples: &'a mut [u8],
+    samples: SharedBytes<'a>,
     geometry: PcmGeometry,
     /// `frames - 1`, the mask that turns a monotone position into a slot.
     mask: u64,
@@ -207,32 +208,13 @@ impl<'a> PcmRing<'a> {
     ///   atomic positions. Use [`aligned_region`] to cut an aligned view from
     ///   a plain in-process buffer.
     #[cfg(not(loom))]
-    pub fn bind(region: &'a mut [u8], geometry: PcmGeometry) -> Result<Self, Errno> {
+    pub fn bind(region: impl Into<SharedBytes<'a>>, geometry: PcmGeometry) -> Result<Self, Errno> {
+        let region = region.into();
         if region.len() != geometry.region_len() {
             return Err(Errno::BufferTooSmall);
         }
-        let (header, samples) = region.split_at_mut(PCM_RING_HEADER_LEN);
-        // SAFETY: reinterpreting initialised `u8`s as `AtomicU64`s is the
-        // transmute `align_to_mut` documents, and it is valid here:
-        // `AtomicU64` has `u64`'s layout and no invalid bit pattern, so every
-        // 8-byte group of the header is a legal value. The split is computed
-        // rather than assumed, so nothing is taken on trust about the
-        // region's alignment — a misaligned base yields a non-empty prefix,
-        // rejected below. Atomics rather than plain reads are precisely what
-        // a peer process concurrently accessing these bytes requires.
-        //
-        // The *mut* form matters: these cells are stored to. Casting through
-        // a shared `&[u8]` first would derive them from a read-only tag,
-        // making every publication a write the borrow never granted.
-        let (prefix, cells, _) = unsafe { header.align_to_mut::<AtomicU64>() };
-        if !prefix.is_empty() {
-            return Err(Errno::BadAlignment);
-        }
-        // Shared from here, for the region's whole lifetime: the atomics'
-        // interior mutability is what the peer's concurrent access needs, and
-        // an exclusive borrow would claim a solitude that does not hold
-        // across an address space.
-        let cells: &'a [AtomicU64] = cells;
+        let (header, samples) = region.split_at(PCM_RING_HEADER_LEN)?;
+        let cells: &'a [AtomicU64] = header.into_cells()?;
         let (Some(producer), Some(consumer)) = (cells.get(PRODUCER_CELL), cells.get(CONSUMER_CELL))
         else {
             return Err(Errno::BadAlignment);
@@ -273,7 +255,7 @@ impl<'a> PcmRing<'a> {
         Ok(Self {
             producer,
             consumer,
-            samples,
+            samples: SharedBytes::from(samples),
             geometry,
             mask: u64::from(geometry.frames() - 1),
         })
@@ -373,11 +355,9 @@ impl<'a> PcmRing<'a> {
             return Err(Errno::OutOfRange);
         }
         let start = self.frame_offset(position)?;
-        let head = (self.samples.len() - start).min(data.len());
-        self.samples[start..start + head].copy_from_slice(&data[..head]);
-        let tail = data.len() - head;
-        self.samples[..tail].copy_from_slice(&data[head..]);
-        Ok(())
+        let (head, tail) = data.split_at((self.samples.len() - start).min(data.len()));
+        self.samples.write(start, head)?;
+        self.samples.write(0, tail)
     }
 
     /// Copy `out.len()` bytes out of the ring starting at `position`, wrapping
@@ -387,11 +367,9 @@ impl<'a> PcmRing<'a> {
             return Err(Errno::OutOfRange);
         }
         let start = self.frame_offset(position)?;
-        let head = (self.samples.len() - start).min(out.len());
-        out[..head].copy_from_slice(&self.samples[start..start + head]);
-        let tail = out.len() - head;
-        out[head..].copy_from_slice(&self.samples[..tail]);
-        Ok(())
+        let (head, tail) = out.split_at_mut((self.samples.len() - start).min(out.len()));
+        self.samples.read(start, head)?;
+        self.samples.read(0, tail)
     }
 
     /// Fill `bytes` of the ring from `position` with `value`, wrapping the
@@ -402,9 +380,8 @@ impl<'a> PcmRing<'a> {
         }
         let start = self.frame_offset(position)?;
         let head = (self.samples.len() - start).min(bytes);
-        self.samples[start..start + head].fill(value);
-        self.samples[..bytes - head].fill(value);
-        Ok(())
+        self.samples.fill(start, head, value)?;
+        self.samples.fill(0, bytes - head, value)
     }
 
     /// The position `frames` past `producer`, refusing an overflow.

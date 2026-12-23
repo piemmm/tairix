@@ -44,6 +44,13 @@ every publish would invalidate the peer's read of the other and the two
 CPUs would ping-pong it per frame. No frame bytes cross the IPC when the
 region is shared between processes.
 
+Each side binds its rings over a `SharedBytes` handle on the region
+(`tairix_abi::driver::shared`). Every access through one is a bounds-checked
+raw-pointer copy, so neither side claims an exclusive borrow of bytes its peer
+writes. An in-process buffer converts from `&mut [u8]`; a second handle on the
+same bytes, which a test gives a second thread, comes from
+`SharedBytes::from_raw`, whose caller keeps each handle to one ring role.
+
 The region must be aligned for those counters. A cross-process region is
 `shm`-mapped and page-aligned already; `aligned_region` and
 `REGION_ALIGN_PADDING` cut an aligned view from a plain in-process buffer,

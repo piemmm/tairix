@@ -34,11 +34,11 @@
 //!
 //! The two sides carry their own sample areas, because the shared byte region
 //! two processes map is not something the model checker can see into: it
-//! instruments its own cells and atomics, and a plain `&mut [u8]` is
-//! invisible to it. The "no torn frame" half therefore stays with
-//! `tests/audio_ring_spsc.rs`, which drives both sides concurrently over one
-//! genuinely aliased region, and with `fuzz_audio`, which drives every
-//! operation over positions a hostile peer could have written.
+//! instruments its own cells and atomics, and plain bytes are invisible to it.
+//! The "no torn frame" half therefore stays with `tests/audio_ring_spsc.rs`,
+//! which drives both sides concurrently over one region, each through its own
+//! handle, and with `fuzz_audio`, which drives every operation over positions
+//! a hostile peer could have written.
 
 #![cfg(loom)]
 
@@ -370,5 +370,49 @@ fn loom_frame_ring_discard_keeps_the_counters_coherent() {
             consumer.load(Ordering::Acquire) <= producer.load(Ordering::Acquire),
             "the consumer released a frame never queued"
         );
+    });
+}
+
+/// A pass against a ring its producer keeps refilling takes at most a ring's
+/// worth, however the two interleave: a reader that took until it found the
+/// ring empty could be held for as long as the producer kept up.
+#[test]
+fn loom_frame_ring_pass_takes_at_most_a_ring_from_a_ring_kept_full() {
+    loom::model(|| {
+        let producer = Arc::new(AtomicU32::new(SLOTS));
+        let consumer = Arc::new(AtomicU32::new(0));
+
+        let writer = {
+            let producer = Arc::clone(&producer);
+            let consumer = Arc::clone(&consumer);
+            thread::spawn(move || {
+                let mut slots = vec![0u8; slot_area_len()];
+                let mut ring =
+                    FrameRing::over_counters(&producer, &consumer, &mut slots, SLOTS, CAP)
+                        .expect("the producer binds");
+                for _ in 0..SLOTS {
+                    for _ in 0..2 {
+                        if ring.push(LIVE, &FRAME).is_ok() {
+                            break;
+                        }
+                        thread::yield_now();
+                    }
+                }
+            })
+        };
+
+        let mut slots = as_pushed(&[LIVE, LIVE]);
+        let mut ring = FrameRing::over_counters(&producer, &consumer, &mut slots, SLOTS, CAP)
+            .expect("the consumer binds");
+        let mut scratch = [0u8; CAP as usize];
+        let mut taken = 0;
+        ring.take_pass(LIVE, &mut scratch, |_, _| {
+            taken += 1;
+            Ok(())
+        })
+        .expect("a healthy ring");
+        assert!(taken <= SLOTS, "{taken} frames in one pass");
+
+        writer.join().expect("the producer thread");
     });
 }

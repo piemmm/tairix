@@ -31,6 +31,7 @@ use tairix_abi::driver::net_channel::{
     RxFilterPolicy, NET_CHANNEL_MAX_REPLY,
 };
 use tairix_abi::driver::net_ring::{aligned_region, FrameRings, RingGeometry, ServiceReport};
+use tairix_abi::driver::shared::SharedBytes;
 use tairix_abi::driver::BufferClass;
 use tairix_abi::reply::decode_status_reply;
 use tairix_abi::Errno;
@@ -50,9 +51,9 @@ pub trait FrameService {
     /// The traffic sensitivity class the rings carry.
     fn class(&self) -> BufferClass;
 
-    /// Borrow the shared frame region (exactly [`RingGeometry::region_len`]
-    /// bytes) to bind a [`FrameRings`] view over.
-    fn region_mut(&mut self) -> &mut [u8];
+    /// A handle on the shared frame region (exactly
+    /// [`RingGeometry::region_len`] bytes) to bind a [`FrameRings`] view over.
+    fn region(&mut self) -> SharedBytes<'_>;
 
     /// The doorbell: service the rings once and report what moved.
     ///
@@ -169,13 +170,13 @@ impl<N: Net> FrameService for LocalFrameService<'_, N> {
         self.class
     }
 
-    fn region_mut(&mut self) -> &mut [u8] {
-        self.region
+    fn region(&mut self) -> SharedBytes<'_> {
+        SharedBytes::from(&mut *self.region)
     }
 
     fn service(&mut self) -> Result<ServiceReport, Errno> {
-        let mut rings =
-            FrameRings::bind(self.region, self.geometry, self.class)?.with_admit(&self.filter);
+        let mut rings = FrameRings::bind(&mut *self.region, self.geometry, self.class)?
+            .with_admit(&self.filter);
         self.net
             .service(&mut rings)
             .map_err(tairix_abi::DriverError::as_errno)
@@ -345,8 +346,8 @@ impl<T: NetChannelTransport> FrameService for NetChannelClient<'_, T> {
         self.class
     }
 
-    fn region_mut(&mut self) -> &mut [u8] {
-        self.region
+    fn region(&mut self) -> SharedBytes<'_> {
+        SharedBytes::from(&mut *self.region)
     }
 
     fn service(&mut self) -> Result<ServiceReport, Errno> {

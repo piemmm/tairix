@@ -2742,7 +2742,7 @@ recorded here because they also bind any later ring (`net_ring` next):
   "Causality violation: Concurrent read and write accesses".
 
 The "no torn frame" half stays with `lib/abi/tests/audio_ring_spsc.rs`, which
-drives both sides concurrently over one genuinely aliased region, and with
+drives both sides concurrently over one region, each through its own handle, and with
 `fuzz_audio`, which drives every operation over positions a hostile peer could
 have written.
 
@@ -2756,20 +2756,13 @@ soundness rests on the kernel's mapping contract, which the QEMU vertical
 exercises on all three targets. The host-built half, `AudioChannelServer`,
 carries no `unsafe` at all.
 
-**`tairix-abi` is enrolled in `cargo xtask miri` too, and the enrolment found
-a real one.** Both shared rings downgraded their header to a shared `&[u8]`
-before `align_to`, so the atomic counters were derived from a read-only
-provenance tag and *every publication was a write the borrow never granted*.
-Nothing could have caught it below the interpreter: the generated code is
-correct today, and the compiler is entitled to act on the aliasing claim at
-any time. Both `PcmRing::bind` and `FrameRings`/`net_ring`'s `bind` now take
-the mutable path (`align_to_mut`, then a shared reborrow of the atomics, whose
-interior mutability is what the peer's concurrent access needs), and the
-enrolment is the standing regression test. The scope is `--lib`: the
-`*_ring_spsc` integration tests deliberately alias two `&mut` views over one
-region because that is how two processes map one `shm` object, which is
-outside the aliasing model rather than inside it, and the shipped code never
-aliases within an address space.
+**`tairix-abi` is enrolled in `cargo xtask miri`.** Both shared rings reach
+their region through a `SharedBytes` handle (`tairix_abi::driver::shared`):
+its copies are raw-pointer accesses that claim no exclusive borrow of bytes the
+peer writes, and the header's atomic counters are carved from it with the write
+provenance their publications need. The `*_ring_spsc` integration tests are
+enrolled beside the library, so the interpreter checks every copy the two
+threads make against the rings' release and acquire.
 
 **Fuzzing.** A structure-aware generator per format in one registered
 `fuzz_sound` target; harnesses for the `audio-v1` and `audiochan-v1` decoders,

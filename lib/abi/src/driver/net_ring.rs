@@ -57,7 +57,8 @@ use loom::sync::atomic::{AtomicU32, Ordering};
 #[cfg(not(loom))]
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use crate::le::{put_u32, read_u32};
+use super::shared::SharedBytes;
+use crate::le::{put_u16, put_u32, read_u16, read_u32};
 use crate::Errno;
 
 /// Alignment a ring region must have: that of the header's counters, as a
@@ -131,6 +132,9 @@ const META_ATTACHMENT: usize = 9;
 
 /// Byte length of one slot's length prefix.
 const SLOT_LEN_PREFIX: usize = 4;
+
+/// Byte length of everything in a slot ahead of its frame.
+const SLOT_HEADER_LEN: usize = SLOT_META_LEN + SLOT_LEN_PREFIX;
 
 /// Decides whether a received frame can possibly have a local consumer,
 /// consulted before it is copied into a receive ring.
@@ -576,7 +580,7 @@ impl RingGeometry {
     /// offset in a region is a multiple of [`INDEX_ALIGN`], which keeps each
     /// ring header's counters aligned for their atomic access.
     const fn slot_stride(slot_capacity: u32) -> usize {
-        (SLOT_META_LEN + SLOT_LEN_PREFIX + slot_capacity as usize).next_multiple_of(INDEX_ALIGN)
+        (SLOT_HEADER_LEN + slot_capacity as usize).next_multiple_of(INDEX_ALIGN)
     }
 
     /// Bytes a ring of `slots` slots of `slot_capacity` occupies:
@@ -692,7 +696,7 @@ pub struct FrameRing<'a> {
     consumer: &'a AtomicU32,
     /// The slot area — the region past the header, so a slot offset needs
     /// no header bias.
-    slots_region: &'a mut [u8],
+    slots_region: SharedBytes<'a>,
     slots: u32,
     slot_capacity: u32,
 }
@@ -711,36 +715,20 @@ impl<'a> FrameRing<'a> {
     /// * [`Errno::OutOfRange`] — `slots` is not a power of two, so slot
     ///   addressing could not mask the counter.
     #[cfg(not(loom))]
-    pub fn bind(region: &'a mut [u8], slots: u32, slot_capacity: u32) -> Result<Self, Errno> {
+    pub fn bind(
+        region: impl Into<SharedBytes<'a>>,
+        slots: u32,
+        slot_capacity: u32,
+    ) -> Result<Self, Errno> {
         if !slots.is_power_of_two() {
             return Err(Errno::OutOfRange);
         }
+        let region = region.into();
         if region.len() != RingGeometry::ring_len_for(slots, slot_capacity) {
             return Err(Errno::BufferTooSmall);
         }
-        let (header, slots_region) = region.split_at_mut(RING_HEADER_LEN);
-        // SAFETY: reinterpreting initialised `u8`s as `AtomicU32`s is the
-        // transmute `align_to_mut` documents, and it is valid here:
-        // `AtomicU32` has `u32`'s layout and no invalid bit pattern, so every
-        // 4-byte group of the header is a legal value. The split is computed
-        // rather than assumed, so nothing is taken on trust about the
-        // region's alignment — a misaligned base simply yields a non-empty
-        // prefix, which is rejected below. Atomics rather than plain reads
-        // are precisely what a peer process concurrently accessing these
-        // bytes requires.
-        //
-        // The *mut* form matters: these counters are stored to. Casting
-        // through a shared `&[u8]` first would derive them from a read-only
-        // tag, making every publication a write the borrow never granted.
-        let (prefix, cells, _) = unsafe { header.align_to_mut::<AtomicU32>() };
-        if !prefix.is_empty() {
-            return Err(Errno::BadAlignment);
-        }
-        // Shared from here, for the region's whole lifetime: the atomics'
-        // interior mutability is what the peer's concurrent access needs, and
-        // an exclusive borrow would claim a solitude that does not hold
-        // across an address space.
-        let cells: &'a [AtomicU32] = cells;
+        let (header, slots_region) = region.split_at(RING_HEADER_LEN)?;
+        let cells: &'a [AtomicU32] = header.into_cells()?;
         let (Some(producer), Some(consumer)) = (cells.get(PRODUCER_CELL), cells.get(CONSUMER_CELL))
         else {
             return Err(Errno::BadAlignment);
@@ -780,7 +768,7 @@ impl<'a> FrameRing<'a> {
         Ok(Self {
             producer,
             consumer,
-            slots_region,
+            slots_region: SharedBytes::from(slots_region),
             slots,
             slot_capacity,
         })
@@ -906,19 +894,16 @@ impl<'a> FrameRing<'a> {
         let frame_len = u32::try_from(frame.len()).map_err(|_| Errno::LengthOutOfRange)?;
         let (csum_start, csum_offset) = offload.offsets();
         let (gso_size, hdr_len) = offload.gso();
-        self.slots_region[offset] = offload.to_tag();
-        self.slots_region[offset + META_CSUM_START..offset + META_CSUM_START + 2]
-            .copy_from_slice(&csum_start.to_le_bytes());
-        self.slots_region[offset + META_CSUM_OFFSET..offset + META_CSUM_OFFSET + 2]
-            .copy_from_slice(&csum_offset.to_le_bytes());
-        self.slots_region[offset + META_GSO_SIZE..offset + META_GSO_SIZE + 2]
-            .copy_from_slice(&gso_size.to_le_bytes());
-        self.slots_region[offset + META_HDR_LEN..offset + META_HDR_LEN + 2]
-            .copy_from_slice(&hdr_len.to_le_bytes());
-        put_u32(self.slots_region, offset + META_ATTACHMENT, attachment);
-        put_u32(self.slots_region, offset + SLOT_META_LEN, frame_len);
-        let payload = offset + SLOT_META_LEN + SLOT_LEN_PREFIX;
-        self.slots_region[payload..payload + frame.len()].copy_from_slice(frame);
+        let mut header = [0u8; SLOT_HEADER_LEN];
+        header[0] = offload.to_tag();
+        put_u16(&mut header, META_CSUM_START, csum_start);
+        put_u16(&mut header, META_CSUM_OFFSET, csum_offset);
+        put_u16(&mut header, META_GSO_SIZE, gso_size);
+        put_u16(&mut header, META_HDR_LEN, hdr_len);
+        put_u32(&mut header, META_ATTACHMENT, attachment);
+        put_u32(&mut header, SLOT_META_LEN, frame_len);
+        self.slots_region.write(offset, &header)?;
+        self.slots_region.write(offset + SLOT_HEADER_LEN, frame)?;
         // Release last: the peer must not observe the counter before the
         // bytes it points at.
         self.publish_producer(head.wrapping_add(1));
@@ -962,40 +947,61 @@ impl<'a> FrameRing<'a> {
             return Ok(None);
         };
         let offset = self.slot_offset(tail);
-        let len = read_u32(self.slots_region, offset + SLOT_META_LEN) as usize;
+        let mut header = [0u8; SLOT_HEADER_LEN];
+        self.slots_region.read(offset, &mut header)?;
+        let len = read_u32(&header, SLOT_META_LEN) as usize;
         if len == 0 || len > self.slot_capacity as usize {
             // Consume the corrupt slot before refusing, so the ring
             // recovers rather than replaying the same corruption.
             self.publish_consumer(tail.wrapping_add(1));
             return Err(Errno::LengthOutOfRange);
         }
-        if out.len() < len {
+        let Some(frame) = out.get_mut(..len) else {
             return Err(Errno::BufferTooSmall);
-        }
-        let tag = self.slots_region[offset];
-        let csum_start = u16::from_le_bytes([
-            self.slots_region[offset + META_CSUM_START],
-            self.slots_region[offset + META_CSUM_START + 1],
-        ]);
-        let csum_offset = u16::from_le_bytes([
-            self.slots_region[offset + META_CSUM_OFFSET],
-            self.slots_region[offset + META_CSUM_OFFSET + 1],
-        ]);
-        let gso_size = u16::from_le_bytes([
-            self.slots_region[offset + META_GSO_SIZE],
-            self.slots_region[offset + META_GSO_SIZE + 1],
-        ]);
-        let hdr_len = u16::from_le_bytes([
-            self.slots_region[offset + META_HDR_LEN],
-            self.slots_region[offset + META_HDR_LEN + 1],
-        ]);
-        *offload = FrameOffload::decode(tag, csum_start, csum_offset, gso_size, hdr_len);
-        let payload = offset + SLOT_META_LEN + SLOT_LEN_PREFIX;
-        out[..len].copy_from_slice(&self.slots_region[payload..payload + len]);
+        };
+        *offload = FrameOffload::decode(
+            header[0],
+            read_u16(&header, META_CSUM_START),
+            read_u16(&header, META_CSUM_OFFSET),
+            read_u16(&header, META_GSO_SIZE),
+            read_u16(&header, META_HDR_LEN),
+        );
+        self.slots_region.read(offset + SLOT_HEADER_LEN, frame)?;
         // Release only now: the slot is free for the producer to refill
         // once its bytes have been copied out, not before.
         self.publish_consumer(tail.wrapping_add(1));
         Ok(Some(len))
+    }
+
+    /// Hand `each` the frames made for attachment generation `attachment`,
+    /// oldest first, each copied into `scratch` with its offload metadata,
+    /// taking at most a ring's worth: the producer refills the ring while it
+    /// is read, so a pass that took until it found the ring empty could be
+    /// held for as long as the producer kept up.
+    ///
+    /// A slot whose stored length is corrupt is consumed and passed over, as
+    /// [`Self::pop_with`] consumes it.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::pop_with`], bar the corrupt length, or the first error
+    /// `each` returns, which ends the pass.
+    pub fn take_pass(
+        &mut self,
+        attachment: u32,
+        scratch: &mut [u8],
+        mut each: impl FnMut(&mut [u8], FrameOffload) -> Result<(), Errno>,
+    ) -> Result<(), Errno> {
+        for _ in 0..self.slots {
+            let mut offload = FrameOffload::None;
+            match self.pop_with(attachment, &mut offload, scratch) {
+                Ok(Some(len)) => each(&mut scratch[..len], offload)?,
+                Ok(None) => break,
+                Err(Errno::LengthOutOfRange) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
     }
 
     /// Consume the oldest frame without copying it, whatever attachment it
@@ -1018,7 +1024,7 @@ impl<'a> FrameRing<'a> {
         if producer == tail {
             return Ok(None);
         }
-        let len = read_u32(self.slots_region, self.slot_offset(tail) + SLOT_META_LEN) as usize;
+        let len = self.slot_word(tail, SLOT_META_LEN)? as usize;
         self.publish_consumer(tail.wrapping_add(1));
         if len == 0 || len > self.slot_capacity as usize {
             return Err(Errno::LengthOutOfRange);
@@ -1049,15 +1055,21 @@ impl<'a> FrameRing<'a> {
     fn shed_stale(&mut self, attachment: u32) -> Result<Option<u32>, Errno> {
         let (producer, first) = self.snapshot()?;
         let mut tail = first;
-        while tail != producer
-            && read_u32(self.slots_region, self.slot_offset(tail) + META_ATTACHMENT) != attachment
-        {
+        while tail != producer && self.slot_word(tail, META_ATTACHMENT)? != attachment {
             tail = tail.wrapping_add(1);
         }
         if tail != first {
             self.publish_consumer(tail);
         }
         Ok((tail != producer).then_some(tail))
+    }
+
+    /// The little-endian word at `field` of `counter`'s slot.
+    fn slot_word(&self, counter: u32, field: usize) -> Result<u32, Errno> {
+        let mut word = [0u8; 4];
+        self.slots_region
+            .read(self.slot_offset(counter) + field, &mut word)?;
+        Ok(u32::from_le_bytes(word))
     }
 }
 
@@ -1104,10 +1116,11 @@ impl<'a> FrameRings<'a> {
     /// [`RingGeometry::region_len`] bytes.
     #[cfg(not(loom))]
     pub fn bind(
-        region: &'a mut [u8],
+        region: impl Into<SharedBytes<'a>>,
         geometry: RingGeometry,
         class: super::BufferClass,
     ) -> Result<Self, Errno> {
+        let region = region.into();
         if region.len() != geometry.region_len() {
             return Err(Errno::BufferTooSmall);
         }
@@ -1115,14 +1128,11 @@ impl<'a> FrameRings<'a> {
         let rx_ring_len = geometry.rx_ring_len();
         let mut rx: [Option<FrameRing<'a>>; MAX_RX_QUEUES as usize] =
             core::array::from_fn(|_| None);
-        // Peel each receive ring off the front of the region in turn.
-        // `mem::take` moves the remaining slice out so each split yields a
-        // view with the region's own `'a` lifetime (a plain reborrow in a
-        // loop would not), leaving the transmit ring as the tail.
-        let mut rest: &'a mut [u8] = region;
+        // Peel each receive ring off the front of the region in turn, leaving
+        // the transmit ring as the tail.
+        let mut rest = region;
         for slot in rx.iter_mut().take(rx_count) {
-            let current = core::mem::take(&mut rest);
-            let (head, tail) = current.split_at_mut(rx_ring_len);
+            let (head, tail) = rest.split_at(rx_ring_len)?;
             *slot = Some(FrameRing::bind(
                 head,
                 geometry.rx_slots(),
@@ -1196,13 +1206,28 @@ impl<'a> FrameRings<'a> {
     /// queue (`>= `[`Self::rx_queues`]) — fail closed, never an
     /// out-of-bounds access.
     pub fn rx_ring(&mut self, index: usize) -> Result<&mut FrameRing<'a>, Errno> {
+        Ok(self.rx_with_tx(index)?.0)
+    }
+
+    /// The receive ring for queue `index` and the transmit ring, together, so
+    /// a reader can queue its answer to each frame as it takes it.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::rx_ring`].
+    pub fn rx_with_tx(
+        &mut self,
+        index: usize,
+    ) -> Result<(&mut FrameRing<'a>, &mut FrameRing<'a>), Errno> {
         if index >= self.rx_count {
             return Err(Errno::OutOfRange);
         }
-        self.rx
+        let rx = self
+            .rx
             .get_mut(index)
             .and_then(Option::as_mut)
-            .ok_or(Errno::OutOfRange)
+            .ok_or(Errno::OutOfRange)?;
+        Ok((rx, &mut self.tx))
     }
 }
 
@@ -1710,7 +1735,9 @@ mod tests {
         let mut buffer = ring_buf::<{ RING_LEN + REGION_ALIGN_PADDING }>();
         let mut ring = ring(&mut buffer);
         ring.push(ATTACHED, &[4u8; 20]).expect("push");
-        put_u32(ring.slots_region, SLOT_META_LEN, 4096);
+        ring.slots_region
+            .write(SLOT_META_LEN, &4096u32.to_le_bytes())
+            .expect("corrupt the length");
         // The slot is consumed either way, so one corrupt frame cannot
         // wedge the ring — but the caller is never handed a length the
         // slot could not have held.
@@ -1809,7 +1836,9 @@ mod tests {
         ring.push(ATTACHED, &[1u8; 20]).expect("push");
         // Corrupt the queued slot's length prefix (past the offload-
         // metadata prefix) beyond capacity.
-        put_u32(ring.slots_region, SLOT_META_LEN, 4096);
+        ring.slots_region
+            .write(SLOT_META_LEN, &4096u32.to_le_bytes())
+            .expect("corrupt the length");
         let mut out = [0u8; 128];
         assert_eq!(ring.pop(ATTACHED, &mut out), Err(Errno::LengthOutOfRange));
         // The corrupt slot was consumed: the ring is usable again.
@@ -1944,7 +1973,9 @@ mod tests {
         ring.push_with(ATTACHED, FrameOffload::Validated, &[9u8; 30])
             .expect("push");
         // Corrupt the offload tag byte (slot start) to an unknown value.
-        ring.slots_region[0] = 0xFF;
+        ring.slots_region
+            .write(0, &[0xFF])
+            .expect("corrupt the tag");
         let mut out = [0u8; 128];
         let mut offload = FrameOffload::Validated;
         assert_eq!(

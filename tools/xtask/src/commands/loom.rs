@@ -73,8 +73,9 @@ pub const TARGETS: &[Target] = &[
         build: Build::SwappedAtomics,
         description: "the shared PCM and frame rings' release/acquire publication, \
                       which a total-store-ordered host would pass with both \
-                      orderings downgraded to Relaxed, and a frame taken past \
-                      the stale ones shed ahead of it",
+                      orderings downgraded to Relaxed, a frame taken past the \
+                      stale ones shed ahead of it, and a reading pass bounded \
+                      to a ring's worth against a producer that keeps it full",
     },
     Target {
         package: "tairix-kernel-sched-api",

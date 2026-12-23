@@ -112,7 +112,7 @@ fn staged_frames_play_shaped_with_the_right_side_first() {
     configure(&mut jack);
     let geometry = PcmGeometry::new(PERIOD * 8, SampleFormat::S32, 2).expect("geometry");
     let mut bytes = vec![0; geometry.region_len()];
-    let mut ring = PcmRing::bind(&mut bytes, geometry).expect("ring");
+    let mut ring = PcmRing::bind(&mut bytes[..], geometry).expect("ring");
     // Left high, right low: the right side's words come first.
     let mut frames = Vec::new();
     for _ in 0..PERIOD * PERIODS {

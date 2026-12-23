@@ -323,7 +323,7 @@ fn a_stream_s_samples_reach_the_mai_as_subframes() {
     let geometry =
         PcmGeometry::new(MIN_PERIOD_FRAMES * 8, SampleFormat::S24In32, 2).expect("geometry");
     let mut bytes = vec![0; geometry.region_len()];
-    let mut ring = PcmRing::bind(&mut bytes, geometry).expect("ring");
+    let mut ring = PcmRing::bind(&mut bytes[..], geometry).expect("ring");
     let mut frames = Vec::new();
     for _ in 0..MIN_PERIOD_FRAMES * PERIODS {
         frames.extend_from_slice(&0x0012_3456i32.to_le_bytes());
@@ -371,7 +371,7 @@ fn a_sink_taking_narrower_samples_gets_them_without_the_bits_below() {
     let geometry =
         PcmGeometry::new(MIN_PERIOD_FRAMES * 8, SampleFormat::S24In32, 2).expect("geometry");
     let mut bytes = vec![0; geometry.region_len()];
-    let mut ring = PcmRing::bind(&mut bytes, geometry).expect("ring");
+    let mut ring = PcmRing::bind(&mut bytes[..], geometry).expect("ring");
     let frames: Vec<u8> = (0..MIN_PERIOD_FRAMES * PERIODS * 2)
         .flat_map(|_| 0x0012_3456i32.to_le_bytes())
         .collect();

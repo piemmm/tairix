@@ -16,6 +16,7 @@ use tairix_abi::driver::net_channel::RxFilterPolicy;
 use tairix_abi::driver::net_ring::{
     aligned_region, FrameRings, RingGeometry, ServiceReport, REGION_ALIGN_PADDING,
 };
+use tairix_abi::driver::shared::SharedBytes;
 use tairix_abi::driver::BufferClass;
 use tairix_abi::net::{
     decode_accept_reply, decode_bind_reply, decode_send_reply, decode_socket_reply,
@@ -233,8 +234,8 @@ impl<N: Net> FrameService for HarvestedService<'_, N> {
         self.inner.class()
     }
 
-    fn region_mut(&mut self) -> &mut [u8] {
-        self.inner.region_mut()
+    fn region(&mut self) -> SharedBytes<'_> {
+        self.inner.region()
     }
 
     fn service(&mut self) -> Result<ServiceReport, Errno> {
@@ -270,7 +271,7 @@ fn local_service_generic<N: Net>(net: N, region: &mut [u8]) -> LocalFrameService
 /// as the service layer would.
 fn push_tx<N: Net>(fs: &mut LocalFrameService<'_, N>, frames: &[TxFrame]) {
     let mut rings =
-        FrameRings::bind(fs.region_mut(), GEOMETRY, BufferClass::NonSensitive).expect("bind");
+        FrameRings::bind(fs.region(), GEOMETRY, BufferClass::NonSensitive).expect("bind");
     for frame in frames {
         rings
             .tx
@@ -4024,8 +4025,8 @@ fn a_receive_the_driver_already_harvested_costs_no_doorbell() {
     // Stand in for the driver's interrupt: it fills the shared receive ring
     // — the region the client holds a mapping of — before waking the stack.
     {
-        let mut rings = FrameRings::bind(client.region_mut(), GEOMETRY, BufferClass::NonSensitive)
-            .expect("bind");
+        let mut rings =
+            FrameRings::bind(client.region(), GEOMETRY, BufferClass::NonSensitive).expect("bind");
         rings
             .rx_ring(0)
             .expect("rx0")
@@ -4038,8 +4039,8 @@ fn a_receive_the_driver_already_harvested_costs_no_doorbell() {
     );
     // Draining the ring is a local read of the shared region.
     {
-        let mut rings = FrameRings::bind(client.region_mut(), GEOMETRY, BufferClass::NonSensitive)
-            .expect("bind");
+        let mut rings =
+            FrameRings::bind(client.region(), GEOMETRY, BufferClass::NonSensitive).expect("bind");
         let mut out = vec![0u8; GEOMETRY.rx_slot_capacity() as usize];
         assert_eq!(
             rings.rx_ring(0).expect("rx0").pop(ATTACHED, &mut out),
@@ -6730,7 +6731,7 @@ fn arp_request_for(target: Ipv4Addr) -> Vec<u8> {
 /// `fs`'s receive ring.
 fn receive(fs: &mut impl FrameService, attachment: u32, frame: &[u8]) {
     let mut rings =
-        FrameRings::bind(fs.region_mut(), GEOMETRY, BufferClass::NonSensitive).expect("bind");
+        FrameRings::bind(fs.region(), GEOMETRY, BufferClass::NonSensitive).expect("bind");
     rings
         .rx_ring(0)
         .expect("rx0")

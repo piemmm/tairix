@@ -8,10 +8,8 @@
 //! honest — the in-crate unit tests drive one side at a time and cannot.
 //!
 //! The two sides each bind their *own* `FrameRing` over the *same* bytes,
-//! exactly as two processes each map one `shm` region. That aliasing is the
-//! situation being tested, so it is created deliberately here (a test may
-//! use `unsafe`; the shipped code never aliases a region within one address
-//! space).
+//! exactly as two processes each map one `shm` region, each through its own
+//! handle on them.
 //!
 //! What it proves: every frame crosses exactly once, in order, with its
 //! payload intact, and the consumer never reads a slot the producer had not
@@ -23,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 
-use tairix_abi::driver::net_ring::{aligned_region, FrameRing, RingGeometry, REGION_ALIGN_PADDING};
+use tairix_abi::driver::net_ring::{FrameRing, RingGeometry};
 use tairix_fuzzseed::region::SharedRegion;
 
 /// Ring dimensions: enough slots to allow real overlap, small enough that
@@ -34,8 +32,9 @@ const SLOTS: u32 = 8;
 const CAP: u32 = 256;
 
 /// Frames pushed through the ring. Large enough that the counters cycle the
-/// slot array hundreds of times and both sides block on each other often.
-const FRAMES: u32 = 20_000;
+/// slot array hundreds of times and both sides block on each other often;
+/// interpreted, where every access is checked for a race, twenty times.
+const FRAMES: u32 = if cfg!(miri) { 160 } else { 20_000 };
 
 /// Payload length of each frame.
 const PAYLOAD_LEN: usize = 200;
@@ -105,9 +104,7 @@ fn a_concurrent_producer_and_consumer_move_every_frame_exactly_once() {
     let ring_len = RingGeometry::new(SLOTS, SLOTS, CAP, CAP, 1)
         .expect("valid geometry")
         .rx_ring_len();
-    let region = aligned_region(vec![0; ring_len + REGION_ALIGN_PADDING].leak(), ring_len)
-        .expect("aligned region");
-    let shared = Arc::new(SharedRegion::over(region));
+    let shared = Arc::new(SharedRegion::zeroed(ring_len));
     // Set when the producer has pushed its last frame, so a consumer that
     // finds the ring empty knows whether more is coming.
     let done = Arc::new(AtomicBool::new(false));

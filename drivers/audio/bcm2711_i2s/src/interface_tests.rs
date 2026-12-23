@@ -302,7 +302,7 @@ fn transmitting(events: &[Event]) -> Option<bool> {
 fn stage(interface: &mut Under<'_>, frames: u32) {
     let geometry = PcmGeometry::new(PERIOD * 8, SampleFormat::S32, 2).expect("geometry");
     let mut bytes = vec![0; geometry.region_len()];
-    let mut ring = PcmRing::bind(&mut bytes, geometry).expect("ring");
+    let mut ring = PcmRing::bind(&mut bytes[..], geometry).expect("ring");
     let mut samples = Vec::new();
     for frame in 0..frames {
         samples.extend_from_slice(&i32::try_from(frame).expect("small").to_le_bytes());

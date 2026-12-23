@@ -2491,11 +2491,17 @@ boundary the change removes.
   buffer, and `bind` refuses a misaligned one (`Errno::BadAlignment`).
   Slot strides round up so every ring length keeps the next ring's header
   aligned.
-- `lib/abi/tests/net_ring_spsc.rs` is the proof: two threads over one
-  leaked region (aliased deliberately, modelling two process mappings)
-  move 20 000 sequence-stamped frames, asserting each crosses exactly once,
+- Each side binds over a `SharedBytes` handle (`tairix_abi::driver::shared`):
+  raw-pointer copies, claiming no exclusive borrow of bytes the peer writes.
+- `lib/abi/tests/net_ring_spsc.rs` is the proof: two threads, each through
+  its own handle on one region as two processes map one `shm` object, move
+  20 000 sequence-stamped frames (160 interpreted, where `cargo xtask miri`
+  checks every slot copy for a race), asserting each crosses exactly once,
   in order, untorn. The in-crate unit tests drive one side at a time and
   cannot show this.
+- A reading pass takes at most a ring's worth (`FrameRing::take_pass`), so a
+  producer refilling the ring as fast as it is read cannot hold the reader;
+  `tests/loom.rs` checks the bound under every interleaving.
 
 #### N17d — the receive pre-filter
 

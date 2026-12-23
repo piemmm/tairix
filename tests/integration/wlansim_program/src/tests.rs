@@ -14,7 +14,8 @@ use tairix_abi::driver::net::{
 };
 use tairix_abi::driver::net_channel::AttachParams;
 use tairix_abi::driver::net_ring::{
-    aligned_region, FrameOffload, FrameRings, RingGeometry, ServiceReport, REGION_ALIGN_PADDING,
+    aligned_region, FrameOffload, FrameRings, RingGeometry, RxDelivery, ServiceReport,
+    REGION_ALIGN_PADDING,
 };
 use tairix_abi::driver::wlan_channel::{
     wlan_notify_endpoint_for, JoinAuth, JoinParams, Mfp, WlanChannelRequest,
@@ -36,7 +37,8 @@ const JOINED: [u8; 6] = [0x06, 1, 2, 3, 4, 5];
 /// one the radio's openings number, so a frame carried unconverted shows.
 const WIRE: u32 = 40;
 
-/// A wire in memory: what was sent on it, and what it will deliver.
+/// A wire in memory: what was sent on it, and what it will deliver, of which
+/// it holds back what a full ring refuses, as a device does.
 struct Wire {
     sent: Vec<Vec<u8>>,
     inbox: VecDeque<Vec<u8>>,
@@ -66,14 +68,22 @@ impl Net for Wire {
         while let Some(len) = rings.tx.pop(WIRE, &mut frame).unwrap() {
             self.sent.push(frame[..len].to_vec());
         }
-        while let Some(frame) = self.inbox.pop_front() {
-            rings.deliver(WIRE, 0, FrameOffload::None, &frame).unwrap();
-        }
-        Ok(ServiceReport {
+        let mut report = ServiceReport {
             link: LinkState::Up,
             attachment: WIRE,
             ..ServiceReport::default()
-        })
+        };
+        while let Some(frame) = self.inbox.front() {
+            if matches!(
+                rings.deliver(WIRE, 0, FrameOffload::None, frame).unwrap(),
+                RxDelivery::RingFull
+            ) {
+                report.rx_ring_full = true;
+                break;
+            }
+            self.inbox.pop_front();
+        }
+        Ok(report)
     }
 }
 
@@ -278,6 +288,66 @@ fn a_frame_queued_for_one_opening_is_not_carried_onto_the_next() {
     let report = sim.service(&mut rings).unwrap();
     assert_eq!(report.transmitted, 0, "made for the first opening");
     assert!(sim.nic.sent.is_empty());
+}
+
+/// Regression: an opening emptied the bridge but not the wire, so the frame the
+/// wire held back for want of room, heard on the network the radio was leaving,
+/// was carried onto the one it joined.
+#[test]
+fn a_frame_the_wire_held_back_is_not_carried_onto_the_next_opening() {
+    let mut sim = WlanSim::new(
+        Wire {
+            sent: Vec::new(),
+            inbox: VecDeque::new(),
+        },
+        None,
+    )
+    .unwrap();
+    let geometry = RingGeometry::for_device(&sim.device_facts().unwrap(), None).unwrap();
+    let slots = geometry.rx_slots() as usize;
+    assert_eq!(
+        sim.geometry.rx_slots() as usize,
+        slots,
+        "the bridge's ring is the stack's"
+    );
+    let mut buffer = vec![0u8; geometry.region_len() + REGION_ALIGN_PADDING];
+    let region = aligned_region(&mut buffer, geometry.region_len()).unwrap();
+    let mut rings = FrameRings::bind(region, geometry, BufferClass::NonSensitive).unwrap();
+    let mut server = attached(&mut sim);
+    open_port(&mut server, &mut sim, 1, HOME);
+    // The stack's ring fills, then the bridge's, and the wire holds the last.
+    sim.nic
+        .inbox
+        .extend((0..2 * slots + 1).map(|_| frame(WPA2_BSSID)));
+    sim.service(&mut rings).unwrap();
+    sim.service(&mut rings).unwrap();
+    assert_eq!(sim.nic.inbox.len(), 1, "the wire holds one back");
+    call(
+        &mut server,
+        &mut sim,
+        &WlanChannelRequest::Disconnect { reason: 3 },
+    );
+    open_port(&mut server, &mut sim, 2, HOME);
+    let joined = sim.device_facts().unwrap().attachment.generation;
+    rings.rx_ring(0).unwrap().discard_queued().unwrap();
+    sim.service(&mut rings).unwrap();
+    let mut out = [0u8; 2048];
+    assert_eq!(
+        rings.rx_ring(0).unwrap().pop(joined, &mut out).unwrap(),
+        None,
+        "heard before the opening"
+    );
+    sim.nic.inbox.push_back(frame(WPA2_BSSID));
+    sim.service(&mut rings).unwrap();
+    assert!(
+        rings
+            .rx_ring(0)
+            .unwrap()
+            .pop(joined, &mut out)
+            .unwrap()
+            .is_some(),
+        "heard after it"
+    );
 }
 
 /// Regression: opening the port is a control call, which raises no interrupt,
