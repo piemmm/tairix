@@ -26,6 +26,8 @@ pub enum Unpredictable {
 /// The system control coprocessor a profile has.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum System {
+    /// The ARM3's.
+    Arm3,
     /// The SA-110's.
     Sa110,
     /// An ARMv7-A processor's, configured as RISC OS 5 configures it.
@@ -73,19 +75,27 @@ impl Profile {
 /// software runs on. R15 is stored as the ARM2 to ARM7 stored it, plus 12,
 /// since software written for them returns through the word it stored; the
 /// SA-110's plus 8 broke that software.
-pub static BIT26: Profile = Profile {
-    name: "26-bit",
-    isa: Isa::of(&[V2, Swp, V3, LongMultiply, V4, ConditionNever, Modes26, Fpa]),
-    stored_pc: 12,
-    alignment_faults: false,
-    vectors: 0,
-    unpredictable: Unpredictable::Execute,
-    psr: psr::NZCV | psr::I | psr::F | psr::M,
-    psr_user: psr::NZCV,
-    psr_privileged: psr::NZCV | psr::I | psr::F | psr::M,
-    psr_return: psr::NZCV | psr::I | psr::F | psr::M,
-    system: System::Sa110,
-};
+pub static BIT26: Profile = classic("26-bit", System::Sa110);
+
+/// [`BIT26`] with an ARM3's system control coprocessor: what the software of
+/// an Archimedes finds of its processor.
+pub static ARM3: Profile = classic("ARM3", System::Arm3);
+
+const fn classic(name: &'static str, system: System) -> Profile {
+    Profile {
+        name,
+        isa: Isa::of(&[V2, Swp, V3, LongMultiply, V4, ConditionNever, Modes26, Fpa]),
+        stored_pc: 12,
+        alignment_faults: false,
+        vectors: 0,
+        unpredictable: Unpredictable::Execute,
+        psr: psr::NZCV | psr::I | psr::F | psr::M,
+        psr_user: psr::NZCV,
+        psr_privileged: psr::NZCV | psr::I | psr::F | psr::M,
+        psr_return: psr::NZCV | psr::I | psr::F | psr::M,
+        system,
+    }
+}
 
 /// ARMv7-A with ARMv8-A's AArch32 additions, configured as RISC OS 5
 /// configures it: alignment faults on, the vectors high.

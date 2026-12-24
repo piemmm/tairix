@@ -158,7 +158,7 @@ fn attempt(os: &mut Os<'_>, swi: u32, args: &[u32]) -> Outcome {
             Outcome::Refused
         }
         Err(Fail::Unwind(Unwind::Stopped)) => Outcome::Stopped,
-        Err(Fail::Unwind(Unwind::Transfer)) => Outcome::Aborted,
+        Err(Fail::Unwind(Unwind::Transfer | Unwind::Abort(_))) => Outcome::Aborted,
         Err(Fail::Unwind(unwind)) => {
             let line = if swi == CLI {
                 os.read_zstring(args[0], 255).unwrap_or_default()

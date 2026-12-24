@@ -155,9 +155,12 @@ fn check_stop(session: &mut Session, accesses: &[Access], address: u32, write: b
             .any(|access| register_at(address & !3, write, on_the_bus(access)) == Some(register)),
         "{refusal:?}, for none of {made:?}"
     );
-    let tier_1 = write && register.tier() == Some(Tier::One);
+    let tier_1 = register.tier(write) == Some(Tier::One);
     let fits = match refusal.why {
-        Why::RasterEffect => tier_1 && !matches!(register.kind(), Kind::Vinit | Kind::Cinit),
+        Why::RasterEffect => matches!(
+            register.kind(),
+            Kind::Palette | Kind::Border | Kind::CursorColour | Kind::Vstart | Kind::Vend
+        ),
         Why::NotModelled => !tier_1,
         Why::NotMachineMode => false,
     };

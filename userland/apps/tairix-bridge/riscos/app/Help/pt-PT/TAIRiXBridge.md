@@ -29,6 +29,14 @@ assim por diante, cada uma com o que executa — em Máquinas, no menu do TAIRiX
 Bridge na barra de ícones. Fechar a janela deixa a máquina e os seus programas a
 correr.
 
+Alguns jogos controlam diretamente o hardware do Archimedes da Acorn. O TAIRiX
+Bridge executa um jogo assim em modo máquina: numa máquina só dele, um
+Archimedes. Passa-o para lá por si mesmo assim que o jogo recorre a esse
+hardware, e um aviso indica-o; se o jogo já mostrou algo, alterou um ficheiro
+ou se juntou ao ambiente de trabalho do RISC OS, pergunta primeiro. A escolha
+é memorizada. Para a mudar, abra o menu da pasta do jogo e escolha Automático,
+Ligado ou Desligado em Modo máquina.
+
 A janela de uma sessão lista as suas tarefas, cada uma com a sua memória e se
 está em pausa ou ocupada, e o que ocupam as áreas partilhadas da sessão. Executar escolhe
 um ficheiro para executar; um ficheiro largado na janela, ou aberto com o

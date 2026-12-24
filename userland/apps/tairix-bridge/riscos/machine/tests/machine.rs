@@ -261,18 +261,18 @@ fn a_misaligned_store_stops_naming_the_register_its_word_reached() {
 fn a_register_tier_1_does_not_model_stops_the_program_naming_its_tier() {
     let mut session = archimedes();
     let code = [ENTER_OS, 0xE5D0_1000, EXIT]; // LDRB R1, [R0]
-    let status = 0x0320_0010;
+    let request = 0x0320_0014;
     assert_eq!(
-        run(&mut session, &code, &[status]),
+        run(&mut session, &code, &[request]),
         Outcome::Unmodelled(Unmodelled::Access {
-            address: status,
+            address: request,
             write: false
         })
     );
-    let refusal = refused(&mut session, status, false);
+    let refusal = refused(&mut session, request, false);
     assert_eq!(
         (refusal.register.kind(), refusal.why),
-        (Kind::IocStatus, Why::NotModelled)
+        (Kind::IocRequest, Why::NotModelled)
     );
     assert!(
         refusal
@@ -280,6 +280,102 @@ fn a_register_tier_1_does_not_model_stops_the_program_naming_its_tier() {
             .ends_with("which tier 2 of machine mode models"),
         "{refusal}"
     );
+}
+
+/// What software looking for hardware finds: a network's interface not
+/// there to answer, no I/O extension block, and nothing on the printer port
+/// a joystick's adapter would drive.
+#[test]
+fn a_program_looking_for_hardware_the_machine_does_not_fit_finds_none() {
+    let mut session = archimedes();
+    let code = [
+        ENTER_OS,
+        0xE5C0_1000, // STRB R1, [R0]
+        0xE5D0_3000, // LDRB R3, [R0]
+        0xE58C_3000, // STR R3, [R12]
+        0xE5C2_1010, // STRB R1, [R2, #&10]
+        0xE5D2_3050, // LDRB R3, [R2, #&50]
+        0xE58C_3004, // STR R3, [R12, #4]
+        EXIT,
+    ];
+    assert_eq!(
+        run(&mut session, &code, &[0x033A_0000, 0x82, 0x0325_0000]),
+        Outcome::Ended(Ended::Exit { code: 0 })
+    );
+    assert_eq!(result(&mut session, 0), 0xFF, "no ADLC's status");
+    assert_eq!(result(&mut session, 1), 0xFF, "not an IOEB's 5");
+}
+
+/// IOC's own registers.
+const IOC: u32 = 0x0320_0000;
+
+/// `LDRB R1, [R0, #offset]`, `STR R1, [R12], #4`.
+const fn ioc_read(offset: u32) -> [u32; 2] {
+    [0xE5D0_1000 | offset, 0xE48C_1004]
+}
+
+#[test]
+fn irq_a_s_status_shows_the_interrupts_a_program_holds_and_none_it_has_taken() {
+    const STATUS: u32 = 0x10;
+    let mut session = archimedes();
+    let mut code = vec![
+        ENTER_OS,
+        0xEF00_0014, // SWI OS_IntOff
+    ];
+    code.extend(ioc_read(STATUS));
+    code.extend([
+        0xE592_3000, // LDR R3, [R2]: until the test says
+        0xE333_0000, // TEQ R3, #0
+        0x0AFF_FFFC, // BEQ back to the LDR
+    ]);
+    code.extend(ioc_read(STATUS));
+    code.push(0xEF00_0013); // SWI OS_IntOn
+    code.extend(ioc_read(STATUS));
+    code.push(EXIT);
+    let told = RESULTS + 0x100;
+    assert_eq!(
+        run(&mut session, &code, &[IOC, 0, told]),
+        Outcome::Budget,
+        "waiting to be told"
+    );
+    session.pass_time(4);
+    session.kernel.os().write_words(told, &[1]).expect("told");
+    assert_eq!(session.run(1000), Outcome::Ended(Ended::Exit { code: 0 }));
+    assert_eq!(result(&mut session, 0), 0xC0, "nothing waits");
+    assert_eq!(result(&mut session, 1), 0xE8, "the clock's and the sync's");
+    assert_eq!(result(&mut session, 2), 0xC0, "both taken");
+}
+
+/// A program that waits on IOC's flyback pin alone, as one that knows
+/// nothing of the vertical sync event does: held until a frame comes, once
+/// for each.
+#[test]
+fn a_program_paces_itself_by_the_flyback_pin() {
+    let mut session = archimedes();
+    let code = [
+        ENTER_OS,
+        // Until low, then until high, then one more frame counted.
+        0xE5D0_1000, // LDRB R1, [R0]
+        0xE311_0080, // TST R1, #&80
+        0x1AFF_FFFC, // BNE back to the LDRB
+        0xE5D0_1000, // LDRB R1, [R0]
+        0xE311_0080, // TST R1, #&80
+        0x0AFF_FFFC, // BEQ back to the LDRB
+        0xE282_2001, // ADD R2, R2, #1
+        0xE58C_2000, // STR R2, [R12]
+        0xEAFF_FFF6, // B back to the first LDRB
+    ];
+    store(&mut session, RESULTS, &[0; 4]);
+    assert_eq!(run(&mut session, &code, &[IOC, 0, 0]), Outcome::Budget);
+    let mut counted = result(&mut session, 0);
+    for frame in 0..3 {
+        assert_eq!(session.run(1 << 20), Outcome::Budget);
+        assert_eq!(result(&mut session, 0), counted, "{frame}: none passed");
+        session.pass_time(2);
+        assert_eq!(session.run(1 << 20), Outcome::Budget);
+        counted += 1;
+        assert_eq!(result(&mut session, 0), counted, "{frame}: one passed");
+    }
 }
 
 #[test]
@@ -903,6 +999,21 @@ fn outside_machine_mode_a_program_reaching_for_the_chips_where_nothing_is_mapped
     assert_eq!(
         refusal.to_string(),
         "it wrote palette register 1 of VIDC1 at &3400000, which only machine mode models"
+    );
+    let mut session = shared();
+    let econet = 0x033A_0000;
+    assert_eq!(
+        run(&mut session, &[ENTER_OS, STORE_R1, EXIT], &[econet, 0]),
+        Outcome::Unmodelled(Unmodelled::Access {
+            address: econet,
+            write: true
+        })
+    );
+    let refusal = refused(&mut session, econet, true);
+    assert_eq!(
+        (refusal.register.kind(), refusal.why),
+        (Kind::Bank, Why::NotMachineMode),
+        "a probe machine mode answers as finding nothing"
     );
     let mut session = shared();
     let unlaid = SHARED.stacks.undefined.end;

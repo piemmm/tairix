@@ -19,6 +19,7 @@ use alloc::vec::Vec;
 
 use tairix_fsmeta::preset::acorn::RISC_OS_EPOCH_TO_UNIX_SECS;
 use tairix_riscos_arm::cpu::State;
+use tairix_riscos_arm::profile::{Profile, BIT26};
 use tairix_riscos_arm::psr;
 
 pub use crate::clock::Deadlines;
@@ -217,6 +218,14 @@ impl Model {
         }
     }
 
+    /// The processor its 26-bit code runs on.
+    const fn classic(self) -> &'static Profile {
+        match self {
+            Self::RiscOs5 { .. } => &BIT26,
+            Self::Machine(machine) => machine.processor(),
+        }
+    }
+
     /// The machine machine mode models, none for RISC OS 5.
     const fn machine(self) -> Option<crate::machine::Machine> {
         match self {
@@ -289,6 +298,14 @@ pub enum Fail {
     Error(u32),
     /// Control leaves for somewhere that does not return here.
     Unwind(Unwind),
+}
+
+impl Fail {
+    /// The abort of an access at `address`.
+    #[must_use]
+    pub const fn aborted(address: u32) -> Self {
+        Self::Unwind(Unwind::Abort(address))
+    }
 }
 
 impl From<Unwind> for Fail {
@@ -558,7 +575,7 @@ impl Kernel {
         let mut host = config.host;
         let locale = crate::territory::uk::locale(config.zone, host.real_time());
         let world = World {
-            processor: Processor::new(bits, config.memo_pages),
+            processor: Processor::new(bits, config.model.classic(), config.memo_pages),
             host,
             routines,
             depth: 0,

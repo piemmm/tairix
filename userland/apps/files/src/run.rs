@@ -145,7 +145,7 @@ mod program {
     };
     use tairix_abi::window_ipc::{
         BundleRunPath, LandingOutcome, LandingStep, RegisteredApplication, RiscOsChoices,
-        RiscOsChoicesChange, RiscOsMachineChange,
+        RiscOsChoicesChange,
     };
     use tairix_abi::window_ipc::{MenuAnchor, MenuOwner};
     use tairix_abi::{
@@ -13181,17 +13181,22 @@ mod program {
                 Some(ContextChoice::OpenWithRiscOs(index)) => {
                     run_with_riscos(gesture, index, acts.launcher, acts.menu.client)
                 }
-                Some(ContextChoice::RiscOsMachineMode) => choose_riscos(
+                Some(ContextChoice::RiscOsMachineMode(mode)) => choose_riscos(
                     gesture,
                     acts.menu.client,
-                    crate::riscos::machine_mode_toggled,
+                    RiscOsChoicesChange {
+                        profile: None,
+                        machine_mode: Some(mode),
+                    },
                 ),
-                Some(ContextChoice::RiscOsProfile(profile)) => {
-                    choose_riscos(gesture, acts.menu.client, |_| RiscOsChoicesChange {
+                Some(ContextChoice::RiscOsProfile(profile)) => choose_riscos(
+                    gesture,
+                    acts.menu.client,
+                    RiscOsChoicesChange {
                         profile: Some(profile),
-                        machine: RiscOsMachineChange::Keep,
-                    })
-                }
+                        machine_mode: None,
+                    },
+                ),
                 Some(ContextChoice::NewFolder) => {
                     begin_new_entry(browser, overlays, NewEntry::Folder)
                 }
@@ -13376,15 +13381,15 @@ mod program {
             .flatten()
     }
 
-    /// Ask the registry to keep the choice `choose` makes for the RISC OS
+    /// Ask the registry to keep the choice `made` for the RISC OS
     /// application `gesture` was opened on, with each the menu made before
     /// it: the registry's answer is what the menu then shows.
     fn choose_riscos(
         gesture: &mut OpenMenuState,
         client: &mut WindowClient<app::RtWindowTransport>,
-        choose: impl FnOnce(RiscOsChoices) -> RiscOsChoicesChange,
+        made: RiscOsChoicesChange,
     ) -> (bool, bool) {
-        let Some((key, change)) = gesture.riscos_kept.change(choose) else {
+        let Some((key, change)) = gesture.riscos_kept.change(made) else {
             return (false, false);
         };
         match client.remember_riscos_choices(key, change) {

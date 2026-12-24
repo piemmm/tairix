@@ -1,6 +1,6 @@
 [package]
 name = "tairix-test-riscos-qemu-aarch64"
-description = "plans/RISCOS-EMULATOR.md RO55 QEMU integration test: boot the graphical desktop on the aarch64 virt board, write an Obey file at a terminal, run it through TAIRiX Bridge as the desktop hands a document over, and pass once the screen it writes to is on the desktop"
+description = "plans/RISCOS-EMULATOR.md RO55 QEMU integration test: boot the graphical desktop on the aarch64 virt board, write an Obey file at a terminal, run it through TAIRiX Bridge as the desktop hands a document over, and pass once the screen it writes to is on the desktop; and the same of a program that stops at an Archimedes's chips and is moved to machine mode"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -19,6 +19,11 @@ path = "src/lib.rs"
 [[bin]]
 name = "tairix-test-riscos-qemu-aarch64"
 path = "src/main.rs"
+
+# A program that stops at an Archimedes's chips, moved to machine mode.
+[[bin]]
+name = "tairix-test-riscos-machine-qemu-aarch64"
+path = "src/machine.rs"
 
 [target.'cfg(all(target_arch = "aarch64", target_os = "none"))'.dependencies]
 tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }

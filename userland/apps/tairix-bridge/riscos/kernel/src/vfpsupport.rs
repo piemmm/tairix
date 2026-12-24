@@ -888,10 +888,7 @@ fn undefined(os: &mut Os<'_>, _regs: &mut Regs) -> Result<(), Fail> {
         return Ok(());
     }
     let context = os.world.vfp_support.active;
-    let outer = core::mem::replace(&mut os.world.swi_at, at);
-    let switched = switch_to(os, context, header);
-    os.world.swi_at = outer;
-    match switched {
+    match os.at_instruction(at, |os| switch_to(os, context, header)) {
         Ok(()) => {
             let mut again = os.registers();
             again.r[15] = at;

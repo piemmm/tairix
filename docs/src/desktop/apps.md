@@ -1243,11 +1243,11 @@ the grants the file manager may have pending to the session are sightings,
 so what it hands over keeps the rest. The context menu of a RISC OS
 application's own folder asks the registry what it keeps for the application
 as the menu opens, the same way, and once it answers holds what the user
-chose for it: *Machine Mode* and *Processor* ▸ *As the Program Declares*,
-*26-bit* or *32-bit*. Each change asked of the registry
+chose for it: *Machine Mode* ▸ *Automatic*, *On* or *Off*, and *Processor* ▸
+*As the Program Declares*, *26-bit* or *32-bit*. Each change asked of the registry
 (`RememberRiscOsChoices`) names only the choices made in the menu since the
 registry last answered, so one made elsewhere meanwhile — machine mode
-accepted in the emulator — stands, and the rows are restated from the answer.
+remembered by the emulator — stands, and the rows are restated from the answer.
 An application the registry keeps nothing for has no such rows, and a change
 it refuses is stated. Any of these requests, and a
 RISC OS hand-over, that the desktop answers `Busy` — it has not yet read the

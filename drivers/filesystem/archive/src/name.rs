@@ -138,6 +138,44 @@ pub(crate) fn to_riscos(name: &[u8], max: usize) -> Option<Vec<u8>> {
     owned(spelt)
 }
 
+/// A zip member's `path` as RISC OS's archivers spell it, served: RISC OS's
+/// Latin-1 with its hard spaces, a leaf's `/` already the `.` every other
+/// system reads. A byte RISC OS has no character for is code page 437's.
+pub(crate) fn path_from_riscos(path: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    out.try_reserve(path.len().saturating_mul(char::MAX_LEN_UTF8))
+        .ok()?;
+    for &byte in path {
+        let ch = match byte {
+            b'/' | b'.' | b' ' => char::from(byte),
+            _ => acorn::latin1_char(acorn::crossed_name_byte(byte))
+                .unwrap_or_else(|| tairix_cp437::char_of(byte)),
+        };
+        out.extend_from_slice(ch.encode_utf8(&mut [0; char::MAX_LEN_UTF8]).as_bytes());
+    }
+    Some(out)
+}
+
+/// The served path of `parts` as RISC OS's archivers spell it in a zip,
+/// which [`path_from_riscos`] reads back, or `None` where RISC OS could not
+/// hold one of its names.
+pub(crate) fn path_to_riscos(parts: &[&[u8]]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(parts.iter().map(|part| part.len() + 1).sum())
+        .ok()?;
+    for (at, part) in parts.iter().enumerate() {
+        if at > 0 {
+            out.push(b'/');
+        }
+        let leaf = acorn::leaf_to_riscos(part).ok()?;
+        out.extend(leaf.as_bytes().iter().map(|&byte| match byte {
+            b'/' => b'.',
+            other => other,
+        }));
+    }
+    Some(out)
+}
+
 /// `bytes`, held, or `None` where no room could be had for them.
 fn owned(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();

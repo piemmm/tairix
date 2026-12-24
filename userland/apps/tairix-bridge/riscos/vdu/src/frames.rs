@@ -80,6 +80,12 @@ impl Frames {
         passed
     }
 
+    /// Whether the chips latched a frame the interrupt has yet to work
+    /// through.
+    pub(crate) const fn waiting(&self) -> bool {
+        self.latched > self.counted
+    }
+
     /// When frame `n` begins, in monotonic centiseconds: when the count took
     /// its rate, for one whole by then.
     const fn time_of(&self, n: u64, rate: u32) -> u64 {
@@ -240,9 +246,12 @@ mod tests {
     #[test]
     fn the_chips_latch_the_frames_the_interrupt_has_yet_to_take() {
         let mut frames = Frames::new(100);
+        assert!(!frames.waiting());
         assert_eq!(frames.take(Worker::Latch, 104, 50), 2);
         assert_eq!(frames.take(Worker::Latch, 104, 50), 0, "latched once");
+        assert!(frames.waiting());
         assert_eq!(frames.take(Worker::Interrupt, 106, 50), 3);
+        assert!(!frames.waiting(), "one the chips have yet to latch");
         assert_eq!(frames.take(Worker::Latch, 106, 50), 1);
     }
 

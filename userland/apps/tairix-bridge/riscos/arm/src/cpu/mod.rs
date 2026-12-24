@@ -688,7 +688,7 @@ impl Cpu {
     /// The processor's caches at `level`, from zero, as its programmers'
     /// model describes them; none past the last.
     #[must_use]
-    pub const fn cache(&self, level: u32) -> Option<crate::SplitCache> {
+    pub const fn cache(&self, level: u32) -> Option<crate::Cache> {
         self.cp15.cache(level)
     }
 

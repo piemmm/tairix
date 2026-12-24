@@ -326,7 +326,7 @@ fn quit(os: &mut Os<'_>, error: Option<u32>) -> Result<(), Fail> {
     }
     let mut close = Regs::default();
     close.r[..2].copy_from_slice(&[handle, TASK]);
-    let _ = os.perform(X | wimp::CLOSE_DOWN, &mut close);
+    os.perform_quietly(X | wimp::CLOSE_DOWN, &mut close)?;
     if let Some(block) = error {
         return Err(Fail::Unwind(os.raise_or_exit(block)));
     }

@@ -571,6 +571,31 @@ impl<'a> Request<'a> {
         )
     }
 
+    /// Whether it asks for a file or a directory to be changed, or for a file
+    /// to be opened for that.
+    #[must_use]
+    pub const fn writes(&self) -> bool {
+        match self {
+            Self::Open { update, .. } => *update,
+            Self::Close { stamp, .. } => stamp.is_some(),
+            Self::WriteBytes { .. }
+            | Self::SetExtent { .. }
+            | Self::Create { .. }
+            | Self::CreateDir { .. }
+            | Self::WriteInfo { .. }
+            | Self::Delete { .. }
+            | Self::Rename { .. } => true,
+            Self::Roots
+            | Self::Read { .. }
+            | Self::List { .. }
+            | Self::ReadBytes { .. }
+            | Self::Sync { .. }
+            | Self::ReadOpen { .. }
+            | Self::Space { .. }
+            | Self::Reveal { .. } => false,
+        }
+    }
+
     /// The request as its bytes, appended to `out`; the caller has bounded
     /// every field.
     pub fn encode(&self, out: &mut Vec<u8>) {

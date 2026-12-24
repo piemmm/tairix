@@ -77,7 +77,7 @@ fn hostile(os: &mut Os<'_>, rng: &mut Prng) -> u32 {
 /// memory takes.
 fn answered_as_a_value(outcome: Result<(), Fail>) {
     match outcome {
-        Ok(()) | Err(Fail::Error(_) | Fail::Unwind(Unwind::Transfer)) => {}
+        Ok(()) | Err(Fail::Error(_) | Fail::Unwind(Unwind::Abort(_))) => {}
         Err(Fail::Unwind(unwind)) => panic!("unwound: {unwind:?}"),
     }
 }

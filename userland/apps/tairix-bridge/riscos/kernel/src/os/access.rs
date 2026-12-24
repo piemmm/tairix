@@ -191,7 +191,7 @@ impl<'a> Reach<'a, '_> {
                 .map(|words| copy_out(words, offset, &mut out[done..done + n]))
                 .is_some()
         })
-        .map_err(|at| self.os.aborted(at))
+        .map_err(Fail::aborted)
     }
 
     /// Appends `length` bytes of guest memory from `address` to `out`. The
@@ -211,7 +211,7 @@ impl<'a> Reach<'a, '_> {
         self.walk(address, length, false, |os, frame, _, _, _| {
             os.memory.frame_words(frame).is_some()
         })
-        .map_err(|at| self.os.aborted(at))?;
+        .map_err(Fail::aborted)?;
         out.try_reserve(length).map_err(|_| self.os.no_memory())?;
         let start = out.len();
         out.resize(start + length, 0);
@@ -246,7 +246,7 @@ impl<'a> Reach<'a, '_> {
                 .map(|words| copy_in(words, offset, &bytes[done..done + n]))
                 .is_some()
         })
-        .map_err(|at| self.os.aborted(at))
+        .map_err(Fail::aborted)
     }
 
     /// The words of the page holding `address`, which the rights may write,
@@ -266,7 +266,7 @@ impl<'a> Reach<'a, '_> {
         let Some((frame, offset)) = page_of(self.os, address, length, true, self.privileged)
             .filter(|&(frame, _)| self.os.memory.frame_words(frame).is_some())
         else {
-            return Err(self.os.aborted(address));
+            return Err(Fail::aborted(address));
         };
         self.os
             .memory
@@ -291,7 +291,7 @@ impl<'a> Reach<'a, '_> {
         let Some((frame, offset)) = page_of(self.os, address, length, false, self.privileged)
             .filter(|&(frame, _)| self.os.memory.frame_words(frame).is_some())
         else {
-            return Err(self.os.aborted(address));
+            return Err(Fail::aborted(address));
         };
         self.os
             .memory
@@ -308,7 +308,7 @@ impl<'a> Reach<'a, '_> {
     pub fn read_byte(&mut self, address: u32) -> Result<u8, Fail> {
         let value = readable(self.os, address, 1, self.privileged)
             .map(|(words, offset)| byte(words, offset));
-        value.ok_or_else(|| self.os.aborted(address))
+        value.ok_or(Fail::aborted(address))
     }
 
     /// The first byte at or after `address` that is not a space, and where
@@ -376,7 +376,7 @@ impl<'a> Reach<'a, '_> {
         if address.is_multiple_of(4) {
             let value = readable(self.os, address, 4, self.privileged)
                 .map(|(words, offset)| words[offset / 4]);
-            return value.ok_or_else(|| self.os.aborted(address));
+            return value.ok_or(Fail::aborted(address));
         }
         let mut bytes = [0; 4];
         self.read_bytes(address, &mut bytes)?;
@@ -415,7 +415,7 @@ impl<'a> Reach<'a, '_> {
                 })
                 .is_some()
         })
-        .map_err(|at| self.os.aborted(at))
+        .map_err(Fail::aborted)
     }
 
     /// Writes `words` from `address` on, each as [`Reach::write_word`]
@@ -440,7 +440,7 @@ impl<'a> Reach<'a, '_> {
                 })
                 .is_some()
         })
-        .map_err(|at| self.os.aborted(at))
+        .map_err(Fail::aborted)
     }
 
     /// Fills `out` from guest memory at `address` as far as the rights read
@@ -514,7 +514,7 @@ impl<'a> Reach<'a, '_> {
     ) -> Result<(Vec<u8>, bool), Fail> {
         match self.bytes_until(address, most, ends, true)? {
             Ok(read) => Ok(read),
-            Err(at) => Err(self.os.aborted(at)),
+            Err(at) => Err(Fail::aborted(at)),
         }
     }
 
@@ -597,7 +597,7 @@ impl<'a> Reach<'a, '_> {
         while done < most {
             let at = address.wrapping_add(done);
             let Some((words, offset)) = readable(self.os, at, 0, self.privileged) else {
-                return Err(self.os.aborted(at));
+                return Err(Fail::aborted(at));
             };
             let span = (PAGE_SIZE - len32(offset)).min(most - done);
             let found = (0..span).find(|&n| ends(byte(words, offset + n as usize)));

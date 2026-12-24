@@ -1695,6 +1695,28 @@ fn revealed(
     (reply, handed)
 }
 
+/// The server tells of each request whether it writes, the front end moving a
+/// program to machine mode only while none of its has: one refused counts, as
+/// a change may be part made, and one that does not decode does not.
+#[test]
+fn the_server_says_whether_what_it_served_writes() {
+    let tree = Tree::new().file("/Note", b"text");
+    let mut server = server(&tree, true);
+    let mut writes = |request: &[u8]| {
+        server.serve_revealing(request, &mut Vec::new(), &mut |_| Err(Refusal::Failed))
+    };
+    let mut asked = |request: Request<'_>| {
+        let mut bytes = Vec::new();
+        request.encode(&mut bytes);
+        writes(&bytes)
+    };
+    let path = b"Note";
+    assert!(!asked(Request::Read { root: 0, path }));
+    assert!(asked(Request::Delete { root: 0, path }));
+    assert!(asked(Request::Delete { root: 0, path }), "none to delete");
+    assert!(!writes(b"\xFF"));
+}
+
 #[test]
 fn a_reveal_hands_its_revealer_the_directory_named_and_refuses_anything_else() {
     let tree = Tree::new().dir("/Apps/Sub").file("/Note", b"text");

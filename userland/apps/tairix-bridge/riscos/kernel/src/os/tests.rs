@@ -1069,12 +1069,11 @@ fn a_read_into_host_memory_aborts_before_the_host_grants_room_no_guest_memory_ba
     os.read_onto(&mut grown, DATA + 2, 3).expect("appended");
     assert_eq!(grown, b"xycde");
     let end = APPLICATION + crate::testkit::SLOT_BYTES;
-    let refused = os.read_vec(end - 4, usize::MAX);
-    assert!(
-        matches!(refused, Err(Fail::Unwind(_))),
-        "the abort, not a refused grant: {refused:?}"
+    assert_eq!(
+        os.read_vec(end - 4, usize::MAX),
+        Err(Fail::aborted(end)),
+        "the abort at the first page past, not a refused grant"
     );
-    assert_eq!(os.world.last_abort.address, end, "at the first page past");
     let mut kept = b"z".to_vec();
     assert!(os.read_onto(&mut kept, end - 1, 2).is_err());
     assert_eq!(kept, b"z", "nothing appended by a read that aborts");
@@ -1135,11 +1134,11 @@ fn a_routine_acting_for_a_user_mode_caller_reaches_memory_with_its_rights() {
         os.as_caller().read_word(zero).is_ok(),
         "user mode reads zero page"
     );
-    assert!(
-        os.as_caller().write_word(zero, 1).is_err(),
+    assert_eq!(
+        os.as_caller().write_word(zero, 1),
+        Err(Fail::aborted(zero)),
         "but may not write it"
     );
-    assert_eq!(os.world.last_abort.address, zero, "aborting there");
     assert!(
         os.as_caller().read_word(stack).is_err(),
         "nor reach a stack"
@@ -1197,14 +1196,16 @@ fn words_cross_a_page_at_every_alignment_and_stop_at_the_first_page_refused() {
     }
     let end = APPLICATION + crate::testkit::SLOT_BYTES;
     let mut os = s.kernel.os();
-    assert!(os.write_words(end - 8, &words).is_err());
-    assert_eq!(os.world.last_abort.address, end, "at the first page past");
+    assert_eq!(
+        os.write_words(end - 8, &words),
+        Err(Fail::aborted(end)),
+        "at the first page past"
+    );
     let mut back = [0; 2];
     os.read_words(end - 8, &mut back)
         .expect("the words before it");
     assert_eq!(back, [words[0], words[1]], "written up to the page refused");
-    assert!(os.read_words(end - 8, &mut [0; 3]).is_err());
-    assert_eq!(os.world.last_abort.address, end);
+    assert_eq!(os.read_words(end - 8, &mut [0; 3]), Err(Fail::aborted(end)));
 }
 
 #[test]
@@ -1234,8 +1235,11 @@ fn a_string_is_read_across_pages_to_its_end_or_the_byte_after_the_most() {
     let end = APPLICATION + crate::testkit::SLOT_BYTES;
     s.write(end - 2, b"xy");
     let mut os = s.kernel.os();
-    assert!(os.read_until(end - 2, 100, zero).is_err());
-    assert_eq!(os.world.last_abort.address, end, "at the first page past");
+    assert_eq!(
+        os.read_until(end - 2, 100, zero),
+        Err(Fail::aborted(end)),
+        "at the first page past"
+    );
 }
 
 /// A built-in whose one routine calls itself through its entry, each call
@@ -1282,4 +1286,73 @@ fn a_routine_the_host_calls_into_itself_meets_the_nesting_bound() {
         "each call within the bound made"
     );
     assert_eq!(os.world.routines_nested, 0, "every call it made over");
+}
+
+/// A built-in that leaves its caller the frame a compiled one would, and
+/// whose one routine asks for memory its caller cannot reach and does
+/// without; in the inventory's row for Draw.
+static MAKES_DO: crate::module::Builtin = crate::module::Builtin {
+    title: "Draw",
+    help_name: None,
+    help_suffix: None,
+    bridge: false,
+    swis: None,
+    services: None,
+    commands: &[],
+    init: None,
+    finalise: None,
+    start: None,
+    routines: &[makes_do],
+    leaves_frames: true,
+    vectors: &[],
+    resources: &[],
+    code: None,
+};
+
+static MAKING_DO: [&crate::module::Builtin; 1] = [&MAKES_DO];
+
+#[expect(clippy::unnecessary_wraps, reason = "a routine's signature")]
+fn makes_do(os: &mut super::Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
+    regs.r[0] = os.as_caller().read_word(regs.r[1]).unwrap_or(0x5A);
+    Ok(())
+}
+
+/// An access a routine does without is over with once it does: a program
+/// that calls the C library before it has a stack, which no frame can be
+/// left on, runs on, its next turn and the turns after beginning where the
+/// last left it rather than at its abort handler.
+#[test]
+fn an_abort_a_routine_does_without_is_never_taken() {
+    let mut s = crate::testkit::boot_with(&RISC_OS_5, tairix_tz::Zone::UTC, 0, &MAKING_DO);
+    s.application(Bits::Bit32, crate::testkit::SLOT_BYTES);
+    let entry = s.kernel.os().routine_of(&MAKES_DO, 0).expect("active");
+    let unreachable = APPLICATION + crate::testkit::SLOT_BYTES;
+    // The PC reads eight on, past the branch.
+    let calls = [
+        asm::mov_reg(14, 15),
+        asm::mov_reg(15, 4),
+        asm::b(CODE + 8, CODE + 8),
+    ];
+    s.poke(CODE, &calls);
+    let mut registers = [0; 13];
+    registers[1] = unreachable;
+    registers[4] = entry;
+    s.enter(Bits::Bit32, CODE, registers);
+    let mut state = s.kernel.os().world.processor.state();
+    state.user[13] = 0xFFFF_FFF2;
+    s.kernel
+        .os()
+        .world
+        .processor
+        .load(Bits::Bit32, &state)
+        .expect("a state");
+    for turn in 0..3 {
+        assert_eq!(s.run(50), Outcome::Budget, "turn {turn}");
+        let state = s.kernel.os().world.processor.state();
+        assert_eq!(
+            (state.pc, state.user[0], state.user[13]),
+            (CODE + 8, 0x5A, 0xFFFF_FFF2),
+            "turn {turn}"
+        );
+    }
 }

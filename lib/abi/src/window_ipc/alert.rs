@@ -177,26 +177,19 @@ impl AlertSpec {
         detail: &str,
         buttons: &[AlertButton],
     ) -> Result<Self, Errno> {
-        if buttons.len() > ALERT_MAX_BUTTONS {
-            return Err(Errno::LengthOutOfRange);
-        }
-        let mut slots = [None; ALERT_MAX_BUTTONS];
-        for (slot, button) in slots.iter_mut().zip(buttons) {
-            *slot = Some(*button);
-        }
         Self::assemble(
             severity,
             AlertHeadline::new(headline)?,
             &AlertDetail::new(detail)?,
-            slots,
+            Self::slots(buttons)?,
         )
     }
 
-    /// [`new`](Self::new) for text that may not fit: a headline or detail
-    /// past its bound is shortened at a character boundary and ends in an
-    /// ellipsis, and a character neither may carry — a control character in
-    /// a file name, say — reads as U+FFFD. What an application quotes is never
-    /// its to vouch for, so a long or strange name still gets its alert.
+    /// [`new`](Self::new) for text that may not fit or may hold what neither
+    /// a headline nor a detail carries, each fitted
+    /// ([`BoundedText::fitted`](crate::bounded_text::BoundedText::fitted)).
+    /// What an application quotes is never its to vouch for, so a long or
+    /// strange name still gets its alert.
     ///
     /// # Errors
     ///
@@ -207,15 +200,12 @@ impl AlertSpec {
         detail: &str,
         buttons: &[AlertButton],
     ) -> Result<Self, Errno> {
-        let mut head = [0u8; ALERT_HEADLINE_MAX];
-        let mut body = [0u8; ALERT_DETAIL_MAX];
-        let headline = fit(headline, false, &mut head);
-        let headline = if headline.is_empty() {
-            "\u{2026}"
-        } else {
-            headline
-        };
-        Self::new(severity, headline, fit(detail, true, &mut body), buttons)
+        Self::assemble(
+            severity,
+            AlertHeadline::fitted(headline)?,
+            &AlertDetail::fitted(detail)?,
+            Self::slots(buttons)?,
+        )
     }
 
     /// [`fitted`](Self::fitted) for an alert there is nothing to decide
@@ -231,6 +221,18 @@ impl AlertSpec {
     ) -> Result<Self, Errno> {
         let ok = AlertButton::new("OK", AlertButtonRole::Default)?;
         Self::fitted(severity, headline, detail, &[ok])
+    }
+
+    /// `buttons` packed from the left.
+    fn slots(buttons: &[AlertButton]) -> Result<[Option<AlertButton>; ALERT_MAX_BUTTONS], Errno> {
+        if buttons.len() > ALERT_MAX_BUTTONS {
+            return Err(Errno::LengthOutOfRange);
+        }
+        let mut slots = [None; ALERT_MAX_BUTTONS];
+        for (slot, button) in slots.iter_mut().zip(buttons) {
+            *slot = Some(*button);
+        }
+        Ok(slots)
     }
 
     /// The one validator both construction and decode go through.
@@ -294,41 +296,6 @@ impl AlertSpec {
     pub fn button_count(&self) -> usize {
         usize::from(self.count)
     }
-}
-
-/// The ellipsis a shortened text ends in.
-const ELLIPSIS: char = '\u{2026}';
-
-/// `text` written into `out` as a text an alert may carry: each character a
-/// bounded text refuses replaced by U+FFFD — every control character, and
-/// the line feed too unless `lines` — and, when the whole does not fit,
-/// shortened at a character boundary to leave room for an ellipsis.
-fn fit<'a>(text: &str, lines: bool, out: &'a mut [u8]) -> &'a str {
-    let shown = |ch: char| {
-        if crate::bounded_text::is_forbidden_character(ch, lines) {
-            char::REPLACEMENT_CHARACTER
-        } else {
-            ch
-        }
-    };
-    let whole: usize = text.chars().map(|ch| shown(ch).len_utf8()).sum();
-    let shortened = whole > out.len();
-    let room = if shortened {
-        out.len().saturating_sub(ELLIPSIS.len_utf8())
-    } else {
-        out.len()
-    };
-    let mut len = 0;
-    for ch in text.chars().map(shown) {
-        if len + ch.len_utf8() > room {
-            break;
-        }
-        len += ch.encode_utf8(&mut out[len..]).len();
-    }
-    if shortened {
-        len += ELLIPSIS.encode_utf8(&mut out[len..]).len();
-    }
-    core::str::from_utf8(&out[..len]).unwrap_or("")
 }
 
 /// How an alert ended.

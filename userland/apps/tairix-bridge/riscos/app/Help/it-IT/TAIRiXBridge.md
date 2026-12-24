@@ -31,6 +31,14 @@ Macchina 1, Macchina 2 e così via, ciascuna con ciò che esegue — in Macchine
 nel menu di TAIRiX Bridge sulla barra delle icone. Chiudere la finestra lascia
 in esecuzione la macchina e i suoi programmi.
 
+Alcuni giochi pilotano direttamente l'hardware dell'Archimedes di Acorn.
+TAIRiX Bridge esegue un gioco simile in modalità macchina: su una macchina
+tutta sua, un Archimedes. Ve lo sposta da sé appena il gioco si rivolge a
+quell'hardware, e un avviso lo segnala; se il gioco ha già mostrato qualcosa,
+modificato un file o si è unito alla scrivania di RISC OS, prima lo chiede. La
+scelta viene ricordata. Per cambiarla, apri il menu della cartella del gioco e
+scegli Automatica, Attiva o Disattiva in Modalità macchina.
+
 La finestra di una sessione elenca i suoi compiti, ciascuno con la propria
 memoria e se è in pausa o occupato, e ciò che occupano le aree condivise della sessione.
 Esegui sceglie un file da eseguire; anche un file trascinato sulla finestra, o

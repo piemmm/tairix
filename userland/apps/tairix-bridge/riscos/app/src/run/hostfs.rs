@@ -73,6 +73,8 @@ pub enum Done {
         reply: Option<Vec<u8>>,
         /// The location.
         revealed: Option<u64>,
+        /// The request writes: it changes a file or opens one to.
+        writes: bool,
     },
     /// A launch delivered, or why not.
     Delivered(Result<Delivered, String>),
@@ -88,10 +90,10 @@ fn serve(server: &mut Option<Box<Server<Dir>>>, job: &mut Job) -> Done {
             request,
             desktop,
         } => {
-            let mut revealed = None;
+            let (mut revealed, mut writes) = (None, false);
             let reply = server.as_mut().map(|server| {
                 let mut reply = Vec::new();
-                server.serve_revealing(request, &mut reply, &mut |dir| {
+                writes = server.serve_revealing(request, &mut reply, &mut |dir| {
                     let to = desktop.ok_or(Refusal::Failed)?;
                     let location =
                         tairix_rt::fd_grant_location(dir.fd(), to).map_err(|_| Refusal::Failed)?;
@@ -105,6 +107,7 @@ fn serve(server: &mut Option<Box<Server<Dir>>>, job: &mut Job) -> Done {
                 context: *context,
                 reply,
                 revealed,
+                writes,
             }
         }
         Job::Deliver { launch } => Done::Delivered(match (server.as_mut(), launch.take()) {

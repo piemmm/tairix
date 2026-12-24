@@ -9,6 +9,7 @@
 //! implements.
 
 use tairix_riscos_arm::mmu::PAGE_SIZE;
+use tairix_riscos_arm::profile::System;
 use tairix_riscos_arm::psr;
 
 use crate::cmos;
@@ -108,6 +109,8 @@ const ARMV4_ISARS: [u32; 6] = [
 /// `OS_PlatformFeatures` 33's cache type for separate instruction and data
 /// caches.
 const SPLIT_CACHES: u32 = 3;
+/// And for one cache of both.
+const UNIFIED_CACHE: u32 = 4;
 
 /// The feature bits of `OS_PlatformFeatures` 34, defined to 64.
 const FEATURES: u32 = 65;
@@ -120,11 +123,6 @@ struct Ids {
     multiprocessor: bool,
     armv7: bool,
 }
-
-/// The mode, monitor type and sync an automatic setting comes to when no
-/// driver describes the display: a VGA-class monitor showing 640 by 480 in
-/// 256 colours, with separate syncs.
-const AUTO_DISPLAY: [u32; 3] = [tairix_vdu::mode::DEFAULT_MODE, 3, 0];
 
 impl Os<'_> {
     /// The current processor's identity.
@@ -156,24 +154,24 @@ impl Os<'_> {
     fn processor_flags(&mut self) -> u32 {
         let ids = self.ids();
         let field = |register: u32, low: u32| (register >> low) & 0xF;
-        if !ids.armv7 {
-            return flag::SYNCHRONISE
-                | flag::SPLIT_CACHE
-                | flag::BASE_RESTORED
-                | flag::STORES_PC_PLUS_8
-                | flag::LONG_MULTIPLY
-                | flag::IRQ_DELAY
-                | flag::FIXED;
-        }
         let cpu = self.world.processor.cpu();
+        let mut flags = flag::BASE_RESTORED | flag::FIXED;
+        if cpu.profile().stored_pc == 8 {
+            flags |= flag::STORES_PC_PLUS_8;
+        }
+        if !ids.armv7 {
+            flags |= flag::LONG_MULTIPLY;
+            if cpu.cache(0).is_some_and(|cache| !cache.unified) {
+                flags |= flag::SYNCHRONISE | flag::SPLIT_CACHE;
+            }
+            if cpu.profile().system == System::Sa110 {
+                flags |= flag::IRQ_DELAY;
+            }
+            return flags;
+        }
         let pfr0 = cpu.system_register([0, 0, 1, 0]).unwrap_or(0);
         let clidr = cpu.system_register([1, 0, 0, 1]).unwrap_or(0);
-        let mut flags = flag::STORES_PC_PLUS_8
-            | flag::BASE_RESTORED
-            | flag::OS_32BIT
-            | flag::NO_26BIT
-            | flag::HIGH_VECTORS
-            | flag::FIXED;
+        flags |= flag::OS_32BIT | flag::NO_26BIT | flag::HIGH_VECTORS;
         if clidr & 7 == 3 {
             flags |= flag::SYNCHRONISE | flag::SPLIT_CACHE;
         }
@@ -336,7 +334,14 @@ impl Os<'_> {
             }
             33 => {
                 let answer = match self.world.processor.cpu().cache(regs.r[1]) {
-                    Some(cache) => [SPLIT_CACHES, cache.line, cache.size, cache.line, cache.size],
+                    Some(cache) => {
+                        let kind = if cache.unified {
+                            UNIFIED_CACHE
+                        } else {
+                            SPLIT_CACHES
+                        };
+                        [kind, cache.line, cache.size, cache.line, cache.size]
+                    }
                     None => [0; 5],
                 };
                 regs.r[..5].copy_from_slice(&answer);
@@ -476,7 +481,7 @@ impl Os<'_> {
             let described = if lead.r[1] == 0 {
                 [lead.r[3], lead.r[4], lead.r[5]]
             } else {
-                AUTO_DISPLAY
+                self.release_answers().auto_display
             };
             for (slot, value) in display.iter_mut().zip(described) {
                 if *slot == u32::MAX {

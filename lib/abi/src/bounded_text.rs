@@ -36,6 +36,42 @@ pub(crate) fn is_forbidden_character(c: char, allow_newline: bool) -> bool {
     c.is_control() && !(allow_newline && c == '\n')
 }
 
+/// The ellipsis a shortened text ends in.
+const ELLIPSIS: &str = "\u{2026}";
+
+/// `text` written into `out` as a text a bounded field may carry: each character one
+/// refuses replaced by U+FFFD — every control character, and the line feed
+/// too unless `lines` — and, when the whole does not fit, shortened at a
+/// character boundary to leave room for an ellipsis.
+fn fit<'a>(text: &str, lines: bool, out: &'a mut [u8]) -> &'a str {
+    let shown = |ch: char| {
+        if is_forbidden_character(ch, lines) {
+            char::REPLACEMENT_CHARACTER
+        } else {
+            ch
+        }
+    };
+    let whole: usize = text.chars().map(|ch| shown(ch).len_utf8()).sum();
+    let shortened = whole > out.len();
+    let room = if shortened {
+        out.len().saturating_sub(ELLIPSIS.len())
+    } else {
+        out.len()
+    };
+    let mut len = 0;
+    for ch in text.chars().map(shown) {
+        if len + ch.len_utf8() > room {
+            break;
+        }
+        len += ch.encode_utf8(&mut out[len..]).len();
+    }
+    if let Some(end) = out.get_mut(len..len + ELLIPSIS.len()).filter(|_| shortened) {
+        end.copy_from_slice(ELLIPSIS.as_bytes());
+        len += ELLIPSIS.len();
+    }
+    core::str::from_utf8(&out[..len]).unwrap_or("")
+}
+
 /// A validated text field: at least `MIN` and at most `MAX` bytes of
 /// well-formed UTF-8 with no control characters.
 ///
@@ -81,6 +117,20 @@ impl<const MIN: usize, const MAX: usize> BoundedText<MIN, MAX> {
         let mut bytes = [0u8; MAX];
         bytes[..text.len()].copy_from_slice(text.as_bytes());
         Ok(Self { bytes, len })
+    }
+
+    /// [`new`](Self::new) for text that may not fit: one past the bound is
+    /// shortened at a character boundary and ends in an ellipsis, a character
+    /// the field may not carry — a control character in a file name, say —
+    /// reads as U+FFFD, and one short of `MIN` reads as an ellipsis.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::LengthOutOfRange`] — bounds an ellipsis does not lie within.
+    pub fn fitted(text: &str) -> Result<Self, Errno> {
+        let mut bytes = [0u8; MAX];
+        let text = fit(text, false, &mut bytes);
+        Self::new(if text.len() < MIN { ELLIPSIS } else { text })
     }
 
     /// The text.
@@ -210,6 +260,20 @@ impl<const MIN: usize, const MAX: usize, const NEWLINE: bool> WideText<MIN, MAX,
         Ok(Self { bytes, len })
     }
 
+    /// [`new`](Self::new) for text that may not fit: one past the bound is
+    /// shortened at a character boundary and ends in an ellipsis, a character
+    /// the field may not carry — a control character in a file name, say —
+    /// reads as U+FFFD, and one short of `MIN` reads as an ellipsis.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::LengthOutOfRange`] — bounds an ellipsis does not lie within.
+    pub fn fitted(text: &str) -> Result<Self, Errno> {
+        let mut bytes = [0u8; MAX];
+        let text = fit(text, NEWLINE, &mut bytes);
+        Self::new(if text.len() < MIN { ELLIPSIS } else { text })
+    }
+
     /// The text.
     #[must_use]
     pub fn as_str(&self) -> &str {
@@ -331,6 +395,30 @@ b"
         );
         dirty[2] = 0xAA;
         assert_eq!(Wide::from_wire(2, &dirty), Err(Errno::BadMagic));
+    }
+
+    /// A fitted field is always within its bounds: whole where it fits, else
+    /// cut between characters with an ellipsis, a character it may not carry
+    /// replaced, and never empty where an empty one is refused.
+    #[test]
+    fn a_fitted_field_is_whole_or_cut_between_characters_and_never_refused() {
+        for (text, fitted) in [
+            ("12345678", "12345678"),
+            ("123456789", "12345\u{2026}"),
+            ("1234\u{2603}789", "1234\u{2026}"),
+            ("a\nb", "a\u{fffd}b"),
+            ("", "\u{2026}"),
+        ] {
+            let made = Short::fitted(text).expect("never refused");
+            assert_eq!(made.as_str(), fitted, "{text:?}");
+        }
+        assert_eq!(Optional::fitted(""), Ok(Optional::EMPTY));
+        let cramped = BoundedText::<0, 2>::fitted("abc").expect("never refused");
+        assert_eq!(cramped.as_str(), "", "no room for an ellipsis");
+        let lines = WideLines::fitted("a\nb\rc").expect("never refused");
+        assert_eq!(lines.as_str(), "a\nb\u{fffd}c");
+        let line = Wide::fitted("a\nb").expect("never refused");
+        assert_eq!(line.as_str(), "a\u{fffd}b");
     }
 
     #[test]

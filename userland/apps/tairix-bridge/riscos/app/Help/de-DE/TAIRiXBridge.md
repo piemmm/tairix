@@ -31,6 +31,14 @@ Rechner 1, Rechner 2 und so weiter, jeweils mit dem, was er ausführt — unter
 Rechner im Menü von TAIRiX Bridge in der Symbolleiste. Das Schließen des
 Fensters lässt den Rechner und seine Programme weiterlaufen.
 
+Manche Spiele steuern die Hardware von Acorns Archimedes selbst. TAIRiX Bridge
+führt ein solches Spiel im Maschinenmodus aus: auf einem eigenen Rechner,
+einem Archimedes. Es verlegt das Spiel von selbst dorthin, sobald es nach
+dieser Hardware greift, und eine Mitteilung sagt es; hat das Spiel schon etwas
+gezeigt, eine Datei geändert oder sich am RISC-OS-Desktop angemeldet, fragt es
+vorher. Die Wahl wird gemerkt. Um sie zu ändern, öffnen Sie das Menü des
+Ordners des Spiels und wählen unter Maschinenmodus Automatisch, Ein oder Aus.
+
 Das Fenster einer Sitzung listet ihre Aufgaben, jede mit ihrem Speicher und
 ob sie angehalten oder beschäftigt ist, und was die gemeinsamen Bereiche der Sitzung belegen.
 Ausführen wählt eine Datei zum Ausführen; eine auf das Fenster gezogene oder

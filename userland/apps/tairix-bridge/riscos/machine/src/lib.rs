@@ -7,9 +7,11 @@
 //! MEMC's video and cursor address generators, on the frame clock: a change
 //! takes effect from the next frame, `Vinit` at the vertical sync where MEMC
 //! loads it, and a colour or buffer register changed twice in one frame is
-//! refused as a raster effect. Every other register of the I/O space is
-//! refused by name, with the tier that models it; so are the processor
-//! vectors' writes and physically mapped RAM no part of RISC OS holds.
+//! refused as a raster effect. IOC's IRQ A status and control register are
+//! read, and what software looking for hardware reaches is found not fitted.
+//! Every other register of the I/O space is refused by name, with the tier
+//! that models it; so are the processor vectors' writes and physically
+//! mapped RAM no part of RISC OS holds.
 //!
 //! The chips answer through the guest MMU's device range and share the one
 //! palette with the VDU drivers: what a program writes to VIDC1 is what
@@ -17,7 +19,7 @@
 //! program's earlier one. A session not in machine mode gets the chips'
 //! absence instead, which stops a privileged access to their addresses where
 //! the tables map nothing, a stack's guard page aside, so the front end can
-//! offer to run the program again in machine mode where that answers it.
+//! run the program again in machine mode where that answers it.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -27,6 +29,7 @@ extern crate alloc;
 pub mod boundary;
 mod chips;
 pub mod display;
+mod ioc;
 mod memc;
 mod vidc;
 

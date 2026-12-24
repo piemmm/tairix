@@ -1240,10 +1240,34 @@ impl Os<'_> {
         }))
     }
 
-    /// The pending abort of an access the kernel made for the SWI at
-    /// `world.swi_at`: taken as if the SWI's instruction had aborted on its
-    /// data.
-    pub(crate) fn aborted(&mut self, address: u32) -> Fail {
+    /// `work` done for the instruction at `at`: an abort it leaves with is
+    /// taken there.
+    ///
+    /// # Errors
+    ///
+    /// What `work` fails with.
+    pub(crate) fn at_instruction<T>(
+        &mut self,
+        at: u32,
+        work: impl FnOnce(&mut Self) -> Result<T, Fail>,
+    ) -> Result<T, Fail> {
+        let outer = core::mem::replace(&mut self.world.swi_at, at);
+        let result = match work(self) {
+            Err(Fail::Unwind(unwind)) => Err(Fail::Unwind(self.settled(unwind))),
+            result => result,
+        };
+        self.world.swi_at = outer;
+        result
+    }
+
+    /// `unwind` as what met it ends: an abort of an access the kernel made
+    /// for the instruction at `world.swi_at` taken as if that instruction had
+    /// aborted on its data, a transfer to the data abort's handler; any
+    /// other as it is.
+    pub fn settled(&mut self, unwind: Unwind) -> Unwind {
+        let Unwind::Abort(address) = unwind else {
+            return unwind;
+        };
         let at = self.world.swi_at;
         let state = self.world.processor.state();
         self.world.last_abort = crate::os::Abort {
@@ -1262,20 +1286,16 @@ impl Os<'_> {
         entered.banked[2][1] = at.wrapping_add(8);
         entered.cpsr = Mode::Abort.bits() | psr::I | (state.cpsr & psr::NZCV);
         entered.pc = slot.address;
-        Fail::Unwind(self.transfer(Transfer {
+        self.transfer(Transfer {
             bits,
             state: entered,
-        }))
+        })
     }
 
     /// The SWI's call nests past the bound: the supervisor stack overflows,
     /// which aborts at its guard page.
-    pub fn overflowed(&mut self) -> Unwind {
-        let guard = self.memory.layout().stacks.supervisor.start - 4;
-        match self.aborted(guard) {
-            Fail::Unwind(unwind) => unwind,
-            Fail::Error(_) => Unwind::Ended(Ended::Fault),
-        }
+    pub fn overflowed(&self) -> Unwind {
+        Unwind::Abort(self.memory.layout().stacks.supervisor.start - 4)
     }
 }
 

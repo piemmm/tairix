@@ -41,8 +41,8 @@ use alloc::string::String;
 use tairix_abi::window_ipc::{
     AppMenu, AppMenuEntry, AppMenuEntryText, AppMenuItem, AppMenuItemId, AppMenuLabel, AppMenuMark,
     AppMenuReason, AppMenuRole, AppMenuRow, AppMenuShortcut, AppMenuSymbol, IconPath,
-    RegisteredApplication, RiscOsChoices, RiscOsProfile, APP_MENU_LABEL_MAX,
-    RISCOS_APPLICATIONS_MAX,
+    RegisteredApplication, RiscOsChoices, RiscOsMachine, RiscOsMachineMode, RiscOsProfile,
+    APP_MENU_LABEL_MAX, RISCOS_APPLICATIONS_MAX,
 };
 use tairix_abi::Errno;
 use tairix_icon::IconKind;
@@ -630,9 +630,9 @@ pub enum ContextChoice {
     /// The RISC OS application at this index of the registry's answer the
     /// menu was given was chosen from the "Open With…" submenu.
     OpenWithRiscOs(usize),
-    /// The chosen RISC OS application's Machine Mode row was chosen: run it
-    /// in machine mode, or no longer.
-    RiscOsMachineMode,
+    /// Whether the chosen RISC OS application runs in machine mode, chosen
+    /// from Machine Mode ▸.
+    RiscOsMachineMode(RiscOsMachineMode),
     /// The chosen RISC OS application is to run on this profile, chosen from
     /// Processor ▸.
     RiscOsProfile(RiscOsProfile),
@@ -657,6 +657,13 @@ const RENAME_COMMIT: usize = CONTEXT_COMMANDS.len();
 /// candidates, so the ids after it do not move with how many there are.
 const FIRST_CANDIDATE: usize = RENAME_COMMIT + 1;
 
+/// The choices Machine Mode ▸ offers, in the order its rows are numbered.
+const RISCOS_MACHINE_MODES: [RiscOsMachineMode; 3] = [
+    RiscOsMachineMode::Automatic(None),
+    RiscOsMachineMode::On(RiscOsMachine::Archimedes),
+    RiscOsMachineMode::Off,
+];
+
 /// The profiles Processor ▸ offers, in the order its rows are numbered.
 const RISCOS_PROFILES: [RiscOsProfile; 3] = [
     RiscOsProfile::Declared,
@@ -668,12 +675,13 @@ const RISCOS_PROFILES: [RiscOsProfile; 3] = [
 /// answer is.
 const FIRST_RISCOS: usize = FIRST_CANDIDATE + OPEN_WITH_QUICK_MAX;
 
-/// The id the chosen RISC OS application's Machine Mode row answers with.
-const RISCOS_MACHINE_MODE: usize = FIRST_RISCOS + RISCOS_APPLICATIONS_MAX;
+/// The id Machine Mode ▸'s first choice answers with, the rest following in
+/// [`RISCOS_MACHINE_MODES`] order.
+const FIRST_RISCOS_MACHINE_MODE: usize = FIRST_RISCOS + RISCOS_APPLICATIONS_MAX;
 
 /// The id Processor ▸'s first profile answers with, the rest following in
 /// [`RISCOS_PROFILES`] order.
-const FIRST_RISCOS_PROFILE: usize = RISCOS_MACHINE_MODE + 1;
+const FIRST_RISCOS_PROFILE: usize = FIRST_RISCOS_MACHINE_MODE + RISCOS_MACHINE_MODES.len();
 
 /// The id New ▸ Folder answers with.
 const NEW_FOLDER: usize = FIRST_RISCOS_PROFILE + RISCOS_PROFILES.len();
@@ -824,8 +832,8 @@ const NEW_FOLDER_SHORTCUT: &str = "Ctrl+Shift+N";
 /// The exact inverse of the numbering [`context_menu`] assigns: the commands
 /// in [`CONTEXT_COMMANDS`] order, the Rename row's field, the quick
 /// candidates, the registry's RISC OS applications, the chosen RISC OS
-/// application's Machine Mode row and Processor ▸'s profiles, New ▸ Folder,
-/// the displays, every sort key, both sort directions, then the New ▸
+/// application's Machine Mode ▸ choices and Processor ▸'s profiles, New ▸
+/// Folder, the displays, every sort key, both sort directions, then the New ▸
 /// documents. A candidate's or a document's index
 /// is its position in the list the menu was *given*, not among the rows that
 /// fitted, and a key's is its place in [`SortKey::ALL`], not among the keys a
@@ -840,9 +848,13 @@ pub fn context_choice_from_item(item: AppMenuItemId) -> Option<ContextChoice> {
     Some(match index {
         RENAME_COMMIT => ContextChoice::RenameCommit,
         NEW_FOLDER => ContextChoice::NewFolder,
-        RISCOS_MACHINE_MODE => ContextChoice::RiscOsMachineMode,
         _ if index < FIRST_RISCOS => ContextChoice::OpenWithCandidate(index - FIRST_CANDIDATE),
-        _ if index < RISCOS_MACHINE_MODE => ContextChoice::OpenWithRiscOs(index - FIRST_RISCOS),
+        _ if index < FIRST_RISCOS_MACHINE_MODE => {
+            ContextChoice::OpenWithRiscOs(index - FIRST_RISCOS)
+        }
+        _ if index < FIRST_RISCOS_PROFILE => ContextChoice::RiscOsMachineMode(
+            *RISCOS_MACHINE_MODES.get(index - FIRST_RISCOS_MACHINE_MODE)?,
+        ),
         _ if index < NEW_FOLDER => {
             ContextChoice::RiscOsProfile(*RISCOS_PROFILES.get(index - FIRST_RISCOS_PROFILE)?)
         }
@@ -1386,52 +1398,78 @@ fn push_candidates(
 /// The label of Processor ▸, which also titles its plate.
 const PROCESSOR_LABEL: &str = "Processor";
 
-/// The label of the Machine Mode row.
+/// The label of Machine Mode ▸, which also titles its plate.
 const MACHINE_MODE_LABEL: &str = "Machine Mode";
 
 /// Push a RISC OS application's choices under the selection's plate
-/// `parent`, after a rule: Machine Mode, checked where it is chosen, and
-/// Processor ▸, the profile chosen marked as the group's choice. Each row is
-/// kept up as it is chosen, as a setting's is.
+/// `parent`, after a rule: Machine Mode ▸ and Processor ▸, the one chosen of
+/// each marked.
 fn push_riscos_choices(
     menu: &mut AppMenu,
     parent: usize,
     choices: RiscOsChoices,
 ) -> Result<(), Errno> {
+    // Automatic is the one choice, whatever it was found to need.
+    let machine_mode = match choices.machine_mode {
+        RiscOsMachineMode::Automatic(_) => RiscOsMachineMode::Automatic(None),
+        chosen @ (RiscOsMachineMode::Off | RiscOsMachineMode::On(_)) => chosen,
+    };
     menu.push_under(AppMenuRow::Separator, parent)?;
-    let mut machine = AppMenuItem::new(
-        item_id(RISCOS_MACHINE_MODE)?,
-        AppMenuLabel::new(MACHINE_MODE_LABEL)?,
-        AppMenuSymbol::Application,
+    push_riscos_group(
+        menu,
+        parent,
+        (MACHINE_MODE_LABEL, FIRST_RISCOS_MACHINE_MODE),
+        RISCOS_MACHINE_MODES.map(|mode| (machine_mode_label(mode), mode == machine_mode)),
+    )?;
+    push_riscos_group(
+        menu,
+        parent,
+        (PROCESSOR_LABEL, FIRST_RISCOS_PROFILE),
+        RISCOS_PROFILES.map(|profile| (profile_label(profile), profile == choices.profile)),
     )
-    .repeatable();
-    if choices.machine.is_some() {
-        machine = machine.with_mark(AppMenuMark::Check);
-    }
-    menu.push_under(AppMenuRow::Item(machine), parent)?;
+}
+
+/// Push a submenu labelled `label` under `parent`, its `rows` answering with
+/// the ids from `first`, each with whether it is the one chosen, which is
+/// marked as the group's. A row is kept up as it is chosen, as a setting's is.
+fn push_riscos_group<const N: usize>(
+    menu: &mut AppMenu,
+    parent: usize,
+    (label, first): (&str, usize),
+    rows: [(&str, bool); N],
+) -> Result<(), Errno> {
     menu.push_under(
         AppMenuRow::Submenu {
-            label: AppMenuLabel::new(PROCESSOR_LABEL)?,
+            label: AppMenuLabel::new(label)?,
             enabled: true,
             symbol: AppMenuSymbol::Application,
             reason: AppMenuReason::EMPTY,
         },
         parent,
     )?;
-    let processor = menu.len() - 1;
-    for (index, profile) in RISCOS_PROFILES.into_iter().enumerate() {
+    let plate = menu.len() - 1;
+    for (index, (label, chosen)) in rows.into_iter().enumerate() {
         let mut item = AppMenuItem::new(
-            item_id(FIRST_RISCOS_PROFILE + index)?,
-            AppMenuLabel::new(profile_label(profile))?,
+            item_id(first + index)?,
+            AppMenuLabel::new(label)?,
             AppMenuSymbol::Application,
         )
         .repeatable();
-        if profile == choices.profile {
+        if chosen {
             item = item.with_mark(AppMenuMark::Radio);
         }
-        menu.push_under(AppMenuRow::Item(item), processor)?;
+        menu.push_under(AppMenuRow::Item(item), plate)?;
     }
     Ok(())
+}
+
+/// The label Machine Mode ▸ offers `mode` under.
+const fn machine_mode_label(mode: RiscOsMachineMode) -> &'static str {
+    match mode {
+        RiscOsMachineMode::Automatic(_) => "Automatic",
+        RiscOsMachineMode::On(RiscOsMachine::Archimedes) => "On",
+        RiscOsMachineMode::Off => "Off",
+    }
 }
 
 /// The label Processor ▸ offers `profile` under.

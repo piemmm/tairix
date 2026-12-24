@@ -207,6 +207,11 @@ fn read_sys_info_1_reads_the_configured_display_as_configure_keeps_it() {
     cmos(&mut s, 0x85, (16 << 2) | 0x80);
     cmos(&mut s, 0xC3, 1 << 4);
     assert_eq!(call(&mut s, READ_SYS_INFO, &[1]).r[..3], [28, 3, 0]);
+    assert_eq!(
+        call(&mut archimedes(), READ_SYS_INFO, &[1]).r[..3],
+        [27, 3, 0],
+        "RISC OS 3.1's on a VGA monitor"
+    );
 }
 
 #[test]
@@ -261,6 +266,35 @@ fn platform_features_33_describes_the_profile_s_caches() {
         "the SA-110's, as RISC OS 5 reports them on one"
     );
     assert_eq!(call(&mut old, PLATFORM_FEATURES, &[32]).r[..2], [0, 0x100]);
+    assert_eq!(
+        call(&mut archimedes(), PLATFORM_FEATURES, &[33, 0]).r[..5],
+        [4, 16, 0x1000, 16, 0x1000],
+        "an ARM3's, one cache of both"
+    );
+}
+
+/// An Archimedes in machine mode, 26-bit code its application.
+fn archimedes() -> Session {
+    let mut s = crate::testkit::boot_machine(crate::machine::Machine::Archimedes);
+    s.application(Bits::Bit26, crate::testkit::SLOT_BYTES);
+    s
+}
+
+/// Each processor's flags, by what software does about them: a code change
+/// told to the caches, an interrupt let in by a routine, and what a stored
+/// PC is taken from.
+#[test]
+fn platform_features_0_is_each_processor_s_own() {
+    let flags = |s: &mut Session| {
+        let regs = call(s, PLATFORM_FEATURES, &[0]);
+        (regs.r[0], regs.r[1] != 0)
+    };
+    let mut classic = with_application(&SHARED, Bits::Bit26);
+    assert_eq!(flags(&mut classic), (0x8000_0133, true), "an SA-110");
+    assert_eq!(flags(&mut archimedes()), (0x8000_0110, false), "an ARM3");
+    let (modern, delay) = flags(&mut session());
+    assert_eq!(modern & 0b10_1111, 0b10_1001, "split caches, PC plus 8");
+    assert!(!delay);
 }
 
 /// A representative A32 encoding of each instruction group

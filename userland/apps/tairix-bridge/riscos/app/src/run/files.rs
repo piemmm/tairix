@@ -1,8 +1,8 @@
 //! The file worker: each session's worker started, the documents folder, the
-//! zone store and each launch handed over redeemed, and what the window loop
-//! lets go closed. Each waits on the filesystem, the sysinfo service or a
-//! spawn, so none runs on the window loop. A session's HostFS is served on a
-//! worker of its own (`hostfs`).
+//! zone store and each launch handed over redeemed, what the window loop lets
+//! go closed, and the desktop's notices raised and lowered. Each waits on the
+//! filesystem, another service or a spawn, so none runs on the window loop. A
+//! session's HostFS is served on a worker of its own (`hostfs`).
 
 use alloc::format;
 use alloc::string::String;
@@ -11,9 +11,13 @@ use alloc::vec::Vec;
 use core::num::{NonZeroU32, NonZeroUsize};
 
 use tairix_abi::fs::RISCOS_BOOT_FILE;
+use tairix_abi::notify_ipc::{NotifyRequest, NOTIFY_ENDPOINT};
 use tairix_abi::origin::ProcId;
+use tairix_abi::reply::{decode_status_reply, STATUS_REPLY_LEN};
+use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::window_ipc::{
-    RiscOsChoices, RiscOsMachine, RiscOsProfile, RiscOsRole, WINDOW_MAX_OPEN_TARGETS,
+    RiscOsChoices, RiscOsMachine, RiscOsMachineMode, RiscOsProfile, RiscOsRole,
+    WINDOW_MAX_OPEN_TARGETS,
 };
 use tairix_abi::zone::ZoneName;
 use tairix_abi::{Errno, FileId, LimitKind, RLIMIT_INFINITY, SPAWN_SELF};
@@ -22,6 +26,7 @@ use tairix_fscopy::tree::{self, Kind};
 use tairix_riscos_app::begin;
 use tairix_riscos_app::kept::SessionId;
 use tairix_riscos_app::launch::{self, Line, Rooted, Runs};
+use tairix_riscos_app::launches::Rerun;
 use tairix_riscos_app::memory::{Plan, Unplanned};
 use tairix_riscos_app::opening::{self, Granted, GrantedApp, GrantedRun};
 use tairix_riscos_app::provenance::Volume;
@@ -174,6 +179,14 @@ impl Running {
         }
     }
 
+    /// The name of the application a choice made for it is remembered for:
+    /// the one whose code runs it, where the desktop's registry keeps it.
+    pub fn remembered(&self) -> Option<&str> {
+        self.program()
+            .filter(|app| app.key.is_some())
+            .map(|app| app.name.as_str())
+    }
+
     /// The volume of each folder and file whose code it runs.
     fn volumes(&self) -> impl Iterator<Item = Volume> + '_ {
         let file = match self {
@@ -207,6 +220,13 @@ impl Running {
     }
 }
 
+impl Rerun for Running {
+    fn kept_out(&self) -> bool {
+        self.program()
+            .is_some_and(|app| app.choices.machine_mode == RiscOsMachineMode::Off)
+    }
+}
+
 /// A launch: the applications it boots first, then what it runs.
 pub struct Launch {
     /// Booted first, in order.
@@ -235,7 +255,9 @@ impl Launch {
     /// The machine the user chose to run what it runs on: its application's
     /// choice, or its document's claimant's.
     pub fn machine(&self) -> Option<RiscOsMachine> {
-        self.runs.program().and_then(|app| app.choices.machine)
+        self.runs
+            .program()
+            .and_then(|app| app.choices.machine_mode.machine())
     }
 
     /// The profile the user chose for what it runs, its application's or its
@@ -400,6 +422,8 @@ pub enum Job {
     },
     /// What the window loop let go, closed here.
     Close(Closing),
+    /// A notice of the desktop's raised or lowered.
+    Notify(NotifyRequest),
 }
 
 /// A started session.
@@ -454,6 +478,13 @@ pub enum Done {
     },
     /// What the window loop let go is closed.
     Closed,
+    /// A notice was raised, or lowered, or why not.
+    Notified {
+        /// It was to be raised.
+        raised: bool,
+        /// The desktop's answer.
+        answer: Result<(), Errno>,
+    },
 }
 
 /// One job done.
@@ -492,7 +523,27 @@ pub fn serve(held: &mut Held, job: &mut Job) -> Done {
             core::mem::take(closing).close();
             Done::Closed
         }
+        Job::Notify(request) => Done::Notified {
+            raised: matches!(request, NotifyRequest::Raise { .. }),
+            answer: notified(request),
+        },
     }
+}
+
+/// How long the desktop may take over a notice: it answers in its next turn,
+/// so only one that stopped answering runs into it.
+const NOTICE_WAIT_NS: u64 = 5 * NANOS_PER_SEC_U64;
+
+/// `request` put to the desktop.
+fn notified(request: &NotifyRequest) -> Result<(), Errno> {
+    let mut reply = [0; STATUS_REPLY_LEN];
+    let len = tairix_rt::call_within(
+        NOTIFY_ENDPOINT,
+        &request.to_le_bytes(),
+        &mut reply,
+        NOTICE_WAIT_NS,
+    )?;
+    decode_status_reply(reply.get(..len).ok_or(Errno::LengthOutOfRange)?)
 }
 
 /// Why a job held nothing to take.

@@ -342,7 +342,8 @@ fn run(rng: &mut Prng) {
             // command window's close waits for a key, which never comes here.
             let prompts = swi == wimp::COMMAND_WINDOW && registers[0] == 0;
             match call(&mut session, swi, &registers) {
-                Ok(_) | Err(Fail::Error(_) | Fail::Unwind(Unwind::Transfer)) => {}
+                Ok(_) | Err(Fail::Error(_) | Fail::Unwind(Unwind::Transfer | Unwind::Abort(_))) => {
+                }
                 Err(Fail::Unwind(Unwind::Stopped)) if prompts => {}
                 Err(Fail::Unwind(unwind)) => panic!("{swi:#X} {registers:X?} unwound: {unwind:?}"),
             }
@@ -505,7 +506,7 @@ fn tasked_call(session: &mut Session, rng: &mut Prng, made: &[u32]) -> Option<u3
     }
     match call(session, swi, &registers) {
         Ok(answer) => (swi == wimp::CREATE_WINDOW).then_some(answer.r[0]),
-        Err(Fail::Error(_) | Fail::Unwind(Unwind::Transfer)) => None,
+        Err(Fail::Error(_) | Fail::Unwind(Unwind::Transfer | Unwind::Abort(_))) => None,
         Err(Fail::Unwind(unwind)) => panic!("{swi:#X} {registers:X?} unwound: {unwind:?}"),
     }
 }
@@ -526,7 +527,7 @@ fn desktop_read(session: &mut Session, rng: &mut Prng, made: &[u32]) {
         buttons: u32::try_from(rng.below(8)).unwrap_or(0),
     };
     match (desktop.input)(&mut os, event) {
-        Ok(()) | Err(Fail::Error(_) | Fail::Unwind(Unwind::Transfer)) => {}
+        Ok(()) | Err(Fail::Error(_) | Fail::Unwind(Unwind::Transfer | Unwind::Abort(_))) => {}
         Err(Fail::Unwind(unwind)) => panic!("the pointer over a window unwound: {unwind:?}"),
     }
     let _ = shown;

@@ -235,7 +235,7 @@ fn an_icon_its_task_cannot_draw_aborts_one_poll_not_every_poll() {
         matches!(
             poll(&mut s),
             Err(tairix_riscos_kernel::os::Fail::Unwind(
-                tairix_riscos_kernel::os::Unwind::Transfer
+                tairix_riscos_kernel::os::Unwind::Abort(_)
             ))
         ),
         "the abort is taken"
@@ -244,7 +244,7 @@ fn an_icon_its_task_cannot_draw_aborts_one_poll_not_every_poll() {
         !matches!(
             poll(&mut s),
             Err(tairix_riscos_kernel::os::Fail::Unwind(
-                tairix_riscos_kernel::os::Unwind::Transfer
+                tairix_riscos_kernel::os::Unwind::Abort(_)
             ))
         ),
         "once"

@@ -631,7 +631,7 @@ fn a_header_running_past_the_top_of_memory_aborts_its_reading() {
         let mut regs = Regs::new([11, code, 0x100, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         let result = s.kernel.os().perform(X | MODULE, &mut regs);
         assert!(
-            matches!(result, Err(Fail::Unwind(Unwind::Transfer))),
+            matches!(result, Err(Fail::Unwind(Unwind::Abort(_)))),
             "{code:#X}: {result:?}"
         );
     }

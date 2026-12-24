@@ -19,9 +19,7 @@ use core::num::NonZeroU32;
 
 use tairix_abi::fs::Filetype;
 use tairix_abi::time::NANOS_PER_SEC_U64;
-use tairix_abi::window_ipc::{
-    RiscOsChoices, RiscOsChoicesChange, RiscOsMachine, RiscOsMachineChange,
-};
+use tairix_abi::window_ipc::{RiscOsChoices, RiscOsChoicesChange};
 use tairix_abi::{Errno, ProcId, FD_GRANT_PENDING_MAX};
 use tairix_browse::AppAssociation;
 
@@ -353,25 +351,16 @@ impl MenuKept {
         true
     }
 
-    /// The change to ask of the registry for the choice `choose` makes of
-    /// what the menu has asked it to keep, and under which key: with every
-    /// choice the menu made since the registry answered, so each change asked
-    /// carries the ones before it; `None` where the registry keeps nothing to
-    /// change.
+    /// The change to ask of the registry for the choice `made` in the menu,
+    /// and under which key: with every choice the menu made since the registry
+    /// answered, so each change asked carries the ones before it; `None` where
+    /// the registry keeps nothing to change.
     #[must_use]
-    pub fn change(
-        &self,
-        choose: impl FnOnce(RiscOsChoices) -> RiscOsChoicesChange,
-    ) -> Option<(NonZeroU32, RiscOsChoicesChange)> {
+    pub fn change(&self, made: RiscOsChoicesChange) -> Option<(NonZeroU32, RiscOsChoicesChange)> {
         match *self {
-            Self::Kept {
-                key,
-                choices,
-                pending,
-            } => {
+            Self::Kept { key, pending, .. } => {
                 let asked = pending.map_or_else(RiscOsChoicesChange::default, |(_, asked)| asked);
-                let made = choose(asked.applied_to(choices));
-                Some((key, made_after(asked, made)))
+                Some((key, asked.then(made)))
             }
             Self::Unasked | Self::Asking | Self::Unkept => None,
         }
@@ -430,31 +419,6 @@ impl MenuKept {
             },
             Err(_) => Self::Unkept,
         }
-    }
-}
-
-/// `asked`, then `made`: each choice `made` names, and each other one
-/// `asked` does.
-fn made_after(asked: RiscOsChoicesChange, made: RiscOsChoicesChange) -> RiscOsChoicesChange {
-    RiscOsChoicesChange {
-        profile: made.profile.or(asked.profile),
-        machine: match made.machine {
-            RiscOsMachineChange::Keep => asked.machine,
-            machine @ (RiscOsMachineChange::Off | RiscOsMachineChange::On(_)) => machine,
-        },
-    }
-}
-
-/// The change turning machine mode the other way from `choices`: on, as an
-/// Archimedes, where it is off.
-#[must_use]
-pub const fn machine_mode_toggled(choices: RiscOsChoices) -> RiscOsChoicesChange {
-    RiscOsChoicesChange {
-        profile: None,
-        machine: match choices.machine {
-            Some(_) => RiscOsMachineChange::Off,
-            None => RiscOsMachineChange::On(RiscOsMachine::Archimedes),
-        },
     }
 }
 

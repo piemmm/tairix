@@ -39,4 +39,4 @@ pub mod vectors;
 pub mod vfp;
 mod word;
 
-pub use cp15::SplitCache;
+pub use cp15::{Cache, SA110_TRANSLATION_TABLE};

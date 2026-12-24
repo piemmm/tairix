@@ -470,6 +470,135 @@ fn with_central(zip: &[u8], extra: &[u8], comment: &[u8], made_by: u16, external
     [&zip[..central], &record, &end].concat()
 }
 
+/// `zip`, `extra` of each member's name given its central record.
+fn with_extras(zip: &[u8], extra: impl Fn(&[u8]) -> Vec<u8>) -> Vec<u8> {
+    let end = end_record(zip);
+    let start = usize::try_from(le32(zip, end + 16)).unwrap();
+    let mut out = zip[..start].to_vec();
+    let mut at = start;
+    while at < end {
+        let name = at + 46..at + 46 + usize::from(le16(zip, at + 28));
+        let extra = extra(&zip[name.clone()]);
+        let mut record = zip[at..name.end].to_vec();
+        record[30..32].copy_from_slice(&u16::try_from(extra.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(&record);
+        out.extend_from_slice(&extra);
+        at = name.end;
+    }
+    let directory = u32::try_from(out.len() - start).unwrap();
+    let mut tail = zip[end..].to_vec();
+    tail[12..16].copy_from_slice(&directory.to_le_bytes());
+    out.extend_from_slice(&tail);
+    out
+}
+
+/// The `SparkFS` field of a text file.
+fn riscos_text() -> Vec<u8> {
+    let mut words = b"ARC0".to_vec();
+    for word in [0xFFFF_FF5Bu32, 0x56B1_7646, 0x13, 0] {
+        words.extend_from_slice(&word.to_le_bytes());
+    }
+    extra_field(0x4341, &words)
+}
+
+/// Each central record's name in `zip` and whether it says it is UTF-8.
+fn spelt_names(zip: &[u8]) -> Vec<(Vec<u8>, bool)> {
+    let end = end_record(zip);
+    let mut at = usize::try_from(le32(zip, end + 16)).unwrap();
+    let mut names = Vec::new();
+    while at < end {
+        let len = usize::from(le16(zip, at + 28));
+        let rest = usize::from(le16(zip, at + 30)) + usize::from(le16(zip, at + 32));
+        names.push((
+            zip[at + 46..at + 46 + len].to_vec(),
+            le16(zip, at + 8) & 0x800 != 0,
+        ));
+        at += 46 + len + rest;
+    }
+    names
+}
+
+/// An application zipped on RISC OS, its name holding a hard space and one
+/// of its files an accent: served as TAIRiX spells the names, and written
+/// back as RISC OS spells them, a member made here too, but for a name RISC
+/// OS could not hold.
+#[test]
+fn a_zip_risc_os_made_spells_its_names_as_risc_os_does_and_keeps_doing_so() {
+    let zip = with_extras(
+        &foreign_zip(&[
+            (b"!Burn\xA0'Out/", b"", Packing::Stored),
+            (b"!Burn\xA0'Out/caf\xE9.txt", b"x", Packing::Stored),
+        ]),
+        // A record without the field is spelt no differently.
+        |name| {
+            if name.ends_with(b"/") {
+                Vec::new()
+            } else {
+                riscos_text()
+            }
+        },
+    );
+    let attachment = MemoryAttachment::new(&zip, true, b"burnout.zip");
+    let mut fs = open(&attachment);
+    let root = fs.root();
+    assert_eq!(names(&mut fs, root), [b"!Burn 'Out".to_vec()]);
+    let app = walk(&mut fs, &[b"!Burn 'Out"]);
+    assert_eq!(names(&mut fs, app), ["caf\u{e9}.txt".as_bytes().to_vec()]);
+    let record = NodeSecurity::new(0o644, 0, 0);
+    for made in ["Read Me", "\u{3a9}", "50%"] {
+        fs.create(app, made.as_bytes(), NodeKind::RegularFile, &record)
+            .unwrap();
+    }
+    fs.flush().unwrap();
+    let written = attachment.archive();
+    let spelt = |name: &[u8]| (name.to_vec(), false);
+    let utf8 = |name: &str| (name.as_bytes().to_vec(), true);
+    let mut found = spelt_names(&written);
+    found.sort();
+    let mut expected = std::vec![
+        spelt(b"!Burn\xA0'Out/"),
+        spelt(b"!Burn\xA0'Out/caf\xE9.txt"),
+        spelt(b"!Burn\xA0'Out/Read\xA0Me"),
+        utf8("!Burn 'Out/\u{3a9}"),
+        utf8("!Burn 'Out/50%"),
+    ];
+    expected.sort();
+    assert_eq!(found, expected);
+    let mut reopened = open(&MemoryAttachment::new(&written, true, b"burnout.zip"));
+    assert_eq!(reopened.write_refusal(), None, "every member served");
+    let root = reopened.root();
+    assert_eq!(names(&mut reopened, root), [b"!Burn 'Out".to_vec()]);
+    let app = walk(&mut reopened, &[b"!Burn 'Out"]);
+    assert_eq!(names(&mut reopened, app).len(), 4);
+}
+
+/// Nothing left to show the names are RISC OS's, they are written in UTF-8.
+#[test]
+fn a_risc_os_zip_left_with_no_risc_os_member_is_written_in_utf8() {
+    let zip = with_extras(
+        &foreign_zip(&[
+            (b"One\xA0Two", b"1", Packing::Stored),
+            (b"Three\xA0Four", b"3", Packing::Stored),
+        ]),
+        |name| {
+            if name.starts_with(b"One") {
+                riscos_text()
+            } else {
+                Vec::new()
+            }
+        },
+    );
+    let attachment = MemoryAttachment::new(&zip, true, b"archive.zip");
+    let mut fs = open(&attachment);
+    let root = fs.root();
+    fs.remove(root, b"One Two").unwrap();
+    fs.flush().unwrap();
+    assert_eq!(
+        spelt_names(&attachment.archive()),
+        [(b"Three Four".to_vec(), true)]
+    );
+}
+
 /// An extra field of `id` holding `data`.
 fn extra_field(id: u16, data: &[u8]) -> Vec<u8> {
     let len = u16::try_from(data.len()).unwrap();

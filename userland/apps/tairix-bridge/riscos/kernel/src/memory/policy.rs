@@ -3,6 +3,7 @@
 
 use tairix_riscos_arm::cpu::MEMO_PAGE_BYTES;
 use tairix_riscos_arm::mmu::PAGE_SIZE;
+use tairix_riscos_arm::SA110_TRANSLATION_TABLE;
 
 use crate::os::PROFILES;
 
@@ -12,8 +13,9 @@ use crate::os::PROFILES;
 /// share bounds a guest that grabs everything, not an ordinary one.
 const SHARE: u64 = 4;
 
-/// The most pages a guest can be shown: its physical addresses are 32 bits.
-pub const MOST_PAGES: u64 = 1 << 20;
+/// The most pages a guest can be shown: its physical addresses are 32 bits,
+/// of which the last are the translation table's, which is in no RAM.
+pub const MOST_PAGES: u64 = (SA110_TRANSLATION_TABLE / PAGE_SIZE) as u64;
 
 /// The most a session may take on a machine with `usable` bytes of RAM: its
 /// guest and everything its worker keeps beside it.
@@ -91,8 +93,11 @@ mod tests {
     }
 
     #[test]
-    fn a_guest_is_never_shown_more_than_32_bits_of_physical_address() {
-        assert_eq!(Ceiling::derive(1 << 40).bytes(), 4 * 1024 * MIB);
+    fn a_guest_s_ram_stops_short_of_the_translation_table() {
+        let most = Ceiling::derive(1 << 40);
+        assert_eq!(most.bytes(), u64::from(SA110_TRANSLATION_TABLE));
+        assert_eq!(Ceiling::of_pages(most.pages()), Some(most));
+        assert_eq!(Ceiling::of_pages(most.pages() + 1), None);
         assert_eq!(Ceiling::derive(0).pages(), 0);
         assert_eq!(session_bytes(1 << 40), 1 << 38, "the session is not");
     }

@@ -18,10 +18,12 @@ The library is host-tested:
 - `launch` — the lines a launch runs, and the boot resources and platform an
   isolated session starts with.
 - `launches` — a session's launches followed: the boot's and each `!Boot`'s
-  gate, each `!Boot` once per session, the copies kept to run again, a program
-  that ends having shown the user nothing, and an isolated session's end.
+  gate, each `!Boot` once per session, the copies kept to run again and whether
+  one is moved to machine mode unasked, a program that ends having shown the
+  user nothing, and an isolated session's end.
 - `offer` — the offer to run a program again in machine mode, followed by
   its alert.
+- `moved` — what the user is told of a program moved there unasked.
 - `kept` — the launches waiting for a session's HostFS worker.
 - `begin` — the real time and the zone a session starts with.
 - `provenance` — which session a launch runs in, and what came of asking for

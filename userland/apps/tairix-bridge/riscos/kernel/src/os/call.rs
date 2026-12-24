@@ -187,6 +187,11 @@ pub enum Ended {
 pub enum Unwind {
     /// To the guest code the kernel's pending transfer names.
     Transfer,
+    /// To the data abort's handler, for an access at this address that the
+    /// kernel made: taken as the SWI, routine or run that met it ends, so
+    /// code that can do without the access gives the abort up by dropping
+    /// it.
+    Abort(u32),
     /// The context waits: the outermost SWI is performed again later.
     Wait(Wait),
     /// The host stopped the run.
@@ -534,9 +539,22 @@ impl Os<'_> {
     pub(crate) fn execute(
         &mut self,
         nested: bool,
+        budget: Option<&mut u64>,
+    ) -> Result<Option<Returned>, Unwind> {
+        self.executed(nested, budget)
+            .map_err(|unwind| self.settled(unwind))
+    }
+
+    fn executed(
+        &mut self,
+        nested: bool,
         mut budget: Option<&mut u64>,
     ) -> Result<Option<Returned>, Unwind> {
         loop {
+            debug_assert!(
+                nested || self.world.transfer.is_none(),
+                "the program runs on past an unwind that was dropped"
+            );
             if let Some(left) = budget.as_deref_mut() {
                 *left = left.saturating_sub(core::mem::take(&mut self.world.charged));
             }
@@ -688,8 +706,8 @@ impl Os<'_> {
                 },
                 Err(unwind) => unwind,
             };
-            match unwind {
-                Unwind::Transfer => {
+            match self.settled(unwind) {
+                Unwind::Transfer | Unwind::Abort(_) => {
                     if let Err(outcome) = self.load_transfer() {
                         return outcome;
                     }

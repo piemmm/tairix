@@ -157,6 +157,12 @@ impl Os<'_> {
         self.latch_frames(now);
     }
 
+    /// Whether the clock's interrupt waits for the guest to take it.
+    #[must_use]
+    pub const fn interrupt_waiting(&self) -> bool {
+        self.world.processor.irq()
+    }
+
     /// As the current context is entered for a run: the interrupt asserted
     /// where the clock has moved on, or where the context's own timed work
     /// has fallen due since another context took this centisecond's, and

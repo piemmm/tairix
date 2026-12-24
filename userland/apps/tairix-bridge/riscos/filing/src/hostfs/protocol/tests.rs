@@ -127,6 +127,79 @@ fn every_request_crosses_whole() {
     assert_eq!(Request::decode(&[]), None);
 }
 
+/// Only a request that changes a file or a directory, or opens a file for
+/// that, writes: one that opens a file to read it, reads it and closes it as
+/// it was does not, though each changes what the server holds open.
+#[test]
+fn a_request_writes_only_where_it_may_change_a_file() {
+    let (root, path, handle, load, exec) = (0, b"File", 7, 3, 4);
+    let open = |update| Request::Open { root, path, update };
+    let close = |stamp| Request::Close { handle, stamp };
+    let writes = [
+        open(true),
+        close(Some((load, exec))),
+        Request::WriteBytes {
+            handle,
+            offset: 0,
+            bytes: b"x",
+        },
+        Request::SetExtent { handle, extent: 0 },
+        Request::Create {
+            root,
+            path,
+            load,
+            exec,
+            length: 0,
+        },
+        Request::CreateDir {
+            root,
+            path,
+            load,
+            exec,
+        },
+        Request::WriteInfo {
+            root,
+            path,
+            load,
+            exec,
+            attributes: 3,
+        },
+        Request::Delete { root, path },
+        Request::Rename {
+            root,
+            from: path,
+            to: b"New",
+        },
+    ];
+    let reads = [
+        Request::Roots,
+        Request::Read { root, path },
+        Request::List {
+            root,
+            path,
+            offset: 0,
+            count: 1,
+        },
+        open(false),
+        Request::ReadBytes {
+            handle,
+            offset: 0,
+            length: 1,
+        },
+        Request::Sync { handle },
+        Request::ReadOpen { handle },
+        close(None),
+        Request::Space { root },
+        Request::Reveal { root, path },
+    ];
+    for request in &writes {
+        assert!(request.writes(), "{request:?}");
+    }
+    for request in &reads {
+        assert!(!request.writes(), "{request:?}");
+    }
+}
+
 #[test]
 fn a_request_past_its_bounds_is_refused() {
     let long = vec![b'a'; PATH_MOST + 1];

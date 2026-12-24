@@ -6170,11 +6170,11 @@ mod tests {
         );
         let bits26 = tairix_abi::window_ipc::RiscOsChoicesChange {
             profile: Some(tairix_abi::window_ipc::RiscOsProfile::Bits26),
-            machine: tairix_abi::window_ipc::RiscOsMachineChange::Keep,
+            machine_mode: None,
         };
         let chosen = tairix_abi::window_ipc::RiscOsChoices {
             profile: tairix_abi::window_ipc::RiscOsProfile::Bits26,
-            machine: None,
+            machine_mode: tairix_abi::window_ipc::RiscOsMachineMode::Automatic(None),
         };
         assert_eq!(
             host.remember_riscos_choices(Some(&files), key, bits26),
@@ -6190,9 +6190,9 @@ mod tests {
 
         let machine = tairix_abi::window_ipc::RiscOsChoicesChange {
             profile: None,
-            machine: tairix_abi::window_ipc::RiscOsMachineChange::On(
+            machine_mode: Some(tairix_abi::window_ipc::RiscOsMachineMode::On(
                 tairix_abi::window_ipc::RiscOsMachine::Archimedes,
-            ),
+            )),
         };
         bench.riscos.file_surface = false;
         assert_eq!(
@@ -6207,7 +6207,9 @@ mod tests {
                 .host()
                 .remember_riscos_choices(Some(&files), key, machine),
             Ok(tairix_abi::window_ipc::RiscOsChoices {
-                machine: Some(tairix_abi::window_ipc::RiscOsMachine::Archimedes),
+                machine_mode: tairix_abi::window_ipc::RiscOsMachineMode::On(
+                    tairix_abi::window_ipc::RiscOsMachine::Archimedes
+                ),
                 ..chosen
             }),
             "the handler keeps what the user chose in it, and the profile chosen before"

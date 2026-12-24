@@ -8542,6 +8542,41 @@ static TESTS: &[QemuTest] = &[
         serial: &[],
         expect: Expect::Pass,
     },
+    // `plans/RISCOS-EMULATOR.md` RO55: a program that drives an Archimedes's
+    // chips, written and run as the Obey file above. It stops outside machine
+    // mode and is moved there unasked: PASS needs its stop, its screen on the
+    // desktop after it, and the desktop's having taken the notice of it; a
+    // machine's window opening or a session ending fails it.
+    QemuTest {
+        package: "tairix-test-riscos-qemu-aarch64",
+        binary: "tairix-test-riscos-machine-qemu-aarch64",
+        target: "aarch64-unknown-none",
+        cpus: 1,
+        timeout: Duration::from_secs(300),
+        ram_mib: None,
+        disk_sectors: None,
+        netstack_peer: NetPeerMode::None,
+        display: Display::Ramfb,
+        crypto: false,
+        fs_disk: FsDisk::AutoloadRootDisk,
+        rtc_base: None,
+        keyboard: None,
+        typed_keys: &[
+            TypedStep::text(
+                AUTOLOAD_INPUT_KEY_MARKER,
+                AUTOLOAD_INPUT_ARMED_OCCURRENCES,
+                UNLOCK_PASSPHRASE_LINE,
+            ),
+            TypedStep::text(GREETER_READY_MARKER, 1, GREETER_LOGIN_DIALOGUE),
+            TypedStep::text(WINDOW_SHOWN_MARKER, 1, RISCOS_MACHINE_COMMAND_LINE),
+        ],
+        screendumps: &[],
+        pointer_script: Some(terminal_pointer_script),
+        bounded_pointer_script: false,
+        cpu: None,
+        serial: &[],
+        expect: Expect::Pass,
+    },
     // `plans/WINTERSUN.md` WS23: the WinterSun **client** vertical. The game
     // is launched the way a user launches it, by name at a terminal's shell,
     // on its reference scene, and its window is read back as it opened and in
@@ -8666,7 +8701,7 @@ static TESTS: &[QemuTest] = &[
             suffix: GPUCHECK_PRESENT_DUMP,
             assert: assert_gpucheck_present_screendump,
         }],
-        pointer_script: Some(gpucheck_pointer_script),
+        pointer_script: Some(terminal_pointer_script),
         bounded_pointer_script: false,
         cpu: None,
         serial: &[],
@@ -12275,9 +12310,9 @@ const GPUCHECK_COMMAND_LINE: &str = tairix_test_gpucheck_present_qemu_aarch64::C
 /// The `gpucheck --present` vertical's dump: the scene full screen.
 const GPUCHECK_PRESENT_DUMP: &str = "present";
 
-/// `plans/GPU.md` GP6.5: the terminal opened, from which the typed line
-/// launches the check; nothing else is clicked.
-fn gpucheck_pointer_script() -> Result<Vec<tairix_qemu::PointerStep>, String> {
+/// The terminal opened, from which the typed line launches what is under
+/// test; nothing else is clicked.
+fn terminal_pointer_script() -> Result<Vec<tairix_qemu::PointerStep>, String> {
     Ok(terminal_opened()?.steps())
 }
 
@@ -17504,6 +17539,9 @@ fn riscos_pointer_script() -> Result<Vec<tairix_qemu::PointerStep>, String> {
 
 /// The line the RISC OS vertical types once the terminal is on screen.
 const RISCOS_COMMAND_LINE: &str = tairix_test_riscos_qemu_aarch64::COMMAND_LINE;
+
+/// The line its machine mode vertical types.
+const RISCOS_MACHINE_COMMAND_LINE: &str = tairix_test_riscos_qemu_aarch64::MACHINE_COMMAND_LINE;
 
 /// The Open Micro vertical's script: the emulator launched from the program
 /// library; the first run's machine started from its card's menu once the

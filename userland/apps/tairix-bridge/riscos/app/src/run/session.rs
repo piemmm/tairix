@@ -24,7 +24,7 @@ use tairix_riscos_app::guestmenu::{
 };
 use tairix_riscos_app::input::{wimp_code, ButtonOrder, ESCAPE};
 use tairix_riscos_app::kept::SessionId;
-use tairix_riscos_app::launches::{task_line, Asks, Launches, BOOT_LINE};
+use tairix_riscos_app::launches::{task_line, Again, Asks, Launches, BOOT_LINE};
 use tairix_riscos_app::memory::Plan;
 use tairix_riscos_app::panes::{self, Held, Step, To, Was};
 use tairix_riscos_app::screen::{admits, footprint};
@@ -142,10 +142,12 @@ pub enum Need {
     /// A command from its window.
     Command(Command),
     /// A program handed over, which stopped reaching for chips only machine
-    /// mode models, offered to be run again there.
+    /// mode models, to be run again there.
     MachineMode {
-        /// What it ran, kept.
-        kept: Running,
+        /// What it ran, kept, and how it goes there.
+        again: Again<Running>,
+        /// Why it stopped.
+        why: String,
     },
 }
 
@@ -206,7 +208,7 @@ enum Telling {
         ending: Option<String>,
         /// It stopped reaching for chips only machine mode models, and could
         /// run there.
-        offer: bool,
+        movable: bool,
     },
     Window {
         window: u32,
@@ -263,7 +265,7 @@ fn ending_said(ending: &Ending<'_>) -> Option<String> {
 
 /// Whether `ending` is a 26-bit program's stop reaching for the chips
 /// outside machine mode, which machine mode could run.
-fn offers_machine_mode(ending: &Ending<'_>) -> bool {
+fn machine_mode_could(ending: &Ending<'_>) -> bool {
     matches!(ending, Ending::Boundary { refusal, bits26: true } if refusal.why == Boundary::NotMachineMode)
 }
 
@@ -348,7 +350,7 @@ impl Telling {
                 Self::Ended {
                     context,
                     ending: ending_said(&ending),
-                    offer: offers_machine_mode(&ending),
+                    movable: machine_mode_could(&ending),
                 }
             }
             Event::Credit { .. }
@@ -1105,6 +1107,11 @@ impl Session {
         self.launches.seen(context);
     }
 
+    /// `context`'s program asked for a file to be changed.
+    pub fn wrote(&mut self, context: Context) {
+        self.launches.touched(context);
+    }
+
     /// Relay `serial`'s reply, or none where it could not be carried.
     pub fn answer(&mut self, serial: u32, reply: Option<&[u8]>) {
         if let Stage::Running(host) = &mut self.stage {
@@ -1300,8 +1307,8 @@ impl Session {
             Telling::Ended {
                 context,
                 ending,
-                offer,
-            } => self.context_ended(around, context, ending.as_deref(), offer, needs),
+                movable,
+            } => self.context_ended(around, context, ending, movable, needs),
             Telling::Window {
                 window,
                 context,
@@ -1312,6 +1319,9 @@ impl Session {
                 self.told_bar(around, bar);
             }
             Telling::Task { context, name } => {
+                if name.is_some() {
+                    self.launches.touched(context);
+                }
                 self.tasks.named(context, name);
                 self.relisted = true;
                 self.owe();
@@ -1614,18 +1624,21 @@ impl Session {
         &mut self,
         around: &mut Around<'_>,
         context: Context,
-        ending: Option<&str>,
-        offers: bool,
+        ending: Option<String>,
+        movable: bool,
         needs: &mut Vec<Need>,
     ) {
+        // Room to ask for it is had first, or its end is said as any other's.
+        let movable = movable && needs.try_reserve(1).is_ok();
         self.unshown.retain(|&other| other != context);
         self.titles.remove(&context);
         self.tasks.ended(context);
         self.relisted = true;
         self.owe();
         let window = self.screens.remove(&context);
-        let ended = self
-            .following(|launches, following| launches.ended(context, ending, offers, following));
+        let ended = self.following(|launches, following| {
+            launches.ended(context, ending.as_deref(), movable, following)
+        });
         let Some(ended) = ended else {
             if let Some(window) = window {
                 window.close(around.client);
@@ -1645,12 +1658,9 @@ impl Session {
             (Some(window), None) => window.close(around.client),
             (None, _) => {}
         }
-        if let Some(kept) = ended.offer {
-            if needs.try_reserve(1).is_ok() {
-                needs.push(Need::MachineMode { kept });
-            } else {
-                self.launches.let_go(kept);
-            }
+        if let Some(again) = ended.again {
+            let why = ending.unwrap_or_default();
+            needs.push(Need::MachineMode { again, why });
         }
         if ended.ends.is_some() {
             self.ends(ended.ends);

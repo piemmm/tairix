@@ -28,7 +28,7 @@ tairix-riscos-font = { path = "../font", version = "=0.0.0" }
 # The protocol, the damage ring and the front end's side of a session.
 tairix-riscos-session = { path = "../session", version = "=0.0.0" }
 # Machine mode's chips, which a session's kernel answers through, and a stop
-# at their boundary, which the front end offers to run again in machine mode.
+# at their boundary, whose program the front end runs again in machine mode.
 tairix-riscos-machine = { path = "../machine", version = "=0.0.0" }
 # What any sandbox worker needs before its first request.
 tairix-sandbox = { path = "../../../../../lib/sandbox", version = "=0.0.0" }

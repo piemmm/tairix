@@ -22,7 +22,7 @@ Index only. Each defect's own section — or, for the entries that have no
 section, its Scope bullet below, and for those with neither, its row here —
 is authoritative if they ever disagree. The record spells closure as DONE,
 FIXED, and CLOSED interchangeably; this table normalises all three to
-**closed**, and a partial fix stays **open**. 509 open, 1642 closed, 2151 total.
+**closed**, and a partial fix stays **open**. 509 open, 1650 closed, 2159 total.
 
 ### Open (509)
 
@@ -538,7 +538,7 @@ FIXED, and CLOSED interchangeably; this table normalises all three to
 | D2093 | WinterSun's material texture sizes its payload from the mip level rather than `texels.len()`, which holds only while every level's texel count is its side squared, and narrows with an `as usize` cast | **low**; noticed reviewing a merge; logged only, WinterSun's work being taken elsewhere. `userland/games/wintersun/art/src/material.rs:116-121, 403-405` |
 | D2156 | a document that gives a device the name another device already bears is refused, so of two radios the second cannot be declared as `wlan0`: the stack answers `AlreadyExists` and the interface keeps the name and automatic addressing it was discovered with | **low**; noticed giving undeclared interfaces automatic addressing, not absorbed. The refusal is deliberate and recorded, and any name no device was discovered with works. Honouring it means the holder taking another name in the same step, which the device manager, the wireless service and the stack's bound channels each follow. `userland/net/netstack/src/iface.rs` `apply_interface_config` |
 
-### Closed (1642)
+### Closed (1650)
 
 | ID | Subject |
 |---|---|
@@ -2184,6 +2184,14 @@ FIXED, and CLOSED interchangeably; this table normalises all three to
 | D2165 | an application's tooltip was found by position alone, so it stood over a menu, a panel, or another application's window covering the one it explained, a line of the application's own choosing on the desktop's own plate — closed: only what is drawn under the pointer is asked, and a tip goes as something opens over it; `a_covered_window_puts_no_tip_over_what_covers_it`, `a_popup_of_the_bars_takes_down_the_tip_it_opens_over`, `an_open_menu_takes_down_and_keeps_down_a_windows_tip` |
 | D2166 | a press or key left up the tip explaining the menu row under the pointer, the tests of it having routed the press past the menu — closed: a menu's events end a tip as the shell's do; `a_refused_chain_row_is_explained_by_a_tip_only_after_the_dwell` |
 | D2167 | TAIRiX Bridge held, for as long as it ran, the file picked from a window closed while the desktop was still being asked its name — closed: the window's closing lets it go; `a_window_closed_lets_go_of_the_file_picked_from_it` |
+| D2168 | a RISC OS program whose memory refused an access the kernel's Rust then did without was given the abort at a later waiting SWI: Mars Quake, a module of whose player starts with a stack pointer near zero, ran its abort handler with its start-up registers for ever — closed: an abort is a value, `Unwind::Abort`, made the program's only where it reaches it; `an_abort_a_routine_does_without_is_never_taken` |
+| D2169 | the SA-110's translation table base stopped a program that read it, as Digital Symphony's player does, and machine mode's Archimedes told software it had an SA-110 — closed: the base reads as a table past all RAM, and the Archimedes has an ARM3's CP15, cache and flags; `the_sa110_s_translation_table_is_read_as_lying_past_all_ram_and_never_moved`, `an_arm3_has_its_identity_its_cache_control_and_its_areas`, `platform_features_0_is_each_processor_s_own` |
+| D2170 | `OS_PlatformFeatures` told 26-bit software a stored PC was the instruction's address plus 8 where its processor stores plus 12 — closed: read from the profile; `platform_features_0_is_each_processor_s_own` |
+| D2171 | software that looks for an Econet interface, a joystick's adapter or the machine's interrupts as it starts was stopped by machine mode, and outside it was offered no machine mode, so Inferno and Burn'Out never started — closed: tier 1 answers for a machine fitted with none, and reads IRQ A's status and IOC's control register; `a_program_looking_for_hardware_the_machine_does_not_fit_finds_none`, `irq_a_s_status_shows_the_interrupts_a_program_holds_and_none_it_has_taken`, `a_program_paces_itself_by_the_flyback_pin`, `the_io_space_answers_where_the_table_says_tier_1_does` |
+| D2172 | machine mode started in mode 28 where RISC OS 3.1 starts a VGA monitor in 27, so Burn'Out, which asks for screen memory by what the starting mode took, was refused its shrink — closed: each release has its own automatic mode; `read_sys_info_1_reads_the_configured_display_as_configure_keeps_it` |
+| D2173 | a value a 26-bit program's own module answered it with, V set, was replaced with RISC OS 5's "invalid error pointer", so Burn'Out's races never started — closed: a 26-bit program's X SWI returns R0 as it was left; `a_26_bit_program_is_given_what_an_x_swi_left_in_r0` |
+| D2174 | a Wimp task in a screen mode of its own could not return to the desktop: `Wimp_SetMode` took only the mode the task was in, so Mars Quake's *Return to desktop* ended in an error — closed: the desktop's mode is taken, as it is or as the task last saw it, and shown; `a_task_in_a_mode_of_its_own_puts_the_desktop_back_by_asking_for_its_mode`, `a_desktop_changed_while_a_task_showed_its_own_mode_is_put_back_as_it_now_is` |
+| D2175 | names in a zip RISC OS made were read as code page 437, so `!Burn 'Out` was shown and handed to programs as `!Burná'Out` — closed: read and written as RISC OS spells them; `a_zip_risc_os_made_spells_its_names_as_risc_os_does_and_keeps_doing_so`, `a_risc_os_zip_left_with_no_risc_os_member_is_written_in_utf8` |
 
 ## Scope
 

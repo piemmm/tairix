@@ -1003,7 +1003,7 @@ pub(crate) fn lose_desktop_font(os: &mut Os<'_>) -> Result<(), Fail> {
         let mut lose = Regs::default();
         lose.r[0] = font;
         // A font the Font Manager lost already is given back.
-        let _ = os.perform(X | LOSE_FONT, &mut lose);
+        os.perform_quietly(X | LOSE_FONT, &mut lose)?;
     }
     Ok(())
 }

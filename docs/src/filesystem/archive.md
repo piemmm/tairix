@@ -14,7 +14,7 @@ design is `plans/ARCHIVES.md`.
 
 | Format | `mount -t` | Read | Written | RISC OS fields |
 |---|---|---|---|---|
-| zip | `zip` | stored, deflate, bzip2, PKZIP 1's imploding; ZIP64; UTF-8, code page 437 and Info-ZIP Unicode names; Unix modes and links; extended times | deflate or stored | the `SparkFS` field |
+| zip | `zip` | stored, deflate, bzip2, PKZIP 1's imploding; ZIP64; UTF-8, code page 437, RISC OS and Info-ZIP Unicode names; Unix modes and links; extended times | deflate or stored | the `SparkFS` field |
 | tar | `tar` | v7, ustar, pax and GNU headers: long names and links, times to the nanosecond, owners, hard links | ustar, a pax record where a field needs one | `SCHILY.xattr.acorn.*` pax records |
 | tar in gzip or bzip2 | `tar.gz`, `tar.bz2` | multi-member gzip, concatenated bzip2 | compressed again whole | as tar |
 | one gzip or bzip2 stream | `gzip`, `bzip2` | the one file it holds | yes | none |
@@ -130,6 +130,13 @@ which the kernel then makes the archive, so a crash leaves the old archive
 or the new one whole. A compressed archive is compressed again whole; a
 rewrite keeps bzip2's level, gzip's recorded name and time, and a Squash
 file's type and date.
+
+A zip RISC OS made — one of its members carries the `SparkFS` field and does
+not say its name is UTF-8 — spells every name that does not in RISC OS's
+Latin-1, a space as the hard space, whether or not that member carries the
+field. Its names are written back so, those of members added here too, but
+for one RISC OS could not hold, which is written in UTF-8 and flagged so.
+Every other zip is written in UTF-8.
 
 A change to a member keeps what its record held that the tree does not: a
 zip member's comment, host attributes (switched to Unix where its mode

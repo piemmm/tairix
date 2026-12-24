@@ -592,7 +592,7 @@ impl Os<'_> {
         let start = regs.r[0];
         let mut end = start;
         while self.read_word(end)? != DELINKED_END {
-            end = end.checked_add(DELINKED).ok_or_else(|| self.aborted(end))?;
+            end = end.checked_add(DELINKED).ok_or(Fail::aborted(end))?;
         }
         while end > start {
             end -= DELINKED;

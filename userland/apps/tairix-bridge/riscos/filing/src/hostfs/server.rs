@@ -411,18 +411,21 @@ impl<D: Dir> Server<D> {
     /// The reply to the request `request` holds, appended to `out`; a request
     /// that does not decode is refused, and so is a reveal.
     pub fn serve(&mut self, request: &[u8], out: &mut Vec<u8>) {
-        self.serve_revealing(request, out, &mut |_| Err(Refusal::Failed));
+        let _ = self.serve_revealing(request, out, &mut |_| Err(Refusal::Failed));
     }
 
     /// As [`Self::serve`], a directory a reveal names handed to `reveal`,
-    /// which asks the desktop to show it.
+    /// which asks the desktop to show it: whether the request
+    /// [`writes`](Request::writes).
     pub fn serve_revealing(
         &mut self,
         request: &[u8],
         out: &mut Vec<u8>,
         reveal: &mut dyn FnMut(&D) -> Result<(), Refusal>,
-    ) {
-        let reply = match Request::decode(request) {
+    ) -> bool {
+        let request = Request::decode(request);
+        let writes = request.as_ref().is_some_and(Request::writes);
+        let reply = match request {
             Some(Request::Reveal { root, path }) => self
                 .revealed(root, path, reveal)
                 .map(|()| Answer::Reply(Reply::Done)),
@@ -443,6 +446,7 @@ impl<D: Dir> Server<D> {
             Ok(Answer::Read) => Reply::Bytes(&self.read).encode(out),
             Err(refusal) => Reply::Refused(refusal).encode(out),
         }
+        writes
     }
 
     /// Every disc's name, `Transfer`'s last; none where there is no room.

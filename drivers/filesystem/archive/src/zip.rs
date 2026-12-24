@@ -28,7 +28,7 @@ use tairix_fsserve::VolumeAccess;
 
 use crate::data::{Archived, Check, Coding, Cursors, Data, Heap, Lead};
 use crate::format::{leaves_out, Content, Format, Placed, Read};
-use crate::name::{spelled, Charset, Spelled};
+use crate::name::{path_from_riscos, path_to_riscos, spelled, Charset, Spelled};
 use crate::places::PlaceBudget;
 use crate::region::{Regions, Sink};
 use crate::tree::{Body, Meta, Node, Recorded, Tree, MAX_MEMBERS};
@@ -105,6 +105,8 @@ pub(crate) struct Zip {
     stub: u64,
     /// The archive comment.
     comment: Vec<u8>,
+    /// Its names are RISC OS's: see [`made_on_riscos`].
+    riscos: bool,
 }
 
 /// Extra fields carrying a member's times, which a change of its times
@@ -309,6 +311,7 @@ pub(crate) fn read<A: VolumeAccess>(
         end.comment.start,
         usize::try_from(end.comment.end - end.comment.start).map_err(|_| DriverError::BadMagic)?,
     )?;
+    let riscos = made_on_riscos(&directory);
     let mut tree = Tree::new(NameMatching::Exact, directory_meta());
     let mut cursors = Cursors::new(budget);
     let mut at = 0;
@@ -317,7 +320,7 @@ pub(crate) fn read<A: VolumeAccess>(
     let mut stub = end.directory;
     // Read by the directory's own length, which a count may disagree with.
     while at < directory.len() {
-        let Ok(record) = Record::parse(&directory, at, end.base) else {
+        let Ok(record) = Record::parse(&directory, at, end.base, riscos) else {
             // What follows a record out of shape cannot be believed, and
             // writing the archive back would lose it.
             refusal = Some(WriteRefusal::Damaged);
@@ -347,11 +350,71 @@ pub(crate) fn read<A: VolumeAccess>(
     }
     Ok(Read {
         tree,
-        format: Format::Zip(Zip { stub, comment }),
+        format: Format::Zip(Zip {
+            stub,
+            comment,
+            riscos,
+        }),
         refusal,
         stream: None,
         rar: None,
     })
+}
+
+/// One central record's parts, as they lie in the directory.
+struct Parts<'d> {
+    fixed: &'d [u8],
+    name: &'d [u8],
+    extra: &'d [u8],
+    comment: &'d [u8],
+    /// Where the next record starts.
+    next: usize,
+}
+
+impl<'d> Parts<'d> {
+    /// Those of the central record at `at` of `directory`.
+    fn at(directory: &'d [u8], at: usize) -> Option<Self> {
+        let fixed = directory.get(at..at + CENTRAL_LEN)?;
+        if le32(fixed, 0) != Some(ZIP_CENTRAL_SIG) {
+            return None;
+        }
+        let mut next = at + CENTRAL_LEN;
+        let mut part = |length_at| {
+            let start = next;
+            next += usize::from(le16(fixed, length_at)?);
+            directory.get(start..next)
+        };
+        let (name, extra, comment) = (part(28)?, part(30)?, part(32)?);
+        Some(Self {
+            fixed,
+            name,
+            extra,
+            comment,
+            next,
+        })
+    }
+
+    fn flags(&self) -> u16 {
+        le16(self.fixed, 8).unwrap_or(0)
+    }
+}
+
+/// Whether RISC OS's archivers spelt the names of `directory`: one of its
+/// records carries the RISC OS field and does not say its name is UTF-8.
+/// Every name that does not is then RISC OS's, the field or none, so a
+/// directory is one name in each path through it.
+fn made_on_riscos(directory: &[u8]) -> bool {
+    let mut at = 0;
+    while let Some(parts) = Parts::at(directory, at) {
+        if parts.flags() & FLAG_UTF8 == 0
+            && extra_fields(parts.extra)
+                .any(|(id, data)| id == EXTRA_ACORN && acorn_extra(data).is_some())
+        {
+            return true;
+        }
+        at = parts.next;
+    }
+    false
 }
 
 /// One central record, read.
@@ -373,38 +436,26 @@ struct Record {
 
 impl Record {
     /// The central record at `at` of `directory`, its offsets counted after
-    /// `base`.
-    fn parse(directory: &[u8], at: usize, base: u64) -> Result<Self, DriverError> {
-        let fixed = directory
-            .get(at..at + CENTRAL_LEN)
-            .ok_or(DriverError::BadMagic)?;
-        if le32(fixed, 0) != Some(ZIP_CENTRAL_SIG) {
-            return Err(DriverError::BadMagic);
-        }
+    /// `base`, its name RISC OS's where `riscos`.
+    fn parse(directory: &[u8], at: usize, base: u64, riscos: bool) -> Result<Self, DriverError> {
+        let parts = Parts::at(directory, at).ok_or(DriverError::BadMagic)?;
+        let Parts {
+            fixed,
+            name: raw_name,
+            extra,
+            comment,
+            next,
+        } = parts;
         let field16 = |offset| le16(fixed, offset).unwrap_or(0);
         let field32 = |offset| le32(fixed, offset).unwrap_or(0);
         let made_by = field16(4);
         let needed = field16(6);
-        let flags = field16(8);
+        let flags = parts.flags();
         let method = field16(10);
         let dos_time = u32::from(field16(12)) | u32::from(field16(14)) << 16;
         let crc = field32(16);
-        let name_len = usize::from(field16(28));
-        let extra_len = usize::from(field16(30));
-        let comment_len = usize::from(field16(32));
         let internal = field16(36);
         let external = field32(38);
-        let body = at + CENTRAL_LEN;
-        let end = body + name_len + extra_len + comment_len;
-        let raw_name = directory
-            .get(body..body + name_len)
-            .ok_or(DriverError::BadMagic)?;
-        let extra = directory
-            .get(body + name_len..body + name_len + extra_len)
-            .ok_or(DriverError::BadMagic)?;
-        let comment = directory
-            .get(body + name_len + extra_len..end)
-            .ok_or(DriverError::BadMagic)?;
         let mut len = u64::from(field32(24));
         let mut packed = u64::from(field32(20));
         let mut local = u64::from(field32(42));
@@ -440,7 +491,7 @@ impl Record {
                 }
             }
         }
-        let name = unicode.unwrap_or_else(|| record_name(raw_name, flags));
+        let name = unicode.unwrap_or_else(|| record_name(raw_name, flags, riscos));
         let local = base.checked_add(local).ok_or(DriverError::BadMagic)?;
         let directory = name.ends_with(b"/")
             || match unix_mode(made_by, external) {
@@ -449,7 +500,7 @@ impl Record {
             };
         let mtime = mtime.unwrap_or_else(|| dos_to_time(dos_time));
         Ok(Self {
-            next: end,
+            next,
             flags,
             method,
             crc,
@@ -668,15 +719,18 @@ fn extra_fields(extra: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
     })
 }
 
-/// The name `raw` spells in the character set a record's `flags` give it;
-/// none for one it misspells, which leaves its member out.
-fn record_name(raw: &[u8], flags: u16) -> Vec<u8> {
-    let charset = if flags & FLAG_UTF8 != 0 {
-        Charset::Utf8
+/// The name `raw` spells in the character set a record's `flags` give it,
+/// RISC OS's where they give none and `riscos`; none for one it misspells,
+/// which leaves its member out.
+fn record_name(raw: &[u8], flags: u16, riscos: bool) -> Vec<u8> {
+    if flags & FLAG_UTF8 != 0 {
+        Charset::Utf8.decode(raw)
+    } else if riscos {
+        path_from_riscos(raw)
     } else {
-        Charset::Cp437
-    };
-    charset.decode(raw).unwrap_or_default()
+        Charset::Cp437.decode(raw)
+    }
+    .unwrap_or_default()
 }
 
 /// The time an extended timestamp's word gives: signed, as the field's
@@ -912,9 +966,14 @@ impl Zip {
         centrals
             .try_reserve_exact(order.len())
             .map_err(|_| DriverError::OutOfMemory)?;
+        let riscos = self.riscos && Self::shows_riscos(tree, &order)?;
         for id in order {
             let node = tree.node(id)?;
-            let mut name = join(&tree.path(id)?)?;
+            let path = tree.path(id)?;
+            let (mut name, flags) = match riscos.then(|| path_to_riscos(&path)).flatten() {
+                Some(name) => (name, 0),
+                None => (join(&path)?, FLAG_UTF8),
+            };
             if matches!(node.body, Body::Dir(_)) {
                 name.push(b'/');
             }
@@ -923,7 +982,7 @@ impl Zip {
                 None => Notes::fresh(node),
             };
             let mut central = Central {
-                flags: FLAG_UTF8,
+                flags,
                 method: METHOD_STORED,
                 needed: VERSION,
                 dos_time: time_to_dos(node.meta.times.modified),
@@ -969,6 +1028,18 @@ impl Zip {
         Ok(placed)
     }
 
+    /// Whether the next archive's records show its names are RISC OS's, as
+    /// [`made_on_riscos`] reads it: one of `order` carries the RISC OS field
+    /// and RISC OS could hold its path.
+    fn shows_riscos(tree: &Tree, order: &[u64]) -> Result<bool, DriverError> {
+        for &id in order {
+            if tree.node(id)?.meta.acorn.is_some() && path_to_riscos(&tree.path(id)?).is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Write a file member's header and bytes, answering where its bytes now
     /// are: unchanged ones keep their coding and are copied by the kernel.
     fn put_file<A: VolumeAccess>(
@@ -987,8 +1058,7 @@ impl Zip {
                 // its record's own method, flags, stamp and version over the
                 // same coded bytes.
                 Coding::Refused { .. } | Coding::Imploded { .. } => {
-                    // Its name is written as the tree spells it, in UTF-8.
-                    central.flags = central.notes.flags | FLAG_UTF8;
+                    central.flags |= central.notes.flags & !FLAG_UTF8;
                     central.dos_time = central.notes.dos_time;
                     Some((central.notes.method, central.notes.needed))
                 }

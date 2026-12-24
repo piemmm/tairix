@@ -13,6 +13,7 @@ use tairix_riscos_arm::cpu::Exception;
 use tairix_riscos_arm::psr;
 use tairix_riscos_arm::reg::Reg;
 
+use crate::memory::Bits;
 use crate::os::{len32, Fail, Os, Regs, Unwind};
 
 /// The X bit: the SWI returns its error rather than raising it.
@@ -1319,7 +1320,6 @@ impl Os<'_> {
             self.world.processor.cpu().enter(Exception::Swi, pc);
             return Ok(());
         }
-        let outer = core::mem::replace(&mut self.world.swi_at, at);
         let outermost = self.world.depth == 0 && self.world.frame.is_none();
         if outermost {
             if self.world.resume.take() == Some((at, number)) {
@@ -1336,9 +1336,9 @@ impl Os<'_> {
                 upper: [regs.r[10], regs.r[11], regs.r[12]],
             });
         }
-        let result = self.perform_resolved(resolved, &mut regs);
+        let sound = self.caller_bits() == Bits::Bit32 || resolved & X == 0;
+        let result = self.at_instruction(at, |os| os.perform_resolved(resolved, &mut regs, sound));
         let waiting = matches!(result, Err(Fail::Unwind(Unwind::Wait(_))));
-        self.world.swi_at = outer;
         let completed = self.complete(resolved, &regs, result);
         if outermost {
             self.world.frame = None;
@@ -1402,7 +1402,7 @@ impl Os<'_> {
     pub fn perform(&mut self, number: u32, regs: &mut Regs) -> Result<(), Fail> {
         let number = through_call_a_swi(number, regs);
         self.world.kernel_calls += 1;
-        let result = self.perform_resolved(number, regs);
+        let result = self.perform_resolved(number, regs, true);
         self.world.kernel_calls -= 1;
         result
     }
@@ -1424,12 +1424,15 @@ impl Os<'_> {
 
     /// Performs SWI `number`, any `OS_CallASWI` already resolved, however it
     /// was issued, with a privileged mode's rights as a SWI is. An error
-    /// block that cannot be one is replaced, but for `XOS_GenerateError`'s,
-    /// which is its caller's own to give.
-    fn perform_resolved(&mut self, number: u32, regs: &mut Regs) -> Result<(), Fail> {
+    /// block that cannot be one is replaced where the caller needs a `sound`
+    /// one, as RISC OS 5 replaces it, but for `XOS_GenerateError`'s, which is
+    /// its caller's own to give. A 26-bit program's own X SWI needs none: the
+    /// RISC OS it was written for returned what the SWI left in R0, which a
+    /// module's own SWIs answer their program with.
+    fn perform_resolved(&mut self, number: u32, regs: &mut Regs, sound: bool) -> Result<(), Fail> {
         let user_outer = core::mem::replace(&mut self.world.user_caller, false);
         let result = match self.run_handler(number, regs) {
-            Err(Fail::Error(block)) if number != X | os::GENERATE_ERROR => {
+            Err(Fail::Error(block)) if sound && number != X | os::GENERATE_ERROR => {
                 Err(self.checked_error(number, block))
             }
             result => result,

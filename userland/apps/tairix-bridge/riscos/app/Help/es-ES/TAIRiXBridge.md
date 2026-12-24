@@ -31,6 +31,14 @@ programa termina sin haber mostrado nada. Para abrirla, elija la máquina
 menú de TAIRiX Bridge en la barra de iconos. Cerrar la ventana deja la máquina
 y sus programas en marcha.
 
+Algunos juegos manejan directamente el hardware del Archimedes de Acorn.
+TAIRiX Bridge ejecuta un juego así en modo máquina: en una máquina propia, un
+Archimedes. Lo pasa a ella por sí solo en cuanto el juego recurre a ese
+hardware, y un aviso lo indica; si el juego ya ha mostrado algo, ha modificado
+un archivo o se ha unido al escritorio de RISC OS, pregunta antes. La elección
+se recuerda. Para cambiarla, abra el menú de la carpeta del juego y elija
+Automático, Activado o Desactivado en Modo máquina.
+
 La ventana de una sesión enumera sus tareas, cada una con su memoria y si está
 en pausa u ocupada, y lo que ocupan las áreas compartidas de la sesión. Ejecutar elige
 un archivo para ejecutar; un archivo soltado en la ventana, o abierto con

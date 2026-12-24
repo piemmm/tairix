@@ -66,7 +66,9 @@ volume), `plans/ARXFS-METADATA.md` §6.3 (attributes through archives) and
   them); a component that is empty, `.`, `..`, or not a name the path grammar
   admits is left out with the member, so no member names anything outside the
   volume. A name in zip's CP437 is converted; a zip name flagged UTF-8 is held
-  to UTF-8.
+  to UTF-8. A zip RISC OS made, one member carrying its field with a name not
+  flagged UTF-8, spells its unflagged names in RISC OS's Latin-1 with hard
+  spaces, and is written back so while a member still shows it.
 - **Bounds** (fixed containment bounds, §24.4): `MAX_MEMBERS` members
   (1 << 20), `MAX_NAME_BYTES` per path, `MAX_DEPTH` directories, the index's
   bytes charged to the driver's own memory limit; an archive past one is

@@ -21,6 +21,7 @@
 //! - [`nested`]: a window nested in another, its furniture drawn by the front
 //!   end.
 //! - [`offer`]: the offer to run a program again in machine mode.
+//! - [`moved`]: what the user is told of a program moved there unasked.
 //! - [`opening`]: what an open hands over, gathered into launches.
 //! - [`pacing`]: how a session's sound is paced, and when its speaker's
 //!   notices are watched.
@@ -66,6 +67,7 @@ pub mod kept;
 pub mod launch;
 pub mod launches;
 pub mod memory;
+pub mod moved;
 pub mod nested;
 pub mod offer;
 pub mod opening;

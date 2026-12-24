@@ -147,7 +147,7 @@ use tairix_abi::window_ipc::{
 use tairix_abi::window_ipc::{
     decode_riscos_applications_reply, decode_riscos_seen_reply, encode_riscos_applications_reply,
     encode_riscos_seen_reply, RegisteredApplication, RiscOsChoicesChange, RiscOsMachine,
-    RiscOsMachineChange, RiscOsProfile, RISCOS_APPLICATIONS_MAX,
+    RiscOsMachineMode, RiscOsProfile, RISCOS_APPLICATIONS_MAX,
     WINDOW_RISCOS_APPLICATIONS_REPLY_MAX,
 };
 use tairix_abi::window_ipc::{LandingName, LandingOutcome, LandingStep, ViewFilter, WindowView};
@@ -4416,14 +4416,14 @@ fn window_request_riscos_seeds() -> std::vec::Vec<WindowRequest> {
             application: key,
             change: RiscOsChoicesChange {
                 profile: Some(RiscOsProfile::Bits32),
-                machine: RiscOsMachineChange::On(RiscOsMachine::Archimedes),
+                machine_mode: Some(RiscOsMachineMode::On(RiscOsMachine::Archimedes)),
             },
         },
         WindowRequest::RememberRiscOsChoices {
             application: key,
             change: RiscOsChoicesChange {
                 profile: None,
-                machine: RiscOsMachineChange::Off,
+                machine_mode: Some(RiscOsMachineMode::Off),
             },
         },
     ]

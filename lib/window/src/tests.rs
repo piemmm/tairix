@@ -38,7 +38,7 @@ use tairix_geometry::{Point, Rect, Region, Scale};
 
 use tairix_abi::window_ipc::{
     DocumentsRefusal, IconPath, LandingName, LandingOutcome, LandingStep, RegisteredApplication,
-    RiscOsChoices, RiscOsChoicesChange, RiscOsMachine, RiscOsMachineChange, RiscOsProfile,
+    RiscOsChoices, RiscOsChoicesChange, RiscOsMachine, RiscOsMachineMode, RiscOsProfile,
     RiscOsRole, ViewFilter, WindowView, DROP_LANDINGS_MAX, RISCOS_APPLICATIONS_MAX,
 };
 use tairix_abi::window_ipc::{HostedSlot, SlotPicture, SlotPress};
@@ -6582,14 +6582,14 @@ fn the_risc_os_registry_s_requests_reach_the_host_attested_and_land_whole() {
     let seen = client.riscos_application_seen(9).expect("posted");
     let change = RiscOsChoicesChange {
         profile: Some(RiscOsProfile::Bits32),
-        machine: RiscOsMachineChange::On(RiscOsMachine::Archimedes),
+        machine_mode: Some(RiscOsMachineMode::On(RiscOsMachine::Archimedes)),
     };
     let kept = client
         .remember_riscos_choices(edit.key, change)
         .expect("posted");
     let choices = RiscOsChoices {
         profile: RiscOsProfile::Bits32,
-        machine: Some(RiscOsMachine::Archimedes),
+        machine_mode: RiscOsMachineMode::On(RiscOsMachine::Archimedes),
     };
     let answers = drained(&loopback, &mut client);
     assert!(
@@ -6620,7 +6620,7 @@ fn the_risc_os_registry_s_requests_reach_the_host_attested_and_land_whole() {
 /// What the launches the group tests hand over chose for each application.
 const LAUNCH_CHOICES: RiscOsChoices = RiscOsChoices {
     profile: RiscOsProfile::Bits26,
-    machine: Some(RiscOsMachine::Archimedes),
+    machine_mode: RiscOsMachineMode::On(RiscOsMachine::Archimedes),
 };
 
 /// What a launch's folder is to it: the application it runs where `run`, else

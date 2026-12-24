@@ -100,7 +100,8 @@ it: executing such an encoding is among the behaviours ARMv7 allowed.
 ### Profiles
 
 A `profile::Profile` fixes every choice the architecture leaves open. There
-are two:
+are these two, and `ARM3`, which is `BIT26` with an ARM3's CP15 for the
+Archimedes of [machine mode](#machine-mode):
 
 | | `BIT26` | `BIT32` |
 |---|---|---|
@@ -202,7 +203,9 @@ memory back.
 
 ### CP15
 
-The SA-110's identity and control register; an ARMv7 processor's identity
+The SA-110's identity and control register; an ARM3's identity, cache
+control and cacheable, updateable and disruptive areas, as RISC OS 3.1's
+ARM3Support leaves them; an ARMv7 processor's identity
 (an implementer of zero, reserved for software), its feature registers as the
 profile's instruction set has them, the fault and thread registers.
 
@@ -212,7 +215,10 @@ profile's instruction set has them, the fault and thread registers.
   refused.
 - The registers that would program a guest MMU (the translation tables, the
   domains, the memory attributes, address translation) stop the run, named,
-  since translation is the bus's.
+  since translation is the bus's. The SA-110's translation table base reads
+  as the last place a table can lie, `&FFFFC000`, which no guest's RAM
+  reaches (`memory::policy::MOST_PAGES`), so software that follows it finds
+  no memory there.
 - From User mode only the thread registers and the CP15 barriers are
   reachable.
 - CPACR holds the access fields of coprocessors 10 and 11 on a core with
@@ -737,7 +743,10 @@ comes back with V set and R0 at its block if the SWI's X bit is set;
 otherwise it is offered as `Service_Error`, then to `ErrorV`, whose default
 enters the error handler in User mode, R0 its workspace and R1 to R14 as the
 failing code had them. A block that cannot be one is replaced with "SWI &n
-returned an invalid error pointer", but for `XOS_GenerateError`'s. A SWI below
+returned an invalid error pointer", as RISC OS 5 replaces it, but for
+`XOS_GenerateError`'s and for a 26-bit program's own X SWI, whose R0 comes
+back as the SWI left it: period software's modules answer their own programs
+with values there, V set, as RISC OS 3 let them. A SWI below
 `&200` the kernel has not is "SWI &n not known"; above, no module having it,
 it goes to `UKSWIV`. `OS_CallASWI` and `OS_CallASWIR12` perform the SWI they
 carry, its X bit deciding; a chain of them stops after sixteen. Errors are
@@ -836,7 +845,9 @@ none.
 ### Information, conversions and text
 
 `OS_ReadSysInfo` and `OS_PlatformFeatures` describe a HAL machine whose
-processor features are read from its ID registers. The number conversions,
+processor features are read from its ID registers, the 26-bit profile's
+cache, stored PC and interrupt rules from the profile itself. The number
+conversions,
 `OS_ConvertVariform`, `OS_ReadUnsigned`, `OS_EvaluateExpression`, GSTrans,
 `OS_SubstituteArgs` and `OS_ReadArgs` are RISC OS's, `OS_ReadArgs` leaving R1
 where its reading stopped as RISC OS 5's does: at the arguments' terminator,
@@ -1019,7 +1030,9 @@ postfix, as on RISC OS. `OS_Module` performs every reason RISC OS 5 has, and
   built-in's Rust directly. Rust acting for code that branched to an entry
   reaches what that code hands it with the rights of the code's mode, and a
   SWI's work with a privileged mode's; an access refused aborts as the entry's
-  own instruction would, reported at the entry. A session's built-ins are the
+  own instruction would, reported at the entry — unless the Rust does without
+  what it could not reach, when the abort goes with the error it dropped
+  (`Unwind::Abort`). A session's built-ins are the
   kernel's own and those its other crates pass in `Config::modules`, each a
   provided module of the inventory. They start at reset in ROM order, but for
   those CMOS unplugs. The `UtilityModule` comes first: it holds the module
@@ -2269,6 +2282,8 @@ there.
   drew it, and which a mode change of the task's own leaves for a screen of
   its own, made holding the mode before the desktop's is let go; so
   `OS_CheckModeValid` asks whether the most the place holds a mode.
+  `Wimp_SetMode` of the desktop's mode, as it is or as the task last saw it,
+  gives the context the desktop's screen back; no other mode is taken.
 - **Text.** The text window and cursor run the directions `VDU 23,16` sets;
   VDU 5 prints at the graphics cursor in the graphics colour, wrapping where
   the cursor leaves the window. A full-screen window scrolls by moving the
@@ -4287,7 +4302,8 @@ models an Archimedes's chips for a program that drives them, in tiers each
 exact within a boundary declared register by register, and refusing loudly
 beyond it. Tier 1 is built.
 
-- **The machine** is an Archimedes under RISC OS 3.1: one `MEMC1a`'s 4 MiB,
+- **The machine** is an Archimedes under RISC OS 3.1: an ARM3, one
+  `MEMC1a`'s 4 MiB,
   and its RISC OS's layout — application space to 16 MiB, the RMA at
   `&1800000`, the system heap at `&1C00000`, the supervisor stack at
   `&1D00000`, the font cache's own mebibyte at 30 MiB, screen memory ending
@@ -4298,7 +4314,7 @@ beyond it. Tier 1 is built.
   IOC, `MEMC1a` and `VIDC1a`, and `OS_ReadSysInfo` 9 the name `RISC OS 3.10`
   with no build date; modules keep RISC OS 5.30's versions. Modes 0
   to 28 are selectable, and no other, since another would program VIDC1's
-  timing.
+  timing; it starts in mode 27, as RISC OS 3.1 starts a VGA monitor.
 - **Single-tasking.** A session in machine mode runs one program, with no
   boot, in the kernel's own context, whose screen is the machine's; another
   launch is refused. Its window says machine mode, and it ends with its
@@ -4309,7 +4325,19 @@ beyond it. Tier 1 is built.
   write to the page the slow way. Tier 1 models VIDC1's palette, border and
   cursor colour registers and MEMC's `Vinit`, `Vstart`, `Vend` and `Cinit`,
   each address in sixteen-byte units within the half mebibyte video DMA
-  reaches, written from the privileged modes.
+  reaches, written from the privileged modes; and IOC's IRQ A status and
+  control register read.
+  - *IRQ A's status* has timer 0's bit set while the clock's interrupt waits
+    for the program to take it, the vertical sync's while a frame's does,
+    timer 1's always, since RISC OS never clears it, and the bit IOC holds
+    set.
+  - *The control register* reads its I²C, drive and printer lines high at
+    rest, the speaker's mute low, and the flyback pin high for the first
+    16,384 instructions after each frame, or their like in polls of it.
+  - *What the machine does not fit* is found missing: Econet's bank and the
+    I/O extension block's identity read all ones, and Econet and the
+    printer's data latch, written, reach nothing. Software looks for each as
+    it starts, the last two for a joystick's adapter.
   From User mode the I/O space and every write past it abort, as MEMC
   answers them; any mode reaches the ROMs. A store narrower than a word
   carries its value in every lane, as the ARM drives the bus.
@@ -4331,11 +4359,11 @@ beyond it. Tier 1 is built.
   stored to, and every line showing memory past screen memory, whose stores
   the display is not told of.
 - **The boundary.** Every register of the I/O space is named, with the tier
-  that models it, or none: IOC whole is tier 2 but its control register's I²C
-  lines tier 3, the floppy controller tier 3, Econet and the podules no tier.
-  Every other access tier 1 does not model — any register but those above,
-  any read of the chips, a write to the processor vectors, physically mapped
-  RAM no part of RISC OS holds — stops the program at its instruction, its
+  that models it, or none: the rest of IOC is tier 2 but its control
+  register's I²C lines tier 3, the floppy controller tier 3, the podules no
+  tier. Every other access tier 1 does not model — any register but those
+  above, any other read of the chips, a write to the processor vectors,
+  physically mapped RAM no part of RISC OS holds — stops the program at its instruction, its
   registers as they were before it, and the session names it: `it wrote timer
   1's go command of IOC at &3200058, which tier 2 of machine mode models`. A
   block or FPA store stopped part way has stored the words before the refused
@@ -4348,18 +4376,33 @@ beyond it. Tier 1 is built.
   RISC OS 5's own machines. A page the layout maps keeps its own
   answer, a permission abort included, and so does a stack's guard page, whose
   overrun faults as it always has. Where the program ran 26-bit and was
-  handed over, the front end asks whether to run it again in machine mode: it
-  keeps a second descriptor on each handed program (`fd_dup`), a document's
-  with its claimant's, until the program's task ends, and hands that to a new
-  machine-mode session, where a document runs by its claimant's `!Run`. A
-  question the desktop will not show is let go at once, and the session's
-  window says so. A program that only assumes an Archimedes's layout — screen
-  memory ending at `&2000000`, say — touches no chip and is offered nothing;
-  its application is given *Machine Mode* in advance, from its folder's
+  handed over, the front end runs it again in machine mode: it keeps a second
+  descriptor on each handed program (`fd_dup`), a document's with its
+  claimant's, until the program's task ends, and hands that to a new
+  machine-mode session, where a document runs by its claimant's `!Run`.
+  - *Moved there at once* (`tairix_riscos_app::launches`), where running it
+    again does nothing twice and machine mode, which has no desktop, may suit
+    it: its launch has shown the user nothing, asked for no file to be changed
+    or opened to be (`Request::writes`), joined the RISC OS desktop in no
+    task, and has no other task running. Its stop is told by a notice of the
+    desktop's and by a note in its new machine's window
+    (`tairix_riscos_app::moved`), rather than by the window of the session it
+    stopped in. The notice is raised as the machine starts and lowered as it
+    ends, on the file worker, and is recorded once the desktop has taken it
+    (`MACHINE_MODE_TOLD`, 39 008).
+  - *Asked about* otherwise, and always where the user turned machine mode off
+    for it. A question the desktop will not show is let go at once, and the
+    session's window says so.
+
+  A program that only assumes an Archimedes's layout — screen memory ending at
+  `&2000000`, say — touches no chip, so it is neither moved nor asked about;
+  its application is given *Machine Mode* ▸ *On* in advance, from its folder's
   context menu.
 - **Known differences.** A single colour change inside a frame shows from
   the next frame, where hardware would split the frame it lands in. A frame
-  no part of RISC OS holds shows as zeros. `OS_ReadMemMapInfo` still answers
+  no part of RISC OS holds shows as zeros. The flyback pin keeps to the frame
+  clock and the program's own work, not to scan lines. `OS_ReadMemMapInfo`
+  still answers
   4 KiB pages, since MEMC's page table is tier 2's. A flashing colour written
   through VIDC1 stops flashing. The text cursor is drawn where the drivers
   place it, over a frame a program moved. Outside machine mode, a chip
@@ -4583,8 +4626,8 @@ end, and re-entered as a capability-empty worker a session itself. Nothing
 that waits runs on its window loop: each session's HostFS is served on a
 worker of the session's own, so one session's slow filesystem holds up no
 other's; a file worker reads the zone store, saying why where it cannot,
-takes the documents folder and the files handed over, and starts each
-session's worker; a font worker carries glyph requests to the font service,
+takes the documents folder and the files handed over, starts each session's
+worker and puts the front end's notices to the desktop; a font worker carries glyph requests to the font service,
 held to the one request the Font Manager makes, and works out the desktop
 font; the settings writer commits the settings.
 
@@ -4598,8 +4641,8 @@ font; the settings writer commits the settings.
   where it was refused, which its window says; one started after it ended asks
   for the folder again. With nothing running it goes on until its window is
   closed. An isolated session ends once nothing is left to run, unless it
-  ended for a reason to tell — a task's error or stop, an offer
-  to run it in machine mode, a launch that could not run, or a program that
+  ended for a reason to tell — a task's error or its stop where it was not
+  moved to machine mode, an offer to run it there, a launch that could not run, or a program that
   ended having shown nothing. A file handed over is delivered on `Transfer` and run with
   `*Run`, after the session's boot has ended. A launch handed over before its
   session has started waits for it and is delivered, in the order it came,
@@ -4624,11 +4667,12 @@ font; the settings writer commits the settings.
   session for it, where a document runs by its claimant's `!Run`, and a
   processor profile holds for every program its task runs — chosen 32-bit in
   an isolated session, that session is made in RISC OS 5's own layout.
-  Accepting the offer to run a program again in machine mode remembers that
-  choice for the application whose code ran — a document's claimant for a
-  document — where the desktop's registry keeps it, so that application and
-  the documents it claims run there from then on; the offer's question says
-  so, naming it.
+  A program run again in machine mode has that remembered for the application
+  whose code ran — a document's claimant for a document — where the desktop's
+  registry keeps it, so that application and the documents it claims run there
+  from then on; the notice and the offer's question say so, naming it. One
+  moved there unasked keeps *Machine Mode* ▸ *Automatic*, with the machine it
+  was found to need; an offer accepted chooses *On*.
 - **The icon bar.** The application's slot offers Info, *Machines* and Quit.
   *Machines* lists each session as the user knows it (`tairix_riscos_app::slot`)
   — *Machine 1*, the lowest number free as it started, with the first program
@@ -4748,7 +4792,11 @@ font; the settings writer commits the settings.
   bridge as the desktop hands a document over. Once the program's screen is on
   the desktop it chooses the program's machine from the slot's *Machines* menu,
   and passes with that window on the desktop too; a status window nobody asked
-  for, a refused screen or the session ending first fails it.
+  for, a refused screen or the session ending first fails it. Its sibling in
+  the same crate runs a program that writes VIDC1 the same way, and passes once
+  the program, stopped and moved to machine mode unasked, has its screen on the
+  desktop and the desktop has taken the notice of it; a status window opening
+  or a session ending fails it.
 
 ## The reference harness
 

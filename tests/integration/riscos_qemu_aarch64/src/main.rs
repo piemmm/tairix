@@ -10,17 +10,21 @@
 #![deny(missing_docs)]
 
 #[cfg(itest_aarch64)]
+mod bridge;
+
+#[cfg(itest_aarch64)]
 mod kernel {
     use core::sync::atomic::{AtomicBool, Ordering};
 
     use tairix_appload::events::APP_LOADED;
     use tairix_itest_boot_chassis::{Level, Stream, Verdict, Witness};
     use tairix_itest_desktop_witness::{window_shown, ShownWindows};
-    use tairix_itest_witness::{field_str, names_bundle};
     use tairix_log::{Event, EventId};
     use tairix_test_riscos_qemu_aarch64::{
-        BRIDGE_APP_NAME, SCREEN_REFUSED, SESSION_ENDED, STATUS_ASKED, STATUS_OPENED,
+        SCREEN_REFUSED, SESSION_ENDED, STATUS_ASKED, STATUS_OPENED,
     };
+
+    use crate::bridge::is_load;
 
     tairix_itest_finisher::failure_table! {
         /// Where the run failed.
@@ -57,19 +61,6 @@ mod kernel {
             }
         }
 
-        /// Note the launch on an `APP_LOADED` naming the bridge's bundle.
-        fn note_bundle_loaded(&self, event: &Event<'_>) {
-            if field_str(event, "bundle").is_some_and(|bundle| {
-                names_bundle(
-                    bundle,
-                    tairix_abi::SYSTEM_APPLICATION_STORE,
-                    BRIDGE_APP_NAME,
-                )
-            }) {
-                self.windows.arm();
-            }
-        }
-
         /// Judge the bridge's records and the desktop's shown windows.
         fn note_log(&self, event: &Event<'_>) -> Verdict<Step> {
             if event.id == EventId(SCREEN_REFUSED) {
@@ -99,7 +90,7 @@ mod kernel {
 
         fn observe(&self, event: &Event<'_>, stream: Stream) -> Verdict<Step> {
             match stream {
-                Stream::Audit if event.id == APP_LOADED => self.note_bundle_loaded(event),
+                Stream::Audit if event.id == APP_LOADED && is_load(event) => self.windows.arm(),
                 Stream::Log if self.windows.armed() => return self.note_log(event),
                 Stream::Audit | Stream::Log => {}
             }

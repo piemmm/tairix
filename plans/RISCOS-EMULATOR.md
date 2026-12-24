@@ -118,7 +118,7 @@ an application's own documents folder, the reference harness);
 | RO30.2 | The Debugger module's commands: memory shown, altered and listed, `*InitStore`, `*Where`, the register dumps, breakpoints and the `Debug*` prompt | done |
 | RO30.3 | The probe: breakpoints and watches, SWI and service breakpoints, the trace, stepping, stops at boundaries and in nested calls, the look, the protocol's debugger commands and events | done |
 | RO30.4 | The debugger window, on `lib/machines`' `Debugger` over the session's `Machine`, which PCEmulator's window shares | done |
-| RO31 | Machine mode, tier 1: the Archimedes running RISC OS 3.1 (its layout and version answers), VIDC1's colour registers and MEMC's video and cursor addresses on the frame clock, the boundary table, the refusal, and the offer to run again in machine mode | done |
+| RO31 | Machine mode, tier 1: the Archimedes running RISC OS 3.1 (its ARM3, layout, starting mode and version answers), VIDC1's colour registers and MEMC's video and cursor addresses on the frame clock, what software looking for hardware reads of IOC and of the banks nothing is fitted to, the boundary table, the refusal, and the running again in machine mode, unasked where nothing is done twice and offered otherwise | done |
 | RO32 | `!App` activation and the RISC OS application registry: double-click runs an application, directories are handed over as subtrees, declared types appear in Open With, resources are handed over at launch, isolation follows provenance, the user's choices of profile and machine mode are kept and honoured | done |
 | RO65 | An Absolute's AIF header held to RISC OS 5's own checks, each recorded first: its workspace and size fields, and what RISC OS 5 does with an image that declares 26-bit in a layout that admits none | planned |
 | RO33 | The window model the Wimp needs: borderless and attached windows, client-initiated move and resize, relative moves and move deltas, restacking among one's own windows, root-viewport scroll bars, furniture selection, the work area | in progress |
@@ -479,8 +479,9 @@ responsibility across this table needs the plan updated in the same change.
 A **profile** fixes every implementation-defined choice. It fixes the stored PC
 offset, unaligned access, `SWP`, the ID registers, the exception vectors' base,
 which programmer's models exist and what an UNPREDICTABLE encoding does. There are exactly two outside machine
-mode; machine mode's timed tier adds ARM2 and ARM3 profiles, which carry their
-cycle timings (§12):
+mode. Machine mode runs its programs on the 26-bit one with the modelled
+machine's system coprocessor — an ARM3's, for the Archimedes — and its timed
+tier adds ARM2 and ARM3 profiles, which carry their cycle timings (§12):
 
 - **26-bit:** ARMv4 with the 26-bit models, as the SA-110 has them. A
   misaligned `LDR` returns the rotated word, as those cores did. An
@@ -722,7 +723,9 @@ is fuzzed.
   models rather than to memory (RO31).
 - **The memory policy.**
   - **The session's ceiling.** A quarter of usable RAM, lowered by the user's
-    limits and the setting, never raised; at most 32 bits of physical address.
+    limits and the setting, never raised; at most 32 bits of physical address,
+    less its last 16 KiB, where the SA-110's translation table base says a
+    table lies and no RAM is.
   - **What the guest is shown.** Its RAM size is the ceiling, and its free
     pool is the ceiling less what is used.
   - **Growth.** It happens before refusal (`AGENTS.md` §24.1). Exhausting the
@@ -741,7 +744,9 @@ is fuzzed.
   table.
 - **Errors.** An error is V set with R0 pointing at an error block: a word for
   the number, then a terminated message. Errors are raised to the environment's
-  error handler for a non-X SWI.
+  error handler for a non-X SWI. An R0 that cannot point at a block is replaced
+  as RISC OS 5 replaces it, but for a 26-bit program's own X SWI, whose module
+  may answer it with a value there, as RISC OS 3 let it.
 - **Flags.** Each mode keeps its own convention for N, Z and C. The 26-bit
   return goes through R14's combined PC/PSR; the 32-bit return keeps the
   caller's flags unless the SWI documents otherwise.
@@ -2003,8 +2008,8 @@ the host. The boundary is about fidelity, not safety.
   - **Loud outside.** Reading or writing a refused register stops the program.
     The front end names the chip and the register, and the tier that models it
     where one does.
-  - Nothing is a no-op, and nothing is approximated into a plausible wrong
-    result.
+  - Nothing is a no-op but a write to what the machine does not fit, and
+    nothing is approximated into a plausible wrong result.
   - **Cost.** The chips answer through device pages in the guest MMU (§3). A
     memory access that is not to a chip pays nothing for machine mode, but for
     a write to page zero: its guard on the processor vectors withholds the
@@ -2012,7 +2017,8 @@ the host. The boundary is about fidelity, not safety.
 - **Machine mode is chosen before the program starts,** because it changes the
   layout the program is loaded into.
   - A program outside machine mode that touches the chips stops with the
-    reason. The front end offers to run it again in machine mode.
+    reason. The front end runs it again in machine mode, unasked where it had
+    done nothing yet, else asking first.
   - The choice is kept with the application's registry entry (RO32), and can
     be made in advance.
   - Machine mode is for single-tasking programs. A Wimp task that touches the
@@ -2021,14 +2027,17 @@ the host. The boundary is about fidelity, not safety.
 - **The machine is the one such programs were written for.** That is an
   Archimedes running RISC OS 3.1, or, from tier 3, a RiscPC running RISC OS 3.5
   to 4. Each brings:
-  - its processor: the 26-bit profile, tier 2's ARM2 and ARM3 profiles, and
-    tier 3's ARM610, ARM710 and SA-110 timings;
+  - its processor: the 26-bit profile with the machine's system coprocessor,
+    tier 2's ARM2 and ARM3 timings, and tier 3's ARM610, ARM710 and SA-110
+    timings;
   - its RISC OS's memory layout where software hard-codes it. On the
     Archimedes that is screen memory at the top of logical RAM, physical RAM at
     `&2000000` reachable only in supervisor mode, and the chips' I/O space
     above it;
   - its RISC OS's version answers (`OS_Byte` 0 and 129), which software
-    checks to tell the machines apart;
+    checks to tell the machines apart, and the mode it starts a VGA monitor
+    in, 27 under RISC OS 3.1, which sizes the screen memory software then
+    works within;
   - its video chip's colour rules, such as VIDC1's sixteen palette registers
     and the fixed mixing its 256-colour modes use.
 
@@ -2038,11 +2047,18 @@ the host. The boundary is about fidelity, not safety.
 - **Tier 1 (RO31): exact without cycle timing.**
   - **Modelled:** VIDC1's palette, border and cursor colour registers, and
     MEMC's video and cursor address generators (`Vinit`, `Vstart`, `Vend`,
-    `Cinit`).
-  - **Refused:** IOC, the rest of VIDC1 and MEMC, every read of the chips and
-    the ROMs, writes to the processor vectors, and physically mapped RAM no
-    part of RISC OS holds. The modes beyond 28 are refused too, since they
-    would program VIDC1's timing.
+    `Cinit`); IRQ A's status and IOC's control register, read, from the
+    interrupts the program has yet to take and the frame clock; and what
+    software looking for hardware reaches where none is fitted — Econet's
+    bank, the I/O extension block's identity and the printer's data latch —
+    whose reads find the bus's lines high and whose writes reach nothing.
+  - **Refused:** the rest of IOC, VIDC1 and MEMC, every other read of the
+    chips and the ROMs, writes to the processor vectors, and physically mapped
+    RAM no part of RISC OS holds. The modes beyond 28 are refused too, since
+    they would program VIDC1's timing.
+  - **Vertical flyback** has no cycle to be timed in, so its pin is high for a
+    stated span of the program's own work after each frame, 16,384
+    instructions, which a poll of it counts toward.
   - **Time** is the context's frame clock, at the rate the mode's timings give.
     A colour change takes effect from the next frame, and so do `Vstart` and
     `Vend`. `Vinit` takes effect at the next vertical sync, because MEMC itself
@@ -2052,20 +2068,28 @@ the host. The boundary is about fidelity, not safety.
     program.
   - **Single-tasking.** A session in machine mode runs one program, with no
     boot, in the kernel's own context, whose screen is the machine's.
-  - **The offer.** Outside machine mode the chips' absence stops a privileged
+  - **Running again in machine mode.** Outside machine mode the chips' absence stops a privileged
     access to their addresses where the layout maps nothing: a translation
     fault anywhere but a stack's guard page, a mapped page's own answer and a
     guard page's overrun standing as they are. A 32-bit session has no
     absence: no 26-bit code runs in RISC OS 5's layout, so its programs abort
     as on RISC OS 5's machines. A 26-bit program
-    handed over is then offered a run in machine mode: the front end keeps a
+    handed over is then run again in machine mode: the front end keeps a
     second descriptor on each handed program or application folder (`fd_dup`),
-    a document's with its claimant's, until its task ends. Accepting the
-    offer remembers machine mode as the choice of the application whose code
-    ran — a document's claimant for a document — where the registry keeps it
-    (RO32), so that application and the documents it claims run there from
-    then on; the offer's question says so, naming it. A document runs there
-    by its claimant's `!Run`, since machine mode boots nothing.
+    a document's with its claimant's, until its task ends.
+    - It is moved there unasked only while nothing is done twice by it and
+      machine mode may suit it: its launch has shown the user nothing, asked
+      for no file to be changed, joined the desktop in no task, and has no
+      other task running. A desktop notice says so while its machine runs.
+    - Anything else is asked about, and so is every program the user turned
+      machine mode off for.
+    - Either way machine mode is remembered for the application whose code
+      ran — a document's claimant for a document — where the registry keeps it
+      (RO32), so that application and the documents it claims run there from
+      then on; the notice and the question say so, naming it. What it was
+      found to need is no choice of the user's: it stays *Automatic*, and the
+      registry may forget it for room, to find it again. A document runs
+      there by its claimant's `!Run`, since machine mode boots nothing.
   - **Documented differences:** a single change inside a frame shows from the
     next frame, where hardware would split the frame it lands in; a frame no
     part of RISC OS holds shows as zeros; `OS_ReadMemMapInfo` answers 4 KiB
@@ -2110,8 +2134,8 @@ the host. The boundary is about fidelity, not safety.
   - **The RiscPC,** for RISC OS 3.5 to 4 software: IOMD's interrupts, timers,
     keyboard and mouse ports and DMA; VIDC20; and the ARM610, ARM710 and SA-110
     timings.
-  - **Still refused:** podules and expansion cards, Econet, and the hard-disc
-    controllers (§18).
+  - **Still refused:** podules and expansion cards, and the hard-disc
+    controllers (§18). Econet stays as tier 1 has it: not fitted.
 - **Information.** The tiers are built from the chips' documentation: VLSI's
   ARM family data manual for the ARM2, MEMC, VIDC and IOC; Acorn's technical
   reference manuals; and the RiscPC's chip data sheets. What documents leave
@@ -2311,17 +2335,19 @@ management stays the window manager's; identity stays manifest-attested.
   - **The RISC OS application registry** (`desktop-session::riscos`). Per
     user, kept by the desktop in its private scope, most recently seen first,
     at most 64 entries: past the bound the least recently seen holding no
-    choice goes first. For each application it holds:
+    choice of the user's goes first. For each application it holds:
     - its location and provenance — on the user's own storage, strictly
       beneath their home, or not;
     - the filetypes it claims and whether it provides resources, read from its
       `!Boot` as data through `lib/obey`'s read-only mode in a parser sandbox,
       never run;
-    - the user's choices for it: its processor profile, machine mode, and the
-      machine modelled (§2.1, §12).
+    - the user's choices for it: its processor profile, and machine mode —
+      automatic, with the machine it was found to need; on, with the machine
+      modelled; or off (§2.1, §12).
 
     Its record keeps the choices, and an application of the user's own,
-    across sessions; another's is kept only while it holds a choice. How an
+    across sessions; another's is kept only while it holds a choice or a
+    machine it was found to need. How an
     application is registered depends on where it lives:
     - on the user's own storage, when a file surface first shows it, as RISC
       OS's Filer "sees" it: the file manager tells the desktop by the folder's
@@ -2344,10 +2370,11 @@ management stays the window manager's; identity stays manifest-attested.
     the one caller the registry's keys are told, since the claimant's folder
     goes on with the session's own authority.
   - **The user's choices**, made in advance from the context menu of an
-    application's folder — *Machine Mode*, and *Processor* ▸ *As the Program
-    Declares*, *26-bit* or *32-bit* — or by accepting the offer to run in
-    machine mode (RO31), which remembers it for the application whose code
-    ran, a document's claimant for a document, and says so
+    application's folder — *Machine Mode* ▸ *Automatic*, *On* or *Off*, and
+    *Processor* ▸ *As the Program Declares*, *26-bit* or *32-bit* — or by a
+    program's being run again in machine mode (RO31), which remembers it for
+    the application whose code ran, a document's claimant for a document, and
+    says so
     (`RememberRiscOsChoices`, the file surface's and the handler's alone, each
     change naming only the choices it makes). They travel with each launch.
   - **Launches.** The desktop opens what a launch boots off its loop and
@@ -2684,8 +2711,8 @@ it (`front::Front`, §15.1).
     session is started when something is first to run in it and, with nothing
     running, goes on until its window is closed; an isolated one ends with its last
     task, unless it ended for a reason to tell: a
-    task's error or stop, an offer to run it in machine mode, a launch that
-    could not run, or a program that showed nothing. Closing every window leaves
+    task's error or its stop where it was not moved to machine mode, an offer
+    to run it there, a launch that could not run, or a program that showed nothing. Closing every window leaves
     the application on the icon bar, whose click opens a machine's window
     again; only the slot's *Quit* ends it (`plans/APPS.md` §10.2).
   - **The desktop font.** A session's desktop font is the desktop notice's
@@ -2940,7 +2967,10 @@ session from outside it as an in-circuit emulator would.
   program's screen is on the desktop, chooses its machine from the slot's
   *Machines* menu, passing with that window on the desktop too; a status window
   nobody asked for (`STATUS_OPENED`), a refused screen (`SCREEN_REFUSED`) or the
-  session ending first fails it. Each is to go on to the following:
+  session ending first fails it. A second vertical in the same crate runs a
+  program that writes VIDC1, and passes once it has been moved to machine mode
+  unasked, its screen on the desktop and the notice of it taken. Each is to go
+  on to the following:
   1. A first-party `!App` test application, a BASIC Wimp task built by the
      fixture, launches from a test volume.
   2. The vertical checks its window's dump, its hosted slot and a menu choice,
@@ -2957,9 +2987,10 @@ session from outside it as an in-circuit emulator would.
 
 ## 18. Non-goals
 
-- **Podules and expansion cards, Econet, and the hard-disc controllers.** No
-  tier models them (§12), so a program that drives one stops with the device
-  named.
+- **Podules and expansion cards, and the hard-disc controllers.** No tier
+  models them (§12), so a program that drives one stops with the device named.
+- **An Econet interface.** Machine mode answers for a machine fitted with none
+  (§12), which is what a program probing for one is then told.
 - **Genuine RISC OS ROMs.** Machine mode hosts the first-party RISC OS. Running
   a ROM would need the whole machine, firmware included, which no tier aims at.
 - **A RISC OS desktop of its own.** TAIRiX's file manager, pinboard and icon bar

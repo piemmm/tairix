@@ -150,6 +150,15 @@ fn ioc_answers_with_a21_its_bank_in_a18_to_a16_and_its_registers_in_a6_to_a2() {
         "Econet"
     );
     assert_eq!(ioc(0x0324_0000), Register::numbered(Kind::Bank, 4), "cards");
+    let latches = Register::numbered(Kind::Bank, 5);
+    for cycle in [0, 1, 2, 3] {
+        let bank = 0x0325_0000 + (cycle << 19);
+        assert_eq!(at(bank + 0x10, true, 0), Register::of(Kind::PrinterData));
+        assert_eq!(at(bank + 0x10, false, 0), latches, "written only");
+        assert_eq!(at(bank + 0x50, false, 0), Register::of(Kind::ExtensionId));
+        assert_eq!(at(bank + 0x50, true, 0), latches, "read only");
+        assert_eq!(at(bank + 0x18, true, 0), latches, "the drives' latch");
+    }
     assert_eq!(ioc(0x0300_0000), Register::of(Kind::LowerIo));
 }
 
@@ -192,28 +201,40 @@ fn the_vectors_are_the_boundary_s_for_writes_and_physical_ram_for_both() {
 }
 
 #[test]
-fn tier_1_models_vidc1_s_colours_and_memc_s_video_and_cursor_addresses_alone() {
+fn tier_1_models_the_colours_the_addresses_and_what_a_program_looking_for_hardware_reaches() {
     for &kind in &KINDS {
         for number in kind.numbers() {
             let register = Register::checked(kind, number).unwrap();
-            let one = matches!(
-                kind,
-                Kind::Palette
-                    | Kind::Border
-                    | Kind::CursorColour
-                    | Kind::Vinit
-                    | Kind::Vstart
-                    | Kind::Vend
-                    | Kind::Cinit
+            let either = matches!(
+                (kind, number),
+                (
+                    Kind::Palette
+                        | Kind::Border
+                        | Kind::CursorColour
+                        | Kind::Vinit
+                        | Kind::Vstart
+                        | Kind::Vend
+                        | Kind::Cinit,
+                    _
+                ) | (Kind::Bank, 2)
             );
-            assert_eq!(register.tier() == Some(Tier::One), one, "{register:?}");
+            let read = matches!(
+                (kind, number),
+                (Kind::IocControl | Kind::IocStatus | Kind::ExtensionId, 0)
+            );
+            let written = kind == Kind::PrinterData;
+            let one = |write| register.tier(write) == Some(Tier::One);
+            assert_eq!(one(true), either || written, "{register:?} written");
+            assert_eq!(one(false), either || read, "{register:?} read");
         }
     }
     let control = Register::of(Kind::IocControl);
-    assert_eq!(control.tier(), Some(Tier::Two));
+    assert_eq!(control.tier(true), Some(Tier::Two));
     assert_eq!(control.split(), Some((0b11, Tier::Three)), "I²C");
-    assert_eq!(Register::numbered(Kind::Bank, 1).tier(), Some(Tier::Three));
-    assert_eq!(Register::numbered(Kind::Bank, 2).tier(), None, "Econet");
+    let bank = |number| Register::numbered(Kind::Bank, number);
+    assert_eq!(bank(1).tier(false), Some(Tier::Three));
+    assert_eq!(bank(4).tier(false), None, "expansion cards");
+    assert_eq!(bank(5).tier(true), None, "the drives' latches");
     assert_eq!(
         Register::checked(Kind::Bank, 0),
         None,
@@ -238,13 +259,40 @@ fn a_refusal_says_what_was_reached_and_which_tier_models_it() {
         "it wrote timer 1's go command of IOC at &3200000, which tier 2 of machine mode models"
     );
     assert_eq!(
-        refusal(Register::of(Kind::IocControl), false, Why::NotModelled),
-        "it read the control register of IOC at &3200000, which tier 2 models, its I²C lines tier 3"
+        refusal(Register::of(Kind::IocControl), true, Why::NotModelled),
+        "it wrote the control register of IOC at &3200000, which tier 2 models, its I²C lines tier 3"
     );
     assert_eq!(
-        refusal(Register::numbered(Kind::Bank, 2), false, Why::NotModelled),
-        "it read Econet, on IOC's bank 2 at &3200000, which no tier of machine mode models"
+        refusal(Register::numbered(Kind::Bank, 4), false, Why::NotModelled),
+        "it read the expansion cards, on IOC's bank 4 at &3200000, which no tier of machine mode models"
     );
+    for (register, write, text) in [
+        (
+            Register::numbered(Kind::Bank, 2),
+            false,
+            "it read Econet, on IOC's bank 2 at &3200000",
+        ),
+        (
+            Register::of(Kind::PrinterData),
+            true,
+            "it wrote the printer's data latch, on IOC's bank 5 at &3200000",
+        ),
+        (
+            Register::of(Kind::ExtensionId),
+            false,
+            "it read the I/O extension block's identity, on IOC's bank 5 at &3200000",
+        ),
+        (
+            Register::numbered(Kind::IocStatus, 0),
+            false,
+            "it read IRQ A status of IOC at &3200000",
+        ),
+    ] {
+        assert_eq!(
+            refusal(register, write, Why::NotMachineMode),
+            format!("{text}, which only machine mode models")
+        );
+    }
     assert!(refusal(
         Register::numbered(Kind::Palette, 3),
         true,

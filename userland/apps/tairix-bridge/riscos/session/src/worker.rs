@@ -1265,6 +1265,8 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
     /// not model: its screen shown a last time, then ended, an access named
     /// by machine mode's boundary where it names one.
     fn unmodelled(&mut self, context: Context, unmodelled: Unmodelled) {
+        // Whether it had joined the desktop is told before that it stopped.
+        self.tell_tasks();
         let mut os = self.kernel.os();
         show::<P, S>(&mut os);
         let ending = match unmodelled {
@@ -1482,6 +1484,10 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
             }
             // A command line run from here is never left to be performed again.
             Err(Fail::Unwind(Unwind::Wait(_))) => self.program_ended(context, Ended::Fault),
+            // An abort's transfer is then the one its next turn takes.
+            Err(Fail::Unwind(unwind @ Unwind::Abort(_))) => {
+                let _ = self.kernel.os().settled(unwind);
+            }
             Err(Fail::Unwind(Unwind::Transfer | Unwind::Stopped)) => {}
         }
     }

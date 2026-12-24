@@ -61,16 +61,58 @@ fn a_privileged_write_reaches_tier_1_s_registers_and_every_other_is_refused_by_n
         Some((Kind::Translator, 0, Why::NotModelled))
     );
     assert_eq!(
-        chips.read(0x0320_0010, Width::Byte, true, REFUSED),
-        Err(Abort::Unmodelled),
-        "tier 1 models no read"
+        chips.read(0x0320_0014, Width::Byte, true, REFUSED),
+        Err(Abort::Unmodelled)
     );
     assert_eq!(
         kept(&mut chips),
-        Some((Kind::IocStatus, 0, Why::NotModelled))
+        Some((Kind::IocRequest, 0, Why::NotModelled))
     );
     assert_eq!(chips.fetch(0x0350_0000, true, REFUSED), Abort::Unmodelled);
     assert_eq!(kept(&mut chips), Some((Kind::LowRom, 0, Why::NotModelled)));
+}
+
+/// Every word of the I/O space, read and written: answered where the
+/// boundary's table says tier 1 models that, and nowhere else.
+#[test]
+fn the_io_space_answers_where_the_table_says_tier_1_does() {
+    let mut chips = Archimedes::new();
+    let mut answered = 0u32;
+    for address in (place::IO.start..place::IO.end).step_by(4) {
+        for write in [false, true] {
+            let done = if write {
+                chips.write(address, Width::Byte, 0xFF, true, REFUSED)
+            } else {
+                chips.read(address, Width::Byte, true, REFUSED).map(drop)
+            };
+            let register = register_at(address, write, 0).expect("one of the space's");
+            let modelled = register.tier(write) == Some(Tier::One);
+            let expected = if modelled {
+                Ok(())
+            } else {
+                Err(Abort::Unmodelled)
+            };
+            assert_eq!(done, expected, "&{address:X} {write} {register:?}");
+            answered += u32::from(modelled);
+        }
+    }
+    assert!(answered > 0x2_0000, "Econet's bank alone");
+}
+
+/// A bank nothing is fitted to leaves the bus's lines high in every lane,
+/// and IOC's registers drive the lowest alone.
+#[test]
+fn a_read_of_each_width_takes_its_lanes_of_the_bus() {
+    let mut chips = Archimedes::new();
+    let mut read = |address, width| chips.read(address, width, true, REFUSED);
+    let (econet, status) = (0x033A_0000, 0x0320_0010);
+    assert_eq!(read(econet, Width::Word), Ok(u32::MAX));
+    assert_eq!(read(econet + 2, Width::Half), Ok(0xFFFF));
+    assert_eq!(read(econet + 1, Width::Byte), Ok(0xFF));
+    assert_eq!(read(status, Width::Word), Ok(0xFFFF_FFC0));
+    assert_eq!(read(status, Width::Half), Ok(0xFFC0));
+    assert_eq!(read(status, Width::Byte), Ok(0xC0));
+    assert_eq!(read(status + 1, Width::Byte), Ok(0xFF), "a lane IOC leaves");
 }
 
 #[test]
@@ -226,6 +268,10 @@ fn absent_chips_name_machine_mode_only_where_it_answers_the_access() {
         (place::VIDC.start, true, 1 << 26, Kind::Palette),
         (vend, true, 0, Kind::Vend),
         (place::PHYSICAL.start, false, 0, Kind::PhysicalRam),
+        (0x0320_0000, false, 0, Kind::IocControl),
+        (0x0320_0010, false, 0, Kind::IocStatus),
+        (0x033A_0000, false, 0, Kind::Bank),
+        (0x033A_0000, true, 0x82, Kind::Bank),
     ] {
         assert_eq!(
             stopped(address, write, value),
@@ -234,7 +280,8 @@ fn absent_chips_name_machine_mode_only_where_it_answers_the_access() {
         );
     }
     for (address, write, kind) in [
-        (0x0320_0010, false, Kind::IocStatus),
+        (0x0320_0000, true, Kind::IocControl),
+        (0x0320_0020, false, Kind::IocStatus),
         (place::IO.start, false, Kind::LowerIo),
         (place::VIDC.start, false, Kind::LowRom),
         (place::HIGH_ROM.start, true, Kind::Translator),

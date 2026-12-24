@@ -28,6 +28,14 @@ having shown nothing. To open it, choose the machine — Machine 1, Machine 2 an
 so on, each with what it runs — from Machines on TAIRiX Bridge's icon-bar menu.
 Closing the window leaves the machine and its programs running.
 
+Some games drive the hardware of Acorn's Archimedes themselves. TAIRiX Bridge
+runs such a game in machine mode: on a machine of its own, an Archimedes. It
+moves the game there by itself as soon as the game reaches for that hardware,
+and a notice says so; where the game has already shown something, changed a
+file or joined the RISC OS desktop, it asks first. The choice is remembered.
+To change it, open the menu of the game's folder and choose Automatic, On or
+Off under Machine Mode.
+
 A session's window lists its tasks, each with its memory and whether it is
 paused or busy, and what the session's shared areas hold. Run picks a file to run; a
 file dropped on the window, or opened with TAIRiX Bridge, runs too. Choosing

@@ -4,16 +4,15 @@ use core::num::NonZeroU32;
 
 use tairix_abi::fs::Filetype;
 use tairix_abi::window_ipc::{
-    RiscOsChoices, RiscOsChoicesChange, RiscOsMachine, RiscOsMachineChange, RiscOsProfile,
+    RiscOsChoices, RiscOsChoicesChange, RiscOsMachine, RiscOsMachineMode, RiscOsProfile,
 };
 use tairix_abi::{Errno, ProcId, FD_GRANT_PENDING_MAX, PROC_ID_LEN};
 use tairix_browse::{AppAssociation, MediaType};
 
 use super::{
-    claimant_ask, machine_mode_toggled, riscos_handler, starts_unreached, AskAgain, BusyDesktop,
-    Claimant, ClaimantAsk, MenuAsk, MenuKept, Minted, Sighting, Sightings, BUSY_GIVE_UP_NS,
-    BUSY_RETRY_FIRST_NS, BUSY_RETRY_LONGEST_NS, SIGHTINGS_IN_FLIGHT_MAX, SIGHTINGS_TOLD_MAX,
-    SIGHTINGS_WANTED_MAX,
+    claimant_ask, riscos_handler, starts_unreached, AskAgain, BusyDesktop, Claimant, ClaimantAsk,
+    MenuAsk, MenuKept, Minted, Sighting, Sightings, BUSY_GIVE_UP_NS, BUSY_RETRY_FIRST_NS,
+    BUSY_RETRY_LONGEST_NS, SIGHTINGS_IN_FLIGHT_MAX, SIGHTINGS_TOLD_MAX, SIGHTINGS_WANTED_MAX,
 };
 
 /// The folder the listings below show.
@@ -41,9 +40,20 @@ const KEPT: Result<(NonZeroU32, RiscOsChoices), Errno> = Ok((
     NonZeroU32::MIN,
     RiscOsChoices {
         profile: RiscOsProfile::Declared,
-        machine: None,
+        machine_mode: RiscOsMachineMode::Automatic(None),
     },
 ));
+
+/// Machine mode on an Archimedes.
+const ON: RiscOsMachineMode = RiscOsMachineMode::On(RiscOsMachine::Archimedes);
+
+/// The change choosing machine mode `mode` alone.
+const fn machine_mode(mode: RiscOsMachineMode) -> RiscOsChoicesChange {
+    RiscOsChoicesChange {
+        profile: None,
+        machine_mode: Some(mode),
+    }
+}
 
 /// Take every sighting there is room to mint, each minted.
 fn mint_all(sightings: &mut Sightings) -> Vec<Sighting> {
@@ -299,7 +309,7 @@ fn a_menu_shows_what_the_registry_answered_it_and_nothing_before() {
     assert_eq!(menu.shown(), None);
     let held = RiscOsChoices {
         profile: RiscOsProfile::Bits26,
-        machine: Some(RiscOsMachine::Archimedes),
+        machine_mode: RiscOsMachineMode::On(RiscOsMachine::Archimedes),
     };
     assert!(menu.seen(Ok((NonZeroU32::MIN, held))));
     assert_eq!(menu.shown(), Some(held));
@@ -309,48 +319,42 @@ fn a_menu_shows_what_the_registry_answered_it_and_nothing_before() {
     let mut unkept = MenuKept::Asking;
     assert!(unkept.seen(Err(Errno::NotFound)));
     assert_eq!(unkept.shown(), None, "nothing kept, nothing shown");
-    assert_eq!(unkept.change(machine_mode_toggled), None, "nor to change");
+    assert_eq!(unkept.change(machine_mode(ON)), None, "nor to change");
     let mut unasked = MenuKept::Unasked;
     assert!(!unasked.seen(KEPT));
 }
 
-/// Machine Mode chosen twice before the registry answers the first is turned
-/// back off: each change is made to the one asked before it, not to what the
-/// registry last said it holds.
+/// Machine mode chosen again before the registry answers the first choice is
+/// what the menu then asks for, and an answer to the first changes nothing.
 #[test]
-fn a_second_toggle_before_the_first_is_answered_turns_machine_mode_back() {
+fn a_second_choice_before_the_first_is_answered_is_the_one_kept() {
     let key = NonZeroU32::MIN;
     let mut menu = MenuKept::Asking;
     menu.seen(Ok((key, RiscOsChoices::default())));
-    let (_, first) = menu.change(machine_mode_toggled).expect("kept");
-    assert_eq!(
-        first.machine,
-        RiscOsMachineChange::On(RiscOsMachine::Archimedes)
-    );
+    let (_, first) = menu.change(machine_mode(ON)).expect("kept");
+    assert_eq!(first, machine_mode(ON));
     menu.asked(1, first);
-    let second = menu.change(machine_mode_toggled).expect("kept");
-    assert_eq!(
-        second,
-        (
+    let off = machine_mode(RiscOsMachineMode::Off);
+    assert_eq!(menu.change(off), Some((key, off)));
+    menu.asked(2, off);
+    let answer = |machine_mode| {
+        Ok((
             key,
-            RiscOsChoicesChange {
-                profile: None,
-                machine: RiscOsMachineChange::Off,
-            }
-        ),
-        "toggled from the change asked"
-    );
-    menu.asked(2, second.1);
-    let on = RiscOsChoices {
-        machine: Some(RiscOsMachine::Archimedes),
-        ..RiscOsChoices::default()
+            RiscOsChoices {
+                machine_mode,
+                ..RiscOsChoices::default()
+            },
+        ))
     };
     assert!(
-        !menu.answered(1, Ok((key, on))),
+        !menu.answered(1, answer(ON)),
         "an answer to a change superseded"
     );
-    assert!(menu.answered(2, Ok((key, RiscOsChoices::default()))));
-    assert_eq!(menu.shown(), Some(RiscOsChoices::default()));
+    assert!(menu.answered(2, answer(RiscOsMachineMode::Off)));
+    assert_eq!(
+        menu.shown().map(|choices| choices.machine_mode),
+        Some(RiscOsMachineMode::Off)
+    );
 }
 
 /// A choice asks the registry for that choice alone, so one made elsewhere
@@ -364,31 +368,24 @@ fn a_change_names_only_the_choices_the_menu_made() {
         key,
         RiscOsChoices {
             profile: RiscOsProfile::Bits32,
-            machine: None,
+            machine_mode: RiscOsMachineMode::Automatic(None),
         },
     )));
-    let (_, toggled) = menu.change(machine_mode_toggled).expect("kept");
-    assert_eq!(
-        toggled,
-        RiscOsChoicesChange {
-            profile: None,
-            machine: RiscOsMachineChange::On(RiscOsMachine::Archimedes),
-        },
-        "the profile is not asked"
-    );
-    menu.asked(3, toggled);
-    let declared = |_| RiscOsChoicesChange {
+    let (_, on) = menu.change(machine_mode(ON)).expect("kept");
+    assert_eq!(on, machine_mode(ON), "the profile is not asked");
+    menu.asked(3, on);
+    let declared = RiscOsChoicesChange {
         profile: Some(RiscOsProfile::Declared),
-        machine: RiscOsMachineChange::Keep,
+        machine_mode: None,
     };
     let both = RiscOsChoicesChange {
-        profile: Some(RiscOsProfile::Declared),
-        machine: RiscOsMachineChange::On(RiscOsMachine::Archimedes),
+        machine_mode: Some(ON),
+        ..declared
     };
     assert_eq!(
         menu.change(declared),
         Some((key, both)),
-        "the toggle asked before carried"
+        "the choice asked before carried"
     );
     menu.asked(4, both);
     assert_eq!(
@@ -404,7 +401,7 @@ fn a_change_names_only_the_choices_the_menu_made() {
 fn a_change_the_registry_refuses_leaves_no_choice_shown() {
     let mut menu = MenuKept::Asking;
     menu.seen(KEPT);
-    let (_, change) = menu.change(machine_mode_toggled).expect("kept");
+    let (_, change) = menu.change(machine_mode(ON)).expect("kept");
     menu.asked(5, change);
     assert!(menu.answered(5, Err(Errno::NotFound)));
     assert_eq!(menu, MenuKept::Unkept);
@@ -640,7 +637,7 @@ fn a_menu_awaits_only_the_last_change_it_asked() {
     let mut menu = MenuKept::Asking;
     assert_eq!(menu.awaiting(1), None);
     menu.seen(Ok((key, RiscOsChoices::default())));
-    let (_, change) = menu.change(machine_mode_toggled).expect("kept");
+    let (_, change) = menu.change(machine_mode(ON)).expect("kept");
     menu.asked(7, change);
     assert_eq!(menu.awaiting(7), Some((key, change)));
     assert_eq!(menu.awaiting(6), None);

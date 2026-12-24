@@ -2,7 +2,9 @@
 //!
 //! Translation is the bus's, so the registers that program a guest MMU (the
 //! translation table bases, the domains, the memory attributes, address
-//! translation) are refused by name rather than accepted and ignored. Cache
+//! translation) are refused by name rather than accepted and ignored, but
+//! for the SA-110's table base read, which gives the address of a table in
+//! no memory. Cache
 //! and TLB maintenance completes: no cache is modelled, so nothing is
 //! stale, and an instruction fetch reads the page as it stands. The cache
 //! enables may be changed for the same reason; any other change to the
@@ -38,18 +40,39 @@ pub(crate) enum Fault {
     Debug,
 }
 
-/// One level of a processor's caches: separate instruction and data caches,
-/// each of `size` bytes in lines of `line`.
+/// One level of a processor's caches.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct SplitCache {
+pub struct Cache {
+    /// One cache for instructions and data, rather than one for each.
+    pub unified: bool,
     /// Each cache's size, in bytes.
     pub size: u32,
     /// Each cache's line, in bytes.
     pub line: u32,
 }
 
+/// The ARM3's cache, as its data sheet gives it.
+const ARM3_L1: Cache = Cache {
+    unified: true,
+    size: 4 * 1024,
+    line: 16,
+};
+
+/// The ARM3's identity: VLSI's part 3, revision nought.
+const ARM3_ID: u32 = 0x4156_0300;
+/// The ARM3 control register's bits: the cache on, User and other modes
+/// sharing what it holds, and monitor mode.
+const ARM3_CONTROL_BITS: u32 = 0b111;
+/// The ARM3's control register as RISC OS 3.1's `ARM3Support` leaves it
+/// with the cache configured on.
+const ARM3_CONTROL: u32 = 0b011;
+/// Which two mebibytes `ARM3Support` makes cacheable, updateable and
+/// disruptive, a bit each, as the PRM gives its defaults.
+const ARM3_AREAS: [u32; 3] = [0xFC00_7CFF, 0x0000_7FFF, 0xF000_0000];
+
 /// The SA-110's caches, as its data sheet gives them.
-const SA110_L1: SplitCache = SplitCache {
+const SA110_L1: Cache = Cache {
+    unified: false,
     size: 16 * 1024,
     line: 32,
 };
@@ -62,12 +85,18 @@ const SA110_ID: u32 = 0x4401_A104;
 const SA110_CONTROL: u32 = 0x0000_117D;
 /// The SA-110 control bits that enable a cache or the write buffer.
 const SA110_CACHE_BITS: u32 = 1 << 2 | 1 << 3 | 1 << 12;
+/// Where the SA-110's translation table base says its table is. Translation
+/// is the bus's, so there is no table to read: the address is the last a
+/// table can have, which no guest's RAM reaches, and what follows it finds
+/// no memory.
+pub const SA110_TRANSLATION_TABLE: u32 = 0xFFFF_C000;
 
 /// An ARMv7 implementer of zero, reserved for software, with the CPUID
 /// identification scheme: a processor that is no particular silicon.
 const ARMV7_ID: u32 = 0x000F_0000;
 /// The ARMv7 profile's level 1 caches, of four ways each.
-const ARMV7_L1: SplitCache = SplitCache {
+const ARMV7_L1: Cache = Cache {
+    unified: false,
     size: 32 * 1024,
     line: 64,
 };
@@ -175,6 +204,8 @@ pub(crate) struct Cp15 {
     access_mask: u32,
     /// `ID_ISAR5`.
     isar5: u32,
+    /// The ARM3's cacheable, updateable and disruptive areas.
+    areas: [u32; 3],
 }
 
 impl Cp15 {
@@ -183,6 +214,7 @@ impl Cp15 {
         Self {
             system,
             control: match system {
+                System::Arm3 => ARM3_CONTROL,
                 System::Sa110 => SA110_CONTROL,
                 System::Armv7 => ARMV7_CONTROL,
             },
@@ -201,12 +233,14 @@ impl Cp15 {
                 } else {
                     0
                 },
+            areas: ARM3_AREAS,
         }
     }
 
     /// The caches at `level`, from zero; none past the last.
-    pub(crate) const fn cache(&self, level: u32) -> Option<SplitCache> {
+    pub(crate) const fn cache(&self, level: u32) -> Option<Cache> {
         match (self.system, level) {
+            (System::Arm3, 0) => Some(ARM3_L1),
             (System::Sa110, 0) => Some(SA110_L1),
             (System::Armv7, 0) => Some(ARMV7_L1),
             _ => None,
@@ -271,7 +305,9 @@ impl Cp15 {
             (_, Fault::Alignment) => 0b0001,
             (_, Fault::Bus(Abort::Translation)) => 0b0111,
             (_, Fault::Bus(Abort::Permission)) => 0b1111,
-            (System::Sa110, Fault::Bus(Abort::External | Abort::Unmodelled)) => 0b1010,
+            (System::Arm3 | System::Sa110, Fault::Bus(Abort::External | Abort::Unmodelled)) => {
+                0b1010
+            }
             (System::Armv7, Fault::Bus(Abort::External | Abort::Unmodelled)) => 0b1000,
             (_, Fault::Debug) => 0b0010,
         }
@@ -296,7 +332,8 @@ impl Cp15 {
     /// An `MRC` of the register `opc1, crn, crm, opc2`.
     pub(crate) fn read(&self, register: [u8; 4], privileged: bool) -> Outcome {
         match self.system {
-            System::Sa110 if !privileged => Outcome::Undefined,
+            System::Arm3 | System::Sa110 if !privileged => Outcome::Undefined,
+            System::Arm3 => self.arm3_read(register),
             System::Sa110 => self.sa110_read(register),
             System::Armv7 => self.armv7_read(register, privileged),
         }
@@ -305,19 +342,41 @@ impl Cp15 {
     /// An `MCR` of `value` to the register `opc1, crn, crm, opc2`.
     pub(crate) fn write(&mut self, register: [u8; 4], value: u32, privileged: bool) -> Outcome {
         match self.system {
-            System::Sa110 if !privileged => Outcome::Undefined,
+            System::Arm3 | System::Sa110 if !privileged => Outcome::Undefined,
+            System::Arm3 => self.arm3_write(register, value),
             System::Sa110 => self.sa110_write(register, value),
             System::Armv7 => self.armv7_write(register, value, privileged),
         }
+    }
+
+    fn arm3_read(&self, [opc1, crn, _, _]: [u8; 4]) -> Outcome {
+        match (opc1, crn) {
+            (0, 0) => Outcome::Done(ARM3_ID),
+            (0, 2) => Outcome::Done(self.control),
+            (0, 3..=5) => Outcome::Done(self.areas[usize::from(crn) - 3]),
+            _ => Outcome::Undefined,
+        }
+    }
+
+    fn arm3_write(&mut self, [opc1, crn, _, _]: [u8; 4], value: u32) -> Outcome {
+        match (opc1, crn) {
+            // The flush: no cache is modelled.
+            (0, 1) => {}
+            (0, 2) => self.control = value & ARM3_CONTROL_BITS,
+            (0, 3..=5) => self.areas[usize::from(crn) - 3] = value,
+            _ => return Outcome::Undefined,
+        }
+        Outcome::Done(0)
     }
 
     fn sa110_read(&self, [opc1, crn, _, _]: [u8; 4]) -> Outcome {
         match (opc1, crn) {
             (0, 0) => Outcome::Done(SA110_ID),
             (0, 1) => Outcome::Done(self.control),
+            (0, 2) => Outcome::Done(SA110_TRANSLATION_TABLE),
             (0, 5) => Outcome::Done(self.data_status),
             (0, 6) => Outcome::Done(self.data_address),
-            (0, 2 | 3) => Outcome::Unmodelled,
+            (0, 3) => Outcome::Unmodelled,
             _ => Outcome::Undefined,
         }
     }
@@ -454,7 +513,11 @@ mod tests {
 
     #[test]
     fn whether_a_register_is_had_is_its_encoding_s_alone() {
-        for (system, isa) in [(System::Armv7, BIT32.isa), (System::Sa110, BIT26.isa)] {
+        for (system, isa) in [
+            (System::Armv7, BIT32.isa),
+            (System::Sa110, BIT26.isa),
+            (System::Arm3, BIT26.isa),
+        ] {
             // A state unlike reset's: the barriers off, a cache selected, a
             // fault recorded.
             let mut moved = Cp15::new(system, isa);
@@ -516,7 +579,8 @@ mod tests {
         assert_eq!(cp15.read([1, 0, 0, 0], true), Outcome::Done(0x700F_E01A));
         assert_eq!(
             cp15.cache(0),
-            Some(SplitCache {
+            Some(Cache {
+                unified: false,
                 size: 32 * 1024,
                 line: 64
             })
@@ -525,11 +589,61 @@ mod tests {
         let sa110 = Cp15::new(System::Sa110, BIT26.isa);
         assert_eq!(
             sa110.cache(0),
-            Some(SplitCache {
+            Some(Cache {
+                unified: false,
                 size: 16 * 1024,
                 line: 32
             })
         );
+    }
+
+    /// An ARM3's five registers, each as `ARM3Support` leaves it, kept as
+    /// written but for the control register's unused bits, and nothing past
+    /// them.
+    #[test]
+    fn an_arm3_has_its_identity_its_cache_control_and_its_areas() {
+        let mut cp15 = Cp15::new(System::Arm3, BIT26.isa);
+        let read = |cp15: &Cp15, crn| cp15.read([0, crn, 0, 0], true);
+        assert_eq!(read(&cp15, 0), Outcome::Done(0x4156_0300));
+        for (crn, value) in [(2, 3), (3, 0xFC00_7CFF), (4, 0x7FFF), (5, 0xF000_0000)] {
+            assert_eq!(read(&cp15, crn), Outcome::Done(value), "c{crn}");
+        }
+        for (crn, value) in [(2, 0xFFFF_FFFE), (3, 1), (4, 2), (5, 3)] {
+            assert_eq!(cp15.write([0, crn, 0, 0], value, true), Outcome::Done(0));
+        }
+        for (crn, value) in [(2, 6), (3, 1), (4, 2), (5, 3)] {
+            assert_eq!(read(&cp15, crn), Outcome::Done(value), "c{crn} as written");
+        }
+        assert_eq!(cp15.write([0, 1, 0, 0], 0, true), Outcome::Done(0), "flush");
+        assert_eq!(read(&cp15, 1), Outcome::Undefined, "written only");
+        for crn in 6..16 {
+            assert_eq!(read(&cp15, crn), Outcome::Undefined, "c{crn}");
+            assert_eq!(
+                cp15.write([0, crn, 0, 0], 0, true),
+                Outcome::Undefined,
+                "c{crn}"
+            );
+        }
+        assert_eq!(cp15.read([0, 2, 0, 0], false), Outcome::Undefined);
+        assert_eq!(
+            cp15.cache(0),
+            Some(Cache {
+                unified: true,
+                size: 4096,
+                line: 16
+            })
+        );
+    }
+
+    #[test]
+    fn the_sa110_s_translation_table_is_read_as_lying_past_all_ram_and_never_moved() {
+        let mut cp15 = Cp15::new(System::Sa110, BIT26.isa);
+        let table = Outcome::Done(SA110_TRANSLATION_TABLE);
+        assert_eq!(cp15.read([0, 2, 0, 0], true), table);
+        assert!(SA110_TRANSLATION_TABLE.is_multiple_of(16 * 1024));
+        assert_eq!(cp15.write([0, 2, 0, 0], 0x4000, true), Outcome::Unmodelled);
+        assert_eq!(cp15.read([0, 2, 0, 0], true), table);
+        assert_eq!(cp15.read([0, 3, 0, 0], true), Outcome::Unmodelled);
     }
 
     #[test]

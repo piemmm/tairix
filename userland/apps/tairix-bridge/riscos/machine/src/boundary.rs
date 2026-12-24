@@ -95,6 +95,11 @@ pub enum Kind {
     IocUnused,
     /// One of IOC's peripheral banks, 1 to 7.
     Bank,
+    /// The latch holding the printer port's data lines, on bank 5.
+    PrinterData,
+    /// The identity an I/O extension block gives, on bank 5 of the later
+    /// machines that have one.
+    ExtensionId,
     /// The I/O space below IOC's.
     LowerIo,
     /// A palette register, 0 to 15.
@@ -143,7 +148,7 @@ pub enum Kind {
 }
 
 /// Every kind, in the order the protocol numbers them.
-pub const KINDS: [Kind; 34] = [
+pub const KINDS: [Kind; 36] = [
     Kind::IocControl,
     Kind::IocSerial,
     Kind::IocStatus,
@@ -156,6 +161,8 @@ pub const KINDS: [Kind; 34] = [
     Kind::TimerLatch,
     Kind::IocUnused,
     Kind::Bank,
+    Kind::PrinterData,
+    Kind::ExtensionId,
     Kind::LowerIo,
     Kind::Palette,
     Kind::Border,
@@ -200,6 +207,13 @@ const TIMING: [&str; 16] = [
     "vertical cursor end",
 ];
 
+/// The bank the floppy disc controller is on.
+const FLOPPY: u8 = 1;
+/// The bank Econet's interface is on, in a machine fitted with one.
+const ECONET: u8 = 2;
+/// The bank the machine's own latches are on.
+const LATCHES: u8 = 5;
+
 /// The interrupt controllers, by number.
 const CONTROLLERS: [&str; 3] = ["IRQ A", "IRQ B", "FIQ"];
 
@@ -242,7 +256,7 @@ impl Kind {
             | Self::TimerGo
             | Self::TimerLatch
             | Self::IocUnused => Chip::Ioc,
-            Self::Bank | Self::LowerIo => Chip::Peripherals,
+            Self::Bank | Self::PrinterData | Self::ExtensionId | Self::LowerIo => Chip::Peripherals,
             Self::Palette
             | Self::Border
             | Self::CursorColour
@@ -322,10 +336,11 @@ impl Register {
         self.number
     }
 
-    /// The tier that models it, if one does; a register some of whose bits
-    /// another tier models names the tier of the bits the rest are.
+    /// The tier that models a read of it, or a write where `write`, if one
+    /// does; a register some of whose bits another tier models names the
+    /// tier of the bits the rest are.
     #[must_use]
-    pub const fn tier(self) -> Option<Tier> {
+    pub const fn tier(self, write: bool) -> Option<Tier> {
         match self.kind {
             Kind::Palette
             | Kind::Border
@@ -334,6 +349,10 @@ impl Register {
             | Kind::Vstart
             | Kind::Vend
             | Kind::Cinit => Some(Tier::One),
+            Kind::PrinterData if write => Some(Tier::One),
+            Kind::IocControl | Kind::ExtensionId if !write => Some(Tier::One),
+            Kind::IocStatus if !write && self.number == 0 => Some(Tier::One),
+            Kind::Bank if self.number == ECONET => Some(Tier::One),
             Kind::IocControl
             | Kind::IocSerial
             | Kind::IocStatus
@@ -355,8 +374,10 @@ impl Register {
             | Kind::Translator
             | Kind::PhysicalRam
             | Kind::Vectors => Some(Tier::Two),
-            Kind::Bank if self.number == 1 => Some(Tier::Three),
+            Kind::Bank if self.number == FLOPPY => Some(Tier::Three),
             Kind::Bank
+            | Kind::PrinterData
+            | Kind::ExtensionId
             | Kind::LowerIo
             | Kind::IocUnused
             | Kind::VidcReserved
@@ -365,7 +386,8 @@ impl Register {
         }
     }
 
-    /// The bits a tier other than [`Register::tier`] models, and that tier.
+    /// The bits of a write a tier other than [`Register::tier`] models, and
+    /// that tier.
     #[must_use]
     pub const fn split(self) -> Option<(u32, Tier)> {
         match self.kind {
@@ -403,11 +425,13 @@ impl fmt::Display for Register {
             Kind::TimerLatch => write!(f, "timer {n}'s latch command"),
             Kind::IocUnused => f.write_str("an address holding no register"),
             Kind::Bank => match n {
-                1 => f.write_str("the floppy disc controller, on IOC's bank 1"),
-                2 => f.write_str("Econet, on IOC's bank 2"),
+                FLOPPY => f.write_str("the floppy disc controller, on IOC's bank 1"),
+                ECONET => f.write_str("Econet, on IOC's bank 2"),
                 4 => f.write_str("the expansion cards, on IOC's bank 4"),
                 _ => write!(f, "IOC's peripheral bank {n}"),
             },
+            Kind::PrinterData => f.write_str("the printer's data latch, on IOC's bank 5"),
+            Kind::ExtensionId => f.write_str("the I/O extension block's identity, on IOC's bank 5"),
             Kind::LowerIo => f.write_str("the I/O space below IOC's"),
             Kind::Palette => write!(f, "palette register {n}"),
             Kind::Border => f.write_str("the border colour register"),
@@ -494,8 +518,11 @@ const fn field(value: u32, shift: u32, mask: u32) -> u8 {
 /// IOC's register or bank at `address`.
 fn ioc(address: u32, write: bool) -> Register {
     let bank = field(address, 16, 7);
-    if bank != 0 {
-        return Register::numbered(Kind::Bank, bank);
+    match (bank, address & 0xFC) {
+        (0, _) => {}
+        (LATCHES, 0x10) if write => return Register::of(Kind::PrinterData),
+        (LATCHES, 0x50) if !write => return Register::of(Kind::ExtensionId),
+        _ => return Register::numbered(Kind::Bank, bank),
     }
     let offset = address & 0x7C;
     let controller = field(offset, 4, 3);
@@ -610,7 +637,8 @@ impl Refusal {
     /// holds the frame; elsewhere as machine mode refuses it.
     pub(crate) fn outside_machine_mode(address: u32, write: bool, value: u32) -> Option<Self> {
         let register = register_at(address, write, value)?;
-        let answered = register.tier() == Some(Tier::One) || register.kind == Kind::PhysicalRam;
+        let answered =
+            register.tier(write) == Some(Tier::One) || register.kind == Kind::PhysicalRam;
         let why = if answered {
             Why::NotMachineMode
         } else {
@@ -638,7 +666,7 @@ impl fmt::Display for Refusal {
         if let Some(note) = self.register.note() {
             return write!(f, ", {note}");
         }
-        match (self.why, self.register.tier()) {
+        match (self.why, self.register.tier(self.write)) {
             (Why::RasterEffect, _) => {
                 f.write_str(", changing it twice in one frame: a raster effect, which tier 1 does not model, and tier 2 will")
             }

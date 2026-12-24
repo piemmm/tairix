@@ -9,13 +9,14 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use tairix_abi::fs::Filetype;
+use tairix_abi::notify_ipc::NotifyRequest;
 use tairix_abi::origin::ProcId;
 use tairix_abi::process::{
     DOCUMENT_ROLE_ARG, DOCUMENT_WRITABLE_ROLE_ARG, OPEN_TARGETS_ROLE_ARG, STDIN,
 };
 use tairix_abi::window_ipc::SlotPress;
 use tairix_abi::window_ipc::{
-    DocumentsRefusal, PickPurpose, RiscOsChoicesChange, RiscOsMachine, RiscOsMachineChange,
+    DocumentsRefusal, PickPurpose, RiscOsChoicesChange, RiscOsMachine, RiscOsMachineMode,
     WindowEvent,
 };
 use tairix_abi::Errno;
@@ -34,10 +35,13 @@ use tairix_raster::Surface;
 use tairix_riscos_app::begin::{self, real_time};
 use tairix_riscos_app::error_box;
 use tairix_riscos_app::events::{
-    LAUNCH_PLACED, PLACED_ISOLATED, PLACED_SHARED, STATUS_ASKED, STATUS_OPENED, STATUS_TELLING,
+    LAUNCH_PLACED, MACHINE_MODE_TOLD, PLACED_ISOLATED, PLACED_SHARED, STATUS_ASKED, STATUS_OPENED,
+    STATUS_TELLING,
 };
 use tairix_riscos_app::guestmenu::Refused as MenuRefused;
 use tairix_riscos_app::kept::{Kept, SessionId};
+use tairix_riscos_app::launches::Again;
+use tairix_riscos_app::moved::{self, Notices};
 use tairix_riscos_app::offer::{machine_mode_question, Offers};
 use tairix_riscos_app::opening::{Gathering, Granted, Opened, Taking};
 use tairix_riscos_app::picks::{Picked, Picks};
@@ -252,6 +256,8 @@ struct App {
     picks: Picks,
     /// The programs offered a run in machine mode, by the alert asking.
     offers: Offers<Running>,
+    /// The notices of programs moved to machine mode.
+    notices: Notices,
     /// The sessions' error boxes, by the alert showing each.
     error_boxes: error_box::Shown,
     /// The window of the application's the user works in, as the desktop
@@ -827,6 +833,7 @@ impl App {
                 context,
                 reply,
                 revealed,
+                writes,
             } => {
                 let shown = revealed.map(|location| self.reveal(id, location).is_ok());
                 let reply = if shown == Some(false) {
@@ -837,6 +844,9 @@ impl App {
                 if let Some(session) = self.session_mut(id) {
                     if shown == Some(true) {
                         session.showed(context);
+                    }
+                    if writes {
+                        session.wrote(context);
                     }
                     session.answer(serial, reply.as_deref());
                 }
@@ -879,6 +889,24 @@ impl App {
                 }
             }
             files::Done::Closed => self.taking.done(),
+            files::Done::Notified {
+                raised,
+                answer: Ok(()),
+            } => {
+                if raised {
+                    tairix_log::info(
+                        &LogSink,
+                        MACHINE_MODE_TOLD,
+                        "TAIRiX Bridge: the desktop took the notice of a program moved to machine mode",
+                    );
+                }
+            }
+            files::Done::Notified {
+                answer: Err(err), ..
+            } => app::report(
+                APP_NAME,
+                alloc::format!("a notice could not be raised or lowered ({err})"),
+            ),
         }
     }
 
@@ -977,6 +1005,9 @@ impl App {
                 }
                 if !handed {
                     self.unrun(UNHANDED);
+                }
+                if let Some(notice) = self.notices.started(id) {
+                    self.notify(&notice);
                 }
             }
             Err(unstarted) => {
@@ -1244,8 +1275,15 @@ impl App {
             session.follow_speaker();
             close_off_loop(&self.audio, session.closings());
         }
+        let mut moving = Vec::new();
         for (id, need) in needs {
-            self.serve_need(id, need);
+            match need {
+                Need::MachineMode {
+                    again: Again::Moved(kept),
+                    why,
+                } => moving.push((kept, why)),
+                need => self.serve_need(id, need),
+            }
         }
         for id in ended {
             self.files_let_go(id);
@@ -1261,8 +1299,16 @@ impl App {
         }
         while let Some(at) = self.sessions.iter().position(Session::finished) {
             self.close_status(at);
-            self.sessions.remove(at);
+            let session = self.sessions.remove(at);
             self.relist = true;
+            if let Some(notice) = self.notices.ended(session.id()) {
+                self.notify(&notice);
+            }
+        }
+        // Once the machines they ran in are gone, so the ones they move to are
+        // numbered as those were.
+        for (kept, why) in moving {
+            self.move_to_machine_mode(kept, &why);
         }
     }
 
@@ -1279,6 +1325,9 @@ impl App {
             self.closing.run(running);
         }
         self.files_let_go(id);
+        if let Some(notice) = self.notices.ended(id) {
+            self.notify(&notice);
+        }
     }
 
     /// *Quit* from the icon bar: every session ended and its windows closed.
@@ -1512,7 +1561,48 @@ impl App {
                 request,
             } => self.relay(id, side, (serial, context), request),
             Need::Command(command) => self.command(id, command),
-            Need::MachineMode { kept } => self.offer_machine_mode(id, kept),
+            Need::MachineMode {
+                again: Again::Moved(kept),
+                why,
+            } => self.move_to_machine_mode(kept, &why),
+            Need::MachineMode {
+                again: Again::Offered(kept),
+                ..
+            } => self.offer_machine_mode(id, kept),
+        }
+    }
+
+    /// `running`, stopped for `why` having done nothing yet, run again in
+    /// machine mode unasked: remembered as what it was found to need, and the
+    /// user told, by a notice once its machine starts and in that machine's
+    /// window.
+    fn move_to_machine_mode(&mut self, running: Running, why: &str) {
+        let machine = RiscOsMachine::Archimedes;
+        self.remember_machine_mode(&running, RiscOsMachineMode::Automatic(Some(machine)));
+        let task = String::from(Filetype::strip_suffix(running.name()));
+        let remembered = running.remembered().map(String::from);
+        let Some(id) = self.run_in_machine_mode(running, machine) else {
+            return;
+        };
+        if let Some(session) = self.session_mut(id) {
+            session.aside(moved::note(&task, why));
+        }
+        if !self.notices.hold(id, task, remembered) {
+            app::report(
+                APP_NAME,
+                "there was no memory to tell of a program moved to machine mode",
+            );
+        }
+    }
+
+    /// `notice` put to the desktop, off the window loop.
+    fn notify(&mut self, notice: &NotifyRequest) {
+        let job = files::Job::Notify(*notice);
+        if self.files.submit_as(job, Admit::BoundElseOwn).is_err() {
+            app::report(
+                APP_NAME,
+                "a notice could not be raised or lowered: there was no room to ask",
+            );
         }
     }
 
@@ -1521,11 +1611,8 @@ impl App {
     /// application's, naming the application the choice is remembered for; let
     /// go, and why said, where it cannot be asked.
     fn offer_machine_mode(&mut self, id: SessionId, running: Running) {
-        let remembered = running
-            .program()
-            .filter(|app| app.key.is_some())
-            .map(|app| app.name.as_str());
-        let question = machine_mode_question(Filetype::strip_suffix(running.name()), remembered);
+        let task = Filetype::strip_suffix(running.name());
+        let question = machine_mode_question(task, running.remembered());
         let Some(question) = question else {
             return self.unoffered(id, running, "its question could not be made");
         };
@@ -1559,15 +1646,21 @@ impl App {
         }
     }
 
-    /// Machine mode accepted for `running`: the application whose code it
-    /// runs, where the desktop's registry keeps it, remembered to run there,
-    /// so its next launch does, and it run there now.
+    /// Machine mode accepted for `running`: remembered, and it run there now.
     fn machine_mode_accepted(&mut self, running: Running) {
         let machine = RiscOsMachine::Archimedes;
+        self.remember_machine_mode(&running, RiscOsMachineMode::On(machine));
+        self.run_in_machine_mode(running, machine);
+    }
+
+    /// `machine_mode` remembered for the application whose code `running`
+    /// runs, where the desktop's registry keeps it, so its next launch runs
+    /// so.
+    fn remember_machine_mode(&mut self, running: &Running, machine_mode: RiscOsMachineMode) {
         if let Some(key) = running.program().and_then(|app| app.key) {
             let change = RiscOsChoicesChange {
                 profile: None,
-                machine: RiscOsMachineChange::On(machine),
+                machine_mode: Some(machine_mode),
             };
             if let Err(err) = self.client.remember_riscos_choices(key, change) {
                 app::report(
@@ -1576,12 +1669,15 @@ impl App {
                 );
             }
         }
-        self.run_in_machine_mode(running, machine);
     }
 
     /// `running` run in an isolated session of its own in machine mode, on
-    /// `machine`.
-    fn run_in_machine_mode(&mut self, running: Running, machine: RiscOsMachine) {
+    /// `machine`: the session, where there was memory for it.
+    fn run_in_machine_mode(
+        &mut self,
+        running: Running,
+        machine: RiscOsMachine,
+    ) -> Option<SessionId> {
         tairix_log::info(
             &LogSink,
             LAUNCH_PLACED,
@@ -1590,12 +1686,14 @@ impl App {
         let modelled = match machine {
             RiscOsMachine::Archimedes => Machine::Archimedes,
         };
-        if let Some(id) = self.new_session(Kind::Machine(modelled)) {
+        let session = self.new_session(Kind::Machine(modelled));
+        if let Some(id) = session {
             self.start(id, false, Some(Launch::alone(running)));
         } else {
             self.closing.run(running);
             self.unrun("there was no memory for its session");
         }
+        session
     }
 
     fn answer(&mut self, answer: Answer) {
@@ -2004,6 +2102,7 @@ pub fn run() -> i32 {
         sheet: None,
         picks: Picks::default(),
         offers: Offers::default(),
+        notices: Notices::default(),
         error_boxes: error_box::Shown::default(),
         focused: None,
         closing: Closing::default(),

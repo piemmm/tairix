@@ -4,7 +4,7 @@
 
 use tairix_riscos_arm::cpu::debug::{DebugUnit, Thread};
 use tairix_riscos_arm::cpu::{BadState, Context, Cpu, State};
-use tairix_riscos_arm::profile::{Profile, BIT26, BIT32};
+use tairix_riscos_arm::profile::{Profile, BIT32};
 
 use crate::memory::Bits;
 
@@ -36,13 +36,6 @@ impl Parked {
     }
 }
 
-const fn profile(bits: Bits) -> &'static Profile {
-    match bits {
-        Bits::Bit26 => &BIT26,
-        Bits::Bit32 => &BIT32,
-    }
-}
-
 const fn index(bits: Bits) -> usize {
     match bits {
         Bits::Bit26 => 0,
@@ -54,22 +47,26 @@ const fn index(bits: Bits) -> usize {
 pub(crate) struct Processor {
     cpus: [Option<Cpu>; PROFILES],
     current: Bits,
+    /// What 26-bit code runs on.
+    classic: &'static Profile,
     /// Decoded pages each processor keeps.
     memo_pages: usize,
     irq: bool,
 }
 
 impl Processor {
-    /// A processor of `bits` at reset, keeping `memo_pages` decoded pages.
-    pub(crate) fn new(bits: Bits, memo_pages: usize) -> Self {
-        let mut cpus = [const { None }; PROFILES];
-        cpus[index(bits)] = Some(Cpu::new(profile(bits), memo_pages));
-        Self {
-            cpus,
+    /// A processor of `bits` at reset, keeping `memo_pages` decoded pages,
+    /// 26-bit code's being `classic`.
+    pub(crate) fn new(bits: Bits, classic: &'static Profile, memo_pages: usize) -> Self {
+        let mut processor = Self {
+            cpus: [const { None }; PROFILES],
             current: bits,
+            classic,
             memo_pages,
             irq: false,
-        }
+        };
+        processor.of(bits);
+        processor
     }
 
     /// The profile current.
@@ -91,8 +88,14 @@ impl Processor {
 
     /// The processor of `bits`, made if it has not yet run.
     fn of(&mut self, bits: Bits) -> &mut Cpu {
-        let memo_pages = self.memo_pages;
-        self.cpus[index(bits)].get_or_insert_with(|| Cpu::new(profile(bits), memo_pages))
+        let (classic, memo_pages) = (self.classic, self.memo_pages);
+        self.cpus[index(bits)].get_or_insert_with(|| {
+            let profile = match bits {
+                Bits::Bit26 => classic,
+                Bits::Bit32 => &BIT32,
+            };
+            Cpu::new(profile, memo_pages)
+        })
     }
 
     /// The current processor's registers.

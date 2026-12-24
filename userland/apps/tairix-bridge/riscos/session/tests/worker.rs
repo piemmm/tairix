@@ -1188,6 +1188,44 @@ fn a_program_reaching_for_the_chips_outside_machine_mode_ends_at_the_boundary() 
     );
 }
 
+/// A Wimp task that writes VIDC1 before it first polls.
+const TASK_AT_THE_CHIPS: [u32; 10] = [
+    0xE3A0_00C8, // MOV R0, #200
+    0xE59F_1014, // LDR R1, "TASK"
+    0xE59F_2014, // LDR R2, the name at &8100
+    0xEF04_00C0, // SWI Wimp_Initialise
+    0xEF00_0016, // SWI OS_EnterOS
+    0xE3A0_0634, // MOV R0, #&3400000
+    0xE580_1000, // STR R1, [R0]
+    0xEF00_0011, // SWI OS_Exit
+    0x4B53_4154, // "TASK"
+    0x0000_8100,
+];
+
+/// A program that joined the desktop is told to have before it is told to
+/// have stopped at the chips, however soon after it stopped: the front end
+/// moves one to machine mode, which has no desktop, only where it had not.
+#[test]
+fn a_task_stopping_at_the_chips_is_named_before_its_stop_is_told() {
+    let tree = Tree::new()
+        .dir("/disc")
+        .file("/disc/prog,ff8", &program(&TASK_AT_THE_CHIPS, b"Chips\0"));
+    let (end, seen) = session(
+        &launch(b"Run HostFS::Disc.$.prog"),
+        b"",
+        Some(&tree),
+        nothing,
+    );
+    assert_eq!(end, End::Closed);
+    let named = seen
+        .iter()
+        .position(|seen| *seen == Seen::Task(1, Some("Chips".into())));
+    let stopped = seen.iter().position(
+        |seen| matches!(seen, Seen::Ended(1, said) if said.contains("only machine mode models")),
+    );
+    assert!(named.is_some() && named < stopped, "{:?}", unrelayed(&seen));
+}
+
 /// A launch's chosen profile is the one its program runs on, as its stop at
 /// the chips' boundary says, which the offer to run it again in machine mode
 /// rests on: an absolute declares nothing, so in the shared layout it runs

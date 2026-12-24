@@ -7354,7 +7354,7 @@ fn context_commands_list_covers_every_variant_once() {
 fn the_context_menu_row_ids_are_the_inverse_of_the_command_list() {
     use crate::chrome::{context_choice_from_item, ContextChoice, CONTEXT_COMMANDS};
     use crate::open_with::OPEN_WITH_QUICK_MAX;
-    use tairix_abi::window_ipc::AppMenuItemId;
+    use tairix_abi::window_ipc::{AppMenuItemId, RiscOsMachineMode};
 
     // The numbering runs: the commands in CONTEXT_COMMANDS order, the Rename
     // row's quick-entry field, a block as long as a plate offers candidates,
@@ -7389,11 +7389,21 @@ fn the_context_menu_row_ids_are_the_inverse_of_the_command_list() {
             Some(ContextChoice::OpenWithRiscOs(application))
         );
     }
-    let machine_mode = first_riscos + riscos_max;
-    assert_eq!(
-        context_choice_from_item(id(machine_mode)),
-        Some(ContextChoice::RiscOsMachineMode)
-    );
+    let machine_modes = first_riscos + riscos_max;
+    for (offset, mode) in [
+        RiscOsMachineMode::Automatic(None),
+        RiscOsMachineMode::On(tairix_abi::window_ipc::RiscOsMachine::Archimedes),
+        RiscOsMachineMode::Off,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            context_choice_from_item(id(machine_modes + offset)),
+            Some(ContextChoice::RiscOsMachineMode(mode))
+        );
+    }
+    let profiles = machine_modes + 3;
     for (offset, profile) in [
         tairix_abi::window_ipc::RiscOsProfile::Declared,
         tairix_abi::window_ipc::RiscOsProfile::Bits26,
@@ -7403,11 +7413,11 @@ fn the_context_menu_row_ids_are_the_inverse_of_the_command_list() {
     .enumerate()
     {
         assert_eq!(
-            context_choice_from_item(id(machine_mode + 1 + offset)),
+            context_choice_from_item(id(profiles + offset)),
             Some(ContextChoice::RiscOsProfile(profile))
         );
     }
-    let new_folder = machine_mode + 1 + 3;
+    let new_folder = profiles + 3;
     assert_eq!(
         context_choice_from_item(id(new_folder)),
         Some(ContextChoice::NewFolder)
@@ -8030,15 +8040,15 @@ fn the_rule_before_the_risc_os_applications_stands_before_the_first_shown() {
 }
 
 /// A RISC OS application the registry keeps shows its choices on the
-/// selection's plate: Machine Mode checked where chosen, and Processor ▸ with
-/// the chosen profile marked, each kept up as it is chosen.
+/// selection's plate: Machine Mode ▸ and Processor ▸, the one chosen of each
+/// marked and each kept up as it is chosen.
 #[test]
 fn a_risc_os_application_s_choices_are_shown_and_answer_their_own_ids() {
     use crate::chrome::{
         context_choice_from_item, context_menu, ContextChoice, ContextMenuModel, ContextQuick,
     };
     use tairix_abi::window_ipc::{
-        AppMenuMark, AppMenuRowView, RiscOsChoices, RiscOsMachine, RiscOsProfile,
+        AppMenuMark, AppMenuRowView, RiscOsChoices, RiscOsMachine, RiscOsMachineMode, RiscOsProfile,
     };
 
     let mut browser = Browser::open_root(activation_source()).expect("root");
@@ -8046,7 +8056,7 @@ fn a_risc_os_application_s_choices_are_shown_and_answer_their_own_ids() {
     let app = Entry::directory("!Zarch");
     let choices = RiscOsChoices {
         profile: RiscOsProfile::Bits26,
-        machine: Some(RiscOsMachine::Archimedes),
+        machine_mode: RiscOsMachineMode::On(RiscOsMachine::Archimedes),
     };
     let quick = ContextQuick {
         chosen: Some(&app),
@@ -8068,13 +8078,33 @@ fn a_risc_os_application_s_choices_are_shown_and_answer_their_own_ids() {
             _ => None,
         })
     };
-    let machine = item("Machine Mode").expect("the machine mode row");
-    assert_eq!(machine.mark, AppMenuMark::Check);
-    assert!(machine.repeatable);
-    assert_eq!(
-        context_choice_from_item(machine.id),
-        Some(ContextChoice::RiscOsMachineMode)
-    );
+    let submenus: alloc::vec::Vec<_> = rows
+        .iter()
+        .filter_map(|(row, _)| match row {
+            AppMenuRowView::Submenu { label, .. } => Some(*label),
+            _ => None,
+        })
+        .collect();
+    for label in ["Machine Mode", "Processor"] {
+        assert!(submenus.contains(&label), "{label}: {submenus:?}");
+    }
+    for (label, mode, mark) in [
+        (
+            "Automatic",
+            RiscOsMachineMode::Automatic(None),
+            AppMenuMark::None,
+        ),
+        ("On", choices.machine_mode, AppMenuMark::Radio),
+        ("Off", RiscOsMachineMode::Off, AppMenuMark::None),
+    ] {
+        let row = item(label).expect("a machine mode row");
+        assert_eq!(row.mark, mark, "{label}");
+        assert!(row.repeatable, "{label}");
+        assert_eq!(
+            context_choice_from_item(row.id),
+            Some(ContextChoice::RiscOsMachineMode(mode))
+        );
+    }
     let bits26 = item("26-bit").expect("a profile row");
     assert_eq!(bits26.mark, AppMenuMark::Radio, "the profile chosen");
     assert_eq!(
@@ -8099,10 +8129,49 @@ fn a_risc_os_application_s_choices_are_shown_and_answer_their_own_ids() {
     assert!(
         !menu.rows().any(|(row, _)| matches!(
             row,
-            AppMenuRowView::Item(item) if item.label == "Machine Mode"
+            AppMenuRowView::Submenu { label, .. } if label == "Machine Mode"
         )),
         "nothing kept, nothing shown"
     );
+}
+
+/// An application found to need machine mode still shows Automatic chosen: what
+/// it was found to need is not the user's choice.
+#[test]
+fn what_a_risc_os_application_was_found_to_need_shows_as_automatic() {
+    use crate::chrome::{context_menu, ContextMenuModel, ContextQuick};
+    use tairix_abi::window_ipc::{
+        AppMenuMark, AppMenuRowView, RiscOsChoices, RiscOsMachine, RiscOsMachineMode, RiscOsProfile,
+    };
+
+    let mut browser = Browser::open_root(activation_source()).expect("root");
+    browser.select(0).expect("select the first entry");
+    let quick = ContextQuick {
+        chosen: Some(&Entry::directory("!Zarch")),
+        candidates: &[],
+        riscos: &[],
+        riscos_choices: Some(RiscOsChoices {
+            profile: RiscOsProfile::Declared,
+            machine_mode: RiscOsMachineMode::Automatic(Some(RiscOsMachine::Archimedes)),
+        }),
+        documents: &[],
+    };
+    let menu = context_menu(
+        ContextMenuModel::for_browser(&browser, false),
+        "Files",
+        quick,
+    )
+    .expect("the rows fit");
+    let mark = |label: &str| {
+        menu.rows().find_map(|(row, _)| match row {
+            AppMenuRowView::Item(item) if item.label == label => Some(item.mark),
+            _ => None,
+        })
+    };
+    assert_eq!(mark("Automatic"), Some(AppMenuMark::Radio));
+    for label in ["On", "Off"] {
+        assert_eq!(mark(label), Some(AppMenuMark::None), "{label}");
+    }
 }
 
 #[test]

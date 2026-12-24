@@ -2,11 +2,11 @@
 //! (`plans/RISCOS-EMULATOR.md` §15.3): the lines waiting for the boot and for
 //! each `!Boot` before them, those asked and not yet answered, and each
 //! task's, a launch's last line holding a copy of what it runs until its task
-//! ends, to run again in machine mode; the discs whose `!Boot` has run, each
-//! once per session and only once its line has; the launches that have shown
-//! the user nothing yet, one of which ending so is said; and when an isolated
-//! session ends, with nothing left to run, and whether its window must still
-//! tell why.
+//! ends, to run again in machine mode, at once where it had done nothing yet;
+//! the discs whose `!Boot` has run, each once per session and only once its
+//! line has; the launches that have shown the user nothing yet, one of which
+//! ending so is said; and when an isolated session ends, with nothing left to
+//! run, and whether its window must still tell why.
 //!
 //! Every copy let go is held for the caller to close off the window loop.
 
@@ -45,6 +45,22 @@ pub trait Asks {
     fn boot_ended(&mut self);
 }
 
+/// A copy of what a launch runs, to run again in machine mode.
+pub trait Rerun {
+    /// Whether the user keeps it out of machine mode, so it goes there only
+    /// where they say so.
+    fn kept_out(&self) -> bool;
+}
+
+/// How what a task ran, stopped where machine mode could run it, goes there.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Again<K> {
+    /// At once: it had done nothing that would now be done twice.
+    Moved(K),
+    /// Where the user says so.
+    Offered(K),
+}
+
 /// A line, and the copy of what its launch runs where it is the last.
 struct Queued<K> {
     line: Line,
@@ -79,13 +95,17 @@ struct Unseen {
     /// The tasks it may yet show something by: its own, and those the guest
     /// started while it was the last launched.
     tasks: Vec<Context>,
+    /// None of them has changed a file or joined the desktop, so running it
+    /// again does nothing twice, and machine mode, which has no desktop, may
+    /// run it.
+    untouched: bool,
 }
 
 /// How a task's end leaves its session.
 #[derive(Debug)]
 pub struct Ended<K> {
-    /// The copy of what it ran, which machine mode could run again: offered.
-    pub offer: Option<K>,
+    /// The copy of what it ran, where machine mode could run it again.
+    pub again: Option<Again<K>>,
     /// The launch of its line again, reset, which takes its window over.
     pub relaunched: Option<u32>,
     /// The session ends with it, isolated with nothing left to run: whether
@@ -119,7 +139,7 @@ pub struct Launches<K> {
     released: Vec<K>,
 }
 
-impl<K> Launches<K> {
+impl<K: Rerun> Launches<K> {
     /// The launches of a session, `isolated` where it ends with nothing left
     /// to run.
     #[must_use]
@@ -280,6 +300,17 @@ impl<K> Launches<K> {
             .retain(|launch| !launch.tasks.contains(&context));
     }
 
+    /// Task `context` changed a file or joined the desktop: its launch,
+    /// stopped where machine mode could run it, goes there only where the user
+    /// says so.
+    pub fn touched(&mut self, context: Context) {
+        for launch in &mut self.unseen {
+            if launch.tasks.contains(&context) {
+                launch.untouched = false;
+            }
+        }
+    }
+
     /// Launch of `line`, its task `context`, followed until it shows
     /// something; unfollowed where there is no room to.
     fn await_sight(&mut self, line: &str, context: Context) {
@@ -290,7 +321,11 @@ impl<K> Launches<K> {
             .flatten()
         {
             tasks.push(context);
-            self.unseen.push(Unseen { line, tasks });
+            self.unseen.push(Unseen {
+                line,
+                tasks,
+                untouched: true,
+            });
         }
     }
 
@@ -334,29 +369,40 @@ impl<K> Launches<K> {
     }
 
     /// Task `context` ended, its ending saying `ending` where it says
-    /// anything, stopped where machine mode could run it where `offers`: its
+    /// anything, stopped where machine mode could run it where `movable`: its
     /// line launched again where it was reset — a `!Boot` holding the lines
-    /// behind it again — else what it ran offered, and the lines its boot or
-    /// `!Boot` held launched.
+    /// behind it again — else what it ran moved to machine mode, its ending
+    /// then unsaid, or offered a run there, and the lines its boot or `!Boot`
+    /// held launched.
     pub fn ended(
         &mut self,
         context: Context,
         ending: Option<&str>,
-        offers: bool,
+        movable: bool,
         asks: &mut impl Asks,
     ) -> Ended<K> {
+        let undone = self
+            .unseen
+            .iter()
+            .any(|launch| launch.untouched && launch.tasks == [context]);
         let Queued { line, mut kept } = self.running.remove(&context).unwrap_or_else(Queued::bare);
         let reset = self.resetting.remove(&context) && !line.text.is_empty();
         let gates = reset && line.boots.is_some();
-        let mut offer = None;
+        let mut again = None;
         let relaunched = if reset {
             self.ask(Queued { line, kept }, asks)
         } else {
-            if offers {
-                offer = kept.take();
+            if movable {
+                again = kept.take().map(|kept| {
+                    if undone && !kept.kept_out() {
+                        Again::Moved(kept)
+                    } else {
+                        Again::Offered(kept)
+                    }
+                });
             }
             self.release(kept);
-            if let Some(ending) = ending {
+            if let Some(ending) = ending.filter(|_| !matches!(again, Some(Again::Moved(_)))) {
                 self.say(asks, format!("{} ended: {ending}.", task_line(&line.text)));
             }
             None
@@ -376,9 +422,11 @@ impl<K> Launches<K> {
             });
         }
         self.launch_waiting(asks);
-        let ends = self.ends().map(|said| said || offer.is_some());
+        let ends = self
+            .ends()
+            .map(|said| said || matches!(again, Some(Again::Offered(_))));
         Ended {
-            offer,
+            again,
             relaunched,
             ends,
         }
@@ -542,6 +590,23 @@ mod tests {
         }
     }
 
+    /// What the user has not kept out of machine mode.
+    impl Rerun for &'static str {
+        fn kept_out(&self) -> bool {
+            false
+        }
+    }
+
+    /// What the user has.
+    #[derive(Debug, PartialEq, Eq)]
+    struct KeptOut;
+
+    impl Rerun for KeptOut {
+        fn kept_out(&self) -> bool {
+            true
+        }
+    }
+
     /// The boot's serial, which no launch of a test's desk is given.
     const BOOT_SERIAL: u32 = 900;
 
@@ -592,8 +657,13 @@ mod tests {
         );
         assert_eq!((desk.asked.len(), desk.boots_ended), (1, 1));
         assert_eq!(launches.launched(0, 2, &mut desk), zarch);
+        launches.touched(2);
         let ended = launches.ended(2, Some(stopped), true, &mut desk);
-        assert_eq!(ended.offer, Some("!Zarch"), "what it ran offered again");
+        assert_eq!(
+            ended.again,
+            Some(Again::Offered("!Zarch")),
+            "what it ran offered again"
+        );
         assert_eq!(
             ended.ends,
             Some(true),
@@ -608,7 +678,7 @@ mod tests {
         launches.seen(2);
         let ended = launches.ended(2, None, false, &mut desk);
         assert_eq!(
-            (ended.offer, ended.ends),
+            (ended.again, ended.ends),
             (None, Some(false)),
             "nothing to tell"
         );
@@ -675,6 +745,95 @@ mod tests {
         launches.launched(1, 4, &mut desk);
         launches.ended(4, None, false, &mut desk);
         assert_eq!(desk.notes, said, "and is followed again");
+    }
+
+    /// A program stopped where machine mode could run it goes there at once
+    /// only where nothing it did would then be done twice and machine mode
+    /// may suit it: it, and it alone of its launch, has shown nothing, changed
+    /// no file and joined no desktop. Moved, its stop is not said and its
+    /// isolated session closes; offered, both wait for the answer.
+    #[test]
+    fn a_program_is_moved_to_machine_mode_only_while_it_has_done_nothing() {
+        type Did = fn(&mut Launches<&'static str>, &mut Desk);
+        let did: [(&str, bool, Did); 6] = [
+            ("nothing", true, |_, _| {}),
+            ("showed something", false, |launches, _| launches.seen(2)),
+            ("changed a file", false, |launches, _| launches.touched(2)),
+            ("started a task", false, |launches, desk| {
+                launches.started(3, b"Run Y", desk);
+            }),
+            ("started one that has ended", true, |launches, desk| {
+                launches.started(3, b"Run Y", desk);
+                launches.ended(3, None, false, desk);
+            }),
+            (
+                "started one that changed a file",
+                false,
+                |launches, desk| {
+                    launches.started(3, b"Run Y", desk);
+                    launches.touched(3);
+                    launches.ended(3, None, false, desk);
+                },
+            ),
+        ];
+        for (what, moves, act) in did {
+            let mut desk = Desk::default();
+            let mut launches = launched("Run X", &mut desk);
+            act(&mut launches, &mut desk);
+            let started = launches.line(3).is_some();
+            let ended = launches.ended(2, Some("it wrote Econet"), true, &mut desk);
+            let again = if moves {
+                Again::Moved("it")
+            } else {
+                Again::Offered("it")
+            };
+            assert_eq!(ended.again, Some(again), "{what}");
+            assert_eq!(ended.ends, (!started).then_some(!moves), "{what}");
+            let said: &[&str] = if moves {
+                &[]
+            } else {
+                &["Run X ended: it wrote Econet."]
+            };
+            assert_eq!(desk.notes, said, "{what}");
+            assert!(launches.take_released().is_empty(), "{what}: kept");
+        }
+    }
+
+    /// One the user keeps out of machine mode is offered it and never moved,
+    /// and one that stopped for any other reason is neither.
+    #[test]
+    fn a_program_kept_out_of_machine_mode_is_only_offered_it() {
+        for (movable, again) in [(true, Some(Again::Offered(KeptOut))), (false, None)] {
+            let mut desk = Desk::default();
+            let mut launches = Launches::new(true);
+            launches.queue(vec![run("Run X")], Some(KeptOut), &mut desk);
+            launches.launched(0, 2, &mut desk);
+            let ended = launches.ended(2, Some("it stopped"), movable, &mut desk);
+            assert_eq!(ended.again, again);
+            assert_eq!(desk.notes, ["Run X ended: it stopped."]);
+        }
+    }
+
+    /// Only the launch that did something is held back by it.
+    #[test]
+    fn what_one_launch_did_never_holds_back_another() {
+        let mut desk = Desk::default();
+        let mut launches = Launches::new(false);
+        launches.queue(vec![run("Run A")], Some("A"), &mut desk);
+        launches.queue(vec![run("Run B")], Some("B"), &mut desk);
+        launches.launched(0, 1, &mut desk);
+        launches.launched(1, 2, &mut desk);
+        launches.touched(2);
+        let ended = |launches: &mut Launches<_>, context, desk: &mut Desk| {
+            launches
+                .ended(context, Some("it stopped"), true, desk)
+                .again
+        };
+        assert_eq!(ended(&mut launches, 1, &mut desk), Some(Again::Moved("A")));
+        assert_eq!(
+            ended(&mut launches, 2, &mut desk),
+            Some(Again::Offered("B"))
+        );
     }
 
     /// A session keeps its end for the user only while something it said is
@@ -813,7 +972,7 @@ mod tests {
         assert!(launches.take_released().is_empty(), "its copy goes with it");
         launches.launched(1, 2, &mut desk);
         let ended = launches.ended(2, Some("it faulted"), true, &mut desk);
-        assert_eq!(ended.offer, Some("A"));
+        assert_eq!(ended.again, Some(Again::Moved("A")));
     }
 
     /// A `!Boot` reset holds the lines behind it until it ends again, as it

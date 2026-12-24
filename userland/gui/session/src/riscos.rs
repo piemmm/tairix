@@ -12,16 +12,17 @@
 //! - **Reading.** `!Boot` is read as data in the parser sandbox, never run,
 //!   on the lane of the volume it is on.
 //! - **Keeping.** What the store keeps is each application's place, whether
-//!   it is the user's own, and the choices made for it; the claims are read
-//!   again at each start, so an application changed since is believed as it
-//!   is now. One is forgotten when its read finds it gone from a folder that
-//!   is there; one whose volume is not attached is kept. One whose place is
-//!   longer than the store keeps is held for the session alone.
+//!   it is the user's own, and the choices made for it, with the machine it
+//!   was found to need; the claims are read again at each start, so an
+//!   application changed since is believed as it is now. One is forgotten when
+//!   its read finds it gone from a folder that is there; one whose volume is
+//!   not attached is kept. One whose place is longer than the store keeps is
+//!   held for the session alone.
 //! - **Order.** The applications this session saw come first, the most
 //!   recently seen first; those kept from an earlier start follow, in no
 //!   order the record keeps.
 //! - **Bounds.** [`REGISTRY_MAX`] applications at most; one past it displaces
-//!   the least recently seen holding no choice.
+//!   the least recently seen holding no choice the user made.
 //! - **Launches.** [`Launches`] holds each launch while its folders are opened
 //!   on the lanes of their volumes, starts its handler once they are, and
 //!   hands it over as one group. A launch before the record is read waits for
@@ -55,8 +56,8 @@ use crate::launcher::{Kept, RecordMemory};
 ///
 /// A containment bound on what one account's registry costs the desktop's
 /// private store, not a capacity: past it the least recently seen
-/// application holding no choice is forgotten first, and one is refused only
-/// when every one holds a choice.
+/// application holding no choice the user made is forgotten first, and one is
+/// refused only when every one holds such a choice.
 pub const REGISTRY_MAX: usize = 64;
 
 /// The most resource applications a launch is handed: the open-target queue
@@ -734,15 +735,14 @@ impl Registry {
         NonZeroU32::new(self.next_key)
     }
 
-    /// The least recently seen application holding no choice forgotten: by
-    /// the record too once it is read, before which what it holds is
-    /// unknown, so the session alone lets one go.
+    /// The least recently seen application holding no choice the user made
+    /// forgotten: by the record too once it is read, before which what it
+    /// holds is unknown, so the session alone lets one go.
     fn displace(&mut self) -> Result<(), Errno> {
-        let default = RiscOsChoices::default();
         let at = self
             .apps
             .iter()
-            .rposition(|app| self.choices_of(&app.path) == default)
+            .rposition(|app| !self.choices_of(&app.path).made())
             .ok_or(Errno::NoSpace)?;
         let app = self.apps.remove(at);
         if self.memory.is_read() {

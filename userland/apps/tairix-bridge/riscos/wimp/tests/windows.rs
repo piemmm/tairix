@@ -810,7 +810,7 @@ fn a_bad_window_is_refused_and_no_icon_number_is() {
                 &mut unreadable
             ),
             Err(tairix_riscos_kernel::os::Fail::Unwind(
-                tairix_riscos_kernel::os::Unwind::Transfer
+                tairix_riscos_kernel::os::Unwind::Abort(_)
             ))
         ),
         "a block that cannot be read aborts, as it does on RISC OS"
@@ -2468,7 +2468,7 @@ fn a_title_its_task_no_longer_holds_fails_none_of_its_polls() {
             !matches!(
                 polled,
                 Err(tairix_riscos_kernel::os::Fail::Unwind(
-                    tairix_riscos_kernel::os::Unwind::Transfer
+                    tairix_riscos_kernel::os::Unwind::Abort(_)
                 ))
             ),
             "no abort"

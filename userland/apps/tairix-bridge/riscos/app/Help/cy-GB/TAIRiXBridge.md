@@ -29,6 +29,14 @@ Peiriant 1, Peiriant 2 ac yn y blaen, pob un gyda'r hyn y mae'n ei redeg — o d
 Peiriannau yn newislen TAIRiX Bridge ar y bar eiconau. Mae cau'r ffenestr yn
 gadael y peiriant a'i raglenni'n rhedeg.
 
+Mae rhai gemau'n gyrru caledwedd Archimedes Acorn eu hunain. Mae TAIRiX Bridge
+yn rhedeg gêm o'r fath yn y modd peiriant: ar beiriant iddi'i hun, sef
+Archimedes. Mae'n ei symud yno ohono'i hun cyn gynted ag y bydd y gêm yn estyn
+am y caledwedd hwnnw, ac mae hysbysiad yn dweud hynny; os yw'r gêm eisoes wedi
+dangos rhywbeth, wedi newid ffeil neu wedi ymuno â bwrdd gwaith RISC OS, mae'n
+gofyn yn gyntaf. Cofir y dewis. I'w newid, agorwch ddewislen ffolder y gêm a
+dewiswch Awtomatig, Ymlaen neu I ffwrdd o dan Modd Peiriant.
+
 Mae ffenestr sesiwn yn rhestru ei thasgau, pob un gyda'i chof ac a yw wedi'i
 seibio neu'n brysur, a'r hyn y mae ardaloedd a rennir y sesiwn yn ei ddal. Mae Rhedeg yn
 dewis ffeil i'w rhedeg; mae ffeil a ollyngir ar y ffenestr, neu a agorir gyda

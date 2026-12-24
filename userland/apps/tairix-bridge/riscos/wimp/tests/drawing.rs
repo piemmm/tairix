@@ -12,8 +12,10 @@ use common::{
     NULLS_MASKED, SENDS_MOST,
 };
 use tairix_riscos_filing::session::Session;
-use tairix_riscos_kernel::swi::os::SCREEN_MODE;
+use tairix_riscos_kernel::desktop::DesktopScreen;
+use tairix_riscos_kernel::swi::os::{READ_MODE_VARIABLE, SCREEN_MODE, WRITE_C};
 use tairix_riscos_kernel::swi::{font, wimp};
+use tairix_vdu::mode::var::X_WIND_LIMIT;
 
 const TEXT: u32 = 0xA000;
 const BUFFER: u32 = 0xA100;
@@ -120,6 +122,77 @@ fn set_mode_takes_the_desktop_s_mode_alone_and_tells_every_task_as_genuine_risc_
         told,
         [9, 0x400CF, 0x400C1],
         "the palette, the font, then the mode"
+    );
+}
+
+/// A game that takes the screen for a mode of its own and gives it back by
+/// asking for the desktop's, each time it is played.
+#[test]
+fn a_task_in_a_mode_of_its_own_puts_the_desktop_back_by_asking_for_its_mode() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let mode = |s: &mut Session| swi(s, SCREEN_MODE, &[1]).expect("read").r[1];
+    // The selector as the game keeps it: its own copy.
+    let selector = mode(&mut s);
+    let mut words = [0; 10];
+    s.kernel
+        .os()
+        .read_words(selector, &mut words)
+        .expect("the selector");
+    s.kernel.os().write_words(BUFFER, &words).expect("kept");
+    let across = |s: &mut Session| {
+        let regs = swi(s, READ_MODE_VARIABLE, &[u32::MAX, X_WIND_LIMIT]).expect("read");
+        regs.r[2] + 1
+    };
+    let desktop = across(&mut s);
+    for _ in 0..2 {
+        for byte in [22, 13] {
+            swi(&mut s, WRITE_C, &[byte]).expect("mode 13");
+        }
+        assert_eq!((mode(&mut s), across(&mut s)), (13, 320), "its own");
+        assert_eq!(
+            swi_number(&mut s, wimp::SET_MODE, &[13]).map(drop),
+            Err(0x29C),
+            "its own is not the desktop's"
+        );
+        drained_with(&mut s, NULLS_MASKED);
+        swi(&mut s, wimp::SET_MODE, &[BUFFER]).expect("the desktop's");
+        assert_eq!(across(&mut s), desktop, "shown again");
+        let told = drained_with(&mut s, NULLS_MASKED);
+        assert_eq!(told.len(), 3, "and told of it");
+    }
+}
+
+/// The desktop resized while a game holds the screen: the mode the game
+/// kept still names the desktop, which it is given at its new size.
+#[test]
+fn a_desktop_changed_while_a_task_showed_its_own_mode_is_put_back_as_it_now_is() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    drained_with(&mut s, NULLS_MASKED);
+    let selector = swi(&mut s, SCREEN_MODE, &[1]).expect("read").r[1];
+    let mut words = [0; 10];
+    s.kernel
+        .os()
+        .read_words(selector, &mut words)
+        .expect("the selector");
+    s.kernel.os().write_words(BUFFER, &words).expect("kept");
+    for byte in [22, 13] {
+        swi(&mut s, WRITE_C, &[byte]).expect("mode 13");
+    }
+    s.kernel.os().set_desktop_screen(DesktopScreen {
+        width: 800,
+        height: 600,
+        ..DesktopScreen::REFERENCE
+    });
+    swi(&mut s, wimp::SET_MODE, &[BUFFER]).expect("the desktop it knew");
+    let regs = swi(&mut s, READ_MODE_VARIABLE, &[u32::MAX, X_WIND_LIMIT]).expect("read");
+    assert_eq!(regs.r[2], 799, "as it is now");
+    drained_with(&mut s, NULLS_MASKED);
+    assert_eq!(
+        swi_number(&mut s, wimp::SET_MODE, &[BUFFER]).map(drop),
+        Err(0x29C),
+        "gone, once the task has seen the new one"
     );
 }
 

@@ -210,7 +210,8 @@ fn run(rng: &mut Prng) {
         } else if draw < 17 {
             let registers: Vec<u32> = (0..13).map(|_| hostile(rng)).collect();
             match routine(&mut session, rng, &registers) {
-                Ok(()) | Err(Fail::Error(_) | Fail::Unwind(Unwind::Transfer)) => {}
+                Ok(())
+                | Err(Fail::Error(_) | Fail::Unwind(Unwind::Transfer | Unwind::Abort(_))) => {}
                 Err(Fail::Unwind(unwind)) => panic!("a routine with {registers:X?}: {unwind:?}"),
             }
         } else {
@@ -219,7 +220,8 @@ fn run(rng: &mut Prng) {
             let registers: Vec<u32> = (0..8).map(|_| hostile(rng)).collect();
             // A pointer off memory aborts, as it does on RISC OS.
             match call(&mut session, swi, &registers) {
-                Ok(_) | Err(Fail::Error(_) | Fail::Unwind(Unwind::Transfer)) => {}
+                Ok(_) | Err(Fail::Error(_) | Fail::Unwind(Unwind::Transfer | Unwind::Abort(_))) => {
+                }
                 Err(Fail::Unwind(unwind)) => panic!("{swi:#X} {registers:X?} unwound: {unwind:?}"),
             }
         }

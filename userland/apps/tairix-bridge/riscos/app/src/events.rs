@@ -26,6 +26,8 @@ pub const STATUS_ASKED: &str = "TAIRiX Bridge: a machine's window opened for the
 /// [`STATUS_OPENED`]'s message for a window that opened itself to say
 /// something went wrong, or that a program ended with nothing to show.
 pub const STATUS_TELLING: &str = "TAIRiX Bridge: a machine's window opened to tell of a problem";
+/// The desktop took the notice of a program moved to machine mode unasked.
+pub const MACHINE_MODE_TOLD: EventId = EventId(39_008);
 
 #[cfg(test)]
 mod tests {
@@ -41,6 +43,7 @@ mod tests {
             MACHINE_BOUNDARY,
             SCREEN_REFUSED,
             STATUS_OPENED,
+            MACHINE_MODE_TOLD,
         ] {
             assert!(tairix_log::registry::RISCOS.contains(id), "{id:?}");
         }

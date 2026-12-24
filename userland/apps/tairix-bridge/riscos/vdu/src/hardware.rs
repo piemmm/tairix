@@ -64,6 +64,12 @@ pub fn counts(os: &mut Os<'_>) -> Option<Counts> {
     })
 }
 
+/// Whether a vertical sync the hardware has made waits for the guest to
+/// take its interrupt.
+pub fn sync_waiting(os: &mut Os<'_>) -> bool {
+    read(os, |vdu, _| vdu.frames.waiting()).unwrap_or(false)
+}
+
 /// The screen's geometry.
 pub fn geometry(os: &mut Os<'_>) -> Option<Geometry> {
     read(os, |vdu, _| {

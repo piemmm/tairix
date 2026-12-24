@@ -8,6 +8,7 @@ use core::ops::Range;
 
 use tairix_riscos_arm::bus::Watch;
 use tairix_riscos_arm::mmu::{Device, PAGE_SIZE};
+use tairix_riscos_arm::profile::{Profile, ARM3};
 
 use crate::memory::layout::{Layout, ARCHIMEDES, MEMC_RAM};
 use crate::os::Os;
@@ -16,7 +17,8 @@ use crate::release::{Release, RISC_OS_3_10, RISC_OS_5};
 /// A machine that machine mode models.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Machine {
-    /// An Archimedes running RISC OS 3.1: `MEMC1a`, `VIDC1a` and IOC.
+    /// An Archimedes running RISC OS 3.1: an ARM3, `MEMC1a`, `VIDC1a` and
+    /// IOC.
     Archimedes,
 }
 
@@ -34,6 +36,14 @@ impl Machine {
     pub const fn layout(self) -> &'static Layout {
         match self {
             Self::Archimedes => &ARCHIMEDES,
+        }
+    }
+
+    /// Its processor: what its 26-bit code runs on.
+    #[must_use]
+    pub const fn processor(self) -> &'static Profile {
+        match self {
+            Self::Archimedes => &ARM3,
         }
     }
 

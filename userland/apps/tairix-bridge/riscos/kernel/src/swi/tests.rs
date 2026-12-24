@@ -3,7 +3,7 @@
 
 use tairix_riscos_arm::psr::{self, Mode};
 
-use crate::memory::layout::RISC_OS_5;
+use crate::memory::layout::{RISC_OS_5, SHARED};
 use crate::memory::Bits;
 use crate::os::{Ended, Outcome};
 use crate::swi::os::{BYTE, CLAIM, DYNAMIC_AREA, GENERATE_ERROR, READ_MONOTONIC_TIME};
@@ -138,6 +138,38 @@ fn generate_error_returns_its_block_unchecked_and_a_claimant_s_bad_pointer_is_re
         panic!("an error, not an unwind");
     };
     assert_eq!(s.peek(block), 0x116);
+}
+
+/// A module's SWI answering "not found" as V set and R0 -1, as period
+/// software's own modules do: a 26-bit program reads it so, and is raised a
+/// sound error where it asked for one to be raised.
+#[test]
+fn a_26_bit_program_is_given_what_an_x_swi_left_in_r0() {
+    let mut s = with_application(&SHARED, Bits::Bit26);
+    s.poke(
+        CODE,
+        &[
+            asm::mov(0, 0),
+            asm::subs(0, 0, 1),
+            asm::set_flags(psr::V),
+            asm::claim_26(),
+        ],
+    );
+    let (regs, _) = s.user_swi(X | CLAIM, registers(&[crate::vectors::UKSWI.0, CODE, 0]));
+    assert!(!regs.flag(psr::V));
+    let (regs, _) = s.user_swi(X | 0x4_AFCB, [0; 13]);
+    assert!(regs.flag(psr::V));
+    assert_eq!(regs.r[0], u32::MAX);
+    match s.start_swi(0x4_AFCB, [0; 13]) {
+        Outcome::Ended(Ended::Error { number, block }) => {
+            assert_eq!(number, 0x116);
+            assert_eq!(
+                s.error_text(block),
+                b"SWI &4AFCB returned an invalid error pointer"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]

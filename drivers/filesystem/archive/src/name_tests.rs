@@ -3,7 +3,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::{from_riscos, spelled, to_riscos, Charset, Spelled};
+use super::{from_riscos, path_from_riscos, path_to_riscos, spelled, to_riscos, Charset, Spelled};
 use crate::tree::MAX_DEPTH;
 
 #[test]
@@ -78,6 +78,30 @@ fn a_risc_os_name_trades_its_dots_and_slashes() {
     // Nor is a name read that RISC OS itself could not have written.
     for unwritable in [&b"wild*card"[..], b"a b", b"dollar$", b"Bell\x07"] {
         assert_eq!(from_riscos(unwritable), None, "{unwritable:?}");
+    }
+}
+
+/// The code page's character for a byte RISC OS has none for, and a space
+/// another system's archiver left in, still name their member.
+#[test]
+fn a_zip_path_risc_os_spelt_is_read_whole_and_spelled_back() {
+    let read = |path: &[u8]| path_from_riscos(path).unwrap();
+    assert_eq!(read(b"!Burn\xA0'Out/a.b"), b"!Burn 'Out/a.b");
+    assert_eq!(read(b"\x80uro"), "€uro".as_bytes());
+    assert_eq!(read(b"a b\x83/../."), "a b\u{e2}/../.".as_bytes());
+    let back = |parts: &[&[u8]]| path_to_riscos(parts);
+    assert_eq!(
+        back(&[b"!Burn 'Out", b"a.b"]),
+        Some(b"!Burn\xA0'Out/a.b".to_vec())
+    );
+    assert_eq!(back(&["€uro".as_bytes()]), Some(b"\x80uro".to_vec()));
+    assert_eq!(back(&[b"a", b"wild*card"]), None);
+    assert_eq!(back(&["日本".as_bytes()]), None);
+    for byte in 0..=u8::MAX {
+        let served = read(&[byte]);
+        if let Some(spelt) = back(&[&served]) {
+            assert_eq!(read(&spelt), served, "{byte:#04x}");
+        }
     }
 }
 

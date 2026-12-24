@@ -31,6 +31,14 @@ machine — Machine 1, Machine 2, etc., chacune avec ce qu'elle exécute — sou
 Machines dans le menu de TAIRiX Bridge de la barre d'icônes. Fermer la fenêtre
 laisse tourner la machine et ses programmes.
 
+Certains jeux pilotent eux-mêmes le matériel de l'Archimedes d'Acorn. TAIRiX
+Bridge exécute un tel jeu en mode machine : sur une machine à lui, un
+Archimedes. Il l'y fait passer de lui-même dès que le jeu s'adresse à ce
+matériel, et une notification le signale ; si le jeu a déjà montré quelque
+chose, modifié un fichier ou rejoint le bureau de RISC OS, il demande d'abord.
+Le choix est mémorisé. Pour le changer, ouvrez le menu du dossier du jeu et
+choisissez Automatique, Activé ou Désactivé sous Mode machine.
+
 La fenêtre d'une session liste ses tâches, chacune avec sa mémoire et si elle
 est en pause ou occupée, et ce qu'occupent les zones partagées de la session. Exécuter
 choisit un fichier à exécuter ; un fichier déposé sur la fenêtre, ou ouvert

@@ -8734,6 +8734,25 @@ pub enum RiscOsMachine {
     Archimedes,
 }
 
+/// Whether a RISC OS application runs in machine mode, as the user chose it
+/// ([`RiscOsChoices`]).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum RiscOsMachineMode {
+    /// As it is found to need: on the machine it was found to need, and
+    /// outside machine mode while it is found to need none.
+    Automatic(Option<RiscOsMachine>),
+    /// Outside machine mode, and moved there only where the user says so.
+    Off,
+    /// In machine mode, on this machine.
+    On(RiscOsMachine),
+}
+
+impl Default for RiscOsMachineMode {
+    fn default() -> Self {
+        Self::Automatic(None)
+    }
+}
+
 /// What the user chose for a RISC OS application: kept with it in the
 /// desktop's registry and carried to the bundle that runs it.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
@@ -8741,9 +8760,8 @@ pub struct RiscOsChoices {
     /// The processor profile, which machine mode overrides with its
     /// machine's.
     pub profile: RiscOsProfile,
-    /// The machine machine mode runs it on, none to run it outside machine
-    /// mode.
-    pub machine: Option<RiscOsMachine>,
+    /// Whether it runs in machine mode.
+    pub machine_mode: RiscOsMachineMode,
 }
 
 impl RiscOsProfile {
@@ -8767,20 +8785,34 @@ impl RiscOsProfile {
     }
 }
 
-impl RiscOsMachine {
-    /// The wire byte of `machine`: zero for none.
-    const fn wire(machine: Option<Self>) -> u8 {
-        match machine {
-            None => 0,
-            Some(Self::Archimedes) => 1,
+impl RiscOsMachineMode {
+    /// The machine it runs on in machine mode, none outside it.
+    #[must_use]
+    pub const fn machine(self) -> Option<RiscOsMachine> {
+        match self {
+            Self::On(machine) => Some(machine),
+            Self::Automatic(found) => found,
+            Self::Off => None,
         }
     }
 
-    /// The machine `byte` encodes, none for zero.
-    const fn of_wire(byte: u8) -> Result<Option<Self>, Errno> {
+    /// Its wire byte.
+    const fn wire(self) -> u8 {
+        match self {
+            Self::Automatic(None) => 0,
+            Self::On(RiscOsMachine::Archimedes) => 1,
+            Self::Off => 2,
+            Self::Automatic(Some(RiscOsMachine::Archimedes)) => 3,
+        }
+    }
+
+    /// The choice `byte` encodes.
+    const fn of_wire(byte: u8) -> Result<Self, Errno> {
         match byte {
-            0 => Ok(None),
-            1 => Ok(Some(Self::Archimedes)),
+            0 => Ok(Self::Automatic(None)),
+            1 => Ok(Self::On(RiscOsMachine::Archimedes)),
+            2 => Ok(Self::Off),
+            3 => Ok(Self::Automatic(Some(RiscOsMachine::Archimedes))),
             _ => Err(Errno::OutOfRange),
         }
     }
@@ -8790,10 +8822,23 @@ impl RiscOsChoices {
     /// Encoded length.
     pub const WIRE_LEN: usize = 2;
 
-    /// Its wire form: the profile, then the machine, zero for none.
+    /// Whether the user made any of them: what an application was found to
+    /// need is found again, so it is none.
+    #[must_use]
+    pub const fn made(self) -> bool {
+        !matches!(
+            self,
+            Self {
+                profile: RiscOsProfile::Declared,
+                machine_mode: RiscOsMachineMode::Automatic(_),
+            }
+        )
+    }
+
+    /// Its wire form: the profile, then machine mode.
     #[must_use]
     pub const fn to_wire(self) -> [u8; Self::WIRE_LEN] {
-        [self.profile.wire(), RiscOsMachine::wire(self.machine)]
+        [self.profile.wire(), self.machine_mode.wire()]
     }
 
     /// The choices `wire` encodes.
@@ -8804,25 +8849,15 @@ impl RiscOsChoices {
     pub const fn from_wire(wire: [u8; Self::WIRE_LEN]) -> Result<Self, Errno> {
         match (
             RiscOsProfile::of_wire(wire[0]),
-            RiscOsMachine::of_wire(wire[1]),
+            RiscOsMachineMode::of_wire(wire[1]),
         ) {
-            (Ok(profile), Ok(machine)) => Ok(Self { profile, machine }),
+            (Ok(profile), Ok(machine_mode)) => Ok(Self {
+                profile,
+                machine_mode,
+            }),
             _ => Err(Errno::OutOfRange),
         }
     }
-}
-
-/// How a [`RiscOsChoicesChange`] changes whether the application runs in
-/// machine mode.
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
-pub enum RiscOsMachineChange {
-    /// Keep what is held.
-    #[default]
-    Keep,
-    /// Run it outside machine mode.
-    Off,
-    /// Run it in machine mode, on this machine.
-    On(RiscOsMachine),
 }
 
 /// A change to what the user chose for a RISC OS application: the choices it
@@ -8832,8 +8867,8 @@ pub enum RiscOsMachineChange {
 pub struct RiscOsChoicesChange {
     /// The processor profile chosen, none to keep the one held.
     pub profile: Option<RiscOsProfile>,
-    /// The machine mode chosen.
-    pub machine: RiscOsMachineChange,
+    /// Machine mode as chosen, none to keep what is held.
+    pub machine_mode: Option<RiscOsMachineMode>,
 }
 
 impl RiscOsChoicesChange {
@@ -8848,11 +8883,17 @@ impl RiscOsChoicesChange {
     pub fn applied_to(self, held: RiscOsChoices) -> RiscOsChoices {
         RiscOsChoices {
             profile: self.profile.unwrap_or(held.profile),
-            machine: match self.machine {
-                RiscOsMachineChange::Keep => held.machine,
-                RiscOsMachineChange::Off => None,
-                RiscOsMachineChange::On(machine) => Some(machine),
-            },
+            machine_mode: self.machine_mode.unwrap_or(held.machine_mode),
+        }
+    }
+
+    /// This change, then `later`: each choice `later` makes, and each other
+    /// one this does.
+    #[must_use]
+    pub fn then(self, later: Self) -> Self {
+        Self {
+            profile: later.profile.or(self.profile),
+            machine_mode: later.machine_mode.or(self.machine_mode),
         }
     }
 
@@ -8863,12 +8904,11 @@ impl RiscOsChoicesChange {
             Some(profile) => profile.wire(),
             None => Self::KEEP,
         };
-        let machine = match self.machine {
-            RiscOsMachineChange::Keep => Self::KEEP,
-            RiscOsMachineChange::Off => RiscOsMachine::wire(None),
-            RiscOsMachineChange::On(machine) => RiscOsMachine::wire(Some(machine)),
+        let machine_mode = match self.machine_mode {
+            Some(machine_mode) => machine_mode.wire(),
+            None => Self::KEEP,
         };
-        [profile, machine]
+        [profile, machine_mode]
     }
 
     /// The change `wire` encodes.
@@ -8884,15 +8924,17 @@ impl RiscOsChoicesChange {
                 Err(err) => return Err(err),
             },
         };
-        let machine = match wire[1] {
-            Self::KEEP => RiscOsMachineChange::Keep,
-            byte => match RiscOsMachine::of_wire(byte) {
-                Ok(None) => RiscOsMachineChange::Off,
-                Ok(Some(machine)) => RiscOsMachineChange::On(machine),
+        let machine_mode = match wire[1] {
+            Self::KEEP => None,
+            byte => match RiscOsMachineMode::of_wire(byte) {
+                Ok(machine_mode) => Some(machine_mode),
                 Err(err) => return Err(err),
             },
         };
-        Ok(Self { profile, machine })
+        Ok(Self {
+            profile,
+            machine_mode,
+        })
     }
 }
 
@@ -13639,7 +13681,7 @@ mod tests {
 
     use super::{
         decode_offered_file_reply, encode_offered_file_reply, RiscOsChoices, RiscOsChoicesChange,
-        RiscOsMachine, RiscOsMachineChange, RiscOsProfile, RiscOsRole,
+        RiscOsMachine, RiscOsMachineMode, RiscOsProfile, RiscOsRole,
         OFFERED_FILE_REPLY_TEXT_OFFSET, OPEN_TARGET_CLAIMANT, OPEN_TARGET_KIND_DOCUMENT,
         OPEN_TARGET_REPLY_CHOICES_END, OPEN_TARGET_REPLY_CHOICES_OFFSET,
         OPEN_TARGET_REPLY_FLAGS_OFFSET, OPEN_TARGET_REPLY_GRANT_OFFSET,
@@ -14558,7 +14600,9 @@ mod tests {
             application: core::num::NonZeroU32::MAX,
             change: super::RiscOsChoicesChange {
                 profile: Some(super::RiscOsProfile::Bits32),
-                machine: super::RiscOsMachineChange::On(super::RiscOsMachine::Archimedes),
+                machine_mode: Some(super::RiscOsMachineMode::On(
+                    super::RiscOsMachine::Archimedes,
+                )),
             },
         });
         let words = |args: &[&str]| ElevateWords::new(args).expect("within bounds");
@@ -19819,15 +19863,15 @@ mod tests {
             RiscOsChoicesChange::default(),
             RiscOsChoicesChange {
                 profile: Some(RiscOsProfile::Declared),
-                machine: RiscOsMachineChange::Off,
+                machine_mode: Some(RiscOsMachineMode::Off),
             },
             RiscOsChoicesChange {
                 profile: None,
-                machine: RiscOsMachineChange::On(RiscOsMachine::Archimedes),
+                machine_mode: Some(RiscOsMachineMode::On(RiscOsMachine::Archimedes)),
             },
             RiscOsChoicesChange {
                 profile: Some(RiscOsProfile::Bits26),
-                machine: RiscOsMachineChange::Keep,
+                machine_mode: None,
             },
         ] {
             let remember = WindowRequest::RememberRiscOsChoices {
@@ -19844,7 +19888,7 @@ mod tests {
         for (at, value, why) in [
             (REQUEST_HEADER_LEN, 0, "a zero key"),
             (REQUEST_HEADER_LEN + 4, 3, "an unknown profile"),
-            (REQUEST_HEADER_LEN + 5, 9, "an unknown machine"),
+            (REQUEST_HEADER_LEN + 5, 4, "an unknown machine mode"),
             (
                 REQUEST_HEADER_LEN + 5,
                 0xFE,
@@ -19865,38 +19909,82 @@ mod tests {
         }
     }
 
+    /// A choice is the user's own but for the defaults and what an
+    /// application was found to need, which runs it in machine mode all the
+    /// same.
+    #[test]
+    fn what_an_application_was_found_to_need_is_no_choice_of_the_user_s() {
+        let archimedes = RiscOsMachine::Archimedes;
+        for (machine_mode, machine, made) in [
+            (RiscOsMachineMode::default(), None, false),
+            (
+                RiscOsMachineMode::Automatic(Some(archimedes)),
+                Some(archimedes),
+                false,
+            ),
+            (RiscOsMachineMode::On(archimedes), Some(archimedes), true),
+            (RiscOsMachineMode::Off, None, true),
+        ] {
+            assert_eq!(machine_mode.machine(), machine, "{machine_mode:?}");
+            for (profile, chosen) in [
+                (RiscOsProfile::Declared, made),
+                (RiscOsProfile::Bits26, true),
+                (RiscOsProfile::Bits32, true),
+            ] {
+                let choices = RiscOsChoices {
+                    profile,
+                    machine_mode,
+                };
+                assert_eq!(choices.made(), chosen, "{choices:?}");
+            }
+        }
+    }
+
     #[test]
     fn a_choices_change_makes_only_the_choices_it_names() {
         let held = RiscOsChoices {
             profile: RiscOsProfile::Bits32,
-            machine: Some(RiscOsMachine::Archimedes),
+            machine_mode: RiscOsMachineMode::On(RiscOsMachine::Archimedes),
         };
         assert_eq!(RiscOsChoicesChange::default().applied_to(held), held);
         let machine_off = RiscOsChoicesChange {
             profile: None,
-            machine: RiscOsMachineChange::Off,
+            machine_mode: Some(RiscOsMachineMode::Off),
         };
         assert_eq!(
             machine_off.applied_to(held),
             RiscOsChoices {
                 profile: RiscOsProfile::Bits32,
-                machine: None,
+                machine_mode: RiscOsMachineMode::Off,
             },
             "the profile chosen since is kept"
         );
         let profile = RiscOsChoicesChange {
             profile: Some(RiscOsProfile::Declared),
-            machine: RiscOsMachineChange::Keep,
+            machine_mode: None,
         };
         assert_eq!(
             profile.applied_to(held),
             RiscOsChoices {
                 profile: RiscOsProfile::Declared,
-                machine: Some(RiscOsMachine::Archimedes),
+                machine_mode: RiscOsMachineMode::On(RiscOsMachine::Archimedes),
             }
         );
         assert_eq!(profile.to_wire(), [0, 0xFF]);
-        assert_eq!(machine_off.to_wire(), [0xFF, 0]);
+        assert_eq!(machine_off.to_wire(), [0xFF, 2]);
+        assert_eq!(
+            machine_off.then(profile),
+            RiscOsChoicesChange {
+                profile: Some(RiscOsProfile::Declared),
+                machine_mode: Some(RiscOsMachineMode::Off),
+            },
+            "a later change keeps what it does not name of the one before"
+        );
+        let machine_on = RiscOsChoicesChange {
+            profile: None,
+            machine_mode: Some(RiscOsMachineMode::On(RiscOsMachine::Archimedes)),
+        };
+        assert_eq!(machine_off.then(machine_on), machine_on, "and wins");
         assert_eq!(
             RiscOsChoicesChange::from_wire([0xFF, 0xFF]),
             Ok(RiscOsChoicesChange::default())
@@ -19972,7 +20060,7 @@ mod tests {
         let key = core::num::NonZeroU32::new(3).expect("a key");
         let choices = RiscOsChoices {
             profile: RiscOsProfile::Bits26,
-            machine: Some(RiscOsMachine::Archimedes),
+            machine_mode: RiscOsMachineMode::On(RiscOsMachine::Archimedes),
         };
         let seen = encode_riscos_seen_reply(Ok((key, choices)));
         assert_eq!(decode_riscos_seen_reply(&seen), Ok((key, choices)));
@@ -20083,11 +20171,19 @@ mod tests {
             RiscOsChoices::default(),
             RiscOsChoices {
                 profile: RiscOsProfile::Bits32,
-                machine: None,
+                machine_mode: RiscOsMachineMode::Automatic(None),
             },
             RiscOsChoices {
                 profile: RiscOsProfile::Bits26,
-                machine: Some(RiscOsMachine::Archimedes),
+                machine_mode: RiscOsMachineMode::On(RiscOsMachine::Archimedes),
+            },
+            RiscOsChoices {
+                profile: RiscOsProfile::Declared,
+                machine_mode: RiscOsMachineMode::Off,
+            },
+            RiscOsChoices {
+                profile: RiscOsProfile::Declared,
+                machine_mode: RiscOsMachineMode::Automatic(Some(RiscOsMachine::Archimedes)),
             },
         ];
         for (writable, role, key, choices) in [
@@ -20104,6 +20200,8 @@ mod tests {
                 core::num::NonZeroU32::new(3),
                 choices[2],
             ),
+            (true, RiscOsRole::Run, None, choices[3]),
+            (true, RiscOsRole::Run, None, choices[4]),
         ] {
             let application = OpenTarget::Application {
                 name: b"!Edit",
@@ -20151,8 +20249,8 @@ mod tests {
             ),
             (
                 OPEN_TARGET_REPLY_CHOICES_OFFSET + 1,
-                2,
-                "an unknown machine",
+                4,
+                "an unknown machine mode",
             ),
             (OPEN_TARGET_REPLY_CHOICES_END, 1, "a byte past the choices"),
             (OPEN_TARGET_REPLY_GRANT_OFFSET, 0, "no delegation"),

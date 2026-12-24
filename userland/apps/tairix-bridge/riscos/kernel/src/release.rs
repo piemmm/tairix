@@ -26,7 +26,16 @@ pub struct Release {
     /// Whether its software may select a mode beyond those: by selector or
     /// mode string, or a module's extension.
     pub extended_modes: bool,
+    /// The mode, monitor type and sync an automatic setting comes to when no
+    /// driver describes the display: a VGA-class monitor's, with separate
+    /// syncs.
+    pub auto_display: [u32; 3],
 }
+
+/// The monitor type of a VGA-class monitor.
+const VGA: u32 = 3;
+/// Separate horizontal and vertical syncs.
+const SEPARATE_SYNCS: u32 = 0;
 
 impl Release {
     /// `OS_ReadSysInfo` 9's operating system name: `RISC OS` and the number.
@@ -62,13 +71,16 @@ pub const RISC_OS_5: Release = Release {
     chips: 0xFFFF_FF00,
     numbered_modes: tairix_vdu::mode::MODE_COUNT,
     extended_modes: true,
+    auto_display: [tairix_vdu::mode::DEFAULT_MODE, VGA, SEPARATE_SYNCS],
 };
 
 /// RISC OS 3.10's, as an Archimedes in machine mode answers: its message
 /// names the emulator and it gives no build date, its controllers are IOC,
 /// `MEMC1a` and `VIDC1a` with no special functions chip, each numbered
 /// nought, and its modes are numbered nought to 28. Another mode would
-/// program VIDC1's timing registers, which tier 1 does not model.
+/// program VIDC1's timing registers, which tier 1 does not model. A VGA
+/// monitor starts it in mode 27, 640 by 480 in 16 colours, as the PRM's
+/// `Service_MonitorLeadTranslation` gives its table.
 pub const RISC_OS_3_10: Release = Release {
     identifier: 0xA4,
     number: b"3.10",
@@ -77,6 +89,7 @@ pub const RISC_OS_3_10: Release = Release {
     chips: 0,
     numbered_modes: 29,
     extended_modes: false,
+    auto_display: [27, VGA, SEPARATE_SYNCS],
 };
 
 /// The release.

@@ -174,11 +174,9 @@ impl Os<'_> {
         let cpu = self.world.processor.cpu();
         let (user, at) = (!cpu.mode().privileged(), cpu.pc().wrapping_sub(4));
         let user_outer = core::mem::replace(&mut self.world.user_caller, user);
-        let at_outer = core::mem::replace(&mut self.world.swi_at, at);
-        let result = self.routine_entered(routine);
+        let result = self.at_instruction(at, |os| Ok(os.routine_entered(routine)?));
         self.world.user_caller = user_outer;
-        self.world.swi_at = at_outer;
-        result
+        crate::os::quietly(result)
     }
 
     fn routine_entered(&mut self, routine: Routine) -> Result<(), Unwind> {

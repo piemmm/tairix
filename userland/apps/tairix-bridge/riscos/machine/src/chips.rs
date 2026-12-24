@@ -15,7 +15,8 @@ use tairix_riscos_kernel::memory::layout::Layout;
 use tairix_riscos_kernel::os::Os;
 use tairix_riscos_vdu::hardware::{self, Colour, Counts, COLOUR_REGISTERS};
 
-use crate::boundary::{dma_address, place, register_at, Kind, Refusal, Why};
+use crate::boundary::{dma_address, place, register_at, Kind, Refusal, Tier, Why};
+use crate::ioc::Ioc;
 use crate::memc::{self, Buffer, Memc};
 use crate::vidc::{palette_word, Vidc1};
 
@@ -42,6 +43,7 @@ const NO_COUNTS: Counts = Counts {
 pub struct Archimedes {
     pub(crate) vidc: Vidc1,
     pub(crate) memc: Memc,
+    ioc: Ioc,
     /// The drivers' counts as guest code last began to run, which a write
     /// the guest makes follows.
     drivers: Counts,
@@ -58,10 +60,11 @@ pub struct Archimedes {
 }
 
 impl Archimedes {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             vidc: Vidc1::new(),
             memc: Memc::new(),
+            ioc: Ioc::default(),
             drivers: NO_COUNTS,
             refused: None,
             reported: None,
@@ -112,6 +115,8 @@ impl Archimedes {
                 self.memc
                     .write(generator, dma_address(address), &self.drivers)
             }
+            // Nothing the machine fits hears it.
+            Kind::PrinterData | Kind::Bank if register.tier(true) == Some(Tier::One) => true,
             _ => return Err(self.refuse(refusal(Why::NotModelled))),
         };
         if accepted {
@@ -143,12 +148,16 @@ impl Device for Archimedes {
     fn read(
         &mut self,
         address: u32,
-        _width: Width,
+        width: Width,
         privileged: bool,
         refused: Abort,
     ) -> Result<u32, Abort> {
         if !reachable(address, false, privileged) {
             return Err(refused);
+        }
+        let bus = register_at(address, false, 0).and_then(|register| self.ioc.read(register));
+        if let Some(bus) = bus {
+            return Ok(bus >> (8 * (address & 3)) & width.mask());
         }
         Err(self.refuse(Refusal::at(address, false, 0, Why::NotModelled)))
     }
@@ -316,8 +325,10 @@ fn frame(os: &mut Os<'_>) {
     let Some(shown) = hardware::colour_words(os) else {
         return;
     };
+    let work = os.work_done();
     if let Some(chips) = os.chips::<Archimedes>() {
         chips.vidc.begin(&shown, &held);
+        chips.ioc.frame(work);
     }
 }
 
@@ -332,10 +343,11 @@ fn waiting(os: &mut Os<'_>) -> bool {
     })
 }
 
-/// The drivers' counts taken before guest code runs, the drivers' state
-/// latched first where nothing yet is, so the first frame begins from it; a
-/// colour, `Vstart` or `Vend` they have set since, which the program has not
-/// written this frame, changes from what they set.
+/// The drivers' counts, and the interrupts waiting, taken before guest code
+/// runs, the drivers' state latched first where nothing yet is, so the
+/// first frame begins from it; a colour, `Vstart` or `Vend` they have set
+/// since, which the program has not written this frame, changes from what
+/// they set.
 fn sync(os: &mut Os<'_>) {
     if os
         .chips::<Archimedes>()
@@ -358,7 +370,10 @@ fn sync(os: &mut Os<'_>) {
         None
     };
     let placed = if laid_out { hardware::placed(os) } else { None };
+    let (work, tick) = (os.work_done(), os.interrupt_waiting());
+    let synced = hardware::sync_waiting(os);
     if let Some(chips) = os.chips::<Archimedes>() {
+        chips.ioc.follow(work, tick, synced);
         if let Some(shown) = shown {
             chips
                 .vidc

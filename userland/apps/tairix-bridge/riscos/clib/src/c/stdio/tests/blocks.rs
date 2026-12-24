@@ -139,7 +139,7 @@ fn a_block_from_memory_that_ends_moves_every_byte_before_it_then_aborts() {
     for (entry, arguments) in calls {
         let outcome = client.outcome(entry, &arguments);
         assert!(
-            matches!(outcome, Err(Fail::Unwind(Unwind::Transfer))),
+            matches!(outcome, Err(Fail::Unwind(Unwind::Abort(SLOT_END)))),
             "aborted: {outcome:?}"
         );
         assert_eq!(client.bytes(base + 1, 100), laid, "moved before the abort");
